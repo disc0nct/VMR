@@ -12,6 +12,7 @@ export default function Dashboard() {
   const [audit, setAudit] = useState<any[]>([]);
   const [trends, setTrends] = useState<any>(null);
   const [evidence, setEvidence] = useState<any>(null);
+  const [policies, setPolicies] = useState<any[]>([]);
 
   const [enrollToken, setEnrollToken] = useState<string>("");
   const [showAddHosts, setShowAddHosts] = useState<boolean>(false);
@@ -25,6 +26,7 @@ export default function Dashboard() {
     fetch(`${API}/devices`).then(r=>r.json()).then(d=>setDevices(d.devices||[])).catch(()=>{});
     fetch(`${API}/audit`).then(r=>r.json()).then(d=>setAudit((d.events||[]).slice(0,3))).catch(()=>{});
     fetch(`${API}/reports/trends`).then(r=>r.json()).then(setTrends).catch(()=>{});
+    fetch(`${API}/policies`).then(r=>r.json()).then(d=>setPolicies(d.policies||[])).catch(()=>{});
     // Try to fetch latest evidence for first finding's device if available
     fetch(`${API}/remediations`).then(r=>r.json()).then(d=>{
       const t = d.tasks?.[0];
@@ -92,11 +94,16 @@ export default function Dashboard() {
             </div>
           </div>
           <div>
-            <div className="text-[11px] tracking-[0.14em] text-white/40">POLICIES</div>
+            <div className="text-[11px] tracking-[0.14em] text-white/40">POLICIES {policies.length ? `• ${policies.length} real` : "• none"}</div>
             <div className="mt-2 mono text-xs space-y-1 text-white/70">
-              <div>• Scan: daily (servers)</div>
-              <div>• SLA: KEV 24h / Crit 7d</div>
-              <div>• Window: Sat 02:00 UTC</div>
+              {policies.length ? policies.slice(0,3).map((p:any)=>(
+                <div key={p.id} className="truncate" title={JSON.stringify(p.configJson)}>• {p.type}: {p.name} {p.enabled ? "" : "(disabled)"}</div>
+              )) : (
+                <>
+                  <div>• No policies — create in <a href="/reports" className="text-teal0 hover:underline">Reports → Policies</a></div>
+                  <div className="text-white/30">Real policies from DB will appear here</div>
+                </>
+              )}
             </div>
           </div>
           <div className="pt-4 border-t border-slate2">

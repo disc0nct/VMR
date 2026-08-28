@@ -36,49 +36,56 @@ async function seed() {
     console.log(`[seed] user ${u.email} (${u.role})`);
   }
 
-  const devices = [
-    { hostname: 'WKS-012', os: 'Windows', osVersion: '10.0.19045', arch: 'x64', criticality: 4, group: 'workstations', ipAddress: '10.0.1.12' },
-    { hostname: 'SRV-DB01', os: 'Windows', osVersion: 'Server 2019', arch: 'x64', criticality: 4, group: 'servers', ipAddress: '10.0.1.20' },
-    { hostname: 'ubuntu-web01', os: 'Linux', osVersion: 'Ubuntu 22.04', arch: 'x64', criticality: 3, group: 'servers', ipAddress: '10.0.1.31' },
-  ];
-  for (const d of devices) {
-    const existing = await prisma.device.findFirst({ where: { hostname: d.hostname, tenantId: tenant.id } });
-    if (!existing) {
-      const dev = await prisma.device.create({
-        data: {
-          tenantId: tenant.id,
-          hostname: d.hostname,
-          os: d.os,
-          osVersion: d.osVersion,
-          arch: d.arch,
-          criticality: d.criticality,
-          group: d.group,
-          certFingerprint: `fp_${d.hostname}_${Math.random().toString(36).slice(2, 6)}`,
-        },
-      });
-      await prisma.agent.create({
-        data: { deviceId: dev.id, version: '0.1.0', status: 'active', ipAddress: d.ipAddress },
-      });
-      console.log(`[seed] device ${d.hostname} + agent`);
-      // software
-      if (d.hostname === 'WKS-012') {
-        await prisma.software.createMany({
-          data: [
-            { deviceId: dev.id, name: 'Chrome', version: '120.0.0.0', vendor: 'Google', cpe: 'cpe:2.3:a:google:chrome:120.0.0.0:*:*:*:*:*:*:*' },
-            { deviceId: dev.id, name: '7-Zip', version: '23.01', vendor: 'Igor Pavlov', cpe: 'cpe:2.3:a:7-zip:7-zip:23.01:*:*:*:*:*:*:*' },
-          ],
+  // No demo devices by default — real hosts come from agent enrollment (like Wazuh)
+  // To create demo data for testing, run: DEMO_SEED=1 npx tsx src/seed.ts
+  const wantDemo = process.env.DEMO_SEED === '1' || process.argv.includes('--demo');
+  if (wantDemo) {
+    const devices = [
+      { hostname: 'WKS-012', os: 'Windows', osVersion: '10.0.19045', arch: 'x64', criticality: 4, group: 'workstations', ipAddress: '10.0.1.12' },
+      { hostname: 'SRV-DB01', os: 'Windows', osVersion: 'Server 2019', arch: 'x64', criticality: 4, group: 'servers', ipAddress: '10.0.1.20' },
+      { hostname: 'ubuntu-web01', os: 'Linux', osVersion: 'Ubuntu 22.04', arch: 'x64', criticality: 3, group: 'servers', ipAddress: '10.0.1.31' },
+    ];
+    for (const d of devices) {
+      const existing = await prisma.device.findFirst({ where: { hostname: d.hostname, tenantId: tenant.id } });
+      if (!existing) {
+        const dev = await prisma.device.create({
+          data: {
+            tenantId: tenant.id,
+            hostname: d.hostname,
+            os: d.os,
+            osVersion: d.osVersion,
+            arch: d.arch,
+            criticality: d.criticality,
+            group: d.group,
+            certFingerprint: `fp_${d.hostname}_${Math.random().toString(36).slice(2, 6)}`,
+          },
         });
-      }
-      if (d.hostname === 'ubuntu-web01') {
-        await prisma.software.createMany({
-          data: [
-            { deviceId: dev.id, name: 'openssl', version: '3.0.2', vendor: 'OpenSSL', cpe: 'cpe:2.3:a:openssl:openssl:3.0.2:*:*:*:*:*:*:*' },
-            { deviceId: dev.id, name: 'xz-utils', version: '5.4.1', vendor: 'XZ', cpe: 'cpe:2.3:a:tukaani:xz:5.4.1:*:*:*:*:*:*:*' },
-            { deviceId: dev.id, name: 'nginx', version: '1.18.0', vendor: 'nginx', cpe: 'cpe:2.3:a:nginx:nginx:1.18.0:*:*:*:*:*:*:*' },
-          ],
+        await prisma.agent.create({
+          data: { deviceId: dev.id, version: '0.1.0', status: 'active', ipAddress: d.ipAddress },
         });
+        console.log(`[seed] device ${d.hostname} + agent`);
+        // software
+        if (d.hostname === 'WKS-012') {
+          await prisma.software.createMany({
+            data: [
+              { deviceId: dev.id, name: 'Chrome', version: '120.0.0.0', vendor: 'Google', cpe: 'cpe:2.3:a:google:chrome:120.0.0.0:*:*:*:*:*:*:*' },
+              { deviceId: dev.id, name: '7-Zip', version: '23.01', vendor: 'Igor Pavlov', cpe: 'cpe:2.3:a:7-zip:7-zip:23.01:*:*:*:*:*:*:*' },
+            ],
+          });
+        }
+        if (d.hostname === 'ubuntu-web01') {
+          await prisma.software.createMany({
+            data: [
+              { deviceId: dev.id, name: 'openssl', version: '3.0.2', vendor: 'OpenSSL', cpe: 'cpe:2.3:a:openssl:openssl:3.0.2:*:*:*:*:*:*:*' },
+              { deviceId: dev.id, name: 'xz-utils', version: '5.4.1', vendor: 'XZ', cpe: 'cpe:2.3:a:tukaani:xz:5.4.1:*:*:*:*:*:*:*' },
+              { deviceId: dev.id, name: 'nginx', version: '1.18.0', vendor: 'nginx', cpe: 'cpe:2.3:a:nginx:nginx:1.18.0:*:*:*:*:*:*:*' },
+            ],
+          });
+        }
       }
     }
+  } else {
+    console.log('[seed] Skipping demo devices (real hosts come from agent enrollment). Use DEMO_SEED=1 for demo.');
   }
 
   const vulns = [
