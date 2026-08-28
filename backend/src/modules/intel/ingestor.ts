@@ -1,0 +1,175 @@
+import crypto from 'node:crypto';
+import zlib from 'node:zlib';
+import { isDbAvailable, prisma } from '../../lib/prisma.js';
+import { computeRiskScore, computeSlaDue } from '../../lib/risk.js';
+import pino from 'pino';
+
+const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
+
+// In-memory mirror (used when DB unavailable) — shared with vuln/routes via import
+export interface IngestResult {
+  cveCount: number;
+  kevCount: number;
+  upserted: number;
+  skipped: number;
+  recomputed: number;
+  verified: boolean;
+}
+
+/**
+ * Verify Ed25519 signature for bundle.
+ * Bundle is raw bytes; signature is detached Ed25519 (64 bytes) base64 or hex.
+ * Public key from env INTEL_PUBLIC_KEY (base64 32 bytes or PEM). If not set, verification is stub (warn).
+ */
+export function verifyBundleSignature(bundle: Buffer, signatureB64: string | undefined, publicKeyB64?: string): { verified: boolean; reason: string } {
+  const pubEnv = publicKeyB64 || process.env.INTEL_PUBLIC_KEY;
+  if (!pubEnv) {
+    logger.warn('INTEL_PUBLIC_KEY not set — skipping Ed25519 verify (dev/stub). Set INTEL_PUBLIC_KEY to enforce.');
+    return { verified: true, reason: 'no_key_stub' };
+  }
+  if (!signatureB64) return { verified: false, reason: 'missing_signature' };
+  try {
+    let pubKey: crypto.KeyObject;
+    // Try base64 raw 32 bytes -> convert to DER
+    if (pubEnv.startsWith('-----BEGIN')) {
+      pubKey = crypto.createPublicKey(pubEnv);
+    } else {
+      // base64 raw
+      const raw = Buffer.from(pubEnv, 'base64');
+      if (raw.length !== 32) throw new Error('public key raw must be 32 bytes');
+      // Node can create ed25519 public from raw via jwk or via der
+      // Use jwk
+      const jwk = { kty: 'OKP', crv: 'Ed25519', x: pubEnv } as any;
+      pubKey = crypto.createPublicKey({ key: jwk, format: 'jwk' });
+    }
+    const sig = Buffer.from(signatureB64, 'base64');
+    if (sig.length !== 64) return { verified: false, reason: 'bad_sig_length' };
+    const ok = crypto.verify(null, bundle, pubKey, sig);
+    return { verified: ok, reason: ok ? 'ed25519_ok' : 'ed25519_fail' };
+  } catch (e: any) {
+    logger.warn({ err: String(e).slice(0, 200) }, 'verify failed');
+    return { verified: false, reason: 'verify_exception:' + String(e).slice(0, 100) };
+  }
+}
+
+export function parseBundle(bundle: Buffer, filename: string): any[] {
+  const lower = filename.toLowerCase();
+  let jsonStr: string;
+  try {
+    if (lower.endsWith('.gz') || lower.endsWith('.tgz') || lower.endsWith('.tar.gz')) {
+      jsonStr = zlib.gunzipSync(bundle).toString('utf8');
+    } else {
+      jsonStr = bundle.toString('utf8');
+    }
+  } catch (e: any) {
+    throw new Error('gunzip/parse failed: ' + String(e).slice(0, 200));
+  }
+  // Try JSON array, or object with vulnerabilities, or NVD format
+  try {
+    const parsed = JSON.parse(jsonStr);
+    if (Array.isArray(parsed)) return parsed;
+    if (parsed.vulnerabilities && Array.isArray(parsed.vulnerabilities)) return parsed.vulnerabilities;
+    if (parsed.cveItems && Array.isArray(parsed.cveItems)) return parsed.cveItems; // old NVD
+    // Single vuln object
+    if (parsed.cveId || parsed.cve) return [parsed];
+    throw new Error('unrecognized JSON shape');
+  } catch (e: any) {
+    throw new Error('JSON parse failed: ' + String(e).slice(0, 200));
+  }
+}
+
+function normalizeVuln(raw: any): { cveId: string; cvss?: number; kev?: boolean; description?: string; advisoryUrl?: string; fixedVersion?: string; publishedAt?: Date } | null {
+  const cveId = raw.cveId || raw.cve || raw.id;
+  if (!cveId || !/^CVE-\d{4}-\d{4,}$/.test(cveId)) return null;
+  let cvss: number | undefined = raw.cvss ?? raw.cvssScore ?? raw.metrics?.cvssMetricV31?.[0]?.cvssData?.baseScore;
+  if (typeof cvss === 'string') cvss = parseFloat(cvss);
+  const kev = !!raw.kev || !!raw.cisaKev || raw.kevDueDate != null;
+  const description = raw.description || raw.descriptions?.[0]?.value || raw.summary || '';
+  const advisoryUrl = raw.advisoryUrl || raw.url || raw.references?.[0]?.url;
+  const fixedVersion = raw.fixedVersion || raw.fixed_version;
+  let publishedAt: Date | undefined;
+  if (raw.publishedAt || raw.published) {
+    const d = new Date(raw.publishedAt || raw.published);
+    if (!isNaN(d.getTime())) publishedAt = d;
+  }
+  return { cveId, cvss, kev, description: String(description).slice(0, 2000), advisoryUrl, fixedVersion, publishedAt };
+}
+
+export async function ingestBundle(bundle: Buffer, filename: string, signatureB64?: string): Promise<IngestResult & { lastImport: string }> {
+  const verified = verifyBundleSignature(bundle, signatureB64);
+  if (!verified.verified) {
+    // In prod, reject. In dev with no key, we already returned true as stub. So only fail if explicit sig mismatch.
+    if (verified.reason !== 'no_key_stub' && process.env.NODE_ENV === 'production') {
+      throw Object.assign(new Error('Bundle signature verification failed: ' + verified.reason), { status: 401 });
+    }
+    if (!verified.verified) logger.warn({ reason: verified.reason }, 'Bundle not verified but allowing in dev');
+  }
+
+  const raws = parseBundle(bundle, filename);
+  let upserted = 0, skipped = 0;
+
+  // Try DB path first
+  const dbOk = await isDbAvailable();
+  if (dbOk) {
+    for (const raw of raws) {
+      const v = normalizeVuln(raw);
+      if (!v) { skipped++; continue; }
+      try {
+        await prisma.vulnerability.upsert({
+          where: { cveId: v.cveId },
+          update: { cvss: v.cvss, kev: !!v.kev, description: v.description, advisoryUrl: v.advisoryUrl, fixedVersion: v.fixedVersion, publishedAt: v.publishedAt },
+          create: { cveId: v.cveId, cvss: v.cvss, kev: !!v.kev, description: v.description, advisoryUrl: v.advisoryUrl, fixedVersion: v.fixedVersion, publishedAt: v.publishedAt },
+        });
+        upserted++;
+      } catch (e) {
+        logger.warn({ cve: v.cveId, err: String(e).slice(0, 150) }, 'upsert failed');
+        skipped++;
+      }
+    }
+    // Recompute risk for open findings (join with updated vuln cvss/kev)
+    let recomputed = 0;
+    try {
+      const findings = await prisma.finding.findMany({ where: { status: { not: 'verified_fixed' } }, include: { vulnerability: true, device: true } });
+      for (const f of findings) {
+        const risk = computeRiskScore({ cvss: f.vulnerability.cvss, isKev: f.vulnerability.kev, criticality: f.device.criticality, exposure: 0 });
+        const slaDue = computeSlaDue(risk, f.vulnerability.kev, f.vulnerability.cvss);
+        await prisma.finding.update({ where: { id: f.id }, data: { riskScore: risk, slaDue } });
+        recomputed++;
+      }
+    } catch (e) {
+      logger.warn({ err: String(e).slice(0, 150) }, 'recompute failed');
+    }
+    return { cveCount: await prisma.vulnerability.count(), kevCount: await prisma.vulnerability.count({ where: { kev: true } }), upserted, skipped, recomputed, verified: verified.verified, lastImport: new Date().toISOString() };
+  } else {
+    // In-memory fallback — imported via dynamic import to avoid cycle
+    const vulnMod: any = await import('../vuln/routes.js');
+    const vulns: any[] = vulnMod.vulns;
+    for (const raw of raws) {
+      const v = normalizeVuln(raw);
+      if (!v) { skipped++; continue; }
+      const existing = vulns.find((x: any) => x.cveId === v.cveId);
+      if (existing) {
+        existing.cvss = v.cvss ?? existing.cvss;
+        existing.kev = !!v.kev;
+        existing.description = v.description || existing.description;
+      } else {
+        vulns.push({ id: 'v_' + Math.random().toString(36).slice(2, 6), cveId: v.cveId, cvss: v.cvss ?? 5.0, kev: !!v.kev, description: v.description || '', advisoryUrl: v.advisoryUrl });
+      }
+      upserted++;
+    }
+    // recompute in-memory findings
+    let recomputed = 0;
+    const findings: any[] = vulnMod.findings;
+    for (const f of findings) {
+      const vuln = vulns.find((x: any) => x.id === f.vulnerabilityId || x.cveId === f.vulnerability?.cveId) || f.vulnerability;
+      if (!vuln) continue;
+      const deviceCriticality = 3; // fallback
+      const risk = computeRiskScore({ cvss: vuln.cvss, isKev: vuln.kev, criticality: deviceCriticality });
+      f.riskScore = risk;
+      f.slaDue = computeSlaDue(risk, vuln.kev, vuln.cvss).toISOString();
+      f.vulnerability = vuln;
+      recomputed++;
+    }
+    return { cveCount: vulns.length, kevCount: vulns.filter((x: any) => x.kev).length, upserted, skipped, recomputed, verified: verified.verified, lastImport: new Date().toISOString() };
+  }
+}

@@ -62,9 +62,14 @@ export default function Dashboard() {
       {/* Center — findings + risk */}
       <main className="flex-1 min-w-0 bg-slate0">
         <header className="sticky top-0 z-10 backdrop-blur bg-slate0/80 border-b border-slate2">
-          <div className="px-4 lg:px-6 py-4 flex items-center gap-3">
+          <div className="px-4 lg:px-6 py-3 flex items-center gap-2">
             <div className="display text-xl font-semibold flex-1">Risk & Remediation — <span className="text-white/60">what’s exposed, what’s next, prove it’s fixed</span></div>
-            <span className="hidden md:inline mono text-xs border border-amber0/30 text-amber0 px-2 py-1 rounded">3 KEV • 2 Critical • 0 Overdue</span>
+            <nav className="hidden md:flex items-center gap-1 mono text-xs">
+              <a href="/devices/dev_001" className="border border-slate2 px-2 py-1 rounded hover:bg-slate2">Devices</a>
+              <a href="/audit" className="border border-slate2 px-2 py-1 rounded hover:bg-slate2">Audit</a>
+              <a href="/reports" className="border border-slate2 px-2 py-1 rounded hover:bg-slate2">Reports</a>
+            </nav>
+            <span className="hidden lg:inline mono text-xs border border-amber0/30 text-amber0 px-2 py-1 rounded">3 KEV • 2 Critical • 0 Overdue</span>
             <a href="/login" className="text-sm bg-teal0 text-slate0 px-3 py-1.5 rounded font-medium">Sign in</a>
           </div>
         </header>
@@ -92,13 +97,13 @@ export default function Dashboard() {
 
           {/* Devices mini */}
           <div className="border border-slate2 rounded-lg bg-slate1 overflow-hidden">
-            <div className="px-4 py-3 border-b border-slate2 flex justify-between items-center"><span className="text-sm font-semibold tracking-wide">ASSET INVENTORY</span><span className="mono text-xs text-white/50">{devices.length} devices</span></div>
+            <div className="px-4 py-3 border-b border-slate2 flex justify-between items-center"><span className="text-sm font-semibold tracking-wide">ASSET INVENTORY</span><span className="mono text-xs text-white/50">{devices.length} devices</span><a href="/devices/dev_001" className="mono text-xs text-teal0 hover:underline">View →</a></div>
             <div className="overflow-auto">
               <table className="w-full text-sm">
                 <thead className="mono text-xs text-white/50"><tr><th className="text-left px-4 py-2">Hostname</th><th className="text-left">OS</th><th className="text-left">Group</th><th className="text-left">Criticality</th><th className="text-left">Last seen</th></tr></thead>
                 <tbody>
                   {devices.map((d:any)=>(
-                    <tr key={d.id} className="border-t border-slate2 hover:bg-slate2/50"><td className="px-4 py-2 mono">{d.hostname}</td><td>{d.os} {d.osVersion}</td><td><span className="bg-slate2 px-1.5 py-0.5 rounded text-xs mono">{d.group}</span></td><td><span className={`px-1.5 py-0.5 rounded text-xs ${d.criticality>=4?'bg-vermilion text-white':'bg-slate2'}`}>tier {d.criticality}</span></td><td className="mono text-xs text-white/60">{new Date(d.lastSeen).toLocaleString()}</td></tr>
+                    <tr key={d.id} className="border-t border-slate2 hover:bg-slate2/50"><td className="px-4 py-2 mono"><a href={`/devices/${d.id}`} className="hover:text-teal0 hover:underline">{d.hostname}</a></td><td>{d.os} {d.osVersion}</td><td><span className="bg-slate2 px-1.5 py-0.5 rounded text-xs mono">{d.group}</span></td><td><span className={`px-1.5 py-0.5 rounded text-xs ${d.criticality>=4?'bg-vermilion text-white':'bg-slate2'}`}>tier {d.criticality}</span></td><td className="mono text-xs text-white/60">{new Date(d.lastSeen).toLocaleString()}</td></tr>
                   ))}
                 </tbody>
               </table>

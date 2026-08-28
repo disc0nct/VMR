@@ -13,6 +13,21 @@ function append(event: any) {
   chain.push(entry);
   return entry;
 }
+export function appendAudit(event: { action: string; targetType: string; targetId?: string; actorId?: string; beforeJson?: any; afterJson?: any; tenantId?: string }) {
+  return append({
+    id: 'a_' + Math.random().toString(36).slice(2, 6),
+    tenantId: event.tenantId || 't_default',
+    actorId: event.actorId || 'system',
+    action: event.action,
+    targetType: event.targetType,
+    targetId: event.targetId,
+    beforeJson: event.beforeJson ?? null,
+    afterJson: event.afterJson ?? null,
+    createdAt: new Date().toISOString(),
+  });
+}
+export function getAuditChain() { return chain; }
+export { verifyChain };
 
 // seed
 append({ id: 'a_001', tenantId: 't_default', actorId: 'u_admin', action: 'device.enrolled', targetType: 'device', targetId: 'dev_001', beforeJson: null, afterJson: { hostname: 'WKS-012' }, createdAt: new Date(Date.now()-86400000).toISOString() });

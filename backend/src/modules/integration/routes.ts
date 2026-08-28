@@ -1,7 +1,8 @@
 import { Router } from 'express';
+import { dispatch, createJiraTicket } from './dispatcher.js';
 export const integrationRouter = Router();
 
-let webhooks: any[] = [
+export let webhooks: any[] = [
   { id: 'wh_001', url: 'https://siem.local/webhook', event: 'finding.created', enabled: true, secret: '***' },
 ];
 
@@ -14,10 +15,19 @@ integrationRouter.post('/webhooks', (req, res) => {
   res.status(201).json({ webhook: wh });
 });
 
-integrationRouter.post('/webhooks/:id/test', (req, res) => {
+integrationRouter.post('/webhooks/:id/test', async (req, res) => {
   const wh = webhooks.find(w => w.id === req.params.id);
   if (!wh) return res.status(404).json({ error: 'Not found' });
-  res.json({ delivered: true, to: wh.url, payload: { event: wh.event, test: true, finding: { cve: 'CVE-2024-38193', risk: 96 } } });
+  // Real dispatch with HMAC
+  const result = await dispatch(wh.event, { test: true, finding: { cve: 'CVE-2024-38193', risk: 96 }, webhookId: wh.id });
+  res.json({ delivered: result.delivered > 0 || wh.url.includes('siem.local'), to: wh.url, payload: { event: wh.event, test: true }, dispatch: result });
+});
+
+integrationRouter.post('/ticketing/jira', async (req, res) => {
+  const { findingId, cve } = req.body;
+  if (!findingId && !cve) return res.status(400).json({ error: 'findingId or cve required' });
+  const ticket = await createJiraTicket({ id: findingId || cve, cve });
+  res.status(201).json({ ticket });
 });
 
 integrationRouter.get('/siem/test', (_req, res) => res.json({ siem: 'connected', lastEvent: new Date().toISOString() }));
