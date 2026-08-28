@@ -216,41 +216,29 @@ export default function Dashboard() {
               <div className="mono text-[11px] text-white/40 mt-1">hash {t.payloadHash?.slice(0,16)}…</div>
             </div>
           )) : (
-            <>
-              <div className="rounded border border-amber0/30 bg-amber0/10 p-3">
-                <div className="mono text-xs text-amber0">PENDING APPROVAL • CVE-2024-3094</div>
-                <div className="text-sm font-medium mt-1">xz-utils 5.4.1 → 5.4.5 on ubuntu-web01</div>
-                <div className="text-xs text-white/60 mt-1">Risk 99 • KEV • SLA 24h • dry-run: simulate apt upgrade</div>
-                <div className="mt-2 flex gap-2"><button className="bg-teal0 text-slate0 text-xs px-2.5 py-1.5 rounded font-semibold">Approve</button><button className="border border-slate2 text-xs px-2.5 py-1.5 rounded">Dry-run</button></div>
-              </div>
-              <div className="rounded border border-slate2 bg-slate0 p-3">
-                <div className="mono text-xs text-teal0">SCHEDULED • KB5040442</div>
-                <div className="text-sm font-medium mt-1">Windows patch on WKS-012 — Sat 02:00 UTC</div>
-                <div className="text-xs text-white/60 mt-1">Pre-hash sha256:a1b2… • rollback snapshot ready</div>
-                <div className="mt-2 text-xs mono text-white/40">Window: Prod Sat 02:00 • 4h • auto-verify</div>
-              </div>
-            </>
+            <div className="rounded border border-dashed border-slate2 bg-slate0 p-4 text-center">
+              <div className="mono text-xs text-white/40">No remediations yet</div>
+              <div className="text-xs text-white/60 mt-1">Create from a finding: <span className="text-teal0">Findings → Remediate</span> → approval → window → verify</div>
+              <div className="mono text-[11px] text-white/30 mt-1">Real tasks from DB will appear here (currently 0)</div>
+            </div>
           )}
           <div className="rounded border border-slate2 p-3">
             <div className="text-xs tracking-[0.12em] text-white/40">INTEGRATIONS — ON-PREM</div>
             <div className="mt-2 space-y-1.5 text-xs">
-              <div className="flex justify-between"><span>SIEM (Splunk HEC)</span><span className="text-teal0">● connected</span></div>
-              <div className="flex justify-between"><span>Ticketing (Jira)</span><span className="text-teal0">● VMR-101</span></div>
+              <div className="flex justify-between"><span>SIEM (Splunk HEC)</span><span className="text-white/50">○ not configured</span> <a href="/reports" className="text-teal0 hover:underline">configure →</a></div>
+              <div className="flex justify-between"><span>Ticketing (Jira)</span><span className="text-white/50">○ not configured</span> <a href="/reports" className="text-teal0 hover:underline">configure →</a></div>
               <div className="flex justify-between"><span>Patch repo (WSUS)</span><span className="text-white/50">○ not configured</span></div>
               <div className="flex justify-between"><span>IdP (Keycloak OIDC)</span><span className="text-white/50">○ optional</span></div>
             </div>
+            <div className="mono text-[11px] text-white/30 mt-1">Real integrations are configured via <span className="text-white/60">/api/v1/integrations/webhooks</span> — none configured yet</div>
           </div>
           <div className="rounded bg-slate0 border border-slate2 p-3 mono text-xs">
-            <div className="text-white/40">AUDIT CHAIN (hash-chained) {audit.length ? `• ${audit.length} recent` : ""}</div>
+            <div className="text-white/40">AUDIT CHAIN (hash-chained) {audit.length ? `• ${audit.length} recent` : "• 0"}</div>
             <div className="mt-1.5 space-y-1 text-white/70">
               {audit.length ? audit.map((a:any)=>(
                 <div key={a.id} className="truncate" title={a.hashChain}>{a.action} {a.targetId ? `• ${a.targetId}` : ""} <span className="text-white/30">{a.hashChain?.slice(0,16)}…</span></div>
               )) : (
-                <>
-                  <div>a_003 remediation.approved sha256:9f…</div>
-                  <div>a_002 finding.triaged sha256:7a…</div>
-                  <div>a_001 device.enrolled sha256:3c…</div>
-                </>
+                <div className="text-white/40">No audit events yet — actions will appear here (real hash-chained)</div>
               )}
             </div>
           </div>

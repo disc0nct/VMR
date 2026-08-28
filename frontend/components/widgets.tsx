@@ -14,10 +14,10 @@ export function KpiCard({ label, value, trend, accent, foot }: { label: string; 
 }
 
 export function RiskBurndown({ trends }: { trends?: any }) {
-  // Real trends from /reports/trends or fallback to summary trend
-  const fallback = [{ w: "W1", risk: 72 }, { w: "W2", risk: 68 }, { w: "W3", risk: 65 }, { w: "W4", risk: 68 }];
-  const data = trends && trends.weeks && trends.risk ? trends.weeks.map((w: string, i: number) => ({ w, risk: trends.risk[i] })) : fallback;
-  const source = trends?.source === 'db' ? 'real' : 'fallback';
+  // Real trends from /reports/trends — no fake fallback, show empty if no data
+  const hasReal = trends && trends.weeks && trends.risk && trends.risk.length;
+  const data = hasReal ? trends.weeks.map((w: string, i: number) => ({ w, risk: trends.risk[i] })) : [];
+  const source = hasReal ? (trends.source === 'db' ? 'real' : 'real') : 'no data yet';
   return (
     <div className="border border-slate2 rounded-lg bg-slate1 p-4">
       <div className="flex justify-between items-center"><span className="text-sm font-semibold">RISK BURNDOWN</span><span className="mono text-xs text-white/40">0—100 • last 4 weeks • {source}</span></div>
@@ -119,26 +119,42 @@ export function RemediationKanban({ tasks }: { tasks: any[] }) {
 
 export function EvidenceDiff({ evidence }: { evidence?: any }) {
   const hasReal = evidence && evidence.preHash && evidence.postHash;
+  if (!hasReal) {
+    return (
+      <div className="border border-slate2 rounded-lg bg-slate1 p-4">
+        <div className="text-sm font-semibold">EVIDENCE DIFF — SIGNATURE</div>
+        <div className="mono text-xs text-white/50 mt-1">No evidence yet — run a remediation (approve → execute → verify) to generate before/after hash attestation</div>
+        <div className="mt-3 mono text-xs text-white/30 bg-slate0 border border-dashed border-slate2 rounded p-3 text-center">Real evidence from DB will appear here</div>
+      </div>
+    );
+  }
   return (
     <div className="border border-teal0/20 rounded-lg bg-teal0/5 p-4">
-      <div className="text-sm font-semibold">EVIDENCE DIFF — SIGNATURE {hasReal && <span className="mono text-xs bg-teal0 text-slate0 px-1 rounded">REAL</span>}</div>
-      <div className="mono text-xs text-white/50 mt-1">The prove-it moment: before/after with hash attestation — {hasReal ? `task ${evidence.taskId}` : 'no evidence yet (run a remediation)'}</div>
+      <div className="text-sm font-semibold">EVIDENCE DIFF — SIGNATURE <span className="mono text-xs bg-teal0 text-slate0 px-1 rounded">REAL</span></div>
+      <div className="mono text-xs text-white/50 mt-1">Before/after with hash attestation — task {evidence.taskId}</div>
       <div className="mt-3 grid grid-cols-2 gap-2 mono text-xs">
-        <div className="rounded bg-slate0 border border-slate2 p-2"><div className="text-white/40">BEFORE</div><div className="mt-1">{hasReal ? <span>{JSON.stringify(evidence.preJson || {}).slice(0,30)} <span className="text-vermilion">vuln</span></span> : <>xz 5.4.1 <span className="text-vermilion">vuln</span></>}</div><div className="text-white/30">{hasReal ? evidence.preHash.slice(0,16)+'…' : 'sha256:a1b2…'}</div></div>
-        <div className="rounded bg-slate0 border border-teal0/30 p-2"><div className="text-teal0">AFTER</div><div className="mt-1">{hasReal ? <span>{JSON.stringify(evidence.postJson || {}).slice(0,30)} <span className="text-teal0">fixed</span></span> : <>xz 5.4.5 <span className="text-teal0">fixed</span></>}</div><div className="text-white/30">{hasReal ? evidence.postHash.slice(0,16)+'… ✓ sig' : 'sha256:9f3c… ✓ sig'}</div></div>
+        <div className="rounded bg-slate0 border border-slate2 p-2"><div className="text-white/40">BEFORE</div><div className="mt-1">{JSON.stringify(evidence.preJson || {}).slice(0,30)} <span className="text-vermilion">vuln</span></div><div className="text-white/30">{evidence.preHash.slice(0,16)+'…'}</div></div>
+        <div className="rounded bg-slate0 border border-teal0/30 p-2"><div className="text-teal0">AFTER</div><div className="mt-1">{JSON.stringify(evidence.postJson || {}).slice(0,30)} <span className="text-teal0">fixed</span></div><div className="text-white/30">{evidence.postHash.slice(0,16)+'… ✓ sig'}</div></div>
       </div>
-      <div className="mono text-[11px] text-white/30 mt-2">attestation: {hasReal ? `${evidence.attestationSig?.slice(0,16) || 'sig'} • ${evidence.taskId}` : 'Ed25519 sig valid • chain hash 3c→7a→9f'}</div>
+      <div className="mono text-[11px] text-white/30 mt-2">attestation: {evidence.attestationSig?.slice(0,16) || 'sig'} • {evidence.taskId}</div>
     </div>
   );
 }
 
 export function ComplianceFooter({ summary }: { summary: any }) {
+  if (!summary) {
+    return (
+      <div className="border border-slate2 rounded-lg bg-slate1 p-4 mono text-xs text-white/40">
+        Loading compliance… (real CIS/SLA from DB)
+      </div>
+    );
+  }
   return (
     <div className="border border-slate2 rounded-lg bg-slate1 p-4 flex flex-wrap gap-4 mono text-xs">
       <span className="text-white/60">Compliance</span>
-      <span>CIS <b className="text-teal0">{summary?.compliance?.cisScore ?? 82}</b></span>
-      <span>SLA <b className="text-teal0">{summary?.compliance?.slaCompliance ?? 94}%</b></span>
-      <span className="text-white/30">• PDF export • evidence bundle • audit chain</span>
+      <span>CIS <b className="text-teal0">{summary.compliance.cisScore}</b></span>
+      <span>SLA <b className="text-teal0">{summary.compliance.slaCompliance}%</b></span>
+      <span className="text-white/30">• PDF export • evidence bundle • audit chain • {summary.source}</span>
       <span className="ml-auto text-white/30">vmr on-prem • signed artifacts • hash-chained audit</span>
     </div>
   );
