@@ -1,0 +1,8 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root { color-scheme: dark; }
+body { background:#020617; color:#E7E5E4; font-family: Inter, system-ui, sans-serif; }
+.mono { font-family: "JetBrains Mono", monospace; }
+.display { font-family: "Space Grotesk", sans-serif; }

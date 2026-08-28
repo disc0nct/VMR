@@ -1,0 +1,55 @@
+import 'dotenv/config';
+import express from 'express';
+import cors from 'cors';
+import helmet from 'helmet';
+import morgan from 'morgan';
+import pino from 'pino';
+import * as pinoHttpMod from 'pino-http';
+const pinoHttp: any = (pinoHttpMod as any).default ?? pinoHttpMod;
+import { authRouter } from './modules/auth/routes.js';
+import { inventoryRouter } from './modules/inventory/routes.js';
+import { vulnRouter } from './modules/vuln/routes.js';
+import { remediationRouter } from './modules/remediation/routes.js';
+import { policyRouter } from './modules/policy/routes.js';
+import { scanRouter } from './modules/scan/routes.js';
+import { reportRouter } from './modules/report/routes.js';
+import { auditRouter } from './modules/audit/routes.js';
+import { integrationRouter } from './modules/integration/routes.js';
+import { intelRouter } from './modules/intel/routes.js';
+import { rateLimitMiddleware } from './middleware/rateLimit.js';
+import { errorHandler } from './middleware/errorHandler.js';
+
+const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
+
+export const app = express();
+app.use(helmet());
+app.use(cors({ origin: process.env.CORS_ORIGIN || '*', credentials: true }));
+app.use(express.json({ limit: '10mb' }));
+app.use(pinoHttp({ logger }));
+app.use(morgan('combined'));
+app.use(rateLimitMiddleware);
+
+app.get('/health', (_req, res) => res.json({ status: 'ok', version: '0.1.0', mode: 'on-prem' }));
+app.get('/api/v1/health', (_req, res) => res.json({ status: 'ok' }));
+
+app.use('/api/v1/auth', authRouter);
+app.use('/api/v1/devices', inventoryRouter);
+app.use('/api/v1/findings', vulnRouter);
+app.use('/api/v1/remediations', remediationRouter);
+app.use('/api/v1/policies', policyRouter);
+app.use('/api/v1/scans', scanRouter);
+app.use('/api/v1/reports', reportRouter);
+app.use('/api/v1/audit', auditRouter);
+app.use('/api/v1/integrations', integrationRouter);
+app.use('/api/v1/intel', intelRouter);
+
+// agent compatibility
+app.use('/api/v1/agents', inventoryRouter);
+app.use('/api/v1/enroll', authRouter);
+
+app.use(errorHandler);
+
+const PORT = parseInt(process.env.PORT || '3001', 10);
+if (process.env.NODE_ENV !== 'test') {
+  app.listen(PORT, () => logger.info(`VMR backend on :${PORT} (on-prem)`));
+}

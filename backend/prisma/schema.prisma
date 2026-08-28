@@ -1,0 +1,203 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Tenant {
+  id        String   @id @default(cuid())
+  name      String   @unique
+  createdAt DateTime @default(now())
+  users     User[]
+  devices   Device[]
+  policies  Policy[]
+}
+
+model User {
+  id           String   @id @default(cuid())
+  tenantId     String
+  tenant       Tenant   @relation(fields: [tenantId], references: [id])
+  email        String   @unique
+  passwordHash String
+  role         String   // SuperAdmin, TenantAdmin, Analyst, Operator, Auditor, Viewer
+  mfaEnabled   Boolean  @default(false)
+  mfaSecret    String?
+  createdAt    DateTime @default(now())
+  auditEvents  AuditEvent[]
+  @@index([tenantId])
+}
+
+model Device {
+  id             String   @id @default(cuid())
+  tenantId       String
+  tenant         Tenant   @relation(fields: [tenantId], references: [id])
+  hostname       String
+  os             String
+  osVersion      String
+  arch           String
+  criticality    Int      @default(2) // 1-4
+  lastSeen       DateTime @default(now())
+  certFingerprint String? @unique
+  group          String   @default("default")
+  software       Software[]
+  findings       Finding[]
+  scans          Scan[]
+  agent          Agent?
+  remediationTasks RemediationTask[]
+  createdAt      DateTime @default(now())
+  @@index([tenantId, lastSeen])
+  @@index([tenantId, group])
+}
+
+model Agent {
+  id            String   @id @default(cuid())
+  deviceId      String   @unique
+  device        Device   @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  version       String
+  status        String   @default("active") // active, offline, quarantined
+  lastHeartbeat DateTime @default(now())
+  certExpiry    DateTime?
+  ipAddress     String?
+  @@index([status, lastHeartbeat])
+}
+
+model Software {
+  id        String   @id @default(cuid())
+  deviceId  String
+  device    Device   @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  name      String
+  version   String
+  vendor    String?
+  cpe       String?
+  installedAt DateTime?
+  @@index([deviceId])
+  @@index([cpe])
+}
+
+model Vulnerability {
+  id          String   @id @default(cuid())
+  cveId       String   @unique
+  cvss        Float?
+  cvssVector  String?
+  kev         Boolean  @default(false)
+  kevDueDate  DateTime?
+  publishedAt DateTime?
+  description String?
+  advisoryUrl String?
+  fixedVersion String?
+  findings    Finding[]
+  patches     Patch[]
+  @@index([kev, cvss])
+}
+
+model Finding {
+  id              String   @id @default(cuid())
+  tenantId        String
+  deviceId        String
+  device          Device   @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  vulnerabilityId String
+  vulnerability   Vulnerability @relation(fields: [vulnerabilityId], references: [id])
+  status          String   @default("open") // open, triaged, remediation_approved, in_progress, verified_fixed, failed, dismissed
+  riskScore       Int      @default(0)
+  firstSeen       DateTime @default(now())
+  lastSeen        DateTime @updatedAt
+  slaDue          DateTime?
+  evidenceJson    Json?
+  dismissedReason String?
+  dismissedUntil  DateTime?
+  @@index([tenantId, status, riskScore(sort: Desc)])
+  @@index([deviceId])
+  @@index([vulnerabilityId])
+}
+
+model Policy {
+  id        String   @id @default(cuid())
+  tenantId  String
+  tenant    Tenant   @relation(fields: [tenantId], references: [id])
+  type      String   // scan_freq, sla, auto_remediate, exclusion, maintenance_window, group
+  name      String
+  configJson Json
+  enabled   Boolean  @default(true)
+  updatedBy String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  @@index([tenantId, type])
+}
+
+model Scan {
+  id        String   @id @default(cuid())
+  deviceId  String
+  device    Device   @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  policyId  String?
+  startedAt DateTime @default(now())
+  finishedAt DateTime?
+  status    String   @default("running") // running, completed, failed
+  reportHash String?
+  @@index([deviceId, startedAt])
+}
+
+model RemediationTask {
+  id              String   @id @default(cuid())
+  tenantId        String
+  deviceId        String
+  device          Device   @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  findingId       String?
+  action          String   // patch_install, pkg_update, software_remove, service_disable, registry_set, firewall_rule, config_hardening, script_run_sandboxed
+  paramsJson      Json
+  payloadHash     String
+  signature       String?
+  approvalId      String?
+  windowId        String?
+  status          String   @default("pending_approval") // pending_approval, scheduled, dispatched, executing, success, failed, rolled_back, verified
+  dryRun          Boolean  @default(false)
+  resultJson      Json?
+  rollbackJson    Json?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  @@index([tenantId, status])
+  @@index([deviceId])
+}
+
+model Patch {
+  id           String   @id @default(cuid())
+  vulnerabilityId String
+  vulnerability Vulnerability @relation(fields: [vulnerabilityId], references: [id])
+  os           String
+  pkg          String
+  fixedVersion String
+  source       String? // MSRC, RHSA
+  @@index([os, pkg])
+}
+
+model AuditEvent {
+  id         String   @id @default(cuid())
+  tenantId   String
+  actorId    String?
+  actor      User?    @relation(fields: [actorId], references: [id])
+  action     String
+  targetType String
+  targetId   String?
+  beforeJson Json?
+  afterJson  Json?
+  hashChain  String   @unique
+  prevHash   String?
+  createdAt  DateTime @default(now())
+  @@index([tenantId, createdAt])
+  @@index([action])
+}
+
+model ComplianceReport {
+  id           String   @id @default(cuid())
+  tenantId     String
+  period       String   // 7d, 30d
+  cisScore     Float?
+  slaCompliance Float?
+  totalDevices Int
+  totalFindings Int
+  fixedCount   Int
+  generatedAt  DateTime @default(now())
+  pdfUrl       String?
+}

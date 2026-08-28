@@ -1,0 +1,17 @@
+node_modules/
+dist/
+.next/
+out/
+.env
+.env.local
+*.log
+coverage/
+pgdata/
+redisdata/
+miniodata/
+agent/collector/__pycache__/
+agent/collector/venv/
+agent/supervisor/bin/
+backend/prisma/migrations/
+.DS_Store
+Thumbs.db

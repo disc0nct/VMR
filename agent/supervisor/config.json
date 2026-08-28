@@ -1,0 +1,5 @@
+{
+  "serverUrl": "http://localhost:3001",
+  "enrollToken": "REPLACE_WITH_enroll_token_from_console_or_vmrctl",
+  "dataDir": "./data"
+}
