@@ -63,16 +63,135 @@ authRouter.post('/enroll-token', (req, res) => {
   res.json({ enrollToken: token, serverUrl: process.env.SERVER_URL || 'https://vmr.local:3001', expiresIn: '15m' });
 });
 
-authRouter.post('/enroll', (req, res) => {
-  const { enrollToken, csr } = req.body;
+authRouter.post('/enroll', async (req, res) => {
+  const { enrollToken, csr, hostname, os, osVersion, arch, ipAddress } = req.body;
   if (!enrollToken || !csr) return res.status(400).json({ error: 'enrollToken and csr required' });
   try {
     const payload: any = jwt.verify(enrollToken, ENROLL_SECRET);
-    // In prod: validate CSR, issue device cert via EST. Here return stub cert.
-    const deviceId = 'dev_' + Math.random().toString(36).slice(2, 9);
+    // Validate enroll token scope
+    if (payload.scope !== 'enroll') return res.status(401).json({ error: 'Invalid enroll token scope' });
+    const tenantIdRaw = payload.tenantId || 't_default';
+    // Resolve tenant
+    let tenantId = tenantIdRaw;
+    const dbOk = await isDbAvailable();
+    if (dbOk) {
+      try {
+        const tenant = await prisma.tenant.findFirst({ where: { name: tenantIdRaw === 't_default' ? 'default' : tenantIdRaw } });
+        if (tenant) tenantId = tenant.id;
+        else {
+          // Create tenant if not exists (for wazuh-like multi-tenant)
+          const created = await prisma.tenant.create({ data: { name: tenantIdRaw } });
+          tenantId = created.id;
+        }
+      } catch {}
+    }
+    // Create device entry on enrollment (so console shows it immediately, even before first inventory)
+    // Like wazuh: agent appears as "pending" or "active" after enrollment
+    let deviceId = 'dev_' + Math.random().toString(36).slice(2, 9);
     const deviceCert = `-----BEGIN CERTIFICATE-----\nSTUB_CERT_FOR_${deviceId}\n-----END CERTIFICATE-----`;
-    res.json({ deviceId, deviceCert, caChain: 'STUB_CA_CHAIN', tenantId: payload.tenantId });
-  } catch { res.status(401).json({ error: 'Invalid or expired enrollToken' }); }
+    if (dbOk) {
+      try {
+        const host = hostname || `host-${deviceId.slice(4,8)}`;
+        const device = await prisma.device.create({
+          data: {
+            tenantId,
+            hostname: host,
+            os: os || 'Unknown',
+            osVersion: osVersion || '0.0.0',
+            arch: arch || 'x64',
+            criticality: 2,
+            group: 'default',
+            certFingerprint: `fp_${deviceId}_${Math.random().toString(36).slice(2,6)}`,
+            lastSeen: new Date(),
+          },
+        });
+        deviceId = device.id;
+        // Create agent entry
+        await prisma.agent.create({
+          data: { deviceId, version: '0.1.0', status: 'pending', ipAddress: ipAddress || req.ip },
+        });
+        // Audit
+        try {
+          const { appendAudit } = await import('../audit/routes.js');
+          await appendAudit({ action: 'device.enrolled', targetType: 'device', targetId: deviceId, afterJson: { hostname: host, os } });
+        } catch {}
+      } catch (e) {
+        console.warn('[enroll] DB device create failed, using stub', String(e).slice(0,120));
+      }
+    }
+    res.json({ deviceId, deviceCert, caChain: 'STUB_CA_CHAIN', tenantId, enrolledAt: new Date().toISOString() });
+  } catch (e) { 
+    console.warn('[enroll] failed', String(e).slice(0,120));
+    res.status(401).json({ error: 'Invalid or expired enrollToken' }); 
+  }
+});
+
+// Also support GET for browser convenience (wazuh-like)
+authRouter.get('/enroll', async (req, res) => {
+  const token = req.query.token as string;
+  if (!token) return res.status(400).json({ error: 'token query required' });
+  try {
+    const payload: any = jwt.verify(token, ENROLL_SECRET);
+    res.json({ valid: true, tenantId: payload.tenantId, expiresAt: new Date(payload.exp * 1000).toISOString() });
+  } catch { res.status(401).json({ valid: false, error: 'Invalid or expired' }); }
+});
+
+// Support POST /api/v1/enroll directly (when mounted at /api/v1/enroll) — wazuh-like one-liner
+authRouter.post('/', async (req, res) => {
+  // Duplicate of /enroll for mount at /api/v1/enroll
+  const { enrollToken, csr, hostname, os, osVersion, arch, ipAddress } = req.body;
+  if (!enrollToken || !csr) return res.status(400).json({ error: 'enrollToken and csr required' });
+  try {
+    const payload: any = jwt.verify(enrollToken, ENROLL_SECRET);
+    if (payload.scope !== 'enroll') return res.status(401).json({ error: 'Invalid enroll token scope' });
+    const tenantIdRaw = payload.tenantId || 't_default';
+    let tenantId = tenantIdRaw;
+    const dbOk = await isDbAvailable();
+    if (dbOk) {
+      try {
+        const tenant = await prisma.tenant.findFirst({ where: { name: tenantIdRaw === 't_default' ? 'default' : tenantIdRaw } });
+        if (tenant) tenantId = tenant.id;
+        else {
+          const created = await prisma.tenant.create({ data: { name: tenantIdRaw } });
+          tenantId = created.id;
+        }
+      } catch {}
+    }
+    let deviceId = 'dev_' + Math.random().toString(36).slice(2, 9);
+    const deviceCert = `-----BEGIN CERTIFICATE-----\nSTUB_CERT_FOR_${deviceId}\n-----END CERTIFICATE-----`;
+    if (dbOk) {
+      try {
+        const host = hostname || `host-${deviceId.slice(4,8)}`;
+        const device = await prisma.device.create({
+          data: {
+            tenantId,
+            hostname: host,
+            os: os || 'Unknown',
+            osVersion: osVersion || '0.0.0',
+            arch: arch || 'x64',
+            criticality: 2,
+            group: 'default',
+            certFingerprint: `fp_${deviceId}_${Math.random().toString(36).slice(2,6)}`,
+            lastSeen: new Date(),
+          },
+        });
+        deviceId = device.id;
+        await prisma.agent.create({
+          data: { deviceId, version: '0.1.0', status: 'pending', ipAddress: ipAddress || req.ip },
+        });
+        try {
+          const { appendAudit } = await import('../audit/routes.js');
+          await appendAudit({ action: 'device.enrolled', targetType: 'device', targetId: deviceId, afterJson: { hostname: host, os } });
+        } catch {}
+      } catch (e) {
+        console.warn('[enroll /] DB device create failed, using stub', String(e).slice(0,120));
+      }
+    }
+    res.json({ deviceId, deviceCert, caChain: 'STUB_CA_CHAIN', tenantId, enrolledAt: new Date().toISOString() });
+  } catch (e) { 
+    console.warn('[enroll /] failed', String(e).slice(0,120));
+    res.status(401).json({ error: 'Invalid or expired enrollToken' }); 
+  }
 });
 
 // Agent mTLS stub: heartbeat validates cert fingerprint header in prod

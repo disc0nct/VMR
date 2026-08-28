@@ -335,24 +335,31 @@ func main() {
 		}
 	}
 	log.Printf("VMR agent supervisor starting device=%s server=%s data=%s", deviceID, cfg.ServerURL, cfg.DataDir)
-	// initial inventory with queue fallback
-	inv := collectInventory(cfg)
-	b, _ := json.Marshal(map[string]interface{}{"os": inv["os"], "osVersion": inv["osVersion"], "arch": inv["arch"], "collectors": inv["collectors"]})
-	url := fmt.Sprintf("%s/api/v1/agents/%s/inventory", cfg.ServerURL, deviceID)
-	resp, err := httpClient(cfg).Post(url, "application/json", bytes.NewReader(b))
-	if err != nil || resp.StatusCode >= 300 {
-		log.Printf("inventory push failed, queued: %v", err)
-		_ = enqueue(cfg, b)
-		if resp != nil {
+	// --- Periodic scan function (like wazuh syscollector) ---
+	doInventory := func() {
+		inv := collectInventory(cfg)
+		b, _ := json.Marshal(map[string]interface{}{"os": inv["os"], "osVersion": inv["osVersion"], "arch": inv["arch"], "hostname": inv["hostname"], "collectors": inv["collectors"]})
+		url := fmt.Sprintf("%s/api/v1/agents/%s/inventory", cfg.ServerURL, deviceID)
+		resp, err := httpClient(cfg).Post(url, "application/json", bytes.NewReader(b))
+		if err != nil || resp.StatusCode >= 300 {
+			log.Printf("inventory push failed, queued: %v", err)
+			_ = enqueue(cfg, b)
+			if resp != nil {
+				_ = resp.Body.Close()
+			}
+		} else {
 			_ = resp.Body.Close()
+			log.Printf("inventory sent (%d bytes)", len(b))
 		}
-	} else {
-		_ = resp.Body.Close()
 	}
+	// initial inventory
+	doInventory()
 
-	// heartbeat loop 60s + jitter + self-update check hourly
+	// heartbeat loop 60s + jitter + self-update hourly + periodic scan 6h (wazuh-like)
 	ticker := time.NewTicker(60 * time.Second)
 	defer ticker.Stop()
+	scanTicker := time.NewTicker(6 * time.Hour) // periodic full scan, also respects server scan_freq policy via heartbeat commands
+	defer scanTicker.Stop()
 	updateTicker := time.NewTicker(1 * time.Hour)
 	defer updateTicker.Stop()
 
@@ -364,6 +371,9 @@ func main() {
 			time.Sleep(jitter)
 			selfUpdateCheck(cfg)
 			_ = ed25519.Verify
+		case <-scanTicker.C:
+			log.Printf("periodic scan triggered (6h interval, like wazuh syscollector)")
+			doInventory()
 		case <-updateTicker.C:
 			selfUpdateCheck(cfg)
 		}

@@ -16,6 +16,7 @@ import { reportRouter } from './modules/report/routes.js';
 import { auditRouter } from './modules/audit/routes.js';
 import { integrationRouter } from './modules/integration/routes.js';
 import { intelRouter } from './modules/intel/routes.js';
+import { agentRouter } from './modules/agent/routes.js';
 import { rateLimitMiddleware } from './middleware/rateLimit.js';
 import { errorHandler } from './middleware/errorHandler.js';
 
@@ -48,8 +49,9 @@ app.use('/api/v1/reports', reportRouter);
 app.use('/api/v1/audit', auditRouter);
 app.use('/api/v1/integrations', integrationRouter);
 app.use('/api/v1/intel', intelRouter);
+app.use('/api/v1/agent', agentRouter);
 
-// agent compatibility
+// agent compatibility (legacy)
 app.use('/api/v1/agents', inventoryRouter);
 app.use('/api/v1/enroll', authRouter);
 

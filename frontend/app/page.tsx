@@ -13,6 +13,11 @@ export default function Dashboard() {
   const [trends, setTrends] = useState<any>(null);
   const [evidence, setEvidence] = useState<any>(null);
 
+  const [enrollToken, setEnrollToken] = useState<string>("");
+  const [showAddHosts, setShowAddHosts] = useState<boolean>(false);
+  const [installTab, setInstallTab] = useState<"windows"|"linux">("windows");
+  const [copied, setCopied] = useState<string>("");
+
   useEffect(() => {
     fetch(`${API}/reports/summary`).then(r=>r.json()).then(setSummary).catch(()=>setSummary(null));
     fetch(`${API}/findings`).then(r=>r.json()).then(d=>setFindings(d.findings||[])).catch(()=>{});
@@ -28,6 +33,23 @@ export default function Dashboard() {
       }
     }).catch(()=>{});
   }, []);
+
+  // Fetch enrollment token for Add Hosts (wazuh-like)
+  useEffect(() => {
+    // Only fetch token if we need to show Add Hosts (0 devices) or user explicitly opens wizard
+    if (devices.length === 0 || showAddHosts) {
+      fetch(`${API}/auth/enroll-token`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ tenantId: "t_default" }) })
+        .then(r=>r.json()).then(d=>setEnrollToken(d.enrollToken||"")).catch(()=>{});
+    }
+  }, [devices.length, showAddHosts]);
+
+  const serverUrl = API.replace("/api/v1", "");
+  const windowsCmd = `powershell -ExecutionPolicy Bypass -Command "iwr -Uri ${serverUrl}/api/v1/agent/install.ps1?token=${enrollToken || 'ENROLL_TOKEN'} -OutFile install.ps1; .\\install.ps1 -ServerUrl ${serverUrl} -Token ${enrollToken || 'ENROLL_TOKEN'}"`;
+  const linuxCmd = `curl -s ${serverUrl}/api/v1/agent/install.sh?token=${enrollToken || 'ENROLL_TOKEN'} | sudo bash -s -- --server ${serverUrl} --token ${enrollToken || 'ENROLL_TOKEN'}`;
+
+  function copy(text: string, label: string) {
+    navigator.clipboard.writeText(text).then(()=>{ setCopied(label); setTimeout(()=>setCopied(""), 1500); }).catch(()=>{});
+  }
 
   // Real device group counts (not hardcoded)
   const groupCounts = (() => {
@@ -99,6 +121,45 @@ export default function Dashboard() {
         </header>
 
         <div className="p-4 lg:p-6 space-y-6">
+          {/* First launch: no hosts — show Add Hosts wizard (wazuh-like) */}
+          {devices.length === 0 ? (
+            <div className="border-2 border-dashed border-amber0/30 rounded-xl bg-amber0/5 p-6 space-y-4">
+              <div className="flex items-start justify-between gap-4">
+                <div>
+                  <div className="display text-2xl font-bold">No hosts yet — add your first host</div>
+                  <div className="mono text-sm text-white/60 mt-1">Install the lightweight VMR agent on your hosts (like Wazuh). It will scan every 6h + heartbeat 60s and send inventory, vulns, and remediation results to this manager.</div>
+                </div>
+                <button onClick={()=>setShowAddHosts(v=>!v)} className={`mono text-xs px-3 py-1.5 rounded font-semibold ${showAddHosts ? 'bg-slate2 text-white' : 'bg-teal0 text-slate0'}`}>{showAddHosts ? 'Hide' : 'Add hosts'}</button>
+              </div>
+
+              {(showAddHosts || devices.length===0) && (
+                <div className="space-y-4">
+                  <div className="grid grid-cols-1 lg:grid-cols-3 gap-3 mono text-xs">
+                    <div className="bg-slate1 border border-slate2 rounded p-3"><div className="font-semibold text-teal0">1. Get enrollment token</div><div className="text-white/60 mt-1">Token is like Wazuh key — 15m expiry, auto-creates host on enroll</div><div className="mt-2 bg-slate0 border border-slate2 rounded px-2 py-1 break-all">{enrollToken ? enrollToken.slice(0,40)+'…' : 'Generating…'}</div><button onClick={()=> enrollToken && copy(enrollToken, "token")} className="mt-1 text-teal0 hover:underline">{copied==="token" ? "Copied!" : "Copy token"}</button></div>
+                    <div className="bg-slate1 border border-slate2 rounded p-3"><div className="font-semibold">2. Windows — PowerShell (Admin)</div><div className="text-white/60 mt-1">No WSL, no Linux — pure Windows</div><button onClick={()=>copy(windowsCmd, "win")} className="mt-2 w-full bg-slate0 border border-slate2 rounded px-2 py-1 text-left break-all hover:border-teal0/50">{windowsCmd.slice(0,80)}… <span className="text-teal0">{copied==="win" ? "Copied!" : "Copy"}</span></button><a href={`${serverUrl}/api/v1/agent/install.ps1?token=${enrollToken}`} download className="mono text-xs text-teal0 hover:underline mt-1 inline-block">Download install.ps1</a></div>
+                    <div className="bg-slate1 border border-slate2 rounded p-3"><div className="font-semibold">3. Linux — curl | bash</div><div className="text-white/60 mt-1">Debian/RHEL/Ubuntu, systemd</div><button onClick={()=>copy(linuxCmd, "linux")} className="mt-2 w-full bg-slate0 border border-slate2 rounded px-2 py-1 text-left break-all hover:border-teal0/50">{linuxCmd.slice(0,80)}… <span className="text-teal0">{copied==="linux" ? "Copied!" : "Copy"}</span></button><a href={`${serverUrl}/api/v1/agent/install.sh?token=${enrollToken}`} download className="mono text-xs text-teal0 hover:underline mt-1 inline-block">Download install.sh</a></div>
+                  </div>
+
+                  <div className="bg-slate1 border border-slate2 rounded p-3">
+                    <div className="text-sm font-semibold">What happens after install?</div>
+                    <div className="mono text-xs text-white/60 mt-1 grid grid-cols-1 md:grid-cols-3 gap-2">
+                      <span>• Agent enrolls via <span className="text-teal0">POST /api/v1/enroll</span> (like Wazuh) → host appears in console as <span className="text-amber0">pending</span></span>
+                      <span>• Collector runs <span className="text-teal0">python collect.py</span> every 6h + daily 02:00 + heartbeat 60s, sends inventory to <span className="text-teal0">/agents/:id/inventory</span></span>
+                      <span>• Manager correlates CVE, scores risk, shows findings → you approve remediation → agent executes & verifies</span>
+                    </div>
+                    <div className="mono text-[11px] text-white/30 mt-2">Agent is lightweight (~5MB), tamper-resistant (Ed25519), offline queue (file queue), auto-updates via signed manifest. Works on Windows 10/11/Server 2019+ and Linux (Debian/RHEL families).</div>
+                  </div>
+
+                  <div className="flex gap-2">
+                    <button onClick={()=>{ fetch(`${API}/auth/enroll-token`, {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({tenantId:"t_default"})}).then(r=>r.json()).then(d=>setEnrollToken(d.enrollToken)); }} className="mono text-xs border border-slate2 px-3 py-1.5 rounded hover:bg-slate2">↻ Regenerate token (15m)</button>
+                    <button onClick={()=>{ fetch(`${API}/devices`).then(r=>r.json()).then(d=>setDevices(d.devices||[])); }} className="mono text-xs border border-slate2 px-3 py-1.5 rounded hover:bg-slate2">↻ Refresh hosts</button>
+                    <span className="mono text-xs text-white/40 self-center">Or <a href="/devices" className="text-teal0 hover:underline">go to Devices → Add host</a></span>
+                  </div>
+                </div>
+              )}
+            </div>
+          ) : null}
+
           {/* KPI row — real from /reports/summary (no hardcoded) */}
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
             <KpiCard label="RISK SCORE" value={summary ? String((summary as any).riskScore) : "…"} trend={summary ? `trend ${(summary as any).trend?.[0] ?? ""}→${(summary as any).riskScore}` : "…"} accent="amber" foot={summary ? `source ${(summary as any).source}` : "loading…"} />
@@ -121,14 +182,16 @@ export default function Dashboard() {
 
           {/* Devices mini */}
           <div className="border border-slate2 rounded-lg bg-slate1 overflow-hidden">
-            <div className="px-4 py-3 border-b border-slate2 flex justify-between items-center"><span className="text-sm font-semibold tracking-wide">ASSET INVENTORY</span><span className="mono text-xs text-white/50">{devices.length} devices</span><a href="/devices/dev_001" className="mono text-xs text-teal0 hover:underline">View →</a></div>
+            <div className="px-4 py-3 border-b border-slate2 flex justify-between items-center"><span className="text-sm font-semibold tracking-wide">ASSET INVENTORY</span><span className="mono text-xs text-white/50">{devices.length} devices</span><div className="flex gap-2"><button onClick={()=>setShowAddHosts(v=>!v)} className="mono text-xs bg-teal0 text-slate0 px-2 py-1 rounded font-semibold">+ Add hosts</button><a href="/devices/dev_001" className="mono text-xs text-teal0 hover:underline px-2 py-1">View →</a></div></div>
             <div className="overflow-auto">
               <table className="w-full text-sm">
                 <thead className="mono text-xs text-white/50"><tr><th className="text-left px-4 py-2">Hostname</th><th className="text-left">OS</th><th className="text-left">Group</th><th className="text-left">Criticality</th><th className="text-left">Last seen</th></tr></thead>
                 <tbody>
-                  {devices.map((d:any)=>(
+                  {devices.length ? devices.map((d:any)=>(
                     <tr key={d.id} className="border-t border-slate2 hover:bg-slate2/50"><td className="px-4 py-2 mono"><a href={`/devices/${d.id}`} className="hover:text-teal0 hover:underline">{d.hostname}</a></td><td>{d.os} {d.osVersion}</td><td><span className="bg-slate2 px-1.5 py-0.5 rounded text-xs mono">{d.group}</span></td><td><span className={`px-1.5 py-0.5 rounded text-xs ${d.criticality>=4?'bg-vermilion text-white':'bg-slate2'}`}>tier {d.criticality}</span></td><td className="mono text-xs text-white/60">{new Date(d.lastSeen).toLocaleString()}</td></tr>
-                  ))}
+                  )) : (
+                    <tr><td colSpan={5} className="px-4 py-8 text-center mono text-sm text-white/40">No hosts yet — <button onClick={()=>setShowAddHosts(true)} className="text-teal0 hover:underline">add your first host</button> via agent install above</td></tr>
+                  )}
                 </tbody>
               </table>
             </div>
