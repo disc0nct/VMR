@@ -13,11 +13,14 @@ export function KpiCard({ label, value, trend, accent, foot }: { label: string; 
   );
 }
 
-export function RiskBurndown() {
-  const data = [{ w: "W1", risk: 72 }, { w: "W2", risk: 68 }, { w: "W3", risk: 65 }, { w: "W4", risk: 68 }];
+export function RiskBurndown({ trends }: { trends?: any }) {
+  // Real trends from /reports/trends or fallback to summary trend
+  const fallback = [{ w: "W1", risk: 72 }, { w: "W2", risk: 68 }, { w: "W3", risk: 65 }, { w: "W4", risk: 68 }];
+  const data = trends && trends.weeks && trends.risk ? trends.weeks.map((w: string, i: number) => ({ w, risk: trends.risk[i] })) : fallback;
+  const source = trends?.source === 'db' ? 'real' : 'fallback';
   return (
     <div className="border border-slate2 rounded-lg bg-slate1 p-4">
-      <div className="flex justify-between items-center"><span className="text-sm font-semibold">RISK BURNDOWN</span><span className="mono text-xs text-white/40">0—100 • last 4 weeks</span></div>
+      <div className="flex justify-between items-center"><span className="text-sm font-semibold">RISK BURNDOWN</span><span className="mono text-xs text-white/40">0—100 • last 4 weeks • {source}</span></div>
       <div className="h-[140px] mt-3">
         <ResponsiveContainer width="100%" height="100%">
           <AreaChart data={data}><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#F59E0B" stopOpacity={0.35}/><stop offset="100%" stopColor="#F59E0B" stopOpacity={0}/></linearGradient></defs>
@@ -32,13 +35,30 @@ export function RiskBurndown() {
   );
 }
 
-export function KevCountdown() {
+export function KevCountdown({ findings }: { findings?: any[] }) {
+  // Real KEV countdown from earliest KEV SLA
+  const kev = (findings || []).filter((f: any) => f.vulnerability?.kev).sort((a: any, b: any) => new Date(a.slaDue).getTime() - new Date(b.slaDue).getTime())[0];
+  if (!kev) {
+    return (
+      <div className="border border-slate2 rounded-lg bg-slate1 p-4">
+        <div className="text-sm font-semibold flex items-center gap-2"><span className="w-2 h-2 rounded-full bg-teal0" /> KEV COUNTDOWN</div>
+        <div className="mt-2 mono text-lg">No KEV exposure</div>
+        <div className="text-xs text-white/60 mt-1">All KEV findings are remediated or no KEV in DB</div>
+      </div>
+    );
+  }
+  const slaDue = new Date(kev.slaDue);
+  const now = new Date();
+  const diffMs = slaDue.getTime() - now.getTime();
+  const diffH = Math.max(0, Math.floor(diffMs / 3600000));
+  const diffM = Math.max(0, Math.floor((diffMs % 3600000) / 60000));
+  const overdue = diffMs < 0;
   return (
-    <div className="border border-vermilion/30 rounded-lg bg-vermilion/10 p-4">
-      <div className="text-sm font-semibold flex items-center gap-2"><span className="w-2 h-2 rounded-full bg-vermilion animate-pulse" /> KEV COUNTDOWN</div>
-      <div className="mt-2 mono text-2xl font-bold">23<span className="text-sm text-white/60">h</span> 14<span className="text-sm text-white/60">m</span></div>
-      <div className="text-xs text-white/60 mt-1">CVE-2024-38193 • Win32k EoP • WKS-012 • SLA breaches in 1 day</div>
-      <div className="mt-2 mono text-xs bg-slate0 border border-vermilion/20 rounded px-2 py-1 text-white/70">Next window: Sat 02:00 UTC • 4h • approver required</div>
+    <div className={`border rounded-lg p-4 ${overdue ? 'border-vermilion/50 bg-vermilion/20' : 'border-vermilion/30 bg-vermilion/10'}`}>
+      <div className="text-sm font-semibold flex items-center gap-2"><span className={`w-2 h-2 rounded-full ${overdue ? 'bg-vermilion animate-pulse' : 'bg-vermilion animate-pulse'}`} /> KEV COUNTDOWN {overdue && <span className="mono text-xs bg-vermilion text-white px-1 rounded">OVERDUE</span>}</div>
+      <div className="mt-2 mono text-2xl font-bold">{overdue ? '00' : String(diffH).padStart(2,'0')}<span className="text-sm text-white/60">h</span> {overdue ? '00' : String(diffM).padStart(2,'0')}<span className="text-sm text-white/60">m</span></div>
+      <div className="text-xs text-white/60 mt-1">{kev.vulnerability.cveId} • {kev.vulnerability.description?.slice(0,40)} • {kev.deviceId} • SLA {slaDue.toLocaleDateString()}</div>
+      <div className="mt-2 mono text-xs bg-slate0 border border-vermilion/20 rounded px-2 py-1 text-white/70">Next window: Sat 02:00 UTC • 4h • approver required {kev.riskScore ? `• risk ${kev.riskScore}` : ''}</div>
     </div>
   );
 }
@@ -97,16 +117,17 @@ export function RemediationKanban({ tasks }: { tasks: any[] }) {
   );
 }
 
-export function EvidenceDiff() {
+export function EvidenceDiff({ evidence }: { evidence?: any }) {
+  const hasReal = evidence && evidence.preHash && evidence.postHash;
   return (
     <div className="border border-teal0/20 rounded-lg bg-teal0/5 p-4">
-      <div className="text-sm font-semibold">EVIDENCE DIFF — SIGNATURE</div>
-      <div className="mono text-xs text-white/50 mt-1">The prove-it moment: before/after with hash attestation</div>
+      <div className="text-sm font-semibold">EVIDENCE DIFF — SIGNATURE {hasReal && <span className="mono text-xs bg-teal0 text-slate0 px-1 rounded">REAL</span>}</div>
+      <div className="mono text-xs text-white/50 mt-1">The prove-it moment: before/after with hash attestation — {hasReal ? `task ${evidence.taskId}` : 'no evidence yet (run a remediation)'}</div>
       <div className="mt-3 grid grid-cols-2 gap-2 mono text-xs">
-        <div className="rounded bg-slate0 border border-slate2 p-2"><div className="text-white/40">BEFORE</div><div className="mt-1">xz 5.4.1 <span className="text-vermilion">vuln</span></div><div className="text-white/30">sha256:a1b2…</div></div>
-        <div className="rounded bg-slate0 border border-teal0/30 p-2"><div className="text-teal0">AFTER</div><div className="mt-1">xz 5.4.5 <span className="text-teal0">fixed</span></div><div className="text-white/30">sha256:9f3c… ✓ sig</div></div>
+        <div className="rounded bg-slate0 border border-slate2 p-2"><div className="text-white/40">BEFORE</div><div className="mt-1">{hasReal ? <span>{JSON.stringify(evidence.preJson || {}).slice(0,30)} <span className="text-vermilion">vuln</span></span> : <>xz 5.4.1 <span className="text-vermilion">vuln</span></>}</div><div className="text-white/30">{hasReal ? evidence.preHash.slice(0,16)+'…' : 'sha256:a1b2…'}</div></div>
+        <div className="rounded bg-slate0 border border-teal0/30 p-2"><div className="text-teal0">AFTER</div><div className="mt-1">{hasReal ? <span>{JSON.stringify(evidence.postJson || {}).slice(0,30)} <span className="text-teal0">fixed</span></span> : <>xz 5.4.5 <span className="text-teal0">fixed</span></>}</div><div className="text-white/30">{hasReal ? evidence.postHash.slice(0,16)+'… ✓ sig' : 'sha256:9f3c… ✓ sig'}</div></div>
       </div>
-      <div className="mono text-[11px] text-white/30 mt-2">attestation: Ed25519 sig valid • chain hash 3c→7a→9f</div>
+      <div className="mono text-[11px] text-white/30 mt-2">attestation: {hasReal ? `${evidence.attestationSig?.slice(0,16) || 'sig'} • ${evidence.taskId}` : 'Ed25519 sig valid • chain hash 3c→7a→9f'}</div>
     </div>
   );
 }

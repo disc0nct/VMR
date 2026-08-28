@@ -2,22 +2,27 @@ import { Router } from 'express';
 import { z } from 'zod';
 import crypto from 'node:crypto';
 import { findWindowForDevice } from '../policy/window.js';
+import { prisma, isDbAvailable } from '../../lib/prisma.js';
+import { withDb, isSqliteUrl, parseJsonField, stringifyJsonField } from '../../lib/db.js';
 
 export const remediationRouter = Router();
 
-// Helper to get device group (in-memory); in prod, query Prisma
+// Helper to get device group — real via DB
 async function getDeviceGroup(deviceId: string): Promise<string> {
-  try {
-    const invMod: any = await import('../inventory/routes.js');
-    // inventory routes expose devices array via closure — we duplicate simple lookup
-    // For MVP, assume group from device id mapping
-    const map: Record<string, string> = { dev_001: 'workstations', dev_002: 'servers', dev_003: 'servers' };
-    return map[deviceId] || 'default';
-  } catch { return 'default'; }
+  const dbOk = await isDbAvailable();
+  if (dbOk) {
+    try {
+      const d: any = await prisma.device.findUnique({ where: { id: deviceId } });
+      if (d?.group) return d.group;
+    } catch {}
+  }
+  const map: Record<string, string> = { dev_001: 'workstations', dev_002: 'servers', dev_003: 'servers' };
+  return map[deviceId] || 'default';
 }
 
 export type TaskStatus = 'pending_approval'|'scheduled'|'dispatched'|'executing'|'success'|'failed'|'rolled_back'|'verified';
-let tasks: any[] = [
+// Fallback in-memory when DB not available (Windows without migrate) — real data is in Prisma
+export let tasks: any[] = [
   { id: 't_001', tenantId: 't_default', deviceId: 'dev_003', findingId: 'f_003', action: 'pkg_update', paramsJson: { pkg: 'xz-utils', targetVersion: '5.4.5' }, payloadHash: 'sha256:abc', status: 'pending_approval', dryRun: true, createdAt: new Date(Date.now()-3600000).toISOString() },
   { id: 't_002', tenantId: 't_default', deviceId: 'dev_001', findingId: 'f_001', action: 'patch_install', paramsJson: { kb: 'KB5040442' }, payloadHash: 'sha256:def', status: 'scheduled', dryRun: false, createdAt: new Date().toISOString() },
 ];
@@ -34,20 +39,47 @@ function hashPayload(params: any): string {
   return 'sha256:' + crypto.createHash('sha256').update(JSON.stringify(params)).digest('hex').slice(0,16);
 }
 
-remediationRouter.get('/', (req, res) => {
+remediationRouter.get('/', async (req, res) => {
   const status = req.query.status as string | undefined;
   const deviceId = req.query.deviceId as string | undefined;
-  let filtered = [...tasks];
-  if (status) filtered = filtered.filter(t => t.status === status);
-  if (deviceId) filtered = filtered.filter(t => t.deviceId === deviceId);
-  filtered.sort((a,b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-  res.json({ tasks: filtered, total: filtered.length });
+  const data = await withDb(async () => {
+    const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
+    const where: any = {};
+    if (tenant) where.tenantId = tenant.id;
+    if (status) where.status = status;
+    if (deviceId) where.deviceId = deviceId;
+    const dbTasks: any[] = await prisma.remediationTask.findMany({ where, orderBy: { createdAt: 'desc' } });
+    const mapped = dbTasks.map((t: any) => ({
+      ...t,
+      paramsJson: parseJsonField(t.paramsJson),
+      resultJson: parseJsonField(t.resultJson),
+      rollbackJson: parseJsonField(t.rollbackJson),
+      createdAt: t.createdAt.toISOString(),
+      updatedAt: t.updatedAt.toISOString(),
+    }));
+    return { tasks: mapped, total: mapped.length, source: 'db' };
+  }, async () => {
+    let filtered = [...tasks];
+    if (status) filtered = filtered.filter(t => t.status === status);
+    if (deviceId) filtered = filtered.filter(t => t.deviceId === deviceId);
+    filtered.sort((a,b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+    return { tasks: filtered, total: filtered.length, source: 'fallback' };
+  });
+  res.json(data);
 });
 
-remediationRouter.get('/:id', (req, res) => {
-  const t = tasks.find(x => x.id === req.params.id);
-  if (!t) return res.status(404).json({ error: 'Not found' });
-  res.json({ task: t });
+remediationRouter.get('/:id', async (req, res) => {
+  const data = await withDb(async () => {
+    const t: any = await prisma.remediationTask.findUnique({ where: { id: req.params.id } });
+    if (!t) return null;
+    return { task: { ...t, paramsJson: parseJsonField(t.paramsJson), resultJson: parseJsonField(t.resultJson), rollbackJson: parseJsonField(t.rollbackJson), createdAt: t.createdAt.toISOString(), updatedAt: t.updatedAt.toISOString() }, source: 'db' };
+  }, async () => {
+    const t = tasks.find(x => x.id === req.params.id);
+    if (!t) return null;
+    return { task: t, source: 'fallback' };
+  });
+  if (!data) return res.status(404).json({ error: 'Not found' });
+  res.json(data);
 });
 
 remediationRouter.post('/', async (req, res) => {
@@ -55,23 +87,46 @@ remediationRouter.post('/', async (req, res) => {
   if (!parsed.success) return res.status(400).json({ error: parsed.error.issues });
   const { deviceId, findingId, action, params, dryRun } = parsed.data;
   const payloadHash = hashPayload(params);
-  const task = {
-    id: 't_' + Math.random().toString(36).slice(2,8),
-    tenantId: 't_default',
-    deviceId, findingId, action,
-    paramsJson: params,
-    payloadHash,
-    signature: 'stub_sig_' + payloadHash.slice(7,11),
-    status: 'pending_approval' as TaskStatus,
-    dryRun: !!dryRun,
-    createdAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
-  };
-  tasks.push(task);
-  // dispatch integration
-  try { const disp: any = await import('../integration/dispatcher.js'); disp.dispatch('remediation.created', { task }).catch(() => {}); } catch {}
-  try { const audit: any = await import('../audit/routes.js'); audit.appendAudit({ action: 'remediation.created', targetType: 'remediation', targetId: task.id, afterJson: { action, deviceId } }); } catch {}
-  res.status(201).json({ task });
+  const isSqlite = isSqliteUrl();
+  const data = await withDb(async () => {
+    const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
+    const tenantId = tenant?.id || 't_default';
+    const task: any = await prisma.remediationTask.create({
+      data: {
+        tenantId,
+        deviceId,
+        findingId,
+        action,
+        paramsJson: (isSqlite ? JSON.stringify(params) : params) as any,
+        payloadHash,
+        signature: 'stub_sig_' + payloadHash.slice(7,11),
+        status: 'pending_approval',
+        dryRun: !!dryRun,
+      } as any,
+    });
+    const mapped = { ...task, paramsJson: parseJsonField(task.paramsJson), resultJson: parseJsonField(task.resultJson), rollbackJson: parseJsonField(task.rollbackJson), createdAt: task.createdAt.toISOString(), updatedAt: task.updatedAt.toISOString() };
+    try { const disp: any = await import('../integration/dispatcher.js'); disp.dispatch('remediation.created', { task: mapped }).catch(() => {}); } catch {}
+    try { const audit: any = await import('../audit/routes.js'); audit.appendAudit({ action: 'remediation.created', targetType: 'remediation', targetId: mapped.id, afterJson: { action, deviceId } }); } catch {}
+    return { task: mapped, source: 'db' };
+  }, async () => {
+    const task = {
+      id: 't_' + Math.random().toString(36).slice(2,8),
+      tenantId: 't_default',
+      deviceId, findingId, action,
+      paramsJson: params,
+      payloadHash,
+      signature: 'stub_sig_' + payloadHash.slice(7,11),
+      status: 'pending_approval' as TaskStatus,
+      dryRun: !!dryRun,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    tasks.push(task);
+    try { const disp: any = await import('../integration/dispatcher.js'); disp.dispatch('remediation.created', { task }).catch(() => {}); } catch {}
+    try { const audit: any = await import('../audit/routes.js'); audit.appendAudit({ action: 'remediation.created', targetType: 'remediation', targetId: task.id, afterJson: { action, deviceId } }); } catch {}
+    return { task, source: 'fallback' };
+  });
+  res.status(201).json(data);
 });
 
 remediationRouter.post('/:id/approve', async (req, res) => {

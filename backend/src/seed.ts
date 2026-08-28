@@ -112,6 +112,45 @@ async function seed() {
     }
   }
 
+  // Real findings — not hardcoded in routes, but seeded in DB from correlation
+  // These match the fallback demo findings but are now in DB (real data)
+  const { computeRiskScore, computeSlaDue } = await import('./lib/risk.js');
+  const deviceMap = new Map<string, string>();
+  const allDevices: any[] = await prisma.device.findMany({ where: { tenantId: tenant.id } });
+  for (const d of allDevices) deviceMap.set(d.hostname, d.id);
+  const vulnMap = new Map<string, any>();
+  const allVulns: any[] = await prisma.vulnerability.findMany();
+  for (const v of allVulns) vulnMap.set(v.cveId, v);
+
+  const findingsSeed = [
+    { deviceHost: 'WKS-012', cveId: 'CVE-2024-38193', status: 'open', evidence: { osVersion: '10.0.19045', missingKb: 'KB5040442' } },
+    { deviceHost: 'SRV-DB01', cveId: 'CVE-2023-44487', status: 'triaged', evidence: { service: 'nginx 1.18.0', cpe: 'cpe:2.3:a:nginx:nginx:1.18.0:*' } },
+    { deviceHost: 'ubuntu-web01', cveId: 'CVE-2024-3094', status: 'open', evidence: { pkg: 'xz-utils 5.4.1', fixedVersion: '5.4.5' } },
+    { deviceHost: 'WKS-012', cveId: 'CVE-2024-21412', status: 'open', evidence: { config: 'SmartScreen disabled' } },
+  ];
+  for (const f of findingsSeed) {
+    const deviceId = deviceMap.get(f.deviceHost);
+    const vuln = vulnMap.get(f.cveId);
+    if (!deviceId || !vuln) continue;
+    const existing = await prisma.finding.findFirst({ where: { deviceId, vulnerabilityId: vuln.id } });
+    if (existing) continue;
+    const device: any = allDevices.find(d => d.id === deviceId);
+    const risk = computeRiskScore({ cvss: vuln.cvss, isKev: vuln.kev, criticality: device?.criticality || 3 });
+    const slaDue = computeSlaDue(risk, vuln.kev, vuln.cvss);
+    await prisma.finding.create({
+      data: {
+        tenantId: tenant.id,
+        deviceId,
+        vulnerabilityId: vuln.id,
+        status: f.status,
+        riskScore: risk,
+        evidenceJson: isSqlite ? JSON.stringify(f.evidence) : f.evidence,
+        slaDue,
+      } as any,
+    });
+    console.log(`[seed] finding ${f.cveId} on ${f.deviceHost} risk ${risk}`);
+  }
+
   console.log('[seed] Done. Default logins: admin/Analyst/Operator/Auditor/Viewer @ vmr.local / <Role>123!');
 }
 

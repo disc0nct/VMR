@@ -10,6 +10,8 @@ export default function Dashboard() {
   const [tasks, setTasks] = useState<any[]>([]);
   const [devices, setDevices] = useState<any[]>([]);
   const [audit, setAudit] = useState<any[]>([]);
+  const [trends, setTrends] = useState<any>(null);
+  const [evidence, setEvidence] = useState<any>(null);
 
   useEffect(() => {
     fetch(`${API}/reports/summary`).then(r=>r.json()).then(setSummary).catch(()=>setSummary(null));
@@ -17,6 +19,14 @@ export default function Dashboard() {
     fetch(`${API}/remediations`).then(r=>r.json()).then(d=>setTasks(d.tasks||[])).catch(()=>{});
     fetch(`${API}/devices`).then(r=>r.json()).then(d=>setDevices(d.devices||[])).catch(()=>{});
     fetch(`${API}/audit`).then(r=>r.json()).then(d=>setAudit((d.events||[]).slice(0,3))).catch(()=>{});
+    fetch(`${API}/reports/trends`).then(r=>r.json()).then(setTrends).catch(()=>{});
+    // Try to fetch latest evidence for first finding's device if available
+    fetch(`${API}/remediations`).then(r=>r.json()).then(d=>{
+      const t = d.tasks?.[0];
+      if (t && t.deviceId && t.findingId) {
+        fetch(`${API}/reports/evidence/${t.deviceId}/${t.findingId}/diff`).then(r=>r.json()).then(ev=>setEvidence(ev.evidence||ev)).catch(()=>{});
+      }
+    }).catch(()=>{});
   }, []);
 
   // Real device group counts (not hardcoded)
@@ -99,13 +109,13 @@ export default function Dashboard() {
 
           <div className="grid grid-cols-1 xl:grid-cols-3 gap-4">
             <div className="xl:col-span-2 space-y-4">
-              <RiskBurndown />
+              <RiskBurndown trends={trends || summary} />
               <FindingStream findings={findings} />
             </div>
             <div className="space-y-4">
-              <KevCountdown />
+              <KevCountdown findings={findings} />
               <RemediationKanban tasks={tasks} />
-              <EvidenceDiff />
+              <EvidenceDiff evidence={evidence} />
             </div>
           </div>
 
