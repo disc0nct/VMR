@@ -51,11 +51,9 @@ export async function storeEvidence(rec: EvidenceRecord): Promise<{ prePath: str
   };
   await fs.promises.writeFile(diffPath, JSON.stringify(diff, null, 2), 'utf8');
 
-  // Try MinIO if configured
+  // Try MinIO if configured (now installed as @aws-sdk/client-s3 for smooth on-prem S3/MinIO)
   if (S3_ENDPOINT) {
     try {
-      // Lazy import to avoid hard dep — ts-ignore because @aws-sdk/client-s3 is optional for on-prem local-only mode
-      // @ts-ignore
       const { S3Client, PutObjectCommand }: any = await import('@aws-sdk/client-s3').catch(() => ({ S3Client: null }));
       if (S3Client) {
         const client = new S3Client({ endpoint: S3_ENDPOINT, region: 'us-east-1', credentials: { accessKeyId: process.env.S3_ACCESS_KEY || 'vmr', secretAccessKey: process.env.S3_SECRET_KEY || 'vmrminio123' }, forcePathStyle: true });
