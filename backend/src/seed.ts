@@ -96,7 +96,8 @@ async function seed() {
     console.log(`[seed] vuln ${v.cveId} kev=${v.kev}`);
   }
 
-  // policies
+  // policies — handle both postgres Json and sqlite String (file: URL)
+  const isSqlite = (process.env.DATABASE_URL || '').startsWith('file:');
   const policies = [
     { type: 'scan_freq', name: 'Critical daily', configJson: { group: 'servers', cron: '0 2 * * *', criticality: 4 } },
     { type: 'sla', name: 'Default SLA', configJson: { kev: '24h', critical: '7d', high: '14d', medium: '30d' } },
@@ -105,7 +106,10 @@ async function seed() {
   ];
   for (const p of policies) {
     const existing = await prisma.policy.findFirst({ where: { tenantId: tenant.id, type: p.type, name: p.name } });
-    if (!existing) await prisma.policy.create({ data: { tenantId: tenant.id, type: p.type, name: p.name, configJson: p.configJson } });
+    if (!existing) {
+      const data: any = { tenantId: tenant.id, type: p.type, name: p.name, configJson: isSqlite ? JSON.stringify(p.configJson) : p.configJson };
+      await prisma.policy.create({ data });
+    }
   }
 
   console.log('[seed] Done. Default logins: admin/Analyst/Operator/Auditor/Viewer @ vmr.local / <Role>123!');

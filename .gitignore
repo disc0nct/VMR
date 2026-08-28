@@ -13,7 +13,10 @@ agent/collector/__pycache__/
 agent/collector/venv/
 agent/supervisor/bin/
 backend/prisma/migrations/
+backend/prisma/dev.db
+backend/prisma/dev.db-journal
 backend/data/
+*.bak
 frontend/tsconfig.tsbuildinfo
 frontend/.next/
 backend/dist/

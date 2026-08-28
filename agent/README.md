@@ -11,15 +11,27 @@ sudo vmr-agent --config /etc/vmr/config.json
 VMR_DEVICE_ID=dev_001 ./vmr-agent --config ./config.json
 ```
 
-## Install (Windows)
+## Install (Windows) — Native, no WSL
 ```powershell
-msiexec /i vmr-agent.msi ENROLL_TOKEN=xxx SERVER_URL=https://vmr.local:3001
-Start-Service vmr-agent
+# No MSI needed for dev — run collector directly (Windows-native)
+python agent/collector/collect.py > inventory.json
+# Supervisor (Go) is optional on Windows dev; if Go is installed:
+# go run ./agent/supervisor --config agent/supervisor/config.json
+# Or build: go build -o vmr-agent.exe ./agent/supervisor
+# Then enroll:
+# msiexec /i vmr-agent.msi ENROLL_TOKEN=xxx SERVER_URL=https://vmr.local:3001
+# Start-Service vmr-agent
 ```
 
-## Collectors
-- OS, software (dpkg/rpm or registry), ports (ss/netstat), services (systemctl/sc), certs, CIS checks
-- Run manually: `python3 collector/collect.py | jq .`
+## Collectors (Windows-native, no Linux)
+- OS, software (Windows `Uninstall` registry + `dpkg/rpm` on Linux), ports (`netstat`/`ss`), services (`sc`/`systemctl`), certs, CIS checks
+- Run manually on **Windows** (no WSL):
+```powershell
+python agent/collector/collect.py
+# or
+py agent/collector/collect.py
+```
+- Run on Linux/macOS: `python3 agent/collector/collect.py | jq .`
 
 ## Security
 - Enrollment: OTK JWT (15m) → CSR → device cert (mTLS)
