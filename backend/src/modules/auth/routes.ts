@@ -15,7 +15,7 @@ const users: any[] = [
 ];
 
 authRouter.post('/login', async (req, res) => {
-  const schema = z.object({ email: z.string().email(), password: z.string().min(6) });
+  const schema = z.object({ email: z.string().email(), password: z.string().min(1) });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.issues });
   const { email, password } = parsed.data;

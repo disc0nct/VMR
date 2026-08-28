@@ -13,5 +13,8 @@ agent/collector/__pycache__/
 agent/collector/venv/
 agent/supervisor/bin/
 backend/prisma/migrations/
+frontend/tsconfig.tsbuildinfo
+frontend/.next/
+backend/dist/
 .DS_Store
 Thumbs.db
