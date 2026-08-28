@@ -1,26 +1,58 @@
 "use client";
 import { useState } from "react";
+import { useRouter } from "next/navigation";
 export default function Login() {
+  const router = useRouter();
   const [email, setEmail] = useState("admin@vmr.local");
   const [password, setPassword] = useState("Admin123!");
   const [msg, setMsg] = useState("");
+  const [loading, setLoading] = useState(false);
   async function submit(e: React.FormEvent) {
     e.preventDefault();
-    const r = await fetch((process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1") + "/auth/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ email, password }) });
-    const j = await r.json();
-    setMsg(r.ok ? `Token: ${j.token.slice(0,24)}… role=${j.user.role}` : `Error: ${JSON.stringify(j)}`);
-    if (r.ok) localStorage.setItem("vmr_token", j.token);
+    setLoading(true);
+    setMsg("");
+    const api = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1").replace(/\/$/, "");
+    try {
+      const r = await fetch(`${api}/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email, password }),
+        credentials: "include",
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        const err = j.error ? (typeof j.error === "string" ? j.error : JSON.stringify(j.error)) : `HTTP ${r.status}`;
+        setMsg(`Login failed: ${err}`);
+        // Helpful hint for Windows users
+        if (r.status === 401) setMsg(`Login failed: Invalid credentials — try admin@vmr.local / Admin123! (seeded in DB)`);
+        if (r.status === 0 || !r.status) setMsg(`Cannot reach API at ${api} — is backend running on :3001? Run run-windows.bat`);
+        return;
+      }
+      // Success — store real token and user (not hardcoded)
+      localStorage.setItem("vmr_token", j.token);
+      localStorage.setItem("vmr_user", JSON.stringify(j.user));
+      // Also set a cookie for middleware if needed
+      document.cookie = `vmr_token=${j.token}; path=/; max-age=28800`;
+      setMsg(`Welcome ${j.user.role} ${j.user.email} — redirecting...`);
+      setTimeout(() => router.push("/"), 600);
+    } catch (err: any) {
+      setMsg(`Network error: ${String(err).slice(0,120)} — is backend on :3001? Check run-windows.bat`);
+    } finally {
+      setLoading(false);
+    }
   }
   return (
     <div className="min-h-screen flex items-center justify-center bg-slate0 p-4">
       <form onSubmit={submit} className="w-full max-w-sm border border-slate2 bg-slate1 rounded-lg p-6 space-y-4">
         <div className="display text-xl font-bold">VMR Sign in <span className="text-teal0">on-prem</span></div>
         <div className="mono text-xs text-white/50">RBAC: SuperAdmin / Analyst / Operator / Auditor / Viewer + MFA</div>
-        <input value={email} onChange={e=>setEmail(e.target.value)} placeholder="email" className="w-full bg-slate0 border border-slate2 rounded px-3 py-2 mono text-sm" />
-        <input value={password} type="password" onChange={e=>setPassword(e.target.value)} placeholder="password" className="w-full bg-slate0 border border-slate2 rounded px-3 py-2 mono text-sm" />
-        <button className="w-full bg-teal0 text-slate0 py-2 rounded font-semibold">Sign in</button>
-        <div className="mono text-xs text-white/60 break-all">{msg}</div>
-        <div className="mono text-xs text-white/30">Demo: admin@vmr.local / Admin123! ; analyst@vmr.local / Analyst123! ; operator@vmr.local / Operator123!</div>
+        <div className="mono text-[11px] text-amber0 bg-amber0/10 border border-amber0/20 rounded px-2 py-1">Real DB auth — no hardcoded bypass. Seeded users are in SQLite at backend/prisma/dev.db</div>
+        <input value={email} onChange={e=>setEmail(e.target.value)} placeholder="email" autoComplete="email" required className="w-full bg-slate0 border border-slate2 rounded px-3 py-2 mono text-sm focus:border-teal0 outline-none" />
+        <input value={password} type="password" onChange={e=>setPassword(e.target.value)} placeholder="password" autoComplete="current-password" required className="w-full bg-slate0 border border-slate2 rounded px-3 py-2 mono text-sm focus:border-teal0 outline-none" />
+        <button disabled={loading} className={`w-full py-2 rounded font-semibold transition ${loading ? "bg-slate2 text-white/50 cursor-not-allowed" : "bg-teal0 text-slate0 hover:bg-teal0/90"}`}>{loading ? "Signing in…" : "Sign in"}</button>
+        {msg && <div className={`mono text-xs break-all px-2 py-1 rounded border ${msg.includes("Welcome") ? "bg-teal0/10 border-teal0/30 text-teal0" : "bg-vermilion/10 border-vermilion/30 text-vermilion"}`}>{msg}</div>}
+        <div className="mono text-xs text-white/30 leading-relaxed">Real logins (from DB):<br/>admin@vmr.local / Admin123! (SuperAdmin)<br/>analyst@vmr.local / Analyst123! • operator@vmr.local / Operator123!<br/>auditor@vmr.local / Auditor123! • viewer@vmr.local / Viewer123!<br/><span className="text-white/20">If login fails, run: Set-Location backend; npx tsx src/seed.ts</span></div>
+        <a href="/" className="mono text-xs text-teal0 hover:underline block text-center">← Back to console (guest view)</a>
       </form>
     </div>
   );

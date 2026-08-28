@@ -22,9 +22,15 @@ import { errorHandler } from './middleware/errorHandler.js';
 const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
 
 export const app = express();
-app.use(helmet());
-app.use(cors({ origin: process.env.CORS_ORIGIN || '*', credentials: true }));
+app.use(helmet({ crossOriginEmbedderPolicy: false }));
+// CORS: allow any origin in dev (reflects request origin when credentials true), or split CORS_ORIGIN list in prod
+const corsOrigin = process.env.CORS_ORIGIN
+  ? process.env.CORS_ORIGIN.split(',').map(s => s.trim()).filter(Boolean)
+  : true; // true = reflect request origin (works with credentials)
+app.use(cors({ origin: corsOrigin as any, credentials: true }));
 app.use(express.json({ limit: '10mb' }));
+// Handle preflight quickly
+app.options('*', cors({ origin: corsOrigin as any, credentials: true }));
 app.use(pinoHttp({ logger }));
 app.use(morgan('combined'));
 app.use(rateLimitMiddleware);
