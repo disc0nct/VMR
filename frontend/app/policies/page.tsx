@@ -17,9 +17,38 @@ export default function PoliciesPage() {
   const canCreate = can("create_policy");
   const canDelete = can("delete_policy");
 
+  // Platform settings
+  const [autoRem, setAutoRem] = useState<boolean>(false);
+  const [autoRemLoading, setAutoRemLoading] = useState(true);
+  const [autoRemMsg, setAutoRemMsg] = useState("");
+
+  function loadSettings() {
+    const t = localStorage.getItem("vmr_token");
+    fetch(`${API}/settings`, { headers: t ? { Authorization: `Bearer ${t}` } : {} }).then(r=>r.json()).then(d=>{
+      if (d.settings) setAutoRem(d.settings.auto_remediation_enabled === "true");
+      setAutoRemLoading(false);
+    }).catch(()=>setAutoRemLoading(false));
+  }
+
+  async function toggleAutoRem() {
+    const newVal = !autoRem;
+    setAutoRem(newVal); // optimistic
+    const t = localStorage.getItem("vmr_token");
+    const r = await fetch(`${API}/settings`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) },
+      body: JSON.stringify({ key: "auto_remediation_enabled", value: newVal ? "true" : "false" }),
+    });
+    const j = await r.json();
+    if (!r.ok) { setAutoRem(!newVal); setAutoRemMsg(`Failed: ${JSON.stringify(j.error).slice(0,120)}`); }
+    else setAutoRemMsg(`Auto-remediation ${newVal ? "ENABLED" : "DISABLED"}`);
+    setTimeout(() => setAutoRemMsg(""), 3000);
+  }
+
   function load() {
-    fetch(`${API}/policies`).then(r=>r.json()).then(d=>setPolicies(d.policies||[])).catch(()=>setMsg("Cannot reach API — is backend on :3001? Run run-windows.ps1"));
+    fetch(`${API}/policies`).then(r=>r.json()).then(d=>setPolicies(d.policies||[])).catch(()=>setMsg("Cannot reach API — is backend on :3001?"));
     fetch(`${API}/scans`).then(r=>r.json()).then(d=>setScans((d.scans||[]).slice(0,10))).catch(()=>{});
+    loadSettings();
   }
   useEffect(load, []);
 
@@ -65,6 +94,32 @@ export default function PoliciesPage() {
       <div className="flex justify-between items-center"><a href="/" className="mono text-xs text-teal0 hover:underline">← Back to console</a><ThemeToggle /></div>
       <div className="display text-xl font-bold">POLICIES & SCANS <span className="mono text-xs bg-slate2 px-1.5 py-0.5 rounded">{policies.length}</span></div>
       {msg && <div className="mono text-xs bg-slate1 border border-slate2 rounded px-3 py-2">{msg}</div>}
+
+      {/* Platform Settings — Auto-remediation toggle */}
+      <div className={`border rounded-lg p-4 space-y-2 ${autoRem ? 'border-teal0/40 bg-teal0/5' : 'border-slate2 bg-slate1'}`}>
+        <div className="text-sm font-semibold flex items-center gap-2">⚙ PLATFORM SETTINGS — AUTO-REMEDIATION</div>
+        <div className="flex items-center justify-between gap-4 flex-wrap">
+          <div className="flex-1 min-w-[200px]">
+            <div className="text-xs text-white/60">When <b>ON</b>: vulnerable packages are <b>automatically patched</b> (apt upgrade, winget upgrade, wusa) on agents after each scan cycle, based on the <span className="mono text-teal0">auto_remediate</span> policy risk threshold. When <b>OFF</b>: findings are created but no remediation tasks are dispatched — you must manually approve each one.</div>
+            {autoRemMsg && <div className="mono text-xs mt-1 text-teal0">{autoRemMsg}</div>}
+          </div>
+          <div className="flex items-center gap-3 shrink-0">
+            <span className={`mono text-xs px-2 py-1 rounded font-semibold ${autoRem ? 'bg-teal0 text-slate0' : 'bg-slate2 text-white/40'}`}>
+              {autoRemLoading ? '…' : autoRem ? 'ON' : 'OFF'}
+            </span>
+            <button
+              onClick={toggleAutoRem}
+              disabled={autoRemLoading}
+              role="switch"
+              aria-checked={autoRem}
+              className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors focus-visible:ring-2 focus-visible:ring-teal0 focus-visible:ring-offset-2 ${autoRem ? 'bg-teal0' : 'bg-slate2'}`}
+            >
+              <span className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${autoRem ? 'translate-x-6' : 'translate-x-1'}`} />
+            </button>
+          </div>
+        </div>
+        {autoRem && <div className="mono text-[11px] text-amber0 bg-amber0/10 border border-amber0/20 rounded px-2 py-1">⚠ Auto-remediation is ACTIVE — agents will execute package updates automatically. Ensure maintenance windows and rollback are configured.</div>}
+      </div>
 
       <form onSubmit={create} className="border border-slate2 rounded-lg bg-slate1 p-4 space-y-2">
         <div className="text-sm font-semibold">Create policy (real — drives scan/SLA/window/auto-remediation behavior)</div>

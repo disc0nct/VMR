@@ -18,6 +18,7 @@ import { integrationRouter } from './modules/integration/routes.js';
 import { intelRouter } from './modules/intel/routes.js';
 import { agentRouter } from './modules/agent/routes.js';
 import { usersRouter } from './modules/users/routes.js';
+import { settingsRouter } from './modules/settings/routes.js';
 import { rateLimitMiddleware } from './middleware/rateLimit.js';
 import { errorHandler } from './middleware/errorHandler.js';
 import { authRequired, requireRole } from './middleware/auth.js';
@@ -82,6 +83,8 @@ app.use('/api/v1/intel', intelRouter);
 app.use('/api/v1/agent', agentRouter);
 // Users management — SuperAdmin only
 app.use('/api/v1/users', authRequired, requireRole('SuperAdmin'), usersRouter);
+// Platform settings — all authenticated users can read, SuperAdmin only for writes
+app.use('/api/v1/settings', settingsRouter);
 
 // agent compatibility (legacy)
 app.use('/api/v1/agents', inventoryRouter);

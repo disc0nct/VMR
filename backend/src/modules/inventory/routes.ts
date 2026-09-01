@@ -145,8 +145,13 @@ inventoryRouter.post('/:id/inventory', async (req, res) => {
                 const { appendAudit } = await import('../audit/routes.js');
                 await appendAudit({ action: 'finding.discovered', targetType: 'finding', targetId: createdFinding.id, afterJson: { cve: v.cveId, host: updated.hostname, software: `${s.name} ${s.version}`, risk } });
               } catch {}
-              // Auto-remediation check (if policy enabled and risk >= threshold)
+              // Auto-remediation check (global toggle + policy enabled + risk >= threshold)
               try {
+                const { isAutoRemediationEnabled } = await import('../settings/routes.js');
+                const globalEnabled = await isAutoRemediationEnabled();
+                if (!globalEnabled) {
+                  // Auto-remediation is globally disabled — skip
+                } else {
                 const pol: any = await prisma.policy.findFirst({ where: { type: 'auto_remediate', enabled: true } });
                 if (pol) {
                   const cfg: any = typeof pol.configJson === 'string' ? JSON.parse(pol.configJson) : pol.configJson;
@@ -170,6 +175,7 @@ inventoryRouter.post('/:id/inventory', async (req, res) => {
                       } as any,
                     });
                   }
+                }
                 }
               } catch {}
             }
