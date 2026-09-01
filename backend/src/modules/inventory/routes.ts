@@ -77,6 +77,16 @@ const inventorySchema = z.object({
     software: z.array(z.object({ name: z.string(), version: z.string(), vendor: z.string().optional(), cpe: z.string().optional() })).optional(),
     ports: z.array(z.object({ port: z.number(), protocol: z.string(), state: z.string() })).optional(),
     services: z.array(z.object({ name: z.string(), status: z.string() })).optional(),
+    // Optional enrichment collectors (gracefully skipped when absent)
+    trivy: z.array(z.object({
+      cve: z.string(), pkg: z.string().optional(), installed: z.string().optional(), fixed: z.string().optional(),
+      cvss: z.number().nullable().optional(), severity: z.string().optional(), title: z.string().optional(), target: z.string().optional(),
+    })).optional(),
+    osquery: z.object({
+      software: z.array(z.record(z.any())).optional(),
+      ports: z.array(z.record(z.any())).optional(),
+      services: z.array(z.record(z.any())).optional(),
+    }).passthrough().optional(),
   }).optional(),
 });
 
@@ -167,6 +177,65 @@ inventoryRouter.post('/:id/inventory', async (req, res) => {
         }
       } catch (e) {
         console.warn('[inventory] correlation failed', String(e).slice(0, 150));
+      }
+    }
+    // Trivy scanner results: ingest real CVEs (auto-upsert Vulnerability) + findings — no hardcoded rules
+    const trivy = (parsed.data.collectors as any)?.trivy;
+    if (Array.isArray(trivy) && trivy.length) {
+      try {
+        const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
+        const tenantId = tenant?.id || updated.tenantId;
+        const isSqlite = isSqliteUrl();
+        for (const tv of trivy.slice(0, 200)) {
+          if (!tv?.cve || !/^CVE-/i.test(String(tv.cve))) continue;
+          const cveId = String(tv.cve).toUpperCase();
+          const cvss = typeof tv.cvss === 'number' ? tv.cvss : null;
+          const existingVuln = await prisma.vulnerability.findUnique({ where: { cveId } });
+          // Preserve existing aliases; add pkg name as a new alias (never clobber the matcher)
+          const aliasSet = new Set(String(existingVuln?.aliases || '').split(',').map(s => s.trim()).filter(Boolean));
+          if (tv.pkg) aliasSet.add(String(tv.pkg).toLowerCase());
+          aliasSet.add('trivy');
+          const aliases = [...aliasSet].join(',');
+          const vuln = await prisma.vulnerability.upsert({
+            where: { cveId },
+            update: { cvss: cvss ?? undefined, description: tv.title ? String(tv.title).slice(0, 500) : undefined, fixedVersion: tv.fixed ? String(tv.fixed) : undefined, aliases },
+            create: { cveId, cvss, kev: false, description: tv.title ? String(tv.title).slice(0, 500) : `Trivy: ${tv.pkg}`, fixedVersion: tv.fixed ? String(tv.fixed) : undefined, aliases },
+          });
+          const existingFinding = await prisma.finding.findFirst({ where: { deviceId: updated.id, vulnerabilityId: vuln.id } });
+          if (!existingFinding) {
+            const risk = computeRiskScore({ cvss: cvss ?? (vuln.cvss as any), isKev: vuln.kev, criticality: updated.criticality || 3 });
+            const slaDue = computeSlaDue(risk, vuln.kev, cvss ?? (vuln.cvss as any));
+            const evidence: any = { scanner: 'trivy', pkg: tv.pkg, installed: tv.installed, fixed: tv.fixed, severity: tv.severity, target: tv.target };
+            const createdFinding: any = await prisma.finding.create({
+              data: {
+                tenantId, deviceId: updated.id, vulnerabilityId: vuln.id, status: 'open', riskScore: risk,
+                evidenceJson: isSqlite ? JSON.stringify(evidence) : evidence, slaDue,
+              } as any,
+            });
+            try { const a: any = await import('../audit/routes.js'); await a.appendAudit({ action: 'finding.discovered', targetType: 'finding', targetId: createdFinding.id, afterJson: { cve: cveId, scanner: 'trivy', host: updated.hostname, pkg: tv.pkg, risk } }); } catch {}
+          }
+        }
+      } catch (e) {
+        console.warn('[inventory] trivy ingest failed', String(e).slice(0, 150));
+      }
+    }
+    // osquery enrichment: merge software results into inventory
+    const oq = (parsed.data.collectors as any)?.osquery;
+    if (oq && Array.isArray(oq.software)) {
+      try {
+        for (const s of oq.software.slice(0, 500)) {
+          if (!s?.name) continue;
+          const existing = await prisma.software.findFirst({ where: { deviceId: updated.id, name: String(s.name) } });
+          if (existing) {
+            if (s.version && existing.version !== String(s.version)) {
+              await prisma.software.update({ where: { id: existing.id }, data: { version: String(s.version) } });
+            }
+          } else {
+            await prisma.software.create({ data: { deviceId: updated.id, name: String(s.name).slice(0, 200), version: String(s.version || '0'), vendor: s.vendor ? String(s.vendor).slice(0, 100) : 'osquery' } });
+          }
+        }
+      } catch (e) {
+        console.warn('[inventory] osquery merge failed', String(e).slice(0, 150));
       }
     }
     if (parsed.data.ipAddress) {

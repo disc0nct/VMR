@@ -179,6 +179,115 @@ func runCmd(timeout time.Duration, name string, args ...string) (string, int) {
 	}
 }
 
+// --- Trivy scan (optional; graceful when binary absent) ---
+// Runs `trivy fs --format json --scanners vuln <root>` and extracts Results[].Vulnerabilities.
+// Output JSON appended to inventory as collectors.trivy: [{cve, pkg, installed, fixed, cvss, severity, title}]
+func runTrivy(cfg Config) []map[string]interface{} {
+	trivyBin := os.Getenv("VMR_TRIVY_PATH")
+	if trivyBin == "" {
+		trivyBin = "trivy"
+	}
+	if _, err := exec.LookPath(trivyBin); err != nil {
+		log.Printf("trivy not found (optional) — skipping local scan")
+		return nil
+	}
+	root := cfg.DataDir
+	if runtime.GOOS == "windows" {
+		root = `C:\`
+	} else {
+		root = "/"
+	}
+	out, code := runCmd(20*time.Minute, trivyBin, "fs", "--format", "json", "--scanners", "vuln", "--quiet", root)
+	if code != 0 {
+		log.Printf("trivy exited %d — skipping", code)
+		return nil
+	}
+	var parsed struct {
+		Results []struct {
+			Target          string `json:"Target"`
+			Vulnerabilities []struct {
+				VulnerabilityID  string  `json:"VulnerabilityID"`
+				PkgName          string  `json:"PkgName"`
+				InstalledVersion string  `json:"InstalledVersion"`
+				FixedVersion     string  `json:"FixedVersion"`
+				Title            string  `json:"Title"`
+				Severity         string  `json:"Severity"`
+				CVSS             map[string]struct {
+					V3Score float64 `json:"V3Score"`
+				} `json:"CVSS"`
+			} `json:"Vulnerabilities"`
+		} `json:"Results"`
+	}
+	if err := json.Unmarshal([]byte(out), &parsed); err != nil {
+		log.Printf("trivy parse: %v", err)
+		return nil
+	}
+	var vulns []map[string]interface{}
+	for _, r := range parsed.Results {
+		for _, v := range r.Vulnerabilities {
+			score := 0.0
+			for _, src := range v.CVSS {
+				if src.V3Score > score {
+					score = src.V3Score
+				}
+			}
+			vulns = append(vulns, map[string]interface{}{
+				"cve": v.VulnerabilityID, "pkg": v.PkgName, "installed": v.InstalledVersion,
+				"fixed": v.FixedVersion, "cvss": score, "severity": v.Severity, "title": v.Title,
+				"target": r.Target,
+			})
+		}
+	}
+	log.Printf("trivy: %d vulnerabilities detected", len(vulns))
+	return vulns
+}
+
+// --- osquery collector (optional; graceful when binary absent) ---
+// Runs `osqueryd -S --json <query pack>`; merges results into software inventory.
+func runOsquery() (map[string]interface{}, bool) {
+	bin := os.Getenv("VMR_OSQUERY_PATH")
+	if bin == "" {
+		bin = "osqueryi"
+	}
+	if _, err := exec.LookPath(bin); err != nil {
+		bin = "osqueryd"
+		if _, err2 := exec.LookPath(bin); err2 != nil {
+			log.Printf("osquery not found (optional) — skipping enrichment")
+			return nil, false
+		}
+	}
+	// Software + listening ports + kernel in one batch (each query returns a JSON array)
+	queries := map[string]string{
+		"software": "SELECT name AS name, version AS version, 'osquery' AS vendor FROM programs" +
+			mapOsqueryFallback(),
+		"ports":    "SELECT port, protocol, address FROM listening_ports WHERE port NOT IN (0)",
+		"services": "SELECT display_name AS name, status AS status FROM services WHERE status='RUNNING'",
+	}
+	results := map[string]interface{}{}
+	for key, q := range queries {
+		out, code := runCmd(60*time.Second, bin, "-S", "--json", q)
+		if code != 0 {
+			continue
+		}
+		var arr []map[string]interface{}
+		if err := json.Unmarshal([]byte(out), &arr); err == nil {
+			results[key] = arr
+		}
+	}
+	if len(results) == 0 {
+		return nil, false
+	}
+	return results, true
+}
+
+func mapOsqueryFallback() string {
+	// On Linux, `programs` is Windows-only; use deb/rpm tables instead
+	if runtime.GOOS == "windows" {
+		return ""
+	}
+	return " OR name IN (SELECT name FROM deb_packages) OR name IN (SELECT name FROM rpm_packages)"
+}
+
 // --- Collector with watchdog ---
 func collectInventory(cfg Config) map[string]interface{} {
 	cp := collectorPath(cfg)
@@ -215,6 +324,15 @@ func collectInventory(cfg Config) map[string]interface{} {
 	if err := json.Unmarshal(out.Bytes(), &data); err != nil {
 		log.Printf("unmarshal: %v", err)
 		return map[string]interface{}{"raw": out.String()}
+	}
+	// Enrich with optional collectors: trivy vuln scan + osquery inventory
+	if collectors, ok := data["collectors"].(map[string]interface{}); ok {
+		if trivy := runTrivy(cfg); trivy != nil {
+			collectors["trivy"] = trivy
+		}
+		if oq, ok := runOsquery(); ok {
+			collectors["osquery"] = oq
+		}
 	}
 	return data
 }
@@ -276,7 +394,7 @@ func execute(cfg Config, deviceID, action string, params map[string]interface{},
 	log.Printf("executing %s on %s", action, runtime.GOOS)
 	switch runtime.GOOS {
 	case "windows":
-		stdout, exitCode = execWindows(action, pkg, kb, name, svc, regKey, regValue, regData, regType, port, dirFW, script)
+		stdout, exitCode = execWindows(action, pkg, kb, name, svc, regKey, regValue, regData, regType, port, dirFW, script, params)
 	default: // linux
 		stdout, exitCode = execLinux(action, pkg, name, svc, port, script)
 	}
@@ -303,7 +421,7 @@ func truncate(s string, n int) string {
 	return s[:n] + "…"
 }
 
-func execWindows(action, pkg, kb, name, svc, regKey, regValue, regData, regType, port, dirFW, script string) (string, int) {
+func execWindows(action, pkg, kb, name, svc, regKey, regValue, regData, regType, port, dirFW, script string, params map[string]interface{}) (string, int) {
 	switch action {
 	case "patch_install":
 		if kb == "" {
@@ -355,9 +473,9 @@ func execWindows(action, pkg, kb, name, svc, regKey, regValue, regData, regType,
 	case "config_hardening":
 		// SmartScreen ON as CIS baseline example, extendable via params
 		if regKey == "" {
-			return runCmd(5*time.Minute, "powershell", "-NoProfile", "-Command",
-				"Set-MpPreference -EnableNetworkProtection Enabled; Set-MpPreference -DisableRealtimeMonitoring $false; 'hardening applied'"),
-				0
+			out, code := runCmd(5*time.Minute, "powershell", "-NoProfile", "-Command",
+				"Set-MpPreference -EnableNetworkProtection Enabled; Set-MpPreference -DisableRealtimeMonitoring $false; 'hardening applied'")
+			return out, code
 		}
 		return runCmd(5*time.Minute, "reg", "add", regKey, "/v", regValue, "/t", regType, "/d", regData, "/f")
 	case "script_run_sandboxed":
