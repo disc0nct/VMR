@@ -225,9 +225,6 @@ func runTrivy(cfg Config) []map[string]interface{} {
 	var vulns []map[string]interface{}
 	for _, r := range parsed.Results {
 		for _, v := range r.Vulnerabilities {
-			if len(vulns) >= 500 {
-				break // cap at 500 highest-priority (Trivy returns sorted by severity)
-			}
 			score := 0.0
 			for _, src := range v.CVSS {
 				if src.V3Score > score {

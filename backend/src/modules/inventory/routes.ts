@@ -72,7 +72,7 @@ const inventorySchema = z.object({
   osVersion: z.string(),
   arch: z.string().optional(),
   criticality: z.number().min(1).max(4).optional(),
-  ipAddress: z.string().optional(),
+  ipAddress: z.string().nullable().optional(),
   collectors: z.object({
     software: z.array(z.object({ name: z.string(), version: z.string(), vendor: z.string().optional(), cpe: z.string().optional() })).optional(),
     ports: z.array(z.record(z.any())).optional(),
@@ -179,61 +179,130 @@ inventoryRouter.post('/:id/inventory', async (req, res) => {
         console.warn('[inventory] correlation failed', String(e).slice(0, 150));
       }
     }
-    // Trivy scanner results: ingest real CVEs (auto-upsert Vulnerability) + findings — no hardcoded rules
+    // Trivy scanner results: batch-ingest ALL CVEs (auto-upsert Vulnerability) + findings
     const trivy = (parsed.data.collectors as any)?.trivy;
     if (Array.isArray(trivy) && trivy.length) {
       try {
         const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
         const tenantId = tenant?.id || updated.tenantId;
         const isSqlite = isSqliteUrl();
-        for (const tv of trivy.slice(0, 200)) {
+
+        // 1. Normalize: dedupe by CVE, validate
+        const trivyMap = new Map<string, any>();
+        for (const tv of trivy) {
           if (!tv?.cve || !/^CVE-/i.test(String(tv.cve))) continue;
           const cveId = String(tv.cve).toUpperCase();
-          const cvss = typeof tv.cvss === 'number' ? tv.cvss : null;
-          const existingVuln = await prisma.vulnerability.findUnique({ where: { cveId } });
-          // Preserve existing aliases; add pkg name as a new alias (never clobber the matcher)
-          const aliasSet = new Set(String(existingVuln?.aliases || '').split(',').map(s => s.trim()).filter(Boolean));
-          if (tv.pkg) aliasSet.add(String(tv.pkg).toLowerCase());
-          aliasSet.add('trivy');
-          const aliases = [...aliasSet].join(',');
-          const vuln = await prisma.vulnerability.upsert({
-            where: { cveId },
-            update: { cvss: cvss ?? undefined, description: tv.title ? String(tv.title).slice(0, 500) : undefined, fixedVersion: tv.fixed ? String(tv.fixed) : undefined, aliases },
-            create: { cveId, cvss, kev: false, description: tv.title ? String(tv.title).slice(0, 500) : `Trivy: ${tv.pkg}`, fixedVersion: tv.fixed ? String(tv.fixed) : undefined, aliases },
-          });
-          const existingFinding = await prisma.finding.findFirst({ where: { deviceId: updated.id, vulnerabilityId: vuln.id } });
-          if (!existingFinding) {
-            const risk = computeRiskScore({ cvss: cvss ?? (vuln.cvss as any), isKev: vuln.kev, criticality: updated.criticality || 3 });
-            const slaDue = computeSlaDue(risk, vuln.kev, cvss ?? (vuln.cvss as any));
-            const evidence: any = { scanner: 'trivy', pkg: tv.pkg, installed: tv.installed, fixed: tv.fixed, severity: tv.severity, target: tv.target };
-            const createdFinding: any = await prisma.finding.create({
-              data: {
-                tenantId, deviceId: updated.id, vulnerabilityId: vuln.id, status: 'open', riskScore: risk,
-                evidenceJson: isSqlite ? JSON.stringify(evidence) : evidence, slaDue,
-              } as any,
-            });
-            try { const a: any = await import('../audit/routes.js'); await a.appendAudit({ action: 'finding.discovered', targetType: 'finding', targetId: createdFinding.id, afterJson: { cve: cveId, scanner: 'trivy', host: updated.hostname, pkg: tv.pkg, risk } }); } catch {}
+          // Keep the entry with the highest CVSS per CVE
+          const existing = trivyMap.get(cveId);
+          if (!existing || (typeof tv.cvss === 'number' && tv.cvss > (existing.cvss || 0))) {
+            trivyMap.set(cveId, tv);
           }
         }
+        const trivyList = [...trivyMap.values()];
+        console.log(`[trivy] ${trivyList.length} unique CVEs from agent (raw: ${trivy.length})`);
+
+        // 2. Batch-upsert Vulnerabilities (get existing ones first)
+        const cveIds = trivyList.map((tv: any) => String(tv.cve).toUpperCase());
+        const existingVulns = await prisma.vulnerability.findMany({ where: { cveId: { in: cveIds } } });
+        const existingVulnMap = new Map(existingVulns.map((v: any) => [v.cveId, v]));
+
+        // Upsert in chunks of 500 (Prisma has no bulk upsert, but this is much faster than per-item)
+        const CHUNK = 500;
+        const vulnIdMap = new Map<string, string>(); // cveId -> vuln.id
+        for (let i = 0; i < trivyList.length; i += CHUNK) {
+          const chunk = trivyList.slice(i, i + CHUNK);
+          // Separate into creates and updates
+          const toCreate: any[] = [];
+          const toUpdate: any[] = [];
+          for (const tv of chunk) {
+            const cveId = String(tv.cve).toUpperCase();
+            const cvss = typeof tv.cvss === 'number' ? tv.cvss : null;
+            const existingVuln = existingVulnMap.get(cveId);
+            if (existingVuln) {
+              // Preserve aliases, add pkg
+              const aliasSet = new Set(String(existingVuln.aliases || '').split(',').map((s: string) => s.trim()).filter(Boolean));
+              if (tv.pkg) aliasSet.add(String(tv.pkg).toLowerCase());
+              aliasSet.add('trivy');
+              const aliases = [...aliasSet].join(',');
+              toUpdate.push(prisma.vulnerability.update({
+                where: { cveId },
+                data: { cvss: cvss ?? undefined, description: tv.title ? String(tv.title).slice(0, 500) : undefined, fixedVersion: tv.fixed ? String(tv.fixed) : undefined, aliases },
+              }));
+              vulnIdMap.set(cveId, existingVuln.id);
+            } else {
+              toCreate.push(prisma.vulnerability.create({
+                data: { cveId, cvss, kev: false, description: tv.title ? String(tv.title).slice(0, 500) : `Trivy: ${tv.pkg}`, fixedVersion: tv.fixed ? String(tv.fixed) : undefined, aliases: tv.pkg ? `${String(tv.pkg).toLowerCase()},trivy` : 'trivy' },
+              }).then((v: any) => { vulnIdMap.set(cveId, v.id); return v; }).catch(() => null));
+            }
+          }
+          await Promise.all([...toUpdate, ...toCreate]);
+        }
+
+        // 3. Batch-create findings: get existing finding keys for this device, skip already-known
+        const existingFindings = await prisma.finding.findMany({
+          where: { deviceId: updated.id },
+          select: { vulnerabilityId: true },
+        });
+        const existingFindingSet = new Set(existingFindings.map((f: any) => f.vulnerabilityId));
+
+        const newFindings: any[] = [];
+        for (const tv of trivyList) {
+          const cveId = String(tv.cve).toUpperCase();
+          const vulnId = vulnIdMap.get(cveId);
+          if (!vulnId || existingFindingSet.has(vulnId)) continue;
+          const cvss = typeof tv.cvss === 'number' ? tv.cvss : null;
+          const risk = computeRiskScore({ cvss, isKev: false, criticality: updated.criticality || 3 });
+          const slaDue = computeSlaDue(risk, false, cvss);
+          const evidence: any = { scanner: 'trivy', pkg: tv.pkg, installed: tv.installed, fixed: tv.fixed, severity: tv.severity, target: tv.target };
+          newFindings.push({
+            tenantId, deviceId: updated.id, vulnerabilityId: vulnId, status: 'open', riskScore: risk,
+            evidenceJson: isSqlite ? JSON.stringify(evidence) : evidence, slaDue,
+          });
+        }
+
+        // createMany is atomic and much faster than individual creates
+        if (newFindings.length) {
+          await (prisma.finding as any).createMany({ data: newFindings });
+          console.log(`[trivy] created ${newFindings.length} new findings for ${updated.hostname} (${existingFindingSet.size} already known, ${trivyList.length} total CVEs)`);
+
+          // Single audit entry for the batch (not per-finding — 16K audit entries is wasteful)
+          try {
+            const a: any = await import('../audit/routes.js');
+            await a.appendAudit({ action: 'finding.batch_discovered', targetType: 'device', targetId: updated.id, afterJson: { scanner: 'trivy', host: updated.hostname, newFindings: newFindings.length, totalCves: trivyList.length } });
+          } catch {}
+        }
       } catch (e) {
-        console.warn('[inventory] trivy ingest failed', String(e).slice(0, 150));
+        console.warn('[inventory] trivy ingest failed', String(e).slice(0, 300));
       }
     }
-    // osquery enrichment: merge software results into inventory
+    // osquery enrichment: batch-merge software into inventory
     const oq = (parsed.data.collectors as any)?.osquery;
     if (oq && Array.isArray(oq.software)) {
       try {
-        for (const s of oq.software.slice(0, 500)) {
+        // Get existing software names for this device in one query
+        const existingSw = await prisma.software.findMany({
+          where: { deviceId: updated.id },
+          select: { id: true, name: true, version: true },
+        });
+        const existingSwMap = new Map(existingSw.map((s: any) => [s.name.toLowerCase(), s]));
+
+        const toCreate: any[] = [];
+        const toUpdate: any[] = [];
+        for (const s of oq.software) {
           if (!s?.name) continue;
-          const existing = await prisma.software.findFirst({ where: { deviceId: updated.id, name: String(s.name) } });
+          const key = String(s.name).toLowerCase();
+          const existing = existingSwMap.get(key);
           if (existing) {
             if (s.version && existing.version !== String(s.version)) {
-              await prisma.software.update({ where: { id: existing.id }, data: { version: String(s.version) } });
+              toUpdate.push(prisma.software.update({ where: { id: existing.id }, data: { version: String(s.version) } }));
             }
           } else {
-            await prisma.software.create({ data: { deviceId: updated.id, name: String(s.name).slice(0, 200), version: String(s.version || '0'), vendor: s.vendor ? String(s.vendor).slice(0, 100) : 'osquery' } });
+            toCreate.push({ deviceId: updated.id, name: String(s.name).slice(0, 200), version: String(s.version || '0'), vendor: s.vendor ? String(s.vendor).slice(0, 100) : 'osquery' });
           }
         }
+        // Batch
+        await Promise.all(toUpdate);
+        if (toCreate.length) await (prisma.software as any).createMany({ data: toCreate });
       } catch (e) {
         console.warn('[inventory] osquery merge failed', String(e).slice(0, 150));
       }
