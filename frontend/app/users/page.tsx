@@ -1,5 +1,6 @@
 "use client";
 import { useEffect, useState } from "react";
+import { ThemeToggle } from "../../components/theme-toggle";
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
 const ROLES = ["SuperAdmin","TenantAdmin","Analyst","Operator","Auditor","Viewer"];
 
@@ -43,7 +44,7 @@ export default function UsersPage() {
 
   return (
     <div className="min-h-screen bg-slate0 text-stone0 p-4 lg:p-6 space-y-4">
-      <a href="/" className="mono text-xs text-teal0 hover:underline">← Back to console</a>
+      <div className="flex justify-between items-center"><a href="/" className="mono text-xs text-teal0 hover:underline">← Back to console</a><ThemeToggle /></div>
       <div className="display text-xl font-bold">USERS & RBAC <span className="mono text-xs bg-slate2 px-1.5 py-0.5 rounded">{users.length}</span> <span className="mono text-xs text-white/40">SuperAdmin only</span></div>
       {msg && <div className="mono text-xs bg-slate1 border border-slate2 rounded px-3 py-2">{msg}</div>}
       {me?.role !== "SuperAdmin" && <div className="mono text-xs bg-amber0/10 border border-amber0/30 rounded px-3 py-2 text-amber0">You are {me?.role||"not logged in"} — create/update/delete requires SuperAdmin. Login at <a href="/login" className="underline">/login</a> as admin@vmr.local.</div>}

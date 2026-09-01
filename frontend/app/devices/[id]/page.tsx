@@ -1,5 +1,6 @@
 "use client";
 import { useEffect, useState } from "react";
+import { ThemeToggle } from "../../../components/theme-toggle";
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
 
 export default function DevicePage({ params }: { params: { id: string } }) {
@@ -16,7 +17,7 @@ export default function DevicePage({ params }: { params: { id: string } }) {
   const sw = data.software || [];
   return (
     <div className="min-h-screen bg-slate0 text-stone0 p-4 lg:p-6 space-y-4">
-      <a href="/" className="mono text-xs text-teal0 hover:underline">← Back to console</a>
+      <div className="flex justify-between items-center"><a href="/" className="mono text-xs text-teal0 hover:underline">← Back to console</a><ThemeToggle /></div>
       <div className="border border-slate2 rounded-lg bg-slate1 p-4">
         <div className="display text-xl font-bold">{d.hostname} <span className="mono text-xs bg-slate2 px-1.5 py-0.5 rounded">{d.group}</span></div>
         <div className="mono text-xs text-white/50 mt-1">{d.os} {d.osVersion} • {d.arch} • tier {d.criticality} • lastSeen {new Date(d.lastSeen).toLocaleString()}</div>

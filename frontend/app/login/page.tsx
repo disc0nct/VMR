@@ -1,6 +1,7 @@
 "use client";
 import { useState } from "react";
 import { useRouter } from "next/navigation";
+import { ThemeToggle } from "../../components/theme-toggle";
 export default function Login() {
   const router = useRouter();
   const [email, setEmail] = useState("admin@vmr.local");
@@ -38,7 +39,9 @@ export default function Login() {
     } finally { setLoading(false); }
   }
   return (
-    <div className="min-h-screen flex items-center justify-center bg-slate0 p-4">
+    <div className="min-h-screen bg-slate0 p-4">
+      <div className="max-w-sm mx-auto flex justify-end mb-2"><ThemeToggle /></div>
+      <div className="flex items-center justify-center">
       <form onSubmit={submit} className="w-full max-w-sm border border-slate2 bg-slate1 rounded-lg p-6 space-y-4">
         <div className="display text-xl font-bold">VMR Sign in <span className="text-teal0">on-prem</span></div>
         <div className="mono text-xs text-white/50">RBAC: SuperAdmin / Analyst / Operator / Auditor / Viewer + MFA</div>
@@ -51,6 +54,7 @@ export default function Login() {
         <div className="mono text-xs text-white/30 leading-relaxed">Real logins (from DB):<br/>admin@vmr.local / Admin123! (SuperAdmin)<br/>analyst@vmr.local / Analyst123! • operator@vmr.local / Operator123!<br/>auditor@vmr.local / Auditor123! • viewer@vmr.local / Viewer123!<br/><span className="text-white/20">If login fails, run: Set-Location backend; npx tsx src/seed.ts</span></div>
         <a href="/" className="mono text-xs text-teal0 hover:underline block text-center">← Back to console (guest view)</a>
       </form>
+      </div>
     </div>
   );
 }

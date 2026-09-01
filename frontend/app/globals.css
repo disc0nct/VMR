@@ -2,7 +2,46 @@
 @tailwind components;
 @tailwind utilities;
 
-:root { color-scheme: dark; }
-body { background:#020617; color:#E7E5E4; font-family: Inter, system-ui, sans-serif; }
+/*
+  VMR Forensic Tokens — dual theme via CSS variables
+  Dark is the "war room" (night ops), Light is the "clean room" (day audit)
+  Same hue identity, different luminance — signature Evidence Diff stays teal/vermilion
+*/
+:root {
+  color-scheme: light;
+  --slate0: #F1F5F9; /* page bg — concrete floor, was #020617 */
+  --slate1: #FFFFFF; /* card — evidence bag white, was #0F172A */
+  --slate2: #E2E8F0; /* border/ chip — steel, was #1E293B */
+  --stone0: #0F172A; /* primary text — was #E7E5E4, now inverted */
+  --amber0: #B45309; /* amber-700 for contrast on white, was #F59E0B */
+  --vermilion: #B91C1C; /* red-700, was #DC2626 */
+  --teal0: #0F766E; /* teal-700, was #14B8A6 */
+  --muted: 100 116 139; /* slate-500 for secondary text */
+  --muted-strong: 51 65 85; /* slate-600 */
+}
+
+html.dark {
+  color-scheme: dark;
+  --slate0: #020617;
+  --slate1: #0F172A;
+  --slate2: #1E293B;
+  --stone0: #E7E5E4;
+  --amber0: #F59E0B;
+  --vermilion: #DC2626;
+  --teal0: #14B8A6;
+  --muted: 148 163 184; /* slate-400 */
+  --muted-strong: 226 232 240; /* slate-200 */
+}
+
+body { background: var(--slate0); color: var(--stone0); font-family: Inter, system-ui, sans-serif; }
 .mono { font-family: "JetBrains Mono", monospace; }
 .display { font-family: "Space Grotesk", sans-serif; }
+
+/* Ensure Recharts tooltip adapts */
+html.dark .recharts-tooltip-wrapper { filter: none; }
+
+/* Focus ring uses teal */
+*:focus-visible { outline: 2px solid var(--teal0); outline-offset: 2px; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+}

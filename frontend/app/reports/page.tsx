@@ -1,5 +1,6 @@
 "use client";
 import { useEffect, useState } from "react";
+import { ThemeToggle } from "../../components/theme-toggle";
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
 
 export default function ReportsPage() {
@@ -16,7 +17,7 @@ export default function ReportsPage() {
   }
   return (
     <div className="min-h-screen bg-slate0 text-stone0 p-4 lg:p-6 space-y-4">
-      <a href="/" className="mono text-xs text-teal0 hover:underline">← Back</a>
+      <div className="flex justify-between items-center"><a href="/" className="mono text-xs text-teal0 hover:underline">← Back</a><ThemeToggle /></div>
       <div className="display text-xl font-bold">COMPLIANCE & REPORTING</div>
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">

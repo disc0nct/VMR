@@ -24,3 +24,5 @@ frontend/package-lock.json
 frontend/tsconfig.tsbuildinfo
 .vmr-token
 backend/prisma/postgres-init.sql
+dump.rdb
+frontend/dump.rdb

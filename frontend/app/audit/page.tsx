@@ -1,5 +1,6 @@
 "use client";
 import { useEffect, useState } from "react";
+import { ThemeToggle } from "../../components/theme-toggle";
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
 
 export default function AuditPage() {
@@ -13,7 +14,7 @@ export default function AuditPage() {
 
   return (
     <div className="min-h-screen bg-slate0 text-stone0 p-4 lg:p-6 space-y-4">
-      <a href="/" className="mono text-xs text-teal0 hover:underline">← Back</a>
+      <div className="flex justify-between items-center"><a href="/" className="mono text-xs text-teal0 hover:underline">← Back</a><ThemeToggle /></div>
       <div className="border border-slate2 rounded-lg bg-slate1 p-4 flex flex-wrap gap-3 items-center">
         <div className="display text-lg font-bold">AUDIT CHAIN <span className="mono text-xs bg-slate2 px-1.5 py-0.5 rounded">{events.length} events</span></div>
         <span className={`mono text-xs px-2 py-1 rounded ${chainValid?'bg-teal0 text-slate0':'bg-vermilion text-white'}`}>{chainValid ? 'CHAIN VALID ✓' : 'CHAIN BROKEN ✗'}</span>

@@ -1,6 +1,7 @@
 "use client";
 import { useEffect, useState } from "react";
 import { KpiCard, RiskBurndown, KevCountdown, FindingStream, RemediationKanban, EvidenceDiff, ComplianceFooter } from "../components/widgets";
+import { ThemeToggle } from "../components/theme-toggle";
 
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
 
@@ -152,6 +153,7 @@ export default function Dashboard() {
               <a href="/reports" className="border border-slate2 px-2 py-1 rounded hover:bg-slate2">Reports</a>
             </nav>
             <span className="hidden lg:inline mono text-xs border border-amber0/30 text-amber0 px-2 py-1 rounded">{kevCount} KEV • {criticalCount} Critical • {overdueCount} Overdue</span>
+            <ThemeToggle />
             {(() => {
               const u = typeof window !== "undefined" ? localStorage.getItem("vmr_user") : null;
               const token = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
