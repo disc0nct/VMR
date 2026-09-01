@@ -50,16 +50,33 @@ Default logins (seed):
 - operator@vmr.local / Operator123! (Operator)
 
 ## API (on-prem)
-- POST /api/v1/auth/login
-- POST /api/v1/enroll-token (generate OTK) → POST /api/v1/enroll {otk, csr}
-- POST /api/v1/agents/:id/heartbeat → commands[]
-- POST /api/v1/agents/:id/inventory
+- POST /api/v1/auth/login (MFA-aware: totpCode when enabled) / logout (token revoked)
+- POST /api/v1/auth/mfa/setup → mfa/enable → mfa/disable
+- POST /api/v1/enroll-token (generate OTK) → POST /api/v1/enroll {otk, csr} → real X.509 device cert
+- POST /api/v1/agents/:id/heartbeat?wait=25000 → commands[] (long-poll, sub-second push)
+- POST /api/v1/agents/:id/inventory (triggers alias-correlation → findings + auto-remediation policy check)
 - GET /api/v1/findings?kev=true&risk_min=90
-- POST /api/v1/remediations {deviceId, action, params} → approve → schedule → result → verify
-- POST /api/v1/intel/import (multipart bundle) — offline CVE bundle
+- POST /api/v1/remediations {deviceId, action, params} → approve → schedule → result → verify (Ed25519-signed)
+- POST /api/v1/users (SuperAdmin), /api/v1/policies, /api/v1/scans/trigger
+- POST /api/v1/intel/import (multipart bundle, signature enforced in prod)
+- GET /api/v1/audit (chainValid = real recompute), /api/v1/reports/compliance/pdf (real PDF)
+
+## CLI (vmrctl)
+```
+node vmrctl.js login admin@vmr.local Admin123!
+node vmrctl.js status | devices | findings --kev | audit 20 | users
+node vmrctl.js enroll-token      # prints agent install one-liners
+node vmrctl.js scan <deviceId> | remediate <deviceId> <findingId> | approve <taskId> | dispatch <taskId>
+```
+
+## Realtime & HA
+- Command dispatch is **realtime**: agents long-poll `heartbeat?wait=25000`; approve/dispatch/scan-trigger **push** to connected agents instantly (~1ms measured; worst case one 60s cycle).
+- **Redis optional**: set `REDIS_URL` and token-blacklist/rate-limits move to Redis (multi-instance safe). Without it → in-memory (single instance).
+- **HA**: run N backend replicas behind a reverse proxy (nginx/traefik) with sticky-free LB; DB is the source of truth; with Redis profile enabled the blacklist/rate-limits are shared. `docker compose --profile full up` adds Redis/NATS/MinIO.
+- HTTPS: set `TLS_KEY_PATH`/`TLS_CERT_PATH` env → backend serves TLS natively.
 
 ## Agent
-See `agent/README.md`. Collector: `python3 agent/collector/collect.py` . Supervisor: `go run ./agent/supervisor --config config.json`
+See `agent/README.md`. Collector: `python3 agent/collector/collect.py` (Windows-native). Supervisor: `go build -o vmr-agent.exe ./agent/supervisor && .\vmr-agent.exe --config config.json`. Real execution: Windows `wusa/winget/reg/netsh/sc`, Linux `apt/dnf/systemctl/ufw`. Ed25519 fail-closed command verification, offline file-queue, 6h periodic scan + long-poll heartbeat.
 
 ## Docs
 - Spec: `docs/superpowers/specs/2026-08-28-vmr-platform-design.md`
