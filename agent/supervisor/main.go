@@ -457,7 +457,8 @@ func execLinux(action, pkg, name, svc, port, script string) (string, int) {
 
 func heartbeat(cfg Config, deviceID string) {
 	client := httpClient(cfg)
-	url := fmt.Sprintf("%s/api/v1/agents/%s/heartbeat", cfg.ServerURL, deviceID)
+	// Long-poll: hold up to 25s for pushed commands (sub-second dispatch) — falls back to data-only response
+	url := fmt.Sprintf("%s/api/v1/agents/%s/heartbeat?wait=25000", cfg.ServerURL, deviceID)
 	b, _ := json.Marshal(map[string]interface{}{"status": "online", "inventoryHash": "stub"})
 	resp, err := client.Post(url, "application/json", bytes.NewReader(b))
 	if err != nil {
@@ -582,24 +583,27 @@ func main() {
 	}
 	doInventory()
 
-	ticker := time.NewTicker(60 * time.Second)
-	defer ticker.Stop()
 	scanTicker := time.NewTicker(6 * time.Hour)
 	defer scanTicker.Stop()
 	updateTicker := time.NewTicker(1 * time.Hour)
 	defer updateTicker.Stop()
 
+	// Long-poll loop: each heartbeat blocks up to 25s server-side for pushed commands,
+	// so effective cycle is ~30s with sub-second command delivery; also acts as liveness.
 	for {
+		heartbeat(cfg, deviceID)
+		jitter := time.Duration(time.Now().UnixNano()%5) * time.Second
+		time.Sleep(5*time.Second + jitter)
 		select {
-		case <-ticker.C:
-			heartbeat(cfg, deviceID)
-			jitter := time.Duration(5+(time.Now().UnixNano()%10)) * time.Second
-			time.Sleep(jitter)
 		case <-scanTicker.C:
 			log.Printf("periodic scan (6h)")
 			doInventory()
+		default:
+		}
+		select {
 		case <-updateTicker.C:
 			selfUpdateCheck(cfg)
+		default:
 		}
 	}
 }

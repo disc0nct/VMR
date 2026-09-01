@@ -20,20 +20,26 @@ export default function Dashboard() {
   const [copied, setCopied] = useState<string>("");
 
   useEffect(() => {
-    fetch(`${API}/reports/summary`).then(r=>r.json()).then(setSummary).catch(()=>setSummary(null));
-    fetch(`${API}/findings`).then(r=>r.json()).then(d=>setFindings(d.findings||[])).catch(()=>{});
-    fetch(`${API}/remediations`).then(r=>r.json()).then(d=>setTasks(d.tasks||[])).catch(()=>{});
-    fetch(`${API}/devices`).then(r=>r.json()).then(d=>setDevices(d.devices||[])).catch(()=>{});
-    fetch(`${API}/audit`).then(r=>r.json()).then(d=>setAudit((d.events||[]).slice(0,3))).catch(()=>{});
-    fetch(`${API}/reports/trends`).then(r=>r.json()).then(setTrends).catch(()=>{});
-    fetch(`${API}/policies`).then(r=>r.json()).then(d=>setPolicies(d.policies||[])).catch(()=>{});
-    // Try to fetch latest evidence for first finding's device if available
-    fetch(`${API}/remediations`).then(r=>r.json()).then(d=>{
-      const t = d.tasks?.[0];
-      if (t && t.deviceId && t.findingId) {
-        fetch(`${API}/reports/evidence/${t.deviceId}/${t.findingId}/diff`).then(r=>r.json()).then(ev=>setEvidence(ev.evidence||ev)).catch(()=>{});
-      }
-    }).catch(()=>{});
+    const loadAll = () => {
+      fetch(`${API}/reports/summary`).then(r=>r.json()).then(setSummary).catch(()=>setSummary(null));
+      fetch(`${API}/findings`).then(r=>r.json()).then(d=>setFindings(d.findings||[])).catch(()=>{});
+      fetch(`${API}/remediations`).then(r=>r.json()).then(d=>setTasks(d.tasks||[])).catch(()=>{});
+      fetch(`${API}/devices`).then(r=>r.json()).then(d=>setDevices(d.devices||[])).catch(()=>{});
+      fetch(`${API}/audit`).then(r=>r.json()).then(d=>setAudit((d.events||[]).slice(0,3))).catch(()=>{});
+      fetch(`${API}/reports/trends`).then(r=>r.json()).then(setTrends).catch(()=>{});
+      fetch(`${API}/policies`).then(r=>r.json()).then(d=>setPolicies(d.policies||[])).catch(()=>{});
+      // Try to fetch latest evidence for first finding's device if available
+      fetch(`${API}/remediations`).then(r=>r.json()).then(d=>{
+        const t = d.tasks?.[0];
+        if (t && t.deviceId && t.findingId) {
+          fetch(`${API}/reports/evidence/${t.deviceId}/${t.findingId}/diff`).then(r=>r.json()).then(ev=>setEvidence(ev.evidence||ev)).catch(()=>{});
+        }
+      }).catch(()=>{});
+    };
+    loadAll();
+    // Live refresh: findings/tasks/devices update within 30s of agent activity
+    const iv = setInterval(loadAll, 30000);
+    return () => clearInterval(iv);
   }, []);
 
   // Fetch enrollment token for Add Hosts (wazuh-like)

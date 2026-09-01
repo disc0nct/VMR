@@ -41,7 +41,10 @@ app.use(pinoHttp({ logger }));
 app.use(morgan('combined'));
 app.use(rateLimitMiddleware);
 
-app.get('/health', (_req, res) => res.json({ status: 'ok', version: '0.1.0', mode: 'on-prem' }));
+app.get('/health', async (_req, res) => {
+  const { cacheKind } = await import('./lib/cache.js');
+  res.json({ status: 'ok', version: '0.1.0', mode: 'on-prem', cache: cacheKind() });
+});
 app.get('/api/v1/health', (_req, res) => res.json({ status: 'ok' }));
 
 // --- AUTH GUARD: all writes require JWT + RBAC; agent endpoints use device identity; GETs public unless VMR_PUBLIC_READ=false ---
@@ -52,16 +55,16 @@ const authPath = /^\/api\/v1\/auth\/(login|enroll-token|enroll($|\/))/;
 const PUBLIC_READ = process.env.VMR_PUBLIC_READ !== 'false'; // dev default: reads open, writes locked
 const WRITE_ROLES = ['SuperAdmin', 'Analyst', 'Operator']; // Auditor/Viewer = read-only (least privilege)
 
-app.use('/api/v1', (req: any, res, next) => {
+app.use('/api/v1', async (req: any, res, next) => {
   if (req.path === '/health') return next();
   const url = req.originalUrl || req.url;
   if (agentPath.test(url)) return next();           // agent identity model
   if (authPath.test(url)) return next();            // pre-auth routes
   if (PUBLIC_READ && req.method === 'GET') return next();
-  // Chain: verify JWT first (populates req.user), then RBAC role check
-  return authRequired(req as any, res, () => {
+  // Chain: verify JWT first (populates req.user), then blacklist check, then RBAC role check
+  return authRequired(req as any, res, async () => {
     const token = (req.headers.authorization || '').slice(7);
-    if (isTokenRevoked(token)) return res.status(401).json({ error: 'Token revoked (logged out)' });
+    if (await isTokenRevoked(token)) return res.status(401).json({ error: 'Token revoked (logged out)' });
     requireRole(...WRITE_ROLES)(req, res, next);
   });
 });

@@ -15,11 +15,23 @@ const ENROLL_SECRET = process.env.ENROLL_TOKEN_SECRET || 'dev_enroll_secret_chan
 // --- Login brute-force guard: 5 attempts / 5 min / IP+email ---
 const loginLimiter = new RateLimiterMemory({ points: 5, duration: 300 });
 
-// --- Logout token blacklist (in-memory; survives until restart — swap for Redis in prod) ---
-const revokedTokens = new Set<string>();
+// --- Logout token blacklist: Redis when available, in-memory fallback ---
+const revokedMemory = new Map<string, number>();
 
-export function revokeToken(token: string) { revokedTokens.add(token); }
-export function isTokenRevoked(token: string) { return revokedTokens.has(token); }
+export async function revokeToken(token: string) {
+  const { getCache } = await import('../../lib/cache.js');
+  const cache = await getCache();
+  // 8h = max JWT lifetime
+  await cache.blacklistAdd(token, 8 * 3600);
+  revokedMemory.set(token, Date.now() + 8 * 3600 * 1000); // always also memory (fast path)
+}
+
+export async function isTokenRevoked(token: string): Promise<boolean> {
+  if (revokedMemory.has(token)) return true;
+  const { getCache } = await import('../../lib/cache.js');
+  const cache = await getCache();
+  return cache.blacklistHas(token);
+}
 
 // Hardcoded fallback ONLY when DB is not available (Windows sqlite not yet migrated or in-memory mode)
 // Real data is in Prisma (sqlite file:./dev.db or postgres). This fallback ensures `npm run dev` works even before `npx prisma migrate`
@@ -70,9 +82,9 @@ authRouter.post('/login', async (req, res) => {
   res.json({ token, user: { id: user.id, email: user.email, role: user.role, tenantId: user.tenantId, mfaEnabled: !!user.mfaEnabled } });
 });
 
-authRouter.post('/logout', (req, res) => {
+authRouter.post('/logout', async (req, res) => {
   const h = req.headers.authorization;
-  if (h?.startsWith('Bearer ')) revokeToken(h.slice(7));
+  if (h?.startsWith('Bearer ')) await revokeToken(h.slice(7));
   res.json({ ok: true });
 });
 
@@ -114,12 +126,12 @@ authRouter.post('/mfa/disable', async (req, res) => {
   res.json({ ok: true, mfaEnabled: false });
 });
 
-authRouter.get('/me', (req, res) => {
+authRouter.get('/me', async (req, res) => {
   const h = req.headers.authorization;
   if (!h) return res.status(401).json({ error: 'Missing token' });
   try {
     const token = h.slice(7);
-    if (isTokenRevoked(token)) return res.status(401).json({ error: 'Token revoked (logged out)' });
+    if (await isTokenRevoked(token)) return res.status(401).json({ error: 'Token revoked (logged out)' });
     const p: any = jwt.verify(token, JWT_SECRET);
     res.json({ id: p.sub, email: p.email, role: p.role, tenantId: p.tenantId });
   } catch { res.status(401).json({ error: 'Invalid token' }); }

@@ -194,6 +194,11 @@ remediationRouter.post('/:id/schedule', async (req, res) => {
   const rollbackJson = task.rollbackJson || { preState: { ...task.paramsJson, snapshotAt: new Date().toISOString() }, note: 'pre-snapshot stored at dispatch' };
   const updated = await updateTask(task.id, where, { windowId: requestedWindow, status: 'dispatched', rollbackJson });
   audit('remediation.dispatched', task.id, { windowId: requestedWindow, group });
+  // Realtime push: if the agent is long-polling, deliver the signed command instantly
+  try {
+    const { pushCommands } = await import('../../lib/realtime.js');
+    pushCommands(task.deviceId, [{ id: task.id, action: task.action, params: task.paramsJson, payloadHash: task.payloadHash, signature: task.signature }]);
+  } catch {}
   res.json({ task: updated, dispatched: true, window: win });
 });
 

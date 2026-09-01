@@ -35,6 +35,11 @@ scanRouter.post('/trigger', async (req, res) => {
         data: { deviceId: did, status: 'requested', startedAt: new Date(), reportHash: null },
       });
       created.push({ ...scan, startedAt: scan.startedAt.toISOString(), finishedAt: null, note: 'Agent will run scan on next heartbeat (60s) and mark completed' });
+      // Realtime push: wake any long-polling agent so the scan starts instantly
+      try {
+        const { pushCommands } = await import('../../lib/realtime.js');
+        pushCommands(did, [{ id: scan.id, action: 'run_scan', params: { full: true }, payloadHash: 'sha256:scan', signature: 'ed25519:scan' }]);
+      } catch {}
     }
     return { scans: created, source: 'db', message: `${created.length} scan(s) requested — agent executes on next heartbeat` };
   }, async () => {

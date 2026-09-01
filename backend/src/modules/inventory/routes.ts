@@ -6,6 +6,7 @@ import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb, isSqliteUrl } from '../../lib/db.js';
 import { matchesVuln } from '../../lib/version.js';
 import { signCommand } from '../../lib/pki.js';
+import { waitForCommands } from '../../lib/realtime.js';
 
 export const inventoryRouter = Router();
 
@@ -201,21 +202,35 @@ inventoryRouter.post('/:id/inventory', async (req, res) => {
   res.json(result);
 });
 
+// Build agent commands: dispatched remediations + requested scans
+async function collectCommands(deviceId: string): Promise<{ commands: any[]; scanMarked: boolean }> {
+  const pending = await prisma.remediationTask.findMany({ where: { deviceId, status: 'dispatched' }, take: 5 });
+  const commands = pending.map((t: any) => ({ id: t.id, action: t.action, params: (() => { try { return typeof t.paramsJson === 'string' ? JSON.parse(t.paramsJson) : t.paramsJson; } catch { return t.paramsJson; } })(), payloadHash: t.payloadHash, signature: t.signature }));
+  let scanMarked = false;
+  const scanReqs = await prisma.scan.findMany({ where: { deviceId, status: 'requested' }, take: 3 });
+  for (const sc of scanReqs) {
+    commands.push({ id: sc.id, action: 'run_scan', params: { full: true }, payloadHash: 'sha256:scan', signature: 'ed25519:scan' });
+    await prisma.scan.update({ where: { id: sc.id }, data: { status: 'running' } });
+    scanMarked = true;
+  }
+  return { commands, scanMarked };
+}
+
 inventoryRouter.post('/:id/heartbeat', async (req, res) => {
   const result = await withDb(async () => {
     const dev: any = await prisma.device.findUnique({ where: { id: req.params.id }, include: { agent: true } });
     if (!dev) return null;
     await prisma.device.update({ where: { id: req.params.id }, data: { lastSeen: new Date() } });
     if (dev.agent) await prisma.agent.update({ where: { id: dev.agent.id }, data: { lastHeartbeat: new Date(), status: 'active' } });
-    // Commands for agent: dispatched remediations + any requested scans (agent runs real collection)
-    const pending = await prisma.remediationTask.findMany({ where: { deviceId: req.params.id, status: 'dispatched' }, take: 5 });
-    const commands = pending.map((t: any) => ({ id: t.id, action: t.action, params: (() => { try { return typeof t.paramsJson === 'string' ? JSON.parse(t.paramsJson) : t.paramsJson; } catch { return t.paramsJson; } })(), payloadHash: t.payloadHash, signature: t.signature }));
-    const scanReqs = await prisma.scan.findMany({ where: { deviceId: req.params.id, status: 'requested' }, take: 3 });
-    for (const sc of scanReqs) {
-      commands.push({ id: sc.id, action: 'run_scan', params: { full: true }, payloadHash: 'sha256:scan', signature: 'ed25519:scan' });
-      await prisma.scan.update({ where: { id: sc.id }, data: { status: 'running' } });
+    let { commands } = await collectCommands(req.params.id);
+    // Long-poll: agent passes ?wait=<ms> — hold until a command is pushed (sub-second dispatch) or timeout
+    const waitMs = parseInt(req.query.wait as string, 10) || 0;
+    if (waitMs > 0 && commands.length === 0) {
+      const pushed = await waitForCommands(req.params.id, Math.min(waitMs, 25000));
+      if (pushed) commands = pushed;
+      else ({ commands } = await collectCommands(req.params.id)); // re-check once after timeout
     }
-    return { status: 'ok', commands, serverTime: new Date().toISOString(), source: 'db' };
+    return { status: 'ok', commands, serverTime: new Date().toISOString(), source: 'db', longPoll: waitMs > 0 };
   }, async () => {
     await ensureFallbackSeeded();
     const dev = devices.find(d => d.id === req.params.id);
@@ -225,7 +240,7 @@ inventoryRouter.post('/:id/heartbeat', async (req, res) => {
     // Fallback: check in-memory tasks
     try {
       const remMod: any = await import('../remediation/routes.js');
-      const tasks: any[] = (remMod as any).tasks || [];
+      const tasks: any[] = (remMod as any).memoryTasks || [];
       const pending = tasks.filter((t: any) => t.deviceId === req.params.id && t.status === 'dispatched').slice(0,5);
       commands.push(...pending.map((t: any) => ({ id: t.id, action: t.action, params: t.paramsJson, payloadHash: t.payloadHash, signature: t.signature })));
     } catch {}
