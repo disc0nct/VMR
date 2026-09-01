@@ -42,7 +42,7 @@ export default function ReportsPage() {
           <div className="flex gap-2 mono text-xs">
             <a href={`${API}/reports/export/csv`} className="bg-teal0 text-slate0 px-3 py-1.5 rounded font-semibold">Export CSV</a>
             <a href={`${API}/reports/evidence/bundle.zip`} className="border border-slate2 px-3 py-1.5 rounded">Evidence Bundle ZIP</a>
-            <button onClick={loadPdf} className="border border-slate2 px-3 py-1.5 rounded">Generate Compliance PDF (stub)</button>
+            <button onClick={loadPdf} className="border border-slate2 px-3 py-1.5 rounded hover:bg-slate2 focus-visible:ring-2 focus-visible:ring-teal0">Generate Compliance PDF</button>
           </div>
           {pdf && <div className="bg-slate0 border border-teal0/20 rounded p-2 mono text-xs"><div className="text-teal0">PDF {pdf.filename} hash {pdf.hash}</div><div className="text-white/40 mt-1">Preview: {JSON.stringify(pdf.preview.summary).slice(0,120)}…</div></div>}
         </div>

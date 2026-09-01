@@ -146,8 +146,8 @@ export default function Dashboard() {
           <div className="px-4 lg:px-6 py-3 flex items-center gap-2">
             <div className="display text-xl font-semibold flex-1">Risk & Remediation — <span className="text-white/60">what’s exposed, what’s next, prove it’s fixed</span></div>
             <nav className="hidden md:flex items-center gap-1 mono text-xs">
-              <a href="/devices" className="border border-slate2 px-2 py-1 rounded hover:bg-slate2">Devices</a>
-              <a href="/policies" className="border border-slate2 px-2 py-1 rounded hover:bg-slate2">Policies</a>
+              <a href="/devices" className="border border-slate2 px-2 py-1 rounded hover:bg-slate2">Devices <span className="bg-slate0 border border-slate2 px-1 rounded ml-1">{devices.length}</span></a>
+              <a href="/policies" className="border border-slate2 px-2 py-1 rounded hover:bg-slate2">Policies <span className="bg-slate0 border border-slate2 px-1 rounded ml-1">{policies.length}</span></a>
               <a href="/users" className="border border-slate2 px-2 py-1 rounded hover:bg-slate2">Users</a>
               <a href="/audit" className="border border-slate2 px-2 py-1 rounded hover:bg-slate2">Audit</a>
               <a href="/reports" className="border border-slate2 px-2 py-1 rounded hover:bg-slate2">Reports</a>

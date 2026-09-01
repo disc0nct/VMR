@@ -1,5 +1,6 @@
 "use client";
 import { LineChart, Line, ResponsiveContainer, XAxis, YAxis, Tooltip, Area, AreaChart } from "recharts";
+import { useRole, DisabledWithReason } from "./rbac";
 
 export function KpiCard({ label, value, trend, accent, foot }: { label: string; value: string; trend: string; accent: string; foot: string }) {
   const accentClass = accent === "vermilion" ? "border-vermilion/50" : accent === "amber" ? "border-amber0/40" : "border-teal0/30";
@@ -14,22 +15,22 @@ export function KpiCard({ label, value, trend, accent, foot }: { label: string; 
 }
 
 export function RiskBurndown({ trends }: { trends?: any }) {
-  // Real trends from /reports/trends — no fake fallback, show empty if no data
   const hasReal = trends && trends.weeks && trends.risk && trends.risk.length;
   const data = hasReal ? trends.weeks.map((w: string, i: number) => ({ w, risk: trends.risk[i] })) : [];
-  const source = hasReal ? (trends.source === 'db' ? 'real' : 'real') : 'no data yet';
+  const source = hasReal ? "real" : "no data yet";
   return (
     <div className="border border-slate2 rounded-lg bg-slate1 p-4">
       <div className="flex justify-between items-center"><span className="text-sm font-semibold">RISK BURNDOWN</span><span className="mono text-xs text-white/40">0—100 • last 4 weeks • {source}</span></div>
-      <div className="h-[140px] mt-3">
+      <div className="h-[140px] mt-3 relative">
         <ResponsiveContainer width="100%" height="100%">
           <AreaChart data={data}><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#F59E0B" stopOpacity={0.35}/><stop offset="100%" stopColor="#F59E0B" stopOpacity={0}/></linearGradient></defs>
             <XAxis dataKey="w" tick={{ fontSize: 11, fill: "#9ca3af" }} axisLine={false} tickLine={false} />
             <YAxis domain={[40,80]} tick={{ fontSize: 11, fill: "#9ca3af" }} axisLine={false} tickLine={false} width={24} />
-            <Tooltip contentStyle={{ background: "#0F172A", border: "1px solid #1E293B", fontSize: 12, color: "#E7E5E4" }} />
+            <Tooltip contentStyle={{ background: "var(--slate1)", border: "1px solid var(--slate2)", fontSize: 12 }} />
             <Area type="monotone" dataKey="risk" stroke="#F59E0B" fill="url(#g)" strokeWidth={2} dot />
           </AreaChart>
         </ResponsiveContainer>
+        {!hasReal && <div className="absolute inset-0 flex items-center justify-center"><span className="mono text-xs bg-slate0/90 border border-slate2 rounded px-2 py-1">No data — add a host to generate risk history</span></div>}
       </div>
     </div>
   );
@@ -64,6 +65,8 @@ export function KevCountdown({ findings }: { findings?: any[] }) {
 }
 
 export function FindingStream({ findings, onRemediate }: { findings: any[]; onRemediate?: (f: any) => void }) {
+  const { can } = useRole();
+  const canRemediate = can("approve");
   if (!findings.length) return <div className="border border-slate2 rounded-lg bg-slate1 p-6 text-sm text-white/50">No findings yet — install an agent on a host; it scans every 6h and findings appear here automatically.</div>;
   return (
     <div className="border border-slate2 rounded-lg bg-slate1 overflow-hidden">
@@ -84,7 +87,11 @@ export function FindingStream({ findings, onRemediate }: { findings: any[]; onRe
               <div className="mono text-xs text-white/40 mt-1 truncate">{f.deviceId} • {f.evidenceJson ? JSON.stringify(f.evidenceJson).slice(0,80) : ""}</div>
             </div>
             <div className="hidden sm:flex flex-col gap-1 shrink-0">
-              <button onClick={()=>onRemediate?.(f)} className="mono text-xs bg-teal0 text-slate0 px-2 py-1 rounded font-semibold">Remediate</button>
+              {canRemediate ? (
+                <button onClick={()=>onRemediate?.(f)} className="mono text-xs bg-teal0 text-slate0 px-2 py-1 rounded font-semibold hover:bg-teal0/90 focus-visible:ring-2 focus-visible:ring-teal0">Remediate</button>
+              ) : (
+                <span title="Requires Operator — you are Viewer/Auditor" className="inline-flex"><button disabled className="mono text-xs bg-slate2 text-white/40 px-2 py-1 rounded cursor-not-allowed">Remediate</button></span>
+              )}
             </div>
           </div>
         ))}
