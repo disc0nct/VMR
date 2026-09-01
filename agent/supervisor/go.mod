@@ -1,6 +1,5 @@
 module vmr-agent
 
-go 1.22
+go 1.25.0
 
-require (
-)
+require golang.org/x/sys v0.47.0

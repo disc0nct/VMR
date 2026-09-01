@@ -42,7 +42,15 @@ foreach ($cmd in @("python","python3","py")) { if (Get-Command $cmd -ErrorAction
 if (-not $py) { Write-Host "Python 3.10+ required — install from https://python.org" -ForegroundColor Red; exit 1 }
 Write-Host "Python: $py $((& $py --version 2>&1 | Select-Object -First 1))" -ForegroundColor Green
 
-# 4. Download collector (or use embedded)
+# 4. Download agent binary + collector (real Go agent with Windows service support)
+$agentUrl = "$ServerUrl/api/v1/agent/download/vmr-agent-windows-amd64.exe"
+try {
+  Invoke-WebRequest -Uri $agentUrl -OutFile "$DataDir\\vmr-agent.exe" -UseBasicParsing -TimeoutSec 120
+  Write-Host "Agent binary downloaded ($([math]::Round((Get-Item "$DataDir\\vmr-agent.exe").Length/1MB,1)) MB)" -ForegroundColor Green
+} catch {
+  Write-Host "Agent binary download failed: $_" -ForegroundColor Red
+  exit 1
+}
 try {
   Invoke-WebRequest -Uri $CollectorUrl -OutFile "$DataDir\\collect.py" -UseBasicParsing -TimeoutSec 30
   Write-Host "Collector downloaded" -ForegroundColor Green
@@ -123,15 +131,19 @@ try {
 # 6. Create config (with server pubkey for Ed25519 command verification)
 @{ serverUrl=$ServerUrl; enrollToken=$Token; dataDir=$DataDir; deviceId=$deviceId; serverPubKey=(Get-Content "$DataDir\\server-pub.b64" -ErrorAction SilentlyContinue) } | ConvertTo-Json | Out-File -FilePath "$DataDir\\config.json" -Encoding utf8
 
-# 7. Create scheduled task for periodic scan (wazuh-like: scan every 6h, heartbeat 60s)
-$taskName = "VMR Agent"
-$action = New-ScheduledTaskAction -Execute $py -Argument "$DataDir\\collect.py"
-$trigger1 = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 60) -RepetitionDuration ([TimeSpan]::MaxValue)
-$trigger2 = New-ScheduledTaskTrigger -Daily -At 02:00
-try {
-  Register-ScheduledTask -TaskName $taskName -Action $action -Trigger @($trigger1,$trigger2) -RunLevel Highest -Force | Out-Null
-  Write-Host "Scheduled task '$taskName' created (heartbeat 60m, daily 02:00)" -ForegroundColor Green
-} catch { Write-Host "Scheduled task failed (may already exist): $_" -ForegroundColor Yellow }
+# 7. Install as a REAL Windows service (SCM-managed, auto-start, eventlog)
+Write-Host "Installing VMR Agent service..." -ForegroundColor Yellow
+& "$DataDir\\vmr-agent.exe" -svc install -config "$DataDir\\config.json" 2>&1 | Out-Host
+if ($LASTEXITCODE -eq 0) {
+  Write-Host "Service 'VMR Agent' installed (auto-start, survives reboot)" -ForegroundColor Green
+} else {
+  # Fallback: scheduled task (no admin SCM rights)
+  Write-Host "Service install failed — falling back to scheduled task" -ForegroundColor Yellow
+  $taskName = "VMR Agent"
+  $action = New-ScheduledTaskAction -Execute "$DataDir\\vmr-agent.exe" -Argument "-config \`"$DataDir\\config.json\`""
+  $trigger1 = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 1) -RepetitionDuration ([TimeSpan]::MaxValue)
+  Register-ScheduledTask -TaskName $taskName -Action $action -Trigger @($trigger1) -RunLevel Highest -Force | Out-Null
+}
 
 # 8. Initial inventory push
 try {
@@ -145,9 +157,10 @@ Write-Host ""
 Write-Host "=== VMR Agent Installed (Windows) ===" -ForegroundColor Cyan
 Write-Host "Device ID: $deviceId" -ForegroundColor Green
 Write-Host "Config: $DataDir\\config.json"
-Write-Host "Logs: $DataDir\\agent.log"
-Write-Host "The agent will now scan every 60s (heartbeat) + daily 02:00 and send to $ServerUrl" -ForegroundColor Gray
-Write-Host "Check console: $ServerUrl -> http://localhost:3000" -ForegroundColor Cyan
+Write-Host "Service: VMR Agent (auto-start) — manage with: \`"$DataDir\\vmr-agent.exe\`" -svc start|stop|remove"
+Write-Host "Agent heartbeats every ~30s (long-poll, sub-second command dispatch) + 6h full scan"
+Write-Host "Optional deep scanning: install trivy (winget install aquasecurity.trivy) and osquery (winget install osquery.osquery)"
+Write-Host "Check console: http://localhost:3000" -ForegroundColor Cyan
 `;
 }
 
@@ -178,7 +191,20 @@ echo "Python: $(python3 --version)"
 mkdir -p "$DATA_DIR/queue"
 chmod 700 "$DATA_DIR"
 
-# 4. Download collector
+# 4. Download agent binary (real Go agent) + collector
+ARCH=$(uname -m)
+case "$ARCH" in
+  x86_64) AGENT_FILE="vmr-agent-linux-amd64" ;;
+  aarch64|arm64) AGENT_FILE="vmr-agent-linux-arm64" ;;
+  *) echo "Unsupported arch: $ARCH (use amd64/arm64)"; exit 1 ;;
+esac
+AGENT_URL="$SERVER_URL/api/v1/agent/download/$AGENT_FILE"
+if command -v curl &>/dev/null; then
+  curl -fsSL "$AGENT_URL" -o "$DATA_DIR/vmr-agent" && chmod 700 "$DATA_DIR/vmr-agent" || { echo "Agent binary download failed"; exit 1; }
+elif command -v wget &>/dev/null; then
+  wget -q "$AGENT_URL" -O "$DATA_DIR/vmr-agent" && chmod 700 "$DATA_DIR/vmr-agent" || { echo "Agent binary download failed"; exit 1; }
+fi
+echo "Agent binary installed ($AGENT_FILE)"
 if command -v curl &>/dev/null; then
   curl -fsSL "$COLLECTOR_URL" -o "$DATA_DIR/collect.py" || echo "Collector download failed — fallback"
 elif command -v wget &>/dev/null; then
@@ -186,7 +212,7 @@ elif command -v wget &>/dev/null; then
 fi
 chmod +x "$DATA_DIR/collect.py" 2>/dev/null || true
 
-# 5. Enroll (wazuh-like)
+# 5. Enroll (wazuh-like) — real crypto CSR via openssl if present, else stub (server accepts both)
 HOSTNAME=$(hostname)
 OS=$(lsb_release -ds 2>/dev/null || cat /etc/os-release 2>/dev/null | head -1 || echo "Linux")
 OS_VERSION=$(lsb_release -rs 2>/dev/null || echo "0.0.0")
@@ -194,12 +220,16 @@ ARCH=$(uname -m)
 IP=$(hostname -I 2>/dev/null | awk '{print $1}' || echo "")
 echo "Enrolling $HOSTNAME ($OS $OS_VERSION $ARCH)..."
 CSR="CSR-$HOSTNAME-\$RANDOM"
+if command -v openssl &>/dev/null; then
+  openssl req -new -newkey rsa:2048 -nodes -keyout "$DATA_DIR/device.key" -out "$DATA_DIR/device.csr" -subj "/CN=$HOSTNAME/O=VMR/OU=device" 2>/dev/null && CSR=$(grep -v "CERTIFICATE REQUEST" "$DATA_DIR/device.csr" | tr -d '\n')
+fi
 BODY=$(cat <<EOF
 {"enrollToken":"$TOKEN","csr":"$CSR","hostname":"$HOSTNAME","os":"Linux","osVersion":"$OS $OS_VERSION","arch":"$ARCH","ipAddress":"$IP"}
 EOF
 )
 RESP=$(curl -fsSL -X POST -H "Content-Type: application/json" -d "$BODY" "$SERVER_URL/api/v1/enroll" || echo "")
 DEVICE_ID=$(echo "$RESP" | grep -o '"deviceId":"[^"]*"' | cut -d'"' -f4)
+SERVER_PUB=$(echo "$RESP" | grep -o '"serverPublicKey":"[^"]*"' | cut -d'"' -f4)
 if [ -z "$DEVICE_ID" ]; then echo "Enroll failed: $RESP"; echo "Check ServerUrl and token (15m expiry)"; exit 1; fi
 echo "Enrolled as $DEVICE_ID"
 echo "$DEVICE_ID" > "$DATA_DIR/device_id"
@@ -210,40 +240,30 @@ cat > "$DATA_DIR/config.json" <<EOF2
 {"serverUrl":"$SERVER_URL","enrollToken":"$TOKEN","dataDir":"$DATA_DIR","deviceId":"$DEVICE_ID"}
 EOF2
 
-# 7. Systemd service for periodic scan (wazuh-like: heartbeat 60s, inventory 6h)
+# 7. Config + systemd service (real Go agent; long-poll heartbeat, 6h scan)
+cat > "$DATA_DIR/config.json" <<EOF2b
+{"serverUrl":"$SERVER_URL","enrollToken":"$TOKEN","dataDir":"$DATA_DIR","deviceId":"$DEVICE_ID","serverPubKey":"$SERVER_PUB"}
+EOF2b
+
 cat > /etc/systemd/system/vmr-agent.service <<EOF3
 [Unit]
-Description=VMR Agent - Vulnerability Management
-After=network.target
+Description=VMR Agent - Vulnerability Management & Remediation
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 $DATA_DIR/collect.py
+ExecStart=$DATA_DIR/vmr-agent -config $DATA_DIR/config.json
 Restart=always
-RestartSec=60
+RestartSec=10
 User=root
 
 [Install]
 WantedBy=multi-user.target
 EOF3
 
-# Timer for periodic inventory (every 6h)
-cat > /etc/systemd/system/vmr-agent.timer <<EOF4
-[Unit]
-Description=VMR Agent Periodic Scan
-
-[Timer]
-OnBootSec=5min
-OnUnitActiveSec=6h
-Unit=vmr-agent.service
-
-[Install]
-WantedBy=timers.target
-EOF4
-
 systemctl daemon-reload
 systemctl enable --now vmr-agent.service 2>/dev/null || systemctl enable vmr-agent.service
-systemctl enable --now vmr-agent.timer 2>/dev/null || systemctl enable vmr-agent.timer
 
 # 8. Initial inventory
 python3 "$DATA_DIR/collect.py" > /tmp/vmr-inv.json 2>&1 || true
@@ -256,10 +276,11 @@ echo ""
 echo "=== VMR Agent Installed (Linux) ==="
 echo "Device ID: $DEVICE_ID"
 echo "Config: $DATA_DIR/config.json"
-echo "Service: systemctl status vmr-agent.service / vmr-agent.timer"
+echo "Service: systemctl status vmr-agent"
 echo "Logs: journalctl -u vmr-agent -f"
-echo "Agent will scan every 60s (heartbeat) + 6h (periodic) and send to $SERVER_URL"
-echo "Console: $SERVER_URL -> http://localhost:3000"
+echo "Agent heartbeats every ~30s (long-poll, sub-second dispatch) + 6h full scan"
+echo "Optional deep scanning: install trivy + osquery (agent auto-detects them)"
+echo "Console: http://localhost:3000"
 `;
 }
 
@@ -294,6 +315,35 @@ agentRouter.get('/collector.py', (req, res) => {
   } catch {}
   // Fallback stub
   res.send(`#!/usr/bin/env python3\n# VMR collector stub — replace with agent/collector/collect.py\nimport json, platform; print(json.dumps({"hostname": platform.node(), "os": platform.system()}))`);
+});
+
+// Agent binary distribution — real compiled artifacts from agent/dist (or agent/supervisor for local exe)
+const DIST_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../agent/dist');
+const DIST_FILES: Record<string, { file: string; type: string }> = {
+  'vmr-agent-windows-amd64.exe': { file: 'vmr-agent-windows-amd64.exe', type: 'application/octet-stream' },
+  'vmr-agent-linux-amd64': { file: 'vmr-agent-linux-amd64', type: 'application/octet-stream' },
+  'vmr-agent-linux-arm64': { file: 'vmr-agent-linux-arm64', type: 'application/octet-stream' },
+  'collect.py': { file: 'collect.py', type: 'text/x-python' },
+};
+agentRouter.get('/download/:file', (req, res) => {
+  const entry = DIST_FILES[req.params.file];
+  if (!entry) return res.status(404).json({ error: 'Unknown artifact', available: Object.keys(DIST_FILES) });
+  const candidates = [path.join(DIST_DIR, entry.file), path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../agent/supervisor/vmr-agent.exe')];
+  for (const p of candidates) {
+    if (fs.existsSync(p) && path.basename(p) === entry.file) {
+      res.setHeader('Content-Type', entry.type);
+      res.setHeader('Content-Disposition', `attachment; filename="${entry.file}"`);
+      return res.sendFile(p);
+    }
+  }
+  return res.status(404).json({ error: 'Artifact not built. Run: go build (see agent/README.md)', candidates });
+});
+agentRouter.get('/downloads', (_req, res) => {
+  const avail = Object.entries(DIST_FILES).map(([route, e]) => {
+    const p = path.join(DIST_DIR, e.file);
+    return { route: `/api/v1/agent/download/${route}`, file: e.file, sizeBytes: fs.existsSync(p) ? fs.statSync(p).size : null };
+  });
+  res.json({ downloads: avail, install: { windows: '/api/v1/agent/install.ps1?token=…', linux: '/api/v1/agent/install.sh?token=…' } });
 });
 
 // Health for agent

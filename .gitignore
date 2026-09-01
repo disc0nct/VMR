@@ -12,6 +12,8 @@ miniodata
 agent/collector/__pycache__
 agent/collector/venv
 agent/supervisor/bin
+agent/supervisor/vmr-agent.exe
+agent/dist/
 backend/prisma/migrations
 backend/prisma/dev.db
 backend/prisma/dev.db-journal

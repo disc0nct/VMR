@@ -654,33 +654,8 @@ func selfUpdateCheck(cfg Config) {
 	_ = ed25519.Verify // reserved for manifest verify
 }
 
-func main() {
-	cfgPath := flag.String("config", "config.json", "config path")
-	flag.Parse()
-	cfg := loadConfig(*cfgPath)
-	_ = os.MkdirAll(cfg.DataDir, 0700)
-	_ = os.MkdirAll(queueDir(cfg), 0700)
-	tamperCheck()
-
-	deviceID := os.Getenv("VMR_DEVICE_ID")
-	serverPub := cfg.ServerPubKey
-	if deviceID == "" {
-		if b, err := os.ReadFile(filepath.Join(cfg.DataDir, "device_id")); err == nil {
-			deviceID = string(bytes.TrimSpace(b))
-		} else {
-			deviceID, serverPub, _ = enroll(cfg)
-			_ = os.WriteFile(filepath.Join(cfg.DataDir, "device_id"), []byte(deviceID), 0600)
-			if serverPub != "" {
-				cfg.ServerPubKey = serverPub
-				if j, err := json.MarshalIndent(cfg, "", "  "); err == nil {
-					_ = os.WriteFile(filepath.Join(cfg.DataDir, "config.json"), j, 0600)
-				}
-			}
-		}
-	}
-	if cfg.ServerPubKey == "" && serverPub != "" {
-		cfg.ServerPubKey = serverPub
-	}
+// runAgent is the main agent loop — used by both console and Windows-service modes
+func runAgent(cfg Config, deviceID string) {
 	log.Printf("VMR agent supervisor starting device=%s server=%s data=%s os=%s", deviceID, cfg.ServerURL, cfg.DataDir, runtime.GOOS)
 
 	doInventory := func() {
@@ -724,4 +699,53 @@ func main() {
 		default:
 		}
 	}
+}
+
+func main() {
+	cfgPath := flag.String("config", "config.json", "config path")
+	svcFlag := flag.String("svc", "", "service control: install|remove|start|stop|run (Windows)")
+	flag.Parse()
+
+	cfg := loadConfig(*cfgPath)
+	_ = os.MkdirAll(cfg.DataDir, 0700)
+	_ = os.MkdirAll(queueDir(cfg), 0700)
+	tamperCheck()
+
+	// Windows service subcommands (no-op stubs on non-Windows)
+	if *svcFlag != "" {
+		if runtime.GOOS != "windows" {
+			log.Printf("-svc only applies on windows")
+			os.Exit(1)
+		}
+		os.Exit(svcControl(*svcFlag, *cfgPath))
+	}
+
+	// Run as a Windows service when launched by the SCM (no console attached)
+	if runtime.GOOS == "windows" && !flagConsoleRequested() {
+		if isWindowsService() {
+			runAsWindowsService(*cfgPath)
+			return
+		}
+	}
+
+	deviceID := os.Getenv("VMR_DEVICE_ID")
+	serverPub := cfg.ServerPubKey
+	if deviceID == "" {
+		if b, err := os.ReadFile(filepath.Join(cfg.DataDir, "device_id")); err == nil {
+			deviceID = string(bytes.TrimSpace(b))
+		} else {
+			deviceID, serverPub, _ = enroll(cfg)
+			_ = os.WriteFile(filepath.Join(cfg.DataDir, "device_id"), []byte(deviceID), 0600)
+			if serverPub != "" {
+				cfg.ServerPubKey = serverPub
+				if j, err := json.MarshalIndent(cfg, "", "  "); err == nil {
+					_ = os.WriteFile(filepath.Join(cfg.DataDir, "config.json"), j, 0600)
+				}
+			}
+		}
+	}
+	if cfg.ServerPubKey == "" && serverPub != "" {
+		cfg.ServerPubKey = serverPub
+	}
+	runAgent(cfg, deviceID)
 }
