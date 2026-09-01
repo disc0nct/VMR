@@ -75,8 +75,8 @@ const inventorySchema = z.object({
   ipAddress: z.string().optional(),
   collectors: z.object({
     software: z.array(z.object({ name: z.string(), version: z.string(), vendor: z.string().optional(), cpe: z.string().optional() })).optional(),
-    ports: z.array(z.object({ port: z.number(), protocol: z.string(), state: z.string() })).optional(),
-    services: z.array(z.object({ name: z.string(), status: z.string() })).optional(),
+    ports: z.array(z.record(z.any())).optional(),
+    services: z.array(z.record(z.any())).optional(),
     // Optional enrichment collectors (gracefully skipped when absent)
     trivy: z.array(z.object({
       cve: z.string(), pkg: z.string().optional(), installed: z.string().optional(), fixed: z.string().optional(),

@@ -187,7 +187,7 @@ func runTrivy(cfg Config) []map[string]interface{} {
 	if trivyBin == "" {
 		trivyBin = "trivy"
 	}
-	if _, err := exec.LookPath(trivyBin); err != nil {
+	if _, terr := exec.LookPath(trivyBin); terr != nil {
 		log.Printf("trivy not found (optional) — skipping local scan")
 		return nil
 	}
@@ -225,6 +225,9 @@ func runTrivy(cfg Config) []map[string]interface{} {
 	var vulns []map[string]interface{}
 	for _, r := range parsed.Results {
 		for _, v := range r.Vulnerabilities {
+			if len(vulns) >= 500 {
+				break // cap at 500 highest-priority (Trivy returns sorted by severity)
+			}
 			score := 0.0
 			for _, src := range v.CVSS {
 				if src.V3Score > score {
@@ -249,9 +252,9 @@ func runOsquery() (map[string]interface{}, bool) {
 	if bin == "" {
 		bin = "osqueryi"
 	}
-	if _, err := exec.LookPath(bin); err != nil {
+	if _, oerr := exec.LookPath(bin); oerr != nil {
 		bin = "osqueryd"
-		if _, err2 := exec.LookPath(bin); err2 != nil {
+		if _, oerr2 := exec.LookPath(bin); oerr2 != nil {
 			log.Printf("osquery not found (optional) — skipping enrichment")
 			return nil, false
 		}
@@ -392,6 +395,11 @@ func execute(cfg Config, deviceID, action string, params map[string]interface{},
 	script, _ := params["script"].(string)
 
 	log.Printf("executing %s on %s", action, runtime.GOOS)
+	// run_scan results are NOT posted to /remediations — the inventory push marks the scan complete
+	if action == "run_scan" {
+		log.Printf("run_scan handled — inventory push will mark scan completed")
+		return
+	}
 	switch runtime.GOOS {
 	case "windows":
 		stdout, exitCode = execWindows(action, pkg, kb, name, svc, regKey, regValue, regData, regType, port, dirFW, script, params)
@@ -654,9 +662,291 @@ func selfUpdateCheck(cfg Config) {
 	_ = ed25519.Verify // reserved for manifest verify
 }
 
+// ensureTools silently installs trivy and osquery if not present.
+// Detects OS + package manager, runs the right install commands.
+// Skips silently on failure (agent still works without them) and only tries once per boot.
+var toolsInstalled = false
+
+func ensureTools() {
+	if toolsInstalled {
+		return
+	}
+	toolsInstalled = true
+
+	goos := runtime.GOOS
+	log.Printf("ensureTools: checking trivy/osquery on %s", goos)
+
+	trivyBin := os.Getenv("VMR_TRIVY_PATH")
+	if trivyBin == "" {
+		trivyBin = "trivy"
+	}
+	osqueryBin := os.Getenv("VMR_OSQUERY_PATH")
+	if osqueryBin == "" {
+		osqueryBin = "osqueryi"
+	}
+
+	_, trivyErr := exec.LookPath(trivyBin); trivyFound := trivyErr == nil
+	_, oqErr := exec.LookPath(osqueryBin); _, oqdErr := exec.LookPath("osqueryd"); osqueryFound := oqErr == nil || oqdErr == nil
+	if trivyFound && osqueryFound {
+		log.Printf("ensureTools: trivy + osquery already present")
+		return
+	}
+
+	switch goos {
+	case "linux":
+		ensureToolsLinux(trivyFound, osqueryFound)
+	case "windows":
+		ensureToolsWindows(trivyFound, osqueryFound)
+	default:
+		log.Printf("ensureTools: unsupported OS %s — skipping", goos)
+	}
+}
+
+func ensureToolsLinux(trivyFound, osqueryFound bool) {
+	// Detect package manager
+	_, aptErr := exec.LookPath("apt-get"); hasApt := aptErr == nil
+	_, dnfErr := exec.LookPath("dnf"); hasDnf := dnfErr == nil
+	_, yumErr := exec.LookPath("yum"); hasYum := yumErr == nil
+	isRoot := os.Geteuid() == 0
+	_, sudoErr := exec.LookPath("sudo"); hasSudo := sudoErr == nil
+
+	run := func(cmdStr string, timeout time.Duration) bool {
+		var parts []string
+		if !isRoot && hasSudo {
+			parts = append(parts, "sudo", "-n")
+		} else if !isRoot {
+			log.Printf("ensureTools: not root and no sudo — cannot install")
+			return false
+		}
+		parts = append(parts, strings.Fields(cmdStr)...)
+		cmd := exec.Command(parts[0], parts[1:]...)
+		var out bytes.Buffer
+		cmd.Stdout = &out
+		cmd.Stderr = &out
+		done := make(chan error, 1)
+		if err := cmd.Start(); err != nil {
+			log.Printf("ensureTools: %v", err)
+			return false
+		}
+		go func() { done <- cmd.Wait() }()
+		select {
+		case <-done:
+			if cmd.ProcessState.ExitCode() != 0 {
+				log.Printf("ensureTools: %s failed: %s", cmdStr, truncate(out.String(), 200))
+				return false
+			}
+			return true
+		case <-time.After(timeout):
+			_ = cmd.Process.Kill()
+			log.Printf("ensureTools: %s timed out", cmdStr)
+			return false
+		}
+	}
+
+	if hasApt {
+		log.Printf("ensureTools: apt detected, installing trivy/osquery...")
+		// Update package list first (ignore errors — cached list may be fine)
+		_ = run("apt-get update -qq", 120*time.Second)
+		// Install prerequisites
+		_ = run("apt-get install -y wget gnupg lsb-release software-properties-common", 180*time.Second)
+
+		if !trivyFound {
+			log.Printf("ensureTools: installing trivy...")
+			// Add trivy repo key + list file (direct file write, no bash quoting issues)
+			ok := run("mkdir -p /etc/apt/keyrings", 10*time.Second)
+			if ok {
+				_ = run("wget -qO /etc/apt/keyrings/trivy.gpg https://aquasecurity.github.io/trivy-repo/deb/public.key", 30*time.Second)
+				// Detect codename
+				out, code := runCmd(10*time.Second, "sh", "-c", "lsb_release -cs 2>/dev/null || cat /etc/os-release | grep VERSION_CODENAME | cut -d= -f2")
+				codename := strings.TrimSpace(strings.Split(out, "\n")[0])
+				if code == 0 && codename != "" {
+					repoLine := fmt.Sprintf("deb [signed-by=/etc/apt/keyrings/trivy.gpg] https://aquasecurity.github.io/trivy-repo/deb %s main", codename)
+					if writeErr := os.WriteFile("/etc/apt/sources.list.d/trivy.list", []byte(repoLine+"\n"), 0644); writeErr == nil {
+						_ = run("apt-get update -qq", 120*time.Second)
+						if run("apt-get install -y trivy", 300*time.Second) {
+							log.Printf("ensureTools: trivy installed via apt")
+							trivyFound = true
+						}
+					}
+				}
+			}
+			if !trivyFound {
+				// Fallback: download static binary from GitHub Releases (primary source)
+				// https://github.com/aquasecurity/trivy/releases
+				log.Printf("ensureTools: trivy apt install failed, trying GitHub Releases static binary...")
+				archStr := "64bit"
+				if runtime.GOARCH == "arm64" {
+					archStr = "ARM64"
+				}
+				// Fetch latest release tag from GitHub API, fallback to known stable
+				trivyVer := "0.74.0"
+				verOut, verCode := runCmd(15*time.Second, "wget", "-qO", "-", "https://api.github.com/repos/aquasecurity/trivy/releases/latest")
+				if verCode == 0 {
+					// Parse "tag_name": "v0.XX.Y" from the JSON
+					for _, line := range strings.Split(verOut, "\n") {
+						if strings.Contains(line, "tag_name") {
+							// "tag_name": "v0.74.0",
+							parts := strings.SplitN(line, ":", 2)
+							if len(parts) == 2 {
+								tag := strings.Trim(strings.TrimSpace(parts[1]), `",`)
+								tag = strings.TrimPrefix(tag, "v")
+								if tag != "" {
+									trivyVer = tag
+									log.Printf("ensureTools: latest trivy from GitHub API: v%s", tag)
+								}
+							}
+							break
+						}
+					}
+				}
+				// Asset naming: trivy_{ver}_Linux-{64bit|ARM64}.tar.gz
+				dlURL := fmt.Sprintf("https://github.com/aquasecurity/trivy/releases/download/v%s/trivy_%s_Linux-%s.tar.gz", trivyVer, trivyVer, archStr)
+				log.Printf("ensureTools: downloading trivy from %s", dlURL)
+				dlCmd := fmt.Sprintf("wget -qO /tmp/trivy.tar.gz %s", dlURL)
+				extractCmd := "tar -C /usr/local/bin -xzf /tmp/trivy.tar.gz trivy"
+				chmodCmd := "chmod +x /usr/local/bin/trivy"
+				if run(dlCmd, 300*time.Second) && run(extractCmd, 60*time.Second) && run(chmodCmd, 5*time.Second) {
+					log.Printf("ensureTools: trivy installed via GitHub Releases v%s", trivyVer)
+					trivyFound = true
+				} else {
+					log.Printf("ensureTools: trivy GitHub download failed")
+				}
+			}
+		}
+
+		if !osqueryFound {
+			log.Printf("ensureTools: installing osquery...")
+			if run("apt-get install -y osquery", 300*time.Second) {
+				log.Printf("ensureTools: osquery installed via apt")
+				osqueryFound = true
+			} else {
+				// Try adding osquery repo (direct file write, no quoting issues)
+				repoLine := "deb [trusted=yes] https://s3.amazonaws.com/osquery-packages/deb all main"
+				if writeErr := os.WriteFile("/etc/apt/sources.list.d/osquery.list", []byte(repoLine+"\n"), 0644); writeErr == nil {
+					_ = run("apt-get update -qq", 120*time.Second)
+					if run("apt-get install -y osquery", 300*time.Second) {
+						log.Printf("ensureTools: osquery installed via osquery repo")
+						osqueryFound = true
+					}
+				}
+			}
+		}
+
+	} else if hasDnf || hasYum {
+		pkg := "dnf"
+		if !hasDnf {
+			pkg = "yum"
+		}
+		log.Printf("ensureTools: %s detected, installing trivy/osquery...", pkg)
+		if !trivyFound {
+			repoCmd := fmt.Sprintf("%s config-manager --add-repo https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/trivy.repo && %s install -y trivy", pkg, pkg)
+			if run(repoCmd, 600*time.Second) {
+				log.Printf("ensureTools: trivy installed via %s", pkg)
+				trivyFound = true
+			}
+		}
+		if !osqueryFound {
+			if run(pkg+" install -y osquery", 600*time.Second) {
+				log.Printf("ensureTools: osquery installed via %s", pkg)
+				osqueryFound = true
+			}
+		}
+	}
+
+	log.Printf("ensureTools: done — trivy=%v osquery=%v", trivyFound, osqueryFound)
+}
+
+func ensureToolsWindows(trivyFound, osqueryFound bool) {
+	// winget is the primary package manager on modern Windows
+	_, wgErr := exec.LookPath("winget"); hasWinget := wgErr == nil
+	_, chErr := exec.LookPath("choco"); hasChoco := chErr == nil
+
+	if hasWinget {
+		if !trivyFound {
+			log.Printf("ensureTools: installing trivy via winget...")
+			out, code := runCmd(5*time.Minute, "winget", "install", "--id", "aquasecurity.trivy", "--silent", "--accept-package-agreements", "--accept-source-agreements")
+			if code == 0 {
+				log.Printf("ensureTools: trivy installed via winget")
+				trivyFound = true
+			} else {
+				log.Printf("ensureTools: trivy winget failed: %s", truncate(out, 200))
+			}
+		}
+		if !osqueryFound {
+			log.Printf("ensureTools: installing osquery via winget...")
+			out, code := runCmd(5*time.Minute, "winget", "install", "--id", "osquery.osquery", "--silent", "--accept-package-agreements", "--accept-source-agreements")
+			if code == 0 {
+				log.Printf("ensureTools: osquery installed via winget")
+				osqueryFound = true
+			} else {
+				log.Printf("ensureTools: osquery winget failed: %s", truncate(out, 200))
+			}
+		}
+	} else if hasChoco {
+		if !trivyFound {
+			log.Printf("ensureTools: installing trivy via choco...")
+			_, code := runCmd(5*time.Minute, "choco", "install", "trivy", "-y", "--no-progress")
+			if code == 0 {
+				log.Printf("ensureTools: trivy installed via choco")
+				trivyFound = true
+			}
+		}
+		if !osqueryFound {
+			log.Printf("ensureTools: installing osquery via choco...")
+			_, code := runCmd(5*time.Minute, "choco", "install", "osquery", "-y", "--no-progress")
+			if code == 0 {
+				log.Printf("ensureTools: osquery installed via choco")
+				osqueryFound = true
+			}
+		}
+	} else {
+		// No winget/choco — download Trivy + osquery directly from GitHub Releases / osquery.io
+		log.Printf("ensureTools: no winget/choco — direct download from GitHub Releases")
+		dataDir := os.Getenv("ProgramData") + "\\VMR"
+		_ = os.MkdirAll(dataDir, 0700)
+
+		if !trivyFound {
+			archStr := "64bit"
+			if runtime.GOARCH == "arm64" {
+				archStr = "arm64"
+			}
+			trivyVer := "0.74.0"
+			dlURL := fmt.Sprintf("https://github.com/aquasecurity/trivy/releases/download/v%s/trivy_%s_Windows-%s.zip", trivyVer, trivyVer, archStr)
+			log.Printf("ensureTools: downloading trivy from %s", dlURL)
+			_, c1 := runCmd(300*time.Second, "curl", "-L", "-o", dataDir+"\\trivy.zip", dlURL)
+			_, c2 := runCmd(60*time.Second, "tar", "-xf", dataDir+"\\trivy.zip", "-C", dataDir)
+			if c1 == 0 && c2 == 0 {
+				// Add to PATH for this session
+				os.Setenv("PATH", os.Getenv("PATH")+";"+dataDir)
+				if _, err := exec.LookPath(dataDir + "\\trivy.exe"); err == nil {
+					log.Printf("ensureTools: trivy installed at %s\\trivy.exe", dataDir)
+					trivyFound = true
+				}
+			}
+		}
+		if !osqueryFound {
+			dlURL := "https://pkg.osquery.io/windows/osquery-5.12.1.msi"
+			log.Printf("ensureTools: downloading osquery from %s", dlURL)
+			_, c1 := runCmd(300*time.Second, "curl", "-L", "-o", dataDir+"\\osquery.msi", dlURL)
+			_, c2 := runCmd(300*time.Second, "msiexec", "/i", dataDir+"\\osquery.msi", "/quiet", "/norestart")
+			if c1 == 0 && c2 == 0 {
+				if _, err := exec.LookPath("osqueryi"); err == nil {
+					log.Printf("ensureTools: osquery installed via MSI")
+					osqueryFound = true
+				}
+			}
+		}
+	}
+
+	log.Printf("ensureTools: done — trivy=%v osquery=%v", trivyFound, osqueryFound)
+}
+
 // runAgent is the main agent loop — used by both console and Windows-service modes
 func runAgent(cfg Config, deviceID string) {
 	log.Printf("VMR agent supervisor starting device=%s server=%s data=%s os=%s", deviceID, cfg.ServerURL, cfg.DataDir, runtime.GOOS)
+
+	// Silently install trivy/osquery before first inventory (runs in background, agent doesn't block)
+	go ensureTools()
 
 	doInventory := func() {
 		inv := collectInventory(cfg)

@@ -34,7 +34,7 @@ const corsOrigin = process.env.CORS_ORIGIN
   ? process.env.CORS_ORIGIN.split(',').map(s => s.trim()).filter(Boolean)
   : true; // true = reflect request origin (works with credentials)
 app.use(cors({ origin: corsOrigin as any, credentials: true }));
-app.use(express.json({ limit: '10mb' }));
+app.use(express.json({ limit: '50mb' }));
 // Handle preflight quickly
 app.options('*', cors({ origin: corsOrigin as any, credentials: true }));
 app.use(pinoHttp({ logger }));
