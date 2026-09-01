@@ -745,72 +745,44 @@ func ensureToolsLinux(trivyFound, osqueryFound bool) {
 
 	if hasApt {
 		log.Printf("ensureTools: apt detected, installing trivy/osquery...")
-		// Update package list first (ignore errors — cached list may be fine)
-		_ = run("apt-get update -qq", 120*time.Second)
-		// Install prerequisites
-		_ = run("apt-get install -y wget gnupg lsb-release software-properties-common", 180*time.Second)
 
 		if !trivyFound {
-			log.Printf("ensureTools: installing trivy...")
-			// Add trivy repo key + list file (direct file write, no bash quoting issues)
-			ok := run("mkdir -p /etc/apt/keyrings", 10*time.Second)
-			if ok {
-				_ = run("wget -qO /etc/apt/keyrings/trivy.gpg https://aquasecurity.github.io/trivy-repo/deb/public.key", 30*time.Second)
-				// Detect codename
-				out, code := runCmd(10*time.Second, "sh", "-c", "lsb_release -cs 2>/dev/null || cat /etc/os-release | grep VERSION_CODENAME | cut -d= -f2")
-				codename := strings.TrimSpace(strings.Split(out, "\n")[0])
-				if code == 0 && codename != "" {
-					repoLine := fmt.Sprintf("deb [signed-by=/etc/apt/keyrings/trivy.gpg] https://aquasecurity.github.io/trivy-repo/deb %s main", codename)
-					if writeErr := os.WriteFile("/etc/apt/sources.list.d/trivy.list", []byte(repoLine+"\n"), 0644); writeErr == nil {
-						_ = run("apt-get update -qq", 120*time.Second)
-						if run("apt-get install -y trivy", 300*time.Second) {
-							log.Printf("ensureTools: trivy installed via apt")
-							trivyFound = true
+			log.Printf("ensureTools: installing trivy from GitHub Releases (primary source)...")
+			// https://github.com/aquasecurity/trivy/releases
+			archStr := "64bit"
+			if runtime.GOARCH == "arm64" {
+				archStr = "ARM64"
+			}
+			// Fetch latest release tag from GitHub API, fallback to known stable
+			trivyVer := "0.74.0"
+			verOut, verCode := runCmd(15*time.Second, "wget", "-qO", "-", "https://api.github.com/repos/aquasecurity/trivy/releases/latest")
+			if verCode == 0 {
+				for _, line := range strings.Split(verOut, "\n") {
+					if strings.Contains(line, "tag_name") {
+						parts := strings.SplitN(line, ":", 2)
+						if len(parts) == 2 {
+							tag := strings.Trim(strings.TrimSpace(parts[1]), `",`)
+							tag = strings.TrimPrefix(tag, "v")
+							if tag != "" {
+								trivyVer = tag
+								log.Printf("ensureTools: latest trivy from GitHub API: v%s", tag)
+							}
 						}
+						break
 					}
 				}
 			}
-			if !trivyFound {
-				// Fallback: download static binary from GitHub Releases (primary source)
-				// https://github.com/aquasecurity/trivy/releases
-				log.Printf("ensureTools: trivy apt install failed, trying GitHub Releases static binary...")
-				archStr := "64bit"
-				if runtime.GOARCH == "arm64" {
-					archStr = "ARM64"
-				}
-				// Fetch latest release tag from GitHub API, fallback to known stable
-				trivyVer := "0.74.0"
-				verOut, verCode := runCmd(15*time.Second, "wget", "-qO", "-", "https://api.github.com/repos/aquasecurity/trivy/releases/latest")
-				if verCode == 0 {
-					// Parse "tag_name": "v0.XX.Y" from the JSON
-					for _, line := range strings.Split(verOut, "\n") {
-						if strings.Contains(line, "tag_name") {
-							// "tag_name": "v0.74.0",
-							parts := strings.SplitN(line, ":", 2)
-							if len(parts) == 2 {
-								tag := strings.Trim(strings.TrimSpace(parts[1]), `",`)
-								tag = strings.TrimPrefix(tag, "v")
-								if tag != "" {
-									trivyVer = tag
-									log.Printf("ensureTools: latest trivy from GitHub API: v%s", tag)
-								}
-							}
-							break
-						}
-					}
-				}
-				// Asset naming: trivy_{ver}_Linux-{64bit|ARM64}.tar.gz
-				dlURL := fmt.Sprintf("https://github.com/aquasecurity/trivy/releases/download/v%s/trivy_%s_Linux-%s.tar.gz", trivyVer, trivyVer, archStr)
-				log.Printf("ensureTools: downloading trivy from %s", dlURL)
-				dlCmd := fmt.Sprintf("wget -qO /tmp/trivy.tar.gz %s", dlURL)
-				extractCmd := "tar -C /usr/local/bin -xzf /tmp/trivy.tar.gz trivy"
-				chmodCmd := "chmod +x /usr/local/bin/trivy"
-				if run(dlCmd, 300*time.Second) && run(extractCmd, 60*time.Second) && run(chmodCmd, 5*time.Second) {
-					log.Printf("ensureTools: trivy installed via GitHub Releases v%s", trivyVer)
-					trivyFound = true
-				} else {
-					log.Printf("ensureTools: trivy GitHub download failed")
-				}
+			// Asset naming: trivy_{ver}_Linux-{64bit|ARM64}.tar.gz
+			dlURL := fmt.Sprintf("https://github.com/aquasecurity/trivy/releases/download/v%s/trivy_%s_Linux-%s.tar.gz", trivyVer, trivyVer, archStr)
+			log.Printf("ensureTools: downloading trivy from %s", dlURL)
+			dlCmd := fmt.Sprintf("wget -qO /tmp/trivy.tar.gz %s", dlURL)
+			extractCmd := "tar -C /usr/local/bin -xzf /tmp/trivy.tar.gz trivy"
+			chmodCmd := "chmod +x /usr/local/bin/trivy"
+			if run(dlCmd, 300*time.Second) && run(extractCmd, 60*time.Second) && run(chmodCmd, 5*time.Second) {
+				log.Printf("ensureTools: trivy installed via GitHub Releases v%s", trivyVer)
+				trivyFound = true
+			} else {
+				log.Printf("ensureTools: trivy GitHub download failed")
 			}
 		}
 
@@ -820,14 +792,17 @@ func ensureToolsLinux(trivyFound, osqueryFound bool) {
 				log.Printf("ensureTools: osquery installed via apt")
 				osqueryFound = true
 			} else {
-				// Try adding osquery repo (direct file write, no quoting issues)
-				repoLine := "deb [trusted=yes] https://s3.amazonaws.com/osquery-packages/deb all main"
-				if writeErr := os.WriteFile("/etc/apt/sources.list.d/osquery.list", []byte(repoLine+"\n"), 0644); writeErr == nil {
-					_ = run("apt-get update -qq", 120*time.Second)
-					if run("apt-get install -y osquery", 300*time.Second) {
-						log.Printf("ensureTools: osquery installed via osquery repo")
-						osqueryFound = true
-					}
+				// Direct download from pkg.osquery.io (NOT the broken S3 repo)
+				archStr := "amd64"
+				if runtime.GOARCH == "arm64" {
+					archStr = "arm64"
+				}
+				dlCmd := fmt.Sprintf("wget -qO /tmp/osquery.deb https://pkg.osquery.io/deb/osquery_5.12.1-1.linux_%s.deb", archStr)
+				dpkgCmd := "dpkg -i /tmp/osquery.deb"
+				fixCmd := "apt-get install -y -f"
+				if run(dlCmd, 300*time.Second) && run(dpkgCmd, 120*time.Second) && run(fixCmd, 120*time.Second) {
+					log.Printf("ensureTools: osquery installed via direct .deb")
+					osqueryFound = true
 				}
 			}
 		}
