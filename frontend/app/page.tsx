@@ -69,6 +69,27 @@ export default function Dashboard() {
   const criticalCount = (summary as any)?.findings?.critical ?? findings.filter((f: any) => f.riskScore >= 90).length;
   const overdueCount = (summary as any)?.findings?.overdue ?? 0;
 
+  const [remMsg, setRemMsg] = useState("");
+  async function handleRemediate(f: any) {
+    try {
+      const t = localStorage.getItem("vmr_token");
+      const r = await fetch(`${API}/remediations`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) },
+        body: JSON.stringify({
+          deviceId: f.deviceId,
+          findingId: f.id,
+          action: f.vulnerability.fixedVersion && f.vulnerability.fixedVersion.startsWith("KB") ? "patch_install" : "pkg_update",
+          params: { pkg: (f.evidenceJson?.software?.name || f.vulnerability.cveId), targetVersion: f.vulnerability.fixedVersion || "latest", cve: f.vulnerability.cveId },
+          dryRun: false,
+        }),
+      });
+      const j = await r.json();
+      if (!r.ok) { setRemMsg(`Remediation failed: ${JSON.stringify(j.error).slice(0,120)} (login as admin/operator for approval-gated writes)`); }
+      else { setRemMsg(`Created ${j.task.id} (${j.task.status}) — approve with operator, dispatch to agent`); fetch(`${API}/remediations`).then(r=>r.json()).then(d=>setTasks(d.tasks||[])).catch(()=>{}); }
+    } catch (e) { setRemMsg(`Network error: ${String(e).slice(0,100)}`); }
+  }
+
   return (
     <div className="flex min-h-screen">
       {/* Left rail — forensic filters */}
@@ -118,12 +139,27 @@ export default function Dashboard() {
           <div className="px-4 lg:px-6 py-3 flex items-center gap-2">
             <div className="display text-xl font-semibold flex-1">Risk & Remediation — <span className="text-white/60">what’s exposed, what’s next, prove it’s fixed</span></div>
             <nav className="hidden md:flex items-center gap-1 mono text-xs">
-              <a href="/devices/dev_001" className="border border-slate2 px-2 py-1 rounded hover:bg-slate2">Devices</a>
+              <a href="/devices" className="border border-slate2 px-2 py-1 rounded hover:bg-slate2">Devices</a>
+              <a href="/policies" className="border border-slate2 px-2 py-1 rounded hover:bg-slate2">Policies</a>
+              <a href="/users" className="border border-slate2 px-2 py-1 rounded hover:bg-slate2">Users</a>
               <a href="/audit" className="border border-slate2 px-2 py-1 rounded hover:bg-slate2">Audit</a>
               <a href="/reports" className="border border-slate2 px-2 py-1 rounded hover:bg-slate2">Reports</a>
             </nav>
             <span className="hidden lg:inline mono text-xs border border-amber0/30 text-amber0 px-2 py-1 rounded">{kevCount} KEV • {criticalCount} Critical • {overdueCount} Overdue</span>
-            <a href="/login" className="text-sm bg-teal0 text-slate0 px-3 py-1.5 rounded font-medium">Sign in</a>
+            {(() => {
+              const u = typeof window !== "undefined" ? localStorage.getItem("vmr_user") : null;
+              const token = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
+              if (token && u) {
+                const user = JSON.parse(u);
+                return (
+                  <div className="flex items-center gap-2">
+                    <span className="mono text-xs text-white/60 hidden lg:inline">{user.email} ({user.role})</span>
+                    <button onClick={()=>{ localStorage.removeItem("vmr_token"); localStorage.removeItem("vmr_user"); document.cookie = "vmr_token=; path=/; max-age=0"; fetch(`${API}/auth/logout`,{method:"POST",headers:{Authorization:`Bearer ${token}`}}).catch(()=>{}); location.reload(); }} className="text-sm border border-slate2 px-3 py-1.5 rounded font-medium hover:bg-slate2">Logout</button>
+                  </div>
+                );
+              }
+              return <a href="/login" className="text-sm bg-teal0 text-slate0 px-3 py-1.5 rounded font-medium">Sign in</a>;
+            })()}
           </div>
         </header>
 
@@ -175,10 +211,11 @@ export default function Dashboard() {
             <KpiCard label="MTTR" value={summary ? `${(summary as any).remediation?.mttrHours ?? 18}h` : "…"} trend={summary ? `${(summary as any).compliance?.slaCompliance ?? 94}% SLA` : "…"} accent="teal" foot={summary ? `pending ${(summary as any).remediation?.pendingApproval ?? 0}` : "loading…"} />
           </div>
 
+          {remMsg && <div className="mono text-xs bg-slate1 border border-slate2 rounded px-3 py-2">{remMsg}</div>}
           <div className="grid grid-cols-1 xl:grid-cols-3 gap-4">
             <div className="xl:col-span-2 space-y-4">
               <RiskBurndown trends={trends || summary} />
-              <FindingStream findings={findings} />
+              <FindingStream findings={findings} onRemediate={handleRemediate} />
             </div>
             <div className="space-y-4">
               <KevCountdown findings={findings} />
@@ -189,7 +226,7 @@ export default function Dashboard() {
 
           {/* Devices mini */}
           <div className="border border-slate2 rounded-lg bg-slate1 overflow-hidden">
-            <div className="px-4 py-3 border-b border-slate2 flex justify-between items-center"><span className="text-sm font-semibold tracking-wide">ASSET INVENTORY</span><span className="mono text-xs text-white/50">{devices.length} devices</span><div className="flex gap-2"><button onClick={()=>setShowAddHosts(v=>!v)} className="mono text-xs bg-teal0 text-slate0 px-2 py-1 rounded font-semibold">+ Add hosts</button><a href="/devices/dev_001" className="mono text-xs text-teal0 hover:underline px-2 py-1">View →</a></div></div>
+            <div className="px-4 py-3 border-b border-slate2 flex justify-between items-center"><span className="text-sm font-semibold tracking-wide">ASSET INVENTORY</span><span className="mono text-xs text-white/50">{devices.length} devices</span><div className="flex gap-2"><button onClick={()=>setShowAddHosts(v=>!v)} className="mono text-xs bg-teal0 text-slate0 px-2 py-1 rounded font-semibold">+ Add hosts</button><a href="/devices" className="mono text-xs text-teal0 hover:underline px-2 py-1">View →</a></div></div>
             <div className="overflow-auto">
               <table className="w-full text-sm">
                 <thead className="mono text-xs text-white/50"><tr><th className="text-left px-4 py-2">Hostname</th><th className="text-left">OS</th><th className="text-left">Group</th><th className="text-left">Criticality</th><th className="text-left">Last seen</th></tr></thead>

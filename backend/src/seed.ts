@@ -89,18 +89,18 @@ async function seed() {
   }
 
   const vulns = [
-    { cveId: 'CVE-2024-38193', cvss: 9.8, kev: true, description: 'Windows Win32k Elevation of Privilege', advisoryUrl: 'https://msrc.microsoft.com/CVE-2024-38193', fixedVersion: 'KB5040442' },
-    { cveId: 'CVE-2023-44487', cvss: 7.5, kev: true, description: 'HTTP/2 Rapid Reset', advisoryUrl: 'https://nvd.nist.gov/vuln/detail/CVE-2023-44487', fixedVersion: '1.25.3' },
-    { cveId: 'CVE-2024-21412', cvss: 8.1, kev: false, description: 'Microsoft Defender Smartscreen Bypass', advisoryUrl: 'https://msrc.microsoft.com/CVE-2024-21412', fixedVersion: '1.395.64.0' },
-    { cveId: 'CVE-2024-3094', cvss: 10.0, kev: true, description: 'XZ Utils backdoor', advisoryUrl: 'https://nvd.nist.gov/vuln/detail/CVE-2024-3094', fixedVersion: '5.4.5' },
+    { cveId: 'CVE-2024-38193', cvss: 9.8, kev: true, description: 'Windows Win32k Elevation of Privilege', advisoryUrl: 'https://msrc.microsoft.com/CVE-2024-38193', fixedVersion: 'KB5040442', aliases: 'windows,win32k' },
+    { cveId: 'CVE-2023-44487', cvss: 7.5, kev: true, description: 'HTTP/2 Rapid Reset', advisoryUrl: 'https://nvd.nist.gov/vuln/detail/CVE-2023-44487', fixedVersion: '1.25.3', aliases: 'nginx,httpd,envoy,h2o' },
+    { cveId: 'CVE-2024-21412', cvss: 8.1, kev: false, description: 'Microsoft Defender Smartscreen Bypass', advisoryUrl: 'https://msrc.microsoft.com/CVE-2024-21412', fixedVersion: '1.395.64.0', aliases: 'smartscreen,defender' },
+    { cveId: 'CVE-2024-3094', cvss: 10.0, kev: true, description: 'XZ Utils backdoor', advisoryUrl: 'https://nvd.nist.gov/vuln/detail/CVE-2024-3094', fixedVersion: '5.4.5', aliases: 'xz,xz-utils' },
   ];
   for (const v of vulns) {
     await prisma.vulnerability.upsert({
       where: { cveId: v.cveId },
-      update: { cvss: v.cvss, kev: v.kev, description: v.description, advisoryUrl: v.advisoryUrl, fixedVersion: v.fixedVersion },
+      update: { cvss: v.cvss, kev: v.kev, description: v.description, advisoryUrl: v.advisoryUrl, fixedVersion: v.fixedVersion, aliases: v.aliases },
       create: v,
     });
-    console.log(`[seed] vuln ${v.cveId} kev=${v.kev}`);
+    console.log(`[seed] vuln ${v.cveId} kev=${v.kev} aliases=${v.aliases}`);
   }
 
   // policies — handle both postgres Json and sqlite String (file: URL)

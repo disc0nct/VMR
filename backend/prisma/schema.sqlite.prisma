@@ -88,6 +88,7 @@ model Vulnerability {
   description String?
   advisoryUrl String?
   fixedVersion String?
+  aliases      String?   // comma-separated product keywords for correlation (e.g. "xz,xz-utils")
   findings    Finding[]
   patches     Patch[]
   @@index([kev, cvss])
@@ -182,7 +183,7 @@ model AuditEvent {
   targetId   String?
   beforeJson String?
   afterJson  String?
-  hashChain  String   @unique
+  hashChain  String   @unique @default("temp")
   prevHash   String?
   createdAt  DateTime @default(now())
   @@index([tenantId, createdAt])

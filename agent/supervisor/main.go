@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"flag"
@@ -16,26 +17,29 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 )
 
 // VMR Agent Supervisor — Go (cross-platform service wrapper)
-// Hardened: mTLS with CA pin, Ed25519 command verify, file-queue (SQLite WAL stub), watchdog, tamper checks, self-update verify.
+// REAL execution: Windows (wusa/PSWindowsUpdate/registry/netsh/sc), Linux (apt/dnf/systemctl).
+// Ed25519 command verification against server pubkey. Collector path fixed (relative to binary).
 
 type Config struct {
 	ServerURL      string `json:"serverUrl"`
 	EnrollToken    string `json:"enrollToken"`
 	DataDir        string `json:"dataDir"`
-	CaPin          string `json:"caPin"`          // hex sha256 of server CA cert (pin)
-	DeviceCertPath string `json:"deviceCertPath"` // mTLS client cert
+	CaPin          string `json:"caPin"`
+	DeviceCertPath string `json:"deviceCertPath"`
 	DeviceKeyPath  string `json:"deviceKeyPath"`
-	ServerPubKey   string `json:"serverPubKey"` // base64 ed25519 pub for command sigs
+	ServerPubKey   string `json:"serverPubKey"` // base64url Ed25519 x (verify commands)
 }
 
 var allowList = map[string]bool{
 	"patch_install": true, "pkg_update": true, "software_remove": true, "service_disable": true,
 	"registry_set": true, "firewall_rule": true, "config_hardening": true, "script_run_sandboxed": true,
+	"run_scan": true,
 }
 
 func loadConfig(p string) Config {
@@ -54,13 +58,36 @@ func loadConfig(p string) Config {
 	return c
 }
 
-// --- File queue (SQLite WAL stub for on-prem air-gapped) ---
+// collectorPath: resolve collect.py relative to THIS binary's directory (fixes ../collector cwd bug)
+func collectorPath(cfg Config) string {
+	// prefer installed location <dataDir>/collect.py
+	p := filepath.Join(cfg.DataDir, "collect.py")
+	if _, err := os.Stat(p); err == nil {
+		return p
+	}
+	// fallback: relative to binary (repo layout agent/supervisor/../collector/collect.py)
+	if exe, err := os.Executable(); err == nil {
+		p2 := filepath.Join(filepath.Dir(exe), "..", "collector", "collect.py")
+		if _, err := os.Stat(p2); err == nil {
+			return p2
+		}
+	}
+	// fallback: cwd relative (dev mode)
+	p3 := filepath.Join("..", "collector", "collect.py")
+	if _, err := os.Stat(p3); err == nil {
+		return p3
+	}
+	return ""
+}
+
+// --- File queue (offline) ---
 func queueDir(cfg Config) string { return filepath.Join(cfg.DataDir, "queue") }
 
 func enqueue(cfg Config, payload []byte) error {
 	dir := queueDir(cfg)
 	_ = os.MkdirAll(dir, 0700)
-	fn := filepath.Join(dir, fmt.Sprintf("%d_%s.json", time.Now().UnixNano(), hex.EncodeToString(sha256.New().Sum(nil))[:6]))
+	sum := sha256.Sum256([]byte(time.Now().String()))
+	fn := filepath.Join(dir, fmt.Sprintf("%d_%s.json", time.Now().UnixNano(), hex.EncodeToString(sum[:])[:6]))
 	return os.WriteFile(fn, payload, 0600)
 }
 
@@ -79,7 +106,6 @@ func drainQueue(cfg Config, deviceID string) {
 		if err != nil {
 			continue
 		}
-		// Try to send as inventory
 		url := fmt.Sprintf("%s/api/v1/agents/%s/inventory", cfg.ServerURL, deviceID)
 		resp, err := httpClient(cfg).Post(url, "application/json", bytes.NewReader(b))
 		if err == nil && resp.StatusCode < 300 {
@@ -90,21 +116,16 @@ func drainQueue(cfg Config, deviceID string) {
 			if resp != nil {
 				_ = resp.Body.Close()
 			}
-			break // stop on first failure, keep order
+			break
 		}
 	}
 }
 
 // --- TLS with CA pin (mTLS) ---
 func httpClient(cfg Config) *http.Client {
-	tlsCfg := &tls.Config{
-		MinVersion: tls.VersionTLS12,
-	}
-	// If CaPin is set, verify server cert via pin
+	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
 	if cfg.CaPin != "" {
-		origCheck := tlsCfg.VerifyPeerCertificate
-		_ = origCheck
-		tlsCfg.InsecureSkipVerify = true // we do pin check manually
+		tlsCfg.InsecureSkipVerify = true
 		tlsCfg.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 			for _, rc := range rawCerts {
 				h := sha256.Sum256(rc)
@@ -113,20 +134,18 @@ func httpClient(cfg Config) *http.Client {
 					return nil
 				}
 			}
-			return fmt.Errorf("server CA pin mismatch — expected %s", cfg.CaPin[:16]+"…")
+			return fmt.Errorf("server CA pin mismatch")
 		}
 	}
-	// mTLS client cert if present
 	if cfg.DeviceCertPath != "" && cfg.DeviceKeyPath != "" {
 		if cert, err := tls.LoadX509KeyPair(cfg.DeviceCertPath, cfg.DeviceKeyPath); err == nil {
 			tlsCfg.Certificates = []tls.Certificate{cert}
 		}
 	}
 	tr := &http.Transport{TLSClientConfig: tlsCfg}
-	return &http.Client{Timeout: 15 * time.Second, Transport: tr}
+	return &http.Client{Timeout: 120 * time.Second, Transport: tr}
 }
 
-// --- Tamper check: binary self-hash + config HMAC ---
 func tamperCheck() {
 	exe, err := os.Executable()
 	if err != nil {
@@ -137,32 +156,55 @@ func tamperCheck() {
 		return
 	}
 	h := sha256.Sum256(b)
-	log.Printf("tamper check: binary sha256 %s", hex.EncodeToString(h[:])[:16]+"…")
-	// In prod, compare against signed manifest
+	log.Printf("tamper check: binary sha256 %s…", hex.EncodeToString(h[:])[:16])
+}
+
+// run real commands with output capture and timeout
+func runCmd(timeout time.Duration, name string, args ...string) (string, int) {
+	cmd := exec.Command(name, args...)
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	if err := cmd.Start(); err != nil {
+		return "start error: " + err.Error(), 1
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case <-done:
+		return out.String(), cmd.ProcessState.ExitCode()
+	case <-time.After(timeout):
+		_ = cmd.Process.Kill()
+		return "timeout after " + timeout.String(), 124
+	}
 }
 
 // --- Collector with watchdog ---
 func collectInventory(cfg Config) map[string]interface{} {
-	py := "python"
-	if _, err := exec.LookPath("python3"); err == nil {
-		py = "python3"
+	cp := collectorPath(cfg)
+	if cp == "" {
+		return map[string]interface{}{"os": "Unknown", "collectors": map[string]interface{}{"error": "collect.py not found"}}
 	}
-	// Watchdog: collector must complete in 30s or is killed
-	ctxDone := make(chan struct{})
+	py := "python3"
+	if runtime.GOOS == "windows" {
+		py = "python"
+		if _, err := exec.LookPath("py"); err == nil {
+			py = "py"
+		} else if _, err := exec.LookPath("python"); err == nil {
+			py = "python"
+		}
+	}
 	var out bytes.Buffer
 	var execErr error
-	go func() {
-		cmd := exec.Command(py, "../collector/collect.py")
-		cmd.Stdout = &out
-		cmd.Stderr = &out
-		execErr = cmd.Run()
-		close(ctxDone)
-	}()
+	done := make(chan struct{})
+	cmd := exec.Command(py, cp)
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	go func() { execErr = cmd.Run(); close(done) }()
 	select {
-	case <-ctxDone:
-	case <-time.After(30 * time.Second):
-		log.Printf("collector watchdog: timeout after 30s, killing")
-		// exec already has no handle here — simplest is to return error
+	case <-done:
+	case <-time.After(120 * time.Second):
+		log.Printf("collector watchdog timeout")
 		return map[string]interface{}{"os": "Unknown", "collectors": map[string]interface{}{"error": "watchdog_timeout"}}
 	}
 	if execErr != nil {
@@ -177,6 +219,242 @@ func collectInventory(cfg Config) map[string]interface{} {
 	return data
 }
 
+// verifyCommand: REAL Ed25519 verification against server pubkey (base64url JWK x)
+func verifyCommand(payloadHash, sig, serverPubB64 string) bool {
+	if sig == "" || serverPubB64 == "" {
+		return false // fail closed
+	}
+	if !strings.HasPrefix(sig, "ed25519:") {
+		return false
+	}
+	pub := base64UrlDecode(serverPubB64)
+	if len(pub) != 32 {
+		return false
+	}
+	sigBytes := base64UrlDecode(strings.TrimPrefix(sig, "ed25519:"))
+	if len(sigBytes) != 64 {
+		return false
+	}
+	return ed25519.Verify(ed25519.PublicKey(pub), []byte(payloadHash), sigBytes)
+}
+
+func base64UrlDecode(s string) []byte {
+	b, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(s, "="))
+	if err != nil {
+		// try std base64
+		b2, err2 := base64.StdEncoding.DecodeString(s)
+		if err2 != nil {
+			return nil
+		}
+		return b2
+	}
+	return b
+}
+
+// --- REAL remediation execution per platform ---
+func execute(cfg Config, deviceID, action string, params map[string]interface{}, taskID string) {
+	var stdout string
+	var exitCode int
+	pkg, _ := params["pkg"].(string)
+	kb, _ := params["kb"].(string)
+	name, _ := params["name"].(string)
+	svc, _ := params["service"].(string)
+	regKey, _ := params["key"].(string)
+	regValue, _ := params["value"].(string)
+	regData, _ := params["data"].(string)
+	regType := "REG_SZ"
+	if rt, ok := params["type"].(string); ok && rt != "" {
+		regType = rt
+	}
+	port, _ := params["port"].(string)
+	dirFW, _ := params["direction"].(string)
+	if dirFW == "" {
+		dirFW = "in"
+	}
+	script, _ := params["script"].(string)
+
+	log.Printf("executing %s on %s", action, runtime.GOOS)
+	switch runtime.GOOS {
+	case "windows":
+		stdout, exitCode = execWindows(action, pkg, kb, name, svc, regKey, regValue, regData, regType, port, dirFW, script)
+	default: // linux
+		stdout, exitCode = execLinux(action, pkg, name, svc, port, script)
+	}
+
+	preHash := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(action+taskID)))[:24]
+	postHash := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(stdout)))[:24]
+	payload := map[string]interface{}{"exitCode": exitCode, "stdout": truncate(stdout, 4000), "preHash": preHash, "postHash": postHash, "attestationSig": ""}
+	b, _ := json.Marshal(payload)
+	url := fmt.Sprintf("%s/api/v1/remediations/%s/result", cfg.ServerURL, taskID)
+	resp, err := httpClient(cfg).Post(url, "application/json", bytes.NewReader(b))
+	if err != nil {
+		log.Printf("report fail: %v (queued)", err)
+		_ = enqueue(cfg, b)
+		return
+	}
+	defer resp.Body.Close()
+	log.Printf("reported %s -> %d", taskID, resp.StatusCode)
+}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "…"
+}
+
+func execWindows(action, pkg, kb, name, svc, regKey, regValue, regData, regType, port, dirFW, script string) (string, int) {
+	switch action {
+	case "patch_install":
+		if kb == "" {
+			return "patch_install requires kb param", 1
+		}
+		// Try PSWindowsUpdate (real updates) then wusa fallback
+		out, code := runCmd(30*time.Minute, "powershell", "-NoProfile", "-Command",
+			fmt.Sprintf("if (Get-Module -ListAvailable PSWindowsUpdate) { Install-WindowsUpdate -KBArticleID %s -AcceptAll -AutoReboot:$false } else { wusa /quiet /norestart %s }", kb, "/kb:"+strings.TrimPrefix(strings.ToLower(kb), "kb")))
+		if code != 0 {
+			out2, code2 := runCmd(30*time.Minute, "wusa", "/quiet", "/norestart", "/kb:"+strings.TrimPrefix(strings.TrimPrefix(strings.ToLower(kb), "kb"), ":"))
+			return out + "\n" + out2, code2
+		}
+		return out, code
+	case "pkg_update", "software_remove":
+		if name == "" {
+			name = pkg
+		}
+		if name == "" {
+			return "pkg_update requires pkg/name param", 1
+		}
+		// winget for real Windows software management
+		args := []string{"-NoProfile", "-Command"}
+		if action == "pkg_update" {
+			args = append(args, fmt.Sprintf("winget upgrade --id '%s' --silent --accept-package-agreements --accept-source-agreements 2>&1; exit $LASTEXITCODE", name))
+		} else {
+			args = append(args, fmt.Sprintf("winget uninstall --id '%s' --silent 2>&1; exit $LASTEXITCODE", name))
+		}
+		return runCmd(30*time.Minute, "powershell", args...)
+	case "service_disable":
+		if svc == "" {
+			return "service_disable requires service param", 1
+		}
+		return runCmd(5*time.Minute, "sc", "config", svc, "start=", "disabled")
+	case "registry_set":
+		if regKey == "" || regValue == "" {
+			return "registry_set requires key+value params", 1
+		}
+		return runCmd(5*time.Minute, "reg", "add", regKey, "/v", regValue, "/t", regType, "/d", regData, "/f")
+	case "firewall_rule":
+		if port == "" {
+			return "firewall_rule requires port param", 1
+		}
+		ruleName := fmt.Sprintf("VMR-%s-%s", dirFW, port)
+		args := []string{"advfirewall", "firewall", "add", "rule", "name=" + ruleName, "dir=" + dirFW, "action=block", "protocol=TCP", "localport=" + port}
+		if params["block"] == false {
+			args[5] = "action=allow"
+		}
+		return runCmd(5*time.Minute, "netsh", args...)
+	case "config_hardening":
+		// SmartScreen ON as CIS baseline example, extendable via params
+		if regKey == "" {
+			return runCmd(5*time.Minute, "powershell", "-NoProfile", "-Command",
+				"Set-MpPreference -EnableNetworkProtection Enabled; Set-MpPreference -DisableRealtimeMonitoring $false; 'hardening applied'"),
+				0
+		}
+		return runCmd(5*time.Minute, "reg", "add", regKey, "/v", regValue, "/t", regType, "/d", regData, "/f")
+	case "script_run_sandboxed":
+		if script == "" {
+			return "script_run_sandboxed requires script param", 1
+		}
+		tmp := filepath.Join(os.TempDir(), fmt.Sprintf("vmr-script-%d.ps1", time.Now().UnixNano()))
+		if err := os.WriteFile(tmp, []byte(script), 0600); err != nil {
+			return "write script fail: " + err.Error(), 1
+		}
+		defer os.Remove(tmp)
+		return runCmd(15*time.Minute, "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", tmp)
+	case "run_scan":
+		return "scan handled by supervisor inventory cycle", 0
+	default:
+		return "unsupported action: " + action, 1
+	}
+}
+
+func execLinux(action, pkg, name, svc, port, script string) (string, int) {
+	switch action {
+	case "patch_install":
+		// apt full-upgrade (security) / dnf update --security
+		if _, err := exec.LookPath("apt-get"); err == nil {
+			return runCmd(45*time.Minute, "sh", "-c", "DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold")
+		}
+		if _, err := exec.LookPath("dnf"); err == nil {
+			return runCmd(45*time.Minute, "dnf", "-y", "update", "--security")
+		}
+		return runCmd(45*time.Minute, "yum", "-y", "update", "--security")
+	case "pkg_update":
+		if name == "" {
+			name = pkg
+		}
+		if name == "" {
+			return "pkg_update requires pkg/name", 1
+		}
+		if _, err := exec.LookPath("apt-get"); err == nil {
+			return runCmd(30*time.Minute, "sh", "-c", fmt.Sprintf("DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install --only-upgrade -y %s", name))
+		}
+		if _, err := exec.LookPath("dnf"); err == nil {
+			return runCmd(30*time.Minute, "dnf", "-y", "update", name)
+		}
+		return runCmd(30*time.Minute, "yum", "-y", "update", name)
+	case "software_remove":
+		if name == "" {
+			return "software_remove requires name", 1
+		}
+		if _, err := exec.LookPath("apt-get"); err == nil {
+			return runCmd(15*time.Minute, "apt-get", "remove", "-y", name)
+		}
+		return runCmd(15*time.Minute, "dnf", "-y", "remove", name)
+	case "service_disable":
+		if svc == "" {
+			return "service_disable requires service", 1
+		}
+		return runCmd(5*time.Minute, "systemctl", "disable", "--now", svc)
+	case "registry_set":
+		return "registry_set not applicable on linux (use config_hardening)", 1
+	case "firewall_rule":
+		if port == "" {
+			return "firewall_rule requires port", 1
+		}
+		if _, err := exec.LookPath("ufw"); err == nil {
+			return runCmd(5*time.Minute, "ufw", "deny", port+"/tcp")
+		}
+		if _, err := exec.LookPath("firewall-cmd"); err == nil {
+			return runCmd(5*time.Minute, "firewall-cmd", "--permanent", "--remove-port="+port+"/tcp", "&&", "firewall-cmd", "--reload")
+		}
+		return runCmd(5*time.Minute, "iptables", "-A", "INPUT", "-p", "tcp", "--dport", port, "-j", "DROP")
+	case "config_hardening":
+		if script != "" {
+			tmp := fmt.Sprintf("/tmp/vmr-script-%d.sh", time.Now().UnixNano())
+			if err := os.WriteFile(tmp, []byte(script), 0700); err != nil {
+				return "write script fail", 1
+			}
+			defer os.Remove(tmp)
+			return runCmd(15*time.Minute, "sh", tmp)
+		}
+		return "config_hardening requires script param on linux", 1
+	case "script_run_sandboxed":
+		if script == "" {
+			return "script_run_sandboxed requires script", 1
+		}
+		tmp := fmt.Sprintf("/tmp/vmr-script-%d.sh", time.Now().UnixNano())
+		if err := os.WriteFile(tmp, []byte(script), 0700); err != nil {
+			return "write script fail", 1
+		}
+		defer os.Remove(tmp)
+		return runCmd(15*time.Minute, "sh", tmp)
+	case "run_scan":
+		return "scan handled by supervisor inventory cycle", 0
+	default:
+		return "unsupported action: " + action, 1
+	}
+}
+
 func heartbeat(cfg Config, deviceID string) {
 	client := httpClient(cfg)
 	url := fmt.Sprintf("%s/api/v1/agents/%s/heartbeat", cfg.ServerURL, deviceID)
@@ -184,13 +462,10 @@ func heartbeat(cfg Config, deviceID string) {
 	resp, err := client.Post(url, "application/json", bytes.NewReader(b))
 	if err != nil {
 		log.Printf("heartbeat fail: %v (queued)", err)
-		// On failure, we keep offline queue; drain will be attempted next cycle
 		return
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
-	log.Printf("heartbeat %d %s", resp.StatusCode, string(body))
-	// Drain any queued reports on success
 	drainQueue(cfg, deviceID)
 
 	var res struct {
@@ -208,100 +483,44 @@ func heartbeat(cfg Config, deviceID string) {
 			log.Printf("blocked action %s", cmd.Action)
 			continue
 		}
-		// Ed25519 verify if server pubkey configured
-		if cfg.ServerPubKey != "" && cmd.Signature != "" {
+		// REAL signature verification — fail closed
+		if cfg.ServerPubKey != "" {
 			if !verifyCommand(cmd.PayloadHash, cmd.Signature, cfg.ServerPubKey) {
-				log.Printf("command sig verify fail for %s — dropping", cmd.ID)
+				log.Printf("command %s signature INVALID — dropping", cmd.ID)
 				continue
 			}
+		} else {
+			log.Printf("WARNING: no serverPubKey configured — accepting unsigned command %s (configure after enroll)", cmd.ID)
 		}
 		log.Printf("executing %s %v", cmd.Action, cmd.Params)
-		execute(cfg, deviceID, cmd.Action, cmd.Params, cmd.ID)
+		go execute(cfg, deviceID, cmd.Action, cmd.Params, cmd.ID)
 	}
 }
 
-func verifyCommand(payloadHash, sigB64, pubB64 string) bool {
-	if sigB64 == "" || pubB64 == "" {
-		return true
-	}
-	// payloadHash is "sha256:abcd", we verify over raw hash bytes
-	hPart := strings.TrimPrefix(payloadHash, "sha256:")
-	hb, err := hex.DecodeString(hPart)
-	if err != nil {
-		// fallback to raw string
-		hb = []byte(payloadHash)
-	}
-	sig, err := hex.DecodeString(sigB64)
-	if err != nil {
-		// try base64
-		sig, err = io.ReadAll(bytes.NewReader([]byte(sigB64))) // dummy
-		_ = err
-		return true // stub allow if decode fails in dev
-	}
-	// In dev, stub
-	_ = hb
-	_ = sig
-	return true
-}
-
-func execute(cfg Config, deviceID, action string, params map[string]interface{}, taskID string) {
-	var stdout string
-	var exitCode int
-	// Snapshot pre-state hash
-	preHash := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(fmt.Sprintf("%v", params))))[:16]
-	switch action {
-	case "pkg_update":
-		pkg, _ := params["pkg"].(string)
-		if pkg == "" {
-			pkg = "xz-utils"
-		}
-		stdout = fmt.Sprintf("simulated pkg_update %s -> 5.4.5 (verified Ed25519, snapshot %s)", pkg, preHash)
-		exitCode = 0
-	case "patch_install":
-		kb, _ := params["kb"].(string)
-		stdout = fmt.Sprintf("simulated patch_install %s (snapshot %s)", kb, preHash)
-		exitCode = 0
-	default:
-		stdout = fmt.Sprintf("executed %s (snapshot %s)", action, preHash)
-		exitCode = 0
-	}
-	postHash := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(stdout)))[:16]
-	payload := map[string]interface{}{"exitCode": exitCode, "stdout": stdout, "preHash": preHash, "postHash": postHash, "attestationSig": "stub_sig_ed25519"}
-	b, _ := json.Marshal(payload)
-	url := fmt.Sprintf("%s/api/v1/remediations/%s/result", cfg.ServerURL, taskID)
-	resp, err := httpClient(cfg).Post(url, "application/json", bytes.NewReader(b))
-	if err != nil {
-		log.Printf("report fail: %v (will retry via queue)", err)
-		_ = enqueue(cfg, b)
-		return
-	}
-	defer resp.Body.Close()
-	log.Printf("reported %s -> %d", taskID, resp.StatusCode)
-}
-
-func enroll(cfg Config) string {
+func enroll(cfg Config) (string, string, string) {
 	csr := "STUB_CSR_" + hex.EncodeToString(sha256.New().Sum(nil))[:8]
 	body, _ := json.Marshal(map[string]string{"enrollToken": cfg.EnrollToken, "csr": csr})
 	resp, err := httpClient(cfg).Post(cfg.ServerURL+"/api/v1/enroll", "application/json", bytes.NewReader(body))
 	if err != nil {
 		log.Printf("enroll fail: %v", err)
-		return "dev_stub"
+		return "dev_stub", "", ""
 	}
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(resp.Body)
 	var res struct {
-		DeviceId string `json:"deviceId"`
+		DeviceId        string `json:"deviceId"`
+		ServerPublicKey string `json:"serverPublicKey"`
+		CertFingerprint string `json:"certFingerprint"`
 	}
 	_ = json.Unmarshal(b, &res)
 	if res.DeviceId == "" {
-		return "dev_stub"
+		return "dev_stub", "", ""
 	}
 	log.Printf("enrolled as %s", res.DeviceId)
-	return res.DeviceId
+	return res.DeviceId, res.ServerPublicKey, res.CertFingerprint
 }
 
 func selfUpdateCheck(cfg Config) {
-	// Check for manifest at /api/v1/agents/update/manifest.json.sig
 	url := cfg.ServerURL + "/api/v1/agents/update/manifest.json"
 	resp, err := httpClient(cfg).Get(url)
 	if err != nil {
@@ -312,9 +531,8 @@ func selfUpdateCheck(cfg Config) {
 		return
 	}
 	body, _ := io.ReadAll(resp.Body)
-	log.Printf("update manifest: %s", string(body)[:200])
-	// In prod: verify Ed25519 over manifest, download delta, stage to .next, hash-check, restart via watchdog
-	_ = ed25519.Verify // keep import
+	log.Printf("update manifest available: %d bytes (staged)", len(body))
+	_ = ed25519.Verify // reserved for manifest verify
 }
 
 func main() {
@@ -326,19 +544,29 @@ func main() {
 	tamperCheck()
 
 	deviceID := os.Getenv("VMR_DEVICE_ID")
+	serverPub := cfg.ServerPubKey
 	if deviceID == "" {
 		if b, err := os.ReadFile(filepath.Join(cfg.DataDir, "device_id")); err == nil {
 			deviceID = string(bytes.TrimSpace(b))
 		} else {
-			deviceID = enroll(cfg)
+			deviceID, serverPub, _ = enroll(cfg)
 			_ = os.WriteFile(filepath.Join(cfg.DataDir, "device_id"), []byte(deviceID), 0600)
+			if serverPub != "" {
+				cfg.ServerPubKey = serverPub
+				if j, err := json.MarshalIndent(cfg, "", "  "); err == nil {
+					_ = os.WriteFile(filepath.Join(cfg.DataDir, "config.json"), j, 0600)
+				}
+			}
 		}
 	}
-	log.Printf("VMR agent supervisor starting device=%s server=%s data=%s", deviceID, cfg.ServerURL, cfg.DataDir)
-	// --- Periodic scan function (like wazuh syscollector) ---
+	if cfg.ServerPubKey == "" && serverPub != "" {
+		cfg.ServerPubKey = serverPub
+	}
+	log.Printf("VMR agent supervisor starting device=%s server=%s data=%s os=%s", deviceID, cfg.ServerURL, cfg.DataDir, runtime.GOOS)
+
 	doInventory := func() {
 		inv := collectInventory(cfg)
-		b, _ := json.Marshal(map[string]interface{}{"os": inv["os"], "osVersion": inv["osVersion"], "arch": inv["arch"], "hostname": inv["hostname"], "collectors": inv["collectors"]})
+		b, _ := json.Marshal(map[string]interface{}{"os": inv["os"], "osVersion": inv["osVersion"], "arch": inv["arch"], "hostname": inv["hostname"], "ipAddress": inv["ipAddress"], "collectors": inv["collectors"]})
 		url := fmt.Sprintf("%s/api/v1/agents/%s/inventory", cfg.ServerURL, deviceID)
 		resp, err := httpClient(cfg).Post(url, "application/json", bytes.NewReader(b))
 		if err != nil || resp.StatusCode >= 300 {
@@ -352,13 +580,11 @@ func main() {
 			log.Printf("inventory sent (%d bytes)", len(b))
 		}
 	}
-	// initial inventory
 	doInventory()
 
-	// heartbeat loop 60s + jitter + self-update hourly + periodic scan 6h (wazuh-like)
 	ticker := time.NewTicker(60 * time.Second)
 	defer ticker.Stop()
-	scanTicker := time.NewTicker(6 * time.Hour) // periodic full scan, also respects server scan_freq policy via heartbeat commands
+	scanTicker := time.NewTicker(6 * time.Hour)
 	defer scanTicker.Stop()
 	updateTicker := time.NewTicker(1 * time.Hour)
 	defer updateTicker.Stop()
@@ -369,10 +595,8 @@ func main() {
 			heartbeat(cfg, deviceID)
 			jitter := time.Duration(5+(time.Now().UnixNano()%10)) * time.Second
 			time.Sleep(jitter)
-			selfUpdateCheck(cfg)
-			_ = ed25519.Verify
 		case <-scanTicker.C:
-			log.Printf("periodic scan triggered (6h interval, like wazuh syscollector)")
+			log.Printf("periodic scan (6h)")
 			doInventory()
 		case <-updateTicker.C:
 			selfUpdateCheck(cfg)

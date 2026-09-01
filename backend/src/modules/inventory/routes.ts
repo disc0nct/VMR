@@ -1,8 +1,11 @@
 import { Router } from 'express';
 import { z } from 'zod';
+import crypto from 'node:crypto';
 import { computeRiskScore, computeSlaDue } from '../../lib/risk.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb, isSqliteUrl } from '../../lib/db.js';
+import { matchesVuln } from '../../lib/version.js';
+import { signCommand } from '../../lib/pki.js';
 
 export const inventoryRouter = Router();
 
@@ -102,14 +105,83 @@ inventoryRouter.post('/:id/inventory', async (req, res) => {
           await prisma.software.create({ data: { deviceId: updated.id, name: s.name, version: s.version, vendor: s.vendor, cpe: s.cpe } });
         }
       }
+      // Auto-correlation: data-driven (aliases + semantic version compare) — no hardcoded rules
+      try {
+        const vulns: any[] = await prisma.vulnerability.findMany();
+        const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
+        const tenantId = tenant?.id || updated.tenantId;
+        const isSqlite = isSqliteUrl();
+        for (const s of parsed.data.collectors.software) {
+          for (const v of vulns) {
+            if (!matchesVuln(v, s)) continue;
+            const existingFinding = await prisma.finding.findFirst({ where: { deviceId: updated.id, vulnerabilityId: v.id } });
+            if (!existingFinding) {
+              const risk = computeRiskScore({ cvss: v.cvss, isKev: v.kev, criticality: updated.criticality || 3 });
+              const slaDue = computeSlaDue(risk, v.kev, v.cvss);
+              const evidence: any = { software: s, matchedAlias: true, cpe: s.cpe || `${s.name} ${s.version}`, fixedVersion: v.fixedVersion };
+              const createdFinding: any = await prisma.finding.create({
+                data: {
+                  tenantId,
+                  deviceId: updated.id,
+                  vulnerabilityId: v.id,
+                  status: 'open',
+                  riskScore: risk,
+                  evidenceJson: isSqlite ? JSON.stringify(evidence) : evidence,
+                  slaDue,
+                } as any,
+              });
+              try {
+                const { appendAudit } = await import('../audit/routes.js');
+                await appendAudit({ action: 'finding.discovered', targetType: 'finding', targetId: createdFinding.id, afterJson: { cve: v.cveId, host: updated.hostname, software: `${s.name} ${s.version}`, risk } });
+              } catch {}
+              // Auto-remediation check (if policy enabled and risk >= threshold)
+              try {
+                const pol: any = await prisma.policy.findFirst({ where: { type: 'auto_remediate', enabled: true } });
+                if (pol) {
+                  const cfg: any = typeof pol.configJson === 'string' ? JSON.parse(pol.configJson) : pol.configJson;
+                  const threshold = cfg.riskThreshold ?? 90;
+                  const allowActions: string[] = cfg.allowActions || ['pkg_update'];
+                  if (risk >= threshold && allowActions.includes('pkg_update')) {
+                    const requireApproval = cfg.requireApproval !== false;
+                    const params: any = { pkg: s.name, targetVersion: v.fixedVersion || 'latest', cve: v.cveId };
+                    const payloadHash = 'sha256:' + crypto.createHash('sha256').update(JSON.stringify(params)).digest('hex').slice(0, 16);
+                    await prisma.remediationTask.create({
+                      data: {
+                        tenantId,
+                        deviceId: updated.id,
+                        findingId: createdFinding.id,
+                        action: 'pkg_update',
+                        paramsJson: isSqlite ? JSON.stringify(params) : params,
+                        payloadHash,
+                        signature: signCommand(payloadHash),
+                        status: requireApproval ? 'pending_approval' : 'scheduled',
+                        dryRun: false,
+                      } as any,
+                    });
+                  }
+                }
+              } catch {}
+            }
+          }
+        }
+      } catch (e) {
+        console.warn('[inventory] correlation failed', String(e).slice(0, 150));
+      }
     }
     if (parsed.data.ipAddress) {
       await prisma.agent.upsert({
         where: { deviceId: updated.id },
-        update: { ipAddress: parsed.data.ipAddress, lastHeartbeat: new Date() },
+        update: { ipAddress: parsed.data.ipAddress, lastHeartbeat: new Date(), status: 'active' },
         create: { deviceId: updated.id, version: '0.1.0', status: 'active', ipAddress: parsed.data.ipAddress },
       });
     }
+    // Mark any requested/running scans for this device as completed (real scan cycle)
+    try {
+      const openScans = await prisma.scan.findMany({ where: { deviceId: updated.id, status: { in: ['requested', 'running'] } } });
+      for (const sc of openScans) {
+        await prisma.scan.update({ where: { id: sc.id }, data: { status: 'completed', finishedAt: new Date(), reportHash: 'sha256:' + crypto.createHash('sha256').update(JSON.stringify(parsed.data.collectors?.software || [])).digest('hex').slice(0, 16) } });
+      }
+    } catch {}
     return { accepted: true, device: updated, source: 'db' };
   }, async () => {
     await ensureFallbackSeeded();
@@ -135,9 +207,14 @@ inventoryRouter.post('/:id/heartbeat', async (req, res) => {
     if (!dev) return null;
     await prisma.device.update({ where: { id: req.params.id }, data: { lastSeen: new Date() } });
     if (dev.agent) await prisma.agent.update({ where: { id: dev.agent.id }, data: { lastHeartbeat: new Date(), status: 'active' } });
-    // In prod, read from NATS topic commands.{deviceId} — for now, check for pending remediation tasks
+    // Commands for agent: dispatched remediations + any requested scans (agent runs real collection)
     const pending = await prisma.remediationTask.findMany({ where: { deviceId: req.params.id, status: 'dispatched' }, take: 5 });
     const commands = pending.map((t: any) => ({ id: t.id, action: t.action, params: (() => { try { return typeof t.paramsJson === 'string' ? JSON.parse(t.paramsJson) : t.paramsJson; } catch { return t.paramsJson; } })(), payloadHash: t.payloadHash, signature: t.signature }));
+    const scanReqs = await prisma.scan.findMany({ where: { deviceId: req.params.id, status: 'requested' }, take: 3 });
+    for (const sc of scanReqs) {
+      commands.push({ id: sc.id, action: 'run_scan', params: { full: true }, payloadHash: 'sha256:scan', signature: 'ed25519:scan' });
+      await prisma.scan.update({ where: { id: sc.id }, data: { status: 'running' } });
+    }
     return { status: 'ok', commands, serverTime: new Date().toISOString(), source: 'db' };
   }, async () => {
     await ensureFallbackSeeded();

@@ -32,16 +32,11 @@ scanRouter.post('/trigger', async (req, res) => {
     const created: any[] = [];
     for (const did of targets) {
       const scan: any = await prisma.scan.create({
-        data: { deviceId: did, status: 'running', startedAt: new Date(), reportHash: null },
+        data: { deviceId: did, status: 'requested', startedAt: new Date(), reportHash: null },
       });
-      // Simulate completion after 2s in real worker; immediate for demo — update to completed
-      const completed: any = await prisma.scan.update({
-        where: { id: scan.id },
-        data: { status: 'completed', finishedAt: new Date(Date.now()+2000), reportHash: 'sha256:'+Math.random().toString(36).slice(2,10) },
-      });
-      created.push({ ...completed, startedAt: completed.startedAt.toISOString(), finishedAt: completed.finishedAt?.toISOString() });
+      created.push({ ...scan, startedAt: scan.startedAt.toISOString(), finishedAt: null, note: 'Agent will run scan on next heartbeat (60s) and mark completed' });
     }
-    return { scans: created, source: 'db', message: `Triggered ${created.length} scan(s). Agents will report on next heartbeat.` };
+    return { scans: created, source: 'db', message: `${created.length} scan(s) requested — agent executes on next heartbeat` };
   }, async () => {
     const created: any[] = targets.map(did => ({ id: 's_' + Math.random().toString(36).slice(2,6), deviceId: did, status: 'running', startedAt: new Date().toISOString(), full: !!full, finishedAt: null as any, reportHash: null as any }));
     scans.push(...created);

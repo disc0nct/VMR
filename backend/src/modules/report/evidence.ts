@@ -54,6 +54,12 @@ export async function storeEvidence(rec: EvidenceRecord): Promise<{ prePath: str
   // Try MinIO if configured (now installed as @aws-sdk/client-s3 for smooth on-prem S3/MinIO)
   if (S3_ENDPOINT) {
     try {
+      // Guard: MinIO may not be running (local sqlite dev) — don't let a hung socket block the response
+      const probe = await fetch(S3_ENDPOINT, { signal: AbortSignal.timeout(1500) }).catch(() => null);
+      if (!probe) {
+        logger.warn({ endpoint: S3_ENDPOINT }, 'S3 unreachable — evidence stored locally only');
+        return { prePath, postPath, attestation: diff.attestationSig };
+      }
       const { S3Client, PutObjectCommand }: any = await import('@aws-sdk/client-s3').catch(() => ({ S3Client: null }));
       if (S3Client) {
         const client = new S3Client({ endpoint: S3_ENDPOINT, region: 'us-east-1', credentials: { accessKeyId: process.env.S3_ACCESS_KEY || 'vmr', secretAccessKey: process.env.S3_SECRET_KEY || 'vmrminio123' }, forcePathStyle: true });
@@ -81,8 +87,9 @@ export async function getEvidenceDiff(deviceId: string, findingId: string): Prom
 }
 
 export async function getEvidenceBundle(deviceId?: string): Promise<Buffer> {
-  // Simple zip stub: concatenate JSONs as tar-like buffer
-  // In prod, use archiver to create real zip from MinIO/local
+  // Real ZIP via archiver (was concatenated-text stub)
+  const archiverMod: any = await import('archiver');
+  const archiver = archiverMod.default ?? archiverMod;
   const files: string[] = [];
   async function walk(dir: string) {
     const entries = await fs.promises.readdir(dir, { withFileTypes: true }).catch(() => []);
@@ -92,10 +99,24 @@ export async function getEvidenceBundle(deviceId?: string): Promise<Buffer> {
       else files.push(p);
     }
   }
+  await fs.promises.mkdir(EVIDENCE_ROOT, { recursive: true });
   await walk(EVIDENCE_ROOT);
   const filtered = deviceId ? files.filter((f) => f.includes(deviceId)) : files;
-  const payload = filtered.slice(0, 100).join('\n');
-  return Buffer.from(payload || 'empty bundle');
+
+  return new Promise((resolve, reject) => {
+    const archive = archiver('zip', { zlib: { level: 9 } });
+    const chunks: Buffer[] = [];
+    archive.on('data', (c: Buffer) => chunks.push(c));
+    archive.on('end', () => resolve(Buffer.concat(chunks)));
+    archive.on('error', reject);
+    if (!filtered.length) {
+      archive.append('No evidence records yet — run a remediation to generate before/after proof.', { name: 'README.txt' });
+    }
+    for (const f of filtered.slice(0, 500)) {
+      archive.file(f, { name: path.relative(EVIDENCE_ROOT, f) });
+    }
+    archive.finalize();
+  });
 }
 
 export { sha256Json };

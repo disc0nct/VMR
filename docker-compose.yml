@@ -15,6 +15,7 @@ services:
     healthcheck: { test: ["CMD-SHELL", "pg_isready -U vmr"], interval: 5s, retries: 10 }
 
   redis:
+    profiles: ["full"]
     image: redis:7-alpine
     restart: unless-stopped
     ports: ["6379:6379"]
@@ -22,12 +23,14 @@ services:
     volumes: [redisdata:/data]
 
   nats:
+    profiles: ["full"]
     image: nats:2.10-alpine
     restart: unless-stopped
     command: ["-js", "-m", "8222"]
     ports: ["4222:4222", "8222:8222"]
 
   minio:
+    profiles: ["full"]
     image: minio/minio:RELEASE.2024-06-13T22-53-53Z
     restart: unless-stopped
     command: server /data --console-address ":9001"

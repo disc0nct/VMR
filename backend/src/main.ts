@@ -17,9 +17,13 @@ import { auditRouter } from './modules/audit/routes.js';
 import { integrationRouter } from './modules/integration/routes.js';
 import { intelRouter } from './modules/intel/routes.js';
 import { agentRouter } from './modules/agent/routes.js';
+import { usersRouter } from './modules/users/routes.js';
 import { rateLimitMiddleware } from './middleware/rateLimit.js';
 import { errorHandler } from './middleware/errorHandler.js';
 import { authRequired, requireRole } from './middleware/auth.js';
+import { isTokenRevoked } from './modules/auth/routes.js';
+import https from 'node:https';
+import fs from 'node:fs';
 
 const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
 
@@ -55,7 +59,11 @@ app.use('/api/v1', (req: any, res, next) => {
   if (authPath.test(url)) return next();            // pre-auth routes
   if (PUBLIC_READ && req.method === 'GET') return next();
   // Chain: verify JWT first (populates req.user), then RBAC role check
-  return authRequired(req as any, res, () => requireRole(...WRITE_ROLES)(req, res, next));
+  return authRequired(req as any, res, () => {
+    const token = (req.headers.authorization || '').slice(7);
+    if (isTokenRevoked(token)) return res.status(401).json({ error: 'Token revoked (logged out)' });
+    requireRole(...WRITE_ROLES)(req, res, next);
+  });
 });
 
 app.use('/api/v1/auth', authRouter);
@@ -69,6 +77,8 @@ app.use('/api/v1/audit', auditRouter);
 app.use('/api/v1/integrations', integrationRouter);
 app.use('/api/v1/intel', intelRouter);
 app.use('/api/v1/agent', agentRouter);
+// Users management — SuperAdmin only
+app.use('/api/v1/users', authRequired, requireRole('SuperAdmin'), usersRouter);
 
 // agent compatibility (legacy)
 app.use('/api/v1/agents', inventoryRouter);
@@ -77,6 +87,15 @@ app.use('/api/v1/enroll', authRouter);
 app.use(errorHandler);
 
 const PORT = parseInt(process.env.PORT || '3001', 10);
+const TLS_KEY = process.env.TLS_KEY_PATH;
+const TLS_CERT = process.env.TLS_CERT_PATH;
 if (process.env.NODE_ENV !== 'test') {
-  app.listen(PORT, () => logger.info(`VMR backend on :${PORT} (on-prem)`));
+  if (TLS_KEY && TLS_CERT && fs.existsSync(TLS_KEY) && fs.existsSync(TLS_CERT)) {
+    https.createServer(
+      { key: fs.readFileSync(TLS_KEY), cert: fs.readFileSync(TLS_CERT) },
+      app as any
+    ).listen(PORT, () => logger.info(`VMR backend on https://:${PORT} (on-prem, TLS)`));
+  } else {
+    app.listen(PORT, () => logger.info(`VMR backend on :${PORT} (on-prem, HTTP dev — set TLS_KEY_PATH/TLS_CERT_PATH for https)`));
+  }
 }

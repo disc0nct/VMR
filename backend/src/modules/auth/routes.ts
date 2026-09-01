@@ -3,10 +3,23 @@ import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
 import { z } from 'zod';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
+import { verifyTotp, generateMfaSecret, otpauthUrl } from '../../lib/totp.js';
+import { RateLimiterMemory } from 'rate-limiter-flexible';
+
+import { issueDeviceCert, signCommand, serverPublicKeyB64 } from '../../lib/pki.js';
 
 export const authRouter = Router();
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 const ENROLL_SECRET = process.env.ENROLL_TOKEN_SECRET || 'dev_enroll_secret_change_me';
+
+// --- Login brute-force guard: 5 attempts / 5 min / IP+email ---
+const loginLimiter = new RateLimiterMemory({ points: 5, duration: 300 });
+
+// --- Logout token blacklist (in-memory; survives until restart — swap for Redis in prod) ---
+const revokedTokens = new Set<string>();
+
+export function revokeToken(token: string) { revokedTokens.add(token); }
+export function isTokenRevoked(token: string) { return revokedTokens.has(token); }
 
 // Hardcoded fallback ONLY when DB is not available (Windows sqlite not yet migrated or in-memory mode)
 // Real data is in Prisma (sqlite file:./dev.db or postgres). This fallback ensures `npm run dev` works even before `npx prisma migrate`
@@ -37,21 +50,77 @@ async function findUserReal(email: string) {
 }
 
 authRouter.post('/login', async (req, res) => {
-  const schema = z.object({ email: z.string().email(), password: z.string().min(1) });
+  const schema = z.object({ email: z.string().email(), password: z.string().min(1), totpCode: z.string().optional() });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.issues });
-  const { email, password } = parsed.data;
+  const { email, password, totpCode } = parsed.data;
+  try { await loginLimiter.consume(email.toLowerCase(), 1); } catch {
+    return res.status(429).json({ error: 'Too many login attempts — wait 5 minutes' });
+  }
   const user: any = await findUserReal(email);
   if (!user || !bcrypt.compareSync(password, user.passwordHash)) return res.status(401).json({ error: 'Invalid credentials' });
+  // MFA check: if enabled, a valid TOTP code is mandatory
+  if (user.mfaEnabled) {
+    if (!totpCode) return res.status(401).json({ error: 'MFA required', mfaRequired: true });
+    if (!user.mfaSecret || !verifyTotp(user.mfaSecret, totpCode)) {
+      return res.status(401).json({ error: 'Invalid MFA code', mfaRequired: true });
+    }
+  }
   const token = jwt.sign({ sub: user.id, email: user.email, role: user.role, tenantId: user.tenantId }, JWT_SECRET, { expiresIn: '8h' });
-  res.json({ token, user: { id: user.id, email: user.email, role: user.role, tenantId: user.tenantId } });
+  res.json({ token, user: { id: user.id, email: user.email, role: user.role, tenantId: user.tenantId, mfaEnabled: !!user.mfaEnabled } });
+});
+
+authRouter.post('/logout', (req, res) => {
+  const h = req.headers.authorization;
+  if (h?.startsWith('Bearer ')) revokeToken(h.slice(7));
+  res.json({ ok: true });
+});
+
+// --- MFA setup: returns secret + otpauth URL; must then be confirmed with a valid code ---
+authRouter.post('/mfa/setup', async (req, res) => {
+  const h = req.headers.authorization;
+  if (!h?.startsWith('Bearer ')) return res.status(401).json({ error: 'Missing token' });
+  let p: any; try { p = jwt.verify(h.slice(7), JWT_SECRET); } catch { return res.status(401).json({ error: 'Invalid token' }); }
+  const dbOk = await isDbAvailable();
+  if (!dbOk) return res.status(503).json({ error: 'MFA setup requires DB' });
+  const secret = generateMfaSecret();
+  await prisma.user.update({ where: { id: p.sub }, data: { mfaSecret: secret, mfaEnabled: false } });
+  res.json({ secret, otpauthUrl: otpauthUrl(secret, p.email) });
+});
+
+authRouter.post('/mfa/enable', async (req, res) => {
+  const h = req.headers.authorization;
+  if (!h?.startsWith('Bearer ')) return res.status(401).json({ error: 'Missing token' });
+  let p: any; try { p = jwt.verify(h.slice(7), JWT_SECRET); } catch { return res.status(401).json({ error: 'Invalid token' }); }
+  const { code } = req.body;
+  const dbOk = await isDbAvailable();
+  if (!dbOk) return res.status(503).json({ error: 'MFA requires DB' });
+  const user = await prisma.user.findUnique({ where: { id: p.sub } });
+  if (!user?.mfaSecret) return res.status(400).json({ error: 'Run /mfa/setup first' });
+  if (!verifyTotp(user.mfaSecret, code)) return res.status(401).json({ error: 'Invalid code — check authenticator app' });
+  await prisma.user.update({ where: { id: p.sub }, data: { mfaEnabled: true } });
+  res.json({ ok: true, mfaEnabled: true });
+});
+
+authRouter.post('/mfa/disable', async (req, res) => {
+  const h = req.headers.authorization;
+  if (!h?.startsWith('Bearer ')) return res.status(401).json({ error: 'Missing token' });
+  let p: any; try { p = jwt.verify(h.slice(7), JWT_SECRET); } catch { return res.status(401).json({ error: 'Invalid token' }); }
+  const { password } = req.body;
+  const user: any = await findUserReal(p.email);
+  if (!user || !bcrypt.compareSync(password || '', user.passwordHash)) return res.status(401).json({ error: 'Password required to disable MFA' });
+  const dbOk = await isDbAvailable();
+  if (dbOk) await prisma.user.update({ where: { id: p.sub }, data: { mfaEnabled: false, mfaSecret: null } });
+  res.json({ ok: true, mfaEnabled: false });
 });
 
 authRouter.get('/me', (req, res) => {
   const h = req.headers.authorization;
   if (!h) return res.status(401).json({ error: 'Missing token' });
   try {
-    const p: any = jwt.verify(h.slice(7), JWT_SECRET);
+    const token = h.slice(7);
+    if (isTokenRevoked(token)) return res.status(401).json({ error: 'Token revoked (logged out)' });
+    const p: any = jwt.verify(token, JWT_SECRET);
     res.json({ id: p.sub, email: p.email, role: p.role, tenantId: p.tenantId });
   } catch { res.status(401).json({ error: 'Invalid token' }); }
 });
@@ -85,10 +154,14 @@ authRouter.post('/enroll', async (req, res) => {
         }
       } catch {}
     }
-    // Create device entry on enrollment (so console shows it immediately, even before first inventory)
-    // Like wazuh: agent appears as "pending" or "active" after enrollment
+    // Real X.509 issuance via on-prem CA (no more stub cert)
     let deviceId = 'dev_' + Math.random().toString(36).slice(2, 9);
-    const deviceCert = `-----BEGIN CERTIFICATE-----\nSTUB_CERT_FOR_${deviceId}\n-----END CERTIFICATE-----`;
+    let issued: ReturnType<typeof issueDeviceCert> | null = null;
+    try {
+      issued = issueDeviceCert(csr, deviceId);
+    } catch (e: any) {
+      return res.status(e.status || 400).json({ error: 'CSR rejected: ' + e.message });
+    }
     if (dbOk) {
       try {
         const host = hostname || `host-${deviceId.slice(4,8)}`;
@@ -101,25 +174,23 @@ authRouter.post('/enroll', async (req, res) => {
             arch: arch || 'x64',
             criticality: 2,
             group: 'default',
-            certFingerprint: `fp_${deviceId}_${Math.random().toString(36).slice(2,6)}`,
+            certFingerprint: issued.fingerprintSha256,
             lastSeen: new Date(),
           },
         });
         deviceId = device.id;
-        // Create agent entry
         await prisma.agent.create({
-          data: { deviceId, version: '0.1.0', status: 'pending', ipAddress: ipAddress || req.ip },
+          data: { deviceId, version: '0.1.0', status: 'pending', ipAddress: ipAddress || req.ip, certExpiry: issued.expiresAt },
         });
-        // Audit
         try {
           const { appendAudit } = await import('../audit/routes.js');
-          await appendAudit({ action: 'device.enrolled', targetType: 'device', targetId: deviceId, afterJson: { hostname: host, os } });
+          await appendAudit({ action: 'device.enrolled', targetType: 'device', targetId: deviceId, afterJson: { hostname: host, os, certSerial: issued.serial } });
         } catch {}
       } catch (e) {
         console.warn('[enroll] DB device create failed, using stub', String(e).slice(0,120));
       }
     }
-    res.json({ deviceId, deviceCert, caChain: 'STUB_CA_CHAIN', tenantId, enrolledAt: new Date().toISOString() });
+    res.json({ deviceId, deviceCert: issued.certPem, caChain: issued.caChainPem, certFingerprint: issued.fingerprintSha256, serverPublicKey: serverPublicKeyB64(), tenantId, enrolledAt: new Date().toISOString() });
   } catch (e) { 
     console.warn('[enroll] failed', String(e).slice(0,120));
     res.status(401).json({ error: 'Invalid or expired enrollToken' }); 
@@ -158,7 +229,12 @@ authRouter.post('/', async (req, res) => {
       } catch {}
     }
     let deviceId = 'dev_' + Math.random().toString(36).slice(2, 9);
-    const deviceCert = `-----BEGIN CERTIFICATE-----\nSTUB_CERT_FOR_${deviceId}\n-----END CERTIFICATE-----`;
+    let issued: ReturnType<typeof issueDeviceCert> | null = null;
+    try {
+      issued = issueDeviceCert(csr, deviceId);
+    } catch (e: any) {
+      return res.status(e.status || 400).json({ error: 'CSR rejected: ' + e.message });
+    }
     if (dbOk) {
       try {
         const host = hostname || `host-${deviceId.slice(4,8)}`;
@@ -171,23 +247,23 @@ authRouter.post('/', async (req, res) => {
             arch: arch || 'x64',
             criticality: 2,
             group: 'default',
-            certFingerprint: `fp_${deviceId}_${Math.random().toString(36).slice(2,6)}`,
+            certFingerprint: issued.fingerprintSha256,
             lastSeen: new Date(),
           },
         });
         deviceId = device.id;
         await prisma.agent.create({
-          data: { deviceId, version: '0.1.0', status: 'pending', ipAddress: ipAddress || req.ip },
+          data: { deviceId, version: '0.1.0', status: 'pending', ipAddress: ipAddress || req.ip, certExpiry: issued.expiresAt },
         });
         try {
           const { appendAudit } = await import('../audit/routes.js');
-          await appendAudit({ action: 'device.enrolled', targetType: 'device', targetId: deviceId, afterJson: { hostname: host, os } });
+          await appendAudit({ action: 'device.enrolled', targetType: 'device', targetId: deviceId, afterJson: { hostname: host, os, certSerial: issued.serial } });
         } catch {}
       } catch (e) {
         console.warn('[enroll /] DB device create failed, using stub', String(e).slice(0,120));
       }
     }
-    res.json({ deviceId, deviceCert, caChain: 'STUB_CA_CHAIN', tenantId, enrolledAt: new Date().toISOString() });
+    res.json({ deviceId, deviceCert: issued.certPem, caChain: issued.caChainPem, certFingerprint: issued.fingerprintSha256, serverPublicKey: serverPublicKeyB64(), tenantId, enrolledAt: new Date().toISOString() });
   } catch (e) { 
     console.warn('[enroll /] failed', String(e).slice(0,120));
     res.status(401).json({ error: 'Invalid or expired enrollToken' }); 

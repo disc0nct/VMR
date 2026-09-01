@@ -63,8 +63,8 @@ export function KevCountdown({ findings }: { findings?: any[] }) {
   );
 }
 
-export function FindingStream({ findings }: { findings: any[] }) {
-  if (!findings.length) return <div className="border border-slate2 rounded-lg bg-slate1 p-6 text-sm text-white/50">Loading findings…</div>;
+export function FindingStream({ findings, onRemediate }: { findings: any[]; onRemediate?: (f: any) => void }) {
+  if (!findings.length) return <div className="border border-slate2 rounded-lg bg-slate1 p-6 text-sm text-white/50">No findings yet — install an agent on a host; it scans every 6h and findings appear here automatically.</div>;
   return (
     <div className="border border-slate2 rounded-lg bg-slate1 overflow-hidden">
       <div className="px-4 py-3 border-b border-slate2 flex justify-between items-center"><span className="text-sm font-semibold">PRIORITIZED FINDINGS</span><span className="mono text-xs text-white/40">KEV first • risk desc • SLA asc</span></div>
@@ -84,8 +84,7 @@ export function FindingStream({ findings }: { findings: any[] }) {
               <div className="mono text-xs text-white/40 mt-1 truncate">{f.deviceId} • {f.evidenceJson ? JSON.stringify(f.evidenceJson).slice(0,80) : ""}</div>
             </div>
             <div className="hidden sm:flex flex-col gap-1 shrink-0">
-              <button className="mono text-xs border border-slate2 px-2 py-1 rounded hover:bg-slate2">Triage</button>
-              <button className="mono text-xs bg-teal0 text-slate0 px-2 py-1 rounded">Remediate</button>
+              <button onClick={()=>onRemediate?.(f)} className="mono text-xs bg-teal0 text-slate0 px-2 py-1 rounded font-semibold">Remediate</button>
             </div>
           </div>
         ))}

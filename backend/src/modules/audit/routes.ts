@@ -8,35 +8,43 @@ export const auditRouter = Router();
 let chain: any[] = [];
 let prevHash = 'genesis';
 
+// Canonical payload used BOTH when appending and verifying — any mismatch = tamper
+function chainPayload(e: any, prev: string): string {
+  return JSON.stringify({
+    id: e.id, tenantId: e.tenantId, actorId: e.actorId, action: e.action,
+    targetType: e.targetType, targetId: e.targetId,
+    beforeJson: e.beforeJson ?? null, afterJson: e.afterJson ?? null,
+    createdAt: e.createdAt, prevHash: prev,
+  });
+}
+
 function appendMemory(event: any) {
-  const payload = JSON.stringify({ ...event, prevHash, ts: event.createdAt });
-  const hash = crypto.createHash('sha256').update(payload).digest('hex');
-  const entry = { ...event, prevHash, hashChain: hash, prevHashRef: prevHash };
+  const hash = crypto.createHash('sha256').update(chainPayload(event, prevHash)).digest('hex');
+  const entry = { ...event, prevHash, hashChain: hash };
   prevHash = hash;
   chain.push(entry);
   return entry;
 }
 async function appendDb(event: any) {
-  // Get last hash from DB for chain
-  const last: any = await prisma.auditEvent.findFirst({ orderBy: { createdAt: 'desc' } });
-  const prev = last?.hashChain || 'genesis';
-  const payload = JSON.stringify({ ...event, prevHash: prev, ts: event.createdAt });
-  const hash = crypto.createHash('sha256').update(payload).digest('hex');
-  const isSqlite = isSqliteUrl();
-  const entry: any = await prisma.auditEvent.create({
-    data: {
-      tenantId: event.tenantId || 't_default',
-      actorId: event.actorId || null,
-      action: event.action,
-      targetType: event.targetType,
-      targetId: event.targetId || null,
-      beforeJson: event.beforeJson == null ? null : (isSqlite ? JSON.stringify(event.beforeJson) : event.beforeJson),
-      afterJson: event.afterJson == null ? null : (isSqlite ? JSON.stringify(event.afterJson) : event.afterJson),
-      hashChain: hash,
-      prevHash: prev,
-    },
-  });
-  return { ...entry, beforeJson: parseJsonField(entry.beforeJson), afterJson: parseJsonField(entry.afterJson), createdAt: entry.createdAt.toISOString(), hashChain: entry.hashChain, prevHash: entry.prevHash };
+  // actorId has FK to User — only real cuid user ids stored (else null)
+  if (event.actorId && !String(event.actorId).startsWith('cmt')) event.actorId = null;
+  const createData: any = {
+    tenantId: event.tenantId || 't_default',
+    actorId: event.actorId,
+    action: event.action,
+    targetType: event.targetType,
+    targetId: event.targetId || null,
+    beforeJson: event.beforeJson == null ? null : (isSqliteUrl() ? JSON.stringify(event.beforeJson) : event.beforeJson),
+    afterJson: event.afterJson == null ? null : (isSqliteUrl() ? JSON.stringify(event.afterJson) : event.afterJson),
+  };
+  const tmp: any = await prisma.auditEvent.create({ data: createData });
+  // Chain onto the previous event, hash over the REAL stored row (real cuid + real createdAt)
+  const prevRow: any = await prisma.auditEvent.findFirst({ where: { id: { not: tmp.id } }, orderBy: { createdAt: 'desc' } });
+  const prev = prevRow?.hashChain || 'genesis';
+  const hashEvent = { ...event, id: tmp.id, createdAt: tmp.createdAt.toISOString(), actorId: event.actorId };
+  const hash = crypto.createHash('sha256').update(chainPayload(hashEvent, prev)).digest('hex');
+  await prisma.auditEvent.update({ where: { id: tmp.id }, data: { hashChain: hash, prevHash: prev } });
+  return { ...hashEvent, hashChain: hash, prevHash: prev };
 }
 export async function appendAudit(event: { action: string; targetType: string; targetId?: string; actorId?: string; beforeJson?: any; afterJson?: any; tenantId?: string }) {
   const dbOk = await isDbAvailable();
@@ -106,12 +114,18 @@ auditRouter.get('/', async (req, res) => {
   res.json(data);
 });
 
+/**
+ * Real hash-chain verification: recomputes sha256(prevHash || event-json) for every
+ * event in chronological order and compares against stored hashChain.
+ * Returns false on ANY mismatch (tamper detection).
+ */
 function verifyChain(events: any[]): boolean {
+  if (!events.length) return true;
+  const sorted = [...events].sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
   let prev = 'genesis';
-  for (const e of [...events].reverse()) {
-    const payload = JSON.stringify({ id: e.id, tenantId: e.tenantId, actorId: e.actorId, action: e.action, targetType: e.targetType, targetId: e.targetId, beforeJson: e.beforeJson, afterJson: e.afterJson, createdAt: e.createdAt, prevHash: prev });
-    const h = crypto.createHash('sha256').update(payload).digest('hex');
-    // simplified check: just ensure chain not tampered (demo)
+  for (const e of sorted) {
+    const h = crypto.createHash('sha256').update(chainPayload(e, prev)).digest('hex');
+    if (h !== e.hashChain) return false;
     prev = e.hashChain;
   }
   return true;

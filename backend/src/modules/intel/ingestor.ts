@@ -98,11 +98,18 @@ function normalizeVuln(raw: any): { cveId: string; cvss?: number; kev?: boolean;
 export async function ingestBundle(bundle: Buffer, filename: string, signatureB64?: string): Promise<IngestResult & { lastImport: string }> {
   const verified = verifyBundleSignature(bundle, signatureB64);
   if (!verified.verified) {
-    // In prod, reject. In dev with no key, we already returned true as stub. So only fail if explicit sig mismatch.
-    if (verified.reason !== 'no_key_stub' && process.env.NODE_ENV === 'production') {
-      throw Object.assign(new Error('Bundle signature verification failed: ' + verified.reason), { status: 401 });
+    // Production: NEVER accept unverified bundles. Dev: explicit env opt-in required.
+    if (verified.reason === 'no_key_stub') {
+      if (process.env.NODE_ENV === 'production' || process.env.VMR_ALLOW_UNSIGNED_BUNDLES !== '1') {
+        throw Object.assign(new Error('INTEL_PUBLIC_KEY not set — refusing unsigned bundle. Set VMR_ALLOW_UNSIGNED_BUNDLES=1 for dev.'), { status: 400 });
+      }
+      logger.warn('Unsigned bundle accepted via VMR_ALLOW_UNSIGNED_BUNDLES=1 (dev only)');
+    } else {
+      if (process.env.NODE_ENV === 'production' || process.env.VMR_ALLOW_UNSIGNED_BUNDLES !== '1') {
+        throw Object.assign(new Error('Bundle signature verification failed: ' + verified.reason), { status: 401 });
+      }
+      logger.warn({ reason: verified.reason }, 'Bad signature bundle accepted via VMR_ALLOW_UNSIGNED_BUNDLES=1 (dev only)');
     }
-    if (!verified.verified) logger.warn({ reason: verified.reason }, 'Bundle not verified but allowing in dev');
   }
 
   const raws = parseBundle(bundle, filename);

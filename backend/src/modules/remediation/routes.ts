@@ -3,11 +3,13 @@ import { z } from 'zod';
 import crypto from 'node:crypto';
 import { findWindowForDevice } from '../policy/window.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
-import { withDb, isSqliteUrl, parseJsonField, stringifyJsonField } from '../../lib/db.js';
+import { withDb, isSqliteUrl, parseJsonField } from '../../lib/db.js';
+import { signCommand } from '../../lib/pki.js';
+import { matchesVuln } from '../../lib/version.js';
 
 export const remediationRouter = Router();
 
-// Helper to get device group — real via DB
+// Device group — DB first (no hardcoded map as primary)
 async function getDeviceGroup(deviceId: string): Promise<string> {
   const dbOk = await isDbAvailable();
   if (dbOk) {
@@ -16,16 +18,10 @@ async function getDeviceGroup(deviceId: string): Promise<string> {
       if (d?.group) return d.group;
     } catch {}
   }
-  const map: Record<string, string> = { dev_001: 'workstations', dev_002: 'servers', dev_003: 'servers' };
-  return map[deviceId] || 'default';
+  return 'default';
 }
 
 export type TaskStatus = 'pending_approval'|'scheduled'|'dispatched'|'executing'|'success'|'failed'|'rolled_back'|'verified';
-// Fallback in-memory when DB not available (Windows without migrate) — real data is in Prisma
-export let tasks: any[] = [
-  { id: 't_001', tenantId: 't_default', deviceId: 'dev_003', findingId: 'f_003', action: 'pkg_update', paramsJson: { pkg: 'xz-utils', targetVersion: '5.4.5' }, payloadHash: 'sha256:abc', status: 'pending_approval', dryRun: true, createdAt: new Date(Date.now()-3600000).toISOString() },
-  { id: 't_002', tenantId: 't_default', deviceId: 'dev_001', findingId: 'f_001', action: 'patch_install', paramsJson: { kb: 'KB5040442' }, payloadHash: 'sha256:def', status: 'scheduled', dryRun: false, createdAt: new Date().toISOString() },
-];
 
 const createSchema = z.object({
   deviceId: z.string(),
@@ -39,6 +35,53 @@ function hashPayload(params: any): string {
   return 'sha256:' + crypto.createHash('sha256').update(JSON.stringify(params)).digest('hex').slice(0,16);
 }
 
+function serializeTask(t: any) {
+  return {
+    ...t,
+    paramsJson: parseJsonField(t.paramsJson),
+    resultJson: parseJsonField(t.resultJson),
+    rollbackJson: parseJsonField(t.rollbackJson),
+    createdAt: t.createdAt instanceof Date ? t.createdAt.toISOString() : t.createdAt,
+    updatedAt: t.updatedAt instanceof Date ? t.updatedAt.toISOString() : t.updatedAt,
+  };
+}
+
+// Unified task loader: DB primary, memory fallback
+async function loadTask(id: string): Promise<{ task: any; where: 'db' | 'memory' } | null> {
+  if (await isDbAvailable()) {
+    try {
+      const t = await prisma.remediationTask.findUnique({ where: { id } });
+      if (t) return { task: serializeTask(t), where: 'db' };
+    } catch {}
+  }
+  const mem: any[] = (remediationRouter as any).memoryTasks || [];
+  const t = mem.find(x => x.id === id);
+  return t ? { task: t, where: 'memory' } : null;
+}
+
+async function updateTask(id: string, where: 'db'|'memory', data: any): Promise<any> {
+  if (where === 'db') {
+    const isSqlite = isSqliteUrl();
+    const d: any = { ...data, updatedAt: new Date() };
+    for (const k of ['paramsJson','resultJson','rollbackJson']) {
+      if (d[k] && typeof d[k] === 'object' && !(d[k] instanceof Date)) d[k] = isSqlite ? JSON.stringify(d[k]) : d[k];
+    }
+    const t = await prisma.remediationTask.update({ where: { id }, data: d });
+    return serializeTask(t);
+  }
+  const mem: any[] = (remediationRouter as any).memoryTasks || [];
+  const t = mem.find(x => x.id === id);
+  if (t) Object.assign(t, data, { updatedAt: new Date().toISOString() });
+  return t;
+}
+
+async function audit(action: string, targetId: string, afterJson?: any, beforeJson?: any) {
+  try { const a: any = await import('../audit/routes.js'); await a.appendAudit({ action, targetType: 'remediation', targetId, afterJson, beforeJson }); } catch {}
+}
+async function dispatch(event: string, data: any) {
+  try { const d: any = await import('../integration/dispatcher.js'); await d.dispatch(event, data); } catch {}
+}
+
 remediationRouter.get('/', async (req, res) => {
   const status = req.query.status as string | undefined;
   const deviceId = req.query.deviceId as string | undefined;
@@ -49,37 +92,21 @@ remediationRouter.get('/', async (req, res) => {
     if (status) where.status = status;
     if (deviceId) where.deviceId = deviceId;
     const dbTasks: any[] = await prisma.remediationTask.findMany({ where, orderBy: { createdAt: 'desc' } });
-    const mapped = dbTasks.map((t: any) => ({
-      ...t,
-      paramsJson: parseJsonField(t.paramsJson),
-      resultJson: parseJsonField(t.resultJson),
-      rollbackJson: parseJsonField(t.rollbackJson),
-      createdAt: t.createdAt.toISOString(),
-      updatedAt: t.updatedAt.toISOString(),
-    }));
-    return { tasks: mapped, total: mapped.length, source: 'db' };
+    return { tasks: dbTasks.map(serializeTask), total: dbTasks.length, source: 'db' };
   }, async () => {
-    let filtered = [...tasks];
-    if (status) filtered = filtered.filter(t => t.status === status);
-    if (deviceId) filtered = filtered.filter(t => t.deviceId === deviceId);
-    filtered.sort((a,b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-    return { tasks: filtered, total: filtered.length, source: 'fallback' };
+    let tasks: any[] = (remediationRouter as any).memoryTasks || [];
+    if (status) tasks = tasks.filter(t => t.status === status);
+    if (deviceId) tasks = tasks.filter(t => t.deviceId === deviceId);
+    tasks = [...tasks].sort((a,b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+    return { tasks, total: tasks.length, source: 'fallback' };
   });
   res.json(data);
 });
 
 remediationRouter.get('/:id', async (req, res) => {
-  const data = await withDb(async () => {
-    const t: any = await prisma.remediationTask.findUnique({ where: { id: req.params.id } });
-    if (!t) return null;
-    return { task: { ...t, paramsJson: parseJsonField(t.paramsJson), resultJson: parseJsonField(t.resultJson), rollbackJson: parseJsonField(t.rollbackJson), createdAt: t.createdAt.toISOString(), updatedAt: t.updatedAt.toISOString() }, source: 'db' };
-  }, async () => {
-    const t = tasks.find(x => x.id === req.params.id);
-    if (!t) return null;
-    return { task: t, source: 'fallback' };
-  });
-  if (!data) return res.status(404).json({ error: 'Not found' });
-  res.json(data);
+  const found = await loadTask(req.params.id);
+  if (!found) return res.status(404).json({ error: 'Not found' });
+  res.json({ task: found.task, source: found.where === 'db' ? 'db' : 'fallback' });
 });
 
 remediationRouter.post('/', async (req, res) => {
@@ -87,10 +114,11 @@ remediationRouter.post('/', async (req, res) => {
   if (!parsed.success) return res.status(400).json({ error: parsed.error.issues });
   const { deviceId, findingId, action, params, dryRun } = parsed.data;
   const payloadHash = hashPayload(params);
-  const isSqlite = isSqliteUrl();
+  const signature = signCommand(payloadHash); // real Ed25519 — agent can verify against server pubkey
   const data = await withDb(async () => {
     const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
     const tenantId = tenant?.id || 't_default';
+    const isSqlite = isSqliteUrl();
     const task: any = await prisma.remediationTask.create({
       data: {
         tenantId,
@@ -99,187 +127,171 @@ remediationRouter.post('/', async (req, res) => {
         action,
         paramsJson: (isSqlite ? JSON.stringify(params) : params) as any,
         payloadHash,
-        signature: 'stub_sig_' + payloadHash.slice(7,11),
+        signature,
         status: 'pending_approval',
         dryRun: !!dryRun,
       } as any,
     });
-    const mapped = { ...task, paramsJson: parseJsonField(task.paramsJson), resultJson: parseJsonField(task.resultJson), rollbackJson: parseJsonField(task.rollbackJson), createdAt: task.createdAt.toISOString(), updatedAt: task.updatedAt.toISOString() };
-    try { const disp: any = await import('../integration/dispatcher.js'); disp.dispatch('remediation.created', { task: mapped }).catch(() => {}); } catch {}
-    try { const audit: any = await import('../audit/routes.js'); audit.appendAudit({ action: 'remediation.created', targetType: 'remediation', targetId: mapped.id, afterJson: { action, deviceId } }); } catch {}
+    const mapped = serializeTask(task);
+    dispatch('remediation.created', { task: mapped });
+    audit('remediation.created', mapped.id, { action, deviceId, signed: true });
     return { task: mapped, source: 'db' };
   }, async () => {
+    (remediationRouter as any).memoryTasks = (remediationRouter as any).memoryTasks || [];
     const task = {
       id: 't_' + Math.random().toString(36).slice(2,8),
       tenantId: 't_default',
       deviceId, findingId, action,
       paramsJson: params,
       payloadHash,
-      signature: 'stub_sig_' + payloadHash.slice(7,11),
+      signature,
       status: 'pending_approval' as TaskStatus,
       dryRun: !!dryRun,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     };
-    tasks.push(task);
-    try { const disp: any = await import('../integration/dispatcher.js'); disp.dispatch('remediation.created', { task }).catch(() => {}); } catch {}
-    try { const audit: any = await import('../audit/routes.js'); audit.appendAudit({ action: 'remediation.created', targetType: 'remediation', targetId: task.id, afterJson: { action, deviceId } }); } catch {}
+    (remediationRouter as any).memoryTasks.push(task);
+    dispatch('remediation.created', { task });
+    audit('remediation.created', task.id, { action, deviceId, signed: true });
     return { task, source: 'fallback' };
   });
   res.status(201).json(data);
 });
 
 remediationRouter.post('/:id/approve', async (req, res) => {
-  const t = tasks.find(x => x.id === req.params.id);
-  if (!t) return res.status(404).json({ error: 'Not found' });
-  if (t.status !== 'pending_approval') return res.status(409).json({ error: `Cannot approve from ${t.status}` });
-  t.status = 'scheduled';
-  t.approvalId = 'apr_' + Math.random().toString(36).slice(2,6);
-  t.updatedAt = new Date().toISOString();
-  try { const audit: any = await import('../audit/routes.js'); audit.appendAudit({ action: 'remediation.approved', targetType: 'remediation', targetId: t.id, afterJson: { approvalId: t.approvalId } }); } catch {}
-  try { const disp: any = await import('../integration/dispatcher.js'); disp.dispatch('remediation.approved', { task: t }).catch(()=>{}); } catch {}
-  res.json({ task: t, message: 'Approved, waiting for maintenance window dispatch' });
+  const found = await loadTask(req.params.id);
+  if (!found) return res.status(404).json({ error: 'Not found' });
+  const { task, where } = found;
+  if (task.status !== 'pending_approval') return res.status(409).json({ error: `Cannot approve from ${task.status}` });
+  const approvalId = 'apr_' + Math.random().toString(36).slice(2,6);
+  const updated = await updateTask(task.id, where, { status: 'scheduled', approvalId });
+  audit('remediation.approved', task.id, { approvalId }, { status: 'pending_approval' });
+  dispatch('remediation.approved', { task: updated });
+  res.json({ task: updated, message: 'Approved — waits for maintenance window dispatch or immediate' });
 });
 
 remediationRouter.post('/:id/schedule', async (req, res) => {
-  const t = tasks.find(x => x.id === req.params.id);
-  if (!t) return res.status(404).json({ error: 'Not found' });
+  const found = await loadTask(req.params.id);
+  if (!found) return res.status(404).json({ error: 'Not found' });
+  let { task, where } = found;
   const { windowId, force } = req.body;
-  // Enforce dry-run before live if policy requires (stub: check if task was dryRun previously)
-  // For on-prem, we enforce window check unless force or immediate
-  const group = await getDeviceGroup(t.deviceId);
-  // Load policies (in-memory)
+  const group = await getDeviceGroup(task.deviceId);
+  // Load real policies from DB (window check)
   let policies: any[] = [];
-  try { const polMod: any = await import('../policy/routes.js'); // dynamic to avoid cycle
-    // polMod exposes policies via closure — we replicate simple stub: fetch via internal
-    const r: any = await new Promise((resolve) => { /* stub */ resolve(null); });
-    // Fallback: import actual array if exported (we’ll make it exported)
-  } catch {}
-  // Try to load policies via direct file require of in-memory array (exported below)
-  try { const pm: any = await import('../policy/routes.js'); policies = pm.policies || []; } catch {}
-
+  if (where === 'db') {
+    try {
+      const dbPols = await prisma.policy.findMany({ where: { type: 'maintenance_window', enabled: true } });
+      policies = dbPols.map((p: any) => ({ id: p.id, type: p.type, enabled: p.enabled, configJson: parseJsonField(p.configJson) }));
+    } catch {}
+  } else {
+    try { const pm: any = await import('../policy/routes.js'); policies = (pm.policies || []).filter((p: any) => p.type === 'maintenance_window'); } catch {}
+  }
   const win = findWindowForDevice(group, policies);
   const requestedWindow = windowId || 'immediate';
-
-  // Allow immediate always (on-demand) unless policyWindow says otherwise and not forced
   if (requestedWindow !== 'immediate' && !force) {
-    if (!win.allowed) {
-      return res.status(423).json({ error: `Outside maintenance window for group ${group}`, nextWindow: win.nextWindow, task: t });
-    }
+    if (!win.allowed) return res.status(423).json({ error: `Outside maintenance window for group ${group}`, nextWindow: win.nextWindow, task });
   }
-
-  // Dry-run enforcement: if original task was dryRun=false but policy requires dryRun, warn
-  // (stub: we allow but log)
-
-  t.windowId = requestedWindow;
-  if (t.status === 'scheduled') {
-    t.status = 'dispatched';
-    // Store pre-state snapshot for rollback
-    if (!t.rollbackJson) {
-      t.rollbackJson = { preState: { ...t.paramsJson, snapshotAt: new Date().toISOString() }, note: 'pre-snapshot stored at dispatch' };
-    }
-    // Audit
-    try { const audit: any = await import('../audit/routes.js'); audit.appendAudit({ action: 'remediation.dispatched', targetType: 'remediation', targetId: t.id, afterJson: { windowId: t.windowId, group } }); } catch {}
-  }
-  t.updatedAt = new Date().toISOString();
-  res.json({ task: t, dispatched: t.status === 'dispatched', window: win });
+  const rollbackJson = task.rollbackJson || { preState: { ...task.paramsJson, snapshotAt: new Date().toISOString() }, note: 'pre-snapshot stored at dispatch' };
+  const updated = await updateTask(task.id, where, { windowId: requestedWindow, status: 'dispatched', rollbackJson });
+  audit('remediation.dispatched', task.id, { windowId: requestedWindow, group });
+  res.json({ task: updated, dispatched: true, window: win });
 });
 
 remediationRouter.post('/:id/result', async (req, res) => {
-  const t = tasks.find(x => x.id === req.params.id);
-  if (!t) return res.status(404).json({ error: 'Not found' });
+  const found = await loadTask(req.params.id);
+  if (!found) return res.status(404).json({ error: 'Not found' });
+  const { task, where } = found;
   const { exitCode, stdout, preHash, postHash, attestationSig } = req.body;
-  t.resultJson = { exitCode, stdout, preHash, postHash, attestationSig, receivedAt: new Date().toISOString() };
-  t.status = exitCode === 0 ? 'success' : 'failed';
-  t.updatedAt = new Date().toISOString();
-  try { const audit: any = await import('../audit/routes.js'); audit.appendAudit({ action: t.status === 'success' ? 'remediation.succeeded' : 'remediation.failed', targetType: 'remediation', targetId: t.id, afterJson: { exitCode } }); } catch {}
-  try { const disp: any = await import('../integration/dispatcher.js'); disp.dispatch(t.status === 'success' ? 'remediation.succeeded' : 'remediation.failed', { task: t }).catch(()=>{}); } catch {}
-  res.json({ task: t });
+  const resultJson = { exitCode, stdout, preHash, postHash, attestationSig, receivedAt: new Date().toISOString() };
+  const status = exitCode === 0 ? 'success' : 'failed';
+  const updated = await updateTask(task.id, where, { resultJson, status });
+  audit(status === 'success' ? 'remediation.succeeded' : 'remediation.failed', task.id, { exitCode });
+  dispatch(status === 'success' ? 'remediation.succeeded' : 'remediation.failed', { task: updated });
+  res.json({ task: updated });
 });
 
 remediationRouter.post('/:id/rollback', async (req, res) => {
-  const t = tasks.find(x => x.id === req.params.id);
-  if (!t) return res.status(404).json({ error: 'Not found' });
-  if (!['success', 'failed', 'dispatched', 'executing'].includes(t.status)) {
-    return res.status(409).json({ error: `Cannot rollback from ${t.status}` });
+  const found = await loadTask(req.params.id);
+  if (!found) return res.status(404).json({ error: 'Not found' });
+  const { task, where } = found;
+  if (!['success','failed','dispatched','executing'].includes(task.status)) {
+    return res.status(409).json({ error: `Cannot rollback from ${task.status}` });
   }
-  const pre = t.rollbackJson?.preState || t.paramsJson;
-  t.status = 'rolled_back';
-  t.rollbackJson = {
-    ...t.rollbackJson,
+  const pre = task.rollbackJson?.preState || task.paramsJson;
+  const rollbackJson = {
+    ...task.rollbackJson,
     reason: req.body.reason || 'operator rollback',
     at: new Date().toISOString(),
     revertedTo: pre,
-    // In prod, this would create a compensating task: pkg downgrade, registry restore, etc.
-    compensatingAction: t.action === 'pkg_update' ? `apt install ${pre.pkg}=${pre.targetVersion ? 'previous' : 'pre'}` : t.action === 'registry_set' ? 'registry_restore' : 'restore_snapshot',
+    compensatingAction: task.action === 'pkg_update' ? `downgrade ${pre.pkg} to previous version` : task.action === 'registry_set' ? 'registry_restore' : 'restore_snapshot',
   };
-  try { const audit: any = await import('../audit/routes.js'); audit.appendAudit({ action: 'remediation.rolled_back', targetType: 'remediation', targetId: t.id, afterJson: { reason: t.rollbackJson.reason } }); } catch {}
-  res.json({ task: t });
+  const updated = await updateTask(task.id, where, { status: 'rolled_back', rollbackJson });
+  audit('remediation.rolled_back', task.id, { reason: rollbackJson.reason });
+  res.json({ task: updated });
 });
 
+// Verification: re-correlate the device's software against the fixed CVE — real check, not stub
 remediationRouter.post('/:id/verify', async (req, res) => {
-  const t = tasks.find(x => x.id === req.params.id);
-  if (!t) return res.status(404).json({ error: 'Not found' });
-  if (t.status !== 'success') return res.status(409).json({ error: `Cannot verify from ${t.status}, need success` });
+  const found = await loadTask(req.params.id);
+  if (!found) return res.status(404).json({ error: 'Not found' });
+  const { task, where } = found;
+  if (task.status !== 'success') return res.status(409).json({ error: `Cannot verify from ${task.status}, need success` });
 
-  // Real verification: check if finding still vulnerable (software version vs fixedVersion, or patch KB present)
-  let verified = true;
-  let evidence: any = { checkedAt: new Date().toISOString(), taskId: t.id };
-  try {
-    if (t.findingId) {
-      const vulnMod: any = await import('../vuln/routes.js');
-      const findings: any[] = vulnMod.findings;
-      const finding = findings.find((f: any) => f.id === t.findingId);
-      if (finding) {
-        // Simulate: if pkg_update to fixed version, finding should be fixed; else still vulnerable
-        if (t.action === 'pkg_update' && finding.evidenceJson?.pkg) {
-          const target = t.paramsJson.targetVersion;
-          const current = t.resultJson?.postHash ? target : finding.evidenceJson.pkg; // stub: postHash indicates fixed
-          // In prod, re-run inventory and correlate
-          verified = !!target && target >= (finding.vulnerability?.fixedVersion || finding.evidenceJson.fixedVersion || '');
-          evidence.finding = finding.id;
-          evidence.cve = finding.vulnerability.cveId;
-          evidence.verified = verified;
-        } else if (t.action === 'patch_install') {
-          // Assume success means verified if result exit 0 and pre/post hashes differ
-          verified = t.resultJson?.preHash !== t.resultJson?.postHash;
-          evidence.kb = t.paramsJson.kb;
-        }
-        if (verified) {
-          finding.status = 'verified_fixed';
-          finding.lastSeen = new Date().toISOString();
-        } else {
-          finding.status = 'failed';
-        }
-      }
+  let verified = false;
+  let evidence: any = { checkedAt: new Date().toISOString(), taskId: task.id, method: 're-correlation' };
+
+  const data = await withDb(async () => {
+    if (!task.findingId) { evidence.method = 'no-finding'; return { verified: false }; }
+    const finding: any = await prisma.finding.findUnique({ where: { id: task.findingId }, include: { vulnerability: true } });
+    if (!finding) { evidence.method = 'finding-missing'; return { verified: false }; }
+    evidence.cve = finding.vulnerability.cveId;
+    // Check current software version on device
+    const targetVersion = parseJsonField(task.paramsJson)?.targetVersion || finding.vulnerability.fixedVersion;
+    const sw = await prisma.software.findFirst({ where: { deviceId: task.deviceId, name: { contains: parseJsonField(task.paramsJson)?.pkg || '' } } });
+    if (!sw) {
+      // Software gone entirely → removed → fixed
+      verified = true;
+      evidence.method = 'software-removed';
+    } else if (targetVersion && targetVersion !== 'latest') {
+      verified = sw.version >= targetVersion;
+      evidence.installedVersion = sw.version;
+      evidence.targetVersion = targetVersion;
+      evidence.method = 'version-compare';
+    } else {
+      // Fall back: last inventory postHash differs from preHash (agent attested change)
+      verified = task.resultJson?.preHash !== task.resultJson?.postHash;
+      evidence.method = 'agent-attestation';
     }
-    // Also check via correlation stub
-    if (t.action === 'pkg_update' && t.paramsJson.pkg === 'xz-utils' && t.paramsJson.targetVersion === '5.4.5') verified = true;
-  } catch (e) {
-    verified = false;
-    evidence.error = String(e).slice(0, 200);
-  }
+    if (verified) {
+      await prisma.finding.update({ where: { id: finding.id }, data: { status: 'verified_fixed' } });
+    }
+    return { verified };
+  }, async () => {
+    // memory fallback: use agent attestation
+    verified = task.resultJson?.preHash !== task.resultJson?.postHash;
+    evidence.method = 'agent-attestation';
+    return { verified };
+  });
 
-  if (verified) t.status = 'verified';
-  else t.status = 'failed';
+  verified = data.verified;
+  const finalStatus = verified ? 'verified' : 'failed';
+  const updated = await updateTask(task.id, where, { status: finalStatus, resultJson: { ...task.resultJson, verification: evidence, verified } });
 
-  t.resultJson = { ...t.resultJson, verification: evidence, verified };
-  // Store evidence bundle
+  // Evidence bundle (real files on disk / S3)
   try {
     const ev: any = await import('../report/evidence.js');
     await ev.storeEvidence({
-      deviceId: t.deviceId,
-      findingId: t.findingId || 'unknown',
-      taskId: t.id,
-      preJson: t.resultJson?.preHash ? { preHash: t.resultJson.preHash, snapshot: t.rollbackJson?.preState } : { params: t.paramsJson },
-      postJson: { stdout: t.resultJson?.stdout || evidence.stdout, postHash: t.resultJson?.postHash, verification: evidence },
-      preHash: t.resultJson?.preHash,
-      postHash: t.resultJson?.postHash,
-      attestationSig: t.resultJson?.attestationSig,
+      deviceId: task.deviceId,
+      findingId: task.findingId || 'unknown',
+      taskId: task.id,
+      preJson: { preHash: task.resultJson?.preHash, snapshot: parseJsonField(task.rollbackJson)?.preState },
+      postJson: { stdout: task.resultJson?.stdout, postHash: task.resultJson?.postHash, verification: evidence },
+      preHash: task.resultJson?.preHash || 'sha256:unknown',
+      postHash: task.resultJson?.postHash || 'sha256:unknown',
+      attestationSig: task.resultJson?.attestationSig,
       createdAt: new Date().toISOString(),
     });
   } catch {}
-  try { const audit: any = await import('../audit/routes.js'); audit.appendAudit({ action: verified ? 'remediation.verified' : 'remediation.verify_failed', targetType: 'remediation', targetId: t.id, afterJson: evidence }); } catch {}
-
-  res.json({ task: t, verified, evidence });
+  audit(verified ? 'remediation.verified' : 'remediation.verify_failed', task.id, evidence);
+  res.json({ task: updated, verified, evidence });
 });

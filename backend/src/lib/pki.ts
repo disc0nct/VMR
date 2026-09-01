@@ -1,0 +1,178 @@
+import forge from 'node-forge';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import pino from 'pino';
+
+const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
+
+const CA_DIR = process.env.VMR_CA_DIR || path.join(process.cwd(), 'data', 'pki');
+const CA_CERT_PATH = path.join(CA_DIR, 'ca.crt');
+const CA_KEY_PATH = path.join(CA_DIR, 'ca.key');
+
+export interface IssuedCert {
+  certPem: string;
+  caChainPem: string;
+  serial: string;
+  fingerprintSha256: string;
+  expiresAt: Date;
+}
+
+let cachedCa: { cert: forge.pki.Certificate; key: any } | null = null;
+
+/**
+ * On-prem embedded CA (like step-ca, but in-process).
+ * Generates and persists a self-signed CA on first use; signs device CSRs after that.
+ * CN=<hostname>, O=VMR CA. 10y CA, 1y device certs.
+ */
+export function getOrCreateCa(): { cert: forge.pki.Certificate; key: forge.pki.PrivateKey } {
+  if (cachedCa) return cachedCa;
+  fs.mkdirSync(CA_DIR, { recursive: true });
+  if (fs.existsSync(CA_CERT_PATH) && fs.existsSync(CA_KEY_PATH)) {
+    const certPem = fs.readFileSync(CA_CERT_PATH, 'utf8');
+    const keyPem = fs.readFileSync(CA_KEY_PATH, 'utf8');
+    cachedCa = { cert: forge.pki.certificateFromPem(certPem), key: forge.pki.privateKeyFromPem(keyPem) };
+    return cachedCa;
+  }
+  logger.info('[pki] generating new on-prem CA at ' + CA_DIR);
+  const keys = forge.pki.rsa.generateKeyPair(2048);
+  const cert = forge.pki.createCertificate();
+  cert.publicKey = keys.publicKey;
+  cert.serialNumber = crypto.randomBytes(8).toString('hex');
+  cert.validity.notBefore = new Date();
+  cert.validity.notAfter = new Date();
+  cert.validity.notAfter.setFullYear(cert.validity.notAfter.getFullYear() + 10);
+  const attrs = [{ name: 'commonName', value: 'VMR On-Prem CA' }, { name: 'organizationName', value: 'VMR' }];
+  cert.setSubject(attrs);
+  cert.setIssuer(attrs);
+  cert.setExtensions([
+    { name: 'basicConstraints', cA: true, critical: true },
+    { name: 'keyUsage', keyCertSign: true, cRLSign: true, digitalSignature: true, critical: true },
+  ]);
+  cert.sign(keys.privateKey, forge.sha256.create());
+  const certPem = forge.pki.certificateToPem(cert);
+  const keyPem = forge.pki.privateKeyToPem(keys.privateKey);
+  fs.writeFileSync(CA_CERT_PATH, certPem, { mode: 0o644 });
+  fs.writeFileSync(CA_KEY_PATH, keyPem, { mode: 0o600 });
+  cachedCa = { cert, key: keys.privateKey };
+  logger.info({ serial: cert.serialNumber }, '[pki] CA created');
+  return cachedCa;
+}
+
+export function caCertPem(): string {
+  return forge.pki.certificateToPem(getOrCreateCa().cert);
+}
+
+/**
+ * Validate + sign a device CSR. Returns real X.509 device cert (1y).
+ * CSR CN becomes part of the cert subject; fingerprint is stored on Device for mTLS checks.
+ */
+export function issueDeviceCert(csrPem: string, deviceId: string): IssuedCert {
+  const ca = getOrCreateCa();
+  const csr = forge.pki.certificationRequestFromPem(csrPem);
+
+  if (!csr.publicKey) {
+    throw Object.assign(new Error('CSR missing public key'), { status: 400 });
+  }
+  // Verify CSR self-signature
+  if (!csr.verify()) {
+    throw Object.assign(new Error('CSR signature verification failed'), { status: 400 });
+  }
+
+  const cert = forge.pki.createCertificate();
+  cert.publicKey = csr.publicKey;
+  cert.serialNumber = crypto.randomBytes(8).toString('hex');
+  cert.validity.notBefore = new Date();
+  cert.validity.notAfter = new Date();
+  cert.validity.notAfter.setFullYear(cert.validity.notAfter.getFullYear() + 1);
+  const cn = (csr.subject.getField('commonName') as any)?.value || `device-${deviceId}`;
+  cert.setSubject([
+    { name: 'commonName', value: cn },
+    { name: 'organizationName', value: 'VMR' },
+    { name: 'organizationalUnitName', value: 'device' },
+  ]);
+  cert.setIssuer(ca.cert.subject.attributes);
+  cert.setExtensions([
+    { name: 'basicConstraints', cA: false, critical: true },
+    { name: 'keyUsage', digitalSignature: true, keyEncipherment: true, critical: true },
+    { name: 'extKeyUsage', clientAuth: true },
+  ]);
+  cert.sign(ca.key as any, forge.sha256.create());
+
+  const certPem = forge.pki.certificateToPem(cert);
+  const der = forge.asn1.toDer(forge.pki.certificateToAsn1(cert)).getBytes();
+  const fingerprint = forge.md.sha256.create().update(der).digest().toHex();
+
+  return {
+    certPem,
+    caChainPem: caCertPem(),
+    serial: cert.serialNumber,
+    fingerprintSha256: fingerprint,
+    expiresAt: cert.validity.notAfter,
+  };
+}
+
+// --- Ed25519 command signing (server holds keypair, agents pin pubkey) ---
+const SIGN_KEY_PATH = path.join(CA_DIR, 'commands.ed25519.json');
+
+export function getOrCreateSigningKey(): { publicKeyB64: string; privateKeyB64: string } {
+  fs.mkdirSync(CA_DIR, { recursive: true });
+  if (fs.existsSync(SIGN_KEY_PATH)) {
+    return JSON.parse(fs.readFileSync(SIGN_KEY_PATH, 'utf8'));
+  }
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+  const pub = publicKey.export({ format: 'jwk' }) as any;
+  const priv = privateKey.export({ format: 'jwk' }) as any;
+  const j = { publicKeyB64: pub.x, privateKeyB64: priv.d };
+  fs.writeFileSync(SIGN_KEY_PATH, JSON.stringify(j), { mode: 0o600 });
+  return j;
+}
+
+/** Sign command payload hash. Format: ed25519:<sig-b64url> */
+export function signCommand(payloadHash: string): string {
+  const { publicKeyB64, privateKeyB64 } = getOrCreateSigningKey();
+  // Ed25519 JWK requires BOTH x (public) and d (private)
+  const jwk = { kty: 'OKP', crv: 'Ed25519', x: publicKeyB64, d: privateKeyB64 } as any;
+  const key = crypto.createPrivateKey({ key: jwk, format: 'jwk' });
+  const sig = crypto.sign(null, Buffer.from(payloadHash, 'utf8'), key);
+  return 'ed25519:' + sig.toString('base64url');
+}
+
+export function verifyCommandSig(payloadHash: string, sig: string): boolean {
+  try {
+    if (!sig.startsWith('ed25519:')) return false;
+    const { publicKeyB64 } = getOrCreateSigningKey();
+    const jwk = { kty: 'OKP', crv: 'Ed25519', x: publicKeyB64 } as any;
+    const key = crypto.createPublicKey({ key: jwk, format: 'jwk' });
+    const sigBytes = Buffer.from(sig.slice(8), 'base64url');
+    return crypto.verify(null, Buffer.from(payloadHash, 'utf8'), key, sigBytes);
+  } catch {
+    return false;
+  }
+}
+
+export function serverPublicKeyB64(): string {
+  return getOrCreateSigningKey().publicKeyB64;
+}
+
+/** SHA-256 of CA cert (for agent CA pinning config) */
+export function caFingerprint(): string {
+  const ca = getOrCreateCa();
+  const der = forge.asn1.toDer(forge.pki.certificateToAsn1(ca.cert)).getBytes();
+  const md = forge.md.sha256.create();
+  md.update(der);
+  return md.digest().toHex();
+}
+
+/** Revoke a device cert (append serial to CRL file; heartbeat/enroll can check) */
+const CRL_PATH = path.join(CA_DIR, 'crl.json');
+export function revokeDeviceCert(serial: string): void {
+  let crl: string[] = [];
+  try { crl = JSON.parse(fs.readFileSync(CRL_PATH, 'utf8')); } catch {}
+  if (!crl.includes(serial)) crl.push(serial);
+  fs.writeFileSync(CRL_PATH, JSON.stringify(crl, null, 2));
+}
+
+export function isRevoked(serial: string): boolean {
+  try { return JSON.parse(fs.readFileSync(CRL_PATH, 'utf8')).includes(serial); } catch { return false; }
+}

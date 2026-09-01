@@ -234,6 +234,6 @@ reportRouter.get('/compliance/pdf', async (_req, res) => {
     findings: findings.slice(0,50),
     auditSample: audit.slice(0,10),
   };
-  const pdf = generateCompliancePdfStub(input as any);
-  res.json({ pdf: pdf.pdfBase64, hash: pdf.hash, filename: pdf.filename, preview: JSON.parse(Buffer.from(pdf.pdfBase64, 'base64').toString('utf8')), source: totalDevices || findings.length ? 'db' : 'empty' });
+  const pdf = await generateCompliancePdfStub(input as any);
+  res.json({ pdf: pdf.pdfBase64, hash: pdf.hash, filename: pdf.filename });
 });

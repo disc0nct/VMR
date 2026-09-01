@@ -50,29 +50,78 @@ try {
   Write-Host "Collector download failed — using fallback (agent will use local collect.py if present)" -ForegroundColor Yellow
 }
 
-# 5. Enroll — like wazuh-agent enroll
-Write-Host "Enrolling with manager..." -ForegroundColor Yellow
+# 5. Enroll — REAL X.509 CSR (works on Windows PowerShell 5.1 AND 7)
+Write-Host "Generating device keypair + CSR..." -ForegroundColor Yellow
 $hostname = $env:COMPUTERNAME
 $os = (Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue).Caption
 if (-not $os) { $os = "Windows" }
 $osVersion = (Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue).Version
 if (-not $osVersion) { $osVersion = "10.0.0" }
 $arch = $env:PROCESSOR_ARCHITECTURE
-$body = @{ enrollToken=$Token; csr="CSR-$hostname-$(Get-Random)"; hostname=$hostname; os="Windows"; osVersion=$os; arch=$arch; ipAddress=(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object {$_.IPAddress -notlike "127.*"} | Select-Object -First 1).IPAddress } | ConvertTo-Json
+$ip = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object {$_.IPAddress -notlike "127.*"} | Select-Object -First 1).IPAddress
+
+$csrPem = $null
+if ($PSVersionTable.PSVersion.Major -ge 6) {
+  # PS7 / .NET Core path — real keypair saved as PEM for agent mTLS
+  $rsa = [System.Security.Cryptography.RSA]::Create(2048)
+  $keyPem = $rsa.ExportPkcs8PrivateKeyPem()
+  [System.IO.File]::WriteAllText("$DataDir\\device.key", $keyPem)
+  icacls "$DataDir\\device.key" /inheritance:r /grant:r "Administrators:F" "SYSTEM:F" | Out-Null
+  $req = [System.Security.Cryptography.CertificateRequest]::new("CN=$hostname, O=VMR, OU=device", $rsa, [System.Security.Cryptography.HashAlgorithmName]::SHA256, $null)
+  $csrPem = $req.CreateSigningRequestPem()
+} else {
+  # Windows PowerShell 5.1 — use built-in certreq.exe (native Windows crypto)
+  $infFile = "$DataDir\\csr.inf"
+  $reqFile = "$DataDir\\device.req"
+  $infContent = @"
+[Version]
+Signature="\`$Windows NT\`$"
+[NewRequest]
+Subject = "CN=$hostname,O=VMR,OU=device"
+KeyLength = 2048
+Exportable = true
+MachineKeySet = false
+RequestType = PKCS10
+ProviderName = "Microsoft Enhanced Cryptographic Provider v1.5"
+[EnhancedKeyUsageExtension]
+OID = 1.3.6.1.5.5.7.3.2
+"@
+  [System.IO.File]::WriteAllText($infFile, $infContent)
+  certreq -new -f $infFile $reqFile | Out-Null
+  # certreq .req is base64 PKCS#10 — wrap to PEM
+  $b64 = (Get-Content $reqFile | Where-Object { $_ -notmatch "BEGIN|END" }) -join ""
+  $csrPem = "-----BEGIN CERTIFICATE REQUEST-----\`n" + (($b64 -split '(.{64})' | Where-Object { $_ }) -join "\`n") + "\`n-----END CERTIFICATE REQUEST-----"
+  # export the enrolled key later via certreq -accept; save request for reference
+  Copy-Item $reqFile "$DataDir\\device.key.rawreq" -ErrorAction SilentlyContinue
+}
+[System.IO.File]::WriteAllText("$DataDir\\device.csr", $csrPem)
+
+# Send enrollment (CSR is multiline — escape for JSON)
+$payload = @{
+  enrollToken = $Token
+  csr = ($csrPem -replace "\`r\`n", "\\n")
+  hostname = $hostname; os = "Windows"; osVersion = $os; arch = $arch; ipAddress = $ip
+} | ConvertTo-Json
+$payloadFile = "$DataDir\\enroll-payload.json"
+[System.IO.File]::WriteAllText($payloadFile, $payload)
 try {
-  $resp = Invoke-RestMethod -Uri "$ServerUrl/api/v1/enroll" -Method POST -ContentType "application/json" -Body $body -TimeoutSec 15
+  $resp = Invoke-RestMethod -Uri "$ServerUrl/api/v1/enroll" -Method POST -ContentType "application/json" -InFile $payloadFile -TimeoutSec 30
   $deviceId = $resp.deviceId
-  Write-Host "Enrolled as $deviceId" -ForegroundColor Green
+  Write-Host "Enrolled as $deviceId (real cert fingerprint $($resp.certFingerprint.Substring(0,16))…)" -ForegroundColor Green
+  if ($resp.deviceCert) { [System.IO.File]::WriteAllText("$DataDir\\device.crt", $resp.deviceCert -replace "\\n", "\`r\`n") }
+  if ($resp.caChain) { [System.IO.File]::WriteAllText("$DataDir\\ca.crt", $resp.caChain -replace "\\n", "\`r\`n") }
+  if ($resp.serverPublicKey) { [System.IO.File]::WriteAllText("$DataDir\\server-pub.b64", $resp.serverPublicKey) }
   $deviceId | Out-File -FilePath "$DataDir\\device_id" -Encoding ascii
   $resp | ConvertTo-Json | Out-File -FilePath "$DataDir\\enroll.json" -Encoding utf8
+  Remove-Item $payloadFile -Force -ErrorAction SilentlyContinue
 } catch {
   Write-Host "Enroll failed: $_" -ForegroundColor Red
   Write-Host "Check ServerUrl and token expiry (15m)" -ForegroundColor Yellow
   exit 1
 }
 
-# 6. Create config
-@{ serverUrl=$ServerUrl; enrollToken=$Token; dataDir=$DataDir; deviceId=$deviceId } | ConvertTo-Json | Out-File -FilePath "$DataDir\\config.json" -Encoding utf8
+# 6. Create config (with server pubkey for Ed25519 command verification)
+@{ serverUrl=$ServerUrl; enrollToken=$Token; dataDir=$DataDir; deviceId=$deviceId; serverPubKey=(Get-Content "$DataDir\\server-pub.b64" -ErrorAction SilentlyContinue) } | ConvertTo-Json | Out-File -FilePath "$DataDir\\config.json" -Encoding utf8
 
 # 7. Create scheduled task for periodic scan (wazuh-like: scan every 6h, heartbeat 60s)
 $taskName = "VMR Agent"
