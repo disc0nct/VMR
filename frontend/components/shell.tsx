@@ -17,8 +17,56 @@ const NAV = [
   { href: "/settings", label: "Settings", icon: "M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.065-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z", count: null },
 ];
 
-export function Shell({ children, active }: { children: React.ReactNode; active: string }) {
+/**
+ * Auth-driven topbar user chip. Rendered with `mounted` gating so SSR HTML
+ * (empty chip) always matches the first client render — no hydration mismatch.
+ */
+function UserChip() {
   const { user, loaded, logout } = useAuth();
+  const router = useRouter();
+  const [mounted, setMounted] = useState(false);
+  useEffect(() => setMounted(true), []);
+
+  function handleLogout() {
+    logout();
+    router.push("/login");
+    router.refresh();
+  }
+
+  if (!mounted) {
+    // Must match server HTML exactly: same fixed-width empty box
+    return <div className="min-w-[160px] flex justify-end"><div className="w-7 h-7" /></div>;
+  }
+  return (
+    <div className="min-w-[160px] flex justify-end">
+      {user ? (
+        <div className="flex items-center gap-3">
+          <div className="text-right hidden sm:block">
+            <div className="text-xs font-medium text-text-primary">{user.email}</div>
+            <div className="text-2xs text-accent font-mono">{user.role}</div>
+          </div>
+          <div className="w-7 h-7 rounded-full bg-accent/20 border border-accent/40 flex items-center justify-center">
+            <span className="text-xs font-bold text-accent">{user.email[0].toUpperCase()}</span>
+          </div>
+          <button onClick={handleLogout} className="text-xs text-text-muted hover:text-text-primary px-2 py-1 rounded hover:bg-surface-hover">Logout</button>
+        </div>
+      ) : loaded ? (
+        <Link href="/login" className="px-3.5 py-1.5 rounded-md bg-accent text-white text-xs font-medium hover:bg-[var(--accent-hover)]">Sign in</Link>
+      ) : (
+        <div className="flex items-center gap-3 animate-pulse" aria-hidden>
+          <div className="text-right hidden sm:block space-y-1">
+            <div className="h-3 w-24 bg-[var(--border-default)] rounded" />
+            <div className="h-2 w-12 bg-[var(--border-default)] rounded ml-auto" />
+          </div>
+          <div className="w-7 h-7 rounded-full bg-[var(--border-default)]" />
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function Shell({ children, active }: { children: React.ReactNode; active: string }) {
+  const { user, loaded } = useAuth();
   const router = useRouter();
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
@@ -29,12 +77,6 @@ export function Shell({ children, active }: { children: React.ReactNode; active:
       router.replace(`/login?next=${next}`);
     }
   }, [loaded, user, router]);
-
-  function handleLogout() {
-    logout();
-    router.push("/login");
-    router.refresh();
-  }
 
   return (
     <div className="flex h-screen overflow-hidden">
@@ -81,30 +123,7 @@ export function Shell({ children, active }: { children: React.ReactNode; active:
           </button>
           <div className="flex-1" />
           <ThemeToggle />
-          <div className="min-w-[160px] flex justify-end" suppressHydrationWarning>
-          {user ? (
-            <div className="flex items-center gap-3">
-              <div className="text-right hidden sm:block">
-                <div className="text-xs font-medium text-text-primary">{user.email}</div>
-                <div className="text-2xs text-accent font-mono">{user.role}</div>
-              </div>
-              <div className="w-7 h-7 rounded-full bg-accent/20 border border-accent/40 flex items-center justify-center">
-                <span className="text-xs font-bold text-accent">{user.email[0].toUpperCase()}</span>
-              </div>
-              <button onClick={handleLogout} className="text-xs text-text-muted hover:text-text-primary px-2 py-1 rounded hover:bg-surface-hover">Logout</button>
-            </div>
-          ) : !loaded ? (
-            <div className="flex items-center gap-3 animate-pulse" aria-hidden>
-              <div className="text-right hidden sm:block space-y-1">
-                <div className="h-3 w-24 bg-[var(--border-default)] rounded" />
-                <div className="h-2 w-12 bg-[var(--border-default)] rounded ml-auto" />
-              </div>
-              <div className="w-7 h-7 rounded-full bg-[var(--border-default)]" />
-            </div>
-          ) : (
-            <Link href="/login" className="px-3.5 py-1.5 rounded-md bg-accent text-white text-xs font-medium hover:bg-[var(--accent-hover)]">Sign in</Link>
-          )}
-          </div>
+          <UserChip />
         </header>
 
         {/* Content */}

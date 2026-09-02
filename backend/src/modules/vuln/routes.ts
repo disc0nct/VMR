@@ -98,8 +98,11 @@ vulnRouter.get('/', async (req, res) => {
       include: { vulnerability: true, device: true },
       orderBy: [{ riskScore: 'desc' }],
     });
+    // flat fields for dashboard convenience: hostname + description on every row
     let filtered = dbFindings.map((f: any) => ({
       ...f,
+      hostname: f.device?.hostname || f.deviceId,
+      description: f.vulnerability?.description || '',
       firstSeen: f.firstSeen.toISOString(),
       lastSeen: f.lastSeen.toISOString(),
       slaDue: f.slaDue?.toISOString(),
@@ -137,7 +140,7 @@ vulnRouter.get('/', async (req, res) => {
     };
     return { findings: filtered, stats, source: 'db' };
   }, async () => {
-    let filtered = [...findings];
+    let filtered = [...findings].map((f: any) => ({ ...f, hostname: f.device?.hostname || f.deviceId, description: f.vulnerability?.description || '' }));
     if (deviceId) filtered = filtered.filter(f => f.deviceId === deviceId);
     if (kev !== undefined) filtered = filtered.filter(f => f.vulnerability.kev === kev);
     if (status && status.toLowerCase() !== 'all') {
@@ -178,7 +181,7 @@ vulnRouter.get('/:id', async (req, res) => {
   const data = await withDb(async () => {
     const f: any = await prisma.finding.findUnique({ where: { id: req.params.id }, include: { vulnerability: true, device: true } });
     if (!f) return null;
-    return { finding: { ...f, firstSeen: f.firstSeen.toISOString(), lastSeen: f.lastSeen.toISOString(), slaDue: f.slaDue?.toISOString(), evidenceJson: parseJsonField(f.evidenceJson) }, source: 'db' };
+    return { finding: { ...f, hostname: f.device?.hostname || f.deviceId, description: f.vulnerability?.description || '', firstSeen: f.firstSeen.toISOString(), lastSeen: f.lastSeen.toISOString(), slaDue: f.slaDue?.toISOString(), evidenceJson: parseJsonField(f.evidenceJson) }, source: 'db' };
   }, async () => {
     const f = findings.find(x => x.id === req.params.id);
     if (!f) return null;
