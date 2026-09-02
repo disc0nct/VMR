@@ -16,8 +16,8 @@ powershell -ExecutionPolicy Bypass -File .\run-windows.ps1
 What it does (all Windows-native):
 1. `npm install` (root + backend + frontend) — no Linux
 2. SQLite at `backend/prisma/dev.db` via `prisma/schema.sqlite.prisma` (no postgres, no docker)
-3. `npx prisma migrate` + `npx tsx src/seed.ts` (creates default tenant + 3 devices + 4 CVEs)
-4. `npx tsc` + `next build` (7 routes)
+3. `npx prisma migrate` + `npx tsx src/seed.ts` (default tenant + RBAC users + CVE intel; no demo hosts)
+4. `npx tsc` + `next build` (8 routes)
 5. Starts **backend** `http://localhost:3001/health` and **frontend** `http://localhost:3000` in two new CMD windows
 
 **Verify (in a new PowerShell):**
@@ -25,7 +25,6 @@ What it does (all Windows-native):
 Invoke-RestMethod http://localhost:3001/health | ConvertTo-Json
 Invoke-RestMethod http://localhost:3001/api/v1/findings | Select-Object -ExpandProperty stats
 # Login: admin@vmr.local / Admin123!  (also analyst/operator/auditor/viewer)
-python agent/collector/collect.py   # Windows collector — no Linux
 ```
 **Stop:**
 ```bat
@@ -76,7 +75,21 @@ node vmrctl.js scan <deviceId> | remediate <deviceId> <findingId> | approve <tas
 - HTTPS: set `TLS_KEY_PATH`/`TLS_CERT_PATH` env → backend serves TLS natively.
 
 ## Agent
-See `agent/README.md`. Collector: `python3 agent/collector/collect.py` (Windows-native). Supervisor: `go build -o vmr-agent.exe ./agent/supervisor && .\vmr-agent.exe --config config.json`. Real execution: Windows `wusa/winget/reg/netsh/sc`, Linux `apt/dnf/systemctl/ufw`. Ed25519 fail-closed command verification, offline file-queue, 6h periodic scan + long-poll heartbeat.
+Single Go binary — **zero dependencies** (no Python, no runtime). Native collectors for OS/packages/ports/services. Auto-enrolls with real X.509 cert on first boot, auto-installs trivy + osquery in background, auto-starts as systemd/Windows service on boot.
+
+```bash
+# Build
+go build -o vmr-agent-linux-amd64 ./agent/supervisor
+# Or on Windows:
+go build -o vmr-agent.exe ./agent/supervisor
+
+# Run (auto-enrolls with token)
+./vmr-agent -config config.json
+# Or one-liner:
+./vmr-agent -server http://host:3001 -token ENROLL_TOKEN
+```
+
+Real execution: Windows `wusa/winget/reg/netsh/sc`, Linux `apt/dnf/systemctl/ufw`. Ed25519 fail-closed command verification, offline file-queue, 6h periodic scan + long-poll heartbeat. See `agent/README.md`.
 
 ## Docs
 - Spec: `docs/superpowers/specs/2026-08-28-vmr-platform-design.md`

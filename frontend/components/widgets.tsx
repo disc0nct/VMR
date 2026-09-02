@@ -25,7 +25,7 @@ export function RiskBurndown({ trends }: { trends?: any }) {
         <ResponsiveContainer width="100%" height="100%">
           <AreaChart data={data}><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#F59E0B" stopOpacity={0.35}/><stop offset="100%" stopColor="#F59E0B" stopOpacity={0}/></linearGradient></defs>
             <XAxis dataKey="w" tick={{ fontSize: 11, fill: "#9ca3af" }} axisLine={false} tickLine={false} />
-            <YAxis domain={[40,80]} tick={{ fontSize: 11, fill: "#9ca3af" }} axisLine={false} tickLine={false} width={24} />
+            <YAxis domain={[0,100]} tick={{ fontSize: 11, fill: "#9ca3af" }} axisLine={false} tickLine={false} width={24} />
             <Tooltip contentStyle={{ background: "var(--slate1)", border: "1px solid var(--slate2)", fontSize: 12 }} />
             <Area type="monotone" dataKey="risk" stroke="#F59E0B" fill="url(#g)" strokeWidth={2} dot />
           </AreaChart>

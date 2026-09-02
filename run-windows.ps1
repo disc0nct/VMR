@@ -1,5 +1,5 @@
-# VMR - Windows Native Run (PowerShell, no Docker/WSL)
-# Requires: Node 20+, Python 3.10+
+# VMR - Windows Native Run (PowerShell, no Docker/WSL/Linux/Python)
+# Requires: Node 20+, Go 1.21+ (only if building agent)
 Write-Host "=== VMR Windows Native Start (PowerShell) ===" -ForegroundColor Cyan
 
 function Test-Cmd($name) {
@@ -7,9 +7,7 @@ function Test-Cmd($name) {
 }
 
 if (-not (Test-Cmd node)) { Write-Host "Node not found - install Node 20+ https://nodejs.org" -ForegroundColor Red; exit 1 }
-if (-not (Test-Cmd python) -and -not (Test-Cmd python3)) { Write-Host "Python not found - install Python 3.10+ https://python.org" -ForegroundColor Red; exit 1 }
-
-Write-Host "[1/5] Node $(node --version)  Python $(python --version 2>&1 | Select-Object -First 1)" -ForegroundColor Green
+Write-Host "[1/5] Node $(node --version)" -ForegroundColor Green
 
 Write-Host "[2/5] Installing dependencies..." -ForegroundColor Yellow
 npm install; if ($LASTEXITCODE -ne 0) { exit 1 }
@@ -38,7 +36,6 @@ Write-Host "=== VMR Running on Windows (no WSL) ===" -ForegroundColor Cyan
 Write-Host "Backend:  http://localhost:3001/health"
 Write-Host "Frontend: http://localhost:3000"
 Write-Host "Login:    admin@vmr.local / Admin123!  (analyst/operator/auditor/viewer)"
-Write-Host "Agent:    python agent/collector/collect.py"
 Write-Host ""
 Write-Host "Waiting 5s then testing health..." -ForegroundColor Gray
 Start-Sleep -Seconds 5
@@ -53,5 +50,6 @@ try {
 } catch { Write-Host "Findings check failed - backend may still be starting" -ForegroundColor Yellow }
 
 Write-Host ""
-Write-Host "Windows native - no Docker, no WSL, no Linux needed. SQLite at backend/prisma/dev.db" -ForegroundColor Cyan
+Write-Host "Windows native - no Docker, no WSL, no Linux, no Python needed. SQLite at backend/prisma/dev.db" -ForegroundColor Cyan
+Write-Host "Agent: go build -o vmr-agent.exe ./agent/supervisor && vmr-agent.exe -config agent/supervisor/config.json" -ForegroundColor Gray
 Write-Host "Stop: close the two windows or run .\stop-windows.ps1" -ForegroundColor Gray

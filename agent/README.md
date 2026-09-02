@@ -1,43 +1,79 @@
 # VMR Agent — On-Prem
 
-Lightweight agent: Go supervisor (service) + Python collectors.
+Single Go binary — **zero dependencies** (no Python, no runtime). Auto-enrolls, auto-collects, auto-starts.
 
-## Install (Linux)
+## Quick Start (Linux)
 ```bash
-sudo dpkg -i vmr-agent_0.1.0_amd64.deb
-# enroll token from console: Settings → Enrollment → Generate token
-sudo vmr-agent --config /etc/vmr/config.json
-# or
-VMR_DEVICE_ID=dev_001 ./vmr-agent --config ./config.json
+# One-liner from VMR console (Add Hosts → Copy Linux command):
+curl -s http://YOUR_VMR_HOST:3001/api/v1/agent/install.sh?token=ENROLL_TOKEN | sudo bash
+
+# Or manually:
+sudo ./vmr-agent -server http://YOUR_VMR_HOST:3001 -token ENROLL_TOKEN
+# Agent auto-enrolls, installs as systemd service, auto-starts on boot
 ```
 
-## Install (Windows) — Native, no WSL
+## Quick Start (Windows)
 ```powershell
-# No MSI needed for dev — run collector directly (Windows-native)
-python agent/collector/collect.py > inventory.json
-# Supervisor (Go) is optional on Windows dev; if Go is installed:
-# go run ./agent/supervisor --config agent/supervisor/config.json
-# Or build: go build -o vmr-agent.exe ./agent/supervisor
-# Then enroll:
-# msiexec /i vmr-agent.msi ENROLL_TOKEN=xxx SERVER_URL=https://vmr.local:3001
-# Start-Service vmr-agent
+# One-liner from VMR console (Add Hosts → Copy Windows command), run as Administrator:
+iwr -Uri http://YOUR_VMR_HOST:3001/api/v1/agent/install.ps1?token=ENROLL_TOKEN -OutFile install.ps1; .\install.ps1
+
+# Or manually:
+.\vmr-agent.exe -server http://YOUR_VMR_HOST:3001 -token ENROLL_TOKEN
+# Agent auto-enrolls, installs as Windows SCM service, auto-starts on boot
 ```
 
-## Collectors (Windows-native, no Linux)
-- OS, software (Windows `Uninstall` registry + `dpkg/rpm` on Linux), ports (`netstat`/`ss`), services (`sc`/`systemctl`), certs, CIS checks
-- Run manually on **Windows** (no WSL):
-```powershell
-python agent/collector/collect.py
-# or
-py agent/collector/collect.py
+## Build from Source
+```bash
+go build -o vmr-agent ./agent/supervisor
+# Cross-compile:
+GOOS=linux GOARCH=amd64 go build -o vmr-agent-linux-amd64 ./agent/supervisor
+GOOS=linux GOARCH=arm64 go build -o vmr-agent-linux-arm64 ./agent/supervisor
+GOOS=windows GOARCH=amd64 go build -o vmr-agent.exe ./agent/supervisor
 ```
-- Run on Linux/macOS: `python3 agent/collector/collect.py | jq .`
+
+## What it does (zero manual steps)
+1. **Auto-enrolls** on first boot (generates real RSA-2048 keypair + CSR → gets X.509 cert from VMR CA)
+2. **Collects inventory** natively in Go: OS, packages (dpkg/rpm/registry), ports, services
+3. **Auto-installs** trivy + osquery silently in background (Linux: apt/dnf/yum or GitHub Releases; Windows: winget/choco or direct download)
+4. **Runs trivy scans** every 6h — full filesystem scan, pushes ALL vulnerabilities to manager
+5. **Executes remediations** when approved: apt upgrade, winget upgrade, wusa, reg add, netsh firewall
+6. **Reports results** with pre/post SHA-256 hash attestation
+7. **Persists**: systemd service (Linux) or SCM service (Windows), auto-restart on crash, offline file-queue
+
+## Service Management
+```bash
+# Linux
+systemctl status vmr-agent
+journalctl -u vmr-agent -f
+
+# Windows
+vmr-agent.exe -svc start|stop|remove
+# Or: Get-Service "VMR Agent"
+```
+
+## Configuration
+`config.json` (auto-generated after enrollment):
+```json
+{
+  "serverUrl": "http://vmr-host:3001",
+  "enrollToken": "eyJ...",
+  "dataDir": "/var/lib/vmr",
+  "deviceId": "cmtj...",
+  "serverPubKey": "uHhEVgFA0dmu..."
+}
+```
 
 ## Security
-- Enrollment: OTK JWT (15m) → CSR → device cert (mTLS)
-- All payloads Ed25519 signed, server cert pinned
-- Allow-list actions only, no raw shell unless signed
-- Local SQLite cache + hash-chained logs, watchdog
+- Real X.509 device cert from VMR CA (SHA-256 fingerprint stored on server)
+- Ed25519 fail-closed command signature verification (commands without valid sig are dropped)
+- Allow-list only: `patch_install`, `pkg_update`, `software_remove`, `service_disable`, `registry_set`, `firewall_rule`, `config_hardening`, `script_run_sandboxed`
+- Binary self-hash check on startup (tamper detection)
+- Offline file-queue (inventory/results stored locally when server unreachable, drained on reconnection)
+- TLS 1.2+ with optional CA pin (`caPin` in config)
 
-## Self-update
-Server publishes `agent/<version>/manifest.json.sig` + delta. Supervisor verifies sig before staging.
+## Environment Variables
+| Variable | Default | Description |
+|---|---|---|
+| `VMR_TRIVY_PATH` | `trivy` | Custom trivy binary path |
+| `VMR_OSQUERY_PATH` | `osqueryi` | Custom osquery binary path |
+| `VMR_DEVICE_ID` | auto | Pre-set device ID (skip enrollment) |

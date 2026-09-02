@@ -44,7 +44,7 @@ export default function ReportsPage() {
             <a href={`${API}/reports/evidence/bundle.zip`} className="border border-slate2 px-3 py-1.5 rounded">Evidence Bundle ZIP</a>
             <button onClick={loadPdf} className="border border-slate2 px-3 py-1.5 rounded hover:bg-slate2 focus-visible:ring-2 focus-visible:ring-teal0">Generate Compliance PDF</button>
           </div>
-          {pdf && <div className="bg-slate0 border border-teal0/20 rounded p-2 mono text-xs"><div className="text-teal0">PDF {pdf.filename} hash {pdf.hash}</div><div className="text-white/40 mt-1">Preview: {JSON.stringify(pdf.preview.summary).slice(0,120)}…</div></div>}
+          {pdf && <div className="bg-slate0 border border-teal0/20 rounded p-2 mono text-xs"><div className="text-teal0">✓ {pdf.filename} — sha256 {pdf.hash}</div><a href={`data:application/pdf;base64,${pdf.pdf}`} download={pdf.filename} className="text-teal0 hover:underline mt-1 inline-block">Download PDF</a></div>}
         </div>
 
         <div className="border border-slate2 rounded-lg bg-slate1 p-4 space-y-3">

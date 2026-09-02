@@ -45,3 +45,21 @@ html.dark .recharts-tooltip-wrapper { filter: none; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
 }
+
+/*
+  Light theme: override text-white/XX opacity utilities (invisible white-on-white).
+  Map to dark-slate equivalents so the "secondary text" hierarchy survives theming.
+  Uses attribute selectors since Tailwind generates class names with slashes.
+*/
+html:not(.dark) [class*="text-white/40"] { color: rgb(100 116 139); } /* slate-500 */
+html:not(.dark) [class*="text-white/50"] { color: rgb(100 116 139); }
+html:not(.dark) [class*="text-white/60"] { color: rgb(71 85 105); } /* slate-600 */
+html:not(.dark) [class*="text-white/70"] { color: rgb(51 65 85); } /* slate-700 */
+html:not(.dark) [class*="text-white/30"] { color: rgb(148 163 184); } /* slate-400 */
+html:not(.dark) [class*="text-white/20"] { color: rgb(203 213 225); } /* slate-300 */
+
+/* bg-white/XX in light mode — use dark-slate backgrounds for contrast */
+html:not(.dark) [class*="bg-white/10"], html:not(.dark) [class*="bg-white/5"] { background-color: rgb(241 245 249); }
+
+/* Recharts tick color — use var instead of hardcoded #9ca3af which breaks in light */
+.recharts-cartesian-axis-tick-value { fill: var(--stone0); opacity: 0.5; }

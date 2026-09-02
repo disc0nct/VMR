@@ -3,10 +3,10 @@ WORKDIR /app
 COPY package.json ./
 COPY prisma ./prisma
 RUN npm install
-# Generate Prisma client for the postgresql datasource (schema.prisma)
-RUN npx prisma generate
+# Generate Prisma client for the postgresql datasource (schema.prisma uses postgresql)
+RUN npx prisma generate --schema=prisma/schema.prisma
 COPY tsconfig.json ./
 COPY src ./src
-RUN npm run build || echo "build skip"
+RUN npx tsc -p tsconfig.json
 EXPOSE 3001
 CMD ["node", "dist/main.js"]

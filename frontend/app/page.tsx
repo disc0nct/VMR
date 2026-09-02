@@ -203,10 +203,11 @@ export default function Dashboard() {
                     <div className="text-sm font-semibold">What happens after install?</div>
                     <div className="mono text-xs text-white/60 mt-1 grid grid-cols-1 md:grid-cols-3 gap-2">
                       <span>• Agent enrolls via <span className="text-teal0">POST /api/v1/enroll</span> (like Wazuh) → host appears in console as <span className="text-amber0">pending</span></span>
-                      <span>• Collector runs <span className="text-teal0">python collect.py</span> every 6h + daily 02:00 + heartbeat 60s, sends inventory to <span className="text-teal0">/agents/:id/inventory</span></span>
+                      <span>• Agent enrolls via <span className="text-teal0">POST /api/v1/enroll</span> (real X.509 cert) → host appears as <span className="text-amber0">active</span></span>
+                      <span>• Built-in Go collectors scan every 6h + heartbeat 30s, push inventory to <span className="text-teal0">/agents/:id/inventory</span></span>
                       <span>• Manager correlates CVE, scores risk, shows findings → you approve remediation → agent executes & verifies</span>
                     </div>
-                    <div className="mono text-[11px] text-white/30 mt-2">Agent is lightweight (~5MB), tamper-resistant (Ed25519), offline queue (file queue), auto-updates via signed manifest. Works on Windows 10/11/Server 2019+ and Linux (Debian/RHEL families).</div>
+                    <div className="mono text-[11px] text-white/30 mt-2">Agent is a single Go binary (~10MB), zero dependencies (no Python), tamper-resistant (Ed25519 + X.509), offline queue, auto-installs trivy + osquery in background. Works on Windows 10/11/Server 2019+ and Linux (Debian/RHEL families). Auto-starts on boot.</div>
                   </div>
 
                   <div className="flex gap-2">
