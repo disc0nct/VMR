@@ -1,8 +1,14 @@
 import { describe, it, expect } from "vitest";
-import { readFileSync } from "node:fs";
+import { readFileSync, existsSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import path from "node:path";
+
+// cwd-independent: resolve repo root from this file's location (lab/ -> repo root)
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
 describe("lab adapters", () => {
   it("docker-compose.lab.yml defines gvm/wazuh/ocs/glpi/grafana", () => {
-    const y = readFileSync("lab/docker-compose.lab.yml", "utf-8");
+    const y = readFileSync(path.join(repoRoot, "lab", "docker-compose.lab.yml"), "utf-8");
     expect(y).toMatch(/greenbone/);
     expect(y).toMatch(/wazuh/);
     expect(y).toMatch(/ocsinventory/);
@@ -24,19 +30,18 @@ describe("lab adapters", () => {
     expect(typeof mod.fetchOCSInventory).toBe("function");
   });
   it("lab Vagrantfile and provision scripts exist with vuln fixtures", async () => {
-    const fs = await import("node:fs");
-    expect(fs.existsSync("lab/Vagrantfile")).toBe(true);
-    const vf = readFileSync("lab/Vagrantfile", "utf-8");
+    expect(existsSync(path.join(repoRoot, "lab", "Vagrantfile"))).toBe(true);
+    const vf = readFileSync(path.join(repoRoot, "lab", "Vagrantfile"), "utf-8");
     expect(vf).toMatch(/ubuntu-vuln/);
     expect(vf).toMatch(/win11-vuln/);
     expect(vf).toMatch(/192\.168\.56/);
     // vuln versions
     expect(vf).toMatch(/3\.0\.2/);
-    expect(readFileSync("lab/vulnerable/provision-ubuntu.sh", "utf-8")).toMatch(/openssl/);
-    expect(readFileSync("lab/vulnerable/provision-win11.ps1", "utf-8")).toMatch(/7zip|chrome/i);
+    expect(readFileSync(path.join(repoRoot, "lab", "vulnerable", "provision-ubuntu.sh"), "utf-8")).toMatch(/openssl/);
+    expect(readFileSync(path.join(repoRoot, "lab", "vulnerable", "provision-win11.ps1"), "utf-8")).toMatch(/7zip|chrome/i);
   });
   it("benchmark doc exists and compares OSS options", () => {
-    const md = readFileSync("docs/benchmark-oss.md", "utf-8");
+    const md = readFileSync(path.join(repoRoot, "docs", "benchmark-oss.md"), "utf-8");
     expect(md).toMatch(/OCS/);
     expect(md).toMatch(/GLPI/);
     expect(md).toMatch(/Trivy/);

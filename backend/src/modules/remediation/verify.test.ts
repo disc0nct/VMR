@@ -84,7 +84,10 @@ describe("F08 scaffolding — files must exist & use semantic compare", () => {
   });
   it("remediation routes verify uses isVersionLess (not string >=)", async () => {
     const fs = await import("node:fs");
-    const txt = fs.readFileSync("backend/src/modules/remediation/routes.ts", "utf-8");
+    const path = await import("node:path");
+    // cwd-independent: resolve from this test file's location
+    const routesPath = path.join(import.meta.dirname, "routes.ts");
+    const txt = fs.readFileSync(routesPath, "utf-8");
     expect(txt).toContain("isVersionLess");
     // should import from version.ts and use semantic compare
     expect(txt).toMatch(/isVersionLess|compareVersions/);
@@ -95,8 +98,11 @@ describe("F08 scaffolding — files must exist & use semantic compare", () => {
   });
   it("evidence diff component and evidence store with S3 exist", async () => {
     const fs = await import("node:fs");
-    expect(fs.existsSync("frontend/components/evidence-diff.tsx")).toBe(true);
-    const evTxt = fs.readFileSync("backend/src/modules/report/evidence.ts", "utf-8");
+    const path = await import("node:path");
+    // repo root = 4 levels above this file (remediation -> modules -> src -> backend -> root)
+    const repoRoot = path.resolve(import.meta.dirname, "..", "..", "..", "..");
+    expect(fs.existsSync(path.join(repoRoot, "frontend", "components", "evidence-diff.tsx"))).toBe(true);
+    const evTxt = fs.readFileSync(path.join(repoRoot, "backend", "src", "modules", "report", "evidence.ts"), "utf-8");
     expect(evTxt).toContain("preHash");
     expect(evTxt).toContain("postHash");
     expect(evTxt).toContain("changed");

@@ -1,9 +1,18 @@
 import { describe, it, expect } from "vitest";
 import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+// cwd-independent: repo root = 2 levels above components/
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+const widgets = () => fs.readFileSync(path.join(repoRoot, "frontend", "components", "widgets.tsx"), "utf-8");
+const dashPage = () => fs.readFileSync(path.join(repoRoot, "frontend", "app", "page.tsx"), "utf-8");
+const reportsPage = () => fs.readFileSync(path.join(repoRoot, "frontend", "app", "reports", "page.tsx"), "utf-8");
+const globals = () => fs.readFileSync(path.join(repoRoot, "frontend", "app", "globals.css"), "utf-8");
 
 describe("Task 8 — widgets F11 §22 dashboard hardening", () => {
   it("exports RiskBurndown, KevCountdown, RemediationKanban, EvidenceDiff", async () => {
-    const txt = fs.readFileSync("frontend/components/widgets.tsx", "utf-8");
+    const txt = widgets();
     expect(txt).toContain("export function RiskBurndown");
     expect(txt).toContain("export function KevCountdown");
     expect(txt).toContain("export function RemediationKanban");
@@ -13,7 +22,7 @@ describe("Task 8 — widgets F11 §22 dashboard hardening", () => {
   });
 
   it("widgets use var(--bg-surface) tokens not bg-slate1", async () => {
-    const txt = fs.readFileSync("frontend/components/widgets.tsx", "utf-8");
+    const txt = widgets();
     expect(txt).not.toContain("bg-slate1");
     expect(txt).not.toContain("bg-slate0");
     expect(txt).toContain("var(--bg-surface)");
@@ -22,7 +31,7 @@ describe("Task 8 — widgets F11 §22 dashboard hardening", () => {
   });
 
   it("RiskBurndown supports burndown [{week, open, closed, riskAvg}] real", async () => {
-    const txt = fs.readFileSync("frontend/components/widgets.tsx", "utf-8");
+    const txt = widgets();
     expect(txt).toContain("burndown");
     expect(txt).toContain("riskAvg");
     expect(txt).toContain("open");
@@ -30,7 +39,7 @@ describe("Task 8 — widgets F11 §22 dashboard hardening", () => {
   });
 
   it("page.tsx imports and renders RiskBurndown, KevCountdown, RemediationKanban, EvidenceDiff", async () => {
-    const txt = fs.readFileSync("frontend/app/page.tsx", "utf-8");
+    const txt = dashPage();
     expect(txt).toContain("RiskBurndown");
     expect(txt).toContain("KevCountdown");
     expect(txt).toContain("RemediationKanban");
@@ -40,7 +49,7 @@ describe("Task 8 — widgets F11 §22 dashboard hardening", () => {
   });
 
   it("reports/page.tsx has period selector 7d/30d/90d, burndown full-width, distribution donut/bar, compliance hash, bundle verify sha256", async () => {
-    const txt = fs.readFileSync("frontend/app/reports/page.tsx", "utf-8");
+    const txt = reportsPage();
     expect(txt).toContain('7d');
     expect(txt).toContain('30d');
     expect(txt).toContain('90d');
@@ -56,7 +65,7 @@ describe("Task 8 — widgets F11 §22 dashboard hardening", () => {
   });
 
   it("globals.css fixes token bleed with slate aliases", async () => {
-    const txt = fs.readFileSync("frontend/app/globals.css", "utf-8");
+    const txt = globals();
     expect(txt).toContain("--slate0");
     expect(txt).toContain("--slate1");
     expect(txt).toContain("--vermilion");
@@ -64,7 +73,7 @@ describe("Task 8 — widgets F11 §22 dashboard hardening", () => {
   });
 
   it("tailwind.config maps legacy palette to vars", async () => {
-    const txt = fs.readFileSync("frontend/tailwind.config.js", "utf-8");
+    const txt = fs.readFileSync(path.join(repoRoot, "frontend", "tailwind.config.js"), "utf-8");
     expect(txt).toContain("slate0");
     expect(txt).toContain("vermilion");
     expect(txt).toContain("var(--bg-surface)");
