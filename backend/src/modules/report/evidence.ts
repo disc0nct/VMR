@@ -19,6 +19,8 @@ export interface EvidenceRecord {
   postJson: any;
   attestationSig?: string;
   createdAt: string;
+  verified?: boolean;
+  changed?: boolean;
 }
 
 function sha256Json(obj: any): string {
@@ -38,16 +40,20 @@ export async function storeEvidence(rec: EvidenceRecord): Promise<{ prePath: str
   await fs.promises.writeFile(prePath, JSON.stringify(rec.preJson, null, 2), 'utf8');
   await fs.promises.writeFile(postPath, JSON.stringify(rec.postJson, null, 2), 'utf8');
 
+  const computedChanged = rec.changed ?? (JSON.stringify(rec.preJson) !== JSON.stringify(rec.postJson) || (rec.preHash || sha256Json(rec.preJson)) !== (rec.postHash || sha256Json(rec.postJson)));
+  const computedVerified = rec.verified ?? (rec.preHash !== rec.postHash);
   const diff = {
     deviceId: rec.deviceId,
     findingId: rec.findingId,
     taskId: rec.taskId,
     preHash: rec.preHash || sha256Json(rec.preJson),
     postHash: rec.postHash || sha256Json(rec.postJson),
-    changed: JSON.stringify(rec.preJson) !== JSON.stringify(rec.postJson),
-    verified: rec.preHash !== rec.postHash,
+    changed: computedChanged,
+    verified: computedVerified,
     attestationSig: rec.attestationSig || 'stub_sig_' + sha256Json(rec.postJson).slice(7, 11),
     createdAt: rec.createdAt,
+    preJson: rec.preJson,
+    postJson: rec.postJson,
   };
   await fs.promises.writeFile(diffPath, JSON.stringify(diff, null, 2), 'utf8');
 
@@ -65,7 +71,8 @@ export async function storeEvidence(rec: EvidenceRecord): Promise<{ prePath: str
         const client = new S3Client({ endpoint: S3_ENDPOINT, region: 'us-east-1', credentials: { accessKeyId: process.env.S3_ACCESS_KEY || 'vmr', secretAccessKey: process.env.S3_SECRET_KEY || 'vmrminio123' }, forcePathStyle: true });
         await client.send(new PutObjectCommand({ Bucket: S3_BUCKET, Key: `${rec.deviceId}/${rec.findingId}/pre.json`, Body: JSON.stringify(rec.preJson), ContentType: 'application/json' }));
         await client.send(new PutObjectCommand({ Bucket: S3_BUCKET, Key: `${rec.deviceId}/${rec.findingId}/post.json`, Body: JSON.stringify(rec.postJson), ContentType: 'application/json' }));
-        logger.info(`evidence uploaded to s3 ${rec.deviceId}/${rec.findingId}`);
+        await client.send(new PutObjectCommand({ Bucket: S3_BUCKET, Key: `${rec.deviceId}/${rec.findingId}/diff.json`, Body: JSON.stringify(diff), ContentType: 'application/json' }));
+        logger.info(`evidence uploaded to s3 ${rec.deviceId}/${rec.findingId} (pre/post/diff)`);
       }
     } catch (e) {
       logger.warn({ err: String(e).slice(0, 150) }, 's3 upload failed, local only');

@@ -1,65 +1,291 @@
 "use client";
 import { useEffect, useState } from "react";
-import { ThemeToggle } from "../../../components/theme-toggle";
+import { Shell, PageHeader, Content } from "../../../components/shell";
+import { Card, Badge, Button } from "../../../components/ui";
+import { EvidenceDiff } from "../../../components/evidence-diff";
 import { useRole } from "../../../components/rbac";
+
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
 
 export default function DevicePage({ params }: { params: { id: string } }) {
   const [data, setData] = useState<any>(null);
   const [findings, setFindings] = useState<any[]>([]);
   const [tasks, setTasks] = useState<any[]>([]);
+  const [evidence, setEvidence] = useState<any>(null);
+  const [msg, setMsg] = useState("");
   const { can } = useRole();
   const canApprove = can("approve");
+
+  function setStatusMsg(m: string) {
+    setMsg(m);
+    setTimeout(() => setMsg(""), 4000);
+  }
+
+  async function fetchEvidence(f: any) {
+    try {
+      const res = await fetch(`${API}/reports/evidence/${params.id}/${f.id}/diff`);
+      if (res.ok) {
+        const j = await res.json();
+        setEvidence(j.evidence || j);
+        return;
+      }
+      // fallback direct evidence path (legacy)
+      const r2 = await fetch(`${API}/evidence/${params.id}/${f.id}/diff`);
+      if (r2.ok) {
+        const j2 = await r2.json();
+        setEvidence(j2.evidence || j2);
+      }
+    } catch {}
+  }
+
   useEffect(() => {
-    fetch(`${API}/devices/${params.id}`).then(r=>r.json()).then(setData).catch(()=>{});
-    fetch(`${API}/findings?deviceId=${params.id}`).then(r=>r.json()).then(d=>setFindings(d.findings||[])).catch(()=>{});
-    fetch(`${API}/remediations?deviceId=${params.id}`).then(r=>r.json()).then(d=>setTasks(d.tasks||[])).catch(()=>{});
+    fetch(`${API}/devices/${params.id}`)
+      .then((r) => r.json())
+      .then(setData)
+      .catch(() => {});
+    fetch(`${API}/findings?deviceId=${params.id}`)
+      .then((r) => r.json())
+      .then((d) => {
+        const list = d.findings || [];
+        setFindings(list);
+        if (list[0]) fetchEvidence(list[0]);
+      })
+      .catch(() => {});
+    fetch(`${API}/remediations?deviceId=${params.id}`)
+      .then((r) => r.json())
+      .then((d) => setTasks(d.tasks || []))
+      .catch(() => {});
   }, [params.id]);
-  if (!data) return <div className="p-6 mono text-sm text-white/50">Loading device {params.id}…</div>;
+
+  async function handleRescan() {
+    const t = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
+    try {
+      const res = await fetch(`${API}/scans/trigger`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) },
+        body: JSON.stringify({ deviceId: params.id, full: true }),
+      });
+      const j = await res.json();
+      if (!res.ok) setStatusMsg(`Rescan failed: ${j.error || res.status}`);
+      else setStatusMsg(`Rescan triggered: ${j.message || `${j.scans?.length} scan(s)`} — agent will re-collect and correlate`);
+      // refresh scans
+      setTimeout(() => {
+        fetch(`${API}/findings?deviceId=${params.id}`)
+          .then((r) => r.json())
+          .then((d) => setFindings(d.findings || []))
+          .catch(() => {});
+      }, 1500);
+    } catch (e: any) {
+      setStatusMsg(`Rescan error: ${String(e).slice(0, 80)}`);
+    }
+  }
+
+  async function handleRemediate() {
+    if (!findings.length) {
+      setStatusMsg("No findings to remediate");
+      return;
+    }
+    const f = findings[0];
+    const t = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
+    const isKb = String(f.vulnerability?.fixedVersion || "").startsWith("KB");
+    try {
+      const res = await fetch(`${API}/remediations`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) },
+        body: JSON.stringify({
+          deviceId: params.id,
+          findingId: f.id,
+          action: isKb ? "patch_install" : "pkg_update",
+          params: { pkg: f.evidenceJson?.software?.name || f.vulnerability?.cveId || "openssl", targetVersion: f.vulnerability?.fixedVersion || "latest", cve: f.vulnerability?.cveId },
+        }),
+      });
+      const j = await res.json();
+      if (!res.ok) setStatusMsg(`Remediate failed: ${typeof j.error === "string" ? j.error : JSON.stringify(j.error).slice(0, 80)}`);
+      else {
+        setStatusMsg(`Created ${j.task.id} (${j.task.status})`);
+        fetch(`${API}/remediations?deviceId=${params.id}`)
+          .then((r) => r.json())
+          .then((d) => setTasks(d.tasks || []))
+          .catch(() => {});
+      }
+    } catch (e: any) {
+      setStatusMsg(`Remediate error: ${String(e).slice(0, 80)}`);
+    }
+  }
+
+  async function handleRollback() {
+    const target = tasks.find((t: any) => t.status === "success") || tasks[0];
+    if (!target) {
+      setStatusMsg("No remediation to rollback");
+      return;
+    }
+    const tok = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
+    try {
+      const res = await fetch(`${API}/remediations/${target.id}/rollback`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...(tok ? { Authorization: `Bearer ${tok}` } : {}) },
+        body: JSON.stringify({ reason: "operator rollback from device page" }),
+      });
+      const j = await res.json();
+      if (!res.ok) setStatusMsg(`Rollback failed: ${j.error || res.status}`);
+      else {
+        setStatusMsg(`Rollback dispatched: ${j.rollbackTask?.id || j.task?.id}`);
+        fetch(`${API}/remediations?deviceId=${params.id}`)
+          .then((r) => r.json())
+          .then((d) => setTasks(d.tasks || []))
+          .catch(() => {});
+      }
+    } catch (e: any) {
+      setStatusMsg(`Rollback error: ${String(e).slice(0, 80)}`);
+    }
+  }
+
+  if (!data) {
+    return (
+      <Shell active="/devices">
+        <PageHeader title="Device" subtitle={`Loading ${params.id}…`} />
+        <Content>
+          <div className="mono text-sm text-text-muted p-6">Loading device {params.id}…</div>
+        </Content>
+      </Shell>
+    );
+  }
+
   const d = data.device || data;
   const sw = data.software || [];
+
   return (
-    <div className="min-h-screen bg-slate0 text-stone0 p-4 lg:p-6 space-y-4">
-      <div className="flex justify-between items-center"><a href="/devices" className="mono text-xs text-teal0 hover:underline">← Back to devices</a><ThemeToggle /></div>
-      <div className="border border-slate2 rounded-lg bg-slate1 p-4">
-        <div className="display text-xl font-bold">{d.hostname} <span className="mono text-xs bg-slate2 px-1.5 py-0.5 rounded">{d.group}</span></div>
-        <div className="mono text-xs text-white/50 mt-1">{d.os} {d.osVersion} • {d.arch} • tier {d.criticality} • lastSeen {new Date(d.lastSeen).toLocaleString()}</div>
-        <div className="mono text-xs text-white/30 mt-1">ID {d.id} • IP {d.ip || d.ipAddress || '—'} • cert {d.certFingerprint ? `${d.certFingerprint.slice(0,16)}…` : '—'}</div>
-      </div>
-
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <div className="border border-slate2 rounded-lg bg-slate1 p-4">
-          <div className="text-sm font-semibold">INSTALLED SOFTWARE ({sw.length})</div>
-          <div className="mt-2 max-h-[300px] overflow-auto divide-y divide-slate2 mono text-xs">
-            {sw.map((s:any,i:number)=>(<div key={i} className="py-1.5 flex justify-between"><span>{s.name} {s.version}</span><span className="text-white/40 truncate ml-2" title={s.cpe || ''}>{s.cpe || ''}</span></div>))}
-            {!sw.length && <div className="text-white/30">No software inventoried</div>}
+    <Shell active="/devices">
+      <PageHeader
+        title={d.hostname}
+        subtitle={`${d.os} ${d.osVersion} • ${d.arch} • tier ${d.criticality} • group ${d.group}`}
+        actions={
+          <div className="flex items-center gap-2 flex-wrap">
+            <Button variant="secondary" onClick={handleRescan}>
+              Rescan
+            </Button>
+            <Button variant="primary" onClick={handleRemediate} disabled={!canApprove || !findings.length}>
+              Remediate
+            </Button>
+            <Button variant="ghost" onClick={handleRollback} disabled={!tasks.length}>
+              Rollback
+            </Button>
           </div>
-        </div>
-        <div className="border border-slate2 rounded-lg bg-slate1 p-4">
-          <div className="text-sm font-semibold">FINDINGS ({findings.length})</div>
-          <div className="mt-2 space-y-2 max-h-[300px] overflow-auto">
-            {findings.map((f:any)=>(<div key={f.id} className="border border-slate2 rounded p-2 bg-slate0">
-              <div className="mono text-xs flex gap-2 flex-wrap"><span className="font-semibold">{f.vulnerability.cveId}</span>{f.vulnerability.kev&&<span className="bg-vermilion text-white px-1 rounded">KEV</span>}<span className="bg-slate2 px-1 rounded">risk {f.riskScore}</span><span className="border border-slate2 px-1 rounded">{f.status}</span></div>
-              <div className="text-xs mt-1">{f.vulnerability.description}</div>
-              <div className="mono text-[11px] text-white/40 mt-1">SLA {new Date(f.slaDue).toLocaleDateString()}</div>
-            </div>))}
-            {!findings.length && <div className="mono text-xs text-white/30">No findings</div>}
-          </div>
-        </div>
-      </div>
+        }
+      />
+      <Content>
+        {msg && <div className="border border-accent/30 bg-accent/10 rounded p-2 mono text-xs text-accent">{msg}</div>}
 
-      <div className="border border-slate2 rounded-lg bg-slate1 p-4">
-        <div className="text-sm font-semibold">REMEDIATION TASKS ({tasks.length})</div>
-        <div className="mt-2 overflow-auto">
-          <table className="w-full mono text-xs">
-            <thead className="text-white/40"><tr><th className="text-left">ID</th><th className="text-left">Action</th><th className="text-left">Status</th><th className="text-left">DryRun</th><th className="text-left">Params</th></tr></thead>
-            <tbody>
-              {tasks.map((t:any)=>(<tr key={t.id} className="border-t border-slate2"><td>{t.id}</td><td>{t.action}</td><td><span className={`px-1 rounded ${t.status==='verified'?'bg-teal0 text-slate0':t.status==='failed'?'bg-vermilion text-white':'bg-slate2'}`}>{t.status}</span></td><td>{String(t.dryRun)}</td><td className="truncate max-w-[200px]">{JSON.stringify(t.paramsJson).slice(0,60)}</td></tr>))}
-              {!tasks.length && <tr><td colSpan={5} className="text-center py-3 text-white/30">No remediation tasks</td></tr>}
-            </tbody>
-          </table>
+        <Card>
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="display text-xl font-bold">{d.hostname}</span>
+            <Badge variant="neutral">{d.group}</Badge>
+            {d.certFingerprint && <Badge variant="success">✓ {String(d.certFingerprint).slice(0, 12)}…</Badge>}
+          </div>
+          <div className="mono text-xs text-text-muted mt-2">
+            {d.os} {d.osVersion} • {d.arch} • tier {d.criticality} • lastSeen {d.lastSeen ? new Date(d.lastSeen).toLocaleString() : "—"}
+          </div>
+          <div className="mono text-xs text-text-muted mt-1">
+            ID {d.id} • IP {d.ip || d.ipAddress || "—"} • cert {d.certFingerprint ? `${String(d.certFingerprint).slice(0, 16)}…` : "—"}
+          </div>
+          <div className="mt-2">
+            <a href="/devices" className="mono text-xs text-accent hover:underline">
+              ← Back to devices
+            </a>
+          </div>
+        </Card>
+
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <Card title={`INSTALLED SOFTWARE (${sw.length})`}>
+            <div className="max-h-[300px] overflow-auto divide-y divide-[var(--border-default)] mono text-xs">
+              {sw.map((s: any, i: number) => (
+                <div key={i} className="py-1.5 flex justify-between">
+                  <span>
+                    {s.name} {s.version}
+                  </span>
+                  <span className="text-text-muted truncate ml-2" title={s.cpe || ""}>
+                    {s.cpe || ""}
+                  </span>
+                </div>
+              ))}
+              {!sw.length && <div className="text-text-muted">No software inventoried</div>}
+            </div>
+          </Card>
+          <Card title={`FINDINGS (${findings.length})`}>
+            <div className="space-y-2 max-h-[300px] overflow-auto">
+              {findings.map((f: any) => (
+                <div key={f.id} className="border border-[var(--border-default)] rounded p-2 bg-bg-app">
+                  <div className="mono text-xs flex gap-2 flex-wrap">
+                    <span className="font-semibold">{f.vulnerability.cveId}</span>
+                    {f.vulnerability.kev && <span className="bg-vermilion text-white px-1 rounded">KEV</span>}
+                    <span className="bg-[var(--bg-code)] border border-[var(--border-default)] px-1 rounded">risk {f.riskScore}</span>
+                    <span className="border border-[var(--border-default)] px-1 rounded">{f.status}</span>
+                  </div>
+                  <div className="text-xs mt-1">{f.vulnerability.description}</div>
+                  <div className="mono text-[11px] text-text-muted mt-1">SLA {f.slaDue ? new Date(f.slaDue).toLocaleDateString() : "—"}</div>
+                  <div className="mt-2">
+                    <Button variant="ghost" onClick={() => fetchEvidence(f)}>
+                      View evidence
+                    </Button>
+                  </div>
+                </div>
+              ))}
+              {!findings.length && <div className="mono text-xs text-text-muted">No findings</div>}
+            </div>
+          </Card>
         </div>
-      </div>
-    </div>
+
+        <Card title={`REMEDIATION TASKS (${tasks.length})`}>
+          <div className="overflow-auto">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Action</th>
+                  <th>Status</th>
+                  <th>DryRun</th>
+                  <th>Params</th>
+                </tr>
+              </thead>
+              <tbody>
+                {tasks.map((t: any) => (
+                  <tr key={t.id}>
+                    <td className="mono text-2xs">{t.id}</td>
+                    <td>{t.action}</td>
+                    <td>
+                      <Badge variant={t.status === "verified" || t.status === "verified_fixed" ? "success" : t.status === "failed" ? "danger" : t.status === "pending_approval" ? "warning" : "neutral"}>
+                        {t.status}
+                      </Badge>
+                    </td>
+                    <td>{String(t.dryRun)}</td>
+                    <td className="truncate max-w-[220px] mono text-2xs">{JSON.stringify(t.paramsJson).slice(0, 80)}</td>
+                  </tr>
+                ))}
+                {!tasks.length && (
+                  <tr>
+                    <td colSpan={5} className="text-center py-3 text-text-muted text-xs">
+                      No remediation tasks
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </Card>
+
+        <div>
+          <h3 className="text-sm font-semibold mb-2">Evidence</h3>
+          <EvidenceDiff
+            prePath={evidence?.preHash || evidence?.prePath}
+            postPath={evidence?.postHash || evidence?.postPath}
+            preJson={evidence?.preJson || evidence?.pre}
+            postJson={evidence?.postJson || evidence?.post}
+            attestationSig={evidence?.attestationSig || evidence?.attestation}
+            hashValid={evidence?.verified ?? evidence?.hashValid}
+          />
+          {!evidence && <div className="mono text-xs text-text-muted mt-2">Select a finding “View evidence” or run verify to populate evidence diff. Fetched via GET /reports/evidence/:device/:finding/diff</div>}
+        </div>
+      </Content>
+    </Shell>
   );
 }

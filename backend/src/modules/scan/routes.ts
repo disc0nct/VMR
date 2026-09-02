@@ -1,6 +1,8 @@
 import { Router } from 'express';
+import crypto from 'node:crypto';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb } from '../../lib/db.js';
+import { signCommand } from '../../lib/pki.js';
 export const scanRouter = Router();
 
 // Fallback when DB not available — real data in Prisma
@@ -35,17 +37,26 @@ scanRouter.post('/trigger', async (req, res) => {
         data: { deviceId: did, status: 'requested', startedAt: new Date(), reportHash: null },
       });
       created.push({ ...scan, startedAt: scan.startedAt.toISOString(), finishedAt: null, note: 'Agent will run scan on next heartbeat (60s) and mark completed' });
-      // Realtime push: wake any long-polling agent so the scan starts instantly
+      // Targeted rescan: push run_scan so agent re-collects collectInventory then doInventory posting full payload (server correlates and returns diff)
       try {
         const { pushCommands } = await import('../../lib/realtime.js');
-        pushCommands(did, [{ id: scan.id, action: 'run_scan', params: { full: true }, payloadHash: 'sha256:scan', signature: 'ed25519:scan' }]);
+        const payload = { action: 'run_scan', deviceId: did, full: !!full };
+        const payloadHash = 'sha256:' + crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex').slice(0,16);
+        const signature = signCommand(payloadHash);
+        pushCommands(did, [{ id: scan.id, action: 'run_scan', params: { full: !!full }, payloadHash, signature }]);
       } catch {}
     }
-    return { scans: created, source: 'db', message: `${created.length} scan(s) requested — agent executes on next heartbeat` };
+    return { scans: created, source: 'db', message: `${created.length} scan(s) requested — agent executes on next heartbeat (collectInventory→doInventory)` };
   }, async () => {
-    const created: any[] = targets.map(did => ({ id: 's_' + Math.random().toString(36).slice(2,6), deviceId: did, status: 'running', startedAt: new Date().toISOString(), full: !!full, finishedAt: null as any, reportHash: null as any }));
+    const created: any[] = [];
+    for (const did of targets) {
+      const payload = { action: 'run_scan', deviceId: did, full: !!full };
+      const payloadHash = 'sha256:' + crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex').slice(0,16);
+      const signature = signCommand(payloadHash);
+      created.push({ id: 's_' + Math.random().toString(36).slice(2,6), deviceId: did, status: 'running', startedAt: new Date().toISOString(), full: !!full, payloadHash, signature, finishedAt: null as any, reportHash: null as any });
+    }
     scans.push(...created);
-    created.forEach((c: any) => { c.status = 'completed'; c.finishedAt = new Date(Date.now()+2000).toISOString(); c.reportHash = 'sha256:'+Math.random().toString(36).slice(2,10); });
+    created.forEach((c: any) => { c.status = 'completed'; c.finishedAt = new Date(Date.now()+2000).toISOString(); c.reportHash = 'sha256:'+crypto.createHash('sha256').update(JSON.stringify({ deviceId: c.deviceId, full: c.full })).digest('hex').slice(0,16); });
     return { scans: created, source: 'fallback', message: `Triggered ${created.length} scan(s). Agents will report on next heartbeat.` };
   });
   res.status(201).json(data);

@@ -573,9 +573,28 @@ func execute(cfg Config, deviceID, action string, params map[string]interface{},
 	script, _ := params["script"].(string)
 
 	log.Printf("executing %s on %s", action, runtime.GOOS)
-	// run_scan results are NOT posted to /remediations — the inventory push marks the scan complete
 	if action == "run_scan" {
-		log.Printf("run_scan handled — inventory push will mark scan completed")
+		isFull := false
+		if v, ok := params["full"]; ok {
+			if b, ok := v.(bool); ok {
+				isFull = b
+			}
+		}
+		log.Printf("run_scan triggered (full=%v) — re-collecting inventory and posting full payload so server correlates and returns diff", isFull)
+		inv := collectInventory(cfg)
+		b, _ := json.Marshal(map[string]interface{}{"os": inv["os"], "osVersion": inv["osVersion"], "arch": inv["arch"], "hostname": inv["hostname"], "ipAddress": inv["ipAddress"], "collectors": inv["collectors"]})
+		url := fmt.Sprintf("%s/api/v1/agents/%s/inventory", cfg.ServerURL, deviceID)
+		resp, err := httpClient(cfg).Post(url, "application/json", bytes.NewReader(b))
+		if err != nil || resp.StatusCode >= 300 {
+			log.Printf("run_scan inventory push failed: %v status %v", err, resp)
+			if resp != nil {
+				_ = resp.Body.Close()
+			}
+			_ = enqueue(cfg, b)
+			return
+		}
+		_ = resp.Body.Close()
+		log.Printf("run_scan inventory sent (%d bytes) — scan will be marked completed by server", len(b))
 		return
 	}
 	// F05/F09 real precheck/postcheck/rollback handlers

@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { isVersionLess } from "../../lib/version.js";
 
 export type TaskLike = {
   id?: string;
@@ -105,23 +106,10 @@ export function compareSoftware(before: any[], after: any[], targetName?: string
 }
 
 export function isVersionFixed(installed: string, fixed: string): boolean {
-  // naive semver compare fallback to string >=
   if (!installed || !fixed) return false;
   if (installed === fixed) return true;
-  // simple lexicographic for now; real impl uses version.ts
-  try {
-    const a = installed.split(".").map((n) => parseInt(n, 10) || 0);
-    const b = fixed.split(".").map((n) => parseInt(n, 10) || 0);
-    for (let i = 0; i < Math.max(a.length, b.length); i++) {
-      const av = a[i] || 0;
-      const bv = b[i] || 0;
-      if (av > bv) return true;
-      if (av < bv) return false;
-    }
-    return true;
-  } catch {
-    return installed >= fixed;
-  }
+  // semantic compare via version.ts tokenized comparator (handles 3.0.2 vs 3.0.12, ubuntu suffix, etc.)
+  return !isVersionLess(installed, fixed);
 }
 
 export async function validateRemediation(task: TaskLike, currentSoftware: any[]): Promise<{ verified: boolean; method: string; evidence: any }> {
