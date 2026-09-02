@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Badge, Button, Skeleton, EmptyState } from "../../components/ui";
 import { useRole } from "../../components/rbac";
+import MaintenanceCalendar from "../../components/maintenance-calendar";
 
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
 
@@ -11,12 +12,15 @@ export default function PoliciesPage() {
   const [msg, setMsg] = useState("");
   const [type, setType] = useState("maintenance_window");
   const [name, setName] = useState("");
-  const [config, setConfig] = useState('{\n  "group": "servers",\n  "cron": "0 2 * * 6",\n  "timezone": "UTC",\n  "durationHours": 4\n}');
+  const [config, setConfig] = useState('{\n  "group": "servers",\n  "cron": "0 2 * * 6",\n  "timezone": "UTC",\n  "durationHours": 4,\n  "blackouts": []\n}');
   const [creating, setCreating] = useState(false);
   const [configError, setConfigError] = useState<string | null>(null);
   const [autoRem, setAutoRem] = useState(false);
   const [autoRemLoading, setAutoRemLoading] = useState(true);
   const [autoRemMsg, setAutoRemMsg] = useState("");
+  // auto_remediate granular controls
+  const [kevTwoApprovals, setKevTwoApprovals] = useState(true);
+  const [riskThreshold, setRiskThreshold] = useState(90);
   const { can } = useRole();
   const canCreate = can("create_policy");
   const canDelete = can("delete_policy");
@@ -26,6 +30,42 @@ export default function PoliciesPage() {
     fetch(`${API}/settings`, { headers: { Authorization: `Bearer ${localStorage.getItem("vmr_token")}` } }).then(r => r.json()).then(d => { if (d.settings) setAutoRem(d.settings.auto_remediation_enabled === "true"); setAutoRemLoading(false); }).catch(() => setAutoRemLoading(false));
   }
   useEffect(load, []);
+
+  // Sync granular controls to JSON when type is auto_remediate
+  useEffect(() => {
+    if (type !== "auto_remediate") return;
+    try {
+      const cfg = JSON.parse(config);
+      // if controls differ from cfg, patch cfg
+      let changed = false;
+      if (cfg.kevRequiresTwoApprovals !== kevTwoApprovals) { cfg.kevRequiresTwoApprovals = kevTwoApprovals; changed = true; }
+      if (cfg.riskThreshold !== riskThreshold) { cfg.riskThreshold = riskThreshold; changed = true; }
+      if (changed) setConfig(JSON.stringify(cfg, null, 2));
+    } catch {}
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [kevTwoApprovals, riskThreshold]);
+
+  // When switching types, init controls from defaults
+  function handleTypeChange(newType: string) {
+    setType(newType);
+    if (newType === "auto_remediate") {
+      setConfig('{\n  "riskThreshold": 90,\n  "allowActions": ["pkg_update"],\n  "requireApproval": true,\n  "kevRequiresTwoApprovals": true\n}');
+      setKevTwoApprovals(true);
+      setRiskThreshold(90);
+    } else if (newType === "sla") setConfig('{\n  "kev": "24h", "critical": "7d", "high": "14d"\n}');
+    else setConfig('{\n  "group": "servers",\n  "cron": "0 2 * * 6",\n  "timezone": "UTC",\n  "durationHours": 4,\n  "blackouts": ["2026-08-15", "2026-12-25"]\n}');
+  }
+
+  // When user edits raw JSON manually, sync controls back
+  useEffect(() => {
+    if (type !== "auto_remediate") return;
+    try {
+      const cfg = JSON.parse(config);
+      if (typeof cfg.kevRequiresTwoApprovals === 'boolean' && cfg.kevRequiresTwoApprovals !== kevTwoApprovals) setKevTwoApprovals(cfg.kevRequiresTwoApprovals);
+      if (typeof cfg.riskThreshold === 'number' && cfg.riskThreshold !== riskThreshold) setRiskThreshold(cfg.riskThreshold);
+    } catch {}
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [config]);
 
   async function toggleAutoRem() {
     const newVal = !autoRem;
@@ -79,6 +119,7 @@ export default function PoliciesPage() {
             </div>
           </div>
           {autoRem && <div className="text-2xs text-amber-600 dark:text-amber-400 bg-amber-500/10 border border-amber-500/20 rounded px-2 py-1 mt-2">⚠ Active — agents will execute package updates. Ensure maintenance windows and rollback are configured.</div>}
+          {autoRemMsg && <div className="text-2xs text-text-secondary mt-2">{autoRemMsg}</div>}
         </Card>
 
         {/* Create */}
@@ -86,17 +127,45 @@ export default function PoliciesPage() {
           <form onSubmit={create} className="space-y-3">
             <div className="flex flex-wrap gap-3 items-end">
               <div><label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Type</label>
-                <select value={type} onChange={e => { setType(e.target.value); if (e.target.value === "auto_remediate") setConfig('{\n  "riskThreshold": 90,\n  "allowActions": ["pkg_update"],\n  "requireApproval": true\n}'); else if (e.target.value === "sla") setConfig('{\n  "kev": "24h", "critical": "7d", "high": "14d"\n}'); else setConfig('{\n  "group": "servers",\n  "cron": "0 2 * * 6",\n  "timezone": "UTC",\n  "durationHours": 4\n}'); }}
+                <select value={type} onChange={e => handleTypeChange(e.target.value)}
                   className="bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary">
                   {["scan_freq", "sla", "auto_remediate", "maintenance_window", "exclusion"].map(t => <option key={t}>{t}</option>)}
                 </select></div>
               <div><label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Name</label>
                 <input value={name} onChange={e => setName(e.target.value)} required className="bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs w-48 text-text-primary" /></div>
             </div>
-            <textarea value={config} onChange={e => setConfig(e.target.value)} rows={5}
+            {/* Auto-remediate granular controls */}
+            {type === "auto_remediate" && (
+              <div className="bg-[var(--bg-code)]/50 border border-[var(--border-default)] rounded-md p-3 space-y-3">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <div className="text-xs font-medium text-text-primary">KEV requires two approvals</div>
+                    <div className="text-2xs text-text-secondary">When ON, KEV + risk ≥ threshold needs 2 distinct approvers (pending_approval → scheduled after 2nd)</div>
+                  </div>
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input type="checkbox" checked={kevTwoApprovals} onChange={e=> setKevTwoApprovals(e.target.checked)} className="rounded border-[var(--border-default)] text-accent focus:ring-accent" />
+                    <span className="text-xs mono text-text-primary">{kevTwoApprovals ? "ON" : "OFF"}</span>
+                  </label>
+                </div>
+                <div>
+                  <div className="flex items-center justify-between">
+                    <label className="text-xs font-medium text-text-primary">Risk threshold <span className="mono text-accent ml-1">{riskThreshold}</span></label>
+                    <span className="text-2xs text-text-muted">Auto-remediate only when risk ≥ threshold; KEV double-approval uses same threshold</span>
+                  </div>
+                  <input type="range" min={0} max={100} value={riskThreshold} onChange={e=> setRiskThreshold(parseInt(e.target.value,10))} className="w-full mt-1 accent-teal-600" />
+                  <div className="flex justify-between mono text-2xs text-text-muted"><span>0</span><span>50</span><span>100 (critical)</span></div>
+                </div>
+                <div className="mono text-2xs text-text-muted">JSON below syncs automatically — checkbox & slider are the source of truth for these two fields.</div>
+              </div>
+            )}
+            {type === "maintenance_window" && (
+              <div className="text-2xs text-text-muted bg-amber-500/10 border border-amber-500/20 rounded px-2 py-1">Supports <span className="mono">cron</span> “0 2 * * 6” + <span className="mono">timezone</span> (Intl) + <span className="mono">durationHours</span> spanning midnight + <span className="mono">blackouts: ["YYYY-MM-DD"]</span> holidays highlighted amber in calendar.</div>
+            )}
+            <textarea value={config} onChange={e => setConfig(e.target.value)} rows={6}
               className={`w-full bg-[var(--bg-input)] border rounded-md px-3 py-2 mono text-xs text-text-primary focus:border-accent outline-none ${configError ? "border-danger" : "border-[var(--border-default)]"}`} />
             {configError && <div className="text-xs text-danger">JSON error: {configError}</div>}
             <Button variant="primary" loading={creating} disabled={!!configError} type="submit">Create policy</Button>
+            {msg && <span className="text-xs text-accent ml-2">{msg}</span>}
           </form>
         </Card>
 
@@ -122,6 +191,9 @@ export default function PoliciesPage() {
             </div>
           )}
         </Card>
+
+        {/* Maintenance Calendar */}
+        <MaintenanceCalendar policies={policies} />
 
         {/* Scans */}
         <Card title="Scan history" subtitle="Agent marks completed on next heartbeat" padding="p-0">

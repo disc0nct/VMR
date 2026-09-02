@@ -14,6 +14,7 @@ model Tenant {
   users     User[]
   devices   Device[]
   policies  Policy[]
+  maintenanceBlackouts MaintenanceBlackout[]
 }
 
 model User {
@@ -201,6 +202,28 @@ model ComplianceReport {
   fixedCount   Int
   generatedAt  DateTime @default(now())
   pdfUrl       String?
+}
+
+model MaintenanceBlackout {
+  id        String   @id @default(cuid())
+  tenantId  String
+  tenant    Tenant   @relation(fields: [tenantId], references: [id])
+  date      String   // YYYY-MM-DD in policy timezone
+  reason    String?
+  createdAt DateTime @default(now())
+  @@index([tenantId, date])
+  @@unique([tenantId, date])
+}
+
+model IdempotencyKey {
+  id          String   @id // composite key: `${headerKey}:${payloadHash}`
+  key         String   // raw Idempotency-Key header
+  payloadHash String
+  createdAt   DateTime @default(now())
+  expiresAt   DateTime
+  responseJson Json?
+  @@index([key, expiresAt])
+  @@index([expiresAt])
 }
 
 model PlatformSetting {

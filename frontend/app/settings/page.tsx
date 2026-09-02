@@ -64,6 +64,24 @@ export default function SettingsPage() {
             <Card title="Remediation" subtitle="Controls automatic patching behavior">
               <Toggle k="auto_remediation_enabled" label="Auto-remediation" desc="When ON, vulnerable packages are automatically patched on agents after each scan. Requires an auto_remediate policy with riskThreshold."
                 on={autoRem} onToggle={() => { const v = !autoRem; setAutoRem(v); update("auto_remediation_enabled", v ? "true" : "false"); }} />
+              <div className="pt-3 mt-1 border-t border-[var(--border-default)] mono text-2xs text-text-muted">
+                <div>Approval governance: <span className="text-text-primary">Policy › auto_remediate</span> controls <span className="text-accent">kevRequiresTwoApprovals</span> (KEV + risk ≥ threshold needs 2 approvers) and <span className="text-accent">riskThreshold</span> slider. Configure in <a href="/policies" className="text-accent underline">Policies</a>.</div>
+                <div className="mt-1">Idempotency: every <span className="mono">POST /remediations</span> accepts <span className="mono">Idempotency-Key</span> header — duplicate <span className="mono">key+hash(payload)</span> within 24h returns <span className="mono">409</span>. Stored in <span className="mono">IdempotencyKey</span> table with SQLite String guard.</div>
+              </div>
+            </Card>
+
+            {/* Approval Governance */}
+            <Card title="Approval Governance (F04)" subtitle="KEV two-approvals & maintenance windows">
+              <div className="space-y-3 mono text-2xs">
+                <div className="flex items-start gap-2">
+                  <span className="mt-0.5 text-accent">●</span>
+                  <div><span className="font-medium text-text-primary">KEV requires two approvals</span> — when <span className="mono">auto_remediate.configJson.kevRequiresTwoApprovals=true</span> AND <span className="mono">vulnerability.kev=true</span> AND <span className="mono">risk ≥ riskThreshold</span>, 1st <span className="mono">POST /:id/approve</span> keeps <span className="mono">pending_approval</span>, 2nd moves to <span className="mono">scheduled</span>. Approvals stored as <span className="mono">resultJson.approvals: string[]</span> with SQLite String guard; each audited (<span className="mono">remediation.approved</span>).</div>
+                </div>
+                <div className="flex items-start gap-2">
+                  <span className="mt-0.5 text-amber-600">●</span>
+                  <div><span className="font-medium text-text-primary">Maintenance Windows + Blackouts</span> — <span className="mono">Policy(type=maintenance_window, cron, timezone, durationHours, blackouts[])</span>. <span className="mono">isInWindow</span> uses <span className="mono">Intl.DateTimeFormat</span> for timezone, handles midnight span, checks <span className="mono">blackouts YYYY-MM-DD</span>. See <a href="/policies" className="text-accent underline">Policies › Maintenance Calendar</a> (weekly grid, amber holidays, next 4 occurrences).</div>
+                </div>
+              </div>
             </Card>
 
             {/* Scan behavior */}
