@@ -231,3 +231,10 @@ model PlatformSetting {
   value     String
   updatedAt DateTime @updatedAt
 }
+
+model SecretVault {
+  key       String   @id
+  value     String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}

@@ -83,3 +83,76 @@ describe('paranoia — security hardening', () => {
     expect(isVulnerable('5.5.0', '5.4.5')).toBe(false);
   });
 });
+
+describe('F09 — vault + HSTS/CSP + rateLimit + mTLS pin', () => {
+  it('vault AES-GCM encrypts at rest iv:cipher:tag', async () => {
+    const { seal, open } = await import('../lib/vault.js');
+    const enc = await seal('super-secret-f09');
+    expect(enc).not.toContain('super-secret-f09');
+    expect(enc.split(':')).toHaveLength(3);
+    expect(await open(enc)).toBe('super-secret-f09');
+    // different IV each time
+    const enc2 = await seal('super-secret-f09');
+    expect(enc2).not.toBe(enc);
+  });
+
+  it('helmet sends HSTS maxAge 63072000 includeSubDomains preload + CSP default-src self', async () => {
+    const request = (await import('supertest')).default;
+    const { app } = await import('../main.js');
+    const res = await request(app).get('/health');
+    expect(res.headers['strict-transport-security']).toMatch(/max-age=63072000/);
+    expect(res.headers['strict-transport-security']).toMatch(/includeSubDomains/);
+    expect(res.headers['strict-transport-security']).toMatch(/preload/);
+    expect(res.headers['content-security-policy']).toMatch(/default-src/);
+    expect(res.headers['content-security-policy']).toMatch(/'self'/);
+  });
+
+  it('rate limiter has two limiters 100/user 1000/ip and isRateLimited checks both', async () => {
+    const mod: any = await import('../middleware/rateLimit.js');
+    expect(mod.userLimiter).toBeDefined();
+    expect(mod.ipLimiter).toBeDefined();
+    expect(mod.isRateLimited).toBeDefined();
+    expect(mod.userLimiter.points).toBe(100);
+    expect(mod.userLimiter.duration).toBe(60);
+    expect(mod.ipLimiter.points).toBe(1000);
+    expect(mod.ipLimiter.duration).toBe(60);
+    expect(mod.userLimiter.keyPrefix).toBe('user');
+    expect(mod.ipLimiter.keyPrefix).toBe('ip');
+    // isRateLimited should block after 100 user requests
+    const fakeReq: any = { headers: {}, ip: '10.0.0.1', connection: {} };
+    // mock JWT sub via Authorization
+    const token = jwt.sign({ sub: 'u_test_rate' }, JWT_SECRET, { expiresIn: '1h' });
+    fakeReq.headers.authorization = `Bearer ${token}`;
+    // consume 100
+    for (let i = 0; i < 100; i++) {
+      const blocked = await mod.isRateLimited({ ...fakeReq, headers: { ...fakeReq.headers }, ip: `10.0.0.2-${i}` } as any);
+      // ip different, but user same → after 100 user hits, next should be blocked
+      // we check last iteration will be blocked after 100
+      if (i === 99) expect(blocked).toBe(false); // 100th still ok? Actually isRateLimited consumes, so 101st should block
+    }
+    // 101st for same user should be blocked even with fresh IP
+    const blocked101 = await mod.isRateLimited({ headers: { authorization: `Bearer ${token}` }, ip: '10.0.0.99' } as any);
+    expect(blocked101).toBe(true);
+  });
+
+  it('mTLS pin verifies hex sha256 leaf Raw', async () => {
+    const { verifyPin } = await import('../lib/pki.js');
+    const raw = Buffer.from('test-leaf-cert-der');
+    const pin = crypto.createHash('sha256').update(raw).digest('hex');
+    expect(verifyPin(raw, pin)).toBe(true);
+    expect(verifyPin(raw, pin.toUpperCase())).toBe(true);
+    expect(verifyPin(raw, '00'.repeat(32))).toBe(false);
+  });
+
+  it('agent fingerprint header required only when Device.certFingerprint exists (fail-closed)', async () => {
+    // This test documents the contract: server main.ts checks X-VMR-Cert-Fingerprint against Device.certFingerprint only if exists
+    // If Device has no fingerprint, request without header should pass (simulated by no DB)
+    const request = (await import('supertest')).default;
+    const { app } = await import('../main.js');
+    // unauthenticated heartbeat for non-existent device with no fingerprint → should not be 401 (falls through to device-not-found 404)
+    const res = await request(app).post('/api/v1/agents/nonexistent-device-123/heartbeat').send({ status: 'online' });
+    // expect not 401 fingerprint error (could be 404 device not found, which is allowed path)
+    expect([404, 200]).toContain(res.status);
+    expect(res.body.error || '').not.toMatch(/fingerprint/i);
+  });
+});

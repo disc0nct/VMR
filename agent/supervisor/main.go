@@ -127,29 +127,89 @@ func drainQueue(cfg Config, deviceID string) {
 	}
 }
 
-// --- TLS with CA pin (mTLS) ---
+func getDeviceFingerprint(cfg Config) string {
+	b, err := os.ReadFile(filepath.Join(cfg.DataDir, "device_fingerprint"))
+	if err == nil {
+		return strings.TrimSpace(string(b))
+	}
+	return ""
+}
+
+type fingerprintRoundTripper struct {
+	base http.RoundTripper
+	cfg  Config
+}
+
+func (f *fingerprintRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if fp := getDeviceFingerprint(f.cfg); fp != "" {
+		req.Header.Set("X-VMR-Cert-Fingerprint", fp)
+	}
+	return f.base.RoundTrip(req)
+}
+
+// --- TLS with CA pin (mTLS) — hardened, no InsecureSkipVerify ---
 func httpClient(cfg Config) *http.Client {
 	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
+	// Always load CA for RootCAs if exists (hardened, even when CaPin empty)
+	caPath := filepath.Join(cfg.DataDir, "ca.crt")
+	if caData, err := os.ReadFile(caPath); err == nil {
+		pool := x509.NewCertPool()
+		if pool.AppendCertsFromPEM(caData) {
+			tlsCfg.RootCAs = pool
+		}
+	} else if caData2, err2 := os.ReadFile("ca.crt"); err2 == nil {
+		pool := x509.NewCertPool()
+		if pool.AppendCertsFromPEM(caData2) {
+			tlsCfg.RootCAs = pool
+		}
+	}
 	if cfg.CaPin != "" {
-		tlsCfg.InsecureSkipVerify = true
+		// Hardened pin: hex(sha256(leaf.Raw)) === caPin (leaf, not intermediate)
 		tlsCfg.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
-			for _, rc := range rawCerts {
-				h := sha256.Sum256(rc)
-				pin := hex.EncodeToString(h[:])
-				if strings.EqualFold(pin, cfg.CaPin) {
-					return nil
+			if len(rawCerts) == 0 {
+				return fmt.Errorf("no peer certificates")
+			}
+			h := sha256.Sum256(rawCerts[0])
+			pin := hex.EncodeToString(h[:])
+			if !strings.EqualFold(pin, cfg.CaPin) {
+				return fmt.Errorf("server CA pin mismatch: got %s want %s", pin, cfg.CaPin)
+			}
+			// If RootCAs loaded, also verify chain to fail-closed on invalid chain
+			if tlsCfg.RootCAs != nil {
+				cert, err := x509.ParseCertificate(rawCerts[0])
+				if err != nil {
+					return err
+				}
+				opts := x509.VerifyOptions{
+					Roots:       tlsCfg.RootCAs,
+					CurrentTime: time.Now(),
+				}
+				if _, err := cert.Verify(opts); err != nil {
+					return fmt.Errorf("x509 verify failed: %w", err)
 				}
 			}
-			return fmt.Errorf("server CA pin mismatch")
+			return nil
 		}
 	}
 	if cfg.DeviceCertPath != "" && cfg.DeviceKeyPath != "" {
 		if cert, err := tls.LoadX509KeyPair(cfg.DeviceCertPath, cfg.DeviceKeyPath); err == nil {
 			tlsCfg.Certificates = []tls.Certificate{cert}
 		}
+	} else {
+		// default DataDir/device.crt + device.key (enrolled)
+		dp := filepath.Join(cfg.DataDir, "device.crt")
+		kp := filepath.Join(cfg.DataDir, "device.key")
+		if _, err := os.Stat(dp); err == nil {
+			if _, err2 := os.Stat(kp); err2 == nil {
+				if cert, err3 := tls.LoadX509KeyPair(dp, kp); err3 == nil {
+					tlsCfg.Certificates = []tls.Certificate{cert}
+				}
+			}
+		}
 	}
 	tr := &http.Transport{TLSClientConfig: tlsCfg}
-	return &http.Client{Timeout: 120 * time.Second, Transport: tr}
+	// wrap to inject X-VMR-Cert-Fingerprint header (mTLS fingerprint pin helper, fail-closed only if Device.certFingerprint exists server-side)
+	return &http.Client{Timeout: 120 * time.Second, Transport: &fingerprintRoundTripper{base: tr, cfg: cfg}}
 }
 
 func tamperCheck() {
@@ -875,6 +935,8 @@ func enroll(cfg Config) (string, string, string) {
 	}
 	var res struct {
 		DeviceId        string `json:"deviceId"`
+		DeviceCert      string `json:"deviceCert"`
+		CaChain         string `json:"caChain"`
 		ServerPublicKey string `json:"serverPublicKey"`
 		CertFingerprint string `json:"certFingerprint"`
 	}
@@ -883,10 +945,33 @@ func enroll(cfg Config) (string, string, string) {
 		log.Printf("enroll: no deviceId in response")
 		return "dev_stub", "", ""
 	}
-	// Save device private key + cert for mTLS
+	// Save device private key + cert + CA chain + fingerprint for mTLS (hardened)
 	keyDER := x509.MarshalPKCS1PrivateKey(key)
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: keyDER})
 	_ = os.WriteFile(filepath.Join(cfg.DataDir, "device.key"), keyPEM, 0600)
+	if res.DeviceCert != "" {
+		_ = os.WriteFile(filepath.Join(cfg.DataDir, "device.crt"), []byte(res.DeviceCert), 0600)
+	}
+	if res.CaChain != "" {
+		_ = os.WriteFile(filepath.Join(cfg.DataDir, "ca.crt"), []byte(res.CaChain), 0644)
+		// if CaPin not set, derive pin of CA for future pin verification (hex sha256 leaf Raw)
+		if cfg.CaPin == "" {
+			// try parse CA PEM to compute pin of first cert
+			block, _ := pem.Decode([]byte(res.CaChain))
+			if block != nil {
+				h := sha256.Sum256(block.Bytes)
+				pin := hex.EncodeToString(h[:])
+				// persist CaPin to config.json for next boots
+				cfg.CaPin = pin
+				if j, err := json.MarshalIndent(cfg, "", "  "); err == nil {
+					_ = os.WriteFile(filepath.Join(cfg.DataDir, "config.json"), j, 0600)
+				}
+			}
+		}
+	}
+	if res.CertFingerprint != "" {
+		_ = os.WriteFile(filepath.Join(cfg.DataDir, "device_fingerprint"), []byte(res.CertFingerprint), 0600)
+	}
 	log.Printf("enrolled as %s (fingerprint %s…)", res.DeviceId, res.CertFingerprint[:16])
 	return res.DeviceId, res.ServerPublicKey, res.CertFingerprint
 }

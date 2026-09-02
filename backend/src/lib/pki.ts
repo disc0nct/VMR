@@ -164,6 +164,12 @@ export function caFingerprint(): string {
   return md.digest().toHex();
 }
 
+/** Verify peer certificate pin matches expected hex sha256 of leaf Raw ( DER ) — hardened mTLS pin */
+export function verifyPin(rawDer: Buffer, expectedPin: string): boolean {
+  const pin = crypto.createHash('sha256').update(rawDer).digest('hex');
+  return pin.toLowerCase() === expectedPin.toLowerCase();
+}
+
 /** Revoke a device cert (append serial to CRL file; heartbeat/enroll can check) */
 const CRL_PATH = path.join(CA_DIR, 'crl.json');
 export function revokeDeviceCert(serial: string): void {

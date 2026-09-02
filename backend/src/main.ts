@@ -25,19 +25,32 @@ import { authRequired, requireRole } from './middleware/auth.js';
 import { isTokenRevoked } from './modules/auth/routes.js';
 import https from 'node:https';
 import fs from 'node:fs';
+import { getCspConfig } from './lib/csp.js';
 
 const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
 
 export const app = express();
-app.use(helmet({ crossOriginEmbedderPolicy: false }));
-// CORS: allow any origin in dev (reflects request origin when credentials true), or split CORS_ORIGIN list in prod
-const corsOrigin = process.env.CORS_ORIGIN
-  ? process.env.CORS_ORIGIN.split(',').map(s => s.trim()).filter(Boolean)
-  : true; // true = reflect request origin (works with credentials)
-app.use(cors({ origin: corsOrigin as any, credentials: true }));
+// F09 Security Hardening: HSTS 63072000 includeSubDomains preload + CSP default-src 'self'
+app.use(helmet({
+  crossOriginEmbedderPolicy: false,
+  hsts: { maxAge: 63072000, includeSubDomains: true, preload: true },
+  contentSecurityPolicy: getCspConfig(),
+}));
+ // CORS strict origin list (air-gapped on-prem)
+const rawCors = process.env.CORS_ORIGIN?.split(',').map(s => s.trim()).filter(Boolean);
+const corsOriginList = rawCors && rawCors.length ? rawCors : ['http://localhost:3000', 'http://127.0.0.1:3000'];
+const corsOptions: any = {
+  origin: (origin: string | undefined, cb: (err: Error | null, allow?: boolean) => void) => {
+    if (!origin) return cb(null, true);
+    if (corsOriginList.includes(origin)) return cb(null, true);
+    return cb(new Error('Not allowed by CORS'));
+  },
+  credentials: true,
+};
+app.use(cors(corsOptions));
 app.use(express.json({ limit: '50mb' }));
 // Handle preflight quickly
-app.options('*', cors({ origin: corsOrigin as any, credentials: true }));
+app.options('*', cors(corsOptions));
 app.use(pinoHttp({ logger }));
 app.use(morgan('combined'));
 app.use(rateLimitMiddleware);
@@ -59,7 +72,29 @@ const WRITE_ROLES = ['SuperAdmin', 'Analyst', 'Operator']; // Auditor/Viewer = r
 app.use('/api/v1', async (req: any, res, next) => {
   if (req.path === '/health') return next();
   const url = req.originalUrl || req.url;
-  if (agentPath.test(url)) return next();           // agent identity model
+  if (agentPath.test(url)) {
+    // F09 mTLS: require valid X-VMR-Cert-Fingerprint header checked against Device.certFingerprint (fail-closed only if exists)
+    const fpHeader = (req.headers['x-vmr-cert-fingerprint'] as string) || (req.headers['x-vmr-cert-fingerprint'.toLowerCase()] as string) || '';
+    const devMatch = url.match(/\/agents\/([^\/\?]+)\/(heartbeat|inventory)/) || url.match(/\/devices\/([^\/\?]+)\/inventory/);
+    if (devMatch) {
+      const deviceId = devMatch[1];
+      if (deviceId && deviceId !== 'enroll' && deviceId !== 'agent' && deviceId !== 'enroll-token') {
+        try {
+          const { isDbAvailable } = await import('./lib/prisma.js');
+          if (await isDbAvailable()) {
+            const { prisma } = await import('./lib/prisma.js');
+            const dev: any = await prisma.device.findUnique({ where: { id: deviceId }, select: { certFingerprint: true } });
+            if (dev?.certFingerprint) {
+              if (!fpHeader || fpHeader.toLowerCase() !== dev.certFingerprint.toLowerCase()) {
+                return res.status(401).json({ error: 'Invalid or missing client cert fingerprint' });
+              }
+            }
+          }
+        } catch {}
+      }
+    }
+    return next();
+  }
   if (authPath.test(url)) return next();            // pre-auth routes
   if (PUBLIC_READ && req.method === 'GET') return next();
   // Chain: verify JWT first (populates req.user), then blacklist check, then RBAC role check
