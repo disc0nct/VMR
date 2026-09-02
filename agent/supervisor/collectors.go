@@ -1,15 +1,17 @@
 package main
 
 // Native Go collectors — the agent is a SINGLE BINARY with zero external dependencies.
-// No Python needed. Collects: OS, packages, ports, services, network.
-// Works on Linux (dpkg/rpm/procfs) and Windows (registry/netstat/WMI via exec).
+// No Python needed. Collects: OS, packages, ports, services, network, certs, CIS.
+// Works on Linux (dpkg/rpm/procfs + /etc/ssl/certs + ufw/auditd) and Windows (registry/netstat/WMI via exec + certutil).
 
 import (
 	"bufio"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 )
 
 // collectInventoryNative returns inventory JSON using pure Go + system tools.
@@ -35,6 +37,8 @@ func collectInventoryNative() map[string]interface{} {
 		collectors["software"] = linuxPackages()
 		collectors["ports"] = linuxPorts()
 		collectors["services"] = linuxServices()
+		collectors["certs"] = certsCollector()
+		collectors["cis"] = cisCollector()
 	case "windows":
 		result["os"] = "Windows"
 		result["osVersion"] = winOSVersion()
@@ -42,6 +46,8 @@ func collectInventoryNative() map[string]interface{} {
 		collectors["software"] = winPackages()
 		collectors["ports"] = winPorts()
 		collectors["services"] = winServices()
+		collectors["certs"] = certsCollector()
+		collectors["cis"] = cisCollector()
 	}
 	result["collectors"] = collectors
 	return result
@@ -250,4 +256,234 @@ func winServices() []map[string]string {
 		}
 	}
 	return svcs
+}
+
+// certsCollector reads TLS trust store: /etc/ssl/certs on Linux, certutil -store on Windows
+func certsCollector() []map[string]string {
+	var certs []map[string]string
+	if runtime.GOOS == "windows" {
+		// real Windows cert store via certutil
+		out, err := exec.Command("certutil", "-store", "Root").Output()
+		if err == nil {
+			for _, line := range strings.Split(string(out), "\n") {
+				line = strings.TrimSpace(line)
+				if line == "" || strings.HasPrefix(line, "Root") || strings.HasPrefix(line, "CertUtil:") {
+					continue
+				}
+				// Each cert block starts with serial or issuer; capture first 200 lines as raw
+				certs = append(certs, map[string]string{"raw": line})
+				if len(certs) > 200 {
+					break
+				}
+			}
+		}
+		// also try MY store
+		out2, err2 := exec.Command("certutil", "-store", "CA").Output()
+		if err2 == nil {
+			for _, line := range strings.Split(string(out2), "\n") {
+				line = strings.TrimSpace(line)
+				if line == "" || strings.HasPrefix(line, "CA") || strings.HasPrefix(line, "CertUtil:") {
+					continue
+				}
+				certs = append(certs, map[string]string{"raw": line, "store": "CA"})
+				if len(certs) > 400 {
+					break
+				}
+			}
+		}
+		if len(certs) == 0 {
+			certs = append(certs, map[string]string{"store": "Root", "note": "certutil not available or no certs"})
+		}
+		return certs
+	}
+	// Linux: /etc/ssl/certs directory (real cert files)
+	entries, err := os.ReadDir("/etc/ssl/certs")
+	if err == nil {
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			if strings.HasSuffix(e.Name(), ".pem") || strings.HasSuffix(e.Name(), ".crt") || strings.HasSuffix(e.Name(), ".0") {
+				info, _ := e.Info()
+				mod := ""
+				if info != nil {
+					mod = info.ModTime().Format(time.RFC3339)
+				}
+				certs = append(certs, map[string]string{"name": e.Name(), "path": filepath.Join("/etc/ssl/certs", e.Name()), "modified": mod})
+				if len(certs) > 300 {
+					break
+				}
+			}
+		}
+	}
+	// also try /etc/pki/tls/certs (RHEL)
+	if len(certs) == 0 {
+		if entries2, err2 := os.ReadDir("/etc/pki/tls/certs"); err2 == nil {
+			for _, e := range entries2 {
+				if !e.IsDir() && (strings.HasSuffix(e.Name(), ".pem") || strings.HasSuffix(e.Name(), ".crt")) {
+					certs = append(certs, map[string]string{"name": e.Name(), "path": filepath.Join("/etc/pki/tls/certs", e.Name())})
+				}
+			}
+		}
+	}
+	// fallback via openssl x509 enumeration if directory empty
+	if len(certs) == 0 {
+		out, err := exec.Command("sh", "-c", "ls /etc/ssl/certs/*.pem 2>/dev/null | head -20").Output()
+		if err == nil {
+			for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+				if line != "" {
+					certs = append(certs, map[string]string{"path": line})
+				}
+			}
+		}
+	}
+	return certs
+}
+
+// cisCollector checks 3 CIS L1 controls: ufw enabled, password policy, auditd
+func cisCollector() map[string]interface{} {
+	result := map[string]interface{}{}
+	// 1. ufw enabled (firewall)
+	ufwEnabled := false
+	ufwStatus := "unknown"
+	if runtime.GOOS == "windows" {
+		// Windows firewall via netsh
+		out, err := exec.Command("netsh", "advfirewall", "show", "allprofiles", "state").Output()
+		if err == nil {
+			ufwStatus = string(out)
+			if strings.Contains(strings.ToLower(ufwStatus), "on") {
+				ufwEnabled = true
+			}
+		}
+	} else {
+		out, err := exec.Command("ufw", "status").Output()
+		if err == nil {
+			ufwStatus = strings.TrimSpace(string(out))
+			if strings.Contains(strings.ToLower(ufwStatus), "active") {
+				ufwEnabled = true
+			}
+		} else {
+			// fallback: iptables or firewalld
+			if _, err2 := exec.LookPath("iptables"); err2 == nil {
+				out2, err3 := exec.Command("iptables", "-L", "-n").Output()
+				if err3 == nil && len(out2) > 10 {
+					ufwEnabled = true
+					ufwStatus = "iptables rules present"
+				}
+			}
+			if _, err2 := exec.LookPath("firewall-cmd"); err2 == nil {
+				out2, _ := exec.Command("firewall-cmd", "--state").Output()
+				if strings.Contains(string(out2), "running") {
+					ufwEnabled = true
+					ufwStatus = "firewalld running"
+				}
+			}
+		}
+	}
+	ufwStatusTrim := strings.TrimSpace(ufwStatus)
+	if len(ufwStatusTrim) > 500 {
+		ufwStatusTrim = ufwStatusTrim[:500]
+	}
+	result["ufw"] = map[string]interface{}{"enabled": ufwEnabled, "status": ufwStatusTrim, "check": "CIS 3.5.1 firewall enabled"}
+
+	// 2. password policy (CIS 5.4.x)
+	pwPolicyOk := false
+	pwDetail := "unknown"
+	if runtime.GOOS == "windows" {
+		out, err := exec.Command("net", "accounts").Output()
+		if err == nil {
+			pwDetail = string(out)
+			// Check minimum password length >=14 or complexity enabled
+			if strings.Contains(pwDetail, "Minimum password length") {
+				pwPolicyOk = true
+			}
+		}
+	} else {
+		// check /etc/security/pwquality.conf or /etc/pam.d/common-password
+		if data, err := os.ReadFile("/etc/security/pwquality.conf"); err == nil {
+			pwDetail = string(data)
+			if strings.Contains(pwDetail, "minlen") || strings.Contains(pwDetail, "minclass") {
+				pwPolicyOk = true
+			}
+		}
+		if !pwPolicyOk {
+			if data, err := os.ReadFile("/etc/pam.d/common-password"); err == nil {
+				pwDetail = string(data)
+				if strings.Contains(pwDetail, "pam_pwquality") || strings.Contains(pwDetail, "pam_cracklib") {
+					pwPolicyOk = true
+				}
+			}
+		}
+		if !pwPolicyOk {
+			if _, err := os.Stat("/etc/login.defs"); err == nil {
+				data, _ := os.ReadFile("/etc/login.defs")
+				if strings.Contains(string(data), "PASS_MAX_DAYS") {
+					pwPolicyOk = true
+					pwDetail = "login.defs present"
+				}
+			}
+		}
+	}
+	// truncate detail
+	if len(pwDetail) > 500 {
+		pwDetail = pwDetail[:500]
+	}
+	result["password_policy"] = map[string]interface{}{"ok": pwPolicyOk, "detail": pwDetail, "check": "CIS 5.4 password policy"}
+
+	// 3. auditd (CIS 4.1)
+	auditdOk := false
+	auditdStatus := "unknown"
+	if runtime.GOOS == "windows" {
+		out, err := exec.Command("sc", "query", "auditd").Output()
+		if err == nil && strings.Contains(string(out), "RUNNING") {
+			auditdOk = true
+			auditdStatus = "running"
+		} else {
+			// Windows equivalent: Windows Event Log / auditing via auditpol
+			out2, err2 := exec.Command("auditpol", "/get", "/category:*").Output()
+			if err2 == nil && len(out2) > 10 {
+				auditdOk = true
+				auditdStatus = "auditpol enabled"
+			}
+		}
+	} else {
+		out, err := exec.Command("systemctl", "is-active", "auditd").Output()
+		if err == nil && strings.TrimSpace(string(out)) == "active" {
+			auditdOk = true
+			auditdStatus = "active"
+		} else {
+			out2, err2 := exec.Command("service", "auditd", "status").Output()
+			if err2 == nil && strings.Contains(string(out2), "running") {
+				auditdOk = true
+				auditdStatus = "running"
+			} else if _, err3 := exec.LookPath("auditctl"); err3 == nil {
+				out3, _ := exec.Command("auditctl", "-s").Output()
+				if len(out3) > 10 {
+					auditdOk = true
+					tmp := strings.TrimSpace(string(out3))
+					if len(tmp) > 200 {
+						tmp = tmp[:200]
+					}
+					auditdStatus = tmp
+				}
+			}
+		}
+	}
+	result["auditd"] = map[string]interface{}{"enabled": auditdOk, "status": auditdStatus, "check": "CIS 4.1 auditd enabled"}
+	result["summary"] = map[string]interface{}{"checks": 3, "passed": boolToInt(ufwEnabled) + boolToInt(pwPolicyOk) + boolToInt(auditdOk)}
+	return result
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }

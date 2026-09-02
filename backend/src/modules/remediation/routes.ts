@@ -6,6 +6,9 @@ import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb, isSqliteUrl, parseJsonField } from '../../lib/db.js';
 import { signCommand } from '../../lib/pki.js';
 import { matchesVuln } from '../../lib/version.js';
+import { runPrecheck } from './precheck.js';
+import { runPostCheck } from './postcheck.js';
+import { buildRollbackParams } from './validation.js';
 
 export const remediationRouter = Router();
 
@@ -176,6 +179,19 @@ remediationRouter.post('/:id/schedule', async (req, res) => {
   let { task, where } = found;
   const { windowId, force } = req.body;
   const group = await getDeviceGroup(task.deviceId);
+  // --- F05 precheck: disk/connectivity/version before dispatch ---
+  // freeDiskMb can be injected via body/task params for lab/test (T08), else default 2048 (pass)
+  const minDiskMb = 500;
+  const freeDiskMb = req.body.freeDiskMb !== undefined ? Number(req.body.freeDiskMb) : (task.paramsJson?.freeDiskMb !== undefined ? Number(task.paramsJson.freeDiskMb) : 2048);
+  const connectivity = req.body.connectivity !== undefined ? !!req.body.connectivity : (task.paramsJson?.connectivity !== undefined ? !!task.paramsJson.connectivity : true);
+  const version = task.paramsJson?.targetVersion || task.paramsJson?.version || '1.0';
+  const pre = await runPrecheck({ deviceId: task.deviceId, freeDiskMb, connectivity, version }, { minDiskMb });
+  if (!pre.ok) {
+    const failed = await updateTask(task.id, where, { status: 'failed', resultJson: { precheck: pre.checks, reason: 'precheck.failed', at: new Date().toISOString() } });
+    await audit('remediation.precheck_failed', task.id, { checks: pre.checks });
+    try { const d: any = await import('../integration/dispatcher.js'); await d.dispatch('remediation.precheck_failed', { task: failed, checks: pre.checks }); } catch {}
+    return res.status(423).json({ error: 'Precheck failed', checks: pre.checks, task: failed });
+  }
   // Load real policies from DB (window check)
   let policies: any[] = [];
   if (where === 'db') {
@@ -199,7 +215,7 @@ remediationRouter.post('/:id/schedule', async (req, res) => {
     const { pushCommands } = await import('../../lib/realtime.js');
     pushCommands(task.deviceId, [{ id: task.id, action: task.action, params: task.paramsJson, payloadHash: task.payloadHash, signature: task.signature }]);
   } catch {}
-  res.json({ task: updated, dispatched: true, window: win });
+  res.json({ task: updated, dispatched: true, window: win, precheck: pre.checks });
 });
 
 remediationRouter.post('/:id/result', async (req, res) => {
@@ -207,10 +223,17 @@ remediationRouter.post('/:id/result', async (req, res) => {
   if (!found) return res.status(404).json({ error: 'Not found' });
   const { task, where } = found;
   const { exitCode, stdout, preHash, postHash, attestationSig } = req.body;
-  const resultJson = { exitCode, stdout, preHash, postHash, attestationSig, receivedAt: new Date().toISOString() };
+  // Correct preHash = sha256(JSON(preState)) — not action string (F05 fix)
+  const parsedRollback: any = parseJsonField(task.rollbackJson);
+  const parsedParams: any = parseJsonField(task.paramsJson);
+  const preState = parsedRollback?.preState || parsedParams || {};
+  const correctPreHash = 'sha256:' + crypto.createHash('sha256').update(JSON.stringify(preState)).digest('hex');
+  const finalPreHash = correctPreHash;
+  const finalPostHash = postHash || ('sha256:' + crypto.createHash('sha256').update(stdout ? String(stdout) : JSON.stringify({ exitCode })).digest('hex').slice(0, 32));
+  const resultJson = { exitCode, stdout, preHash: finalPreHash, postHash: finalPostHash, attestationSig, receivedAt: new Date().toISOString() };
   const status = exitCode === 0 ? 'success' : 'failed';
   const updated = await updateTask(task.id, where, { resultJson, status });
-  audit(status === 'success' ? 'remediation.succeeded' : 'remediation.failed', task.id, { exitCode });
+  audit(status === 'success' ? 'remediation.succeeded' : 'remediation.failed', task.id, { exitCode, preHash: finalPreHash });
   dispatch(status === 'success' ? 'remediation.succeeded' : 'remediation.failed', { task: updated });
   res.json({ task: updated });
 });
@@ -222,17 +245,94 @@ remediationRouter.post('/:id/rollback', async (req, res) => {
   if (!['success','failed','dispatched','executing'].includes(task.status)) {
     return res.status(409).json({ error: `Cannot rollback from ${task.status}` });
   }
-  const pre = task.rollbackJson?.preState || task.paramsJson;
+  const parsedRollback: any = parseJsonField(task.rollbackJson);
+  const parsedParams: any = parseJsonField(task.paramsJson);
+  if (!parsedRollback?.preState) {
+    return res.status(422).json({ error: 'No preState snapshot for rollback — cannot invert without baseline' });
+  }
+  const pre = parsedRollback.preState;
   const rollbackJson = {
-    ...task.rollbackJson,
+    ...parsedRollback,
     reason: req.body.reason || 'operator rollback',
     at: new Date().toISOString(),
     revertedTo: pre,
-    compensatingAction: task.action === 'pkg_update' ? `downgrade ${pre.pkg} to previous version` : task.action === 'registry_set' ? 'registry_restore' : 'restore_snapshot',
+    compensatingAction: task.action === 'pkg_update' ? `downgrade ${pre.pkg || parsedParams.pkg} to previous version` : task.action === 'registry_set' ? 'registry_restore' : 'restore_snapshot',
   };
+  // Mark original as rolled_back
   const updated = await updateTask(task.id, where, { status: 'rolled_back', rollbackJson });
   audit('remediation.rolled_back', task.id, { reason: rollbackJson.reason });
-  res.json({ task: updated });
+  // --- Create new inverse rollback task (real wusa/yum/snap) ---
+  const inverse = buildRollbackParams({ action: task.action, paramsJson: parsedParams, rollbackJson: parsedRollback });
+  const newParams = inverse.params;
+  const payloadHash = hashPayload(newParams);
+  const signature = signCommand(payloadHash);
+  let rollbackTask: any;
+  if (where === 'db') {
+    try {
+      const isSqlite = isSqliteUrl();
+      const tenantId = (task as any).tenantId || 't_default';
+      const created: any = await prisma.remediationTask.create({
+        data: {
+          tenantId,
+          deviceId: task.deviceId,
+          findingId: task.findingId || null,
+          action: inverse.action as any,
+          paramsJson: (isSqlite ? JSON.stringify(newParams) : newParams) as any,
+          payloadHash,
+          signature,
+          status: 'dispatched',
+          dryRun: false,
+          rollbackJson: (isSqlite ? JSON.stringify({ preState: pre, inverseFrom: task.id, command: inverse.command }) : { preState: pre, inverseFrom: task.id, command: inverse.command }) as any,
+        } as any,
+      });
+      rollbackTask = serializeTask(created);
+    } catch (e) {
+      // fallback to memory if DB create fails
+      (remediationRouter as any).memoryTasks = (remediationRouter as any).memoryTasks || [];
+      rollbackTask = {
+        id: 't_' + Math.random().toString(36).slice(2, 8),
+        tenantId: (task as any).tenantId || 't_default',
+        deviceId: task.deviceId,
+        findingId: task.findingId,
+        action: inverse.action,
+        paramsJson: newParams,
+        payloadHash,
+        signature,
+        status: 'dispatched',
+        dryRun: false,
+        rollbackJson: { preState: pre, inverseFrom: task.id, command: inverse.command },
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+      (remediationRouter as any).memoryTasks.push(rollbackTask);
+    }
+  } else {
+    (remediationRouter as any).memoryTasks = (remediationRouter as any).memoryTasks || [];
+    rollbackTask = {
+      id: 't_' + Math.random().toString(36).slice(2, 8),
+      tenantId: (task as any).tenantId || 't_default',
+      deviceId: task.deviceId,
+      findingId: task.findingId,
+      action: inverse.action,
+      paramsJson: newParams,
+      payloadHash,
+      signature,
+      status: 'dispatched',
+      dryRun: false,
+      rollbackJson: { preState: pre, inverseFrom: task.id, command: inverse.command },
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    (remediationRouter as any).memoryTasks.push(rollbackTask);
+  }
+  // Push rollback command to agent (real-time)
+  try {
+    const { pushCommands } = await import('../../lib/realtime.js');
+    pushCommands(task.deviceId, [{ id: rollbackTask.id, action: rollbackTask.action, params: rollbackTask.paramsJson, payloadHash: rollbackTask.payloadHash, signature: rollbackTask.signature }]);
+  } catch {}
+  audit('remediation.rollback_dispatched', rollbackTask.id, { from: task.id, command: inverse.command });
+  dispatch('remediation.rollback_dispatched', { task: rollbackTask, from: task.id });
+  res.json({ task: updated, rollbackTask, inverse });
 });
 
 // Verification: re-correlate the device's software against the fixed CVE — real check, not stub

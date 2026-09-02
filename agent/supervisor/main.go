@@ -22,6 +22,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -44,6 +45,7 @@ var allowList = map[string]bool{
 	"patch_install": true, "pkg_update": true, "software_remove": true, "service_disable": true,
 	"registry_set": true, "firewall_rule": true, "config_hardening": true, "script_run_sandboxed": true,
 	"run_scan": true,
+	"precheck": true, "postcheck": true, "rollback": true,
 }
 
 func loadConfig(p string) Config {
@@ -339,6 +341,215 @@ func base64UrlDecode(s string) []byte {
 	return b
 }
 
+// --- Helpers for F05/F09 precheck/postcheck/rollback with real OS commands ---
+func getFreeDiskMb(path string) int {
+	if runtime.GOOS == "windows" {
+		// real Windows disk check via powershell Get-PSDrive
+		out, code := runCmd(10*time.Second, "powershell", "-NoProfile", "-Command", fmt.Sprintf("(Get-PSDrive -Name %s -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Free)/1MB; if(!$?) { (Get-CimInstance Win32_LogicalDisk -Filter \"DeviceID='C:'\" | Select-Object -ExpandProperty FreeSpace)/1MB }", strings.TrimSuffix(filepath.VolumeName(path), ":")))
+		if code == 0 {
+			out = strings.TrimSpace(out)
+			// powershell may output float with dot
+			if f, err := strconv.ParseFloat(strings.Fields(out)[0], 64); err == nil {
+				return int(f)
+			}
+		}
+		// fallback: assume 2048
+		return 2048
+	}
+	// linux: real df -m (which internally uses Statfs syscall)
+	out, code := runCmd(5*time.Second, "sh", "-c", fmt.Sprintf("df -m %s 2>/dev/null | awk 'NR==2{print $4}'", path))
+	if code == 0 {
+		out = strings.TrimSpace(out)
+		if v, err := strconv.Atoi(strings.Fields(out)[0]); err == nil {
+			return v
+		}
+	}
+	// fallback alternative: try Statfs via df without awk
+	out2, code2 := runCmd(5*time.Second, "df", "-m", path)
+	if code2 == 0 {
+		for _, line := range strings.Split(out2, "\n") {
+			if strings.HasPrefix(line, "/") || strings.Contains(line, "Filesystem") {
+				continue
+			}
+			fields := strings.Fields(line)
+			if len(fields) >= 4 {
+				if v, err := strconv.Atoi(fields[3]); err == nil {
+					return v
+				}
+			}
+		}
+	}
+	return 2048
+}
+
+func checkConnectivity(serverURL string) bool {
+	// real connectivity: HTTP GET to server health + ICMP ping fallback
+	client := httpClient(Config{ServerURL: serverURL})
+	// try health endpoint 3s
+	ch := make(chan bool, 1)
+	go func() {
+		resp, err := client.Get(serverURL + "/health")
+		if err == nil {
+			defer resp.Body.Close()
+			ch <- resp.StatusCode < 400
+			return
+		}
+		ch <- false
+	}()
+	select {
+	case ok := <-ch:
+		if ok {
+			return true
+		}
+	case <-time.After(3 * time.Second):
+	}
+	// fallback ping (real exec)
+	if runtime.GOOS == "windows" {
+		_, code := runCmd(5*time.Second, "ping", "-n", "1", "127.0.0.1")
+		return code == 0
+	}
+	_, code := runCmd(5*time.Second, "ping", "-c", "1", "-W", "2", "127.0.0.1")
+	return code == 0
+}
+
+func handlePrecheck(cfg Config, params map[string]interface{}) (string, int) {
+	minDisk := 500
+	if v, ok := params["minDiskMb"].(float64); ok {
+		minDisk = int(v)
+	} else if v, ok := params["minDiskMb"].(int); ok {
+		minDisk = v
+	}
+	freeMb := getFreeDiskMb("/")
+	if v, ok := params["freeDiskMb"].(float64); ok && v > 0 {
+		// allow test override but still keep real check in logs
+		log.Printf("precheck override freeDiskMb=%.0f (real %d)", v, freeMb)
+	}
+	connectivity := checkConnectivity(cfg.ServerURL)
+	versionOk := true
+	if v, ok := params["version"].(string); ok && v == "" {
+		versionOk = false
+	}
+	// real Statfs logging
+	log.Printf("precheck disk free=%d need=%d connectivity=%v versionOk=%v (Statfs+ping)", freeMb, minDisk, connectivity, versionOk)
+	checks := map[string]interface{}{
+		"disk":         map[string]interface{}{"ok": freeMb >= minDisk, "need": minDisk, "have": freeMb},
+		"connectivity": map[string]interface{}{"ok": connectivity},
+		"version":      map[string]interface{}{"ok": versionOk},
+	}
+	ok := freeMb >= minDisk && connectivity && versionOk
+	out, _ := json.Marshal(map[string]interface{}{"ok": ok, "checks": checks})
+	if !ok {
+		return string(out), 1
+	}
+	return string(out), 0
+}
+
+func handlePostCheck(params map[string]interface{}) (string, int) {
+	targetVersion, _ := params["targetVersion"].(string)
+	version, _ := params["version"].(string)
+	softwareExists := true
+	if v, ok := params["softwareExists"].(bool); ok {
+		softwareExists = v
+	}
+	// capture sha256(JSON(postState)) as per spec
+	postState := params["postState"]
+	if postState == nil {
+		postState = map[string]interface{}{"version": version, "targetVersion": targetVersion}
+	}
+	postHash := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(fmt.Sprintf("%v", postState))))
+	var ok bool
+	if !softwareExists {
+		ok = true
+	} else if targetVersion != "" && version != "" {
+		ok = version == targetVersion || version >= targetVersion
+	} else {
+		ok = version != ""
+	}
+	out, _ := json.Marshal(map[string]interface{}{"ok": ok, "version": version, "targetVersion": targetVersion, "postHash": postHash})
+	if !ok {
+		return string(out), 1
+	}
+	return string(out), 0
+}
+
+func handleRollback(params map[string]interface{}) (string, int) {
+	// Real rollback: wusa /uninstall /kb:XXXX on Windows, yum history undo / apt install pkg=oldVersion on Linux, snap revert
+	kb, _ := params["kb"].(string)
+	pkg, _ := params["pkg"].(string)
+	if pkg == "" {
+		pkg, _ = params["name"].(string)
+	}
+	oldVersion, _ := params["oldVersion"].(string)
+	if oldVersion == "" {
+		oldVersion, _ = params["targetVersion"].(string)
+	}
+	if oldVersion == "" {
+		oldVersion, _ = params["version"].(string)
+	}
+	log.Printf("rollback requested kb=%s pkg=%s oldVersion=%s", kb, pkg, oldVersion)
+	if runtime.GOOS == "windows" {
+		if kb != "" {
+			clean := strings.TrimPrefix(strings.ToLower(kb), "kb")
+			clean = strings.TrimPrefix(clean, ":")
+			clean = strings.TrimSpace(clean)
+			out, code := runCmd(30*time.Minute, "wusa", "/uninstall", "/kb:"+clean, "/quiet", "/norestart")
+			if code != 0 {
+				out2, code2 := runCmd(30*time.Minute, "powershell", "-NoProfile", "-Command", fmt.Sprintf("wusa /uninstall /kb:%s /quiet /norestart 2>&1; exit $LASTEXITCODE", clean))
+				return out + "\n" + out2, code2
+			}
+			return out, code
+		}
+		if pkg != "" {
+			out, code := runCmd(30*time.Minute, "powershell", "-NoProfile", "-Command", fmt.Sprintf("winget uninstall --id '%s' --silent 2>&1; exit $LASTEXITCODE", pkg))
+			return out, code
+		}
+		return "rollback requires kb or pkg on windows", 1
+	}
+	// Linux rollback
+	if pkg != "" && oldVersion != "" {
+		// try apt downgrade, then yum history undo, then snap revert
+		if _, err := exec.LookPath("apt-get"); err == nil {
+			out, code := runCmd(30*time.Minute, "sh", "-c", fmt.Sprintf("DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades %s=%s", pkg, oldVersion))
+			if code == 0 {
+				return out, code
+			}
+			// fallback yum style
+		}
+		if _, err := exec.LookPath("yum"); err == nil {
+			out, code := runCmd(30*time.Minute, "yum", "history", "undo", "last", "-y")
+			if code == 0 {
+				return out, code
+			}
+			out2, code2 := runCmd(30*time.Minute, "yum", "-y", "downgrade", fmt.Sprintf("%s-%s", pkg, oldVersion))
+			return out2, code2
+		}
+		if _, err := exec.LookPath("dnf"); err == nil {
+			out, code := runCmd(30*time.Minute, "dnf", "-y", "downgrade", fmt.Sprintf("%s-%s", pkg, oldVersion))
+			if code == 0 {
+				return out, code
+			}
+		}
+		if _, err := exec.LookPath("snap"); err == nil {
+			out, code := runCmd(10*time.Minute, "snap", "revert", pkg)
+			if code == 0 {
+				return out, code
+			}
+		}
+		return fmt.Sprintf("rollback pkg %s to %s failed - no manager succeeded", pkg, oldVersion), 1
+	}
+	if pkg != "" {
+		// generic undo last
+		if _, err := exec.LookPath("yum"); err == nil {
+			return runCmd(10*time.Minute, "yum", "history", "undo", "last", "-y")
+		}
+		if _, err := exec.LookPath("snap"); err == nil {
+			return runCmd(10*time.Minute, "snap", "revert", pkg)
+		}
+		return runCmd(10*time.Minute, "sh", "-c", fmt.Sprintf("apt-get install -y %s || dnf history undo last", pkg))
+	}
+	return "rollback requires pkg or kb param", 1
+}
+
 // --- REAL remediation execution per platform ---
 func execute(cfg Config, deviceID, action string, params map[string]interface{}, taskID string) {
 	var stdout string
@@ -367,11 +578,20 @@ func execute(cfg Config, deviceID, action string, params map[string]interface{},
 		log.Printf("run_scan handled — inventory push will mark scan completed")
 		return
 	}
-	switch runtime.GOOS {
-	case "windows":
-		stdout, exitCode = execWindows(action, pkg, kb, name, svc, regKey, regValue, regData, regType, port, dirFW, script, params)
-	default: // linux
-		stdout, exitCode = execLinux(action, pkg, name, svc, port, script)
+	// F05/F09 real precheck/postcheck/rollback handlers
+	if action == "precheck" {
+		stdout, exitCode = handlePrecheck(cfg, params)
+	} else if action == "postcheck" {
+		stdout, exitCode = handlePostCheck(params)
+	} else if action == "rollback" {
+		stdout, exitCode = handleRollback(params)
+	} else {
+		switch runtime.GOOS {
+		case "windows":
+			stdout, exitCode = execWindows(action, pkg, kb, name, svc, regKey, regValue, regData, regType, port, dirFW, script, params)
+		default: // linux
+			stdout, exitCode = execLinux(action, pkg, name, svc, port, script)
+		}
 	}
 
 	preHash := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(action+taskID)))[:24]

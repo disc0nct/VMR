@@ -146,7 +146,7 @@ model RemediationTask {
   deviceId        String
   device          Device   @relation(fields: [deviceId], references: [id], onDelete: Cascade)
   findingId       String?
-  action          String   // patch_install, pkg_update, software_remove, service_disable, registry_set, firewall_rule, config_hardening, script_run_sandboxed
+  action          String   // patch_install, pkg_update, software_remove, service_disable, registry_set, firewall_rule, config_hardening, script_run_sandboxed, rollback, precheck, postcheck
   paramsJson      Json
   payloadHash     String
   signature       String?
@@ -154,8 +154,8 @@ model RemediationTask {
   windowId        String?
   status          String   @default("pending_approval") // pending_approval, scheduled, dispatched, executing, success, failed, rolled_back, verified
   dryRun          Boolean  @default(false)
-  resultJson      Json?
-  rollbackJson    Json?
+  resultJson      Json? // {exitCode, stdout, preHash: sha256(JSON(preState)), postHash, attestationSig, precheck, verification, receivedAt}
+  rollbackJson    Json? // richer: {preState, postState, reason, revertedTo, compensatingAction, inverseFrom, command, snapshotAt, note}
   createdAt       DateTime @default(now())
   updatedAt       DateTime @updatedAt
   @@index([tenantId, status])
