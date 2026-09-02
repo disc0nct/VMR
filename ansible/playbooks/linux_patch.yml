@@ -1,0 +1,109 @@
+---
+# VMR Linux Patch — F06 (apt/yum/dnf, idempotent, check_mode dryRun branch)
+# Supports Debian (apt) and RedHat (yum/dnf). DryRun via check_mode.
+# Idempotence: package state=present with version pin; apt/yum report changed only if version differs.
+# Usage:
+#   ansible-playbook playbooks/linux_patch.yml -e "vmr_limit=ubuntu-web01 pkg=openssl targetVersion=3.0.14"
+#   ansible-playbook playbooks/linux_patch.yml -e "pkg=openssl dryRun=true" --check
+- name: Linux Patch – VMR (F06)
+  hosts: "{{ vmr_limit | default('all') }}"
+  become: true
+  gather_facts: true
+  vars:
+    pkg: "{{ pkg | default(omit) }}"
+    targetVersion: "{{ targetVersion | default(omit) }}"
+    vmr_dry_run: "{{ dryRun | default(false) }}"
+    vmr_task_id: "{{ vmr_task_id | default(omit) }}"
+  tasks:
+    - name: Precheck via vmr_precheck role
+      ansible.builtin.include_role:
+        name: vmr_precheck
+      vars:
+        vmr_dry_run: "{{ vmr_dry_run }}"
+        minDiskMb: "{{ minDiskMb | default(500) }}"
+
+    - name: Dry-run notice
+      ansible.builtin.debug:
+        msg: "DRY-RUN active — check_mode enabled"
+      when: vmr_dry_run | bool
+      changed_when: false
+
+    - name: Update apt cache (Debian)
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
+      when: ansible_os_family == "Debian"
+      check_mode: "{{ vmr_dry_run | bool }}"
+      changed_when: false
+      failed_when: false
+
+    - name: Upgrade package via apt (Debian family)
+      ansible.builtin.apt:
+        name: "{{ pkg }}{{ '=' + targetVersion if targetVersion is defined else '' }}"
+        state: present
+        allow_downgrade: true
+      when:
+        - ansible_os_family == "Debian"
+        - pkg is defined
+        - pkg != ""
+      register: apt_result
+      check_mode: "{{ vmr_dry_run | bool }}"
+      changed_when: apt_result.changed | default(false)
+
+    - name: Upgrade package via yum (RedHat)
+      ansible.builtin.yum:
+        name: "{{ pkg }}{{ '-' + targetVersion if targetVersion is defined else '' }}"
+        state: present
+        allow_downgrade: true
+      when:
+        - ansible_os_family == "RedHat"
+        - pkg is defined
+        - pkg != ""
+      register: yum_result
+      check_mode: "{{ vmr_dry_run | bool }}"
+      failed_when: false
+      changed_when: yum_result.changed | default(false)
+
+    - name: Upgrade package via dnf (RedHat/Fedora fallback)
+      ansible.builtin.dnf:
+        name: "{{ pkg }}{{ '-' + targetVersion if targetVersion is defined else '' }}"
+        state: present
+        allow_downgrade: true
+      when:
+        - ansible_os_family in ["RedHat"]
+        - pkg is defined
+        - pkg != ""
+        - yum_result is skipped or yum_result.failed | default(false)
+      register: dnf_result
+      check_mode: "{{ vmr_dry_run | bool }}"
+      failed_when: false
+      changed_when: dnf_result.changed | default(false)
+
+    - name: Upgrade all packages to security (no pkg specified, Debian)
+      ansible.builtin.apt:
+        upgrade: dist
+      when:
+        - ansible_os_family == "Debian"
+        - pkg is not defined or pkg == ""
+      check_mode: "{{ vmr_dry_run | bool }}"
+      changed_when: false
+
+    - name: Upgrade all packages (no pkg, RedHat — security)
+      ansible.builtin.yum:
+        name: "*"
+        state: latest
+        security: true
+      when:
+        - ansible_os_family == "RedHat"
+        - pkg is not defined or pkg == ""
+      check_mode: "{{ vmr_dry_run | bool }}"
+      failed_when: false
+
+    - name: Postcheck
+      ansible.builtin.include_role:
+        name: vmr_postcheck
+      vars:
+        vmr_dry_run: "{{ vmr_dry_run }}"
+        pkg: "{{ pkg | default(omit) }}"
+        targetVersion: "{{ targetVersion | default(omit) }}"
+        vmr_task_id: "{{ vmr_task_id | default(omit) }}"

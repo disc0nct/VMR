@@ -173,6 +173,35 @@ remediationRouter.post('/:id/approve', async (req, res) => {
   res.json({ task: updated, message: 'Approved — waits for maintenance window dispatch or immediate' });
 });
 
+function getPlaybookForTask(task: any, extraVars?: any): string {
+  const params = task.paramsJson || {};
+  if (params.playbook) return String(params.playbook);
+  if (extraVars?.playbook) return String(extraVars.playbook);
+  const action = task.action as string;
+  if (action === 'patch_install') {
+    // Windows KB path
+    if (params.kb) return 'windows_patch.yml';
+    return 'windows_patch.yml';
+  }
+  if (action === 'pkg_update') return 'linux_patch.yml';
+  if (action === 'software_remove') return 'application_update.yml';
+  if (['registry_set', 'firewall_rule', 'config_hardening', 'service_disable'].includes(action)) {
+    // OS hint: if target pkg suggests linux, use linux_patch else windows
+    const hint = String(params.pkg || params.name || '').toLowerCase();
+    if (['openssl', 'nginx', 'xz', 'chrome', 'chromium', '7zip'].includes(hint) || hint.includes('ubuntu') || hint.includes('linux')) {
+      // app vs pkg: use app update for generic apps
+      if (action === 'service_disable' || action === 'registry_set') return 'windows_patch.yml';
+      return 'linux_patch.yml';
+    }
+    return 'windows_patch.yml';
+  }
+  if (action === 'script_run_sandboxed') return 'application_update.yml';
+  // rollback inverse uses same mapping
+  if (params.kb) return 'windows_patch.yml';
+  if (params.pkg) return 'linux_patch.yml';
+  return 'application_update.yml';
+}
+
 remediationRouter.post('/:id/schedule', async (req, res) => {
   const found = await loadTask(req.params.id);
   if (!found) return res.status(404).json({ error: 'Not found' });
@@ -208,14 +237,74 @@ remediationRouter.post('/:id/schedule', async (req, res) => {
     if (!win.allowed) return res.status(423).json({ error: `Outside maintenance window for group ${group}`, nextWindow: win.nextWindow, task });
   }
   const rollbackJson = task.rollbackJson || { preState: { ...task.paramsJson, snapshotAt: new Date().toISOString() }, note: 'pre-snapshot stored at dispatch' };
+  // Detect AWX orchestrator policy (F06): if configJson.orchestrator==="awx" trigger AWX else pushCommands
+  let orchestratorPolicies: any[] = [];
+  let awxPolicy: any = null;
+  let useAwx = false;
+  try {
+    if (await isDbAvailable()) {
+      try {
+        const allPols: any[] = await prisma.policy.findMany({ where: { enabled: true } });
+        orchestratorPolicies = allPols.map((p: any) => ({ id: p.id, type: p.type, enabled: p.enabled, configJson: parseJsonField(p.configJson) }));
+      } catch {}
+    } else {
+      try { const pm: any = await import('../policy/routes.js'); orchestratorPolicies = pm.policies || []; } catch {}
+    }
+    awxPolicy = orchestratorPolicies.find((p: any) => {
+      const cfg = p.configJson || {};
+      return (typeof cfg.orchestrator === 'string' && cfg.orchestrator.toLowerCase() === 'awx') || cfg.orchestratorEnabled === true;
+    });
+    if (awxPolicy) useAwx = true;
+    // Explicit body override for testing / immediate AWX dispatch
+    if (req.body.orchestrator && String(req.body.orchestrator).toLowerCase() === 'awx') useAwx = true;
+    if (req.body.useAwx === true) useAwx = true;
+    // Also respect policy directly passed param
+    if (task.paramsJson?.orchestrator && String(task.paramsJson.orchestrator).toLowerCase() === 'awx') useAwx = true;
+  } catch {}
   const updated = await updateTask(task.id, where, { windowId: requestedWindow, status: 'dispatched', rollbackJson });
-  audit('remediation.dispatched', task.id, { windowId: requestedWindow, group });
-  // Realtime push: if the agent is long-polling, deliver the signed command instantly
+  audit('remediation.dispatched', task.id, { windowId: requestedWindow, group, orchestrator: useAwx ? 'awx' : 'agent' });
+
+  if (useAwx) {
+    // AWX bridge: launch job template with limit+extra_vars
+    try {
+      const { triggerAwxJob } = await import('./awx.js');
+      const extraVars = { ...task.paramsJson, ...(req.body.extraVars || {}), vmr_task_id: task.id, deviceId: task.deviceId, dryRun: !!task.dryRun };
+      const playbook = getPlaybookForTask(task, req.body.extraVars);
+      // Determine limit hostname: prefer device hostname, fallback deviceId, allow body limit override
+      let limitHost = task.deviceId;
+      if (req.body.limit) limitHost = String(req.body.limit);
+      else if (req.body.vmr_limit) limitHost = String(req.body.vmr_limit);
+      else if (await isDbAvailable()) {
+        try {
+          const dev: any = await prisma.device.findUnique({ where: { id: task.deviceId } });
+          if (dev?.hostname) limitHost = dev.hostname;
+        } catch {}
+      }
+      const templateId = (awxPolicy?.configJson?.templateId) ?? req.body.templateId ?? process.env.AWX_TEMPLATE_ID ?? undefined;
+      const awxRes = await triggerAwxJob({ playbook, limit: limitHost, extraVars, templateId });
+      // Persist AWX jobId into task resultJson for convergence (same POST /:id/result flow)
+      const withAwx = await updateTask(task.id, where, {
+        resultJson: { awxJobId: awxRes.jobId, awxStub: awxRes.stub, awxUrl: awxRes.url, playbook, limit: limitHost, dispatchedAt: new Date().toISOString(), extraVars },
+      });
+      audit('remediation.awx_dispatched', task.id, { jobId: awxRes.jobId, playbook, limit: limitHost, stub: awxRes.stub });
+      try { const d: any = await import('../integration/dispatcher.js'); await d.dispatch('remediation.awx_dispatched', { task: withAwx, awx: awxRes }); } catch {}
+      return res.json({ task: withAwx, dispatched: true, awx: awxRes, orchestrator: 'awx', playbook, limit: limitHost, window: win, precheck: pre.checks });
+    } catch (e: any) {
+      // fallback to agent push if AWX launch throws
+      try {
+        const { pushCommands } = await import('../../lib/realtime.js');
+        pushCommands(task.deviceId, [{ id: task.id, action: task.action, params: task.paramsJson, payloadHash: task.payloadHash, signature: task.signature }]);
+      } catch {}
+      return res.json({ task: updated, dispatched: true, orchestrator: 'agent-fallback', window: win, precheck: pre.checks, awxError: String(e).slice(0, 200) });
+    }
+  }
+
+  // Agent path (default): realtime push if the agent is long-polling
   try {
     const { pushCommands } = await import('../../lib/realtime.js');
     pushCommands(task.deviceId, [{ id: task.id, action: task.action, params: task.paramsJson, payloadHash: task.payloadHash, signature: task.signature }]);
   } catch {}
-  res.json({ task: updated, dispatched: true, window: win, precheck: pre.checks });
+  res.json({ task: updated, dispatched: true, orchestrator: 'agent', window: win, precheck: pre.checks });
 });
 
 remediationRouter.post('/:id/result', async (req, res) => {

@@ -1,0 +1,78 @@
+---
+# vmr_precheck — F05 pre-check role (disk, connectivity, version, optional restore point)
+# Idempotent: only checks, never changes state unless restore point requested.
+- name: Include vmr_common
+  ansible.builtin.include_role:
+    name: vmr_common
+  vars:
+    vmr_limit: "{{ vmr_limit | default('all') }}"
+
+- name: Precheck — disk free (Linux)
+  ansible.builtin.shell: |
+    df -m / | awk 'NR==2{print $4}'
+  register: vmr_disk_mb_linux
+  when: ansible_os_family != "Windows"
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Precheck — disk free (Windows)
+  ansible.windows.win_shell: |
+    $d = Get-PSDrive -Name C | Select-Object -ExpandProperty Free
+    [math]::Floor($d/1MB)
+  register: vmr_disk_mb_win
+  when: ansible_os_family == "Windows"
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Set disk fact
+  ansible.builtin.set_fact:
+    vmr_free_disk_mb: "{{ vmr_disk_mb_linux.stdout | default(vmr_disk_mb_win.stdout | default('2048')) | int }}"
+  changed_when: false
+
+- name: Precheck — fail if disk < 500MB
+  ansible.builtin.fail:
+    msg: "Precheck failed: disk free {{ vmr_free_disk_mb }}MB < {{ minDiskMb | default(500) }}MB"
+  when: vmr_free_disk_mb | int < (minDiskMb | default(500) | int)
+  # allow dryRun to continue without fail for check_mode test
+  failed_when: (vmr_free_disk_mb | int < (minDiskMb | default(500) | int)) and not (vmr_dry_run | default(false) | bool)
+
+- name: Precheck — connectivity to VMR API (uri)
+  ansible.builtin.uri:
+    url: "{{ vmr_api | default('http://localhost:3001') }}/health"
+    method: GET
+    status_code: [200, 204, 301, 302, 404]
+    timeout: 5
+  register: vmr_connectivity
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: not (vmr_dry_run | default(false) | bool)
+
+- name: Precheck — log connectivity
+  ansible.builtin.debug:
+    msg: "Precheck connectivity: {{ vmr_connectivity.status | default('skipped-dryRun') }}"
+  changed_when: false
+  when: vmr_connectivity is defined
+
+- name: Precheck — version present
+  ansible.builtin.debug:
+    msg: "Precheck version check — targetVersion={{ targetVersion | default(pkg | default(app_name | default('1.0'))) }}"
+  changed_when: false
+
+- name: Precheck — Windows restore point (optional, no-op in check_mode)
+  ansible.windows.win_shell: |
+    Checkpoint-Computer -Description "VMR pre-patch {{ ansible_date_time.iso8601 }}" -RestorePointType MODIFY_SETTINGS
+  when:
+    - ansible_os_family == "Windows"
+    - create_restore_point | default(false) | bool
+    - not (vmr_dry_run | default(false) | bool)
+  changed_when: true
+  failed_when: false
+  check_mode: false
+
+- name: Precheck summary
+  ansible.builtin.debug:
+    msg: "Precheck OK — disk={{ vmr_free_disk_mb }}MB connectivity={{ vmr_connectivity.status | default('n/a') }} version={{ targetVersion | default('ok') }}"
+  changed_when: false

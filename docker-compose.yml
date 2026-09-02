@@ -75,4 +75,53 @@ services:
     depends_on: [backend]
     volumes: [./frontend:/app, /app/node_modules, /app/.next]
 
-volumes: { pgdata: {}, redisdata: {}, miniodata: {} }
+  # --- AWX orchestration (F06) — optional, profile isolated so Windows sqlite dev never requires Docker ---
+  # Run: docker compose --profile awx up           (AWX only)
+  #      docker compose --profile awx --profile lab-full up  (full lab + AWX)
+  # Env: AWX_URL=http://awx:8052 AWX_TOKEN=<awx-oauth-token> AWX_TEMPLATE_ID=9
+  # Air-gapped: if AWX_URL not set, backend falls back to agent pushCommands stub — no Docker required.
+  awx-db:
+    image: postgres:16-alpine
+    profiles: ["awx"]
+    container_name: vmr-awx-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: awx
+      POSTGRES_PASSWORD: ${AWX_DB_PASSWORD:-awx_local_only}
+      POSTGRES_DB: awx
+    volumes: [awx_pgdata:/var/lib/postgresql/data]
+    healthcheck: { test: ["CMD-SHELL", "pg_isready -U awx"], interval: 5s, retries: 10 }
+
+  awx-redis:
+    image: redis:7-alpine
+    profiles: ["awx"]
+    container_name: vmr-awx-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes: [awx_redisdata:/data]
+
+  awx:
+    image: quay.io/ansible/awx:24.6.1
+    profiles: ["awx"]
+    container_name: vmr-awx
+    restart: unless-stopped
+    environment:
+      DATABASE_HOST: awx-db
+      DATABASE_NAME: awx
+      DATABASE_USER: awx
+      DATABASE_PASSWORD: ${AWX_DB_PASSWORD:-awx_local_only}
+      REDIS_HOST: awx-redis
+      AWX_ADMIN_USER: ${AWX_ADMIN_USER:-admin}
+      AWX_ADMIN_PASSWORD: ${AWX_ADMIN_PASSWORD:-vmr_awx_lab}
+      AWX_SECRET_KEY: ${AWX_SECRET_KEY:-awx_secret_key_change_me_32_chars}
+    ports: ["8052:8052"]
+    depends_on:
+      awx-db: { condition: service_healthy }
+      awx-redis: { condition: service_started }
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8052/api/v2/ping/ || exit 1"]
+      interval: 30s
+      retries: 10
+      start_period: 60s
+
+volumes: { pgdata: {}, redisdata: {}, miniodata: {}, awx_pgdata: {}, awx_redisdata: {} }

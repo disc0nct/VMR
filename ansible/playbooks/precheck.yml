@@ -1,0 +1,20 @@
+---
+# VMR Precheck playbook — reusable F05 pre-check (disk, connectivity, version, restore snapshot)
+# Idempotent: check only, never changes state (unless create_restore_point=true)
+# Usage:
+#   ansible-playbook playbooks/precheck.yml -e "vmr_limit=WKS-012 minDiskMb=500"
+#   ansible-playbook playbooks/precheck.yml -e "vmr_limit=all vmr_dry_run=true" --check
+- name: VMR Precheck (F05)
+  hosts: "{{ vmr_limit | default('all') }}"
+  gather_facts: true
+  vars:
+    vmr_dry_run: "{{ dryRun | default(false) }}"
+  tasks:
+    - name: Precheck via vmr_precheck role
+      ansible.builtin.include_role:
+        name: vmr_precheck
+      vars:
+        vmr_limit: "{{ vmr_limit | default('all') }}"
+        vmr_dry_run: "{{ vmr_dry_run }}"
+        minDiskMb: "{{ minDiskMb | default(500) }}"
+        create_restore_point: "{{ create_restore_point | default(false) }}"

@@ -1,0 +1,73 @@
+---
+# VMR Validation — F08 rescan trigger + compare (software before/after)
+# Calls VMR API to trigger a targeted rescan, polls, then runs postcheck for diff.
+# Idempotent: rescan is safe to re-run; compare is read-only.
+# Usage:
+#   ansible-playbook playbooks/validation.yml -e "vmr_limit=ubuntu-web01 vmr_api=http://localhost:3001/api/v1 vmr_token=xxx"
+- name: Validation – VMR rescan trigger + compare (F08)
+  hosts: "{{ vmr_limit | default('all') }}"
+  gather_facts: false
+  vars:
+    vmr_api: "{{ vmr_api | default('http://localhost:3001/api/v1') }}"
+    vmr_token: "{{ vmr_token | default(lookup('env', 'VMR_TOKEN') | default('dev')) }}"
+    vmr_dry_run: "{{ dryRun | default(false) }}"
+  tasks:
+    - name: Validation — pre-check gather
+      ansible.builtin.include_role:
+        name: vmr_precheck
+      vars:
+        vmr_dry_run: "{{ vmr_dry_run }}"
+
+    - name: Trigger targeted rescan via VMR API
+      ansible.builtin.uri:
+        url: "{{ vmr_api }}/scans/trigger"
+        method: POST
+        headers:
+          Authorization: "Bearer {{ vmr_token }}"
+          Content-Type: "application/json"
+        body_format: json
+        body:
+          deviceId: "{{ vmr_device_id | default(inventory_hostname) }}"
+        status_code: [200, 201, 202, 204]
+        timeout: 15
+      register: vmr_rescan
+      changed_when: true
+      failed_when: false
+      check_mode: "{{ vmr_dry_run | bool }}"
+
+    - name: Log rescan trigger result
+      ansible.builtin.debug:
+        msg: "Rescan triggered for {{ inventory_hostname }} — {{ vmr_rescan.json | default(vmr_rescan) }}"
+      changed_when: false
+
+    - name: Wait for scan completion (poll)
+      ansible.builtin.uri:
+        url: "{{ vmr_api }}/scans/{{ vmr_rescan.json.scan.id | default(vmr_rescan.json.scanId | default(vmr_rescan.json.id | default('unknown'))) }}"
+        headers:
+          Authorization: "Bearer {{ vmr_token }}"
+        status_code: [200, 404]
+        timeout: 10
+      register: vmr_poll
+      until: vmr_poll.json.status is defined and vmr_poll.json.status in ['completed', 'done', 'success', 'verified']
+      retries: 30
+      delay: 10
+      when:
+        - not (vmr_dry_run | bool)
+        - vmr_rescan.json is defined
+        - vmr_rescan.status in [200,201,202]
+      changed_when: false
+      failed_when: false
+
+    - name: Compare software before/after via vmr_postcheck
+      ansible.builtin.include_role:
+        name: vmr_postcheck
+      vars:
+        vmr_dry_run: "{{ vmr_dry_run }}"
+        pkg: "{{ pkg | default(omit) }}"
+        targetVersion: "{{ targetVersion | default(omit) }}"
+        vmr_task_id: "{{ vmr_task_id | default(omit) }}"
+
+    - name: Validation result summary
+      ansible.builtin.debug:
+        msg: "Validation {{ inventory_hostname }} — rescan={{ vmr_rescan.status | default('n/a') }} poll={{ vmr_poll.json.status | default('unknown') }}"
+      changed_when: false

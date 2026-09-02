@@ -1,0 +1,104 @@
+---
+# VMR Application Update — F06 extension (chrome/7zip/openssl + win_package/snap/chocolatey)
+# Idempotent: win_package / chocolatey / snap state=present, version pinned; dryRun via check_mode.
+# Usage:
+#   ansible-playbook playbooks/application_update.yml -e "vmr_limit=WKS-012 app_name=chrome targetVersion=120.0"
+#   ansible-playbook playbooks/application_update.yml -e "vmr_limit=ubuntu-web01 app_name=chromium snap_channel=latest/stable"
+- name: Application Update – VMR (F06 extension)
+  hosts: "{{ vmr_limit | default('all') }}"
+  gather_facts: true
+  vars:
+    app_name: "{{ app_name | default(pkg | default(omit)) }}"
+    targetVersion: "{{ targetVersion | default(version | default(omit)) }}"
+    vmr_dry_run: "{{ dryRun | default(false) }}"
+    vmr_task_id: "{{ vmr_task_id | default(omit) }}"
+  tasks:
+    - name: Precheck
+      ansible.builtin.include_role:
+        name: vmr_precheck
+      vars:
+        vmr_dry_run: "{{ vmr_dry_run }}"
+
+    - name: Dry-run notice
+      ansible.builtin.debug:
+        msg: "DRY-RUN — application {{ app_name | default('unknown') }} to {{ targetVersion | default('latest') }}"
+      when: vmr_dry_run | bool
+      changed_when: false
+
+    - name: Update app via win_package (Windows — direct installer)
+      ansible.windows.win_package:
+        path: "{{ installer_url | default(omit) }}"
+        product_id: "{{ app_name }}"
+        state: present
+        arguments: "{{ installer_args | default(omit) }}"
+      when:
+        - ansible_os_family == "Windows"
+        - app_name is defined
+        - installer_url is defined
+      register: win_pkg
+      check_mode: "{{ vmr_dry_run | bool }}"
+      failed_when: false
+
+    - name: Update app via chocolatey (Windows)
+      community.general.chocolatey.chocolatey:
+        name: "{{ app_name }}"
+        version: "{{ targetVersion if targetVersion is defined else omit }}"
+        state: present
+      when:
+        - ansible_os_family == "Windows"
+        - app_name is defined
+        - (win_pkg is skipped or win_pkg is not defined)
+      register: choco_result
+      check_mode: "{{ vmr_dry_run | bool }}"
+      failed_when: false
+      changed_when: choco_result.changed | default(false)
+
+    - name: Update app via snap (Ubuntu)
+      community.general.snap:
+        name: "{{ app_name }}"
+        state: present
+        channel: "{{ snap_channel | default(omit) }}"
+        classic: "{{ snap_classic | default(omit) }}"
+      when:
+        - ansible_os_family == "Debian"
+        - app_name is defined
+      become: true
+      register: snap_result
+      check_mode: "{{ vmr_dry_run | bool }}"
+      failed_when: false
+      changed_when: snap_result.changed | default(false)
+
+    - name: Update app via apt package (Linux fallback)
+      ansible.builtin.apt:
+        name: "{{ app_name }}{{ '=' + targetVersion if targetVersion is defined else '' }}"
+        state: present
+        allow_downgrade: true
+      when:
+        - ansible_os_family == "Debian"
+        - app_name is defined
+        - snap_result is skipped or snap_result.failed | default(false)
+      become: true
+      register: apt_result
+      check_mode: "{{ vmr_dry_run | bool }}"
+      changed_when: apt_result.changed | default(false)
+
+    - name: Update app via yum package (RedHat fallback)
+      ansible.builtin.yum:
+        name: "{{ app_name }}{{ '-' + targetVersion if targetVersion is defined else '' }}"
+        state: present
+      when:
+        - ansible_os_family == "RedHat"
+        - app_name is defined
+        - snap_result is skipped or app_name not in ['chrome','chromium']
+      register: yum_result
+      check_mode: "{{ vmr_dry_run | bool }}"
+      failed_when: false
+
+    - name: Postcheck
+      ansible.builtin.include_role:
+        name: vmr_postcheck
+      vars:
+        vmr_dry_run: "{{ vmr_dry_run }}"
+        pkg: "{{ app_name | default(omit) }}"
+        targetVersion: "{{ targetVersion | default(omit) }}"
+        vmr_task_id: "{{ vmr_task_id | default(omit) }}"

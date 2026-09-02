@@ -1,0 +1,30 @@
+---
+# vmr_common — shared vars, logging, evidence stub
+# Called implicitly by vmr_precheck/postcheck; also usable directly.
+- name: Ensure VMR log directory (Linux)
+  ansible.builtin.file:
+    path: /var/log/vmr
+    state: directory
+    mode: "0755"
+  when: ansible_os_family != "Windows"
+  changed_when: false
+  failed_when: false
+
+- name: Ensure VMR log directory (Windows)
+  ansible.windows.win_file:
+    path: C:\ProgramData\VMR\logs
+    state: directory
+  when: ansible_os_family == "Windows"
+  changed_when: false
+  failed_when: false
+
+- name: Record VMR play start
+  ansible.builtin.debug:
+    msg: "VMR common — host={{ inventory_hostname }} group={{ group_names | default([]) | join(',') }} play={{ ansible_play_name | default('vmr') }}"
+  changed_when: false
+
+- name: Set VMR facts
+  ansible.builtin.set_fact:
+    vmr_limit: "{{ vmr_limit | default('all') }}"
+    vmr_dry_run: "{{ dryRun | default(vmr_dry_run | default(false)) }}"
+  changed_when: false

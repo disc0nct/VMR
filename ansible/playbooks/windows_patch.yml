@@ -1,0 +1,75 @@
+---
+# VMR Windows Patch — F06 (idempotent, check_mode dryRun, reboot controlled)
+# Hosts via VMR inventory (limit = hostname or group). Pre/post via roles.
+# Idempotence: win_updates only installs missing KBs; changed_when on installed_update_count; reboot only if reboot_required.
+# Usage:
+#   ansible-playbook playbooks/windows_patch.yml -e "vmr_limit=WKS-012 kb=KB5034441"
+#   ansible-playbook playbooks/windows_patch.yml -e "vmr_limit=WKS-012 dryRun=true" --check
+- name: Windows Patch – VMR (F06)
+  hosts: "{{ vmr_limit | default('all') }}"
+  gather_facts: true
+  vars:
+    kb: "{{ kb | default(omit) }}"
+    vmr_dry_run: "{{ dryRun | default(false) }}"
+    vmr_task_id: "{{ vmr_task_id | default(omit) }}"
+  tasks:
+    - name: Precheck via vmr_precheck role
+      ansible.builtin.include_role:
+        name: vmr_precheck
+      vars:
+        vmr_dry_run: "{{ vmr_dry_run }}"
+        minDiskMb: "{{ minDiskMb | default(500) }}"
+
+    - name: Dry-run notice
+      ansible.builtin.debug:
+        msg: "DRY-RUN active — check_mode enabled, no changes will be applied"
+      when: vmr_dry_run | bool
+      changed_when: false
+
+    - name: Install specific KB via win_updates (whitelist)
+      ansible.windows.win_updates:
+        category_names:
+          - SecurityUpdates
+          - CriticalUpdates
+        whitelist:
+          - "{{ kb }}"
+        state: installed
+        reboot: false
+      register: upd
+      when:
+        - kb is defined
+        - kb != ""
+      check_mode: "{{ vmr_dry_run | bool }}"
+      changed_when: upd.installed_update_count is defined and upd.installed_update_count | int > 0
+      failed_when: false
+
+    - name: Install all pending security updates (no KB specified)
+      ansible.windows.win_updates:
+        category_names:
+          - SecurityUpdates
+          - CriticalUpdates
+        state: installed
+        reboot: false
+      register: upd_all
+      when: kb is not defined or kb == ""
+      check_mode: "{{ vmr_dry_run | bool }}"
+      changed_when: upd_all.installed_update_count is defined and upd_all.installed_update_count | int > 0
+      failed_when: false
+
+    - name: Controlled reboot if required
+      ansible.windows.win_reboot:
+        reboot_timeout: 600
+        connect_timeout: 60
+        test_command: whoami.exe
+      when:
+        - not (vmr_dry_run | bool)
+        - ((upd.reboot_required | default(false)) or (upd_all.reboot_required | default(false)))
+
+    - name: Postcheck version
+      ansible.builtin.include_role:
+        name: vmr_postcheck
+      vars:
+        vmr_dry_run: "{{ vmr_dry_run }}"
+        kb: "{{ kb | default(omit) }}"
+        pkg: "{{ kb | default(omit) }}"
+        vmr_task_id: "{{ vmr_task_id | default(omit) }}"

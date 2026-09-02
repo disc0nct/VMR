@@ -394,3 +394,35 @@ export async function createGlpiTicket(payload: any): Promise<{ id: number | str
   await dispatch('ticket.created', { id, payload, url, provider: 'glpi' }).catch(() => {});
   return { id, url, real: false, stub: true };
 }
+
+// AWX — bridge: forward remediation events to AWX when AWX_URL set, else stub (air-gapped)
+// This keeps Windows sqlite fallback and no mandatory Docker for dev.
+export async function dispatchToAWX(opts: { playbook: string; limit: string; extraVars: Record<string, any>; templateId?: string | number }): Promise<{ stub: boolean; jobId: string; url?: string; provider: string }> {
+  try {
+    const { triggerAwxJob } = await import('../remediation/awx.js');
+    const r = await triggerAwxJob(opts);
+    const provider = r.stub ? 'awx-stub' : 'awx';
+    // log via dispatchLog for hub UI parity
+    pushLog({
+      id: 'awx_' + Date.now().toString(36),
+      event: 'remediation.awx_dispatched',
+      timestamp: new Date().toISOString(),
+      provider,
+      url: r.url || process.env.AWX_URL || 'awx://stub',
+      format: 'AWX',
+      status: (r as any).status || 200,
+      ok: (r as any).ok ?? true,
+      latencyMs: 1,
+    });
+    logger.info({ playbook: opts.playbook, limit: opts.limit, jobId: r.jobId, stub: r.stub }, 'AWX dispatch via dispatcher');
+    // also emit generic dispatch for audit trail
+    await dispatch('remediation.awx_dispatched', { playbook: opts.playbook, limit: opts.limit, jobId: r.jobId, stub: r.stub, provider }).catch(() => {});
+    return { ...r, provider };
+  } catch (e: any) {
+    logger.warn({ err: String(e).slice(0, 200) }, 'AWX dispatcher failed');
+    return { stub: true, jobId: `awx-error-${Date.now()}`, provider: 'awx-error' };
+  }
+}
+
+// Alias for playbookTrigger binding used by policy/routes.ts
+export const awxBridge = dispatchToAWX;

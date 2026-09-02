@@ -93,3 +93,66 @@ policyRouter.delete('/:id', async (req, res) => {
   if (!data) return res.status(404).json({ error: 'Not found' });
   res.json(data);
 });
+
+// --- AWX playbookTrigger binding (F06) ---
+// Binds policy orchestrator config to AWX bridge so that remediation schedule can switch
+// between agent push and AWX dispatch based on policy.configJson.orchestrator==="awx".
+// Endpoints:
+//   POST /policies/:id/trigger — manually launch a playbook via AWX (or stub) for a limit.
+//   GET  /policies/orchestrator/status — report AWX stub vs real (AWX_URL)
+policyRouter.get('/orchestrator/status', async (_req, res) => {
+  const awxUrl = process.env.AWX_URL || null;
+  res.json({
+    orchestrator: awxUrl ? 'awx' : 'agent',
+    stub: !awxUrl,
+    awxUrl,
+    awxTemplateId: process.env.AWX_TEMPLATE_ID || process.env.AWX_JOB_TEMPLATE_ID || null,
+    message: awxUrl ? 'AWX configured' : 'AWX stub (set AWX_URL/AWX_TOKEN to enable)',
+  });
+});
+
+policyRouter.post('/:id/trigger', async (req, res) => {
+  const found = await withDb(async () => {
+    const p: any = await prisma.policy.findUnique({ where: { id: req.params.id } });
+    if (!p) return null;
+    return { ...p, configJson: parseJsonField(p.configJson) };
+  }, async () => {
+    const p = policies.find(x => x.id === req.params.id);
+    return p ? { ...p } : null;
+  });
+  if (!found) return res.status(404).json({ error: 'Policy not found' });
+
+  // Resolve playbook/vars from request or policy configJson
+  const playbook = req.body.playbook || (found as any).configJson?.playbook || (found as any).configJson?.playbookFile || 'windows_patch.yml';
+  const limit = req.body.limit || req.body.vmr_limit || req.body.hostname || 'all';
+  const extraVars = req.body.extraVars || req.body.vars || (found as any).configJson?.extraVars || {};
+  const templateId = req.body.templateId || (found as any).configJson?.templateId || process.env.AWX_TEMPLATE_ID || undefined;
+
+  // Dynamic import to avoid cycle; playbookTrigger is the binding point used by remediation schedule
+  try {
+    const { triggerAwxJob } = await import('../remediation/awx.js');
+    const result = await triggerAwxJob({ playbook, limit, extraVars: extraVars as any, templateId });
+    // Audit hook
+    try {
+      const a: any = await import('../audit/routes.js');
+      await a.appendAudit({ action: 'policy.playbook_triggered', targetType: 'policy', targetId: found.id, afterJson: { playbook, limit, jobId: result.jobId, stub: result.stub } });
+    } catch {}
+    res.json({ policyId: found.id, playbook, limit, ...result, triggered: true });
+  } catch (e: any) {
+    res.status(500).json({ error: 'playbookTrigger failed', detail: String(e).slice(0, 400) });
+  }
+});
+
+// Export helper for remediation to resolve orchestrator without import cycle
+export function getOrchestratorConfig(): { enabled: boolean; orchestrator: string | null; templateId?: string | number } {
+  const awx = policies.find(p => (p.configJson as any)?.orchestrator?.toLowerCase?.() === 'awx');
+  if (awx) return { enabled: !!awx.enabled, orchestrator: 'awx', templateId: (awx.configJson as any)?.templateId };
+  if (process.env.AWX_URL) return { enabled: true, orchestrator: 'awx', templateId: (process.env.AWX_TEMPLATE_ID as any) };
+  return { enabled: false, orchestrator: null };
+}
+
+// Alias per spec naming
+export const playbookTrigger = async (opts: { playbook: string; limit: string; extraVars: Record<string, any>; templateId?: string | number }) => {
+  const { triggerAwxJob } = await import('../remediation/awx.js');
+  return triggerAwxJob(opts);
+};

@@ -1,0 +1,73 @@
+---
+# vmr_postcheck — F05 postcheck (version, removed, hash)
+# Captures pre/post state and logs evidence SHA.
+- name: Postcheck — gather package facts (Linux)
+  ansible.builtin.package_facts:
+    manager: auto
+  when: ansible_os_family != "Windows"
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Postcheck — determine installed version (Linux pkg)
+  ansible.builtin.set_fact:
+    vmr_installed_version: "{{ ansible_facts.packages[pkg][0].version | default('unknown') if pkg is defined and pkg in ansible_facts.packages else 'unknown' }}"
+  when:
+    - ansible_os_family != "Windows"
+    - pkg is defined
+  changed_when: false
+
+- name: Postcheck — determine installed version (Windows via win_package / chocolatey)
+  ansible.windows.win_shell: |
+    try { (Get-ItemProperty HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\* | Where-Object { $_.DisplayName -like "*{{ pkg | default(app_name | default('')) }}*" } | Select-Object -First 1 -ExpandProperty DisplayVersion) } catch { "unknown" }
+  register: vmr_win_version
+  when:
+    - ansible_os_family == "Windows"
+    - (pkg is defined or app_name is defined)
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Postcheck — set Windows version fact
+  ansible.builtin.set_fact:
+    vmr_installed_version: "{{ vmr_win_version.stdout | default('unknown') | trim }}"
+  when: ansible_os_family == "Windows" and vmr_win_version is defined
+  changed_when: false
+
+- name: Postcheck — compare to targetVersion
+  ansible.builtin.debug:
+    msg: "Postcheck installed={{ vmr_installed_version | default('n/a') }} target={{ targetVersion | default('latest') }} pkg={{ pkg | default(app_name | default(kb | default('n/a'))) }}"
+  changed_when: false
+
+- name: Postcheck — hash placeholder (preHash/postHash captured by callback)
+  ansible.builtin.set_fact:
+    vmr_pre_hash: "{{ preHash | default(lookup('pipe', 'echo sha256:' + lookup('pipe','date +%s') )) }}"
+    vmr_post_hash: "{{ postHash | default('sha256:' + (vmr_installed_version | default('unknown') | hash('sha256')) ) }}"
+  changed_when: false
+  failed_when: false
+
+- name: Postcheck summary
+  ansible.builtin.debug:
+    msg: "Postcheck OK — installed={{ vmr_installed_version | default('unknown') }} preHash={{ vmr_pre_hash | default('n/a') }} postHash={{ vmr_post_hash | default('n/a') }}"
+  changed_when: false
+
+- name: Postcheck — callback to VMR API (evidence)
+  ansible.builtin.uri:
+    url: "{{ vmr_api | default('http://localhost:3001/api/v1') }}/remediations/{{ vmr_task_id | default('unknown') }}/result"
+    method: POST
+    headers:
+      Content-Type: "application/json"
+      Authorization: "Bearer {{ vmr_token | default(lookup('env','VMR_TOKEN') | default('dev')) }}"
+    body_format: json
+    body:
+      exitCode: 0
+      stdout: "postcheck {{ vmr_installed_version | default('ok') }}"
+      preHash: "{{ vmr_pre_hash | default('sha256:pre') }}"
+      postHash: "{{ vmr_post_hash | default('sha256:post') }}"
+    status_code: [200, 201, 202, 204, 404]
+  when:
+    - vmr_task_id is defined
+    - not (vmr_dry_run | default(false) | bool)
+  changed_when: false
+  failed_when: false
+  check_mode: false

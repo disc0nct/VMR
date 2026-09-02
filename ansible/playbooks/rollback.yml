@@ -1,0 +1,112 @@
+---
+# VMR Rollback — F09 (wusa /uninstall | yum history undo | apt downgrade | snap revert)
+# Idempotent: only reverts if previous version / history exists; failed_when false so rerun safe.
+# Usage:
+#   ansible-playbook playbooks/rollback.yml -e "vmr_limit=WKS-012 kb=KB5034441"
+#   ansible-playbook playbooks/rollback.yml -e "vmr_limit=ubuntu-web01 pkg=openssl targetVersion=3.0.2"
+#   ansible-playbook playbooks/rollback.yml -e "vmr_limit=ubuntu-web01 pkg=chromium"  # snap revert
+- name: Rollback – VMR (F09)
+  hosts: "{{ vmr_limit | default('all') }}"
+  become: true
+  gather_facts: true
+  vars:
+    kb: "{{ kb | default(omit) }}"
+    pkg: "{{ pkg | default(omit) }}"
+    targetVersion: "{{ targetVersion | default(oldVersion | default(omit)) }}"
+    vmr_dry_run: "{{ dryRun | default(false) }}"
+    vmr_task_id: "{{ vmr_task_id | default(omit) }}"
+  tasks:
+    - name: Precheck before rollback
+      ansible.builtin.include_role:
+        name: vmr_precheck
+      vars:
+        vmr_dry_run: "{{ vmr_dry_run }}"
+
+    - name: Dry-run notice (rollback)
+      ansible.builtin.debug:
+        msg: "DRY-RUN — rollback {{ kb | default(pkg | default('snapshot')) }}"
+      when: vmr_dry_run | bool
+      changed_when: false
+
+    - name: Rollback Windows KB via wusa
+      ansible.windows.win_shell: |
+        $kb = "{{ kb | regex_replace('^KB', '') | regex_replace('^kb:', '') }}"
+        wusa /uninstall /kb:$kb /quiet /norestart
+        exit $LASTEXITCODE
+      when:
+        - ansible_os_family == "Windows"
+        - kb is defined
+        - kb != ""
+      register: wusa_rollback
+      changed_when: wusa_rollback.rc == 0
+      failed_when: false
+      check_mode: "{{ vmr_dry_run | bool }}"
+
+    - name: Rollback Windows KB fallback via PowerShell (uninstall hotfix)
+      ansible.windows.win_shell: |
+        wusa /uninstall /kb:{{ kb | regex_replace('^KB','') }} /quiet /norestart; exit 0
+      when:
+        - ansible_os_family == "Windows"
+        - kb is defined
+        - wusa_rollback.rc is defined and wusa_rollback.rc != 0
+        - not (vmr_dry_run | bool)
+      changed_when: false
+      failed_when: false
+
+    - name: Rollback via yum history undo (RedHat)
+      ansible.builtin.shell: "yum history undo last -y 2>&1 || dnf history undo last -y 2>&1 || echo 'no yum history'"
+      when:
+        - ansible_os_family == "RedHat"
+        - pkg is defined
+        - pkg != ""
+      register: yum_rollback
+      changed_when: yum_rollback.rc == 0
+      failed_when: false
+      check_mode: "{{ vmr_dry_run | bool }}"
+
+    - name: Rollback via apt downgrade (Debian)
+      ansible.builtin.apt:
+        name: "{{ pkg }}={{ targetVersion }}"
+        state: present
+        allow_downgrade: true
+      when:
+        - ansible_os_family == "Debian"
+        - pkg is defined
+        - pkg != ""
+        - targetVersion is defined
+        - targetVersion != ""
+      register: apt_rollback
+      check_mode: "{{ vmr_dry_run | bool }}"
+      changed_when: apt_rollback.changed | default(false)
+      failed_when: false
+
+    - name: Snap revert (Debian — snap package)
+      ansible.builtin.shell: "snap revert {{ pkg }} 2>&1 || echo 'snap revert not applicable for {{ pkg }}'"
+      when:
+        - ansible_os_family == "Debian"
+        - pkg is defined
+        - pkg != ""
+        - (apt_rollback is skipped or apt_rollback.failed | default(false) or apt_rollback is not defined)
+      register: snap_rollback
+      changed_when: snap_rollback.rc == 0
+      failed_when: false
+      become: true
+      check_mode: "{{ vmr_dry_run | bool }}"
+
+    - name: Rollback — generic snapshot restore (fallback)
+      ansible.builtin.debug:
+        msg: "Rollback generic — restoring snapshot for {{ pkg | default(kb | default('task')) }} to {{ targetVersion | default('preState') }}"
+      when:
+        - pkg is not defined or pkg == ""
+        - kb is not defined or kb == ""
+      changed_when: false
+
+    - name: Postcheck after rollback
+      ansible.builtin.include_role:
+        name: vmr_postcheck
+      vars:
+        vmr_dry_run: "{{ vmr_dry_run }}"
+        pkg: "{{ pkg | default(omit) }}"
+        targetVersion: "{{ targetVersion | default(omit) }}"
+        kb: "{{ kb | default(omit) }}"
+        vmr_task_id: "{{ vmr_task_id | default(omit) }}"
