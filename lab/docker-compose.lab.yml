@@ -1,0 +1,200 @@
+# VMR Lab — Isolated vulnerable fixtures + detection bridges
+# ------------------------------------------------------------
+# ISOLATION WARNING: This compose defines INTENTIONALLY VULNERABLE services
+# and fixtures for lab/demo only. Never connect to production.
+# Network: private 192.168.56.0/24 (Vagrant) + isolated bridge network for lab services.
+# Profiles: all lab services use profiles: ["lab-full"] so that the default
+# `docker compose up` remains just postgres + backend + frontend.
+# Run lab stack with:
+#   docker compose -f lab/docker-compose.lab.yml --profile lab-full up
+#   or
+#   docker compose --profile lab-full config   # validate
+#
+# Global Constraints: Windows-native path keeps working (DATABASE_URL=file:./dev.db),
+# no hard dependency on S3/MinIO, lab services are optional.
+services:
+  # Greenbone OpenVAS Scanner (GVM) — vulnerability detection
+  gvm:
+    image: greenbone/openvas-scanner:23
+    profiles: ["lab-full"]
+    container_name: vmr-lab-gvm
+    restart: unless-stopped
+    environment:
+      - MASTER_HOST=gvm
+      - DB_HOST=postgres
+      - GVMD_ARGS=--listen=0.0.0.0 --port=9392
+    ports:
+      - "9392:9392"
+    volumes:
+      - gvm_data:/var/lib/openvas
+    networks:
+      - vmr_lab
+      - vmr_isolated
+    healthcheck:
+      test: ["CMD-SHELL", "gvm --version || exit 1"]
+      interval: 30s
+      retries: 5
+
+  # Wazuh Manager — SIEM / IDS (lab)
+  wazuh-manager:
+    image: wazuh/wazuh-manager:4.8.0
+    profiles: ["lab-full"]
+    container_name: vmr-lab-wazuh
+    restart: unless-stopped
+    environment:
+      - INDEXER_URL=https://wazuh-indexer:9200
+      - FILEBEAT_SSL_VERIFICATION_MODE=none
+    ports:
+      - "1514:1514"
+      - "1515:1515"
+      - "55000:55000"
+    volumes:
+      - wazuh_data:/var/ossec/data
+    networks:
+      - vmr_lab
+      - vmr_isolated
+
+  wazuh-indexer:
+    image: wazuh/wazuh-indexer:4.8.0
+    profiles: ["lab-full"]
+    container_name: vmr-lab-wazuh-indexer
+    environment:
+      - discovery.type=single-node
+      - bootstrap.memory_lock=true
+      - "OPENSEARCH_JAVA_OPTS=-Xms512m -Xmx512m"
+    ports:
+      - "9200:9200"
+    volumes:
+      - wazuh_indexer_data:/var/lib/wazuh-indexer
+    networks:
+      - vmr_lab
+
+  wazuh-dashboard:
+    image: wazuh/wazuh-dashboard:4.8.0
+    profiles: ["lab-full"]
+    container_name: vmr-lab-wazuh-dashboard
+    ports:
+      - "443:5601"
+    environment:
+      - INDEXER_USERNAME=admin
+      - INDEXER_PASSWORD=SecretPassword
+      - WAZUH_API_URL=https://wazuh-manager
+    networks:
+      - vmr_lab
+
+  # OCS Inventory — asset discovery / inventory
+  ocsinventory:
+    image: ocsinventory/ocsinventory-docker-image:2.12
+    profiles: ["lab-full"]
+    container_name: vmr-lab-ocs
+    restart: unless-stopped
+    environment:
+      - OCS_DB_SERVER=ocs_db
+      - OCS_DB_USER=ocs
+      - OCS_DB_PASS=ocs
+      - OCS_DB_NAME=ocsweb
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ocs_data:/var/lib/ocsinventory-reports
+    depends_on:
+      - ocs_db
+    networks:
+      - vmr_lab
+      - vmr_isolated
+
+  ocs_db:
+    image: mysql:8.0
+    profiles: ["lab-full"]
+    container_name: vmr-lab-ocs-db
+    environment:
+      - MYSQL_ROOT_PASSWORD=ocs_root
+      - MYSQL_DATABASE=ocsweb
+      - MYSQL_USER=ocs
+      - MYSQL_PASSWORD=ocs
+    volumes:
+      - ocs_db_data:/var/lib/mysql
+    networks:
+      - vmr_lab
+
+  # GLPI — asset / ticketing (CMDB)
+  glpi:
+    image: diouxx/glpi:10
+    profiles: ["lab-full"]
+    container_name: vmr-lab-glpi
+    restart: unless-stopped
+    environment:
+      - TIMEZONE=Europe/Paris
+      - MYSQL_HOST=glpi_db
+      - MYSQL_DATABASE=glpi
+      - MYSQL_USER=glpi
+      - MYSQL_PASSWORD=glpi
+    ports:
+      - "8080:80"
+    volumes:
+      - glpi_data:/var/www/html/files
+    depends_on:
+      - glpi_db
+    networks:
+      - vmr_lab
+      - vmr_isolated
+
+  glpi_db:
+    image: mysql:8.0
+    profiles: ["lab-full"]
+    container_name: vmr-lab-glpi-db
+    environment:
+      - MYSQL_ROOT_PASSWORD=glpi_root
+      - MYSQL_DATABASE=glpi
+      - MYSQL_USER=glpi
+      - MYSQL_PASSWORD=glpi
+    volumes:
+      - glpi_db_data:/var/lib/mysql
+    networks:
+      - vmr_lab
+
+  # Grafana — dashboards / reporting
+  grafana:
+    image: grafana/grafana:10.4.0
+    profiles: ["lab-full"]
+    container_name: vmr-lab-grafana
+    restart: unless-stopped
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=vmr_lab
+      - GF_USERS_ALLOW_SIGN_UP=false
+    ports:
+      - "3002:3000"
+    volumes:
+      - grafana_data:/var/lib/grafana
+    networks:
+      - vmr_lab
+      - vmr_isolated
+
+networks:
+  vmr_lab:
+    name: vmr_lab
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 192.168.56.0/24
+          gateway: 192.168.56.1
+  # Isolated lab network — no route to host prod; Vagrant VMs also on 192.168.56.0/24
+  vmr_isolated:
+    name: vmr_isolated
+    driver: bridge
+    internal: false
+    ipam:
+      config:
+        - subnet: 192.168.57.0/24
+
+volumes:
+  gvm_data: {}
+  wazuh_data: {}
+  wazuh_indexer_data: {}
+  ocs_data: {}
+  ocs_db_data: {}
+  glpi_data: {}
+  glpi_db_data: {}
+  grafana_data: {}

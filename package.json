@@ -3,7 +3,12 @@
   "private": true,
   "version": "0.1.0",
   "description": "Vulnerability Management & Remediation Platform — On-Prem",
-  "workspaces": ["backend", "frontend", "agent/supervisor", "shared"],
+  "workspaces": [
+    "backend",
+    "frontend",
+    "agent/supervisor",
+    "shared"
+  ],
   "scripts": {
     "dev": "docker compose up --build",
     "dev:backend": "npm --workspace backend run dev",
@@ -13,5 +18,10 @@
     "test": "npm --workspaces run test",
     "intel:import": "node backend/dist/cli/intel-import.js"
   },
-  "engines": { "node": ">=20" }
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "@vitest/coverage-v8": "^4.1.11"
+  }
 }

@@ -1,0 +1,86 @@
+# -*- mode: ruby -*-
+# vi: set ft=ruby :
+# VMR Lab — Vulnerable Fixtures (Isolated)
+# ------------------------------------------------------------
+# WARNING: INTENTIONALLY VULNERABLE — ONLY FOR ISOLATED LAB
+# Network: private_network 192.168.56.0/24 (host-only, no NAT to prod)
+# Do not bridge to production. Destroy after demo: `vagrant destroy -f`
+# This file provisions 3 VMs with intentionally old/vulnerable packages
+# to demonstrate detection (F01) and remediation (F06) via VMR.
+#
+# Required versions (as fixtures):
+#   openssl 3.0.2-0ubuntu1.12 (Ubuntu 22.04) — CVE-2024-4603 etc.
+#   xz-utils 5.4.1 — CVE-2024-3094 demo
+#   nginx 1.18.0 — CVE-2023-44487 (HTTP/2 Rapid Reset)
+#   chrome 120.0.0.0 + 7zip 22.01 on Windows — old app vulns
+#
+# Usage:
+#   vagrant up ubuntu-vuln ubuntu-vuln2 win11-vuln
+#   vagrant provision ubuntu-vuln --provision-with shell
+# ------------------------------------------------------------
+
+Vagrant.configure("2") do |config|
+  # Global isolation: no public_network, only host-only private_network 192.168.56.0/24
+  config.vm.provider "virtualbox" do |vb|
+    vb.memory = 2048
+    vb.cpus = 2
+    vb.gui = false
+  end
+
+  # ── Ubuntu vulnerable VM 1 ─────────────────────────────────────
+  config.vm.define "ubuntu-vuln" do |node|
+    node.vm.box = "ubuntu/jammy64"
+    node.vm.hostname = "ubuntu-vuln"
+    # Isolated private network — 192.168.56.10/24 host-only
+    node.vm.network "private_network", ip: "192.168.56.10", netmask: "255.255.255.0", virtualbox__intnet: false
+    node.vm.provider "virtualbox" do |vb|
+      vb.name = "vmr-ubuntu-vuln"
+      vb.memory = 2048
+    end
+    # Provision intentionally vulnerable packages (apt pin)
+    node.vm.provision "shell", path: "vulnerable/provision-ubuntu.sh", args: "ubuntu-vuln"
+    # Also copy VMR agent (optional) — commented, air-gapped lab uses manual enroll
+    # node.vm.provision "shell", inline: "curl -k https://192.168.56.1:3001/api/v1/agent/install.sh | bash -s -- --server https://192.168.56.1:3001"
+  end
+
+  # ── Ubuntu vulnerable VM 2 (second fixture, same vulns, different group) ──
+  config.vm.define "ubuntu-vuln2" do |node|
+    node.vm.box = "ubuntu/jammy64"
+    node.vm.hostname = "ubuntu-vuln2"
+    node.vm.network "private_network", ip: "192.168.56.11", netmask: "255.255.255.0"
+    node.vm.provider "virtualbox" do |vb|
+      vb.name = "vmr-ubuntu-vuln2"
+      vb.memory = 2048
+    end
+    node.vm.provision "shell", path: "vulnerable/provision-ubuntu.sh", args: "ubuntu-vuln2"
+  end
+
+  # ── Windows 11 vulnerable VM ───────────────────────────────────
+  config.vm.define "win11-vuln" do |node|
+    node.vm.box = "gusztavvargadr/windows-11"
+    node.vm.hostname = "win11-vuln"
+    node.vm.network "private_network", ip: "192.168.56.12", netmask: "255.255.255.0"
+    node.vm.provider "virtualbox" do |vb|
+      vb.name = "vmr-win11-vuln"
+      vb.memory = 4096
+      vb.cpus = 2
+    end
+    # WinRM communicator for provisioning
+    node.vm.communicator = "winrm"
+    node.winrm.username = "vagrant"
+    node.winrm.password = "vagrant"
+    node.winrm.transport = :plaintext
+    node.winrm.basic_auth_only = true
+    # Provision via PowerShell — installs old 7zip/chrome (vuln demo)
+    node.vm.provision "shell", privileged: true, path: "vulnerable/provision-win11.ps1"
+  end
+
+  # Post-up message
+  config.vm.post_up_message = <<-MSG
+    VMR Lab VMs up on isolated 192.168.56.0/24:
+      ubuntu-vuln  -> 192.168.56.10  (openssl 3.0.2-0ubuntu1.12, xz-utils 5.4.1, nginx 1.18.0)
+      ubuntu-vuln2 -> 192.168.56.11  (same fixtures, group servers-2)
+      win11-vuln   -> 192.168.56.12  (7zip 22.01, Chrome 120)
+    WARNING: Intentionally vulnerable — isolated lab only. Do NOT expose to internet/prod.
+  MSG
+end

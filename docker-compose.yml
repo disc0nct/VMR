@@ -2,6 +2,11 @@
 # Secrets/passwords are interpolated from a local .env file (auto-loaded by docker compose).
 # The setup script (setup-onprem.sh) writes that .env with strong random values.
 # Safe defaults are provided so `docker compose up` also works standalone (dev only).
+# Lab services (gvm, wazuh, ocsinventory, glpi, grafana) are isolated in lab/docker-compose.lab.yml
+# with profiles: ["lab-full"] — default `docker compose up` is pg+backend+frontend only.
+# Lab network is private 192.168.56.0/24 (Vagrant host-only, see lab/Vagrantfile).
+# Run lab: docker compose -f lab/docker-compose.lab.yml --profile lab-full up
+# Windows-native dev keeps working without Docker: DATABASE_URL=file:./dev.db, npm run dev (0 mandatory Docker).
 services:
   postgres:
     image: postgres:16-alpine
