@@ -63,7 +63,9 @@ app.get('/api/v1/health', (_req, res) => res.json({ status: 'ok' }));
 
 // --- AUTH GUARD: all writes require JWT + RBAC; agent endpoints use device identity; GETs public unless VMR_PUBLIC_READ=false ---
 // Agent-facing paths (device identity via enroll token / device id, no user JWT):
-const agentPath = /^\/api\/v1\/(agents\/[^/]+\/(heartbeat|inventory)|enroll($|\/)|agent\/)/;
+// agents/<id>/(heartbeat|inventory|result) — result is the agent's command-report endpoint
+// and remediations/<id>/result is its alias (agent posts there per shared protocol)
+const agentPath = /^\/api\/v1\/(agents\/[^/]+\/(heartbeat|inventory|result)|remediations\/[^/]+\/result($|\?)|enroll($|\/)|agent\/)/;
 // Auth routes (login, enroll-token) are pre-auth by design:
 const authPath = /^\/api\/v1\/auth\/(login|enroll-token|enroll($|\/))/;
 const PUBLIC_READ = process.env.VMR_PUBLIC_READ !== 'false'; // dev default: reads open, writes locked
@@ -74,8 +76,8 @@ app.use('/api/v1', async (req: any, res, next) => {
   const url = req.originalUrl || req.url;
   if (agentPath.test(url)) {
     // F09 mTLS: require valid X-VMR-Cert-Fingerprint header checked against Device.certFingerprint (fail-closed only if exists)
-    const fpHeader = (req.headers['x-vmr-cert-fingerprint'] as string) || (req.headers['x-vmr-cert-fingerprint'.toLowerCase()] as string) || '';
-    const devMatch = url.match(/\/agents\/([^\/\?]+)\/(heartbeat|inventory)/) || url.match(/\/devices\/([^\/\?]+)\/inventory/);
+    const fpHeader = (req.headers['x-vmr-cert-fingerprint'] as string) || '';
+    const devMatch = url.match(/\/agents\/([^\/\?]+)\/(heartbeat|inventory|result)/) || url.match(/\/devices\/([^\/\?]+)\/inventory/) || url.match(/\/remediations\/([^\/\?]+)\/result/);
     if (devMatch) {
       const deviceId = devMatch[1];
       if (deviceId && deviceId !== 'enroll' && deviceId !== 'agent' && deviceId !== 'enroll-token') {
