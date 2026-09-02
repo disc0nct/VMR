@@ -1,49 +1,65 @@
 "use client";
 import { useEffect, useState } from "react";
+import { Shell, PageHeader, Content } from "../../components/shell";
+import { Card, Badge, Skeleton, EmptyState } from "../../components/ui";
 import { ThemeToggle } from "../../components/theme-toggle";
+
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
 
 export default function AuditPage() {
   const [events, setEvents] = useState<any[]>([]);
   const [chainValid, setChainValid] = useState<boolean>(true);
   const [filter, setFilter] = useState<string>("");
+  const [loading, setLoading] = useState(true);
   useEffect(() => {
-    const url = filter ? `${API}/audit?` + new URLSearchParams({ action: filter }) : `${API}/audit`;
-    fetch(url).then(r=>r.json()).then(d=>{ setEvents(d.events||[]); setChainValid(d.chainValid); }).catch(()=>{});
+    setLoading(true);
+    const url = filter ? `${API}/audit?${new URLSearchParams({ action: filter })}` : `${API}/audit`;
+    fetch(url).then(r => r.json()).then(d => { setEvents(d.events || []); setChainValid(d.chainValid); }).catch(() => {}).finally(() => setLoading(false));
   }, [filter]);
 
   return (
-    <div className="min-h-screen bg-slate0 text-stone0 p-4 lg:p-6 space-y-4">
-      <div className="flex justify-between items-center"><a href="/" className="mono text-xs text-teal0 hover:underline">← Back</a><ThemeToggle /></div>
-      <div className="border border-slate2 rounded-lg bg-slate1 p-4 flex flex-wrap gap-3 items-center">
-        <div className="display text-lg font-bold">AUDIT CHAIN <span className="mono text-xs bg-slate2 px-1.5 py-0.5 rounded">{events.length} events</span></div>
-        <span className={`mono text-xs px-2 py-1 rounded ${chainValid?'bg-teal0 text-slate0':'bg-vermilion text-white'}`}>{chainValid ? 'CHAIN VALID ✓' : 'CHAIN BROKEN ✗'}</span>
-        <span className="mono text-xs text-white/40">{'hash-chained: h_n = sha256(h_{n-1} || event)'}</span>
-        <div className="ml-auto flex gap-2 mono text-xs">
-          <button onClick={()=>setFilter("")} className={`px-2 py-1 rounded border ${!filter?'bg-teal0 text-slate0':'border-slate2'}`}>All</button>
-          <button onClick={()=>setFilter("remediation.approved")} className={`px-2 py-1 rounded border ${filter==='remediation.approved'?'bg-teal0 text-slate0':'border-slate2'}`}>Approvals</button>
-          <button onClick={()=>setFilter("device.enrolled")} className={`px-2 py-1 rounded border ${filter==='device.enrolled'?'bg-teal0 text-slate0':'border-slate2'}`}>Enroll</button>
+    <Shell active="/audit">
+      <PageHeader title="Audit Trail" subtitle="Immutable hash-chained event log — h_n = sha256(h_{n-1} || event)"
+        actions={
+          <div className="flex items-center gap-2">
+            <Badge variant={chainValid ? "success" : "danger"}>{chainValid ? "CHAIN VALID" : "CHAIN BROKEN"}</Badge>
+            <ThemeToggle />
+          </div>
+        } />
+      <Content>
+        <div className="flex gap-1.5 flex-wrap">
+          {[["", "All"], ["remediation.approved", "Approvals"], ["device.enrolled", "Enrollment"], ["finding.discovered", "Discovery"]].map(([v, label]) => (
+            <button key={v} onClick={() => setFilter(v)}
+              className={`px-2.5 py-1 rounded-md text-xs font-medium ${filter === v ? "bg-accent text-white" : "border border-[var(--border-default)] text-text-secondary hover:bg-surface-hover"}`}>
+              {label}
+            </button>
+          ))}
         </div>
-      </div>
 
-      <div className="border border-slate2 rounded-lg bg-slate1 overflow-hidden">
-        <div className="overflow-auto max-h-[70vh]">
-          <table className="w-full mono text-xs">
-            <thead className="sticky top-0 bg-slate1 text-white/40"><tr><th className="text-left px-3 py-2">Time</th><th className="text-left">Action</th><th className="text-left">Target</th><th className="text-left">Actor</th><th className="text-left">Hash</th></tr></thead>
-            <tbody>
-              {events.map((e:any)=>(<tr key={e.id} className="border-t border-slate2 hover:bg-slate2/40">
-                <td className="px-3 py-2 whitespace-nowrap">{new Date(e.createdAt).toLocaleString()}</td>
-                <td><span className="bg-slate2 px-1.5 py-0.5 rounded">{e.action}</span></td>
-                <td>{e.targetType}/{e.targetId}</td>
-                <td className="text-white/50">{e.actorId}</td>
-                <td className="truncate max-w-[140px]" title={e.hashChain}>{e.hashChain.slice(0,16)}… <span className="text-white/30">prev {e.prevHash?.slice(0,8)}…</span></td>
-              </tr>))}
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      <div className="mono text-xs text-white/30">Immutable, append-only. Every remediation transition emits audit with before/after JSON. Export via <span className="text-white">/api/v1/audit</span> for SIEM.</div>
-    </div>
+        <Card padding="p-0">
+          {loading ? <div className="p-4 space-y-2">{[...Array(5)].map((_, i) => <Skeleton key={i} />)}</div>
+          : events.length === 0 ? <EmptyState title="No audit events" description="Actions will appear here as they occur — enrollment, triage, approvals, and more." />
+          : (
+            <div className="overflow-auto max-h-[70vh]">
+              <table className="data-table">
+                <thead><tr><th>Timestamp</th><th>Action</th><th>Target</th><th>Actor</th><th>Hash</th></tr></thead>
+                <tbody>
+                  {events.map((e: any) => (
+                    <tr key={e.id}>
+                      <td className="text-text-muted whitespace-nowrap text-2xs">{new Date(e.createdAt).toLocaleString()}</td>
+                      <td><Badge variant={e.action.includes("approved") ? "success" : e.action.includes("failed") ? "danger" : "neutral"}>{e.action}</Badge></td>
+                      <td className="text-text-secondary">{e.targetType}/{e.targetId || "—"}</td>
+                      <td className="text-text-muted text-2xs">{e.actorId || "system"}</td>
+                      <td className="mono text-2xs text-text-muted truncate max-w-[140px]" title={e.hashChain}>{e.hashChain?.slice(0, 16)}…</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </Card>
+        <div className="text-2xs text-text-muted">Append-only, tamper-evident. Every remediation transition emits before/after JSON. Export via <span className="mono">/api/v1/audit</span> for SIEM.</div>
+      </Content>
+    </Shell>
   );
 }

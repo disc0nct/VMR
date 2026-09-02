@@ -2,64 +2,149 @@
 @tailwind components;
 @tailwind utilities;
 
-/*
-  VMR Forensic Tokens — dual theme via CSS variables
-  Dark is the "war room" (night ops), Light is the "clean room" (day audit)
-  Same hue identity, different luminance — signature Evidence Diff stays teal/vermilion
-*/
+/* ═══════════════════════════════════════════════════════════
+   VMR DESIGN SYSTEM v2 — "Obsidian" 
+   Enterprise security operations console
+   Inspired by: CrowdStrike Falcon, Splunk ES, Wazuh Dashboard
+   ═══════════════════════════════════════════════════════════ */
+
 :root {
   color-scheme: light;
-  --slate0: #F1F5F9; /* page bg — concrete floor, was #020617 */
-  --slate1: #FFFFFF; /* card — evidence bag white, was #0F172A */
-  --slate2: #E2E8F0; /* border/ chip — steel, was #1E293B */
-  --stone0: #0F172A; /* primary text — was #E7E5E4, now inverted */
-  --amber0: #B45309; /* amber-700 for contrast on white, was #F59E0B */
-  --vermilion: #B91C1C; /* red-700, was #DC2626 */
-  --teal0: #0F766E; /* teal-700, was #14B8A6 */
-  --muted: 100 116 139; /* slate-500 for secondary text */
-  --muted-strong: 51 65 85; /* slate-600 */
+  /* Surfaces */
+  --bg-app: #F8FAFC;
+  --bg-surface: #FFFFFF;
+  --bg-surface-hover: #F1F5F9;
+  --bg-sidebar: #0F172A;
+  --bg-sidebar-hover: #1E293B;
+  --bg-input: #FFFFFF;
+  --bg-code: #F1F5F9;
+  /* Borders */
+  --border-default: #E2E8F0;
+  --border-strong: #CBD5E1;
+  --border-accent: #14B8A6;
+  /* Text */
+  --text-primary: #0F172A;
+  --text-secondary: #475569;
+  --text-muted: #94A3B8;
+  --text-inverse: #F8FAFC;
+  --text-sidebar: #94A3B8;
+  --text-sidebar-active: #F8FAFC;
+  /* Semantic */
+  --accent: #0D9488;
+  --accent-hover: #0F766E;
+  --danger: #DC2626;
+  --danger-hover: #B91C1C;
+  --warning: #D97706;
+  --info: #0284C7;
+  /* Sidebar */
+  --sidebar-w: 232px;
 }
 
 html.dark {
   color-scheme: dark;
-  --slate0: #020617;
-  --slate1: #0F172A;
-  --slate2: #1E293B;
-  --stone0: #E7E5E4;
-  --amber0: #F59E0B;
-  --vermilion: #DC2626;
-  --teal0: #14B8A6;
-  --muted: 148 163 184; /* slate-400 */
-  --muted-strong: 226 232 240; /* slate-200 */
+  --bg-app: #0B0F1A;
+  --bg-surface: #111827;
+  --bg-surface-hover: #1F2937;
+  --bg-sidebar: #060A13;
+  --bg-sidebar-hover: #111827;
+  --bg-input: #0B0F1A;
+  --bg-code: #0B0F1A;
+  --border-default: #1F2937;
+  --border-strong: #374151;
+  --border-accent: #14B8A6;
+  --text-primary: #E5E7EB;
+  --text-secondary: #9CA3AF;
+  --text-muted: #6B7280;
+  --text-inverse: #0B0F1A;
+  --text-sidebar: #6B7280;
+  --text-sidebar-active: #E5E7EB;
+  --accent: #14B8A6;
+  --accent-hover: #0D9488;
+  --danger: #EF4444;
+  --danger-hover: #DC2626;
+  --warning: #F59E0B;
+  --info: #0EA5E9;
 }
 
-body { background: var(--slate0); color: var(--stone0); font-family: Inter, system-ui, sans-serif; }
-.mono { font-family: "JetBrains Mono", monospace; }
-.display { font-family: "Space Grotesk", sans-serif; }
+body {
+  background: var(--bg-app);
+  color: var(--text-primary);
+  font-family: Inter, system-ui, -apple-system, sans-serif;
+  font-size: 13px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
 
-/* Ensure Recharts tooltip adapts */
-html.dark .recharts-tooltip-wrapper { filter: none; }
+.mono { font-family: "JetBrains Mono", ui-monospace, monospace; }
+.display { font-family: "Space Grotesk", Inter, sans-serif; }
 
-/* Focus ring uses teal */
-*:focus-visible { outline: 2px solid var(--teal0); outline-offset: 2px; }
+/* ── Scrollbar ── */
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 3px; }
+::-webkit-scrollbar-thumb:hover { background: var(--text-muted); }
+
+/* ── Focus ── */
+*:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+  border-radius: 2px;
+}
+
+/* ── Transitions ── */
+a, button, input, select, textarea {
+  transition: color 150ms ease, background-color 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
 }
 
-/*
-  Light theme: override text-white/XX opacity utilities (invisible white-on-white).
-  Map to dark-slate equivalents so the "secondary text" hierarchy survives theming.
-  Uses attribute selectors since Tailwind generates class names with slashes.
-*/
-html:not(.dark) [class*="text-white/40"] { color: rgb(100 116 139); } /* slate-500 */
-html:not(.dark) [class*="text-white/50"] { color: rgb(100 116 139); }
-html:not(.dark) [class*="text-white/60"] { color: rgb(71 85 105); } /* slate-600 */
-html:not(.dark) [class*="text-white/70"] { color: rgb(51 65 85); } /* slate-700 */
-html:not(.dark) [class*="text-white/30"] { color: rgb(148 163 184); } /* slate-400 */
-html:not(.dark) [class*="text-white/20"] { color: rgb(203 213 225); } /* slate-300 */
+/* ── Component classes (used with @apply or plain CSS) ── */
 
-/* bg-white/XX in light mode — use dark-slate backgrounds for contrast */
-html:not(.dark) [class*="bg-white/10"], html:not(.dark) [class*="bg-white/5"] { background-color: rgb(241 245 249); }
+/* Sidebar nav item */
+.nav-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 12px;
+  border-radius: 6px;
+  font-size: 13px;
+  color: var(--text-sidebar);
+  text-decoration: none;
+  cursor: pointer;
+  border: none;
+  background: transparent;
+  width: 100%;
+  text-align: left;
+}
+.nav-item:hover { background: var(--bg-sidebar-hover); color: var(--text-sidebar-active); }
+.nav-item.active { background: var(--bg-sidebar-hover); color: var(--text-sidebar-active); font-weight: 500; }
+.nav-item.active::before { content: ''; position: absolute; left: 0; top: 4px; bottom: 4px; width: 3px; border-radius: 2px; background: var(--accent); }
 
-/* Recharts tick color — use var instead of hardcoded #9ca3af which breaks in light */
-.recharts-cartesian-axis-tick-value { fill: var(--stone0); opacity: 0.5; }
+/* Table */
+.data-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.data-table th {
+  text-align: left;
+  padding: 8px 12px;
+  font-family: "JetBrains Mono", monospace;
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  border-bottom: 1px solid var(--border-default);
+  font-weight: 500;
+  white-space: nowrap;
+  position: sticky;
+  top: 0;
+  background: var(--bg-surface);
+  z-index: 1;
+}
+.data-table td { padding: 8px 12px; border-bottom: 1px solid var(--border-default); vertical-align: middle; }
+.data-table tbody tr:hover { background: var(--bg-surface-hover); }
+
+/* Recharts tick color */
+.recharts-cartesian-axis-tick-value { fill: var(--text-muted); font-size: 10px; }

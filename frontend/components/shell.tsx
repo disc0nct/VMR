@@ -1,0 +1,117 @@
+"use client";
+import { useEffect, useState } from "react";
+import { ThemeToggle } from "./theme-toggle";
+import { useAuth, authHeaders } from "./auth";
+
+const NAV = [
+  { href: "/", label: "Dashboard", icon: "M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0h6", count: null },
+  { href: "/devices", label: "Devices", icon: "M9 3v2m6-2v2M9 19v2m6-2v2M5 9H3m2 6H3m18-6h-2m-2 6h2M7 19h10a2 2 0 002-2V7a2 2 0 00-2-2H7a2 2 0 00-2 2v10a2 2 0 002 2zM9 9h6v6H9z", count: null },
+  { href: "/policies", label: "Policies", icon: "M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z", count: null },
+  { href: "/users", label: "Users", icon: "M12 4.354a4 4 0 110 5.292M15 21H3v-1a6 6 0 0112 0v1zm0 0h6v-1a6 6 0 00-9-5.197M13 7a4 4 0 11-8 0 4 4 0 018 0z", count: null },
+  { href: "/audit", label: "Audit", icon: "M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-6 9l2 2 4-4", count: null },
+  { href: "/reports", label: "Reports", icon: "M9 17v-2m3 2v-4m3 4v-6m2 10H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z", count: null },
+];
+
+export function Shell({ children, active }: { children: React.ReactNode; active: string }) {
+  const { user, load } = useAuth();
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
+
+  useEffect(() => { load(); }, [load]);
+
+  function handleLogout() {
+    const t = localStorage.getItem("vmr_token");
+    localStorage.removeItem("vmr_token");
+    localStorage.removeItem("vmr_user");
+    document.cookie = "vmr_token=; path=/; max-age=0";
+    if (t) fetch(`${API}/auth/logout`, { method: "POST", headers: authHeaders() }).catch(() => {});
+    location.reload();
+  }
+
+  return (
+    <div className="flex h-screen overflow-hidden">
+      {/* Sidebar */}
+      <aside className={`fixed inset-y-0 left-0 z-30 w-[var(--sidebar-w)] bg-sidebar border-r border-[var(--border-default)] flex flex-col transition-transform lg:translate-x-0 lg:static ${sidebarOpen ? "translate-x-0" : "-translate-x-full"}`}>
+        {/* Logo */}
+        <div className="h-14 flex items-center gap-2.5 px-4 border-b border-[var(--border-default)] shrink-0">
+          <div className="w-7 h-7 rounded bg-accent flex items-center justify-center shrink-0">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--bg-sidebar)" strokeWidth="2.5"><path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5"/></svg>
+          </div>
+          <span className="display font-bold text-[15px] text-[var(--text-sidebar-active)] tracking-tight">VMR</span>
+          <span className="mono text-2xs text-accent mt-0.5">v0.1</span>
+        </div>
+
+        {/* Nav */}
+        <nav className="flex-1 px-2 py-3 space-y-0.5 overflow-y-auto relative">
+          {NAV.map(item => (
+            <a key={item.href} href={item.href}
+              className={`nav-item relative ${active === item.href ? "active" : ""}`}>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="shrink-0"><path strokeLinecap="round" strokeLinejoin="round" d={item.icon}/></svg>
+              <span>{item.label}</span>
+            </a>
+          ))}
+        </nav>
+
+        {/* Footer */}
+        <div className="px-3 py-3 border-t border-[var(--border-default)] shrink-0">
+          <div className="mono text-2xs text-[var(--text-muted)] leading-relaxed">
+            <div>on-prem · air-gapped</div>
+            <div>hash-chained audit</div>
+          </div>
+        </div>
+      </aside>
+
+      {/* Overlay for mobile */}
+      {sidebarOpen && <div className="fixed inset-0 z-20 bg-black/50 lg:hidden" onClick={() => setSidebarOpen(false)} />}
+
+      {/* Main */}
+      <div className="flex-1 flex flex-col min-w-0">
+        {/* TopBar */}
+        <header className="h-14 shrink-0 border-b border-[var(--border-default)] bg-surface flex items-center gap-3 px-4 lg:px-6 z-10">
+          <button className="lg:hidden p-1.5 rounded text-text-secondary hover:bg-surface-hover" onClick={() => setSidebarOpen(!sidebarOpen)} aria-label="Menu">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+          </button>
+          <div className="flex-1" />
+          <ThemeToggle />
+          {user ? (
+            <div className="flex items-center gap-3">
+              <div className="text-right hidden sm:block">
+                <div className="text-xs font-medium text-text-primary">{user.email}</div>
+                <div className="text-2xs text-accent font-mono">{user.role}</div>
+              </div>
+              <div className="w-7 h-7 rounded-full bg-accent/20 border border-accent/40 flex items-center justify-center">
+                <span className="text-xs font-bold text-accent">{user.email[0].toUpperCase()}</span>
+              </div>
+              <button onClick={handleLogout} className="text-xs text-text-muted hover:text-text-primary px-2 py-1 rounded hover:bg-surface-hover">Logout</button>
+            </div>
+          ) : (
+            <a href="/login" className="px-3.5 py-1.5 rounded-md bg-accent text-white text-xs font-medium hover:bg-[var(--accent-hover)]">Sign in</a>
+          )}
+        </header>
+
+        {/* Content */}
+        <main className="flex-1 overflow-y-auto bg-bg-app">
+          {children}
+        </main>
+      </div>
+    </div>
+  );
+}
+
+/* Page header for sub-pages */
+export function PageHeader({ title, subtitle, actions }: { title: string; subtitle?: string; actions?: React.ReactNode }) {
+  return (
+    <div className="border-b border-[var(--border-default)] px-6 py-4 flex items-center justify-between gap-4 flex-wrap shrink-0 bg-surface">
+      <div>
+        <h1 className="display text-lg font-bold text-text-primary">{title}</h1>
+        {subtitle && <p className="text-xs text-text-secondary mt-0.5">{subtitle}</p>}
+      </div>
+      {actions && <div className="flex items-center gap-2">{actions}</div>}
+    </div>
+  );
+}
+
+/* Content wrapper with consistent padding */
+export function Content({ children, className = "" }: { children: React.ReactNode; className?: string }) {
+  return <div className={`p-4 lg:p-6 space-y-5 ${className}`}>{children}</div>;
+}
