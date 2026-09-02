@@ -422,7 +422,9 @@ remediationRouter.post('/:id/rollback', async (req, res) => {
   const found = await loadTask(req.params.id);
   if (!found) return res.status(404).json({ error: 'Not found' });
   const { task, where } = found;
-  if (!['success','failed','dispatched','executing'].includes(task.status)) {
+  // verified tasks are also rollbackable: the remediation succeeded and was proven,
+  // but a rollback (revert to preState) remains a valid compensating action post-verification
+  if (!['success','failed','dispatched','executing','verified'].includes(task.status)) {
     return res.status(409).json({ error: `Cannot rollback from ${task.status}` });
   }
   const parsedRollback: any = parseJsonField(task.rollbackJson);

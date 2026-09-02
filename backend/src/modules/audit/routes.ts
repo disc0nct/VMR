@@ -51,52 +51,55 @@ function appendMemory(event: any) {
   chain.push(entry);
   return entry;
 }
-// Serialize DB appends so the hash chain never forks (two rows claiming the same prevHash).
-// Single-instance monolith: in-process mutex is sound. Multi-instance deployments must
-// move this to a DB advisory lock / NATS-ordered writer (documented in runbook).
+// Serialize DB appends: read-prev + insert happens inside a transaction so SQLite's
+// write lock prevents prevHash forks even across multiple processes. (Postgres: use
+// SELECT ... FOR UPDATE / advisory lock for the same guarantee — runbook note.)
 let appendQueue: Promise<any> = Promise.resolve();
+let migrationDone: Promise<void> | null = null;
 
 async function appendDbOnce(event: any): Promise<any> {
   // actorId has FK to User — only real cuid user ids stored (else null)
   if (event.actorId && !String(event.actorId).startsWith('cmt')) event.actorId = null;
-  const id = event.id || ('a' + crypto.randomUUID().replace(/-/g, '').slice(0, 20));
-  const prevRow: any = await prisma.auditEvent.findFirst({ orderBy: [{ createdAt: 'desc' }, { id: 'desc' }] });
-  const prev = prevRow?.hashChain || 'genesis';
-  // Ensure strictly-increasing createdAt so verifyChain's createdAt ordering is unambiguous
-  let createdAt = new Date();
-  if (prevRow && new Date(createdAt).getTime() <= new Date(prevRow.createdAt).getTime()) {
-    createdAt = new Date(new Date(prevRow.createdAt).getTime() + 1);
-  }
-  const beforeJson = event.beforeJson == null ? null : (isSqliteUrl() ? JSON.stringify(event.beforeJson) : event.beforeJson);
-  const afterJson = event.afterJson == null ? null : (isSqliteUrl() ? JSON.stringify(event.afterJson) : event.afterJson);
-  // Hash over the EXACT row that will be stored (real id + real createdAt) — single INSERT, no placeholder
-  const hashEvent = {
-    id, tenantId: event.tenantId || 't_default', actorId: event.actorId, action: event.action,
-    targetType: event.targetType, targetId: event.targetId || null,
-    beforeJson: event.beforeJson ?? null, afterJson: event.afterJson ?? null,
-    createdAt: createdAt.toISOString(), prevHash: prev,
-  };
-  const hash = crypto.createHash('sha256').update(chainPayload(hashEvent, prev)).digest('hex');
-  await prisma.auditEvent.create({
-    data: {
-      id,
-      tenantId: event.tenantId || 't_default',
-      actorId: event.actorId,
-      action: event.action,
-      targetType: event.targetType,
-      targetId: event.targetId || null,
-      beforeJson,
-      afterJson,
-      createdAt,
-      hashChain: hash,
-      prevHash: prev,
-    },
-  });
-  return { ...hashEvent, hashChain: hash, prevHash: prev };
+  return prisma.$transaction(async (tx: any) => {
+    const id = event.id || ('a' + crypto.randomUUID().replace(/-/g, '').slice(0, 20));
+    const prevRow: any = await tx.auditEvent.findFirst({ orderBy: [{ createdAt: 'desc' }, { id: 'desc' }] });
+    const prev = prevRow?.hashChain || 'genesis';
+    // Ensure strictly-increasing createdAt so verifyChain's createdAt ordering is unambiguous
+    let createdAt = new Date();
+    if (prevRow && new Date(createdAt).getTime() <= new Date(prevRow.createdAt).getTime()) {
+      createdAt = new Date(new Date(prevRow.createdAt).getTime() + 1);
+    }
+    const beforeJson = event.beforeJson == null ? null : (isSqliteUrl() ? JSON.stringify(event.beforeJson) : event.beforeJson);
+    const afterJson = event.afterJson == null ? null : (isSqliteUrl() ? JSON.stringify(event.afterJson) : event.afterJson);
+    // Hash over the EXACT row that will be stored (real id + real createdAt) — single INSERT, no placeholder
+    const hashEvent = {
+      id, tenantId: event.tenantId || 't_default', actorId: event.actorId, action: event.action,
+      targetType: event.targetType, targetId: event.targetId || null,
+      beforeJson: event.beforeJson ?? null, afterJson: event.afterJson ?? null,
+      createdAt: createdAt.toISOString(), prevHash: prev,
+    };
+    const hash = crypto.createHash('sha256').update(chainPayload(hashEvent, prev)).digest('hex');
+    await tx.auditEvent.create({
+      data: {
+        id,
+        tenantId: event.tenantId || 't_default',
+        actorId: event.actorId,
+        action: event.action,
+        targetType: event.targetType,
+        targetId: event.targetId || null,
+        beforeJson,
+        afterJson,
+        createdAt,
+        hashChain: hash,
+        prevHash: prev,
+      },
+    });
+    return { ...hashEvent, hashChain: hash, prevHash: prev };
+  }, { timeout: 15000 });
 }
 
 async function appendDb(event: any): Promise<any> {
-  // Chain every append behind the previous one (mutex) — prevents prevHash forks
+  // In-process mutex keeps per-process ordering; the transaction handles cross-process safety
   const run = appendQueue.then(() => appendDbOnce(event));
   appendQueue = run.catch(() => {}); // keep the queue alive on errors
   return run;
@@ -136,7 +139,7 @@ export async function getAuditChain() {
   const dbOk = await isDbAvailable();
   if (dbOk) {
     try {
-      await migrateLegacyChain();
+      await ensureMigration();
       const dbChainDesc: any[] = await prisma.auditEvent.findMany({ orderBy: [{ createdAt: 'desc' }, { id: 'desc' }] });
       return dbChainDesc.map((e: any) => ({ ...e, beforeJson: parseJsonField(e.beforeJson), afterJson: parseJsonField(e.afterJson), createdAt: e.createdAt.toISOString() }));
     } catch {}
@@ -144,6 +147,15 @@ export async function getAuditChain() {
   return chain;
 }
 export { verifyChain };
+
+// Run the legacy-chain migration at most once per process (and serialize concurrent callers)
+function ensureMigration(): Promise<void> {
+  if (!migrationDone) migrationDone = migrateLegacyChain().catch((e) => { console.warn('[audit] migration failed', String(e).slice(0, 150)); });
+  return migrationDone;
+}
+
+// Kick off migration on module load (startup-only, never during request handling)
+ensureMigration();
 
 // seed fallback only if DB not seeded (real seed is via prisma seed.ts and DB)
 if (chain.length === 0) {
@@ -159,7 +171,7 @@ auditRouter.get('/', async (req, res) => {
     const where: any = {};
     if (action) where.action = action;
     if (targetType) where.targetType = targetType;
-    await migrateLegacyChain();
+    // migration runs at startup — the read path must never mutate (audit immutability)
     const dbChainDesc: any[] = await prisma.auditEvent.findMany({ where, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }] });
     const mapped = dbChainDesc.map((e: any) => ({ ...e, beforeJson: parseJsonField(e.beforeJson), afterJson: parseJsonField(e.afterJson), createdAt: e.createdAt.toISOString() }));
     return { events: mapped, total: mapped.length, chainValid: verifyChain(mapped), source: 'db' };
@@ -180,7 +192,11 @@ auditRouter.get('/', async (req, res) => {
  */
 function verifyChain(events: any[]): boolean {
   if (!events.length) return true;
-  const sorted = [...events].sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
+  // Same deterministic order as the append path: createdAt asc, id asc tie-break
+  const sorted = [...events].sort((a, b) => {
+    const d = new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
+    return d !== 0 ? d : String(a.id).localeCompare(String(b.id));
+  });
   let prev = 'genesis';
   for (const e of sorted) {
     const h = crypto.createHash('sha256').update(chainPayload(e, prev)).digest('hex');

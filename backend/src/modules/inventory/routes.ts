@@ -386,7 +386,13 @@ inventoryRouter.post('/:id/heartbeat', async (req, res) => {
     const dev: any = await prisma.device.findUnique({ where: { id: req.params.id }, include: { agent: true } });
     if (!dev) return null;
     await prisma.device.update({ where: { id: req.params.id }, data: { lastSeen: new Date() } });
-    if (dev.agent) await prisma.agent.update({ where: { id: dev.agent.id }, data: { lastHeartbeat: new Date(), status: 'active' } });
+    if (dev.agent) {
+      await prisma.agent.update({ where: { id: dev.agent.id }, data: { lastHeartbeat: new Date(), status: 'active' } });
+    } else {
+      // Heartbeat from a device with no Agent row (e.g. created via dashboard) — upsert one
+      // so online/offline (computed from Agent.lastHeartbeat) reflects reality.
+      await prisma.agent.create({ data: { deviceId: dev.id, version: String(req.headers['x-vmr-agent-version'] || '0.1.0'), status: 'active', ipAddress: req.ip || null } });
+    }
     let { commands } = await collectCommands(req.params.id);
     // Long-poll: agent passes ?wait=<ms> — hold until a command is pushed (sub-second dispatch) or timeout
     const waitMs = parseInt(req.query.wait as string, 10) || 0;
@@ -428,7 +434,9 @@ inventoryRouter.post('/', async (req, res) => {
         arch: req.body.arch || 'x64',
         criticality: req.body.criticality || 2,
         group: req.body.group || 'default',
-        certFingerprint: `fp_${Math.random().toString(36).slice(2,8)}`,
+        // certFingerprint stays null until real X.509 enrollment (POST /auth/enroll).
+        // A fabricated fingerprint would make the mTLS middleware permanently reject
+        // agent heartbeats for this device (fail-closed check requires a matching header).
       },
     });
     if (req.body.ipAddress) {

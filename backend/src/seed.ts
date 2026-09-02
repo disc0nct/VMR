@@ -57,7 +57,7 @@ async function seed() {
             arch: d.arch,
             criticality: d.criticality,
             group: d.group,
-            certFingerprint: `fp_${d.hostname}_${Math.random().toString(36).slice(2, 6)}`,
+            // certFingerprint stays null — set only by real X.509 enrollment
           },
         });
         await prisma.agent.create({
