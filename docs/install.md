@@ -1,0 +1,155 @@
+# Installation — On-Prem & Windows-native (SQLite)
+
+> Cahier des charges §12 / §24 — installation, exploitation, sécurité. Palette/roles figés (§ Global Constraints). Version floors: Node 20, Prisma 5.14, Next 14.2+, Go 1.22, Ansible 2.16, AWX 24.
+
+## 1. Prérequis (version floors)
+
+- **Node ≥20**, **TypeScript 5.5**, **Prisma 5.14**, **Next 14.2+**, **Go 1.22** (agent), **Ansible 2.16**, **AWX 24** (optionnel, profile `lab-full`).
+- **Windows-native:** pas de WSL, pas de Docker obligatoire pour `npm run dev` (SQLite fallback). `DATABASE_URL=file:./dev.db`, `prisma/schema.sqlite.prisma` (tous `Json` → `String` via `isSqliteUrl` guard).
+- **On-prem air-gapped:** `intel/import` vérifie `Ed25519` offline bundle (`X-VMR-Bundle-Signature`), prod rejette non signé sauf `VMR_ALLOW_UNSIGNED_BUNDLES=1`.
+
+## 2. Quick start — Windows (recommandé, sans Docker)
+
+```bat
+REM Option 1: double-clic
+run-windows.bat
+
+REM Option 2: PowerShell (health check)
+powershell -ExecutionPolicy Bypass -File .\run-windows.ps1
+```
+
+**Ce que fait `run-windows.ps1`:**
+1. `npm install` (root + backend + frontend)
+2. `npx prisma generate --schema=prisma/schema.sqlite.prisma`
+3. `npx prisma migrate dev --schema=prisma/schema.sqlite.prisma --name init --skip-seed`
+4. `npx prisma generate --schema=prisma/schema.sqlite.prisma` (client SQLite)
+5. `npx tsx src/seed.ts` (tenant `default`, 5 users RBAC, 4 CVEs, policies, findings si `DEMO_SEED=1`)
+6. `npx tsc -p tsconfig.json` + `next build` (8 routes)
+7. Lance **backend** `http://localhost:3001/health` et **frontend** `http://localhost:3000` dans 2 fenêtres CMD
+
+**Vérifier (nouveau PowerShell):**
+```powershell
+Invoke-RestMethod http://localhost:3001/health | ConvertTo-Json
+Invoke-RestMethod http://localhost:3001/api/v1/findings | Select-Object -ExpandProperty stats
+# Login: admin@vmr.local / Admin123!  (analyst/operator/auditor/viewer)
+```
+
+**Arrêt:**
+```bat
+stop-windows.bat
+REM ou
+powershell -File .\stop-windows.ps1
+```
+
+**SQLite guard:** tout nouveau champ persisté passe par `isSqliteUrl()` → `JSON.stringify` si `file:` else `Json`. `backend/prisma/schema.sqlite.prisma` : `EvidenceJson String?`, `ConfigJson String`, `ResultJson String?`, `RollbackJson String?`, etc. `backend/prisma/schema.prisma` (postgres) garde `Json`. Testé via `precheck.test.ts`, `rollback.test.ts`.
+
+**Données:** `backend/prisma/dev.db` (3,7 Mo seedé). Sauvegarde: copier `dev.db` + `data/pki/` (CA + `commands.ed25519.json`) + `data/evidence/`.
+
+## 3. On-prem — Docker (Linux/macOS ou Docker Desktop)
+
+```bash
+docker compose up --build
+# backend http://localhost:3001/health
+# frontend http://localhost:3000
+# (optionnel) docker compose --profile full up  → + postgres/redis/nats/minio
+# lab complet: docker compose -f lab/docker-compose.lab.yml --profile lab-full config
+```
+
+**Env (`backend/.env`):**
+```env
+PORT=3001
+DATABASE_URL=file:./dev.db                # dev Windows (sqlite)
+# DATABASE_URL=postgres://vmr:vmr_local_only@postgres:5432/vmr  # prod on-prem
+REDIS_URL=redis://127.0.0.1:6379
+JWT_SECRET=dev_only_change_me_32_chars_min_for_local
+ENROLL_TOKEN_SECRET=dev_enroll_secret_change_me_local_32
+SERVER_URL=https://vmr.local:3001
+CORS_ORIGIN=http://localhost:3000
+LOG_LEVEL=info
+```
+
+**Migrations prod (postgres):**
+```bash
+npx prisma migrate deploy
+npx tsx src/seed.ts
+```
+
+## 4. Lab isolé — Vulnerable fixtures + Détection bridges
+
+- `lab/docker-compose.lab.yml` (profiles `lab-full`): `greenbone/openvas-scanner:23`, `wazuh/wazuh-manager:4.8.0`, `ocsinventory/ocsinventory-docker-image:2.12`, `glpi:10`, `grafana:10.4.0` (réseau `192.168.56.0/24` host-only, `lab/Vagrantfile` 2 Linux + 1 Win11).
+- `lab/vulnerable/provision-ubuntu.sh` installe `openssl 3.0.2-0ubuntu1.12`, `xz-utils 5.4.1`, `nginx 1.18.0` (intentionnellement vulnérables).
+- `lab/vulnerable/provision-win11.ps1` installe `chrome 120`, `7zip 22.01`.
+- Détection: agent Go embarque `trivy` + `osquery` (zero-deps); `backend/src/modules/integration/adapters/greenbone.ts:parseGreenboneXml` mappe OMP XML → `TrivyItem[]`; `ocs.ts` mappe `GET /ocsapi/v1/computers` → `Device`.
+- `docs/benchmark-oss.md` §15 (OCS vs GLPI, Trivy vs OpenVAS/GVM, Wazuh vs Osquery, Ansible vs Tactical RMM).
+
+**Tests lab:**
+```bash
+npx vitest run lab/lab.test.ts backend/src/modules/vuln/lab.test.ts --reporter=verbose
+```
+
+## 5. Ansible + AWX
+
+```bash
+# Collections
+ansible-galaxy collection install -r ansible/collections/requirements.yml
+
+# Inventaire dynamique (depuis VMR)
+VMR_API=http://localhost:3001/api/v1 VMR_TOKEN=$(node vmrctl.js login admin@vmr.local Admin123! --json | jq .token) \
+  python ansible/inventory/vmr_inventory.py --list
+
+# Playbooks (idempotents, signés)
+ansible-playbook ansible/playbooks/precheck.yml -e "vmr_limit=ubuntu-vuln"
+ansible-playbook ansible/playbooks/linux_patch.yml -e "vmr_limit=ubuntu-vuln pkg=openssl targetVersion=3.0.14"
+ansible-playbook ansible/playbooks/windows_patch.yml -e "vmr_limit=WKS-012 kb=KB5034441"
+ansible-playbook ansible/playbooks/application_update.yml -e "vmr_limit=WKS-012 app_name=chrome"
+ansible-playbook ansible/playbooks/postcheck.yml -e "vmr_limit=ubuntu-vuln"
+ansible-playbook ansible/playbooks/validation.yml -e "vmr_limit=ubuntu-vuln"
+ansible-playbook ansible/playbooks/rollback.yml -e "vmr_limit=ubuntu-vuln pkg=openssl targetVersion=3.0.2"
+
+# Dry-run (exigé avant live)
+ansible-playbook ansible/playbooks/linux_patch.yml -e "vmr_limit=ubuntu-vuln dryRun=true" --check
+
+# Signature
+python ansible/scripts/sign_playbooks.py --sign ansible/playbooks/linux_patch.yml
+python ansible/scripts/sign_playbooks.py --verify ansible/playbooks/linux_patch.yml
+
+# AWX (optionnel, même payloadHash + maintenance_window gate)
+AWX_URL=https://awx.local AWX_TOKEN=xxx node -e "import('./backend/src/modules/remediation/awx.js').then(m=>m.triggerAwxJob({playbook:'linux_patch.yml', limit:'ubuntu-vuln', extraVars:{pkg:'openssl'}}))"
+```
+
+## 6. Tests — T01–T10
+
+```bash
+# Backend unit + e2e (10/10 exigé)
+npx vitest run --reporter=verbose
+npx vitest run backend/tests/e2e/t01-t10.e2e.test.ts --reporter=verbose
+npm --prefix backend run test:e2e
+
+# Frontend smoke (Playwright)
+npx playwright test frontend/tests/e2e.spec.ts
+
+# Build
+npm run build
+```
+
+**Matrice T01–T10 (§23) implémentée dans `backend/tests/e2e/t01-t10.e2e.test.ts` unique:**
+
+| ID | Titre | Before | After |
+|---|---|---|---|
+| T01 | Détection CVE Linux | `openssl 3.0.2` inventory → finding | `GET /findings?cve=CVE-2024-4603` has 1 |
+| T02 | Détection Windows | `windows KB` trivy → KB | `fixedVersion=KB5034441` |
+| T03 | Priorisation | KEV 9.8 risk≥90 sla 24h | `computeRiskScore≥90` + `slaDue` 1d |
+| T04 | Patch Linux | `pkg_update` + AWX simulate → `3.0.14` | version bump + `success` |
+| T05 | Patch Windows | `patch_install` + reboot | KB `success` |
+| T06 | Post-check | disk/connectivity ok | `checks` in audit |
+| T07 | Rescan | `POST /scans/trigger` + re-inventory sans vuln | finding disparaît |
+| T08 | Échec precheck | `freeDiskMb=10` → `423` | `failed` + `audit precheck.failed` |
+| T09 | Validation humaine | KEV crit 4 → 2 approvals | 1st `pending_approval`, 2nd `scheduled` |
+| T10 | Rollback | `POST /:id/rollback` après `success` | `rolled_back` + version revert |
+
+## 7. Sauvegarde / Restauration (on-prem)
+
+- **DB:** `backend/prisma/dev.db` (sqlite) ou `pg_dump vmr` (postgres).
+- **PKI:** `backend/data/pki/` (`ca.crt`, `ca.key` 0600, `commands.ed25519.json`, `crl.json`).
+- **Evidence:** `backend/data/evidence/<device>/<finding>/pre|post|diff.json` + `X-Bundle-SHA256` header sur `bundle.zip`.
+- **Audit:** hash-chain `h_n = sha256(h_{n-1} || event)` vérifiée via `GET /api/v1/audit` (`chainValid`).

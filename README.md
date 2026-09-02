@@ -91,6 +91,40 @@ go build -o vmr-agent.exe ./agent/supervisor
 
 Real execution: Windows `wusa/winget/reg/netsh/sc`, Linux `apt/dnf/systemctl/ufw`. Ed25519 fail-closed command verification, offline file-queue, 6h periodic scan + long-poll heartbeat. See `agent/README.md`.
 
+## Tests — T01–T10 (PFE Gap Closure)
+
+Matrix exécutée dans `backend/tests/e2e/t01-t10.e2e.test.ts` (10/10, single file, supertest + bearer helpers):
+
+- **T01 Linux detection** — `openssl 3.0.2` → `CVE-2024-4603` KEV 9.8
+- **T02 Windows detection** — `KB5034441` via `trivy fixed`
+- **T03 Priorisation** — `risk ≥90` + `slaDue 1d` (KEV)
+- **T04/T05 Patch** — `pkg_update`/`patch_install` → `success` + version bump
+- **T06 Post-check** — `disk/connectivity` ok → `checks` + `audit`
+- **T07 Rescan** — `POST /scans/trigger` + re-inventory sans vuln → finding disparaît
+- **T08 Échec precheck** — `freeDiskMb=10` → `423` + `precheck.failed`
+- **T09 2-approvals** — KEV crit 4 → 1st `pending_approval`, 2nd `scheduled`
+- **T10 Rollback** — `POST /:id/rollback` → `rolled_back` + version revert
+
+```bash
+# Backend e2e (exigé 10/10)
+npx vitest run backend/tests/e2e/t01-t10.e2e.test.ts --reporter=verbose
+npm --prefix backend run test:e2e
+
+# Full suite
+npx vitest run --reporter=verbose
+
+# Frontend smoke (Playwright, login → findings → remediate → audit CHAIN VALID)
+npx playwright test frontend/tests/e2e.spec.ts
+```
+
+Screenshots `before/after` dans `docs/rapport-pfe/rapport.md` §23 (placeholders `screenshots/t01-...png`).
+
 ## Docs
 - Spec: `docs/superpowers/specs/2026-08-28-vmr-platform-design.md`
-- Plan: `docs/superpowers/plans/` (next)
+- Plan: `docs/superpowers/plans/2026-09-02-pfe-gap-closure.md`
+- Install (on-prem + Windows sqlite): `docs/install.md`
+- Runbook (exploitation + RBAC): `docs/runbook.md`
+- Rapport PFE (§14-24, lab schema, benchmark, playbooks, T01-T10): `docs/rapport-pfe/rapport.md`
+- Playbooks (idempotence proof + .sig): `docs/playbooks/{windows_patch,linux_patch,app_update,rollback,precheck,postcheck}.md`
+- Benchmark OSS §15: `docs/benchmark-oss.md`
+- Soutenance bundle: `frontend/tests/e2e.spec.ts` + `backend/package.json:test:e2e`

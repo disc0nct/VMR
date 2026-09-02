@@ -9,6 +9,7 @@
     "start": "node dist/main.js",
     "lint": "eslint src --ext .ts",
     "test": "vitest run --coverage",
+    "test:e2e": "vitest run tests/e2e/t01-t10.e2e.test.ts",
     "prisma:generate": "prisma generate",
     "prisma:migrate": "prisma migrate dev",
     "seed": "tsx src/seed.ts"
