@@ -660,6 +660,13 @@ remediationRouter.post('/:id/verify', async (req, res) => {
     console.warn('[verify] evidence store failed', String(e).slice(0,120));
   }
   audit(verified ? 'remediation.verified' : 'remediation.verify_failed', task.id, evidence);
+  // ComplianceReport persistence on each verify (Task 8 F11 §22) + nightly cron in report/routes.ts
+  try {
+    const { persistComplianceSnapshot } = await import('../report/routes.js');
+    // Persist 30d snapshot on every verify (best-effort, no await blocking response if DB down)
+    persistComplianceSnapshot('30d').catch(()=>{});
+    if (verified) persistComplianceSnapshot('7d').catch(()=>{});
+  } catch {}
   // Return both task and finding for test expectations (finding.status===verified_fixed)
   const updatedFinding = findingRecord ? { ...findingRecord, status: verified ? 'verified_fixed' : findingRecord.status } : null;
   res.json({ task: updated, verified, evidence, finding: updatedFinding });

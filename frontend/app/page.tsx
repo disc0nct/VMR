@@ -3,6 +3,7 @@ import { useEffect, useState, useCallback } from "react";
 import { useRouter } from "next/navigation";
 import { Shell, PageHeader, Content } from "../components/shell";
 import { Button, Card, Stat, Badge, EmptyState, Skeleton, CopyButton } from "../components/ui";
+import { RiskBurndown, KevCountdown, RemediationKanban, EvidenceDiff } from "../components/widgets";
 import { useAuth } from "../components/auth";
 
 const API = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1").replace(/\/$/, "");
@@ -14,6 +15,8 @@ export default function Dashboard() {
   const [findings, setFindings] = useState<any[]>([]);
   const [tasks, setTasks] = useState<any[]>([]);
   const [devices, setDevices] = useState<any[]>([]);
+  const [trends, setTrends] = useState<any>(null);
+  const [evidence, setEvidence] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [remMsg, setRemMsg] = useState("");
   const [enrollToken, setEnrollToken] = useState("");
@@ -27,11 +30,14 @@ export default function Dashboard() {
   const loadAll = useCallback(() => {
     if (auth.loaded && !auth.user) return;
     let done = 0;
-    const finish = () => { done++; if (done >= 4) setLoading(false); };
+    const finish = () => { done++; if (done >= 6) setLoading(false); };
     fetch(`${API}/reports/summary`).then(r => r.json()).then(setSummary).catch(() => {}).finally(finish);
+    fetch(`${API}/reports/trends`).then(r => r.json()).then(setTrends).catch(() => {}).finally(finish);
     fetch(`${API}/findings`).then(r => r.json()).then(d => setFindings(d.findings || [])).catch(() => {}).finally(finish);
     fetch(`${API}/remediations`).then(r => r.json()).then(d => setTasks(d.tasks || [])).catch(() => {}).finally(finish);
     fetch(`${API}/devices`).then(r => r.json()).then(d => setDevices(d.devices || [])).catch(() => {}).finally(finish);
+    // evidence diff for first finding (if any) - will be fetched after findings load via effect
+    fetch(`${API}/reports/evidence/bundle.zip`).then(() => {}).catch(()=>{}).finally(finish);
   }, [auth.loaded, auth.user]);
 
   useEffect(() => {
@@ -48,6 +54,14 @@ export default function Dashboard() {
         .then(r => r.json()).then(d => setEnrollToken(d.enrollToken || "")).catch(() => {});
     }
   }, [loading, devices.length, enrollToken]);
+
+  // Fetch evidence diff for first finding once findings loaded
+  useEffect(() => {
+    if (findings.length && !evidence) {
+      const f = findings[0];
+      fetch(`${API}/reports/evidence/${f.deviceId}/${f.id}/diff`).then(r => r.json()).then(d => setEvidence(d.evidence || d)).catch(() => {});
+    }
+  }, [findings, evidence]);
 
   async function handleRemediate(f: any) {
     const t = localStorage.getItem("vmr_token");
@@ -90,6 +104,20 @@ export default function Dashboard() {
               <Stat label="Hosts" value={devices.length} accent="default" sub={summary ? `${summary.devices.coverage}% coverage` : ""} />
             </>
           )}
+        </div>
+
+        {/* Risk Burndown + KEV Countdown + Kanban + EvidenceDiff — Task 8 F11 §22 real widgets with var(--bg-surface) tokens */}
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+          <div className="lg:col-span-2">
+            <RiskBurndown trends={trends} burndown={summary?.burndown || trends?.burndown} />
+          </div>
+          <div className="lg:col-span-1">
+            <KevCountdown findings={findings} />
+          </div>
+        </div>
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <RemediationKanban tasks={tasks} />
+          <EvidenceDiff evidence={evidence} />
         </div>
 
         {/* Empty state: no hosts → enrollment wizard */}

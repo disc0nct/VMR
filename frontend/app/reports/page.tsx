@@ -3,53 +3,192 @@ import { useEffect, useState } from "react";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Badge, Button, Skeleton } from "../../components/ui";
 import { ThemeToggle } from "../../components/theme-toggle";
+import { AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer, PieChart, Pie, Cell, BarChart, Bar, Legend } from "recharts";
 
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
 
 export default function ReportsPage() {
+  const [period, setPeriod] = useState<"7d" | "30d" | "90d">("30d");
   const [summary, setSummary] = useState<any>(null);
   const [compliance, setCompliance] = useState<any>(null);
+  const [trends, setTrends] = useState<any>(null);
   const [pdf, setPdf] = useState<any>(null);
   const [loadingPdf, setLoadingPdf] = useState(false);
+  const [bundleHash, setBundleHash] = useState<string>("");
+  const [bundleLoading, setBundleLoading] = useState(false);
+
   useEffect(() => {
-    fetch(`${API}/reports/summary`).then(r => r.json()).then(setSummary).catch(() => { });
-    fetch(`${API}/reports/compliance?period=30d`).then(r => r.json()).then(setCompliance).catch(() => { });
-  }, []);
+    fetch(`${API}/reports/summary?period=${period}`).then(r => r.json()).then(setSummary).catch(() => { });
+    fetch(`${API}/reports/compliance?period=${period}`).then(r => r.json()).then(setCompliance).catch(() => { });
+    fetch(`${API}/reports/trends?period=${period}`).then(r => r.json()).then(setTrends).catch(() => { });
+  }, [period]);
+
   async function loadPdf() {
     setLoadingPdf(true);
-    const r = await fetch(`${API}/reports/compliance/pdf`, { headers: { Authorization: `Bearer ${localStorage.getItem("vmr_token")}` } }).then(x => x.json());
-    setPdf(r); setLoadingPdf(false);
+    try {
+      const r = await fetch(`${API}/reports/compliance/pdf`, { headers: { Authorization: `Bearer ${localStorage.getItem("vmr_token")}` } }).then(x => x.json());
+      setPdf(r);
+    } catch {}
+    setLoadingPdf(false);
   }
+
+  async function handleBundleVerify() {
+    setBundleLoading(true);
+    setBundleHash("");
+    try {
+      const res = await fetch(`${API}/reports/evidence/bundle.zip`);
+      const buf = await res.arrayBuffer();
+      // try to get header hash first
+      const headerHash = res.headers.get("X-Bundle-SHA256") || res.headers.get("X-Content-SHA256");
+      if (headerHash) {
+        setBundleHash(headerHash);
+      } else {
+        // compute sha256 client-side
+        const hashBuf = await crypto.subtle.digest("SHA-256", buf);
+        const hashHex = Array.from(new Uint8Array(hashBuf)).map(b => b.toString(16).padStart(2, "0")).join("");
+        setBundleHash(hashHex);
+      }
+      // also trigger download
+      const blob = new Blob([buf], { type: "application/zip" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `vmr-evidence-${period}.zip`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (e: any) {
+      setBundleHash("error: " + String(e).slice(0,60));
+    }
+    setBundleLoading(false);
+  }
+
+  const burndownData = trends?.burndown || summary?.burndown || compliance?.burndown || [];
+  const osData = summary?.distribution?.os ? [
+    { name: "Windows", value: summary.distribution.os.Windows || 0 },
+    { name: "Linux", value: summary.distribution.os.Linux || 0 },
+    { name: "Other", value: summary.distribution.os.other || 0 },
+  ].filter(d => d.value > 0) : [];
+
+  // Criticité distribution: 1-4 tiers
+  const critData = summary?.distribution?.criticality ? Object.entries(summary.distribution.criticality).map(([k,v]) => ({ tier: `T${k}`, count: v as number })) : [];
+
+  const kpiCards = summary ? [
+    ["Conformité %", `${summary.compliance.conformite ?? summary.compliance.slaCompliance}%`, "display text-xl font-bold text-accent"],
+    ["Critiques ouvertes", `${summary.findings.criticalOpen ?? summary.findings.critical}`, "display text-xl font-bold"],
+    ["Critiques corrigées", `${summary.findings.criticalFixed ?? summary.findings.fixed7d}`, "display text-xl font-bold text-accent"],
+    ["Taux auto", `${summary.remediation.autoRate}%`, "display text-xl font-bold"],
+    ["Succès playbooks", `${summary.remediation.playbookSuccessRate}%`, "display text-xl font-bold text-accent"],
+    ["MTTR", `${summary.remediation.mttrHours}h`, "display text-xl font-bold"],
+    ["Non conformes", `${summary.compliance.nonConformes}`, "display text-xl font-bold text-danger"],
+    ["Réapparition", `${summary.findings.reappeared ?? 0}`, "display text-xl font-bold"],
+    ["Détection→correction", `${summary.remediation.detectionToCorrectionHours ?? summary.remediation.mttrHours}h`, "display text-xl font-bold"],
+    ["Validation post", `${summary.remediation.validationRate}%`, "display text-xl font-bold text-accent"],
+  ] : [];
 
   return (
     <Shell active="/reports">
-      <PageHeader title="Reports & Compliance" subtitle="Executive summaries, CIS benchmarks, SLA compliance, exports"
-        actions={<ThemeToggle />} />
+      <PageHeader title="Reports & Compliance" subtitle="Executive summaries, CIS benchmarks, SLA compliance, exports — §22 F11"
+        actions={<div className="flex items-center gap-2"><ThemeToggle /><div className="flex rounded-md border border-[var(--border-default)] overflow-hidden mono text-xs"><button onClick={() => setPeriod("7d")} className={`px-3 py-1.5 ${period==="7d" ? "bg-[var(--accent)] text-white" : "bg-[var(--bg-surface)] text-text-secondary hover:bg-[var(--bg-surface-hover)]"}`}>7d</button><button onClick={() => setPeriod("30d")} className={`px-3 py-1.5 border-x border-[var(--border-default)] ${period==="30d" ? "bg-[var(--accent)] text-white" : "bg-[var(--bg-surface)] text-text-secondary hover:bg-[var(--bg-surface-hover)]"}`}>30d</button><button onClick={() => setPeriod("90d")} className={`px-3 py-1.5 ${period==="90d" ? "bg-[var(--accent)] text-white" : "bg-[var(--bg-surface)] text-text-secondary hover:bg-[var(--bg-surface-hover)]"}`}>90d</button></div></div>} />
       <Content>
+        {/* 10 KPIs §10 */}
+        <Card title="KPIs §10 — 10 métriques conformité" subtitle={`Période ${period} • source: ${summary?.source || "—"}`}>
+          {summary ? (
+            <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
+              {kpiCards.map(([label, value, cls]) => (
+                <div key={label as string} className="bg-[var(--bg-code)] border border-[var(--border-default)] rounded-md p-2.5">
+                  <div className="text-2xs font-mono uppercase text-text-muted">{label}</div>
+                  <div className={cls as string}>{value as string}</div>
+                </div>
+              ))}
+            </div>
+          ) : <Skeleton className="h-24" />}
+          {summary && <div className="mt-3 mono text-2xs text-text-muted">Risk {summary.riskScore} • SLA {summary.compliance.slaCompliance}% • CIS {summary.compliance.cisScore} • {summary.devices.total} hosts • {summary.findings.total} findings • MTTR {summary.remediation.mttrHours}h • auto {summary.remediation.autoRate}% • playbooks {summary.remediation.playbookSuccessRate}% • réapparition {summary.findings.reappeared}</div>}
+        </Card>
+
+        {/* Burndown full-width */}
+        <Card title="Risk Burndown — 4 semaines" subtitle={`Burndown [{week, open, closed, riskAvg}] • période ${period} • full-width`}>
+          {burndownData.length ? (
+            <div className="h-[220px] mt-2">
+              <ResponsiveContainer width="100%" height="100%">
+                <AreaChart data={burndownData}>
+                  <defs><linearGradient id="burn" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#F59E0B" stopOpacity={0.35}/><stop offset="100%" stopColor="#F59E0B" stopOpacity={0}/></linearGradient></defs>
+                  <XAxis dataKey="week" tick={{ fontSize: 11, fill: "#9ca3af" }} axisLine={false} tickLine={false} />
+                  <YAxis tick={{ fontSize: 11, fill: "#9ca3af" }} axisLine={false} tickLine={false} width={30} />
+                  <Tooltip contentStyle={{ background: "var(--bg-surface)", border: "1px solid var(--border-default)", fontSize: 12 }} />
+                  <Area type="monotone" dataKey="riskAvg" name="riskAvg" stroke="#F59E0B" fill="url(#burn)" strokeWidth={2} dot />
+                  <Area type="monotone" dataKey="open" name="open" stroke="#DC2626" fill="transparent" strokeWidth={1.5} dot={false} />
+                  <Area type="monotone" dataKey="closed" name="closed" stroke="#14B8A6" fill="transparent" strokeWidth={1.5} dot={false} />
+                </AreaChart>
+              </ResponsiveContainer>
+            </div>
+          ) : <Skeleton className="h-[220px]" />}
+          {burndownData.length ? <div className="mt-2 flex gap-4 mono text-2xs text-text-muted"><span className="flex items-center gap-1"><span className="w-3 h-0.5 bg-amber-500" /> riskAvg</span><span className="flex items-center gap-1"><span className="w-3 h-0.5 bg-[var(--danger)]" /> open</span><span className="flex items-center gap-1"><span className="w-3 h-0.5 bg-[var(--accent)]" /> closed</span></div> : null}
+        </Card>
+
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          {/* Distribution donut Windows/Linux + Criticité bar */}
+          <Card title="Répartition OS" subtitle="Windows / Linux • donut">
+            {osData.length ? (
+              <div className="h-[180px]">
+                <ResponsiveContainer width="100%" height="100%">
+                  <PieChart>
+                    <Pie data={osData} cx="50%" cy="50%" innerRadius={50} outerRadius={70} dataKey="value" label={({ name, value }) => `${name} ${value}`}>
+                      {osData.map((_, i) => <Cell key={i} fill={i===0 ? "#3B82F6" : i===1 ? "#F59E0B" : "#94A3B8"} />)}
+                    </Pie>
+                    <Tooltip contentStyle={{ background: "var(--bg-surface)", border: "1px solid var(--border-default)", fontSize: 12 }} />
+                    <Legend />
+                  </PieChart>
+                </ResponsiveContainer>
+              </div>
+            ) : <div className="mono text-xs text-text-muted p-6 text-center">No OS data — add hosts to generate répartition</div>}
+          </Card>
+          <Card title="Répartition criticité" subtitle="T1-T4 • bar">
+            {critData.length ? (
+              <div className="h-[180px]">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={critData}>
+                    <XAxis dataKey="tier" tick={{ fontSize: 11, fill: "#9ca3af" }} axisLine={false} tickLine={false} />
+                    <YAxis tick={{ fontSize: 11, fill: "#9ca3af" }} axisLine={false} tickLine={false} width={24} />
+                    <Tooltip contentStyle={{ background: "var(--bg-surface)", border: "1px solid var(--border-default)", fontSize: 12 }} />
+                    <Bar dataKey="count" fill="#14B8A6" radius={[4,4,0,0]} />
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            ) : <div className="mono text-xs text-text-muted p-6 text-center">No criticité data</div>}
+          </Card>
+        </div>
+
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
           <div className="lg:col-span-2 space-y-4">
-            {/* Summary */}
-            <Card title="Executive summary" subtitle="Current posture from live data">
-              {summary ? (
-                <div className="grid grid-cols-3 gap-3">
-                  {[
-                    ["Risk score", summary.riskScore, "display text-xl font-bold"],
-                    ["MTTR", `${summary.remediation.mttrHours}h`, "display text-xl font-bold"],
-                    ["SLA", `${summary.compliance.slaCompliance}%`, "display text-xl font-bold text-accent"],
-                    ["Hosts", summary.devices.total, "text-sm"],
-                    ["Findings", summary.findings.total, "text-sm"],
-                    ["CIS", summary.compliance.cisScore, "text-sm text-accent font-bold"],
-                  ].map(([label, value, cls]) => (
-                    <div key={label as string} className="bg-[var(--bg-code)] border border-[var(--border-default)] rounded-md p-2.5">
-                      <div className="text-2xs font-mono uppercase text-text-muted">{label}</div>
-                      <div className={cls as string}>{value as string}</div>
-                    </div>
-                  ))}
+            {/* Compliance table per-report hash */}
+            <Card title="Compliance — rapports" subtitle={`Période ${period} • ${compliance?.reports?.length || 0} rapports • hash per-report`}>
+              {compliance ? (
+                <div className="overflow-auto">
+                  <table className="data-table">
+                    <thead><tr><th>Période</th><th>CIS</th><th>SLA</th><th>Hosts</th><th>Findings</th><th>Fixed</th><th>Hash</th><th>Généré</th></tr></thead>
+                    <tbody>
+                      {(compliance.reports || []).map((r: any) => (
+                        <tr key={r.id}>
+                          <td className="mono"><Badge variant="neutral">{r.period}</Badge></td>
+                          <td className="mono">{r.cisScore ?? compliance.cis?.score ?? '—'}</td>
+                          <td className="mono">{r.slaCompliance ?? compliance.sla?.compliance ?? '—'}%</td>
+                          <td>{r.totalDevices}</td>
+                          <td>{r.totalFindings}</td>
+                          <td className="text-accent">{r.fixedCount}</td>
+                          <td className="mono text-2xs">{r.hash?.slice(0,16) || '—'}<span className="text-text-muted">…</span></td>
+                          <td className="mono text-2xs text-text-muted">{r.generatedAt ? new Date(r.generatedAt).toLocaleString() : '—'}</td>
+                        </tr>
+                      ))}
+                      {(!compliance.reports || compliance.reports.length===0) && <tr><td colSpan={8} className="text-center py-3 text-text-muted text-xs">No reports yet — verify a remediation to persist ComplianceReport</td></tr>}
+                    </tbody>
+                  </table>
                 </div>
               ) : <Skeleton className="h-24" />}
             </Card>
 
-            {/* CIS */}
+            {/* CIS benchmarks */}
             <Card title="CIS benchmarks">
               {compliance ? compliance.cis.benchmarks.map((b: any) => (
                 <div key={b.id} className="flex justify-between items-center py-1.5 border-b border-[var(--border-default)] last:border-0">
@@ -59,17 +198,19 @@ export default function ReportsPage() {
               )) : <Skeleton />}
             </Card>
 
-            {/* Exports */}
-            <Card title="Exports">
+            {/* Exports + bundle verify */}
+            <Card title="Exports & bundle verify">
               <div className="flex flex-wrap gap-2">
                 <Button onClick={() => window.open(`${API}/reports/export/csv`)}>Export CSV</Button>
-                <Button onClick={() => window.open(`${API}/reports/evidence/bundle.zip`)}>Evidence bundle</Button>
+                <Button onClick={handleBundleVerify} loading={bundleLoading}>Bundle verify — download + sha256</Button>
                 <Button loading={loadingPdf} onClick={loadPdf}>Generate compliance PDF</Button>
               </div>
+              {bundleHash && <div className="mt-3 text-xs mono bg-[var(--bg-code)] border border-[var(--border-default)] rounded px-3 py-2 flex items-center justify-between gap-2"><span className="text-text-secondary">sha256(bundle.zip)</span><span className="text-accent break-all">{bundleHash}</span></div>}
               {pdf && <div className="mt-3 text-xs text-accent bg-accent/10 border border-accent/20 rounded px-3 py-2 flex items-center justify-between">
                 <span className="mono">{pdf.filename} · sha256 {pdf.hash}</span>
                 <a href={`data:application/pdf;base64,${pdf.pdf}`} download={pdf.filename} className="underline hover:no-underline font-medium">Download</a>
               </div>}
+              <div className="mt-3 mono text-2xs text-text-muted">Bundle verify downloads <code>bundle.zip</code> and shows <code>sha256(bundle)</code> inline — hash from header <code>X-Bundle-SHA256</code> or client <code>crypto.subtle.digest</code>.</div>
             </Card>
           </div>
 
@@ -88,6 +229,13 @@ export default function ReportsPage() {
                 </div>
               ))}
               <div className="text-2xs text-text-muted pt-2 border-t border-[var(--border-default)]">RBAC: Viewer read-only · Auditor audit+reports · Analyst triage · Operator approve · SuperAdmin all</div>
+              {summary && <div className="pt-3 border-t border-[var(--border-default)] space-y-1 mono text-2xs">
+                <div>Conformité {summary.compliance.conformite}% • CIS {summary.compliance.cisScore} • SLA {summary.compliance.slaCompliance}%</div>
+                <div>Critiques {summary.findings.critical} (ouverts {summary.findings.criticalOpen} / corrigées {summary.findings.criticalFixed})</div>
+                <div>Taux auto {summary.remediation.autoRate}% • Succès playbooks {summary.remediation.playbookSuccessRate}% • MTTR {summary.remediation.mttrHours}h</div>
+                <div>Non conformes {summary.compliance.nonConformes} • Répartition OS Windows {summary.distribution.os.Windows} / Linux {summary.distribution.os.Linux} • Réapparition {summary.findings.reappeared}</div>
+                <div>Détection→correction {summary.remediation.detectionToCorrectionHours}h • Validation post {summary.remediation.validationRate}%</div>
+              </div>}
             </div>
           </Card>
         </div>

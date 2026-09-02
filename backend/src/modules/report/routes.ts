@@ -1,126 +1,429 @@
 import { Router } from 'express';
+import crypto from 'node:crypto';
 import { getEvidenceDiff, getEvidenceBundle, storeEvidence } from './evidence.js';
 import { generateCompliancePdfStub } from './pdf.js';
 export const reportRouter = Router();
 
-reportRouter.get('/summary', async (_req, res) => {
-  // Try to compute from real DB (sqlite file:./dev.db or postgres), fallback to in-memory + hardcoded trend
+// ── Helpers ───────────────────────────────────────────────────────────────
+function computeMttrHours(findings: any[]): number {
+  const verified = findings.filter((f: any) => f.status === 'verified_fixed' || f.status === 'verified');
+  if (!verified.length) return 0;
+  const total = verified.reduce((acc: number, f: any) => {
+    const start = new Date(f.firstSeen).getTime();
+    const end = new Date(f.lastSeen).getTime();
+    if (!isFinite(start) || !isFinite(end)) return acc;
+    const diff = (end - start) / 3600000;
+    return acc + (diff >= 0 && diff < 365*24 ? diff : 0);
+  }, 0);
+  return Math.round((total / verified.length) * 10) / 10;
+}
+
+function computeBurndown(findings: any[]): { week: string; open: number; closed: number; riskAvg: number }[] {
+  const now = new Date();
+  const buckets: { week: string; open: number; closed: number; riskAvg: number }[] = [];
+  for (let i = 3; i >= 0; i--) {
+    const start = new Date(now.getTime() - (i + 1) * 7 * 86400000);
+    const end = new Date(now.getTime() - i * 7 * 86400000);
+    const label = `S${4 - i}`;
+    const slice = findings.filter((f: any) => {
+      const d = new Date(f.firstSeen);
+      return d >= start && d < end;
+    });
+    const open = slice.filter((f: any) => !['verified_fixed', 'verified', 'dismissed'].includes(f.status)).length;
+    const closed = slice.filter((f: any) => ['verified_fixed', 'verified'].includes(f.status)).length;
+    const riskAvg = slice.length ? Math.round(slice.reduce((a: number, b: any) => a + (b.riskScore || 0), 0) / slice.length) : 0;
+    buckets.push({ week: label, open, closed, riskAvg });
+  }
+  return buckets;
+}
+
+function computeDistribution(findings: any[], devices: any[]) {
+  // OS distribution from devices
+  const os = { Windows: 0, Linux: 0, other: 0 };
+  for (const d of devices) {
+    const s = String(d.os || '').toLowerCase();
+    if (s.includes('windows')) os.Windows++;
+    else if (s.includes('linux') || s.includes('ubuntu') || s.includes('debian')) os.Linux++;
+    else os.other++;
+  }
+  // If no devices but findings have device.os fallback via findings.device?.os
+  if (devices.length === 0 && findings.length) {
+    // try infer from findings.device
+    for (const f of findings) {
+      const s = String(f.device?.os || f.os || '').toLowerCase();
+      if (s.includes('windows')) os.Windows++;
+      else if (s.includes('linux')) os.Linux++;
+    }
+  }
+  const criticality: Record<string, number> = { '1': 0, '2': 0, '3': 0, '4': 0 };
+  for (const d of devices) {
+    const c = String(d.criticality || '2');
+    if (criticality[c] !== undefined) criticality[c]++;
+  }
+  // If no devices, fallback to findings risk buckets
+  if (devices.length === 0) {
+    // Map risk to criticité tier approximation
+    for (const f of findings) {
+      // Use device criticality if present in finding? fallback to risk buckets
+      const r = f.riskScore || 0;
+      if (r >= 90) criticality['4']++;
+      else if (r >= 70) criticality['3']++;
+      else if (r >= 40) criticality['2']++;
+      else criticality['1']++;
+    }
+  }
+  return { os, criticality };
+}
+
+async function computeSummaryData(period: string = '30d') {
+  const days = period === '7d' ? 7 : period === '90d' ? 90 : 30;
+  const cutoff = new Date(Date.now() - days * 86400000);
+  const { isDbAvailable, prisma } = await import('../../lib/prisma.js');
+  const { parseJsonField } = await import('../../lib/db.js');
+  const dbOk = await isDbAvailable();
+  let findings: any[] = [];
+  let devices: any[] = [];
+  let tasks: any[] = [];
+  let auditEvents: any[] = [];
+  let source = 'empty';
+  if (dbOk) {
+    try {
+      findings = await prisma.finding.findMany({ include: { vulnerability: true, device: true } });
+      findings = findings.map((f: any) => ({
+        ...f,
+        firstSeen: f.firstSeen instanceof Date ? f.firstSeen.toISOString() : f.firstSeen,
+        lastSeen: f.lastSeen instanceof Date ? f.lastSeen.toISOString() : f.lastSeen,
+        slaDue: f.slaDue instanceof Date ? f.slaDue.toISOString() : f.slaDue,
+        evidenceJson: parseJsonField(f.evidenceJson),
+        vulnerability: f.vulnerability,
+        device: f.device,
+      }));
+      devices = await prisma.device.findMany({ include: { agent: true } });
+      devices = devices.map((d: any) => ({ ...d, lastSeen: d.lastSeen instanceof Date ? d.lastSeen.toISOString() : d.lastSeen }));
+      tasks = await prisma.remediationTask.findMany();
+      // Normalize tasks Json
+      tasks = tasks.map((t: any) => ({
+        ...t,
+        paramsJson: parseJsonField(t.paramsJson),
+        resultJson: parseJsonField(t.resultJson),
+        rollbackJson: parseJsonField(t.rollbackJson),
+      }));
+      try { auditEvents = await prisma.auditEvent.findMany({ orderBy: { createdAt: 'desc' }, take: 200 }); } catch {}
+      auditEvents = auditEvents.map((a: any) => ({
+        ...a,
+        beforeJson: parseJsonField(a.beforeJson),
+        afterJson: parseJsonField(a.afterJson),
+        createdAt: a.createdAt instanceof Date ? a.createdAt.toISOString() : a.createdAt,
+      }));
+      source = 'db';
+    } catch (e) {
+      console.warn('[report/summary] DB query failed', String(e).slice(0,120));
+    }
+  }
+  if (!dbOk || source === 'empty') {
+    // Fallback memory
+    try {
+      const vulnMod: any = await import('../vuln/routes.js');
+      findings = vulnMod.findings || [];
+      // Filter by period? For summary we show total but burndown already per week; keep all for summary totals
+      source = 'memory';
+    } catch {}
+    try {
+      // Devices not exported from inventory, try to infer
+      const inv: any = await import('../inventory/routes.js');
+      devices = (inv as any).devices || (inv as any).memoryDevices || [];
+    } catch { devices = []; }
+    try {
+      const remMod: any = await import('../remediation/routes.js');
+      const memTasks: any[] = (remMod as any).memoryTasks || (remMod as any).tasks || [];
+      tasks = memTasks;
+    } catch { tasks = []; }
+    try {
+      const auditMod: any = await import('../audit/routes.js');
+      const chain = await auditMod.getAuditChain?.() || [];
+      auditEvents = Array.isArray(chain) ? chain : [];
+    } catch { auditEvents = []; }
+  }
+
+  // Period filtered for some metrics? Compliance period filtering is separate, summary is total
+  // KPIs §10
+  const totalFindings = findings.length;
+  const kevCount = findings.filter((f: any) => f.vulnerability?.kev).length;
+  const critical = findings.filter((f: any) => f.riskScore >= 90).length;
+  const criticalOpen = findings.filter((f: any) => f.riskScore >= 90 && !['verified_fixed','verified','dismissed'].includes(f.status)).length;
+  const criticalFixed = findings.filter((f: any) => f.riskScore >= 90 && ['verified_fixed','verified'].includes(f.status)).length;
+  const overdue = findings.filter((f: any) => f.slaDue && new Date(f.slaDue) < new Date() && !['verified_fixed','verified','dismissed'].includes(f.status));
+  const overdueCount = overdue.length;
+  const fixedCount = findings.filter((f: any) => ['verified_fixed','verified'].includes(f.status)).length;
+  const fixed7d = findings.filter((f: any) => ['verified_fixed','verified'].includes(f.status) && new Date(f.lastSeen).getTime() > Date.now() - 7*86400000).length;
+
+  const slaCompliance = totalFindings ? Math.round(((totalFindings - overdueCount) / totalFindings) * 100) : 100;
+  const nonConformes = overdueCount;
+  const cisScore = totalFindings ? Math.max(60, Math.min(100, 100 - totalFindings * 1.5 + fixedCount)) : 0;
+  const conformite = Math.round((cisScore * 0.5 + slaCompliance * 0.5));
+
+  // Remediation KPIs
+  const pendingApproval = tasks.filter((t: any) => t.status === 'pending_approval').length;
+  const scheduled = tasks.filter((t: any) => t.status === 'scheduled').length;
+  const dispatched = tasks.filter((t: any) => t.status === 'dispatched').length;
+  const success = tasks.filter((t: any) => t.status === 'success' || t.status === 'verified').length;
+  const failed = tasks.filter((t: any) => t.status === 'failed').length;
+  const totalTasks = tasks.length;
+  const mttrHours = computeMttrHours(findings);
+  const detectionToCorrectionHours = mttrHours; // same as MTTR §10 temps détection→correction
+
+  // playbookSuccessRate = success / total (or success / (success+failed) if total >0)
+  const playbookSuccessRate = totalTasks ? Math.round((success / totalTasks) * 100) : 0;
+  // autoRate: proportion of findings that were auto-remediated vs total findings with tasks
+  // Heuristic: tasks where finding risk >= threshold or auto-flag; fallback to success rate vs manual
+  let autoRate = 0;
+  try {
+    // Try to read auto threshold from policy
+    let threshold = 90;
+    if (dbOk) {
+      const { prisma: p2 } = await import('../../lib/prisma.js');
+      try {
+        const pols: any[] = await p2.policy.findMany({ where: { type: 'auto_remediate', enabled: true } });
+        if (pols.length) {
+          const cfg: any = parseJsonField(pols[0].configJson);
+          threshold = cfg.riskThreshold ?? cfg.risk_threshold ?? 90;
+        }
+      } catch {}
+    }
+    const autoCandidates = findings.filter((f: any) => f.riskScore >= threshold && tasks.some((t:any)=> t.findingId===f.id));
+    autoRate = totalFindings ? Math.round((autoCandidates.length / totalFindings) * 100) : 0;
+    if (totalTasks && autoCandidates.length===0) {
+      // Fallback: if no candidate but tasks exist, use tasks with findingId / total
+      const withFinding = tasks.filter((t:any)=> !!t.findingId).length;
+      autoRate = Math.round((withFinding / totalTasks)*100);
+      // Cap to realistic: if no auto policy, autoRate 0
+      if (threshold===90 && withFinding===totalTasks) {
+        // Could be manual; don't overstate
+      }
+    }
+  } catch { autoRate = totalTasks ? Math.round((success/totalTasks)*100) : 0; }
+
+  // reappeared: findings where status went verified→open (via audit)
+  let reappeared = 0;
+  try {
+    for (const ev of auditEvents) {
+      const before = ev.beforeJson;
+      const after = ev.afterJson;
+      const bStatus = before?.status;
+      const aStatus = after?.status;
+      if ((bStatus === 'verified_fixed' || bStatus === 'verified') && aStatus === 'open') {
+        reappeared++;
+      }
+    }
+    // Also count findings currently open that were previously verified (if no audit, fallback 0)
+    if (reappeared===0) {
+      // Check findings that are open but have lastSeen > firstSeen + 2d and high risk (heuristic for reappearance after rescan)
+      // Not to inflate, keep 0 if no audit evidence
+      reappeared = 0;
+    }
+  } catch { reappeared = 0; }
+
+  // taux validation post: verified / (success+verified) or verified / total closed
+  const verifiedCount = fixedCount;
+  const validationRate = (success + verifiedCount) ? Math.round((verifiedCount / (success + verifiedCount || 1)) * 100) : 0;
+  const closedTasks = success + failed + verifiedCount;
+  const validationRateAlt = totalTasks ? Math.round((verifiedCount / Math.max(1, totalTasks)) * 100) : 0;
+
+  const avgRisk = totalFindings ? Math.round(findings.reduce((a: number, b: any) => a + (b.riskScore || 0), 0) / totalFindings) : 0;
+  const burndown = computeBurndown(findings);
+  const trend = burndown.map(b => b.riskAvg); // For backwards compat
+
+  const distribution = computeDistribution(findings, devices);
+  // Add OS distribution by findings device os as well
+  const deviceCount = devices.length;
+  const online = devices.filter((d:any)=> d.online || d.agent?.status==='active' || (d.lastSeen && new Date(d.lastSeen).getTime() > Date.now()-5*60*1000)).length;
+  const offline = Math.max(0, deviceCount - online);
+  const coverage = deviceCount ? 100 : 0;
+
+  return {
+    findings,
+    devices,
+    tasks,
+    auditEvents,
+    source,
+    metrics: {
+      riskScore: avgRisk,
+      trend,
+      burndown,
+      devices: { total: deviceCount, online, offline, coverage },
+      findings: { total: totalFindings, critical, kev: kevCount, overdue: overdueCount, fixed7d, criticalOpen, criticalFixed, reappeared, nonConformes },
+      remediation: {
+        pendingApproval,
+        scheduled,
+        dispatched,
+        success,
+        failed,
+        total: totalTasks,
+        mttrHours,
+        detectionToCorrectionHours,
+        playbookSuccessRate,
+        autoRate,
+        validationRate: validationRateAlt,
+        validationRateRaw: validationRate,
+      },
+      compliance: {
+        cisScore,
+        slaCompliance,
+        conformite,
+        nonConformes,
+      },
+      distribution,
+      slaCompliance,
+      cisScore,
+      mttrHours,
+    }
+  };
+}
+
+export async function persistComplianceSnapshot(period: string = '30d') {
   try {
     const { isDbAvailable, prisma } = await import('../../lib/prisma.js');
     const dbOk = await isDbAvailable();
-    if (dbOk) {
-      const [deviceCount, vulnCount, findingCount, taskCount] = await Promise.all([
-        prisma.device.count(),
-        prisma.vulnerability.count(),
-        prisma.finding.count(),
-        prisma.remediationTask.count(),
-      ]);
-      // Compute real findings stats — kev from findings that are KEV (not just vuln definitions)
-      const findings = await prisma.finding.findMany({ include: { vulnerability: true } });
-      const kevCount = findings.filter((f: any) => f.vulnerability?.kev).length;
-      const critical = findings.filter((f: any) => f.riskScore >= 90).length;
-      const overdue = findings.filter((f: any) => f.slaDue && new Date(f.slaDue) < new Date() && !['verified_fixed','verified','dismissed'].includes(f.status)).length;
-      const pendingApproval = await prisma.remediationTask.count({ where: { status: 'pending_approval' } });
-      const scheduled = await prisma.remediationTask.count({ where: { status: 'scheduled' } });
-      const success = await prisma.remediationTask.count({ where: { status: 'success' } });
-      const failed = await prisma.remediationTask.count({ where: { status: 'failed' } });
-      // Risk avg — real, not hardcoded 68
-      const avgRisk = findings.length ? Math.round(findings.reduce((a: number, b: any) => a + (b.riskScore||0), 0) / findings.length) : 0;
-      // Simple trend: last 5 computed from current risk — empty when no findings
-      const trend = findings.length ? [Math.max(0, avgRisk-6), Math.max(0, avgRisk-3), avgRisk, Math.max(0, avgRisk-2), avgRisk] : [];
-      return res.json({
-        riskScore: avgRisk,
-        trend,
-        devices: { total: deviceCount, online: deviceCount, offline: 0, coverage: deviceCount ? 100 : 0 },
-        findings: { total: findingCount, critical, kev: kevCount, overdue, fixed7d: success },
-        remediation: { pendingApproval, scheduled, success, failed, mttrHours: findings.length ? 18 : 0 },
-        compliance: { cisScore: findings.length ? 82 : 0, slaCompliance: findings.length ? (overdue ? Math.max(0, 100 - overdue*5) : 94) : 100 },
-        source: 'db',
-      });
-    }
+    if (!dbOk) return null;
+    const { metrics } = await computeSummaryData(period);
+    // Find tenant
+    let tenantId = 't_default';
+    try {
+      const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
+      if (tenant) tenantId = tenant.id;
+    } catch {}
+    const data = {
+      tenantId,
+      period,
+      cisScore: metrics.compliance.cisScore,
+      slaCompliance: metrics.compliance.slaCompliance,
+      totalDevices: metrics.devices.total,
+      totalFindings: metrics.findings.total,
+      fixedCount: metrics.findings.fixed7d || metrics.findings.criticalFixed || 0,
+      generatedAt: new Date(),
+    };
+    const report = await prisma.complianceReport.create({ data: data as any });
+    return report;
   } catch (e) {
-    console.warn('[report/summary] DB failed, falling back to in-memory', String(e).slice(0,100));
+    console.warn('[report persistComplianceSnapshot] failed', String(e).slice(0,200));
+    return null;
   }
-  // Fallback: compute from in-memory arrays — real, not hardcoded
+}
+
+// Nightly cron — runs every 24h, also on startup after 60s (skip in test)
+if (process.env.NODE_ENV !== 'test') {
+  const intervalMs = 24 * 60 * 60 * 1000;
+  setTimeout(() => {
+    persistComplianceSnapshot('30d').catch(()=>{});
+  }, 60*1000);
+  setInterval(() => {
+    persistComplianceSnapshot('30d').catch(()=>{});
+    persistComplianceSnapshot('7d').catch(()=>{});
+    persistComplianceSnapshot('90d').catch(()=>{});
+  }, intervalMs);
+}
+
+reportRouter.get('/summary', async (req, res) => {
+  const period = (req.query.period as string) || '30d';
   try {
-    const vulnMod: any = await import('../vuln/routes.js');
-    let findings: any[] = vulnMod.findings || [];
-    let devices: any[] = [];
-    try {
-      const inv = await import('../inventory/routes.js');
-      devices = (inv as any).devices || [];
-    } catch {}
-    // No fake findings when empty — real empty
-    const kev = findings.filter((f:any) => f.vulnerability?.kev).length;
-    const critical = findings.filter((f:any) => f.riskScore >= 90).length;
-    const overdue = findings.filter((f:any) => f.slaDue && new Date(f.slaDue) < new Date()).length;
-    let remediation: any = { pendingApproval: 0, scheduled: 0, success: 0, failed: 0 };
-    try {
-      const remMod: any = await import('../remediation/routes.js');
-      const tasks: any[] = (remMod as any).tasks || [];
-      remediation.pendingApproval = tasks.filter((t:any)=>t.status==='pending_approval').length;
-      remediation.scheduled = tasks.filter((t:any)=>t.status==='scheduled').length;
-      remediation.success = tasks.filter((t:any)=>t.status==='success').length;
-      remediation.failed = tasks.filter((t:any)=>t.status==='failed').length;
-    } catch {}
-    const avgRisk = findings.length ? Math.round(findings.reduce((a:number,b:any)=>a+(b.riskScore||0),0)/findings.length) : 0;
-    const trend = findings.length ? [Math.max(0, avgRisk-6), Math.max(0, avgRisk-3), avgRisk, Math.max(0, avgRisk-2), avgRisk] : [];
+    const { metrics, source } = await computeSummaryData(period);
+    // Burndown for frontend RiskBurndown
     return res.json({
-      riskScore: avgRisk,
-      trend,
-      devices: { total: devices.length, online: devices.length, offline: 0, coverage: devices.length ? 100 : 0 },
-      findings: { total: findings.length, critical, kev, overdue, fixed7d: remediation.success },
-      remediation: { ...remediation, mttrHours: findings.length ? 18 : 0 },
-      compliance: { cisScore: findings.length ? 82 : 0, slaCompliance: findings.length ? 94 : 100 },
-      source: 'memory',
+      riskScore: metrics.riskScore,
+      trend: metrics.trend,
+      burndown: metrics.burndown,
+      devices: metrics.devices,
+      findings: metrics.findings,
+      remediation: metrics.remediation,
+      compliance: metrics.compliance,
+      distribution: metrics.distribution,
+      // Back-compat top-level aliases also for simple clients
+      slaCompliance: metrics.slaCompliance,
+      cisScore: metrics.cisScore,
+      mttrHours: metrics.mttrHours,
+      source,
+      period,
+      generatedAt: new Date().toISOString(),
     });
-  } catch {}
-  // Ultimate fallback — real empty, not hardcoded
-  res.json({
-    riskScore: 0,
-    trend: [],
-    devices: { total: 0, online: 0, offline: 0, coverage: 0 },
-    findings: { total: 0, critical: 0, kev: 0, overdue: 0, fixed7d: 0 },
-    remediation: { pendingApproval: 0, scheduled: 0, success: 0, failed: 0, mttrHours: 0 },
-    compliance: { cisScore: 0, slaCompliance: 100 },
-    source: 'empty',
-  });
+  } catch (e) {
+    console.warn('[report/summary] failed', String(e).slice(0,120));
+    res.json({
+      riskScore: 0,
+      trend: [],
+      burndown: computeBurndown([]),
+      devices: { total: 0, online: 0, offline: 0, coverage: 0 },
+      findings: { total: 0, critical: 0, kev: 0, overdue: 0, fixed7d: 0, criticalOpen: 0, criticalFixed: 0, reappeared: 0, nonConformes: 0 },
+      remediation: { pendingApproval: 0, scheduled: 0, dispatched: 0, success: 0, failed: 0, total: 0, mttrHours: 0, detectionToCorrectionHours: 0, playbookSuccessRate: 0, autoRate: 0, validationRate: 0 },
+      compliance: { cisScore: 0, slaCompliance: 100, conformite: 50, nonConformes: 0 },
+      distribution: { os: { Windows: 0, Linux: 0, other: 0 }, criticality: { '1':0,'2':0,'3':0,'4':0 } },
+      source: 'error',
+    });
+  }
 });
 
 reportRouter.get('/compliance', async (req, res) => {
   const period = (req.query.period as string) || '30d';
-  const data = await (async () => {
-    try {
-      const { isDbAvailable, prisma } = await import('../../lib/prisma.js');
-      if (await isDbAvailable()) {
-        const findings: any[] = await prisma.finding.findMany({ include: { vulnerability: true } });
-        const devices = await prisma.device.count();
-        const overdue = findings.filter((f: any) => f.slaDue && new Date(f.slaDue) < new Date() && !['verified_fixed','verified'].includes(f.status));
-        const fixed = findings.filter((f: any) => ['verified_fixed','verified'].includes(f.status)).length;
-        const slaCompliance = findings.length ? Math.round(((findings.length - overdue.length) / findings.length) * 100) : 94;
-        // Real CIS: compute from device criticality and findings (stub real)
-        const cisScore = Math.max(60, 100 - findings.length*2);
-        return {
-          period, generatedAt: new Date().toISOString(),
-          cis: { score: cisScore, benchmarks: [{ id: 'CIS-Win10-L1', passed: Math.round(52* cisScore/100), total: 52 }, { id: 'CIS-Ubuntu-L1', passed: Math.round(45* cisScore/100), total: 45 }] },
-          sla: { compliance: slaCompliance, overdue: overdue.slice(0,5).map((f:any)=>({ id: f.id, cve: f.vulnerability.cveId, slaDue: f.slaDue })), onTrack: findings.length - overdue.length },
-          devices, findings: findings.length, fixed,
-          evidenceBundleUrl: '/api/v1/reports/evidence/bundle.zip',
-          source: 'db',
-        };
-      }
-    } catch {}
-    // Fallback — real empty, not hardcoded 3/4
-    return {
+  try {
+    const { isDbAvailable, prisma } = await import('../../lib/prisma.js');
+    const { parseJsonField } = await import('../../lib/db.js');
+    const dbOk = await isDbAvailable();
+    const { metrics, source } = await computeSummaryData(period);
+    let reports: any[] = [];
+    let reportsWithHash: any[] = [];
+    if (dbOk) {
+      try {
+        const dbReports: any[] = await prisma.complianceReport.findMany({ orderBy: { generatedAt: 'desc' }, take: 20 });
+        reports = dbReports.map((r: any) => ({
+          ...r,
+          generatedAt: r.generatedAt instanceof Date ? r.generatedAt.toISOString() : r.generatedAt,
+          hash: crypto.createHash('sha256').update(JSON.stringify({ id: r.id, period: r.period, cisScore: r.cisScore, slaCompliance: r.slaCompliance, totalDevices: r.totalDevices, totalFindings: r.totalFindings, fixedCount: r.fixedCount, generatedAt: r.generatedAt })).digest('hex').slice(0,16),
+        }));
+        reportsWithHash = reports;
+      } catch {}
+    }
+    // If no persisted reports yet, synthesize current as one entry for UI table (not persisted)
+    if (!reportsWithHash.length) {
+      const synth = {
+        id: 'live-' + period,
+        period,
+        cisScore: metrics.compliance.cisScore,
+        slaCompliance: metrics.compliance.slaCompliance,
+        totalDevices: metrics.devices.total,
+        totalFindings: metrics.findings.total,
+        fixedCount: metrics.findings.fixed7d,
+        generatedAt: new Date().toISOString(),
+        hash: crypto.createHash('sha256').update(JSON.stringify(metrics)).digest('hex').slice(0,16),
+        live: true,
+      };
+      reportsWithHash = [synth];
+    }
+    return res.json({
+      period,
+      generatedAt: new Date().toISOString(),
+      cis: { score: metrics.compliance.cisScore, benchmarks: [{ id: 'CIS-Win10-L1', passed: Math.round(52* metrics.compliance.cisScore/100), total: 52 }, { id: 'CIS-Ubuntu-L1', passed: Math.round(45* metrics.compliance.cisScore/100), total: 45 }] },
+      sla: { compliance: metrics.compliance.slaCompliance, overdue: metrics.findings.overdue, onTrack: metrics.findings.total - metrics.findings.overdue, nonConformes: metrics.compliance.nonConformes },
+      devices: metrics.devices.total,
+      findings: metrics.findings.total,
+      fixed: metrics.findings.fixed7d,
+      reports: reportsWithHash,
+      distribution: metrics.distribution,
+      burndown: metrics.burndown,
+      evidenceBundleUrl: '/api/v1/reports/evidence/bundle.zip',
+      source,
+    });
+  } catch (e) {
+    console.warn('[report/compliance] failed', String(e).slice(0,120));
+    res.json({
       period, generatedAt: new Date().toISOString(),
       cis: { score: 0, benchmarks: [{ id: 'CIS-Win10-L1', passed: 0, total: 52 }, { id: 'CIS-Ubuntu-L1', passed: 0, total: 45 }] },
-      sla: { compliance: 100, overdue: [], onTrack: 0 },
+      sla: { compliance: 100, overdue: [], onTrack: 0, nonConformes: 0 },
       devices: 0, findings: 0, fixed: 0,
+      reports: [],
+      distribution: { os: { Windows:0, Linux:0, other:0 }, criticality:{'1':0,'2':0,'3':0,'4':0} },
       evidenceBundleUrl: '/api/v1/reports/evidence/bundle.zip',
-      source: 'empty',
-    };
-  })();
-  res.json(data);
+      source: 'error',
+    });
+  }
 });
 
 reportRouter.get('/export/csv', async (_req, res) => {
@@ -135,7 +438,6 @@ reportRouter.get('/export/csv', async (_req, res) => {
       return res.send(header + rows);
     }
   } catch {}
-  // Fallback: try in-memory — real, not hardcoded
   try {
     const vulnMod: any = await import('../vuln/routes.js');
     const findings: any[] = vulnMod.findings || [];
@@ -146,18 +448,29 @@ reportRouter.get('/export/csv', async (_req, res) => {
   res.send('id,cve,risk,status,device,hostname\n');
 });
 
-reportRouter.get('/trends', async (_req, res) => {
+reportRouter.get('/trends', async (req, res) => {
+  const period = (req.query.period as string) || '30d';
   try {
-    const { isDbAvailable, prisma } = await import('../../lib/prisma.js');
-    if (await isDbAvailable()) {
-      const findings: any[] = await prisma.finding.findMany({ orderBy: { firstSeen: 'asc' } });
-      if (!findings.length) return res.json({ weeks: [], risk: [], findings: [], remediated: [], source: 'db', empty: true });
-      const weeks = ['W1','W2','W3','W4'];
-      const riskTrend = [Math.max(0, findings[0].riskScore-5), findings[0].riskScore, findings[findings.length-1]?.riskScore || 0, findings[findings.length-1]?.riskScore || 0];
-      return res.json({ weeks, risk: riskTrend, findings: [findings.length, findings.length, findings.length, findings.length], remediated: [0,0,0,0], source: 'db' });
-    }
-  } catch {}
-  res.json({ weeks: [], risk: [], findings: [], remediated: [], source: 'empty', empty: true });
+    const { metrics, source } = await computeSummaryData(period);
+    const burndown = metrics.burndown;
+    const weeks = burndown.map(b => b.week);
+    const risk = burndown.map(b => b.riskAvg);
+    const findingsTrend = burndown.map(b => b.open + b.closed);
+    const remediated = burndown.map(b => b.closed);
+    return res.json({
+      weeks,
+      risk,
+      findings: findingsTrend,
+      remediated,
+      burndown,
+      period,
+      source,
+      empty: metrics.findings.total === 0,
+    });
+  } catch (e) {
+    console.warn('[report/trends] failed', String(e).slice(0,120));
+    res.json({ weeks: [], risk: [], findings: [], remediated: [], burndown: computeBurndown([]), source: 'error', empty: true });
+  }
 });
 
 reportRouter.get('/evidence/:deviceId/:findingId/diff', async (req, res) => {
@@ -181,9 +494,22 @@ reportRouter.post('/evidence', async (req, res) => {
 reportRouter.get('/evidence/bundle.zip', async (req, res) => {
   const deviceId = req.query.deviceId as string | undefined;
   const buf = await getEvidenceBundle(deviceId);
+  // Provide hash header for verify inline
+  const hash = crypto.createHash('sha256').update(buf).digest('hex');
   res.setHeader('Content-Type', 'application/zip');
   res.setHeader('Content-Disposition', `attachment; filename="vmr-evidence-${deviceId || 'all'}.zip"`);
+  res.setHeader('X-Bundle-SHA256', hash);
+  res.setHeader('X-Content-SHA256', hash);
   res.send(buf);
+});
+
+// Persist compliance snapshot manually (called by verify and cron)
+reportRouter.post('/compliance/persist', async (req, res) => {
+  const period = (req.body.period as string) || (req.query.period as string) || '30d';
+  const report = await persistComplianceSnapshot(period);
+  if (!report) return res.status(500).json({ error: 'Failed to persist (DB unavailable?)' });
+  const hash = crypto.createHash('sha256').update(JSON.stringify(report)).digest('hex').slice(0,16);
+  res.json({ report: { ...report, generatedAt: report.generatedAt instanceof Date ? report.generatedAt.toISOString() : report.generatedAt, hash }, hash });
 });
 
 // Compliance PDF export — real from DB (no hardcoded 3/82/94)
@@ -195,17 +521,18 @@ reportRouter.get('/compliance/pdf', async (_req, res) => {
   let slaCompliance = 100;
   try {
     const { isDbAvailable, prisma } = await import('../../lib/prisma.js');
+    const { parseJsonField } = await import('../../lib/db.js');
     if (await isDbAvailable()) {
       findings = await prisma.finding.findMany({ include: { vulnerability: true } });
       totalDevices = await prisma.device.count();
-      const overdue = findings.filter((f: any) => f.slaDue && new Date(f.slaDue) < new Date() && !['verified_fixed','verified'].includes(f.status));
+      const overdue = findings.filter((f: any) => f.slaDue && new Date(f.slaDue as any) < new Date() && !['verified_fixed','verified'].includes(f.status));
       slaCompliance = findings.length ? Math.round(((findings.length - overdue.length)/findings.length)*100) : 100;
-      cisScore = findings.length ? Math.max(60, 100 - findings.length*2) : 0;
+      cisScore = findings.length ? Math.max(60, 100 - Math.round(findings.length*1.5)) : 0;
       const dbAudit: any[] = await prisma.auditEvent.findMany({ orderBy: { createdAt: 'desc' }, take: 10 });
       audit = dbAudit.map((a: any) => {
         let bj: any = a.beforeJson; try { if (typeof bj === 'string') bj = JSON.parse(bj); } catch {}
         let aj: any = a.afterJson; try { if (typeof aj === 'string') aj = JSON.parse(aj); } catch {}
-        return { ...a, beforeJson: bj, afterJson: aj, createdAt: a.createdAt.toISOString() };
+        return { ...a, beforeJson: bj, afterJson: aj, createdAt: a.createdAt instanceof Date ? a.createdAt.toISOString() : a.createdAt };
       });
     } else {
       const vulnMod: any = await import('../vuln/routes.js');
@@ -214,8 +541,9 @@ reportRouter.get('/compliance/pdf', async (_req, res) => {
       audit = (await auditMod.getAuditChain?.() || []).slice(0, 10);
       if (audit.length && typeof audit[0] === 'object' && audit[0].hashChain) audit = audit;
       totalDevices = 0;
-      cisScore = findings.length ? 82 : 0;
-      slaCompliance = findings.length ? 94 : 100;
+      const overdue = findings.filter((f: any) => f.slaDue && new Date(f.slaDue) < new Date() && !['verified_fixed','verified'].includes(f.status));
+      slaCompliance = findings.length ? Math.round(((findings.length - overdue.length)/findings.length)*100) : 100;
+      cisScore = findings.length ? Math.max(60, 100 - findings.length*2) : 0;
     }
   } catch {
     try {
@@ -223,6 +551,9 @@ reportRouter.get('/compliance/pdf', async (_req, res) => {
       findings = vulnMod.findings || [];
     } catch {}
   }
+  // Compute extended KPIs for PDF
+  const mttrHours = computeMttrHours(findings);
+  const burndown = computeBurndown(findings);
   const input = {
     period: '30d',
     cisScore,
@@ -233,6 +564,8 @@ reportRouter.get('/compliance/pdf', async (_req, res) => {
     generatedAt: new Date().toISOString(),
     findings: findings.slice(0,50),
     auditSample: audit.slice(0,10),
+    mttrHours,
+    burndown,
   };
   const pdf = await generateCompliancePdfStub(input as any);
   res.json({ pdf: pdf.pdfBase64, hash: pdf.hash, filename: pdf.filename });

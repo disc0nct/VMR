@@ -12,6 +12,11 @@ export interface CompliancePdfInput {
   generatedAt: string;
   findings: any[];
   auditSample: any[];
+  mttrHours?: number;
+  burndown?: { week: string; open: number; closed: number; riskAvg: number }[];
+  playbookSuccessRate?: number;
+  autoRate?: number;
+  validationRate?: number;
 }
 
 /** Real PDF via pdfkit — auditor-grade compliance report (not JSON renamed .pdf) */
@@ -36,8 +41,8 @@ export function generateCompliancePdf(input: CompliancePdfInput): Promise<{ pdfB
       doc.fontSize(10).fillColor('#64748B').text(`Generated: ${input.generatedAt}  •  Tenant: ${input.tenantId || 'default'}  •  On-Prem`);
       doc.moveDown(1);
 
-      // Summary box
-      doc.fontSize(13).fillColor('#0F172A').text('Executive Summary', { underline: true });
+      // Summary box — 10 KPIs §10
+      doc.fontSize(13).fillColor('#0F172A').text('Executive Summary — 10 KPIs §10', { underline: true });
       doc.moveDown(0.4);
       const rows: [string, string][] = [
         ['Total hosts', String(input.totalDevices)],
@@ -45,6 +50,11 @@ export function generateCompliancePdf(input: CompliancePdfInput): Promise<{ pdfB
         ['Fixed (verified)', String(input.fixedCount)],
         ['CIS score', `${input.cisScore}`],
         ['SLA compliance', `${input.slaCompliance}%`],
+        ['MTTR (détection→correction)', `${input.mttrHours ?? 0}h`],
+        ['Succès playbooks', `${input.playbookSuccessRate ?? 0}%`],
+        ['Taux auto', `${input.autoRate ?? 0}%`],
+        ['Validation post', `${input.validationRate ?? 0}%`],
+        ['Burndown', input.burndown ? input.burndown.map(b=>`${b.week}:${b.open}o/${b.closed}c`).join(' ') : '—'],
       ];
       rows.forEach(([k, v]) => {
         doc.fontSize(10).fillColor('#475569').text(k, { continued: true })

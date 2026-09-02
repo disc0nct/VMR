@@ -38,6 +38,14 @@
   --info: #0284C7;
   /* Sidebar */
   --sidebar-w: 232px;
+  /* Legacy palette aliases — frozen per Global Constraints, map to CSS vars to prevent bleed */
+  --slate0: var(--bg-app);
+  --slate1: var(--bg-surface);
+  --slate2: var(--border-default);
+  --stone: var(--text-primary);
+  --amber0: var(--warning);
+  --vermilion: var(--danger);
+  --teal0: var(--accent);
 }
 
 html.dark {
@@ -64,6 +72,14 @@ html.dark {
   --danger-hover: #DC2626;
   --warning: #F59E0B;
   --info: #0EA5E9;
+  /* Legacy aliases dark */
+  --slate0: var(--bg-app);
+  --slate1: var(--bg-surface);
+  --slate2: var(--border-default);
+  --stone: var(--text-primary);
+  --amber0: var(--warning);
+  --vermilion: var(--danger);
+  --teal0: var(--accent);
 }
 
 body {
@@ -148,3 +164,11 @@ a, button, input, select, textarea {
 
 /* Recharts tick color */
 .recharts-cartesian-axis-tick-value { fill: var(--text-muted); font-size: 10px; }
+
+/* Fix: audit widgets token bleed — ensure audit/log widgets use var(--bg-surface) not hardcoded slate */
+/* All .audit-widget, .widget, .kpi-card must inherit var tokens; no bg-slate* hardcoded remains after Task 8 */
+.audit-widget, .widget-risk, .widget-kev, .widget-kanban, .widget-evidence {
+  background: var(--bg-surface);
+  border-color: var(--border-default);
+  color: var(--text-primary);
+}
