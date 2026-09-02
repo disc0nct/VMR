@@ -1,11 +1,14 @@
 "use client";
-import { useState } from "react";
-import { useRouter } from "next/navigation";
+import { Suspense, useEffect, useState } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
 import { ThemeToggle } from "../../components/theme-toggle";
 import { Button } from "../../components/ui";
+import { notifyAuthChange } from "../../components/auth";
 
-export default function Login() {
+function LoginInner() {
   const router = useRouter();
+  const searchParams = useSearchParams();
+  const nextPath = searchParams.get("next") || "/";
   const [email, setEmail] = useState("admin@vmr.local");
   const [password, setPassword] = useState("Admin123!");
   const [totpCode, setTotpCode] = useState("");
@@ -13,6 +16,12 @@ export default function Login() {
   const [msg, setMsg] = useState("");
   const [msgOk, setMsgOk] = useState(false);
   const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    const t = localStorage.getItem("vmr_token");
+    const u = localStorage.getItem("vmr_user");
+    if (t && u) router.replace(nextPath);
+  }, [router, nextPath]);
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
@@ -33,9 +42,10 @@ export default function Login() {
       }
       localStorage.setItem("vmr_token", j.token);
       localStorage.setItem("vmr_user", JSON.stringify(j.user));
-      document.cookie = `vmr_token=${j.token}; path=/; max-age=28800`;
+      document.cookie = `vmr_token=${j.token}; path=/; max-age=28800; SameSite=Lax`;
+      notifyAuthChange();
       setMsgOk(true); setMsg(`Welcome, ${j.user.role}`);
-      setTimeout(() => router.push("/"), 600);
+      setTimeout(() => router.push(nextPath), 600);
     } catch { setMsg(`Network error — is the backend running on :3001?`); }
     finally { setLoading(false); }
   }
@@ -45,7 +55,6 @@ export default function Login() {
       <div className="flex justify-end p-4"><ThemeToggle /></div>
       <div className="flex-1 flex items-center justify-center p-4">
         <div className="w-full max-w-[360px]">
-          {/* Logo */}
           <div className="flex items-center gap-3 mb-8">
             <div className="w-10 h-10 rounded-lg bg-accent flex items-center justify-center">
               <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="white" strokeWidth="2.5"><path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5"/></svg>
@@ -92,4 +101,8 @@ export default function Login() {
       </div>
     </div>
   );
+}
+
+export default function Login() {
+  return <Suspense fallback={<div className="min-h-screen bg-bg-app" />}><LoginInner /></Suspense>;
 }

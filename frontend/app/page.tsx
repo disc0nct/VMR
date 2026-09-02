@@ -1,13 +1,15 @@
 "use client";
 import { useEffect, useState, useCallback } from "react";
+import { useRouter } from "next/navigation";
 import { Shell, PageHeader, Content } from "../components/shell";
 import { Button, Card, Stat, Badge, EmptyState, Skeleton, CopyButton } from "../components/ui";
-import { useAuth, authHeaders } from "../components/auth";
+import { useAuth } from "../components/auth";
 
 const API = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1").replace(/\/$/, "");
 
 export default function Dashboard() {
   const auth = useAuth();
+  const router = useRouter();
   const [summary, setSummary] = useState<any>(null);
   const [findings, setFindings] = useState<any[]>([]);
   const [tasks, setTasks] = useState<any[]>([]);
@@ -17,21 +19,28 @@ export default function Dashboard() {
   const [enrollToken, setEnrollToken] = useState("");
   const [showAddHosts, setShowAddHosts] = useState(false);
 
+  // gate: middleware already redirects, this is client fallback to avoid flicker/data fetch for anon
+  useEffect(() => {
+    if (auth.loaded && !auth.user) router.replace("/login?next=%2F");
+  }, [auth.loaded, auth.user, router]);
+
   const loadAll = useCallback(() => {
+    if (auth.loaded && !auth.user) return;
     let done = 0;
     const finish = () => { done++; if (done >= 4) setLoading(false); };
     fetch(`${API}/reports/summary`).then(r => r.json()).then(setSummary).catch(() => {}).finally(finish);
     fetch(`${API}/findings`).then(r => r.json()).then(d => setFindings(d.findings || [])).catch(() => {}).finally(finish);
     fetch(`${API}/remediations`).then(r => r.json()).then(d => setTasks(d.tasks || [])).catch(() => {}).finally(finish);
     fetch(`${API}/devices`).then(r => r.json()).then(d => setDevices(d.devices || [])).catch(() => {}).finally(finish);
-  }, []);
+  }, [auth.loaded, auth.user]);
 
   useEffect(() => {
-    auth.load();
+    if (!auth.loaded) return;
+    if (!auth.user) return;
     loadAll();
     const iv = setInterval(loadAll, 30000);
     return () => clearInterval(iv);
-  }, [loadAll]);
+  }, [auth.loaded, auth.user, loadAll]);
 
   useEffect(() => {
     if (!loading && devices.length === 0 && !enrollToken) {

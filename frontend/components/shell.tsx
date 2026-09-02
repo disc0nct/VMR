@@ -1,7 +1,9 @@
 "use client";
 import { useEffect, useState } from "react";
+import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { ThemeToggle } from "./theme-toggle";
-import { useAuth, authHeaders } from "./auth";
+import { useAuth } from "./auth";
 
 const NAV = [
   { href: "/", label: "Dashboard", icon: "M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0h6", count: null },
@@ -14,19 +16,22 @@ const NAV = [
 ];
 
 export function Shell({ children, active }: { children: React.ReactNode; active: string }) {
-  const { user, load } = useAuth();
+  const { user, loaded, logout } = useAuth();
+  const router = useRouter();
   const [sidebarOpen, setSidebarOpen] = useState(false);
-  const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
 
-  useEffect(() => { load(); }, [load]);
+  // Client-side guard: if middleware missed (e.g. dev or direct localStorage clear), push to login
+  useEffect(() => {
+    if (loaded && !user) {
+      const next = encodeURIComponent(window.location.pathname + window.location.search);
+      router.replace(`/login?next=${next}`);
+    }
+  }, [loaded, user, router]);
 
   function handleLogout() {
-    const t = localStorage.getItem("vmr_token");
-    localStorage.removeItem("vmr_token");
-    localStorage.removeItem("vmr_user");
-    document.cookie = "vmr_token=; path=/; max-age=0";
-    if (t) fetch(`${API}/auth/logout`, { method: "POST", headers: authHeaders() }).catch(() => {});
-    location.reload();
+    logout();
+    router.push("/login");
+    router.refresh();
   }
 
   return (
@@ -45,11 +50,11 @@ export function Shell({ children, active }: { children: React.ReactNode; active:
         {/* Nav */}
         <nav className="flex-1 px-2 py-3 space-y-0.5 overflow-y-auto relative">
           {NAV.map(item => (
-            <a key={item.href} href={item.href}
+            <Link key={item.href} href={item.href}
               className={`nav-item relative ${active === item.href ? "active" : ""}`}>
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="shrink-0"><path strokeLinecap="round" strokeLinejoin="round" d={item.icon}/></svg>
               <span>{item.label}</span>
-            </a>
+            </Link>
           ))}
         </nav>
 
@@ -74,6 +79,7 @@ export function Shell({ children, active }: { children: React.ReactNode; active:
           </button>
           <div className="flex-1" />
           <ThemeToggle />
+          <div className="min-w-[160px] flex justify-end" suppressHydrationWarning>
           {user ? (
             <div className="flex items-center gap-3">
               <div className="text-right hidden sm:block">
@@ -85,9 +91,18 @@ export function Shell({ children, active }: { children: React.ReactNode; active:
               </div>
               <button onClick={handleLogout} className="text-xs text-text-muted hover:text-text-primary px-2 py-1 rounded hover:bg-surface-hover">Logout</button>
             </div>
+          ) : !loaded ? (
+            <div className="flex items-center gap-3 animate-pulse" aria-hidden>
+              <div className="text-right hidden sm:block space-y-1">
+                <div className="h-3 w-24 bg-[var(--border-default)] rounded" />
+                <div className="h-2 w-12 bg-[var(--border-default)] rounded ml-auto" />
+              </div>
+              <div className="w-7 h-7 rounded-full bg-[var(--border-default)]" />
+            </div>
           ) : (
-            <a href="/login" className="px-3.5 py-1.5 rounded-md bg-accent text-white text-xs font-medium hover:bg-[var(--accent-hover)]">Sign in</a>
+            <Link href="/login" className="px-3.5 py-1.5 rounded-md bg-accent text-white text-xs font-medium hover:bg-[var(--accent-hover)]">Sign in</Link>
           )}
+          </div>
         </header>
 
         {/* Content */}
