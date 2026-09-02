@@ -729,7 +729,7 @@ describe("T01-T10 E2E — PFE Gap Closure", () => {
         osVersion: "22.04",
         collectors: {
           software: [{ name: "openssl", version: "3.0.2", vendor: "OpenSSL" }],
-          trivy: [{ cve: "CVE-2024-4603", pkg: "openssl", installed: "3.0.2", fixed: "3.0.14", cvss: 9.8 }],
+          trivy: [{ cve: "CVE-2024-4603", pkg: "openssl", installed: "3.0.2", fixed: "3.0.14", cvss: 9.8, kev: true }],
         },
       });
 

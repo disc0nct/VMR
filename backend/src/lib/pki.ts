@@ -6,7 +6,22 @@ import pino from 'pino';
 
 const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
 
-const CA_DIR = process.env.VMR_CA_DIR || path.join(process.cwd(), 'data', 'pki');
+// Resolve relative to the compiled module (backend/dist/lib) so runtime state
+// always lands in backend/data regardless of process.cwd(). In dev (tsx src/),
+// this resolves to backend/src/lib -> climb one more to reach backend/.
+function defaultBackendRoot(): string {
+  // import.meta.url = .../backend/dist/lib/pki.js (built) or .../backend/src/lib/pki.ts (tsx)
+  const here = path.dirname(decodeURIComponent(new URL(import.meta.url).pathname).replace(/^\/([A-Za-z]:)/, '$1'));
+  // walk up until directory containing 'prisma' schema dir
+  let dir = here;
+  for (let i = 0; i < 6; i++) {
+    if (fs.existsSync(path.join(dir, 'package.json')) && fs.existsSync(path.join(dir, 'prisma'))) return dir;
+    dir = path.dirname(dir);
+  }
+  return process.cwd();
+}
+
+const CA_DIR = process.env.VMR_CA_DIR || path.join(defaultBackendRoot(), 'data', 'pki');
 const CA_CERT_PATH = path.join(CA_DIR, 'ca.crt');
 const CA_KEY_PATH = path.join(CA_DIR, 'ca.key');
 

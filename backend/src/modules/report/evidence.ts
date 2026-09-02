@@ -5,7 +5,19 @@ import pino from 'pino';
 
 const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
 
-const EVIDENCE_ROOT = process.env.EVIDENCE_ROOT || path.join(process.cwd(), 'data', 'evidence');
+// Resolve relative to the compiled module so runtime state always lands in
+// backend/data regardless of process.cwd() (see pki.ts defaultBackendRoot).
+function defaultBackendRoot(): string {
+  const here = path.dirname(decodeURIComponent(new URL(import.meta.url).pathname).replace(/^\/([A-Za-z]:)/, '$1'));
+  let dir = here;
+  for (let i = 0; i < 6; i++) {
+    if (fs.existsSync(path.join(dir, 'package.json')) && fs.existsSync(path.join(dir, 'prisma'))) return dir;
+    dir = path.dirname(dir);
+  }
+  return process.cwd();
+}
+
+const EVIDENCE_ROOT = process.env.EVIDENCE_ROOT || path.join(defaultBackendRoot(), 'data', 'evidence');
 const S3_ENDPOINT = process.env.S3_ENDPOINT;
 const S3_BUCKET = process.env.S3_BUCKET || 'vmr-evidence';
 

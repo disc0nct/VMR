@@ -240,19 +240,22 @@ inventoryRouter.post('/:id/inventory', async (req, res) => {
             const cvss = typeof tv.cvss === 'number' ? tv.cvss : null;
             const existingVuln = existingVulnMap.get(cveId);
             if (existingVuln) {
-              // Preserve aliases, add pkg
+              // Preserve aliases + existing KEV intel, add pkg
               const aliasSet = new Set(String(existingVuln.aliases || '').split(',').map((s: string) => s.trim()).filter(Boolean));
               if (tv.pkg) aliasSet.add(String(tv.pkg).toLowerCase());
               aliasSet.add('trivy');
               const aliases = [...aliasSet].join(',');
+              // KEV is upgrade-only: intel DB or agent-side KEV cache can flag it, never unflag
+              const kevUpgraded = existingVuln.kev === true || tv.kev === true;
               toUpdate.push(prisma.vulnerability.update({
                 where: { cveId },
-                data: { cvss: cvss ?? undefined, description: tv.title ? String(tv.title).slice(0, 500) : undefined, fixedVersion: tv.fixed ? String(tv.fixed) : undefined, aliases },
+                data: { cvss: cvss ?? undefined, kev: kevUpgraded, description: tv.title ? String(tv.title).slice(0, 500) : undefined, fixedVersion: tv.fixed ? String(tv.fixed) : undefined, aliases },
               }));
               vulnIdMap.set(cveId, existingVuln.id);
             } else {
+              // New CVE: honor agent-side KEV cache flag (agent merges CISA KEV offline bundle)
               toCreate.push(prisma.vulnerability.create({
-                data: { cveId, cvss, kev: false, description: tv.title ? String(tv.title).slice(0, 500) : `Trivy: ${tv.pkg}`, fixedVersion: tv.fixed ? String(tv.fixed) : undefined, aliases: tv.pkg ? `${String(tv.pkg).toLowerCase()},trivy` : 'trivy' },
+                data: { cveId, cvss, kev: tv.kev === true, description: tv.title ? String(tv.title).slice(0, 500) : `Trivy: ${tv.pkg}`, fixedVersion: tv.fixed ? String(tv.fixed) : undefined, aliases: tv.pkg ? `${String(tv.pkg).toLowerCase()},trivy` : 'trivy' },
               }).then((v: any) => { vulnIdMap.set(cveId, v.id); return v; }).catch(() => null));
             }
           }
@@ -272,8 +275,11 @@ inventoryRouter.post('/:id/inventory', async (req, res) => {
           const vulnId = vulnIdMap.get(cveId);
           if (!vulnId || existingFindingSet.has(vulnId)) continue;
           const cvss = typeof tv.cvss === 'number' ? tv.cvss : null;
-          const risk = computeRiskScore({ cvss, isKev: false, criticality: updated.criticality || 3 });
-          const slaDue = computeSlaDue(risk, false, cvss);
+          // KEV status: intel DB (seeded/imported) wins, else agent-side flag from its offline KEV cache
+          const vulnRow = existingVulnMap.get(cveId);
+          const isKev = vulnRow?.kev === true || tv.kev === true;
+          const risk = computeRiskScore({ cvss, isKev, criticality: updated.criticality || 3 });
+          const slaDue = computeSlaDue(risk, isKev, cvss);
           const evidence: any = { scanner: 'trivy', pkg: tv.pkg, installed: tv.installed, fixed: tv.fixed, severity: tv.severity, target: tv.target };
           newFindings.push({
             tenantId, deviceId: updated.id, vulnerabilityId: vulnId, status: 'open', riskScore: risk,

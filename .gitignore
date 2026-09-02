@@ -26,3 +26,5 @@ frontend/tsconfig.tsbuildinfo
 backend/prisma/postgres-init.sql
 dump.rdb
 frontend/dump.rdb
+data/
+tmp_*.txt

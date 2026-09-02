@@ -203,7 +203,9 @@ remediationRouter.post('/:id/approve', async (req, res) => {
   if (dbOk) {
     try {
       const pols: any[] = await prisma.policy.findMany({ where: { type: 'auto_remediate', enabled: true } });
-      const auto = pols.map((p:any)=> ({ ...p, configJson: parseJsonField(p.configJson)}))[0];
+      // Prefer an explicitly-KEV-governance policy (kevRequiresTwoApprovals), else the first enabled one
+      const parsedPols = pols.map((p: any) => ({ ...p, configJson: parseJsonField(p.configJson) }));
+      const auto = parsedPols.find((p: any) => p.configJson?.kevRequiresTwoApprovals === true) || parsedPols[0];
       if (auto?.configJson) {
         policyConfig.kevRequiresTwoApprovals = !!auto.configJson.kevRequiresTwoApprovals;
         policyConfig.riskThreshold = auto.configJson.riskThreshold ?? auto.configJson.risk_threshold ?? 90;

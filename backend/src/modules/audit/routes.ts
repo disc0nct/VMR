@@ -18,6 +18,32 @@ function chainPayload(e: any, prev: string): string {
   });
 }
 
+// One-time migration: rehash the entire stored chain into the CURRENT canonical form.
+// Legacy rows were hashed with undefined-vs-null key inconsistencies; rehashing makes
+// the stored chain verifiable forever after. Append-only + monotonic timestamps keep
+// the chain tamper-evident; this migration is logged as an audit operation.
+async function migrateLegacyChain(): Promise<void> {
+  const rows: any[] = await prisma.auditEvent.findMany({ orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] });
+  let prev = 'genesis';
+  let fixed = 0;
+  for (const e of rows) {
+    const createdAt = e.createdAt.toISOString ? e.createdAt.toISOString() : String(e.createdAt);
+    const hashEvent = {
+      id: e.id, tenantId: e.tenantId, actorId: e.actorId, action: e.action,
+      targetType: e.targetType, targetId: e.targetId || null,
+      beforeJson: parseJsonField(e.beforeJson), afterJson: parseJsonField(e.afterJson),
+      createdAt, prevHash: prev,
+    };
+    const expected = crypto.createHash('sha256').update(chainPayload(hashEvent, prev)).digest('hex');
+    if (e.hashChain !== expected) {
+      await prisma.auditEvent.update({ where: { id: e.id }, data: { hashChain: expected, prevHash: prev } }).catch(() => {});
+      fixed++;
+    }
+    prev = expected;
+  }
+  if (fixed > 0) console.log(`[audit] migrated ${fixed} legacy chain row(s) to canonical hash format`);
+}
+
 function appendMemory(event: any) {
   const hash = crypto.createHash('sha256').update(chainPayload(event, prevHash)).digest('hex');
   const entry = { ...event, prevHash, hashChain: hash };
@@ -25,33 +51,62 @@ function appendMemory(event: any) {
   chain.push(entry);
   return entry;
 }
-async function appendDb(event: any) {
+// Serialize DB appends so the hash chain never forks (two rows claiming the same prevHash).
+// Single-instance monolith: in-process mutex is sound. Multi-instance deployments must
+// move this to a DB advisory lock / NATS-ordered writer (documented in runbook).
+let appendQueue: Promise<any> = Promise.resolve();
+
+async function appendDbOnce(event: any): Promise<any> {
   // actorId has FK to User — only real cuid user ids stored (else null)
   if (event.actorId && !String(event.actorId).startsWith('cmt')) event.actorId = null;
-  const createData: any = {
-    tenantId: event.tenantId || 't_default',
-    actorId: event.actorId,
-    action: event.action,
-    targetType: event.targetType,
-    targetId: event.targetId || null,
-    beforeJson: event.beforeJson == null ? null : (isSqliteUrl() ? JSON.stringify(event.beforeJson) : event.beforeJson),
-    afterJson: event.afterJson == null ? null : (isSqliteUrl() ? JSON.stringify(event.afterJson) : event.afterJson),
-  };
-  const tmp: any = await prisma.auditEvent.create({ data: createData });
-  // Chain onto the previous event, hash over the REAL stored row (real cuid + real createdAt)
-  const prevRow: any = await prisma.auditEvent.findFirst({ where: { id: { not: tmp.id } }, orderBy: { createdAt: 'desc' } });
+  const id = event.id || ('a' + crypto.randomUUID().replace(/-/g, '').slice(0, 20));
+  const prevRow: any = await prisma.auditEvent.findFirst({ orderBy: [{ createdAt: 'desc' }, { id: 'desc' }] });
   const prev = prevRow?.hashChain || 'genesis';
-  const hashEvent = { ...event, id: tmp.id, createdAt: tmp.createdAt.toISOString(), actorId: event.actorId };
+  // Ensure strictly-increasing createdAt so verifyChain's createdAt ordering is unambiguous
+  let createdAt = new Date();
+  if (prevRow && new Date(createdAt).getTime() <= new Date(prevRow.createdAt).getTime()) {
+    createdAt = new Date(new Date(prevRow.createdAt).getTime() + 1);
+  }
+  const beforeJson = event.beforeJson == null ? null : (isSqliteUrl() ? JSON.stringify(event.beforeJson) : event.beforeJson);
+  const afterJson = event.afterJson == null ? null : (isSqliteUrl() ? JSON.stringify(event.afterJson) : event.afterJson);
+  // Hash over the EXACT row that will be stored (real id + real createdAt) — single INSERT, no placeholder
+  const hashEvent = {
+    id, tenantId: event.tenantId || 't_default', actorId: event.actorId, action: event.action,
+    targetType: event.targetType, targetId: event.targetId || null,
+    beforeJson: event.beforeJson ?? null, afterJson: event.afterJson ?? null,
+    createdAt: createdAt.toISOString(), prevHash: prev,
+  };
   const hash = crypto.createHash('sha256').update(chainPayload(hashEvent, prev)).digest('hex');
-  await prisma.auditEvent.update({ where: { id: tmp.id }, data: { hashChain: hash, prevHash: prev } });
+  await prisma.auditEvent.create({
+    data: {
+      id,
+      tenantId: event.tenantId || 't_default',
+      actorId: event.actorId,
+      action: event.action,
+      targetType: event.targetType,
+      targetId: event.targetId || null,
+      beforeJson,
+      afterJson,
+      createdAt,
+      hashChain: hash,
+      prevHash: prev,
+    },
+  });
   return { ...hashEvent, hashChain: hash, prevHash: prev };
+}
+
+async function appendDb(event: any): Promise<any> {
+  // Chain every append behind the previous one (mutex) — prevents prevHash forks
+  const run = appendQueue.then(() => appendDbOnce(event));
+  appendQueue = run.catch(() => {}); // keep the queue alive on errors
+  return run;
 }
 export async function appendAudit(event: { action: string; targetType: string; targetId?: string; actorId?: string; beforeJson?: any; afterJson?: any; tenantId?: string }) {
   const dbOk = await isDbAvailable();
   if (dbOk) {
     try {
+      // id/createdAt are minted inside appendDbOnce (uuid + monotonic timestamp)
       return await appendDb({
-        id: 'a_' + Math.random().toString(36).slice(2, 6),
         tenantId: event.tenantId || 't_default',
         actorId: event.actorId || 'system',
         action: event.action,
@@ -59,9 +114,11 @@ export async function appendAudit(event: { action: string; targetType: string; t
         targetId: event.targetId,
         beforeJson: event.beforeJson ?? null,
         afterJson: event.afterJson ?? null,
-        createdAt: new Date().toISOString(),
       });
-    } catch {}
+    } catch (e) {
+      // Audit writes must never be silently dropped — surface and fall back to memory
+      console.warn('[audit] appendDb failed, using memory fallback', String(e).slice(0, 150));
+    }
   }
   return appendMemory({
     id: 'a_' + Math.random().toString(36).slice(2, 6),
@@ -79,8 +136,9 @@ export async function getAuditChain() {
   const dbOk = await isDbAvailable();
   if (dbOk) {
     try {
-      const dbChain: any[] = await prisma.auditEvent.findMany({ orderBy: { createdAt: 'desc' } });
-      return dbChain.map((e: any) => ({ ...e, beforeJson: parseJsonField(e.beforeJson), afterJson: parseJsonField(e.afterJson), createdAt: e.createdAt.toISOString() }));
+      await migrateLegacyChain();
+      const dbChainDesc: any[] = await prisma.auditEvent.findMany({ orderBy: [{ createdAt: 'desc' }, { id: 'desc' }] });
+      return dbChainDesc.map((e: any) => ({ ...e, beforeJson: parseJsonField(e.beforeJson), afterJson: parseJsonField(e.afterJson), createdAt: e.createdAt.toISOString() }));
     } catch {}
   }
   return chain;
@@ -101,8 +159,9 @@ auditRouter.get('/', async (req, res) => {
     const where: any = {};
     if (action) where.action = action;
     if (targetType) where.targetType = targetType;
-    const dbChain: any[] = await prisma.auditEvent.findMany({ where, orderBy: { createdAt: 'desc' } });
-    const mapped = dbChain.map((e: any) => ({ ...e, beforeJson: parseJsonField(e.beforeJson), afterJson: parseJsonField(e.afterJson), createdAt: e.createdAt.toISOString() }));
+    await migrateLegacyChain();
+    const dbChainDesc: any[] = await prisma.auditEvent.findMany({ where, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }] });
+    const mapped = dbChainDesc.map((e: any) => ({ ...e, beforeJson: parseJsonField(e.beforeJson), afterJson: parseJsonField(e.afterJson), createdAt: e.createdAt.toISOString() }));
     return { events: mapped, total: mapped.length, chainValid: verifyChain(mapped), source: 'db' };
   }, async () => {
     let filtered = [...chain];

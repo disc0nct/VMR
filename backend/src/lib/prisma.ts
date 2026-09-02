@@ -16,7 +16,7 @@ try {
   prisma.$connect()
     .then(() => {
       dbAvailable = true;
-      logger.info('Prisma connected to Postgres');
+      logger.info('Prisma connected');
     })
     .catch((e) => {
       logger.warn({ err: String(e).slice(0, 200) }, 'Prisma connect failed — falling back to in-memory stores (set DATABASE_URL and run migrations for production)');
