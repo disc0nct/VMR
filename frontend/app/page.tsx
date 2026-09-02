@@ -44,13 +44,18 @@ export default function Dashboard() {
   }, []);
 
   // Fetch enrollment token for Add Hosts (wazuh-like)
+  const [enrollLoaded, setEnrollLoaded] = useState(false);
   useEffect(() => {
-    // Only fetch token if we need to show Add Hosts (0 devices) or user explicitly opens wizard
-    if (devices.length === 0 || showAddHosts) {
+    if (devices.length === 0 && !enrollLoaded) {
+      setEnrollLoaded(true);
       fetch(`${API}/auth/enroll-token`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ tenantId: "t_default" }) })
         .then(r=>r.json()).then(d=>setEnrollToken(d.enrollToken||"")).catch(()=>{});
     }
-  }, [devices.length, showAddHosts]);
+    if (showAddHosts && !enrollToken) {
+      fetch(`${API}/auth/enroll-token`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ tenantId: "t_default" }) })
+        .then(r=>r.json()).then(d=>setEnrollToken(d.enrollToken||"")).catch(()=>{});
+    }
+  }, [devices.length, showAddHosts, enrollLoaded, enrollToken]);
 
   const serverUrl = API.replace("/api/v1", "");
   const windowsCmd = `powershell -ExecutionPolicy Bypass -Command "iwr -Uri ${serverUrl}/api/v1/agent/install.ps1?token=${enrollToken || 'ENROLL_TOKEN'} -OutFile install.ps1; .\\install.ps1 -ServerUrl ${serverUrl} -Token ${enrollToken || 'ENROLL_TOKEN'}"`;
@@ -77,6 +82,15 @@ export default function Dashboard() {
   const overdueCount = (summary as any)?.findings?.overdue ?? 0;
 
   const [remMsg, setRemMsg] = useState("");
+  const [auth, setAuth] = useState<{ email: string; role: string } | null>(null);
+  useEffect(() => {
+    try {
+      const u = localStorage.getItem("vmr_user");
+      const token = localStorage.getItem("vmr_token");
+      if (token && u) setAuth(JSON.parse(u));
+      else setAuth(null);
+    } catch { setAuth(null); }
+  }, []);
   async function handleRemediate(f: any) {
     try {
       const t = localStorage.getItem("vmr_token");
@@ -154,20 +168,14 @@ export default function Dashboard() {
             </nav>
             <span className="hidden lg:inline mono text-xs border border-amber0/30 text-amber0 px-2 py-1 rounded">{kevCount} KEV • {criticalCount} Critical • {overdueCount} Overdue</span>
             <ThemeToggle />
-            {(() => {
-              const u = typeof window !== "undefined" ? localStorage.getItem("vmr_user") : null;
-              const token = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
-              if (token && u) {
-                const user = JSON.parse(u);
-                return (
-                  <div className="flex items-center gap-2">
-                    <span className="mono text-xs text-white/60 hidden lg:inline">{user.email} ({user.role})</span>
-                    <button onClick={()=>{ localStorage.removeItem("vmr_token"); localStorage.removeItem("vmr_user"); document.cookie = "vmr_token=; path=/; max-age=0"; fetch(`${API}/auth/logout`,{method:"POST",headers:{Authorization:`Bearer ${token}`}}).catch(()=>{}); location.reload(); }} className="text-sm border border-slate2 px-3 py-1.5 rounded font-medium hover:bg-slate2">Logout</button>
-                  </div>
-                );
-              }
-              return <a href="/login" className="text-sm bg-teal0 text-slate0 px-3 py-1.5 rounded font-medium">Sign in</a>;
-            })()}
+            {auth ? (
+              <div className="flex items-center gap-2">
+                <span className="mono text-xs text-white/60 hidden lg:inline">{auth.email} ({auth.role})</span>
+                <button onClick={()=>{ localStorage.removeItem("vmr_token"); localStorage.removeItem("vmr_user"); document.cookie = "vmr_token=; path=/; max-age=0"; const t = localStorage.getItem("vmr_token"); fetch(`${API}/auth/logout`,{method:"POST",headers:{Authorization:`Bearer ${t}`}}).catch(()=>{}); location.reload(); }} className="text-sm border border-slate2 px-3 py-1.5 rounded font-medium hover:bg-slate2">Logout</button>
+              </div>
+            ) : (
+              <a href="/login" className="text-sm bg-teal0 text-slate0 px-3 py-1.5 rounded font-medium">Sign in</a>
+            )}
           </div>
         </header>
 
