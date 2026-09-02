@@ -119,34 +119,65 @@ export default function Dashboard() {
         )}
 
         <div className="grid grid-cols-1 xl:grid-cols-3 gap-4">
-          {/* Findings table */}
+          {/* Findings — condensed Top 5 KEV */}
           <div className="xl:col-span-2">
-            <Card title="Findings" subtitle={`${total} total · ${kev} KEV · ${critical} critical`} padding="p-0"
-              actions={<a href="/devices" className="text-xs text-accent hover:underline">View all</a>}>
-              {loading ? <div className="p-4 space-y-2">{[...Array(5)].map((_, i) => <Skeleton key={i} />)}</div>
-              : findings.length === 0 ? (
-                <EmptyState icon="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"
-                  title="No findings" description="Install an agent on a host. It scans every 6h and findings appear here automatically." />
-              ) : (
-                <div className="overflow-auto max-h-[400px]">
-                  <table className="data-table">
-                    <thead><tr><th>Severity</th><th>CVE</th><th>CVSS</th><th>Status</th><th>Host</th><th></th></tr></thead>
-                    <tbody>
-                      {findings.slice(0, 20).map((f: any) => (
-                        <tr key={f.id}>
-                          <td>{f.vulnerability.kev ? <Badge variant="danger">KEV</Badge> : f.riskScore >= 80 ? <Badge variant="warning">HIGH</Badge> : <Badge variant="neutral">{f.riskScore >= 50 ? "MED" : "LOW"}</Badge>}</td>
-                          <td className="mono font-medium">{f.vulnerability.cveId}</td>
-                          <td className="mono">{f.vulnerability.cvss ?? "—"}</td>
-                          <td><Badge variant={f.status === "verified" || f.status === "verified_fixed" ? "success" : f.status === "failed" ? "danger" : "neutral"}>{f.status}</Badge></td>
-                          <td className="text-text-secondary">{f.deviceId.slice(-8)}</td>
-                          <td>{auth.can("approve") && <Button variant="ghost" onClick={() => handleRemediate(f)}>Remediate</Button>}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </Card>
+            {(() => {
+              const kevFindings = [...findings].filter((f: any) => f.vulnerability?.kev).sort((a: any, b: any) => b.riskScore - a.riskScore).slice(0, 5);
+              return (
+                <Card title="Findings" subtitle={`${total} total · ${kev} KEV · ${critical} critical — Top 5 KEV`} padding="p-0"
+                  actions={<a href="/findings" className="text-xs text-accent hover:underline">View all → /findings</a>}>
+                  {loading ? <div className="p-4 space-y-2">{[...Array(5)].map((_, i) => <Skeleton key={i} />)}</div>
+                  : findings.length === 0 ? (
+                    <EmptyState icon="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"
+                      title="No findings" description="Install an agent on a host. It scans every 6h and findings appear here automatically." />
+                  ) : kevFindings.length === 0 ? (
+                    <div className="p-6 text-center">
+                      <div className="text-xs text-text-muted">No KEV findings — showing top risk</div>
+                      <div className="overflow-auto max-h-[400px] mt-3">
+                        <table className="data-table">
+                          <thead><tr><th>Severity</th><th>CVE</th><th>CVSS</th><th>Status</th><th>Host</th><th></th></tr></thead>
+                          <tbody>
+                            {[...findings].sort((a: any, b: any) => b.riskScore - a.riskScore).slice(0, 5).map((f: any) => (
+                              <tr key={f.id}>
+                                <td>{f.vulnerability.kev ? <Badge variant="danger">KEV</Badge> : f.riskScore >= 80 ? <Badge variant="warning">HIGH</Badge> : <Badge variant="neutral">{f.riskScore >= 50 ? "MED" : "LOW"}</Badge>}</td>
+                                <td className="mono font-medium">{f.vulnerability.cveId}</td>
+                                <td className="mono">{f.vulnerability.cvss ?? "—"}</td>
+                                <td><Badge variant={f.status === "verified" || f.status === "verified_fixed" ? "success" : f.status === "failed" ? "danger" : "neutral"}>{f.status}</Badge></td>
+                                <td className="text-text-secondary">{f.deviceId.slice(-8)}</td>
+                                <td>{auth.can("approve") && <Button variant="ghost" onClick={() => handleRemediate(f)}>Remediate</Button>}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                      <a href="/findings" className="inline-block mt-3 text-xs text-accent hover:underline">View all → /findings</a>
+                    </div>
+                  ) : (
+                    <div className="overflow-auto max-h-[400px]">
+                      <table className="data-table">
+                        <thead><tr><th>Severity</th><th>CVE</th><th>CVSS</th><th>Risk</th><th>Status</th><th>Host</th><th></th></tr></thead>
+                        <tbody>
+                          {kevFindings.map((f: any) => (
+                            <tr key={f.id}>
+                              <td><Badge variant="danger">KEV</Badge></td>
+                              <td className="mono font-medium">{f.vulnerability.cveId}</td>
+                              <td className="mono">{f.vulnerability.cvss ?? "—"}</td>
+                              <td><span className={`mono text-xs font-bold ${f.riskScore >= 90 ? 'text-vermilion' : f.riskScore >= 70 ? 'text-amber-600' : 'text-text-muted'}`}>{f.riskScore}</span></td>
+                              <td><Badge variant={f.status === "verified" || f.status === "verified_fixed" ? "success" : f.status === "failed" ? "danger" : "neutral"}>{f.status}</Badge></td>
+                              <td className="text-text-secondary">{f.deviceId.slice(-8)}</td>
+                              <td>{auth.can("approve") && <Button variant="ghost" onClick={() => handleRemediate(f)}>Remediate</Button>}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                      <div className="px-4 py-2 border-t border-[var(--border-default)] text-center">
+                        <a href="/findings" className="text-xs text-accent hover:underline">View all → /findings</a>
+                      </div>
+                    </div>
+                  )}
+                </Card>
+              );
+            })()}
           </div>
 
           {/* Right column: Remediation + Top CVEs */}

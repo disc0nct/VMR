@@ -51,6 +51,7 @@
     "@types/pdfkit": "^0.17.6",
     "@types/uuid": "^9.0.8",
     "@vitest/coverage-v8": "^4.1.11",
+    "supertest": "^7.2.2",
     "tsx": "^4.11.0",
     "typescript": "^5.5.3",
     "vitest": "^4.1.11"

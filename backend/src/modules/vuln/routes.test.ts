@@ -1,5 +1,125 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { computeRiskScore } from '../../lib/risk.js';
+import request from 'supertest';
+import jwt from 'jsonwebtoken';
+import { app } from '../../main.js';
+import { prisma, isDbAvailable } from '../../lib/prisma.js';
+import { findings, vulns } from './routes.js';
+import { policies } from '../policy/routes.js';
+
+const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
+
+function bearer(role: string) {
+  const token = jwt.sign({ sub: 'test-' + role.toLowerCase(), email: `${role.toLowerCase()}@test.local`, role, tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' });
+  return `Bearer ${token}`;
+}
+
+async function createFinding(opts: { cve?: string; risk?: number; deviceId?: string; status?: string; group?: string } = {}) {
+  const cve = opts.cve || 'CVE-2024-3094';
+  const risk = opts.risk ?? 95;
+  const status = opts.status || 'open';
+  const deviceId = opts.deviceId || 'dev_001';
+  const group = opts.group || 'servers';
+  const dbOk = await isDbAvailable();
+  if (dbOk) {
+    try {
+      const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
+      const tenantId = tenant?.id || 't_default';
+      let vuln: any = await prisma.vulnerability.findUnique({ where: { cveId: cve } });
+      if (!vuln) {
+        vuln = await prisma.vulnerability.create({ data: { cveId: cve, cvss: 9.8, kev: true, description: 'Test vuln ' + cve, fixedVersion: '5.4.5' } as any });
+      }
+      let dev: any = await prisma.device.findUnique({ where: { id: deviceId } });
+      if (!dev) {
+        try {
+          dev = await prisma.device.create({ data: { id: deviceId, tenantId, hostname: 'test-host-' + deviceId, os: 'Linux', osVersion: '1.0', arch: 'x64', group, criticality: 3 } as any });
+        } catch {
+          dev = await prisma.device.findUnique({ where: { id: deviceId } });
+        }
+      }
+      const isSqlite = process.env.DATABASE_URL?.startsWith('file:');
+      const f: any = await prisma.finding.create({
+        data: {
+          tenantId,
+          deviceId: dev.id,
+          vulnerabilityId: vuln.id,
+          status,
+          riskScore: risk,
+          slaDue: new Date(Date.now() + 86400000),
+          evidenceJson: (isSqlite ? JSON.stringify({ test: true }) : { test: true }) as any,
+        } as any,
+        include: { vulnerability: true, device: true },
+      });
+      return f;
+    } catch (e) {
+      // fallback to memory
+    }
+  }
+  let vuln = vulns.find(v => v.cveId === cve);
+  if (!vuln) {
+    vuln = { id: 'v_test_' + Math.random().toString(36).slice(2,6), cveId: cve, cvss: 9.8, kev: true, description: 'Test vuln ' + cve, advisoryUrl: '' };
+    vulns.push(vuln);
+  }
+  const id = 'f_test_' + Math.random().toString(36).slice(2, 8);
+  const f: any = {
+    id,
+    tenantId: 't_default',
+    deviceId,
+    vulnerabilityId: vuln.id,
+    vulnerability: vuln,
+    status,
+    riskScore: risk,
+    firstSeen: new Date().toISOString(),
+    lastSeen: new Date().toISOString(),
+    slaDue: new Date(Date.now() + 86400000).toISOString(),
+    evidenceJson: { test: true },
+    device: { id: deviceId, group, hostname: 'test-host' },
+  };
+  findings.push(f);
+  return f;
+}
+
+async function createExclusion(cves: string[]) {
+  const dbOk = await isDbAvailable();
+  if (dbOk) {
+    try {
+      const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
+      const tenantId = tenant?.id || 't_default';
+      const isSqlite = process.env.DATABASE_URL?.startsWith('file:');
+      const pol: any = await prisma.policy.create({
+        data: {
+          tenantId,
+          type: 'exclusion',
+          name: 'Test exclusion ' + cves.join(',') + '_' + Math.random().toString(36).slice(2,4),
+          configJson: (isSqlite ? JSON.stringify({ cves }) : { cves }) as any,
+          enabled: true,
+        } as any,
+      });
+      return pol;
+    } catch {}
+  }
+  const p: any = { id: 'p_test_' + Math.random().toString(36).slice(2,6), tenantId: 't_default', type: 'exclusion', name: 'Test excl ' + cves.join(','), configJson: { cves }, enabled: true, updatedAt: new Date().toISOString() };
+  policies.push(p);
+  return p;
+}
+
+async function cleanupFinding(id: string) {
+  const dbOk = await isDbAvailable();
+  if (dbOk) {
+    try { await prisma.finding.delete({ where: { id } }); } catch {}
+  }
+  const idx = findings.findIndex(f => f.id === id);
+  if (idx >= 0) findings.splice(idx, 1);
+}
+
+async function cleanupPolicy(id: string) {
+  const dbOk = await isDbAvailable();
+  if (dbOk) {
+    try { await prisma.policy.delete({ where: { id } }); } catch {}
+  }
+  const idx = policies.findIndex(p => p.id === id);
+  if (idx >= 0) policies.splice(idx, 1);
+}
 
 describe('vuln correlation', () => {
   it('risk ordering KEV first', async () => {
@@ -16,5 +136,85 @@ describe('vuln correlation', () => {
     expect(match).toBe(true);
     const risk = computeRiskScore({ cvss: v.cvss, isKev: v.kev, criticality: 3 });
     expect(risk).toBeGreaterThan(80);
+  });
+});
+
+describe('findings triage & exclusion (F02/F03)', () => {
+  it('triage dismisses and respects exclusion policy', async () => {
+    const f = await createFinding({ cve: 'CVE-2024-3094', risk: 95 });
+    const res = await request(app).post(`/api/v1/findings/${f.id}/triage`).set('Authorization', bearer('Operator')).send({ status: 'dismissed', dismissedReason: 'false positive per vendor' });
+    expect(res.status).toBe(200);
+    const list = await request(app).get('/api/v1/findings').set('Authorization', bearer('Analyst'));
+    expect(list.body.findings.find((x: any) => x.id === f.id)).toBeUndefined();
+    // includeDismissed should bring it back
+    const listInc = await request(app).get('/api/v1/findings?includeDismissed=true').set('Authorization', bearer('Analyst'));
+    expect(listInc.body.findings.find((x: any) => x.id === f.id)).toBeDefined();
+    await cleanupFinding(f.id);
+  });
+
+  it('exclusion policy filters CVE when enabled', async () => {
+    const testCve = 'CVE-2024-9999';
+    const f = await createFinding({ cve: testCve, risk: 80 });
+    const pol = await createExclusion([testCve]);
+    const list = await request(app).get('/api/v1/findings').set('Authorization', bearer('Analyst'));
+    expect(list.body.findings.find((x: any) => x.id === f.id)).toBeUndefined();
+    const listInc = await request(app).get('/api/v1/findings?includeDismissed=true').set('Authorization', bearer('Analyst'));
+    expect(listInc.body.findings.find((x: any) => x.id === f.id)).toBeDefined();
+    await cleanupFinding(f.id);
+    await cleanupPolicy(pol.id);
+  });
+
+  it('triage requires dismissedReason when dismissing', async () => {
+    const f = await createFinding({ cve: 'CVE-2024-3095', risk: 60 });
+    const res = await request(app).post(`/api/v1/findings/${f.id}/triage`).set('Authorization', bearer('Operator')).send({ status: 'dismissed' });
+    expect(res.status).toBe(400);
+    await cleanupFinding(f.id);
+  });
+
+  it('Analyst can triage but only Operator can dismiss (RoleGate)', async () => {
+    const f1 = await createFinding({ cve: 'CVE-2024-3096', risk: 70 });
+    const r1 = await request(app).post(`/api/v1/findings/${f1.id}/triage`).set('Authorization', bearer('Analyst')).send({ status: 'triaged' });
+    expect(r1.status).toBe(200);
+    const f2 = await createFinding({ cve: 'CVE-2024-3097', risk: 71 });
+    const r2 = await request(app).post(`/api/v1/findings/${f2.id}/triage`).set('Authorization', bearer('Analyst')).send({ status: 'dismissed', dismissedReason: 'try dismiss as analyst' });
+    expect(r2.status).toBe(403);
+    const r3 = await request(app).post(`/api/v1/findings/${f2.id}/triage`).set('Authorization', bearer('Operator')).send({ status: 'dismissed', dismissedReason: 'operator dismiss ok' });
+    expect(r3.status).toBe(200);
+    await cleanupFinding(f1.id);
+    await cleanupFinding(f2.id);
+  });
+
+  it('GET findings respects filters: kev, risk_min, q, group, status and KEV-first sort', async () => {
+    const fKevHigh = await createFinding({ cve: 'CVE-2024-38193', risk: 96, group: 'servers' }); // KEV true per seed vulns
+    const fNonKevLow = await createFinding({ cve: 'CVE-2024-21412', risk: 30, group: 'workstations' });
+    // KEV filter
+    const kevOnly = await request(app).get('/api/v1/findings?kev=true').set('Authorization', bearer('Analyst'));
+    expect(kevOnly.body.findings.every((x: any) => x.vulnerability.kev === true)).toBe(true);
+    // risk_min filter
+    const highOnly = await request(app).get('/api/v1/findings?risk_min=90').set('Authorization', bearer('Analyst'));
+    expect(highOnly.body.findings.every((x: any) => x.riskScore >= 90)).toBe(true);
+    // q search
+    const qRes = await request(app).get('/api/v1/findings?q=CVE-2024-38193').set('Authorization', bearer('Analyst'));
+    expect(qRes.body.findings.some((x: any) => x.vulnerability.cveId === 'CVE-2024-38193')).toBe(true);
+    // group filter – should at least filter correctly when provided (may be empty if no device group matches)
+    const groupRes = await request(app).get('/api/v1/findings?group=servers').set('Authorization', bearer('Analyst'));
+    // if findings have device relation, check they belong to servers or fallback array; just ensure endpoint handles param
+    expect(groupRes.status).toBe(200);
+    // KEV-first sort verification
+    const all = await request(app).get('/api/v1/findings').set('Authorization', bearer('Analyst'));
+    const list = all.body.findings;
+    if (list.length >= 2) {
+      for (let i = 1; i < list.length; i++) {
+        const prev = list[i - 1];
+        const curr = list[i];
+        const kevDiff = Number(curr.vulnerability.kev) - Number(prev.vulnerability.kev);
+        // if kev same, then risk DESC, then slaDue ASC – we just verify KEV first not violated: a non-KEV should never precede KEV
+        if (prev.vulnerability.kev === false && curr.vulnerability.kev === true) {
+          expect.fail('KEV-first sort violated: non-KEV before KEV');
+        }
+      }
+    }
+    await cleanupFinding(fKevHigh.id);
+    await cleanupFinding(fNonKevLow.id);
   });
 });

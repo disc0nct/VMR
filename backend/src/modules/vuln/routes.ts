@@ -1,9 +1,12 @@
 import { Router } from 'express';
+import jwt from 'jsonwebtoken';
 import { computeRiskScore, computeSlaDue } from '../../lib/risk.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
-import { withDb, parseJsonField } from '../../lib/db.js';
+import { withDb, parseJsonField, isSqliteUrl } from '../../lib/db.js';
 
 export const vulnRouter = Router();
+
+const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 
 // Fallback in-memory when DB not available (Windows without `prisma migrate`)
 // Real data is in Prisma (sqlite file:./dev.db or postgres) seeded via `seed.ts` + `intel` ingestor
@@ -22,25 +25,79 @@ export let findings: any[] = [
   { id: 'f_004', tenantId: 't_default', deviceId: 'dev_001', vulnerabilityId: 'v_003', vulnerability: vulns[2], status: 'open', riskScore: 58, firstSeen: new Date(Date.now()-86400000*10).toISOString(), lastSeen: new Date().toISOString(), slaDue: new Date(Date.now()+86400000*14).toISOString(), evidenceJson: { config: 'SmartScreen disabled' } },
 ];
 
+async function getExcludedCves(): Promise<Set<string>> {
+  const set = new Set<string>();
+  const dbOk = await isDbAvailable();
+  if (dbOk) {
+    try {
+      const pols: any[] = await prisma.policy.findMany({ where: { type: 'exclusion', enabled: true } });
+      for (const p of pols) {
+        const cfg: any = parseJsonField(p.configJson);
+        if (!cfg) continue;
+        if (Array.isArray(cfg.cves)) for (const c of cfg.cves) set.add(String(c).toUpperCase());
+        if (cfg.cve) set.add(String(cfg.cve).toUpperCase());
+        if (cfg.cveId) set.add(String(cfg.cveId).toUpperCase());
+        // also handle configJson as plain array string for backwards compat
+        if (Array.isArray(cfg) ) for (const c of cfg) set.add(String(c).toUpperCase());
+      }
+      return set;
+    } catch {}
+  }
+  try {
+    const mod: any = await import('../policy/routes.js');
+    const pols: any[] = mod.policies || [];
+    for (const p of pols) {
+      if (p.type !== 'exclusion' || !p.enabled) continue;
+      const cfg: any = p.configJson;
+      if (!cfg) continue;
+      if (Array.isArray(cfg.cves)) for (const c of cfg.cves) set.add(String(c).toUpperCase());
+      if (cfg.cve) set.add(String(cfg.cve).toUpperCase());
+      if (cfg.cveId) set.add(String(cfg.cveId).toUpperCase());
+      if (Array.isArray(cfg)) for (const c of cfg) set.add(String(c).toUpperCase());
+    }
+  } catch {}
+  return set;
+}
+
+function getRoleFromReq(req: any): { role: string | null; actorId: string | null } {
+  const h = req.headers.authorization as string | undefined;
+  if (!h?.startsWith('Bearer ')) return { role: null, actorId: null };
+  try {
+    const payload: any = jwt.verify(h.slice(7), JWT_SECRET);
+    return { role: payload.role || null, actorId: payload.sub || null };
+  } catch {
+    return { role: null, actorId: null };
+  }
+}
+
 vulnRouter.get('/', async (req, res) => {
   const kev = req.query.kev === 'true' ? true : req.query.kev === 'false' ? false : undefined;
   const status = req.query.status as string | undefined;
-  const riskMin = req.query.risk_min ? parseInt(req.query.risk_min as string, 10) : undefined;
+  const riskMin = req.query.risk_min ? parseInt(req.query.risk_min as string, 10) : req.query.riskMin ? parseInt(req.query.riskMin as string, 10) : undefined;
   const deviceId = req.query.deviceId as string | undefined;
+  const group = req.query.group as string | undefined;
+  const q = (req.query.q as string | undefined) || (req.query.cve as string | undefined) || (req.query.search as string | undefined);
+  const includeDismissed = req.query.includeDismissed === 'true';
   const result = await withDb(async () => {
     const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
     const where: any = {};
     if (tenant) where.tenantId = tenant.id;
-    if (status) where.status = status;
+    // status filter: handle 'All' means no filter
+    if (status && status.toLowerCase() !== 'all') {
+      if (status === 'verified' || status === 'verified_fixed') {
+        where.status = { in: ['verified', 'verified_fixed'] };
+      } else {
+        where.status = status;
+      }
+    }
     if (deviceId) where.deviceId = deviceId;
-    if (riskMin !== undefined) where.riskScore = { gte: riskMin };
+    if (riskMin !== undefined && !isNaN(riskMin)) where.riskScore = { gte: riskMin };
     if (kev !== undefined) where.vulnerability = { kev };
     const dbFindings: any[] = await prisma.finding.findMany({
       where,
       include: { vulnerability: true, device: true },
       orderBy: [{ riskScore: 'desc' }],
     });
-    // KEV first sort
     let filtered = dbFindings.map((f: any) => ({
       ...f,
       firstSeen: f.firstSeen.toISOString(),
@@ -48,8 +105,28 @@ vulnRouter.get('/', async (req, res) => {
       slaDue: f.slaDue?.toISOString(),
       evidenceJson: parseJsonField(f.evidenceJson),
       vulnerability: f.vulnerability,
+      device: f.device,
     }));
-    // Filter kev if needed (already) and sort KEV first
+    // Exclusion + dismissed filter unless includeDismissed
+    if (!includeDismissed) {
+      const excluded = await getExcludedCves();
+      if (excluded.size) {
+        filtered = filtered.filter(f => !excluded.has(String(f.vulnerability.cveId).toUpperCase()));
+      }
+      // filter dismissed status unless explicitly requested via status=dismissed + includeDismissed? But spec: filter dismissed unless includeDismissed=true
+      filtered = filtered.filter(f => f.status !== 'dismissed');
+    }
+    // q search CVE / description
+    if (q) {
+      const qq = String(q).toLowerCase();
+      filtered = filtered.filter(f => String(f.vulnerability.cveId).toLowerCase().includes(qq) || String(f.vulnerability.description || '').toLowerCase().includes(qq));
+    }
+    // group dropdown
+    if (group) {
+      filtered = filtered.filter(f => f.device?.group === group);
+    }
+    // status already filtered via where, but ensure verified mapping if includeDismissed path bypassed where
+    // KEV-first sort: is_kev DESC, risk DESC, sla_due ASC
     filtered.sort((a, b) => (Number(b.vulnerability.kev) - Number(a.vulnerability.kev)) || (b.riskScore - a.riskScore) || (new Date(a.slaDue).getTime() - new Date(b.slaDue).getTime()));
     const all = await prisma.finding.findMany({ include: { vulnerability: true } });
     const stats = {
@@ -63,8 +140,28 @@ vulnRouter.get('/', async (req, res) => {
     let filtered = [...findings];
     if (deviceId) filtered = filtered.filter(f => f.deviceId === deviceId);
     if (kev !== undefined) filtered = filtered.filter(f => f.vulnerability.kev === kev);
-    if (status) filtered = filtered.filter(f => f.status === status);
-    if (riskMin !== undefined) filtered = filtered.filter(f => f.riskScore >= riskMin);
+    if (status && status.toLowerCase() !== 'all') {
+      if (status === 'verified' || status === 'verified_fixed') {
+        filtered = filtered.filter(f => f.status === 'verified' || f.status === 'verified_fixed');
+      } else {
+        filtered = filtered.filter(f => f.status === status);
+      }
+    }
+    if (riskMin !== undefined && !isNaN(riskMin)) filtered = filtered.filter(f => f.riskScore >= riskMin);
+    if (!includeDismissed) {
+      const excluded = await getExcludedCves();
+      if (excluded.size) {
+        filtered = filtered.filter(f => !excluded.has(String(f.vulnerability.cveId).toUpperCase()));
+      }
+      filtered = filtered.filter(f => f.status !== 'dismissed');
+    }
+    if (q) {
+      const qq = String(q).toLowerCase();
+      filtered = filtered.filter(f => String(f.vulnerability.cveId).toLowerCase().includes(qq) || String(f.vulnerability.description || '').toLowerCase().includes(qq));
+    }
+    if (group) {
+      filtered = filtered.filter(f => (f.device?.group === group) || (f.group === group));
+    }
     filtered.sort((a, b) => (Number(b.vulnerability.kev) - Number(a.vulnerability.kev)) || (b.riskScore - a.riskScore) || (new Date(a.slaDue).getTime() - new Date(b.slaDue).getTime()));
     const stats = {
       total: findings.length,
@@ -92,28 +189,60 @@ vulnRouter.get('/:id', async (req, res) => {
 });
 
 vulnRouter.post('/:id/triage', async (req, res) => {
+  const { role, actorId } = getRoleFromReq(req);
+  const ROLE_ORDER: Record<string, number> = { Viewer: 0, Auditor: 1, Analyst: 2, Operator: 3, TenantAdmin: 4, SuperAdmin: 5 };
+  const order = role ? (ROLE_ORDER[role] ?? -1) : -1;
+  const { status, dismissedReason } = req.body;
+  const targetStatus = status || 'triaged';
+  // RoleGate: Analyst+ can triage, Operator+ can dismiss
+  if (!role || order < 2) {
+    return res.status(403).json({ error: 'Forbidden: Analyst+ required for triage' });
+  }
+  if (targetStatus === 'dismissed' && order < 3) {
+    return res.status(403).json({ error: 'Forbidden: Operator+ required to dismiss' });
+  }
+  if (targetStatus === 'dismissed' && (!dismissedReason || String(dismissedReason).trim().length < 5)) {
+    return res.status(400).json({ error: 'dismissedReason required (min 5 chars) when dismissing' });
+  }
+  const allowedStatuses = ['open', 'triaged', 'dismissed', 'verified', 'verified_fixed', 'remediation_approved', 'in_progress', 'failed'];
+  if (!allowedStatuses.includes(targetStatus)) {
+    return res.status(400).json({ error: 'Invalid status' });
+  }
   const result = await withDb(async () => {
     const f: any = await prisma.finding.findUnique({ where: { id: req.params.id } });
     if (!f) return null;
-    const { status, dismissedReason } = req.body;
+    const prevStatus = f.status;
+    const isSqlite = isSqliteUrl();
     const updated: any = await prisma.finding.update({
       where: { id: req.params.id },
       data: {
-        status: status || 'triaged',
-        dismissedReason: dismissedReason || undefined,
+        status: targetStatus,
+        dismissedReason: targetStatus === 'dismissed' ? dismissedReason : null,
         lastSeen: new Date(),
         evidenceJson: f.evidenceJson,
-      },
-      include: { vulnerability: true },
+      } as any,
+      include: { vulnerability: true, device: true },
     });
+    try {
+      const auditMod: any = await import('../audit/routes.js');
+      await auditMod.appendAudit({ action: 'finding.triage', targetType: 'finding', targetId: updated.id, actorId: actorId || undefined, beforeJson: { status: prevStatus }, afterJson: { status: targetStatus, dismissedReason: dismissedReason || null } });
+    } catch {}
     return { finding: { ...updated, firstSeen: updated.firstSeen.toISOString(), lastSeen: updated.lastSeen.toISOString(), slaDue: updated.slaDue?.toISOString(), evidenceJson: parseJsonField(updated.evidenceJson) }, source: 'db' };
   }, async () => {
     const f = findings.find(x => x.id === req.params.id);
     if (!f) return null;
-    const { status, dismissedReason } = req.body;
-    f.status = status || 'triaged';
-    if (dismissedReason) f.dismissedReason = dismissedReason;
+    const prevStatus = f.status;
+    f.status = targetStatus;
+    if (targetStatus === 'dismissed') {
+      f.dismissedReason = dismissedReason;
+    } else {
+      delete f.dismissedReason;
+    }
     f.lastSeen = new Date().toISOString();
+    try {
+      const auditMod: any = await import('../audit/routes.js');
+      await auditMod.appendAudit({ action: 'finding.triage', targetType: 'finding', targetId: f.id, actorId: actorId || undefined, beforeJson: { status: prevStatus }, afterJson: { status: targetStatus, dismissedReason: dismissedReason || null } });
+    } catch {}
     return { finding: f, source: 'fallback' };
   });
   if (!result) return res.status(404).json({ error: 'Not found' });
