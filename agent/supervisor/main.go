@@ -3,12 +3,16 @@ package main
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"flag"
 	"fmt"
 	"io"
@@ -288,43 +292,9 @@ func mapOsqueryFallback() string {
 	return " OR name IN (SELECT name FROM deb_packages) OR name IN (SELECT name FROM rpm_packages)"
 }
 
-// --- Collector with watchdog ---
+// --- Collector: native Go, zero external deps ---
 func collectInventory(cfg Config) map[string]interface{} {
-	cp := collectorPath(cfg)
-	if cp == "" {
-		return map[string]interface{}{"os": "Unknown", "collectors": map[string]interface{}{"error": "collect.py not found"}}
-	}
-	py := "python3"
-	if runtime.GOOS == "windows" {
-		py = "python"
-		if _, err := exec.LookPath("py"); err == nil {
-			py = "py"
-		} else if _, err := exec.LookPath("python"); err == nil {
-			py = "python"
-		}
-	}
-	var out bytes.Buffer
-	var execErr error
-	done := make(chan struct{})
-	cmd := exec.Command(py, cp)
-	cmd.Stdout = &out
-	cmd.Stderr = &out
-	go func() { execErr = cmd.Run(); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(120 * time.Second):
-		log.Printf("collector watchdog timeout")
-		return map[string]interface{}{"os": "Unknown", "collectors": map[string]interface{}{"error": "watchdog_timeout"}}
-	}
-	if execErr != nil {
-		log.Printf("collector error: %v out=%s", execErr, out.String())
-		return map[string]interface{}{"os": "Unknown", "collectors": map[string]interface{}{}}
-	}
-	var data map[string]interface{}
-	if err := json.Unmarshal(out.Bytes(), &data); err != nil {
-		log.Printf("unmarshal: %v", err)
-		return map[string]interface{}{"raw": out.String()}
-	}
+	data := collectInventoryNative()
 	// Enrich with optional collectors: trivy vuln scan + osquery inventory
 	if collectors, ok := data["collectors"].(map[string]interface{}); ok {
 		if trivy := runTrivy(cfg); trivy != nil {
@@ -622,15 +592,48 @@ func heartbeat(cfg Config, deviceID string) {
 }
 
 func enroll(cfg Config) (string, string, string) {
-	csr := "STUB_CSR_" + hex.EncodeToString(sha256.New().Sum(nil))[:8]
-	body, _ := json.Marshal(map[string]string{"enrollToken": cfg.EnrollToken, "csr": csr})
-	resp, err := httpClient(cfg).Post(cfg.ServerURL+"/api/v1/enroll", "application/json", bytes.NewReader(body))
+	// Generate real RSA keypair + CSR (like Wazuh agent enrollment)
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		log.Printf("keygen fail: %v", err)
+		return "dev_stub", "", ""
+	}
+	hostname, _ := os.Hostname()
+	template := &x509.CertificateRequest{
+		Subject: pkix.Name{
+			CommonName:   hostname,
+			Organization: []string{"VMR"},
+			OrganizationalUnit: []string{"device"},
+		},
+	}
+	csrDER, err := x509.CreateCertificateRequest(rand.Reader, template, key)
+	if err != nil {
+		log.Printf("CSR create fail: %v", err)
+		return "dev_stub", "", ""
+	}
+	csrPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER})
+	// JSON body: use json.Marshal for proper escaping (PEM newlines become \n in JSON, server unescapes them)
+	bodyBytes, err := json.Marshal(map[string]string{
+		"enrollToken": cfg.EnrollToken,
+		"csr":         string(csrPEM),
+	})
+	if err != nil {
+		log.Printf("json marshal: %v", err)
+		return "dev_stub", "", ""
+	}
+	log.Printf("enrolling with real CSR (%d bytes)...", len(csrPEM))
+
+	resp, err := httpClient(cfg).Post(cfg.ServerURL+"/api/v1/enroll", "application/json", bytes.NewReader(bodyBytes))
 	if err != nil {
 		log.Printf("enroll fail: %v", err)
 		return "dev_stub", "", ""
 	}
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode >= 300 {
+		log.Printf("enroll HTTP %d: %s", resp.StatusCode, truncate(string(b), 200))
+		return "dev_stub", "", ""
+	}
 	var res struct {
 		DeviceId        string `json:"deviceId"`
 		ServerPublicKey string `json:"serverPublicKey"`
@@ -638,9 +641,14 @@ func enroll(cfg Config) (string, string, string) {
 	}
 	_ = json.Unmarshal(b, &res)
 	if res.DeviceId == "" {
+		log.Printf("enroll: no deviceId in response")
 		return "dev_stub", "", ""
 	}
-	log.Printf("enrolled as %s", res.DeviceId)
+	// Save device private key + cert for mTLS
+	keyDER := x509.MarshalPKCS1PrivateKey(key)
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: keyDER})
+	_ = os.WriteFile(filepath.Join(cfg.DataDir, "device.key"), keyPEM, 0600)
+	log.Printf("enrolled as %s (fingerprint %s…)", res.DeviceId, res.CertFingerprint[:16])
 	return res.DeviceId, res.ServerPublicKey, res.CertFingerprint
 }
 
@@ -966,9 +974,18 @@ func runAgent(cfg Config, deviceID string) {
 func main() {
 	cfgPath := flag.String("config", "config.json", "config path")
 	svcFlag := flag.String("svc", "", "service control: install|remove|start|stop|run (Windows)")
+	serverFlag := flag.String("server", "", "VMR server URL (auto-enrolls if no config)")
+	tokenFlag := flag.String("token", "", "enrollment token (used with -server for auto-enroll)")
 	flag.Parse()
 
 	cfg := loadConfig(*cfgPath)
+	// CLI flags override config file — allows one-liner install: vmr-agent -server URL -token TOKEN
+	if *serverFlag != "" {
+		cfg.ServerURL = *serverFlag
+	}
+	if *tokenFlag != "" {
+		cfg.EnrollToken = *tokenFlag
+	}
 	_ = os.MkdirAll(cfg.DataDir, 0700)
 	_ = os.MkdirAll(queueDir(cfg), 0700)
 	tamperCheck()
@@ -995,7 +1012,9 @@ func main() {
 	if deviceID == "" {
 		if b, err := os.ReadFile(filepath.Join(cfg.DataDir, "device_id")); err == nil {
 			deviceID = string(bytes.TrimSpace(b))
-		} else {
+		} else if cfg.EnrollToken != "" {
+			// Auto-enroll: no device_id file but we have a token — enroll now (plug & play)
+			log.Printf("auto-enrolling with token...")
 			deviceID, serverPub, _ = enroll(cfg)
 			_ = os.WriteFile(filepath.Join(cfg.DataDir, "device_id"), []byte(deviceID), 0600)
 			if serverPub != "" {
@@ -1004,6 +1023,9 @@ func main() {
 					_ = os.WriteFile(filepath.Join(cfg.DataDir, "config.json"), j, 0600)
 				}
 			}
+		} else {
+			log.Printf("ERROR: no device_id and no enroll token — use -server URL -token TOKEN for auto-enroll")
+			os.Exit(1)
 		}
 	}
 	if cfg.ServerPubKey == "" && serverPub != "" {
