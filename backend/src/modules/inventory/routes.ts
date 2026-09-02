@@ -40,7 +40,22 @@ inventoryRouter.get('/', async (req, res) => {
     if (tenant) where.tenantId = tenant.id;
     if (group) where.group = group;
     const devs = await prisma.device.findMany({ where, orderBy: { lastSeen: 'desc' }, include: { agent: true } });
-    return { devices: devs.map((d: any) => ({ ...d, ip: d.agent?.ipAddress })), total: devs.length, source: 'db' };
+    // Compute online/offline: agent lastHeartbeat within 5 minutes = online
+    const now = Date.now();
+    const devicesWithStatus = devs.map((d: any) => {
+      const hb = d.agent?.lastHeartbeat ? new Date(d.agent.lastHeartbeat).getTime() : 0;
+      const ageMs = hb ? now - hb : Infinity;
+      const isOnline = ageMs < 5 * 60 * 1000; // 5 min threshold
+      return {
+        ...d,
+        ip: d.agent?.ipAddress,
+        online: isOnline,
+        lastHeartbeat: d.agent?.lastHeartbeat?.toISOString() || null,
+        heartbeatAgeSeconds: hb ? Math.round(ageMs / 1000) : null,
+      };
+    });
+    const onlineCount = devicesWithStatus.filter((d: any) => d.online).length;
+    return { devices: devicesWithStatus, total: devs.length, online: onlineCount, offline: devs.length - onlineCount, source: 'db' };
   }, async () => {
     await ensureFallbackSeeded();
     const filtered = group ? devices.filter(d => d.group === group) : devices;

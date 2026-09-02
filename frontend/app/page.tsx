@@ -18,10 +18,12 @@ export default function Dashboard() {
   const [showAddHosts, setShowAddHosts] = useState(false);
 
   const loadAll = useCallback(() => {
-    fetch(`${API}/reports/summary`).then(r => r.json()).then(setSummary).catch(() => {});
-    fetch(`${API}/findings`).then(r => r.json()).then(d => setFindings(d.findings || [])).catch(() => {});
-    fetch(`${API}/remediations`).then(r => r.json()).then(d => setTasks(d.tasks || [])).catch(() => {});
-    fetch(`${API}/devices`).then(r => r.json()).then(d => setDevices(d.devices || [])).catch(() => {});
+    let done = 0;
+    const finish = () => { done++; if (done >= 4) setLoading(false); };
+    fetch(`${API}/reports/summary`).then(r => r.json()).then(setSummary).catch(() => {}).finally(finish);
+    fetch(`${API}/findings`).then(r => r.json()).then(d => setFindings(d.findings || [])).catch(() => {}).finally(finish);
+    fetch(`${API}/remediations`).then(r => r.json()).then(d => setTasks(d.tasks || [])).catch(() => {}).finally(finish);
+    fetch(`${API}/devices`).then(r => r.json()).then(d => setDevices(d.devices || [])).catch(() => {}).finally(finish);
   }, []);
 
   useEffect(() => {
@@ -176,7 +178,35 @@ export default function Dashboard() {
           </div>
         </div>
 
-        {/* Hosts */}
+        {/* Device status: online / offline */}
+        <Card title="Device status" subtitle={`${devices.filter((d: any) => d.online).length} online · ${devices.filter((d: any) => !d.online).length} offline`} padding="p-0"
+          actions={<a href="/settings" className="text-xs text-accent hover:underline">Settings</a>}>
+          {loading ? <div className="p-4"><Skeleton /></div> : devices.length === 0 ? (
+            <EmptyState icon="M9 3v2m6-2v2M9 19v2m6-2v2M5 9H3m2 6H3m18-6h-2m-2 6h2M7 19h10a2 2 0 002-2V7a2 2 0 00-2-2H7a2 2 0 00-2 2v10a2 2 0 002 2zM9 9h6v6H9z"
+              title="No devices" description="Add your first host using the enrollment wizard above." />
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 p-4">
+              {devices.map((d: any) => (
+                <div key={d.id} className={`border rounded-lg p-3 ${d.online ? "border-accent/30 bg-accent/5" : "border-[var(--border-default)] bg-[var(--bg-code)]"}`}>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className={`w-2 h-2 rounded-full shrink-0 ${d.online ? "bg-accent" : "bg-danger"}`} />
+                      <a href={`/devices/${d.id}`} className="mono text-xs font-medium text-text-primary hover:text-accent truncate">{d.hostname}</a>
+                    </div>
+                    <Badge variant={d.online ? "success" : "danger"}>{d.online ? "ONLINE" : "OFFLINE"}</Badge>
+                  </div>
+                  <div className="mt-1.5 text-2xs text-text-muted">
+                    {d.os} {d.osVersion} · {d.group}
+                    {d.heartbeatAgeSeconds != null && <span> · hb {d.heartbeatAgeSeconds < 60 ? `${d.heartbeatAgeSeconds}s` : `${Math.floor(d.heartbeatAgeSeconds / 60)}m`} ago</span>}
+                  </div>
+                  {d.online && <div className="mt-1 flex items-center gap-1"><span className="w-1.5 h-1.5 rounded-full bg-accent animate-pulse" /><span className="text-2xs text-accent">live</span></div>}
+                </div>
+              ))}
+            </div>
+          )}
+        </Card>
+
+        {/* Hosts table */}
         <Card title="Hosts" subtitle={`${devices.length} managed`} padding="p-0"
           actions={<a href="/devices" className="text-xs text-accent hover:underline">Manage</a>}>
           {loading ? <div className="p-4"><Skeleton /></div> : devices.length === 0 ? (
@@ -185,15 +215,16 @@ export default function Dashboard() {
           ) : (
             <div className="overflow-auto">
               <table className="data-table">
-                <thead><tr><th>Hostname</th><th>OS</th><th>Group</th><th>Tier</th><th>Last seen</th></tr></thead>
+                <thead><tr><th>Status</th><th>Hostname</th><th>OS</th><th>Group</th><th>Tier</th><th>Last heartbeat</th></tr></thead>
                 <tbody>
                   {devices.slice(0, 10).map((d: any) => (
                     <tr key={d.id}>
+                      <td>{d.online ? <Badge variant="success">ONLINE</Badge> : <Badge variant="danger">OFFLINE</Badge>}</td>
                       <td><a href={`/devices/${d.id}`} className="text-accent hover:underline mono">{d.hostname}</a></td>
                       <td className="text-text-secondary">{d.os} {d.osVersion}</td>
                       <td><Badge variant="neutral">{d.group}</Badge></td>
                       <td>{d.criticality >= 4 ? <Badge variant="danger">T{d.criticality}</Badge> : <Badge variant="neutral">T{d.criticality}</Badge>}</td>
-                      <td className="text-text-muted text-2xs">{new Date(d.lastSeen).toLocaleString()}</td>
+                      <td className="text-text-muted text-2xs">{d.lastHeartbeat ? new Date(d.lastHeartbeat).toLocaleString() : new Date(d.lastSeen).toLocaleString()}</td>
                     </tr>
                   ))}
                 </tbody>
