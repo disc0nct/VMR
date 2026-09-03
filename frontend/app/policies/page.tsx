@@ -1,5 +1,6 @@
 "use client";
 import { useEffect, useState } from "react";
+import Link from "next/link";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Badge, Button, Skeleton, EmptyState } from "../../components/ui";
 import { useRole } from "../../components/rbac";
@@ -109,7 +110,7 @@ export default function PoliciesPage() {
         {/* Auto-remediation toggle */}
         <Card title="Auto-remediation" subtitle="Global switch — controls whether vulnerable packages are automatically patched">
           <div className="flex items-center justify-between gap-4 flex-wrap">
-            <p className="text-xs text-text-secondary max-w-lg">When <b>ON</b>, agents execute package updates automatically based on the <span className="mono text-accent">auto_remediate</span> policy threshold. When <b>OFF</b>, findings are stored but you must approve each remediation manually.</p>
+            <p className="text-xs text-text-secondary max-w-lg">When <b>ON</b>, agents execute package updates automatically based on the <span className="mono text-accent">auto_remediate</span> policy threshold. When <b>OFF</b>, findings are stored and you approve each remediation manually in the <Link href="/remediations" className="text-accent hover:underline font-medium">Remediations queue</Link>.</p>
             <div className="flex items-center gap-3">
               <Badge variant={autoRem ? "success" : "neutral"}>{autoRemLoading ? "…" : autoRem ? "ON" : "OFF"}</Badge>
               <button onClick={toggleAutoRem} disabled={autoRemLoading} role="switch" aria-checked={autoRem}

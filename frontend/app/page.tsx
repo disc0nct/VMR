@@ -122,7 +122,7 @@ export default function Dashboard() {
     });
     const j = await res.json();
     if (!res.ok) setRemMsg(`Failed: ${typeof j.error === "string" ? j.error : JSON.stringify(j.error).slice(0, 80)} — requires Operator role`);
-    else { setRemMsg(`Created ${j.task.id} (${j.task.status})`); loadAll(); }
+    else { setRemMsg(`Task ${j.task.id.replace(/^.{6}(.*$)/, "$1")} created (${j.task.status.replace(/_/g, " ")}) — approve it in the Remediations queue`); loadAll(); }
     setTimeout(() => setRemMsg(""), 5000);
   }
 

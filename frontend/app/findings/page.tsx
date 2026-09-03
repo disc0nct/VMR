@@ -42,7 +42,27 @@ export default function FindingsPage() {
 
   const canTriage = can("triage");
   const canDismiss = can("approve") || can("triage"); // Operator+ can dismiss, Analyst can triage; we check role via can("approve") for dismiss
+  const canRemediate = can("approve"); // Operator+ creates remediation tasks (approved in Remediations queue)
   const canDeleteDevice = can("delete_device"); // Operator+ removes a device (uninstalls its agent)
+  const [remMsg, setRemMsg] = useState("");
+
+  async function handleRemediate(f: any) {
+    const t = localStorage.getItem("vmr_token");
+    const isKb = f.vulnerability?.fixedVersion?.startsWith("KB");
+    const res = await fetch(`${API}/remediations`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) },
+      body: JSON.stringify({
+        deviceId: f.deviceId, findingId: f.id,
+        action: isKb ? "patch_install" : "pkg_update",
+        params: { pkg: f.evidenceJson?.software?.name || f.evidenceJson?.pkg || f.vulnerability?.cveId, targetVersion: f.vulnerability?.fixedVersion || "latest", cve: f.vulnerability?.cveId },
+      }),
+    });
+    const j = await res.json().catch(() => ({}));
+    if (!res.ok) setRemMsg(`Failed: ${typeof j.error === "string" ? j.error : JSON.stringify(j.error || res.status).slice(0, 80)}`);
+    else setRemMsg(`Task created (${j.task?.status?.replace(/_/g, " ")}) — approve it in the Remediations queue`);
+    setTimeout(() => setRemMsg(""), 6000);
+  }
 
   const fetchFindings = useCallback(async () => {
     setLoading(true);
@@ -535,14 +555,20 @@ export default function FindingsPage() {
                 <div>firstSeen: {selected.firstSeen ? new Date(selected.firstSeen).toLocaleString() : "—"}</div>
                 <div>lastSeen: {selected.lastSeen ? new Date(selected.lastSeen).toLocaleString() : "—"}</div>
               </div>
-              <div className="flex gap-2 pt-1">
+              <div className="flex gap-2 pt-1 flex-wrap">
                 {canTriage ? (
                   <Button variant="primary" onClick={() => openTriageFor(selected)}>Triage</Button>
                 ) : (
                   <span title="Requires Analyst+"><Button variant="primary" disabled>Triage</Button></span>
                 )}
+                {canRemediate ? (
+                  <Button variant="secondary" onClick={() => handleRemediate(selected)}>Remediate</Button>
+                ) : (
+                  <span title="Requires Operator+"><Button variant="secondary" disabled>Remediate</Button></span>
+                )}
                 <Link href={`/devices/${selected.deviceId}`} className="text-xs text-accent hover:underline px-2 py-1.5">Open device</Link>
               </div>
+              {remMsg && <div className={`text-xs ${remMsg.startsWith("Failed") ? "text-vermilion" : "text-teal-600 dark:text-teal-400"}`}>{remMsg}</div>}
             </div>
           </div>
         )}

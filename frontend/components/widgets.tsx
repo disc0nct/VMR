@@ -1,5 +1,6 @@
 "use client";
 import { LineChart, Line, ResponsiveContainer, XAxis, YAxis, Tooltip, Area, AreaChart, BarChart, Bar, PieChart, Pie, Cell } from "recharts";
+import Link from "next/link";
 import { useRole } from "./rbac";
 
 export function KpiCard({ label, value, trend, accent, foot }: { label: string; value: string; trend: string; accent: string; foot: string }) {
@@ -124,7 +125,7 @@ export function RemediationKanban({ tasks }: { tasks: any[] }) {
   for (const t of tasks) { const k = cols[t.status] ? t.status : "pending_approval"; (cols[k]||cols.pending_approval).push(t); }
   return (
     <div className="border border-[var(--border-default)] rounded-lg bg-[var(--bg-surface)] p-4">
-      <div className="text-sm font-semibold">REMEDIATION — KANBAN</div>
+      <div className="flex items-center justify-between"><div className="text-sm font-semibold">REMEDIATION — KANBAN</div><Link href="/remediations" className="text-2xs text-accent hover:underline">Open queue →</Link></div>
       <div className="grid grid-cols-2 gap-2 mt-3">
         {Object.entries(cols).map(([k, list])=>(
           <div key={k} className="rounded bg-[var(--bg-app)] border border-[var(--border-default)] p-2">
