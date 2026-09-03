@@ -16,7 +16,7 @@ powershell -ExecutionPolicy Bypass -File .\run-windows.ps1
 What it does (all Windows-native):
 1. `npm install` (root + backend + frontend) — no Linux
 2. SQLite at `backend/prisma/dev.db` via `prisma/schema.sqlite.prisma` (no postgres, no docker)
-3. `npx prisma migrate` + `npx tsx src/seed.ts` (default tenant + RBAC users + CVE intel; no demo hosts)
+3. `npx prisma migrate` + `npx tsx src/seed.ts` (default tenant + RBAC users + policies; CVE catalog is scanner-built only — no seeded vulns, no demo hosts)
 4. `npx tsc` + `next build` (11 routes)
 5. Starts **backend** `http://localhost:3001/health` and **frontend** `http://localhost:3000` in two new CMD windows
 

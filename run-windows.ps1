@@ -54,10 +54,10 @@ Write-Host "  Backend build OK" -ForegroundColor Green
 Push-Location frontend; npm run build; $feOk = ($LASTEXITCODE -eq 0); Pop-Location
 if (-not $feOk) { Write-Host "  Frontend build FAILED" -ForegroundColor Red; exit 1 }
 
-Write-Host "[5/5] Starting backend and frontend..." -ForegroundColor Yellow
-$backend = Start-Process -FilePath "cmd" -ArgumentList "/k cd backend && npm run dev" -WindowStyle Normal -PassThru
-Start-Sleep -Seconds 3
-$frontend = Start-Process -FilePath "cmd" -ArgumentList "/k cd frontend && npm run dev" -WindowStyle Normal -PassThru
+Write-Host "[5/5] Starting backend and frontend (PRODUCTION builds from step 4)..." -ForegroundColor Yellow
+$backend = Start-Process -FilePath "cmd" -ArgumentList "/k title VMR Backend && npm --prefix backend run start" -WindowStyle Normal -PassThru
+Start-Sleep -Seconds 2
+$frontend = Start-Process -FilePath "cmd" -ArgumentList "/k title VMR Frontend && npm --prefix frontend run start" -WindowStyle Normal -PassThru
 
 Write-Host ""
 Write-Host "=== VMR Running on Windows (no WSL) ===" -ForegroundColor Cyan
@@ -65,8 +65,8 @@ Write-Host "Backend:  http://localhost:3001/health"
 Write-Host "Frontend: http://localhost:3000"
 Write-Host "Login:    admin@vmr.local / Admin123!  (analyst/operator/auditor/viewer)"
 Write-Host ""
-# tsx needs 15-60s for first compile - poll until the backend answers (up to ~90s)
-Write-Host "Waiting for backend to be ready (up to 90s)..." -ForegroundColor Gray
+# Production boot is fast (node dist/main.js ~2-6s); poll anyway for determinism.
+Write-Host "Waiting for backend to be ready..." -ForegroundColor Gray
 $ready = $false
 for ($i = 0; $i -lt 18; $i++) {
   Start-Sleep -Seconds 5

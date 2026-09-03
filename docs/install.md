@@ -5,7 +5,7 @@
 ## 1. Prérequis (version floors)
 
 - **Node ≥20**, **TypeScript 5.9**, **Prisma 5.22**, **Next 16.3.4** (React 19), **Go 1.25** (agent), **Ansible 2.16**, **AWX 24** (optionnel, profile `lab-full`).
-- **Windows-native:** pas de WSL, pas de Docker obligatoire pour `npm run dev` (SQLite fallback). `DATABASE_URL=file:./dev.db`, `prisma/schema.sqlite.prisma` (tous `Json` → `String` via `isSqliteUrl` guard).
+- **Windows-native:** pas de WSL, pas de Docker obligatoire — `run-windows.ps1/.bat` lance la **production** (`node dist/main.js` + `next start`) (SQLite fallback). `DATABASE_URL=file:./dev.db`, `prisma/schema.sqlite.prisma` (tous `Json` → `String` via `isSqliteUrl` guard).
 - **On-prem air-gapped:** `intel/import` vérifie `Ed25519` offline bundle (`X-VMR-Bundle-Signature`), prod rejette non signé sauf `VMR_ALLOW_UNSIGNED_BUNDLES=1`.
 
 ## 2. Quick start — Windows (recommandé, sans Docker)
@@ -21,9 +21,9 @@ powershell -ExecutionPolicy Bypass -File .\run-windows.ps1
 **Ce que fait `run-windows.ps1` (5 étapes):**
 1. `[1/5]` Vérifie **Node** (`node --version`)
 2. `[2/5]` `npm install` (root + backend + frontend)
-3. `[3/5]` SQLite via `prisma/schema.sqlite.prisma`: `prisma generate` + `prisma migrate dev --name init --skip-seed` + `generate` (final) + `npx tsx src/seed.ts` (tenant `default`, 5 users RBAC, 4 CVEs, policies, findings si `DEMO_SEED=1`)
+3. `[3/5]` SQLite via `prisma/schema.sqlite.prisma`: `prisma generate` + `prisma migrate dev --name init --skip-seed` + `generate` (final) + `npx tsx src/seed.ts` (tenant `default`, 5 users RBAC, policies — **0 CVEs seedés** : le catalogue vient exclusivement des scans; findings démo si `DEMO_SEED=1`)
 4. `[4/5]` Build: `npx tsc -p tsconfig.json` (backend) + `next build` (frontend, 11 routes)
-5. `[5/5]` Lance **backend** `http://localhost:3001/health` et **frontend** `http://localhost:3000` dans 2 fenêtres CMD
+5. `[5/5]` Lance **backend** `http://localhost:3001/health` et **frontend** `http://localhost:3000` en **mode production** (`npm run start` → `node dist/main.js` + `next start`) dans 2 fenêtres CMD
 
 **Vérifier (nouveau PowerShell):**
 ```powershell

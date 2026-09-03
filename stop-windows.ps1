@@ -6,4 +6,9 @@ Get-Process -Name "node" -ErrorAction SilentlyContinue | ForEach-Object {
 }
 # Also kill by window title
 Get-Process | Where-Object { $_.MainWindowTitle -like "VMR Backend*" -or $_.MainWindowTitle -like "VMR Frontend*" } | Stop-Process -Force -ErrorAction SilentlyContinue
+# Sweep dev-mode watchers that may NOT hold a port (stale `tsx watch` / `next dev`
+# from earlier runs would steal 3000/3001 the moment the production server stops)
+Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object {
+  $_.CommandLine -match 'tsx.*\s+watch|next\\dist\\bin\\next" dev|next dev'
+} | ForEach-Object { Write-Host "Killing stale dev process PID $($_.ProcessId)" -ForegroundColor Gray; Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 Write-Host "Stopped. If ports still busy, check Task Manager -> node.exe" -ForegroundColor Green

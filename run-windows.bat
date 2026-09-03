@@ -49,21 +49,22 @@ call npm run build
 if errorlevel 1 (popd & echo Frontend build FAILED & exit /b 1)
 popd
 
-echo [5/5] Starting VMR (two windows will open)...
+echo [5/5] Starting VMR in PRODUCTION mode (two windows will open)...
 echo    Backend:  http://localhost:3001/health
 echo    Frontend: http://localhost:3000
 echo    Login:    admin@vmr.local / Admin123!  (also analyst/operator/auditor/viewer)
 echo.
 echo Opening backend in new window...
-start "VMR Backend" cmd /k "cd backend && npm run dev"
-timeout /t 20 /nobreak >nul
+start "VMR Backend" cmd /k "cd backend && npm run start"
+timeout /t 5 /nobreak >nul
 echo Opening frontend in new window...
-start "VMR Frontend" cmd /k "cd frontend && npm run dev"
+start "VMR Frontend" cmd /k "cd frontend && npm run start"
 
 echo.
 echo === VMR Running on Windows (no WSL) ===
 echo Backend logs in "VMR Backend" window, Frontend logs in "VMR Frontend" window.
-echo Tip: if health is not ready yet, wait ~60s for the first tsx compile, then open http://localhost:3000
+echo Tip: production builds from step 4 (node dist/main.js + next start) boot in seconds.
+echo      After changing code, re-run this script to rebuild.
 echo Agent: cd agent\supervisor ^&^& go build -o vmr-agent.exe . ^&^& vmr-agent.exe -config config.json
 echo Stop: close both windows or run stop-windows.bat
 pause
