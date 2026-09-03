@@ -100,8 +100,10 @@ async function seed() {
       update: { cvss: v.cvss, kev: v.kev, description: v.description, advisoryUrl: v.advisoryUrl, fixedVersion: v.fixedVersion, aliases: v.aliases },
       create: v,
     });
-    console.log(`[seed] vuln ${v.cveId} kev=${v.kev} aliases=${v.aliases}`);
   }
+  // Offline CVE intel catalog (aliases for scan correlation) — NOT findings.
+  // Findings are only ever created by real agent scans, never by seeding.
+  console.log(`[seed] intel: ${vulns.length} vulnerabilities (${vulns.filter(v => v.kev).length} KEV)`);
 
   // policies — handle both postgres Json and sqlite String (file: URL)
   const isSqlite = (process.env.DATABASE_URL || '').startsWith('file:');
@@ -129,12 +131,15 @@ async function seed() {
   const allVulns: any[] = await prisma.vulnerability.findMany();
   for (const v of allVulns) vulnMap.set(v.cveId, v);
 
+  // Demo findings for DEMO_SEED=1 lab hosts only — skipped unless those demo
+  // devices exist. Real fleets get findings exclusively from agent scans.
   const findingsSeed = [
     { deviceHost: 'WKS-012', cveId: 'CVE-2024-38193', status: 'open', evidence: { osVersion: '10.0.19045', missingKb: 'KB5040442' } },
     { deviceHost: 'SRV-DB01', cveId: 'CVE-2023-44487', status: 'triaged', evidence: { service: 'nginx 1.18.0', cpe: 'cpe:2.3:a:nginx:nginx:1.18.0:*' } },
     { deviceHost: 'ubuntu-web01', cveId: 'CVE-2024-3094', status: 'open', evidence: { pkg: 'xz-utils 5.4.1', fixedVersion: '5.4.5' } },
     { deviceHost: 'WKS-012', cveId: 'CVE-2024-21412', status: 'open', evidence: { config: 'SmartScreen disabled' } },
   ];
+  let seededFindings = 0;
   for (const f of findingsSeed) {
     const deviceId = deviceMap.get(f.deviceHost);
     const vuln = vulnMap.get(f.cveId);
@@ -155,8 +160,9 @@ async function seed() {
         slaDue,
       } as any,
     });
-    console.log(`[seed] finding ${f.cveId} on ${f.deviceHost} risk ${risk}`);
+    seededFindings++;
   }
+  if (seededFindings > 0) console.log(`[seed] demo findings: ${seededFindings} (demo hosts only)`);
 
   console.log('[seed] Done. Default logins: admin/Analyst/Operator/Auditor/Viewer @ vmr.local / <Role>123!');
 }

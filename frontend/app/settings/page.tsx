@@ -279,6 +279,7 @@ export default function SettingsPage() {
                 {dangerModal === "fleet" && (
                   <div className="space-y-3">
                     <div className="text-xs text-text-secondary">This <span className="font-semibold text-danger">permanently deletes all fleet data</span>: devices, findings, remediation tasks and scans. Audit history may be preserved by the backend. <span className="font-medium">This cannot be undone.</span></div>
+                    <div className="text-xs text-text-secondary">Enrolled agents detect the wipe and re-enroll automatically <span className="font-medium">while their install token is still valid (15 min)</span> — older agents must be reinstalled with a fresh token from the Devices page.</div>
                     <input value={resetConfirm} onChange={e => setResetConfirm(e.target.value)} placeholder="Type RESET to confirm"
                       className="w-full bg-[var(--bg-input)] border border-danger/50 rounded-md px-3 py-1.5 mono text-xs text-text-primary placeholder:text-text-muted" />
                     {resetResult && <div className="text-xs mono bg-[var(--bg-code)] border border-[var(--border-default)] rounded px-3 py-2 text-text-secondary break-all">{resetResult}</div>}

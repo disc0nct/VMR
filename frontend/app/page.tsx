@@ -145,6 +145,8 @@ export default function Dashboard() {
   const critical = summary?.findings?.critical ?? 0;
   const total = summary?.findings?.total ?? 0;
   const overdue = summary?.findings?.overdue ?? 0;
+  // Empty fleet: hide the device strip (nothing to show) and put enrollment first.
+  const fleetEmpty = !loading && devices.length === 0;
 
   // hostname map for task rows
   const hostById: Record<string, string> = {};
@@ -289,6 +291,13 @@ export default function Dashboard() {
           </div>
         } />
       <Content>
+        {/* Empty fleet → enrollment first so no scrolling is needed */}
+        {fleetEmpty && (
+          <Card title="Get started" subtitle="Install the VMR agent on your first host">
+            <EnrollWizard />
+          </Card>
+        )}
+
         {/* Stats row */}
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
           {loading ? (<><Skeleton className="h-[76px]" /><Skeleton className="h-[76px]" /><Skeleton className="h-[76px]" /><Skeleton className="h-[76px]" /></>) : (
@@ -318,22 +327,16 @@ export default function Dashboard() {
           </Card>
         )}
 
-        {/* Widget grid — two columns, wide widgets span both */}
+        {/* Widget grid — two columns, wide widgets span both.
+            Device status is hidden while the fleet is empty (nothing to show). */}
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-stretch">
-          {layout.order.filter((k: any) => !layout.hidden.includes(k)).map((k: any) => {
+          {layout.order.filter((k: any) => !layout.hidden.includes(k) && !(k === "deviceStatus" && fleetEmpty)).map((k: any) => {
             const w = widgets[k as any];
             if (!w) return null;
             const cls = (w as any).span2 ? "lg:col-span-2" : "";
             return <div key={k} className={`${cls} h-full [&>div]:h-full`}>{(w as any).render()}</div>;
           })}
         </div>
-
-        {/* Empty state: no hosts → enrollment wizard */}
-        {!loading && devices.length === 0 && (
-          <Card title="Get started" subtitle="Install the VMR agent on your first host">
-            <EnrollWizard />
-          </Card>
-        )}
 
         {/* Footer */}
         <div className="flex items-center justify-between text-2xs text-text-muted mono pt-2 pb-4">

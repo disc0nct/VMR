@@ -151,3 +151,36 @@ func TestFailoverAllDead(t *testing.T) {
 		t.Fatal("expected error when all servers dead")
 	}
 }
+
+// TestUnknownDeviceReenroll: 3 consecutive device-scoped 404s wipe the stale
+// identity and signal exit; other paths/statuses never trigger it.
+func TestUnknownDeviceReenroll(t *testing.T) {
+	dir := t.TempDir()
+	stale := []string{"device_id", "device.crt", "device.key", "device_fingerprint"}
+	for _, f := range stale {
+		if err := os.WriteFile(filepath.Join(dir, f), []byte("x"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := Config{DataDir: dir}
+	hb := "/api/v1/agents/d1/heartbeat?wait=25000"
+	inv := "/api/v1/agents/d1/inventory"
+	if noteDeviceStatus(cfg, hb, 200) || noteDeviceStatus(cfg, inv, 200) {
+		t.Fatal("success must reset, not exit")
+	}
+	if noteDeviceStatus(cfg, hb, 404) || noteDeviceStatus(cfg, hb, 404) {
+		t.Fatal("first two 404s must not exit")
+	}
+	if noteDeviceStatus(cfg, "/api/v1/remediations/t1/result", 404) {
+		t.Fatal("task-scoped 404 must not trigger re-enroll")
+	}
+	if !noteDeviceStatus(cfg, inv, 404) {
+		t.Fatal("third consecutive device 404 must signal exit")
+	}
+	for _, f := range stale {
+		if _, err := os.Stat(filepath.Join(dir, f)); !os.IsNotExist(err) {
+			t.Fatalf("%s not wiped", f)
+		}
+	}
+}
+

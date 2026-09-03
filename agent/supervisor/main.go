@@ -117,6 +117,10 @@ func drainQueue(cfg Config, deviceID string) {
 		}
 		url := fmt.Sprintf("/api/v1/agents/%s/inventory", deviceID)
 		resp, err := tryPost(cfg, url, b)
+		if err == nil && noteDeviceStatus(cfg, url, resp.StatusCode) {
+			_ = resp.Body.Close()
+			os.Exit(1) // stale identity wiped above; supervisor restart re-enrolls
+		}
 		if err == nil && resp.StatusCode < 300 {
 			_ = resp.Body.Close()
 			_ = os.Remove(p)
@@ -668,7 +672,8 @@ func execute(cfg Config, deviceID, action string, params map[string]interface{},
 		log.Printf("run_scan triggered (full=%v) — re-collecting inventory and posting full payload so server correlates and returns diff", isFull)
 		inv := collectInventory(cfg)
 		b, _ := json.Marshal(map[string]interface{}{"os": inv["os"], "osVersion": inv["osVersion"], "arch": inv["arch"], "hostname": inv["hostname"], "ipAddress": inv["ipAddress"], "collectors": inv["collectors"]})
-		resp, err := tryPost(cfg, fmt.Sprintf("/api/v1/agents/%s/inventory", deviceID), b)
+		scanPath := fmt.Sprintf("/api/v1/agents/%s/inventory", deviceID)
+		resp, err := tryPost(cfg, scanPath, b)
 		if err != nil || resp.StatusCode >= 300 {
 			log.Printf("run_scan inventory push failed: %v status %v", err, resp)
 			if resp != nil {
@@ -676,6 +681,10 @@ func execute(cfg Config, deviceID, action string, params map[string]interface{},
 			}
 			_ = enqueue(cfg, b)
 			return
+		}
+		if noteDeviceStatus(cfg, scanPath, resp.StatusCode) {
+			_ = resp.Body.Close()
+			os.Exit(1) // stale identity wiped above; supervisor restart re-enrolls
 		}
 		_ = resp.Body.Close()
 		log.Printf("run_scan inventory sent (%d bytes) — scan will be marked completed by server", len(b))
@@ -874,12 +883,16 @@ func heartbeat(cfg Config, deviceID string) {
 	// Long-poll: hold up to 25s for pushed commands (sub-second dispatch) — falls back to data-only response.
 	// tryPost rotates across the server failover list on network errors.
 	b, _ := json.Marshal(map[string]interface{}{"status": "online", "inventoryHash": "stub"})
-	resp, err := tryPost(cfg, fmt.Sprintf("/api/v1/agents/%s/heartbeat?wait=25000", deviceID), b)
+	hbPath := fmt.Sprintf("/api/v1/agents/%s/heartbeat?wait=25000", deviceID)
+	resp, err := tryPost(cfg, hbPath, b)
 	if err != nil {
 		log.Printf("heartbeat fail: %v (queued)", err)
 		return
 	}
 	defer resp.Body.Close()
+	if noteDeviceStatus(cfg, hbPath, resp.StatusCode) {
+		os.Exit(1) // stale identity wiped above; supervisor restart re-enrolls
+	}
 	body, _ := io.ReadAll(resp.Body)
 	drainQueue(cfg, deviceID)
 
@@ -1312,17 +1325,22 @@ func runAgent(cfg Config, deviceID string) {
 	doInventory := func() {
 		inv := collectInventory(cfg)
 		b, _ := json.Marshal(map[string]interface{}{"os": inv["os"], "osVersion": inv["osVersion"], "arch": inv["arch"], "hostname": inv["hostname"], "ipAddress": inv["ipAddress"], "collectors": inv["collectors"]})
-		resp, err := tryPost(cfg, fmt.Sprintf("/api/v1/agents/%s/inventory", deviceID), b)
+		invPath := fmt.Sprintf("/api/v1/agents/%s/inventory", deviceID)
+		resp, err := tryPost(cfg, invPath, b)
 		if err != nil || resp.StatusCode >= 300 {
 			log.Printf("inventory push failed, queued: %v", err)
 			_ = enqueue(cfg, b)
 			if resp != nil {
 				_ = resp.Body.Close()
 			}
-		} else {
-			_ = resp.Body.Close()
-			log.Printf("inventory sent (%d bytes)", len(b))
+			return
 		}
+		if noteDeviceStatus(cfg, invPath, resp.StatusCode) {
+			_ = resp.Body.Close()
+			os.Exit(1) // stale identity wiped above; supervisor restart re-enrolls
+		}
+		_ = resp.Body.Close()
+		log.Printf("inventory sent (%d bytes)", len(b))
 	}
 	doInventory()
 
@@ -1400,6 +1418,13 @@ func main() {
 			deviceID, serverPub, _, enrollErr = enroll(cfg)
 			if enrollErr != nil {
 				log.Printf("ERROR: enroll persist failures: %v", enrollErr)
+			}
+			if deviceID == "" || strings.HasPrefix(deviceID, "dev_stub") {
+				// Never persist a stub identity and never run deaf: exit so the
+				// supervisor restarts us with backoff and retries enrollment.
+			 // (Expired token? Reinstall with a fresh one from the console.)
+				log.Printf("ERROR: enrollment failed (server unreachable or token expired?) — exiting to retry; reinstall with a fresh token if this persists")
+				os.Exit(1)
 			}
 			if err := os.WriteFile(filepath.Join(cfg.DataDir, "device_id"), []byte(deviceID), 0600); err != nil {
 				log.Printf("ERROR: cannot persist device_id: %v", err)

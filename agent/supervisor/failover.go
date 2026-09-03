@@ -247,3 +247,44 @@ func saveAgentConfigPath(p string) {
 		configFilePath = filepath.Clean(p)
 	}
 }
+
+// Unknown-device tracking: after a fleet reset (Settings → Danger zone) the
+// server no longer knows this agent. Heartbeat/inventory 404s are device-
+// scoped (unlike remediation results, which are task-scoped), so 3 consecutive
+// 404s mean "re-enroll": wipe the stale identity so the supervisor restart
+// triggers a fresh auto-enroll with the stored token. Returns true when the
+// caller should exit (systemd restarts us; console runs surface the log).
+// NOTE: only works while the baked enroll token is still valid (15 min).
+// After that the operator must reinstall with a fresh token — the log says so.
+func noteDeviceStatus(cfg Config, path string, status int) bool {
+	base := path
+	if i := strings.Index(base, "?"); i >= 0 {
+		base = base[:i]
+	}
+	isDeviceEndpoint := strings.HasPrefix(base, "/api/v1/agents/") &&
+		(strings.HasSuffix(base, "/heartbeat") || strings.HasSuffix(base, "/inventory"))
+	if !isDeviceEndpoint {
+		return false
+	}
+	unknownMu.Lock()
+	defer unknownMu.Unlock()
+	if status == 404 {
+		unknown404s++
+		if unknown404s >= 3 {
+			log.Printf("device unknown to server %d heartbeats/inventories in a row (database was reset?) — wiping stale identity to re-enroll", unknown404s)
+			for _, f := range []string{"device_id", "device.crt", "device.key", "device_fingerprint"} {
+				_ = os.Remove(filepath.Join(cfg.DataDir, f))
+			}
+			unknown404s = 0
+			return true
+		}
+		return false
+	}
+	unknown404s = 0
+	return false
+}
+
+var (
+	unknownMu  sync.Mutex
+	unknown404s int
+)
