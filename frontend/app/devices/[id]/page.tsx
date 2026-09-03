@@ -29,7 +29,10 @@ export default function DevicePage() {
   const [findings, setFindings] = useState<any[]>([]);
   const [tasks, setTasks] = useState<any[]>([]);
   const [evidence, setEvidence] = useState<any>(null);
-  const [evLoading, setEvLoading] = useState(false);
+  // Per-finding loading: a single shared boolean made EVERY "View evidence"
+  // button spin when one was clicked. Track which finding is loading + shown.
+  const [evLoadingId, setEvLoadingId] = useState<string | null>(null);
+  const [evFor, setEvFor] = useState<string>("");
   const [evError, setEvError] = useState("");
   const [msg, setMsg] = useState("");
   const { can } = useRole();
@@ -41,9 +44,18 @@ export default function DevicePage() {
     setTimeout(() => setMsg(""), 4000);
   }
 
-  async function fetchEvidence(f: any) {
-    setEvLoading(true);
+  async function fetchEvidence(f: any, scroll = true) {
+    setEvLoadingId(f.id);
+    setEvFor(f.vulnerability?.cveId || f.id);
     setEvError("");
+    const done = () => {
+      setEvLoadingId(null);
+      // Always scroll to the Evidence section — success OR "no evidence" — so
+      // the click visibly does something (previously the answer sat off-screen
+      // at the bottom and the button just spun). Mount-time prefetch passes
+      // scroll=false so the page doesn't jump on load.
+      if (scroll) requestAnimationFrame(() => evidenceRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }));
+    };
     try {
       const res = await fetch(`${API}/reports/evidence/${deviceId}/${f.id}/diff`);
       if (res.ok) {
@@ -51,8 +63,7 @@ export default function DevicePage() {
         const ev = j.evidence || j;
         if (hasEvidenceContent(ev)) {
           setEvidence(ev);
-          setEvLoading(false);
-          requestAnimationFrame(() => evidenceRef.current?.scrollIntoView({ behavior: "smooth" }));
+          done();
           return;
         }
       } else if (res.status !== 404) {
@@ -65,16 +76,18 @@ export default function DevicePage() {
         const ev2 = j2.evidence || j2;
         if (hasEvidenceContent(ev2)) {
           setEvidence(ev2);
-          setEvLoading(false);
-          requestAnimationFrame(() => evidenceRef.current?.scrollIntoView({ behavior: "smooth" }));
+          done();
           return;
         }
       }
+      setEvidence(null);
       setEvError(NO_EVIDENCE_MSG);
+      done();
     } catch {
+      setEvidence(null);
       setEvError(NO_EVIDENCE_MSG);
+      done();
     }
-    setEvLoading(false);
   }
 
   useEffect(() => {
@@ -87,7 +100,7 @@ export default function DevicePage() {
       .then((d) => {
         const list = d.findings || [];
         setFindings(list);
-        if (list[0]) fetchEvidence(list[0]);
+        if (list[0]) fetchEvidence(list[0], false);
       })
       .catch(() => {});
     fetch(`${API}/remediations?deviceId=${deviceId}`)
@@ -252,7 +265,10 @@ export default function DevicePage() {
           </Card>
           <Card title={`FINDINGS (${findings.length})`}>
             <div className="space-y-2 max-h-[300px] overflow-auto">
-              {findings.map((f: any) => (
+              {/* Cap at 20: rendering all 4k+ finding cards made the page
+              ~15k px tall — "View evidence" scrolled into a DOM so heavy it
+              felt dead. Full list lives in the Findings tab (filtered). */}
+              {findings.slice(0, 20).map((f: any) => (
                 <div key={f.id} className="border border-[var(--border-default)] rounded p-2 bg-bg-app">
                   <div className="mono text-xs flex gap-2 flex-wrap">
                     <span className="font-semibold">{f.vulnerability?.cveId ?? "—"}</span>
@@ -263,13 +279,18 @@ export default function DevicePage() {
                   <div className="text-xs mt-1">{f.vulnerability?.description ?? "—"}</div>
                   <div className="mono text-[11px] text-text-muted mt-1">SLA {f.slaDue ? new Date(f.slaDue).toLocaleDateString() : "—"}</div>
                   <div className="mt-2">
-                    <Button variant="ghost" onClick={() => fetchEvidence(f)} loading={evLoading}>
+                    <Button variant="ghost" onClick={() => fetchEvidence(f)} loading={evLoadingId === f.id}>
                       View evidence
                     </Button>
                   </div>
                 </div>
               ))}
               {!findings.length && <div className="mono text-xs text-text-muted">No findings</div>}
+              {findings.length > 20 && (
+                <div className="mono text-[11px] text-text-muted pt-1 border-t border-[var(--border-default)]">
+                  Showing top 20 of {findings.length} (KEV/risk order) — <Link href={`/findings?deviceId=${deviceId}`} className="text-accent hover:underline">view all in Findings</Link>
+                </div>
+              )}
             </div>
           </Card>
         </div>
@@ -312,10 +333,10 @@ export default function DevicePage() {
           </div>
         </Card>
 
-        <div ref={evidenceRef}>
-          <h3 className="text-sm font-semibold mb-2">Evidence</h3>
-          {evLoading && <div className="mono text-xs text-text-muted mb-2">Loading evidence…</div>}
-          {evError && <div className="mono text-xs text-text-muted mb-2">{evError}</div>}
+        <div ref={evidenceRef} id="evidence" className="scroll-mt-4">
+          <h3 className="text-sm font-semibold mb-2">Evidence{evFor ? <span className="text-text-muted font-normal"> — {evFor}</span> : null}</h3>
+          {evLoadingId && <div className="mono text-xs text-text-muted mb-2">Loading evidence…</div>}
+          {evError && <div className="mono text-xs text-vermilion mb-2">{evError}</div>}
           <EvidenceDiff
             prePath={evidence?.preHash || evidence?.prePath}
             postPath={evidence?.postHash || evidence?.postPath}

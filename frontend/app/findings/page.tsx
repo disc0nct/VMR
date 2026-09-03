@@ -92,6 +92,16 @@ export default function FindingsPage() {
     fetchFindings();
   }, [fetchFindings]);
 
+  // Deep link support: /findings?deviceId=x (from device pages) preselects the
+  // device filter. Read via location.search to avoid the useSearchParams
+  // Suspense requirement in Next 16 builds.
+  useEffect(() => {
+    try {
+      const did = new URLSearchParams(window.location.search).get("deviceId");
+      if (did) setDeviceFilter(did);
+    } catch {}
+  }, []);
+
   const reloadDevices = useCallback(() => {
     const t = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
     fetch(`${API}/devices`, { headers: t ? { Authorization: `Bearer ${t}` } : {} })
@@ -451,18 +461,25 @@ export default function FindingsPage() {
                             )}
                           </td>
                           <td><Badge variant={f.status === "verified" || f.status === "verified_fixed" ? "success" : f.status === "dismissed" ? "neutral" : f.status === "failed" ? "danger" : "neutral"}>{f.status}</Badge></td>
-                          <td>
-                            <div className="flex gap-1">
-                              {canTriage ? (
-                                <Button variant="ghost" onClick={() => { setTriageTarget(f); setTriageStatus(f.status === "dismissed" ? "open" : "dismissed"); setTriageReason(f.dismissedReason || ""); }}>
-                                  Triage
-                                </Button>
-                              ) : (
-                                <span title="Requires Analyst+" className="inline-flex"><Button variant="ghost" disabled>Triage</Button></span>
-                              )}
-                              <Link href={`/devices/${f.deviceId}`} className="text-xs text-accent hover:underline px-2 py-1">Evidence</Link>
-                            </div>
-                          </td>
+                           <td>
+                             <div className="flex gap-1">
+                               {canTriage ? (
+                                 <Button variant="ghost" onClick={() => { setTriageTarget(f); setTriageStatus(f.status === "dismissed" ? "open" : "dismissed"); setTriageReason(f.dismissedReason || ""); }}>
+                                   Triage
+                                 </Button>
+                               ) : (
+                                 <span title="Requires Analyst+" className="inline-flex"><Button variant="ghost" disabled>Triage</Button></span>
+                               )}
+                               {canRemediate ? (
+                                 <Button variant="ghost" onClick={() => handleRemediate(f)} title={`Queue a ${f.vulnerability?.fixedVersion?.startsWith("KB") ? "patch" : "package update"} for approval`}>
+                                   Remediate
+                                 </Button>
+                               ) : (
+                                 <span title="Requires Operator+" className="inline-flex"><Button variant="ghost" disabled>Remediate</Button></span>
+                               )}
+                               <Link href={`/devices/${f.deviceId}#evidence`} className="text-xs text-accent hover:underline px-2 py-1">Evidence</Link>
+                             </div>
+                           </td>
                         </tr>
                       );
                     })}
@@ -621,6 +638,13 @@ export default function FindingsPage() {
           <span>Sorted KEV-first via server ORDER is_kev DESC, risk DESC, sla_due ASC</span>
           <span>{paged.length} of {filtered.length} shown (page {safePage}/{totalPages})</span>
         </div>
+
+        {/* Row-action toast (drawer has its own inline message) */}
+        {remMsg && (
+          <div className={`fixed bottom-4 right-4 z-50 max-w-sm px-4 py-2.5 rounded-lg border shadow-xl mono text-xs ${remMsg.startsWith("Failed") ? "bg-vermilion text-white border-vermilion" : "bg-surface border-[var(--border-default)] text-text-primary"}`}>
+            {remMsg}
+          </div>
+        )}
       </Content>
     </Shell>
   );
