@@ -89,11 +89,11 @@ export default function ReportsPage() {
 
   return (
     <Shell active="/reports">
-      <PageHeader title="Reports & Compliance" subtitle="Executive summaries, CIS benchmarks, SLA compliance, exports — §22 F11"
+      <PageHeader title="Reports & Compliance" subtitle="Executive summaries, CIS benchmarks, SLA compliance, exports"
         actions={<div className="flex items-center gap-2"><ThemeToggle /><div className="flex rounded-md border border-[var(--border-default)] overflow-hidden mono text-xs"><button onClick={() => setPeriod("7d")} className={`px-3 py-1.5 ${period==="7d" ? "bg-[var(--accent)] text-white" : "bg-[var(--bg-surface)] text-text-secondary hover:bg-[var(--bg-surface-hover)]"}`}>7d</button><button onClick={() => setPeriod("30d")} className={`px-3 py-1.5 border-x border-[var(--border-default)] ${period==="30d" ? "bg-[var(--accent)] text-white" : "bg-[var(--bg-surface)] text-text-secondary hover:bg-[var(--bg-surface-hover)]"}`}>30d</button><button onClick={() => setPeriod("90d")} className={`px-3 py-1.5 ${period==="90d" ? "bg-[var(--accent)] text-white" : "bg-[var(--bg-surface)] text-text-secondary hover:bg-[var(--bg-surface-hover)]"}`}>90d</button></div></div>} />
       <Content>
         {/* 10 KPIs §10 */}
-        <Card title="KPIs §10 — 10 compliance metrics" subtitle={`Period ${period} • source: ${summary?.source || "—"}`}>
+        <Card title="KPIs — 10 compliance metrics" subtitle={`Period ${period} • source: ${summary?.source || "—"}`}>
           {summary ? (
             <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
               {kpiCards.map(([label, value, cls]) => (

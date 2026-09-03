@@ -139,7 +139,7 @@ export default function SettingsPage() {
             </Card>
 
             {/* Approval Governance */}
-            <Card title="Approval Governance (F04)" subtitle="KEV two-approvals & maintenance windows">
+            <Card title="Approval Governance" subtitle="KEV two-approvals & maintenance windows">
               <div className="space-y-3 mono text-2xs">
                 <div className="flex items-start gap-2">
                   <span className="mt-0.5 text-accent">●</span>
