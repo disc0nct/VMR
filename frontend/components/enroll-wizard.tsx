@@ -15,10 +15,32 @@ export function EnrollWizard({ compact = false }: { compact?: boolean }) {
   const [enrollToken, setEnrollToken] = useState("");
   const [serverUrls, setServerUrls] = useState<{ url: string; ip: string; iface: string }[]>([]);
   const [serverUrl, setServerUrl] = useState(API.replace("/api/v1", ""));
+  const [tokenBusy, setTokenBusy] = useState(false);
+  const [tokenMsg, setTokenMsg] = useState("");
+  const [tokenAt, setTokenAt] = useState<Date | null>(null);
+
+  async function requestToken(silent = false) {
+    if (!silent) setTokenBusy(true);
+    setTokenMsg("");
+    try {
+      const res = await fetch(`${API}/auth/enroll-token`, { method: "POST", headers: { "Content-Type": "application/json", ...authHeaders() }, body: JSON.stringify({ tenantId: "t_default" }) });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok || !d.enrollToken) {
+        setTokenMsg(res.status === 401 ? "Session expired — sign in again, then retry" : (d.error || `Failed (${res.status})`));
+        return;
+      }
+      setEnrollToken(d.enrollToken);
+      setTokenAt(new Date());
+      if (!silent) setTokenMsg("Token updated — valid 15 min. Copy the command below.");
+    } catch {
+      setTokenMsg("Backend unreachable (is :3001 running?)");
+    } finally {
+      setTokenBusy(false);
+    }
+  }
 
   useEffect(() => {
-    fetch(`${API}/auth/enroll-token`, { method: "POST", headers: { "Content-Type": "application/json", ...authHeaders() }, body: JSON.stringify({ tenantId: "t_default" }) })
-      .then(r => r.json()).then(d => setEnrollToken(d.enrollToken || "")).catch(() => {});
+    requestToken(true);
     const saved = (() => { try { return localStorage.getItem("vmr-server-url") || ""; } catch { return ""; } })();
     fetch(`${API}/agent/server-urls`).then(r => r.json()).then(d => {
       const list = Array.isArray(d.urls) ? d.urls : [];
@@ -76,9 +98,19 @@ export function EnrollWizard({ compact = false }: { compact?: boolean }) {
           The agent is a single Go binary (~10 MB, zero dependencies). It auto-enrolls with an X.509 cert, installs as a service, scans every 6h, and auto-installs trivy + osquery for deep vulnerability detection.
         </div>
       )}
-      <Button variant="primary" onClick={() => { fetch(`${API}/auth/enroll-token`, { method: "POST", headers: { "Content-Type": "application/json", ...authHeaders() }, body: JSON.stringify({ tenantId: "t_default" }) }).then(r => r.json()).then(d => setEnrollToken(d.enrollToken)); }}>
-        Generate new enrollment token
-      </Button>
+      <div className="flex items-center gap-3 flex-wrap">
+        <Button variant="primary" loading={tokenBusy} onClick={() => requestToken(false)}>
+          Generate new enrollment token
+        </Button>
+        {tokenMsg && (
+          <span className={`text-2xs mono ${tokenMsg.includes("expired") || tokenMsg.includes("Failed") || tokenMsg.includes("unreachable") ? "text-vermilion" : "text-teal-600 dark:text-teal-400"}`}>
+            {tokenMsg}
+          </span>
+        )}
+        {tokenAt && !tokenMsg && (
+          <span className="text-2xs mono text-text-muted">token minted {tokenAt.toLocaleTimeString()} · expires 15 min later</span>
+        )}
+      </div>
     </div>
   );
 }
