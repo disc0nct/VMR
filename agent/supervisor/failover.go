@@ -1,0 +1,249 @@
+package main
+
+// Server failover: the agent keeps an ORDERED list of server base URLs and
+// rotates on network-level failures, so a DHCP renumber or a dead NIC on the
+// server side does not orphan the fleet. Design notes:
+//
+// - `serverUrl` (config) stays the canonical primary for backward compat;
+//   `serverUrls` (config) is the full ordered list the installer bakes in.
+// - Only TRANSPORT errors trigger rotation (connection refused/timeout/DNS).
+//   HTTP responses — even 4xx/5xx — mean the server was reached: no rotation.
+// - First attempt uses the long-timeout client (heartbeat long-poll needs it);
+//   rotation attempts use a short client so a blackhole IP fails fast.
+// - On success via a non-first URL, the list is promoted (winner first) and
+//   persisted to the config file, so restarts start at the known-good URL.
+// - The server may advertise a refreshed list in the heartbeat response; the
+//   agent merges unknown URLs in (append-only) and persists.
+
+import (
+	"bytes"
+	"encoding/json"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	failoverShortTimeout = 15 * time.Second
+	failoverLogPrefix    = "failover"
+)
+
+// configFilePath is set once by main() from the -config flag; persistence
+// helpers write the merged/promoted server list back to it (best-effort).
+var configFilePath string
+
+type serverPool struct {
+	mu     sync.Mutex
+	list   []string
+	active int
+	init   bool
+}
+
+var defaultPool = &serverPool{}
+
+// normBase trims spaces/trailing slashes; empty stays empty (filtered later).
+func normBase(s string) string {
+	return strings.TrimRight(strings.TrimSpace(s), "/")
+}
+
+// effectiveServers returns the ordered, deduped candidate list:
+// explicit serverUrls first (installer-baked order), then serverUrl.
+func effectiveServers(cfg Config) []string {
+	seen := map[string]bool{}
+	out := []string{}
+	for _, s := range cfg.ServerURLs {
+		if s = normBase(s); s != "" && !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	if s := normBase(cfg.ServerURL); s != "" && !seen[s] {
+		seen[s] = true
+		out = append(out, s)
+	}
+	return out
+}
+
+func (p *serverPool) ensure(cfg Config) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.init {
+		return
+	}
+	p.list = effectiveServers(cfg)
+	if len(p.list) == 0 {
+		p.list = []string{"http://localhost:3001"}
+	}
+	p.active = 0
+	p.init = true
+}
+
+// order returns an active-first snapshot for attempt ordering.
+func (p *serverPool) order() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.list) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(p.list))
+	out = append(out, p.list[p.active%len(p.list)])
+	for i, s := range p.list {
+		if i != p.active%len(p.list) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// noteSuccess promotes base to the front (persisted); returns true if the
+// stored order changed.
+func (p *serverPool) noteSuccess(base string) bool {
+	p.mu.Lock()
+	changed := false
+	if len(p.list) > 0 && p.list[0] != base {
+		rest := make([]string, 0, len(p.list))
+		rest = append(rest, base)
+		for _, s := range p.list {
+			if s != base {
+				rest = append(rest, s)
+			}
+		}
+		p.list = rest
+		changed = true
+	}
+	for i, s := range p.list {
+		if s == base {
+			p.active = i // == 0 after promotion, but keep exact
+			break
+		}
+	}
+	p.mu.Unlock()
+	if changed {
+		persistServerList()
+	}
+	return changed
+}
+
+// merge appends unknown URLs (server-advertised refresh); returns true if changed.
+func (p *serverPool) merge(fresh []string) bool {
+	p.mu.Lock()
+	changed := false
+	for _, s := range fresh {
+		if s = normBase(s); s == "" {
+			continue
+		}
+		found := false
+		for _, e := range p.list {
+			if e == s {
+				found = true
+				break
+			}
+		}
+		if !found {
+			p.list = append(p.list, s)
+			changed = true
+		}
+	}
+	p.mu.Unlock()
+	if changed {
+		persistServerList()
+	}
+	return changed
+}
+
+func (p *serverPool) snapshot() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]string, len(p.list))
+	copy(out, p.list)
+	return out
+}
+
+// persistServerList rewrites ONLY the serverUrls key of the config file,
+// preserving every other key byte-for-byte in structure (best-effort).
+func persistServerList() {
+	if configFilePath == "" {
+		return
+	}
+	raw, err := os.ReadFile(configFilePath)
+	if err != nil {
+		return
+	}
+	var m map[string]interface{}
+	if err := json.Unmarshal(raw, &m); err != nil {
+		log.Printf("%s: not persisting server list (config unreadable: %v)", failoverLogPrefix, err)
+		return
+	}
+	m["serverUrls"] = defaultPool.snapshot()
+	nb, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return
+	}
+	if err := os.WriteFile(configFilePath, nb, 0600); err != nil {
+		log.Printf("%s: not persisting server list (write failed: %v)", failoverLogPrefix, err)
+	}
+}
+
+// tryDo performs one HTTP request against the pool: first URL with the
+// long-timeout client, then the rest with the short client. Returns the first
+// TRANSPORT-SUCCESSFUL response (any HTTP status) after promoting it.
+// longFirst=false keeps the 120s client on the first attempt (bulk posts and
+// the heartbeat long-poll need room); all rotation attempts use the 15s
+// client so a blackhole IP fails fast instead of hanging a full cycle.
+func tryDo(cfg Config, method, path string, body []byte, longFirst bool) (*http.Response, error) {
+	defaultPool.ensure(cfg)
+	order := defaultPool.order()
+	var lastErr error
+	for i, base := range order {
+		client := httpClientShort(cfg)
+		if i == 0 && longFirst {
+			client = httpClient(cfg)
+		}
+		var resp *http.Response
+		var err error
+		url := base + path
+		if method == "GET" {
+			resp, err = client.Get(url)
+		} else {
+			resp, err = client.Post(url, "application/json", bytes.NewReader(body))
+		}
+		if err != nil {
+			lastErr = err
+			log.Printf("%s: %s unreachable (%v), trying next", failoverLogPrefix, base, shortErr(err))
+			continue
+		}
+		if i > 0 {
+			log.Printf("%s: rotated active server to %s", failoverLogPrefix, base)
+		}
+		defaultPool.noteSuccess(base)
+		return resp, nil
+	}
+	return nil, lastErr
+}
+
+func tryPost(cfg Config, path string, body []byte) (*http.Response, error) {
+	return tryDo(cfg, "POST", path, body, true)
+}
+
+func tryGet(cfg Config, path string) (*http.Response, error) {
+	return tryDo(cfg, "GET", path, nil, false)
+}
+
+func shortErr(err error) string {
+	s := err.Error()
+	if len(s) > 120 {
+		s = s[:120] + "…"
+	}
+	return s
+}
+
+// saveAgentConfigPath records the config file location for persistence.
+func saveAgentConfigPath(p string) {
+	if p != "" {
+		configFilePath = filepath.Clean(p)
+	}
+}

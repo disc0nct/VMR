@@ -6,6 +6,16 @@ import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb, isSqliteUrl } from '../../lib/db.js';
 import { matchesVuln } from '../../lib/version.js';
 import { signCommand } from '../../lib/pki.js';
+import { getLanUrls, backendPort } from '../../lib/net.js';
+
+// Advertised server addresses for agent failover (same source as /agent/server-urls).
+function lanServerUrls(): string[] {
+  try {
+    return getLanUrls(backendPort()).urls.map(u => u.url);
+  } catch {
+    return [];
+  }
+}
 import { waitForCommands } from '../../lib/realtime.js';
 
 export const inventoryRouter = Router();
@@ -401,7 +411,7 @@ inventoryRouter.post('/:id/heartbeat', async (req, res) => {
       if (pushed) commands = pushed;
       else ({ commands } = await collectCommands(req.params.id)); // re-check once after timeout
     }
-    return { status: 'ok', commands, serverTime: new Date().toISOString(), source: 'db', longPoll: waitMs > 0 };
+    return { status: 'ok', commands, serverTime: new Date().toISOString(), source: 'db', longPoll: waitMs > 0, serverUrls: lanServerUrls() };
   }, async () => {
     await ensureFallbackSeeded();
     const dev = devices.find(d => d.id === req.params.id);
@@ -415,7 +425,7 @@ inventoryRouter.post('/:id/heartbeat', async (req, res) => {
       const pending = tasks.filter((t: any) => t.deviceId === req.params.id && t.status === 'dispatched').slice(0,5);
       commands.push(...pending.map((t: any) => ({ id: t.id, action: t.action, params: t.paramsJson, payloadHash: t.payloadHash, signature: t.signature })));
     } catch {}
-    return { status: 'ok', commands, serverTime: new Date().toISOString(), source: 'fallback' };
+    return { status: 'ok', commands, serverTime: new Date().toISOString(), source: 'fallback', serverUrls: lanServerUrls() };
   });
   if (!result) return res.status(404).json({ error: 'Device not found' });
   res.json(result);

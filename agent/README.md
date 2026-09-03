@@ -57,12 +57,16 @@ vmr-agent.exe -svc start|stop|remove
 ```json
 {
   "serverUrl": "http://vmr-host:3001",
+  "serverUrls": ["http://vmr-host:3001", "http://vmr-host2:3001"],
   "enrollToken": "eyJ...",
   "dataDir": "/var/lib/vmr",
   "deviceId": "cmtj...",
   "serverPubKey": "uHhEVgFA0dmu..."
 }
 ```
+`serverUrls` is the ordered failover list: if `serverUrl` stops answering
+(DHCP renumber, dead NIC), the agent rotates through it automatically,
+promotes the winner, and persists the order — no re-enrollment needed.
 
 ## Security
 - Real X.509 device cert from VMR CA (SHA-256 fingerprint stored on server)

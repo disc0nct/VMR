@@ -45,7 +45,11 @@ describe('settings fleet reset', () => {
     expect(res.body.remediations).toBe(res.body.tasks);
   });
 
-  it('SuperAdmin reset wipes canary fleet data but preserves users, policies and audit chain', async () => {
+  // DESTRUCTIVE: wipes EVERY device/finding/task/scan in the shared dev DB
+  // (including live enrolled agents). Gated behind VMR_TEST_DESTRUCTIVE=1.
+  // CI/full proof: VMR_TEST_DESTRUCTIVE=1 npx vitest run src/modules/settings/reset.test.ts
+  const itDestructive = process.env.VMR_TEST_DESTRUCTIVE === '1' ? it : it.skip;
+  itDestructive('SuperAdmin reset wipes canary fleet data but preserves users, policies and audit chain', async () => {
     const dbOk = await isDbAvailable();
     const tag = rand();
     let deviceId: string | null = null;

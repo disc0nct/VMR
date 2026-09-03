@@ -5,12 +5,13 @@ import { fileURLToPath } from 'node:url';
 import { getLanUrls, resolveServerUrl, backendPort } from '../../lib/net.js';
 
 export const agentRouter = Router();
-
 // Wazuh-like install scripts — served with token injection for one-liner install
 // Windows: powershell -ExecutionPolicy Bypass -Command "iwr -Uri http://vmr:3001/api/v1/agent/install.ps1?token=XXX -OutFile install.ps1; .\install.ps1"
 // Linux:   curl -s http://vmr:3001/api/v1/agent/install.sh?token=XXX | sudo bash
 
-function windowsInstallScript(serverUrl: string, token: string): string {
+function windowsInstallScript(serverUrl: string, token: string, failover: string[] = []): string {
+  const failoverList = [serverUrl, ...failover.filter(u => u && u !== serverUrl)];
+  const failoverJson = JSON.stringify(failoverList);
   return `# VMR Agent — Windows Plug & Play Install
 # ONE COMMAND. No Python, no deps, no manual steps.
 # Generated: ${new Date().toISOString()}
@@ -36,6 +37,11 @@ Write-Host "[1/4] Downloading agent..." -ForegroundColor Yellow
 $agentUrl = "$ServerUrl/api/v1/agent/download/vmr-agent-windows-amd64.exe"
 Invoke-WebRequest -Uri $agentUrl -OutFile "$DataDir\\vmr-agent.exe" -UseBasicParsing -TimeoutSec 120
 Write-Host "      OK ($([math]::Round((Get-Item "$DataDir\\vmr-agent.exe").Length/1MB,1)) MB)" -ForegroundColor Green
+
+# 2b. Write config with server failover list (used if the primary address ever changes)
+$ServerFailover = '${failoverJson}'
+$ConfigJson = '{ "serverUrl": "' + $ServerUrl + '", "serverUrls": ' + $ServerFailover + ', "enrollToken": "' + $Token + '", "dataDir": "' + $DataDir + '" }'
+Set-Content -Path "$DataDir\\config.json" -Value $ConfigJson -Encoding Ascii
 
 # 3. Install as Windows service (the agent auto-enrolls on first boot using the token)
 Write-Host "[2/4] Installing service..." -ForegroundColor Yellow
@@ -71,7 +77,9 @@ Write-Host ""
 `;
 }
 
-function linuxInstallScript(serverUrl: string, token: string): string {
+function linuxInstallScript(serverUrl: string, token: string, failover: string[] = []): string {
+  const failoverList = [serverUrl, ...failover.filter(u => u && u !== serverUrl)];
+  const failoverJson = JSON.stringify(failoverList);
   return `#!/bin/bash
 # VMR Agent — Linux Plug & Play Install
 # ONE COMMAND. No Python, no deps, no manual steps.
@@ -109,10 +117,12 @@ else
 fi
 chmod 700 "$DATA_DIR/vmr-agent"
 
-# 3. Write config — agent auto-enrolls on first boot using the token
+# 3. Write config — agent auto-enrolls on first boot using the token.
+# serverUrls is the failover list the agent rotates through if the primary moves.
 echo "[2/4] Configuring..."
+FAILOVER_JSON='${failoverJson}'
 cat > "$DATA_DIR/config.json" <<EOF2
-{"serverUrl":"$SERVER_URL","enrollToken":"$TOKEN","dataDir":"$DATA_DIR"}
+{"serverUrl":"$SERVER_URL","serverUrls":$FAILOVER_JSON,"enrollToken":"$TOKEN","dataDir":"$DATA_DIR"}
 EOF2
 
 # 4. Create systemd service (auto-start on boot, auto-restart on crash)
@@ -153,12 +163,21 @@ echo ""
 `;
 }
 
+// Extra LAN addresses baked into install configs as the agent failover list.
+function failoverExtras(primary: string): string[] {
+  try {
+    return getLanUrls(backendPort()).urls.map(u => u.url).filter(u => u && u !== primary);
+  } catch {
+    return [];
+  }
+}
+
 agentRouter.get('/install.ps1', (req, res) => {
   const token = (req.query.token as string) || 'REPLACE_WITH_enrollToken_from_console';
   const serverUrl = resolveServerUrl(req);
   res.setHeader('Content-Type', 'text/plain; charset=utf-8');
   res.setHeader('Content-Disposition', 'attachment; filename="install.ps1"');
-  res.send(windowsInstallScript(serverUrl, token));
+  res.send(windowsInstallScript(serverUrl, token, failoverExtras(serverUrl)));
 });
 
 agentRouter.get('/install.sh', (req, res) => {
@@ -166,7 +185,7 @@ agentRouter.get('/install.sh', (req, res) => {
   const serverUrl = resolveServerUrl(req);
   res.setHeader('Content-Type', 'text/plain; charset=utf-8');
   res.setHeader('Content-Disposition', 'attachment; filename="install.sh"');
-  res.send(linuxInstallScript(serverUrl, token));
+  res.send(linuxInstallScript(serverUrl, token, failoverExtras(serverUrl)));
 });
 
 // LAN-reachable server base URLs for THIS host (console enrollment wizard).

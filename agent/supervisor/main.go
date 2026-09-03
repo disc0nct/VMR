@@ -32,13 +32,14 @@ import (
 // Ed25519 command verification against server pubkey. Collector path fixed (relative to binary).
 
 type Config struct {
-	ServerURL      string `json:"serverUrl"`
-	EnrollToken    string `json:"enrollToken"`
-	DataDir        string `json:"dataDir"`
-	CaPin          string `json:"caPin"`
-	DeviceCertPath string `json:"deviceCertPath"`
-	DeviceKeyPath  string `json:"deviceKeyPath"`
-	ServerPubKey   string `json:"serverPubKey"` // base64url Ed25519 x (verify commands)
+	ServerURL      string   `json:"serverUrl"`
+	ServerURLs     []string `json:"serverUrls,omitempty"` // ordered failover list (primary first); installer-baked, self-healing via heartbeat
+	EnrollToken    string   `json:"enrollToken"`
+	DataDir        string   `json:"dataDir"`
+	CaPin          string   `json:"caPin"`
+	DeviceCertPath string   `json:"deviceCertPath"`
+	DeviceKeyPath  string   `json:"deviceKeyPath"`
+	ServerPubKey   string   `json:"serverPubKey"` // base64url Ed25519 x (verify commands)
 }
 
 var allowList = map[string]bool{
@@ -114,8 +115,8 @@ func drainQueue(cfg Config, deviceID string) {
 		if err != nil {
 			continue
 		}
-		url := fmt.Sprintf("%s/api/v1/agents/%s/inventory", cfg.ServerURL, deviceID)
-		resp, err := httpClient(cfg).Post(url, "application/json", bytes.NewReader(b))
+		url := fmt.Sprintf("/api/v1/agents/%s/inventory", deviceID)
+		resp, err := tryPost(cfg, url, b)
 		if err == nil && resp.StatusCode < 300 {
 			_ = resp.Body.Close()
 			_ = os.Remove(p)
@@ -150,7 +151,10 @@ func (f *fingerprintRoundTripper) RoundTrip(req *http.Request) (*http.Response, 
 }
 
 // --- TLS with CA pin (mTLS) — hardened, no InsecureSkipVerify ---
-func httpClient(cfg Config) *http.Client {
+// buildTransport holds the shared TLS + fingerprint wiring; httpClient (long
+// timeout, for heartbeat long-poll) and httpClientShort (failover rotation)
+// differ only in timeout.
+func buildTransport(cfg Config) http.RoundTripper {
 	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
 	// Always load CA for RootCAs if exists (hardened, even when CaPin empty)
 	caPath := filepath.Join(cfg.DataDir, "ca.crt")
@@ -211,7 +215,17 @@ func httpClient(cfg Config) *http.Client {
 	}
 	tr := &http.Transport{TLSClientConfig: tlsCfg}
 	// wrap to inject X-VMR-Cert-Fingerprint header (mTLS fingerprint pin helper, fail-closed only if Device.certFingerprint exists server-side)
-	return &http.Client{Timeout: 120 * time.Second, Transport: &fingerprintRoundTripper{base: tr, cfg: cfg}}
+	return &fingerprintRoundTripper{base: tr, cfg: cfg}
+}
+
+func httpClient(cfg Config) *http.Client {
+	return &http.Client{Timeout: 120 * time.Second, Transport: buildTransport(cfg)}
+}
+
+// httpClientShort bounds failover rotation attempts so a blackhole IP fails
+// fast instead of hanging the full long-poll timeout.
+func httpClientShort(cfg Config) *http.Client {
+	return &http.Client{Timeout: 15 * time.Second, Transport: buildTransport(cfg)}
 }
 
 func tamperCheck() {
@@ -486,7 +500,16 @@ func handlePrecheck(cfg Config, params map[string]interface{}) (string, int) {
 		// allow test override but still keep real check in logs
 		log.Printf("precheck override freeDiskMb=%.0f (real %d)", v, freeMb)
 	}
-	connectivity := checkConnectivity(cfg.ServerURL)
+	connectivity := func() bool {
+		// server health across the failover list (short timeouts); falls back to local ping
+		if resp, err := tryGet(cfg, "/health"); err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode < 400 {
+				return true
+			}
+		}
+		return checkConnectivity(cfg.ServerURL)
+	}()
 	versionOk := true
 	if v, ok := params["version"].(string); ok && v == "" {
 		versionOk = false
@@ -645,8 +668,7 @@ func execute(cfg Config, deviceID, action string, params map[string]interface{},
 		log.Printf("run_scan triggered (full=%v) — re-collecting inventory and posting full payload so server correlates and returns diff", isFull)
 		inv := collectInventory(cfg)
 		b, _ := json.Marshal(map[string]interface{}{"os": inv["os"], "osVersion": inv["osVersion"], "arch": inv["arch"], "hostname": inv["hostname"], "ipAddress": inv["ipAddress"], "collectors": inv["collectors"]})
-		url := fmt.Sprintf("%s/api/v1/agents/%s/inventory", cfg.ServerURL, deviceID)
-		resp, err := httpClient(cfg).Post(url, "application/json", bytes.NewReader(b))
+		resp, err := tryPost(cfg, fmt.Sprintf("/api/v1/agents/%s/inventory", deviceID), b)
 		if err != nil || resp.StatusCode >= 300 {
 			log.Printf("run_scan inventory push failed: %v status %v", err, resp)
 			if resp != nil {
@@ -679,8 +701,7 @@ func execute(cfg Config, deviceID, action string, params map[string]interface{},
 	postHash := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(stdout)))[:24]
 	payload := map[string]interface{}{"exitCode": exitCode, "stdout": truncate(stdout, 4000), "preHash": preHash, "postHash": postHash, "attestationSig": ""}
 	b, _ := json.Marshal(payload)
-	url := fmt.Sprintf("%s/api/v1/remediations/%s/result", cfg.ServerURL, taskID)
-	resp, err := httpClient(cfg).Post(url, "application/json", bytes.NewReader(b))
+	resp, err := tryPost(cfg, fmt.Sprintf("/api/v1/remediations/%s/result", taskID), b)
 	if err != nil {
 		log.Printf("report fail: %v (queued)", err)
 		_ = enqueue(cfg, b)
@@ -850,11 +871,10 @@ func execLinux(action, pkg, name, svc, port, script string) (string, int) {
 }
 
 func heartbeat(cfg Config, deviceID string) {
-	client := httpClient(cfg)
-	// Long-poll: hold up to 25s for pushed commands (sub-second dispatch) — falls back to data-only response
-	url := fmt.Sprintf("%s/api/v1/agents/%s/heartbeat?wait=25000", cfg.ServerURL, deviceID)
+	// Long-poll: hold up to 25s for pushed commands (sub-second dispatch) — falls back to data-only response.
+	// tryPost rotates across the server failover list on network errors.
 	b, _ := json.Marshal(map[string]interface{}{"status": "online", "inventoryHash": "stub"})
-	resp, err := client.Post(url, "application/json", bytes.NewReader(b))
+	resp, err := tryPost(cfg, fmt.Sprintf("/api/v1/agents/%s/heartbeat?wait=25000", deviceID), b)
 	if err != nil {
 		log.Printf("heartbeat fail: %v (queued)", err)
 		return
@@ -871,9 +891,16 @@ func heartbeat(cfg Config, deviceID string) {
 			PayloadHash string                 `json:"payloadHash"`
 			Signature   string                 `json:"signature"`
 		} `json:"commands"`
+		ServerURLs []string `json:"serverUrls"`
 	}
 	if err := json.Unmarshal(body, &res); err != nil {
 		log.Printf("heartbeat: ignoring malformed response: %v", err)
+	}
+	// Self-healing: adopt server-advertised addresses (covers server renumbering).
+	if len(res.ServerURLs) > 0 {
+		if defaultPool.merge(res.ServerURLs) {
+			log.Printf("heartbeat: learned %d server address(es) from server", len(res.ServerURLs))
+		}
 	}
 	for _, cmd := range res.Commands {
 		if !allowList[cmd.Action] {
@@ -930,7 +957,7 @@ func enroll(cfg Config) (string, string, string, error) {
 	}
 	log.Printf("enrolling with real CSR (%d bytes)...", len(csrPEM))
 
-	resp, err := httpClient(cfg).Post(cfg.ServerURL+"/api/v1/enroll", "application/json", bytes.NewReader(bodyBytes))
+	resp, err := tryPost(cfg, "/api/v1/enroll", bodyBytes)
 	if err != nil {
 		log.Printf("enroll fail: %v", err)
 		return "dev_stub", "", "", nil
@@ -1003,8 +1030,8 @@ func enroll(cfg Config) (string, string, string, error) {
 }
 
 func selfUpdateCheck(cfg Config) {
-	url := cfg.ServerURL + "/api/v1/agents/update/manifest.json"
-	resp, err := httpClient(cfg).Get(url)
+	url := "/api/v1/agents/update/manifest.json"
+	resp, err := tryGet(cfg, url)
 	if err != nil {
 		return
 	}
@@ -1273,7 +1300,11 @@ func ensureToolsWindows(trivyFound, osqueryFound bool) {
 
 // runAgent is the main agent loop — used by both console and Windows-service modes
 func runAgent(cfg Config, deviceID string) {
-	log.Printf("VMR agent supervisor starting device=%s server=%s data=%s os=%s", deviceID, cfg.ServerURL, cfg.DataDir, runtime.GOOS)
+	if n := len(effectiveServers(cfg)); n > 1 {
+		log.Printf("VMR agent supervisor starting device=%s server=%s (+%d failover) data=%s os=%s", deviceID, cfg.ServerURL, n-1, cfg.DataDir, runtime.GOOS)
+	} else {
+		log.Printf("VMR agent supervisor starting device=%s server=%s data=%s os=%s", deviceID, cfg.ServerURL, cfg.DataDir, runtime.GOOS)
+	}
 
 	// Silently install trivy/osquery before first inventory (runs in background, agent doesn't block)
 	go ensureTools()
@@ -1281,8 +1312,7 @@ func runAgent(cfg Config, deviceID string) {
 	doInventory := func() {
 		inv := collectInventory(cfg)
 		b, _ := json.Marshal(map[string]interface{}{"os": inv["os"], "osVersion": inv["osVersion"], "arch": inv["arch"], "hostname": inv["hostname"], "ipAddress": inv["ipAddress"], "collectors": inv["collectors"]})
-		url := fmt.Sprintf("%s/api/v1/agents/%s/inventory", cfg.ServerURL, deviceID)
-		resp, err := httpClient(cfg).Post(url, "application/json", bytes.NewReader(b))
+		resp, err := tryPost(cfg, fmt.Sprintf("/api/v1/agents/%s/inventory", deviceID), b)
 		if err != nil || resp.StatusCode >= 300 {
 			log.Printf("inventory push failed, queued: %v", err)
 			_ = enqueue(cfg, b)
@@ -1329,6 +1359,7 @@ func main() {
 	flag.Parse()
 
 	cfg := loadConfig(*cfgPath)
+	saveAgentConfigPath(*cfgPath)
 	// CLI flags override config file — allows one-liner install: vmr-agent -server URL -token TOKEN
 	if *serverFlag != "" {
 		cfg.ServerURL = *serverFlag
