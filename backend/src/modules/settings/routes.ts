@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
+import { withDb } from '../../lib/db.js';
 import { authRequired, requireRole } from '../../middleware/auth.js';
 
 export const settingsRouter = Router();
@@ -60,4 +61,81 @@ settingsRouter.put('/', requireRole('SuperAdmin'), async (req: any, res) => {
 settingsRouter.get('/auto-remediation', async (_req: any, res) => {
   const enabled = await isAutoRemediationEnabled();
   res.json({ auto_remediation_enabled: enabled });
+});
+
+// --- Fleet-data reset (Settings Danger Zone) ---
+// Router is mounted at /api/v1/settings (see main.ts) →
+//   GET  /api/v1/settings/reset-preview
+//   POST /api/v1/settings/reset
+
+// Live counts WITHOUT deleting. Never 404: DB counts primary,
+// in-memory stores fallback (same dynamic-import pattern as inventory/vuln/remediation routes).
+settingsRouter.get('/reset-preview', async (_req: any, res: any, next: any) => {
+  try {
+    const data = await withDb(async () => {
+      const [devices, agents, software, findings, tasks, scans] = await Promise.all([
+        prisma.device.count(),
+        prisma.agent.count(),
+        prisma.software.count(),
+        prisma.finding.count(),
+        prisma.remediationTask.count(),
+        prisma.scan.count(),
+      ]);
+      return { devices, agents, software, findings, tasks, remediations: tasks, scans };
+    }, async () => {
+      let devices = 0, agents = 0, software = 0, findings = 0, tasks = 0, scans = 0;
+      try { const m: any = await import('../inventory/routes.js'); if (Array.isArray(m.devices)) devices = m.devices.length; if (Array.isArray(m.softwareDb)) software = m.softwareDb.length; if (Array.isArray(m.agents)) agents = m.agents.length; } catch {}
+      try { const m: any = await import('../vuln/routes.js'); if (Array.isArray(m.findings)) findings = m.findings.length; } catch {}
+      try { const m: any = await import('../remediation/routes.js'); const t = m.remediationRouter?.memoryTasks ?? m.memoryTasks ?? []; if (Array.isArray(t)) tasks = t.length; } catch {}
+      try { const m: any = await import('../scan/routes.js'); if (Array.isArray(m.scans)) scans = m.scans.length; } catch {}
+      return { devices, agents, software, findings, tasks, remediations: tasks, scans };
+    });
+    res.json(data);
+  } catch (e) { next(e); }
+});
+
+const resetSchema = z.object({ scope: z.literal('fleet') });
+
+// Deletes ONLY fleet runtime data (devices + their agents, software, findings,
+// remediation tasks, scans). PRESERVES users, policies, vulnerabilities/intel,
+// audit events, platform settings, tenants. Audit is append-only and survives:
+// a system.reset entry is appended AFTER deletion.
+settingsRouter.post('/reset', requireRole('SuperAdmin'), async (req: any, res: any, next: any) => {
+  try {
+    const parsed = resetSchema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: parsed.error.issues });
+    let deleted: { devices: number; findings: number; tasks: number; scans: number };
+    if (await isDbAvailable()) {
+      try {
+        // Best-effort FK-safe order: tasks → findings → scans → software → agents → devices
+        const tasks = await prisma.remediationTask.deleteMany({});
+        const findings = await prisma.finding.deleteMany({});
+        const scans = await prisma.scan.deleteMany({});
+        await prisma.software.deleteMany({});
+        await prisma.agent.deleteMany({});
+        const devices = await prisma.device.deleteMany({});
+        deleted = { devices: devices.count, findings: findings.count, tasks: tasks.count, scans: scans.count };
+      } catch (e) { return next(e); }
+    } else {
+      // Fallback memory mode: remove the same entities from the in-memory stores
+      // (intel `vulns` and `policies` are intentionally left untouched).
+      try {
+        let findingsN = 0, tasksN = 0, devicesN = 0, scansN = 0;
+        try { const m: any = await import('../vuln/routes.js'); if (Array.isArray(m.findings)) { findingsN = m.findings.length; m.findings.splice(0, m.findings.length); } } catch {}
+        try {
+          const m: any = await import('../remediation/routes.js');
+          const t = m.remediationRouter?.memoryTasks ?? m.memoryTasks ?? [];
+          if (Array.isArray(t)) { tasksN = t.length; t.splice(0, t.length); }
+        } catch {}
+        try { const m: any = await import('../inventory/routes.js'); if (Array.isArray(m.devices)) { devicesN = m.devices.length; m.devices.splice(0, m.devices.length); } if (Array.isArray(m.softwareDb)) m.softwareDb.splice(0, m.softwareDb.length); } catch {}
+        try { const m: any = await import('../scan/routes.js'); if (Array.isArray(m.scans)) { scansN = m.scans.length; m.scans.splice(0, m.scans.length); } } catch {}
+        deleted = { devices: devicesN, findings: findingsN, tasks: tasksN, scans: scansN };
+      } catch (e) { return next(e); }
+    }
+    try {
+      const a: any = await import('../audit/routes.js');
+      await a.appendAudit({ action: 'system.reset', targetType: 'system', targetId: 'fleet', actorId: req.user?.id, afterJson: { scope: 'fleet', deleted } });
+    } catch {}
+    res.json({ deleted });
+  } catch (e) { next(e); }
 });

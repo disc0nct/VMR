@@ -3,18 +3,20 @@ import { useEffect, useState, useCallback } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Shell, PageHeader, Content } from "../components/shell";
-import { Button, Card, Stat, Badge, EmptyState, Skeleton, CopyButton } from "../components/ui";
-import { RiskBurndown, KevCountdown, RemediationKanban, EvidenceDiff } from "../components/widgets";
+import { Button, Card, Stat, Badge, EmptyState, Skeleton } from "../components/ui";
+import { RiskBurndown, KevCountdown, RemediationKanban, EvidenceDiff, SeverityMix, OsMix } from "../components/widgets";
+import { EnrollWizard } from "../components/enroll-wizard";
+import { humanAction, humanStatus, timeAgo } from "../components/format";
 import { useAuth, authHeaders } from "../components/auth";
 
 const API = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1").replace(/\/$/, "");
 
 /* ── Widget layout: persisted per user in localStorage. Layout = 2-col grid, each
    widget knows its col span + collapsed state. Adjustable + dynamic. ───────── */
-type WidgetKey = "burndown" | "kev" | "kanban" | "evidence" | "findings" | "remediation" | "topvulns" | "hosts";
+type WidgetKey = "burndown" | "kev" | "kanban" | "evidence" | "findings" | "remediation" | "topvulns" | "hosts" | "deviceStatus" | "severityMix" | "osMix";
 type WidgetCfg = { order: WidgetKey[]; hidden: WidgetKey[] };
 const DEFAULT_LAYOUT: WidgetCfg = {
-  order: ["findings", "deviceStatus", "burndown", "kev", "kanban", "remediation", "topvulns", "hosts", "evidence"] as any,
+  order: ["findings", "deviceStatus", "burndown", "kev", "severityMix", "osMix", "kanban", "remediation", "topvulns", "hosts", "evidence"],
   hidden: [],
 };
 function loadLayout(): WidgetCfg {
@@ -68,7 +70,6 @@ export default function Dashboard() {
   const [evidence, setEvidence] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [remMsg, setRemMsg] = useState("");
-  const [enrollToken, setEnrollToken] = useState("");
   const [layout, setLayout] = useState<WidgetCfg>(DEFAULT_LAYOUT);
   const [customize, setCustomize] = useState(false);
 
@@ -98,13 +99,6 @@ export default function Dashboard() {
     const iv = setInterval(loadAll, 30000);
     return () => clearInterval(iv);
   }, [auth.loaded, auth.user, loadAll]);
-
-  useEffect(() => {
-    if (!loading && devices.length === 0 && !enrollToken) {
-      fetch(`${API}/auth/enroll-token`, { method: "POST", headers: { "Content-Type": "application/json", ...authHeaders() }, body: JSON.stringify({ tenantId: "t_default" }) })
-        .then(r => r.json()).then(d => setEnrollToken(d.enrollToken || "")).catch(() => {});
-    }
-  }, [loading, devices.length, enrollToken]);
 
   // Fetch evidence diff for first finding once findings loaded
   useEffect(() => {
@@ -151,9 +145,6 @@ export default function Dashboard() {
   const critical = summary?.findings?.critical ?? 0;
   const total = summary?.findings?.total ?? 0;
   const overdue = summary?.findings?.overdue ?? 0;
-  const serverUrl = API.replace("/api/v1", "");
-  const winCmd = `powershell -ExecutionPolicy Bypass -Command "iwr -Uri ${serverUrl}/api/v1/agent/install.ps1?token=${enrollToken} -OutFile install.ps1; .\\install.ps1"`;
-  const linuxCmd = `curl -s ${serverUrl}/api/v1/agent/install.sh?token=${enrollToken} | sudo bash`;
 
   // hostname map for task rows
   const hostById: Record<string, string> = {};
@@ -192,7 +183,7 @@ export default function Dashboard() {
                             {f.description || f.vulnerability?.description?.slice(0, 90) || "—"}
                           </td>
                           <td><span className={`mono text-xs font-bold ${f.riskScore >= 90 ? "text-vermilion" : f.riskScore >= 70 ? "text-amber-600 dark:text-amber-400" : "text-text-muted"}`}>{f.riskScore}</span></td>
-                          <td><Badge variant={f.status === "verified" || f.status === "verified_fixed" ? "success" : f.status === "failed" ? "danger" : "neutral"}>{f.status}</Badge></td>
+                          <td><Badge variant={f.status === "verified" || f.status === "verified_fixed" ? "success" : f.status === "failed" ? "danger" : "neutral"}><span title={f.status}>{humanStatus(f.status || "")}</span></Badge></td>
                           <td><Link href={`/devices/${f.deviceId}`} className="mono text-xs text-accent hover:underline whitespace-nowrap">{f.hostname || f.device?.hostname || hostById[f.deviceId] || (f.deviceId && f.deviceId.slice(-8)) || "—"}</Link></td>
                           <td>{auth.can("approve") && <Button variant="ghost" onClick={() => handleRemediate(f)}>Remediate</Button>}</td>
                         </tr>
@@ -207,6 +198,8 @@ export default function Dashboard() {
       },
     },
     kev: { title: "KEV countdown", render: () => <KevCountdown findings={findings} /> },
+    severityMix: { title: "Severity mix", render: () => <SeverityMix findings={findings} /> },
+    osMix: { title: "OS mix", render: () => <OsMix devices={devices} /> },
     kanban: { title: "Remediation kanban", render: () => <RemediationKanban tasks={tasks} /> },
     remediation: {
       title: "Recent remediations",
@@ -219,10 +212,10 @@ export default function Dashboard() {
               {tasks.slice(0, 5).map((t: any) => (
                 <div key={t.id} className="flex items-center justify-between gap-2 text-xs py-1.5 border-b border-[var(--border-default)] last:border-0">
                   <div className="min-w-0">
-                    <div className="mono text-text-primary truncate">{t.action}</div>
-                    <div className="text-2xs text-text-muted">{hostById[t.deviceId] || (t.deviceId && t.deviceId.slice(-8)) || "—"} · {t.status}</div>
+                    <div className="mono text-text-primary truncate" title={t.action}>{humanAction(t.action || "")}</div>
+                    <div className="text-2xs text-text-muted" title={t.status}>{hostById[t.deviceId] || (t.deviceId && t.deviceId.slice(-8)) || "—"} · {humanStatus(t.status || "")}{(t.createdAt || t.updatedAt) ? ` · ${timeAgo(t.updatedAt || t.createdAt)}` : ""}</div>
                   </div>
-                  <Badge variant={t.status === "verified" ? "success" : t.status === "failed" ? "danger" : t.status === "pending_approval" ? "warning" : "neutral"}>{t.status}</Badge>
+                  <Badge variant={t.status === "verified" ? "success" : t.status === "failed" ? "danger" : t.status === "pending_approval" ? "warning" : "neutral"}>{humanStatus(t.status || "")}</Badge>
                 </div>
               ))}
             </div>
@@ -270,7 +263,7 @@ export default function Dashboard() {
                       <td className="text-text-secondary">{d.os} {d.osVersion}</td>
                       <td><Badge variant="neutral">{d.group}</Badge></td>
                       <td>{d.criticality >= 4 ? <Badge variant="danger">T{d.criticality}</Badge> : <Badge variant="neutral">T{d.criticality}</Badge>}</td>
-                      <td className="text-text-muted text-2xs">{d.lastHeartbeat ? new Date(d.lastHeartbeat).toLocaleString() : d.lastSeen ? new Date(d.lastSeen).toLocaleString() : "—"}</td>
+                      <td className="text-text-muted text-2xs" title={d.lastHeartbeat || d.lastSeen ? timeAgo(d.lastHeartbeat || d.lastSeen) : "—"}>{d.lastHeartbeat ? new Date(d.lastHeartbeat).toLocaleString() : d.lastSeen ? new Date(d.lastSeen).toLocaleString() : "—"}{d.lastHeartbeat || d.lastSeen ? ` (${timeAgo(d.lastHeartbeat || d.lastSeen)})` : ""}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -326,38 +319,19 @@ export default function Dashboard() {
         )}
 
         {/* Widget grid — two columns, wide widgets span both */}
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-stretch">
           {layout.order.filter((k: any) => !layout.hidden.includes(k)).map((k: any) => {
             const w = widgets[k as any];
             if (!w) return null;
             const cls = (w as any).span2 ? "lg:col-span-2" : "";
-            return <div key={k} className={cls}>{(w as any).render()}</div>;
+            return <div key={k} className={`${cls} h-full [&>div]:h-full`}>{(w as any).render()}</div>;
           })}
         </div>
 
         {/* Empty state: no hosts → enrollment wizard */}
         {!loading && devices.length === 0 && (
           <Card title="Get started" subtitle="Install the VMR agent on your first host">
-            <div className="space-y-4">
-              <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
-                <div className="border border-[var(--border-default)] rounded-md p-3 space-y-2">
-                  <div className="text-xs font-semibold text-text-primary">Windows — PowerShell (Admin)</div>
-                  <code className="block text-2xs mono bg-[var(--bg-code)] border border-[var(--border-default)] rounded p-2 break-all text-text-secondary">{winCmd.slice(0, 120)}…</code>
-                  <CopyButton text={winCmd} label="Copy Windows command" />
-                </div>
-                <div className="border border-[var(--border-default)] rounded-md p-3 space-y-2">
-                  <div className="text-xs font-semibold text-text-primary">Linux — curl</div>
-                  <code className="block text-2xs mono bg-[var(--bg-code)] border border-[var(--border-default)] rounded p-2 break-all text-text-secondary">{linuxCmd.slice(0, 120)}…</code>
-                  <CopyButton text={linuxCmd} label="Copy Linux command" />
-                </div>
-              </div>
-              <div className="text-2xs text-text-muted">
-                The agent is a single Go binary (~10 MB, zero dependencies). It auto-enrolls with an X.509 cert, installs as a service, scans every 6h, and auto-installs trivy + osquery for deep vulnerability detection.
-              </div>
-              <Button variant="primary" onClick={() => { fetch(`${API}/auth/enroll-token`, { method: "POST", headers: { "Content-Type": "application/json", ...authHeaders() }, body: JSON.stringify({ tenantId: "t_default" }) }).then(r => r.json()).then(d => setEnrollToken(d.enrollToken)); }}>
-                Generate new enrollment token
-              </Button>
-            </div>
+            <EnrollWizard />
           </Card>
         )}
 

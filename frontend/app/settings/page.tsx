@@ -14,6 +14,11 @@ export default function SettingsPage() {
   const [msg, setMsg] = useState("");
   const [autoRem, setAutoRem] = useState(false);
   const [msgOk, setMsgOk] = useState(false);
+  const [dangerModal, setDangerModal] = useState<null | "layout" | "settings" | "fleet">(null);
+  const [resetConfirm, setResetConfirm] = useState("");
+  const [resetResult, setResetResult] = useState("");
+  const [resetBusy, setResetBusy] = useState(false);
+  const canResetFleet = auth.can("approve") || auth.isSuperAdmin;
 
   useEffect(() => { auth.load(); load(); }, []);
 
@@ -34,6 +39,68 @@ export default function SettingsPage() {
     if (r.ok) { setMsg(`${key} → ${value}`); setMsgOk(true); load(); }
     else { setMsg(`Failed: ${typeof j.error === "string" ? j.error : JSON.stringify(j.error).slice(0, 80)}`); setMsgOk(false); }
     setTimeout(() => setMsg(""), 3000);
+  }
+
+  function openDanger(kind: "layout" | "settings" | "fleet") {
+    setDangerModal(kind);
+    setResetConfirm("");
+    setResetResult("");
+  }
+
+  async function confirmDanger() {
+    if (dangerModal === "layout") {
+      try { localStorage.removeItem("vmr-dash-layout"); } catch {}
+      setMsg("Dashboard layout reset to defaults");
+      setMsgOk(true);
+      setDangerModal(null);
+      setTimeout(() => setMsg(""), 3000);
+    } else if (dangerModal === "settings") {
+      setResetBusy(true);
+      try {
+        // Known settings keys used by this page — reset exactly those.
+        const defaults: Record<string, string> = { auto_remediation_enabled: "false" };
+        for (const [k, v] of Object.entries(defaults)) {
+          await fetch(`${API}/settings`, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json", ...authHeaders() },
+            body: JSON.stringify({ key: k, value: v }),
+          });
+        }
+        setAutoRem(false);
+        load();
+        setMsg("Settings reset to defaults");
+        setMsgOk(true);
+      } catch {
+        setMsg("Settings reset failed");
+        setMsgOk(false);
+      }
+      setResetBusy(false);
+      setDangerModal(null);
+      setTimeout(() => setMsg(""), 3000);
+    } else if (dangerModal === "fleet") {
+      setResetBusy(true);
+      try {
+        const r = await fetch(`${API}/settings/reset`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...authHeaders() },
+          body: JSON.stringify({ scope: "fleet" }),
+        });
+        if (r.status === 404) {
+          setResetResult("Backend reset endpoint unavailable (update backend)");
+        } else {
+          const j = await r.json().catch(() => ({}));
+          if (!r.ok) {
+            setResetResult(`Failed: ${typeof j.error === "string" ? j.error : JSON.stringify(j.error).slice(0, 120)}`);
+          } else {
+            const d = j.deleted || {};
+            setResetResult(`Deleted — devices: ${d.devices ?? "—"}, findings: ${d.findings ?? "—"}, tasks: ${d.tasks ?? "—"}, scans: ${d.scans ?? "—"}`);
+          }
+        }
+      } catch (e: any) {
+        setResetResult("Request failed: " + String(e).slice(0, 80));
+      }
+      setResetBusy(false);
+    }
   }
 
   function Toggle({ k, label, desc, on, onToggle }: { k: string; label: string; desc: string; on: boolean; onToggle: () => void }) {
@@ -160,6 +227,73 @@ export default function SettingsPage() {
                 ))}
               </div>
             </Card>
+
+            {/* Danger zone */}
+            <Card title="Danger zone" subtitle="Irreversible actions — proceed with care" className="border-danger/40">
+              <div className="space-y-3">
+                <div className="flex items-start justify-between gap-4 py-2">
+                  <div>
+                    <div className="text-xs font-medium text-text-primary">Reset dashboard layout</div>
+                    <div className="text-2xs text-text-secondary mt-0.5">Clears the saved widget order/hidden state (<span className="mono">vmr-dash-layout</span> in localStorage) and restores the default dashboard.</div>
+                  </div>
+                  <Button variant="secondary" onClick={() => openDanger("layout")}>Reset layout</Button>
+                </div>
+                <div className="flex items-start justify-between gap-4 py-2 border-t border-[var(--border-default)]">
+                  <div>
+                    <div className="text-xs font-medium text-text-primary">Reset settings to defaults</div>
+                    <div className="text-2xs text-text-secondary mt-0.5">Restores known settings to defaults (<span className="mono">auto_remediation_enabled=false</span>).</div>
+                  </div>
+                  <Button variant="secondary" onClick={() => openDanger("settings")}>Reset settings</Button>
+                </div>
+                <div className="flex items-start justify-between gap-4 py-2 border-t border-[var(--border-default)]">
+                  <div>
+                    <div className="text-xs font-semibold text-danger">Reset database (fleet data)</div>
+                    <div className="text-2xs text-text-secondary mt-0.5">Permanently deletes all devices, findings, tasks and scans. Cannot be undone.</div>
+                    {!canResetFleet && <div className="text-2xs text-amber-600 dark:text-amber-400 mt-1">Requires Operator role (approve permission) or SuperAdmin — ask an admin.</div>}
+                  </div>
+                  <Button variant="danger" disabled={!canResetFleet} title={canResetFleet ? undefined : "Requires Operator role"} onClick={() => openDanger("fleet")}>Reset fleet data</Button>
+                </div>
+              </div>
+            </Card>
+          </div>
+        )}
+        {/* WARNING modal for danger-zone actions */}
+        {dangerModal && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true">
+            <div className="bg-surface border border-[var(--border-default)] rounded-lg max-w-md w-full">
+              <div className="px-4 py-3 border-b border-[var(--border-default)]">
+                <div className="text-xs font-bold text-danger uppercase tracking-wide">Warning</div>
+                <div className="text-sm font-semibold text-text-primary mt-0.5">
+                  {dangerModal === "layout" && "Reset dashboard layout?"}
+                  {dangerModal === "settings" && "Reset settings to defaults?"}
+                  {dangerModal === "fleet" && "Reset database (fleet data)?"}
+                </div>
+              </div>
+              <div className="p-4 space-y-3">
+                {dangerModal === "layout" && (
+                  <div className="text-xs text-text-secondary">This clears <span className="mono">vmr-dash-layout</span> from this browser and restores the default widget order. No server data is affected.</div>
+                )}
+                {dangerModal === "settings" && (
+                  <div className="text-xs text-text-secondary">This sets known settings back to defaults: <span className="mono">auto_remediation_enabled=false</span>. Agents stop auto-patching until re-enabled.</div>
+                )}
+                {dangerModal === "fleet" && (
+                  <div className="space-y-3">
+                    <div className="text-xs text-text-secondary">This <span className="font-semibold text-danger">permanently deletes all fleet data</span>: devices, findings, remediation tasks and scans. Audit history may be preserved by the backend. <span className="font-medium">This cannot be undone.</span></div>
+                    <input value={resetConfirm} onChange={e => setResetConfirm(e.target.value)} placeholder="Type RESET to confirm"
+                      className="w-full bg-[var(--bg-input)] border border-danger/50 rounded-md px-3 py-1.5 mono text-xs text-text-primary placeholder:text-text-muted" />
+                    {resetResult && <div className="text-xs mono bg-[var(--bg-code)] border border-[var(--border-default)] rounded px-3 py-2 text-text-secondary break-all">{resetResult}</div>}
+                  </div>
+                )}
+                <div className="flex items-center justify-end gap-2 pt-1">
+                  <Button variant="secondary" onClick={() => setDangerModal(null)}>Cancel</Button>
+                  {dangerModal === "fleet" ? (
+                    <Button variant="danger" loading={resetBusy} disabled={resetConfirm !== "RESET"} onClick={confirmDanger}>Delete fleet data</Button>
+                  ) : (
+                    <Button variant="danger" loading={resetBusy} onClick={confirmDanger}>Confirm</Button>
+                  )}
+                </div>
+              </div>
+            </div>
           </div>
         )}
       </Content>

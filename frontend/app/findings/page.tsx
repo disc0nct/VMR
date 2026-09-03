@@ -1,8 +1,9 @@
 "use client";
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useState, useCallback, useMemo } from "react";
 import Link from "next/link";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Badge, Button, Skeleton, EmptyState } from "../../components/ui";
+import { Pager } from "../../components/pager";
 import { useAuth } from "../../components/auth";
 import { useRole } from "../../components/rbac";
 
@@ -23,7 +24,15 @@ export default function FindingsPage() {
   const [stats, setStats] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [groups, setGroups] = useState<string[]>([]);
+  const [devices, setDevices] = useState<any[]>([]);
   const [filters, setFilters] = useState<Filters>({ kev: false, riskMin: 0, group: "", q: "", status: "All" });
+  const [deviceFilter, setDeviceFilter] = useState("");
+  const [severityFilter, setSeverityFilter] = useState("All");
+  const [dateFrom, setDateFrom] = useState("");
+  const [dateTo, setDateTo] = useState("");
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(15);
+  const [selected, setSelected] = useState<any | null>(null);
   const [triageTarget, setTriageTarget] = useState<any | null>(null);
   const [triageStatus, setTriageStatus] = useState("triaged");
   const [triageReason, setTriageReason] = useState("");
@@ -68,11 +77,66 @@ export default function FindingsPage() {
       .then(r => r.json())
       .then(d => {
         const devs: any[] = d.devices || [];
+        setDevices(devs);
         const gs = [...new Set(devs.map((x: any) => x.group).filter(Boolean))] as string[];
         setGroups(gs);
       })
       .catch(() => {});
   }, []);
+
+  // id -> hostname map for the device filter + table fallback
+  const deviceNameById = useMemo(() => {
+    const m: Record<string, string> = {};
+    for (const d of devices) {
+      if (d && d.id) m[String(d.id)] = d.hostname || String(d.id);
+    }
+    return m;
+  }, [devices]);
+
+  // client-side filters: device + severity + firstSeen range (server still handles kev/risk/group/q/status)
+  const filtered = useMemo(() => {
+    return findings.filter((f: any) => {
+      if (deviceFilter && String(f.deviceId) !== String(deviceFilter)) return false;
+      const r = typeof f.riskScore === "number" ? f.riskScore : 0;
+      if (severityFilter === "Critical" && !(r >= 90)) return false;
+      if (severityFilter === "High" && !(r >= 70 && r <= 89)) return false;
+      if (severityFilter === "Medium" && !(r >= 40 && r <= 69)) return false;
+      if (severityFilter === "Low" && !(r < 40)) return false;
+      if (dateFrom || dateTo) {
+        if (!f.firstSeen) return false;
+        const t = new Date(f.firstSeen).getTime();
+        if (Number.isNaN(t)) return false;
+        if (dateFrom) {
+          const from = new Date(`${dateFrom}T00:00:00`).getTime();
+          if (t < from) return false;
+        }
+        if (dateTo) {
+          const to = new Date(`${dateTo}T23:59:59.999`).getTime();
+          if (t > to) return false;
+        }
+      }
+      return true;
+    });
+  }, [findings, deviceFilter, severityFilter, dateFrom, dateTo]);
+
+  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+  const safePage = Math.min(Math.max(1, page), totalPages);
+  const paged = filtered.slice((safePage - 1) * pageSize, safePage * pageSize);
+
+  // reset to page 1 whenever any filter changes
+  useEffect(() => {
+    setPage(1);
+  }, [filters, deviceFilter, severityFilter, dateFrom, dateTo]);
+
+  // Esc closes the detail drawer
+  useEffect(() => {
+    if (!selected) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setSelected(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [selected]);
 
   async function handleTriage() {
     if (!triageTarget) return;
@@ -110,6 +174,25 @@ export default function FindingsPage() {
   }
 
   const overdueCount = findings.filter((f: any) => f.slaDue && new Date(f.slaDue) < new Date()).length;
+
+  const selSlaDue = selected?.slaDue ? new Date(selected.slaDue) : null;
+  const selOverdue = selSlaDue ? selSlaDue.getTime() < Date.now() : false;
+  const selDesc = selected ? (selected.description || selected.vulnerability?.description || "—") : "";
+  const selHostname = selected ? (selected.hostname || selected.device?.hostname || deviceNameById[String(selected.deviceId)] || (selected.deviceId ? String(selected.deviceId).slice(-8) : "—")) : "—";
+  const selSw = selected?.evidenceJson?.software || null;
+  const selSwName = selSw?.name || selected?.evidenceJson?.pkg || selected?.evidenceJson?.package || "—";
+  const selSwVersion = selSw?.version || selected?.evidenceJson?.version || "—";
+  const selSwInstalled = selSw?.installed || selSwVersion;
+  const selSwFixed = selSw?.fixed || selSw?.fixedVersion || selected?.vulnerability?.fixedVersion || "—";
+  const selRiskColor = selected
+    ? (selected.riskScore >= 90 ? "text-vermilion" : selected.riskScore >= 70 ? "text-amber-600 dark:text-amber-400" : "text-teal-600 dark:text-teal-400")
+    : "";
+
+  function openTriageFor(f: any) {
+    setTriageTarget(f);
+    setTriageStatus(f.status === "dismissed" ? "open" : "dismissed");
+    setTriageReason(f.dismissedReason || "");
+  }
 
   return (
     <Shell active="/findings">
@@ -153,6 +236,54 @@ export default function FindingsPage() {
                 {!groups.length && <option value="workstations">workstations</option>}
                 {!groups.length && <option value="default">default</option>}
               </select>
+            </div>
+            {/* Device dropdown */}
+            <div className="min-w-[160px]">
+              <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Device</label>
+              <select
+                value={deviceFilter}
+                onChange={e => setDeviceFilter(e.target.value)}
+                className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary"
+              >
+                <option value="">All devices</option>
+                {devices.map((d: any) => (
+                  <option key={d.id} value={d.id}>{d.hostname || d.id}</option>
+                ))}
+              </select>
+            </div>
+            {/* Severity dropdown */}
+            <div className="min-w-[140px]">
+              <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Severity</label>
+              <select
+                value={severityFilter}
+                onChange={e => setSeverityFilter(e.target.value)}
+                className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary"
+              >
+                <option value="All">All</option>
+                <option value="Critical">Critical (≥90)</option>
+                <option value="High">High (70–89)</option>
+                <option value="Medium">Medium (40–69)</option>
+                <option value="Low">Low (&lt;40)</option>
+              </select>
+            </div>
+            {/* FirstSeen date range */}
+            <div className="min-w-[130px]">
+              <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">FirstSeen from</label>
+              <input
+                type="date"
+                value={dateFrom}
+                onChange={e => setDateFrom(e.target.value)}
+                className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary"
+              />
+            </div>
+            <div className="min-w-[130px]">
+              <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">FirstSeen to</label>
+              <input
+                type="date"
+                value={dateTo}
+                onChange={e => setDateTo(e.target.value)}
+                className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary"
+              />
             </div>
             {/* Risk slider */}
             <div className="min-w-[160px]">
@@ -204,71 +335,168 @@ export default function FindingsPage() {
         <Card padding="p-0">
           {loading ? (
             <div className="p-4 space-y-2">{[...Array(5)].map((_, i) => <Skeleton key={i} />)}</div>
-          ) : findings.length === 0 ? (
+          ) : filtered.length === 0 ? (
             <EmptyState
               icon="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"
               title="No findings"
               description="No findings match current filters. Try adjusting KEV, risk, group, or search."
             />
           ) : (
-            <div className="overflow-auto">
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>CVE</th>
-                    <th>CVSS</th>
-                    <th>Risk</th>
-                    <th>KEV</th>
-                    <th>Device</th>
-                    <th>Group</th>
-                    <th>SLA due</th>
-                    <th>Status</th>
-                    <th>Actions</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {findings.map((f: any) => {
-                    const slaDue = f.slaDue ? new Date(f.slaDue) : null;
-                    const overdue = slaDue ? slaDue.getTime() < Date.now() : false;
-                    const riskColor = f.riskScore >= 90 ? "text-vermilion" : f.riskScore >= 70 ? "text-amber-600 dark:text-amber-400" : "text-teal-600 dark:text-teal-400";
-                    return (
-                      <tr key={f.id}>
-                        <td className="mono font-medium text-text-primary">{f.vulnerability?.cveId ?? "—"}</td>
-                        <td className="mono">{f.vulnerability?.cvss ?? "—"}</td>
-                        <td className={`mono font-bold ${riskColor}`}>{f.riskScore}</td>
-                        <td>{f.vulnerability?.kev ? <Badge variant="danger">KEV</Badge> : <span className="mono text-2xs text-text-muted">—</span>}</td>
-                        <td className="mono text-text-secondary text-2xs">{f.device?.hostname || f.deviceId?.slice(-8)}</td>
-                        <td><Badge variant="neutral">{f.device?.group || "—"}</Badge></td>
-                        <td>
-                          {slaDue ? (
-                            <span className={`mono text-2xs px-1.5 py-0.5 rounded border ${overdue ? "bg-vermilion text-white border-vermilion" : "bg-[var(--bg-code)] text-text-muted border-[var(--border-default)]"}`}>
-                              {slaDue.toLocaleDateString()} {overdue && "OVERDUE"}
-                            </span>
-                          ) : (
-                            <span className="mono text-2xs text-text-muted">—</span>
-                          )}
-                        </td>
-                        <td><Badge variant={f.status === "verified" || f.status === "verified_fixed" ? "success" : f.status === "dismissed" ? "neutral" : f.status === "failed" ? "danger" : "neutral"}>{f.status}</Badge></td>
-                        <td>
-                          <div className="flex gap-1">
-                            {canTriage ? (
-                              <Button variant="ghost" onClick={() => { setTriageTarget(f); setTriageStatus(f.status === "dismissed" ? "open" : "dismissed"); setTriageReason(f.dismissedReason || ""); }}>
-                                Triage
-                              </Button>
+            <>
+              <div className="overflow-auto max-h-[600px]">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>CVE</th>
+                      <th>Description</th>
+                      <th>CVSS</th>
+                      <th>Risk</th>
+                      <th>KEV</th>
+                      <th>Device</th>
+                      <th>Group</th>
+                      <th>SLA due</th>
+                      <th>Status</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {paged.map((f: any) => {
+                      const slaDue = f.slaDue ? new Date(f.slaDue) : null;
+                      const overdue = slaDue ? slaDue.getTime() < Date.now() : false;
+                      const riskColor = f.riskScore >= 90 ? "text-vermilion" : f.riskScore >= 70 ? "text-amber-600 dark:text-amber-400" : "text-teal-600 dark:text-teal-400";
+                      const desc = f.description || f.vulnerability?.description || "—";
+                      return (
+                        <tr
+                          key={f.id}
+                          onClick={(e) => {
+                            const t = e.target as HTMLElement;
+                            if (t.closest("button,a,select,input,textarea")) return;
+                            setSelected(f);
+                          }}
+                          className="cursor-pointer hover:bg-surface-hover"
+                        >
+                          <td className="mono font-medium text-text-primary">{f.vulnerability?.cveId ?? "—"}</td>
+                          <td className="max-w-[260px]">
+                            <span className="block truncate text-xs text-text-secondary" title={desc}>{desc}</span>
+                          </td>
+                          <td className="mono">{f.vulnerability?.cvss ?? "—"}</td>
+                          <td className={`mono font-bold ${riskColor}`}>{f.riskScore}</td>
+                          <td>{f.vulnerability?.kev ? <Badge variant="danger">KEV</Badge> : <span className="mono text-2xs text-text-muted">—</span>}</td>
+                          <td className="mono text-text-secondary text-2xs">{f.device?.hostname || deviceNameById[String(f.deviceId)] || f.deviceId?.slice(-8)}</td>
+                          <td><Badge variant="neutral">{f.device?.group || "—"}</Badge></td>
+                          <td>
+                            {slaDue ? (
+                              <span className={`mono text-2xs px-1.5 py-0.5 rounded border ${overdue ? "bg-vermilion text-white border-vermilion" : "bg-[var(--bg-code)] text-text-muted border-[var(--border-default)]"}`}>
+                                {slaDue.toLocaleDateString()} {overdue && "OVERDUE"}
+                              </span>
                             ) : (
-                              <span title="Requires Analyst+" className="inline-flex"><Button variant="ghost" disabled>Triage</Button></span>
+                              <span className="mono text-2xs text-text-muted">—</span>
                             )}
-                            <Link href={`/devices/${f.deviceId}`} className="text-xs text-accent hover:underline px-2 py-1">Evidence</Link>
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
+                          </td>
+                          <td><Badge variant={f.status === "verified" || f.status === "verified_fixed" ? "success" : f.status === "dismissed" ? "neutral" : f.status === "failed" ? "danger" : "neutral"}>{f.status}</Badge></td>
+                          <td>
+                            <div className="flex gap-1">
+                              {canTriage ? (
+                                <Button variant="ghost" onClick={() => { setTriageTarget(f); setTriageStatus(f.status === "dismissed" ? "open" : "dismissed"); setTriageReason(f.dismissedReason || ""); }}>
+                                  Triage
+                                </Button>
+                              ) : (
+                                <span title="Requires Analyst+" className="inline-flex"><Button variant="ghost" disabled>Triage</Button></span>
+                              )}
+                              <Link href={`/devices/${f.deviceId}`} className="text-xs text-accent hover:underline px-2 py-1">Evidence</Link>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+              <div className="border-t border-[var(--border-default)] p-3">
+                <Pager
+                  page={safePage}
+                  totalPages={totalPages}
+                  pageSize={pageSize}
+                  pageSizes={[10, 15, 25, 50, 100]}
+                  total={filtered.length}
+                  onPage={(p) => setPage(p)}
+                  onPageSize={(s) => { setPageSize(s); setPage(1); }}
+                />
+              </div>
+            </>
           )}
         </Card>
+
+        {/* Right-hand detail drawer */}
+        {selected && (
+          <div className="fixed inset-0 z-40 bg-black/50" onClick={() => setSelected(null)}>
+            <div
+              onClick={e => e.stopPropagation()}
+              className="absolute right-0 top-0 h-full w-full sm:max-w-md bg-surface border-l border-[var(--border-default)] shadow-xl overflow-auto p-4 space-y-3"
+              role="dialog"
+              aria-label="Finding details"
+            >
+              <div className="flex justify-between items-start gap-2">
+                <div>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h3 className="font-semibold text-text-primary mono">{selected.vulnerability?.cveId ?? "—"}</h3>
+                    {selected.vulnerability?.kev && <Badge variant="danger">KEV</Badge>}
+                  </div>
+                  <div className="mono text-2xs text-text-muted mt-1">Finding {selected.id}</div>
+                </div>
+                <button onClick={() => setSelected(null)} className="text-text-muted hover:text-text-primary px-2 py-1" aria-label="Close details">✕</button>
+              </div>
+              <div className="text-xs text-text-secondary leading-relaxed">{selDesc}</div>
+              <div className="grid grid-cols-2 gap-2 mono text-xs">
+                <div className="border border-[var(--border-default)] rounded p-2">
+                  <div className="text-2xs text-text-muted uppercase">CVSS</div>
+                  <div className="text-text-primary font-semibold">{selected.vulnerability?.cvss ?? "—"}</div>
+                </div>
+                <div className="border border-[var(--border-default)] rounded p-2">
+                  <div className="text-2xs text-text-muted uppercase">Risk</div>
+                  <div className={`font-bold ${selRiskColor}`}>{selected.riskScore ?? "—"}</div>
+                </div>
+              </div>
+              <div className="mono text-xs">
+                <span className="text-text-muted">SLA due: </span>
+                {selSlaDue ? (
+                  <span className={`px-1.5 py-0.5 rounded border ${selOverdue ? "bg-vermilion text-white border-vermilion" : "bg-[var(--bg-code)] text-text-muted border-[var(--border-default)]"}`}>
+                    {selSlaDue.toLocaleDateString()} {selOverdue && "OVERDUE"}
+                  </span>
+                ) : (
+                  <span className="text-text-muted">—</span>
+                )}
+              </div>
+              <div>
+                <Badge variant={selected.status === "verified" || selected.status === "verified_fixed" ? "success" : selected.status === "dismissed" ? "neutral" : selected.status === "failed" ? "danger" : "neutral"}>{selected.status}</Badge>
+              </div>
+              <div className="mono text-xs">
+                <span className="text-text-muted">Device: </span>
+                <span className="text-text-primary">{selHostname}</span>{" "}
+                <Link href={`/devices/${selected.deviceId}`} className="text-accent hover:underline">Open device</Link>
+              </div>
+              <div className="border border-[var(--border-default)] rounded p-2 mono text-xs space-y-1">
+                <div className="text-2xs text-text-muted uppercase">Software evidence</div>
+                <div><span className="text-text-muted">name: </span><span className="text-text-primary">{selSwName}</span></div>
+                <div><span className="text-text-muted">version: </span><span className="text-text-primary">{selSwVersion}</span></div>
+                <div><span className="text-text-muted">installed: </span><span className="text-text-primary">{selSwInstalled}</span></div>
+                <div><span className="text-text-muted">fixed: </span><span className="text-text-primary">{selSwFixed}</span></div>
+              </div>
+              <div className="mono text-xs text-text-muted space-y-1">
+                <div>firstSeen: {selected.firstSeen ? new Date(selected.firstSeen).toLocaleString() : "—"}</div>
+                <div>lastSeen: {selected.lastSeen ? new Date(selected.lastSeen).toLocaleString() : "—"}</div>
+              </div>
+              <div className="flex gap-2 pt-1">
+                {canTriage ? (
+                  <Button variant="primary" onClick={() => openTriageFor(selected)}>Triage</Button>
+                ) : (
+                  <span title="Requires Analyst+"><Button variant="primary" disabled>Triage</Button></span>
+                )}
+                <Link href={`/devices/${selected.deviceId}`} className="text-xs text-accent hover:underline px-2 py-1.5">Open device</Link>
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* Triage modal */}
         {triageTarget && (
@@ -316,7 +544,7 @@ export default function FindingsPage() {
         {/* Footer */}
         <div className="flex items-center justify-between text-2xs text-text-muted mono">
           <span>Sorted KEV-first via server ORDER is_kev DESC, risk DESC, sla_due ASC</span>
-          <span>{findings.length} shown</span>
+          <span>{paged.length} of {filtered.length} shown (page {safePage}/{totalPages})</span>
         </div>
       </Content>
     </Shell>

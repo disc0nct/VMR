@@ -55,8 +55,8 @@ describe("Task 8 — widgets F11 §22 dashboard hardening", () => {
     expect(txt).toContain('90d');
     expect(txt).toContain('Risk Burndown');
     expect(txt).toContain('burndown');
-    expect(txt).toContain('Répartition OS');
-    expect(txt).toContain('Répartition criticité');
+    expect(txt).toContain('OS distribution');
+    expect(txt).toContain('Criticality distribution');
     expect(txt).toContain('Compliance');
     expect(txt).toContain('hash');
     expect(txt).toContain('bundle');

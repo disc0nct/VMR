@@ -1,13 +1,25 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { Shell, PageHeader, Content } from "../../../components/shell";
 import { Card, Badge, Button } from "../../../components/ui";
 import { EvidenceDiff } from "../../../components/evidence-diff";
+import { humanAction, humanStatus, timeAgo, fmtDateTime, shortHash } from "../../../components/format";
 import { useRole } from "../../../components/rbac";
 
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
+
+const NO_EVIDENCE_MSG = "No evidence recorded yet — run a remediation and verify to generate before/after attestation";
+
+function hasEvidenceContent(ev: any): boolean {
+  if (!ev || typeof ev !== "object") return false;
+  return Boolean(
+    ev.preHash || ev.prePath || ev.preJson || ev.pre ||
+    ev.postHash || ev.postPath || ev.postJson || ev.post ||
+    ev.attestationSig || ev.attestation
+  );
+}
 
 export default function DevicePage() {
   // Next 15+: route params are read via useParams() (params prop is async)
@@ -17,9 +29,12 @@ export default function DevicePage() {
   const [findings, setFindings] = useState<any[]>([]);
   const [tasks, setTasks] = useState<any[]>([]);
   const [evidence, setEvidence] = useState<any>(null);
+  const [evLoading, setEvLoading] = useState(false);
+  const [evError, setEvError] = useState("");
   const [msg, setMsg] = useState("");
   const { can } = useRole();
   const canApprove = can("approve");
+  const evidenceRef = useRef<HTMLDivElement | null>(null);
 
   function setStatusMsg(m: string) {
     setMsg(m);
@@ -27,20 +42,39 @@ export default function DevicePage() {
   }
 
   async function fetchEvidence(f: any) {
+    setEvLoading(true);
+    setEvError("");
     try {
       const res = await fetch(`${API}/reports/evidence/${deviceId}/${f.id}/diff`);
       if (res.ok) {
         const j = await res.json();
-        setEvidence(j.evidence || j);
-        return;
+        const ev = j.evidence || j;
+        if (hasEvidenceContent(ev)) {
+          setEvidence(ev);
+          setEvLoading(false);
+          requestAnimationFrame(() => evidenceRef.current?.scrollIntoView({ behavior: "smooth" }));
+          return;
+        }
+      } else if (res.status !== 404) {
+        // non-404 error on primary: still try legacy fallback below
       }
       // fallback direct evidence path (legacy)
       const r2 = await fetch(`${API}/evidence/${deviceId}/${f.id}/diff`);
       if (r2.ok) {
         const j2 = await r2.json();
-        setEvidence(j2.evidence || j2);
+        const ev2 = j2.evidence || j2;
+        if (hasEvidenceContent(ev2)) {
+          setEvidence(ev2);
+          setEvLoading(false);
+          requestAnimationFrame(() => evidenceRef.current?.scrollIntoView({ behavior: "smooth" }));
+          return;
+        }
       }
-    } catch {}
+      setEvError(NO_EVIDENCE_MSG);
+    } catch {
+      setEvError(NO_EVIDENCE_MSG);
+    }
+    setEvLoading(false);
   }
 
   useEffect(() => {
@@ -185,13 +219,13 @@ export default function DevicePage() {
           <div className="flex items-center gap-2 flex-wrap">
             <span className="display text-xl font-bold">{d.hostname}</span>
             <Badge variant="neutral">{d.group}</Badge>
-            {d.certFingerprint && <Badge variant="success">✓ {String(d.certFingerprint).slice(0, 12)}…</Badge>}
+            {d.certFingerprint && <Badge variant="success">✓ {shortHash(d.certFingerprint)}</Badge>}
           </div>
-          <div className="mono text-xs text-text-muted mt-2">
-            {d.os} {d.osVersion} • {d.arch} • tier {d.criticality} • lastSeen {d.lastSeen ? new Date(d.lastSeen).toLocaleString() : "—"}
+          <div className="mono text-xs text-text-muted mt-2" title={d.lastSeen ? new Date(d.lastSeen).toLocaleString() : "—"}>
+            {d.os} {d.osVersion} • {d.arch} • tier {d.criticality} • lastSeen {fmtDateTime(d.lastSeen)} ({timeAgo(d.lastSeen)})
           </div>
           <div className="mono text-xs text-text-muted mt-1">
-            ID {d.id} • IP {d.ip || d.ipAddress || "—"} • cert {d.certFingerprint ? `${String(d.certFingerprint).slice(0, 16)}…` : "—"}
+            ID {d.id} • IP {d.ip || d.ipAddress || "—"} • cert {d.certFingerprint ? shortHash(d.certFingerprint) : "—"}
           </div>
           <div className="mt-2">
             <Link href="/devices" className="mono text-xs text-accent hover:underline">
@@ -229,7 +263,7 @@ export default function DevicePage() {
                   <div className="text-xs mt-1">{f.vulnerability?.description ?? "—"}</div>
                   <div className="mono text-[11px] text-text-muted mt-1">SLA {f.slaDue ? new Date(f.slaDue).toLocaleDateString() : "—"}</div>
                   <div className="mt-2">
-                    <Button variant="ghost" onClick={() => fetchEvidence(f)}>
+                    <Button variant="ghost" onClick={() => fetchEvidence(f)} loading={evLoading}>
                       View evidence
                     </Button>
                   </div>
@@ -256,10 +290,10 @@ export default function DevicePage() {
                 {tasks.map((t: any) => (
                   <tr key={t.id}>
                     <td className="mono text-2xs">{t.id}</td>
-                    <td>{t.action}</td>
+                    <td title={t.action}>{humanAction(t.action)}</td>
                     <td>
                       <Badge variant={t.status === "verified" || t.status === "verified_fixed" ? "success" : t.status === "failed" ? "danger" : t.status === "pending_approval" ? "warning" : "neutral"}>
-                        {t.status}
+                        {humanStatus(t.status)}
                       </Badge>
                     </td>
                     <td>{String(t.dryRun)}</td>
@@ -278,8 +312,10 @@ export default function DevicePage() {
           </div>
         </Card>
 
-        <div>
+        <div ref={evidenceRef}>
           <h3 className="text-sm font-semibold mb-2">Evidence</h3>
+          {evLoading && <div className="mono text-xs text-text-muted mb-2">Loading evidence…</div>}
+          {evError && <div className="mono text-xs text-text-muted mb-2">{evError}</div>}
           <EvidenceDiff
             prePath={evidence?.preHash || evidence?.prePath}
             postPath={evidence?.postHash || evidence?.postPath}
@@ -288,7 +324,7 @@ export default function DevicePage() {
             attestationSig={evidence?.attestationSig || evidence?.attestation}
             hashValid={evidence?.verified ?? evidence?.hashValid}
           />
-          {!evidence && <div className="mono text-xs text-text-muted mt-2">Select a finding “View evidence” or run verify to populate evidence diff. Fetched via GET /reports/evidence/:device/:finding/diff</div>}
+          {!evidence && !evError && <div className="mono text-xs text-text-muted mt-2">Select a finding “View evidence” or run verify to populate evidence diff. Fetched via GET /reports/evidence/:device/:finding/diff</div>}
         </div>
       </Content>
     </Shell>

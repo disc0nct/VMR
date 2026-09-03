@@ -1,0 +1,95 @@
+/* Shared human-readable formatters for VMR dashboard widgets.
+   Frozen exports — other agents import these by name. Do not rename. */
+
+function capWord(w: string): string {
+  if (!w) return w;
+  return w.charAt(0).toUpperCase() + w.slice(1).toLowerCase();
+}
+
+/** Title Case each whitespace-separated word. */
+function titleCase(s: string): string {
+  return s.split(" ").filter(Boolean).map(capWord).join(" ");
+}
+
+const ACTION_LABELS: Record<string, string> = {
+  pkg_update: "Package update",
+  patch_install: "Install patch",
+  software_remove: "Remove software",
+  service_disable: "Disable service",
+  registry_set: "Set registry value",
+  firewall_rule: "Firewall rule",
+  config_hardening: "Harden configuration",
+  script_run_sandboxed: "Run script (sandboxed)",
+  rollback: "Rollback",
+};
+
+export function humanAction(a: string): string {
+  if (a == null) return "—";
+  if (Object.prototype.hasOwnProperty.call(ACTION_LABELS, a)) return ACTION_LABELS[a];
+  return titleCase(String(a).replace(/_/g, " "));
+}
+
+const STATUS_LABELS: Record<string, string> = {
+  pending_approval: "Pending approval",
+  scheduled: "Scheduled",
+  dispatched: "Dispatched",
+  executing: "Executing",
+  success: "Succeeded",
+  failed: "Failed",
+  verified: "Verified",
+  verified_fixed: "Verified fixed",
+  rolled_back: "Rolled back",
+  open: "Open",
+  triaged: "Triaged",
+  dismissed: "Dismissed",
+  running: "Running",
+  completed: "Completed",
+  requested: "Requested",
+};
+
+export function humanStatus(s: string): string {
+  if (s == null) return "—";
+  if (Object.prototype.hasOwnProperty.call(STATUS_LABELS, s)) return STATUS_LABELS[s];
+  return titleCase(String(s).replace(/_/g, " "));
+}
+
+/** "remediation.approved" → "Remediation approved" (generic: . and _ become spaces). */
+export function humanAuditAction(a: string): string {
+  if (a == null) return "—";
+  const words = String(a)
+    .split(/[._\s]+/)
+    .filter(Boolean)
+    .map(w => w.toLowerCase());
+  if (words.length === 0) return "—";
+  words[0] = capWord(words[0]);
+  return words.join(" ");
+}
+
+export function timeAgo(iso: string | null | undefined): string {
+  if (iso == null || iso === "") return "—";
+  const t = new Date(iso).getTime();
+  if (Number.isNaN(t)) return "—";
+  const diffMs = Date.now() - t;
+  if (diffMs < 0) return "just now";
+  const s = Math.floor(diffMs / 1000);
+  if (s < 60) return `${s}s ago`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ago`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h ago`;
+  return `${Math.floor(h / 24)}d ago`;
+}
+
+export function fmtDateTime(iso: string | null | undefined): string {
+  if (iso == null || iso === "") return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "—";
+  return d.toLocaleString();
+}
+
+export function shortHash(h: string | null | undefined, n = 16): string {
+  if (h == null || h === "") return "—";
+  const s = String(h);
+  if (s.length <= n) return s;
+  return s.slice(0, n) + "…";
+}

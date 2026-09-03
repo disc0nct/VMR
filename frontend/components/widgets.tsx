@@ -1,5 +1,5 @@
 "use client";
-import { LineChart, Line, ResponsiveContainer, XAxis, YAxis, Tooltip, Area, AreaChart } from "recharts";
+import { LineChart, Line, ResponsiveContainer, XAxis, YAxis, Tooltip, Area, AreaChart, BarChart, Bar, PieChart, Pie, Cell } from "recharts";
 import { useRole } from "./rbac";
 
 export function KpiCard({ label, value, trend, accent, foot }: { label: string; value: string; trend: string; accent: string; foot: string }) {
@@ -172,6 +172,79 @@ export function EvidenceDiff({ evidence, preHash, postHash, preJson, postJson, a
         <div className="rounded bg-[var(--bg-app)] border border-[var(--accent)]/30 p-2"><div className="text-[var(--accent)]">AFTER</div><div className="mt-1 break-all">{qJson ? JSON.stringify(qJson).slice(0,60) : post} <span className="text-[var(--accent)]">fixed</span></div><div className="text-text-muted">{qHash ? String(qHash).slice(0,16)+'… ✓ sig' : ''}</div>{qJson && <pre className="mt-1 text-2xs bg-[var(--bg-code)] border border-[var(--border-default)] rounded p-1 overflow-auto max-h-[60px]">{JSON.stringify(qJson, null, 2).slice(0,200)}</pre>}</div>
       </div>
       <div className="mono text-[11px] text-text-muted mt-2">attestation: {sig ? String(sig).slice(0,32)+'…' : '—'} {ev.taskId ? `• ${ev.taskId}` : ''} {valid !== undefined ? `• verified: ${String(valid)}` : ''}</div>
+    </div>
+  );
+}
+
+export function SeverityMix({ findings }: { findings?: any[] }) {
+  const bands = [
+    { name: "Critical", count: 0, fill: "#DC2626" },
+    { name: "High", count: 0, fill: "#F59E0B" },
+    { name: "Medium", count: 0, fill: "#3B82F6" },
+    { name: "Low", count: 0, fill: "#94A3B8" },
+  ];
+  for (const f of findings || []) {
+    const r = Number(f?.riskScore ?? 0);
+    if (r >= 90) bands[0].count++;
+    else if (r >= 70) bands[1].count++;
+    else if (r >= 40) bands[2].count++;
+    else bands[3].count++;
+  }
+  const total = bands.reduce((n, b) => n + b.count, 0);
+  return (
+    <div className="border border-[var(--border-default)] rounded-lg bg-[var(--bg-surface)] p-4 h-full">
+      <div className="flex justify-between items-center"><span className="text-sm font-semibold">SEVERITY MIX</span><span className="mono text-xs text-text-muted">{total} findings</span></div>
+      {total === 0 ? (
+        <div className="mono text-xs text-text-muted mt-3 bg-[var(--bg-app)] border border-dashed border-[var(--border-default)] rounded p-3 text-center">No findings yet</div>
+      ) : (
+        <div className="h-[140px] mt-3">
+          <ResponsiveContainer width="100%" height="100%">
+            <BarChart data={bands} margin={{ top: 4, right: 4, bottom: 0, left: -12 }}>
+              <XAxis dataKey="name" tick={{ fontSize: 11, fill: "#9ca3af" }} axisLine={false} tickLine={false} />
+              <YAxis allowDecimals={false} tick={{ fontSize: 11, fill: "#9ca3af" }} axisLine={false} tickLine={false} width={28} />
+              <Tooltip contentStyle={{ background: "var(--bg-surface)", border: "1px solid var(--border-default)", fontSize: 12 }} />
+              <Bar dataKey="count" radius={[4, 4, 0, 0]}>
+                {bands.map((b) => <Cell key={b.name} fill={b.fill} />)}
+              </Bar>
+            </BarChart>
+          </ResponsiveContainer>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function OsMix({ devices }: { devices?: any[] }) {
+  let win = 0, lin = 0, other = 0;
+  for (const d of devices || []) {
+    const os = String(d?.os || "").toLowerCase();
+    if (os.includes("win")) win++;
+    else if (os.includes("lin") || os.includes("ubuntu") || os.includes("debian") || os.includes("centos") || os.includes("rhel") || os.includes("fedora") || os.includes("alpine") || os.includes("suse")) lin++;
+    else other++;
+  }
+  const total = win + lin + other;
+  const data = [
+    { name: "Windows", value: win, fill: "#3B82F6" },
+    { name: "Linux", value: lin, fill: "#F59E0B" },
+    { name: "Other", value: other, fill: "#94A3B8" },
+  ].filter(d => d.value > 0);
+  return (
+    <div className="border border-[var(--border-default)] rounded-lg bg-[var(--bg-surface)] p-4 h-full">
+      <div className="flex justify-between items-center"><span className="text-sm font-semibold">OS MIX</span><span className="mono text-xs text-text-muted">{total} hosts</span></div>
+      {total === 0 ? (
+        <div className="mono text-xs text-text-muted mt-3 bg-[var(--bg-app)] border border-dashed border-[var(--border-default)] rounded p-3 text-center">No hosts enrolled yet</div>
+      ) : (
+        <div className="h-[140px] mt-3">
+          <ResponsiveContainer width="100%" height="100%">
+            <PieChart>
+              <Pie data={data} cx="50%" cy="50%" innerRadius={38} outerRadius={58} dataKey="value" label={({ name, value }: any) => `${name} ${value}`}>
+                {data.map((d) => <Cell key={d.name} fill={d.fill} />)}
+              </Pie>
+              <Tooltip contentStyle={{ background: "var(--bg-surface)", border: "1px solid var(--border-default)", fontSize: 12 }} />
+            </PieChart>
+          </ResponsiveContainer>
+        </div>
+      )}
     </div>
   );
 }

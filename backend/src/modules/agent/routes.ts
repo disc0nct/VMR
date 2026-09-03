@@ -2,6 +2,7 @@ import { Router } from 'express';
 import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { getLanUrls, resolveServerUrl, backendPort } from '../../lib/net.js';
 
 export const agentRouter = Router();
 
@@ -154,7 +155,7 @@ echo ""
 
 agentRouter.get('/install.ps1', (req, res) => {
   const token = (req.query.token as string) || 'REPLACE_WITH_enrollToken_from_console';
-  const serverUrl = (req.query.serverUrl as string) || `${req.protocol}://${req.get('host')}`.replace(':3000', ':3001');
+  const serverUrl = resolveServerUrl(req);
   res.setHeader('Content-Type', 'text/plain; charset=utf-8');
   res.setHeader('Content-Disposition', 'attachment; filename="install.ps1"');
   res.send(windowsInstallScript(serverUrl, token));
@@ -162,10 +163,17 @@ agentRouter.get('/install.ps1', (req, res) => {
 
 agentRouter.get('/install.sh', (req, res) => {
   const token = (req.query.token as string) || 'REPLACE_WITH_enrollToken_from_console';
-  const serverUrl = (req.query.serverUrl as string) || `${req.protocol}://${req.get('host')}`.replace(':3000', ':3001');
+  const serverUrl = resolveServerUrl(req);
   res.setHeader('Content-Type', 'text/plain; charset=utf-8');
   res.setHeader('Content-Disposition', 'attachment; filename="install.sh"');
   res.send(linuxInstallScript(serverUrl, token));
+});
+
+// LAN-reachable server base URLs for THIS host (console enrollment wizard).
+// Agents on other machines must use one of these — never localhost.
+agentRouter.get('/server-urls', (_req, res) => {
+  const { urls, primary } = getLanUrls(backendPort());
+  res.json({ urls, primary, port: backendPort() });
 });
 
 // Serve collector.py directly (for install scripts to download) — Windows native, no WSL

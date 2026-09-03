@@ -71,20 +71,20 @@ export default function ReportsPage() {
     { name: "Other", value: summary.distribution.os.other || 0 },
   ].filter(d => d.value > 0) : [];
 
-  // Criticité distribution: 1-4 tiers
+  // Criticality distribution: 1-4 tiers
   const critData = summary?.distribution?.criticality ? Object.entries(summary.distribution.criticality).map(([k,v]) => ({ tier: `T${k}`, count: v as number })) : [];
 
   const kpiCards = summary ? [
-    ["Conformité %", `${summary?.compliance?.conformite ?? summary?.compliance?.slaCompliance ?? "—"}%`, "display text-xl font-bold text-accent"],
-    ["Critiques ouvertes", `${summary?.findings?.criticalOpen ?? summary?.findings?.critical ?? "—"}`, "display text-xl font-bold"],
-    ["Critiques corrigées", `${summary?.findings?.criticalFixed ?? summary?.findings?.fixed7d ?? "—"}`, "display text-xl font-bold text-accent"],
-    ["Taux auto", `${summary?.remediation?.autoRate ?? "—"}%`, "display text-xl font-bold"],
-    ["Succès playbooks", `${summary?.remediation?.playbookSuccessRate ?? "—"}%`, "display text-xl font-bold text-accent"],
+    ["Compliance %", `${summary?.compliance?.conformite ?? summary?.compliance?.slaCompliance ?? "—"}%`, "display text-xl font-bold text-accent"],
+    ["Open critical", `${summary?.findings?.criticalOpen ?? summary?.findings?.critical ?? "—"}`, "display text-xl font-bold"],
+    ["Fixed critical", `${summary?.findings?.criticalFixed ?? summary?.findings?.fixed7d ?? "—"}`, "display text-xl font-bold text-accent"],
+    ["Auto rate", `${summary?.remediation?.autoRate ?? "—"}%`, "display text-xl font-bold"],
+    ["Playbook success", `${summary?.remediation?.playbookSuccessRate ?? "—"}%`, "display text-xl font-bold text-accent"],
     ["MTTR", `${summary?.remediation?.mttrHours ?? "—"}h`, "display text-xl font-bold"],
-    ["Non conformes", `${summary?.compliance?.nonConformes ?? "—"}`, "display text-xl font-bold text-danger"],
-    ["Réapparition", `${summary?.findings?.reappeared ?? 0}`, "display text-xl font-bold"],
-    ["Détection→correction", `${summary?.remediation?.detectionToCorrectionHours ?? summary?.remediation?.mttrHours ?? "—"}h`, "display text-xl font-bold"],
-    ["Validation post", `${summary?.remediation?.validationRate ?? "—"}%`, "display text-xl font-bold text-accent"],
+    ["Non-compliant", `${summary?.compliance?.nonConformes ?? "—"}`, "display text-xl font-bold text-danger"],
+    ["Reappeared", `${summary?.findings?.reappeared ?? 0}`, "display text-xl font-bold"],
+    ["Detection to fix", `${summary?.remediation?.detectionToCorrectionHours ?? summary?.remediation?.mttrHours ?? "—"}h`, "display text-xl font-bold"],
+    ["Post validation", `${summary?.remediation?.validationRate ?? "—"}%`, "display text-xl font-bold text-accent"],
   ] : [];
 
   return (
@@ -93,7 +93,7 @@ export default function ReportsPage() {
         actions={<div className="flex items-center gap-2"><ThemeToggle /><div className="flex rounded-md border border-[var(--border-default)] overflow-hidden mono text-xs"><button onClick={() => setPeriod("7d")} className={`px-3 py-1.5 ${period==="7d" ? "bg-[var(--accent)] text-white" : "bg-[var(--bg-surface)] text-text-secondary hover:bg-[var(--bg-surface-hover)]"}`}>7d</button><button onClick={() => setPeriod("30d")} className={`px-3 py-1.5 border-x border-[var(--border-default)] ${period==="30d" ? "bg-[var(--accent)] text-white" : "bg-[var(--bg-surface)] text-text-secondary hover:bg-[var(--bg-surface-hover)]"}`}>30d</button><button onClick={() => setPeriod("90d")} className={`px-3 py-1.5 ${period==="90d" ? "bg-[var(--accent)] text-white" : "bg-[var(--bg-surface)] text-text-secondary hover:bg-[var(--bg-surface-hover)]"}`}>90d</button></div></div>} />
       <Content>
         {/* 10 KPIs §10 */}
-        <Card title="KPIs §10 — 10 métriques conformité" subtitle={`Période ${period} • source: ${summary?.source || "—"}`}>
+        <Card title="KPIs §10 — 10 compliance metrics" subtitle={`Period ${period} • source: ${summary?.source || "—"}`}>
           {summary ? (
             <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
               {kpiCards.map(([label, value, cls]) => (
@@ -104,11 +104,11 @@ export default function ReportsPage() {
               ))}
             </div>
           ) : <Skeleton className="h-24" />}
-          {summary && <div className="mt-3 mono text-2xs text-text-muted">Risk {summary.riskScore} • SLA {summary?.compliance?.slaCompliance ?? "—"}% • CIS {summary?.compliance?.cisScore ?? "—"} • {summary?.devices?.total ?? "—"} hosts • {summary?.findings?.total ?? "—"} findings • MTTR {summary?.remediation?.mttrHours ?? "—"}h • auto {summary?.remediation?.autoRate ?? "—"}% • playbooks {summary?.remediation?.playbookSuccessRate ?? "—"}% • réapparition {summary?.findings?.reappeared ?? 0}</div>}
+          {summary && <div className="mt-3 mono text-2xs text-text-muted">Risk {summary.riskScore} • SLA {summary?.compliance?.slaCompliance ?? "—"}% • CIS {summary?.compliance?.cisScore ?? "—"} • {summary?.devices?.total ?? "—"} hosts • {summary?.findings?.total ?? "—"} findings • MTTR {summary?.remediation?.mttrHours ?? "—"}h • auto {summary?.remediation?.autoRate ?? "—"}% • playbooks {summary?.remediation?.playbookSuccessRate ?? "—"}% • reappeared {summary?.findings?.reappeared ?? 0}</div>}
         </Card>
 
         {/* Burndown full-width */}
-        <Card title="Risk Burndown — 4 semaines" subtitle={`Burndown [{week, open, closed, riskAvg}] • période ${period} • full-width`}>
+        <Card title="Risk Burndown — 4 weeks" subtitle={`Burndown [{week, open, closed, riskAvg}] • period ${period} • full-width`}>
           {burndownData.length ? (
             <div className="h-[220px] mt-2">
               <ResponsiveContainer width="100%" height="100%">
@@ -128,8 +128,8 @@ export default function ReportsPage() {
         </Card>
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          {/* Distribution donut Windows/Linux + Criticité bar */}
-          <Card title="Répartition OS" subtitle="Windows / Linux • donut">
+          {/* Distribution donut Windows/Linux + Criticality bar */}
+          <Card title="OS distribution" subtitle="Windows / Linux • donut">
             {osData.length ? (
               <div className="h-[180px]">
                 <ResponsiveContainer width="100%" height="100%">
@@ -142,9 +142,9 @@ export default function ReportsPage() {
                   </PieChart>
                 </ResponsiveContainer>
               </div>
-            ) : <div className="mono text-xs text-text-muted p-6 text-center">No OS data — add hosts to generate répartition</div>}
+            ) : <div className="mono text-xs text-text-muted p-6 text-center">No OS data — add hosts to generate distribution</div>}
           </Card>
-          <Card title="Répartition criticité" subtitle="T1-T4 • bar">
+          <Card title="Criticality distribution" subtitle="T1-T4 • bar">
             {critData.length ? (
               <div className="h-[180px]">
                 <ResponsiveContainer width="100%" height="100%">
@@ -156,18 +156,18 @@ export default function ReportsPage() {
                   </BarChart>
                 </ResponsiveContainer>
               </div>
-            ) : <div className="mono text-xs text-text-muted p-6 text-center">No criticité data</div>}
+            ) : <div className="mono text-xs text-text-muted p-6 text-center">No criticality data</div>}
           </Card>
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
           <div className="lg:col-span-2 space-y-4">
             {/* Compliance table per-report hash */}
-            <Card title="Compliance — rapports" subtitle={`Période ${period} • ${compliance?.reports?.length || 0} rapports • hash per-report`}>
+            <Card title="Compliance — reports" subtitle={`Period ${period} • ${compliance?.reports?.length || 0} reports • hash per-report`}>
               {compliance ? (
                 <div className="overflow-auto">
                   <table className="data-table">
-                    <thead><tr><th>Période</th><th>CIS</th><th>SLA</th><th>Hosts</th><th>Findings</th><th>Fixed</th><th>Hash</th><th>Généré</th></tr></thead>
+                    <thead><tr><th>Period</th><th>CIS</th><th>SLA</th><th>Hosts</th><th>Findings</th><th>Fixed</th><th>Hash</th><th>Generated</th></tr></thead>
                     <tbody>
                       {(compliance.reports || []).map((r: any) => (
                         <tr key={r.id}>
@@ -230,11 +230,11 @@ export default function ReportsPage() {
               ))}
               <div className="text-2xs text-text-muted pt-2 border-t border-[var(--border-default)]">RBAC: Viewer read-only · Auditor audit+reports · Analyst triage · Operator approve · SuperAdmin all</div>
               {summary && <div className="pt-3 border-t border-[var(--border-default)] space-y-1 mono text-2xs">
-                <div>Conformité {summary?.compliance?.conformite ?? "—"}% • CIS {summary?.compliance?.cisScore ?? "—"} • SLA {summary?.compliance?.slaCompliance ?? "—"}%</div>
-                <div>Critiques {summary?.findings?.critical ?? "—"} (ouverts {summary?.findings?.criticalOpen ?? "—"} / corrigées {summary?.findings?.criticalFixed ?? "—"})</div>
-                <div>Taux auto {summary?.remediation?.autoRate ?? "—"}% • Succès playbooks {summary?.remediation?.playbookSuccessRate ?? "—"}% • MTTR {summary?.remediation?.mttrHours ?? "—"}h</div>
-                <div>Non conformes {summary?.compliance?.nonConformes ?? "—"} • Répartition OS Windows {summary?.distribution?.os?.Windows ?? "—"} / Linux {summary?.distribution?.os?.Linux ?? "—"} • Réapparition {summary?.findings?.reappeared ?? 0}</div>
-                <div>Détection→correction {summary?.remediation?.detectionToCorrectionHours ?? summary?.remediation?.mttrHours ?? "—"}h • Validation post {summary?.remediation?.validationRate ?? "—"}%</div>
+                <div>Compliance {summary?.compliance?.conformite ?? "—"}% • CIS {summary?.compliance?.cisScore ?? "—"} • SLA {summary?.compliance?.slaCompliance ?? "—"}%</div>
+                <div>Critical {summary?.findings?.critical ?? "—"} (open {summary?.findings?.criticalOpen ?? "—"} / fixed {summary?.findings?.criticalFixed ?? "—"})</div>
+                <div>Auto rate {summary?.remediation?.autoRate ?? "—"}% • Playbook success {summary?.remediation?.playbookSuccessRate ?? "—"}% • MTTR {summary?.remediation?.mttrHours ?? "—"}h</div>
+                <div>Non-compliant {summary?.compliance?.nonConformes ?? "—"} • OS distribution Windows {summary?.distribution?.os?.Windows ?? "—"} / Linux {summary?.distribution?.os?.Linux ?? "—"} • Reappeared {summary?.findings?.reappeared ?? 0}</div>
+                <div>Detection to fix {summary?.remediation?.detectionToCorrectionHours ?? summary?.remediation?.mttrHours ?? "—"}h • Post validation {summary?.remediation?.validationRate ?? "—"}%</div>
               </div>}
             </div>
           </Card>

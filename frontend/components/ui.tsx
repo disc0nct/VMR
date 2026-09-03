@@ -6,10 +6,10 @@ type BtnVariant = "primary" | "secondary" | "danger" | "ghost";
 export function Button({ variant = "secondary", loading, children, className = "", ...props }: React.ButtonHTMLAttributes<HTMLButtonElement> & { variant?: BtnVariant; loading?: boolean }) {
   const base = "inline-flex items-center justify-center gap-1.5 rounded-md text-xs font-medium px-3 py-1.5 disabled:opacity-50 disabled:cursor-not-allowed focus-visible:ring-2 focus-visible:ring-accent";
   const variants: Record<BtnVariant, string> = {
-    primary: "bg-accent text-white hover:bg-[var(--accent-hover)] shadow-sm",
-    secondary: "border border-[var(--border-default)] bg-surface text-text-primary hover:bg-surface-hover",
+    primary: "bg-accent text-white font-semibold hover:bg-[var(--accent-hover)] shadow-sm",
+    secondary: "border border-[var(--border-default)] bg-surface font-medium text-text-primary hover:bg-surface-hover",
     danger: "bg-danger text-white hover:bg-[var(--danger-hover)]",
-    ghost: "text-text-secondary hover:text-text-primary hover:bg-surface-hover",
+    ghost: "border border-[var(--border-default)] font-medium text-text-secondary hover:text-text-primary hover:bg-surface-hover",
   };
   return <button className={`${base} ${variants[variant]} ${className}`} disabled={loading || props.disabled} {...props}>
     {loading && <svg className="animate-spin h-3 w-3" viewBox="0 0 24 24" fill="none"><circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"/><path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/></svg>}

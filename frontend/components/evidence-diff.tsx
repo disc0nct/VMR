@@ -1,5 +1,5 @@
 "use client";
-import React from "react";
+import { humanAction, timeAgo, shortHash, fmtDateTime } from "./format";
 
 export interface EvidenceDiffProps {
   prePath?: string;
@@ -12,6 +12,13 @@ export interface EvidenceDiffProps {
   preHash?: string;
   postHash?: string;
   verified?: boolean;
+}
+
+function pick(...vals: any[]): any {
+  for (const v of vals) {
+    if (v !== undefined && v !== null && v !== "") return v;
+  }
+  return undefined;
 }
 
 export function EvidenceDiff(props: EvidenceDiffProps) {
@@ -43,54 +50,91 @@ export function EvidenceDiff(props: EvidenceDiffProps) {
   const valid = hashValid ?? false;
 
   if (!hasEvidence) {
-    return React.createElement(
-      "div",
-      { className: "border border-[var(--border-default)] rounded-lg bg-surface p-4" },
-      React.createElement("div", { className: "text-sm font-semibold" }, "EVIDENCE DIFF \u2014 SHA VERIFICATION"),
-      React.createElement("div", { className: "mono text-xs text-text-muted mt-1" }, "No evidence yet \u2014 run a remediation (approve \u2192 execute \u2192 verify) to generate before/after hash attestation"),
-      React.createElement("div", { className: "mt-3 mono text-xs text-text-muted bg-bg-app border border-dashed border-[var(--border-default)] rounded p-3 text-center" }, "Real evidence from DB will appear here")
+    return (
+      <div className="border border-[var(--border-default)] rounded-lg bg-surface p-4">
+        <div className="text-sm font-semibold">Evidence diff — verification</div>
+        <div className="mono text-xs text-text-muted mt-1">No evidence yet — run a remediation (approve → execute → verify) to generate before/after hash attestation</div>
+        <div className="mt-3 mono text-xs text-text-muted bg-bg-app border border-dashed border-[var(--border-default)] rounded p-3 text-center">Real evidence from DB will appear here</div>
+      </div>
     );
   }
 
-  return React.createElement(
-    "div",
-    { className: `border rounded-lg p-4 ${valid ? "border-accent/30 bg-accent/5" : "border-vermilion/30 bg-vermilion/5"}` },
-    React.createElement(
-      "div",
-      { className: "flex items-center justify-between gap-2" },
-      React.createElement("div", { className: "text-sm font-semibold" }, "EVIDENCE DIFF \u2014 SHA VERIFICATION"),
-      React.createElement("span", { className: `mono text-xs px-2 py-0.5 rounded font-bold ${valid ? "bg-accent text-white" : "bg-vermilion text-white"}` }, valid ? "VALID" : "INVALID")
-    ),
-    React.createElement("div", { className: "mono text-xs text-text-muted mt-1" }, `Before/after with hash attestation ${changed ? "\u2022 changed" : "\u2022 unchanged"}`),
-    React.createElement(
-      "div",
-      { className: "mt-3 grid grid-cols-1 md:grid-cols-2 gap-3 mono text-xs" },
-      React.createElement(
-        "div",
-        { className: "rounded bg-bg-app border border-[var(--border-default)] p-3" },
-        React.createElement("div", { className: "text-text-muted font-semibold tracking-wide text-2xs" }, "BEFORE"),
-        React.createElement("div", { className: "mt-1 break-all text-text-primary" }, prePath || "\u2014"),
-        React.createElement("div", { className: "mt-2 text-text-muted text-2xs" }, "preHash"),
-        React.createElement("pre", { className: "mt-1 text-2xs bg-[var(--bg-code)] border border-[var(--border-default)] rounded p-2 overflow-auto max-h-[120px]" }, preJson ? JSON.stringify(preJson, null, 2) : "\u2014")
-      ),
-      React.createElement(
-        "div",
-        { className: `rounded bg-bg-app border p-3 ${valid ? "border-accent/30" : "border-vermilion/30"}` },
-        React.createElement("div", { className: `font-semibold tracking-wide text-2xs ${valid ? "text-accent" : "text-vermilion"}` }, "AFTER"),
-        React.createElement("div", { className: "mt-1 break-all text-text-primary" }, postPath || "\u2014"),
-        React.createElement("div", { className: "mt-2 text-text-muted text-2xs" }, valid ? "postHash \u2713 sig" : "postHash"),
-        React.createElement("pre", { className: "mt-1 text-2xs bg-[var(--bg-code)] border border-[var(--border-default)] rounded p-2 overflow-auto max-h-[120px]" }, postJson ? JSON.stringify(postJson, null, 2) : "\u2014")
-      )
-    ),
-    React.createElement(
-      "div",
-      { className: "mono text-[11px] text-text-muted mt-3 flex flex-wrap gap-2" },
-      React.createElement("span", null, `attestation: ${attestationSig ? String(attestationSig).slice(0, 32) + "\u2026" : "\u2014"}`),
-      React.createElement("span", null, "\u2022"),
-      React.createElement("span", null, `changed: ${String(changed)}`),
-      React.createElement("span", null, "\u2022"),
-      React.createElement("span", null, `verified: ${String(valid)}`)
-    )
+  const pre: any = preJson ?? null;
+  const post: any = postJson ?? null;
+  const ev: any = evidence ?? {};
+
+  const pkgName = pick(pre?.software?.name, pre?.package?.name, post?.software?.name, post?.package?.name, pre?.name, post?.name, ev.packageName, ev.software, ev.pkg);
+  const verBefore = pick(pre?.software?.version, pre?.package?.version, pre?.installedVersion, pre?.version, ev.versionBefore, ev.beforeVersion);
+  const verAfter = pick(post?.software?.version, post?.package?.version, post?.installedVersion, post?.version, ev.versionAfter, ev.afterVersion);
+  const cve = pick(pre?.cve, pre?.cveId, pre?.vulnerability?.cveId, post?.cve, post?.cveId, post?.vulnerability?.cveId, ev.cve, ev.cveId);
+  const host = pick(ev.hostname, ev.deviceHostname, pre?.hostname, post?.hostname, ev.deviceId, pre?.deviceId, post?.deviceId);
+  const checkedAt = pick(ev.checkedAt, ev.verifiedAt, ev.createdAt, post?.checkedAt, post?.verifiedAt, post?.createdAt);
+  const method = pick(ev.method, ev.action, pre?.method, post?.method);
+
+  const verificationRaw = pick(post?.verification, ev.verification, ev.status, post?.status);
+  const vNorm = String(verificationRaw ?? "").toLowerCase();
+  const explicitFixed = verificationRaw === true || ["ok", "verified", "fixed", "success", "passed", "true"].includes(vNorm);
+  const explicitOpen = verificationRaw === false || ["failed", "open", "vulnerable", "unfixed", "false"].includes(vNorm);
+  const versionChanged = verBefore != null && verAfter != null && String(verBefore) !== String(verAfter);
+  const isFixed = explicitFixed || (!explicitOpen && (valid || versionChanged || !!changed && valid));
+
+  return (
+    <div className={`border rounded-lg p-4 ${valid ? "border-accent/30 bg-accent/5" : "border-vermilion/30 bg-vermilion/5"}`}>
+      <div className="flex items-center justify-between gap-2">
+        <div className="text-sm font-semibold">Evidence diff — verification</div>
+        {valid ? (
+          <span className="mono text-xs px-2 py-0.5 rounded font-bold bg-accent text-white">VALID</span>
+        ) : (
+          <span className="mono text-xs px-2 py-0.5 rounded font-bold bg-vermilion text-white">INVALID</span>
+        )}
+      </div>
+
+      {/* Plain-words verdict banner */}
+      <div className={`mt-3 text-xs rounded px-3 py-2 border ${isFixed ? "bg-accent/10 border-accent/30 text-text-primary" : "bg-vermilion/10 border-vermilion/30 text-text-primary"}`}>
+        {isFixed ? (
+          <span><span className="font-semibold">Fix verified</span> — the vulnerability is gone.</span>
+        ) : (
+          <span><span className="font-semibold">Not fixed yet</span> — {host ? <span className="mono">{String(host)}</span> : "this host"} still runs the vulnerable version.</span>
+        )}
+      </div>
+
+      {/* What changed — human-readable facts */}
+      <div className="mt-3">
+        <div className="text-2xs font-mono uppercase tracking-[0.08em] text-text-muted mb-1.5">What changed</div>
+        <dl className="text-xs space-y-1.5">
+          <div className="flex gap-2"><dt className="text-text-muted w-20 shrink-0">Package</dt><dd className="mono text-text-primary">{pkgName ? String(pkgName) : "—"}</dd></div>
+          <div className="flex gap-2"><dt className="text-text-muted w-20 shrink-0">Version</dt><dd className="mono text-text-primary">{verBefore != null || verAfter != null ? `${verBefore ?? "—"} → ${verAfter ?? "—"}` : "—"}</dd></div>
+          <div className="flex gap-2"><dt className="text-text-muted w-20 shrink-0">CVE</dt><dd className="mono text-text-primary">{cve ? String(cve) : "—"}</dd></div>
+          <div className="flex gap-2"><dt className="text-text-muted w-20 shrink-0">Checked</dt><dd className="text-text-secondary" title={checkedAt ? fmtDateTime(checkedAt) : "—"}>{checkedAt ? timeAgo(checkedAt) : "—"}</dd></div>
+          <div className="flex gap-2"><dt className="text-text-muted w-20 shrink-0">Method</dt><dd className="text-text-secondary" title={method ? String(method) : "—"}>{method ? humanAction(String(method)) : "—"}</dd></div>
+          <div className="flex gap-2"><dt className="text-text-muted w-20 shrink-0">State</dt><dd className="mono text-text-secondary">{changed ? "changed" : "unchanged"}</dd></div>
+        </dl>
+      </div>
+
+      {/* Short hashes with full values on hover */}
+      <div className="mt-3 grid grid-cols-1 md:grid-cols-2 gap-2 mono text-xs">
+        <div className="rounded bg-bg-app border border-[var(--border-default)] p-2">
+          <div className="text-text-muted text-2xs">BEFORE</div>
+          <div className="mt-1 break-all text-text-primary" title={prePath ? String(prePath) : "—"}>{prePath ? shortHash(String(prePath)) : "—"}</div>
+        </div>
+        <div className={`rounded bg-bg-app border p-2 ${valid ? "border-accent/30" : "border-vermilion/30"}`}>
+          <div className={`text-2xs ${valid ? "text-accent" : "text-vermilion"}`}>AFTER</div>
+          <div className="mt-1 break-all text-text-primary" title={postPath ? String(postPath) : "—"}>{postPath ? shortHash(String(postPath)) : "—"}</div>
+        </div>
+      </div>
+      <div className="mono text-[11px] text-text-muted mt-2 break-all" title={attestationSig ? String(attestationSig) : "—"}>
+        attestation: {attestationSig ? shortHash(String(attestationSig), 32) : "—"}
+      </div>
+
+      {/* Raw JSON, collapsed by default */}
+      <details className="mt-3">
+        <summary className="cursor-pointer text-xs font-medium text-text-secondary">Technical details</summary>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-2 mt-2">
+          <pre className="mono text-2xs bg-[var(--bg-code)] border border-[var(--border-default)] rounded p-2 overflow-auto max-h-[160px]">{preJson ? JSON.stringify(preJson, null, 2) : "—"}</pre>
+          <pre className="mono text-2xs bg-[var(--bg-code)] border border-[var(--border-default)] rounded p-2 overflow-auto max-h-[160px]">{postJson ? JSON.stringify(postJson, null, 2) : "—"}</pre>
+        </div>
+      </details>
+    </div>
   );
 }
 

@@ -1,0 +1,91 @@
+import os from 'node:os';
+
+export interface LanUrl {
+  url: string;
+  ip: string;
+  iface: string;
+}
+
+function isPrivateIpv4(ip: string): boolean {
+  const p = ip.split('.').map(Number);
+  if (p.length !== 4 || p.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  return p[0] === 10 || (p[0] === 172 && p[1] >= 16 && p[1] <= 31) || (p[0] === 192 && p[1] === 168);
+}
+
+const VIRTUAL_IFACE_RE = /virtual|hyper-v|vethernet|vbox|vmware|wsl|tailscale|docker|vpn|tunnel|tap-|virbr|bridge|host-?only/i;
+// Well-known virtual NIC MAC OUIs (first 3 bytes; bit 1 of byte 0 is the
+// locally-administered flag and is masked out before comparing).
+const VIRTUAL_MAC_PREFIXES = [
+  '080027', // VirtualBox (host-only/NAT) — also seen as 0A:00:27
+  '005056', '000C29', '000569', // VMware
+  '00155D', // Hyper-V
+  '525400', // QEMU/KVM
+  '00163E', // Xen
+  '001C42', // Parallels
+  '0003FF', // Virtual PC
+];
+
+function normMac(mac: string): string {
+  return (mac || '').replace(/[^0-9a-fA-F]/g, '').toUpperCase();
+}
+
+function isVirtualNic(name: string, mac: string): boolean {
+  if (VIRTUAL_IFACE_RE.test(name || '')) return true;
+  const h = normMac(mac);
+  if (h.length < 6) return false;
+  const b0 = (parseInt(h.slice(0, 2), 16) & ~0x02).toString(16).padStart(2, '0').toUpperCase();
+  return VIRTUAL_MAC_PREFIXES.includes(b0 + h.slice(2, 6));
+}
+
+/**
+ * LAN-reachable base URLs for THIS host (what agents on other machines must use).
+ * Skips loopback, internal, link-local (169.254/16) and non-IPv4. Private-range
+ * addresses sort first; result is deterministic. Inject `ifaces` in tests.
+ */
+export function getLanUrls(port: number, ifaces?: NodeJS.Dict<os.NetworkInterfaceInfo[]>): { urls: LanUrl[]; primary: string } {
+  const nets = ifaces ?? os.networkInterfaces();
+  const seen = new Set<string>();
+  const urls: LanUrl[] = [];
+  const virtual = new Map<string, boolean>();
+  for (const [name, addrs] of Object.entries(nets)) {
+    for (const a of addrs || []) {
+      if (!a || (a as any).family !== 'IPv4' || a.internal) continue;
+      const ip = a.address;
+      if (!ip || ip.startsWith('127.') || ip.startsWith('169.254.') || ip === '0.0.0.0') continue;
+      if (seen.has(ip)) continue;
+      seen.add(ip);
+      if (!virtual.has(ip)) virtual.set(ip, isVirtualNic(name, (a as any).mac || ''));
+      urls.push({ url: `http://${ip}:${port}`, ip, iface: name });
+    }
+  }
+  // Rank: physical NICs first (agents live on real LANs, not host-only/virtual
+  // switches), then private-range addresses. Stable otherwise.
+  const rank = (u: LanUrl) => (virtual.get(u.ip) ? 0 : 2) + (isPrivateIpv4(u.ip) ? 1 : 0);
+  urls.sort((x, y) => rank(y) - rank(x));
+  const primary = urls[0]?.url || `http://localhost:${port}`;
+  return { urls, primary };
+}
+
+export function backendPort(): number {
+  const p = parseInt(process.env.PORT || '3001', 10);
+  return Number.isNaN(p) ? 3001 : p;
+}
+
+/**
+ * Resolve the server base URL to bake into agent install scripts.
+ * Explicit ?serverUrl= wins. Otherwise the request Host is used — EXCEPT when
+ * it is a loopback name (localhost/127.x/::1), which no other machine can
+ * reach; in that case fall back to this host's primary LAN URL.
+ */
+export function resolveServerUrl(req: { protocol: string; get: (h: string) => string | undefined; query: any }, port?: number): string {
+  const explicit = typeof req.query?.serverUrl === 'string' ? req.query.serverUrl.trim() : '';
+  if (explicit) return explicit.replace(/\/$/, '');
+  const p = port ?? backendPort();
+  const host = (req.get('host') || '').split(':')[0].toLowerCase().replace(/^\[|\]$/g, '');
+  const loopback = host === '' || host === 'localhost' || host === '127.0.0.1' || host === '::1' || host.startsWith('127.');
+  if (!loopback && host) {
+    const proto = req.protocol || 'http';
+    return `${proto}://${host}:${p}`;
+  }
+  return getLanUrls(p).primary;
+}
