@@ -36,7 +36,7 @@ describe("Task 8 — report real MTTR/trends/compliance (F11 §22)", () => {
         tenantId: 't_default',
         deviceId: 'dev_001',
         vulnerabilityId: 'v_001',
-        vulnerability: { cveId: 'CVE-2024-38193', cvss: 9.8, kev: true, description: 'test' },
+        vulnerability: { cveId: 'CVE-2099-03819', cvss: 9.8, kev: true, description: 'test' },
         status: 'verified_fixed',
         riskScore: 95,
         firstSeen: new Date(now - h * 3600000).toISOString(),
@@ -66,8 +66,8 @@ describe("Task 8 — report real MTTR/trends/compliance (F11 §22)", () => {
     const devId = 'dev_mttr_' + Math.random().toString(36).slice(2, 6);
     const dev = await prisma.device.create({ data: { id: devId, tenantId: tenant.id, hostname: 'mttr-e2e', os: 'Linux', osVersion: '22.04', arch: 'x64', criticality: 3 } as any }).catch(() => null);
     expect(dev).toBeTruthy();
-    let vuln = await prisma.vulnerability.findUnique({ where: { cveId: 'CVE-2024-38193' } });
-    if (!vuln) vuln = await prisma.vulnerability.create({ data: { cveId: 'CVE-2024-38193', cvss: 9.8, kev: true, description: 'test' } as any });
+    let vuln = await prisma.vulnerability.findUnique({ where: { cveId: 'CVE-2099-03819' } });
+    if (!vuln) vuln = await prisma.vulnerability.create({ data: { cveId: 'CVE-2099-03819', cvss: 9.8, kev: true, description: 'test' } as any });
     const mkDb = (h: number) => prisma.finding.create({ data: { tenantId: tenant!.id, deviceId: devId, vulnerabilityId: vuln!.id, status: 'verified_fixed', riskScore: 95, firstSeen: new Date(now - h * 3600000), lastSeen: new Date(now), slaDue: new Date(now + 86400000) } as any });
     const d1 = await mkDb(24);
     const d2 = await mkDb(72);
@@ -83,6 +83,12 @@ describe("Task 8 — report real MTTR/trends/compliance (F11 §22)", () => {
     } finally {
       await prisma.finding.deleteMany({ where: { id: { in: [d1.id, d2.id] } } }).catch(() => {});
       await prisma.device.deleteMany({ where: { hostname: 'mttr-e2e' } }).catch(() => {});
+      // sweep the reserved fixture vuln this test may have created
+      const fv = await prisma.vulnerability.findMany({ where: { cveId: 'CVE-2099-03819' }, select: { id: true } }).catch(() => [] as any[]);
+      if (fv.length) {
+        await prisma.finding.deleteMany({ where: { vulnerabilityId: { in: fv.map((x: any) => x.id) } } }).catch(() => {});
+        await prisma.vulnerability.deleteMany({ where: { id: { in: fv.map((x: any) => x.id) } } }).catch(() => {});
+      }
     }
   }, 20000);
 

@@ -142,8 +142,13 @@ fi
 rm -f "$DATA_DIR/.writetest"
 # Download to a .tmp file (atomic move only on success — never leave a truncated binary).
 DOWNLOAD_OK=0
+# --retry-all-errors needs curl >= 7.71 (Ubuntu 20.04 ships 7.68) — detect support.
+CURL_RETRY="--retry 3"
+if command -v curl &>/dev/null && curl --help 2>/dev/null | grep -q "retry-all-errors"; then
+  CURL_RETRY="$CURL_RETRY --retry-all-errors"
+fi
 if command -v curl &>/dev/null; then
-  if curl -fSL --retry 3 --retry-all-errors --connect-timeout 20 "$AGENT_URL" -o "$DATA_DIR/vmr-agent.tmp" 2>"$DATA_DIR/download.err"; then
+  if curl -fSL $CURL_RETRY --connect-timeout 20 "$AGENT_URL" -o "$DATA_DIR/vmr-agent.tmp" 2>"$DATA_DIR/download.err"; then
     DOWNLOAD_OK=1
   else
     echo "      curl failed:"

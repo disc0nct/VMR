@@ -110,7 +110,8 @@ describe("DELETE /devices/:id with agent uninstall", () => {
     const r = await request(app).get("/api/v1/agent/install.sh?token=T");
     expect(r.status).toBe(200);
     expect(r.text).toContain("vmr-agent.tmp");
-    expect(r.text).toContain("--retry-all-errors");
+    expect(r.text).toContain("CURL_RETRY"); // old-curl compat: --retry-all-errors only when supported
+    expect(r.text).toContain("retry-all-errors");
     expect(r.text).toContain("-lt 2000000");
     expect(r.text).toContain('rm -rf "$DATA_DIR/vmr-agent"');
     expect(r.text).toContain("Failed writing body");

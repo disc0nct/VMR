@@ -15,7 +15,7 @@ function bearer(role: string) {
 }
 
 async function createFinding(opts: { cve?: string; risk?: number; deviceId?: string; status?: string; group?: string } = {}) {
-  const cve = opts.cve || 'CVE-2024-3094';
+  const cve = opts.cve || 'CVE-2099-03094';
   const risk = opts.risk ?? 95;
   const status = opts.status || 'open';
   const deviceId = opts.deviceId || 'dev_001';
@@ -130,7 +130,7 @@ describe('vuln correlation', () => {
     expect(list[0].vulnerability.kev).toBe(true);
   });
   it('correlation matches xz', () => {
-    const v = { cveId: 'CVE-2024-3094', cvss: 10, kev: true };
+    const v = { cveId: 'CVE-2099-03094', cvss: 10, kev: true };
     const s = { name: 'xz-utils', version: '5.4.1' };
     const match = s.name.toLowerCase().includes('xz') && s.version < '5.4.5';
     expect(match).toBe(true);
@@ -141,7 +141,7 @@ describe('vuln correlation', () => {
 
 describe('findings triage & exclusion (F02/F03)', () => {
   it('triage dismisses and respects exclusion policy', async () => {
-    const f = await createFinding({ cve: 'CVE-2024-3094', risk: 95 });
+    const f = await createFinding({ cve: 'CVE-2099-03094', risk: 95 });
     const res = await request(app).post(`/api/v1/findings/${f.id}/triage`).set('Authorization', bearer('Operator')).send({ status: 'dismissed', dismissedReason: 'false positive per vendor' });
     expect(res.status).toBe(200);
     const list = await request(app).get('/api/v1/findings').set('Authorization', bearer('Analyst'));
@@ -165,17 +165,17 @@ describe('findings triage & exclusion (F02/F03)', () => {
   });
 
   it('triage requires dismissedReason when dismissing', async () => {
-    const f = await createFinding({ cve: 'CVE-2024-3095', risk: 60 });
+    const f = await createFinding({ cve: 'CVE-2099-03095', risk: 60 });
     const res = await request(app).post(`/api/v1/findings/${f.id}/triage`).set('Authorization', bearer('Operator')).send({ status: 'dismissed' });
     expect(res.status).toBe(400);
     await cleanupFinding(f.id);
   });
 
   it('Analyst can triage but only Operator can dismiss (RoleGate)', async () => {
-    const f1 = await createFinding({ cve: 'CVE-2024-3096', risk: 70 });
+    const f1 = await createFinding({ cve: 'CVE-2099-03096', risk: 70 });
     const r1 = await request(app).post(`/api/v1/findings/${f1.id}/triage`).set('Authorization', bearer('Analyst')).send({ status: 'triaged' });
     expect(r1.status).toBe(200);
-    const f2 = await createFinding({ cve: 'CVE-2024-3097', risk: 71 });
+    const f2 = await createFinding({ cve: 'CVE-2099-03097', risk: 71 });
     const r2 = await request(app).post(`/api/v1/findings/${f2.id}/triage`).set('Authorization', bearer('Analyst')).send({ status: 'dismissed', dismissedReason: 'try dismiss as analyst' });
     expect(r2.status).toBe(403);
     const r3 = await request(app).post(`/api/v1/findings/${f2.id}/triage`).set('Authorization', bearer('Operator')).send({ status: 'dismissed', dismissedReason: 'operator dismiss ok' });
@@ -185,8 +185,8 @@ describe('findings triage & exclusion (F02/F03)', () => {
   });
 
   it('GET findings respects filters: kev, risk_min, q, group, status and KEV-first sort', async () => {
-    const fKevHigh = await createFinding({ cve: 'CVE-2024-38193', risk: 96, group: 'servers' }); // KEV true per seed vulns
-    const fNonKevLow = await createFinding({ cve: 'CVE-2024-21412', risk: 30, group: 'workstations' });
+    const fKevHigh = await createFinding({ cve: 'CVE-2099-03819', risk: 96, group: 'servers' }); // KEV true per test-created vuln
+    const fNonKevLow = await createFinding({ cve: 'CVE-2099-02141', risk: 30, group: 'workstations' });
     // KEV filter
     const kevOnly = await request(app).get('/api/v1/findings?kev=true').set('Authorization', bearer('Analyst'));
     expect(kevOnly.body.findings.every((x: any) => x.vulnerability.kev === true)).toBe(true);
@@ -194,8 +194,8 @@ describe('findings triage & exclusion (F02/F03)', () => {
     const highOnly = await request(app).get('/api/v1/findings?risk_min=90').set('Authorization', bearer('Analyst'));
     expect(highOnly.body.findings.every((x: any) => x.riskScore >= 90)).toBe(true);
     // q search
-    const qRes = await request(app).get('/api/v1/findings?q=CVE-2024-38193').set('Authorization', bearer('Analyst'));
-    expect(qRes.body.findings.some((x: any) => x.vulnerability.cveId === 'CVE-2024-38193')).toBe(true);
+    const qRes = await request(app).get('/api/v1/findings?q=CVE-2099-03819').set('Authorization', bearer('Analyst'));
+    expect(qRes.body.findings.some((x: any) => x.vulnerability.cveId === 'CVE-2099-03819')).toBe(true);
     // group filter – should at least filter correctly when provided (may be empty if no device group matches)
     const groupRes = await request(app).get('/api/v1/findings?group=servers').set('Authorization', bearer('Analyst'));
     // if findings have device relation, check they belong to servers or fallback array; just ensure endpoint handles param
@@ -216,5 +216,24 @@ describe('findings triage & exclusion (F02/F03)', () => {
     }
     await cleanupFinding(fKevHigh.id);
     await cleanupFinding(fNonKevLow.id);
+  });
+
+  afterAll(async () => {
+    // Sweep reserved CVE-2099-* fixtures + the shared test device so the DB
+    // stays scanner-only between runs (findings first — FK RESTRICT on vulns).
+    const dbOk = await isDbAvailable();
+    if (!dbOk) return;
+    try {
+      const fakeVulns: any[] = await prisma.vulnerability.findMany({
+        where: { cveId: { in: ['CVE-2099-03094', 'CVE-2099-03095', 'CVE-2099-03096', 'CVE-2099-03097', 'CVE-2099-02141', 'CVE-2099-03819'] } },
+        select: { id: true },
+      });
+      if (fakeVulns.length) {
+        const vids = fakeVulns.map((v: any) => v.id);
+        await prisma.finding.deleteMany({ where: { vulnerabilityId: { in: vids } } }).catch(() => {});
+        await prisma.vulnerability.deleteMany({ where: { id: { in: vids } } }).catch(() => {});
+      }
+      await prisma.device.delete({ where: { id: 'dev_001' } }).catch(() => {});
+    } catch {}
   });
 });

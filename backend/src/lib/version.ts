@@ -47,14 +47,44 @@ export function parseAliases(v: any): string[] {
 }
 
 /**
- * Data-driven match: software name contains any alias AND installed version < fixedVersion.
- * No fixedVersion → flag (version unknown = assume vulnerable, analyst triages).
+ * Data-driven match: software name matches an alias as WHOLE TOKENS (not loose
+ * substring) AND installed version < fixedVersion. No fixedVersion → flag
+ * (version unknown = assume vulnerable, analyst triages).
+ * Token matching kills false positives like alias "windows" hitting the KDE
+ * package "libkf5windowsystem-data" (substring hit). A name token also matches
+ * an alias when it is the alias + a pure-digit version suffix ("libssl1" ~ "libssl").
  */
+function nameTokens(s: string): string[] {
+  return String(s || '').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+}
+function tokenMatchesAlias(tok: string, alias: string): boolean {
+  if (tok === alias) return true;
+  // alias + digit suffix: "libssl1" matches "libssl", "httpd2" matches "httpd"
+  if (tok.startsWith(alias) && /^\d+$/.test(tok.slice(alias.length))) return true;
+  return false;
+}
+// Provenance tags written by scanner ingest (every trivy row gets alias "trivy").
+// They mark WHERE a CVE came from — they are not product names and must never
+// match software (otherwise the trivy package itself would hit every trivy CVE).
+const PROVENANCE_TAGS = new Set(['trivy', 'osquery']);
 export function matchesVuln(vuln: any, sw: { name: string; version: string }): boolean {
-  const name = String(sw.name || '').toLowerCase();
-  if (!name) return false;
-  const aliases = parseAliases(vuln);
-  const hit = aliases.some((a) => name.includes(a));
+  const toks = nameTokens(sw.name);
+  if (!toks.length) return false;
+  const aliases = parseAliases(vuln).filter((a) => !PROVENANCE_TAGS.has(a));
+  const hit = aliases.some((a) => {
+    const at = nameTokens(a);
+    if (!at.length) return false;
+    if (at.length === 1) return toks.some((t) => tokenMatchesAlias(t, at[0]));
+    // multi-token alias ("xz utils"): contiguous token run
+    for (let i = 0; i + at.length <= toks.length; i++) {
+      let ok = true;
+      for (let j = 0; j < at.length; j++) {
+        if (!tokenMatchesAlias(toks[i + j], at[j])) { ok = false; break; }
+      }
+      if (ok) return true;
+    }
+    return false;
+  });
   if (!hit) return false;
   if (!vuln.fixedVersion) return true;
   return isVersionLess(sw.version || '0', vuln.fixedVersion);

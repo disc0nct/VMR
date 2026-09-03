@@ -51,6 +51,16 @@ async function cleanupDevice(deviceId: string) {
     try { await prisma.remediationTask.deleteMany({ where: { deviceId } }); } catch {}
     try { await prisma.scan.deleteMany({ where: { deviceId } }); } catch {}
     try { await prisma.device.delete({ where: { id: deviceId } }); } catch {}
+    // Sweep the reserved CVE-2099-00463 fixture (its "openssl" alias can
+    // correlate onto REAL devices — findings first, vuln row is FK-referenced).
+    try {
+      const fv = await prisma.vulnerability.findMany({ where: { cveId: "CVE-2099-00463" }, select: { id: true } });
+      if (fv.length) {
+        const vids = fv.map((x: any) => x.id);
+        await prisma.finding.deleteMany({ where: { vulnerabilityId: { in: vids } } });
+        await prisma.vulnerability.deleteMany({ where: { id: { in: vids } } });
+      }
+    } catch {}
   }
 }
 
@@ -122,8 +132,8 @@ describe("verify endpoint (F08) — version >= fixedVersion", () => {
     try {
       await upsertSoftware(dev.id, { name: "openssl", version: "3.0.2" });
       // create vuln and finding
-      let vuln = await prisma.vulnerability.findUnique({ where: { cveId: "CVE-2024-4603" } });
-      if (!vuln) vuln = await prisma.vulnerability.create({ data: { cveId: "CVE-2024-4603", cvss: 7.5, kev: false, description: "OpenSSL", fixedVersion: "3.0.12", aliases: "openssl" } as any });
+      let vuln = await prisma.vulnerability.findUnique({ where: { cveId: "CVE-2099-00463" } });
+      if (!vuln) vuln = await prisma.vulnerability.create({ data: { cveId: "CVE-2099-00463", cvss: 7.5, kev: false, description: "OpenSSL", fixedVersion: "3.0.12", aliases: "openssl" } as any });
       else if (vuln.fixedVersion !== "3.0.12") await prisma.vulnerability.update({ where: { id: vuln.id }, data: { fixedVersion: "3.0.12" } });
       let tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
       const tenantId = tenant?.id || 't_default';
@@ -200,8 +210,8 @@ describe("verify endpoint (F08) — version >= fixedVersion", () => {
     const dev = await createDevice("srv-verify-02");
     try {
       await upsertSoftware(dev.id, { name: "openssl", version: "3.0.2" });
-      let vuln = await prisma.vulnerability.findUnique({ where: { cveId: "CVE-2024-4603" } });
-      if (!vuln) vuln = await prisma.vulnerability.create({ data: { cveId: "CVE-2024-4603", cvss: 7.5, kev: false, description: "OpenSSL", fixedVersion: "3.0.12", aliases: "openssl" } as any });
+      let vuln = await prisma.vulnerability.findUnique({ where: { cveId: "CVE-2099-00463" } });
+      if (!vuln) vuln = await prisma.vulnerability.create({ data: { cveId: "CVE-2099-00463", cvss: 7.5, kev: false, description: "OpenSSL", fixedVersion: "3.0.12", aliases: "openssl" } as any });
       let tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
       const tenantId = tenant?.id || 't_default';
       const isSqlite = (process.env.DATABASE_URL || '').startsWith('file:');
@@ -262,8 +272,8 @@ describe("verify endpoint (F08) — version >= fixedVersion", () => {
     try {
       // software initially present
       await upsertSoftware(dev.id, { name: "openssl", version: "3.0.2" });
-      let vuln = await prisma.vulnerability.findUnique({ where: { cveId: "CVE-2024-4603" } });
-      if (!vuln) vuln = await prisma.vulnerability.create({ data: { cveId: "CVE-2024-4603", cvss: 7.5, kev: false, description: "OpenSSL", fixedVersion: "3.0.12", aliases: "openssl" } as any });
+      let vuln = await prisma.vulnerability.findUnique({ where: { cveId: "CVE-2099-00463" } });
+      if (!vuln) vuln = await prisma.vulnerability.create({ data: { cveId: "CVE-2099-00463", cvss: 7.5, kev: false, description: "OpenSSL", fixedVersion: "3.0.12", aliases: "openssl" } as any });
       let tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
       const tenantId = tenant?.id || 't_default';
       const isSqlite = (process.env.DATABASE_URL || '').startsWith('file:');

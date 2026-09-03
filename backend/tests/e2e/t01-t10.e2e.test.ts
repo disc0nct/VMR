@@ -162,6 +162,9 @@ describe("T01-T10 E2E — PFE Gap Closure", () => {
   let linuxTaskId: string;
   let winTaskId: string;
   let rolloutDeviceId: string;
+  // Every device created mid-suite (T09 crit + T10 rollback) must be cleaned �
+  // a single var gets overwritten; track all in an array too.
+  const extraDeviceIds: string[] = [];
   let vuln4603: any;
   let vulnWin: any;
   let kevPolicyId: string | null = null;
@@ -170,16 +173,16 @@ describe("T01-T10 E2E — PFE Gap Closure", () => {
   const WIN_HOST = `win-vuln-e2e-${Date.now().toString(36).slice(-4)}`;
 
   beforeAll(async () => {
-    // Seed vulnerable vulns (CVE-2024-4603 KEV 9.8, fixed 3.0.14, alias openssl)
-    vuln4603 = await ensureVuln("CVE-2024-4603", {
+    // Seed vulnerable vulns (CVE-2099-00463 KEV 9.8, fixed 3.0.14, alias openssl)
+    vuln4603 = await ensureVuln("CVE-2099-00463", {
       cvss: 9.8,
       kev: true,
       description: "OpenSSL KEV 9.8 — fixture for T01",
       fixedVersion: "3.0.14",
-      aliases: "openssl,libssl,openssl,linux",
+      aliases: "openssl,libssl",
     });
     // Windows vuln with KB
-    vulnWin = await ensureVuln("CVE-2024-5000", {
+    vulnWin = await ensureVuln("CVE-2099-00500", {
       cvss: 9.8,
       kev: true,
       description: "Windows KB fixture for T02",
@@ -187,7 +190,7 @@ describe("T01-T10 E2E — PFE Gap Closure", () => {
       aliases: "windows,win32k,chrome,7zip",
     });
     // Also ensure windows KB vuln for alternative cve used in some checks
-    await ensureVuln("CVE-2024-38193", {
+    await ensureVuln("CVE-2099-03819", {
       cvss: 9.8,
       kev: true,
       description: "Windows Win32k Elevation",
@@ -210,7 +213,7 @@ describe("T01-T10 E2E — PFE Gap Closure", () => {
     expect([200, 201].includes(winRes.status)).toBe(true);
     winDeviceId = winRes.body.device.id;
 
-    // Post inventory for Linux with vulnerable openssl 3.0.2 + trivy CVE-2024-4603
+    // Post inventory for Linux with vulnerable openssl 3.0.2 + trivy CVE-2099-00463
     await request(app)
       .post(`/api/v1/devices/${linuxDeviceId}/inventory`)
       .set("Authorization", bearer("SuperAdmin"))
@@ -221,7 +224,7 @@ describe("T01-T10 E2E — PFE Gap Closure", () => {
         criticality: 4,
         collectors: {
           software: [{ name: "openssl", version: "3.0.2", vendor: "OpenSSL", cpe: "cpe:2.3:a:openssl:openssl:3.0.2" }],
-          trivy: [{ cve: "CVE-2024-4603", pkg: "openssl", installed: "3.0.2", fixed: "3.0.14", cvss: 9.8, severity: "CRITICAL", title: "OpenSSL KEV" }],
+          trivy: [{ cve: "CVE-2099-00463", pkg: "openssl", installed: "3.0.2", fixed: "3.0.14", cvss: 9.8, severity: "CRITICAL", title: "OpenSSL KEV" }],
         },
       });
 
@@ -235,13 +238,13 @@ describe("T01-T10 E2E — PFE Gap Closure", () => {
         arch: "x64",
         collectors: {
           software: [{ name: "Chrome", version: "120.0.0.0", vendor: "Google" }],
-          trivy: [{ cve: "CVE-2024-5000", pkg: "chrome", installed: "120.0.0.0", fixed: "KB5034441", cvss: 9.8, severity: "CRITICAL", title: "Windows KB" }],
+          trivy: [{ cve: "CVE-2099-00500", pkg: "chrome", installed: "120.0.0.0", fixed: "KB5034441", cvss: 9.8, severity: "CRITICAL", title: "Windows KB" }],
         },
       });
 
     // Fallback manual finding creation if inventory correlation didn't create (fallback mode)
     // Linux finding
-    const linuxF = await ensureFindingViaInventoryOrManual(linuxDeviceId, "CVE-2024-4603", vuln4603, {
+    const linuxF = await ensureFindingViaInventoryOrManual(linuxDeviceId, "CVE-2099-00463", vuln4603, {
       criticality: 4,
       softwareName: "openssl",
       softwareVersion: "3.0.2",
@@ -252,7 +255,7 @@ describe("T01-T10 E2E — PFE Gap Closure", () => {
     expect(linuxF).toBeTruthy();
     linuxFindingId = linuxF.id;
 
-    const winF = await ensureFindingViaInventoryOrManual(winDeviceId, "CVE-2024-5000", vulnWin, {
+    const winF = await ensureFindingViaInventoryOrManual(winDeviceId, "CVE-2099-00500", vulnWin, {
       criticality: 4,
       softwareName: "Chrome",
       softwareVersion: "120.0.0.0",
@@ -262,8 +265,8 @@ describe("T01-T10 E2E — PFE Gap Closure", () => {
     });
     // Fallback if winF not found, try alternative CVE 38193
     if (!winF) {
-      const altWinVuln = await ensureVuln("CVE-2024-38193", { cvss: 9.8, kev: true, fixedVersion: "KB5034441", aliases: "windows" });
-      const alt = await ensureFindingViaInventoryOrManual(winDeviceId, "CVE-2024-38193", altWinVuln, { criticality: 4, softwareName: "Windows", softwareVersion: "10.0.19045", hostname: WIN_HOST });
+      const altWinVuln = await ensureVuln("CVE-2099-03819", { cvss: 9.8, kev: true, fixedVersion: "KB5034441", aliases: "windows" });
+      const alt = await ensureFindingViaInventoryOrManual(winDeviceId, "CVE-2099-03819", altWinVuln, { criticality: 4, softwareName: "Windows", softwareVersion: "10.0.19045", hostname: WIN_HOST });
       winFindingId = alt?.id || winF?.id;
     } else {
       winFindingId = winF.id;
@@ -296,6 +299,25 @@ describe("T01-T10 E2E — PFE Gap Closure", () => {
           await prisma.remediationTask.deleteMany({ where: { deviceId: rolloutDeviceId } }).catch(() => {});
           await prisma.device.delete({ where: { id: rolloutDeviceId } }).catch(() => {});
         }
+        for (const did of extraDeviceIds) {
+          if (!did || did === rolloutDeviceId) continue;
+          await prisma.software.deleteMany({ where: { deviceId: did } }).catch(() => {});
+          await prisma.finding.deleteMany({ where: { deviceId: did } }).catch(() => {});
+          await prisma.remediationTask.deleteMany({ where: { deviceId: did } }).catch(() => {});
+          await prisma.scan.deleteMany({ where: { deviceId: did } }).catch(() => {});
+          await prisma.device.delete({ where: { id: did } }).catch(() => {});
+        }
+        // Reserved CVE-2099-* fixtures: sweep findings (they may have correlated
+        // onto REAL devices via the openssl alias) then the rows themselves �
+        // the catalog must stay scanner-only between runs.
+        const fakeVulns: any[] = await prisma.vulnerability.findMany({
+          where: { cveId: { in: ["CVE-2099-00463", "CVE-2099-00500", "CVE-2099-03819"] } }, select: { id: true },
+        }).catch(() => [] as any[]);
+        if (fakeVulns.length) {
+          const vids = fakeVulns.map((v: any) => v.id);
+          await prisma.finding.deleteMany({ where: { vulnerabilityId: { in: vids } } }).catch(() => {});
+          await prisma.vulnerability.deleteMany({ where: { id: { in: vids } } }).catch(() => {});
+        }
         // Remove test policy if created
         if (kevPolicyId) {
           await prisma.policy.delete({ where: { id: kevPolicyId } }).catch(() => {});
@@ -308,15 +330,15 @@ describe("T01-T10 E2E — PFE Gap Closure", () => {
     try { await prisma.$disconnect(); } catch {}
   });
 
-  it("T01 Détection CVE Linux — vulnerable openssl 3.0.2 inventory posted → finding exists (GET /findings?cve=CVE-2024-4603 has 1)", async () => {
-    const res = await request(app).get("/api/v1/findings?cve=CVE-2024-4603").set("Authorization", bearer("Analyst"));
+  it("T01 Détection CVE Linux — vulnerable openssl 3.0.2 inventory posted → finding exists (GET /findings?cve=CVE-2099-00463 has 1)", async () => {
+    const res = await request(app).get("/api/v1/findings?cve=CVE-2099-00463").set("Authorization", bearer("Analyst"));
     expect(res.status).toBe(200);
     expect(Array.isArray(res.body.findings)).toBe(true);
     // Filter to our device
-    const mine = res.body.findings.filter((f: any) => f.deviceId === linuxDeviceId || f.vulnerability.cveId === "CVE-2024-4603");
+    const mine = res.body.findings.filter((f: any) => f.deviceId === linuxDeviceId || f.vulnerability.cveId === "CVE-2099-00463");
     expect(mine.length).toBeGreaterThanOrEqual(1);
     const f = mine.find((x: any) => x.deviceId === linuxDeviceId) || mine[0];
-    expect(f.vulnerability.cveId).toBe("CVE-2024-4603");
+    expect(f.vulnerability.cveId).toBe("CVE-2099-00463");
     expect(f.deviceId).toBe(linuxDeviceId);
     linuxFindingId = f.id;
     // Also verify GET by device
@@ -337,9 +359,9 @@ describe("T01-T10 E2E — PFE Gap Closure", () => {
     expect(String(fixed || "")).toContain("KB5034441");
     winFindingId = winF.id;
 
-    // Also check cve query fallback for CVE-2024-5000 or 38193
-    const q1 = await request(app).get("/api/v1/findings?cve=CVE-2024-5000").set("Authorization", bearer("Analyst"));
-    const q2 = await request(app).get("/api/v1/findings?cve=CVE-2024-38193").set("Authorization", bearer("Analyst"));
+    // Also check cve query fallback for CVE-2099-00500 or 38193
+    const q1 = await request(app).get("/api/v1/findings?cve=CVE-2099-00500").set("Authorization", bearer("Analyst"));
+    const q2 = await request(app).get("/api/v1/findings?cve=CVE-2099-03819").set("Authorization", bearer("Analyst"));
     const hasWinKb = [...(q1.body.findings || []), ...(q2.body.findings || [])].some((f: any) => String(f.vulnerability?.fixedVersion || "").includes("KB5034441"));
     expect(hasWinKb).toBe(true);
   });
@@ -351,7 +373,7 @@ describe("T01-T10 E2E — PFE Gap Closure", () => {
     let f: any;
     if (res.status === 200 && res.body.finding) f = res.body.finding;
     else {
-      const list = await request(app).get(`/api/v1/findings?cve=CVE-2024-4603`).set("Authorization", bearer("Analyst"));
+      const list = await request(app).get(`/api/v1/findings?cve=CVE-2099-00463`).set("Authorization", bearer("Analyst"));
       f = list.body.findings.find((x: any) => x.id === linuxFindingId) || list.body.findings[0];
     }
     expect(f).toBeTruthy();
@@ -377,7 +399,7 @@ describe("T01-T10 E2E — PFE Gap Closure", () => {
   });
 
   it("T04 Patch Linux — POST /remediations pkg_update + AWX simulate → software 3.0.14 (version bump + success)", async () => {
-    const params = { pkg: "openssl", targetVersion: "3.0.14", cve: "CVE-2024-4603" };
+    const params = { pkg: "openssl", targetVersion: "3.0.14", cve: "CVE-2099-00463" };
     const createRes = await request(app)
       .post("/api/v1/remediations")
       .set("Authorization", bearer("Operator"))
@@ -477,7 +499,7 @@ describe("T01-T10 E2E — PFE Gap Closure", () => {
   });
 
   it("T05 Patch Windows — patch_install + reboot flag (KB marked success)", async () => {
-    const params = { kb: "KB5034441", cve: "CVE-2024-5000", reboot: true };
+    const params = { kb: "KB5034441", cve: "CVE-2099-00500", reboot: true };
     const createRes = await request(app)
       .post("/api/v1/remediations")
       .set("Authorization", bearer("Operator"))
@@ -608,13 +630,13 @@ describe("T01-T10 E2E — PFE Gap Closure", () => {
     }
 
     // After verify, finding should be considered fixed: GET open findings should not contain it
-    const afterOpen = await request(app).get(`/api/v1/findings?cve=CVE-2024-4603&status=open`).set("Authorization", bearer("Analyst"));
+    const afterOpen = await request(app).get(`/api/v1/findings?cve=CVE-2099-00463&status=open`).set("Authorization", bearer("Analyst"));
     // Should have 0 open for that device
     const stillOpen = afterOpen.body.findings.filter((f: any) => f.id === linuxFindingId && f.status === "open");
     expect(stillOpen.length).toBe(0);
 
     // If we query without status, it may still appear but with verified_fixed
-    const all = await request(app).get("/api/v1/findings?cve=CVE-2024-4603").set("Authorization", bearer("Analyst"));
+    const all = await request(app).get("/api/v1/findings?cve=CVE-2099-00463").set("Authorization", bearer("Analyst"));
     const mineAll = all.body.findings.find((f: any) => f.id === linuxFindingId);
     if (mineAll) {
       expect(["verified_fixed", "verified"].includes(mineAll.status)).toBe(true);
@@ -634,7 +656,7 @@ describe("T01-T10 E2E — PFE Gap Closure", () => {
 
   it("T08 Échec precheck — freeDiskMb=10 → 423 (status=failed + audit precheck.failed)", async () => {
     // Create a fresh task for failure
-    const params = { pkg: "openssl", targetVersion: "3.0.15", cve: "CVE-2024-4603" };
+    const params = { pkg: "openssl", targetVersion: "3.0.15", cve: "CVE-2099-00463" };
     const createRes = await request(app)
       .post("/api/v1/remediations")
       .set("Authorization", bearer("Operator"))
@@ -720,6 +742,7 @@ describe("T01-T10 E2E — PFE Gap Closure", () => {
     const devRes = await request(app).post("/api/v1/devices").set("Authorization", bearer("SuperAdmin")).send({ hostname: critHost, os: "ubuntu", osVersion: "22.04", arch: "x64", criticality: 4, group: "servers" });
     const critDeviceId = devRes.body.device.id;
     rolloutDeviceId = critDeviceId; // reuse for cleanup
+    extraDeviceIds.push(critDeviceId);
 
     await request(app)
       .post(`/api/v1/devices/${critDeviceId}/inventory`)
@@ -729,7 +752,7 @@ describe("T01-T10 E2E — PFE Gap Closure", () => {
         osVersion: "22.04",
         collectors: {
           software: [{ name: "openssl", version: "3.0.2", vendor: "OpenSSL" }],
-          trivy: [{ cve: "CVE-2024-4603", pkg: "openssl", installed: "3.0.2", fixed: "3.0.14", cvss: 9.8, kev: true }],
+          trivy: [{ cve: "CVE-2099-00463", pkg: "openssl", installed: "3.0.2", fixed: "3.0.14", cvss: 9.8, kev: true }],
         },
       });
 
@@ -750,7 +773,7 @@ describe("T01-T10 E2E — PFE Gap Closure", () => {
     const taskRes = await request(app)
       .post("/api/v1/remediations")
       .set("Authorization", bearer("Operator"))
-      .send({ deviceId: critDeviceId, findingId: critFinding.id, action: "pkg_update", params: { pkg: "openssl", targetVersion: "3.0.14", cve: "CVE-2024-4603" } });
+      .send({ deviceId: critDeviceId, findingId: critFinding.id, action: "pkg_update", params: { pkg: "openssl", targetVersion: "3.0.14", cve: "CVE-2099-00463" } });
     expect([200, 201].includes(taskRes.status)).toBe(true);
     const kevTaskId = taskRes.body.task.id;
     expect(taskRes.body.task.status).toBe("pending_approval");
@@ -799,6 +822,7 @@ describe("T01-T10 E2E — PFE Gap Closure", () => {
       const devRes = await request(app).post("/api/v1/devices").set("Authorization", bearer("SuperAdmin")).send({ hostname: `rollback-e2e-${Math.random().toString(36).slice(2,4)}`, os: "ubuntu", osVersion: "22.04", criticality: 4 });
       const devId = devRes.body.device.id;
       rolloutDeviceId = devId;
+      extraDeviceIds.push(devId);
       // Ensure finding
       const v = vuln4603;
       let f = await manualCreateFindingMemory(devId, v, { criticality: 4 });
