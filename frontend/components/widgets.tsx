@@ -1,6 +1,7 @@
 "use client";
 import { LineChart, Line, ResponsiveContainer, XAxis, YAxis, Tooltip, Area, AreaChart, BarChart, Bar, PieChart, Pie, Cell } from "recharts";
 import Link from "next/link";
+import { EvidenceDiff as EvidenceDiffShared } from "./evidence-diff";
 import { useRole } from "./rbac";
 
 export function KpiCard({ label, value, trend, accent, foot }: { label: string; value: string; trend: string; accent: string; foot: string }) {
@@ -143,38 +144,12 @@ export function RemediationKanban({ tasks }: { tasks: any[] }) {
   );
 }
 
-export function EvidenceDiff({ evidence, preHash, postHash, preJson, postJson, attestationSig, hashValid }: { evidence?: any; preHash?: string; postHash?: string; preJson?: any; postJson?: any; attestationSig?: string; hashValid?: boolean }) {
-  // Allow both widget-style {evidence} and device-page style {preHash,postHash,...} plus evidence with preHash/postHash
+export function EvidenceDiff({ evidence, preHash, postHash, preJson, postJson, attestationSig, hashValid, hostname }: { evidence?: any; preHash?: string; postHash?: string; preJson?: any; postJson?: any; attestationSig?: string; hashValid?: boolean; hostname?: string }) {
+  // Delegate to the shared humanized component (components/evidence-diff.tsx)
+  // so the dashboard and device pages render one consistent, plain-English view
+  // instead of this widget's old raw-JSON/"REAL INVALID" duplicate.
   const ev = evidence || {};
-  const pHash = preHash || ev.preHash || ev.prePath;
-  const qHash = postHash || ev.postHash || ev.postPath;
-  const pJson = preJson || ev.preJson;
-  const qJson = postJson || ev.postJson;
-  const sig = attestationSig || ev.attestationSig || ev.attestation;
-  const valid = hashValid ?? ev.verified ?? ev.hashValid;
-  const hasReal = !!(pHash && qHash) || !!(pJson && qJson);
-  if (!hasReal) {
-    return (
-      <div className="border border-[var(--border-default)] rounded-lg bg-[var(--bg-surface)] p-4">
-        <div className="text-sm font-semibold">EVIDENCE DIFF — SIGNATURE</div>
-        <div className="mono text-xs text-text-muted mt-1">No evidence yet — run a remediation (approve → execute → verify) to generate before/after hash attestation</div>
-        <div className="mt-3 mono text-xs text-text-muted bg-[var(--bg-app)] border border-dashed border-[var(--border-default)] rounded p-3 text-center">Real evidence from DB will appear here</div>
-      </div>
-    );
-  }
-  const pre = pHash || (pJson ? JSON.stringify(pJson).slice(0,30) : '—');
-  const post = qHash || (qJson ? JSON.stringify(qJson).slice(0,30) : '—');
-  return (
-    <div className="border border-[var(--accent)]/20 rounded-lg bg-[var(--accent)]/5 p-4">
-      <div className="text-sm font-semibold">EVIDENCE DIFF — SIGNATURE <span className="mono text-xs bg-[var(--accent)] text-white px-1 rounded">REAL</span> {valid !== undefined && <span className={`mono text-xs px-1 rounded ${valid ? 'bg-[var(--accent)] text-white' : 'bg-[var(--danger)] text-white'}`}>{valid ? 'VALID' : 'INVALID'}</span>}</div>
-      <div className="mono text-xs text-text-muted mt-1">Before/after with hash attestation — task {ev.taskId || '—'}</div>
-      <div className="mt-3 grid grid-cols-2 gap-2 mono text-xs">
-        <div className="rounded bg-[var(--bg-app)] border border-[var(--border-default)] p-2"><div className="text-text-muted">BEFORE</div><div className="mt-1 break-all">{pJson ? JSON.stringify(pJson).slice(0,60) : pre} <span className="text-[var(--danger)]">vuln</span></div><div className="text-text-muted">{pHash ? String(pHash).slice(0,16)+'…' : ''}</div>{pJson && <pre className="mt-1 text-2xs bg-[var(--bg-code)] border border-[var(--border-default)] rounded p-1 overflow-auto max-h-[60px]">{JSON.stringify(pJson, null, 2).slice(0,200)}</pre>}</div>
-        <div className="rounded bg-[var(--bg-app)] border border-[var(--accent)]/30 p-2"><div className="text-[var(--accent)]">AFTER</div><div className="mt-1 break-all">{qJson ? JSON.stringify(qJson).slice(0,60) : post} <span className="text-[var(--accent)]">fixed</span></div><div className="text-text-muted">{qHash ? String(qHash).slice(0,16)+'… ✓ sig' : ''}</div>{qJson && <pre className="mt-1 text-2xs bg-[var(--bg-code)] border border-[var(--border-default)] rounded p-1 overflow-auto max-h-[60px]">{JSON.stringify(qJson, null, 2).slice(0,200)}</pre>}</div>
-      </div>
-      <div className="mono text-[11px] text-text-muted mt-2">attestation: {sig ? String(sig).slice(0,32)+'…' : '—'} {ev.taskId ? `• ${ev.taskId}` : ''} {valid !== undefined ? `• verified: ${String(valid)}` : ''}</div>
-    </div>
-  );
+  return <EvidenceDiffShared evidence={evidence} preHash={preHash} postHash={postHash} preJson={preJson} postJson={postJson} attestationSig={attestationSig} hashValid={hashValid} taskId={ev.taskId} hostname={hostname || ev.hostname} />;
 }
 
 export function SeverityMix({ findings }: { findings?: any[] }) {

@@ -12,6 +12,8 @@ export interface EvidenceDiffProps {
   preHash?: string;
   postHash?: string;
   verified?: boolean;
+  taskId?: string;
+  hostname?: string;
 }
 
 function pick(...vals: any[]): any {
@@ -63,29 +65,47 @@ export function EvidenceDiff(props: EvidenceDiffProps) {
   const post: any = postJson ?? null;
   const ev: any = evidence ?? {};
 
-  const pkgName = pick(pre?.software?.name, pre?.package?.name, post?.software?.name, post?.package?.name, pre?.name, post?.name, ev.packageName, ev.software, ev.pkg);
-  const verBefore = pick(pre?.software?.version, pre?.package?.version, pre?.installedVersion, pre?.version, ev.versionBefore, ev.beforeVersion);
-  const verAfter = pick(post?.software?.version, post?.package?.version, post?.installedVersion, post?.version, ev.versionAfter, ev.afterVersion);
-  const cve = pick(pre?.cve, pre?.cveId, pre?.vulnerability?.cveId, post?.cve, post?.cveId, post?.vulnerability?.cveId, ev.cve, ev.cveId);
-  const host = pick(ev.hostname, ev.deviceHostname, pre?.hostname, post?.hostname, ev.deviceId, pre?.deviceId, post?.deviceId);
+  const pkgName = pick(pre?.software?.name, pre?.package?.name, post?.software?.name, post?.package?.name, pre?.name, post?.name, pre?.snapshot?.pkg, pre?.snapshot?.name, ev.packageName, ev.software, ev.pkg);
+  const verBefore = pick(pre?.software?.version, pre?.package?.version, pre?.installedVersion, pre?.version, post?.verification?.installedVersion, ev.versionBefore, ev.beforeVersion);
+  const verAfter = pick(post?.software?.version, post?.package?.version, post?.installedVersion, post?.version, post?.verification?.targetVersion, pre?.snapshot?.targetVersion, ev.versionAfter, ev.afterVersion);
+  const cve = pick(pre?.cve, pre?.cveId, pre?.vulnerability?.cveId, post?.cve, post?.cveId, post?.vulnerability?.cveId, post?.verification?.cve, pre?.finding?.cve, ev.cve, ev.cveId);
+  const host = pick(props.hostname, ev.hostname, ev.deviceHostname, pre?.hostname, post?.hostname, ev.deviceId, pre?.deviceId, post?.deviceId);
   const checkedAt = pick(ev.checkedAt, ev.verifiedAt, ev.createdAt, post?.checkedAt, post?.verifiedAt, post?.createdAt);
-  const method = pick(ev.method, ev.action, pre?.method, post?.method);
+  const method = pick(ev.method, ev.action, pre?.method, post?.method, post?.verification?.method);
 
   const verificationRaw = pick(post?.verification, ev.verification, ev.status, post?.status);
   const vNorm = String(verificationRaw ?? "").toLowerCase();
-  const explicitFixed = verificationRaw === true || ["ok", "verified", "fixed", "success", "passed", "true"].includes(vNorm);
-  const explicitOpen = verificationRaw === false || ["failed", "open", "vulnerable", "unfixed", "false"].includes(vNorm);
+  // The authoritative signal is the boolean `verified` flag the verify route
+  // stores (post.verified / evidence.verified). Version differences alone do
+  // NOT mean fixed — before 5.15.0-46 -> after 5.15.0-53 can equally mean
+  // "target was required but never installed".
+  const verifiedFlag = pick(post?.verified, ev.verified);
+  const explicitFixed = verifiedFlag === true || verificationRaw === true || ["ok", "verified", "fixed", "success", "passed", "true"].includes(vNorm);
+  const explicitOpen = verifiedFlag === false || verificationRaw === false || ["failed", "open", "vulnerable", "unfixed", "false"].includes(vNorm);
   const versionChanged = verBefore != null && verAfter != null && String(verBefore) !== String(verAfter);
-  const isFixed = explicitFixed || (!explicitOpen && (valid || versionChanged || !!changed && valid));
+  const isFixed = explicitFixed || (!explicitOpen && valid !== false && (valid || versionChanged));
+
+  // Humanize the attestation signature (agents don't hold signing keys — the
+  // server signs evidence pairs with its Ed25519 command key).
+  const sigStr = attestationSig ? String(attestationSig) : "";
+  const sigLabel = sigStr.startsWith("ed25519:")
+    ? "Signed by the server (Ed25519) — verifiable with the platform key"
+    : sigStr === "unsigned"
+      ? "No signature — hashes recorded only"
+      : sigStr.startsWith("stub_sig_")
+        ? "Legacy placeholder from an older build — hashes recorded, signature not cryptographic"
+        : sigStr
+          ? `Attestation: ${shortHash(sigStr, 24)}`
+          : "No attestation signature";
 
   return (
     <div className={`border rounded-lg p-4 ${valid ? "border-accent/30 bg-accent/5" : "border-vermilion/30 bg-vermilion/5"}`}>
       <div className="flex items-center justify-between gap-2">
-        <div className="text-sm font-semibold">Evidence diff — verification</div>
+        <div className="text-sm font-semibold">Evidence diff — verification{props.taskId ? <span className="mono text-2xs font-normal text-text-muted"> · task {String(props.taskId).slice(-8)}</span> : null}</div>
         {valid ? (
-          <span className="mono text-xs px-2 py-0.5 rounded font-bold bg-accent text-white">VALID</span>
+          <span className="mono text-xs px-2 py-0.5 rounded font-bold bg-accent text-white">FIXED</span>
         ) : (
-          <span className="mono text-xs px-2 py-0.5 rounded font-bold bg-vermilion text-white">INVALID</span>
+          <span className="mono text-xs px-2 py-0.5 rounded font-bold bg-vermilion text-white">NOT FIXED</span>
         )}
       </div>
 
@@ -123,7 +143,7 @@ export function EvidenceDiff(props: EvidenceDiffProps) {
         </div>
       </div>
       <div className="mono text-[11px] text-text-muted mt-2 break-all" title={attestationSig ? String(attestationSig) : "—"}>
-        attestation: {attestationSig ? shortHash(String(attestationSig), 32) : "—"}
+        Attestation: {sigLabel}
       </div>
 
       {/* Raw JSON, collapsed by default */}

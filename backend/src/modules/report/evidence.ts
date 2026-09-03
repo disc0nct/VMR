@@ -3,8 +3,22 @@ import fs from 'node:fs';
 import path from 'node:path';
 import pino from 'pino';
 import { sha256Json } from '../../lib/hash.js';
+import { signCommand } from '../../lib/pki.js';
 
 const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
+
+// Server-side attestation over an evidence hash pair. The agent has no signing
+// key by design (only the server does), so when it reports no signature the
+// server signs 'pre|post' with its Ed25519 command key. Verifiable by anyone
+// holding the server pubkey; replaces the old 'stub_sig_xxxx' placeholder.
+export function signEvidencePair(preHash: string, postHash: string): string {
+  try {
+    return signCommand(`sha256:${crypto.createHash('sha256').update(`${preHash}|${postHash}`).digest('hex').slice(0, 16)}`);
+  } catch (e) {
+    logger.warn({ err: String(e) }, 'evidence attestation signing failed — falling back to unsigned marker');
+    return 'unsigned';
+  }
+}
 
 // Resolve relative to the compiled module so runtime state always lands in
 // backend/data regardless of process.cwd() (see pki.ts defaultBackendRoot).
@@ -59,7 +73,10 @@ export async function storeEvidence(rec: EvidenceRecord): Promise<{ prePath: str
     postHash: rec.postHash || sha256Json(rec.postJson),
     changed: computedChanged,
     verified: computedVerified,
-    attestationSig: rec.attestationSig || 'stub_sig_' + sha256Json(rec.postJson).slice(7, 11),
+    // Real attestation: when the agent didn't sign the evidence itself, the
+    // SERVER signs the hash pair with its Ed25519 key (same key that signs
+    // commands) — verifiable, not a 'stub_sig_' placeholder.
+    attestationSig: rec.attestationSig || signEvidencePair(rec.preHash || sha256Json(rec.preJson), rec.postHash || sha256Json(rec.postJson)),
     createdAt: rec.createdAt,
     preJson: rec.preJson,
     postJson: rec.postJson,

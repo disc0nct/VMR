@@ -277,7 +277,7 @@ export default function Dashboard() {
     },
     evidence: {
       title: "Evidence", span2: true,
-      render: () => <EvidenceDiff evidence={evidence} />,
+      render: () => <EvidenceDiff evidence={evidence} hostname={devices.find((d: any) => d.id === (evidence?.deviceId || evidence?.device))?.hostname} />,
     },
   };
 
