@@ -21,6 +21,10 @@
   "engines": {
     "node": ">=20"
   },
+  "overrides": {
+    "glob": "^10.5.0",
+    "qs": "^6.16.0"
+  },
   "devDependencies": {
     "@vitest/coverage-v8": "^4.1.11"
   }
