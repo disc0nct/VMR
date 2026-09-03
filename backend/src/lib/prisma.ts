@@ -16,7 +16,8 @@ try {
   prisma.$connect()
     .then(() => {
       dbAvailable = true;
-      logger.info('Prisma connected');
+      // debug, not info: keeps `npx tsx src/seed.ts` and boot output clean (set LOG_LEVEL=debug to see)
+      logger.debug('Prisma connected');
     })
     .catch((e) => {
       logger.warn({ err: String(e).slice(0, 200) }, 'Prisma connect failed — falling back to in-memory stores (set DATABASE_URL and run migrations for production)');

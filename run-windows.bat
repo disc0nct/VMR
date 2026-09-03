@@ -3,23 +3,36 @@ REM VMR - Windows Native Run (no Docker, no WSL, no Linux, no Python)
 REM Requires: Node 20+, Go 1.21+ (only if building agent), Git
 REM All data stored locally in backend/prisma/dev.db (SQLite) + backend/data/evidence
 
+REM Quiet tooling: no audit/funding spam, no npm warnings, no Prisma update banner.
+REM Tool behavior itself is unchanged (loglevel=error only hides warnings, not errors).
+set CHECKPOINT_DISABLE=1
+set NPM_QUIET=--no-audit --no-fund --loglevel=error
+set VMR_TMPLOG=%TEMP%\vmr-setup.log
+
 echo === VMR Windows Native Start ===
 echo [1/5] Checking Node...
 node --version || (echo Node not found - install Node 20+ from https://nodejs.org && exit /b 1)
 
 echo [2/5] Installing dependencies (root + backend + frontend)...
-call npm install
-if errorlevel 1 exit /b 1
-call npm --prefix backend install
-if errorlevel 1 exit /b 1
-call npm --prefix frontend install
-if errorlevel 1 exit /b 1
+call npm install %NPM_QUIET%
+if errorlevel 1 (echo Root install FAILED && exit /b 1)
+call npm --prefix backend install %NPM_QUIET%
+if errorlevel 1 (echo Backend install FAILED && exit /b 1)
+call npm --prefix frontend install %NPM_QUIET%
+if errorlevel 1 (echo Frontend install FAILED && exit /b 1)
+echo   Dependencies ready
 
 echo [3/5] Setting up SQLite DB (docker-free, Windows native)...
 pushd backend
-call npx prisma generate --schema=prisma/schema.sqlite.prisma
-call npx prisma migrate dev --schema=prisma/schema.sqlite.prisma --name init --skip-seed
-call npx prisma generate --schema=prisma/schema.sqlite.prisma
+REM Prisma tips/banners go to a log shown only on failure
+call npx prisma generate --schema=prisma/schema.sqlite.prisma > "%VMR_TMPLOG%" 2>&1
+if errorlevel 1 (type "%VMR_TMPLOG%" & popd & echo Prisma client FAILED & exit /b 1)
+echo   Prisma client OK
+call npx prisma migrate dev --schema=prisma/schema.sqlite.prisma --name init --skip-seed > "%VMR_TMPLOG%" 2>&1
+if errorlevel 1 (type "%VMR_TMPLOG%" & popd & echo Migrations FAILED & exit /b 1)
+echo   Migrations OK
+call npx prisma generate --schema=prisma/schema.sqlite.prisma > "%VMR_TMPLOG%" 2>&1
+if errorlevel 1 (type "%VMR_TMPLOG%" & popd & echo Prisma client FAILED & exit /b 1)
 call npx tsx src/seed.ts
 if errorlevel 1 echo Seed warning - DB may already be seeded
 popd
@@ -27,9 +40,12 @@ popd
 echo [4/5] Building backend and frontend...
 pushd backend
 call npx tsc -p tsconfig.json
+if errorlevel 1 (popd & echo Backend build FAILED & exit /b 1)
 popd
+echo   Backend build OK
 pushd frontend
 call npm run build
+if errorlevel 1 (popd & echo Frontend build FAILED & exit /b 1)
 popd
 
 echo [5/5] Starting VMR (two windows will open)...
@@ -39,14 +55,14 @@ echo    Login:    admin@vmr.local / Admin123!  (also analyst/operator/auditor/vi
 echo.
 echo Opening backend in new window...
 start "VMR Backend" cmd /k "cd backend && npm run dev"
-timeout /t 3 /nobreak >nul
+timeout /t 20 /nobreak >nul
 echo Opening frontend in new window...
 start "VMR Frontend" cmd /k "cd frontend && npm run dev"
 
 echo.
 echo === VMR Running on Windows (no WSL) ===
 echo Backend logs in "VMR Backend" window, Frontend logs in "VMR Frontend" window.
-echo Test: open http://localhost:3000
+echo Tip: if health is not ready yet, wait ~60s for the first tsx compile, then open http://localhost:3000
 echo Agent: go build -o vmr-agent.exe ./agent/supervisor ^&^& vmr-agent.exe -config agent/supervisor/config.json
 echo Stop: close both windows or run stop-windows.bat
 pause
