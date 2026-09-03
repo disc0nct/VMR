@@ -51,7 +51,7 @@ export default function AuditPage() {
 
   return (
     <Shell active="/audit">
-      <PageHeader title="Audit Trail" subtitle="Immutable hash-chained event log — h_n = sha256(h_{n-1} || event)"
+      <PageHeader title="Audit Trail" subtitle="Immutable hash-chained event log — each entry seals the previous: hₙ = sha256(hₙ₋₁ ‖ event)"
         actions={
           <div className="flex items-center gap-2">
             {chainBadge}

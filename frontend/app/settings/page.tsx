@@ -201,7 +201,7 @@ export default function SettingsPage() {
                   ["MFA (TOTP)", "Setup via /auth/mfa/setup → scan QR → enable. Login requires 6-digit code when enabled."],
                   ["X.509 device certs", "Each agent gets a real certificate from the embedded VMR CA on enrollment."],
                   ["Ed25519 command signing", "Remediation commands are signed; agents verify with server pubkey (fail-closed)."],
-                  ["Hash-chained audit", "h_n = sha256(h_{n-1} || event). Tamper-evident, append-only."],
+                  ["Hash-chained audit", "Each entry seals the previous: hₙ = sha256(hₙ₋₁ ‖ event). Tamper-evident, append-only."],
                 ].map(([name, desc]) => (
                   <div key={name} className="py-2 border-b border-[var(--border-default)] last:border-0">
                     <div className="text-xs font-medium text-text-primary">{name}</div>
