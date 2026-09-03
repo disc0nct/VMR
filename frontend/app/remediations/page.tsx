@@ -101,6 +101,35 @@ export default function RemediationsPage() {
     return p || {};
   }
 
+  // Turn the server's verification evidence object into one plain-English
+  // sentence (+ whether it passed), covering every shape the verify route emits:
+  // version-compare, software-removed, no-finding, finding-missing, fallback.
+  function humanVerification(v: any): { text: string; ok: boolean | null } | null {
+    if (!v || typeof v !== "object") return null;
+    switch (v.method) {
+      case "version-compare": {
+        const ok = (typeof v.compare === "number" ? v.compare : -1) >= 0;
+        return ok
+          ? { ok: true, text: `Verified fixed — installed ${v.installedVersion} meets or exceeds the required ${v.targetVersion}.` }
+          : { ok: false, text: `Not fixed — installed ${v.installedVersion} is still older than the required ${v.targetVersion}. The command ran, but the host's package manager had no newer build of this package (kernel CVEs on Ubuntu ship as new versioned packages, not same-name upgrades).` };
+      }
+      case "software-removed": {
+        const name = v.evidenceSoftwareName || v.searchedPkg || "the package";
+        return v.softwareMissing
+          ? { ok: true, text: `Verified fixed — ${name} is no longer installed on the host.` }
+          : { ok: false, text: `Not fixed — ${name} is still installed on the host.` };
+      }
+      case "no-finding":
+        return { ok: null, text: "No finding is linked to this task, so there was nothing to re-check on the host." };
+      case "finding-missing":
+        return { ok: null, text: "The linked finding no longer exists (device removed or finding dismissed) — verification skipped." };
+      case "rescan":
+        return { ok: !!v.stillVulnerable ? false : true, text: v.stillVulnerable ? "A fresh scan still reports this CVE on the host." : "A fresh scan no longer reports this CVE — fixed." };
+      default:
+        return { ok: typeof v.verified === "boolean" ? v.verified : null, text: `Verification (${v.method || "unknown"}): ${JSON.stringify(v).slice(0, 160)}` };
+    }
+  }
+
   return (
     <Shell active="/remediations">
       <PageHeader
@@ -145,12 +174,17 @@ export default function RemediationsPage() {
                     const target = p.pkg || p.kb || p.name || p.service || p.key || "—";
                     const cve = (t.findingId && findingCve[t.findingId]) || p.cve || "";
                     const open = expanded === t.id;
+                    // "failed" after a clean exit + failed verification means NOT FIXED,
+                    // not "the command broke" — label it so operators don't retry blindly.
+                    const statusLabel = t.status === "failed" && rj && rj.exitCode === 0 && rj.verification
+                      ? "not fixed"
+                      : t.status.replace(/_/g, " ");
                     return (
                       <Fragment key={t.id}>
                       <tr className="hover:bg-surface-hover">
                         <td>
                           <button onClick={() => setExpanded(open ? null : t.id)} className="flex items-center gap-1.5" title="Toggle details">
-                            <Badge variant={STATUS_BADGE[t.status] || "neutral"}>{t.status.replace(/_/g, " ")}</Badge>
+                            <Badge variant={STATUS_BADGE[t.status] || "neutral"}>{statusLabel}</Badge>
                             {rj && <span className="mono text-2xs text-text-muted">{open ? "▾" : "▸"}</span>}
                           </button>
                         </td>
@@ -184,20 +218,47 @@ export default function RemediationsPage() {
                           </div>
                         </td>
                       </tr>
-                      {open && rj && (
+                      {open && rj && (() => {
+                        const ver = humanVerification(rj.verification);
+                        const cmdOk = rj.exitCode === 0;
+                        const summary = ver?.ok === false
+                          ? "The command ran on the host, but verification found the vulnerability is still there — the finding stays open."
+                          : ver?.ok === true
+                            ? "Command ran and verification confirmed the fix."
+                            : cmdOk
+                              ? "Command ran successfully on the host."
+                              : "The command failed on the host.";
+                        return (
                         <tr>
                           <td colSpan={7} className="bg-[var(--bg-app)]">
-                              <div className="mono text-2xs space-y-1 p-2">
-                                <div><span className="text-text-muted">exit code: </span><span className={rj.exitCode === 0 ? "text-teal-600 dark:text-teal-400" : "text-vermilion"}>{String(rj.exitCode ?? "—")}</span>
-                                  {rj.receivedAt && <span className="text-text-muted"> • reported {new Date(rj.receivedAt).toLocaleString()}</span>}</div>
-                                {rj.stdout && <pre className="whitespace-pre-wrap break-all text-text-secondary max-h-32 overflow-auto border border-[var(--border-default)] rounded p-2 bg-[var(--bg-surface)]">{String(rj.stdout).slice(0, 1500)}</pre>}
-                                {rj.verification && <div><span className="text-text-muted">verification: </span><span className="text-text-primary">{JSON.stringify(rj.verification).slice(0, 300)}</span></div>}
-                                <div><span className="text-text-muted">pre-hash: </span><span className="text-text-primary">{String(rj.preHash || "—").slice(0, 24)}</span>
-                                  <span className="text-text-muted"> • post-hash: </span><span className="text-text-primary">{String(rj.postHash || "—").slice(0, 24)}</span></div>
+                            <div className="text-xs space-y-2 p-2">
+                              <div className={`font-medium ${ver?.ok === false || !cmdOk ? "text-vermilion" : "text-teal-600 dark:text-teal-400"}`}>{summary}</div>
+                              <div className="mono text-2xs">
+                                <span className="text-text-muted">Agent report: </span>
+                                <span className={cmdOk ? "text-teal-600 dark:text-teal-400" : "text-vermilion"}>
+                                  {cmdOk ? "command completed successfully" : `command failed (exit ${rj.exitCode})`}
+                                </span>
+                                {rj.receivedAt && <span className="text-text-muted"> • reported {new Date(rj.receivedAt).toLocaleString()}</span>}
                               </div>
+                              {rj.stdout && (
+                                <div>
+                                  <div className="mono text-2xs text-text-muted mb-1">Output from the agent on the host:</div>
+                                  <pre className="whitespace-pre-wrap break-all text-2xs mono text-text-secondary max-h-32 overflow-auto border border-[var(--border-default)] rounded p-2 bg-[var(--bg-surface)]">{String(rj.stdout).slice(0, 1500)}</pre>
+                                </div>
+                              )}
+                              {ver && (
+                                <div className={`mono text-2xs ${ver.ok === true ? "text-teal-600 dark:text-teal-400" : ver.ok === false ? "text-vermilion" : "text-text-secondary"}`}>
+                                  Verification: {ver.text}
+                                </div>
+                              )}
+                              <div className="mono text-2xs text-text-muted">
+                                Before/after state fingerprints (tamper-evident): {String(rj.preHash || "—").slice(0, 20)}… → {String(rj.postHash || "—").slice(0, 20)}…
+                              </div>
+                            </div>
                           </td>
                         </tr>
-                      )}
+                        );
+                      })()}
                       </Fragment>
                     );
                   })}
