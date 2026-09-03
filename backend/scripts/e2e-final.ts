@@ -25,8 +25,8 @@ async function main() {
   T('2b sha256 fingerprint stored', /^[0-9a-f]{64}$/.test(enroll.json.certFingerprint || ''));
   T('2c agent received server pubkey (Ed25519 pin)', (enroll.json.serverPublicKey || '').length >= 40);
 
-  // 3 inventory -> alias correlation
-  await j('POST', `/agents/${did}/inventory`, { os: 'Windows', osVersion: '10.0.19045', arch: 'x64', hostname: 'FINAL-HOST-2', collectors: { software: [{ name: 'xz-utils', version: '5.4.1' }, { name: 'nginx', version: '1.18.0' }, { name: '7-Zip', version: '23.01' }] } });
+  // 3 inventory -> alias correlation (JWT identifies the operator acting for the device)
+  await j('POST', `/agents/${did}/inventory`, { os: 'Windows', osVersion: '10.0.19045', arch: 'x64', hostname: 'FINAL-HOST-2', collectors: { software: [{ name: 'xz-utils', version: '5.4.1' }, { name: 'nginx', version: '1.18.0' }, { name: '7-Zip', version: '23.01' }] } }, tk);
   const f = (await j('GET', `/findings?deviceId=${did}`)).json;
   T('3a correlation: exactly 2 vulns matched (data-driven aliases)', f.findings.length === 2, f.findings.map((x: any) => x.vulnerability.cveId).join(','));
   T('3b risk scored with real formula', f.findings.every((x: any) => x.riskScore >= 60 && x.riskScore <= 100));
@@ -42,14 +42,14 @@ async function main() {
   const di = await j('POST', `/remediations/${tid}/schedule`, { windowId: 'immediate' }, tk);
   T('4d dispatch -> dispatched', di.json.task?.status === 'dispatched');
 
-  // 5 heartbeat delivers signed command
-  const hb = (await j('POST', `/agents/${did}/heartbeat`, {})).json;
+  // 5 heartbeat delivers signed command (JWT identifies the operator acting for the device)
+  const hb = (await j('POST', `/agents/${did}/heartbeat`, {}, tk)).json;
   const cmd = hb.commands.find((c: any) => c.id === tid);
   T('5 heartbeat delivers Ed25519-signed command', !!cmd && /^ed25519:/.test(cmd.signature));
 
   // 6 agent result + new inventory -> real verify
   await j('POST', `/remediations/${tid}/result`, { exitCode: 0, stdout: 'upgraded 5.4.1->5.4.5', preHash: 'sha256:a', postHash: 'sha256:b' }, tk);
-  await j('POST', `/agents/${did}/inventory`, { os: 'Windows', osVersion: '10.0.19045', arch: 'x64', hostname: 'FINAL-HOST-2', collectors: { software: [{ name: 'xz-utils', version: '5.4.5' }, { name: 'nginx', version: '1.18.0' }] } });
+  await j('POST', `/agents/${did}/inventory`, { os: 'Windows', osVersion: '10.0.19045', arch: 'x64', hostname: 'FINAL-HOST-2', collectors: { software: [{ name: 'xz-utils', version: '5.4.5' }, { name: 'nginx', version: '1.18.0' }] } }, tk);
   const v = (await j('POST', `/remediations/${tid}/verify`, {}, tk)).json;
   T('6 REAL verification (version-compare)', v.verified === true, `method=${v.evidence?.method} installed=${v.evidence?.installedVersion} fixed=${v.evidence?.targetVersion}`);
 

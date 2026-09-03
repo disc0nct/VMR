@@ -81,7 +81,7 @@ This is an operations console, not a marketing site. The aesthetic is a security
 - Theme toggle: respects `prefers-color-scheme`, persists to localStorage, syncs across tabs, avoids FOUC via inline script in `<head>`.
 
 ## Technical Standards
-- **Stack:** Next.js 14 App Router, TypeScript strict, Tailwind 3.4 with the custom tokens in `tailwind.config.js`, Recharts for charts. Client components (`"use client"`) for anything interactive; server components for static shells.
+- **Stack:** Next.js 16 App Router, TypeScript strict, Tailwind 3.4 with the custom tokens in `tailwind.config.js`, Recharts for charts. Client components (`"use client"`) for anything interactive; server components for static shells.
 - **API wiring:** all fetches go to `NEXT_PUBLIC_API_URL` (default `http://localhost:3001/api/v1`), trailing slash stripped. Attach `Authorization: Bearer ${localStorage.vmr_token}` on every mutating call. On 401 → message with login link; on 403 → explain required role; on network error → backend-not-running hint.
 - **Auth state:** token + user JSON in localStorage (`vmr_token`, `vmr_user`), mirrored to a `vmr_token` cookie. Logout clears both, calls `POST /auth/logout`, reloads.
 - **Component hygiene:** one responsibility per component; shared widgets (KpiCard, FindingStream, RemediationKanban, EvidenceDiff, RiskBurndown, KevCountdown, ComplianceFooter) live in `components/widgets.tsx` and accept props — never hardcode data inside them. Callbacks for actions (`onRemediate(finding)`), not fetches inside leaf widgets.

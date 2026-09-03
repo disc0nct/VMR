@@ -2,6 +2,17 @@ import { Router } from 'express';
 import { dispatch, createJiraTicket, dispatchLog, getDispatchLogs } from './dispatcher.js';
 export const integrationRouter = Router();
 
+// URL guard: must parse via new URL() with http:/https: protocol + 2048 length cap
+function invalidWebhookUrl(v: any): boolean {
+  if (typeof v !== 'string' || !v.trim() || v.length > 2048) return true;
+  try {
+    const u = new URL(v);
+    return u.protocol !== 'http:' && u.protocol !== 'https:';
+  } catch {
+    return true;
+  }
+}
+
 export let webhooks: any[] = [
   { id: 'wh_001', url: 'https://siem.local/webhook', event: 'finding.created', enabled: true, secret: '***' },
   { id: 'wh_002', url: 'https://jira.local/rest/api/3/issue', event: 'ticket.created', enabled: true, secret: '***' },
@@ -20,8 +31,11 @@ const PROVIDERS = [
 
 integrationRouter.get('/webhooks', (_req, res) => res.json({ webhooks }));
 integrationRouter.post('/webhooks', (req, res) => {
-  const { url, event, secret } = req.body;
+  const { url, event, secret } = req.body ?? {};
   if (!url || !event) return res.status(400).json({ error: 'url and event required' });
+  if (invalidWebhookUrl(url)) return res.status(400).json({ error: 'url must be a valid http(s) URL (max 2048 chars)' });
+  if (typeof event !== 'string' || !event.trim()) return res.status(400).json({ error: 'event must be a non-empty string' });
+  if (secret !== undefined && typeof secret !== 'string') return res.status(400).json({ error: 'secret must be a string when provided' });
   const wh = { id: 'wh_' + Math.random().toString(36).slice(2,6), url, event, enabled: true, secret: secret ? '***' : undefined };
   webhooks.push(wh);
   res.status(201).json({ webhook: wh });
@@ -40,8 +54,14 @@ integrationRouter.post('/webhooks/:id/test', async (req, res) => {
 });
 
 integrationRouter.post('/ticketing/jira', async (req, res) => {
-  const { findingId, cve } = req.body;
+  const { findingId, cve } = req.body ?? {};
   if (!findingId && !cve) return res.status(400).json({ error: 'findingId or cve required' });
+  if (findingId !== undefined && (typeof findingId !== 'string' || !findingId.trim())) {
+    return res.status(400).json({ error: 'findingId must be a non-empty string' });
+  }
+  if (cve !== undefined && (typeof cve !== 'string' || !cve.trim())) {
+    return res.status(400).json({ error: 'cve must be a non-empty string' });
+  }
   const ticket = await createJiraTicket({ id: findingId || cve, cve });
   res.status(201).json({ ticket });
 });
@@ -137,6 +157,9 @@ integrationRouter.get('/:provider/test', async (req, res) => {
 integrationRouter.post('/:provider/dispatch', async (req, res) => {
   const provider = String(req.params.provider).toLowerCase();
   const event = req.body?.event || 'finding.created';
+  if (typeof event !== 'string' || !event.trim() || event.length > 256) {
+    return res.status(400).json({ error: 'event must be a non-empty string (max 256 chars)' });
+  }
   const payload = req.body?.payload || req.body?.data || { test: true, cve: 'CVE-2024-3094' };
   const format = req.body?.format || req.headers['x-vmr-format'] as string | undefined;
   try {
@@ -191,8 +214,9 @@ integrationRouter.get('/n8n/workflow', (_req, res) => {
 });
 
 integrationRouter.post('/n8n/test', async (req, res) => {
-  const url = req.body.url || process.env.N8N_WEBHOOK_URL;
+  const url = req.body?.url || process.env.N8N_WEBHOOK_URL;
   if (!url) return res.status(400).json({ error: 'url or N8N_WEBHOOK_URL env required' });
+  if (invalidWebhookUrl(url)) return res.status(400).json({ error: 'url must be a valid http(s) URL (max 2048 chars)' });
   const result = await dispatch('finding.created', { test: true, n8n: true, finding: { cve: 'CVE-2024-3094', risk: 84 } });
   // Also directly POST an HMAC-signed payload to the given n8n URL (skip stub check)
   const crypto = await import('node:crypto');

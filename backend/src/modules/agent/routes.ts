@@ -1,11 +1,9 @@
 import { Router } from 'express';
-import jwt from 'jsonwebtoken';
 import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 export const agentRouter = Router();
-const ENROLL_SECRET = process.env.ENROLL_TOKEN_SECRET || 'dev_enroll_secret_change_me';
 
 // Wazuh-like install scripts — served with token injection for one-liner install
 // Windows: powershell -ExecutionPolicy Bypass -Command "iwr -Uri http://vmr:3001/api/v1/agent/install.ps1?token=XXX -OutFile install.ps1; .\install.ps1"

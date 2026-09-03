@@ -2,6 +2,7 @@ import { Router } from 'express';
 import crypto from 'node:crypto';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb, parseJsonField, isSqliteUrl } from '../../lib/db.js';
+import { requireRole } from '../../middleware/auth.js';
 export const auditRouter = Router();
 
 // Fallback in-memory chain when DB not available — real chain is in Prisma (sqlite file:./dev.db or postgres)
@@ -206,7 +207,10 @@ function verifyChain(events: any[]): boolean {
   return true;
 }
 
-auditRouter.post('/', async (req, res) => {
+// Direct appends are SuperAdmin-only: no frontend UI calls POST /api/v1/audit
+// (audit page only GETs; server code uses appendAudit via import). Grep-verified
+// 2026-09-03: only backend e2e GETs + frontend text mentions matched /api/v1/audit.
+auditRouter.post('/', requireRole('SuperAdmin'), async (req, res) => {
   const { actorId, action, targetType, targetId, beforeJson, afterJson } = req.body;
   if (!action || !targetType) return res.status(400).json({ error: 'action and targetType required' });
   const entry = await appendAudit({ actorId, action, targetType, targetId, beforeJson, afterJson });

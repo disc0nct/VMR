@@ -6,7 +6,8 @@ import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { verifyTotp, generateMfaSecret, otpauthUrl } from '../../lib/totp.js';
 import { RateLimiterMemory } from 'rate-limiter-flexible';
 
-import { issueDeviceCert, signCommand, serverPublicKeyB64 } from '../../lib/pki.js';
+import { issueDeviceCert, serverPublicKeyB64 } from '../../lib/pki.js';
+import { authRequired } from '../../middleware/auth.js';
 
 export const authRouter = Router();
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
@@ -89,41 +90,47 @@ authRouter.post('/logout', async (req, res) => {
 });
 
 // --- MFA setup: returns secret + otpauth URL; must then be confirmed with a valid code ---
-authRouter.post('/mfa/setup', async (req, res) => {
+authRouter.post('/mfa/setup', async (req, res, next) => {
   const h = req.headers.authorization;
   if (!h?.startsWith('Bearer ')) return res.status(401).json({ error: 'Missing token' });
   let p: any; try { p = jwt.verify(h.slice(7), JWT_SECRET); } catch { return res.status(401).json({ error: 'Invalid token' }); }
-  const dbOk = await isDbAvailable();
-  if (!dbOk) return res.status(503).json({ error: 'MFA setup requires DB' });
-  const secret = generateMfaSecret();
-  await prisma.user.update({ where: { id: p.sub }, data: { mfaSecret: secret, mfaEnabled: false } });
-  res.json({ secret, otpauthUrl: otpauthUrl(secret, p.email) });
+  try {
+    const dbOk = await isDbAvailable();
+    if (!dbOk) return res.status(503).json({ error: 'MFA setup requires DB' });
+    const secret = generateMfaSecret();
+    await prisma.user.update({ where: { id: p.sub }, data: { mfaSecret: secret, mfaEnabled: false } });
+    res.json({ secret, otpauthUrl: otpauthUrl(secret, p.email) });
+  } catch (e) { next(e); }
 });
 
-authRouter.post('/mfa/enable', async (req, res) => {
+authRouter.post('/mfa/enable', async (req, res, next) => {
   const h = req.headers.authorization;
   if (!h?.startsWith('Bearer ')) return res.status(401).json({ error: 'Missing token' });
   let p: any; try { p = jwt.verify(h.slice(7), JWT_SECRET); } catch { return res.status(401).json({ error: 'Invalid token' }); }
-  const { code } = req.body;
-  const dbOk = await isDbAvailable();
-  if (!dbOk) return res.status(503).json({ error: 'MFA requires DB' });
-  const user = await prisma.user.findUnique({ where: { id: p.sub } });
-  if (!user?.mfaSecret) return res.status(400).json({ error: 'Run /mfa/setup first' });
-  if (!verifyTotp(user.mfaSecret, code)) return res.status(401).json({ error: 'Invalid code — check authenticator app' });
-  await prisma.user.update({ where: { id: p.sub }, data: { mfaEnabled: true } });
-  res.json({ ok: true, mfaEnabled: true });
+  try {
+    const { code } = req.body;
+    const dbOk = await isDbAvailable();
+    if (!dbOk) return res.status(503).json({ error: 'MFA requires DB' });
+    const user = await prisma.user.findUnique({ where: { id: p.sub } });
+    if (!user?.mfaSecret) return res.status(400).json({ error: 'Run /mfa/setup first' });
+    if (!verifyTotp(user.mfaSecret, code)) return res.status(401).json({ error: 'Invalid code — check authenticator app' });
+    await prisma.user.update({ where: { id: p.sub }, data: { mfaEnabled: true } });
+    res.json({ ok: true, mfaEnabled: true });
+  } catch (e) { next(e); }
 });
 
-authRouter.post('/mfa/disable', async (req, res) => {
+authRouter.post('/mfa/disable', async (req, res, next) => {
   const h = req.headers.authorization;
   if (!h?.startsWith('Bearer ')) return res.status(401).json({ error: 'Missing token' });
   let p: any; try { p = jwt.verify(h.slice(7), JWT_SECRET); } catch { return res.status(401).json({ error: 'Invalid token' }); }
-  const { password } = req.body;
-  const user: any = await findUserReal(p.email);
-  if (!user || !bcrypt.compareSync(password || '', user.passwordHash)) return res.status(401).json({ error: 'Password required to disable MFA' });
-  const dbOk = await isDbAvailable();
-  if (dbOk) await prisma.user.update({ where: { id: p.sub }, data: { mfaEnabled: false, mfaSecret: null } });
-  res.json({ ok: true, mfaEnabled: false });
+  try {
+    const { password } = req.body;
+    const user: any = await findUserReal(p.email);
+    if (!user || !bcrypt.compareSync(password || '', user.passwordHash)) return res.status(401).json({ error: 'Password required to disable MFA' });
+    const dbOk = await isDbAvailable();
+    if (dbOk) await prisma.user.update({ where: { id: p.sub }, data: { mfaEnabled: false, mfaSecret: null } });
+    res.json({ ok: true, mfaEnabled: false });
+  } catch (e) { next(e); }
 });
 
 authRouter.get('/me', async (req, res) => {
@@ -137,16 +144,23 @@ authRouter.get('/me', async (req, res) => {
   } catch { res.status(401).json({ error: 'Invalid token' }); }
 });
 
-// Enrollment: issues one-time enrollment token (for agent installer) and validates CSR flow (stub mTLS in prod)
-authRouter.post('/enroll-token', (req, res) => {
-  // requires auth in prod; stub allows generating token
+// Enrollment: issues one-time enrollment token (for agent installer). Requires a valid
+// user JWT (operators/dashboard mint installer tokens); agents enroll via POST /enroll.
+authRouter.post('/enroll-token', authRequired, (req, res) => {
   const token = jwt.sign({ scope: 'enroll', tenantId: (req.body?.tenantId || 't_default') }, ENROLL_SECRET, { expiresIn: '15m' });
   res.json({ enrollToken: token, serverUrl: process.env.SERVER_URL || 'https://vmr.local:3001', expiresIn: '15m' });
 });
 
+// Device identity fields must be non-empty strings (length-capped) when provided;
+// absent fields fall back to server defaults in the issuance flow below.
+function invalidEnrollField(v: any): boolean {
+  return v !== undefined && (typeof v !== 'string' || !v.trim() || v.length > 128);
+}
+
 authRouter.post('/enroll', async (req, res) => {
   const { enrollToken, csr, hostname, os, osVersion, arch, ipAddress } = req.body;
   if (!enrollToken || !csr) return res.status(400).json({ error: 'enrollToken and csr required' });
+  if ([hostname, os, osVersion, arch].some(invalidEnrollField)) return res.status(400).json({ error: 'hostname/os/osVersion/arch must be non-empty strings (max 128 chars)' });
   try {
     const payload: any = jwt.verify(enrollToken, ENROLL_SECRET);
     // Validate enroll token scope
@@ -224,6 +238,7 @@ authRouter.post('/', async (req, res) => {
   // Duplicate of /enroll for mount at /api/v1/enroll
   const { enrollToken, csr, hostname, os, osVersion, arch, ipAddress } = req.body;
   if (!enrollToken || !csr) return res.status(400).json({ error: 'enrollToken and csr required' });
+  if ([hostname, os, osVersion, arch].some(invalidEnrollField)) return res.status(400).json({ error: 'hostname/os/osVersion/arch must be non-empty strings (max 128 chars)' });
   try {
     const payload: any = jwt.verify(enrollToken, ENROLL_SECRET);
     if (payload.scope !== 'enroll') return res.status(401).json({ error: 'Invalid enroll token scope' });

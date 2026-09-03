@@ -17,6 +17,8 @@ agent/dist/
 backend/prisma/migrations
 backend/prisma/dev.db
 backend/prisma/dev.db-journal
+backend/prisma/dev.db-wal
+backend/prisma/dev.db-shm
 backend/data
 *.bak
 backend/package-lock.json

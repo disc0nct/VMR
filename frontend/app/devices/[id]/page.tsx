@@ -221,12 +221,12 @@ export default function DevicePage() {
               {findings.map((f: any) => (
                 <div key={f.id} className="border border-[var(--border-default)] rounded p-2 bg-bg-app">
                   <div className="mono text-xs flex gap-2 flex-wrap">
-                    <span className="font-semibold">{f.vulnerability.cveId}</span>
-                    {f.vulnerability.kev && <span className="bg-vermilion text-white px-1 rounded">KEV</span>}
+                    <span className="font-semibold">{f.vulnerability?.cveId ?? "—"}</span>
+                    {f.vulnerability?.kev && <span className="bg-vermilion text-white px-1 rounded">KEV</span>}
                     <span className="bg-[var(--bg-code)] border border-[var(--border-default)] px-1 rounded">risk {f.riskScore}</span>
                     <span className="border border-[var(--border-default)] px-1 rounded">{f.status}</span>
                   </div>
-                  <div className="text-xs mt-1">{f.vulnerability.description}</div>
+                  <div className="text-xs mt-1">{f.vulnerability?.description ?? "—"}</div>
                   <div className="mono text-[11px] text-text-muted mt-1">SLA {f.slaDue ? new Date(f.slaDue).toLocaleDateString() : "—"}</div>
                   <div className="mt-2">
                     <Button variant="ghost" onClick={() => fetchEvidence(f)}>

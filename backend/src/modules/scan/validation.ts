@@ -3,14 +3,10 @@
  * Pure helpers for targeted rescan, software before/after compare,
  * and verification that a vulnerability is fixed via semantic version compare.
  */
-import crypto from "node:crypto";
+import { sha256Json } from "../../lib/hash.js";
 import { isVersionLess, compareVersions } from "../../lib/version.js";
 
 export type Software = { name: string; version: string; cpe?: string; vendor?: string };
-
-function sha256Json(obj: any): string {
-  return "sha256:" + crypto.createHash("sha256").update(JSON.stringify(obj)).digest("hex");
-}
 
 export function diffSoftware(before: Software[], after: Software[]): { added: Software[]; removed: Software[]; updated: { before: Software; after: Software }[]; changed: boolean } {
   const beforeMap = new Map(before.map(s => [s.name.toLowerCase(), s]));

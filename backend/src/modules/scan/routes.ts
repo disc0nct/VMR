@@ -27,10 +27,23 @@ scanRouter.get('/', async (req, res) => {
 });
 
 scanRouter.post('/trigger', async (req, res) => {
-  const { deviceId, deviceIds, full } = req.body;
+  const { deviceId, deviceIds, full } = req.body ?? {};
+  if (deviceId !== undefined && (typeof deviceId !== 'string' || !deviceId.trim())) {
+    return res.status(400).json({ error: 'deviceId must be a non-empty string' });
+  }
+  if (deviceIds !== undefined && (!Array.isArray(deviceIds) || deviceIds.length === 0 || !deviceIds.every((d: any) => typeof d === 'string' && !!d.trim()))) {
+    return res.status(400).json({ error: 'deviceIds must be a non-empty array of non-empty strings' });
+  }
   const targets: string[] = deviceIds || (deviceId ? [deviceId] : []);
   if (targets.length === 0) return res.status(400).json({ error: 'deviceId or deviceIds required' });
   const data = await withDb(async () => {
+    // DB mode only: every target must exist, otherwise 404 (fallback memory mode keeps old behavior)
+    const missing: string[] = [];
+    for (const did of targets) {
+      const dev = await prisma.device.findUnique({ where: { id: did }, select: { id: true } });
+      if (!dev) missing.push(did);
+    }
+    if (missing.length) return { missing } as any;
     const created: any[] = [];
     for (const did of targets) {
       const scan: any = await prisma.scan.create({
@@ -59,6 +72,7 @@ scanRouter.post('/trigger', async (req, res) => {
     created.forEach((c: any) => { c.status = 'completed'; c.finishedAt = new Date(Date.now()+2000).toISOString(); c.reportHash = 'sha256:'+crypto.createHash('sha256').update(JSON.stringify({ deviceId: c.deviceId, full: c.full })).digest('hex').slice(0,16); });
     return { scans: created, source: 'fallback', message: `Triggered ${created.length} scan(s). Agents will report on next heartbeat.` };
   });
+  if ((data as any)?.missing) return res.status(404).json({ error: 'Unknown device(s)', missing: (data as any).missing });
   res.status(201).json(data);
 });
 

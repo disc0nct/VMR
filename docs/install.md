@@ -1,10 +1,10 @@
 # Installation — On-Prem & Windows-native (SQLite)
 
-> Cahier des charges §12 / §24 — installation, exploitation, sécurité. Palette/roles figés (§ Global Constraints). Version floors: Node 20, Prisma 5.14, Next 14.2+, Go 1.22, Ansible 2.16, AWX 24.
+> Cahier des charges §12 / §24 — installation, exploitation, sécurité. Palette/roles figés (§ Global Constraints). Version floors: Node 20, Prisma 5.22, Next 16.3.4, Go 1.25, Ansible 2.16, AWX 24.
 
 ## 1. Prérequis (version floors)
 
-- **Node ≥20**, **TypeScript 5.5**, **Prisma 5.14**, **Next 14.2+**, **Go 1.22** (agent), **Ansible 2.16**, **AWX 24** (optionnel, profile `lab-full`).
+- **Node ≥20**, **TypeScript 5.9**, **Prisma 5.22**, **Next 16.3.4** (React 19), **Go 1.25** (agent), **Ansible 2.16**, **AWX 24** (optionnel, profile `lab-full`).
 - **Windows-native:** pas de WSL, pas de Docker obligatoire pour `npm run dev` (SQLite fallback). `DATABASE_URL=file:./dev.db`, `prisma/schema.sqlite.prisma` (tous `Json` → `String` via `isSqliteUrl` guard).
 - **On-prem air-gapped:** `intel/import` vérifie `Ed25519` offline bundle (`X-VMR-Bundle-Signature`), prod rejette non signé sauf `VMR_ALLOW_UNSIGNED_BUNDLES=1`.
 
@@ -18,20 +18,19 @@ REM Option 2: PowerShell (health check)
 powershell -ExecutionPolicy Bypass -File .\run-windows.ps1
 ```
 
-**Ce que fait `run-windows.ps1`:**
-1. `npm install` (root + backend + frontend)
-2. `npx prisma generate --schema=prisma/schema.sqlite.prisma`
-3. `npx prisma migrate dev --schema=prisma/schema.sqlite.prisma --name init --skip-seed`
-4. `npx prisma generate --schema=prisma/schema.sqlite.prisma` (client SQLite)
-5. `npx tsx src/seed.ts` (tenant `default`, 5 users RBAC, 4 CVEs, policies, findings si `DEMO_SEED=1`)
-6. `npx tsc -p tsconfig.json` + `next build` (8 routes)
-7. Lance **backend** `http://localhost:3001/health` et **frontend** `http://localhost:3000` dans 2 fenêtres CMD
+**Ce que fait `run-windows.ps1` (5 étapes):**
+1. `[1/5]` Vérifie **Node** (`node --version`)
+2. `[2/5]` `npm install` (root + backend + frontend)
+3. `[3/5]` SQLite via `prisma/schema.sqlite.prisma`: `prisma generate` + `prisma migrate dev --name init --skip-seed` + `generate` (final) + `npx tsx src/seed.ts` (tenant `default`, 5 users RBAC, 4 CVEs, policies, findings si `DEMO_SEED=1`)
+4. `[4/5]` Build: `npx tsc -p tsconfig.json` (backend) + `next build` (frontend, 11 routes)
+5. `[5/5]` Lance **backend** `http://localhost:3001/health` et **frontend** `http://localhost:3000` dans 2 fenêtres CMD
 
 **Vérifier (nouveau PowerShell):**
 ```powershell
 Invoke-RestMethod http://localhost:3001/health | ConvertTo-Json
 Invoke-RestMethod http://localhost:3001/api/v1/findings | Select-Object -ExpandProperty stats
-# Login: admin@vmr.local / Admin123!  (analyst/operator/auditor/viewer)
+# Logins (seed): admin@vmr.local / Admin123!, analyst@vmr.local / Analyst123!, operator@vmr.local / Operator123!
+#                auditor@vmr.local / Auditor123!, viewer@vmr.local / Viewer123!
 ```
 
 **Arrêt:**

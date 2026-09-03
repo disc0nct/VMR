@@ -192,6 +192,15 @@ info "Building & starting stack (this can take a few minutes on first run)…"
 $DC up -d --build
 ok "Stack started"
 
+# ---------- 5b. ansible collections (patch playbooks) ----------
+info "Installing Ansible collections (for patch playbooks)…"
+if command -v ansible-galaxy >/dev/null 2>&1; then
+  ansible-galaxy collection install -r ansible/collections/requirements.yml
+  ok "Ansible collections installed"
+else
+  info "ansible-galaxy not found — skipping Ansible collections (install ansible to use patch playbooks)."
+fi
+
 # ---------- 6. wait for postgres ----------
 info "Waiting for Postgres to become ready…"
 for i in $(seq 1 60); do

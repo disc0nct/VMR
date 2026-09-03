@@ -54,7 +54,9 @@ func loadConfig(p string) Config {
 		return Config{ServerURL: "http://localhost:3001", DataDir: "./data"}
 	}
 	var c Config
-	_ = json.Unmarshal(b, &c)
+	if err := json.Unmarshal(b, &c); err != nil {
+		log.Printf("WARNING: corrupt config file %s: %v — using defaults", p, err)
+	}
 	if c.DataDir == "" {
 		c.DataDir = "./data"
 	}
@@ -870,7 +872,9 @@ func heartbeat(cfg Config, deviceID string) {
 			Signature   string                 `json:"signature"`
 		} `json:"commands"`
 	}
-	_ = json.Unmarshal(body, &res)
+	if err := json.Unmarshal(body, &res); err != nil {
+		log.Printf("heartbeat: ignoring malformed response: %v", err)
+	}
 	for _, cmd := range res.Commands {
 		if !allowList[cmd.Action] {
 			log.Printf("blocked action %s", cmd.Action)
@@ -882,20 +886,24 @@ func heartbeat(cfg Config, deviceID string) {
 				log.Printf("command %s signature INVALID — dropping", cmd.ID)
 				continue
 			}
-		} else {
-			log.Printf("WARNING: no serverPubKey configured — accepting unsigned command %s (configure after enroll)", cmd.ID)
+		} else if cmd.Action != "run_scan" {
+			// Fail closed: no server pubkey configured, so unsigned commands are
+			// refused. run_scan is harmless (inventory-only) and stays allowed
+			// for bootstrap visibility before enrollment completes.
+			log.Printf("command %s refused: no serverPubKey configured (fail-closed; only run_scan allowed unsigned)", cmd.ID)
+			continue
 		}
 		log.Printf("executing %s %v", cmd.Action, cmd.Params)
 		go execute(cfg, deviceID, cmd.Action, cmd.Params, cmd.ID)
 	}
 }
 
-func enroll(cfg Config) (string, string, string) {
+func enroll(cfg Config) (string, string, string, error) {
 	// Generate real RSA keypair + CSR (like Wazuh agent enrollment)
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		log.Printf("keygen fail: %v", err)
-		return "dev_stub", "", ""
+		return "dev_stub", "", "", nil
 	}
 	hostname, _ := os.Hostname()
 	template := &x509.CertificateRequest{
@@ -908,7 +916,7 @@ func enroll(cfg Config) (string, string, string) {
 	csrDER, err := x509.CreateCertificateRequest(rand.Reader, template, key)
 	if err != nil {
 		log.Printf("CSR create fail: %v", err)
-		return "dev_stub", "", ""
+		return "dev_stub", "", "", nil
 	}
 	csrPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER})
 	// JSON body: use json.Marshal for proper escaping (PEM newlines become \n in JSON, server unescapes them)
@@ -918,20 +926,20 @@ func enroll(cfg Config) (string, string, string) {
 	})
 	if err != nil {
 		log.Printf("json marshal: %v", err)
-		return "dev_stub", "", ""
+		return "dev_stub", "", "", nil
 	}
 	log.Printf("enrolling with real CSR (%d bytes)...", len(csrPEM))
 
 	resp, err := httpClient(cfg).Post(cfg.ServerURL+"/api/v1/enroll", "application/json", bytes.NewReader(bodyBytes))
 	if err != nil {
 		log.Printf("enroll fail: %v", err)
-		return "dev_stub", "", ""
+		return "dev_stub", "", "", nil
 	}
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode >= 300 {
 		log.Printf("enroll HTTP %d: %s", resp.StatusCode, truncate(string(b), 200))
-		return "dev_stub", "", ""
+		return "dev_stub", "", "", nil
 	}
 	var res struct {
 		DeviceId        string `json:"deviceId"`
@@ -943,17 +951,26 @@ func enroll(cfg Config) (string, string, string) {
 	_ = json.Unmarshal(b, &res)
 	if res.DeviceId == "" {
 		log.Printf("enroll: no deviceId in response")
-		return "dev_stub", "", ""
+		return "dev_stub", "", "", nil
 	}
 	// Save device private key + cert + CA chain + fingerprint for mTLS (hardened)
 	keyDER := x509.MarshalPKCS1PrivateKey(key)
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: keyDER})
-	_ = os.WriteFile(filepath.Join(cfg.DataDir, "device.key"), keyPEM, 0600)
+	if err := os.WriteFile(filepath.Join(cfg.DataDir, "device.key"), keyPEM, 0600); err != nil {
+		log.Fatalf("enroll: cannot persist device.key: %v — cannot proceed securely without key material", err)
+	}
+	var persistErr error
 	if res.DeviceCert != "" {
-		_ = os.WriteFile(filepath.Join(cfg.DataDir, "device.crt"), []byte(res.DeviceCert), 0600)
+		if err := os.WriteFile(filepath.Join(cfg.DataDir, "device.crt"), []byte(res.DeviceCert), 0600); err != nil {
+			log.Printf("enroll: ERROR persisting device.crt: %v", err)
+			persistErr = err
+		}
 	}
 	if res.CaChain != "" {
-		_ = os.WriteFile(filepath.Join(cfg.DataDir, "ca.crt"), []byte(res.CaChain), 0644)
+		if err := os.WriteFile(filepath.Join(cfg.DataDir, "ca.crt"), []byte(res.CaChain), 0644); err != nil {
+			log.Printf("enroll: ERROR persisting ca.crt: %v", err)
+			persistErr = err
+		}
 		// if CaPin not set, derive pin of CA for future pin verification (hex sha256 leaf Raw)
 		if cfg.CaPin == "" {
 			// try parse CA PEM to compute pin of first cert
@@ -964,16 +981,25 @@ func enroll(cfg Config) (string, string, string) {
 				// persist CaPin to config.json for next boots
 				cfg.CaPin = pin
 				if j, err := json.MarshalIndent(cfg, "", "  "); err == nil {
-					_ = os.WriteFile(filepath.Join(cfg.DataDir, "config.json"), j, 0600)
+					if err := os.WriteFile(filepath.Join(cfg.DataDir, "config.json"), j, 0600); err != nil {
+						log.Printf("enroll: ERROR persisting config.json: %v", err)
+						persistErr = err
+					}
 				}
 			}
 		}
 	}
 	if res.CertFingerprint != "" {
-		_ = os.WriteFile(filepath.Join(cfg.DataDir, "device_fingerprint"), []byte(res.CertFingerprint), 0600)
+		if err := os.WriteFile(filepath.Join(cfg.DataDir, "device_fingerprint"), []byte(res.CertFingerprint), 0600); err != nil {
+			log.Printf("enroll: ERROR persisting device_fingerprint: %v", err)
+			persistErr = err
+		}
 	}
 	log.Printf("enrolled as %s (fingerprint %s…)", res.DeviceId, res.CertFingerprint[:16])
-	return res.DeviceId, res.ServerPublicKey, res.CertFingerprint
+	if persistErr != nil {
+		return res.DeviceId, res.ServerPublicKey, res.CertFingerprint, fmt.Errorf("enroll persist failures: %w", persistErr)
+	}
+	return res.DeviceId, res.ServerPublicKey, res.CertFingerprint, nil
 }
 
 func selfUpdateCheck(cfg Config) {
@@ -1339,12 +1365,20 @@ func main() {
 		} else if cfg.EnrollToken != "" {
 			// Auto-enroll: no device_id file but we have a token — enroll now (plug & play)
 			log.Printf("auto-enrolling with token...")
-			deviceID, serverPub, _ = enroll(cfg)
-			_ = os.WriteFile(filepath.Join(cfg.DataDir, "device_id"), []byte(deviceID), 0600)
+			var enrollErr error
+			deviceID, serverPub, _, enrollErr = enroll(cfg)
+			if enrollErr != nil {
+				log.Printf("ERROR: enroll persist failures: %v", enrollErr)
+			}
+			if err := os.WriteFile(filepath.Join(cfg.DataDir, "device_id"), []byte(deviceID), 0600); err != nil {
+				log.Printf("ERROR: cannot persist device_id: %v", err)
+			}
 			if serverPub != "" {
 				cfg.ServerPubKey = serverPub
 				if j, err := json.MarshalIndent(cfg, "", "  "); err == nil {
-					_ = os.WriteFile(filepath.Join(cfg.DataDir, "config.json"), j, 0600)
+					if err := os.WriteFile(filepath.Join(cfg.DataDir, "config.json"), j, 0600); err != nil {
+						log.Printf("ERROR: cannot persist config.json: %v", err)
+					}
 				}
 			}
 		} else {

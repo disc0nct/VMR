@@ -12,6 +12,10 @@
 #
 # Global Constraints: Windows-native path keeps working (DATABASE_URL=file:./dev.db),
 # no hard dependency on S3/MinIO, lab services are optional.
+#
+# GVM co-deploy note: the gvm service sets DB_HOST=postgres, but this file defines
+# NO postgres service. Co-deploy the root postgres with the lab stack, e.g.:
+#   docker compose -f docker-compose.yml -f lab/docker-compose.lab.yml --profile lab-full up
 services:
   # Greenbone OpenVAS Scanner (GVM) — vulnerability detection
   gvm:
@@ -95,7 +99,8 @@ services:
       - OCS_DB_NAME=ocsweb
     ports:
       - "80:80"
-      - "443:443"
+      # Host 8443 (not 443): wazuh-dashboard already maps host 443->5601 above.
+      - "8443:443"
     volumes:
       - ocs_data:/var/lib/ocsinventory-reports
     depends_on:

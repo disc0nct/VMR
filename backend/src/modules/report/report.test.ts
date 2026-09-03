@@ -20,71 +20,69 @@ describe("Task 8 — report real MTTR/trends/compliance (F11 §22)", () => {
   });
 
   it("summary computes real MTTR as avg(verifiedAt - discoveredAt) for verified_fixed", async () => {
-    // Create two verified_fixed findings with known intervals: 24h and 72h => avg 48h
+    // Two verified_fixed findings with known intervals: 24h and 72h => pair avg 48h
     const now = Date.now();
-    const mk = (h: number) => ({
-      id: 'f_mttr_' + Math.random().toString(36).slice(2, 8),
-      tenantId: 't_default',
-      deviceId: 'dev_001',
-      vulnerabilityId: 'v_001',
-      vulnerability: { cveId: 'CVE-2024-38193', cvss: 9.8, kev: true, description: 'test' },
-      status: 'verified_fixed',
-      riskScore: 95,
-      firstSeen: new Date(now - h * 3600000).toISOString(),
-      lastSeen: new Date(now).toISOString(),
-      slaDue: new Date(now + 86400000).toISOString(),
-      evidenceJson: {},
-    });
-    const f1: any = mk(24);
-    const f2: any = mk(72);
     const { isDbAvailable, prisma } = await import("../../lib/prisma.js");
     const dbOk = await isDbAvailable();
-    let injected: any[] = [];
-    if (dbOk) {
-      // DB mode: inject via prisma on a throwaway device so summary reads them
-      let tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
-      if (!tenant) tenant = await prisma.tenant.create({ data: { name: 'default' } as any });
-      const devId = 'dev_mttr_' + Math.random().toString(36).slice(2, 6);
-      const dev = await prisma.device.create({ data: { id: devId, tenantId: tenant.id, hostname: 'mttr-e2e', os: 'Linux', osVersion: '22.04', arch: 'x64', criticality: 3 } as any }).catch(() => null);
-      if (dev) {
-        let vuln = await prisma.vulnerability.findUnique({ where: { cveId: 'CVE-2024-38193' } });
-        if (!vuln) vuln = await prisma.vulnerability.create({ data: { cveId: 'CVE-2024-38193', cvss: 9.8, kev: true, description: 'test' } as any });
-        const mkDb = async (h: number) => {
-          const firstSeen = new Date(now - h * 3600000);
-          const lastSeen = new Date(now);
-          return prisma.finding.create({ data: { tenantId: tenant!.id, deviceId: devId, vulnerabilityId: vuln!.id, status: 'verified_fixed', riskScore: 95, firstSeen, lastSeen, slaDue: new Date(now + 86400000) } as any });
-        };
-        const d1 = await mkDb(24);
-        const d2 = await mkDb(72);
-        injected = [d1.id, d2.id];
-      }
-    } else {
-      injected = [f1.id, f2.id];
-    }
-    // Inject into fallback memory (used when DB unavailable)
-    const origLen = memFindings.length;
-    memFindings.push(f1, f2);
-    try {
+    const getMttr = async () => {
       const s = await request(app).get("/api/v1/reports/summary").set("Authorization", bearer("Analyst"));
       expect(s.status).toBe(200);
-      const mttr = s.body.remediation.mttrHours;
-      expect(typeof mttr).toBe("number");
-      // Expected avg = (24+72)/2 = 48 — allow small delta for timing and rounding
-      if (dbOk) {
-        // DB mode: MTTR computed from ALL verified findings in DB — injected pair must pull avg toward 48.
-        // Assert it's a real computation (not the hardcoded 18) and within a plausible band around 48.
-        expect(mttr).not.toBe(18);
-        expect(Math.abs(mttr - 48)).toBeLessThan(25);
-      } else {
+      return s.body.remediation.mttrHours;
+    };
+    if (!dbOk) {
+      // Fallback-memory mode: isolated store, exact average assertable
+      const mk = (h: number) => ({
+        id: 'f_mttr_' + Math.random().toString(36).slice(2, 8),
+        tenantId: 't_default',
+        deviceId: 'dev_001',
+        vulnerabilityId: 'v_001',
+        vulnerability: { cveId: 'CVE-2024-38193', cvss: 9.8, kev: true, description: 'test' },
+        status: 'verified_fixed',
+        riskScore: 95,
+        firstSeen: new Date(now - h * 3600000).toISOString(),
+        lastSeen: new Date(now).toISOString(),
+        slaDue: new Date(now + 86400000).toISOString(),
+        evidenceJson: {},
+      });
+      const origLen = memFindings.length;
+      memFindings.push(mk(24), mk(72));
+      try {
+        const mttr = await getMttr();
+        expect(typeof mttr).toBe("number");
         expect(Math.abs(mttr - 48)).toBeLessThan(2);
+        expect(mttr).not.toBe(18);
+      } finally {
+        memFindings.splice(origLen, 2);
       }
-      expect(mttr).not.toBe(18);
+      return;
+    }
+    // DB mode: shared dev.db accumulates verified findings from e2e runs, so the
+    // global mean drifts. Assert the weighted-average law instead: measure BEFORE,
+    // inject a 24h+72h pair, measure AFTER — the mean must move toward 48.
+    const m0 = await getMttr();
+    expect(typeof m0).toBe("number");
+    let tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
+    if (!tenant) tenant = await prisma.tenant.create({ data: { name: 'default' } as any });
+    const devId = 'dev_mttr_' + Math.random().toString(36).slice(2, 6);
+    const dev = await prisma.device.create({ data: { id: devId, tenantId: tenant.id, hostname: 'mttr-e2e', os: 'Linux', osVersion: '22.04', arch: 'x64', criticality: 3 } as any }).catch(() => null);
+    expect(dev).toBeTruthy();
+    let vuln = await prisma.vulnerability.findUnique({ where: { cveId: 'CVE-2024-38193' } });
+    if (!vuln) vuln = await prisma.vulnerability.create({ data: { cveId: 'CVE-2024-38193', cvss: 9.8, kev: true, description: 'test' } as any });
+    const mkDb = (h: number) => prisma.finding.create({ data: { tenantId: tenant!.id, deviceId: devId, vulnerabilityId: vuln!.id, status: 'verified_fixed', riskScore: 95, firstSeen: new Date(now - h * 3600000), lastSeen: new Date(now), slaDue: new Date(now + 86400000) } as any });
+    const d1 = await mkDb(24);
+    const d2 = await mkDb(72);
+    try {
+      const m1 = await getMttr();
+      expect(typeof m1).toBe("number");
+      expect(m1).not.toBe(18);
+      // weighted mean of (old population, 24, 72) lies strictly between m0 and 48
+      const lo = Math.min(m0, 48) - 0.2; // 0.2 epsilon for 0.1 rounding on both reads
+      const hi = Math.max(m0, 48) + 0.2;
+      expect(m1).toBeGreaterThanOrEqual(lo);
+      expect(m1).toBeLessThanOrEqual(hi);
     } finally {
-      memFindings.splice(origLen, 2);
-      if (dbOk && injected.length) {
-        await prisma.finding.deleteMany({ where: { id: { in: injected } } }).catch(() => {});
-        await prisma.device.deleteMany({ where: { hostname: 'mttr-e2e' } }).catch(() => {});
-      }
+      await prisma.finding.deleteMany({ where: { id: { in: [d1.id, d2.id] } } }).catch(() => {});
+      await prisma.device.deleteMany({ where: { hostname: 'mttr-e2e' } }).catch(() => {});
     }
   }, 20000);
 

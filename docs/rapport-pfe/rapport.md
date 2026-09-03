@@ -1,7 +1,7 @@
 # Rapport PFE — Plateforme VMR : Gestion & Remédiation Automatisée des Vulnérabilités (On-Prem, Air-Gapped)
 
 > **Soutenance** — Juin 2026 — Cahier des charges v1.0 Août 2026 — §§14–24  
-> **Auteurs:** Équipe VMR — Stack: Node 20 / TypeScript 5.5 / Express 4.19 / Prisma 5.14 / Next 14.2 / Go 1.22 / Ansible 2.16 / AWX 24  
+> **Auteurs:** Équipe VMR — Stack: Node 20 / TypeScript 5.9 / Express 4.19 / Prisma 5.22 / Next 16.3.4 / Go 1.25 / Ansible 2.16 / AWX 24  
 > **Contraintes globales:** Windows sqlite String guard, air-gapped (Ed25519 bundle), palette/roles figés, audit hash-chain, version floors.
 
 ---
@@ -48,8 +48,8 @@
 ```
 ┌─────────────┐  enroll OTK (15m)  ┌──────────────┐  heartbeat?wait=25000  ┌─────────────┐
 │  Agent Go   │───────────────────▶│   Backend    │◀──────────────────────│  Frontend   │
-│ supervisor  │  inventory (trivy  │  Express 4   │  realtime push        │  Next 14    │
-│ zero-deps   │   + osquery)       │  Prisma 5.14 │  (pushCommands)       │  Tailwind   │
+│ supervisor  │  inventory (trivy  │  Express 4   │  realtime push        │  Next 16    │
+│ zero-deps   │   + osquery)       │  Prisma 5.22 │  (pushCommands)       │  Tailwind   │
 └─────────────┘                    └──────┬───────┘                       └─────────────┘
        │  wusa/apt/yum/snap                │  AWX bridge (triggerAwxJob)          │  EvidenceDiff
        │  certs/CIS collectors             │  CEF/SIEM/GLPI dispatch              │  Kanban/Burndown
@@ -62,7 +62,7 @@
 │ grafana     │                    └──────────────┘                       └─────────────┘
 ```
 
-**Tech stack floors:** Node 20, Prisma 5.14, Next 14.2+, Go 1.22, Ansible 2.16, AWX 24 (non downgradés).
+**Tech stack floors:** Node 20, Prisma 5.22, Next 16.3.4, Go 1.25, Ansible 2.16, AWX 24 (non downgradés).
 
 **Shéma lab (ASCII, réseau isolé `192.168.56.0/24` host-only Vagrant):**
 
@@ -232,7 +232,7 @@ Chaque playbook `check_mode` respecté → `dryRun=true` jamais muté.
 - **Idempotence:** `changed_when` + `check_mode` sur tous les playbooks, vérifié par `sign_playbooks.py --verify`.
 - **Audit:** `h_n = sha256(h_{n-1} || event)` recomputé à chaque `GET /audit`.
 - **TDD:** `t01-t10.e2e.test.ts` FAIL avant T01–T09 → PASS 10/10 après.
-- **Build:** `npx tsc -p tsconfig.json` + `next build` (8 routes) OK.
+- **Build:** `npx tsc -p tsconfig.json` + `next build` (11 routes) OK.
 - **Commit:** `feat(tests): T01-T10 e2e + install/runbook/rapport PFE bundle`.
 
 ---

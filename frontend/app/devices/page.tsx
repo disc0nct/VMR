@@ -30,12 +30,12 @@ export default function DevicesPage() {
                 <tbody>
                   {devices.map((d: any) => (
                     <tr key={d.id}>
-                      <td><a href={`/devices/${d.id}`} className="text-accent hover:underline mono font-medium">{d.hostname}</a></td>
+                      <td><Link href={`/devices/${d.id}`} className="text-accent hover:underline mono font-medium">{d.hostname}</Link></td>
                       <td className="text-text-secondary">{d.os} {d.osVersion}</td>
                       <td><Badge variant="neutral">{d.group}</Badge></td>
                       <td>{d.criticality >= 4 ? <Badge variant="danger">T{d.criticality}</Badge> : <Badge variant="neutral">T{d.criticality}</Badge>}</td>
                       <td>{d.certFingerprint ? <Badge variant="success">✓ {String(d.certFingerprint).slice(0, 12)}…</Badge> : <span className="text-text-muted text-2xs">none</span>}</td>
-                      <td className="text-text-muted text-2xs">{new Date(d.lastSeen).toLocaleString()}</td>
+                      <td className="text-text-muted text-2xs">{d.lastSeen ? new Date(d.lastSeen).toLocaleString() : "—"}</td>
                     </tr>
                   ))}
                 </tbody>

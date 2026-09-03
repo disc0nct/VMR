@@ -17,14 +17,14 @@ What it does (all Windows-native):
 1. `npm install` (root + backend + frontend) — no Linux
 2. SQLite at `backend/prisma/dev.db` via `prisma/schema.sqlite.prisma` (no postgres, no docker)
 3. `npx prisma migrate` + `npx tsx src/seed.ts` (default tenant + RBAC users + CVE intel; no demo hosts)
-4. `npx tsc` + `next build` (8 routes)
+4. `npx tsc` + `next build` (11 routes)
 5. Starts **backend** `http://localhost:3001/health` and **frontend** `http://localhost:3000` in two new CMD windows
 
 **Verify (in a new PowerShell):**
 ```powershell
 Invoke-RestMethod http://localhost:3001/health | ConvertTo-Json
 Invoke-RestMethod http://localhost:3001/api/v1/findings | Select-Object -ExpandProperty stats
-# Login: admin@vmr.local / Admin123!  (also analyst/operator/auditor/viewer)
+# Logins: admin@vmr.local / Admin123!, analyst@vmr.local / Analyst123!, operator@vmr.local / Operator123!, auditor@vmr.local / Auditor123!, viewer@vmr.local / Viewer123!
 ```
 **Stop:**
 ```bat
@@ -47,6 +47,8 @@ Default logins (seed):
 - admin@vmr.local / Admin123! (SuperAdmin)
 - analyst@vmr.local / Analyst123! (Analyst)
 - operator@vmr.local / Operator123! (Operator)
+- auditor@vmr.local / Auditor123! (Auditor)
+- viewer@vmr.local / Viewer123! (Viewer)
 
 ## API (on-prem)
 - POST /api/v1/auth/login (MFA-aware: totpCode when enabled) / logout (token revoked)

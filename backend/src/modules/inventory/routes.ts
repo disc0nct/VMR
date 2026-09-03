@@ -220,7 +220,7 @@ inventoryRouter.post('/:id/inventory', async (req, res) => {
           }
         }
         const trivyList = [...trivyMap.values()];
-        console.log(`[trivy] ${trivyList.length} unique CVEs from agent (raw: ${trivy.length})`);
+        if (process.env.LOG_LEVEL === 'debug') console.log(`[trivy] ${trivyList.length} unique CVEs from agent (raw: ${trivy.length})`);
 
         // 2. Batch-upsert Vulnerabilities (get existing ones first)
         const cveIds = trivyList.map((tv: any) => String(tv.cve).toUpperCase());
@@ -290,7 +290,7 @@ inventoryRouter.post('/:id/inventory', async (req, res) => {
         // createMany is atomic and much faster than individual creates
         if (newFindings.length) {
           await (prisma.finding as any).createMany({ data: newFindings });
-          console.log(`[trivy] created ${newFindings.length} new findings for ${updated.hostname} (${existingFindingSet.size} already known, ${trivyList.length} total CVEs)`);
+          if (process.env.LOG_LEVEL === 'debug') console.log(`[trivy] created ${newFindings.length} new findings for ${updated.hostname} (${existingFindingSet.size} already known, ${trivyList.length} total CVEs)`);
 
           // Single audit entry for the batch (not per-finding — 16K audit entries is wasteful)
           try {
@@ -421,31 +421,55 @@ inventoryRouter.post('/:id/heartbeat', async (req, res) => {
   res.json(result);
 });
 
+const createDeviceSchema = z.object({
+  hostname: z.string().optional(),
+  os: z.string().optional(),
+  osVersion: z.string().optional(),
+  arch: z.string().optional(),
+  criticality: z.number().min(1).max(4).optional(),
+  group: z.string().optional(),
+  ipAddress: z.string().optional(),
+});
+
 inventoryRouter.post('/', async (req, res) => {
+  const parsed = createDeviceSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: parsed.error.issues });
   const data = await withDb(async () => {
     const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
     const tenantId = tenant?.id || 't_default';
     const dev = await prisma.device.create({
       data: {
         tenantId,
-        hostname: req.body.hostname || `host-${Math.random().toString(36).slice(2,6)}`,
-        os: req.body.os || 'Windows',
-        osVersion: req.body.osVersion || '10.0',
-        arch: req.body.arch || 'x64',
-        criticality: req.body.criticality || 2,
-        group: req.body.group || 'default',
+        hostname: parsed.data.hostname || `host-${Math.random().toString(36).slice(2,6)}`,
+        os: parsed.data.os || 'Windows',
+        osVersion: parsed.data.osVersion || '10.0',
+        arch: parsed.data.arch || 'x64',
+        criticality: parsed.data.criticality || 2,
+        group: parsed.data.group || 'default',
         // certFingerprint stays null until real X.509 enrollment (POST /auth/enroll).
         // A fabricated fingerprint would make the mTLS middleware permanently reject
         // agent heartbeats for this device (fail-closed check requires a matching header).
       },
     });
-    if (req.body.ipAddress) {
-      await prisma.agent.create({ data: { deviceId: dev.id, version: '0.1.0', status: 'active', ipAddress: req.body.ipAddress } });
+    if (parsed.data.ipAddress) {
+      await prisma.agent.create({ data: { deviceId: dev.id, version: '0.1.0', status: 'active', ipAddress: parsed.data.ipAddress } });
     }
     return { device: dev, source: 'db' };
   }, async () => {
     const id = 'dev_' + Math.random().toString(36).slice(2, 8);
-    const dev = { id, tenantId: 't_default', lastSeen: new Date().toISOString(), group: 'default', ...req.body };
+    // Fallback store picks only known fields — never ...req.body
+    const dev: any = {
+      id,
+      tenantId: 't_default',
+      lastSeen: new Date().toISOString(),
+      hostname: parsed.data.hostname || `host-${id.slice(4, 8)}`,
+      os: parsed.data.os || 'Windows',
+      osVersion: parsed.data.osVersion || '10.0',
+      arch: parsed.data.arch || 'x64',
+      criticality: parsed.data.criticality || 2,
+      group: parsed.data.group || 'default',
+    };
+    if (parsed.data.ipAddress) dev.ipAddress = parsed.data.ipAddress;
     devices.push(dev);
     return { device: dev, source: 'fallback' };
   });

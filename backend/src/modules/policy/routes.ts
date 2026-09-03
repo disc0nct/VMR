@@ -58,11 +58,17 @@ policyRouter.post('/', async (req, res) => {
 });
 
 policyRouter.patch('/:id', async (req, res) => {
+  // Mass-assignment guard: only whitelisted fields are updatable
+  const body: any = req.body ?? {};
+  const patch: any = { updatedAt: new Date() };
+  if (body.name !== undefined) patch.name = body.name;
+  if (body.configJson !== undefined) patch.configJson = body.configJson;
+  if (body.enabled !== undefined) patch.enabled = body.enabled;
   const data = await withDb(async () => {
     const existing: any = await prisma.policy.findUnique({ where: { id: req.params.id } });
     if (!existing) return null;
     const isSqlite = isSqliteUrl();
-    const updateData: any = { ...req.body, updatedAt: new Date() };
+    const updateData: any = { ...patch };
     if (updateData.configJson && typeof updateData.configJson === 'object') {
       updateData.configJson = (isSqlite ? JSON.stringify(updateData.configJson) : updateData.configJson) as any;
     }
@@ -71,7 +77,7 @@ policyRouter.patch('/:id', async (req, res) => {
   }, async () => {
     const p = policies.find(x => x.id === req.params.id);
     if (!p) return null;
-    Object.assign(p, req.body, { updatedAt: new Date().toISOString() });
+    Object.assign(p, { ...patch, updatedAt: new Date().toISOString() });
     return { policy: p, source: 'fallback' };
   });
   if (!data) return res.status(404).json({ error: 'Not found' });
@@ -124,7 +130,16 @@ policyRouter.post('/:id/trigger', async (req, res) => {
 
   // Resolve playbook/vars from request or policy configJson
   const playbook = req.body.playbook || (found as any).configJson?.playbook || (found as any).configJson?.playbookFile || 'windows_patch.yml';
-  const limit = req.body.limit || req.body.vmr_limit || req.body.hostname || 'all';
+  const rawLimit = req.body.limit ?? req.body.vmr_limit ?? req.body.hostname;
+  // Never allow a silent all-fleet trigger: the policies UI never calls this endpoint,
+  // so no caller relies on the old default-'all'. An explicit limit is required, or an
+  // explicit { confirmAll: true } flag when targeting the whole fleet.
+  if (rawLimit === undefined || rawLimit === null || String(rawLimit).trim() === '' || String(rawLimit) === 'all') {
+    if (req.body.confirmAll !== true) {
+      return res.status(400).json({ error: 'Refusing fleet-wide trigger: provide an explicit limit or { confirmAll: true }' });
+    }
+  }
+  const limit = rawLimit === undefined || rawLimit === null || String(rawLimit).trim() === '' ? 'all' : String(rawLimit);
   const extraVars = req.body.extraVars || req.body.vars || (found as any).configJson?.extraVars || {};
   const templateId = req.body.templateId || (found as any).configJson?.templateId || process.env.AWX_TEMPLATE_ID || undefined;
 

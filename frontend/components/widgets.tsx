@@ -1,6 +1,6 @@
 "use client";
 import { LineChart, Line, ResponsiveContainer, XAxis, YAxis, Tooltip, Area, AreaChart } from "recharts";
-import { useRole, DisabledWithReason } from "./rbac";
+import { useRole } from "./rbac";
 
 export function KpiCard({ label, value, trend, accent, foot }: { label: string; value: string; trend: string; accent: string; foot: string }) {
   const accentClass = accent === "vermilion" ? "border-[var(--danger)]/50" : accent === "amber" ? "border-[var(--warning)]/40" : "border-[var(--accent)]/30";

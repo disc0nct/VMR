@@ -75,16 +75,16 @@ export default function ReportsPage() {
   const critData = summary?.distribution?.criticality ? Object.entries(summary.distribution.criticality).map(([k,v]) => ({ tier: `T${k}`, count: v as number })) : [];
 
   const kpiCards = summary ? [
-    ["Conformité %", `${summary.compliance.conformite ?? summary.compliance.slaCompliance}%`, "display text-xl font-bold text-accent"],
-    ["Critiques ouvertes", `${summary.findings.criticalOpen ?? summary.findings.critical}`, "display text-xl font-bold"],
-    ["Critiques corrigées", `${summary.findings.criticalFixed ?? summary.findings.fixed7d}`, "display text-xl font-bold text-accent"],
-    ["Taux auto", `${summary.remediation.autoRate}%`, "display text-xl font-bold"],
-    ["Succès playbooks", `${summary.remediation.playbookSuccessRate}%`, "display text-xl font-bold text-accent"],
-    ["MTTR", `${summary.remediation.mttrHours}h`, "display text-xl font-bold"],
-    ["Non conformes", `${summary.compliance.nonConformes}`, "display text-xl font-bold text-danger"],
-    ["Réapparition", `${summary.findings.reappeared ?? 0}`, "display text-xl font-bold"],
-    ["Détection→correction", `${summary.remediation.detectionToCorrectionHours ?? summary.remediation.mttrHours}h`, "display text-xl font-bold"],
-    ["Validation post", `${summary.remediation.validationRate}%`, "display text-xl font-bold text-accent"],
+    ["Conformité %", `${summary?.compliance?.conformite ?? summary?.compliance?.slaCompliance ?? "—"}%`, "display text-xl font-bold text-accent"],
+    ["Critiques ouvertes", `${summary?.findings?.criticalOpen ?? summary?.findings?.critical ?? "—"}`, "display text-xl font-bold"],
+    ["Critiques corrigées", `${summary?.findings?.criticalFixed ?? summary?.findings?.fixed7d ?? "—"}`, "display text-xl font-bold text-accent"],
+    ["Taux auto", `${summary?.remediation?.autoRate ?? "—"}%`, "display text-xl font-bold"],
+    ["Succès playbooks", `${summary?.remediation?.playbookSuccessRate ?? "—"}%`, "display text-xl font-bold text-accent"],
+    ["MTTR", `${summary?.remediation?.mttrHours ?? "—"}h`, "display text-xl font-bold"],
+    ["Non conformes", `${summary?.compliance?.nonConformes ?? "—"}`, "display text-xl font-bold text-danger"],
+    ["Réapparition", `${summary?.findings?.reappeared ?? 0}`, "display text-xl font-bold"],
+    ["Détection→correction", `${summary?.remediation?.detectionToCorrectionHours ?? summary?.remediation?.mttrHours ?? "—"}h`, "display text-xl font-bold"],
+    ["Validation post", `${summary?.remediation?.validationRate ?? "—"}%`, "display text-xl font-bold text-accent"],
   ] : [];
 
   return (
@@ -104,7 +104,7 @@ export default function ReportsPage() {
               ))}
             </div>
           ) : <Skeleton className="h-24" />}
-          {summary && <div className="mt-3 mono text-2xs text-text-muted">Risk {summary.riskScore} • SLA {summary.compliance.slaCompliance}% • CIS {summary.compliance.cisScore} • {summary.devices.total} hosts • {summary.findings.total} findings • MTTR {summary.remediation.mttrHours}h • auto {summary.remediation.autoRate}% • playbooks {summary.remediation.playbookSuccessRate}% • réapparition {summary.findings.reappeared}</div>}
+          {summary && <div className="mt-3 mono text-2xs text-text-muted">Risk {summary.riskScore} • SLA {summary?.compliance?.slaCompliance ?? "—"}% • CIS {summary?.compliance?.cisScore ?? "—"} • {summary?.devices?.total ?? "—"} hosts • {summary?.findings?.total ?? "—"} findings • MTTR {summary?.remediation?.mttrHours ?? "—"}h • auto {summary?.remediation?.autoRate ?? "—"}% • playbooks {summary?.remediation?.playbookSuccessRate ?? "—"}% • réapparition {summary?.findings?.reappeared ?? 0}</div>}
         </Card>
 
         {/* Burndown full-width */}
@@ -190,7 +190,7 @@ export default function ReportsPage() {
 
             {/* CIS benchmarks */}
             <Card title="CIS benchmarks">
-              {compliance ? compliance.cis.benchmarks.map((b: any) => (
+              {compliance ? (compliance?.cis?.benchmarks || []).map((b: any) => (
                 <div key={b.id} className="flex justify-between items-center py-1.5 border-b border-[var(--border-default)] last:border-0">
                   <span className="mono text-xs text-text-primary">{b.id}</span>
                   <span className={`text-xs font-mono ${b.passed / b.total > 0.8 ? "text-accent" : "text-amber-600 dark:text-amber-400"}`}>{b.passed}/{b.total}</span>
@@ -230,11 +230,11 @@ export default function ReportsPage() {
               ))}
               <div className="text-2xs text-text-muted pt-2 border-t border-[var(--border-default)]">RBAC: Viewer read-only · Auditor audit+reports · Analyst triage · Operator approve · SuperAdmin all</div>
               {summary && <div className="pt-3 border-t border-[var(--border-default)] space-y-1 mono text-2xs">
-                <div>Conformité {summary.compliance.conformite}% • CIS {summary.compliance.cisScore} • SLA {summary.compliance.slaCompliance}%</div>
-                <div>Critiques {summary.findings.critical} (ouverts {summary.findings.criticalOpen} / corrigées {summary.findings.criticalFixed})</div>
-                <div>Taux auto {summary.remediation.autoRate}% • Succès playbooks {summary.remediation.playbookSuccessRate}% • MTTR {summary.remediation.mttrHours}h</div>
-                <div>Non conformes {summary.compliance.nonConformes} • Répartition OS Windows {summary.distribution.os.Windows} / Linux {summary.distribution.os.Linux} • Réapparition {summary.findings.reappeared}</div>
-                <div>Détection→correction {summary.remediation.detectionToCorrectionHours}h • Validation post {summary.remediation.validationRate}%</div>
+                <div>Conformité {summary?.compliance?.conformite ?? "—"}% • CIS {summary?.compliance?.cisScore ?? "—"} • SLA {summary?.compliance?.slaCompliance ?? "—"}%</div>
+                <div>Critiques {summary?.findings?.critical ?? "—"} (ouverts {summary?.findings?.criticalOpen ?? "—"} / corrigées {summary?.findings?.criticalFixed ?? "—"})</div>
+                <div>Taux auto {summary?.remediation?.autoRate ?? "—"}% • Succès playbooks {summary?.remediation?.playbookSuccessRate ?? "—"}% • MTTR {summary?.remediation?.mttrHours ?? "—"}h</div>
+                <div>Non conformes {summary?.compliance?.nonConformes ?? "—"} • Répartition OS Windows {summary?.distribution?.os?.Windows ?? "—"} / Linux {summary?.distribution?.os?.Linux ?? "—"} • Réapparition {summary?.findings?.reappeared ?? 0}</div>
+                <div>Détection→correction {summary?.remediation?.detectionToCorrectionHours ?? summary?.remediation?.mttrHours ?? "—"}h • Validation post {summary?.remediation?.validationRate ?? "—"}%</div>
               </div>}
             </div>
           </Card>

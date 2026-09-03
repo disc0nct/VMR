@@ -1,5 +1,6 @@
 "use client";
 import { useEffect, useState } from "react";
+import Link from "next/link";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Badge, Button, Skeleton, EmptyState } from "../../components/ui";
 import { useAuth, authHeaders } from "../../components/auth";
@@ -65,7 +66,7 @@ export default function SettingsPage() {
               <Toggle k="auto_remediation_enabled" label="Auto-remediation" desc="When ON, vulnerable packages are automatically patched on agents after each scan. Requires an auto_remediate policy with riskThreshold."
                 on={autoRem} onToggle={() => { const v = !autoRem; setAutoRem(v); update("auto_remediation_enabled", v ? "true" : "false"); }} />
               <div className="pt-3 mt-1 border-t border-[var(--border-default)] mono text-2xs text-text-muted">
-                <div>Approval governance: <span className="text-text-primary">Policy › auto_remediate</span> controls <span className="text-accent">kevRequiresTwoApprovals</span> (KEV + risk ≥ threshold needs 2 approvers) and <span className="text-accent">riskThreshold</span> slider. Configure in <a href="/policies" className="text-accent underline">Policies</a>.</div>
+                <div>Approval governance: <span className="text-text-primary">Policy › auto_remediate</span> controls <span className="text-accent">kevRequiresTwoApprovals</span> (KEV + risk ≥ threshold needs 2 approvers) and <span className="text-accent">riskThreshold</span> slider. Configure in <Link href="/policies" className="text-accent underline">Policies</Link>.</div>
                 <div className="mt-1">Idempotency: every <span className="mono">POST /remediations</span> accepts <span className="mono">Idempotency-Key</span> header — duplicate <span className="mono">key+hash(payload)</span> within 24h returns <span className="mono">409</span>. Stored in <span className="mono">IdempotencyKey</span> table with SQLite String guard.</div>
               </div>
             </Card>
@@ -79,7 +80,7 @@ export default function SettingsPage() {
                 </div>
                 <div className="flex items-start gap-2">
                   <span className="mt-0.5 text-amber-600">●</span>
-                  <div><span className="font-medium text-text-primary">Maintenance Windows + Blackouts</span> — <span className="mono">Policy(type=maintenance_window, cron, timezone, durationHours, blackouts[])</span>. <span className="mono">isInWindow</span> uses <span className="mono">Intl.DateTimeFormat</span> for timezone, handles midnight span, checks <span className="mono">blackouts YYYY-MM-DD</span>. See <a href="/policies" className="text-accent underline">Policies › Maintenance Calendar</a> (weekly grid, amber holidays, next 4 occurrences).</div>
+                  <div><span className="font-medium text-text-primary">Maintenance Windows + Blackouts</span> — <span className="mono">Policy(type=maintenance_window, cron, timezone, durationHours, blackouts[])</span>. <span className="mono">isInWindow</span> uses <span className="mono">Intl.DateTimeFormat</span> for timezone, handles midnight span, checks <span className="mono">blackouts YYYY-MM-DD</span>. See <Link href="/policies" className="text-accent underline">Policies › Maintenance Calendar</Link> (weekly grid, amber holidays, next 4 occurrences).</div>
                 </div>
               </div>
             </Card>

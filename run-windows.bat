@@ -1,4 +1,5 @@
 @echo off
+cd /d %~dp0
 REM VMR - Windows Native Run (no Docker, no WSL, no Linux, no Python)
 REM Requires: Node 20+, Go 1.21+ (only if building agent), Git
 REM All data stored locally in backend/prisma/dev.db (SQLite) + backend/data/evidence
@@ -63,6 +64,6 @@ echo.
 echo === VMR Running on Windows (no WSL) ===
 echo Backend logs in "VMR Backend" window, Frontend logs in "VMR Frontend" window.
 echo Tip: if health is not ready yet, wait ~60s for the first tsx compile, then open http://localhost:3000
-echo Agent: go build -o vmr-agent.exe ./agent/supervisor ^&^& vmr-agent.exe -config agent/supervisor/config.json
+echo Agent: cd agent\supervisor ^&^& go build -o vmr-agent.exe . ^&^& vmr-agent.exe -config config.json
 echo Stop: close both windows or run stop-windows.bat
 pause

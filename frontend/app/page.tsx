@@ -5,7 +5,7 @@ import { useRouter } from "next/navigation";
 import { Shell, PageHeader, Content } from "../components/shell";
 import { Button, Card, Stat, Badge, EmptyState, Skeleton, CopyButton } from "../components/ui";
 import { RiskBurndown, KevCountdown, RemediationKanban, EvidenceDiff } from "../components/widgets";
-import { useAuth } from "../components/auth";
+import { useAuth, authHeaders } from "../components/auth";
 
 const API = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1").replace(/\/$/, "");
 
@@ -38,18 +38,18 @@ function DeviceStatusStrip({ devices, loading }: { devices: any[]; loading: bool
       ) : (
         <div className="flex flex-wrap gap-2">
           {online.map((d: any) => (
-            <a key={d.id} href={`/devices/${d.id}`} title={`${d.os} ${d.osVersion} · hb ${d.heartbeatAgeSeconds ?? "?"}s ago`}
+            <Link key={d.id} href={`/devices/${d.id}`} title={`${d.os} ${d.osVersion} · hb ${d.heartbeatAgeSeconds ?? "?"}s ago`}
               className="inline-flex items-center gap-1.5 border border-accent/40 bg-accent/10 rounded-full pl-2 pr-2.5 py-1 hover:border-accent transition-colors">
               <span className="w-1.5 h-1.5 rounded-full bg-accent animate-pulse" />
               <span className="mono text-2xs font-medium text-text-primary">{d.hostname}</span>
-            </a>
+            </Link>
           ))}
           {offline.map((d: any) => (
-            <a key={d.id} href={`/devices/${d.id}`} title={`${d.os} ${d.osVersion} · last seen ${d.lastSeen ? new Date(d.lastSeen).toLocaleString() : "?"}`}
+            <Link key={d.id} href={`/devices/${d.id}`} title={`${d.os} ${d.osVersion} · last seen ${d.lastSeen ? new Date(d.lastSeen).toLocaleString() : "?"}`}
               className="inline-flex items-center gap-1.5 border border-[var(--border-default)] bg-[var(--bg-code)] rounded-full pl-2 pr-2.5 py-1 opacity-80 hover:opacity-100 transition-opacity">
               <span className="w-1.5 h-1.5 rounded-full bg-danger" />
               <span className="mono text-2xs text-text-muted">{d.hostname}</span>
-            </a>
+            </Link>
           ))}
         </div>
       )}
@@ -101,7 +101,7 @@ export default function Dashboard() {
 
   useEffect(() => {
     if (!loading && devices.length === 0 && !enrollToken) {
-      fetch(`${API}/auth/enroll-token`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ tenantId: "t_default" }) })
+      fetch(`${API}/auth/enroll-token`, { method: "POST", headers: { "Content-Type": "application/json", ...authHeaders() }, body: JSON.stringify({ tenantId: "t_default" }) })
         .then(r => r.json()).then(d => setEnrollToken(d.enrollToken || "")).catch(() => {});
     }
   }, [loading, devices.length, enrollToken]);
@@ -116,14 +116,14 @@ export default function Dashboard() {
 
   async function handleRemediate(f: any) {
     const t = localStorage.getItem("vmr_token");
-    const isKb = f.vulnerability.fixedVersion?.startsWith("KB");
+    const isKb = f.vulnerability?.fixedVersion?.startsWith("KB");
     const res = await fetch(`${API}/remediations`, {
       method: "POST",
       headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) },
       body: JSON.stringify({
         deviceId: f.deviceId, findingId: f.id,
         action: isKb ? "patch_install" : "pkg_update",
-        params: { pkg: f.evidenceJson?.software?.name || f.vulnerability.cveId, targetVersion: f.vulnerability.fixedVersion || "latest", cve: f.vulnerability.cveId },
+        params: { pkg: f.evidenceJson?.software?.name || f.vulnerability?.cveId, targetVersion: f.vulnerability?.fixedVersion || "latest", cve: f.vulnerability?.cveId },
       }),
     });
     const j = await res.json();
@@ -172,7 +172,7 @@ export default function Dashboard() {
         const top = [...findings].sort((a: any, b: any) => (Number(b.vulnerability?.kev) - Number(a.vulnerability?.kev)) || (b.riskScore - a.riskScore)).slice(0, 8);
         return (
           <Card title="Findings" subtitle={`${total} total · ${kev} KEV · ${critical} critical`} padding="p-0"
-            actions={<a href="/findings" className="text-xs text-accent hover:underline">View all →</a>}>
+            actions={<Link href="/findings" className="text-xs text-accent hover:underline">View all →</Link>}>
             {loading ? <div className="p-4 space-y-2">{[...Array(5)].map((_, i) => <Skeleton key={i} />)}</div>
             : findings.length === 0 ? (
               <EmptyState icon="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"
@@ -187,13 +187,13 @@ export default function Dashboard() {
                       return (
                         <tr key={f.id}>
                           <td>{sev}</td>
-                          <td className="mono font-medium whitespace-nowrap">{f.vulnerability.cveId}</td>
-                          <td className="text-text-secondary text-2xs max-w-[320px] truncate" title={f.vulnerability.description || f.description || ""}>
-                            {f.description || f.vulnerability.description?.slice(0, 90) || "—"}
+                          <td className="mono font-medium whitespace-nowrap">{f.vulnerability?.cveId ?? "—"}</td>
+                          <td className="text-text-secondary text-2xs max-w-[320px] truncate" title={f.vulnerability?.description || f.description || ""}>
+                            {f.description || f.vulnerability?.description?.slice(0, 90) || "—"}
                           </td>
                           <td><span className={`mono text-xs font-bold ${f.riskScore >= 90 ? "text-vermilion" : f.riskScore >= 70 ? "text-amber-600 dark:text-amber-400" : "text-text-muted"}`}>{f.riskScore}</span></td>
                           <td><Badge variant={f.status === "verified" || f.status === "verified_fixed" ? "success" : f.status === "failed" ? "danger" : "neutral"}>{f.status}</Badge></td>
-                          <td><a href={`/devices/${f.deviceId}`} className="mono text-xs text-accent hover:underline whitespace-nowrap">{f.hostname || f.device?.hostname || hostById[f.deviceId] || f.deviceId.slice(-8)}</a></td>
+                          <td><Link href={`/devices/${f.deviceId}`} className="mono text-xs text-accent hover:underline whitespace-nowrap">{f.hostname || f.device?.hostname || hostById[f.deviceId] || (f.deviceId && f.deviceId.slice(-8)) || "—"}</Link></td>
                           <td>{auth.can("approve") && <Button variant="ghost" onClick={() => handleRemediate(f)}>Remediate</Button>}</td>
                         </tr>
                       );
@@ -220,7 +220,7 @@ export default function Dashboard() {
                 <div key={t.id} className="flex items-center justify-between gap-2 text-xs py-1.5 border-b border-[var(--border-default)] last:border-0">
                   <div className="min-w-0">
                     <div className="mono text-text-primary truncate">{t.action}</div>
-                    <div className="text-2xs text-text-muted">{hostById[t.deviceId] || t.deviceId.slice(-8)} · {t.status}</div>
+                    <div className="text-2xs text-text-muted">{hostById[t.deviceId] || (t.deviceId && t.deviceId.slice(-8)) || "—"} · {t.status}</div>
                   </div>
                   <Badge variant={t.status === "verified" ? "success" : t.status === "failed" ? "danger" : t.status === "pending_approval" ? "warning" : "neutral"}>{t.status}</Badge>
                 </div>
@@ -239,10 +239,10 @@ export default function Dashboard() {
               {findings.slice(0, 5).map((f: any) => (
                 <div key={f.id} className="text-xs">
                   <div className="flex items-center justify-between">
-                    <span className="mono text-text-primary font-medium">{f.vulnerability.cveId}</span>
+                    <span className="mono text-text-primary font-medium">{f.vulnerability?.cveId ?? "—"}</span>
                     <span className={`mono font-bold ${f.riskScore >= 80 ? "text-danger" : f.riskScore >= 50 ? "text-amber-600 dark:text-amber-400" : "text-text-muted"}`}>{f.riskScore}</span>
                   </div>
-                  <div className="text-2xs text-text-muted truncate">{f.description || f.vulnerability.description?.slice(0, 60)}</div>
+                  <div className="text-2xs text-text-muted truncate">{f.description || f.vulnerability?.description?.slice(0, 60) || "—"}</div>
                 </div>
               ))}
             </div>
@@ -266,11 +266,11 @@ export default function Dashboard() {
                   {devices.slice(0, 10).map((d: any) => (
                     <tr key={d.id}>
                       <td>{d.online ? <Badge variant="success">ONLINE</Badge> : <Badge variant="danger">OFFLINE</Badge>}</td>
-                      <td><a href={`/devices/${d.id}`} className="text-accent hover:underline mono">{d.hostname}</a></td>
+                      <td><Link href={`/devices/${d.id}`} className="text-accent hover:underline mono">{d.hostname}</Link></td>
                       <td className="text-text-secondary">{d.os} {d.osVersion}</td>
                       <td><Badge variant="neutral">{d.group}</Badge></td>
                       <td>{d.criticality >= 4 ? <Badge variant="danger">T{d.criticality}</Badge> : <Badge variant="neutral">T{d.criticality}</Badge>}</td>
-                      <td className="text-text-muted text-2xs">{d.lastHeartbeat ? new Date(d.lastHeartbeat).toLocaleString() : new Date(d.lastSeen).toLocaleString()}</td>
+                      <td className="text-text-muted text-2xs">{d.lastHeartbeat ? new Date(d.lastHeartbeat).toLocaleString() : d.lastSeen ? new Date(d.lastSeen).toLocaleString() : "—"}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -303,7 +303,7 @@ export default function Dashboard() {
               <Stat label="Risk Score" value={summary?.riskScore ?? "—"} accent={summary?.riskScore >= 70 ? "danger" : summary?.riskScore >= 40 ? "warning" : "accent"} sub={`source: ${summary?.source || "—"}`} />
               <Stat label="Findings" value={total} accent={total > 0 ? "warning" : "accent"} sub={`${critical} critical · ${overdue} overdue`} />
               <Stat label="KEV Exposure" value={kev} accent={kev > 0 ? "danger" : "accent"} sub="CISA known exploited" />
-              <Stat label="Hosts" value={devices.length} accent="default" sub={summary ? `${summary.devices.coverage}% coverage` : ""} />
+              <Stat label="Hosts" value={devices.length} accent="default" sub={summary?.devices?.coverage != null ? `${summary.devices.coverage}% coverage` : ""} />
             </>
           )}
         </div>
@@ -354,7 +354,7 @@ export default function Dashboard() {
               <div className="text-2xs text-text-muted">
                 The agent is a single Go binary (~10 MB, zero dependencies). It auto-enrolls with an X.509 cert, installs as a service, scans every 6h, and auto-installs trivy + osquery for deep vulnerability detection.
               </div>
-              <Button variant="primary" onClick={() => { fetch(`${API}/auth/enroll-token`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ tenantId: "t_default" }) }).then(r => r.json()).then(d => setEnrollToken(d.enrollToken)); }}>
+              <Button variant="primary" onClick={() => { fetch(`${API}/auth/enroll-token`, { method: "POST", headers: { "Content-Type": "application/json", ...authHeaders() }, body: JSON.stringify({ tenantId: "t_default" }) }).then(r => r.json()).then(d => setEnrollToken(d.enrollToken)); }}>
                 Generate new enrollment token
               </Button>
             </div>

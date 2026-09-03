@@ -480,9 +480,27 @@ reportRouter.get('/evidence/:deviceId/:findingId/diff', async (req, res) => {
   res.json({ evidence: diff });
 });
 
+const EVIDENCE_JSON_CAP = 1024 * 1024; // 1MB JSON length cap for pre/post evidence
+
 reportRouter.post('/evidence', async (req, res) => {
-  const { deviceId, findingId, taskId, preJson, postJson, preHash, postHash, attestationSig } = req.body;
+  const { deviceId, findingId, taskId, preJson, postJson, preHash, postHash, attestationSig } = req.body ?? {};
   if (!deviceId || !findingId || !preJson || !postJson) return res.status(400).json({ error: 'deviceId, findingId, preJson, postJson required' });
+  if (typeof deviceId !== 'string' || !deviceId.trim() || typeof findingId !== 'string' || !findingId.trim()) {
+    return res.status(400).json({ error: 'deviceId and findingId must be non-empty strings' });
+  }
+  if (typeof taskId !== 'undefined' && (typeof taskId !== 'string' || !taskId.trim())) {
+    return res.status(400).json({ error: 'taskId must be a non-empty string when provided' });
+  }
+  for (const [label, v] of [['preHash', preHash], ['postHash', postHash], ['attestationSig', attestationSig]] as const) {
+    if (v !== undefined && (typeof v !== 'string' || !v.trim())) return res.status(400).json({ error: `${label} must be a non-empty string when provided` });
+  }
+  let preLen = 0, postLen = 0;
+  try { preLen = JSON.stringify(preJson).length; postLen = JSON.stringify(postJson).length; } catch {
+    return res.status(400).json({ error: 'preJson/postJson must be JSON-serializable' });
+  }
+  if (preLen > EVIDENCE_JSON_CAP || postLen > EVIDENCE_JSON_CAP) {
+    return res.status(413).json({ error: `preJson/postJson exceed ${EVIDENCE_JSON_CAP} bytes JSON cap` });
+  }
   const result = await storeEvidence({
     deviceId, findingId, taskId, preJson, postJson,
     preHash: preHash || 'sha256:pre', postHash: postHash || 'sha256:post',
@@ -491,16 +509,18 @@ reportRouter.post('/evidence', async (req, res) => {
   res.status(201).json({ evidence: result });
 });
 
-reportRouter.get('/evidence/bundle.zip', async (req, res) => {
-  const deviceId = req.query.deviceId as string | undefined;
-  const buf = await getEvidenceBundle(deviceId);
-  // Provide hash header for verify inline
-  const hash = crypto.createHash('sha256').update(buf).digest('hex');
-  res.setHeader('Content-Type', 'application/zip');
-  res.setHeader('Content-Disposition', `attachment; filename="vmr-evidence-${deviceId || 'all'}.zip"`);
-  res.setHeader('X-Bundle-SHA256', hash);
-  res.setHeader('X-Content-SHA256', hash);
-  res.send(buf);
+reportRouter.get('/evidence/bundle.zip', async (req, res, next) => {
+  try {
+    const deviceId = req.query.deviceId as string | undefined;
+    const buf = await getEvidenceBundle(deviceId);
+    // Provide hash header for verify inline
+    const hash = crypto.createHash('sha256').update(buf).digest('hex');
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename="vmr-evidence-${deviceId || 'all'}.zip"`);
+    res.setHeader('X-Bundle-SHA256', hash);
+    res.setHeader('X-Content-SHA256', hash);
+    res.send(buf);
+  } catch (e) { next(e); }
 });
 
 // Persist compliance snapshot manually (called by verify and cron)

@@ -13,8 +13,8 @@ async function main() {
   const tok = (await j('POST', '/auth/enroll-token', { tenantId: 't_default' }, tk)).json.enrollToken;
   const did = (await j('POST', '/enroll', { enrollToken: tok, csr: csrPem, hostname: 'LP-HOST', os: 'Windows', osVersion: '10.0.19045', arch: 'x64' })).json.deviceId;
   console.log('enrolled', did);
-  // agent: start long-poll heartbeat (25s wait) in background
-  const hbPromise = j('POST', `/agents/${did}/heartbeat?wait=25000`, {}, undefined, 40000);
+  // agent: start long-poll heartbeat (25s wait) in background (JWT identifies the operator acting for the device)
+  const hbPromise = j('POST', `/agents/${did}/heartbeat?wait=25000`, {}, tk, 40000);
   // give the agent heartbeat time to register its waiter
   await new Promise(r => setTimeout(r, 1500));
   // operator creates + approves + dispatches a task

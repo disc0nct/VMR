@@ -18,8 +18,8 @@ export function parseCronWindow(cron: string, durationHours: number): { dow: num
   const minute = parseInt(m, 10);
   const hour = parseInt(h, 10);
   const dowNum = dow === '*' ? -1 : parseInt(dow, 10);
-  if (isNaN(minute) || isNaN(hour)) return null;
-  return { minute: isNaN(minute) ? 0 : minute, hour, dow: dowNum, durationHours };
+  if (isNaN(minute) || isNaN(hour) || isNaN(dowNum)) return null;
+  return { minute, hour, dow: dowNum, durationHours };
 }
 
 function zonedYmd(date: Date, timeZone: string): string {

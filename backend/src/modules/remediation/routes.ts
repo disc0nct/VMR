@@ -5,11 +5,10 @@ import { findWindowForDevice } from '../policy/window.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb, isSqliteUrl, parseJsonField } from '../../lib/db.js';
 import { signCommand } from '../../lib/pki.js';
-import { matchesVuln, isVersionLess, compareVersions } from '../../lib/version.js';
+import { isVersionLess, compareVersions } from '../../lib/version.js';
 import { runPrecheck } from './precheck.js';
-import { runPostCheck } from './postcheck.js';
-import { buildRollbackParams, isVersionFixed } from './validation.js';
-import { requiresTwoApprovals, evaluateApproval } from './approval.js';
+import { buildRollbackParams } from './validation.js';
+import { evaluateApproval } from './approval.js';
 import { checkIdempotency, storeIdempotency, getIdempotencyKeyFromReq } from '../../lib/idempotency.js';
 
 export const remediationRouter = Router();
@@ -38,6 +37,28 @@ const createSchema = z.object({
 
 function hashPayload(params: any): string {
   return 'sha256:' + crypto.createHash('sha256').update(JSON.stringify(params)).digest('hex').slice(0,16);
+}
+
+// Body type guard for approve/schedule/result/rollback: listed string fields must be
+// strings, listed number fields finite numbers (NaN → 400, fixes spurious 423 from
+// Number(NaN) freeDiskMb failing precheck instead), force/flags booleans. Unknown
+// extra fields are ignored (approve legitimately carries finding/kev hints).
+function validateBody(body: any, spec: { strings?: string[]; numbers?: string[]; booleans?: string[]; objects?: string[] }): string | null {
+  const b = body ?? {};
+  if (typeof b !== 'object' || b === null || Array.isArray(b)) return 'body must be a JSON object';
+  for (const k of spec.strings || []) {
+    if (b[k] !== undefined && typeof b[k] !== 'string') return `${k} must be a string`;
+  }
+  for (const k of spec.numbers || []) {
+    if (b[k] !== undefined && (typeof b[k] !== 'number' || !Number.isFinite(b[k]))) return `${k} must be a finite number`;
+  }
+  for (const k of spec.booleans || []) {
+    if (b[k] !== undefined && typeof b[k] !== 'boolean') return `${k} must be a boolean`;
+  }
+  for (const k of spec.objects || []) {
+    if (b[k] !== undefined && (typeof b[k] !== 'object' || b[k] === null || Array.isArray(b[k]))) return `${k} must be an object`;
+  }
+  return null;
 }
 
 function serializeTask(t: any) {
@@ -174,6 +195,8 @@ remediationRouter.post('/', async (req, res) => {
 });
 
 remediationRouter.post('/:id/approve', async (req, res) => {
+  const bodyErr = validateBody(req.body, { strings: ['approverId', 'actorId', 'reason'], numbers: ['riskScore', 'risk'], booleans: ['kev'], objects: ['finding', 'vulnerability', '_finding'] });
+  if (bodyErr) return res.status(400).json({ error: bodyErr });
   const found = await loadTask(req.params.id);
   if (!found) return res.status(404).json({ error: 'Not found' });
   const { task, where } = found;
@@ -294,6 +317,8 @@ function getPlaybookForTask(task: any, extraVars?: any): string {
 }
 
 remediationRouter.post('/:id/schedule', async (req, res) => {
+  const bodyErr = validateBody(req.body, { strings: ['windowId', 'limit', 'vmr_limit', 'hostname', 'orchestrator'], numbers: ['freeDiskMb'], booleans: ['force', 'connectivity', 'useAwx'], objects: ['extraVars'] });
+  if (bodyErr) return res.status(400).json({ error: bodyErr });
   const found = await loadTask(req.params.id);
   if (!found) return res.status(404).json({ error: 'Not found' });
   let { task, where } = found;
@@ -318,7 +343,11 @@ remediationRouter.post('/:id/schedule', async (req, res) => {
     try {
       const dbPols = await prisma.policy.findMany({ where: { type: 'maintenance_window', enabled: true } });
       policies = dbPols.map((p: any) => ({ id: p.id, type: p.type, enabled: p.enabled, configJson: parseJsonField(p.configJson) }));
-    } catch {}
+    } catch {
+      // Real DB error (not fallback mode): fail closed with 503 instead of
+      // treating it as no-policy-allowed (which would dispatch outside a window).
+      return res.status(503).json({ error: 'Policy store unavailable — cannot evaluate maintenance window' });
+    }
   } else {
     try { const pm: any = await import('../policy/routes.js'); policies = (pm.policies || []).filter((p: any) => p.type === 'maintenance_window'); } catch {}
   }
@@ -399,6 +428,9 @@ remediationRouter.post('/:id/schedule', async (req, res) => {
 });
 
 remediationRouter.post('/:id/result', async (req, res) => {
+  const bodyErr = validateBody(req.body, { strings: ['stdout', 'preHash', 'postHash', 'attestationSig'] });
+  if (bodyErr) return res.status(400).json({ error: bodyErr });
+  if (typeof req.body?.exitCode !== 'number' || !Number.isFinite(req.body.exitCode)) return res.status(400).json({ error: 'exitCode must be a finite number' });
   const found = await loadTask(req.params.id);
   if (!found) return res.status(404).json({ error: 'Not found' });
   const { task, where } = found;
@@ -419,6 +451,8 @@ remediationRouter.post('/:id/result', async (req, res) => {
 });
 
 remediationRouter.post('/:id/rollback', async (req, res) => {
+  const bodyErr = validateBody(req.body, { strings: ['reason'] });
+  if (bodyErr) return res.status(400).json({ error: bodyErr });
   const found = await loadTask(req.params.id);
   if (!found) return res.status(404).json({ error: 'Not found' });
   const { task, where } = found;

@@ -1,4 +1,4 @@
-import crypto from "node:crypto";
+import { sha256Json } from "../../lib/hash.js";
 
 export type PrecheckInput = { deviceId: string; freeDiskMb: number; connectivity: boolean; version: string };
 export type PrecheckPolicy = { minDiskMb: number };
@@ -21,7 +21,5 @@ export async function runPrecheck(input: PrecheckInput, policy: PrecheckPolicy):
   return { ok, checks };
 }
 
-// helper for route precheck: compute sha of preState for audit
-export function sha256Json(obj: any): string {
-  return "sha256:" + crypto.createHash("sha256").update(JSON.stringify(obj)).digest("hex");
-}
+// helper for route precheck: compute sha of preState for audit (re-exported from lib/hash — kept for import compat)
+export { sha256Json };

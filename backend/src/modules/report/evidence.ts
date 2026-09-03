@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import pino from 'pino';
+import { sha256Json } from '../../lib/hash.js';
 
 const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
 
@@ -33,10 +34,6 @@ export interface EvidenceRecord {
   createdAt: string;
   verified?: boolean;
   changed?: boolean;
-}
-
-function sha256Json(obj: any): string {
-  return 'sha256:' + crypto.createHash('sha256').update(JSON.stringify(obj)).digest('hex').slice(0, 32);
 }
 
 function localPath(deviceId: string, findingId: string, which: 'pre' | 'post' | 'diff'): string {

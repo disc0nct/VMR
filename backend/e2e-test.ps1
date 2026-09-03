@@ -3,11 +3,19 @@ Start-Process -FilePath "node" -ArgumentList "dist/main.js" -WorkingDirectory "C
 $ok=$false; foreach($i in 1..15){ Start-Sleep -Milliseconds 800; try { Invoke-RestMethod -Uri "http://localhost:3001/health" -TimeoutSec 2 | Out-Null; $ok=$true; break } catch {} }
 if(-not $ok){ Write-Host "BACKEND NEVER CAME UP" -ForegroundColor Red; exit 1 }
 $API="http://localhost:3001/api/v1"
+# CWD guard: step 2 uses ./dist/e2e-csr.js and step 15 uses ../vmrctl.js (both backend-relative)
+Set-Location $PSScriptRoot
 $P=0; $F=0
 function T($name, $cond){ if($cond){ $script:P++; Write-Host "PASS $name" -ForegroundColor Green } else { $script:F++; Write-Host "FAIL $name" -ForegroundColor Red } }
 
-# 1 RBAC login
-$login=Invoke-RestMethod -Uri "$API/auth/login" -Method POST -ContentType "application/json" -Body '{"email":"admin@vmr.local","password":"Admin123!"}' -TimeoutSec 5
+# 1 RBAC login (fail fast: without a token every later step would misleadingly FAIL)
+try {
+  $login=Invoke-RestMethod -Uri "$API/auth/login" -Method POST -ContentType "application/json" -Body '{"email":"admin@vmr.local","password":"Admin123!"}' -TimeoutSec 5
+} catch {
+  Write-Host "FATAL: admin login failed (backend down? MFA left enabled? login rate-limited?) - $($_.Exception.Message)" -ForegroundColor Red
+  Write-Host "If MFA was left enabled by a previous run: npx tsx scripts/disable-admin-mfa.ts" -ForegroundColor Yellow
+  exit 1
+}
 $h=@{Authorization="Bearer $($login.token)"}
 T "1 admin login (RBAC write token)" ($login.user.role -eq "SuperAdmin")
 
@@ -19,7 +27,7 @@ $csr = ($csrJson | ConvertFrom-Json)
 T "2 real CSR generated (node-forge, $($csr.Length) chars)" ($csr.Length -gt 500)
 
 # 3 enroll with real CSR -> real X.509 device cert
-$tok=(Invoke-RestMethod -Uri "$API/auth/enroll-token" -Method POST -ContentType "application/json" -Body '{"tenantId":"t_default"}' -TimeoutSec 5).enrollToken
+$tok=(Invoke-RestMethod -Uri "$API/auth/enroll-token" -Method POST -Headers $h -ContentType "application/json" -Body '{"tenantId":"t_default"}' -TimeoutSec 5).enrollToken
 $payload=@{enrollToken=$tok;csr=$csr;hostname="E2E-HOST-01";os="Windows";osVersion="10.0.19045";arch="x64";ipAddress="10.0.1.77"} | ConvertTo-Json
 $tmp="$env:TEMP\vmr-e2e-enroll.json"; [IO.File]::WriteAllText($tmp,$payload)
 $enroll=Invoke-RestMethod -Uri "$API/enroll" -Method POST -ContentType "application/json" -InFile $tmp -TimeoutSec 20; Remove-Item $tmp
@@ -30,21 +38,24 @@ T "3c cert fingerprint (sha256 $($enroll.certFingerprint.Substring(0,16))…)" (
 T "3d server pubkey for Ed25519 agent verify" ($enroll.serverPublicKey.Length -ge 40)
 
 # 4 inventory -> alias correlation (xz + nginx matched, firefox NOT)
+# NOTE: $fd (not $f) - bare $f would clobber the $F fail-counter (PS variables are case-insensitive).
+# Agent-path calls carry the enrolled fingerprint header like a real agent (mTLS fail-closed).
+$fh=@{'X-VMR-Cert-Fingerprint'=$enroll.certFingerprint}
 $invBody=@{os="Windows";osVersion="10.0.19045";arch="x64";hostname="E2E-HOST-01";collectors=@{software=@(@{name="xz-utils";version="5.4.1"},@{name="nginx";version="1.18.0"},@{name="Firefox";version="120.0"})}} | ConvertTo-Json -Depth 5
-Invoke-RestMethod -Uri "$API/agents/$did/inventory" -Method POST -ContentType "application/json" -Body $invBody -TimeoutSec 5 | Out-Null
-$f=Invoke-RestMethod -Uri "$API/findings?deviceId=$did" -TimeoutSec 5
-$ids=$f.findings | ForEach-Object { $_.vulnerability.cveId }
-T "4a correlation found exactly 2 (got $($f.findings.Count): $($ids -join ','))" ($f.findings.Count -eq 2)
+Invoke-RestMethod -Uri "$API/agents/$did/inventory" -Method POST -Headers $fh -ContentType "application/json" -Body $invBody -TimeoutSec 5 | Out-Null
+$fd=Invoke-RestMethod -Uri "$API/findings?deviceId=$did" -TimeoutSec 5
+$ids=$fd.findings | ForEach-Object { $_.vulnerability.cveId }
+T "4a correlation found exactly 2 (got $($fd.findings.Count): $($ids -join ','))" ($fd.findings.Count -eq 2)
 T "4b xz matched via alias+version" ($ids -contains "CVE-2024-3094")
 T "4c nginx matched via alias+version" ($ids -contains "CVE-2023-44487")
 
 # 5 dedup: re-push same inventory -> still 2
-Invoke-RestMethod -Uri "$API/agents/$did/inventory" -Method POST -ContentType "application/json" -Body $invBody -TimeoutSec 5 | Out-Null
+Invoke-RestMethod -Uri "$API/agents/$did/inventory" -Method POST -Headers $fh -ContentType "application/json" -Body $invBody -TimeoutSec 5 | Out-Null
 $f2=Invoke-RestMethod -Uri "$API/findings?deviceId=$did" -TimeoutSec 5
 T "5 dedup on re-scan (still $($f2.findings.Count))" ($f2.findings.Count -eq 2)
 
 # 6 remediation create (signed) -> approve -> dispatch
-$frem=($f.findings | Where-Object { $_.vulnerability.cveId -eq "CVE-2024-3094" })[0]
+$frem=($fd.findings | Where-Object { $_.vulnerability.cveId -eq "CVE-2024-3094" })[0]
 $t=Invoke-RestMethod -Uri "$API/remediations" -Method POST -Headers $h -ContentType "application/json" -Body (@{deviceId=$did;findingId=$frem.id;action="pkg_update";params=@{pkg="xz-utils";targetVersion="5.4.5";cve="CVE-2024-3094"}} | ConvertTo-Json -Depth 4) -TimeoutSec 5
 $tid=$t.task.id
 T "6a task created, Ed25519 signed ($($t.task.signature.Substring(0,16))…)" ($t.task.signature -match "^ed25519:")
@@ -55,7 +66,8 @@ $d=Invoke-RestMethod -Uri "$API/remediations/$tid/schedule" -Method POST -Header
 T "6d dispatched -> $($d.task.status)" ($d.task.status -eq "dispatched")
 
 # 7 heartbeat delivers SIGNED command (agent would verify + execute)
-$hb=Invoke-RestMethod -Uri "$API/agents/$did/heartbeat" -Method POST -ContentType "application/json" -Body '{}' -TimeoutSec 5
+# ($fh fingerprint header defined at step 4 - same identity a real agent presents)
+$hb=Invoke-RestMethod -Uri "$API/agents/$did/heartbeat" -Method POST -Headers $fh -ContentType "application/json" -Body '{}' -TimeoutSec 5
 $cmd=$hb.commands | Where-Object { $_.id -eq $tid }
 T "7a heartbeat returns command" ($null -ne $cmd)
 T "7b command carries real Ed25519 signature" ($cmd.signature -match "^ed25519:")
@@ -63,17 +75,24 @@ T "7b command carries real Ed25519 signature" ($cmd.signature -match "^ed25519:"
 # 8 agent reports success + new inventory -> real verify (version-compare)
 Invoke-RestMethod -Uri "$API/remediations/$tid/result" -Method POST -Headers $h -ContentType "application/json" -Body (@{exitCode=0;stdout="winget upgraded xz-utils 5.4.1 -> 5.4.5";preHash="sha256:pre1";postHash="sha256:post1"} | ConvertTo-Json) -TimeoutSec 5 | Out-Null
 $invBody2=@{os="Windows";osVersion="10.0.19045";arch="x64";hostname="E2E-HOST-01";collectors=@{software=@(@{name="xz-utils";version="5.4.5"},@{name="nginx";version="1.18.0"})}} | ConvertTo-Json -Depth 5
-Invoke-RestMethod -Uri "$API/agents/$did/inventory" -Method POST -ContentType "application/json" -Body $invBody2 -TimeoutSec 5 | Out-Null
+Invoke-RestMethod -Uri "$API/agents/$did/inventory" -Method POST -Headers $fh -ContentType "application/json" -Body $invBody2 -TimeoutSec 5 | Out-Null
 $v=Invoke-RestMethod -Uri "$API/remediations/$tid/verify" -Method POST -Headers $h -TimeoutSec 5
 T "8 REAL verify: verified=$($v.verified) ($($v.evidence.method) installed $($v.evidence.installedVersion) vs fixed $($v.evidence.targetVersion))" ($v.verified -eq $true)
 
 # 9 scan request -> heartbeat run_scan command -> inventory completes it
 $sc=Invoke-RestMethod -Uri "$API/scans/trigger" -Method POST -Headers $h -ContentType "application/json" -Body (@{deviceId=$did} | ConvertTo-Json) -TimeoutSec 5
 T "9a scan requested (not fake-completed): $($sc.scans[0].status)" ($sc.scans[0].status -eq "requested")
-$hb2=Invoke-RestMethod -Uri "$API/agents/$did/heartbeat" -Method POST -ContentType "application/json" -Body '{}' -TimeoutSec 5
+$hb2=Invoke-RestMethod -Uri "$API/agents/$did/heartbeat" -Method POST -Headers $fh -ContentType "application/json" -Body '{}' -TimeoutSec 5
 T "9b heartbeat delivers run_scan command" (($hb2.commands | Where-Object { $_.action -eq "run_scan" }) -ne $null)
-$scAfter=Invoke-RestMethod -Uri "$API/scans?deviceId=$did" -TimeoutSec 5
-T "9c scan marked running (waiting for agent inventory)" (($scAfter.scans | Where-Object { $_.status -in "requested","running" }).Count -ge 1)
+# 9c may lag under concurrent agent load (Lubuntu fleet heartbeating) — poll briefly, then report actual states
+$scAfter=$null; for ($i=0; $i -lt 6; $i++) {
+  $scAfter=Invoke-RestMethod -Uri "$API/scans?deviceId=$did" -TimeoutSec 5
+  # NOTE: @(...) forces array — a single Where-Object match unwraps to a bare object with no .Count
+  if (@($scAfter.scans | Where-Object { $_.status -in "requested","running" }).Count -ge 1) { break }
+  Start-Sleep -Seconds 5
+}
+$states=((($scAfter.scans | ForEach-Object { "$($_.id):$($_.status)" }) -join ' '))
+T "9c scan marked running (waiting for agent inventory) [$states]" (@($scAfter.scans | Where-Object { $_.status -in "requested","running" }).Count -ge 1)
 
 # 10 audit chain real verify + tamper evidence
 $au=Invoke-RestMethod -Uri "$API/audit" -TimeoutSec 5
@@ -95,10 +114,16 @@ T "12a MFA secret + otpauth URL issued" ($setup.secret.Length -ge 32 -and $setup
 $code = node -e "const c=require('crypto');const b32='ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';function dec(s){let bits=0,val=0,out=[];for(const ch of s){const i=b32.indexOf(ch);if(i<0)continue;val=(val<<5)|i;bits+=5;if(bits>=8){out.push((val>>>(bits-8))&255);bits-=8}}return Buffer.from(out)}const key=dec('$($setup.secret)');const step=Math.floor(Date.now()/30000);const buf=Buffer.alloc(8);buf.writeUInt32BE(Math.floor(step/4294967296),0);buf.writeUInt32BE(step%4294967296,4);const hmac=c.createHmac('sha1',key).update(buf).digest();const off=hmac[hmac.length-1]&15;const bin=((hmac[off]&127)<<24)|((hmac[off+1]&255)<<16)|((hmac[off+2]&255)<<8)|(hmac[off+3]&255);console.log(String(bin%1000000).padStart(6,'0'))"
 $en=Invoke-RestMethod -Uri "$API/auth/mfa/enable" -Method POST -Headers $h -ContentType "application/json" -Body (@{code=$code} | ConvertTo-Json) -TimeoutSec 5
 T "12b MFA enabled with real TOTP code" ($en.mfaEnabled -eq $true)
-$lr=Invoke-RestMethod -Uri "$API/auth/login" -Method POST -ContentType "application/json" -Body '{"email":"admin@vmr.local","password":"Admin123!"}' -TimeoutSec 5
+$lr=$null
+try { Invoke-RestMethod -Uri "$API/auth/login" -Method POST -ContentType "application/json" -Body '{"email":"admin@vmr.local","password":"Admin123!"}' -TimeoutSec 5 | Out-Null } catch { $lr = $_.ErrorDetails.Message | ConvertFrom-Json }
 T "12c login WITHOUT code -> mfaRequired" ($lr.mfaRequired -eq $true)
 $lr2=Invoke-RestMethod -Uri "$API/auth/login" -Method POST -ContentType "application/json" -Body (@{email="admin@vmr.local";password="Admin123!";totpCode=$code} | ConvertTo-Json) -TimeoutSec 5
 T "12d login WITH valid code -> token" ($lr2.token.Length -gt 50)
+# cleanup: disable MFA again so later runs (and the console) are not polluted
+try {
+  $off=Invoke-RestMethod -Uri "$API/auth/mfa/disable" -Method POST -Headers $h -ContentType "application/json" -Body '{"password":"Admin123!"}' -TimeoutSec 5
+  T "12e MFA disabled again (no test pollution)" ($off.mfaEnabled -eq $false)
+} catch { T "12e MFA disabled again (no test pollution)" $false }
 
 # 13 real PDF + real ZIP
 $pdf=Invoke-RestMethod -Uri "$API/reports/compliance/pdf" -Headers $h -TimeoutSec 15
@@ -107,8 +132,15 @@ T "13a PDF real (%PDF magic, $($pdfBytes.Length) bytes)" ([System.Text.Encoding]
 $zipR=Invoke-WebRequest -Uri "$API/reports/evidence/bundle.zip" -Headers $h -TimeoutSec 15
 T "13b ZIP real (PK magic, $($zipR.RawContentLength) bytes)" ([System.Text.Encoding]::ASCII.GetString($zipR.Content[0..1]) -eq "PK")
 
-# 14 users CRUD
-$nu=Invoke-RestMethod -Uri "$API/users" -Method POST -Headers $h -ContentType "application/json" -Body '{"email":"e2e-test@vmr.local","password":"TestPass123!","role":"Viewer"}' -TimeoutSec 5
+# 14 users CRUD (idempotent across reruns: reuse the user if a previous run left it)
+$nu=$null
+try {
+  $nu=Invoke-RestMethod -Uri "$API/users" -Method POST -Headers $h -ContentType "application/json" -Body '{"email":"e2e-test@vmr.local","password":"TestPass123!","role":"Viewer"}' -TimeoutSec 5
+} catch {
+  $ul0=Invoke-RestMethod -Uri "$API/users" -Headers $h -TimeoutSec 5
+  $existing=$ul0.users | Where-Object { $_.email -eq "e2e-test@vmr.local" } | Select-Object -First 1
+  if ($existing) { $nu=@{ user=$existing } }
+}
 T "14a user created: $($nu.user.email) ($($nu.user.role))" ($nu.user.role -eq "Viewer")
 $ul=Invoke-RestMethod -Uri "$API/users" -Headers $h -TimeoutSec 5
 T "14b users list total=$($ul.total)" ($ul.total -ge 6)

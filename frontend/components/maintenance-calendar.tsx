@@ -17,19 +17,11 @@ type Props = {
 };
 
 const DAYS = ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"];
-const HOURS = Array.from({length:24}, (_,i)=> i);
 
 function parseCronCron(cron: string): { minute:number; hour:number; dow:number} | null {
   const p = cron.trim().split(/\s+/);
   if (p.length!==5) return null;
   return { minute: parseInt(p[0],10), hour: parseInt(p[1],10), dow: p[4]==='*' ? -1 : parseInt(p[4],10) };
-}
-
-function getZonedPartsForDisplay(date: Date, tz: string) {
-  try {
-    const fmt = new Intl.DateTimeFormat('en-US', { timeZone: tz, weekday:'short', hour:'numeric', minute:'numeric', hour12:false });
-    return fmt.format(date);
-  } catch { return date.toUTCString(); }
 }
 
 function cronNextOccurrences(policy: WindowPolicy, count=4): Date[] {

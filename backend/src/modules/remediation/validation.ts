@@ -1,5 +1,5 @@
-import crypto from "node:crypto";
 import { isVersionLess } from "../../lib/version.js";
+import { sha256Json } from "../../lib/hash.js";
 
 export type TaskLike = {
   id?: string;
@@ -14,10 +14,6 @@ export type RollbackTaskParams = {
   command?: string;
   description: string;
 };
-
-function sha256Json(obj: any): string {
-  return "sha256:" + crypto.createHash("sha256").update(JSON.stringify(obj)).digest("hex").slice(0, 32);
-}
 
 /**
  * Build inverse rollback params for a given task.

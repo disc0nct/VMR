@@ -133,7 +133,15 @@ const SIGN_KEY_PATH = path.join(CA_DIR, 'commands.ed25519.json');
 export function getOrCreateSigningKey(): { publicKeyB64: string; privateKeyB64: string } {
   fs.mkdirSync(CA_DIR, { recursive: true });
   if (fs.existsSync(SIGN_KEY_PATH)) {
-    return JSON.parse(fs.readFileSync(SIGN_KEY_PATH, 'utf8'));
+    try {
+      const parsed = JSON.parse(fs.readFileSync(SIGN_KEY_PATH, 'utf8'));
+      if (parsed && typeof parsed.publicKeyB64 === 'string' && typeof parsed.privateKeyB64 === 'string') {
+        return parsed;
+      }
+      logger.warn('[pki] signing key file malformed — regenerating Ed25519 keypair');
+    } catch {
+      logger.warn('[pki] signing key file corrupt — regenerating Ed25519 keypair');
+    }
   }
   const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
   const pub = publicKey.export({ format: 'jwk' }) as any;

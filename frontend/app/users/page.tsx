@@ -1,5 +1,6 @@
 "use client";
 import { useEffect, useState } from "react";
+import Link from "next/link";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Badge, Button, Skeleton, EmptyState } from "../../components/ui";
 import { useAuth, authHeaders } from "../../components/auth";
@@ -57,7 +58,7 @@ export default function UsersPage() {
         )}
 
         <Card title="Users" subtitle={`${users.length} accounts`} padding="p-0">
-          {users.length === 0 ? <EmptyState title="No users loaded" description="Login as SuperAdmin to manage users." action={<a href="/login"><Button variant="primary">Sign in</Button></a>} />
+          {users.length === 0 ? <EmptyState title="No users loaded" description="Login as SuperAdmin to manage users." action={<Link href="/login"><Button variant="primary">Sign in</Button></Link>} />
           : (
             <div className="overflow-auto">
               <table className="data-table">

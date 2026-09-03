@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import jwt from 'jsonwebtoken';
-import { computeRiskScore, computeSlaDue } from '../../lib/risk.js';
+import { computeRiskScore } from '../../lib/risk.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb, parseJsonField, isSqliteUrl } from '../../lib/db.js';
 
@@ -266,10 +266,14 @@ vulnRouter.get('/vulns/list', async (_req, res) => {
 vulnRouter.post('/correlate', async (req, res) => {
   const { software } = req.body as { software: Array<{ name: string; version: string; cpe?: string }> };
   if (!Array.isArray(software)) return res.status(400).json({ error: 'software array required' });
+  // Per-entry guard: name/version must be strings. Entries missing them are skipped;
+  // 400 only when the whole array is unusable (no valid entries to correlate).
+  const valid = (software as any[]).filter((s) => s && typeof s === 'object' && typeof s.name === 'string' && typeof s.version === 'string');
+  if (software.length > 0 && valid.length === 0) return res.status(400).json({ error: 'no usable software entries (name and version strings required)' });
   const result = await withDb(async () => {
     const dbVulns: any[] = await prisma.vulnerability.findMany();
     const matches: any[] = [];
-    for (const s of software) {
+    for (const s of valid) {
       for (const v of dbVulns) {
         // Real logic: match by CPE or name, check version < fixedVersion
         const nameMatch = s.name.toLowerCase().includes('xz') && v.cveId === 'CVE-2024-3094' && s.version < (v.fixedVersion || '5.4.5');
@@ -283,7 +287,7 @@ vulnRouter.post('/correlate', async (req, res) => {
     return { matches, source: 'db' };
   }, async () => {
     const matches: any[] = [];
-    for (const s of software) {
+    for (const s of valid) {
       for (const v of vulns) {
         if (v.cveId === 'CVE-2024-3094' && s.name.toLowerCase().includes('xz') && s.version < '5.4.5') {
           matches.push({ software: s, vulnerability: v, riskScore: computeRiskScore({ cvss: v.cvss, isKev: v.kev, criticality: 3 }) });

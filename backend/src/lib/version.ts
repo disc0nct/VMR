@@ -20,7 +20,7 @@ export function compareVersions(a: string, b: string): number {
   const len = Math.max(ta.length, tb.length);
   for (let i = 0; i < len; i++) {
     const x = ta[i], y = tb[i];
-    if (x === undefined) return typeof y === 'number' ? -1 : -1; // shorter = older
+    if (x === undefined) return -1; // shorter = older
     if (y === undefined) return 1;
     if (typeof x === 'number' && typeof y === 'number') {
       if (x !== y) return x < y ? -1 : 1;

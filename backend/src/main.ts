@@ -25,6 +25,7 @@ import { authRequired, requireRole } from './middleware/auth.js';
 import { isTokenRevoked } from './modules/auth/routes.js';
 import https from 'node:https';
 import fs from 'node:fs';
+import jwt from 'jsonwebtoken';
 import { getCspConfig } from './lib/csp.js';
 
 const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
@@ -70,12 +71,16 @@ const agentPath = /^\/api\/v1\/(agents\/[^/]+\/(heartbeat|inventory|result)|reme
 const authPath = /^\/api\/v1\/auth\/(login|enroll-token|enroll($|\/))/;
 const PUBLIC_READ = process.env.VMR_PUBLIC_READ !== 'false'; // dev default: reads open, writes locked
 const WRITE_ROLES = ['SuperAdmin', 'Analyst', 'Operator']; // Auditor/Viewer = read-only (least privilege)
+const JWT_SECRET_MAIN = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 
 app.use('/api/v1', async (req: any, res, next) => {
   if (req.path === '/health') return next();
   const url = req.originalUrl || req.url;
   if (agentPath.test(url)) {
-    // F09 mTLS: require valid X-VMR-Cert-Fingerprint header checked against Device.certFingerprint (fail-closed only if exists)
+    // F09 mTLS: agent endpoints accept EITHER a valid X-VMR-Cert-Fingerprint
+    // (device identity, fail-closed against the enrolled fingerprint) OR a valid
+    // user JWT (operators/dashboard acting for a device). Anonymous callers are
+    // rejected for existing devices; unknown IDs fall through to the route 404.
     const fpHeader = (req.headers['x-vmr-cert-fingerprint'] as string) || '';
     const devMatch = url.match(/\/agents\/([^\/\?]+)\/(heartbeat|inventory|result)/) || url.match(/\/devices\/([^\/\?]+)\/inventory/) || url.match(/\/remediations\/([^\/\?]+)\/result/);
     if (devMatch) {
@@ -86,9 +91,20 @@ app.use('/api/v1', async (req: any, res, next) => {
           if (await isDbAvailable()) {
             const { prisma } = await import('./lib/prisma.js');
             const dev: any = await prisma.device.findUnique({ where: { id: deviceId }, select: { certFingerprint: true } });
-            if (dev?.certFingerprint) {
-              if (!fpHeader || fpHeader.toLowerCase() !== dev.certFingerprint.toLowerCase()) {
-                return res.status(401).json({ error: 'Invalid or missing client cert fingerprint' });
+            if (dev) {
+              const fpOk = !!fpHeader && !!dev.certFingerprint && fpHeader.toLowerCase() === dev.certFingerprint.toLowerCase();
+              if (!fpOk) {
+                let jwtOk = false;
+                const h = req.headers.authorization as string | undefined;
+                if (h?.startsWith('Bearer ')) {
+                  try {
+                    jwt.verify(h.slice(7), JWT_SECRET_MAIN);
+                    if (!(await isTokenRevoked(h.slice(7)))) jwtOk = true;
+                  } catch {}
+                }
+                if (!jwtOk) {
+                  return res.status(401).json({ error: 'Invalid or missing client cert fingerprint' });
+                }
               }
             }
           }
@@ -129,7 +145,8 @@ app.use('/api/v1/enroll', authRouter);
 
 app.use(errorHandler);
 
-const PORT = parseInt(process.env.PORT || '3001', 10);
+const PORT_PARSED = parseInt(process.env.PORT || '3001', 10);
+const PORT = Number.isNaN(PORT_PARSED) ? 3001 : PORT_PARSED;
 const TLS_KEY = process.env.TLS_KEY_PATH;
 const TLS_CERT = process.env.TLS_CERT_PATH;
 if (process.env.NODE_ENV !== 'test') {

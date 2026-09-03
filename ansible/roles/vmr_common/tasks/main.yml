@@ -1,6 +1,10 @@
 ---
-# vmr_common — shared vars, logging, evidence stub
-# Called implicitly by vmr_precheck/postcheck; also usable directly.
+# vmr_common — shared VMR facts (/var/log/vmr log dir, play-start banner, vmr_limit/vmr_dry_run facts).
+# Inclusion model (intentional, do not change without testing full orchestration):
+# playbooks include vmr_precheck/vm_postcheck roles, and vmr_precheck pulls this
+# role in via include_role. Playbooks and vmr_postcheck therefore do NOT include
+# vmr_common directly — it is shared indirectly, not auto-included everywhere.
+# Usable directly via include_role for standalone plays that need the facts.
 - name: Ensure VMR log directory (Linux)
   ansible.builtin.file:
     path: /var/log/vmr

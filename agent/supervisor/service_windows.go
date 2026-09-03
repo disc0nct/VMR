@@ -55,8 +55,14 @@ func runAsWindowsService(cfgPath string) {
 		if b, err := os.ReadFile(filepath.Join(cfg.DataDir, "device_id")); err == nil {
 			deviceID = string(b)
 		} else {
-			deviceID, _, _ = enroll(cfg)
-			_ = os.WriteFile(filepath.Join(cfg.DataDir, "device_id"), []byte(deviceID), 0600)
+			var enrollErr error
+			deviceID, _, _, enrollErr = enroll(cfg)
+			if enrollErr != nil {
+				log.Printf("ERROR: enroll persist failures: %v", enrollErr)
+			}
+			if err := os.WriteFile(filepath.Join(cfg.DataDir, "device_id"), []byte(deviceID), 0600); err != nil {
+				log.Printf("ERROR: cannot persist device_id: %v", err)
+			}
 		}
 		runAgent(cfg, deviceID)
 	}

@@ -1,5 +1,6 @@
 # VMR - Windows Native Run (PowerShell, no Docker/WSL/Linux/Python)
 # Requires: Node 20+, Go 1.21+ (only if building agent)
+Set-Location $PSScriptRoot
 Write-Host "=== VMR Windows Native Start (PowerShell) ===" -ForegroundColor Cyan
 
 # Quiet, deterministic tooling output: no audit/funding spam, no npm warnings,
@@ -87,5 +88,5 @@ if ($ready) {
 
 Write-Host ""
 Write-Host "Windows native - no Docker, no WSL, no Linux, no Python needed. SQLite at backend/prisma/dev.db" -ForegroundColor Cyan
-Write-Host "Agent: go build -o vmr-agent.exe ./agent/supervisor && vmr-agent.exe -config agent/supervisor/config.json" -ForegroundColor Gray
+Write-Host "Agent: cd agent/supervisor; go build -o vmr-agent.exe . && .\vmr-agent.exe -config config.json" -ForegroundColor Gray
 Write-Host "Stop: close the two windows or run .\stop-windows.ps1" -ForegroundColor Gray

@@ -18,62 +18,70 @@ const updateSchema = z.object({
 });
 
 // Guard middleware is applied globally in main.ts (SuperAdmin-only for users management)
-usersRouter.get('/', async (_req, res) => {
-  if (!(await isDbAvailable())) return res.status(503).json({ error: 'Users management requires DB' });
-  const users = await prisma.user.findMany({
-    select: { id: true, email: true, role: true, mfaEnabled: true, createdAt: true, tenantId: true },
-    orderBy: { createdAt: 'asc' },
-  });
-  res.json({ users, total: users.length, roles: ROLES, source: 'db' });
+usersRouter.get('/', async (_req, res, next) => {
+  try {
+    if (!(await isDbAvailable())) return res.status(503).json({ error: 'Users management requires DB' });
+    const users = await prisma.user.findMany({
+      select: { id: true, email: true, role: true, mfaEnabled: true, createdAt: true, tenantId: true },
+      orderBy: { createdAt: 'asc' },
+    });
+    res.json({ users, total: users.length, roles: ROLES, source: 'db' });
+  } catch (e) { next(e); }
 });
 
-usersRouter.post('/', async (req, res) => {
+usersRouter.post('/', async (req, res, next) => {
   const parsed = createSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.issues });
-  if (!(await isDbAvailable())) return res.status(503).json({ error: 'Users management requires DB' });
-  const { email, password, role } = parsed.data;
-  const existing = await prisma.user.findUnique({ where: { email } });
-  if (existing) return res.status(409).json({ error: 'Email already exists' });
-  const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
-  const user = await prisma.user.create({
-    data: { email, passwordHash: bcrypt.hashSync(password, 10), role, tenantId: tenant?.id || 't_default' },
-    select: { id: true, email: true, role: true, mfaEnabled: true, createdAt: true },
-  });
-  try { const a: any = await import('../audit/routes.js'); await a.appendAudit({ action: 'user.created', targetType: 'user', targetId: user.id, afterJson: { email, role } }); } catch {}
-  res.status(201).json({ user });
+  try {
+    if (!(await isDbAvailable())) return res.status(503).json({ error: 'Users management requires DB' });
+    const { email, password, role } = parsed.data;
+    const existing = await prisma.user.findUnique({ where: { email } });
+    if (existing) return res.status(409).json({ error: 'Email already exists' });
+    const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
+    const user = await prisma.user.create({
+      data: { email, passwordHash: bcrypt.hashSync(password, 10), role, tenantId: tenant?.id || 't_default' },
+      select: { id: true, email: true, role: true, mfaEnabled: true, createdAt: true },
+    });
+    try { const a: any = await import('../audit/routes.js'); await a.appendAudit({ action: 'user.created', targetType: 'user', targetId: user.id, afterJson: { email, role } }); } catch {}
+    res.status(201).json({ user });
+  } catch (e) { next(e); }
 });
 
-usersRouter.patch('/:id', async (req, res) => {
+usersRouter.patch('/:id', async (req, res, next) => {
   const parsed = updateSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.issues });
-  if (!(await isDbAvailable())) return res.status(503).json({ error: 'Users management requires DB' });
-  const existing = await prisma.user.findUnique({ where: { id: req.params.id } });
-  if (!existing) return res.status(404).json({ error: 'Not found' });
-  const data: any = {};
-  if (parsed.data.role) data.role = parsed.data.role;
-  if (parsed.data.password) data.passwordHash = bcrypt.hashSync(parsed.data.password, 10);
-  // soft-disable: prefix passwordHash so it never matches
-  if (parsed.data.disabled === true) data.passwordHash = 'DISABLED__' + (existing.passwordHash || '');
-  if (parsed.data.disabled === false && String(existing.passwordHash).startsWith('DISABLED__')) {
-    data.passwordHash = String(existing.passwordHash).slice('DISABLED__'.length);
-  }
-  const user = await prisma.user.update({
-    where: { id: req.params.id }, data,
-    select: { id: true, email: true, role: true, mfaEnabled: true, createdAt: true },
-  });
-  try { const a: any = await import('../audit/routes.js'); await a.appendAudit({ action: 'user.updated', targetType: 'user', targetId: user.id, afterJson: parsed.data }); } catch {}
-  res.json({ user });
+  try {
+    if (!(await isDbAvailable())) return res.status(503).json({ error: 'Users management requires DB' });
+    const existing = await prisma.user.findUnique({ where: { id: req.params.id } });
+    if (!existing) return res.status(404).json({ error: 'Not found' });
+    const data: any = {};
+    if (parsed.data.role) data.role = parsed.data.role;
+    if (parsed.data.password) data.passwordHash = bcrypt.hashSync(parsed.data.password, 10);
+    // soft-disable: prefix passwordHash so it never matches
+    if (parsed.data.disabled === true) data.passwordHash = 'DISABLED__' + (existing.passwordHash || '');
+    if (parsed.data.disabled === false && String(existing.passwordHash).startsWith('DISABLED__')) {
+      data.passwordHash = String(existing.passwordHash).slice('DISABLED__'.length);
+    }
+    const user = await prisma.user.update({
+      where: { id: req.params.id }, data,
+      select: { id: true, email: true, role: true, mfaEnabled: true, createdAt: true },
+    });
+    try { const a: any = await import('../audit/routes.js'); await a.appendAudit({ action: 'user.updated', targetType: 'user', targetId: user.id, afterJson: parsed.data }); } catch {}
+    res.json({ user });
+  } catch (e) { next(e); }
 });
 
-usersRouter.delete('/:id', async (req, res) => {
-  if (!(await isDbAvailable())) return res.status(503).json({ error: 'Users management requires DB' });
-  const existing = await prisma.user.findUnique({ where: { id: req.params.id } });
-  if (!existing) return res.status(404).json({ error: 'Not found' });
-  // prevent self-delete and deleting last SuperAdmin
-  const supers = await prisma.user.count({ where: { role: 'SuperAdmin' } });
-  if (existing.role === 'SuperAdmin' && supers <= 1) return res.status(409).json({ error: 'Cannot delete the last SuperAdmin' });
-  await prisma.auditEvent.updateMany({ where: { actorId: existing.id }, data: {} }); // keep FK happy (nullable)
-  await prisma.user.delete({ where: { id: req.params.id } });
-  try { const a: any = await import('../audit/routes.js'); await a.appendAudit({ action: 'user.deleted', targetType: 'user', targetId: existing.id, beforeJson: { email: existing.email, role: existing.role } }); } catch {}
-  res.json({ ok: true });
+usersRouter.delete('/:id', async (req, res, next) => {
+  try {
+    if (!(await isDbAvailable())) return res.status(503).json({ error: 'Users management requires DB' });
+    const existing = await prisma.user.findUnique({ where: { id: req.params.id } });
+    if (!existing) return res.status(404).json({ error: 'Not found' });
+    // prevent self-delete and deleting last SuperAdmin
+    const supers = await prisma.user.count({ where: { role: 'SuperAdmin' } });
+    if (existing.role === 'SuperAdmin' && supers <= 1) return res.status(409).json({ error: 'Cannot delete the last SuperAdmin' });
+    await prisma.auditEvent.updateMany({ where: { actorId: existing.id }, data: {} }); // keep FK happy (nullable)
+    await prisma.user.delete({ where: { id: req.params.id } });
+    try { const a: any = await import('../audit/routes.js'); await a.appendAudit({ action: 'user.deleted', targetType: 'user', targetId: existing.id, beforeJson: { email: existing.email, role: existing.role } }); } catch {}
+    res.json({ ok: true });
+  } catch (e) { next(e); }
 });

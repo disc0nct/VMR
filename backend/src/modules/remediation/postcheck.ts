@@ -1,4 +1,4 @@
-import crypto from "node:crypto";
+import { sha256Json } from "../../lib/hash.js";
 
 export type PostCheckInput = {
   deviceId: string;
@@ -17,10 +17,6 @@ export type PostCheckResult = {
     hash: { preHash: string; postHash: string };
   };
 };
-
-function sha256Json(obj: any): string {
-  return "sha256:" + crypto.createHash("sha256").update(JSON.stringify(obj)).digest("hex");
-}
 
 export async function runPostCheck(input: PostCheckInput): Promise<PostCheckResult> {
   const preHash = sha256Json(input.preState ?? {});

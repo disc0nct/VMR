@@ -1,5 +1,6 @@
 "use client";
 import { useEffect, useState, useCallback } from "react";
+import Link from "next/link";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Badge, Button, Skeleton, EmptyState } from "../../components/ui";
 import { useAuth } from "../../components/auth";
@@ -232,10 +233,10 @@ export default function FindingsPage() {
                     const riskColor = f.riskScore >= 90 ? "text-vermilion" : f.riskScore >= 70 ? "text-amber-600 dark:text-amber-400" : "text-teal-600 dark:text-teal-400";
                     return (
                       <tr key={f.id}>
-                        <td className="mono font-medium text-text-primary">{f.vulnerability.cveId}</td>
-                        <td className="mono">{f.vulnerability.cvss ?? "—"}</td>
+                        <td className="mono font-medium text-text-primary">{f.vulnerability?.cveId ?? "—"}</td>
+                        <td className="mono">{f.vulnerability?.cvss ?? "—"}</td>
                         <td className={`mono font-bold ${riskColor}`}>{f.riskScore}</td>
-                        <td>{f.vulnerability.kev ? <Badge variant="danger">KEV</Badge> : <span className="mono text-2xs text-text-muted">—</span>}</td>
+                        <td>{f.vulnerability?.kev ? <Badge variant="danger">KEV</Badge> : <span className="mono text-2xs text-text-muted">—</span>}</td>
                         <td className="mono text-text-secondary text-2xs">{f.device?.hostname || f.deviceId?.slice(-8)}</td>
                         <td><Badge variant="neutral">{f.device?.group || "—"}</Badge></td>
                         <td>
@@ -257,7 +258,7 @@ export default function FindingsPage() {
                             ) : (
                               <span title="Requires Analyst+" className="inline-flex"><Button variant="ghost" disabled>Triage</Button></span>
                             )}
-                            <a href={`/devices/${f.deviceId}`} className="text-xs text-accent hover:underline px-2 py-1">Evidence</a>
+                            <Link href={`/devices/${f.deviceId}`} className="text-xs text-accent hover:underline px-2 py-1">Evidence</Link>
                           </div>
                         </td>
                       </tr>
@@ -274,10 +275,10 @@ export default function FindingsPage() {
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
             <div className="bg-surface border border-[var(--border-default)] rounded-lg w-full max-w-md p-4 space-y-3">
               <div className="flex justify-between items-center">
-                <h3 className="font-semibold text-text-primary">Triage {triageTarget.vulnerability.cveId}</h3>
+                <h3 className="font-semibold text-text-primary">Triage {triageTarget.vulnerability?.cveId ?? "—"}</h3>
                 <button onClick={() => setTriageTarget(null)} className="text-text-muted hover:text-text-primary">✕</button>
               </div>
-              <div className="text-xs text-text-secondary">Device {triageTarget.deviceId} • risk {triageTarget.riskScore} • {triageTarget.vulnerability.description?.slice(0,80)}</div>
+              <div className="text-xs text-text-secondary">Device {triageTarget.deviceId} • risk {triageTarget.riskScore} • {triageTarget.vulnerability?.description?.slice(0,80) ?? ""}</div>
               <div>
                 <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Status</label>
                 <select value={triageStatus} onChange={e => setTriageStatus(e.target.value)} className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs">

@@ -24,11 +24,12 @@ iwr -Uri http://YOUR_VMR_HOST:3001/api/v1/agent/install.ps1?token=ENROLL_TOKEN -
 
 ## Build from Source
 ```bash
-go build -o vmr-agent ./agent/supervisor
+cd agent/supervisor
+go build -o vmr-agent .
 # Cross-compile:
-GOOS=linux GOARCH=amd64 go build -o vmr-agent-linux-amd64 ./agent/supervisor
-GOOS=linux GOARCH=arm64 go build -o vmr-agent-linux-arm64 ./agent/supervisor
-GOOS=windows GOARCH=amd64 go build -o vmr-agent.exe ./agent/supervisor
+GOOS=linux GOARCH=amd64 go build -o vmr-agent-linux-amd64 .
+GOOS=linux GOARCH=arm64 go build -o vmr-agent-linux-arm64 .
+GOOS=windows GOARCH=amd64 go build -o vmr-agent.exe .
 ```
 
 ## What it does (zero manual steps)
