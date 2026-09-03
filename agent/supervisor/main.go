@@ -700,12 +700,30 @@ func handleUninstall(cfg Config, deviceID, taskID string) {
 			os.Exit(0)
 		}
 		var c *exec.Cmd
-		if _, err := exec.LookPath("setsid"); err == nil {
+		if _, err := exec.LookPath("systemd-run"); err == nil {
+			// systemd-run puts the cleanup in its OWN transient unit — surviving
+			// our service stop. setsid/nohup do NOT escape the unit's cgroup:
+			// systemd's control-group kill mode would SIGKILL the script the
+			// moment we exit, leaving the unit + data behind.
+			c = exec.Command("systemd-run", "--quiet", fmt.Sprintf("--unit=vmr-uninstall-cleanup-%d", time.Now().UnixNano()), "/bin/bash", tmp)
+			// Run (not Start): systemd-run returns as soon as the unit is
+			// registered with the bus. Starting it async and exiting immediately
+			// races the cgroup kill — systemd-run itself dies before enqueuing.
+			if out, rerr := c.CombinedOutput(); rerr != nil {
+				log.Printf("uninstall: systemd-run failed (%v: %s), falling back to setsid", rerr, truncate(strings.TrimSpace(string(out)), 120))
+				sc := exec.Command("setsid", "bash", tmp)
+				_ = sc.Start()
+				time.Sleep(500 * time.Millisecond) // let it detach before we exit
+			}
+		} else if _, err := exec.LookPath("setsid"); err == nil {
 			c = exec.Command("setsid", "bash", tmp) // new session: survives our exit
+			_ = c.Start()
+			time.Sleep(500 * time.Millisecond)
 		} else {
 			c = exec.Command("bash", "-c", "nohup bash "+tmp+" >/dev/null 2>&1 &")
+			_ = c.Start()
+			time.Sleep(500 * time.Millisecond)
 		}
-		_ = c.Start() // Start (not Run): do not block, do not wait
 	}
 	log.Printf("uninstall: cleanup detached, exiting")
 	os.Exit(0)
@@ -955,7 +973,24 @@ func execLinux(action, pkg, name, svc, port, script string) (string, int) {
 	}
 }
 
-func heartbeat(cfg Config, deviceID string) {
+// shouldAdoptPubKey: adopt the server-advertised Ed25519 key ONLY when we have
+// none (trust-on-first-use). A key change mid-identity must go through a fresh
+// enrollment, never a heartbeat — otherwise a rogue server could swap keys and
+// sign arbitrary commands.
+func shouldAdoptPubKey(current, advertised string) bool {
+	return current == "" && advertised != ""
+}
+
+// persistConfig writes cfg back to <dataDir>/config.json (0600).
+func persistConfig(cfg Config) {
+	if j, err := json.MarshalIndent(cfg, "", "  "); err == nil {
+		if err := os.WriteFile(filepath.Join(cfg.DataDir, "config.json"), j, 0600); err != nil {
+			log.Printf("ERROR: cannot persist config.json: %v", err)
+		}
+	}
+}
+
+func heartbeat(cfg Config, deviceID string) Config {
 	// Long-poll: hold up to 25s for pushed commands (sub-second dispatch) — falls back to data-only response.
 	// tryPost rotates across the server failover list on network errors.
 	b, _ := json.Marshal(map[string]interface{}{"status": "online", "inventoryHash": "stub"})
@@ -963,7 +998,7 @@ func heartbeat(cfg Config, deviceID string) {
 	resp, err := tryPost(cfg, hbPath, b)
 	if err != nil {
 		log.Printf("heartbeat fail: %v (queued)", err)
-		return
+		return cfg
 	}
 	defer resp.Body.Close()
 	if noteDeviceStatus(cfg, hbPath, resp.StatusCode) {
@@ -980,7 +1015,8 @@ func heartbeat(cfg Config, deviceID string) {
 			PayloadHash string                 `json:"payloadHash"`
 			Signature   string                 `json:"signature"`
 		} `json:"commands"`
-		ServerURLs []string `json:"serverUrls"`
+		ServerURLs      []string `json:"serverUrls"`
+		ServerPublicKey string   `json:"serverPublicKey"`
 	}
 	if err := json.Unmarshal(body, &res); err != nil {
 		log.Printf("heartbeat: ignoring malformed response: %v", err)
@@ -990,6 +1026,14 @@ func heartbeat(cfg Config, deviceID string) {
 		if defaultPool.merge(res.ServerURLs) {
 			log.Printf("heartbeat: learned %d server address(es) from server", len(res.ServerURLs))
 		}
+	}
+	// Self-healing: a reinstalled config.json (installer rewrote it while keeping
+	// device_id) has no serverPubKey — without it every signed command is refused
+	// fail-closed. Adopt the advertised key once (TOFU) and persist it.
+	if shouldAdoptPubKey(cfg.ServerPubKey, res.ServerPublicKey) {
+		cfg.ServerPubKey = res.ServerPublicKey
+		persistConfig(cfg)
+		log.Printf("heartbeat: adopted server public key (%s…) — signed commands now verifiable", res.ServerPublicKey[:12])
 	}
 	for _, cmd := range res.Commands {
 		if !allowList[cmd.Action] {
@@ -1012,6 +1056,7 @@ func heartbeat(cfg Config, deviceID string) {
 		log.Printf("executing %s %v", cmd.Action, cmd.Params)
 		go execute(cfg, deviceID, cmd.Action, cmd.Params, cmd.ID)
 	}
+	return cfg
 }
 
 func enroll(cfg Config) (string, string, string, error) {
@@ -1428,7 +1473,7 @@ func runAgent(cfg Config, deviceID string) {
 	// Long-poll loop: each heartbeat blocks up to 25s server-side for pushed commands,
 	// so effective cycle is ~30s with sub-second command delivery; also acts as liveness.
 	for {
-		heartbeat(cfg, deviceID)
+		cfg = heartbeat(cfg, deviceID) // returns cfg with any self-healed serverPubKey
 		jitter := time.Duration(time.Now().UnixNano()%5) * time.Second
 		time.Sleep(5*time.Second + jitter)
 		select {

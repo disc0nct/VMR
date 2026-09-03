@@ -106,6 +106,16 @@ describe("DELETE /devices/:id with agent uninstall", () => {
     await cleanupDevice(dev.id);
   });
 
+  it("heartbeat advertises serverPublicKey so keyless agents self-heal", async () => {
+    if (!(await isDbAvailable())) return;
+    const dev = await createDevice('hb-pub-' + uid(), true);
+    const r = await request(app).post(`/api/v1/agents/${dev.id}/heartbeat`).set("Authorization", op()).send({ status: "online" });
+    expect(r.status).toBe(200);
+    expect(typeof r.body.serverPublicKey).toBe('string');
+    expect((r.body.serverPublicKey as string).length).toBeGreaterThan(20);
+    await cleanupDevice(dev.id);
+  });
+
   it("install.sh is hardened: atomic tmp download, retries, size guard, stale-dir fix", async () => {
     const r = await request(app).get("/api/v1/agent/install.sh?token=T");
     expect(r.status).toBe(200);
@@ -115,5 +125,6 @@ describe("DELETE /devices/:id with agent uninstall", () => {
     expect(r.text).toContain("-lt 2000000");
     expect(r.text).toContain('rm -rf "$DATA_DIR/vmr-agent"');
     expect(r.text).toContain("Failed writing body");
+    expect(r.text).toContain("serverPubKey"); // reinstall must preserve the key (else signed commands fail-closed)
   });
 });

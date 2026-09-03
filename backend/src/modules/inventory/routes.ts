@@ -4,8 +4,8 @@ import crypto from 'node:crypto';
 import { computeRiskScore, computeSlaDue } from '../../lib/risk.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb, isSqliteUrl } from '../../lib/db.js';
-import { matchesVuln } from '../../lib/version.js';
-import { signCommand } from '../../lib/pki.js';
+import { matchesVuln, buildAliasIndex, candidateVulns } from '../../lib/version.js';
+import { signCommand, serverPublicKeyB64 } from '../../lib/pki.js';
 import { getLanUrls, backendPort } from '../../lib/net.js';
 
 // Advertised server addresses for agent failover (same source as /agent/server-urls).
@@ -164,11 +164,14 @@ inventoryRouter.post('/:id/inventory', async (req, res) => {
       // Auto-correlation: data-driven (aliases + semantic version compare) — no hardcoded rules
       try {
         const vulns: any[] = await prisma.vulnerability.findMany();
+        // O(1)-per-package candidate lookup — scanning all 4k+ vulns per package
+        // re-tokenized millions of strings and timed out agent inventory POSTs.
+        const aliasIndex = buildAliasIndex(vulns);
         const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
         const tenantId = tenant?.id || updated.tenantId;
         const isSqlite = isSqliteUrl();
         for (const s of parsed.data.collectors.software) {
-          for (const v of vulns) {
+          for (const v of candidateVulns(aliasIndex, String(s.name || ''))) {
             if (!matchesVuln(v, s)) continue;
             const existingFinding = await prisma.finding.findFirst({ where: { deviceId: updated.id, vulnerabilityId: v.id } });
             if (!existingFinding) {
@@ -431,7 +434,7 @@ inventoryRouter.post('/:id/heartbeat', async (req, res) => {
       if (pushed) commands = pushed;
       else ({ commands } = await collectCommands(req.params.id)); // re-check once after timeout
     }
-    return { status: 'ok', commands, serverTime: new Date().toISOString(), source: 'db', longPoll: waitMs > 0, serverUrls: lanServerUrls() };
+    return { status: 'ok', commands, serverTime: new Date().toISOString(), source: 'db', longPoll: waitMs > 0, serverUrls: lanServerUrls(), serverPublicKey: serverPublicKeyB64() };
   }, async () => {
     await ensureFallbackSeeded();
     const dev = devices.find(d => d.id === req.params.id);
@@ -445,7 +448,7 @@ inventoryRouter.post('/:id/heartbeat', async (req, res) => {
       const pending = tasks.filter((t: any) => t.deviceId === req.params.id && t.status === 'dispatched').slice(0,5);
       commands.push(...pending.map((t: any) => ({ id: t.id, action: t.action, params: t.paramsJson, payloadHash: t.payloadHash, signature: t.signature })));
     } catch {}
-    return { status: 'ok', commands, serverTime: new Date().toISOString(), source: 'fallback', serverUrls: lanServerUrls() };
+    return { status: 'ok', commands, serverTime: new Date().toISOString(), source: 'fallback', serverUrls: lanServerUrls(), serverPublicKey: serverPublicKeyB64() };
   });
   if (!result) return res.status(404).json({ error: 'Device not found' });
   res.json(result);

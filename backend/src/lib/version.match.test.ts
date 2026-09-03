@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { matchesVuln } from "./version.js";
+import { matchesVuln, buildAliasIndex, candidateVulns } from "./version.js";
 
 const v = (aliases: string, fixedVersion?: string) => ({ cveId: "CVE-TEST", aliases, fixedVersion });
 
@@ -27,5 +27,32 @@ describe("matchesVuln token-boundary matching", () => {
   it("version gate still applies", () => {
     expect(matchesVuln(v("nginx", "1.25.3"), { name: "nginx", version: "1.26.0" })).toBe(false);
     expect(matchesVuln(v("nginx"), { name: "nginx", version: "1.18.0" })).toBe(true); // no fixedVersion → flag
+  });
+});
+
+describe("buildAliasIndex/candidateVulns equivalence (fast path == full scan)", () => {
+  const vulns = [
+    { cveId: "A", aliases: "openssl,libssl", fixedVersion: "3.0.12" },
+    { cveId: "B", aliases: "windows,win32k", fixedVersion: "KB1" },
+    { cveId: "C", aliases: "xz-utils,trivy", fixedVersion: "5.4.5" },
+    { cveId: "D", aliases: "nginx", fixedVersion: "1.25.3" },
+    { cveId: "E", aliases: "libssl1", fixedVersion: "9" },
+    { cveId: "F", aliases: "linux-headers-5.15.0-46-generic,trivy", fixedVersion: "9999" },
+  ];
+  const names = ["openssl", "libssl1.1", "libkf5windowsystem-data", "windows-defaults", "xz-utils", "trivy", "osquery", "nginx1.18", "linux-image-6.8", "linux-headers-5.15.0-46-generic", "randompkg"];
+  it("candidates are a superset of true matches for every package", () => {
+    const idx = buildAliasIndex(vulns);
+    for (const name of names) {
+      const sw = { name, version: "1.0" };
+      const full = vulns.filter((vu) => matchesVuln(vu, sw));
+      const cand = candidateVulns(idx, name);
+      for (const m of full) {
+        if (!cand.includes(m)) throw new Error(`${m.cveId} matches ${name} but was not a candidate`);
+      }
+    }
+  });
+  it("provenance-only aliases produce no candidates", () => {
+    const idx = buildAliasIndex([{ cveId: "P", aliases: "trivy", fixedVersion: "9.9.9" }]);
+    expect(candidateVulns(idx, "trivy").length).toBe(0);
   });
 });

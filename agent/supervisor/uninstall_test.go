@@ -39,6 +39,18 @@ func TestBuildUninstallScriptQuotesDataDir(t *testing.T) {
 	}
 }
 
+func TestShouldAdoptPubKey(t *testing.T) {
+	if !shouldAdoptPubKey("", "abc123") {
+		t.Fatal("must adopt advertised key when none configured (reinstall-kept-identity case)")
+	}
+	if shouldAdoptPubKey("existing", "abc123") {
+		t.Fatal("must NEVER swap an established key via heartbeat (TOFU — key change requires re-enroll)")
+	}
+	if shouldAdoptPubKey("", "") {
+		t.Fatal("nothing to adopt")
+	}
+}
+
 func TestBuildUninstallScriptWindows(t *testing.T) {
 	s := buildUninstallScript("windows", `C:\ProgramData\VMR`)
 	for _, want := range []string{`sc stop "VMR Agent"`, `sc delete "VMR Agent"`, `rmdir /s /q`} {

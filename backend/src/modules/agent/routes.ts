@@ -46,9 +46,16 @@ if ($dlLen -lt 2000000) {
 }
 Write-Host "      OK ($([math]::Round($dlLen/1MB,1)) MB)" -ForegroundColor Green
 
-# 2b. Write config with server failover list (used if the primary address ever changes)
+# 2b. Write config with server failover list (used if the primary address ever changes).
+# Preserve serverPubKey from a previous install — reinstalling keeps the device
+# identity, and without the key the agent refuses every signed command (fail-closed).
+$OldPub = ""
+if (Test-Path "$DataDir\\config.json") {
+  try { $OldPub = (Get-Content "$DataDir\\config.json" -Raw | ConvertFrom-Json).serverPubKey } catch {}
+}
+if ($OldPub) { Write-Host "      preserving serverPubKey from previous install" -ForegroundColor DarkGray }
 $ServerFailover = '${failoverJson}'
-$ConfigJson = '{ "serverUrl": "' + $ServerUrl + '", "serverUrls": ' + $ServerFailover + ', "enrollToken": "' + $Token + '", "dataDir": "' + $DataDir + '" }'
+$ConfigJson = '{ "serverUrl": "' + $ServerUrl + '", "serverUrls": ' + $ServerFailover + ', "enrollToken": "' + $Token + '", "dataDir": "' + $DataDir + '", "serverPubKey": "' + $OldPub + '" }'
 Set-Content -Path "$DataDir\\config.json" -Value $ConfigJson -Encoding Ascii
 
 # 3. Install as Windows service (the agent auto-enrolls on first boot using the token)
@@ -187,10 +194,18 @@ chmod 700 "$DATA_DIR/vmr-agent"
 
 # 3. Write config — agent auto-enrolls on first boot using the token.
 # serverUrls is the failover list the agent rotates through if the primary moves.
+# Preserve serverPubKey from a previous install: reinstalling keeps the existing
+# device identity (device_id is not deleted), and without the key the agent
+# refuses every signed command (fail-closed) — including uninstall.
 echo "[2/4] Configuring..."
 FAILOVER_JSON='${failoverJson}'
+OLD_PUB=""
+if [ -f "$DATA_DIR/config.json" ]; then
+  OLD_PUB=$(sed -n 's/.*"serverPubKey"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\\1/p' "$DATA_DIR/config.json" 2>/dev/null | head -1)
+  [ -n "$OLD_PUB" ] && echo "      preserving serverPubKey from previous install"
+fi
 cat > "$DATA_DIR/config.json" <<EOF2
-{"serverUrl":"$SERVER_URL","serverUrls":$FAILOVER_JSON,"enrollToken":"$TOKEN","dataDir":"$DATA_DIR"}
+{"serverUrl":"$SERVER_URL","serverUrls":$FAILOVER_JSON,"enrollToken":"$TOKEN","dataDir":"$DATA_DIR","serverPubKey":"$OLD_PUB"}
 EOF2
 
 # 4. Create systemd service (auto-start on boot, auto-restart on crash)

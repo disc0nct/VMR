@@ -57,6 +57,63 @@ export function parseAliases(v: any): string[] {
 function nameTokens(s: string): string[] {
   return String(s || '').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
 }
+
+/**
+ * Alias index for O(software) correlation instead of O(software × vulns).
+ * A full fleet scan (4k+ vulns × 2k packages) must not re-tokenize every alias
+ * per package — that took minutes and timed out agent inventory POSTs.
+ *
+ * Two lookup paths:
+ *  - EXACT: multi-token aliases (trivy pkg names like "linux-headers-5.15.0-46")
+ *    are keyed by their normalized form and matched against the normalized
+ *    software NAME. (They must NOT go through the token index — their digit
+ *    tokens would pull thousands of candidates per package.)
+ *  - TOKEN: single-token aliases ("openssl", "xz") keyed per token, skipping
+ *    pure-digit tokens; a software token also hits an alias when it is the
+ *    alias + digit suffix ("libssl1" ~ "libssl"), mirrored by stripping.
+ */
+export interface AliasIndex {
+  byToken: Map<string, any[]>;
+  byExact: Map<string, any[]>;
+}
+function normalize(s: string): string {
+  return nameTokens(s).join('-');
+}
+export function buildAliasIndex(vulns: any[]): AliasIndex {
+  const byToken = new Map<string, any[]>();
+  const byExact = new Map<string, any[]>();
+  const push = (m: Map<string, any[]>, k: string, v: any) => {
+    const arr = m.get(k);
+    if (arr) { if (arr[arr.length - 1] !== v) arr.push(v); } else m.set(k, [v]);
+  };
+  for (const v of vulns) {
+    for (const a of parseAliases(v)) {
+      if (PROVENANCE_TAGS.has(a)) continue;
+      const at = nameTokens(a);
+      if (!at.length) continue;
+      if (at.length === 1) {
+        if (!/^\d+$/.test(at[0])) push(byToken, at[0], v);
+      } else {
+        push(byExact, at.join('-'), v);
+      }
+    }
+  }
+  return { byToken, byExact };
+}
+export function candidateVulns(index: AliasIndex, swName: string): any[] {
+  const out = new Set<any>();
+  const exact = index.byExact.get(normalize(swName));
+  if (exact) for (const v of exact) out.add(v);
+  for (const t of nameTokens(swName)) {
+    if (/^\d+$/.test(t)) continue; // digit tokens carry no product identity
+    const stripped = t.replace(/\d+$/, ''); // "libssl1" -> "libssl"
+    for (const key of stripped !== t ? [t, stripped] : [t]) {
+      const arr = index.byToken.get(key);
+      if (arr) for (const v of arr) out.add(v);
+    }
+  }
+  return [...out];
+}
 function tokenMatchesAlias(tok: string, alias: string): boolean {
   if (tok === alias) return true;
   // alias + digit suffix: "libssl1" matches "libssl", "httpd2" matches "httpd"
@@ -75,15 +132,9 @@ export function matchesVuln(vuln: any, sw: { name: string; version: string }): b
     const at = nameTokens(a);
     if (!at.length) return false;
     if (at.length === 1) return toks.some((t) => tokenMatchesAlias(t, at[0]));
-    // multi-token alias ("xz utils"): contiguous token run
-    for (let i = 0; i + at.length <= toks.length; i++) {
-      let ok = true;
-      for (let j = 0; j < at.length; j++) {
-        if (!tokenMatchesAlias(toks[i + j], at[j])) { ok = false; break; }
-      }
-      if (ok) return true;
-    }
-    return false;
+    // multi-token alias = a specific package name ("xz-utils", "linux-headers-5.15.0-46"):
+    // exact normalized identity, not a token run (the index serves it as such).
+    return at.join('-') === toks.join('-');
   });
   if (!hit) return false;
   if (!vuln.fixedVersion) return true;
