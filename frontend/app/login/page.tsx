@@ -1,5 +1,6 @@
 "use client";
 import { Suspense, useEffect, useState } from "react";
+import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { ThemeToggle } from "../../components/theme-toggle";
 import { Button } from "../../components/ui";
@@ -88,7 +89,7 @@ function LoginInner() {
           </form>
 
           <div className="mt-4 text-center">
-            <a href="/" className="text-xs text-accent hover:underline">← Back to console</a>
+            <Link href="/" className="text-xs text-accent hover:underline">← Back to console</Link>
           </div>
 
           <div className="mt-6 text-center text-2xs text-text-muted leading-relaxed">

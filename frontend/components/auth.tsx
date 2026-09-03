@@ -91,26 +91,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
 export function useAuth(): AuthCtx {
   const ctx = useContext(AuthContext);
-  if (ctx) return ctx;
-  // fallback for pages rendered outside provider (should not happen after layout wraps)
-  const [user, setUser] = useState<AuthUser | null>(() => readUserSync());
-  const [loaded, setLoaded] = useState(false);
-  const load = useCallback(() => {
-    setUser(readUserSync());
-    setLoaded(true);
-  }, []);
-  useEffect(() => {
-    load();
-  }, [load]);
-  const can = useCallback(
-    (action: string) => {
-      if (!user) return false;
-      if (user.role === "SuperAdmin" || user.role === "TenantAdmin") return true;
-      return PERMS[action]?.includes(user.role) ?? false;
-    },
-    [user],
-  );
-  return { user, loaded, load, can, isSuperAdmin: user?.role === "SuperAdmin", logout: () => {} };
+  // Fail fast outside the provider: a silent local-state fallback would call
+  // hooks conditionally (crash class "Rendered fewer hooks than expected").
+  // AuthProvider wraps the whole app in app/layout.tsx, so this never fires.
+  if (!ctx) throw new Error("useAuth must be used inside <AuthProvider>");
+  return ctx;
 }
 
 export function getToken() {

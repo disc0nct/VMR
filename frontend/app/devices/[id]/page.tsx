@@ -1,5 +1,7 @@
 "use client";
 import { useEffect, useState } from "react";
+import Link from "next/link";
+import { useParams } from "next/navigation";
 import { Shell, PageHeader, Content } from "../../../components/shell";
 import { Card, Badge, Button } from "../../../components/ui";
 import { EvidenceDiff } from "../../../components/evidence-diff";
@@ -7,7 +9,10 @@ import { useRole } from "../../../components/rbac";
 
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
 
-export default function DevicePage({ params }: { params: { id: string } }) {
+export default function DevicePage() {
+  // Next 15+: route params are read via useParams() (params prop is async)
+  const routeParams = useParams();
+  const deviceId = String((routeParams as any)?.id || "");
   const [data, setData] = useState<any>(null);
   const [findings, setFindings] = useState<any[]>([]);
   const [tasks, setTasks] = useState<any[]>([]);
@@ -23,14 +28,14 @@ export default function DevicePage({ params }: { params: { id: string } }) {
 
   async function fetchEvidence(f: any) {
     try {
-      const res = await fetch(`${API}/reports/evidence/${params.id}/${f.id}/diff`);
+      const res = await fetch(`${API}/reports/evidence/${deviceId}/${f.id}/diff`);
       if (res.ok) {
         const j = await res.json();
         setEvidence(j.evidence || j);
         return;
       }
       // fallback direct evidence path (legacy)
-      const r2 = await fetch(`${API}/evidence/${params.id}/${f.id}/diff`);
+      const r2 = await fetch(`${API}/evidence/${deviceId}/${f.id}/diff`);
       if (r2.ok) {
         const j2 = await r2.json();
         setEvidence(j2.evidence || j2);
@@ -39,11 +44,11 @@ export default function DevicePage({ params }: { params: { id: string } }) {
   }
 
   useEffect(() => {
-    fetch(`${API}/devices/${params.id}`)
+    fetch(`${API}/devices/${deviceId}`)
       .then((r) => r.json())
       .then(setData)
       .catch(() => {});
-    fetch(`${API}/findings?deviceId=${params.id}`)
+    fetch(`${API}/findings?deviceId=${deviceId}`)
       .then((r) => r.json())
       .then((d) => {
         const list = d.findings || [];
@@ -51,11 +56,11 @@ export default function DevicePage({ params }: { params: { id: string } }) {
         if (list[0]) fetchEvidence(list[0]);
       })
       .catch(() => {});
-    fetch(`${API}/remediations?deviceId=${params.id}`)
+    fetch(`${API}/remediations?deviceId=${deviceId}`)
       .then((r) => r.json())
       .then((d) => setTasks(d.tasks || []))
       .catch(() => {});
-  }, [params.id]);
+  }, [deviceId]);
 
   async function handleRescan() {
     const t = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
@@ -63,14 +68,14 @@ export default function DevicePage({ params }: { params: { id: string } }) {
       const res = await fetch(`${API}/scans/trigger`, {
         method: "POST",
         headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) },
-        body: JSON.stringify({ deviceId: params.id, full: true }),
+        body: JSON.stringify({ deviceId: deviceId, full: true }),
       });
       const j = await res.json();
       if (!res.ok) setStatusMsg(`Rescan failed: ${j.error || res.status}`);
       else setStatusMsg(`Rescan triggered: ${j.message || `${j.scans?.length} scan(s)`} — agent will re-collect and correlate`);
       // refresh scans
       setTimeout(() => {
-        fetch(`${API}/findings?deviceId=${params.id}`)
+        fetch(`${API}/findings?deviceId=${deviceId}`)
           .then((r) => r.json())
           .then((d) => setFindings(d.findings || []))
           .catch(() => {});
@@ -93,7 +98,7 @@ export default function DevicePage({ params }: { params: { id: string } }) {
         method: "POST",
         headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) },
         body: JSON.stringify({
-          deviceId: params.id,
+          deviceId: deviceId,
           findingId: f.id,
           action: isKb ? "patch_install" : "pkg_update",
           params: { pkg: f.evidenceJson?.software?.name || f.vulnerability?.cveId || "openssl", targetVersion: f.vulnerability?.fixedVersion || "latest", cve: f.vulnerability?.cveId },
@@ -103,7 +108,7 @@ export default function DevicePage({ params }: { params: { id: string } }) {
       if (!res.ok) setStatusMsg(`Remediate failed: ${typeof j.error === "string" ? j.error : JSON.stringify(j.error).slice(0, 80)}`);
       else {
         setStatusMsg(`Created ${j.task.id} (${j.task.status})`);
-        fetch(`${API}/remediations?deviceId=${params.id}`)
+        fetch(`${API}/remediations?deviceId=${deviceId}`)
           .then((r) => r.json())
           .then((d) => setTasks(d.tasks || []))
           .catch(() => {});
@@ -130,7 +135,7 @@ export default function DevicePage({ params }: { params: { id: string } }) {
       if (!res.ok) setStatusMsg(`Rollback failed: ${j.error || res.status}`);
       else {
         setStatusMsg(`Rollback dispatched: ${j.rollbackTask?.id || j.task?.id}`);
-        fetch(`${API}/remediations?deviceId=${params.id}`)
+        fetch(`${API}/remediations?deviceId=${deviceId}`)
           .then((r) => r.json())
           .then((d) => setTasks(d.tasks || []))
           .catch(() => {});
@@ -143,9 +148,9 @@ export default function DevicePage({ params }: { params: { id: string } }) {
   if (!data) {
     return (
       <Shell active="/devices">
-        <PageHeader title="Device" subtitle={`Loading ${params.id}…`} />
+        <PageHeader title="Device" subtitle={`Loading ${deviceId}…`} />
         <Content>
-          <div className="mono text-sm text-text-muted p-6">Loading device {params.id}…</div>
+          <div className="mono text-sm text-text-muted p-6">Loading device {deviceId}…</div>
         </Content>
       </Shell>
     );
@@ -189,9 +194,9 @@ export default function DevicePage({ params }: { params: { id: string } }) {
             ID {d.id} • IP {d.ip || d.ipAddress || "—"} • cert {d.certFingerprint ? `${String(d.certFingerprint).slice(0, 16)}…` : "—"}
           </div>
           <div className="mt-2">
-            <a href="/devices" className="mono text-xs text-accent hover:underline">
+            <Link href="/devices" className="mono text-xs text-accent hover:underline">
               ← Back to devices
-            </a>
+            </Link>
           </div>
         </Card>
 

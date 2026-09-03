@@ -1,5 +1,6 @@
 "use client";
 import { useEffect, useState, useCallback } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Shell, PageHeader, Content } from "../components/shell";
 import { Button, Card, Stat, Badge, EmptyState, Skeleton, CopyButton } from "../components/ui";
@@ -253,7 +254,7 @@ export default function Dashboard() {
       title: "Hosts", span2: true,
       render: () => (
         <Card title="Hosts" subtitle={`${devices.length} managed`} padding="p-0"
-          actions={<a href="/devices" className="text-xs text-accent hover:underline">Manage</a>}>
+          actions={<Link href="/devices" className="text-xs text-accent hover:underline">Manage</Link>}>
           {loading ? <div className="p-4"><Skeleton /></div> : devices.length === 0 ? (
             <EmptyState icon="M9 3v2m6-2v2M9 19v2m6-2v2M5 9H3m2 6H3m18-6h-2m-2 6h2M7 19h10a2 2 0 002-2V7a2 2 0 00-2-2H7a2 2 0 00-2 2v10a2 2 0 002 2zM9 9h6v6H9z"
               title="No hosts" description="Add your first host using the enrollment wizard below." />

@@ -23,7 +23,9 @@
   },
   "overrides": {
     "glob": "^10.5.0",
-    "qs": "^6.16.0"
+    "qs": "^6.16.0",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0"
   },
   "devDependencies": {
     "@vitest/coverage-v8": "^4.1.11"

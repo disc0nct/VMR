@@ -134,7 +134,7 @@ export default function ReportsPage() {
               <div className="h-[180px]">
                 <ResponsiveContainer width="100%" height="100%">
                   <PieChart>
-                    <Pie data={osData} cx="50%" cy="50%" innerRadius={50} outerRadius={70} dataKey="value" label={({ name, value }) => `${name} ${value}`}>
+                    <Pie data={osData} cx="50%" cy="50%" innerRadius={50} outerRadius={70} dataKey="value" label={({ name, value }: any) => `${name} ${value}`}>
                       {osData.map((_, i) => <Cell key={i} fill={i===0 ? "#3B82F6" : i===1 ? "#F59E0B" : "#94A3B8"} />)}
                     </Pie>
                     <Tooltip contentStyle={{ background: "var(--bg-surface)", border: "1px solid var(--border-default)", fontSize: 12 }} />

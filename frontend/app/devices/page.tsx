@@ -1,5 +1,6 @@
 "use client";
 import { useEffect, useState } from "react";
+import Link from "next/link";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Badge, Skeleton, EmptyState, Button } from "../../components/ui";
 
@@ -20,7 +21,7 @@ export default function DevicesPage() {
         : devices.length === 0 ? (
           <Card><EmptyState icon="M9 3v2m6-2v2M9 19v2m6-2v2M5 9H3m2 6H3m18-6h-2m-2 6h2M7 19h10a2 2 0 002-2V7a2 2 0 00-2-2H7a2 2 0 00-2 2v10a2 2 0 002 2zM9 9h6v6H9z"
             title="No devices" description="Install the VMR agent on your hosts. Use the enrollment wizard on the dashboard to get started."
-            action={<a href="/"><Button variant="primary">Go to enrollment wizard</Button></a>} /></Card>
+            action={<Link href="/"><Button variant="primary">Go to enrollment wizard</Button></Link>} /></Card>
         ) : (
           <Card padding="p-0">
             <div className="overflow-auto">

@@ -3,7 +3,9 @@ import type { NextRequest } from "next/server";
 
 const PUBLIC_PATHS = ["/login", "/_next", "/favicon.ico"];
 
-export function middleware(req: NextRequest) {
+// Next.js 16 "proxy" convention (replaces deprecated middleware.ts).
+// Same login gate as before: vmr_token cookie required everywhere except PUBLIC_PATHS.
+export function proxy(req: NextRequest) {
   const { pathname } = req.nextUrl;
   if (PUBLIC_PATHS.some(p => pathname === p || pathname.startsWith(p + "/") || pathname.startsWith("/_next/"))) {
     return NextResponse.next();
