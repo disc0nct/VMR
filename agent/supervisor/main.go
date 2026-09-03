@@ -1081,10 +1081,11 @@ func enroll(cfg Config) (string, string, string, error) {
 	}
 	csrPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER})
 	// JSON body: use json.Marshal for proper escaping (PEM newlines become \n in JSON, server unescapes them)
-	bodyBytes, err := json.Marshal(map[string]string{
-		"enrollToken": cfg.EnrollToken,
-		"csr":         string(csrPEM),
-	})
+	body := map[string]string{"enrollToken": cfg.EnrollToken, "csr": string(csrPEM)}
+	for k, val := range basicSystemInfo() { // stamp the device row with the REAL identity at enroll
+		body[k] = val
+	}
+	bodyBytes, err := json.Marshal(body)
 	if err != nil {
 		log.Printf("json marshal: %v", err)
 		return "dev_stub", "", "", nil
@@ -1479,7 +1480,10 @@ func runAgent(cfg Config, deviceID string) {
 		select {
 		case <-scanTicker.C:
 			log.Printf("periodic scan (6h)")
-			doInventory()
+	// Initial full scan runs CONCURRENTLY with the heartbeat loop: a trivy pass
+	// takes minutes, and blocking on it delayed command delivery (an operator
+	// Remove click sat unhandled until the scan finished).
+	go doInventory()
 		default:
 		}
 		select {

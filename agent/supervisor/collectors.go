@@ -61,6 +61,28 @@ func shortHostname() string {
 	return h
 }
 
+// basicSystemInfo: lightweight identity for the enroll request — hostname, OS,
+// version, arch. NO packages/ports/trivy. The server stamps the device row with
+// these so the console shows the real host immediately instead of a
+// "host-xxxx / Unknown 0.0.0" placeholder until the first heavy scan lands.
+func basicSystemInfo() map[string]string {
+	info := map[string]string{"arch": mapArch(runtime.GOARCH)}
+	host, _ := os.Hostname()
+	if host == "" {
+		host = "unknown-host"
+	}
+	info["hostname"] = host
+	switch runtime.GOOS {
+	case "windows":
+		info["os"] = "Windows"
+		info["osVersion"] = winOSVersion()
+	default:
+		info["os"] = "Linux"
+		info["osVersion"] = linuxOSVersion()
+	}
+	return info
+}
+
 func mapArch(a string) string {
 	switch a {
 	case "amd64":
