@@ -16,9 +16,29 @@ function lanServerUrls(): string[] {
     return [];
   }
 }
-import { waitForCommands } from '../../lib/realtime.js';
+import { waitForCommands, pushCommands } from '../../lib/realtime.js';
 
 export const inventoryRouter = Router();
+
+// Remove a device from the in-memory fallback store (used when the DB is down
+// and by the remediation result hook after a confirmed agent uninstall).
+export async function deleteFallbackDevice(deviceId: string): Promise<{ deleted: boolean; softwareRemoved: number }> {
+  const idx = devices.findIndex(d => d.id === deviceId);
+  if (idx < 0) return { deleted: false, softwareRemoved: 0 };
+  devices.splice(idx, 1);
+  const swBefore = softwareDb.length;
+  for (let i = softwareDb.length - 1; i >= 0; i--) {
+    if (softwareDb[i].deviceId === deviceId) softwareDb.splice(i, 1);
+  }
+  try {
+    const remMod: any = await import('../remediation/routes.js');
+    const tasks: any[] = (remMod.remediationRouter as any)?.memoryTasks || [];
+    for (let i = tasks.length - 1; i >= 0; i--) {
+      if (tasks[i].deviceId === deviceId) tasks.splice(i, 1);
+    }
+  } catch {}
+  return { deleted: true, softwareRemoved: swBefore - softwareDb.length };
+}
 
 // Fallback in-memory stores ONLY when DB is not available (Windows without `prisma migrate`)
 // Real data is in Prisma (sqlite file:./dev.db or postgres). This fallback is empty after startup and populated only if DB unreachable.
@@ -484,4 +504,86 @@ inventoryRouter.post('/', async (req, res) => {
     return { device: dev, source: 'fallback' };
   });
   res.status(201).json(data);
+});
+
+// Online = agent heartbeat within 5 minutes (same threshold as GET /devices).
+function isAgentOnline(lastHeartbeat: any): boolean {
+  if (!lastHeartbeat) return false;
+  const ageMs = Date.now() - new Date(lastHeartbeat).getTime();
+  return Number.isFinite(ageMs) && ageMs < 5 * 60 * 1000;
+}
+
+async function auditDevice(action: string, targetId: string, afterJson?: any) {
+  try {
+    const a: any = await import('../audit/routes.js');
+    await a.appendAudit({ action, targetType: 'device', targetId, afterJson });
+  } catch {}
+}
+
+// DELETE /devices/:id — remove a device.
+// - Agent ONLINE (heartbeat < 5 min): dispatches a signed `uninstall_agent` command
+//   (instant via long-poll push + persisted as a dispatched task). The device row is
+//   removed when the agent reports uninstall success (see POST /remediations/:id/result).
+//   Returns 202 { status: 'uninstall_pending' }.
+// - Agent OFFLINE or never enrolled: deletes the device immediately — Prisma cascade
+//   removes agent/software/findings/scans/tasks. Returns 200 { status: 'deleted' }.
+// - ?force=true: delete immediately even when the agent looks online (dead agent that
+//   never confirms; a returning agent re-enrolls as a new device).
+// Auth: main.ts write-chain (JWT + SuperAdmin/Analyst/Operator).
+inventoryRouter.delete('/:id', async (req, res) => {
+  const deviceId = req.params.id;
+  const force = req.query.force === 'true';
+  const actor = (req as any).user?.email || (req as any).user?.sub || 'operator';
+  const data = await withDb(async (): Promise<{ http: number; body: any } | null> => {
+    const dev: any = await prisma.device.findUnique({ where: { id: deviceId }, include: { agent: true } });
+    if (!dev) return null;
+    const findingsRemoved = await prisma.finding.count({ where: { deviceId } });
+    const online = isAgentOnline(dev.agent?.lastHeartbeat);
+    if (!force && online) {
+      const params = { reason: `device ${dev.hostname} deleted by ${actor}` };
+      const payloadHash = 'sha256:' + crypto.createHash('sha256').update(JSON.stringify(params)).digest('hex').slice(0, 16);
+      const signature = signCommand(payloadHash); // real Ed25519 — agent verifies before uninstalling
+      const task: any = await prisma.remediationTask.create({
+        data: {
+          tenantId: dev.tenantId,
+          deviceId,
+          action: 'uninstall_agent',
+          paramsJson: (isSqliteUrl() ? JSON.stringify(params) : params) as any,
+          payloadHash,
+          signature,
+          status: 'dispatched',
+        } as any,
+      });
+      pushCommands(deviceId, [{ id: task.id, action: 'uninstall_agent', params, payloadHash, signature }]);
+      await auditDevice('device.uninstall_dispatched', deviceId, { hostname: dev.hostname, taskId: task.id, actor, findingsPending: findingsRemoved });
+      return { http: 202, body: { status: 'uninstall_pending', deviceId, hostname: dev.hostname, taskId: task.id, findingsPending: findingsRemoved, source: 'db' } };
+    }
+    await prisma.device.delete({ where: { id: deviceId } }); // cascades agent/software/findings/scans/tasks
+    await auditDevice('device.deleted', deviceId, { hostname: dev.hostname, actor, forced: force, wasOnline: online, findingsRemoved });
+    return { http: 200, body: { status: 'deleted', deviceId, hostname: dev.hostname, forced: force, findingsRemoved, source: 'db' } };
+  }, async (): Promise<{ http: number; body: any } | null> => {
+    await ensureFallbackSeeded();
+    const dev = devices.find(d => d.id === deviceId);
+    if (!dev) return null;
+    const online = isAgentOnline(dev.lastHeartbeat);
+    if (!force && online) {
+      try {
+        const remMod: any = await import('../remediation/routes.js');
+        (remMod.remediationRouter as any).memoryTasks = (remMod.remediationRouter as any).memoryTasks || [];
+        const params = { reason: `device ${dev.hostname} deleted by ${actor}` };
+        const payloadHash = 'sha256:' + crypto.createHash('sha256').update(JSON.stringify(params)).digest('hex').slice(0, 16);
+        const task = { id: 't_' + Math.random().toString(36).slice(2, 8), tenantId: 't_default', deviceId, action: 'uninstall_agent', paramsJson: params, payloadHash, signature: signCommand(payloadHash), status: 'dispatched', createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
+        (remMod.remediationRouter as any).memoryTasks.push(task);
+        pushCommands(deviceId, [{ id: task.id, action: 'uninstall_agent', params, payloadHash, signature: task.signature }]);
+        await auditDevice('device.uninstall_dispatched', deviceId, { hostname: dev.hostname, taskId: task.id, actor });
+        return { http: 202, body: { status: 'uninstall_pending', deviceId, hostname: dev.hostname, taskId: task.id, source: 'fallback' } };
+      } catch {}
+    }
+    const r = await deleteFallbackDevice(deviceId);
+    if (!r.deleted) return null;
+    await auditDevice('device.deleted', deviceId, { hostname: dev.hostname, actor, forced: force });
+    return { http: 200, body: { status: 'deleted', deviceId, hostname: dev.hostname, forced: force, source: 'fallback' } };
+  });
+  if (!data) return res.status(404).json({ error: 'Device not found' });
+  res.status(data.http).json(data.body);
 });

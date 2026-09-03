@@ -14,6 +14,7 @@ const PERM_MAP: Record<string, string[]> = {
   delete_policy: ["SuperAdmin", "TenantAdmin"],
   create_user: ["SuperAdmin"],
   rollback: ["Operator", "SuperAdmin", "TenantAdmin"],
+  delete_device: ["Operator", "SuperAdmin", "TenantAdmin"],
   view_audit: ["Auditor", "SuperAdmin", "TenantAdmin", "Analyst", "Operator"],
 };
 
@@ -56,6 +57,7 @@ export function DisabledWithReason({ action, children }: { action: string; child
     delete_policy: "SuperAdmin",
     create_user: "SuperAdmin",
     rollback: "Operator",
+    delete_device: "Operator",
   };
   const need = needed[action] || "Operator";
   return (

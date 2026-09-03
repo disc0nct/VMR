@@ -47,6 +47,7 @@ var allowList = map[string]bool{
 	"registry_set": true, "firewall_rule": true, "config_hardening": true, "script_run_sandboxed": true,
 	"run_scan": true,
 	"precheck": true, "postcheck": true, "rollback": true,
+	"uninstall_agent": true, // operator-initiated device removal: report, self-uninstall, exit
 }
 
 func loadConfig(p string) Config {
@@ -639,6 +640,77 @@ func handleRollback(params map[string]interface{}) (string, int) {
 	return "rollback requires pkg or kb param", 1
 }
 
+// --- Agent self-uninstall (operator deleted the device in the console) ---
+// buildUninstallScript returns the detached cleanup script for the target OS.
+// Pure function (no side effects) so it is unit-testable.
+func buildUninstallScript(goos, dataDir string) string {
+	q := "'" + strings.ReplaceAll(dataDir, "'", "'\\''") + "'"
+	if goos == "windows" {
+		// Detached .bat: stop + delete the "VMR Agent" service, remove data dir.
+		// (The running .exe cannot delete itself; SCM removes it on service delete + reboot.)
+		return "ping 127.0.0.1 -n 6 > nul\r\n" +
+			"sc stop \"VMR Agent\" > nul 2>&1\r\n" +
+			"sc delete \"VMR Agent\" > nul 2>&1\r\n" +
+			"rmdir /s /q " + strings.ReplaceAll(dataDir, "%", "%%") + "\r\n"
+	}
+	// Linux: stop FIRST (prevents a systemd restart racing the cleanup), then
+	// disable the unit, remove it, and wipe the data dir (binary + identity).
+	return "#!/bin/bash\n" +
+		"if command -v systemctl >/dev/null 2>&1; then systemctl stop vmr-agent.service >/dev/null 2>&1 || true; fi\n" +
+		"sleep 2\n" +
+		"if command -v systemctl >/dev/null 2>&1; then systemctl disable --now vmr-agent.service >/dev/null 2>&1 || true; fi\n" +
+		"rm -f /etc/systemd/system/vmr-agent.service\n" +
+		"if command -v systemctl >/dev/null 2>&1; then systemctl daemon-reload >/dev/null 2>&1 || true; fi\n" +
+		"rm -rf " + q + "\n"
+}
+
+// handleUninstall reports success FIRST (the server deletes the device row on
+// receipt), then detaches the platform cleanup script and exits. Detach-before-exit
+// is required: on Linux the cleanup stops our own systemd unit; on Windows it
+// deletes our own service — neither can run while we are still alive.
+func handleUninstall(cfg Config, deviceID, taskID string) {
+	log.Printf("uninstall_agent: device removed by operator — reporting and self-uninstalling")
+	stdout := fmt.Sprintf("agent self-uninstall on %s (device %s)", runtime.GOOS, deviceID)
+	preHash := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte("uninstall_agent"+taskID)))[:24]
+	postHash := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(stdout)))[:24]
+	payload := map[string]interface{}{"exitCode": 0, "stdout": stdout, "preHash": preHash, "postHash": postHash, "attestationSig": ""}
+	b, _ := json.Marshal(payload)
+	resp, err := tryPost(cfg, fmt.Sprintf("/api/v1/remediations/%s/result", taskID), b)
+	if err != nil {
+		log.Printf("uninstall report fail: %v (queued; proceeding with uninstall anyway)", err)
+		_ = enqueue(cfg, b)
+	} else {
+		_ = resp.Body.Close()
+		log.Printf("uninstall reported -> %d", resp.StatusCode)
+	}
+	script := buildUninstallScript(runtime.GOOS, cfg.DataDir)
+	if runtime.GOOS == "windows" {
+		bat := filepath.Join(os.TempDir(), fmt.Sprintf("vmr-uninstall-%d.bat", time.Now().UnixNano()))
+		if err := os.WriteFile(bat, []byte(script), 0600); err != nil {
+			log.Printf("uninstall: write cleanup script fail: %v", err)
+			os.Exit(0)
+		}
+		// start (no /WAIT) detaches: the new cmd.exe outlives this process
+		c := exec.Command("cmd", "/C", "start", "", "/MIN", bat)
+		_ = c.Start()
+	} else {
+		tmp := fmt.Sprintf("/tmp/vmr-uninstall-%d.sh", time.Now().UnixNano())
+		if err := os.WriteFile(tmp, []byte(script), 0700); err != nil {
+			log.Printf("uninstall: write cleanup script fail: %v", err)
+			os.Exit(0)
+		}
+		var c *exec.Cmd
+		if _, err := exec.LookPath("setsid"); err == nil {
+			c = exec.Command("setsid", "bash", tmp) // new session: survives our exit
+		} else {
+			c = exec.Command("bash", "-c", "nohup bash "+tmp+" >/dev/null 2>&1 &")
+		}
+		_ = c.Start() // Start (not Run): do not block, do not wait
+	}
+	log.Printf("uninstall: cleanup detached, exiting")
+	os.Exit(0)
+}
+
 // --- REAL remediation execution per platform ---
 func execute(cfg Config, deviceID, action string, params map[string]interface{}, taskID string) {
 	var stdout string
@@ -662,6 +734,10 @@ func execute(cfg Config, deviceID, action string, params map[string]interface{},
 	script, _ := params["script"].(string)
 
 	log.Printf("executing %s on %s", action, runtime.GOOS)
+	if action == "uninstall_agent" {
+		handleUninstall(cfg, deviceID, taskID)
+		return // handleUninstall exits the process after detaching cleanup
+	}
 	if action == "run_scan" {
 		isFull := false
 		if v, ok := params["full"]; ok {

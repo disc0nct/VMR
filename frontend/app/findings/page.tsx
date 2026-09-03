@@ -6,6 +6,7 @@ import { Card, Badge, Button, Skeleton, EmptyState } from "../../components/ui";
 import { Pager } from "../../components/pager";
 import { useAuth } from "../../components/auth";
 import { useRole } from "../../components/rbac";
+import { DeleteDeviceButton } from "../../components/delete-device";
 
 const API = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1").replace(/\/$/, "");
 
@@ -41,6 +42,7 @@ export default function FindingsPage() {
 
   const canTriage = can("triage");
   const canDismiss = can("approve") || can("triage"); // Operator+ can dismiss, Analyst can triage; we check role via can("approve") for dismiss
+  const canDeleteDevice = can("delete_device"); // Operator+ removes a device (uninstalls its agent)
 
   const fetchFindings = useCallback(async () => {
     setLoading(true);
@@ -70,8 +72,7 @@ export default function FindingsPage() {
     fetchFindings();
   }, [fetchFindings]);
 
-  useEffect(() => {
-    // load groups from devices
+  const reloadDevices = useCallback(() => {
     const t = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
     fetch(`${API}/devices`, { headers: t ? { Authorization: `Bearer ${t}` } : {} })
       .then(r => r.json())
@@ -83,6 +84,28 @@ export default function FindingsPage() {
       })
       .catch(() => {});
   }, []);
+
+  useEffect(() => {
+    // load groups from devices
+    reloadDevices();
+  }, [reloadDevices]);
+
+  // device selected in the filter (for the Remove-device action)
+  const filterDevice = useMemo(() => {
+    if (!deviceFilter) return null;
+    return devices.find((d: any) => String(d.id) === String(deviceFilter)) || null;
+  }, [devices, deviceFilter]);
+  const filterDeviceFindingCount = useMemo(() => {
+    if (!deviceFilter) return 0;
+    return findings.filter((f: any) => String(f.deviceId) === String(deviceFilter)).length;
+  }, [findings, deviceFilter]);
+
+  function handleDeviceDeleted() {
+    setDeviceFilter("");
+    if (selected) setSelected(null);
+    reloadDevices();
+    fetchFindings();
+  }
 
   // id -> hostname map for the device filter + table fallback
   const deviceNameById = useMemo(() => {
@@ -240,16 +263,30 @@ export default function FindingsPage() {
             {/* Device dropdown */}
             <div className="min-w-[160px]">
               <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Device</label>
-              <select
-                value={deviceFilter}
-                onChange={e => setDeviceFilter(e.target.value)}
-                className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary"
-              >
-                <option value="">All devices</option>
-                {devices.map((d: any) => (
-                  <option key={d.id} value={d.id}>{d.hostname || d.id}</option>
-                ))}
-              </select>
+              <div className="flex items-center gap-1.5">
+                <select
+                  value={deviceFilter}
+                  onChange={e => setDeviceFilter(e.target.value)}
+                  className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary"
+                >
+                  <option value="">All devices</option>
+                  {devices.map((d: any) => (
+                    <option key={d.id} value={d.id}>{d.hostname || d.id}</option>
+                  ))}
+                </select>
+                {canDeleteDevice && filterDevice && (
+                  <span title={`Remove ${filterDevice.hostname} (uninstalls its agent)`}>
+                    <DeleteDeviceButton
+                      deviceId={filterDevice.id}
+                      hostname={filterDevice.hostname || filterDevice.id}
+                      online={filterDevice.online}
+                      findingCount={filterDeviceFindingCount}
+                      compact
+                      onDeleted={handleDeviceDeleted}
+                    />
+                  </span>
+                )}
+              </div>
             </div>
             {/* Severity dropdown */}
             <div className="min-w-[140px]">
@@ -475,6 +512,18 @@ export default function FindingsPage() {
                 <span className="text-text-primary">{selHostname}</span>{" "}
                 <Link href={`/devices/${selected.deviceId}`} className="text-accent hover:underline">Open device</Link>
               </div>
+              {canDeleteDevice && selected?.deviceId && (
+                <div>
+                  <DeleteDeviceButton
+                    deviceId={String(selected.deviceId)}
+                    hostname={selHostname}
+                    online={devices.find((d: any) => String(d.id) === String(selected.deviceId))?.online}
+                    findingCount={findings.filter((f: any) => String(f.deviceId) === String(selected.deviceId)).length}
+                    compact
+                    onDeleted={handleDeviceDeleted}
+                  />
+                </div>
+              )}
               <div className="border border-[var(--border-default)] rounded p-2 mono text-xs space-y-1">
                 <div className="text-2xs text-text-muted uppercase">Software evidence</div>
                 <div><span className="text-text-muted">name: </span><span className="text-text-primary">{selSwName}</span></div>

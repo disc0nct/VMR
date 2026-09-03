@@ -5,17 +5,26 @@ import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Badge, Skeleton, EmptyState, Button } from "../../components/ui";
 import { Pager } from "../../components/pager";
 import { EnrollWizard } from "../../components/enroll-wizard";
+import { DeleteDeviceButton } from "../../components/delete-device";
+import { useRole } from "../../components/rbac";
 
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
 
 export default function DevicesPage() {
+  const { can } = useRole();
+  const canDelete = can("delete_device");
   const [devices, setDevices] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(12);
   const [showEnroll, setShowEnroll] = useState(false);
+  function refresh() {
+    const t = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
+    fetch(`${API}/devices`, { headers: t ? { Authorization: `Bearer ${t}` } : {} })
+      .then(r => r.json()).then(d => { setDevices(d.devices || []); setLoading(false); }).catch(() => setLoading(false));
+  }
   useEffect(() => {
-    fetch(`${API}/devices`).then(r => r.json()).then(d => { setDevices(d.devices || []); setLoading(false); }).catch(() => setLoading(false));
+    refresh();
   }, []);
 
   const totalPages = Math.max(1, Math.ceil(devices.length / pageSize));
@@ -41,7 +50,7 @@ export default function DevicesPage() {
           <Card padding="p-0">
             <div className="overflow-auto">
               <table className="data-table">
-                <thead><tr><th>Status</th><th>Hostname</th><th>OS</th><th>Group</th><th>Tier</th><th>Certificate</th><th>Last seen</th></tr></thead>
+                <thead><tr><th>Status</th><th>Hostname</th><th>OS</th><th>Group</th><th>Tier</th><th>Certificate</th><th>Last seen</th>{canDelete && <th>Actions</th>}</tr></thead>
                 <tbody>
                   {paged.map((d: any) => (
                     <tr key={d.id}>
@@ -52,6 +61,11 @@ export default function DevicesPage() {
                       <td>{d.criticality >= 4 ? <Badge variant="danger">T{d.criticality}</Badge> : <Badge variant="neutral">T{d.criticality}</Badge>}</td>
                       <td>{d.certFingerprint ? <Badge variant="success">✓ {String(d.certFingerprint).slice(0, 12)}…</Badge> : <span className="text-text-muted text-2xs">none</span>}</td>
                       <td className="text-text-muted text-2xs">{d.lastSeen ? new Date(d.lastSeen).toLocaleString() : "—"}</td>
+                      {canDelete && (
+                        <td>
+                          <DeleteDeviceButton deviceId={d.id} hostname={d.hostname} online={d.online} compact onDeleted={refresh} />
+                        </td>
+                      )}
                     </tr>
                   ))}
                 </tbody>

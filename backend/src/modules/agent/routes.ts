@@ -35,8 +35,16 @@ if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdenti
 New-Item -ItemType Directory -Force -Path $DataDir, "$DataDir\\queue" | Out-Null
 Write-Host "[1/4] Downloading agent..." -ForegroundColor Yellow
 $agentUrl = "$ServerUrl/api/v1/agent/download/vmr-agent-windows-amd64.exe"
+Write-Host "      from $agentUrl"
 Invoke-WebRequest -Uri $agentUrl -OutFile "$DataDir\\vmr-agent.exe" -UseBasicParsing -TimeoutSec 120
-Write-Host "      OK ($([math]::Round((Get-Item "$DataDir\\vmr-agent.exe").Length/1MB,1)) MB)" -ForegroundColor Green
+$dlLen = (Get-Item "$DataDir\\vmr-agent.exe").Length
+if ($dlLen -lt 2000000) {
+  Write-Host "ERROR: download too small ($dlLen bytes) — the server did not return the agent binary." -ForegroundColor Red
+  Write-Host "      hint: on the server, run the backend from the repo with agent/dist built (see agent/README.md)" -ForegroundColor Yellow
+  Remove-Item "$DataDir\\vmr-agent.exe" -Force -ErrorAction SilentlyContinue
+  exit 1
+}
+Write-Host "      OK ($([math]::Round($dlLen/1MB,1)) MB)" -ForegroundColor Green
 
 # 2b. Write config with server failover list (used if the primary address ever changes)
 $ServerFailover = '${failoverJson}'
@@ -108,13 +116,68 @@ case "$ARCH" in
 esac
 echo "[1/4] Downloading agent ($AGENT_FILE)..."
 AGENT_URL="$SERVER_URL/api/v1/agent/download/$AGENT_FILE"
+echo "      from $AGENT_URL"
+# A stale DIRECTORY at the binary path (left by a previous failed install) makes
+# curl fail with "curl: (23) Failed writing body (0 != N)" — it receives bytes but
+# cannot open the output file. Remove it before downloading.
+if [ -d "$DATA_DIR/vmr-agent" ]; then
+  echo "      removing stale directory $DATA_DIR/vmr-agent from a previous failed install"
+  rm -rf "$DATA_DIR/vmr-agent"
+fi
+# Stop a running agent first so the binary can be replaced cleanly.
+if command -v systemctl &>/dev/null && systemctl is-active --quiet vmr-agent.service 2>/dev/null; then
+  echo "      stopping existing vmr-agent.service"
+  systemctl stop vmr-agent.service 2>/dev/null || true
+fi
+# Writability pre-check with an actionable error. curl error 23 ("Failed writing
+# body", 0 bytes written) ALWAYS means the local file cannot be created —
+# disk full, read-only mount, or bad permissions — never a server problem.
+if ! touch "$DATA_DIR/.writetest" 2>/dev/null; then
+  echo "ERROR: cannot write to $DATA_DIR"
+  echo "      diagnose on this host: df -h $DATA_DIR ; ls -ld $DATA_DIR ; mount | grep ' /var '"
+  df -h "$DATA_DIR" 2>/dev/null || true
+  ls -ld "$DATA_DIR" 2>/dev/null || true
+  exit 1
+fi
+rm -f "$DATA_DIR/.writetest"
+# Download to a .tmp file (atomic move only on success — never leave a truncated binary).
+DOWNLOAD_OK=0
 if command -v curl &>/dev/null; then
-  curl -fsSL "$AGENT_URL" -o "$DATA_DIR/vmr-agent" || { echo "Download failed"; exit 1; }
+  if curl -fSL --retry 3 --retry-all-errors --connect-timeout 20 "$AGENT_URL" -o "$DATA_DIR/vmr-agent.tmp" 2>"$DATA_DIR/download.err"; then
+    DOWNLOAD_OK=1
+  else
+    echo "      curl failed:"
+    sed 's/^/      /' "$DATA_DIR/download.err" 2>/dev/null || true
+  fi
 elif command -v wget &>/dev/null; then
-  wget -q "$AGENT_URL" -O "$DATA_DIR/vmr-agent" || { echo "Download failed"; exit 1; }
+  if wget --tries=3 --timeout=20 -q "$AGENT_URL" -O "$DATA_DIR/vmr-agent.tmp" 2>"$DATA_DIR/download.err"; then
+    DOWNLOAD_OK=1
+  else
+    echo "      wget failed:"
+    sed 's/^/      /' "$DATA_DIR/download.err" 2>/dev/null || true
+  fi
 else
   echo "ERROR: curl or wget required"; exit 1
 fi
+if [ "$DOWNLOAD_OK" != "1" ]; then
+  echo "Download failed"
+  echo "      hint: check the server is reachable: curl -s $SERVER_URL/api/v1/health"
+  rm -f "$DATA_DIR/vmr-agent.tmp"
+  exit 1
+fi
+# Sanity: the real agent binary is several MB. A few KB means the server returned
+# an error page (e.g. artifact not built) — show it instead of installing garbage.
+SIZE=$(wc -c < "$DATA_DIR/vmr-agent.tmp" 2>/dev/null | tr -d ' ' || echo 0)
+if [ -z "$SIZE" ] || [ "$SIZE" -lt 2000000 ]; then
+  echo "ERROR: download too small (\${SIZE:-0} bytes) — the server did not return the agent binary."
+  echo "      server reply (first bytes):"
+  head -c 500 "$DATA_DIR/vmr-agent.tmp" 2>/dev/null; echo ""
+  echo "      hint: on the server, run the backend from the repo with agent/dist built (see agent/README.md)"
+  rm -f "$DATA_DIR/vmr-agent.tmp"
+  exit 1
+fi
+mv -f "$DATA_DIR/vmr-agent.tmp" "$DATA_DIR/vmr-agent"
+echo "      OK ($SIZE bytes)"
 chmod 700 "$DATA_DIR/vmr-agent"
 
 # 3. Write config — agent auto-enrolls on first boot using the token.

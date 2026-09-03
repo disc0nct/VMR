@@ -447,6 +447,27 @@ remediationRouter.post('/:id/result', async (req, res) => {
   const updated = await updateTask(task.id, where, { resultJson, status });
   audit(status === 'success' ? 'remediation.succeeded' : 'remediation.failed', task.id, { exitCode, preHash: finalPreHash });
   dispatch(status === 'success' ? 'remediation.succeeded' : 'remediation.failed', { task: updated });
+  // uninstall_agent confirmed: the agent self-uninstalled — remove the device row now
+  // (Prisma cascade drops agent/software/findings/scans/tasks). A failed uninstall
+  // leaves the device in place so the operator can retry or force-delete.
+  if (task.action === 'uninstall_agent' && status === 'success') {
+    try {
+      const auditMod: any = await import('../audit/routes.js');
+      const auditDevice = (afterJson: any) => auditMod.appendAudit({ action: 'device.deleted', targetType: 'device', targetId: task.deviceId, afterJson }).catch(() => {});
+      if (where === 'db' && await isDbAvailable()) {
+        const d: any = await prisma.device.findUnique({ where: { id: task.deviceId } });
+        const findingsRemoved = d ? await prisma.finding.count({ where: { deviceId: d.id } }) : 0;
+        if (d) await prisma.device.delete({ where: { id: d.id } });
+        await auditDevice({ hostname: d?.hostname, afterUninstall: true, uninstallTask: task.id, findingsRemoved });
+      } else {
+        const inv: any = await import('../inventory/routes.js');
+        await inv.deleteFallbackDevice(task.deviceId);
+        await auditDevice({ afterUninstall: true, uninstallTask: task.id });
+      }
+    } catch (e) {
+      console.warn('[remediation] uninstall cleanup failed', String(e).slice(0, 200));
+    }
+  }
   res.json({ task: updated });
 });
 

@@ -1,0 +1,118 @@
+import { describe, it, expect } from "vitest";
+import request from "supertest";
+import jwt from "jsonwebtoken";
+import { app } from "../../main.js";
+import { prisma, isDbAvailable } from "../../lib/prisma.js";
+
+const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
+function bearer(role: string) {
+  const token = jwt.sign({ sub: 'test-' + role.toLowerCase(), email: `${role.toLowerCase()}@test.local`, role, tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' });
+  return `Bearer ${token}`;
+}
+const op = () => bearer('Operator');
+const uid = () => Math.random().toString(36).slice(2, 8);
+
+async function createDevice(hostname: string, online: boolean) {
+  let tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
+  if (!tenant) tenant = await prisma.tenant.create({ data: { name: 'default' } as any });
+  const dev: any = await prisma.device.create({
+    data: { id: 'dev_del_' + uid(), tenantId: tenant.id, hostname, os: 'Linux', osVersion: '22.04', arch: 'x64', criticality: 2, group: 'servers' } as any,
+  });
+  await prisma.agent.create({
+    data: {
+      deviceId: dev.id, version: '0.1.0', status: online ? 'active' : 'offline',
+      lastHeartbeat: online ? new Date() : new Date(Date.now() - 3600_000),
+    } as any,
+  });
+  await prisma.software.create({ data: { deviceId: dev.id, name: 'testpkg', version: '1.0', vendor: 'test' } as any });
+  return dev;
+}
+
+async function cleanupDevice(deviceId: string) {
+  try { await prisma.software.deleteMany({ where: { deviceId } }); } catch {}
+  try { await prisma.agent.deleteMany({ where: { deviceId } }); } catch {}
+  try { await prisma.finding.deleteMany({ where: { deviceId } }); } catch {}
+  try { await prisma.remediationTask.deleteMany({ where: { deviceId } }); } catch {}
+  try { await prisma.scan.deleteMany({ where: { deviceId } }); } catch {}
+  try { await prisma.device.delete({ where: { id: deviceId } }); } catch {}
+}
+
+describe("DELETE /devices/:id with agent uninstall", () => {
+  it("requires auth + write role (Viewer gets 403, anonymous 401)", async () => {
+    const noAuth = await request(app).delete("/api/v1/devices/dev_nope");
+    expect([401, 403]).toContain(noAuth.status);
+    const viewer = await request(app).delete("/api/v1/devices/dev_nope").set("Authorization", bearer('Viewer'));
+    expect(viewer.status).toBe(403);
+  });
+
+  it("unknown device -> 404", async () => {
+    const r = await request(app).delete("/api/v1/devices/dev_does_not_exist_xyz").set("Authorization", op());
+    expect(r.status).toBe(404);
+  });
+
+  it("OFFLINE device: deletes immediately with cascade", async () => {
+    if (!(await isDbAvailable())) return;
+    const dev = await createDevice('del-offline-' + uid(), false);
+    const r = await request(app).delete(`/api/v1/devices/${dev.id}`).set("Authorization", op());
+    expect(r.status).toBe(200);
+    expect(r.body.status).toBe('deleted');
+    expect(await prisma.device.findUnique({ where: { id: dev.id } })).toBeNull();
+    expect(await prisma.software.findMany({ where: { deviceId: dev.id } })).toEqual([]);
+    expect(await prisma.agent.findMany({ where: { deviceId: dev.id } })).toEqual([]);
+    await cleanupDevice(dev.id);
+  });
+
+  it("ONLINE device: dispatches signed uninstall_agent (202), device removed on success result", async () => {
+    if (!(await isDbAvailable())) return;
+    const dev = await createDevice('del-online-' + uid(), true);
+    const r = await request(app).delete(`/api/v1/devices/${dev.id}`).set("Authorization", op());
+    expect(r.status).toBe(202);
+    expect(r.body.status).toBe('uninstall_pending');
+    expect(typeof r.body.taskId).toBe('string');
+    // device still present until the agent confirms
+    expect(await prisma.device.findUnique({ where: { id: dev.id } })).not.toBeNull();
+    // persisted dispatched task the agent picks up on next heartbeat
+    const task = await prisma.remediationTask.findUnique({ where: { id: r.body.taskId } });
+    expect(task).not.toBeNull();
+    expect((task as any).action).toBe('uninstall_agent');
+    expect((task as any).status).toBe('dispatched');
+    expect(String((task as any).signature)).toMatch(/^ed25519:/);
+    // agent reports success -> device row removed (cascade)
+    const res = await request(app).post(`/api/v1/remediations/${r.body.taskId}/result`).set("Authorization", op()).send({
+      exitCode: 0, stdout: 'agent self-uninstall on linux', preHash: 'sha256:x', postHash: 'sha256:y', attestationSig: '',
+    });
+    expect(res.status).toBe(200);
+    expect(await prisma.device.findUnique({ where: { id: dev.id } })).toBeNull();
+    expect(await prisma.software.findMany({ where: { deviceId: dev.id } })).toEqual([]);
+    await cleanupDevice(dev.id);
+  });
+
+  it("ONLINE device, failed uninstall: device stays for retry/force", async () => {
+    if (!(await isDbAvailable())) return;
+    const dev = await createDevice('del-fail-' + uid(), true);
+    const r = await request(app).delete(`/api/v1/devices/${dev.id}`).set("Authorization", op());
+    expect(r.status).toBe(202);
+    const res = await request(app).post(`/api/v1/remediations/${r.body.taskId}/result`).set("Authorization", op()).send({
+      exitCode: 1, stdout: 'systemctl not found', preHash: 'sha256:x', postHash: 'sha256:y', attestationSig: '',
+    });
+    expect(res.status).toBe(200);
+    expect(await prisma.device.findUnique({ where: { id: dev.id } })).not.toBeNull();
+    // operator can then force-delete
+    const f = await request(app).delete(`/api/v1/devices/${dev.id}?force=true`).set("Authorization", op());
+    expect(f.status).toBe(200);
+    expect(f.body.status).toBe('deleted');
+    expect(f.body.forced).toBe(true);
+    expect(await prisma.device.findUnique({ where: { id: dev.id } })).toBeNull();
+    await cleanupDevice(dev.id);
+  });
+
+  it("install.sh is hardened: atomic tmp download, retries, size guard, stale-dir fix", async () => {
+    const r = await request(app).get("/api/v1/agent/install.sh?token=T");
+    expect(r.status).toBe(200);
+    expect(r.text).toContain("vmr-agent.tmp");
+    expect(r.text).toContain("--retry-all-errors");
+    expect(r.text).toContain("-lt 2000000");
+    expect(r.text).toContain('rm -rf "$DATA_DIR/vmr-agent"');
+    expect(r.text).toContain("Failed writing body");
+  });
+});
