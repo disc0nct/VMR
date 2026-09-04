@@ -1,6 +1,6 @@
 "use client";
 import { useState } from "react";
-import { LineChart, Line, ResponsiveContainer, XAxis, YAxis, Tooltip, Area, AreaChart, BarChart, Bar, PieChart, Pie, Cell } from "recharts";
+import { LineChart, Line, ResponsiveContainer, XAxis, YAxis, Tooltip, Area, AreaChart, BarChart, Bar, PieChart, Pie, Cell, Legend } from "recharts";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { EvidenceDiff as EvidenceDiffShared } from "./evidence-diff";
@@ -231,13 +231,14 @@ export function OsMix({ devices }: { devices?: any[] }) {
       {total === 0 ? (
         <div className="mono text-xs text-text-muted mt-3 bg-[var(--bg-app)] border border-dashed border-[var(--border-default)] rounded p-3 text-center">No hosts enrolled yet</div>
       ) : (
-        <div className="h-[140px] mt-3">
+        <div className="h-[180px] mt-3">
           <ResponsiveContainer width="100%" height="100%">
             <PieChart>
-              <Pie data={data} cx="50%" cy="50%" innerRadius={38} outerRadius={58} dataKey="value" label={({ name, value }: any) => `${name} ${value}`} onClick={(d: any) => { const name = d?.name ?? d?.payload?.name; if (name) router.push(`/devices?os=${encodeURIComponent(name)}`); }} cursor="pointer">
+              <Pie data={data} cx="50%" cy="50%" innerRadius={50} outerRadius={70} dataKey="value" label={({ name, value }: any) => `${name} ${value}`} onClick={(d: any) => { const name = d?.name ?? d?.payload?.name; if (name) router.push(`/devices?os=${encodeURIComponent(name)}`); }} cursor="pointer">
                 {data.map((d) => <Cell key={d.name} fill={d.fill} cursor="pointer" />)}
               </Pie>
               <Tooltip contentStyle={{ background: "var(--bg-surface)", border: "1px solid var(--border-default)", fontSize: 12 }} />
+              <Legend />
             </PieChart>
           </ResponsiveContainer>
         </div>
