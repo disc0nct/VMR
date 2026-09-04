@@ -235,3 +235,53 @@ describe('remediation routes — approve auth/SoD + result attestation', () => {
     }
   });
 });
+
+
+describe("POST /api/v1/remediations/:id/reject", () => {
+  it("rejects a pending task with reason, terminal state, audit; guards state and role", async () => {
+    const { tenant, dev } = await createDevice("rem-reject-" + uid());
+    const { vuln } = await createVulnFinding(dev.id, tenant.id, "REJ");
+    let task: any;
+    try {
+      const created = await request(app).post("/api/v1/remediations")
+        .set("Authorization", op()).set("Idempotency-Key", "rej-" + uid())
+        .send({ deviceId: dev.id, findingId: vuln ? undefined : undefined, action: "pkg_update", params: { pkg: "openssl" } });
+      expect(created.status).toBe(201);
+      task = created.body.task;
+      // Reject without reason -> 400
+      const noReason = await request(app).post(`/api/v1/remediations/${task.id}/reject`).set("Authorization", op()).send({});
+      expect(noReason.status).toBe(400);
+      // Viewer cannot reject
+      const viewer = await request(app).post(`/api/v1/remediations/${task.id}/reject`)
+        .set("Authorization", bearer("Viewer")).send({ reason: "not needed on this host" });
+      expect([401, 403]).toContain(viewer.status);
+      // Reject from non-pending -> 409 (transition first)
+      const approveFirst = await request(app).post(`/api/v1/remediations/${task.id}/approve`).set("Authorization", op()).send({});
+      expect(approveFirst.status).toBe(200);
+      const late = await request(app).post(`/api/v1/remediations/${task.id}/reject`).set("Authorization", op()).send({ reason: "too late" });
+      expect(late.status).toBe(409);
+      // Second task: happy path
+      const t2 = await request(app).post("/api/v1/remediations")
+        .set("Authorization", op()).set("Idempotency-Key", "rej2-" + uid())
+        .send({ deviceId: dev.id, action: "pkg_update", params: { pkg: "openssl" } });
+      expect(t2.status).toBe(201);
+      const rej = await request(app).post(`/api/v1/remediations/${t2.body.task.id}/reject`).set("Authorization", op())
+        .send({ reason: "Superseded by change window CW-42" });
+      expect(rej.status).toBe(200);
+      expect(rej.body.task.status).toBe("rejected");
+      expect(rej.body.task.resultJson.rejectedBy).toBeTruthy();
+      expect(rej.body.task.resultJson.rejectedReason).toBe("Superseded by change window CW-42");
+      // Terminal: cannot approve, schedule, or re-reject
+      expect((await request(app).post(`/api/v1/remediations/${t2.body.task.id}/approve`).set("Authorization", op()).send({})).status).toBe(409);
+      expect((await request(app).post(`/api/v1/remediations/${t2.body.task.id}/reject`).set("Authorization", op()).send({ reason: "again" })).status).toBe(409);
+      // Audit chain captured the rejection with reason + actor
+      const chain = await request(app).get(`/api/v1/audit?action=remediation.rejected&targetType=remediation`).set("Authorization", admin());
+      expect(chain.status).toBe(200);
+      const ev = (chain.body.events || []).find((e: any) => e.targetId === t2.body.task.id);
+      expect(ev?.afterJson?.reason).toBe("Superseded by change window CW-42");
+      expect(ev?.afterJson?.rejectedBy).toBeTruthy();
+    } finally {
+      await cleanup({ deviceId: dev.id, vulnIds: [vuln.id] });
+    }
+  });
+});

@@ -39,6 +39,7 @@ const STATUS_LABELS: Record<string, string> = {
   verified: "Verified",
   verified_fixed: "Verified fixed",
   rolled_back: "Rolled back",
+  rejected: "Rejected",
   open: "Open",
   triaged: "Triaged",
   dismissed: "Dismissed",

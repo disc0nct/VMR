@@ -25,7 +25,7 @@ async function getDeviceGroup(deviceId: string): Promise<string> {
   return 'default';
 }
 
-export type TaskStatus = 'pending_approval'|'scheduled'|'dispatched'|'executing'|'success'|'failed'|'rolled_back'|'verified';
+export type TaskStatus = 'pending_approval'|'scheduled'|'dispatched'|'executing'|'success'|'failed'|'rolled_back'|'verified'|'rejected';
 
 const createSchema = z.object({
   deviceId: z.string(),
@@ -304,6 +304,31 @@ remediationRouter.post('/:id/approve', async (req, res) => {
     ? `Approved by ${approverId} (1/2) — awaiting second approval for KEV`
     : 'Approved — waits for maintenance window dispatch or immediate';
   res.json({ task: updated, approvals: evaluated.approvals, message: msg, requiresTwo: evaluated.needsTwo });
+});
+
+// Reject a pending remediation task (Operator+ via the global WRITE_ROLES gate).
+// Terminal state: a rejected task cannot be approved, scheduled, or re-rejected —
+// create a fresh task instead. The reason is mandatory (≥5 chars, mirrors the
+// dismissed-finding bar) and lands in resultJson + the hash-chained audit.
+remediationRouter.post('/:id/reject', async (req, res) => {
+  const bodyErr = validateBody(req.body, { strings: ['reason', 'actorId'] });
+  if (bodyErr) return res.status(400).json({ error: bodyErr });
+  const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+  if (reason.length < 5) return res.status(400).json({ error: 'reason must be at least 5 characters' });
+  const found = await loadTask(req.params.id);
+  if (!found) return res.status(404).json({ error: 'Not found' });
+  const { task, where } = found;
+  if (task.status !== 'pending_approval') return res.status(409).json({ error: `Cannot reject from ${task.status}` });
+  // Actor is always the authenticated JWT identity (same rule as approve).
+  const jwtActorRaw = (req as any).user?.id || (req as any).user?.sub || (req as any).user?.email;
+  const jwtActor = typeof jwtActorRaw === 'string' && jwtActorRaw.trim() ? jwtActorRaw.trim() : '';
+  if (!jwtActor) return res.status(401).json({ error: 'Authentication required to reject' });
+  const curResult: any = parseJsonField(task.resultJson) || {};
+  const newResult = { ...curResult, rejected: true, rejectedBy: jwtActor, rejectedReason: reason, rejectedAt: new Date().toISOString() };
+  const updated = await updateTask(task.id, where, { status: 'rejected' as TaskStatus, resultJson: newResult });
+  await audit('remediation.rejected', task.id, { rejectedBy: jwtActor, reason }, { status: 'pending_approval' });
+  dispatch('remediation.rejected', { task: updated, rejectedBy: jwtActor, reason });
+  res.json({ task: updated, message: `Rejected by ${jwtActor} — task is closed; create a new task if needed later` });
 });
 
 function getPlaybookForTask(task: any, extraVars?: any): string {

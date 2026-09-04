@@ -8,11 +8,11 @@ import { useRole } from "../../components/rbac";
 
 const API = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1").replace(/\/$/, "");
 
-const STATUSES = ["All", "pending_approval", "scheduled", "dispatched", "executing", "success", "verified", "failed", "rolled_back"] as const;
+const STATUSES = ["All", "pending_approval", "scheduled", "dispatched", "executing", "success", "verified", "failed", "rolled_back", "rejected"] as const;
 
 const STATUS_BADGE: Record<string, "success" | "warning" | "danger" | "info" | "neutral"> = {
   pending_approval: "warning", scheduled: "info", dispatched: "info", executing: "info",
-  success: "success", verified: "success", failed: "danger", rolled_back: "neutral",
+  success: "success", verified: "success", failed: "danger", rolled_back: "neutral", rejected: "neutral",
 };
 
 function ErrorState({ message, onRetry }: { message: string; onRetry: () => void }) {
@@ -54,6 +54,8 @@ export default function RemediationsPage() {
   const [pageSize, setPageSize] = useState(15);
   const [rollbackTarget, setRollbackTarget] = useState<any | null>(null);
   const [rollbackReason, setRollbackReason] = useState("operator rollback");
+  const [rejectTarget, setRejectTarget] = useState<any | null>(null);
+  const [rejectReason, setRejectReason] = useState("");
 
   const load = useCallback(async () => {
     setLoadError("");
@@ -113,6 +115,16 @@ export default function RemediationsPage() {
     return () => window.removeEventListener("keydown", onKey);
   }, [rollbackTarget]);
 
+  // Esc closes the reject modal
+  useEffect(() => {
+    if (!rejectTarget) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setRejectTarget(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [rejectTarget]);
+
   function flash(s: string) { setMsg(s); setTimeout(() => setMsg(""), 6000); }
 
   async function act(id: string, verb: string, body: object = {}) {
@@ -145,6 +157,20 @@ export default function RemediationsPage() {
     const reason = rollbackReason.trim() || "operator rollback";
     setRollbackTarget(null);
     act(id, "rollback", { reason });
+  }
+
+  function openReject(t: any) {
+    setRejectTarget(t);
+    setRejectReason("");
+  }
+
+  function confirmReject() {
+    if (!rejectTarget) return;
+    const reason = rejectReason.trim();
+    if (reason.length < 5) return; // button is disabled below 5 chars; guard here too
+    const id = rejectTarget.id;
+    setRejectTarget(null);
+    act(id, "reject", { reason });
   }
 
   function paramsOf(t: any): any {
@@ -260,7 +286,10 @@ export default function RemediationsPage() {
                           <div className="flex gap-1 flex-wrap">
                             {!canAct ? (
                               t.status === "pending_approval" ? (
-                                <span title="Requires Operator role to approve" className="opacity-50"><Button variant="ghost" disabled>Approve</Button></span>
+                                <>
+                                  <span title="Requires Operator role to approve" className="opacity-50"><Button variant="ghost" disabled>Approve</Button></span>
+                                  <span title="Requires Operator role to reject" className="opacity-50"><Button variant="ghost" disabled>Reject</Button></span>
+                                </>
                               ) : t.status === "scheduled" ? (
                                 <span title="Requires Operator role to dispatch" className="opacity-50"><Button variant="ghost" disabled>Dispatch now</Button></span>
                               ) : t.status === "success" ? (
@@ -276,7 +305,10 @@ export default function RemediationsPage() {
                                 <span title="Requires Operator role" className="opacity-50"><Button variant="ghost" disabled>Approve</Button></span>
                               )
                             ) : t.status === "pending_approval" ? (
-                              <Button variant="primary" loading={busyId === t.id + "approve"} onClick={() => act(t.id, "approve")}>Approve</Button>
+                              <>
+                                <Button variant="primary" loading={busyId === t.id + "approve"} onClick={() => act(t.id, "approve")}>Approve</Button>
+                                <Button variant="secondary" loading={busyId === t.id + "reject"} onClick={() => openReject(t)}>Reject</Button>
+                              </>
                             ) : t.status === "scheduled" ? (
                               <Button variant="primary" loading={busyId === t.id + "schedule"} onClick={() => act(t.id, "schedule", { windowId: "immediate" })}>Dispatch now</Button>
                             ) : t.status === "dispatched" || t.status === "executing" ? (
@@ -317,6 +349,12 @@ export default function RemediationsPage() {
                         <tr>
                           <td colSpan={7} className="bg-[var(--bg-app)]">
                             <div className="text-xs space-y-2 p-2">
+                              {rj.rejected && (
+                                <div className="font-medium text-vermilion">
+                                  Rejected by {rj.rejectedBy || "an operator"} on {rj.rejectedAt ? new Date(rj.rejectedAt).toLocaleString() : "unknown date"} — no command was sent to the host.
+                                  {rj.rejectedReason ? ` Reason: ${rj.rejectedReason}` : ""}
+                                </div>
+                              )}
                               <div className={`font-medium ${ver?.ok === false || !cmdOk ? "text-vermilion" : "text-teal-600 dark:text-teal-400"}`}>{summary}</div>
                               <div className="mono text-2xs">
                                 <span className="text-text-muted">Agent report: </span>
@@ -385,6 +423,33 @@ export default function RemediationsPage() {
               <div className="flex justify-end gap-2">
                 <Button variant="secondary" onClick={() => setRollbackTarget(null)}>Cancel</Button>
                 <Button variant="primary" loading={busyId === rollbackTarget.id + "rollback"} onClick={confirmRollback} disabled={!rollbackReason.trim()}>Confirm</Button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Reject reason modal (audited, terminal) */}
+        {rejectTarget && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onClick={() => setRejectTarget(null)}>
+            <div onClick={e => e.stopPropagation()} className="bg-surface border border-[var(--border-default)] rounded-lg w-full max-w-md p-4 space-y-3" role="dialog" aria-label="Reject reason">
+              <div className="flex justify-between items-center">
+                <h3 className="font-semibold text-text-primary">Reject {rejectTarget.action?.replace(/_/g, " ") || "task"}</h3>
+                <button onClick={() => setRejectTarget(null)} className="text-text-muted hover:text-text-primary" aria-label="Close">✕</button>
+              </div>
+              <div>
+                <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Why are you rejecting this? (audited) *</label>
+                <textarea
+                  value={rejectReason}
+                  onChange={e => setRejectReason(e.target.value)}
+                  rows={3}
+                  placeholder="e.g. Superseded by change window CW-42, or wrong target host"
+                  className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary placeholder:text-text-muted focus:border-accent outline-none resize-none"
+                />
+                <div className={`text-2xs mono mt-1 ${rejectReason.trim().length >= 5 ? "text-text-muted" : "text-vermilion"}`}>{rejectReason.trim().length}/5 min characters</div>
+              </div>
+              <div className="flex justify-end gap-2">
+                <Button variant="secondary" onClick={() => setRejectTarget(null)}>Cancel</Button>
+                <Button variant="primary" loading={busyId === rejectTarget.id + "reject"} onClick={confirmReject} disabled={rejectReason.trim().length < 5}>Reject task</Button>
               </div>
             </div>
           </div>
