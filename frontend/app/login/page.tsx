@@ -87,8 +87,19 @@ function LoginInner() {
       localStorage.setItem("vmr_user", JSON.stringify(j.user));
       document.cookie = `vmr_token=${j.token}; path=/; max-age=28800; SameSite=Lax`;
       notifyAuthChange();
-      setMsgOk(true); setMsg(`Welcome, ${j.user.role}`);
-      setTimeout(() => router.push(nextPath), 600);
+      setMsgOk(true); setMsg(`Welcome, ${j.user.role} — taking you to the console…`);
+      // Navigate at once (no dead pause), then enforce arrival: if a client-
+      // router quirk ever swallows the push, fall back to a full reload so the
+      // user can never be stuck staring at this form after a successful login.
+      try { router.push(nextPath); } catch { window.location.assign(nextPath); }
+      setTimeout(() => {
+        try {
+          if (window.location.pathname.startsWith("/login")) {
+            console.warn("[login] router.push did not leave /login; falling back to full reload");
+            window.location.assign(nextPath);
+          }
+        } catch { try { window.location.assign(nextPath); } catch {} }
+      }, 1500);
     } catch { setMsg(`Network error — is the backend running on :3001?`); }
     finally { setLoading(false); }
   }
