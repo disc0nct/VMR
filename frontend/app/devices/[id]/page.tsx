@@ -115,6 +115,7 @@ export default function DevicePage() {
     setLoadError("");
     setFindingsError("");
     setTasksError("");
+    autoEvidenceTried.current = false;
     fetch(`${API}/devices/${deviceId}`)
       .then((r) => {
         if (r.status === 404) { setNotFound(true); return null; }
@@ -129,7 +130,8 @@ export default function DevicePage() {
         const list = d.findings || [];
         setFindings(list);
         setRemFindingId((cur) => cur || (list[0] ? list[0].id : ""));
-        if (list[0]) fetchEvidence(list[0], false);
+        // NOTE: no blind evidence prefetch here (it used to fire a guaranteed
+        // 404 on every page load for devices without evidence). See below.
       })
       .catch(() => { setFindingsError("Failed to load findings for this device."); });
     fetch(`${API}/remediations?deviceId=${deviceId}`)
@@ -149,6 +151,26 @@ export default function DevicePage() {
       }
     } catch {}
   }, [data]);
+
+  // Mount-time evidence prefetch — ONLY when evidence can exist: the finding
+  // must be linked to a task that actually reported a result. Otherwise this
+  // fires a guaranteed-404 on every page load (console noise, no value).
+  const autoEvidenceTried = useRef(false);
+  useEffect(() => {
+    if (autoEvidenceTried.current || !findings.length) return;
+    if (!tasks.length && !tasksError) return; // tasks still loading — wait
+    autoEvidenceTried.current = true;
+    const withResult = new Set(
+      tasks.filter((t: any) => {
+        let r: any = t?.resultJson;
+        if (typeof r === "string") { try { r = JSON.parse(r); } catch { return false; } }
+        return !!r && typeof (r as any).exitCode === "number";
+      }).map((t: any) => t.findingId).filter(Boolean),
+    );
+    const target = findings.find((f: any) => withResult.has(f.id));
+    if (target) fetchEvidence(target, false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [findings, tasks, tasksError]);
 
   // Esc closes the rollback modal
   useEffect(() => {
