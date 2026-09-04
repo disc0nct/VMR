@@ -56,7 +56,10 @@ scanRouter.post('/trigger', async (req, res) => {
         const payload = { action: 'run_scan', deviceId: did, full: !!full };
         const payloadHash = 'sha256:' + crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex').slice(0,16);
         const signature = signCommand(payloadHash);
-        pushCommands(did, [{ id: scan.id, action: 'run_scan', params: { full: !!full }, payloadHash, signature }]);
+        const delivered = pushCommands(did, [{ id: scan.id, action: 'run_scan', params: { full: !!full }, payloadHash, signature }]);
+        // Delivered via long-poll: mark running NOW, else the next heartbeat's
+        // collectCommands re-delivers the same scan (duplicate command storm).
+        if (delivered) await prisma.scan.update({ where: { id: scan.id }, data: { status: 'running' } });
       } catch {}
     }
     return { scans: created, source: 'db', message: `${created.length} scan(s) requested — agent executes on next heartbeat (collectInventory→doInventory)` };

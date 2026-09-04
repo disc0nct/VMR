@@ -405,10 +405,23 @@ async function collectCommands(deviceId: string): Promise<{ commands: any[]; sca
   const pending = await prisma.remediationTask.findMany({ where: { deviceId, status: 'dispatched' }, take: 5 });
   const commands = pending.map((t: any) => ({ id: t.id, action: t.action, params: (() => { try { return typeof t.paramsJson === 'string' ? JSON.parse(t.paramsJson) : t.paramsJson; } catch { return t.paramsJson; } })(), payloadHash: t.payloadHash, signature: t.signature }));
   let scanMarked = false;
-  const scanReqs = await prisma.scan.findMany({ where: { deviceId, status: 'requested' }, take: 3 });
+  // Only 'requested' scans are delivered; 'running' means the agent is already
+  // scanning (a full trivy pass takes minutes — re-delivering every 30s was a
+  // duplicate-command storm). 'running' older than 30min = agent died mid-scan,
+  // re-arm it once.
+  const staleBefore = new Date(Date.now() - 30 * 60 * 1000);
+  const scanReqs = await prisma.scan.findMany({
+    where: { deviceId, OR: [{ status: 'requested' }, { status: 'running', startedAt: { lt: staleBefore } }] },
+    take: 3,
+  });
   for (const sc of scanReqs) {
-    commands.push({ id: sc.id, action: 'run_scan', params: { full: true }, payloadHash: 'sha256:scan', signature: 'ed25519:scan' });
-    await prisma.scan.update({ where: { id: sc.id }, data: { status: 'running' } });
+    // REAL Ed25519 signature over the payload hash — the old hardcoded
+    // 'ed25519:scan' placeholder was rejected by any agent holding the server
+    // pubkey (agents verify every command fail-closed).
+    const params = { full: true };
+    const payloadHash = 'sha256:' + crypto.createHash('sha256').update(JSON.stringify(params)).digest('hex').slice(0, 16);
+    commands.push({ id: sc.id, action: 'run_scan', params, payloadHash, signature: signCommand(payloadHash) });
+    await prisma.scan.update({ where: { id: sc.id }, data: { status: 'running', startedAt: new Date() } });
     scanMarked = true;
   }
   return { commands, scanMarked };

@@ -116,6 +116,26 @@ describe("DELETE /devices/:id with agent uninstall", () => {
     await cleanupDevice(dev.id);
   });
 
+  it("run_scan commands carry verifiable Ed25519 signatures and are not re-delivered", async () => {
+    if (!(await isDbAvailable())) return;
+    const dev = await createDevice('scan-sig-' + uid(), true);
+    const trig = await request(app).post("/api/v1/scans/trigger").set("Authorization", op()).send({ deviceId: dev.id });
+    expect(trig.status).toBe(201);
+    const scanId = trig.body.scans[0].id;
+    const { verifyCommandSig } = await import("../../lib/pki.js");
+    const hb = await request(app).post(`/api/v1/agents/${dev.id}/heartbeat`).set("Authorization", op()).send({ status: "online" });
+    const cmd = (hb.body.commands || []).find((c: any) => c.id === scanId);
+    expect(cmd).toBeTruthy();
+    expect(cmd.action).toBe("run_scan");
+    expect(String(cmd.signature).startsWith("ed25519:")).toBe(true);
+    // the old hardcoded 'ed25519:scan' placeholder failed exactly this check
+    expect(verifyCommandSig(cmd.payloadHash, cmd.signature)).toBe(true);
+    // second heartbeat: scan is 'running' now -> must NOT be re-delivered
+    const hb2 = await request(app).post(`/api/v1/agents/${dev.id}/heartbeat`).set("Authorization", op()).send({ status: "online" });
+    expect((hb2.body.commands || []).find((c: any) => c.id === scanId)).toBeUndefined();
+    await cleanupDevice(dev.id);
+  });
+
   it("install.sh is hardened: atomic tmp download, retries, size guard, stale-dir fix", async () => {
     const r = await request(app).get("/api/v1/agent/install.sh?token=T");
     expect(r.status).toBe(200);
