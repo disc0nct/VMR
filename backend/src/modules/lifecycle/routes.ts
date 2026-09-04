@@ -3,6 +3,7 @@ import { authRequired, requireRole } from '../../middleware/auth.js';
 import { prisma } from '../../lib/prisma.js';
 import { withDb, parseJsonField } from '../../lib/db.js';
 import { appendAudit } from '../audit/routes.js';
+import { resolveIdentity, DETECTOR_ALIAS } from '../../lib/lifecycle-sync.js';
 
 export const lifecycleRouter = Router();
 
@@ -23,6 +24,143 @@ lifecycleRouter.get(
       () => []
     );
     res.json({ releases });
+  }
+);
+
+// --- Fleet rollup + replacement horizons (SOAR-ready, Analyst+ read) ---
+
+const READ_ROLES = ['SuperAdmin', 'TenantAdmin', 'Operator', 'Analyst'] as const;
+const LIFECYCLE_STATES = ['supported', 'approaching_eol', 'eol_grace', 'eol', 'extended_support', 'unknown'] as const;
+const HORIZON_WINDOWS = [90, 180, 365];
+
+// fleetPctEol/meanDaysPastEol: percent/mean rounded to 1 decimal;
+// exceptionCoverage: 0-1 fraction rounded to 3 decimals (documented shapes).
+function round1(n: number): number {
+  return Math.round(n * 10) / 10;
+}
+function round3(n: number): number {
+  return Math.round(n * 1000) / 1000;
+}
+
+// GET /summary — fleet lifecycle rollup. Each section is a single query
+// (devices, findings count, exceptions — no N+1 per device). controlCoverage
+// stays literally null: compensating-control mapping is a follow-up, and the
+// house honesty rule forbids faking a zero there.
+lifecycleRouter.get(
+  '/summary',
+  authRequired,
+  requireRole(...READ_ROLES),
+  async (req, res) => {
+    const summary = await withDb(async () => {
+      const tenant = await requestTenant();
+      const deviceWhere: any = {};
+      if (tenant) deviceWhere.tenantId = tenant.id;
+      const devices: any[] = await prisma.device.findMany({
+        where: deviceWhere,
+        select: { id: true, lifecycleState: true, daysSinceEol: true },
+      });
+      const eolDevices = devices.filter((d: any) => d.lifecycleState === 'eol');
+      const fleetPctEol = devices.length ? round1((eolDevices.length / devices.length) * 100) : 0;
+      const eolDays = eolDevices
+        .map((d: any) => d.daysSinceEol)
+        .filter((n: any) => typeof n === 'number' && Number.isFinite(n));
+      const meanDaysPastEol = eolDays.length ? round1(eolDays.reduce((a: number, b: number) => a + b, 0) / eolDays.length) : 0;
+
+      // OPEN KEV findings on eol devices. Detector findings (EOL-* / lifecycle-detector)
+      // are lifecycle verdicts, not vulnerabilities, and must not count. The detector
+      // exclusion runs in JS (vuln/routes.ts GET / join style): a SQL `NOT` over a list
+      // hits three-valued logic on NULL aliases (LIKE on NULL → NULL → row dropped).
+      const kevFindings: any[] = await prisma.finding.findMany({
+        where: { status: 'open', device: { lifecycleState: 'eol' }, ...(tenant ? { tenantId: tenant.id } : {}) },
+        include: { vulnerability: { select: { kev: true, cveId: true, aliases: true } } },
+      });
+      const kevOnEol = kevFindings.filter((f: any) =>
+        f.vulnerability?.kev === true &&
+        !String(f.vulnerability.cveId || '').startsWith('EOL-') &&
+        !String(f.vulnerability.aliases || '').includes(DETECTOR_ALIAS)
+      ).length;
+
+      let exceptionCoverage = 0;
+      if (eolDevices.length) {
+        const excRows: any[] = await prisma.eolException.findMany({
+          where: { deviceId: { in: eolDevices.map((d: any) => d.id) } },
+        });
+        const covered = excRows.filter((row: any) => exceptionActiveState(row).active).length;
+        exceptionCoverage = round3(covered / eolDevices.length);
+      }
+
+      const byState: Record<string, number> = {};
+      for (const s of LIFECYCLE_STATES) byState[s] = 0;
+      for (const d of devices) if (d.lifecycleState in byState) byState[d.lifecycleState]++;
+
+      return {
+        fleetPctEol,
+        meanDaysPastEol,
+        kevOnEol,
+        exceptionCoverage,
+        controlCoverage: null, // compensating-control mapping: follow-up
+        byState,
+        generatedAt: new Date().toISOString(),
+      };
+    }, () => ({
+      fleetPctEol: 0,
+      meanDaysPastEol: 0,
+      kevOnEol: 0,
+      exceptionCoverage: 0,
+      controlCoverage: null, // compensating-control mapping: follow-up
+      byState: { supported: 0, approaching_eol: 0, eol_grace: 0, eol: 0, extended_support: 0, unknown: 0 },
+      generatedAt: new Date().toISOString(),
+    }));
+    res.json(summary);
+  }
+);
+
+// GET /horizons?within=90|180|365 — approaching_eol devices ordered by urgency.
+// Purely lifecycle-based: no exception filtering. Device does not store cycle,
+// so identity (and eolDate) come from the shared resolveIdentity + release rows.
+lifecycleRouter.get(
+  '/horizons',
+  authRequired,
+  requireRole(...READ_ROLES),
+  async (req, res) => {
+    const raw = req.query.within === undefined ? '90' : String(req.query.within);
+    const within = Number(raw);
+    if (!HORIZON_WINDOWS.includes(within)) {
+      return res.status(400).json({ error: `within must be one of: ${HORIZON_WINDOWS.join(', ')}` });
+    }
+    const horizons = await withDb(async () => {
+      const tenant = await requestTenant();
+      const deviceWhere: any = { lifecycleState: 'approaching_eol' };
+      if (tenant) deviceWhere.tenantId = tenant.id;
+      const devices: any[] = await prisma.device.findMany({ where: deviceWhere });
+      if (!devices.length) return [] as any[];
+      const releases: any[] = await prisma.lifecycleRelease.findMany();
+      const now = Date.now();
+      const rows: any[] = [];
+      for (const d of devices) {
+        const identity = resolveIdentity(d, releases);
+        const release = identity
+          ? releases.find((r: any) => r.product === identity.product && r.cycle === identity.cycle)
+          : null;
+        if (!release?.eolDate) continue;
+        const eolMs = new Date(release.eolDate).getTime();
+        if (Number.isNaN(eolMs)) continue;
+        const daysLeft = Math.max(0, Math.ceil((eolMs - now) / DAY_MS));
+        if (daysLeft > within) continue;
+        rows.push({
+          deviceId: d.id,
+          hostname: d.hostname,
+          os: d.os,
+          osVersion: d.osVersion,
+          cycle: identity!.cycle,
+          eolDate: new Date(eolMs).toISOString().slice(0, 10),
+          daysLeft,
+        });
+      }
+      rows.sort((a: any, b: any) => a.daysLeft - b.daysLeft);
+      return rows;
+    }, () => [] as any[]);
+    res.json(horizons);
   }
 );
 
@@ -50,6 +188,20 @@ interface ApprovalEntry {
   at: string;
 }
 
+// Shared activation predicate: an exception is active while UNEXPIRED and
+// quorum-met (accepted-risk needs a second distinct-identity approval).
+// Used by exceptionView (API shape), GET /summary coverage, and the inventory
+// device payload — one definition so all consumers agree on "active".
+export function exceptionActiveState(row: any, now = Date.now()): { expired: boolean; quorumMet: boolean; active: boolean } {
+  const approvals: ApprovalEntry[] = Array.isArray(parseJsonField(row.approvalsJson))
+    ? (parseJsonField(row.approvalsJson) as ApprovalEntry[])
+    : [];
+  const expired = new Date(row.expiresAt).getTime() <= now;
+  const distinctSubs = new Set(approvals.map((a) => a.sub));
+  const quorumMet = row.state !== 'accepted-risk' || distinctSubs.size >= 2;
+  return { expired, quorumMet, active: !expired && quorumMet };
+}
+
 // Derived lifecycle view: accepted-risk activates ONLY on a second distinct-identity
 // approval; compensated/scheduled-replacement activate on create. Expired rows stay
 // as history (active:false) — never deleted here.
@@ -58,9 +210,7 @@ function exceptionView(row: any) {
     ? (parseJsonField(row.approvalsJson) as ApprovalEntry[])
     : [];
   const now = Date.now();
-  const expired = new Date(row.expiresAt).getTime() <= now;
-  const distinctSubs = new Set(approvals.map((a) => a.sub));
-  const quorumMet = row.state !== 'accepted-risk' || distinctSubs.size >= 2;
+  const { expired, quorumMet } = exceptionActiveState(row, now);
   const daysLeft = Math.max(0, Math.ceil((new Date(row.expiresAt).getTime() - now) / DAY_MS));
   return {
     ...row,

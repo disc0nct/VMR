@@ -17,8 +17,34 @@ function lanServerUrls(): string[] {
   }
 }
 import { waitForCommands, pushCommands } from '../../lib/realtime.js';
+// Single source of truth for "unexpired + quorum-active" exception activation.
+// No import cycle: lifecycle/routes.ts touches only lib/* and audit/routes.
+import { exceptionActiveState } from '../lifecycle/routes.js';
 
 export const inventoryRouter = Router();
+
+const DAY_MS = 86400000;
+
+// SOAR-ready lifecycle shape on every device payload: {state, daysSinceEol,
+// osBuild, exception}. exception is the ACTIVE exception (unexpired + quorum)
+// or null — expired/pending rows stay history, never surfaced as active.
+function deviceLifecyclePayload(d: any, excRow: any | null): any {
+  const now = Date.now();
+  let exception: any = null;
+  if (excRow && exceptionActiveState(excRow, now).active) {
+    exception = {
+      state: excRow.state,
+      expiresAt: new Date(excRow.expiresAt).toISOString(),
+      daysLeft: Math.max(0, Math.ceil((new Date(excRow.expiresAt).getTime() - now) / DAY_MS)),
+    };
+  }
+  return {
+    state: d.lifecycleState ?? 'unknown',
+    daysSinceEol: d.daysSinceEol ?? null,
+    osBuild: d.osBuild ?? null,
+    exception,
+  };
+}
 
 // Remove a device from the in-memory fallback store (used when the DB is down
 // and by the remediation result hook after a confirmed agent uninstall).
@@ -70,6 +96,10 @@ inventoryRouter.get('/', async (req, res) => {
     if (tenant) where.tenantId = tenant.id;
     if (group) where.group = group;
     const devs = await prisma.device.findMany({ where, orderBy: { lastSeen: 'desc' }, include: { agent: true } });
+    // Lifecycle payloads: one batched query for all active exceptions (no N+1).
+    const tenantIdForLifecycle = tenant?.id;
+    const excRows: any[] = await prisma.eolException.findMany({ where: tenantIdForLifecycle ? { tenantId: tenantIdForLifecycle } : {} });
+    const excByDevice = new Map(excRows.map((e: any) => [e.deviceId, e]));
     // Compute online/offline: agent lastHeartbeat within 5 minutes = online
     const now = Date.now();
     const devicesWithStatus = devs.map((d: any) => {
@@ -82,6 +112,7 @@ inventoryRouter.get('/', async (req, res) => {
         online: isOnline,
         lastHeartbeat: d.agent?.lastHeartbeat?.toISOString() || null,
         heartbeatAgeSeconds: hb ? Math.round(ageMs / 1000) : null,
+        lifecycle: deviceLifecyclePayload(d, excByDevice.get(d.id) || null),
       };
     });
     const onlineCount = devicesWithStatus.filter((d: any) => d.online).length;
@@ -89,7 +120,10 @@ inventoryRouter.get('/', async (req, res) => {
   }, async () => {
     await ensureFallbackSeeded();
     const filtered = group ? devices.filter(d => d.group === group) : devices;
-    return { devices: filtered, total: filtered.length, source: 'fallback' };
+    // Fallback store holds no lifecycle/exception state — the shape diverges
+    // (each device carries a plain `lifecycle: null` marker) until DB return.
+    const withLifecycle = filtered.map((d: any) => ({ ...d, lifecycle: null }));
+    return { devices: withLifecycle, total: filtered.length, source: 'fallback' };
   });
   res.json(data);
 });
@@ -99,13 +133,15 @@ inventoryRouter.get('/:id', async (req, res) => {
     const d: any = await prisma.device.findUnique({ where: { id: req.params.id }, include: { agent: true, software: true } });
     if (!d) return null;
     const sw = await prisma.software.findMany({ where: { deviceId: d.id } });
-    return { device: { ...d, ip: d.agent?.ipAddress }, software: sw, source: 'db' };
+    const exc: any = await prisma.eolException.findUnique({ where: { deviceId: d.id } });
+    return { device: { ...d, ip: d.agent?.ipAddress, lifecycle: deviceLifecyclePayload(d, exc) }, software: sw, source: 'db' };
   }, async () => {
     await ensureFallbackSeeded();
     const d = devices.find(x => x.id === req.params.id);
     if (!d) return null;
     const sw = softwareDb.filter(s => s.deviceId === d.id);
-    return { device: d, software: sw, source: 'fallback' };
+    // Fallback divergence: no DB → no lifecycle/exception state, marker only.
+    return { device: { ...d, lifecycle: null }, software: sw, source: 'fallback' };
   });
   if (!data) return res.status(404).json({ error: 'Device not found' });
   res.json(data);

@@ -13,7 +13,7 @@ import { normalizeOs, lifecycleStateFor, EOL_SLA_DAYS, type LifecycleState, type
 import { applyEolUplift, eolSlaCap, computeRiskScore } from './risk.js';
 
 const MS_PER_DAY = 86400000;
-const DETECTOR_ALIAS = 'lifecycle-detector';
+export const DETECTOR_ALIAS = 'lifecycle-detector';
 const DETECTOR_RISK = 95;
 const RESOLVE_STATES: LifecycleState[] = ['supported', 'extended_support', 'approaching_eol', 'eol_grace'];
 
@@ -22,7 +22,9 @@ const RESOLVE_STATES: LifecycleState[] = ['supported', 'extended_support', 'appr
 // lowercased os name + cycle from osVersion/osBuild digits). No matching
 // release row -> null, and the device records `unknown` — the same outcome as
 // normalizeOs returning null.
-function resolveIdentity(device: any, releases: any[]): OsIdentity | null {
+// Shared with the lifecycle API (GET /horizons) so per-device identity is
+// computed by exactly one code path — Device does not store cycle.
+export function resolveIdentity(device: any, releases: any[]): OsIdentity | null {
   const direct = normalizeOs(String(device.os || ''), String(device.osVersion || ''), device.osBuild ? String(device.osBuild) : undefined);
   if (direct) return direct;
   const product = String(device.os || '').trim().toLowerCase();
