@@ -30,3 +30,4 @@ frontend/dump.rdb
 data/
 tmp_*.txt
 backend/backups/
+.openchamber/
