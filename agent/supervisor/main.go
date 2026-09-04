@@ -286,6 +286,13 @@ func runTrivy(cfg Config) []map[string]interface{} {
 	}
 	out, code := runCmd(20*time.Minute, trivyBin, "fs", "--format", "json", "--scanners", "vuln", "--quiet", root)
 	if code != 0 {
+		// DB refresh often fails on slow/offline networks (mirror unreachable) while a
+		// perfectly good cached DB sits on disk. A slightly stale DB beats no scan
+		// (air-gapped installs depend on this) — retry with the cache only.
+		log.Printf("trivy full scan exited %d, retrying with cached DB (--skip-db-update)", code)
+		out, code = runCmd(20*time.Minute, trivyBin, "fs", "--format", "json", "--scanners", "vuln", "--quiet", "--skip-db-update", root)
+	}
+	if code != 0 {
 		log.Printf("trivy exited %d — skipping", code)
 		return nil
 	}
