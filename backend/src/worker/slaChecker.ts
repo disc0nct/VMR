@@ -14,6 +14,11 @@ export interface OverdueFinding {
  * Checks for overdue findings (slaDue < now and not verified/dismissed).
  * Emits audit event and triggers webhook dispatcher (if available).
  * Works with both Prisma DB and in-memory fallback.
+ *
+ * EOL exceptions: findings whose device has an active (unexpired, quorum-met)
+ * EolException are suppressed here — audited as sla.suppressed_eol_exception,
+ * no dispatcher call. Expiry re-escalates naturally: the detector finding stays
+ * open, so once the exception expires the finding is overdue again.
  */
 export async function checkOverdue(): Promise<{ overdue: OverdueFinding[]; count: number }> {
   const now = new Date();
@@ -36,6 +41,57 @@ export async function checkOverdue(): Promise<{ overdue: OverdueFinding[]; count
       .filter((f) => f.slaDue && new Date(f.slaDue) < now && !['verified_fixed', 'verified', 'dismissed', 'rolled_back'].includes(f.status))
       .map((f) => ({ id: f.id, deviceId: f.deviceId, cveId: f.vulnerability.cveId, slaDue: new Date(f.slaDue), riskScore: f.riskScore }));
   }
+
+  // EOL exception handling for overdue candidates: an active (unexpired,
+  // quorum-met) exception for the device relieves SLA pressure — suppressed
+  // findings are audited as sla.suppressed_eol_exception (debug-level, no
+  // dispatcher call). An expired exception is encountered as re-escalation:
+  // audited as lifecycle.exception_expired, then the finding is simply overdue
+  // again (detector stays open — no extra machinery needed).
+  try {
+    if (dbOk && overdue.length) {
+      const deviceIds = [...new Set(overdue.map((o) => o.deviceId))];
+      const exceptions = await prisma.eolException.findMany({ where: { deviceId: { in: deviceIds } } });
+      const byDevice = new Map(exceptions.map((e) => [e.deviceId, e]));
+      const stillOverdue: OverdueFinding[] = [];
+      const expiredSeen = new Set<string>();
+      for (const o of overdue) {
+        const exc = byDevice.get(o.deviceId);
+        if (!exc) {
+          stillOverdue.push(o);
+          continue;
+        }
+        if (new Date(exc.expiresAt).getTime() <= now.getTime()) {
+          if (!expiredSeen.has(exc.id)) {
+            expiredSeen.add(exc.id);
+            logger.debug({ exceptionId: exc.id, deviceId: exc.deviceId }, 'EOL exception expired — finding re-escalated');
+            try {
+              const auditMod: any = await import('../modules/audit/routes.js');
+              if (auditMod.appendAudit) {
+                await auditMod.appendAudit({ action: 'lifecycle.exception_expired', targetType: 'eol_exception', targetId: exc.id, afterJson: { deviceId: exc.deviceId, expiresAt: exc.expiresAt } });
+              }
+            } catch {}
+          }
+          stillOverdue.push(o);
+          continue;
+        }
+        const approvals: Array<{ sub: string }> = JSON.parse(exc.approvalsJson || '[]');
+        const quorumMet = exc.state !== 'accepted-risk' || new Set(approvals.map((a) => a.sub)).size >= 2;
+        if (!quorumMet) {
+          stillOverdue.push(o);
+          continue;
+        }
+        logger.debug({ findingId: o.id, deviceId: o.deviceId, exceptionId: exc.id }, 'SLA suppressed by EOL exception');
+        try {
+          const auditMod: any = await import('../modules/audit/routes.js');
+          if (auditMod.appendAudit) {
+            await auditMod.appendAudit({ action: 'sla.suppressed_eol_exception', targetType: 'finding', targetId: o.id, beforeJson: { slaDue: o.slaDue }, afterJson: { suppressed: true, exceptionId: exc.id, cve: o.cveId } });
+          }
+        } catch {}
+      }
+      overdue = stillOverdue;
+    }
+  } catch {}
 
   if (overdue.length) {
     logger.warn({ overdue: overdue.length, sample: overdue.slice(0, 2) }, 'SLA overdue findings detected');
