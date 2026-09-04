@@ -17,8 +17,7 @@ function lanServerUrls(): string[] {
   }
 }
 import { waitForCommands, pushCommands } from '../../lib/realtime.js';
-// Single source of truth for "unexpired + quorum-active" exception activation.
-// No import cycle: lifecycle/routes.ts touches only lib/* and audit/routes.
+// Canonical activation predicate (shared lib) — lifecycle/routes.ts re-exports it.
 import { exceptionActiveState } from '../lifecycle/routes.js';
 
 export const inventoryRouter = Router();

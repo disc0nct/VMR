@@ -12,6 +12,7 @@ import {
   EolStateBadge,
   EOL_STATES,
   EOL_STATE_META,
+  EOL_DATE_STATES,
   exceptionStateLabel,
   eolDateFromDaysSince,
 } from "../../components/eol-exception-modal";
@@ -89,6 +90,27 @@ export default function EolPage() {
   // id -> hostname map (pending strip + exception rows show host names)
   const hostById: Record<string, string> = {};
   for (const d of devices) hostById[d.id] = d.hostname;
+
+  // deviceId -> real EOL date from the horizons windows (approaching_eol hosts
+  // have daysSinceEol 0, so the derived date would be a false "EOL <today>";
+  // horizons rows carry the true release eolDate instead).
+  const eolDateByDevice = useMemo(() => {
+    const m: Record<string, string> = {};
+    for (const band of [horizons.d90, horizons.d180, horizons.d365]) {
+      for (const r of band || []) m[r.deviceId] = r.eolDate;
+    }
+    return m;
+  }, [horizons]);
+
+  // The single display rule for the EOL date column/cell: post-EOL states use
+  // the derived date; approaching_eol joins the horizons data; anything else
+  // (supported/unknown) has no meaningful date and shows empty.
+  function eolDateCell(d: any): string | null {
+    const st = d.lifecycle?.state;
+    if (EOL_DATE_STATES.includes(st)) return eolDateFromDaysSince(d.lifecycle?.daysSinceEol);
+    if (st === "approaching_eol") return eolDateByDevice[d.id] || null;
+    return null;
+  }
 
   // Active exception per device (exceptionView rows carry an `active` flag)
   const activeExcByDevice = useMemo(() => {
@@ -187,7 +209,7 @@ export default function EolPage() {
       const kevCount = kevByDevice ? (kevByDevice[d.id] || 0) : "";
       return [
         d.hostname, d.os, d.lifecycle?.osBuild ?? "", d.lifecycle?.state ?? "unknown",
-        eolDateFromDaysSince(d.lifecycle?.daysSinceEol) ?? "", d.lifecycle?.daysSinceEol ?? "",
+        eolDateCell(d) ?? "", d.lifecycle?.daysSinceEol ?? "",
         kevCount,
         exc ? exc.state : "", exc ? exc.expiresAt : "", exc?.owner ?? "",
       ].map(esc).join(",");
@@ -318,7 +340,7 @@ export default function EolPage() {
                 <tbody>
                   {rows.map((d: any) => {
                     const lc = d.lifecycle || {};
-                    const eolDate = eolDateFromDaysSince(lc.daysSinceEol);
+                    const eolDate = eolDateCell(d);
                     const exc = lc.exception || activeExcByDevice[d.id] || null;
                     return (
                       <tr key={d.id}>
@@ -331,8 +353,8 @@ export default function EolPage() {
                         <td className="mono text-xs text-text-secondary">
                           {eolDate ? <>{eolDate} <span className="text-2xs text-text-muted">({timeAgo(eolDate)})</span></> : "—"}
                         </td>
-                        <td className={`mono text-xs font-bold ${typeof lc.daysSinceEol === "number" && lc.daysSinceEol > 0 ? "text-danger" : "text-text-muted"}`}>
-                          {typeof lc.daysSinceEol === "number" ? lc.daysSinceEol : "—"}
+                        <td className={`mono text-xs font-bold ${typeof lc.daysSinceEol === "number" && EOL_DATE_STATES.includes(lc.state) ? "text-danger" : "text-text-muted"}`}>
+                          {typeof lc.daysSinceEol === "number" && EOL_DATE_STATES.includes(lc.state) ? lc.daysSinceEol : "—"}
                         </td>
                         <td>
                           <Link href={`/findings?deviceId=${d.id}&kev=true`} className="text-xs text-accent hover:underline whitespace-nowrap" title="Open this host's known-exploited findings">

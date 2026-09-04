@@ -36,11 +36,19 @@ export function exceptionStateLabel(state: string | null | undefined): string {
 
 /* The EOL date is not on the device payload — only daysSinceEol is. Deriving
    the calendar date from it is honest arithmetic (detector counts days past
-   EOL from the release EOL date), surfaced with an "approx." hint in the UI. */
+   EOL from the release EOL date), surfaced with an "approx." hint in the UI.
+   The arithmetic is only meaningful for states past EOL: supported/approaching
+   rows carry daysSinceEol 0, which would render a false "EOL <today>" — those
+   states get null and callers show the real date from horizons data instead. */
 export function eolDateFromDaysSince(daysSinceEol: number | null | undefined): string | null {
   if (typeof daysSinceEol !== "number" || !Number.isFinite(daysSinceEol) || daysSinceEol < 0) return null;
   return new Date(Date.now() - daysSinceEol * 86400000).toISOString().slice(0, 10);
 }
+
+/* States whose daysSinceEol is a real "days past EOL" figure — only these may
+   render the derived calendar date. Shared by the device card and the /eol
+   inventory table + CSV so all three agree on when a date is shown. */
+export const EOL_DATE_STATES = ["eol", "eol_grace", "extended_support"] as const;
 
 const MAX_EXCEPTION_DAYS = 180; // mirrors backend MAX_EXCEPTION_DAYS
 const DAY_MS = 86400000;

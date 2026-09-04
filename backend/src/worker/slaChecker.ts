@@ -1,4 +1,5 @@
 import { prisma, isDbAvailable } from '../lib/prisma.js';
+import { exceptionActiveState } from '../lib/eol-exception.js';
 import pino from 'pino';
 const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
 
@@ -48,6 +49,9 @@ export async function checkOverdue(): Promise<{ overdue: OverdueFinding[]; count
   // dispatcher call). An expired exception is encountered as re-escalation:
   // audited as lifecycle.exception_expired, then the finding is simply overdue
   // again (detector stays open — no extra machinery needed).
+  // Activation uses the shared exceptionActiveState predicate (lib/eol-exception),
+  // evaluated per-exception and fail-closed: a malformed/unreadable row counts as
+  // NOT active (suppression off, SLA pressure on) and never aborts the whole pass.
   try {
     if (dbOk && overdue.length) {
       const deviceIds = [...new Set(overdue.map((o) => o.deviceId))];
@@ -61,33 +65,37 @@ export async function checkOverdue(): Promise<{ overdue: OverdueFinding[]; count
           stillOverdue.push(o);
           continue;
         }
-        if (new Date(exc.expiresAt).getTime() <= now.getTime()) {
-          if (!expiredSeen.has(exc.id)) {
-            expiredSeen.add(exc.id);
-            logger.debug({ exceptionId: exc.id, deviceId: exc.deviceId }, 'EOL exception expired — finding re-escalated');
-            try {
-              const auditMod: any = await import('../modules/audit/routes.js');
-              if (auditMod.appendAudit) {
-                await auditMod.appendAudit({ action: 'lifecycle.exception_expired', targetType: 'eol_exception', targetId: exc.id, afterJson: { deviceId: exc.deviceId, expiresAt: exc.expiresAt } });
-              }
-            } catch {}
-          }
-          stillOverdue.push(o);
-          continue;
-        }
-        const approvals: Array<{ sub: string }> = JSON.parse(exc.approvalsJson || '[]');
-        const quorumMet = exc.state !== 'accepted-risk' || new Set(approvals.map((a) => a.sub)).size >= 2;
-        if (!quorumMet) {
-          stillOverdue.push(o);
-          continue;
-        }
-        logger.debug({ findingId: o.id, deviceId: o.deviceId, exceptionId: exc.id }, 'SLA suppressed by EOL exception');
+        let active = false;
+        let expired = false;
         try {
-          const auditMod: any = await import('../modules/audit/routes.js');
-          if (auditMod.appendAudit) {
-            await auditMod.appendAudit({ action: 'sla.suppressed_eol_exception', targetType: 'finding', targetId: o.id, beforeJson: { slaDue: o.slaDue }, afterJson: { suppressed: true, exceptionId: exc.id, cve: o.cveId } });
-          }
-        } catch {}
+          const state = exceptionActiveState(exc, now.getTime());
+          active = state.active;
+          expired = state.expired;
+        } catch {
+          active = false;
+          expired = false;
+        }
+        if (active) {
+          logger.debug({ findingId: o.id, deviceId: o.deviceId, exceptionId: exc.id }, 'SLA suppressed by EOL exception');
+          try {
+            const auditMod: any = await import('../modules/audit/routes.js');
+            if (auditMod.appendAudit) {
+              await auditMod.appendAudit({ action: 'sla.suppressed_eol_exception', targetType: 'finding', targetId: o.id, beforeJson: { slaDue: o.slaDue }, afterJson: { suppressed: true, exceptionId: exc.id, cve: o.cveId } });
+            }
+          } catch {}
+          continue;
+        }
+        if (expired && !expiredSeen.has(exc.id)) {
+          expiredSeen.add(exc.id);
+          logger.debug({ exceptionId: exc.id, deviceId: exc.deviceId }, 'EOL exception expired — finding re-escalated');
+          try {
+            const auditMod: any = await import('../modules/audit/routes.js');
+            if (auditMod.appendAudit) {
+              await auditMod.appendAudit({ action: 'lifecycle.exception_expired', targetType: 'eol_exception', targetId: exc.id, afterJson: { deviceId: exc.deviceId, expiresAt: exc.expiresAt } });
+            }
+          } catch {}
+        }
+        stillOverdue.push(o);
       }
       overdue = stillOverdue;
     }

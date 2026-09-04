@@ -188,19 +188,11 @@ interface ApprovalEntry {
   at: string;
 }
 
-// Shared activation predicate: an exception is active while UNEXPIRED and
-// quorum-met (accepted-risk needs a second distinct-identity approval).
-// Used by exceptionView (API shape), GET /summary coverage, and the inventory
-// device payload — one definition so all consumers agree on "active".
-export function exceptionActiveState(row: any, now = Date.now()): { expired: boolean; quorumMet: boolean; active: boolean } {
-  const approvals: ApprovalEntry[] = Array.isArray(parseJsonField(row.approvalsJson))
-    ? (parseJsonField(row.approvalsJson) as ApprovalEntry[])
-    : [];
-  const expired = new Date(row.expiresAt).getTime() <= now;
-  const distinctSubs = new Set(approvals.map((a) => a.sub));
-  const quorumMet = row.state !== 'accepted-risk' || distinctSubs.size >= 2;
-  return { expired, quorumMet, active: !expired && quorumMet };
-}
+// Shared activation predicate moved to lib/eol-exception.ts (also consumed by
+// inventory/routes.ts and worker/slaChecker.ts); re-exported here for
+// compatibility with existing imports.
+import { exceptionActiveState } from '../../lib/eol-exception.js';
+export { exceptionActiveState };
 
 // Derived lifecycle view: accepted-risk activates ONLY on a second distinct-identity
 // approval; compensated/scheduled-replacement activate on create. Expired rows stay

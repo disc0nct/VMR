@@ -6,7 +6,7 @@ import { Shell, PageHeader, Content } from "../../../components/shell";
 import { Card, Badge, Button } from "../../../components/ui";
 import { EvidenceDiff } from "../../../components/evidence-diff";
 import { DeleteDeviceButton } from "../../../components/delete-device";
-import { EolExceptionModal, EolStateBadge, exceptionStateLabel, eolDateFromDaysSince } from "../../../components/eol-exception-modal";
+import { EolExceptionModal, EolStateBadge, EOL_DATE_STATES, exceptionStateLabel, eolDateFromDaysSince } from "../../../components/eol-exception-modal";
 import { humanAction, humanStatus, timeAgo, fmtDateTime, shortHash } from "../../../components/format";
 import { useRole } from "../../../components/rbac";
 
@@ -394,9 +394,13 @@ export default function DevicePage() {
           <div className="flex items-center gap-3 flex-wrap">
             <EolStateBadge state={d.lifecycle?.state} />
             <span className="mono text-xs text-text-secondary">
-              {eolDateFromDaysSince(d.lifecycle?.daysSinceEol)
+              {/* The derived date is only meaningful past EOL — supported/approaching
+                  rows carry daysSinceEol 0, which would show a false "EOL <today>". */}
+              {EOL_DATE_STATES.includes(d.lifecycle?.state) && eolDateFromDaysSince(d.lifecycle?.daysSinceEol)
                 ? <>EOL {eolDateFromDaysSince(d.lifecycle?.daysSinceEol)} (approx. from {d.lifecycle?.daysSinceEol} days past)</>
-                : "EOL date unknown"}
+                : d.lifecycle?.state === "approaching_eol"
+                  ? "Approaching end of life — see the Lifecycle page horizons for the exact date"
+                  : "EOL date unknown"}
             </span>
             <span className="mono text-xs text-text-muted">OS build {d.lifecycle?.osBuild || "—"}</span>
           </div>
