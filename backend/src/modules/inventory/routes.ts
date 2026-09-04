@@ -413,6 +413,16 @@ inventoryRouter.post('/:id/inventory', async (req, res) => {
         await prisma.scan.update({ where: { id: sc.id }, data: { status: 'completed', finishedAt: new Date(), reportHash: 'sha256:' + crypto.createHash('sha256').update(JSON.stringify(parsed.data.collectors?.software || [])).digest('hex').slice(0, 16) } });
       }
     } catch {}
+    // Lifecycle sync: osBuild is persisted above, this ingest's findings exist —
+    // now classify the OS (Device.lifecycleState) and let an EOL verdict create
+    // its detector finding + uplift/compress this device's open findings.
+    // Wrapped so a lifecycle failure can never fail the inventory ingest.
+    try {
+      const { refreshDeviceLifecycle } = await import('../../lib/lifecycle-sync.js');
+      await refreshDeviceLifecycle(updated.id);
+    } catch (e) {
+      console.warn('[inventory] lifecycle sync failed', String(e).slice(0, 150));
+    }
     return { accepted: true, device: updated, source: 'db' };
   }, async () => {
     await ensureFallbackSeeded();

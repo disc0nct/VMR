@@ -1,3 +1,5 @@
+import { EOL_RISK_UPLIFT, EOL_SLA_DAYS } from './lifecycle.js';
+
 export interface RiskInput {
   cvss?: number | null;
   isKev: boolean;
@@ -44,4 +46,19 @@ export function computeSlaDue(riskScore: number, isKev: boolean, cvss?: number |
   const due = new Date(now);
   due.setDate(due.getDate() + days);
   return due;
+}
+
+/**
+ * EOL devices carry risk that per-CVE scoring cannot see (the vendor no longer
+ * ships fixes, so exposure only grows). `eol` state adds a flat uplift capped
+ * at 100; every other lifecycle state passes the score through untouched.
+ */
+export function applyEolUplift(riskScore: number, state: string): number {
+  if (state !== 'eol') return riskScore;
+  return Math.max(0, Math.min(100, riskScore + EOL_RISK_UPLIFT));
+}
+
+/** Compressed SLA window in days for EOL devices; null = no EOL compression. */
+export function eolSlaCap(state: string): number | null {
+  return state === 'eol' ? EOL_SLA_DAYS : null;
 }
