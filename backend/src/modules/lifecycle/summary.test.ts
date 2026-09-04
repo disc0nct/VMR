@@ -237,4 +237,48 @@ describe('device lifecycle payload (GET /devices, GET /devices/:id)', () => {
     const detail = await request(app).get(`/api/v1/devices/${EOL_DEVICE_ID}`).set('Authorization', bearer('Analyst'));
     expect(detail.body.device.lifecycle.exception).toBeNull();
   });
+
+  it('DB-down fallback payloads still carry the unconditional lifecycle object shape', async () => {
+    // Force the in-memory fallback: isDbAvailable() short-circuits on a missing
+    // DATABASE_URL. Restore in finally — other suites share this process env.
+    const hadUrl = 'DATABASE_URL' in process.env;
+    const savedUrl = process.env.DATABASE_URL;
+    delete process.env.DATABASE_URL;
+    let fbId: string | null = null;
+    try {
+      // Fallback store is empty in tests (ensureFallbackSeeded has not run): unknown id → 404
+      const detail = await request(app).get('/api/v1/devices/dev_eol_sum_t7_fallback').set('Authorization', bearer('Analyst'));
+      expect(detail.status).toBe(404);
+
+      // Seed the fallback store through the API, then read it back
+      const created = await request(app).post('/api/v1/devices').set('Authorization', bearer('Operator')).send({ hostname: 'eol-sum-fallback', os: 'testos', osVersion: '2099' });
+      expect(created.status).toBe(201);
+      expect(created.body.source).toBe('fallback');
+      fbId = created.body.device.id;
+
+      const got = await request(app).get(`/api/v1/devices/${fbId}`).set('Authorization', bearer('Analyst'));
+      expect(got.status).toBe(200);
+      expect(got.body.source).toBe('fallback');
+      expect(got.body.device.lifecycle).toEqual({ state: 'unknown', daysSinceEol: null, osBuild: null, exception: null });
+
+      // inventory ingest (fallback path) is the only writer that can set osBuild in memory
+      const ing = await request(app).post(`/api/v1/devices/${fbId}/inventory`).set('Authorization', bearer('Operator')).send({ os: 'testos', osVersion: '2099', osBuild: '2099f' });
+      expect(ing.status).toBe(200);
+      const after = await request(app).get(`/api/v1/devices/${fbId}`).set('Authorization', bearer('Analyst'));
+      expect(after.body.device.lifecycle).toEqual({ state: 'unknown', daysSinceEol: null, osBuild: '2099f', exception: null });
+
+      const list = await request(app).get('/api/v1/devices').set('Authorization', bearer('Analyst'));
+      expect(list.body.source).toBe('fallback');
+      const row = list.body.devices.find((d: any) => d.id === fbId);
+      expect(row.lifecycle).toEqual({ state: 'unknown', daysSinceEol: null, osBuild: '2099f', exception: null });
+    } finally {
+      if (hadUrl) process.env.DATABASE_URL = savedUrl;
+      else delete process.env.DATABASE_URL;
+      // Fallback store is module state: purge the fixture so later tests never see it
+      if (fbId) {
+        const { deleteFallbackDevice } = await import('../inventory/routes.js');
+        await deleteFallbackDevice(fbId);
+      }
+    }
+  });
 });

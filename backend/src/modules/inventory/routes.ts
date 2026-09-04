@@ -46,6 +46,13 @@ function deviceLifecyclePayload(d: any, excRow: any | null): any {
   };
 }
 
+// Fallback (DB-down) shape: no lifecycle/exception data exists in memory, but
+// the object contract is unconditional — `unknown` is the truthful member of
+// the 6-state vocabulary for "no lifecycle data", so consumers never null-guard.
+function fallbackLifecyclePayload(d: any): any {
+  return { state: 'unknown', daysSinceEol: null, osBuild: d?.osBuild ?? null, exception: null };
+}
+
 // Remove a device from the in-memory fallback store (used when the DB is down
 // and by the remediation result hook after a confirmed agent uninstall).
 export async function deleteFallbackDevice(deviceId: string): Promise<{ deleted: boolean; softwareRemoved: number }> {
@@ -120,9 +127,7 @@ inventoryRouter.get('/', async (req, res) => {
   }, async () => {
     await ensureFallbackSeeded();
     const filtered = group ? devices.filter(d => d.group === group) : devices;
-    // Fallback store holds no lifecycle/exception state — the shape diverges
-    // (each device carries a plain `lifecycle: null` marker) until DB return.
-    const withLifecycle = filtered.map((d: any) => ({ ...d, lifecycle: null }));
+    const withLifecycle = filtered.map((d: any) => ({ ...d, lifecycle: fallbackLifecyclePayload(d) }));
     return { devices: withLifecycle, total: filtered.length, source: 'fallback' };
   });
   res.json(data);
@@ -140,8 +145,7 @@ inventoryRouter.get('/:id', async (req, res) => {
     const d = devices.find(x => x.id === req.params.id);
     if (!d) return null;
     const sw = softwareDb.filter(s => s.deviceId === d.id);
-    // Fallback divergence: no DB → no lifecycle/exception state, marker only.
-    return { device: { ...d, lifecycle: null }, software: sw, source: 'fallback' };
+    return { device: { ...d, lifecycle: fallbackLifecyclePayload(d) }, software: sw, source: 'fallback' };
   });
   if (!data) return res.status(404).json({ error: 'Device not found' });
   res.json(data);
