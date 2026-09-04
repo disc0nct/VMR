@@ -81,6 +81,11 @@ async function detectEol(device: any, identity: OsIdentity, lc: { state: Lifecyc
     detectorVuln = await prisma.vulnerability.update({ where: { cveId }, data: { description, aliases: [...aliasSet].join(',') } });
   }
 
+  // eol→eol identity change (e.g. re-image to a different EOL product): the old
+  // product's open detector would linger forever (resolveEol only runs for
+  // non-eol states) — supersede it before opening the new detector.
+  await resolveOpenDetectors(device, lc.state, cveId);
+
   const evidence: any = { lifecycle: { state: lc.state, daysSinceEol: lc.daysSinceEol, eolDate: eolIso } };
   const storedEvidence = (isSqlite ? JSON.stringify(evidence) : evidence) as any;
   const slaDue = new Date(Date.now() + EOL_SLA_DAYS * MS_PER_DAY);
@@ -105,12 +110,13 @@ async function detectEol(device: any, identity: OsIdentity, lc: { state: Lifecyc
   }
 
   // Recompute this device's other OPEN findings only: uplift risk and compress
-  // SLA to now+15d. The detector finding is excluded (its 95 is pinned above).
+  // SLA to now+15d. ALL detector findings (current AND stale) are excluded —
+  // their risk is pinned, and a stale detector must keep its 95 until resolved.
   const capDays = eolSlaCap(lc.state);
   const capDue = new Date(Date.now() + (capDays ?? EOL_SLA_DAYS) * MS_PER_DAY);
   const openFindings = await prisma.finding.findMany({ where: { deviceId: device.id, status: 'open' }, include: { vulnerability: true } as any });
   for (const f of openFindings as any[]) {
-    if (f.vulnerabilityId === detectorVuln.id) continue;
+    if (isDetectorVuln(f.vulnerability)) continue;
     const risk = applyEolUplift(baseRisk(f.vulnerability, device), lc.state);
     const cur = f.slaDue ? new Date(f.slaDue).getTime() : Infinity;
     const slaDue = Number.isFinite(cur) ? new Date(Math.min(cur, capDue.getTime())) : capDue;
@@ -130,32 +136,52 @@ async function detectEol(device: any, identity: OsIdentity, lc: { state: Lifecyc
   }
 }
 
-async function resolveEol(device: any, lc: { state: LifecycleState }) {
+// Detector findings are marked by the EOL- cveId prefix OR the
+// lifecycle-detector alias. They are NEVER recompute subjects (their risk is
+// pinned) and every open one is a resolution candidate.
+function isDetectorVuln(vuln: any): boolean {
+  return String(vuln?.cveId || '').startsWith('EOL-') || String(vuln?.aliases || '').includes(DETECTOR_ALIAS);
+}
+
+// Resolve open detector findings to verified_fixed (rows kept for history) and
+// audit lifecycle.supported_restored. `exceptCveId` keeps the CURRENT detector
+// open on an eol→eol identity change: the old product's detector is superseded,
+// not restored, so it must resolve while the new one opens.
+async function resolveOpenDetectors(device: any, state: LifecycleState, exceptCveId?: string): Promise<string[]> {
   const openDetectors = await prisma.finding.findMany({
     where: {
       deviceId: device.id,
       status: 'open',
-      vulnerability: { cveId: { startsWith: 'EOL-' }, aliases: { contains: DETECTOR_ALIAS } },
+      vulnerability: { OR: [{ cveId: { startsWith: 'EOL-' } }, { aliases: { contains: DETECTOR_ALIAS } }] },
     },
+    include: { vulnerability: { select: { cveId: true } } },
   } as any);
+  const resolved: string[] = [];
   for (const f of openDetectors as any[]) {
+    if (exceptCveId && f.vulnerability?.cveId === exceptCveId) continue;
     // resolved, never deleted — the row keeps its history
     await prisma.finding.update({ where: { id: f.id }, data: { status: 'verified_fixed' } }).catch(() => {});
+    resolved.push(f.id);
     try {
       const { appendAudit } = await import('../modules/audit/routes.js');
       await appendAudit({
         action: 'lifecycle.supported_restored',
         targetType: 'finding',
         targetId: f.id,
-        afterJson: { deviceId: device.id, hostname: device.hostname, state: lc.state },
+        afterJson: { deviceId: device.id, hostname: device.hostname, state, ...(exceptCveId ? { supersededBy: exceptCveId } : {}) },
       });
     } catch {}
   }
-  if (!openDetectors.length) return;
+  return resolved;
+}
+
+async function resolveEol(device: any, lc: { state: LifecycleState }) {
+  const resolvedIds = await resolveOpenDetectors(device, lc.state);
+  if (!resolvedIds.length) return;
   // OS is no longer EOL: restore the scanner-computed base risk (strip +15).
   const openFindings = await prisma.finding.findMany({ where: { deviceId: device.id, status: 'open' }, include: { vulnerability: true } as any });
   for (const f of openFindings as any[]) {
-    if (f.vulnerability?.aliases?.includes?.(DETECTOR_ALIAS)) continue;
+    if (isDetectorVuln(f.vulnerability)) continue;
     const base = baseRisk(f.vulnerability, device);
     if (f.riskScore !== base) {
       await prisma.finding.update({ where: { id: f.id }, data: { riskScore: base } }).catch(() => {});

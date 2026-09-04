@@ -42,7 +42,7 @@ async function sweep() {
       await prisma.finding.deleteMany({ where: { vulnerabilityId: { in: detectors.map((d: any) => d.id) } } }).catch(() => {});
       await prisma.vulnerability.deleteMany({ where: { id: { in: detectors.map((d: any) => d.id) } } }).catch(() => {});
     }
-    await prisma.lifecycleRelease.deleteMany({ where: { product: 'testos' } });
+    await prisma.lifecycleRelease.deleteMany({ where: { product: { in: ['testos', 'testos2'] } } });
   } catch {}
 }
 
@@ -221,6 +221,55 @@ describe('EOL ingest hook', () => {
     const cveFinding: any = await prisma.finding.findFirst({ where: { deviceId: DEVICE_ID, vulnerability: { cveId: CVE } } });
     expect(cveFinding.riskScore).toBe(base);
     expect(cveFinding.status).toBe('open');
+  });
+
+  it('eol→eol product change resolves the stale detector and opens the new one at 95', async () => {
+    await prisma.lifecycleRelease.upsert({
+      where: { product_cycle: { product: 'testos2', cycle: '2099' } },
+      update: { eolDate: new Date(`${EOL_DATE_ISO}T00:00:00.000Z`), extendedDate: null },
+      create: { product: 'testos2', cycle: '2099', eolDate: new Date(`${EOL_DATE_ISO}T00:00:00.000Z`), extendedDate: null },
+    });
+    await createDevice('testos', '2099');
+    const r1 = await ingest(EOL_BODY);
+    expect(r1.status).toBe(200);
+    const oldDet: any = await prisma.finding.findFirst({ where: { deviceId: DEVICE_ID, vulnerability: { cveId: DETECTOR_ID } } });
+    expect(oldDet!.status).toBe('open');
+    expect(oldDet!.riskScore).toBe(95);
+    const cveFinding: any = await prisma.finding.findFirst({ where: { deviceId: DEVICE_ID, vulnerability: { cveId: CVE } } });
+    expect(cveFinding.riskScore).toBe(100);
+
+    // Same device re-imaged onto a DIFFERENT EOL product: stale detector must
+    // resolve, the new one must open at 95, nothing else may change risk.
+    const res2 = await ingest({ os: 'testos2', osVersion: '2099', osBuild: '2099', collectors: { software: [{ name: SW_NAME, version: '1.0.0' }] } });
+    expect(res2.status).toBe(200);
+    const dev: any = await prisma.device.findUnique({ where: { id: DEVICE_ID } });
+    expect(dev.lifecycleState).toBe('eol');
+
+    const stale: any = await prisma.finding.findUnique({ where: { id: oldDet!.id } });
+    expect(stale.status).toBe('verified_fixed'); // resolved, never deleted
+    expect(stale.riskScore).toBe(95); // recompute must never touch the pinned detector risk
+    const supersededAudit = await prisma.auditEvent.findFirst({ where: { action: 'lifecycle.supported_restored', targetId: oldDet!.id } });
+    expect(supersededAudit).toBeTruthy();
+
+    const newVuln: any = await prisma.vulnerability.findUnique({ where: { cveId: 'EOL-TESTOS2-2099' } });
+    expect(newVuln).toBeTruthy();
+    const newDet: any = await prisma.finding.findFirst({ where: { deviceId: DEVICE_ID, vulnerabilityId: newVuln.id } });
+    expect(newDet.status).toBe('open');
+    expect(newDet.riskScore).toBe(95);
+    expect(new Date(newDet.slaDue).getTime()).toBeLessThanOrEqual(Date.now() + 15 * 86400000 + 60000);
+    const ev = parseEv(newDet.evidenceJson);
+    expect(ev.lifecycle.state).toBe('eol');
+
+    // exactly one open detector remains, and it is the new product's
+    const openRows = await prisma.finding.findMany({ where: { deviceId: DEVICE_ID, status: 'open' }, include: { vulnerability: true } as any });
+    const openDetectors: any[] = openRows.filter((f: any) => String(f.vulnerability.cveId).startsWith('EOL-') || String(f.vulnerability.aliases).includes('lifecycle-detector'));
+    expect(openDetectors.length).toBe(1);
+    expect(openDetectors[0].vulnerability.cveId).toBe('EOL-TESTOS2-2099');
+
+    // no other finding changed risk: the CVE finding keeps its capped uplift
+    const cveAfter: any = await prisma.finding.findUnique({ where: { id: cveFinding.id } });
+    expect(cveAfter.status).toBe('open');
+    expect(cveAfter.riskScore).toBe(100);
   });
 
   it('unknown OS records unknown state, creates no detector, leaves findings untouched', async () => {
