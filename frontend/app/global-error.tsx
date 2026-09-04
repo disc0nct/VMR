@@ -20,7 +20,7 @@ export default function GlobalError({
           <p style={{ fontSize: 12, opacity: 0.75, margin: "0 0 14px" }}>
             {crossRealm ? "Firefox cross-document event (dev overlay / picker / extension). Click Continue to recover." : String(error?.message || "Unknown error")}
           </p>
-          <button onClick={reset} style={{ background: "#2f81f7", color: "#fff", border: 0, borderRadius: 6, padding: "8px 14px", fontSize: 13, cursor: "pointer" }}>
+          <button onClick={reset} style={{ background: "#0284C7", color: "#fff", border: 0, borderRadius: 6, padding: "8px 14px", fontSize: 13, cursor: "pointer" }}>
             {crossRealm ? "Continue" : "Reload"}
           </button>
         </div>

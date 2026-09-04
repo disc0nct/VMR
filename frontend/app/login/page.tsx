@@ -98,12 +98,10 @@ function LoginInner() {
       <div className="flex justify-end p-4"><ThemeToggle /></div>
       <div className="flex-1 flex items-center justify-center p-4">
         <div className="w-full max-w-[360px]">
-          <div className="flex items-center gap-3 mb-8">
-            <Image src={logo} alt="VMR" width={40} height={40} className="rounded-lg shrink-0" priority />
-            <div>
-              <div className="display text-xl font-bold text-text-primary">VMR Console</div>
-              <div className="text-2xs text-text-muted">Vulnerability Management & Remediation · On-prem</div>
-            </div>
+          <div className="flex flex-col items-center mb-8 text-center">
+            <Image src={logo} alt="VMR" width={72} height={64} className="rounded-2xl" priority />
+            <div className="display text-xl font-bold text-text-primary mt-4">VMR Console</div>
+            <div className="text-2xs text-text-muted mt-1">Vulnerability Management & Remediation · On-prem</div>
           </div>
 
           <form onSubmit={submit} className="bg-surface border border-[var(--border-default)] rounded-lg shadow-sm p-6 space-y-4">
