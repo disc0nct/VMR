@@ -34,7 +34,11 @@ type AuthCtx = {
 const AuthContext = createContext<AuthCtx | null>(null);
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
-  const [user, setUser] = useState<AuthUser | null>(() => readUserSync());
+  // MUST start null on both server and client: initializing from localStorage
+  // here makes the first client render (logged-in UI) differ from the SSR HTML
+  // (logged-out UI) -> React hydration mismatch #418 on every authenticated
+  // page. The mount effect below loads the session a tick later instead.
+  const [user, setUser] = useState<AuthUser | null>(null);
   const [loaded, setLoaded] = useState(false);
 
   const load = useCallback(() => {

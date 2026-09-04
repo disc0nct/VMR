@@ -1,36 +1,44 @@
 /**
- * Realtime command push — long-poll waiter registry (in-process).
+ * Realtime command push — long-poll waiter registry (in-process) with optional
+ * Redis pub/sub fan-out for multi-instance HA.
  * Agents long-poll /heartbeat?wait=25000; when the server dispatches a command it
  * resolves the waiter instantly → sub-second delivery, zero extra agent deps.
- * Multi-instance HA: swap the Map for Redis pub/sub (`PUBLISH vmr:cmd:{deviceId}`)
- * — the route contract below does not change.
+ * Same instance: the in-process waiter map below (unchanged instant path).
+ * Other instances (Redis up): pushCommands ALSO publishes to `vmr:cmd:{deviceId}`
+ * and waitForCommands subscribes to that channel until resolve/timeout.
+ * No Redis → exactly the in-process behavior (all Redis paths are best-effort
+ * and never throw into callers). The route contract does not change.
  */
+import { getSharedRedis, getSharedSubscriber } from './redis-shared.js';
 
 type Waiter = (commands: any[] | null) => void;
 
 const waiters = new Map<string, Set<Waiter>>();
 
-/** Agent asks: block up to timeoutMs for commands. Resolves with null on timeout. */
-export function waitForCommands(deviceId: string, timeoutMs: number): Promise<any[] | null> {
-  return new Promise((resolve) => {
-    let done = false;
-    const w: Waiter = (commands) => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      const set = waiters.get(deviceId);
-      if (set) { set.delete(w); if (!set.size) waiters.delete(deviceId); }
-      resolve(commands);
-    };
-    const timer = setTimeout(() => w(null), Math.min(timeoutMs, 30000));
-    let set = waiters.get(deviceId);
-    if (!set) { set = new Set(); waiters.set(deviceId, set); }
-    set.add(w);
-  });
+const CMD_CHANNEL_PREFIX = 'vmr:cmd:';
+
+/** Redis channel carrying command pushes for one device (multi-instance). */
+export function realtimeChannel(deviceId: string): string {
+  return `${CMD_CHANNEL_PREFIX}${deviceId}`;
 }
 
-/** Server pushes commands to any waiting agent (instant dispatch). */
-export function pushCommands(deviceId: string, commands: any[]): boolean {
+/** Serialize a command array for Redis transport. */
+export function serializeCommands(commands: any[]): string {
+  return JSON.stringify(commands ?? []);
+}
+
+/** Parse a Redis command payload. Returns null when malformed (never throws). */
+export function parseCommands(payload: string): any[] | null {
+  try {
+    const v = JSON.parse(payload);
+    return Array.isArray(v) ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Resolve local waiters; shared by the in-process path and Redis delivery. */
+function resolveLocal(deviceId: string, commands: any[]): boolean {
   const set = waiters.get(deviceId);
   if (!set || !set.size) return false;
   const list = [...set];
@@ -38,6 +46,103 @@ export function pushCommands(deviceId: string, commands: any[]): boolean {
   waiters.delete(deviceId);
   for (const w of list) w(commands);
   return true;
+}
+
+// --- Redis fan-out (best-effort; absence/failure === in-process behavior) ---
+
+const wiredSubscribers = new WeakSet<object>();
+const subRefCounts = new Map<string, number>();
+let activeSub: any = null;
+
+function onRedisMessage(channel: string, payload: string): void {
+  if (!channel.startsWith(CMD_CHANNEL_PREFIX)) return;
+  const deviceId = channel.slice(CMD_CHANNEL_PREFIX.length);
+  if (!deviceId || !waiters.has(deviceId)) return;
+  const commands = parseCommands(payload);
+  if (!commands) return;
+  resolveLocal(deviceId, commands);
+}
+
+async function publishCommands(deviceId: string, commands: any[]): Promise<void> {
+  const client = await getSharedRedis();
+  if (!client) return;
+  await client.publish(realtimeChannel(deviceId), serializeCommands(commands));
+}
+
+async function subscribeDevice(deviceId: string): Promise<void> {
+  const sub = await getSharedSubscriber();
+  if (!sub) return;
+  if (sub !== activeSub) {
+    // Fresh subscriber connection holds no subscriptions — reset bookkeeping.
+    activeSub = sub;
+    subRefCounts.clear();
+  }
+  if (!wiredSubscribers.has(sub)) {
+    wiredSubscribers.add(sub);
+    sub.on('message', onRedisMessage);
+  }
+  const channel = realtimeChannel(deviceId);
+  const count = (subRefCounts.get(channel) ?? 0) + 1;
+  subRefCounts.set(channel, count);
+  if (count > 1) return; // already subscribed on the shared connection
+  try {
+    await sub.subscribe(channel);
+  } catch {
+    subRefCounts.delete(channel);
+  }
+}
+
+async function unsubscribeDevice(deviceId: string): Promise<void> {
+  const channel = realtimeChannel(deviceId);
+  const count = (subRefCounts.get(channel) ?? 1) - 1;
+  if (count > 0) {
+    subRefCounts.set(channel, count);
+    return;
+  }
+  subRefCounts.delete(channel);
+  const sub = activeSub;
+  if (sub && sub.status !== 'end' && sub.status !== 'close') {
+    try {
+      await sub.unsubscribe(channel);
+    } catch {
+      // best-effort only
+    }
+  }
+}
+
+/** Agent asks: block up to timeoutMs for commands. Resolves with null on timeout. */
+export function waitForCommands(deviceId: string, timeoutMs: number): Promise<any[] | null> {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (commands: any[] | null) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      const set = waiters.get(deviceId);
+      if (set) { set.delete(w); if (!set.size) waiters.delete(deviceId); }
+      // Per-device unsubscribe after resolve/timeout (refcounted).
+      void unsubscribeDevice(deviceId).catch(() => {});
+      resolve(commands);
+    };
+    const w: Waiter = (commands) => finish(commands);
+    const timer = setTimeout(() => finish(null), Math.min(timeoutMs, 30000));
+    let set = waiters.get(deviceId);
+    if (!set) { set = new Set(); waiters.set(deviceId, set); }
+    set.add(w);
+    // Multi-instance: also wake when another server publishes for this device.
+    // No Redis → getSharedSubscriber() resolves null and this is a no-op.
+    void subscribeDevice(deviceId).catch(() => {});
+  });
+}
+
+/** Server pushes commands to any waiting agent (instant dispatch). */
+export function pushCommands(deviceId: string, commands: any[]): boolean {
+  const delivered = resolveLocal(deviceId, commands);
+  // Multi-instance fan-out: other servers' long-polls wake via Redis.
+  // Fire-and-forget — local delivery above is unchanged when Redis is absent.
+  // Never throws (failures are swallowed by the .catch below by design).
+  void publishCommands(deviceId, commands).catch(() => {});
+  return delivered;
 }
 
 export function hasWaiter(deviceId: string): boolean {

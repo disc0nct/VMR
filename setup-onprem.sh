@@ -19,11 +19,14 @@
 #   sudo bash setup-onprem.sh --demo          # also seed 3 demo hosts (for a quick look)
 #   sudo bash setup-onprem.sh --no-docker     # assume docker already installed
 #   sudo bash setup-onprem.sh --firewall      # also configure UFW (allows 22,3000,3001)
+#   sudo bash setup-onprem.sh --tls           # also provision self-signed TLS for backend :3001 (opt-in, default off)
 #
 # Optional env (set before running):
 #   REPO_URL=https://github.com/you/vmr.git   # only used if not run from inside the repo
 #   COMPOSE_PROJECT_NAME=vmr                  # network name (default: vmr)
 #   VMR_PUBLIC_HOST=localhost                 # host users' browsers use (set to server IP/FQDN for LAN)
+#   VMR_TLS=1                                 # same as --tls (opt-in self-signed cert in ./tls/)
+#   VMR_TLS_CN=vmr.local                      # CN for the self-signed cert (default: vmr.local)
 #
 set -euo pipefail
 
@@ -48,12 +51,13 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 # ---------- flags ----------
-DEMO=0; NO_DOCKER=0; FIREWALL=0
+DEMO=0; NO_DOCKER=0; FIREWALL=0; TLS=0
 for a in "$@"; do
   case "$a" in
     --demo)      DEMO=1 ;;
     --no-docker) NO_DOCKER=1 ;;
     --firewall)  FIREWALL=1 ;;
+    --tls)       TLS=1 ;;
     -h|--help)   grep -E '^#' "$0" | sed 's/^#\s*//'; exit 0 ;;
     *) err "Unknown flag: $a" ;;
   esac
@@ -114,6 +118,56 @@ if [ -n "${SUDO_USER:-}" ]; then
   warn "Added $SUDO_USER to the 'docker' group — log out/in (or 'newgrp docker') to use docker without sudo."
 fi
 
+# ---------- 2b. opt-in TLS (self-signed, OFF by default) ----------
+# Only runs with --tls or VMR_TLS=1. Default install stays plain HTTP.
+TLS_ENABLED=0
+if [ "$TLS" -eq 1 ] || [ "${VMR_TLS:-0}" = "1" ]; then
+  TLS_ENABLED=1
+fi
+TLS_PROVISIONED=0
+if [ "$TLS_ENABLED" -eq 1 ]; then
+  info "TLS opt-in enabled (--tls or VMR_TLS=1), provisioning self-signed cert..."
+  TLS_DIR="$VMR_DIR/tls"
+  TLS_CRT="$TLS_DIR/vmr.crt"
+  TLS_KEY="$TLS_DIR/vmr.key"
+  VMR_TLS_CN="${VMR_TLS_CN:-vmr.local}"
+  mkdir -p "$TLS_DIR"
+  if [ -f "$TLS_CRT" ] && [ -f "$TLS_KEY" ]; then
+    if openssl x509 -checkend 0 -noout -in "$TLS_CRT" >/dev/null 2>&1; then
+      info "Reusing existing valid TLS certificate ($TLS_CRT)."
+      TLS_PROVISIONED=1
+    else
+      warn "Existing TLS certificate is expired or invalid, regenerating (old files backed up)."
+      TS="$(date +%s)"
+      if [ -f "$TLS_KEY" ]; then cp -p "$TLS_KEY" "$TLS_DIR/vmr.key.bak.${TS}"; fi
+      if [ -f "$TLS_CRT" ]; then cp -p "$TLS_CRT" "$TLS_DIR/vmr.crt.bak.${TS}"; fi
+      openssl req -x509 -newkey rsa:2048 -days 825 -nodes \
+        -keyout "$TLS_KEY" -out "$TLS_CRT" \
+        -subj "/CN=${VMR_TLS_CN}" \
+        -addext "subjectAltName=DNS:${VMR_TLS_CN},DNS:localhost,IP:127.0.0.1"
+      chmod 600 "$TLS_KEY"
+      ok "TLS certificate regenerated ($TLS_CRT, CN=${VMR_TLS_CN})"
+      TLS_PROVISIONED=1
+    fi
+  else
+    if [ -f "$TLS_KEY" ] || [ -f "$TLS_CRT" ]; then
+      TS="$(date +%s)"
+      if [ -f "$TLS_KEY" ]; then cp -p "$TLS_KEY" "$TLS_DIR/vmr.key.bak.${TS}"; fi
+      if [ -f "$TLS_CRT" ]; then cp -p "$TLS_CRT" "$TLS_DIR/vmr.crt.bak.${TS}"; fi
+      warn "Partial TLS files found, backed up to $TLS_DIR/*.bak.${TS}, generating fresh pair."
+    fi
+    openssl req -x509 -newkey rsa:2048 -days 825 -nodes \
+      -keyout "$TLS_KEY" -out "$TLS_CRT" \
+      -subj "/CN=${VMR_TLS_CN}" \
+      -addext "subjectAltName=DNS:${VMR_TLS_CN},DNS:localhost,IP:127.0.0.1"
+    chmod 600 "$TLS_KEY"
+    ok "Self-signed TLS certificate written ($TLS_CRT, CN=${VMR_TLS_CN})"
+    TLS_PROVISIONED=1
+  fi
+else
+  info "TLS not enabled (default HTTP). Use --tls or VMR_TLS=1 for self-signed HTTPS."
+fi
+
 # ---------- 3. production env files ----------
 info "Writing production env files…"
 
@@ -168,6 +222,21 @@ cat > frontend/.env <<EOF
 NEXT_PUBLIC_API_URL=http://${VMR_PUBLIC_HOST}:3001/api/v1
 EOF
 ok "frontend/.env written (API URL = http://${VMR_PUBLIC_HOST}:3001/api/v1)"
+
+# TLS wiring (opt-in only): expose container paths for the backend.
+# Never clobber operator-provided values already exported in the environment.
+if [ "$TLS_ENABLED" -eq 1 ] && [ "$TLS_PROVISIONED" -eq 1 ]; then
+  TLS_CERT_VALUE="${TLS_CERT_PATH:-/tls/vmr.crt}"
+  TLS_KEY_VALUE="${TLS_KEY_PATH:-/tls/vmr.key}"
+  if ! grep -q "^TLS_CERT_PATH=" .env 2>/dev/null; then
+    printf "TLS_CERT_PATH=%s\nTLS_KEY_PATH=%s\n" "$TLS_CERT_VALUE" "$TLS_KEY_VALUE" >> .env
+    chmod 600 .env
+  fi
+  if ! grep -q "^TLS_CERT_PATH=" backend/.env 2>/dev/null; then
+    printf "TLS_CERT_PATH=%s\nTLS_KEY_PATH=%s\n" "$TLS_CERT_VALUE" "$TLS_KEY_VALUE" >> backend/.env
+  fi
+  ok "TLS wired (TLS_CERT_PATH=${TLS_CERT_VALUE} TLS_KEY_PATH=${TLS_KEY_VALUE})"
+fi
 
 # ---------- 4. .dockerignore (clean builds) ----------
 cat > backend/.dockerignore <<'EOF'
@@ -250,7 +319,17 @@ wait_url() {
   warn "$name did not respond at $url — check: $DC logs $(echo "$name" | tr 'A-Z' 'a-z')"
   return 1
 }
-wait_url http://localhost:3001/health "Backend"
+if [ "$TLS_ENABLED" -eq 1 ] && [ "$TLS_PROVISIONED" -eq 1 ]; then
+  info "Waiting for Backend over HTTPS (self-signed, same port 3001)..."
+  TLS_UP=0
+  for i in $(seq 1 60); do
+    if curl -fsSk https://localhost:3001/health >/dev/null 2>&1; then ok "Backend is up (https://localhost:3001/health)"; TLS_UP=1; break; fi
+    sleep 2
+  done
+  if [ "$TLS_UP" -eq 0 ]; then warn "Backend did not respond at https://localhost:3001/health — check: $DC logs backend"; fi
+else
+  wait_url http://localhost:3001/health "Backend"
+fi
 wait_url http://localhost:3000/        "Frontend"
 
 # ---------- 10. optional firewall ----------
@@ -271,6 +350,7 @@ ${c_green}================ VMR ON-PREM READY ================${c_reset}
 Console : http://${VMR_PUBLIC_HOST}:3000
 API     : http://${VMR_PUBLIC_HOST}:3001/api/v1
 Health  : http://${VMR_PUBLIC_HOST}:3001/health
+$([ "$TLS_ENABLED" -eq 1 ] && [ "$TLS_PROVISIONED" -eq 1 ] && echo "TLS     : enabled (self-signed ./tls/vmr.crt, backend serves HTTPS on :3001; rebuild frontend with https API URL + use https serverUrl for agents)" || echo "TLS     : disabled (plain HTTP; re-run with --tls for self-signed HTTPS)")
 
 Default logins (change after first login):
   admin@vmr.local      / Admin123!

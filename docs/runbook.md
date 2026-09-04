@@ -131,6 +131,13 @@ curl http://localhost:3001/api/v1/policies/orchestrator/status
 - **mTLS:** `httpClient` sans `InsecureSkipVerify`, `RootCAs` depuis `ca.crt`, `VerifyPeerCertificate` pin `hex(sha256(leaf.Raw)) === caPin`; serveur vérifie `X-VMR-Cert-Fingerprint` vs `Device.certFingerprint`.
 - **Secrets rotation:** `WEBHOOK_SECRET/JWT_SECRET/ENROLL_SECRET/JIRA_TOKEN` via `vault.ts` + env fallback.
 
+### 5.1 Backend TLS (opt-in via setup `--tls`)
+
+- Provision: `sudo bash setup-onprem.sh --tls` (or `VMR_TLS=1`, CN via `VMR_TLS_CN`, default `vmr.local`) writes `./tls/vmr.crt` + `./tls/vmr.key` (key `0600`), reuses them while `openssl x509 -checkend 0` passes, backs up replaced keys to `tls/*.bak.<timestamp>`; compose mounts `./tls:/tls:ro` into the backend and passes `TLS_CERT_PATH`/`TLS_KEY_PATH` (same port `3001` serves HTTPS instead of HTTP).
+- BYO cert: replace the two files with your CA-signed pair (or set `TLS_CERT_PATH`/`TLS_KEY_PATH` to your paths — operator values win), then `docker compose up -d --build backend`.
+- Migration: rebuild the frontend with `NEXT_PUBLIC_API_URL=https://<host>:3001/api/v1`; fresh agent installs must use `serverUrl=https://<host>:3001`. Existing `http` agents keep working only while HTTP is retained — once the backend is TLS-only, re-enroll them against the `https` URL.
+- Verify: `curl -k https://<host>:3001/api/v1/health`; `openssl s_client -connect <host>:3001 -servername <host> </dev/null | openssl x509 -noout -subject -dates`.
+
 ## 6. Monitoring & Backup
 
 - **Health:** `GET /health` (cacheKind) + `GET /api/v1/health`.

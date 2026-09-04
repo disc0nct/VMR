@@ -1,11 +1,70 @@
 import type { Request, Response, NextFunction } from 'express';
-import { RateLimiterMemory } from 'rate-limiter-flexible';
+import { RateLimiterMemory, RateLimiterRedis } from 'rate-limiter-flexible';
 import jwt from 'jsonwebtoken';
+import pino from 'pino';
 
-export const userLimiter = new RateLimiterMemory({ points: 100, duration: 60, keyPrefix: 'user' });
-export const ipLimiter = new RateLimiterMemory({ points: 1000, duration: 60, keyPrefix: 'ip' });
+const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
+
+// Startup instances are in-memory (identical to single-instance behavior).
+// When REDIS_URL is set AND reachable, the exports below are upgraded in place
+// to Redis-backed limiters (see ensureRedisLimiters) so counters are shared
+// across instances. Exported names, options and call sites never change.
+const memoryUserLimiter = new RateLimiterMemory({ points: 100, duration: 60, keyPrefix: 'user' });
+const memoryIpLimiter = new RateLimiterMemory({ points: 1000, duration: 60, keyPrefix: 'ip' });
+
+export let userLimiter: RateLimiterMemory | RateLimiterRedis = memoryUserLimiter;
+export let ipLimiter: RateLimiterMemory | RateLimiterRedis = memoryIpLimiter;
 // legacy alias for compatibility
 export const limiter = ipLimiter;
+
+// Redis upgrade state. A Redis outage at runtime degrades to the memory
+// insurance limiters (never 500/429-everyone); the verify loop below also
+// heals the upgrade after Redis restarts.
+let redisLimitersActive = false;
+let activeStoreClient: any = null;
+let redisWarned = false;
+
+async function ensureRedisLimiters(): Promise<void> {
+  if (!process.env.REDIS_URL) return;
+  try {
+    const { getSharedRedis } = await import('../lib/redis-shared.js');
+    const storeClient = await getSharedRedis();
+    if (!storeClient) throw new Error('redis unavailable');
+    if (redisLimitersActive && activeStoreClient === storeClient) return;
+    userLimiter = new RateLimiterRedis({
+      storeClient,
+      points: 100,
+      duration: 60,
+      keyPrefix: 'user',
+      insuranceLimiter: memoryUserLimiter,
+      rejectIfRedisNotReady: true, // fail fast to insurance when Redis flaps
+    });
+    ipLimiter = new RateLimiterRedis({
+      storeClient,
+      points: 1000,
+      duration: 60,
+      keyPrefix: 'ip',
+      insuranceLimiter: memoryIpLimiter,
+      rejectIfRedisNotReady: true,
+    });
+    redisLimitersActive = true;
+    activeStoreClient = storeClient;
+    logger.info('[ratelimit] Redis-backed limiters active (multi-instance mode)');
+  } catch {
+    if (!redisWarned) {
+      redisWarned = true;
+      logger.warn('[ratelimit] Redis unavailable — using in-memory limiters (single instance mode)');
+    }
+  }
+}
+
+void ensureRedisLimiters();
+if (process.env.REDIS_URL) {
+  // No-op when already on a live client; upgrades on first reachability and
+  // heals after a Redis restart. Unref'd so tests/process exit are unaffected.
+  const t = setInterval(() => { void ensureRedisLimiters(); }, 30000);
+  (t as unknown as { unref?: () => void }).unref?.();
+}
 
 function getUserKey(req: Request): string | null {
   const u: any = (req as any).user;

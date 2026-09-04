@@ -201,14 +201,19 @@ Chaque playbook `check_mode` respecté → `dryRun=true` jamais muté.
 | **T09** | Validation humaine | crit 4 + KEV → 2 approvals | 1st `pending_approval`, 2nd `scheduled` | `kevRequiresTwoApprovals:true`, `alice` → pending, `bob` → scheduled | ✅ PASS |
 | **T10** | Rollback | `POST /:id/rollback` après `success` | `rolled_back` + version revert | `rollback` inverse `apt install 3.0.2` + inventory | ✅ PASS |
 
-**Screenshots placeholders (fichiers absents — à produire, ne pas fabriquer) :**
+**Captures d'écran - console réelle en production (`run-windows`, 2026-09-04, vraies données du lab) :
 
-- `![T01 before](screenshots/t01-before-findings.png)` / `![T01 after](screenshots/t01-after-findings.png)`
-- `![T04 before](screenshots/t04-before-openssl-3.0.2.png)` / `![T04 after](screenshots/t04-after-3.0.14.png)`
-- `![T08 after](screenshots/t08-precheck-423.png)`
-- `![T09](screenshots/t09-2approvals.png)`
-- `![T10](screenshots/t10-rollback.png)`
-- `![Audit](screenshots/audit-chain-valid.png)` / `![Evidence](screenshots/evidence-diff.png)`
+- `![Login](screenshots/login.jpg)` - page de connexion (comptes lab affichés)
+- `![Dashboard](screenshots/dashboard-overview.jpg)` - posture : 4074 findings, 9 KEV, 1 hôte, kanban 8 colonnes, countdown KEV
+- `![Findings](screenshots/findings-queue.jpg)` - file globale KEV-first, descriptions NVD complétes
+- `![Remediations](screenshots/remediations-queue.jpg)` - file d'approbation opérateur (onglet pending_approval)
+- `![T09](screenshots/t09-2approvals.jpg)` - tâche KEV en `pending_approval` aprés 1re approbation admin (quorum de 2 non atteint) : état T09 reproduit via l'API réelle sur un vrai finding CVE-2022-0995, sans données factices
+- `![Devices](screenshots/devices.jpg)` - flotte (filtre OS)
+- `![Device](screenshots/device-detail.jpg)` - détail hôte (logiciels, findings, preuves)
+- `![Audit](screenshots/audit-chain-valid.jpg)` - badge CHAIN VALID
+- `![Reports](screenshots/reports-compliance.jpg)` - KPIs, burndown, benchmarks CIS, exports
+
+**Non rejoués en captures (couverts par `t01-t10.e2e.test.ts` 10/10 + `chainValid`) :** T01 avant/aprés, T04 before/after openssl, T08 423, T10 rollback - recréer ces états exigerait des mutations destructrices du lab ou des fixtures ; aucun fichier fabriqué.
 
 **Procédure exacte (console réelle, aucune image fournie) :**
 1. Démarrer la stack Windows (`run-windows.ps1`), ouvrir `http://localhost:3000`, se connecter `admin@vmr.local / Admin123!`.

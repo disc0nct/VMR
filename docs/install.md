@@ -73,6 +73,13 @@ npx prisma migrate deploy
 npx tsx src/seed.ts
 ```
 
+**TLS opt-in (`--tls`):**
+- `sudo bash setup-onprem.sh --tls` (or `VMR_TLS=1`) provisions a self-signed cert at `./tls/vmr.crt` + `./tls/vmr.key` (CN from `VMR_TLS_CN`, default `vmr.local`; SAN `DNS:localhost,IP:127.0.0.1`) and wires `TLS_CERT_PATH=/tls/vmr.crt` + `TLS_KEY_PATH=/tls/vmr.key` into the backend (mounted `./tls:/tls:ro`). Without the flag the install stays plain HTTP.
+- Existing valid certs are reused untouched; a replaced key is backed up to `tls/*.bak.<timestamp>`.
+- Bring your own CA-signed cert: drop your files at `./tls/vmr.crt` + `./tls/vmr.key` (or any path) and set `TLS_CERT_PATH`/`TLS_KEY_PATH` before running (the script never overwrites operator values), then `docker compose up -d --build backend`.
+- Consequences: the same port `3001` serves HTTPS instead of HTTP; the frontend must be rebuilt with an `https` `NEXT_PUBLIC_API_URL`, and agents need an `https` `serverUrl` on fresh installs. Existing `http` agents keep working only while HTTP is retained — switching to TLS-only means re-pointing them to `https`.
+- Verify: `curl -k https://<host>:3001/api/v1/health` and `openssl s_client -connect <host>:3001 -servername <host> </dev/null | openssl x509 -noout -subject -dates`.
+
 ## 4. Lab isolé — Vulnerable fixtures + Détection bridges
 
 - `lab/docker-compose.lab.yml` (profiles `lab-full`): `greenbone/openvas-scanner:23`, `wazuh/wazuh-manager:4.8.0`, `ocsinventory/ocsinventory-docker-image:2.12`, `glpi:10`, `grafana:10.4.0` (réseau `192.168.56.0/24` host-only, `lab/Vagrantfile` 2 Linux + 1 Win11).

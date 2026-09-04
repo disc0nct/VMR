@@ -45,6 +45,10 @@ export default function RemediationsPage() {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [msg, setMsg] = useState("");
   const [expanded, setExpanded] = useState<string | null>(null);
+  // Mount gate: silentSecs derives from wall-clock Date.now() — SSR and
+  // hydration would disagree (React #418). Pre-mount, assume not-silent.
+  const [mounted, setMounted] = useState(false);
+  useEffect(() => { setMounted(true); }, []);
   const [loadError, setLoadError] = useState("");
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(15);
@@ -232,7 +236,7 @@ export default function RemediationsPage() {
                       : t.status.replace(/_/g, " ");
                     // "waiting for agent" staleness: re-dispatch if silent > 60s
                     const ts = t.updatedAt || t.createdAt ? new Date(t.updatedAt || t.createdAt).getTime() : 0;
-                    const silentSecs = ts && !Number.isNaN(ts) ? Math.floor((Date.now() - ts) / 1000) : 0;
+                    const silentSecs = mounted && ts && !Number.isNaN(ts) ? Math.floor((Date.now() - ts) / 1000) : 0;
                     const silentOver60 = (t.status === "dispatched" || t.status === "executing") && silentSecs > 60;
                     return (
                       <Fragment key={t.id}>

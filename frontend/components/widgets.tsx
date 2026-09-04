@@ -1,5 +1,5 @@
 "use client";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { LineChart, Line, ResponsiveContainer, XAxis, YAxis, Tooltip, Area, AreaChart, BarChart, Bar, PieChart, Pie, Cell, Legend } from "recharts";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -77,6 +77,11 @@ export function RiskBurndown({ trends, burndown }: { trends?: any; burndown?: an
 }
 
 export function KevCountdown({ findings }: { findings?: any[] }) {
+  // Mount gate: the countdown derives from wall-clock `new Date()`, which
+  // always differs between SSR prerender and client hydration (React #418).
+  // Render a stable placeholder first, tick after mount.
+  const [mounted, setMounted] = useState(false);
+  useEffect(() => { setMounted(true); }, []);
   // Real KEV countdown from earliest KEV SLA
   const kev = (findings || []).filter((f: any) => f.vulnerability?.kev).sort((a: any, b: any) => new Date(a.slaDue).getTime() - new Date(b.slaDue).getTime())[0];
   if (!kev) {
@@ -89,7 +94,7 @@ export function KevCountdown({ findings }: { findings?: any[] }) {
     );
   }
   const slaDue = new Date(kev.slaDue);
-  const now = new Date();
+  const now = mounted ? new Date() : slaDue;
   const diffMs = slaDue.getTime() - now.getTime();
   const diffH = Math.max(0, Math.floor(diffMs / 3600000));
   const diffM = Math.max(0, Math.floor((diffMs % 3600000) / 60000));
