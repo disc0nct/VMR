@@ -6,6 +6,7 @@ import { Shell, PageHeader, Content } from "../../../components/shell";
 import { Card, Badge, Button } from "../../../components/ui";
 import { EvidenceDiff } from "../../../components/evidence-diff";
 import { DeleteDeviceButton } from "../../../components/delete-device";
+import { EolExceptionModal, EolStateBadge, exceptionStateLabel, eolDateFromDaysSince } from "../../../components/eol-exception-modal";
 import { humanAction, humanStatus, timeAgo, fmtDateTime, shortHash } from "../../../components/format";
 import { useRole } from "../../../components/rbac";
 
@@ -58,6 +59,7 @@ export default function DevicePage() {
   const [remFindingId, setRemFindingId] = useState("");
   const [rollbackOpen, setRollbackOpen] = useState(false);
   const [rollbackReason, setRollbackReason] = useState("operator rollback");
+  const [excModalOpen, setExcModalOpen] = useState(false);
 
   function setStatusMsg(m: string) {
     setMsg(m);
@@ -386,6 +388,40 @@ export default function DevicePage() {
           </div>
         </Card>
 
+        {/* Lifecycle card — vendor support status (payload always carries the
+            lifecycle object; `unknown` is the truthful "no data" state) */}
+        <Card title="Lifecycle" subtitle="Vendor support status for this host's operating system">
+          <div className="flex items-center gap-3 flex-wrap">
+            <EolStateBadge state={d.lifecycle?.state} />
+            <span className="mono text-xs text-text-secondary">
+              {eolDateFromDaysSince(d.lifecycle?.daysSinceEol)
+                ? <>EOL {eolDateFromDaysSince(d.lifecycle?.daysSinceEol)} (approx. from {d.lifecycle?.daysSinceEol} days past)</>
+                : "EOL date unknown"}
+            </span>
+            <span className="mono text-xs text-text-muted">OS build {d.lifecycle?.osBuild || "—"}</span>
+          </div>
+          <div className="mt-2 flex items-center gap-3 flex-wrap">
+            {d.lifecycle?.exception ? (
+              <span className="inline-flex items-center gap-2">
+                <Badge variant="info">{exceptionStateLabel(d.lifecycle.exception.state)}</Badge>
+                <span className="mono text-xs text-text-secondary">
+                  exception active • {d.lifecycle.exception.daysLeft}d left (expires {fmtDateTime(d.lifecycle.exception.expiresAt)})
+                </span>
+              </span>
+            ) : (
+              <span className="mono text-xs text-text-muted">No active exception</span>
+            )}
+            {canApprove ? (
+              <Button variant="secondary" onClick={() => setExcModalOpen(true)}>Request exception</Button>
+            ) : (
+              <span title="Requires Operator+ to request an EOL exception"><Button variant="secondary" disabled>Request exception</Button></span>
+            )}
+            <Link href={`/eol?state=${encodeURIComponent(d.lifecycle?.state || "unknown")}`} className="mono text-xs text-accent hover:underline">
+              View in Lifecycle page →
+            </Link>
+          </div>
+        </Card>
+
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           <Card title={`INSTALLED SOFTWARE (${sw.length})`}>
             <div className="max-h-[300px] overflow-auto divide-y divide-[var(--border-default)] mono text-xs">
@@ -520,6 +556,23 @@ export default function DevicePage() {
             </div>
           </div>
         </div>
+      )}
+      {/* EOL exception request modal (shared with the Lifecycle page) */}
+      {excModalOpen && (
+        <EolExceptionModal
+          deviceId={String(d.id)}
+          hostname={d.hostname}
+          onClose={() => setExcModalOpen(false)}
+          onDone={(exception: any) => {
+            setExcModalOpen(false);
+            if (exception?.active) {
+              setStatusMsg(`Exception recorded — it is active until ${exception.expiresAt ? new Date(exception.expiresAt).toLocaleDateString() : "—"}.`);
+            } else {
+              setStatusMsg("Exception recorded — a second approver must confirm it before it takes effect.");
+            }
+            setReloadKey((k) => k + 1); // re-fetch device payload to pick up lifecycle.exception
+          }}
+        />
       )}
       {msg && (
         <div className={`fixed bottom-4 right-4 z-50 max-w-sm px-4 py-2.5 rounded-lg border shadow-xl mono text-xs ${/fail|error/i.test(msg) ? "bg-vermilion text-white border-vermilion" : "bg-surface border-[var(--border-default)] text-text-primary"}`}>
