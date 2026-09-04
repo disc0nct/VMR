@@ -117,7 +117,7 @@ func drainQueue(cfg Config, deviceID string) {
 			continue
 		}
 		url := fmt.Sprintf("/api/v1/agents/%s/inventory", deviceID)
-		resp, err := tryPost(cfg, url, b)
+		resp, err := tryPostBulk(cfg, url, b) // queued full inventory: bulk timeout
 		if err == nil && noteDeviceStatus(cfg, url, resp.StatusCode) {
 			_ = resp.Body.Close()
 			os.Exit(1) // stale identity wiped above; supervisor restart re-enrolls
@@ -268,7 +268,7 @@ func runCmd(timeout time.Duration, name string, args ...string) (string, int) {
 
 // --- Trivy scan (optional; graceful when binary absent) ---
 // Runs `trivy fs --format json --scanners vuln <root>` and extracts Results[].Vulnerabilities.
-// Output JSON appended to inventory as collectors.trivy: [{cve, pkg, installed, fixed, cvss, severity, title}]
+	// Output JSON appended to inventory as collectors.trivy: [{cve, pkg, installed, fixed, cvss, severity, title, description}]
 func runTrivy(cfg Config) []map[string]interface{} {
 	trivyBin := os.Getenv("VMR_TRIVY_PATH")
 	if trivyBin == "" {
@@ -305,6 +305,7 @@ func runTrivy(cfg Config) []map[string]interface{} {
 				InstalledVersion string  `json:"InstalledVersion"`
 				FixedVersion     string  `json:"FixedVersion"`
 				Title            string  `json:"Title"`
+				Description      string  `json:"Description"`
 				Severity         string  `json:"Severity"`
 				CVSS             map[string]struct {
 					V3Score float64 `json:"V3Score"`
@@ -329,7 +330,7 @@ func runTrivy(cfg Config) []map[string]interface{} {
 			vulns = append(vulns, map[string]interface{}{
 				"cve": v.VulnerabilityID, "pkg": v.PkgName, "installed": v.InstalledVersion,
 				"fixed": v.FixedVersion, "cvss": score, "severity": v.Severity, "title": v.Title,
-				"target": r.Target, "kev": kevSet[strings.ToUpper(v.VulnerabilityID)],
+				"description": v.Description, "target": r.Target, "kev": kevSet[strings.ToUpper(v.VulnerabilityID)],
 			})
 		}
 	}
@@ -847,7 +848,7 @@ func execute(cfg Config, deviceID, action string, params map[string]interface{},
 		inv := collectInventory(cfg)
 		b, _ := json.Marshal(map[string]interface{}{"os": inv["os"], "osVersion": inv["osVersion"], "arch": inv["arch"], "hostname": inv["hostname"], "ipAddress": inv["ipAddress"], "collectors": inv["collectors"]})
 		scanPath := fmt.Sprintf("/api/v1/agents/%s/inventory", deviceID)
-		resp, err := tryPost(cfg, scanPath, b)
+		resp, err := tryPostBulk(cfg, scanPath, b) // full scan payload: bulk timeout
 		if err != nil || resp.StatusCode >= 300 {
 			log.Printf("run_scan inventory push failed: %v status %v", err, resp)
 			if resp != nil {
@@ -1528,7 +1529,7 @@ func runAgent(cfg Config, deviceID string) {
 		inv := collectInventory(cfg)
 		b, _ := json.Marshal(map[string]interface{}{"os": inv["os"], "osVersion": inv["osVersion"], "arch": inv["arch"], "hostname": inv["hostname"], "ipAddress": inv["ipAddress"], "collectors": inv["collectors"]})
 		invPath := fmt.Sprintf("/api/v1/agents/%s/inventory", deviceID)
-		resp, err := tryPost(cfg, invPath, b)
+		resp, err := tryPostBulk(cfg, invPath, b) // full inventory: bulk timeout
 		if err != nil || resp.StatusCode >= 300 {
 			log.Printf("inventory push failed, queued: %v", err)
 			_ = enqueue(cfg, b)

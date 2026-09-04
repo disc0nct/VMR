@@ -159,6 +159,37 @@ describe("DELETE /devices/:id with agent uninstall", () => {
     await prisma.vulnerability.deleteMany({ where: { cveId: { in: [cveK, cveN] } } }).catch(() => {});
   });
 
+  it("trivy full description is stored whole (not title-sliced) and upgrades shorter text", async () => {
+    if (!(await isDbAvailable())) return;
+    const dev = await createDevice('desc-' + uid(), true);
+    const cve = 'CVE-2099-D' + uid().toUpperCase().slice(0, 5);
+    const longDesc = 'Full NVD-style description. ' + 'Lorem ipsum dolor sit amet, consectetur adipiscing elit. '.repeat(20); // ~1100 chars
+    expect(longDesc.length).toBeGreaterThan(500);
+    // 1. create with title only -> title stored
+    await request(app).post(`/api/v1/agents/${dev.id}/inventory`).set("Authorization", op()).send({
+      os: 'Linux', osVersion: '22.04', arch: 'x64',
+      collectors: { trivy: [{ cve, pkg: 'openssl', installed: '3.0.2', fixed: '3.0.14', cvss: 7.5, title: 'Short one-line title' }] },
+    });
+    let vuln: any = await prisma.vulnerability.findUnique({ where: { cveId: cve } });
+    expect(vuln?.description).toBe('Short one-line title');
+    // 2. rescan with full description -> upgraded to the whole text
+    await request(app).post(`/api/v1/agents/${dev.id}/inventory`).set("Authorization", op()).send({
+      os: 'Linux', osVersion: '22.04', arch: 'x64',
+      collectors: { trivy: [{ cve, pkg: 'openssl', installed: '3.0.2', fixed: '3.0.14', cvss: 7.5, title: 'Short one-line title', description: longDesc }] },
+    });
+    vuln = await prisma.vulnerability.findUnique({ where: { cveId: cve } });
+    expect(vuln?.description).toBe(longDesc.slice(0, 2000));
+    // 3. title-only push must NOT downgrade the fuller text
+    await request(app).post(`/api/v1/agents/${dev.id}/inventory`).set("Authorization", op()).send({
+      os: 'Linux', osVersion: '22.04', arch: 'x64',
+      collectors: { trivy: [{ cve, pkg: 'openssl', installed: '3.0.2', fixed: '3.0.14', cvss: 7.5, title: 'Short one-line title' }] },
+    });
+    vuln = await prisma.vulnerability.findUnique({ where: { cveId: cve } });
+    expect(vuln?.description).toBe(longDesc.slice(0, 2000));
+    await cleanupDevice(dev.id);
+    await prisma.vulnerability.deleteMany({ where: { cveId: cve } }).catch(() => {});
+  });
+
   it("install.sh is hardened: atomic tmp download, retries, size guard, stale-dir fix", async () => {
     const r = await request(app).get("/api/v1/agent/install.sh?token=T");
     expect(r.status).toBe(200);

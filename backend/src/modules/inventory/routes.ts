@@ -127,6 +127,7 @@ const inventorySchema = z.object({
       cve: z.string(), pkg: z.string().optional(), installed: z.string().optional(), fixed: z.string().optional(),
       cvss: z.number().nullable().optional(), severity: z.string().optional(), title: z.string().optional(), target: z.string().optional(),
       kev: z.boolean().optional(), // agent-side CISA KEV cache flag (offline catalog)
+      description: z.string().optional(), // full trivy Description (NVD text); title is the one-line summary
     })).optional(),
     osquery: z.object({
       software: z.array(z.record(z.any())).optional(),
@@ -281,15 +282,24 @@ inventoryRouter.post('/:id/inventory', async (req, res) => {
               const aliases = [...aliasSet].join(',');
               // KEV is upgrade-only: intel DB or agent-side KEV cache can flag it, never unflag
               const kevUpgraded = existingVuln.kev === true || tv.kev === true;
+              // Description is upgrade-only too: the full trivy Description (NVD text,
+              // up to 2000 chars like the intel importer) wins over the one-line title.
+              // Never downgrade a fuller text with a shorter one.
+              const incomingFull = tv.description ? String(tv.description).slice(0, 2000) : '';
+              const incomingTitle = tv.title ? String(tv.title).slice(0, 500) : '';
+              const stored = String((existingVuln as any).description || '');
+              const description = incomingFull && incomingFull.length > stored.length ? incomingFull
+                : (!stored && incomingTitle ? incomingTitle : undefined);
               toUpdate.push(prisma.vulnerability.update({
                 where: { cveId },
-                data: { cvss: cvss ?? undefined, kev: kevUpgraded, description: tv.title ? String(tv.title).slice(0, 500) : undefined, fixedVersion: tv.fixed ? String(tv.fixed) : undefined, aliases },
+                data: { cvss: cvss ?? undefined, kev: kevUpgraded, description, fixedVersion: tv.fixed ? String(tv.fixed) : undefined, aliases },
               }));
               vulnIdMap.set(cveId, existingVuln.id);
             } else {
               // New CVE: honor agent-side KEV cache flag (agent merges CISA KEV offline bundle)
+              const fullDesc = tv.description ? String(tv.description).slice(0, 2000) : '';
               toCreate.push(prisma.vulnerability.create({
-                data: { cveId, cvss, kev: tv.kev === true, description: tv.title ? String(tv.title).slice(0, 500) : `Trivy: ${tv.pkg}`, fixedVersion: tv.fixed ? String(tv.fixed) : undefined, aliases: tv.pkg ? `${String(tv.pkg).toLowerCase()},trivy` : 'trivy' },
+                data: { cveId, cvss, kev: tv.kev === true, description: fullDesc || (tv.title ? String(tv.title).slice(0, 500) : `Trivy: ${tv.pkg}`), fixedVersion: tv.fixed ? String(tv.fixed) : undefined, aliases: tv.pkg ? `${String(tv.pkg).toLowerCase()},trivy` : 'trivy' },
               }).then((v: any) => { vulnIdMap.set(cveId, v.id); return v; }).catch(() => null));
             }
           }

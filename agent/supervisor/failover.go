@@ -189,19 +189,19 @@ func persistServerList() {
 }
 
 // tryDo performs one HTTP request against the pool: first URL with the
-// long-timeout client, then the rest with the short client. Returns the first
+// firstTimeout client, then the rest with the short client. Returns the first
 // TRANSPORT-SUCCESSFUL response (any HTTP status) after promoting it.
-// longFirst=false keeps the 120s client on the first attempt (bulk posts and
-// the heartbeat long-poll need room); all rotation attempts use the 15s
-// client so a blackhole IP fails fast instead of hanging a full cycle.
-func tryDo(cfg Config, method, path string, body []byte, longFirst bool) (*http.Response, error) {
+// Heartbeats keep 120s on the first attempt (the long-poll needs room); bulk
+// inventory posts use 600s; all rotation attempts use the 15s client so a
+// blackhole IP fails fast instead of hanging a full cycle.
+func tryDoTimeout(cfg Config, method, path string, body []byte, firstTimeout time.Duration) (*http.Response, error) {
 	defaultPool.ensure(cfg)
 	order := defaultPool.order()
 	var lastErr error
 	for i, base := range order {
 		client := httpClientShort(cfg)
-		if i == 0 && longFirst {
-			client = httpClient(cfg)
+		if i == 0 {
+			client = &http.Client{Timeout: firstTimeout, Transport: buildTransport(cfg)}
 		}
 		var resp *http.Response
 		var err error
@@ -226,11 +226,18 @@ func tryDo(cfg Config, method, path string, body []byte, longFirst bool) (*http.
 }
 
 func tryPost(cfg Config, path string, body []byte) (*http.Response, error) {
-	return tryDo(cfg, "POST", path, body, true)
+	return tryDoTimeout(cfg, "POST", path, body, 120*time.Second)
+}
+
+// tryPostBulk is tryPost with a 10-minute first attempt for full-inventory
+// uploads (5MB+, server correlates thousands of rows — routinely >2min on a
+// fresh device). Rotation attempts stay short.
+func tryPostBulk(cfg Config, path string, body []byte) (*http.Response, error) {
+	return tryDoTimeout(cfg, "POST", path, body, 10*time.Minute)
 }
 
 func tryGet(cfg Config, path string) (*http.Response, error) {
-	return tryDo(cfg, "GET", path, nil, false)
+	return tryDoTimeout(cfg, "GET", path, nil, 15*time.Second)
 }
 
 func shortErr(err error) string {

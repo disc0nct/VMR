@@ -1,6 +1,7 @@
 "use client";
-import { useEffect, useState, useCallback, useMemo } from "react";
+import { useEffect, useState, useCallback, useMemo, Suspense } from "react";
 import Link from "next/link";
+import { useSearchParams } from "next/navigation";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Badge, Button, Skeleton, EmptyState } from "../../components/ui";
 import { Pager } from "../../components/pager";
@@ -18,8 +19,16 @@ type Filters = {
   status: string; // All | open | dismissed | verified | triaged
 };
 
-export default function FindingsPage() {
-  const auth = useAuth();
+// Module-level (stable identity): applies ?deviceId&severity&kev&status&q on
+// mount AND on same-route query changes. Must live outside the page component
+// — a nested component would remount every render and stomp user edits.
+function QueryReader({ onParams }: { onParams: (p: URLSearchParams) => void }) {
+  const sp = useSearchParams();
+  useEffect(() => { onParams(sp); }, [sp, onParams]);
+  return null;
+}
+
+export default function FindingsPage() {  const auth = useAuth();
   const { can } = useRole();
   const [findings, setFindings] = useState<any[]>([]);
   const [stats, setStats] = useState<any>(null);
@@ -92,23 +101,23 @@ export default function FindingsPage() {
     fetchFindings();
   }, [fetchFindings]);
 
-  // Deep link support (from dashboard charts): /findings?deviceId=x&severity=High
-  // &kev=true&status=open&q=CVE-... . Read via location.search to avoid the
-  // useSearchParams Suspense requirement in Next 16 builds.
-  useEffect(() => {
-    try {
-      const p = new URLSearchParams(window.location.search);
-      const did = p.get("deviceId");
-      if (did) setDeviceFilter(did);
-      const sev = p.get("severity");
-      if (sev && ["Critical", "High", "Medium", "Low"].includes(sev)) setSeverityFilter(sev);
-      const st = p.get("status");
-      if (st) setFilters((s) => ({ ...s, status: st }));
-      const q = p.get("q");
-      if (q) setFilters((s) => ({ ...s, q }));
-      if (p.get("kev") === "true") setFilters((s) => ({ ...s, kev: true }));
-    } catch {}
+  // Deep link support (dashboard charts, device pages, remediations CVE links):
+  // /findings?deviceId=x&severity=High&kev=true&status=open&q=CVE-... .
+  // useSearchParams under Suspense so SAME-route query changes (client-side
+  // navigation / back-forward / manual URL edit) also apply — a mount-only
+  // location.search read misses those. Wrapped in useCallback identity via refs.
+  const applyParams = useCallback((p: URLSearchParams) => {
+    const did = p.get("deviceId");
+    if (did) setDeviceFilter(did);
+    const sev = p.get("severity");
+    if (sev && ["Critical", "High", "Medium", "Low"].includes(sev)) setSeverityFilter(sev);
+    const st = p.get("status");
+    if (st) setFilters((s) => ({ ...s, status: st }));
+    const q = p.get("q");
+    if (q) setFilters((s) => ({ ...s, q }));
+    if (p.get("kev") === "true") setFilters((s) => ({ ...s, kev: true }));
   }, []);
+  // (QueryReader below, module-level, applies URL params incl. same-route navs.)
 
   const reloadDevices = useCallback(() => {
     const t = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
@@ -268,6 +277,9 @@ export default function FindingsPage() {
         }
       />
       <Content>
+        <Suspense fallback={null}>
+          <QueryReader onParams={applyParams} />
+        </Suspense>
         {/* Filters bar */}
         <Card padding="p-3">
           <div className="flex flex-wrap gap-4 items-end">
