@@ -1215,7 +1215,7 @@ func execute(cfg Config, deviceID, action string, params map[string]interface{},
 		}
 		log.Printf("run_scan triggered (full=%v) — re-collecting inventory and posting full payload so server correlates and returns diff", isFull)
 		inv := collectInventory(cfg)
-		b, _ := json.Marshal(map[string]interface{}{"os": inv["os"], "osVersion": inv["osVersion"], "arch": inv["arch"], "hostname": inv["hostname"], "ipAddress": inv["ipAddress"], "collectors": inv["collectors"]})
+		b, _ := json.Marshal(map[string]interface{}{"os": inv["os"], "osVersion": inv["osVersion"], "osBuild": inv["osBuild"], "arch": inv["arch"], "hostname": inv["hostname"], "ipAddress": inv["ipAddress"], "collectors": inv["collectors"]})
 		scanPath := fmt.Sprintf("/api/v1/agents/%s/inventory", deviceID)
 		resp, err := tryPostBulk(cfg, scanPath, b) // full scan payload: bulk timeout
 		if err != nil || resp.StatusCode >= 300 {
@@ -2025,7 +2025,7 @@ func runAgent(cfg Config, deviceID string) {
 
 	doInventory := func() {
 		inv := collectInventory(cfg)
-		b, _ := json.Marshal(map[string]interface{}{"os": inv["os"], "osVersion": inv["osVersion"], "arch": inv["arch"], "hostname": inv["hostname"], "ipAddress": inv["ipAddress"], "collectors": inv["collectors"]})
+		b, _ := json.Marshal(map[string]interface{}{"os": inv["os"], "osVersion": inv["osVersion"], "osBuild": inv["osBuild"], "arch": inv["arch"], "hostname": inv["hostname"], "ipAddress": inv["ipAddress"], "collectors": inv["collectors"]})
 		invPath := fmt.Sprintf("/api/v1/agents/%s/inventory", deviceID)
 		resp, err := tryPostBulk(cfg, invPath, b) // full inventory: bulk timeout
 		if err != nil || resp.StatusCode >= 300 {

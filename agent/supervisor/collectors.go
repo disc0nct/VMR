@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
@@ -30,6 +31,7 @@ func collectInventoryNative() map[string]interface{} {
 	host, _ := os.Hostname()
 	result["hostname"] = host
 	result["arch"] = mapArch(runtime.GOARCH)
+	result["osBuild"] = osBuild()
 
 	switch runtime.GOOS {
 	case "linux":
@@ -82,7 +84,40 @@ func basicSystemInfo() map[string]string {
 		info["os"] = "Linux"
 		info["osVersion"] = linuxOSVersion()
 	}
+	info["osBuild"] = osBuild()
 	return info
+}
+
+// osBuild returns the build identity consumed by the backend's EOL lifecycle
+// join: Linux "<VERSION_ID> kernel <uname -r>" (e.g. "22.04 kernel
+// 5.15.0-91-generic"), Windows bare build number (e.g. "17763"). Empty string
+// when undetectable; capped at 128 chars to match the backend schema cap —
+// a longer value would get the whole enroll/inventory POST rejected.
+func osBuild() string {
+	var b string
+	if runtime.GOOS == "windows" {
+		b = parseWindowsBuild(winOSVersion())
+	} else {
+		var vid, kernel string
+		if data, err := os.ReadFile("/etc/os-release"); err == nil {
+			vid = parseOsReleaseField(string(data), "VERSION_ID")
+		}
+		if out, err := exec.Command("uname", "-r").Output(); err == nil {
+			kernel = strings.TrimSpace(string(out))
+		}
+		switch {
+		case vid != "" && kernel != "":
+			b = vid + " kernel " + kernel
+		case vid != "":
+			b = vid
+		default:
+			b = kernel
+		}
+	}
+	if len(b) > 128 {
+		b = b[:128]
+	}
+	return b
 }
 
 func mapArch(a string) string {
@@ -109,6 +144,17 @@ func linuxOSVersion() string {
 		}
 	}
 	return "Linux"
+}
+
+// parseOsReleaseField extracts KEY=value from /etc/os-release content,
+// stripping surrounding quotes. Pure helper so it is unit-testable.
+func parseOsReleaseField(data, field string) string {
+	for _, line := range strings.Split(data, "\n") {
+		if strings.HasPrefix(line, field+"=") {
+			return strings.Trim(strings.TrimPrefix(line, field+"="), `"`)
+		}
+	}
+	return ""
 }
 
 // parseDpkgStatus parses /var/lib/dpkg/status content, returning only
@@ -262,6 +308,20 @@ func winOSVersion() string {
 		return strings.TrimSpace(string(out))
 	}
 	return "Windows"
+}
+
+// winBuildRe captures a.b.c version triples in `cmd /c ver` output;
+// parseWindowsBuild returns the third group (the build number).
+var winBuildRe = regexp.MustCompile(`(\d+)\.(\d+)\.(\d+)`)
+
+// parseWindowsBuild extracts the build number from `cmd /c ver` output
+// ("Microsoft Windows [Version 10.0.17763.1]" -> "17763").
+// Pure helper so it is unit-testable.
+func parseWindowsBuild(ver string) string {
+	if m := winBuildRe.FindStringSubmatch(ver); len(m) >= 4 {
+		return m[3]
+	}
+	return ""
 }
 
 func winPackages() []map[string]string {
