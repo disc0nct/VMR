@@ -1,6 +1,8 @@
 "use client";
 import { useEffect, useState } from "react";
 import Link from "next/link";
+import Image from "next/image";
+import logo from "./logo.png";
 import { usePathname, useRouter } from "next/navigation";
 import { ThemeToggle } from "./theme-toggle";
 import { useAuth } from "./auth";
@@ -122,9 +124,7 @@ export function Shell({ children, active }: { children: React.ReactNode; active:
       <aside className={`fixed inset-y-0 left-0 z-30 w-[var(--sidebar-w)] bg-sidebar border-r border-[var(--border-default)] flex flex-col transition-transform lg:translate-x-0 lg:static ${sidebarOpen ? "translate-x-0" : "-translate-x-full"}`}>
         {/* Logo */}
         <div className="h-14 flex items-center gap-2.5 px-4 border-b border-[var(--border-default)] shrink-0">
-          <div className="w-7 h-7 rounded bg-accent flex items-center justify-center shrink-0">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--bg-sidebar)" strokeWidth="2.5"><path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5"/></svg>
-          </div>
+          <Image src={logo} alt="VMR" width={28} height={28} className="rounded-md shrink-0" priority />
           <span className="display font-bold text-[15px] text-[var(--text-sidebar-active)] tracking-tight">VMR</span>
           <span className="mono text-2xs text-accent mt-0.5">v0.1</span>
         </div>

@@ -1,6 +1,8 @@
 "use client";
 import { Suspense, useEffect, useState } from "react";
 import Link from "next/link";
+import Image from "next/image";
+import logo from "../../components/logo.png";
 import { useRouter, useSearchParams } from "next/navigation";
 import { ThemeToggle } from "../../components/theme-toggle";
 import { Button } from "../../components/ui";
@@ -97,9 +99,7 @@ function LoginInner() {
       <div className="flex-1 flex items-center justify-center p-4">
         <div className="w-full max-w-[360px]">
           <div className="flex items-center gap-3 mb-8">
-            <div className="w-10 h-10 rounded-lg bg-accent flex items-center justify-center">
-              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="white" strokeWidth="2.5"><path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5"/></svg>
-            </div>
+            <Image src={logo} alt="VMR" width={40} height={40} className="rounded-lg shrink-0" priority />
             <div>
               <div className="display text-xl font-bold text-text-primary">VMR Console</div>
               <div className="text-2xs text-text-muted">Vulnerability Management & Remediation · On-prem</div>
