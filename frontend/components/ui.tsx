@@ -48,15 +48,56 @@ export function Card({ title, subtitle, actions, children, className = "", paddi
 }
 
 /* ── Stat ── */
-export function Stat({ label, value, sub, accent = "default" }: { label: string; value: string | number; sub?: string; accent?: "default" | "accent" | "danger" | "warning" }) {
+export function Stat({ label, value, sub, accent = "default", meter, valueColor }: {
+  label: string; value: string | number; sub?: string;
+  accent?: "default" | "accent" | "danger" | "warning";
+  meter?: React.ReactNode; valueColor?: string;
+}) {
   const color = accent === "danger" ? "text-danger" : accent === "accent" ? "text-accent" : accent === "warning" ? "text-amber-600 dark:text-amber-400" : "text-text-primary";
-  const bar = accent === "danger" ? "bg-danger" : accent === "accent" ? "bg-accent" : accent === "warning" ? "bg-amber-500" : "bg-[var(--border-strong)]";
   return (
-    <div className="bg-surface border border-[var(--border-default)] rounded-lg p-4 relative overflow-hidden">
-      <div className={`absolute top-0 left-0 right-0 h-0.5 ${bar}`} />
+    <div className="bg-surface border border-[var(--border-default)] rounded-lg p-4 flex flex-col">
       <div className="text-2xs font-mono uppercase tracking-[0.08em] text-text-muted">{label}</div>
-      <div className={`display text-2xl font-bold mt-1 ${color}`}>{value}</div>
+      <div className="display text-2xl font-bold mt-1" style={valueColor ? { color: valueColor } : undefined}>
+        {!valueColor && <span className={color}>{value}</span>}
+        {valueColor && <span>{value}</span>}
+      </div>
       {sub && <div className="text-2xs text-text-muted mt-0.5">{sub}</div>}
+      {meter && <div className="mt-auto pt-2">{meter}</div>}
+    </div>
+  );
+}
+
+/* ── Risk color: green → yellow → orange → red across 0–100 ── */
+export function riskColor(value: number): string {
+  const v = Math.max(0, Math.min(100, Number(value) || 0));
+  const hue = 120 * Math.pow(1 - v / 100, 1.7);
+  return `hsl(${Math.round(hue)}, 75%, 45%)`;
+}
+
+/* ── Meter: single fill bar (progress with dynamic color) ── */
+export function Meter({ pct, color, trackColor, label }: {
+  pct: number; color: string; trackColor?: string; label?: string;
+}) {
+  const p = Math.max(0, Math.min(100, Number(pct) || 0));
+  return (
+    <div className="h-1.5 rounded-full overflow-hidden" style={{ backgroundColor: trackColor || "var(--bg-code)" }}
+      role="progressbar" aria-valuenow={Math.round(p)} aria-valuemin={0} aria-valuemax={100} aria-label={label}>
+      <div className="h-full rounded-full transition-[width,background-color] duration-500" style={{ width: `${p}%`, backgroundColor: color }} />
+    </div>
+  );
+}
+
+/* ── Segments: stacked proportional bar (shares of a whole) ── */
+export function Segments({ parts, label }: {
+  parts: { value: number; color: string; name: string }[]; label?: string;
+}) {
+  const total = parts.reduce((n, p) => n + Math.max(0, p.value), 0);
+  return (
+    <div className="flex h-1.5 rounded-full overflow-hidden bg-[var(--bg-code)]" role="img" aria-label={label}>
+      {total <= 0 ? null : parts.filter(p => p.value > 0).map((p, i) => (
+        <div key={`${p.name}-${i}`} title={`${p.name}: ${p.value}`} className="h-full transition-[width] duration-500"
+          style={{ width: `${(Math.max(0, p.value) / total) * 100}%`, backgroundColor: p.color }} />
+      ))}
     </div>
   );
 }

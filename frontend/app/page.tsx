@@ -3,7 +3,7 @@ import { useEffect, useState, useCallback } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Shell, PageHeader, Content } from "../components/shell";
-import { Button, Card, Stat, Badge, EmptyState, Skeleton } from "../components/ui";
+import { Button, Card, Stat, Badge, EmptyState, Skeleton, Meter, Segments, riskColor } from "../components/ui";
 import { RiskBurndown, KevCountdown, RemediationKanban, EvidenceDiff, SeverityMix, OsMix } from "../components/widgets";
 import { EnrollWizard } from "../components/enroll-wizard";
 import { humanAction, humanStatus, timeAgo } from "../components/format";
@@ -333,10 +333,64 @@ export default function Dashboard() {
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
           {loading ? (<><Skeleton className="h-[76px]" /><Skeleton className="h-[76px]" /><Skeleton className="h-[76px]" /><Skeleton className="h-[76px]" /></>) : (
             <>
-              <Stat label="Risk Score" value={summary?.riskScore ?? "—"} accent={summary?.riskScore >= 70 ? "danger" : summary?.riskScore >= 40 ? "warning" : "accent"} sub={`source: ${summary?.source || "—"}`} />
-              <Stat label="Findings" value={total} accent={total > 0 ? "warning" : "accent"} sub={`${critical} critical · ${overdue} overdue`} />
-              <Stat label="KEV Exposure" value={kev} accent={kev > 0 ? "danger" : "accent"} sub="CISA known exploited" />
-              <Stat label="Hosts" value={devices.length} accent="default" sub={summary?.devices?.coverage != null ? `${summary.devices.coverage}% coverage` : ""} />
+              {(() => {
+                const score = Number(summary?.riskScore);
+                const hasScore = Number.isFinite(score);
+                const rc = hasScore ? riskColor(score) : undefined;
+                const sev = { critical: 0, high: 0, medium: 0, low: 0 };
+                for (const f of findings || []) {
+                  const r = Number((f as any)?.riskScore ?? 0);
+                  if (r >= 90) sev.critical++;
+                  else if (r >= 70) sev.high++;
+                  else if (r >= 40) sev.medium++;
+                  else sev.low++;
+                }
+                const nowTs = Date.now();
+                const kevOverdue = (findings || []).filter((f: any) => f?.vulnerability?.kev && f?.slaDue && new Date(f.slaDue).getTime() < nowTs).length;
+                const onlineCount = (devices || []).filter((d: any) => d?.online).length;
+                const offlineCount = (devices || []).length - onlineCount;
+                return (<>
+              <Stat label="Risk Score" value={summary?.riskScore ?? "—"} valueColor={rc}
+                sub={`source: ${summary?.source || "—"}`}
+                meter={hasScore ? <Meter pct={score} color={rc as string} label={`Risk score ${score} of 100`} /> : undefined} />
+              <Stat label="Findings" value={total} accent={total > 0 ? "warning" : "accent"} sub={`${critical} critical · ${overdue} overdue`}
+                meter={total > 0 ? (
+                  <div className="space-y-1">
+                    <Segments label={`${sev.critical} critical, ${sev.high} high, ${sev.medium} medium, ${sev.low} low`} parts={[
+                      { name: "Critical", value: sev.critical, color: "#DC2626" },
+                      { name: "High", value: sev.high, color: "#F59E0B" },
+                      { name: "Medium", value: sev.medium, color: "#3B82F6" },
+                      { name: "Low", value: sev.low, color: "#94A3B8" },
+                    ]} />
+                    <div className="flex gap-2 text-2xs font-mono text-text-muted">
+                      <span><span className="inline-block w-1.5 h-1.5 rounded-full mr-1" style={{ backgroundColor: "#DC2626" }} />{sev.critical}</span>
+                      <span><span className="inline-block w-1.5 h-1.5 rounded-full mr-1" style={{ backgroundColor: "#F59E0B" }} />{sev.high}</span>
+                      <span><span className="inline-block w-1.5 h-1.5 rounded-full mr-1" style={{ backgroundColor: "#3B82F6" }} />{sev.medium}</span>
+                      <span><span className="inline-block w-1.5 h-1.5 rounded-full mr-1" style={{ backgroundColor: "#94A3B8" }} />{sev.low}</span>
+                    </div>
+                  </div>
+                ) : undefined} />
+              <Stat label="KEV Exposure" value={kev} accent={kev > 0 ? "danger" : "accent"}
+                sub={kev > 0 ? `${kevOverdue} of ${kev} past SLA` : "clear — no known-exploited CVEs"}
+                meter={kev > 0
+                  ? <Meter pct={(kevOverdue / kev) * 100} color="#ef4444" trackColor="rgba(245,158,11,.25)" label={`${kevOverdue} of ${kev} KEV findings past SLA`} />
+                  : <Meter pct={100} color="#22c55e" label="No KEV exposure" />} />
+              <Stat label="Hosts" value={devices.length} accent="default"
+                sub={summary?.devices?.coverage != null ? `${summary.devices.coverage}% coverage` : `${onlineCount} online · ${offlineCount} offline`}
+                meter={devices.length > 0 ? (
+                  <div className="space-y-1">
+                    <Segments label={`${onlineCount} online, ${offlineCount} offline`} parts={[
+                      { name: "Online", value: onlineCount, color: "#22c55e" },
+                      { name: "Offline", value: offlineCount, color: "#ef4444" },
+                    ]} />
+                    <div className="flex gap-2 text-2xs font-mono text-text-muted">
+                      <span><span className="inline-block w-1.5 h-1.5 rounded-full mr-1" style={{ backgroundColor: "#22c55e" }} />{onlineCount} online</span>
+                      <span><span className="inline-block w-1.5 h-1.5 rounded-full mr-1" style={{ backgroundColor: "#ef4444" }} />{offlineCount} offline</span>
+                    </div>
+                  </div>
+                ) : undefined} />
+                </>);
+              })()}
             </>
           )}
         </div>
