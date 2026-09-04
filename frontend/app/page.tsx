@@ -118,7 +118,7 @@ export default function Dashboard() {
   useEffect(() => {
     if (findings.length && !evidence) {
       const f = findings[0];
-      fetch(`${API}/reports/evidence/${f.deviceId}/${f.id}/diff`).then(r => r.json()).then(d => setEvidence(d.evidence || d)).catch(() => { setEvidence(null); });
+      fetch(`${API}/reports/evidence/${f.deviceId}/${f.id}/diff`).then(r => r.json()).then(d => setEvidence(d.evidence || null)).catch(() => { setEvidence(null); });
     }
   }, [findings, evidence]);
 

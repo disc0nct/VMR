@@ -162,7 +162,7 @@ describe("T01-T10 E2E â€” PFE Gap Closure", () => {
   let linuxTaskId: string;
   let winTaskId: string;
   let rolloutDeviceId: string;
-  // Every device created mid-suite (T09 crit + T10 rollback) must be cleaned —
+  // Every device created mid-suite (T09 crit + T10 rollback) must be cleaned ï¿½
   // a single var gets overwritten; track all in an array too.
   const extraDeviceIds: string[] = [];
   let vuln4603: any;
@@ -308,7 +308,7 @@ describe("T01-T10 E2E â€” PFE Gap Closure", () => {
           await prisma.device.delete({ where: { id: did } }).catch(() => {});
         }
         // Reserved CVE-2099-* fixtures: sweep findings (they may have correlated
-        // onto REAL devices via the openssl alias) then the rows themselves —
+        // onto REAL devices via the openssl alias) then the rows themselves ï¿½
         // the catalog must stay scanner-only between runs.
         const fakeVulns: any[] = await prisma.vulnerability.findMany({
           where: { cveId: { in: ["CVE-2099-00463", "CVE-2099-00500", "CVE-2099-03819"] } }, select: { id: true },
@@ -647,8 +647,8 @@ describe("T01-T10 E2E â€” PFE Gap Closure", () => {
 
     // Also check evidence diff exists
     const diff = await request(app).get(`/api/v1/reports/evidence/${linuxDeviceId}/${linuxFindingId}/diff`).set("Authorization", bearer("Operator"));
-    // In fallback, diff may be 404 before verify evidence stored; after verify it should be 200
-    if (diff.status === 200) {
+    // Missing evidence is 200 + { evidence: null } (not 404); after verify it must be present
+    if (diff.status === 200 && diff.body.evidence) {
       expect(diff.body.evidence.changed).toBe(true);
       expect(diff.body.evidence.verified).toBe(true);
     }

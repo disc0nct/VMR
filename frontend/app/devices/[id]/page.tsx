@@ -71,31 +71,20 @@ export default function DevicePage() {
     const done = () => {
       setEvLoadingId(null);
       // Always scroll to the Evidence section — success OR "no evidence" — so
-      // the click visibly does something (previously the answer sat off-screen
-      // at the bottom and the button just spun). Mount-time prefetch passes
+      // the click visibly does something. Mount-time prefetch passes
       // scroll=false so the page doesn't jump on load.
       if (scroll) requestAnimationFrame(() => evidenceRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }));
     };
     try {
+      // Server returns 200 + { evidence: null } when nothing was recorded yet
+      // (never remediated) — no 404, no legacy fallback (that route never
+      // existed; the old fallback fetch was pure console noise).
       const res = await fetch(`${API}/reports/evidence/${deviceId}/${f.id}/diff`);
       if (res.ok) {
         const j = await res.json();
-        const ev = j.evidence || j;
-        if (hasEvidenceContent(ev)) {
+        const ev = j.evidence || null;
+        if (ev && hasEvidenceContent(ev)) {
           setEvidence(ev);
-          done();
-          return;
-        }
-      } else if (res.status !== 404) {
-        // non-404 error on primary: still try legacy fallback below
-      }
-      // fallback direct evidence path (legacy)
-      const r2 = await fetch(`${API}/evidence/${deviceId}/${f.id}/diff`);
-      if (r2.ok) {
-        const j2 = await r2.json();
-        const ev2 = j2.evidence || j2;
-        if (hasEvidenceContent(ev2)) {
-          setEvidence(ev2);
           done();
           return;
         }

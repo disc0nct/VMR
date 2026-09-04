@@ -476,7 +476,9 @@ reportRouter.get('/trends', async (req, res) => {
 reportRouter.get('/evidence/:deviceId/:findingId/diff', async (req, res) => {
   const { deviceId, findingId } = req.params;
   const diff = await getEvidenceDiff(deviceId, findingId);
-  if (!diff) return res.status(404).json({ error: 'No evidence for device/finding' });
+  // 200 + null, not 404: "nothing recorded yet" is a normal state for findings
+  // that were never remediated, and the console fills with 404 noise otherwise.
+  if (!diff) return res.json({ evidence: null, reason: 'no-evidence-yet' });
   res.json({ evidence: diff });
 });
 
