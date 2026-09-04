@@ -43,6 +43,10 @@ model Device {
   lastSeen       DateTime @default(now())
   certFingerprint String? @unique
   group          String   @default("default")
+  osBuild          String?
+  lifecycleState   String   @default("unknown")
+  lifecycleCheckedAt DateTime?
+  daysSinceEol     Int?
   software       Software[]
   findings       Finding[]
   scans          Scan[]
@@ -237,4 +241,30 @@ model SecretVault {
   value     String
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+}
+
+model LifecycleRelease {
+  id           String   @id @default(cuid())
+  product      String
+  cycle        String
+  eolDate      DateTime?
+  extendedDate DateTime?
+  extendedKind String?
+  estimated    Boolean  @default(false)
+  source       String   @default("endoflife.date")
+  updatedAt    DateTime @updatedAt
+  @@unique([product, cycle])
+}
+
+model EolException {
+  id            String   @id @default(cuid())
+  tenantId      String
+  deviceId      String   @unique
+  state         String
+  reason        String
+  owner         String
+  expiresAt     DateTime
+  approvalsJson String   @default("[]")
+  createdBy     String
+  createdAt     DateTime @default(now())
 }
