@@ -161,14 +161,34 @@ export default function EolPage() {
   }
 
   // The audit artifact: what the table shows is exactly what gets exported.
-  function exportCsv() {
+  // KEV tallies come from a lazy findings fetch at export time (the dashboard
+  // fetches /findings wholesale too — rows carry vulnerability.kev and
+  // deviceId, per vuln/routes.ts GET / include). If the fetch fails the cell
+  // is an honest empty string, never a fabricated 0.
+  async function exportCsv() {
     const esc = (v: any) => { const s = v == null ? "" : String(v); return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
-    const header = "host,os,osBuild,state,eolDate,daysPastEol,exceptionState,exceptionExpiry,owner";
+    const header = "host,os,osBuild,state,eolDate,daysPastEol,kevCount,exceptionState,exceptionExpiry,owner";
+    let kevByDevice: Record<string, number> | null = null;
+    try {
+      const res = await fetch(`${API}/findings`, { headers: authHeaders() });
+      if (res.ok) {
+        const j = await res.json();
+        const tally: Record<string, number> = {};
+        for (const f of j.findings || []) {
+          if (f?.vulnerability?.kev !== true) continue;
+          const id = String(f.deviceId ?? "");
+          tally[id] = (tally[id] || 0) + 1;
+        }
+        kevByDevice = tally;
+      }
+    } catch {}
     const lines = rows.map((d: any) => {
       const exc = activeExcByDevice[d.id];
+      const kevCount = kevByDevice ? (kevByDevice[d.id] || 0) : "";
       return [
         d.hostname, d.os, d.lifecycle?.osBuild ?? "", d.lifecycle?.state ?? "unknown",
         eolDateFromDaysSince(d.lifecycle?.daysSinceEol) ?? "", d.lifecycle?.daysSinceEol ?? "",
+        kevCount,
         exc ? exc.state : "", exc ? exc.expiresAt : "", exc?.owner ?? "",
       ].map(esc).join(",");
     });
