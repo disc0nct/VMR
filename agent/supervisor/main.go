@@ -317,6 +317,7 @@ func runTrivy(cfg Config) []map[string]interface{} {
 		return nil
 	}
 	var vulns []map[string]interface{}
+	kevSet := loadKEVSet(cfg) // offline-first: cached CISA catalog, refreshed daily
 	for _, r := range parsed.Results {
 		for _, v := range r.Vulnerabilities {
 			score := 0.0
@@ -328,12 +329,84 @@ func runTrivy(cfg Config) []map[string]interface{} {
 			vulns = append(vulns, map[string]interface{}{
 				"cve": v.VulnerabilityID, "pkg": v.PkgName, "installed": v.InstalledVersion,
 				"fixed": v.FixedVersion, "cvss": score, "severity": v.Severity, "title": v.Title,
-				"target": r.Target,
+				"target": r.Target, "kev": kevSet[strings.ToUpper(v.VulnerabilityID)],
 			})
 		}
 	}
 	log.Printf("trivy: %d vulnerabilities detected", len(vulns))
 	return vulns
+}
+
+// --- CISA KEV cache (offline-first) ---
+// The catalog is a ~50KB JSON the agent refreshes at most daily; a stale or
+// missing cache degrades gracefully (no KEV flags) instead of failing scans.
+// This is what makes air-gapped/offline installs keep KEV detection working.
+const kevFeedURL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
+
+func kevCachePath(cfg Config) string { return filepath.Join(cfg.DataDir, "kev_known.json") }
+
+// parseKEVFeed extracts the CVE set from a CISA KEV catalog body (pure, tested).
+func parseKEVFeed(body []byte) (map[string]bool, error) {
+	var feed struct {
+		Vulnerabilities []struct {
+			CVEID string `json:"cveID"`
+		} `json:"vulnerabilities"`
+	}
+	if err := json.Unmarshal(body, &feed); err != nil {
+		return nil, err
+	}
+	set := make(map[string]bool, len(feed.Vulnerabilities))
+	for _, v := range feed.Vulnerabilities {
+		if id := strings.ToUpper(strings.TrimSpace(v.CVEID)); strings.HasPrefix(id, "CVE-") {
+			set[id] = true
+		}
+	}
+	return set, nil
+}
+
+// refreshKEVCache downloads the catalog when the cache is older than 24h.
+// Network failure keeps the stale cache (offline installs depend on this).
+func refreshKEVCache(cfg Config) {
+	path := kevCachePath(cfg)
+	if st, err := os.Stat(path); err == nil && time.Since(st.ModTime()) < 24*time.Hour {
+		return // fresh enough
+	}
+	client := &http.Client{Timeout: 60 * time.Second}
+	resp, err := client.Get(kevFeedURL)
+	if err != nil {
+		log.Printf("KEV catalog refresh failed (%v) — using cached set", err)
+		return
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil || resp.StatusCode >= 300 {
+		log.Printf("KEV catalog refresh failed (status/err) — using cached set")
+		return
+	}
+	set, err := parseKEVFeed(body)
+	if err != nil || len(set) == 0 {
+		log.Printf("KEV catalog parse failed — using cached set")
+		return
+	}
+	if err := os.WriteFile(path, body, 0600); err != nil {
+		log.Printf("KEV cache write failed: %v", err)
+		return
+	}
+	log.Printf("KEV catalog refreshed: %d known-exploited CVEs", len(set))
+}
+
+// loadKEVSet returns the cached CVE set (refreshing first when stale).
+func loadKEVSet(cfg Config) map[string]bool {
+	refreshKEVCache(cfg)
+	b, err := os.ReadFile(kevCachePath(cfg))
+	if err != nil {
+		return map[string]bool{}
+	}
+	set, err := parseKEVFeed(b)
+	if err != nil {
+		return map[string]bool{}
+	}
+	return set
 }
 
 // --- osquery collector (optional; graceful when binary absent) ---

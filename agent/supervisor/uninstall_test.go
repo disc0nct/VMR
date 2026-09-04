@@ -51,6 +51,23 @@ func TestShouldAdoptPubKey(t *testing.T) {
 	}
 }
 
+func TestParseKEVFeed(t *testing.T) {
+	body := []byte(`{"vulnerabilities":[{"cveID":"CVE-2024-3094"},{"cveID":"cve-2023-44487"},{"cveID":"not-a-cve"},{"cveID":""}]}`)
+	set, err := parseKEVFeed(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !set["CVE-2024-3094"] || !set["CVE-2023-44487"] {
+		t.Fatalf("expected normalized CVE IDs in set: %v", set)
+	}
+	if set["not-a-cve"] || set[""] {
+		t.Fatal("non-CVE entries must be skipped")
+	}
+	if _, err := parseKEVFeed([]byte("not json")); err == nil {
+		t.Fatal("malformed feed must error")
+	}
+}
+
 func TestBuildUninstallScriptWindows(t *testing.T) {
 	s := buildUninstallScript("windows", `C:\ProgramData\VMR`)
 	for _, want := range []string{`sc stop "VMR Agent"`, `sc delete "VMR Agent"`, `rmdir /s /q`} {

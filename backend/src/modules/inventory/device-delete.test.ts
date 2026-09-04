@@ -136,6 +136,29 @@ describe("DELETE /devices/:id with agent uninstall", () => {
     await cleanupDevice(dev.id);
   });
 
+  it("agent KEV flag propagates: trivy kev:true creates KEV vuln + higher-risk finding than non-KEV twin", async () => {
+    if (!(await isDbAvailable())) return;
+    const dev = await createDevice('kev-prop-' + uid(), true);
+    const tag = uid().toUpperCase().slice(0, 5);
+    const cveK = 'CVE-2099-K' + tag, cveN = 'CVE-2099-N' + tag;
+    const mk = (cve: string, kev: boolean) => ({ cve, pkg: 'openssl', installed: '3.0.2', fixed: '3.0.14', cvss: 9.8, severity: 'CRITICAL', title: 'test', kev });
+    const r = await request(app).post(`/api/v1/agents/${dev.id}/inventory`).set("Authorization", op()).send({
+      os: 'Linux', osVersion: '22.04', arch: 'x64',
+      collectors: { trivy: [mk(cveK, true), mk(cveN, false)] },
+    });
+    expect(r.status).toBe(200);
+    const vK = await prisma.vulnerability.findUnique({ where: { cveId: cveK } });
+    const vN = await prisma.vulnerability.findUnique({ where: { cveId: cveN } });
+    expect(vK && (vK as any).kev).toBe(true);
+    expect(vN && (vN as any).kev).toBe(false);
+    const fK = await prisma.finding.findFirst({ where: { deviceId: dev.id, vulnerabilityId: (vK as any).id } });
+    const fN = await prisma.finding.findFirst({ where: { deviceId: dev.id, vulnerabilityId: (vN as any).id } });
+    expect(fK && fN).toBeTruthy();
+    expect((fK as any).riskScore).toBeGreaterThan((fN as any).riskScore); // KEV boost, same cvss
+    await cleanupDevice(dev.id);
+    await prisma.vulnerability.deleteMany({ where: { cveId: { in: [cveK, cveN] } } }).catch(() => {});
+  });
+
   it("install.sh is hardened: atomic tmp download, retries, size guard, stale-dir fix", async () => {
     const r = await request(app).get("/api/v1/agent/install.sh?token=T");
     expect(r.status).toBe(200);

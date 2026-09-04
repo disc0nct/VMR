@@ -126,6 +126,7 @@ const inventorySchema = z.object({
     trivy: z.array(z.object({
       cve: z.string(), pkg: z.string().optional(), installed: z.string().optional(), fixed: z.string().optional(),
       cvss: z.number().nullable().optional(), severity: z.string().optional(), title: z.string().optional(), target: z.string().optional(),
+      kev: z.boolean().optional(), // agent-side CISA KEV cache flag (offline catalog)
     })).optional(),
     osquery: z.object({
       software: z.array(z.record(z.any())).optional(),
@@ -293,6 +294,25 @@ inventoryRouter.post('/:id/inventory', async (req, res) => {
             }
           }
           await Promise.all([...toUpdate, ...toCreate]);
+        }
+        // KEV just flipped false->true on some rows (agent CISA cache): recompute
+        // risk/SLA on their OPEN findings cluster-wide, like the intel importer
+        // does — otherwise old findings keep pre-KEV scores forever.
+        try {
+          const flippedIds = [...vulnIdMap.entries()]
+            .filter(([cve]) => { const ex = existingVulnMap.get(cve); return ex && ex.kev !== true && trivyMap.get(cve)?.kev === true; })
+            .map(([, id]) => id);
+          if (flippedIds.length) {
+            const openF = await prisma.finding.findMany({ where: { vulnerabilityId: { in: flippedIds }, status: 'open' }, include: { vulnerability: true, device: true } as any });
+            for (const f of openF as any[]) {
+              const risk = computeRiskScore({ cvss: f.vulnerability.cvss, isKev: true, criticality: f.device?.criticality || 3 });
+              const slaDue = computeSlaDue(risk, true, f.vulnerability.cvss);
+              await prisma.finding.update({ where: { id: f.id }, data: { riskScore: risk, slaDue } }).catch(() => {});
+            }
+            if (process.env.LOG_LEVEL === 'debug') console.log(`[trivy] KEV flip recomputed ${openF.length} open findings`);
+          }
+        } catch (e) {
+          console.warn('[inventory] KEV flip recompute failed', String(e).slice(0, 150));
         }
 
         // 3. Batch-create findings: get existing finding keys for this device, skip already-known
