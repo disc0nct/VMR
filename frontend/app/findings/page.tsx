@@ -92,13 +92,21 @@ export default function FindingsPage() {
     fetchFindings();
   }, [fetchFindings]);
 
-  // Deep link support: /findings?deviceId=x (from device pages) preselects the
-  // device filter. Read via location.search to avoid the useSearchParams
-  // Suspense requirement in Next 16 builds.
+  // Deep link support (from dashboard charts): /findings?deviceId=x&severity=High
+  // &kev=true&status=open&q=CVE-... . Read via location.search to avoid the
+  // useSearchParams Suspense requirement in Next 16 builds.
   useEffect(() => {
     try {
-      const did = new URLSearchParams(window.location.search).get("deviceId");
+      const p = new URLSearchParams(window.location.search);
+      const did = p.get("deviceId");
       if (did) setDeviceFilter(did);
+      const sev = p.get("severity");
+      if (sev && ["Critical", "High", "Medium", "Low"].includes(sev)) setSeverityFilter(sev);
+      const st = p.get("status");
+      if (st) setFilters((s) => ({ ...s, status: st }));
+      const q = p.get("q");
+      if (q) setFilters((s) => ({ ...s, q }));
+      if (p.get("kev") === "true") setFilters((s) => ({ ...s, kev: true }));
     } catch {}
   }, []);
 

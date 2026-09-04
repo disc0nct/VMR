@@ -1,5 +1,7 @@
 "use client";
 import { useEffect, useState } from "react";
+import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Badge, Button, Skeleton } from "../../components/ui";
 import { ThemeToggle } from "../../components/theme-toggle";
@@ -8,6 +10,8 @@ import { AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer, PieChart, 
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
 
 export default function ReportsPage() {
+  const router = useRouter();
+  const [selWeek, setSelWeek] = useState<string | null>(null);
   const [period, setPeriod] = useState<"7d" | "30d" | "90d">("30d");
   const [summary, setSummary] = useState<any>(null);
   const [compliance, setCompliance] = useState<any>(null);
@@ -112,30 +116,44 @@ export default function ReportsPage() {
           {burndownData.length ? (
             <div className="h-[220px] mt-2">
               <ResponsiveContainer width="100%" height="100%">
-                <AreaChart data={burndownData}>
+                <AreaChart data={burndownData} onClick={(s: any) => { const p = s?.activePayload?.[0]?.payload; if (p?.week) setSelWeek((cur) => (cur === p.week ? null : p.week)); }} style={{ cursor: "pointer" }}>
                   <defs><linearGradient id="burn" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#F59E0B" stopOpacity={0.35}/><stop offset="100%" stopColor="#F59E0B" stopOpacity={0}/></linearGradient></defs>
                   <XAxis dataKey="week" tick={{ fontSize: 11, fill: "#9ca3af" }} axisLine={false} tickLine={false} />
                   <YAxis tick={{ fontSize: 11, fill: "#9ca3af" }} axisLine={false} tickLine={false} width={30} />
                   <Tooltip contentStyle={{ background: "var(--bg-surface)", border: "1px solid var(--border-default)", fontSize: 12 }} />
-                  <Area type="monotone" dataKey="riskAvg" name="riskAvg" stroke="#F59E0B" fill="url(#burn)" strokeWidth={2} dot />
+                  <Area type="monotone" dataKey="riskAvg" name="riskAvg" stroke="#F59E0B" fill="url(#burn)" strokeWidth={2} dot={{ r: 3, cursor: "pointer" }} activeDot={{ r: 5, cursor: "pointer" }} />
                   <Area type="monotone" dataKey="open" name="open" stroke="#DC2626" fill="transparent" strokeWidth={1.5} dot={false} />
                   <Area type="monotone" dataKey="closed" name="closed" stroke="#14B8A6" fill="transparent" strokeWidth={1.5} dot={false} />
                 </AreaChart>
               </ResponsiveContainer>
             </div>
           ) : <Skeleton className="h-[220px]" />}
-          {burndownData.length ? <div className="mt-2 flex gap-4 mono text-2xs text-text-muted"><span className="flex items-center gap-1"><span className="w-3 h-0.5 bg-amber-500" /> riskAvg</span><span className="flex items-center gap-1"><span className="w-3 h-0.5 bg-[var(--danger)]" /> open</span><span className="flex items-center gap-1"><span className="w-3 h-0.5 bg-[var(--accent)]" /> closed</span></div> : null}
+          {burndownData.length ? <div className="mt-2 flex gap-4 mono text-2xs text-text-muted"><span className="flex items-center gap-1"><span className="w-3 h-0.5 bg-amber-500" /> riskAvg</span><span className="flex items-center gap-1"><span className="w-3 h-0.5 bg-[var(--danger)]" /> open</span><span className="flex items-center gap-1"><span className="w-3 h-0.5 bg-[var(--accent)]" /> closed</span><span className="ml-auto">click a point for week detail</span></div> : null}
+          {(() => {
+            const sel = selWeek ? burndownData.find((b: any) => b.week === selWeek) : null;
+            if (!sel) return null;
+            const idx = burndownData.indexOf(sel);
+            const prev = idx > 0 ? burndownData[idx - 1] : null;
+            const delta = prev ? Math.round(((sel.riskAvg ?? 0) - (prev.riskAvg ?? 0)) * 10) / 10 : null;
+            return (
+              <div className="mt-2 mono text-2xs rounded border border-[var(--border-default)] bg-[var(--bg-app)] px-2 py-1.5 text-text-primary">
+                Week {sel.week}: risk avg {sel.riskAvg ?? "—"}
+                {delta != null && <span className={delta <= 0 ? " text-teal-600 dark:text-teal-400" : " text-vermilion"}> ({delta > 0 ? "▲ +" : "▼ "}{delta} vs {prev?.week})</span>}
+                {" "}<span className="text-text-muted">•</span> {sel.open ?? 0} open <span className="text-text-muted">•</span> {sel.closed ?? 0} closed
+              </div>
+            );
+          })()}
         </Card>
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           {/* Distribution donut Windows/Linux + Criticality bar */}
-          <Card title="OS distribution" subtitle="Windows / Linux • donut">
+          <Card title="OS distribution" subtitle="Windows / Linux • click a slice to filter devices">
             {osData.length ? (
               <div className="h-[180px]">
                 <ResponsiveContainer width="100%" height="100%">
                   <PieChart>
-                    <Pie data={osData} cx="50%" cy="50%" innerRadius={50} outerRadius={70} dataKey="value" label={({ name, value }: any) => `${name} ${value}`}>
-                      {osData.map((_, i) => <Cell key={i} fill={i===0 ? "#3B82F6" : i===1 ? "#F59E0B" : "#94A3B8"} />)}
+                    <Pie data={osData} cx="50%" cy="50%" innerRadius={50} outerRadius={70} dataKey="value" label={({ name, value }: any) => `${name} ${value}`} onClick={(d: any) => { const name = d?.name ?? d?.payload?.name; if (name) router.push(`/devices?os=${encodeURIComponent(name)}`); }} cursor="pointer">
+                      {osData.map((_, i) => <Cell key={i} fill={i===0 ? "#3B82F6" : i===1 ? "#F59E0B" : "#94A3B8"} cursor="pointer" />)}
                     </Pie>
                     <Tooltip contentStyle={{ background: "var(--bg-surface)", border: "1px solid var(--border-default)", fontSize: 12 }} />
                     <Legend />
@@ -144,7 +162,7 @@ export default function ReportsPage() {
               </div>
             ) : <div className="mono text-xs text-text-muted p-6 text-center">No OS data — add hosts to generate distribution</div>}
           </Card>
-          <Card title="Criticality distribution" subtitle="T1-T4 • bar">
+          <Card title="Criticality distribution" subtitle="T1-T4 • click a bar to filter devices">
             {critData.length ? (
               <div className="h-[180px]">
                 <ResponsiveContainer width="100%" height="100%">
@@ -152,7 +170,7 @@ export default function ReportsPage() {
                     <XAxis dataKey="tier" tick={{ fontSize: 11, fill: "#9ca3af" }} axisLine={false} tickLine={false} />
                     <YAxis tick={{ fontSize: 11, fill: "#9ca3af" }} axisLine={false} tickLine={false} width={24} />
                     <Tooltip contentStyle={{ background: "var(--bg-surface)", border: "1px solid var(--border-default)", fontSize: 12 }} />
-                    <Bar dataKey="count" fill="#14B8A6" radius={[4,4,0,0]} />
+                    <Bar dataKey="count" fill="#14B8A6" radius={[4,4,0,0]} cursor="pointer" onClick={(d: any) => { const tier = d?.tier ?? d?.payload?.tier; if (tier) router.push(`/devices?tier=${encodeURIComponent(tier)}`); }} />
                   </BarChart>
                 </ResponsiveContainer>
               </div>

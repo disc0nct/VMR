@@ -18,6 +18,16 @@ export default function DevicesPage() {
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(12);
   const [showEnroll, setShowEnroll] = useState(false);
+  // Deep links from dashboard OS-mix donut / tier bars: /devices?os=Linux&tier=T4
+  const [osFilter, setOsFilter] = useState("");
+  const [tierFilter, setTierFilter] = useState("");
+  useEffect(() => {
+    try {
+      const p = new URLSearchParams(window.location.search);
+      setOsFilter(p.get("os") || "");
+      setTierFilter(p.get("tier") || "");
+    } catch {}
+  }, []);
   function refresh() {
     const t = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
     fetch(`${API}/devices`, { headers: t ? { Authorization: `Bearer ${t}` } : {} })
@@ -27,9 +37,18 @@ export default function DevicesPage() {
     refresh();
   }, []);
 
-  const totalPages = Math.max(1, Math.ceil(devices.length / pageSize));
+  const osMatches = (d: any) => {
+    if (!osFilter) return true;
+    const os = String(d?.os || "").toLowerCase();
+    const want = osFilter.toLowerCase();
+    if (want === "linux") return os.includes("lin") || os.includes("ubuntu") || os.includes("debian");
+    if (want === "windows") return os.includes("win");
+    return want === "other" ? !(os.includes("lin") || os.includes("win")) : os.includes(want);
+  };
+  const filtered = devices.filter(d => osMatches(d) && (!tierFilter || `T${d.criticality}` === tierFilter));
+  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
   const safePage = Math.min(Math.max(1, page), totalPages);
-  const paged = devices.slice((safePage - 1) * pageSize, safePage * pageSize);
+  const paged = filtered.slice((safePage - 1) * pageSize, safePage * pageSize);
 
   return (
     <Shell active="/devices">
@@ -47,6 +66,15 @@ export default function DevicesPage() {
             title="No devices" description="Install the VMR agent on your hosts. Use the enrollment wizard on the dashboard to get started."
             action={<Link href="/"><Button variant="primary">Go to enrollment wizard</Button></Link>} /></Card>
         ) : (
+          <>
+          {(osFilter || tierFilter) && (
+            <div className="flex items-center gap-2 mono text-xs mb-2">
+              <span className="text-text-muted">Filtered by:</span>
+              {osFilter && <button onClick={() => setOsFilter("")} className="bg-[var(--bg-code)] border border-[var(--border-default)] rounded px-2 py-0.5 text-text-primary hover:border-vermilion" title="Clear OS filter">{osFilter} ✕</button>}
+              {tierFilter && <button onClick={() => setTierFilter("")} className="bg-[var(--bg-code)] border border-[var(--border-default)] rounded px-2 py-0.5 text-text-primary hover:border-vermilion" title="Clear tier filter">{tierFilter} ✕</button>}
+              <span className="text-text-muted">{filtered.length} of {devices.length} hosts</span>
+            </div>
+          )}
           <Card padding="p-0">
             <div className="overflow-auto">
               <table className="data-table">
@@ -77,12 +105,13 @@ export default function DevicesPage() {
                 totalPages={totalPages}
                 pageSize={pageSize}
                 pageSizes={[12, 25, 50]}
-                total={devices.length}
+                total={filtered.length}
                 onPage={(p) => setPage(p)}
                 onPageSize={(s) => { setPageSize(s); setPage(1); }}
               />
             </div>
           </Card>
+          </>
         )}
       </Content>
     </Shell>

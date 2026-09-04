@@ -25,6 +25,13 @@ export default function RemediationsPage() {
   const [findings, setFindings] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [statusFilter, setStatusFilter] = useState<string>("All");
+  // Deep link from dashboard kanban columns: /remediations?status=pending_approval
+  useEffect(() => {
+    try {
+      const s = new URLSearchParams(window.location.search).get("status");
+      if (s && (STATUSES as readonly string[]).includes(s)) setStatusFilter(s);
+    } catch {}
+  }, []);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [msg, setMsg] = useState("");
   const [expanded, setExpanded] = useState<string | null>(null);

@@ -1,6 +1,8 @@
 "use client";
+import { useState } from "react";
 import { LineChart, Line, ResponsiveContainer, XAxis, YAxis, Tooltip, Area, AreaChart, BarChart, Bar, PieChart, Pie, Cell } from "recharts";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { EvidenceDiff as EvidenceDiffShared } from "./evidence-diff";
 import { useRole } from "./rbac";
 
@@ -17,6 +19,8 @@ export function KpiCard({ label, value, trend, accent, foot }: { label: string; 
 }
 
 export function RiskBurndown({ trends, burndown }: { trends?: any; burndown?: any[] }) {
+  const router = useRouter();
+  const [selWeek, setSelWeek] = useState<string | null>(null);
   // Support both legacy trends {weeks,risk} and new burndown [{week, open, closed, riskAvg}]
   let data: any[] = [];
   let source = "no data yet";
@@ -39,20 +43,35 @@ export function RiskBurndown({ trends, burndown }: { trends?: any; burndown?: an
     data = trends.map((b: any) => ({ w: b.week, risk: b.riskAvg }));
     source = "real";
   }
+  const sel = selWeek ? data.find((d) => d.w === selWeek) : null;
+  const selIdx = sel ? data.indexOf(sel) : -1;
+  const prev = selIdx > 0 ? data[selIdx - 1] : null;
+  const riskDelta = sel && prev ? Math.round((sel.risk - prev.risk) * 10) / 10 : null;
   return (
     <div className="border border-[var(--border-default)] rounded-lg bg-[var(--bg-surface)] p-4">
-      <div className="flex justify-between items-center"><span className="text-sm font-semibold">RISK BURNDOWN</span><span className="mono text-xs text-text-muted">0—100 • last 4 weeks • {source}</span></div>
+      <div className="flex justify-between items-center"><span className="text-sm font-semibold">RISK BURNDOWN</span><span className="mono text-xs text-text-muted">0—100 • last 4 weeks • {source} • click a point</span></div>
       <div className="h-[140px] mt-3 relative">
         <ResponsiveContainer width="100%" height="100%">
-          <AreaChart data={data}><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#F59E0B" stopOpacity={0.35}/><stop offset="100%" stopColor="#F59E0B" stopOpacity={0}/></linearGradient></defs>
+          <AreaChart data={data} onClick={(s: any) => { const p = s?.activePayload?.[0]?.payload; if (p?.w) setSelWeek((cur) => (cur === p.w ? null : p.w)); }} style={{ cursor: "pointer" }}><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#F59E0B" stopOpacity={0.35}/><stop offset="100%" stopColor="#F59E0B" stopOpacity={0}/></linearGradient></defs>
             <XAxis dataKey="w" tick={{ fontSize: 11, fill: "#9ca3af" }} axisLine={false} tickLine={false} />
             <YAxis domain={[0,100]} tick={{ fontSize: 11, fill: "#9ca3af" }} axisLine={false} tickLine={false} width={24} />
             <Tooltip contentStyle={{ background: "var(--bg-surface)", border: "1px solid var(--border-default)", fontSize: 12 }} />
-            <Area type="monotone" dataKey="risk" stroke="#F59E0B" fill="url(#g)" strokeWidth={2} dot />
+            <Area type="monotone" dataKey="risk" stroke="#F59E0B" fill="url(#g)" strokeWidth={2} dot={{ r: 3, cursor: "pointer" }} activeDot={{ r: 5, cursor: "pointer" }} />
           </AreaChart>
         </ResponsiveContainer>
         {!hasReal && <div className="absolute inset-0 flex items-center justify-center"><span className="mono text-xs bg-[var(--bg-app)]/90 border border-[var(--border-default)] rounded px-2 py-1 text-text-muted">No data — add a host to generate risk history</span></div>}
       </div>
+      {sel && (
+        <div className="mt-2 mono text-2xs rounded border border-[var(--border-default)] bg-[var(--bg-app)] px-2 py-1.5 flex items-center justify-between gap-2 flex-wrap">
+          <span className="text-text-primary">
+            Week {sel.w}: risk avg {sel.risk ?? "—"}
+            {riskDelta != null && <span className={riskDelta <= 0 ? "text-teal-600 dark:text-teal-400" : "text-vermilion"}> ({riskDelta > 0 ? "▲ +" : "▼ "}{riskDelta} vs {prev?.w})</span>}
+            {sel.open != null && <> • {sel.open} open</>}
+            {sel.closed != null && <> • {sel.closed} closed</>}
+          </span>
+          <button className="text-accent hover:underline" onClick={() => router.push("/reports")}>Full trends →</button>
+        </div>
+      )}
     </div>
   );
 }
@@ -76,12 +95,12 @@ export function KevCountdown({ findings }: { findings?: any[] }) {
   const diffM = Math.max(0, Math.floor((diffMs % 3600000) / 60000));
   const overdue = diffMs < 0;
   return (
-    <div className={`border rounded-lg p-4 ${overdue ? 'border-[var(--danger)]/50 bg-[var(--danger)]/20' : 'border-[var(--danger)]/30 bg-[var(--danger)]/10'}`}>
+    <Link href="/findings?kev=true" title="Open the KEV findings queue" className={`block border rounded-lg p-4 transition-colors hover:bg-[var(--bg-surface-hover)] ${overdue ? 'border-[var(--danger)]/50 bg-[var(--danger)]/20' : 'border-[var(--danger)]/30 bg-[var(--danger)]/10'}`}>
       <div className="text-sm font-semibold flex items-center gap-2"><span className={`w-2 h-2 rounded-full ${overdue ? 'bg-[var(--danger)] animate-pulse' : 'bg-[var(--danger)] animate-pulse'}`} /> KEV COUNTDOWN {overdue && <span className="mono text-xs bg-[var(--danger)] text-white px-1 rounded">OVERDUE</span>}</div>
       <div className="mt-2 mono text-2xl font-bold">{overdue ? '00' : String(diffH).padStart(2,'0')}<span className="text-sm text-text-secondary">h</span> {overdue ? '00' : String(diffM).padStart(2,'0')}<span className="text-sm text-text-secondary">m</span></div>
       <div className="text-xs text-text-secondary mt-1">{kev.vulnerability.cveId} • {kev.vulnerability.description?.slice(0,40)} • {kev.deviceId} • SLA {slaDue.toLocaleDateString()}</div>
-      <div className="mt-2 mono text-xs bg-[var(--bg-app)] border border-[var(--danger)]/20 rounded px-2 py-1 text-text-secondary">Next window: Sat 02:00 UTC • 4h • approver required {kev.riskScore ? `• risk ${kev.riskScore}` : ''}</div>
-    </div>
+      <div className="mt-2 mono text-xs bg-[var(--bg-app)] border border-[var(--danger)]/20 rounded px-2 py-1 text-text-secondary">Next window: Sat 02:00 UTC • 4h • approver required {kev.riskScore ? `• risk ${kev.riskScore}` : ''} • click to open KEV queue →</div>
+    </Link>
   );
 }
 
@@ -129,15 +148,15 @@ export function RemediationKanban({ tasks }: { tasks: any[] }) {
       <div className="flex items-center justify-between"><div className="text-sm font-semibold">REMEDIATION — KANBAN</div><Link href="/remediations" className="text-2xs text-accent hover:underline">Open queue →</Link></div>
       <div className="grid grid-cols-2 gap-2 mt-3">
         {Object.entries(cols).map(([k, list])=>(
-          <div key={k} className="rounded bg-[var(--bg-app)] border border-[var(--border-default)] p-2">
-            <div className="mono text-[11px] tracking-wide text-text-muted">{k.toUpperCase()} • {list.length}</div>
+          <Link key={k} href={`/remediations?status=${k}`} className="rounded bg-[var(--bg-app)] border border-[var(--border-default)] p-2 block hover:border-accent/50 transition-colors" title={`Open the ${k.replace(/_/g, " ")} queue`}>
+            <div className="mono text-[11px] tracking-wide text-text-muted">{k.toUpperCase()} • {list.length} {list.length > 0 && <span className="text-accent">→</span>}</div>
             <div className="mt-1.5 space-y-1.5">
               {(list as any[]).slice(0,2).map((t:any)=>(
                 <div key={t.id} className="mono text-xs bg-[var(--bg-surface)] border border-[var(--border-default)] rounded px-2 py-1">{t.action}<div className="text-text-muted truncate">{t.deviceId}</div></div>
               ))}
               {!list.length && <div className="mono text-xs text-text-muted/60">—</div>}
             </div>
-          </div>
+          </Link>
         ))}
       </div>
     </div>
@@ -153,6 +172,7 @@ export function EvidenceDiff({ evidence, preHash, postHash, preJson, postJson, a
 }
 
 export function SeverityMix({ findings }: { findings?: any[] }) {
+  const router = useRouter();
   const bands = [
     { name: "Critical", count: 0, fill: "#DC2626" },
     { name: "High", count: 0, fill: "#F59E0B" },
@@ -169,7 +189,7 @@ export function SeverityMix({ findings }: { findings?: any[] }) {
   const total = bands.reduce((n, b) => n + b.count, 0);
   return (
     <div className="border border-[var(--border-default)] rounded-lg bg-[var(--bg-surface)] p-4 h-full">
-      <div className="flex justify-between items-center"><span className="text-sm font-semibold">SEVERITY MIX</span><span className="mono text-xs text-text-muted">{total} findings</span></div>
+      <div className="flex justify-between items-center"><span className="text-sm font-semibold">SEVERITY MIX</span><span className="mono text-xs text-text-muted">{total} findings • click a bar</span></div>
       {total === 0 ? (
         <div className="mono text-xs text-text-muted mt-3 bg-[var(--bg-app)] border border-dashed border-[var(--border-default)] rounded p-3 text-center">No findings yet</div>
       ) : (
@@ -179,8 +199,8 @@ export function SeverityMix({ findings }: { findings?: any[] }) {
               <XAxis dataKey="name" tick={{ fontSize: 11, fill: "#9ca3af" }} axisLine={false} tickLine={false} />
               <YAxis allowDecimals={false} tick={{ fontSize: 11, fill: "#9ca3af" }} axisLine={false} tickLine={false} width={28} />
               <Tooltip contentStyle={{ background: "var(--bg-surface)", border: "1px solid var(--border-default)", fontSize: 12 }} />
-              <Bar dataKey="count" radius={[4, 4, 0, 0]}>
-                {bands.map((b) => <Cell key={b.name} fill={b.fill} />)}
+              <Bar dataKey="count" radius={[4, 4, 0, 0]} cursor="pointer" onClick={(d: any) => { const name = d?.name ?? d?.payload?.name; if (name) router.push(`/findings?severity=${encodeURIComponent(name)}`); }}>
+                {bands.map((b) => <Cell key={b.name} fill={b.fill} cursor="pointer" />)}
               </Bar>
             </BarChart>
           </ResponsiveContainer>
@@ -191,6 +211,7 @@ export function SeverityMix({ findings }: { findings?: any[] }) {
 }
 
 export function OsMix({ devices }: { devices?: any[] }) {
+  const router = useRouter();
   let win = 0, lin = 0, other = 0;
   for (const d of devices || []) {
     const os = String(d?.os || "").toLowerCase();
@@ -206,15 +227,15 @@ export function OsMix({ devices }: { devices?: any[] }) {
   ].filter(d => d.value > 0);
   return (
     <div className="border border-[var(--border-default)] rounded-lg bg-[var(--bg-surface)] p-4 h-full">
-      <div className="flex justify-between items-center"><span className="text-sm font-semibold">OS MIX</span><span className="mono text-xs text-text-muted">{total} hosts</span></div>
+      <div className="flex justify-between items-center"><span className="text-sm font-semibold">OS MIX</span><span className="mono text-xs text-text-muted">{total} hosts • click a slice</span></div>
       {total === 0 ? (
         <div className="mono text-xs text-text-muted mt-3 bg-[var(--bg-app)] border border-dashed border-[var(--border-default)] rounded p-3 text-center">No hosts enrolled yet</div>
       ) : (
         <div className="h-[140px] mt-3">
           <ResponsiveContainer width="100%" height="100%">
             <PieChart>
-              <Pie data={data} cx="50%" cy="50%" innerRadius={38} outerRadius={58} dataKey="value" label={({ name, value }: any) => `${name} ${value}`}>
-                {data.map((d) => <Cell key={d.name} fill={d.fill} />)}
+              <Pie data={data} cx="50%" cy="50%" innerRadius={38} outerRadius={58} dataKey="value" label={({ name, value }: any) => `${name} ${value}`} onClick={(d: any) => { const name = d?.name ?? d?.payload?.name; if (name) router.push(`/devices?os=${encodeURIComponent(name)}`); }} cursor="pointer">
+                {data.map((d) => <Cell key={d.name} fill={d.fill} cursor="pointer" />)}
               </Pie>
               <Tooltip contentStyle={{ background: "var(--bg-surface)", border: "1px solid var(--border-default)", fontSize: 12 }} />
             </PieChart>
