@@ -31,3 +31,5 @@ data/
 tmp_*.txt
 backend/backups/
 .openchamber/
+
+.worktrees/
