@@ -74,42 +74,40 @@ function serverFromBuild(build: string | null, haystack: string): OsIdentity | n
 /**
  * Canonicalize agent-reported OS identity to `{product, cycle}`.
  * Returns `null` when nothing matches — the caller records `unknown`.
+ *
+ * The Go agent reports `os: "Linux"` for EVERY distro (agent/supervisor/
+ * collectors.go:38,84) — the distro name lives only in osVersion (PRETTY_NAME:
+ * "Ubuntu 22.04.5 LTS (Jammy Jellyfish)", "Debian GNU/Linux 11 (bullseye)", …)
+ * and osBuild ("22.04 kernel 5.15.0-91-generic"). Product matching therefore
+ * runs over all three fields joined, longest/most-specific tokens first so a
+ * combined haystack cannot cross-match (e.g. a RHEL-clone PRETTY_NAME that also
+ * mentions Red Hat).
  */
 export function normalizeOs(os: string, osVersion: string, osBuild?: string): OsIdentity | null {
   const name = String(os || '').toLowerCase();
   const ver = String(osVersion || '');
   const build = String(osBuild || '');
-  const hay = `${ver} ${build}`;
+  const hay = `${name} ${ver} ${build}`.toLowerCase();
 
-  if (name.includes('ubuntu')) {
+  const elFamily = (product: OsIdentity['product']): OsIdentity | null => {
+    const m = hay.match(/el(\d+)/i) || hay.match(/(\d+)/);
+    return m ? { product, cycle: m[m.length - 1] } : null;
+  };
+
+  if (hay.includes('almalinux') || hay.includes('alma')) return elFamily('almalinux');
+  if (hay.includes('rocky')) return elFamily('rocky-linux');
+  if (hay.includes('oracle')) return elFamily('oracle-linux');
+  if (hay.includes('centos')) return elFamily('centos');
+  if (hay.includes('red hat') || hay.includes('rhel') || hay.includes('redhat')) return elFamily('rhel');
+  if (hay.includes('ubuntu')) {
     const m = hay.match(/(\d{2}\.\d{2})/);
     return m ? { product: 'ubuntu', cycle: m[1] } : null;
   }
-  if (name.includes('debian')) {
+  if (hay.includes('debian')) {
     const m = hay.match(/(\d+)/);
     return m ? { product: 'debian', cycle: m[1] } : null;
   }
-  if (name.includes('rhel') || name.includes('red hat') || name.includes('redhat')) {
-    const m = hay.match(/el(\d+)/i) || hay.match(/(\d+)/);
-    return m ? { product: 'rhel', cycle: m[m.length - 1] } : null;
-  }
-  if (name.includes('centos')) {
-    const m = hay.match(/el(\d+)/i) || hay.match(/(\d+)/);
-    return m ? { product: 'centos', cycle: m[m.length - 1] } : null;
-  }
-  if (name.includes('alma')) {
-    const m = hay.match(/el(\d+)/i) || hay.match(/(\d+)/);
-    return m ? { product: 'almalinux', cycle: m[m.length - 1] } : null;
-  }
-  if (name.includes('rocky')) {
-    const m = hay.match(/el(\d+)/i) || hay.match(/(\d+)/);
-    return m ? { product: 'rocky-linux', cycle: m[m.length - 1] } : null;
-  }
-  if (name.includes('oracle')) {
-    const m = hay.match(/el(\d+)/i) || hay.match(/(\d+)/);
-    return m ? { product: 'oracle-linux', cycle: m[m.length - 1] } : null;
-  }
-  if (name.includes('windows') || name.includes('microsoft')) {
+  if (hay.includes('windows') || hay.includes('microsoft')) {
     const buildNo = windowsBuild(ver, build);
     const serverHay = `${name} ${hay}`;
     if (name.includes('server')) {

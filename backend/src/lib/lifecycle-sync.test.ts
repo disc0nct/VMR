@@ -286,4 +286,31 @@ describe('EOL ingest hook', () => {
     const cveFinding: any = await prisma.finding.findFirst({ where: { deviceId: DEVICE_ID, vulnerability: { cveId: CVE } } });
     expect(cveFinding.riskScore).toBe(computeRiskScore({ cvss: 9.8, isKev: true, criticality: 4 }));
   });
+
+  // Regression (review C1): the Go agent reports os:"Linux" with the distro
+  // name only in osVersion (PRETTY_NAME) + osBuild. The seeded real-vocabulary
+  // release row must be joined (no fixture release created here) — before the
+  // fix this ingest recorded `unknown`.
+  it('real agent Linux shape joins the seeded ubuntu/22.04 release row', async () => {
+    const seeded: any = await prisma.lifecycleRelease.findUnique({ where: { product_cycle: { product: 'ubuntu', cycle: '22.04' } } });
+    expect(seeded).toBeTruthy(); // seeded snapshot vocabulary, not a test fixture
+    await createDevice('Linux', 'Ubuntu 22.04.5 LTS (Jammy Jellyfish)');
+    const res = await ingest({
+      os: 'Linux',
+      osVersion: 'Ubuntu 22.04.5 LTS (Jammy Jellyfish)',
+      osBuild: '22.04 kernel 5.15.0-91-generic',
+      collectors: { software: [{ name: SW_NAME, version: '1.0.0' }] },
+    });
+    expect(res.status).toBe(200);
+    const dev: any = await prisma.device.findUnique({ where: { id: DEVICE_ID } });
+    expect(dev.osBuild).toBe('22.04 kernel 5.15.0-91-generic');
+    // ubuntu/22.04 seeds eolDate 2027-06-01 (> 180d out) → supported, joined:
+    // daysSinceEol is a NUMBER (0 pre-EOL), never the null of `unknown`.
+    expect(dev.lifecycleState).toBe('supported');
+    expect(dev.daysSinceEol).toBe(0);
+    expect(dev.lifecycleCheckedAt).toBeTruthy();
+    // no EOL detector for a supported identity
+    const detCount = await prisma.vulnerability.count({ where: { cveId: 'EOL-UBUNTU-22.04', aliases: { contains: 'lifecycle-detector' } } });
+    expect(detCount).toBe(0);
+  });
 });
