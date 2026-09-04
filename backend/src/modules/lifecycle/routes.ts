@@ -33,6 +33,17 @@ const MAX_EXCEPTION_DAYS = 180;
 const DAY_MS = 86400000;
 const WRITE_ROLES = ['SuperAdmin', 'TenantAdmin', 'Operator'] as const;
 
+// Tenant scoping mirrors sibling routes (vuln/routes.ts:83-85, remediation/routes.ts:115-117):
+// resolve the request's tenant by name 'default'; no row → no filter on reads, 't_default' on writes.
+async function requestTenant() {
+  return withDb(() => prisma.tenant.findFirst({ where: { name: 'default' } }), () => null);
+}
+
+// Prisma unique-violation guard for the concurrent-create race (P2002).
+function isUniqueViolation(e: any): boolean {
+  return !!e && (e.code === 'P2002' || String(e?.message || '').includes('Unique constraint'));
+}
+
 interface ApprovalEntry {
   sub: string;
   role: string;
@@ -90,8 +101,12 @@ lifecycleRouter.post(
     }
     if (errors.length) return res.status(400).json({ error: errors.join('; ') });
 
+    const tenant = await requestTenant();
+    const tenantId = tenant?.id || 't_default'; // remediation create pattern (routes.ts:154)
+
     const device = await withDb(() => prisma.device.findUnique({ where: { id: deviceId } }), () => null);
     if (!device) return res.status(404).json({ error: `Device not found: ${deviceId}` });
+    if ((device as any).tenantId !== tenantId) return res.status(404).json({ error: `Device not found: ${deviceId}` }); // no existence leak
 
     // deviceId is @unique: one exception per device. An expired row is replaced
     // (its history lives in the audit log); an unexpired one conflicts.
@@ -105,18 +120,26 @@ lifecycleRouter.post(
 
     // Creator auto-recorded as the first approval (sub/role/at)
     const approvals: ApprovalEntry[] = [{ sub: user.id, role: user.role, at: new Date(now).toISOString() }];
-    const created = await prisma.eolException.create({
-      data: {
-        tenantId: user.tenantId || 't_default',
-        deviceId,
-        state,
-        reason,
-        owner,
-        expiresAt: expiresAt!,
-        approvalsJson: JSON.stringify(approvals),
-        createdBy: user.id,
-      },
-    });
+    let created;
+    try {
+      created = await prisma.eolException.create({
+        data: {
+          tenantId,
+          deviceId,
+          state,
+          reason,
+          owner,
+          expiresAt: expiresAt!,
+          approvalsJson: JSON.stringify(approvals),
+          createdBy: user.id,
+        },
+      });
+    } catch (e) {
+      // F2: the existing-check → delete → create sequence is not atomic; the loser
+      // of a concurrent create hits the @unique violation here → 409, never 500.
+      if (isUniqueViolation(e)) return res.status(409).json({ error: 'Device already has an active exception' });
+      throw e;
+    }
     const view = exceptionView(created);
     await appendAudit({
       action: 'lifecycle.exception_created',
@@ -138,6 +161,11 @@ lifecycleRouter.post(
     const user = (req as any).user;
     const row = await prisma.eolException.findUnique({ where: { id: req.params.id } });
     if (!row) return res.status(404).json({ error: 'Exception not found' });
+    // Tenant scoping: a foreign exception is indistinguishable from a missing one
+    // (no existence leak, mirrors sibling single-item 404 behavior).
+    const tenant = await requestTenant();
+    const tenantId = tenant?.id || 't_default';
+    if ((row as any).tenantId !== tenantId) return res.status(404).json({ error: 'Exception not found' });
     const now = Date.now();
     if (new Date(row.expiresAt).getTime() <= now) {
       return res.status(409).json({ error: 'exception_expired' });
@@ -173,10 +201,14 @@ lifecycleRouter.get(
   requireRole('SuperAdmin', 'TenantAdmin', 'Operator', 'Analyst'),
   async (req, res) => {
     const deviceId = (req.query.deviceId as string | undefined)?.trim();
+    const tenant = await requestTenant();
+    const where: any = {};
+    if (tenant) where.tenantId = tenant.id; // vuln/routes.ts:85 pattern
+    if (deviceId) where.deviceId = deviceId;
     const rows = await withDb(
       () =>
         prisma.eolException.findMany({
-          where: deviceId ? { deviceId } : undefined,
+          where,
           orderBy: [{ createdAt: 'desc' }],
         }),
       () => []

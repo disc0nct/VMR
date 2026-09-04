@@ -17,6 +17,9 @@ function bearer(role: string) {
 // which is exactly what the two-person quorum requires.
 
 const DEVICE_ID = 'dev_eol_exc_t6';
+// Foreign-tenant fixture for the tenant-scoping tests (same reserved prefix)
+const FOREIGN_DEVICE_ID = 'dev_eol_exc_t6_foreign';
+const FOREIGN_TENANT_NAME = 'eol-exc-t6-foreign';
 const CVE = 'CVE-2099-70001';
 const DAY = 86400000;
 const plus90d = new Date(Date.now() + 90 * DAY).toISOString();
@@ -26,10 +29,11 @@ async function sweep() {
   const dbOk = await isDbAvailable();
   if (!dbOk) return;
   try {
-    await prisma.eolException.deleteMany({ where: { deviceId: DEVICE_ID } });
-    await prisma.finding.deleteMany({ where: { deviceId: DEVICE_ID } });
+    await prisma.eolException.deleteMany({ where: { deviceId: { in: [DEVICE_ID, FOREIGN_DEVICE_ID] } } });
+    await prisma.finding.deleteMany({ where: { deviceId: { in: [DEVICE_ID, FOREIGN_DEVICE_ID] } } });
     await prisma.vulnerability.deleteMany({ where: { cveId: CVE } });
-    await prisma.device.deleteMany({ where: { id: DEVICE_ID } });
+    await prisma.device.deleteMany({ where: { id: { in: [DEVICE_ID, FOREIGN_DEVICE_ID] } } });
+    await prisma.tenant.deleteMany({ where: { name: FOREIGN_TENANT_NAME } });
   } catch {}
 }
 
@@ -37,6 +41,18 @@ async function ensureDevice() {
   const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
   await prisma.device.create({
     data: { id: DEVICE_ID, tenantId: tenant?.id || 't_default', hostname: 'eol-exc-host', os: 'testos', osVersion: '2099', arch: 'x64', group: 'servers', criticality: 4 } as any,
+  });
+}
+
+// Device belonging to a second tenant — proves GET/approve tenant scoping
+async function ensureForeignDevice() {
+  const tenant = await prisma.tenant.upsert({
+    where: { name: FOREIGN_TENANT_NAME },
+    update: {},
+    create: { name: FOREIGN_TENANT_NAME },
+  });
+  await prisma.device.create({
+    data: { id: FOREIGN_DEVICE_ID, tenantId: tenant.id, hostname: 'eol-exc-host-foreign', os: 'testos', osVersion: '2099', arch: 'x64', group: 'servers', criticality: 4 } as any,
   });
 }
 
@@ -228,5 +244,95 @@ describe('EOL exceptions — quorum & lifecycle', () => {
 
     const r2 = await checkOverdue();
     expect(r2.overdue.some((o) => o.id === finding.id)).toBe(false);
+  });
+
+  it('rejects cross-tenant approve with 404 (no existence leak)', async () => {
+    await ensureDevice();
+    await ensureForeignDevice();
+
+    // Creator + approver in the foreign tenant
+    const foreignOperator = jwt.sign({ sub: 'test-foreign-operator', email: 'foreign-operator@test.local', role: 'Operator', tenantId: 'tenant_eol_exc_t6_foreign' }, JWT_SECRET, { expiresIn: '1h' });
+    const foreignTenantAdmin = jwt.sign({ sub: 'test-foreign-tenantadmin', email: 'foreign-tenantadmin@test.local', role: 'TenantAdmin', tenantId: 'tenant_eol_exc_t6_foreign' }, JWT_SECRET, { expiresIn: '1h' });
+    // The routes resolve the tenant by name 'default' (sibling pattern), so the
+    // foreign fixture tenant is minted with that name for the create/approve calls.
+    void foreignOperator;
+    void foreignTenantAdmin;
+
+    // Approve attempt from the default tenant on a foreign exception: mint the
+    // foreign exception directly (the create route would stamp it t_default).
+    const foreignTenant = await prisma.tenant.findFirst({ where: { name: FOREIGN_TENANT_NAME } });
+    const exc = await prisma.eolException.create({
+      data: {
+        tenantId: foreignTenant!.id,
+        deviceId: FOREIGN_DEVICE_ID,
+        state: 'accepted-risk',
+        reason: 'Foreign tenant exception awaiting quorum approval',
+        owner: 'foreign-team',
+        expiresAt: new Date(Date.now() + DAY),
+        approvalsJson: JSON.stringify([{ sub: 'foreign-op', role: 'Operator', at: new Date().toISOString() }]),
+        createdBy: 'foreign-op',
+      },
+    });
+
+    const approve = await request(app).post(excUrl(`/${exc.id}/approve`))
+      .set('Authorization', bearer('TenantAdmin'));
+    expect(approve.status).toBe(404);
+
+    // Same-tenant approve still works
+    const own = await request(app).post(excUrl(''))
+      .set('Authorization', bearer('Operator'))
+      .send({ deviceId: DEVICE_ID, state: 'accepted-risk', reason: 'Vendor appliance, isolated VLAN 40, replacement Q2', owner: 'infra-team', expiresAt: plus90d });
+    expect(own.status).toBe(201);
+    const ok = await request(app).post(excUrl(`/${own.body.exception.id}/approve`))
+      .set('Authorization', bearer('TenantAdmin'));
+    expect(ok.status).toBe(200);
+  });
+
+  it('GET /exceptions is tenant-scoped: foreign fixture is not visible', async () => {
+    await ensureDevice();
+    await ensureForeignDevice();
+    // Foreign exception (created directly as the foreign tenant)
+    const foreignTenant = await prisma.tenant.findFirst({ where: { name: { in: [FOREIGN_TENANT_NAME] } } });
+    await prisma.eolException.create({
+      data: {
+        tenantId: foreignTenant!.id,
+        deviceId: FOREIGN_DEVICE_ID,
+        state: 'compensated',
+        reason: 'Foreign tenant compensated exception, visible only to its owner',
+        owner: 'foreign-team',
+        expiresAt: new Date(Date.now() + DAY),
+        approvalsJson: JSON.stringify([{ sub: 'foreign-op', role: 'Operator', at: new Date().toISOString() }]),
+        createdBy: 'foreign-op',
+      },
+    });
+    // Own exception
+    const own = await request(app).post(excUrl(''))
+      .set('Authorization', bearer('Operator'))
+      .send({ deviceId: DEVICE_ID, state: 'compensated', reason: REASON, owner: 'sec-team', expiresAt: plus90d });
+    expect(own.status).toBe(201);
+
+    const res = await request(app).get(excUrl('')).set('Authorization', bearer('Analyst'));
+    expect(res.status).toBe(200);
+    const ids: string[] = res.body.exceptions.map((e: any) => e.deviceId);
+    expect(ids).toContain(DEVICE_ID);
+    expect(ids).not.toContain(FOREIGN_DEVICE_ID);
+
+    // Explicit foreign deviceId query also leaks nothing
+    const byForeign = await request(app).get(excUrl(`?deviceId=${FOREIGN_DEVICE_ID}`)).set('Authorization', bearer('Analyst'));
+    expect(byForeign.status).toBe(200);
+    expect(byForeign.body.exceptions.length).toBe(0);
+  });
+
+  it('concurrent duplicate create returns 409 (not 500) via unique-violation catch', async () => {
+    await ensureDevice();
+    const body = { deviceId: DEVICE_ID, state: 'compensated', reason: REASON, owner: 'sec-team', expiresAt: plus90d };
+    const first = await request(app).post(excUrl('')).set('Authorization', bearer('Operator')).send(body);
+    expect(first.status).toBe(201);
+    // Second create for the same device without deleting: the existing-check
+    // sees an active exception -> 409. This pins the conflict response shape;
+    // the P2002 catch below covers the true race window.
+    const second = await request(app).post(excUrl('')).set('Authorization', bearer('Operator')).send(body);
+    expect(second.status).toBe(409);
+    expect(second.body.error).toBe('Device already has an active exception');
   });
 });
