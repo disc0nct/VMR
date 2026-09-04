@@ -157,10 +157,17 @@ function invalidEnrollField(v: any): boolean {
   return v !== undefined && (typeof v !== 'string' || !v.trim() || v.length > 128);
 }
 
+// osBuild is optional enrichment (agents that can't detect a build omit it);
+// when present it must be a string capped at 128 like the sibling identity fields.
+function invalidOsBuildField(v: any): boolean {
+  return v !== undefined && (typeof v !== 'string' || v.length > 128);
+}
+
 authRouter.post('/enroll', async (req, res) => {
-  const { enrollToken, csr, hostname, os, osVersion, arch, ipAddress } = req.body;
+  const { enrollToken, csr, hostname, os, osVersion, arch, ipAddress, osBuild } = req.body;
   if (!enrollToken || !csr) return res.status(400).json({ error: 'enrollToken and csr required' });
   if ([hostname, os, osVersion, arch].some(invalidEnrollField)) return res.status(400).json({ error: 'hostname/os/osVersion/arch must be non-empty strings (max 128 chars)' });
+  if (invalidOsBuildField(osBuild)) return res.status(400).json({ error: 'osBuild must be a string (max 128 chars)' });
   try {
     const payload: any = jwt.verify(enrollToken, ENROLL_SECRET);
     // Validate enroll token scope
@@ -197,6 +204,7 @@ authRouter.post('/enroll', async (req, res) => {
             hostname: host,
             os: os || 'Unknown',
             osVersion: osVersion || '0.0.0',
+            ...(osBuild ? { osBuild: osBuild as string } : {}),
             arch: arch || 'x64',
             criticality: 2,
             group: 'default',
@@ -236,9 +244,10 @@ authRouter.get('/enroll', async (req, res) => {
 // Support POST /api/v1/enroll directly (when mounted at /api/v1/enroll) — wazuh-like one-liner
 authRouter.post('/', async (req, res) => {
   // Duplicate of /enroll for mount at /api/v1/enroll
-  const { enrollToken, csr, hostname, os, osVersion, arch, ipAddress } = req.body;
+  const { enrollToken, csr, hostname, os, osVersion, arch, ipAddress, osBuild } = req.body;
   if (!enrollToken || !csr) return res.status(400).json({ error: 'enrollToken and csr required' });
   if ([hostname, os, osVersion, arch].some(invalidEnrollField)) return res.status(400).json({ error: 'hostname/os/osVersion/arch must be non-empty strings (max 128 chars)' });
+  if (invalidOsBuildField(osBuild)) return res.status(400).json({ error: 'osBuild must be a string (max 128 chars)' });
   try {
     const payload: any = jwt.verify(enrollToken, ENROLL_SECRET);
     if (payload.scope !== 'enroll') return res.status(401).json({ error: 'Invalid enroll token scope' });
@@ -271,6 +280,7 @@ authRouter.post('/', async (req, res) => {
             hostname: host,
             os: os || 'Unknown',
             osVersion: osVersion || '0.0.0',
+            ...(osBuild ? { osBuild: osBuild as string } : {}),
             arch: arch || 'x64',
             criticality: 2,
             group: 'default',

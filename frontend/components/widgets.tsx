@@ -5,6 +5,102 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { EvidenceDiff as EvidenceDiffShared } from "./evidence-diff";
 import { useRole } from "./rbac";
+import { authHeaders } from "./auth";
+import { Button, Skeleton } from "./ui";
+
+const API = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1").replace(/\/$/, "");
+
+export function EolPosture() {
+  const router = useRouter();
+  const [summary, setSummary] = useState<any>(null);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState("");
+
+  function load() {
+    setLoading(true);
+    setLoadError("");
+    fetch(`${API}/lifecycle/summary`, { headers: authHeaders() })
+      .then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
+      .then(setSummary)
+      .catch(() => setLoadError("Failed to load lifecycle summary. Check the API and retry."))
+      .finally(() => setLoading(false));
+  }
+  useEffect(() => { load(); }, []);
+
+  // Zero EOL hosts → EmptyState (never fake zeros); the summary still reports
+  // the real fleet numbers for the sections below.
+  const pctEol = Number(summary?.fleetPctEol ?? 0);
+  const kevOnEol = Number(summary?.kevOnEol ?? 0);
+  const meanDays = Number(summary?.meanDaysPastEol ?? 0);
+  const coverage = Number(summary?.exceptionCoverage ?? 0);
+  return (
+    <div className="border border-[var(--border-default)] rounded-lg bg-[var(--bg-surface)] p-4 h-full flex flex-col" style={{ cursor: "pointer" }} onClick={() => router.push("/eol")} title="Open the Lifecycle page">
+      <div className="flex justify-between items-center">
+        <span className="text-sm font-semibold">OS LIFECYCLE</span>
+        <span className="mono text-xs text-text-muted">{summary?.generatedAt ? `as of ${new Date(summary.generatedAt).toLocaleString()}` : "fleet rollup"} • click to open</span>
+      </div>
+      {loading ? (
+        <div className="mt-3 space-y-2">
+          <Skeleton className="h-8 w-24" />
+          <Skeleton className="h-3 w-full" />
+          <Skeleton className="h-3 w-2/3" />
+        </div>
+      ) : loadError ? (
+        <div className="mt-3" onClick={e => e.stopPropagation()}>
+          <ErrorStateInline message={loadError} onRetry={load} />
+        </div>
+      ) : pctEol <= 0 && kevOnEol <= 0 && meanDays <= 0 && !(summary?.byState?.eol > 0) ? (
+        <EmptyStateCompact
+          title="No end-of-life hosts"
+          description="Every host in the fleet is still inside its vendor's support window — nothing needs an EOL exception."
+        />
+      ) : (
+        <>
+          <div className="mt-3 flex items-baseline gap-2">
+            <span className="display text-3xl font-bold">{pctEol}%</span>
+            <span className={`mono text-xs px-1.5 py-0.5 rounded ${kevOnEol > 0 ? "bg-[var(--danger)] text-white" : "bg-[var(--bg-code)] text-text-muted"}`}>{kevOnEol} KEV on EOL</span>
+          </div>
+          <div className="mono text-xs text-text-muted mt-1">{meanDays > 0 ? `mean ${meanDays} days past EOL` : "no days-past-EOL data"} • {Math.round(coverage * 100)}% EOL exceptions active</div>
+          <div className="mt-auto pt-3 grid grid-cols-3 gap-2 mono text-2xs text-text-secondary">
+            <div className="border border-[var(--border-default)] rounded bg-[var(--bg-app)] px-2 py-1.5">
+              <div className="text-[var(--danger)] font-bold">{summary?.byState?.eol ?? 0}</div>
+              <div>end of life</div>
+            </div>
+            <div className="border border-[var(--border-default)] rounded bg-[var(--bg-app)] px-2 py-1.5">
+              <div className="text-amber-600 dark:text-amber-400 font-bold">{(summary?.byState?.approaching_eol ?? 0) + (summary?.byState?.eol_grace ?? 0)}</div>
+              <div>EOL soon</div>
+            </div>
+            <div className="border border-[var(--border-default)] rounded bg-[var(--bg-app)] px-2 py-1.5">
+              <div className="text-accent font-bold">{summary?.byState?.supported ?? 0}</div>
+              <div>supported</div>
+            </div>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+function ErrorStateInline({ message, onRetry }: { message: string; onRetry: () => void }) {
+  return (
+    <div className="border border-danger/30 bg-danger/10 rounded-lg p-3 text-center space-y-2">
+      <div className="mono text-xs text-danger">{message}</div>
+      <Button variant="secondary" onClick={onRetry}>Retry</Button>
+    </div>
+  );
+}
+
+function EmptyStateCompact({ title, description }: { title: string; description: string }) {
+  return (
+    <div className="flex flex-col items-center justify-center py-8 px-4 text-center">
+      <div className="w-10 h-10 rounded-full bg-[var(--bg-code)] border border-[var(--border-default)] flex items-center justify-center mb-3">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--text-muted)" strokeWidth="1.5"><path strokeLinecap="round" strokeLinejoin="round" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>
+      </div>
+      <div className="text-sm font-medium text-text-primary">{title}</div>
+      <div className="text-xs text-text-secondary mt-1 max-w-sm">{description}</div>
+    </div>
+  );
+}
 
 export function KpiCard({ label, value, trend, accent, foot }: { label: string; value: string; trend: string; accent: string; foot: string }) {
   const accentClass = accent === "vermilion" ? "border-[var(--danger)]/50" : accent === "amber" ? "border-[var(--warning)]/40" : "border-[var(--accent)]/30";

@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Shell, PageHeader, Content } from "../components/shell";
 import { Button, Card, Stat, Badge, EmptyState, Skeleton, Meter, Segments, riskColor } from "../components/ui";
-import { RiskBurndown, KevCountdown, RemediationKanban, EvidenceDiff, SeverityMix, OsMix } from "../components/widgets";
+import { RiskBurndown, KevCountdown, RemediationKanban, EvidenceDiff, SeverityMix, OsMix, EolPosture } from "../components/widgets";
 import { EnrollWizard } from "../components/enroll-wizard";
 import { humanAction, humanStatus, timeAgo } from "../components/format";
 import { useAuth, authHeaders } from "../components/auth";
@@ -13,10 +13,10 @@ const API = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1").
 
 /* ── Widget layout: persisted per user in localStorage. Layout = 2-col grid, each
    widget knows its col span + collapsed state. Adjustable + dynamic. ───────── */
-type WidgetKey = "burndown" | "kev" | "kanban" | "evidence" | "findings" | "remediation" | "topvulns" | "hosts" | "deviceStatus" | "severityMix" | "osMix";
+type WidgetKey = "burndown" | "kev" | "kanban" | "evidence" | "findings" | "remediation" | "topvulns" | "hosts" | "deviceStatus" | "severityMix" | "osMix" | "eol";
 type WidgetCfg = { order: WidgetKey[]; hidden: WidgetKey[] };
 const DEFAULT_LAYOUT: WidgetCfg = {
-  order: ["findings", "deviceStatus", "burndown", "kev", "severityMix", "osMix", "kanban", "remediation", "topvulns", "hosts", "evidence"],
+  order: ["findings", "deviceStatus", "burndown", "kev", "severityMix", "osMix", "eol", "kanban", "remediation", "topvulns", "hosts", "evidence"],
   hidden: [],
 };
 function loadLayout(): WidgetCfg {
@@ -229,6 +229,7 @@ export default function Dashboard() {
     kev: { title: "KEV countdown", render: () => <KevCountdown findings={findings} /> },
     severityMix: { title: "Severity mix", render: () => <SeverityMix findings={findings} /> },
     osMix: { title: "OS mix", render: () => <OsMix devices={devices} /> },
+    eol: { title: "OS Lifecycle", render: () => <EolPosture /> },
     kanban: { title: "Remediation kanban", render: () => <RemediationKanban tasks={tasks} /> },
     remediation: {
       title: "Recent remediations",
@@ -413,9 +414,10 @@ export default function Dashboard() {
         )}
 
         {/* Widget grid — two columns, wide widgets span both.
-            Device status is hidden while the fleet is empty (nothing to show). */}
+            Device status and the EOL posture are hidden while the fleet is
+            empty (nothing to show). */}
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-stretch">
-          {layout.order.filter((k: any) => !layout.hidden.includes(k) && !(k === "deviceStatus" && fleetEmpty)).map((k: any) => {
+          {layout.order.filter((k: any) => !layout.hidden.includes(k) && !(k === "deviceStatus" && fleetEmpty) && !(k === "eol" && fleetEmpty)).map((k: any) => {
             const w = widgets[k as any];
             if (!w) return null;
             const cls = (w as any).span2 ? "lg:col-span-2" : "";
