@@ -10,6 +10,22 @@ import { useRole } from "../../components/rbac";
 
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
 
+function ErrorState({ message, onRetry }: { message: string; onRetry: () => void }) {
+  return (
+    <div className="border border-danger/30 bg-danger/10 rounded-lg p-4 text-center space-y-2">
+      <div className="mono text-xs text-danger">{message}</div>
+      <Button variant="secondary" onClick={onRetry}>Retry</Button>
+    </div>
+  );
+}
+
+function normalizeTier(raw: string): string {
+  const v = raw.trim().toUpperCase();
+  if (/^[1-5]$/.test(v)) return `T${v}`;
+  if (/^T[1-5]$/.test(v)) return v;
+  return raw;
+}
+
 export default function DevicesPage() {
   const { can } = useRole();
   const canDelete = can("delete_device");
@@ -18,6 +34,8 @@ export default function DevicesPage() {
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(12);
   const [showEnroll, setShowEnroll] = useState(false);
+  const [search, setSearch] = useState("");
+  const [loadError, setLoadError] = useState("");
   // Deep links from dashboard OS-mix donut / tier bars: /devices?os=Linux&tier=T4
   const [osFilter, setOsFilter] = useState("");
   const [tierFilter, setTierFilter] = useState("");
@@ -25,17 +43,25 @@ export default function DevicesPage() {
     try {
       const p = new URLSearchParams(window.location.search);
       setOsFilter(p.get("os") || "");
-      setTierFilter(p.get("tier") || "");
+      setTierFilter(normalizeTier(p.get("tier") || ""));
     } catch {}
   }, []);
   function refresh() {
+    setLoadError("");
     const t = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
     fetch(`${API}/devices`, { headers: t ? { Authorization: `Bearer ${t}` } : {} })
-      .then(r => r.json()).then(d => { setDevices(d.devices || []); setLoading(false); }).catch(() => setLoading(false));
+      .then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
+      .then(d => { setDevices(d.devices || []); setLoading(false); })
+      .catch(() => { setLoadError("Failed to load hosts. Check the API and retry."); setLoading(false); });
   }
   useEffect(() => {
     refresh();
   }, []);
+
+  // reset to page 1 whenever filters change
+  useEffect(() => {
+    setPage(1);
+  }, [osFilter, tierFilter, search]);
 
   const osMatches = (d: any) => {
     if (!osFilter) return true;
@@ -45,7 +71,13 @@ export default function DevicesPage() {
     if (want === "windows") return os.includes("win");
     return want === "other" ? !(os.includes("lin") || os.includes("win")) : os.includes(want);
   };
-  const filtered = devices.filter(d => osMatches(d) && (!tierFilter || `T${d.criticality}` === tierFilter));
+  const filtered = devices.filter(d =>
+    osMatches(d) &&
+    (!tierFilter || normalizeTier(`T${d.criticality}`) === normalizeTier(tierFilter) || `T${d.criticality}` === tierFilter) &&
+    (!search.trim() || String(d?.hostname || "").toLowerCase().includes(search.trim().toLowerCase()))
+  );
+  const hasFilters = Boolean(osFilter || tierFilter || search.trim());
+  function clearFilters() { setOsFilter(""); setTierFilter(""); setSearch(""); }
   const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
   const safePage = Math.min(Math.max(1, page), totalPages);
   const paged = filtered.slice((safePage - 1) * pageSize, safePage * pageSize);
@@ -53,7 +85,12 @@ export default function DevicesPage() {
   return (
     <Shell active="/devices">
       <PageHeader title="Devices" subtitle="Managed hosts running the VMR agent"
-        actions={<Button variant="secondary" onClick={() => setShowEnroll(s => !s)}>{showEnroll ? "Hide enrollment" : "＋ Enroll new host"}</Button>} />
+        actions={
+          <div className="flex items-center gap-2">
+            <Button variant="secondary" onClick={() => { setLoading(true); refresh(); }}>Refresh</Button>
+            <Button variant="secondary" onClick={() => setShowEnroll(s => !s)}>{showEnroll ? "Hide enrollment" : "＋ Enroll new host"}</Button>
+          </div>
+        } />
       <Content>
         {showEnroll && (
           <Card title="Enroll new host" subtitle="Pick the server address the new agent can reach, then run one command on it">
@@ -61,20 +98,41 @@ export default function DevicesPage() {
           </Card>
         )}
         {loading ? <div className="space-y-2">{[...Array(4)].map((_, i) => <Skeleton key={i} className="h-12" />)}</div>
-        : devices.length === 0 ? (
+        : (loadError && devices.length === 0) ? (
+          <ErrorState message={loadError} onRetry={() => { setLoading(true); refresh(); }} />
+        ) : devices.length === 0 ? (
           <Card><EmptyState icon="M9 3v2m6-2v2M9 19v2m6-2v2M5 9H3m2 6H3m18-6h-2m-2 6h2M7 19h10a2 2 0 002-2V7a2 2 0 00-2-2H7a2 2 0 00-2 2v10a2 2 0 002 2zM9 9h6v6H9z"
             title="No devices" description="Install the VMR agent on your hosts. Use the enrollment wizard on the dashboard to get started."
             action={<Link href="/"><Button variant="primary">Go to enrollment wizard</Button></Link>} /></Card>
         ) : (
           <>
-          {(osFilter || tierFilter) && (
-            <div className="flex items-center gap-2 mono text-xs mb-2">
-              <span className="text-text-muted">Filtered by:</span>
-              {osFilter && <button onClick={() => setOsFilter("")} className="bg-[var(--bg-code)] border border-[var(--border-default)] rounded px-2 py-0.5 text-text-primary hover:border-vermilion" title="Clear OS filter">{osFilter} ✕</button>}
-              {tierFilter && <button onClick={() => setTierFilter("")} className="bg-[var(--bg-code)] border border-[var(--border-default)] rounded px-2 py-0.5 text-text-primary hover:border-vermilion" title="Clear tier filter">{tierFilter} ✕</button>}
-              <span className="text-text-muted">{filtered.length} of {devices.length} hosts</span>
+          <Card padding="p-3">
+            <div className="flex flex-wrap gap-4 items-end">
+              <div className="flex-1 min-w-[180px]">
+                <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Search hostname</label>
+                <input
+                  value={search}
+                  onChange={e => setSearch(e.target.value)}
+                  placeholder="Filter by hostname…"
+                  className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary placeholder:text-text-muted focus:border-accent outline-none"
+                />
+              </div>
+              {(osFilter || tierFilter) && (
+                <div className="flex items-center gap-2 mono text-xs">
+                  <span className="text-text-muted">Filtered by:</span>
+                  {osFilter && <button onClick={() => setOsFilter("")} className="bg-[var(--bg-code)] border border-[var(--border-default)] rounded px-2 py-0.5 text-text-primary hover:border-vermilion" title="Clear OS filter">{osFilter} ✕</button>}
+                  {tierFilter && <button onClick={() => setTierFilter("")} className="bg-[var(--bg-code)] border border-[var(--border-default)] rounded px-2 py-0.5 text-text-primary hover:border-vermilion" title="Clear tier filter">{tierFilter} ✕</button>}
+                  <span className="text-text-muted">{filtered.length} of {devices.length} hosts</span>
+                </div>
+              )}
             </div>
-          )}
+          </Card>
+          {filtered.length === 0 ? (
+            <Card><EmptyState icon="M9 3v2m6-2v2M9 19v2m6-2v2M5 9H3m2 6H3m18-6h-2m-2 6h2M7 19h10a2 2 0 002-2V7a2 2 0 00-2-2H7a2 2 0 00-2 2v10a2 2 0 002 2zM9 9h6v6H9z"
+              title="No hosts match"
+              description={hasFilters ? "No hosts match the current filters." : "No hosts to show."}
+              action={hasFilters ? <Button variant="secondary" onClick={clearFilters}>Clear filters</Button> : undefined} /></Card>
+          ) : (
           <Card padding="p-0">
             <div className="overflow-auto">
               <table className="data-table">
@@ -111,6 +169,7 @@ export default function DevicesPage() {
               />
             </div>
           </Card>
+          )}
           </>
         )}
       </Content>

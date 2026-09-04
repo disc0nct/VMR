@@ -17,7 +17,7 @@ What it does (all Windows-native):
 1. `npm install` (root + backend + frontend) — no Linux
 2. SQLite at `backend/prisma/dev.db` via `prisma/schema.sqlite.prisma` (no postgres, no docker)
 3. `npx prisma migrate` + `npx tsx src/seed.ts` (default tenant + RBAC users + policies; CVE catalog is scanner-built only — no seeded vulns, no demo hosts)
-4. `npx tsc` + `next build` (11 routes)
+4. `npx tsc` + `next build` (12 routes)
 5. Starts **backend** `http://localhost:3001/health` and **frontend** `http://localhost:3000` in two new CMD windows
 
 **Verify (in a new PowerShell):**
@@ -53,7 +53,7 @@ Default logins (seed):
 ## API (on-prem)
 - POST /api/v1/auth/login (MFA-aware: totpCode when enabled) / logout (token revoked)
 - POST /api/v1/auth/mfa/setup → mfa/enable → mfa/disable
-- POST /api/v1/enroll-token (generate OTK) → POST /api/v1/enroll {otk, csr} → real X.509 device cert
+- POST /api/v1/auth/enroll-token (generate OTK) → POST /api/v1/auth/enroll {otk, csr} (alias POST /api/v1/enroll) → real X.509 device cert
 - POST /api/v1/agents/:id/heartbeat?wait=25000 → commands[] (long-poll, sub-second push)
 - POST /api/v1/agents/:id/inventory (triggers alias-correlation → findings + auto-remediation policy check)
 - GET /api/v1/findings?kev=true&risk_min=90
@@ -97,7 +97,7 @@ Real execution: Windows `wusa/winget/reg/netsh/sc`, Linux `apt/dnf/systemctl/ufw
 
 Matrix exécutée dans `backend/tests/e2e/t01-t10.e2e.test.ts` (10/10, single file, supertest + bearer helpers):
 
-- **T01 Linux detection** — `openssl 3.0.2` → `CVE-2024-4603` KEV 9.8
+- **T01 Linux detection** — `openssl 3.0.2` → `CVE-2099-00463` (reserved test fixture, formerly cited as CVE-2024-4603) KEV 9.8
 - **T02 Windows detection** — `KB5034441` via `trivy fixed`
 - **T03 Priorisation** — `risk ≥90` + `slaDue 1d` (KEV)
 - **T04/T05 Patch** — `pkg_update`/`patch_install` → `success` + version bump

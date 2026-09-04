@@ -14,7 +14,6 @@ agent/collector/venv
 agent/supervisor/bin
 agent/supervisor/vmr-agent.exe
 agent/dist/
-backend/prisma/migrations
 backend/prisma/dev.db
 backend/prisma/dev.db-journal
 backend/prisma/dev.db-wal
@@ -30,3 +29,4 @@ dump.rdb
 frontend/dump.rdb
 data/
 tmp_*.txt
+backend/backups/

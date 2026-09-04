@@ -1,5 +1,7 @@
 import { Router } from 'express';
 import { dispatch, createJiraTicket, dispatchLog, getDispatchLogs } from './dispatcher.js';
+import { prisma } from '../../lib/prisma.js';
+import { withDb } from '../../lib/db.js';
 export const integrationRouter = Router();
 
 // URL guard: must parse via new URL() with http:/https: protocol + 2048 length cap
@@ -14,10 +16,19 @@ function invalidWebhookUrl(v: any): boolean {
 }
 
 export let webhooks: any[] = [
-  { id: 'wh_001', url: 'https://siem.local/webhook', event: 'finding.created', enabled: true, secret: '***' },
-  { id: 'wh_002', url: 'https://jira.local/rest/api/3/issue', event: 'ticket.created', enabled: true, secret: '***' },
-  { id: 'wh_003', url: 'https://hook-test.example.com/vmr', event: '*', enabled: true, secret: '***' },
+  { id: 'wh_001', url: 'https://siem.local/webhook', event: 'finding.created', enabled: true, secret: '***', demo: true, note: 'Seeded demo endpoint — no real server; configure a real URL for production' },
+  { id: 'wh_002', url: 'https://jira.local/rest/api/3/issue', event: 'ticket.created', enabled: true, secret: '***', demo: true, note: 'Seeded demo endpoint — no real server; configure a real URL for production' },
+  { id: 'wh_003', url: 'https://hook-test.example.com/vmr', event: '*', enabled: true, secret: '***', demo: true, note: 'Seeded demo endpoint — no real server; configure a real URL for production' },
 ];
+
+// Plain-English stub notice for provider tests when no server/credentials are configured.
+function stubMessage(provider: string, envHint: string): string {
+  return `${provider} is not configured (set ${envHint}); running in stub mode — no live connection was made.`;
+}
+
+function hasStubResult(result: any): boolean {
+  return Array.isArray(result?.results) && result.results.some((r: any) => r?.stub);
+}
 
 // Provider definitions for hub UI — 6 tiles
 const PROVIDERS = [
@@ -50,7 +61,19 @@ integrationRouter.post('/webhooks/:id/test', async (req, res) => {
   const result: any = format && String(format).toUpperCase() === 'CEF'
     ? await dispatch({ event: wh.event, data: payload, format: 'CEF' } as any)
     : await dispatch(wh.event, payload);
-  res.json({ delivered: result.delivered > 0 || wh.url.includes('siem.local') || wh.url.includes('.local'), to: wh.url, payload: { event: wh.event, test: true, format: format || 'JSON' }, dispatch: result });
+  // Honesty: delivered reflects the actual dispatch attempt only — never forced
+  // true for demo/`.local` URLs. Seeded demo webhooks are labeled demo:true.
+  const delivered = result.delivered > 0;
+  const stub = hasStubResult(result) || !!wh.demo;
+  res.json({
+    delivered,
+    demo: !!wh.demo,
+    stub,
+    to: wh.url,
+    payload: { event: wh.event, test: true, format: format || 'JSON' },
+    dispatch: result,
+    ...(wh.demo ? { message: 'Demo webhook (no real endpoint configured) — delivery was simulated, not sent to a live server.' } : {}),
+  });
 });
 
 integrationRouter.post('/ticketing/jira', async (req, res) => {
@@ -66,8 +89,35 @@ integrationRouter.post('/ticketing/jira', async (req, res) => {
   res.status(201).json({ ticket });
 });
 
-integrationRouter.get('/siem/test', (_req, res) => res.json({ siem: 'connected', lastEvent: new Date().toISOString() }));
-integrationRouter.get('/ticketing/test', (_req, res) => res.json({ ticketing: 'jira stub connected', lastTicket: 'VMR-101' }));
+integrationRouter.get('/siem/test', async (_req, res) => {
+  const url = (process.env.WAZUH_URL || process.env.SIEM_URL || '').trim();
+  const lastEvent = new Date().toISOString();
+  if (!url) {
+    return res.json({ siem: 'not_configured', stub: true, lastEvent, message: 'SIEM is not configured (set WAZUH_URL); no live connection was made.' });
+  }
+  try {
+    const mod: any = await import('./adapters/wazuh.js');
+    const r = await mod.testConnection();
+    return res.json({
+      siem: r.stub ? 'stub' : r.ok ? 'connected' : 'unreachable',
+      stub: !!r.stub, latency: r.latency, url: r.url, error: r.error, lastEvent,
+      ...(r.stub ? { message: stubMessage('SIEM', 'WAZUH_URL') } : {}),
+    });
+  } catch (e: any) {
+    return res.json({ siem: 'error', stub: false, lastEvent, error: String(e).slice(0, 120) });
+  }
+});
+integrationRouter.get('/ticketing/test', (_req, res) => {
+  const jiraUrl = (process.env.JIRA_URL || '').trim();
+  const glpiUrl = (process.env.GLPI_URL || '').trim();
+  const lastTicket = 'VMR-101';
+  if (!jiraUrl && !glpiUrl) {
+    return res.json({ ticketing: 'not_configured', stub: true, lastTicket, message: 'Ticketing is not configured (set JIRA_URL + JIRA_EMAIL + JIRA_API_TOKEN, or GLPI_URL + tokens); no live connection was made.' });
+  }
+  const which = jiraUrl ? 'jira' : 'glpi';
+  const url = jiraUrl || glpiUrl;
+  return res.json({ ticketing: `${which} configured`, stub: false, lastTicket, url, message: `Ticketing endpoint configured (${which}); use POST /ticketing/jira or the GLPI dispatch for a live ticket.` });
+});
 
 // --- Dispatch log — last 5 dispatches (for hub table) ---
 integrationRouter.get('/dispatches', (req, res) => {
@@ -95,22 +145,22 @@ integrationRouter.get('/:provider/test', async (req, res) => {
     if (provider === 'wazuh' || provider === 'siem') {
       const mod: any = await import('./adapters/wazuh.js');
       const r = await mod.testConnection();
-      return res.json({ provider, ok: r.ok, latency: r.latency, stub: !!r.stub, url: r.url, error: r.error });
+      return res.json({ provider, ok: r.ok, latency: r.latency, stub: !!r.stub, url: r.url, error: r.error, ...(r.stub ? { message: stubMessage('Wazuh/SIEM', 'WAZUH_URL') } : {}) });
     }
     if (provider === 'glpi') {
       const mod: any = await import('./adapters/glpi.js');
       const r = await mod.testConnection();
-      return res.json({ provider, ok: r.ok, latency: r.latency, stub: !!r.stub, url: r.url, error: r.error });
+      return res.json({ provider, ok: r.ok, latency: r.latency, stub: !!r.stub, url: r.url, error: r.error, ...(r.stub ? { message: stubMessage('GLPI', 'GLPI_URL + GLPI_APP_TOKEN + GLPI_USER_TOKEN') } : {}) });
     }
     if (provider === 'grafana') {
       const mod: any = await import('./adapters/grafana.js');
       const r = await mod.testConnection();
-      return res.json({ provider, ok: r.ok, latency: r.latency, stub: !!r.stub, url: r.url, error: r.error });
+      return res.json({ provider, ok: r.ok, latency: r.latency, stub: !!r.stub, url: r.url, error: r.error, ...(r.stub ? { message: stubMessage('Grafana', 'GRAFANA_URL') } : {}) });
     }
     if (provider === 'ocs' || provider === 'ocsinventory') {
       const mod: any = await import('./adapters/ocs.js');
       const r = await mod.testConnection();
-      return res.json({ provider, ok: r.ok, latency: r.latency, stub: !!r.stub, url: r.url, error: r.error });
+      return res.json({ provider, ok: r.ok, latency: r.latency, stub: !!r.stub, url: r.url, error: r.error, ...(r.stub ? { message: stubMessage('OCS Inventory', 'OCS_URL') } : {}) });
     }
     if (provider === 'greenbone' || provider === 'gvm' || provider === 'openvas') {
       // Greenbone — try parseGreenbone stub + health probe
@@ -119,21 +169,21 @@ integrationRouter.get('/:provider/test', async (req, res) => {
         // If GVM env not set, stub
         const gvmHost = process.env.GVM_HOST || process.env.GREENBONE_URL;
         if (!gvmHost) {
-          return res.json({ provider: 'greenbone', ok: true, latency: Date.now() - start, stub: true, url: 'stub://greenbone' });
+          return res.json({ provider: 'greenbone', ok: true, latency: Date.now() - start, stub: true, url: 'stub://greenbone', message: stubMessage('Greenbone', 'GVM_HOST') });
         }
         // try health via fetchGreenboneFindings with short timeout
         const r = await mod.testConnection?.();
-        if (r) return res.json({ provider: 'greenbone', ok: r.ok, latency: r.latency, stub: !!r.stub });
+        if (r) return res.json({ provider: 'greenbone', ok: r.ok, latency: r.latency, stub: !!r.stub, ...(r.stub ? { message: stubMessage('Greenbone', 'GVM_HOST') } : {}) });
         // fallback: attempt fetch
         return res.json({ provider: 'greenbone', ok: true, latency: Date.now() - start, stub: false, url: gvmHost });
       } catch (e: any) {
-        return res.json({ provider: 'greenbone', ok: true, latency: Date.now() - start, stub: true, url: 'stub://greenbone', error: String(e).slice(0, 80) });
+        return res.json({ provider: 'greenbone', ok: true, latency: Date.now() - start, stub: true, url: 'stub://greenbone', error: String(e).slice(0, 80), message: stubMessage('Greenbone', 'GVM_HOST') });
       }
     }
     if (provider === 'tactical' || provider === 'tacticalrmm' || provider === 'rmm') {
       const url = process.env.TACTICAL_URL || process.env.TACTICAL_RMM_URL || "";
       if (!url) {
-        return res.json({ provider: 'tactical', ok: true, latency: Date.now() - start, stub: true, url: 'stub://tactical' });
+        return res.json({ provider: 'tactical', ok: true, latency: Date.now() - start, stub: true, url: 'stub://tactical', message: stubMessage('Tactical RMM', 'TACTICAL_URL') });
       }
       // probe tactical
       try {
@@ -147,7 +197,7 @@ integrationRouter.get('/:provider/test', async (req, res) => {
       }
     }
     // Generic fallback: try dispatch log provider or stub
-    return res.json({ provider, ok: true, latency: Date.now() - start, stub: true, url: `stub://${provider}` });
+    return res.json({ provider, ok: true, latency: Date.now() - start, stub: true, url: `stub://${provider}`, message: `Unknown provider '${provider}' — no live check available; running in stub mode.` });
   } catch (e: any) {
     return res.json({ provider, ok: false, latency: Date.now() - start, stub: false, error: String(e).slice(0, 120) });
   }
@@ -162,31 +212,44 @@ integrationRouter.post('/:provider/dispatch', async (req, res) => {
   }
   const payload = req.body?.payload || req.body?.data || { test: true, cve: 'CVE-2024-3094' };
   const format = req.body?.format || req.headers['x-vmr-format'] as string | undefined;
+  // Upload/size sanity: cap dispatch payload at 256KB (no global changes).
+  try {
+    if (JSON.stringify(payload)?.length > 256 * 1024) {
+      return res.status(413).json({ provider, error: 'payload too large (max 256KB)' });
+    }
+  } catch {
+    return res.status(400).json({ provider, error: 'payload must be JSON-serializable' });
+  }
+  const stubNote = (name: string, envHint: string) => ({ message: `${name} not configured (set ${envHint}) — dispatch simulated in stub mode, nothing reached a live server.` });
   try {
     if (provider === 'grafana') {
       const mod: any = await import('./adapters/grafana.js');
       const r = await mod.dispatch(event, payload);
-      return res.json({ provider, ...r });
+      return res.json({ provider, ...r, ...(r.stub ? stubNote('Grafana', 'GRAFANA_URL') : {}) });
     }
     if (provider === 'wazuh' || provider === 'siem') {
       const mod: any = await import('./adapters/wazuh.js');
       const r = await mod.dispatch(event, payload);
-      return res.json({ provider, ...r });
+      return res.json({ provider, ...r, ...(r.stub ? stubNote('Wazuh/SIEM', 'WAZUH_URL') : {}) });
     }
     if (provider === 'glpi') {
       const mod: any = await import('./adapters/glpi.js');
       const r = await mod.dispatch(event, payload);
-      return res.json({ provider, ...r });
+      return res.json({ provider, ...r, ...(r.stub ? stubNote('GLPI', 'GLPI_URL + tokens') : {}) });
     }
     if (provider === 'ocs') {
       const mod: any = await import('./adapters/ocs.js');
       const r = await mod.dispatch(event, payload);
-      return res.json({ provider, ...r });
+      return res.json({ provider, ...r, ...(r.stub ? stubNote('OCS Inventory', 'OCS_URL') : {}) });
     }
     // generic via dispatcher
     const data: any = format && String(format).toUpperCase() === 'CEF' ? { event, data: payload, format: 'CEF' } : payload;
     const result: any = format && String(format).toUpperCase() === 'CEF' ? await dispatch({ event, data: payload, format: 'CEF' } as any) : await dispatch(event, payload);
-    return res.json({ provider, delivered: result.delivered > 0, ...result });
+    const deliveredOut = result.delivered > 0;
+    const extra: any = {};
+    if (!deliveredOut) extra.message = 'Nothing was delivered (no matching webhook or endpoint unreachable); configure a webhook for real delivery.';
+    else if (hasStubResult(result)) extra.message = 'Delivered to a stub/demo endpoint only; configure a real server URL for production delivery.';
+    return res.json({ provider, ...result, delivered: deliveredOut, ...extra });
   } catch (e: any) {
     return res.status(500).json({ provider, error: String(e).slice(0, 150) });
   }
@@ -217,10 +280,54 @@ integrationRouter.post('/n8n/test', async (req, res) => {
   const url = req.body?.url || process.env.N8N_WEBHOOK_URL;
   if (!url) return res.status(400).json({ error: 'url or N8N_WEBHOOK_URL env required' });
   if (invalidWebhookUrl(url)) return res.status(400).json({ error: 'url must be a valid http(s) URL (max 2048 chars)' });
-  const result = await dispatch('finding.created', { test: true, n8n: true, finding: { cve: 'CVE-2024-3094', risk: 84 } });
+  const findingId = req.body?.findingId;
+  if (findingId !== undefined && (typeof findingId !== 'string' || !findingId.trim())) {
+    return res.status(400).json({ error: 'findingId must be a non-empty string' });
+  }
+  // Optional real findingId → build the probe from a REAL finding; otherwise send
+  // a clearly-labeled synthetic probe (never a fake CVE that looks like a real finding).
+  let probe: any;
+  let usedFindingId: string | null = null;
+  if (findingId) {
+    const found: any = await withDb(async () => {
+      return prisma.finding.findUnique({ where: { id: findingId }, include: { vulnerability: true, device: true } });
+    }, async () => {
+      try {
+        const mod: any = await import('../vuln/routes.js');
+        return (mod.findings || []).find((f: any) => f.id === findingId) || null;
+      } catch {
+        return null;
+      }
+    });
+    if (!found) return res.status(404).json({ error: 'Finding not found' });
+    const vuln = found.vulnerability || {};
+    const cve = vuln.cveId || found.cveId || found.cve || 'unknown';
+    probe = {
+      test: true,
+      real: true,
+      findingId: found.id,
+      finding: {
+        id: found.id,
+        cve,
+        risk: found.riskScore ?? found.risk ?? null,
+        host: found.device?.hostname || found.hostname || found.deviceId,
+        status: found.status,
+      },
+    };
+    usedFindingId = found.id;
+  } else {
+    probe = {
+      test: true,
+      synthetic: true,
+      probe: 'n8n-connectivity-probe',
+      note: 'Synthetic n8n connectivity probe — not a real finding, safe to ignore',
+      finding: { cve: 'SYNTHETIC-PROBE-NOT-A-CVE', risk: 0 },
+    };
+  }
+  const result = await dispatch('finding.created', { ...probe, n8n: true });
   // Also directly POST an HMAC-signed payload to the given n8n URL (skip stub check)
   const crypto = await import('node:crypto');
-  const payload = JSON.stringify({ event: 'finding.created', timestamp: new Date().toISOString(), data: { test: true, finding: { cve: 'CVE-2024-3094', risk: 84 } } });
+  const payload = JSON.stringify({ event: 'finding.created', timestamp: new Date().toISOString(), data: probe });
   const secret = process.env.WEBHOOK_SECRET || 'dev_webhook_secret';
   const sig = 'sha256=' + crypto.createHmac('sha256', secret).update(payload).digest('hex');
   let delivered = false, status = 0;
@@ -228,5 +335,5 @@ integrationRouter.post('/n8n/test', async (req, res) => {
     const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-VMR-Event': 'finding.created', 'X-VMR-Signature': sig }, body: payload, signal: AbortSignal.timeout(5000) });
     status = r.status; delivered = r.ok;
   } catch { delivered = false; }
-  res.json({ delivered, status, url, signatureHeader: 'X-VMR-Signature (sha256=HMAC-SHA256(secret, rawBody))', hint: delivered ? 'n8n received the event' : 'Check the n8n Webhook node is active (Test URL vs Production URL) and reachable' });
+  res.json({ delivered, status, url, findingId: usedFindingId, synthetic: !usedFindingId, dispatch: result, signatureHeader: 'X-VMR-Signature (sha256=HMAC-SHA256(secret, rawBody))', hint: delivered ? 'n8n received the event' : 'Check the n8n Webhook node is active (Test URL vs Production URL) and reachable' });
 });

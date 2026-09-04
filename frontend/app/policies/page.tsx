@@ -22,13 +22,35 @@ export default function PoliciesPage() {
   // auto_remediate granular controls
   const [kevTwoApprovals, setKevTwoApprovals] = useState(true);
   const [riskThreshold, setRiskThreshold] = useState(90);
-  const { can } = useRole();
+  const [policiesLoading, setPoliciesLoading] = useState(true);
+  const [scans, setScans] = useState<any[]>([]);
+  const [scansLoading, setScansLoading] = useState(true);
+  const [scansError, setScansError] = useState("");
+  const [pendingDelete, setPendingDelete] = useState<{ id: string; name: string } | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const { can, is, role } = useRole();
   const canCreate = can("create_policy");
   const canDelete = can("delete_policy");
+  // PUT /settings is SuperAdmin-only server-side (settings/routes.ts) — gate the
+  // global auto-remediation switch in UI too, not just via the 403 message.
+  const canAutoRem = is("SuperAdmin");
+  const roleLabel = role || "not signed in";
 
   function load() {
-    fetch(`${API}/policies`).then(r => r.json()).then(d => setPolicies(d.policies || [])).catch(() => setMsg("Cannot reach API"));
+    setPoliciesLoading(true);
+    fetch(`${API}/policies`).then(r => r.json()).then(d => setPolicies(d.policies || [])).catch(() => setMsg("Cannot reach API")).finally(() => setPoliciesLoading(false));
     fetch(`${API}/settings`, { headers: { Authorization: `Bearer ${localStorage.getItem("vmr_token")}` } }).then(r => r.json()).then(d => { if (d.settings) setAutoRem(d.settings.auto_remediation_enabled === "true"); setAutoRemLoading(false); }).catch(() => setAutoRemLoading(false));
+    loadScans();
+  }
+
+  function loadScans() {
+    setScansLoading(true);
+    setScansError("");
+    // GET /scans → { scans: [{ id, deviceId, status, startedAt, finishedAt, reportHash }] }
+    fetch(`${API}/scans`).then(r => r.json()).then(d => {
+      const list = d.scans || d.logs || [];
+      setScans(Array.isArray(list) ? list : []);
+    }).catch(() => setScansError("Cannot reach API")).finally(() => setScansLoading(false));
   }
   useEffect(load, []);
 
@@ -69,11 +91,21 @@ export default function PoliciesPage() {
   }, [config]);
 
   async function toggleAutoRem() {
+    if (!canAutoRem) { setAutoRemMsg(`Requires SuperAdmin — you are ${roleLabel}`); setTimeout(() => setAutoRemMsg(""), 3000); return; }
     const newVal = !autoRem;
     setAutoRem(newVal);
     const t = localStorage.getItem("vmr_token");
-    const r = await fetch(`${API}/settings`, { method: "PUT", headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) }, body: JSON.stringify({ key: "auto_remediation_enabled", value: newVal ? "true" : "false" }) });
-    if (!r.ok) { setAutoRem(!newVal); setAutoRemMsg("Failed — requires SuperAdmin"); }
+    let r: Response | null = null;
+    try {
+      r = await fetch(`${API}/settings`, { method: "PUT", headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) }, body: JSON.stringify({ key: "auto_remediation_enabled", value: newVal ? "true" : "false" }) });
+    } catch { r = null; }
+    if (!r) { setAutoRem(!newVal); setAutoRemMsg("Network error — cannot reach API"); }
+    else if (!r.ok) {
+      setAutoRem(!newVal);
+      let detail = "";
+      try { const j = await r.json(); detail = typeof j.error === "string" ? j.error : JSON.stringify(j.error).slice(0, 100); } catch {}
+      setAutoRemMsg(r.status === 401 || r.status === 403 ? `Failed (${r.status}) — requires SuperAdmin${detail ? `: ${detail}` : ""}` : `Failed (${r.status})${detail ? `: ${detail}` : ""}`);
+    }
     else setAutoRemMsg(`Auto-remediation ${newVal ? "ENABLED" : "DISABLED"}`);
     setTimeout(() => setAutoRemMsg(""), 3000);
   }
@@ -92,15 +124,39 @@ export default function PoliciesPage() {
     setCreating(false);
   }
   async function toggle(p: any) {
+    if (!canCreate) { setMsg(`Requires Operator role to toggle policies — you are ${roleLabel}`); return; }
     const t = localStorage.getItem("vmr_token");
-    const r = await fetch(`${API}/policies/${p.id}`, { method: "PATCH", headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) }, body: JSON.stringify({ enabled: !p.enabled }) });
+    let r: Response | null = null;
+    try {
+      r = await fetch(`${API}/policies/${p.id}`, { method: "PATCH", headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) }, body: JSON.stringify({ enabled: !p.enabled }) });
+    } catch { r = null; }
+    if (!r) { setMsg("Network error — cannot reach API"); return; }
     if (r.ok) load();
+    else {
+      let detail = "";
+      try { const j = await r.json(); detail = typeof j.error === "string" ? j.error : JSON.stringify(j.error).slice(0, 100); } catch {}
+      setMsg(`Toggle failed (${r.status})${detail ? `: ${detail}` : ""}`);
+    }
   }
-  async function del(id: string, name: string) {
-    if (!confirm(`Delete policy "${name}"?`)) return;
+  async function confirmDelete() {
+    if (!pendingDelete) return;
+    if (!canDelete) { setMsg(`Requires SuperAdmin role to delete policies — you are ${roleLabel}`); setPendingDelete(null); return; }
+    const { id, name } = pendingDelete;
+    setDeleting(true);
     const t = localStorage.getItem("vmr_token");
-    const r = await fetch(`${API}/policies/${id}`, { method: "DELETE", headers: t ? { Authorization: `Bearer ${t}` } : {} });
+    let r: Response | null = null;
+    try {
+      r = await fetch(`${API}/policies/${id}`, { method: "DELETE", headers: t ? { Authorization: `Bearer ${t}` } : {} });
+    } catch { r = null; }
+    setDeleting(false);
+    setPendingDelete(null);
+    if (!r) { setMsg("Network error — cannot reach API"); return; }
     if (r.ok) { setMsg(`Deleted "${name}"`); load(); }
+    else {
+      let detail = "";
+      try { const j = await r.json(); detail = typeof j.error === "string" ? j.error : JSON.stringify(j.error).slice(0, 100); } catch {}
+      setMsg(`Delete failed (${r.status})${detail ? `: ${detail}` : ""}`);
+    }
   }
 
   return (
@@ -113,12 +169,15 @@ export default function PoliciesPage() {
             <p className="text-xs text-text-secondary max-w-lg">When <b>ON</b>, agents execute package updates automatically based on the <span className="mono text-accent">auto_remediate</span> policy threshold. When <b>OFF</b>, findings are stored and you approve each remediation manually in the <Link href="/remediations" className="text-accent hover:underline font-medium">Remediations queue</Link>.</p>
             <div className="flex items-center gap-3">
               <Badge variant={autoRem ? "success" : "neutral"}>{autoRemLoading ? "…" : autoRem ? "ON" : "OFF"}</Badge>
-              <button onClick={toggleAutoRem} disabled={autoRemLoading} role="switch" aria-checked={autoRem}
-                className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors ${autoRem ? "bg-accent" : "bg-[var(--border-strong)]"}`}>
-                <span className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${autoRem ? "translate-x-[18px]" : "translate-x-[3px]"}`} />
-              </button>
+              <span title={canAutoRem ? "Toggle global auto-remediation" : `Requires SuperAdmin — you are ${roleLabel}`}>
+                <button onClick={toggleAutoRem} disabled={autoRemLoading || !canAutoRem} role="switch" aria-checked={autoRem}
+                  className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${autoRem ? "bg-accent" : "bg-[var(--border-strong)]"}`}>
+                  <span className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${autoRem ? "translate-x-[18px]" : "translate-x-[3px]"}`} />
+                </button>
+              </span>
             </div>
           </div>
+          {!canAutoRem && !autoRemLoading && <div className="text-2xs text-text-muted mt-2">Requires SuperAdmin to change — you are {roleLabel}.</div>}
           {autoRem && <div className="text-2xs text-amber-600 dark:text-amber-400 bg-amber-500/10 border border-amber-500/20 rounded px-2 py-1 mt-2">⚠ Active — agents will execute package updates. Ensure maintenance windows and rollback are configured.</div>}
           {autoRemMsg && <div className="text-2xs text-text-secondary mt-2">{autoRemMsg}</div>}
         </Card>
@@ -165,14 +224,18 @@ export default function PoliciesPage() {
             <textarea value={config} onChange={e => setConfig(e.target.value)} rows={6}
               className={`w-full bg-[var(--bg-input)] border rounded-md px-3 py-2 mono text-xs text-text-primary focus:border-accent outline-none ${configError ? "border-danger" : "border-[var(--border-default)]"}`} />
             {configError && <div className="text-xs text-danger">JSON error: {configError}</div>}
-            <Button variant="primary" loading={creating} disabled={!!configError} type="submit">Create policy</Button>
+            <span title={canCreate ? "Create a new policy" : `Requires Operator role — you are ${roleLabel}`}>
+              <Button variant="primary" loading={creating} disabled={!!configError || !canCreate} type="submit">Create policy</Button>
+            </span>
+            {!canCreate && <span className="text-2xs text-text-muted ml-2">Requires Operator role — you are {roleLabel}.</span>}
             {msg && <span className="text-xs text-accent ml-2">{msg}</span>}
           </form>
         </Card>
 
         {/* List */}
         <Card title="Policies" subtitle={`${policies.length} configured`} padding="p-0">
-          {policies.length === 0 ? <EmptyState title="No policies" description="Create one above to control scanning, SLA, and auto-remediation behavior." />
+          {policiesLoading ? <div className="p-4 space-y-2">{[...Array(4)].map((_, i) => <Skeleton key={i} />)}</div>
+          : policies.length === 0 ? <EmptyState title="No policies" description="Create one above to control scanning, SLA, and auto-remediation behavior." />
           : (
             <div className="overflow-auto">
               <table className="data-table">
@@ -183,8 +246,8 @@ export default function PoliciesPage() {
                       <td className="mono text-text-secondary">{p.type}</td>
                       <td className="text-text-primary font-medium">{p.name}</td>
                       <td className="mono text-2xs text-text-muted max-w-[250px] truncate" title={JSON.stringify(p.configJson)}>{JSON.stringify(p.configJson)}</td>
-                      <td>{canCreate ? <button onClick={() => toggle(p)} className={`px-2 py-0.5 rounded text-2xs font-mono ${p.enabled ? "bg-accent/10 text-accent" : "bg-[var(--bg-code)] text-text-muted"}`}>{p.enabled ? "ON" : "OFF"}</button> : <Badge variant="neutral">{p.enabled ? "ON" : "OFF"}</Badge>}</td>
-                      <td>{canDelete ? <Button variant="ghost" onClick={() => del(p.id, p.name)} className="!text-danger">Delete</Button> : <span className="text-text-muted text-2xs">—</span>}</td>
+                      <td>{canCreate ? <button onClick={() => toggle(p)} className={`px-2 py-0.5 rounded text-2xs font-mono ${p.enabled ? "bg-accent/10 text-accent" : "bg-[var(--bg-code)] text-text-muted"}`}>{p.enabled ? "ON" : "OFF"}</button> : <span title={`Requires Operator role — you are ${roleLabel}`}><button disabled className={`px-2 py-0.5 rounded text-2xs font-mono cursor-not-allowed opacity-50 ${p.enabled ? "bg-accent/10 text-accent" : "bg-[var(--bg-code)] text-text-muted"}`}>{p.enabled ? "ON" : "OFF"}</button></span>}</td>
+                      <td>{canDelete ? <Button variant="ghost" onClick={() => setPendingDelete({ id: p.id, name: p.name })} className="!text-danger">Delete</Button> : <span title={`Requires SuperAdmin role — you are ${roleLabel}`}><Button variant="ghost" disabled className="!text-danger">Delete</Button></span>}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -196,18 +259,50 @@ export default function PoliciesPage() {
         {/* Maintenance Calendar */}
         <MaintenanceCalendar policies={policies} />
 
-        {/* Scans */}
-        <Card title="Scan history" subtitle="Agent marks completed on next heartbeat" padding="p-0">
+        {/* Scans — wired to GET /scans ({ scans: [{ deviceId, status, reportHash, startedAt }] }), latest 10 */}
+        <Card title="Scan history" subtitle="Agent marks completed on next heartbeat" padding="p-0"
+          actions={<Button variant="ghost" onClick={loadScans}>Refresh</Button>}>
+          {scansLoading ? <div className="p-4 space-y-2">{[...Array(3)].map((_, i) => <Skeleton key={i} />)}</div>
+          : scansError ? <div className="p-4 text-center space-y-2"><div className="text-xs text-danger">{scansError}</div><Button variant="secondary" onClick={loadScans}>Retry</Button></div>
+          : scans.length === 0 ? <EmptyState title="No scans yet" description="Scan history appears here after agents complete their first scan cycle." />
+          : (
           <div className="overflow-auto max-h-[300px]">
             <table className="data-table">
-              <thead><tr><th>ID</th><th>Device</th><th>Status</th><th>Hash</th><th>Started</th></tr></thead>
+              <thead><tr><th>Device</th><th>Status</th><th>Hash</th><th>Started</th></tr></thead>
               <tbody>
-                {[...(policies.length ? [] : [])].map(() => null)}
+                {scans.slice(0, 10).map((s: any) => {
+                  const hash = s.reportHash ?? s.hash ?? null;
+                  const started = s.startedAt ?? s.started ?? s.createdAt ?? null;
+                  return (
+                  <tr key={s.id || `${s.deviceId}-${started}`}>
+                    <td className="mono text-text-primary">{s.deviceId || s.device || "—"}</td>
+                    <td><Badge variant={s.status === "completed" ? "success" : s.status === "failed" ? "danger" : "neutral"}>{s.status || "—"}</Badge></td>
+                    <td className="mono text-2xs text-text-muted truncate max-w-[160px]" title={hash || ""}>{hash ? `${String(hash).slice(0, 24)}…` : "—"}</td>
+                    <td className="mono text-2xs text-text-muted">{started ? new Date(started).toLocaleString() : "—"}</td>
+                  </tr>
+                  ); })}
               </tbody>
             </table>
-            <div className="p-4 text-2xs text-text-muted">Scan history appears here after agents complete their first scan cycle.</div>
           </div>
+          )}
         </Card>
+        {/* Inline delete confirmation (no native confirm()) */}
+        {pendingDelete && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true">
+            <div className="bg-surface border border-[var(--border-default)] rounded-lg max-w-sm w-full">
+              <div className="px-4 py-3 border-b border-[var(--border-default)]">
+                <div className="text-sm font-semibold text-text-primary">Delete policy?</div>
+              </div>
+              <div className="p-4 space-y-3">
+                <div className="text-xs text-text-secondary">Delete policy <span className="mono text-text-primary">&ldquo;{pendingDelete.name}&rdquo;</span>? This cannot be undone.</div>
+                <div className="flex items-center justify-end gap-2">
+                  <Button variant="secondary" onClick={() => setPendingDelete(null)}>Cancel</Button>
+                  <Button variant="danger" loading={deleting} onClick={confirmDelete}>Delete</Button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
       </Content>
     </Shell>
   );

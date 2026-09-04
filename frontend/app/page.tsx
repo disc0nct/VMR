@@ -59,6 +59,15 @@ function DeviceStatusStrip({ devices, loading }: { devices: any[]; loading: bool
   );
 }
 
+function ErrorState({ message, onRetry }: { message: string; onRetry: () => void }) {
+  return (
+    <div className="border border-danger/30 bg-danger/10 rounded-lg p-4 text-center space-y-2">
+      <div className="mono text-xs text-danger">{message}</div>
+      <Button variant="secondary" onClick={onRetry}>Retry</Button>
+    </div>
+  );
+}
+
 export default function Dashboard() {
   const auth = useAuth();
   const router = useRouter();
@@ -70,6 +79,8 @@ export default function Dashboard() {
   const [evidence, setEvidence] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [remMsg, setRemMsg] = useState("");
+  const [loadError, setLoadError] = useState("");
+  const [remPendingId, setRemPendingId] = useState<string | null>(null);
   const [layout, setLayout] = useState<WidgetCfg>(DEFAULT_LAYOUT);
   const [customize, setCustomize] = useState(false);
 
@@ -83,13 +94,16 @@ export default function Dashboard() {
 
   const loadAll = useCallback(() => {
     if (auth.loaded && !auth.user) return;
+    setLoadError("");
     let done = 0;
     const finish = () => { done++; if (done >= 5) setLoading(false); };
-    fetch(`${API}/reports/summary`).then(r => r.json()).then(setSummary).catch(() => {}).finally(finish);
-    fetch(`${API}/reports/trends`).then(r => r.json()).then(setTrends).catch(() => {}).finally(finish);
-    fetch(`${API}/findings`).then(r => r.json()).then(d => setFindings(d.findings || [])).catch(() => {}).finally(finish);
-    fetch(`${API}/remediations`).then(r => r.json()).then(d => setTasks(d.tasks || [])).catch(() => {}).finally(finish);
-    fetch(`${API}/devices`).then(r => r.json()).then(d => setDevices(d.devices || [])).catch(() => {}).finally(finish);
+    const markFail = () => setLoadError("Failed to load dashboard data. Check the API and retry.");
+    const H = authHeaders();
+    fetch(`${API}/reports/summary`, { headers: H }).then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); }).then(setSummary).catch(markFail).finally(finish);
+    fetch(`${API}/reports/trends`, { headers: H }).then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); }).then(setTrends).catch(markFail).finally(finish);
+    fetch(`${API}/findings`, { headers: H }).then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); }).then(d => setFindings(d.findings || [])).catch(markFail).finally(finish);
+    fetch(`${API}/remediations`, { headers: H }).then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); }).then(d => setTasks(d.tasks || [])).catch(markFail).finally(finish);
+    fetch(`${API}/devices`, { headers: H }).then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); }).then(d => setDevices(d.devices || [])).catch(markFail).finally(finish);
   }, [auth.loaded, auth.user]);
 
   useEffect(() => {
@@ -104,26 +118,37 @@ export default function Dashboard() {
   useEffect(() => {
     if (findings.length && !evidence) {
       const f = findings[0];
-      fetch(`${API}/reports/evidence/${f.deviceId}/${f.id}/diff`).then(r => r.json()).then(d => setEvidence(d.evidence || d)).catch(() => {});
+      fetch(`${API}/reports/evidence/${f.deviceId}/${f.id}/diff`).then(r => r.json()).then(d => setEvidence(d.evidence || d)).catch(() => { setEvidence(null); });
     }
   }, [findings, evidence]);
 
   async function handleRemediate(f: any) {
-    const t = localStorage.getItem("vmr_token");
-    const isKb = f.vulnerability?.fixedVersion?.startsWith("KB");
-    const res = await fetch(`${API}/remediations`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) },
-      body: JSON.stringify({
-        deviceId: f.deviceId, findingId: f.id,
-        action: isKb ? "patch_install" : "pkg_update",
-        params: { pkg: f.evidenceJson?.software?.name || f.vulnerability?.cveId, targetVersion: f.vulnerability?.fixedVersion || "latest", cve: f.vulnerability?.cveId },
-      }),
-    });
-    const j = await res.json();
-    if (!res.ok) setRemMsg(`Failed: ${typeof j.error === "string" ? j.error : JSON.stringify(j.error).slice(0, 80)} — requires Operator role`);
-    else { setRemMsg(`Task ${j.task.id.replace(/^.{6}(.*$)/, "$1")} created (${j.task.status.replace(/_/g, " ")}) — approve it in the Remediations queue`); loadAll(); }
-    setTimeout(() => setRemMsg(""), 5000);
+    if (remPendingId) return;
+    setRemPendingId(f.id);
+    try {
+      const t = localStorage.getItem("vmr_token");
+      const isKb = f.vulnerability?.fixedVersion?.startsWith("KB");
+      const idemKey = (typeof crypto !== "undefined" && "randomUUID" in crypto)
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      const res = await fetch(`${API}/remediations`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}), "Idempotency-Key": idemKey },
+        body: JSON.stringify({
+          deviceId: f.deviceId, findingId: f.id,
+          action: isKb ? "patch_install" : "pkg_update",
+          params: { pkg: f.evidenceJson?.software?.name || f.vulnerability?.cveId, targetVersion: f.vulnerability?.fixedVersion || "latest", cve: f.vulnerability?.cveId },
+        }),
+      });
+      const j = await res.json().catch(() => ({}));
+      if (!res.ok) setRemMsg(`Failed: ${typeof j.error === "string" ? j.error : JSON.stringify(j.error || res.status).slice(0, 120)}`);
+      else { setRemMsg(`Task ${j.task?.id ?? ""} created (${(j.task?.status || "").replace(/_/g, " ")}) — approve it in the Remediations queue`); loadAll(); }
+    } catch (e: any) {
+      setRemMsg(`Failed: ${String(e?.message || e).slice(0, 120)}`);
+    } finally {
+      setRemPendingId(null);
+    }
+    setTimeout(() => setRemMsg(""), 6000);
   }
 
   // ── layout persistence helpers ────────────────────────────────────────────
@@ -168,8 +193,10 @@ export default function Dashboard() {
             actions={<Link href="/findings" className="text-xs text-accent hover:underline">View all →</Link>}>
             {loading ? <div className="p-4 space-y-2">{[...Array(5)].map((_, i) => <Skeleton key={i} />)}</div>
             : findings.length === 0 ? (
+              loadError ? <div className="p-4"><ErrorState message={loadError} onRetry={() => { setLoading(true); loadAll(); }} /></div> : (
               <EmptyState icon="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"
                 title="No findings" description="Install an agent on a host. It scans every 6h and findings appear here automatically." />
+              )
             ) : (
               <div className="overflow-auto max-h-[420px]">
                 <table className="data-table">
@@ -187,7 +214,7 @@ export default function Dashboard() {
                           <td><span className={`mono text-xs font-bold ${f.riskScore >= 90 ? "text-vermilion" : f.riskScore >= 70 ? "text-amber-600 dark:text-amber-400" : "text-text-muted"}`}>{f.riskScore}</span></td>
                           <td><Badge variant={f.status === "verified" || f.status === "verified_fixed" ? "success" : f.status === "failed" ? "danger" : "neutral"}><span title={f.status}>{humanStatus(f.status || "")}</span></Badge></td>
                           <td><Link href={`/devices/${f.deviceId}`} className="mono text-xs text-accent hover:underline whitespace-nowrap">{f.hostname || f.device?.hostname || hostById[f.deviceId] || (f.deviceId && f.deviceId.slice(-8)) || "—"}</Link></td>
-                          <td>{auth.can("approve") && <Button variant="ghost" onClick={() => handleRemediate(f)}>Remediate</Button>}</td>
+                          <td>{auth.can("approve") && <Button variant="ghost" onClick={() => handleRemediate(f)} loading={remPendingId === f.id} disabled={remPendingId !== null}>Remediate</Button>}</td>
                         </tr>
                       );
                     })}
@@ -208,6 +235,7 @@ export default function Dashboard() {
       render: () => (
         <Card title="Remediation">
           {loading ? <Skeleton /> : tasks.length === 0 ? (
+            loadError ? <ErrorState message={loadError} onRetry={() => { setLoading(true); loadAll(); }} /> :
             <EmptyState icon="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" title="No remediations" description="Create from a finding above." />
           ) : (
             <div className="space-y-1.5">
@@ -251,6 +279,7 @@ export default function Dashboard() {
         <Card title="Hosts" subtitle={`${devices.length} managed`} padding="p-0"
           actions={<Link href="/devices" className="text-xs text-accent hover:underline">Manage</Link>}>
           {loading ? <div className="p-4"><Skeleton /></div> : devices.length === 0 ? (
+            loadError ? <div className="p-4"><ErrorState message={loadError} onRetry={() => { setLoading(true); loadAll(); }} /></div> :
             <EmptyState icon="M9 3v2m6-2v2M9 19v2m6-2v2M5 9H3m2 6H3m18-6h-2m-2 6h2M7 19h10a2 2 0 002-2V7a2 2 0 00-2-2H7a2 2 0 00-2 2v10a2 2 0 002 2zM9 9h6v6H9z"
               title="No hosts" description="Add your first host using the enrollment wizard below." />
           ) : (
@@ -286,11 +315,13 @@ export default function Dashboard() {
       <PageHeader title="Dashboard" subtitle="Security posture overview — what's exposed, what's next, prove it's fixed"
         actions={
           <div className="flex items-center gap-2">
-            {remMsg && <span className="text-xs text-accent">{remMsg}</span>}
             <Button variant="secondary" onClick={() => setCustomize(c => !c)}>{customize ? "Done" : "Customize"}</Button>
           </div>
         } />
       <Content>
+        {loadError && !loading && (
+          <ErrorState message={loadError} onRetry={() => { setLoading(true); loadAll(); }} />
+        )}
         {/* Empty fleet → enrollment first so no scrolling is needed */}
         {fleetEmpty && (
           <Card title="Get started" subtitle="Install the VMR agent on your first host">
@@ -344,6 +375,11 @@ export default function Dashboard() {
           <span>{summary?.source && `source: ${summary.source}`}</span>
         </div>
       </Content>
+      {remMsg && (
+        <div className={`fixed bottom-4 right-4 z-50 max-w-sm px-4 py-2.5 rounded-lg border shadow-xl mono text-xs ${remMsg.startsWith("Failed") ? "bg-vermilion text-white border-vermilion" : "bg-surface border-[var(--border-default)] text-text-primary"}`}>
+          {remMsg}
+        </div>
+      )}
     </Shell>
   );
 }

@@ -27,15 +27,36 @@ scanRouter.get('/', async (req, res) => {
 });
 
 scanRouter.post('/trigger', async (req, res) => {
-  const { deviceId, deviceIds, full } = req.body ?? {};
+  const { deviceId, deviceIds, full, confirmAll } = req.body ?? {};
   if (deviceId !== undefined && (typeof deviceId !== 'string' || !deviceId.trim())) {
     return res.status(400).json({ error: 'deviceId must be a non-empty string' });
   }
-  if (deviceIds !== undefined && (!Array.isArray(deviceIds) || deviceIds.length === 0 || !deviceIds.every((d: any) => typeof d === 'string' && !!d.trim()))) {
-    return res.status(400).json({ error: 'deviceIds must be a non-empty array of non-empty strings' });
+  if (deviceIds !== undefined && (!Array.isArray(deviceIds) || deviceIds.length === 0 || deviceIds.length > 500 || !deviceIds.every((d: any) => typeof d === 'string' && !!d.trim()))) {
+    return res.status(400).json({ error: 'deviceIds must be a non-empty array of non-empty strings (max 500)' });
   }
-  const targets: string[] = deviceIds || (deviceId ? [deviceId] : []);
-  if (targets.length === 0) return res.status(400).json({ error: 'deviceId or deviceIds required' });
+  if (confirmAll !== undefined && typeof confirmAll !== 'boolean') {
+    return res.status(400).json({ error: 'confirmAll must be a boolean' });
+  }
+  // Fleet-wide trigger ONLY on explicit { confirmAll: true } — an empty body ({})
+  // or { confirmAll: false } never triggers a fleet scan (400 below).
+  let targets: string[];
+  let fleet = false;
+  if (confirmAll === true) {
+    fleet = true;
+    const ids = await withDb(async () => {
+      const agents: any[] = await prisma.agent.findMany({ where: { status: 'active' }, select: { deviceId: true } });
+      return agents.map((a: any) => a.deviceId);
+    }, async () => {
+      const seen = new Set<string>();
+      for (const s of scans) if (s.deviceId) seen.add(s.deviceId);
+      return [...seen];
+    });
+    if (ids.length === 0) return res.status(404).json({ error: 'No devices with active agents found' });
+    targets = ids;
+  } else {
+    targets = deviceIds || (deviceId ? [deviceId] : []);
+    if (targets.length === 0) return res.status(400).json({ error: 'deviceId or deviceIds required (or confirmAll:true for a fleet-wide scan)' });
+  }
   const data = await withDb(async () => {
     // DB mode only: every target must exist, otherwise 404 (fallback memory mode keeps old behavior)
     const missing: string[] = [];
@@ -62,7 +83,7 @@ scanRouter.post('/trigger', async (req, res) => {
         if (delivered) await prisma.scan.update({ where: { id: scan.id }, data: { status: 'running' } });
       } catch {}
     }
-    return { scans: created, source: 'db', message: `${created.length} scan(s) requested — agent executes on next heartbeat (collectInventory→doInventory)` };
+    return { scans: created, source: 'db', fleet, message: `${created.length} scan(s) requested — agent executes on next heartbeat (collectInventory→doInventory)` };
   }, async () => {
     const created: any[] = [];
     for (const did of targets) {
@@ -73,7 +94,7 @@ scanRouter.post('/trigger', async (req, res) => {
     }
     scans.push(...created);
     created.forEach((c: any) => { c.status = 'completed'; c.finishedAt = new Date(Date.now()+2000).toISOString(); c.reportHash = 'sha256:'+crypto.createHash('sha256').update(JSON.stringify({ deviceId: c.deviceId, full: c.full })).digest('hex').slice(0,16); });
-    return { scans: created, source: 'fallback', message: `Triggered ${created.length} scan(s). Agents will report on next heartbeat.` };
+    return { scans: created, source: 'fallback', fleet, message: `Triggered ${created.length} scan(s). Agents will report on next heartbeat.` };
   });
   if ((data as any)?.missing) return res.status(404).json({ error: 'Unknown device(s)', missing: (data as any).missing });
   res.status(201).json(data);

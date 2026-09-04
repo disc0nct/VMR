@@ -135,10 +135,10 @@ curl http://localhost:3001/api/v1/policies/orchestrator/status
 
 - **Health:** `GET /health` (cacheKind) + `GET /api/v1/health`.
 - **Logs:** `pino` + `pino-http` + `morgan combined`.
-- **Backup DB:** `copy backend/prisma/dev.db` + `data/pki/` + `data/evidence/` (ZIP via `archiver`).
-- **Restore:** restaurer `dev.db` + `data/pki/commands.ed25519.json` + `ca.crt/ca.key` (0600/0644) puis `npx prisma generate --schema=prisma/schema.sqlite.prisma`.
+- **Backup (Windows):** `powershell -File .\backend\scripts\backup-windows.ps1` (stops servers, zips `prisma/dev.db` + `data/pki/` + `data/evidence/` + `backend/.env` + `frontend/.env` to `backend/backups/`, keeps 7, `-WhatIf` supported).
+- **Restore (Windows):** `.\backend\scripts\restore-windows.ps1 -BackupZip backend\backups\vmr-backup-<ts>.zip -DryRun` (preview, changes nothing) then `-Force` (refuses if ports 3000/3001 are busy); afterwards `npx prisma generate --schema=prisma/schema.sqlite.prisma`, `npx prisma migrate deploy --schema=prisma/schema.sqlite.prisma` (seed skipped), then `npx tsx scripts/chain-check.ts` (must report 0 mismatches).
 
 ## 7. Support & Validation
 
 - **Validation:** `python scripts/office/validate.py docs/rapport-pfe/*.docx` (XSD si docx) + `npx vitest run backend/tests/e2e/t01-t10.e2e.test.ts` (10/10) + `pandoc` pdf.
-- **Bureautique:** `npm run build` doit compiler (11 routes + proxy intact).
+- **Bureautique:** `npm run build` doit compiler (12 routes + proxy intact).

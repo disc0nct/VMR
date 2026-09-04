@@ -201,9 +201,27 @@ remediationRouter.post('/:id/approve', async (req, res) => {
   if (!found) return res.status(404).json({ error: 'Not found' });
   const { task, where } = found;
   if (task.status !== 'pending_approval') return res.status(409).json({ error: `Cannot approve from ${task.status}` });
-  // Actor extraction: JWT sub, body approverId, header X-Actor-Id, fallback random
-  const rawActor = (req as any).user?.id || (req as any).user?.sub || (req as any).user?.email || req.body.approverId || req.body.actorId || req.headers['x-actor-id'] || req.headers['x-user-id'];
-  const approverId = typeof rawActor === 'string' && rawActor.trim() ? rawActor.trim() : 'apr_' + Math.random().toString(36).slice(2,6);
+  // Actor extraction: the approver is ALWAYS the authenticated JWT identity.
+  // Explicit body/header echoes (approverId/actorId/X-Actor-Id/X-User-Id) are
+  // accepted only when they match that identity (dashboard compat); anything
+  // else is rejected so one session cannot mint approvals as another human and
+  // stuff the KEV two-approval quorum. Anonymous callers get 401 — never a
+  // generated id (audit traceability). Separation of duties: RemediationTask has
+  // no creator/actor column in either prisma schema, so creator!==approver cannot
+  // be checked; instead the quorum requires distinct authenticated identities —
+  // re-approving as the same actor is an idempotent no-op (duplicate:true) that
+  // never advances the quorum. Residual gap: the task creator is not recorded, so
+  // a creator CAN supply the first approval; closing that needs a schema-owned
+  // createdBy column (no migrations in this change).
+  const jwtActorRaw = (req as any).user?.id || (req as any).user?.sub || (req as any).user?.email;
+  const jwtActor = typeof jwtActorRaw === 'string' && jwtActorRaw.trim() ? jwtActorRaw.trim() : '';
+  if (!jwtActor) return res.status(401).json({ error: 'Authentication required to approve' });
+  const claimedRaw = req.body?.approverId || req.body?.actorId || req.headers['x-actor-id'] || req.headers['x-user-id'];
+  const claimed = typeof claimedRaw === 'string' && claimedRaw.trim() ? claimedRaw.trim() : '';
+  if (claimed && claimed !== jwtActor) {
+    return res.status(409).json({ error: 'approverId must match the authenticated user — a second human must approve with their own credentials' });
+  }
+  const approverId = jwtActor;
 
   // Load existing approvals from resultJson.approvals (String guard)
   const curResult: any = parseJsonField(task.resultJson) || {};
@@ -211,7 +229,8 @@ remediationRouter.post('/:id/approve', async (req, res) => {
   // legacy single approvalId compat
   if (!existingApprovals.length && task.approvalId) existingApprovals = [String(task.approvalId)];
 
-  // Idempotent duplicate approver check: if already approved by this actor, return current state
+  // Idempotent duplicate approver check: if already approved by this actor, return current state.
+  // This doubles as quorum protection — the same identity can never count twice toward two approvals.
   if (existingApprovals.includes(approverId)) {
     // still audit for traceability but not duplicate count?
     audit('remediation.approved_duplicate', task.id, { approverId, approvals: existingApprovals }, { status: task.status });
@@ -431,6 +450,14 @@ remediationRouter.post('/:id/result', async (req, res) => {
   const bodyErr = validateBody(req.body, { strings: ['stdout', 'preHash', 'postHash', 'attestationSig'] });
   if (bodyErr) return res.status(400).json({ error: bodyErr });
   if (typeof req.body?.exitCode !== 'number' || !Number.isFinite(req.body.exitCode)) return res.status(400).json({ error: 'exitCode must be a finite number' });
+  // Attestation shape: devices hold RSA certs (not Ed25519 keys), so an agent
+  // attestation can never be cryptographically verified here — accept only a
+  // well-formed server-style sig or empty, and record provenance explicitly below.
+  const rawSig: unknown = req.body?.attestationSig;
+  const sentSig = typeof rawSig === 'string' ? rawSig : '';
+  if (sentSig !== '' && !/^ed25519:[A-Za-z0-9_-]+$/.test(sentSig)) {
+    return res.status(400).json({ error: 'attestationSig must be empty or match /^ed25519:[A-Za-z0-9_-]+$/' });
+  }
   const found = await loadTask(req.params.id);
   if (!found) return res.status(404).json({ error: 'Not found' });
   const { task, where } = found;
@@ -442,7 +469,33 @@ remediationRouter.post('/:id/result', async (req, res) => {
   const correctPreHash = 'sha256:' + crypto.createHash('sha256').update(JSON.stringify(preState)).digest('hex');
   const finalPreHash = correctPreHash;
   const finalPostHash = postHash || ('sha256:' + crypto.createHash('sha256').update(stdout ? String(stdout) : JSON.stringify({ exitCode })).digest('hex').slice(0, 32));
-  const resultJson = { exitCode, stdout, preHash: finalPreHash, postHash: finalPostHash, attestationSig, receivedAt: new Date().toISOString() };
+  // Provenance for honest UI display: 'agent' = agent-supplied sig (shape-checked
+  // only, NOT cryptographically verifiable — devices hold RSA certs);
+  // 'server' = server-signed fallback over the hash pair (same Ed25519 command
+  // key, verifiable via the server pubkey); 'none' = failed result with no agent
+  // sig (nothing to certify), or server signing unavailable.
+  let attestation: string;
+  let finalSig: any;
+  if (sentSig !== '') {
+    attestation = 'agent';
+    finalSig = sentSig;
+  } else if (exitCode === 0) {
+    // Server-signed fallback (report/evidence.ts signEvidencePair): the agent
+    // reported no signature, so the server signs the hash pair itself instead
+    // of storing a bare unverifiable claim.
+    try {
+      const { signEvidencePair } = await import('../report/evidence.js');
+      finalSig = signEvidencePair(finalPreHash, finalPostHash);
+      attestation = finalSig && finalSig !== 'unsigned' ? 'server' : 'none';
+    } catch {
+      finalSig = 'unsigned';
+      attestation = 'none';
+    }
+  } else {
+    attestation = 'none';
+    finalSig = attestationSig;
+  }
+  const resultJson = { exitCode, stdout, preHash: finalPreHash, postHash: finalPostHash, attestationSig: finalSig, attestation, receivedAt: new Date().toISOString() };
   const status = exitCode === 0 ? 'success' : 'failed';
   const updated = await updateTask(task.id, where, { resultJson, status });
   audit(status === 'success' ? 'remediation.succeeded' : 'remediation.failed', task.id, { exitCode, preHash: finalPreHash });

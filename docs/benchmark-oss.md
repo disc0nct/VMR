@@ -86,7 +86,7 @@ Tous les services lab sont **isolés** (`lab/docker-compose.lab.yml` avec `profi
 
 ## Références (versions planchers respectées)
 
-- Node 20, Prisma 5.22, Next 16.3.4, Go 1.25, Ansible 2.16, AWX 24
+- Node 20, Prisma 5.14 (floor per `backend/package.json`, 5.22.0 installed), Next 16.3.4, Go 1.25, Ansible 2.16, AWX 24
 - Images lab figées: `greenbone/openvas-scanner:23`, `wazuh/wazuh-manager:4.8.0`, `ocsinventory/ocsinventory-docker-image:2.12`, `diouxx/glpi:10`, `grafana/grafana:10.4.0`
 - Fixtures vulnérables (lab uniquement, `Vagrantfile` + `vulnerable/*.sh|*.ps1`): `openssl 3.0.2-0ubuntu1.12`, `xz-utils 5.4.1`, `nginx 1.18.0`, `chrome 120`, `7zip 22.01`
 

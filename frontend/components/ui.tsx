@@ -82,11 +82,35 @@ export function Skeleton({ className = "h-4 w-full" }: { className?: string }) {
 
 /* ── Copy Button ── */
 export function CopyButton({ text, label = "Copy" }: { text: string; label?: string }) {
-  const [copied, setCopied] = useState(false);
+  const [state, setState] = useState<"idle" | "ok" | "fail">("idle");
+  async function copy() {
+    // Modern async clipboard first, execCommand textarea fallback (non-secure contexts / denied permission).
+    try {
+      await navigator.clipboard.writeText(text);
+      setState("ok");
+    } catch {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand("copy");
+        ta.remove();
+        if (!ok) throw new Error("execCommand returned false");
+        setState("ok");
+      } catch {
+        setState("fail");
+      }
+    }
+    setTimeout(() => setState("idle"), 1500);
+  }
   return (
-    <button onClick={() => { navigator.clipboard.writeText(text).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1500); }); }}
+    <button onClick={copy}
       className="text-xs text-accent hover:underline">
-      {copied ? "✓ Copied" : label}
+      {state === "ok" ? "Copied ✓" : state === "fail" ? "Copy failed" : label}
     </button>
   );
 }

@@ -1,10 +1,11 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
-import { useParams } from "next/navigation";
+import { useParams, useRouter } from "next/navigation";
 import { Shell, PageHeader, Content } from "../../../components/shell";
 import { Card, Badge, Button } from "../../../components/ui";
 import { EvidenceDiff } from "../../../components/evidence-diff";
+import { DeleteDeviceButton } from "../../../components/delete-device";
 import { humanAction, humanStatus, timeAgo, fmtDateTime, shortHash } from "../../../components/format";
 import { useRole } from "../../../components/rbac";
 
@@ -21,9 +22,19 @@ function hasEvidenceContent(ev: any): boolean {
   );
 }
 
+function ErrorState({ message, onRetry }: { message: string; onRetry: () => void }) {
+  return (
+    <div className="border border-danger/30 bg-danger/10 rounded-lg p-4 text-center space-y-2">
+      <div className="mono text-xs text-danger">{message}</div>
+      <Button variant="secondary" onClick={onRetry}>Retry</Button>
+    </div>
+  );
+}
+
 export default function DevicePage() {
   // Next 15+: route params are read via useParams() (params prop is async)
   const routeParams = useParams();
+  const router = useRouter();
   const deviceId = String((routeParams as any)?.id || "");
   const [data, setData] = useState<any>(null);
   const [findings, setFindings] = useState<any[]>([]);
@@ -37,11 +48,20 @@ export default function DevicePage() {
   const [msg, setMsg] = useState("");
   const { can } = useRole();
   const canApprove = can("approve");
+  const canDeleteDevice = can("delete_device");
   const evidenceRef = useRef<HTMLDivElement | null>(null);
+  const [notFound, setNotFound] = useState(false);
+  const [loadError, setLoadError] = useState("");
+  const [findingsError, setFindingsError] = useState("");
+  const [tasksError, setTasksError] = useState("");
+  const [reloadKey, setReloadKey] = useState(0);
+  const [remFindingId, setRemFindingId] = useState("");
+  const [rollbackOpen, setRollbackOpen] = useState(false);
+  const [rollbackReason, setRollbackReason] = useState("operator rollback");
 
   function setStatusMsg(m: string) {
     setMsg(m);
-    setTimeout(() => setMsg(""), 4000);
+    setTimeout(() => setMsg(""), 6000);
   }
 
   async function fetchEvidence(f: any, scroll = true) {
@@ -91,23 +111,54 @@ export default function DevicePage() {
   }
 
   useEffect(() => {
+    setNotFound(false);
+    setLoadError("");
+    setFindingsError("");
+    setTasksError("");
     fetch(`${API}/devices/${deviceId}`)
-      .then((r) => r.json())
-      .then(setData)
-      .catch(() => {});
+      .then((r) => {
+        if (r.status === 404) { setNotFound(true); return null; }
+        if (!r.ok) throw new Error(String(r.status));
+        return r.json();
+      })
+      .then((d) => { if (d) setData(d); })
+      .catch(() => { setLoadError("Failed to load device. Check the API and retry."); });
     fetch(`${API}/findings?deviceId=${deviceId}`)
-      .then((r) => r.json())
+      .then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
       .then((d) => {
         const list = d.findings || [];
         setFindings(list);
+        setRemFindingId((cur) => cur || (list[0] ? list[0].id : ""));
         if (list[0]) fetchEvidence(list[0], false);
       })
-      .catch(() => {});
+      .catch(() => { setFindingsError("Failed to load findings for this device."); });
     fetch(`${API}/remediations?deviceId=${deviceId}`)
-      .then((r) => r.json())
+      .then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
       .then((d) => setTasks(d.tasks || []))
-      .catch(() => {});
-  }, [deviceId]);
+      .catch(() => { setTasksError("Failed to load remediation tasks."); });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [deviceId, reloadKey]);
+
+  // Receiving side of findings-page `#evidence` links: scroll the evidence
+  // anchor into view when the URL hash is present (runs once data renders).
+  useEffect(() => {
+    if (!data) return;
+    try {
+      if (typeof window !== "undefined" && window.location.hash === "#evidence") {
+        requestAnimationFrame(() => evidenceRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }));
+      }
+    } catch {}
+  }, [data]);
+
+  // Esc closes the rollback modal
+  useEffect(() => {
+    if (!rollbackOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setRollbackOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [rollbackOpen]);
 
   async function handleRescan() {
     const t = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
@@ -125,19 +176,25 @@ export default function DevicePage() {
         fetch(`${API}/findings?deviceId=${deviceId}`)
           .then((r) => r.json())
           .then((d) => setFindings(d.findings || []))
-          .catch(() => {});
+          .catch(() => { setFindingsError("Failed to load findings for this device."); });
       }, 1500);
     } catch (e: any) {
       setStatusMsg(`Rescan error: ${String(e).slice(0, 80)}`);
     }
   }
 
+  // Remediation target: operator picks which finding (dropdown, default first).
+  // Actionable (open) findings first; fall back to the full list.
+  const remOptions = findings.filter((f: any) => !["dismissed", "verified", "verified_fixed"].includes(f.status));
+  const remList = remOptions.length ? remOptions : findings;
+  const remTarget = remList.find((f: any) => f.id === remFindingId) || remList[0];
+
   async function handleRemediate() {
-    if (!findings.length) {
+    if (!remTarget) {
       setStatusMsg("No findings to remediate");
       return;
     }
-    const f = findings[0];
+    const f = remTarget;
     const t = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
     const isKb = String(f.vulnerability?.fixedVersion || "").startsWith("KB");
     try {
@@ -158,25 +215,28 @@ export default function DevicePage() {
         fetch(`${API}/remediations?deviceId=${deviceId}`)
           .then((r) => r.json())
           .then((d) => setTasks(d.tasks || []))
-          .catch(() => {});
+          .catch(() => { setTasksError("Failed to load remediation tasks."); });
       }
     } catch (e: any) {
       setStatusMsg(`Remediate error: ${String(e).slice(0, 80)}`);
     }
   }
 
-  async function handleRollback() {
+  async function confirmRollback() {
     const target = tasks.find((t: any) => t.status === "success") || tasks[0];
     if (!target) {
       setStatusMsg("No remediation to rollback");
+      setRollbackOpen(false);
       return;
     }
+    const reason = rollbackReason.trim() || "operator rollback";
+    setRollbackOpen(false);
     const tok = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
     try {
       const res = await fetch(`${API}/remediations/${target.id}/rollback`, {
         method: "POST",
         headers: { "Content-Type": "application/json", ...(tok ? { Authorization: `Bearer ${tok}` } : {}) },
-        body: JSON.stringify({ reason: "operator rollback from device page" }),
+        body: JSON.stringify({ reason }),
       });
       const j = await res.json();
       if (!res.ok) setStatusMsg(`Rollback failed: ${j.error || res.status}`);
@@ -185,11 +245,43 @@ export default function DevicePage() {
         fetch(`${API}/remediations?deviceId=${deviceId}`)
           .then((r) => r.json())
           .then((d) => setTasks(d.tasks || []))
-          .catch(() => {});
+          .catch(() => { setTasksError("Failed to load remediation tasks."); });
       }
     } catch (e: any) {
       setStatusMsg(`Rollback error: ${String(e).slice(0, 80)}`);
     }
+  }
+
+  if (!deviceId || notFound) {
+    return (
+      <Shell active="/devices">
+        <PageHeader title="Device not found" subtitle="No device with this ID" />
+        <Content>
+          <ErrorState message={`404 — no device found for ID "${deviceId || "?"}"`} onRetry={() => setReloadKey((k) => k + 1)} />
+          <div className="mt-3">
+            <Link href="/devices" className="mono text-xs text-accent hover:underline">
+              ← Back to devices
+            </Link>
+          </div>
+        </Content>
+      </Shell>
+    );
+  }
+
+  if (loadError && !data) {
+    return (
+      <Shell active="/devices">
+        <PageHeader title="Device" subtitle={`Loading ${deviceId}…`} />
+        <Content>
+          <ErrorState message={loadError} onRetry={() => setReloadKey((k) => k + 1)} />
+          <div className="mt-3">
+            <Link href="/devices" className="mono text-xs text-accent hover:underline">
+              ← Back to devices
+            </Link>
+          </div>
+        </Content>
+      </Shell>
+    );
   }
 
   if (!data) {
@@ -213,20 +305,46 @@ export default function DevicePage() {
         subtitle={`${d.os} ${d.osVersion} • ${d.arch} • tier ${d.criticality} • group ${d.group}`}
         actions={
           <div className="flex items-center gap-2 flex-wrap">
-            <Button variant="secondary" onClick={handleRescan}>
-              Rescan
-            </Button>
-            <Button variant="primary" onClick={handleRemediate} disabled={!canApprove || !findings.length}>
-              Remediate
-            </Button>
-            <Button variant="ghost" onClick={handleRollback} disabled={!tasks.length}>
-              Rollback
-            </Button>
+            {canApprove ? (
+              <Button variant="secondary" onClick={handleRescan}>
+                Rescan
+              </Button>
+            ) : (
+              <span title="Requires Operator+"><Button variant="secondary" disabled>Rescan</Button></span>
+            )}
+            {canApprove && remList.length > 0 && (
+              <select
+                value={remTarget?.id || ""}
+                onChange={e => setRemFindingId(e.target.value)}
+                title="Pick which finding to remediate"
+                className="bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2 py-1.5 mono text-xs text-text-primary max-w-[220px]"
+              >
+                {remList.map((f: any) => (
+                  <option key={f.id} value={f.id}>
+                    {(f.vulnerability?.cveId || f.id) + ` · risk ${f.riskScore ?? "—"} · ${f.status || "open"}`}
+                  </option>
+                ))}
+              </select>
+            )}
+            {canApprove ? (
+              <Button variant="primary" onClick={handleRemediate} disabled={!remTarget}>
+                Remediate
+              </Button>
+            ) : (
+              <span title="Requires Operator+"><Button variant="primary" disabled>Remediate</Button></span>
+            )}
+            {canApprove ? (
+              <Button variant="ghost" onClick={() => setRollbackOpen(true)} disabled={!tasks.length}>
+                Rollback
+              </Button>
+            ) : (
+              <span title="Requires Operator+"><Button variant="ghost" disabled>Rollback</Button></span>
+            )}
           </div>
         }
       />
       <Content>
-        {msg && <div className="border border-accent/30 bg-accent/10 rounded p-2 mono text-xs text-accent">{msg}</div>}
+        {loadError && <div className="mb-3"><ErrorState message={loadError} onRetry={() => setReloadKey((k) => k + 1)} /></div>}
 
         <Card>
           <div className="flex items-center gap-2 flex-wrap">
@@ -240,10 +358,20 @@ export default function DevicePage() {
           <div className="mono text-xs text-text-muted mt-1">
             ID {d.id} • IP {d.ip || d.ipAddress || "—"} • cert {d.certFingerprint ? shortHash(d.certFingerprint) : "—"}
           </div>
-          <div className="mt-2">
+          <div className="mt-2 flex items-center gap-3 flex-wrap">
             <Link href="/devices" className="mono text-xs text-accent hover:underline">
               ← Back to devices
             </Link>
+            {canDeleteDevice && (
+              <DeleteDeviceButton
+                deviceId={String(d.id)}
+                hostname={d.hostname || String(d.id)}
+                online={d.online}
+                findingCount={findings.length}
+                compact
+                onDeleted={() => { router.push("/devices"); }}
+              />
+            )}
           </div>
         </Card>
 
@@ -285,7 +413,10 @@ export default function DevicePage() {
                   </div>
                 </div>
               ))}
-              {!findings.length && <div className="mono text-xs text-text-muted">No findings</div>}
+              {!findings.length && !findingsError && <div className="mono text-xs text-text-muted">No findings</div>}
+              {findingsError && !findings.length && (
+                <div className="mono text-xs text-danger">Failed to load findings. <button className="underline" onClick={() => setReloadKey((k) => k + 1)}>Retry</button></div>
+              )}
               {findings.length > 20 && (
                 <div className="mono text-[11px] text-text-muted pt-1 border-t border-[var(--border-default)]">
                   Showing top 20 of {findings.length} (KEV/risk order) — <Link href={`/findings?deviceId=${deviceId}`} className="text-accent hover:underline">view all in Findings</Link>
@@ -321,10 +452,17 @@ export default function DevicePage() {
                     <td className="truncate max-w-[220px] mono text-2xs">{JSON.stringify(t.paramsJson).slice(0, 80)}</td>
                   </tr>
                 ))}
-                {!tasks.length && (
+                {!tasks.length && !tasksError && (
                   <tr>
                     <td colSpan={5} className="text-center py-3 text-text-muted text-xs">
                       No remediation tasks
+                    </td>
+                  </tr>
+                )}
+                {tasksError && !tasks.length && (
+                  <tr>
+                    <td colSpan={5} className="text-center py-3 text-danger text-xs">
+                      Failed to load remediation tasks. <button className="underline" onClick={() => setReloadKey((k) => k + 1)}>Retry</button>
                     </td>
                   </tr>
                 )}
@@ -336,7 +474,7 @@ export default function DevicePage() {
         <div ref={evidenceRef} id="evidence" className="scroll-mt-4">
           <h3 className="text-sm font-semibold mb-2">Evidence{evFor ? <span className="text-text-muted font-normal"> — {evFor}</span> : null}</h3>
           {evLoadingId && <div className="mono text-xs text-text-muted mb-2">Loading evidence…</div>}
-          {evError && <div className="mono text-xs text-vermilion mb-2">{evError}</div>}
+          {evError && <div className="mono text-xs text-text-secondary border border-[var(--border-default)] bg-[var(--bg-code)] rounded px-2 py-1.5 mb-2">{evError}</div>}
           <EvidenceDiff
             prePath={evidence?.preHash || evidence?.prePath}
             postPath={evidence?.postHash || evidence?.postPath}
@@ -348,6 +486,35 @@ export default function DevicePage() {
           {!evidence && !evError && <div className="mono text-xs text-text-muted mt-2">Select a finding “View evidence” or run verify to populate evidence diff. Fetched via GET /reports/evidence/:device/:finding/diff</div>}
         </div>
       </Content>
+      {/* Rollback reason modal (audited) */}
+      {rollbackOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onClick={() => setRollbackOpen(false)}>
+          <div onClick={e => e.stopPropagation()} className="bg-surface border border-[var(--border-default)] rounded-lg w-full max-w-md p-4 space-y-3" role="dialog" aria-label="Rollback reason">
+            <div className="flex justify-between items-center">
+              <h3 className="font-semibold text-text-primary">Rollback remediation</h3>
+              <button onClick={() => setRollbackOpen(false)} className="text-text-muted hover:text-text-primary" aria-label="Close">✕</button>
+            </div>
+            <div>
+              <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Reason (audited) *</label>
+              <input
+                value={rollbackReason}
+                onChange={e => setRollbackReason(e.target.value)}
+                placeholder="operator rollback"
+                className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary placeholder:text-text-muted focus:border-accent outline-none"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <Button variant="secondary" onClick={() => setRollbackOpen(false)}>Cancel</Button>
+              <Button variant="primary" onClick={confirmRollback} disabled={!rollbackReason.trim()}>Confirm</Button>
+            </div>
+          </div>
+        </div>
+      )}
+      {msg && (
+        <div className={`fixed bottom-4 right-4 z-50 max-w-sm px-4 py-2.5 rounded-lg border shadow-xl mono text-xs ${/fail|error/i.test(msg) ? "bg-vermilion text-white border-vermilion" : "bg-surface border-[var(--border-default)] text-text-primary"}`}>
+          {msg}
+        </div>
+      )}
     </Shell>
   );
 }

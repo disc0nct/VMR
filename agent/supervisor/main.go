@@ -91,14 +91,83 @@ func collectorPath(cfg Config) string {
 }
 
 // --- File queue (offline) ---
+// Queue files are envelopes: {"path": <POST target>, "body": <payload>}.
+// The target is stored at enqueue time so remediation results replay to
+// /remediations/:id/result instead of the inventory endpoint. Pre-upgrade
+// files without an envelope fall back to the inventory endpoint.
+// Head-of-line policy (documented): transport/5xx failures break the drain
+// (server down — preserve order, retry next heartbeat); 4xx responses are
+// poison (the server will never accept them) so the file is quarantined to
+// <name>.poison and the drain continues past it.
 func queueDir(cfg Config) string { return filepath.Join(cfg.DataDir, "queue") }
 
+const (
+	queueTTL      = 7 * 24 * time.Hour
+	maxQueueBytes = 100 * 1024 * 1024 // 100MB cap for the offline queue dir
+)
+
+type queuedItem struct {
+	Path string          `json:"path"`
+	Body json.RawMessage `json:"body"`
+}
+
+// queueFileExpired reports whether a queued file is older than the 7-day TTL.
+// Pure helper so it is unit-testable.
+func queueFileExpired(modTime, now time.Time) bool {
+	return now.Sub(modTime) > queueTTL
+}
+
+// queueDirSize sums regular file sizes in dir. Pure-ish (reads the FS only).
+func queueDirSize(dir string) int64 {
+	var total int64
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		if info, err := e.Info(); err == nil {
+			total += info.Size()
+		}
+	}
+	return total
+}
+
 func enqueue(cfg Config, payload []byte) error {
+	return enqueueTo(cfg, "", payload)
+}
+
+// enqueueTo stores payload with its POST target for replay by drainQueue.
+// Empty path means legacy/unknown target (drained as inventory).
+func enqueueTo(cfg Config, path string, payload []byte) error {
 	dir := queueDir(cfg)
 	_ = os.MkdirAll(dir, 0700)
+	if size := queueDirSize(dir); size >= maxQueueBytes {
+		log.Printf("queue full (%d bytes >= %d) — dropping payload for %s", size, maxQueueBytes, path)
+		return fmt.Errorf("queue full (%d bytes)", size)
+	}
+	if len(payload) == 0 {
+		payload = []byte(`{}`)
+	}
+	env, err := json.Marshal(queuedItem{Path: path, Body: json.RawMessage(payload)})
+	if err != nil {
+		return err
+	}
 	sum := sha256.Sum256([]byte(time.Now().String()))
 	fn := filepath.Join(dir, fmt.Sprintf("%d_%s.json", time.Now().UnixNano(), hex.EncodeToString(sum[:])[:6]))
-	return os.WriteFile(fn, payload, 0600)
+	return os.WriteFile(fn, env, 0600)
+}
+
+// resolveQueuedTarget extracts the replay target + body from a queue file.
+// Legacy files (raw payload, no envelope) replay to the inventory endpoint.
+func resolveQueuedTarget(deviceID string, b []byte) (string, []byte) {
+	var qi queuedItem
+	if err := json.Unmarshal(b, &qi); err == nil && qi.Path != "" && len(qi.Body) > 0 {
+		return qi.Path, []byte(qi.Body)
+	}
+	return fmt.Sprintf("/api/v1/agents/%s/inventory", deviceID), b
 }
 
 func drainQueue(cfg Config, deviceID string) {
@@ -107,31 +176,61 @@ func drainQueue(cfg Config, deviceID string) {
 	if err != nil {
 		return
 	}
+	now := time.Now()
 	for _, e := range entries {
 		if e.IsDir() {
 			continue
 		}
 		p := filepath.Join(dir, e.Name())
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		if queueFileExpired(info.ModTime(), now) {
+			log.Printf("dropping expired queue file %s (older than %v)", e.Name(), queueTTL)
+			_ = os.Remove(p)
+			continue
+		}
 		b, err := os.ReadFile(p)
 		if err != nil {
 			continue
 		}
-		url := fmt.Sprintf("/api/v1/agents/%s/inventory", deviceID)
-		resp, err := tryPostBulk(cfg, url, b) // queued full inventory: bulk timeout
-		if err == nil && noteDeviceStatus(cfg, url, resp.StatusCode) {
+		url, body := resolveQueuedTarget(deviceID, b)
+		var resp *http.Response
+		var postErr error
+		if strings.Contains(url, "/inventory") {
+			resp, postErr = tryPostBulk(cfg, url, body) // queued full inventory: bulk timeout
+		} else {
+			resp, postErr = tryPost(cfg, url, body)
+		}
+		if postErr == nil && noteDeviceStatus(cfg, url, resp.StatusCode) {
 			_ = resp.Body.Close()
 			os.Exit(1) // stale identity wiped above; supervisor restart re-enrolls
 		}
-		if err == nil && resp.StatusCode < 300 {
+		if postErr == nil && resp.StatusCode < 300 {
 			_ = resp.Body.Close()
 			_ = os.Remove(p)
-			log.Printf("drained queue %s", e.Name())
-		} else {
+			log.Printf("drained queue %s -> %s", e.Name(), url)
+			continue
+		}
+		if postErr != nil {
 			if resp != nil {
 				_ = resp.Body.Close()
 			}
-			break
+			break // transport error: server unreachable, preserve order
 		}
+		status := resp.StatusCode
+		_ = resp.Body.Close()
+		if status >= 400 && status < 500 {
+			// Poison file: the server rejected it and never will accept it.
+			// Quarantine aside (evidence preserved) and continue past it.
+			log.Printf("quarantining poison queue file %s (HTTP %d from %s)", e.Name(), status, url)
+			if err := os.Rename(p, p+".poison"); err != nil {
+				_ = os.Remove(p)
+			}
+			continue
+		}
+		break // 5xx: retry later, preserve order
 	}
 }
 
@@ -233,6 +332,9 @@ func httpClientShort(cfg Config) *http.Client {
 	return &http.Client{Timeout: 15 * time.Second, Transport: buildTransport(cfg)}
 }
 
+// tamperCheck is informational only: it logs a binary hash prefix for
+// debugging. There is no install-time pinned baseline to compare against,
+// so this MUST NOT be treated as tamper protection (see agent/README.md).
 func tamperCheck() {
 	exe, err := os.Executable()
 	if err != nil {
@@ -243,7 +345,7 @@ func tamperCheck() {
 		return
 	}
 	h := sha256.Sum256(b)
-	log.Printf("tamper check: binary sha256 %s…", hex.EncodeToString(h[:])[:16])
+	log.Printf("debug: binary sha256 %s… (informational only, not tamper protection)", hex.EncodeToString(h[:])[:16])
 }
 
 // run real commands with output capture and timeout
@@ -425,12 +527,7 @@ func runOsquery() (map[string]interface{}, bool) {
 		}
 	}
 	// Software + listening ports + kernel in one batch (each query returns a JSON array)
-	queries := map[string]string{
-		"software": "SELECT name AS name, version AS version, 'osquery' AS vendor FROM programs" +
-			mapOsqueryFallback(),
-		"ports":    "SELECT port, protocol, address FROM listening_ports WHERE port NOT IN (0)",
-		"services": "SELECT display_name AS name, status AS status FROM services WHERE status='RUNNING'",
-	}
+	queries := buildOsqueryQueries(runtime.GOOS)
 	results := map[string]interface{}{}
 	for key, q := range queries {
 		out, code := runCmd(60*time.Second, bin, "-S", "--json", q)
@@ -448,12 +545,28 @@ func runOsquery() (map[string]interface{}, bool) {
 	return results, true
 }
 
-func mapOsqueryFallback() string {
-	// On Linux, `programs` is Windows-only; use deb/rpm tables instead
-	if runtime.GOOS == "windows" {
-		return ""
+// buildOsqueryQueries returns the valid per-OS osquery pack. The `programs`
+// table is Windows-only, so on Linux software inventory queries the
+// deb_packages/rpm_packages tables combined with UNION ALL — a single valid
+// statement. (The old code appended "OR ..." to "FROM programs" with no
+// WHERE/UNION, which was invalid SQL and failed every run on Linux.)
+// Pure function so it is unit-testable. Callers keep the silent-continue
+// behavior: a failed query is skipped, and total failure returns ok=false.
+func buildOsqueryQueries(goos string) map[string]string {
+	ports := "SELECT port, protocol, address FROM listening_ports WHERE port NOT IN (0)"
+	services := "SELECT display_name AS name, status AS status FROM services WHERE status='RUNNING'"
+	if goos == "windows" {
+		return map[string]string{
+			"software": "SELECT name AS name, version AS version, 'osquery' AS vendor FROM programs",
+			"ports":    ports,
+			"services": services,
+		}
 	}
-	return " OR name IN (SELECT name FROM deb_packages) OR name IN (SELECT name FROM rpm_packages)"
+	return map[string]string{
+		"software": "SELECT name AS name, version AS version, 'deb' AS vendor FROM deb_packages UNION ALL SELECT name AS name, version AS version, 'rpm' AS vendor FROM rpm_packages",
+		"ports":    ports,
+		"services": services,
+	}
 }
 
 // --- Collector: native Go, zero external deps ---
@@ -504,26 +617,32 @@ func base64UrlDecode(s string) []byte {
 }
 
 // --- Helpers for F05/F09 precheck/postcheck/rollback with real OS commands ---
+// getFreeDiskMb returns free MB for path, or -1 when unknown. Unknown is
+// fail-closed: callers must treat -1 as "check failed", never as 2048MB.
 func getFreeDiskMb(path string) int {
 	if runtime.GOOS == "windows" {
 		// real Windows disk check via powershell Get-PSDrive
-		out, code := runCmd(10*time.Second, "powershell", "-NoProfile", "-Command", fmt.Sprintf("(Get-PSDrive -Name %s -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Free)/1MB; if(!$?) { (Get-CimInstance Win32_LogicalDisk -Filter \"DeviceID='C:'\" | Select-Object -ExpandProperty FreeSpace)/1MB }", strings.TrimSuffix(filepath.VolumeName(path), ":")))
+		drive := strings.TrimSuffix(filepath.VolumeName(path), ":")
+		if drive == "" {
+			drive = "C"
+		}
+		out, code := runCmd(10*time.Second, "powershell", "-NoProfile", "-Command", fmt.Sprintf("(Get-PSDrive -Name %s -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Free)/1MB; if(!$?) { (Get-CimInstance Win32_LogicalDisk -Filter \"DeviceID='C:'\" | Select-Object -ExpandProperty FreeSpace)/1MB }", drive))
 		if code == 0 {
-			out = strings.TrimSpace(out)
-			// powershell may output float with dot
-			if f, err := strconv.ParseFloat(strings.Fields(out)[0], 64); err == nil {
-				return int(f)
+			if fields := strings.Fields(strings.TrimSpace(out)); len(fields) > 0 {
+				if f, err := strconv.ParseFloat(fields[0], 64); err == nil {
+					return int(f)
+				}
 			}
 		}
-		// fallback: assume 2048
-		return 2048
+		return -1
 	}
 	// linux: real df -m (which internally uses Statfs syscall)
-	out, code := runCmd(5*time.Second, "sh", "-c", fmt.Sprintf("df -m %s 2>/dev/null | awk 'NR==2{print $4}'", path))
+	out, code := runCmd(5*time.Second, "sh", "-c", fmt.Sprintf("df -m %s 2>/dev/null | awk 'NR==2{print $4}'", shQuote(path)))
 	if code == 0 {
-		out = strings.TrimSpace(out)
-		if v, err := strconv.Atoi(strings.Fields(out)[0]); err == nil {
-			return v
+		if fields := strings.Fields(strings.TrimSpace(out)); len(fields) > 0 {
+			if v, err := strconv.Atoi(fields[0]); err == nil {
+				return v
+			}
 		}
 	}
 	// fallback alternative: try Statfs via df without awk
@@ -541,7 +660,87 @@ func getFreeDiskMb(path string) int {
 			}
 		}
 	}
-	return 2048
+	return -1
+}
+
+// serverHostFromURL extracts the host (no port/scheme) from a server base URL
+// for the ping fallback. Pure helper so it is unit-testable.
+func serverHostFromURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if i := strings.Index(s, "://"); i >= 0 {
+		s = s[i+3:]
+	}
+	if i := strings.Index(s, "/"); i >= 0 {
+		s = s[:i]
+	}
+	if i := strings.LastIndex(s, "@"); i >= 0 {
+		s = s[i+1:]
+	}
+	if strings.HasPrefix(s, "[") { // IPv6 literal
+		if i := strings.Index(s, "]"); i >= 0 {
+			return s[1:i]
+		}
+		return strings.Trim(s, "[]")
+	}
+	if i := strings.LastIndex(s, ":"); i >= 0 && !strings.Contains(s[i+1:], ":") {
+		// strip :port only when a single colon remains (host:port, not bare IPv6)
+		if strings.Count(s, ":") == 1 {
+			s = s[:i]
+		}
+	}
+	return s
+}
+
+// precheckTargetPath picks the mount/dir whose free space actually matters:
+// explicit params["path"] (alias "mount"), else the agent data dir, else an
+// OS default. Pure helper so it is unit-testable.
+func precheckTargetPath(cfg Config, params map[string]interface{}) string {
+	if params != nil {
+		for _, k := range []string{"path", "mount", "dir"} {
+			if v, ok := params[k].(string); ok && strings.TrimSpace(v) != "" {
+				return strings.TrimSpace(v)
+			}
+		}
+	}
+	if strings.TrimSpace(cfg.DataDir) != "" {
+		return cfg.DataDir
+	}
+	if runtime.GOOS == "windows" {
+		return `C:\`
+	}
+	return "/"
+}
+
+// effectiveFreeMb honors the freeDiskMb test/override param: when present and
+// >0 it wins (the real value stays in the logs). Pure helper for testing.
+func effectiveFreeMb(realMb int, params map[string]interface{}) int {
+	if params != nil {
+		if v, ok := params["freeDiskMb"]; ok {
+			switch n := v.(type) {
+			case float64:
+				if n > 0 {
+					return int(n)
+				}
+			case float32:
+				if n > 0 {
+					return int(n)
+				}
+			case int:
+				if n > 0 {
+					return n
+				}
+			case int64:
+				if n > 0 {
+					return int(n)
+				}
+			case json.Number:
+				if f, err := n.Float64(); err == nil && f > 0 {
+					return int(f)
+				}
+			}
+		}
+	}
+	return realMb
 }
 
 func checkConnectivity(serverURL string) bool {
@@ -565,12 +764,16 @@ func checkConnectivity(serverURL string) bool {
 		}
 	case <-time.After(3 * time.Second):
 	}
-	// fallback ping (real exec)
+	// fallback ping (real exec) against the ACTUAL server host, never localhost
+	host := serverHostFromURL(serverURL)
+	if host == "" {
+		return false
+	}
 	if runtime.GOOS == "windows" {
-		_, code := runCmd(5*time.Second, "ping", "-n", "1", "127.0.0.1")
+		_, code := runCmd(5*time.Second, "ping", "-n", "1", host)
 		return code == 0
 	}
-	_, code := runCmd(5*time.Second, "ping", "-c", "1", "-W", "2", "127.0.0.1")
+	_, code := runCmd(5*time.Second, "ping", "-c", "1", "-W", "2", host)
 	return code == 0
 }
 
@@ -581,11 +784,15 @@ func handlePrecheck(cfg Config, params map[string]interface{}) (string, int) {
 	} else if v, ok := params["minDiskMb"].(int); ok {
 		minDisk = v
 	}
-	freeMb := getFreeDiskMb("/")
-	if v, ok := params["freeDiskMb"].(float64); ok && v > 0 {
-		// allow test override but still keep real check in logs
-		log.Printf("precheck override freeDiskMb=%.0f (real %d)", v, freeMb)
+	targetPath := precheckTargetPath(cfg, params)
+	realMb := getFreeDiskMb(targetPath)
+	freeMb := effectiveFreeMb(realMb, params)
+	if freeMb != realMb {
+		// override honored (test/operator-supplied), real value kept in logs
+		log.Printf("precheck override freeDiskMb=%d (real %d on %s)", freeMb, realMb, targetPath)
 	}
+	diskKnown := freeMb >= 0
+	diskOk := diskKnown && freeMb >= minDisk
 	connectivity := func() bool {
 		// server health across the failover list (short timeouts); falls back to local ping
 		if resp, err := tryGet(cfg, "/health"); err == nil {
@@ -600,14 +807,14 @@ func handlePrecheck(cfg Config, params map[string]interface{}) (string, int) {
 	if v, ok := params["version"].(string); ok && v == "" {
 		versionOk = false
 	}
-	// real Statfs logging
-	log.Printf("precheck disk free=%d need=%d connectivity=%v versionOk=%v (Statfs+ping)", freeMb, minDisk, connectivity, versionOk)
+	// real Statfs logging; unknown disk space fails closed (diskKnown=false)
+	log.Printf("precheck disk free=%d need=%d path=%s known=%v connectivity=%v versionOk=%v (Statfs+ping)", freeMb, minDisk, targetPath, diskKnown, connectivity, versionOk)
 	checks := map[string]interface{}{
-		"disk":         map[string]interface{}{"ok": freeMb >= minDisk, "need": minDisk, "have": freeMb},
+		"disk":         map[string]interface{}{"ok": diskOk, "need": minDisk, "have": freeMb, "path": targetPath, "known": diskKnown},
 		"connectivity": map[string]interface{}{"ok": connectivity},
 		"version":      map[string]interface{}{"ok": versionOk},
 	}
-	ok := freeMb >= minDisk && connectivity && versionOk
+	ok := diskOk && connectivity && versionOk
 	out, _ := json.Marshal(map[string]interface{}{"ok": ok, "checks": checks})
 	if !ok {
 		return string(out), 1
@@ -615,24 +822,184 @@ func handlePrecheck(cfg Config, params map[string]interface{}) (string, int) {
 	return string(out), 0
 }
 
+// shQuote single-quotes s for safe interpolation into an sh -c string.
+// Pure helper so it is unit-testable.
+func shQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
+}
+
+// stablePostHash hashes the canonical JSON encoding of v (Go's json.Marshal
+// sorts map keys, so unlike fmt.Sprintf("%v") this is deterministic).
+func stablePostHash(v interface{}) string {
+	if v == nil {
+		v = map[string]interface{}{}
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		b = []byte(fmt.Sprintf("%v", v))
+	}
+	return fmt.Sprintf("sha256:%x", sha256.Sum256(b))
+}
+
+// splitVerTokens splits a version into alternating numeric/non-numeric tokens.
+func splitVerTokens(s string) []string {
+	var toks []string
+	var cur strings.Builder
+	curIsDigit := false
+	started := false
+	flush := func() {
+		if started {
+			toks = append(toks, cur.String())
+			cur.Reset()
+		}
+	}
+	for _, r := range s {
+		isDigit := r >= '0' && r <= '9'
+		isTokenChar := isDigit || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')
+		if !isTokenChar {
+			flush()
+			started = false
+			continue
+		}
+		if !started {
+			cur.WriteRune(r)
+			curIsDigit = isDigit
+			started = true
+			continue
+		}
+		if isDigit == curIsDigit {
+			cur.WriteRune(r)
+		} else {
+			flush()
+			cur.WriteRune(r)
+			curIsDigit = isDigit
+			started = true
+		}
+	}
+	flush()
+	return toks
+}
+
+func isNumTok(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// compareVersions compares versions semantically (numeric segments compare
+// numerically, so 1.10 > 1.9). Returns -1/0/+1. Pure helper for testing.
+func compareVersions(a, b string) int {
+	ta, tb := splitVerTokens(a), splitVerTokens(b)
+	for i := 0; i < len(ta) && i < len(tb); i++ {
+		if ta[i] == tb[i] {
+			continue
+		}
+		if isNumTok(ta[i]) && isNumTok(tb[i]) {
+			na, nb := strings.TrimLeft(ta[i], "0"), strings.TrimLeft(tb[i], "0")
+			if len(na) != len(nb) {
+				if len(na) < len(nb) {
+					return -1
+				}
+				return 1
+			}
+			if na < nb {
+				return -1
+			}
+			return 1
+		}
+		if ta[i] < tb[i] {
+			return -1
+		}
+		return 1
+	}
+	switch {
+	case len(ta) < len(tb):
+		return -1
+	case len(ta) > len(tb):
+		return 1
+	default:
+		return 0
+	}
+}
+
+// installedVersion queries the ACTUAL installed version of pkg from the OS:
+// dpkg-query/dpkg -s or rpm on Linux, registry inventory on Windows.
+// Returns "" when not installed/unknown (fail-closed for callers).
+func installedVersion(pkg string) string {
+	pkg = strings.TrimSpace(pkg)
+	if pkg == "" {
+		return ""
+	}
+	if runtime.GOOS == "windows" {
+		for _, p := range winPackages() {
+			if strings.EqualFold(strings.TrimSpace(p["name"]), pkg) {
+				return strings.TrimSpace(p["version"])
+			}
+		}
+		return ""
+	}
+	if _, err := exec.LookPath("dpkg-query"); err == nil {
+		if out, code := runCmd(10*time.Second, "dpkg-query", "-W", "-f=${Version}", pkg); code == 0 {
+			if v := strings.TrimSpace(out); v != "" {
+				return v
+			}
+		}
+	}
+	if out, code := runCmd(10*time.Second, "dpkg", "-s", pkg); code == 0 {
+		for _, line := range strings.Split(out, "\n") {
+			if strings.HasPrefix(line, "Version: ") {
+				return strings.TrimSpace(strings.TrimPrefix(line, "Version: "))
+			}
+		}
+	}
+	if _, err := exec.LookPath("rpm"); err == nil {
+		if out, code := runCmd(10*time.Second, "rpm", "-q", "--queryformat", "%{VERSION}", pkg); code == 0 {
+			if v := strings.TrimSpace(out); v != "" && !strings.Contains(v, "is not installed") {
+				return v
+			}
+		}
+	}
+	return ""
+}
+
 func handlePostCheck(params map[string]interface{}) (string, int) {
 	targetVersion, _ := params["targetVersion"].(string)
 	version, _ := params["version"].(string)
+	pkgParam, _ := params["pkg"].(string)
+	if pkgParam == "" {
+		pkgParam, _ = params["name"].(string)
+	}
 	softwareExists := true
 	if v, ok := params["softwareExists"].(bool); ok {
 		softwareExists = v
 	}
-	// capture sha256(JSON(postState)) as per spec
+	// Real check: when a package is named, query the OS for its ACTUAL
+	// installed version instead of trusting the caller-supplied string.
+	if pkgParam != "" {
+		version = installedVersion(pkgParam)
+	}
+	// capture sha256(canonical-JSON(postState)) as per spec (deterministic)
 	postState := params["postState"]
 	if postState == nil {
 		postState = map[string]interface{}{"version": version, "targetVersion": targetVersion}
 	}
-	postHash := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(fmt.Sprintf("%v", postState))))
+	postHash := stablePostHash(postState)
 	var ok bool
 	if !softwareExists {
-		ok = true
+		// removal postcheck: pass only if the package is really gone
+		if pkgParam != "" {
+			ok = installedVersion(pkgParam) == ""
+		} else {
+			ok = true
+		}
 	} else if targetVersion != "" && version != "" {
-		ok = version == targetVersion || version >= targetVersion
+		ok = compareVersions(version, targetVersion) >= 0
 	} else {
 		ok = version != ""
 	}
@@ -676,23 +1043,22 @@ func handleRollback(params map[string]interface{}) (string, int) {
 		}
 		return "rollback requires kb or pkg on windows", 1
 	}
-	// Linux rollback
+	// Linux rollback (pkg-targeted only — never a blind `history undo last`,
+	// which would revert an unrelated transaction)
 	if pkg != "" && oldVersion != "" {
-		// try apt downgrade, then yum history undo, then snap revert
+		// try apt downgrade, then yum/dnf pkg-targeted downgrade, then snap revert
 		if _, err := exec.LookPath("apt-get"); err == nil {
-			out, code := runCmd(30*time.Minute, "sh", "-c", fmt.Sprintf("DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades %s=%s", pkg, oldVersion))
+			out, code := runCmd(30*time.Minute, "sh", "-c", fmt.Sprintf("DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades %s=%s", shQuote(pkg), shQuote(oldVersion)))
 			if code == 0 {
 				return out, code
 			}
 			// fallback yum style
 		}
 		if _, err := exec.LookPath("yum"); err == nil {
-			out, code := runCmd(30*time.Minute, "yum", "history", "undo", "last", "-y")
+			out, code := runCmd(30*time.Minute, "yum", "-y", "downgrade", fmt.Sprintf("%s-%s", pkg, oldVersion))
 			if code == 0 {
 				return out, code
 			}
-			out2, code2 := runCmd(30*time.Minute, "yum", "-y", "downgrade", fmt.Sprintf("%s-%s", pkg, oldVersion))
-			return out2, code2
 		}
 		if _, err := exec.LookPath("dnf"); err == nil {
 			out, code := runCmd(30*time.Minute, "dnf", "-y", "downgrade", fmt.Sprintf("%s-%s", pkg, oldVersion))
@@ -709,14 +1075,17 @@ func handleRollback(params map[string]interface{}) (string, int) {
 		return fmt.Sprintf("rollback pkg %s to %s failed - no manager succeeded", pkg, oldVersion), 1
 	}
 	if pkg != "" {
-		// generic undo last
+		// pkg-targeted downgrade (no version known); snap revert as fallback
 		if _, err := exec.LookPath("yum"); err == nil {
-			return runCmd(10*time.Minute, "yum", "history", "undo", "last", "-y")
+			return runCmd(10*time.Minute, "yum", "-y", "downgrade", pkg)
+		}
+		if _, err := exec.LookPath("dnf"); err == nil {
+			return runCmd(10*time.Minute, "dnf", "-y", "downgrade", pkg)
 		}
 		if _, err := exec.LookPath("snap"); err == nil {
 			return runCmd(10*time.Minute, "snap", "revert", pkg)
 		}
-		return runCmd(10*time.Minute, "sh", "-c", fmt.Sprintf("apt-get install -y %s || dnf history undo last", pkg))
+		return runCmd(10*time.Minute, "sh", "-c", fmt.Sprintf("DEBIAN_FRONTEND=noninteractive apt-get install -y %s", shQuote(pkg)))
 	}
 	return "rollback requires pkg or kb param", 1
 }
@@ -759,7 +1128,7 @@ func handleUninstall(cfg Config, deviceID, taskID string) {
 	resp, err := tryPost(cfg, fmt.Sprintf("/api/v1/remediations/%s/result", taskID), b)
 	if err != nil {
 		log.Printf("uninstall report fail: %v (queued; proceeding with uninstall anyway)", err)
-		_ = enqueue(cfg, b)
+		_ = enqueueTo(cfg, fmt.Sprintf("/api/v1/remediations/%s/result", taskID), b)
 	} else {
 		_ = resp.Body.Close()
 		log.Printf("uninstall reported -> %d", resp.StatusCode)
@@ -854,7 +1223,7 @@ func execute(cfg Config, deviceID, action string, params map[string]interface{},
 			if resp != nil {
 				_ = resp.Body.Close()
 			}
-			_ = enqueue(cfg, b)
+			_ = enqueueTo(cfg, scanPath, b)
 			return
 		}
 		if noteDeviceStatus(cfg, scanPath, resp.StatusCode) {
@@ -877,7 +1246,7 @@ func execute(cfg Config, deviceID, action string, params map[string]interface{},
 		case "windows":
 			stdout, exitCode = execWindows(action, pkg, kb, name, svc, regKey, regValue, regData, regType, port, dirFW, script, params)
 		default: // linux
-			stdout, exitCode = execLinux(action, pkg, name, svc, port, script)
+			stdout, exitCode = execLinux(action, pkg, name, svc, port, script, params)
 		}
 	}
 
@@ -888,7 +1257,7 @@ func execute(cfg Config, deviceID, action string, params map[string]interface{},
 	resp, err := tryPost(cfg, fmt.Sprintf("/api/v1/remediations/%s/result", taskID), b)
 	if err != nil {
 		log.Printf("report fail: %v (queued)", err)
-		_ = enqueue(cfg, b)
+		_ = enqueueTo(cfg, fmt.Sprintf("/api/v1/remediations/%s/result", taskID), b)
 		return
 	}
 	defer resp.Body.Close()
@@ -900,6 +1269,110 @@ func truncate(s string, n int) string {
 		return s
 	}
 	return s[:n] + "…"
+}
+
+// firewallShouldBlock interprets the firewall_rule "block" param.
+// Default is block=true; only an explicit boolean false unblocks.
+// Pure helper so it is unit-testable.
+func firewallShouldBlock(params map[string]interface{}) bool {
+	if params != nil {
+		if v, ok := params["block"]; ok {
+			if b, ok := v.(bool); ok {
+				return b
+			}
+		}
+	}
+	return true
+}
+
+// firewalldPortArgs returns the firewall-cmd argv for (un)blocking a TCP port
+// as two separate invocations (add/remove + reload) — never a literal "&&",
+// which exec passes as a plain argument (no shell) and always fails.
+// Pure helper so it is unit-testable.
+func firewalldPortArgs(port string, block bool) (first []string, second []string) {
+	if block {
+		first = []string{"--permanent", "--add-port=" + port + "/tcp"}
+	} else {
+		first = []string{"--permanent", "--remove-port=" + port + "/tcp"}
+	}
+	second = []string{"--reload"}
+	return first, second
+}
+
+// maxScriptBytes caps script_run_sandboxed payloads (RCE-as-root guard).
+const maxScriptBytes = 64 * 1024
+
+// scriptSizeOK rejects oversized scripts before they are written to disk.
+// Pure helper so it is unit-testable.
+func scriptSizeOK(script string) bool {
+	return len(script) <= maxScriptBytes
+}
+
+// selectLowPrivRunner picks how to drop privileges for script execution when
+// running as root: runuser > setpriv > su, else "" (no backend available).
+// Pure helper (filesystem-agnostic) so it is unit-testable.
+func selectLowPrivRunner(isRoot bool, hasRunuser, hasSetpriv, hasSu bool) string {
+	if !isRoot {
+		return ""
+	}
+	switch {
+	case hasRunuser:
+		return "runuser"
+	case hasSetpriv:
+		return "setpriv"
+	case hasSu:
+		return "su"
+	default:
+		return ""
+	}
+}
+
+// lowPrivArgs builds the argv that runs tmpFile as user `nobody` via method.
+// Pure helper so it is unit-testable.
+func lowPrivArgs(method, tmpFile string) []string {
+	switch method {
+	case "runuser":
+		return []string{"runuser", "-u", "nobody", "--", "sh", tmpFile}
+	case "setpriv":
+		return []string{"setpriv", "--reuid=nobody", "--regid=nogroup", "--clear-groups", "sh", tmpFile}
+	case "su":
+		return []string{"su", "nobody", "-s", "/bin/sh", "-c", "sh " + shQuote(tmpFile)}
+	default:
+		return []string{"sh", tmpFile}
+	}
+}
+
+// lowPrivRunner detects the available privilege-drop backend on this host.
+func lowPrivRunner() string {
+	_, runuserErr := exec.LookPath("runuser")
+	_, setprivErr := exec.LookPath("setpriv")
+	_, suErr := exec.LookPath("su")
+	return selectLowPrivRunner(os.Geteuid() == 0, runuserErr == nil, setprivErr == nil, suErr == nil)
+}
+
+// runScriptLowPriv executes a script file with a 15m timeout, dropping to the
+// `nobody` user when running as root and a backend exists. Falls back to the
+// current user with a log line when no backend is available.
+//
+// RESIDUAL RISK (documented): scripts still execute code on the host with at
+// least the agent's privileges. The size cap, timeout, and nobody-fallback
+// raise the bar but do not sandbox syscalls, filesystem, or network access —
+// treat script_run_sandboxed as privileged code execution gated by Ed25519
+// command signatures, not as an isolated sandbox.
+func runScriptLowPriv(tmpFile string) (string, int) {
+	if method := lowPrivRunner(); method != "" {
+		args := lowPrivArgs(method, tmpFile)
+		return runCmd(15*time.Minute, args[0], args[1:]...)
+	}
+	log.Printf("script_run_sandboxed: no low-privilege backend (runuser/setpriv/su) — running as current user")
+	return runCmd(15*time.Minute, "sh", tmpFile)
+}
+
+// isStubIdentity reports a failed-enrollment placeholder identity ("dev_stub"
+// or empty). Such identities must never be persisted and the agent must never
+// run with one (it would poll deaf, unable to verify commands).
+func isStubIdentity(deviceID string) bool {
+	return deviceID == "" || strings.HasPrefix(deviceID, "dev_stub")
 }
 
 func execWindows(action, pkg, kb, name, svc, regKey, regValue, regData, regType, port, dirFW, script string, params map[string]interface{}) (string, int) {
@@ -935,7 +1408,10 @@ func execWindows(action, pkg, kb, name, svc, regKey, regValue, regData, regType,
 		if svc == "" {
 			return "service_disable requires service param", 1
 		}
-		return runCmd(5*time.Minute, "sc", "config", svc, "start=", "disabled")
+		// Stop first so a running service actually stops, then disable future starts.
+		out1, _ := runCmd(5*time.Minute, "sc", "stop", svc)
+		out2, code2 := runCmd(5*time.Minute, "sc", "config", svc, "start=", "disabled")
+		return out1 + "\n" + out2, code2
 	case "registry_set":
 		if regKey == "" || regValue == "" {
 			return "registry_set requires key+value params", 1
@@ -963,6 +1439,12 @@ func execWindows(action, pkg, kb, name, svc, regKey, regValue, regData, regType,
 		if script == "" {
 			return "script_run_sandboxed requires script param", 1
 		}
+		// Size cap (RCE-as-SYSTEM guard); see runScriptLowPriv residual-risk note.
+		// No low-privilege backend exists for service processes on Windows, so
+		// this runs as the service account — gated by Ed25519 signatures only.
+		if !scriptSizeOK(script) {
+			return fmt.Sprintf("script_run_sandboxed rejected: script %d bytes exceeds %d-byte cap", len(script), maxScriptBytes), 1
+		}
 		tmp := filepath.Join(os.TempDir(), fmt.Sprintf("vmr-script-%d.ps1", time.Now().UnixNano()))
 		if err := os.WriteFile(tmp, []byte(script), 0600); err != nil {
 			return "write script fail: " + err.Error(), 1
@@ -976,7 +1458,7 @@ func execWindows(action, pkg, kb, name, svc, regKey, regValue, regData, regType,
 	}
 }
 
-func execLinux(action, pkg, name, svc, port, script string) (string, int) {
+func execLinux(action, pkg, name, svc, port, script string, params map[string]interface{}) (string, int) {
 	switch action {
 	case "patch_install":
 		// apt full-upgrade (security) / dnf update --security
@@ -1008,7 +1490,10 @@ func execLinux(action, pkg, name, svc, port, script string) (string, int) {
 		if _, err := exec.LookPath("apt-get"); err == nil {
 			return runCmd(15*time.Minute, "apt-get", "remove", "-y", name)
 		}
-		return runCmd(15*time.Minute, "dnf", "-y", "remove", name)
+		if _, err := exec.LookPath("dnf"); err == nil {
+			return runCmd(15*time.Minute, "dnf", "-y", "remove", name)
+		}
+		return runCmd(15*time.Minute, "yum", "-y", "remove", name)
 	case "service_disable":
 		if svc == "" {
 			return "service_disable requires service", 1
@@ -1020,13 +1505,30 @@ func execLinux(action, pkg, name, svc, port, script string) (string, int) {
 		if port == "" {
 			return "firewall_rule requires port", 1
 		}
+		block := firewallShouldBlock(params)
 		if _, err := exec.LookPath("ufw"); err == nil {
-			return runCmd(5*time.Minute, "ufw", "deny", port+"/tcp")
+			if block {
+				return runCmd(5*time.Minute, "ufw", "deny", port+"/tcp")
+			}
+			// Unblock path: actually delete the deny rule again.
+			return runCmd(5*time.Minute, "ufw", "delete", "deny", port+"/tcp")
 		}
 		if _, err := exec.LookPath("firewall-cmd"); err == nil {
-			return runCmd(5*time.Minute, "firewall-cmd", "--permanent", "--remove-port="+port+"/tcp", "&&", "firewall-cmd", "--reload")
+			// Two separate invocations: block = --add-port, unblock =
+			// --remove-port, then reload. ("--reload" must never be passed
+			// as a literal "&&" argv — exec has no shell.)
+			first, second := firewalldPortArgs(port, block)
+			out1, code1 := runCmd(5*time.Minute, "firewall-cmd", first...)
+			if code1 != 0 {
+				return out1, code1
+			}
+			out2, code2 := runCmd(5*time.Minute, "firewall-cmd", second...)
+			return out1 + "\n" + out2, code2
 		}
-		return runCmd(5*time.Minute, "iptables", "-A", "INPUT", "-p", "tcp", "--dport", port, "-j", "DROP")
+		if block {
+			return runCmd(5*time.Minute, "iptables", "-A", "INPUT", "-p", "tcp", "--dport", port, "-j", "DROP")
+		}
+		return runCmd(5*time.Minute, "iptables", "-D", "INPUT", "-p", "tcp", "--dport", port, "-j", "DROP")
 	case "config_hardening":
 		if script != "" {
 			tmp := fmt.Sprintf("/tmp/vmr-script-%d.sh", time.Now().UnixNano())
@@ -1041,12 +1543,17 @@ func execLinux(action, pkg, name, svc, port, script string) (string, int) {
 		if script == "" {
 			return "script_run_sandboxed requires script", 1
 		}
+		// Size cap + low-privilege execution; see runScriptLowPriv for the
+		// documented residual risk. API unchanged (same action/params/timeout).
+		if !scriptSizeOK(script) {
+			return fmt.Sprintf("script_run_sandboxed rejected: script %d bytes exceeds %d-byte cap", len(script), maxScriptBytes), 1
+		}
 		tmp := fmt.Sprintf("/tmp/vmr-script-%d.sh", time.Now().UnixNano())
 		if err := os.WriteFile(tmp, []byte(script), 0700); err != nil {
 			return "write script fail", 1
 		}
 		defer os.Remove(tmp)
-		return runCmd(15*time.Minute, "sh", tmp)
+		return runScriptLowPriv(tmp)
 	case "run_scan":
 		return "scan handled by supervisor inventory cycle", 0
 	default:
@@ -1245,20 +1752,11 @@ func enroll(cfg Config) (string, string, string, error) {
 	return res.DeviceId, res.ServerPublicKey, res.CertFingerprint, nil
 }
 
-func selfUpdateCheck(cfg Config) {
-	url := "/api/v1/agents/update/manifest.json"
-	resp, err := tryGet(cfg, url)
-	if err != nil {
-		return
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return
-	}
-	body, _ := io.ReadAll(resp.Body)
-	log.Printf("update manifest available: %d bytes (staged)", len(body))
-	_ = ed25519.Verify // reserved for manifest verify
-}
+// NOTE: no self-update path exists by design. The agent never replaces its
+// own binary: there is no manifest verification/download/replace/restart
+// code, so there is no hourly update ticker either. Upgrades ship via the
+// installer packages (install.sh / install.ps1), which can verify artifacts
+// out-of-band before replacing the binary and restarting the service.
 
 // ensureTools silently installs trivy and osquery if not present.
 // Detects OS + package manager, runs the right install commands.
@@ -1532,7 +2030,7 @@ func runAgent(cfg Config, deviceID string) {
 		resp, err := tryPostBulk(cfg, invPath, b) // full inventory: bulk timeout
 		if err != nil || resp.StatusCode >= 300 {
 			log.Printf("inventory push failed, queued: %v", err)
-			_ = enqueue(cfg, b)
+			_ = enqueueTo(cfg, invPath, b)
 			if resp != nil {
 				_ = resp.Body.Close()
 			}
@@ -1549,11 +2047,12 @@ func runAgent(cfg Config, deviceID string) {
 
 	scanTicker := time.NewTicker(6 * time.Hour)
 	defer scanTicker.Stop()
-	updateTicker := time.NewTicker(1 * time.Hour)
-	defer updateTicker.Stop()
 
 	// Long-poll loop: each heartbeat blocks up to 25s server-side for pushed commands,
 	// so effective cycle is ~30s with sub-second command delivery; also acts as liveness.
+	// NOTE: there is deliberately no self-update ticker. The agent never
+	// auto-replaces its own binary (no manifest verification/replace/restart
+	// path exists); upgrades ship via the installer packages only.
 	for {
 		cfg = heartbeat(cfg, deviceID) // returns cfg with any self-healed serverPubKey
 		jitter := time.Duration(time.Now().UnixNano()%5) * time.Second
@@ -1565,11 +2064,6 @@ func runAgent(cfg Config, deviceID string) {
 	// takes minutes, and blocking on it delayed command delivery (an operator
 	// Remove click sat unhandled until the scan finished).
 	go doInventory()
-		default:
-		}
-		select {
-		case <-updateTicker.C:
-			selfUpdateCheck(cfg)
 		default:
 		}
 	}
@@ -1625,7 +2119,7 @@ func main() {
 			if enrollErr != nil {
 				log.Printf("ERROR: enroll persist failures: %v", enrollErr)
 			}
-			if deviceID == "" || strings.HasPrefix(deviceID, "dev_stub") {
+			if isStubIdentity(deviceID) {
 				// Never persist a stub identity and never run deaf: exit so the
 				// supervisor restarts us with backoff and retries enrollment.
 			 // (Expired token? Reinstall with a fresh one from the console.)

@@ -174,7 +174,7 @@ describe("verify endpoint (F08) — version >= fixedVersion", () => {
       const schedRes = await request(app).post(`/api/v1/remediations/${task.id}/schedule`).set("Authorization", bearer("Operator")).send({ windowId: "immediate", force: true });
       expect([200,201].includes(schedRes.status)).toBe(true);
       // result success
-      await request(app).post(`/api/v1/remediations/${task.id}/result`).set("Authorization", bearer("Operator")).send({ exitCode: 0, stdout: "upgraded openssl to 3.0.14", preHash: "sha256:pre", postHash: "sha256:post", attestationSig: "sig" });
+      await request(app).post(`/api/v1/remediations/${task.id}/result`).set("Authorization", bearer("Operator")).send({ exitCode: 0, stdout: "upgraded openssl to 3.0.14", preHash: "sha256:pre", postHash: "sha256:post", attestationSig: "ed25519:test" });
       // simulate agent upgraded software to 3.0.14
       await upsertSoftware(dev.id, { name: "openssl", version: "3.0.14" });
       const res = await request(app).post(`/api/v1/remediations/${task.id}/verify`).set("Authorization", bearer("Operator")).send({});

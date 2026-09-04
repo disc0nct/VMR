@@ -1,21 +1,31 @@
 "use client";
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { ThemeToggle } from "./theme-toggle";
 import { useAuth } from "./auth";
+import { RoleGate, useRole } from "./rbac";
 
-const NAV = [
+// Visibility contract (enforced identically for the link list AND the
+// forbidden-page redirect below — both read the same gate fields):
+// - Viewer: everything except Users / Settings / Policies / Integrations.
+// - Users: SuperAdmin only (expressed as action="create_user", which only
+//   SuperAdmin holds — no hand-rolled role check).
+// - Auditor: Dashboard + Audit + Reports only.
+// - Analyst / Operator / TenantAdmin: everything except Users.
+const OPS = ["SuperAdmin", "TenantAdmin", "Analyst", "Operator"];
+type NavItem = { href: string; label: string; icon: string; count: null; action?: string; roles?: string[] };
+const NAV: NavItem[] = [
   { href: "/", label: "Dashboard", icon: "M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0h6", count: null },
-  { href: "/findings", label: "Findings", icon: "M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z", count: null },
-  { href: "/remediations", label: "Remediations", icon: "M9 12l2 2 4-4m6 2a9 9 0 11-18 0 18 18 0 0118 0z", count: null },
-  { href: "/devices", label: "Devices", icon: "M9 3v2m6-2v2M9 19v2m6-2v2M5 9H3m2 6H3m18-6h-2m-2 6h2M7 19h10a2 2 0 002-2V7a2 2 0 00-2-2H7a2 2 0 00-2 2v10a2 2 0 002 2zM9 9h6v6H9z", count: null },
-  { href: "/policies", label: "Policies", icon: "M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z", count: null },
-  { href: "/users", label: "Users", icon: "M12 4.354a4 4 0 110 5.292M15 21H3v-1a6 6 0 0112 0v1zm0 0h6v-1a6 6 0 00-9-5.197M13 7a4 4 0 11-8 0 4 4 0 018 0z", count: null },
+  { href: "/findings", label: "Findings", icon: "M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z", count: null, roles: [...OPS, "Viewer"] },
+  { href: "/remediations", label: "Remediations", icon: "M9 12l2 2 4-4m6 2a9 9 0 11-18 0 18 18 0 0118 0z", count: null, roles: [...OPS, "Viewer"] },
+  { href: "/devices", label: "Devices", icon: "M9 3v2m6-2v2M9 19v2m6-2v2M5 9H3m2 6H3m18-6h-2m-2 6h2M7 19h10a2 2 0 002-2V7a2 2 0 00-2-2H7a2 2 0 00-2 2v10a2 2 0 002 2zM9 9h6v6H9z", count: null, roles: [...OPS, "Viewer"] },
+  { href: "/policies", label: "Policies", icon: "M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z", count: null, roles: OPS },
+  { href: "/users", label: "Users", icon: "M12 4.354a4 4 0 110 5.292M15 21H3v-1a6 6 0 0112 0v1zm0 0h6v-1a6 6 0 00-9-5.197M13 7a4 4 0 11-8 0 4 4 0 018 0z", count: null, action: "create_user" },
   { href: "/audit", label: "Audit", icon: "M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-6 9l2 2 4-4", count: null },
   { href: "/reports", label: "Reports", icon: "M9 17v-2m3 2v-4m3 4v-6m2 10H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z", count: null },
-  { href: "/integrations", label: "Integrations", icon: "M13 10V3L4 14h7v7l9-11h-7z", count: null },
-  { href: "/settings", label: "Settings", icon: "M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.065-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z", count: null },
+  { href: "/integrations", label: "Integrations", icon: "M13 10V3L4 14h7v7l9-11h-7z", count: null, roles: OPS },
+  { href: "/settings", label: "Settings", icon: "M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.065-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z", count: null, roles: OPS },
 ];
 
 /**
@@ -68,16 +78,43 @@ function UserChip() {
 
 export function Shell({ children, active }: { children: React.ReactNode; active: string }) {
   const { user, loaded } = useAuth();
+  const { can, is } = useRole();
   const router = useRouter();
+  const pathname = usePathname();
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
 
-  // Client-side guard: if middleware missed (e.g. dev or direct localStorage clear), push to login
+  // Same gate the nav list uses, as booleans (for the redirect below).
+  const activeItem = NAV.find(n => n.href === active);
+  const activeAllowed =
+    !activeItem ||
+    (activeItem.action ? can(activeItem.action) : true) &&
+    (activeItem.roles?.length ? is(...activeItem.roles) : true);
+
+  // Client-side guard: if middleware missed (e.g. dev or direct localStorage clear), push to login.
+  // Role-aware redirect: an authenticated role landing on a forbidden page is
+  // sent to / with a flash message instead of being stuck (e.g. Auditor on /users).
   useEffect(() => {
-    if (loaded && !user) {
+    if (!loaded) return;
+    if (!user) {
       const next = encodeURIComponent(window.location.pathname + window.location.search);
       router.replace(`/login?next=${next}`);
+      return;
     }
-  }, [loaded, user, router]);
+    if (activeItem && !activeAllowed) {
+      try {
+        sessionStorage.setItem("vmr_notice", `Access denied for ${activeItem.href} (${user.role}) — redirected to Dashboard.`);
+      } catch { /* storage unavailable: redirect anyway */ }
+      router.replace("/");
+    }
+  }, [loaded, user, activeItem, activeAllowed, router]);
+
+  // Flash message set by the redirect above (or a login ?denied= handoff).
+  useEffect(() => {
+    let msg: string | null = null;
+    try { msg = sessionStorage.getItem("vmr_notice"); sessionStorage.removeItem("vmr_notice"); } catch { msg = null; }
+    if (msg) setNotice(msg);
+  }, [pathname]);
 
   return (
     <div className="flex h-screen overflow-hidden">
@@ -92,14 +129,17 @@ export function Shell({ children, active }: { children: React.ReactNode; active:
           <span className="mono text-2xs text-accent mt-0.5">v0.1</span>
         </div>
 
-        {/* Nav */}
+        {/* Nav — filtered by role via the shared RoleGate helper (dogfooding
+            rbac.tsx instead of hand-rolled role checks). */}
         <nav className="flex-1 px-2 py-3 space-y-0.5 overflow-y-auto relative">
           {NAV.map(item => (
-            <Link key={item.href} href={item.href}
-              className={`nav-item relative ${active === item.href ? "active" : ""}`}>
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="shrink-0"><path strokeLinecap="round" strokeLinejoin="round" d={item.icon}/></svg>
-              <span>{item.label}</span>
-            </Link>
+            <RoleGate key={item.href} action={item.action} roles={item.roles}>
+              <Link href={item.href}
+                className={`nav-item relative ${active === item.href ? "active" : ""}`}>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="shrink-0"><path strokeLinecap="round" strokeLinejoin="round" d={item.icon}/></svg>
+                <span>{item.label}</span>
+              </Link>
+            </RoleGate>
           ))}
         </nav>
 
@@ -129,6 +169,12 @@ export function Shell({ children, active }: { children: React.ReactNode; active:
 
         {/* Content */}
         <main className="flex-1 overflow-y-auto bg-bg-app">
+          {notice && (
+            <div role="alert" className="mx-4 lg:mx-6 mt-4 px-3.5 py-2.5 rounded-md border bg-amber-500/10 border-amber-500/30 text-xs text-amber-200 flex items-center justify-between gap-3">
+              <span>{notice}</span>
+              <button onClick={() => setNotice(null)} aria-label="Dismiss" className="shrink-0 px-2 py-0.5 rounded hover:bg-surface-hover text-text-muted hover:text-text-primary">✕</button>
+            </div>
+          )}
           {children}
         </main>
       </div>

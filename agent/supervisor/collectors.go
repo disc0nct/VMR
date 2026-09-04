@@ -6,6 +6,8 @@ package main
 
 import (
 	"bufio"
+	"crypto/x509"
+	"encoding/pem"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -109,32 +111,44 @@ func linuxOSVersion() string {
 	return "Linux"
 }
 
+// parseDpkgStatus parses /var/lib/dpkg/status content, returning only
+// installed packages ("install ok installed"). Pure helper for testing.
+func parseDpkgStatus(data string) []map[string]string {
+	var pkgs []map[string]string
+	scanner := bufio.NewScanner(strings.NewReader(data))
+	scanner.Buffer(make([]byte, 1024*1024), 1024*1024)
+	var name, version, status string
+	flush := func() {
+		// Respect the Status field: only "install ok installed" entries are
+		// actually present. Without this, removed-but-not-purged packages
+		// (deinstall ok config-files) ghost as installed software.
+		if name != "" && version != "" && strings.Contains(status, "install ok installed") {
+			pkgs = append(pkgs, map[string]string{"name": name, "version": version, "vendor": "debian"})
+		}
+		name, version, status = "", "", ""
+	}
+	for scanner.Scan() {
+		line := scanner.Text()
+		if strings.HasPrefix(line, "Package: ") {
+			flush()
+			name = strings.TrimPrefix(line, "Package: ")
+		} else if strings.HasPrefix(line, "Version: ") {
+			version = strings.TrimPrefix(line, "Version: ")
+		} else if strings.HasPrefix(line, "Status: ") {
+			status = strings.TrimPrefix(line, "Status: ")
+		} else if line == "" {
+			flush()
+		}
+	}
+	flush()
+	return pkgs
+}
+
 func linuxPackages() []map[string]string {
 	var pkgs []map[string]string
 	// Debian/Ubuntu: parse /var/lib/dpkg/status (fast, no subprocess)
 	if data, err := os.ReadFile("/var/lib/dpkg/status"); err == nil {
-		scanner := bufio.NewScanner(strings.NewReader(string(data)))
-		scanner.Buffer(make([]byte, 1024*1024), 1024*1024)
-		var name, version string
-		flush := func() {
-			if name != "" && version != "" {
-				pkgs = append(pkgs, map[string]string{"name": name, "version": version, "vendor": "debian"})
-			}
-			name, version = "", ""
-		}
-		for scanner.Scan() {
-			line := scanner.Text()
-			if strings.HasPrefix(line, "Package: ") {
-				flush()
-				name = strings.TrimPrefix(line, "Package: ")
-			} else if strings.HasPrefix(line, "Version: ") {
-				version = strings.TrimPrefix(line, "Version: ")
-			} else if line == "" {
-				flush()
-			}
-		}
-		flush()
-		return pkgs
+		return parseDpkgStatus(string(data))
 	}
 	// RHEL/CentOS: rpm -qa
 	out, err := exec.Command("rpm", "-qa", "--queryformat", "%{NAME}\t%{VERSION}\n").Output()
@@ -159,7 +173,7 @@ func linuxPorts() []map[string]string {
 			if line == "" {
 				continue
 			}
-			ports = append(ports, map[string]string{"raw": line})
+			ports = append(ports, enrichLinuxPortLine(line))
 		}
 	}
 	if len(ports) > 0 {
@@ -173,10 +187,57 @@ func linuxPorts() []map[string]string {
 			if line == "" || strings.HasPrefix(line, "Active") {
 				continue
 			}
-			ports = append(ports, map[string]string{"raw": line})
+			ports = append(ports, enrichLinuxPortLine(line))
 		}
 	}
 	return ports
+}
+
+// enrichLinuxPortLine keeps {raw} and adds cheap parsed triples
+// (proto/port/process) alongside. Unparseable lines keep raw only.
+func enrichLinuxPortLine(raw string) map[string]string {
+	m := map[string]string{"raw": raw}
+	f := strings.Fields(raw)
+	if len(f) == 0 {
+		return m
+	}
+	m["proto"] = strings.ToLower(f[0])
+	// ss layout: Netid State Recv-Q Send-Q Local:port Peer:port Process
+	// netstat layout: Proto Recv-Q Send-Q Local Foreign State PID/Program
+	local := ""
+	if len(f) >= 5 && (f[0] == "tcp" || f[0] == "TCP" || f[0] == "udp" || f[0] == "UDP" || strings.HasPrefix(f[0], "tcp") || strings.HasPrefix(f[0], "udp")) {
+		// ss puts local at index 4; netstat at index 3 — disambiguate via header-less heuristic:
+		// prefer the first field containing a colon after index 2.
+		for _, cand := range f[1:] {
+			if strings.Contains(cand, ":") {
+				local = cand
+				break
+			}
+		}
+	}
+	if local != "" {
+		m["local"] = local
+		if i := strings.LastIndex(local, ":"); i >= 0 && i+1 < len(local) {
+			port := local[i+1:]
+			port = strings.Trim(port, "[]")
+			if port != "" && port != "*" {
+				m["port"] = port
+			}
+		}
+	}
+	// process: trailing users:(...) or PID/Program token
+	if idx := strings.Index(raw, "users:("); idx >= 0 {
+		m["process"] = strings.TrimSpace(raw[idx:])
+	} else if len(f) > 0 {
+		last := f[len(f)-1]
+		if strings.Contains(last, "/") {
+			m["process"] = last
+		}
+	}
+	if len(f) >= 2 {
+		m["state"] = f[1]
+	}
+	return m
 }
 
 func linuxServices() []map[string]string {
@@ -250,10 +311,30 @@ func winPorts() []map[string]string {
 			if line == "" || strings.HasPrefix(line, "Active") || strings.HasPrefix(line, "Proto") {
 				continue
 			}
-			ports = append(ports, map[string]string{"raw": line})
+			ports = append(ports, enrichWindowsPortLine(line))
 		}
 	}
 	return ports
+}
+
+// enrichWindowsPortLine keeps {raw} and adds parsed proto/local/port/state/pid
+// alongside for `netstat -ano` rows (TCP 127.0.0.1:80 ... LISTENING 1234).
+func enrichWindowsPortLine(raw string) map[string]string {
+	m := map[string]string{"raw": raw}
+	f := strings.Fields(raw)
+	if len(f) < 3 {
+		return m
+	}
+	m["proto"] = strings.ToLower(f[0])
+	m["local"] = f[1]
+	if i := strings.LastIndex(f[1], ":"); i >= 0 && i+1 < len(f[1]) {
+		m["port"] = f[1][i+1:]
+	}
+	if len(f) >= 4 {
+		m["state"] = f[len(f)-2]
+		m["pid"] = f[len(f)-1]
+	}
+	return m
 }
 
 func winServices() []map[string]string {
@@ -278,6 +359,45 @@ func winServices() []map[string]string {
 		}
 	}
 	return svcs
+}
+
+// parseWinStoreLine parses one `subject|notAfter|issuer` row emitted by
+// winStoreCerts. Pure helper so it is unit-testable.
+func parseWinStoreLine(line string) (map[string]string, bool) {
+	parts := strings.SplitN(strings.TrimSpace(line), "|", 3)
+	if len(parts) != 3 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
+		return nil, false
+	}
+	return map[string]string{
+		"subject":  strings.TrimSpace(parts[0]),
+		"notAfter": strings.TrimSpace(parts[1]),
+		"issuer":   strings.TrimSpace(parts[2]),
+		"store":    "Root/CA",
+	}, true
+}
+
+// winStoreCerts queries the Windows certificate store for subject/expiry/issuer
+// via PowerShell (real x509 NotAfter, ISO-8601). Returns nil when unavailable.
+func winStoreCerts() []map[string]string {
+	out, err := exec.Command("powershell", "-NoProfile", "-Command",
+		"Get-ChildItem Cert:\\LocalMachine\\Root,Cert:\\LocalMachine\\CA -ErrorAction SilentlyContinue | ForEach-Object { $_.Subject + '|' + $_.NotAfter.ToString('o') + '|' + $_.Issuer }").Output()
+	if err != nil {
+		return nil
+	}
+	var certs []map[string]string
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if m, ok := parseWinStoreLine(line); ok {
+			certs = append(certs, m)
+		}
+		if len(certs) >= 200 {
+			break
+		}
+	}
+	return certs
 }
 
 // certsCollector reads TLS trust store: /etc/ssl/certs on Linux, certutil -store on Windows
@@ -316,6 +436,15 @@ func certsCollector() []map[string]string {
 		if len(certs) == 0 {
 			certs = append(certs, map[string]string{"store": "Root", "note": "certutil not available or no certs"})
 		}
+		// Enrich with real expiry/issuer from the OS store (x509 NotAfter).
+		// Raw certutil lines above are kept as-is; parsed entries are appended
+		// alongside under the same cap.
+		for _, pc := range winStoreCerts() {
+			certs = append(certs, pc)
+			if len(certs) > 400 {
+				break
+			}
+		}
 		return certs
 	}
 	// Linux: /etc/ssl/certs directory (real cert files)
@@ -331,7 +460,8 @@ func certsCollector() []map[string]string {
 				if info != nil {
 					mod = info.ModTime().Format(time.RFC3339)
 				}
-				certs = append(certs, map[string]string{"name": e.Name(), "path": filepath.Join("/etc/ssl/certs", e.Name()), "modified": mod})
+				p := filepath.Join("/etc/ssl/certs", e.Name())
+				certs = append(certs, enrichCertFile(map[string]string{"name": e.Name(), "path": p, "modified": mod}, p))
 				if len(certs) > 300 {
 					break
 				}
@@ -343,7 +473,8 @@ func certsCollector() []map[string]string {
 		if entries2, err2 := os.ReadDir("/etc/pki/tls/certs"); err2 == nil {
 			for _, e := range entries2 {
 				if !e.IsDir() && (strings.HasSuffix(e.Name(), ".pem") || strings.HasSuffix(e.Name(), ".crt")) {
-					certs = append(certs, map[string]string{"name": e.Name(), "path": filepath.Join("/etc/pki/tls/certs", e.Name())})
+					p := filepath.Join("/etc/pki/tls/certs", e.Name())
+					certs = append(certs, enrichCertFile(map[string]string{"name": e.Name(), "path": p}, p))
 				}
 			}
 		}
@@ -362,6 +493,40 @@ func certsCollector() []map[string]string {
 	return certs
 }
 
+// certExpiryIssuer parses the first certificate in pemBytes and returns its
+// expiry (RFC3339) and issuer. Pure helper so it is unit-testable.
+func certExpiryIssuer(pemBytes []byte) (notAfter, issuer string, ok bool) {
+	for {
+		var block *pem.Block
+		block, pemBytes = pem.Decode(pemBytes)
+		if block == nil {
+			return "", "", false
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			continue // skip non-certificate PEM blocks (keys, etc.)
+		}
+		iss := cert.Issuer.String()
+		if cert.Issuer.CommonName != "" {
+			iss = cert.Issuer.CommonName
+		}
+		return cert.NotAfter.Format(time.RFC3339), iss, true
+	}
+}
+
+// enrichCertFile adds notAfter/issuer alongside name/path/modified when the
+// file holds a parseable X.509 certificate. Unparseable files keep existing fields.
+func enrichCertFile(entry map[string]string, path string) map[string]string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return entry
+	}
+	if notAfter, issuer, ok := certExpiryIssuer(data); ok {
+		entry["notAfter"] = notAfter
+		entry["issuer"] = issuer
+	}
+	return entry
+}
 // cisCollector checks 3 CIS L1 controls: ufw enabled, password policy, auditd
 func cisCollector() map[string]interface{} {
 	result := map[string]interface{}{}

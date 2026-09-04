@@ -23,7 +23,14 @@ function chainPayload(e: any, prev: string): string {
 // Legacy rows were hashed with undefined-vs-null key inconsistencies; rehashing makes
 // the stored chain verifiable forever after. Append-only + monotonic timestamps keep
 // the chain tamper-evident; this migration is logged as an audit operation.
+// One-time guard: a PlatformSetting marker row ensures history is never re-rewritten
+// on every boot — after the first successful pass the flag short-circuits.
+const LEGACY_MIGRATION_FLAG = 'audit_legacy_migration_done';
 async function migrateLegacyChain(): Promise<void> {
+  try {
+    const flag: any = await (prisma as any).platformSetting.findUnique({ where: { key: LEGACY_MIGRATION_FLAG } }).catch(() => null);
+    if (flag) return;
+  } catch {}
   const rows: any[] = await prisma.auditEvent.findMany({ orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] });
   let prev = 'genesis';
   let fixed = 0;
@@ -43,6 +50,13 @@ async function migrateLegacyChain(): Promise<void> {
     prev = expected;
   }
   if (fixed > 0) console.log(`[audit] migrated ${fixed} legacy chain row(s) to canonical hash format`);
+  try {
+    await (prisma as any).platformSetting.upsert({
+      where: { key: LEGACY_MIGRATION_FLAG },
+      update: { value: 'true' },
+      create: { key: LEGACY_MIGRATION_FLAG, value: 'true' },
+    }).catch(() => {});
+  } catch {}
 }
 
 function appendMemory(event: any) {
@@ -158,8 +172,9 @@ function ensureMigration(): Promise<void> {
 // Kick off migration on module load (startup-only, never during request handling)
 ensureMigration();
 
-// seed fallback only if DB not seeded (real seed is via prisma seed.ts and DB)
-if (chain.length === 0) {
+// seed fallback only if DB not seeded (real seed is via prisma seed.ts and DB).
+// Never seed fake events in production — the memory fallback stays empty there.
+if (process.env.NODE_ENV !== 'production' && chain.length === 0) {
   appendMemory({ id: 'a_001', tenantId: 't_default', actorId: 'u_admin', action: 'device.enrolled', targetType: 'device', targetId: 'dev_001', beforeJson: null, afterJson: { hostname: 'WKS-012' }, createdAt: new Date(Date.now()-86400000).toISOString() });
   appendMemory({ id: 'a_002', tenantId: 't_default', actorId: 'u_analyst', action: 'finding.triaged', targetType: 'finding', targetId: 'f_002', beforeJson: { status: 'open' }, afterJson: { status: 'triaged' }, createdAt: new Date().toISOString() });
   appendMemory({ id: 'a_003', tenantId: 't_default', actorId: 'u_operator', action: 'remediation.approved', targetType: 'remediation', targetId: 't_001', beforeJson: { status: 'pending_approval' }, afterJson: { status: 'scheduled' }, createdAt: new Date().toISOString() });
@@ -207,10 +222,11 @@ function verifyChain(events: any[]): boolean {
   return true;
 }
 
-// Direct appends are SuperAdmin-only: no frontend UI calls POST /api/v1/audit
-// (audit page only GETs; server code uses appendAudit via import). Grep-verified
-// 2026-09-03: only backend e2e GETs + frontend text mentions matched /api/v1/audit.
+// Direct appends are SuperAdmin-only AND gated behind ALLOW_AUDIT_WRITE (default off):
+// no frontend UI calls POST /api/v1/audit (audit page only GETs; server code uses
+// appendAudit via import). Grep-verified 2026-09-03: only backend e2e GETs matched.
 auditRouter.post('/', requireRole('SuperAdmin'), async (req, res) => {
+  if (process.env.ALLOW_AUDIT_WRITE !== 'true') return res.status(403).json({ error: 'Audit writes disabled (set ALLOW_AUDIT_WRITE=true to enable)' });
   const { actorId, action, targetType, targetId, beforeJson, afterJson } = req.body;
   if (!action || !targetType) return res.status(400).json({ error: 'action and targetType required' });
   const entry = await appendAudit({ actorId, action, targetType, targetId, beforeJson, afterJson });

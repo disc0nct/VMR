@@ -4,12 +4,23 @@ import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { ThemeToggle } from "../../components/theme-toggle";
 import { Button } from "../../components/ui";
-import { notifyAuthChange } from "../../components/auth";
+import { notifyAuthChange, authHeaders, getToken } from "../../components/auth";
+
+/** Allow only in-app destinations: exactly one leading "/". Rejects
+ * protocol-relative (//evil.com), absolute (https:...), backslash and
+ * control-char tricks; falls back to "/". */
+function safeNextPath(raw: string | null): string {
+  if (!raw) return "/";
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw)) return "/"; // absolute URL / scheme
+  if (!raw.startsWith("/") || raw.startsWith("//")) return "/";
+  if (raw.includes("\\") || /[\r\n\t]/.test(raw)) return "/";
+  return raw;
+}
 
 function LoginInner() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const nextPath = searchParams.get("next") || "/";
+  const nextPath = safeNextPath(searchParams.get("next") || "/");
   const [email, setEmail] = useState("admin@vmr.local");
   const [password, setPassword] = useState("Admin123!");
   const [totpCode, setTotpCode] = useState("");
@@ -17,11 +28,40 @@ function LoginInner() {
   const [msg, setMsg] = useState("");
   const [msgOk, setMsgOk] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [checking, setChecking] = useState(false);
 
+  // Never trust localStorage alone: validate a stored session against the
+  // backend (GET /auth/me). Valid -> resume to nextPath. Definitive rejection
+  // (!ok) -> clear storage and stay on login. Network error (backend down) ->
+  // stay on login WITHOUT wiping (can't distinguish expired from unreachable)
+  // and WITHOUT redirecting, so there is no flash loop either way.
   useEffect(() => {
-    const t = localStorage.getItem("vmr_token");
-    const u = localStorage.getItem("vmr_user");
-    if (t && u) router.replace(nextPath);
+    let cancelled = false;
+    async function validate() {
+      let storedUser: string | null = null;
+      try { storedUser = localStorage.getItem("vmr_user"); } catch { storedUser = null; }
+      if (!getToken() || !storedUser) return;
+      setChecking(true);
+      const api = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1").replace(/\/$/, "");
+      try {
+        const r = await fetch(`${api}/auth/me`, { headers: authHeaders() });
+        if (cancelled) return;
+        if (r.ok) { router.replace(nextPath); return; }
+        try {
+          localStorage.removeItem("vmr_token");
+          localStorage.removeItem("vmr_user");
+          document.cookie = "vmr_token=; path=/; max-age=0; SameSite=Lax";
+        } catch { /* ignore */ }
+        notifyAuthChange();
+        setMsg("Session expired — please sign in again.");
+      } catch {
+        if (!cancelled) setMsg(`Cannot reach API at ${api} — is the backend running on :3001?`);
+      } finally {
+        if (!cancelled) setChecking(false);
+      }
+    }
+    validate();
+    return () => { cancelled = true; };
   }, [router, nextPath]);
 
   async function submit(e: React.FormEvent) {
@@ -84,7 +124,7 @@ function LoginInner() {
                   className="w-full bg-[var(--bg-input)] border border-amber-500/40 rounded-md px-3 py-2 text-sm text-text-primary focus:border-accent outline-none tracking-[0.3em] text-center" />
               </div>
             )}
-            <Button variant="primary" loading={loading} className="w-full !py-2">{loading ? "Signing in…" : "Sign in"}</Button>
+            <Button variant="primary" loading={loading} disabled={checking} className="w-full !py-2">{checking ? "Checking session…" : loading ? "Signing in…" : "Sign in"}</Button>
             {msg && <div className={`text-xs px-3 py-2 rounded-md border ${msgOk ? "bg-accent/10 border-accent/30 text-accent" : "bg-danger/10 border-danger/30 text-danger"}`}>{msg}</div>}
           </form>
 

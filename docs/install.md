@@ -1,10 +1,10 @@
 # Installation — On-Prem & Windows-native (SQLite)
 
-> Cahier des charges §12 / §24 — installation, exploitation, sécurité. Palette/roles figés (§ Global Constraints). Version floors: Node 20, Prisma 5.22, Next 16.3.4, Go 1.25, Ansible 2.16, AWX 24.
+> Cahier des charges §12 / §24 — installation, exploitation, sécurité. Palette/roles figés (§ Global Constraints). Version floors: Node 20, Prisma 5.14 (`backend/package.json`, 5.22.0 installed), Next 16.3.4, Go 1.25, Ansible 2.16, AWX 24.
 
 ## 1. Prérequis (version floors)
 
-- **Node ≥20**, **TypeScript 5.9**, **Prisma 5.22**, **Next 16.3.4** (React 19), **Go 1.25** (agent), **Ansible 2.16**, **AWX 24** (optionnel, profile `lab-full`).
+- **Node ≥20**, **TypeScript 5.9**, **Prisma 5.14** (floor per `backend/package.json`; 5.22.0 installed), **Next 16.3.4** (React 19), **Go 1.25** (agent), **Ansible 2.16**, **AWX 24** (optionnel, profile `lab-full`).
 - **Windows-native:** pas de WSL, pas de Docker obligatoire — `run-windows.ps1/.bat` lance la **production** (`node dist/main.js` + `next start`) (SQLite fallback). `DATABASE_URL=file:./dev.db`, `prisma/schema.sqlite.prisma` (tous `Json` → `String` via `isSqliteUrl` guard).
 - **On-prem air-gapped:** `intel/import` vérifie `Ed25519` offline bundle (`X-VMR-Bundle-Signature`), prod rejette non signé sauf `VMR_ALLOW_UNSIGNED_BUNDLES=1`.
 
@@ -21,8 +21,8 @@ powershell -ExecutionPolicy Bypass -File .\run-windows.ps1
 **Ce que fait `run-windows.ps1` (5 étapes):**
 1. `[1/5]` Vérifie **Node** (`node --version`)
 2. `[2/5]` `npm install` (root + backend + frontend)
-3. `[3/5]` SQLite via `prisma/schema.sqlite.prisma`: `prisma generate` + `prisma migrate dev --name init --skip-seed` + `generate` (final) + `npx tsx src/seed.ts` (tenant `default`, 5 users RBAC, policies — **0 CVEs seedés** : le catalogue vient exclusivement des scans; findings démo si `DEMO_SEED=1`)
-4. `[4/5]` Build: `npx tsc -p tsconfig.json` (backend) + `next build` (frontend, 11 routes)
+3. `[3/5]` SQLite via `prisma/schema.sqlite.prisma`: `prisma generate` + `prisma migrate deploy` (drift → message `migrate dev` manuel, jamais auto-créé) + `generate` (final) + `npx tsx src/seed.ts` (tenant `default`, 5 users RBAC, policies — **0 CVEs seedés** : le catalogue vient exclusivement des scans; findings démo si `DEMO_SEED=1`). Sauvegarde pré-migration de `dev.db` vers `backend/backups/` (7 conservées, non-bloquante)
+4. `[4/5]` Build: `npx tsc -p tsconfig.json` (backend) + `next build` (frontend, 12 routes) + binaires agent (`go build` ×3 vers `agent/dist` si Go présent, sinon ignoré)
 5. `[5/5]` Lance **backend** `http://localhost:3001/health` et **frontend** `http://localhost:3000` en **mode production** (`npm run start` → `node dist/main.js` + `next start`) dans 2 fenêtres CMD
 
 **Vérifier (nouveau PowerShell):**
@@ -131,11 +131,13 @@ npx playwright test frontend/tests/e2e.spec.ts
 npm run build
 ```
 
+Note: lancer vitest avec `--runInBand` (séquentiel) — les workers parallèles partagent `backend/prisma/dev.db` et polluent la hash-chain d'audit.
+
 **Matrice T01–T10 (§23) implémentée dans `backend/tests/e2e/t01-t10.e2e.test.ts` unique:**
 
 | ID | Titre | Before | After |
 |---|---|---|---|
-| T01 | Détection CVE Linux | `openssl 3.0.2` inventory → finding | `GET /findings?cve=CVE-2024-4603` has 1 |
+| T01 | Détection CVE Linux | `openssl 3.0.2` inventory → finding | `GET /findings?cve=CVE-2099-00463` has 1 (fixture réservée, anciennement citée CVE-2024-4603) |
 | T02 | Détection Windows | `windows KB` trivy → KB | `fixedVersion=KB5034441` |
 | T03 | Priorisation | KEV 9.8 risk≥90 sla 24h | `computeRiskScore≥90` + `slaDue` 1d |
 | T04 | Patch Linux | `pkg_update` + AWX simulate → `3.0.14` | version bump + `success` |
@@ -152,3 +154,5 @@ npm run build
 - **PKI:** `backend/data/pki/` (`ca.crt`, `ca.key` 0600, `commands.ed25519.json`, `crl.json`).
 - **Evidence:** `backend/data/evidence/<device>/<finding>/pre|post|diff.json` + `X-Bundle-SHA256` header sur `bundle.zip`.
 - **Audit:** hash-chain `h_n = sha256(h_{n-1} || event)` vérifiée via `GET /api/v1/audit` (`chainValid`).
+- **Scripts Windows:** `powershell -File .\backend\scripts\backup-windows.ps1` (arrête les serveurs, zippe `prisma/dev.db` + `data/pki/` + `data/evidence/` + `backend/.env` + `frontend/.env` vers `backend/backups/`, 7 conservées, `-WhatIf` supporté) ; `powershell -File .\backend\scripts\restore-windows.ps1 -BackupZip backend\backups\vmr-backup-<ts>.zip -DryRun` (prévisualise sans rien écrire) puis `-Force` (restaure ; refuse si les ports 3000/3001 sont occupés). Après toute restauration : `npx prisma generate --schema=prisma/schema.sqlite.prisma`, `npx prisma migrate deploy --schema=prisma/schema.sqlite.prisma`, seed ignoré, puis `npx tsx scripts/chain-check.ts` (0 mismatch exigé).
+- **Intel:** `GET /api/v1/intel/status` retourne des valeurs stub par défaut — les compteurs (`cveCount`/`kevCount`) se remplissent après le premier `POST /api/v1/intel/import`.

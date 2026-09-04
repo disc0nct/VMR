@@ -4,45 +4,59 @@ import { useAuth } from "./auth";
 
 export type Role = "SuperAdmin" | "TenantAdmin" | "Analyst" | "Operator" | "Auditor" | "Viewer" | null;
 
-const ROLE_ORDER: Record<string, number> = { Viewer: 0, Auditor: 1, Analyst: 2, Operator: 3, TenantAdmin: 4, SuperAdmin: 5 };
-
+// CHOICE OF SOURCE OF TRUTH: the canonical permission table lives HERE in
+// rbac.tsx as PERM_MAP (Action -> roles). components/auth.tsx DELEGATES to
+// roleCan() below instead of keeping its own copy — the two tables had
+// diverged (Operator triage allowed in one, blocked in the other), so a
+// single map is the fix. NOTE the resulting auth.tsx -> rbac.tsx -> auth.tsx
+// import cycle is safe: both directions are only dereferenced inside event
+// handlers / hook callbacks (never at module-evaluation time).
+//
+// Rules encoded here:
+// - TenantAdmin is a full tenant admin EXCEPT create_user (SuperAdmin-only);
+//   there is deliberately NO role-everything bypass — membership is explicit.
+// - Operator CAN triage.
+// - UNKNOWN actions FAIL CLOSED (deny for every role, SuperAdmin included).
+// - Action names are stable API (findings/devices/policies pages + tests
+//   reference triage/approve/delete_device/etc. — never rename).
 const PERM_MAP: Record<string, string[]> = {
-  triage: ["Analyst", "SuperAdmin", "TenantAdmin"],
-  approve: ["Operator", "SuperAdmin", "TenantAdmin"],
-  dispatch: ["Operator", "SuperAdmin", "TenantAdmin"],
-  create_policy: ["Operator", "SuperAdmin", "TenantAdmin"],
-  delete_policy: ["SuperAdmin", "TenantAdmin"],
+  triage: ["Analyst", "Operator", "TenantAdmin", "SuperAdmin"],
+  approve: ["Operator", "TenantAdmin", "SuperAdmin"],
+  dispatch: ["Operator", "TenantAdmin", "SuperAdmin"],
+  create_policy: ["Operator", "TenantAdmin", "SuperAdmin"],
+  delete_policy: ["TenantAdmin", "SuperAdmin"],
   create_user: ["SuperAdmin"],
-  rollback: ["Operator", "SuperAdmin", "TenantAdmin"],
-  delete_device: ["Operator", "SuperAdmin", "TenantAdmin"],
-  view_audit: ["Auditor", "SuperAdmin", "TenantAdmin", "Analyst", "Operator"],
+  rollback: ["Operator", "TenantAdmin", "SuperAdmin"],
+  delete_device: ["Operator", "TenantAdmin", "SuperAdmin"],
+  view_audit: ["Auditor", "Analyst", "Operator", "TenantAdmin", "SuperAdmin"],
 };
+
+/** Pure (hook-free) permission check shared by useRole() and AuthProvider. */
+export function roleCan(role: string | null | undefined, action: string): boolean {
+  if (!role) return false;
+  const allowed = PERM_MAP[action];
+  if (!allowed) return false; // fail closed: unknown actions are denied
+  return allowed.includes(role);
+}
 
 /**
  * Single source of truth: delegates to the shared AuthProvider context.
  * IMPORTANT: all hooks here are unconditional — a conditional early return
  * between hooks crashes React ("Rendered fewer hooks than expected").
  */
-export function useRole(): { role: Role; can: (action: string) => boolean; is: (...roles: string[]) => boolean } {
+export function useRole(): { role: Role; can: (action: string) => boolean; is: (...roles: string[]) => boolean; loaded: boolean } {
   const { user, loaded } = useAuth();
   const role = (user?.role as Role) ?? null;
-  const can = useCallback(
-    (action: string): boolean => {
-      if (!role) return false;
-      if (role === "SuperAdmin" || role === "TenantAdmin") return true;
-      const allowed = PERM_MAP[action];
-      if (!allowed) return !!role;
-      return allowed.includes(role);
-    },
-    [role],
-  );
+  const can = useCallback((action: string): boolean => roleCan(role, action), [role]);
   const is = useCallback((...roles: string[]) => !!role && roles.includes(role), [role]);
   return { role, can, is, loaded } as any;
 }
 
-export function RoleGate({ action, children, fallback }: { action: string; children: React.ReactNode; fallback?: React.ReactNode }) {
-  const { can } = useRole();
-  if (can(action)) return <>{children}</>;
+export function RoleGate({ action, roles, children, fallback }: { action?: string; roles?: string[]; children: React.ReactNode; fallback?: React.ReactNode }) {
+  const { can, is } = useRole();
+  const okAction = action ? can(action) : true;
+  const okRole = roles && roles.length ? is(...roles) : true;
+  if (okAction && okRole) return <>{children}</>;
   return fallback ? <>{fallback}</> : null;
 }
 
@@ -58,6 +72,7 @@ export function DisabledWithReason({ action, children }: { action: string; child
     create_user: "SuperAdmin",
     rollback: "Operator",
     delete_device: "Operator",
+    view_audit: "Auditor",
   };
   const need = needed[action] || "Operator";
   return (

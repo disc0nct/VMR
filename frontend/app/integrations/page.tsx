@@ -2,6 +2,7 @@
 import { useEffect, useState, useCallback } from "react";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Badge, Button, Skeleton } from "../../components/ui";
+import { useRole } from "../../components/rbac";
 
 const API = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1").replace(/\/$/, "");
 
@@ -30,11 +31,17 @@ function authHeaders(): Record<string, string> {
 }
 
 export default function IntegrationsPage() {
+  const { can, role } = useRole();
+  // Dispatching to external systems is privileged — same bar as remediation approval.
+  const canDispatch = can("dispatch");
+  const roleLabel = role || "not signed in";
   const [testResults, setTestResults] = useState<Record<string, { loading: boolean; data?: any; error?: string }>>({});
   const [dispatches, setDispatches] = useState<any[]>([]);
   const [dispatchLoading, setDispatchLoading] = useState(true);
   const [n8nMsg, setN8nMsg] = useState("");
   const [dispatchMsg, setDispatchMsg] = useState("");
+  const [openFindings, setOpenFindings] = useState<any[]>([]);
+  const [pickedFindingId, setPickedFindingId] = useState<string>("");
 
   const fetchDispatches = useCallback(async () => {
     setDispatchLoading(true);
@@ -59,7 +66,39 @@ export default function IntegrationsPage() {
     return () => clearInterval(iv);
   }, [fetchDispatches]);
 
+  // Optional finding picker for the CEF dispatch: default to the first open
+  // finding from GET /findings; when none exist the backend's labeled
+  // synthetic probe is used instead (see handleDispatchAll).
+  useEffect(() => {
+    fetch(`${API}/findings?status=open`, { headers: authHeaders() }).then(r => r.json()).then(d => {
+      const list = Array.isArray(d.findings) ? d.findings.filter((f: any) => f.status === "open" || !f.status) : [];
+      setOpenFindings(list.slice(0, 10));
+      if (list.length && !pickedFindingId) setPickedFindingId(list[0].id);
+    }).catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  function dispatchesFor(providerId: string): any[] {
+    // Each card shows only its own provider's dispatches (matched via the
+    // provider field or the target URL) — the full list lives in the table below.
+    const aliases: Record<string, string[]> = {
+      greenbone: ["greenbone", "gvm", "openvas"],
+      wazuh: ["wazuh", "siem"],
+      ocs: ["ocs"],
+      glpi: ["glpi"],
+      grafana: ["grafana"],
+      tactical: ["tactical", "rmm"],
+    };
+    const wants = aliases[providerId] || [providerId];
+    return dispatches.filter((d: any) => {
+      const prov = String(d.provider || "").toLowerCase();
+      const url = String(d.url || "").toLowerCase();
+      return wants.some(w => prov.includes(w) || url.includes(w));
+    });
+  }
+
   async function handleTest(providerId: string) {
+    if (!canDispatch) return;
     setTestResults((s) => ({ ...s, [providerId]: { loading: true } }));
     try {
       const res = await fetch(`${API}/integrations/${providerId}/test`, { headers: authHeaders() });
@@ -76,6 +115,13 @@ export default function IntegrationsPage() {
     setN8nMsg("");
     try {
       const res = await fetch(`${API}/integrations/n8n/workflow`, { headers: authHeaders() });
+      // Never download an error page as .json — check ok first.
+      if (!res.ok) {
+        let detail = "";
+        try { detail = (await res.text()).slice(0, 80); } catch {}
+        setN8nMsg(`Export failed (${res.status})${detail ? `: ${detail}` : ""}`);
+        return;
+      }
       const blob = await res.blob();
       const url = window.URL.createObjectURL(blob);
       const a = document.createElement("a");
@@ -93,19 +139,31 @@ export default function IntegrationsPage() {
   }
 
   async function handleDispatchAll() {
-    setDispatchMsg("Dispatching test CVE...");
+    if (!canDispatch) return;
+    const picked = openFindings.find((f: any) => f.id === pickedFindingId) || null;
+    // Real finding when the picker has one; otherwise a clearly-labeled synthetic
+    // probe — the same shape the backend dispatch endpoint already defaults to.
+    const payload = picked
+      ? { cve: picked.vulnerability?.cveId || picked.cve || "unknown", risk: picked.riskScore ?? null, host: picked.deviceId || picked.hostname || "unknown", findingId: picked.id }
+      : { cve: "CVE-2024-3094", risk: 95, host: "synthetic-probe", test: true, synthetic: true };
+    setDispatchMsg(picked ? `Dispatching CEF for ${payload.cve}…` : "Dispatching synthetic probe (no open findings — labeled test event)…");
     try {
       const res = await fetch(`${API}/integrations/wazuh/dispatch`, {
         method: "POST",
         headers: { "Content-Type": "application/json", ...authHeaders() },
-        body: JSON.stringify({ event: "remediation.dispatched", payload: { cve: "CVE-2024-3094", risk: 95, host: "ubuntu-web01" }, format: "CEF" }),
+        body: JSON.stringify({ event: "remediation.dispatched", payload, format: "CEF" }),
       });
-      await res.json();
-      setDispatchMsg("Dispatched CEF to SIEM (stub if no WAZUH_URL)");
+      const j = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const err = typeof j.error === "string" ? j.error : "";
+        setDispatchMsg(`Dispatch failed (${res.status})${err ? `: ${err.slice(0, 80)}` : ""}`);
+      } else {
+        setDispatchMsg(picked ? `Dispatched CEF for ${payload.cve} to SIEM (stub if no WAZUH_URL)` : "Dispatched synthetic probe CEF to SIEM (stub if no WAZUH_URL)");
+      }
       fetchDispatches();
-      setTimeout(() => setDispatchMsg(""), 2500);
-    } catch (e: any) {
-      setDispatchMsg("Dispatch failed");
+      setTimeout(() => setDispatchMsg(""), 4000);
+    } catch {
+      setDispatchMsg("Dispatch failed — cannot reach API");
     }
   }
 
@@ -117,11 +175,25 @@ export default function IntegrationsPage() {
         actions={
           <div className="flex items-center gap-2">
             <Button variant="secondary" onClick={handleExportN8n}>Export n8n workflow</Button>
-            <Button variant="primary" onClick={handleDispatchAll}>Test CEF Dispatch</Button>
+            <span title={canDispatch ? "Send a CEF test event to the SIEM" : `Requires Operator role — you are ${roleLabel}`}>
+              <Button variant="primary" disabled={!canDispatch} onClick={handleDispatchAll}>Test CEF Dispatch</Button>
+            </span>
           </div>
         }
       />
       <Content>
+        <div className="mono text-2xs text-text-muted">Dispatch activity below is global across all providers — per-provider history is shown on each card.</div>
+        {openFindings.length > 0 && (
+          <div className="flex items-center gap-2 flex-wrap">
+            <label className="text-2xs font-mono uppercase tracking-wide text-text-muted">CEF dispatch finding</label>
+            <select value={pickedFindingId} onChange={e => setPickedFindingId(e.target.value)}
+              className="bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary max-w-md">
+              {openFindings.map((f: any) => (
+                <option key={f.id} value={f.id}>{f.vulnerability?.cveId || f.id} • risk {f.riskScore ?? "—"} • {f.deviceId || ""}</option>
+              ))}
+            </select>
+          </div>
+        )}
         {n8nMsg && <div className="text-xs text-accent bg-accent/10 border border-accent/20 rounded px-3 py-2">{n8nMsg}</div>}
         {dispatchMsg && <div className="text-xs text-text-secondary bg-[var(--bg-code)] border border-[var(--border-default)] rounded px-3 py-2">{dispatchMsg}</div>}
 
@@ -137,14 +209,23 @@ export default function IntegrationsPage() {
             const tr = testResults[p.id];
             const ok = tr?.data?.ok;
             const latency = tr?.data?.latency;
-            const isStub = tr?.data?.stub;
+            // Missing stub flag = unknown — never show green "connected" on ambiguity.
+            const stubKnown = tr?.data && typeof tr.data.stub === "boolean" ? tr.data.stub : null;
+            const isStub = stubKnown === true;
+            const statusBadge = ok === undefined
+              ? <Badge variant="neutral">idle</Badge>
+              : !ok ? <Badge variant="danger">error</Badge>
+              : stubKnown === null ? <Badge variant="neutral">unknown</Badge>
+              : isStub ? <Badge variant="neutral">stub OK</Badge>
+              : <Badge variant="success">connected</Badge>;
+            const mine = dispatchesFor(p.id);
             return (
               <Card
                 key={p.id}
                 title={p.name}
                 subtitle={`${p.subtitle} • ${p.env}`}
                 className="flex flex-col"
-                actions={<Badge variant={ok === undefined ? "neutral" : ok ? "success" : "danger"}>{ok === undefined ? "idle" : ok ? (isStub ? "stub OK" : "connected") : "error"}</Badge>}
+                actions={statusBadge}
               >
                 <div className="space-y-3">
                   <div className="flex items-start gap-3">
@@ -160,9 +241,11 @@ export default function IntegrationsPage() {
                   </div>
 
                   <div className="flex items-center gap-2">
-                    <Button variant="primary" loading={!!tr?.loading} onClick={() => handleTest(p.id)}>
-                      Test connection
-                    </Button>
+                    <span title={canDispatch ? `Test the ${p.name} connection` : `Requires Operator role — you are ${roleLabel}`}>
+                      <Button variant="primary" loading={!!tr?.loading} disabled={!canDispatch} onClick={() => handleTest(p.id)}>
+                        Test connection
+                      </Button>
+                    </span>
                     {latency !== undefined && (
                       <span className="mono text-xs text-text-secondary">
                         {latency} ms
@@ -189,14 +272,14 @@ export default function IntegrationsPage() {
                   {tr?.error && <div className="text-xs text-danger">{tr.error}</div>}
 
                   <div className="pt-2 border-t border-[var(--border-default)]">
-                    <div className="mono text-2xs text-text-muted mb-1">Last dispatches (global)</div>
+                    <div className="mono text-2xs text-text-muted mb-1">Dispatches — {p.name} only</div>
                     {dispatchLoading ? (
                       <Skeleton className="h-6" />
-                    ) : dispatches.length === 0 ? (
-                      <div className="mono text-2xs text-text-muted">No dispatches yet — trigger a test.</div>
+                    ) : mine.length === 0 ? (
+                      <div className="mono text-2xs text-text-muted">No {p.name} dispatches yet — trigger a test.</div>
                     ) : (
                       <div className="space-y-1">
-                        {dispatches.slice(0, 2).map((d: any, i: number) => (
+                        {mine.slice(0, 2).map((d: any, i: number) => (
                           <div key={i} className="flex items-center justify-between mono text-2xs bg-surface border border-[var(--border-default)] rounded px-2 py-1">
                             <span className="truncate text-text-secondary">{d.event || d.provider || "event"}</span>
                             <Badge variant={d.ok ? "success" : "danger"}>{d.ok ? "ok" : "fail"}</Badge>

@@ -1,17 +1,12 @@
 "use client";
 import { createContext, useCallback, useContext, useEffect, useState } from "react";
+import { roleCan } from "./rbac";
 
 export type Role = "SuperAdmin" | "TenantAdmin" | "Analyst" | "Operator" | "Auditor" | "Viewer" | null;
 
-const PERMS: Record<string, string[]> = {
-  triage: ["Analyst", "Operator", "TenantAdmin", "SuperAdmin"],
-  approve: ["Operator", "TenantAdmin", "SuperAdmin"],
-  dispatch: ["Operator", "TenantAdmin", "SuperAdmin"],
-  create_policy: ["Operator", "TenantAdmin", "SuperAdmin"],
-  delete_policy: ["TenantAdmin", "SuperAdmin"],
-  create_user: ["SuperAdmin"],
-  rollback: ["Operator", "TenantAdmin", "SuperAdmin"],
-};
+// Permissions are NOT defined here: rbac.tsx owns the single canonical table
+// (PERM_MAP) and this provider delegates to roleCan(). See the comment there
+// for the rules and why the resulting import cycle is safe.
 
 export type AuthUser = { email: string; role: string; id?: string; tenantId?: string };
 
@@ -63,23 +58,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     };
   }, [load]);
 
-  const can = useCallback(
-    (action: string) => {
-      if (!user) return false;
-      if (user.role === "SuperAdmin" || user.role === "TenantAdmin") return true;
-      return PERMS[action]?.includes(user.role) ?? false;
-    },
-    [user],
-  );
+  const can = useCallback((action: string) => roleCan(user?.role, action), [user]);
 
   const logout = useCallback(() => {
-    const t = localStorage.getItem("vmr_token");
+    // Capture headers BEFORE clearing storage so the logout call (if any) is
+    // authenticated; authHeaders() omits Authorization when logged out, so we
+    // never emit `Bearer null` / `Bearer undefined`.
+    const headers = authHeaders();
+    const hasToken = Boolean(headers.Authorization);
     localStorage.removeItem("vmr_token");
     localStorage.removeItem("vmr_user");
     document.cookie = "vmr_token=; path=/; max-age=0; SameSite=Lax";
     window.dispatchEvent(new Event("vmr-auth-change"));
     const api = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1").replace(/\/$/, "");
-    if (t) fetch(`${api}/auth/logout`, { method: "POST", headers: { Authorization: `Bearer ${t}` } }).catch(() => {});
+    if (hasToken) fetch(`${api}/auth/logout`, { method: "POST", headers }).catch(() => {});
   }, []);
 
   return (

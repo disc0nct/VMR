@@ -27,6 +27,7 @@ import https from 'node:https';
 import fs from 'node:fs';
 import jwt from 'jsonwebtoken';
 import { getCspConfig } from './lib/csp.js';
+import { isRevoked } from './lib/pki.js';
 
 const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
 
@@ -70,7 +71,7 @@ const agentPath = /^\/api\/v1\/(agents\/[^/]+\/(heartbeat|inventory|result)|reme
 // Auth routes (login, enroll-token) are pre-auth by design:
 const authPath = /^\/api\/v1\/auth\/(login|enroll-token|enroll($|\/))/;
 const PUBLIC_READ = process.env.VMR_PUBLIC_READ !== 'false'; // dev default: reads open, writes locked
-const WRITE_ROLES = ['SuperAdmin', 'Analyst', 'Operator']; // Auditor/Viewer = read-only (least privilege)
+const WRITE_ROLES = ['SuperAdmin', 'TenantAdmin', 'Analyst', 'Operator']; // Auditor/Viewer = read-only (least privilege)
 const JWT_SECRET_MAIN = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 
 app.use('/api/v1', async (req: any, res, next) => {
@@ -88,10 +89,27 @@ app.use('/api/v1', async (req: any, res, next) => {
       if (deviceId && deviceId !== 'enroll' && deviceId !== 'agent' && deviceId !== 'enroll-token') {
         try {
           const { isDbAvailable } = await import('./lib/prisma.js');
+          // Skip the mTLS/CRL check entirely when DB is unavailable (fallback
+          // in-memory stores have no cert state; routes handle auth themselves).
           if (await isDbAvailable()) {
             const { prisma } = await import('./lib/prisma.js');
-            const dev: any = await prisma.device.findUnique({ where: { id: deviceId }, select: { certFingerprint: true } });
+            const dev: any = await prisma.device.findUnique({ where: { id: deviceId }, select: { certFingerprint: true, agent: { select: { certExpiry: true } } } });
+            // Unknown IDs fall through to the route 404 (do not 401 here).
             if (dev) {
+              // CRL + expiry: revoked or expired device certs are rejected even
+              // with an otherwise valid identity. Dashboard-created devices with
+              // null fingerprint keep working via the JWT fallback below; only
+              // enforce revocation/expiry when stored cert state exists.
+              const expiry = dev.agent?.certExpiry ? new Date(dev.agent.certExpiry) : null;
+              if (expiry && Number.isFinite(expiry.getTime()) && expiry.getTime() < Date.now()) {
+                return res.status(401).json({ error: 'Device certificate expired' });
+              }
+              try {
+                const storedFp = dev.certFingerprint ? String(dev.certFingerprint) : '';
+                if ((storedFp && isRevoked(storedFp)) || isRevoked(deviceId)) {
+                  return res.status(401).json({ error: 'Device certificate revoked' });
+                }
+              } catch {}
               const fpOk = !!fpHeader && !!dev.certFingerprint && fpHeader.toLowerCase() === dev.certFingerprint.toLowerCase();
               if (!fpOk) {
                 let jwtOk = false;
@@ -147,6 +165,17 @@ app.use(errorHandler);
 
 const PORT_PARSED = parseInt(process.env.PORT || '3001', 10);
 const PORT = Number.isNaN(PORT_PARSED) ? 3001 : PORT_PARSED;
+// Fail-closed secrets: refuse to boot in production with default dev secrets.
+const DEFAULT_JWT_SECRET = 'dev_only_change_me_32_chars_min';
+const DEFAULT_ENROLL_SECRET = 'dev_enroll_secret_change_me';
+if (process.env.NODE_ENV === 'production') {
+  if (!process.env.JWT_SECRET || process.env.JWT_SECRET === DEFAULT_JWT_SECRET) {
+    throw new Error('Refusing to boot: JWT_SECRET must be set to a non-default value in production');
+  }
+  if (!process.env.ENROLL_TOKEN_SECRET || process.env.ENROLL_TOKEN_SECRET === DEFAULT_ENROLL_SECRET) {
+    throw new Error('Refusing to boot: ENROLL_TOKEN_SECRET must be set to a non-default value in production');
+  }
+}
 const TLS_KEY = process.env.TLS_KEY_PATH;
 const TLS_CERT = process.env.TLS_CERT_PATH;
 if (process.env.NODE_ENV !== 'test') {

@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Shell, PageHeader, Content } from "../../components/shell";
-import { Card, Badge, Button, Skeleton } from "../../components/ui";
+import { Card, Badge, Button, Skeleton, CopyButton, EmptyState } from "../../components/ui";
 import { ThemeToggle } from "../../components/theme-toggle";
 import { AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer, PieChart, Pie, Cell, BarChart, Bar, Legend } from "recharts";
 
@@ -18,29 +18,89 @@ export default function ReportsPage() {
   const [trends, setTrends] = useState<any>(null);
   const [pdf, setPdf] = useState<any>(null);
   const [loadingPdf, setLoadingPdf] = useState(false);
+  const [pdfError, setPdfError] = useState("");
   const [bundleHash, setBundleHash] = useState<string>("");
   const [bundleLoading, setBundleLoading] = useState(false);
+  const [bundleError, setBundleError] = useState("");
+  const [exportError, setExportError] = useState("");
+  const [summaryLoading, setSummaryLoading] = useState(true);
 
-  useEffect(() => {
-    fetch(`${API}/reports/summary?period=${period}`).then(r => r.json()).then(setSummary).catch(() => { });
+  function authHeader(): Record<string, string> {
+    const t = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
+    return t ? { Authorization: `Bearer ${t}` } : {};
+  }
+
+  function loadAll() {
+    setSummaryLoading(true);
+    fetch(`${API}/reports/summary?period=${period}`).then(async r => {
+      if (!r.ok) throw new Error(`summary ${r.status}`);
+      setSummary(await r.json());
+    }).catch(() => { /* summary stays null → error card + Retry below */ }).finally(() => setSummaryLoading(false));
     fetch(`${API}/reports/compliance?period=${period}`).then(r => r.json()).then(setCompliance).catch(() => { });
     fetch(`${API}/reports/trends?period=${period}`).then(r => r.json()).then(setTrends).catch(() => { });
-  }, [period]);
+  }
+
+  useEffect(loadAll, [period]);
+
+  async function handleExportCsv() {
+    setExportError("");
+    try {
+      const res = await fetch(`${API}/reports/export/csv`, { headers: authHeader() });
+      // Never save an error page as .csv — check ok + content-type first.
+      if (!res.ok) {
+        let detail = "";
+        try { detail = (await res.text()).slice(0, 100); } catch {}
+        setExportError(`CSV export failed (${res.status})${detail ? `: ${detail}` : ""}`);
+        return;
+      }
+      const ct = res.headers.get("Content-Type") || "";
+      const blob = await res.blob();
+      if (!/csv|text/i.test(ct) && blob.size === 0) { setExportError("CSV export returned an empty response"); return; }
+      const url = URL.createObjectURL(new Blob([blob], { type: "text/csv" }));
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `vmr-findings-${period}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch {
+      setExportError("CSV export failed — cannot reach API");
+    }
+  }
 
   async function loadPdf() {
     setLoadingPdf(true);
+    setPdfError("");
+    setPdf(null);
     try {
-      const r = await fetch(`${API}/reports/compliance/pdf`, { headers: { Authorization: `Bearer ${localStorage.getItem("vmr_token")}` } }).then(x => x.json());
-      setPdf(r);
-    } catch {}
+      const res = await fetch(`${API}/reports/compliance/pdf`, { headers: authHeader() });
+      if (!res.ok) {
+        let detail = "";
+        try { const j = await res.json(); detail = typeof j.error === "string" ? j.error : JSON.stringify(j.error).slice(0, 100); } catch {}
+        setPdfError(`PDF generation failed (${res.status})${detail ? `: ${detail}` : ""}`);
+      } else {
+        setPdf(await res.json());
+      }
+    } catch {
+      setPdfError("PDF generation failed — cannot reach API");
+    }
     setLoadingPdf(false);
   }
 
   async function handleBundleVerify() {
     setBundleLoading(true);
     setBundleHash("");
+    setBundleError("");
     try {
-      const res = await fetch(`${API}/reports/evidence/bundle.zip`);
+      const res = await fetch(`${API}/reports/evidence/bundle.zip`, { headers: authHeader() });
+      // Never save an error page as .zip — check ok before blobbing.
+      if (!res.ok) {
+        let detail = "";
+        try { detail = (await res.text()).slice(0, 100); } catch {}
+        setBundleError(`Bundle download failed (${res.status})${detail ? `: ${detail}` : ""}`);
+        return;
+      }
       const buf = await res.arrayBuffer();
       // try to get header hash first
       const headerHash = res.headers.get("X-Bundle-SHA256") || res.headers.get("X-Content-SHA256");
@@ -63,9 +123,14 @@ export default function ReportsPage() {
       a.remove();
       URL.revokeObjectURL(url);
     } catch (e: any) {
-      setBundleHash("error: " + String(e).slice(0,60));
+      setBundleError("Bundle download failed — cannot reach API");
     }
     setBundleLoading(false);
+  }
+
+  // KPI helper: missing values render bare "—", never "—%" or "—h".
+  function kpi(v: any, suffix = ""): string {
+    return v === null || v === undefined || v === "" ? "—" : `${v}${suffix}`;
   }
 
   const burndownData = trends?.burndown || summary?.burndown || compliance?.burndown || [];
@@ -79,16 +144,16 @@ export default function ReportsPage() {
   const critData = summary?.distribution?.criticality ? Object.entries(summary.distribution.criticality).map(([k,v]) => ({ tier: `T${k}`, count: v as number })) : [];
 
   const kpiCards = summary ? [
-    ["Compliance %", `${summary?.compliance?.conformite ?? summary?.compliance?.slaCompliance ?? "—"}%`, "display text-xl font-bold text-accent"],
-    ["Open critical", `${summary?.findings?.criticalOpen ?? summary?.findings?.critical ?? "—"}`, "display text-xl font-bold"],
-    ["Fixed critical", `${summary?.findings?.criticalFixed ?? summary?.findings?.fixed7d ?? "—"}`, "display text-xl font-bold text-accent"],
-    ["Auto rate", `${summary?.remediation?.autoRate ?? "—"}%`, "display text-xl font-bold"],
-    ["Playbook success", `${summary?.remediation?.playbookSuccessRate ?? "—"}%`, "display text-xl font-bold text-accent"],
-    ["MTTR", `${summary?.remediation?.mttrHours ?? "—"}h`, "display text-xl font-bold"],
-    ["Non-compliant", `${summary?.compliance?.nonConformes ?? "—"}`, "display text-xl font-bold text-danger"],
-    ["Reappeared", `${summary?.findings?.reappeared ?? 0}`, "display text-xl font-bold"],
-    ["Detection to fix", `${summary?.remediation?.detectionToCorrectionHours ?? summary?.remediation?.mttrHours ?? "—"}h`, "display text-xl font-bold"],
-    ["Post validation", `${summary?.remediation?.validationRate ?? "—"}%`, "display text-xl font-bold text-accent"],
+    ["Compliance %", kpi(summary?.compliance?.conformite ?? summary?.compliance?.slaCompliance, "%"), "display text-xl font-bold text-accent"],
+    ["Open critical", kpi(summary?.findings?.criticalOpen ?? summary?.findings?.critical), "display text-xl font-bold"],
+    ["Fixed critical", kpi(summary?.findings?.criticalFixed ?? summary?.findings?.fixed7d), "display text-xl font-bold text-accent"],
+    ["Auto rate", kpi(summary?.remediation?.autoRate, "%"), "display text-xl font-bold"],
+    ["Playbook success", kpi(summary?.remediation?.playbookSuccessRate, "%"), "display text-xl font-bold text-accent"],
+    ["MTTR", kpi(summary?.remediation?.mttrHours, "h"), "display text-xl font-bold"],
+    ["Non-compliant", kpi(summary?.compliance?.nonConformes), "display text-xl font-bold text-danger"],
+    ["Reappeared", kpi(summary?.findings?.reappeared ?? 0), "display text-xl font-bold"],
+    ["Detection to fix", kpi(summary?.remediation?.detectionToCorrectionHours ?? summary?.remediation?.mttrHours, "h"), "display text-xl font-bold"],
+    ["Post validation", kpi(summary?.remediation?.validationRate, "%"), "display text-xl font-bold text-accent"],
   ] : [];
 
   return (
@@ -107,7 +172,8 @@ export default function ReportsPage() {
                 </div>
               ))}
             </div>
-          ) : <Skeleton className="h-24" />}
+          ) : summaryLoading ? <Skeleton className="h-24" />
+          : <EmptyState title="Could not load report summary" description="The summary request failed — KPIs are unavailable, not zero." action={<Button variant="primary" onClick={loadAll}>Retry</Button>} />}
           {summary && <div className="mt-3 mono text-2xs text-text-muted">Risk {summary.riskScore} • SLA {summary?.compliance?.slaCompliance ?? "—"}% • CIS {summary?.compliance?.cisScore ?? "—"} • {summary?.devices?.total ?? "—"} hosts • {summary?.findings?.total ?? "—"} findings • MTTR {summary?.remediation?.mttrHours ?? "—"}h • auto {summary?.remediation?.autoRate ?? "—"}% • playbooks {summary?.remediation?.playbookSuccessRate ?? "—"}% • reappeared {summary?.findings?.reappeared ?? 0}</div>}
         </Card>
 
@@ -219,14 +285,17 @@ export default function ReportsPage() {
             {/* Exports + bundle verify */}
             <Card title="Exports & bundle verify">
               <div className="flex flex-wrap gap-2">
-                <Button onClick={() => window.open(`${API}/reports/export/csv`)}>Export CSV</Button>
+                <Button onClick={handleExportCsv}>Export CSV</Button>
                 <Button onClick={handleBundleVerify} loading={bundleLoading}>Bundle verify — download + sha256</Button>
                 <Button loading={loadingPdf} onClick={loadPdf}>Generate compliance PDF</Button>
               </div>
-              {bundleHash && <div className="mt-3 text-xs mono bg-[var(--bg-code)] border border-[var(--border-default)] rounded px-3 py-2 flex items-center justify-between gap-2"><span className="text-text-secondary">sha256(bundle.zip)</span><span className="text-accent break-all">{bundleHash}</span></div>}
+              {exportError && <div className="mt-3 text-xs text-danger bg-danger/10 border border-danger/20 rounded px-3 py-2">{exportError}</div>}
+              {bundleError && <div className="mt-3 text-xs text-danger bg-danger/10 border border-danger/20 rounded px-3 py-2">{bundleError}</div>}
+              {bundleHash && <div className="mt-3 text-xs mono bg-[var(--bg-code)] border border-[var(--border-default)] rounded px-3 py-2 flex items-center justify-between gap-2"><span className="text-text-secondary">sha256(bundle.zip)</span><span className="text-accent break-all">{bundleHash}</span><CopyButton text={bundleHash} label="Copy" /></div>}
+              {pdfError && <div className="mt-3 text-xs text-danger bg-danger/10 border border-danger/20 rounded px-3 py-2">{pdfError}</div>}
               {pdf && <div className="mt-3 text-xs text-accent bg-accent/10 border border-accent/20 rounded px-3 py-2 flex items-center justify-between">
                 <span className="mono">{pdf.filename} · sha256 {pdf.hash}</span>
-                <a href={`data:application/pdf;base64,${pdf.pdf}`} download={pdf.filename} className="underline hover:no-underline font-medium">Download</a>
+                <span className="flex items-center gap-3"><CopyButton text={pdf.hash || ""} label="Copy hash" /><a href={`data:application/pdf;base64,${pdf.pdf}`} download={pdf.filename} className="underline hover:no-underline font-medium">Download</a></span>
               </div>}
               <div className="mt-3 mono text-2xs text-text-muted">Bundle verify downloads <code>bundle.zip</code> and shows <code>sha256(bundle)</code> inline — hash from header <code>X-Bundle-SHA256</code> or client <code>crypto.subtle.digest</code>.</div>
             </Card>

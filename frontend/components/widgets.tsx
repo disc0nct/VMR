@@ -141,23 +141,31 @@ export function FindingStream({ findings, onRemediate }: { findings: any[]; onRe
 }
 
 export function RemediationKanban({ tasks }: { tasks: any[] }) {
-  const cols: Record<string, any[]> = { pending_approval: [], scheduled: [], success: [], failed: [] };
-  for (const t of tasks) { const k = cols[t.status] ? t.status : "pending_approval"; (cols[k]||cols.pending_approval).push(t); }
+  // Full 8-status lifecycle (backend TaskStatus): pending_approval → scheduled →
+  // dispatched → executing → success → verified, plus failed → rolled_back.
+  // Previously dispatched|executing|verified|rolled_back collapsed into the wrong
+  // buckets — each status now gets its own column.
+  const ORDER = ["pending_approval", "scheduled", "dispatched", "executing", "success", "failed", "verified", "rolled_back"];
+  const cols: Record<string, any[]> = Object.fromEntries(ORDER.map(k => [k, []]));
+  for (const t of tasks) { const k = (cols as any)[t.status] ? t.status : "pending_approval"; cols[k].push(t); }
+  const MAX_SHOWN = 2;
   return (
     <div className="border border-[var(--border-default)] rounded-lg bg-[var(--bg-surface)] p-4">
       <div className="flex items-center justify-between"><div className="text-sm font-semibold">REMEDIATION — KANBAN</div><Link href="/remediations" className="text-2xs text-accent hover:underline">Open queue →</Link></div>
-      <div className="grid grid-cols-2 gap-2 mt-3">
-        {Object.entries(cols).map(([k, list])=>(
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-2 mt-3">
+        {ORDER.map((k)=>{ const list = cols[k] as any[]; const extra = list.length - MAX_SHOWN;
+          return (
           <Link key={k} href={`/remediations?status=${k}`} className="rounded bg-[var(--bg-app)] border border-[var(--border-default)] p-2 block hover:border-accent/50 transition-colors" title={`Open the ${k.replace(/_/g, " ")} queue`}>
             <div className="mono text-[11px] tracking-wide text-text-muted">{k.toUpperCase()} • {list.length} {list.length > 0 && <span className="text-accent">→</span>}</div>
             <div className="mt-1.5 space-y-1.5">
-              {(list as any[]).slice(0,2).map((t:any)=>(
+              {list.slice(0, MAX_SHOWN).map((t:any)=>(
                 <div key={t.id} className="mono text-xs bg-[var(--bg-surface)] border border-[var(--border-default)] rounded px-2 py-1">{t.action}<div className="text-text-muted truncate">{t.deviceId}</div></div>
               ))}
               {!list.length && <div className="mono text-xs text-text-muted/60">—</div>}
+              {extra > 0 && <div className="mono text-2xs text-accent">+{extra} more</div>}
             </div>
           </Link>
-        ))}
+          ); })}
       </div>
     </div>
   );
@@ -212,11 +220,19 @@ export function SeverityMix({ findings }: { findings?: any[] }) {
 
 export function OsMix({ devices }: { devices?: any[] }) {
   const router = useRouter();
+  // OS buckets mirror devices/page.tsx `osMatches` filter predicate exactly —
+  // keep both in sync (see comment there pointing back here):
+  //   windows: os includes "win"
+  //   linux:   os includes "lin" | "ubuntu" | "debian"
+  //   other:   neither win-ish nor lin-ish
+  // NOTE: devices/page.tsx "other" is !(lin||win) while its "linux" also matches
+  // ubuntu/debian, so a bare "ubuntu" string matches both filters there; for the
+  // donut each host is counted once (windows > linux > other priority).
   let win = 0, lin = 0, other = 0;
   for (const d of devices || []) {
     const os = String(d?.os || "").toLowerCase();
     if (os.includes("win")) win++;
-    else if (os.includes("lin") || os.includes("ubuntu") || os.includes("debian") || os.includes("centos") || os.includes("rhel") || os.includes("fedora") || os.includes("alpine") || os.includes("suse")) lin++;
+    else if (os.includes("lin") || os.includes("ubuntu") || os.includes("debian")) lin++;
     else other++;
   }
   const total = win + lin + other;

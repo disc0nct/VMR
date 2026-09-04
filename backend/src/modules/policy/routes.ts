@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb, parseJsonField, isSqliteUrl } from '../../lib/db.js';
+import { authRequired, requireRole } from '../../middleware/auth.js';
 export const policyRouter = Router();
 
 // Fallback when DB not available — real data is in Prisma (seeded)
@@ -32,7 +33,7 @@ policyRouter.get('/', async (req, res) => {
 
 const createSchema = z.object({ type: z.string(), name: z.string(), configJson: z.record(z.any()), enabled: z.boolean().optional() });
 
-policyRouter.post('/', async (req, res) => {
+policyRouter.post('/', authRequired, requireRole('SuperAdmin', 'TenantAdmin', 'Operator'), async (req, res) => {
   const parsed = createSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.issues });
   const data = await withDb(async () => {
@@ -57,7 +58,7 @@ policyRouter.post('/', async (req, res) => {
   res.status(201).json(data);
 });
 
-policyRouter.patch('/:id', async (req, res) => {
+policyRouter.patch('/:id', authRequired, requireRole('SuperAdmin', 'TenantAdmin', 'Operator'), async (req, res) => {
   // Mass-assignment guard: only whitelisted fields are updatable
   const body: any = req.body ?? {};
   const patch: any = { updatedAt: new Date() };
@@ -84,7 +85,7 @@ policyRouter.patch('/:id', async (req, res) => {
   res.json(data);
 });
 
-policyRouter.delete('/:id', async (req, res) => {
+policyRouter.delete('/:id', authRequired, requireRole('SuperAdmin', 'TenantAdmin', 'Operator'), async (req, res) => {
   const data = await withDb(async () => {
     const existing: any = await prisma.policy.findUnique({ where: { id: req.params.id } });
     if (!existing) return null;

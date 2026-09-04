@@ -6,8 +6,8 @@ import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { verifyTotp, generateMfaSecret, otpauthUrl } from '../../lib/totp.js';
 import { RateLimiterMemory } from 'rate-limiter-flexible';
 
-import { issueDeviceCert, serverPublicKeyB64 } from '../../lib/pki.js';
-import { authRequired } from '../../middleware/auth.js';
+import { issueDeviceCert, serverPublicKeyB64, isRevoked } from '../../lib/pki.js';
+import { authRequired, requireRole } from '../../middleware/auth.js';
 
 export const authRouter = Router();
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
@@ -146,7 +146,7 @@ authRouter.get('/me', async (req, res) => {
 
 // Enrollment: issues one-time enrollment token (for agent installer). Requires a valid
 // user JWT (operators/dashboard mint installer tokens); agents enroll via POST /enroll.
-authRouter.post('/enroll-token', authRequired, (req, res) => {
+authRouter.post('/enroll-token', authRequired, requireRole('SuperAdmin', 'TenantAdmin', 'Operator'), (req, res) => {
   const token = jwt.sign({ scope: 'enroll', tenantId: (req.body?.tenantId || 't_default') }, ENROLL_SECRET, { expiresIn: '15m' });
   res.json({ enrollToken: token, serverUrl: process.env.SERVER_URL || 'https://vmr.local:3001', expiresIn: '15m' });
 });
@@ -297,5 +297,31 @@ authRouter.post('/', async (req, res) => {
   }
 });
 
-// Agent mTLS stub: heartbeat validates cert fingerprint header in prod
-authRouter.post('/verify-cert', (req, res) => res.json({ valid: true }));
+// Verify a device cert: fingerprint format + stored fingerprint match + expiry + CRL.
+authRouter.post('/verify-cert', async (req, res) => {
+  const { fingerprint, deviceId } = (req.body ?? {}) as { fingerprint?: unknown; deviceId?: unknown };
+  if (typeof fingerprint !== 'string' || !/^[0-9a-fA-F]{64}$/.test(fingerprint)) {
+    return res.status(400).json({ valid: false, error: 'fingerprint must be 64-char hex sha256' });
+  }
+  try {
+    if (isRevoked(fingerprint)) return res.status(401).json({ valid: false, error: 'Certificate revoked' });
+    if (deviceId !== undefined) {
+      if (typeof deviceId !== 'string' || !deviceId.trim()) return res.status(400).json({ valid: false, error: 'Invalid deviceId' });
+      if (isRevoked(deviceId)) return res.status(401).json({ valid: false, error: 'Certificate revoked' });
+      if (await isDbAvailable()) {
+        const dev: any = await prisma.device.findUnique({ where: { id: deviceId }, select: { certFingerprint: true, agent: { select: { certExpiry: true } } } });
+        if (!dev) return res.status(404).json({ valid: false, error: 'Unknown device' });
+        if (dev.certFingerprint && String(dev.certFingerprint).toLowerCase() !== fingerprint.toLowerCase()) {
+          return res.status(401).json({ valid: false, error: 'Fingerprint mismatch' });
+        }
+        const expiry = dev.agent?.certExpiry ? new Date(dev.agent.certExpiry) : null;
+        if (expiry && Number.isFinite(expiry.getTime()) && expiry.getTime() < Date.now()) {
+          return res.status(401).json({ valid: false, error: 'Certificate expired' });
+        }
+      }
+    }
+  } catch (e) {
+    return res.status(500).json({ valid: false, error: 'Verification failed' });
+  }
+  res.json({ valid: true });
+});

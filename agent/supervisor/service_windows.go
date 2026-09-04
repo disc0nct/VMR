@@ -60,6 +60,13 @@ func runAsWindowsService(cfgPath string) {
 			if enrollErr != nil {
 				log.Printf("ERROR: enroll persist failures: %v", enrollErr)
 			}
+			if isStubIdentity(deviceID) {
+				// Mirror the console guard: never persist a stub identity and
+				// never run deaf (a stub cannot verify commands). Exit so the
+				// SCM restart policy retries enrollment with backoff.
+				log.Printf("ERROR: enrollment failed (server unreachable or token expired?) — exiting to retry; reinstall with a fresh token if this persists")
+				os.Exit(1)
+			}
 			if err := os.WriteFile(filepath.Join(cfg.DataDir, "device_id"), []byte(deviceID), 0600); err != nil {
 				log.Printf("ERROR: cannot persist device_id: %v", err)
 			}

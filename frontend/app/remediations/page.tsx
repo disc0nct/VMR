@@ -3,6 +3,7 @@ import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Badge, Button, Skeleton, EmptyState } from "../../components/ui";
+import { Pager } from "../../components/pager";
 import { useRole } from "../../components/rbac";
 
 const API = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1").replace(/\/$/, "");
@@ -13,6 +14,15 @@ const STATUS_BADGE: Record<string, "success" | "warning" | "danger" | "info" | "
   pending_approval: "warning", scheduled: "info", dispatched: "info", executing: "info",
   success: "success", verified: "success", failed: "danger", rolled_back: "neutral",
 };
+
+function ErrorState({ message, onRetry }: { message: string; onRetry: () => void }) {
+  return (
+    <div className="border border-danger/30 bg-danger/10 rounded-lg p-4 text-center space-y-2">
+      <div className="mono text-xs text-danger">{message}</div>
+      <Button variant="secondary" onClick={onRetry}>Retry</Button>
+    </div>
+  );
+}
 
 function tok() { return typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null; }
 function hdrs() { const t = tok(); return { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) }; }
@@ -35,18 +45,24 @@ export default function RemediationsPage() {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [msg, setMsg] = useState("");
   const [expanded, setExpanded] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState("");
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(15);
+  const [rollbackTarget, setRollbackTarget] = useState<any | null>(null);
+  const [rollbackReason, setRollbackReason] = useState("operator rollback");
 
   const load = useCallback(async () => {
+    setLoadError("");
     try {
       const [t, d, f] = await Promise.all([
-        fetch(`${API}/remediations`, { headers: { Authorization: `Bearer ${tok()}` } }).then(r => r.json()),
-        fetch(`${API}/devices`).then(r => r.json()),
-        fetch(`${API}/findings`, { headers: { Authorization: `Bearer ${tok()}` } }).then(r => r.json()),
+        fetch(`${API}/remediations`, { headers: { Authorization: `Bearer ${tok()}` } }).then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); }),
+        fetch(`${API}/devices`).then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); }),
+        fetch(`${API}/findings`, { headers: { Authorization: `Bearer ${tok()}` } }).then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); }),
       ]);
       setTasks(t.tasks || []);
       setDevices(d.devices || []);
       setFindings(f.findings || []);
-    } catch {}
+    } catch { setLoadError("Failed to load remediations. Check the API and retry."); }
     setLoading(false);
   }, []);
 
@@ -69,11 +85,29 @@ export default function RemediationsPage() {
   }, [findings]);
 
   const filtered = statusFilter === "All" ? tasks : tasks.filter(t => t.status === statusFilter);
+  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+  const safePage = Math.min(Math.max(1, page), totalPages);
+  const paged = filtered.slice((safePage - 1) * pageSize, safePage * pageSize);
+
+  // reset to page 1 whenever the status tab changes
+  useEffect(() => {
+    setPage(1);
+  }, [statusFilter]);
   const counts = useMemo(() => {
     const c: Record<string, number> = {};
     for (const t of tasks) c[t.status] = (c[t.status] || 0) + 1;
     return c;
   }, [tasks]);
+
+  // Esc closes the rollback modal
+  useEffect(() => {
+    if (!rollbackTarget) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setRollbackTarget(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [rollbackTarget]);
 
   function flash(s: string) { setMsg(s); setTimeout(() => setMsg(""), 6000); }
 
@@ -96,10 +130,17 @@ export default function RemediationsPage() {
     setBusyId(null);
   }
 
-  function rollback(id: string) {
-    const reason = window.prompt("Rollback reason (audited):", "operator rollback");
-    if (reason === null) return;
-    act(id, "rollback", { reason: reason || "operator rollback" });
+  function openRollback(t: any) {
+    setRollbackTarget(t);
+    setRollbackReason("operator rollback");
+  }
+
+  function confirmRollback() {
+    if (!rollbackTarget) return;
+    const id = rollbackTarget.id;
+    const reason = rollbackReason.trim() || "operator rollback";
+    setRollbackTarget(null);
+    act(id, "rollback", { reason });
   }
 
   function paramsOf(t: any): any {
@@ -145,7 +186,6 @@ export default function RemediationsPage() {
         actions={<Button variant="secondary" onClick={load}>Refresh</Button>}
       />
       <Content>
-        {msg && <div className="mono text-xs bg-[var(--bg-code)] border border-[var(--border-default)] rounded px-3 py-2 text-text-primary mb-3">{msg}</div>}
         <Card padding="p-3">
           <div className="flex flex-wrap gap-1.5">
             {STATUSES.map(s => {
@@ -164,20 +204,24 @@ export default function RemediationsPage() {
         <Card padding="p-0">
           {loading ? (
             <div className="p-4 space-y-2">{[...Array(4)].map((_, i) => <Skeleton key={i} />)}</div>
+          ) : (loadError && tasks.length === 0) ? (
+            <div className="p-4"><ErrorState message={loadError} onRetry={load} /></div>
           ) : filtered.length === 0 ? (
             <EmptyState icon="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 18 18 0 0118 0z"
               title={tasks.length ? "No tasks in this status" : "No remediation tasks yet"}
               description={tasks.length ? "Pick another status tab above." : "Create one from the Findings queue or the dashboard Remediate button. New tasks land here as PENDING APPROVAL."} />
           ) : (
+            <>
             <div className="overflow-auto max-h-[600px]">
               <table className="data-table">
                 <thead>
                   <tr><th>Status</th><th>Action</th><th>Target</th><th>CVE</th><th>Device</th><th>Created</th><th>Actions</th></tr>
                 </thead>
                 <tbody>
-                  {filtered.map((t: any) => {
+                  {paged.map((t: any) => {
                     const p = paramsOf(t);
                     const rj = typeof t.resultJson === "string" ? (() => { try { return JSON.parse(t.resultJson); } catch { return null; } })() : t.resultJson;
+                    const hasResult = Boolean(rj && (rj.stdout || rj.verification || rj.exitCode !== undefined || rj.preHash || rj.postHash || rj.receivedAt));
                     const target = p.pkg || p.kb || p.name || p.service || p.key || "—";
                     const cve = (t.findingId && findingCve[t.findingId]) || p.cve || "";
                     const open = expanded === t.id;
@@ -186,14 +230,22 @@ export default function RemediationsPage() {
                     const statusLabel = t.status === "failed" && rj && rj.exitCode === 0 && rj.verification
                       ? "not fixed"
                       : t.status.replace(/_/g, " ");
+                    // "waiting for agent" staleness: re-dispatch if silent > 60s
+                    const ts = t.updatedAt || t.createdAt ? new Date(t.updatedAt || t.createdAt).getTime() : 0;
+                    const silentSecs = ts && !Number.isNaN(ts) ? Math.floor((Date.now() - ts) / 1000) : 0;
+                    const silentOver60 = (t.status === "dispatched" || t.status === "executing") && silentSecs > 60;
                     return (
                       <Fragment key={t.id}>
                       <tr className="hover:bg-surface-hover">
                         <td>
-                          <button onClick={() => setExpanded(open ? null : t.id)} className="flex items-center gap-1.5" title="Toggle details">
+                          {hasResult ? (
+                            <button onClick={() => setExpanded(open ? null : t.id)} className="flex items-center gap-1.5" title="Toggle details">
+                              <Badge variant={STATUS_BADGE[t.status] || "neutral"}>{statusLabel}</Badge>
+                              <span className="mono text-2xs text-text-muted">{open ? "▾" : "▸"}</span>
+                            </button>
+                          ) : (
                             <Badge variant={STATUS_BADGE[t.status] || "neutral"}>{statusLabel}</Badge>
-                            {rj && <span className="mono text-2xs text-text-muted">{open ? "▾" : "▸"}</span>}
-                          </button>
+                          )}
                         </td>
                         <td className="mono text-xs text-text-primary">{t.action.replace(/_/g, " ")}</td>
                         <td className="mono text-2xs text-text-secondary max-w-[180px]"><span className="block truncate" title={String(target)}>{target}</span></td>
@@ -203,29 +255,51 @@ export default function RemediationsPage() {
                         <td>
                           <div className="flex gap-1 flex-wrap">
                             {!canAct ? (
-                              <span title="Requires Operator role" className="opacity-50"><Button variant="ghost" disabled>Approve</Button></span>
+                              t.status === "pending_approval" ? (
+                                <span title="Requires Operator role to approve" className="opacity-50"><Button variant="ghost" disabled>Approve</Button></span>
+                              ) : t.status === "scheduled" ? (
+                                <span title="Requires Operator role to dispatch" className="opacity-50"><Button variant="ghost" disabled>Dispatch now</Button></span>
+                              ) : t.status === "success" ? (
+                                <>
+                                  <span title="Requires Operator role to verify" className="opacity-50"><Button variant="primary" disabled>Verify</Button></span>
+                                  <span title="Requires Operator role to roll back" className="opacity-50"><Button variant="ghost" disabled>Rollback</Button></span>
+                                </>
+                              ) : (t.status === "verified" || t.status === "failed") ? (
+                                <span title="Requires Operator role to roll back" className="opacity-50"><Button variant="ghost" disabled>Rollback</Button></span>
+                              ) : silentOver60 ? (
+                                <span title="Requires Operator role to dispatch" className="opacity-50"><Button variant="ghost" disabled>Retry dispatch</Button></span>
+                              ) : (
+                                <span title="Requires Operator role" className="opacity-50"><Button variant="ghost" disabled>Approve</Button></span>
+                              )
                             ) : t.status === "pending_approval" ? (
                               <Button variant="primary" loading={busyId === t.id + "approve"} onClick={() => act(t.id, "approve")}>Approve</Button>
                             ) : t.status === "scheduled" ? (
                               <Button variant="primary" loading={busyId === t.id + "schedule"} onClick={() => act(t.id, "schedule", { windowId: "immediate" })}>Dispatch now</Button>
                             ) : t.status === "dispatched" || t.status === "executing" ? (
-                              <span className="mono text-2xs text-text-muted self-center">waiting for agent (≤30s)</span>
+                              silentOver60 ? (
+                                <span className="flex items-center gap-1.5">
+                                  <span className="mono text-2xs text-vermilion self-center">agent silent &gt;60s</span>
+                                  <Button variant="secondary" loading={busyId === t.id + "schedule"} onClick={() => act(t.id, "schedule", { windowId: "immediate" })} title="Re-dispatch immediately">Retry dispatch</Button>
+                                </span>
+                              ) : (
+                                <span className="mono text-2xs text-text-muted self-center">waiting for agent (≤60s)</span>
+                              )
                             ) : t.status === "success" ? (
                               <>
                                 <Button variant="primary" loading={busyId === t.id + "verify"} onClick={() => act(t.id, "verify")}>Verify</Button>
-                                <Button variant="ghost" loading={busyId === t.id + "rollback"} onClick={() => rollback(t.id)}>Rollback</Button>
+                                <Button variant="ghost" loading={busyId === t.id + "rollback"} onClick={() => openRollback(t)}>Rollback</Button>
                               </>
                             ) : t.status === "verified" ? (
-                              <Button variant="ghost" loading={busyId === t.id + "rollback"} onClick={() => rollback(t.id)}>Rollback</Button>
+                              <Button variant="ghost" loading={busyId === t.id + "rollback"} onClick={() => openRollback(t)}>Rollback</Button>
                             ) : t.status === "failed" ? (
-                              <Button variant="ghost" loading={busyId === t.id + "rollback"} onClick={() => rollback(t.id)}>Rollback</Button>
+                              <Button variant="ghost" loading={busyId === t.id + "rollback"} onClick={() => openRollback(t)}>Rollback</Button>
                             ) : (
                               <span className="mono text-2xs text-text-muted">—</span>
                             )}
                           </div>
                         </td>
                       </tr>
-                      {open && rj && (() => {
+                      {open && hasResult && rj && (() => {
                         const ver = humanVerification(rj.verification);
                         const cmdOk = rj.exitCode === 0;
                         const summary = ver?.ok === false
@@ -272,14 +346,56 @@ export default function RemediationsPage() {
                 </tbody>
               </table>
             </div>
+            <div className="border-t border-[var(--border-default)] p-3">
+              <Pager
+                page={safePage}
+                totalPages={totalPages}
+                pageSize={pageSize}
+                pageSizes={[15, 25, 50, 100]}
+                total={filtered.length}
+                onPage={(p) => setPage(p)}
+                onPageSize={(s) => { setPageSize(s); setPage(1); }}
+              />
+            </div>
+            </>
           )}
         </Card>
 
+        {/* Rollback reason modal (audited) */}
+        {rollbackTarget && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onClick={() => setRollbackTarget(null)}>
+            <div onClick={e => e.stopPropagation()} className="bg-surface border border-[var(--border-default)] rounded-lg w-full max-w-md p-4 space-y-3" role="dialog" aria-label="Rollback reason">
+              <div className="flex justify-between items-center">
+                <h3 className="font-semibold text-text-primary">Rollback {rollbackTarget.action?.replace(/_/g, " ") || "task"}</h3>
+                <button onClick={() => setRollbackTarget(null)} className="text-text-muted hover:text-text-primary" aria-label="Close">✕</button>
+              </div>
+              <div>
+                <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Reason (audited) *</label>
+                <input
+                  value={rollbackReason}
+                  onChange={e => setRollbackReason(e.target.value)}
+                  placeholder="operator rollback"
+                  className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary placeholder:text-text-muted focus:border-accent outline-none"
+                />
+              </div>
+              <div className="flex justify-end gap-2">
+                <Button variant="secondary" onClick={() => setRollbackTarget(null)}>Cancel</Button>
+                <Button variant="primary" loading={busyId === rollbackTarget.id + "rollback"} onClick={confirmRollback} disabled={!rollbackReason.trim()}>Confirm</Button>
+              </div>
+            </div>
+          </div>
+        )}
+
         <div className="flex items-center justify-between text-2xs text-text-muted mono pt-1">
           <span>Flow: approve → dispatch → agent executes signed command → result → verify → (rollback if needed)</span>
-          <span>{filtered.length} of {tasks.length} • auto-refresh 10s</span>
+          <span>{paged.length} of {filtered.length} shown (page {safePage}/{totalPages}) • auto-refresh 10s</span>
         </div>
       </Content>
+      {msg && (
+        <div className={`fixed bottom-4 right-4 z-50 max-w-sm px-4 py-2.5 rounded-lg border shadow-xl mono text-xs ${/fail|error/i.test(msg) ? "bg-vermilion text-white border-vermilion" : "bg-surface border-[var(--border-default)] text-text-primary"}`}>
+          {msg}
+        </div>
+      )}
     </Shell>
   );
 }

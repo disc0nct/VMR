@@ -28,6 +28,15 @@ function QueryReader({ onParams }: { onParams: (p: URLSearchParams) => void }) {
   return null;
 }
 
+function ErrorState({ message, onRetry }: { message: string; onRetry: () => void }) {
+  return (
+    <div className="border border-danger/30 bg-danger/10 rounded-lg p-4 text-center space-y-2">
+      <div className="mono text-xs text-danger">{message}</div>
+      <Button variant="secondary" onClick={onRetry}>Retry</Button>
+    </div>
+  );
+}
+
 export default function FindingsPage() {  const auth = useAuth();
   const { can } = useRole();
   const [findings, setFindings] = useState<any[]>([]);
@@ -48,9 +57,9 @@ export default function FindingsPage() {  const auth = useAuth();
   const [triageReason, setTriageReason] = useState("");
   const [triageMsg, setTriageMsg] = useState("");
   const [triageLoading, setTriageLoading] = useState(false);
+  const [fetchError, setFetchError] = useState("");
 
   const canTriage = can("triage");
-  const canDismiss = can("approve") || can("triage"); // Operator+ can dismiss, Analyst can triage; we check role via can("approve") for dismiss
   const canRemediate = can("approve"); // Operator+ creates remediation tasks (approved in Remediations queue)
   const canDeleteDevice = can("delete_device"); // Operator+ removes a device (uninstalls its agent)
   const [remMsg, setRemMsg] = useState("");
@@ -75,25 +84,31 @@ export default function FindingsPage() {  const auth = useAuth();
 
   const fetchFindings = useCallback(async () => {
     setLoading(true);
+    setFetchError("");
     const params = new URLSearchParams();
     if (filters.kev) params.set("kev", "true");
     if (filters.riskMin > 0) params.set("risk_min", String(filters.riskMin));
     if (filters.group) params.set("group", filters.group);
     if (filters.q.trim()) params.set("q", filters.q.trim());
+    const stNorm = filters.status.toLowerCase();
     if (filters.status !== "All") {
-      // map Verified tab to verified_fixed
-      if (filters.status === "Verified") params.set("status", "verified_fixed");
-      else params.set("status", filters.status);
+      // Verified tab covers both `verified` and `verified_fixed`: the server
+      // only understands single literal statuses, so we fetch unfiltered and
+      // narrow client-side (see `filtered` below).
+      if (stNorm !== "verified") params.set("status", filters.status);
     }
-    if (filters.status === "dismissed" || filters.status === "Dismissed") params.set("includeDismissed", "true");
+    if (stNorm === "dismissed") params.set("includeDismissed", "true");
     // for All we hide dismissed by default; for dismissed tab we include
     const t = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
     try {
       const res = await fetch(`${API}/findings?${params.toString()}`, { headers: t ? { Authorization: `Bearer ${t}` } : {} });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const j = await res.json();
       setFindings(j.findings || []);
       setStats(j.stats || null);
-    } catch {}
+    } catch {
+      setFetchError("Failed to load findings. Check the API and retry.");
+    }
     setLoading(false);
   }, [filters]);
 
@@ -129,7 +144,7 @@ export default function FindingsPage() {  const auth = useAuth();
         const gs = [...new Set(devs.map((x: any) => x.group).filter(Boolean))] as string[];
         setGroups(gs);
       })
-      .catch(() => {});
+      .catch(() => { setFetchError("Failed to load findings. Check the API and retry."); });
   }, []);
 
   useEffect(() => {
@@ -164,8 +179,15 @@ export default function FindingsPage() {  const auth = useAuth();
   }, [devices]);
 
   // client-side filters: device + severity + firstSeen range (server still handles kev/risk/group/q/status)
+  // + status narrowing for the Verified tab (covers both `verified` and `verified_fixed`)
   const filtered = useMemo(() => {
+    const stN = filters.status.toLowerCase();
     return findings.filter((f: any) => {
+      if (filters.status !== "All") {
+        if (stN === "verified") {
+          if (f.status !== "verified" && f.status !== "verified_fixed") return false;
+        } else if (String(f.status || "").toLowerCase() !== stN) return false;
+      }
       if (deviceFilter && String(f.deviceId) !== String(deviceFilter)) return false;
       const r = typeof f.riskScore === "number" ? f.riskScore : 0;
       if (severityFilter === "Critical" && !(r >= 90)) return false;
@@ -187,7 +209,7 @@ export default function FindingsPage() {  const auth = useAuth();
       }
       return true;
     });
-  }, [findings, deviceFilter, severityFilter, dateFrom, dateTo]);
+  }, [findings, deviceFilter, severityFilter, dateFrom, dateTo, filters.status]);
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
   const safePage = Math.min(Math.max(1, page), totalPages);
@@ -198,15 +220,15 @@ export default function FindingsPage() {  const auth = useAuth();
     setPage(1);
   }, [filters, deviceFilter, severityFilter, dateFrom, dateTo]);
 
-  // Esc closes the detail drawer
+  // Esc closes the detail drawer + triage modal
   useEffect(() => {
-    if (!selected) return;
+    if (!selected && !triageTarget) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setSelected(null);
+      if (e.key === "Escape") { setSelected(null); setTriageTarget(null); }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [selected]);
+  }, [selected, triageTarget]);
 
   async function handleTriage() {
     if (!triageTarget) return;
@@ -401,8 +423,8 @@ export default function FindingsPage() {  const auth = useAuth();
             <div className="flex flex-col gap-1">
               <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted">Status</label>
               <div className="flex rounded-md border border-[var(--border-default)] overflow-hidden">
-                {["All", "open", "dismissed", "verified"].map(tab => {
-                  const active = filters.status === tab || (tab === "All" && filters.status === "All");
+                {["All", "open", "triaged", "dismissed", "verified", "failed"].map(tab => {
+                  const active = tab === "All" ? filters.status === "All" : filters.status.toLowerCase() === tab;
                   return (
                     <button
                       key={tab}
@@ -422,6 +444,8 @@ export default function FindingsPage() {  const auth = useAuth();
         <Card padding="p-0">
           {loading ? (
             <div className="p-4 space-y-2">{[...Array(5)].map((_, i) => <Skeleton key={i} />)}</div>
+          ) : (fetchError && findings.length === 0) ? (
+            <div className="p-4"><ErrorState message={fetchError} onRetry={() => { fetchFindings(); reloadDevices(); }} /></div>
           ) : filtered.length === 0 ? (
             <EmptyState
               icon="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"
@@ -605,15 +629,14 @@ export default function FindingsPage() {  const auth = useAuth();
                 )}
                 <Link href={`/devices/${selected.deviceId}`} className="text-xs text-accent hover:underline px-2 py-1.5">Open device</Link>
               </div>
-              {remMsg && <div className={`text-xs ${remMsg.startsWith("Failed") ? "text-vermilion" : "text-teal-600 dark:text-teal-400"}`}>{remMsg}</div>}
             </div>
           </div>
         )}
 
         {/* Triage modal */}
         {triageTarget && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
-            <div className="bg-surface border border-[var(--border-default)] rounded-lg w-full max-w-md p-4 space-y-3">
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onClick={() => setTriageTarget(null)}>
+            <div onClick={e => e.stopPropagation()} className="bg-surface border border-[var(--border-default)] rounded-lg w-full max-w-md p-4 space-y-3" role="dialog" aria-label="Triage finding">
               <div className="flex justify-between items-center">
                 <h3 className="font-semibold text-text-primary">Triage {triageTarget.vulnerability?.cveId ?? "—"}</h3>
                 <button onClick={() => setTriageTarget(null)} className="text-text-muted hover:text-text-primary">✕</button>

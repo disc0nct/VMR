@@ -3,6 +3,7 @@ import jwt from 'jsonwebtoken';
 import { computeRiskScore } from '../../lib/risk.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb, parseJsonField, isSqliteUrl } from '../../lib/db.js';
+import { matchesVuln, buildAliasIndex, candidateVulns } from '../../lib/version.js';
 
 export const vulnRouter = Router();
 
@@ -11,10 +12,10 @@ const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 // Fallback in-memory when DB not available (Windows without `prisma migrate`)
 // Real data is in Prisma (sqlite file:./dev.db or postgres) seeded via `seed.ts` + `intel` ingestor
 export const vulns: any[] = [
-  { id: 'v_001', cveId: 'CVE-2024-38193', cvss: 9.8, kev: true, description: 'Windows Win32k Elevation of Privilege', advisoryUrl: 'https://msrc.microsoft.com/CVE-2024-38193' },
-  { id: 'v_002', cveId: 'CVE-2023-44487', cvss: 7.5, kev: true, description: 'HTTP/2 Rapid Reset', advisoryUrl: 'https://nvd.nist.gov/vuln/detail/CVE-2023-44487' },
-  { id: 'v_003', cveId: 'CVE-2024-21412', cvss: 8.1, kev: false, description: 'Microsoft Defender Smartscreen Bypass', advisoryUrl: 'https://msrc.microsoft.com/CVE-2024-21412' },
-  { id: 'v_004', cveId: 'CVE-2024-3094', cvss: 10.0, kev: true, description: 'XZ Utils backdoor', advisoryUrl: 'https://nvd.nist.gov/vuln/detail/CVE-2024-3094' },
+  { id: 'v_001', cveId: 'CVE-2024-38193', cvss: 9.8, kev: true, description: 'Windows Win32k Elevation of Privilege', advisoryUrl: 'https://msrc.microsoft.com/CVE-2024-38193', aliases: 'windows,win32k' },
+  { id: 'v_002', cveId: 'CVE-2023-44487', cvss: 7.5, kev: true, description: 'HTTP/2 Rapid Reset', advisoryUrl: 'https://nvd.nist.gov/vuln/detail/CVE-2023-44487', aliases: 'nginx', fixedVersion: '1.25.3' },
+  { id: 'v_003', cveId: 'CVE-2024-21412', cvss: 8.1, kev: false, description: 'Microsoft Defender Smartscreen Bypass', advisoryUrl: 'https://msrc.microsoft.com/CVE-2024-21412', aliases: 'defender,smartscreen' },
+  { id: 'v_004', cveId: 'CVE-2024-3094', cvss: 10.0, kev: true, description: 'XZ Utils backdoor', advisoryUrl: 'https://nvd.nist.gov/vuln/detail/CVE-2024-3094', aliases: 'xz,xz-utils', fixedVersion: '5.4.5' },
 ];
 
 // Real findings are in DB after seed + scans; this is fallback only
@@ -262,42 +263,37 @@ vulnRouter.get('/vulns/list', async (_req, res) => {
   res.json(data);
 });
 
-// Correlation endpoint: given software list, return matched CVEs (real: queries DB vulns, not hardcoded 2)
+// Correlation endpoint: data-driven matcher (lib/version.js) over ALL vulns —
+// alias token match + semantic version < fixedVersion. No hardcoded CVE rules.
+const MAX_CORRELATE_ENTRIES = 2000;
+const MAX_CORRELATE_STR = 512;
 vulnRouter.post('/correlate', async (req, res) => {
   const { software } = req.body as { software: Array<{ name: string; version: string; cpe?: string }> };
   if (!Array.isArray(software)) return res.status(400).json({ error: 'software array required' });
-  // Per-entry guard: name/version must be strings. Entries missing them are skipped;
+  if (software.length > MAX_CORRELATE_ENTRIES) return res.status(413).json({ error: `software array too large (max ${MAX_CORRELATE_ENTRIES})` });
+  // Per-entry guard: name/version must be strings within size bounds. Entries missing them are skipped;
   // 400 only when the whole array is unusable (no valid entries to correlate).
-  const valid = (software as any[]).filter((s) => s && typeof s === 'object' && typeof s.name === 'string' && typeof s.version === 'string');
+  const valid = (software as any[]).filter((s) => s && typeof s === 'object'
+    && typeof s.name === 'string' && s.name.length > 0 && s.name.length <= MAX_CORRELATE_STR
+    && typeof s.version === 'string' && s.version.length <= MAX_CORRELATE_STR
+    && (s.cpe === undefined || (typeof s.cpe === 'string' && s.cpe.length <= MAX_CORRELATE_STR * 2)));
   if (software.length > 0 && valid.length === 0) return res.status(400).json({ error: 'no usable software entries (name and version strings required)' });
+  const correlate = (vulnList: any[]) => {
+    const index = buildAliasIndex(vulnList);
+    const matches: any[] = [];
+    for (const s of valid) {
+      for (const v of candidateVulns(index, s.name)) {
+        if (!matchesVuln(v, s)) continue;
+        matches.push({ software: s, vulnerability: v, riskScore: computeRiskScore({ cvss: v.cvss, isKev: v.kev, criticality: 3 }) });
+      }
+    }
+    return matches;
+  };
   const result = await withDb(async () => {
     const dbVulns: any[] = await prisma.vulnerability.findMany();
-    const matches: any[] = [];
-    for (const s of valid) {
-      for (const v of dbVulns) {
-        // Real logic: match by CPE or name, check version < fixedVersion
-        const nameMatch = s.name.toLowerCase().includes('xz') && v.cveId === 'CVE-2024-3094' && s.version < (v.fixedVersion || '5.4.5');
-        const nginxMatch = s.name.toLowerCase().includes('nginx') && v.cveId === 'CVE-2023-44487' && s.version < (v.fixedVersion || '1.25.3');
-        const cpeMatch = s.cpe && v.cveId && s.cpe.includes(v.cveId.slice(0,8));
-        if (nameMatch || nginxMatch || cpeMatch) {
-          matches.push({ software: s, vulnerability: v, riskScore: computeRiskScore({ cvss: v.cvss, isKev: v.kev, criticality: 3 }) });
-        }
-      }
-    }
-    return { matches, source: 'db' };
+    return { matches: correlate(dbVulns), source: 'db' };
   }, async () => {
-    const matches: any[] = [];
-    for (const s of valid) {
-      for (const v of vulns) {
-        if (v.cveId === 'CVE-2024-3094' && s.name.toLowerCase().includes('xz') && s.version < '5.4.5') {
-          matches.push({ software: s, vulnerability: v, riskScore: computeRiskScore({ cvss: v.cvss, isKev: v.kev, criticality: 3 }) });
-        }
-        if (v.cveId === 'CVE-2023-44487' && s.name.toLowerCase().includes('nginx') && s.version < '1.25.3') {
-          matches.push({ software: s, vulnerability: v, riskScore: computeRiskScore({ cvss: v.cvss, isKev: v.kev, criticality: 3 }) });
-        }
-      }
-    }
-    return { matches, source: 'fallback' };
+    return { matches: correlate(vulns), source: 'fallback' };
   });
   res.json(result);
 });

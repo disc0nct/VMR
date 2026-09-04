@@ -18,7 +18,11 @@ export default function SettingsPage() {
   const [resetConfirm, setResetConfirm] = useState("");
   const [resetResult, setResetResult] = useState("");
   const [resetBusy, setResetBusy] = useState(false);
-  const canResetFleet = auth.can("approve") || auth.isSuperAdmin;
+  // Server truth (settings/routes.ts): PUT /settings and POST /settings/reset both
+  // requireRole('SuperAdmin'). The UI gates to SuperAdmin-only — notably the fleet
+  // reset is NOT Operator-allowed server-side, so it isn't here either.
+  const canManageSettings = auth.isSuperAdmin;
+  const roleLabel = auth.user?.role || "not signed in";
 
   useEffect(() => { auth.load(); load(); }, []);
 
@@ -34,11 +38,52 @@ export default function SettingsPage() {
 
   async function update(key: string, value: string) {
     setMsg("");
-    const r = await fetch(`${API}/settings`, { method: "PUT", headers: { "Content-Type": "application/json", ...authHeaders() }, body: JSON.stringify({ key, value }) });
-    const j = await r.json();
-    if (r.ok) { setMsg(`${key} → ${value}`); setMsgOk(true); load(); }
-    else { setMsg(`Failed: ${typeof j.error === "string" ? j.error : JSON.stringify(j.error).slice(0, 80)}`); setMsgOk(false); }
+    try {
+      const r = await fetch(`${API}/settings`, { method: "PUT", headers: { "Content-Type": "application/json", ...authHeaders() }, body: JSON.stringify({ key, value }) });
+      const j = await r.json().catch(() => ({}));
+      if (r.ok) { setMsg(`${key} → ${value}`); setMsgOk(true); load(); }
+      else {
+        const err = typeof j.error === "string" ? j.error : JSON.stringify(j.error).slice(0, 80);
+        setMsg(r.status === 401 || r.status === 403 ? `Failed (${r.status}) — requires SuperAdmin: ${err}` : `Failed (${r.status}): ${err}`);
+        setMsgOk(false);
+      }
+    } catch {
+      setMsg("Network error — cannot reach API (is backend on :3001?)");
+      setMsgOk(false);
+    }
     setTimeout(() => setMsg(""), 3000);
+  }
+
+  const [triggerArmed, setTriggerArmed] = useState(false);
+
+  async function triggerAll() {
+    // Two-step confirm: a fleet-wide scan hits every online agent.
+    if (!triggerArmed) {
+      setTriggerArmed(true);
+      setMsg("Click again to confirm a scan of the whole fleet");
+      setMsgOk(true);
+      setTimeout(() => { setTriggerArmed(false); setMsg(""); }, 6000);
+      return;
+    }
+    setTriggerArmed(false);
+    setMsg("");
+    try {
+      const r = await fetch(`${API}/scans/trigger`, { method: "POST", headers: { "Content-Type": "application/json", ...authHeaders() }, body: JSON.stringify({ confirmAll: true }) });
+      const d = await r.json().catch(() => ({}));
+      // Never report "Triggered" on a 4xx/5xx — surface the real status + error.
+      if (!r.ok) {
+        const err = typeof d.error === "string" ? d.error : d.message && typeof d.message === "string" ? d.message : JSON.stringify(d.error || d).slice(0, 100);
+        setMsg(`Trigger failed (${r.status})${err && err !== "{}" ? `: ${err}` : " — the endpoint needs a deviceId/deviceIds target"}`);
+        setMsgOk(false);
+      } else {
+        setMsg(d.message || "Triggered");
+        setMsgOk(true);
+      }
+    } catch {
+      setMsg("Network error — cannot reach API (is backend on :3001?)");
+      setMsgOk(false);
+    }
+    setTimeout(() => setMsg(""), 4000);
   }
 
   function openDanger(kind: "layout" | "settings" | "fleet") {
@@ -58,20 +103,35 @@ export default function SettingsPage() {
       setResetBusy(true);
       try {
         // Known settings keys used by this page — reset exactly those.
+        // Honest scope: this resets ONLY auto_remediation_enabled=false (the single
+        // key this UI manages). Other keys (scan_frequency_hours, default_scan_group,
+        // max_findings_per_scan) are left untouched.
         const defaults: Record<string, string> = { auto_remediation_enabled: "false" };
+        let failed = "";
         for (const [k, v] of Object.entries(defaults)) {
-          await fetch(`${API}/settings`, {
+          const r = await fetch(`${API}/settings`, {
             method: "PUT",
             headers: { "Content-Type": "application/json", ...authHeaders() },
             body: JSON.stringify({ key: k, value: v }),
           });
+          if (!r.ok) {
+            const j = await r.json().catch(() => ({}));
+            const err = typeof j.error === "string" ? j.error : JSON.stringify(j.error).slice(0, 80);
+            failed = r.status === 401 || r.status === 403 ? `requires SuperAdmin (${r.status})` : `(${r.status}): ${err}`;
+            break;
+          }
         }
-        setAutoRem(false);
-        load();
-        setMsg("Settings reset to defaults");
-        setMsgOk(true);
+        if (failed) {
+          setMsg(`Settings reset failed — ${failed}`);
+          setMsgOk(false);
+        } else {
+          setAutoRem(false);
+          load();
+          setMsg("Settings reset: auto_remediation_enabled → false");
+          setMsgOk(true);
+        }
       } catch {
-        setMsg("Settings reset failed");
+        setMsg("Settings reset failed — cannot reach API");
         setMsgOk(false);
       }
       setResetBusy(false);
@@ -90,10 +150,17 @@ export default function SettingsPage() {
         } else {
           const j = await r.json().catch(() => ({}));
           if (!r.ok) {
-            setResetResult(`Failed: ${typeof j.error === "string" ? j.error : JSON.stringify(j.error).slice(0, 120)}`);
+            const err = typeof j.error === "string" ? j.error : JSON.stringify(j.error).slice(0, 120);
+            setResetResult(r.status === 401 || r.status === 403 ? `Failed (${r.status}) — requires SuperAdmin: ${err}` : `Failed (${r.status}): ${err}`);
           } else {
             const d = j.deleted || {};
-            setResetResult(`Deleted — devices: ${d.devices ?? "—"}, findings: ${d.findings ?? "—"}, tasks: ${d.tasks ?? "—"}, scans: ${d.scans ?? "—"}`);
+            // Close on success and hint at a refresh: the fleet lists are stale now.
+            setDangerModal(null);
+            setResetConfirm("");
+            setResetResult("");
+            setMsg(`Fleet data deleted — devices: ${d.devices ?? "—"}, findings: ${d.findings ?? "—"}, tasks: ${d.tasks ?? "—"}, scans: ${d.scans ?? "—"}. Refresh the Devices/Findings pages to see the empty fleet.`);
+            setMsgOk(true);
+            setTimeout(() => setMsg(""), 6000);
           }
         }
       } catch (e: any) {
@@ -103,19 +170,22 @@ export default function SettingsPage() {
     }
   }
 
-  function Toggle({ k, label, desc, on, onToggle }: { k: string; label: string; desc: string; on: boolean; onToggle: () => void }) {
+  function Toggle({ k, label, desc, on, onToggle, disabled, reason }: { k: string; label: string; desc: string; on: boolean; onToggle: () => void; disabled?: boolean; reason?: string }) {
     return (
       <div className="flex items-start justify-between gap-4 py-3 border-b border-[var(--border-default)] last:border-0">
         <div className="flex-1 min-w-0">
           <div className="text-xs font-medium text-text-primary">{label}</div>
           <div className="text-2xs text-text-secondary mt-0.5">{desc}</div>
+          {disabled && reason && <div className="text-2xs text-text-muted mt-1">{reason}</div>}
         </div>
         <div className="flex items-center gap-2 shrink-0">
           <Badge variant={on ? "success" : "neutral"}>{on ? "ON" : "OFF"}</Badge>
-          <button onClick={onToggle} disabled={loading} role="switch" aria-checked={on}
-            className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors focus-visible:ring-2 focus-visible:ring-accent ${on ? "bg-accent" : "bg-[var(--border-strong)]"}`}>
+          <span title={disabled ? reason : `Toggle ${label}`}>
+          <button onClick={onToggle} disabled={loading || disabled} role="switch" aria-checked={on}
+            className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors disabled:opacity-50 disabled:cursor-not-allowed focus-visible:ring-2 focus-visible:ring-accent ${on ? "bg-accent" : "bg-[var(--border-strong)]"}`}>
             <span className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${on ? "translate-x-[18px]" : "translate-x-[3px]"}`} />
           </button>
+          </span>
         </div>
       </div>
     );
@@ -131,7 +201,8 @@ export default function SettingsPage() {
             {/* Auto-remediation */}
             <Card title="Remediation" subtitle="Controls automatic patching behavior">
               <Toggle k="auto_remediation_enabled" label="Auto-remediation" desc="When ON, vulnerable packages are automatically patched on agents after each scan. Requires an auto_remediate policy with riskThreshold."
-                on={autoRem} onToggle={() => { const v = !autoRem; setAutoRem(v); update("auto_remediation_enabled", v ? "true" : "false"); }} />
+                on={autoRem} onToggle={() => { const v = !autoRem; setAutoRem(v); update("auto_remediation_enabled", v ? "true" : "false"); }}
+                disabled={!canManageSettings} reason={canManageSettings ? undefined : `Requires SuperAdmin — you are ${roleLabel}.`} />
               <div className="pt-3 mt-1 border-t border-[var(--border-default)] mono text-2xs text-text-muted">
                 <div>Approval governance: <span className="text-text-primary">Policy › auto_remediate</span> controls <span className="text-accent">kevRequiresTwoApprovals</span> (KEV + risk ≥ threshold needs 2 approvers) and <span className="text-accent">riskThreshold</span> slider. Configure in <Link href="/policies" className="text-accent underline">Policies</Link>.</div>
                 <div className="mt-1">Idempotency: every <span className="mono">POST /remediations</span> accepts <span className="mono">Idempotency-Key</span> header — duplicate <span className="mono">key+hash(payload)</span> within 24h returns <span className="mono">409</span>. Stored in <span className="mono">IdempotencyKey</span> table with SQLite String guard.</div>
@@ -167,9 +238,7 @@ export default function SettingsPage() {
                     <div className="text-xs font-medium text-text-primary">On-demand scan</div>
                     <div className="text-2xs text-text-secondary mt-0.5">Trigger immediately via API or CLI. Agent picks up <span className="mono">run_scan</span> on next heartbeat.</div>
                   </div>
-                  <Button variant="secondary" onClick={() => {
-                    fetch(`${API}/scans/trigger`, { method: "POST", headers: { "Content-Type": "application/json", ...authHeaders() }, body: JSON.stringify({}) }).then(r => r.json()).then(d => setMsg(d.message || "Triggered"));
-                  }}>Trigger all</Button>
+                  <Button variant="secondary" onClick={triggerAll}>{triggerArmed ? "Confirm fleet scan" : "Trigger all"}</Button>
                 </div>
               </div>
             </Card>
@@ -241,17 +310,22 @@ export default function SettingsPage() {
                 <div className="flex items-start justify-between gap-4 py-2 border-t border-[var(--border-default)]">
                   <div>
                     <div className="text-xs font-medium text-text-primary">Reset settings to defaults</div>
-                    <div className="text-2xs text-text-secondary mt-0.5">Restores known settings to defaults (<span className="mono">auto_remediation_enabled=false</span>).</div>
+                    <div className="text-2xs text-text-secondary mt-0.5">Resets exactly <span className="mono">auto_remediation_enabled=false</span> (the only key this page manages) — other settings keys are untouched. Requires SuperAdmin.</div>
+                    {!canManageSettings && <div className="text-2xs text-amber-600 dark:text-amber-400 mt-1">Requires SuperAdmin — you are {roleLabel}.</div>}
                   </div>
-                  <Button variant="secondary" onClick={() => openDanger("settings")}>Reset settings</Button>
+                  <span title={canManageSettings ? "Reset auto_remediation_enabled to false" : `Requires SuperAdmin — you are ${roleLabel}`}>
+                    <Button variant="secondary" disabled={!canManageSettings} onClick={() => openDanger("settings")}>Reset settings</Button>
+                  </span>
                 </div>
                 <div className="flex items-start justify-between gap-4 py-2 border-t border-[var(--border-default)]">
                   <div>
                     <div className="text-xs font-semibold text-danger">Reset database (fleet data)</div>
                     <div className="text-2xs text-text-secondary mt-0.5">Permanently deletes all devices, findings, tasks and scans. Cannot be undone.</div>
-                    {!canResetFleet && <div className="text-2xs text-amber-600 dark:text-amber-400 mt-1">Requires Operator role (approve permission) or SuperAdmin — ask an admin.</div>}
+                    {!canManageSettings && <div className="text-2xs text-amber-600 dark:text-amber-400 mt-1">Requires SuperAdmin — you are {roleLabel}.</div>}
                   </div>
-                  <Button variant="danger" disabled={!canResetFleet} title={canResetFleet ? undefined : "Requires Operator role"} onClick={() => openDanger("fleet")}>Reset fleet data</Button>
+                  <span title={canManageSettings ? "Permanently delete all fleet data" : `Requires SuperAdmin — you are ${roleLabel}`}>
+                    <Button variant="danger" disabled={!canManageSettings} onClick={() => openDanger("fleet")}>Reset fleet data</Button>
+                  </span>
                 </div>
               </div>
             </Card>

@@ -2,11 +2,58 @@ import { Router } from 'express';
 import multer from 'multer';
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 100 * 1024 * 1024 } });
 import { ingestBundle } from './ingestor.js';
+import { prisma } from '../../lib/prisma.js';
+import { withDb } from '../../lib/db.js';
 export const intelRouter = Router();
 
-let intelStatus = { lastImport: new Date(Date.now()-86400000).toISOString(), cveCount: 234891, kevCount: 1123, sources: ['NVD 2.0', 'CISA KEV', 'MSRC', 'RHSA', 'Ubuntu OVAL'] };
+const INTEL_SOURCES = ['NVD 2.0', 'CISA KEV', 'MSRC', 'RHSA', 'Ubuntu OVAL'];
+const CISA_KEV_FEED_DEFAULT = 'https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json';
+// Persisted marker: set on every successful import/refresh. Status falls back to a
+// DB-derived signal (latest finding activity) when no import has happened yet — never fake numbers.
+let lastImportMarker: string | null = null;
 
-intelRouter.get('/status', (_req, res) => res.json(intelStatus));
+function kevRow(v: any) {
+  const aliases = typeof v.aliases === 'string'
+    ? v.aliases.split(',').map((s: string) => s.trim()).filter(Boolean)
+    : Array.isArray(v.aliases) ? v.aliases.map((s: any) => String(s)) : [];
+  return {
+    cve: v.cveId,
+    product: aliases[0] || '',
+    dueDate: v.kevDueDate ? new Date(v.kevDueDate).toISOString().slice(0, 10) : null,
+    notes: String(v.description || '').slice(0, 300),
+    cvss: v.cvss ?? null,
+    fixedVersion: v.fixedVersion || null,
+  };
+}
+
+async function currentStatus() {
+  return withDb(async () => {
+    const [cveCount, kevCount] = await Promise.all([
+      prisma.vulnerability.count(),
+      prisma.vulnerability.count({ where: { kev: true } }),
+    ]);
+    let lastImport: string | null = lastImportMarker;
+    if (!lastImport) {
+      try {
+        const latest = await prisma.finding.findFirst({ orderBy: { firstSeen: 'desc' }, select: { firstSeen: true } });
+        lastImport = latest ? latest.firstSeen.toISOString() : null;
+      } catch {
+        lastImport = null;
+      }
+    }
+    return { lastImport, cveCount, kevCount, sources: INTEL_SOURCES, source: 'db' };
+  }, async () => {
+    try {
+      const mod: any = await import('../vuln/routes.js');
+      const vulns: any[] = mod.vulns || [];
+      return { lastImport: lastImportMarker, cveCount: vulns.length, kevCount: vulns.filter((v: any) => v.kev).length, sources: INTEL_SOURCES, source: 'fallback' };
+    } catch {
+      return { lastImport: lastImportMarker, cveCount: 0, kevCount: 0, sources: INTEL_SOURCES, source: 'fallback' };
+    }
+  });
+}
+
+intelRouter.get('/status', async (_req, res) => res.json(await currentStatus()));
 
 intelRouter.post('/import', upload.fields([{ name: 'bundle', maxCount: 1 }, { name: 'signature', maxCount: 1 }]), async (req: any, res) => {
   const bundleFile = req.files?.bundle?.[0] || req.file;
@@ -18,24 +65,117 @@ intelRouter.post('/import', upload.fields([{ name: 'bundle', maxCount: 1 }, { na
   if (!sig && req.headers['x-vmr-bundle-signature']) sig = String(req.headers['x-vmr-bundle-signature']);
   try {
     const result = await ingestBundle(bundleFile.buffer, bundleFile.originalname, sig);
-    intelStatus.lastImport = result.lastImport;
-    intelStatus.cveCount = result.cveCount;
-    intelStatus.kevCount = result.kevCount;
-    res.json({ ok: true, imported: bundleFile.originalname, size: bundleFile.size, upserted: result.upserted, skipped: result.skipped, recomputed: result.recomputed, verified: result.verified, status: intelStatus, message: `Bundle ingested ${result.upserted} vulns, ${result.recomputed} findings recomputed, verified=${result.verified}` });
+    lastImportMarker = result.lastImport;
+    const status = { lastImport: result.lastImport, cveCount: result.cveCount, kevCount: result.kevCount, sources: INTEL_SOURCES };
+    res.json({ ok: true, imported: bundleFile.originalname, size: bundleFile.size, upserted: result.upserted, skipped: result.skipped, recomputed: result.recomputed, verified: result.verified, status, message: `Bundle ingested ${result.upserted} vulns, ${result.recomputed} findings recomputed, verified=${result.verified}` });
   } catch (e: any) {
     const status = e.status || 500;
     res.status(status).json({ error: e.message || 'ingest failed' });
   }
 });
 
-intelRouter.post('/refresh', (_req, res) => {
-  intelStatus.lastImport = new Date().toISOString();
-  res.json({ ok: true, status: intelStatus, message: 'Refresh triggered (on-prem will use offline bundle if air-gapped)' });
+// Refresh from the live CISA KEV feed (60s timeout, offline-safe: any failure
+// keeps existing data and returns { refreshed: false, reason }).
+async function refreshKevFeed(): Promise<{ refreshed: boolean; reason?: string; upserted?: number }> {
+  const feedUrl = process.env.CISA_KEV_URL || CISA_KEV_FEED_DEFAULT;
+  let resp: Response;
+  try {
+    resp = await fetch(feedUrl, {
+      headers: { Accept: 'application/json', 'User-Agent': 'VMR-Intel/0.1.0' },
+      signal: AbortSignal.timeout(60000),
+    } as any);
+  } catch (e: any) {
+    const why = e?.name === 'TimeoutError' ? 'timeout after 60s' : String(e?.message || e).slice(0, 150);
+    return { refreshed: false, reason: `KEV feed unreachable (${why}); kept existing data` };
+  }
+  if (!resp.ok) return { refreshed: false, reason: `KEV feed HTTP ${resp.status}; kept existing data` };
+  let json: any;
+  try {
+    json = await resp.json();
+  } catch {
+    return { refreshed: false, reason: 'KEV feed returned invalid JSON; kept existing data' };
+  }
+  const items = Array.isArray(json?.vulnerabilities) ? json.vulnerabilities : null;
+  if (!items) return { refreshed: false, reason: 'KEV feed shape unrecognized (missing vulnerabilities[]); kept existing data' };
+  let upserted = 0;
+  const applyItem = (existing: any, it: any) => {
+    const due = it.dueDate ? new Date(it.dueDate) : undefined;
+    const desc = it.shortDescription ? String(it.shortDescription).slice(0, 2000) : undefined;
+    const extra = [it.vendorProject, it.product].map((s: any) => String(s || '').trim().toLowerCase()).filter(Boolean);
+    const aliasSet = new Set(
+      (typeof existing?.aliases === 'string' ? existing.aliases.split(',') : Array.isArray(existing?.aliases) ? existing.aliases : [])
+        .map((s: string) => String(s).trim().toLowerCase()).filter(Boolean),
+    );
+    for (const a of extra) aliasSet.add(a);
+    return {
+      kev: true,
+      kevDueDate: due && !isNaN(due.getTime()) ? due : existing?.kevDueDate,
+      description: desc || existing?.description,
+      aliases: [...aliasSet].join(',') || existing?.aliases,
+    };
+  };
+  await withDb(async () => {
+    for (const it of items) {
+      const cveId = String(it.cveID || it.cveId || '').toUpperCase();
+      if (!/^CVE-\d{4}-\d{4,}$/.test(cveId)) continue;
+      try {
+        const existing: any = await prisma.vulnerability.findUnique({ where: { cveId } });
+        const data = applyItem(existing, it);
+        if (existing) {
+          await prisma.vulnerability.update({ where: { cveId }, data });
+        } else {
+          await prisma.vulnerability.create({ data: { cveId, cvss: null, ...data } as any });
+        }
+        upserted++;
+      } catch {
+        // keep going — one bad row must not fail the whole refresh
+      }
+    }
+  }, async () => {
+    const mod: any = await import('../vuln/routes.js');
+    const vulns: any[] = mod.vulns || [];
+    for (const it of items) {
+      const cveId = String(it.cveID || it.cveId || '').toUpperCase();
+      if (!/^CVE-\d{4}-\d{4,}$/.test(cveId)) continue;
+      const existing = vulns.find((x: any) => x.cveId === cveId);
+      const data = applyItem(existing, it);
+      if (existing) {
+        Object.assign(existing, { ...data, kevDueDate: data.kevDueDate ? new Date(data.kevDueDate).toISOString() : existing.kevDueDate });
+      } else {
+        vulns.push({ id: 'v_' + Math.random().toString(36).slice(2, 6), cveId, cvss: null, kev: true, description: data.description || '', fixedVersion: undefined, aliases: data.aliases });
+      }
+      upserted++;
+    }
+  });
+  return { refreshed: true, upserted };
+}
+
+intelRouter.post('/refresh', async (_req, res) => {
+  const outcome = await refreshKevFeed();
+  if (!outcome.refreshed) {
+    return res.json({ ok: true, refreshed: false, reason: outcome.reason, status: await currentStatus() });
+  }
+  lastImportMarker = new Date().toISOString();
+  res.json({ ok: true, refreshed: true, upserted: outcome.upserted, status: await currentStatus(), message: `CISA KEV refresh applied (${outcome.upserted} entries)` });
 });
 
-intelRouter.get('/kev', (_req, res) => {
-  res.json({ kev: [
-    { cve: 'CVE-2024-38193', product: 'Windows', dueDate: '2024-09-10', notes: 'Win32k EoP' },
-    { cve: 'CVE-2024-3094', product: 'xz', dueDate: '2024-05-20', notes: 'backdoor' },
-  ]});
+intelRouter.get('/kev', async (req, res) => {
+  const limit = Math.min(500, Math.max(1, parseInt(String(req.query.limit || '100'), 10) || 100));
+  const offset = Math.max(0, parseInt(String(req.query.offset || '0'), 10) || 0);
+  const data = await withDb(async () => {
+    const [total, rows] = await Promise.all([
+      prisma.vulnerability.count({ where: { kev: true } }),
+      prisma.vulnerability.findMany({ where: { kev: true }, orderBy: { cveId: 'asc' }, take: limit, skip: offset }),
+    ]);
+    return { kev: rows.map(kevRow), total, limit, offset, source: 'db' };
+  }, async () => {
+    try {
+      const mod: any = await import('../vuln/routes.js');
+      const all: any[] = (mod.vulns || []).filter((v: any) => v.kev);
+      return { kev: all.slice(offset, offset + limit).map(kevRow), total: all.length, limit, offset, source: 'fallback' };
+    } catch {
+      return { kev: [], total: 0, limit, offset, source: 'fallback' };
+    }
+  });
+  res.json(data);
 });

@@ -72,7 +72,7 @@ promotes the winner, and persists the order — no re-enrollment needed.
 - Real X.509 device cert from VMR CA (SHA-256 fingerprint stored on server)
 - Ed25519 fail-closed command signature verification (commands without valid sig are dropped)
 - Allow-list only: `patch_install`, `pkg_update`, `software_remove`, `service_disable`, `registry_set`, `firewall_rule`, `config_hardening`, `script_run_sandboxed`
-- Binary self-hash check on startup (tamper detection)
+- Binary SHA-256 logged on startup (debug aid only — not tamper protection; no pinned baseline is verified)
 - Offline file-queue (inventory/results stored locally when server unreachable, drained on reconnection)
 - TLS 1.2+ with optional CA pin (`caPin` in config)
 

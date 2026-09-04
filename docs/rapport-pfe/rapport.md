@@ -62,7 +62,7 @@
 │ grafana     │                    └──────────────┘                       └─────────────┘
 ```
 
-**Tech stack floors:** Node 20, Prisma 5.22, Next 16.3.4, Go 1.25, Ansible 2.16, AWX 24 (non downgradés).
+**Tech stack floors:** Node 20, Prisma 5.14 (floor `backend/package.json`, 5.22.0 installed), Next 16.3.4, Go 1.25, Ansible 2.16, AWX 24 (non downgradés).
 
 **Shéma lab (ASCII, réseau isolé `192.168.56.0/24` host-only Vagrant):**
 
@@ -86,7 +86,7 @@ lab/
 ## §17 Inventaire & Collecte (F01)
 
 - **Agent Go** (`agent/supervisor/main.go` + `collectors.go`): `collectInventory()` → `software[]` (dpkg/rpm/win Package), `ports[]`, `services[]`, `certs` (`/etc/ssl/certs` + `certutil -store`), `CIS` (password policy, auditd, ufw). Signature Ed25519 (`payloadHash` + `maintenance_window` gate), queue WAL 7j (SQLite), self-update vérifié, tamper HMAC.
-- **Enroll:** `POST /auth/enroll-token` → `POST /enroll {otk, csr}` → `issueDeviceCert` (X.509 1y, CA `data/pki/ca.crt`, pin `sha256(leaf.Raw)`).
+- **Enroll:** `POST /api/v1/auth/enroll-token` → `POST /api/v1/auth/enroll {otk, csr}` (alias `POST /api/v1/enroll`) → `issueDeviceCert` (X.509 1y, CA `data/pki/ca.crt`, pin `sha256(leaf.Raw)`).
 - **Heartbeat:** `POST /agents/:id/heartbeat?wait=25000` → `collectCommands` (dispatched + `run_scan`) via `realtime.ts` long-poll (sub-second, Redis pub/sub ready).
 - **Stockage:** `Device` (`hostname, os, osVersion, arch, criticality 1-4, group, certFingerprint, lastSeen`), `Software`, `Agent` (`ipAddress, lastHeartbeat`).
 
@@ -178,7 +178,7 @@ Chaque playbook `check_mode` respecté → `dryRun=true` jamais muté.
 
 - conformité % (`cisScore*0.5 + slaCompliance*0.5`), critiques ouvertes/corrigées, taux auto (`autoCandidates/total`), succès playbooks (`success/total*100`), MTTR (`avg(verifiedAt - discovered)`), non conformes (`overdue`), répartition OS (`Windows/Linux/other`) + criticité (`1-4`), réapparition rescan (audit `verified→open`), temps détection→correction (MTTR), taux validation post (`verified/(success+verified)`), `burndown` 4 semaines `[{week,open,closed,riskAvg}]`, `distribution`, `slaCompliance`, `cisScore`.
 
-**Tests:** `report.test.ts` vérifie `mttrHours !=18` (hardcodé supprimé), `burndown` 4, 10 KPIs présents.
+**Tests:** `report.test.ts` vérifie `mttrHours !=18` (hardcodé supprimé), `burndown` 4, 10 KPIs présents. Les compteurs `GET /api/v1/intel/status` (`cveCount`/`kevCount`) restent stub par défaut et se remplissent après le premier `POST /api/v1/intel/import`.
 
 **UI:** `page.tsx` `RiskBurndown` (Area amber), `KevCountdown`, `Kanban`, `EvidenceDiff` (tokens `var(--bg-surface)`). `reports/page.tsx` sélecteur `7d/30d/90d`, donut OS + bar criticité, table compliance avec `hash`, `bundle.zip` + `sha256` inline. `globals.css` tokens `slate0/palette` fix.
 
@@ -186,11 +186,11 @@ Chaque playbook `check_mode` respecté → `dryRun=true` jamais muté.
 
 ## §23 Tests T01–T10 — Jeu de Tests et Résultats Avant/Après
 
-**Fichier unique:** `backend/tests/e2e/t01-t10.e2e.test.ts` (supertest + bearer helpers). `beforeAll` seed `ubuntu-vuln` + `openssl 3.0.2` + `CVE-2024-4603` KEV 9.8.
+**Fichier unique:** `backend/tests/e2e/t01-t10.e2e.test.ts` (supertest + bearer helpers). `beforeAll` seed `ubuntu-vuln` + `openssl 3.0.2` + `CVE-2099-00463` (fixture réservée, anciennement citée CVE-2024-4603) KEV 9.8.
 
 | ID | Titre | Before | After check | Technique | Résultat |
 |---|---|---|---|---|---|
-| **T01** | Détection CVE Linux | `openssl 3.0.2` inventory posted → finding | `GET /findings?cve=CVE-2024-4603` has 1 | `POST /devices/:id/inventory` collectors.software+trivy | ✅ PASS |
+| **T01** | Détection CVE Linux | `openssl 3.0.2` inventory posted → finding | `GET /findings?cve=CVE-2099-00463` has 1 (fixture réservée) | `POST /devices/:id/inventory` collectors.software+trivy | ✅ PASS |
 | **T02** | Détection Windows | `windows KB` trivy → KB | `fixedVersion=KB5034441` | `vuln fixedVersion` via trivy fixed `KB5034441` | ✅ PASS |
 | **T03** | Priorisation | KEV 9.8 risk≥90 sla 24h | `riskScore≥90` + `slaDue` 1d | `computeRiskScore` + `computeSlaDue` | ✅ PASS |
 | **T04** | Patch Linux | `pkg_update` + AWX simulate | `3.0.14` + `success` | `POST /remediations` → approve → schedule → result → inventory `3.0.14` | ✅ PASS |
@@ -201,7 +201,7 @@ Chaque playbook `check_mode` respecté → `dryRun=true` jamais muté.
 | **T09** | Validation humaine | crit 4 + KEV → 2 approvals | 1st `pending_approval`, 2nd `scheduled` | `kevRequiresTwoApprovals:true`, `alice` → pending, `bob` → scheduled | ✅ PASS |
 | **T10** | Rollback | `POST /:id/rollback` après `success` | `rolled_back` + version revert | `rollback` inverse `apt install 3.0.2` + inventory | ✅ PASS |
 
-**Screenshots placeholders (à générer via `python scripts/office/soffice.py` après `npm run build`):**
+**Screenshots placeholders (fichiers absents — à produire, ne pas fabriquer) :**
 
 - `![T01 before](screenshots/t01-before-findings.png)` / `![T01 after](screenshots/t01-after-findings.png)`
 - `![T04 before](screenshots/t04-before-openssl-3.0.2.png)` / `![T04 after](screenshots/t04-after-3.0.14.png)`
@@ -209,6 +209,12 @@ Chaque playbook `check_mode` respecté → `dryRun=true` jamais muté.
 - `![T09](screenshots/t09-2approvals.png)`
 - `![T10](screenshots/t10-rollback.png)`
 - `![Audit](screenshots/audit-chain-valid.png)` / `![Evidence](screenshots/evidence-diff.png)`
+
+**Procédure exacte (console réelle, aucune image fournie) :**
+1. Démarrer la stack Windows (`run-windows.ps1`), ouvrir `http://localhost:3000`, se connecter `admin@vmr.local / Admin123!`.
+2. Jouer `npx vitest run backend/tests/e2e/t01-t10.e2e.test.ts --reporter=verbose` (10/10 exigé).
+3. Pour chaque image : reproduire l'état indiqué (ex. T01 = file `/findings` filtrée `CVE-2099-00463` avant/après inventaire ; T08 = réponse `423 precheck.failed` ; audit = `GET /api/v1/audit` avec `chainValid: true`), capturer le navigateur (ex. DevTools plein écran), enregistrer le PNG sous `docs/rapport-pfe/screenshots/<nom exact ci-dessus>`.
+4. Vérifier que chaque lien `screenshots/*.png` du §23 pointe vers un fichier existant.
 
 **Commande:** `npx vitest run backend/tests/e2e/t01-t10.e2e.test.ts --reporter=verbose` → `10/10` (fallback ou sqlite). `python scripts/office/validate.py docs/rapport-pfe/*.docx` XSD si docx.
 
@@ -219,7 +225,7 @@ Chaque playbook `check_mode` respecté → `dryRun=true` jamais muté.
 - **Install:** `docs/install.md` (on-prem + Windows sqlite `file:./dev.db`, `run-windows.ps1`, lab `lab-full`, Ansible/AWX, T01–T10).
 - **Exploitation:** `docs/runbook.md` (RBAC, flux gated, scans, audit `chainValid`, vault, HSTS/CSP, mTLS pin).
 - **Sécurité:** `vault.ts` AES-GCM (`SecretVault` `iv:cipher:tag`), `main.ts` `helmet hsts 63072000` + CSP `default-src 'self'`, `rateLimit` 100/user + 1000/ip, mTLS `X-VMR-Cert-Fingerprint` + `verifyPin`.
-- **API:** `POST /auth/login|logout|mfa`, `POST /enroll-token` → `POST /enroll {otk,csr}` → X.509, `POST /agents/:id/heartbeat?wait=25000`, `POST /devices/:id/inventory`, `GET /findings?kev&risk_min`, `POST /remediations` → approve → schedule → result → verify (Ed25519 `payloadHash` + `signature`), `POST /users|policies|scans/trigger`, `POST /intel/import` (Ed25519 bundle), `GET /audit` (`chainValid`), `GET /reports/compliance/pdf`.
+- **API:** `POST /auth/login|logout|mfa`, `POST /api/v1/auth/enroll-token` → `POST /api/v1/auth/enroll {otk,csr}` (alias `POST /api/v1/enroll`) → X.509, `POST /agents/:id/heartbeat?wait=25000`, `POST /devices/:id/inventory`, `GET /findings?kev&risk_min`, `POST /remediations` → approve → schedule → result → verify (Ed25519 `payloadHash` + `signature`), `POST /users|policies|scans/trigger`, `POST /intel/import` (Ed25519 bundle), `GET /audit` (`chainValid`), `GET /reports/compliance/pdf`.
 - **CLI:** `node vmrctl.js login|status|devices|findings|audit|enroll-token|scan|remediate|approve|dispatch`.
 - **Realtime & HA:** long-poll `heartbeat?wait=25000` push ~1ms (Redis `vmr:cmd:{deviceId}` ready), HA N replicas + reverse proxy, `docker compose --profile full` Redis/NATS/MinIO.
 - **Agent:** Go single binary zero-deps, collectors OS/packages/ports/services/certs/CIS, auto-enroll X.509, trivy+osquery auto-install, service systemd/Windows, `wusa/winget/reg/netsh/sc` + `apt/dnf/systemctl/ufw`, offline queue WAL 7j.
@@ -232,7 +238,7 @@ Chaque playbook `check_mode` respecté → `dryRun=true` jamais muté.
 - **Idempotence:** `changed_when` + `check_mode` sur tous les playbooks, vérifié par `sign_playbooks.py --verify`.
 - **Audit:** `h_n = sha256(h_{n-1} || event)` recomputé à chaque `GET /audit`.
 - **TDD:** `t01-t10.e2e.test.ts` FAIL avant T01–T09 → PASS 10/10 après.
-- **Build:** `npx tsc -p tsconfig.json` + `next build` (11 routes) OK.
+- **Build:** `npx tsc -p tsconfig.json` + `next build` (12 routes) OK.
 - **Commit:** `feat(tests): T01-T10 e2e + install/runbook/rapport PFE bundle`.
 
 ---

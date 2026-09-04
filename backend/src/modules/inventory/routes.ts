@@ -552,6 +552,43 @@ inventoryRouter.post('/', async (req, res) => {
   res.status(201).json(data);
 });
 
+// PUT /devices/:id — rename/group/criticality update (zod-validated, audited via device.updated).
+const updateDeviceSchema = z.object({
+  hostname: z.string().min(1).max(256).optional(),
+  os: z.string().min(1).max(128).optional(),
+  osVersion: z.string().min(1).max(128).optional(),
+  arch: z.string().min(1).max(32).optional(),
+  group: z.string().min(1).max(128).optional(),
+  criticality: z.number().int().min(1).max(4).optional(),
+}).strict();
+
+inventoryRouter.put('/:id', async (req, res) => {
+  const parsed = updateDeviceSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: parsed.error.issues });
+  if (Object.keys(parsed.data).length === 0) return res.status(400).json({ error: 'no updatable fields provided (hostname, os, osVersion, arch, group, criticality)' });
+  const result = await withDb(async () => {
+    const dev: any = await prisma.device.findUnique({ where: { id: req.params.id } });
+    if (!dev) return null;
+    const before = { hostname: dev.hostname, os: dev.os, osVersion: dev.osVersion, arch: dev.arch, group: dev.group, criticality: dev.criticality };
+    const updated = await prisma.device.update({ where: { id: req.params.id }, data: { ...parsed.data, lastSeen: new Date() } });
+    try {
+      const a: any = await import('../audit/routes.js');
+      await a.appendAudit({ action: 'device.updated', targetType: 'device', targetId: updated.id, beforeJson: before, afterJson: parsed.data });
+    } catch {}
+    return { device: updated, source: 'db' };
+  }, async () => {
+    await ensureFallbackSeeded();
+    const dev = devices.find((d: any) => d.id === req.params.id);
+    if (!dev) return null;
+    const before = { hostname: dev.hostname, os: dev.os, osVersion: dev.osVersion, arch: dev.arch, group: dev.group, criticality: dev.criticality };
+    Object.assign(dev, parsed.data, { lastSeen: new Date().toISOString() });
+    await auditDevice('device.updated', dev.id, { before, after: parsed.data });
+    return { device: dev, source: 'fallback' };
+  });
+  if (!result) return res.status(404).json({ error: 'Device not found' });
+  res.json(result);
+});
+
 // Online = agent heartbeat within 5 minutes (same threshold as GET /devices).
 function isAgentOnline(lastHeartbeat: any): boolean {
   if (!lastHeartbeat) return false;
