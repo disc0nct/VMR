@@ -12,7 +12,8 @@
     "test:e2e": "vitest run tests/e2e/t01-t10.e2e.test.ts",
     "prisma:generate": "prisma generate",
     "prisma:migrate": "prisma migrate dev",
-    "seed": "tsx src/seed.ts"
+    "seed": "tsx src/seed.ts",
+    "seed:lifecycle": "tsx scripts/seed-lifecycle.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1120.0",

@@ -9,6 +9,7 @@ const pinoHttp: any = (pinoHttpMod as any).default ?? pinoHttpMod;
 import { authRouter } from './modules/auth/routes.js';
 import { inventoryRouter } from './modules/inventory/routes.js';
 import { vulnRouter } from './modules/vuln/routes.js';
+import { lifecycleRouter } from './modules/lifecycle/routes.js';
 import { remediationRouter } from './modules/remediation/routes.js';
 import { policyRouter } from './modules/policy/routes.js';
 import { scanRouter } from './modules/scan/routes.js';
@@ -144,6 +145,7 @@ app.use('/api/v1', async (req: any, res, next) => {
 app.use('/api/v1/auth', authRouter);
 app.use('/api/v1/devices', inventoryRouter);
 app.use('/api/v1/findings', vulnRouter);
+app.use('/api/v1/lifecycle', lifecycleRouter);
 app.use('/api/v1/remediations', remediationRouter);
 app.use('/api/v1/policies', policyRouter);
 app.use('/api/v1/scans', scanRouter);
