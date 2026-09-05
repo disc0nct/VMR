@@ -109,8 +109,9 @@ export function EnrollWizard({ compact = false }: { compact?: boolean }) {
   const winCmd = `powershell -ExecutionPolicy Bypass -Command "iwr -Uri ${serverUrl}/api/v1/agent/install.ps1?token=${enrollToken} -OutFile install.ps1; .\\install.ps1"`;
   // Windows 7 / Server 2008 R2 ship PowerShell 2.0: no Invoke-WebRequest, so use
   // the .NET WebClient — and no $variables (an outer PS prompt would expand them
-  // before the inner -Command runs). Three plain lines, safe to paste at any prompt.
-  const win7Cmd = `Set-ExecutionPolicy Bypass -Scope Process -Force\n(New-Object Net.WebClient).DownloadFile('${serverUrl}/api/v1/agent/install-win7.ps1?token=${enrollToken}', 'install-win7.ps1')\n.\\install-win7.ps1`;
+  // before the inner -Command runs). Semicolon-separated single line: survives
+  // copy/paste paths that strip line breaks (multi-line paste broke real installs).
+  const win7Cmd = `Set-ExecutionPolicy Bypass -Scope Process -Force; (New-Object Net.WebClient).DownloadFile('${serverUrl}/api/v1/agent/install-win7.ps1?token=${enrollToken}', 'install-win7.ps1'); .\\install-win7.ps1`;
   const linuxCmd = `curl -s ${serverUrl}/api/v1/agent/install.sh?token=${enrollToken} | sudo bash`;
 
   return (
