@@ -23,6 +23,39 @@ const NVD_BASE = "https://services.nvd.nist.gov/rest/json/cves/2.0";
 const KEV_URL =
   "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json";
 
+// Concrete per-release CPE families queried by the sync CLI. Live-verified
+// 2026-09-05: NVD `cpeName` with a wildcard version (windows_10:*) returns
+// HTTP 404, and release-as-version (windows_10:1507) matches almost nothing —
+// NVD bakes the release INTO the product, so queries use the product-bound
+// dash form, which returns the full set (windows_10_1507:- -> 1285 CVEs).
+export const WINDOWS_OS_PRODUCTS: string[] = [
+  "windows_10_1507", "windows_10_1511", "windows_10_1607", "windows_10_1703",
+  "windows_10_1709", "windows_10_1803", "windows_10_1809", "windows_10_1903",
+  "windows_10_1909", "windows_10_2004", "windows_10_20h2", "windows_10_21h1",
+  "windows_10_21h2", "windows_10_22h2",
+  "windows_11_21h2", "windows_11_22h2", "windows_11_23h2", "windows_11_24h2",
+  "windows_7", "windows_8", "windows_8.1",
+  "windows_server_2016", "windows_server_2019", "windows_server_2022",
+  "windows_server_2025",
+];
+
+export function buildFamilyCpes(): string[] {
+  return WINDOWS_OS_PRODUCTS.map(
+    (p) => `cpe:2.3:o:microsoft:${p}:-:*:*:*:*:*:*:*`,
+  );
+}
+
+// Narrow a family list to products matching any comma-separated token
+// (`--only windows_10_1507,windows_7`). Empty/undefined returns the full list.
+export function filterFamilies(families: string[], only?: string): string[] {
+  const tokens = String(only ?? "")
+    .split(",")
+    .map((t) => t.trim().toLowerCase())
+    .filter(Boolean);
+  if (!tokens.length) return families;
+  return families.filter((f) => tokens.some((t) => f.toLowerCase().includes(t)));
+}
+
 export interface WindowsPatchRow {
   os: "windows";
   pkg: string;

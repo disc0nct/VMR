@@ -1,7 +1,7 @@
 // CLI: fetch Windows CVEs from NVD CVE API 2.0 -> normalize -> KEV join -> upsert.
 //
 // Usage:
-//   npm run intel:windows -- [--dry-run]
+//   npm run intel:windows -- [--dry-run] [--only=windows_10_1507,windows_7]
 //   npx tsx scripts/sync-windows-cves.ts --dry-run
 //
 // --dry-run prints the same per-family + totals summary with zero writes.
@@ -16,35 +16,21 @@
 import "dotenv/config";
 import { isDbAvailable, prisma } from "../src/lib/prisma.js";
 import {
+  buildFamilyCpes,
   classifyNvdSkips,
   fetchKevMap,
   fetchNvdPage,
+  filterFamilies,
   normalizeNvd,
 } from "../src/modules/intel/nvd-windows.js";
 
 // Concrete per-release CPE families (live-verified: wildcard-version cpeName
-// queries such as windows_10:* return HTTP 404; concrete per-release CPEs
-// return 200). Prefer `*` arch; the per-family loop below skips persistent
-// per-family 404s with a warning (safety net, unchanged).
-const WIN10_RELEASES = [
-  "1507", "1511", "1607", "1703", "1709", "1803", "1809",
-  "1903", "1909", "2004", "20H2", "21H1", "21H2", "22H2",
-];
-const WIN11_RELEASES = ["21H2", "22H2", "23H2", "24H2"];
-const DASH_VERSION_FAMILIES = [
-  "windows_7",
-  "windows_8",
-  "windows_8.1",
-  "windows_server_2016",
-  "windows_server_2019",
-  "windows_server_2022",
-  "windows_server_2025",
-];
-export const WINDOWS_CPE_FAMILIES: string[] = [
-  ...WIN10_RELEASES.map((r) => `cpe:2.3:o:microsoft:windows_10:${r}:*:*:*:*:*:*:*`),
-  ...WIN11_RELEASES.map((r) => `cpe:2.3:o:microsoft:windows_11:${r}:*:*:*:*:*:*:*`),
-  ...DASH_VERSION_FAMILIES.map((p) => `cpe:2.3:o:microsoft:${p}:-:*:*:*:*:*:*:*`),
-];
+// queries such as windows_10:* return HTTP 404, and release-as-version
+// (windows_10:1507) matches almost nothing - NVD bakes the release into the
+// product, so queries use the product-bound dash form. Prefer `*` arch; the
+// per-family loop below skips persistent per-family 404s with a warning
+// (safety net, unchanged).
+export const WINDOWS_CPE_FAMILIES: string[] = buildFamilyCpes();
 
 const PAGE_DELAY_MS = 6000;
 const MAX_ATTEMPTS = 3;
@@ -99,8 +85,10 @@ async function fetchPageWithRetry(cpe: string, startIndex: number, apiKey?: stri
   throw lastErr;
 }
 
-export async function syncWindowsCves(opts: { dryRun?: boolean } = {}): Promise<SyncTotals> {
+export async function syncWindowsCves(opts: { dryRun?: boolean; only?: string } = {}): Promise<SyncTotals> {
   const dryRun = !!opts.dryRun;
+  const families = filterFamilies(WINDOWS_CPE_FAMILIES, opts.only);
+  if (!families.length) throw new Error(`--only matched no CPE families: ${opts.only}`);
   if (!dryRun && !(await isDbAvailable())) {
     throw new Error("DATABASE_URL not reachable — refusing sync (use --dry-run for a no-write preview)");
   }
@@ -120,7 +108,7 @@ export async function syncWindowsCves(opts: { dryRun?: boolean } = {}): Promise<
   const seenVulns = new Set<string>();
   const seenKev = new Set<string>();
 
-  for (const family of WINDOWS_CPE_FAMILIES) {
+  for (const family of families) {
     const fam = { rows: 0, patches: 0, noFixed: 0, unversioned: 0, kev: 0, cves: 0 };
     try {
       let startIndex = 0;
@@ -205,7 +193,9 @@ export async function syncWindowsCves(opts: { dryRun?: boolean } = {}): Promise<
 const isMain = process.argv[1]?.replace(/\\/g, "/").endsWith("scripts/sync-windows-cves.ts");
 if (isMain) {
   const dryRun = process.argv.includes("--dry-run");
-  syncWindowsCves({ dryRun })
+  const onlyArg = process.argv.find((a) => a.startsWith("--only="));
+  const only = onlyArg ? onlyArg.slice("--only=".length) : undefined;
+  syncWindowsCves({ dryRun, only })
     .then(() => prisma.$disconnect())
     .catch(async (e) => {
       console.error("[intel:windows] failed:", e?.message || e);

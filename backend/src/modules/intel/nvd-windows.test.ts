@@ -1,6 +1,20 @@
 import { describe, expect, it } from "vitest";
-import { classifyNvdSkips, normalizeNvd } from "./nvd-windows.js";
+import { buildFamilyCpes, classifyNvdSkips, filterFamilies, normalizeNvd } from "./nvd-windows.js";
 import fixture from "./nvd-windows.fixture.json" with { type: "json" };
+
+describe("buildFamilyCpes", () => {
+  it("emits product-bound dash-form CPEs only (wildcard versions 404 on NVD)", () => {
+    const fams = buildFamilyCpes();
+    expect(fams.length).toBeGreaterThan(20);
+    for (const f of fams) {
+      expect(f).toMatch(/^cpe:2\.3:o:microsoft:[\w.]+:-:/);
+    }
+    expect(fams).toContain("cpe:2.3:o:microsoft:windows_10_1507:-:*:*:*:*:*:*:*");
+    expect(fams).toContain("cpe:2.3:o:microsoft:windows_10_1511:-:*:*:*:*:*:*:*");
+    expect(fams).toContain("cpe:2.3:o:microsoft:windows_server_2019:-:*:*:*:*:*:*:*");
+    expect(fams).toContain("cpe:2.3:o:microsoft:windows_7:-:*:*:*:*:*:*:*");
+  });
+});
 
 describe("normalizeNvd", () => {
   it("extracts one patch per affected windows CPE match", () => {
@@ -53,5 +67,25 @@ describe("normalizeNvd", () => {
     expect(rows).toHaveLength(1);
     expect(rows[0].vuln.cveId).toBe("CVE-2099-44001");
     expect(rows[0].vuln.cvss).toBe(9.0);
+  });
+});
+
+describe("filterFamilies", () => {
+  const fams = buildFamilyCpes();
+  it("returns everything without a filter", () => {
+    expect(filterFamilies(fams)).toEqual(fams);
+    expect(filterFamilies(fams, "")).toEqual(fams);
+  });
+  it("keeps only matching products", () => {
+    const got = filterFamilies(fams, "windows_10_1507,windows_7");
+    expect(got.length).toBe(2);
+    expect(got[0]).toContain("windows_10_1507");
+    expect(got[1]).toContain("windows_7");
+  });
+  it("is case-insensitive and trims", () => {
+    expect(filterFamilies(fams, " WINDOWS_SERVER_2019 ")).toHaveLength(1);
+  });
+  it("returns empty when nothing matches", () => {
+    expect(filterFamilies(fams, "no-such-os")).toEqual([]);
   });
 });
