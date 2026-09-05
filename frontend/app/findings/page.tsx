@@ -608,12 +608,16 @@ export default function FindingsPage() {  const auth = useAuth();
                                  <span title="Requires Analyst+" className="inline-flex"><Button variant="ghost" disabled>Triage</Button></span>
                                )}
                                  {f?.evidenceJson?.os ? (
-                                   canRemediate ? (
-                                     <Button variant="ghost" onClick={() => { setKbPrompt(f); setKbInput(""); }} title={`Remediate this OS CVE via a Windows update (KB) — installed build ${f.evidenceJson?.os?.fullBuild || "?"}, fixed in ${f.evidenceJson?.os?.fixedBuild || "?"}`}>
-                                       Remediate KB…
-                                     </Button>
+                                   f?.evidenceJson?.os?.fixedBuild && f?.evidenceJson?.os?.fixedBuild !== "*" ? (
+                                     canRemediate ? (
+                                       <Button variant="ghost" onClick={() => { setKbPrompt(f); setKbInput(""); }} title={`Remediate this OS CVE via a Windows update (KB) — installed build ${f.evidenceJson?.os?.fullBuild || "?"}, fixed in ${f.evidenceJson?.os?.fixedBuild || "?"}`}>
+                                         Remediate KB…
+                                       </Button>
+                                     ) : (
+                                       <span title="Requires Operator+" className="inline-flex"><Button variant="ghost" disabled>OS upgrade</Button></span>
+                                     )
                                    ) : (
-                                     <span title="Requires Operator+" className="inline-flex"><Button variant="ghost" disabled>OS upgrade</Button></span>
+                                     <span title="End of life — no patch available; OS replacement or compensating controls required" className="mono text-2xs text-vermilion self-center">no patch (EOL)</span>
                                    )
                                  ) : canRemediate ? (
                                   <Button variant="ghost" onClick={() => handleRemediate(f)} title={`Queue a ${f.vulnerability?.fixedVersion?.startsWith("KB") ? "patch" : "package update"} for approval`}>
@@ -729,10 +733,14 @@ export default function FindingsPage() {  const auth = useAuth();
                   <span title="Requires Analyst+"><Button variant="primary" disabled>Triage</Button></span>
                 )}
                  {selected?.evidenceJson?.os ? (
-                   canRemediate ? (
-                     <Button variant="secondary" onClick={() => { setKbPrompt(selected); setKbInput(""); }} title={`Remediate this OS CVE via a Windows update (KB) — installed build ${selected?.evidenceJson?.os?.fullBuild || "?"}, fixed in ${selected?.evidenceJson?.os?.fixedBuild || "?"}`}>Remediate KB…</Button>
+                   selected?.evidenceJson?.os?.fixedBuild && selected?.evidenceJson?.os?.fixedBuild !== "*" ? (
+                     canRemediate ? (
+                       <Button variant="secondary" onClick={() => { setKbPrompt(selected); setKbInput(""); }} title={`Remediate this OS CVE via a Windows update (KB) — installed build ${selected?.evidenceJson?.os?.fullBuild || "?"}, fixed in ${selected?.evidenceJson?.os?.fixedBuild || "?"}`}>Remediate KB…</Button>
+                     ) : (
+                       <span title="Requires Operator+"><Button variant="secondary" disabled>OS upgrade</Button></span>
+                     )
                    ) : (
-                     <span title="Requires Operator+"><Button variant="secondary" disabled>OS upgrade</Button></span>
+                     <span title="End of life — no patch available; OS replacement or compensating controls required" className="mono text-xs text-vermilion self-center">no patch (EOL)</span>
                    )
                  ) : canRemediate ? (
                   <Button variant="secondary" onClick={() => handleRemediate(selected)}>Remediate</Button>

@@ -229,10 +229,14 @@ export function FindingStream({ findings, onRemediate }: { findings: any[]; onRe
             </div>
             <div className="hidden sm:flex flex-col gap-1 shrink-0">
               {f?.evidenceJson?.os ? (
-                canRemediate ? (
-                  <button onClick={() => onRemediate?.(f)} title="OS CVE — Remediate via KB from the Findings page" className="mono text-xs bg-[var(--bg-code)] text-text-secondary px-2 py-1 rounded hover:bg-[var(--border-default)]">Remediate KB…</button>
+                f?.evidenceJson?.os?.fixedBuild && f?.evidenceJson?.os?.fixedBuild !== "*" ? (
+                  canRemediate ? (
+                    <button onClick={() => onRemediate?.(f)} title="OS CVE — Remediate via KB from the Findings page" className="mono text-xs bg-[var(--bg-code)] text-text-secondary px-2 py-1 rounded hover:bg-[var(--border-default)]">Remediate KB…</button>
+                  ) : (
+                    <span title="Requires Operator — you are Viewer/Auditor" className="inline-flex"><button disabled className="mono text-xs bg-[var(--bg-code)] text-text-muted px-2 py-1 rounded cursor-not-allowed">OS upgrade</button></span>
+                  )
                 ) : (
-                  <span title="Requires Operator — you are Viewer/Auditor" className="inline-flex"><button disabled className="mono text-xs bg-[var(--bg-code)] text-text-muted px-2 py-1 rounded cursor-not-allowed">OS upgrade</button></span>
+                  <span title="End of life — no patch available; OS replacement required" className="mono text-2xs text-vermilion self-center">no patch (EOL)</span>
                 )
               ) : canRemediate ? (
                 <button onClick={()=>onRemediate?.(f)} className="mono text-xs bg-[var(--accent)] text-white px-2 py-1 rounded font-semibold hover:bg-[var(--accent-hover)] focus-visible:ring-2 focus-visible:ring-accent">Remediate</button>
