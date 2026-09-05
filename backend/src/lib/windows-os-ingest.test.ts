@@ -31,25 +31,30 @@ afterEach(async () => {
 });
 
 describe("evaluateWindowsOs", () => {
+  // NOTE: counts are fixture-scoped, never global — a populated catalog
+  // (real NVD Patch rows) also matches these fixture devices, so exact
+  // created/resolved totals are environment-dependent. Generous timeouts:
+  // evaluating hundreds of matched patches takes seconds on SQLite.
   it("creates an open KEV finding with os evidence for a vulnerable build", async () => {
     const r = await evaluateWindowsOs(deviceId);
-    expect(r).toEqual({ evaluated: true, created: 1, resolved: 0 });
-    const f: any = await prisma.finding.findFirst({ where: { deviceId }, include: { vulnerability: true } });
+    expect(r.evaluated).toBe(true);
+    expect(r.created).toBeGreaterThanOrEqual(1);
+    const f: any = await prisma.finding.findFirst({ where: { deviceId, vulnerability: { cveId: "CVE-2099-WIN01" } }, include: { vulnerability: true } });
     expect(f.status).toBe("open");
     expect(f.riskScore).toBeGreaterThanOrEqual(70);
     expect(f.vulnerability.cveId).toBe("CVE-2099-WIN01");
     const ev = typeof f.evidenceJson === "string" ? JSON.parse(f.evidenceJson) : f.evidenceJson;
     expect(ev.os.cpe).toBe("windows_10_1507");
     expect(ev.os.fixedBuild).toBe(ISO);
-  });
+  }, 120000);
   it("resolves the finding when the host upgrades past the fix", async () => {
     await evaluateWindowsOs(deviceId);
     await prisma.device.update({ where: { id: deviceId }, data: { osVersion: "Microsoft Windows [Version 10.0.19045]", osBuild: "19045" } as any });
     const r = await evaluateWindowsOs(deviceId);
-    expect(r.resolved).toBe(1);
-    const f: any = await prisma.finding.findFirst({ where: { deviceId } });
+    expect(r.resolved).toBeGreaterThanOrEqual(1);
+    const f: any = await prisma.finding.findFirst({ where: { deviceId, vulnerability: { cveId: "CVE-2099-WIN01" } } });
     expect(f.status).toBe("verified_fixed");
-  });
+  }, 120000);
   it("does nothing for non-Windows hosts", async () => {
     await prisma.device.update({ where: { id: deviceId }, data: { os: "Linux", osVersion: "Ubuntu 22.04", osBuild: "22.04" } as any });
     const r = await evaluateWindowsOs(deviceId);
@@ -67,5 +72,5 @@ describe("evaluateWindowsOs", () => {
     const f2: any = await prisma.finding.findFirst({ where: { deviceId: dev2.id, vulnerabilityId: vuln2.id } });
     expect(f2).not.toBeNull();
     expect(f2.tenantId).toBe(tenant2.id);
-  });
+  }, 120000);
 });

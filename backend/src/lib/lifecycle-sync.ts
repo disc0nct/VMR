@@ -11,7 +11,7 @@ import { prisma, isDbAvailable } from './prisma.js';
 import { isSqliteUrl } from './db.js';
 import { normalizeOs, lifecycleStateFor, EOL_SLA_DAYS, type LifecycleState, type OsIdentity } from './lifecycle.js';
 import { applyEolUplift, eolSlaCap, computeRiskScore, computeSlaDue } from './risk.js';
-import { matchesWindowsPatch, windowsIdentity } from "./windows-os.js";
+import { matchesWindowsPatch, windowsCpe, windowsIdentity } from "./windows-os.js";
 
 const MS_PER_DAY = 86400000;
 export const DETECTOR_ALIAS = 'lifecycle-detector';
@@ -209,9 +209,15 @@ export async function evaluateWindowsOs(deviceId: string) {
   // the finding must inherit the device's own tenant.
   const tenantId = device.tenantId;
   const isSqlite = isSqliteUrl();
-  const patches: any[] = await prisma.patch.findMany({ where: { os: "windows" }, include: { vulnerability: true } });
+  // Scope the patch scan to this host's release via the indexed (os, pkg)
+  // lookup: a full-table scan (100k+ rows with vulnerability include) stalls
+  // inventory POSTs past test timeouts and check-in SLAs. matchesWindowsPatch
+  // can only ever match this one pkg value, so nothing is lost.
+  const hostBuild = String(ident.fullBuild).split(".")[2] ?? "";
+  const hostCpe = windowsCpe(ident.product, ident.release, hostBuild);
+  const patches: any[] = await prisma.patch.findMany({ where: { os: "windows", pkg: hostCpe }, include: { vulnerability: true } });
   const matchedVulnIds = new Set<string>();
-  let created = 0;
+  const toCreate: any[] = [];
   for (const p of patches) {
     if (!p?.vulnerability?.id) continue;
     if (matchedVulnIds.has(p.vulnerability.id)) continue;
@@ -222,25 +228,36 @@ export async function evaluateWindowsOs(deviceId: string) {
     const risk = computeRiskScore({ cvss: p.vulnerability.cvss, isKev: !!p.vulnerability.kev, criticality: device.criticality || 3 });
     const slaDue = computeSlaDue(risk, !!p.vulnerability.kev, p.vulnerability.cvss);
     const evidence: any = { os: { product: ident.product, release: ident.release, fullBuild: ident.fullBuild, fixedBuild: p.fixedVersion, cpe: String(p.pkg).toLowerCase(), source: p.source || "nvd" } };
-    const createdFinding: any = await prisma.finding.create({ data: { tenantId, deviceId: device.id, vulnerabilityId: p.vulnerability.id, status: "open", riskScore: risk, evidenceJson: isSqlite ? JSON.stringify(evidence) : evidence, slaDue } as any });
+    toCreate.push({ tenantId, deviceId: device.id, vulnerabilityId: p.vulnerability.id, status: "open", riskScore: risk, evidenceJson: isSqlite ? JSON.stringify(evidence) : evidence, slaDue, cveId: p.vulnerability.cveId, host: device.hostname, riskCopy: risk } as any);
+  }
+  // Bulk insert like the trivy path: per-row creates + audits stall inventory
+  // POSTs for minutes on real catalogs (1000+ matches per host).
+  let created = 0;
+  if (toCreate.length) {
+    const rows = toCreate.map(({ cveId, host, riskCopy, ...row }: any) => row);
+    const res: any = await prisma.finding.createMany({ data: rows });
+    created = res?.count ?? rows.length;
     try {
       const { appendAudit } = await import("../modules/audit/routes.js");
-      await appendAudit({ action: "finding.discovered", targetType: "finding", targetId: createdFinding.id, afterJson: { cve: p.vulnerability.cveId, host: device.hostname, os: ident.fullBuild, risk } });
+      await appendAudit({ action: "finding.batch_discovered", targetType: "device", targetId: device.id, afterJson: { scanner: "windows-os", host: device.hostname, newFindings: created, totalCves: matchedVulnIds.size, sample: toCreate.slice(0, 10).map((r: any) => r.cveId) } });
     } catch {}
-    created++;
   }
   // Resolve: open findings carrying our os-evidence marker that no longer match any patch.
   let resolved = 0;
   const open: any[] = await prisma.finding.findMany({ where: { deviceId: device.id, status: "open" } });
+  const staleIds: string[] = [];
   for (const f of open) {
     if (!readOsEvidence(f)) continue;
     if (matchedVulnIds.has(f.vulnerabilityId)) continue;
-    await prisma.finding.update({ where: { id: f.id }, data: { status: "verified_fixed" } as any });
+    staleIds.push(f.id);
+  }
+  if (staleIds.length) {
+    const res: any = await prisma.finding.updateMany({ where: { id: { in: staleIds }, status: "open" }, data: { status: "verified_fixed" } as any });
+    resolved = res?.count ?? staleIds.length;
     try {
       const { appendAudit } = await import("../modules/audit/routes.js");
-      await appendAudit({ action: "finding.resolved", targetType: "finding", targetId: f.id, afterJson: { reason: "os-no-longer-matches" } });
+      await appendAudit({ action: "finding.batch_resolved", targetType: "device", targetId: device.id, afterJson: { reason: "os-no-longer-matches", resolved } });
     } catch {}
-    resolved++;
   }
   return { evaluated: true, created, resolved };
 }

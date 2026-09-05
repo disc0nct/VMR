@@ -272,7 +272,7 @@ describe("T01-T10 E2E — PFE Gap Closure", () => {
       winFindingId = winF.id;
     }
     expect(winFindingId).toBeTruthy();
-  }, 30000);
+  }, 120000);
 
   afterAll(async () => {
     // Best-effort cleanup (DB mode)

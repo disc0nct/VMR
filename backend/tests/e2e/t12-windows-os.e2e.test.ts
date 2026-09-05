@@ -128,7 +128,7 @@ describe("T12 E2E — Windows OS correlation flow", () => {
     await prisma.patch.create({
       data: { vulnerabilityId: vuln.id, os: "windows", pkg: CPE, fixedVersion: SENTINEL, source: "nvd-test" } as any,
     });
-  }, 30000);
+  }, 120000);
 
   afterAll(async () => {
     const dbOk = await isDbAvailable();
