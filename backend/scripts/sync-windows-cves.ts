@@ -54,16 +54,18 @@ function toDate(v: string | null | undefined): Date | null {
 }
 
 async function fetchPageWithRetry(cpe: string, startIndex: number, apiKey?: string): Promise<any> {
-  // Global NVD rate-limit pacing: minimum 6s between the START of any two NVD
-  // requests (5 req/30s unauthenticated). The per-family pagination sleep
-  // cannot cover the cross-family boundary (family N+1's first request would
-  // otherwise fire immediately after family N's last one and risk HTTP 429),
-  // so every logical page request paces itself here. This no-ops when the
-  // caller already slept (elapsed >= 6s); retry backoff below keeps attempts
-  // spaced on top of it.
-  await paceNvdRequests();
+  // Global NVD rate-limit pacing: minimum 6s between the START of any two
+  // physical NVD requests (5 req/30s unauthenticated). The per-family
+  // pagination sleep cannot cover the cross-family boundary (family N+1's
+  // first request would otherwise fire immediately after family N's last one
+  // and risk HTTP 429), so every attempt paces itself here. Pacing lives
+  // INSIDE the loop (not at entry): paceNvdRequests() stamps lastNvdRequestAt
+  // at each physical request start, so a retry that succeeds at T0+6s leaves
+  // last=T0+6s and the next request correctly waits its full gap. This no-ops
+  // when the caller/backoff already slept (elapsed >= 6s).
   let lastErr: unknown;
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    await paceNvdRequests();
     try {
       return await fetchNvdPage(cpe, startIndex, apiKey);
     } catch (e) {
