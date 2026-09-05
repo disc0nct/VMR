@@ -53,40 +53,50 @@ integrationRouter.post('/webhooks', (req, res) => {
 });
 
 integrationRouter.post('/webhooks/:id/test', async (req, res) => {
-  const wh = webhooks.find(w => w.id === req.params.id);
-  if (!wh) return res.status(404).json({ error: 'Not found' });
-  // Support CEF via header X-VMR-Format or body format
-  const format = (req.headers['x-vmr-format'] as string) || req.body?.format || req.query.format as string | undefined;
-  const payload = { test: true, finding: { cve: 'CVE-2024-38193', risk: 96 }, webhookId: wh.id };
-  const result: any = format && String(format).toUpperCase() === 'CEF'
-    ? await dispatch({ event: wh.event, data: payload, format: 'CEF' } as any)
-    : await dispatch(wh.event, payload);
-  // Honesty: delivered reflects the actual dispatch attempt only — never forced
-  // true for demo/`.local` URLs. Seeded demo webhooks are labeled demo:true.
-  const delivered = result.delivered > 0;
-  const stub = hasStubResult(result) || !!wh.demo;
-  res.json({
-    delivered,
-    demo: !!wh.demo,
-    stub,
-    to: wh.url,
-    payload: { event: wh.event, test: true, format: format || 'JSON' },
-    dispatch: result,
-    ...(wh.demo ? { message: 'Demo webhook (no real endpoint configured) — delivery was simulated, not sent to a live server.' } : {}),
-  });
+  try {
+    const wh = webhooks.find(w => w.id === req.params.id);
+    if (!wh) return res.status(404).json({ error: 'Not found' });
+    // Support CEF via header X-VMR-Format or body format
+    const format = (req.headers['x-vmr-format'] as string) || req.body?.format || req.query.format as string | undefined;
+    const payload = { test: true, finding: { cve: 'CVE-2024-38193', risk: 96 }, webhookId: wh.id };
+    const result: any = format && String(format).toUpperCase() === 'CEF'
+      ? await dispatch({ event: wh.event, data: payload, format: 'CEF' } as any)
+      : await dispatch(wh.event, payload);
+    // Honesty: delivered reflects the actual dispatch attempt only — never forced
+    // true for demo/`.local` URLs. Seeded demo webhooks are labeled demo:true.
+    const delivered = result.delivered > 0;
+    const stub = hasStubResult(result) || !!wh.demo;
+    res.json({
+      delivered,
+      demo: !!wh.demo,
+      stub,
+      to: wh.url,
+      payload: { event: wh.event, test: true, format: format || 'JSON' },
+      dispatch: result,
+      ...(wh.demo ? { message: 'Demo webhook (no real endpoint configured) — delivery was simulated, not sent to a live server.' } : {}),
+    });
+  } catch (e: any) {
+    // Adapter/network throw must not become an unhandled rejection (process crash)
+    return res.status(500).json({ error: String(e).slice(0, 150) });
+  }
 });
 
 integrationRouter.post('/ticketing/jira', async (req, res) => {
-  const { findingId, cve } = req.body ?? {};
-  if (!findingId && !cve) return res.status(400).json({ error: 'findingId or cve required' });
-  if (findingId !== undefined && (typeof findingId !== 'string' || !findingId.trim())) {
-    return res.status(400).json({ error: 'findingId must be a non-empty string' });
+  try {
+    const { findingId, cve } = req.body ?? {};
+    if (!findingId && !cve) return res.status(400).json({ error: 'findingId or cve required' });
+    if (findingId !== undefined && (typeof findingId !== 'string' || !findingId.trim())) {
+      return res.status(400).json({ error: 'findingId must be a non-empty string' });
+    }
+    if (cve !== undefined && (typeof cve !== 'string' || !cve.trim())) {
+      return res.status(400).json({ error: 'cve must be a non-empty string' });
+    }
+    const ticket = await createJiraTicket({ id: findingId || cve, cve });
+    res.status(201).json({ ticket });
+  } catch (e: any) {
+    // Adapter throw (JIRA unreachable etc.) must not become an unhandled rejection
+    return res.status(500).json({ error: String(e).slice(0, 150) });
   }
-  if (cve !== undefined && (typeof cve !== 'string' || !cve.trim())) {
-    return res.status(400).json({ error: 'cve must be a non-empty string' });
-  }
-  const ticket = await createJiraTicket({ id: findingId || cve, cve });
-  res.status(201).json({ ticket });
 });
 
 integrationRouter.get('/siem/test', async (_req, res) => {
@@ -277,63 +287,68 @@ integrationRouter.get('/n8n/workflow', (_req, res) => {
 });
 
 integrationRouter.post('/n8n/test', async (req, res) => {
-  const url = req.body?.url || process.env.N8N_WEBHOOK_URL;
-  if (!url) return res.status(400).json({ error: 'url or N8N_WEBHOOK_URL env required' });
-  if (invalidWebhookUrl(url)) return res.status(400).json({ error: 'url must be a valid http(s) URL (max 2048 chars)' });
-  const findingId = req.body?.findingId;
-  if (findingId !== undefined && (typeof findingId !== 'string' || !findingId.trim())) {
-    return res.status(400).json({ error: 'findingId must be a non-empty string' });
-  }
-  // Optional real findingId → build the probe from a REAL finding; otherwise send
-  // a clearly-labeled synthetic probe (never a fake CVE that looks like a real finding).
-  let probe: any;
-  let usedFindingId: string | null = null;
-  if (findingId) {
-    const found: any = await withDb(async () => {
-      return prisma.finding.findUnique({ where: { id: findingId }, include: { vulnerability: true, device: true } });
-    }, async () => {
-      try {
-        const mod: any = await import('../vuln/routes.js');
-        return (mod.findings || []).find((f: any) => f.id === findingId) || null;
-      } catch {
-        return null;
-      }
-    });
-    if (!found) return res.status(404).json({ error: 'Finding not found' });
-    const vuln = found.vulnerability || {};
-    const cve = vuln.cveId || found.cveId || found.cve || 'unknown';
-    probe = {
-      test: true,
-      real: true,
-      findingId: found.id,
-      finding: {
-        id: found.id,
-        cve,
-        risk: found.riskScore ?? found.risk ?? null,
-        host: found.device?.hostname || found.hostname || found.deviceId,
-        status: found.status,
-      },
-    };
-    usedFindingId = found.id;
-  } else {
-    probe = {
-      test: true,
-      synthetic: true,
-      probe: 'n8n-connectivity-probe',
-      note: 'Synthetic n8n connectivity probe — not a real finding, safe to ignore',
-      finding: { cve: 'SYNTHETIC-PROBE-NOT-A-CVE', risk: 0 },
-    };
-  }
-  const result = await dispatch('finding.created', { ...probe, n8n: true });
-  // Also directly POST an HMAC-signed payload to the given n8n URL (skip stub check)
-  const crypto = await import('node:crypto');
-  const payload = JSON.stringify({ event: 'finding.created', timestamp: new Date().toISOString(), data: probe });
-  const secret = process.env.WEBHOOK_SECRET || 'dev_webhook_secret';
-  const sig = 'sha256=' + crypto.createHmac('sha256', secret).update(payload).digest('hex');
-  let delivered = false, status = 0;
   try {
-    const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-VMR-Event': 'finding.created', 'X-VMR-Signature': sig }, body: payload, signal: AbortSignal.timeout(5000) });
-    status = r.status; delivered = r.ok;
-  } catch { delivered = false; }
-  res.json({ delivered, status, url, findingId: usedFindingId, synthetic: !usedFindingId, dispatch: result, signatureHeader: 'X-VMR-Signature (sha256=HMAC-SHA256(secret, rawBody))', hint: delivered ? 'n8n received the event' : 'Check the n8n Webhook node is active (Test URL vs Production URL) and reachable' });
+    const url = req.body?.url || process.env.N8N_WEBHOOK_URL;
+    if (!url) return res.status(400).json({ error: 'url or N8N_WEBHOOK_URL env required' });
+    if (invalidWebhookUrl(url)) return res.status(400).json({ error: 'url must be a valid http(s) URL (max 2048 chars)' });
+    const findingId = req.body?.findingId;
+    if (findingId !== undefined && (typeof findingId !== 'string' || !findingId.trim())) {
+      return res.status(400).json({ error: 'findingId must be a non-empty string' });
+    }
+    // Optional real findingId → build the probe from a REAL finding; otherwise send
+    // a clearly-labeled synthetic probe (never a fake CVE that looks like a real finding).
+    let probe: any;
+    let usedFindingId: string | null = null;
+    if (findingId) {
+      const found: any = await withDb(async () => {
+        return prisma.finding.findUnique({ where: { id: findingId }, include: { vulnerability: true, device: true } });
+      }, async () => {
+        try {
+          const mod: any = await import('../vuln/routes.js');
+          return (mod.findings || []).find((f: any) => f.id === findingId) || null;
+        } catch {
+          return null;
+        }
+      });
+      if (!found) return res.status(404).json({ error: 'Finding not found' });
+      const vuln = found.vulnerability || {};
+      const cve = vuln.cveId || found.cveId || found.cve || 'unknown';
+      probe = {
+        test: true,
+        real: true,
+        findingId: found.id,
+        finding: {
+          id: found.id,
+          cve,
+          risk: found.riskScore ?? found.risk ?? null,
+          host: found.device?.hostname || found.hostname || found.deviceId,
+          status: found.status,
+        },
+      };
+      usedFindingId = found.id;
+    } else {
+      probe = {
+        test: true,
+        synthetic: true,
+        probe: 'n8n-connectivity-probe',
+        note: 'Synthetic n8n connectivity probe — not a real finding, safe to ignore',
+        finding: { cve: 'SYNTHETIC-PROBE-NOT-A-CVE', risk: 0 },
+      };
+    }
+    const result = await dispatch('finding.created', { ...probe, n8n: true });
+    // Also directly POST an HMAC-signed payload to the given n8n URL (skip stub check)
+    const crypto = await import('node:crypto');
+    const payload = JSON.stringify({ event: 'finding.created', timestamp: new Date().toISOString(), data: probe });
+    const secret = process.env.WEBHOOK_SECRET || 'dev_webhook_secret';
+    const sig = 'sha256=' + crypto.createHmac('sha256', secret).update(payload).digest('hex');
+    let delivered = false, status = 0;
+    try {
+      const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-VMR-Event': 'finding.created', 'X-VMR-Signature': sig }, body: payload, signal: AbortSignal.timeout(5000) });
+      status = r.status; delivered = r.ok;
+    } catch { delivered = false; }
+    res.json({ delivered, status, url, findingId: usedFindingId, synthetic: !usedFindingId, dispatch: result, signatureHeader: 'X-VMR-Signature (sha256=HMAC-SHA256(secret, rawBody))', hint: delivered ? 'n8n received the event' : 'Check the n8n Webhook node is active (Test URL vs Production URL) and reachable' });
+  } catch (e: any) {
+    // Adapter/network throw must not become an unhandled rejection (process crash)
+    return res.status(500).json({ error: String(e).slice(0, 150) });
+  }
 });
