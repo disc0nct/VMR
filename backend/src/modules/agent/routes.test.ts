@@ -33,4 +33,30 @@ describe("agent install + heartbeat failover contract", () => {
     expect(r.status).toBe(200);
     expect(r.text).toContain("serverUrls");
   });
+
+  it("install-win7.ps1 is PowerShell 2.0 compatible (no PS3+ cmdlets/syntax) and downloads the win7 artifact", async () => {
+    const r = await request(app).get("/api/v1/agent/install-win7.ps1?token=TESTTOKEN");
+    expect(r.status).toBe(200);
+    expect(r.text).toContain("TESTTOKEN");
+    expect(r.text).toContain("vmr-agent-windows-amd64-win7.exe");
+    // PS 3.0+: Invoke-WebRequest / -Raw switch
+    expect(r.text).not.toMatch(/Invoke-WebRequest/i);
+    expect(r.text).not.toMatch(/Get-Content .*-Raw/);
+    // PS 3.0+: ConvertFrom-Json
+    expect(r.text).not.toMatch(/ConvertFrom-Json/);
+    // PS 7+: null-coalescing operator
+    expect(r.text).not.toContain("??");
+    // Win8+: ScheduledTasks module cmdlets (use schtasks.exe instead)
+    expect(r.text).not.toMatch(/New-ScheduledTaskAction|Register-ScheduledTask/);
+    // failover list still baked
+    expect(r.text).toContain("serverUrls");
+  });
+
+  it("downloads list exposes the win7 artifact separately from the modern one", async () => {
+    const r = await request(app).get("/api/v1/agent/downloads");
+    expect(r.status).toBe(200);
+    const names = (r.body.downloads || []).map((d: any) => d.file);
+    expect(names).toContain("vmr-agent-windows-amd64-win7.exe");
+    expect(names).toContain("vmr-agent-windows-amd64.exe");
+  });
 });

@@ -45,6 +45,15 @@ describe("normalizeOs", () => {
     expect(normalizeOs("Windows", "Microsoft Windows [Version 10.0.17763]", "17763")).toEqual({ product: "windows-server", cycle: "2019" });
     expect(normalizeOs("Windows", "Microsoft Windows [Version 10.0.19045]", "19045")).toEqual({ product: "windows", cycle: "10" });
   });
+  it("resolves legacy consumer Windows (7/8/8.1) from build numbers and strings", () => {
+    // Real agent shapes: winOSVersion() = `cmd /c ver` output; osBuild = third dotted token
+    expect(normalizeOs("Windows", "Microsoft Windows [Version 6.1.7601]", "7601")).toEqual({ product: "windows", cycle: "7" });
+    expect(normalizeOs("Windows", "Microsoft Windows [Version 6.2.9200]", "9200")).toEqual({ product: "windows", cycle: "8" });
+    expect(normalizeOs("Windows", "Microsoft Windows [Version 6.3.9600]", "9600")).toEqual({ product: "windows", cycle: "8.1" });
+    // String fallback when the build number is missing
+    expect(normalizeOs("Windows", "Windows 7 Ultimate", undefined)).toEqual({ product: "windows", cycle: "7" });
+    expect(normalizeOs("Windows", "Windows 8.1 Pro", undefined)).toEqual({ product: "windows", cycle: "8.1" });
+  });
 });
 
 describe("lifecycleStateFor", () => {

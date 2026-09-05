@@ -133,6 +133,34 @@ if (Test-Cmd go) {
     if ($null -eq $OldGoarch) { Remove-Item Env:\GOARCH -ErrorAction SilentlyContinue } else { $env:GOARCH = $OldGoarch }
     Pop-Location
   } catch { $AgentOk = $false; try { Pop-Location } catch {} }
+  # Windows 7 / Server 2008 R2 agent: SEPARATE artifact built with the legacy
+  # toolchain (Go 1.20 was the last to support Win7; modern Go emits PE headers
+  # that Win7 refuses to load). Never touches the modern windows-amd64 binary.
+  $LegacyGo = "C:\tools\go-1.20.14\bin\go.exe"
+  if (Test-Path $LegacyGo) {
+    try {
+      $TmpBuild = Join-Path $env:TEMP ("vmr-agent-win7-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
+      New-Item -ItemType Directory -Path $TmpBuild -Force | Out-Null
+      Copy-Item (Join-Path $AgentSrc "*.go") $TmpBuild
+      $gm = Get-Content (Join-Path $AgentSrc "go.mod") -Raw
+      $gm = $gm -replace 'go 1\.[0-9.]+', 'go 1.20' -replace 'golang.org/x/sys v[0-9.]+', 'golang.org/x/sys v0.17.0'
+      Set-Content (Join-Path $TmpBuild "go.mod") -Value $gm -NoNewline
+      if (Test-Path (Join-Path $AgentSrc "go.sum")) { Copy-Item (Join-Path $AgentSrc "go.sum") $TmpBuild -Force }
+      Push-Location $TmpBuild
+      $env:GOOS = "windows"; $env:GOARCH = "amd64"
+      $env:GOFLAGS = "-mod=mod"  # allow Go 1.20 to re-resolve the downgraded x/sys into go.sum
+      & $LegacyGo build -trimpath -ldflags "-s -w" -o (Join-Path $AgentDist "vmr-agent-windows-amd64-win7.exe") . 2>&1 | Out-Null
+      if ($LASTEXITCODE -eq 0) { Write-Host "  Win7 agent OK (vmr-agent-windows-amd64-win7.exe, Go 1.20 build)" -ForegroundColor Green }
+      else { Write-Host "  Win7 agent build failed (modern agent unaffected - start continues)" -ForegroundColor Gray }
+      Remove-Item Env:\GOFLAGS -ErrorAction SilentlyContinue
+      Remove-Item Env:\GOOS -ErrorAction SilentlyContinue
+      Remove-Item Env:\GOARCH -ErrorAction SilentlyContinue
+      Pop-Location
+      Remove-Item $TmpBuild -Recurse -Force -ErrorAction SilentlyContinue
+    } catch { Write-Host "  Win7 agent build skipped (error - start continues)" -ForegroundColor Gray; try { Pop-Location } catch {} }
+  } else {
+    Write-Host "  Win7 agent skipped (legacy Go not at C:\tools\go-1.20.14 - start continues)" -ForegroundColor Gray
+  }
   if ($AgentOk) { Write-Host "  Agent binaries OK (agent\dist)" -ForegroundColor Green }
   else { Write-Host "  Agent build skipped (Go build failed - start continues)" -ForegroundColor Gray }
 } else { Write-Host "  Agent build skipped (Go not on PATH - start continues)" -ForegroundColor Gray }

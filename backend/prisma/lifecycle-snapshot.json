@@ -30,6 +30,9 @@
     { "product": "windows-server", "cycle": "2022", "eolDate": "2031-10-14", "extendedDate": null, "extendedKind": null, "estimated": false, "source": "endoflife.date" },
     { "product": "windows-server", "cycle": "2025", "eolDate": "2034-11-14", "extendedDate": null, "extendedKind": null, "estimated": false, "source": "endoflife.date" },
     { "product": "windows", "cycle": "10", "eolDate": "2025-10-14", "extendedDate": "2028-10-10", "extendedKind": "esu", "estimated": false, "source": "endoflife.date" },
-    { "product": "windows", "cycle": "11", "eolDate": "2027-10-12", "extendedDate": null, "extendedKind": null, "estimated": false, "source": "endoflife.date" }
+    { "product": "windows", "cycle": "11", "eolDate": "2027-10-12", "extendedDate": null, "extendedKind": null, "estimated": false, "source": "endoflife.date" },
+    { "product": "windows", "cycle": "7", "eolDate": "2020-01-14", "extendedDate": "2023-01-10", "extendedKind": "esu", "estimated": false, "source": "endoflife.date" },
+    { "product": "windows", "cycle": "8", "eolDate": "2016-01-12", "extendedDate": null, "extendedKind": null, "estimated": false, "source": "endoflife.date" },
+    { "product": "windows", "cycle": "8.1", "eolDate": "2023-01-10", "extendedDate": null, "extendedKind": null, "estimated": false, "source": "endoflife.date" }
   ]
 }

@@ -26,6 +26,7 @@ export function EnrollWizard({ compact = false }: { compact?: boolean }) {
   const [customUrl, setCustomUrl] = useState("");
   const [tokenBusy, setTokenBusy] = useState(false);
   const [tokenMsg, setTokenMsg] = useState("");
+  const [winVariant, setWinVariant] = useState<"modern" | "win7">("modern");
   const [tokenAt, setTokenAt] = useState<Date | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const refreshedFor = useRef<string>("");
@@ -106,6 +107,10 @@ export function EnrollWizard({ compact = false }: { compact?: boolean }) {
   }
 
   const winCmd = `powershell -ExecutionPolicy Bypass -Command "iwr -Uri ${serverUrl}/api/v1/agent/install.ps1?token=${enrollToken} -OutFile install.ps1; .\\install.ps1"`;
+  // Windows 7 / Server 2008 R2 ship PowerShell 2.0: no Invoke-WebRequest, so use
+  // the .NET WebClient — and no $variables (an outer PS prompt would expand them
+  // before the inner -Command runs). Three plain lines, safe to paste at any prompt.
+  const win7Cmd = `Set-ExecutionPolicy Bypass -Scope Process -Force\n(New-Object Net.WebClient).DownloadFile('${serverUrl}/api/v1/agent/install-win7.ps1?token=${enrollToken}', 'install-win7.ps1')\n.\\install-win7.ps1`;
   const linuxCmd = `curl -s ${serverUrl}/api/v1/agent/install.sh?token=${enrollToken} | sudo bash`;
 
   return (
@@ -145,9 +150,25 @@ export function EnrollWizard({ compact = false }: { compact?: boolean }) {
       </div>
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
         <div className="border border-[var(--border-default)] rounded-md p-3 space-y-2">
-          <div className="text-xs font-semibold text-text-primary">Windows — PowerShell (Admin)</div>
-          <code className="block text-2xs mono bg-[var(--bg-code)] border border-[var(--border-default)] rounded p-2 break-all whitespace-pre-wrap text-text-secondary">{winCmd}</code>
-          <CopyButton text={winCmd} label="Copy Windows command" />
+          <div className="flex items-center justify-between gap-2">
+            <div className="text-xs font-semibold text-text-primary">Windows — PowerShell (Admin)</div>
+            <select
+              value={winVariant}
+              onChange={e => setWinVariant(e.target.value as "modern" | "win7")}
+              className="bg-[var(--bg-input)] border border-[var(--border-default)] rounded px-2 py-1 text-2xs mono text-text-primary focus:border-accent outline-none"
+              aria-label="Windows version"
+            >
+              <option value="modern">Windows 10 / 11 / Server 2016+</option>
+              <option value="win7">Windows 7 / Server 2008 R2</option>
+            </select>
+          </div>
+          <code className="block text-2xs mono bg-[var(--bg-code)] border border-[var(--border-default)] rounded p-2 break-all whitespace-pre-wrap text-text-secondary">{winVariant === "win7" ? win7Cmd : winCmd}</code>
+          <CopyButton text={winVariant === "win7" ? win7Cmd : winCmd} label="Copy Windows command" />
+          {winVariant === "win7" && (
+            <div className="text-2xs text-text-muted">
+              Windows 7 uses a separate legacy agent build (Go 1.20 — modern Go cannot run there) and PowerShell 2.0-compatible commands. The console command assumes a Windows PowerShell prompt; if you are at a plain cmd prompt, prefix with <span className="mono">powershell</span>.
+            </div>
+          )}
         </div>
         <div className="border border-[var(--border-default)] rounded-md p-3 space-y-2">
           <div className="text-xs font-semibold text-text-primary">Linux — curl</div>

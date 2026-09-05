@@ -263,6 +263,103 @@ agentRouter.get('/install.ps1', (req, res) => {
   res.send(windowsInstallScript(serverUrl, token, failoverExtras(serverUrl)));
 });
 
+// Windows 7 / Server 2008 R2 variant: Go 1.20-built binary (modern Go cannot run
+// there) + a PowerShell 2.0-compatible script. PS2.0 (Win7 default) predates the
+// web-request cmdlet, the -Raw switch, the JSON cmdlet, the null-coalescing
+// operator, and the ScheduledTasks module — hence WebClient, regex JSON peek,
+// if/else, and schtasks.exe below. Kept as a SEPARATE artifact + script so the
+// modern-Windows installer is untouched.
+function windowsInstallScriptLegacy(serverUrl: string, token: string, failover: string[] = []): string {
+  const failoverList = [serverUrl, ...failover.filter(u => u && u !== serverUrl)];
+  const failoverJson = JSON.stringify(failoverList);
+  return `# VMR Agent - Windows 7 / Server 2008 R2 Install (PowerShell 2.0 compatible)
+# Generated: ${new Date().toISOString()}
+# Server: ${serverUrl}
+$ErrorActionPreference = "Stop"
+$ServerUrl = "${serverUrl}"
+$Token = "${token}"
+$DataDir = "$env:ProgramData\\VMR"
+
+Write-Host ""
+Write-Host "=== VMR Agent - Windows 7 Install ===" -ForegroundColor Cyan
+Write-Host "Server: $ServerUrl"
+Write-Host ""
+
+# 1. Admin check
+if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+  Write-Host "ERROR: Run as Administrator" -ForegroundColor Red; exit 1
+}
+
+# 2. Download the Win7-compatible agent binary (Go 1.20 build; modern Go cannot run on Win7)
+New-Item -ItemType Directory -Force -Path $DataDir, "$DataDir\\queue" | Out-Null
+Write-Host "[1/4] Downloading agent (Windows 7 build)..." -ForegroundColor Yellow
+$agentUrl = "$ServerUrl/api/v1/agent/download/vmr-agent-windows-amd64-win7.exe"
+Write-Host "      from $agentUrl"
+$client = New-Object System.Net.WebClient
+$client.DownloadFile($agentUrl, "$DataDir\\vmr-agent.exe")
+$dlLen = (Get-Item "$DataDir\\vmr-agent.exe").Length
+if ($dlLen -lt 2000000) {
+  Write-Host "ERROR: download too small ($dlLen bytes) - the server did not return the agent binary." -ForegroundColor Red
+  Remove-Item "$DataDir\\vmr-agent.exe" -Force -ErrorAction SilentlyContinue
+  exit 1
+}
+Write-Host "      OK ($([math]::Round($dlLen/1MB,1)) MB)" -ForegroundColor Green
+
+# 2b. Write config with failover list. Preserve serverPubKey from a previous
+# install: reinstalling keeps the device identity, and without the key the agent
+# refuses every signed command (fail-closed). PS2.0 lacks the JSON cmdlet, so
+# peek at the key with a regex on the raw text.
+$OldPub = ""
+if (Test-Path "$DataDir\\config.json") {
+  try {
+    $OldJson = [System.IO.File]::ReadAllText("$DataDir\\config.json")
+    if ($OldJson -match '"serverPubKey"\\s*:\\s*"([^"]*)"') { $OldPub = $Matches[1] }
+  } catch {}
+}
+if ($OldPub) { Write-Host "      preserving serverPubKey from previous install" -ForegroundColor DarkGray }
+$ServerFailover = '${failoverJson}'
+$ConfigJson = '{ "serverUrl": "' + $ServerUrl + '", "serverUrls": ' + $ServerFailover + ', "enrollToken": "' + $Token + '", "dataDir": "' + $DataDir + '", "serverPubKey": "' + $OldPub + '" }'
+Set-Content -Path "$DataDir\\config.json" -Value $ConfigJson -Encoding Ascii
+
+# 3. Install as Windows service (x/sys svc works on Win7). Fallback: schtasks
+# (PS2.0/Win7 has no ScheduledTasks module).
+Write-Host "[2/4] Installing service..." -ForegroundColor Yellow
+& "$DataDir\\vmr-agent.exe" -svc install -config "$DataDir\\config.json" -server $ServerUrl -token $Token 2>&1 | Out-Null
+if ($LASTEXITCODE -ne 0) {
+  Write-Host "      Service install failed, using scheduled task" -ForegroundColor Yellow
+  schtasks /Create /F /SC ONLOGON /RL HIGHEST /TN "VMR Agent" /TR "$DataDir\\vmr-agent.exe -config $DataDir\\config.json -server $ServerUrl -token $Token" | Out-Null
+  Start-Process -FilePath "$DataDir\\vmr-agent.exe" -ArgumentList "-config","$DataDir\\config.json","-server",$ServerUrl,"-token",$Token -WindowStyle Hidden
+} else {
+  Write-Host "      OK (auto-start on boot)" -ForegroundColor Green
+}
+
+Write-Host "[3/4] Waiting for enrollment + first scan..." -ForegroundColor Yellow
+Start-Sleep -Seconds 10
+$deviceId = "unknown"
+if (Test-Path "$DataDir\\device_id") { $deviceId = (Get-Content "$DataDir\\device_id" -ErrorAction SilentlyContinue | Select-Object -First 1) }
+if ([string]::IsNullOrEmpty($deviceId)) { $deviceId = "unknown" }
+Write-Host "      Device ID: $deviceId" -ForegroundColor Green
+
+Write-Host "[4/4] Agent will auto-install trivy + osquery in background" -ForegroundColor Yellow
+Start-Sleep -Seconds 5
+
+Write-Host ""
+Write-Host "=== VMR Agent Installed - Plug && Play ===" -ForegroundColor Cyan
+Write-Host "  Device ID: $deviceId"
+Write-Host "  Service:   auto-start on boot"
+Write-Host "  Console:   http://localhost:3000"
+Write-Host ""
+`;
+}
+
+agentRouter.get('/install-win7.ps1', (req, res) => {
+  const token = (req.query.token as string) || 'REPLACE_WITH_enrollToken_from_console';
+  const serverUrl = resolveServerUrl(req);
+  res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+  res.setHeader('Content-Disposition', 'attachment; filename="install-win7.ps1"');
+  res.send(windowsInstallScriptLegacy(serverUrl, token, failoverExtras(serverUrl)));
+});
+
 agentRouter.get('/install.sh', (req, res) => {
   const token = (req.query.token as string) || 'REPLACE_WITH_enrollToken_from_console';
   const serverUrl = resolveServerUrl(req);
@@ -299,6 +396,7 @@ agentRouter.get('/collector.py', (req, res) => {
 const DIST_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../agent/dist');
 const DIST_FILES: Record<string, { file: string; type: string }> = {
   'vmr-agent-windows-amd64.exe': { file: 'vmr-agent-windows-amd64.exe', type: 'application/octet-stream' },
+  'vmr-agent-windows-amd64-win7.exe': { file: 'vmr-agent-windows-amd64-win7.exe', type: 'application/octet-stream' },
   'vmr-agent-linux-amd64': { file: 'vmr-agent-linux-amd64', type: 'application/octet-stream' },
   'vmr-agent-linux-arm64': { file: 'vmr-agent-linux-arm64', type: 'application/octet-stream' },
   'collect.py': { file: 'collect.py', type: 'text/x-python' },
