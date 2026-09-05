@@ -12,17 +12,19 @@ export const agentRouter = Router();
 function windowsInstallScript(serverUrl: string, token: string, failover: string[] = []): string {
   const failoverList = [serverUrl, ...failover.filter(u => u && u !== serverUrl)];
   const failoverJson = JSON.stringify(failoverList);
-  return `# VMR Agent — Windows Plug & Play Install
+  return `# VMR Agent - Windows Plug & Play Install
 # ONE COMMAND. No Python, no deps, no manual steps.
 # Generated: ${new Date().toISOString()}
 # Server: ${serverUrl}
+# NOTE: pure ASCII (no em-dashes) - PowerShell reads downloaded .ps1 files as
+# ANSI, and multi-byte UTF-8 punctuation corrupts string parsing there.
 $ErrorActionPreference = "Stop"
 $ServerUrl = "${serverUrl}"
 $Token = "${token}"
 $DataDir = "$env:ProgramData\\VMR"
 
 Write-Host ""
-Write-Host "=== VMR Agent — Plug & Play Install ===" -ForegroundColor Cyan
+Write-Host "=== VMR Agent - Plug & Play Install ===" -ForegroundColor Cyan
 Write-Host "Server: $ServerUrl"
 Write-Host ""
 
@@ -31,7 +33,7 @@ if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdenti
   Write-Host "ERROR: Run as Administrator" -ForegroundColor Red; exit 1
 }
 
-# 2. Download agent (single binary — includes collectors, enrollment, service)
+# 2. Download agent (single binary - includes collectors, enrollment, service)
 New-Item -ItemType Directory -Force -Path $DataDir, "$DataDir\\queue" | Out-Null
 Write-Host "[1/4] Downloading agent..." -ForegroundColor Yellow
 $agentUrl = "$ServerUrl/api/v1/agent/download/vmr-agent-windows-amd64.exe"
@@ -39,7 +41,7 @@ Write-Host "      from $agentUrl"
 Invoke-WebRequest -Uri $agentUrl -OutFile "$DataDir\\vmr-agent.exe" -UseBasicParsing -TimeoutSec 120
 $dlLen = (Get-Item "$DataDir\\vmr-agent.exe").Length
 if ($dlLen -lt 2000000) {
-  Write-Host "ERROR: download too small ($dlLen bytes) — the server did not return the agent binary." -ForegroundColor Red
+  Write-Host "ERROR: download too small ($dlLen bytes) - the server did not return the agent binary." -ForegroundColor Red
   Write-Host "      hint: on the server, run the backend from the repo with agent/dist built (see agent/README.md)" -ForegroundColor Yellow
   Remove-Item "$DataDir\\vmr-agent.exe" -Force -ErrorAction SilentlyContinue
   exit 1
@@ -47,7 +49,7 @@ if ($dlLen -lt 2000000) {
 Write-Host "      OK ($([math]::Round($dlLen/1MB,1)) MB)" -ForegroundColor Green
 
 # 2b. Write config with server failover list (used if the primary address ever changes).
-# Preserve serverPubKey from a previous install — reinstalling keeps the device
+# Preserve serverPubKey from a previous install - reinstalling keeps the device
 # identity, and without the key the agent refuses every signed command (fail-closed).
 $OldPub = ""
 if (Test-Path "$DataDir\\config.json") {
@@ -61,7 +63,7 @@ Set-Content -Path "$DataDir\\config.json" -Value $ConfigJson -Encoding Ascii
 
 # 3. Install as Windows service (the agent auto-enrolls on first boot using the token).
 # Guard: with ErrorActionPreference=Stop, any stderr line the agent writes (debug
-# output) becomes a TERMINATING NativeCommandError under 2>&1 — run the native
+# output) becomes a TERMINATING NativeCommandError under 2>&1 - run the native
 # call with Continue restored locally, then decide on $LASTEXITCODE.
 Write-Host "[2/4] Installing service..." -ForegroundColor Yellow
 $PrevEap = $ErrorActionPreference
@@ -82,14 +84,16 @@ $ErrorActionPreference = $PrevEap
 Write-Host "[3/4] Waiting for enrollment + first scan..." -ForegroundColor Yellow
 Start-Sleep -Seconds 10
 $deviceId = "unknown"
-try { $deviceId = (Get-Content "$DataDir\\device_id" -ErrorAction SilentlyContinue) ?? "unknown" } catch {}
+# PS3+ null-coalescing is not available on PS 5.0/5.1 - plain if/else instead.
+$deviceId = "unknown"
+try { $tmpId = Get-Content "$DataDir\\device_id" -ErrorAction SilentlyContinue; if ($tmpId) { $deviceId = "$tmpId" } } catch {}
 Write-Host "      Device ID: $deviceId" -ForegroundColor Green
 
 Write-Host "[4/4] Agent will auto-install trivy + osquery in background" -ForegroundColor Yellow
 Start-Sleep -Seconds 5
 
 Write-Host ""
-Write-Host "=== VMR Agent Installed — Plug & Play ===" -ForegroundColor Cyan
+Write-Host "=== VMR Agent Installed - Plug && Play ===" -ForegroundColor Cyan
 Write-Host "  Device ID: $deviceId"
 Write-Host "  Service:   auto-start on boot"
 Write-Host "  Scan:      every 6h + heartbeat every 30s"
