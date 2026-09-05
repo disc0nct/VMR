@@ -49,6 +49,7 @@ export default function EolPage() {
   const [summary, setSummary] = useState<any>(null);
   const [devices, setDevices] = useState<any[]>([]);
   const [exceptions, setExceptions] = useState<any[]>([]);
+  const [feed, setFeed] = useState<any>(null);
   const [horizons, setHorizons] = useState<{ d90: any[]; d180: any[]; d365: any[] }>({ d90: [], d180: [], d365: [] });
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
@@ -68,7 +69,7 @@ export default function EolPage() {
     if (auth.loaded && !auth.user) return;
     setLoadError("");
     let done = 0;
-    const finish = () => { done++; if (done >= 6) setLoading(false); };
+    const finish = () => { done++; if (done >= 7) setLoading(false); };
     const markFail = () => setLoadError("Failed to load lifecycle data. Check the API and retry.");
     const H = authHeaders();
     // Exceptions 403 for Auditor/Viewer (backend: Analyst+ read) — auxiliary
@@ -79,6 +80,8 @@ export default function EolPage() {
     fetch(`${API}/lifecycle/horizons?within=180`, { headers: H }).then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); }).then(d => setHorizons(s => ({ ...s, d180: Array.isArray(d) ? d : [] }))).catch(markFail).finally(finish);
     fetch(`${API}/lifecycle/horizons?within=365`, { headers: H }).then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); }).then(d => setHorizons(s => ({ ...s, d365: Array.isArray(d) ? d : [] }))).catch(markFail).finally(finish);
     fetch(`${API}/lifecycle/exceptions`, { headers: H }).then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); }).then(d => setExceptions(d.exceptions || [])).catch(() => setExceptions([])).finally(finish);
+    // Feed freshness is auxiliary: a 503 (DB down) clears the strip silently.
+    fetch(`${API}/lifecycle/feed`, { headers: H }).then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); }).then(setFeed).catch(() => setFeed(null)).finally(finish);
   }, [auth.loaded, auth.user]);
 
   useEffect(() => {
@@ -248,6 +251,17 @@ export default function EolPage() {
         }
       />
       <Content>
+        {/* Feed freshness: null-safe — a 503/failed fetch renders nothing. */}
+        {feed && (
+          <div className="mono text-xs text-text-muted">
+            Lifecycle data as of {feed.updatedAt ? new Date(feed.updatedAt).toLocaleDateString() : "never synced"} · {feed.rows ?? 0} releases
+          </div>
+        )}
+        {feed && (!feed.updatedAt || Number.isNaN(new Date(feed.updatedAt).getTime()) || Date.now() - new Date(feed.updatedAt).getTime() > 14 * 86400000) && (
+          <div className="mono text-xs text-amber-600 dark:text-amber-400" role="status">
+            Lifecycle dates may be stale — last successful sync {feed.updatedAt && !Number.isNaN(new Date(feed.updatedAt).getTime()) ? new Date(feed.updatedAt).toLocaleDateString() : "never"}.
+          </div>
+        )}
         <Suspense fallback={null}>
           <QueryReader onParams={applyParams} />
         </Suspense>

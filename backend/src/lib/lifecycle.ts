@@ -111,6 +111,13 @@ export function normalizeOs(os: string, osVersion: string, osBuild?: string): Os
     const buildNo = windowsBuild(ver, build);
     const serverHay = `${name} ${hay}`;
     if (name.includes('server')) {
+      // Server-token path: 2008 / 2008 R2 share builds with Vista (6001/6002)
+      // and Win7 (7600/7601), so they resolve here BEFORE the generic
+      // serverFromBuild map. Consumer path below keeps 7600/7601 → '7'.
+      if (buildNo) {
+        if (/^600[12]$/.test(buildNo)) return { product: 'windows-server', cycle: '2008' };
+        if (/^760[01]$/.test(buildNo)) return { product: 'windows-server', cycle: '2008-r2' };
+      }
       return serverFromBuild(buildNo, serverHay);
     }
     // Ambiguous/generic Windows name: exact server builds win (e.g. 17763
@@ -119,13 +126,15 @@ export function normalizeOs(os: string, osVersion: string, osBuild?: string): Os
     const asServer = serverFromBuild(buildNo, serverHay);
     if (asServer) return asServer;
     if (buildNo) {
-      // Legacy consumer Windows — Win7/8/8.1 report 6.x-era build numbers
-      // (7600/7601, 9200, 9600). All three are past end-of-life, which is
-      // exactly why the platform tracks them.
+      // Legacy consumer Windows — Vista/Win7/8/8.1 report 6.x-era build
+      // numbers (6000-6002, 7600/7601, 9200, 9600). All are past
+      // end-of-life (Vista is EOL-classified like 7/8), which is exactly
+      // why the platform tracks them.
+      if (/^600[012]$/.test(buildNo)) return { product: 'windows', cycle: 'vista' };
       if (/^760[01]$/.test(buildNo)) return { product: 'windows', cycle: '7' };
       if (/^920\d$/.test(buildNo)) return { product: 'windows', cycle: '8' };
       if (/^960\d$/.test(buildNo)) return { product: 'windows', cycle: '8.1' };
-      if (/^1904\d$/.test(buildNo)) return { product: 'windows', cycle: '10' };
+      if (/^1\d{4}$/.test(buildNo)) return { product: 'windows', cycle: '10' };
       if (/^(22|26)\d{3}$/.test(buildNo)) return { product: 'windows', cycle: '11' };
     }
     // Desktop string fallback ("Windows 7"/"Windows 10"/"Windows 11" in os or osVersion).

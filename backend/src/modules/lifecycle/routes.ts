@@ -1,9 +1,11 @@
 import { Router } from 'express';
 import { authRequired, requireRole } from '../../middleware/auth.js';
-import { prisma } from '../../lib/prisma.js';
+import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb, parseJsonField } from '../../lib/db.js';
 import { appendAudit } from '../audit/routes.js';
 import { resolveIdentity, DETECTOR_ALIAS } from '../../lib/lifecycle-sync.js';
+// Side-effect: weekly endoflife.date refresh cron (module-level timers, skipped in test)
+import '../../worker/lifecycle-feed.js';
 
 export const lifecycleRouter = Router();
 
@@ -41,6 +43,23 @@ function round1(n: number): number {
 function round3(n: number): number {
   return Math.round(n * 1000) / 1000;
 }
+
+// GET /feed — weekly endoflife.date sync freshness (Analyst+ read).
+// Null-safe for the EOL page: 503 when the DB is down (page renders nothing).
+lifecycleRouter.get(
+  '/feed',
+  authRequired,
+  requireRole(...READ_ROLES),
+  async (_req, res) => {
+    if (!(await isDbAvailable())) return res.status(503).json({ error: 'Lifecycle feed requires DB' });
+    try {
+      const { getFeedStatus } = await import('../../worker/lifecycle-feed.js');
+      res.json(await getFeedStatus());
+    } catch {
+      res.status(503).json({ error: 'Lifecycle feed unavailable' });
+    }
+  }
+);
 
 // GET /summary — fleet lifecycle rollup. Each section is a single query
 // (devices, findings count, exceptions — no N+1 per device). controlCoverage

@@ -54,6 +54,33 @@ describe("normalizeOs", () => {
     expect(normalizeOs("Windows", "Windows 7 Ultimate", undefined)).toEqual({ product: "windows", cycle: "7" });
     expect(normalizeOs("Windows", "Windows 8.1 Pro", undefined)).toEqual({ product: "windows", cycle: "8.1" });
   });
+  it("resolves desktop Windows 10 for every 10xxx-19xxx build", () => {
+    expect(normalizeOs("Windows", "Microsoft Windows [Version 10.0.10240]", "10240")).toEqual({ product: "windows", cycle: "10" });
+    expect(normalizeOs("Windows", "Microsoft Windows [Version 10.0.10586]", "10586")).toEqual({ product: "windows", cycle: "10" });
+    expect(normalizeOs("Windows", "Microsoft Windows [Version 10.0.15063]", "15063")).toEqual({ product: "windows", cycle: "10" });
+    expect(normalizeOs("Windows", "Microsoft Windows [Version 10.0.18363]", "18363")).toEqual({ product: "windows", cycle: "10" });
+  });
+  it("resolves desktop Windows 11 for 22000/22621/22631", () => {
+    expect(normalizeOs("Windows", "Microsoft Windows [Version 10.0.22000]", "22000")).toEqual({ product: "windows", cycle: "11" });
+    expect(normalizeOs("Windows", "Microsoft Windows [Version 10.0.22621]", "22621")).toEqual({ product: "windows", cycle: "11" });
+    expect(normalizeOs("Windows", "Microsoft Windows [Version 10.0.22631]", "22631")).toEqual({ product: "windows", cycle: "11" });
+  });
+  it("resolves Windows Server 2008 / 2008 R2 only with the server token", () => {
+    expect(normalizeOs("Windows Server", "Microsoft Windows [Version 6.0.6001]", "6001")).toEqual({ product: "windows-server", cycle: "2008" });
+    expect(normalizeOs("Windows Server", "Microsoft Windows [Version 6.1.7601]", "7601")).toEqual({ product: "windows-server", cycle: "2008-r2" });
+  });
+  it("resolves Vista without the server token", () => {
+    expect(normalizeOs("Windows", "Microsoft Windows [Version 6.0.6002]", "6002")).toEqual({ product: "windows", cycle: "vista" });
+  });
+  it("resolves Debian 13 from the real agent shape", () => {
+    expect(agentShape("Debian GNU/Linux 13 (trixie)", "13 kernel 6.1.0-30-amd64")).toEqual({ product: "debian", cycle: "13" });
+  });
+  it("resolves Ubuntu 25.04 from the real agent shape", () => {
+    expect(agentShape("Ubuntu 25.04 (Plucky Puffin)", "25.04 kernel 6.14.0-15-generic")).toEqual({ product: "ubuntu", cycle: "25.04" });
+  });
+  it("resolves Rocky 10 (el10) from the real agent shape", () => {
+    expect(agentShape("Rocky Linux 10.0 (Red Quartz)", "10.0 kernel 6.12.0-124.el10.x86_64")).toEqual({ product: "rocky-linux", cycle: "10" });
+  });
 });
 
 describe("lifecycleStateFor", () => {
