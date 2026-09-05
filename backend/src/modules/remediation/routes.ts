@@ -6,6 +6,7 @@ import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb, isSqliteUrl, parseJsonField } from '../../lib/db.js';
 import { signCommand } from '../../lib/pki.js';
 import { isVersionLess, compareVersions } from '../../lib/version.js';
+import { pickSoftwareRow } from '../../lib/auto-verify.js';
 import { runPrecheck } from './precheck.js';
 import { buildRollbackParams } from './validation.js';
 import { evaluateApproval } from './approval.js';
@@ -525,6 +526,20 @@ remediationRouter.post('/:id/result', async (req, res) => {
   const updated = await updateTask(task.id, where, { resultJson, status });
   audit(status === 'success' ? 'remediation.succeeded' : 'remediation.failed', task.id, { exitCode, preHash: finalPreHash });
   dispatch(status === 'success' ? 'remediation.succeeded' : 'remediation.failed', { task: updated });
+  // Auto-verify chain: verification compares the last scan's software rows, so
+  // on success request a fresh scan ( honored by auto_verify_remediation ). The
+  // agent picks it up on its next heartbeat; when that inventory lands, the
+  // ingest hook auto-verifies the task. uninstall_agent is excluded (the host
+  // is intentionally gone).
+  if (status === 'success' && task.action !== 'uninstall_agent') {
+    try {
+      const { isAutoVerifyEnabled } = await import('../settings/routes.js');
+      if (await isAutoVerifyEnabled()) {
+        await prisma.scan.create({ data: { deviceId: task.deviceId, status: 'requested' } as any });
+        audit('remediation.auto_scan_requested', task.id, { deviceId: task.deviceId });
+      }
+    } catch {}
+  }
   // uninstall_agent confirmed: the agent self-uninstalled — remove the device row now
   // (Prisma cascade drops agent/software/findings/scans/tasks). A failed uninstall
   // leaves the device in place so the operator can retry or force-delete.
@@ -671,15 +686,17 @@ remediationRouter.post('/:id/verify', async (req, res) => {
     const parsedParams = parseJsonField(task.paramsJson) || {};
     const targetVersion = parsedParams.targetVersion || finding.vulnerability.fixedVersion;
     const pkgName: string = parsedParams.pkg || parsedParams.name || '';
-    // Check current software version on device — semantic compare
+    // Check current software version on device — semantic compare, EXACT name
+    // match. A `contains` query here matched lxqt-sudo for a sudo task and
+    // "proved" a genuine fix had failed; see lib/auto-verify.ts.
     let sw: any = null;
     if (pkgName) {
-      sw = await prisma.software.findFirst({ where: { deviceId: task.deviceId, name: { contains: pkgName } } });
+      sw = await pickSoftwareRow(task.deviceId, pkgName);
     } else {
       // No pkg hint — try to infer from finding evidence
       const evJson = parseJsonField(finding.evidenceJson) || {};
       const evName = evJson.software?.name || evJson.pkg || '';
-      if (evName) sw = await prisma.software.findFirst({ where: { deviceId: task.deviceId, name: { contains: evName } } });
+      if (evName) sw = await pickSoftwareRow(task.deviceId, evName);
     }
     const evidenceJson = parseJsonField(finding.evidenceJson) || {};
     const evidenceSoftwareName: string | null = evidenceJson.software?.name || evidenceJson.pkg || evidenceJson.softwareName || null;
@@ -691,7 +708,7 @@ remediationRouter.post('/:id/verify', async (req, res) => {
         if (evidenceSoftwareName.toLowerCase() === pkgName.toLowerCase() || !pkgName) {
           verified = true;
         } else {
-          const evSw = await prisma.software.findFirst({ where: { deviceId: task.deviceId, name: { contains: evidenceSoftwareName } } });
+          const evSw = await pickSoftwareRow(task.deviceId, evidenceSoftwareName);
           verified = !evSw;
         }
       } else if (pkgName) {

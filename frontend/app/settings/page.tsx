@@ -13,6 +13,7 @@ export default function SettingsPage() {
   const [loading, setLoading] = useState(true);
   const [msg, setMsg] = useState("");
   const [autoRem, setAutoRem] = useState(false);
+  const [autoVerify, setAutoVerify] = useState(true);
   const [msgOk, setMsgOk] = useState(false);
   const [dangerModal, setDangerModal] = useState<null | "layout" | "settings" | "fleet">(null);
   const [resetConfirm, setResetConfirm] = useState("");
@@ -31,6 +32,7 @@ export default function SettingsPage() {
       if (d.settings) {
         setSettings(d.settings);
         setAutoRem(d.settings.auto_remediation_enabled === "true");
+        setAutoVerify(d.settings.auto_verify_remediation !== "false"); // default ON
       }
       setLoading(false);
     }).catch(() => { setLoading(false); setMsg("Cannot reach API — is backend on :3001?"); });
@@ -202,6 +204,9 @@ export default function SettingsPage() {
             <Card title="Remediation" subtitle="Controls automatic patching behavior">
               <Toggle k="auto_remediation_enabled" label="Auto-remediation" desc="When ON, vulnerable packages are automatically patched on agents after each scan. Requires an auto_remediate policy with riskThreshold."
                 on={autoRem} onToggle={() => { const v = !autoRem; setAutoRem(v); update("auto_remediation_enabled", v ? "true" : "false"); }}
+                disabled={!canManageSettings} reason={canManageSettings ? undefined : `Requires SuperAdmin — you are ${roleLabel}.`} />
+              <Toggle k="auto_verify_remediation" label="Auto-verify after remediation" desc="When ON, a fresh scan is requested when a task succeeds, and the task is verified automatically once that inventory confirms the fix — no manual Verify click. OFF returns to the old flow: success waits for a manual Verify against whatever inventory exists."
+                on={autoVerify} onToggle={() => { const v = !autoVerify; setAutoVerify(v); update("auto_verify_remediation", v ? "true" : "false"); }}
                 disabled={!canManageSettings} reason={canManageSettings ? undefined : `Requires SuperAdmin — you are ${roleLabel}.`} />
               <div className="pt-3 mt-1 border-t border-[var(--border-default)] mono text-2xs text-text-muted">
                 <div>Approval governance: <span className="text-text-primary">Policy › auto_remediate</span> controls <span className="text-accent">kevRequiresTwoApprovals</span> (KEV + risk ≥ threshold needs 2 approvers) and <span className="text-accent">riskThreshold</span> slider. Configure in <Link href="/policies" className="text-accent underline">Policies</Link>.</div>

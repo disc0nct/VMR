@@ -8,6 +8,7 @@ export const settingsRouter = Router();
 
 export const SETTING_KEYS = [
   'auto_remediation_enabled',
+  'auto_verify_remediation',
   'scan_frequency_hours',
   'default_scan_group',
   'max_findings_per_scan',
@@ -25,6 +26,16 @@ export async function isAutoRemediationEnabled(): Promise<boolean> {
   return v === 'true';
 }
 
+/**
+ * Auto-verify remediations once fresh inventory confirms the fix. Defaults to
+ * ON: without it, verification compares the LAST scan's inventory and a task
+ * that genuinely fixed the host reads as "not fixed" until someone rescans.
+ */
+export async function isAutoVerifyEnabled(): Promise<boolean> {
+  const v = await getSetting('auto_verify_remediation');
+  return v !== 'false'; // default true
+}
+
 // All settings reads require auth, writes require SuperAdmin
 settingsRouter.use('/', authRequired);
 
@@ -34,11 +45,12 @@ settingsRouter.get('/', async (_req: any, res) => {
   const map: Record<string, string> = {};
   for (const r of rows) map[r.key] = r.value;
   if (!('auto_remediation_enabled' in map)) map['auto_remediation_enabled'] = 'false';
+  if (!('auto_verify_remediation' in map)) map['auto_verify_remediation'] = 'true';
   res.json({ settings: map, keys: SETTING_KEYS, source: 'db' });
 });
 
 const updateSchema = z.object({
-  key: z.enum(['auto_remediation_enabled', 'scan_frequency_hours', 'default_scan_group', 'max_findings_per_scan'] as [string, ...string[]]),
+  key: z.enum(['auto_remediation_enabled', 'auto_verify_remediation', 'scan_frequency_hours', 'default_scan_group', 'max_findings_per_scan'] as [string, ...string[]]),
   value: z.string(),
 });
 
@@ -47,8 +59,8 @@ settingsRouter.put('/', requireRole('SuperAdmin'), async (req: any, res) => {
   if (!parsed.success) return res.status(400).json({ error: parsed.error.issues });
   if (!(await isDbAvailable())) return res.status(503).json({ error: 'Settings require DB' });
   const { key, value } = parsed.data;
-  if (key === 'auto_remediation_enabled' && !['true', 'false'].includes(value)) {
-    return res.status(400).json({ error: 'auto_remediation_enabled must be "true" or "false"' });
+  if ((key === 'auto_remediation_enabled' || key === 'auto_verify_remediation') && !['true', 'false'].includes(value)) {
+    return res.status(400).json({ error: `${key} must be "true" or "false"` });
   }
   await prisma.platformSetting.upsert({ where: { key }, update: { value }, create: { key, value } });
   try {

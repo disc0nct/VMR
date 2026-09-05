@@ -103,36 +103,56 @@ describe('GET /api/v1/lifecycle/summary', () => {
       expect(typeof b.byState[s]).toBe('number');
       expect(b.byState[s]).toBeGreaterThanOrEqual(0);
     }
-    expect(b.byState.eol).toBe(1); // only our eol fixture — the foreign-tenant device is invisible
-    expect(b.byState.approaching_eol).toBe(2); // near + far fixtures
-    expect(b.byState.supported).toBeGreaterThanOrEqual(1);
-    const total = (Object.values(b.byState) as number[]).reduce((a, c) => a + c, 0);
-    expect(b.fleetPctEol).toBe(Math.round((b.byState.eol / total) * 1000) / 10); // 1-decimal percent (documented)
-    expect(b.kevOnEol).toBe(1); // our KEV finding only — foreign KEV finding excluded
-    expect(b.meanDaysPastEol).toBe(EOL_DAYS); // single tenant-visible eol device
+    // DB-truth pinning: this DB is shared with live enrolled hosts (which may
+    // themselves be eol), so assert the rollup equals the default-tenant rows
+    // exactly instead of assuming an empty fleet. Foreign-tenant fixtures stay
+    // invisible because both sides scope to the default tenant.
+    const tid = (await prisma.tenant.findFirst({ where: { name: 'default' } }))!.id;
+    const devs = await prisma.device.findMany({ where: { tenantId: tid }, select: { id: true, lifecycleState: true, daysSinceEol: true } });
+    const expected: Record<string, number> = { supported: 0, approaching_eol: 0, eol_grace: 0, eol: 0, extended_support: 0, unknown: 0 };
+    for (const d of devs) if (d.lifecycleState in expected) expected[d.lifecycleState]++;
+    expect(b.byState).toEqual(expected);
+    expect(expected.eol).toBeGreaterThanOrEqual(1); // our eol fixture is in there
+    const total = devs.length;
+    expect(b.fleetPctEol).toBe(total ? Math.round((expected.eol / total) * 1000) / 10 : 0);
+    // kevOnEol: same predicate as the route — our seeded KEV finding plus any
+    // live KEV findings on tenant-visible eol hosts, detector rows excluded.
+    const ourKev = await prisma.finding.findFirst({ where: { deviceId: EOL_DEVICE_ID, vulnerability: { kev: true } }, select: { id: true } });
+    const kevRows: any[] = await prisma.finding.findMany({ where: { status: 'open', device: { lifecycleState: 'eol', tenantId: tid }, vulnerability: { kev: true } }, include: { vulnerability: { select: { kev: true, cveId: true, aliases: true } } } });
+    const liveKev = kevRows.filter((f: any) => f.id !== ourKev?.id && !String(f.vulnerability.cveId || '').startsWith('EOL-') && !String(f.vulnerability.aliases || '').includes('lifecycle-detector')).length;
+    expect(b.kevOnEol).toBe(liveKev + (ourKev ? 1 : 0));
+    const eolDays = devs.filter((d) => d.lifecycleState === 'eol').map((d) => d.daysSinceEol).filter((n) => typeof n === 'number' && Number.isFinite(n)) as number[];
+    expect(b.meanDaysPastEol).toBe(eolDays.length ? Math.round((eolDays.reduce((a, c) => a + c, 0) / eolDays.length) * 10) / 10 : 0);
   });
 
   it('exceptionCoverage counts only unexpired quorum-active exceptions on eol devices', async () => {
+    // Delta form: live enrolled hosts may themselves be eol (with or without
+    // exceptions), so pin the coverage implied count before touching anything
+    // and assert each transition moves it by exactly the fixture's state.
+    const tid = (await prisma.tenant.findFirst({ where: { name: 'default' } }))!.id;
+    const eolTotal = await prisma.device.count({ where: { tenantId: tid, lifecycleState: 'eol' } });
+    expect(eolTotal).toBeGreaterThanOrEqual(1);
+    const round3 = (n: number) => Math.round(n * 1000) / 1000;
     const before = await request(app).get('/api/v1/lifecycle/summary').set('Authorization', bearer('Analyst'));
-    expect(before.body.exceptionCoverage).toBe(0); // single eol device, no exceptions yet
+    const baseCovered = Math.round(before.body.exceptionCoverage * eolTotal);
 
     // quorum-unmet accepted-risk (creator approval only) → NOT active
     const created = await request(app).post('/api/v1/lifecycle/exceptions').set('Authorization', bearer('Operator'))
       .send({ deviceId: EOL_DEVICE_ID, state: 'accepted-risk', reason: 'Vendor appliance, isolated VLAN 40, replacement Q2', owner: 'infra-team', expiresAt: new Date(Date.now() + 90 * DAY).toISOString() });
     expect(created.status).toBe(201);
     const pending = await request(app).get('/api/v1/lifecycle/summary').set('Authorization', bearer('Analyst'));
-    expect(pending.body.exceptionCoverage).toBe(0);
+    expect(pending.body.exceptionCoverage).toBe(before.body.exceptionCoverage);
 
-    // second distinct approval → quorum met → active → 1 of 1 eol devices covered
+    // second distinct approval → quorum met → active → exactly one more covered device
     const approve = await request(app).post(`/api/v1/lifecycle/exceptions/${created.body.exception.id}/approve`).set('Authorization', bearer('TenantAdmin'));
     expect(approve.status).toBe(200);
     const active = await request(app).get('/api/v1/lifecycle/summary').set('Authorization', bearer('Analyst'));
-    expect(active.body.exceptionCoverage).toBe(1);
+    expect(active.body.exceptionCoverage).toBe(round3((baseCovered + 1) / eolTotal));
 
     // expired → inactive again (row stays as history)
     await prisma.eolException.update({ where: { id: created.body.exception.id }, data: { expiresAt: new Date(Date.now() - DAY) } });
     const expired = await request(app).get('/api/v1/lifecycle/summary').set('Authorization', bearer('Analyst'));
-    expect(expired.body.exceptionCoverage).toBe(0);
+    expect(expired.body.exceptionCoverage).toBe(before.body.exceptionCoverage);
   });
 
   it('requires Analyst+ (Viewer 403) and a valid token (401)', async () => {

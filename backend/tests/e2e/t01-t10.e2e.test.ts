@@ -493,9 +493,11 @@ describe("T01-T10 E2E — PFE Gap Closure", () => {
       }
     }
 
-    // Verify task success via GET
+    // Verify task success via GET — note: auto-verify (default ON) flips the
+    // task to verified once the inventory above confirms openssl 3.0.14,
+    // which is exactly the fixed state this test built.
     const fetched = await request(app).get(`/api/v1/remediations/${linuxTaskId}`).set("Authorization", bearer("Operator"));
-    expect(fetched.body.task.status).toBe("success");
+    expect(["success", "verified"].includes(fetched.body.task.status)).toBe(true);
   });
 
   it("T05 Patch Windows — patch_install + reboot flag (KB marked success)", async () => {
