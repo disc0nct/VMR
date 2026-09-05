@@ -7,30 +7,21 @@
 // live in the sibling classifyNvdSkips (no global state). Both consume the
 // shared eachWindowsMatch iterator so their classification can never drift.
 //
-// pkg contract (ratified, Task 1 review): verbatim DISTINCT NVD product
-// strings, all lowercase, `<product>:<release>` for versioned desktop rows —
-// e.g. `windows_10:1507`, `windows_11:22h2` — and the bare product for
-// unversioned server rows (e.g. `windows_server_2019`). Never collapse
-// products across the desktop/server or 10/11 boundary; the pkg-equality
-// gate in matchesWindowsPatch is what keeps cross-release matches safe.
+// pkg contract (NVD-verbatim, live-verified): pkg is the lowercased parts[4]
+// product VERBATIM — `windows_10_1507`, `windows_7`, `windows_server_2019`,
+// ... Real NVD criteria bake the release into the product with the version
+// slot `*`/`-` (e.g. `cpe:2.3:o:microsoft:windows_10_1507:*:...`), so NO
+// release-suffix construction (`product:release` colon form) — that form
+// matches nothing in real NVD data. Never collapse products across the
+// desktop/server or 10/11 boundary; the pkg-equality gate in
+// matchesWindowsPatch is what keeps cross-release matches safe.
+//
+// (The concrete per-release CPE family list queried by the CLI lives in
+// backend/scripts/sync-windows-cves.ts.)
 
 const NVD_BASE = "https://services.nvd.nist.gov/rest/json/cves/2.0";
 const KEV_URL =
   "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json";
-
-// CPE families queried by the CLI (exact strings; the CLI logs the family
-// and continues on persistent per-family fetch failure).
-export const WINDOWS_CPE_FAMILIES = [
-  "cpe:2.3:o:microsoft:windows_10:*:*:*:*:*:*:*:*",
-  "cpe:2.3:o:microsoft:windows_11:*:*:*:*:*:*:*:*",
-  "cpe:2.3:o:microsoft:windows_7:*:*:*:*:*:*:*:*",
-  "cpe:2.3:o:microsoft:windows_8:*:*:*:*:*:*:*:*",
-  "cpe:2.3:o:microsoft:windows_8_1:*:*:*:*:*:*:*:*",
-  "cpe:2.3:o:microsoft:windows_server_2016:*:*:*:*:*:*:*:*",
-  "cpe:2.3:o:microsoft:windows_server_2019:*:*:*:*:*:*:*:*",
-  "cpe:2.3:o:microsoft:windows_server_2022:*:*:*:*:*:*:*:*",
-  "cpe:2.3:o:microsoft:windows_server_2025:*:*:*:*:*:*:*:*",
-];
 
 export interface WindowsPatchRow {
   os: "windows";
@@ -85,6 +76,15 @@ function isVersionedRelease(release: string): boolean {
   return !!release && release !== "*" && release !== "-";
 }
 
+// Bare 10/11 family products carry no release (old-form `windows_10:<rel>`
+// shape has the release in the version slot instead). A bare product with a
+// `*`/`-` version is unmatchable — skip + count as unversioned (nearly dead
+// safety net: bare products never occur in real data, the release is always
+// baked into the product).
+function isBareFamilyProduct(product: string): boolean {
+  return product === "windows_10" || product === "windows_11";
+}
+
 function extractCvss(cve: any): number | undefined {
   const metrics = cve?.metrics ?? {};
   return (
@@ -123,10 +123,12 @@ export function normalizeNvd(cve: any): NormalizedWindowsCve[] {
   const out: NormalizedWindowsCve[] = [];
   for (const m of eachWindowsMatch(cve)) {
     if (!isVersionedRelease(m.release)) {
-      // Server releases are unversioned in NVD (e.g. windows_server_2019 with
-      // release "*" / "-"): emit the bare product so server CVEs are not
-      // silently dropped. Desktop unversioned rows stay skipped.
-      if (m.product.startsWith("windows_server") && m.fixed) {
+      // Real NVD rows bake the release into the product
+      // (windows_10_1507:*:... + versionEndExcluding): emit the verbatim
+      // product on a single desktop/server path. Bare-family rows
+      // (windows_10 / windows_11 with * / -) carry no release, so they stay
+      // skipped + counted as unversioned.
+      if (!isBareFamilyProduct(m.product) && m.fixed) {
         out.push({
           vuln: { cveId, cvss, description, advisoryUrl },
           patches: [{ os: "windows", pkg: m.product, fixedVersion: m.fixed }],
@@ -137,7 +139,7 @@ export function normalizeNvd(cve: any): NormalizedWindowsCve[] {
     if (!m.fixed) continue;
     out.push({
       vuln: { cveId, cvss, description, advisoryUrl },
-      patches: [{ os: "windows", pkg: `${m.product}:${m.release}`, fixedVersion: m.fixed }],
+      patches: [{ os: "windows", pkg: m.product, fixedVersion: m.fixed }],
     });
   }
   return out;
@@ -147,8 +149,8 @@ export function classifyNvdSkips(cve: any): NvdSkipCounts {
   const counts: NvdSkipCounts = { noFixed: 0, unversioned: 0 };
   for (const m of eachWindowsMatch(cve)) {
     if (!isVersionedRelease(m.release)) {
-      // Mirrors normalizeNvd: emitted server bare-product rows are not skips.
-      if (m.product.startsWith("windows_server") && m.fixed) continue;
+      // Mirrors normalizeNvd: emitted verbatim-product rows are not skips.
+      if (!isBareFamilyProduct(m.product) && m.fixed) continue;
       counts.unversioned++;
       continue;
     }

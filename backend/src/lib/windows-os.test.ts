@@ -35,18 +35,31 @@ describe("windowsIdentity", () => {
 describe("matchesWindowsPatch", () => {
   const id = { product: "windows", release: "1507", fullBuild: "10.0.10240.0" };
   it("matches an older build against a fixed build", () => {
-    expect(matchesWindowsPatch(id, { pkg: "windows_10:1507", fixedVersion: "10.0.10240.19829" })).toBe(true);
+    expect(matchesWindowsPatch(id, { pkg: "windows_10_1507", fixedVersion: "10.0.10240.19829" })).toBe(true);
   });
   it("rejects other releases and patched builds", () => {
-    expect(matchesWindowsPatch(id, { pkg: "windows_10:22H2", fixedVersion: "10.0.19045.9999" })).toBe(false);
-    expect(matchesWindowsPatch({ ...id, fullBuild: "10.0.10240.19829" }, { pkg: "windows_10:1507", fixedVersion: "10.0.10240.19829" })).toBe(false);
+    expect(matchesWindowsPatch(id, { pkg: "windows_10_22h2", fixedVersion: "10.0.19045.9999" })).toBe(false);
+    expect(matchesWindowsPatch({ ...id, fullBuild: "10.0.10240.19829" }, { pkg: "windows_10_1507", fixedVersion: "10.0.10240.19829" })).toBe(false);
+  });
+  it("disambiguates Win10 vs Win11 22H2 by build, both directions", () => {
+    const win10 = { product: "windows", release: "22H2", fullBuild: "10.0.19045.0" };
+    const win11 = { product: "windows", release: "22H2", fullBuild: "10.0.22621.0" };
+    expect(matchesWindowsPatch(win10, { pkg: "windows_10_22h2", fixedVersion: "10.0.19045.9999" })).toBe(true);
+    expect(matchesWindowsPatch(win11, { pkg: "windows_11_22h2", fixedVersion: "10.0.22631.9999" })).toBe(true);
+    expect(matchesWindowsPatch(win11, { pkg: "windows_10_22h2", fixedVersion: "10.0.19045.9999" })).toBe(false);
+    expect(matchesWindowsPatch(win10, { pkg: "windows_11_22h2", fixedVersion: "10.0.22631.9999" })).toBe(false);
   });
 });
 
 describe("windowsCpe/windowsFullBuild", () => {
-  it("builds NVD-form CPE strings and full builds directly", () => {
-    expect(windowsCpe("windows", "1507")).toBe("windows_10:1507");
-    expect(windowsCpe("windows-server", "2019")).toBe("windows_server_2019");
+  it("builds NVD-verbatim product strings and full builds directly", () => {
+    expect(windowsCpe("windows", "1507", "10240")).toBe("windows_10_1507");
+    expect(windowsCpe("windows", "22H2", "19045")).toBe("windows_10_22h2");
+    expect(windowsCpe("windows", "22H2", "22621")).toBe("windows_11_22h2");
+    expect(windowsCpe("windows-server", "2019", "17763")).toBe("windows_server_2019");
+    expect(windowsCpe("windows", "7", "7601")).toBe("windows_7");
+    expect(windowsCpe("windows", "", "10240")).toBe("");
+    expect(windowsCpe("windows", "1507", "")).toBe("");
     expect(windowsFullBuild("Microsoft Windows [Version 10.0.10240]", "10240")).toBe("10.0.10240.0");
     expect(windowsFullBuild("nonsense", "")).toBeNull();
   });

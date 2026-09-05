@@ -3,9 +3,9 @@
  * End-to-end proof of the Tasks 1–4 chain:
  *   enroll Windows 10.0.10240 device → inventory POST persists osBuild
  *   (ingest hook runs evaluateWindowsOs with an empty catalog: nothing created) →
- *   seed CVE-2099-WIN02 KEV vuln + windows_10:1507 sentinel patch →
+ *   seed CVE-2099-WIN02 KEV vuln + windows_10_1507 sentinel patch →
  *   POST /lifecycle/evaluate/:deviceId → { evaluated: true, created: 1, resolved: 0 } →
- *   finding open at risk ≥70 with evidenceJson.os.cpe === "windows_10:1507" →
+ *   finding open at risk ≥70 with evidenceJson.os.cpe === "windows_10_1507" →
  *   inventory re-ingest is idempotent (hook creates no duplicate) →
  *   accepted-risk quorum (Operator creates, TenantAdmin approves) →
  *   afterAll cascade-deletes the fixtures in FK order
@@ -22,7 +22,7 @@
  * Reserved fixtures (vuln/routes.test.ts conventions): hostname
  * win-e2e-t12-*, CVE-2099-WIN02 (distinct from Task 3's WIN01), sentinel
  * fixedVersion 10.0.10240.99999 (impossible build, never collides with NVD
- * rows), pkg windows_10:1507 — the catalog stays scanner-only between runs.
+ * rows), pkg windows_10_1507 — the catalog stays scanner-only between runs.
  *
  * Requires the sqlite DB (DATABASE_URL=file:./dev.db): the OS evaluation and
  * the exception quorum have no in-memory fallback.
@@ -46,7 +46,7 @@ function bearer(role: string) {
 const HOST = `win-e2e-t12-${Date.now().toString(36)}`;
 const CVE = "CVE-2099-WIN02";
 const SENTINEL = "10.0.10240.99999"; // sentinel: impossible build, never collides with NVD rows
-const CPE = "windows_10:1507";
+const CPE = "windows_10_1507";
 const OS = "Windows";
 const OS_VERSION = "Microsoft Windows [Version 10.0.10240]";
 const OS_BUILD = "10240";
@@ -144,7 +144,7 @@ describe("T12 E2E — Windows OS correlation flow", () => {
     expect(res.body).toEqual({ evaluated: true, created: 1, resolved: 0 });
   });
 
-  it("T12.2 CVE-2099-WIN02 finding open at risk ≥70 with os evidence cpe windows_10:1507", async () => {
+  it("T12.2 CVE-2099-WIN02 finding open at risk ≥70 with os evidence cpe windows_10_1507", async () => {
     const list = await request(app).get(`/api/v1/findings?deviceId=${deviceId}`).set("Authorization", bearer("Analyst"));
     expect(list.status).toBe(200);
     const findings: any[] = list.body.findings || [];
