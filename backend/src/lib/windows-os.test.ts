@@ -13,6 +13,12 @@ describe("windowsReleaseFromBuild", () => {
     expect(windowsReleaseFromBuild("windows-server", "20348")).toBe("2022");
     expect(windowsReleaseFromBuild("windows", "99999")).toBeNull();
   });
+  it("maps Win11 23H2 build to 23H2 (not 22H2)", () => {
+    expect(windowsReleaseFromBuild("windows", "22631")).toBe("23H2");
+    expect(windowsIdentity("Windows", "Microsoft Windows [Version 10.0.22631]", "22631")).toEqual({
+      product: "windows", release: "23H2", fullBuild: "10.0.22631.0",
+    });
+  });
 });
 
 describe("windowsIdentity", () => {
@@ -34,5 +40,14 @@ describe("matchesWindowsPatch", () => {
   it("rejects other releases and patched builds", () => {
     expect(matchesWindowsPatch(id, { pkg: "windows_10:22H2", fixedVersion: "10.0.19045.9999" })).toBe(false);
     expect(matchesWindowsPatch({ ...id, fullBuild: "10.0.10240.19829" }, { pkg: "windows_10:1507", fixedVersion: "10.0.10240.19829" })).toBe(false);
+  });
+});
+
+describe("windowsCpe/windowsFullBuild", () => {
+  it("builds NVD-form CPE strings and full builds directly", () => {
+    expect(windowsCpe("windows", "1507")).toBe("windows_10:1507");
+    expect(windowsCpe("windows-server", "2019")).toBe("windows_server:2019");
+    expect(windowsFullBuild("Microsoft Windows [Version 10.0.10240]", "10240")).toBe("10.0.10240.0");
+    expect(windowsFullBuild("nonsense", "")).toBeNull();
   });
 });

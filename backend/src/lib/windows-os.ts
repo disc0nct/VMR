@@ -6,7 +6,7 @@ const DESKTOP_RELEASES: Record<string, string> = {
   "16299": "1709", "17134": "1803", "17763": "1809", "18362": "1903",
   "18363": "1909", "19041": "2004", "19042": "20H2", "19043": "21H1",
   "19044": "21H2", "19045": "22H2", "22000": "21H2", "22621": "22H2",
-  "22631": "22H2", "26100": "24H2",
+  "22631": "23H2", "26100": "24H2",
 };
 const SERVER_RELEASES: Record<string, string> = {
   "14393": "2016", "17763": "2019", "20348": "2022", "26100": "2025",
@@ -40,7 +40,7 @@ const DESKTOP_CPE_PRODUCT: Record<string, string> = {
   "1507": "windows_10", "1511": "windows_10", "1607": "windows_10", "1703": "windows_10",
   "1709": "windows_10", "1803": "windows_10", "1809": "windows_10", "1903": "windows_10",
   "1909": "windows_10", "2004": "windows_10", "20H2": "windows_10", "21H1": "windows_10",
-  "21H2": "windows_10", "22H2": "windows_10", "24H2": "windows_11",
+  "21H2": "windows_10", "22H2": "windows_10", "23H2": "windows_11", "24H2": "windows_11",
 };
 
 export function windowsCpe(product: string, release: string): string {
