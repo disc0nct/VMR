@@ -33,3 +33,5 @@ backend/backups/
 .openchamber/
 
 .worktrees/
+
+.superpowers/
