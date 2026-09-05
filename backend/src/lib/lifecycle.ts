@@ -134,6 +134,7 @@ export function normalizeOs(os: string, osVersion: string, osBuild?: string): Os
       if (/^760[01]$/.test(buildNo)) return { product: 'windows', cycle: '7' };
       if (/^920\d$/.test(buildNo)) return { product: 'windows', cycle: '8' };
       if (/^960\d$/.test(buildNo)) return { product: 'windows', cycle: '8.1' };
+      if (/^(10240|10586|14393|15063|16299|17134|18362|18363|19041|19042|19043)$/.test(buildNo)) return { product: 'windows', cycle: '10' };
       if (/^1\d{4}$/.test(buildNo)) return { product: 'windows', cycle: '10' };
       if (/^(22|26)\d{3}$/.test(buildNo)) return { product: 'windows', cycle: '11' };
     }

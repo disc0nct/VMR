@@ -81,6 +81,13 @@ describe("normalizeOs", () => {
   it("resolves Rocky 10 (el10) from the real agent shape", () => {
     expect(agentShape("Rocky Linux 10.0 (Red Quartz)", "10.0 kernel 6.12.0-124.el10.x86_64")).toEqual({ product: "rocky-linux", cycle: "10" });
   });
+  // Legacy Win10: explicit pre-1904x builds classify as windows/10. (14393 with a
+  // generic Windows name stays server-precedented via serverFromBuild above, so
+  // a desktop 1607 host keeps its existing classification.)
+  it("maps legacy Win10 builds to the windows/10 cycle", () => {
+    expect(normalizeOs("Windows", "Microsoft Windows [Version 10.0.10240]", "10240")).toEqual({ product: "windows", cycle: "10" });
+    expect(normalizeOs("Windows", "Microsoft Windows [Version 10.0.10586]", "10586")).toEqual({ product: "windows", cycle: "10" });
+  });
 });
 
 describe("lifecycleStateFor", () => {
