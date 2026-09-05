@@ -10,7 +10,8 @@
 import { prisma, isDbAvailable } from './prisma.js';
 import { isSqliteUrl } from './db.js';
 import { normalizeOs, lifecycleStateFor, EOL_SLA_DAYS, type LifecycleState, type OsIdentity } from './lifecycle.js';
-import { applyEolUplift, eolSlaCap, computeRiskScore } from './risk.js';
+import { applyEolUplift, eolSlaCap, computeRiskScore, computeSlaDue } from './risk.js';
+import { matchesWindowsPatch, windowsIdentity } from "./windows-os.js";
 
 const MS_PER_DAY = 86400000;
 export const DETECTOR_ALIAS = 'lifecycle-detector';
@@ -189,4 +190,55 @@ async function resolveEol(device: any, lc: { state: LifecycleState }) {
       await prisma.finding.update({ where: { id: f.id }, data: { riskScore: base } }).catch(() => {});
     }
   }
+}
+
+function readOsEvidence(f: any): any | null {
+  try {
+    const ev = typeof f?.evidenceJson === "string" ? JSON.parse(f.evidenceJson) : f?.evidenceJson;
+    return ev && typeof ev.os === "object" ? ev.os : null;
+  } catch { return null; }
+}
+
+export async function evaluateWindowsOs(deviceId: string) {
+  const device: any = await prisma.device.findUnique({ where: { id: deviceId } });
+  if (!device) return { evaluated: false, created: 0, resolved: 0 };
+  const ident = windowsIdentity(device.os, device.osVersion, device.osBuild);
+  if (!ident) return { evaluated: false, created: 0, resolved: 0 };
+  const tenant = await prisma.tenant.findFirst({ where: { name: "default" } });
+  const tenantId = tenant?.id || device.tenantId;
+  const isSqlite = isSqliteUrl();
+  const patches: any[] = await prisma.patch.findMany({ where: { os: "windows" }, include: { vulnerability: true } });
+  const matchedVulnIds = new Set<string>();
+  let created = 0;
+  for (const p of patches) {
+    if (!p?.vulnerability?.id) continue;
+    if (matchedVulnIds.has(p.vulnerability.id)) continue;
+    if (!matchesWindowsPatch(ident, { pkg: p.pkg, fixedVersion: p.fixedVersion })) continue;
+    matchedVulnIds.add(p.vulnerability.id);
+    const existing = await prisma.finding.findFirst({ where: { deviceId: device.id, vulnerabilityId: p.vulnerability.id } });
+    if (existing) continue;
+    const risk = computeRiskScore({ cvss: p.vulnerability.cvss, isKev: !!p.vulnerability.kev, criticality: device.criticality || 3 });
+    const slaDue = computeSlaDue(risk, !!p.vulnerability.kev, p.vulnerability.cvss);
+    const evidence: any = { os: { product: ident.product, release: ident.release, fullBuild: ident.fullBuild, fixedBuild: p.fixedVersion, cpe: String(p.pkg).toLowerCase(), source: p.source || "nvd" } };
+    const createdFinding: any = await prisma.finding.create({ data: { tenantId, deviceId: device.id, vulnerabilityId: p.vulnerability.id, status: "open", riskScore: risk, evidenceJson: isSqlite ? JSON.stringify(evidence) : evidence, slaDue } as any });
+    try {
+      const { appendAudit } = await import("../modules/audit/routes.js");
+      await appendAudit({ action: "finding.discovered", targetType: "finding", targetId: createdFinding.id, afterJson: { cve: p.vulnerability.cveId, host: device.hostname, os: ident.fullBuild, risk } });
+    } catch {}
+    created++;
+  }
+  // Resolve: open findings carrying our os-evidence marker that no longer match any patch.
+  let resolved = 0;
+  const open: any[] = await prisma.finding.findMany({ where: { deviceId: device.id, status: "open" } });
+  for (const f of open) {
+    if (!readOsEvidence(f)) continue;
+    if (matchedVulnIds.has(f.vulnerabilityId)) continue;
+    await prisma.finding.update({ where: { id: f.id }, data: { status: "verified_fixed" } as any });
+    try {
+      const { appendAudit } = await import("../modules/audit/routes.js");
+      await appendAudit({ action: "finding.resolved", targetType: "finding", targetId: f.id, afterJson: { reason: "os-no-longer-matches" } });
+    } catch {}
+    resolved++;
+  }
+  return { evaluated: true, created, resolved };
 }

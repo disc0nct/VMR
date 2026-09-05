@@ -462,6 +462,12 @@ inventoryRouter.post('/:id/inventory', async (req, res) => {
     } catch (e) {
       console.warn('[inventory] lifecycle sync failed', String(e).slice(0, 150));
     }
+    try {
+      const { evaluateWindowsOs } = await import('../../lib/lifecycle-sync.js');
+      await evaluateWindowsOs(updated.id);
+    } catch (e) {
+      console.warn('[inventory] windows-os evaluate failed:', String(e).slice(0, 200));
+    }
     // Auto-verify: fresh inventory is exactly what verification needs. Any task
     // sitting in `success` for this device is re-checked with manual-Verify
     // semantics (honored by the auto_verify_remediation toggle, default ON).

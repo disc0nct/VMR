@@ -3,7 +3,7 @@ import { authRequired, requireRole } from '../../middleware/auth.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb, parseJsonField } from '../../lib/db.js';
 import { appendAudit } from '../audit/routes.js';
-import { resolveIdentity, DETECTOR_ALIAS } from '../../lib/lifecycle-sync.js';
+import { resolveIdentity, evaluateWindowsOs, DETECTOR_ALIAS } from '../../lib/lifecycle-sync.js';
 // Side-effect: weekly endoflife.date refresh cron (module-level timers, skipped in test)
 import '../../worker/lifecycle-feed.js';
 
@@ -375,5 +375,24 @@ lifecycleRouter.get(
       () => []
     );
     res.json({ exceptions: rows.map(exceptionView) });
+  }
+);
+
+// POST /evaluate/:deviceId — manual trigger for ingest-time Windows OS
+// evaluation (Operator+). Tenant-scoped: a foreign device is
+// indistinguishable from a missing one (no existence leak, mirrors the
+// exception single-item 404 behavior above).
+lifecycleRouter.post(
+  '/evaluate/:deviceId',
+  authRequired,
+  requireRole(...WRITE_ROLES),
+  async (req, res) => {
+    const tenant = await requestTenant();
+    const tenantId = tenant?.id || 't_default';
+    const device = await withDb(() => prisma.device.findUnique({ where: { id: req.params.deviceId } }), () => null);
+    if (!device) return res.status(404).json({ error: `Device not found: ${req.params.deviceId}` });
+    if ((device as any).tenantId !== tenantId) return res.status(404).json({ error: `Device not found: ${req.params.deviceId}` }); // no existence leak
+    const r = await evaluateWindowsOs(req.params.deviceId);
+    res.json(r);
   }
 );
