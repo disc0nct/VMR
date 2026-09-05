@@ -55,7 +55,8 @@ if (Test-Path "$DataDir\\config.json") {
 }
 if ($OldPub) { Write-Host "      preserving serverPubKey from previous install" -ForegroundColor DarkGray }
 $ServerFailover = '${failoverJson}'
-$ConfigJson = '{ "serverUrl": "' + $ServerUrl + '", "serverUrls": ' + $ServerFailover + ', "enrollToken": "' + $Token + '", "dataDir": "' + $DataDir + '", "serverPubKey": "' + $OldPub + '" }'
+$DataDirJson = $DataDir.Replace('\\', '\\\\')  # JSON-escape backslashes: C:\ProgramData\VMR would otherwise emit invalid \P escapes
+$ConfigJson = '{ "serverUrl": "' + $ServerUrl + '", "serverUrls": ' + $ServerFailover + ', "enrollToken": "' + $Token + '", "dataDir": "' + $DataDirJson + '", "serverPubKey": "' + $OldPub + '" }'
 Set-Content -Path "$DataDir\\config.json" -Value $ConfigJson -Encoding Ascii
 
 # 3. Install as Windows service (the agent auto-enrolls on first boot using the token)
@@ -318,7 +319,8 @@ if (Test-Path "$DataDir\\config.json") {
 }
 if ($OldPub) { Write-Host "      preserving serverPubKey from previous install" -ForegroundColor DarkGray }
 $ServerFailover = '${failoverJson}'
-$ConfigJson = '{ "serverUrl": "' + $ServerUrl + '", "serverUrls": ' + $ServerFailover + ', "enrollToken": "' + $Token + '", "dataDir": "' + $DataDir + '", "serverPubKey": "' + $OldPub + '" }'
+$DataDirJson = $DataDir.Replace('\\', '\\\\')  # JSON-escape backslashes: C:\ProgramData\VMR would otherwise emit invalid \P escapes
+$ConfigJson = '{ "serverUrl": "' + $ServerUrl + '", "serverUrls": ' + $ServerFailover + ', "enrollToken": "' + $Token + '", "dataDir": "' + $DataDirJson + '", "serverPubKey": "' + $OldPub + '" }'
 Set-Content -Path "$DataDir\\config.json" -Value $ConfigJson -Encoding Ascii
 
 # 3. Install as Windows service (x/sys svc works on Win7). Fallback: schtasks
