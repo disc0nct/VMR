@@ -8,10 +8,11 @@
 // shared eachWindowsMatch iterator so their classification can never drift.
 //
 // pkg contract (ratified, Task 1 review): verbatim DISTINCT NVD product
-// strings, all lowercase, `<product>:<release>` — e.g. `windows_10:1507`,
-// `windows_11:22h2`, `windows_server:2019`. Never collapse products across
-// the desktop/server or 10/11 boundary; the pkg-equality gate in
-// matchesWindowsPatch is what keeps cross-release matches safe.
+// strings, all lowercase, `<product>:<release>` for versioned desktop rows —
+// e.g. `windows_10:1507`, `windows_11:22h2` — and the bare product for
+// unversioned server rows (e.g. `windows_server_2019`). Never collapse
+// products across the desktop/server or 10/11 boundary; the pkg-equality
+// gate in matchesWindowsPatch is what keeps cross-release matches safe.
 
 const NVD_BASE = "https://services.nvd.nist.gov/rest/json/cves/2.0";
 const KEV_URL =
@@ -87,6 +88,7 @@ function isVersionedRelease(release: string): boolean {
 function extractCvss(cve: any): number | undefined {
   const metrics = cve?.metrics ?? {};
   return (
+    metrics?.cvssMetricV40?.[0]?.cvssData?.baseScore ??
     metrics?.cvssMetricV31?.[0]?.cvssData?.baseScore ??
     metrics?.cvssMetricV30?.[0]?.cvssData?.baseScore ??
     metrics?.cvssMetricV2?.[0]?.cvssData?.baseScore
@@ -120,7 +122,18 @@ export function normalizeNvd(cve: any): NormalizedWindowsCve[] {
   const advisoryUrl = extractAdvisoryUrl(cve);
   const out: NormalizedWindowsCve[] = [];
   for (const m of eachWindowsMatch(cve)) {
-    if (!isVersionedRelease(m.release)) continue;
+    if (!isVersionedRelease(m.release)) {
+      // Server releases are unversioned in NVD (e.g. windows_server_2019 with
+      // release "*" / "-"): emit the bare product so server CVEs are not
+      // silently dropped. Desktop unversioned rows stay skipped.
+      if (m.product.startsWith("windows_server") && m.fixed) {
+        out.push({
+          vuln: { cveId, cvss, description, advisoryUrl },
+          patches: [{ os: "windows", pkg: m.product, fixedVersion: m.fixed }],
+        });
+      }
+      continue;
+    }
     if (!m.fixed) continue;
     out.push({
       vuln: { cveId, cvss, description, advisoryUrl },
@@ -134,6 +147,8 @@ export function classifyNvdSkips(cve: any): NvdSkipCounts {
   const counts: NvdSkipCounts = { noFixed: 0, unversioned: 0 };
   for (const m of eachWindowsMatch(cve)) {
     if (!isVersionedRelease(m.release)) {
+      // Mirrors normalizeNvd: emitted server bare-product rows are not skips.
+      if (m.product.startsWith("windows_server") && m.fixed) continue;
       counts.unversioned++;
       continue;
     }
@@ -150,7 +165,7 @@ export async function fetchNvdPage(
   const url = `${NVD_BASE}?cpeName=${encodeURIComponent(cpe)}&resultsPerPage=2000&startIndex=${startIndex}`;
   const headers: Record<string, string> = { "User-Agent": "VMR-intel/0.1" };
   if (apiKey) headers["apiKey"] = apiKey;
-  const res = await fetch(url, { headers });
+  const res = await fetch(url, { headers, signal: AbortSignal.timeout(60000) });
   if (!res.ok) {
     throw new Error(`NVD fetch failed for ${cpe} at ${startIndex}: HTTP ${res.status}`);
   }

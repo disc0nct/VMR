@@ -632,7 +632,7 @@ export default function FindingsPage() {  const auth = useAuth();
               </div>
               {selOs && (
                 <div className="mono text-2xs text-text-secondary">
-                  OS build: {selOs.product} {selOs.release} — installed {selOs.fullBuild}, fixed in {selOs.fixedBuild} (source: {selOs.source || "nvd"})
+                  OS build: {selOs.product === "windows-server" ? "Windows Server" : selOs.product === "windows" ? "Windows" : selOs.product} {selOs.release} — installed {selOs.fullBuild}, fixed in {selOs.fixedBuild} (source: {selOs.source || "nvd"})
                 </div>
               )}
               <div className="mono text-xs text-text-muted space-y-1">

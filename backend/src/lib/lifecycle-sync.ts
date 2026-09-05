@@ -204,8 +204,10 @@ export async function evaluateWindowsOs(deviceId: string) {
   if (!device) return { evaluated: false, created: 0, resolved: 0 };
   const ident = windowsIdentity(device.os, device.osVersion, device.osBuild);
   if (!ident) return { evaluated: false, created: 0, resolved: 0 };
-  const tenant = await prisma.tenant.findFirst({ where: { name: "default" } });
-  const tenantId = tenant?.id || device.tenantId;
+  // deviation: the plan snippet mandated a `default`-tenant lookup here, but
+  // that misattributes findings when the device belongs to another tenant —
+  // the finding must inherit the device's own tenant.
+  const tenantId = device.tenantId;
   const isSqlite = isSqliteUrl();
   const patches: any[] = await prisma.patch.findMany({ where: { os: "windows" }, include: { vulnerability: true } });
   const matchedVulnIds = new Set<string>();

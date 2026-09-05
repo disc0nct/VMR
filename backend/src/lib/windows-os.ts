@@ -23,9 +23,12 @@ export function windowsReleaseFromBuild(product: string, build: string): string 
 // NVD names desktop families windows_10 / windows_11 (/windows_7/8/8_1) with the
 // release (1507, 22H2, ...) as the CPE version: criteria
 // "cpe:2.3:o:microsoft:windows_10:1507:..." -> pkg "windows_10:1507" (Task 2
-// normalizeNvd builds `${product}:${release}`; Tasks 3/5 join on that exact
-// string). windowsCpe mirrors that "<nvd_product>:<release>" shape, all
-// lowercase, so matchesWindowsPatch joins identity to Patch rows exactly.
+// normalizeNvd builds `${product}:${release}` for versioned rows; server rows
+// are unversioned so normalizeNvd emits the bare product, e.g.
+// "windows_server_2019"). windowsCpe mirrors that shape —
+// "<nvd_product>:<release>" on desktop, bare "<nvd_product>_<release>" on
+// server — all lowercase, so matchesWindowsPatch joins identity to Patch
+// rows exactly.
 // NOTE (brief deviation, documented): the brief's draft returned
 // `${p}_${release}` ("windows_1507"), which matches NOTHING — neither the
 // brief's own test pkg ("windows_10:1507") nor any real NVD row. Fixed here.
@@ -44,7 +47,7 @@ const DESKTOP_CPE_PRODUCT: Record<string, string> = {
 };
 
 export function windowsCpe(product: string, release: string): string {
-  if (product === "windows-server") return `windows_server:${release}`.toLowerCase();
+  if (product === "windows-server") return `windows_server_${release}`.toLowerCase();
   const p = DESKTOP_CPE_PRODUCT[release] ?? "windows";
   return `${p}:${release}`.toLowerCase();
 }

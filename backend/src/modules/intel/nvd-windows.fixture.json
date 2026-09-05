@@ -1,7 +1,7 @@
 {
-  "resultsPerPage": 2,
+  "resultsPerPage": 3,
   "startIndex": 0,
-  "totalResults": 2,
+  "totalResults": 3,
   "cves": [
     {
       "cve": {
@@ -70,6 +70,33 @@
                     "vulnerable": false,
                     "criteria": "cpe:2.3:o:microsoft:windows_11:22h2:*:*:*:*:*:x64:*",
                     "versionEndExcluding": "10.0.22631.9999"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "cve": {
+        "id": "CVE-2099-44001",
+        "descriptions": [
+          { "lang": "en", "value": "A fictional Windows 10 flaw scored with CVSS v4.0 only (fixture only, reserved CVE-2099 namespace)." }
+        ],
+        "metrics": {
+          "cvssMetricV40": [{ "cvssData": { "baseScore": 9.0 } }]
+        },
+        "references": [{ "url": "https://example.com/analysis/CVE-2099-44001" }],
+        "configurations": [
+          {
+            "nodes": [
+              {
+                "cpeMatch": [
+                  {
+                    "vulnerable": true,
+                    "criteria": "cpe:2.3:o:microsoft:windows_10:1507:*:*:*:*:*:x64:*",
+                    "versionEndExcluding": "10.0.10240.19829"
                   }
                 ]
               }

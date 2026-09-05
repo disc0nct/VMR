@@ -46,8 +46,11 @@ describe("matchesWindowsPatch", () => {
 describe("windowsCpe/windowsFullBuild", () => {
   it("builds NVD-form CPE strings and full builds directly", () => {
     expect(windowsCpe("windows", "1507")).toBe("windows_10:1507");
-    expect(windowsCpe("windows-server", "2019")).toBe("windows_server:2019");
+    expect(windowsCpe("windows-server", "2019")).toBe("windows_server_2019");
     expect(windowsFullBuild("Microsoft Windows [Version 10.0.10240]", "10240")).toBe("10.0.10240.0");
     expect(windowsFullBuild("nonsense", "")).toBeNull();
+  });
+  it("matches a server identity against a bare-product server patch", () => {
+    expect(matchesWindowsPatch({ product: "windows-server", release: "2019", fullBuild: "10.0.17763.0" }, { pkg: "windows_server_2019", fixedVersion: "10.0.17763.9999" })).toBe(true);
   });
 });
