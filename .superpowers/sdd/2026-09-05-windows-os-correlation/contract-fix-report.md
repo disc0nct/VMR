@@ -88,3 +88,13 @@ never produce a Patch row that `matchesWindowsPatch` would join to a real host.
   warnings remain the safety net if any concrete family 404s.
 - Pre-2019 old-form CVEs without `versionEndExcluding` remain a documented
   undercount (skipped + counted, never stored).
+
+## Addendum — Win10 `1511` sync family (follow-up)
+
+Added `"1511"` (build 10586) to `WIN10_RELEASES` in
+`backend/scripts/sync-windows-cves.ts`, in version order after `"1507"` —
+every other mapped release was already present, so this closes the gap and
+brings the sync list to 25 families. No other file or logic touched.
+Verification was `npx tsc --noEmit` from `backend/` (clean); the list is a
+plain string array and no test asserts its contents, so no vitest run was
+needed for this change.

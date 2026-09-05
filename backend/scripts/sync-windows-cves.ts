@@ -27,7 +27,7 @@ import {
 // return 200). Prefer `*` arch; the per-family loop below skips persistent
 // per-family 404s with a warning (safety net, unchanged).
 const WIN10_RELEASES = [
-  "1507", "1607", "1703", "1709", "1803", "1809",
+  "1507", "1511", "1607", "1703", "1709", "1803", "1809",
   "1903", "1909", "2004", "20H2", "21H1", "21H2", "22H2",
 ];
 const WIN11_RELEASES = ["21H2", "22H2", "23H2", "24H2"];
