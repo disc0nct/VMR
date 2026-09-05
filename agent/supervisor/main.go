@@ -1,6 +1,7 @@
 package main
 
 import (
+	"archive/zip"
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -375,6 +376,18 @@ func runTrivy(cfg Config) []map[string]interface{} {
 	trivyBin := os.Getenv("VMR_TRIVY_PATH")
 	if trivyBin == "" {
 		trivyBin = "trivy"
+	}
+	if _, terr := exec.LookPath(trivyBin); terr != nil {
+		// ensureTools stages the binary into the agent data dir, but its PATH
+		// export only lasts for the installing process — check the well-known
+		// location explicitly so service restarts still find it.
+		staged := filepath.Join(cfg.DataDir, "trivy.exe")
+		if runtime.GOOS != "windows" {
+			staged = filepath.Join(cfg.DataDir, "trivy")
+		}
+		if _, serr := os.Stat(staged); serr == nil {
+			trivyBin = staged
+		}
 	}
 	if _, terr := exec.LookPath(trivyBin); terr != nil {
 		log.Printf("trivy not found (optional) — skipping local scan")
@@ -1782,6 +1795,12 @@ func ensureTools() {
 	}
 
 	_, trivyErr := exec.LookPath(trivyBin); trivyFound := trivyErr == nil
+	if !trivyFound && goos == "windows" {
+		// Same staged location runTrivy falls back to (survives restarts).
+		if _, serr := os.Stat(filepath.Join(os.Getenv("ProgramData"), "VMR", "trivy.exe")); serr == nil {
+			trivyFound = true
+		}
+	}
 	_, oqErr := exec.LookPath(osqueryBin); _, oqdErr := exec.LookPath("osqueryd"); osqueryFound := oqErr == nil || oqdErr == nil
 	if trivyFound && osqueryFound {
 		log.Printf("ensureTools: trivy + osquery already present")
@@ -1927,8 +1946,84 @@ func ensureToolsLinux(trivyFound, osqueryFound bool) {
 	log.Printf("ensureTools: done — trivy=%v osquery=%v", trivyFound, osqueryFound)
 }
 
-func ensureToolsWindows(trivyFound, osqueryFound bool) {
-	// winget is the primary package manager on modern Windows
+// httpDownloadFile fetches url to dst (atomic via .tmp). Pure Go: pre-1803
+// Windows builds ship neither curl.exe nor tar.exe, so shelling out fails there.
+func httpDownloadFile(dst, url string, timeout time.Duration) error {
+	client := &http.Client{Timeout: timeout}
+	resp, err := client.Get(url)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("GET %s: HTTP %d", url, resp.StatusCode)
+	}
+	tmp := dst + ".tmp"
+	out, err := os.Create(tmp)
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(out, resp.Body)
+	closeErr := out.Close()
+	if copyErr != nil {
+		os.Remove(tmp)
+		return copyErr
+	}
+	if closeErr != nil {
+		os.Remove(tmp)
+		return closeErr
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// unzipFile extracts a zip archive into dir (pure Go: tar.exe is missing on
+// pre-1803 Windows). Skips directory traversal attempts. Returns entry names.
+func unzipFile(zipPath, dir string) ([]string, error) {
+	r, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
+	var names []string
+	for _, f := range r.File {
+		dest := filepath.Join(dir, filepath.FromSlash(f.Name))
+		if !strings.HasPrefix(filepath.Clean(dest)+string(os.PathSeparator), filepath.Clean(dir)+string(os.PathSeparator)) {
+			continue
+		}
+		if f.FileInfo().IsDir() {
+			if err := os.MkdirAll(dest, 0755); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(dest), 0755); err != nil {
+			return nil, err
+		}
+		rc, err := f.Open()
+		if err != nil {
+			return nil, err
+		}
+		out, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0755)
+		if err != nil {
+			rc.Close()
+			return nil, err
+		}
+		_, copyErr := io.Copy(out, rc)
+		out.Close()
+		rc.Close()
+		if copyErr != nil {
+			return nil, copyErr
+		}
+		names = append(names, dest)
+	}
+	return names, nil
+}
+
+func ensureToolsWindows(trivyFound, osqueryFound bool) {	// winget is the primary package manager on modern Windows
 	_, wgErr := exec.LookPath("winget"); hasWinget := wgErr == nil
 	_, chErr := exec.LookPath("choco"); hasChoco := chErr == nil
 
@@ -1984,13 +2079,18 @@ func ensureToolsWindows(trivyFound, osqueryFound bool) {
 			trivyVer := "0.74.0"
 			dlURL := fmt.Sprintf("https://github.com/aquasecurity/trivy/releases/download/v%s/trivy_%s_Windows-%s.zip", trivyVer, trivyVer, archStr)
 			log.Printf("ensureTools: downloading trivy from %s", dlURL)
-			_, c1 := runCmd(300*time.Second, "curl", "-L", "-o", dataDir+"\\trivy.zip", dlURL)
-			_, c2 := runCmd(60*time.Second, "tar", "-xf", dataDir+"\\trivy.zip", "-C", dataDir)
-			if c1 == 0 && c2 == 0 {
+			// Pure-Go download + unzip: pre-1803 Windows builds (e.g. 10240)
+			// ship neither curl.exe nor tar.exe, so shelling out fails there.
+			if derr := httpDownloadFile(dataDir+"\\trivy.zip", dlURL, 300*time.Second); derr != nil {
+				log.Printf("ensureTools: trivy download failed: %s", truncate(derr.Error(), 200))
+			} else if names, uerr := unzipFile(dataDir+"\\trivy.zip", dataDir); uerr != nil {
+				log.Printf("ensureTools: trivy unzip failed: %s", truncate(uerr.Error(), 200))
+			} else {
+				os.Remove(dataDir + "\\trivy.zip")
 				// Add to PATH for this session
 				os.Setenv("PATH", os.Getenv("PATH")+";"+dataDir)
 				if _, err := exec.LookPath(dataDir + "\\trivy.exe"); err == nil {
-					log.Printf("ensureTools: trivy installed at %s\\trivy.exe", dataDir)
+					log.Printf("ensureTools: trivy installed at %s\\trivy.exe (%d entries)", dataDir, len(names))
 					trivyFound = true
 				}
 			}
@@ -1998,12 +2098,15 @@ func ensureToolsWindows(trivyFound, osqueryFound bool) {
 		if !osqueryFound {
 			dlURL := "https://pkg.osquery.io/windows/osquery-5.12.1.msi"
 			log.Printf("ensureTools: downloading osquery from %s", dlURL)
-			_, c1 := runCmd(300*time.Second, "curl", "-L", "-o", dataDir+"\\osquery.msi", dlURL)
-			_, c2 := runCmd(300*time.Second, "msiexec", "/i", dataDir+"\\osquery.msi", "/quiet", "/norestart")
-			if c1 == 0 && c2 == 0 {
-				if _, err := exec.LookPath("osqueryi"); err == nil {
-					log.Printf("ensureTools: osquery installed via MSI")
-					osqueryFound = true
+			if derr := httpDownloadFile(dataDir+"\\osquery.msi", dlURL, 300*time.Second); derr != nil {
+				log.Printf("ensureTools: osquery download failed: %s", truncate(derr.Error(), 200))
+			} else {
+				_, c2 := runCmd(300*time.Second, "msiexec", "/i", dataDir+"\\osquery.msi", "/quiet", "/norestart")
+				if c2 == 0 {
+					if _, err := exec.LookPath("osqueryi"); err == nil {
+						log.Printf("ensureTools: osquery installed via MSI")
+						osqueryFound = true
+					}
 				}
 			}
 		}
