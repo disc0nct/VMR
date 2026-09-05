@@ -236,7 +236,7 @@ export function FindingStream({ findings, onRemediate }: { findings: any[]; onRe
                     <span title="Requires Operator — you are Viewer/Auditor" className="inline-flex"><button disabled className="mono text-xs bg-[var(--bg-code)] text-text-muted px-2 py-1 rounded cursor-not-allowed">OS upgrade</button></span>
                   )
                 ) : (
-                  <span title="End of life — no patch available; OS replacement required" className="mono text-2xs text-vermilion self-center">no patch (EOL)</span>
+                  <button disabled title="No patch available — this OS is end of life; no Windows update fixes this CVE" className="mono text-xs bg-[var(--bg-code)] text-text-muted px-2 py-1 rounded cursor-not-allowed">OS Upgrade</button>
                 )
               ) : canRemediate ? (
                 <button onClick={()=>onRemediate?.(f)} className="mono text-xs bg-[var(--accent)] text-white px-2 py-1 rounded font-semibold hover:bg-[var(--accent-hover)] focus-visible:ring-2 focus-visible:ring-accent">Remediate</button>

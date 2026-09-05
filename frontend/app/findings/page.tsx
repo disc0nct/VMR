@@ -617,7 +617,7 @@ export default function FindingsPage() {  const auth = useAuth();
                                        <span title="Requires Operator+" className="inline-flex"><Button variant="ghost" disabled>OS upgrade</Button></span>
                                      )
                                    ) : (
-                                     <span title="End of life — no patch available; OS replacement or compensating controls required" className="mono text-2xs text-vermilion self-center">no patch (EOL)</span>
+                                     <Button variant="ghost" disabled title="No patch available — this OS is end of life; no Windows update fixes this CVE. OS replacement or compensating controls required.">OS Upgrade</Button>
                                    )
                                  ) : canRemediate ? (
                                   <Button variant="ghost" onClick={() => handleRemediate(f)} title={`Queue a ${f.vulnerability?.fixedVersion?.startsWith("KB") ? "patch" : "package update"} for approval`}>
@@ -740,7 +740,7 @@ export default function FindingsPage() {  const auth = useAuth();
                        <span title="Requires Operator+"><Button variant="secondary" disabled>OS upgrade</Button></span>
                      )
                    ) : (
-                     <span title="End of life — no patch available; OS replacement or compensating controls required" className="mono text-xs text-vermilion self-center">no patch (EOL)</span>
+                     <Button variant="secondary" disabled title="No patch available — this OS is end of life; no Windows update fixes this CVE. OS replacement or compensating controls required.">OS Upgrade</Button>
                    )
                  ) : canRemediate ? (
                   <Button variant="secondary" onClick={() => handleRemediate(selected)}>Remediate</Button>
