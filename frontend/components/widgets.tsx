@@ -304,11 +304,11 @@ export function SeverityMix({ findings }: { findings?: any[] }) {
       ) : (
         <div className="h-[140px] mt-3">
           <ResponsiveContainer width="100%" height="100%">
-            {/* left margin must stay >= 0: a negative value shoves the YAxis
-                tick numbers outside the container and they disappear. */}
-            <BarChart data={bands} margin={{ top: 16, right: 4, bottom: 0, left: 0 }}>
+            {/* No Y-axis ticks: the 4-digit sequence (0/750/.../3000) kept
+                clipping in this narrow widget, so values are read from the
+                bar-top labels instead. */}
+            <BarChart data={bands} margin={{ top: 16, right: 4, bottom: 0, left: -12 }}>
               <XAxis dataKey="name" tick={{ fontSize: 11, fill: "#9ca3af" }} axisLine={false} tickLine={false} />
-              <YAxis allowDecimals={false} tick={{ fontSize: 11, fill: "#9ca3af" }} axisLine={false} tickLine={false} width={40} />
               <Tooltip contentStyle={{ background: "var(--bg-surface)", border: "1px solid var(--border-default)", fontSize: 12 }} />
               <Bar dataKey="count" radius={[4, 4, 0, 0]} cursor="pointer" onClick={(d: any) => { const name = d?.name ?? d?.payload?.name; if (name) router.push(`/findings?severity=${encodeURIComponent(name)}`); }}>
                 <LabelList dataKey="count" position="top" style={{ fontSize: 11, fill: "#9ca3af" }} />
