@@ -2,7 +2,6 @@ import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
-import morgan from 'morgan';
 import pino from 'pino';
 import * as pinoHttpMod from 'pino-http';
 const pinoHttp: any = (pinoHttpMod as any).default ?? pinoHttpMod;
@@ -29,6 +28,17 @@ import fs from 'node:fs';
 import jwt from 'jsonwebtoken';
 import { getCspConfig } from './lib/csp.js';
 import { isRevoked } from './lib/pki.js';
+// Worker side-effect imports: modules that self-schedule on load.
+// (Pattern used by lifecycle/routes.ts for worker/lifecycle-feed.js.)
+import './worker/slaChecker.js';
+
+// Express 4 + async handlers with no asyncHandler wrapper means any missed
+// try/catch rejects a promise the router never sees — Node's default is to
+// crash the process. Log but don't crash; pino-http middleware logs the
+// request context for correlation.
+process.on('unhandledRejection', (reason) => {
+  console.error('[FATAL] unhandled rejection:', reason);
+});
 
 const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
 
@@ -55,7 +65,6 @@ app.use(express.json({ limit: '50mb' }));
 // Handle preflight quickly
 app.options('*', cors(corsOptions));
 app.use(pinoHttp({ logger }));
-app.use(morgan('combined'));
 app.use(rateLimitMiddleware);
 
 app.get('/health', async (_req, res) => {
@@ -137,7 +146,19 @@ app.use('/api/v1', async (req: any, res, next) => {
   // Chain: verify JWT first (populates req.user), then blacklist check, then RBAC role check
   return authRequired(req as any, res, async () => {
     const token = (req.headers.authorization || '').slice(7);
-    if (await isTokenRevoked(token)) return res.status(401).json({ error: 'Token revoked (logged out)' });
+    // Fail-open on the revocation check: if the cache/Redis backend is down,
+    // blacklistHas rejects and an unhandled rejection here would crash the
+    // process on the hottest auth path. The JWT signature is already verified
+    // above (authRequired), so treating the token as NOT revoked on this
+    // secondary, defense-in-depth check only risks a window where a revoked
+    // token stays valid until Redis recovers — acceptable vs. a full outage.
+    let revoked = false;
+    try {
+      revoked = await isTokenRevoked(token);
+    } catch (e) {
+      logger.warn({ err: e }, 'Token revocation check unavailable — failing open');
+    }
+    if (revoked) return res.status(401).json({ error: 'Token revoked (logged out)' });
     requireRole(...WRITE_ROLES)(req, res, next);
   });
 });
