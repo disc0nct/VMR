@@ -285,3 +285,80 @@ describe("POST /api/v1/remediations/:id/reject", () => {
     }
   });
 });
+
+
+describe("POST /api/v1/remediations/bulk (optimized batch ops)", () => {
+  async function mkTask(devId: string, tag: string) {
+    const { tenant } = await (async () => { let t = await prisma.tenant.findFirst({ where: { name: "default" } }); if (!t) t = await prisma.tenant.create({ data: { name: "default" } as any }); return { tenant: t }; })();
+    const { vuln, finding } = await createVulnFinding(devId, tenant.id, tag);
+    const r = await request(app).post("/api/v1/remediations").set("Authorization", op()).set("Idempotency-Key", "blk-" + uid())
+      .send({ deviceId: devId, findingId: finding.id, action: "pkg_update", params: { pkg: "openssl", targetVersion: "3.0.14" } });
+    expect([200, 201]).toContain(r.status);
+    return { task: r.body.task, vuln, finding };
+  }
+
+  it("bulk-approves N pending tasks in ONE request; audit chain stays valid", async () => {
+    const { tenant, dev } = await createDevice("rem-bulk-" + uid());
+    const ids: string[] = [];
+    const vulnIds: string[] = [];
+    try {
+      for (const tag of ["B1", "B2", "B3"]) { const m = await mkTask(dev.id, tag); ids.push(m.task.id); vulnIds.push(m.vuln.id); }
+      const r = await request(app).post("/api/v1/remediations/bulk").set("Authorization", op())
+        .send({ ids, action: "approve", reason: "bulk test approval" });
+      expect(r.status).toBe(200);
+      expect(r.body.results.filter((x: any) => x.ok).length).toBe(3);
+      for (const id of ids) {
+        const t = await prisma.remediationTask.findUnique({ where: { id } });
+        expect((t as any).status).toBe("scheduled");
+      }
+      const au = await request(app).get("/api/v1/audit?action=remediation.approved").set("Authorization", admin());
+      const mine = (au.body.events || []).filter((e: any) => ids.includes(e.targetId));
+      expect(mine.length).toBe(3);
+      // chain validity is only meaningful on the UNFILTERED chain (each event
+      // seals the previous global event, not the previous filtered one)
+      const full = await request(app).get("/api/v1/audit?limit=50").set("Authorization", admin());
+      expect(full.body.chainValid).toBe(true);
+    } finally {
+      await cleanup({ deviceId: dev.id, vulnIds });
+    }
+  });
+
+  it("bulk-rejects with reason, then bulk-deletes terminal tasks; live states refuse", async () => {
+    const { tenant, dev } = await createDevice("rem-bulkdel-" + uid());
+    const vulnIds: string[] = [];
+    try {
+      const m1 = await mkTask(dev.id, "D1"); vulnIds.push(m1.vuln.id);
+      const m2 = await mkTask(dev.id, "D2"); vulnIds.push(m2.vuln.id);
+      const m3 = await mkTask(dev.id, "D3"); vulnIds.push(m3.vuln.id);
+      const rej = await request(app).post("/api/v1/remediations/bulk").set("Authorization", op())
+        .send({ ids: [m1.task.id, m2.task.id], action: "reject", reason: "Bulk rejection: superseded by CW-42" });
+      expect(rej.status).toBe(200);
+      expect(rej.body.results.every((x: any) => x.ok)).toBe(true);
+      const t1 = await prisma.remediationTask.findUnique({ where: { id: m1.task.id } });
+      expect((t1 as any).status).toBe("rejected");
+      expect((t1 as any).resultJson?.rejectedReason || JSON.parse((t1 as any).resultJson || "{}").rejectedReason).toBe("Bulk rejection: superseded by CW-42");
+      // approve m3 -> scheduled (live) -> bulk delete must refuse it, delete the two rejected
+      await request(app).post(`/api/v1/remediations/${m3.task.id}/approve`).set("Authorization", op()).send({});
+      const del = await request(app).post("/api/v1/remediations/bulk").set("Authorization", op())
+        .send({ ids: [m1.task.id, m2.task.id, m3.task.id], action: "delete" });
+      expect(del.status).toBe(200);
+      const byId = Object.fromEntries(del.body.results.map((x: any) => [x.id, x]));
+      expect(byId[m1.task.id].ok).toBe(true);
+      expect(byId[m2.task.id].ok).toBe(true);
+      expect(byId[m3.task.id].ok).toBe(false);
+      expect(byId[m3.task.id].error).toMatch(/Cannot delete/i);
+      expect(await prisma.remediationTask.findUnique({ where: { id: m1.task.id } })).toBeNull();
+    } finally {
+      await cleanup({ deviceId: dev.id, vulnIds });
+    }
+  });
+
+  it("bulk guards: role, shape, unknown action", async () => {
+    const v = await request(app).post("/api/v1/remediations/bulk").set("Authorization", bearer("Viewer")).send({ ids: ["x"], action: "approve" });
+    expect([401, 403]).toContain(v.status);
+    expect((await request(app).post("/api/v1/remediations/bulk").set("Authorization", op()).send({ ids: [], action: "approve" })).status).toBe(400);
+    expect((await request(app).post("/api/v1/remediations/bulk").set("Authorization", op()).send({ ids: Array.from({ length: 101 }, (_, i) => "id" + i), action: "approve" })).status).toBe(400);
+    expect((await request(app).post("/api/v1/remediations/bulk").set("Authorization", op()).send({ ids: ["x"], action: "nuke" })).status).toBe(400);
+    expect((await request(app).post("/api/v1/remediations/bulk").set("Authorization", op()).send({ ids: ["nope"], action: "reject", reason: "long enough reason here" })).status).toBe(200);
+  });
+});

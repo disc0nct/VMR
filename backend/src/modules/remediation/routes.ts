@@ -195,13 +195,16 @@ remediationRouter.post('/', async (req, res) => {
   res.status(201).json(data);
 });
 
-remediationRouter.post('/:id/approve', async (req, res) => {
+export async function approveTaskById(id: string, user: any, body: any, headers: any = {}) {
+  // Shared approve core: identical rules for the single route and bulk ops.
+  // Throws { status, error } with the same codes the single route returns.
+  const req = { params: { id }, body: body ?? {}, headers, user } as any;
   const bodyErr = validateBody(req.body, { strings: ['approverId', 'actorId', 'reason'], numbers: ['riskScore', 'risk'], booleans: ['kev'], objects: ['finding', 'vulnerability', '_finding'] });
-  if (bodyErr) return res.status(400).json({ error: bodyErr });
+  if (bodyErr) throw { status: 400, error: bodyErr };
   const found = await loadTask(req.params.id);
-  if (!found) return res.status(404).json({ error: 'Not found' });
+  if (!found) throw { status: 404, error: 'Not found' };
   const { task, where } = found;
-  if (task.status !== 'pending_approval') return res.status(409).json({ error: `Cannot approve from ${task.status}` });
+  if (task.status !== 'pending_approval') throw { status: 409, error: `Cannot approve from ${task.status}` };
   // Actor extraction: the approver is ALWAYS the authenticated JWT identity.
   // Explicit body/header echoes (approverId/actorId/X-Actor-Id/X-User-Id) are
   // accepted only when they match that identity (dashboard compat); anything
@@ -214,13 +217,13 @@ remediationRouter.post('/:id/approve', async (req, res) => {
   // never advances the quorum. Residual gap: the task creator is not recorded, so
   // a creator CAN supply the first approval; closing that needs a schema-owned
   // createdBy column (no migrations in this change).
-  const jwtActorRaw = (req as any).user?.id || (req as any).user?.sub || (req as any).user?.email;
+  const jwtActorRaw = user?.id || user?.sub || user?.email;
   const jwtActor = typeof jwtActorRaw === 'string' && jwtActorRaw.trim() ? jwtActorRaw.trim() : '';
-  if (!jwtActor) return res.status(401).json({ error: 'Authentication required to approve' });
+  if (!jwtActor) throw { status: 401, error: 'Authentication required to approve' };
   const claimedRaw = req.body?.approverId || req.body?.actorId || req.headers['x-actor-id'] || req.headers['x-user-id'];
   const claimed = typeof claimedRaw === 'string' && claimedRaw.trim() ? claimedRaw.trim() : '';
   if (claimed && claimed !== jwtActor) {
-    return res.status(409).json({ error: 'approverId must match the authenticated user — a second human must approve with their own credentials' });
+    throw { status: 409, error: 'approverId must match the authenticated user — a second human must approve with their own credentials' };
   }
   const approverId = jwtActor;
 
@@ -235,7 +238,7 @@ remediationRouter.post('/:id/approve', async (req, res) => {
   if (existingApprovals.includes(approverId)) {
     // still audit for traceability but not duplicate count?
     audit('remediation.approved_duplicate', task.id, { approverId, approvals: existingApprovals }, { status: task.status });
-    return res.json({ task, approvals: existingApprovals, message: 'Already approved by this actor', duplicate: true });
+    return ({ task, approvals: existingApprovals, message: 'Already approved by this actor', duplicate: true });
   }
 
   // Resolve requiresTwoApprovals policy: auto_remediate.configJson.kevRequiresTwoApprovals
@@ -304,32 +307,119 @@ remediationRouter.post('/:id/approve', async (req, res) => {
   const msg = evaluated.needsTwo && newStatus === 'pending_approval'
     ? `Approved by ${approverId} (1/2) — awaiting second approval for KEV`
     : 'Approved — waits for maintenance window dispatch or immediate';
-  res.json({ task: updated, approvals: evaluated.approvals, message: msg, requiresTwo: evaluated.needsTwo });
+  return ({ task: updated, approvals: evaluated.approvals, message: msg, requiresTwo: evaluated.needsTwo });
+}
+
+remediationRouter.post('/:id/approve', async (req, res) => {
+  try {
+    res.json(await approveTaskById(req.params.id, (req as any).user, req.body, req.headers));
+  } catch (e: any) {
+    return res.status(e?.status || 500).json({ error: e?.error || 'Internal error' });
+  }
 });
 
 // Reject a pending remediation task (Operator+ via the global WRITE_ROLES gate).
 // Terminal state: a rejected task cannot be approved, scheduled, or re-rejected —
 // create a fresh task instead. The reason is mandatory (≥5 chars, mirrors the
 // dismissed-finding bar) and lands in resultJson + the hash-chained audit.
-remediationRouter.post('/:id/reject', async (req, res) => {
+export async function rejectTaskById(id: string, user: any, body: any) {
+  // Shared reject core: identical rules for the single route and bulk ops.
+  // Throws { status, error } with the same codes the single route returns.
+  const req = { params: { id }, body: body ?? {}, headers: {}, user } as any;
   const bodyErr = validateBody(req.body, { strings: ['reason', 'actorId'] });
-  if (bodyErr) return res.status(400).json({ error: bodyErr });
+  if (bodyErr) throw { status: 400, error: bodyErr };
   const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
-  if (reason.length < 5) return res.status(400).json({ error: 'reason must be at least 5 characters' });
+  if (reason.length < 5) throw { status: 400, error: 'reason must be at least 5 characters' };
   const found = await loadTask(req.params.id);
-  if (!found) return res.status(404).json({ error: 'Not found' });
+  if (!found) throw { status: 404, error: 'Not found' };
   const { task, where } = found;
-  if (task.status !== 'pending_approval') return res.status(409).json({ error: `Cannot reject from ${task.status}` });
+  if (task.status !== 'pending_approval') throw { status: 409, error: `Cannot reject from ${task.status}` };
   // Actor is always the authenticated JWT identity (same rule as approve).
-  const jwtActorRaw = (req as any).user?.id || (req as any).user?.sub || (req as any).user?.email;
+  const jwtActorRaw = user?.id || user?.sub || user?.email;
   const jwtActor = typeof jwtActorRaw === 'string' && jwtActorRaw.trim() ? jwtActorRaw.trim() : '';
-  if (!jwtActor) return res.status(401).json({ error: 'Authentication required to reject' });
+  if (!jwtActor) throw { status: 401, error: 'Authentication required to reject' };
   const curResult: any = parseJsonField(task.resultJson) || {};
   const newResult = { ...curResult, rejected: true, rejectedBy: jwtActor, rejectedReason: reason, rejectedAt: new Date().toISOString() };
   const updated = await updateTask(task.id, where, { status: 'rejected' as TaskStatus, resultJson: newResult });
   await audit('remediation.rejected', task.id, { rejectedBy: jwtActor, reason }, { status: 'pending_approval' });
   dispatch('remediation.rejected', { task: updated, rejectedBy: jwtActor, reason });
-  res.json({ task: updated, message: `Rejected by ${jwtActor} — task is closed; create a new task if needed later` });
+  return ({ task: updated, message: `Rejected by ${jwtActor} — task is closed; create a new task if needed later` });
+}
+
+remediationRouter.post('/:id/reject', async (req, res) => {
+  try {
+    res.json(await rejectTaskById(req.params.id, (req as any).user, req.body));
+  } catch (e: any) {
+    return res.status(e?.status || 500).json({ error: e?.error || 'Internal error' });
+  }
+});
+
+// Terminal states a task may be deleted from. Live items (scheduled,
+// dispatched, executing) and success (awaiting verify) must go through the
+// flow, never the bin.
+const DELETABLE_TASK_STATUSES = ['pending_approval', 'rejected', 'verified', 'failed', 'rolled_back'];
+
+export async function deleteTaskById(id: string, actor: string) {
+  const found = await loadTask(id);
+  if (!found) throw { status: 404, error: 'Not found' };
+  const { task, where } = found;
+  if (!DELETABLE_TASK_STATUSES.includes(task.status)) {
+    throw { status: 409, error: `Cannot delete ${task.status} task - only ${DELETABLE_TASK_STATUSES.join(', ')}` };
+  }
+  if (where === 'db') {
+    await prisma.remediationTask.delete({ where: { id } });
+  } else {
+    const mem: any[] = (remediationRouter as any).memoryTasks || [];
+    const i = mem.findIndex((x: any) => x.id === id);
+    if (i >= 0) mem.splice(i, 1);
+  }
+  await audit('remediation.deleted', id, { action: task.action, deviceId: task.deviceId, findingId: task.findingId || null, status: task.status, actor });
+  return { id, deleted: true };
+}
+
+function bulkRoleOrder(role: string | null): number {
+  const m: Record<string, number> = { Viewer: 0, Auditor: 1, Analyst: 2, Operator: 3, TenantAdmin: 4, SuperAdmin: 5 };
+  return role ? (m[role] ?? -1) : -1;
+}
+
+// Optimized batch ops: ONE request for up to 100 tasks (single HTTP
+// round-trip; per-row indexed loads; serial hash-chained audits).
+remediationRouter.post('/bulk', async (req, res) => {
+  const user = (req as any).user;
+  const role = user?.role || null;
+  if (bulkRoleOrder(role) < 3) {
+    return res.status(403).json({ error: 'Forbidden: Operator+ required for bulk remediation ops' });
+  }
+  const actorRaw = user?.id || user?.sub || user?.email;
+  const actor = typeof actorRaw === 'string' && actorRaw.trim() ? actorRaw.trim() : '';
+  if (!actor) return res.status(401).json({ error: 'Authentication required' });
+  const b: any = req.body ?? {};
+  const ids = b.ids;
+  if (!Array.isArray(ids) || ids.length === 0 || ids.length > 100 || !ids.every((x: any) => typeof x === 'string')) {
+    return res.status(400).json({ error: 'ids must be a non-empty array of at most 100 task ids' });
+  }
+  if (!['approve', 'reject', 'delete'].includes(b.action)) {
+    return res.status(400).json({ error: 'action must be one of: approve, reject, delete' });
+  }
+  const results: any[] = [];
+  for (const id of ids) {
+    try {
+      if (b.action === 'approve') {
+        const r = await approveTaskById(id, user, { reason: b.reason, approverId: b.approverId, actorId: b.actorId, kev: b.kev, riskScore: b.riskScore, risk: b.risk, finding: b.finding, vulnerability: b.vulnerability, _finding: b._finding });
+        results.push({ id, ok: true, status: (r as any).task.status });
+      } else if (b.action === 'reject') {
+        const r = await rejectTaskById(id, user, { reason: b.reason });
+        results.push({ id, ok: true, status: (r as any).task.status });
+      } else {
+        await deleteTaskById(id, actor);
+        results.push({ id, ok: true, deleted: true });
+      }
+    } catch (e: any) {
+      results.push({ id, ok: false, error: e?.error || 'Internal error' });
+    }
+  }
+  const ok = results.filter((r: any) => r.ok).length;
+  res.json({ results, ok, failed: results.length - ok });
 });
 
 function getPlaybookForTask(task: any, extraVars?: any): string {

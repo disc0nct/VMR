@@ -62,6 +62,13 @@ export default function FindingsPage() {  const auth = useAuth();
   const [pageSize, setPageSize] = useState(15);
   const [selected, setSelected] = useState<any | null>(null);
   const [triageTarget, setTriageTarget] = useState<any | null>(null);
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [bulkDismissOpen, setBulkDismissOpen] = useState(false);
+  const [bulkReason, setBulkReason] = useState("");
+  // Bulk selection: ids of checked rows on this page (the drawer uses
+  // `selected` for the open finding — different state, different name).
+  // Stale ids are harmless — the server reports them per item (404).
+  const [checked, setChecked] = useState<Set<string>>(new Set());
   const [triageStatus, setTriageStatus] = useState("triaged");
   const [triageReason, setTriageReason] = useState("");
   const [triageMsg, setTriageMsg] = useState("");
@@ -229,15 +236,53 @@ export default function FindingsPage() {  const auth = useAuth();
     setPage(1);
   }, [filters, deviceFilter, severityFilter, dateFrom, dateTo]);
 
-  // Esc closes the detail drawer + triage modal
+  // Esc closes the detail drawer + triage modal + bulk dismiss modal
   useEffect(() => {
-    if (!selected && !triageTarget) return;
+    if (!selected && !triageTarget && !bulkDismissOpen) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") { setSelected(null); setTriageTarget(null); }
+      if (e.key === "Escape") { setSelected(null); setTriageTarget(null); setBulkDismissOpen(false); }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [selected, triageTarget]);
+  }, [selected, triageTarget, bulkDismissOpen]);
+
+  // Optimized batch triage: ONE request for the whole selection (single HTTP
+  // round-trip; server applies per-item rules and reports each outcome).
+  async function bulkTriage(action: "dismiss" | "reopen", reason?: string) {
+    const ids = [...checked];
+    if (!ids.length) return;
+    setBulkBusy(true);
+    try {
+      const t = localStorage.getItem("vmr_token");
+      const res = await fetch(`${API}/findings/bulk`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) },
+        body: JSON.stringify({ ids, action, reason }),
+      });
+      const j = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setRemMsg(`Failed bulk ${action}: ${typeof j.error === "string" ? j.error : res.status}`);
+      } else {
+        const errs = (j.results || []).filter((r: any) => !r.ok);
+        setRemMsg(
+          j.failed
+            ? `Failed bulk ${action}: ${j.ok} ok, ${j.failed} refused (${errs.slice(0, 2).map((r: any) => `${String(r.id).slice(-8)}: ${r.error}`).join("; ")})`
+            : `${action === "dismiss" ? "Dismissed" : "Reopened"} ${j.ok} finding${j.ok === 1 ? "" : "s"}`
+        );
+        setChecked(new Set());
+      }
+      fetchFindings();
+    } catch { setRemMsg("Failed bulk action: network error"); }
+    setBulkBusy(false);
+    setTimeout(() => setRemMsg(""), 6000);
+  }
+
+  function confirmBulkDismiss() {
+    const reason = bulkReason.trim();
+    if (reason.length < 5 || !can("approve")) return;
+    setBulkDismissOpen(false);
+    bulkTriage("dismiss", reason);
+  }
 
   async function handleTriage() {
     if (!triageTarget) return;
@@ -464,10 +509,32 @@ export default function FindingsPage() {  const auth = useAuth();
             />
           ) : (
             <>
+              {checked.size > 0 && (
+                <div className="flex flex-wrap items-center gap-2 px-3 py-2 border-b border-[var(--border-default)] bg-[var(--bg-app)]">
+                  <span className="mono text-2xs text-text-primary font-medium">{checked.size} selected</span>
+                  {can("approve") ? (
+                    <Button variant="secondary" onClick={() => { setBulkReason(""); setBulkDismissOpen(true); }}>Dismiss</Button>
+                  ) : (
+                    <span title="Requires Operator role to dismiss" className="opacity-50"><Button variant="ghost" disabled>Dismiss</Button></span>
+                  )}
+                  {canTriage ? (
+                    <Button variant="ghost" loading={bulkBusy} onClick={() => bulkTriage("reopen")}>Reopen</Button>
+                  ) : (
+                    <span title="Requires Analyst role to reopen" className="opacity-50"><Button variant="ghost" disabled>Reopen</Button></span>
+                  )}
+                  <button onClick={() => setChecked(new Set())} className="mono text-2xs text-text-muted hover:text-text-primary underline">Clear</button>
+                </div>
+              )}
               <div className="overflow-auto max-h-[600px]">
                 <table className="data-table">
                   <thead>
                     <tr>
+                      <th><input type="checkbox" aria-label="Select all on page" checked={paged.length > 0 && paged.every((f: any) => checked.has(f.id))} onChange={(e) => {
+                        const next = new Set(checked);
+                        if (e.target.checked) paged.forEach((f: any) => next.add(f.id));
+                        else paged.forEach((f: any) => next.delete(f.id));
+                        setChecked(next);
+                      }} /></th>
                       <th>CVE</th>
                       <th>Package</th>
                       <th>Description</th>
@@ -497,6 +564,11 @@ export default function FindingsPage() {  const auth = useAuth();
                           }}
                           className="cursor-pointer hover:bg-surface-hover"
                         >
+                          <td><input type="checkbox" aria-label={`Select finding ${f.id}`} checked={checked.has(f.id)} onChange={(e) => {
+                            const next = new Set(checked);
+                            if (e.target.checked) next.add(f.id); else next.delete(f.id);
+                            setChecked(next);
+                          }} /></td>
                           <td className="mono font-medium text-text-primary">{f.vulnerability?.cveId ?? "—"}</td>
                           <td className="mono text-2xs text-text-secondary max-w-[160px]">
                             <span className="block truncate" title={pkgOf(f)}>{pkgOf(f)}</span>
@@ -697,6 +769,36 @@ export default function FindingsPage() {  const auth = useAuth();
                 </Button>
               </div>
               <div className="mono text-2xs text-text-muted">Audit: finding.triage will be written with hash-chain</div>
+            </div>
+          </div>
+        )}
+
+        {/* Bulk dismiss: one reason for the whole selection (audited per finding).
+            Dismiss is the audited equivalent of delete here — findings are never
+            hard-deleted so the audit trail and evidence bundles stay intact. */}
+        {bulkDismissOpen && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onClick={() => setBulkDismissOpen(false)}>
+            <div onClick={e => e.stopPropagation()} className="bg-surface border border-[var(--border-default)] rounded-lg w-full max-w-md p-4 space-y-3" role="dialog" aria-label="Bulk dismiss findings">
+              <div className="flex justify-between items-center">
+                <h3 className="font-semibold text-text-primary">Dismiss {checked.size} finding{checked.size === 1 ? "" : "s"}</h3>
+                <button onClick={() => setBulkDismissOpen(false)} className="text-text-muted hover:text-text-primary" aria-label="Close">✕</button>
+              </div>
+              <div>
+                <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Why are these not real? (audited per finding) *</label>
+                <textarea
+                  value={bulkReason}
+                  onChange={e => setBulkReason(e.target.value)}
+                  rows={3}
+                  placeholder="e.g. False positives on lab fleet, confirmed via rescan"
+                  className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary placeholder:text-text-muted focus:border-accent outline-none resize-none"
+                />
+                <div className={`text-2xs mono mt-1 ${bulkReason.trim().length >= 5 ? "text-text-muted" : "text-vermilion"}`}>{bulkReason.trim().length}/5 min characters</div>
+              </div>
+              <div className="flex justify-end gap-2">
+                <Button variant="secondary" onClick={() => setBulkDismissOpen(false)}>Cancel</Button>
+                <Button variant="primary" loading={bulkBusy} onClick={confirmBulkDismiss} disabled={bulkReason.trim().length < 5 || !can("approve")}>Dismiss {checked.size}</Button>
+              </div>
+              <div className="mono text-2xs text-text-muted">Audit: finding.triage (dismissed) will be written per finding with hash-chain</div>
             </div>
           </div>
         )}

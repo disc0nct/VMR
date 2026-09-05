@@ -192,33 +192,33 @@ vulnRouter.get('/:id', async (req, res) => {
   res.json(data);
 });
 
-vulnRouter.post('/:id/triage', async (req, res) => {
-  const { role, actorId } = getRoleFromReq(req);
-  const ROLE_ORDER: Record<string, number> = { Viewer: 0, Auditor: 1, Analyst: 2, Operator: 3, TenantAdmin: 4, SuperAdmin: 5 };
-  const order = role ? (ROLE_ORDER[role] ?? -1) : -1;
-  const { status, dismissedReason } = req.body;
+const TRIAGE_ROLE_ORDER: Record<string, number> = { Viewer: 0, Auditor: 1, Analyst: 2, Operator: 3, TenantAdmin: 4, SuperAdmin: 5 };
+
+export async function triageFindingById(id: string, opts: { role: string | null; actorId: string | null; status?: string; dismissedReason?: string }) {
+  const { role, actorId, status, dismissedReason } = opts;
+  const order = role ? (TRIAGE_ROLE_ORDER[role] ?? -1) : -1;
   const targetStatus = status || 'triaged';
   // RoleGate: Analyst+ can triage, Operator+ can dismiss
   if (!role || order < 2) {
-    return res.status(403).json({ error: 'Forbidden: Analyst+ required for triage' });
+    throw { status: 403, error: 'Forbidden: Analyst+ required for triage' };
   }
   if (targetStatus === 'dismissed' && order < 3) {
-    return res.status(403).json({ error: 'Forbidden: Operator+ required to dismiss' });
+    throw { status: 403, error: 'Forbidden: Operator+ required to dismiss' };
   }
   if (targetStatus === 'dismissed' && (!dismissedReason || String(dismissedReason).trim().length < 5)) {
-    return res.status(400).json({ error: 'dismissedReason required (min 5 chars) when dismissing' });
+    throw { status: 400, error: 'dismissedReason required (min 5 chars) when dismissing' };
   }
   const allowedStatuses = ['open', 'triaged', 'dismissed', 'verified', 'verified_fixed', 'remediation_approved', 'in_progress', 'failed'];
   if (!allowedStatuses.includes(targetStatus)) {
-    return res.status(400).json({ error: 'Invalid status' });
+    throw { status: 400, error: 'Invalid status' };
   }
   const result = await withDb(async () => {
-    const f: any = await prisma.finding.findUnique({ where: { id: req.params.id } });
+    const f: any = await prisma.finding.findUnique({ where: { id: id } });
     if (!f) return null;
     const prevStatus = f.status;
     const isSqlite = isSqliteUrl();
     const updated: any = await prisma.finding.update({
-      where: { id: req.params.id },
+      where: { id: id },
       data: {
         status: targetStatus,
         dismissedReason: targetStatus === 'dismissed' ? dismissedReason : null,
@@ -233,7 +233,7 @@ vulnRouter.post('/:id/triage', async (req, res) => {
     } catch {}
     return { finding: { ...updated, firstSeen: updated.firstSeen.toISOString(), lastSeen: updated.lastSeen.toISOString(), slaDue: updated.slaDue?.toISOString(), evidenceJson: parseJsonField(updated.evidenceJson) }, source: 'db' };
   }, async () => {
-    const f = findings.find(x => x.id === req.params.id);
+    const f = findings.find(x => x.id === id);
     if (!f) return null;
     const prevStatus = f.status;
     f.status = targetStatus;
@@ -249,8 +249,44 @@ vulnRouter.post('/:id/triage', async (req, res) => {
     } catch {}
     return { finding: f, source: 'fallback' };
   });
-  if (!result) return res.status(404).json({ error: 'Not found' });
-  res.json(result);
+  if (!result) throw { status: 404, error: 'Not found' };
+  return result;
+}
+
+vulnRouter.post('/bulk', async (req, res) => {
+  // Optimized batch triage: ONE request for up to 100 findings (single HTTP
+  // round-trip; per-row indexed updates; serial hash-chained audits).
+  const { role, actorId } = getRoleFromReq(req);
+  const b: any = req.body ?? {};
+  const ids = b.ids;
+  if (!Array.isArray(ids) || ids.length === 0 || ids.length > 100 || !ids.every((x: any) => typeof x === 'string')) {
+    return res.status(400).json({ error: 'ids must be a non-empty array of at most 100 finding ids' });
+  }
+  const byAction: Record<string, string> = { dismiss: 'dismissed', reopen: 'open', triage: 'triaged' };
+  const targetStatus = byAction[b.action];
+  if (!targetStatus) {
+    return res.status(400).json({ error: 'action must be one of: dismiss, reopen, triage' });
+  }
+  const results: any[] = [];
+  for (const id of ids) {
+    try {
+      const r = await triageFindingById(id, { role, actorId, status: targetStatus, dismissedReason: targetStatus === 'dismissed' ? b.reason : undefined });
+      results.push({ id, ok: true, status: (r as any).finding.status });
+    } catch (e: any) {
+      results.push({ id, ok: false, error: e?.error || 'Internal error' });
+    }
+  }
+  const ok = results.filter((r: any) => r.ok).length;
+  res.json({ results, ok, failed: results.length - ok });
+});
+
+vulnRouter.post('/:id/triage', async (req, res) => {
+  const { role, actorId } = getRoleFromReq(req);
+  try {
+    res.json(await triageFindingById(req.params.id, { role, actorId, status: req.body?.status, dismissedReason: req.body?.dismissedReason }));
+  } catch (e: any) {
+    return res.status(e?.status || 500).json({ error: e?.error || 'Internal error' });
+  }
 });
 
 vulnRouter.get('/vulns/list', async (_req, res) => {

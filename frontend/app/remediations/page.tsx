@@ -44,6 +44,12 @@ export default function RemediationsPage() {
   }, []);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [msg, setMsg] = useState("");
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [bulkRejectOpen, setBulkRejectOpen] = useState(false);
+  const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
+  // Bulk selection: ids of checked rows (page-scoped "select all" + per-row).
+  // Stale ids are harmless — the server reports them per item (404) in results.
+  const [selected, setSelected] = useState<Set<string>>(new Set());
   const [expanded, setExpanded] = useState<string | null>(null);
   // Mount gate: silentSecs derives from wall-clock Date.now() — SSR and
   // hydration would disagree (React #418). Pre-mount, assume not-silent.
@@ -117,13 +123,13 @@ export default function RemediationsPage() {
 
   // Esc closes the reject modal
   useEffect(() => {
-    if (!rejectTarget) return;
+    if (!rejectTarget && !bulkRejectOpen && !bulkDeleteOpen) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setRejectTarget(null);
+      if (e.key === "Escape") { setRejectTarget(null); setBulkRejectOpen(false); setBulkDeleteOpen(false); }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [rejectTarget]);
+  }, [rejectTarget, bulkRejectOpen, bulkDeleteOpen]);
 
   function flash(s: string) { setMsg(s); setTimeout(() => setMsg(""), 6000); }
 
@@ -162,6 +168,39 @@ export default function RemediationsPage() {
   function openReject(t: any) {
     setRejectTarget(t);
     setRejectReason("");
+  }
+
+  // Optimized batch op: ONE request for the whole selection (single HTTP
+  // round-trip; server applies per-item rules and reports each outcome).
+  async function bulkAct(verb: "approve" | "reject" | "delete", body: object = {}) {
+    const ids = [...selected];
+    if (!ids.length) return;
+    setBulkBusy(true);
+    try {
+      const res = await fetch(`${API}/remediations/bulk`, { method: "POST", headers: hdrs(), body: JSON.stringify({ ids, action: verb, ...body }) });
+      const j = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const err = typeof j.error === "string" ? j.error : JSON.stringify(j.error || res.status);
+        flash(`Bulk ${verb} failed: ${err}`);
+      } else {
+        const errs = (j.results || []).filter((r: any) => !r.ok);
+        flash(
+          j.failed
+            ? `Bulk ${verb}: ${j.ok} ok, ${j.failed} failed (${errs.slice(0, 2).map((r: any) => `${String(r.id).slice(-8)}: ${r.error}`).join("; ")})`
+            : `Bulk ${verb}: ${j.ok} ok`
+        );
+        setSelected(new Set());
+      }
+      await load();
+    } catch { flash("Network error"); }
+    setBulkBusy(false);
+  }
+
+  function confirmBulkReject() {
+    const reason = rejectReason.trim();
+    if (reason.length < 5) return;
+    setBulkRejectOpen(false);
+    bulkAct("reject", { reason });
   }
 
   function confirmReject() {
@@ -242,10 +281,32 @@ export default function RemediationsPage() {
               description={tasks.length ? "Pick another status tab above." : "Create one from the Findings queue or the dashboard Remediate button. New tasks land here as PENDING APPROVAL."} />
           ) : (
             <>
+            {selected.size > 0 && (
+              <div className="flex flex-wrap items-center gap-2 px-3 py-2 border-b border-[var(--border-default)] bg-[var(--bg-app)]">
+                <span className="mono text-2xs text-text-primary font-medium">{selected.size} selected</span>
+                {canAct ? (
+                  <>
+                    <Button variant="primary" loading={bulkBusy} onClick={() => bulkAct("approve")}>Approve</Button>
+                    <Button variant="secondary" onClick={() => { setRejectReason(""); setBulkRejectOpen(true); }}>Reject</Button>
+                    <Button variant="danger" onClick={() => setBulkDeleteOpen(true)}>Delete</Button>
+                  </>
+                ) : (
+                  <span title="Requires Operator role for bulk actions" className="mono text-2xs text-text-muted">Bulk actions need Operator role</span>
+                )}
+                <button onClick={() => setSelected(new Set())} className="mono text-2xs text-text-muted hover:text-text-primary underline">Clear</button>
+              </div>
+            )}
             <div className="overflow-auto max-h-[600px]">
               <table className="data-table">
                 <thead>
-                  <tr><th>Status</th><th>Action</th><th>Target</th><th>CVE</th><th>Device</th><th>Created</th><th>Actions</th></tr>
+                  <tr>
+                    <th><input type="checkbox" aria-label="Select all on page" checked={paged.length > 0 && paged.every((t: any) => selected.has(t.id))} onChange={(e) => {
+                      const next = new Set(selected);
+                      if (e.target.checked) paged.forEach((t: any) => next.add(t.id));
+                      else paged.forEach((t: any) => next.delete(t.id));
+                      setSelected(next);
+                    }} /></th>
+                    <th>Status</th><th>Action</th><th>Target</th><th>CVE</th><th>Device</th><th>Created</th><th>Actions</th></tr>
                 </thead>
                 <tbody>
                   {paged.map((t: any) => {
@@ -266,7 +327,12 @@ export default function RemediationsPage() {
                     const silentOver60 = (t.status === "dispatched" || t.status === "executing") && silentSecs > 60;
                     return (
                       <Fragment key={t.id}>
-                      <tr className="hover:bg-surface-hover">
+                      <tr className={`hover:bg-surface-hover ${selected.has(t.id) ? "bg-accent/5" : ""}`}>
+                        <td><input type="checkbox" aria-label={`Select task ${t.id}`} checked={selected.has(t.id)} onChange={(e) => {
+                          const next = new Set(selected);
+                          if (e.target.checked) next.add(t.id); else next.delete(t.id);
+                          setSelected(next);
+                        }} /></td>
                         <td>
                           {hasResult ? (
                             <button onClick={() => setExpanded(open ? null : t.id)} className="flex items-center gap-1.5" title="Toggle details">
@@ -347,7 +413,7 @@ export default function RemediationsPage() {
                               : "The command failed on the host.";
                         return (
                         <tr>
-                          <td colSpan={7} className="bg-[var(--bg-app)]">
+                          <td colSpan={8} className="bg-[var(--bg-app)]">
                             <div className="text-xs space-y-2 p-2">
                               {rj.rejected && (
                                 <div className="font-medium text-vermilion">
@@ -450,6 +516,52 @@ export default function RemediationsPage() {
               <div className="flex justify-end gap-2">
                 <Button variant="secondary" onClick={() => setRejectTarget(null)}>Cancel</Button>
                 <Button variant="primary" loading={busyId === rejectTarget.id + "reject"} onClick={confirmReject} disabled={rejectReason.trim().length < 5}>Reject task</Button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Bulk reject: one reason for the whole selection (audited per task) */}
+        {bulkRejectOpen && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onClick={() => setBulkRejectOpen(false)}>
+            <div onClick={e => e.stopPropagation()} className="bg-surface border border-[var(--border-default)] rounded-lg w-full max-w-md p-4 space-y-3" role="dialog" aria-label="Bulk reject reason">
+              <div className="flex justify-between items-center">
+                <h3 className="font-semibold text-text-primary">Reject {selected.size} task{selected.size === 1 ? "" : "s"}</h3>
+                <button onClick={() => setBulkRejectOpen(false)} className="text-text-muted hover:text-text-primary" aria-label="Close">✕</button>
+              </div>
+              <div>
+                <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Why are you rejecting these? (audited per task) *</label>
+                <textarea
+                  value={rejectReason}
+                  onChange={e => setRejectReason(e.target.value)}
+                  rows={3}
+                  placeholder="e.g. Superseded by change window CW-42"
+                  className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary placeholder:text-text-muted focus:border-accent outline-none resize-none"
+                />
+                <div className={`text-2xs mono mt-1 ${rejectReason.trim().length >= 5 ? "text-text-muted" : "text-vermilion"}`}>{rejectReason.trim().length}/5 min characters</div>
+              </div>
+              <div className="flex justify-end gap-2">
+                <Button variant="secondary" onClick={() => setBulkRejectOpen(false)}>Cancel</Button>
+                <Button variant="primary" loading={bulkBusy} onClick={confirmBulkReject} disabled={rejectReason.trim().length < 5}>Reject {selected.size}</Button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Bulk delete: terminal + pending tasks only; live ones are refused per item */}
+        {bulkDeleteOpen && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onClick={() => setBulkDeleteOpen(false)}>
+            <div onClick={e => e.stopPropagation()} className="bg-surface border border-[var(--border-default)] rounded-lg w-full max-w-md p-4 space-y-3" role="dialog" aria-label="Bulk delete confirm">
+              <div className="flex justify-between items-center">
+                <h3 className="font-semibold text-text-primary">Delete {selected.size} task{selected.size === 1 ? "" : "s"}?</h3>
+                <button onClick={() => setBulkDeleteOpen(false)} className="text-text-muted hover:text-text-primary" aria-label="Close">✕</button>
+              </div>
+              <div className="text-xs text-text-secondary">
+                Deleted tasks are removed from the queue (each deletion is audited). Live tasks — scheduled, dispatched, executing, or succeeded-awaiting-verify — are <span className="font-medium text-text-primary">refused individually</span>, never force-deleted.
+              </div>
+              <div className="flex justify-end gap-2">
+                <Button variant="secondary" onClick={() => setBulkDeleteOpen(false)}>Cancel</Button>
+                <Button variant="danger" loading={bulkBusy} onClick={() => { setBulkDeleteOpen(false); bulkAct("delete"); }}>Delete</Button>
               </div>
             </div>
           </div>
