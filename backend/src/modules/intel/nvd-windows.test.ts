@@ -62,6 +62,27 @@ describe("normalizeNvd", () => {
     expect(normalizeNvd(cve)).toEqual([]);
     expect(classifyNvdSkips(cve)).toEqual({ noFixed: 0, unversioned: 1 });
   });
+  it("emits whole-product rows for EOL legacy families (windows_7 has no version ranges in NVD)", () => {
+    const cve: any = {
+      id: "CVE-2099-70001",
+      descriptions: [{ lang: "en", value: "legacy windows 7 fixture" }],
+      metrics: { cvssMetricV31: [{ cvssData: { baseScore: 9.3 } }] },
+      references: [],
+      configurations: [{ nodes: [{ cpeMatch: [
+        { vulnerable: true, criteria: "cpe:2.3:o:microsoft:windows_7:-:*:*:*:*:*:*:*" },
+        { vulnerable: true, criteria: "cpe:2.3:o:microsoft:windows_7:-:*:*:*:*:*:x86:*" },
+        { vulnerable: true, criteria: "cpe:2.3:o:microsoft:windows_8:-:*:*:*:*:*:*:*" },
+      ] }] }],
+    };
+    const rows = normalizeNvd(cve);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].vuln.cveId).toBe("CVE-2099-70001");
+    expect(rows[0].patches).toEqual([
+      { os: "windows", pkg: "windows_7", fixedVersion: "*" },
+      { os: "windows", pkg: "windows_8", fixedVersion: "*" },
+    ]);
+    expect(classifyNvdSkips(cve)).toEqual({ noFixed: 0, unversioned: 0 });
+  });
   it("prefers V40 over V31/V30/V2 and handles V40-only items", () => {
     const rows = normalizeNvd((fixture as any).cves[2].cve);
     expect(rows).toHaveLength(1);

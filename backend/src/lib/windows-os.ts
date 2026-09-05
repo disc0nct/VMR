@@ -69,5 +69,9 @@ export function matchesWindowsPatch(
   if (!identity || !patch?.pkg || !patch?.fixedVersion) return false;
   const build = String(identity.fullBuild).split(".")[2] ?? "";
   if (String(patch.pkg).toLowerCase() !== windowsCpe(identity.product, identity.release, build)) return false;
+  // Whole-product match (fixedVersion "*"): NVD rows for EOL legacy families
+  // carry no version range — the product match itself IS the vulnerability
+  // (verified 2026-09-05: every windows_7 CVE in NVD has no EndExcluding).
+  if (String(patch.fixedVersion) === "*") return true;
   return isVersionLess(identity.fullBuild, patch.fixedVersion);
 }

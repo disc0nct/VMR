@@ -118,6 +118,15 @@ function isBareFamilyProduct(product: string): boolean {
   return product === "windows_10" || product === "windows_11";
 }
 
+// EOL legacy families: NVD rows for these products carry NO version ranges
+// (verified 2026-09-05: every windows_7 CVE in NVD has release=* or - and
+// zero EndExcluding/Including). NVD's own semantics for these are "all
+// versions of this product are affected" — so the importer emits whole-
+// product Patch rows with fixedVersion "*" and the evaluator matches any
+// host whose identity joins that pkg. KB remediation (msu catalog) remains
+// available separately.
+const LEGACY_FAMILY_PRODUCTS = new Set(["windows_7", "windows_8", "windows_8.1"]);
+
 function extractCvss(cve: any): number | undefined {
   const metrics = cve?.metrics ?? {};
   return (
@@ -153,7 +162,8 @@ export function normalizeNvd(cve: any): NormalizedWindowsCve[] {
   const cvss = extractCvss(cve);
   const description = extractDescription(cve);
   const advisoryUrl = extractAdvisoryUrl(cve);
-  const out: NormalizedWindowsCve[] = [];
+  const vuln = { cveId, cvss, description, advisoryUrl };
+  const patches: WindowsPatchRow[] = [];
   for (const m of eachWindowsMatch(cve)) {
     if (!isVersionedRelease(m.release)) {
       // Real NVD rows bake the release into the product
@@ -162,20 +172,34 @@ export function normalizeNvd(cve: any): NormalizedWindowsCve[] {
       // (windows_10 / windows_11 with * / -) carry no release, so they stay
       // skipped + counted as unversioned.
       if (!isBareFamilyProduct(m.product) && m.fixed) {
-        out.push({
-          vuln: { cveId, cvss, description, advisoryUrl },
-          patches: [{ os: "windows", pkg: m.product, fixedVersion: m.fixed }],
-        });
+        patches.push({ os: "windows", pkg: m.product, fixedVersion: m.fixed });
+      } else if (LEGACY_FAMILY_PRODUCTS.has(m.product)) {
+        // EOL legacy families (windows_7 / windows_8 / windows_8.1): NVD rows
+        // for these carry NO version range at all (verified 2026-09-05 —
+        // every windows_7 CVE has release=* and no EndExcluding/Including).
+        // NVD's own semantics are "all versions of this product are
+        // affected". fixedVersion "*" marks a whole-product match: the
+        // evaluator flags any host whose identity joins this pkg, no build
+        // comparison possible or needed. KB remediation remains available
+        // separately via the msu catalog.
+        patches.push({ os: "windows", pkg: m.product, fixedVersion: "*" });
       }
       continue;
     }
     if (!m.fixed) continue;
-    out.push({
-      vuln: { cveId, cvss, description, advisoryUrl },
-      patches: [{ os: "windows", pkg: m.product, fixedVersion: m.fixed }],
-    });
+    patches.push({ os: "windows", pkg: m.product, fixedVersion: m.fixed });
   }
-  return out;
+  if (!patches.length) return [];
+  // Dedupe identical (pkg, fixedVersion) rows (same CPE often appears once
+  // per arch: x64/x86/arm64).
+  const seen = new Set<string>();
+  const unique = patches.filter((p) => {
+    const k = p.pkg + "|" + p.fixedVersion;
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+  return [{ vuln, patches: unique }];
 }
 
 export function classifyNvdSkips(cve: any): NvdSkipCounts {
@@ -184,6 +208,7 @@ export function classifyNvdSkips(cve: any): NvdSkipCounts {
     if (!isVersionedRelease(m.release)) {
       // Mirrors normalizeNvd: emitted verbatim-product rows are not skips.
       if (!isBareFamilyProduct(m.product) && m.fixed) continue;
+      if (LEGACY_FAMILY_PRODUCTS.has(m.product)) continue;
       counts.unversioned++;
       continue;
     }
