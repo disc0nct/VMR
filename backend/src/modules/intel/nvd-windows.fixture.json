@@ -1,0 +1,82 @@
+{
+  "resultsPerPage": 2,
+  "startIndex": 0,
+  "totalResults": 2,
+  "cves": [
+    {
+      "cve": {
+        "id": "CVE-2099-88888",
+        "descriptions": [
+          { "lang": "en", "value": "A fictional elevation-of-privilege flaw in Windows 10 Version 1507 (fixture only, reserved CVE-2099 namespace)." }
+        ],
+        "metrics": {
+          "cvssMetricV31": [{ "cvssData": { "baseScore": 9.8 } }]
+        },
+        "references": [
+          { "url": "https://msrc.microsoft.com/update-guide/vulnerability/CVE-2099-88888" },
+          { "url": "https://example.com/analysis/CVE-2099-88888" }
+        ],
+        "configurations": [
+          {
+            "nodes": [
+              {
+                "cpeMatch": [
+                  {
+                    "vulnerable": true,
+                    "criteria": "cpe:2.3:o:microsoft:windows_10:1507:*:*:*:*:*:x64:*",
+                    "versionEndExcluding": "10.0.10240.19829"
+                  },
+                  {
+                    "vulnerable": true,
+                    "criteria": "cpe:2.3:o:linux:linux_kernel:*:*:*:*:*:*:x64:*",
+                    "versionEndExcluding": "6.1.2"
+                  },
+                  {
+                    "vulnerable": true,
+                    "criteria": "cpe:2.3:o:microsoft:windows_10:1507:*:*:*:*:*:x86:*"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "cve": {
+        "id": "CVE-2099-99999",
+        "descriptions": [
+          { "lang": "en", "value": "A fictional Windows 11 flaw with no fixed build published yet (fixture only, reserved CVE-2099 namespace)." }
+        ],
+        "metrics": {
+          "cvssMetricV31": [{ "cvssData": { "baseScore": 5.5 } }]
+        },
+        "references": [{ "url": "https://example.com/analysis/CVE-2099-99999" }],
+        "configurations": [
+          {
+            "nodes": [
+              {
+                "cpeMatch": [
+                  {
+                    "vulnerable": true,
+                    "criteria": "cpe:2.3:o:microsoft:windows_11:22h2:*:*:*:*:*:x64:*"
+                  },
+                  {
+                    "vulnerable": true,
+                    "criteria": "cpe:2.3:o:microsoft:windows_11:*:*:*:*:*:*:x64:*",
+                    "versionEndExcluding": "10.0.22631.9999"
+                  },
+                  {
+                    "vulnerable": false,
+                    "criteria": "cpe:2.3:o:microsoft:windows_11:22h2:*:*:*:*:*:x64:*",
+                    "versionEndExcluding": "10.0.22631.9999"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

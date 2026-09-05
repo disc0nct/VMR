@@ -13,7 +13,8 @@
     "prisma:generate": "prisma generate",
     "prisma:migrate": "prisma migrate dev",
     "seed": "tsx src/seed.ts",
-    "seed:lifecycle": "tsx scripts/seed-lifecycle.ts"
+    "seed:lifecycle": "tsx scripts/seed-lifecycle.ts",
+    "intel:windows": "tsx scripts/sync-windows-cves.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1120.0",
