@@ -308,7 +308,7 @@ export function SeverityMix({ findings }: { findings?: any[] }) {
                 tick numbers outside the container and they disappear. */}
             <BarChart data={bands} margin={{ top: 16, right: 4, bottom: 0, left: 0 }}>
               <XAxis dataKey="name" tick={{ fontSize: 11, fill: "#9ca3af" }} axisLine={false} tickLine={false} />
-              <YAxis allowDecimals={false} tick={{ fontSize: 11, fill: "#9ca3af" }} axisLine={false} tickLine={false} width={28} />
+              <YAxis allowDecimals={false} tick={{ fontSize: 11, fill: "#9ca3af" }} axisLine={false} tickLine={false} width={40} />
               <Tooltip contentStyle={{ background: "var(--bg-surface)", border: "1px solid var(--border-default)", fontSize: 12 }} />
               <Bar dataKey="count" radius={[4, 4, 0, 0]} cursor="pointer" onClick={(d: any) => { const name = d?.name ?? d?.payload?.name; if (name) router.push(`/findings?severity=${encodeURIComponent(name)}`); }}>
                 <LabelList dataKey="count" position="top" style={{ fontSize: 11, fill: "#9ca3af" }} />
