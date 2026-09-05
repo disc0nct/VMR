@@ -59,8 +59,13 @@ $DataDirJson = $DataDir.Replace('\\', '\\\\')  # JSON-escape backslashes: C:\Pro
 $ConfigJson = '{ "serverUrl": "' + $ServerUrl + '", "serverUrls": ' + $ServerFailover + ', "enrollToken": "' + $Token + '", "dataDir": "' + $DataDirJson + '", "serverPubKey": "' + $OldPub + '" }'
 Set-Content -Path "$DataDir\\config.json" -Value $ConfigJson -Encoding Ascii
 
-# 3. Install as Windows service (the agent auto-enrolls on first boot using the token)
+# 3. Install as Windows service (the agent auto-enrolls on first boot using the token).
+# Guard: with ErrorActionPreference=Stop, any stderr line the agent writes (debug
+# output) becomes a TERMINATING NativeCommandError under 2>&1 — run the native
+# call with Continue restored locally, then decide on $LASTEXITCODE.
 Write-Host "[2/4] Installing service..." -ForegroundColor Yellow
+$PrevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
 & "$DataDir\\vmr-agent.exe" -svc install -config "$DataDir\\config.json" -server $ServerUrl -token $Token 2>&1 | Out-Null
 if ($LASTEXITCODE -ne 0) {
   # Fallback: scheduled task
@@ -72,6 +77,7 @@ if ($LASTEXITCODE -ne 0) {
 } else {
   Write-Host "      OK (auto-start on boot)" -ForegroundColor Green
 }
+$ErrorActionPreference = $PrevEap
 
 Write-Host "[3/4] Waiting for enrollment + first scan..." -ForegroundColor Yellow
 Start-Sleep -Seconds 10
@@ -324,16 +330,21 @@ $ConfigJson = '{ "serverUrl": "' + $ServerUrl + '", "serverUrls": ' + $ServerFai
 Set-Content -Path "$DataDir\\config.json" -Value $ConfigJson -Encoding Ascii
 
 # 3. Install as Windows service (x/sys svc works on Win7). Fallback: schtasks
-# (PS2.0/Win7 has no ScheduledTasks module).
+# (PS2.0/Win7 has no ScheduledTasks module). Guard: with ErrorActionPreference=Stop,
+# PS2.0 turns every native stderr line (agent debug output) into a TERMINATING
+# error under 2>&1 - so run the native calls with Continue restored locally.
 Write-Host "[2/4] Installing service..." -ForegroundColor Yellow
+$PrevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
 & "$DataDir\\vmr-agent.exe" -svc install -config "$DataDir\\config.json" -server $ServerUrl -token $Token 2>&1 | Out-Null
 if ($LASTEXITCODE -ne 0) {
   Write-Host "      Service install failed, using scheduled task" -ForegroundColor Yellow
-  schtasks /Create /F /SC ONLOGON /RL HIGHEST /TN "VMR Agent" /TR "$DataDir\\vmr-agent.exe -config $DataDir\\config.json -server $ServerUrl -token $Token" | Out-Null
+  schtasks /Create /F /SC ONLOGON /RL HIGHEST /TN "VMR Agent" /TR "$DataDir\\vmr-agent.exe -config $DataDir\\config.json -server $ServerUrl -token $Token" 2>&1 | Out-Null
   Start-Process -FilePath "$DataDir\\vmr-agent.exe" -ArgumentList "-config","$DataDir\\config.json","-server",$ServerUrl,"-token",$Token -WindowStyle Hidden
 } else {
   Write-Host "      OK (auto-start on boot)" -ForegroundColor Green
 }
+$ErrorActionPreference = $PrevEap
 
 Write-Host "[3/4] Waiting for enrollment + first scan..." -ForegroundColor Yellow
 Start-Sleep -Seconds 10

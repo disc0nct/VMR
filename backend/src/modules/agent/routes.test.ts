@@ -36,6 +36,8 @@ describe("agent install + heartbeat failover contract", () => {
     // would emit an invalid \P escape and the agent falls back to defaults.
     expect(r.text).toContain("$DataDir.Replace('\\', '\\\\')");
     expect(r.text).toContain('"dataDir": "\' + $DataDirJson + \'"');
+    // stderr-terminating guard: agent debug output on stderr must not abort the script
+    expect(r.text).toContain('$ErrorActionPreference = "Continue"');
   });
 
   it("install-win7.ps1 is PowerShell 2.0 compatible (no PS3+ cmdlets/syntax) and downloads the win7 artifact", async () => {
@@ -57,6 +59,8 @@ describe("agent install + heartbeat failover contract", () => {
     // dataDir JSON-escaping guard (same corruption as the modern installer had)
     expect(r.text).toContain("$DataDir.Replace('\\', '\\\\')");
     expect(r.text).toContain('"dataDir": "\' + $DataDirJson + \'"');
+    // stderr-terminating guard (PS2.0: native stderr + EAP Stop = script abort)
+    expect(r.text).toContain('$ErrorActionPreference = "Continue"');
   });
 
   it("downloads list exposes the win7 artifact separately from the modern one", async () => {
