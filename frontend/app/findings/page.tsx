@@ -285,6 +285,7 @@ export default function FindingsPage() {  const auth = useAuth();
   const selSwVersion = selSw?.version || selected?.evidenceJson?.version || "—";
   const selSwInstalled = selSw?.installed || selSwVersion;
   const selSwFixed = selSw?.fixed || selSw?.fixedVersion || selected?.vulnerability?.fixedVersion || "—";
+  const selOs = selected?.evidenceJson?.os || null;
   const selRiskColor = selected
     ? (selected.riskScore >= 90 ? "text-vermilion" : selected.riskScore >= 70 ? "text-amber-600 dark:text-amber-400" : "text-teal-600 dark:text-teal-400")
     : "";
@@ -527,13 +528,17 @@ export default function FindingsPage() {  const auth = useAuth();
                                ) : (
                                  <span title="Requires Analyst+" className="inline-flex"><Button variant="ghost" disabled>Triage</Button></span>
                                )}
-                               {canRemediate ? (
-                                 <Button variant="ghost" onClick={() => handleRemediate(f)} title={`Queue a ${f.vulnerability?.fixedVersion?.startsWith("KB") ? "patch" : "package update"} for approval`}>
-                                   Remediate
-                                 </Button>
-                               ) : (
-                                 <span title="Requires Operator+" className="inline-flex"><Button variant="ghost" disabled>Remediate</Button></span>
-                               )}
+                                {f?.evidenceJson?.os ? (
+                                  <Button variant="ghost" disabled title="OS upgrade required — use OS replacement, ESU, or a rebuilt image; package update cannot fix an OS build">
+                                    OS upgrade
+                                  </Button>
+                                ) : canRemediate ? (
+                                  <Button variant="ghost" onClick={() => handleRemediate(f)} title={`Queue a ${f.vulnerability?.fixedVersion?.startsWith("KB") ? "patch" : "package update"} for approval`}>
+                                    Remediate
+                                  </Button>
+                                ) : (
+                                  <span title="Requires Operator+" className="inline-flex"><Button variant="ghost" disabled>Remediate</Button></span>
+                                )}
                                <Link href={`/devices/${f.deviceId}#evidence`} className="text-xs text-accent hover:underline px-2 py-1">Evidence</Link>
                              </div>
                            </td>
@@ -625,6 +630,11 @@ export default function FindingsPage() {  const auth = useAuth();
                 <div><span className="text-text-muted">installed: </span><span className="text-text-primary">{selSwInstalled}</span></div>
                 <div><span className="text-text-muted">fixed: </span><span className="text-text-primary">{selSwFixed}</span></div>
               </div>
+              {selOs && (
+                <div className="mono text-2xs text-text-secondary">
+                  OS build: {selOs.product} {selOs.release} — installed {selOs.fullBuild}, fixed in {selOs.fixedBuild} (source: {selOs.source || "nvd"})
+                </div>
+              )}
               <div className="mono text-xs text-text-muted space-y-1">
                 <div>firstSeen: {selected.firstSeen ? new Date(selected.firstSeen).toLocaleString() : "—"}</div>
                 <div>lastSeen: {selected.lastSeen ? new Date(selected.lastSeen).toLocaleString() : "—"}</div>
@@ -635,7 +645,9 @@ export default function FindingsPage() {  const auth = useAuth();
                 ) : (
                   <span title="Requires Analyst+"><Button variant="primary" disabled>Triage</Button></span>
                 )}
-                {canRemediate ? (
+                {selected?.evidenceJson?.os ? (
+                  <Button variant="secondary" disabled title="OS upgrade required — use OS replacement, ESU, or a rebuilt image; package update cannot fix an OS build">OS upgrade</Button>
+                ) : canRemediate ? (
                   <Button variant="secondary" onClick={() => handleRemediate(selected)}>Remediate</Button>
                 ) : (
                   <span title="Requires Operator+"><Button variant="secondary" disabled>Remediate</Button></span>

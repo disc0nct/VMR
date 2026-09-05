@@ -198,7 +198,7 @@ export default function DevicePage() {
 
   // Remediation target: operator picks which finding (dropdown, default first).
   // Actionable (open) findings first; fall back to the full list.
-  const remOptions = findings.filter((f: any) => !["dismissed", "verified", "verified_fixed"].includes(f.status));
+  const remOptions = findings.filter((f: any) => !["dismissed", "verified", "verified_fixed"].includes(f.status) && !(f?.evidenceJson?.os));
   const remList = remOptions.length ? remOptions : findings;
   const remTarget = remList.find((f: any) => f.id === remFindingId) || remList[0];
 
