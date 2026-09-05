@@ -71,3 +71,50 @@ describe("agent install + heartbeat failover contract", () => {
     expect(names).toContain("vmr-agent-windows-amd64.exe");
   });
 });
+
+describe("GET /api/v1/agent/msu/:kb (KB catalog)", () => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  // Anchor to THIS file's location (vitest cwd is the repo root, not backend/):
+  // backend/src/modules/agent -> 4x up = repo root -> agent/dist.
+  const distDir = path.resolve(path.dirname(require("node:url").fileURLToPath(import.meta.url)), "../../../..", "agent", "dist");
+  const msuDir = path.join(distDir, "msu");
+  const catalogPath = path.join(distDir, "msu-catalog.json");
+  const msuPath = path.join(msuDir, "test-kb-fixture.msu");
+
+  it("404s with the known-KB list when the KB is not cached", async () => {
+    const r = await request(app).get("/api/v1/agent/msu/0000000");
+    expect(r.status).toBe(404);
+    expect(r.body.error).toContain("KB 0000000 not in catalog");
+  });
+
+  it("serves a catalogued msu with hash headers", async () => {
+    // Fixture: write a placeholder catalog + msu (into the msu/ subdir the
+    // route serves from), clean up after.
+    fs.mkdirSync(msuDir, { recursive: true });
+    fs.writeFileSync(msuPath, "MSU-FIXTURE-BYTES");
+    fs.writeFileSync(catalogPath, JSON.stringify({
+      "9999999": { file: "test-kb-fixture.msu", sha256: require("node:crypto").createHash("sha256").update("MSU-FIXTURE-BYTES").digest("hex") },
+    }));
+    try {
+      const r = await request(app).get("/api/v1/agent/msu/KB9999999");
+      expect(r.status).toBe(200);
+      expect(r.headers["x-msu-sha256"]).toBe(require("node:crypto").createHash("sha256").update("MSU-FIXTURE-BYTES").digest("hex"));
+      expect(Buffer.from(r.body).toString()).toBe("MSU-FIXTURE-BYTES");
+    } finally {
+      fs.rmSync(msuPath, { force: true });
+      fs.rmSync(catalogPath, { force: true });
+    }
+  });
+
+  it("404s when a catalogued KBs file is missing on disk", async () => {
+    fs.writeFileSync(catalogPath, JSON.stringify({ "8888888": { file: "missing-file.msu" } }));
+    try {
+      const r = await request(app).get("/api/v1/agent/msu/8888888");
+      expect(r.status).toBe(404);
+      expect(r.body.error).toContain("not cached on disk");
+    } finally {
+      fs.rmSync(catalogPath, { force: true });
+    }
+  });
+});

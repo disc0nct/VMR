@@ -1257,7 +1257,7 @@ func execute(cfg Config, deviceID, action string, params map[string]interface{},
 	} else {
 		switch runtime.GOOS {
 		case "windows":
-			stdout, exitCode = execWindows(action, pkg, kb, name, svc, regKey, regValue, regData, regType, port, dirFW, script, params)
+			stdout, exitCode = execWindows(cfg.DataDir, action, pkg, kb, name, svc, regKey, regValue, regData, regType, port, dirFW, script, params)
 		default: // linux
 			stdout, exitCode = execLinux(action, pkg, name, svc, port, script, params)
 		}
@@ -1388,20 +1388,92 @@ func isStubIdentity(deviceID string) bool {
 	return deviceID == "" || strings.HasPrefix(deviceID, "dev_stub")
 }
 
-func execWindows(action, pkg, kb, name, svc, regKey, regValue, regData, regType, port, dirFW, script string, params map[string]interface{}) (string, int) {
+// downloadAndVerifyMsu fetches a KB installer from the VMR server (or any
+// URL the task carries), staging it into the agent data dir. The SHA-256
+// from the signed task params must match — the server is the only trust
+// anchor, same model as the agent binary itself.
+func downloadAndVerifyMsu(dataDir, kb, url, shaHex string) error {
+	tmp := filepath.Join(dataDir, fmt.Sprintf("kb-%s.download", strings.TrimPrefix(strings.ToLower(kb), "kb")))
+	if err := httpDownloadFile(tmp, url, 10*time.Minute); err != nil {
+		os.Remove(tmp)
+		return fmt.Errorf("msu download failed: %w", err)
+	}
+	if shaHex != "" {
+		b, err := os.ReadFile(tmp)
+		if err != nil {
+			os.Remove(tmp)
+			return err
+		}
+		sum := sha256.Sum256(b)
+		got := hex.EncodeToString(sum[:])
+		if got != strings.ToLower(shaHex) {
+			os.Remove(tmp)
+			return fmt.Errorf("msu sha256 mismatch: want %s got %s", strings.ToLower(shaHex), got)
+		}
+	}
+	staged := filepath.Join(dataDir, fmt.Sprintf("kb-%s.msu", strings.TrimPrefix(strings.ToLower(kb), "kb")))
+	if err := os.Rename(tmp, staged); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// wusaExitCode normalizes installer exit codes: 0 = installed, 3010 =
+// installed + reboot required (still a success — rebooting fleet hosts is the
+// operator's call). Anything else is a failure.
+func wusaExitCode(code int) (int, string) {
+	if code == 3010 {
+		return 0, "installed successfully — REBOOT REQUIRED (exit 3010)"
+	}
+	return code, ""
+}
+
+func execWindows(dataDir string, action, pkg, kb, name, svc, regKey, regValue, regData, regType, port, dirFW, script string, params map[string]interface{}) (string, int) {
 	switch action {
 	case "patch_install":
 		if kb == "" {
 			return "patch_install requires kb param", 1
 		}
-		// Try PSWindowsUpdate (real updates) then wusa fallback
+		// Order: staged .msu (absolute path) -> msuUrl download -> legacy
+		// PSWindowsUpdate -> bare `wusa /kb:` (which can only UNINSTALL — kept
+		// as the last resort so old behavior never changes shape).
+		msuPath, _ := params["msuPath"].(string)
+		msuURL, _ := params["msuUrl"].(string)
+		shaHex, _ := params["msuSha256"].(string)
+		runWusaFile := func(msu string) (string, int) {
+			out, code := runCmd(30*time.Minute, "wusa", msu, "/quiet", "/norestart")
+			norm, note := wusaExitCode(code)
+			if note != "" {
+				out = out + "\n" + note
+			}
+			return out, norm
+		}
+		if msuPath != "" {
+			return runWusaFile(msuPath)
+		}
+		if msuURL != "" {
+			if derr := downloadAndVerifyMsu(dataDir, kb, msuURL, shaHex); derr != nil {
+				return fmt.Sprintf("patch_install via msuUrl failed: %v — KB %s not installed", derr, kb), 1
+			}
+			return runWusaFile(filepath.Join(dataDir, fmt.Sprintf("kb-%s.msu", strings.TrimPrefix(strings.ToLower(kb), "kb"))))
+		}
+		// Legacy fallbacks for tasks without msu params (older servers).
 		out, code := runCmd(30*time.Minute, "powershell", "-NoProfile", "-Command",
 			fmt.Sprintf("if (Get-Module -ListAvailable PSWindowsUpdate) { Install-WindowsUpdate -KBArticleID %s -AcceptAll -AutoReboot:$false } else { wusa /quiet /norestart %s }", kb, "/kb:"+strings.TrimPrefix(strings.ToLower(kb), "kb")))
 		if code != 0 {
 			out2, code2 := runCmd(30*time.Minute, "wusa", "/quiet", "/norestart", "/kb:"+strings.TrimPrefix(strings.TrimPrefix(strings.ToLower(kb), "kb"), ":"))
-			return out + "\n" + out2, code2
+			norm, note := wusaExitCode(code2)
+			if note != "" {
+				out2 = out2 + "\n" + note
+			}
+			return out + "\n" + out2, norm
 		}
-		return out, code
+		norm, note := wusaExitCode(code)
+		if note != "" {
+			out = out + "\n" + note
+		}
+		return out, norm
 	case "pkg_update", "software_remove":
 		if name == "" {
 			name = pkg

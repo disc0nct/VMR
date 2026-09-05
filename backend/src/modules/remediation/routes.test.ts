@@ -362,3 +362,54 @@ describe("POST /api/v1/remediations/bulk (optimized batch ops)", () => {
     expect((await request(app).post("/api/v1/remediations/bulk").set("Authorization", op()).send({ ids: ["nope"], action: "reject", reason: "long enough reason here" })).status).toBe(200);
   });
 });
+
+describe("KB catalog stamping + wusa-exit verification", () => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const distDir = path.resolve(path.dirname(require("node:url").fileURLToPath(import.meta.url)), "../../../..", "agent", "dist");
+  const catalogPath = path.join(distDir, "msu-catalog.json");
+
+  it("stamps msuUrl+sha256 into patch_install params when the KB is catalogued", async () => {
+    if (!(await isDbAvailable())) return;
+    const crypto = require("node:crypto");
+    const sha = crypto.createHash("sha256").update("MSU-TEST-BYTES").digest("hex");
+    fs.writeFileSync(catalogPath, JSON.stringify({ "7777777": { file: "KB7777777.msu", sha256: sha } }));
+    const { tenant, dev } = await createDevice("rt-msu-" + uid());
+    const { vuln, finding } = await createVulnFinding(dev.id, (tenant as any).id, "M");
+    try {
+      const c = await request(app).post("/api/v1/remediations").set("Authorization", op()).send({
+        deviceId: dev.id, findingId: finding.id, action: "patch_install", params: { kb: "KB7777777" },
+      });
+      expect(c.status).toBe(201);
+      expect(c.body.task.paramsJson.msuUrl).toContain("/api/v1/agent/msu/7777777");
+      expect(c.body.task.paramsJson.msuSha256).toBe(sha);
+    } finally {
+      fs.rmSync(catalogPath, { force: true });
+      await cleanup({ deviceId: dev.id, vulnIds: [vuln.id] });
+    }
+  });
+
+  it("verifies a KB patch_install from the wusa exit code (0 or 3010)", async () => {
+    if (!(await isDbAvailable())) return;
+    const { tenant, dev } = await createDevice("rt-kb-verify-" + uid());
+    const { vuln, finding } = await createVulnFinding(dev.id, (tenant as any).id, "V");
+    try {
+      const c = await request(app).post("/api/v1/remediations").set("Authorization", op()).send({
+        deviceId: dev.id, findingId: finding.id, action: "patch_install", params: { kb: "KB4012212" },
+      });
+      const taskId = c.body.task.id;
+      await request(app).post(`/api/v1/remediations/${taskId}/approve`).set("Authorization", op()).send({});
+      await request(app).post(`/api/v1/remediations/${taskId}/schedule`).set("Authorization", op()).send({ windowId: "immediate" });
+      const good = await request(app).post(`/api/v1/remediations/${taskId}/result`).set("Authorization", op()).send({
+        exitCode: 3010, stdout: "wusa: installation complete, reboot required",
+      });
+      expect(good.status).toBe(200);
+      const ver = await request(app).post(`/api/v1/remediations/${taskId}/verify`).set("Authorization", op()).send({});
+      expect(ver.status).toBe(200);
+      expect(ver.body.verified).toBe(true);
+      expect(ver.body.evidence.method).toBe("wusa-exit-code");
+    } finally {
+      await cleanup({ deviceId: dev.id, vulnIds: [vuln.id] });
+    }
+  });
+});

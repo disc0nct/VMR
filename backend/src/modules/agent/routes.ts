@@ -439,6 +439,43 @@ agentRouter.get('/downloads', (_req, res) => {
   res.json({ downloads: avail, install: { windows: '/api/v1/agent/install.ps1?token=…', linux: '/api/v1/agent/install.sh?token=…' } });
 });
 
+// KB .msu catalog: operators drop Windows Update Standalone Installers into
+// agent/dist/msu/ and list them in agent/dist/msu-catalog.json
+// ({ "<KB number>": { "file": "<name>.msu", "sha256": "<hex>" } }). Agents
+// running patch_install fetch them here and install via
+// `wusa <file> /quiet /norestart` — the only reliable KB-install path on
+// legacy Windows (bare `wusa /kb:` only works for UNinstall).
+const MSU_DIR = path.join(DIST_DIR, 'msu');
+
+export function loadMsuCatalog(): Record<string, { file: string; sha256?: string }> {
+  try {
+    const raw = fs.readFileSync(path.join(DIST_DIR, 'msu-catalog.json'), 'utf8');
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+agentRouter.get('/msu/:kb', (req, res) => {
+  const kb = String(req.params.kb || '').replace(/^kb/i, '').replace(/\D/g, '');
+  if (!kb) return res.status(400).json({ error: 'KB number required' });
+  const catalog = loadMsuCatalog();
+  const entry = catalog[kb];
+  if (!entry?.file) {
+    const known = Object.keys(catalog).map((k) => `KB${k}`);
+    return res.status(404).json({ error: `KB ${kb} not in catalog`, known });
+  }
+  const file = path.join(MSU_DIR, entry.file);
+  if (!fs.existsSync(file)) {
+    return res.status(404).json({ error: `KB ${kb} catalogued but not cached on disk: ${entry.file}` });
+  }
+  if (entry.sha256) res.setHeader('X-MSU-SHA256', entry.sha256);
+  res.setHeader('Content-Type', 'application/octet-stream');
+  res.setHeader('Content-Disposition', `attachment; filename="${entry.file}"`);
+  return res.sendFile(file);
+});
+
 // Health for agent
 agentRouter.get('/health', (req, res) => {
   res.json({ status: 'ok', enroll: '/api/v1/enroll', install: { windows: '/api/v1/agent/install.ps1', linux: '/api/v1/agent/install.sh' } });

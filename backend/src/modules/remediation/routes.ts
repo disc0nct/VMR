@@ -10,6 +10,7 @@ import { pickSoftwareRow } from '../../lib/auto-verify.js';
 import { runPrecheck } from './precheck.js';
 import { buildRollbackParams } from './validation.js';
 import { evaluateApproval } from './approval.js';
+import { resolveServerUrl } from '../../lib/net.js';
 import { checkIdempotency, storeIdempotency, getIdempotencyKeyFromReq } from '../../lib/idempotency.js';
 
 export const remediationRouter = Router();
@@ -150,6 +151,21 @@ remediationRouter.post('/', async (req, res) => {
   }
   const payloadHash = hashPayload(params);
   const signature = signCommand(payloadHash); // real Ed25519 — agent can verify against server pubkey
+  // KB catalog stamping: a patch_install with a cached .msu gets msuUrl +
+  // msuSha256 baked into the signed params, so the agent can download and
+  // `wusa <file> /quiet /norestart` it (bare `wusa /kb:` cannot INSTALL).
+  if (action === 'patch_install' && params?.kb) {
+    try {
+      const { loadMsuCatalog } = await import('../agent/routes.js');
+      const kbNum = String(params.kb).replace(/^kb/i, '').replace(/\D/g, '');
+      const entry = loadMsuCatalog()[kbNum];
+      if (entry?.file) {
+        const origin = resolveServerUrl(req).replace(/\/$/, '');
+        params.msuUrl = `${origin}/api/v1/agent/msu/${kbNum}`;
+        if (entry.sha256) params.msuSha256 = entry.sha256;
+      }
+    } catch { /* catalog unavailable — legacy fallback path still applies */ }
+  }
   const data = await withDb(async () => {
     const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
     const tenantId = tenant?.id || 't_default';
@@ -612,7 +628,11 @@ remediationRouter.post('/:id/result', async (req, res) => {
     finalSig = attestationSig;
   }
   const resultJson = { exitCode, stdout, preHash: finalPreHash, postHash: finalPostHash, attestationSig: finalSig, attestation, receivedAt: new Date().toISOString() };
-  const status = exitCode === 0 ? 'success' : 'failed';
+  // wusa exit 3010 = installed + reboot required — a SUCCESS for OS patching
+  // (auto-rebooting fleet hosts is not the platform's call; operators reboot).
+  const rebootRequired = exitCode === 3010;
+  const status = (exitCode === 0 || rebootRequired) ? 'success' : 'failed';
+  if (rebootRequired) resultJson.rebootRequired = true;
   const updated = await updateTask(task.id, where, { resultJson, status });
   audit(status === 'success' ? 'remediation.succeeded' : 'remediation.failed', task.id, { exitCode, preHash: finalPreHash });
   dispatch(status === 'success' ? 'remediation.succeeded' : 'remediation.failed', { task: updated });
@@ -774,6 +794,26 @@ remediationRouter.post('/:id/verify', async (req, res) => {
     findingRecord = finding;
     evidence.cve = finding.vulnerability.cveId;
     const parsedParams = parseJsonField(task.paramsJson) || {};
+    // KB patch_install verification: OS KB tasks have no Software row to
+    // re-correlate — the agent's wusa exit code IS the device evidence
+    // (0 = installed, 3010 = installed + reboot required). Everything else
+    // (non-zero exit) stays unverified.
+    if (task.action === 'patch_install' && parsedParams.kb) {
+      const rj = parseJsonField(task.resultJson) || {};
+      const exit = Number(rj.exitCode);
+      if (exit === 0 || exit === 3010) {
+        verified = true;
+        evidence.method = 'wusa-exit-code';
+        evidence.exitCode = exit;
+        evidence.kb = String(parsedParams.kb);
+        evidence.rebootRequired = exit === 3010;
+        return { verified, finding: findingRecord };
+      }
+      evidence.method = 'wusa-exit-code';
+      evidence.exitCode = exit;
+      evidence.kb = String(parsedParams.kb);
+      return { verified: false, finding: findingRecord };
+    }
     const targetVersion = parsedParams.targetVersion || finding.vulnerability.fixedVersion;
     const pkgName: string = parsedParams.pkg || parsedParams.name || '';
     // Check current software version on device — semantic compare, EXACT name
