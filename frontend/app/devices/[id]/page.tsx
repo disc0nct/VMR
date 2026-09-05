@@ -197,9 +197,10 @@ export default function DevicePage() {
   }
 
   // Remediation target: operator picks which finding (dropdown, default first).
-  // Actionable (open) findings first; fall back to the full list.
+  // Actionable (open, non-OS) findings first; fall back to the full list minus
+  // OS findings (a pkg_update task can never fix an OS build).
   const remOptions = findings.filter((f: any) => !["dismissed", "verified", "verified_fixed"].includes(f.status) && !(f?.evidenceJson?.os));
-  const remList = remOptions.length ? remOptions : findings;
+  const remList = remOptions.length ? remOptions : findings.filter((f: any) => !(f?.evidenceJson?.os));
   const remTarget = remList.find((f: any) => f.id === remFindingId) || remList[0];
 
   async function handleRemediate() {
