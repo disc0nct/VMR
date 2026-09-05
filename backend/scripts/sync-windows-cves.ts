@@ -38,6 +38,15 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+// Timestamp (ms epoch) of the last NVD request start; 0 = none yet.
+let lastNvdRequestAt = 0;
+
+async function paceNvdRequests(): Promise<void> {
+  const wait = Math.max(0, PAGE_DELAY_MS - (Date.now() - lastNvdRequestAt));
+  if (wait > 0) await sleep(wait);
+  lastNvdRequestAt = Date.now();
+}
+
 function toDate(v: string | null | undefined): Date | null {
   if (!v) return null;
   const d = new Date(v);
@@ -45,6 +54,14 @@ function toDate(v: string | null | undefined): Date | null {
 }
 
 async function fetchPageWithRetry(cpe: string, startIndex: number, apiKey?: string): Promise<any> {
+  // Global NVD rate-limit pacing: minimum 6s between the START of any two NVD
+  // requests (5 req/30s unauthenticated). The per-family pagination sleep
+  // cannot cover the cross-family boundary (family N+1's first request would
+  // otherwise fire immediately after family N's last one and risk HTTP 429),
+  // so every logical page request paces itself here. This no-ops when the
+  // caller already slept (elapsed >= 6s); retry backoff below keeps attempts
+  // spaced on top of it.
+  await paceNvdRequests();
   let lastErr: unknown;
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     try {
@@ -101,8 +118,9 @@ export async function syncWindowsCves(opts: { dryRun?: boolean } = {}): Promise<
           if (!rows.length) continue;
           fam.rows += rows.length;
           const { cveId, cvss, description, advisoryUrl } = rows[0].vuln;
-          const isKev = kev.has(cveId);
-          const kevDueDate = toDate(kev.get(cveId) ?? null);
+          const kevId = cveId.toUpperCase();
+          const isKev = kev.has(kevId);
+          const kevDueDate = toDate(kev.get(kevId) ?? null);
           if (isKev) fam.kev++;
           if (!dryRun) {
             const vuln = await prisma.vulnerability.upsert({

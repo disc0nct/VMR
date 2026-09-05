@@ -157,16 +157,21 @@ export async function fetchNvdPage(
   return res.json();
 }
 
-// Fetches the CISA KEV catalog once; returns cveId -> dueDate (null when absent).
+// Fetches the CISA KEV catalog once; returns UPPERCASED cveId -> dueDate
+// (null when absent). Keys are uppercased (with cveID || cveId fallback) to
+// mirror routes.ts; lookups must uppercase before has/get.
 export async function fetchKevMap(): Promise<Map<string, string | null>> {
-  const res = await fetch(KEV_URL, { headers: { "User-Agent": "VMR-intel/0.1" } });
+  const res = await fetch(KEV_URL, {
+    headers: { "User-Agent": "VMR-intel/0.1" },
+    signal: AbortSignal.timeout(60000),
+  });
   if (!res.ok) {
     throw new Error(`KEV fetch failed: HTTP ${res.status}`);
   }
   const body: any = await res.json();
   const map = new Map<string, string | null>();
   for (const v of body?.vulnerabilities ?? []) {
-    const id = String(v?.cveID || "");
+    const id = String(v?.cveID || v?.cveId || "").toUpperCase();
     if (!id) continue;
     map.set(id, v?.dueDate != null ? String(v.dueDate) : null);
   }
