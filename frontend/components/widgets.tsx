@@ -1,6 +1,6 @@
 "use client";
 import { useEffect, useState } from "react";
-import { LineChart, Line, ResponsiveContainer, XAxis, YAxis, Tooltip, Area, AreaChart, BarChart, Bar, PieChart, Pie, Cell, Legend } from "recharts";
+import { LineChart, Line, ResponsiveContainer, XAxis, YAxis, Tooltip, Area, AreaChart, BarChart, Bar, PieChart, Pie, Cell, Legend, LabelList } from "recharts";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { EvidenceDiff as EvidenceDiffShared } from "./evidence-diff";
@@ -304,11 +304,12 @@ export function SeverityMix({ findings }: { findings?: any[] }) {
       ) : (
         <div className="h-[140px] mt-3">
           <ResponsiveContainer width="100%" height="100%">
-            <BarChart data={bands} margin={{ top: 4, right: 4, bottom: 0, left: -12 }}>
+            <BarChart data={bands} margin={{ top: 16, right: 4, bottom: 0, left: -12 }}>
               <XAxis dataKey="name" tick={{ fontSize: 11, fill: "#9ca3af" }} axisLine={false} tickLine={false} />
               <YAxis allowDecimals={false} tick={{ fontSize: 11, fill: "#9ca3af" }} axisLine={false} tickLine={false} width={28} />
               <Tooltip contentStyle={{ background: "var(--bg-surface)", border: "1px solid var(--border-default)", fontSize: 12 }} />
               <Bar dataKey="count" radius={[4, 4, 0, 0]} cursor="pointer" onClick={(d: any) => { const name = d?.name ?? d?.payload?.name; if (name) router.push(`/findings?severity=${encodeURIComponent(name)}`); }}>
+                <LabelList dataKey="count" position="top" style={{ fontSize: 11, fill: "#9ca3af" }} />
                 {bands.map((b) => <Cell key={b.name} fill={b.fill} cursor="pointer" />)}
               </Bar>
             </BarChart>
@@ -351,11 +352,14 @@ export function OsMix({ devices }: { devices?: any[] }) {
         <div className="h-[180px] mt-3">
           <ResponsiveContainer width="100%" height="100%">
             <PieChart>
-              <Pie data={data} cx="50%" cy="50%" innerRadius={50} outerRadius={70} dataKey="value" label={({ name, value }: any) => `${name} ${value}`} onClick={(d: any) => { const name = d?.name ?? d?.payload?.name; if (name) router.push(`/devices?os=${encodeURIComponent(name)}`); }} cursor="pointer">
+              {/* No inline slice labels: at 2+ slices in this box width they collide
+                  ("LinuxWindows"). The Legend below names each slice; counts live
+                  in the tooltip + the per-slice legend text. */}
+              <Pie data={data} cx="50%" cy="50%" innerRadius={50} outerRadius={70} dataKey="value" onClick={(d: any) => { const name = d?.name ?? d?.payload?.name; if (name) router.push(`/devices?os=${encodeURIComponent(name)}`); }} cursor="pointer">
                 {data.map((d) => <Cell key={d.name} fill={d.fill} cursor="pointer" />)}
               </Pie>
               <Tooltip contentStyle={{ background: "var(--bg-surface)", border: "1px solid var(--border-default)", fontSize: 12 }} />
-              <Legend />
+              <Legend formatter={(v: string, entry: any) => `${v}: ${entry?.payload?.value ?? ""}`} />
             </PieChart>
           </ResponsiveContainer>
         </div>
