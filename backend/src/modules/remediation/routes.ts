@@ -627,7 +627,7 @@ remediationRouter.post('/:id/result', async (req, res) => {
     attestation = 'none';
     finalSig = attestationSig;
   }
-  const resultJson = { exitCode, stdout, preHash: finalPreHash, postHash: finalPostHash, attestationSig: finalSig, attestation, receivedAt: new Date().toISOString() };
+  const resultJson: any = { exitCode, stdout, preHash: finalPreHash, postHash: finalPostHash, attestationSig: finalSig, attestation, receivedAt: new Date().toISOString() };
   // wusa exit 3010 = installed + reboot required — a SUCCESS for OS patching
   // (auto-rebooting fleet hosts is not the platform's call; operators reboot).
   const rebootRequired = exitCode === 3010;
