@@ -70,6 +70,21 @@ describe("agent install + heartbeat failover contract", () => {
     expect(names).toContain("vmr-agent-windows-amd64-win7.exe");
     expect(names).toContain("vmr-agent-windows-amd64.exe");
   });
+
+  it("msu-catalog lists known KB numbers (no file data)", async () => {
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const distDir = path.resolve(path.dirname(require("node:url").fileURLToPath(import.meta.url)), "../../../..", "agent", "dist");
+    const catalogPath = path.join(distDir, "msu-catalog.json");
+    fs.writeFileSync(catalogPath, JSON.stringify({ "4012212": { file: "x.msu" }, "9999999": { file: "y.msu" } }));
+    try {
+      const r = await request(app).get("/api/v1/agent/msu-catalog");
+      expect(r.status).toBe(200);
+      expect(r.body.kbs).toEqual(["4012212", "9999999"]);
+    } finally {
+      fs.rmSync(catalogPath, { force: true });
+    }
+  });
 });
 
 describe("GET /api/v1/agent/msu/:kb (KB catalog)", () => {

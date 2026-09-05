@@ -476,6 +476,14 @@ agentRouter.get('/msu/:kb', (req, res) => {
   return res.sendFile(file);
 });
 
+// Known KB numbers for the remediation UI's KB picker (no file data — the
+// picker shows what the operator has cached; unlisted KBs fall back to the
+// agent's legacy install path).
+agentRouter.get('/msu-catalog', (_req, res) => {
+  const catalog = loadMsuCatalog();
+  res.json({ kbs: Object.keys(catalog).sort() });
+});
+
 // Health for agent
 agentRouter.get('/health', (req, res) => {
   res.json({ status: 'ok', enroll: '/api/v1/enroll', install: { windows: '/api/v1/agent/install.ps1', linux: '/api/v1/agent/install.sh' } });

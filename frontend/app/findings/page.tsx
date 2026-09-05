@@ -79,22 +79,29 @@ export default function FindingsPage() {  const auth = useAuth();
   const canRemediate = can("approve"); // Operator+ creates remediation tasks (approved in Remediations queue)
   const canDeleteDevice = can("delete_device"); // Operator+ removes a device (uninstalls its agent)
   const [remMsg, setRemMsg] = useState("");
+  const [kbPrompt, setKbPrompt] = useState<any | null>(null);
+  const [kbInput, setKbInput] = useState("");
 
-  async function handleRemediate(f: any) {
+  async function handleRemediate(f: any, kbOverride?: string) {
     const t = localStorage.getItem("vmr_token");
     const isKb = f.vulnerability?.fixedVersion?.startsWith("KB");
+    const isOsFinding = !!f?.evidenceJson?.os;
+    const kb = kbOverride || (isKb ? String(f.vulnerability?.fixedVersion).replace(/^KB/i, "") : "");
     const res = await fetch(`${API}/remediations`, {
       method: "POST",
       headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) },
       body: JSON.stringify({
         deviceId: f.deviceId, findingId: f.id,
-        action: isKb ? "patch_install" : "pkg_update",
-        params: { pkg: f.evidenceJson?.software?.name || f.evidenceJson?.pkg || f.vulnerability?.cveId, targetVersion: f.vulnerability?.fixedVersion || "latest", cve: f.vulnerability?.cveId },
+        action: isKb || isOsFinding ? "patch_install" : "pkg_update",
+        params: {
+          ...(isKb || isOsFinding ? { kb } : {}),
+          pkg: f.evidenceJson?.software?.name || f.evidenceJson?.pkg || f.vulnerability?.cveId, targetVersion: f.vulnerability?.fixedVersion || "latest", cve: f.vulnerability?.cveId,
+        },
       }),
     });
     const j = await res.json().catch(() => ({}));
     if (!res.ok) setRemMsg(`Failed: ${typeof j.error === "string" ? j.error : JSON.stringify(j.error || res.status).slice(0, 80)}`);
-    else setRemMsg(`Task created (${j.task?.status?.replace(/_/g, " ")}) — approve it in the Remediations queue`);
+    else setRemMsg(`Task created (${j.task?.status?.replace(/_/g, " ")}) - approve it in the Remediations queue`);
     setTimeout(() => setRemMsg(""), 6000);
   }
 
@@ -600,11 +607,15 @@ export default function FindingsPage() {  const auth = useAuth();
                                ) : (
                                  <span title="Requires Analyst+" className="inline-flex"><Button variant="ghost" disabled>Triage</Button></span>
                                )}
-                                {f?.evidenceJson?.os ? (
-                                  <Button variant="ghost" disabled title="OS upgrade required — use OS replacement, ESU, or a rebuilt image; package update cannot fix an OS build">
-                                    OS upgrade
-                                  </Button>
-                                ) : canRemediate ? (
+                                 {f?.evidenceJson?.os ? (
+                                   canRemediate ? (
+                                     <Button variant="ghost" onClick={() => { setKbPrompt(f); setKbInput(""); }} title={`Remediate this OS CVE via a Windows update (KB) — installed build ${f.evidenceJson?.os?.fullBuild || "?"}, fixed in ${f.evidenceJson?.os?.fixedBuild || "?"}`}>
+                                       Remediate KB…
+                                     </Button>
+                                   ) : (
+                                     <span title="Requires Operator+" className="inline-flex"><Button variant="ghost" disabled>OS upgrade</Button></span>
+                                   )
+                                 ) : canRemediate ? (
                                   <Button variant="ghost" onClick={() => handleRemediate(f)} title={`Queue a ${f.vulnerability?.fixedVersion?.startsWith("KB") ? "patch" : "package update"} for approval`}>
                                     Remediate
                                   </Button>
@@ -717,9 +728,13 @@ export default function FindingsPage() {  const auth = useAuth();
                 ) : (
                   <span title="Requires Analyst+"><Button variant="primary" disabled>Triage</Button></span>
                 )}
-                {selected?.evidenceJson?.os ? (
-                  <Button variant="secondary" disabled title="OS upgrade required — use OS replacement, ESU, or a rebuilt image; package update cannot fix an OS build">OS upgrade</Button>
-                ) : canRemediate ? (
+                 {selected?.evidenceJson?.os ? (
+                   canRemediate ? (
+                     <Button variant="secondary" onClick={() => { setKbPrompt(selected); setKbInput(""); }} title={`Remediate this OS CVE via a Windows update (KB) — installed build ${selected?.evidenceJson?.os?.fullBuild || "?"}, fixed in ${selected?.evidenceJson?.os?.fixedBuild || "?"}`}>Remediate KB…</Button>
+                   ) : (
+                     <span title="Requires Operator+"><Button variant="secondary" disabled>OS upgrade</Button></span>
+                   )
+                 ) : canRemediate ? (
                   <Button variant="secondary" onClick={() => handleRemediate(selected)}>Remediate</Button>
                 ) : (
                   <span title="Requires Operator+"><Button variant="secondary" disabled>Remediate</Button></span>
@@ -813,6 +828,40 @@ export default function FindingsPage() {  const auth = useAuth();
         {remMsg && (
           <div className={`fixed bottom-4 right-4 z-50 max-w-sm px-4 py-2.5 rounded-lg border shadow-xl mono text-xs ${remMsg.startsWith("Failed") ? "bg-vermilion text-white border-vermilion" : "bg-surface border-[var(--border-default)] text-text-primary"}`}>
             {remMsg}
+          </div>
+        )}
+
+        {/* OS finding KB prompt: creates a patch_install task; the server
+            stamps msuUrl/msuSha256 if the KB is catalogued (agent/dist/msu) —
+            otherwise the agent falls back to its legacy install path. */}
+        {kbPrompt && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onClick={() => setKbPrompt(null)}>
+            <div onClick={e => e.stopPropagation()} className="bg-surface border border-[var(--border-default)] rounded-lg w-full max-w-md p-4 space-y-3" role="dialog" aria-label="Remediate OS CVE via KB">
+              <div className="flex justify-between items-center">
+                <h3 className="font-semibold text-text-primary">Remediate {kbPrompt.vulnerability?.cveId} via KB update</h3>
+                <button onClick={() => setKbPrompt(null)} className="text-text-muted hover:text-text-primary" aria-label="Close">✕</button>
+              </div>
+              <div className="text-2xs text-text-secondary">
+                Installed build: {kbPrompt.evidenceJson?.os?.fullBuild || "?"} · fixed in: {kbPrompt.evidenceJson?.os?.fixedBuild || "?"}
+              </div>
+              <div>
+                <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">KB article number *</label>
+                <input
+                  autoFocus
+                  value={kbInput}
+                  onChange={e => setKbInput(e.target.value)}
+                  placeholder="e.g. KB4474419 or 4474419"
+                  className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary placeholder:text-text-muted focus:border-accent outline-none"
+                />
+                <div className="text-2xs mono mt-1 text-text-muted">
+                  The KB .msu must be catalogued on the server (agent/dist/msu + msu-catalog.json) for download-and-install; otherwise the agent falls back to its legacy update path.
+                </div>
+              </div>
+              <div className="flex justify-end gap-2">
+                <Button variant="secondary" onClick={() => setKbPrompt(null)}>Cancel</Button>
+                <Button variant="primary" onClick={() => { const f = kbPrompt; setKbPrompt(null); handleRemediate(f, kbInput.trim()); }} disabled={!kbInput.trim()}>Create task</Button>
+              </div>
+            </div>
           </div>
         )}
       </Content>
