@@ -304,7 +304,9 @@ export function SeverityMix({ findings }: { findings?: any[] }) {
       ) : (
         <div className="h-[140px] mt-3">
           <ResponsiveContainer width="100%" height="100%">
-            <BarChart data={bands} margin={{ top: 16, right: 4, bottom: 0, left: -12 }}>
+            {/* left margin must stay >= 0: a negative value shoves the YAxis
+                tick numbers outside the container and they disappear. */}
+            <BarChart data={bands} margin={{ top: 16, right: 4, bottom: 0, left: 0 }}>
               <XAxis dataKey="name" tick={{ fontSize: 11, fill: "#9ca3af" }} axisLine={false} tickLine={false} />
               <YAxis allowDecimals={false} tick={{ fontSize: 11, fill: "#9ca3af" }} axisLine={false} tickLine={false} width={28} />
               <Tooltip contentStyle={{ background: "var(--bg-surface)", border: "1px solid var(--border-default)", fontSize: 12 }} />
