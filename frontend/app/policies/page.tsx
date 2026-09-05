@@ -23,9 +23,6 @@ export default function PoliciesPage() {
   const [kevTwoApprovals, setKevTwoApprovals] = useState(true);
   const [riskThreshold, setRiskThreshold] = useState(90);
   const [policiesLoading, setPoliciesLoading] = useState(true);
-  const [scans, setScans] = useState<any[]>([]);
-  const [scansLoading, setScansLoading] = useState(true);
-  const [scansError, setScansError] = useState("");
   const [pendingDelete, setPendingDelete] = useState<{ id: string; name: string } | null>(null);
   const [deleting, setDeleting] = useState(false);
   const { can, is, role } = useRole();
@@ -40,17 +37,6 @@ export default function PoliciesPage() {
     setPoliciesLoading(true);
     fetch(`${API}/policies`).then(r => r.json()).then(d => setPolicies(d.policies || [])).catch(() => setMsg("Cannot reach API")).finally(() => setPoliciesLoading(false));
     fetch(`${API}/settings`, { headers: { Authorization: `Bearer ${localStorage.getItem("vmr_token")}` } }).then(r => r.json()).then(d => { if (d.settings) setAutoRem(d.settings.auto_remediation_enabled === "true"); setAutoRemLoading(false); }).catch(() => setAutoRemLoading(false));
-    loadScans();
-  }
-
-  function loadScans() {
-    setScansLoading(true);
-    setScansError("");
-    // GET /scans → { scans: [{ id, deviceId, status, startedAt, finishedAt, reportHash }] }
-    fetch(`${API}/scans`).then(r => r.json()).then(d => {
-      const list = d.scans || d.logs || [];
-      setScans(Array.isArray(list) ? list : []);
-    }).catch(() => setScansError("Cannot reach API")).finally(() => setScansLoading(false));
   }
   useEffect(load, []);
 
@@ -259,33 +245,6 @@ export default function PoliciesPage() {
         {/* Maintenance Calendar */}
         <MaintenanceCalendar policies={policies} />
 
-        {/* Scans — wired to GET /scans ({ scans: [{ deviceId, status, reportHash, startedAt }] }), latest 10 */}
-        <Card title="Scan history" subtitle="Agent marks completed on next heartbeat" padding="p-0"
-          actions={<Button variant="ghost" onClick={loadScans}>Refresh</Button>}>
-          {scansLoading ? <div className="p-4 space-y-2">{[...Array(3)].map((_, i) => <Skeleton key={i} />)}</div>
-          : scansError ? <div className="p-4 text-center space-y-2"><div className="text-xs text-danger">{scansError}</div><Button variant="secondary" onClick={loadScans}>Retry</Button></div>
-          : scans.length === 0 ? <EmptyState title="No scans yet" description="Scan history appears here after agents complete their first scan cycle." />
-          : (
-          <div className="overflow-auto max-h-[300px]">
-            <table className="data-table">
-              <thead><tr><th>Device</th><th>Status</th><th>Hash</th><th>Started</th></tr></thead>
-              <tbody>
-                {scans.slice(0, 10).map((s: any) => {
-                  const hash = s.reportHash ?? s.hash ?? null;
-                  const started = s.startedAt ?? s.started ?? s.createdAt ?? null;
-                  return (
-                  <tr key={s.id || `${s.deviceId}-${started}`}>
-                    <td className="mono text-text-primary">{s.deviceId || s.device || "—"}</td>
-                    <td><Badge variant={s.status === "completed" ? "success" : s.status === "failed" ? "danger" : "neutral"}>{s.status || "—"}</Badge></td>
-                    <td className="mono text-2xs text-text-muted truncate max-w-[160px]" title={hash || ""}>{hash ? `${String(hash).slice(0, 24)}…` : "—"}</td>
-                    <td className="mono text-2xs text-text-muted">{started ? new Date(started).toLocaleString() : "—"}</td>
-                  </tr>
-                  ); })}
-              </tbody>
-            </table>
-          </div>
-          )}
-        </Card>
         {/* Inline delete confirmation (no native confirm()) */}
         {pendingDelete && (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true">

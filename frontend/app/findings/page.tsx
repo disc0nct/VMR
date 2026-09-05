@@ -19,6 +19,15 @@ type Filters = {
   status: string; // All | open | dismissed | verified | triaged
 };
 
+function pkgOf(f: any): string {
+  let e: any = f?.evidenceJson;
+  if (typeof e === "string") {
+    try { e = JSON.parse(e); } catch { return "—"; }
+  }
+  if (!e || typeof e !== "object") return "—";
+  return e.pkg ?? e.software?.name ?? e.package ?? "—";
+}
+
 // Module-level (stable identity): applies ?deviceId&severity&kev&status&q on
 // mount AND on same-route query changes. Must live outside the page component
 // — a nested component would remount every render and stomp user edits.
@@ -459,6 +468,7 @@ export default function FindingsPage() {  const auth = useAuth();
                   <thead>
                     <tr>
                       <th>CVE</th>
+                      <th>Package</th>
                       <th>Description</th>
                       <th>CVSS</th>
                       <th>Risk</th>
@@ -487,6 +497,9 @@ export default function FindingsPage() {  const auth = useAuth();
                           className="cursor-pointer hover:bg-surface-hover"
                         >
                           <td className="mono font-medium text-text-primary">{f.vulnerability?.cveId ?? "—"}</td>
+                          <td className="mono text-2xs text-text-secondary max-w-[160px]">
+                            <span className="block truncate" title={pkgOf(f)}>{pkgOf(f)}</span>
+                          </td>
                           <td className="max-w-[260px]">
                             <span className="block truncate text-xs text-text-secondary" title={desc}>{desc}</span>
                           </td>

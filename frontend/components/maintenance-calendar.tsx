@@ -24,6 +24,20 @@ function parseCronCron(cron: string): { minute:number; hour:number; dow:number} 
   return { minute: parseInt(p[0],10), hour: parseInt(p[1],10), dow: p[4]==='*' ? -1 : parseInt(p[4],10) };
 }
 
+function humanSchedule(w: WindowPolicy): string {
+  const parsed = parseCronCron(w.cron);
+  if (!parsed || Number.isNaN(parsed.hour) || Number.isNaN(parsed.minute) || Number.isNaN(parsed.dow)) return w.cron;
+  const hh = String(parsed.hour).padStart(2, '0');
+  const mm = String(parsed.minute).padStart(2, '0');
+  const time = `${hh}:${mm}`;
+  if (parsed.dow === -1) return `Daily at ${time}`;
+  const dow = parsed.dow === 7 ? 0 : parsed.dow;
+  const days = ["Sundays", "Mondays", "Tuesdays", "Wednesdays", "Thursdays", "Fridays", "Saturdays"];
+  const day = days[dow];
+  if (!day) return w.cron;
+  return `${day} at ${time}`;
+}
+
 function cronNextOccurrences(policy: WindowPolicy, count=4): Date[] {
   const parsed = parseCronCron(policy.cron);
   if (!parsed) return [];
@@ -122,8 +136,8 @@ export function MaintenanceCalendar({ policies, blackouts: globalBlackouts }: Pr
             <thead>
               <tr>
                 <th className="text-left mono text-2xs uppercase tracking-widest text-text-muted px-3 py-2 border-b border-[var(--border-default)] bg-[var(--bg-code)]/50" style={{minWidth:120}}>Group</th>
-                {DAYS.map((d, idx)=> (
-                  <th key={d} className="text-center mono text-2xs uppercase tracking-widest text-text-muted px-2 py-2 border-b border-[var(--border-default)] bg-[var(--bg-code)]/50" style={{minWidth:90}}>{d}<span className="block text-2xs font-normal normal-case text-text-muted">{idx}</span></th>
+                {DAYS.map((d)=> (
+                  <th key={d} className="text-center mono text-2xs uppercase tracking-widest text-text-muted px-2 py-2 border-b border-[var(--border-default)] bg-[var(--bg-code)]/50" style={{minWidth:90}}>{d}</th>
                 ))}
                 <th className="text-left mono text-2xs uppercase tracking-widest text-text-muted px-3 py-2 border-b border-[var(--border-default)] bg-[var(--bg-code)]/50">Next 4</th>
               </tr>
@@ -136,7 +150,7 @@ export function MaintenanceCalendar({ policies, blackouts: globalBlackouts }: Pr
                       <span className="w-2 h-2 rounded-full bg-teal-500" style={{background:'#14B8A6'}} />
                       {row.group}
                     </div>
-                    <div className="mono text-2xs text-text-muted mt-0.5">{row.windows.map(w=> `${w.cron} ${w.timezone} ${w.durationHours}h`).join(', ')}</div>
+                    <div className="mono text-2xs text-text-muted mt-0.5">{row.windows.map(w=> `${humanSchedule(w)} · ${w.timezone} · ${w.durationHours}h window`).join(', ')}</div>
                   </td>
                   {DAYS.map((_, dow)=> {
                     const ws = row.perDow[dow] || [];
@@ -172,7 +186,7 @@ export function MaintenanceCalendar({ policies, blackouts: globalBlackouts }: Pr
                                 </div>
                               );
                             })}
-                            {isBlackout && <div className="mono text-2xs text-amber-600 dark:text-amber-400">⛔ blackout {upcomingDates[0]}</div>}
+                            {isBlackout && <div className="mono text-2xs text-amber-600 dark:text-amber-400">Paused for blackout {upcomingDates[0]}</div>}
                           </div>
                         ) : (
                           <span className="text-text-muted">—</span>
@@ -185,7 +199,7 @@ export function MaintenanceCalendar({ policies, blackouts: globalBlackouts }: Pr
                       const nexts = cronNextOccurrences(w, 4);
                       return (
                         <div key={w.id || w.cron} className="mb-1">
-                          <div className="text-accent font-medium">{w.group} • {w.cron}</div>
+                          <div className="text-accent font-medium">{w.group} • {humanSchedule(w)} · {w.timezone} · {w.durationHours}h window</div>
                           {nexts.length ? (
                             <ul className="list-disc pl-3 space-y-0.5">
                               {nexts.map((d,i)=> (

@@ -11,6 +11,15 @@ import { useAuth, authHeaders } from "../components/auth";
 
 const API = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1").replace(/\/$/, "");
 
+function pkgOf(f: any): string {
+  let e: any = f?.evidenceJson;
+  if (typeof e === "string") {
+    try { e = JSON.parse(e); } catch { return "—"; }
+  }
+  if (!e || typeof e !== "object") return "—";
+  return e.pkg ?? e.software?.name ?? e.package ?? "—";
+}
+
 /* ── Widget layout: persisted per user in localStorage. Layout = 2-col grid, each
    widget knows its col span + collapsed state. Adjustable + dynamic. ───────── */
 type WidgetKey = "burndown" | "kev" | "kanban" | "evidence" | "findings" | "remediation" | "topvulns" | "hosts" | "deviceStatus" | "severityMix" | "osMix" | "eol";
@@ -200,7 +209,7 @@ export default function Dashboard() {
             ) : (
               <div className="overflow-auto max-h-[420px]">
                 <table className="data-table">
-                  <thead><tr><th>Severity</th><th>CVE</th><th>Description</th><th>Risk</th><th>Status</th><th>Hostname</th><th></th></tr></thead>
+                  <thead><tr><th>Severity</th><th>CVE</th><th>Package</th><th>Description</th><th>Risk</th><th>Status</th><th>Hostname</th><th></th></tr></thead>
                   <tbody>
                     {top.map((f: any) => {
                       const sev = f.vulnerability?.kev ? <Badge variant="danger">KEV</Badge> : f.riskScore >= 80 ? <Badge variant="warning">HIGH</Badge> : <Badge variant="neutral">{f.riskScore >= 50 ? "MED" : "LOW"}</Badge>;
@@ -208,6 +217,9 @@ export default function Dashboard() {
                         <tr key={f.id}>
                           <td>{sev}</td>
                           <td className="mono font-medium whitespace-nowrap">{f.vulnerability?.cveId ?? "—"}</td>
+                          <td className="mono text-2xs text-text-secondary max-w-[160px]">
+                            <span className="block truncate" title={pkgOf(f)}>{pkgOf(f)}</span>
+                          </td>
                           <td className="text-text-secondary text-2xs max-w-[320px] truncate" title={f.vulnerability?.description || f.description || ""}>
                             {f.description || f.vulnerability?.description?.slice(0, 90) || "—"}
                           </td>
@@ -260,15 +272,19 @@ export default function Dashboard() {
         <Card title="Top vulnerabilities">
           {loading ? <Skeleton /> : findings.length === 0 ? <div className="text-xs text-text-muted p-2">No data</div> : (
             <div className="space-y-2">
-              {findings.slice(0, 5).map((f: any) => (
+              {findings.slice(0, 5).map((f: any) => {
+                const pkg = pkgOf(f);
+                const desc = f.description || f.vulnerability?.description?.slice(0, 60) || "—";
+                return (
                 <div key={f.id} className="text-xs">
                   <div className="flex items-center justify-between">
                     <span className="mono text-text-primary font-medium">{f.vulnerability?.cveId ?? "—"}</span>
                     <span className={`mono font-bold ${f.riskScore >= 80 ? "text-danger" : f.riskScore >= 50 ? "text-amber-600 dark:text-amber-400" : "text-text-muted"}`}>{f.riskScore}</span>
                   </div>
-                  <div className="text-2xs text-text-muted truncate">{f.description || f.vulnerability?.description?.slice(0, 60) || "—"}</div>
+                  <div className="text-2xs text-text-muted truncate">{pkg && pkg !== "—" ? <><span className="mono text-accent">{pkg}</span>{" · "}</> : ""}{desc}</div>
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </Card>

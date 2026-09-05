@@ -12,6 +12,89 @@ import { humanAuditAction, fmtDateTime, timeAgo, shortHash } from "../../compone
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
 const PAGE_SIZES = [10, 20, 50, 100];
 
+function humanKeyLabel(key: string): string {
+  const spaced = String(key)
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/[_.\-]+/g, " ")
+    .trim();
+  const words = spaced.split(/\s+/).filter(Boolean).map(w => w.toLowerCase());
+  if (words.length === 0) return String(key);
+  const ACRONYMS: Record<string, string> = { cve: "CVE", id: "ID", ip: "IP", os: "OS", api: "API", url: "URL", siem: "SIEM" };
+  return words.map((w, i) => {
+    if (ACRONYMS[w]) return ACRONYMS[w];
+    if (i === 0) return w.charAt(0).toUpperCase() + w.slice(1);
+    return w;
+  }).join(" ");
+}
+
+function humanValueDisplay(v: any): string {
+  if (v === null || v === undefined) return "—";
+  if (typeof v === "object") {
+    try { return JSON.stringify(v); } catch { return String(v); }
+  }
+  if (typeof v === "string") {
+    const t = v.trim();
+    if (!t) return "—";
+    // Underscores only: they mark enum-style values (pending_approval →
+    // pending approval). Dashes/dots are kept verbatim — hostnames and
+    // package versions ("user-virtualbox", "0.6.1-2ubuntu0.20.04.3") must
+    // never be re-spaced.
+    return t.replace(/_+/g, " ") || "—";
+  }
+  return String(v);
+}
+
+function humanPayload(obj: any): string[] {
+  if (obj === null || obj === undefined) return [];
+  if (typeof obj !== "object") return [humanValueDisplay(obj)];
+  const entries = Object.entries(obj).slice(0, 6);
+  if (entries.length === 0) {
+    try { return [JSON.stringify(obj)]; } catch { return [String(obj)]; }
+  }
+  return entries.map(([k, v]) => `${humanKeyLabel(k)}: ${humanValueDisplay(v)}`);
+}
+
+function humanTarget(e: any): string {
+  const after = e?.afterJson ?? e?.after ?? null;
+  const before = e?.beforeJson ?? e?.before ?? null;
+  const action = String(e?.action || "");
+  const lower = action.toLowerCase();
+  const targetType = String(e?.targetType || "");
+  const targetId = e?.targetId != null ? String(e.targetId) : "";
+  const shortId = targetId ? shortHash(targetId, 8) : "—";
+  const afterObj = after && typeof after === "object" ? after as any : null;
+  const beforeObj = before && typeof before === "object" ? before as any : null;
+  if (lower.startsWith("remediation")) {
+    let verbRaw = "";
+    if (action.includes(".")) verbRaw = action.split(".").slice(1).join(" ").trim();
+    else if (action.includes(" ")) verbRaw = action.split(" ").slice(1).join(" ").trim();
+    const verb = verbRaw.replace(/_/g, "-").toLowerCase().trim() || "update";
+    const cve = afterObj?.cve || beforeObj?.cve || afterObj?.finding?.cve || beforeObj?.finding?.cve || "";
+    const idPart = targetId ? `(task ${shortHash(targetId, 7)})` : "";
+    if (cve) return `Remediation ${verb} — ${cve} ${idPart}`.trim();
+    return `Remediation ${verb} ${idPart}`.trim();
+  }
+  if (lower.startsWith("finding")) {
+    const cve = afterObj?.cve || beforeObj?.cve || afterObj?.finding?.cve || "";
+    return `Finding ${cve || shortId}`;
+  }
+  if (lower.startsWith("device")) {
+    const host = afterObj?.hostname || beforeObj?.hostname || afterObj?.device?.hostname || "";
+    return `Host ${host || shortId}`;
+  }
+  if (lower.startsWith("scan")) {
+    const dev = afterObj?.deviceId || beforeObj?.deviceId || afterObj?.device_id || beforeObj?.device_id || afterObj?.hostId || targetId;
+    const short = dev ? shortHash(String(dev), 8) : "—";
+    return `Scan on ${short}`;
+  }
+  if (["setting", "policy", "user"].includes(targetType.toLowerCase()) || lower.startsWith("setting") || lower.startsWith("policy") || lower.startsWith("user")) {
+    const label = targetType ? targetType.charAt(0).toUpperCase() + targetType.slice(1).toLowerCase() : "Record";
+    const name = afterObj?.name || afterObj?.key || afterObj?.title || beforeObj?.name || beforeObj?.key || shortId;
+    return `${label} ${name}`;
+  }
+  return `${targetType}/${shortId}`;
+}
+
 export default function AuditPage() {
   const router = useRouter();
   const { can, loaded } = useRole() as { can: (a: string) => boolean; loaded: boolean };
@@ -63,7 +146,12 @@ export default function AuditPage() {
   const toMs = dateTo ? new Date(`${dateTo}T23:59:59.999`).getTime() : NaN;
   const searched = events.filter((e: any) => {
     if (q) {
-      const hay = `${e.action || ""} ${e.targetType || ""}/${e.targetId || ""} ${e.actorId || ""}`.toLowerCase();
+      const afterH = e.afterJson ?? e.after ?? null;
+      const beforeH = e.beforeJson ?? e.before ?? null;
+      const afterCve = afterH && typeof afterH === "object" ? String((afterH as any).cve || "") : "";
+      const afterHost = afterH && typeof afterH === "object" ? String((afterH as any).hostname || (afterH as any).deviceId || "") : "";
+      const beforeCve = beforeH && typeof beforeH === "object" ? String((beforeH as any).cve || "") : "";
+      const hay = `${e.action || ""} ${humanAuditAction(e.action || "")} ${e.targetType || ""}/${e.targetId || ""} ${humanTarget(e)} ${e.actorId || ""} ${afterCve} ${afterHost} ${beforeCve}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     if (!Number.isNaN(fromMs) || !Number.isNaN(toMs)) {
@@ -153,7 +241,7 @@ export default function AuditPage() {
                       <tr key={e.id} onClick={() => setExpanded(isOpen ? null : String(e.id))} className="cursor-pointer hover:bg-surface-hover">
                         <td className="text-text-muted whitespace-nowrap text-2xs" title={e.createdAt ? timeAgo(e.createdAt) : "—"}>{fmtDateTime(e.createdAt)}</td>
                         <td><Badge variant={e.action.includes("approved") ? "success" : e.action.includes("failed") ? "danger" : "neutral"}><span title={e.action}>{humanAuditAction(e.action || "")}</span></Badge></td>
-                        <td className="text-text-secondary">{e.targetType}/{e.targetId || "—"}</td>
+                        <td className="text-text-secondary" title={`${e.targetType || ""}/${e.targetId || ""}`}>{humanTarget(e)}</td>
                         <td className="text-text-muted text-2xs">{e.actorId || "system"}</td>
                         <td className="mono text-2xs text-text-muted truncate max-w-[140px]" title={e.hashChain || ""}>{shortHash(e.hashChain)}</td>
                       </tr>,
@@ -168,11 +256,23 @@ export default function AuditPage() {
                               <div className="grid grid-cols-1 md:grid-cols-2 gap-2 mt-2">
                                 <div>
                                   <div className="mono text-2xs text-text-muted mb-1">BEFORE</div>
-                                  <pre className="mono text-2xs bg-[var(--bg-surface)] border border-[var(--border-default)] rounded p-2 overflow-auto max-h-[240px]">{before != null ? JSON.stringify(before, null, 2) : "—"}</pre>
+                                  {before != null ? (
+                                    <div className="mono text-2xs bg-[var(--bg-surface)] border border-[var(--border-default)] rounded p-2 overflow-auto max-h-[240px] space-y-0.5">
+                                      {humanPayload(before).map((line, i) => <div key={i} className="truncate" title={line}>{line}</div>)}
+                                    </div>
+                                  ) : (
+                                    <div className="mono text-2xs text-text-muted bg-[var(--bg-surface)] border border-[var(--border-default)] rounded p-2">No previous state</div>
+                                  )}
                                 </div>
                                 <div>
                                   <div className="mono text-2xs text-text-muted mb-1">AFTER</div>
-                                  <pre className="mono text-2xs bg-[var(--bg-surface)] border border-[var(--border-default)] rounded p-2 overflow-auto max-h-[240px]">{after != null ? JSON.stringify(after, null, 2) : "—"}</pre>
+                                  {after != null ? (
+                                    <div className="mono text-2xs bg-[var(--bg-surface)] border border-[var(--border-default)] rounded p-2 overflow-auto max-h-[240px] space-y-0.5">
+                                      {humanPayload(after).map((line, i) => <div key={i} className="truncate" title={line}>{line}</div>)}
+                                    </div>
+                                  ) : (
+                                    <div className="mono text-2xs text-text-muted bg-[var(--bg-surface)] border border-[var(--border-default)] rounded p-2">No resulting state</div>
+                                  )}
                                 </div>
                               </div>
                             </details>
