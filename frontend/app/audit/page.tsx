@@ -114,19 +114,27 @@ export default function AuditPage() {
   const [pageSize, setPageSize] = useState(20);
   const [expanded, setExpanded] = useState<string | null>(null);
 
-  function load() {
+  async function load() {
     setLoading(true);
     setLoadError(false);
     const url = filter ? `${API}/audit?${new URLSearchParams({ action: filter })}` : `${API}/audit`;
     // authHeaders() sends Authorization only when a token exists — public GET still works anon.
-    fetch(url, { headers: authHeaders() })
-      .then(r => r.json())
-      .then(d => { setEvents(d.events || []); setChainValid(typeof d.chainValid === "boolean" ? d.chainValid : null); })
-      .catch(() => { setLoadError(true); })
-      .finally(() => setLoading(false));
+    // r.ok check: a 401/500 body must not resolve "successfully" and mask the
+    // error as "No audit events" — throw so the catch sets the error state.
+    try {
+      const r = await fetch(url, { headers: authHeaders() });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const d = await r.json();
+      setEvents(d.events || []);
+      setChainValid(typeof d.chainValid === "boolean" ? d.chainValid : null);
+    } catch {
+      setLoadError(true);
+    } finally {
+      setLoading(false);
+    }
   }
 
-  useEffect(load, [filter]);
+  useEffect(() => { load(); }, [filter]);
   useEffect(() => {
     if (!pageDenied) return;
     try { sessionStorage.setItem("vmr_notice", "Audit trail requires view permission — you were sent back to the dashboard."); } catch {}

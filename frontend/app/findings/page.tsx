@@ -87,21 +87,25 @@ export default function FindingsPage() {  const auth = useAuth();
     const isKb = f.vulnerability?.fixedVersion?.startsWith("KB");
     const isOsFinding = !!f?.evidenceJson?.os;
     const kb = kbOverride || (isKb ? String(f.vulnerability?.fixedVersion).replace(/^KB/i, "") : "");
-    const res = await fetch(`${API}/remediations`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) },
-      body: JSON.stringify({
-        deviceId: f.deviceId, findingId: f.id,
-        action: isKb || isOsFinding ? "patch_install" : "pkg_update",
-        params: {
-          ...(isKb || isOsFinding ? { kb } : {}),
-          pkg: f.evidenceJson?.software?.name || f.evidenceJson?.pkg || f.vulnerability?.cveId, targetVersion: f.vulnerability?.fixedVersion || "latest", cve: f.vulnerability?.cveId,
-        },
-      }),
-    });
-    const j = await res.json().catch(() => ({}));
-    if (!res.ok) setRemMsg(`Failed: ${typeof j.error === "string" ? j.error : JSON.stringify(j.error || res.status).slice(0, 80)}`);
-    else setRemMsg(`Task created (${j.task?.status?.replace(/_/g, " ")}) - approve it in the Remediations queue`);
+    try {
+      const res = await fetch(`${API}/remediations`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) },
+        body: JSON.stringify({
+          deviceId: f.deviceId, findingId: f.id,
+          action: isKb || isOsFinding ? "patch_install" : "pkg_update",
+          params: {
+            ...(isKb || isOsFinding ? { kb } : {}),
+            pkg: f.evidenceJson?.software?.name || f.evidenceJson?.pkg || f.vulnerability?.cveId, targetVersion: f.vulnerability?.fixedVersion || "latest", cve: f.vulnerability?.cveId,
+          },
+        }),
+      });
+      const j = await res.json().catch(() => ({}));
+      if (!res.ok) setRemMsg(`Failed: ${typeof j.error === "string" ? j.error : JSON.stringify(j.error || res.status).slice(0, 80)}`);
+      else setRemMsg(`Task created (${j.task?.status?.replace(/_/g, " ")}) - approve it in the Remediations queue`);
+    } catch {
+      setRemMsg("Network error");
+    }
     setTimeout(() => setRemMsg(""), 6000);
   }
 
@@ -308,22 +312,27 @@ export default function FindingsPage() {  const auth = useAuth();
     setTriageLoading(true);
     setTriageMsg("");
     const t = localStorage.getItem("vmr_token");
-    const res = await fetch(`${API}/findings/${triageTarget.id}/triage`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) },
-      body: JSON.stringify({ status: triageStatus, dismissedReason: triageReason }),
-    });
-    const j = await res.json();
-    if (!res.ok) {
-      setTriageMsg(j.error || "Failed");
-    } else {
-      setTriageMsg("Triaged");
-      setTriageTarget(null);
-      setTriageReason("");
-      fetchFindings();
-      setTimeout(() => setTriageMsg(""), 2000);
+    try {
+      const res = await fetch(`${API}/findings/${triageTarget.id}/triage`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) },
+        body: JSON.stringify({ status: triageStatus, dismissedReason: triageReason }),
+      });
+      const j = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setTriageMsg(typeof j.error === "string" ? j.error : "Failed");
+      } else {
+        setTriageMsg("Triaged");
+        setTriageTarget(null);
+        setTriageReason("");
+        fetchFindings();
+        setTimeout(() => setTriageMsg(""), 2000);
+      }
+    } catch {
+      setTriageMsg("Network error — cannot reach API");
+    } finally {
+      setTriageLoading(false);
     }
-    setTriageLoading(false);
   }
 
   const overdueCount = findings.filter((f: any) => f.slaDue && new Date(f.slaDue) < new Date()).length;
@@ -476,6 +485,7 @@ export default function FindingsPage() {  const auth = useAuth();
                 onClick={() => setFilters(s => ({ ...s, kev: !s.kev }))}
                 role="switch"
                 aria-checked={filters.kev}
+                aria-label="Toggle KEV filter"
                 className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors ${filters.kev ? "bg-accent" : "bg-[var(--border-strong)]"}`}
               >
                 <span className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${filters.kev ? "translate-x-[18px]" : "translate-x-[3px]"}`} />
@@ -759,7 +769,7 @@ export default function FindingsPage() {  const auth = useAuth();
             <div onClick={e => e.stopPropagation()} className="bg-surface border border-[var(--border-default)] rounded-lg w-full max-w-md p-4 space-y-3" role="dialog" aria-label="Triage finding">
               <div className="flex justify-between items-center">
                 <h3 className="font-semibold text-text-primary">Triage {triageTarget.vulnerability?.cveId ?? "—"}</h3>
-                <button onClick={() => setTriageTarget(null)} className="text-text-muted hover:text-text-primary">✕</button>
+                <button onClick={() => setTriageTarget(null)} className="text-text-muted hover:text-text-primary" aria-label="Close">✕</button>
               </div>
               <div className="text-xs text-text-secondary">Device {triageTarget.deviceId} • risk {triageTarget.riskScore} • {triageTarget.vulnerability?.description?.slice(0,80) ?? ""}</div>
               <div>

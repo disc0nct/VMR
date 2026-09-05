@@ -17,7 +17,11 @@ export default function ScansPage() {
     setScansError("");
     const t = localStorage.getItem("vmr_token");
     // GET /scans → { scans: [{ id, deviceId, status, startedAt, finishedAt, reportHash }] }
-    fetch(`${API}/scans`, { headers: t ? { Authorization: `Bearer ${t}` } : {} }).then(r => r.json()).then(d => {
+    // r.ok check: a 401/500 body must not resolve as an empty scan history.
+    fetch(`${API}/scans`, { headers: t ? { Authorization: `Bearer ${t}` } : {} }).then(r => {
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      return r.json();
+    }).then(d => {
       const list = d.scans || d.logs || [];
       setScans(Array.isArray(list) ? list : []);
     }).catch(() => setScansError("Cannot reach API")).finally(() => setScansLoading(false));

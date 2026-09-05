@@ -24,6 +24,8 @@ export default function ReportsPage() {
   const [bundleError, setBundleError] = useState("");
   const [exportError, setExportError] = useState("");
   const [summaryLoading, setSummaryLoading] = useState(true);
+  const [complianceLoading, setComplianceLoading] = useState(true);
+  const [trendsLoading, setTrendsLoading] = useState(true);
 
   function authHeader(): Record<string, string> {
     const t = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
@@ -36,8 +38,18 @@ export default function ReportsPage() {
       if (!r.ok) throw new Error(`summary ${r.status}`);
       setSummary(await r.json());
     }).catch(() => { /* summary stays null → error card + Retry below */ }).finally(() => setSummaryLoading(false));
-    fetch(`${API}/reports/compliance?period=${period}`).then(r => r.json()).then(setCompliance).catch(() => { });
-    fetch(`${API}/reports/trends?period=${period}`).then(r => r.json()).then(setTrends).catch(() => { });
+    // Same pattern as summary: on failure the state stays null and loading
+    // flips false → the card renders an error state, never an infinite skeleton.
+    setComplianceLoading(true);
+    fetch(`${API}/reports/compliance?period=${period}`).then(async r => {
+      if (!r.ok) throw new Error(`compliance ${r.status}`);
+      setCompliance(await r.json());
+    }).catch(() => { /* compliance stays null → error card + Retry below */ }).finally(() => setComplianceLoading(false));
+    setTrendsLoading(true);
+    fetch(`${API}/reports/trends?period=${period}`).then(async r => {
+      if (!r.ok) throw new Error(`trends ${r.status}`);
+      setTrends(await r.json());
+    }).catch(() => { /* trends stays null → error card + Retry below */ }).finally(() => setTrendsLoading(false));
   }
 
   useEffect(loadAll, [period]);
@@ -193,7 +205,8 @@ export default function ReportsPage() {
                 </AreaChart>
               </ResponsiveContainer>
             </div>
-          ) : <Skeleton className="h-[220px]" />}
+          ) : (trendsLoading || summaryLoading || complianceLoading) ? <Skeleton className="h-[220px]" />
+          : <EmptyState title="Could not load trend data" description="The burndown request failed — the chart is unavailable, not empty." action={<Button variant="primary" onClick={loadAll}>Retry</Button>} />}
           {burndownData.length ? <div className="mt-2 flex gap-4 mono text-2xs text-text-muted"><span className="flex items-center gap-1"><span className="w-3 h-0.5 bg-amber-500" /> riskAvg</span><span className="flex items-center gap-1"><span className="w-3 h-0.5 bg-[var(--danger)]" /> open</span><span className="flex items-center gap-1"><span className="w-3 h-0.5 bg-[var(--accent)]" /> closed</span><span className="ml-auto">click a point for week detail</span></div> : null}
           {(() => {
             const sel = selWeek ? burndownData.find((b: any) => b.week === selWeek) : null;
@@ -269,7 +282,8 @@ export default function ReportsPage() {
                     </tbody>
                   </table>
                 </div>
-              ) : <Skeleton className="h-24" />}
+              ) : complianceLoading ? <Skeleton className="h-24" />
+              : <EmptyState title="Could not load compliance reports" description="The compliance request failed — reports are unavailable, not empty." action={<Button variant="primary" onClick={loadAll}>Retry</Button>} />}
             </Card>
 
             {/* CIS benchmarks */}
@@ -279,7 +293,8 @@ export default function ReportsPage() {
                   <span className="mono text-xs text-text-primary">{b.id}</span>
                   <span className={`text-xs font-mono ${b.passed / b.total > 0.8 ? "text-accent" : "text-amber-600 dark:text-amber-400"}`}>{b.passed}/{b.total}</span>
                 </div>
-              )) : <Skeleton />}
+              )) : complianceLoading ? <Skeleton />
+              : <div className="mono text-xs text-text-muted p-6 text-center">Compliance data unavailable — fix the API and retry</div>}
             </Card>
 
             {/* Exports + bundle verify */}

@@ -23,6 +23,7 @@ export default function PoliciesPage() {
   const [kevTwoApprovals, setKevTwoApprovals] = useState(true);
   const [riskThreshold, setRiskThreshold] = useState(90);
   const [policiesLoading, setPoliciesLoading] = useState(true);
+  const [policiesError, setPoliciesError] = useState("");
   const [pendingDelete, setPendingDelete] = useState<{ id: string; name: string } | null>(null);
   const [deleting, setDeleting] = useState(false);
   const { can, is, role } = useRole();
@@ -35,8 +36,20 @@ export default function PoliciesPage() {
 
   function load() {
     setPoliciesLoading(true);
-    fetch(`${API}/policies`).then(r => r.json()).then(d => setPolicies(d.policies || [])).catch(() => setMsg("Cannot reach API")).finally(() => setPoliciesLoading(false));
-    fetch(`${API}/settings`, { headers: { Authorization: `Bearer ${localStorage.getItem("vmr_token")}` } }).then(r => r.json()).then(d => { if (d.settings) setAutoRem(d.settings.auto_remediation_enabled === "true"); setAutoRemLoading(false); }).catch(() => setAutoRemLoading(false));
+    setPoliciesError("");
+    // r.ok check: a 401/500 body must not resolve as an empty policy list.
+    fetch(`${API}/policies`)
+      .then(r => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); })
+      .then(d => setPolicies(d.policies || []))
+      .catch(() => setPoliciesError("Failed to load policies — check the API and retry."))
+      .finally(() => setPoliciesLoading(false));
+    // Conditional-spread auth header (hdrs() pattern): never send "Bearer null".
+    const t = localStorage.getItem("vmr_token");
+    fetch(`${API}/settings`, { headers: t ? { Authorization: `Bearer ${t}` } : {} })
+      .then(r => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); })
+      .then(d => { if (d.settings) setAutoRem(d.settings.auto_remediation_enabled === "true"); })
+      .catch(() => { })
+      .finally(() => setAutoRemLoading(false));
   }
   useEffect(load, []);
 
@@ -221,6 +234,7 @@ export default function PoliciesPage() {
         {/* List */}
         <Card title="Policies" subtitle={`${policies.length} configured`} padding="p-0">
           {policiesLoading ? <div className="p-4 space-y-2">{[...Array(4)].map((_, i) => <Skeleton key={i} />)}</div>
+          : policiesError ? <EmptyState title="Could not load policies" description={policiesError} action={<Button variant="primary" onClick={load}>Retry</Button>} />
           : policies.length === 0 ? <EmptyState title="No policies" description="Create one above to control scanning, SLA, and auto-remediation behavior." />
           : (
             <div className="overflow-auto">
