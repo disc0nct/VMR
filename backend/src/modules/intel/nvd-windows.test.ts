@@ -10,7 +10,7 @@ describe("normalizeNvd", () => {
     expect(rows[0].vuln.cvss).toBe(9.8);
     expect(rows[0].vuln.advisoryUrl).toContain("msrc.microsoft.com");
     expect(rows[0].patches).toEqual([
-      { os: "windows", pkg: "windows_10:1507", fixedVersion: "10.0.10240.19829" },
+      { os: "windows", pkg: "windows_10_1507", fixedVersion: "10.0.10240.19829" },
     ]);
   });
   it("skips matches without versionEndExcluding and reports the count", () => {

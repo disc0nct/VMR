@@ -23,7 +23,7 @@
                 "cpeMatch": [
                   {
                     "vulnerable": true,
-                    "criteria": "cpe:2.3:o:microsoft:windows_10:1507:*:*:*:*:*:x64:*",
+                    "criteria": "cpe:2.3:o:microsoft:windows_10_1507:*:*:*:*:*:x64:*",
                     "versionEndExcluding": "10.0.10240.19829"
                   },
                   {
@@ -95,7 +95,7 @@
                 "cpeMatch": [
                   {
                     "vulnerable": true,
-                    "criteria": "cpe:2.3:o:microsoft:windows_10:1507:*:*:*:*:*:x64:*",
+                    "criteria": "cpe:2.3:o:microsoft:windows_10_1507:*:*:*:*:*:x64:*",
                     "versionEndExcluding": "10.0.10240.19829"
                   }
                 ]

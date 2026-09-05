@@ -16,12 +16,35 @@
 import "dotenv/config";
 import { isDbAvailable, prisma } from "../src/lib/prisma.js";
 import {
-  WINDOWS_CPE_FAMILIES,
   classifyNvdSkips,
   fetchKevMap,
   fetchNvdPage,
   normalizeNvd,
 } from "../src/modules/intel/nvd-windows.js";
+
+// Concrete per-release CPE families (live-verified: wildcard-version cpeName
+// queries such as windows_10:* return HTTP 404; concrete per-release CPEs
+// return 200). Prefer `*` arch; the per-family loop below skips persistent
+// per-family 404s with a warning (safety net, unchanged).
+const WIN10_RELEASES = [
+  "1507", "1511", "1607", "1703", "1709", "1803", "1809",
+  "1903", "1909", "2004", "20H2", "21H1", "21H2", "22H2",
+];
+const WIN11_RELEASES = ["21H2", "22H2", "23H2", "24H2"];
+const DASH_VERSION_FAMILIES = [
+  "windows_7",
+  "windows_8",
+  "windows_8.1",
+  "windows_server_2016",
+  "windows_server_2019",
+  "windows_server_2022",
+  "windows_server_2025",
+];
+export const WINDOWS_CPE_FAMILIES: string[] = [
+  ...WIN10_RELEASES.map((r) => `cpe:2.3:o:microsoft:windows_10:${r}:*:*:*:*:*:*:*`),
+  ...WIN11_RELEASES.map((r) => `cpe:2.3:o:microsoft:windows_11:${r}:*:*:*:*:*:*:*`),
+  ...DASH_VERSION_FAMILIES.map((p) => `cpe:2.3:o:microsoft:${p}:-:*:*:*:*:*:*:*`),
+];
 
 const PAGE_DELAY_MS = 6000;
 const MAX_ATTEMPTS = 3;

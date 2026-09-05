@@ -9,11 +9,12 @@ let extraDeviceId = "";
 let extraTenantId = "";
 
 beforeEach(async () => {
-  const tenant = await prisma.tenant.findFirst({ where: { name: "default" } });
+  let tenant = await prisma.tenant.findFirst({ where: { name: "default" } });
+  if (!tenant) tenant = await prisma.tenant.create({ data: { name: "default" } as any });
   const dev: any = await prisma.device.create({ data: { id: "dev_win_" + Date.now().toString(36), tenantId: tenant!.id, hostname: "win-e2e-t3", os: "Windows", osVersion: "Microsoft Windows [Version 10.0.10240]", osBuild: "10240", arch: "x64", criticality: 2, group: "default" } as any });
   deviceId = dev.id;
   const vuln: any = await prisma.vulnerability.create({ data: { cveId: "CVE-2099-WIN01", cvss: 9.0, kev: true, description: "windows fixture", aliases: "" } as any });
-  await prisma.patch.create({ data: { vulnerabilityId: vuln.id, os: "windows", pkg: "windows_10:1507", fixedVersion: ISO, source: "nvd-test" } as any });
+  await prisma.patch.create({ data: { vulnerabilityId: vuln.id, os: "windows", pkg: "windows_10_1507", fixedVersion: ISO, source: "nvd-test" } as any });
 });
 
 afterEach(async () => {
@@ -38,7 +39,7 @@ describe("evaluateWindowsOs", () => {
     expect(f.riskScore).toBeGreaterThanOrEqual(70);
     expect(f.vulnerability.cveId).toBe("CVE-2099-WIN01");
     const ev = typeof f.evidenceJson === "string" ? JSON.parse(f.evidenceJson) : f.evidenceJson;
-    expect(ev.os.cpe).toBe("windows_10:1507");
+    expect(ev.os.cpe).toBe("windows_10_1507");
     expect(ev.os.fixedBuild).toBe(ISO);
   });
   it("resolves the finding when the host upgrades past the fix", async () => {
@@ -61,7 +62,7 @@ describe("evaluateWindowsOs", () => {
     const dev2: any = await prisma.device.create({ data: { id: "dev_win_t2_" + uid, tenantId: tenant2.id, hostname: "win-t2-" + uid, os: "Windows", osVersion: "Microsoft Windows [Version 10.0.10240]", osBuild: "10240", arch: "x64", criticality: 2, group: "default" } as any });
     extraDeviceId = dev2.id;
     const vuln2: any = await prisma.vulnerability.create({ data: { cveId: `CVE-2099-WINT2-${uid.toUpperCase()}`, cvss: 9.0, kev: true, description: "windows tenant fixture", aliases: "" } as any });
-    await prisma.patch.create({ data: { vulnerabilityId: vuln2.id, os: "windows", pkg: "windows_10:1507", fixedVersion: ISO_T2, source: "nvd-test" } as any });
+    await prisma.patch.create({ data: { vulnerabilityId: vuln2.id, os: "windows", pkg: "windows_10_1507", fixedVersion: ISO_T2, source: "nvd-test" } as any });
     await evaluateWindowsOs(dev2.id);
     const f2: any = await prisma.finding.findFirst({ where: { deviceId: dev2.id, vulnerabilityId: vuln2.id } });
     expect(f2).not.toBeNull();
