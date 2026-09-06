@@ -2,6 +2,7 @@ import { Router } from 'express';
 import crypto from 'node:crypto';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb, parseJsonField, isSqliteUrl } from '../../lib/db.js';
+import { capArray } from '../../lib/cap.js';
 import { requireRole } from '../../middleware/auth.js';
 export const auditRouter = Router();
 
@@ -64,6 +65,9 @@ function appendMemory(event: any) {
   const entry = { ...event, prevHash, hashChain: hash };
   prevHash = hash;
   chain.push(entry);
+  // Cap the fallback chain (oldest dropped) — memory-only mode must stay bounded
+  // on long DB outages; the DB hash chain remains the authoritative record.
+  capArray(chain);
   return entry;
 }
 // Serialize DB appends: read-prev + insert happens inside a transaction so SQLite's
@@ -115,9 +119,32 @@ async function appendDbOnce(event: any): Promise<any> {
 
 async function appendDb(event: any): Promise<any> {
   // In-process mutex keeps per-process ordering; the transaction handles cross-process safety
-  const run = appendQueue.then(() => appendDbOnce(event));
-  appendQueue = run.catch(() => {}); // keep the queue alive on errors
-  return run;
+  // Retry on SQLite lock contention (P2024 / "database is locked") so a busy-writer
+  // spike doesn't push audit events into the in-memory fallback — that would drop
+  // them from the durable DB hash chain. 3 attempts, 500ms/1500ms backoff; any
+  // non-lock error (or exhausted retries) still returns the failure to appendAudit,
+  // which falls back to memory exactly as before.
+  const isLockError = (e: any): boolean => {
+    const msg = String(e?.message ?? e ?? '');
+    const code = String(e?.code ?? '');
+    return code === 'P2024' || /database is locked|database table is locked/i.test(msg);
+  };
+  const maxAttempts = 3;
+  const backoffMs = [500, 1500]; // delay before retry 2 and 3
+  let lastErr: any;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const run = appendQueue.then(() => appendDbOnce(event));
+    appendQueue = run.catch(() => {}); // keep the queue alive on errors
+    try {
+      return await run;
+    } catch (e) {
+      lastErr = e;
+      if (!isLockError(e) || attempt === maxAttempts) throw e;
+      console.warn(`[audit] SQLite lock contention, retry ${attempt}/${maxAttempts - 1}`, String(e).slice(0, 120));
+      await new Promise((r) => setTimeout(r, backoffMs[attempt - 1]));
+    }
+  }
+  throw lastErr; // unreachable (loop either returns or throws)
 }
 export async function appendAudit(event: { action: string; targetType: string; targetId?: string; actorId?: string; beforeJson?: any; afterJson?: any; tenantId?: string }) {
   const dbOk = await isDbAvailable();

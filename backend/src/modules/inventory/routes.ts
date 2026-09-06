@@ -7,6 +7,7 @@ import { withDb, isSqliteUrl } from '../../lib/db.js';
 import { matchesVuln, buildAliasIndex, candidateVulns } from '../../lib/version.js';
 import { signCommand, serverPublicKeyB64 } from '../../lib/pki.js';
 import { getLanUrls, backendPort } from '../../lib/net.js';
+import { capArray } from '../../lib/cap.js';
 
 // Advertised server addresses for agent failover (same source as /agent/server-urls).
 function lanServerUrls(): string[] {
@@ -613,6 +614,8 @@ inventoryRouter.post('/', async (req, res) => {
     };
     if (parsed.data.ipAddress) dev.ipAddress = parsed.data.ipAddress;
     devices.push(dev);
+    // Cap the fallback store (oldest dropped) — bounded memory during DB outage
+    capArray(devices);
     return { device: dev, source: 'fallback' };
   });
   res.status(201).json(data);
@@ -723,6 +726,8 @@ inventoryRouter.delete('/:id', async (req, res) => {
         const payloadHash = 'sha256:' + crypto.createHash('sha256').update(JSON.stringify(params)).digest('hex').slice(0, 16);
         const task = { id: 't_' + Math.random().toString(36).slice(2, 8), tenantId: 't_default', deviceId, action: 'uninstall_agent', paramsJson: params, payloadHash, signature: signCommand(payloadHash), status: 'dispatched', createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
         (remMod.remediationRouter as any).memoryTasks.push(task);
+        // Cap the shared fallback store (oldest dropped) — bounded memory during DB outage
+        capArray((remMod.remediationRouter as any).memoryTasks);
         pushCommands(deviceId, [{ id: task.id, action: 'uninstall_agent', params, payloadHash, signature: task.signature }]);
         await auditDevice('device.uninstall_dispatched', deviceId, { hostname: dev.hostname, taskId: task.id, actor });
         return { http: 202, body: { status: 'uninstall_pending', deviceId, hostname: dev.hostname, taskId: task.id, source: 'fallback' } };

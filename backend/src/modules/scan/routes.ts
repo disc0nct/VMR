@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb } from '../../lib/db.js';
 import { signCommand } from '../../lib/pki.js';
+import { capArray } from '../../lib/cap.js';
 export const scanRouter = Router();
 
 // Fallback when DB not available — real data in Prisma
@@ -93,6 +94,8 @@ scanRouter.post('/trigger', async (req, res) => {
       created.push({ id: 's_' + Math.random().toString(36).slice(2,6), deviceId: did, status: 'running', startedAt: new Date().toISOString(), full: !!full, payloadHash, signature, finishedAt: null as any, reportHash: null as any });
     }
     scans.push(...created);
+    // Cap the fallback store (oldest dropped) — bounded memory during DB outage
+    capArray(scans);
     created.forEach((c: any) => { c.status = 'completed'; c.finishedAt = new Date(Date.now()+2000).toISOString(); c.reportHash = 'sha256:'+crypto.createHash('sha256').update(JSON.stringify({ deviceId: c.deviceId, full: c.full })).digest('hex').slice(0,16); });
     return { scans: created, source: 'fallback', fleet, message: `Triggered ${created.length} scan(s). Agents will report on next heartbeat.` };
   });

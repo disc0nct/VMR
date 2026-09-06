@@ -236,13 +236,36 @@ if (process.env.NODE_ENV === 'production' && !(TLS_KEY && TLS_CERT && fs.existsS
   console.error('[FATAL] Refusing to boot: NODE_ENV=production requires TLS_KEY_PATH and TLS_CERT_PATH pointing to valid key/cert files (plain HTTP is not acceptable in production)');
   process.exit(1);
 }
+// Captured from the listen() call below so SIGINT/SIGTERM can drain connections
+// before process exit (graceful shutdown).
+let server: any = null;
 if (process.env.NODE_ENV !== 'test') {
   if (TLS_KEY && TLS_CERT && fs.existsSync(TLS_KEY) && fs.existsSync(TLS_CERT)) {
-    https.createServer(
+    server = https.createServer(
       { key: fs.readFileSync(TLS_KEY), cert: fs.readFileSync(TLS_CERT) },
       app as any
     ).listen(PORT, () => logger.info(`VMR backend on https://:${PORT} (on-prem, TLS)`));
   } else {
-    app.listen(PORT, () => logger.info(`VMR backend on :${PORT} (on-prem, HTTP dev — set TLS_KEY_PATH/TLS_CERT_PATH for https)`));
+    server = app.listen(PORT, () => logger.info(`VMR backend on :${PORT} (on-prem, HTTP dev — set TLS_KEY_PATH/TLS_CERT_PATH for https)`));
   }
 }
+
+// Graceful shutdown: stop accepting new connections, let in-flight requests
+// finish, then disconnect Prisma. Agents long-poll heartbeats for up to 25s and
+// keep sockets open — server.close() waits for them, so a force-exit timer
+// guarantees the process still terminates (container orchestrators escalate to
+// SIGKILL otherwise, killing requests mid-flight anyway).
+async function shutdown(signal: string) {
+  console.warn(`[shutdown] ${signal} received — closing server`);
+  if (!server) process.exit(0);
+  server.close(() => {
+    import('./lib/prisma.js')
+      .then(({ prisma }) => prisma.$disconnect())
+      .catch(() => {})
+      .finally(() => process.exit(0));
+  });
+  // Force-exit if close hangs (long-poll agents hold sockets)
+  setTimeout(() => process.exit(0), 10000).unref();
+}
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));
