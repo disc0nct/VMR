@@ -1,6 +1,7 @@
 "use client";
 import { useEffect, useState } from "react";
 import Link from "next/link";
+import { Modal } from "@heroui/react";
 import { Badge, Button } from "./ui";
 import { authHeaders } from "./auth";
 
@@ -117,65 +118,71 @@ export function EolExceptionModal({ deviceId, hostname, onClose, onDone }: {
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onClick={onClose}>
-      <div onClick={e => e.stopPropagation()} className="bg-surface border border-[var(--border-default)] rounded-lg w-full max-w-md p-4 space-y-3" role="dialog" aria-label="Request EOL exception">
-        <div className="flex justify-between items-center">
-          <h3 className="font-semibold text-text-primary">Request EOL exception</h3>
-          <button onClick={onClose} className="text-text-muted hover:text-text-primary" aria-label="Close">✕</button>
-        </div>
-        <div className="text-xs text-text-secondary">
-          {hostname ? <>Record why <span className="mono text-text-primary">{hostname}</span> keeps running past its end-of-life date. Accepted-risk exceptions need a second approver; the other types take effect immediately.</> : <>Record why this host keeps running past its end-of-life date.</>}
-        </div>
-        <div>
-          <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Exception type</label>
-          <select value={state} onChange={e => setState(e.target.value)} className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary">
-            {Object.entries(EXCEPTION_STATE_LABELS).map(([value, label]) => (
-              <option key={value} value={value}>{label}</option>
-            ))}
-          </select>
-        </div>
-        <div>
-          <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Reason *</label>
-          <textarea
-            value={reason}
-            onChange={e => setReason(e.target.value)}
-            rows={3}
-            placeholder="e.g. vendor patch scheduled for the October maintenance window — required"
-            className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary placeholder:text-text-muted focus:border-accent outline-none"
-          />
-          <div className={`mono text-2xs mt-1 ${reasonOk ? "text-text-muted" : "text-amber-600 dark:text-amber-400"}`}>{reason.trim().length}/20 min characters</div>
-        </div>
-        <div className="grid grid-cols-2 gap-2">
-          <div>
-            <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Owner *</label>
-            <input
-              value={owner}
-              onChange={e => setOwner(e.target.value)}
-              placeholder="name or team"
-              className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary placeholder:text-text-muted focus:border-accent outline-none"
-            />
-          </div>
-          <div>
-            <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Expires (max {MAX_EXCEPTION_DAYS}d)</label>
-            <input
-              type="date"
-              value={expiresAt}
-              min={minDate}
-              max={maxDate}
-              onChange={e => setExpiresAt(e.target.value)}
-              className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary"
-            />
-          </div>
-        </div>
-        {err && <div className={`text-xs ${err.includes("Failed") || err.includes("must") ? "text-vermilion" : "text-accent"}`}>{err}</div>}
-        <div className="flex justify-end gap-2">
-          <Button variant="secondary" onClick={onClose}>Cancel</Button>
-          <Button variant="primary" loading={loading} disabled={!canSubmit} onClick={handleSubmit}>
-            Submit request
-          </Button>
-        </div>
-        <div className="mono text-2xs text-text-muted">Audit: lifecycle.exception_created will be written with hash-chain • <Link href="/audit" className="text-accent hover:underline">Audit log</Link></div>
-      </div>
-    </div>
+    <Modal.Backdrop isOpen onOpenChange={(open) => { if (!open) onClose(); }}>
+      <Modal.Container>
+        <Modal.Dialog aria-label="Request EOL exception" className="sm:max-w-md">
+          <Modal.Header className="flex items-center justify-between gap-3">
+            <Modal.Heading className="font-semibold text-text-primary">Request EOL exception</Modal.Heading>
+            <Modal.CloseTrigger aria-label="Close" />
+          </Modal.Header>
+          <Modal.Body className="space-y-3">
+            <div className="text-xs text-text-secondary">
+              {hostname ? <>Record why <span className="mono text-text-primary">{hostname}</span> keeps running past its end-of-life date. Accepted-risk exceptions need a second approver; the other types take effect immediately.</> : <>Record why this host keeps running past its end-of-life date.</>}
+            </div>
+            <div>
+              <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Exception type</label>
+              <select value={state} onChange={e => setState(e.target.value)} className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary">
+                {Object.entries(EXCEPTION_STATE_LABELS).map(([value, label]) => (
+                  <option key={value} value={value}>{label}</option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Reason *</label>
+              <textarea
+                value={reason}
+                onChange={e => setReason(e.target.value)}
+                rows={3}
+                placeholder="e.g. vendor patch scheduled for the October maintenance window — required"
+                className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary placeholder:text-text-muted focus:border-accent outline-none"
+              />
+              <div className={`mono text-2xs mt-1 ${reasonOk ? "text-text-muted" : "text-amber-600 dark:text-amber-400"}`}>{reason.trim().length}/20 min characters</div>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Owner *</label>
+                <input
+                  value={owner}
+                  onChange={e => setOwner(e.target.value)}
+                  placeholder="name or team"
+                  className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary placeholder:text-text-muted focus:border-accent outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Expires (max {MAX_EXCEPTION_DAYS}d)</label>
+                <input
+                  type="date"
+                  value={expiresAt}
+                  min={minDate}
+                  max={maxDate}
+                  onChange={e => setExpiresAt(e.target.value)}
+                  className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary"
+                />
+              </div>
+            </div>
+            {err && <div className={`text-xs ${err.includes("Failed") || err.includes("must") ? "text-vermilion" : "text-accent"}`}>{err}</div>}
+          </Modal.Body>
+          <Modal.Footer>
+            <div className="flex justify-end gap-2 w-full">
+              <Button variant="secondary" onClick={onClose}>Cancel</Button>
+              <Button variant="primary" loading={loading} disabled={!canSubmit} onClick={handleSubmit}>
+                Submit request
+              </Button>
+            </div>
+          </Modal.Footer>
+          <div className="px-6 pb-4 mono text-2xs text-text-muted">Audit: lifecycle.exception_created will be written with hash-chain • <Link href="/audit" className="text-accent hover:underline">Audit log</Link></div>
+        </Modal.Dialog>
+      </Modal.Container>
+    </Modal.Backdrop>
   );
 }

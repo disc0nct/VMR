@@ -2,9 +2,21 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { Shell, PageHeader, Content } from "../../components/shell";
-import { Card, Badge, Button, Skeleton, EmptyState } from "../../components/ui";
+import { Card, Button, Skeleton, EmptyState } from "../../components/ui";
 import { useRole } from "../../components/rbac";
 import MaintenanceCalendar from "../../components/maintenance-calendar";
+import {
+  Chip,
+  Input,
+  Label,
+  ListBox,
+  Modal,
+  Select,
+  Switch,
+  Table,
+  TextArea,
+  TextField,
+} from "@heroui/react";
 
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
 
@@ -168,12 +180,15 @@ export default function PoliciesPage() {
           <div className="flex items-center justify-between gap-4 flex-wrap">
             <p className="text-xs text-text-secondary max-w-lg">When <b>ON</b>, agents execute package updates automatically based on the <span className="mono text-accent">auto_remediate</span> policy threshold. When <b>OFF</b>, findings are stored and you approve each remediation manually in the <Link href="/remediations" className="text-accent hover:underline font-medium">Remediations queue</Link>.</p>
             <div className="flex items-center gap-3">
-              <Badge variant={autoRem ? "success" : "neutral"}>{autoRemLoading ? "…" : autoRem ? "ON" : "OFF"}</Badge>
+              <Chip color={autoRem ? "success" : "default"} variant="soft" size="sm" className="font-mono text-2xs">{autoRemLoading ? "…" : autoRem ? "ON" : "OFF"}</Chip>
               <span title={canAutoRem ? "Toggle global auto-remediation" : `Requires SuperAdmin — you are ${roleLabel}`}>
-                <button onClick={toggleAutoRem} disabled={autoRemLoading || !canAutoRem} role="switch" aria-checked={autoRem}
-                  className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${autoRem ? "bg-accent" : "bg-[var(--border-strong)]"}`}>
-                  <span className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${autoRem ? "translate-x-[18px]" : "translate-x-[3px]"}`} />
-                </button>
+                <Switch isSelected={autoRem} onChange={() => toggleAutoRem()} isDisabled={autoRemLoading || !canAutoRem} aria-label="Toggle global auto-remediation" size="sm">
+                  <Switch.Content>
+                    <Switch.Control>
+                      <Switch.Thumb />
+                    </Switch.Control>
+                  </Switch.Content>
+                </Switch>
               </span>
             </div>
           </div>
@@ -186,13 +201,28 @@ export default function PoliciesPage() {
         <Card title="Create policy">
           <form onSubmit={create} className="space-y-3">
             <div className="flex flex-wrap gap-3 items-end">
-              <div><label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Type</label>
-                <select value={type} onChange={e => handleTypeChange(e.target.value)}
-                  className="bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary">
-                  {["scan_freq", "sla", "auto_remediate", "maintenance_window", "exclusion"].map(t => <option key={t}>{t}</option>)}
-                </select></div>
-              <div><label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Name</label>
-                <input value={name} onChange={e => setName(e.target.value)} required className="bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs w-48 text-text-primary" /></div>
+              <div>
+                <Select value={type} onChange={(v) => { if (v != null) handleTypeChange(String(v)); }}>
+                  <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Type</Label>
+                  <Select.Trigger>
+                    <Select.Value />
+                    <Select.Indicator />
+                  </Select.Trigger>
+                  <Select.Popover>
+                    <ListBox>
+                      {["scan_freq", "sla", "auto_remediate", "maintenance_window", "exclusion"].map(t => (
+                        <ListBox.Item key={t} id={t} textValue={t}>{t}<ListBox.ItemIndicator /></ListBox.Item>
+                      ))}
+                    </ListBox>
+                  </Select.Popover>
+                </Select>
+              </div>
+              <div>
+                <TextField value={name} onChange={setName}>
+                  <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Name</Label>
+                  <Input required className="mono text-xs w-48" />
+                </TextField>
+              </div>
             </div>
             {/* Auto-remediate granular controls */}
             {type === "auto_remediate" && (
@@ -202,10 +232,16 @@ export default function PoliciesPage() {
                     <div className="text-xs font-medium text-text-primary">KEV requires two approvals</div>
                     <div className="text-2xs text-text-secondary">When ON, KEV + risk ≥ threshold needs 2 distinct approvers (pending_approval → scheduled after 2nd)</div>
                   </div>
-                  <label className="flex items-center gap-2 cursor-pointer">
-                    <input type="checkbox" checked={kevTwoApprovals} onChange={e=> setKevTwoApprovals(e.target.checked)} className="rounded border-[var(--border-default)] text-accent focus:ring-accent" />
+                  <div className="flex items-center gap-2">
+                    <Switch isSelected={kevTwoApprovals} onChange={(v) => setKevTwoApprovals(v)} aria-label="KEV requires two approvals" size="sm">
+                      <Switch.Content>
+                        <Switch.Control>
+                          <Switch.Thumb />
+                        </Switch.Control>
+                      </Switch.Content>
+                    </Switch>
                     <span className="text-xs mono text-text-primary">{kevTwoApprovals ? "ON" : "OFF"}</span>
-                  </label>
+                  </div>
                 </div>
                 <div>
                   <div className="flex items-center justify-between">
@@ -221,8 +257,9 @@ export default function PoliciesPage() {
             {type === "maintenance_window" && (
               <div className="text-2xs text-text-muted bg-amber-500/10 border border-amber-500/20 rounded px-2 py-1">Supports <span className="mono">cron</span> &ldquo;0 2 * * 6&rdquo; + <span className="mono">timezone</span> (Intl) + <span className="mono">durationHours</span> spanning midnight + <span className="mono">blackouts: [&ldquo;YYYY-MM-DD&rdquo;]</span> holidays highlighted amber in calendar.</div>
             )}
-            <textarea value={config} onChange={e => setConfig(e.target.value)} rows={6}
-              className={`w-full bg-[var(--bg-input)] border rounded-md px-3 py-2 mono text-xs text-text-primary focus:border-accent outline-none ${configError ? "border-danger" : "border-[var(--border-default)]"}`} />
+            <TextField value={config} onChange={setConfig} aria-label="Policy config JSON">
+              <TextArea rows={6} className={`w-full mono text-xs ${configError ? "border-danger" : ""}`} />
+            </TextField>
             {configError && <div className="text-xs text-danger">JSON error: {configError}</div>}
             <span title={canCreate ? "Create a new policy" : `Requires Operator role — you are ${roleLabel}`}>
               <Button variant="primary" loading={creating} disabled={!!configError || !canCreate} type="submit">Create policy</Button>
@@ -238,22 +275,34 @@ export default function PoliciesPage() {
           : policiesError ? <EmptyState title="Could not load policies" description={policiesError} action={<Button variant="primary" onClick={load}>Retry</Button>} />
           : policies.length === 0 ? <EmptyState title="No policies" description="Create one above to control scanning, SLA, and auto-remediation behavior." />
           : (
-            <div className="overflow-auto">
-              <table className="data-table">
-                <thead><tr><th>Type</th><th>Name</th><th>Config</th><th>Status</th><th></th></tr></thead>
-                <tbody>
-                  {policies.map((p: any) => (
-                    <tr key={p.id}>
-                      <td className="mono text-text-secondary">{p.type}</td>
-                      <td className="text-text-primary font-medium">{p.name}</td>
-                      <td className="mono text-2xs text-text-muted max-w-[250px] truncate" title={JSON.stringify(p.configJson)}>{JSON.stringify(p.configJson)}</td>
-                      <td>{canCreate ? <button onClick={() => toggle(p)} className={`px-2 py-0.5 rounded text-2xs font-mono ${p.enabled ? "bg-accent/10 text-accent" : "bg-[var(--bg-code)] text-text-muted"}`}>{p.enabled ? "ON" : "OFF"}</button> : <span title={`Requires Operator role — you are ${roleLabel}`}><button disabled className={`px-2 py-0.5 rounded text-2xs font-mono cursor-not-allowed opacity-50 ${p.enabled ? "bg-accent/10 text-accent" : "bg-[var(--bg-code)] text-text-muted"}`}>{p.enabled ? "ON" : "OFF"}</button></span>}</td>
-                      <td>{canDelete ? <Button variant="ghost" onClick={() => setPendingDelete({ id: p.id, name: p.name })} className="!text-danger">Delete</Button> : <span title={`Requires SuperAdmin role — you are ${roleLabel}`}><Button variant="ghost" disabled className="!text-danger">Delete</Button></span>}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+            <Table variant="secondary">
+              <Table.ScrollContainer className="overflow-auto">
+                <Table.Content aria-label="Policies">
+                  <Table.Header>
+                    <Table.Column isRowHeader>Type</Table.Column>
+                    <Table.Column>Name</Table.Column>
+                    <Table.Column>Config</Table.Column>
+                    <Table.Column>Status</Table.Column>
+                    <Table.Column></Table.Column>
+                  </Table.Header>
+                  <Table.Body>
+                    {policies.map((p: any) => (
+                      <Table.Row key={p.id} id={p.id}>
+                        <Table.Cell><span className="mono text-text-secondary">{p.type}</span></Table.Cell>
+                        <Table.Cell><span className="text-text-primary font-medium">{p.name}</span></Table.Cell>
+                        <Table.Cell>
+                          <span className="block truncate mono text-2xs text-text-muted max-w-[250px]" title={JSON.stringify(p.configJson)}>{JSON.stringify(p.configJson)}</span>
+                        </Table.Cell>
+                        <Table.Cell>
+                          {canCreate ? <button onClick={() => toggle(p)} className={`px-2 py-0.5 rounded text-2xs font-mono ${p.enabled ? "bg-accent/10 text-accent" : "bg-[var(--bg-code)] text-text-muted"}`}>{p.enabled ? "ON" : "OFF"}</button> : <span title={`Requires Operator role — you are ${roleLabel}`}><button disabled className={`px-2 py-0.5 rounded text-2xs font-mono cursor-not-allowed opacity-50 ${p.enabled ? "bg-accent/10 text-accent" : "bg-[var(--bg-code)] text-text-muted"}`}>{p.enabled ? "ON" : "OFF"}</button></span>}
+                        </Table.Cell>
+                        <Table.Cell>{canDelete ? <Button variant="ghost" onClick={() => setPendingDelete({ id: p.id, name: p.name })} className="!text-danger">Delete</Button> : <span title={`Requires SuperAdmin role — you are ${roleLabel}`}><Button variant="ghost" disabled className="!text-danger">Delete</Button></span>}</Table.Cell>
+                      </Table.Row>
+                    ))}
+                  </Table.Body>
+                </Table.Content>
+              </Table.ScrollContainer>
+            </Table>
           )}
         </Card>
 
@@ -261,22 +310,23 @@ export default function PoliciesPage() {
         <MaintenanceCalendar policies={policies} />
 
         {/* Inline delete confirmation (no native confirm()) */}
-        {pendingDelete && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true">
-            <div className="bg-surface border border-[var(--border-default)] rounded-lg max-w-sm w-full">
-              <div className="px-4 py-3 border-b border-[var(--border-default)]">
-                <div className="text-sm font-semibold text-text-primary">Delete policy?</div>
-              </div>
-              <div className="p-4 space-y-3">
-                <div className="text-xs text-text-secondary">Delete policy <span className="mono text-text-primary">&ldquo;{pendingDelete.name}&rdquo;</span>? This cannot be undone.</div>
-                <div className="flex items-center justify-end gap-2">
-                  <Button variant="secondary" onClick={() => setPendingDelete(null)}>Cancel</Button>
-                  <Button variant="danger" loading={deleting} onClick={confirmDelete}>Delete</Button>
-                </div>
-              </div>
-            </div>
-          </div>
-        )}
+        <Modal.Backdrop isOpen={!!pendingDelete} onOpenChange={(open) => { if (!open) setPendingDelete(null); }}>
+          <Modal.Container>
+            <Modal.Dialog aria-label="Delete policy" className="sm:max-w-sm">
+              <Modal.CloseTrigger />
+              <Modal.Header>
+                <Modal.Heading>Delete policy?</Modal.Heading>
+              </Modal.Header>
+              <Modal.Body>
+                <div className="text-xs text-text-secondary">Delete policy <span className="mono text-text-primary">&ldquo;{pendingDelete?.name}&rdquo;</span>? This cannot be undone.</div>
+              </Modal.Body>
+              <Modal.Footer>
+                <Button variant="secondary" onClick={() => setPendingDelete(null)}>Cancel</Button>
+                <Button variant="danger" loading={deleting} onClick={confirmDelete}>Delete</Button>
+              </Modal.Footer>
+            </Modal.Dialog>
+          </Modal.Container>
+        </Modal.Backdrop>
       </Content>
     </Shell>
   );

@@ -15,8 +15,8 @@ import { useAuth, authHeaders } from "../components/auth";
 // TS 5.9.3 those resolve without `children` (the same failure already exists
 // in app/findings/page.tsx, out of scope). These narrow `any` adapters keep
 // genuine HeroUI runtime rendering while keeping `tsc` green. No behavior change.
-const HButton = Button as any;
-const HTable = Table as any;
+const HButton = Button;
+const HTable = Table;
 
 const API = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1").replace(/\/$/, "");
 

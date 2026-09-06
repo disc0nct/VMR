@@ -6,6 +6,7 @@ import logo from "../../components/logo.png";
 import { useRouter, useSearchParams } from "next/navigation";
 import { ThemeToggle } from "../../components/theme-toggle";
 import { Button } from "../../components/ui";
+import { Alert, Card, Input, Label, TextField } from "@heroui/react";
 import { notifyAuthChange, authHeaders, getToken } from "../../components/auth";
 
 /** Allow only in-app destinations: exactly one leading "/". Rejects
@@ -115,26 +116,35 @@ function LoginInner() {
             <div className="text-2xs text-text-muted mt-1">Vulnerability Management & Remediation · On-prem</div>
           </div>
 
-          <form onSubmit={submit} className="bg-surface border border-[var(--border-default)] rounded-lg shadow-sm p-6 space-y-4">
-            <div>
-              <label className="block text-2xs font-mono uppercase tracking-[0.08em] text-text-muted mb-1.5">Email</label>
-              <input value={email} onChange={e => setEmail(e.target.value)} placeholder="you@company.com" autoComplete="email" required
-                className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-3 py-2 text-sm text-text-primary focus:border-accent outline-none" />
-            </div>
-            <div>
-              <label className="block text-2xs font-mono uppercase tracking-[0.08em] text-text-muted mb-1.5">Password</label>
-              <input value={password} onChange={e => setPassword(e.target.value)} type="password" autoComplete="current-password" required
-                className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-3 py-2 text-sm text-text-primary focus:border-accent outline-none" />
-            </div>
-            {mfaRequired && (
-              <div>
-                <label className="block text-2xs font-mono uppercase tracking-[0.08em] text-text-muted mb-1.5">MFA Code</label>
-                <input value={totpCode} onChange={e => setTotpCode(e.target.value)} placeholder="000000" inputMode="numeric" maxLength={6}
-                  className="w-full bg-[var(--bg-input)] border border-amber-500/40 rounded-md px-3 py-2 text-sm text-text-primary focus:border-accent outline-none tracking-[0.3em] text-center" />
-              </div>
-            )}
-            <Button variant="primary" loading={loading} disabled={checking} className="w-full !py-2">{checking ? "Checking session…" : loading ? "Signing in…" : "Sign in"}</Button>
-            {msg && <div className={`text-xs px-3 py-2 rounded-md border ${msgOk ? "bg-accent/10 border-accent/30 text-accent" : "bg-danger/10 border-danger/30 text-danger"}`}>{msg}</div>}
+          <form onSubmit={submit}>
+            <Card variant="transparent" className="bg-surface border border-[var(--border-default)] rounded-lg shadow-sm p-6 space-y-4">
+              <TextField value={email} onChange={setEmail} isRequired name="email" autoComplete="email" fullWidth>
+                <Label className="block text-2xs font-mono uppercase tracking-[0.08em] text-text-muted mb-1.5">Email</Label>
+                <Input placeholder="you@company.com"
+                  className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-3 py-2 text-sm text-text-primary focus:border-accent outline-none" />
+              </TextField>
+              <TextField value={password} onChange={setPassword} isRequired name="password" autoComplete="current-password" fullWidth>
+                <Label className="block text-2xs font-mono uppercase tracking-[0.08em] text-text-muted mb-1.5">Password</Label>
+                <Input type="password"
+                  className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-3 py-2 text-sm text-text-primary focus:border-accent outline-none" />
+              </TextField>
+              {mfaRequired && (
+                <TextField value={totpCode} onChange={setTotpCode} name="totpCode" fullWidth>
+                  <Label className="block text-2xs font-mono uppercase tracking-[0.08em] text-text-muted mb-1.5">MFA Code</Label>
+                  <Input placeholder="000000" inputMode="numeric" maxLength={6}
+                    className="w-full bg-[var(--bg-input)] border border-amber-500/40 rounded-md px-3 py-2 text-sm text-text-primary focus:border-accent outline-none tracking-[0.3em] text-center" />
+                </TextField>
+              )}
+              <Button variant="primary" loading={loading} disabled={checking} className="w-full !py-2">{checking ? "Checking session…" : loading ? "Signing in…" : "Sign in"}</Button>
+              {msg && (
+                <Alert status={msgOk ? "accent" : "danger"} className="text-xs">
+                  <Alert.Indicator />
+                  <Alert.Content>
+                    <Alert.Description>{msg}</Alert.Description>
+                  </Alert.Content>
+                </Alert>
+              )}
+            </Card>
           </form>
 
           <div className="mt-4 text-center">

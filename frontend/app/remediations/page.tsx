@@ -1,17 +1,29 @@
 "use client";
-import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { Shell, PageHeader, Content } from "../../components/shell";
-import { Card, Badge, Button, Skeleton, EmptyState } from "../../components/ui";
+import { Card, Button, EmptyState } from "../../components/ui";
 import { Pager } from "../../components/pager";
 import { useRole } from "../../components/rbac";
+import {
+  Chip,
+  Input,
+  Label,
+  Modal,
+  Skeleton,
+  Switch,
+  Table,
+  Tabs,
+  TextArea,
+  TextField,
+} from "@heroui/react";
 const API = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1").replace(/\/$/, "");
 
 const STATUSES = ["All", "pending_approval", "scheduled", "dispatched", "executing", "success", "verified", "failed", "rolled_back", "rejected"] as const;
 
-const STATUS_BADGE: Record<string, "success" | "warning" | "danger" | "info" | "neutral"> = {
-  pending_approval: "warning", scheduled: "info", dispatched: "info", executing: "info",
-  success: "success", verified: "success", failed: "danger", rolled_back: "neutral", rejected: "neutral",
+const STATUS_CHIP: Record<string, "success" | "warning" | "danger" | "accent" | "default"> = {
+  pending_approval: "warning", scheduled: "accent", dispatched: "accent", executing: "accent",
+  success: "success", verified: "success", failed: "danger", rolled_back: "default", rejected: "danger",
 };
 
 function ErrorState({ message, onRetry }: { message: string; onRetry: () => void }) {
@@ -287,11 +299,20 @@ export default function RemediationsPage() {
           <div className="flex items-center gap-3 flex-wrap">
             <span className="flex items-center gap-2" title={canAutoRem ? "Toggle global auto-remediation (also on Policies)" : `Requires SuperAdmin — you are ${role || "not signed in"}`}>
               <span className="mono text-2xs uppercase tracking-wide text-text-muted">auto-remediation</span>
-              <Badge variant={autoRem ? "success" : "neutral"}>{autoRemLoading ? "…" : autoRem ? "ON" : "OFF"}</Badge>
-              <button onClick={toggleAutoRem} disabled={autoRemLoading || !canAutoRem} role="switch" aria-checked={autoRem} aria-label="Toggle auto-remediation"
-                className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${autoRem ? "bg-accent" : "bg-[var(--border-strong)]"}`}>
-                <span className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${autoRem ? "translate-x-[18px]" : "translate-x-[3px]"}`} />
-              </button>
+              <Chip color={autoRem ? "success" : "default"} variant="soft" size="sm" className="font-mono text-2xs">{autoRemLoading ? "…" : autoRem ? "ON" : "OFF"}</Chip>
+              <Switch
+                isSelected={autoRem}
+                onChange={() => toggleAutoRem()}
+                isDisabled={autoRemLoading || !canAutoRem}
+                aria-label="Toggle auto-remediation"
+                size="sm"
+              >
+                <Switch.Content>
+                  <Switch.Control>
+                    <Switch.Thumb />
+                  </Switch.Control>
+                </Switch.Content>
+              </Switch>
             </span>
             <Button variant="secondary" onClick={load}>Refresh</Button>
           </div>
@@ -301,22 +322,30 @@ export default function RemediationsPage() {
       <Content>
         <Card padding="p-3">
           <div className="flex flex-wrap gap-1.5">
-            {STATUSES.map(s => {
-              const active = statusFilter === s;
-              const n = s === "All" ? tasks.length : (counts[s] || 0);
-              return (
-                <button key={s} onClick={() => setStatusFilter(s)}
-                  className={`px-2.5 py-1 rounded-md mono text-2xs ${active ? "bg-accent text-white" : "bg-[var(--bg-app)] border border-[var(--border-default)] text-text-secondary hover:text-text-primary"}`}>
-                  {s === "All" ? "All" : s.replace(/_/g, " ")} {n > 0 && `(${n})`}
-                </button>
-              );
-            })}
+            <Tabs
+              selectedKey={statusFilter}
+              onSelectionChange={(k) => setStatusFilter(String(k))}
+            >
+              <Tabs.ListContainer>
+                <Tabs.List aria-label="Status filter" className="flex flex-wrap gap-1.5">
+                  {STATUSES.map(s => {
+                    const n = s === "All" ? tasks.length : (counts[s] || 0);
+                    return (
+                      <Tabs.Tab key={s} id={s} className="mono text-2xs">
+                        {s === "All" ? "All" : s.replace(/_/g, " ")} {n > 0 && `(${n})`}
+                        <Tabs.Indicator />
+                      </Tabs.Tab>
+                    );
+                  })}
+                </Tabs.List>
+              </Tabs.ListContainer>
+            </Tabs>
           </div>
         </Card>
 
         <Card padding="p-0">
           {loading ? (
-            <div className="p-4 space-y-2">{[...Array(4)].map((_, i) => <Skeleton key={i} />)}</div>
+            <div className="p-4 space-y-2">{[...Array(4)].map((_, i) => <Skeleton key={i} className="h-4 w-full" />)}</div>
           ) : (loadError && tasks.length === 0) ? (
             <div className="p-4"><ErrorState message={loadError} onRetry={load} /></div>
           ) : filtered.length === 0 ? (
@@ -340,276 +369,288 @@ export default function RemediationsPage() {
                 <button onClick={() => setSelected(new Set())} className="mono text-2xs text-text-muted hover:text-text-primary underline">Clear</button>
               </div>
             )}
-            <div className="overflow-auto max-h-[600px]">
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th><input type="checkbox" aria-label="Select all on page" checked={paged.length > 0 && paged.every((t: any) => selected.has(t.id))} onChange={(e) => {
-                      const next = new Set(selected);
-                      if (e.target.checked) paged.forEach((t: any) => next.add(t.id));
-                      else paged.forEach((t: any) => next.delete(t.id));
-                      setSelected(next);
-                    }} /></th>
-                    <th>Status</th><th>Action</th><th>Target</th><th>CVE</th><th>Device</th><th>Created</th><th>Actions</th></tr>
-                </thead>
-                <tbody>
-                  {paged.map((t: any) => {
-                    const p = paramsOf(t);
-                    const rj = typeof t.resultJson === "string" ? (() => { try { return JSON.parse(t.resultJson); } catch { return null; } })() : t.resultJson;
-                    const hasResult = Boolean(rj && (rj.stdout || rj.verification || rj.exitCode !== undefined || rj.preHash || rj.postHash || rj.receivedAt));
-                    const target = p.pkg || p.kb || p.name || p.service || p.key || "—";
-                    const cve = (t.findingId && findingCve[t.findingId]) || p.cve || "";
-                    const open = expanded === t.id;
-                    // "failed" after a clean exit + failed verification means NOT FIXED,
-                    // not "the command broke" — label it so operators don't retry blindly.
-                    const statusLabel = t.status === "failed" && rj && rj.exitCode === 0 && rj.verification
-                      ? "not fixed"
-                      : t.status.replace(/_/g, " ");
-                    // "waiting for agent" staleness: re-dispatch if silent > 60s
-                    const ts = t.updatedAt || t.createdAt ? new Date(t.updatedAt || t.createdAt).getTime() : 0;
-                    const silentSecs = mounted && ts && !Number.isNaN(ts) ? Math.floor((Date.now() - ts) / 1000) : 0;
-                    const silentOver60 = (t.status === "dispatched" || t.status === "executing") && silentSecs > 60;
-                    return (
-                      <Fragment key={t.id}>
-                      <tr className={`hover:bg-surface-hover ${selected.has(t.id) ? "bg-accent/5" : ""}`}>
-                        <td><input type="checkbox" aria-label={`Select task ${t.id}`} checked={selected.has(t.id)} onChange={(e) => {
-                          const next = new Set(selected);
-                          if (e.target.checked) next.add(t.id); else next.delete(t.id);
-                          setSelected(next);
-                        }} /></td>
-                        <td>
-                          {hasResult ? (
-                            <button onClick={() => setExpanded(open ? null : t.id)} className="flex items-center gap-1.5" title="Toggle details">
-                              <Badge variant={STATUS_BADGE[t.status] || "neutral"}>{statusLabel}</Badge>
-                              <span className="mono text-2xs text-text-muted">{open ? "▾" : "▸"}</span>
-                            </button>
-                          ) : (
-                            <Badge variant={STATUS_BADGE[t.status] || "neutral"}>{statusLabel}</Badge>
-                          )}
-                        </td>
-                        <td className="mono text-xs text-text-primary">{t.action.replace(/_/g, " ")}</td>
-                        <td className="mono text-2xs text-text-secondary max-w-[180px]"><span className="block truncate" title={String(target)}>{target}</span></td>
-                        <td className="mono text-2xs">{cve ? <Link href={`/findings?q=${cve}`} className="text-accent hover:underline">{cve}</Link> : <span className="text-text-muted">—</span>}</td>
-                        <td className="mono text-2xs">{t.deviceId ? <Link href={`/devices/${t.deviceId}`} className="text-accent hover:underline">{deviceName[t.deviceId] || String(t.deviceId).slice(-8)}</Link> : "—"}</td>
-                        <td className="mono text-2xs text-text-muted">{t.createdAt ? new Date(t.createdAt).toLocaleString() : "—"}</td>
-                        <td>
-                          <div className="flex gap-1 flex-wrap">
-                            {!canAct ? (
-                              t.status === "pending_approval" ? (
+            <Table variant="secondary">
+              <Table.ScrollContainer className="max-h-[600px] overflow-auto">
+                <Table.Content aria-label="Remediation tasks" className="min-w-[1100px]">
+                  <Table.Header className="sticky top-0 z-10 bg-surface">
+                    <Table.Column className="w-10">
+                      <input type="checkbox" aria-label="Select all on page" checked={paged.length > 0 && paged.every((t: any) => selected.has(t.id))} onChange={(e) => {
+                        const next = new Set(selected);
+                        if (e.target.checked) paged.forEach((t: any) => next.add(t.id));
+                        else paged.forEach((t: any) => next.delete(t.id));
+                        setSelected(next);
+                      }} />
+                    </Table.Column>
+                    <Table.Column isRowHeader>Status</Table.Column>
+                    <Table.Column>Action</Table.Column>
+                    <Table.Column>Target</Table.Column>
+                    <Table.Column>CVE</Table.Column>
+                    <Table.Column>Device</Table.Column>
+                    <Table.Column>Created</Table.Column>
+                    <Table.Column>Actions</Table.Column>
+                  </Table.Header>
+                  <Table.Body>
+                    {paged.flatMap((t: any) => {
+                      const p = paramsOf(t);
+                      const rj = typeof t.resultJson === "string" ? (() => { try { return JSON.parse(t.resultJson); } catch { return null; } })() : t.resultJson;
+                      const hasResult = Boolean(rj && (rj.stdout || rj.verification || rj.exitCode !== undefined || rj.preHash || rj.postHash || rj.receivedAt));
+                      const target = p.pkg || p.kb || p.name || p.service || p.key || "—";
+                      const cve = (t.findingId && findingCve[t.findingId]) || p.cve || "";
+                      const open = expanded === t.id;
+                      // "failed" after a clean exit + failed verification means NOT FIXED,
+                      // not "the command broke" — label it so operators don't retry blindly.
+                      const statusLabel = t.status === "failed" && rj && rj.exitCode === 0 && rj.verification
+                        ? "not fixed"
+                        : t.status.replace(/_/g, " ");
+                      // "waiting for agent" staleness: re-dispatch if silent > 60s
+                      const ts = t.updatedAt || t.createdAt ? new Date(t.updatedAt || t.createdAt).getTime() : 0;
+                      const silentSecs = mounted && ts && !Number.isNaN(ts) ? Math.floor((Date.now() - ts) / 1000) : 0;
+                      const silentOver60 = (t.status === "dispatched" || t.status === "executing") && silentSecs > 60;
+                      const rows = [
+                        <Table.Row key={t.id} id={t.id} className={`hover:bg-surface-hover ${selected.has(t.id) ? "bg-accent/5" : ""}`}>
+                          <Table.Cell><input type="checkbox" aria-label={`Select task ${t.id}`} checked={selected.has(t.id)} onChange={(e) => {
+                            const next = new Set(selected);
+                            if (e.target.checked) next.add(t.id); else next.delete(t.id);
+                            setSelected(next);
+                          }} /></Table.Cell>
+                          <Table.Cell>
+                            {hasResult ? (
+                              <button onClick={() => setExpanded(open ? null : t.id)} className="flex items-center gap-1.5" title="Toggle details">
+                                <Chip color={STATUS_CHIP[t.status] || "default"} variant="soft" size="sm" className="font-mono text-2xs">{statusLabel}</Chip>
+                                <span className="mono text-2xs text-text-muted">{open ? "▾" : "▸"}</span>
+                              </button>
+                            ) : (
+                              <Chip color={STATUS_CHIP[t.status] || "default"} variant="soft" size="sm" className="font-mono text-2xs">{statusLabel}</Chip>
+                            )}
+                          </Table.Cell>
+                          <Table.Cell className="mono text-xs text-text-primary">{t.action.replace(/_/g, " ")}</Table.Cell>
+                          <Table.Cell className="mono text-2xs text-text-secondary max-w-[180px]"><span className="block truncate" title={String(target)}>{target}</span></Table.Cell>
+                          <Table.Cell className="mono text-2xs">{cve ? <Link href={`/findings?q=${cve}`} className="text-accent hover:underline">{cve}</Link> : <span className="text-text-muted">—</span>}</Table.Cell>
+                          <Table.Cell className="mono text-2xs">{t.deviceId ? <Link href={`/devices/${t.deviceId}`} className="text-accent hover:underline">{deviceName[t.deviceId] || String(t.deviceId).slice(-8)}</Link> : "—"}</Table.Cell>
+                          <Table.Cell className="mono text-2xs text-text-muted">{t.createdAt ? new Date(t.createdAt).toLocaleString() : "—"}</Table.Cell>
+                          <Table.Cell>
+                            <div className="flex gap-1 flex-wrap">
+                              {!canAct ? (
+                                t.status === "pending_approval" ? (
+                                  <>
+                                    <span title="Requires Operator role to approve" className="opacity-50"><Button variant="ghost" disabled>Approve</Button></span>
+                                    <span title="Requires Operator role to reject" className="opacity-50"><Button variant="ghost" disabled>Reject</Button></span>
+                                  </>
+                                ) : t.status === "scheduled" ? (
+                                  <span title="Requires Operator role to dispatch" className="opacity-50"><Button variant="ghost" disabled>Dispatch now</Button></span>
+                                ) : t.status === "success" ? (
+                                  <>
+                                    <span title="Requires Operator role to verify" className="opacity-50"><Button variant="primary" disabled>Verify</Button></span>
+                                    <span title="Requires Operator role to roll back" className="opacity-50"><Button variant="ghost" disabled>Rollback</Button></span>
+                                  </>
+                                ) : (t.status === "verified" || t.status === "failed") ? (
+                                  <span title="Requires Operator role to roll back" className="opacity-50"><Button variant="ghost" disabled>Rollback</Button></span>
+                                ) : silentOver60 ? (
+                                  <span title="Requires Operator role to dispatch" className="opacity-50"><Button variant="ghost" disabled>Retry dispatch</Button></span>
+                                ) : (
+                                  <span title="Requires Operator role" className="opacity-50"><Button variant="ghost" disabled>Approve</Button></span>
+                                )
+                              ) : t.status === "pending_approval" ? (
                                 <>
-                                  <span title="Requires Operator role to approve" className="opacity-50"><Button variant="ghost" disabled>Approve</Button></span>
-                                  <span title="Requires Operator role to reject" className="opacity-50"><Button variant="ghost" disabled>Reject</Button></span>
+                                  <Button variant="primary" loading={busyId === t.id + "approve"} onClick={() => act(t.id, "approve")}>Approve</Button>
+                                  <Button variant="secondary" loading={busyId === t.id + "reject"} onClick={() => openReject(t)}>Reject</Button>
                                 </>
                               ) : t.status === "scheduled" ? (
-                                <span title="Requires Operator role to dispatch" className="opacity-50"><Button variant="ghost" disabled>Dispatch now</Button></span>
+                                <Button variant="primary" loading={busyId === t.id + "schedule"} onClick={() => act(t.id, "schedule", { windowId: "immediate" })}>Dispatch now</Button>
+                              ) : t.status === "dispatched" || t.status === "executing" ? (
+                                silentOver60 ? (
+                                  <span className="flex items-center gap-1.5">
+                                    <span className="mono text-2xs text-vermilion self-center">agent silent &gt;60s</span>
+                                    <Button variant="secondary" loading={busyId === t.id + "schedule"} onClick={() => act(t.id, "schedule", { windowId: "immediate" })} title="Re-dispatch immediately">Retry dispatch</Button>
+                                  </span>
+                                ) : (
+                                  <span className="mono text-2xs text-text-muted self-center">waiting for agent (≤60s)</span>
+                                )
                               ) : t.status === "success" ? (
                                 <>
-                                  <span title="Requires Operator role to verify" className="opacity-50"><Button variant="primary" disabled>Verify</Button></span>
-                                  <span title="Requires Operator role to roll back" className="opacity-50"><Button variant="ghost" disabled>Rollback</Button></span>
+                                  <Button variant="primary" loading={busyId === t.id + "verify"} onClick={() => act(t.id, "verify")}>Verify</Button>
+                                  <Button variant="ghost" loading={busyId === t.id + "rollback"} onClick={() => openRollback(t)}>Rollback</Button>
                                 </>
-                              ) : (t.status === "verified" || t.status === "failed") ? (
-                                <span title="Requires Operator role to roll back" className="opacity-50"><Button variant="ghost" disabled>Rollback</Button></span>
-                              ) : silentOver60 ? (
-                                <span title="Requires Operator role to dispatch" className="opacity-50"><Button variant="ghost" disabled>Retry dispatch</Button></span>
-                              ) : (
-                                <span title="Requires Operator role" className="opacity-50"><Button variant="ghost" disabled>Approve</Button></span>
-                              )
-                            ) : t.status === "pending_approval" ? (
-                              <>
-                                <Button variant="primary" loading={busyId === t.id + "approve"} onClick={() => act(t.id, "approve")}>Approve</Button>
-                                <Button variant="secondary" loading={busyId === t.id + "reject"} onClick={() => openReject(t)}>Reject</Button>
-                              </>
-                            ) : t.status === "scheduled" ? (
-                              <Button variant="primary" loading={busyId === t.id + "schedule"} onClick={() => act(t.id, "schedule", { windowId: "immediate" })}>Dispatch now</Button>
-                            ) : t.status === "dispatched" || t.status === "executing" ? (
-                              silentOver60 ? (
-                                <span className="flex items-center gap-1.5">
-                                  <span className="mono text-2xs text-vermilion self-center">agent silent &gt;60s</span>
-                                  <Button variant="secondary" loading={busyId === t.id + "schedule"} onClick={() => act(t.id, "schedule", { windowId: "immediate" })} title="Re-dispatch immediately">Retry dispatch</Button>
-                                </span>
-                              ) : (
-                                <span className="mono text-2xs text-text-muted self-center">waiting for agent (≤60s)</span>
-                              )
-                            ) : t.status === "success" ? (
-                              <>
-                                <Button variant="primary" loading={busyId === t.id + "verify"} onClick={() => act(t.id, "verify")}>Verify</Button>
+                              ) : t.status === "verified" ? (
                                 <Button variant="ghost" loading={busyId === t.id + "rollback"} onClick={() => openRollback(t)}>Rollback</Button>
-                              </>
-                            ) : t.status === "verified" ? (
-                              <Button variant="ghost" loading={busyId === t.id + "rollback"} onClick={() => openRollback(t)}>Rollback</Button>
-                            ) : t.status === "failed" ? (
-                              <Button variant="ghost" loading={busyId === t.id + "rollback"} onClick={() => openRollback(t)}>Rollback</Button>
-                            ) : (
-                              <span className="mono text-2xs text-text-muted">—</span>
-                            )}
-                          </div>
-                        </td>
-                      </tr>
-                      {open && hasResult && rj && (() => {
-                        const ver = humanVerification(rj.verification);
-                        const cmdOk = rj.exitCode === 0;
-                        const summary = ver?.ok === false
-                          ? "The command ran on the host, but verification found the vulnerability is still there — the finding stays open."
-                          : ver?.ok === true
-                            ? "Command ran and verification confirmed the fix."
-                            : cmdOk
-                              ? "Command ran successfully on the host."
-                              : "The command failed on the host.";
-                        return (
-                        <tr>
-                          <td colSpan={8} className="bg-[var(--bg-app)]">
-                            <div className="text-xs space-y-2 p-2">
-                              {rj.rejected && (
-                                <div className="font-medium text-vermilion">
-                                  Rejected by {rj.rejectedBy || "an operator"} on {rj.rejectedAt ? new Date(rj.rejectedAt).toLocaleString() : "unknown date"} — no command was sent to the host.
-                                  {rj.rejectedReason ? ` Reason: ${rj.rejectedReason}` : ""}
-                                </div>
+                              ) : t.status === "failed" ? (
+                                <Button variant="ghost" loading={busyId === t.id + "rollback"} onClick={() => openRollback(t)}>Rollback</Button>
+                              ) : (
+                                <span className="mono text-2xs text-text-muted">—</span>
                               )}
-                              <div className={`font-medium ${ver?.ok === false || !cmdOk ? "text-vermilion" : "text-teal-600 dark:text-teal-400"}`}>{summary}</div>
-                              <div className="mono text-2xs">
-                                <span className="text-text-muted">Agent report: </span>
-                                <span className={cmdOk ? "text-teal-600 dark:text-teal-400" : "text-vermilion"}>
-                                  {cmdOk ? "command completed successfully" : `command failed (exit ${rj.exitCode})`}
-                                </span>
-                                {rj.receivedAt && <span className="text-text-muted"> • reported {new Date(rj.receivedAt).toLocaleString()}</span>}
-                              </div>
-                              {rj.stdout && (
-                                <div>
-                                  <div className="mono text-2xs text-text-muted mb-1">Output from the agent on the host:</div>
-                                  <pre className="whitespace-pre-wrap break-all text-2xs mono text-text-secondary max-h-32 overflow-auto border border-[var(--border-default)] rounded p-2 bg-[var(--bg-surface)]">{String(rj.stdout).slice(0, 1500)}</pre>
-                                </div>
-                              )}
-                              {ver && (
-                                <div className={`mono text-2xs ${ver.ok === true ? "text-teal-600 dark:text-teal-400" : ver.ok === false ? "text-vermilion" : "text-text-secondary"}`}>
-                                  Verification: {ver.text}
-                                </div>
-                              )}
-                              <div className="mono text-2xs text-text-muted">
-                                Before/after state fingerprints (tamper-evident): {String(rj.preHash || "—").slice(0, 20)}… → {String(rj.postHash || "—").slice(0, 20)}…
-                              </div>
                             </div>
-                          </td>
-                        </tr>
-                        );
-                      })()}
-                      </Fragment>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-            <div className="border-t border-[var(--border-default)] p-3">
-              <Pager
-                page={safePage}
-                totalPages={totalPages}
-                pageSize={pageSize}
-                pageSizes={[15, 25, 50, 100]}
-                total={filtered.length}
-                onPage={(p) => setPage(p)}
-                onPageSize={(s) => { setPageSize(s); setPage(1); }}
-              />
-            </div>
+                          </Table.Cell>
+                        </Table.Row>,
+                      ];
+                      if (open && hasResult && rj) {
+                        rows.push((() => {
+                          const ver = humanVerification(rj.verification);
+                          const cmdOk = rj.exitCode === 0;
+                          const summary = ver?.ok === false
+                            ? "The command ran on the host, but verification found the vulnerability is still there — the finding stays open."
+                            : ver?.ok === true
+                              ? "Command ran and verification confirmed the fix."
+                              : cmdOk
+                                ? "Command ran successfully on the host."
+                                : "The command failed on the host.";
+                          return (
+                            <Table.Row key={`${t.id}-detail`} id={`${t.id}-detail`}>
+                              <Table.Cell colSpan={8} className="bg-[var(--bg-app)]">
+                                <div className="text-xs space-y-2 p-2">
+                                  {rj.rejected && (
+                                    <div className="font-medium text-vermilion">
+                                      Rejected by {rj.rejectedBy || "an operator"} on {rj.rejectedAt ? new Date(rj.rejectedAt).toLocaleString() : "unknown date"} — no command was sent to the host.
+                                      {rj.rejectedReason ? ` Reason: ${rj.rejectedReason}` : ""}
+                                    </div>
+                                  )}
+                                  <div className={`font-medium ${ver?.ok === false || !cmdOk ? "text-vermilion" : "text-teal-600 dark:text-teal-400"}`}>{summary}</div>
+                                  <div className="mono text-2xs">
+                                    <span className="text-text-muted">Agent report: </span>
+                                    <span className={cmdOk ? "text-teal-600 dark:text-teal-400" : "text-vermilion"}>
+                                      {cmdOk ? "command completed successfully" : `command failed (exit ${rj.exitCode})`}
+                                    </span>
+                                    {rj.receivedAt && <span className="text-text-muted"> • reported {new Date(rj.receivedAt).toLocaleString()}</span>}
+                                  </div>
+                                  {rj.stdout && (
+                                    <div>
+                                      <div className="mono text-2xs text-text-muted mb-1">Output from the agent on the host:</div>
+                                      <pre className="whitespace-pre-wrap break-all text-2xs mono text-text-secondary max-h-32 overflow-auto border border-[var(--border-default)] rounded p-2 bg-[var(--bg-surface)]">{String(rj.stdout).slice(0, 1500)}</pre>
+                                    </div>
+                                  )}
+                                  {ver && (
+                                    <div className={`mono text-2xs ${ver.ok === true ? "text-teal-600 dark:text-teal-400" : ver.ok === false ? "text-vermilion" : "text-text-secondary"}`}>
+                                      Verification: {ver.text}
+                                    </div>
+                                  )}
+                                  <div className="mono text-2xs text-text-muted">
+                                    Before/after state fingerprints (tamper-evident): {String(rj.preHash || "—").slice(0, 20)}… → {String(rj.postHash || "—").slice(0, 20)}…
+                                  </div>
+                                </div>
+                              </Table.Cell>
+                            </Table.Row>
+                          );
+                        })());
+                      }
+                      return rows;
+                    })}
+                  </Table.Body>
+                </Table.Content>
+              </Table.ScrollContainer>
+              <Table.Footer className="border-t border-[var(--border-default)] p-3">
+                <Pager
+                  page={safePage}
+                  totalPages={totalPages}
+                  pageSize={pageSize}
+                  pageSizes={[15, 25, 50, 100]}
+                  total={filtered.length}
+                  onPage={(p) => setPage(p)}
+                  onPageSize={(s) => { setPageSize(s); setPage(1); }}
+                />
+              </Table.Footer>
+            </Table>
             </>
           )}
         </Card>
 
         {/* Rollback reason modal (audited) */}
-        {rollbackTarget && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onClick={() => setRollbackTarget(null)}>
-            <div onClick={e => e.stopPropagation()} className="bg-surface border border-[var(--border-default)] rounded-lg w-full max-w-md p-4 space-y-3" role="dialog" aria-label="Rollback reason">
-              <div className="flex justify-between items-center">
-                <h3 className="font-semibold text-text-primary">Rollback {rollbackTarget.action?.replace(/_/g, " ") || "task"}</h3>
-                <button onClick={() => setRollbackTarget(null)} className="text-text-muted hover:text-text-primary" aria-label="Close">✕</button>
-              </div>
-              <div>
-                <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Reason (audited) *</label>
-                <input
-                  value={rollbackReason}
-                  onChange={e => setRollbackReason(e.target.value)}
-                  placeholder="operator rollback"
-                  className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary placeholder:text-text-muted focus:border-accent outline-none"
-                />
-              </div>
-              <div className="flex justify-end gap-2">
+        <Modal.Backdrop isOpen={!!rollbackTarget} onOpenChange={(open) => { if (!open) setRollbackTarget(null); }}>
+          <Modal.Container>
+            <Modal.Dialog aria-label="Rollback reason" className="sm:max-w-md">
+              <Modal.CloseTrigger />
+              <Modal.Header>
+                <Modal.Heading>Rollback {rollbackTarget?.action?.replace(/_/g, " ") || "task"}</Modal.Heading>
+              </Modal.Header>
+              <Modal.Body>
+                <TextField value={rollbackReason} onChange={setRollbackReason}>
+                  <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Reason (audited) *</Label>
+                  <Input
+                    placeholder="operator rollback"
+                    className="mono text-xs"
+                  />
+                </TextField>
+              </Modal.Body>
+              <Modal.Footer>
                 <Button variant="secondary" onClick={() => setRollbackTarget(null)}>Cancel</Button>
-                <Button variant="primary" loading={busyId === rollbackTarget.id + "rollback"} onClick={confirmRollback} disabled={!rollbackReason.trim()}>Confirm</Button>
-              </div>
-            </div>
-          </div>
-        )}
+                <Button variant="primary" loading={busyId === rollbackTarget?.id + "rollback"} onClick={confirmRollback} disabled={!rollbackReason.trim()}>Confirm</Button>
+              </Modal.Footer>
+            </Modal.Dialog>
+          </Modal.Container>
+        </Modal.Backdrop>
 
         {/* Reject reason modal (audited, terminal) */}
-        {rejectTarget && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onClick={() => setRejectTarget(null)}>
-            <div onClick={e => e.stopPropagation()} className="bg-surface border border-[var(--border-default)] rounded-lg w-full max-w-md p-4 space-y-3" role="dialog" aria-label="Reject reason">
-              <div className="flex justify-between items-center">
-                <h3 className="font-semibold text-text-primary">Reject {rejectTarget.action?.replace(/_/g, " ") || "task"}</h3>
-                <button onClick={() => setRejectTarget(null)} className="text-text-muted hover:text-text-primary" aria-label="Close">✕</button>
-              </div>
-              <div>
-                <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Why are you rejecting this? (audited) *</label>
-                <textarea
-                  value={rejectReason}
-                  onChange={e => setRejectReason(e.target.value)}
-                  rows={3}
-                  placeholder="e.g. Superseded by change window CW-42, or wrong target host"
-                  className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary placeholder:text-text-muted focus:border-accent outline-none resize-none"
-                />
-                <div className={`text-2xs mono mt-1 ${rejectReason.trim().length >= 5 ? "text-text-muted" : "text-vermilion"}`}>{rejectReason.trim().length}/5 min characters</div>
-              </div>
-              <div className="flex justify-end gap-2">
+        <Modal.Backdrop isOpen={!!rejectTarget} onOpenChange={(open) => { if (!open) setRejectTarget(null); }}>
+          <Modal.Container>
+            <Modal.Dialog aria-label="Reject reason" className="sm:max-w-md">
+              <Modal.CloseTrigger />
+              <Modal.Header>
+                <Modal.Heading>Reject {rejectTarget?.action?.replace(/_/g, " ") || "task"}</Modal.Heading>
+              </Modal.Header>
+              <Modal.Body>
+                <TextField value={rejectReason} onChange={setRejectReason}>
+                  <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Why are you rejecting this? (audited) *</Label>
+                  <TextArea
+                    rows={3}
+                    placeholder="e.g. Superseded by change window CW-42, or wrong target host"
+                    className="mono text-xs resize-none"
+                  />
+                  <div className={`text-2xs mono mt-1 ${rejectReason.trim().length >= 5 ? "text-text-muted" : "text-vermilion"}`}>{rejectReason.trim().length}/5 min characters</div>
+                </TextField>
+              </Modal.Body>
+              <Modal.Footer>
                 <Button variant="secondary" onClick={() => setRejectTarget(null)}>Cancel</Button>
-                <Button variant="primary" loading={busyId === rejectTarget.id + "reject"} onClick={confirmReject} disabled={rejectReason.trim().length < 5}>Reject task</Button>
-              </div>
-            </div>
-          </div>
-        )}
+                <Button variant="primary" loading={busyId === rejectTarget?.id + "reject"} onClick={confirmReject} disabled={rejectReason.trim().length < 5}>Reject task</Button>
+              </Modal.Footer>
+            </Modal.Dialog>
+          </Modal.Container>
+        </Modal.Backdrop>
 
         {/* Bulk reject: one reason for the whole selection (audited per task) */}
-        {bulkRejectOpen && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onClick={() => setBulkRejectOpen(false)}>
-            <div onClick={e => e.stopPropagation()} className="bg-surface border border-[var(--border-default)] rounded-lg w-full max-w-md p-4 space-y-3" role="dialog" aria-label="Bulk reject reason">
-              <div className="flex justify-between items-center">
-                <h3 className="font-semibold text-text-primary">Reject {selected.size} task{selected.size === 1 ? "" : "s"}</h3>
-                <button onClick={() => setBulkRejectOpen(false)} className="text-text-muted hover:text-text-primary" aria-label="Close">✕</button>
-              </div>
-              <div>
-                <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Why are you rejecting these? (audited per task) *</label>
-                <textarea
-                  value={rejectReason}
-                  onChange={e => setRejectReason(e.target.value)}
-                  rows={3}
-                  placeholder="e.g. Superseded by change window CW-42"
-                  className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary placeholder:text-text-muted focus:border-accent outline-none resize-none"
-                />
-                <div className={`text-2xs mono mt-1 ${rejectReason.trim().length >= 5 ? "text-text-muted" : "text-vermilion"}`}>{rejectReason.trim().length}/5 min characters</div>
-              </div>
-              <div className="flex justify-end gap-2">
+        <Modal.Backdrop isOpen={bulkRejectOpen} onOpenChange={setBulkRejectOpen}>
+          <Modal.Container>
+            <Modal.Dialog aria-label="Bulk reject reason" className="sm:max-w-md">
+              <Modal.CloseTrigger />
+              <Modal.Header>
+                <Modal.Heading>Reject {selected.size} task{selected.size === 1 ? "" : "s"}</Modal.Heading>
+              </Modal.Header>
+              <Modal.Body>
+                <TextField value={rejectReason} onChange={setRejectReason}>
+                  <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Why are you rejecting these? (audited per task) *</Label>
+                  <TextArea
+                    rows={3}
+                    placeholder="e.g. Superseded by change window CW-42"
+                    className="mono text-xs resize-none"
+                  />
+                  <div className={`text-2xs mono mt-1 ${rejectReason.trim().length >= 5 ? "text-text-muted" : "text-vermilion"}`}>{rejectReason.trim().length}/5 min characters</div>
+                </TextField>
+              </Modal.Body>
+              <Modal.Footer>
                 <Button variant="secondary" onClick={() => setBulkRejectOpen(false)}>Cancel</Button>
                 <Button variant="primary" loading={bulkBusy} onClick={confirmBulkReject} disabled={rejectReason.trim().length < 5}>Reject {selected.size}</Button>
-              </div>
-            </div>
-          </div>
-        )}
+              </Modal.Footer>
+            </Modal.Dialog>
+          </Modal.Container>
+        </Modal.Backdrop>
 
         {/* Bulk delete: terminal + pending tasks only; live ones are refused per item */}
-        {bulkDeleteOpen && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onClick={() => setBulkDeleteOpen(false)}>
-            <div onClick={e => e.stopPropagation()} className="bg-surface border border-[var(--border-default)] rounded-lg w-full max-w-md p-4 space-y-3" role="dialog" aria-label="Bulk delete confirm">
-              <div className="flex justify-between items-center">
-                <h3 className="font-semibold text-text-primary">Delete {selected.size} task{selected.size === 1 ? "" : "s"}?</h3>
-                <button onClick={() => setBulkDeleteOpen(false)} className="text-text-muted hover:text-text-primary" aria-label="Close">✕</button>
-              </div>
-              <div className="text-xs text-text-secondary">
-                Deleted tasks are removed from the queue (each deletion is audited). Live tasks — scheduled, dispatched, executing, or succeeded-awaiting-verify — are <span className="font-medium text-text-primary">refused individually</span>, never force-deleted.
-              </div>
-              <div className="flex justify-end gap-2">
+        <Modal.Backdrop isOpen={bulkDeleteOpen} onOpenChange={setBulkDeleteOpen}>
+          <Modal.Container>
+            <Modal.Dialog aria-label="Bulk delete confirm" className="sm:max-w-md">
+              <Modal.CloseTrigger />
+              <Modal.Header>
+                <Modal.Heading>Delete {selected.size} task{selected.size === 1 ? "" : "s"}?</Modal.Heading>
+              </Modal.Header>
+              <Modal.Body>
+                <div className="text-xs text-text-secondary">
+                  Deleted tasks are removed from the queue (each deletion is audited). Live tasks — scheduled, dispatched, executing, or succeeded-awaiting-verify — are <span className="font-medium text-text-primary">refused individually</span>, never force-deleted.
+                </div>
+              </Modal.Body>
+              <Modal.Footer>
                 <Button variant="secondary" onClick={() => setBulkDeleteOpen(false)}>Cancel</Button>
                 <Button variant="danger" loading={bulkBusy} onClick={() => { setBulkDeleteOpen(false); bulkAct("delete"); }}>Delete</Button>
-              </div>
-            </div>
-          </div>
-        )}
+              </Modal.Footer>
+            </Modal.Dialog>
+          </Modal.Container>
+        </Modal.Backdrop>
 
         <div className="flex items-center justify-between text-2xs text-text-muted mono pt-1">
           <span>Flow: approve → dispatch → agent executes signed command → result → verify → (rollback if needed)</span>

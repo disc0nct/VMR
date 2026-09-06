@@ -1,7 +1,8 @@
 "use client";
 import { useEffect, useState, useCallback } from "react";
 import { Shell, PageHeader, Content } from "../../components/shell";
-import { Card, Badge, Button, Skeleton } from "../../components/ui";
+import { Card, Button, Skeleton } from "../../components/ui";
+import { Chip, Label, ListBox, Select, Table } from "@heroui/react";
 import { useRole } from "../../components/rbac";
 
 const API = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1").replace(/\/$/, "");
@@ -185,13 +186,25 @@ export default function IntegrationsPage() {
         <div className="mono text-2xs text-text-muted">Dispatch activity below is global across all providers — per-provider history is shown on each card.</div>
         {openFindings.length > 0 && (
           <div className="flex items-center gap-2 flex-wrap">
-            <label className="text-2xs font-mono uppercase tracking-wide text-text-muted">CEF dispatch finding</label>
-            <select value={pickedFindingId} onChange={e => setPickedFindingId(e.target.value)}
-              className="bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary max-w-md">
-              {openFindings.map((f: any) => (
-                <option key={f.id} value={f.id}>{f.vulnerability?.cveId || f.id} • risk {f.riskScore ?? "—"} • {f.deviceId || ""}</option>
-              ))}
-            </select>
+            <div className="w-full max-w-md">
+              <Select value={pickedFindingId} onChange={(v) => { if (v != null) setPickedFindingId(String(v)); }}>
+                <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted">CEF dispatch finding</Label>
+                <Select.Trigger>
+                  <Select.Value />
+                  <Select.Indicator />
+                </Select.Trigger>
+                <Select.Popover>
+                  <ListBox>
+                    {openFindings.map((f: any) => (
+                      <ListBox.Item key={f.id} id={f.id} textValue={`${f.vulnerability?.cveId || f.id} • risk ${f.riskScore ?? "—"} • ${f.deviceId || ""}`}>
+                        {f.vulnerability?.cveId || f.id} • risk {f.riskScore ?? "—"} • {f.deviceId || ""}
+                        <ListBox.ItemIndicator />
+                      </ListBox.Item>
+                    ))}
+                  </ListBox>
+                </Select.Popover>
+              </Select>
+            </div>
           </div>
         )}
         {n8nMsg && <div className="text-xs text-accent bg-accent/10 border border-accent/20 rounded px-3 py-2">{n8nMsg}</div>}
@@ -213,11 +226,11 @@ export default function IntegrationsPage() {
             const stubKnown = tr?.data && typeof tr.data.stub === "boolean" ? tr.data.stub : null;
             const isStub = stubKnown === true;
             const statusBadge = ok === undefined
-              ? <Badge variant="neutral">idle</Badge>
-              : !ok ? <Badge variant="danger">error</Badge>
-              : stubKnown === null ? <Badge variant="neutral">unknown</Badge>
-              : isStub ? <Badge variant="neutral">stub OK</Badge>
-              : <Badge variant="success">connected</Badge>;
+              ? <Chip color="default" variant="soft" size="sm">idle</Chip>
+              : !ok ? <Chip color="danger" variant="soft" size="sm">error</Chip>
+              : stubKnown === null ? <Chip color="default" variant="soft" size="sm">unknown</Chip>
+              : isStub ? <Chip color="default" variant="soft" size="sm">stub OK</Chip>
+              : <Chip color="success" variant="soft" size="sm">connected</Chip>;
             const mine = dispatchesFor(p.id);
             return (
               <Card
@@ -251,8 +264,8 @@ export default function IntegrationsPage() {
                         {latency} ms
                       </span>
                     )}
-                    {isStub && <Badge variant="neutral">stub</Badge>}
-                    {ok && !isStub && <Badge variant="success">{latency} ms</Badge>}
+                    {isStub && <Chip color="default" variant="soft" size="sm">stub</Chip>}
+                    {ok && !isStub && <Chip color="success" variant="soft" size="sm">{latency} ms</Chip>}
                   </div>
 
                   {tr?.data && (
@@ -282,7 +295,7 @@ export default function IntegrationsPage() {
                         {mine.slice(0, 2).map((d: any, i: number) => (
                           <div key={i} className="flex items-center justify-between mono text-2xs bg-surface border border-[var(--border-default)] rounded px-2 py-1">
                             <span className="truncate text-text-secondary">{d.event || d.provider || "event"}</span>
-                            <Badge variant={d.ok ? "success" : "danger"}>{d.ok ? "ok" : "fail"}</Badge>
+                            <Chip color={d.ok ? "success" : "danger"} variant="soft" size="sm">{d.ok ? "ok" : "fail"}</Chip>
                           </div>
                         ))}
                       </div>
@@ -316,34 +329,34 @@ export default function IntegrationsPage() {
               <div className="mono text-2xs text-text-muted mt-2">Stub URLs: siem.local, jira.local, hook-test, example.com, email — simulated without network (air-gapped).</div>
             </div>
           ) : (
-            <div className="overflow-auto">
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Time</th>
-                    <th>Event</th>
-                    <th>Provider</th>
-                    <th>Format</th>
-                    <th>Target</th>
-                    <th>Status</th>
-                    <th>Latency</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {dispatches.slice(0, 5).map((d: any, i: number) => (
-                    <tr key={i}>
-                      <td className="mono text-2xs text-text-muted">{d.timestamp ? new Date(d.timestamp).toLocaleTimeString() : "—"}</td>
-                      <td className="mono text-xs text-text-primary">{d.event || "—"}</td>
-                      <td><Badge variant="neutral">{d.provider || (d.url?.includes("siem") ? "siem" : d.url?.includes("glpi") ? "glpi" : d.url?.includes("grafana") ? "grafana" : "webhook")}</Badge></td>
-                      <td className="mono text-2xs">{d.format || (d.cef ? "CEF" : "JSON")}</td>
-                      <td className="mono text-2xs text-text-secondary truncate max-w-[180px]">{d.url || "—"}</td>
-                      <td>{d.ok ? <Badge variant="success">ok {d.status || 200}</Badge> : <Badge variant="danger">fail {d.status || 0}</Badge>}</td>
-                      <td className="mono text-2xs">{d.latencyMs != null ? `${d.latencyMs} ms` : "—"}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+            <Table variant="secondary">
+              <Table.ScrollContainer className="overflow-auto">
+                <Table.Content aria-label="Recent dispatches" className="min-w-[720px]">
+                  <Table.Header>
+                    <Table.Column isRowHeader>Time</Table.Column>
+                    <Table.Column>Event</Table.Column>
+                    <Table.Column>Provider</Table.Column>
+                    <Table.Column>Format</Table.Column>
+                    <Table.Column>Target</Table.Column>
+                    <Table.Column>Status</Table.Column>
+                    <Table.Column>Latency</Table.Column>
+                  </Table.Header>
+                  <Table.Body>
+                    {dispatches.slice(0, 5).map((d: any, i: number) => (
+                      <Table.Row key={i} id={i}>
+                        <Table.Cell className="mono text-2xs text-text-muted">{d.timestamp ? new Date(d.timestamp).toLocaleTimeString() : "—"}</Table.Cell>
+                        <Table.Cell className="mono text-xs text-text-primary">{d.event || "—"}</Table.Cell>
+                        <Table.Cell><Chip color="default" variant="soft" size="sm">{d.provider || (d.url?.includes("siem") ? "siem" : d.url?.includes("glpi") ? "glpi" : d.url?.includes("grafana") ? "grafana" : "webhook")}</Chip></Table.Cell>
+                        <Table.Cell className="mono text-2xs">{d.format || (d.cef ? "CEF" : "JSON")}</Table.Cell>
+                        <Table.Cell><span className="block mono text-2xs text-text-secondary truncate max-w-[180px]">{d.url || "—"}</span></Table.Cell>
+                        <Table.Cell>{d.ok ? <Chip color="success" variant="soft" size="sm">ok {d.status || 200}</Chip> : <Chip color="danger" variant="soft" size="sm">fail {d.status || 0}</Chip>}</Table.Cell>
+                        <Table.Cell className="mono text-2xs">{d.latencyMs != null ? `${d.latencyMs} ms` : "—"}</Table.Cell>
+                      </Table.Row>
+                    ))}
+                  </Table.Body>
+                </Table.Content>
+              </Table.ScrollContainer>
+            </Table>
           )}
           <div className="px-4 py-2 border-t border-[var(--border-default)] mono text-2xs text-text-muted flex items-center justify-between">
             <span>HMAC: X-VMR-Signature = sha256=HMAC(secret,rawBody) • CEF: CEF:0|VMR|Remediation|1.0|...|cs1=CVE</span>

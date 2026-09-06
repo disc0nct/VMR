@@ -2,8 +2,9 @@
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
+import { Chip, Modal, Table } from "@heroui/react";
 import { Shell, PageHeader, Content } from "../../../components/shell";
-import { Card, Badge, Button } from "../../../components/ui";
+import { Card, Button } from "../../../components/ui";
 import { EvidenceDiff } from "../../../components/evidence-diff";
 import { DeleteDeviceButton } from "../../../components/delete-device";
 import { EolExceptionModal, EolStateBadge, EOL_DATE_STATES, exceptionStateLabel, eolDateFromDaysSince } from "../../../components/eol-exception-modal";
@@ -364,8 +365,8 @@ export default function DevicePage() {
         <Card>
           <div className="flex items-center gap-2 flex-wrap">
             <span className="display text-xl font-bold">{d.hostname}</span>
-            <Badge variant="neutral">{d.group}</Badge>
-            {d.certFingerprint && <Badge variant="success">✓ {shortHash(d.certFingerprint)}</Badge>}
+            <Chip color="default" variant="soft" size="sm" className="font-mono text-2xs">{d.group}</Chip>
+            {d.certFingerprint && <Chip color="success" variant="soft" size="sm" className="font-mono text-2xs">✓ {shortHash(d.certFingerprint)}</Chip>}
           </div>
           <div className="mono text-xs text-text-muted mt-2" title={d.lastSeen ? new Date(d.lastSeen).toLocaleString() : "—"}>
             {d.os} {d.osVersion} • {d.arch} • tier {d.criticality} • lastSeen {fmtDateTime(d.lastSeen)} ({timeAgo(d.lastSeen)})
@@ -409,7 +410,7 @@ export default function DevicePage() {
           <div className="mt-2 flex items-center gap-3 flex-wrap">
             {d.lifecycle?.exception ? (
               <span className="inline-flex items-center gap-2">
-                <Badge variant="info">{exceptionStateLabel(d.lifecycle.exception.state)}</Badge>
+                <Chip color="accent" variant="soft" size="sm" className="font-mono text-2xs">{exceptionStateLabel(d.lifecycle.exception.state)}</Chip>
                 <span className="mono text-xs text-text-secondary">
                   exception active • {d.lifecycle.exception.daysLeft}d left (expires {fmtDateTime(d.lifecycle.exception.expiresAt)})
                 </span>
@@ -451,9 +452,9 @@ export default function DevicePage() {
               felt dead. Full list lives in the Findings tab (filtered). */}
               {findings.slice(0, 20).map((f: any) => (
                 <div key={f.id} className="border border-[var(--border-default)] rounded p-2 bg-bg-app">
-                  <div className="mono text-xs flex gap-2 flex-wrap">
+                  <div className="mono text-xs flex gap-2 flex-wrap items-center">
                     <span className="font-semibold">{f.vulnerability?.cveId ?? "—"}</span>
-                    {f.vulnerability?.kev && <span className="bg-vermilion text-white px-1 rounded">KEV</span>}
+                    {f.vulnerability?.kev && <Chip color="danger" variant="soft" size="sm">KEV</Chip>}
                     <span className="bg-[var(--bg-code)] border border-[var(--border-default)] px-1 rounded">risk {f.riskScore}</span>
                     <span className="border border-[var(--border-default)] px-1 rounded">{f.status}</span>
                   </div>
@@ -481,46 +482,47 @@ export default function DevicePage() {
 
         <Card title={`REMEDIATION TASKS (${tasks.length})`}>
           <div className="overflow-auto">
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>ID</th>
-                  <th>Action</th>
-                  <th>Status</th>
-                  <th>DryRun</th>
-                  <th>Params</th>
-                </tr>
-              </thead>
-              <tbody>
-                {tasks.map((t: any) => (
-                  <tr key={t.id}>
-                    <td className="mono text-2xs">{t.id}</td>
-                    <td title={t.action}>{humanAction(t.action)}</td>
-                    <td>
-                      <Badge variant={t.status === "verified" || t.status === "verified_fixed" ? "success" : t.status === "failed" ? "danger" : t.status === "pending_approval" ? "warning" : "neutral"}>
-                        {humanStatus(t.status)}
-                      </Badge>
-                    </td>
-                    <td>{String(t.dryRun)}</td>
-                    <td className="truncate max-w-[220px] mono text-2xs">{JSON.stringify(t.paramsJson).slice(0, 80)}</td>
-                  </tr>
-                ))}
-                {!tasks.length && !tasksError && (
-                  <tr>
-                    <td colSpan={5} className="text-center py-3 text-text-muted text-xs">
-                      No remediation tasks
-                    </td>
-                  </tr>
-                )}
-                {tasksError && !tasks.length && (
-                  <tr>
-                    <td colSpan={5} className="text-center py-3 text-danger text-xs">
-                      Failed to load remediation tasks. <button className="underline" onClick={() => setReloadKey((k) => k + 1)}>Retry</button>
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
+            <Table variant="secondary">
+              <Table.ScrollContainer>
+                <Table.Content aria-label="Remediation tasks" className="min-w-[700px]">
+                  <Table.Header>
+                    <Table.Column isRowHeader>ID</Table.Column>
+                    <Table.Column>Action</Table.Column>
+                    <Table.Column>Status</Table.Column>
+                    <Table.Column>DryRun</Table.Column>
+                    <Table.Column>Params</Table.Column>
+                  </Table.Header>
+                  <Table.Body
+                    renderEmptyState={() => (
+                      <>
+                        {!tasks.length && !tasksError && (
+                          <div className="text-center py-3 text-text-muted text-xs">No remediation tasks</div>
+                        )}
+                        {tasksError && !tasks.length && (
+                          <div className="text-center py-3 text-danger text-xs">
+                            Failed to load remediation tasks. <button className="underline" onClick={() => setReloadKey((k) => k + 1)}>Retry</button>
+                          </div>
+                        )}
+                      </>
+                    )}
+                  >
+                    {tasks.map((t: any) => (
+                      <Table.Row key={t.id} id={t.id}>
+                        <Table.Cell><span className="mono text-2xs">{t.id}</span></Table.Cell>
+                        <Table.Cell><span title={t.action}>{humanAction(t.action)}</span></Table.Cell>
+                        <Table.Cell>
+                          <Chip color={t.status === "verified" || t.status === "verified_fixed" ? "success" : t.status === "failed" ? "danger" : t.status === "pending_approval" ? "warning" : "default"} variant="soft" size="sm" className="font-mono text-2xs">
+                            {humanStatus(t.status)}
+                          </Chip>
+                        </Table.Cell>
+                        <Table.Cell>{String(t.dryRun)}</Table.Cell>
+                        <Table.Cell><span className="truncate max-w-[220px] mono text-2xs inline-block">{JSON.stringify(t.paramsJson).slice(0, 80)}</span></Table.Cell>
+                      </Table.Row>
+                    ))}
+                  </Table.Body>
+                </Table.Content>
+              </Table.ScrollContainer>
+            </Table>
           </div>
         </Card>
 
@@ -540,29 +542,31 @@ export default function DevicePage() {
         </div>
       </Content>
       {/* Rollback reason modal (audited) */}
-      {rollbackOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onClick={() => setRollbackOpen(false)}>
-          <div onClick={e => e.stopPropagation()} className="bg-surface border border-[var(--border-default)] rounded-lg w-full max-w-md p-4 space-y-3" role="dialog" aria-label="Rollback reason">
-            <div className="flex justify-between items-center">
-              <h3 className="font-semibold text-text-primary">Rollback remediation</h3>
-              <button onClick={() => setRollbackOpen(false)} className="text-text-muted hover:text-text-primary" aria-label="Close">✕</button>
-            </div>
-            <div>
-              <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Reason (audited) *</label>
-              <input
-                value={rollbackReason}
-                onChange={e => setRollbackReason(e.target.value)}
-                placeholder="operator rollback"
-                className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary placeholder:text-text-muted focus:border-accent outline-none"
-              />
-            </div>
-            <div className="flex justify-end gap-2">
+      <Modal.Backdrop isOpen={rollbackOpen} onOpenChange={(open) => { if (!open) setRollbackOpen(false); }}>
+        <Modal.Container>
+          <Modal.Dialog aria-label="Rollback reason" className="sm:max-w-md">
+            <Modal.CloseTrigger />
+            <Modal.Header>
+              <Modal.Heading>Rollback remediation</Modal.Heading>
+            </Modal.Header>
+            <Modal.Body>
+              <div>
+                <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Reason (audited) *</label>
+                <input
+                  value={rollbackReason}
+                  onChange={e => setRollbackReason(e.target.value)}
+                  placeholder="operator rollback"
+                  className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary placeholder:text-text-muted focus:border-accent outline-none"
+                />
+              </div>
+            </Modal.Body>
+            <Modal.Footer>
               <Button variant="secondary" onClick={() => setRollbackOpen(false)}>Cancel</Button>
               <Button variant="primary" onClick={confirmRollback} disabled={!rollbackReason.trim()}>Confirm</Button>
-            </div>
-          </div>
-        </div>
-      )}
+            </Modal.Footer>
+          </Modal.Dialog>
+        </Modal.Container>
+      </Modal.Backdrop>
       {/* EOL exception request modal (shared with the Lifecycle page) */}
       {excModalOpen && (
         <EolExceptionModal

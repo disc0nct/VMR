@@ -3,8 +3,19 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Shell, PageHeader, Content } from "../../components/shell";
-import { Card, Badge, Button, Skeleton, EmptyState } from "../../components/ui";
+import { Card, Button, EmptyState } from "../../components/ui";
 import { useAuth, authHeaders } from "../../components/auth";
+import {
+  Chip,
+  Input,
+  Label,
+  ListBox,
+  Modal,
+  Select,
+  Skeleton,
+  Table,
+  TextField,
+} from "@heroui/react";
 
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
 const ROLES = ["SuperAdmin", "TenantAdmin", "Analyst", "Operator", "Auditor", "Viewer"];
@@ -119,69 +130,118 @@ export default function UsersPage() {
         {auth.isSuperAdmin && (
           <Card title="Create user">
             <form onSubmit={createUser} className="flex flex-wrap gap-3 items-end">
-              <div><label className="block text-2xs font-mono uppercase text-text-muted mb-1">Email</label>
-                <input value={email} onChange={e => setEmail(e.target.value)} required type="email" className="bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs w-56 text-text-primary" /></div>
-              <div><label className="block text-2xs font-mono uppercase text-text-muted mb-1">Password</label>
-                <input value={password} onChange={e => setPassword(e.target.value)} required minLength={8} type="password" className="bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs w-40 text-text-primary" /></div>
-              <div><label className="block text-2xs font-mono uppercase text-text-muted mb-1">Role</label>
-                <select value={role} onChange={e => setRole(e.target.value)} className="bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary">{ROLES.map(r => <option key={r}>{r}</option>)}</select></div>
+              <TextField value={email} onChange={setEmail} type="email" isRequired className="w-56">
+                <Label className="block text-2xs font-mono uppercase text-text-muted mb-1">Email</Label>
+                <Input className="mono text-xs w-full" />
+              </TextField>
+              <TextField value={password} onChange={setPassword} type="password" isRequired minLength={8} className="w-40">
+                <Label className="block text-2xs font-mono uppercase text-text-muted mb-1">Password</Label>
+                <Input className="mono text-xs w-full" />
+              </TextField>
+              <div className="min-w-[140px]">
+                <Select value={role} onChange={(v) => setRole(v == null ? "Viewer" : String(v))}>
+                  <Label className="block text-2xs font-mono uppercase text-text-muted mb-1">Role</Label>
+                  <Select.Trigger>
+                    <Select.Value />
+                    <Select.Indicator />
+                  </Select.Trigger>
+                  <Select.Popover>
+                    <ListBox>
+                      {ROLES.map(r => (
+                        <ListBox.Item key={r} id={r} textValue={r}>{r}<ListBox.ItemIndicator /></ListBox.Item>
+                      ))}
+                    </ListBox>
+                  </Select.Popover>
+                </Select>
+              </div>
               <Button variant="primary" type="submit">Create</Button>
             </form>
           </Card>
         )}
 
         <Card title="Users" subtitle={`${users.length} accounts`} padding="p-0">
-          {loading ? <div className="p-4 space-y-2">{[...Array(4)].map((_, i) => <Skeleton key={i} />)}</div>
+          {loading ? <div className="p-4 space-y-2">{[...Array(4)].map((_, i) => <Skeleton key={i} className="h-4 w-full" />)}</div>
           : loadDenied ? <EmptyState title="No permission" description="Listing users requires SuperAdmin — sign in with an admin account." action={<Link href="/login"><Button variant="primary">Sign in</Button></Link>} />
           : users.length === 0 ? <EmptyState title="No users found" description="No user accounts exist yet — create the first one above." />
           : (
-            <div className="overflow-auto">
-              <table className="data-table">
-                <thead><tr><th>Email</th><th>Role</th><th>MFA</th><th>Status</th><th>Actions</th></tr></thead>
-                <tbody>
-                  {users.map((u: any) => (
-                    <tr key={u.id}>
-                      <td className="mono text-text-primary">{u.email}</td>
-                      <td>{auth.isSuperAdmin ? <select defaultValue={u.role} onChange={e => patch(u.id, { role: e.target.value })} className="bg-[var(--bg-input)] border border-[var(--border-default)] rounded px-1.5 py-0.5 text-2xs mono text-text-primary">{ROLES.map(r => <option key={r}>{r}</option>)}</select> : <Badge variant="neutral">{u.role}</Badge>}</td>
-                      <td>{u.mfaEnabled ? <Badge variant="success">MFA ON</Badge> : <span className="text-text-muted text-2xs">—</span>}</td>
-                      <td>{u.disabled ? <Badge variant="danger">disabled</Badge> : <Badge variant="success">active</Badge>}</td>
-                      <td className="flex gap-1">
-                        {auth.isSuperAdmin && <>
-                          {u.disabled
-                            ? <Button variant="ghost" onClick={() => patch(u.id, { disabled: false })} className="!text-2xs">Enable</Button>
-                            : <Button variant="ghost" onClick={() => setPendingAction({ kind: "disable", id: u.id, email: u.email })} className="!text-2xs">Disable</Button>}
-                          <Button variant="ghost" onClick={() => setPendingAction({ kind: "delete", id: u.id, email: u.email })} className="!text-danger !text-2xs">Delete</Button>
-                        </>}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+            <Table variant="secondary">
+              <Table.ScrollContainer className="overflow-auto">
+                <Table.Content aria-label="Users" className="min-w-[640px]">
+                  <Table.Header className="sticky top-0 z-10 bg-surface">
+                    <Table.Column isRowHeader>Email</Table.Column>
+                    <Table.Column>Role</Table.Column>
+                    <Table.Column>MFA</Table.Column>
+                    <Table.Column>Status</Table.Column>
+                    <Table.Column>Actions</Table.Column>
+                  </Table.Header>
+                  <Table.Body>
+                    {users.map((u: any) => (
+                      <Table.Row key={u.id} id={u.id} className="hover:bg-surface-hover">
+                        <Table.Cell className="mono text-text-primary">{u.email}</Table.Cell>
+                        <Table.Cell>
+                          {auth.isSuperAdmin ? (
+                            <Select defaultValue={u.role} onChange={(v) => { if (v != null) patch(u.id, { role: String(v) }); }} className="w-32">
+                              <Select.Trigger>
+                                <Select.Value className="mono text-2xs" />
+                                <Select.Indicator />
+                              </Select.Trigger>
+                              <Select.Popover>
+                                <ListBox>
+                                  {ROLES.map(r => (
+                                    <ListBox.Item key={r} id={r} textValue={r}>{r}<ListBox.ItemIndicator /></ListBox.Item>
+                                  ))}
+                                </ListBox>
+                              </Select.Popover>
+                            </Select>
+                          ) : (
+                            <Chip color="default" variant="soft" size="sm" className="font-mono text-2xs">{u.role}</Chip>
+                          )}
+                        </Table.Cell>
+                        <Table.Cell>{u.mfaEnabled ? <Chip color="success" variant="soft" size="sm" className="font-mono text-2xs">MFA ON</Chip> : <span className="text-text-muted text-2xs">—</span>}</Table.Cell>
+                        <Table.Cell>{u.disabled ? <Chip color="danger" variant="soft" size="sm" className="font-mono text-2xs">disabled</Chip> : <Chip color="success" variant="soft" size="sm" className="font-mono text-2xs">active</Chip>}</Table.Cell>
+                        <Table.Cell>
+                          <div className="flex gap-1">
+                            {auth.isSuperAdmin && <>
+                              {u.disabled
+                                ? <Button variant="ghost" onClick={() => patch(u.id, { disabled: false })} className="!text-2xs">Enable</Button>
+                                : <Button variant="ghost" onClick={() => setPendingAction({ kind: "disable", id: u.id, email: u.email })} className="!text-2xs">Disable</Button>}
+                              <Button variant="ghost" onClick={() => setPendingAction({ kind: "delete", id: u.id, email: u.email })} className="!text-danger !text-2xs">Delete</Button>
+                            </>}
+                          </div>
+                        </Table.Cell>
+                      </Table.Row>
+                    ))}
+                  </Table.Body>
+                </Table.Content>
+              </Table.ScrollContainer>
+            </Table>
           )}
         </Card>
         {msg && <div className="text-xs text-text-secondary bg-[var(--bg-code)] border border-[var(--border-default)] rounded px-3 py-2 mono">{msg}</div>}
         {/* Inline confirmation for Disable and Delete (no native confirm()) */}
-        {pendingAction && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true">
-            <div className="bg-surface border border-[var(--border-default)] rounded-lg max-w-sm w-full">
-              <div className="px-4 py-3 border-b border-[var(--border-default)]">
-                <div className="text-sm font-semibold text-text-primary">{pendingAction.kind === "disable" ? "Disable user?" : "Delete user?"}</div>
-              </div>
-              <div className="p-4 space-y-3">
-                <div className="text-xs text-text-secondary">
-                  {pendingAction.kind === "disable"
-                    ? <>Disable <span className="mono text-text-primary">{pendingAction.email}</span>? They will no longer be able to sign in. You can re-enable them later.</>
-                    : <>Delete <span className="mono text-text-primary">{pendingAction.email}</span>? This cannot be undone.</>}
-                </div>
-                <div className="flex items-center justify-end gap-2">
-                  <Button variant="secondary" onClick={() => setPendingAction(null)}>Cancel</Button>
-                  <Button variant="danger" loading={actionBusy} onClick={confirmPending}>{pendingAction.kind === "disable" ? "Disable" : "Delete"}</Button>
-                </div>
-              </div>
-            </div>
-          </div>
-        )}
+        <Modal.Backdrop isOpen={!!pendingAction} onOpenChange={(open) => { if (!open) setPendingAction(null); }}>
+          <Modal.Container>
+            <Modal.Dialog aria-label="Confirm user action" className="sm:max-w-sm">
+              <Modal.CloseTrigger />
+              <Modal.Header>
+                <Modal.Heading>{pendingAction ? (pendingAction.kind === "disable" ? "Disable user?" : "Delete user?") : ""}</Modal.Heading>
+              </Modal.Header>
+              <Modal.Body>
+                {pendingAction && (
+                  <div className="text-xs text-text-secondary">
+                    {pendingAction.kind === "disable"
+                      ? <>Disable <span className="mono text-text-primary">{pendingAction.email}</span>? They will no longer be able to sign in. You can re-enable them later.</>
+                      : <>Delete <span className="mono text-text-primary">{pendingAction.email}</span>? This cannot be undone.</>}
+                  </div>
+                )}
+              </Modal.Body>
+              <Modal.Footer>
+                <Button variant="secondary" onClick={() => setPendingAction(null)}>Cancel</Button>
+                <Button variant="danger" loading={actionBusy} onClick={confirmPending}>{pendingAction ? (pendingAction.kind === "disable" ? "Disable" : "Delete") : ""}</Button>
+              </Modal.Footer>
+            </Modal.Dialog>
+          </Modal.Container>
+        </Modal.Backdrop>
       </Content>
     </Shell>
   );

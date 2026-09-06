@@ -3,7 +3,8 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Shell, PageHeader, Content } from "../../components/shell";
-import { Card, Badge, Button, Skeleton, CopyButton, EmptyState } from "../../components/ui";
+import { Card, Button, Skeleton, CopyButton, EmptyState } from "../../components/ui";
+import { Chip, Table } from "@heroui/react";
 import { ThemeToggle } from "../../components/theme-toggle";
 import { AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer, PieChart, Pie, Cell, BarChart, Bar, Legend } from "recharts";
 
@@ -263,24 +264,38 @@ export default function ReportsPage() {
             <Card title="Compliance — reports" subtitle={`Period ${period} • ${compliance?.reports?.length || 0} reports • hash per-report`}>
               {compliance ? (
                 <div className="overflow-auto">
-                  <table className="data-table">
-                    <thead><tr><th>Period</th><th>CIS</th><th>SLA</th><th>Hosts</th><th>Findings</th><th>Fixed</th><th>Hash</th><th>Generated</th></tr></thead>
-                    <tbody>
-                      {(compliance.reports || []).map((r: any) => (
-                        <tr key={r.id}>
-                          <td className="mono"><Badge variant="neutral">{r.period}</Badge></td>
-                          <td className="mono">{r.cisScore ?? compliance.cis?.score ?? '—'}</td>
-                          <td className="mono">{r.slaCompliance ?? compliance.sla?.compliance ?? '—'}%</td>
-                          <td>{r.totalDevices}</td>
-                          <td>{r.totalFindings}</td>
-                          <td className="text-accent">{r.fixedCount}</td>
-                          <td className="mono text-2xs">{r.hash?.slice(0,16) || '—'}<span className="text-text-muted">…</span></td>
-                          <td className="mono text-2xs text-text-muted">{r.generatedAt ? new Date(r.generatedAt).toLocaleString() : '—'}</td>
-                        </tr>
-                      ))}
-                      {(!compliance.reports || compliance.reports.length===0) && <tr><td colSpan={8} className="text-center py-3 text-text-muted text-xs">No reports yet — verify a remediation to persist ComplianceReport</td></tr>}
-                    </tbody>
-                  </table>
+                  <Table variant="secondary">
+                    <Table.ScrollContainer>
+                      <Table.Content aria-label="Compliance reports" className="min-w-[760px]">
+                        <Table.Header>
+                          <Table.Column isRowHeader>Period</Table.Column>
+                          <Table.Column>CIS</Table.Column>
+                          <Table.Column>SLA</Table.Column>
+                          <Table.Column>Hosts</Table.Column>
+                          <Table.Column>Findings</Table.Column>
+                          <Table.Column>Fixed</Table.Column>
+                          <Table.Column>Hash</Table.Column>
+                          <Table.Column>Generated</Table.Column>
+                        </Table.Header>
+                        <Table.Body renderEmptyState={() => (
+                          <div className="text-center py-3 text-text-muted text-xs">No reports yet — verify a remediation to persist ComplianceReport</div>
+                        )}>
+                          {(compliance.reports || []).map((r: any) => (
+                            <Table.Row key={r.id} id={r.id}>
+                              <Table.Cell className="mono"><Chip color="default" variant="soft" size="sm">{r.period}</Chip></Table.Cell>
+                              <Table.Cell className="mono">{r.cisScore ?? compliance.cis?.score ?? '—'}</Table.Cell>
+                              <Table.Cell className="mono">{r.slaCompliance ?? compliance.sla?.compliance ?? '—'}%</Table.Cell>
+                              <Table.Cell>{r.totalDevices}</Table.Cell>
+                              <Table.Cell>{r.totalFindings}</Table.Cell>
+                              <Table.Cell className="text-accent">{r.fixedCount}</Table.Cell>
+                              <Table.Cell className="mono text-2xs">{r.hash?.slice(0,16) || '—'}<span className="text-text-muted">…</span></Table.Cell>
+                              <Table.Cell className="mono text-2xs text-text-muted">{r.generatedAt ? new Date(r.generatedAt).toLocaleString() : '—'}</Table.Cell>
+                            </Table.Row>
+                          ))}
+                        </Table.Body>
+                      </Table.Content>
+                    </Table.ScrollContainer>
+                  </Table>
                 </div>
               ) : complianceLoading ? <Skeleton className="h-24" />
               : <EmptyState title="Could not load compliance reports" description="The compliance request failed — reports are unavailable, not empty." action={<Button variant="primary" onClick={loadAll}>Retry</Button>} />}

@@ -13,7 +13,7 @@ import { Button, Card, Chip, Skeleton, Tooltip } from "@heroui/react";
 // those resolve without `children` (same failure already exists in
 // app/findings/page.tsx, out of scope). This narrow `any` adapter keeps
 // genuine HeroUI runtime rendering while keeping `tsc` green. No behavior change.
-const HButton = Button as any;
+const HButton = Button;
 
 const API = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1").replace(/\/$/, "");
 
