@@ -158,6 +158,14 @@ describe('EOL exceptions — quorum & lifecycle', () => {
     expect(shortReason.status).toBe(400);
     expect(shortReason.body.error).toContain('reason');
 
+    const longReason = await post({ ...base, reason: 'r'.repeat(501) });
+    expect(longReason.status).toBe(400);
+    expect(longReason.body.error).toContain('reason');
+
+    const longOwner = await post({ ...base, owner: 'o'.repeat(201) });
+    expect(longOwner.status).toBe(400);
+    expect(longOwner.body.error).toContain('owner');
+
     const noOwner = await post({ ...base, owner: '   ' });
     expect(noOwner.status).toBe(400);
     expect(noOwner.body.error).toContain('owner');

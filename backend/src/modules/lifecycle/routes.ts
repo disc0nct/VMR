@@ -252,7 +252,9 @@ lifecycleRouter.post(
       errors.push(`state must be one of: ${EXCEPTION_STATES.join(', ')}`);
     }
     if (reason.length < 20) errors.push('reason must be at least 20 characters');
+    if (reason.length > 500) errors.push('reason must be at most 500 characters');
     if (!owner) errors.push('owner is required');
+    if (owner.length > 200) errors.push('owner must be at most 200 characters');
     if (!expiresAt || Number.isNaN(expiresAt.getTime())) {
       errors.push('expiresAt must be a valid ISO date');
     } else if (expiresAt.getTime() <= now) {

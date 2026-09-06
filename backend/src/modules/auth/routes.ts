@@ -28,7 +28,25 @@ const enrollIpGuard: any = async (req: any, res: any, next: any) => {
 };
 
 // --- Logout token blacklist: Redis when available, in-memory fallback ---
-const revokedMemory = new Map<string, number>();
+// Exported for tests: the eviction cap contract is observable size behavior.
+export const revokedMemory = new Map<string, number>();
+// Cap: unbounded per-logout growth would leak memory for the process lifetime.
+// On overflow the OLDEST entries are evicted (Map iterates in insertion order) —
+// safe because these are long-expired tokens; the durable cache/Redis blacklist
+// remains the source of truth for isTokenRevoked.
+const REVOKED_MEMORY_CAP = 10000;
+
+// Evicts oldest entries down to the cap. Pure over the map so it is unit-testable.
+export function capRevokedMemory(): number {
+  if (revokedMemory.size <= REVOKED_MEMORY_CAP) return 0;
+  const excess = revokedMemory.size - REVOKED_MEMORY_CAP;
+  let evicted = 0;
+  for (const key of revokedMemory.keys()) {
+    revokedMemory.delete(key);
+    if (++evicted >= excess) break;
+  }
+  return evicted;
+}
 
 export async function revokeToken(token: string) {
   const { getCache } = await import('../../lib/cache.js');
@@ -36,6 +54,7 @@ export async function revokeToken(token: string) {
   // 8h = max JWT lifetime
   await cache.blacklistAdd(token, 8 * 3600);
   revokedMemory.set(token, Date.now() + 8 * 3600 * 1000); // always also memory (fast path)
+  capRevokedMemory();
 }
 
 export async function isTokenRevoked(token: string): Promise<boolean> {

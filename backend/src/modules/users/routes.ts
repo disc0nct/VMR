@@ -54,6 +54,12 @@ usersRouter.patch('/:id', async (req, res, next) => {
     if (!(await isDbAvailable())) return res.status(503).json({ error: 'Users management requires DB' });
     const existing = await prisma.user.findUnique({ where: { id: req.params.id } });
     if (!existing) return res.status(404).json({ error: 'Not found' });
+    // Last-SuperAdmin guard: demoting the only SuperAdmin would lock every
+    // privileged operation out (same contract as the DELETE guard below).
+    if (existing.role === 'SuperAdmin' && parsed.data.role && parsed.data.role !== 'SuperAdmin') {
+      const supers = await prisma.user.count({ where: { role: 'SuperAdmin' } });
+      if (supers <= 1) return res.status(409).json({ error: 'Cannot demote the last SuperAdmin' });
+    }
     const data: any = {};
     if (parsed.data.role) data.role = parsed.data.role;
     if (parsed.data.password) data.passwordHash = bcrypt.hashSync(parsed.data.password, 10);

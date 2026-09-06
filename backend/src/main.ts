@@ -61,7 +61,19 @@ const corsOptions: any = {
   credentials: true,
 };
 app.use(cors(corsOptions));
-app.use(express.json({ limit: '50mb' }));
+// Body limits (per-route): 1mb is a generous default for every console/API JSON
+// route; the agent inventory POST needs 25mb because a real trivy scan on Win10
+// is ~23MB of JSON. The override must be matched BEFORE the global parser —
+// body-parser sets req._body once parsed, so the global parser below skips
+// requests the inventory parser already handled.
+const INVENTORY_POST_RE = /^\/api\/v1\/(?:agents|devices)\/[^/]+\/inventory$/;
+app.use((req: any, res, next) => {
+  if (req.method === 'POST' && INVENTORY_POST_RE.test((req.originalUrl || req.url).split('?')[0])) {
+    return express.json({ limit: '25mb' })(req, res, next);
+  }
+  next();
+});
+app.use(express.json({ limit: '1mb' }));
 // Handle preflight quickly
 app.options('*', cors(corsOptions));
 app.use(pinoHttp({ logger }));
@@ -120,14 +132,26 @@ async function deviceIdentityCheck(req: any, deviceId: string): Promise<'ok' | '
     const fpOk = !!fpHeader && !!dev.certFingerprint && fpHeader.toLowerCase() === dev.certFingerprint.toLowerCase();
     if (!fpOk) {
       let jwtOk = false;
+      let roleDenied = false;
       const h = req.headers.authorization as string | undefined;
       if (h?.startsWith('Bearer ')) {
         try {
-          jwt.verify(h.slice(7), JWT_SECRET_MAIN, { algorithms: ['HS256'] });
-          if (!(await isTokenRevoked(h.slice(7)))) jwtOk = true;
+          const decoded: any = jwt.verify(h.slice(7), JWT_SECRET_MAIN, { algorithms: ['HS256'] });
+          // Security fix: the agent-path JWT fallback previously accepted ANY valid
+          // user JWT, so a read-only Viewer/Auditor could POST inventory/heartbeat/
+          // result data for any device. Restrict to the write-privilege set
+          // (WRITE_ROLES already lists SuperAdmin/TenantAdmin/Analyst/Operator);
+          // a valid-but-read-only token gets 403, not the 401 invalid-token path.
+          const role = String(decoded?.role || '');
+          if (!WRITE_ROLES.includes(role)) {
+            roleDenied = true;
+          } else if (!(await isTokenRevoked(h.slice(7)))) {
+            jwtOk = true;
+          }
         } catch {}
       }
       if (!jwtOk) {
+        if (roleDenied) return { status: 403, error: 'Insufficient role for agent endpoints' };
         return { status: 401, error: 'Invalid or missing client cert fingerprint' };
       }
     }

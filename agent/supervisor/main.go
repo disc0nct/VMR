@@ -1426,11 +1426,36 @@ func wusaExitCode(code int) (int, string) {
 	return code, ""
 }
 
+// safeShellToken rejects strings containing shell/PS metacharacters that
+// could enable injection when interpolated into -Command or sh -c strings.
+// Allows alphanumerics, dots, hyphens, underscores, plus signs, and spaces
+// (for multi-word names like "Google Chrome").
+func safeShellToken(s string) error {
+	if s == "" {
+		return fmt.Errorf("empty")
+	}
+	for _, c := range s {
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '.' || c == '-' || c == '_' || c == '+' || c == ' '
+		if !ok {
+			return fmt.Errorf("unsafe character %q in %q", c, s)
+		}
+	}
+	return nil
+}
+
 func execWindows(dataDir string, action, pkg, kb, name, svc, regKey, regValue, regData, regType, port, dirFW, script string, params map[string]interface{}) (string, int) {
 	switch action {
 	case "patch_install":
 		if kb == "" {
 			return "patch_install requires kb param", 1
+		}
+		// Agent-side defense-in-depth: the agent runs as SYSTEM, and legacy
+		// servers may not validate params server-side. Refuse shell/PS
+		// metacharacters before ANY wusa/powershell interpolation.
+		if err := safeShellToken(kb); err != nil {
+			log.Printf("patch_install: kb rejected: %v", err)
+			return "patch_install: kb contains unsafe characters", 1
 		}
 		// Order: staged .msu (absolute path) -> msuUrl download -> legacy
 		// PSWindowsUpdate -> bare `wusa /kb:` (which can only UNINSTALL — kept
@@ -1477,6 +1502,12 @@ func execWindows(dataDir string, action, pkg, kb, name, svc, regKey, regValue, r
 		}
 		if name == "" {
 			return "pkg_update requires pkg/name param", 1
+		}
+		// Same injection guard as patch_install: name is interpolated into the
+		// winget -Command string below.
+		if err := safeShellToken(name); err != nil {
+			log.Printf("%s: name rejected: %v", action, err)
+			return fmt.Sprintf("%s: name contains unsafe characters", action), 1
 		}
 		// winget for real Windows software management
 		args := []string{"-NoProfile", "-Command"}
@@ -1558,6 +1589,12 @@ func execLinux(action, pkg, name, svc, port, script string, params map[string]in
 		if name == "" {
 			return "pkg_update requires pkg/name", 1
 		}
+		// name is interpolated into the `sh -c` string below (apt path) and
+		// passed as argv to dnf/yum — refuse shell metacharacters either way.
+		if err := safeShellToken(name); err != nil {
+			log.Printf("pkg_update: name rejected: %v", err)
+			return "pkg_update: name contains unsafe characters", 1
+		}
 		if _, err := exec.LookPath("apt-get"); err == nil {
 			return runCmd(30*time.Minute, "sh", "-c", fmt.Sprintf("DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install --only-upgrade -y %s", name))
 		}
@@ -1568,6 +1605,10 @@ func execLinux(action, pkg, name, svc, port, script string, params map[string]in
 	case "software_remove":
 		if name == "" {
 			return "software_remove requires name", 1
+		}
+		if err := safeShellToken(name); err != nil {
+			log.Printf("software_remove: name rejected: %v", err)
+			return "software_remove: name contains unsafe characters", 1
 		}
 		if _, err := exec.LookPath("apt-get"); err == nil {
 			return runCmd(15*time.Minute, "apt-get", "remove", "-y", name)

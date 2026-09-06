@@ -78,6 +78,21 @@ export function parseBundle(bundle: Buffer, filename: string): any[] {
   }
 }
 
+// Advisory URLs come from attacker-influenceable intel payloads and later render
+// in the console — only https:// links up to 500 chars are stored; anything else
+// (http:, javascript:, data:, non-string, oversized) is dropped (undefined).
+export function safeAdvisoryUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const s = raw.trim();
+  if (!s || s.length > 500) return undefined;
+  try {
+    if (new URL(s).protocol !== 'https:') return undefined;
+  } catch {
+    return undefined;
+  }
+  return s;
+}
+
 function normalizeVuln(raw: any): { cveId: string; cvss?: number; kev?: boolean; description?: string; advisoryUrl?: string; fixedVersion?: string; publishedAt?: Date } | null {
   const cveId = raw.cveId || raw.cve || raw.id;
   if (!cveId || !/^CVE-\d{4}-\d{4,}$/.test(cveId)) return null;
@@ -85,7 +100,7 @@ function normalizeVuln(raw: any): { cveId: string; cvss?: number; kev?: boolean;
   if (typeof cvss === 'string') cvss = parseFloat(cvss);
   const kev = !!raw.kev || !!raw.cisaKev || raw.kevDueDate != null;
   const description = raw.description || raw.descriptions?.[0]?.value || raw.summary || '';
-  const advisoryUrl = raw.advisoryUrl || raw.url || raw.references?.[0]?.url;
+  const advisoryUrl = safeAdvisoryUrl(raw.advisoryUrl || raw.url || raw.references?.[0]?.url);
   const fixedVersion = raw.fixedVersion || raw.fixed_version;
   let publishedAt: Date | undefined;
   if (raw.publishedAt || raw.published) {

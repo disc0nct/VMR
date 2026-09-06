@@ -33,6 +33,15 @@ policyRouter.get('/', async (req, res) => {
 
 const createSchema = z.object({ type: z.string(), name: z.string(), configJson: z.record(z.any()), enabled: z.boolean().optional() });
 
+// PATCH validation: previously body.name/configJson/enabled were read raw —
+// enabled:"false" (truthy string) flipped policies ON and a string configJson
+// 500'd in the sqlite JSON.stringify path. Strict so unknown keys are rejected.
+const patchSchema = z.object({
+  name: z.string().min(1).max(200).optional(),
+  configJson: z.record(z.any()).optional(),
+  enabled: z.boolean().optional(),
+}).strict();
+
 policyRouter.post('/', authRequired, requireRole('SuperAdmin', 'TenantAdmin', 'Operator'), async (req, res) => {
   const parsed = createSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.issues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; ') });
@@ -59,8 +68,10 @@ policyRouter.post('/', authRequired, requireRole('SuperAdmin', 'TenantAdmin', 'O
 });
 
 policyRouter.patch('/:id', authRequired, requireRole('SuperAdmin', 'TenantAdmin', 'Operator'), async (req, res) => {
+  const parsed = patchSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: parsed.error.issues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; ') });
   // Mass-assignment guard: only whitelisted fields are updatable
-  const body: any = req.body ?? {};
+  const body: any = parsed.data;
   const patch: any = { updatedAt: new Date() };
   if (body.name !== undefined) patch.name = body.name;
   if (body.configJson !== undefined) patch.configJson = body.configJson;

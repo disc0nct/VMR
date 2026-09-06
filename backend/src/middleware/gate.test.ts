@@ -45,6 +45,84 @@ async function cleanup(deviceId: string) {
   try { await prisma.device.delete({ where: { id: deviceId } }); } catch {}
 }
 
+describe('agent gate — JWT fallback role restriction', () => {
+  it('Viewer JWT fallback → 403 on inventory POST (read-only role must not write device data)', async () => {
+    if (!(await isDbAvailable())) return;
+    const dev = await createDevice();
+    try {
+      const viewer = await request(app).post(`/api/v1/agents/${dev.id}/inventory`)
+        .set('Authorization', bearer('Viewer'))
+        .send({ os: 'Windows', osVersion: '10', hostname: 'pwned-host' });
+      expect(viewer.status).toBe(403);
+      // 403 = role denial; 401 would mean the token itself was rejected
+      expect(viewer.body.error).toMatch(/[Rr]ole/i);
+      // Prove the write did not land
+      const got = await request(app).get(`/api/v1/devices/${dev.id}`).set('Authorization', op());
+      expect(got.body.device?.hostname).not.toBe('pwned-host');
+    } finally {
+      await cleanup(dev.id);
+    }
+  });
+
+  it('Auditor JWT fallback → 403 on inventory POST', async () => {
+    if (!(await isDbAvailable())) return;
+    const dev = await createDevice();
+    try {
+      const auditor = await request(app).post(`/api/v1/devices/${dev.id}/inventory`)
+        .set('Authorization', bearer('Auditor'))
+        .send({ os: 'Windows', osVersion: '10' });
+      expect(auditor.status).toBe(403);
+    } finally {
+      await cleanup(dev.id);
+    }
+  });
+
+  it('Operator JWT fallback → 200 on inventory POST (dashboard compat preserved)', async () => {
+    if (!(await isDbAvailable())) return;
+    const dev = await createDevice();
+    try {
+      const ok = await request(app).post(`/api/v1/agents/${dev.id}/inventory`)
+        .set('Authorization', op())
+        .send({ os: 'Linux', osVersion: '22.04', hostname: 'gate-inv-host', collectors: { software: [{ name: 'openssl', version: '3.0.2', vendor: 'OpenSSL' }] } });
+      expect(ok.status).toBe(200);
+    } finally {
+      await cleanup(dev.id);
+    }
+  });
+});
+
+describe('per-route body limits', () => {
+  it('non-inventory JSON POST over 1mb → 413', async () => {
+    const big = { pad: 'x'.repeat(1024 * 1024 + 1024) };
+    const r = await request(app).post('/api/v1/auth/login').send(big);
+    expect(r.status).toBe(413);
+  });
+
+  it('inventory POST between 1mb and 25mb is accepted (route-level override)', async () => {
+    if (!(await isDbAvailable())) return;
+    const dev = await createDevice();
+    try {
+      // ~1200 entries × ~1KB ≈ 1.2MB JSON — over the 1mb global limit, well
+      // under the 25mb route override. CVE year 2999 is a dedicated test prefix
+      // (cleaned below, never colliding with other fixtures).
+      const trivy = Array.from({ length: 1200 }, (_, i) => ({
+        cve: `CVE-2999-${String(10000 + i)}`, pkg: `pkg-${i % 40}`, installed: '1.0.0', fixed: '1.0.1',
+        cvss: 5.0, severity: 'MEDIUM', title: `filler vulnerability ${i}`, description: 'x'.repeat(800),
+      }));
+      const r = await request(app).post(`/api/v1/agents/${dev.id}/inventory`)
+        .set('Authorization', op())
+        .send({ os: 'Windows', osVersion: '10', hostname: 'trivy-size-host', collectors: { trivy } });
+      // Not 413: the 25mb route parser accepted the >1mb body (a 1mb parser
+      // would have rejected it before the route ran).
+      expect(r.status).not.toBe(413);
+      expect(r.status).toBe(200);
+    } finally {
+      try { await prisma.vulnerability.deleteMany({ where: { cveId: { startsWith: 'CVE-2999-' } } }); } catch {}
+      await cleanup(dev.id);
+    }
+  }, 30000);
+});
+
 describe('agent gate — POST /remediations/:id/result resolves task→device identity', () => {
   it('anonymous POST without fingerprint → 401 and the forged result is not stored', async () => {
     if (!(await isDbAvailable())) return;
