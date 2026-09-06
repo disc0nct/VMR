@@ -38,13 +38,14 @@ export default function PoliciesPage() {
     setPoliciesLoading(true);
     setPoliciesError("");
     // r.ok check: a 401/500 body must not resolve as an empty policy list.
-    fetch(`${API}/policies`)
+    // Conditional-spread auth header: GET /policies is auth-gated server-side
+    // (PUBLIC_READ defaults closed) — without it every load 401s.
+    const t = localStorage.getItem("vmr_token");
+    fetch(`${API}/policies`, { headers: t ? { Authorization: `Bearer ${t}` } : {} })
       .then(r => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); })
       .then(d => setPolicies(d.policies || []))
       .catch(() => setPoliciesError("Failed to load policies — check the API and retry."))
       .finally(() => setPoliciesLoading(false));
-    // Conditional-spread auth header (hdrs() pattern): never send "Bearer null".
-    const t = localStorage.getItem("vmr_token");
     fetch(`${API}/settings`, { headers: t ? { Authorization: `Bearer ${t}` } : {} })
       .then(r => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); })
       .then(d => { if (d.settings) setAutoRem(d.settings.auto_remediation_enabled === "true"); })

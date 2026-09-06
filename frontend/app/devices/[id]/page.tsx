@@ -8,6 +8,7 @@ import { EvidenceDiff } from "../../../components/evidence-diff";
 import { DeleteDeviceButton } from "../../../components/delete-device";
 import { EolExceptionModal, EolStateBadge, EOL_DATE_STATES, exceptionStateLabel, eolDateFromDaysSince } from "../../../components/eol-exception-modal";
 import { humanAction, humanStatus, timeAgo, fmtDateTime, shortHash } from "../../../components/format";
+import { authHeaders } from "../../../components/auth";
 import { useRole } from "../../../components/rbac";
 
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
@@ -81,7 +82,7 @@ export default function DevicePage() {
       // Server returns 200 + { evidence: null } when nothing was recorded yet
       // (never remediated) — no 404, no legacy fallback (that route never
       // existed; the old fallback fetch was pure console noise).
-      const res = await fetch(`${API}/reports/evidence/${deviceId}/${f.id}/diff`);
+      const res = await fetch(`${API}/reports/evidence/${deviceId}/${f.id}/diff`, { headers: authHeaders() });
       if (res.ok) {
         const j = await res.json();
         const ev = j.evidence || null;
@@ -107,7 +108,7 @@ export default function DevicePage() {
     setFindingsError("");
     setTasksError("");
     autoEvidenceTried.current = false;
-    fetch(`${API}/devices/${deviceId}`)
+    fetch(`${API}/devices/${deviceId}`, { headers: authHeaders() })
       .then((r) => {
         if (r.status === 404) { setNotFound(true); return null; }
         if (!r.ok) throw new Error(String(r.status));
@@ -115,7 +116,7 @@ export default function DevicePage() {
       })
       .then((d) => { if (d) setData(d); })
       .catch(() => { setLoadError("Failed to load device. Check the API and retry."); });
-    fetch(`${API}/findings?deviceId=${deviceId}`)
+    fetch(`${API}/findings?deviceId=${deviceId}`, { headers: authHeaders() })
       .then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
       .then((d) => {
         const list = d.findings || [];
@@ -125,7 +126,7 @@ export default function DevicePage() {
         // 404 on every page load for devices without evidence). See below.
       })
       .catch(() => { setFindingsError("Failed to load findings for this device."); });
-    fetch(`${API}/remediations?deviceId=${deviceId}`)
+    fetch(`${API}/remediations?deviceId=${deviceId}`, { headers: authHeaders() })
       .then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
       .then((d) => setTasks(d.tasks || []))
       .catch(() => { setTasksError("Failed to load remediation tasks."); });
@@ -186,7 +187,7 @@ export default function DevicePage() {
       else setStatusMsg(`Rescan triggered: ${j.message || `${j.scans?.length} scan(s)`} — agent will re-collect and correlate`);
       // refresh scans
       setTimeout(() => {
-        fetch(`${API}/findings?deviceId=${deviceId}`)
+        fetch(`${API}/findings?deviceId=${deviceId}`, { headers: authHeaders() })
           .then((r) => r.json())
           .then((d) => setFindings(d.findings || []))
           .catch(() => { setFindingsError("Failed to load findings for this device."); });
@@ -226,7 +227,7 @@ export default function DevicePage() {
       if (!res.ok) setStatusMsg(`Remediate failed: ${typeof j.error === "string" ? j.error : JSON.stringify(j.error).slice(0, 80)}`);
       else {
         setStatusMsg(`Created ${j.task.id} (${j.task.status})`);
-        fetch(`${API}/remediations?deviceId=${deviceId}`)
+        fetch(`${API}/remediations?deviceId=${deviceId}`, { headers: authHeaders() })
           .then((r) => r.json())
           .then((d) => setTasks(d.tasks || []))
           .catch(() => { setTasksError("Failed to load remediation tasks."); });
@@ -256,7 +257,7 @@ export default function DevicePage() {
       if (!res.ok) setStatusMsg(`Rollback failed: ${j.error || res.status}`);
       else {
         setStatusMsg(`Rollback dispatched: ${j.rollbackTask?.id || j.task?.id}`);
-        fetch(`${API}/remediations?deviceId=${deviceId}`)
+        fetch(`${API}/remediations?deviceId=${deviceId}`, { headers: authHeaders() })
           .then((r) => r.json())
           .then((d) => setTasks(d.tasks || []))
           .catch(() => { setTasksError("Failed to load remediation tasks."); });

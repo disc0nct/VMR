@@ -34,19 +34,19 @@ export default function ReportsPage() {
 
   function loadAll() {
     setSummaryLoading(true);
-    fetch(`${API}/reports/summary?period=${period}`).then(async r => {
+    fetch(`${API}/reports/summary?period=${period}`, { headers: authHeader() }).then(async r => {
       if (!r.ok) throw new Error(`summary ${r.status}`);
       setSummary(await r.json());
     }).catch(() => { /* summary stays null → error card + Retry below */ }).finally(() => setSummaryLoading(false));
     // Same pattern as summary: on failure the state stays null and loading
     // flips false → the card renders an error state, never an infinite skeleton.
     setComplianceLoading(true);
-    fetch(`${API}/reports/compliance?period=${period}`).then(async r => {
+    fetch(`${API}/reports/compliance?period=${period}`, { headers: authHeader() }).then(async r => {
       if (!r.ok) throw new Error(`compliance ${r.status}`);
       setCompliance(await r.json());
     }).catch(() => { /* compliance stays null → error card + Retry below */ }).finally(() => setComplianceLoading(false));
     setTrendsLoading(true);
-    fetch(`${API}/reports/trends?period=${period}`).then(async r => {
+    fetch(`${API}/reports/trends?period=${period}`, { headers: authHeader() }).then(async r => {
       if (!r.ok) throw new Error(`trends ${r.status}`);
       setTrends(await r.json());
     }).catch(() => { /* trends stays null → error card + Retry below */ }).finally(() => setTrendsLoading(false));

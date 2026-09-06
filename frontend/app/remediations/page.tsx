@@ -68,7 +68,7 @@ export default function RemediationsPage() {
     try {
       const [t, d, f] = await Promise.all([
         fetch(`${API}/remediations`, { headers: { Authorization: `Bearer ${tok()}` } }).then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); }),
-        fetch(`${API}/devices`).then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); }),
+        fetch(`${API}/devices`, { headers: { Authorization: `Bearer ${tok()}` } }).then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); }),
         fetch(`${API}/findings`, { headers: { Authorization: `Bearer ${tok()}` } }).then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); }),
       ]);
       setTasks(t.tasks || []);

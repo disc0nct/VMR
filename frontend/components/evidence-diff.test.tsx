@@ -20,7 +20,7 @@ describe("EvidenceDiff — SHA evidence diff + verification", () => {
     expect(html).toContain("ed25519:sig123");
   });
 
-  it("shows VALID when hashValid true and INVALID when false", () => {
+  it("shows FIXED when hashValid true and NOT FIXED when false", () => {
     const htmlValid = renderToString(
       React.createElement(EvidenceDiff, {
         prePath: "sha256:pre",
@@ -31,9 +31,11 @@ describe("EvidenceDiff — SHA evidence diff + verification", () => {
         hashValid: true,
       } as any)
     );
-    expect(htmlValid).toContain("VALID");
-    expect(htmlValid).not.toContain("INVALID");
+    // Component renders human-readable verdicts (FIXED / NOT FIXED), not
+    // the old VALID/INVALID badges.
+    expect(htmlValid).toContain("FIXED");
     expect(htmlValid).toContain("bg-accent");
+    expect(htmlValid).toContain("Fix verified");
     const htmlInvalid = renderToString(
       React.createElement(EvidenceDiff, {
         prePath: "sha256:pre",
@@ -44,9 +46,11 @@ describe("EvidenceDiff — SHA evidence diff + verification", () => {
         hashValid: false,
       } as any)
     );
-    expect(htmlInvalid).toContain("INVALID");
+    expect(htmlInvalid).toContain("NOT FIXED");
     expect(htmlInvalid).toContain("bg-vermilion");
-    expect(htmlInvalid).not.toContain("bg-accent text-white\">VALID");
+    expect(htmlInvalid).toContain("Not fixed yet");
+    // FIXE is a prefix of NOT FIXED — assert the exact badge, not a substring.
+    expect(htmlInvalid).not.toContain(">FIXED<");
   });
 
   it("diff highlights changed vs unchanged", () => {

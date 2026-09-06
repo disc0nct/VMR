@@ -5,8 +5,16 @@
  * mismatches). Browser layout (ResponsiveContainer measurement) degrades to
  * an empty box by design — never a crash.
  */
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { renderToString } from "react-dom/server";
+// RiskBurndown (and other widgets) call useRouter() for click-to-filter
+// navigation. Bare renderToString has no app-router context, so mock the
+// router hook — the smoke test verifies SSR output, not navigation.
+vi.mock("next/navigation", () => ({
+  useRouter: () => ({ push: () => {}, replace: () => {}, back: () => {}, prefetch: () => {} }),
+  usePathname: () => "/",
+  useSearchParams: () => new URLSearchParams(),
+}));
 import { RiskBurndown } from "./widgets";
 
 const burndown = [
