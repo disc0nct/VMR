@@ -29,12 +29,35 @@ async function getDeviceGroup(deviceId: string): Promise<string> {
 
 export type TaskStatus = 'pending_approval'|'scheduled'|'dispatched'|'executing'|'success'|'failed'|'rolled_back'|'verified'|'rejected';
 
+// Command-injection guard: remediation params are interpolated by the agent
+// into PowerShell -Command / sh -c. Server-side allow-lists for the params
+// that end up in shell command lines (the agent is NOT changed):
+//   patch_install.kb → bare KB number, optional kb/KB prefix
+//   pkg / name / targetVersion → package-name characters only
+// Everything else stays permissive this round (agent treats those as data).
+const SAFE_PKG_RE = /^[A-Za-z0-9._+-]+$/;
+const SAFE_KB_RE = /^(kb)?\d+$/i;
+
 const createSchema = z.object({
   deviceId: z.string(),
   findingId: z.string().optional(),
   action: z.enum(['patch_install','pkg_update','software_remove','service_disable','registry_set','firewall_rule','config_hardening','script_run_sandboxed']),
   params: z.record(z.any()),
   dryRun: z.boolean().optional(),
+}).superRefine((val, ctx) => {
+  const p = val.params;
+  if (!p || typeof p !== 'object' || Array.isArray(p)) return; // z.record already rejects non-objects
+  const add = (key: string, msg: string) => ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['params', key], message: msg });
+  if (val.action === 'patch_install' && p.kb !== undefined && !SAFE_KB_RE.test(String(p.kb))) {
+    add('kb', 'kb must be a KB number (matches /^kb?\\d+$/i, e.g. "KB5031354" or "5031354")');
+  }
+  if (val.action === 'pkg_update' || val.action === 'software_remove') {
+    for (const key of ['pkg', 'name', 'targetVersion'] as const) {
+      if (p[key] !== undefined && !SAFE_PKG_RE.test(String(p[key]))) {
+        add(key, `${key} must match ^[A-Za-z0-9._+-]+$`);
+      }
+    }
+  }
 });
 
 function hashPayload(params: any): string {
@@ -139,7 +162,7 @@ remediationRouter.get('/:id', async (req, res) => {
 
 remediationRouter.post('/', async (req, res) => {
   const parsed = createSchema.safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: parsed.error.issues });
+  if (!parsed.success) return res.status(400).json({ error: parsed.error.issues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; ') });
   const { deviceId, findingId, action, params, dryRun } = parsed.data;
   // Idempotency guard: key+hash(payload) 24h, 409 duplicate
   const idemKey = getIdempotencyKeyFromReq(req);

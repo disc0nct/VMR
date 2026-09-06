@@ -80,9 +80,62 @@ app.get('/api/v1/health', (_req, res) => res.json({ status: 'ok' }));
 const agentPath = /^\/api\/v1\/(agents\/[^/]+\/(heartbeat|inventory|result)|remediations\/[^/]+\/result($|\?)|enroll($|\/)|agent\/)/;
 // Auth routes (login, enroll-token) are pre-auth by design:
 const authPath = /^\/api\/v1\/auth\/(login|enroll-token|enroll($|\/))/;
-const PUBLIC_READ = process.env.VMR_PUBLIC_READ !== 'false'; // dev default: reads open, writes locked
+const PUBLIC_READ = process.env.VMR_PUBLIC_READ === 'true'; // opt-in: GETs require auth unless explicitly enabled
 const WRITE_ROLES = ['SuperAdmin', 'TenantAdmin', 'Analyst', 'Operator']; // Auditor/Viewer = read-only (least privilege)
 const JWT_SECRET_MAIN = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
+
+// Shared device-identity decision for agent-scoped endpoints: mTLS fingerprint
+// pin against the enrolled Device.certFingerprint, with a user-JWT fallback
+// (operators/dashboard acting for a device). Returns:
+//   'ok'          — identity verified (fingerprint or valid, unrevoked JWT)
+//   'fallthrough' — unknown device id or DB unavailable → let the route 404
+//   {status, error} — reject with this response
+// (Extracted so /remediations/:id/result can apply the SAME check after
+// resolving its TASK id to a device — see the gate below.)
+async function deviceIdentityCheck(req: any, deviceId: string): Promise<'ok' | 'fallthrough' | { status: number; error: string }> {
+  const fpHeader = (req.headers['x-vmr-cert-fingerprint'] as string) || '';
+  try {
+    const { isDbAvailable } = await import('./lib/prisma.js');
+    // Skip the mTLS/CRL check entirely when DB is unavailable (fallback
+    // in-memory stores have no cert state; routes handle auth themselves).
+    if (!(await isDbAvailable())) return 'fallthrough';
+    const { prisma } = await import('./lib/prisma.js');
+    const dev: any = await prisma.device.findUnique({ where: { id: deviceId }, select: { certFingerprint: true, agent: { select: { certExpiry: true } } } });
+    // Unknown IDs fall through to the route 404 (do not 401 here).
+    if (!dev) return 'fallthrough';
+    // CRL + expiry: revoked or expired device certs are rejected even
+    // with an otherwise valid identity. Dashboard-created devices with
+    // null fingerprint keep working via the JWT fallback below; only
+    // enforce revocation/expiry when stored cert state exists.
+    const expiry = dev.agent?.certExpiry ? new Date(dev.agent.certExpiry) : null;
+    if (expiry && Number.isFinite(expiry.getTime()) && expiry.getTime() < Date.now()) {
+      return { status: 401, error: 'Device certificate expired' };
+    }
+    try {
+      const storedFp = dev.certFingerprint ? String(dev.certFingerprint) : '';
+      if ((storedFp && isRevoked(storedFp)) || isRevoked(deviceId)) {
+        return { status: 401, error: 'Device certificate revoked' };
+      }
+    } catch {}
+    const fpOk = !!fpHeader && !!dev.certFingerprint && fpHeader.toLowerCase() === dev.certFingerprint.toLowerCase();
+    if (!fpOk) {
+      let jwtOk = false;
+      const h = req.headers.authorization as string | undefined;
+      if (h?.startsWith('Bearer ')) {
+        try {
+          jwt.verify(h.slice(7), JWT_SECRET_MAIN, { algorithms: ['HS256'] });
+          if (!(await isTokenRevoked(h.slice(7)))) jwtOk = true;
+        } catch {}
+      }
+      if (!jwtOk) {
+        return { status: 401, error: 'Invalid or missing client cert fingerprint' };
+      }
+    }
+    return 'ok';
+  } catch {
+    return 'fallthrough';
+  }
+}
 
 app.use('/api/v1', async (req: any, res, next) => {
   if (req.path === '/health') return next();
@@ -92,51 +145,40 @@ app.use('/api/v1', async (req: any, res, next) => {
     // (device identity, fail-closed against the enrolled fingerprint) OR a valid
     // user JWT (operators/dashboard acting for a device). Anonymous callers are
     // rejected for existing devices; unknown IDs fall through to the route 404.
-    const fpHeader = (req.headers['x-vmr-cert-fingerprint'] as string) || '';
-    const devMatch = url.match(/\/agents\/([^\/\?]+)\/(heartbeat|inventory|result)/) || url.match(/\/devices\/([^\/\?]+)\/inventory/) || url.match(/\/remediations\/([^\/\?]+)\/result/);
+    //
+    // Security fix: /remediations/<id>/result carries a TASK id, not a device
+    // id — the old code looked the task id up as a device, always missed, and
+    // skipped the identity check entirely (unauthenticated result forgery, incl.
+    // confirming uninstall_agent tasks to delete devices remotely). Resolve the
+    // task to its device first, then apply the same fingerprint-or-JWT check.
+    const remResultMatch = url.match(/\/remediations\/([^\/\?]+)\/result/);
+    if (remResultMatch) {
+      const taskId = remResultMatch[1];
+      try {
+        const { isDbAvailable, prisma } = await import('./lib/prisma.js');
+        if (await isDbAvailable()) {
+          const task: any = await prisma.remediationTask.findUnique({ where: { id: taskId }, select: { deviceId: true } });
+          if (!task) return res.status(404).json({ error: 'Remediation task not found' });
+          const chk = await deviceIdentityCheck(req, task.deviceId);
+          if (chk !== 'ok') {
+            // Fail closed: a resolvable task's device must authenticate. An
+            // unknown device after task resolution is a referential anomaly —
+            // never fall through to an unauthenticated result post.
+            if (chk === 'fallthrough') return res.status(401).json({ error: 'Invalid or missing client cert fingerprint' });
+            return res.status(chk.status).json({ error: chk.error });
+          }
+        }
+      } catch {}
+      return next();
+    }
+    const devMatch = url.match(/\/agents\/([^\/\?]+)\/(heartbeat|inventory|result)/) || url.match(/\/devices\/([^\/\?]+)\/inventory/);
     if (devMatch) {
       const deviceId = devMatch[1];
       if (deviceId && deviceId !== 'enroll' && deviceId !== 'agent' && deviceId !== 'enroll-token') {
-        try {
-          const { isDbAvailable } = await import('./lib/prisma.js');
-          // Skip the mTLS/CRL check entirely when DB is unavailable (fallback
-          // in-memory stores have no cert state; routes handle auth themselves).
-          if (await isDbAvailable()) {
-            const { prisma } = await import('./lib/prisma.js');
-            const dev: any = await prisma.device.findUnique({ where: { id: deviceId }, select: { certFingerprint: true, agent: { select: { certExpiry: true } } } });
-            // Unknown IDs fall through to the route 404 (do not 401 here).
-            if (dev) {
-              // CRL + expiry: revoked or expired device certs are rejected even
-              // with an otherwise valid identity. Dashboard-created devices with
-              // null fingerprint keep working via the JWT fallback below; only
-              // enforce revocation/expiry when stored cert state exists.
-              const expiry = dev.agent?.certExpiry ? new Date(dev.agent.certExpiry) : null;
-              if (expiry && Number.isFinite(expiry.getTime()) && expiry.getTime() < Date.now()) {
-                return res.status(401).json({ error: 'Device certificate expired' });
-              }
-              try {
-                const storedFp = dev.certFingerprint ? String(dev.certFingerprint) : '';
-                if ((storedFp && isRevoked(storedFp)) || isRevoked(deviceId)) {
-                  return res.status(401).json({ error: 'Device certificate revoked' });
-                }
-              } catch {}
-              const fpOk = !!fpHeader && !!dev.certFingerprint && fpHeader.toLowerCase() === dev.certFingerprint.toLowerCase();
-              if (!fpOk) {
-                let jwtOk = false;
-                const h = req.headers.authorization as string | undefined;
-                if (h?.startsWith('Bearer ')) {
-                  try {
-                    jwt.verify(h.slice(7), JWT_SECRET_MAIN);
-                    if (!(await isTokenRevoked(h.slice(7)))) jwtOk = true;
-                  } catch {}
-                }
-                if (!jwtOk) {
-                  return res.status(401).json({ error: 'Invalid or missing client cert fingerprint' });
-                }
-              }
-            }
-          }
-        } catch {}
+        const chk = await deviceIdentityCheck(req, deviceId);
+        if (chk !== 'ok' && chk !== 'fallthrough') {
+          return res.status(chk.status).json({ error: chk.error });
+        }
       }
     }
     return next();
@@ -145,20 +187,7 @@ app.use('/api/v1', async (req: any, res, next) => {
   if (PUBLIC_READ && req.method === 'GET') return next();
   // Chain: verify JWT first (populates req.user), then blacklist check, then RBAC role check
   return authRequired(req as any, res, async () => {
-    const token = (req.headers.authorization || '').slice(7);
-    // Fail-open on the revocation check: if the cache/Redis backend is down,
-    // blacklistHas rejects and an unhandled rejection here would crash the
-    // process on the hottest auth path. The JWT signature is already verified
-    // above (authRequired), so treating the token as NOT revoked on this
-    // secondary, defense-in-depth check only risks a window where a revoked
-    // token stays valid until Redis recovers — acceptable vs. a full outage.
-    let revoked = false;
-    try {
-      revoked = await isTokenRevoked(token);
-    } catch (e) {
-      logger.warn({ err: e }, 'Token revocation check unavailable — failing open');
-    }
-    if (revoked) return res.status(401).json({ error: 'Token revoked (logged out)' });
+    if (req.method === 'GET') return next(); // reads: any authenticated role (Viewer/Auditor included); router-level RBAC still applies
     requireRole(...WRITE_ROLES)(req, res, next);
   });
 });
@@ -201,6 +230,12 @@ if (process.env.NODE_ENV === 'production') {
 }
 const TLS_KEY = process.env.TLS_KEY_PATH;
 const TLS_CERT = process.env.TLS_CERT_PATH;
+// Fail-closed TLS: plain HTTP in real production exposes JWTs, enroll tokens
+// and device identity on the wire. Same pattern as the JWT_SECRET guard above.
+if (process.env.NODE_ENV === 'production' && !(TLS_KEY && TLS_CERT && fs.existsSync(TLS_KEY) && fs.existsSync(TLS_CERT))) {
+  console.error('[FATAL] Refusing to boot: NODE_ENV=production requires TLS_KEY_PATH and TLS_CERT_PATH pointing to valid key/cert files (plain HTTP is not acceptable in production)');
+  process.exit(1);
+}
 if (process.env.NODE_ENV !== 'test') {
   if (TLS_KEY && TLS_CERT && fs.existsSync(TLS_KEY) && fs.existsSync(TLS_CERT)) {
     https.createServer(

@@ -81,10 +81,18 @@ function getUserKey(req: Request): string | null {
   return null;
 }
 
-function getIpKey(req: Request): string {
-  const fwd = req.headers['x-forwarded-for'];
-  if (typeof fwd === 'string' && fwd.trim()) return fwd.split(',')[0].trim();
-  if (Array.isArray(fwd) && fwd[0]) return String(fwd[0]).split(',')[0].trim();
+// IP key for rate limiting. By default X-Forwarded-For is NOT trusted (it is
+// client-spoofable — rotating it defeats every per-IP limit). The socket peer
+// address is used instead. Only set TRUST_PROXY=true when the backend actually
+// sits behind a trusted reverse proxy that OVERWRITES (not appends to) XFF.
+export const TRUST_PROXY = process.env.TRUST_PROXY === 'true';
+
+export function getIpKey(req: Request): string {
+  if (TRUST_PROXY) {
+    const fwd = req.headers['x-forwarded-for'];
+    if (typeof fwd === 'string' && fwd.trim()) return fwd.split(',')[0].trim();
+    if (Array.isArray(fwd) && fwd[0]) return String(fwd[0]).split(',')[0].trim();
+  }
   // req.ip may be undefined in tests; fallback to remoteAddress
   return (req as any).ip || (req as any).connection?.remoteAddress || 'anon';
 }

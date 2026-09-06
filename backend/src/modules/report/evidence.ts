@@ -50,8 +50,26 @@ export interface EvidenceRecord {
   changed?: boolean;
 }
 
+// Path-traversal guard: device/finding ids come from request bodies and URL
+// params, so '..' or separators could escape EVIDENCE_ROOT (arbitrary file
+// write/read). Only strict single-path-segment ids are accepted.
+export function safeEvidenceSegment(s: unknown): string {
+  const str = typeof s === 'string' ? s : '';
+  if (!str || !/^[A-Za-z0-9._-]+$/.test(str) || str.includes('..')) {
+    throw new Error('invalid evidence path segment');
+  }
+  return str;
+}
+
 function localPath(deviceId: string, findingId: string, which: 'pre' | 'post' | 'diff'): string {
-  return path.join(EVIDENCE_ROOT, deviceId, findingId, `${which}.json`);
+  const dev = safeEvidenceSegment(deviceId);
+  const finding = safeEvidenceSegment(findingId);
+  const resolved = path.resolve(EVIDENCE_ROOT, dev, finding, `${which}.json`);
+  // Defense in depth: after join, the result must still live under the root.
+  if (!resolved.startsWith(path.resolve(EVIDENCE_ROOT))) {
+    throw new Error('invalid evidence path segment');
+  }
+  return resolved;
 }
 
 export async function storeEvidence(rec: EvidenceRecord): Promise<{ prePath: string; postPath: string; attestation: string }> {

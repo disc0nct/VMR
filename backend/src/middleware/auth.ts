@@ -7,11 +7,29 @@ export interface AuthRequest extends Request {
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 
-export function authRequired(req: AuthRequest, res: Response, next: NextFunction) {
+// HS256 pin: a user-supplied JWT must never be accepted with a different alg
+// (jsonwebtoken only crosses families like RS256 with a key-type mismatch, but
+// pinning removes the whole class).
+// Revocation inside authRequired: routes mounted with authRequired directly
+// (users, policy, lifecycle, settings, mfa) previously skipped the logout
+// blacklist that the main.ts global gate applied. Fail-open on cache errors —
+// same policy as the main.ts gate: the JWT signature is already verified, so a
+// cache outage only risks a window where a revoked token stays valid.
+async function isTokenRevoked(token: string): Promise<boolean> {
+  try {
+    const mod: any = await import('../modules/auth/routes.js');
+    return await mod.isTokenRevoked(token);
+  } catch {
+    return false;
+  }
+}
+
+export async function authRequired(req: AuthRequest, res: Response, next: NextFunction) {
   const header = req.headers.authorization;
   if (!header?.startsWith('Bearer ')) return res.status(401).json({ error: 'Missing token' });
   try {
-    const payload = jwt.verify(header.slice(7), JWT_SECRET) as any;
+    const payload = jwt.verify(header.slice(7), JWT_SECRET, { algorithms: ['HS256'] }) as any;
+    if (await isTokenRevoked(header.slice(7))) return res.status(401).json({ error: 'Token revoked (logged out)' });
     req.user = { id: payload.sub, email: payload.email, role: payload.role, tenantId: payload.tenantId };
     next();
   } catch {

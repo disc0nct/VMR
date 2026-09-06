@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import crypto from 'node:crypto';
-import { getEvidenceDiff, getEvidenceBundle, storeEvidence } from './evidence.js';
+import { getEvidenceDiff, getEvidenceBundle, storeEvidence, safeEvidenceSegment } from './evidence.js';
 import { generateCompliancePdfStub } from './pdf.js';
 export const reportRouter = Router();
 
@@ -475,6 +475,14 @@ reportRouter.get('/trends', async (req, res) => {
 
 reportRouter.get('/evidence/:deviceId/:findingId/diff', async (req, res) => {
   const { deviceId, findingId } = req.params;
+  // Path-traversal guard: reject non-safe segments with 400 (fixes arbitrary
+  // file read outside the evidence root via ../..-style ids).
+  try {
+    safeEvidenceSegment(deviceId);
+    safeEvidenceSegment(findingId);
+  } catch {
+    return res.status(400).json({ error: 'deviceId and findingId must match [A-Za-z0-9._-] and contain no ".."' });
+  }
   const diff = await getEvidenceDiff(deviceId, findingId);
   // 200 + null, not 404: "nothing recorded yet" is a normal state for findings
   // that were never remediated, and the console fills with 404 noise otherwise.
@@ -489,6 +497,14 @@ reportRouter.post('/evidence', async (req, res) => {
   if (!deviceId || !findingId || !preJson || !postJson) return res.status(400).json({ error: 'deviceId, findingId, preJson, postJson required' });
   if (typeof deviceId !== 'string' || !deviceId.trim() || typeof findingId !== 'string' || !findingId.trim()) {
     return res.status(400).json({ error: 'deviceId and findingId must be non-empty strings' });
+  }
+  // Path-traversal guard: reject non-safe segments with 400 (fixes arbitrary
+  // file WRITE outside the evidence root via ../..-style ids).
+  try {
+    safeEvidenceSegment(deviceId);
+    safeEvidenceSegment(findingId);
+  } catch {
+    return res.status(400).json({ error: 'deviceId and findingId must match [A-Za-z0-9._-] and contain no ".."' });
   }
   if (typeof taskId !== 'undefined' && (typeof taskId !== 'string' || !taskId.trim())) {
     return res.status(400).json({ error: 'taskId must be a non-empty string when provided' });

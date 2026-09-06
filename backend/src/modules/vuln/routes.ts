@@ -64,7 +64,7 @@ function getRoleFromReq(req: any): { role: string | null; actorId: string | null
   const h = req.headers.authorization as string | undefined;
   if (!h?.startsWith('Bearer ')) return { role: null, actorId: null };
   try {
-    const payload: any = jwt.verify(h.slice(7), JWT_SECRET);
+    const payload: any = jwt.verify(h.slice(7), JWT_SECRET, { algorithms: ['HS256'] });
     return { role: payload.role || null, actorId: payload.sub || null };
   } catch {
     return { role: null, actorId: null };

@@ -8,13 +8,24 @@ import { RateLimiterMemory } from 'rate-limiter-flexible';
 
 import { issueDeviceCert, serverPublicKeyB64, isRevoked } from '../../lib/pki.js';
 import { authRequired, requireRole } from '../../middleware/auth.js';
+import { getIpKey } from '../../middleware/rateLimit.js';
 
 export const authRouter = Router();
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 const ENROLL_SECRET = process.env.ENROLL_TOKEN_SECRET || 'dev_enroll_secret_change_me';
 
-// --- Login brute-force guard: 5 attempts / 5 min / IP+email ---
+// --- Login brute-force guard: 5 attempts / 5 min per IP+email ---
+// Keyed on `${ip}:${email}` (was email-only): password-spraying the whole
+// directory from one IP now hits the same counter, and the global IP limiter
+// caps the total. The IP is the socket peer unless TRUST_PROXY=true.
 const loginLimiter = new RateLimiterMemory({ points: 5, duration: 300 });
+
+// --- Device enrollment guard: 10 enrollments / 5 min per IP (anti-abuse on the pre-auth CSR endpoint) ---
+const enrollLimiter = new RateLimiterMemory({ points: 10, duration: 300, keyPrefix: 'enroll-ip' });
+const enrollIpGuard: any = async (req: any, res: any, next: any) => {
+  try { await enrollLimiter.consume(getIpKey(req), 1); return next(); }
+  catch { return res.status(429).json({ error: 'Too many enrollment attempts — wait 5 minutes' }); }
+};
 
 // --- Logout token blacklist: Redis when available, in-memory fallback ---
 const revokedMemory = new Map<string, number>();
@@ -67,7 +78,7 @@ authRouter.post('/login', async (req, res) => {
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.issues });
   const { email, password, totpCode } = parsed.data;
-  try { await loginLimiter.consume(email.toLowerCase(), 1); } catch {
+  try { await loginLimiter.consume(`${getIpKey(req)}:${email.toLowerCase()}`, 1); } catch {
     return res.status(429).json({ error: 'Too many login attempts — wait 5 minutes' });
   }
   const user: any = await findUserReal(email);
@@ -93,7 +104,7 @@ authRouter.post('/logout', async (req, res) => {
 authRouter.post('/mfa/setup', async (req, res, next) => {
   const h = req.headers.authorization;
   if (!h?.startsWith('Bearer ')) return res.status(401).json({ error: 'Missing token' });
-  let p: any; try { p = jwt.verify(h.slice(7), JWT_SECRET); } catch { return res.status(401).json({ error: 'Invalid token' }); }
+  let p: any; try { p = jwt.verify(h.slice(7), JWT_SECRET, { algorithms: ['HS256'] }); } catch { return res.status(401).json({ error: 'Invalid token' }); }
   try {
     const dbOk = await isDbAvailable();
     if (!dbOk) return res.status(503).json({ error: 'MFA setup requires DB' });
@@ -106,7 +117,7 @@ authRouter.post('/mfa/setup', async (req, res, next) => {
 authRouter.post('/mfa/enable', async (req, res, next) => {
   const h = req.headers.authorization;
   if (!h?.startsWith('Bearer ')) return res.status(401).json({ error: 'Missing token' });
-  let p: any; try { p = jwt.verify(h.slice(7), JWT_SECRET); } catch { return res.status(401).json({ error: 'Invalid token' }); }
+  let p: any; try { p = jwt.verify(h.slice(7), JWT_SECRET, { algorithms: ['HS256'] }); } catch { return res.status(401).json({ error: 'Invalid token' }); }
   try {
     const { code } = req.body;
     const dbOk = await isDbAvailable();
@@ -122,7 +133,7 @@ authRouter.post('/mfa/enable', async (req, res, next) => {
 authRouter.post('/mfa/disable', async (req, res, next) => {
   const h = req.headers.authorization;
   if (!h?.startsWith('Bearer ')) return res.status(401).json({ error: 'Missing token' });
-  let p: any; try { p = jwt.verify(h.slice(7), JWT_SECRET); } catch { return res.status(401).json({ error: 'Invalid token' }); }
+  let p: any; try { p = jwt.verify(h.slice(7), JWT_SECRET, { algorithms: ['HS256'] }); } catch { return res.status(401).json({ error: 'Invalid token' }); }
   try {
     const { password } = req.body;
     const user: any = await findUserReal(p.email);
@@ -139,7 +150,7 @@ authRouter.get('/me', async (req, res) => {
   try {
     const token = h.slice(7);
     if (await isTokenRevoked(token)) return res.status(401).json({ error: 'Token revoked (logged out)' });
-    const p: any = jwt.verify(token, JWT_SECRET);
+    const p: any = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] });
     res.json({ id: p.sub, email: p.email, role: p.role, tenantId: p.tenantId });
   } catch { res.status(401).json({ error: 'Invalid token' }); }
 });
@@ -163,13 +174,13 @@ function invalidOsBuildField(v: any): boolean {
   return v !== undefined && (typeof v !== 'string' || v.length > 128);
 }
 
-authRouter.post('/enroll', async (req, res) => {
+authRouter.post('/enroll', enrollIpGuard, async (req, res) => {
   const { enrollToken, csr, hostname, os, osVersion, arch, ipAddress, osBuild } = req.body;
   if (!enrollToken || !csr) return res.status(400).json({ error: 'enrollToken and csr required' });
   if ([hostname, os, osVersion, arch].some(invalidEnrollField)) return res.status(400).json({ error: 'hostname/os/osVersion/arch must be non-empty strings (max 128 chars)' });
   if (invalidOsBuildField(osBuild)) return res.status(400).json({ error: 'osBuild must be a string (max 128 chars)' });
   try {
-    const payload: any = jwt.verify(enrollToken, ENROLL_SECRET);
+    const payload: any = jwt.verify(enrollToken, ENROLL_SECRET, { algorithms: ['HS256'] });
     // Validate enroll token scope
     if (payload.scope !== 'enroll') return res.status(401).json({ error: 'Invalid enroll token scope' });
     const tenantIdRaw = payload.tenantId || 't_default';
@@ -236,20 +247,20 @@ authRouter.get('/enroll', async (req, res) => {
   const token = req.query.token as string;
   if (!token) return res.status(400).json({ error: 'token query required' });
   try {
-    const payload: any = jwt.verify(token, ENROLL_SECRET);
+    const payload: any = jwt.verify(token, ENROLL_SECRET, { algorithms: ['HS256'] });
     res.json({ valid: true, tenantId: payload.tenantId, expiresAt: new Date(payload.exp * 1000).toISOString() });
   } catch { res.status(401).json({ valid: false, error: 'Invalid or expired' }); }
 });
 
 // Support POST /api/v1/enroll directly (when mounted at /api/v1/enroll) — wazuh-like one-liner
-authRouter.post('/', async (req, res) => {
+authRouter.post('/', enrollIpGuard, async (req, res) => {
   // Duplicate of /enroll for mount at /api/v1/enroll
   const { enrollToken, csr, hostname, os, osVersion, arch, ipAddress, osBuild } = req.body;
   if (!enrollToken || !csr) return res.status(400).json({ error: 'enrollToken and csr required' });
   if ([hostname, os, osVersion, arch].some(invalidEnrollField)) return res.status(400).json({ error: 'hostname/os/osVersion/arch must be non-empty strings (max 128 chars)' });
   if (invalidOsBuildField(osBuild)) return res.status(400).json({ error: 'osBuild must be a string (max 128 chars)' });
   try {
-    const payload: any = jwt.verify(enrollToken, ENROLL_SECRET);
+    const payload: any = jwt.verify(enrollToken, ENROLL_SECRET, { algorithms: ['HS256'] });
     if (payload.scope !== 'enroll') return res.status(401).json({ error: 'Invalid enroll token scope' });
     const tenantIdRaw = payload.tenantId || 't_default';
     let tenantId = tenantIdRaw;
