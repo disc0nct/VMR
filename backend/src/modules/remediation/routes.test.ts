@@ -427,7 +427,10 @@ describe("KB catalog stamping + wusa-exit verification", () => {
       const ver = await request(app).post(`/api/v1/remediations/${taskId}/verify`).set("Authorization", op()).send({});
       expect(ver.status).toBe(200);
       expect(ver.body.verified).toBe(true);
-      expect(ver.body.evidence.method).toBe("wusa-exit-code");
+      // Legacy agents report no kbPresent marker — manual verify falls back
+      // to the exit code with an explicit kbPresentUnknown flag in evidence.
+      expect(ver.body.evidence.method).toBe("wusa-exit-code+kb-present");
+      expect(ver.body.evidence.kbPresentUnknown).toBe(true);
     } finally {
       await cleanup({ deviceId: dev.id, vulnIds: [vuln.id] });
     }

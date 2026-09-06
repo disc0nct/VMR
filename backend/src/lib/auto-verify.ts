@@ -49,6 +49,7 @@ export async function pickSoftwareRow(deviceId: string, pkgName: string): Promis
 export async function verifyTaskSemantics(task: any): Promise<VerifyOutcome> {
   const evidence: Record<string, any> = { checkedAt: new Date().toISOString(), taskId: task.id, method: 're-correlation' };
   let verified = false;
+  let findingStatus: string | undefined = undefined;
   if (!(await isDbAvailable())) return { verified, method: evidence.method, evidence };
 
   const finding: any = task.findingId
@@ -62,6 +63,41 @@ export async function verifyTaskSemantics(task: any): Promise<VerifyOutcome> {
   const pkgName: string = parsedParams.pkg || parsedParams.name || '';
   const evJson = parseJsonField(finding.evidenceJson) || {};
   const evName: string = evJson.software?.name || evJson.pkg || evJson.package || '';
+
+  // KB patch_install tasks MUST take the device-evidence path below — the
+  // software-absence logic further down is what produced false "Verified"
+  // states: the task pkg for an OS finding is the CVE id, no Software row
+  // ever matches it, and "absence" then verified a patch that never landed.
+  if (task.action === 'patch_install' && parsedParams.kb) {
+    const rj = parseJsonField(task.resultJson) || {};
+    const exit = Number(rj.exitCode);
+    const stdout = typeof rj.stdout === 'string' ? rj.stdout : '';
+    const m = stdout.match(/kbPresent=(true|false)/i);
+    const kbPresent = m ? m[1].toLowerCase() === 'true' : null;
+    evidence.method = 'wusa-exit-code+kb-present';
+    evidence.exitCode = exit;
+    evidence.kb = String(parsedParams.kb);
+    evidence.kbPresent = kbPresent;
+    // Auto-verify is strict: no device probe evidence -> not verified. The
+    // operator can still use POST /:id/verify (which has a documented
+    // exit-code fallback for legacy agents).
+    verified = kbPresent === true && (exit === 0 || exit === 3010);
+    if (verified && exit === 3010) evidence.rebootRequired = true;
+    // Finding flip coherence: only when the installed KB targets this CVE.
+    // Without a match the finding keeps its current status (open here).
+    if (verified) {
+      try {
+        const { lookupKbsCached } = await import('../modules/intel/kb-lookup.js');
+        const kbl = await lookupKbsCached(finding.vulnerability.cveId);
+        evidence.kbCveMatch = kbl.kbs.includes(String(parsedParams.kb));
+      } catch { evidence.kbCveMatch = null; }
+      if (evidence.kbCveMatch === true) findingStatus = 'verified_fixed';
+      else findingStatus = finding.status;
+    } else {
+      findingStatus = finding.status;
+    }
+    return { verified, method: evidence.method, evidence, findingStatus };
+  }
 
   // Exact name match first; only fall back to contains when exact misses.
   let sw: any = null;
@@ -97,7 +133,7 @@ export async function verifyTaskSemantics(task: any): Promise<VerifyOutcome> {
     verified = task.resultJson?.preHash !== task.resultJson?.postHash;
     evidence.method = 'agent-attestation';
   }
-  return { verified, method: evidence.method, evidence, findingStatus: verified ? 'verified_fixed' : finding.status };
+  return { verified, method: evidence.method, evidence, findingStatus: findingStatus ?? (verified ? 'verified_fixed' : finding.status) };
 }
 
 /**

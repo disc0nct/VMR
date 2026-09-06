@@ -1484,6 +1484,39 @@ func wusaExitCode(code int) (int, string) {
 	return code, ""
 }
 
+// kbPostcheck applies the shared device-truth check after any wusa run:
+// exit 0/3010 only counts as success if the KB is actually present in the
+// QFE database (Get-HotFix). A superseded / not-applicable / deferred
+// package exits 0 while installing NOTHING — without this probe the
+// platform would report "Verified" for a patch that never landed (the
+// exact mismatch observed in the field). Pure passthrough on failure codes.
+func kbPostcheck(out string, code int, kb string) (string, int) {
+	if code != 0 && code != 3010 {
+		return out, code
+	}
+	id := cleanKbId(kb)
+	_, qfeCode := runCmd(60*time.Second, "powershell", "-NoProfile", "-Command",
+		fmt.Sprintf("if (Get-HotFix -Id %s -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }", id))
+	out = out + fmt.Sprintf("\nkbPresent=%v (Get-HotFix %s)", qfeCode == 0, id)
+	if qfeCode == 0 {
+		norm, note := wusaExitCode(code)
+		if note != "" {
+			out = out + "\n" + note
+		}
+		return out, norm
+	}
+	log.Printf("patch_install: wusa exit %d but KB %s absent from Get-HotFix — reporting install failure", code, id)
+	return out, 1
+}
+
+// cleanKbId normalizes a KB reference to the bare digit form Get-HotFix -Id
+// expects ("KB4499164" / "kb:4499164" -> "4499164"). Pure helper.
+func cleanKbId(kb string) string {
+	k := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(kb)), "kb")
+	k = strings.TrimPrefix(k, ":")
+	return strings.TrimSpace(k)
+}
+
 // safeShellToken rejects strings containing shell/PS metacharacters that
 // could enable injection when interpolated into -Command or sh -c strings.
 // Allows alphanumerics, dots, hyphens, underscores, plus signs, and spaces
@@ -1539,30 +1572,32 @@ func execWindows(dataDir string, action, pkg, kb, name, svc, regKey, regValue, r
 			return out, norm
 		}
 		if msuPath != "" {
-			return runWusaFile(msuPath)
+			out, code := runWusaFile(msuPath)
+			return kbPostcheck(out, code, kb)
 		}
 		if msuURL != "" {
 			if derr := downloadAndVerifyMsu(dataDir, kb, msuURL, shaHex); derr != nil {
 				return fmt.Sprintf("patch_install via msuUrl failed: %v — KB %s not installed", derr, kb), 1
 			}
-			return runWusaFile(filepath.Join(dataDir, fmt.Sprintf("kb-%s.msu", strings.TrimPrefix(strings.ToLower(kb), "kb"))))
+			out, code := runWusaFile(filepath.Join(dataDir, fmt.Sprintf("kb-%s.msu", strings.TrimPrefix(strings.ToLower(kb), "kb"))))
+			return kbPostcheck(out, code, kb)
 		}
 		// Legacy fallbacks for tasks without msu params (older servers).
 		out, code := runCmd(30*time.Minute, "powershell", "-NoProfile", "-Command",
 			fmt.Sprintf("if (Get-Module -ListAvailable PSWindowsUpdate) { Install-WindowsUpdate -KBArticleID %s -AcceptAll -AutoReboot:$false } else { wusa /quiet /norestart %s }", kb, "/kb:"+strings.TrimPrefix(strings.ToLower(kb), "kb")))
 		if code != 0 {
 			out2, code2 := runCmd(30*time.Minute, "wusa", "/quiet", "/norestart", "/kb:"+strings.TrimPrefix(strings.TrimPrefix(strings.ToLower(kb), "kb"), ":"))
-			norm, note := wusaExitCode(code2)
+			note := ""
+			if code2 == 3010 {
+				note = "installed successfully — REBOOT REQUIRED (exit 3010)"
+			}
 			if note != "" {
 				out2 = out2 + "\n" + note
 			}
-			return out + "\n" + out2, norm
+			out = out + "\n" + out2
+			code = code2
 		}
-		norm, note := wusaExitCode(code)
-		if note != "" {
-			out = out + "\n" + note
-		}
-		return out, norm
+		return kbPostcheck(out, code, kb)
 	case "pkg_update", "software_remove":
 		if name == "" {
 			name = pkg

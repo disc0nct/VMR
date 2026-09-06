@@ -841,24 +841,56 @@ remediationRouter.post('/:id/verify', async (req, res) => {
     evidence.cve = finding.vulnerability.cveId;
     const parsedParams = parseJsonField(task.paramsJson) || {};
     // KB patch_install verification: OS KB tasks have no Software row to
-    // re-correlate — the agent's wusa exit code IS the device evidence
-    // (0 = installed, 3010 = installed + reboot required). Everything else
-    // (non-zero exit) stays unverified.
+    // re-correlate. The wusa exit code alone is the INSTALLER'S claim — a
+    // superseded / not-applicable package exits 0 while installing nothing,
+    // which produced false "Verified" states in the field. Two-layer rule:
+    //   1. agent device-truth postcheck (kbPresent=true in result stdout,
+    //      added by the agent's Get-HotFix probe) — required;
+    //   2. exit 0/3010 on top of that.
+    // A 3010 (reboot required) verifies with rebootRequired=true: the KB is
+    // registered in the QFE database, only the servicing restart is pending.
     if (task.action === 'patch_install' && parsedParams.kb) {
       const rj = parseJsonField(task.resultJson) || {};
       const exit = Number(rj.exitCode);
-      if (exit === 0 || exit === 3010) {
-        verified = true;
-        evidence.method = 'wusa-exit-code';
-        evidence.exitCode = exit;
-        evidence.kb = String(parsedParams.kb);
-        evidence.rebootRequired = exit === 3010;
-        return { verified, finding: findingRecord };
-      }
-      evidence.method = 'wusa-exit-code';
+      const kb = String(parsedParams.kb);
+      evidence.method = 'wusa-exit-code+kb-present';
       evidence.exitCode = exit;
-      evidence.kb = String(parsedParams.kb);
-      return { verified: false, finding: findingRecord };
+      evidence.kb = kb;
+      // Agent postcheck appends "kbPresent=true (Get-HotFix <kb>)" to stdout.
+      const stdout = typeof rj.stdout === 'string' ? rj.stdout : '';
+      const m = stdout.match(/kbPresent=(true|false)/i);
+      const kbPresent = m ? m[1].toLowerCase() === 'true' : null;
+      evidence.kbPresent = kbPresent;
+      if (kbPresent === false) {
+        // Installer claimed success but the KB is not on the machine — never Verified.
+        return { verified: false, finding: findingRecord };
+      }
+      if ((exit === 0 || exit === 3010) && kbPresent === true) {
+        verified = true;
+        evidence.rebootRequired = exit === 3010;
+      } else if (kbPresent === null && (exit === 0 || exit === 3010)) {
+        // kbPresent unknown (older agent without the probe): fall back to the
+        // exit code, but mark the evidence honestly so audits can tell.
+        evidence.kbPresentUnknown = true;
+        verified = true;
+        evidence.rebootRequired = exit === 3010;
+      }
+      // Finding flip coherence: the finding only flips to verified_fixed when
+      // the installed KB actually targets this CVE (MSRC lookup). An unrelated
+      // lightweight KB proving the deployment path must NOT "fix" an unrelated
+      // CVE — that would recreate the reporting mismatch this check exists for.
+      if (verified) {
+        try {
+          const { lookupKbsCached } = await import('../intel/kb-lookup.js');
+          const kbl = await lookupKbsCached(finding.vulnerability.cveId);
+          evidence.kbCveMatch = kbl.kbs.includes(kb);
+        } catch { evidence.kbCveMatch = null; }
+        if (evidence.kbCveMatch === true) {
+          await prisma.finding.update({ where: { id: finding.id }, data: { status: 'verified_fixed' } });
+          findingRecord = { ...finding, status: 'verified_fixed' };
+        }
+      }
+      return { verified, finding: findingRecord };
     }
     const targetVersion = parsedParams.targetVersion || finding.vulnerability.fixedVersion;
     const pkgName: string = parsedParams.pkg || parsedParams.name || '';
