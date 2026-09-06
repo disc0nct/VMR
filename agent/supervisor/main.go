@@ -2577,6 +2577,11 @@ func main() {
 	}
 	_ = os.MkdirAll(cfg.DataDir, 0700)
 	_ = os.MkdirAll(queueDir(cfg), 0700)
+	// Persistent rolling log: <dataDir>/vmr-agent.log — stderr alone is
+	// invisible under the Windows SCM, so this is the only durable record.
+	// Console mode mirrors to stderr; realtime: Get-Content -Wait -Tail 50.
+	_ = openLogFile(cfg.DataDir, true)
+	go startLogRotationTicker(10 * time.Minute)
 	tamperCheck()
 
 	// Windows service subcommands (no-op stubs on non-Windows)
