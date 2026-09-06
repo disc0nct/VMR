@@ -183,20 +183,38 @@ if (process.env.NODE_ENV !== 'production' && chain.length === 0) {
 auditRouter.get('/', async (req, res) => {
   const action = req.query.action as string | undefined;
   const targetType = req.query.targetType as string | undefined;
+  // --- Pagination (audit fix 2b: append-only table + full-chain SHA-256 per request) ---
+  // ?limit (default 100, max 500) + ?offset page the findMany so both the
+  // payload AND the per-request hash recomputation stay bounded. `chainValid`
+  // is a WINDOWED check over the returned page only (see verifyChainWindow) —
+  // not a full-chain check; full-chain verification is scripts/chain-check3.ts
+  // / a future dedicated endpoint (documented follow-up). `total` is the
+  // filtered count BEFORE pagination.
+  const DEFAULT_LIMIT = 100;
+  const MAX_LIMIT = 500;
+  const limitRaw = parseInt(String(req.query.limit ?? ''), 10);
+  const offsetRaw = parseInt(String(req.query.offset ?? ''), 10);
+  const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(limitRaw, 1), MAX_LIMIT) : DEFAULT_LIMIT;
+  const offset = Number.isFinite(offsetRaw) ? Math.max(offsetRaw, 0) : 0;
   const data = await withDb(async () => {
     const where: any = {};
     if (action) where.action = action;
     if (targetType) where.targetType = targetType;
-    // migration runs at startup — the read path must never mutate (audit immutability)
-    const dbChainDesc: any[] = await prisma.auditEvent.findMany({ where, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }] });
-    const mapped = dbChainDesc.map((e: any) => ({ ...e, beforeJson: parseJsonField(e.beforeJson), afterJson: parseJsonField(e.afterJson), createdAt: e.createdAt.toISOString() }));
-    return { events: mapped, total: mapped.length, chainValid: verifyChain(mapped), source: 'db' };
+    const [total, dbPage] = await Promise.all([
+      prisma.auditEvent.count({ where }),
+      // migration runs at startup — the read path must never mutate (audit immutability)
+      prisma.auditEvent.findMany({ where, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: limit, skip: offset }),
+    ]);
+    const mapped = dbPage.map((e: any) => ({ ...e, beforeJson: parseJsonField(e.beforeJson), afterJson: parseJsonField(e.afterJson), createdAt: e.createdAt.toISOString() }));
+    return { events: mapped, total, limit, offset, chainValid: verifyChainWindow(mapped), chainScope: 'window', source: 'db' };
   }, async () => {
     let filtered = [...chain];
     if (action) filtered = filtered.filter(e => e.action === action);
     if (targetType) filtered = filtered.filter(e => e.targetType === targetType);
     filtered.sort((a,b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-    return { events: filtered, total: filtered.length, chainValid: verifyChain(filtered), source: 'fallback' };
+    const total = filtered.length;
+    const page = filtered.slice(offset, offset + limit);
+    return { events: page, total, limit, offset, chainValid: verifyChainWindow(page), chainScope: 'window', source: 'fallback' };
   });
   res.json(data);
 });
@@ -214,6 +232,32 @@ function verifyChain(events: any[]): boolean {
     return d !== 0 ? d : String(a.id).localeCompare(String(b.id));
   });
   let prev = 'genesis';
+  for (const e of sorted) {
+    const h = crypto.createHash('sha256').update(chainPayload(e, prev)).digest('hex');
+    if (h !== e.hashChain) return false;
+    prev = e.hashChain;
+  }
+  return true;
+}
+
+/**
+ * WINDOWED chain verification for paginated pages (audit fix 2b): recomputes
+ * sha256 over ONLY the returned page in chronological order, anchoring at the
+ * page's OLDEST event's stored prevHash (the link back to the preceding global
+ * event is trusted, not recomputed — that row is outside the window).
+ * Detects tampering within the window and any break in the sealed links
+ * between page rows. This is NOT a full-chain check: tampering of events
+ * before/after the page window is out of scope here. Full-chain verification
+ * exists as a script (scripts/chain-check3.ts); a dedicated full-chain API
+ * endpoint is a documented follow-up.
+ */
+function verifyChainWindow(events: any[]): boolean {
+  if (!events.length) return true;
+  const sorted = [...events].sort((a, b) => {
+    const d = new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
+    return d !== 0 ? d : String(a.id).localeCompare(String(b.id));
+  });
+  let prev: string = sorted[0].prevHash || 'genesis';
   for (const e of sorted) {
     const h = crypto.createHash('sha256').update(chainPayload(e, prev)).digest('hex');
     if (h !== e.hashChain) return false;

@@ -76,7 +76,7 @@ async function findUserReal(email: string) {
 authRouter.post('/login', async (req, res) => {
   const schema = z.object({ email: z.string().email(), password: z.string().min(1), totpCode: z.string().optional() });
   const parsed = schema.safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: parsed.error.issues });
+  if (!parsed.success) return res.status(400).json({ error: parsed.error.issues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; ') });
   const { email, password, totpCode } = parsed.data;
   try { await loginLimiter.consume(`${getIpKey(req)}:${email.toLowerCase()}`, 1); } catch {
     return res.status(429).json({ error: 'Too many login attempts — wait 5 minutes' });

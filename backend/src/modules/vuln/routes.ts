@@ -79,28 +79,70 @@ vulnRouter.get('/', async (req, res) => {
   const group = req.query.group as string | undefined;
   const q = (req.query.q as string | undefined) || (req.query.cve as string | undefined) || (req.query.search as string | undefined);
   const includeDismissed = req.query.includeDismissed === 'true';
+  // --- Pagination (audit fix 2a: this list was unbounded) ---
+  // ?limit (default 500, max 1000) + ?offset. The default is generous because
+  // the dashboard/findings/eol UIs fetch WITHOUT limit and do client-side
+  // filtering over the set at current fleet size (<200 hosts); a 1000-host
+  // fleet passes explicit ?limit/&offset to page. `total` is the count of the
+  // filtered set BEFORE pagination. All filters are pushed into the SQL where
+  // clause so take/skip paginate the final filtered set exactly (the old code
+  // filtered exclusion/dismissed/q/group in JS AFTER an unbounded findMany,
+  // which cannot be paginated). Known delta: postgres `contains` is
+  // case-sensitive where the old JS filter was lowercase-compared (sqlite LIKE
+  // is ASCII case-insensitive, matching the old behavior).
+  const DEFAULT_LIMIT = 500;
+  const MAX_LIMIT = 1000;
+  const limitRaw = parseInt(String(req.query.limit ?? ''), 10);
+  const offsetRaw = parseInt(String(req.query.offset ?? ''), 10);
+  const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(limitRaw, 1), MAX_LIMIT) : DEFAULT_LIMIT;
+  const offset = Number.isFinite(offsetRaw) ? Math.max(offsetRaw, 0) : 0;
   const result = await withDb(async () => {
     const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
     const where: any = {};
     if (tenant) where.tenantId = tenant.id;
-    // status filter: handle 'All' means no filter
+    // status filter: 'All' means no filter; dismissed is hidden unless
+    // includeDismissed=true (wrap string filters in {in:[...]} so the two
+    // conditions compose into one status predicate).
+    let statusCond: any;
     if (status && status.toLowerCase() !== 'all') {
-      if (status === 'verified' || status === 'verified_fixed') {
-        where.status = { in: ['verified', 'verified_fixed'] };
-      } else {
-        where.status = status;
-      }
+      statusCond = (status === 'verified' || status === 'verified_fixed') ? { in: ['verified', 'verified_fixed'] } : status;
     }
+    if (!includeDismissed) {
+      if (statusCond === undefined) statusCond = { not: 'dismissed' };
+      else if (typeof statusCond === 'string') statusCond = { in: [statusCond] };
+      if (statusCond.in) statusCond = { in: statusCond.in.filter((s: string) => s !== 'dismissed') };
+    }
+    if (statusCond) where.status = statusCond;
     if (deviceId) where.deviceId = deviceId;
     if (riskMin !== undefined && !isNaN(riskMin)) where.riskScore = { gte: riskMin };
-    if (kev !== undefined) where.vulnerability = { kev };
-    const dbFindings: any[] = await prisma.finding.findMany({
-      where,
-      include: { vulnerability: true, device: true },
-      orderBy: [{ riskScore: 'desc' }],
-    });
+    if (group) where.device = { group };
+    const vulnCond: any = {};
+    if (kev !== undefined) vulnCond.kev = kev;
+    if (!includeDismissed) {
+      const excluded = await getExcludedCves();
+      if (excluded.size) vulnCond.cveId = { notIn: [...excluded] };
+    }
+    if (Object.keys(vulnCond).length) where.vulnerability = vulnCond;
+    if (q) {
+      where.OR = [
+        { vulnerability: { cveId: { contains: String(q) } } },
+        { vulnerability: { description: { contains: String(q) } } },
+      ];
+    }
+    const [total, dbPage] = await Promise.all([
+      prisma.finding.count({ where }),
+      prisma.finding.findMany({
+        where,
+        include: { vulnerability: true, device: true },
+        // KEV-first sort pushed into SQL so consecutive pages stitch into the
+        // same stable order the client previously saw over the full set
+        orderBy: [{ vulnerability: { kev: 'desc' } }, { riskScore: 'desc' }, { slaDue: 'asc' }],
+        take: limit,
+        skip: offset,
+      }),
+    ]);
     // flat fields for dashboard convenience: hostname + description on every row
-    let filtered = dbFindings.map((f: any) => ({
+    const page = dbPage.map((f: any) => ({
       ...f,
       hostname: f.device?.hostname || f.deviceId,
       description: f.vulnerability?.description || '',
@@ -111,35 +153,16 @@ vulnRouter.get('/', async (req, res) => {
       vulnerability: f.vulnerability,
       device: f.device,
     }));
-    // Exclusion + dismissed filter unless includeDismissed
-    if (!includeDismissed) {
-      const excluded = await getExcludedCves();
-      if (excluded.size) {
-        filtered = filtered.filter(f => !excluded.has(String(f.vulnerability.cveId).toUpperCase()));
-      }
-      // filter dismissed status unless explicitly requested via status=dismissed + includeDismissed? But spec: filter dismissed unless includeDismissed=true
-      filtered = filtered.filter(f => f.status !== 'dismissed');
-    }
-    // q search CVE / description
-    if (q) {
-      const qq = String(q).toLowerCase();
-      filtered = filtered.filter(f => String(f.vulnerability.cveId).toLowerCase().includes(qq) || String(f.vulnerability.description || '').toLowerCase().includes(qq));
-    }
-    // group dropdown
-    if (group) {
-      filtered = filtered.filter(f => f.device?.group === group);
-    }
-    // status already filtered via where, but ensure verified mapping if includeDismissed path bypassed where
-    // KEV-first sort: is_kev DESC, risk DESC, sla_due ASC
-    filtered.sort((a, b) => (Number(b.vulnerability.kev) - Number(a.vulnerability.kev)) || (b.riskScore - a.riskScore) || (new Date(a.slaDue).getTime() - new Date(b.slaDue).getTime()));
-    const all = await prisma.finding.findMany({ include: { vulnerability: true } });
-    const stats = {
-      total: all.length,
-      kevCount: all.filter((f: any) => f.vulnerability.kev).length,
-      critical: all.filter((f: any) => f.riskScore >= 90).length,
-      overdue: all.filter((f: any) => f.slaDue && new Date(f.slaDue) < new Date()).length,
-    };
-    return { findings: filtered, stats, source: 'db' };
+    // stats stay GLOBAL (previously computed over the whole table, ignoring
+    // tenant/filters) — now via counts instead of a second unbounded findMany
+    const [statsTotal, kevCount, criticalCount, overdueCount] = await Promise.all([
+      prisma.finding.count(),
+      prisma.finding.count({ where: { vulnerability: { kev: true } } }),
+      prisma.finding.count({ where: { riskScore: { gte: 90 } } }),
+      prisma.finding.count({ where: { slaDue: { lt: new Date() } } }),
+    ]);
+    const stats = { total: statsTotal, kevCount, critical: criticalCount, overdue: overdueCount };
+    return { findings: page, total, limit, offset, stats, source: 'db' };
   }, async () => {
     let filtered = [...findings].map((f: any) => ({ ...f, hostname: f.device?.hostname || f.deviceId, description: f.vulnerability?.description || '' }));
     if (deviceId) filtered = filtered.filter(f => f.deviceId === deviceId);
@@ -167,13 +190,15 @@ vulnRouter.get('/', async (req, res) => {
       filtered = filtered.filter(f => (f.device?.group === group) || (f.group === group));
     }
     filtered.sort((a, b) => (Number(b.vulnerability.kev) - Number(a.vulnerability.kev)) || (b.riskScore - a.riskScore) || (new Date(a.slaDue).getTime() - new Date(b.slaDue).getTime()));
+    const total = filtered.length;
+    const page = filtered.slice(offset, offset + limit);
     const stats = {
       total: findings.length,
       kevCount: findings.filter(f => f.vulnerability.kev).length,
       critical: findings.filter(f => f.riskScore >= 90).length,
       overdue: findings.filter(f => new Date(f.slaDue) < new Date()).length,
     };
-    return { findings: filtered, stats, source: 'fallback' };
+    return { findings: page, total, limit, offset, stats, source: 'fallback' };
   });
   res.json(result);
 });

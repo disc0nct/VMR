@@ -117,7 +117,9 @@ export default function AuditPage() {
   async function load() {
     setLoading(true);
     setLoadError(false);
-    const url = filter ? `${API}/audit?${new URLSearchParams({ action: filter })}` : `${API}/audit`;
+    // limit=500 = backend max: the audit list is server-paginated now; fetch the
+    // largest window and keep filtering/paging client-side as before.
+    const url = filter ? `${API}/audit?${new URLSearchParams({ action: filter, limit: "500" })}` : `${API}/audit?limit=500`;
     // authHeaders() sends Authorization only when a token exists — public GET still works anon.
     // r.ok check: a 401/500 body must not resolve "successfully" and mask the
     // error as "No audit events" — throw so the catch sets the error state.

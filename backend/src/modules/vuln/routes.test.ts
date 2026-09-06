@@ -237,3 +237,72 @@ describe('findings triage & exclusion (F02/F03)', () => {
     } catch {}
   });
 });
+
+describe('findings pagination (audit fix 2a)', () => {
+  const CVES = ['CVE-2099-03901', 'CVE-2099-03902'];
+  const CVE_Q = 'CVE-2099-0390'; // prefix matches exactly the two fixtures
+  let created: any[] = [];
+
+  beforeAll(async () => {
+    const dbOk = await isDbAvailable();
+    if (dbOk) {
+      // sweep stale fixtures so the filtered set is deterministic
+      const stale: any[] = await prisma.vulnerability.findMany({ where: { cveId: { in: CVES } }, select: { id: true } }).catch(() => []);
+      const vids = stale.map((v: any) => v.id);
+      if (vids.length) {
+        await prisma.finding.deleteMany({ where: { vulnerabilityId: { in: vids } } }).catch(() => {});
+        await prisma.vulnerability.deleteMany({ where: { id: { in: vids } } }).catch(() => {});
+      }
+    }
+    created.push(await createFinding({ cve: CVES[0], risk: 91, group: 'servers' }));
+    created.push(await createFinding({ cve: CVES[1], risk: 92, group: 'servers' }));
+  });
+
+  afterAll(async () => {
+    for (const f of created) await cleanupFinding(f.id);
+    const dbOk = await isDbAvailable();
+    if (dbOk) {
+      const fakeVulns: any[] = await prisma.vulnerability.findMany({ where: { cveId: { in: CVES } }, select: { id: true } }).catch(() => []);
+      const vids = fakeVulns.map((v: any) => v.id);
+      if (vids.length) {
+        await prisma.finding.deleteMany({ where: { vulnerabilityId: { in: vids } } }).catch(() => {});
+        await prisma.vulnerability.deleteMany({ where: { id: { in: vids } } }).catch(() => {});
+      }
+      await prisma.device.deleteMany({ where: { id: 'dev_001' } }).catch(() => {});
+    }
+  });
+
+  it('limit=1 returns exactly 1 finding and total=2 for the filtered set', async () => {
+    const res = await request(app).get(`/api/v1/findings?limit=1&offset=0&q=${CVE_Q}`).set('Authorization', bearer('Analyst'));
+    expect(res.status).toBe(200);
+    expect(res.body.findings.length).toBe(1);
+    expect(res.body.total).toBe(2);
+  });
+
+  it('offset=1 skips the first row in stable KEV-first/risk-desc order', async () => {
+    const p1 = await request(app).get(`/api/v1/findings?limit=1&offset=0&q=${CVE_Q}`).set('Authorization', bearer('Analyst'));
+    const p2 = await request(app).get(`/api/v1/findings?limit=1&offset=1&q=${CVE_Q}`).set('Authorization', bearer('Analyst'));
+    expect(p1.status).toBe(200);
+    expect(p2.status).toBe(200);
+    expect(p2.body.findings.length).toBe(1);
+    expect(p2.body.total).toBe(2);
+    // risk 92 sorts before 91 → page 1 is the 92, offset=1 is the 91
+    expect(p1.body.findings[0].riskScore).toBe(92);
+    expect(p2.body.findings[0].riskScore).toBe(91);
+    expect(p2.body.findings[0].id).not.toBe(p1.body.findings[0].id);
+  });
+
+  it('offset beyond the set returns an empty page but keeps total', async () => {
+    const res = await request(app).get(`/api/v1/findings?limit=1&offset=5&q=${CVE_Q}`).set('Authorization', bearer('Analyst'));
+    expect(res.status).toBe(200);
+    expect(res.body.findings.length).toBe(0);
+    expect(res.body.total).toBe(2);
+  });
+
+  it('limit above max clamps to 1000 and the response echoes the effective limit', async () => {
+    const res = await request(app).get(`/api/v1/findings?limit=9999&q=${CVE_Q}`).set('Authorization', bearer('Analyst'));
+    expect(res.status).toBe(200);
+    expect(res.body.limit).toBe(1000);
+    expect(res.body.findings.length).toBe(2);
+  });
+});

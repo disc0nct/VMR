@@ -75,7 +75,18 @@ function computeDistribution(findings: any[], devices: any[]) {
   return { os, criticality };
 }
 
-async function computeSummaryData(period: string = '30d') {
+// Audit fix 2c (mitigation, not a full fix): cap the in-memory load so a large
+// fleet cannot OOM the report endpoints. Default 1000, ?limit up to 5000.
+// FULL-FLEET REPORTS NEED A MATERIALIZED VIEW (documented follow-up): these
+// metrics are computed over the capped slice only; with >cap findings the KPIs
+// (MTTR, burndown, SLA %) are computed over the highest-risk slice, not the
+// whole fleet.
+const REPORT_CAP_DEFAULT = 1000;
+const REPORT_CAP_MAX = 5000;
+
+async function computeSummaryData(period: string = '30d', limitRaw?: unknown) {
+  const parsedCap = parseInt(String(limitRaw ?? ''), 10);
+  const cap = Number.isFinite(parsedCap) ? Math.min(Math.max(parsedCap, 1), REPORT_CAP_MAX) : REPORT_CAP_DEFAULT;
   const days = period === '7d' ? 7 : period === '90d' ? 90 : 30;
   const cutoff = new Date(Date.now() - days * 86400000);
   const { isDbAvailable, prisma } = await import('../../lib/prisma.js');
@@ -88,7 +99,7 @@ async function computeSummaryData(period: string = '30d') {
   let source = 'empty';
   if (dbOk) {
     try {
-      findings = await prisma.finding.findMany({ include: { vulnerability: true, device: true } });
+      findings = await prisma.finding.findMany({ include: { vulnerability: true, device: true }, orderBy: { riskScore: 'desc' }, take: cap });
       findings = findings.map((f: any) => ({
         ...f,
         firstSeen: f.firstSeen instanceof Date ? f.firstSeen.toISOString() : f.firstSeen,
@@ -98,9 +109,9 @@ async function computeSummaryData(period: string = '30d') {
         vulnerability: f.vulnerability,
         device: f.device,
       }));
-      devices = await prisma.device.findMany({ include: { agent: true } });
+      devices = await prisma.device.findMany({ include: { agent: true }, take: cap });
       devices = devices.map((d: any) => ({ ...d, lastSeen: d.lastSeen instanceof Date ? d.lastSeen.toISOString() : d.lastSeen }));
-      tasks = await prisma.remediationTask.findMany();
+      tasks = await prisma.remediationTask.findMany({ orderBy: { createdAt: 'desc' }, take: cap });
       // Normalize tasks Json
       tasks = tasks.map((t: any) => ({
         ...t,
@@ -121,10 +132,10 @@ async function computeSummaryData(period: string = '30d') {
     }
   }
   if (!dbOk || source === 'empty') {
-    // Fallback memory
+    // Fallback memory (same cap applies)
     try {
       const vulnMod: any = await import('../vuln/routes.js');
-      findings = vulnMod.findings || [];
+      findings = (vulnMod.findings || []).slice(0, cap);
       // Filter by period? For summary we show total but burndown already per week; keep all for summary totals
       source = 'memory';
     } catch {}
@@ -326,7 +337,7 @@ if (process.env.NODE_ENV !== 'test') {
 reportRouter.get('/summary', async (req, res) => {
   const period = (req.query.period as string) || '30d';
   try {
-    const { metrics, source } = await computeSummaryData(period);
+    const { metrics, source } = await computeSummaryData(period, req.query.limit);
     // Burndown for frontend RiskBurndown
     return res.json({
       riskScore: metrics.riskScore,
@@ -367,7 +378,7 @@ reportRouter.get('/compliance', async (req, res) => {
     const { isDbAvailable, prisma } = await import('../../lib/prisma.js');
     const { parseJsonField } = await import('../../lib/db.js');
     const dbOk = await isDbAvailable();
-    const { metrics, source } = await computeSummaryData(period);
+    const { metrics, source } = await computeSummaryData(period, req.query.limit);
     let reports: any[] = [];
     let reportsWithHash: any[] = [];
     if (dbOk) {
@@ -451,7 +462,7 @@ reportRouter.get('/export/csv', async (_req, res) => {
 reportRouter.get('/trends', async (req, res) => {
   const period = (req.query.period as string) || '30d';
   try {
-    const { metrics, source } = await computeSummaryData(period);
+    const { metrics, source } = await computeSummaryData(period, req.query.limit);
     const burndown = metrics.burndown;
     const weeks = burndown.map(b => b.week);
     const risk = burndown.map(b => b.riskAvg);

@@ -56,7 +56,7 @@ const updateSchema = z.object({
 
 settingsRouter.put('/', requireRole('SuperAdmin'), async (req: any, res) => {
   const parsed = updateSchema.safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: parsed.error.issues });
+  if (!parsed.success) return res.status(400).json({ error: parsed.error.issues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; ') });
   if (!(await isDbAvailable())) return res.status(503).json({ error: 'Settings require DB' });
   const { key, value } = parsed.data;
   if ((key === 'auto_remediation_enabled' || key === 'auto_verify_remediation') && !['true', 'false'].includes(value)) {
@@ -115,7 +115,7 @@ const resetSchema = z.object({ scope: z.literal('fleet') });
 settingsRouter.post('/reset', requireRole('SuperAdmin'), async (req: any, res: any, next: any) => {
   try {
     const parsed = resetSchema.safeParse(req.body);
-    if (!parsed.success) return res.status(400).json({ error: parsed.error.issues });
+    if (!parsed.success) return res.status(400).json({ error: parsed.error.issues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; ') });
     let deleted: { devices: number; findings: number; tasks: number; scans: number };
     if (await isDbAvailable()) {
       try {

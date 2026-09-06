@@ -35,7 +35,7 @@ const createSchema = z.object({ type: z.string(), name: z.string(), configJson: 
 
 policyRouter.post('/', authRequired, requireRole('SuperAdmin', 'TenantAdmin', 'Operator'), async (req, res) => {
   const parsed = createSchema.safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: parsed.error.issues });
+  if (!parsed.success) return res.status(400).json({ error: parsed.error.issues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; ') });
   const data = await withDb(async () => {
     const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
     const tenantId = tenant?.id || 't_default';

@@ -179,7 +179,7 @@ const inventorySchema = z.object({
 
 inventoryRouter.post('/:id/inventory', async (req, res) => {
   const parsed = inventorySchema.safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: parsed.error.issues });
+  if (!parsed.success) return res.status(400).json({ error: parsed.error.issues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; ') });
   const result = await withDb(async () => {
     const dev: any = await prisma.device.findUnique({ where: { id: req.params.id } });
     if (!dev) return null;
@@ -575,7 +575,7 @@ const createDeviceSchema = z.object({
 
 inventoryRouter.post('/', async (req, res) => {
   const parsed = createDeviceSchema.safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: parsed.error.issues });
+  if (!parsed.success) return res.status(400).json({ error: parsed.error.issues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; ') });
   const data = await withDb(async () => {
     const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
     const tenantId = tenant?.id || 't_default';
@@ -630,7 +630,7 @@ const updateDeviceSchema = z.object({
 
 inventoryRouter.put('/:id', async (req, res) => {
   const parsed = updateDeviceSchema.safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: parsed.error.issues });
+  if (!parsed.success) return res.status(400).json({ error: parsed.error.issues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; ') });
   if (Object.keys(parsed.data).length === 0) return res.status(400).json({ error: 'no updatable fields provided (hostname, os, osVersion, arch, group, criticality)' });
   const result = await withDb(async () => {
     const dev: any = await prisma.device.findUnique({ where: { id: req.params.id } });

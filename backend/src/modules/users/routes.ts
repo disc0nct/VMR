@@ -31,7 +31,7 @@ usersRouter.get('/', async (_req, res, next) => {
 
 usersRouter.post('/', async (req, res, next) => {
   const parsed = createSchema.safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: parsed.error.issues });
+  if (!parsed.success) return res.status(400).json({ error: parsed.error.issues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; ') });
   try {
     if (!(await isDbAvailable())) return res.status(503).json({ error: 'Users management requires DB' });
     const { email, password, role } = parsed.data;
@@ -49,7 +49,7 @@ usersRouter.post('/', async (req, res, next) => {
 
 usersRouter.patch('/:id', async (req, res, next) => {
   const parsed = updateSchema.safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: parsed.error.issues });
+  if (!parsed.success) return res.status(400).json({ error: parsed.error.issues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; ') });
   try {
     if (!(await isDbAvailable())) return res.status(503).json({ error: 'Users management requires DB' });
     const existing = await prisma.user.findUnique({ where: { id: req.params.id } });
