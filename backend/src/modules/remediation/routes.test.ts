@@ -383,6 +383,26 @@ describe("KB catalog stamping + wusa-exit verification", () => {
       expect(c.status).toBe(201);
       expect(c.body.task.paramsJson.msuUrl).toContain("/api/v1/agent/msu/7777777");
       expect(c.body.task.paramsJson.msuSha256).toBe(sha);
+      expect(c.body.task.paramsJson.msuSkipped).toBeUndefined();
+    } finally {
+      fs.rmSync(catalogPath, { force: true });
+      await cleanup({ deviceId: dev.id, vulnIds: [vuln.id] });
+    }
+  });
+
+  it("does NOT stamp msuUrl when the catalog entry lacks sha256 (agent fail-closes) — records msuSkipped", async () => {
+    if (!(await isDbAvailable())) return;
+    fs.writeFileSync(catalogPath, JSON.stringify({ "8888888": { file: "KB8888888.msu" } }));
+    const { tenant, dev } = await createDevice("rt-msu-nosha-" + uid());
+    const { vuln, finding } = await createVulnFinding(dev.id, (tenant as any).id, "N");
+    try {
+      const c = await request(app).post("/api/v1/remediations").set("Authorization", op()).send({
+        deviceId: dev.id, findingId: finding.id, action: "patch_install", params: { kb: "KB8888888" },
+      });
+      expect(c.status).toBe(201);
+      expect(c.body.task.paramsJson.msuUrl).toBeUndefined();
+      expect(c.body.task.paramsJson.msuSha256).toBeUndefined();
+      expect(c.body.task.paramsJson.msuSkipped).toBe("catalog entry missing sha256");
     } finally {
       fs.rmSync(catalogPath, { force: true });
       await cleanup({ deviceId: dev.id, vulnIds: [vuln.id] });

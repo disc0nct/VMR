@@ -12,6 +12,7 @@ import { buildRollbackParams } from './validation.js';
 import { evaluateApproval } from './approval.js';
 import { resolveServerUrl } from '../../lib/net.js';
 import { checkIdempotency, storeIdempotency, getIdempotencyKeyFromReq } from '../../lib/idempotency.js';
+import { capArray } from '../../lib/cap.js';
 
 export const remediationRouter = Router();
 
@@ -177,15 +178,22 @@ remediationRouter.post('/', async (req, res) => {
   // KB catalog stamping: a patch_install with a cached .msu gets msuUrl +
   // msuSha256 baked into the signed params, so the agent can download and
   // `wusa <file> /quiet /norestart` it (bare `wusa /kb:` cannot INSTALL).
+  // Fail closed: the agent REQUIRES msuSha256 on the download path, so a
+  // catalog entry without a sha256 is never stamped as msuUrl — the task
+  // falls back to the legacy install path and records why.
   if (action === 'patch_install' && params?.kb) {
     try {
       const { loadMsuCatalog } = await import('../agent/routes.js');
       const kbNum = String(params.kb).replace(/^kb/i, '').replace(/\D/g, '');
       const entry = loadMsuCatalog()[kbNum];
       if (entry?.file) {
-        const origin = resolveServerUrl(req).replace(/\/$/, '');
-        params.msuUrl = `${origin}/api/v1/agent/msu/${kbNum}`;
-        if (entry.sha256) params.msuSha256 = entry.sha256;
+        if (entry.sha256) {
+          const origin = resolveServerUrl(req).replace(/\/$/, '');
+          params.msuUrl = `${origin}/api/v1/agent/msu/${kbNum}`;
+          params.msuSha256 = entry.sha256;
+        } else {
+          params.msuSkipped = 'catalog entry missing sha256';
+        }
       }
     } catch { /* catalog unavailable — legacy fallback path still applies */ }
   }
@@ -226,6 +234,8 @@ remediationRouter.post('/', async (req, res) => {
       updatedAt: new Date().toISOString(),
     };
     (remediationRouter as any).memoryTasks.push(task);
+    // Cap the fallback store (oldest dropped) — bounded memory during DB outage
+    capArray((remediationRouter as any).memoryTasks);
     dispatch('remediation.created', { task });
     audit('remediation.created', task.id, { action, deviceId, signed: true });
     if (idemKey) await storeIdempotency(idemKey, req.body, { task, source: 'fallback' });
@@ -768,6 +778,8 @@ remediationRouter.post('/:id/rollback', async (req, res) => {
         updatedAt: new Date().toISOString(),
       };
       (remediationRouter as any).memoryTasks.push(rollbackTask);
+      // Cap the fallback store (oldest dropped) — bounded memory during DB outage
+      capArray((remediationRouter as any).memoryTasks);
     }
   } else {
     (remediationRouter as any).memoryTasks = (remediationRouter as any).memoryTasks || [];
@@ -787,6 +799,8 @@ remediationRouter.post('/:id/rollback', async (req, res) => {
       updatedAt: new Date().toISOString(),
     };
     (remediationRouter as any).memoryTasks.push(rollbackTask);
+    // Cap the fallback store (oldest dropped) — bounded memory during DB outage
+    capArray((remediationRouter as any).memoryTasks);
   }
   // Push rollback command to agent (real-time)
   try {

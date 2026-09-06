@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -46,6 +47,93 @@ func TestMergeAppendsUnknowns(t *testing.T) {
 	}
 	if got := p.snapshot(); len(got) != 2 || got[0] != "http://a:3001" || got[1] != "http://b:3001" {
 		t.Fatalf("bad merged order: %v", got)
+	}
+}
+
+// Security: only clean http(s) URLs may enter the rotation pool. A rogue or
+// MITM'd server must not be able to point the agent's report stream at
+// file://, gopher:// or scheme-less garbage.
+func TestValidateServerURL(t *testing.T) {
+	allowed := []string{
+		"http://vmr:3001",
+		"https://vmr.example.com",
+		"https://vmr.example.com:8443/base",
+	}
+	for _, s := range allowed {
+		if !validateServerURL(s) {
+			t.Errorf("expected %q to be allowed", s)
+		}
+	}
+	rejected := []string{
+		"file:///etc/passwd",
+		"gopher://vmr:70",
+		"ftp://vmr/pub",
+		"data:text/html,hi",
+		"javascript:alert(1)",
+		"//vmr:3001",
+		"not a url",
+		"http://",
+	}
+	for _, s := range rejected {
+		if validateServerURL(s) {
+			t.Errorf("expected %q to be rejected", s)
+		}
+	}
+}
+
+func TestMergeRejectsBadSchemes(t *testing.T) {
+	p := &serverPool{}
+	p.ensure(Config{ServerURL: "http://a:3001"})
+	if p.merge([]string{"file:///C:/Windows", "gopher://b:70"}) {
+		t.Fatal("merge must not change when every advertised URL is rejected")
+	}
+	if got := p.snapshot(); len(got) != 1 || got[0] != "http://a:3001" {
+		t.Fatalf("disallowed schemes leaked into pool: %v", got)
+	}
+	if !p.merge([]string{"https://b:3001"}) {
+		t.Fatal("valid https URL should still merge")
+	}
+	if got := p.snapshot(); len(got) != 2 || got[1] != "https://b:3001" {
+		t.Fatalf("https merge broken: %v", got)
+	}
+}
+
+// Security: the merged list is capped — a hostile server advertising hundreds
+// of URLs must not grow config.json unboundedly. Config order is kept first,
+// extras are dropped, and an already-full pool appends nothing.
+func TestMergeCapsList(t *testing.T) {
+	oldPath := configFilePath
+	configFilePath = ""
+	defer func() { configFilePath = oldPath }()
+
+	p := &serverPool{}
+	p.ensure(Config{ServerURL: "http://seed:3001"})
+	fresh := make([]string, 0, 9)
+	for i := 0; i < 9; i++ {
+		fresh = append(fresh, fmt.Sprintf("http://fresh-%d:3001", i))
+	}
+	if !p.merge(fresh) {
+		t.Fatal("expected merge to report change")
+	}
+	got := p.snapshot()
+	if len(got) != maxServerURLs {
+		t.Fatalf("cap failed: got %d entries, want %d", len(got), maxServerURLs)
+	}
+	if got[0] != "http://seed:3001" {
+		t.Fatalf("config order not kept first: %v", got)
+	}
+	for i := 0; i < maxServerURLs-1; i++ {
+		if got[i+1] != fmt.Sprintf("http://fresh-%d:3001", i) {
+			t.Fatalf("unexpected tail entries: %v", got)
+		}
+	}
+
+	// Pool already full: further advertised URLs are dropped, no change.
+	if p.merge([]string{"http://fresh-99:3001"}) {
+		t.Fatal("full pool must not report change")
+	}
+	if len(p.snapshot()) != maxServerURLs {
+		t.Fatalf("full pool grew beyond cap: %v", p.snapshot())
 	}
 }
 

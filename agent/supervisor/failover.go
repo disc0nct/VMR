@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,7 +31,22 @@ import (
 const (
 	failoverShortTimeout = 15 * time.Second
 	failoverLogPrefix    = "failover"
+	// maxServerURLs caps the merged failover list: a malicious server must not
+	// be able to grow it unboundedly (config.json bloat, endless rotation).
+	maxServerURLs = 8
 )
+
+// validateServerURL admits only http/https URLs that parse cleanly — the
+// heartbeat-advertised serverUrls come from a server that could be rogue or
+// MITM'd, so file://, gopher://, data:, ftp: etc. must never enter the
+// rotation pool (a non-http scheme here redirects the whole report stream).
+func validateServerURL(s string) bool {
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	return u.Scheme == "http" || u.Scheme == "https"
+}
 
 // configFilePath is set once by main() from the -config flag; persistence
 // helpers write the merged/promoted server list back to it (best-effort).
@@ -128,12 +144,21 @@ func (p *serverPool) noteSuccess(base string) bool {
 	return changed
 }
 
-// merge appends unknown URLs (server-advertised refresh); returns true if changed.
+// merge appends unknown URLs (server-advertised refresh); returns true if
+// changed. Only http/https URLs passing validation are admitted, and the
+// merged list is capped at maxServerURLs — the original config order is kept
+// first, extras are dropped (and logged, so a redirect attempt is visible).
 func (p *serverPool) merge(fresh []string) bool {
 	p.mu.Lock()
 	changed := false
+	dropped := 0
 	for _, s := range fresh {
-		if s = normBase(s); s == "" {
+		s = normBase(s)
+		if s == "" {
+			continue
+		}
+		if !validateServerURL(s) {
+			log.Printf("%s: ignoring server-advertised URL with disallowed scheme/host: %q", failoverLogPrefix, s)
 			continue
 		}
 		found := false
@@ -143,12 +168,20 @@ func (p *serverPool) merge(fresh []string) bool {
 				break
 			}
 		}
-		if !found {
-			p.list = append(p.list, s)
-			changed = true
+		if found {
+			continue
 		}
+		if len(p.list) >= maxServerURLs {
+			dropped++
+			continue
+		}
+		p.list = append(p.list, s)
+		changed = true
 	}
 	p.mu.Unlock()
+	if dropped > 0 {
+		log.Printf("%s: merged list full (%d) — dropped %d advertised URL(s)", failoverLogPrefix, maxServerURLs, dropped)
+	}
 	if changed {
 		persistServerList()
 	}

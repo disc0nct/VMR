@@ -445,9 +445,15 @@ agentRouter.get('/downloads', (_req, res) => {
 // running patch_install fetch them here and install via
 // `wusa <file> /quiet /norestart` — the only reliable KB-install path on
 // legacy Windows (bare `wusa /kb:` only works for UNinstall).
-const MSU_DIR = path.join(DIST_DIR, 'msu');
+// CATALOG CONTRACT: sha256 is REQUIRED per entry — the agent fail-closes on
+// msuUrl without a pinned hash, so an unhashed catalog entry would never be
+// installable via the download path (task stamping skips it).
+export interface MsuCatalogEntry {
+  file: string;
+  sha256: string;
+}
 
-export function loadMsuCatalog(): Record<string, { file: string; sha256?: string }> {
+export function loadMsuCatalog(): Record<string, MsuCatalogEntry> {
   try {
     const raw = fs.readFileSync(path.join(DIST_DIR, 'msu-catalog.json'), 'utf8');
     const parsed = JSON.parse(raw);
@@ -456,6 +462,8 @@ export function loadMsuCatalog(): Record<string, { file: string; sha256?: string
     return {};
   }
 }
+
+const MSU_DIR = path.join(DIST_DIR, 'msu');
 
 agentRouter.get('/msu/:kb', (req, res) => {
   const kb = String(req.params.kb || '').replace(/^kb/i, '').replace(/\D/g, '');

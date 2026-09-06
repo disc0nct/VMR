@@ -1390,26 +1390,23 @@ func isStubIdentity(deviceID string) bool {
 
 // downloadAndVerifyMsu fetches a KB installer from the VMR server (or any
 // URL the task carries), staging it into the agent data dir. The SHA-256
-// from the signed task params must match — the server is the only trust
-// anchor, same model as the agent binary itself.
+// from the signed task params is MANDATORY (fail closed — the agent never
+// downloads and executes a patch with no integrity check) and must match:
+// the server is the only trust anchor, same model as the agent binary itself.
 func downloadAndVerifyMsu(dataDir, kb, url, shaHex string) error {
+	shaHex = strings.ToLower(strings.TrimSpace(shaHex))
+	if shaHex == "" {
+		return fmt.Errorf("msuSha256 required for patch_install download")
+	}
 	tmp := filepath.Join(dataDir, fmt.Sprintf("kb-%s.download", strings.TrimPrefix(strings.ToLower(kb), "kb")))
-	if err := httpDownloadFile(tmp, url, 10*time.Minute); err != nil {
+	got, err := downloadFileHashed(tmp, url, msuMaxDownloadBytes)
+	if err != nil {
 		os.Remove(tmp)
 		return fmt.Errorf("msu download failed: %w", err)
 	}
-	if shaHex != "" {
-		b, err := os.ReadFile(tmp)
-		if err != nil {
-			os.Remove(tmp)
-			return err
-		}
-		sum := sha256.Sum256(b)
-		got := hex.EncodeToString(sum[:])
-		if got != strings.ToLower(shaHex) {
-			os.Remove(tmp)
-			return fmt.Errorf("msu sha256 mismatch: want %s got %s", strings.ToLower(shaHex), got)
-		}
+	if got != shaHex {
+		os.Remove(tmp)
+		return fmt.Errorf("msu sha256 mismatch: want %s got %s", shaHex, got)
 	}
 	staged := filepath.Join(dataDir, fmt.Sprintf("kb-%s.msu", strings.TrimPrefix(strings.ToLower(kb), "kb")))
 	if err := os.Rename(tmp, staged); err != nil {
@@ -1663,7 +1660,25 @@ func persistConfig(cfg Config) {
 	}
 }
 
-func heartbeat(cfg Config, deviceID string) Config {
+// heartbeatBackoff returns the sleep duration after consecutive heartbeat
+// failures: 30s doubling per failure (shift capped at 5) up to 480s. Without it
+// a fleet-wide backend restart turns every agent into a ~5s retry hammer.
+func heartbeatBackoff(fails int) time.Duration {
+	shift := fails
+	if shift > 5 {
+		shift = 5
+	}
+	d := 30 * time.Second << uint(shift)
+	if d <= 0 || d > 480*time.Second {
+		return 480 * time.Second
+	}
+	return d
+}
+
+// heartbeat sends the long-poll heartbeat and dispatches any pushed commands.
+// Second return is false when the backend is unreachable/unhealthy (transport
+// error or 5xx) — the caller applies reconnect backoff on consecutive failures.
+func heartbeat(cfg Config, deviceID string) (Config, bool) {
 	// Long-poll: hold up to 25s for pushed commands (sub-second dispatch) — falls back to data-only response.
 	// tryPost rotates across the server failover list on network errors.
 	b, _ := json.Marshal(map[string]interface{}{"status": "online", "inventoryHash": "stub"})
@@ -1671,9 +1686,13 @@ func heartbeat(cfg Config, deviceID string) Config {
 	resp, err := tryPost(cfg, hbPath, b)
 	if err != nil {
 		log.Printf("heartbeat fail: %v (queued)", err)
-		return cfg
+		return cfg, false
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 500 {
+		log.Printf("heartbeat: backend unhealthy (HTTP %d)", resp.StatusCode)
+		return cfg, false
+	}
 	if noteDeviceStatus(cfg, hbPath, resp.StatusCode) {
 		os.Exit(1) // stale identity wiped above; supervisor restart re-enrolls
 	}
@@ -1729,7 +1748,7 @@ func heartbeat(cfg Config, deviceID string) Config {
 		log.Printf("executing %s %v", cmd.Action, cmd.Params)
 		go execute(cfg, deviceID, cmd.Action, cmd.Params, cmd.ID)
 	}
-	return cfg
+	return cfg, true
 }
 
 func enroll(cfg Config) (string, string, string, error) {
@@ -2052,6 +2071,59 @@ func httpDownloadFile(dst, url string, timeout time.Duration) error {
 	return nil
 }
 
+// msuMaxDownloadBytes caps patch-install downloads at 2GB: an MSU is far
+// smaller, so anything past this is a rogue/misconfigured server or a
+// resource-exhaustion attempt — fail instead of filling the disk / RAM.
+const msuMaxDownloadBytes int64 = 2 * 1024 * 1024 * 1024
+
+// downloadFileHashed fetches url to dst (atomic via .tmp) while computing
+// the SHA-256 of the transferred bytes on the fly (TeeReader into the hasher
+// — never buffers the whole body in RAM). Returns the lowercase hex digest.
+// The copy is capped at maxBytes: exceeding it aborts with an error, leaving
+// the temp file removed and nothing staged.
+func downloadFileHashed(dst, url string, maxBytes int64) (string, error) {
+	client := &http.Client{Timeout: 10 * time.Minute}
+	resp, err := client.Get(url)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("GET %s: HTTP %d", url, resp.StatusCode)
+	}
+	if resp.ContentLength > maxBytes {
+		return "", fmt.Errorf("GET %s: body %d bytes exceeds %d byte cap", url, resp.ContentLength, maxBytes)
+	}
+	tmp := dst + ".tmp"
+	out, err := os.Create(tmp)
+	if err != nil {
+		return "", err
+	}
+	hasher := sha256.New()
+	// Cap bytes actually read from the body; +1 lets us distinguish a body of
+	// exactly maxBytes (allowed) from one that overruns the cap (rejected).
+	_, copyErr := io.Copy(out, io.TeeReader(io.LimitReader(resp.Body, maxBytes+1), hasher))
+	closeErr := out.Close()
+	if copyErr != nil {
+		os.Remove(tmp)
+		return "", copyErr
+	}
+	if closeErr != nil {
+		os.Remove(tmp)
+		return "", closeErr
+	}
+	if st, serr := os.Stat(tmp); serr == nil && st.Size() > maxBytes {
+		os.Remove(tmp)
+		return "", fmt.Errorf("GET %s: body exceeded %d byte cap", url, maxBytes)
+	}
+	digest := hex.EncodeToString(hasher.Sum(nil))
+	if err := os.Rename(tmp, dst); err != nil {
+		os.Remove(tmp)
+		return "", err
+	}
+	return digest, nil
+}
+
 // unzipFile extracts a zip archive into dir (pure Go: tar.exe is missing on
 // pre-1803 Windows). Skips directory traversal attempts. Returns entry names.
 func unzipFile(zipPath, dir string) ([]string, error) {
@@ -2228,10 +2300,22 @@ func runAgent(cfg Config, deviceID string) {
 	// NOTE: there is deliberately no self-update ticker. The agent never
 	// auto-replaces its own binary (no manifest verification/replace/restart
 	// path exists); upgrades ship via the installer packages only.
+	hbFails := 0
 	for {
-		cfg = heartbeat(cfg, deviceID) // returns cfg with any self-healed serverPubKey
+		var ok bool
+		cfg, ok = heartbeat(cfg, deviceID) // returns cfg with any self-healed serverPubKey
 		jitter := time.Duration(time.Now().UnixNano()%5) * time.Second
-		time.Sleep(5*time.Second + jitter)
+		if !ok {
+			// Reconnect backoff: exponential 30s..480s (plus the usual jitter) so a
+			// fleet-wide backend restart doesn't have every agent hammering every ~5s.
+			hbFails++
+			backoff := heartbeatBackoff(hbFails)
+			log.Printf("heartbeat failed (%d consecutive) — backing off %v", hbFails, backoff+jitter)
+			time.Sleep(backoff + jitter)
+		} else {
+			hbFails = 0
+			time.Sleep(5*time.Second + jitter)
+		}
 		select {
 		case <-scanTicker.C:
 			log.Printf("periodic scan (6h)")
