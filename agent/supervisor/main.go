@@ -529,19 +529,59 @@ func loadKEVSet(cfg Config) map[string]bool {
 }
 
 // --- osquery collector (optional; graceful when binary absent) ---
-// Runs `osqueryd -S --json <query pack>`; merges results into software inventory.
-func runOsquery() (map[string]interface{}, bool) {
-	bin := os.Getenv("VMR_OSQUERY_PATH")
-	if bin == "" {
-		bin = "osqueryi"
-	}
-	if _, oerr := exec.LookPath(bin); oerr != nil {
-		bin = "osqueryd"
-		if _, oerr2 := exec.LookPath(bin); oerr2 != nil {
-			log.Printf("osquery not found (optional) — skipping enrichment")
-			return nil, false
+// Runs `osqueryi -S --json <query pack>`; merges results into software inventory.
+
+// findOsquery resolves the osquery CLI binary. The Windows MSI installs to
+// C:\Program Files\osquery WITHOUT touching PATH, so a LookPath-only check
+// misses a working install (service Running, agent says "not found", and
+// ensureTools re-downloads the MSI on every boot). Priority:
+// VMR_OSQUERY_PATH override -> PATH (osqueryi, osqueryd) -> well-known MSI
+// locations (windows). Returns "" when nothing usable is found.
+func findOsquery() string {
+	if p := os.Getenv("VMR_OSQUERY_PATH"); p != "" {
+		if _, err := exec.LookPath(p); err == nil {
+			return p
+		}
+		if _, err := os.Stat(p); err == nil {
+			return p
 		}
 	}
+	for _, name := range []string{"osqueryi", "osqueryd"} {
+		if _, err := exec.LookPath(name); err == nil {
+			return name
+		}
+	}
+	if runtime.GOOS == "windows" {
+		for _, p := range osqueryWindowsCandidates(os.Getenv("ProgramFiles")) {
+			if _, err := os.Stat(p); err == nil {
+				return p
+			}
+		}
+	}
+	return ""
+}
+
+// osqueryWindowsCandidates — pure helper (unit-testable): the official MSI
+// layout in priority order for the given %ProgramFiles% root. osqueryi.exe
+// sits at the MSI root; osqueryd lives one level deeper (service binary,
+// also accepts -S shell mode as fallback).
+func osqueryWindowsCandidates(programFiles string) []string {
+	if programFiles == "" {
+		return nil
+	}
+	return []string{
+		filepath.Join(programFiles, "osquery", "osqueryi.exe"),
+		filepath.Join(programFiles, "osquery", "osqueryd", "osqueryd.exe"),
+	}
+}
+
+func runOsquery() (map[string]interface{}, bool) {
+	bin := findOsquery()
+	if bin == "" {
+		log.Printf("osquery not found (optional) — skipping enrichment")
+		return nil, false
+	}
+	log.Printf("osquery: using %s", bin)
 	// Software + listening ports + kernel in one batch (each query returns a JSON array)
 	queries := buildOsqueryQueries(runtime.GOOS)
 	results := map[string]interface{}{}
@@ -1278,12 +1318,16 @@ func execute(cfg Config, deviceID, action string, params map[string]interface{},
 		_ = enqueueTo(cfg, fmt.Sprintf("/api/v1/remediations/%s/result", taskID), b)
 	}
 	// self_update: swap the binary AFTER the result is reported (either posted
-	// live or queued). The detached helper waits for this process to exit, so
-	// queue replays are lost only in the pathological case where the helper
-	// restart races the next heartbeat — acceptable vs. blocking the result.
+	// live or queued). On success the process MUST exit: the swap helper waits
+	// for our PID, then restarts the service — without exiting, the old image
+	// keeps heartbeating from memory while the disk binary is already replaced
+	// and the update never lands (Windows Start-Service on a running service
+	// is a no-op; only the explicit exit makes the restart real).
 	if action == "self_update" && exitCode == 0 {
 		performStagedSwap(cfg)
 		time.Sleep(500 * time.Millisecond)
+		log.Printf("self_update: exiting so the swap helper can restart the agent on the new binary")
+		os.Exit(0)
 	}
 	if err == nil {
 		defer resp.Body.Close()
@@ -2047,7 +2091,7 @@ if (Test-Path $staged) {
   Move-Item $staged $exe -Force
   Start-Sleep -Seconds 1
   $svc = Get-Service -Name 'VMR Agent' -ErrorAction SilentlyContinue
-  if ($svc) { Start-Service -Name 'VMR Agent' }
+  if ($svc) { Restart-Service -Name 'VMR Agent' -Force }
   else { Start-Process -FilePath $exe -ArgumentList @('-config', $cfgPath) -WindowStyle Hidden }
 }
 `, staged, exe, cfgPath, pid)
@@ -2111,10 +2155,6 @@ func ensureTools() {
 	if trivyBin == "" {
 		trivyBin = "trivy"
 	}
-	osqueryBin := os.Getenv("VMR_OSQUERY_PATH")
-	if osqueryBin == "" {
-		osqueryBin = "osqueryi"
-	}
 
 	_, trivyErr := exec.LookPath(trivyBin); trivyFound := trivyErr == nil
 	if !trivyFound && goos == "windows" {
@@ -2123,7 +2163,11 @@ func ensureTools() {
 			trivyFound = true
 		}
 	}
-	_, oqErr := exec.LookPath(osqueryBin); _, oqdErr := exec.LookPath("osqueryd"); osqueryFound := oqErr == nil || oqdErr == nil
+	// findOsquery covers PATH + the MSI's non-PATH install location
+	// (C:\Program Files\osquery) + the VMR_OSQUERY_PATH override — a
+	// LookPath-only check made installed osquery invisible and triggered a
+	// redundant MSI re-download on every boot.
+	osqueryFound := findOsquery() != ""
 	if trivyFound && osqueryFound {
 		log.Printf("ensureTools: trivy + osquery already present")
 		return

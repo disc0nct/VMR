@@ -178,6 +178,18 @@ app.use('/api/v1', async (req: any, res, next) => {
     const remResultMatch = url.match(/\/remediations\/([^\/\?]+)\/result/);
     if (remResultMatch) {
       const taskId = remResultMatch[1];
+      // self_update results are not remediation tasks: the command id embeds
+      // the device (selfupdate-<deviceId>-<ts>). Identity-check against THAT
+      // device, then pass through (the route records the outcome).
+      const selfUpdate = taskId.match(/^selfupdate-(.+)-(\d+)$/);
+      if (selfUpdate) {
+        const chk = await deviceIdentityCheck(req, selfUpdate[1]);
+        if (chk !== 'ok' && chk !== 'fallthrough') {
+          return res.status(chk.status).json({ error: chk.error });
+        }
+        if (chk === 'fallthrough') return res.status(401).json({ error: 'Invalid or missing client cert fingerprint' });
+        return next();
+      }
       try {
         const { isDbAvailable, prisma } = await import('./lib/prisma.js');
         if (await isDbAvailable()) {

@@ -623,6 +623,15 @@ remediationRouter.post('/:id/result', async (req, res) => {
   if (sentSig !== '' && !/^ed25519:[A-Za-z0-9_-]+$/.test(sentSig)) {
     return res.status(400).json({ error: 'attestationSig must be empty or match /^ed25519:[A-Za-z0-9_-]+$/' });
   }
+  // Agent self-update results: not remediation tasks (the gate already
+  // identity-checked the device embedded in the id) — record the outcome in
+  // the audit chain and acknowledge, without touching remediation tables.
+  const selfUpdate = /^selfupdate-(.+)-(\d+)$/.exec(req.params.id);
+  if (selfUpdate) {
+    const ok = req.body.exitCode === 0;
+    audit(ok ? 'agent.self_update_succeeded' : 'agent.self_update_failed', req.params.id, { deviceId: selfUpdate[1], exitCode: req.body.exitCode, stdout: String(req.body.stdout || '').slice(0, 200) });
+    return res.json({ ok: true, kind: 'self_update' });
+  }
   const found = await loadTask(req.params.id);
   if (!found) return res.status(404).json({ error: 'Not found' });
   const { task, where } = found;
