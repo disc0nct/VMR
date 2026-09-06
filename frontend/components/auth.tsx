@@ -56,6 +56,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     window.addEventListener("storage", onStorage);
     // also listen for same-tab updates via custom event dispatched on login/logout
     window.addEventListener("vmr-auth-change" as any, onStorage);
+    // Stale-token watchdog: after a server restart, the browser token may be
+    // expired or the signing secret rotated — pages would 401 silently. Probe
+    // /auth/me once on mount; 401 → clear stale creds so the proxy redirects
+    // to /login on the next navigation.
+    if (localStorage.getItem("vmr_token")) {
+      const api = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1").replace(/\/$/, "");
+      fetch(`${api}/auth/me`, { headers: authHeaders() })
+        .then(r => { if (r.status === 401) { localStorage.removeItem("vmr_token"); localStorage.removeItem("vmr_user"); window.dispatchEvent(new Event("vmr-auth-change")); } })
+        .catch(() => {});
+    }
     return () => {
       window.removeEventListener("storage", onStorage);
       window.removeEventListener("vmr-auth-change" as any, onStorage);
