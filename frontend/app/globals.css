@@ -1,6 +1,40 @@
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
+@import "tailwindcss";
+@import "@heroui/styles"; /* HeroUI v3 trial — must stay after tailwindcss */
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* Tailwind v4 CSS-first theme — mirrors legacy tailwind.config.js so every
+   existing utility (bg-accent, text-muted, font-display, text-2xs, ...) keeps
+   working. Values reference VMR vars so the html.dark flip still applies. */
+@theme {
+  --color-accent: var(--accent);
+  --color-danger: var(--danger);
+  --color-warning: var(--warning);
+  --color-info: var(--info);
+  --color-surface: var(--bg-surface);
+  --color-surface-hover: var(--bg-surface-hover);
+  --color-bg-app: var(--bg-app);
+  --color-sidebar: var(--bg-sidebar);
+  --color-border-default: var(--border-default);
+  --color-border-strong: var(--border-strong);
+  --color-text-primary: var(--text-primary);
+  --color-text-secondary: var(--text-secondary);
+  --color-text-muted: var(--text-muted);
+  --color-slate0: var(--bg-app);
+  --color-slate1: var(--bg-surface);
+  --color-slate2: var(--border-default);
+  --color-stone: var(--text-primary);
+  --color-vermilion: var(--danger);
+  --color-amber: var(--warning);
+  --color-teal: var(--accent);
+  --color-teal0: var(--accent);
+  --color-amber0: var(--warning);
+  --font-display: "Space Grotesk", Inter, sans-serif;
+  --font-body: Inter, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+  --text-2xs: 10px;
+  --text-2xs--line-height: 14px;
+}
 
 /* ═══════════════════════════════════════════════════════════
    VMR DESIGN SYSTEM v2 — "Obsidian" 
@@ -80,6 +114,61 @@ html.dark {
   --amber0: var(--warning);
   --vermilion: var(--danger);
   --teal0: var(--accent);
+}
+
+/* ── HeroUI v3 trial theme: map the VMR brand onto HeroUI semantic vars.
+   Placed after the imports so these win over @heroui/styles defaults at
+   equal specificity; html.dark block wins for dark mode. VMR's own
+   --accent/--danger/--warning already carry per-mode brand values above,
+   and HeroUI's color-mix() calculated hovers derive from them automatically. */
+:root {
+  --background: var(--bg-app);
+  --foreground: var(--text-primary);
+  --surface: var(--bg-surface);
+  --surface-foreground: var(--text-primary);
+  --overlay: var(--bg-surface);
+  --overlay-foreground: var(--text-primary);
+  --muted: var(--text-secondary);
+  --border: var(--border-default);
+  --separator: var(--border-default);
+  --default: var(--bg-surface-hover);
+  --default-foreground: var(--text-primary);
+  --accent-foreground: #FFFFFF;
+  --danger-foreground: #FFFFFF;
+  --segment: var(--bg-surface-hover);
+  --segment-foreground: var(--text-primary);
+  --field-background: var(--bg-input);
+  --field-foreground: var(--text-primary);
+  --field-placeholder: var(--text-muted);
+  --field-border: var(--border-default);
+  --field-border-width: 1px;
+  --focus: var(--accent);
+  --link: var(--accent);
+}
+
+html.dark {
+  --background: var(--bg-app);
+  --foreground: var(--text-primary);
+  --surface: var(--bg-surface);
+  --surface-foreground: var(--text-primary);
+  --overlay: var(--bg-surface);
+  --overlay-foreground: var(--text-primary);
+  --muted: var(--text-secondary);
+  --border: var(--border-default);
+  --separator: var(--border-default);
+  --default: var(--bg-surface-hover);
+  --default-foreground: var(--text-primary);
+  --accent-foreground: #FFFFFF;
+  --danger-foreground: #FFFFFF;
+  --segment: var(--bg-surface-hover);
+  --segment-foreground: var(--text-primary);
+  --field-background: var(--bg-input);
+  --field-foreground: var(--text-primary);
+  --field-placeholder: var(--text-muted);
+  --field-border: var(--border-default);
+  --field-border-width: 1px;
+  --focus: var(--accent);
+  --link: var(--accent);
 }
 
 body {
