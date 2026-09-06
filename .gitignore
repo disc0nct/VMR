@@ -35,3 +35,6 @@ backend/backups/
 .worktrees/
 
 .superpowers/
+
+# Internal audit evidence (untracked by design — session-local review notes)
+.audit/
