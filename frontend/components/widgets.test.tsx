@@ -72,8 +72,8 @@ describe("Task 8 — widgets F11 §22 dashboard hardening", () => {
     expect(txt).toContain("audit-widget");
   });
 
-  it("tailwind.config maps legacy palette to vars", async () => {
-    const txt = fs.readFileSync(path.join(repoRoot, "frontend", "tailwind.config.js"), "utf-8");
+  it("tailwind v4 @theme maps legacy palette to vars (config file removed in HeroUI v4 trial)", async () => {
+    const txt = fs.readFileSync(path.join(repoRoot, "frontend", "app", "globals.css"), "utf-8");
     expect(txt).toContain("slate0");
     expect(txt).toContain("vermilion");
     expect(txt).toContain("var(--bg-surface)");
