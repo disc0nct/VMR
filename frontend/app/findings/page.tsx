@@ -7,7 +7,6 @@ import { EmptyState } from "../../components/ui";
 import { humanStatus } from "../../components/format";
 import { useAuth } from "../../components/auth";
 import { useRole } from "../../components/rbac";
-import { DeleteDeviceButton } from "../../components/delete-device";
 import {
   Button,
   ButtonGroup,
@@ -131,7 +130,6 @@ export default function FindingsPage() {  const auth = useAuth();
 
   const canTriage = can("triage");
   const canRemediate = can("approve"); // Operator+ creates remediation tasks (approved in Remediations queue)
-  const canDeleteDevice = can("delete_device"); // Operator+ removes a device (uninstalls its agent)
   const [remMsg, setRemMsg] = useState("");
   const [kbPrompt, setKbPrompt] = useState<any | null>(null);
   const [kbInput, setKbInput] = useState("");
@@ -290,23 +288,6 @@ export default function FindingsPage() {  const auth = useAuth();
     // load groups from devices
     reloadDevices();
   }, [reloadDevices]);
-
-  // device selected in the filter (for the Remove-device action)
-  const filterDevice = useMemo(() => {
-    if (!deviceFilter) return null;
-    return devices.find((d: any) => String(d.id) === String(deviceFilter)) || null;
-  }, [devices, deviceFilter]);
-  const filterDeviceFindingCount = useMemo(() => {
-    if (!deviceFilter) return 0;
-    return findings.filter((f: any) => String(f.deviceId) === String(deviceFilter)).length;
-  }, [findings, deviceFilter]);
-
-  function handleDeviceDeleted() {
-    setDeviceFilter("");
-    if (selected) setSelected(null);
-    reloadDevices();
-    fetchFindings();
-  }
 
   // id -> hostname map for the device filter + table fallback
   const deviceNameById = useMemo(() => {
@@ -491,7 +472,7 @@ export default function FindingsPage() {  const auth = useAuth();
         {/* Filters bar */}
         <Card>
           <Card.Content className="p-3">
-          <div className="flex flex-wrap gap-4 items-end">
+          <div className="flex flex-wrap gap-x-4 gap-y-3 items-start">
             {/* Search CVE */}
             <div className="flex-1 min-w-[180px]">
               <SearchField
@@ -571,18 +552,6 @@ export default function FindingsPage() {  const auth = useAuth();
                   </ListBox>
                 </Select.Popover>
               </Select>
-              {canDeleteDevice && filterDevice && (
-                <span title={`Remove ${filterDevice.hostname} (uninstalls its agent)`}>
-                  <DeleteDeviceButton
-                    deviceId={filterDevice.id}
-                    hostname={filterDevice.hostname || filterDevice.id}
-                    online={filterDevice.online}
-                    findingCount={filterDeviceFindingCount}
-                    compact
-                    onDeleted={handleDeviceDeleted}
-                  />
-                </span>
-              )}
             </div>
             {/* Severity dropdown */}
             <div className="min-w-[140px]">
@@ -823,7 +792,7 @@ export default function FindingsPage() {  const auth = useAuth();
                   </Table.Content>
                 </Table.ScrollContainer>
                 <Table.Footer>
-                  <div className="flex flex-wrap items-center justify-between gap-3 w-full">
+                  <div className="flex flex-wrap items-center justify-center gap-x-6 gap-y-2 w-full">
                     <Pagination size="sm">
                       <Pagination.Summary>
                         Showing {pageStart}–{pageEnd} of {filtered.length}
@@ -923,25 +892,13 @@ export default function FindingsPage() {  const auth = useAuth();
                 )}
               </div>
               <div>
-                {selected && <Chip color={selected.status === "verified" || selected.status === "verified_fixed" ? "success" : selected.status === "failed" ? "danger" : "default"} variant="soft" size="sm">{selected.status}</Chip>}
+                {selected && <Chip color={selected.status === "verified" || selected.status === "verified_fixed" ? "success" : selected.status === "failed" ? "danger" : "default"} variant="soft" size="sm">{humanStatus(selected.status)}</Chip>}
               </div>
               <div className="mono text-xs">
                 <span className="text-text-muted">Device: </span>
                 <span className="text-text-primary">{selHostname}</span>{" "}
                 {selected && <Link href={`/devices/${selected.deviceId}`} className="text-accent hover:underline">Open device</Link>}
               </div>
-              {canDeleteDevice && selected?.deviceId && (
-                <div>
-                  <DeleteDeviceButton
-                    deviceId={String(selected.deviceId)}
-                    hostname={selHostname}
-                    online={devices.find((d: any) => String(d.id) === String(selected.deviceId))?.online}
-                    findingCount={findings.filter((f: any) => String(f.deviceId) === String(selected.deviceId)).length}
-                    compact
-                    onDeleted={handleDeviceDeleted}
-                  />
-                </div>
-              )}
               {selOs ? (
                 /* OS finding: the vulnerable "package" is the operating
                    system itself — render OS evidence, not empty software fields. */

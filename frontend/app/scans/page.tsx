@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Button, EmptyState } from "../../components/ui";
+import { humanStatus } from "../../components/format";
 import { Chip, Skeleton, Table } from "@heroui/react";
 
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
@@ -49,10 +50,10 @@ export default function ScansPage() {
 
   return (
     <Shell active="/scans">
-      <PageHeader title="Scans" />
+      <PageHeader title="Scans" subtitle="Scan history — agent marks completed on next heartbeat"
+        actions={<Button variant="ghost" onClick={loadScans}>Refresh</Button>} />
       <Content>
-        <Card title="Scan history" subtitle="Agent marks completed on next heartbeat" padding="p-0"
-          actions={<Button variant="ghost" onClick={loadScans}>Refresh</Button>}>
+        <Card padding="p-0">
           {scansLoading ? <div className="p-4 space-y-2">{[...Array(3)].map((_, i) => <Skeleton key={i} />)}</div>
           : scansError ? <div className="p-4 text-center space-y-2"><div className="text-xs text-danger">{scansError}</div><Button variant="secondary" onClick={loadScans}>Retry</Button></div>
           : scans.length === 0 ? <EmptyState title="No scans yet" description="Scan history appears here after agents complete their first scan cycle." />
@@ -85,7 +86,7 @@ export default function ScansPage() {
                           )}
                         </Table.Cell>
                         <Table.Cell>
-                          <Chip color={s.status === "completed" ? "success" : s.status === "failed" ? "danger" : "default"} variant="soft" size="sm">{s.status || "—"}</Chip>
+                          <Chip color={s.status === "completed" ? "success" : s.status === "failed" ? "danger" : "default"} variant="soft" size="sm">{s.status ? humanStatus(s.status) : "—"}</Chip>
                         </Table.Cell>
                         <Table.Cell>
                           <span className="mono text-2xs text-text-muted truncate max-w-[160px] inline-block align-middle" title={hash || ""}>{hash ? `${String(hash).slice(0, 24)}…` : "—"}</span>

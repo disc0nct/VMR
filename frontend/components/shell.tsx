@@ -2,12 +2,12 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import Image from "next/image";
-import { Button as HeroButton, CloseButton, Alert } from "@heroui/react";
+import { Button as HeroButton, CloseButton, Alert, ListBox, Label } from "@heroui/react";
 import logo from "./logo.png";
 import { usePathname, useRouter } from "next/navigation";
 import { ThemeToggle } from "./theme-toggle";
 import { useAuth } from "./auth";
-import { RoleGate, useRole } from "./rbac";
+import { useRole } from "./rbac";
 
 // Visibility contract (enforced identically for the link list AND the
 // forbidden-page redirect below — both read the same gate fields):
@@ -89,12 +89,24 @@ export function Shell({ children, active }: { children: React.ReactNode; active:
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
-  // Same gate the nav list uses, as booleans (for the redirect below).
+  // Same gate the old nav list used, as booleans (for the redirect below).
   const activeItem = NAV.find(n => n.href === active);
   const activeAllowed =
     !activeItem ||
     (activeItem.action ? can(activeItem.action) : true) &&
     (activeItem.roles?.length ? is(...activeItem.roles) : true);
+
+  // HeroUI nav: same RoleGate visibility contract as before, evaluated here
+  // (ListBox children must be Items — gates can't wrap them).
+  const visibleNav = NAV.filter(n =>
+    (n.action ? can(n.action) : true) &&
+    (n.roles?.length ? is(...n.roles) : true)
+  );
+
+  function goNav(href: string) {
+    setSidebarOpen(false);
+    if (href !== pathname) router.push(href);
+  }
 
   // Client-side guard: if middleware missed (e.g. dev or direct localStorage clear), push to login.
   // Role-aware redirect: an authenticated role landing on a forbidden page is
@@ -132,18 +144,34 @@ export function Shell({ children, active }: { children: React.ReactNode; active:
           <span className="mono text-2xs text-accent mt-0.5">v0.1</span>
         </div>
 
-        {/* Nav — filtered by role via the shared RoleGate helper (dogfooding
-            rbac.tsx instead of hand-rolled role checks). */}
-        <nav className="flex-1 px-2 py-3 space-y-0.5 overflow-y-auto relative">
-          {NAV.map(item => (
-            <RoleGate key={item.href} action={item.action} roles={item.roles}>
-              <Link href={item.href}
-                className={`nav-item relative ${active === item.href ? "active" : ""}`}>
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="shrink-0"><path strokeLinecap="round" strokeLinejoin="round" d={item.icon}/></svg>
-                <span>{item.label}</span>
-              </Link>
-            </RoleGate>
-          ))}
+        {/* Nav — HeroUI ListBox (single-select mirrors the active route;
+            onAction navigates via the Next router, so navigation stays
+            client-side). Visibility uses the shared can()/is() gates, i.e.
+            the exact RoleGate contract the link list used before. */}
+        <nav className="flex-1 px-2 py-3 overflow-y-auto relative">
+          <ListBox
+            aria-label="Primary navigation"
+            selectionMode="none"
+            onAction={(key) => goNav(String(key))}
+            className="flex flex-col gap-0.5 w-full"
+          >
+            {visibleNav.map(item => {
+              const isActive = activeItem?.href === item.href;
+              return (
+              <ListBox.Item
+                key={item.href}
+                id={item.href}
+                textValue={item.label}
+                className={`rounded-md px-3 py-[7px] text-[13px] ${isActive ? "bg-[var(--bg-sidebar-hover)] text-[var(--text-sidebar-active)] font-medium shadow-[inset_3px_0_0_var(--accent)]" : "text-[var(--text-sidebar)]"} data-[hovered=true]:bg-[var(--bg-sidebar-hover)] data-[hovered=true]:text-[var(--text-sidebar-active)]`}
+              >
+                <span className="flex items-center gap-2.5">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="shrink-0"><path strokeLinecap="round" strokeLinejoin="round" d={item.icon}/></svg>
+                  <Label className="text-[13px] text-current">{item.label}</Label>
+                </span>
+              </ListBox.Item>
+              );
+            })}
+          </ListBox>
         </nav>
 
         {/* Footer */}

@@ -65,7 +65,7 @@ export function Card({ title, subtitle, actions, children, className = "", paddi
   return (
     <HeroCard variant="transparent" className={`bg-surface border border-[var(--border-default)] rounded-lg shadow-sm ${className}`}>
       {(title || actions) && (
-        <HeroCard.Header className="flex items-center justify-between gap-3 border-b border-[var(--border-default)] px-4 py-3">
+        <HeroCard.Header className="flex flex-row items-center justify-between gap-3 border-b border-[var(--border-default)] px-4 py-3">
           <div>
             {title && <HeroCard.Title className="text-xs font-semibold text-text-primary uppercase tracking-wide">{title}</HeroCard.Title>}
             {subtitle && <HeroCard.Description className="text-2xs text-text-muted mt-0.5">{subtitle}</HeroCard.Description>}

@@ -1,6 +1,5 @@
 "use client";
 import { useEffect, useState } from "react";
-import Link from "next/link";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Button, Skeleton, EmptyState } from "../../components/ui";
 import { useRole } from "../../components/rbac";
@@ -28,9 +27,6 @@ export default function PoliciesPage() {
   const [config, setConfig] = useState('{\n  "group": "servers",\n  "cron": "0 2 * * 6",\n  "timezone": "UTC",\n  "durationHours": 4,\n  "blackouts": []\n}');
   const [creating, setCreating] = useState(false);
   const [configError, setConfigError] = useState<string | null>(null);
-  const [autoRem, setAutoRem] = useState(false);
-  const [autoRemLoading, setAutoRemLoading] = useState(true);
-  const [autoRemMsg, setAutoRemMsg] = useState("");
   // auto_remediate granular controls
   const [kevTwoApprovals, setKevTwoApprovals] = useState(true);
   const [riskThreshold, setRiskThreshold] = useState(90);
@@ -38,12 +34,9 @@ export default function PoliciesPage() {
   const [policiesError, setPoliciesError] = useState("");
   const [pendingDelete, setPendingDelete] = useState<{ id: string; name: string } | null>(null);
   const [deleting, setDeleting] = useState(false);
-  const { can, is, role } = useRole();
+  const { can, role } = useRole();
   const canCreate = can("create_policy");
   const canDelete = can("delete_policy");
-  // PUT /settings is SuperAdmin-only server-side (settings/routes.ts) — gate the
-  // global auto-remediation switch in UI too, not just via the 403 message.
-  const canAutoRem = is("SuperAdmin");
   const roleLabel = role || "not signed in";
 
   function load() {
@@ -58,11 +51,6 @@ export default function PoliciesPage() {
       .then(d => setPolicies(d.policies || []))
       .catch(() => setPoliciesError("Failed to load policies — check the API and retry."))
       .finally(() => setPoliciesLoading(false));
-    fetch(`${API}/settings`, { headers: t ? { Authorization: `Bearer ${t}` } : {} })
-      .then(r => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); })
-      .then(d => { if (d.settings) setAutoRem(d.settings.auto_remediation_enabled === "true"); })
-      .catch(() => { })
-      .finally(() => setAutoRemLoading(false));
   }
   useEffect(load, []);
 
@@ -101,26 +89,6 @@ export default function PoliciesPage() {
     } catch {}
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [config]);
-
-  async function toggleAutoRem() {
-    if (!canAutoRem) { setAutoRemMsg(`Requires SuperAdmin — you are ${roleLabel}`); setTimeout(() => setAutoRemMsg(""), 3000); return; }
-    const newVal = !autoRem;
-    setAutoRem(newVal);
-    const t = localStorage.getItem("vmr_token");
-    let r: Response | null = null;
-    try {
-      r = await fetch(`${API}/settings`, { method: "PUT", headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) }, body: JSON.stringify({ key: "auto_remediation_enabled", value: newVal ? "true" : "false" }) });
-    } catch { r = null; }
-    if (!r) { setAutoRem(!newVal); setAutoRemMsg("Network error — cannot reach API"); }
-    else if (!r.ok) {
-      setAutoRem(!newVal);
-      let detail = "";
-      try { const j = await r.json(); detail = typeof j.error === "string" ? j.error : JSON.stringify(j.error).slice(0, 100); } catch {}
-      setAutoRemMsg(r.status === 401 || r.status === 403 ? `Failed (${r.status}) — requires SuperAdmin${detail ? `: ${detail}` : ""}` : `Failed (${r.status})${detail ? `: ${detail}` : ""}`);
-    }
-    else setAutoRemMsg(`Auto-remediation ${newVal ? "ENABLED" : "DISABLED"}`);
-    setTimeout(() => setAutoRemMsg(""), 3000);
-  }
 
   useEffect(() => { try { JSON.parse(config); setConfigError(null); } catch (e: any) { setConfigError(e.message); } }, [config]);
 
@@ -175,28 +143,6 @@ export default function PoliciesPage() {
     <Shell active="/policies">
       <PageHeader title="Policies" subtitle="Scan frequency, SLA, maintenance windows, auto-remediation" />
       <Content>
-        {/* Auto-remediation toggle */}
-        <Card title="Auto-remediation" subtitle="Global switch — controls whether vulnerable packages are automatically patched">
-          <div className="flex items-center justify-between gap-4 flex-wrap">
-            <p className="text-xs text-text-secondary max-w-lg">When <b>ON</b>, agents execute package updates automatically based on the <span className="mono text-accent">auto_remediate</span> policy threshold. When <b>OFF</b>, findings are stored and you approve each remediation manually in the <Link href="/remediations" className="text-accent hover:underline font-medium">Remediations queue</Link>.</p>
-            <div className="flex items-center gap-3">
-              <Chip color={autoRem ? "success" : "default"} variant="soft" size="sm" className="font-mono text-2xs">{autoRemLoading ? "…" : autoRem ? "ON" : "OFF"}</Chip>
-              <span title={canAutoRem ? "Toggle global auto-remediation" : `Requires SuperAdmin — you are ${roleLabel}`}>
-                <Switch isSelected={autoRem} onChange={() => toggleAutoRem()} isDisabled={autoRemLoading || !canAutoRem} aria-label="Toggle global auto-remediation" size="sm">
-                  <Switch.Content>
-                    <Switch.Control>
-                      <Switch.Thumb />
-                    </Switch.Control>
-                  </Switch.Content>
-                </Switch>
-              </span>
-            </div>
-          </div>
-          {!canAutoRem && !autoRemLoading && <div className="text-2xs text-text-muted mt-2">Requires SuperAdmin to change — you are {roleLabel}.</div>}
-          {autoRem && <div className="text-2xs text-amber-600 dark:text-amber-400 bg-amber-500/10 border border-amber-500/20 rounded px-2 py-1 mt-2">⚠ Active — agents will execute package updates. Ensure maintenance windows and rollback are configured.</div>}
-          {autoRemMsg && <div className="text-2xs text-text-secondary mt-2">{autoRemMsg}</div>}
-        </Card>
-
         {/* Create */}
         <Card title="Create policy">
           <form onSubmit={create} className="space-y-3">
@@ -288,7 +234,7 @@ export default function PoliciesPage() {
                   <Table.Body>
                     {policies.map((p: any) => (
                       <Table.Row key={p.id} id={p.id}>
-                        <Table.Cell><span className="mono text-text-secondary">{p.type}</span></Table.Cell>
+                        <Table.Cell><span className="mono text-text-secondary whitespace-nowrap">{{ scan_freq: "Scan frequency", sla: "SLA", auto_remediate: "Auto remediation", maintenance_window: "Maintenance window", exclusion: "Exclusion" }[String(p.type)] || String(p.type).replace(/_/g, " ")}</span></Table.Cell>
                         <Table.Cell><span className="text-text-primary font-medium">{p.name}</span></Table.Cell>
                         <Table.Cell>
                           <span className="block truncate mono text-2xs text-text-muted max-w-[250px]" title={JSON.stringify(p.configJson)}>{JSON.stringify(p.configJson)}</span>

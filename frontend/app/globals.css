@@ -91,14 +91,14 @@ html.dark {
   --bg-sidebar-hover: #111827;
   --bg-input: #0B0F1A;
   --bg-code: #0B0F1A;
-  --border-default: #1F2937;
+  --border-default: #232D3D;
   --border-strong: #374151;
   --border-accent: #01A1D9;
   --text-primary: #E5E7EB;
   --text-secondary: #9CA3AF;
-  --text-muted: #6B7280;
+  --text-muted: #8B95A7;
   --text-inverse: #0B0F1A;
-  --text-sidebar: #6B7280;
+  --text-sidebar: #8B95A7;
   --text-sidebar-active: #E5E7EB;
   --accent: #01A1D9;
   --accent-hover: #0284C7;
@@ -213,6 +213,10 @@ a, button, input, select, textarea {
 @layer components {
   .chip {
     @apply whitespace-nowrap;
+  }
+  /* SearchField clear (×) button: plain icon, not a boxed button. */
+  .search-field__clear-button {
+    @apply border-0 bg-transparent shadow-none;
   }
 }
 

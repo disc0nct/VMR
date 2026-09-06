@@ -327,8 +327,8 @@ export default function RemediationsPage() {
               selectedKey={statusFilter}
               onSelectionChange={(k) => setStatusFilter(String(k))}
             >
-              <Tabs.ListContainer>
-                <Tabs.List aria-label="Status filter">
+              <Tabs.ListContainer className="w-full">
+                <Tabs.List aria-label="Status filter" className="w-full">
                   {STATUSES.map(s => {
                     const n = s === "All" ? tasks.length : (counts[s] || 0);
                     return (

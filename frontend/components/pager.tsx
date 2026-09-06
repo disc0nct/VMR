@@ -38,7 +38,7 @@ export function Pager({ page, totalPages, pageSize, pageSizes = [10, 15, 25, 50,
   const end = total === 0 ? 0 : Math.min(safePage * pageSize, total);
   const nums = pageWindow(safePage, safeTotalPages);
   return (
-    <div className="flex flex-wrap items-center justify-between gap-3">
+    <div className="flex flex-wrap items-center justify-center gap-x-6 gap-y-2 w-full">
       <div className="mono text-2xs text-text-muted">
         Showing {start}–{end} of {total}
       </div>
