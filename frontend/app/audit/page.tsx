@@ -3,7 +3,6 @@ import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Button, EmptyState } from "../../components/ui";
-import { ThemeToggle } from "../../components/theme-toggle";
 import { Pager } from "../../components/pager";
 import { authHeaders } from "../../components/auth";
 import { useRole } from "../../components/rbac";
@@ -206,20 +205,21 @@ export default function AuditPage() {
         actions={
           <div className="flex items-center gap-2">
             {chainBadge}
-            <ThemeToggle />
           </div>
         } />
       <Content>
+        <div className="w-fit max-w-full">
         <Tabs selectedKey={filter === "" ? "__all" : filter} onSelectionChange={(k) => changeFilter(String(k) === "__all" ? "" : String(k))}>
           <Tabs.ListContainer>
             <Tabs.List aria-label="Audit event filter">
-              <Tabs.Tab key="__all" id="__all" className="text-xs font-medium">All<Tabs.Indicator /></Tabs.Tab>
-              <Tabs.Tab key="remediation.approved" id="remediation.approved" className="text-xs font-medium">Approvals<Tabs.Indicator /></Tabs.Tab>
-              <Tabs.Tab key="device.enrolled" id="device.enrolled" className="text-xs font-medium">Enrollment<Tabs.Indicator /></Tabs.Tab>
-              <Tabs.Tab key="finding.discovered" id="finding.discovered" className="text-xs font-medium">Discovery<Tabs.Indicator /></Tabs.Tab>
+              <Tabs.Tab key="__all" id="__all" className="text-xs font-medium whitespace-nowrap">All<Tabs.Indicator /></Tabs.Tab>
+              <Tabs.Tab key="remediation.approved" id="remediation.approved" className="text-xs font-medium whitespace-nowrap">Approvals<Tabs.Indicator /></Tabs.Tab>
+              <Tabs.Tab key="device.enrolled" id="device.enrolled" className="text-xs font-medium whitespace-nowrap">Enrollment<Tabs.Indicator /></Tabs.Tab>
+              <Tabs.Tab key="finding.discovered" id="finding.discovered" className="text-xs font-medium whitespace-nowrap">Discovery<Tabs.Indicator /></Tabs.Tab>
             </Tabs.List>
           </Tabs.ListContainer>
         </Tabs>
+        </div>
         <div className="flex gap-2 flex-wrap items-end">
           <SearchField
             value={query}
@@ -274,7 +274,7 @@ export default function AuditPage() {
                             </Chip>
                           </Table.Cell>
                           <Table.Cell className="text-text-secondary"><span title={`${e.targetType || ""}/${e.targetId || ""}`}>{humanTarget(e)}</span></Table.Cell>
-                          <Table.Cell className="text-text-muted text-2xs">{e.actorId || "system"}</Table.Cell>
+                          <Table.Cell className="text-text-muted text-2xs whitespace-nowrap">{e.actorId ? (String(e.actorId).includes("@") || String(e.actorId) === "system" ? e.actorId : shortHash(String(e.actorId), 8)) : "system"}</Table.Cell>
                           <Table.Cell className="mono text-2xs text-text-muted"><span className="block truncate max-w-[140px]" title={e.hashChain || ""}>{shortHash(e.hashChain)}</span></Table.Cell>
                         </Table.Row>,
                       ];

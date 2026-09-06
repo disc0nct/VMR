@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Button, EmptyState } from "../../components/ui";
+import { humanStatus } from "../../components/format";
 import { Pager } from "../../components/pager";
 import { useRole } from "../../components/rbac";
 import {
@@ -327,12 +328,12 @@ export default function RemediationsPage() {
               onSelectionChange={(k) => setStatusFilter(String(k))}
             >
               <Tabs.ListContainer>
-                <Tabs.List aria-label="Status filter" className="flex flex-wrap gap-1.5">
+                <Tabs.List aria-label="Status filter">
                   {STATUSES.map(s => {
                     const n = s === "All" ? tasks.length : (counts[s] || 0);
                     return (
-                      <Tabs.Tab key={s} id={s} className="mono text-2xs">
-                        {s === "All" ? "All" : s.replace(/_/g, " ")} {n > 0 && `(${n})`}
+                      <Tabs.Tab key={s} id={s} className="mono text-2xs whitespace-nowrap">
+                        {humanStatus(s)} {n > 0 && `(${n})`}
                         <Tabs.Indicator />
                       </Tabs.Tab>
                     );
@@ -400,8 +401,8 @@ export default function RemediationsPage() {
                       // "failed" after a clean exit + failed verification means NOT FIXED,
                       // not "the command broke" — label it so operators don't retry blindly.
                       const statusLabel = t.status === "failed" && rj && rj.exitCode === 0 && rj.verification
-                        ? "not fixed"
-                        : t.status.replace(/_/g, " ");
+                        ? "Not fixed"
+                        : humanStatus(t.status);
                       // "waiting for agent" staleness: re-dispatch if silent > 60s
                       const ts = t.updatedAt || t.createdAt ? new Date(t.updatedAt || t.createdAt).getTime() : 0;
                       const silentSecs = mounted && ts && !Number.isNaN(ts) ? Math.floor((Date.now() - ts) / 1000) : 0;
@@ -425,9 +426,9 @@ export default function RemediationsPage() {
                           </Table.Cell>
                           <Table.Cell className="mono text-xs text-text-primary">{t.action.replace(/_/g, " ")}</Table.Cell>
                           <Table.Cell className="mono text-2xs text-text-secondary max-w-[180px]"><span className="block truncate" title={String(target)}>{target}</span></Table.Cell>
-                          <Table.Cell className="mono text-2xs">{cve ? <Link href={`/findings?q=${cve}`} className="text-accent hover:underline">{cve}</Link> : <span className="text-text-muted">—</span>}</Table.Cell>
-                          <Table.Cell className="mono text-2xs">{t.deviceId ? <Link href={`/devices/${t.deviceId}`} className="text-accent hover:underline">{deviceName[t.deviceId] || String(t.deviceId).slice(-8)}</Link> : "—"}</Table.Cell>
-                          <Table.Cell className="mono text-2xs text-text-muted">{t.createdAt ? new Date(t.createdAt).toLocaleString() : "—"}</Table.Cell>
+                          <Table.Cell className="mono text-2xs whitespace-nowrap">{cve ? <Link href={`/findings?q=${cve}`} className="text-accent hover:underline">{cve}</Link> : <span className="text-text-muted">—</span>}</Table.Cell>
+                          <Table.Cell className="mono text-2xs whitespace-nowrap">{t.deviceId ? <Link href={`/devices/${t.deviceId}`} className="text-accent hover:underline">{deviceName[t.deviceId] || String(t.deviceId).slice(-8)}</Link> : "—"}</Table.Cell>
+                          <Table.Cell className="mono text-2xs text-text-muted whitespace-nowrap">{t.createdAt ? new Date(t.createdAt).toLocaleString() : "—"}</Table.Cell>
                           <Table.Cell>
                             <div className="flex gap-1 flex-wrap">
                               {!canAct ? (

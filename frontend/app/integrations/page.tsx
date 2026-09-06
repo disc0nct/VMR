@@ -145,7 +145,7 @@ export default function IntegrationsPage() {
     // Real finding when the picker has one; otherwise a clearly-labeled synthetic
     // probe — the same shape the backend dispatch endpoint already defaults to.
     const payload = picked
-      ? { cve: picked.vulnerability?.cveId || picked.cve || "unknown", risk: picked.riskScore ?? null, host: picked.deviceId || picked.hostname || "unknown", findingId: picked.id }
+      ? { cve: picked.vulnerability?.cveId || picked.cve || "unknown", risk: picked.riskScore ?? null, host: picked.hostname || picked.device?.hostname || picked.deviceId || "unknown", findingId: picked.id }
       : { cve: "CVE-2024-3094", risk: 95, host: "synthetic-probe", test: true, synthetic: true };
     setDispatchMsg(picked ? `Dispatching CEF for ${payload.cve}…` : "Dispatching synthetic probe (no open findings — labeled test event)…");
     try {
@@ -177,7 +177,7 @@ export default function IntegrationsPage() {
           <div className="flex items-center gap-2">
             <Button variant="secondary" onClick={handleExportN8n}>Export n8n workflow</Button>
             <span title={canDispatch ? "Send a CEF test event to the SIEM" : `Requires Operator role — you are ${roleLabel}`}>
-              <Button variant="primary" disabled={!canDispatch} onClick={handleDispatchAll}>Test CEF Dispatch</Button>
+              <Button variant="secondary" disabled={!canDispatch} onClick={handleDispatchAll}>Test CEF Dispatch</Button>
             </span>
           </div>
         }
@@ -196,8 +196,8 @@ export default function IntegrationsPage() {
                 <Select.Popover>
                   <ListBox>
                     {openFindings.map((f: any) => (
-                      <ListBox.Item key={f.id} id={f.id} textValue={`${f.vulnerability?.cveId || f.id} • risk ${f.riskScore ?? "—"} • ${f.deviceId || ""}`}>
-                        {f.vulnerability?.cveId || f.id} • risk {f.riskScore ?? "—"} • {f.deviceId || ""}
+                      <ListBox.Item key={f.id} id={f.id} textValue={`${f.vulnerability?.cveId || f.id} • risk ${f.riskScore ?? "—"} • ${f.hostname || f.device?.hostname || f.deviceId || ""}`}>
+                        {f.vulnerability?.cveId || f.id} • risk {f.riskScore ?? "—"} • {f.hostname || f.device?.hostname || f.deviceId || ""}
                         <ListBox.ItemIndicator />
                       </ListBox.Item>
                     ))}
@@ -255,7 +255,7 @@ export default function IntegrationsPage() {
 
                   <div className="flex items-center gap-2">
                     <span title={canDispatch ? `Test the ${p.name} connection` : `Requires Operator role — you are ${roleLabel}`}>
-                      <Button variant="primary" loading={!!tr?.loading} disabled={!canDispatch} onClick={() => handleTest(p.id)}>
+                      <Button variant="secondary" loading={!!tr?.loading} disabled={!canDispatch} onClick={() => handleTest(p.id)}>
                         Test connection
                       </Button>
                     </span>
@@ -365,7 +365,7 @@ export default function IntegrationsPage() {
         </Card>
 
         <div className="mono text-2xs text-text-muted text-center">
-          Behind --profile lab-full • Windows-native dev without Docker not broken (all adapters stub when env missing) • Palette frozen slate0 #020617 / stone #E7E5E4 / amber #F59E0B / vermilion #DC2626 / teal #14B8A6
+          Windows-native dev without Docker keeps working — all adapters stub when env vars are missing (set them and run docker compose --profile lab-full up for real connections).
         </div>
       </Content>
     </Shell>

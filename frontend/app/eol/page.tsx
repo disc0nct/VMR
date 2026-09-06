@@ -7,7 +7,7 @@ import { Shell, PageHeader, Content } from "../../components/shell";
 import { Button, Card, EmptyState, Meter, Stat } from "../../components/ui";
 import { useAuth, authHeaders } from "../../components/auth";
 import { useRole } from "../../components/rbac";
-import { timeAgo } from "../../components/format";
+import { timeAgo, prettyOs } from "../../components/format";
 import {
   EolExceptionModal,
   EOL_STATES,
@@ -400,14 +400,14 @@ export default function EolPage() {
                       return (
                         <Table.Row key={d.id} id={d.id}>
                           <Table.Cell>
-                            <Link href={`/devices/${d.id}`} className="text-accent hover:underline mono">{d.hostname}</Link>
+                            <Link href={`/devices/${d.id}`} className="text-accent hover:underline mono whitespace-nowrap">{d.hostname}</Link>
                           </Table.Cell>
                           <Table.Cell className="text-text-secondary text-xs">
-                            {d.os} {d.osVersion}
+                            {prettyOs(d.os, d.osVersion)}
                             {lc.osBuild && <span className="mono text-2xs text-text-muted block">build {lc.osBuild}</span>}
                           </Table.Cell>
                           <Table.Cell><EolStateChip state={lc.state} /></Table.Cell>
-                          <Table.Cell className="mono text-xs text-text-secondary">
+                          <Table.Cell className="mono text-xs text-text-secondary whitespace-nowrap">
                             {eolDate ? <>{eolDate} <span className="text-2xs text-text-muted">({timeAgo(eolDate)})</span></> : "—"}
                           </Table.Cell>
                           <Table.Cell className={`mono text-xs font-bold ${typeof lc.daysSinceEol === "number" && EOL_DATE_STATES.includes(lc.state) ? "text-danger" : "text-text-muted"}`}>

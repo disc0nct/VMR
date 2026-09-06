@@ -5,7 +5,6 @@ import { useRouter } from "next/navigation";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Button, Skeleton, CopyButton, EmptyState } from "../../components/ui";
 import { Chip, Table } from "@heroui/react";
-import { ThemeToggle } from "../../components/theme-toggle";
 import { AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer, PieChart, Pie, Cell, BarChart, Bar, Legend } from "recharts";
 
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
@@ -172,7 +171,7 @@ export default function ReportsPage() {
   return (
     <Shell active="/reports">
       <PageHeader title="Reports & Compliance" subtitle="Executive summaries, CIS benchmarks, SLA compliance, exports"
-        actions={<div className="flex items-center gap-2"><ThemeToggle /><div className="flex rounded-md border border-[var(--border-default)] overflow-hidden mono text-xs"><button onClick={() => setPeriod("7d")} className={`px-3 py-1.5 ${period==="7d" ? "bg-[var(--accent)] text-white" : "bg-[var(--bg-surface)] text-text-secondary hover:bg-[var(--bg-surface-hover)]"}`}>7d</button><button onClick={() => setPeriod("30d")} className={`px-3 py-1.5 border-x border-[var(--border-default)] ${period==="30d" ? "bg-[var(--accent)] text-white" : "bg-[var(--bg-surface)] text-text-secondary hover:bg-[var(--bg-surface-hover)]"}`}>30d</button><button onClick={() => setPeriod("90d")} className={`px-3 py-1.5 ${period==="90d" ? "bg-[var(--accent)] text-white" : "bg-[var(--bg-surface)] text-text-secondary hover:bg-[var(--bg-surface-hover)]"}`}>90d</button></div></div>} />
+        actions={<div className="flex rounded-md border border-[var(--border-default)] overflow-hidden mono text-xs"><button onClick={() => setPeriod("7d")} className={`px-3 py-1.5 ${period==="7d" ? "bg-[var(--accent)] text-white" : "bg-[var(--bg-surface)] text-text-secondary hover:bg-[var(--bg-surface-hover)]"}`}>7d</button><button onClick={() => setPeriod("30d")} className={`px-3 py-1.5 border-x border-[var(--border-default)] ${period==="30d" ? "bg-[var(--accent)] text-white" : "bg-[var(--bg-surface)] text-text-secondary hover:bg-[var(--bg-surface-hover)]"}`}>30d</button><button onClick={() => setPeriod("90d")} className={`px-3 py-1.5 ${period==="90d" ? "bg-[var(--accent)] text-white" : "bg-[var(--bg-surface)] text-text-secondary hover:bg-[var(--bg-surface-hover)]"}`}>90d</button></div>} />
       <Content>
         {/* 10 KPIs §10 */}
         <Card title="KPIs — 10 compliance metrics" subtitle={`Period ${period} • source: ${summary?.source || "—"}`}>
@@ -232,11 +231,11 @@ export default function ReportsPage() {
               <div className="h-[180px]">
                 <ResponsiveContainer width="100%" height="100%">
                   <PieChart>
-                    <Pie data={osData} cx="50%" cy="50%" innerRadius={50} outerRadius={70} dataKey="value" label={({ name, value }: any) => `${name} ${value}`} onClick={(d: any) => { const name = d?.name ?? d?.payload?.name; if (name) router.push(`/devices?os=${encodeURIComponent(name)}`); }} cursor="pointer">
-                      {osData.map((_, i) => <Cell key={i} fill={i===0 ? "#3B82F6" : i===1 ? "#F59E0B" : "#94A3B8"} cursor="pointer" />)}
+                    <Pie data={osData} cx="50%" cy="50%" innerRadius={50} outerRadius={70} dataKey="value" onClick={(d: any) => { const name = d?.name ?? d?.payload?.name; if (name) router.push(`/devices?os=${encodeURIComponent(name)}`); }} cursor="pointer">
+                      {osData.map((d: any) => <Cell key={d.name} fill={d.name === "Windows" ? "var(--accent)" : d.name === "Linux" ? "var(--warning)" : "var(--text-muted)"} cursor="pointer" />)}
                     </Pie>
                     <Tooltip contentStyle={{ background: "var(--bg-surface)", border: "1px solid var(--border-default)", fontSize: 12 }} />
-                    <Legend />
+                    <Legend formatter={(v: string, entry: any) => `${v}: ${entry?.payload?.value ?? ""}`} />
                   </PieChart>
                 </ResponsiveContainer>
               </div>

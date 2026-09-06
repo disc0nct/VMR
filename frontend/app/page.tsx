@@ -7,7 +7,7 @@ import { Button, Card, Chip, Skeleton, Spinner, Table, Tooltip } from "@heroui/r
 import { EmptyState, Meter, Segments, riskColor } from "../components/ui";
 import { RiskBurndown, KevCountdown, RemediationKanban, EvidenceDiff, SeverityMix, OsMix, EolPosture } from "../components/widgets";
 import { EnrollWizard } from "../components/enroll-wizard";
-import { humanAction, humanStatus, timeAgo } from "../components/format";
+import { humanAction, humanStatus, timeAgo, prettyOs } from "../components/format";
 import { useAuth, authHeaders } from "../components/auth";
 
 // Trial toolchain note: @heroui/react 3.2.4 derives Button/Table prop types
@@ -118,7 +118,7 @@ function ErrorState({ message, onRetry }: { message: string; onRetry: () => void
   return (
     <div className="border border-danger/30 bg-danger/10 rounded-lg p-4 text-center space-y-2">
       <div className="mono text-xs text-danger">{message}</div>
-      <HButton variant="secondary" size="sm" onPress={onRetry}>Retry</HButton>
+      <HButton variant="outline" size="sm" onPress={onRetry}>Retry</HButton>
     </div>
   );
 }
@@ -340,11 +340,11 @@ export default function Dashboard() {
         );
       },
     },
-    kev: { title: "KEV countdown", render: () => <KevCountdown findings={findings} /> },
+    kev: { title: "KEV countdown", render: () => <KevCountdown findings={findings} hostById={hostById} /> },
     severityMix: { title: "Severity mix", render: () => <SeverityMix findings={findings} /> },
     osMix: { title: "OS mix", render: () => <OsMix devices={devices} /> },
     eol: { title: "OS Lifecycle", render: () => <EolPosture /> },
-    kanban: { title: "Remediation kanban", render: () => <RemediationKanban tasks={tasks} /> },
+    kanban: { title: "Remediation kanban", render: () => <RemediationKanban tasks={tasks} hostById={hostById} /> },
     remediation: {
       title: "Recent remediations",
       render: () => (
@@ -436,15 +436,15 @@ export default function Dashboard() {
                         const hbTitle = hb ? timeAgo(hb) : "—";
                         return (
                           <HTable.Row key={d.id}>
-                            <HTable.Cell>{d.online ? <Chip color="success" size="sm" variant="soft">ONLINE</Chip> : <Chip color="danger" size="sm" variant="soft">OFFLINE</Chip>}</HTable.Cell>
-                            <HTable.Cell><Link href={`/devices/${d.id}`} className="text-accent hover:underline mono">{d.hostname}</Link></HTable.Cell>
-                            <HTable.Cell><span className="text-text-secondary">{d.os} {d.osVersion}</span></HTable.Cell>
-                            <HTable.Cell><Chip color="default" size="sm" variant="soft">{d.group}</Chip></HTable.Cell>
+                            <HTable.Cell>{d.online ? <Chip color="success" size="sm" variant="soft">Online</Chip> : <Chip color="danger" size="sm" variant="soft">Offline</Chip>}</HTable.Cell>
+                            <HTable.Cell><Link href={`/devices/${d.id}`} className="text-accent hover:underline mono whitespace-nowrap">{d.hostname}</Link></HTable.Cell>
+                            <HTable.Cell><span className="text-text-secondary">{prettyOs(d.os, d.osVersion)}</span></HTable.Cell>
+                            <HTable.Cell>{d.group && d.group !== "default" ? <Chip color="default" size="sm" variant="soft">{d.group}</Chip> : <span className="mono text-2xs text-text-muted">{d.group || "-"}</span>}</HTable.Cell>
                             <HTable.Cell>{d.criticality >= 4 ? <Chip color="danger" size="sm" variant="soft">T{d.criticality}</Chip> : <Chip color="default" size="sm" variant="soft">T{d.criticality}</Chip>}</HTable.Cell>
                             <HTable.Cell>
                               <Tooltip delay={0}>
                                 <Tooltip.Trigger aria-label={hb ? `Last heartbeat ${hbTitle}` : "No heartbeat"}>
-                                  <span className="text-text-muted text-2xs" title={hb ? hbTitle : "—"}>{d.lastHeartbeat ? new Date(d.lastHeartbeat).toLocaleString() : d.lastSeen ? new Date(d.lastSeen).toLocaleString() : "—"}{hb ? ` (${timeAgo(hb)})` : ""}</span>
+                                  <span className="text-text-muted text-2xs whitespace-nowrap" title={hb ? hbTitle : "—"}>{d.lastHeartbeat ? new Date(d.lastHeartbeat).toLocaleString() : d.lastSeen ? new Date(d.lastSeen).toLocaleString() : "—"}{hb ? ` (${timeAgo(hb)})` : ""}</span>
                                 </Tooltip.Trigger>
                                 <Tooltip.Content>
                                   <p>{hb ? hbTitle : "No heartbeat yet"}</p>
@@ -474,7 +474,7 @@ export default function Dashboard() {
       <PageHeader title="Dashboard" subtitle="Security posture overview — what's exposed, what's next, prove it's fixed"
         actions={
           <div className="flex items-center gap-2">
-            <HButton variant="secondary" size="sm" onPress={() => setCustomize(c => !c)}>{customize ? "Done" : "Customize"}</HButton>
+            <HButton variant="outline" size="sm" onPress={() => setCustomize(c => !c)}>{customize ? "Done" : "Customize"}</HButton>
           </div>
         } />
       <Content>

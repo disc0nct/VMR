@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { EmptyState } from "../../components/ui";
+import { humanStatus } from "../../components/format";
 import { useAuth } from "../../components/auth";
 import { useRole } from "../../components/rbac";
 import { DeleteDeviceButton } from "../../components/delete-device";
@@ -611,6 +612,7 @@ export default function FindingsPage() {  const auth = useAuth();
               <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">FirstSeen from</label>
               <input
                 type="date"
+                aria-label="First seen from"
                 value={dateFrom}
                 onChange={e => setDateFrom(e.target.value)}
                 className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary"
@@ -620,6 +622,7 @@ export default function FindingsPage() {  const auth = useAuth();
               <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">FirstSeen to</label>
               <input
                 type="date"
+                aria-label="First seen to"
                 value={dateTo}
                 onChange={e => setDateTo(e.target.value)}
                 className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary"
@@ -663,12 +666,12 @@ export default function FindingsPage() {  const auth = useAuth();
               >
                 <Tabs.ListContainer>
                   <Tabs.List aria-label="Status">
-                    {["All", "open", "triaged", "dismissed", "verified", "failed"].map(tab => (
-                      <Tabs.Tab key={tab} id={tab} className="capitalize mono text-xs">
-                        {tab}
-                        <Tabs.Indicator />
-                      </Tabs.Tab>
-                    ))}
+                      {["All", "open", "triaged", "dismissed", "verified", "failed"].map(tab => (
+                        <Tabs.Tab key={tab} id={tab} className="capitalize mono text-xs whitespace-nowrap">
+                          {humanStatus(tab)}
+                          <Tabs.Indicator />
+                        </Tabs.Tab>
+                      ))}
                   </Tabs.List>
                 </Tabs.ListContainer>
               </Tabs>
@@ -760,7 +763,7 @@ export default function FindingsPage() {  const auth = useAuth();
                                 setChecked(next);
                               }} />
                             </Table.Cell>
-                            <Table.Cell><span className="mono font-medium text-text-primary">{f.vulnerability?.cveId ?? "—"}</span></Table.Cell>
+                            <Table.Cell><span className="mono font-medium text-text-primary whitespace-nowrap">{f.vulnerability?.cveId ?? "—"}</span></Table.Cell>
                             <Table.Cell>
                               <span className="block truncate mono text-2xs text-text-secondary max-w-[160px]" title={pkgOf(f)}>{pkgOf(f)}</span>
                             </Table.Cell>
@@ -770,18 +773,18 @@ export default function FindingsPage() {  const auth = useAuth();
                             <Table.Cell><span className="mono">{f.vulnerability?.cvss ?? "—"}</span></Table.Cell>
                             <Table.Cell><span className={`mono font-bold ${riskColor}`}>{f.riskScore}</span></Table.Cell>
                             <Table.Cell>{f.vulnerability?.kev ? <Chip color="danger" variant="soft" size="sm">KEV</Chip> : <span className="mono text-2xs text-text-muted">—</span>}</Table.Cell>
-                            <Table.Cell><span className="mono text-text-secondary text-2xs">{f.device?.hostname || deviceNameById[String(f.deviceId)] || f.deviceId?.slice(-8)}</span></Table.Cell>
-                            <Table.Cell><Chip color="default" variant="soft" size="sm">{f.device?.group || "—"}</Chip></Table.Cell>
+                            <Table.Cell><span className="mono text-text-secondary text-2xs whitespace-nowrap">{f.device?.hostname || deviceNameById[String(f.deviceId)] || f.deviceId?.slice(-8)}</span></Table.Cell>
+                            <Table.Cell>{f.device?.group && f.device?.group !== "default" ? <Chip color="default" variant="soft" size="sm">{f.device.group}</Chip> : <span className="mono text-2xs text-text-muted">{f.device?.group || "—"}</span>}</Table.Cell>
                             <Table.Cell>
                               {slaDue ? (
-                                <span className={`mono text-2xs px-1.5 py-0.5 rounded border ${overdue ? "bg-vermilion text-white border-vermilion" : "bg-[var(--bg-code)] text-text-muted border-[var(--border-default)]"}`}>
+                                <span className={`mono text-2xs px-1.5 py-0.5 rounded border whitespace-nowrap ${overdue ? "bg-vermilion text-white border-vermilion" : "bg-[var(--bg-code)] text-text-muted border-[var(--border-default)]"}`}>
                                   {slaDue.toLocaleDateString()} {overdue && "OVERDUE"}
                                 </span>
                               ) : (
                                 <span className="mono text-2xs text-text-muted">—</span>
                               )}
                             </Table.Cell>
-                            <Table.Cell><Chip color={f.status === "verified" || f.status === "verified_fixed" ? "success" : f.status === "failed" ? "danger" : "default"} variant="soft" size="sm">{f.status}</Chip></Table.Cell>
+                            <Table.Cell><Chip color={f.status === "verified" || f.status === "verified_fixed" ? "success" : f.status === "failed" ? "danger" : "default"} variant="soft" size="sm">{humanStatus(f.status)}</Chip></Table.Cell>
                             <Table.Cell>
                               <div className="flex gap-1">
                                 {canTriage ? (
@@ -1009,7 +1012,7 @@ export default function FindingsPage() {  const auth = useAuth();
                 <Modal.Heading>Triage {triageTarget?.vulnerability?.cveId ?? "—"}</Modal.Heading>
               </Modal.Header>
               <Modal.Body>
-                <div className="text-xs text-text-secondary">Device {triageTarget?.deviceId} • risk {triageTarget?.riskScore} • {triageTarget?.vulnerability?.description?.slice(0,80) ?? ""}</div>
+                <div className="text-xs text-text-secondary">Device {triageTarget?.hostname || triageTarget?.device?.hostname || (triageTarget?.deviceId ? deviceNameById[String(triageTarget.deviceId)] || String(triageTarget.deviceId).slice(-8) : "—")} • risk {triageTarget?.riskScore} • {triageTarget?.vulnerability?.description?.slice(0,80) ?? ""}</div>
                 <Select value={triageStatus} onChange={(v) => setTriageStatus(v == null ? "triaged" : String(v))} placeholder="Select status">
                   <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Status</Label>
                   <Select.Trigger>
@@ -1018,10 +1021,10 @@ export default function FindingsPage() {  const auth = useAuth();
                   </Select.Trigger>
                   <Select.Popover>
                     <ListBox>
-                      <ListBox.Item id="triaged" textValue="triaged">triaged<ListBox.ItemIndicator /></ListBox.Item>
-                      <ListBox.Item id="dismissed" textValue="dismissed">dismissed<ListBox.ItemIndicator /></ListBox.Item>
-                      <ListBox.Item id="open" textValue="open">open<ListBox.ItemIndicator /></ListBox.Item>
-                      <ListBox.Item id="verified" textValue="verified">verified<ListBox.ItemIndicator /></ListBox.Item>
+                      <ListBox.Item id="triaged" textValue="triaged">Triaged<ListBox.ItemIndicator /></ListBox.Item>
+                      <ListBox.Item id="dismissed" textValue="dismissed">Dismissed<ListBox.ItemIndicator /></ListBox.Item>
+                      <ListBox.Item id="open" textValue="open">Open<ListBox.ItemIndicator /></ListBox.Item>
+                      <ListBox.Item id="verified" textValue="verified">Verified<ListBox.ItemIndicator /></ListBox.Item>
                     </ListBox>
                   </Select.Popover>
                 </Select>

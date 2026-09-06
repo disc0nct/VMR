@@ -210,8 +210,8 @@ export default function PoliciesPage() {
                   </Select.Trigger>
                   <Select.Popover>
                     <ListBox>
-                      {["scan_freq", "sla", "auto_remediate", "maintenance_window", "exclusion"].map(t => (
-                        <ListBox.Item key={t} id={t} textValue={t}>{t}<ListBox.ItemIndicator /></ListBox.Item>
+                      {[{ id: "scan_freq", label: "Scan frequency" }, { id: "sla", label: "SLA" }, { id: "auto_remediate", label: "Auto remediation" }, { id: "maintenance_window", label: "Maintenance window" }, { id: "exclusion", label: "Exclusion" }].map(t => (
+                        <ListBox.Item key={t.id} id={t.id} textValue={t.id}>{t.label}<ListBox.ItemIndicator /></ListBox.Item>
                       ))}
                     </ListBox>
                   </Select.Popover>

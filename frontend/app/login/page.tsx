@@ -135,7 +135,7 @@ function LoginInner() {
                     className="w-full bg-[var(--bg-input)] border border-amber-500/40 rounded-md px-3 py-2 text-sm text-text-primary focus:border-accent outline-none tracking-[0.3em] text-center" />
                 </TextField>
               )}
-              <Button variant="primary" loading={loading} disabled={checking} className="w-full !py-2">{checking ? "Checking session…" : loading ? "Signing in…" : "Sign in"}</Button>
+              <Button variant="primary" type="submit" loading={loading} disabled={checking} className="w-full !py-2">{checking ? "Checking session…" : loading ? "Signing in…" : "Sign in"}</Button>
               {msg && (
                 <Alert status={msgOk ? "accent" : "danger"} className="text-xs">
                   <Alert.Indicator />

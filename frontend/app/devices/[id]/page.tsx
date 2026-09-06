@@ -8,7 +8,7 @@ import { Card, Button } from "../../../components/ui";
 import { EvidenceDiff } from "../../../components/evidence-diff";
 import { DeleteDeviceButton } from "../../../components/delete-device";
 import { EolExceptionModal, EolStateBadge, EOL_DATE_STATES, exceptionStateLabel, eolDateFromDaysSince } from "../../../components/eol-exception-modal";
-import { humanAction, humanStatus, timeAgo, fmtDateTime, shortHash } from "../../../components/format";
+import { humanAction, humanStatus, timeAgo, fmtDateTime, shortHash, prettyOs } from "../../../components/format";
 import { authHeaders } from "../../../components/auth";
 import { useRole } from "../../../components/rbac";
 
@@ -318,7 +318,7 @@ export default function DevicePage() {
     <Shell active="/devices">
       <PageHeader
         title={d.hostname}
-        subtitle={`${d.os} ${d.osVersion} • ${d.arch} • tier ${d.criticality} • group ${d.group}`}
+        subtitle={`${prettyOs(d.os, d.osVersion)} • ${d.arch} • tier ${d.criticality} • group ${d.group}`}
         actions={
           <div className="flex items-center gap-2 flex-wrap">
             {canApprove ? (
@@ -369,7 +369,7 @@ export default function DevicePage() {
             {d.certFingerprint && <Chip color="success" variant="soft" size="sm" className="font-mono text-2xs">✓ {shortHash(d.certFingerprint)}</Chip>}
           </div>
           <div className="mono text-xs text-text-muted mt-2" title={d.lastSeen ? new Date(d.lastSeen).toLocaleString() : "—"}>
-            {d.os} {d.osVersion} • {d.arch} • tier {d.criticality} • lastSeen {fmtDateTime(d.lastSeen)} ({timeAgo(d.lastSeen)})
+            {prettyOs(d.os, d.osVersion)} • {d.arch} • tier {d.criticality} • lastSeen {fmtDateTime(d.lastSeen)} ({timeAgo(d.lastSeen)})
           </div>
           <div className="mono text-xs text-text-muted mt-1">
             ID {d.id} • IP {d.ip || d.ipAddress || "—"} • cert {d.certFingerprint ? shortHash(d.certFingerprint) : "—"}

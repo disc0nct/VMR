@@ -7,12 +7,8 @@ import { EvidenceDiff as EvidenceDiffShared } from "./evidence-diff";
 import { useRole } from "./rbac";
 import { authHeaders } from "./auth";
 import { Button, Card, Chip, Skeleton, Tooltip } from "@heroui/react";
+import { humanStatus } from "./format";
 
-// Trial toolchain note: @heroui/react 3.2.4 derives Button prop types from
-// react-aria-components via ComponentPropsWithRef; under the repo's TS 5.9.3
-// those resolve without `children` (same failure already exists in
-// app/findings/page.tsx, out of scope). This narrow `any` adapter keeps
-// genuine HeroUI runtime rendering while keeping `tsc` green. No behavior change.
 const HButton = Button;
 
 const API = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1").replace(/\/$/, "");
@@ -191,7 +187,7 @@ export function RiskBurndown({ trends, burndown }: { trends?: any; burndown?: an
   );
 }
 
-export function KevCountdown({ findings }: { findings?: any[] }) {
+export function KevCountdown({ findings, hostById }: { findings?: any[]; hostById?: Record<string, string> }) {
   // Mount gate: the countdown derives from wall-clock `new Date()`, which
   // always differs between SSR prerender and client hydration (React #418).
   // Render a stable placeholder first, tick after mount.
@@ -224,7 +220,7 @@ export function KevCountdown({ findings }: { findings?: any[] }) {
         <Card.Content className="p-4">
           <div className="text-sm font-semibold flex items-center gap-2"><span className="w-2 h-2 rounded-full bg-[var(--danger)] animate-pulse" /> KEV COUNTDOWN {overdue && <Chip color="danger" size="sm" variant="soft">OVERDUE</Chip>}</div>
           <div className="mt-2 mono text-2xl font-bold">{overdue ? '00' : String(diffH).padStart(2,'0')}<span className="text-sm text-text-secondary">h</span> {overdue ? '00' : String(diffM).padStart(2,'0')}<span className="text-sm text-text-secondary">m</span></div>
-          <div className="text-xs text-text-secondary mt-1">{kev.vulnerability.cveId} • {kev.vulnerability.description?.slice(0,40)} • {kev.deviceId} • SLA {slaDue.toLocaleDateString()}</div>
+          <div className="text-xs text-text-secondary mt-1">{kev.vulnerability.cveId} • {kev.vulnerability.description?.slice(0,40)} • {kev.hostname || kev.device?.hostname || hostById?.[kev.deviceId] || kev.deviceId} • SLA {slaDue.toLocaleDateString()}</div>
           <div className="mt-2 mono text-xs bg-[var(--bg-app)] border border-[var(--danger)]/20 rounded px-2 py-1 text-text-secondary">Next window: Sat 02:00 UTC • 4h • approver required {kev.riskScore ? `• risk ${kev.riskScore}` : ''} • click to open KEV queue →</div>
         </Card.Content>
       </Card>
@@ -287,7 +283,7 @@ export function FindingStream({ findings, onRemediate }: { findings: any[]; onRe
   );
 }
 
-export function RemediationKanban({ tasks }: { tasks: any[] }) {
+export function RemediationKanban({ tasks, hostById }: { tasks: any[]; hostById?: Record<string, string> }) {
   // Full 8-status lifecycle (backend TaskStatus): pending_approval → scheduled →
   // dispatched → executing → success → verified, plus failed → rolled_back.
   // Previously dispatched|executing|verified|rolled_back collapsed into the wrong
@@ -307,10 +303,10 @@ export function RemediationKanban({ tasks }: { tasks: any[] }) {
           {ORDER.map((k)=>{ const list = cols[k] as any[]; const extra = list.length - MAX_SHOWN;
             return (
             <Link key={k} href={`/remediations?status=${k}`} className="rounded bg-[var(--bg-app)] border border-[var(--border-default)] p-2 block hover:border-accent/50 transition-colors" title={`Open the ${k.replace(/_/g, " ")} queue`}>
-              <div className="mono text-[11px] tracking-wide text-text-muted">{k.toUpperCase()} • {list.length} {list.length > 0 && <span className="text-accent">→</span>}</div>
+              <div className="mono text-[11px] tracking-wide text-text-muted">{humanStatus(k).toUpperCase()} • {list.length} {list.length > 0 && <span className="text-accent">→</span>}</div>
               <div className="mt-1.5 space-y-1.5">
                 {list.slice(0, MAX_SHOWN).map((t:any)=>(
-                  <div key={t.id} className="mono text-xs bg-[var(--bg-surface)] border border-[var(--border-default)] rounded px-2 py-1">{t.action}<div className="text-text-muted truncate">{t.deviceId}</div></div>
+                  <div key={t.id} className="mono text-xs bg-[var(--bg-surface)] border border-[var(--border-default)] rounded px-2 py-1">{t.action}<div className="text-text-muted truncate">{hostById?.[t.deviceId] || t.hostname || t.deviceId}</div></div>
                 ))}
                 {!list.length && <div className="mono text-xs text-text-muted/60">—</div>}
                 {extra > 0 && <div className="mono text-2xs text-accent">+{extra} more</div>}

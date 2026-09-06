@@ -198,7 +198,7 @@ export default function UsersPage() {
                           )}
                         </Table.Cell>
                         <Table.Cell>{u.mfaEnabled ? <Chip color="success" variant="soft" size="sm" className="font-mono text-2xs">MFA ON</Chip> : <span className="text-text-muted text-2xs">—</span>}</Table.Cell>
-                        <Table.Cell>{u.disabled ? <Chip color="danger" variant="soft" size="sm" className="font-mono text-2xs">disabled</Chip> : <Chip color="success" variant="soft" size="sm" className="font-mono text-2xs">active</Chip>}</Table.Cell>
+                        <Table.Cell>{u.disabled ? <Chip color="danger" variant="soft" size="sm" className="font-mono text-2xs">Disabled</Chip> : <Chip color="success" variant="soft" size="sm" className="font-mono text-2xs">Active</Chip>}</Table.Cell>
                         <Table.Cell>
                           <div className="flex gap-1">
                             {auth.isSuperAdmin && <>

@@ -208,6 +208,14 @@ a, button, input, select, textarea {
   }
 }
 
+/* ── HeroUI normalization: single-line chips everywhere.
+   Status/group/state pills must never wrap mid-word inside table cells. */
+@layer components {
+  .chip {
+    @apply whitespace-nowrap;
+  }
+}
+
 /* ── Component classes (used with @apply or plain CSS) ── */
 
 /* Sidebar nav item */

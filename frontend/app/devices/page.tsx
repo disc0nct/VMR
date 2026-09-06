@@ -2,6 +2,7 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { Chip, Label, SearchField, Table } from "@heroui/react";
+import { prettyOs } from "../../components/format";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Skeleton, EmptyState, Button } from "../../components/ui";
 import { Pager } from "../../components/pager";
@@ -152,13 +153,13 @@ export default function DevicesPage() {
                   <Table.Body>
                     {paged.map((d: any) => (
                       <Table.Row key={d.id} id={d.id}>
-                        <Table.Cell>{d.online ? <Chip color="success" variant="soft" size="sm">ONLINE</Chip> : <Chip color="danger" variant="soft" size="sm">OFFLINE</Chip>}</Table.Cell>
-                        <Table.Cell><Link href={`/devices/${d.id}`} className="text-accent hover:underline mono font-medium">{d.hostname}</Link></Table.Cell>
-                        <Table.Cell><span className="text-text-secondary">{d.os} {d.osVersion}</span></Table.Cell>
-                        <Table.Cell><Chip color="default" variant="soft" size="sm">{d.group}</Chip></Table.Cell>
+                        <Table.Cell>{d.online ? <Chip color="success" variant="soft" size="sm">Online</Chip> : <Chip color="danger" variant="soft" size="sm">Offline</Chip>}</Table.Cell>
+                        <Table.Cell><Link href={`/devices/${d.id}`} className="text-accent hover:underline mono font-medium whitespace-nowrap">{d.hostname}</Link></Table.Cell>
+                        <Table.Cell><span className="text-text-secondary">{prettyOs(d.os, d.osVersion)}</span></Table.Cell>
+                        <Table.Cell>{d.group && d.group !== "default" ? <Chip color="default" variant="soft" size="sm">{d.group}</Chip> : <span className="mono text-2xs text-text-muted">{d.group || "—"}</span>}</Table.Cell>
                         <Table.Cell>{d.criticality >= 4 ? <Chip color="danger" variant="soft" size="sm">T{d.criticality}</Chip> : <Chip color="default" variant="soft" size="sm">T{d.criticality}</Chip>}</Table.Cell>
                         <Table.Cell>{d.certFingerprint ? <Chip color="success" variant="soft" size="sm">✓ {String(d.certFingerprint).slice(0, 12)}…</Chip> : <span className="text-text-muted text-2xs">none</span>}</Table.Cell>
-                        <Table.Cell><span className="text-text-muted text-2xs">{d.lastSeen ? new Date(d.lastSeen).toLocaleString() : "—"}</span></Table.Cell>
+                        <Table.Cell><span className="text-text-muted text-2xs whitespace-nowrap">{d.lastSeen ? new Date(d.lastSeen).toLocaleString() : "—"}</span></Table.Cell>
                         {canDelete && (
                           <Table.Cell>
                             <DeleteDeviceButton deviceId={d.id} hostname={d.hostname} online={d.online} compact onDeleted={refresh} />
