@@ -4,6 +4,7 @@ import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb, parseJsonField } from '../../lib/db.js';
 import { appendAudit } from '../audit/routes.js';
 import { resolveIdentity, evaluateWindowsOs, DETECTOR_ALIAS } from '../../lib/lifecycle-sync.js';
+import { lookupKbsCached } from '../intel/kb-lookup.js';
 // Side-effect: weekly endoflife.date refresh cron (module-level timers, skipped in test)
 import '../../worker/lifecycle-feed.js';
 
@@ -180,6 +181,29 @@ lifecycleRouter.get(
       return rows;
     }, () => [] as any[]);
     res.json(horizons);
+  }
+);
+
+// --- KB lookup for OS findings (auto-remediation support) ---
+// Given a CVE id, return the Windows update KB article number(s) Microsoft
+// published for it — extracted live from NVD (support.microsoft.com/help/<kb>
+// reference URLs + description mentions), 6h-cached. Powers the auto-filled
+// "Remediate KB" flow so operators never type KB numbers by hand.
+lifecycleRouter.get(
+  '/kb-lookup/:cveId',
+  authRequired,
+  requireRole('SuperAdmin', 'TenantAdmin', 'Operator', 'Analyst'),
+  async (req, res) => {
+    const cveId = String(req.params.cveId || '');
+    const result = await lookupKbsCached(cveId);
+    // Intersect with what the operator has actually cached as installable.
+    let catalogued: string[] = [];
+    try {
+      const { loadMsuCatalog } = await import('../agent/routes.js');
+      const cat = loadMsuCatalog();
+      catalogued = Object.keys(cat);
+    } catch {}
+    res.json({ ...result, catalogued });
   }
 );
 

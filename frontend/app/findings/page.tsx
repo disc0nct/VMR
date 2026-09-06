@@ -81,6 +81,23 @@ export default function FindingsPage() {  const auth = useAuth();
   const [remMsg, setRemMsg] = useState("");
   const [kbPrompt, setKbPrompt] = useState<any | null>(null);
   const [kbInput, setKbInput] = useState("");
+  const [kbLookup, setKbLookup] = useState<{ loading: boolean; kbs: string[]; catalogued: string[]; source: string }>({ loading: false, kbs: [], catalogued: [], source: "" });
+
+  // Auto-lookup the KB for the CVE the moment the prompt opens — the
+  // operator should never have to type a KB number manually.
+  useEffect(() => {
+    if (!kbPrompt) return;
+    const cve = kbPrompt.vulnerability?.cveId;
+    if (!cve) return;
+    setKbLookup({ loading: true, kbs: [], catalogued: [], source: "" });
+    const t = localStorage.getItem("vmr_token");
+    fetch(`${API}/lifecycle/kb-lookup/${encodeURIComponent(cve)}`, {
+      headers: t ? { Authorization: `Bearer ${t}` } : {},
+    })
+      .then(r => (r.ok ? r.json() : { kbs: [], catalogued: [], source: "error" }))
+      .then(j => setKbLookup({ loading: false, kbs: j.kbs || [], catalogued: j.catalogued || [], source: j.source || "" }))
+      .catch(() => setKbLookup({ loading: false, kbs: [], catalogued: [], source: "error" }));
+  }, [kbPrompt]);
 
   async function handleRemediate(f: any, kbOverride?: string) {
     const t = localStorage.getItem("vmr_token");
@@ -849,9 +866,9 @@ export default function FindingsPage() {  const auth = useAuth();
           </div>
         )}
 
-        {/* OS finding KB prompt: creates a patch_install task; the server
-            stamps msuUrl/msuSha256 if the KB is catalogued (agent/dist/msu) —
-            otherwise the agent falls back to its legacy install path. */}
+        {/* OS finding KB prompt: auto-fetches the KB number for the CVE from
+            NVD (server kb-lookup) and pre-fills it — operator just confirms.
+            Server stamps msuUrl/msuSha256 if the KB is catalogued. */}
         {kbPrompt && (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onClick={() => setKbPrompt(null)}>
             <div onClick={e => e.stopPropagation()} className="bg-surface border border-[var(--border-default)] rounded-lg w-full max-w-md p-4 space-y-3" role="dialog" aria-label="Remediate OS CVE via KB">
@@ -864,15 +881,32 @@ export default function FindingsPage() {  const auth = useAuth();
               </div>
               <div>
                 <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">KB article number *</label>
-                <input
-                  autoFocus
-                  value={kbInput}
-                  onChange={e => setKbInput(e.target.value)}
-                  placeholder="e.g. KB4474419 or 4474419"
-                  className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary placeholder:text-text-muted focus:border-accent outline-none"
-                />
+                {kbLookup.loading ? (
+                  <div className="mono text-xs text-text-muted py-1.5">Looking up the KB for {kbPrompt.vulnerability?.cveId}…</div>
+                ) : kbLookup.kbs.length > 0 ? (
+                  <div className="space-y-1">
+                    {kbLookup.kbs.map((k) => (
+                      <button key={k} onClick={() => setKbInput(k)}
+                        className={`w-full text-left mono text-xs px-2.5 py-1.5 rounded-md border ${kbInput === k ? "border-accent bg-[var(--bg-code)] text-text-primary" : "border-[var(--border-default)] text-text-secondary hover:border-accent"}`}>
+                        KB{k}{kbLookup.catalogued.includes(k) ? "  ✓ installable (catalogued)" : ""}
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <input
+                    autoFocus
+                    value={kbInput}
+                    onChange={e => setKbInput(e.target.value)}
+                    placeholder="No KB found automatically — type manually"
+                    className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary placeholder:text-text-muted focus:border-accent outline-none"
+                  />
+                )}
+              {kbLookup.kbs.length > 0 && !kbLookup.loading && kbInput && !kbLookup.kbs.includes(kbInput.replace(/^kb/i, "")) && (
+                  <div className="mono text-2xs text-text-muted mt-1">custom: {kbInput}</div>
+                )}
                 <div className="text-2xs mono mt-1 text-text-muted">
-                  The KB .msu must be catalogued on the server (agent/dist/msu + msu-catalog.json) for download-and-install; otherwise the agent falls back to its legacy update path.
+                  {kbLookup.source === "nvd-reference" ? "KB extracted from NVD references" : kbLookup.source === "nvd-description" ? "KB extracted from NVD description" : kbLookup.kbs.length === 0 ? "No KB found in NVD for this CVE" : ""}
+                  {kbLookup.catalogued.length > 0 ? ` · ${kbLookup.catalogued.length} KB catalogued on server` : " · no KB catalogued on server yet (agent/dist/msu)"}
                 </div>
               </div>
               <div className="flex justify-end gap-2">
