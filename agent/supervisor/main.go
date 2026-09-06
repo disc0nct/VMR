@@ -25,7 +25,9 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+	"net/url"
 )
 
 // VMR Agent Supervisor — Go (cross-platform service wrapper)
@@ -49,6 +51,7 @@ var allowList = map[string]bool{
 	"run_scan": true,
 	"precheck": true, "postcheck": true, "rollback": true,
 	"uninstall_agent": true, // operator-initiated device removal: report, self-uninstall, exit
+	"self_update":     true, // agent binary self-update: server pushes {binaryUrl, sha256}; staged swap via svc reinstall
 }
 
 func loadConfig(p string) Config {
@@ -1254,6 +1257,8 @@ func execute(cfg Config, deviceID, action string, params map[string]interface{},
 		stdout, exitCode = handlePostCheck(params)
 	} else if action == "rollback" {
 		stdout, exitCode = handleRollback(params)
+	} else if action == "self_update" {
+		stdout, exitCode = handleSelfUpdate(cfg, params)
 	} else {
 		switch runtime.GOOS {
 		case "windows":
@@ -1271,10 +1276,19 @@ func execute(cfg Config, deviceID, action string, params map[string]interface{},
 	if err != nil {
 		log.Printf("report fail: %v (queued)", err)
 		_ = enqueueTo(cfg, fmt.Sprintf("/api/v1/remediations/%s/result", taskID), b)
-		return
 	}
-	defer resp.Body.Close()
-	log.Printf("reported %s -> %d", taskID, resp.StatusCode)
+	// self_update: swap the binary AFTER the result is reported (either posted
+	// live or queued). The detached helper waits for this process to exit, so
+	// queue replays are lost only in the pathological case where the helper
+	// restart races the next heartbeat — acceptable vs. blocking the result.
+	if action == "self_update" && exitCode == 0 {
+		performStagedSwap(cfg)
+		time.Sleep(500 * time.Millisecond)
+	}
+	if err == nil {
+		defer resp.Body.Close()
+		log.Printf("reported %s -> %d", taskID, resp.StatusCode)
+	}
 }
 
 func truncate(s string, n int) string {
@@ -1731,7 +1745,7 @@ func heartbeatBackoff(fails int) time.Duration {
 func heartbeat(cfg Config, deviceID string) (Config, bool) {
 	// Long-poll: hold up to 25s for pushed commands (sub-second dispatch) — falls back to data-only response.
 	// tryPost rotates across the server failover list on network errors.
-	b, _ := json.Marshal(map[string]interface{}{"status": "online", "inventoryHash": "stub"})
+	b, _ := json.Marshal(map[string]interface{}{"status": "online", "inventoryHash": "stub", "agentSha256": selfSha256()})
 	hbPath := fmt.Sprintf("/api/v1/agents/%s/heartbeat?wait=25000", deviceID)
 	resp, err := tryPost(cfg, hbPath, b)
 	if err != nil {
@@ -1906,11 +1920,178 @@ func enroll(cfg Config) (string, string, string, error) {
 	return res.DeviceId, res.ServerPublicKey, res.CertFingerprint, nil
 }
 
-// NOTE: no self-update path exists by design. The agent never replaces its
-// own binary: there is no manifest verification/download/replace/restart
-// code, so there is no hourly update ticker either. Upgrades ship via the
-// installer packages (install.sh / install.ps1), which can verify artifacts
-// out-of-band before replacing the binary and restarting the service.
+// NOTE: self-update exists (handleSelfUpdate) but is intentionally NOT
+// scheduled: the server pushes a signed self_update command when its dist
+// binary hash differs from the hash the agent reports in every heartbeat.
+// The swap itself is a staged, sha256-verified reinstall via the existing
+// Windows service / systemd path (handleUninstall-style service reinstall),
+// so no manifest ticker is needed here.
+
+// selfSha256 hashes the RUNNING agent binary once and caches it. The server
+// compares this against its dist artifact hash to decide whether to push a
+// self_update command.
+var selfShaOnce struct {
+	once sync.Once
+	sha  string
+}
+
+func selfSha256() string {
+	selfShaOnce.once.Do(func() {
+		exe, err := os.Executable()
+		if err != nil {
+			log.Printf("selfSha256: cannot resolve executable: %v", err)
+			return
+		}
+		f, err := os.Open(exe)
+		if err != nil {
+			log.Printf("selfSha256: open %s: %v", exe, err)
+			return
+		}
+		defer f.Close()
+		h := sha256.New()
+		if _, err := io.Copy(h, f); err != nil {
+			log.Printf("selfSha256: hash %s: %v", exe, err)
+			return
+		}
+		selfShaOnce.sha = hex.EncodeToString(h.Sum(nil))
+	})
+	return selfShaOnce.sha
+}
+
+// handleSelfUpdate downloads the new agent binary from binaryUrl (the server
+// stamps a repo-relative /api/v1/agent/download/... path; we resolve it
+// against the configured server base), verifies sha256 (mandatory,
+// fail-closed), and stages it as <dataDir>/vmr-agent.update. The actual
+// swap+restart happens right after the result is reported: a detached helper
+// waits for this process to exit, copies the staged binary over the running
+// one (rename dance on Windows), and restarts the agent.
+func handleSelfUpdate(cfg Config, params map[string]interface{}) (string, int) {
+	rawURL, _ := params["binaryUrl"].(string)
+	shaHex, _ := params["binarySha256"].(string)
+	if rawURL == "" || shaHex == "" {
+		return "self_update requires binaryUrl + binarySha256", 1
+	}
+	// Resolve the (usually relative) artifact path against the server base and
+	// restrict it to this server's agent-download namespace (no SSRF pivot).
+	base, err := url.Parse(strings.TrimRight(cfg.ServerURL, "/"))
+	if err != nil {
+		return "self_update: bad server url", 1
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return "self_update: bad binaryUrl", 1
+	}
+	if u.Host != "" && u.Host != base.Host {
+		return "self_update: binaryUrl host mismatch", 1
+	}
+	if !strings.HasPrefix(u.Path, "/api/v1/agent/download/") {
+		return "self_update: binaryUrl must be an agent download path", 1
+	}
+	abs := base.ResolveReference(u).String()
+	staged := filepath.Join(cfg.DataDir, "vmr-agent.update")
+	got, err := downloadFileHashed(staged, abs, 200*1024*1024)
+	if err != nil {
+		os.Remove(staged)
+		return fmt.Sprintf("self_update download failed: %v", err), 1
+	}
+	if got != strings.ToLower(shaHex) {
+		os.Remove(staged)
+		return fmt.Sprintf("self_update sha256 mismatch: want %s got %s", shaHex, got), 1
+	}
+	// Sanity: staged file must be of plausible binary size (>2MB).
+	if fi, serr := os.Stat(staged); serr != nil || fi.Size() < 2*1024*1024 {
+		os.Remove(staged)
+		return "self_update staged binary implausible", 1
+	}
+	log.Printf("self_update: new agent binary staged (%s, sha ok) — swap scheduled after result report", staged)
+	return "self_update staged ok", 0
+}
+
+// performStagedSwap runs right before process exit when a self_update staged
+// successfully: it spawns a detached helper that waits for this PID to die,
+// then copies the staged binary over the running one and restarts the agent.
+// Windows: the helper is a PowerShell script (rename dance + sc start);
+// Linux: a small sh helper + systemctl restart. Both are fire-and-forget.
+func performStagedSwap(cfg Config) {
+	staged := filepath.Join(cfg.DataDir, "vmr-agent.update")
+	if _, err := os.Stat(staged); err != nil {
+		return // nothing staged
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		log.Printf("self_update swap: cannot resolve executable: %v", err)
+		return
+	}
+	pid := os.Getpid()
+	switch runtime.GOOS {
+	case "windows":
+		cfgPath := configFilePath
+		if cfgPath == "" {
+			cfgPath = filepath.Join(cfg.DataDir, "config.json")
+		}
+		script := filepath.Join(cfg.DataDir, "self_swap.ps1")
+		content := fmt.Sprintf(`# VMR agent self-update swap (auto-generated)
+$staged = '%s'
+$exe = '%s'
+$cfgPath = '%s'
+$pid0 = %d
+for ($i=0; $i -lt 60; $i++) {
+  $proc = Get-Process -Id $pid0 -ErrorAction SilentlyContinue
+  if (-not $proc) { break }
+  Start-Sleep -Seconds 1
+}
+if (Test-Path $staged) {
+  $old = "$exe.old"
+  if (Test-Path $old) { Remove-Item $old -Force -ErrorAction SilentlyContinue }
+  if (Test-Path $exe) { Rename-Item $exe $old -Force -ErrorAction SilentlyContinue }
+  Move-Item $staged $exe -Force
+  Start-Sleep -Seconds 1
+  $svc = Get-Service -Name 'VMR Agent' -ErrorAction SilentlyContinue
+  if ($svc) { Start-Service -Name 'VMR Agent' }
+  else { Start-Process -FilePath $exe -ArgumentList @('-config', $cfgPath) -WindowStyle Hidden }
+}
+`, staged, exe, cfgPath, pid)
+		if err := os.WriteFile(script, []byte(content), 0600); err != nil {
+			log.Printf("self_update swap: write helper: %v", err)
+			return
+		}
+		c := exec.Command("powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", script)
+		if err := c.Start(); err != nil {
+			log.Printf("self_update swap: spawn helper: %v", err)
+		} else {
+			log.Printf("self_update swap: helper spawned (will replace binary after exit + restart service)")
+		}
+	default: // linux
+		script := filepath.Join(cfg.DataDir, "self_swap.sh")
+		content := fmt.Sprintf(`#!/bin/sh
+# VMR agent self-update swap (auto-generated)
+STAGED='%s'
+EXE='%s'
+PID0=%d
+i=0
+while [ $i -lt 60 ]; do
+  kill -0 "$PID0" 2>/dev/null || break
+  sleep 1
+  i=$((i+1))
+done
+if [ -f "$STAGED" ]; then
+  cp "$STAGED" "$EXE.new" && chmod 0755 "$EXE.new" && mv "$EXE.new" "$EXE"
+  rm -f "$STAGED"
+  systemctl restart vmr-agent 2>/dev/null || true
+fi
+`, staged, exe, pid)
+		if err := os.WriteFile(script, []byte(content), 0700); err != nil {
+			log.Printf("self_update swap: write helper: %v", err)
+			return
+		}
+		c := exec.Command("sh", "-c", fmt.Sprintf("nohup sh %s >/dev/null 2>&1 &", script))
+		if err := c.Start(); err != nil {
+			log.Printf("self_update swap: spawn helper: %v", err)
+		} else {
+			log.Printf("self_update swap: helper spawned (will replace binary + systemctl restart vmr-agent)")
+		}
+	}
+}
 
 // ensureTools silently installs trivy and osquery if not present.
 // Detects OS + package manager, runs the right install commands.

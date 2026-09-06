@@ -12,19 +12,27 @@ export interface KbArticle {
   downloadUrl?: string; // Microsoft Update Catalog link
   type?: string; // "Monthly Rollup" | "Security Only" | ...
   rebootRequired?: boolean;
+  product?: string; // MSRC affected product, e.g. "Windows 7 for x64-based Systems Service Pack 1"
+  match?: "best" | "family" | "other"; // ranked vs the requesting device's OS (route annotates)
 }
 export interface KbLookupResult {
   cveId: string;
   kbs: string[]; // digit-only, unique across sources
   articles: KbArticle[];
   source: "msrc" | "nvd" | "none";
+  bestKb?: string | null; // highest-ranked KB for the requesting device (when deviceId given)
 }
 
 function dedupe(articles: KbArticle[]): KbArticle[] {
   const seen = new Set<string>();
   return articles.filter((a) => {
-    if (seen.has(a.kb)) return false;
-    seen.add(a.kb);
+    // Key on (kb, product): one KB number commonly serves MULTIPLE products
+    // (e.g. KB4499175 = Win7 SP1 x64 AND Server 2008 R2 x64) — collapsing by
+    // kb alone would keep whichever product row came first and lose the
+    // client-edition mapping needed for device-OS ranking.
+    const key = `${a.kb}|${a.product || ""}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
     return true;
   });
 }
@@ -41,6 +49,7 @@ async function lookupMsrc(cveId: string): Promise<KbArticle[]> {
   const j: any = await res.json();
   const out: KbArticle[] = [];
   for (const row of j?.value ?? []) {
+    const product = String(row?.product || row?.fullProductName || row?.productName || "") || undefined;
     for (const kb of row?.kbArticles ?? []) {
       const num = String(kb?.articleName || "").replace(/^kb/i, "").replace(/\D/g, "");
       if (!num) continue;
@@ -49,6 +58,7 @@ async function lookupMsrc(cveId: string): Promise<KbArticle[]> {
         downloadUrl: kb?.downloadUrl || undefined,
         type: kb?.downloadName || undefined,
         rebootRequired: String(kb?.rebootRequired || "").toLowerCase() === "yes",
+        product,
       });
     }
   }
@@ -93,7 +103,9 @@ export async function lookupKbsForCve(cveId: string): Promise<KbLookupResult> {
   try {
     const msrc = await lookupMsrc(clean);
     if (msrc.length) {
-      return { cveId: clean, kbs: msrc.map((a) => a.kb), articles: msrc, source: "msrc" };
+      // Unique KB numbers (one KB commonly serves several products; the ranked
+      // `articles` below carries the per-KB product mapping for the UI).
+      return { cveId: clean, kbs: [...new Set(msrc.map((a) => a.kb))], articles: msrc, source: "msrc" };
     }
   } catch { /* fall through to NVD */ }
   const nvd = await lookupNvd(clean).catch(() => [] as KbArticle[]);
@@ -101,6 +113,108 @@ export async function lookupKbsForCve(cveId: string): Promise<KbLookupResult> {
     return { cveId: clean, kbs: nvd.map((a) => a.kb), articles: nvd, source: "nvd" };
   }
   return { cveId: clean, kbs: [], articles: [], source: "none" };
+}
+
+// rankKbsForDevice annotates KB articles with how well each matches the
+// requesting device's OS (arch + Windows family + build). MSRC returns one
+// row per affected product — without ranking, a Win7 operator sees KBs for
+// Vista/Server 2008/Itanium first. Best match first; ties keep MSRC order.
+export function rankKbsForDevice(
+  articles: KbArticle[],
+  device: { os?: string; osVersion?: string; osBuild?: string; arch?: string } | null
+): { ranked: KbArticle[]; bestKb: string | null } {
+  if (!articles.length) return { ranked: articles, bestKb: null };
+  if (!device) return { ranked: articles, bestKb: null };
+  const arch = String(device.arch || "").toLowerCase();
+  const wantX64 = arch.includes("64"); // x86_64/x64/arm64 — MSRC uses "x64-based"
+  const wantX86 = arch.includes("x86") && !arch.includes("64");
+  const osVer = String(device.osVersion || "").toLowerCase();
+  const devOs = String(device.os || "").toLowerCase();
+  const build = String(device.osBuild || "");
+  const win7Family = /windows (7|server 2008 r2)/.test(osVer) || build === "7601";
+  const win10Family = /windows (10|11|server 2016|server 2019|server 2022)/.test(osVer) || /^\d{4,5}$/.test(build); // Win10 builds are 5 digits (10240+)
+  // Win10/11 release (1507/1607/.../22H2) from the build number — MSRC product
+  // strings carry the release ("Windows 10 Version 1607"), so scoring it is
+  // what separates 1507 from 22H2 within the same family.
+  const WIN10_RELEASE_BY_BUILD: Record<string, string> = {
+    "10240": "1507", "10586": "1511", "14393": "1607", "15063": "1703",
+    "16299": "1709", "17134": "1803", "17763": "1809", "18362": "1903",
+    "18363": "1909", "19041": "2004", "19042": "20H2", "19043": "21H1",
+    "19044": "21H2", "19045": "22H2", "22000": "21H2", "22621": "22H2",
+    "22631": "23H2", "26100": "24H2",
+  };
+  const win10Release = WIN10_RELEASE_BY_BUILD[build] || "";
+  // Kernel 6.1 is shared by Win7 (client) and Server 2008 R2, and `ver` output
+  // is identical on both — the inventory alone cannot disambiguate. Unless the
+  // device EXPLICITLY reports a server OS, prefer client editions (the vast
+  // majority of managed fleet devices are workstations; a mis-ranked server
+  // KB simply fails "not applicable" while a client KB on a server would too).
+  const isServerDevice = /server/.test(osVer) || /server/.test(devOs);
+
+  const scoreOf = (a: KbArticle): number => {
+    const p = String(a.product || "").toLowerCase();
+    if (!p) return 0;
+    const isServerProduct = /server/.test(p);
+    // Server/client mismatch is a strong penalty, not a hard reject — the
+    // operator can still see it below the fold.
+    let s = 0;
+    if (isServerDevice && isServerProduct) s += 20;
+    if (isServerDevice && !isServerProduct) s -= 60;
+    if (!isServerDevice && isServerProduct) s -= 60;
+    // Family match dominates: KBs for another Windows generation are noise.
+    if (win7Family && /windows 7|server 2008 r2/.test(p)) s += 100;
+    if (win10Family && /windows 10|windows 11|server 201[69]|server 2022/.test(p)) s += 100;
+    if (!win7Family && !win10Family && /windows (vista|xp)/.test(p)) s -= 40;
+    // Release match inside the family (e.g. "Version 1607" == 1607). The bare
+    // "Windows 10 for x64-based Systems" product IS release 1507/Gold — exact
+    // release beats any other same-family product. A same-family KB for a
+    // DIFFERENT release (22H2 patch on a 1507 host) scores family-level only —
+    // it will never apply, so it must not badge as "recommended".
+    if (win10Release) {
+      const relEsc = win10Release.replace(/[.+*]/g, "\\$&");
+      if (new RegExp(`version ${relEsc}\\b`).test(p)) s += 60;
+      if (win10Release === "1507" && /windows 10 for/.test(p) && !/version \d/.test(p)) s += 60;
+      // Demote other Win10/11 releases explicitly (22H2/23H2/... patches).
+      if (!new RegExp(`version ${relEsc}\\b`).test(p) && /version \d{2}h\d|version \d{4}/.test(p) && /windows (10|11)/.test(p)) s -= 30;
+    }
+    // Service-pack hint.
+    if (/service pack 1|sp1/.test(p) && (win7Family || build === "7601")) s += 10;
+    // Arch match: a 64-bit host should not install the x86 package.
+    if (wantX64 && /x64|64-bit/.test(p)) s += 50;
+    if (wantX86 && /x86|32-bit/.test(p) && !/64/.test(p)) s += 50;
+    // Penalize products that clearly disagree with the arch.
+    if (wantX64 && /itanium|arm/.test(p)) s -= 40;
+    if (wantX64 && /32-bit/.test(p) && !/64/.test(p)) s -= 30;
+    return s;
+  };
+
+  // Group by KB: a KB can serve several products — rank by its
+  // best-matching product and keep all product labels for the UI.
+  const byKb = new Map<string, { article: KbArticle; score: number; products: string[] }>();
+  for (const a of articles) {
+    const score = scoreOf(a);
+    const cur = byKb.get(a.kb);
+    if (!cur) {
+      byKb.set(a.kb, { article: { ...a }, score, products: a.product ? [a.product] : [] });
+    } else {
+      cur.products.push(a.product || "");
+      if (score > cur.score) {
+        cur.score = score;
+        cur.article = { ...a };
+      }
+    }
+  }
+  const merged = [...byKb.values()].map((v) => ({
+    ...v.article,
+    product: v.article.product || (v.products.find(Boolean) || undefined),
+    products: v.products.filter(Boolean),
+    _score: v.score,
+    match: (v.score >= 150 ? "best" : v.score > 0 ? "family" : "other") as KbArticle["match"],
+  }));
+  merged.sort((a, b) => (b as any)._score - (a as any)._score);
+  const ranked = merged.map(({ _score, ...rest }) => rest as KbArticle);
+  const best = ranked.find((a) => (a as any).match === "best");
+  return { ranked, bestKb: best ? best.kb : null };
 }
 
 // 6h in-memory cache: (cveId -> result). Bounded at 1000 entries.

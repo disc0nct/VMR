@@ -17,6 +17,19 @@ function pkgOf(f: any): string {
     try { e = JSON.parse(e); } catch { return "—"; }
   }
   if (!e || typeof e !== "object") return "—";
+  // Windows OS findings carry os evidence (product/release/build) — the
+  // "package" is the OS itself, so show a human OS label instead of "—".
+  if (e.os) {
+    const prod = String(e.os.product || "");
+    const rel = String(e.os.release || "");
+    if (prod === "windows-server") return `Windows Server ${rel} (OS)`;
+    if (prod === "windows") {
+      if (rel === "7" || rel === "8" || rel === "8.1") return `Windows ${rel} (OS)`;
+      if (rel && /^\d{4}/.test(rel)) return `Windows 10 ${rel} (OS)`;
+      return "Windows (OS)";
+    }
+    return "Windows (OS)";
+  }
   return e.pkg ?? e.software?.name ?? e.package ?? "—";
 }
 

@@ -25,6 +25,19 @@ function pkgOf(f: any): string {
     try { e = JSON.parse(e); } catch { return "—"; }
   }
   if (!e || typeof e !== "object") return "—";
+  // Windows OS findings carry os evidence (product/release/build) — the
+  // "package" is the OS itself, so show a human OS label instead of "—".
+  if (e.os) {
+    const prod = String(e.os.product || "");
+    const rel = String(e.os.release || "");
+    if (prod === "windows-server") return `Windows Server ${rel} (OS)`;
+    if (prod === "windows") {
+      if (rel === "7" || rel === "8" || rel === "8.1") return `Windows ${rel} (OS)`;
+      if (rel && /^\d{4}/.test(rel)) return `Windows 10 ${rel} (OS)`;
+      return "Windows (OS)";
+    }
+    return "Windows (OS)";
+  }
   return e.pkg ?? e.software?.name ?? e.package ?? "—";
 }
 
@@ -81,22 +94,34 @@ export default function FindingsPage() {  const auth = useAuth();
   const [remMsg, setRemMsg] = useState("");
   const [kbPrompt, setKbPrompt] = useState<any | null>(null);
   const [kbInput, setKbInput] = useState("");
-  const [kbLookup, setKbLookup] = useState<{ loading: boolean; kbs: string[]; catalogued: string[]; source: string }>({ loading: false, kbs: [], catalogued: [], source: "" });
+  const [kbLookup, setKbLookup] = useState<{ loading: boolean; kbs: string[]; catalogued: string[]; source: string; articles?: any[]; bestKb?: string | null }>({ loading: false, kbs: [], catalogued: [], source: "" });
+  // Multi-select of KB articles in the Remediate-KB prompt: one task per
+  // selected KB (a CVE fix can span a monthly rollup + a servicing-stack
+  // prerequisite). Empty set = create nothing.
+  const [kbSelected, setKbSelected] = useState<Set<string>>(new Set());
 
   // Auto-lookup the KB for the CVE the moment the prompt opens — the
-  // operator should never have to type a KB number manually.
+  // operator should never have to type a KB number manually. deviceId ranks
+  // KBs against the device's OS/arch server-side (MSRC lists one KB per
+  // affected product).
   useEffect(() => {
     if (!kbPrompt) return;
     const cve = kbPrompt.vulnerability?.cveId;
     if (!cve) return;
     setKbLookup({ loading: true, kbs: [], catalogued: [], source: "" });
+    setKbSelected(new Set());
+    setKbInput("");
     const t = localStorage.getItem("vmr_token");
-    fetch(`${API}/lifecycle/kb-lookup/${encodeURIComponent(cve)}`, {
+    fetch(`${API}/lifecycle/kb-lookup/${encodeURIComponent(cve)}?deviceId=${encodeURIComponent(kbPrompt.deviceId || "")}`, {
       headers: t ? { Authorization: `Bearer ${t}` } : {},
     })
-      .then(r => (r.ok ? r.json() : { kbs: [], catalogued: [], source: "error" }))
-      .then(j => setKbLookup({ loading: false, kbs: j.kbs || [], catalogued: j.catalogued || [], source: j.source || "" }))
-      .catch(() => setKbLookup({ loading: false, kbs: [], catalogued: [], source: "error" }));
+      .then(r => (r.ok ? r.json() : { kbs: [], catalogued: [], articles: [], source: "error" }))
+      .then(j => {
+        setKbLookup({ loading: false, kbs: j.kbs || [], catalogued: j.catalogued || [], source: j.source || "", articles: j.articles || [], bestKb: j.bestKb || null });
+        // Pre-select the KB ranked best for this host (operator can add more).
+        if (j.bestKb) setKbSelected(new Set([j.bestKb]));
+      })
+      .catch(() => setKbLookup({ loading: false, kbs: [], catalogued: [], articles: [], source: "error" }));
   }, [kbPrompt]);
 
   async function handleRemediate(f: any, kbOverride?: string) {
@@ -124,6 +149,35 @@ export default function FindingsPage() {  const auth = useAuth();
       setRemMsg("Network error");
     }
     setTimeout(() => setRemMsg(""), 6000);
+  }
+
+  // Multi-KB remediation: one patch_install task per selected KB (sequential
+  // in the queue). Each POST gets its own Idempotency-Key. Summarizes ok/failed.
+  async function handleRemediateMulti(f: any, kbs: string[]) {
+    const t = localStorage.getItem("vmr_token");
+    const ok: string[] = [];
+    const failed: string[] = [];
+    for (const kb of kbs) {
+      try {
+        const idem = (typeof crypto !== "undefined" && "randomUUID" in crypto) ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+        const res = await fetch(`${API}/remediations`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}), "Idempotency-Key": idem },
+          body: JSON.stringify({
+            deviceId: f.deviceId, findingId: f.id, action: "patch_install",
+            params: { kb, pkg: f.evidenceJson?.software?.name || f.evidenceJson?.pkg || f.vulnerability?.cveId, targetVersion: f.vulnerability?.fixedVersion || "latest", cve: f.vulnerability?.cveId },
+          }),
+        });
+        const j = await res.json().catch(() => ({}));
+        if (res.ok) ok.push(`KB${kb}`);
+        else failed.push(`KB${kb}: ${typeof j.error === "string" ? j.error.slice(0, 40) : res.status}`);
+      } catch {
+        failed.push(`KB${kb}: network`);
+      }
+    }
+    if (failed.length) setRemMsg(`Created ${ok.length} task(s): ${ok.join(", ") || "none"} — failed: ${failed.join("; ")}`);
+    else setRemMsg(`Created ${ok.length} task(s): ${ok.join(", ")} — approve them in the Remediations queue`);
+    setTimeout(() => setRemMsg(""), 8000);
   }
 
   const fetchFindings = useCallback(async () => {
@@ -737,16 +791,32 @@ export default function FindingsPage() {  const auth = useAuth();
                   />
                 </div>
               )}
-              <div className="border border-[var(--border-default)] rounded p-2 mono text-xs space-y-1">
-                <div className="text-2xs text-text-muted uppercase">Software evidence</div>
-                <div><span className="text-text-muted">name: </span><span className="text-text-primary">{selSwName}</span></div>
-                <div><span className="text-text-muted">version: </span><span className="text-text-primary">{selSwVersion}</span></div>
-                <div><span className="text-text-muted">installed: </span><span className="text-text-primary">{selSwInstalled}</span></div>
-                <div><span className="text-text-muted">fixed: </span><span className="text-text-primary">{selSwFixed}</span></div>
-              </div>
-              {selOs && (
-                <div className="mono text-2xs text-text-secondary">
-                  OS build: {selOs.product === "windows-server" ? "Windows Server" : selOs.product === "windows" ? "Windows" : selOs.product} {selOs.release} — installed {selOs.fullBuild}, fixed in {selOs.fixedBuild} (source: {selOs.source || "nvd"})
+              {selOs ? (
+                /* OS finding: the vulnerable "package" is the operating
+                   system itself — render OS evidence, not empty software fields. */
+                <div className="border border-[var(--border-default)] rounded p-2 mono text-xs space-y-1">
+                  <div className="text-2xs text-text-muted uppercase">OS evidence</div>
+                  <div><span className="text-text-muted">os: </span><span className="text-text-primary">{selOs.product === "windows-server" ? `Windows Server ${selOs.release || ""}` : selOs.release === "7" || selOs.release === "8" || selOs.release === "8.1" ? `Windows ${selOs.release}` : selOs.release && /^\d{4}/.test(String(selOs.release)) ? `Windows 10 ${selOs.release}` : "Windows"}</span></div>
+                  <div><span className="text-text-muted">installed build: </span><span className="text-text-primary">{selOs.fullBuild || "—"}</span></div>
+                  <div><span className="text-text-muted">fixed in build: </span><span className={selOs.fixedBuild === "*" ? "text-vermilion" : "text-text-primary"}>{selOs.fixedBuild === "*" ? "none (OS end of life — no patch exists)" : (selOs.fixedBuild || "—")}</span></div>
+                  <div><span className="text-text-muted">source: </span><span className="text-text-secondary">{selOs.source || "nvd"}</span></div>
+                </div>
+              ) : (
+                <div className="border border-[var(--border-default)] rounded p-2 mono text-xs space-y-1">
+                  <div className="text-2xs text-text-muted uppercase">Software evidence</div>
+                  <div><span className="text-text-muted">name: </span><span className="text-text-primary">{selSwName}</span></div>
+                  <div><span className="text-text-muted">version: </span><span className="text-text-primary">{selSwVersion}</span></div>
+                  <div><span className="text-text-muted">installed: </span><span className="text-text-primary">{selSwInstalled}</span></div>
+                  <div><span className="text-text-muted">fixed: </span><span className="text-text-primary">{selSwFixed}</span></div>
+                </div>
+              )}
+              {selOs && selSw && (
+                <div className="border border-[var(--border-default)] rounded p-2 mono text-xs space-y-1">
+                  <div className="text-2xs text-text-muted uppercase">Software evidence</div>
+                  <div><span className="text-text-muted">name: </span><span className="text-text-primary">{selSwName}</span></div>
+                  <div><span className="text-text-muted">version: </span><span className="text-text-primary">{selSwVersion}</span></div>
+                  <div><span className="text-text-muted">installed: </span><span className="text-text-primary">{selSwInstalled}</span></div>
+                  <div><span className="text-text-muted">fixed: </span><span className="text-text-primary">{selSwFixed}</span></div>
                 </div>
               )}
               <div className="mono text-xs text-text-muted space-y-1">
@@ -880,17 +950,38 @@ export default function FindingsPage() {  const auth = useAuth();
                 Installed build: {kbPrompt.evidenceJson?.os?.fullBuild || "?"} · fixed in: {kbPrompt.evidenceJson?.os?.fixedBuild || "?"}
               </div>
               <div>
-                <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">KB article number *</label>
+                <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">KB article number(s) *</label>
                 {kbLookup.loading ? (
                   <div className="mono text-xs text-text-muted py-1.5">Looking up the KB for {kbPrompt.vulnerability?.cveId}…</div>
                 ) : kbLookup.kbs.length > 0 ? (
                   <div className="space-y-1">
-                    {kbLookup.kbs.map((k) => (
-                      <button key={k} onClick={() => setKbInput(k)}
-                        className={`w-full text-left mono text-xs px-2.5 py-1.5 rounded-md border ${kbInput === k ? "border-accent bg-[var(--bg-code)] text-text-primary" : "border-[var(--border-default)] text-text-secondary hover:border-accent"}`}>
-                        KB{k}{kbLookup.catalogued.includes(k) ? "  ✓ installable (catalogued)" : ""}
-                      </button>
-                    ))}
+                    {/* Ranked list: the KB matching THIS host's OS/arch first.
+                        Checkboxes enable multi-select (e.g. rollup + SSU); the
+                        best match is pre-selected. */}
+                    <div className="flex items-center justify-between text-2xs mono text-text-muted">
+                      <span>{kbLookup.kbs.length} KB(s) published for this CVE — ranked for this host</span>
+                      <span className="flex gap-1.5">
+                        <button type="button" className="underline hover:text-text-primary" onClick={() => setKbSelected(new Set(kbLookup.catalogued.filter((k: string) => kbLookup.kbs.includes(k))))}>select all catalogued</button>
+                        <button type="button" className="underline hover:text-text-primary" onClick={() => setKbSelected(new Set())}>clear</button>
+                      </span>
+                    </div>
+                    {kbLookup.kbs.map((k) => {
+                      const art = (kbLookup.articles || []).find((a: any) => a.kb === k);
+                      const isBest = art?.match === "best";
+                      const cat = kbLookup.catalogued.includes(k);
+                      const checked = kbSelected.has(k);
+                      return (
+                        <label key={k} className={`flex items-start gap-2 mono text-xs px-2.5 py-1.5 rounded-md border cursor-pointer ${checked ? "border-accent bg-[var(--bg-code)] text-text-primary" : "border-[var(--border-default)] text-text-secondary hover:border-accent"}`}>
+                          <input type="checkbox" className="mt-0.5 accent-accent" checked={checked} onChange={() => setKbSelected(s => { const n = new Set(s); if (n.has(k)) n.delete(k); else n.add(k); return n; })} />
+                          <span className="min-w-0 flex-1">
+                            <span className="text-text-primary">KB{k}</span>
+                            {isBest && <span className="ml-1.5 text-2xs px-1 rounded bg-accent/20 text-accent border border-accent/40">recommended for this host</span>}
+                            {cat && <span className="ml-1.5 text-2xs">✓ installable (catalogued)</span>}
+                            {art?.product && <span className="block text-2xs text-text-muted truncate" title={art.product}>{art.product}</span>}
+                          </span>
+                        </label>
+                      );
+                    })}
                   </div>
                 ) : (
                   <input
@@ -905,13 +996,19 @@ export default function FindingsPage() {  const auth = useAuth();
                   <div className="mono text-2xs text-text-muted mt-1">custom: {kbInput}</div>
                 )}
                 <div className="text-2xs mono mt-1 text-text-muted">
-                  {kbLookup.source === "nvd-reference" ? "KB extracted from NVD references" : kbLookup.source === "nvd-description" ? "KB extracted from NVD description" : kbLookup.kbs.length === 0 ? "No KB found in NVD for this CVE" : ""}
+                  {kbLookup.source === "msrc" ? "KB list from Microsoft Security Update Guide (MSRC)" : kbLookup.source === "nvd-reference" ? "KB extracted from NVD references" : kbLookup.source === "nvd-description" ? "KB extracted from NVD description" : kbLookup.kbs.length === 0 ? "No KB found for this CVE" : ""}
                   {kbLookup.catalogued.length > 0 ? ` · ${kbLookup.catalogued.length} KB catalogued on server` : " · no KB catalogued on server yet (agent/dist/msu)"}
                 </div>
               </div>
               <div className="flex justify-end gap-2">
                 <Button variant="secondary" onClick={() => setKbPrompt(null)}>Cancel</Button>
-                <Button variant="primary" onClick={() => { const f = kbPrompt; setKbPrompt(null); handleRemediate(f, kbInput.trim()); }} disabled={!kbInput.trim()}>Create task</Button>
+                {kbLookup.kbs.length > 0 ? (
+                  <Button variant="primary" onClick={() => { const f = kbPrompt; const kbs = [...kbSelected]; setKbPrompt(null); if (kbs.length) handleRemediateMulti(f, kbs); }} disabled={kbSelected.size === 0}>
+                    Create {kbSelected.size > 1 ? `${kbSelected.size} tasks` : "task"}
+                  </Button>
+                ) : (
+                  <Button variant="primary" onClick={() => { const f = kbPrompt; setKbPrompt(null); handleRemediate(f, kbInput.trim()); }} disabled={!kbInput.trim()}>Create task</Button>
+                )}
               </div>
             </div>
           </div>

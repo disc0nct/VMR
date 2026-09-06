@@ -1,6 +1,9 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { computeRiskScore, computeSlaDue } from '../../lib/risk.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb, isSqliteUrl } from '../../lib/db.js';
@@ -498,6 +501,78 @@ inventoryRouter.post('/:id/inventory', async (req, res) => {
 });
 
 // Build agent commands: dispatched remediations + requested scans
+// + agent self-update when the reporting binary hash differs from the dist
+// artifact the server would serve. The self_update command carries an
+// absolute download URL + the dist artifact sha256 (the agent fail-closes
+// without a hash). Cooldown per device prevents an update-restart loop from
+// hammering a device that fails to update (4h).
+const SELF_UPDATE_COOLDOWN_MS = 4 * 3600 * 1000;
+const lastSelfUpdateAt = new Map<string, number>();
+const distShaCache = new Map<string, { sha: string | null; at: number }>();
+function distBinarySha(binaryFile: string): string | null {
+  const hit = distShaCache.get(binaryFile);
+  if (hit && Date.now() - hit.at < 60_000) return hit.sha;
+  let sha: string | null = null;
+  try {
+    // Same resolution order as /agent/download/:file (dist first, then the
+    // local supervisor exe fallback).
+    const distDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../agent/dist');
+    const p = path.join(distDir, binaryFile);
+    if (fs.existsSync(p)) sha = crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');
+  } catch {}
+  distShaCache.set(binaryFile, { sha, at: Date.now() });
+  return sha;
+}
+function agentBinaryFile(device: any): string | null {
+  const os = String(device?.os || '').toLowerCase();
+  if (os.includes('windows')) {
+    // Win7-family hosts run the Go 1.20-built legacy binary.
+    const ver = String(device?.osVersion || '');
+    if (/windows (7|server 2008)/i.test(ver) || String(device?.osBuild || '') === '7601') {
+      return 'vmr-agent-windows-amd64-win7.exe';
+    }
+    return 'vmr-agent-windows-amd64.exe';
+  }
+  if (os.includes('linux')) {
+    const arch = String(device?.arch || '').toLowerCase();
+    if (arch.includes('arm') || arch.includes('aarch64')) return 'vmr-agent-linux-arm64';
+    return 'vmr-agent-linux-amd64';
+  }
+  return null;
+}
+async function maybeSelfUpdateCommand(device: any, reportedSha: string | null): Promise<any | null> {
+  if (!reportedSha) return null; // old agent: no hash reported -> nothing to do
+  const binaryFile = agentBinaryFile(device);
+  if (!binaryFile) return null;
+  const distSha = distBinarySha(binaryFile);
+  if (!distSha) return null; // artifact not built -> never push updates
+  if (reportedSha.toLowerCase() === distSha) return null; // up to date
+  const last = lastSelfUpdateAt.get(device.id) || 0;
+  if (Date.now() - last < SELF_UPDATE_COOLDOWN_MS) return null;
+  lastSelfUpdateAt.set(device.id, Date.now());
+  const params = {
+    binaryUrl: `/api/v1/agent/download/${binaryFile}`,
+    binarySha256: distSha,
+  };
+  const payloadHash = 'sha256:' + crypto.createHash('sha256').update(JSON.stringify(params)).digest('hex').slice(0, 16);
+  const cmd: any = { id: `selfupdate-${device.id}-${Date.now()}`, action: 'self_update', params, payloadHash, signature: signCommand(payloadHash) };
+  await appendAuditSafe({
+    action: 'agent.self_update_pushed',
+    targetType: 'device',
+    targetId: device.id,
+    afterJson: { binaryFile, wantSha: distSha.slice(0, 12), reportedSha: String(reportedSha).slice(0, 12) },
+  });
+  return cmd;
+}
+
+// appendAuditSafe: audit writes must never break the heartbeat path.
+async function appendAuditSafe(entry: any) {
+  try {
+    const { appendAudit } = await import('../audit/routes.js');
+    await appendAudit(entry);
+  } catch {}
+}
+
 async function collectCommands(deviceId: string): Promise<{ commands: any[]; scanMarked: boolean }> {
   const pending = await prisma.remediationTask.findMany({ where: { deviceId, status: 'dispatched' }, take: 5 });
   const commands = pending.map((t: any) => ({ id: t.id, action: t.action, params: (() => { try { return typeof t.paramsJson === 'string' ? JSON.parse(t.paramsJson) : t.paramsJson; } catch { return t.paramsJson; } })(), payloadHash: t.payloadHash, signature: t.signature }));
@@ -537,6 +612,14 @@ inventoryRouter.post('/:id/heartbeat', async (req, res) => {
       await prisma.agent.create({ data: { deviceId: dev.id, version: String(req.headers['x-vmr-agent-version'] || '0.1.0'), status: 'active', ipAddress: req.ip || null } });
     }
     let { commands } = await collectCommands(req.params.id);
+    // Agent self-update: if the agent reports a binary sha256 that differs
+    // from the dist artifact for its OS/arch, push a signed self_update
+    // command (cooldown-guarded). Runs inside the DB path only.
+    const reportedSha = String(req.body?.agentSha256 || '').trim() || null;
+    const suCmd = await maybeSelfUpdateCommand(dev, reportedSha);
+    if (suCmd) {
+      commands = [...commands, suCmd];
+    }
     // Long-poll: agent passes ?wait=<ms> — hold until a command is pushed (sub-second dispatch) or timeout
     const waitMs = parseInt(req.query.wait as string, 10) || 0;
     if (waitMs > 0 && commands.length === 0) {

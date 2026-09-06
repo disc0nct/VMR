@@ -196,6 +196,22 @@ lifecycleRouter.get(
   async (req, res) => {
     const cveId = String(req.params.cveId || '');
     const result = await lookupKbsCached(cveId);
+    // Optional ?deviceId= — rank KBs against the device's OS/arch so the
+    // operator's platform sorts first (MSRC returns one row per affected
+    // product; an unranked list buries the relevant KB among Vista/Server
+    // 2008/x86 variants). Cached lookups are annotated per request.
+    let device: any = null;
+    const deviceId = String(req.query.deviceId || '').trim();
+    if (deviceId && await isDbAvailable()) {
+      try {
+        device = await prisma.device.findUnique({
+          where: { id: deviceId },
+          select: { os: true, osVersion: true, osBuild: true, arch: true },
+        });
+      } catch {}
+    }
+    const { rankKbsForDevice } = await import('../intel/kb-lookup.js');
+    const { ranked, bestKb } = rankKbsForDevice(result.articles, device);
     // Intersect with what the operator has actually cached as installable.
     let catalogued: string[] = [];
     try {
@@ -203,7 +219,7 @@ lifecycleRouter.get(
       const cat = loadMsuCatalog();
       catalogued = Object.keys(cat);
     } catch {}
-    res.json({ ...result, catalogued });
+    res.json({ ...result, articles: ranked, bestKb, catalogued });
   }
 );
 

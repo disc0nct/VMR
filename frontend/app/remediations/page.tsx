@@ -5,7 +5,6 @@ import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Badge, Button, Skeleton, EmptyState } from "../../components/ui";
 import { Pager } from "../../components/pager";
 import { useRole } from "../../components/rbac";
-
 const API = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1").replace(/\/$/, "");
 
 const STATUSES = ["All", "pending_approval", "scheduled", "dispatched", "executing", "success", "verified", "failed", "rolled_back", "rejected"] as const;
@@ -28,8 +27,14 @@ function tok() { return typeof window !== "undefined" ? localStorage.getItem("vm
 function hdrs() { const t = tok(); return { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) }; }
 
 export default function RemediationsPage() {
-  const { can } = useRole();
+  const { can, is, role } = useRole();
   const canAct = can("approve"); // Operator+ approves/dispatches/verifies/rolls back
+  // Global auto-remediation switch (same setting the Policies page owns —
+  // mirrored here because this is where operators live). SuperAdmin-only.
+  const [autoRem, setAutoRem] = useState(false);
+  const [autoRemLoading, setAutoRemLoading] = useState(true);
+  const [autoRemMsg, setAutoRemMsg] = useState("");
+  const canAutoRem = is("SuperAdmin");
   const [tasks, setTasks] = useState<any[]>([]);
   const [devices, setDevices] = useState<any[]>([]);
   const [findings, setFindings] = useState<any[]>([]);
@@ -75,6 +80,12 @@ export default function RemediationsPage() {
       setDevices(d.devices || []);
       setFindings(f.findings || []);
     } catch { setLoadError("Failed to load remediations. Check the API and retry."); }
+    // Auto-remediation state (auxiliary: failure keeps the toggle silent).
+    try {
+      const r = await fetch(`${API}/settings`, { headers: { Authorization: `Bearer ${tok()}` } });
+      if (r.ok) { const j = await r.json(); setAutoRem(j.settings?.auto_remediation_enabled === "true"); }
+    } catch {}
+    setAutoRemLoading(false);
     setLoading(false);
   }, []);
 
@@ -90,6 +101,26 @@ export default function RemediationsPage() {
     for (const d of devices) m[d.id] = d.hostname || d.id;
     return m;
   }, [devices]);
+
+  async function toggleAutoRem() {
+    if (!canAutoRem) { setAutoRemMsg(`Requires SuperAdmin — you are ${role || "not signed in"}`); setTimeout(() => setAutoRemMsg(""), 3000); return; }
+    const newVal = !autoRem;
+    setAutoRem(newVal);
+    try {
+      const r = await fetch(`${API}/settings`, { method: "PUT", headers: { "Content-Type": "application/json", ...(tok() ? { Authorization: `Bearer ${tok()}` } : {}) }, body: JSON.stringify({ key: "auto_remediation_enabled", value: newVal ? "true" : "false" }) });
+      if (!r) { setAutoRem(!newVal); setAutoRemMsg("Network error — cannot reach API"); }
+      else if (!r.ok) {
+        setAutoRem(!newVal);
+        const j = await r.json().catch(() => ({}));
+        setAutoRemMsg(r.status === 401 || r.status === 403 ? `Failed (${r.status}) — requires SuperAdmin` : `Failed (${r.status})${typeof j.error === "string" ? `: ${j.error.slice(0, 80)}` : ""}`);
+      }
+      else setAutoRemMsg(`Auto-remediation ${newVal ? "ENABLED" : "DISABLED"}`);
+    } catch {
+      setAutoRem(!newVal);
+      setAutoRemMsg("Network error — cannot reach API");
+    }
+    setTimeout(() => setAutoRemMsg(""), 3000);
+  }
   const findingCve = useMemo(() => {
     const m: Record<string, string> = {};
     for (const f of findings) m[f.id] = f.vulnerability?.cveId || "";
@@ -251,9 +282,22 @@ export default function RemediationsPage() {
     <Shell active="/remediations">
       <PageHeader
         title="Remediations"
-        subtitle="Operator queue — approve, dispatch, verify, roll back. Agents execute signed commands."
-        actions={<Button variant="secondary" onClick={load}>Refresh</Button>}
+        subtitle="Operator queue - approve, dispatch, verify, roll back. Agents execute signed commands."
+        actions={
+          <div className="flex items-center gap-3 flex-wrap">
+            <span className="flex items-center gap-2" title={canAutoRem ? "Toggle global auto-remediation (also on Policies)" : `Requires SuperAdmin — you are ${role || "not signed in"}`}>
+              <span className="mono text-2xs uppercase tracking-wide text-text-muted">auto-remediation</span>
+              <Badge variant={autoRem ? "success" : "neutral"}>{autoRemLoading ? "…" : autoRem ? "ON" : "OFF"}</Badge>
+              <button onClick={toggleAutoRem} disabled={autoRemLoading || !canAutoRem} role="switch" aria-checked={autoRem} aria-label="Toggle auto-remediation"
+                className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${autoRem ? "bg-accent" : "bg-[var(--border-strong)]"}`}>
+                <span className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${autoRem ? "translate-x-[18px]" : "translate-x-[3px]"}`} />
+              </button>
+            </span>
+            <Button variant="secondary" onClick={load}>Refresh</Button>
+          </div>
+        }
       />
+      {autoRemMsg && <div className="text-2xs text-text-secondary mb-1">{autoRemMsg}</div>}
       <Content>
         <Card padding="p-3">
           <div className="flex flex-wrap gap-1.5">
