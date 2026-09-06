@@ -221,10 +221,11 @@ export default function Dashboard() {
     saveLayout({ ...layout, order });
   }
 
-  const kev = summary?.findings?.kev ?? 0;
-  const critical = summary?.findings?.critical ?? 0;
-  const total = summary?.findings?.total ?? 0;
-  const overdue = summary?.findings?.overdue ?? 0;
+  const fleet = summary?.findings?.fleet;
+  const kev = fleet?.kev ?? summary?.findings?.kev ?? 0;
+  const critical = fleet?.critical ?? summary?.findings?.critical ?? 0;
+  const total = fleet?.total ?? summary?.findings?.total ?? 0;
+  const overdue = fleet?.overdue ?? summary?.findings?.overdue ?? 0;
   // Empty fleet: hide the device strip (nothing to show) and put enrollment first.
   const fleetEmpty = !loading && devices.length === 0;
 
@@ -340,8 +341,8 @@ export default function Dashboard() {
         );
       },
     },
-    kev: { title: "KEV countdown", render: () => <KevCountdown findings={findings} hostById={hostById} /> },
-    severityMix: { title: "Severity mix", render: () => <SeverityMix findings={findings} /> },
+    kev: { title: "KEV countdown", render: () => <KevCountdown findings={findings} hostById={hostById} nextKev={fleet?.nextKev} /> },
+    severityMix: { title: "Severity mix", render: () => <SeverityMix findings={findings} total={fleet?.total} severity={fleet?.severity} /> },
     osMix: { title: "OS mix", render: () => <OsMix devices={devices} /> },
     eol: { title: "OS Lifecycle", render: () => <EolPosture /> },
     kanban: { title: "Remediation kanban", render: () => <RemediationKanban tasks={tasks} hostById={hostById} /> },
@@ -504,14 +505,17 @@ export default function Dashboard() {
                 const score = Number(summary?.riskScore);
                 const hasScore = Number.isFinite(score);
                 const rc = hasScore ? riskColor(score) : undefined;
-                const sev = { critical: 0, high: 0, medium: 0, low: 0 };
-                for (const f of findings || []) {
-                  const r = Number((f as any)?.riskScore ?? 0);
-                  if (r >= 90) sev.critical++;
-                  else if (r >= 70) sev.high++;
-                  else if (r >= 40) sev.medium++;
-                  else sev.low++;
-                }
+                const sev = fleet?.severity ?? (() => {
+                  const s = { critical: 0, high: 0, medium: 0, low: 0 };
+                  for (const f of findings || []) {
+                    const r = Number((f as any)?.riskScore ?? 0);
+                    if (r >= 90) s.critical++;
+                    else if (r >= 70) s.high++;
+                    else if (r >= 40) s.medium++;
+                    else s.low++;
+                  }
+                  return s;
+                })();
                 const nowTs = Date.now();
                 const kevOverdue = (findings || []).filter((f: any) => f?.vulnerability?.kev && f?.slaDue && new Date(f.slaDue).getTime() < nowTs).length;
                 const onlineCount = (devices || []).filter((d: any) => d?.online).length;

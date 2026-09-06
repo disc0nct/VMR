@@ -77,10 +77,11 @@ function computeDistribution(findings: any[], devices: any[]) {
 
 // Audit fix 2c (mitigation, not a full fix): cap the in-memory load so a large
 // fleet cannot OOM the report endpoints. Default 1000, ?limit up to 5000.
-// FULL-FLEET REPORTS NEED A MATERIALIZED VIEW (documented follow-up): these
-// metrics are computed over the capped slice only; with >cap findings the KPIs
-// (MTTR, burndown, SLA %) are computed over the highest-risk slice, not the
-// whole fleet.
+// The capped slice feeds the heavy distribution metrics (burndown, MTTR,
+// OS/criticality, avg risk). Fleet-wide COUNTS live in `fleet` below and are
+// exact: cheap count() queries load no rows, so the OOM cap is unaffected.
+// ?limit threading and the capped `total` semantics are unchanged (locked by
+// cap.test.ts) — `fleet` is purely additive.
 const REPORT_CAP_DEFAULT = 1000;
 const REPORT_CAP_MAX = 5000;
 
@@ -158,6 +159,66 @@ async function computeSummaryData(period: string = '30d', limitRaw?: unknown) {
 
   // Period filtered for some metrics? Compliance period filtering is separate, summary is total
   // KPIs §10
+  // Exact fleet-wide finding counts for the dashboard FINDINGS card + severity
+  // mix (which previously counted whatever capped slice happened to load).
+  // Same thresholds as the client buckets (r>=90/70/40) and the summary
+  // critical/overdue definitions; memory fallback counts its own store.
+  const FLEET_CLOSED = ['verified_fixed', 'verified', 'dismissed'];
+  let fleet: any = null;
+  if (dbOk) {
+    try {
+      const now = new Date();
+      const [fTotal, fKev, fCrit, fHigh, fMed, fLow, fOverdue, nextKev] = await Promise.all([
+        prisma.finding.count(),
+        prisma.finding.count({ where: { vulnerability: { kev: true } } }),
+        prisma.finding.count({ where: { riskScore: { gte: 90 } } }),
+        prisma.finding.count({ where: { riskScore: { gte: 70, lt: 90 } } }),
+        prisma.finding.count({ where: { riskScore: { gte: 40, lt: 70 } } }),
+        prisma.finding.count({ where: { riskScore: { lt: 40 } } }),
+        prisma.finding.count({ where: { slaDue: { lt: now }, status: { notIn: FLEET_CLOSED } } }),
+        prisma.finding.findFirst({
+          where: { vulnerability: { kev: true }, slaDue: { not: null }, status: { notIn: FLEET_CLOSED } },
+          orderBy: { slaDue: 'asc' },
+          include: { vulnerability: true, device: true },
+        }),
+      ]);
+      fleet = {
+        total: fTotal, kev: fKev, critical: fCrit, overdue: fOverdue,
+        severity: { critical: fCrit, high: fHigh, medium: fMed, low: fLow },
+        nextKev: nextKev ? {
+          id: (nextKev as any).id,
+          cveId: (nextKev as any).vulnerability?.cveId || null,
+          description: (nextKev as any).vulnerability?.description || null,
+          deviceId: (nextKev as any).deviceId,
+          hostname: (nextKev as any).device?.hostname || null,
+          slaDue: nextKev.slaDue instanceof Date ? nextKev.slaDue.toISOString() : nextKev.slaDue,
+          riskScore: (nextKev as any).riskScore ?? null,
+        } : null,
+      };
+    } catch (e) { console.warn('[report/summary] fleet counts failed', String(e).slice(0, 120)); }
+  } else {
+    const nowTs = Date.now();
+    const sev = { critical: 0, high: 0, medium: 0, low: 0 };
+    let fKev = 0, fCrit = 0, fOver = 0;
+    for (const f of findings) {
+      const r = Number(f?.riskScore ?? 0);
+      if (r >= 90) { sev.critical++; fCrit++; } else if (r >= 70) sev.high++; else if (r >= 40) sev.medium++; else sev.low++;
+      if (f?.vulnerability?.kev) fKev++;
+      if (f?.slaDue && new Date(f.slaDue).getTime() < nowTs && !FLEET_CLOSED.includes(f.status)) fOver++;
+    }
+    const openKev = findings
+      .filter((f: any) => f?.vulnerability?.kev && f?.slaDue && !FLEET_CLOSED.includes(f.status))
+      .sort((a: any, b: any) => new Date(a.slaDue).getTime() - new Date(b.slaDue).getTime())[0];
+    fleet = {
+      total: findings.length, kev: fKev, critical: fCrit, overdue: fOver,
+      severity: sev,
+      nextKev: openKev ? {
+        id: openKev.id, cveId: openKev.vulnerability?.cveId || null, description: openKev.vulnerability?.description || null,
+        deviceId: openKev.deviceId, hostname: openKev.hostname || openKev.device?.hostname || null,
+        slaDue: openKev.slaDue, riskScore: openKev.riskScore ?? null,
+      } : null,
+    };
+  }
   const totalFindings = findings.length;
   const kevCount = findings.filter((f: any) => f.vulnerability?.kev).length;
   const critical = findings.filter((f: any) => f.riskScore >= 90).length;
@@ -262,7 +323,7 @@ async function computeSummaryData(period: string = '30d', limitRaw?: unknown) {
       trend,
       burndown,
       devices: { total: deviceCount, online, offline, coverage },
-      findings: { total: totalFindings, critical, kev: kevCount, overdue: overdueCount, fixed7d, criticalOpen, criticalFixed, reappeared, nonConformes },
+      findings: { total: totalFindings, critical, kev: kevCount, overdue: overdueCount, fixed7d, criticalOpen, criticalFixed, reappeared, nonConformes, fleet },
       remediation: {
         pendingApproval,
         scheduled,
@@ -309,7 +370,7 @@ export async function persistComplianceSnapshot(period: string = '30d') {
       cisScore: metrics.compliance.cisScore,
       slaCompliance: metrics.compliance.slaCompliance,
       totalDevices: metrics.devices.total,
-      totalFindings: metrics.findings.total,
+      totalFindings: metrics.findings.fleet?.total ?? metrics.findings.total,
       fixedCount: metrics.findings.fixed7d || metrics.findings.criticalFixed || 0,
       generatedAt: new Date(),
     };

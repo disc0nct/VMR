@@ -187,14 +187,23 @@ export function RiskBurndown({ trends, burndown }: { trends?: any; burndown?: an
   );
 }
 
-export function KevCountdown({ findings, hostById }: { findings?: any[]; hostById?: Record<string, string> }) {
+export function KevCountdown({ findings, hostById, nextKev }: { findings?: any[]; hostById?: Record<string, string>; nextKev?: { id?: string; cveId?: string | null; description?: string | null; deviceId?: string; hostname?: string | null; slaDue?: string | null; riskScore?: number | null } | null }) {
   // Mount gate: the countdown derives from wall-clock `new Date()`, which
   // always differs between SSR prerender and client hydration (React #418).
   // Render a stable placeholder first, tick after mount.
   const [mounted, setMounted] = useState(false);
   useEffect(() => { setMounted(true); }, []);
-  // Real KEV countdown from earliest KEV SLA
-  const kev = (findings || []).filter((f: any) => f.vulnerability?.kev).sort((a: any, b: any) => new Date(a.slaDue).getTime() - new Date(b.slaDue).getTime())[0];
+  // Real KEV countdown from earliest KEV SLA. Prefer the exact fleet-wide
+  // pointer from /reports/summary (nextKev); fall back to the loaded slice.
+  const sliceKev = (findings || []).filter((f: any) => f.vulnerability?.kev).sort((a: any, b: any) => new Date(a.slaDue).getTime() - new Date(b.slaDue).getTime())[0];
+  const kev = nextKev !== undefined ? (nextKev ? {
+    vulnerability: { cveId: nextKev.cveId, description: nextKev.description },
+    deviceId: nextKev.deviceId,
+    hostname: nextKev.hostname || undefined,
+    device: nextKev.hostname ? { hostname: nextKev.hostname } : undefined,
+    slaDue: nextKev.slaDue,
+    riskScore: nextKev.riskScore,
+  } : null) : (sliceKev || null);
   if (!kev) {
     return (
       <Card>
@@ -327,22 +336,31 @@ export function EvidenceDiff({ evidence, preHash, postHash, preJson, postJson, a
   return <EvidenceDiffShared evidence={evidence} preHash={preHash} postHash={postHash} preJson={preJson} postJson={postJson} attestationSig={attestationSig} hashValid={hashValid} taskId={ev.taskId} hostname={hostname || ev.hostname} />;
 }
 
-export function SeverityMix({ findings }: { findings?: any[] }) {
+export function SeverityMix({ findings, total: totalProp, severity }: { findings?: any[]; total?: number; severity?: { critical: number; high: number; medium: number; low: number } }) {
   const router = useRouter();
-  const bands = [
+  // Prefer exact fleet-wide buckets from /reports/summary when provided;
+  // otherwise fall back to counting the loaded slice (memory mode).
+  const bands = severity ? [
+    { name: "Critical", count: severity.critical, fill: "var(--danger)" },
+    { name: "High", count: severity.high, fill: "var(--warning)" },
+    { name: "Medium", count: severity.medium, fill: "var(--accent)" },
+    { name: "Low", count: severity.low, fill: "var(--text-muted)" },
+  ] : [
     { name: "Critical", count: 0, fill: "var(--danger)" },
     { name: "High", count: 0, fill: "var(--warning)" },
     { name: "Medium", count: 0, fill: "var(--accent)" },
     { name: "Low", count: 0, fill: "var(--text-muted)" },
   ];
-  for (const f of findings || []) {
-    const r = Number(f?.riskScore ?? 0);
-    if (r >= 90) bands[0].count++;
-    else if (r >= 70) bands[1].count++;
-    else if (r >= 40) bands[2].count++;
-    else bands[3].count++;
+  if (!severity) {
+    for (const f of findings || []) {
+      const r = Number(f?.riskScore ?? 0);
+      if (r >= 90) bands[0].count++;
+      else if (r >= 70) bands[1].count++;
+      else if (r >= 40) bands[2].count++;
+      else bands[3].count++;
+    }
   }
-  const total = bands.reduce((n, b) => n + b.count, 0);
+  const total = totalProp ?? bands.reduce((n, b) => n + b.count, 0);
   return (
     <Card className="h-full">
       <Card.Header className="flex flex-row items-center justify-between gap-2">
