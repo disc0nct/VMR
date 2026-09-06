@@ -1469,6 +1469,15 @@ func execWindows(dataDir string, action, pkg, kb, name, svc, regKey, regValue, r
 			if note != "" {
 				out = out + "\n" + note
 			}
+			// Cleanup: remove the staged .msu after successful install (exit 0
+			// or 3010). Only files inside the agent's data dir are touched —
+			// external msuPath files are left for the operator.
+			if code == 0 || code == 3010 {
+				if strings.EqualFold(filepath.Dir(msu), dataDir) {
+					os.Remove(msu)
+					out = out + "\nstaged msu cleaned up"
+				}
+			}
 			return out, norm
 		}
 		if msuPath != "" {
