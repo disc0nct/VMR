@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useMemo, useState, Suspense } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { Chip, ListBox, Select, Skeleton, Table } from "@heroui/react";
+import { Chip, ListBox, Select, Skeleton, Table, Tooltip } from "@heroui/react";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Button, Card, EmptyState, Meter, Stat } from "../../components/ui";
 import { useAuth, authHeaders } from "../../components/auth";
@@ -318,7 +318,12 @@ export default function EolPage() {
                   {canApprove ? (
                     <Button variant="primary" loading={approvePendingId === e.id} disabled={approvePendingId !== null} onClick={() => handleApprove(e)}>Approve</Button>
                   ) : (
-                    <span title="Requires Operator+ to approve"><Button variant="ghost" disabled>Approve</Button></span>
+                    <Tooltip>
+                      <Tooltip.Trigger>
+                        <span><Button variant="ghost" disabled>Approve</Button></span>
+                      </Tooltip.Trigger>
+                      <Tooltip.Content>Requires Operator+ to approve</Tooltip.Content>
+                    </Tooltip>
                   )}
                 </div>
               ))}
@@ -363,7 +368,14 @@ export default function EolPage() {
                 </ListBox>
               </Select.Popover>
             </Select>
-            <Button variant="secondary" size="sm" onClick={exportCsv} disabled={loading || rows.length === 0} title="Download the inventory table as CSV">Export CSV</Button>
+            <Tooltip>
+              <Tooltip.Trigger>
+                <span>
+                  <Button variant="secondary" size="sm" onClick={exportCsv} disabled={loading || rows.length === 0}>Export CSV</Button>
+                </span>
+              </Tooltip.Trigger>
+              <Tooltip.Content>Download the inventory table as CSV</Tooltip.Content>
+            </Tooltip>
             <Button variant="secondary" size="sm" loading={refreshing} onClick={() => loadAll(true)}>Refresh</Button>
             </>
           }
@@ -414,9 +426,14 @@ export default function EolPage() {
                             {typeof lc.daysSinceEol === "number" && EOL_DATE_STATES.includes(lc.state) ? lc.daysSinceEol : "—"}
                           </Table.Cell>
                           <Table.Cell>
-                            <Link href={`/findings?deviceId=${d.id}&kev=true`} className="text-xs text-accent hover:underline whitespace-nowrap" title="Open this host's known-exploited findings">
-                              View KEV findings
-                            </Link>
+                            <Tooltip>
+                              <Tooltip.Trigger>
+                                <Link href={`/findings?deviceId=${d.id}&kev=true`} className="text-xs text-accent hover:underline whitespace-nowrap">
+                                  View KEV findings
+                                </Link>
+                              </Tooltip.Trigger>
+                              <Tooltip.Content>Open this host&apos;s known-exploited findings</Tooltip.Content>
+                            </Tooltip>
                           </Table.Cell>
                           <Table.Cell>
                             {exc ? (
@@ -427,7 +444,12 @@ export default function EolPage() {
                             ) : canApprove ? (
                               <Button variant="ghost" onClick={() => setModalDevice(d)}>Request</Button>
                             ) : (
-                              <span title="Requires Operator+ to request an exception"><Button variant="ghost" disabled>Request</Button></span>
+                              <Tooltip>
+                                <Tooltip.Trigger>
+                                  <span><Button variant="ghost" disabled>Request</Button></span>
+                                </Tooltip.Trigger>
+                                <Tooltip.Content>Requires Operator+ to request an exception</Tooltip.Content>
+                              </Tooltip>
                             )}
                           </Table.Cell>
                           <Table.Cell><Link href={`/findings?deviceId=${d.id}`} className="text-xs text-accent hover:underline whitespace-nowrap">Findings</Link></Table.Cell>

@@ -7,6 +7,8 @@ import { humanStatus } from "../../components/format";
 import { Pager } from "../../components/pager";
 import { useRole } from "../../components/rbac";
 import {
+  Button as HeroButton,
+  Checkbox,
   Chip,
   Input,
   Label,
@@ -17,6 +19,7 @@ import {
   Tabs,
   TextArea,
   TextField,
+  Tooltip,
 } from "@heroui/react";
 const API = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1").replace(/\/$/, "");
 
@@ -309,23 +312,28 @@ export default function RemediationsPage() {
           title="Queue"
           actions={
             <div className="flex items-center gap-3 flex-wrap">
-              <span className="flex items-center gap-2" title={canAutoRem ? "Toggle global auto-remediation (also on Policies)" : `Requires SuperAdmin — you are ${role || "not signed in"}`}>
-                <span className="mono text-2xs uppercase tracking-wide text-text-muted">auto-remediation</span>
-                <Chip color={autoRem ? "success" : "default"} variant="soft" size="sm" className="font-mono text-2xs">{autoRemLoading ? "…" : autoRem ? "ON" : "OFF"}</Chip>
-                <Switch
-                  isSelected={autoRem}
-                  onChange={() => toggleAutoRem()}
-                  isDisabled={autoRemLoading || !canAutoRem}
-                  aria-label="Toggle auto-remediation"
-                  size="sm"
-                >
-                  <Switch.Content>
-                    <Switch.Control>
-                      <Switch.Thumb />
-                    </Switch.Control>
-                  </Switch.Content>
-                </Switch>
-              </span>
+              <Tooltip>
+                <Tooltip.Trigger>
+                  <span className="flex items-center gap-2">
+                    <span className="mono text-2xs uppercase tracking-wide text-text-muted">auto-remediation</span>
+                    <Chip color={autoRem ? "success" : "default"} variant="soft" size="sm" className="font-mono text-2xs">{autoRemLoading ? "…" : autoRem ? "ON" : "OFF"}</Chip>
+                    <Switch
+                      isSelected={autoRem}
+                      onChange={() => toggleAutoRem()}
+                      isDisabled={autoRemLoading || !canAutoRem}
+                      aria-label="Toggle auto-remediation"
+                      size="sm"
+                    >
+                      <Switch.Content>
+                        <Switch.Control>
+                          <Switch.Thumb />
+                        </Switch.Control>
+                      </Switch.Content>
+                    </Switch>
+                  </span>
+                </Tooltip.Trigger>
+                <Tooltip.Content>{canAutoRem ? "Toggle global auto-remediation (also on Policies)" : `Requires SuperAdmin — you are ${role || "not signed in"}`}</Tooltip.Content>
+              </Tooltip>
               <Button variant="secondary" size="sm" loading={refreshing} onClick={() => load(true)}>Refresh</Button>
             </div>
           }
@@ -373,22 +381,33 @@ export default function RemediationsPage() {
                     <Button variant="danger" onClick={() => setBulkDeleteOpen(true)}>Delete</Button>
                   </>
                 ) : (
-                  <span title="Requires Operator role for bulk actions" className="mono text-2xs text-text-muted">Bulk actions need Operator role</span>
+                  <span className="mono text-2xs text-text-muted">Bulk actions need Operator role</span>
                 )}
-                <button onClick={() => setSelected(new Set())} className="mono text-2xs text-text-muted hover:text-text-primary underline">Clear</button>
+                <Button variant="ghost" size="sm" className="h-auto px-1 underline" onPress={() => setSelected(new Set())}>Clear</Button>
               </div>
             )}
             <Table variant="secondary">
               <Table.ScrollContainer className="max-h-[600px] overflow-auto">
-                <Table.Content aria-label="Remediation tasks" className="min-w-[1100px]">
+                  <Table.Content aria-label="Remediation tasks" className="min-w-[1100px]"
+                    selectionMode="multiple"
+                    selectedKeys={selected}
+                    onSelectionChange={(keys) => {
+                      // Bridge RAC selection to our page-scoped Set: replace the
+                      // ids of rows currently rendered, keep cross-page picks.
+                      setSelected(prev => {
+                        const next = new Set(prev);
+                        paged.forEach((t: any) => next.delete(t.id));
+                        if (keys === "all") paged.forEach((t: any) => next.add(t.id));
+                        else keys.forEach(k => next.add(String(k)));
+                        return next;
+                      });
+                    }}
+                  >
                   <Table.Header className="sticky top-0 z-10 bg-surface">
                     <Table.Column className="w-10">
-                      <input type="checkbox" aria-label="Select all on page" checked={paged.length > 0 && paged.every((t: any) => selected.has(t.id))} onChange={(e) => {
-                        const next = new Set(selected);
-                        if (e.target.checked) paged.forEach((t: any) => next.add(t.id));
-                        else paged.forEach((t: any) => next.delete(t.id));
-                        setSelected(next);
-                      }} />
+                      <Checkbox slot="selection" aria-label="Select all on page">
+                        <Checkbox.Content><Checkbox.Control><Checkbox.Indicator /></Checkbox.Control></Checkbox.Content>
+                      </Checkbox>
                     </Table.Column>
                     <Table.Column isRowHeader>Status</Table.Column>
                     <Table.Column>Action</Table.Column>
@@ -417,23 +436,31 @@ export default function RemediationsPage() {
                       const silentOver60 = (t.status === "dispatched" || t.status === "executing") && silentSecs > 60;
                       const rows = [
                         <Table.Row key={t.id} id={t.id} className={`hover:bg-surface-hover ${selected.has(t.id) ? "bg-accent/5" : ""}`}>
-                          <Table.Cell><input type="checkbox" aria-label={`Select task ${t.id}`} checked={selected.has(t.id)} onChange={(e) => {
-                            const next = new Set(selected);
-                            if (e.target.checked) next.add(t.id); else next.delete(t.id);
-                            setSelected(next);
-                          }} /></Table.Cell>
+                          <Table.Cell><Checkbox slot="selection" aria-label={`Select task ${t.id}`}>
+                            <Checkbox.Content><Checkbox.Control><Checkbox.Indicator /></Checkbox.Control></Checkbox.Content>
+                          </Checkbox></Table.Cell>
                           <Table.Cell>
                             {hasResult ? (
-                              <button onClick={() => setExpanded(open ? null : t.id)} className="flex items-center gap-1.5" title="Toggle details">
+                              <span className="flex items-center gap-1.5">
                                 <Chip color={STATUS_CHIP[t.status] || "default"} variant="soft" size="sm" className="font-mono text-2xs">{statusLabel}</Chip>
-                                <span className="mono text-2xs text-text-muted">{open ? "▾" : "▸"}</span>
-                              </button>
+                                <Tooltip>
+                                  <Tooltip.Trigger>
+                                    <HeroButton isIconOnly variant="ghost" size="sm" aria-label="Toggle details" onPress={() => setExpanded(open ? null : t.id)}>{open ? "▾" : "▸"}</HeroButton>
+                                  </Tooltip.Trigger>
+                                  <Tooltip.Content>Toggle details</Tooltip.Content>
+                                </Tooltip>
+                              </span>
                             ) : (
                               <Chip color={STATUS_CHIP[t.status] || "default"} variant="soft" size="sm" className="font-mono text-2xs">{statusLabel}</Chip>
                             )}
                           </Table.Cell>
                           <Table.Cell className="mono text-xs text-text-primary">{t.action.replace(/_/g, " ")}</Table.Cell>
-                          <Table.Cell className="mono text-2xs text-text-secondary max-w-[180px]"><span className="block truncate" title={String(target)}>{target}</span></Table.Cell>
+                          <Table.Cell className="mono text-2xs text-text-secondary max-w-[180px]">
+                            <Tooltip>
+                              <Tooltip.Trigger><span className="block truncate">{target}</span></Tooltip.Trigger>
+                              <Tooltip.Content>{String(target)}</Tooltip.Content>
+                            </Tooltip>
+                          </Table.Cell>
                           <Table.Cell className="mono text-2xs whitespace-nowrap">{cve ? <Link href={`/findings?q=${cve}`} className="text-accent hover:underline">{cve}</Link> : <span className="text-text-muted">—</span>}</Table.Cell>
                           <Table.Cell className="mono text-2xs whitespace-nowrap">{t.deviceId ? <Link href={`/devices/${t.deviceId}`} className="text-accent hover:underline">{deviceName[t.deviceId] || String(t.deviceId).slice(-8)}</Link> : "—"}</Table.Cell>
                           <Table.Cell className="mono text-2xs text-text-muted whitespace-nowrap">{t.createdAt ? new Date(t.createdAt).toLocaleString() : "—"}</Table.Cell>
@@ -442,22 +469,46 @@ export default function RemediationsPage() {
                               {!canAct ? (
                                 t.status === "pending_approval" ? (
                                   <>
-                                    <span title="Requires Operator role to approve" className="opacity-50"><Button variant="ghost" disabled>Approve</Button></span>
-                                    <span title="Requires Operator role to reject" className="opacity-50"><Button variant="ghost" disabled>Reject</Button></span>
+                                    <Tooltip>
+                                      <Tooltip.Trigger><span className="opacity-50"><Button variant="ghost" disabled>Approve</Button></span></Tooltip.Trigger>
+                                      <Tooltip.Content>Requires Operator role to approve</Tooltip.Content>
+                                    </Tooltip>
+                                    <Tooltip>
+                                      <Tooltip.Trigger><span className="opacity-50"><Button variant="ghost" disabled>Reject</Button></span></Tooltip.Trigger>
+                                      <Tooltip.Content>Requires Operator role to reject</Tooltip.Content>
+                                    </Tooltip>
                                   </>
                                 ) : t.status === "scheduled" ? (
-                                  <span title="Requires Operator role to dispatch" className="opacity-50"><Button variant="ghost" disabled>Dispatch now</Button></span>
+                                  <Tooltip>
+                                    <Tooltip.Trigger><span className="opacity-50"><Button variant="ghost" disabled>Dispatch now</Button></span></Tooltip.Trigger>
+                                    <Tooltip.Content>Requires Operator role to dispatch</Tooltip.Content>
+                                  </Tooltip>
                                 ) : t.status === "success" ? (
                                   <>
-                                    <span title="Requires Operator role to verify" className="opacity-50"><Button variant="primary" disabled>Verify</Button></span>
-                                    <span title="Requires Operator role to roll back" className="opacity-50"><Button variant="ghost" disabled>Rollback</Button></span>
+                                    <Tooltip>
+                                      <Tooltip.Trigger><span className="opacity-50"><Button variant="primary" disabled>Verify</Button></span></Tooltip.Trigger>
+                                      <Tooltip.Content>Requires Operator role to verify</Tooltip.Content>
+                                    </Tooltip>
+                                    <Tooltip>
+                                      <Tooltip.Trigger><span className="opacity-50"><Button variant="ghost" disabled>Rollback</Button></span></Tooltip.Trigger>
+                                      <Tooltip.Content>Requires Operator role to roll back</Tooltip.Content>
+                                    </Tooltip>
                                   </>
                                 ) : (t.status === "verified" || t.status === "failed") ? (
-                                  <span title="Requires Operator role to roll back" className="opacity-50"><Button variant="ghost" disabled>Rollback</Button></span>
+                                  <Tooltip>
+                                    <Tooltip.Trigger><span className="opacity-50"><Button variant="ghost" disabled>Rollback</Button></span></Tooltip.Trigger>
+                                    <Tooltip.Content>Requires Operator role to roll back</Tooltip.Content>
+                                  </Tooltip>
                                 ) : silentOver60 ? (
-                                  <span title="Requires Operator role to dispatch" className="opacity-50"><Button variant="ghost" disabled>Retry dispatch</Button></span>
+                                  <Tooltip>
+                                    <Tooltip.Trigger><span className="opacity-50"><Button variant="ghost" disabled>Retry dispatch</Button></span></Tooltip.Trigger>
+                                    <Tooltip.Content>Requires Operator role to dispatch</Tooltip.Content>
+                                  </Tooltip>
                                 ) : (
-                                  <span title="Requires Operator role" className="opacity-50"><Button variant="ghost" disabled>Approve</Button></span>
+                                  <Tooltip>
+                                    <Tooltip.Trigger><span className="opacity-50"><Button variant="ghost" disabled>Approve</Button></span></Tooltip.Trigger>
+                                    <Tooltip.Content>Requires Operator role</Tooltip.Content>
+                                  </Tooltip>
                                 )
                               ) : t.status === "pending_approval" ? (
                                 <>
@@ -470,7 +521,12 @@ export default function RemediationsPage() {
                                 silentOver60 ? (
                                   <span className="flex items-center gap-1.5">
                                     <span className="mono text-2xs text-vermilion self-center">agent silent &gt;60s</span>
-                                    <Button variant="secondary" loading={busyId === t.id + "schedule"} onClick={() => act(t.id, "schedule", { windowId: "immediate" })} title="Re-dispatch immediately">Retry dispatch</Button>
+                                    <Tooltip>
+                                      <Tooltip.Trigger>
+                                        <Button variant="secondary" loading={busyId === t.id + "schedule"} onClick={() => act(t.id, "schedule", { windowId: "immediate" })}>Retry dispatch</Button>
+                                      </Tooltip.Trigger>
+                                      <Tooltip.Content>Re-dispatch immediately</Tooltip.Content>
+                                    </Tooltip>
                                   </span>
                                 ) : (
                                   <span className="mono text-2xs text-text-muted self-center">waiting for agent (≤60s)</span>

@@ -1,4 +1,5 @@
 "use client";
+import { Accordion, Tooltip } from "@heroui/react";
 import { humanAction, timeAgo, shortHash, fmtDateTime } from "./format";
 
 export interface EvidenceDiffProps {
@@ -125,8 +126,22 @@ export function EvidenceDiff(props: EvidenceDiffProps) {
           <div className="flex gap-2"><dt className="text-text-muted w-20 shrink-0">Package</dt><dd className="mono text-text-primary">{pkgName ? String(pkgName) : "—"}</dd></div>
           <div className="flex gap-2"><dt className="text-text-muted w-20 shrink-0">Version</dt><dd className="mono text-text-primary">{verBefore != null || verAfter != null ? `${verBefore ?? "—"} → ${verAfter ?? "—"}` : "—"}</dd></div>
           <div className="flex gap-2"><dt className="text-text-muted w-20 shrink-0">CVE</dt><dd className="mono text-text-primary">{cve ? String(cve) : "—"}</dd></div>
-          <div className="flex gap-2"><dt className="text-text-muted w-20 shrink-0">Checked</dt><dd className="text-text-secondary" title={checkedAt ? fmtDateTime(checkedAt) : "—"}>{checkedAt ? timeAgo(checkedAt) : "—"}</dd></div>
-          <div className="flex gap-2"><dt className="text-text-muted w-20 shrink-0">Method</dt><dd className="text-text-secondary" title={method ? String(method) : "—"}>{method ? humanAction(String(method)) : "—"}</dd></div>
+          <div className="flex gap-2"><dt className="text-text-muted w-20 shrink-0">Checked</dt>
+            <dd className="text-text-secondary">
+              <Tooltip>
+                <Tooltip.Trigger><span>{checkedAt ? timeAgo(checkedAt) : "—"}</span></Tooltip.Trigger>
+                <Tooltip.Content>{checkedAt ? fmtDateTime(checkedAt) : "—"}</Tooltip.Content>
+              </Tooltip>
+            </dd>
+          </div>
+          <div className="flex gap-2"><dt className="text-text-muted w-20 shrink-0">Method</dt>
+            <dd className="text-text-secondary">
+              <Tooltip>
+                <Tooltip.Trigger><span>{method ? humanAction(String(method)) : "—"}</span></Tooltip.Trigger>
+                <Tooltip.Content>{method ? String(method) : "—"}</Tooltip.Content>
+              </Tooltip>
+            </dd>
+          </div>
           <div className="flex gap-2"><dt className="text-text-muted w-20 shrink-0">State</dt><dd className="mono text-text-secondary">{changed ? "changed" : "unchanged"}</dd></div>
         </dl>
       </div>
@@ -135,25 +150,43 @@ export function EvidenceDiff(props: EvidenceDiffProps) {
       <div className="mt-3 grid grid-cols-1 md:grid-cols-2 gap-2 mono text-xs">
         <div className="rounded bg-bg-app border border-[var(--border-default)] p-2">
           <div className="text-text-muted text-2xs">BEFORE</div>
-          <div className="mt-1 break-all text-text-primary" title={prePath ? String(prePath) : "—"}>{prePath ? shortHash(String(prePath)) : "—"}</div>
+          <Tooltip>
+            <Tooltip.Trigger><span className="mt-1 break-all text-text-primary block">{prePath ? shortHash(String(prePath)) : "—"}</span></Tooltip.Trigger>
+            <Tooltip.Content>{prePath ? String(prePath) : "—"}</Tooltip.Content>
+          </Tooltip>
         </div>
         <div className={`rounded bg-bg-app border p-2 ${valid ? "border-accent/30" : "border-vermilion/30"}`}>
           <div className={`text-2xs ${valid ? "text-accent" : "text-vermilion"}`}>AFTER</div>
-          <div className="mt-1 break-all text-text-primary" title={postPath ? String(postPath) : "—"}>{postPath ? shortHash(String(postPath)) : "—"}</div>
+          <Tooltip>
+            <Tooltip.Trigger><span className="mt-1 break-all text-text-primary block">{postPath ? shortHash(String(postPath)) : "—"}</span></Tooltip.Trigger>
+            <Tooltip.Content>{postPath ? String(postPath) : "—"}</Tooltip.Content>
+          </Tooltip>
         </div>
       </div>
-      <div className="mono text-[11px] text-text-muted mt-2 break-all" title={attestationSig ? String(attestationSig) : "—"}>
-        Attestation: {sigLabel}
-      </div>
+      <Tooltip>
+        <Tooltip.Trigger><span className="mono text-[11px] text-text-muted mt-2 break-all block">Attestation: {sigStr ? shortHash(sigStr, 24) : sigLabel}</span></Tooltip.Trigger>
+        <Tooltip.Content>{attestationSig ? String(attestationSig) : "—"}</Tooltip.Content>
+      </Tooltip>
 
       {/* Raw JSON, collapsed by default */}
-      <details className="mt-3">
-        <summary className="cursor-pointer text-xs font-medium text-text-secondary">Technical details</summary>
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-2 mt-2">
-          <pre className="mono text-2xs bg-[var(--bg-code)] border border-[var(--border-default)] rounded p-2 overflow-auto max-h-[160px]">{preJson ? JSON.stringify(preJson, null, 2) : "—"}</pre>
-          <pre className="mono text-2xs bg-[var(--bg-code)] border border-[var(--border-default)] rounded p-2 overflow-auto max-h-[160px]">{postJson ? JSON.stringify(postJson, null, 2) : "—"}</pre>
-        </div>
-      </details>
+      <Accordion className="mt-3" hideSeparator>
+        <Accordion.Item id="technical-details">
+          <Accordion.Heading>
+            <Accordion.Trigger className="cursor-pointer text-xs font-medium text-text-secondary">
+              Technical details
+              <Accordion.Indicator />
+            </Accordion.Trigger>
+          </Accordion.Heading>
+          <Accordion.Panel>
+            <Accordion.Body>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2 mt-2">
+                <pre className="mono text-2xs bg-[var(--bg-code)] border border-[var(--border-default)] rounded p-2 overflow-auto max-h-[160px]">{preJson ? JSON.stringify(preJson, null, 2) : "—"}</pre>
+                <pre className="mono text-2xs bg-[var(--bg-code)] border border-[var(--border-default)] rounded p-2 overflow-auto max-h-[160px]">{postJson ? JSON.stringify(postJson, null, 2) : "—"}</pre>
+              </div>
+            </Accordion.Body>
+          </Accordion.Panel>
+        </Accordion.Item>
+      </Accordion>
     </div>
   );
 }

@@ -1,5 +1,6 @@
 "use client";
 import { useState } from "react";
+import { CloseButton, Tooltip } from "@heroui/react";
 import { Button } from "./ui";
 
 const API = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1").replace(/\/$/, "");
@@ -58,15 +59,20 @@ export function DeleteDeviceButton({
 
   return (
     <>
-      <Button variant="ghost" onClick={() => { setOpen(true); setMsg(""); setDone(null); }} title={`Remove ${hostname}`}>
-        {compact ? "Remove" : "🗑 Remove device"}
-      </Button>
+      <Tooltip>
+        <Tooltip.Trigger>
+          <Button variant="ghost" onClick={() => { setOpen(true); setMsg(""); setDone(null); }}>
+            {compact ? "Remove" : "🗑 Remove device"}
+          </Button>
+        </Tooltip.Trigger>
+        <Tooltip.Content>Remove {hostname}</Tooltip.Content>
+      </Tooltip>
       {open && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onClick={() => !busy && setOpen(false)}>
           <div onClick={e => e.stopPropagation()} className="bg-surface border border-[var(--border-default)] rounded-lg w-full max-w-md p-4 space-y-3" role="dialog" aria-label="Remove device">
             <div className="flex justify-between items-center">
               <h3 className="font-semibold text-text-primary">Remove {hostname}?</h3>
-              <button onClick={() => !busy && setOpen(false)} className="text-text-muted hover:text-text-primary" aria-label="Close">✕</button>
+              <CloseButton aria-label="Close" onPress={() => !busy && setOpen(false)} />
             </div>
             {done?.status === "uninstall_pending" ? (
               <div className="text-xs text-text-secondary space-y-2">
@@ -90,9 +96,14 @@ export function DeleteDeviceButton({
                 {msg && <div className="text-xs text-vermilion">{msg}</div>}
                 <div className="flex justify-end gap-2 flex-wrap">
                   {online && (
-                    <Button variant="secondary" loading={busy} onClick={() => doDelete(true)} title="Delete now without waiting for the agent">
-                      Force delete now
-                    </Button>
+                    <Tooltip>
+                      <Tooltip.Trigger>
+                        <Button variant="secondary" loading={busy} onClick={() => doDelete(true)}>
+                          Force delete now
+                        </Button>
+                      </Tooltip.Trigger>
+                      <Tooltip.Content>Delete now without waiting for the agent</Tooltip.Content>
+                    </Tooltip>
                   )}
                   <Button variant="secondary" onClick={() => setOpen(false)} disabled={busy}>Cancel</Button>
                   <Button variant="danger" loading={busy} onClick={() => doDelete(false)}>

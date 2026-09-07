@@ -180,10 +180,9 @@ export function CopyButton({ text, label = "Copy" }: { text: string; label?: str
     setTimeout(() => setState("idle"), 1500);
   }
   return (
-    <button onClick={copy}
-      className="text-xs text-accent hover:underline">
+    <Button variant="ghost" size="sm" className="h-auto px-1" onPress={copy}>
       {state === "ok" ? "Copied ✓" : state === "fail" ? "Copy failed" : label}
-    </button>
+    </Button>
   );
 }
 

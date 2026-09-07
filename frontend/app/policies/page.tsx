@@ -11,10 +11,12 @@ import {
   ListBox,
   Modal,
   Select,
+  Slider,
   Switch,
   Table,
   TextArea,
   TextField,
+  Tooltip,
 } from "@heroui/react";
 
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
@@ -194,7 +196,13 @@ export default function PoliciesPage() {
                     <label className="text-xs font-medium text-text-primary">Risk threshold <span className="mono text-accent ml-1">{riskThreshold}</span></label>
                     <span className="text-2xs text-text-muted">Auto-remediate only when risk ≥ threshold; KEV double-approval uses same threshold</span>
                   </div>
-                  <input type="range" min={0} max={100} value={riskThreshold} onChange={e=> setRiskThreshold(parseInt(e.target.value,10))} className="w-full mt-1 accent-teal-600" />
+                  <Slider aria-label="Risk threshold" minValue={0} maxValue={100} step={1} value={riskThreshold}
+                    onChange={(v) => setRiskThreshold(Array.isArray(v) ? v[0] : v)} className="w-full mt-1">
+                    <Slider.Track>
+                      <Slider.Fill />
+                      <Slider.Thumb />
+                    </Slider.Track>
+                  </Slider>
                   <div className="flex justify-between mono text-2xs text-text-muted"><span>0</span><span>50</span><span>100 (critical)</span></div>
                 </div>
                 <div className="mono text-2xs text-text-muted">JSON below syncs automatically — checkbox & slider are the source of truth for these two fields.</div>
@@ -207,9 +215,14 @@ export default function PoliciesPage() {
               <TextArea rows={6} className={`w-full mono text-xs ${configError ? "border-danger" : ""}`} />
             </TextField>
             {configError && <div className="text-xs text-danger">JSON error: {configError}</div>}
-            <span title={canCreate ? "Create a new policy" : `Requires Operator role — you are ${roleLabel}`}>
-              <Button variant="primary" loading={creating} disabled={!!configError || !canCreate} type="submit">Create policy</Button>
-            </span>
+            <Tooltip>
+              <Tooltip.Trigger>
+                <span>
+                  <Button variant="primary" loading={creating} disabled={!!configError || !canCreate} type="submit">Create policy</Button>
+                </span>
+              </Tooltip.Trigger>
+              <Tooltip.Content>{canCreate ? "Create a new policy" : `Requires Operator role — you are ${roleLabel}`}</Tooltip.Content>
+            </Tooltip>
             {!canCreate && <span className="text-2xs text-text-muted ml-2">Requires Operator role — you are {roleLabel}.</span>}
             {msg && <span className="text-xs text-accent ml-2">{msg}</span>}
           </form>
@@ -237,12 +250,16 @@ export default function PoliciesPage() {
                         <Table.Cell><span className="mono text-text-secondary whitespace-nowrap">{{ scan_freq: "Scan frequency", sla: "SLA", auto_remediate: "Auto remediation", maintenance_window: "Maintenance window", exclusion: "Exclusion" }[String(p.type)] || String(p.type).replace(/_/g, " ")}</span></Table.Cell>
                         <Table.Cell><span className="text-text-primary font-medium">{p.name}</span></Table.Cell>
                         <Table.Cell>
-                          <span className="block truncate mono text-2xs text-text-muted max-w-[250px]" title={JSON.stringify(p.configJson)}>{JSON.stringify(p.configJson)}</span>
+                          <span className="block truncate mono text-2xs text-text-muted max-w-[250px]">{JSON.stringify(p.configJson)}</span>
                         </Table.Cell>
                         <Table.Cell>
-                          {canCreate ? <button onClick={() => toggle(p)} className={`px-2 py-0.5 rounded text-2xs font-mono ${p.enabled ? "bg-accent/10 text-accent" : "bg-[var(--bg-code)] text-text-muted"}`}>{p.enabled ? "ON" : "OFF"}</button> : <span title={`Requires Operator role — you are ${roleLabel}`}><button disabled className={`px-2 py-0.5 rounded text-2xs font-mono cursor-not-allowed opacity-50 ${p.enabled ? "bg-accent/10 text-accent" : "bg-[var(--bg-code)] text-text-muted"}`}>{p.enabled ? "ON" : "OFF"}</button></span>}
+                          {canCreate ? <Switch isSelected={p.enabled} onChange={() => toggle(p)} isDisabled={!canCreate} aria-label={`Toggle policy ${p.name}`} size="sm">
+                            <Switch.Content><Switch.Control><Switch.Thumb /></Switch.Control></Switch.Content>
+                          </Switch> : <Tooltip><Tooltip.Trigger><span><Switch isSelected={p.enabled} onChange={() => toggle(p)} isDisabled={!canCreate} aria-label={`Toggle policy ${p.name}`} size="sm">
+                            <Switch.Content><Switch.Control><Switch.Thumb /></Switch.Control></Switch.Content>
+                          </Switch></span></Tooltip.Trigger><Tooltip.Content>{`Requires Operator role — you are ${roleLabel}`}</Tooltip.Content></Tooltip>}
                         </Table.Cell>
-                        <Table.Cell>{canDelete ? <Button variant="ghost" onClick={() => setPendingDelete({ id: p.id, name: p.name })} className="!text-danger">Delete</Button> : <span title={`Requires SuperAdmin role — you are ${roleLabel}`}><Button variant="ghost" disabled className="!text-danger">Delete</Button></span>}</Table.Cell>
+                        <Table.Cell>{canDelete ? <Button variant="ghost" onClick={() => setPendingDelete({ id: p.id, name: p.name })} className="!text-danger">Delete</Button> : <Tooltip><Tooltip.Trigger><span><Button variant="ghost" disabled className="!text-danger">Delete</Button></span></Tooltip.Trigger><Tooltip.Content>{`Requires SuperAdmin role — you are ${roleLabel}`}</Tooltip.Content></Tooltip>}</Table.Cell>
                       </Table.Row>
                     ))}
                   </Table.Body>

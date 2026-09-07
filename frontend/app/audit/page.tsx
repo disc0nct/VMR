@@ -1,4 +1,4 @@
-"use client";
+﻿"use client";
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Shell, PageHeader, Content } from "../../components/shell";
@@ -7,7 +7,8 @@ import { Pager } from "../../components/pager";
 import { authHeaders } from "../../components/auth";
 import { useRole } from "../../components/rbac";
 import { humanAuditAction, fmtDateTime, timeAgo, shortHash } from "../../components/format";
-import { Chip, Label, SearchField, Skeleton, Table, Tabs } from "@heroui/react";
+import { Button as HeroButton, Calendar, Chip, DateField, DatePicker, Label, SearchField, Skeleton, Table, Tabs, Tooltip } from "@heroui/react";
+import { parseDate } from "@internationalized/date";
 
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
 const PAGE_SIZES = [10, 20, 50, 100];
@@ -28,18 +29,18 @@ function humanKeyLabel(key: string): string {
 }
 
 function humanValueDisplay(v: any): string {
-  if (v === null || v === undefined) return "—";
+  if (v === null || v === undefined) return "â€”";
   if (typeof v === "object") {
     try { return JSON.stringify(v); } catch { return String(v); }
   }
   if (typeof v === "string") {
     const t = v.trim();
-    if (!t) return "—";
-    // Underscores only: they mark enum-style values (pending_approval →
-    // pending approval). Dashes/dots are kept verbatim — hostnames and
+    if (!t) return "â€”";
+    // Underscores only: they mark enum-style values (pending_approval â†’
+    // pending approval). Dashes/dots are kept verbatim â€” hostnames and
     // package versions ("user-virtualbox", "0.6.1-2ubuntu0.20.04.3") must
     // never be re-spaced.
-    return t.replace(/_+/g, " ") || "—";
+    return t.replace(/_+/g, " ") || "â€”";
   }
   return String(v);
 }
@@ -61,7 +62,7 @@ function humanTarget(e: any): string {
   const lower = action.toLowerCase();
   const targetType = String(e?.targetType || "");
   const targetId = e?.targetId != null ? String(e.targetId) : "";
-  const shortId = targetId ? shortHash(targetId, 8) : "—";
+  const shortId = targetId ? shortHash(targetId, 8) : "â€”";
   const afterObj = after && typeof after === "object" ? after as any : null;
   const beforeObj = before && typeof before === "object" ? before as any : null;
   if (lower.startsWith("remediation")) {
@@ -71,7 +72,7 @@ function humanTarget(e: any): string {
     const verb = verbRaw.replace(/_/g, "-").toLowerCase().trim() || "update";
     const cve = afterObj?.cve || beforeObj?.cve || afterObj?.finding?.cve || beforeObj?.finding?.cve || "";
     const idPart = targetId ? `(task ${shortHash(targetId, 7)})` : "";
-    if (cve) return `Remediation ${verb} — ${cve} ${idPart}`.trim();
+    if (cve) return `Remediation ${verb} â€” ${cve} ${idPart}`.trim();
     return `Remediation ${verb} ${idPart}`.trim();
   }
   if (lower.startsWith("finding")) {
@@ -84,7 +85,7 @@ function humanTarget(e: any): string {
   }
   if (lower.startsWith("scan")) {
     const dev = afterObj?.deviceId || beforeObj?.deviceId || afterObj?.device_id || beforeObj?.device_id || afterObj?.hostId || targetId;
-    const short = dev ? shortHash(String(dev), 8) : "—";
+    const short = dev ? shortHash(String(dev), 8) : "â€”";
     return `Scan on ${short}`;
   }
   if (["setting", "policy", "user"].includes(targetType.toLowerCase()) || lower.startsWith("setting") || lower.startsWith("policy") || lower.startsWith("user")) {
@@ -98,11 +99,11 @@ function humanTarget(e: any): string {
 export default function AuditPage() {
   const router = useRouter();
   const { can, loaded } = useRole() as { can: (a: string) => boolean; loaded: boolean };
-  // Viewer (and signed-out) roles lack view_audit — send them back to /.
+  // Viewer (and signed-out) roles lack view_audit â€” send them back to /.
   // Wait for the auth context to load first so authorized users aren't bounced.
   const pageDenied = !!loaded && can("view_audit") === false;
   const [events, setEvents] = useState<any[]>([]);
-  // null = unknown: the backend sometimes omits chainValid — never default-true.
+  // null = unknown: the backend sometimes omits chainValid â€” never default-true.
   const [chainValid, setChainValid] = useState<boolean | null>(null);
   const [filter, setFilter] = useState<string>("");
   const [query, setQuery] = useState<string>("");
@@ -120,9 +121,9 @@ export default function AuditPage() {
     // limit=500 = backend max: the audit list is server-paginated now; fetch the
     // largest window and keep filtering/paging client-side as before.
     const url = filter ? `${API}/audit?${new URLSearchParams({ action: filter, limit: "500" })}` : `${API}/audit?limit=500`;
-    // authHeaders() sends Authorization only when a token exists — public GET still works anon.
+    // authHeaders() sends Authorization only when a token exists â€” public GET still works anon.
     // r.ok check: a 401/500 body must not resolve "successfully" and mask the
-    // error as "No audit events" — throw so the catch sets the error state.
+    // error as "No audit events" â€” throw so the catch sets the error state.
     try {
       const r = await fetch(url, { headers: authHeaders() });
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
@@ -139,7 +140,7 @@ export default function AuditPage() {
   useEffect(() => { load(); }, [filter]);
   useEffect(() => {
     if (!pageDenied) return;
-    try { sessionStorage.setItem("vmr_notice", "Audit trail requires view permission — you were sent back to the dashboard."); } catch {}
+    try { sessionStorage.setItem("vmr_notice", "Audit trail requires view permission â€” you were sent back to the dashboard."); } catch {}
     const t = setTimeout(() => router.replace("/"), 1500);
     return () => clearTimeout(t);
   }, [pageDenied, router]);
@@ -179,7 +180,7 @@ export default function AuditPage() {
   const visible = searched.slice((safePage - 1) * pageSize, safePage * pageSize);
 
   const chainBadge = loading
-    ? <Chip color="default" variant="soft" size="sm" className="font-mono text-2xs">VERIFYING…</Chip>
+    ? <Chip color="default" variant="soft" size="sm" className="font-mono text-2xs">VERIFYINGâ€¦</Chip>
     : loadError
       ? <Chip color="danger" variant="soft" size="sm" className="font-mono text-2xs">UNVERIFIED (load failed)</Chip>
       : chainValid === null
@@ -192,7 +193,7 @@ export default function AuditPage() {
         <PageHeader title="Audit Trail" subtitle="Immutable hash-chained event log" />
         <Content>
           <Card title="Not authorized">
-            <div className="text-xs text-text-secondary">The audit trail requires view permission (Auditor role or above) — redirecting to the dashboard…</div>
+            <div className="text-xs text-text-secondary">The audit trail requires view permission (Auditor role or above) â€” redirecting to the dashboardâ€¦</div>
           </Card>
         </Content>
       </Shell>
@@ -201,7 +202,7 @@ export default function AuditPage() {
 
   return (
     <Shell active="/audit">
-      <PageHeader title="Audit Trail" subtitle="Immutable hash-chained event log — each entry seals the previous: hₙ = sha256(hₙ₋₁ ‖ event)" />
+      <PageHeader title="Audit Trail" subtitle="Immutable hash-chained event log â€” each entry seals the previous: hâ‚™ = sha256(hâ‚™â‚‹â‚ â€– event)" />
       <Content>
         <div className="w-fit max-w-full">
         <Tabs selectedKey={filter === "" ? "__all" : filter} onSelectionChange={(k) => changeFilter(String(k) === "__all" ? "" : String(k))}>
@@ -225,25 +226,51 @@ export default function AuditPage() {
             <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Search action / target / actor</Label>
             <SearchField.Group>
               <SearchField.SearchIcon />
-              <SearchField.Input placeholder="e.g. approved, dev_001, u_admin…" className="text-xs" />
+              <SearchField.Input placeholder="e.g. approved, dev_001, u_adminâ€¦" className="text-xs" />
               <SearchField.ClearButton />
             </SearchField.Group>
           </SearchField>
           <div>
             <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">From</label>
-            <input type="date" value={dateFrom} onChange={e => { setDateFrom(e.target.value); setPage(1); }} className="bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 text-xs text-text-primary" />
+            <DatePicker aria-label="From" className="w-full"
+              value={dateFrom ? parseDate(dateFrom) : null}
+              onChange={(v) => { setDateFrom(v ? v.toString() : ""); setPage(1); }}>
+              <DateField.Group fullWidth className="rounded-md border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1.5">
+                <DateField.Input>{(segment) => <DateField.Segment segment={segment} />}</DateField.Input>
+                <DateField.Suffix><DatePicker.Trigger><DatePicker.TriggerIndicator /></DatePicker.Trigger></DateField.Suffix>
+              </DateField.Group>
+              <DatePicker.Popover>
+                <Calendar aria-label="From">
+                  <Calendar.Header><Calendar.YearPickerTrigger><Calendar.YearPickerTriggerHeading /><Calendar.YearPickerTriggerIndicator /></Calendar.YearPickerTrigger><Calendar.NavButton slot="previous" /><Calendar.NavButton slot="next" /></Calendar.Header>
+                  <Calendar.Grid><Calendar.GridHeader>{(day) => <Calendar.HeaderCell>{day}</Calendar.HeaderCell>}</Calendar.GridHeader><Calendar.GridBody>{(date) => <Calendar.Cell date={date} />}</Calendar.GridBody></Calendar.Grid>
+                </Calendar>
+              </DatePicker.Popover>
+            </DatePicker>
           </div>
           <div>
             <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">To</label>
-            <input type="date" value={dateTo} onChange={e => { setDateTo(e.target.value); setPage(1); }} className="bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 text-xs text-text-primary" />
+            <DatePicker aria-label="To" className="w-full"
+              value={dateTo ? parseDate(dateTo) : null}
+              onChange={(v) => { setDateTo(v ? v.toString() : ""); setPage(1); }}>
+              <DateField.Group fullWidth className="rounded-md border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1.5">
+                <DateField.Input>{(segment) => <DateField.Segment segment={segment} />}</DateField.Input>
+                <DateField.Suffix><DatePicker.Trigger><DatePicker.TriggerIndicator /></DatePicker.Trigger></DateField.Suffix>
+              </DateField.Group>
+              <DatePicker.Popover>
+                <Calendar aria-label="To">
+                  <Calendar.Header><Calendar.YearPickerTrigger><Calendar.YearPickerTriggerHeading /><Calendar.YearPickerTriggerIndicator /></Calendar.YearPickerTrigger><Calendar.NavButton slot="previous" /><Calendar.NavButton slot="next" /></Calendar.Header>
+                  <Calendar.Grid><Calendar.GridHeader>{(day) => <Calendar.HeaderCell>{day}</Calendar.HeaderCell>}</Calendar.GridHeader><Calendar.GridBody>{(date) => <Calendar.Cell date={date} />}</Calendar.GridBody></Calendar.Grid>
+                </Calendar>
+              </DatePicker.Popover>
+            </DatePicker>
           </div>
-          {(query || dateFrom || dateTo) && <button onClick={() => { setQuery(""); setDateFrom(""); setDateTo(""); setPage(1); }} className="text-2xs text-accent hover:underline pb-2">Clear</button>}
+          {(query || dateFrom || dateTo) && <HeroButton variant="ghost" size="sm" onClick={() => { setQuery(""); setDateFrom(""); setDateTo(""); setPage(1); }}>Clear</HeroButton>}
         </div>
 
         <Card padding="p-0" title="Events" actions={chainBadge}>
           {loading ? <div className="p-4 space-y-2">{[...Array(5)].map((_, i) => <Skeleton key={i} className="h-4 w-full" />)}</div>
-          : loadError ? <EmptyState title="Could not load audit events" description="The request failed — this is a load error, not an empty log." action={<Button variant="primary" onClick={load}>Retry</Button>} />
-          : searched.length === 0 ? <EmptyState title="No audit events" description={events.length === 0 ? "Actions will appear here as they occur — enrollment, triage, approvals, and more." : "No events match the current search / date filters."} />
+          : loadError ? <EmptyState title="Could not load audit events" description="The request failed â€” this is a load error, not an empty log." action={<Button variant="primary" onClick={load}>Retry</Button>} />
+          : searched.length === 0 ? <EmptyState title="No audit events" description={events.length === 0 ? "Actions will appear here as they occur â€” enrollment, triage, approvals, and more." : "No events match the current search / date filters."} />
           : (
             <Table variant="secondary">
               <Table.ScrollContainer className="overflow-auto max-h-[70vh]">
@@ -262,32 +289,54 @@ export default function AuditPage() {
                       const after = e.afterJson ?? e.after ?? null;
                       const rows = [
                         <Table.Row key={e.id} id={String(e.id)} className="cursor-pointer hover:bg-surface-hover" onAction={() => setExpanded(isOpen ? null : String(e.id))}>
-                          <Table.Cell className="text-text-muted whitespace-nowrap text-2xs"><span title={e.createdAt ? timeAgo(e.createdAt) : "—"}>{fmtDateTime(e.createdAt)}</span></Table.Cell>
+                          <Table.Cell className="text-text-muted whitespace-nowrap text-2xs">
+                            <Tooltip>
+                              <Tooltip.Trigger><span>{fmtDateTime(e.createdAt)}</span></Tooltip.Trigger>
+                              <Tooltip.Content>{e.createdAt ? timeAgo(e.createdAt) : "â€”"}</Tooltip.Content>
+                            </Tooltip>
+                          </Table.Cell>
                           <Table.Cell>
                             <Chip color={String(e.action || "").includes("approved") ? "success" : String(e.action || "").includes("failed") ? "danger" : "default"} variant="soft" size="sm" className="font-mono text-2xs">
-                              <span title={e.action}>{humanAuditAction(e.action || "")}</span>
+                              <Tooltip>
+                                <Tooltip.Trigger><span>{humanAuditAction(e.action || "")}</span></Tooltip.Trigger>
+                                <Tooltip.Content>{e.action}</Tooltip.Content>
+                              </Tooltip>
                             </Chip>
                           </Table.Cell>
-                          <Table.Cell className="text-text-secondary"><span title={`${e.targetType || ""}/${e.targetId || ""}`}>{humanTarget(e)}</span></Table.Cell>
+                          <Table.Cell className="text-text-secondary">
+                            <Tooltip>
+                              <Tooltip.Trigger><span>{humanTarget(e)}</span></Tooltip.Trigger>
+                              <Tooltip.Content>{`${e.targetType || ""}/${e.targetId || ""}`}</Tooltip.Content>
+                            </Tooltip>
+                          </Table.Cell>
                           <Table.Cell className="text-text-muted text-2xs whitespace-nowrap">{e.actorId ? (String(e.actorId).includes("@") || String(e.actorId) === "system" ? e.actorId : shortHash(String(e.actorId), 8)) : "system"}</Table.Cell>
-                          <Table.Cell className="mono text-2xs text-text-muted"><span className="block truncate max-w-[140px]" title={e.hashChain || ""}>{shortHash(e.hashChain)}</span></Table.Cell>
+                          <Table.Cell className="mono text-2xs text-text-muted">
+                            <Tooltip>
+                              <Tooltip.Trigger><span className="block truncate max-w-[140px]">{shortHash(e.hashChain)}</span></Tooltip.Trigger>
+                              <Tooltip.Content>{e.hashChain || ""}</Tooltip.Content>
+                            </Tooltip>
+                          </Table.Cell>
                         </Table.Row>,
                       ];
                       if (isOpen) {
                         rows.push(
                           <Table.Row key={`${e.id}-detail`} id={`${String(e.id)}-detail`}>
                             <Table.Cell colSpan={5} className="bg-[var(--bg-code)]">
-                              <details open>
-                                {/* stopPropagation + preventDefault: the row onClick already
-                                    toggles `expanded`, so the native summary toggle must not
-                                    fire or the row opens/closes twice per click. */}
-                                <summary onClick={(ev) => { ev.stopPropagation(); ev.preventDefault(); setExpanded(isOpen ? null : String(e.id)); }} className="cursor-pointer text-xs font-medium text-text-primary">Event payload (before / after)</summary>
+                              {/* Expanded state is owned by the row onAction — the old
+                                  native details/summary was disabled by preventDefault and
+                                  is now a plain header (zero native controls). */}
+                              <div className="text-xs font-medium text-text-primary">Event payload (before / after)</div>
                                 <div className="grid grid-cols-1 md:grid-cols-2 gap-2 mt-2">
                                   <div>
                                     <div className="mono text-2xs text-text-muted mb-1">BEFORE</div>
                                     {before != null ? (
                                       <div className="mono text-2xs bg-[var(--bg-surface)] border border-[var(--border-default)] rounded p-2 overflow-auto max-h-[240px] space-y-0.5">
-                                        {humanPayload(before).map((line, i) => <div key={i} className="truncate" title={line}>{line}</div>)}
+                                        {humanPayload(before).map((line, i) => (
+                                          <Tooltip key={i}>
+                                            <Tooltip.Trigger><div className="truncate">{line}</div></Tooltip.Trigger>
+                                            <Tooltip.Content>{line}</Tooltip.Content>
+                                          </Tooltip>
+                                        ))}
                                       </div>
                                     ) : (
                                       <div className="mono text-2xs text-text-muted bg-[var(--bg-surface)] border border-[var(--border-default)] rounded p-2">No previous state</div>
@@ -297,14 +346,19 @@ export default function AuditPage() {
                                     <div className="mono text-2xs text-text-muted mb-1">AFTER</div>
                                     {after != null ? (
                                       <div className="mono text-2xs bg-[var(--bg-surface)] border border-[var(--border-default)] rounded p-2 overflow-auto max-h-[240px] space-y-0.5">
-                                        {humanPayload(after).map((line, i) => <div key={i} className="truncate" title={line}>{line}</div>)}
+                                        {humanPayload(after).map((line, i) => (
+                                          <Tooltip key={i}>
+                                            <Tooltip.Trigger><div className="truncate">{line}</div></Tooltip.Trigger>
+                                            <Tooltip.Content>{line}</Tooltip.Content>
+                                          </Tooltip>
+                                        ))}
                                       </div>
                                     ) : (
                                       <div className="mono text-2xs text-text-muted bg-[var(--bg-surface)] border border-[var(--border-default)] rounded p-2">No resulting state</div>
                                     )}
                                   </div>
                                 </div>
-                              </details>
+                              
                             </Table.Cell>
                           </Table.Row>
                         );

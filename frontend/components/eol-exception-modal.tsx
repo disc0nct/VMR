@@ -2,6 +2,8 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { Modal } from "@heroui/react";
+import { Calendar, DateField, DatePicker, Input, ListBox, Select, TextArea, TextField } from "@heroui/react";
+import { parseDate } from "@internationalized/date";
 import { Badge, Button } from "./ui";
 import { authHeaders } from "./auth";
 
@@ -131,43 +133,91 @@ export function EolExceptionModal({ deviceId, hostname, onClose, onDone }: {
             </div>
             <div>
               <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Exception type</label>
-              <select value={state} onChange={e => setState(e.target.value)} className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary">
-                {Object.entries(EXCEPTION_STATE_LABELS).map(([value, label]) => (
-                  <option key={value} value={value}>{label}</option>
-                ))}
-              </select>
+              <Select
+                value={state}
+                onChange={v => setState(v == null ? "" : String(v))}
+                className="w-full"
+                aria-label="Exception type"
+              >
+                <Select.Trigger className="bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary">
+                  <Select.Value />
+                  <Select.Indicator />
+                </Select.Trigger>
+                <Select.Popover>
+                  <ListBox>
+                    {Object.entries(EXCEPTION_STATE_LABELS).map(([value, label]) => (
+                      <ListBox.Item key={value} id={value} textValue={label}>
+                        {label}
+                        <ListBox.ItemIndicator />
+                      </ListBox.Item>
+                    ))}
+                  </ListBox>
+                </Select.Popover>
+              </Select>
             </div>
             <div>
               <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Reason *</label>
-              <textarea
-                value={reason}
-                onChange={e => setReason(e.target.value)}
-                rows={3}
-                placeholder="e.g. vendor patch scheduled for the October maintenance window — required"
-                className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary placeholder:text-text-muted focus:border-accent outline-none"
-              />
+              <TextField value={reason} onChange={setReason} className="w-full">
+                <TextArea
+                  rows={3}
+                  placeholder="e.g. vendor patch scheduled for the October maintenance window — required"
+                  className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary placeholder:text-text-muted focus:border-accent outline-none"
+                />
+              </TextField>
               <div className={`mono text-2xs mt-1 ${reasonOk ? "text-text-muted" : "text-amber-600 dark:text-amber-400"}`}>{reason.trim().length}/20 min characters</div>
             </div>
             <div className="grid grid-cols-2 gap-2">
               <div>
                 <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Owner *</label>
-                <input
-                  value={owner}
-                  onChange={e => setOwner(e.target.value)}
-                  placeholder="name or team"
-                  className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary placeholder:text-text-muted focus:border-accent outline-none"
-                />
+                <TextField value={owner} onChange={setOwner} className="w-full">
+                  <Input
+                    placeholder="name or team"
+                    className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary placeholder:text-text-muted focus:border-accent outline-none"
+                  />
+                </TextField>
               </div>
               <div>
                 <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Expires (max {MAX_EXCEPTION_DAYS}d)</label>
-                <input
-                  type="date"
-                  value={expiresAt}
-                  min={minDate}
-                  max={maxDate}
-                  onChange={e => setExpiresAt(e.target.value)}
-                  className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary"
-                />
+                <DatePicker
+                  value={expiresAt ? parseDate(expiresAt) : null}
+                  onChange={(v) => setExpiresAt(v ? v.toString() : "")}
+                  minValue={parseDate(minDate)}
+                  maxValue={parseDate(maxDate)}
+                  className="w-full"
+                  aria-label="Expires"
+                >
+                  <DateField.Group fullWidth className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary">
+                    <DateField.Input>{(segment) => <DateField.Segment segment={segment} />}</DateField.Input>
+                    <DateField.Suffix>
+                      <DatePicker.Trigger>
+                        <DatePicker.TriggerIndicator />
+                      </DatePicker.Trigger>
+                    </DateField.Suffix>
+                  </DateField.Group>
+                  <DatePicker.Popover>
+                    <Calendar aria-label="Expiry date">
+                      <Calendar.Header>
+                        <Calendar.YearPickerTrigger>
+                          <Calendar.YearPickerTriggerHeading />
+                          <Calendar.YearPickerTriggerIndicator />
+                        </Calendar.YearPickerTrigger>
+                        <Calendar.NavButton slot="previous" />
+                        <Calendar.NavButton slot="next" />
+                      </Calendar.Header>
+                      <Calendar.Grid>
+                        <Calendar.GridHeader>
+                          {(day) => <Calendar.HeaderCell>{day}</Calendar.HeaderCell>}
+                        </Calendar.GridHeader>
+                        <Calendar.GridBody>{(date) => <Calendar.Cell date={date} />}</Calendar.GridBody>
+                      </Calendar.Grid>
+                      <Calendar.YearPickerGrid>
+                        <Calendar.YearPickerGridBody>
+                          {({year}) => <Calendar.YearPickerCell year={year} />}
+                        </Calendar.YearPickerGridBody>
+                      </Calendar.YearPickerGrid>
+                    </Calendar>
+                  </DatePicker.Popover>
+                </DatePicker>
               </div>
             </div>
             {err && <div className={`text-xs ${err.includes("Failed") || err.includes("must") ? "text-vermilion" : "text-accent"}`}>{err}</div>}

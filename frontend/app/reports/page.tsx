@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Button, Skeleton, CopyButton, EmptyState } from "../../components/ui";
-import { Chip, Table } from "@heroui/react";
+import { Button as HeroButton, ButtonGroup, Chip, Table } from "@heroui/react";
 import { AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer, PieChart, Pie, Cell, BarChart, Bar, Legend } from "recharts";
 
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
@@ -174,7 +174,7 @@ export default function ReportsPage() {
       <Content>
         {/* 10 KPIs §10 */}
         <Card title="KPIs — 10 compliance metrics" subtitle={`Period ${period} • source: ${summary?.source || "—"}`}
-          actions={<div className="flex rounded-md border border-[var(--border-default)] overflow-hidden mono text-xs"><button onClick={() => setPeriod("7d")} className={`px-3 py-1.5 ${period==="7d" ? "bg-[var(--accent)] text-white" : "bg-[var(--bg-surface)] text-text-secondary hover:bg-[var(--bg-surface-hover)]"}`}>7d</button><button onClick={() => setPeriod("30d")} className={`px-3 py-1.5 border-x border-[var(--border-default)] ${period==="30d" ? "bg-[var(--accent)] text-white" : "bg-[var(--bg-surface)] text-text-secondary hover:bg-[var(--bg-surface-hover)]"}`}>30d</button><button onClick={() => setPeriod("90d")} className={`px-3 py-1.5 ${period==="90d" ? "bg-[var(--accent)] text-white" : "bg-[var(--bg-surface)] text-text-secondary hover:bg-[var(--bg-surface-hover)]"}`}>90d</button></div>}>
+          actions={<ButtonGroup className="mono text-xs"><HeroButton variant={period==="7d" ? "primary" : "outline"} size="sm" onPress={() => setPeriod("7d")}>7d</HeroButton><HeroButton variant={period==="30d" ? "primary" : "outline"} size="sm" onPress={() => setPeriod("30d")}>30d</HeroButton><HeroButton variant={period==="90d" ? "primary" : "outline"} size="sm" onPress={() => setPeriod("90d")}>90d</HeroButton></ButtonGroup>}>
           {summary ? (
             <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
               {kpiCards.map(([label, value, cls]) => (

@@ -4,7 +4,7 @@ import Link from "next/link";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Button, Skeleton } from "../../components/ui";
 import { useAuth, authHeaders } from "../../components/auth";
-import { Chip, Input, Modal, Switch } from "@heroui/react";
+import { Chip, Input, Modal, Switch, Tooltip } from "@heroui/react";
 
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
 
@@ -183,15 +183,20 @@ export default function SettingsPage() {
         </div>
         <div className="flex items-center gap-2 shrink-0">
           <Chip color={on ? "success" : "default"} variant="soft" size="sm">{on ? "ON" : "OFF"}</Chip>
-          <span title={disabled ? reason : `Toggle ${label}`}>
-            <Switch isSelected={on} onChange={() => onToggle()} isDisabled={loading || disabled} aria-label={label} size="sm">
-              <Switch.Content>
-                <Switch.Control>
-                  <Switch.Thumb />
-                </Switch.Control>
-              </Switch.Content>
-            </Switch>
-          </span>
+          <Tooltip>
+            <Tooltip.Trigger>
+              <span>
+                <Switch isSelected={on} onChange={() => onToggle()} isDisabled={loading || disabled} aria-label={label} size="sm">
+                  <Switch.Content>
+                    <Switch.Control>
+                      <Switch.Thumb />
+                    </Switch.Control>
+                  </Switch.Content>
+                </Switch>
+              </span>
+            </Tooltip.Trigger>
+            <Tooltip.Content>{disabled ? reason : `Toggle ${label}`}</Tooltip.Content>
+          </Tooltip>
         </div>
       </div>
     );
@@ -322,9 +327,14 @@ export default function SettingsPage() {
                     <div className="text-2xs text-text-secondary mt-0.5">Resets exactly <span className="mono">auto_remediation_enabled=false</span> (the only key this page manages) — other settings keys are untouched. Requires SuperAdmin.</div>
                     {!canManageSettings && <div className="text-2xs text-amber-600 dark:text-amber-400 mt-1">Requires SuperAdmin — you are {roleLabel}.</div>}
                   </div>
-                  <span title={canManageSettings ? "Reset auto_remediation_enabled to false" : `Requires SuperAdmin — you are ${roleLabel}`}>
-                    <Button variant="secondary" disabled={!canManageSettings} onPress={() => openDanger("settings")}>Reset settings</Button>
-                  </span>
+                  <Tooltip>
+                    <Tooltip.Trigger>
+                      <span>
+                        <Button variant="secondary" disabled={!canManageSettings} onPress={() => openDanger("settings")}>Reset settings</Button>
+                      </span>
+                    </Tooltip.Trigger>
+                    <Tooltip.Content>{canManageSettings ? "Reset auto_remediation_enabled to false" : `Requires SuperAdmin — you are ${roleLabel}`}</Tooltip.Content>
+                  </Tooltip>
                 </div>
                 <div className="flex items-start justify-between gap-4 py-2 border-t border-[var(--border-default)]">
                   <div>
@@ -332,9 +342,14 @@ export default function SettingsPage() {
                     <div className="text-2xs text-text-secondary mt-0.5">Permanently deletes all devices, findings, tasks and scans. Cannot be undone.</div>
                     {!canManageSettings && <div className="text-2xs text-amber-600 dark:text-amber-400 mt-1">Requires SuperAdmin — you are {roleLabel}.</div>}
                   </div>
-                  <span title={canManageSettings ? "Permanently delete all fleet data" : `Requires SuperAdmin — you are ${roleLabel}`}>
-                    <Button variant="danger" disabled={!canManageSettings} onPress={() => openDanger("fleet")}>Reset fleet data</Button>
-                  </span>
+                  <Tooltip>
+                    <Tooltip.Trigger>
+                      <span>
+                        <Button variant="danger" disabled={!canManageSettings} onPress={() => openDanger("fleet")}>Reset fleet data</Button>
+                      </span>
+                    </Tooltip.Trigger>
+                    <Tooltip.Content>{canManageSettings ? "Permanently delete all fleet data" : `Requires SuperAdmin — you are ${roleLabel}`}</Tooltip.Content>
+                  </Tooltip>
                 </div>
               </div>
             </Card>

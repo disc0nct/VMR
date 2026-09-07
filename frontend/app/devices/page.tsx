@@ -1,10 +1,11 @@
-"use client";
+﻿"use client";
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { Chip, Label, SearchField, Table } from "@heroui/react";
+import { Chip, Label, SearchField, Table, Tooltip } from "@heroui/react";
 import { prettyOs } from "../../components/format";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Skeleton, EmptyState, Button } from "../../components/ui";
+
 import { Pager } from "../../components/pager";
 import { EnrollWizard } from "../../components/enroll-wizard";
 import { DeleteDeviceButton } from "../../components/delete-device";
@@ -110,7 +111,7 @@ export default function DevicesPage() {
             actions={
               <div className="flex items-center gap-2">
                 <Button variant="secondary" size="sm" loading={refreshing} onClick={() => refresh(true)}>Refresh</Button>
-                <Button variant="primary" size="sm" onClick={() => setShowEnroll(s => !s)}>{showEnroll ? "Hide enrollment" : "＋ Enroll new host"}</Button>
+                <Button variant="primary" size="sm" onClick={() => setShowEnroll(s => !s)}>{showEnroll ? "Hide enrollment" : "ï¼‹ Enroll new host"}</Button>
               </div>
             }
           >
@@ -120,7 +121,7 @@ export default function DevicesPage() {
                   <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Search hostname</Label>
                   <SearchField.Group>
                     <SearchField.SearchIcon />
-                    <SearchField.Input placeholder="Filter by hostname…" className="mono text-xs" />
+                    <SearchField.Input placeholder="Filter by hostnameâ€¦" className="mono text-xs" />
                     <SearchField.ClearButton />
                   </SearchField.Group>
                 </SearchField>
@@ -128,8 +129,8 @@ export default function DevicesPage() {
               {(osFilter || tierFilter) && (
                 <div className="flex items-center gap-2 mono text-xs">
                   <span className="text-text-muted">Filtered by:</span>
-                  {osFilter && <button onClick={() => setOsFilter("")} className="bg-[var(--bg-code)] border border-[var(--border-default)] rounded px-2 py-0.5 text-text-primary hover:border-vermilion" title="Clear OS filter">{osFilter} ✕</button>}
-                  {tierFilter && <button onClick={() => setTierFilter("")} className="bg-[var(--bg-code)] border border-[var(--border-default)] rounded px-2 py-0.5 text-text-primary hover:border-vermilion" title="Clear tier filter">{tierFilter} ✕</button>}
+                  {osFilter && <Tooltip><Tooltip.Trigger><Button variant="ghost" size="sm" className="h-6 rounded px-2 py-0.5 bg-[var(--bg-code)] border border-[var(--border-default)] text-text-primary hover:border-vermilion" onClick={() => setOsFilter("")}>{osFilter} âœ•</Button></Tooltip.Trigger><Tooltip.Content>Clear OS filter</Tooltip.Content></Tooltip>}
+                  {tierFilter && <Tooltip><Tooltip.Trigger><Button variant="ghost" size="sm" className="h-6 rounded px-2 py-0.5 bg-[var(--bg-code)] border border-[var(--border-default)] text-text-primary hover:border-vermilion" onClick={() => setTierFilter("")}>{tierFilter} âœ•</Button></Tooltip.Trigger><Tooltip.Content>Clear tier filter</Tooltip.Content></Tooltip>}
                   <span className="text-text-muted">{filtered.length} of {devices.length} hosts</span>
                 </div>
               )}
@@ -161,10 +162,10 @@ export default function DevicesPage() {
                         <Table.Cell>{d.online ? <Chip color="success" variant="soft" size="sm">Online</Chip> : <Chip color="danger" variant="soft" size="sm">Offline</Chip>}</Table.Cell>
                         <Table.Cell><Link href={`/devices/${d.id}`} className="text-accent hover:underline mono font-medium whitespace-nowrap">{d.hostname}</Link></Table.Cell>
                         <Table.Cell><span className="text-text-secondary">{prettyOs(d.os, d.osVersion)}</span></Table.Cell>
-                        <Table.Cell>{d.group && d.group !== "default" ? <Chip color="default" variant="soft" size="sm">{d.group}</Chip> : <span className="mono text-2xs text-text-muted">{d.group || "—"}</span>}</Table.Cell>
+                        <Table.Cell>{d.group && d.group !== "default" ? <Chip color="default" variant="soft" size="sm">{d.group}</Chip> : <span className="mono text-2xs text-text-muted">{d.group || "â€”"}</span>}</Table.Cell>
                         <Table.Cell>{d.criticality >= 4 ? <Chip color="danger" variant="soft" size="sm">T{d.criticality}</Chip> : <Chip color="default" variant="soft" size="sm">T{d.criticality}</Chip>}</Table.Cell>
-                        <Table.Cell>{d.certFingerprint ? <Chip color="success" variant="soft" size="sm">✓ {String(d.certFingerprint).slice(0, 12)}…</Chip> : <span className="text-text-muted text-2xs">none</span>}</Table.Cell>
-                        <Table.Cell><span className="text-text-muted text-2xs whitespace-nowrap">{d.lastSeen ? new Date(d.lastSeen).toLocaleString() : "—"}</span></Table.Cell>
+                        <Table.Cell>{d.certFingerprint ? <Chip color="success" variant="soft" size="sm">âœ“ {String(d.certFingerprint).slice(0, 12)}â€¦</Chip> : <span className="text-text-muted text-2xs">none</span>}</Table.Cell>
+                        <Table.Cell><span className="text-text-muted text-2xs whitespace-nowrap">{d.lastSeen ? new Date(d.lastSeen).toLocaleString() : "â€”"}</span></Table.Cell>
                         {canDelete && (
                           <Table.Cell>
                             <DeleteDeviceButton deviceId={d.id} hostname={d.hostname} online={d.online} compact onDeleted={() => refresh()} />
