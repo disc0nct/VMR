@@ -1,26 +1,26 @@
 package main
 
-// Unit test for the heartbeat reconnect-backoff computation extracted for the
-// reconnect-storm fix: 30s doubling per consecutive failure, shift capped at 5,
-// result clamped to a 480s maximum.
-
+// Unit test for the heartbeat reconnect-backoff ladder (reconnect hardening):
+// fast-start 2s/5s/15s so a backend restart is noticed within seconds, then
+// exponential 30s doubling (shift capped) clamped to a 480s maximum.
 import (
 	"testing"
 	"time"
 )
-
 func TestHeartbeatBackoff(t *testing.T) {
 	cases := []struct {
 		fails int
 		want  time.Duration
 	}{
-		{0, 30 * time.Second},
-		{1, 60 * time.Second},
-		{2, 120 * time.Second},
-		{3, 240 * time.Second},
-		{4, 480 * time.Second}, // 30s<<4 = 480s, exactly the cap
-		{5, 480 * time.Second}, // 30s<<5 = 960s, clamped
-		{6, 480 * time.Second},
+		{1, 2 * time.Second},   // first failure: retry almost immediately
+		{2, 5 * time.Second},
+		{3, 15 * time.Second},
+		{4, 30 * time.Second},  // exponential phase begins
+		{5, 60 * time.Second},
+		{6, 120 * time.Second},
+		{7, 240 * time.Second},
+		{8, 480 * time.Second}, // 30s<<4 = 480s, exactly the cap
+		{9, 480 * time.Second}, // clamped
 		{100, 480 * time.Second},
 	}
 	for _, c := range cases {

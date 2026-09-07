@@ -262,6 +262,15 @@ func tryPost(cfg Config, path string, body []byte) (*http.Response, error) {
 	return tryDoTimeout(cfg, "POST", path, body, 120*time.Second)
 }
 
+// tryPostPoll is the heartbeat long-poll client: 45s covers the server's 25s
+// hold plus TLS/handler headroom, while still bounding the request so a
+// half-open socket (backend restarted underneath us) fails in seconds-minutes
+// instead of hanging until the OS gives up on the dead TCP connection — the
+// exact failure mode that left devices "offline" on the dashboard for hours.
+func tryPostPoll(cfg Config, path string, body []byte) (*http.Response, error) {
+	return tryDoTimeout(cfg, "POST", path, body, 45*time.Second)
+}
+
 // tryPostBulk is tryPost with a 10-minute first attempt for full-inventory
 // uploads (5MB+, server correlates thousands of rows — routinely >2min on a
 // fresh device). Rotation attempts stay short.

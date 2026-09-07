@@ -27,6 +27,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"net"
 	"net/url"
 )
 
@@ -322,7 +323,14 @@ func buildTransport(cfg Config) http.RoundTripper {
 			}
 		}
 	}
-	tr := &http.Transport{TLSClientConfig: tlsCfg}
+	tr := &http.Transport{
+		TLSClientConfig: tlsCfg,
+		// Explicit TCP keepalive: detects half-open connections (backend
+		// restart, NAT idle timeout) in minutes instead of hours. Without it
+		// a dead long-poll socket hung silently and the device read "offline"
+		// on the dashboard until the agent process was restarted.
+		DialContext: (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+	}
 	// wrap to inject X-VMR-Cert-Fingerprint header (mTLS fingerprint pin helper, fail-closed only if Device.certFingerprint exists server-side)
 	return &fingerprintRoundTripper{base: tr, cfg: cfg}
 }
@@ -1936,8 +1944,21 @@ func persistConfig(cfg Config) {
 // heartbeatBackoff returns the sleep duration after consecutive heartbeat
 // failures: 30s doubling per failure (shift capped at 5) up to 480s. Without it
 // a fleet-wide backend restart turns every agent into a ~5s retry hammer.
+// heartbeatBackoff returns the sleep duration after consecutive heartbeat
+// failures. Fast-start ladder (Tier: reconnect hardening): 2s, 5s, 15s, then
+// exponential 30s..480s. Previously it started at 30s and doubled — a backend
+// restart left agents sleeping up to 8 minutes, showing "offline" on the
+// dashboard while the server was already healthy again.
 func heartbeatBackoff(fails int) time.Duration {
-	shift := fails
+	switch {
+	case fails <= 1:
+		return 2 * time.Second
+	case fails == 2:
+		return 5 * time.Second
+	case fails == 3:
+		return 15 * time.Second
+	}
+	shift := fails - 4
 	if shift > 5 {
 		shift = 5
 	}
@@ -1956,7 +1977,7 @@ func heartbeat(cfg Config, deviceID string) (Config, bool) {
 	// tryPost rotates across the server failover list on network errors.
 	b, _ := json.Marshal(map[string]interface{}{"status": "online", "inventoryHash": "stub", "agentSha256": selfSha256()})
 	hbPath := fmt.Sprintf("/api/v1/agents/%s/heartbeat?wait=25000", deviceID)
-	resp, err := tryPost(cfg, hbPath, b)
+	resp, err := tryPostPoll(cfg, hbPath, b)
 	if err != nil {
 		log.Printf("heartbeat fail: %v (queued)", err)
 		return cfg, false
