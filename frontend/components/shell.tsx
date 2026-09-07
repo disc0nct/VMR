@@ -244,18 +244,6 @@ export function Shell({ children, active }: { children: React.ReactNode; active:
               </span>
             </button>
           )}
-          <div className={`flex pt-1 ${collapsed ? "justify-center" : "justify-end"}`}>
-            <HeroButton
-              isIconOnly
-              variant="ghost"
-              size="sm"
-              onPress={toggleCollapsed}
-              aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
-              className="text-[var(--text-sidebar)] hover:text-[var(--text-sidebar-active)] hidden lg:inline-flex"
-            >
-              {collapsed ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
-            </HeroButton>
-          </div>
         </div>
 
         {/* Footer */}
@@ -276,6 +264,19 @@ export function Shell({ children, active }: { children: React.ReactNode; active:
       <div className="flex-1 flex flex-col min-w-0">
         {/* TopBar */}
         <header className="h-14 shrink-0 bg-surface flex items-center gap-3 px-4 lg:px-6 z-10">
+          {/* Sidebar toggle — top-left corner of the shell, outside the
+              sidebar, on every page. Desktop: collapse/expand the rail.
+              Mobile: opens the drawer. */}
+          <HeroButton
+            isIconOnly
+            variant="ghost"
+            size="sm"
+            onPress={() => { if (window.innerWidth < 1024) setSidebarOpen(!sidebarOpen); else toggleCollapsed(); }}
+            aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
+            className="text-text-secondary hover:text-text-primary"
+          >
+            {collapsed ? <PanelLeftOpen size={18} /> : <PanelLeftClose size={18} />}
+          </HeroButton>
           <HeroButton isIconOnly variant="ghost" size="sm" className="lg:hidden" onPress={() => setSidebarOpen(!sidebarOpen)} aria-label="Menu">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
           </HeroButton>
