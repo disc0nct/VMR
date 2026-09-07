@@ -83,16 +83,18 @@ export function Shell({ children, active }: { children: React.ReactNode; active:
   const router = useRouter();
   const pathname = usePathname();
   const [sidebarOpen, setSidebarOpen] = useState(false);
-  // Desktop collapse (icons-only rail). Persisted; SSR-safe default expanded.
+  // Desktop collapse lives on <html data-sb="collapsed"> (+ pre-paint in
+  // layout.tsx), NOT in React state — each page remounts <Shell>, so state
+  // here would reset on every tab click (expand-then-collapse flicker).
   const [collapsed, setCollapsed] = useState(false);
-  useEffect(() => {
-    try { if (localStorage.getItem("vmr-sidebar-collapsed") === "1") setCollapsed(true); } catch {}
-  }, []);
+  useEffect(() => { setCollapsed(document.documentElement.getAttribute("data-sb") === "collapsed"); }, []);
   function toggleCollapsed() {
-    setCollapsed(c => {
-      try { localStorage.setItem("vmr-sidebar-collapsed", c ? "0" : "1"); } catch {}
-      return !c;
-    });
+    const el = document.documentElement;
+    const next = el.getAttribute("data-sb") === "collapsed" ? false : true;
+    if (next) el.setAttribute("data-sb", "collapsed");
+    else el.removeAttribute("data-sb");
+    try { localStorage.setItem("vmr-sidebar-collapsed", next ? "1" : "0"); } catch {}
+    setCollapsed(next);
   }
   // While logging out the auth context clears before the navigation lands,
   // which would re-render the "Sign in" pill here for a split second —
@@ -160,17 +162,14 @@ export function Shell({ children, active }: { children: React.ReactNode; active:
 
   return (
     <div className="flex h-screen overflow-hidden">
-      {/* Sidebar */}
-      <aside className={`fixed inset-y-0 left-0 z-30 flex flex-col bg-sidebar transition-all duration-200 lg:translate-x-0 lg:static ${sidebarOpen ? "translate-x-0" : "-translate-x-full"} ${collapsed ? "w-16" : "w-[var(--sidebar-w)]"}`}>
+      {/* Sidebar — width/labels driven by html[data-sb] (see globals.css);
+          class names stay constant so tab navigation can't flicker it. */}
+      <aside id="vmr-sidebar" className={`fixed inset-y-0 left-0 z-30 flex flex-col bg-sidebar transition-transform lg:translate-x-0 lg:static ${sidebarOpen ? "translate-x-0" : "-translate-x-full"}`}>
         {/* Logo */}
-        <div className={`h-14 flex items-center gap-2.5 px-4 shrink-0 ${collapsed ? "justify-center px-0" : ""}`}>
+        <div className="brand-row h-14 flex items-center gap-2.5 px-4 shrink-0">
           <Image src={logo} alt="VMR" width={28} height={25} className="rounded-md shrink-0" priority />
-          {!collapsed && (
-            <>
-              <span className="display font-bold text-[15px] text-[var(--text-sidebar-active)] tracking-tight">VMR</span>
-              <span className="mono text-2xs text-accent mt-0.5">v0.1</span>
-            </>
-          )}
+          <span className="sidebar-brand-text display font-bold text-[15px] text-[var(--text-sidebar-active)] tracking-tight">VMR</span>
+          <span className="sidebar-brand-text mono text-2xs text-accent mt-0.5">v0.1</span>
         </div>
 
         {/* Nav — HeroUI ListBox (single-select mirrors the active route;
@@ -192,11 +191,11 @@ export function Shell({ children, active }: { children: React.ReactNode; active:
                 id={item.href}
                 textValue={item.label}
                 data-slot="nav-item"
-                className={`rounded-md py-[7px] text-[13px] ${collapsed ? "px-0 flex justify-center" : "px-3"} ${isActive ? "nav-active text-[var(--text-sidebar-active)]" : "text-[var(--text-sidebar)]"}`}
+                className={`vmr-nav-row rounded-md py-[7px] text-[13px] ${isActive ? "nav-active text-[var(--text-sidebar-active)]" : "text-[var(--text-sidebar)]"}`}
               >
-                <span className="flex items-center gap-2.5" title={collapsed ? item.label : undefined}>
+                <span className="nav-item-inner flex items-center gap-2.5" title={collapsed ? item.label : undefined}>
                   <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="shrink-0"><path strokeLinecap="round" strokeLinejoin="round" d={item.icon}/></svg>
-                  {!collapsed && <Label className="text-[13px] text-current">{item.label}</Label>}
+                  <Label className="nav-label text-[13px] text-current">{item.label}</Label>
                 </span>
               </ListBox.Item>
               );
@@ -204,7 +203,7 @@ export function Shell({ children, active }: { children: React.ReactNode; active:
           </ListBox>
         </nav>
 
-        {/* Bottom: Settings, Log out, collapse toggle */}
+        {/* Bottom: Settings, Log out */}
         <div className="px-2 pb-2 shrink-0 flex flex-col gap-0.5">
           {settingsNav.length > 0 && (
             <ListBox
@@ -221,11 +220,11 @@ export function Shell({ children, active }: { children: React.ReactNode; active:
                   id={item.href}
                   textValue={item.label}
                   data-slot="nav-item"
-                  className={`rounded-md py-[7px] text-[13px] ${collapsed ? "px-0 flex justify-center" : "px-3"} ${isActive ? "nav-active text-[var(--text-sidebar-active)]" : "text-[var(--text-sidebar)]"}`}
+                  className={`vmr-nav-row rounded-md py-[7px] text-[13px] ${isActive ? "nav-active text-[var(--text-sidebar-active)]" : "text-[var(--text-sidebar)]"}`}
                 >
-                  <span className="flex items-center gap-2.5" title={collapsed ? item.label : undefined}>
+                  <span className="nav-item-inner flex items-center gap-2.5" title={collapsed ? item.label : undefined}>
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="shrink-0"><path strokeLinecap="round" strokeLinejoin="round" d={item.icon}/></svg>
-                    {!collapsed && <Label className="text-[13px] text-current">{item.label}</Label>}
+                    <Label className="nav-label text-[13px] text-current">{item.label}</Label>
                   </span>
                 </ListBox.Item>
                 );
@@ -236,25 +235,23 @@ export function Shell({ children, active }: { children: React.ReactNode; active:
             <button
               onClick={handleLogout}
               title={collapsed ? "Log out" : undefined}
-              className={`rounded-md py-[7px] text-[13px] text-[var(--text-sidebar)] hover:bg-[var(--bg-sidebar-hover)] hover:text-[var(--text-sidebar-active)] transition-colors w-full ${collapsed ? "px-0 flex justify-center" : "px-3"}`}
+              className="vmr-nav-row rounded-md py-[7px] text-[13px] text-[var(--text-sidebar)] hover:bg-[var(--bg-sidebar-hover)] hover:text-[var(--text-sidebar-active)] transition-colors w-full"
             >
-              <span className="flex items-center gap-2.5">
+              <span className="nav-item-inner flex items-center gap-2.5">
                 <LogOut size={16} className="shrink-0" strokeWidth={1.8} />
-                {!collapsed && <span>Log out</span>}
+                <span className="nav-label">Log out</span>
               </span>
             </button>
           )}
         </div>
 
         {/* Footer */}
-        {!collapsed && (
-          <div className="px-3 py-3 shrink-0">
-            <div className="mono text-2xs text-[var(--text-muted)] leading-relaxed">
-              <div>on-prem · air-gapped</div>
-              <div>hash-chained audit</div>
-            </div>
+        <div className="sidebar-footer px-3 py-3 shrink-0">
+          <div className="mono text-2xs text-[var(--text-muted)] leading-relaxed">
+            <div>on-prem · air-gapped</div>
+            <div>hash-chained audit</div>
           </div>
-        )}
+        </div>
       </aside>
 
       {/* Overlay for mobile */}
@@ -275,7 +272,8 @@ export function Shell({ children, active }: { children: React.ReactNode; active:
             aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
             className="text-text-secondary hover:text-text-primary"
           >
-            {collapsed ? <PanelLeftOpen size={18} /> : <PanelLeftClose size={18} />}
+            <PanelLeftClose size={18} className="icon-when-expanded" />
+            <PanelLeftOpen size={18} className="icon-when-collapsed" />
           </HeroButton>
           <HeroButton isIconOnly variant="ghost" size="sm" className="lg:hidden" onPress={() => setSidebarOpen(!sidebarOpen)} aria-label="Menu">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M4 6h16M4 12h16M4 18h16"/></svg>

@@ -547,6 +547,29 @@ html.dark .tabs__indicator {
   font-weight: 600;
 }
 
+/* ═══ Sidebar collapse (state lives on <html data-sb>, NOT React) ═══
+   Each page remounts <Shell>, so React state reset on every navigation and
+   the rail expanded-then-collapsed on each tab click. The collapsed flag is
+   now an attribute set pre-paint (layout.tsx themeInit) + on toggle; width,
+   label visibility and centering are pure CSS off that attribute — nothing
+   to flicker, nothing to restore. */
+:root { --sb-w: var(--sidebar-w); }
+html[data-sb="collapsed"] { --sb-w: 64px; }
+aside#vmr-sidebar { width: var(--sb-w); transition: width 200ms ease; }
+@media (max-width: 1023px) {
+  /* mobile drawer is always full-width regardless of collapse state */
+  aside#vmr-sidebar { width: var(--sidebar-w) !important; }
+}
+html[data-sb="collapsed"] aside#vmr-sidebar .nav-label,
+html[data-sb="collapsed"] aside#vmr-sidebar .sidebar-brand-text,
+html[data-sb="collapsed"] aside#vmr-sidebar .sidebar-footer { display: none; }
+html[data-sb="collapsed"] aside#vmr-sidebar .nav-item-inner { justify-content: center; }
+html[data-sb="collapsed"] aside#vmr-sidebar .brand-row { justify-content: center; padding-inline: 0; }
+html[data-sb="collapsed"] aside#vmr-sidebar .vmr-nav-row { padding-inline: 0; }
+html[data-sb="collapsed"] aside#vmr-sidebar .vmr-nav-row .nav-item-inner { width: 100%; }
+html[data-sb="collapsed"] .icon-when-expanded { display: none !important; }
+html:not([data-sb="collapsed"]) .icon-when-collapsed { display: none !important; }
+
 /* ═══ Login error jiggle ═══
    Auth failures shake the login card (macOS-password-dialog style) instead
    of any page refresh; the Alert below the fields carries the reason. */
