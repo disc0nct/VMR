@@ -622,61 +622,97 @@ reportRouter.post('/compliance/persist', async (req, res) => {
   res.json({ report: { ...report, generatedAt: report.generatedAt instanceof Date ? report.generatedAt.toISOString() : report.generatedAt, hash }, hash });
 });
 
-// Compliance PDF export — real from DB (no hardcoded 3/82/94)
-reportRouter.get('/compliance/pdf', async (_req, res) => {
-  let findings: any[] = [];
-  let audit: any[] = [];
-  let totalDevices = 0;
-  let cisScore = 0;
-  let slaCompliance = 100;
+// Compliance PDF export — same data source as the UI compliance page
+// (computeSummaryData), enriched sections: severity/status breakdown, KEV
+// table, remediation pipeline, burndown, audit sample, attestation.
+reportRouter.get('/compliance/pdf', async (req, res) => {
+  const period = (req.query.period as string) || '30d';
   try {
     const { isDbAvailable, prisma } = await import('../../lib/prisma.js');
     const { parseJsonField } = await import('../../lib/db.js');
-    if (await isDbAvailable()) {
-      findings = await prisma.finding.findMany({ include: { vulnerability: true } });
-      totalDevices = await prisma.device.count();
-      const overdue = findings.filter((f: any) => f.slaDue && new Date(f.slaDue as any) < new Date() && !['verified_fixed','verified'].includes(f.status));
-      slaCompliance = findings.length ? Math.round(((findings.length - overdue.length)/findings.length)*100) : 100;
-      cisScore = findings.length ? Math.max(60, 100 - Math.round(findings.length*1.5)) : 0;
-      const dbAudit: any[] = await prisma.auditEvent.findMany({ orderBy: { createdAt: 'desc' }, take: 10 });
-      audit = dbAudit.map((a: any) => {
-        let bj: any = a.beforeJson; try { if (typeof bj === 'string') bj = JSON.parse(bj); } catch {}
-        let aj: any = a.afterJson; try { if (typeof aj === 'string') aj = JSON.parse(aj); } catch {}
-        return { ...a, beforeJson: bj, afterJson: aj, createdAt: a.createdAt instanceof Date ? a.createdAt.toISOString() : a.createdAt };
-      });
-    } else {
-      const vulnMod: any = await import('../vuln/routes.js');
-      findings = vulnMod.findings || [];
-      const auditMod: any = await import('../audit/routes.js');
-      audit = (await auditMod.getAuditChain?.() || []).slice(0, 10);
-      if (audit.length && typeof audit[0] === 'object' && audit[0].hashChain) audit = audit;
-      totalDevices = 0;
-      const overdue = findings.filter((f: any) => f.slaDue && new Date(f.slaDue) < new Date() && !['verified_fixed','verified'].includes(f.status));
-      slaCompliance = findings.length ? Math.round(((findings.length - overdue.length)/findings.length)*100) : 100;
-      cisScore = findings.length ? Math.max(60, 100 - findings.length*2) : 0;
+    const dbOk = await isDbAvailable();
+    const { metrics, source, findings: allFindings } = await computeSummaryData(period, req.query.limit);
+    const findings: any[] = (allFindings as any[]) || [];
+
+    // severity bands + status counts + KEV rows come from the same findings
+    // slice the UI shows, so PDF and dashboard can never disagree.
+
+    const severity = { critical: 0, high: 0, medium: 0, low: 0 };
+    const statuses: Record<string, number> = {};
+    const kevRows: { cve: string; host: string; risk: number; slaDue: string }[] = [];
+    for (const f of findings) {
+      const risk = Number(f.riskScore ?? 0);
+      if (risk >= 90) severity.critical++;
+      else if (risk >= 70) severity.high++;
+      else if (risk >= 40) severity.medium++;
+      else severity.low++;
+      statuses[f.status] = (statuses[f.status] || 0) + 1;
+      if (f.vulnerability?.kev) {
+        kevRows.push({
+          cve: f.vulnerability.cveId,
+          host: f.device?.hostname || String(f.deviceId || '').slice(-8),
+          risk,
+          slaDue: f.slaDue ? new Date(f.slaDue).toISOString().slice(0, 10) : '-',
+        });
+      }
     }
-  } catch {
+    kevRows.sort((a, b) => b.risk - a.risk);
+
+    // top findings enriched with device hostnames for the table
+    const topFindings = findings
+      .slice()
+      .sort((a: any, b: any) => (b.riskScore ?? 0) - (a.riskScore ?? 0))
+      .slice(0, 25);
+
+    // audit sample (hash-chained events, most recent first)
+    let auditSample: any[] = [];
     try {
-      const vulnMod: any = await import('../vuln/routes.js');
-      findings = vulnMod.findings || [];
+      if (dbOk) {
+        const rows: any[] = await prisma.auditEvent.findMany({ orderBy: { createdAt: 'desc' }, take: 8 });
+        auditSample = rows.map((a: any) => ({
+          createdAt: a.createdAt instanceof Date ? a.createdAt.toISOString() : a.createdAt,
+          action: a.action,
+          targetType: a.targetType,
+          targetId: a.targetId,
+          hashChain: a.hashChain,
+        }));
+      }
     } catch {}
+
+    const input = {
+      period,
+      tenantId: 'default',
+      cisScore: metrics.compliance.cisScore,
+      slaCompliance: metrics.compliance.slaCompliance,
+      totalDevices: metrics.devices.total,
+      totalFindings: metrics.findings.total,
+      fixedCount: metrics.findings.fixed7d,
+      generatedAt: new Date().toISOString(),
+      findings: topFindings,
+      auditSample,
+      mttrHours: metrics.remediation.mttrHours,
+      burndown: metrics.burndown,
+      playbookSuccessRate: metrics.remediation.playbookSuccessRate,
+      autoRate: metrics.remediation.autoRate,
+      validationRate: metrics.remediation.validationRate,
+      severity,
+      statuses,
+      kev: kevRows,
+      overdue: metrics.findings.overdue,
+      remediation: {
+        pendingApproval: metrics.remediation.pendingApproval,
+        scheduled: metrics.remediation.scheduled,
+        dispatched: metrics.remediation.dispatched,
+        success: metrics.remediation.success,
+        failed: metrics.remediation.failed,
+        total: metrics.remediation.total,
+      },
+      reportHash: crypto.createHash('sha256').update(JSON.stringify({ period, metrics: { findings: metrics.findings.total, devices: metrics.devices.total, severity, statuses }, generatedAt: new Date().toISOString().slice(0, 13) })).digest('hex'),
+    };
+    const pdf = await generateCompliancePdfStub(input as any);
+    res.json({ pdf: pdf.pdfBase64, hash: pdf.hash, filename: pdf.filename });
+  } catch (e) {
+    console.warn('[report/compliance/pdf] failed', String(e).slice(0, 140));
+    res.status(500).json({ error: 'PDF generation failed' });
   }
-  // Compute extended KPIs for PDF
-  const mttrHours = computeMttrHours(findings);
-  const burndown = computeBurndown(findings);
-  const input = {
-    period: '30d',
-    cisScore,
-    slaCompliance,
-    totalDevices,
-    totalFindings: findings.length,
-    fixedCount: findings.filter((f: any) => f.status === 'verified_fixed' || f.status === 'verified').length,
-    generatedAt: new Date().toISOString(),
-    findings: findings.slice(0,50),
-    auditSample: audit.slice(0,10),
-    mttrHours,
-    burndown,
-  };
-  const pdf = await generateCompliancePdfStub(input as any);
-  res.json({ pdf: pdf.pdfBase64, hash: pdf.hash, filename: pdf.filename });
 });
