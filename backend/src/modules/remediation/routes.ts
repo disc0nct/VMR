@@ -13,6 +13,7 @@ import { evaluateApproval } from './approval.js';
 import { resolveServerUrl } from '../../lib/net.js';
 import { checkIdempotency, storeIdempotency, getIdempotencyKeyFromReq } from '../../lib/idempotency.js';
 import { capArray } from '../../lib/cap.js';
+import { requireRole } from '../../middleware/auth.js';
 
 export const remediationRouter = Router();
 
@@ -153,6 +154,26 @@ remediationRouter.get('/', async (req, res) => {
     return { tasks, total: tasks.length, source: 'fallback' };
   });
   res.json(data);
+});
+
+// --- Auto-remediation circuit breaker (Tier 1 stability) ---
+// GET  /remediations/breaker  — health introspection (any authenticated user)
+// POST /remediations/breaker/reset — audited manual resume (SuperAdmin+)
+remediationRouter.get('/breaker', async (_req: any, res) => {
+  const { getRemediationBreaker } = await import('./breaker-instance.js');
+  res.json(getRemediationBreaker().snapshot());
+});
+
+remediationRouter.post('/breaker/reset', requireRole('SuperAdmin'), async (req: any, res) => {
+  const { getRemediationBreaker } = await import('./breaker-instance.js');
+  const before = getRemediationBreaker().snapshot();
+  getRemediationBreaker().reset();
+  const actor = req.user?.email || req.user?.sub || 'operator';
+  try {
+    const a: any = await import('../audit/routes.js');
+    await a.appendAudit({ action: 'remediation.breaker_reset', targetType: 'system', targetId: 'auto-remediation', afterJson: { actor, wasTripped: before.tripped, reason: before.reason, detail: before.detail } });
+  } catch {}
+  res.json({ ok: true, breaker: getRemediationBreaker().snapshot() });
 });
 
 remediationRouter.get('/:id', async (req, res) => {
@@ -670,7 +691,7 @@ remediationRouter.post('/:id/result', async (req, res) => {
     finalSig = attestationSig;
   }
   const resultJson: any = { exitCode, stdout, preHash: finalPreHash, postHash: finalPostHash, attestationSig: finalSig, attestation, receivedAt: new Date().toISOString() };
-  // wusa exit 3010 = installed + reboot required â€” a SUCCESS for OS patching
+  // wusa exit 3010 = installed + reboot required — a SUCCESS for OS patching
   // (auto-rebooting fleet hosts is not the platform's call; operators reboot).
   const rebootRequired = exitCode === 3010;
   const status = (exitCode === 0 || rebootRequired) ? 'success' : 'failed';
@@ -678,6 +699,18 @@ remediationRouter.post('/:id/result', async (req, res) => {
   const updated = await updateTask(task.id, where, { resultJson, status });
   audit(status === 'success' ? 'remediation.succeeded' : 'remediation.failed', task.id, { exitCode, preHash: finalPreHash });
   dispatch(status === 'success' ? 'remediation.succeeded' : 'remediation.failed', { task: updated });
+  // Circuit breaker feed: every terminal outcome feeds the auto-rem breaker
+  // (successes roll the per-device consecutive counter back; failures/timeouts
+  // advance it and count toward the fleet failure-rate window). uninstall_agent
+  // is excluded — it is operator-initiated device removal, not auto-remediation.
+  if (task.action !== 'uninstall_agent') {
+    try {
+      const { getRemediationBreaker } = await import('./breaker-instance.js');
+      getRemediationBreaker().record(task.deviceId, task.action, status === 'success' ? 'success' : 'failed');
+    } catch (bkErr) {
+      console.warn('[remediation] breaker record failed', String(bkErr).slice(0, 150));
+    }
+  }
   // Auto-verify chain: verification compares the last scan's software rows, so
   // on success request a fresh scan ( honored by auto_verify_remediation ). The
   // agent picks it up on its next heartbeat; when that inventory lands, the

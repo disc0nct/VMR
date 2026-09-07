@@ -185,7 +185,7 @@ inventoryRouter.post('/:id/inventory', async (req, res) => {
   const parsed = inventorySchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.issues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; ') });
   const result = await withDb(async () => {
-    const dev: any = await prisma.device.findUnique({ where: { id: req.params.id } });
+    const dev: any = await prisma.device.findUnique({ where: { id: req.params.id }, include: { agent: { select: { lastHeartbeat: true } } } });
     if (!dev) return null;
     const updated = await prisma.device.update({
       where: { id: req.params.id },
@@ -240,12 +240,31 @@ inventoryRouter.post('/:id/inventory', async (req, res) => {
                 const { appendAudit } = await import('../audit/routes.js');
                 await appendAudit({ action: 'finding.discovered', targetType: 'finding', targetId: createdFinding.id, afterJson: { cve: v.cveId, host: updated.hostname, software: `${s.name} ${s.version}`, risk } });
               } catch {}
-              // Auto-remediation check (global toggle + policy enabled + risk >= threshold)
+              // Auto-remediation check (global toggle + breaker + device health + policy + risk >= threshold + open-task dedup)
               try {
                 const { isAutoRemediationEnabled } = await import('../settings/routes.js');
+                const { getRemediationBreaker } = await import('../remediation/breaker-instance.js');
+                const { openTaskStatuses } = await import('../remediation/breaker.js');
                 const globalEnabled = await isAutoRemediationEnabled();
                 if (!globalEnabled) {
                   // Auto-remediation is globally disabled — skip
+                } else {
+                // Circuit breaker: stop creating tasks when tasks are failing abnormally
+                const breaker = getRemediationBreaker();
+                const bk = breaker.canAutoCreate();
+                if (!bk.allowed) {
+                  try {
+                    const { appendAudit } = await import('../audit/routes.js');
+                    await appendAudit({ action: 'remediation.breaker_blocked', targetType: 'device', targetId: updated.id, afterJson: { reason: bk.state.reason, detail: bk.state.detail } });
+                  } catch {}
+                } else
+                // Device-health gate: only create auto tasks for devices with a
+                // fresh agent heartbeat (agents poll ~30s; 15 min = visibly stale)
+                if (!isAgentOnline(dev.agent?.lastHeartbeat) && !(await isAgentOnlineById(updated.id))) {
+                  try {
+                    const { appendAudit } = await import('../audit/routes.js');
+                    await appendAudit({ action: 'remediation.auto_skipped_offline', targetType: 'device', targetId: updated.id, afterJson: { cve: v.cveId, risk } });
+                  } catch {}
                 } else {
                 const pol: any = await prisma.policy.findFirst({ where: { type: 'auto_remediate', enabled: true } });
                 if (pol) {
@@ -254,6 +273,24 @@ inventoryRouter.post('/:id/inventory', async (req, res) => {
                   const allowActions: string[] = cfg.allowActions || ['pkg_update'];
                   if (risk >= threshold && allowActions.includes('pkg_update')) {
                     const requireApproval = cfg.requireApproval !== false;
+                    // Dedup: skip if an open task already exists for this
+                    // device+CVE+action (pending/scheduled/dispatched/executing).
+                    // Without this, every 6h scan re-creates the same task
+                    // while the first one waits in the queue.
+                    const dup = await prisma.remediationTask.findFirst({
+                      where: {
+                        deviceId: updated.id,
+                        action: 'pkg_update',
+                        status: { in: openTaskStatuses() },
+                        OR: [
+                          { paramsJson: { contains: v.cveId } },
+                          { findingId: createdFinding.id },
+                        ],
+                      },
+                    });
+                    if (dup) {
+                      // already queued — keep the audit trail but do not duplicate
+                    } else {
                     const params: any = { pkg: s.name, targetVersion: v.fixedVersion || 'latest', cve: v.cveId };
                     const payloadHash = 'sha256:' + crypto.createHash('sha256').update(JSON.stringify(params)).digest('hex').slice(0, 16);
                     await prisma.remediationTask.create({
@@ -269,10 +306,24 @@ inventoryRouter.post('/:id/inventory', async (req, res) => {
                         dryRun: false,
                       } as any,
                     });
+                    try {
+                      const { appendAudit } = await import('../audit/routes.js');
+                      await appendAudit({ action: 'remediation.auto_created', targetType: 'device', targetId: updated.id, afterJson: { cve: v.cveId, pkg: s.name, risk, policyId: pol.id, requireApproval } });
+                    } catch {}
+                    }
                   }
                 }
                 }
-              } catch {}
+                }
+              } catch (autoRemErr) {
+                // Never swallow silently again: log + audit. The task pipeline
+                // (create/sign/dispatch) must stay observable when it breaks.
+                console.warn('[auto-rem] trigger failed:', String(autoRemErr).slice(0, 200));
+                try {
+                  const { appendAudit } = await import('../audit/routes.js');
+                  await appendAudit({ action: 'remediation.auto_error', targetType: 'device', targetId: updated.id, afterJson: { error: String(autoRemErr).slice(0, 300) } });
+                } catch {}
+              }
             }
           }
         }
@@ -746,6 +797,17 @@ function isAgentOnline(lastHeartbeat: any): boolean {
   if (!lastHeartbeat) return false;
   const ageMs = Date.now() - new Date(lastHeartbeat).getTime();
   return Number.isFinite(ageMs) && ageMs < 5 * 60 * 1000;
+}
+
+// Heartbeat check by id — used by the auto-remediation trigger when the
+// surrounding query did not include the agent relation.
+async function isAgentOnlineById(deviceId: string): Promise<boolean> {
+  try {
+    const a = await prisma.agent.findUnique({ where: { deviceId }, select: { lastHeartbeat: true } });
+    return isAgentOnline(a?.lastHeartbeat);
+  } catch {
+    return false; // if we cannot see the agent, treat as not online (fail-closed)
+  }
 }
 
 async function auditDevice(action: string, targetId: string, afterJson?: any) {
