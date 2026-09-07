@@ -510,6 +510,22 @@ td .button--ghost[data-hovered="true"],
   opacity: 0.45 !important;
 }
 
+/* ═══ Login error jiggle ═══
+   Auth failures shake the login card (macOS-password-dialog style) instead
+   of any page refresh; the Alert below the fields carries the reason. */
+[data-jiggle="true"] {
+  animation: vmr-jiggle 420ms cubic-bezier(0.36, 0.07, 0.19, 0.97) both;
+}
+@keyframes vmr-jiggle {
+  10%, 90% { transform: translateX(-1px); }
+  20%, 80% { transform: translateX(2px); }
+  30%, 50%, 70% { transform: translateX(-4px); }
+  40%, 60% { transform: translateX(4px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  [data-jiggle="true"] { animation: none; }
+}
+
 /* ═══ No focus rectangle after mouse clicks ═══
    React Aria sets data-focus-visible even for pointer-activated buttons in
    some flows, painting a 2px rectangular ring that "sticks" after clicking

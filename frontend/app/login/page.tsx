@@ -32,6 +32,15 @@ function LoginInner() {
   const [msgOk, setMsgOk] = useState(false);
   const [loading, setLoading] = useState(false);
   const [checking, setChecking] = useState(false);
+  // Jiggle: shakes the card on auth errors so the failure is felt, not just
+  // read. Times out after the animation; no remount, no focus loss.
+  const [jiggling, setJiggling] = useState(false);
+  function jiggle() {
+    setJiggling(false);
+    // reflow so re-triggering mid-animation restarts cleanly
+    requestAnimationFrame(() => setJiggling(true));
+    setTimeout(() => setJiggling(false), 450);
+  }
 
   // Never trust localStorage alone: validate a stored session against the
   // backend (GET /auth/me). Valid -> resume to nextPath. Definitive rejection
@@ -82,6 +91,7 @@ function LoginInner() {
         if (j.mfaRequired) { setMfaRequired(true); setMsg("Enter the 6-digit code from your authenticator app"); return; }
         setMsg(j.error === "Invalid credentials" ? "Invalid credentials — check email and password" : `Error: ${typeof j.error === "string" ? j.error : JSON.stringify(j.error)}`);
         if (!r.status) setMsg(`Cannot reach API at ${api} — is the backend running on :3001?`);
+        jiggle();
         return;
       }
       localStorage.setItem("vmr_token", j.token);
@@ -101,7 +111,7 @@ function LoginInner() {
           }
         } catch { try { window.location.assign(nextPath); } catch {} }
       }, 1500);
-    } catch { setMsg(`Network error — is the backend running on :3001?`); }
+    } catch { setMsg(`Network error — is the backend running on :3001?`); jiggle(); }
     finally { setLoading(false); }
   }
 
@@ -117,7 +127,11 @@ function LoginInner() {
           </div>
 
           <form onSubmit={submit}>
-            <Card variant="transparent" className="bg-surface border border-[var(--border-default)] rounded-lg shadow-sm p-6 space-y-4">
+            <Card
+              variant="transparent"
+              className="bg-surface border border-[var(--border-default)] rounded-lg shadow-sm p-6 space-y-4"
+              data-jiggle={jiggling ? "true" : undefined}
+            >
               <TextField value={email} onChange={setEmail} isRequired name="email" autoComplete="email" fullWidth>
                 <Label className="block text-2xs font-mono uppercase tracking-[0.08em] text-text-muted mb-1.5">Email</Label>
                 <Input placeholder="you@company.com"
