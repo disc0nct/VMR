@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { Shell, PageHeader, Content } from "../../components/shell";
-import { Card, Button, EmptyState } from "../../components/ui";
+import { Card, Button, EmptyState, RefreshButton } from "../../components/ui";
 import { PopupToast } from "../../components/toast";
 import { humanStatus } from "../../components/format";
 import { Pager } from "../../components/pager";
@@ -396,7 +396,7 @@ export default function RemediationsPage() {
                 </Tooltip.Trigger>
                 <Tooltip.Content>{canAutoRem ? "Toggle global auto-remediation (also on Policies)" : `Requires SuperAdmin — you are ${role || "not signed in"}`}</Tooltip.Content>
               </Tooltip>
-              <Button variant="secondary" size="sm" loading={refreshing} onClick={() => load(true)}><RefreshCw size={14} className="shrink-0" />Refresh</Button>
+              <RefreshButton loading={refreshing} onClick={() => load(true)} />
             </div>
           }
         >

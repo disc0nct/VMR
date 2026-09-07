@@ -4,7 +4,7 @@ import Link from "next/link";
 import { Alert, Chip, Label, SearchField, Table, Tooltip } from "@heroui/react";
 import { prettyOs } from "../../components/format";
 import { Shell, PageHeader, Content } from "../../components/shell";
-import { Card, Skeleton, EmptyState, Button } from "../../components/ui";
+import { Card, Skeleton, EmptyState, Button, RefreshButton } from "../../components/ui";
 
 import { Pager } from "../../components/pager";
 import { EnrollWizard } from "../../components/enroll-wizard";
@@ -114,7 +114,7 @@ export default function DevicesPage() {
             title="Hosts"
             actions={
               <div className="flex items-center gap-2">
-                <Button variant="secondary" size="sm" loading={refreshing} onClick={() => refresh(true)}><RefreshCw size={14} className="shrink-0" />Refresh</Button>
+                <RefreshButton loading={refreshing} onClick={() => refresh(true)} />
                 <Button variant="primary" size="sm" onClick={() => setShowEnroll(s => !s)}>{showEnroll ? <><X size={14} className="shrink-0" />Hide enrollment</> : <><UserPlus size={14} className="shrink-0" />Enroll new host</>}</Button>
               </div>
             }

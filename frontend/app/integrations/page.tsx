@@ -2,7 +2,7 @@
 import { useEffect, useState, useCallback } from "react";
 import { RefreshCw, Send, Workflow } from "lucide-react";
 import { Shell, PageHeader, Content } from "../../components/shell";
-import { Card, Button, Skeleton } from "../../components/ui";
+import { Card, Button, Skeleton, RefreshButton } from "../../components/ui";
 import { Alert, Chip, Label, ListBox, Select, Table } from "@heroui/react";
 import { useRole } from "../../components/rbac";
 
@@ -326,7 +326,7 @@ export default function IntegrationsPage() {
           subtitle="Last 5 webhook / adapter deliveries — HMAC X-VMR-Signature sha256=HMAC(secret,rawBody), CEF when X-VMR-Format: CEF"
           actions={
             <div className="flex items-center gap-2">
-              <Button variant="secondary" size="sm" loading={dispatchLoading} onClick={fetchDispatches}><RefreshCw size={14} className="shrink-0" />Refresh</Button>
+              <RefreshButton loading={dispatchLoading} onClick={fetchDispatches} />
               <Button variant="secondary" onClick={handleExportN8n}><Workflow size={14} className="shrink-0" />n8n workflow export</Button>
             </div>
           }

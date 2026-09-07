@@ -5,7 +5,7 @@ import { useSearchParams } from "next/navigation";
 import { Download, FilePlus2, RefreshCw, RotateCcw } from "lucide-react";
 import { Alert, Chip, ListBox, Select, Skeleton, Table, Tooltip } from "@heroui/react";
 import { Shell, PageHeader, Content } from "../../components/shell";
-import { Button, Card, EmptyState, Meter, Stat } from "../../components/ui";
+import { Button, Card, EmptyState, Meter, Stat, RefreshButton } from "../../components/ui";
 import { useAuth, authHeaders } from "../../components/auth";
 import { useRole } from "../../components/rbac";
 import { timeAgo, prettyOs } from "../../components/format";
@@ -380,7 +380,7 @@ export default function EolPage() {
               </Tooltip.Trigger>
               <Tooltip.Content>Download the inventory table as CSV</Tooltip.Content>
             </Tooltip>
-            <Button variant="secondary" size="sm" loading={refreshing} onClick={() => loadAll(true)}><RefreshCw size={14} className="shrink-0" />Refresh</Button>
+            <RefreshButton loading={refreshing} onClick={() => loadAll(true)} />
             </>
           }
         >

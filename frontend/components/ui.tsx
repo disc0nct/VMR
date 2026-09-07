@@ -1,6 +1,6 @@
 "use client";
 import { useState } from "react";
-import { Check, Copy, X } from "lucide-react";
+import { Check, Copy, RefreshCw, X } from "lucide-react";
 import {
   Button as HeroButton,
   Card as HeroCard,
@@ -49,6 +49,29 @@ export function Button({ variant = "secondary", loading, disabled, title, classN
           {children as React.ReactNode}
         </>
       ) : (children as React.ReactNode)}
+    </HeroButton>
+  );
+}
+
+/* ── RefreshButton ── the RefreshCw arrow itself spins inside the button
+   while loading (no generic spinner) — the refresh affordance stays the
+   same icon the user already knows. */
+export function RefreshButton({ loading, onPress, onClick, label = "Refresh", className = "" }: {
+  loading?: boolean; onPress?: () => void; onClick?: () => void; label?: string; className?: string;
+}) {
+  return (
+    <HeroButton
+      variant="secondary"
+      size="sm"
+      isPending={loading || undefined}
+      isDisabled={loading || undefined}
+      onPress={onPress}
+      onClick={onClick}
+      className={className}
+      aria-label={loading ? "Refreshing" : label}
+    >
+      <RefreshCw size={14} className={`shrink-0 ${loading ? "vmr-spin" : ""}`} />
+      {label}
     </HeroButton>
   );
 }

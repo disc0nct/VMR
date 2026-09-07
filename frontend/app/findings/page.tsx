@@ -3,7 +3,7 @@ import { useEffect, useState, useCallback, useMemo, Suspense } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Shell, PageHeader, Content } from "../../components/shell";
-import { EmptyState, Button as VmrButton } from "../../components/ui";
+import { EmptyState, Button as VmrButton, RefreshButton } from "../../components/ui";
 import { PopupToast } from "../../components/toast";
 import { humanStatus } from "../../components/format";
 import { useAuth } from "../../components/auth";
@@ -485,7 +485,7 @@ export default function FindingsPage() {  const auth = useAuth();
             <Card.Title className="text-xs font-semibold text-text-primary uppercase tracking-wide">Filters</Card.Title>
             <div className="flex items-center gap-2">
               <span className="mono text-2xs text-text-muted">KEV first · risk desc · SLA asc</span>
-              <VmrButton variant="secondary" size="sm" loading={refreshing} onPress={() => fetchFindings(true)}><RefreshCw size={14} className="shrink-0" />Refresh</VmrButton>
+              <RefreshButton loading={refreshing} onPress={() => fetchFindings(true)} />
             </div>
           </Card.Header>
           <Card.Content className="p-3">

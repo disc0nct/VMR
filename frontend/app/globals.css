@@ -600,6 +600,18 @@ html[data-sb="collapsed"] aside#vmr-sidebar .vmr-nav-row .nav-item-inner { width
 html[data-sb="collapsed"] .icon-when-expanded { display: none !important; }
 html:not([data-sb="collapsed"]) .icon-when-collapsed { display: none !important; }
 
+/* Refresh button: the arrow icon itself rotates while loading */
+.vmr-spin {
+  animation: vmr-spin 900ms linear infinite;
+}
+@keyframes vmr-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .vmr-spin { animation: none; }
+}
+
 /* ═══ Login error jiggle ═══
    Auth failures shake the login card (macOS-password-dialog style) instead
    of any page refresh; the Alert below the fields carries the reason. */

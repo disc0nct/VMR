@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { RefreshCw, RotateCcw } from "lucide-react";
 import { Shell, PageHeader, Content } from "../../components/shell";
-import { Card, Button, EmptyState } from "../../components/ui";
+import { Card, Button, EmptyState, RefreshButton } from "../../components/ui";
 import { humanStatus } from "../../components/format";
 import { Alert, Chip, ScrollShadow, Skeleton, Table } from "@heroui/react";
 
@@ -55,7 +55,7 @@ export default function ScansPage() {
     <Shell active="/scans">
       <PageHeader title="Scans" subtitle="Scan history — agent marks completed on next heartbeat" />
       <Content>
-        <Card padding="p-0" actions={<Button variant="secondary" size="sm" loading={refreshing} onClick={() => loadScans(true)}><RefreshCw size={14} className="shrink-0" />Refresh</Button>}>
+        <Card padding="p-0" actions={<RefreshButton loading={refreshing} onClick={() => loadScans(true)} />}>
           {scansLoading ? <div className="p-4 space-y-2">{[...Array(3)].map((_, i) => <Skeleton key={i} />)}</div>
           : scansError ? (
             <div className="p-4">
