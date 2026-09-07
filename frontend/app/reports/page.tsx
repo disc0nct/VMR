@@ -3,8 +3,9 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Shell, PageHeader, Content } from "../../components/shell";
-import { Card, Badge, Button, Skeleton, CopyButton, EmptyState } from "../../components/ui";
-import { ThemeToggle } from "../../components/theme-toggle";
+import { Card, Button, Skeleton, CopyButton, EmptyState } from "../../components/ui";
+import { Download, FileText, RotateCcw, ShieldCheck } from "lucide-react";
+import { Button as HeroButton, ButtonGroup, Chip, Table } from "@heroui/react";
 import { AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer, PieChart, Pie, Cell, BarChart, Bar, Legend } from "recharts";
 
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
@@ -170,11 +171,11 @@ export default function ReportsPage() {
 
   return (
     <Shell active="/reports">
-      <PageHeader title="Reports & Compliance" subtitle="Executive summaries, CIS benchmarks, SLA compliance, exports"
-        actions={<div className="flex items-center gap-2"><ThemeToggle /><div className="flex rounded-md border border-[var(--border-default)] overflow-hidden mono text-xs"><button onClick={() => setPeriod("7d")} className={`px-3 py-1.5 ${period==="7d" ? "bg-[var(--accent)] text-white" : "bg-[var(--bg-surface)] text-text-secondary hover:bg-[var(--bg-surface-hover)]"}`}>7d</button><button onClick={() => setPeriod("30d")} className={`px-3 py-1.5 border-x border-[var(--border-default)] ${period==="30d" ? "bg-[var(--accent)] text-white" : "bg-[var(--bg-surface)] text-text-secondary hover:bg-[var(--bg-surface-hover)]"}`}>30d</button><button onClick={() => setPeriod("90d")} className={`px-3 py-1.5 ${period==="90d" ? "bg-[var(--accent)] text-white" : "bg-[var(--bg-surface)] text-text-secondary hover:bg-[var(--bg-surface-hover)]"}`}>90d</button></div></div>} />
+      <PageHeader title="Reports & Compliance" subtitle="Executive summaries, CIS benchmarks, SLA compliance, exports" />
       <Content>
         {/* 10 KPIs §10 */}
-        <Card title="KPIs — 10 compliance metrics" subtitle={`Period ${period} • source: ${summary?.source || "—"}`}>
+        <Card title="KPIs — 10 compliance metrics" subtitle={`Period ${period} • source: ${summary?.source || "—"}`}
+          actions={<ButtonGroup className="mono text-xs"><HeroButton variant={period==="7d" ? "primary" : "outline"} size="sm" onPress={() => setPeriod("7d")}>7d</HeroButton><HeroButton variant={period==="30d" ? "primary" : "outline"} size="sm" onPress={() => setPeriod("30d")}>30d</HeroButton><HeroButton variant={period==="90d" ? "primary" : "outline"} size="sm" onPress={() => setPeriod("90d")}>90d</HeroButton></ButtonGroup>}>
           {summary ? (
             <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
               {kpiCards.map(([label, value, cls]) => (
@@ -185,7 +186,7 @@ export default function ReportsPage() {
               ))}
             </div>
           ) : summaryLoading ? <Skeleton className="h-24" />
-          : <EmptyState title="Could not load report summary" description="The summary request failed — KPIs are unavailable, not zero." action={<Button variant="primary" onClick={loadAll}>Retry</Button>} />}
+          : <EmptyState title="Could not load report summary" description="The summary request failed — KPIs are unavailable, not zero." action={<Button variant="primary" onClick={loadAll}><RotateCcw size={14} className="shrink-0" />Retry</Button>} />}
           {summary && <div className="mt-3 mono text-2xs text-text-muted">Risk {summary.riskScore} • SLA {summary?.compliance?.slaCompliance ?? "—"}% • CIS {summary?.compliance?.cisScore ?? "—"} • {summary?.devices?.total ?? "—"} hosts • {summary?.findings?.total ?? "—"} findings • MTTR {summary?.remediation?.mttrHours ?? "—"}h • auto {summary?.remediation?.autoRate ?? "—"}% • playbooks {summary?.remediation?.playbookSuccessRate ?? "—"}% • reappeared {summary?.findings?.reappeared ?? 0}</div>}
         </Card>
 
@@ -206,7 +207,7 @@ export default function ReportsPage() {
               </ResponsiveContainer>
             </div>
           ) : (trendsLoading || summaryLoading || complianceLoading) ? <Skeleton className="h-[220px]" />
-          : <EmptyState title="Could not load trend data" description="The burndown request failed — the chart is unavailable, not empty." action={<Button variant="primary" onClick={loadAll}>Retry</Button>} />}
+          : <EmptyState title="Could not load trend data" description="The burndown request failed — the chart is unavailable, not empty." action={<Button variant="primary" onClick={loadAll}><RotateCcw size={14} className="shrink-0" />Retry</Button>} />}
           {burndownData.length ? <div className="mt-2 flex gap-4 mono text-2xs text-text-muted"><span className="flex items-center gap-1"><span className="w-3 h-0.5 bg-amber-500" /> riskAvg</span><span className="flex items-center gap-1"><span className="w-3 h-0.5 bg-[var(--danger)]" /> open</span><span className="flex items-center gap-1"><span className="w-3 h-0.5 bg-[var(--accent)]" /> closed</span><span className="ml-auto">click a point for week detail</span></div> : null}
           {(() => {
             const sel = selWeek ? burndownData.find((b: any) => b.week === selWeek) : null;
@@ -231,11 +232,11 @@ export default function ReportsPage() {
               <div className="h-[180px]">
                 <ResponsiveContainer width="100%" height="100%">
                   <PieChart>
-                    <Pie data={osData} cx="50%" cy="50%" innerRadius={50} outerRadius={70} dataKey="value" label={({ name, value }: any) => `${name} ${value}`} onClick={(d: any) => { const name = d?.name ?? d?.payload?.name; if (name) router.push(`/devices?os=${encodeURIComponent(name)}`); }} cursor="pointer">
-                      {osData.map((_, i) => <Cell key={i} fill={i===0 ? "#3B82F6" : i===1 ? "#F59E0B" : "#94A3B8"} cursor="pointer" />)}
+                    <Pie data={osData} cx="50%" cy="50%" innerRadius={50} outerRadius={70} dataKey="value" onClick={(d: any) => { const name = d?.name ?? d?.payload?.name; if (name) router.push(`/devices?os=${encodeURIComponent(name)}`); }} cursor="pointer">
+                      {osData.map((d: any) => <Cell key={d.name} fill={d.name === "Windows" ? "var(--accent)" : d.name === "Linux" ? "var(--warning)" : "var(--text-muted)"} cursor="pointer" />)}
                     </Pie>
                     <Tooltip contentStyle={{ background: "var(--bg-surface)", border: "1px solid var(--border-default)", fontSize: 12 }} />
-                    <Legend />
+                    <Legend formatter={(v: string, entry: any) => `${v}: ${entry?.payload?.value ?? ""}`} />
                   </PieChart>
                 </ResponsiveContainer>
               </div>
@@ -263,27 +264,41 @@ export default function ReportsPage() {
             <Card title="Compliance — reports" subtitle={`Period ${period} • ${compliance?.reports?.length || 0} reports • hash per-report`}>
               {compliance ? (
                 <div className="overflow-auto">
-                  <table className="data-table">
-                    <thead><tr><th>Period</th><th>CIS</th><th>SLA</th><th>Hosts</th><th>Findings</th><th>Fixed</th><th>Hash</th><th>Generated</th></tr></thead>
-                    <tbody>
-                      {(compliance.reports || []).map((r: any) => (
-                        <tr key={r.id}>
-                          <td className="mono"><Badge variant="neutral">{r.period}</Badge></td>
-                          <td className="mono">{r.cisScore ?? compliance.cis?.score ?? '—'}</td>
-                          <td className="mono">{r.slaCompliance ?? compliance.sla?.compliance ?? '—'}%</td>
-                          <td>{r.totalDevices}</td>
-                          <td>{r.totalFindings}</td>
-                          <td className="text-accent">{r.fixedCount}</td>
-                          <td className="mono text-2xs">{r.hash?.slice(0,16) || '—'}<span className="text-text-muted">…</span></td>
-                          <td className="mono text-2xs text-text-muted">{r.generatedAt ? new Date(r.generatedAt).toLocaleString() : '—'}</td>
-                        </tr>
-                      ))}
-                      {(!compliance.reports || compliance.reports.length===0) && <tr><td colSpan={8} className="text-center py-3 text-text-muted text-xs">No reports yet — verify a remediation to persist ComplianceReport</td></tr>}
-                    </tbody>
-                  </table>
+                  <Table variant="secondary">
+                    <Table.ScrollContainer>
+                      <Table.Content aria-label="Compliance reports" className="min-w-[760px]">
+                        <Table.Header>
+                          <Table.Column isRowHeader>Period</Table.Column>
+                          <Table.Column>CIS</Table.Column>
+                          <Table.Column>SLA</Table.Column>
+                          <Table.Column>Hosts</Table.Column>
+                          <Table.Column>Findings</Table.Column>
+                          <Table.Column>Fixed</Table.Column>
+                          <Table.Column>Hash</Table.Column>
+                          <Table.Column>Generated</Table.Column>
+                        </Table.Header>
+                        <Table.Body renderEmptyState={() => (
+                          <div className="text-center py-3 text-text-muted text-xs">No reports yet — verify a remediation to persist ComplianceReport</div>
+                        )}>
+                          {(compliance.reports || []).map((r: any) => (
+                            <Table.Row key={r.id} id={r.id}>
+                              <Table.Cell className="mono"><Chip color="default" variant="soft" size="sm">{r.period}</Chip></Table.Cell>
+                              <Table.Cell className="mono">{r.cisScore ?? compliance.cis?.score ?? '—'}</Table.Cell>
+                              <Table.Cell className="mono">{r.slaCompliance ?? compliance.sla?.compliance ?? '—'}%</Table.Cell>
+                              <Table.Cell>{r.totalDevices}</Table.Cell>
+                              <Table.Cell>{r.totalFindings}</Table.Cell>
+                              <Table.Cell className="text-accent">{r.fixedCount}</Table.Cell>
+                              <Table.Cell className="mono text-2xs">{r.hash?.slice(0,16) || '—'}<span className="text-text-muted">…</span></Table.Cell>
+                              <Table.Cell className="mono text-2xs text-text-muted">{r.generatedAt ? new Date(r.generatedAt).toLocaleString() : '—'}</Table.Cell>
+                            </Table.Row>
+                          ))}
+                        </Table.Body>
+                      </Table.Content>
+                    </Table.ScrollContainer>
+                  </Table>
                 </div>
               ) : complianceLoading ? <Skeleton className="h-24" />
-              : <EmptyState title="Could not load compliance reports" description="The compliance request failed — reports are unavailable, not empty." action={<Button variant="primary" onClick={loadAll}>Retry</Button>} />}
+              : <EmptyState title="Could not load compliance reports" description="The compliance request failed — reports are unavailable, not empty." action={<Button variant="primary" onClick={loadAll}><RotateCcw size={14} className="shrink-0" />Retry</Button>} />}
             </Card>
 
             {/* CIS benchmarks */}
@@ -300,9 +315,9 @@ export default function ReportsPage() {
             {/* Exports + bundle verify */}
             <Card title="Exports & bundle verify">
               <div className="flex flex-wrap gap-2">
-                <Button onClick={handleExportCsv}>Export CSV</Button>
-                <Button onClick={handleBundleVerify} loading={bundleLoading}>Bundle verify — download + sha256</Button>
-                <Button loading={loadingPdf} onClick={loadPdf}>Generate compliance PDF</Button>
+                <Button onClick={handleExportCsv}><Download size={14} className="shrink-0" />Export CSV</Button>
+                <Button onClick={handleBundleVerify} loading={bundleLoading}><ShieldCheck size={14} className="shrink-0" />Bundle verify — download + sha256</Button>
+                <Button loading={loadingPdf} onClick={loadPdf}><FileText size={14} className="shrink-0" />Generate compliance PDF</Button>
               </div>
               {exportError && <div className="mt-3 text-xs text-danger bg-danger/10 border border-danger/20 rounded px-3 py-2">{exportError}</div>}
               {bundleError && <div className="mt-3 text-xs text-danger bg-danger/10 border border-danger/20 rounded px-3 py-2">{bundleError}</div>}

@@ -2,14 +2,15 @@
 import { useCallback, useEffect, useMemo, useState, Suspense } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
+import { Download, FilePlus2, RefreshCw, RotateCcw } from "lucide-react";
+import { Chip, ListBox, Select, Skeleton, Table, Tooltip } from "@heroui/react";
 import { Shell, PageHeader, Content } from "../../components/shell";
-import { Badge, Button, Card, EmptyState, Meter, Skeleton, Stat } from "../../components/ui";
+import { Button, Card, EmptyState, Meter, Stat } from "../../components/ui";
 import { useAuth, authHeaders } from "../../components/auth";
 import { useRole } from "../../components/rbac";
-import { timeAgo } from "../../components/format";
+import { timeAgo, prettyOs } from "../../components/format";
 import {
   EolExceptionModal,
-  EolStateBadge,
   EOL_STATES,
   EOL_STATE_META,
   EOL_DATE_STATES,
@@ -22,6 +23,17 @@ const API = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1").
 // Default inventory scope: hosts past or near end of life. ?state= can narrow
 // to any of the 6 lifecycle states (deep links like /eol?state=eol).
 const INVENTORY_STATES = ["eol", "approaching_eol", "eol_grace"];
+
+// Lifecycle-state chip colors (HeroUI semantic palette): the same 6-state
+// vocabulary EOL_STATE_META covers, mapped to Chip colors for the table.
+const EOL_STATE_CHIP_COLOR: Record<string, "success" | "warning" | "danger" | "accent" | "default"> = {
+  eol: "danger",
+  approaching_eol: "warning",
+  eol_grace: "warning",
+  extended_support: "accent",
+  supported: "success",
+  unknown: "default",
+};
 
 // Module-level (stable identity), same shape as findings/page.tsx: applies
 // ?state= on mount AND on same-route query changes. Must live outside the page
@@ -36,8 +48,20 @@ function ErrorState({ message, onRetry }: { message: string; onRetry: () => void
   return (
     <div className="border border-danger/30 bg-danger/10 rounded-lg p-4 text-center space-y-2">
       <div className="mono text-xs text-danger">{message}</div>
-      <Button variant="secondary" onClick={onRetry}>Retry</Button>
+      <Button variant="secondary" onClick={onRetry}><RotateCcw size={14} className="shrink-0" />Retry</Button>
     </div>
+  );
+}
+
+/* Lifecycle-state badge → HeroUI Chip. Same label vocabulary as
+   EolStateBadge/EOL_STATE_META (shared component, not edited here); the
+   unknown-state fallback keeps identical wording. */
+function EolStateChip({ state }: { state: string | null | undefined }) {
+  const meta = (state && EOL_STATE_META[state]) || EOL_STATE_META.unknown;
+  return (
+    <Chip color={EOL_STATE_CHIP_COLOR[state || "unknown"] || "default"} variant="soft" size="sm" className="font-mono text-2xs">
+      {meta.label}
+    </Chip>
   );
 }
 
@@ -53,6 +77,7 @@ export default function EolPage() {
   const [horizons, setHorizons] = useState<{ d90: any[]; d180: any[]; d365: any[] }>({ d90: [], d180: [], d365: [] });
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
+  const [refreshing, setRefreshing] = useState(false);
   const [stateFilter, setStateFilter] = useState("");
   const [modalDevice, setModalDevice] = useState<any | null>(null);
   const [toast, setToast] = useState("");
@@ -65,11 +90,12 @@ export default function EolPage() {
     if (st && EOL_STATES.includes(st)) setStateFilter((cur) => (cur === st ? cur : st));
   }, []);
 
-  const loadAll = useCallback(() => {
+  const loadAll = useCallback((manual = false) => {
     if (auth.loaded && !auth.user) return;
     setLoadError("");
+    if (manual) setRefreshing(true);
     let done = 0;
-    const finish = () => { done++; if (done >= 7) setLoading(false); };
+    const finish = () => { done++; if (done >= 7) { setLoading(false); setRefreshing(false); } };
     const markFail = () => setLoadError("Failed to load lifecycle data. Check the API and retry.");
     const H = authHeaders();
     // Exceptions 403 for Auditor/Viewer (backend: Analyst+ read) — auxiliary
@@ -243,12 +269,6 @@ export default function EolPage() {
       <PageHeader
         title="Lifecycle"
         subtitle="OS end-of-life posture — which hosts are past vendor support, what expires next, and which exceptions cover the gap"
-        actions={
-          <div className="flex items-center gap-2">
-            <Button variant="secondary" onClick={exportCsv} disabled={loading || rows.length === 0} title="Download the inventory table as CSV">Export CSV</Button>
-            <Button variant="secondary" onClick={() => { setLoading(true); loadAll(); }}>Refresh</Button>
-          </div>
-        }
       />
       <Content>
         {/* Feed freshness: null-safe — a 503/failed fetch renders nothing. */}
@@ -299,7 +319,12 @@ export default function EolPage() {
                   {canApprove ? (
                     <Button variant="primary" loading={approvePendingId === e.id} disabled={approvePendingId !== null} onClick={() => handleApprove(e)}>Approve</Button>
                   ) : (
-                    <span title="Requires Operator+ to approve"><Button variant="ghost" disabled>Approve</Button></span>
+                    <Tooltip>
+                      <Tooltip.Trigger>
+                        <span><Button variant="ghost" disabled>Approve</Button></span>
+                      </Tooltip.Trigger>
+                      <Tooltip.Content>Requires Operator+ to approve</Tooltip.Content>
+                    </Tooltip>
                   )}
                 </div>
               ))}
@@ -315,19 +340,49 @@ export default function EolPage() {
             : "Hosts at or near end of life, worst first"}
           padding="p-0"
           actions={
-            <select
-              value={stateFilter}
-              onChange={e => setStateFilter(e.target.value)}
-              className="bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2 py-1.5 mono text-xs text-text-primary"
+            <>
+            <Select
+              value={stateFilter || "__all"}
+              onChange={(v) => {
+                const key = v == null ? "" : String(v);
+                setStateFilter(key === "__all" ? "" : key);
+              }}
+              placeholder="All at-risk states"
               aria-label="Filter by lifecycle state"
             >
-              <option value="">All at-risk states</option>
-              {EOL_STATES.map(s => <option key={s} value={s}>{EOL_STATE_META[s].label}</option>)}
-            </select>
+              <Select.Trigger>
+                <Select.Value />
+                <Select.Indicator />
+              </Select.Trigger>
+              <Select.Popover>
+                <ListBox>
+                  <ListBox.Item id="__all" textValue="All at-risk states">
+                    All at-risk states
+                    <ListBox.ItemIndicator />
+                  </ListBox.Item>
+                  {EOL_STATES.map(s => (
+                    <ListBox.Item key={s} id={s} textValue={EOL_STATE_META[s].label}>
+                      {EOL_STATE_META[s].label}
+                      <ListBox.ItemIndicator />
+                    </ListBox.Item>
+                  ))}
+                </ListBox>
+              </Select.Popover>
+            </Select>
+            <Tooltip>
+              <Tooltip.Trigger>
+                <span>
+                  <Button variant="secondary" size="sm" onClick={exportCsv} disabled={loading || rows.length === 0}><Download size={14} className="shrink-0" />Export CSV</Button>
+                </span>
+              </Tooltip.Trigger>
+              <Tooltip.Content>Download the inventory table as CSV</Tooltip.Content>
+            </Tooltip>
+            <Button variant="secondary" size="sm" loading={refreshing} onClick={() => loadAll(true)}><RefreshCw size={14} className="shrink-0" />Refresh</Button>
+            </>
           }
         >
           {loading ? (
-            <div className="p-4 space-y-2">{[...Array(4)].map((_, i) => <Skeleton key={i} />)}</div>
+            <div className="p-4 space-y-2">{[...Array(4)].map((_, i) => <Skeleton key={i} className="h-4 w-full" />)}</div>
           ) : rows.length === 0 ? (
             <EmptyState
               icon="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"
@@ -337,63 +392,75 @@ export default function EolPage() {
                 : "Every host runs an OS release still inside its vendor support window. Horizon bands below show what expires next."}
             />
           ) : (
-            <div className="overflow-auto">
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Host</th>
-                    <th>OS + build</th>
-                    <th>State</th>
-                    <th>EOL date</th>
-                    <th>Days past EOL</th>
-                    <th>KEV</th>
-                    <th>Exception</th>
-                    <th>Actions</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {rows.map((d: any) => {
-                    const lc = d.lifecycle || {};
-                    const eolDate = eolDateCell(d);
-                    const exc = lc.exception || activeExcByDevice[d.id] || null;
-                    return (
-                      <tr key={d.id}>
-                        <td><Link href={`/devices/${d.id}`} className="text-accent hover:underline mono">{d.hostname}</Link></td>
-                        <td className="text-text-secondary text-xs">
-                          {d.os} {d.osVersion}
-                          {lc.osBuild && <span className="mono text-2xs text-text-muted block">build {lc.osBuild}</span>}
-                        </td>
-                        <td><EolStateBadge state={lc.state} /></td>
-                        <td className="mono text-xs text-text-secondary">
-                          {eolDate ? <>{eolDate} <span className="text-2xs text-text-muted">({timeAgo(eolDate)})</span></> : "—"}
-                        </td>
-                        <td className={`mono text-xs font-bold ${typeof lc.daysSinceEol === "number" && EOL_DATE_STATES.includes(lc.state) ? "text-danger" : "text-text-muted"}`}>
-                          {typeof lc.daysSinceEol === "number" && EOL_DATE_STATES.includes(lc.state) ? lc.daysSinceEol : "—"}
-                        </td>
-                        <td>
-                          <Link href={`/findings?deviceId=${d.id}&kev=true`} className="text-xs text-accent hover:underline whitespace-nowrap" title="Open this host's known-exploited findings">
-                            View KEV findings
-                          </Link>
-                        </td>
-                        <td>
-                          {exc ? (
-                            <span className="inline-flex items-center gap-1.5">
-                              <Badge variant={exc.active ? "info" : "neutral"}>{exceptionStateLabel(exc.state)}</Badge>
-                              <span className="mono text-2xs text-text-muted">{exc.daysLeft}d left</span>
-                            </span>
-                          ) : canApprove ? (
-                            <Button variant="ghost" onClick={() => setModalDevice(d)}>Request</Button>
-                          ) : (
-                            <span title="Requires Operator+ to request an exception"><Button variant="ghost" disabled>Request</Button></span>
-                          )}
-                        </td>
-                        <td><Link href={`/findings?deviceId=${d.id}`} className="text-xs text-accent hover:underline whitespace-nowrap">Findings</Link></td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
+            <Table variant="secondary">
+              <Table.ScrollContainer className="overflow-auto">
+                <Table.Content aria-label="Lifecycle inventory" className="min-w-[900px]">
+                  <Table.Header className="sticky top-0 z-10 bg-surface">
+                    <Table.Column isRowHeader>Host</Table.Column>
+                    <Table.Column>OS + build</Table.Column>
+                    <Table.Column>State</Table.Column>
+                    <Table.Column>EOL date</Table.Column>
+                    <Table.Column>Days past EOL</Table.Column>
+                    <Table.Column>KEV</Table.Column>
+                    <Table.Column>Exception</Table.Column>
+                    <Table.Column>Actions</Table.Column>
+                  </Table.Header>
+                  <Table.Body>
+                    {rows.map((d: any) => {
+                      const lc = d.lifecycle || {};
+                      const eolDate = eolDateCell(d);
+                      const exc = lc.exception || activeExcByDevice[d.id] || null;
+                      return (
+                        <Table.Row key={d.id} id={d.id}>
+                          <Table.Cell>
+                            <Link href={`/devices/${d.id}`} className="text-accent hover:underline mono whitespace-nowrap">{d.hostname}</Link>
+                          </Table.Cell>
+                          <Table.Cell className="text-text-secondary text-xs">
+                            {prettyOs(d.os, d.osVersion)}
+                            {lc.osBuild && <span className="mono text-2xs text-text-muted block">build {lc.osBuild}</span>}
+                          </Table.Cell>
+                          <Table.Cell><EolStateChip state={lc.state} /></Table.Cell>
+                          <Table.Cell className="mono text-xs text-text-secondary whitespace-nowrap">
+                            {eolDate ? <>{eolDate} <span className="text-2xs text-text-muted">({timeAgo(eolDate)})</span></> : "—"}
+                          </Table.Cell>
+                          <Table.Cell className={`mono text-xs font-bold ${typeof lc.daysSinceEol === "number" && EOL_DATE_STATES.includes(lc.state) ? "text-danger" : "text-text-muted"}`}>
+                            {typeof lc.daysSinceEol === "number" && EOL_DATE_STATES.includes(lc.state) ? lc.daysSinceEol : "—"}
+                          </Table.Cell>
+                          <Table.Cell>
+                            <Tooltip>
+                              <Tooltip.Trigger>
+                                <Link href={`/findings?deviceId=${d.id}&kev=true`} className="text-xs text-accent hover:underline whitespace-nowrap">
+                                  View KEV findings
+                                </Link>
+                              </Tooltip.Trigger>
+                              <Tooltip.Content>Open this host&apos;s known-exploited findings</Tooltip.Content>
+                            </Tooltip>
+                          </Table.Cell>
+                          <Table.Cell>
+                            {exc ? (
+                              <span className="inline-flex items-center gap-1.5">
+                                <Chip color={exc.active ? "accent" : "default"} variant="soft" size="sm" className="font-mono text-2xs">{exceptionStateLabel(exc.state)}</Chip>
+                                <span className="mono text-2xs text-text-muted">{exc.daysLeft}d left</span>
+                              </span>
+                            ) : canApprove ? (
+                              <Button variant="ghost" aria-label="Request" onClick={() => setModalDevice(d)}><FilePlus2 size={14} className="shrink-0" /></Button>
+                            ) : (
+                              <Tooltip>
+                                <Tooltip.Trigger>
+                                  <span><Button variant="ghost" aria-label="Request" disabled><FilePlus2 size={14} className="shrink-0" /></Button></span>
+                                </Tooltip.Trigger>
+                                <Tooltip.Content>Requires Operator+ to request an exception</Tooltip.Content>
+                              </Tooltip>
+                            )}
+                          </Table.Cell>
+                          <Table.Cell><Link href={`/findings?deviceId=${d.id}`} className="text-xs text-accent hover:underline whitespace-nowrap">Findings</Link></Table.Cell>
+                        </Table.Row>
+                      );
+                    })}
+                  </Table.Body>
+                </Table.Content>
+              </Table.ScrollContainer>
+            </Table>
           )}
         </Card>
 
@@ -411,7 +478,7 @@ export default function EolPage() {
                         <div className="mono text-xs font-medium text-text-primary truncate">{r.hostname}</div>
                         <div className="text-2xs text-text-muted truncate">{r.os} {r.osVersion} • {r.cycle} • EOL {r.eolDate}</div>
                       </div>
-                      <Badge variant={band.tone === "danger" ? "danger" : band.tone === "warning" ? "warning" : "neutral"}>{r.daysLeft}d left</Badge>
+                      <Chip color={band.tone === "danger" ? "danger" : band.tone === "warning" ? "warning" : "default"} variant="soft" size="sm" className="font-mono text-2xs">{r.daysLeft}d left</Chip>
                     </Link>
                   ))}
                   {band.rows.length === 0 && (

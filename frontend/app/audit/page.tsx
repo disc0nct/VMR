@@ -2,12 +2,14 @@
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Shell, PageHeader, Content } from "../../components/shell";
-import { Card, Badge, Button, Skeleton, EmptyState } from "../../components/ui";
-import { ThemeToggle } from "../../components/theme-toggle";
+import { Card, Button, EmptyState } from "../../components/ui";
 import { Pager } from "../../components/pager";
 import { authHeaders } from "../../components/auth";
 import { useRole } from "../../components/rbac";
 import { humanAuditAction, fmtDateTime, timeAgo, shortHash } from "../../components/format";
+import { Button as HeroButton, Calendar, Chip, DateField, DatePicker, Label, SearchField, Skeleton, Table, Tabs, Tooltip } from "@heroui/react";
+import { RotateCcw } from "lucide-react";
+import { parseDate } from "@internationalized/date";
 
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
 const PAGE_SIZES = [10, 20, 50, 100];
@@ -179,12 +181,12 @@ export default function AuditPage() {
   const visible = searched.slice((safePage - 1) * pageSize, safePage * pageSize);
 
   const chainBadge = loading
-    ? <Badge variant="neutral">VERIFYING…</Badge>
+    ? <Chip color="default" variant="soft" size="sm" className="font-mono text-2xs">VERIFYING…</Chip>
     : loadError
-      ? <Badge variant="danger">UNVERIFIED (load failed)</Badge>
+      ? <Chip color="danger" variant="soft" size="sm" className="font-mono text-2xs">UNVERIFIED (load failed)</Chip>
       : chainValid === null
-        ? <Badge variant="neutral">CHAIN UNKNOWN</Badge>
-        : <Badge variant={chainValid ? "success" : "danger"}>{chainValid ? "CHAIN VALID" : "CHAIN BROKEN"}</Badge>;
+        ? <Chip color="default" variant="soft" size="sm" className="font-mono text-2xs">CHAIN UNKNOWN</Chip>
+        : <Chip color={chainValid ? "success" : "danger"} variant="soft" size="sm" className="font-mono text-2xs">{chainValid ? "CHAIN VALID" : "CHAIN BROKEN"}</Chip>;
 
   if (pageDenied) {
     return (
@@ -201,99 +203,173 @@ export default function AuditPage() {
 
   return (
     <Shell active="/audit">
-      <PageHeader title="Audit Trail" subtitle="Immutable hash-chained event log — each entry seals the previous: hₙ = sha256(hₙ₋₁ ‖ event)"
-        actions={
-          <div className="flex items-center gap-2">
-            {chainBadge}
-            <ThemeToggle />
-          </div>
-        } />
+      <PageHeader title="Audit Trail" subtitle="Immutable hash-chained event log — each entry seals the previous: hₙ = sha256(hₙ₋₁ ‖ event)" />
       <Content>
-        <div className="flex gap-1.5 flex-wrap">
-          {[["", "All"], ["remediation.approved", "Approvals"], ["device.enrolled", "Enrollment"], ["finding.discovered", "Discovery"]].map(([v, label]) => (
-            <button key={v} onClick={() => changeFilter(v)}
-              className={`px-2.5 py-1 rounded-md text-xs font-medium ${filter === v ? "bg-accent text-white" : "border border-[var(--border-default)] text-text-secondary hover:bg-surface-hover"}`}>
-              {label}
-            </button>
-          ))}
+        <div className="w-fit max-w-full">
+        <Tabs selectedKey={filter === "" ? "__all" : filter} onSelectionChange={(k) => changeFilter(String(k) === "__all" ? "" : String(k))}>
+          <Tabs.ListContainer>
+            <Tabs.List aria-label="Audit event filter">
+              <Tabs.Tab key="__all" id="__all" className="text-xs font-medium whitespace-nowrap">All<Tabs.Indicator /></Tabs.Tab>
+              <Tabs.Tab key="remediation.approved" id="remediation.approved" className="text-xs font-medium whitespace-nowrap">Approvals<Tabs.Indicator /></Tabs.Tab>
+              <Tabs.Tab key="device.enrolled" id="device.enrolled" className="text-xs font-medium whitespace-nowrap">Enrollment<Tabs.Indicator /></Tabs.Tab>
+              <Tabs.Tab key="finding.discovered" id="finding.discovered" className="text-xs font-medium whitespace-nowrap">Discovery<Tabs.Indicator /></Tabs.Tab>
+            </Tabs.List>
+          </Tabs.ListContainer>
+        </Tabs>
         </div>
         <div className="flex gap-2 flex-wrap items-end">
-          <div>
-            <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Search action / target / actor</label>
-            <input value={query} onChange={e => { setQuery(e.target.value); setPage(1); setExpanded(null); }} placeholder="e.g. approved, dev_001, u_admin…"
-              className="bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 text-xs w-64 text-text-primary placeholder:text-text-muted" />
-          </div>
+          <SearchField
+            value={query}
+            onChange={(v) => { setQuery(v); setPage(1); setExpanded(null); }}
+            name="audit-search"
+            className="w-64"
+          >
+            <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Search action / target / actor</Label>
+            <SearchField.Group>
+              <SearchField.SearchIcon />
+              <SearchField.Input placeholder="e.g. approved, dev_001, u_admin…" className="text-xs" />
+              <SearchField.ClearButton />
+            </SearchField.Group>
+          </SearchField>
           <div>
             <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">From</label>
-            <input type="date" value={dateFrom} onChange={e => { setDateFrom(e.target.value); setPage(1); }} className="bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 text-xs text-text-primary" />
+            <DatePicker aria-label="From" className="w-full"
+              value={dateFrom ? parseDate(dateFrom) : null}
+              onChange={(v) => { setDateFrom(v ? v.toString() : ""); setPage(1); }}>
+              <DateField.Group fullWidth className="rounded-md border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1.5">
+                <DateField.Input>{(segment) => <DateField.Segment segment={segment} />}</DateField.Input>
+                <DateField.Suffix><DatePicker.Trigger><DatePicker.TriggerIndicator /></DatePicker.Trigger></DateField.Suffix>
+              </DateField.Group>
+              <DatePicker.Popover>
+                <Calendar aria-label="From">
+                  <Calendar.Header><Calendar.YearPickerTrigger><Calendar.YearPickerTriggerHeading /><Calendar.YearPickerTriggerIndicator /></Calendar.YearPickerTrigger><Calendar.NavButton slot="previous" /><Calendar.NavButton slot="next" /></Calendar.Header>
+                  <Calendar.Grid><Calendar.GridHeader>{(day) => <Calendar.HeaderCell>{day}</Calendar.HeaderCell>}</Calendar.GridHeader><Calendar.GridBody>{(date) => <Calendar.Cell date={date} />}</Calendar.GridBody></Calendar.Grid>
+                </Calendar>
+              </DatePicker.Popover>
+            </DatePicker>
           </div>
           <div>
             <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">To</label>
-            <input type="date" value={dateTo} onChange={e => { setDateTo(e.target.value); setPage(1); }} className="bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 text-xs text-text-primary" />
+            <DatePicker aria-label="To" className="w-full"
+              value={dateTo ? parseDate(dateTo) : null}
+              onChange={(v) => { setDateTo(v ? v.toString() : ""); setPage(1); }}>
+              <DateField.Group fullWidth className="rounded-md border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1.5">
+                <DateField.Input>{(segment) => <DateField.Segment segment={segment} />}</DateField.Input>
+                <DateField.Suffix><DatePicker.Trigger><DatePicker.TriggerIndicator /></DatePicker.Trigger></DateField.Suffix>
+              </DateField.Group>
+              <DatePicker.Popover>
+                <Calendar aria-label="To">
+                  <Calendar.Header><Calendar.YearPickerTrigger><Calendar.YearPickerTriggerHeading /><Calendar.YearPickerTriggerIndicator /></Calendar.YearPickerTrigger><Calendar.NavButton slot="previous" /><Calendar.NavButton slot="next" /></Calendar.Header>
+                  <Calendar.Grid><Calendar.GridHeader>{(day) => <Calendar.HeaderCell>{day}</Calendar.HeaderCell>}</Calendar.GridHeader><Calendar.GridBody>{(date) => <Calendar.Cell date={date} />}</Calendar.GridBody></Calendar.Grid>
+                </Calendar>
+              </DatePicker.Popover>
+            </DatePicker>
           </div>
-          {(query || dateFrom || dateTo) && <button onClick={() => { setQuery(""); setDateFrom(""); setDateTo(""); setPage(1); }} className="text-2xs text-accent hover:underline pb-2">Clear</button>}
+          {(query || dateFrom || dateTo) && <HeroButton variant="ghost" size="sm" onClick={() => { setQuery(""); setDateFrom(""); setDateTo(""); setPage(1); }}>Clear</HeroButton>}
         </div>
 
-        <Card padding="p-0">
-          {loading ? <div className="p-4 space-y-2">{[...Array(5)].map((_, i) => <Skeleton key={i} />)}</div>
-          : loadError ? <EmptyState title="Could not load audit events" description="The request failed — this is a load error, not an empty log." action={<Button variant="primary" onClick={load}>Retry</Button>} />
+        <Card padding="p-0" title="Events" actions={chainBadge}>
+          {loading ? <div className="p-4 space-y-2">{[...Array(5)].map((_, i) => <Skeleton key={i} className="h-4 w-full" />)}</div>
+          : loadError ? <EmptyState title="Could not load audit events" description="The request failed — this is a load error, not an empty log." action={<Button variant="primary" onClick={load}><RotateCcw size={14} className="shrink-0" />Retry</Button>} />
           : searched.length === 0 ? <EmptyState title="No audit events" description={events.length === 0 ? "Actions will appear here as they occur — enrollment, triage, approvals, and more." : "No events match the current search / date filters."} />
           : (
-            <div className="overflow-auto max-h-[70vh]">
-              <table className="data-table">
-                <thead><tr><th>Timestamp</th><th>Action</th><th>Target</th><th>Actor</th><th>Hash</th></tr></thead>
-                <tbody>
-                  {visible.map((e: any) => {
-                    const isOpen = expanded === String(e.id);
-                    const before = e.beforeJson ?? e.before ?? null;
-                    const after = e.afterJson ?? e.after ?? null;
-                    return ([
-                      <tr key={e.id} onClick={() => setExpanded(isOpen ? null : String(e.id))} className="cursor-pointer hover:bg-surface-hover">
-                        <td className="text-text-muted whitespace-nowrap text-2xs" title={e.createdAt ? timeAgo(e.createdAt) : "—"}>{fmtDateTime(e.createdAt)}</td>
-                        <td><Badge variant={e.action.includes("approved") ? "success" : e.action.includes("failed") ? "danger" : "neutral"}><span title={e.action}>{humanAuditAction(e.action || "")}</span></Badge></td>
-                        <td className="text-text-secondary" title={`${e.targetType || ""}/${e.targetId || ""}`}>{humanTarget(e)}</td>
-                        <td className="text-text-muted text-2xs">{e.actorId || "system"}</td>
-                        <td className="mono text-2xs text-text-muted truncate max-w-[140px]" title={e.hashChain || ""}>{shortHash(e.hashChain)}</td>
-                      </tr>,
-                      isOpen ? (
-                        <tr key={`${e.id}-detail`}>
-                          <td colSpan={5} className="bg-[var(--bg-code)]">
-                            <details open>
-                              {/* stopPropagation + preventDefault: the row onClick already
-                                  toggles `expanded`, so the native summary toggle must not
-                                  fire or the row opens/closes twice per click. */}
-                              <summary onClick={(ev) => { ev.stopPropagation(); ev.preventDefault(); setExpanded(isOpen ? null : String(e.id)); }} className="cursor-pointer text-xs font-medium text-text-primary">Event payload (before / after)</summary>
-                              <div className="grid grid-cols-1 md:grid-cols-2 gap-2 mt-2">
-                                <div>
-                                  <div className="mono text-2xs text-text-muted mb-1">BEFORE</div>
-                                  {before != null ? (
-                                    <div className="mono text-2xs bg-[var(--bg-surface)] border border-[var(--border-default)] rounded p-2 overflow-auto max-h-[240px] space-y-0.5">
-                                      {humanPayload(before).map((line, i) => <div key={i} className="truncate" title={line}>{line}</div>)}
-                                    </div>
-                                  ) : (
-                                    <div className="mono text-2xs text-text-muted bg-[var(--bg-surface)] border border-[var(--border-default)] rounded p-2">No previous state</div>
-                                  )}
+            <Table variant="secondary">
+              <Table.ScrollContainer className="overflow-auto max-h-[70vh]">
+                <Table.Content aria-label="Audit events" className="min-w-[760px]">
+                  <Table.Header className="sticky top-0 z-10 bg-surface">
+                    <Table.Column isRowHeader>Timestamp</Table.Column>
+                    <Table.Column>Action</Table.Column>
+                    <Table.Column>Target</Table.Column>
+                    <Table.Column>Actor</Table.Column>
+                    <Table.Column>Hash</Table.Column>
+                  </Table.Header>
+                  <Table.Body>
+                    {visible.flatMap((e: any) => {
+                      const isOpen = expanded === String(e.id);
+                      const before = e.beforeJson ?? e.before ?? null;
+                      const after = e.afterJson ?? e.after ?? null;
+                      const rows = [
+                        <Table.Row key={e.id} id={String(e.id)} className="cursor-pointer hover:bg-surface-hover" onAction={() => setExpanded(isOpen ? null : String(e.id))}>
+                          <Table.Cell className="text-text-muted whitespace-nowrap text-2xs">
+                            <Tooltip>
+                              <Tooltip.Trigger><span>{fmtDateTime(e.createdAt)}</span></Tooltip.Trigger>
+                              <Tooltip.Content>{e.createdAt ? timeAgo(e.createdAt) : "—"}</Tooltip.Content>
+                            </Tooltip>
+                          </Table.Cell>
+                          <Table.Cell>
+                            <Chip color={String(e.action || "").includes("approved") ? "success" : String(e.action || "").includes("failed") ? "danger" : "default"} variant="soft" size="sm" className="font-mono text-2xs">
+                              <Tooltip>
+                                <Tooltip.Trigger><span>{humanAuditAction(e.action || "")}</span></Tooltip.Trigger>
+                                <Tooltip.Content>{e.action}</Tooltip.Content>
+                              </Tooltip>
+                            </Chip>
+                          </Table.Cell>
+                          <Table.Cell className="text-text-secondary">
+                            <Tooltip>
+                              <Tooltip.Trigger><span>{humanTarget(e)}</span></Tooltip.Trigger>
+                              <Tooltip.Content>{`${e.targetType || ""}/${e.targetId || ""}`}</Tooltip.Content>
+                            </Tooltip>
+                          </Table.Cell>
+                          <Table.Cell className="text-text-muted text-2xs whitespace-nowrap">{e.actorId ? (String(e.actorId).includes("@") || String(e.actorId) === "system" ? e.actorId : shortHash(String(e.actorId), 8)) : "system"}</Table.Cell>
+                          <Table.Cell className="mono text-2xs text-text-muted">
+                            <Tooltip>
+                              <Tooltip.Trigger><span className="block truncate max-w-[140px]">{shortHash(e.hashChain)}</span></Tooltip.Trigger>
+                              <Tooltip.Content>{e.hashChain || ""}</Tooltip.Content>
+                            </Tooltip>
+                          </Table.Cell>
+                        </Table.Row>,
+                      ];
+                      if (isOpen) {
+                        rows.push(
+                          <Table.Row key={`${e.id}-detail`} id={`${String(e.id)}-detail`}>
+                            <Table.Cell colSpan={5} className="bg-[var(--bg-code)]">
+                              {/* Expanded state is owned by the row onAction — the old
+                                  native details/summary was disabled by preventDefault and
+                                  is now a plain header (zero native controls). */}
+                              <div className="text-xs font-medium text-text-primary">Event payload (before / after)</div>
+                                <div className="grid grid-cols-1 md:grid-cols-2 gap-2 mt-2">
+                                  <div>
+                                    <div className="mono text-2xs text-text-muted mb-1">BEFORE</div>
+                                    {before != null ? (
+                                      <div className="mono text-2xs bg-[var(--bg-surface)] border border-[var(--border-default)] rounded p-2 overflow-auto max-h-[240px] space-y-0.5">
+                                        {humanPayload(before).map((line, i) => (
+                                          <Tooltip key={i}>
+                                            <Tooltip.Trigger><div className="truncate">{line}</div></Tooltip.Trigger>
+                                            <Tooltip.Content>{line}</Tooltip.Content>
+                                          </Tooltip>
+                                        ))}
+                                      </div>
+                                    ) : (
+                                      <div className="mono text-2xs text-text-muted bg-[var(--bg-surface)] border border-[var(--border-default)] rounded p-2">No previous state</div>
+                                    )}
+                                  </div>
+                                  <div>
+                                    <div className="mono text-2xs text-text-muted mb-1">AFTER</div>
+                                    {after != null ? (
+                                      <div className="mono text-2xs bg-[var(--bg-surface)] border border-[var(--border-default)] rounded p-2 overflow-auto max-h-[240px] space-y-0.5">
+                                        {humanPayload(after).map((line, i) => (
+                                          <Tooltip key={i}>
+                                            <Tooltip.Trigger><div className="truncate">{line}</div></Tooltip.Trigger>
+                                            <Tooltip.Content>{line}</Tooltip.Content>
+                                          </Tooltip>
+                                        ))}
+                                      </div>
+                                    ) : (
+                                      <div className="mono text-2xs text-text-muted bg-[var(--bg-surface)] border border-[var(--border-default)] rounded p-2">No resulting state</div>
+                                    )}
+                                  </div>
                                 </div>
-                                <div>
-                                  <div className="mono text-2xs text-text-muted mb-1">AFTER</div>
-                                  {after != null ? (
-                                    <div className="mono text-2xs bg-[var(--bg-surface)] border border-[var(--border-default)] rounded p-2 overflow-auto max-h-[240px] space-y-0.5">
-                                      {humanPayload(after).map((line, i) => <div key={i} className="truncate" title={line}>{line}</div>)}
-                                    </div>
-                                  ) : (
-                                    <div className="mono text-2xs text-text-muted bg-[var(--bg-surface)] border border-[var(--border-default)] rounded p-2">No resulting state</div>
-                                  )}
-                                </div>
-                              </div>
-                            </details>
-                          </td>
-                        </tr>
-                      ) : null,
-                    ]);
-                  })}
-                </tbody>
-              </table>
-            </div>
+                              
+                            </Table.Cell>
+                          </Table.Row>
+                        );
+                      }
+                      return rows;
+                    })}
+                  </Table.Body>
+                </Table.Content>
+              </Table.ScrollContainer>
+            </Table>
           )}
         </Card>
         {!loading && !loadError && searched.length > 0 && (

@@ -3,11 +3,39 @@ import { useEffect, useState, useCallback, useMemo, Suspense } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Shell, PageHeader, Content } from "../../components/shell";
-import { Card, Badge, Button, Skeleton, EmptyState } from "../../components/ui";
-import { Pager } from "../../components/pager";
+import { EmptyState, Button as VmrButton } from "../../components/ui";
+import { humanStatus } from "../../components/format";
 import { useAuth } from "../../components/auth";
 import { useRole } from "../../components/rbac";
-import { DeleteDeviceButton } from "../../components/delete-device";
+import {
+  Button,
+  ButtonGroup,
+  Calendar,
+  Card,
+  Checkbox,
+  Chip,
+  DatePicker,
+  DateField,
+  Drawer,
+  Input,
+  Label,
+  ListBox,
+  Modal,
+  Pagination,
+  SearchField,
+  Select,
+  Skeleton,
+  Slider,
+  Spinner,
+  Switch,
+  Table,
+  Tabs,
+  TextArea,
+  TextField,
+  Tooltip,
+} from "@heroui/react";
+import { parseDate } from "@internationalized/date";
+import { ArrowUpCircle, Check, EyeOff, FileText, Package, RefreshCw, RotateCcw, Tag, Wrench, X } from "lucide-react";
 
 const API = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1").replace(/\/$/, "");
 
@@ -54,9 +82,28 @@ function ErrorState({ message, onRetry }: { message: string; onRetry: () => void
   return (
     <div className="border border-danger/30 bg-danger/10 rounded-lg p-4 text-center space-y-2">
       <div className="mono text-xs text-danger">{message}</div>
-      <Button variant="secondary" onClick={onRetry}>Retry</Button>
+      <Button variant="secondary" size="sm" onPress={onRetry}><RotateCcw size={14} className="shrink-0" />Retry</Button>
     </div>
   );
+}
+
+// Same page-window semantics as the shared Pager (1, 2, page±1, last±1,
+// last with … gaps) — replicated here so the HeroUI Pagination shows the
+// identical window without cross-file coupling.
+function pageWindow(page: number, totalPages: number): Array<number | "…"> {
+  if (totalPages <= 7) {
+    return Array.from({ length: totalPages }, (_, i) => i + 1);
+  }
+  const pages = new Set<number>([1, 2, page - 1, page, page + 1, totalPages - 1, totalPages]);
+  const sorted = [...pages].filter(p => p >= 1 && p <= totalPages).sort((a, b) => a - b);
+  const out: Array<number | "…"> = [];
+  let prev = 0;
+  for (const p of sorted) {
+    if (prev && p - prev > 1) out.push("…");
+    out.push(p);
+    prev = p;
+  }
+  return out;
 }
 
 export default function FindingsPage() {  const auth = useAuth();
@@ -64,6 +111,7 @@ export default function FindingsPage() {  const auth = useAuth();
   const [findings, setFindings] = useState<any[]>([]);
   const [stats, setStats] = useState<any>(null);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [groups, setGroups] = useState<string[]>([]);
   const [devices, setDevices] = useState<any[]>([]);
   const [filters, setFilters] = useState<Filters>({ kev: false, riskMin: 0, group: "", q: "", status: "All" });
@@ -90,7 +138,6 @@ export default function FindingsPage() {  const auth = useAuth();
 
   const canTriage = can("triage");
   const canRemediate = can("approve"); // Operator+ creates remediation tasks (approved in Remediations queue)
-  const canDeleteDevice = can("delete_device"); // Operator+ removes a device (uninstalls its agent)
   const [remMsg, setRemMsg] = useState("");
   const [kbPrompt, setKbPrompt] = useState<any | null>(null);
   const [kbInput, setKbInput] = useState("");
@@ -180,7 +227,8 @@ export default function FindingsPage() {  const auth = useAuth();
     setTimeout(() => setRemMsg(""), 8000);
   }
 
-  const fetchFindings = useCallback(async () => {
+  const fetchFindings = useCallback(async (manual = false) => {
+    if (manual) setRefreshing(true);
     setLoading(true);
     setFetchError("");
     const params = new URLSearchParams();
@@ -208,6 +256,7 @@ export default function FindingsPage() {  const auth = useAuth();
       setFetchError("Failed to load findings. Check the API and retry.");
     }
     setLoading(false);
+    setRefreshing(false);
   }, [filters]);
 
   useEffect(() => {
@@ -249,23 +298,6 @@ export default function FindingsPage() {  const auth = useAuth();
     // load groups from devices
     reloadDevices();
   }, [reloadDevices]);
-
-  // device selected in the filter (for the Remove-device action)
-  const filterDevice = useMemo(() => {
-    if (!deviceFilter) return null;
-    return devices.find((d: any) => String(d.id) === String(deviceFilter)) || null;
-  }, [devices, deviceFilter]);
-  const filterDeviceFindingCount = useMemo(() => {
-    if (!deviceFilter) return 0;
-    return findings.filter((f: any) => String(f.deviceId) === String(deviceFilter)).length;
-  }, [findings, deviceFilter]);
-
-  function handleDeviceDeleted() {
-    setDeviceFilter("");
-    if (selected) setSelected(null);
-    reloadDevices();
-    fetchFindings();
-  }
 
   // id -> hostname map for the device filter + table fallback
   const deviceNameById = useMemo(() => {
@@ -312,6 +344,9 @@ export default function FindingsPage() {  const auth = useAuth();
   const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
   const safePage = Math.min(Math.max(1, page), totalPages);
   const paged = filtered.slice((safePage - 1) * pageSize, safePage * pageSize);
+  const pageNums = pageWindow(safePage, totalPages);
+  const pageStart = filtered.length === 0 ? 0 : (safePage - 1) * pageSize + 1;
+  const pageEnd = filtered.length === 0 ? 0 : Math.min(safePage * pageSize, filtered.length);
 
   // reset to page 1 whenever any filter changes
   useEffect(() => {
@@ -433,160 +468,260 @@ export default function FindingsPage() {  const auth = useAuth();
       <PageHeader
         title="Findings"
         subtitle={`Global queue — ${stats ? `${stats.total} total · ${stats.kevCount} KEV · ${stats.critical} critical · ${stats.overdue} overdue` : "loading"} ${overdueCount ? `· ${overdueCount} overdue now` : ""}`}
-        actions={
-          <div className="flex items-center gap-2">
-            <span className="mono text-2xs text-text-muted">KEV first • risk desc • SLA asc</span>
-            <Button variant="secondary" onClick={fetchFindings}>Refresh</Button>
-          </div>
-        }
       />
       <Content>
         <Suspense fallback={null}>
           <QueryReader onParams={applyParams} />
         </Suspense>
         {/* Filters bar */}
-        <Card padding="p-3">
-          <div className="flex flex-wrap gap-4 items-end">
+        <Card>
+          <Card.Header className="flex flex-row flex-wrap items-center justify-between gap-3 px-4 pt-3 pb-2">
+            <Card.Title className="text-xs font-semibold text-text-primary uppercase tracking-wide">Filters</Card.Title>
+            <div className="flex items-center gap-2">
+              <span className="mono text-2xs text-text-muted">KEV first · risk desc · SLA asc</span>
+              <VmrButton variant="secondary" size="sm" loading={refreshing} onPress={() => fetchFindings(true)}><RefreshCw size={14} className="shrink-0" />Refresh</VmrButton>
+            </div>
+          </Card.Header>
+          <Card.Content className="p-3">
+          <div className="flex flex-wrap gap-x-4 gap-y-3 items-start">
             {/* Search CVE */}
             <div className="flex-1 min-w-[180px]">
-              <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Search CVE</label>
-              <input
+              <SearchField
                 value={filters.q}
-                onChange={e => setFilters(s => ({ ...s, q: e.target.value }))}
-                placeholder="CVE-2024-3094 or keyword"
-                className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary placeholder:text-text-muted focus:border-accent outline-none"
-              />
+                onChange={(v) => setFilters(s => ({ ...s, q: v }))}
+                name="q"
+              >
+                <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Search CVE</Label>
+                <SearchField.Group>
+                  <SearchField.SearchIcon />
+                  <SearchField.Input placeholder="CVE-2024-3094 or keyword" className="mono text-xs" />
+                  <SearchField.ClearButton />
+                </SearchField.Group>
+              </SearchField>
             </div>
             {/* Group dropdown */}
             <div className="min-w-[140px]">
-              <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Group</label>
-              <select
-                value={filters.group}
-                onChange={e => setFilters(s => ({ ...s, group: e.target.value }))}
-                className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary"
+              <Select
+                value={filters.group || "__all"}
+                onChange={(v) => {
+                  const key = v == null ? "" : String(v);
+                  setFilters(s => ({ ...s, group: key === "__all" ? "" : key }));
+                }}
+                placeholder="All groups"
               >
-                <option value="">All groups</option>
-                {groups.map(g => (
-                  <option key={g} value={g}>{g}</option>
-                ))}
-                {!groups.length && <option value="servers">servers</option>}
-                {!groups.length && <option value="workstations">workstations</option>}
-                {!groups.length && <option value="default">default</option>}
-              </select>
+                <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Group</Label>
+                <Select.Trigger>
+                  <Select.Value />
+                  <Select.Indicator />
+                </Select.Trigger>
+                <Select.Popover>
+                  <ListBox>
+                    <ListBox.Item id="__all" textValue="All groups">
+                      All groups
+                      <ListBox.ItemIndicator />
+                    </ListBox.Item>
+                    {groups.map(g => (
+                      <ListBox.Item key={g} id={g} textValue={g}>
+                        {g}
+                        <ListBox.ItemIndicator />
+                      </ListBox.Item>
+                    ))}
+                    {!groups.length && <ListBox.Item id="servers" textValue="servers">servers<ListBox.ItemIndicator /></ListBox.Item>}
+                    {!groups.length && <ListBox.Item id="workstations" textValue="workstations">workstations<ListBox.ItemIndicator /></ListBox.Item>}
+                    {!groups.length && <ListBox.Item id="default" textValue="default">default<ListBox.ItemIndicator /></ListBox.Item>}
+                  </ListBox>
+                </Select.Popover>
+              </Select>
             </div>
             {/* Device dropdown */}
             <div className="min-w-[160px]">
-              <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Device</label>
-              <div className="flex items-center gap-1.5">
-                <select
-                  value={deviceFilter}
-                  onChange={e => setDeviceFilter(e.target.value)}
-                  className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary"
-                >
-                  <option value="">All devices</option>
-                  {devices.map((d: any) => (
-                    <option key={d.id} value={d.id}>{d.hostname || d.id}</option>
-                  ))}
-                </select>
-                {canDeleteDevice && filterDevice && (
-                  <span title={`Remove ${filterDevice.hostname} (uninstalls its agent)`}>
-                    <DeleteDeviceButton
-                      deviceId={filterDevice.id}
-                      hostname={filterDevice.hostname || filterDevice.id}
-                      online={filterDevice.online}
-                      findingCount={filterDeviceFindingCount}
-                      compact
-                      onDeleted={handleDeviceDeleted}
-                    />
-                  </span>
-                )}
-              </div>
+              <Select
+                value={deviceFilter || "__all"}
+                onChange={(v) => {
+                  const key = v == null ? "" : String(v);
+                  setDeviceFilter(key === "__all" ? "" : key);
+                }}
+                placeholder="All devices"
+              >
+                <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Device</Label>
+                <Select.Trigger>
+                  <Select.Value />
+                  <Select.Indicator />
+                </Select.Trigger>
+                <Select.Popover>
+                  <ListBox>
+                    <ListBox.Item id="__all" textValue="All devices">
+                      All devices
+                      <ListBox.ItemIndicator />
+                    </ListBox.Item>
+                    {devices.map((d: any) => (
+                      <ListBox.Item key={d.id} id={String(d.id)} textValue={d.hostname || d.id}>
+                        {d.hostname || d.id}
+                        <ListBox.ItemIndicator />
+                      </ListBox.Item>
+                    ))}
+                  </ListBox>
+                </Select.Popover>
+              </Select>
             </div>
             {/* Severity dropdown */}
             <div className="min-w-[140px]">
-              <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Severity</label>
-              <select
+              <Select
                 value={severityFilter}
-                onChange={e => setSeverityFilter(e.target.value)}
-                className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary"
+                onChange={(v) => setSeverityFilter(v == null ? "All" : String(v))}
+                placeholder="All"
               >
-                <option value="All">All</option>
-                <option value="Critical">Critical (≥90)</option>
-                <option value="High">High (70–89)</option>
-                <option value="Medium">Medium (40–69)</option>
-                <option value="Low">Low (&lt;40)</option>
-              </select>
+                <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Severity</Label>
+                <Select.Trigger>
+                  <Select.Value />
+                  <Select.Indicator />
+                </Select.Trigger>
+                <Select.Popover>
+                  <ListBox>
+                    <ListBox.Item id="All" textValue="All">All<ListBox.ItemIndicator /></ListBox.Item>
+                    <ListBox.Item id="Critical" textValue="Critical (≥90)">Critical (≥90)<ListBox.ItemIndicator /></ListBox.Item>
+                    <ListBox.Item id="High" textValue="High (70–89)">High (70–89)<ListBox.ItemIndicator /></ListBox.Item>
+                    <ListBox.Item id="Medium" textValue="Medium (40–69)">Medium (40–69)<ListBox.ItemIndicator /></ListBox.Item>
+                    <ListBox.Item id="Low" textValue="Low (<40)">{"Low (<40)"}<ListBox.ItemIndicator /></ListBox.Item>
+                  </ListBox>
+                </Select.Popover>
+              </Select>
             </div>
             {/* FirstSeen date range */}
             <div className="min-w-[130px]">
               <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">FirstSeen from</label>
-              <input
-                type="date"
-                value={dateFrom}
-                onChange={e => setDateFrom(e.target.value)}
-                className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary"
-              />
+              <DatePicker
+                aria-label="First seen from"
+                className="w-full"
+                value={dateFrom ? parseDate(dateFrom) : null}
+                onChange={(v) => setDateFrom(v ? v.toString() : "")}
+              >
+                <DateField.Group fullWidth className="rounded-md border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1.5">
+                  <DateField.Input>{(segment) => <DateField.Segment segment={segment} />}</DateField.Input>
+                  <DateField.Suffix>
+                    <DatePicker.Trigger>
+                      <DatePicker.TriggerIndicator />
+                    </DatePicker.Trigger>
+                  </DateField.Suffix>
+                </DateField.Group>
+                <DatePicker.Popover>
+                  <Calendar aria-label="First seen from">
+                    <Calendar.Header>
+                      <Calendar.YearPickerTrigger>
+                        <Calendar.YearPickerTriggerHeading />
+                        <Calendar.YearPickerTriggerIndicator />
+                      </Calendar.YearPickerTrigger>
+                      <Calendar.NavButton slot="previous" />
+                      <Calendar.NavButton slot="next" />
+                    </Calendar.Header>
+                    <Calendar.Grid>
+                      <Calendar.GridHeader>{(day) => <Calendar.HeaderCell>{day}</Calendar.HeaderCell>}</Calendar.GridHeader>
+                      <Calendar.GridBody>{(date) => <Calendar.Cell date={date} />}</Calendar.GridBody>
+                    </Calendar.Grid>
+                  </Calendar>
+                </DatePicker.Popover>
+              </DatePicker>
             </div>
             <div className="min-w-[130px]">
               <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">FirstSeen to</label>
-              <input
-                type="date"
-                value={dateTo}
-                onChange={e => setDateTo(e.target.value)}
-                className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary"
-              />
-            </div>
-            {/* Risk slider */}
-            <div className="min-w-[160px]">
-              <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Risk min: {filters.riskMin}</label>
-              <input
-                type="range"
-                min={0}
-                max={100}
-                value={filters.riskMin}
-                onChange={e => setFilters(s => ({ ...s, riskMin: parseInt(e.target.value, 10) }))}
-                className="w-full accent-accent"
-              />
-              <div className="flex justify-between mono text-2xs text-text-muted"><span>0</span><span>100</span></div>
-            </div>
-            {/* KEV toggle */}
-            <div className="flex flex-col gap-1">
-              <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted">KEV only</label>
-              <button
-                onClick={() => setFilters(s => ({ ...s, kev: !s.kev }))}
-                role="switch"
-                aria-checked={filters.kev}
-                aria-label="Toggle KEV filter"
-                className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors ${filters.kev ? "bg-accent" : "bg-[var(--border-strong)]"}`}
+              <DatePicker
+                aria-label="First seen to"
+                className="w-full"
+                value={dateTo ? parseDate(dateTo) : null}
+                onChange={(v) => setDateTo(v ? v.toString() : "")}
               >
-                <span className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${filters.kev ? "translate-x-[18px]" : "translate-x-[3px]"}`} />
-              </button>
+                <DateField.Group fullWidth className="rounded-md border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1.5">
+                  <DateField.Input>{(segment) => <DateField.Segment segment={segment} />}</DateField.Input>
+                  <DateField.Suffix>
+                    <DatePicker.Trigger>
+                      <DatePicker.TriggerIndicator />
+                    </DatePicker.Trigger>
+                  </DateField.Suffix>
+                </DateField.Group>
+                <DatePicker.Popover>
+                  <Calendar aria-label="First seen to">
+                    <Calendar.Header>
+                      <Calendar.YearPickerTrigger>
+                        <Calendar.YearPickerTriggerHeading />
+                        <Calendar.YearPickerTriggerIndicator />
+                      </Calendar.YearPickerTrigger>
+                      <Calendar.NavButton slot="previous" />
+                      <Calendar.NavButton slot="next" />
+                    </Calendar.Header>
+                    <Calendar.Grid>
+                      <Calendar.GridHeader>{(day) => <Calendar.HeaderCell>{day}</Calendar.HeaderCell>}</Calendar.GridHeader>
+                      <Calendar.GridBody>{(date) => <Calendar.Cell date={date} />}</Calendar.GridBody>
+                    </Calendar.Grid>
+                  </Calendar>
+                </DatePicker.Popover>
+              </DatePicker>
             </div>
             {/* Status tabs */}
             <div className="flex flex-col gap-1">
-              <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted">Status</label>
-              <div className="flex rounded-md border border-[var(--border-default)] overflow-hidden">
-                {["All", "open", "triaged", "dismissed", "verified", "failed"].map(tab => {
-                  const active = tab === "All" ? filters.status === "All" : filters.status.toLowerCase() === tab;
-                  return (
-                    <button
-                      key={tab}
-                      onClick={() => setFilters(s => ({ ...s, status: tab }))}
-                      className={`px-3 py-1.5 mono text-xs capitalize ${active ? "bg-accent text-white" : "bg-surface text-text-secondary hover:bg-surface-hover"}`}
-                    >
-                      {tab}
-                    </button>
-                  );
-                })}
+              <span className="block text-2xs font-mono uppercase tracking-wide text-text-muted">Status</span>
+              <Tabs
+                selectedKey={filters.status === "All" ? "All" : filters.status.toLowerCase()}
+                onSelectionChange={(k) => setFilters(s => ({ ...s, status: String(k) }))}
+              >
+                <Tabs.ListContainer>
+                  <Tabs.List aria-label="Status">
+                      {["All", "open", "triaged", "dismissed", "verified", "failed"].map(tab => (
+                        <Tabs.Tab key={tab} id={tab} className="capitalize mono text-xs whitespace-nowrap">
+                          {humanStatus(tab)}
+                          <Tabs.Indicator />
+                        </Tabs.Tab>
+                      ))}
+                  </Tabs.List>
+                </Tabs.ListContainer>
+              </Tabs>
+            </div>
+            {/* Risk slider — ml-auto pins slider + KEV toggle to the right edge */}
+            <div className="ml-auto min-w-[160px]">
+              <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Risk min: {filters.riskMin}</label>
+              <Slider
+                aria-label="Risk min"
+                minValue={0}
+                maxValue={100}
+                step={1}
+                value={filters.riskMin}
+                onChange={(v) => setFilters(s => ({ ...s, riskMin: Array.isArray(v) ? v[0] : v }))}
+                className="w-full"
+              >
+                <Slider.Track>
+                  <Slider.Fill />
+                  <Slider.Thumb />
+                </Slider.Track>
+              </Slider>
+              <div className="flex justify-between mono text-2xs text-text-muted"><span>0</span><span>100</span></div>
+            </div>
+            {/* KEV toggle — wrapper matches the Status tabs row height so the
+                switch centers on the same optical line */}
+            <div className="flex flex-col gap-1">
+              <span className="block text-2xs font-mono uppercase tracking-wide text-text-muted">KEV only</span>
+              <div className="relative -top-2 flex h-10 items-center">
+                <Switch
+                  isSelected={filters.kev}
+                  onChange={(v) => setFilters(s => ({ ...s, kev: v }))}
+                  aria-label="Toggle KEV filter"
+                  size="sm"
+                >
+                  <Switch.Content>
+                    <Switch.Control>
+                      <Switch.Thumb />
+                    </Switch.Control>
+                  </Switch.Content>
+                </Switch>
               </div>
             </div>
           </div>
+          </Card.Content>
         </Card>
 
         {/* Findings table */}
-        <Card padding="p-0">
+        <Card>
+          <Card.Content className="p-0">
           {loading ? (
-            <div className="p-4 space-y-2">{[...Array(5)].map((_, i) => <Skeleton key={i} />)}</div>
+            <div className="p-4 space-y-2">{[...Array(5)].map((_, i) => <Skeleton key={i} className="h-4 w-full" />)}</div>
           ) : (fetchError && findings.length === 0) ? (
             <div className="p-4"><ErrorState message={fetchError} onRetry={() => { fetchFindings(); reloadDevices(); }} /></div>
           ) : filtered.length === 0 ? (
@@ -600,165 +735,266 @@ export default function FindingsPage() {  const auth = useAuth();
               {checked.size > 0 && (
                 <div className="flex flex-wrap items-center gap-2 px-3 py-2 border-b border-[var(--border-default)] bg-[var(--bg-app)]">
                   <span className="mono text-2xs text-text-primary font-medium">{checked.size} selected</span>
-                  {can("approve") ? (
-                    <Button variant="secondary" onClick={() => { setBulkReason(""); setBulkDismissOpen(true); }}>Dismiss</Button>
-                  ) : (
-                    <span title="Requires Operator role to dismiss" className="opacity-50"><Button variant="ghost" disabled>Dismiss</Button></span>
-                  )}
-                  {canTriage ? (
-                    <Button variant="ghost" loading={bulkBusy} onClick={() => bulkTriage("reopen")}>Reopen</Button>
-                  ) : (
-                    <span title="Requires Analyst role to reopen" className="opacity-50"><Button variant="ghost" disabled>Reopen</Button></span>
-                  )}
-                  <button onClick={() => setChecked(new Set())} className="mono text-2xs text-text-muted hover:text-text-primary underline">Clear</button>
+                  <ButtonGroup>
+                    {can("approve") ? (
+                      <Button variant="secondary" size="sm" onPress={() => { setBulkReason(""); setBulkDismissOpen(true); }}><EyeOff size={14} className="shrink-0" />Dismiss</Button>
+                    ) : (
+                      <Tooltip>
+                        <Tooltip.Trigger><span className="inline-flex opacity-50"><Button variant="secondary" size="sm" isDisabled><EyeOff size={14} className="shrink-0" />Dismiss</Button></span></Tooltip.Trigger>
+                        <Tooltip.Content>Requires Operator role to dismiss</Tooltip.Content>
+                      </Tooltip>
+                    )}
+                    {canTriage ? (
+                      <Button variant="ghost" size="sm" isPending={bulkBusy} onPress={() => bulkTriage("reopen")}>
+                        {bulkBusy ? <span className="inline-flex items-center gap-1.5"><Spinner color="current" size="sm" />Reopen</span> : <><RotateCcw size={14} className="shrink-0" />Reopen</>}
+                      </Button>
+                    ) : (
+                      <Tooltip>
+                        <Tooltip.Trigger><span className="inline-flex opacity-50"><Button variant="ghost" size="sm" isDisabled><RotateCcw size={14} className="shrink-0" />Reopen</Button></span></Tooltip.Trigger>
+                        <Tooltip.Content>Requires Analyst role to reopen</Tooltip.Content>
+                      </Tooltip>
+                    )}
+                  </ButtonGroup>
+                  <Button variant="ghost" size="sm" className="h-auto px-1 underline" onPress={() => setChecked(new Set())}><X size={14} className="shrink-0" />Clear</Button>
                 </div>
               )}
-              <div className="overflow-auto max-h-[600px]">
-                <table className="data-table">
-                  <thead>
-                    <tr>
-                      <th><input type="checkbox" aria-label="Select all on page" checked={paged.length > 0 && paged.every((f: any) => checked.has(f.id))} onChange={(e) => {
-                        const next = new Set(checked);
-                        if (e.target.checked) paged.forEach((f: any) => next.add(f.id));
-                        else paged.forEach((f: any) => next.delete(f.id));
-                        setChecked(next);
-                      }} /></th>
-                      <th>CVE</th>
-                      <th>Package</th>
-                      <th>Description</th>
-                      <th>CVSS</th>
-                      <th>Risk</th>
-                      <th>KEV</th>
-                      <th>Device</th>
-                      <th>Group</th>
-                      <th>SLA due</th>
-                      <th>Status</th>
-                      <th>Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {paged.map((f: any) => {
-                      const slaDue = f.slaDue ? new Date(f.slaDue) : null;
-                      const overdue = slaDue ? slaDue.getTime() < Date.now() : false;
-                      const riskColor = f.riskScore >= 90 ? "text-vermilion" : f.riskScore >= 70 ? "text-amber-600 dark:text-amber-400" : "text-teal-600 dark:text-teal-400";
-                      const desc = f.description || f.vulnerability?.description || "—";
-                      return (
-                        <tr
-                          key={f.id}
-                          onClick={(e) => {
-                            const t = e.target as HTMLElement;
-                            if (t.closest("button,a,select,input,textarea")) return;
-                            setSelected(f);
-                          }}
-                          className="cursor-pointer hover:bg-surface-hover"
+              <Table variant="secondary">
+                <Table.ScrollContainer className="max-h-[600px] overflow-auto">
+                  <Table.Content aria-label="Findings" className="min-w-[1100px]"
+                    selectionMode="multiple"
+                    selectedKeys={checked}
+                    onSelectionChange={(keys) => {
+                      // Bridge RAC selection to our page-scoped Set: replace the
+                      // ids of rows currently rendered, keep cross-page picks.
+                      setChecked(prev => {
+                        const next = new Set(prev);
+                        paged.forEach((f: any) => next.delete(f.id));
+                        if (keys === "all") paged.forEach((f: any) => next.add(f.id));
+                        else keys.forEach(k => next.add(String(k)));
+                        return next;
+                      });
+                    }}
+                  >
+                    <Table.Header className="sticky top-0 z-10 bg-surface">
+                      <Table.Column className="w-10">
+                        <Checkbox
+                          aria-label="Select all on page"
+                          slot="selection"
+                          className="shrink-0"
                         >
-                          <td><input type="checkbox" aria-label={`Select finding ${f.id}`} checked={checked.has(f.id)} onChange={(e) => {
-                            const next = new Set(checked);
-                            if (e.target.checked) next.add(f.id); else next.delete(f.id);
-                            setChecked(next);
-                          }} /></td>
-                          <td className="mono font-medium text-text-primary">{f.vulnerability?.cveId ?? "—"}</td>
-                          <td className="mono text-2xs text-text-secondary max-w-[160px]">
-                            <span className="block truncate" title={pkgOf(f)}>{pkgOf(f)}</span>
-                          </td>
-                          <td className="max-w-[260px]">
-                            <span className="block truncate text-xs text-text-secondary" title={desc}>{desc}</span>
-                          </td>
-                          <td className="mono">{f.vulnerability?.cvss ?? "—"}</td>
-                          <td className={`mono font-bold ${riskColor}`}>{f.riskScore}</td>
-                          <td>{f.vulnerability?.kev ? <Badge variant="danger">KEV</Badge> : <span className="mono text-2xs text-text-muted">—</span>}</td>
-                          <td className="mono text-text-secondary text-2xs">{f.device?.hostname || deviceNameById[String(f.deviceId)] || f.deviceId?.slice(-8)}</td>
-                          <td><Badge variant="neutral">{f.device?.group || "—"}</Badge></td>
-                          <td>
-                            {slaDue ? (
-                              <span className={`mono text-2xs px-1.5 py-0.5 rounded border ${overdue ? "bg-vermilion text-white border-vermilion" : "bg-[var(--bg-code)] text-text-muted border-[var(--border-default)]"}`}>
-                                {slaDue.toLocaleDateString()} {overdue && "OVERDUE"}
-                              </span>
-                            ) : (
-                              <span className="mono text-2xs text-text-muted">—</span>
-                            )}
-                          </td>
-                          <td><Badge variant={f.status === "verified" || f.status === "verified_fixed" ? "success" : f.status === "dismissed" ? "neutral" : f.status === "failed" ? "danger" : "neutral"}>{f.status}</Badge></td>
-                           <td>
-                             <div className="flex gap-1">
-                               {canTriage ? (
-                                 <Button variant="ghost" onClick={() => { setTriageTarget(f); setTriageStatus(f.status === "dismissed" ? "open" : "dismissed"); setTriageReason(f.dismissedReason || ""); }}>
-                                   Triage
-                                 </Button>
-                               ) : (
-                                 <span title="Requires Analyst+" className="inline-flex"><Button variant="ghost" disabled>Triage</Button></span>
-                               )}
-                                 {f?.evidenceJson?.os ? (
-                                   f?.evidenceJson?.os?.fixedBuild && f?.evidenceJson?.os?.fixedBuild !== "*" ? (
-                                     canRemediate ? (
-                                       <Button variant="ghost" onClick={() => { setKbPrompt(f); setKbInput(""); }} title={`Remediate this OS CVE via a Windows update (KB) — installed build ${f.evidenceJson?.os?.fullBuild || "?"}, fixed in ${f.evidenceJson?.os?.fixedBuild || "?"}`}>
-                                         Remediate KB…
-                                       </Button>
-                                     ) : (
-                                       <span title="Requires Operator+" className="inline-flex"><Button variant="ghost" disabled>OS upgrade</Button></span>
-                                     )
-                                   ) : (
-                                     <Button variant="ghost" disabled title="No patch available — this OS is end of life; no Windows update fixes this CVE. OS replacement or compensating controls required.">OS Upgrade</Button>
-                                   )
-                                 ) : canRemediate ? (
-                                  <Button variant="ghost" onClick={() => handleRemediate(f)} title={`Queue a ${f.vulnerability?.fixedVersion?.startsWith("KB") ? "patch" : "package update"} for approval`}>
-                                    Remediate
-                                  </Button>
+                          <Checkbox.Content>
+                            <Checkbox.Control>
+                              <Checkbox.Indicator />
+                            </Checkbox.Control>
+                          </Checkbox.Content>
+                        </Checkbox>
+                      </Table.Column>
+                      <Table.Column isRowHeader>CVE</Table.Column>
+                      <Table.Column>Package</Table.Column>
+                      <Table.Column>Description</Table.Column>
+                      <Table.Column>CVSS</Table.Column>
+                      <Table.Column>Risk</Table.Column>
+                      <Table.Column>KEV</Table.Column>
+                      <Table.Column>Device</Table.Column>
+                      <Table.Column>Group</Table.Column>
+                      <Table.Column>SLA due</Table.Column>
+                      <Table.Column>Status</Table.Column>
+                      <Table.Column>Actions</Table.Column>
+                    </Table.Header>
+                    <Table.Body>
+                      {paged.map((f: any) => {
+                        const slaDue = f.slaDue ? new Date(f.slaDue) : null;
+                        const overdue = slaDue ? slaDue.getTime() < Date.now() : false;
+                        const riskColor = f.riskScore >= 90 ? "text-vermilion" : f.riskScore >= 70 ? "text-amber-600 dark:text-amber-400" : "text-teal-600 dark:text-teal-400";
+                        const desc = f.description || f.vulnerability?.description || "—";
+                        return (
+                          <Table.Row
+                            key={f.id}
+                            id={f.id}
+                            className="cursor-pointer"
+                            onAction={() => setSelected(f)}
+                          >
+                            <Table.Cell>
+                              <Checkbox
+                                aria-label={`Select finding ${f.id}`}
+                                slot="selection"
+                                className="shrink-0"
+                              >
+                                <Checkbox.Content>
+                                  <Checkbox.Control>
+                                    <Checkbox.Indicator />
+                                  </Checkbox.Control>
+                                </Checkbox.Content>
+                              </Checkbox>
+                            </Table.Cell>
+                            <Table.Cell><span className="mono font-medium text-text-primary whitespace-nowrap">{f.vulnerability?.cveId ?? "—"}</span></Table.Cell>
+                            <Table.Cell>
+                              <span className="block truncate mono text-2xs text-text-secondary max-w-[160px]">{pkgOf(f)}</span>
+                            </Table.Cell>
+                            <Table.Cell>
+                              <span className="block truncate text-xs text-text-secondary max-w-[260px]">{desc}</span>
+                            </Table.Cell>
+                            <Table.Cell><span className="mono">{f.vulnerability?.cvss ?? "—"}</span></Table.Cell>
+                            <Table.Cell><span className={`mono font-bold ${riskColor}`}>{f.riskScore}</span></Table.Cell>
+                            <Table.Cell>{f.vulnerability?.kev ? <Chip color="danger" variant="soft" size="sm">KEV</Chip> : <span className="mono text-2xs text-text-muted">—</span>}</Table.Cell>
+                            <Table.Cell><span className="mono text-text-secondary text-2xs whitespace-nowrap">{f.device?.hostname || deviceNameById[String(f.deviceId)] || f.deviceId?.slice(-8)}</span></Table.Cell>
+                            <Table.Cell>{f.device?.group && f.device?.group !== "default" ? <Chip color="default" variant="soft" size="sm">{f.device.group}</Chip> : <span className="mono text-2xs text-text-muted">{f.device?.group || "—"}</span>}</Table.Cell>
+                            <Table.Cell>
+                              {slaDue ? (
+                                <span className={`mono text-2xs px-1.5 py-0.5 rounded border whitespace-nowrap ${overdue ? "bg-vermilion text-white border-vermilion" : "bg-[var(--bg-code)] text-text-muted border-[var(--border-default)]"}`}>
+                                  {slaDue.toLocaleDateString()} {overdue && "OVERDUE"}
+                                </span>
+                              ) : (
+                                <span className="mono text-2xs text-text-muted">—</span>
+                              )}
+                            </Table.Cell>
+                            <Table.Cell><Chip color={f.status === "verified" || f.status === "verified_fixed" ? "success" : f.status === "failed" ? "danger" : "default"} variant="soft" size="sm">{humanStatus(f.status)}</Chip></Table.Cell>
+                            <Table.Cell>
+                              <div className="flex gap-1">
+                                {canTriage ? (
+                                  <Tooltip>
+                                    <Tooltip.Trigger><span className="inline-flex"><Button isIconOnly variant="ghost" size="sm" aria-label="Triage" onPress={() => { setTriageTarget(f); setTriageStatus(f.status === "dismissed" ? "open" : "dismissed"); setTriageReason(f.dismissedReason || ""); }}>
+                                      <Tag size={14} />
+                                    </Button></span></Tooltip.Trigger>
+                                    <Tooltip.Content>Triage</Tooltip.Content>
+                                  </Tooltip>
                                 ) : (
-                                  <span title="Requires Operator+" className="inline-flex"><Button variant="ghost" disabled>Remediate</Button></span>
+                                  <Tooltip>
+                                    <Tooltip.Trigger><span className="inline-flex"><Button isIconOnly variant="ghost" size="sm" isDisabled aria-label="Triage"><Tag size={14} /></Button></span></Tooltip.Trigger>
+                                    <Tooltip.Content>Requires Analyst+</Tooltip.Content>
+                                  </Tooltip>
                                 )}
-                               <Link href={`/devices/${f.deviceId}#evidence`} className="text-xs text-accent hover:underline px-2 py-1">Evidence</Link>
-                             </div>
-                           </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-              <div className="border-t border-[var(--border-default)] p-3">
-                <Pager
-                  page={safePage}
-                  totalPages={totalPages}
-                  pageSize={pageSize}
-                  pageSizes={[10, 15, 25, 50, 100]}
-                  total={filtered.length}
-                  onPage={(p) => setPage(p)}
-                  onPageSize={(s) => { setPageSize(s); setPage(1); }}
-                />
-              </div>
+                                  {f?.evidenceJson?.os ? (
+                                    f?.evidenceJson?.os?.fixedBuild && f?.evidenceJson?.os?.fixedBuild !== "*" ? (
+                                      canRemediate ? (
+                                        <Tooltip>
+                                        <Tooltip.Trigger><span className="inline-flex"><Button isIconOnly variant="ghost" size="sm" aria-label="Remediate KB…" onPress={() => { setKbPrompt(f); setKbInput(""); }}>
+                                          <Package size={14} />
+                                        </Button></span></Tooltip.Trigger>
+                                        <Tooltip.Content>Remediate KB…</Tooltip.Content>
+                                      </Tooltip>
+                                      ) : (
+                                        <Tooltip>
+                                          <Tooltip.Trigger><span className="inline-flex"><Button isIconOnly variant="ghost" size="sm" isDisabled aria-label="OS upgrade"><ArrowUpCircle size={14} /></Button></span></Tooltip.Trigger>
+                                          <Tooltip.Content>Requires Operator+</Tooltip.Content>
+                                        </Tooltip>
+                                      )
+                                    ) : (
+                                      <Tooltip>
+                                        <Tooltip.Trigger><span className="inline-flex"><Button isIconOnly variant="ghost" size="sm" isDisabled aria-label="OS Upgrade"><ArrowUpCircle size={14} /></Button></span></Tooltip.Trigger>
+                                        <Tooltip.Content>No patch available — this OS is end of life; no Windows update fixes this CVE. OS replacement or compensating controls required.</Tooltip.Content>
+                                      </Tooltip>
+                                    )
+                                  ) : canRemediate ? (
+                                   <Tooltip>
+                                    <Tooltip.Trigger><span className="inline-flex"><Button isIconOnly variant="ghost" size="sm" aria-label="Remediate" onPress={() => handleRemediate(f)}>
+                                      <Wrench size={14} />
+                                    </Button></span></Tooltip.Trigger>
+                                    <Tooltip.Content>Remediate</Tooltip.Content>
+                                  </Tooltip>
+                                 ) : (
+                                   <Tooltip>
+                                    <Tooltip.Trigger><span className="inline-flex"><Button isIconOnly variant="ghost" size="sm" isDisabled aria-label="Remediate"><Wrench size={14} /></Button></span></Tooltip.Trigger>
+                                    <Tooltip.Content>Requires Operator+</Tooltip.Content>
+                                  </Tooltip>
+                                 )}
+                                <Link href={`/devices/${f.deviceId}#evidence`} aria-label="Evidence" className="text-xs text-accent hover:underline px-2 py-1"><FileText size={14} /></Link>
+                              </div>
+                            </Table.Cell>
+                          </Table.Row>
+                        );
+                      })}
+                    </Table.Body>
+                  </Table.Content>
+                </Table.ScrollContainer>
+                <Table.Footer>
+                  <div className="flex flex-wrap items-center justify-center gap-x-6 gap-y-2 w-full">
+                    <Pagination size="sm">
+                      <Pagination.Summary>
+                        Showing {pageStart}–{pageEnd} of {filtered.length}
+                      </Pagination.Summary>
+                      <Pagination.Content>
+                        <Pagination.Item>
+                          <Pagination.Previous isDisabled={safePage <= 1} onPress={() => setPage(safePage - 1)}>
+                            <Pagination.PreviousIcon />
+                            Prev
+                          </Pagination.Previous>
+                        </Pagination.Item>
+                        {pageNums.map((n, i) =>
+                          n === "…" ? (
+                            <Pagination.Item key={`e${i}`}>
+                              <Pagination.Ellipsis />
+                            </Pagination.Item>
+                          ) : (
+                            <Pagination.Item key={n}>
+                              <Pagination.Link isActive={n === safePage} onPress={() => setPage(n)}>
+                                {n}
+                              </Pagination.Link>
+                            </Pagination.Item>
+                          )
+                        )}
+                        <Pagination.Item>
+                          <Pagination.Next isDisabled={safePage >= totalPages} onPress={() => setPage(safePage + 1)}>
+                            Next
+                            <Pagination.NextIcon />
+                          </Pagination.Next>
+                        </Pagination.Item>
+                      </Pagination.Content>
+                    </Pagination>
+                    <span className="flex items-center gap-1.5 mono text-2xs text-text-muted">
+                      Per page
+                      <Select
+                        value={String(pageSize)}
+                        onChange={(v) => { setPageSize(Number(v)); setPage(1); }}
+                        aria-label="Per page"
+                      >
+                        <Select.Trigger>
+                          <Select.Value />
+                          <Select.Indicator />
+                        </Select.Trigger>
+                        <Select.Popover>
+                          <ListBox>
+                            {[10, 15, 25, 50, 100].map(s => (
+                              <ListBox.Item key={s} id={String(s)} textValue={String(s)}>
+                                {s}
+                                <ListBox.ItemIndicator />
+                              </ListBox.Item>
+                            ))}
+                          </ListBox>
+                        </Select.Popover>
+                      </Select>
+                    </span>
+                  </div>
+                </Table.Footer>
+              </Table>
             </>
           )}
+          </Card.Content>
         </Card>
 
         {/* Right-hand detail drawer */}
-        {selected && (
-          <div className="fixed inset-0 z-40 bg-black/50" onClick={() => setSelected(null)}>
-            <div
-              onClick={e => e.stopPropagation()}
-              className="absolute right-0 top-0 h-full w-full sm:max-w-md bg-surface border-l border-[var(--border-default)] shadow-xl overflow-auto p-4 space-y-3"
-              role="dialog"
-              aria-label="Finding details"
-            >
-              <div className="flex justify-between items-start gap-2">
-                <div>
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <h3 className="font-semibold text-text-primary mono">{selected.vulnerability?.cveId ?? "—"}</h3>
-                    {selected.vulnerability?.kev && <Badge variant="danger">KEV</Badge>}
-                  </div>
-                  <div className="mono text-2xs text-text-muted mt-1">Finding {selected.id}</div>
+        <Drawer.Backdrop isOpen={!!selected} onOpenChange={(open) => { if (!open) setSelected(null); }}>
+          <Drawer.Content placement="right">
+            <Drawer.Dialog aria-label="Finding details" className="sm:max-w-md">
+              <Drawer.CloseTrigger />
+              <Drawer.Header>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <Drawer.Heading className="mono">{selected?.vulnerability?.cveId ?? "—"}</Drawer.Heading>
+                  {selected?.vulnerability?.kev && <Chip color="danger" variant="soft" size="sm">KEV</Chip>}
                 </div>
-                <button onClick={() => setSelected(null)} className="text-text-muted hover:text-text-primary px-2 py-1" aria-label="Close details">✕</button>
-              </div>
+                <div className="mono text-2xs text-text-muted mt-1">Finding {selected?.id}</div>
+              </Drawer.Header>
+              <Drawer.Body>
+                <div className="space-y-3">
               <div className="text-xs text-text-secondary leading-relaxed">{selDesc}</div>
               <div className="grid grid-cols-2 gap-2 mono text-xs">
                 <div className="border border-[var(--border-default)] rounded p-2">
                   <div className="text-2xs text-text-muted uppercase">CVSS</div>
-                  <div className="text-text-primary font-semibold">{selected.vulnerability?.cvss ?? "—"}</div>
+                  <div className="text-text-primary font-semibold">{selected?.vulnerability?.cvss ?? "—"}</div>
                 </div>
                 <div className="border border-[var(--border-default)] rounded p-2">
                   <div className="text-2xs text-text-muted uppercase">Risk</div>
-                  <div className={`font-bold ${selRiskColor}`}>{selected.riskScore ?? "—"}</div>
+                  <div className={`font-bold ${selRiskColor}`}>{selected?.riskScore ?? "—"}</div>
                 </div>
               </div>
               <div className="mono text-xs">
@@ -772,25 +1008,13 @@ export default function FindingsPage() {  const auth = useAuth();
                 )}
               </div>
               <div>
-                <Badge variant={selected.status === "verified" || selected.status === "verified_fixed" ? "success" : selected.status === "dismissed" ? "neutral" : selected.status === "failed" ? "danger" : "neutral"}>{selected.status}</Badge>
+                {selected && <Chip color={selected.status === "verified" || selected.status === "verified_fixed" ? "success" : selected.status === "failed" ? "danger" : "default"} variant="soft" size="sm">{humanStatus(selected.status)}</Chip>}
               </div>
               <div className="mono text-xs">
                 <span className="text-text-muted">Device: </span>
                 <span className="text-text-primary">{selHostname}</span>{" "}
-                <Link href={`/devices/${selected.deviceId}`} className="text-accent hover:underline">Open device</Link>
+                {selected && <Link href={`/devices/${selected.deviceId}`} className="text-accent hover:underline">Open device</Link>}
               </div>
-              {canDeleteDevice && selected?.deviceId && (
-                <div>
-                  <DeleteDeviceButton
-                    deviceId={String(selected.deviceId)}
-                    hostname={selHostname}
-                    online={devices.find((d: any) => String(d.id) === String(selected.deviceId))?.online}
-                    findingCount={findings.filter((f: any) => String(f.deviceId) === String(selected.deviceId)).length}
-                    compact
-                    onDeleted={handleDeviceDeleted}
-                  />
-                </div>
-              )}
               {selOs ? (
                 /* OS finding: the vulnerable "package" is the operating
                    system itself — render OS evidence, not empty software fields. */
@@ -820,108 +1044,133 @@ export default function FindingsPage() {  const auth = useAuth();
                 </div>
               )}
               <div className="mono text-xs text-text-muted space-y-1">
-                <div>firstSeen: {selected.firstSeen ? new Date(selected.firstSeen).toLocaleString() : "—"}</div>
-                <div>lastSeen: {selected.lastSeen ? new Date(selected.lastSeen).toLocaleString() : "—"}</div>
+                <div>firstSeen: {selected?.firstSeen ? new Date(selected.firstSeen).toLocaleString() : "—"}</div>
+                <div>lastSeen: {selected?.lastSeen ? new Date(selected.lastSeen).toLocaleString() : "—"}</div>
               </div>
               <div className="flex gap-2 pt-1 flex-wrap">
                 {canTriage ? (
-                  <Button variant="primary" onClick={() => openTriageFor(selected)}>Triage</Button>
+                  <Button variant="primary" size="sm" onPress={() => selected && openTriageFor(selected)}><Tag size={14} className="shrink-0" />Triage</Button>
                 ) : (
-                  <span title="Requires Analyst+"><Button variant="primary" disabled>Triage</Button></span>
+                  <Tooltip>
+                    <Tooltip.Trigger><span className="inline-flex"><Button variant="primary" size="sm" isDisabled><Tag size={14} className="shrink-0" />Triage</Button></span></Tooltip.Trigger>
+                    <Tooltip.Content>Requires Analyst+</Tooltip.Content>
+                  </Tooltip>
                 )}
-                 {selected?.evidenceJson?.os ? (
-                   selected?.evidenceJson?.os?.fixedBuild && selected?.evidenceJson?.os?.fixedBuild !== "*" ? (
-                     canRemediate ? (
-                       <Button variant="secondary" onClick={() => { setKbPrompt(selected); setKbInput(""); }} title={`Remediate this OS CVE via a Windows update (KB) — installed build ${selected?.evidenceJson?.os?.fullBuild || "?"}, fixed in ${selected?.evidenceJson?.os?.fixedBuild || "?"}`}>Remediate KB…</Button>
-                     ) : (
-                       <span title="Requires Operator+"><Button variant="secondary" disabled>OS upgrade</Button></span>
-                     )
-                   ) : (
-                     <Button variant="secondary" disabled title="No patch available — this OS is end of life; no Windows update fixes this CVE. OS replacement or compensating controls required.">OS Upgrade</Button>
-                   )
-                 ) : canRemediate ? (
-                  <Button variant="secondary" onClick={() => handleRemediate(selected)}>Remediate</Button>
-                ) : (
-                  <span title="Requires Operator+"><Button variant="secondary" disabled>Remediate</Button></span>
-                )}
-                <Link href={`/devices/${selected.deviceId}`} className="text-xs text-accent hover:underline px-2 py-1.5">Open device</Link>
+                  {selected?.evidenceJson?.os ? (
+                    selected?.evidenceJson?.os?.fixedBuild && selected?.evidenceJson?.os?.fixedBuild !== "*" ? (
+                      canRemediate ? (
+                        <Tooltip>
+                          <Tooltip.Trigger><span className="inline-flex"><Button variant="secondary" size="sm" onPress={() => { if (selected) { setKbPrompt(selected); setKbInput(""); } }}><Package size={14} className="shrink-0" />Remediate KB…</Button></span></Tooltip.Trigger>
+                          <Tooltip.Content>{`Remediate this OS CVE via a Windows update (KB) — installed build ${selected?.evidenceJson?.os?.fullBuild || "?"}, fixed in ${selected?.evidenceJson?.os?.fixedBuild || "?"}`}</Tooltip.Content>
+                        </Tooltip>
+                      ) : (
+                        <Tooltip>
+                          <Tooltip.Trigger><span className="inline-flex"><Button variant="secondary" size="sm" isDisabled><ArrowUpCircle size={14} className="shrink-0" />OS upgrade</Button></span></Tooltip.Trigger>
+                          <Tooltip.Content>Requires Operator+</Tooltip.Content>
+                        </Tooltip>
+                      )
+                    ) : (
+                      <Tooltip>
+                        <Tooltip.Trigger><span className="inline-flex"><Button variant="secondary" size="sm" isDisabled><ArrowUpCircle size={14} className="shrink-0" />OS Upgrade</Button></span></Tooltip.Trigger>
+                        <Tooltip.Content>No patch available — this OS is end of life; no Windows update fixes this CVE. OS replacement or compensating controls required.</Tooltip.Content>
+                      </Tooltip>
+                    )
+                  ) : canRemediate ? (
+                   <Button variant="secondary" size="sm" onPress={() => selected && handleRemediate(selected)}><Wrench size={14} className="shrink-0" />Remediate</Button>
+                 ) : (
+                   <Tooltip>
+                    <Tooltip.Trigger><span className="inline-flex"><Button variant="secondary" size="sm" isDisabled><Wrench size={14} className="shrink-0" />Remediate</Button></span></Tooltip.Trigger>
+                    <Tooltip.Content>Requires Operator+</Tooltip.Content>
+                  </Tooltip>
+                 )}
+                {selected && <Link href={`/devices/${selected.deviceId}`} className="text-xs text-accent hover:underline px-2 py-1.5">Open device</Link>}
               </div>
-            </div>
-          </div>
-        )}
+                </div>
+              </Drawer.Body>
+            </Drawer.Dialog>
+          </Drawer.Content>
+        </Drawer.Backdrop>
 
         {/* Triage modal */}
-        {triageTarget && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onClick={() => setTriageTarget(null)}>
-            <div onClick={e => e.stopPropagation()} className="bg-surface border border-[var(--border-default)] rounded-lg w-full max-w-md p-4 space-y-3" role="dialog" aria-label="Triage finding">
-              <div className="flex justify-between items-center">
-                <h3 className="font-semibold text-text-primary">Triage {triageTarget.vulnerability?.cveId ?? "—"}</h3>
-                <button onClick={() => setTriageTarget(null)} className="text-text-muted hover:text-text-primary" aria-label="Close">✕</button>
-              </div>
-              <div className="text-xs text-text-secondary">Device {triageTarget.deviceId} • risk {triageTarget.riskScore} • {triageTarget.vulnerability?.description?.slice(0,80) ?? ""}</div>
-              <div>
-                <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Status</label>
-                <select value={triageStatus} onChange={e => setTriageStatus(e.target.value)} className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs">
-                  <option value="triaged">triaged</option>
-                  <option value="dismissed">dismissed</option>
-                  <option value="open">open</option>
-                  <option value="verified">verified</option>
-                </select>
-              </div>
-              {triageStatus === "dismissed" && (
-                <div>
-                  <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Dismissed reason *</label>
-                  <textarea
-                    value={triageReason}
-                    onChange={e => setTriageReason(e.target.value)}
-                    rows={3}
-                    placeholder="false positive per vendor — required"
-                    className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs"
-                  />
-                  <div className="mono text-2xs text-text-muted mt-1">{triageReason.trim().length}/5 min</div>
-                </div>
-              )}
-              {triageMsg && <div className={`text-xs ${triageMsg.includes("Requires") || triageMsg.includes("required") ? "text-vermilion" : "text-accent"}`}>{triageMsg}</div>}
-              <div className="flex justify-end gap-2">
-                <Button variant="secondary" onClick={() => setTriageTarget(null)}>Cancel</Button>
-                <Button variant="primary" loading={triageLoading} onClick={handleTriage} disabled={triageStatus === "dismissed" && triageReason.trim().length < 5}>
-                  Confirm
+        <Modal.Backdrop isOpen={!!triageTarget} onOpenChange={(open) => { if (!open) setTriageTarget(null); }}>
+          <Modal.Container>
+            <Modal.Dialog aria-label="Triage finding" className="sm:max-w-md">
+              <Modal.CloseTrigger />
+              <Modal.Header>
+                <Modal.Heading>Triage {triageTarget?.vulnerability?.cveId ?? "—"}</Modal.Heading>
+              </Modal.Header>
+              <Modal.Body>
+                <div className="text-xs text-text-secondary">Device {triageTarget?.hostname || triageTarget?.device?.hostname || (triageTarget?.deviceId ? deviceNameById[String(triageTarget.deviceId)] || String(triageTarget.deviceId).slice(-8) : "—")} • risk {triageTarget?.riskScore} • {triageTarget?.vulnerability?.description?.slice(0,80) ?? ""}</div>
+                <Select value={triageStatus} onChange={(v) => setTriageStatus(v == null ? "triaged" : String(v))} placeholder="Select status">
+                  <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Status</Label>
+                  <Select.Trigger>
+                    <Select.Value />
+                    <Select.Indicator />
+                  </Select.Trigger>
+                  <Select.Popover>
+                    <ListBox>
+                      <ListBox.Item id="triaged" textValue="triaged">Triaged<ListBox.ItemIndicator /></ListBox.Item>
+                      <ListBox.Item id="dismissed" textValue="dismissed">Dismissed<ListBox.ItemIndicator /></ListBox.Item>
+                      <ListBox.Item id="open" textValue="open">Open<ListBox.ItemIndicator /></ListBox.Item>
+                      <ListBox.Item id="verified" textValue="verified">Verified<ListBox.ItemIndicator /></ListBox.Item>
+                    </ListBox>
+                  </Select.Popover>
+                </Select>
+                {triageStatus === "dismissed" && (
+                  <TextField value={triageReason} onChange={setTriageReason}>
+                    <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Dismissed reason *</Label>
+                    <TextArea
+                      rows={3}
+                      placeholder="false positive per vendor — required"
+                      className="mono text-xs"
+                    />
+                    <div className="mono text-2xs text-text-muted mt-1">{triageReason.trim().length}/5 min</div>
+                  </TextField>
+                )}
+                {triageMsg && <div className={`text-xs ${triageMsg.includes("Requires") || triageMsg.includes("required") ? "text-vermilion" : "text-accent"}`}>{triageMsg}</div>}
+                <div className="mono text-2xs text-text-muted">Audit: finding.triage will be written with hash-chain</div>
+              </Modal.Body>
+              <Modal.Footer>
+                <Button variant="secondary" size="sm" onPress={() => setTriageTarget(null)}>Cancel</Button>
+                <Button variant="primary" size="sm" isPending={triageLoading} isDisabled={triageStatus === "dismissed" && triageReason.trim().length < 5} onPress={handleTriage}>
+                  {triageLoading ? <span className="inline-flex items-center gap-1.5"><Spinner color="current" size="sm" />Confirm</span> : <><Check size={14} className="shrink-0" />Confirm</>}
                 </Button>
-              </div>
-              <div className="mono text-2xs text-text-muted">Audit: finding.triage will be written with hash-chain</div>
-            </div>
-          </div>
-        )}
+              </Modal.Footer>
+            </Modal.Dialog>
+          </Modal.Container>
+        </Modal.Backdrop>
 
         {/* Bulk dismiss: one reason for the whole selection (audited per finding).
             Dismiss is the audited equivalent of delete here — findings are never
             hard-deleted so the audit trail and evidence bundles stay intact. */}
-        {bulkDismissOpen && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onClick={() => setBulkDismissOpen(false)}>
-            <div onClick={e => e.stopPropagation()} className="bg-surface border border-[var(--border-default)] rounded-lg w-full max-w-md p-4 space-y-3" role="dialog" aria-label="Bulk dismiss findings">
-              <div className="flex justify-between items-center">
-                <h3 className="font-semibold text-text-primary">Dismiss {checked.size} finding{checked.size === 1 ? "" : "s"}</h3>
-                <button onClick={() => setBulkDismissOpen(false)} className="text-text-muted hover:text-text-primary" aria-label="Close">✕</button>
-              </div>
-              <div>
-                <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Why are these not real? (audited per finding) *</label>
-                <textarea
-                  value={bulkReason}
-                  onChange={e => setBulkReason(e.target.value)}
-                  rows={3}
-                  placeholder="e.g. False positives on lab fleet, confirmed via rescan"
-                  className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary placeholder:text-text-muted focus:border-accent outline-none resize-none"
-                />
-                <div className={`text-2xs mono mt-1 ${bulkReason.trim().length >= 5 ? "text-text-muted" : "text-vermilion"}`}>{bulkReason.trim().length}/5 min characters</div>
-              </div>
-              <div className="flex justify-end gap-2">
-                <Button variant="secondary" onClick={() => setBulkDismissOpen(false)}>Cancel</Button>
-                <Button variant="primary" loading={bulkBusy} onClick={confirmBulkDismiss} disabled={bulkReason.trim().length < 5 || !can("approve")}>Dismiss {checked.size}</Button>
-              </div>
-              <div className="mono text-2xs text-text-muted">Audit: finding.triage (dismissed) will be written per finding with hash-chain</div>
-            </div>
-          </div>
-        )}
+        <Modal.Backdrop isOpen={bulkDismissOpen} onOpenChange={setBulkDismissOpen}>
+          <Modal.Container>
+            <Modal.Dialog aria-label="Bulk dismiss findings" className="sm:max-w-md">
+              <Modal.CloseTrigger />
+              <Modal.Header>
+                <Modal.Heading>Dismiss {checked.size} finding{checked.size === 1 ? "" : "s"}</Modal.Heading>
+              </Modal.Header>
+              <Modal.Body>
+                <TextField value={bulkReason} onChange={setBulkReason}>
+                  <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Why are these not real? (audited per finding) *</Label>
+                  <TextArea
+                    rows={3}
+                    placeholder="e.g. False positives on lab fleet, confirmed via rescan"
+                    className="mono text-xs"
+                  />
+                  <div className={`text-2xs mono mt-1 ${bulkReason.trim().length >= 5 ? "text-text-muted" : "text-vermilion"}`}>{bulkReason.trim().length}/5 min characters</div>
+                </TextField>
+                <div className="mono text-2xs text-text-muted">Audit: finding.triage (dismissed) will be written per finding with hash-chain</div>
+              </Modal.Body>
+              <Modal.Footer>
+                <Button variant="secondary" size="sm" onPress={() => setBulkDismissOpen(false)}>Cancel</Button>
+                <Button variant="primary" size="sm" isPending={bulkBusy} isDisabled={bulkReason.trim().length < 5 || !can("approve")} onPress={confirmBulkDismiss}>
+                  {bulkBusy ? <span className="inline-flex items-center gap-1.5"><Spinner color="current" size="sm" />Dismiss {checked.size}</span> : <><EyeOff size={14} className="shrink-0" />Dismiss {checked.size}</>}
+                </Button>
+              </Modal.Footer>
+            </Modal.Dialog>
+          </Modal.Container>
+        </Modal.Backdrop>
 
         {/* Footer */}
         <div className="flex items-center justify-between text-2xs text-text-muted mono">
@@ -939,20 +1188,21 @@ export default function FindingsPage() {  const auth = useAuth();
         {/* OS finding KB prompt: auto-fetches the KB number for the CVE from
             NVD (server kb-lookup) and pre-fills it — operator just confirms.
             Server stamps msuUrl/msuSha256 if the KB is catalogued. */}
-        {kbPrompt && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onClick={() => setKbPrompt(null)}>
-            <div onClick={e => e.stopPropagation()} className="bg-surface border border-[var(--border-default)] rounded-lg w-full max-w-md p-4 space-y-3" role="dialog" aria-label="Remediate OS CVE via KB">
-              <div className="flex justify-between items-center">
-                <h3 className="font-semibold text-text-primary">Remediate {kbPrompt.vulnerability?.cveId} via KB update</h3>
-                <button onClick={() => setKbPrompt(null)} className="text-text-muted hover:text-text-primary" aria-label="Close">✕</button>
-              </div>
+        <Modal.Backdrop isOpen={!!kbPrompt} onOpenChange={(open) => { if (!open) setKbPrompt(null); }}>
+          <Modal.Container>
+            <Modal.Dialog aria-label="Remediate OS CVE via KB" className="sm:max-w-md">
+              <Modal.CloseTrigger />
+              <Modal.Header>
+                <Modal.Heading>Remediate {kbPrompt?.vulnerability?.cveId} via KB update</Modal.Heading>
+              </Modal.Header>
+              <Modal.Body>
               <div className="text-2xs text-text-secondary">
-                Installed build: {kbPrompt.evidenceJson?.os?.fullBuild || "?"} · fixed in: {kbPrompt.evidenceJson?.os?.fixedBuild || "?"}
+                Installed build: {kbPrompt?.evidenceJson?.os?.fullBuild || "?"} · fixed in: {kbPrompt?.evidenceJson?.os?.fixedBuild || "?"}
               </div>
               <div>
-                <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">KB article number(s) *</label>
+                <span className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">KB article number(s) *</span>
                 {kbLookup.loading ? (
-                  <div className="mono text-xs text-text-muted py-1.5">Looking up the KB for {kbPrompt.vulnerability?.cveId}…</div>
+                  <div className="mono text-xs text-text-muted py-1.5 flex items-center gap-2"><Spinner size="sm" />Looking up the KB for {kbPrompt?.vulnerability?.cveId}…</div>
                 ) : kbLookup.kbs.length > 0 ? (
                   <div className="space-y-1">
                     {/* Ranked list: the KB matching THIS host's OS/arch first.
@@ -961,36 +1211,45 @@ export default function FindingsPage() {  const auth = useAuth();
                     <div className="flex items-center justify-between text-2xs mono text-text-muted">
                       <span>{kbLookup.kbs.length} KB(s) published for this CVE — ranked for this host</span>
                       <span className="flex gap-1.5">
-                        <button type="button" className="underline hover:text-text-primary" onClick={() => setKbSelected(new Set(kbLookup.catalogued.filter((k: string) => kbLookup.kbs.includes(k))))}>select all catalogued</button>
-                        <button type="button" className="underline hover:text-text-primary" onClick={() => setKbSelected(new Set())}>clear</button>
+                        <Button variant="ghost" size="sm" className="h-auto px-1 underline" type="button" onClick={() => setKbSelected(new Set(kbLookup.catalogued.filter((k: string) => kbLookup.kbs.includes(k))))}>select all catalogued</Button>
+                        <Button variant="ghost" size="sm" className="h-auto px-1 underline" type="button" onClick={() => setKbSelected(new Set())}>clear</Button>
                       </span>
                     </div>
                     {kbLookup.kbs.map((k) => {
                       const art = (kbLookup.articles || []).find((a: any) => a.kb === k);
                       const isBest = art?.match === "best";
                       const cat = kbLookup.catalogued.includes(k);
-                      const checked = kbSelected.has(k);
+                      const isChecked = kbSelected.has(k);
                       return (
-                        <label key={k} className={`flex items-start gap-2 mono text-xs px-2.5 py-1.5 rounded-md border cursor-pointer ${checked ? "border-accent bg-[var(--bg-code)] text-text-primary" : "border-[var(--border-default)] text-text-secondary hover:border-accent"}`}>
-                          <input type="checkbox" className="mt-0.5 accent-accent" checked={checked} onChange={() => setKbSelected(s => { const n = new Set(s); if (n.has(k)) n.delete(k); else n.add(k); return n; })} />
+                        <span key={k} className={`flex items-start gap-2 mono text-xs px-2.5 py-1.5 rounded-md border cursor-pointer ${isChecked ? "border-accent bg-[var(--bg-code)] text-text-primary" : "border-[var(--border-default)] text-text-secondary hover:border-accent"}`}>
+                          <Checkbox
+                            aria-label={`Select KB${k}`}
+                            isSelected={isChecked}
+                            onChange={() => setKbSelected(s => { const n = new Set(s); if (n.has(k)) n.delete(k); else n.add(k); return n; })}
+                          >
+                            <Checkbox.Content>
+                              <Checkbox.Control>
+                                <Checkbox.Indicator />
+                              </Checkbox.Control>
+                            </Checkbox.Content>
+                          </Checkbox>
                           <span className="min-w-0 flex-1">
                             <span className="text-text-primary">KB{k}</span>
                             {isBest && <span className="ml-1.5 text-2xs px-1 rounded bg-accent/20 text-accent border border-accent/40">recommended for this host</span>}
                             {cat && <span className="ml-1.5 text-2xs">✓ installable (catalogued)</span>}
-                            {art?.product && <span className="block text-2xs text-text-muted truncate" title={art.product}>{art.product}</span>}
+                            {art?.product && <span className="block text-2xs text-text-muted truncate">{art.product}</span>}
                           </span>
-                        </label>
+                        </span>
                       );
                     })}
                   </div>
                 ) : (
-                  <input
-                    autoFocus
-                    value={kbInput}
-                    onChange={e => setKbInput(e.target.value)}
-                    placeholder="No KB found automatically — type manually"
-                    className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary placeholder:text-text-muted focus:border-accent outline-none"
-                  />
+                  <TextField value={kbInput} onChange={setKbInput} autoFocus>
+                    <Input
+                      placeholder="No KB found automatically — type manually"
+                      className="mono text-xs"
+                    />
+                  </TextField>
                 )}
               {kbLookup.kbs.length > 0 && !kbLookup.loading && kbInput && !kbLookup.kbs.includes(kbInput.replace(/^kb/i, "")) && (
                   <div className="mono text-2xs text-text-muted mt-1">custom: {kbInput}</div>
@@ -1000,19 +1259,20 @@ export default function FindingsPage() {  const auth = useAuth();
                   {kbLookup.catalogued.length > 0 ? ` · ${kbLookup.catalogued.length} KB catalogued on server` : " · no KB catalogued on server yet (agent/dist/msu)"}
                 </div>
               </div>
-              <div className="flex justify-end gap-2">
-                <Button variant="secondary" onClick={() => setKbPrompt(null)}>Cancel</Button>
+              </Modal.Body>
+              <Modal.Footer>
+                <Button variant="secondary" size="sm" onPress={() => setKbPrompt(null)}>Cancel</Button>
                 {kbLookup.kbs.length > 0 ? (
-                  <Button variant="primary" onClick={() => { const f = kbPrompt; const kbs = [...kbSelected]; setKbPrompt(null); if (kbs.length) handleRemediateMulti(f, kbs); }} disabled={kbSelected.size === 0}>
-                    Create {kbSelected.size > 1 ? `${kbSelected.size} tasks` : "task"}
+                  <Button variant="primary" size="sm" isDisabled={kbSelected.size === 0} onPress={() => { const f = kbPrompt; const kbs = [...kbSelected]; setKbPrompt(null); if (kbs.length) handleRemediateMulti(f, kbs); }}>
+                    <Check size={14} className="shrink-0" />Create {kbSelected.size > 1 ? `${kbSelected.size} tasks` : "task"}
                   </Button>
                 ) : (
-                  <Button variant="primary" onClick={() => { const f = kbPrompt; setKbPrompt(null); handleRemediate(f, kbInput.trim()); }} disabled={!kbInput.trim()}>Create task</Button>
+                  <Button variant="primary" size="sm" isDisabled={!kbInput.trim()} onPress={() => { const f = kbPrompt; setKbPrompt(null); handleRemediate(f, kbInput.trim()); }}><Check size={14} className="shrink-0" />Create task</Button>
                 )}
-              </div>
-            </div>
-          </div>
-        )}
+              </Modal.Footer>
+            </Modal.Dialog>
+          </Modal.Container>
+        </Modal.Backdrop>
       </Content>
     </Shell>
   );

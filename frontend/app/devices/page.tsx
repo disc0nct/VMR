@@ -1,12 +1,16 @@
 "use client";
 import { useEffect, useState } from "react";
 import Link from "next/link";
+import { Chip, Label, SearchField, Table, Tooltip } from "@heroui/react";
+import { prettyOs } from "../../components/format";
 import { Shell, PageHeader, Content } from "../../components/shell";
-import { Card, Badge, Skeleton, EmptyState, Button } from "../../components/ui";
+import { Card, Skeleton, EmptyState, Button } from "../../components/ui";
+
 import { Pager } from "../../components/pager";
 import { EnrollWizard } from "../../components/enroll-wizard";
 import { DeleteDeviceButton } from "../../components/delete-device";
 import { useRole } from "../../components/rbac";
+import { RefreshCw, UserPlus, X } from "lucide-react";
 
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
 
@@ -31,6 +35,7 @@ export default function DevicesPage() {
   const canDelete = can("delete_device");
   const [devices, setDevices] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(12);
   const [showEnroll, setShowEnroll] = useState(false);
@@ -46,13 +51,15 @@ export default function DevicesPage() {
       setTierFilter(normalizeTier(p.get("tier") || ""));
     } catch {}
   }, []);
-  function refresh() {
+  function refresh(manual = false) {
     setLoadError("");
+    if (manual) setRefreshing(true);
     const t = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
     fetch(`${API}/devices`, { headers: t ? { Authorization: `Bearer ${t}` } : {} })
       .then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
       .then(d => { setDevices(d.devices || []); setLoading(false); })
-      .catch(() => { setLoadError("Failed to load hosts. Check the API and retry."); setLoading(false); });
+      .catch(() => { setLoadError("Failed to load hosts. Check the API and retry."); setLoading(false); })
+      .finally(() => setRefreshing(false));
   }
   useEffect(() => {
     refresh();
@@ -84,13 +91,7 @@ export default function DevicesPage() {
 
   return (
     <Shell active="/devices">
-      <PageHeader title="Devices" subtitle="Managed hosts running the VMR agent"
-        actions={
-          <div className="flex items-center gap-2">
-            <Button variant="secondary" onClick={() => { setLoading(true); refresh(); }}>Refresh</Button>
-            <Button variant="secondary" onClick={() => setShowEnroll(s => !s)}>{showEnroll ? "Hide enrollment" : "＋ Enroll new host"}</Button>
-          </div>
-        } />
+      <PageHeader title="Devices" subtitle="Managed hosts running the VMR agent" />
       <Content>
         {showEnroll && (
           <Card title="Enroll new host" subtitle="Pick the server address the new agent can reach, then run one command on it">
@@ -106,22 +107,31 @@ export default function DevicesPage() {
             action={<Link href="/"><Button variant="primary">Go to enrollment wizard</Button></Link>} /></Card>
         ) : (
           <>
-          <Card padding="p-3">
+          <Card padding="p-3"
+            title="Hosts"
+            actions={
+              <div className="flex items-center gap-2">
+                <Button variant="secondary" size="sm" loading={refreshing} onClick={() => refresh(true)}><RefreshCw size={14} className="shrink-0" />Refresh</Button>
+                <Button variant="primary" size="sm" onClick={() => setShowEnroll(s => !s)}>{showEnroll ? <><X size={14} className="shrink-0" />Hide enrollment</> : <><UserPlus size={14} className="shrink-0" />Enroll new host</>}</Button>
+              </div>
+            }
+          >
             <div className="flex flex-wrap gap-4 items-end">
               <div className="flex-1 min-w-[180px]">
-                <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Search hostname</label>
-                <input
-                  value={search}
-                  onChange={e => setSearch(e.target.value)}
-                  placeholder="Filter by hostname…"
-                  className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary placeholder:text-text-muted focus:border-accent outline-none"
-                />
+                <SearchField value={search} onChange={setSearch} name="search">
+                  <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Search hostname</Label>
+                  <SearchField.Group>
+                    <SearchField.SearchIcon />
+                    <SearchField.Input placeholder="Filter by hostname…" className="mono text-xs" />
+                    <SearchField.ClearButton />
+                  </SearchField.Group>
+                </SearchField>
               </div>
               {(osFilter || tierFilter) && (
                 <div className="flex items-center gap-2 mono text-xs">
                   <span className="text-text-muted">Filtered by:</span>
-                  {osFilter && <button onClick={() => setOsFilter("")} className="bg-[var(--bg-code)] border border-[var(--border-default)] rounded px-2 py-0.5 text-text-primary hover:border-vermilion" title="Clear OS filter">{osFilter} ✕</button>}
-                  {tierFilter && <button onClick={() => setTierFilter("")} className="bg-[var(--bg-code)] border border-[var(--border-default)] rounded px-2 py-0.5 text-text-primary hover:border-vermilion" title="Clear tier filter">{tierFilter} ✕</button>}
+                  {osFilter && <Tooltip><Tooltip.Trigger><Button variant="ghost" size="sm" className="h-6 rounded px-2 py-0.5 bg-[var(--bg-code)] border border-[var(--border-default)] text-text-primary hover:border-vermilion" onClick={() => setOsFilter("")}>{osFilter} ✕</Button></Tooltip.Trigger><Tooltip.Content>Clear OS filter</Tooltip.Content></Tooltip>}
+                  {tierFilter && <Tooltip><Tooltip.Trigger><Button variant="ghost" size="sm" className="h-6 rounded px-2 py-0.5 bg-[var(--bg-code)] border border-[var(--border-default)] text-text-primary hover:border-vermilion" onClick={() => setTierFilter("")}>{tierFilter} ✕</Button></Tooltip.Trigger><Tooltip.Content>Clear tier filter</Tooltip.Content></Tooltip>}
                   <span className="text-text-muted">{filtered.length} of {devices.length} hosts</span>
                 </div>
               )}
@@ -131,43 +141,56 @@ export default function DevicesPage() {
             <Card><EmptyState icon="M9 3v2m6-2v2M9 19v2m6-2v2M5 9H3m2 6H3m18-6h-2m-2 6h2M7 19h10a2 2 0 002-2V7a2 2 0 00-2-2H7a2 2 0 00-2 2v10a2 2 0 002 2zM9 9h6v6H9z"
               title="No hosts match"
               description={hasFilters ? "No hosts match the current filters." : "No hosts to show."}
-              action={hasFilters ? <Button variant="secondary" onClick={clearFilters}>Clear filters</Button> : undefined} /></Card>
+              action={hasFilters ? <Button variant="secondary" onClick={clearFilters}><X size={12} className="shrink-0" />Clear filters</Button> : undefined} /></Card>
           ) : (
           <Card padding="p-0">
-            <div className="overflow-auto">
-              <table className="data-table">
-                <thead><tr><th>Status</th><th>Hostname</th><th>OS</th><th>Group</th><th>Tier</th><th>Certificate</th><th>Last seen</th>{canDelete && <th>Actions</th>}</tr></thead>
-                <tbody>
-                  {paged.map((d: any) => (
-                    <tr key={d.id}>
-                      <td>{d.online ? <Badge variant="success">ONLINE</Badge> : <Badge variant="danger">OFFLINE</Badge>}</td>
-                      <td><Link href={`/devices/${d.id}`} className="text-accent hover:underline mono font-medium">{d.hostname}</Link></td>
-                      <td className="text-text-secondary">{d.os} {d.osVersion}</td>
-                      <td><Badge variant="neutral">{d.group}</Badge></td>
-                      <td>{d.criticality >= 4 ? <Badge variant="danger">T{d.criticality}</Badge> : <Badge variant="neutral">T{d.criticality}</Badge>}</td>
-                      <td>{d.certFingerprint ? <Badge variant="success">✓ {String(d.certFingerprint).slice(0, 12)}…</Badge> : <span className="text-text-muted text-2xs">none</span>}</td>
-                      <td className="text-text-muted text-2xs">{d.lastSeen ? new Date(d.lastSeen).toLocaleString() : "—"}</td>
-                      {canDelete && (
-                        <td>
-                          <DeleteDeviceButton deviceId={d.id} hostname={d.hostname} online={d.online} compact onDeleted={refresh} />
-                        </td>
-                      )}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-            <div className="border-t border-[var(--border-default)] p-3">
-              <Pager
-                page={safePage}
-                totalPages={totalPages}
-                pageSize={pageSize}
-                pageSizes={[12, 25, 50]}
-                total={filtered.length}
-                onPage={(p) => setPage(p)}
-                onPageSize={(s) => { setPageSize(s); setPage(1); }}
-              />
-            </div>
+            <Table variant="secondary">
+              <Table.ScrollContainer>
+                <Table.Content aria-label="Devices" className="min-w-[900px]">
+                  <Table.Header>
+                    <Table.Column>Status</Table.Column>
+                    <Table.Column isRowHeader>Hostname</Table.Column>
+                    <Table.Column>OS</Table.Column>
+                    <Table.Column>Group</Table.Column>
+                    <Table.Column>Tier</Table.Column>
+                    <Table.Column>Certificate</Table.Column>
+                    <Table.Column>Last seen</Table.Column>
+                    {canDelete && <Table.Column>Actions</Table.Column>}
+                  </Table.Header>
+                  <Table.Body>
+                    {paged.map((d: any) => (
+                      <Table.Row key={d.id} id={d.id}>
+                        <Table.Cell>{d.online ? <Chip color="success" variant="soft" size="sm">Online</Chip> : <Chip color="danger" variant="soft" size="sm">Offline</Chip>}</Table.Cell>
+                        <Table.Cell><Link href={`/devices/${d.id}`} className="text-accent hover:underline mono font-medium whitespace-nowrap">{d.hostname}</Link></Table.Cell>
+                        <Table.Cell><span className="text-text-secondary">{prettyOs(d.os, d.osVersion)}</span></Table.Cell>
+                        <Table.Cell>{d.group && d.group !== "default" ? <Chip color="default" variant="soft" size="sm">{d.group}</Chip> : <span className="mono text-2xs text-text-muted">{d.group || "—"}</span>}</Table.Cell>
+                        <Table.Cell>{d.criticality >= 4 ? <Chip color="danger" variant="soft" size="sm">T{d.criticality}</Chip> : <Chip color="default" variant="soft" size="sm">T{d.criticality}</Chip>}</Table.Cell>
+                        <Table.Cell>{d.certFingerprint ? <Chip color="success" variant="soft" size="sm">✓ {String(d.certFingerprint).slice(0, 12)}…</Chip> : <span className="text-text-muted text-2xs">none</span>}</Table.Cell>
+                        <Table.Cell><span className="text-text-muted text-2xs whitespace-nowrap">{d.lastSeen ? new Date(d.lastSeen).toLocaleString() : "—"}</span></Table.Cell>
+                        {canDelete && (
+                          <Table.Cell>
+                            <DeleteDeviceButton deviceId={d.id} hostname={d.hostname} online={d.online} compact onDeleted={() => refresh()} />
+                          </Table.Cell>
+                        )}
+                      </Table.Row>
+                    ))}
+                  </Table.Body>
+                </Table.Content>
+              </Table.ScrollContainer>
+              <Table.Footer>
+                <div className="flex-1 border-t border-[var(--border-default)] p-3">
+                  <Pager
+                    page={safePage}
+                    totalPages={totalPages}
+                    pageSize={pageSize}
+                    pageSizes={[12, 25, 50]}
+                    total={filtered.length}
+                    onPage={(p) => setPage(p)}
+                    onPageSize={(s) => { setPageSize(s); setPage(1); }}
+                  />
+                </div>
+              </Table.Footer>
+            </Table>
           </Card>
           )}
           </>

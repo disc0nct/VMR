@@ -2,11 +2,12 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import Image from "next/image";
+import { Button as HeroButton, CloseButton, Alert, ListBox, Label, Skeleton } from "@heroui/react";
 import logo from "./logo.png";
 import { usePathname, useRouter } from "next/navigation";
 import { ThemeToggle } from "./theme-toggle";
 import { useAuth } from "./auth";
-import { RoleGate, useRole } from "./rbac";
+import { useRole } from "./rbac";
 
 // Visibility contract (enforced identically for the link list AND the
 // forbidden-page redirect below — both read the same gate fields):
@@ -63,17 +64,17 @@ function UserChip() {
           <div className="w-7 h-7 rounded-full bg-accent/20 border border-accent/40 flex items-center justify-center">
             <span className="text-xs font-bold text-accent">{user.email[0].toUpperCase()}</span>
           </div>
-          <button onClick={handleLogout} className="text-xs text-text-muted hover:text-text-primary px-2 py-1 rounded hover:bg-surface-hover">Logout</button>
+          <HeroButton variant="ghost" size="sm" onPress={handleLogout} className="text-text-muted hover:text-text-primary">Logout</HeroButton>
         </div>
       ) : loaded ? (
         <Link href="/login" className="px-3.5 py-1.5 rounded-md bg-accent text-white text-xs font-medium hover:bg-[var(--accent-hover)]">Sign in</Link>
       ) : (
-        <div className="flex items-center gap-3 animate-pulse" aria-hidden>
-          <div className="text-right hidden sm:block space-y-1">
-            <div className="h-3 w-24 bg-[var(--border-default)] rounded" />
-            <div className="h-2 w-12 bg-[var(--border-default)] rounded ml-auto" />
+        <div className="flex items-center gap-3" aria-hidden>
+          <div className="hidden sm:block space-y-1">
+            <Skeleton className="h-3 w-24" />
+            <Skeleton className="h-2 w-12 ml-auto" />
           </div>
-          <div className="w-7 h-7 rounded-full bg-[var(--border-default)]" />
+          <Skeleton className="h-7 w-7 rounded-full" />
         </div>
       )}
     </div>
@@ -88,12 +89,24 @@ export function Shell({ children, active }: { children: React.ReactNode; active:
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
-  // Same gate the nav list uses, as booleans (for the redirect below).
+  // Same gate the old nav list used, as booleans (for the redirect below).
   const activeItem = NAV.find(n => n.href === active);
   const activeAllowed =
     !activeItem ||
     (activeItem.action ? can(activeItem.action) : true) &&
     (activeItem.roles?.length ? is(...activeItem.roles) : true);
+
+  // HeroUI nav: same RoleGate visibility contract as before, evaluated here
+  // (ListBox children must be Items — gates can't wrap them).
+  const visibleNav = NAV.filter(n =>
+    (n.action ? can(n.action) : true) &&
+    (n.roles?.length ? is(...n.roles) : true)
+  );
+
+  function goNav(href: string) {
+    setSidebarOpen(false);
+    if (href !== pathname) router.push(href);
+  }
 
   // Client-side guard: if middleware missed (e.g. dev or direct localStorage clear), push to login.
   // Role-aware redirect: an authenticated role landing on a forbidden page is
@@ -123,30 +136,47 @@ export function Shell({ children, active }: { children: React.ReactNode; active:
   return (
     <div className="flex h-screen overflow-hidden">
       {/* Sidebar */}
-      <aside className={`fixed inset-y-0 left-0 z-30 w-[var(--sidebar-w)] bg-sidebar border-r border-[var(--border-default)] flex flex-col transition-transform lg:translate-x-0 lg:static ${sidebarOpen ? "translate-x-0" : "-translate-x-full"}`}>
+      <aside className={`fixed inset-y-0 left-0 z-30 w-[var(--sidebar-w)] bg-sidebar flex flex-col transition-transform lg:translate-x-0 lg:static ${sidebarOpen ? "translate-x-0" : "-translate-x-full"}`}>
         {/* Logo */}
-        <div className="h-14 flex items-center gap-2.5 px-4 border-b border-[var(--border-default)] shrink-0">
+        <div className="h-14 flex items-center gap-2.5 px-4 shrink-0">
           <Image src={logo} alt="VMR" width={28} height={25} className="rounded-md shrink-0" priority />
           <span className="display font-bold text-[15px] text-[var(--text-sidebar-active)] tracking-tight">VMR</span>
           <span className="mono text-2xs text-accent mt-0.5">v0.1</span>
         </div>
 
-        {/* Nav — filtered by role via the shared RoleGate helper (dogfooding
-            rbac.tsx instead of hand-rolled role checks). */}
-        <nav className="flex-1 px-2 py-3 space-y-0.5 overflow-y-auto relative">
-          {NAV.map(item => (
-            <RoleGate key={item.href} action={item.action} roles={item.roles}>
-              <Link href={item.href}
-                className={`nav-item relative ${active === item.href ? "active" : ""}`}>
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="shrink-0"><path strokeLinecap="round" strokeLinejoin="round" d={item.icon}/></svg>
-                <span>{item.label}</span>
-              </Link>
-            </RoleGate>
-          ))}
+        {/* Nav — HeroUI ListBox (single-select mirrors the active route;
+            onAction navigates via the Next router, so navigation stays
+            client-side). Visibility uses the shared can()/is() gates, i.e.
+            the exact RoleGate contract the link list used before. */}
+        <nav className="flex-1 px-2 py-3 overflow-y-auto relative">
+          <ListBox
+            aria-label="Primary navigation"
+            selectionMode="none"
+            onAction={(key) => goNav(String(key))}
+            className="flex flex-col gap-0.5 w-full"
+          >
+            {visibleNav.map(item => {
+              const isActive = activeItem?.href === item.href;
+              return (
+              <ListBox.Item
+                key={item.href}
+                id={item.href}
+                textValue={item.label}
+                data-slot="nav-item"
+                className={`rounded-md px-3 py-[7px] text-[13px] ${isActive ? "nav-active text-[var(--text-sidebar-active)]" : "text-[var(--text-sidebar)]"}`}
+              >
+                <span className="flex items-center gap-2.5">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="shrink-0"><path strokeLinecap="round" strokeLinejoin="round" d={item.icon}/></svg>
+                  <Label className="text-[13px] text-current">{item.label}</Label>
+                </span>
+              </ListBox.Item>
+              );
+            })}
+          </ListBox>
         </nav>
 
         {/* Footer */}
-        <div className="px-3 py-3 border-t border-[var(--border-default)] shrink-0">
+        <div className="px-3 py-3 shrink-0">
           <div className="mono text-2xs text-[var(--text-muted)] leading-relaxed">
             <div>on-prem · air-gapped</div>
             <div>hash-chained audit</div>
@@ -160,10 +190,10 @@ export function Shell({ children, active }: { children: React.ReactNode; active:
       {/* Main */}
       <div className="flex-1 flex flex-col min-w-0">
         {/* TopBar */}
-        <header className="h-14 shrink-0 border-b border-[var(--border-default)] bg-surface flex items-center gap-3 px-4 lg:px-6 z-10">
-          <button className="lg:hidden p-1.5 rounded text-text-secondary hover:bg-surface-hover" onClick={() => setSidebarOpen(!sidebarOpen)} aria-label="Menu">
+        <header className="h-14 shrink-0 bg-surface flex items-center gap-3 px-4 lg:px-6 z-10">
+          <HeroButton isIconOnly variant="ghost" size="sm" className="lg:hidden" onPress={() => setSidebarOpen(!sidebarOpen)} aria-label="Menu">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
-          </button>
+          </HeroButton>
           <div className="flex-1" />
           <ThemeToggle />
           <UserChip />
@@ -172,9 +202,14 @@ export function Shell({ children, active }: { children: React.ReactNode; active:
         {/* Content */}
         <main className="flex-1 overflow-y-auto bg-bg-app">
           {notice && (
-            <div role="alert" className="mx-4 lg:mx-6 mt-4 px-3.5 py-2.5 rounded-md border bg-amber-500/10 border-amber-500/30 text-xs text-amber-200 flex items-center justify-between gap-3">
-              <span>{notice}</span>
-              <button onClick={() => setNotice(null)} aria-label="Dismiss" className="shrink-0 px-2 py-0.5 rounded hover:bg-surface-hover text-text-muted hover:text-text-primary">✕</button>
+            <div className="mx-4 lg:mx-6 mt-4">
+              <Alert status="warning">
+                <Alert.Indicator />
+                <Alert.Content>
+                  <Alert.Description className="text-xs">{notice}</Alert.Description>
+                </Alert.Content>
+                <CloseButton aria-label="Dismiss notice" onPress={() => setNotice(null)} />
+              </Alert>
             </div>
           )}
           {children}
@@ -187,7 +222,7 @@ export function Shell({ children, active }: { children: React.ReactNode; active:
 /* Page header for sub-pages */
 export function PageHeader({ title, subtitle, actions }: { title: string; subtitle?: string; actions?: React.ReactNode }) {
   return (
-    <div className="border-b border-[var(--border-default)] px-6 py-4 flex items-center justify-between gap-4 flex-wrap shrink-0 bg-surface">
+    <div className="px-6 pt-4 pb-2 flex items-center justify-between gap-4 flex-wrap shrink-0 bg-surface">
       <div>
         <h1 className="display text-lg font-bold text-text-primary">{title}</h1>
         {subtitle && <p className="text-xs text-text-secondary mt-0.5">{subtitle}</p>}

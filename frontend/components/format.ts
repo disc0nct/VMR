@@ -95,3 +95,17 @@ export function shortHash(h: string | null | undefined, n = 16): string {
   if (s.length <= n) return s;
   return s.slice(0, n) + "…";
 }
+
+/** Display OS without a duplicated family prefix, e.g. ("Windows",
+ * "Microsoft Windows [Version 10.0.10240]") renders as
+ * "Microsoft Windows [Version 10.0.10240]" instead of
+ * "Windows Microsoft Windows [Version 10.0.10240]".
+ * Display-only — raw values stay untouched in the DB. */
+export function prettyOs(family: string | null | undefined, os: string | null | undefined): string {
+  const fam = String(family || "").trim();
+  const name = String(os || "").trim();
+  if (!name) return fam || "—";
+  if (!fam) return name;
+  if (name.toLowerCase().includes(fam.toLowerCase())) return name;
+  return `${fam} ${name}`;
+}

@@ -1,53 +1,85 @@
 "use client";
 import { useState } from "react";
+import { Check, Copy, X } from "lucide-react";
+import {
+  Button as HeroButton,
+  Card as HeroCard,
+  Chip,
+  Skeleton as HeroSkeleton,
+  Spinner,
+  type ButtonProps,
+} from "@heroui/react";
 
-/* ── Button ── */
+/* VMR UI primitives — now backed by HeroUI v3.
+   The export signatures match the pre-HeroUI API one-for-one so pages and
+   tests keep compiling; underneath, every primitive renders genuine HeroUI
+   components themed by the brand-mapped tokens in app/globals.css. */
+
+/* ── Button ── HeroUI Button (RAC). Legacy `loading` maps to isPending +
+   Spinner; native `disabled`/`type`/`onClick` pass through to the underlying
+   button. NOTE: `title` is not a HeroUI prop — wrap in <span title> instead. */
 type BtnVariant = "primary" | "secondary" | "danger" | "ghost";
-export function Button({ variant = "secondary", loading, children, className = "", ...props }: React.ButtonHTMLAttributes<HTMLButtonElement> & { variant?: BtnVariant; loading?: boolean }) {
-  const base = "inline-flex items-center justify-center gap-1.5 rounded-md text-xs font-medium px-3 py-1.5 disabled:opacity-50 disabled:cursor-not-allowed focus-visible:ring-2 focus-visible:ring-accent";
-  const variants: Record<BtnVariant, string> = {
-    primary: "bg-accent text-white font-semibold hover:bg-[var(--accent-hover)] shadow-sm",
-    secondary: "border border-[var(--border-default)] bg-surface font-medium text-text-primary hover:bg-surface-hover",
-    danger: "bg-danger text-white hover:bg-[var(--danger-hover)]",
-    ghost: "border border-[var(--border-default)] font-medium text-text-secondary hover:text-text-primary hover:bg-surface-hover",
-  };
-  return <button className={`${base} ${variants[variant]} ${className}`} disabled={loading || props.disabled} {...props}>
-    {loading && <svg className="animate-spin h-3 w-3" viewBox="0 0 24 24" fill="none"><circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"/><path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/></svg>}
-    {children}
-  </button>;
+const BTN_VARIANT_MAP: Record<BtnVariant, NonNullable<ButtonProps["variant"]>> = {
+  primary: "primary",
+  secondary: "outline",
+  danger: "danger",
+  ghost: "ghost",
+};
+export function Button({ variant = "secondary", loading, disabled, title, className = "", children, ...props }:
+  Omit<ButtonProps, "variant" | "isDisabled" | "isPending"> & { variant?: BtnVariant; loading?: boolean; className?: string; disabled?: boolean; title?: string }) {
+  // Legacy native `title` support: HeroUI's RAC button has no title prop, so
+  // when one is provided we take over the underlying <button> element via the
+  // typed render prop and set it there (same DOM output as before).
+  const render = title !== undefined
+    ? (props: Parameters<NonNullable<ButtonProps["render"]>>[0]) => <button {...props} title={title} />
+    : undefined;
+  return (
+    <HeroButton
+      variant={BTN_VARIANT_MAP[variant]}
+      size="sm"
+      isDisabled={disabled || loading || undefined}
+      isPending={loading || undefined}
+      className={className}
+      render={render}
+      {...props}
+    >
+      {loading ? (
+        <>
+          <Spinner size="sm" color="current" />
+          {children as React.ReactNode}
+        </>
+      ) : (children as React.ReactNode)}
+    </HeroButton>
+  );
 }
 
-/* ── Badge ── */
+/* ── Badge ── HeroUI Chip, soft variant. info→accent (brand blue). */
 export function Badge({ variant, children }: { variant: "success" | "warning" | "danger" | "info" | "neutral"; children: React.ReactNode }) {
-  const styles = {
-    success: "bg-accent/10 text-accent border-accent/30",
-    warning: "bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/30",
-    danger: "bg-danger/10 text-danger border-danger/30",
-    info: "bg-info/10 text-info border-info/30",
-    neutral: "bg-[var(--bg-code)] text-text-muted border-[var(--border-default)]",
-  };
-  return <span className={`inline-flex items-center px-1.5 py-0.5 rounded text-2xs font-mono font-medium border ${styles[variant]}`}>{children}</span>;
+  const color = variant === "success" ? "success" : variant === "warning" ? "warning" : variant === "danger" ? "danger" : variant === "info" ? "accent" : "default";
+  return <Chip color={color} variant="soft" size="sm" className="font-mono text-2xs">{children}</Chip>;
 }
 
-/* ── Card ── */
+/* ── Card ── HeroUI Card (transparent variant; surfaces come from VMR tokens). */
 export function Card({ title, subtitle, actions, children, className = "", padding = "p-4" }: {
   title?: string; subtitle?: string; actions?: React.ReactNode; children: React.ReactNode; className?: string; padding?: string;
 }) {
   return (
-    <div className={`bg-surface border border-[var(--border-default)] rounded-lg shadow-sm ${className}`}>
+    <HeroCard variant="transparent" className={`bg-surface border border-[var(--border-default)] rounded-lg shadow-sm ${className}`}>
       {(title || actions) && (
-        <div className="flex items-center justify-between gap-3 px-4 py-3 border-b border-[var(--border-default)]">
-          <div><div className="text-xs font-semibold text-text-primary uppercase tracking-wide">{title}</div>
-          {subtitle && <div className="text-2xs text-text-muted mt-0.5">{subtitle}</div>}</div>
+        <HeroCard.Header className="flex flex-row flex-wrap items-center justify-between gap-3 px-4 pt-3 pb-2">
+          <div>
+            {title && <HeroCard.Title className="text-xs font-semibold text-text-primary uppercase tracking-wide">{title}</HeroCard.Title>}
+            {subtitle && <HeroCard.Description className="text-2xs text-text-muted mt-0.5">{subtitle}</HeroCard.Description>}
+          </div>
           {actions && <div className="flex items-center gap-2">{actions}</div>}
-        </div>
+        </HeroCard.Header>
       )}
-      <div className={padding}>{children}</div>
-    </div>
+      <HeroCard.Content className={padding}>{children}</HeroCard.Content>
+    </HeroCard>
   );
 }
 
-/* ── Stat ── */
+/* ── Stat ── KPI tile on a HeroUI Card. */
 export function Stat({ label, value, sub, accent = "default", meter, valueColor }: {
   label: string; value: string | number; sub?: string;
   accent?: "default" | "accent" | "danger" | "warning";
@@ -55,7 +87,7 @@ export function Stat({ label, value, sub, accent = "default", meter, valueColor 
 }) {
   const color = accent === "danger" ? "text-danger" : accent === "accent" ? "text-accent" : accent === "warning" ? "text-amber-600 dark:text-amber-400" : "text-text-primary";
   return (
-    <div className="bg-surface border border-[var(--border-default)] rounded-lg p-4 flex flex-col">
+    <HeroCard variant="transparent" className="bg-surface border border-[var(--border-default)] rounded-lg p-4 flex flex-col">
       <div className="text-2xs font-mono uppercase tracking-[0.08em] text-text-muted">{label}</div>
       <div className="display text-2xl font-bold mt-1" style={valueColor ? { color: valueColor } : undefined}>
         {!valueColor && <span className={color}>{value}</span>}
@@ -63,7 +95,7 @@ export function Stat({ label, value, sub, accent = "default", meter, valueColor 
       </div>
       {sub && <div className="text-2xs text-text-muted mt-0.5">{sub}</div>}
       {meter && <div className="mt-auto pt-2">{meter}</div>}
-    </div>
+    </HeroCard>
   );
 }
 
@@ -116,9 +148,9 @@ export function EmptyState({ icon, title, description, action }: { icon?: string
   );
 }
 
-/* ── Skeleton ── */
+/* ── Skeleton ── HeroUI Skeleton (shimmer). */
 export function Skeleton({ className = "h-4 w-full" }: { className?: string }) {
-  return <div className={`animate-pulse rounded bg-[var(--border-default)] ${className}`} />;
+  return <HeroSkeleton className={`rounded ${className}`} />;
 }
 
 /* ── Copy Button ── */
@@ -149,10 +181,12 @@ export function CopyButton({ text, label = "Copy" }: { text: string; label?: str
     setTimeout(() => setState("idle"), 1500);
   }
   return (
-    <button onClick={copy}
-      className="text-xs text-accent hover:underline">
-      {state === "ok" ? "Copied ✓" : state === "fail" ? "Copy failed" : label}
-    </button>
+    <Button variant="ghost" size="sm" className="h-auto px-1" onPress={copy}>
+      <span className="inline-flex items-center gap-1">
+        {state === "ok" ? <Check size={12} className="shrink-0" /> : state === "fail" ? <X size={12} className="shrink-0" /> : <Copy size={12} className="shrink-0" />}
+        {state === "ok" ? "Copied ✓" : state === "fail" ? "Copy failed" : label}
+      </span>
+    </Button>
   );
 }
 

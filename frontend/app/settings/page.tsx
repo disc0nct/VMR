@@ -1,9 +1,11 @@
 "use client";
 import { useEffect, useState } from "react";
+import { Check, Radar, RotateCcw, Trash2 } from "lucide-react";
 import Link from "next/link";
 import { Shell, PageHeader, Content } from "../../components/shell";
-import { Card, Badge, Button, Skeleton, EmptyState } from "../../components/ui";
+import { Card, Button, Skeleton } from "../../components/ui";
 import { useAuth, authHeaders } from "../../components/auth";
+import { Chip, Input, Modal, Switch, Tooltip } from "@heroui/react";
 
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
 
@@ -181,13 +183,21 @@ export default function SettingsPage() {
           {disabled && reason && <div className="text-2xs text-text-muted mt-1">{reason}</div>}
         </div>
         <div className="flex items-center gap-2 shrink-0">
-          <Badge variant={on ? "success" : "neutral"}>{on ? "ON" : "OFF"}</Badge>
-          <span title={disabled ? reason : `Toggle ${label}`}>
-          <button onClick={onToggle} disabled={loading || disabled} role="switch" aria-checked={on}
-            className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors disabled:opacity-50 disabled:cursor-not-allowed focus-visible:ring-2 focus-visible:ring-accent ${on ? "bg-accent" : "bg-[var(--border-strong)]"}`}>
-            <span className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${on ? "translate-x-[18px]" : "translate-x-[3px]"}`} />
-          </button>
-          </span>
+          <Chip color={on ? "success" : "default"} variant="soft" size="sm">{on ? "ON" : "OFF"}</Chip>
+          <Tooltip>
+            <Tooltip.Trigger>
+              <span>
+                <Switch isSelected={on} onChange={() => onToggle()} isDisabled={loading || disabled} aria-label={label} size="sm">
+                  <Switch.Content>
+                    <Switch.Control>
+                      <Switch.Thumb />
+                    </Switch.Control>
+                  </Switch.Content>
+                </Switch>
+              </span>
+            </Tooltip.Trigger>
+            <Tooltip.Content>{disabled ? reason : `Toggle ${label}`}</Tooltip.Content>
+          </Tooltip>
         </div>
       </div>
     );
@@ -236,14 +246,14 @@ export default function SettingsPage() {
                     <div className="text-xs font-medium text-text-primary">Periodic scan interval</div>
                     <div className="text-2xs text-text-secondary mt-0.5">Full filesystem trivy scan runs every 6 hours by default. Heartbeat every ~30 seconds.</div>
                   </div>
-                  <Badge variant="info">6h (built-in)</Badge>
+                  <Chip color="accent" variant="soft" size="sm">6h (built-in)</Chip>
                 </div>
                 <div className="flex items-start justify-between gap-4 py-2 border-t border-[var(--border-default)]">
                   <div>
                     <div className="text-xs font-medium text-text-primary">On-demand scan</div>
                     <div className="text-2xs text-text-secondary mt-0.5">Trigger immediately via API or CLI. Agent picks up <span className="mono">run_scan</span> on next heartbeat.</div>
                   </div>
-                  <Button variant="secondary" onClick={triggerAll}>{triggerArmed ? "Confirm fleet scan" : "Trigger all"}</Button>
+                  <Button variant="secondary" onClick={triggerAll}>{triggerArmed ? (<><Check size={14} className="shrink-0" />Confirm fleet scan</>) : (<><Radar size={14} className="shrink-0" />Trigger all</>)}</Button>
                 </div>
               </div>
             </Card>
@@ -261,7 +271,7 @@ export default function SettingsPage() {
                       <div className="text-2xs text-text-secondary mt-0.5">{desc}</div>
                       <div className="text-2xs font-mono text-text-muted mt-1">{install}</div>
                     </div>
-                    <Badge variant="info">auto-install</Badge>
+                    <Chip color="accent" variant="soft" size="sm">auto-install</Chip>
                   </div>
                 ))}
               </div>
@@ -310,7 +320,7 @@ export default function SettingsPage() {
                     <div className="text-xs font-medium text-text-primary">Reset dashboard layout</div>
                     <div className="text-2xs text-text-secondary mt-0.5">Clears the saved widget order/hidden state (<span className="mono">vmr-dash-layout</span> in localStorage) and restores the default dashboard.</div>
                   </div>
-                  <Button variant="secondary" onClick={() => openDanger("layout")}>Reset layout</Button>
+                  <Button variant="secondary" onPress={() => openDanger("layout")}><RotateCcw size={14} className="shrink-0" />Reset layout</Button>
                 </div>
                 <div className="flex items-start justify-between gap-4 py-2 border-t border-[var(--border-default)]">
                   <div>
@@ -318,9 +328,14 @@ export default function SettingsPage() {
                     <div className="text-2xs text-text-secondary mt-0.5">Resets exactly <span className="mono">auto_remediation_enabled=false</span> (the only key this page manages) — other settings keys are untouched. Requires SuperAdmin.</div>
                     {!canManageSettings && <div className="text-2xs text-amber-600 dark:text-amber-400 mt-1">Requires SuperAdmin — you are {roleLabel}.</div>}
                   </div>
-                  <span title={canManageSettings ? "Reset auto_remediation_enabled to false" : `Requires SuperAdmin — you are ${roleLabel}`}>
-                    <Button variant="secondary" disabled={!canManageSettings} onClick={() => openDanger("settings")}>Reset settings</Button>
-                  </span>
+                  <Tooltip>
+                    <Tooltip.Trigger>
+                      <span>
+                        <Button variant="secondary" disabled={!canManageSettings} onPress={() => openDanger("settings")}><RotateCcw size={14} className="shrink-0" />Reset settings</Button>
+                      </span>
+                    </Tooltip.Trigger>
+                    <Tooltip.Content>{canManageSettings ? "Reset auto_remediation_enabled to false" : `Requires SuperAdmin — you are ${roleLabel}`}</Tooltip.Content>
+                  </Tooltip>
                 </div>
                 <div className="flex items-start justify-between gap-4 py-2 border-t border-[var(--border-default)]">
                   <div>
@@ -328,27 +343,35 @@ export default function SettingsPage() {
                     <div className="text-2xs text-text-secondary mt-0.5">Permanently deletes all devices, findings, tasks and scans. Cannot be undone.</div>
                     {!canManageSettings && <div className="text-2xs text-amber-600 dark:text-amber-400 mt-1">Requires SuperAdmin — you are {roleLabel}.</div>}
                   </div>
-                  <span title={canManageSettings ? "Permanently delete all fleet data" : `Requires SuperAdmin — you are ${roleLabel}`}>
-                    <Button variant="danger" disabled={!canManageSettings} onClick={() => openDanger("fleet")}>Reset fleet data</Button>
-                  </span>
+                  <Tooltip>
+                    <Tooltip.Trigger>
+                      <span>
+                        <Button variant="danger" disabled={!canManageSettings} onPress={() => openDanger("fleet")}><Trash2 size={14} className="shrink-0" />Reset fleet data</Button>
+                      </span>
+                    </Tooltip.Trigger>
+                    <Tooltip.Content>{canManageSettings ? "Permanently delete all fleet data" : `Requires SuperAdmin — you are ${roleLabel}`}</Tooltip.Content>
+                  </Tooltip>
                 </div>
               </div>
             </Card>
           </div>
         )}
         {/* WARNING modal for danger-zone actions */}
-        {dangerModal && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true">
-            <div className="bg-surface border border-[var(--border-default)] rounded-lg max-w-md w-full">
-              <div className="px-4 py-3 border-b border-[var(--border-default)]">
-                <div className="text-xs font-bold text-danger uppercase tracking-wide">Warning</div>
-                <div className="text-sm font-semibold text-text-primary mt-0.5">
-                  {dangerModal === "layout" && "Reset dashboard layout?"}
-                  {dangerModal === "settings" && "Reset settings to defaults?"}
-                  {dangerModal === "fleet" && "Reset database (fleet data)?"}
+        <Modal.Backdrop isOpen={!!dangerModal} onOpenChange={(open) => { if (!open) setDangerModal(null); }}>
+          <Modal.Container>
+            <Modal.Dialog aria-label="Danger zone confirmation" className="max-w-md">
+              <Modal.CloseTrigger />
+              <Modal.Header>
+                <div>
+                  <div className="text-xs font-bold text-danger uppercase tracking-wide">Warning</div>
+                  <Modal.Heading className="text-sm font-semibold text-text-primary mt-0.5">
+                    {dangerModal === "layout" && "Reset dashboard layout?"}
+                    {dangerModal === "settings" && "Reset settings to defaults?"}
+                    {dangerModal === "fleet" && "Reset database (fleet data)?"}
+                  </Modal.Heading>
                 </div>
-              </div>
-              <div className="p-4 space-y-3">
+              </Modal.Header>
+              <Modal.Body>
                 {dangerModal === "layout" && (
                   <div className="text-xs text-text-secondary">This clears <span className="mono">vmr-dash-layout</span> from this browser and restores the default widget order. No server data is affected.</div>
                 )}
@@ -359,23 +382,23 @@ export default function SettingsPage() {
                   <div className="space-y-3">
                     <div className="text-xs text-text-secondary">This <span className="font-semibold text-danger">permanently deletes all fleet data</span>: devices, findings, remediation tasks and scans. Audit history may be preserved by the backend. <span className="font-medium">This cannot be undone.</span></div>
                     <div className="text-xs text-text-secondary">Enrolled agents detect the wipe and re-enroll automatically <span className="font-medium">while their install token is still valid (15 min)</span> — older agents must be reinstalled with a fresh token from the Devices page.</div>
-                    <input value={resetConfirm} onChange={e => setResetConfirm(e.target.value)} placeholder="Type RESET to confirm"
+                    <Input value={resetConfirm} onChange={e => setResetConfirm(e.target.value)} placeholder="Type RESET to confirm"
                       className="w-full bg-[var(--bg-input)] border border-danger/50 rounded-md px-3 py-1.5 mono text-xs text-text-primary placeholder:text-text-muted" />
                     {resetResult && <div className="text-xs mono bg-[var(--bg-code)] border border-[var(--border-default)] rounded px-3 py-2 text-text-secondary break-all">{resetResult}</div>}
                   </div>
                 )}
-                <div className="flex items-center justify-end gap-2 pt-1">
-                  <Button variant="secondary" onClick={() => setDangerModal(null)}>Cancel</Button>
-                  {dangerModal === "fleet" ? (
-                    <Button variant="danger" loading={resetBusy} disabled={resetConfirm !== "RESET"} onClick={confirmDanger}>Delete fleet data</Button>
-                  ) : (
-                    <Button variant="danger" loading={resetBusy} onClick={confirmDanger}>Confirm</Button>
-                  )}
-                </div>
-              </div>
-            </div>
-          </div>
-        )}
+              </Modal.Body>
+              <Modal.Footer>
+                <Button variant="secondary" onPress={() => setDangerModal(null)}>Cancel</Button>
+                {dangerModal === "fleet" ? (
+                  <Button variant="danger" loading={resetBusy} disabled={resetConfirm !== "RESET"} onPress={confirmDanger}><Trash2 size={14} className="shrink-0" />Delete fleet data</Button>
+                ) : (
+                  <Button variant="danger" loading={resetBusy} onPress={confirmDanger}><Check size={14} className="shrink-0" />Confirm</Button>
+                )}
+              </Modal.Footer>
+            </Modal.Dialog>
+          </Modal.Container>
+        </Modal.Backdrop>
       </Content>
     </Shell>
   );

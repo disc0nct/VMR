@@ -1,5 +1,7 @@
 "use client";
 import { useState } from "react";
+import { Check, Trash2 } from "lucide-react";
+import { CloseButton, Tooltip } from "@heroui/react";
 import { Button } from "./ui";
 
 const API = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1").replace(/\/$/, "");
@@ -58,15 +60,20 @@ export function DeleteDeviceButton({
 
   return (
     <>
-      <Button variant="ghost" onClick={() => { setOpen(true); setMsg(""); setDone(null); }} title={`Remove ${hostname}`}>
-        {compact ? "Remove" : "🗑 Remove device"}
-      </Button>
+      <Tooltip>
+        <Tooltip.Trigger>
+          <Button variant="ghost" isIconOnly={compact} aria-label={compact ? "Remove" : undefined} onClick={() => { setOpen(true); setMsg(""); setDone(null); }}>
+            {compact ? <Trash2 size={14} className="shrink-0" /> : <><Trash2 size={14} className="shrink-0" />Remove device</>}
+          </Button>
+        </Tooltip.Trigger>
+        <Tooltip.Content>Remove {hostname}</Tooltip.Content>
+      </Tooltip>
       {open && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onClick={() => !busy && setOpen(false)}>
           <div onClick={e => e.stopPropagation()} className="bg-surface border border-[var(--border-default)] rounded-lg w-full max-w-md p-4 space-y-3" role="dialog" aria-label="Remove device">
             <div className="flex justify-between items-center">
               <h3 className="font-semibold text-text-primary">Remove {hostname}?</h3>
-              <button onClick={() => !busy && setOpen(false)} className="text-text-muted hover:text-text-primary" aria-label="Close">✕</button>
+              <CloseButton aria-label="Close" onPress={() => !busy && setOpen(false)} />
             </div>
             {done?.status === "uninstall_pending" ? (
               <div className="text-xs text-text-secondary space-y-2">
@@ -74,7 +81,7 @@ export function DeleteDeviceButton({
                 <p>The device{findingCount ? ` and its ${findingCount} finding${findingCount === 1 ? "" : "s"}` : ""} will disappear automatically once the agent confirms it uninstalled itself (usually within a minute).</p>
                 {done.taskId && <p className="mono text-2xs text-text-muted">task {done.taskId}</p>}
                 <div className="flex justify-end gap-2 pt-1">
-                  <Button variant="primary" onClick={() => setOpen(false)}>Done</Button>
+                  <Button variant="primary" onClick={() => setOpen(false)}><Check size={14} className="shrink-0" />Done</Button>
                 </div>
               </div>
             ) : (
@@ -90,13 +97,18 @@ export function DeleteDeviceButton({
                 {msg && <div className="text-xs text-vermilion">{msg}</div>}
                 <div className="flex justify-end gap-2 flex-wrap">
                   {online && (
-                    <Button variant="secondary" loading={busy} onClick={() => doDelete(true)} title="Delete now without waiting for the agent">
-                      Force delete now
-                    </Button>
+                    <Tooltip>
+                      <Tooltip.Trigger>
+                        <Button variant="secondary" loading={busy} onClick={() => doDelete(true)}>
+                          <Trash2 size={14} className="shrink-0" />Force delete now
+                        </Button>
+                      </Tooltip.Trigger>
+                      <Tooltip.Content>Delete now without waiting for the agent</Tooltip.Content>
+                    </Tooltip>
                   )}
                   <Button variant="secondary" onClick={() => setOpen(false)} disabled={busy}>Cancel</Button>
                   <Button variant="danger" loading={busy} onClick={() => doDelete(false)}>
-                    {online ? "Uninstall + remove" : "Remove device"}
+                    <Trash2 size={14} className="shrink-0" />{online ? "Uninstall + remove" : "Remove device"}
                   </Button>
                 </div>
               </>

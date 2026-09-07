@@ -1,5 +1,7 @@
 "use client";
 
+import { Button as HeroButton, ListBox, Select as HeroSelect } from "@heroui/react";
+
 type PagerProps = {
   page: number;
   totalPages: number;
@@ -26,51 +28,66 @@ function pageWindow(page: number, totalPages: number): Array<number | "…"> {
   return out;
 }
 
+/* Pager on HeroUI: page controls are HeroUI Buttons (RAC press semantics),
+   the per-page selector is a HeroUI Select. Page-window + count copy are
+   unchanged so every page keeps its exact pagination behavior. */
 export function Pager({ page, totalPages, pageSize, pageSizes = [10, 15, 25, 50, 100], total, onPage, onPageSize }: PagerProps) {
   const safeTotalPages = Math.max(1, totalPages);
   const safePage = Math.min(Math.max(1, page), safeTotalPages);
   const start = total === 0 ? 0 : (safePage - 1) * pageSize + 1;
   const end = total === 0 ? 0 : Math.min(safePage * pageSize, total);
   const nums = pageWindow(safePage, safeTotalPages);
-  const btn = "px-2 py-1 rounded border border-[var(--border-default)] mono text-xs text-text-secondary hover:bg-surface-hover disabled:opacity-40 disabled:cursor-not-allowed";
   return (
-    <div className="flex flex-wrap items-center justify-between gap-3">
+    <div className="flex flex-1 flex-wrap items-center justify-center gap-x-6 gap-y-2 w-full">
       <div className="mono text-2xs text-text-muted">
         Showing {start}–{end} of {total}
       </div>
       <div className="flex items-center gap-1.5 flex-wrap">
-        <button className={btn} disabled={safePage <= 1} onClick={() => onPage(safePage - 1)} aria-label="Previous page">
+        <HeroButton size="sm" variant="outline" isDisabled={safePage <= 1} onPress={() => onPage(safePage - 1)} aria-label="Previous page">
           ‹ Prev
-        </button>
+        </HeroButton>
         {nums.map((n, i) =>
           n === "…" ? (
             <span key={`e${i}`} className="mono text-2xs text-text-muted px-1">…</span>
           ) : (
-            <button
+            <HeroButton
               key={n}
-              onClick={() => onPage(n)}
+              size="sm"
+              variant={n === safePage ? "primary" : "outline"}
+              onPress={() => onPage(n)}
               aria-current={n === safePage ? "page" : undefined}
-              className={`${btn} ${n === safePage ? "bg-accent text-white border-accent hover:bg-[var(--accent-hover)]" : "bg-surface"}`}
             >
               {n}
-            </button>
+            </HeroButton>
           )
         )}
-        <button className={btn} disabled={safePage >= safeTotalPages} onClick={() => onPage(safePage + 1)} aria-label="Next page">
+        <HeroButton size="sm" variant="outline" isDisabled={safePage >= safeTotalPages} onPress={() => onPage(safePage + 1)} aria-label="Next page">
           Next ›
-        </button>
+        </HeroButton>
       </div>
       <label className="flex items-center gap-1.5 mono text-2xs text-text-muted">
         Per page
-        <select
-          value={pageSize}
-          onChange={e => onPageSize(Number(e.target.value))}
-          className="bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2 py-1 mono text-xs text-text-primary"
+        <HeroSelect
+          aria-label="Rows per page"
+          value={String(pageSize)}
+          onChange={(key) => onPageSize(Number(key))}
+          className="w-20"
         >
-          {pageSizes.map(s => (
-            <option key={s} value={s}>{s}</option>
-          ))}
-        </select>
+          <HeroSelect.Trigger>
+            <HeroSelect.Value />
+            <HeroSelect.Indicator />
+          </HeroSelect.Trigger>
+          <HeroSelect.Popover>
+            <ListBox>
+              {pageSizes.map(s => (
+                <ListBox.Item key={String(s)} id={String(s)} textValue={String(s)}>
+                  {s}
+                  <ListBox.ItemIndicator />
+                </ListBox.Item>
+              ))}
+            </ListBox>
+          </HeroSelect.Popover>
+        </HeroSelect>
       </label>
     </div>
   );

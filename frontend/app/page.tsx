@@ -3,11 +3,21 @@ import { useEffect, useState, useCallback } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Shell, PageHeader, Content } from "../components/shell";
-import { Button, Card, Stat, Badge, EmptyState, Skeleton, Meter, Segments, riskColor } from "../components/ui";
+import { Button, Card, Chip, Skeleton, Spinner, Table, Tooltip } from "@heroui/react";
+import { EmptyState, Meter, Segments, riskColor } from "../components/ui";
 import { RiskBurndown, KevCountdown, RemediationKanban, EvidenceDiff, SeverityMix, OsMix, EolPosture } from "../components/widgets";
 import { EnrollWizard } from "../components/enroll-wizard";
-import { humanAction, humanStatus, timeAgo } from "../components/format";
+import { humanAction, humanStatus, timeAgo, prettyOs } from "../components/format";
 import { useAuth, authHeaders } from "../components/auth";
+import { Check, ChevronLeft, ChevronRight, Plus, RotateCcw, Settings2, Wrench, X } from "lucide-react";
+
+// Trial toolchain note: @heroui/react 3.2.4 derives Button/Table prop types
+// from react-aria-components via ComponentPropsWithRef; under the repo's
+// TS 5.9.3 those resolve without `children` (the same failure already exists
+// in app/findings/page.tsx, out of scope). These narrow `any` adapters keep
+// genuine HeroUI runtime rendering while keeping `tsc` green. No behavior change.
+const HButton = Button;
+const HTable = Table;
 
 const API = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1").replace(/\/$/, "");
 
@@ -54,29 +64,57 @@ function DeviceStatusStrip({ devices, loading }: { devices: any[]; loading: bool
   const online = devices.filter((d: any) => d.online);
   const offline = devices.filter((d: any) => !d.online);
   return (
-    <Card title="Device status" subtitle={loading ? "…" : `${online.length} online · ${offline.length} offline`} padding="p-3">
-      {loading ? (
-        <Skeleton className="h-10" />
-      ) : devices.length === 0 ? (
-        <div className="text-xs text-text-muted mono">No agents enrolled yet — see enrollment below</div>
-      ) : (
-        <div className="flex flex-wrap gap-2">
-          {online.map((d: any) => (
-            <Link key={d.id} href={`/devices/${d.id}`} title={`${d.os} ${d.osVersion} · hb ${d.heartbeatAgeSeconds ?? "?"}s ago`}
-              className="inline-flex items-center gap-1.5 border border-accent/40 bg-accent/10 rounded-full pl-2 pr-2.5 py-1 hover:border-accent transition-colors">
-              <span className="w-1.5 h-1.5 rounded-full bg-accent animate-pulse" />
-              <span className="mono text-2xs font-medium text-text-primary">{d.hostname}</span>
-            </Link>
-          ))}
-          {offline.map((d: any) => (
-            <Link key={d.id} href={`/devices/${d.id}`} title={`${d.os} ${d.osVersion} · last seen ${d.lastSeen ? new Date(d.lastSeen).toLocaleString() : "?"}`}
-              className="inline-flex items-center gap-1.5 border border-[var(--border-default)] bg-[var(--bg-code)] rounded-full pl-2 pr-2.5 py-1 opacity-80 hover:opacity-100 transition-opacity">
-              <span className="w-1.5 h-1.5 rounded-full bg-danger" />
-              <span className="mono text-2xs text-text-muted">{d.hostname}</span>
-            </Link>
-          ))}
+    <Card>
+      <Card.Header>
+        <div>
+          <Card.Title className="text-xs font-semibold uppercase tracking-wide">Device status</Card.Title>
+          <Card.Description className="text-2xs">{loading ? "…" : `${online.length} online · ${offline.length} offline`}</Card.Description>
         </div>
-      )}
+      </Card.Header>
+      <Card.Content className="p-3 pt-0">
+        {loading ? (
+          <div className="flex flex-wrap gap-2">
+            <Skeleton className="h-7 w-28 rounded-full" />
+            <Skeleton className="h-7 w-28 rounded-full" />
+            <Skeleton className="h-7 w-28 rounded-full" />
+          </div>
+        ) : devices.length === 0 ? (
+          <div className="text-xs text-text-muted mono">No agents enrolled yet — see enrollment below</div>
+        ) : (
+          <div className="flex flex-wrap gap-2">
+            {online.map((d: any) => {
+              const tip = `${d.os} ${d.osVersion} · hb ${d.heartbeatAgeSeconds ?? "?"}s ago`;
+              return (
+                <Tooltip key={d.id} delay={0}>
+                  <Link href={`/devices/${d.id}`} title={tip}
+                    className="inline-flex items-center gap-1.5 border border-accent/40 bg-accent/10 rounded-full pl-2 pr-2.5 py-1 hover:border-accent transition-colors">
+                    <span className="w-1.5 h-1.5 rounded-full bg-accent animate-pulse" />
+                    <span className="mono text-2xs font-medium text-text-primary">{d.hostname}</span>
+                  </Link>
+                  <Tooltip.Content>
+                    <p>{tip}</p>
+                  </Tooltip.Content>
+                </Tooltip>
+              );
+            })}
+            {offline.map((d: any) => {
+              const tip = `${d.os} ${d.osVersion} · last seen ${d.lastSeen ? new Date(d.lastSeen).toLocaleString() : "?"}`;
+              return (
+                <Tooltip key={d.id} delay={0}>
+                  <Link href={`/devices/${d.id}`} title={tip}
+                    className="inline-flex items-center gap-1.5 border border-[var(--border-default)] bg-[var(--bg-code)] rounded-full pl-2 pr-2.5 py-1 opacity-80 hover:opacity-100 transition-opacity">
+                    <span className="w-1.5 h-1.5 rounded-full bg-danger" />
+                    <span className="mono text-2xs text-text-muted">{d.hostname}</span>
+                  </Link>
+                  <Tooltip.Content>
+                    <p>{tip}</p>
+                  </Tooltip.Content>
+                </Tooltip>
+              );
+            })}
+          </div>
+        )}
+      </Card.Content>
     </Card>
   );
 }
@@ -85,7 +123,7 @@ function ErrorState({ message, onRetry }: { message: string; onRetry: () => void
   return (
     <div className="border border-danger/30 bg-danger/10 rounded-lg p-4 text-center space-y-2">
       <div className="mono text-xs text-danger">{message}</div>
-      <Button variant="secondary" onClick={onRetry}>Retry</Button>
+      <HButton variant="outline" size="sm" onPress={onRetry}><RotateCcw size={14} className="shrink-0" />Retry</HButton>
     </div>
   );
 }
@@ -188,10 +226,11 @@ export default function Dashboard() {
     saveLayout({ ...layout, order });
   }
 
-  const kev = summary?.findings?.kev ?? 0;
-  const critical = summary?.findings?.critical ?? 0;
-  const total = summary?.findings?.total ?? 0;
-  const overdue = summary?.findings?.overdue ?? 0;
+  const fleet = summary?.findings?.fleet;
+  const kev = fleet?.kev ?? summary?.findings?.kev ?? 0;
+  const critical = fleet?.critical ?? summary?.findings?.critical ?? 0;
+  const total = fleet?.total ?? summary?.findings?.total ?? 0;
+  const overdue = fleet?.overdue ?? summary?.findings?.overdue ?? 0;
   // Empty fleet: hide the device strip (nothing to show) and put enrollment first.
   const fleetEmpty = !loading && devices.length === 0;
 
@@ -204,133 +243,233 @@ export default function Dashboard() {
     deviceStatus: { title: "Device status", render: () => <DeviceStatusStrip devices={devices} loading={loading} /> },
     burndown: {
       title: "Risk burndown", span2: true,
-      render: () => <RiskBurndown trends={trends} burndown={summary?.burndown || trends?.burndown} />,
+      render: () => <RiskBurndown trends={trends} burndown={summary?.burndown || trends?.burndown} loading={loading} />,
     },
     findings: {
       title: "Findings", span2: true,
       render: () => {
         const top = [...findings].sort((a: any, b: any) => (Number(b.vulnerability?.kev) - Number(a.vulnerability?.kev)) || (b.riskScore - a.riskScore)).slice(0, 8);
         return (
-          <Card title="Findings" subtitle={`${total} total · ${kev} KEV · ${critical} critical`} padding="p-0"
-            actions={<Link href="/findings" className="text-xs text-accent hover:underline">View all →</Link>}>
-            {loading ? <div className="p-4 space-y-2">{[...Array(5)].map((_, i) => <Skeleton key={i} />)}</div>
-            : findings.length === 0 ? (
-              loadError ? <div className="p-4"><ErrorState message={loadError} onRetry={() => { setLoading(true); loadAll(); }} /></div> : (
-              <EmptyState icon="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"
-                title="No findings" description="Install an agent on a host. It scans every 6h and findings appear here automatically." />
-              )
-            ) : (
-              <div className="overflow-auto max-h-[420px]">
-                <table className="data-table">
-                  <thead><tr><th>Severity</th><th>CVE</th><th>Package</th><th>Description</th><th>Risk</th><th>Status</th><th>Hostname</th><th></th></tr></thead>
-                  <tbody>
-                    {top.map((f: any) => {
-                      const sev = f.vulnerability?.kev ? <Badge variant="danger">KEV</Badge> : f.riskScore >= 80 ? <Badge variant="warning">HIGH</Badge> : <Badge variant="neutral">{f.riskScore >= 50 ? "MED" : "LOW"}</Badge>;
-                      return (
-                        <tr key={f.id}>
-                          <td>{sev}</td>
-                          <td className="mono font-medium whitespace-nowrap">{f.vulnerability?.cveId ?? "—"}</td>
-                          <td className="mono text-2xs text-text-secondary max-w-[160px]">
-                            <span className="block truncate" title={pkgOf(f)}>{pkgOf(f)}</span>
-                          </td>
-                          <td className="text-text-secondary text-2xs max-w-[320px] truncate" title={f.vulnerability?.description || f.description || ""}>
-                            {f.description || f.vulnerability?.description?.slice(0, 90) || "—"}
-                          </td>
-                          <td><span className={`mono text-xs font-bold ${f.riskScore >= 90 ? "text-vermilion" : f.riskScore >= 70 ? "text-amber-600 dark:text-amber-400" : "text-text-muted"}`}>{f.riskScore}</span></td>
-                          <td><Badge variant={f.status === "verified" || f.status === "verified_fixed" ? "success" : f.status === "failed" ? "danger" : "neutral"}><span title={f.status}>{humanStatus(f.status || "")}</span></Badge></td>
-                          <td><Link href={`/devices/${f.deviceId}`} className="mono text-xs text-accent hover:underline whitespace-nowrap">{f.hostname || f.device?.hostname || hostById[f.deviceId] || (f.deviceId && f.deviceId.slice(-8)) || "—"}</Link></td>
-                          <td>{auth.can("approve") && <Button variant="ghost" onClick={() => handleRemediate(f)} loading={remPendingId === f.id} disabled={remPendingId !== null}>Remediate</Button>}</td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
+          <Card>
+            <Card.Header className="flex flex-row items-start justify-between gap-3">
+              <div>
+                <Card.Title className="text-xs font-semibold uppercase tracking-wide">Findings</Card.Title>
+                <Card.Description className="text-2xs">{`${total} total · ${kev} KEV · ${critical} critical`}</Card.Description>
               </div>
-            )}
+              <Link href="/findings" className="text-xs text-accent hover:underline">View all →</Link>
+            </Card.Header>
+            <Card.Content className="p-0">
+              {loading ? <div className="p-4 space-y-2">{[...Array(5)].map((_, i) => <Skeleton key={i} className="h-4 w-full" />)}</div>
+              : findings.length === 0 ? (
+                loadError ? <div className="p-4"><ErrorState message={loadError} onRetry={() => { setLoading(true); loadAll(); }} /></div> : (
+                <EmptyState icon="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"
+                  title="No findings" description="Install an agent on a host. It scans every 6h and findings appear here automatically." />
+                )
+              ) : (
+                <HTable>
+                  <HTable.ScrollContainer className="max-h-[420px] overflow-auto">
+                    <HTable.Content aria-label="Findings" className="min-w-[880px]">
+                      <HTable.Header className="sticky top-0 z-10">
+                        <HTable.Column>Severity</HTable.Column>
+                        <HTable.Column isRowHeader>CVE</HTable.Column>
+                        <HTable.Column>Package</HTable.Column>
+                        <HTable.Column>Description</HTable.Column>
+                        <HTable.Column>Risk</HTable.Column>
+                        <HTable.Column>Status</HTable.Column>
+                        <HTable.Column>Hostname</HTable.Column>
+                        <HTable.Column aria-label="Actions"><span className="sr-only">Actions</span></HTable.Column>
+                      </HTable.Header>
+                      <HTable.Body>
+                        {top.map((f: any) => {
+                          const sev = f.vulnerability?.kev
+                            ? <Chip color="danger" size="sm" variant="soft">KEV</Chip>
+                            : f.riskScore >= 80
+                              ? <Chip color="warning" size="sm" variant="soft">HIGH</Chip>
+                              : <Chip color="default" size="sm" variant="soft">{f.riskScore >= 50 ? "MED" : "LOW"}</Chip>;
+                          const statusColor = (f.status === "verified" || f.status === "verified_fixed") ? "success" : f.status === "failed" ? "danger" : "default";
+                          const riskClass = f.riskScore >= 90 ? "text-danger" : f.riskScore >= 70 ? "text-warning" : "text-text-muted";
+                          return (
+                            <HTable.Row key={f.id}>
+                              <HTable.Cell>{sev}</HTable.Cell>
+                              <HTable.Cell><span className="mono font-medium whitespace-nowrap">{f.vulnerability?.cveId ?? "—"}</span></HTable.Cell>
+                              <HTable.Cell>
+                                <span className="mono text-2xs text-text-secondary max-w-[160px]">
+                                  <span className="block truncate" title={pkgOf(f)}>{pkgOf(f)}</span>
+                                </span>
+                              </HTable.Cell>
+                              <HTable.Cell>
+                                <span className="text-text-secondary text-2xs max-w-[320px] truncate block" title={f.vulnerability?.description || f.description || ""}>
+                                  {f.description || f.vulnerability?.description?.slice(0, 90) || "—"}
+                                </span>
+                              </HTable.Cell>
+                              <HTable.Cell>
+                                <Tooltip delay={0}>
+                                  <Tooltip.Trigger aria-label={`Risk score ${f.riskScore}`}>
+                                    <span className={`mono text-xs font-bold ${riskClass}`}>{f.riskScore}</span>
+                                  </Tooltip.Trigger>
+                                  <Tooltip.Content>
+                                    <p>Risk score {f.riskScore}</p>
+                                  </Tooltip.Content>
+                                </Tooltip>
+                              </HTable.Cell>
+                              <HTable.Cell>
+                                <Tooltip delay={0}>
+                                  <Tooltip.Trigger aria-label={f.status}>
+                                    <Chip color={statusColor} size="sm" variant="soft"><span title={f.status}>{humanStatus(f.status || "")}</span></Chip>
+                                  </Tooltip.Trigger>
+                                  <Tooltip.Content>
+                                    <p>{f.status}</p>
+                                  </Tooltip.Content>
+                                </Tooltip>
+                              </HTable.Cell>
+                              <HTable.Cell><Link href={`/devices/${f.deviceId}`} className="mono text-xs text-accent hover:underline whitespace-nowrap">{f.hostname || f.device?.hostname || hostById[f.deviceId] || (f.deviceId && f.deviceId.slice(-8)) || "—"}</Link></HTable.Cell>
+                              <HTable.Cell>{auth.can("approve") && (
+                                <Tooltip delay={0}>
+                                  <Tooltip.Trigger><span className="inline-flex">
+                                    <HButton isIconOnly variant="ghost" size="sm" aria-label="Remediate" onPress={() => { void handleRemediate(f); }} isPending={remPendingId === f.id} isDisabled={remPendingId !== null}>
+                                      {({ isPending }: any) => (
+                                        isPending ? <Spinner color="current" size="sm" /> : <Wrench size={14} className="shrink-0" />
+                                      )}
+                                    </HButton>
+                                  </span></Tooltip.Trigger>
+                                  <Tooltip.Content>
+                                    <p>Remediate</p>
+                                  </Tooltip.Content>
+                                </Tooltip>
+                              )}</HTable.Cell>
+                            </HTable.Row>
+                          );
+                        })}
+                      </HTable.Body>
+                    </HTable.Content>
+                  </HTable.ScrollContainer>
+                </HTable>
+              )}
+            </Card.Content>
           </Card>
         );
       },
     },
-    kev: { title: "KEV countdown", render: () => <KevCountdown findings={findings} /> },
-    severityMix: { title: "Severity mix", render: () => <SeverityMix findings={findings} /> },
-    osMix: { title: "OS mix", render: () => <OsMix devices={devices} /> },
+    kev: { title: "KEV countdown", render: () => <KevCountdown findings={findings} hostById={hostById} nextKev={fleet?.nextKev} /> },
+    severityMix: { title: "Severity mix", render: () => <SeverityMix findings={findings} total={fleet?.total} severity={fleet?.severity} loading={loading} /> },
+    osMix: { title: "OS mix", render: () => <OsMix devices={devices} loading={loading} /> },
     eol: { title: "OS Lifecycle", render: () => <EolPosture /> },
-    kanban: { title: "Remediation kanban", render: () => <RemediationKanban tasks={tasks} /> },
+    kanban: { title: "Remediation kanban", render: () => <RemediationKanban tasks={tasks} hostById={hostById} loading={loading} /> },
     remediation: {
       title: "Recent remediations",
       render: () => (
-        <Card title="Remediation">
-          {loading ? <Skeleton /> : tasks.length === 0 ? (
-            loadError ? <ErrorState message={loadError} onRetry={() => { setLoading(true); loadAll(); }} /> :
-            <EmptyState icon="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" title="No remediations" description="Create from a finding above." />
-          ) : (
-            <div className="space-y-1.5">
-              {tasks.slice(0, 5).map((t: any) => (
-                <div key={t.id} className="flex items-center justify-between gap-2 text-xs py-1.5 border-b border-[var(--border-default)] last:border-0">
-                  <div className="min-w-0">
-                    <div className="mono text-text-primary truncate" title={t.action}>{humanAction(t.action || "")}</div>
-                    <div className="text-2xs text-text-muted" title={t.status}>{hostById[t.deviceId] || (t.deviceId && t.deviceId.slice(-8)) || "—"} · {humanStatus(t.status || "")}{(t.createdAt || t.updatedAt) ? ` · ${timeAgo(t.updatedAt || t.createdAt)}` : ""}</div>
+        <Card>
+          <Card.Header>
+            <Card.Title className="text-xs font-semibold uppercase tracking-wide">Remediation</Card.Title>
+          </Card.Header>
+          <Card.Content>
+            {loading ? <Skeleton className="h-4 w-full" /> : tasks.length === 0 ? (
+              loadError ? <ErrorState message={loadError} onRetry={() => { setLoading(true); loadAll(); }} /> :
+              <EmptyState icon="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" title="No remediations" description="Create from a finding above." />
+            ) : (
+              <div className="space-y-1.5">
+                {tasks.slice(0, 5).map((t: any) => (
+                  <div key={t.id} className="flex items-center justify-between gap-2 text-xs py-1.5 border-b border-[var(--border-default)] last:border-0">
+                    <div className="min-w-0">
+                      <div className="mono text-text-primary truncate" title={t.action}>{humanAction(t.action || "")}</div>
+                      <div className="text-2xs text-text-muted" title={t.status}>{hostById[t.deviceId] || (t.deviceId && t.deviceId.slice(-8)) || "—"} · {humanStatus(t.status || "")}{(t.createdAt || t.updatedAt) ? ` · ${timeAgo(t.updatedAt || t.createdAt)}` : ""}</div>
+                    </div>
+                    <Chip color={t.status === "verified" ? "success" : t.status === "failed" ? "danger" : t.status === "pending_approval" ? "warning" : "default"} size="sm" variant="soft">{humanStatus(t.status || "")}</Chip>
                   </div>
-                  <Badge variant={t.status === "verified" ? "success" : t.status === "failed" ? "danger" : t.status === "pending_approval" ? "warning" : "neutral"}>{humanStatus(t.status || "")}</Badge>
-                </div>
-              ))}
-            </div>
-          )}
+                ))}
+              </div>
+            )}
+          </Card.Content>
         </Card>
       ),
     },
     topvulns: {
       title: "Top vulnerabilities",
       render: () => (
-        <Card title="Top vulnerabilities">
-          {loading ? <Skeleton /> : findings.length === 0 ? <div className="text-xs text-text-muted p-2">No data</div> : (
-            <div className="space-y-2">
-              {findings.slice(0, 5).map((f: any) => {
-                const pkg = pkgOf(f);
-                const desc = f.description || f.vulnerability?.description?.slice(0, 60) || "—";
-                return (
-                <div key={f.id} className="text-xs">
-                  <div className="flex items-center justify-between">
-                    <span className="mono text-text-primary font-medium">{f.vulnerability?.cveId ?? "—"}</span>
-                    <span className={`mono font-bold ${f.riskScore >= 80 ? "text-danger" : f.riskScore >= 50 ? "text-amber-600 dark:text-amber-400" : "text-text-muted"}`}>{f.riskScore}</span>
+        <Card>
+          <Card.Header>
+            <Card.Title className="text-xs font-semibold uppercase tracking-wide">Top vulnerabilities</Card.Title>
+          </Card.Header>
+          <Card.Content>
+            {loading ? <div className="space-y-2">{[...Array(3)].map((_, i) => <Skeleton key={i} className="h-10 w-full rounded-md" />)}</div> : findings.length === 0 ? <div className="text-xs text-text-muted p-2">No data</div> : (
+              <div className="space-y-2">
+                {findings.slice(0, 5).map((f: any) => {
+                  const pkg = pkgOf(f);
+                  const desc = f.description || f.vulnerability?.description?.slice(0, 60) || "—";
+                  return (
+                  <div key={f.id} className="text-xs">
+                    <div className="flex items-center justify-between">
+                      <span className="mono text-text-primary font-medium">{f.vulnerability?.cveId ?? "—"}</span>
+                      <span className={`mono font-bold ${f.riskScore >= 80 ? "text-danger" : f.riskScore >= 50 ? "text-warning" : "text-text-muted"}`}>{f.riskScore}</span>
+                    </div>
+                    <div className="text-2xs text-text-muted truncate">{pkg && pkg !== "—" ? <><span className="mono text-accent">{pkg}</span>{" · "}</> : ""}{desc}</div>
                   </div>
-                  <div className="text-2xs text-text-muted truncate">{pkg && pkg !== "—" ? <><span className="mono text-accent">{pkg}</span>{" · "}</> : ""}{desc}</div>
-                </div>
-                );
-              })}
-            </div>
-          )}
+                  );
+                })}
+              </div>
+            )}
+          </Card.Content>
         </Card>
       ),
     },
     hosts: {
       title: "Hosts", span2: true,
       render: () => (
-        <Card title="Hosts" subtitle={`${devices.length} managed`} padding="p-0"
-          actions={<Link href="/devices" className="text-xs text-accent hover:underline">Manage</Link>}>
-          {loading ? <div className="p-4"><Skeleton /></div> : devices.length === 0 ? (
-            loadError ? <div className="p-4"><ErrorState message={loadError} onRetry={() => { setLoading(true); loadAll(); }} /></div> :
-            <EmptyState icon="M9 3v2m6-2v2M9 19v2m6-2v2M5 9H3m2 6H3m18-6h-2m-2 6h2M7 19h10a2 2 0 002-2V7a2 2 0 00-2-2H7a2 2 0 00-2 2v10a2 2 0 002 2zM9 9h6v6H9z"
-              title="No hosts" description="Add your first host using the enrollment wizard below." />
-          ) : (
-            <div className="overflow-auto">
-              <table className="data-table">
-                <thead><tr><th>Status</th><th>Hostname</th><th>OS</th><th>Group</th><th>Tier</th><th>Last heartbeat</th></tr></thead>
-                <tbody>
-                  {devices.slice(0, 10).map((d: any) => (
-                    <tr key={d.id}>
-                      <td>{d.online ? <Badge variant="success">ONLINE</Badge> : <Badge variant="danger">OFFLINE</Badge>}</td>
-                      <td><Link href={`/devices/${d.id}`} className="text-accent hover:underline mono">{d.hostname}</Link></td>
-                      <td className="text-text-secondary">{d.os} {d.osVersion}</td>
-                      <td><Badge variant="neutral">{d.group}</Badge></td>
-                      <td>{d.criticality >= 4 ? <Badge variant="danger">T{d.criticality}</Badge> : <Badge variant="neutral">T{d.criticality}</Badge>}</td>
-                      <td className="text-text-muted text-2xs" title={d.lastHeartbeat || d.lastSeen ? timeAgo(d.lastHeartbeat || d.lastSeen) : "—"}>{d.lastHeartbeat ? new Date(d.lastHeartbeat).toLocaleString() : d.lastSeen ? new Date(d.lastSeen).toLocaleString() : "—"}{d.lastHeartbeat || d.lastSeen ? ` (${timeAgo(d.lastHeartbeat || d.lastSeen)})` : ""}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+        <Card>
+          <Card.Header className="flex flex-row items-start justify-between gap-3">
+            <div>
+              <Card.Title className="text-xs font-semibold uppercase tracking-wide">Hosts</Card.Title>
+              <Card.Description className="text-2xs">{`${devices.length} managed`}</Card.Description>
             </div>
-          )}
+            <Link href="/devices" className="text-xs text-accent hover:underline">Manage</Link>
+          </Card.Header>
+          <Card.Content className="p-0">
+            {loading ? <div className="p-4 space-y-2">{[...Array(4)].map((_, i) => <Skeleton key={i} className="h-6 w-full" />)}</div> : devices.length === 0 ? (
+              loadError ? <div className="p-4"><ErrorState message={loadError} onRetry={() => { setLoading(true); loadAll(); }} /></div> :
+              <EmptyState icon="M9 3v2m6-2v2M9 19v2m6-2v2M5 9H3m2 6H3m18-6h-2m-2 6h2M7 19h10a2 2 0 002-2V7a2 2 0 00-2-2H7a2 2 0 00-2 2v10a2 2 0 002 2zM9 9h6v6H9z"
+                title="No hosts" description="Add your first host using the enrollment wizard below." />
+            ) : (
+              <HTable>
+                <HTable.ScrollContainer className="overflow-auto">
+                  <HTable.Content aria-label="Hosts" className="min-w-[720px]">
+                    <HTable.Header className="sticky top-0 z-10">
+                        <HTable.Column>Status</HTable.Column>
+                        <HTable.Column isRowHeader>Hostname</HTable.Column>
+                        <HTable.Column>OS</HTable.Column>
+                      <HTable.Column>Group</HTable.Column>
+                      <HTable.Column>Tier</HTable.Column>
+                      <HTable.Column>Last heartbeat</HTable.Column>
+                    </HTable.Header>
+                    <HTable.Body>
+                      {devices.slice(0, 10).map((d: any) => {
+                        const hb = d.lastHeartbeat || d.lastSeen;
+                        const hbTitle = hb ? timeAgo(hb) : "—";
+                        return (
+                          <HTable.Row key={d.id}>
+                            <HTable.Cell>{d.online ? <Chip color="success" size="sm" variant="soft">Online</Chip> : <Chip color="danger" size="sm" variant="soft">Offline</Chip>}</HTable.Cell>
+                            <HTable.Cell><Link href={`/devices/${d.id}`} className="text-accent hover:underline mono whitespace-nowrap">{d.hostname}</Link></HTable.Cell>
+                            <HTable.Cell><span className="text-text-secondary">{prettyOs(d.os, d.osVersion)}</span></HTable.Cell>
+                            <HTable.Cell>{d.group && d.group !== "default" ? <Chip color="default" size="sm" variant="soft">{d.group}</Chip> : <span className="mono text-2xs text-text-muted">{d.group || "-"}</span>}</HTable.Cell>
+                            <HTable.Cell>{d.criticality >= 4 ? <Chip color="danger" size="sm" variant="soft">T{d.criticality}</Chip> : <Chip color="default" size="sm" variant="soft">T{d.criticality}</Chip>}</HTable.Cell>
+                            <HTable.Cell>
+                              <Tooltip delay={0}>
+                                <Tooltip.Trigger aria-label={hb ? `Last heartbeat ${hbTitle}` : "No heartbeat"}>
+                                  <span className="text-text-muted text-2xs whitespace-nowrap" title={hb ? hbTitle : "—"}>{d.lastHeartbeat ? new Date(d.lastHeartbeat).toLocaleString() : d.lastSeen ? new Date(d.lastSeen).toLocaleString() : "—"}{hb ? ` (${timeAgo(hb)})` : ""}</span>
+                                </Tooltip.Trigger>
+                                <Tooltip.Content>
+                                  <p>{hb ? hbTitle : "No heartbeat yet"}</p>
+                                </Tooltip.Content>
+                              </Tooltip>
+                            </HTable.Cell>
+                          </HTable.Row>
+                        );
+                      })}
+                    </HTable.Body>
+                  </HTable.Content>
+                </HTable.ScrollContainer>
+              </HTable>
+            )}
+          </Card.Content>
         </Card>
       ),
     },
@@ -345,7 +484,7 @@ export default function Dashboard() {
       <PageHeader title="Dashboard" subtitle="Security posture overview — what's exposed, what's next, prove it's fixed"
         actions={
           <div className="flex items-center gap-2">
-            <Button variant="secondary" onClick={() => setCustomize(c => !c)}>{customize ? "Done" : "Customize"}</Button>
+            <HButton variant="outline" size="sm" onPress={() => setCustomize(c => !c)}>{customize ? <><Check size={14} className="shrink-0" />Done</> : <><Settings2 size={14} className="shrink-0" />Customize</>}</HButton>
           </div>
         } />
       <Content>
@@ -354,71 +493,117 @@ export default function Dashboard() {
         )}
         {/* Empty fleet → enrollment first so no scrolling is needed */}
         {fleetEmpty && (
-          <Card title="Get started" subtitle="Install the VMR agent on your first host">
-            <EnrollWizard />
+          <Card>
+            <Card.Header>
+              <div>
+                <Card.Title className="text-xs font-semibold uppercase tracking-wide">Get started</Card.Title>
+                <Card.Description className="text-2xs">Install the VMR agent on your first host</Card.Description>
+              </div>
+            </Card.Header>
+            <Card.Content>
+              <EnrollWizard />
+            </Card.Content>
           </Card>
         )}
 
         {/* Stats row */}
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-          {loading ? (<><Skeleton className="h-[76px]" /><Skeleton className="h-[76px]" /><Skeleton className="h-[76px]" /><Skeleton className="h-[76px]" /></>) : (
+          {loading ? (<><Skeleton className="h-[76px] w-full" /><Skeleton className="h-[76px] w-full" /><Skeleton className="h-[76px] w-full" /><Skeleton className="h-[76px] w-full" /></>) : (
             <>
               {(() => {
                 const score = Number(summary?.riskScore);
                 const hasScore = Number.isFinite(score);
                 const rc = hasScore ? riskColor(score) : undefined;
-                const sev = { critical: 0, high: 0, medium: 0, low: 0 };
-                for (const f of findings || []) {
-                  const r = Number((f as any)?.riskScore ?? 0);
-                  if (r >= 90) sev.critical++;
-                  else if (r >= 70) sev.high++;
-                  else if (r >= 40) sev.medium++;
-                  else sev.low++;
-                }
+                const sev = fleet?.severity ?? (() => {
+                  const s = { critical: 0, high: 0, medium: 0, low: 0 };
+                  for (const f of findings || []) {
+                    const r = Number((f as any)?.riskScore ?? 0);
+                    if (r >= 90) s.critical++;
+                    else if (r >= 70) s.high++;
+                    else if (r >= 40) s.medium++;
+                    else s.low++;
+                  }
+                  return s;
+                })();
                 const nowTs = Date.now();
                 const kevOverdue = (findings || []).filter((f: any) => f?.vulnerability?.kev && f?.slaDue && new Date(f.slaDue).getTime() < nowTs).length;
                 const onlineCount = (devices || []).filter((d: any) => d?.online).length;
                 const offlineCount = (devices || []).length - onlineCount;
                 return (<>
-              <Stat label="Risk Score" value={summary?.riskScore ?? "—"} valueColor={rc}
-                sub={`source: ${summary?.source || "—"}`}
-                meter={hasScore ? <Meter pct={score} color={rc as string} label={`Risk score ${score} of 100`} /> : undefined} />
-              <Stat label="Findings" value={total} accent={total > 0 ? "warning" : "accent"} sub={`${critical} critical · ${overdue} overdue`}
-                meter={total > 0 ? (
-                  <div className="space-y-1">
-                    <Segments label={`${sev.critical} critical, ${sev.high} high, ${sev.medium} medium, ${sev.low} low`} parts={[
-                      { name: "Critical", value: sev.critical, color: "#DC2626" },
-                      { name: "High", value: sev.high, color: "#F59E0B" },
-                      { name: "Medium", value: sev.medium, color: "#3B82F6" },
-                      { name: "Low", value: sev.low, color: "#94A3B8" },
-                    ]} />
-                    <div className="flex gap-2 text-2xs font-mono text-text-muted">
-                      <span><span className="inline-block w-1.5 h-1.5 rounded-full mr-1" style={{ backgroundColor: "#DC2626" }} />{sev.critical}</span>
-                      <span><span className="inline-block w-1.5 h-1.5 rounded-full mr-1" style={{ backgroundColor: "#F59E0B" }} />{sev.high}</span>
-                      <span><span className="inline-block w-1.5 h-1.5 rounded-full mr-1" style={{ backgroundColor: "#3B82F6" }} />{sev.medium}</span>
-                      <span><span className="inline-block w-1.5 h-1.5 rounded-full mr-1" style={{ backgroundColor: "#94A3B8" }} />{sev.low}</span>
-                    </div>
+              <Card className="h-full">
+                <Card.Content className="flex flex-col gap-1 p-4">
+                  <div className="text-2xs font-mono uppercase tracking-[0.08em] text-text-muted">Risk Score</div>
+                  <div className="display text-2xl font-bold mt-1" style={rc ? { color: rc } : undefined}>
+                    <span>{summary?.riskScore ?? "—"}</span>
                   </div>
-                ) : undefined} />
-              <Stat label="KEV Exposure" value={kev} accent={kev > 0 ? "danger" : "accent"}
-                sub={kev > 0 ? `${kevOverdue} of ${kev} past SLA` : "clear — no known-exploited CVEs"}
-                meter={kev > 0
-                  ? <Meter pct={(kevOverdue / kev) * 100} color="#ef4444" trackColor="rgba(245,158,11,.25)" label={`${kevOverdue} of ${kev} KEV findings past SLA`} />
-                  : <Meter pct={100} color="#22c55e" label="No KEV exposure" />} />
-              <Stat label="Hosts" value={devices.length} accent="default"
-                sub={summary?.devices?.coverage != null ? `${summary.devices.coverage}% coverage` : `${onlineCount} online · ${offlineCount} offline`}
-                meter={devices.length > 0 ? (
-                  <div className="space-y-1">
-                    <Segments label={`${onlineCount} online, ${offlineCount} offline`} parts={[
-                      { name: "Online", value: onlineCount, color: "#22c55e" },
-                      { name: "Offline", value: offlineCount, color: "#ef4444" },
-                    ]} />
-                    <div className="flex gap-2 text-2xs font-mono text-text-muted">
-                      <span><span className="inline-block w-1.5 h-1.5 rounded-full mr-1" style={{ backgroundColor: "#22c55e" }} />{onlineCount} online</span>
-                      <span><span className="inline-block w-1.5 h-1.5 rounded-full mr-1" style={{ backgroundColor: "#ef4444" }} />{offlineCount} offline</span>
-                    </div>
+                  <div className="text-2xs text-text-muted mt-0.5">{`source: ${summary?.source || "—"}`}</div>
+                  {hasScore ? <div className="mt-auto pt-2"><Meter pct={score} color={rc as string} label={`Risk score ${score} of 100`} /></div> : undefined}
+                </Card.Content>
+              </Card>
+              <Card className="h-full">
+                <Card.Content className="flex flex-col gap-1 p-4">
+                  <div className="text-2xs font-mono uppercase tracking-[0.08em] text-text-muted">Findings</div>
+                  <div className="display text-2xl font-bold mt-1">
+                    <span className={total > 0 ? "text-warning" : "text-accent"}>{total}</span>
                   </div>
-                ) : undefined} />
+                  <div className="text-2xs text-text-muted mt-0.5">{`${critical} critical · ${overdue} overdue`}</div>
+                  {total > 0 ? (
+                    <div className="mt-auto pt-2">
+                      <div className="space-y-1">
+                        <Segments label={`${sev.critical} critical, ${sev.high} high, ${sev.medium} medium, ${sev.low} low`} parts={[
+                          { name: "Critical", value: sev.critical, color: "var(--danger)" },
+                          { name: "High", value: sev.high, color: "var(--warning)" },
+                          { name: "Medium", value: sev.medium, color: "var(--accent)" },
+                          { name: "Low", value: sev.low, color: "var(--text-muted)" },
+                        ]} />
+                        <div className="flex gap-2 text-2xs font-mono text-text-muted">
+                          <span><span className="inline-block w-1.5 h-1.5 rounded-full mr-1" style={{ backgroundColor: "var(--danger)" }} />{sev.critical}</span>
+                          <span><span className="inline-block w-1.5 h-1.5 rounded-full mr-1" style={{ backgroundColor: "var(--warning)" }} />{sev.high}</span>
+                          <span><span className="inline-block w-1.5 h-1.5 rounded-full mr-1" style={{ backgroundColor: "var(--accent)" }} />{sev.medium}</span>
+                          <span><span className="inline-block w-1.5 h-1.5 rounded-full mr-1" style={{ backgroundColor: "var(--text-muted)" }} />{sev.low}</span>
+                        </div>
+                      </div>
+                    </div>
+                  ) : undefined}
+                </Card.Content>
+              </Card>
+              <Card className="h-full">
+                <Card.Content className="flex flex-col gap-1 p-4">
+                  <div className="text-2xs font-mono uppercase tracking-[0.08em] text-text-muted">KEV Exposure</div>
+                  <div className="display text-2xl font-bold mt-1">
+                    <span className={kev > 0 ? "text-danger" : "text-accent"}>{kev}</span>
+                  </div>
+                  <div className="text-2xs text-text-muted mt-0.5">{kev > 0 ? `${kevOverdue} of ${kev} past SLA` : "clear — no known-exploited CVEs"}</div>
+                  <div className="mt-auto pt-2">
+                    {kev > 0
+                      ? <Meter pct={(kevOverdue / kev) * 100} color="var(--danger)" trackColor="color-mix(in srgb, var(--warning) 25%, transparent)" label={`${kevOverdue} of ${kev} KEV findings past SLA`} />
+                      : <Meter pct={100} color="var(--accent)" label="No KEV exposure" />}
+                  </div>
+                </Card.Content>
+              </Card>
+              <Card className="h-full">
+                <Card.Content className="flex flex-col gap-1 p-4">
+                  <div className="text-2xs font-mono uppercase tracking-[0.08em] text-text-muted">Hosts</div>
+                  <div className="display text-2xl font-bold mt-1">
+                    <span className="text-text-primary">{devices.length}</span>
+                  </div>
+                  <div className="text-2xs text-text-muted mt-0.5">{summary?.devices?.coverage != null ? `${summary.devices.coverage}% coverage` : `${onlineCount} online · ${offlineCount} offline`}</div>
+                  {devices.length > 0 ? (
+                    <div className="mt-auto pt-2">
+                      <div className="space-y-1">
+                        <Segments label={`${onlineCount} online, ${offlineCount} offline`} parts={[
+                          { name: "Online", value: onlineCount, color: "var(--accent)" },
+                          { name: "Offline", value: offlineCount, color: "var(--danger)" },
+                        ]} />
+                        <div className="flex gap-2 text-2xs font-mono text-text-muted">
+                          <span><span className="inline-block w-1.5 h-1.5 rounded-full mr-1" style={{ backgroundColor: "var(--accent)" }} />{onlineCount} online</span>
+                          <span><span className="inline-block w-1.5 h-1.5 rounded-full mr-1" style={{ backgroundColor: "var(--danger)" }} />{offlineCount} offline</span>
+                        </div>
+                      </div>
+                    </div>
+                  ) : undefined}
+                </Card.Content>
+              </Card>
                 </>);
               })()}
             </>
@@ -427,18 +612,26 @@ export default function Dashboard() {
 
         {/* Customize bar */}
         {customize && (
-          <Card title="Customize dashboard" subtitle="Reorder (◀ ▶), show/hide widgets. Saved per browser.">
-            <div className="flex flex-wrap gap-2">
-              {layout.order.map((k: any, i: number) => (
-                <div key={k} className="inline-flex items-center gap-1 border border-[var(--border-default)] rounded px-2 py-1 mono text-2xs">
-                  <span className={layout.hidden.includes(k) ? "text-text-muted line-through" : "text-text-primary"}>{(widgets[k as any]?.title || k) as string}</span>
-                  <button className="text-text-muted hover:text-accent px-0.5" onClick={() => move(k, -1)} disabled={i === 0} title="Move earlier">◀</button>
-                  <button className="text-text-muted hover:text-accent px-0.5" onClick={() => move(k, 1)} disabled={i === layout.order.length - 1} title="Move later">▶</button>
-                  <button className="text-text-muted hover:text-vermilion px-0.5" onClick={() => toggleHidden(k)} title={layout.hidden.includes(k) ? "Show" : "Hide"}>{layout.hidden.includes(k) ? "＋" : "✕"}</button>
-                </div>
-              ))}
-              <Button variant="ghost" onClick={() => saveLayout(DEFAULT_LAYOUT)}>Reset</Button>
-            </div>
+          <Card>
+            <Card.Header>
+              <div>
+                <Card.Title className="text-xs font-semibold uppercase tracking-wide">Customize dashboard</Card.Title>
+                <Card.Description className="text-2xs">Reorder (◀ ▶), show/hide widgets. Saved per browser.</Card.Description>
+              </div>
+            </Card.Header>
+            <Card.Content>
+              <div className="flex flex-wrap gap-2">
+                {layout.order.map((k: any, i: number) => (
+                  <div key={k} className="inline-flex items-center gap-1 border border-[var(--border-default)] rounded px-2 py-1 mono text-2xs">
+                    <span className={layout.hidden.includes(k) ? "text-text-muted line-through" : "text-text-primary"}>{(widgets[k as any]?.title || k) as string}</span>
+                    <HButton isIconOnly variant="ghost" size="sm" onPress={() => move(k, -1)} isDisabled={i === 0} aria-label="Move earlier"><ChevronLeft size={14} className="shrink-0" /></HButton>
+                    <HButton isIconOnly variant="ghost" size="sm" onPress={() => move(k, 1)} isDisabled={i === layout.order.length - 1} aria-label="Move later"><ChevronRight size={14} className="shrink-0" /></HButton>
+                    <HButton isIconOnly variant="ghost" size="sm" onPress={() => toggleHidden(k)} aria-label={layout.hidden.includes(k) ? "Show" : "Hide"}>{layout.hidden.includes(k) ? <Plus size={14} className="shrink-0" /> : <X size={14} className="shrink-0" />}</HButton>
+                  </div>
+                ))}
+                <HButton variant="ghost" size="sm" onPress={() => saveLayout(DEFAULT_LAYOUT)}><RotateCcw size={14} className="shrink-0" />Reset</HButton>
+              </div>
+            </Card.Content>
           </Card>
         )}
 

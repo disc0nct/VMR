@@ -2,14 +2,16 @@
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
+import { Chip, Input, ListBox, Modal, Select, Table, TextField, Tooltip } from "@heroui/react";
 import { Shell, PageHeader, Content } from "../../../components/shell";
-import { Card, Badge, Button } from "../../../components/ui";
+import { Card, Button } from "../../../components/ui";
 import { EvidenceDiff } from "../../../components/evidence-diff";
 import { DeleteDeviceButton } from "../../../components/delete-device";
 import { EolExceptionModal, EolStateBadge, EOL_DATE_STATES, exceptionStateLabel, eolDateFromDaysSince } from "../../../components/eol-exception-modal";
-import { humanAction, humanStatus, timeAgo, fmtDateTime, shortHash } from "../../../components/format";
+import { humanAction, humanStatus, timeAgo, fmtDateTime, shortHash, prettyOs } from "../../../components/format";
 import { authHeaders } from "../../../components/auth";
 import { useRole } from "../../../components/rbac";
+import { ArrowLeft, Check, FilePlus2, Radar, Undo2, Wrench } from "lucide-react";
 
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
 
@@ -275,7 +277,7 @@ export default function DevicePage() {
           <ErrorState message={`404 — no device found for ID "${deviceId || "?"}"`} onRetry={() => setReloadKey((k) => k + 1)} />
           <div className="mt-3">
             <Link href="/devices" className="mono text-xs text-accent hover:underline">
-              ← Back to devices
+              <ArrowLeft size={14} className="shrink-0" />← Back to devices
             </Link>
           </div>
         </Content>
@@ -291,7 +293,7 @@ export default function DevicePage() {
           <ErrorState message={loadError} onRetry={() => setReloadKey((k) => k + 1)} />
           <div className="mt-3">
             <Link href="/devices" className="mono text-xs text-accent hover:underline">
-              ← Back to devices
+              <ArrowLeft size={14} className="shrink-0" />← Back to devices
             </Link>
           </div>
         </Content>
@@ -317,43 +319,73 @@ export default function DevicePage() {
     <Shell active="/devices">
       <PageHeader
         title={d.hostname}
-        subtitle={`${d.os} ${d.osVersion} • ${d.arch} • tier ${d.criticality} • group ${d.group}`}
+        subtitle={`${prettyOs(d.os, d.osVersion)} • ${d.arch} • tier ${d.criticality} • group ${d.group}`}
         actions={
           <div className="flex items-center gap-2 flex-wrap">
             {canApprove ? (
               <Button variant="secondary" onClick={handleRescan}>
-                Rescan
+                <Radar size={14} className="shrink-0" />Rescan
               </Button>
             ) : (
-              <span title="Requires Operator+"><Button variant="secondary" disabled>Rescan</Button></span>
+              <Tooltip>
+                <Tooltip.Trigger>
+                  <span className="inline-flex">
+                    <Button variant="secondary" disabled><Radar size={14} className="shrink-0" />Rescan</Button>
+                  </span>
+                </Tooltip.Trigger>
+                <Tooltip.Content>Requires Operator+</Tooltip.Content>
+              </Tooltip>
             )}
             {canApprove && remList.length > 0 && (
-              <select
+              <Select
                 value={remTarget?.id || ""}
-                onChange={e => setRemFindingId(e.target.value)}
-                title="Pick which finding to remediate"
-                className="bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2 py-1.5 mono text-xs text-text-primary max-w-[220px]"
+                onChange={v => setRemFindingId(v == null ? "" : String(v))}
+                aria-label="Pick which finding to remediate"
+                className="max-w-[220px]"
               >
-                {remList.map((f: any) => (
-                  <option key={f.id} value={f.id}>
-                    {(f.vulnerability?.cveId || f.id) + ` · risk ${f.riskScore ?? "—"} · ${f.status || "open"}`}
-                  </option>
-                ))}
-              </select>
+                <Select.Trigger className="bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2 py-1.5 mono text-xs text-text-primary">
+                  <Select.Value />
+                  <Select.Indicator />
+                </Select.Trigger>
+                <Select.Popover>
+                  <ListBox>
+                    {remList.map((f: any) => (
+                      <ListBox.Item key={f.id} id={f.id} textValue={(f.vulnerability?.cveId || f.id) + ` · risk ${f.riskScore ?? "—"} · ${f.status || "open"}`}>
+                        {(f.vulnerability?.cveId || f.id) + ` · risk ${f.riskScore ?? "—"} · ${f.status || "open"}`}
+                        <ListBox.ItemIndicator />
+                      </ListBox.Item>
+                    ))}
+                  </ListBox>
+                </Select.Popover>
+              </Select>
             )}
             {canApprove ? (
               <Button variant="primary" onClick={handleRemediate} disabled={!remTarget}>
-                Remediate
+                <Wrench size={14} className="shrink-0" />Remediate
               </Button>
             ) : (
-              <span title="Requires Operator+"><Button variant="primary" disabled>Remediate</Button></span>
+              <Tooltip>
+                <Tooltip.Trigger>
+                  <span className="inline-flex">
+                    <Button variant="primary" disabled><Wrench size={14} className="shrink-0" />Remediate</Button>
+                  </span>
+                </Tooltip.Trigger>
+                <Tooltip.Content>Requires Operator+</Tooltip.Content>
+              </Tooltip>
             )}
             {canApprove ? (
               <Button variant="ghost" onClick={() => setRollbackOpen(true)} disabled={!tasks.length}>
-                Rollback
+                <Undo2 size={14} className="shrink-0" />Rollback
               </Button>
             ) : (
-              <span title="Requires Operator+"><Button variant="ghost" disabled>Rollback</Button></span>
+              <Tooltip>
+                <Tooltip.Trigger>
+                  <span className="inline-flex">
+                    <Button variant="ghost" disabled><Undo2 size={14} className="shrink-0" />Rollback</Button>
+                  </span>
+                </Tooltip.Trigger>
+                <Tooltip.Content>Requires Operator+</Tooltip.Content>
+              </Tooltip>
             )}
           </div>
         }
@@ -364,18 +396,18 @@ export default function DevicePage() {
         <Card>
           <div className="flex items-center gap-2 flex-wrap">
             <span className="display text-xl font-bold">{d.hostname}</span>
-            <Badge variant="neutral">{d.group}</Badge>
-            {d.certFingerprint && <Badge variant="success">✓ {shortHash(d.certFingerprint)}</Badge>}
+            <Chip color="default" variant="soft" size="sm" className="font-mono text-2xs">{d.group}</Chip>
+            {d.certFingerprint && <Chip color="success" variant="soft" size="sm" className="font-mono text-2xs">✓ {shortHash(d.certFingerprint)}</Chip>}
           </div>
-          <div className="mono text-xs text-text-muted mt-2" title={d.lastSeen ? new Date(d.lastSeen).toLocaleString() : "—"}>
-            {d.os} {d.osVersion} • {d.arch} • tier {d.criticality} • lastSeen {fmtDateTime(d.lastSeen)} ({timeAgo(d.lastSeen)})
+          <div className="mono text-xs text-text-muted mt-2">
+            {prettyOs(d.os, d.osVersion)} • {d.arch} • tier {d.criticality} • lastSeen {fmtDateTime(d.lastSeen)} ({timeAgo(d.lastSeen)})
           </div>
           <div className="mono text-xs text-text-muted mt-1">
             ID {d.id} • IP {d.ip || d.ipAddress || "—"} • cert {d.certFingerprint ? shortHash(d.certFingerprint) : "—"}
           </div>
           <div className="mt-2 flex items-center gap-3 flex-wrap">
             <Link href="/devices" className="mono text-xs text-accent hover:underline">
-              ← Back to devices
+              <ArrowLeft size={14} className="shrink-0" />← Back to devices
             </Link>
             {canDeleteDevice && (
               <DeleteDeviceButton
@@ -409,7 +441,7 @@ export default function DevicePage() {
           <div className="mt-2 flex items-center gap-3 flex-wrap">
             {d.lifecycle?.exception ? (
               <span className="inline-flex items-center gap-2">
-                <Badge variant="info">{exceptionStateLabel(d.lifecycle.exception.state)}</Badge>
+                <Chip color="accent" variant="soft" size="sm" className="font-mono text-2xs">{exceptionStateLabel(d.lifecycle.exception.state)}</Chip>
                 <span className="mono text-xs text-text-secondary">
                   exception active • {d.lifecycle.exception.daysLeft}d left (expires {fmtDateTime(d.lifecycle.exception.expiresAt)})
                 </span>
@@ -418,9 +450,16 @@ export default function DevicePage() {
               <span className="mono text-xs text-text-muted">No active exception</span>
             )}
             {canApprove ? (
-              <Button variant="secondary" onClick={() => setExcModalOpen(true)}>Request exception</Button>
+              <Button variant="secondary" onClick={() => setExcModalOpen(true)}><FilePlus2 size={14} className="shrink-0" />Request exception</Button>
             ) : (
-              <span title="Requires Operator+ to request an EOL exception"><Button variant="secondary" disabled>Request exception</Button></span>
+              <Tooltip>
+                <Tooltip.Trigger>
+                  <span className="inline-flex">
+                    <Button variant="secondary" disabled><FilePlus2 size={14} className="shrink-0" />Request exception</Button>
+                  </span>
+                </Tooltip.Trigger>
+                <Tooltip.Content>Requires Operator+ to request an EOL exception</Tooltip.Content>
+              </Tooltip>
             )}
             <Link href={`/eol?state=${encodeURIComponent(d.lifecycle?.state || "unknown")}`} className="mono text-xs text-accent hover:underline">
               View in Lifecycle page →
@@ -436,7 +475,7 @@ export default function DevicePage() {
                   <span>
                     {s.name} {s.version}
                   </span>
-                  <span className="text-text-muted truncate ml-2" title={s.cpe || ""}>
+                  <span className="text-text-muted truncate ml-2">
                     {s.cpe || ""}
                   </span>
                 </div>
@@ -451,9 +490,9 @@ export default function DevicePage() {
               felt dead. Full list lives in the Findings tab (filtered). */}
               {findings.slice(0, 20).map((f: any) => (
                 <div key={f.id} className="border border-[var(--border-default)] rounded p-2 bg-bg-app">
-                  <div className="mono text-xs flex gap-2 flex-wrap">
+                  <div className="mono text-xs flex gap-2 flex-wrap items-center">
                     <span className="font-semibold">{f.vulnerability?.cveId ?? "—"}</span>
-                    {f.vulnerability?.kev && <span className="bg-vermilion text-white px-1 rounded">KEV</span>}
+                    {f.vulnerability?.kev && <Chip color="danger" variant="soft" size="sm">KEV</Chip>}
                     <span className="bg-[var(--bg-code)] border border-[var(--border-default)] px-1 rounded">risk {f.riskScore}</span>
                     <span className="border border-[var(--border-default)] px-1 rounded">{f.status}</span>
                   </div>
@@ -468,7 +507,7 @@ export default function DevicePage() {
               ))}
               {!findings.length && !findingsError && <div className="mono text-xs text-text-muted">No findings</div>}
               {findingsError && !findings.length && (
-                <div className="mono text-xs text-danger">Failed to load findings. <button className="underline" onClick={() => setReloadKey((k) => k + 1)}>Retry</button></div>
+                <div className="mono text-xs text-danger">Failed to load findings. <Button variant="ghost" size="sm" className="h-auto px-1 underline" onPress={() => setReloadKey((k) => k + 1)}>Retry</Button></div>
               )}
               {findings.length > 20 && (
                 <div className="mono text-[11px] text-text-muted pt-1 border-t border-[var(--border-default)]">
@@ -481,46 +520,52 @@ export default function DevicePage() {
 
         <Card title={`REMEDIATION TASKS (${tasks.length})`}>
           <div className="overflow-auto">
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>ID</th>
-                  <th>Action</th>
-                  <th>Status</th>
-                  <th>DryRun</th>
-                  <th>Params</th>
-                </tr>
-              </thead>
-              <tbody>
-                {tasks.map((t: any) => (
-                  <tr key={t.id}>
-                    <td className="mono text-2xs">{t.id}</td>
-                    <td title={t.action}>{humanAction(t.action)}</td>
-                    <td>
-                      <Badge variant={t.status === "verified" || t.status === "verified_fixed" ? "success" : t.status === "failed" ? "danger" : t.status === "pending_approval" ? "warning" : "neutral"}>
-                        {humanStatus(t.status)}
-                      </Badge>
-                    </td>
-                    <td>{String(t.dryRun)}</td>
-                    <td className="truncate max-w-[220px] mono text-2xs">{JSON.stringify(t.paramsJson).slice(0, 80)}</td>
-                  </tr>
-                ))}
-                {!tasks.length && !tasksError && (
-                  <tr>
-                    <td colSpan={5} className="text-center py-3 text-text-muted text-xs">
-                      No remediation tasks
-                    </td>
-                  </tr>
-                )}
-                {tasksError && !tasks.length && (
-                  <tr>
-                    <td colSpan={5} className="text-center py-3 text-danger text-xs">
-                      Failed to load remediation tasks. <button className="underline" onClick={() => setReloadKey((k) => k + 1)}>Retry</button>
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
+            <Table variant="secondary">
+              <Table.ScrollContainer>
+                <Table.Content aria-label="Remediation tasks" className="min-w-[700px]">
+                  <Table.Header>
+                    <Table.Column isRowHeader>ID</Table.Column>
+                    <Table.Column>Action</Table.Column>
+                    <Table.Column>Status</Table.Column>
+                    <Table.Column>DryRun</Table.Column>
+                    <Table.Column>Params</Table.Column>
+                  </Table.Header>
+                  <Table.Body
+                    renderEmptyState={() => (
+                      <>
+                        {!tasks.length && !tasksError && (
+                          <div className="text-center py-3 text-text-muted text-xs">No remediation tasks</div>
+                        )}
+                        {tasksError && !tasks.length && (
+                          <div className="text-center py-3 text-danger text-xs">
+                            Failed to load remediation tasks. <Button variant="ghost" size="sm" className="h-auto px-1 underline" onPress={() => setReloadKey((k) => k + 1)}>Retry</Button>
+                          </div>
+                        )}
+                      </>
+                    )}
+                  >
+                    {tasks.map((t: any) => (
+                      <Table.Row key={t.id} id={t.id}>
+                        <Table.Cell><span className="mono text-2xs">{t.id}</span></Table.Cell>
+                        <Table.Cell>
+                          <Tooltip>
+                            <Tooltip.Trigger><span>{humanAction(t.action)}</span></Tooltip.Trigger>
+                            <Tooltip.Content>{t.action}</Tooltip.Content>
+                          </Tooltip>
+                        </Table.Cell>
+                        <Table.Cell>
+                          <Chip color={t.status === "verified" || t.status === "verified_fixed" ? "success" : t.status === "failed" ? "danger" : t.status === "pending_approval" ? "warning" : "default"} variant="soft" size="sm" className="font-mono text-2xs">
+                            {humanStatus(t.status)}
+                          </Chip>
+                        </Table.Cell>
+                        <Table.Cell>{String(t.dryRun)}</Table.Cell>
+                        <Table.Cell><span className="truncate max-w-[220px] mono text-2xs inline-block">{JSON.stringify(t.paramsJson).slice(0, 80)}</span></Table.Cell>
+                      </Table.Row>
+                    ))}
+                  </Table.Body>
+                </Table.Content>
+              </Table.ScrollContainer>
+            </Table>
           </div>
         </Card>
 
@@ -540,29 +585,31 @@ export default function DevicePage() {
         </div>
       </Content>
       {/* Rollback reason modal (audited) */}
-      {rollbackOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onClick={() => setRollbackOpen(false)}>
-          <div onClick={e => e.stopPropagation()} className="bg-surface border border-[var(--border-default)] rounded-lg w-full max-w-md p-4 space-y-3" role="dialog" aria-label="Rollback reason">
-            <div className="flex justify-between items-center">
-              <h3 className="font-semibold text-text-primary">Rollback remediation</h3>
-              <button onClick={() => setRollbackOpen(false)} className="text-text-muted hover:text-text-primary" aria-label="Close">✕</button>
-            </div>
-            <div>
-              <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Reason (audited) *</label>
-              <input
-                value={rollbackReason}
-                onChange={e => setRollbackReason(e.target.value)}
-                placeholder="operator rollback"
-                className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary placeholder:text-text-muted focus:border-accent outline-none"
-              />
-            </div>
-            <div className="flex justify-end gap-2">
+      <Modal.Backdrop isOpen={rollbackOpen} onOpenChange={(open) => { if (!open) setRollbackOpen(false); }}>
+        <Modal.Container>
+          <Modal.Dialog aria-label="Rollback reason" className="sm:max-w-md">
+            <Modal.CloseTrigger />
+            <Modal.Header>
+              <Modal.Heading>Rollback remediation</Modal.Heading>
+            </Modal.Header>
+            <Modal.Body>
+              <div>
+                <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Reason (audited) *</label>
+                <TextField value={rollbackReason} onChange={setRollbackReason} className="w-full">
+                  <Input
+                    placeholder="operator rollback"
+                    className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary placeholder:text-text-muted focus:border-accent outline-none"
+                  />
+                </TextField>
+              </div>
+            </Modal.Body>
+            <Modal.Footer>
               <Button variant="secondary" onClick={() => setRollbackOpen(false)}>Cancel</Button>
-              <Button variant="primary" onClick={confirmRollback} disabled={!rollbackReason.trim()}>Confirm</Button>
-            </div>
-          </div>
-        </div>
-      )}
+              <Button variant="primary" onClick={confirmRollback} disabled={!rollbackReason.trim()}><Check size={14} className="shrink-0" />Confirm</Button>
+            </Modal.Footer>
+          </Modal.Dialog>
+        </Modal.Container>
+      </Modal.Backdrop>
       {/* EOL exception request modal (shared with the Lifecycle page) */}
       {excModalOpen && (
         <EolExceptionModal
