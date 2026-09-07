@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Button, Skeleton, CopyButton, EmptyState } from "../../components/ui";
+import { Download, FileText, RotateCcw, ShieldCheck } from "lucide-react";
 import { Button as HeroButton, ButtonGroup, Chip, Table } from "@heroui/react";
 import { AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer, PieChart, Pie, Cell, BarChart, Bar, Legend } from "recharts";
 
@@ -185,7 +186,7 @@ export default function ReportsPage() {
               ))}
             </div>
           ) : summaryLoading ? <Skeleton className="h-24" />
-          : <EmptyState title="Could not load report summary" description="The summary request failed — KPIs are unavailable, not zero." action={<Button variant="primary" onClick={loadAll}>Retry</Button>} />}
+          : <EmptyState title="Could not load report summary" description="The summary request failed — KPIs are unavailable, not zero." action={<Button variant="primary" onClick={loadAll}><RotateCcw size={14} className="shrink-0" />Retry</Button>} />}
           {summary && <div className="mt-3 mono text-2xs text-text-muted">Risk {summary.riskScore} • SLA {summary?.compliance?.slaCompliance ?? "—"}% • CIS {summary?.compliance?.cisScore ?? "—"} • {summary?.devices?.total ?? "—"} hosts • {summary?.findings?.total ?? "—"} findings • MTTR {summary?.remediation?.mttrHours ?? "—"}h • auto {summary?.remediation?.autoRate ?? "—"}% • playbooks {summary?.remediation?.playbookSuccessRate ?? "—"}% • reappeared {summary?.findings?.reappeared ?? 0}</div>}
         </Card>
 
@@ -206,7 +207,7 @@ export default function ReportsPage() {
               </ResponsiveContainer>
             </div>
           ) : (trendsLoading || summaryLoading || complianceLoading) ? <Skeleton className="h-[220px]" />
-          : <EmptyState title="Could not load trend data" description="The burndown request failed — the chart is unavailable, not empty." action={<Button variant="primary" onClick={loadAll}>Retry</Button>} />}
+          : <EmptyState title="Could not load trend data" description="The burndown request failed — the chart is unavailable, not empty." action={<Button variant="primary" onClick={loadAll}><RotateCcw size={14} className="shrink-0" />Retry</Button>} />}
           {burndownData.length ? <div className="mt-2 flex gap-4 mono text-2xs text-text-muted"><span className="flex items-center gap-1"><span className="w-3 h-0.5 bg-amber-500" /> riskAvg</span><span className="flex items-center gap-1"><span className="w-3 h-0.5 bg-[var(--danger)]" /> open</span><span className="flex items-center gap-1"><span className="w-3 h-0.5 bg-[var(--accent)]" /> closed</span><span className="ml-auto">click a point for week detail</span></div> : null}
           {(() => {
             const sel = selWeek ? burndownData.find((b: any) => b.week === selWeek) : null;
@@ -297,7 +298,7 @@ export default function ReportsPage() {
                   </Table>
                 </div>
               ) : complianceLoading ? <Skeleton className="h-24" />
-              : <EmptyState title="Could not load compliance reports" description="The compliance request failed — reports are unavailable, not empty." action={<Button variant="primary" onClick={loadAll}>Retry</Button>} />}
+              : <EmptyState title="Could not load compliance reports" description="The compliance request failed — reports are unavailable, not empty." action={<Button variant="primary" onClick={loadAll}><RotateCcw size={14} className="shrink-0" />Retry</Button>} />}
             </Card>
 
             {/* CIS benchmarks */}
@@ -314,9 +315,9 @@ export default function ReportsPage() {
             {/* Exports + bundle verify */}
             <Card title="Exports & bundle verify">
               <div className="flex flex-wrap gap-2">
-                <Button onClick={handleExportCsv}>Export CSV</Button>
-                <Button onClick={handleBundleVerify} loading={bundleLoading}>Bundle verify — download + sha256</Button>
-                <Button loading={loadingPdf} onClick={loadPdf}>Generate compliance PDF</Button>
+                <Button onClick={handleExportCsv}><Download size={14} className="shrink-0" />Export CSV</Button>
+                <Button onClick={handleBundleVerify} loading={bundleLoading}><ShieldCheck size={14} className="shrink-0" />Bundle verify — download + sha256</Button>
+                <Button loading={loadingPdf} onClick={loadPdf}><FileText size={14} className="shrink-0" />Generate compliance PDF</Button>
               </div>
               {exportError && <div className="mt-3 text-xs text-danger bg-danger/10 border border-danger/20 rounded px-3 py-2">{exportError}</div>}
               {bundleError && <div className="mt-3 text-xs text-danger bg-danger/10 border border-danger/20 rounded px-3 py-2">{bundleError}</div>}

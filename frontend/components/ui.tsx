@@ -1,5 +1,6 @@
 "use client";
 import { useState } from "react";
+import { Check, Copy, X } from "lucide-react";
 import {
   Button as HeroButton,
   Card as HeroCard,
@@ -181,7 +182,10 @@ export function CopyButton({ text, label = "Copy" }: { text: string; label?: str
   }
   return (
     <Button variant="ghost" size="sm" className="h-auto px-1" onPress={copy}>
-      {state === "ok" ? "Copied ✓" : state === "fail" ? "Copy failed" : label}
+      <span className="inline-flex items-center gap-1">
+        {state === "ok" ? <Check size={12} className="shrink-0" /> : state === "fail" ? <X size={12} className="shrink-0" /> : <Copy size={12} className="shrink-0" />}
+        {state === "ok" ? "Copied ✓" : state === "fail" ? "Copy failed" : label}
+      </span>
     </Button>
   );
 }

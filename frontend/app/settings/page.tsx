@@ -1,5 +1,6 @@
 "use client";
 import { useEffect, useState } from "react";
+import { Check, Radar, RotateCcw, Trash2 } from "lucide-react";
 import Link from "next/link";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Button, Skeleton } from "../../components/ui";
@@ -252,7 +253,7 @@ export default function SettingsPage() {
                     <div className="text-xs font-medium text-text-primary">On-demand scan</div>
                     <div className="text-2xs text-text-secondary mt-0.5">Trigger immediately via API or CLI. Agent picks up <span className="mono">run_scan</span> on next heartbeat.</div>
                   </div>
-                  <Button variant="secondary" onClick={triggerAll}>{triggerArmed ? "Confirm fleet scan" : "Trigger all"}</Button>
+                  <Button variant="secondary" onClick={triggerAll}>{triggerArmed ? (<><Check size={14} className="shrink-0" />Confirm fleet scan</>) : (<><Radar size={14} className="shrink-0" />Trigger all</>)}</Button>
                 </div>
               </div>
             </Card>
@@ -319,7 +320,7 @@ export default function SettingsPage() {
                     <div className="text-xs font-medium text-text-primary">Reset dashboard layout</div>
                     <div className="text-2xs text-text-secondary mt-0.5">Clears the saved widget order/hidden state (<span className="mono">vmr-dash-layout</span> in localStorage) and restores the default dashboard.</div>
                   </div>
-                  <Button variant="secondary" onPress={() => openDanger("layout")}>Reset layout</Button>
+                  <Button variant="secondary" onPress={() => openDanger("layout")}><RotateCcw size={14} className="shrink-0" />Reset layout</Button>
                 </div>
                 <div className="flex items-start justify-between gap-4 py-2 border-t border-[var(--border-default)]">
                   <div>
@@ -330,7 +331,7 @@ export default function SettingsPage() {
                   <Tooltip>
                     <Tooltip.Trigger>
                       <span>
-                        <Button variant="secondary" disabled={!canManageSettings} onPress={() => openDanger("settings")}>Reset settings</Button>
+                        <Button variant="secondary" disabled={!canManageSettings} onPress={() => openDanger("settings")}><RotateCcw size={14} className="shrink-0" />Reset settings</Button>
                       </span>
                     </Tooltip.Trigger>
                     <Tooltip.Content>{canManageSettings ? "Reset auto_remediation_enabled to false" : `Requires SuperAdmin — you are ${roleLabel}`}</Tooltip.Content>
@@ -345,7 +346,7 @@ export default function SettingsPage() {
                   <Tooltip>
                     <Tooltip.Trigger>
                       <span>
-                        <Button variant="danger" disabled={!canManageSettings} onPress={() => openDanger("fleet")}>Reset fleet data</Button>
+                        <Button variant="danger" disabled={!canManageSettings} onPress={() => openDanger("fleet")}><Trash2 size={14} className="shrink-0" />Reset fleet data</Button>
                       </span>
                     </Tooltip.Trigger>
                     <Tooltip.Content>{canManageSettings ? "Permanently delete all fleet data" : `Requires SuperAdmin — you are ${roleLabel}`}</Tooltip.Content>
@@ -390,9 +391,9 @@ export default function SettingsPage() {
               <Modal.Footer>
                 <Button variant="secondary" onPress={() => setDangerModal(null)}>Cancel</Button>
                 {dangerModal === "fleet" ? (
-                  <Button variant="danger" loading={resetBusy} disabled={resetConfirm !== "RESET"} onPress={confirmDanger}>Delete fleet data</Button>
+                  <Button variant="danger" loading={resetBusy} disabled={resetConfirm !== "RESET"} onPress={confirmDanger}><Trash2 size={14} className="shrink-0" />Delete fleet data</Button>
                 ) : (
-                  <Button variant="danger" loading={resetBusy} onPress={confirmDanger}>Confirm</Button>
+                  <Button variant="danger" loading={resetBusy} onPress={confirmDanger}><Check size={14} className="shrink-0" />Confirm</Button>
                 )}
               </Modal.Footer>
             </Modal.Dialog>

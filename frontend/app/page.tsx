@@ -9,6 +9,7 @@ import { RiskBurndown, KevCountdown, RemediationKanban, EvidenceDiff, SeverityMi
 import { EnrollWizard } from "../components/enroll-wizard";
 import { humanAction, humanStatus, timeAgo, prettyOs } from "../components/format";
 import { useAuth, authHeaders } from "../components/auth";
+import { Check, ChevronLeft, ChevronRight, Plus, RotateCcw, Settings2, Wrench, X } from "lucide-react";
 
 // Trial toolchain note: @heroui/react 3.2.4 derives Button/Table prop types
 // from react-aria-components via ComponentPropsWithRef; under the repo's
@@ -72,7 +73,11 @@ function DeviceStatusStrip({ devices, loading }: { devices: any[]; loading: bool
       </Card.Header>
       <Card.Content className="p-3 pt-0">
         {loading ? (
-          <Skeleton className="h-10 w-full" />
+          <div className="flex flex-wrap gap-2">
+            <Skeleton className="h-7 w-28 rounded-full" />
+            <Skeleton className="h-7 w-28 rounded-full" />
+            <Skeleton className="h-7 w-28 rounded-full" />
+          </div>
         ) : devices.length === 0 ? (
           <div className="text-xs text-text-muted mono">No agents enrolled yet — see enrollment below</div>
         ) : (
@@ -118,7 +123,7 @@ function ErrorState({ message, onRetry }: { message: string; onRetry: () => void
   return (
     <div className="border border-danger/30 bg-danger/10 rounded-lg p-4 text-center space-y-2">
       <div className="mono text-xs text-danger">{message}</div>
-      <HButton variant="outline" size="sm" onPress={onRetry}>Retry</HButton>
+      <HButton variant="outline" size="sm" onPress={onRetry}><RotateCcw size={14} className="shrink-0" />Retry</HButton>
     </div>
   );
 }
@@ -238,7 +243,7 @@ export default function Dashboard() {
     deviceStatus: { title: "Device status", render: () => <DeviceStatusStrip devices={devices} loading={loading} /> },
     burndown: {
       title: "Risk burndown", span2: true,
-      render: () => <RiskBurndown trends={trends} burndown={summary?.burndown || trends?.burndown} />,
+      render: () => <RiskBurndown trends={trends} burndown={summary?.burndown || trends?.burndown} loading={loading} />,
     },
     findings: {
       title: "Findings", span2: true,
@@ -319,14 +324,18 @@ export default function Dashboard() {
                               </HTable.Cell>
                               <HTable.Cell><Link href={`/devices/${f.deviceId}`} className="mono text-xs text-accent hover:underline whitespace-nowrap">{f.hostname || f.device?.hostname || hostById[f.deviceId] || (f.deviceId && f.deviceId.slice(-8)) || "—"}</Link></HTable.Cell>
                               <HTable.Cell>{auth.can("approve") && (
-                                <HButton variant="ghost" size="sm" onPress={() => { void handleRemediate(f); }} isPending={remPendingId === f.id} isDisabled={remPendingId !== null}>
-                                  {({ isPending }: any) => (
-                                    <span className="inline-flex items-center gap-1.5">
-                                      {isPending ? <Spinner color="current" size="sm" /> : null}
-                                      Remediate
-                                    </span>
-                                  )}
-                                </HButton>
+                                <Tooltip delay={0}>
+                                  <Tooltip.Trigger><span className="inline-flex">
+                                    <HButton isIconOnly variant="ghost" size="sm" aria-label="Remediate" onPress={() => { void handleRemediate(f); }} isPending={remPendingId === f.id} isDisabled={remPendingId !== null}>
+                                      {({ isPending }: any) => (
+                                        isPending ? <Spinner color="current" size="sm" /> : <Wrench size={14} className="shrink-0" />
+                                      )}
+                                    </HButton>
+                                  </span></Tooltip.Trigger>
+                                  <Tooltip.Content>
+                                    <p>Remediate</p>
+                                  </Tooltip.Content>
+                                </Tooltip>
                               )}</HTable.Cell>
                             </HTable.Row>
                           );
@@ -342,10 +351,10 @@ export default function Dashboard() {
       },
     },
     kev: { title: "KEV countdown", render: () => <KevCountdown findings={findings} hostById={hostById} nextKev={fleet?.nextKev} /> },
-    severityMix: { title: "Severity mix", render: () => <SeverityMix findings={findings} total={fleet?.total} severity={fleet?.severity} /> },
-    osMix: { title: "OS mix", render: () => <OsMix devices={devices} /> },
+    severityMix: { title: "Severity mix", render: () => <SeverityMix findings={findings} total={fleet?.total} severity={fleet?.severity} loading={loading} /> },
+    osMix: { title: "OS mix", render: () => <OsMix devices={devices} loading={loading} /> },
     eol: { title: "OS Lifecycle", render: () => <EolPosture /> },
-    kanban: { title: "Remediation kanban", render: () => <RemediationKanban tasks={tasks} hostById={hostById} /> },
+    kanban: { title: "Remediation kanban", render: () => <RemediationKanban tasks={tasks} hostById={hostById} loading={loading} /> },
     remediation: {
       title: "Recent remediations",
       render: () => (
@@ -382,7 +391,7 @@ export default function Dashboard() {
             <Card.Title className="text-xs font-semibold uppercase tracking-wide">Top vulnerabilities</Card.Title>
           </Card.Header>
           <Card.Content>
-            {loading ? <Skeleton className="h-4 w-full" /> : findings.length === 0 ? <div className="text-xs text-text-muted p-2">No data</div> : (
+            {loading ? <div className="space-y-2">{[...Array(3)].map((_, i) => <Skeleton key={i} className="h-10 w-full rounded-md" />)}</div> : findings.length === 0 ? <div className="text-xs text-text-muted p-2">No data</div> : (
               <div className="space-y-2">
                 {findings.slice(0, 5).map((f: any) => {
                   const pkg = pkgOf(f);
@@ -415,7 +424,7 @@ export default function Dashboard() {
             <Link href="/devices" className="text-xs text-accent hover:underline">Manage</Link>
           </Card.Header>
           <Card.Content className="p-0">
-            {loading ? <div className="p-4"><Skeleton className="h-4 w-full" /></div> : devices.length === 0 ? (
+            {loading ? <div className="p-4 space-y-2">{[...Array(4)].map((_, i) => <Skeleton key={i} className="h-6 w-full" />)}</div> : devices.length === 0 ? (
               loadError ? <div className="p-4"><ErrorState message={loadError} onRetry={() => { setLoading(true); loadAll(); }} /></div> :
               <EmptyState icon="M9 3v2m6-2v2M9 19v2m6-2v2M5 9H3m2 6H3m18-6h-2m-2 6h2M7 19h10a2 2 0 002-2V7a2 2 0 00-2-2H7a2 2 0 00-2 2v10a2 2 0 002 2zM9 9h6v6H9z"
                 title="No hosts" description="Add your first host using the enrollment wizard below." />
@@ -475,7 +484,7 @@ export default function Dashboard() {
       <PageHeader title="Dashboard" subtitle="Security posture overview — what's exposed, what's next, prove it's fixed"
         actions={
           <div className="flex items-center gap-2">
-            <HButton variant="outline" size="sm" onPress={() => setCustomize(c => !c)}>{customize ? "Done" : "Customize"}</HButton>
+            <HButton variant="outline" size="sm" onPress={() => setCustomize(c => !c)}>{customize ? <><Check size={14} className="shrink-0" />Done</> : <><Settings2 size={14} className="shrink-0" />Customize</>}</HButton>
           </div>
         } />
       <Content>
@@ -615,12 +624,12 @@ export default function Dashboard() {
                 {layout.order.map((k: any, i: number) => (
                   <div key={k} className="inline-flex items-center gap-1 border border-[var(--border-default)] rounded px-2 py-1 mono text-2xs">
                     <span className={layout.hidden.includes(k) ? "text-text-muted line-through" : "text-text-primary"}>{(widgets[k as any]?.title || k) as string}</span>
-                    <HButton variant="ghost" size="sm" onPress={() => move(k, -1)} isDisabled={i === 0} aria-label="Move earlier">◀</HButton>
-                    <HButton variant="ghost" size="sm" onPress={() => move(k, 1)} isDisabled={i === layout.order.length - 1} aria-label="Move later">▶</HButton>
-                    <HButton variant="ghost" size="sm" onPress={() => toggleHidden(k)} aria-label={layout.hidden.includes(k) ? "Show" : "Hide"}>{layout.hidden.includes(k) ? "＋" : "✕"}</HButton>
+                    <HButton isIconOnly variant="ghost" size="sm" onPress={() => move(k, -1)} isDisabled={i === 0} aria-label="Move earlier"><ChevronLeft size={14} className="shrink-0" /></HButton>
+                    <HButton isIconOnly variant="ghost" size="sm" onPress={() => move(k, 1)} isDisabled={i === layout.order.length - 1} aria-label="Move later"><ChevronRight size={14} className="shrink-0" /></HButton>
+                    <HButton isIconOnly variant="ghost" size="sm" onPress={() => toggleHidden(k)} aria-label={layout.hidden.includes(k) ? "Show" : "Hide"}>{layout.hidden.includes(k) ? <Plus size={14} className="shrink-0" /> : <X size={14} className="shrink-0" />}</HButton>
                   </div>
                 ))}
-                <HButton variant="ghost" size="sm" onPress={() => saveLayout(DEFAULT_LAYOUT)}>Reset</HButton>
+                <HButton variant="ghost" size="sm" onPress={() => saveLayout(DEFAULT_LAYOUT)}><RotateCcw size={14} className="shrink-0" />Reset</HButton>
               </div>
             </Card.Content>
           </Card>

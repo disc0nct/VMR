@@ -21,6 +21,7 @@ import {
   TextField,
   Tooltip,
 } from "@heroui/react";
+import { BadgeCheck, Check, RefreshCw, Send, Trash2, Undo2, X } from "lucide-react";
 const API = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1").replace(/\/$/, "");
 
 const STATUSES = ["All", "pending_approval", "scheduled", "dispatched", "executing", "success", "verified", "failed", "rolled_back", "rejected"] as const;
@@ -334,7 +335,7 @@ export default function RemediationsPage() {
                 </Tooltip.Trigger>
                 <Tooltip.Content>{canAutoRem ? "Toggle global auto-remediation (also on Policies)" : `Requires SuperAdmin — you are ${role || "not signed in"}`}</Tooltip.Content>
               </Tooltip>
-              <Button variant="secondary" size="sm" loading={refreshing} onClick={() => load(true)}>Refresh</Button>
+              <Button variant="secondary" size="sm" loading={refreshing} onClick={() => load(true)}><RefreshCw size={14} className="shrink-0" />Refresh</Button>
             </div>
           }
         >
@@ -376,14 +377,14 @@ export default function RemediationsPage() {
                 <span className="mono text-2xs text-text-primary font-medium">{selected.size} selected</span>
                 {canAct ? (
                   <>
-                    <Button variant="primary" loading={bulkBusy} onClick={() => bulkAct("approve")}>Approve</Button>
-                    <Button variant="secondary" onClick={() => { setRejectReason(""); setBulkRejectOpen(true); }}>Reject</Button>
-                    <Button variant="danger" onClick={() => setBulkDeleteOpen(true)}>Delete</Button>
+                    <Button variant="primary" loading={bulkBusy} onClick={() => bulkAct("approve")}><Check size={14} className="shrink-0" />Approve</Button>
+                    <Button variant="secondary" onClick={() => { setRejectReason(""); setBulkRejectOpen(true); }}><X size={14} className="shrink-0" />Reject</Button>
+                    <Button variant="danger" onClick={() => setBulkDeleteOpen(true)}><Trash2 size={14} className="shrink-0" />Delete</Button>
                   </>
                 ) : (
                   <span className="mono text-2xs text-text-muted">Bulk actions need Operator role</span>
                 )}
-                <Button variant="ghost" size="sm" className="h-auto px-1 underline" onPress={() => setSelected(new Set())}>Clear</Button>
+                <Button variant="ghost" size="sm" className="h-auto px-1 underline" onPress={() => setSelected(new Set())}><X size={12} className="shrink-0" />Clear</Button>
               </div>
             )}
             <Table variant="secondary">
@@ -470,60 +471,75 @@ export default function RemediationsPage() {
                                 t.status === "pending_approval" ? (
                                   <>
                                     <Tooltip>
-                                      <Tooltip.Trigger><span className="opacity-50"><Button variant="ghost" disabled>Approve</Button></span></Tooltip.Trigger>
+                                      <Tooltip.Trigger><span className="opacity-50"><Button variant="ghost" isIconOnly disabled aria-label="Approve"><Check size={14} className="shrink-0" /></Button></span></Tooltip.Trigger>
                                       <Tooltip.Content>Requires Operator role to approve</Tooltip.Content>
                                     </Tooltip>
                                     <Tooltip>
-                                      <Tooltip.Trigger><span className="opacity-50"><Button variant="ghost" disabled>Reject</Button></span></Tooltip.Trigger>
+                                      <Tooltip.Trigger><span className="opacity-50"><Button variant="ghost" isIconOnly disabled aria-label="Reject"><X size={14} className="shrink-0" /></Button></span></Tooltip.Trigger>
                                       <Tooltip.Content>Requires Operator role to reject</Tooltip.Content>
                                     </Tooltip>
                                   </>
                                 ) : t.status === "scheduled" ? (
                                   <Tooltip>
-                                    <Tooltip.Trigger><span className="opacity-50"><Button variant="ghost" disabled>Dispatch now</Button></span></Tooltip.Trigger>
+                                    <Tooltip.Trigger><span className="opacity-50"><Button variant="ghost" isIconOnly disabled aria-label="Dispatch now"><Send size={14} className="shrink-0" /></Button></span></Tooltip.Trigger>
                                     <Tooltip.Content>Requires Operator role to dispatch</Tooltip.Content>
                                   </Tooltip>
                                 ) : t.status === "success" ? (
                                   <>
                                     <Tooltip>
-                                      <Tooltip.Trigger><span className="opacity-50"><Button variant="primary" disabled>Verify</Button></span></Tooltip.Trigger>
+                                      <Tooltip.Trigger><span className="opacity-50"><Button variant="primary" isIconOnly disabled aria-label="Verify"><BadgeCheck size={14} className="shrink-0" /></Button></span></Tooltip.Trigger>
                                       <Tooltip.Content>Requires Operator role to verify</Tooltip.Content>
                                     </Tooltip>
                                     <Tooltip>
-                                      <Tooltip.Trigger><span className="opacity-50"><Button variant="ghost" disabled>Rollback</Button></span></Tooltip.Trigger>
+                                      <Tooltip.Trigger><span className="opacity-50"><Button variant="ghost" isIconOnly disabled aria-label="Rollback"><Undo2 size={14} className="shrink-0" /></Button></span></Tooltip.Trigger>
                                       <Tooltip.Content>Requires Operator role to roll back</Tooltip.Content>
                                     </Tooltip>
                                   </>
                                 ) : (t.status === "verified" || t.status === "failed") ? (
                                   <Tooltip>
-                                    <Tooltip.Trigger><span className="opacity-50"><Button variant="ghost" disabled>Rollback</Button></span></Tooltip.Trigger>
+                                    <Tooltip.Trigger><span className="opacity-50"><Button variant="ghost" isIconOnly disabled aria-label="Rollback"><Undo2 size={14} className="shrink-0" /></Button></span></Tooltip.Trigger>
                                     <Tooltip.Content>Requires Operator role to roll back</Tooltip.Content>
                                   </Tooltip>
                                 ) : silentOver60 ? (
                                   <Tooltip>
-                                    <Tooltip.Trigger><span className="opacity-50"><Button variant="ghost" disabled>Retry dispatch</Button></span></Tooltip.Trigger>
+                                    <Tooltip.Trigger><span className="opacity-50"><Button variant="ghost" isIconOnly disabled aria-label="Retry dispatch"><Send size={14} className="shrink-0" /></Button></span></Tooltip.Trigger>
                                     <Tooltip.Content>Requires Operator role to dispatch</Tooltip.Content>
                                   </Tooltip>
                                 ) : (
                                   <Tooltip>
-                                    <Tooltip.Trigger><span className="opacity-50"><Button variant="ghost" disabled>Approve</Button></span></Tooltip.Trigger>
+                                    <Tooltip.Trigger><span className="opacity-50"><Button variant="ghost" isIconOnly disabled aria-label="Approve"><Check size={14} className="shrink-0" /></Button></span></Tooltip.Trigger>
                                     <Tooltip.Content>Requires Operator role</Tooltip.Content>
                                   </Tooltip>
                                 )
                               ) : t.status === "pending_approval" ? (
                                 <>
-                                  <Button variant="primary" loading={busyId === t.id + "approve"} onClick={() => act(t.id, "approve")}>Approve</Button>
-                                  <Button variant="secondary" loading={busyId === t.id + "reject"} onClick={() => openReject(t)}>Reject</Button>
+                                  <Tooltip>
+                                    <Tooltip.Trigger>
+                                      <Button variant="primary" isIconOnly aria-label="Approve" loading={busyId === t.id + "approve"} onClick={() => act(t.id, "approve")}><Check size={14} className="shrink-0" /></Button>
+                                    </Tooltip.Trigger>
+                                    <Tooltip.Content>Approve</Tooltip.Content>
+                                  </Tooltip>
+                                  <Tooltip>
+                                    <Tooltip.Trigger>
+                                      <Button variant="secondary" isIconOnly aria-label="Reject" loading={busyId === t.id + "reject"} onClick={() => openReject(t)}><X size={14} className="shrink-0" /></Button>
+                                    </Tooltip.Trigger>
+                                    <Tooltip.Content>Reject</Tooltip.Content>
+                                  </Tooltip>
                                 </>
                               ) : t.status === "scheduled" ? (
-                                <Button variant="primary" loading={busyId === t.id + "schedule"} onClick={() => act(t.id, "schedule", { windowId: "immediate" })}>Dispatch now</Button>
+                                <Tooltip>
+                                  <Tooltip.Trigger>
+                                    <Button variant="primary" isIconOnly aria-label="Dispatch now" loading={busyId === t.id + "schedule"} onClick={() => act(t.id, "schedule", { windowId: "immediate" })}><Send size={14} className="shrink-0" /></Button>
+                                  </Tooltip.Trigger>
+                                  <Tooltip.Content>Dispatch now</Tooltip.Content>
+                                </Tooltip>
                               ) : t.status === "dispatched" || t.status === "executing" ? (
                                 silentOver60 ? (
                                   <span className="flex items-center gap-1.5">
                                     <span className="mono text-2xs text-vermilion self-center">agent silent &gt;60s</span>
                                     <Tooltip>
                                       <Tooltip.Trigger>
-                                        <Button variant="secondary" loading={busyId === t.id + "schedule"} onClick={() => act(t.id, "schedule", { windowId: "immediate" })}>Retry dispatch</Button>
+                                        <Button variant="secondary" isIconOnly aria-label="Retry dispatch" loading={busyId === t.id + "schedule"} onClick={() => act(t.id, "schedule", { windowId: "immediate" })}><Send size={14} className="shrink-0" /></Button>
                                       </Tooltip.Trigger>
                                       <Tooltip.Content>Re-dispatch immediately</Tooltip.Content>
                                     </Tooltip>
@@ -533,13 +549,33 @@ export default function RemediationsPage() {
                                 )
                               ) : t.status === "success" ? (
                                 <>
-                                  <Button variant="primary" loading={busyId === t.id + "verify"} onClick={() => act(t.id, "verify")}>Verify</Button>
-                                  <Button variant="ghost" loading={busyId === t.id + "rollback"} onClick={() => openRollback(t)}>Rollback</Button>
+                                  <Tooltip>
+                                    <Tooltip.Trigger>
+                                      <Button variant="primary" isIconOnly aria-label="Verify" loading={busyId === t.id + "verify"} onClick={() => act(t.id, "verify")}><BadgeCheck size={14} className="shrink-0" /></Button>
+                                    </Tooltip.Trigger>
+                                    <Tooltip.Content>Verify</Tooltip.Content>
+                                  </Tooltip>
+                                  <Tooltip>
+                                    <Tooltip.Trigger>
+                                      <Button variant="ghost" isIconOnly aria-label="Rollback" loading={busyId === t.id + "rollback"} onClick={() => openRollback(t)}><Undo2 size={14} className="shrink-0" /></Button>
+                                    </Tooltip.Trigger>
+                                    <Tooltip.Content>Rollback</Tooltip.Content>
+                                  </Tooltip>
                                 </>
                               ) : t.status === "verified" ? (
-                                <Button variant="ghost" loading={busyId === t.id + "rollback"} onClick={() => openRollback(t)}>Rollback</Button>
+                                <Tooltip>
+                                  <Tooltip.Trigger>
+                                    <Button variant="ghost" isIconOnly aria-label="Rollback" loading={busyId === t.id + "rollback"} onClick={() => openRollback(t)}><Undo2 size={14} className="shrink-0" /></Button>
+                                  </Tooltip.Trigger>
+                                  <Tooltip.Content>Rollback</Tooltip.Content>
+                                </Tooltip>
                               ) : t.status === "failed" ? (
-                                <Button variant="ghost" loading={busyId === t.id + "rollback"} onClick={() => openRollback(t)}>Rollback</Button>
+                                <Tooltip>
+                                  <Tooltip.Trigger>
+                                    <Button variant="ghost" isIconOnly aria-label="Rollback" loading={busyId === t.id + "rollback"} onClick={() => openRollback(t)}><Undo2 size={14} className="shrink-0" /></Button>
+                                  </Tooltip.Trigger>
+                                  <Tooltip.Content>Rollback</Tooltip.Content>
+                                </Tooltip>
                               ) : (
                                 <span className="mono text-2xs text-text-muted">—</span>
                               )}
@@ -636,7 +672,7 @@ export default function RemediationsPage() {
               </Modal.Body>
               <Modal.Footer>
                 <Button variant="secondary" onClick={() => setRollbackTarget(null)}>Cancel</Button>
-                <Button variant="primary" loading={busyId === rollbackTarget?.id + "rollback"} onClick={confirmRollback} disabled={!rollbackReason.trim()}>Confirm</Button>
+                <Button variant="primary" loading={busyId === rollbackTarget?.id + "rollback"} onClick={confirmRollback} disabled={!rollbackReason.trim()}><Check size={14} className="shrink-0" />Confirm</Button>
               </Modal.Footer>
             </Modal.Dialog>
           </Modal.Container>
@@ -663,7 +699,7 @@ export default function RemediationsPage() {
               </Modal.Body>
               <Modal.Footer>
                 <Button variant="secondary" onClick={() => setRejectTarget(null)}>Cancel</Button>
-                <Button variant="primary" loading={busyId === rejectTarget?.id + "reject"} onClick={confirmReject} disabled={rejectReason.trim().length < 5}>Reject task</Button>
+                <Button variant="primary" loading={busyId === rejectTarget?.id + "reject"} onClick={confirmReject} disabled={rejectReason.trim().length < 5}><X size={14} className="shrink-0" />Reject task</Button>
               </Modal.Footer>
             </Modal.Dialog>
           </Modal.Container>
@@ -690,7 +726,7 @@ export default function RemediationsPage() {
               </Modal.Body>
               <Modal.Footer>
                 <Button variant="secondary" onClick={() => setBulkRejectOpen(false)}>Cancel</Button>
-                <Button variant="primary" loading={bulkBusy} onClick={confirmBulkReject} disabled={rejectReason.trim().length < 5}>Reject {selected.size}</Button>
+                <Button variant="primary" loading={bulkBusy} onClick={confirmBulkReject} disabled={rejectReason.trim().length < 5}><X size={14} className="shrink-0" />Reject {selected.size}</Button>
               </Modal.Footer>
             </Modal.Dialog>
           </Modal.Container>
@@ -711,7 +747,7 @@ export default function RemediationsPage() {
               </Modal.Body>
               <Modal.Footer>
                 <Button variant="secondary" onClick={() => setBulkDeleteOpen(false)}>Cancel</Button>
-                <Button variant="danger" loading={bulkBusy} onClick={() => { setBulkDeleteOpen(false); bulkAct("delete"); }}>Delete</Button>
+                <Button variant="danger" loading={bulkBusy} onClick={() => { setBulkDeleteOpen(false); bulkAct("delete"); }}><Trash2 size={14} className="shrink-0" />Delete</Button>
               </Modal.Footer>
             </Modal.Dialog>
           </Modal.Container>

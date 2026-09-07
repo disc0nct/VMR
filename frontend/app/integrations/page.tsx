@@ -1,5 +1,6 @@
 "use client";
 import { useEffect, useState, useCallback } from "react";
+import { RefreshCw, Send, Workflow } from "lucide-react";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Button, Skeleton } from "../../components/ui";
 import { Chip, Label, ListBox, Select, Table } from "@heroui/react";
@@ -198,9 +199,9 @@ export default function IntegrationsPage() {
               </Select>
             </div>
             <div className="flex items-center gap-2 ml-auto">
-              <Button variant="secondary" size="sm" onClick={handleExportN8n}>Export n8n workflow</Button>
+              <Button variant="secondary" size="sm" onClick={handleExportN8n}><Workflow size={14} className="shrink-0" />Export n8n workflow</Button>
               <span title={canDispatch ? "Send a CEF test event to the SIEM" : `Requires Operator role — you are ${roleLabel}`}>
-                <Button variant="secondary" size="sm" disabled={!canDispatch} onClick={handleDispatchAll}>Test CEF Dispatch</Button>
+                <Button variant="secondary" size="sm" disabled={!canDispatch} onClick={handleDispatchAll}><Send size={14} className="shrink-0" />Test CEF Dispatch</Button>
               </span>
             </div>
           </div>
@@ -253,8 +254,8 @@ export default function IntegrationsPage() {
 
                   <div className="flex items-center gap-2">
                     <span title={canDispatch ? `Test the ${p.name} connection` : `Requires Operator role — you are ${roleLabel}`}>
-                      <Button variant="secondary" loading={!!tr?.loading} disabled={!canDispatch} onClick={() => handleTest(p.id)}>
-                        Test connection
+                      <Button variant="secondary" aria-label="Test connection" loading={!!tr?.loading} disabled={!canDispatch} onClick={() => handleTest(p.id)}>
+                        <Send size={14} className="shrink-0" />
                       </Button>
                     </span>
                     {latency !== undefined && (
@@ -311,8 +312,8 @@ export default function IntegrationsPage() {
           subtitle="Last 5 webhook / adapter deliveries — HMAC X-VMR-Signature sha256=HMAC(secret,rawBody), CEF when X-VMR-Format: CEF"
           actions={
             <div className="flex items-center gap-2">
-              <Button variant="secondary" size="sm" loading={dispatchLoading} onClick={fetchDispatches}>Refresh</Button>
-              <Button variant="secondary" onClick={handleExportN8n}>n8n workflow export</Button>
+              <Button variant="secondary" size="sm" loading={dispatchLoading} onClick={fetchDispatches}><RefreshCw size={14} className="shrink-0" />Refresh</Button>
+              <Button variant="secondary" onClick={handleExportN8n}><Workflow size={14} className="shrink-0" />n8n workflow export</Button>
             </div>
           }
           padding="p-0"

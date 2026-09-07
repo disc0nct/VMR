@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useMemo, useState, Suspense } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
+import { Download, FilePlus2, RefreshCw, RotateCcw } from "lucide-react";
 import { Chip, ListBox, Select, Skeleton, Table, Tooltip } from "@heroui/react";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Button, Card, EmptyState, Meter, Stat } from "../../components/ui";
@@ -47,7 +48,7 @@ function ErrorState({ message, onRetry }: { message: string; onRetry: () => void
   return (
     <div className="border border-danger/30 bg-danger/10 rounded-lg p-4 text-center space-y-2">
       <div className="mono text-xs text-danger">{message}</div>
-      <Button variant="secondary" onClick={onRetry}>Retry</Button>
+      <Button variant="secondary" onClick={onRetry}><RotateCcw size={14} className="shrink-0" />Retry</Button>
     </div>
   );
 }
@@ -371,12 +372,12 @@ export default function EolPage() {
             <Tooltip>
               <Tooltip.Trigger>
                 <span>
-                  <Button variant="secondary" size="sm" onClick={exportCsv} disabled={loading || rows.length === 0}>Export CSV</Button>
+                  <Button variant="secondary" size="sm" onClick={exportCsv} disabled={loading || rows.length === 0}><Download size={14} className="shrink-0" />Export CSV</Button>
                 </span>
               </Tooltip.Trigger>
               <Tooltip.Content>Download the inventory table as CSV</Tooltip.Content>
             </Tooltip>
-            <Button variant="secondary" size="sm" loading={refreshing} onClick={() => loadAll(true)}>Refresh</Button>
+            <Button variant="secondary" size="sm" loading={refreshing} onClick={() => loadAll(true)}><RefreshCw size={14} className="shrink-0" />Refresh</Button>
             </>
           }
         >
@@ -442,11 +443,11 @@ export default function EolPage() {
                                 <span className="mono text-2xs text-text-muted">{exc.daysLeft}d left</span>
                               </span>
                             ) : canApprove ? (
-                              <Button variant="ghost" onClick={() => setModalDevice(d)}>Request</Button>
+                              <Button variant="ghost" aria-label="Request" onClick={() => setModalDevice(d)}><FilePlus2 size={14} className="shrink-0" /></Button>
                             ) : (
                               <Tooltip>
                                 <Tooltip.Trigger>
-                                  <span><Button variant="ghost" disabled>Request</Button></span>
+                                  <span><Button variant="ghost" aria-label="Request" disabled><FilePlus2 size={14} className="shrink-0" /></Button></span>
                                 </Tooltip.Trigger>
                                 <Tooltip.Content>Requires Operator+ to request an exception</Tooltip.Content>
                               </Tooltip>

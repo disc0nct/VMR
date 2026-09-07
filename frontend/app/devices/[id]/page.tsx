@@ -1,4 +1,4 @@
-﻿"use client";
+"use client";
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
@@ -11,10 +11,11 @@ import { EolExceptionModal, EolStateBadge, EOL_DATE_STATES, exceptionStateLabel,
 import { humanAction, humanStatus, timeAgo, fmtDateTime, shortHash, prettyOs } from "../../../components/format";
 import { authHeaders } from "../../../components/auth";
 import { useRole } from "../../../components/rbac";
+import { ArrowLeft, Check, FilePlus2, Radar, Undo2, Wrench } from "lucide-react";
 
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
 
-const NO_EVIDENCE_MSG = "No evidence recorded yet â€” run a remediation and verify to generate before/after attestation";
+const NO_EVIDENCE_MSG = "No evidence recorded yet — run a remediation and verify to generate before/after attestation";
 
 function hasEvidenceContent(ev: any): boolean {
   if (!ev || typeof ev !== "object") return false;
@@ -74,14 +75,14 @@ export default function DevicePage() {
     setEvError("");
     const done = () => {
       setEvLoadingId(null);
-      // Always scroll to the Evidence section â€” success OR "no evidence" â€” so
+      // Always scroll to the Evidence section — success OR "no evidence" — so
       // the click visibly does something. Mount-time prefetch passes
       // scroll=false so the page doesn't jump on load.
       if (scroll) requestAnimationFrame(() => evidenceRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }));
     };
     try {
       // Server returns 200 + { evidence: null } when nothing was recorded yet
-      // (never remediated) â€” no 404, no legacy fallback (that route never
+      // (never remediated) — no 404, no legacy fallback (that route never
       // existed; the old fallback fetch was pure console noise).
       const res = await fetch(`${API}/reports/evidence/${deviceId}/${f.id}/diff`, { headers: authHeaders() });
       if (res.ok) {
@@ -145,13 +146,13 @@ export default function DevicePage() {
     } catch {}
   }, [data]);
 
-  // Mount-time evidence prefetch â€” ONLY when evidence can exist: the finding
+  // Mount-time evidence prefetch — ONLY when evidence can exist: the finding
   // must be linked to a task that actually reported a result. Otherwise this
   // fires a guaranteed-404 on every page load (console noise, no value).
   const autoEvidenceTried = useRef(false);
   useEffect(() => {
     if (autoEvidenceTried.current || !findings.length) return;
-    if (!tasks.length && !tasksError) return; // tasks still loading â€” wait
+    if (!tasks.length && !tasksError) return; // tasks still loading — wait
     autoEvidenceTried.current = true;
     const withResult = new Set(
       tasks.filter((t: any) => {
@@ -185,7 +186,7 @@ export default function DevicePage() {
       });
       const j = await res.json();
       if (!res.ok) setStatusMsg(`Rescan failed: ${j.error || res.status}`);
-      else setStatusMsg(`Rescan triggered: ${j.message || `${j.scans?.length} scan(s)`} â€” agent will re-collect and correlate`);
+      else setStatusMsg(`Rescan triggered: ${j.message || `${j.scans?.length} scan(s)`} — agent will re-collect and correlate`);
       // refresh scans
       setTimeout(() => {
         fetch(`${API}/findings?deviceId=${deviceId}`, { headers: authHeaders() })
@@ -273,10 +274,10 @@ export default function DevicePage() {
       <Shell active="/devices">
         <PageHeader title="Device not found" subtitle="No device with this ID" />
         <Content>
-          <ErrorState message={`404 â€” no device found for ID "${deviceId || "?"}"`} onRetry={() => setReloadKey((k) => k + 1)} />
+          <ErrorState message={`404 — no device found for ID "${deviceId || "?"}"`} onRetry={() => setReloadKey((k) => k + 1)} />
           <div className="mt-3">
             <Link href="/devices" className="mono text-xs text-accent hover:underline">
-              â† Back to devices
+              <ArrowLeft size={14} className="shrink-0" />← Back to devices
             </Link>
           </div>
         </Content>
@@ -287,12 +288,12 @@ export default function DevicePage() {
   if (loadError && !data) {
     return (
       <Shell active="/devices">
-        <PageHeader title="Device" subtitle={`Loading ${deviceId}â€¦`} />
+        <PageHeader title="Device" subtitle={`Loading ${deviceId}…`} />
         <Content>
           <ErrorState message={loadError} onRetry={() => setReloadKey((k) => k + 1)} />
           <div className="mt-3">
             <Link href="/devices" className="mono text-xs text-accent hover:underline">
-              â† Back to devices
+              <ArrowLeft size={14} className="shrink-0" />← Back to devices
             </Link>
           </div>
         </Content>
@@ -303,9 +304,9 @@ export default function DevicePage() {
   if (!data) {
     return (
       <Shell active="/devices">
-        <PageHeader title="Device" subtitle={`Loading ${deviceId}â€¦`} />
+        <PageHeader title="Device" subtitle={`Loading ${deviceId}…`} />
         <Content>
-          <div className="mono text-sm text-text-muted p-6">Loading device {deviceId}â€¦</div>
+          <div className="mono text-sm text-text-muted p-6">Loading device {deviceId}…</div>
         </Content>
       </Shell>
     );
@@ -318,18 +319,18 @@ export default function DevicePage() {
     <Shell active="/devices">
       <PageHeader
         title={d.hostname}
-        subtitle={`${prettyOs(d.os, d.osVersion)} â€¢ ${d.arch} â€¢ tier ${d.criticality} â€¢ group ${d.group}`}
+        subtitle={`${prettyOs(d.os, d.osVersion)} • ${d.arch} • tier ${d.criticality} • group ${d.group}`}
         actions={
           <div className="flex items-center gap-2 flex-wrap">
             {canApprove ? (
               <Button variant="secondary" onClick={handleRescan}>
-                Rescan
+                <Radar size={14} className="shrink-0" />Rescan
               </Button>
             ) : (
               <Tooltip>
                 <Tooltip.Trigger>
                   <span className="inline-flex">
-                    <Button variant="secondary" disabled>Rescan</Button>
+                    <Button variant="secondary" disabled><Radar size={14} className="shrink-0" />Rescan</Button>
                   </span>
                 </Tooltip.Trigger>
                 <Tooltip.Content>Requires Operator+</Tooltip.Content>
@@ -349,8 +350,8 @@ export default function DevicePage() {
                 <Select.Popover>
                   <ListBox>
                     {remList.map((f: any) => (
-                      <ListBox.Item key={f.id} id={f.id} textValue={(f.vulnerability?.cveId || f.id) + ` Â· risk ${f.riskScore ?? "â€”"} Â· ${f.status || "open"}`}>
-                        {(f.vulnerability?.cveId || f.id) + ` Â· risk ${f.riskScore ?? "â€”"} Â· ${f.status || "open"}`}
+                      <ListBox.Item key={f.id} id={f.id} textValue={(f.vulnerability?.cveId || f.id) + ` · risk ${f.riskScore ?? "—"} · ${f.status || "open"}`}>
+                        {(f.vulnerability?.cveId || f.id) + ` · risk ${f.riskScore ?? "—"} · ${f.status || "open"}`}
                         <ListBox.ItemIndicator />
                       </ListBox.Item>
                     ))}
@@ -360,13 +361,13 @@ export default function DevicePage() {
             )}
             {canApprove ? (
               <Button variant="primary" onClick={handleRemediate} disabled={!remTarget}>
-                Remediate
+                <Wrench size={14} className="shrink-0" />Remediate
               </Button>
             ) : (
               <Tooltip>
                 <Tooltip.Trigger>
                   <span className="inline-flex">
-                    <Button variant="primary" disabled>Remediate</Button>
+                    <Button variant="primary" disabled><Wrench size={14} className="shrink-0" />Remediate</Button>
                   </span>
                 </Tooltip.Trigger>
                 <Tooltip.Content>Requires Operator+</Tooltip.Content>
@@ -374,13 +375,13 @@ export default function DevicePage() {
             )}
             {canApprove ? (
               <Button variant="ghost" onClick={() => setRollbackOpen(true)} disabled={!tasks.length}>
-                Rollback
+                <Undo2 size={14} className="shrink-0" />Rollback
               </Button>
             ) : (
               <Tooltip>
                 <Tooltip.Trigger>
                   <span className="inline-flex">
-                    <Button variant="ghost" disabled>Rollback</Button>
+                    <Button variant="ghost" disabled><Undo2 size={14} className="shrink-0" />Rollback</Button>
                   </span>
                 </Tooltip.Trigger>
                 <Tooltip.Content>Requires Operator+</Tooltip.Content>
@@ -396,17 +397,17 @@ export default function DevicePage() {
           <div className="flex items-center gap-2 flex-wrap">
             <span className="display text-xl font-bold">{d.hostname}</span>
             <Chip color="default" variant="soft" size="sm" className="font-mono text-2xs">{d.group}</Chip>
-            {d.certFingerprint && <Chip color="success" variant="soft" size="sm" className="font-mono text-2xs">âœ“ {shortHash(d.certFingerprint)}</Chip>}
+            {d.certFingerprint && <Chip color="success" variant="soft" size="sm" className="font-mono text-2xs">✓ {shortHash(d.certFingerprint)}</Chip>}
           </div>
           <div className="mono text-xs text-text-muted mt-2">
-            {prettyOs(d.os, d.osVersion)} â€¢ {d.arch} â€¢ tier {d.criticality} â€¢ lastSeen {fmtDateTime(d.lastSeen)} ({timeAgo(d.lastSeen)})
+            {prettyOs(d.os, d.osVersion)} • {d.arch} • tier {d.criticality} • lastSeen {fmtDateTime(d.lastSeen)} ({timeAgo(d.lastSeen)})
           </div>
           <div className="mono text-xs text-text-muted mt-1">
-            ID {d.id} â€¢ IP {d.ip || d.ipAddress || "â€”"} â€¢ cert {d.certFingerprint ? shortHash(d.certFingerprint) : "â€”"}
+            ID {d.id} • IP {d.ip || d.ipAddress || "—"} • cert {d.certFingerprint ? shortHash(d.certFingerprint) : "—"}
           </div>
           <div className="mt-2 flex items-center gap-3 flex-wrap">
             <Link href="/devices" className="mono text-xs text-accent hover:underline">
-              â† Back to devices
+              <ArrowLeft size={14} className="shrink-0" />← Back to devices
             </Link>
             {canDeleteDevice && (
               <DeleteDeviceButton
@@ -421,47 +422,47 @@ export default function DevicePage() {
           </div>
         </Card>
 
-        {/* Lifecycle card â€” vendor support status (payload always carries the
+        {/* Lifecycle card — vendor support status (payload always carries the
             lifecycle object; `unknown` is the truthful "no data" state) */}
         <Card title="Lifecycle" subtitle="Vendor support status for this host's operating system">
           <div className="flex items-center gap-3 flex-wrap">
             <EolStateBadge state={d.lifecycle?.state} />
             <span className="mono text-xs text-text-secondary">
-              {/* The derived date is only meaningful past EOL â€” supported/approaching
+              {/* The derived date is only meaningful past EOL — supported/approaching
                   rows carry daysSinceEol 0, which would show a false "EOL <today>". */}
               {EOL_DATE_STATES.includes(d.lifecycle?.state) && eolDateFromDaysSince(d.lifecycle?.daysSinceEol)
                 ? <>EOL {eolDateFromDaysSince(d.lifecycle?.daysSinceEol)} (approx. from {d.lifecycle?.daysSinceEol} days past)</>
                 : d.lifecycle?.state === "approaching_eol"
-                  ? "Approaching end of life â€” see the Lifecycle page horizons for the exact date"
+                  ? "Approaching end of life — see the Lifecycle page horizons for the exact date"
                   : "EOL date unknown"}
             </span>
-            <span className="mono text-xs text-text-muted">OS build {d.lifecycle?.osBuild || "â€”"}</span>
+            <span className="mono text-xs text-text-muted">OS build {d.lifecycle?.osBuild || "—"}</span>
           </div>
           <div className="mt-2 flex items-center gap-3 flex-wrap">
             {d.lifecycle?.exception ? (
               <span className="inline-flex items-center gap-2">
                 <Chip color="accent" variant="soft" size="sm" className="font-mono text-2xs">{exceptionStateLabel(d.lifecycle.exception.state)}</Chip>
                 <span className="mono text-xs text-text-secondary">
-                  exception active â€¢ {d.lifecycle.exception.daysLeft}d left (expires {fmtDateTime(d.lifecycle.exception.expiresAt)})
+                  exception active • {d.lifecycle.exception.daysLeft}d left (expires {fmtDateTime(d.lifecycle.exception.expiresAt)})
                 </span>
               </span>
             ) : (
               <span className="mono text-xs text-text-muted">No active exception</span>
             )}
             {canApprove ? (
-              <Button variant="secondary" onClick={() => setExcModalOpen(true)}>Request exception</Button>
+              <Button variant="secondary" onClick={() => setExcModalOpen(true)}><FilePlus2 size={14} className="shrink-0" />Request exception</Button>
             ) : (
               <Tooltip>
                 <Tooltip.Trigger>
                   <span className="inline-flex">
-                    <Button variant="secondary" disabled>Request exception</Button>
+                    <Button variant="secondary" disabled><FilePlus2 size={14} className="shrink-0" />Request exception</Button>
                   </span>
                 </Tooltip.Trigger>
                 <Tooltip.Content>Requires Operator+ to request an EOL exception</Tooltip.Content>
               </Tooltip>
             )}
             <Link href={`/eol?state=${encodeURIComponent(d.lifecycle?.state || "unknown")}`} className="mono text-xs text-accent hover:underline">
-              View in Lifecycle page â†’
+              View in Lifecycle page →
             </Link>
           </div>
         </Card>
@@ -485,18 +486,18 @@ export default function DevicePage() {
           <Card title={`FINDINGS (${findings.length})`}>
             <div className="space-y-2 max-h-[300px] overflow-auto">
               {/* Cap at 20: rendering all 4k+ finding cards made the page
-              ~15k px tall â€” "View evidence" scrolled into a DOM so heavy it
+              ~15k px tall — "View evidence" scrolled into a DOM so heavy it
               felt dead. Full list lives in the Findings tab (filtered). */}
               {findings.slice(0, 20).map((f: any) => (
                 <div key={f.id} className="border border-[var(--border-default)] rounded p-2 bg-bg-app">
                   <div className="mono text-xs flex gap-2 flex-wrap items-center">
-                    <span className="font-semibold">{f.vulnerability?.cveId ?? "â€”"}</span>
+                    <span className="font-semibold">{f.vulnerability?.cveId ?? "—"}</span>
                     {f.vulnerability?.kev && <Chip color="danger" variant="soft" size="sm">KEV</Chip>}
                     <span className="bg-[var(--bg-code)] border border-[var(--border-default)] px-1 rounded">risk {f.riskScore}</span>
                     <span className="border border-[var(--border-default)] px-1 rounded">{f.status}</span>
                   </div>
-                  <div className="text-xs mt-1">{f.vulnerability?.description ?? "â€”"}</div>
-                  <div className="mono text-[11px] text-text-muted mt-1">SLA {f.slaDue ? new Date(f.slaDue).toLocaleDateString() : "â€”"}</div>
+                  <div className="text-xs mt-1">{f.vulnerability?.description ?? "—"}</div>
+                  <div className="mono text-[11px] text-text-muted mt-1">SLA {f.slaDue ? new Date(f.slaDue).toLocaleDateString() : "—"}</div>
                   <div className="mt-2">
                     <Button variant="ghost" onClick={() => fetchEvidence(f)} loading={evLoadingId === f.id}>
                       View evidence
@@ -510,7 +511,7 @@ export default function DevicePage() {
               )}
               {findings.length > 20 && (
                 <div className="mono text-[11px] text-text-muted pt-1 border-t border-[var(--border-default)]">
-                  Showing top 20 of {findings.length} (KEV/risk order) â€” <Link href={`/findings?deviceId=${deviceId}`} className="text-accent hover:underline">view all in Findings</Link>
+                  Showing top 20 of {findings.length} (KEV/risk order) — <Link href={`/findings?deviceId=${deviceId}`} className="text-accent hover:underline">view all in Findings</Link>
                 </div>
               )}
             </div>
@@ -569,8 +570,8 @@ export default function DevicePage() {
         </Card>
 
         <div ref={evidenceRef} id="evidence" className="scroll-mt-4">
-          <h3 className="text-sm font-semibold mb-2">Evidence{evFor ? <span className="text-text-muted font-normal"> â€” {evFor}</span> : null}</h3>
-          {evLoadingId && <div className="mono text-xs text-text-muted mb-2">Loading evidenceâ€¦</div>}
+          <h3 className="text-sm font-semibold mb-2">Evidence{evFor ? <span className="text-text-muted font-normal"> — {evFor}</span> : null}</h3>
+          {evLoadingId && <div className="mono text-xs text-text-muted mb-2">Loading evidence…</div>}
           {evError && <div className="mono text-xs text-text-secondary border border-[var(--border-default)] bg-[var(--bg-code)] rounded px-2 py-1.5 mb-2">{evError}</div>}
           <EvidenceDiff
             prePath={evidence?.preHash || evidence?.prePath}
@@ -580,7 +581,7 @@ export default function DevicePage() {
             attestationSig={evidence?.attestationSig || evidence?.attestation}
             hashValid={evidence?.verified ?? evidence?.hashValid}
           />
-          {!evidence && !evError && <div className="mono text-xs text-text-muted mt-2">Select a finding â€œView evidenceâ€ or run verify to populate evidence diff. Fetched via GET /reports/evidence/:device/:finding/diff</div>}
+          {!evidence && !evError && <div className="mono text-xs text-text-muted mt-2">Select a finding “View evidence” or run verify to populate evidence diff. Fetched via GET /reports/evidence/:device/:finding/diff</div>}
         </div>
       </Content>
       {/* Rollback reason modal (audited) */}
@@ -604,7 +605,7 @@ export default function DevicePage() {
             </Modal.Body>
             <Modal.Footer>
               <Button variant="secondary" onClick={() => setRollbackOpen(false)}>Cancel</Button>
-              <Button variant="primary" onClick={confirmRollback} disabled={!rollbackReason.trim()}>Confirm</Button>
+              <Button variant="primary" onClick={confirmRollback} disabled={!rollbackReason.trim()}><Check size={14} className="shrink-0" />Confirm</Button>
             </Modal.Footer>
           </Modal.Dialog>
         </Modal.Container>
@@ -618,9 +619,9 @@ export default function DevicePage() {
           onDone={(exception: any) => {
             setExcModalOpen(false);
             if (exception?.active) {
-              setStatusMsg(`Exception recorded â€” it is active until ${exception.expiresAt ? new Date(exception.expiresAt).toLocaleDateString() : "â€”"}.`);
+              setStatusMsg(`Exception recorded — it is active until ${exception.expiresAt ? new Date(exception.expiresAt).toLocaleDateString() : "—"}.`);
             } else {
-              setStatusMsg("Exception recorded â€” a second approver must confirm it before it takes effect.");
+              setStatusMsg("Exception recorded — a second approver must confirm it before it takes effect.");
             }
             setReloadKey((k) => k + 1); // re-fetch device payload to pick up lifecycle.exception
           }}

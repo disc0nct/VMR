@@ -1,5 +1,6 @@
 "use client";
 import { useEffect, useState } from "react";
+import { Plus, RotateCcw, Trash2 } from "lucide-react";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Button, Skeleton, EmptyState } from "../../components/ui";
 import { useRole } from "../../components/rbac";
@@ -218,7 +219,7 @@ export default function PoliciesPage() {
             <Tooltip>
               <Tooltip.Trigger>
                 <span>
-                  <Button variant="primary" loading={creating} disabled={!!configError || !canCreate} type="submit">Create policy</Button>
+                  <Button variant="primary" loading={creating} disabled={!!configError || !canCreate} type="submit"><Plus size={14} className="shrink-0" />Create policy</Button>
                 </span>
               </Tooltip.Trigger>
               <Tooltip.Content>{canCreate ? "Create a new policy" : `Requires Operator role — you are ${roleLabel}`}</Tooltip.Content>
@@ -231,7 +232,7 @@ export default function PoliciesPage() {
         {/* List */}
         <Card title="Policies" subtitle={`${policies.length} configured`} padding="p-0">
           {policiesLoading ? <div className="p-4 space-y-2">{[...Array(4)].map((_, i) => <Skeleton key={i} />)}</div>
-          : policiesError ? <EmptyState title="Could not load policies" description={policiesError} action={<Button variant="primary" onClick={load}>Retry</Button>} />
+          : policiesError ? <EmptyState title="Could not load policies" description={policiesError} action={<Button variant="primary" onClick={load}><RotateCcw size={14} className="shrink-0" />Retry</Button>} />
           : policies.length === 0 ? <EmptyState title="No policies" description="Create one above to control scanning, SLA, and auto-remediation behavior." />
           : (
             <Table variant="secondary">
@@ -259,7 +260,7 @@ export default function PoliciesPage() {
                             <Switch.Content><Switch.Control><Switch.Thumb /></Switch.Control></Switch.Content>
                           </Switch></span></Tooltip.Trigger><Tooltip.Content>{`Requires Operator role — you are ${roleLabel}`}</Tooltip.Content></Tooltip>}
                         </Table.Cell>
-                        <Table.Cell>{canDelete ? <Button variant="ghost" onClick={() => setPendingDelete({ id: p.id, name: p.name })} className="!text-danger">Delete</Button> : <Tooltip><Tooltip.Trigger><span><Button variant="ghost" disabled className="!text-danger">Delete</Button></span></Tooltip.Trigger><Tooltip.Content>{`Requires SuperAdmin role — you are ${roleLabel}`}</Tooltip.Content></Tooltip>}</Table.Cell>
+                        <Table.Cell>{canDelete ? <Button variant="ghost" aria-label="Delete" onClick={() => setPendingDelete({ id: p.id, name: p.name })} className="!text-danger"><Trash2 size={14} className="shrink-0" /></Button> : <Tooltip><Tooltip.Trigger><span><Button variant="ghost" aria-label="Delete" disabled className="!text-danger"><Trash2 size={14} className="shrink-0" /></Button></span></Tooltip.Trigger><Tooltip.Content>{`Requires SuperAdmin role — you are ${roleLabel}`}</Tooltip.Content></Tooltip>}</Table.Cell>
                       </Table.Row>
                     ))}
                   </Table.Body>
@@ -285,7 +286,7 @@ export default function PoliciesPage() {
               </Modal.Body>
               <Modal.Footer>
                 <Button variant="secondary" onClick={() => setPendingDelete(null)}>Cancel</Button>
-                <Button variant="danger" loading={deleting} onClick={confirmDelete}>Delete</Button>
+                <Button variant="danger" loading={deleting} onClick={confirmDelete}><Trash2 size={14} className="shrink-0" />Delete</Button>
               </Modal.Footer>
             </Modal.Dialog>
           </Modal.Container>

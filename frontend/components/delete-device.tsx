@@ -1,5 +1,6 @@
 "use client";
 import { useState } from "react";
+import { Check, Trash2 } from "lucide-react";
 import { CloseButton, Tooltip } from "@heroui/react";
 import { Button } from "./ui";
 
@@ -61,8 +62,8 @@ export function DeleteDeviceButton({
     <>
       <Tooltip>
         <Tooltip.Trigger>
-          <Button variant="ghost" onClick={() => { setOpen(true); setMsg(""); setDone(null); }}>
-            {compact ? "Remove" : "🗑 Remove device"}
+          <Button variant="ghost" isIconOnly={compact} aria-label={compact ? "Remove" : undefined} onClick={() => { setOpen(true); setMsg(""); setDone(null); }}>
+            {compact ? <Trash2 size={14} className="shrink-0" /> : <><Trash2 size={14} className="shrink-0" />Remove device</>}
           </Button>
         </Tooltip.Trigger>
         <Tooltip.Content>Remove {hostname}</Tooltip.Content>
@@ -80,7 +81,7 @@ export function DeleteDeviceButton({
                 <p>The device{findingCount ? ` and its ${findingCount} finding${findingCount === 1 ? "" : "s"}` : ""} will disappear automatically once the agent confirms it uninstalled itself (usually within a minute).</p>
                 {done.taskId && <p className="mono text-2xs text-text-muted">task {done.taskId}</p>}
                 <div className="flex justify-end gap-2 pt-1">
-                  <Button variant="primary" onClick={() => setOpen(false)}>Done</Button>
+                  <Button variant="primary" onClick={() => setOpen(false)}><Check size={14} className="shrink-0" />Done</Button>
                 </div>
               </div>
             ) : (
@@ -99,7 +100,7 @@ export function DeleteDeviceButton({
                     <Tooltip>
                       <Tooltip.Trigger>
                         <Button variant="secondary" loading={busy} onClick={() => doDelete(true)}>
-                          Force delete now
+                          <Trash2 size={14} className="shrink-0" />Force delete now
                         </Button>
                       </Tooltip.Trigger>
                       <Tooltip.Content>Delete now without waiting for the agent</Tooltip.Content>
@@ -107,7 +108,7 @@ export function DeleteDeviceButton({
                   )}
                   <Button variant="secondary" onClick={() => setOpen(false)} disabled={busy}>Cancel</Button>
                   <Button variant="danger" loading={busy} onClick={() => doDelete(false)}>
-                    {online ? "Uninstall + remove" : "Remove device"}
+                    <Trash2 size={14} className="shrink-0" />{online ? "Uninstall + remove" : "Remove device"}
                   </Button>
                 </div>
               </>

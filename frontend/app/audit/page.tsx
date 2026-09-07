@@ -1,4 +1,4 @@
-﻿"use client";
+"use client";
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Shell, PageHeader, Content } from "../../components/shell";
@@ -8,6 +8,7 @@ import { authHeaders } from "../../components/auth";
 import { useRole } from "../../components/rbac";
 import { humanAuditAction, fmtDateTime, timeAgo, shortHash } from "../../components/format";
 import { Button as HeroButton, Calendar, Chip, DateField, DatePicker, Label, SearchField, Skeleton, Table, Tabs, Tooltip } from "@heroui/react";
+import { RotateCcw } from "lucide-react";
 import { parseDate } from "@internationalized/date";
 
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
@@ -29,18 +30,18 @@ function humanKeyLabel(key: string): string {
 }
 
 function humanValueDisplay(v: any): string {
-  if (v === null || v === undefined) return "â€”";
+  if (v === null || v === undefined) return "—";
   if (typeof v === "object") {
     try { return JSON.stringify(v); } catch { return String(v); }
   }
   if (typeof v === "string") {
     const t = v.trim();
-    if (!t) return "â€”";
-    // Underscores only: they mark enum-style values (pending_approval â†’
-    // pending approval). Dashes/dots are kept verbatim â€” hostnames and
+    if (!t) return "—";
+    // Underscores only: they mark enum-style values (pending_approval →
+    // pending approval). Dashes/dots are kept verbatim — hostnames and
     // package versions ("user-virtualbox", "0.6.1-2ubuntu0.20.04.3") must
     // never be re-spaced.
-    return t.replace(/_+/g, " ") || "â€”";
+    return t.replace(/_+/g, " ") || "—";
   }
   return String(v);
 }
@@ -62,7 +63,7 @@ function humanTarget(e: any): string {
   const lower = action.toLowerCase();
   const targetType = String(e?.targetType || "");
   const targetId = e?.targetId != null ? String(e.targetId) : "";
-  const shortId = targetId ? shortHash(targetId, 8) : "â€”";
+  const shortId = targetId ? shortHash(targetId, 8) : "—";
   const afterObj = after && typeof after === "object" ? after as any : null;
   const beforeObj = before && typeof before === "object" ? before as any : null;
   if (lower.startsWith("remediation")) {
@@ -72,7 +73,7 @@ function humanTarget(e: any): string {
     const verb = verbRaw.replace(/_/g, "-").toLowerCase().trim() || "update";
     const cve = afterObj?.cve || beforeObj?.cve || afterObj?.finding?.cve || beforeObj?.finding?.cve || "";
     const idPart = targetId ? `(task ${shortHash(targetId, 7)})` : "";
-    if (cve) return `Remediation ${verb} â€” ${cve} ${idPart}`.trim();
+    if (cve) return `Remediation ${verb} — ${cve} ${idPart}`.trim();
     return `Remediation ${verb} ${idPart}`.trim();
   }
   if (lower.startsWith("finding")) {
@@ -85,7 +86,7 @@ function humanTarget(e: any): string {
   }
   if (lower.startsWith("scan")) {
     const dev = afterObj?.deviceId || beforeObj?.deviceId || afterObj?.device_id || beforeObj?.device_id || afterObj?.hostId || targetId;
-    const short = dev ? shortHash(String(dev), 8) : "â€”";
+    const short = dev ? shortHash(String(dev), 8) : "—";
     return `Scan on ${short}`;
   }
   if (["setting", "policy", "user"].includes(targetType.toLowerCase()) || lower.startsWith("setting") || lower.startsWith("policy") || lower.startsWith("user")) {
@@ -99,11 +100,11 @@ function humanTarget(e: any): string {
 export default function AuditPage() {
   const router = useRouter();
   const { can, loaded } = useRole() as { can: (a: string) => boolean; loaded: boolean };
-  // Viewer (and signed-out) roles lack view_audit â€” send them back to /.
+  // Viewer (and signed-out) roles lack view_audit — send them back to /.
   // Wait for the auth context to load first so authorized users aren't bounced.
   const pageDenied = !!loaded && can("view_audit") === false;
   const [events, setEvents] = useState<any[]>([]);
-  // null = unknown: the backend sometimes omits chainValid â€” never default-true.
+  // null = unknown: the backend sometimes omits chainValid — never default-true.
   const [chainValid, setChainValid] = useState<boolean | null>(null);
   const [filter, setFilter] = useState<string>("");
   const [query, setQuery] = useState<string>("");
@@ -121,9 +122,9 @@ export default function AuditPage() {
     // limit=500 = backend max: the audit list is server-paginated now; fetch the
     // largest window and keep filtering/paging client-side as before.
     const url = filter ? `${API}/audit?${new URLSearchParams({ action: filter, limit: "500" })}` : `${API}/audit?limit=500`;
-    // authHeaders() sends Authorization only when a token exists â€” public GET still works anon.
+    // authHeaders() sends Authorization only when a token exists — public GET still works anon.
     // r.ok check: a 401/500 body must not resolve "successfully" and mask the
-    // error as "No audit events" â€” throw so the catch sets the error state.
+    // error as "No audit events" — throw so the catch sets the error state.
     try {
       const r = await fetch(url, { headers: authHeaders() });
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
@@ -140,7 +141,7 @@ export default function AuditPage() {
   useEffect(() => { load(); }, [filter]);
   useEffect(() => {
     if (!pageDenied) return;
-    try { sessionStorage.setItem("vmr_notice", "Audit trail requires view permission â€” you were sent back to the dashboard."); } catch {}
+    try { sessionStorage.setItem("vmr_notice", "Audit trail requires view permission — you were sent back to the dashboard."); } catch {}
     const t = setTimeout(() => router.replace("/"), 1500);
     return () => clearTimeout(t);
   }, [pageDenied, router]);
@@ -180,7 +181,7 @@ export default function AuditPage() {
   const visible = searched.slice((safePage - 1) * pageSize, safePage * pageSize);
 
   const chainBadge = loading
-    ? <Chip color="default" variant="soft" size="sm" className="font-mono text-2xs">VERIFYINGâ€¦</Chip>
+    ? <Chip color="default" variant="soft" size="sm" className="font-mono text-2xs">VERIFYING…</Chip>
     : loadError
       ? <Chip color="danger" variant="soft" size="sm" className="font-mono text-2xs">UNVERIFIED (load failed)</Chip>
       : chainValid === null
@@ -193,7 +194,7 @@ export default function AuditPage() {
         <PageHeader title="Audit Trail" subtitle="Immutable hash-chained event log" />
         <Content>
           <Card title="Not authorized">
-            <div className="text-xs text-text-secondary">The audit trail requires view permission (Auditor role or above) â€” redirecting to the dashboardâ€¦</div>
+            <div className="text-xs text-text-secondary">The audit trail requires view permission (Auditor role or above) — redirecting to the dashboard…</div>
           </Card>
         </Content>
       </Shell>
@@ -202,7 +203,7 @@ export default function AuditPage() {
 
   return (
     <Shell active="/audit">
-      <PageHeader title="Audit Trail" subtitle="Immutable hash-chained event log â€” each entry seals the previous: hâ‚™ = sha256(hâ‚™â‚‹â‚ â€– event)" />
+      <PageHeader title="Audit Trail" subtitle="Immutable hash-chained event log — each entry seals the previous: hₙ = sha256(hₙ₋₁ ‖ event)" />
       <Content>
         <div className="w-fit max-w-full">
         <Tabs selectedKey={filter === "" ? "__all" : filter} onSelectionChange={(k) => changeFilter(String(k) === "__all" ? "" : String(k))}>
@@ -226,7 +227,7 @@ export default function AuditPage() {
             <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Search action / target / actor</Label>
             <SearchField.Group>
               <SearchField.SearchIcon />
-              <SearchField.Input placeholder="e.g. approved, dev_001, u_adminâ€¦" className="text-xs" />
+              <SearchField.Input placeholder="e.g. approved, dev_001, u_admin…" className="text-xs" />
               <SearchField.ClearButton />
             </SearchField.Group>
           </SearchField>
@@ -269,8 +270,8 @@ export default function AuditPage() {
 
         <Card padding="p-0" title="Events" actions={chainBadge}>
           {loading ? <div className="p-4 space-y-2">{[...Array(5)].map((_, i) => <Skeleton key={i} className="h-4 w-full" />)}</div>
-          : loadError ? <EmptyState title="Could not load audit events" description="The request failed â€” this is a load error, not an empty log." action={<Button variant="primary" onClick={load}>Retry</Button>} />
-          : searched.length === 0 ? <EmptyState title="No audit events" description={events.length === 0 ? "Actions will appear here as they occur â€” enrollment, triage, approvals, and more." : "No events match the current search / date filters."} />
+          : loadError ? <EmptyState title="Could not load audit events" description="The request failed — this is a load error, not an empty log." action={<Button variant="primary" onClick={load}><RotateCcw size={14} className="shrink-0" />Retry</Button>} />
+          : searched.length === 0 ? <EmptyState title="No audit events" description={events.length === 0 ? "Actions will appear here as they occur — enrollment, triage, approvals, and more." : "No events match the current search / date filters."} />
           : (
             <Table variant="secondary">
               <Table.ScrollContainer className="overflow-auto max-h-[70vh]">
@@ -292,7 +293,7 @@ export default function AuditPage() {
                           <Table.Cell className="text-text-muted whitespace-nowrap text-2xs">
                             <Tooltip>
                               <Tooltip.Trigger><span>{fmtDateTime(e.createdAt)}</span></Tooltip.Trigger>
-                              <Tooltip.Content>{e.createdAt ? timeAgo(e.createdAt) : "â€”"}</Tooltip.Content>
+                              <Tooltip.Content>{e.createdAt ? timeAgo(e.createdAt) : "—"}</Tooltip.Content>
                             </Tooltip>
                           </Table.Cell>
                           <Table.Cell>

@@ -1,5 +1,6 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
+import { Check, KeyRound } from "lucide-react";
 import { Input, ListBox, Select, TextField, Tooltip } from "@heroui/react";
 import { Button, CopyButton } from "./ui";
 import { authHeaders } from "./auth";
@@ -156,7 +157,7 @@ export function EnrollWizard({ compact = false }: { compact?: boolean }) {
                   <Input placeholder="http://192.168.1.20:3001"
                     className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-3 py-2 text-sm mono text-text-primary placeholder:text-text-muted focus:border-accent outline-none" />
                 </TextField>
-                <Button variant="secondary" type="submit">Use</Button>
+                <Button variant="secondary" type="submit"><Check size={14} className="shrink-0" />Use</Button>
               </form>
             )}
           </>
@@ -226,7 +227,7 @@ export function EnrollWizard({ compact = false }: { compact?: boolean }) {
           <Tooltip.Trigger>
             <span className="inline-flex">
               <Button variant="primary" loading={tokenBusy} disabled={!canGenerate} onClick={() => requestToken(false)}>
-                Generate new enrollment token
+                <KeyRound size={14} className="shrink-0" />Generate new enrollment token
               </Button>
             </span>
           </Tooltip.Trigger>

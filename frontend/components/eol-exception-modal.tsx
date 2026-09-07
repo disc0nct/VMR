@@ -4,6 +4,7 @@ import Link from "next/link";
 import { Modal } from "@heroui/react";
 import { Calendar, DateField, DatePicker, Input, ListBox, Select, TextArea, TextField } from "@heroui/react";
 import { parseDate } from "@internationalized/date";
+import { Check } from "lucide-react";
 import { Badge, Button } from "./ui";
 import { authHeaders } from "./auth";
 
@@ -226,7 +227,7 @@ export function EolExceptionModal({ deviceId, hostname, onClose, onDone }: {
             <div className="flex justify-end gap-2 w-full">
               <Button variant="secondary" onClick={onClose}>Cancel</Button>
               <Button variant="primary" loading={loading} disabled={!canSubmit} onClick={handleSubmit}>
-                Submit request
+                <Check size={14} className="shrink-0" />Submit request
               </Button>
             </div>
           </Modal.Footer>

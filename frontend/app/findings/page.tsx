@@ -35,6 +35,7 @@ import {
   Tooltip,
 } from "@heroui/react";
 import { parseDate } from "@internationalized/date";
+import { ArrowUpCircle, Check, EyeOff, FileText, Package, RefreshCw, RotateCcw, Tag, Wrench, X } from "lucide-react";
 
 const API = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1").replace(/\/$/, "");
 
@@ -81,7 +82,7 @@ function ErrorState({ message, onRetry }: { message: string; onRetry: () => void
   return (
     <div className="border border-danger/30 bg-danger/10 rounded-lg p-4 text-center space-y-2">
       <div className="mono text-xs text-danger">{message}</div>
-      <Button variant="secondary" size="sm" onPress={onRetry}>Retry</Button>
+      <Button variant="secondary" size="sm" onPress={onRetry}><RotateCcw size={14} className="shrink-0" />Retry</Button>
     </div>
   );
 }
@@ -478,7 +479,7 @@ export default function FindingsPage() {  const auth = useAuth();
             <Card.Title className="text-xs font-semibold text-text-primary uppercase tracking-wide">Filters</Card.Title>
             <div className="flex items-center gap-2">
               <span className="mono text-2xs text-text-muted">KEV first · risk desc · SLA asc</span>
-              <VmrButton variant="secondary" size="sm" loading={refreshing} onPress={() => fetchFindings(true)}>Refresh</VmrButton>
+              <VmrButton variant="secondary" size="sm" loading={refreshing} onPress={() => fetchFindings(true)}><RefreshCw size={14} className="shrink-0" />Refresh</VmrButton>
             </div>
           </Card.Header>
           <Card.Content className="p-3">
@@ -736,25 +737,25 @@ export default function FindingsPage() {  const auth = useAuth();
                   <span className="mono text-2xs text-text-primary font-medium">{checked.size} selected</span>
                   <ButtonGroup>
                     {can("approve") ? (
-                      <Button variant="secondary" size="sm" onPress={() => { setBulkReason(""); setBulkDismissOpen(true); }}>Dismiss</Button>
+                      <Button variant="secondary" size="sm" onPress={() => { setBulkReason(""); setBulkDismissOpen(true); }}><EyeOff size={14} className="shrink-0" />Dismiss</Button>
                     ) : (
                       <Tooltip>
-                        <Tooltip.Trigger><span className="inline-flex opacity-50"><Button variant="secondary" size="sm" isDisabled>Dismiss</Button></span></Tooltip.Trigger>
+                        <Tooltip.Trigger><span className="inline-flex opacity-50"><Button variant="secondary" size="sm" isDisabled><EyeOff size={14} className="shrink-0" />Dismiss</Button></span></Tooltip.Trigger>
                         <Tooltip.Content>Requires Operator role to dismiss</Tooltip.Content>
                       </Tooltip>
                     )}
                     {canTriage ? (
                       <Button variant="ghost" size="sm" isPending={bulkBusy} onPress={() => bulkTriage("reopen")}>
-                        {bulkBusy ? <span className="inline-flex items-center gap-1.5"><Spinner color="current" size="sm" />Reopen</span> : "Reopen"}
+                        {bulkBusy ? <span className="inline-flex items-center gap-1.5"><Spinner color="current" size="sm" />Reopen</span> : <><RotateCcw size={14} className="shrink-0" />Reopen</>}
                       </Button>
                     ) : (
                       <Tooltip>
-                        <Tooltip.Trigger><span className="inline-flex opacity-50"><Button variant="ghost" size="sm" isDisabled>Reopen</Button></span></Tooltip.Trigger>
+                        <Tooltip.Trigger><span className="inline-flex opacity-50"><Button variant="ghost" size="sm" isDisabled><RotateCcw size={14} className="shrink-0" />Reopen</Button></span></Tooltip.Trigger>
                         <Tooltip.Content>Requires Analyst role to reopen</Tooltip.Content>
                       </Tooltip>
                     )}
                   </ButtonGroup>
-                  <Button variant="ghost" size="sm" className="h-auto px-1 underline" onPress={() => setChecked(new Set())}>Clear</Button>
+                  <Button variant="ghost" size="sm" className="h-auto px-1 underline" onPress={() => setChecked(new Set())}><X size={14} className="shrink-0" />Clear</Button>
                 </div>
               )}
               <Table variant="secondary">
@@ -851,12 +852,15 @@ export default function FindingsPage() {  const auth = useAuth();
                             <Table.Cell>
                               <div className="flex gap-1">
                                 {canTriage ? (
-                                  <Button variant="ghost" size="sm" onPress={() => { setTriageTarget(f); setTriageStatus(f.status === "dismissed" ? "open" : "dismissed"); setTriageReason(f.dismissedReason || ""); }}>
-                                    Triage
-                                  </Button>
+                                  <Tooltip>
+                                    <Tooltip.Trigger><span className="inline-flex"><Button isIconOnly variant="ghost" size="sm" aria-label="Triage" onPress={() => { setTriageTarget(f); setTriageStatus(f.status === "dismissed" ? "open" : "dismissed"); setTriageReason(f.dismissedReason || ""); }}>
+                                      <Tag size={14} />
+                                    </Button></span></Tooltip.Trigger>
+                                    <Tooltip.Content>Triage</Tooltip.Content>
+                                  </Tooltip>
                                 ) : (
                                   <Tooltip>
-                                    <Tooltip.Trigger><span className="inline-flex"><Button variant="ghost" size="sm" isDisabled>Triage</Button></span></Tooltip.Trigger>
+                                    <Tooltip.Trigger><span className="inline-flex"><Button isIconOnly variant="ghost" size="sm" isDisabled aria-label="Triage"><Tag size={14} /></Button></span></Tooltip.Trigger>
                                     <Tooltip.Content>Requires Analyst+</Tooltip.Content>
                                   </Tooltip>
                                 )}
@@ -864,37 +868,37 @@ export default function FindingsPage() {  const auth = useAuth();
                                     f?.evidenceJson?.os?.fixedBuild && f?.evidenceJson?.os?.fixedBuild !== "*" ? (
                                       canRemediate ? (
                                         <Tooltip>
-                                        <Tooltip.Trigger><span className="inline-flex"><Button variant="ghost" size="sm" onPress={() => { setKbPrompt(f); setKbInput(""); }}>
-                                          Remediate KB…
+                                        <Tooltip.Trigger><span className="inline-flex"><Button isIconOnly variant="ghost" size="sm" aria-label="Remediate KB…" onPress={() => { setKbPrompt(f); setKbInput(""); }}>
+                                          <Package size={14} />
                                         </Button></span></Tooltip.Trigger>
-                                        <Tooltip.Content>{`Remediate this OS CVE via a Windows update (KB) — installed build ${f.evidenceJson?.os?.fullBuild || "?"}, fixed in ${f.evidenceJson?.os?.fixedBuild || "?"}`}</Tooltip.Content>
+                                        <Tooltip.Content>Remediate KB…</Tooltip.Content>
                                       </Tooltip>
                                       ) : (
                                         <Tooltip>
-                                          <Tooltip.Trigger><span className="inline-flex"><Button variant="ghost" size="sm" isDisabled>OS upgrade</Button></span></Tooltip.Trigger>
+                                          <Tooltip.Trigger><span className="inline-flex"><Button isIconOnly variant="ghost" size="sm" isDisabled aria-label="OS upgrade"><ArrowUpCircle size={14} /></Button></span></Tooltip.Trigger>
                                           <Tooltip.Content>Requires Operator+</Tooltip.Content>
                                         </Tooltip>
                                       )
                                     ) : (
                                       <Tooltip>
-                                        <Tooltip.Trigger><span className="inline-flex"><Button variant="ghost" size="sm" isDisabled>OS Upgrade</Button></span></Tooltip.Trigger>
+                                        <Tooltip.Trigger><span className="inline-flex"><Button isIconOnly variant="ghost" size="sm" isDisabled aria-label="OS Upgrade"><ArrowUpCircle size={14} /></Button></span></Tooltip.Trigger>
                                         <Tooltip.Content>No patch available — this OS is end of life; no Windows update fixes this CVE. OS replacement or compensating controls required.</Tooltip.Content>
                                       </Tooltip>
                                     )
                                   ) : canRemediate ? (
                                    <Tooltip>
-                                    <Tooltip.Trigger><span className="inline-flex"><Button variant="ghost" size="sm" onPress={() => handleRemediate(f)}>
-                                      Remediate
+                                    <Tooltip.Trigger><span className="inline-flex"><Button isIconOnly variant="ghost" size="sm" aria-label="Remediate" onPress={() => handleRemediate(f)}>
+                                      <Wrench size={14} />
                                     </Button></span></Tooltip.Trigger>
-                                    <Tooltip.Content>{`Queue a ${f.vulnerability?.fixedVersion?.startsWith("KB") ? "patch" : "package update"} for approval`}</Tooltip.Content>
+                                    <Tooltip.Content>Remediate</Tooltip.Content>
                                   </Tooltip>
                                  ) : (
                                    <Tooltip>
-                                    <Tooltip.Trigger><span className="inline-flex"><Button variant="ghost" size="sm" isDisabled>Remediate</Button></span></Tooltip.Trigger>
+                                    <Tooltip.Trigger><span className="inline-flex"><Button isIconOnly variant="ghost" size="sm" isDisabled aria-label="Remediate"><Wrench size={14} /></Button></span></Tooltip.Trigger>
                                     <Tooltip.Content>Requires Operator+</Tooltip.Content>
                                   </Tooltip>
                                  )}
-                                <Link href={`/devices/${f.deviceId}#evidence`} className="text-xs text-accent hover:underline px-2 py-1">Evidence</Link>
+                                <Link href={`/devices/${f.deviceId}#evidence`} aria-label="Evidence" className="text-xs text-accent hover:underline px-2 py-1"><FileText size={14} /></Link>
                               </div>
                             </Table.Cell>
                           </Table.Row>
@@ -1045,10 +1049,10 @@ export default function FindingsPage() {  const auth = useAuth();
               </div>
               <div className="flex gap-2 pt-1 flex-wrap">
                 {canTriage ? (
-                  <Button variant="primary" size="sm" onPress={() => selected && openTriageFor(selected)}>Triage</Button>
+                  <Button variant="primary" size="sm" onPress={() => selected && openTriageFor(selected)}><Tag size={14} className="shrink-0" />Triage</Button>
                 ) : (
                   <Tooltip>
-                    <Tooltip.Trigger><span className="inline-flex"><Button variant="primary" size="sm" isDisabled>Triage</Button></span></Tooltip.Trigger>
+                    <Tooltip.Trigger><span className="inline-flex"><Button variant="primary" size="sm" isDisabled><Tag size={14} className="shrink-0" />Triage</Button></span></Tooltip.Trigger>
                     <Tooltip.Content>Requires Analyst+</Tooltip.Content>
                   </Tooltip>
                 )}
@@ -1056,26 +1060,26 @@ export default function FindingsPage() {  const auth = useAuth();
                     selected?.evidenceJson?.os?.fixedBuild && selected?.evidenceJson?.os?.fixedBuild !== "*" ? (
                       canRemediate ? (
                         <Tooltip>
-                          <Tooltip.Trigger><span className="inline-flex"><Button variant="secondary" size="sm" onPress={() => { if (selected) { setKbPrompt(selected); setKbInput(""); } }}>Remediate KB…</Button></span></Tooltip.Trigger>
+                          <Tooltip.Trigger><span className="inline-flex"><Button variant="secondary" size="sm" onPress={() => { if (selected) { setKbPrompt(selected); setKbInput(""); } }}><Package size={14} className="shrink-0" />Remediate KB…</Button></span></Tooltip.Trigger>
                           <Tooltip.Content>{`Remediate this OS CVE via a Windows update (KB) — installed build ${selected?.evidenceJson?.os?.fullBuild || "?"}, fixed in ${selected?.evidenceJson?.os?.fixedBuild || "?"}`}</Tooltip.Content>
                         </Tooltip>
                       ) : (
                         <Tooltip>
-                          <Tooltip.Trigger><span className="inline-flex"><Button variant="secondary" size="sm" isDisabled>OS upgrade</Button></span></Tooltip.Trigger>
+                          <Tooltip.Trigger><span className="inline-flex"><Button variant="secondary" size="sm" isDisabled><ArrowUpCircle size={14} className="shrink-0" />OS upgrade</Button></span></Tooltip.Trigger>
                           <Tooltip.Content>Requires Operator+</Tooltip.Content>
                         </Tooltip>
                       )
                     ) : (
                       <Tooltip>
-                        <Tooltip.Trigger><span className="inline-flex"><Button variant="secondary" size="sm" isDisabled>OS Upgrade</Button></span></Tooltip.Trigger>
+                        <Tooltip.Trigger><span className="inline-flex"><Button variant="secondary" size="sm" isDisabled><ArrowUpCircle size={14} className="shrink-0" />OS Upgrade</Button></span></Tooltip.Trigger>
                         <Tooltip.Content>No patch available — this OS is end of life; no Windows update fixes this CVE. OS replacement or compensating controls required.</Tooltip.Content>
                       </Tooltip>
                     )
                   ) : canRemediate ? (
-                   <Button variant="secondary" size="sm" onPress={() => selected && handleRemediate(selected)}>Remediate</Button>
+                   <Button variant="secondary" size="sm" onPress={() => selected && handleRemediate(selected)}><Wrench size={14} className="shrink-0" />Remediate</Button>
                  ) : (
                    <Tooltip>
-                    <Tooltip.Trigger><span className="inline-flex"><Button variant="secondary" size="sm" isDisabled>Remediate</Button></span></Tooltip.Trigger>
+                    <Tooltip.Trigger><span className="inline-flex"><Button variant="secondary" size="sm" isDisabled><Wrench size={14} className="shrink-0" />Remediate</Button></span></Tooltip.Trigger>
                     <Tooltip.Content>Requires Operator+</Tooltip.Content>
                   </Tooltip>
                  )}
@@ -1129,7 +1133,7 @@ export default function FindingsPage() {  const auth = useAuth();
               <Modal.Footer>
                 <Button variant="secondary" size="sm" onPress={() => setTriageTarget(null)}>Cancel</Button>
                 <Button variant="primary" size="sm" isPending={triageLoading} isDisabled={triageStatus === "dismissed" && triageReason.trim().length < 5} onPress={handleTriage}>
-                  {triageLoading ? <span className="inline-flex items-center gap-1.5"><Spinner color="current" size="sm" />Confirm</span> : "Confirm"}
+                  {triageLoading ? <span className="inline-flex items-center gap-1.5"><Spinner color="current" size="sm" />Confirm</span> : <><Check size={14} className="shrink-0" />Confirm</>}
                 </Button>
               </Modal.Footer>
             </Modal.Dialog>
@@ -1161,7 +1165,7 @@ export default function FindingsPage() {  const auth = useAuth();
               <Modal.Footer>
                 <Button variant="secondary" size="sm" onPress={() => setBulkDismissOpen(false)}>Cancel</Button>
                 <Button variant="primary" size="sm" isPending={bulkBusy} isDisabled={bulkReason.trim().length < 5 || !can("approve")} onPress={confirmBulkDismiss}>
-                  {bulkBusy ? <span className="inline-flex items-center gap-1.5"><Spinner color="current" size="sm" />Dismiss {checked.size}</span> : `Dismiss ${checked.size}`}
+                  {bulkBusy ? <span className="inline-flex items-center gap-1.5"><Spinner color="current" size="sm" />Dismiss {checked.size}</span> : <><EyeOff size={14} className="shrink-0" />Dismiss {checked.size}</>}
                 </Button>
               </Modal.Footer>
             </Modal.Dialog>
@@ -1260,10 +1264,10 @@ export default function FindingsPage() {  const auth = useAuth();
                 <Button variant="secondary" size="sm" onPress={() => setKbPrompt(null)}>Cancel</Button>
                 {kbLookup.kbs.length > 0 ? (
                   <Button variant="primary" size="sm" isDisabled={kbSelected.size === 0} onPress={() => { const f = kbPrompt; const kbs = [...kbSelected]; setKbPrompt(null); if (kbs.length) handleRemediateMulti(f, kbs); }}>
-                    Create {kbSelected.size > 1 ? `${kbSelected.size} tasks` : "task"}
+                    <Check size={14} className="shrink-0" />Create {kbSelected.size > 1 ? `${kbSelected.size} tasks` : "task"}
                   </Button>
                 ) : (
-                  <Button variant="primary" size="sm" isDisabled={!kbInput.trim()} onPress={() => { const f = kbPrompt; setKbPrompt(null); handleRemediate(f, kbInput.trim()); }}>Create task</Button>
+                  <Button variant="primary" size="sm" isDisabled={!kbInput.trim()} onPress={() => { const f = kbPrompt; setKbPrompt(null); handleRemediate(f, kbInput.trim()); }}><Check size={14} className="shrink-0" />Create task</Button>
                 )}
               </Modal.Footer>
             </Modal.Dialog>

@@ -1,5 +1,6 @@
 "use client";
 import { useEffect, useState } from "react";
+import { Ban, Check, Trash2, UserPlus } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Shell, PageHeader, Content } from "../../components/shell";
@@ -154,7 +155,7 @@ export default function UsersPage() {
                   </Select.Popover>
                 </Select>
               </div>
-              <Button variant="primary" type="submit">Create</Button>
+              <Button variant="primary" type="submit"><UserPlus size={14} className="shrink-0" />Create</Button>
             </form>
           </Card>
         )}
@@ -203,9 +204,9 @@ export default function UsersPage() {
                           <div className="flex gap-1">
                             {auth.isSuperAdmin && <>
                               {u.disabled
-                                ? <Button variant="ghost" onClick={() => patch(u.id, { disabled: false })} className="!text-2xs">Enable</Button>
-                                : <Button variant="ghost" onClick={() => setPendingAction({ kind: "disable", id: u.id, email: u.email })} className="!text-2xs">Disable</Button>}
-                              <Button variant="ghost" onClick={() => setPendingAction({ kind: "delete", id: u.id, email: u.email })} className="!text-danger !text-2xs">Delete</Button>
+                                ? <Button variant="ghost" aria-label="Enable" onClick={() => patch(u.id, { disabled: false })} className="!text-2xs"><Check size={14} className="shrink-0" /></Button>
+                                : <Button variant="ghost" aria-label="Disable" onClick={() => setPendingAction({ kind: "disable", id: u.id, email: u.email })} className="!text-2xs"><Ban size={14} className="shrink-0" /></Button>}
+                              <Button variant="ghost" aria-label="Delete" onClick={() => setPendingAction({ kind: "delete", id: u.id, email: u.email })} className="!text-danger !text-2xs"><Trash2 size={14} className="shrink-0" /></Button>
                             </>}
                           </div>
                         </Table.Cell>
@@ -237,7 +238,7 @@ export default function UsersPage() {
               </Modal.Body>
               <Modal.Footer>
                 <Button variant="secondary" onClick={() => setPendingAction(null)}>Cancel</Button>
-                <Button variant="danger" loading={actionBusy} onClick={confirmPending}>{pendingAction ? (pendingAction.kind === "disable" ? "Disable" : "Delete") : ""}</Button>
+                <Button variant="danger" loading={actionBusy} onClick={confirmPending}>{pendingAction ? (<>{pendingAction.kind === "disable" ? <Ban size={14} className="shrink-0" /> : <Trash2 size={14} className="shrink-0" />}{pendingAction.kind === "disable" ? "Disable" : "Delete"}</>) : ""}</Button>
               </Modal.Footer>
             </Modal.Dialog>
           </Modal.Container>

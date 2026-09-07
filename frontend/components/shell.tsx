@@ -2,7 +2,7 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import Image from "next/image";
-import { Button as HeroButton, CloseButton, Alert, ListBox, Label } from "@heroui/react";
+import { Button as HeroButton, CloseButton, Alert, ListBox, Label, Skeleton } from "@heroui/react";
 import logo from "./logo.png";
 import { usePathname, useRouter } from "next/navigation";
 import { ThemeToggle } from "./theme-toggle";
@@ -69,12 +69,12 @@ function UserChip() {
       ) : loaded ? (
         <Link href="/login" className="px-3.5 py-1.5 rounded-md bg-accent text-white text-xs font-medium hover:bg-[var(--accent-hover)]">Sign in</Link>
       ) : (
-        <div className="flex items-center gap-3 animate-pulse" aria-hidden>
-          <div className="text-right hidden sm:block space-y-1">
-            <div className="h-3 w-24 bg-[var(--border-default)] rounded" />
-            <div className="h-2 w-12 bg-[var(--border-default)] rounded ml-auto" />
+        <div className="flex items-center gap-3" aria-hidden>
+          <div className="hidden sm:block space-y-1">
+            <Skeleton className="h-3 w-24" />
+            <Skeleton className="h-2 w-12 ml-auto" />
           </div>
-          <div className="w-7 h-7 rounded-full bg-[var(--border-default)]" />
+          <Skeleton className="h-7 w-7 rounded-full" />
         </div>
       )}
     </div>

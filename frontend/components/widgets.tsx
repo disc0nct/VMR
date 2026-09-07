@@ -124,7 +124,7 @@ export function KpiCard({ label, value, trend, accent, foot }: { label: string; 
   );
 }
 
-export function RiskBurndown({ trends, burndown }: { trends?: any; burndown?: any[] }) {
+export function RiskBurndown({ trends, burndown, loading }: { trends?: any; burndown?: any[]; loading?: boolean }) {
   const router = useRouter();
   const [selWeek, setSelWeek] = useState<string | null>(null);
   // Support both legacy trends {weeks,risk} and new burndown [{week, open, closed, riskAvg}]
@@ -160,6 +160,7 @@ export function RiskBurndown({ trends, burndown }: { trends?: any; burndown?: an
         <Card.Description className="mono text-xs">0—100 • last 4 weeks • {source} • click a point</Card.Description>
       </Card.Header>
       <Card.Content>
+        {loading ? <Skeleton className="h-[140px] w-full rounded-lg" /> : (<>
         <div className="h-[140px] mt-3 relative">
           <ResponsiveContainer width="100%" height="100%">
             <AreaChart data={data} onClick={(s: any) => { const p = s?.activePayload?.[0]?.payload; if (p?.w) setSelWeek((cur) => (cur === p.w ? null : p.w)); }} style={{ cursor: "pointer" }}><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="var(--warning)" stopOpacity={0.35}/><stop offset="100%" stopColor="var(--warning)" stopOpacity={0}/></linearGradient></defs>
@@ -182,6 +183,7 @@ export function RiskBurndown({ trends, burndown }: { trends?: any; burndown?: an
             <HButton variant="ghost" size="sm" onPress={() => router.push("/reports")}>Full trends →</HButton>
           </div>
         )}
+        </>)}
       </Card.Content>
     </Card>
   );
@@ -227,7 +229,7 @@ export function KevCountdown({ findings, hostById, nextKev }: { findings?: any[]
     <Link href="/findings?kev=true" title="Open the KEV findings queue" className="block">
       <Card className={overdue ? "border-[var(--danger)]/50 bg-[var(--danger)]/20" : "border-[var(--danger)]/30 bg-[var(--danger)]/10"}>
         <Card.Content className="p-4">
-          <div className="text-sm font-semibold flex items-center gap-2"><span className="w-2 h-2 rounded-full bg-[var(--danger)] animate-pulse" /> KEV COUNTDOWN {overdue && <Chip color="danger" size="sm" variant="soft">OVERDUE</Chip>}</div>
+          <div className="text-sm font-semibold flex items-center gap-2"><span className="w-2 h-2 rounded-full bg-[var(--danger)] transition-opacity" /> KEV COUNTDOWN {overdue && <Chip color="danger" size="sm" variant="soft">OVERDUE</Chip>}</div>
           <div className="mt-2 mono text-2xl font-bold">{overdue ? '00' : String(diffH).padStart(2,'0')}<span className="text-sm text-text-secondary">h</span> {overdue ? '00' : String(diffM).padStart(2,'0')}<span className="text-sm text-text-secondary">m</span></div>
           <div className="text-xs text-text-secondary mt-1">{kev.vulnerability.cveId} • {kev.vulnerability.description?.slice(0,40)} • {kev.hostname || kev.device?.hostname || hostById?.[kev.deviceId] || kev.deviceId} • SLA {slaDue.toLocaleDateString()}</div>
           <div className="mt-2 mono text-xs bg-[var(--bg-app)] border border-[var(--danger)]/20 rounded px-2 py-1 text-text-secondary">Next window: Sat 02:00 UTC • 4h • approver required {kev.riskScore ? `• risk ${kev.riskScore}` : ''} • click to open KEV queue →</div>
@@ -292,7 +294,7 @@ export function FindingStream({ findings, onRemediate }: { findings: any[]; onRe
   );
 }
 
-export function RemediationKanban({ tasks, hostById }: { tasks: any[]; hostById?: Record<string, string> }) {
+export function RemediationKanban({ tasks, hostById, loading }: { tasks: any[]; hostById?: Record<string, string>; loading?: boolean }) {
   // Full 8-status lifecycle (backend TaskStatus): pending_approval → scheduled →
   // dispatched → executing → success → verified, plus failed → rolled_back.
   // Previously dispatched|executing|verified|rolled_back collapsed into the wrong
@@ -308,6 +310,11 @@ export function RemediationKanban({ tasks, hostById }: { tasks: any[]; hostById?
         <Link href="/remediations" className="text-2xs text-accent hover:underline">Open queue →</Link>
       </Card.Header>
       <Card.Content>
+        {loading ? (
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-2 mt-3">
+            {[...Array(8)].map((_, i) => <Skeleton key={i} className="h-16 w-full rounded-md" />)}
+          </div>
+        ) : (
         <div className="grid grid-cols-2 md:grid-cols-4 gap-2 mt-3">
           {ORDER.map((k)=>{ const list = cols[k] as any[]; const extra = list.length - MAX_SHOWN;
             return (
@@ -323,6 +330,7 @@ export function RemediationKanban({ tasks, hostById }: { tasks: any[]; hostById?
             </Link>
             ); })}
         </div>
+        )}
       </Card.Content>
     </Card>
   );
@@ -336,7 +344,7 @@ export function EvidenceDiff({ evidence, preHash, postHash, preJson, postJson, a
   return <EvidenceDiffShared evidence={evidence} preHash={preHash} postHash={postHash} preJson={preJson} postJson={postJson} attestationSig={attestationSig} hashValid={hashValid} taskId={ev.taskId} hostname={hostname || ev.hostname} />;
 }
 
-export function SeverityMix({ findings, total: totalProp, severity }: { findings?: any[]; total?: number; severity?: { critical: number; high: number; medium: number; low: number } }) {
+export function SeverityMix({ findings, total: totalProp, severity, loading }: { findings?: any[]; total?: number; severity?: { critical: number; high: number; medium: number; low: number }; loading?: boolean }) {
   const router = useRouter();
   // Prefer exact fleet-wide buckets from /reports/summary when provided;
   // otherwise fall back to counting the loaded slice (memory mode).
@@ -368,7 +376,9 @@ export function SeverityMix({ findings, total: totalProp, severity }: { findings
         <Card.Description className="mono text-xs">{total} findings • click a bar</Card.Description>
       </Card.Header>
       <Card.Content>
-        {total === 0 ? (
+        {loading ? (
+          <Skeleton className="h-[140px] w-full rounded-lg" />
+        ) : total === 0 ? (
           <div className="mono text-xs text-text-muted mt-3 bg-[var(--bg-app)] border border-dashed border-[var(--border-default)] rounded p-3 text-center">No findings yet</div>
         ) : (
           <div className="h-[140px] mt-3">
@@ -394,7 +404,7 @@ export function SeverityMix({ findings, total: totalProp, severity }: { findings
   );
 }
 
-export function OsMix({ devices }: { devices?: any[] }) {
+export function OsMix({ devices, loading }: { devices?: any[]; loading?: boolean }) {
   const router = useRouter();
   // OS buckets mirror devices/page.tsx `osMatches` filter predicate exactly —
   // keep both in sync (see comment there pointing back here):
@@ -424,7 +434,9 @@ export function OsMix({ devices }: { devices?: any[] }) {
         <Card.Description className="mono text-xs">{total} hosts • click a slice</Card.Description>
       </Card.Header>
       <Card.Content>
-        {total === 0 ? (
+        {loading ? (
+          <Skeleton className="h-[180px] w-full rounded-lg" />
+        ) : total === 0 ? (
           <div className="mono text-xs text-text-muted mt-3 bg-[var(--bg-app)] border border-dashed border-[var(--border-default)] rounded p-3 text-center">No hosts enrolled yet</div>
         ) : (
           <div className="h-[180px] mt-3">
