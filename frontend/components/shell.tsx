@@ -136,9 +136,9 @@ export function Shell({ children, active }: { children: React.ReactNode; active:
   return (
     <div className="flex h-screen overflow-hidden">
       {/* Sidebar */}
-      <aside className={`fixed inset-y-0 left-0 z-30 w-[var(--sidebar-w)] bg-sidebar border-r border-[var(--border-default)] flex flex-col transition-transform lg:translate-x-0 lg:static ${sidebarOpen ? "translate-x-0" : "-translate-x-full"}`}>
+      <aside className={`fixed inset-y-0 left-0 z-30 w-[var(--sidebar-w)] bg-sidebar flex flex-col transition-transform lg:translate-x-0 lg:static ${sidebarOpen ? "translate-x-0" : "-translate-x-full"}`}>
         {/* Logo */}
-        <div className="h-14 flex items-center gap-2.5 px-4 border-b border-[var(--border-default)] shrink-0">
+        <div className="h-14 flex items-center gap-2.5 px-4 shrink-0">
           <Image src={logo} alt="VMR" width={28} height={25} className="rounded-md shrink-0" priority />
           <span className="display font-bold text-[15px] text-[var(--text-sidebar-active)] tracking-tight">VMR</span>
           <span className="mono text-2xs text-accent mt-0.5">v0.1</span>
@@ -176,7 +176,7 @@ export function Shell({ children, active }: { children: React.ReactNode; active:
         </nav>
 
         {/* Footer */}
-        <div className="px-3 py-3 border-t border-[var(--border-default)] shrink-0">
+        <div className="px-3 py-3 shrink-0">
           <div className="mono text-2xs text-[var(--text-muted)] leading-relaxed">
             <div>on-prem · air-gapped</div>
             <div>hash-chained audit</div>
