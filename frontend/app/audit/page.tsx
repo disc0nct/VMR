@@ -217,7 +217,7 @@ export default function AuditPage() {
           </Tabs.ListContainer>
         </Tabs>
         </div>
-        <div className="flex gap-2 flex-wrap items-end">
+        <div className="vmr-filter-row flex gap-2 flex-wrap items-end">
           <SearchField
             value={query}
             onChange={(v) => { setQuery(v); setPage(1); setExpanded(null); }}
@@ -231,12 +231,12 @@ export default function AuditPage() {
               <SearchField.ClearButton />
             </SearchField.Group>
           </SearchField>
-          <div>
+          <div className="date-field-col">
             <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">From</label>
             <DatePicker aria-label="From" className="w-full"
               value={dateFrom ? parseDate(dateFrom) : null}
               onChange={(v) => { setDateFrom(v ? v.toString() : ""); setPage(1); }}>
-              <DateField.Group fullWidth className="rounded-md border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1.5">
+              <DateField.Group fullWidth className="rounded-md border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5">
                 <DateField.Input>{(segment) => <DateField.Segment segment={segment} />}</DateField.Input>
                 <DateField.Suffix><DatePicker.Trigger><DatePicker.TriggerIndicator /></DatePicker.Trigger></DateField.Suffix>
               </DateField.Group>
@@ -248,12 +248,12 @@ export default function AuditPage() {
               </DatePicker.Popover>
             </DatePicker>
           </div>
-          <div>
+          <div className="date-field-col">
             <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">To</label>
             <DatePicker aria-label="To" className="w-full"
               value={dateTo ? parseDate(dateTo) : null}
               onChange={(v) => { setDateTo(v ? v.toString() : ""); setPage(1); }}>
-              <DateField.Group fullWidth className="rounded-md border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1.5">
+              <DateField.Group fullWidth className="rounded-md border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5">
                 <DateField.Input>{(segment) => <DateField.Segment segment={segment} />}</DateField.Input>
                 <DateField.Suffix><DatePicker.Trigger><DatePicker.TriggerIndicator /></DatePicker.Trigger></DateField.Suffix>
               </DateField.Group>

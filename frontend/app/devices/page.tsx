@@ -119,7 +119,7 @@ export default function DevicesPage() {
               </div>
             }
           >
-            <div className="flex flex-wrap gap-4 items-end">
+            <div className="vmr-filter-row flex flex-wrap gap-4 items-end">
               <div className="flex-1 min-w-[180px]">
                 <SearchField value={search} onChange={setSearch} name="search">
                   <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Search hostname</Label>

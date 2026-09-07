@@ -390,3 +390,27 @@ html.dark .card {
   border-color: var(--border-default);
   color: var(--text-primary);
 }
+
+/* ═══ Filter-row alignment (platform-wide) ═══
+   HeroUI ships three different field heights: Select trigger renders 38px
+   (20px line + 16px block padding + 2px border), DateField.Group 36px and
+   SearchField.Group 32px — so Search/Select/Date controls sharing a filter
+   row (findings, audit, devices) have ragged bottoms and shifted labels.
+   Normalize every field box to one 38px box with the app's standard border
+   color; the groups are inline-flex + align-center, so their content
+   centers itself once the boxes match. */
+.vmr-filter-row .select__trigger,
+.vmr-filter-row .search-field__group,
+.vmr-filter-row .date-input-group {
+  height: 38px !important;
+  min-height: 38px !important;
+  box-sizing: border-box;
+  border-color: var(--border-default) !important;
+}
+/* Date columns: fixed equal width so the FirstSeen from/to pair always
+   renders as two identical boxes, and wraps together as one unit. */
+.vmr-filter-row .date-field-col {
+  flex: 0 0 160px;
+  min-width: 160px;
+  width: 160px;
+}

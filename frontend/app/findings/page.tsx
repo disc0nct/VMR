@@ -489,7 +489,7 @@ export default function FindingsPage() {  const auth = useAuth();
             </div>
           </Card.Header>
           <Card.Content className="p-3">
-          <div className="flex flex-wrap gap-x-4 gap-y-3 items-start">
+          <div className="vmr-filter-row flex flex-wrap gap-x-4 gap-y-3 items-start">
             {/* Search CVE */}
             <div className="flex-1 min-w-[180px]">
               <SearchField
@@ -593,74 +593,78 @@ export default function FindingsPage() {  const auth = useAuth();
                 </Select.Popover>
               </Select>
             </div>
-            {/* FirstSeen date range */}
-            <div className="min-w-[130px]">
-              <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">FirstSeen from</label>
-              <DatePicker
-                aria-label="First seen from"
-                className="w-full"
-                value={dateFrom ? parseDate(dateFrom) : null}
-                onChange={(v) => setDateFrom(v ? v.toString() : "")}
-              >
-                <DateField.Group fullWidth className="rounded-md border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1.5">
-                  <DateField.Input>{(segment) => <DateField.Segment segment={segment} />}</DateField.Input>
-                  <DateField.Suffix>
-                    <DatePicker.Trigger>
-                      <DatePicker.TriggerIndicator />
-                    </DatePicker.Trigger>
-                  </DateField.Suffix>
-                </DateField.Group>
-                <DatePicker.Popover>
-                  <Calendar aria-label="First seen from">
-                    <Calendar.Header>
-                      <Calendar.YearPickerTrigger>
-                        <Calendar.YearPickerTriggerHeading />
-                        <Calendar.YearPickerTriggerIndicator />
-                      </Calendar.YearPickerTrigger>
-                      <Calendar.NavButton slot="previous" />
-                      <Calendar.NavButton slot="next" />
-                    </Calendar.Header>
-                    <Calendar.Grid>
-                      <Calendar.GridHeader>{(day) => <Calendar.HeaderCell>{day}</Calendar.HeaderCell>}</Calendar.GridHeader>
-                      <Calendar.GridBody>{(date) => <Calendar.Cell date={date} />}</Calendar.GridBody>
-                    </Calendar.Grid>
-                  </Calendar>
-                </DatePicker.Popover>
-              </DatePicker>
-            </div>
-            <div className="min-w-[130px]">
-              <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">FirstSeen to</label>
-              <DatePicker
-                aria-label="First seen to"
-                className="w-full"
-                value={dateTo ? parseDate(dateTo) : null}
-                onChange={(v) => setDateTo(v ? v.toString() : "")}
-              >
-                <DateField.Group fullWidth className="rounded-md border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1.5">
-                  <DateField.Input>{(segment) => <DateField.Segment segment={segment} />}</DateField.Input>
-                  <DateField.Suffix>
-                    <DatePicker.Trigger>
-                      <DatePicker.TriggerIndicator />
-                    </DatePicker.Trigger>
-                  </DateField.Suffix>
-                </DateField.Group>
-                <DatePicker.Popover>
-                  <Calendar aria-label="First seen to">
-                    <Calendar.Header>
-                      <Calendar.YearPickerTrigger>
-                        <Calendar.YearPickerTriggerHeading />
-                        <Calendar.YearPickerTriggerIndicator />
-                      </Calendar.YearPickerTrigger>
-                      <Calendar.NavButton slot="previous" />
-                      <Calendar.NavButton slot="next" />
-                    </Calendar.Header>
-                    <Calendar.Grid>
-                      <Calendar.GridHeader>{(day) => <Calendar.HeaderCell>{day}</Calendar.HeaderCell>}</Calendar.GridHeader>
-                      <Calendar.GridBody>{(date) => <Calendar.Cell date={date} />}</Calendar.GridBody>
-                    </Calendar.Grid>
-                  </Calendar>
-                </DatePicker.Popover>
-              </DatePicker>
+            {/* FirstSeen date range — the from/to pair shares one flex item so
+                the two boxes always stay side-by-side and identically sized,
+                even when the filter row wraps. */}
+            <div className="flex items-start gap-x-4">
+              <div className="date-field-col">
+                <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">FirstSeen from</label>
+                <DatePicker
+                  aria-label="First seen from"
+                  className="w-full"
+                  value={dateFrom ? parseDate(dateFrom) : null}
+                  onChange={(v) => setDateFrom(v ? v.toString() : "")}
+                >
+                  <DateField.Group fullWidth className="rounded-md border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5">
+                    <DateField.Input>{(segment) => <DateField.Segment segment={segment} />}</DateField.Input>
+                    <DateField.Suffix>
+                      <DatePicker.Trigger>
+                        <DatePicker.TriggerIndicator />
+                      </DatePicker.Trigger>
+                    </DateField.Suffix>
+                  </DateField.Group>
+                  <DatePicker.Popover>
+                    <Calendar aria-label="First seen from">
+                      <Calendar.Header>
+                        <Calendar.YearPickerTrigger>
+                          <Calendar.YearPickerTriggerHeading />
+                          <Calendar.YearPickerTriggerIndicator />
+                        </Calendar.YearPickerTrigger>
+                        <Calendar.NavButton slot="previous" />
+                        <Calendar.NavButton slot="next" />
+                      </Calendar.Header>
+                      <Calendar.Grid>
+                        <Calendar.GridHeader>{(day) => <Calendar.HeaderCell>{day}</Calendar.HeaderCell>}</Calendar.GridHeader>
+                        <Calendar.GridBody>{(date) => <Calendar.Cell date={date} />}</Calendar.GridBody>
+                      </Calendar.Grid>
+                    </Calendar>
+                  </DatePicker.Popover>
+                </DatePicker>
+              </div>
+              <div className="date-field-col">
+                <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">FirstSeen to</label>
+                <DatePicker
+                  aria-label="First seen to"
+                  className="w-full"
+                  value={dateTo ? parseDate(dateTo) : null}
+                  onChange={(v) => setDateTo(v ? v.toString() : "")}
+                >
+                  <DateField.Group fullWidth className="rounded-md border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5">
+                    <DateField.Input>{(segment) => <DateField.Segment segment={segment} />}</DateField.Input>
+                    <DateField.Suffix>
+                      <DatePicker.Trigger>
+                        <DatePicker.TriggerIndicator />
+                      </DatePicker.Trigger>
+                    </DateField.Suffix>
+                  </DateField.Group>
+                  <DatePicker.Popover>
+                    <Calendar aria-label="First seen to">
+                      <Calendar.Header>
+                        <Calendar.YearPickerTrigger>
+                          <Calendar.YearPickerTriggerHeading />
+                          <Calendar.YearPickerTriggerIndicator />
+                        </Calendar.YearPickerTrigger>
+                        <Calendar.NavButton slot="previous" />
+                        <Calendar.NavButton slot="next" />
+                      </Calendar.Header>
+                      <Calendar.Grid>
+                        <Calendar.GridHeader>{(day) => <Calendar.HeaderCell>{day}</Calendar.HeaderCell>}</Calendar.GridHeader>
+                        <Calendar.GridBody>{(date) => <Calendar.Cell date={date} />}</Calendar.GridBody>
+                      </Calendar.Grid>
+                    </Calendar>
+                  </DatePicker.Popover>
+                </DatePicker>
+              </div>
             </div>
             {/* Status tabs */}
             <div className="flex flex-col gap-1">
