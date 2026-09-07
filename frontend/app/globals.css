@@ -146,11 +146,14 @@ html.dark {
   --link: var(--accent);
 }
 
+.dark,
 html.dark {
   --background: var(--bg-app);
   --foreground: var(--text-primary);
   --surface: var(--bg-surface);
   --surface-foreground: var(--text-primary);
+  --surface-secondary: var(--bg-surface-hover);
+  --surface-tertiary: var(--bg-surface-hover);
   --overlay: var(--bg-surface);
   --overlay-foreground: var(--text-primary);
   --muted: var(--text-secondary);
@@ -169,6 +172,11 @@ html.dark {
   --field-border-width: 1px;
   --focus: var(--accent);
   --link: var(--accent);
+  /* Tab "bubble" + table headers: HeroUI zeroes --surface-shadow in dark,
+     which makes the selected-tab pill invisible against the same-color
+     list background. Restore a light shadow so the bubble reads in dark. */
+  --surface-shadow:
+    0 1px 3px 0 rgba(0, 0, 0, 0.35), 0 1px 2px 0 rgba(0, 0, 0, 0.3);
 }
 
 body {
