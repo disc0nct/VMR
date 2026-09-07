@@ -2,7 +2,8 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import Image from "next/image";
-import { Button as HeroButton, CloseButton, Alert, ListBox, Label, Skeleton } from "@heroui/react";
+import { Button as HeroButton, ListBox, Label, Skeleton } from "@heroui/react";
+import { PopupToast } from "./toast";
 import logo from "./logo.png";
 import { usePathname, useRouter } from "next/navigation";
 import { ThemeToggle } from "./theme-toggle";
@@ -201,20 +202,10 @@ export function Shell({ children, active }: { children: React.ReactNode; active:
 
         {/* Content */}
         <main className="flex-1 overflow-y-auto bg-bg-app">
-          {notice && (
-            <div className="mx-4 lg:mx-6 mt-4">
-              <Alert status="warning">
-                <Alert.Indicator />
-                <Alert.Content>
-                  <Alert.Description className="text-xs">{notice}</Alert.Description>
-                </Alert.Content>
-                <CloseButton aria-label="Dismiss notice" onPress={() => setNotice(null)} />
-              </Alert>
-            </div>
-          )}
           {children}
         </main>
       </div>
+      <PopupToast message={notice} status="warning" ttlMs={12000} onClose={() => setNotice(null)} />
     </div>
   );
 }

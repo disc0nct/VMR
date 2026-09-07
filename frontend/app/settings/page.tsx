@@ -4,8 +4,9 @@ import { Check, Radar, RotateCcw, Trash2 } from "lucide-react";
 import Link from "next/link";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Button, Skeleton } from "../../components/ui";
+import { PopupToast } from "../../components/toast";
 import { useAuth, authHeaders } from "../../components/auth";
-import { Chip, Input, Modal, Switch, Tooltip } from "@heroui/react";
+import { AlertDialog, Chip, Input, Switch, Tooltip } from "@heroui/react";
 
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
 
@@ -205,8 +206,8 @@ export default function SettingsPage() {
 
   return (
     <Shell active="/settings">
-      <PageHeader title="Settings" subtitle="Platform configuration — global switches, scan behavior, integrations"
-        actions={msg && <span className={`text-xs px-2 py-1 rounded ${msgOk ? "text-accent" : "text-danger"}`}>{msg}</span>} />
+      <PageHeader title="Settings" subtitle="Platform configuration — global switches, scan behavior, integrations" />
+      <PopupToast message={msg} ok={msgOk} onClose={() => setMsg("")} />
       <Content>
         {loading ? <div className="space-y-4"><Skeleton className="h-20" /><Skeleton className="h-20" /><Skeleton className="h-20" /></div> : (
           <div className="space-y-5 max-w-3xl">
@@ -356,22 +357,19 @@ export default function SettingsPage() {
             </Card>
           </div>
         )}
-        {/* WARNING modal for danger-zone actions */}
-        <Modal.Backdrop isOpen={!!dangerModal} onOpenChange={(open) => { if (!open) setDangerModal(null); }}>
-          <Modal.Container>
-            <Modal.Dialog aria-label="Danger zone confirmation" className="max-w-md">
-              <Modal.CloseTrigger />
-              <Modal.Header>
-                <div>
-                  <div className="text-xs font-bold text-danger uppercase tracking-wide">Warning</div>
-                  <Modal.Heading className="text-sm font-semibold text-text-primary mt-0.5">
-                    {dangerModal === "layout" && "Reset dashboard layout?"}
-                    {dangerModal === "settings" && "Reset settings to defaults?"}
-                    {dangerModal === "fleet" && "Reset database (fleet data)?"}
-                  </Modal.Heading>
-                </div>
-              </Modal.Header>
-              <Modal.Body>
+        {/* WARNING alert dialog for danger-zone actions (requires explicit action) */}
+        <AlertDialog.Backdrop isOpen={!!dangerModal} onOpenChange={(open) => { if (!open) setDangerModal(null); }} isDismissable={false}>
+          <AlertDialog.Container>
+            <AlertDialog.Dialog aria-label="Danger zone confirmation" className="max-w-md">
+              <AlertDialog.Header>
+                <AlertDialog.Icon status="danger" />
+                <AlertDialog.Heading>
+                  {dangerModal === "layout" && "Reset dashboard layout?"}
+                  {dangerModal === "settings" && "Reset settings to defaults?"}
+                  {dangerModal === "fleet" && "Reset database (fleet data)?"}
+                </AlertDialog.Heading>
+              </AlertDialog.Header>
+              <AlertDialog.Body>
                 {dangerModal === "layout" && (
                   <div className="text-xs text-text-secondary">This clears <span className="mono">vmr-dash-layout</span> from this browser and restores the default widget order. No server data is affected.</div>
                 )}
@@ -387,18 +385,18 @@ export default function SettingsPage() {
                     {resetResult && <div className="text-xs mono bg-[var(--bg-code)] border border-[var(--border-default)] rounded px-3 py-2 text-text-secondary break-all">{resetResult}</div>}
                   </div>
                 )}
-              </Modal.Body>
-              <Modal.Footer>
+              </AlertDialog.Body>
+              <AlertDialog.Footer>
                 <Button variant="secondary" onPress={() => setDangerModal(null)}>Cancel</Button>
                 {dangerModal === "fleet" ? (
                   <Button variant="danger" loading={resetBusy} disabled={resetConfirm !== "RESET"} onPress={confirmDanger}><Trash2 size={14} className="shrink-0" />Delete fleet data</Button>
                 ) : (
                   <Button variant="danger" loading={resetBusy} onPress={confirmDanger}><Check size={14} className="shrink-0" />Confirm</Button>
                 )}
-              </Modal.Footer>
-            </Modal.Dialog>
-          </Modal.Container>
-        </Modal.Backdrop>
+              </AlertDialog.Footer>
+            </AlertDialog.Dialog>
+          </AlertDialog.Container>
+        </AlertDialog.Backdrop>
       </Content>
     </Shell>
   );

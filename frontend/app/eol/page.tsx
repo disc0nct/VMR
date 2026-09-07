@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useState, Suspense } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Download, FilePlus2, RefreshCw, RotateCcw } from "lucide-react";
-import { Chip, ListBox, Select, Skeleton, Table, Tooltip } from "@heroui/react";
+import { Alert, Chip, ListBox, Select, Skeleton, Table, Tooltip } from "@heroui/react";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Button, Card, EmptyState, Meter, Stat } from "../../components/ui";
 import { useAuth, authHeaders } from "../../components/auth";
@@ -46,10 +46,13 @@ function QueryReader({ onParams }: { onParams: (p: URLSearchParams) => void }) {
 
 function ErrorState({ message, onRetry }: { message: string; onRetry: () => void }) {
   return (
-    <div className="border border-danger/30 bg-danger/10 rounded-lg p-4 text-center space-y-2">
-      <div className="mono text-xs text-danger">{message}</div>
-      <Button variant="secondary" onClick={onRetry}><RotateCcw size={14} className="shrink-0" />Retry</Button>
-    </div>
+    <Alert status="danger">
+      <Alert.Indicator />
+      <Alert.Content>
+        <Alert.Description className="mono text-xs">{message}</Alert.Description>
+        <div className="pt-1"><Button variant="secondary" onClick={onRetry}><RotateCcw size={14} className="shrink-0" />Retry</Button></div>
+      </Alert.Content>
+    </Alert>
   );
 }
 

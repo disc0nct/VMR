@@ -4,10 +4,12 @@ import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { EmptyState, Button as VmrButton } from "../../components/ui";
+import { PopupToast } from "../../components/toast";
 import { humanStatus } from "../../components/format";
 import { useAuth } from "../../components/auth";
 import { useRole } from "../../components/rbac";
 import {
+  Alert,
   Button,
   ButtonGroup,
   Calendar,
@@ -22,6 +24,7 @@ import {
   ListBox,
   Modal,
   Pagination,
+  ScrollShadow,
   SearchField,
   Select,
   Skeleton,
@@ -80,10 +83,13 @@ function QueryReader({ onParams }: { onParams: (p: URLSearchParams) => void }) {
 
 function ErrorState({ message, onRetry }: { message: string; onRetry: () => void }) {
   return (
-    <div className="border border-danger/30 bg-danger/10 rounded-lg p-4 text-center space-y-2">
-      <div className="mono text-xs text-danger">{message}</div>
-      <Button variant="secondary" size="sm" onPress={onRetry}><RotateCcw size={14} className="shrink-0" />Retry</Button>
-    </div>
+    <Alert status="danger">
+      <Alert.Indicator />
+      <Alert.Content>
+        <Alert.Description className="mono text-xs">{message}</Alert.Description>
+        <div className="pt-1"><Button variant="secondary" size="sm" onPress={onRetry}><RotateCcw size={14} className="shrink-0" />Retry</Button></div>
+      </Alert.Content>
+    </Alert>
   );
 }
 
@@ -758,8 +764,9 @@ export default function FindingsPage() {  const auth = useAuth();
                   <Button variant="ghost" size="sm" className="h-auto px-1 underline" onPress={() => setChecked(new Set())}><X size={14} className="shrink-0" />Clear</Button>
                 </div>
               )}
+              <ScrollShadow className="max-h-[600px]">
               <Table variant="secondary">
-                <Table.ScrollContainer className="max-h-[600px] overflow-auto">
+                <Table.ScrollContainer className="overflow-auto">
                   <Table.Content aria-label="Findings" className="min-w-[1100px]"
                     selectionMode="multiple"
                     selectedKeys={checked}
@@ -967,6 +974,7 @@ export default function FindingsPage() {  const auth = useAuth();
                   </div>
                 </Table.Footer>
               </Table>
+              </ScrollShadow>
             </>
           )}
           </Card.Content>
@@ -1127,7 +1135,14 @@ export default function FindingsPage() {  const auth = useAuth();
                     <div className="mono text-2xs text-text-muted mt-1">{triageReason.trim().length}/5 min</div>
                   </TextField>
                 )}
-                {triageMsg && <div className={`text-xs ${triageMsg.includes("Requires") || triageMsg.includes("required") ? "text-vermilion" : "text-accent"}`}>{triageMsg}</div>}
+                {triageMsg && (
+                  <Alert status={triageMsg.includes("Requires") || triageMsg.includes("required") ? "danger" : "success"}>
+                    <Alert.Indicator />
+                    <Alert.Content>
+                      <Alert.Description className="text-xs">{triageMsg}</Alert.Description>
+                    </Alert.Content>
+                  </Alert>
+                )}
                 <div className="mono text-2xs text-text-muted">Audit: finding.triage will be written with hash-chain</div>
               </Modal.Body>
               <Modal.Footer>
@@ -1179,11 +1194,7 @@ export default function FindingsPage() {  const auth = useAuth();
         </div>
 
         {/* Row-action toast (drawer has its own inline message) */}
-        {remMsg && (
-          <div className={`fixed bottom-4 right-4 z-50 max-w-sm px-4 py-2.5 rounded-lg border shadow-xl mono text-xs ${remMsg.startsWith("Failed") ? "bg-vermilion text-white border-vermilion" : "bg-surface border-[var(--border-default)] text-text-primary"}`}>
-            {remMsg}
-          </div>
-        )}
+        <PopupToast message={remMsg} onClose={() => setRemMsg("")} />
 
         {/* OS finding KB prompt: auto-fetches the KB number for the CVE from
             NVD (server kb-lookup) and pre-fills it — operator just confirms.

@@ -7,7 +7,7 @@ import { Pager } from "../../components/pager";
 import { authHeaders } from "../../components/auth";
 import { useRole } from "../../components/rbac";
 import { humanAuditAction, fmtDateTime, timeAgo, shortHash } from "../../components/format";
-import { Button as HeroButton, Calendar, Chip, DateField, DatePicker, Label, SearchField, Skeleton, Table, Tabs, Tooltip } from "@heroui/react";
+import { Button as HeroButton, Calendar, Chip, DateField, DatePicker, Label, ScrollShadow, SearchField, Skeleton, Table, Tabs, Tooltip } from "@heroui/react";
 import { RotateCcw } from "lucide-react";
 import { parseDate } from "@internationalized/date";
 
@@ -273,8 +273,9 @@ export default function AuditPage() {
           : loadError ? <EmptyState title="Could not load audit events" description="The request failed — this is a load error, not an empty log." action={<Button variant="primary" onClick={load}><RotateCcw size={14} className="shrink-0" />Retry</Button>} />
           : searched.length === 0 ? <EmptyState title="No audit events" description={events.length === 0 ? "Actions will appear here as they occur — enrollment, triage, approvals, and more." : "No events match the current search / date filters."} />
           : (
+            <ScrollShadow className="max-h-[70vh]">
             <Table variant="secondary">
-              <Table.ScrollContainer className="overflow-auto max-h-[70vh]">
+              <Table.ScrollContainer className="overflow-auto">
                 <Table.Content aria-label="Audit events" className="min-w-[760px]">
                   <Table.Header className="sticky top-0 z-10 bg-surface">
                     <Table.Column isRowHeader>Timestamp</Table.Column>
@@ -331,14 +332,14 @@ export default function AuditPage() {
                                   <div>
                                     <div className="mono text-2xs text-text-muted mb-1">BEFORE</div>
                                     {before != null ? (
-                                      <div className="mono text-2xs bg-[var(--bg-surface)] border border-[var(--border-default)] rounded p-2 overflow-auto max-h-[240px] space-y-0.5">
+                                      <ScrollShadow className="mono text-2xs bg-[var(--bg-surface)] border border-[var(--border-default)] rounded p-2 max-h-[240px] space-y-0.5">
                                         {humanPayload(before).map((line, i) => (
                                           <Tooltip key={i}>
                                             <Tooltip.Trigger><div className="truncate">{line}</div></Tooltip.Trigger>
                                             <Tooltip.Content>{line}</Tooltip.Content>
                                           </Tooltip>
                                         ))}
-                                      </div>
+                                      </ScrollShadow>
                                     ) : (
                                       <div className="mono text-2xs text-text-muted bg-[var(--bg-surface)] border border-[var(--border-default)] rounded p-2">No previous state</div>
                                     )}
@@ -346,14 +347,14 @@ export default function AuditPage() {
                                   <div>
                                     <div className="mono text-2xs text-text-muted mb-1">AFTER</div>
                                     {after != null ? (
-                                      <div className="mono text-2xs bg-[var(--bg-surface)] border border-[var(--border-default)] rounded p-2 overflow-auto max-h-[240px] space-y-0.5">
+                                      <ScrollShadow className="mono text-2xs bg-[var(--bg-surface)] border border-[var(--border-default)] rounded p-2 max-h-[240px] space-y-0.5">
                                         {humanPayload(after).map((line, i) => (
                                           <Tooltip key={i}>
                                             <Tooltip.Trigger><div className="truncate">{line}</div></Tooltip.Trigger>
                                             <Tooltip.Content>{line}</Tooltip.Content>
                                           </Tooltip>
                                         ))}
-                                      </div>
+                                      </ScrollShadow>
                                     ) : (
                                       <div className="mono text-2xs text-text-muted bg-[var(--bg-surface)] border border-[var(--border-default)] rounded p-2">No resulting state</div>
                                     )}
@@ -370,6 +371,7 @@ export default function AuditPage() {
                 </Table.Content>
               </Table.ScrollContainer>
             </Table>
+            </ScrollShadow>
           )}
         </Card>
         {!loading && !loadError && searched.length > 0 && (

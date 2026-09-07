@@ -2,11 +2,12 @@
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
-import { Chip, Input, ListBox, Modal, Select, Table, TextField, Tooltip } from "@heroui/react";
+import { Alert, Chip, Input, ListBox, Modal, ScrollShadow, Select, Table, TextField, Tooltip } from "@heroui/react";
 import { Shell, PageHeader, Content } from "../../../components/shell";
 import { Card, Button } from "../../../components/ui";
 import { EvidenceDiff } from "../../../components/evidence-diff";
 import { DeleteDeviceButton } from "../../../components/delete-device";
+import { PopupToast } from "../../../components/toast";
 import { EolExceptionModal, EolStateBadge, EOL_DATE_STATES, exceptionStateLabel, eolDateFromDaysSince } from "../../../components/eol-exception-modal";
 import { humanAction, humanStatus, timeAgo, fmtDateTime, shortHash, prettyOs } from "../../../components/format";
 import { authHeaders } from "../../../components/auth";
@@ -28,10 +29,13 @@ function hasEvidenceContent(ev: any): boolean {
 
 function ErrorState({ message, onRetry }: { message: string; onRetry: () => void }) {
   return (
-    <div className="border border-danger/30 bg-danger/10 rounded-lg p-4 text-center space-y-2">
-      <div className="mono text-xs text-danger">{message}</div>
-      <Button variant="secondary" onClick={onRetry}>Retry</Button>
-    </div>
+    <Alert status="danger">
+      <Alert.Indicator />
+      <Alert.Content>
+        <Alert.Description className="mono text-xs">{message}</Alert.Description>
+        <div className="pt-1"><Button variant="secondary" onClick={onRetry}>Retry</Button></div>
+      </Alert.Content>
+    </Alert>
   );
 }
 
@@ -469,7 +473,7 @@ export default function DevicePage() {
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           <Card title={`INSTALLED SOFTWARE (${sw.length})`}>
-            <div className="max-h-[300px] overflow-auto divide-y divide-[var(--border-default)] mono text-xs">
+            <ScrollShadow className="max-h-[300px] divide-y divide-[var(--border-default)] mono text-xs">
               {sw.map((s: any, i: number) => (
                 <div key={i} className="py-1.5 flex justify-between">
                   <span>
@@ -481,10 +485,10 @@ export default function DevicePage() {
                 </div>
               ))}
               {!sw.length && <div className="text-text-muted">No software inventoried</div>}
-            </div>
+            </ScrollShadow>
           </Card>
           <Card title={`FINDINGS (${findings.length})`}>
-            <div className="space-y-2 max-h-[300px] overflow-auto">
+            <ScrollShadow className="space-y-2 max-h-[300px]">
               {/* Cap at 20: rendering all 4k+ finding cards made the page
               ~15k px tall — "View evidence" scrolled into a DOM so heavy it
               felt dead. Full list lives in the Findings tab (filtered). */}
@@ -507,14 +511,18 @@ export default function DevicePage() {
               ))}
               {!findings.length && !findingsError && <div className="mono text-xs text-text-muted">No findings</div>}
               {findingsError && !findings.length && (
-                <div className="mono text-xs text-danger">Failed to load findings. <Button variant="ghost" size="sm" className="h-auto px-1 underline" onPress={() => setReloadKey((k) => k + 1)}>Retry</Button></div>
-              )}
-              {findings.length > 20 && (
+                <Alert status="danger">
+                  <Alert.Indicator />
+                  <Alert.Content>
+                    <Alert.Description className="mono text-xs">Failed to load findings. <Button variant="ghost" size="sm" className="h-auto px-1 underline" onPress={() => setReloadKey((k) => k + 1)}>Retry</Button></Alert.Description>
+                  </Alert.Content>
+                </Alert>
+              )}              {findings.length > 20 && (
                 <div className="mono text-[11px] text-text-muted pt-1 border-t border-[var(--border-default)]">
                   Showing top 20 of {findings.length} (KEV/risk order) — <Link href={`/findings?deviceId=${deviceId}`} className="text-accent hover:underline">view all in Findings</Link>
                 </div>
               )}
-            </div>
+            </ScrollShadow>
           </Card>
         </div>
 
@@ -537,8 +545,13 @@ export default function DevicePage() {
                           <div className="text-center py-3 text-text-muted text-xs">No remediation tasks</div>
                         )}
                         {tasksError && !tasks.length && (
-                          <div className="text-center py-3 text-danger text-xs">
-                            Failed to load remediation tasks. <Button variant="ghost" size="sm" className="h-auto px-1 underline" onPress={() => setReloadKey((k) => k + 1)}>Retry</Button>
+                          <div className="py-3">
+                            <Alert status="danger">
+                              <Alert.Indicator />
+                              <Alert.Content>
+                                <Alert.Description className="text-xs">Failed to load remediation tasks. <Button variant="ghost" size="sm" className="h-auto px-1 underline" onPress={() => setReloadKey((k) => k + 1)}>Retry</Button></Alert.Description>
+                              </Alert.Content>
+                            </Alert>
                           </div>
                         )}
                       </>
@@ -627,11 +640,7 @@ export default function DevicePage() {
           }}
         />
       )}
-      {msg && (
-        <div className={`fixed bottom-4 right-4 z-50 max-w-sm px-4 py-2.5 rounded-lg border shadow-xl mono text-xs ${/fail|error/i.test(msg) ? "bg-vermilion text-white border-vermilion" : "bg-surface border-[var(--border-default)] text-text-primary"}`}>
-          {msg}
-        </div>
-      )}
+      <PopupToast message={msg} onClose={() => setMsg("")} />
     </Shell>
   );
 }

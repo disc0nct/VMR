@@ -1,7 +1,7 @@
 "use client";
 import { useState } from "react";
 import { Check, Trash2 } from "lucide-react";
-import { CloseButton, Tooltip } from "@heroui/react";
+import { AlertDialog, Tooltip } from "@heroui/react";
 import { Button } from "./ui";
 
 const API = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1").replace(/\/$/, "");
@@ -68,54 +68,64 @@ export function DeleteDeviceButton({
         </Tooltip.Trigger>
         <Tooltip.Content>Remove {hostname}</Tooltip.Content>
       </Tooltip>
-      {open && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onClick={() => !busy && setOpen(false)}>
-          <div onClick={e => e.stopPropagation()} className="bg-surface border border-[var(--border-default)] rounded-lg w-full max-w-md p-4 space-y-3" role="dialog" aria-label="Remove device">
-            <div className="flex justify-between items-center">
-              <h3 className="font-semibold text-text-primary">Remove {hostname}?</h3>
-              <CloseButton aria-label="Close" onPress={() => !busy && setOpen(false)} />
-            </div>
+      <AlertDialog.Backdrop isOpen={open} onOpenChange={(o) => { if (!busy) setOpen(o); }} isDismissable={!busy}>
+        <AlertDialog.Container>
+          <AlertDialog.Dialog aria-label="Remove device" className="max-w-md">
             {done?.status === "uninstall_pending" ? (
-              <div className="text-xs text-text-secondary space-y-2">
-                <p>✅ <span className="text-text-primary font-medium">Uninstall command sent</span> to the agent on {hostname}.</p>
-                <p>The device{findingCount ? ` and its ${findingCount} finding${findingCount === 1 ? "" : "s"}` : ""} will disappear automatically once the agent confirms it uninstalled itself (usually within a minute).</p>
-                {done.taskId && <p className="mono text-2xs text-text-muted">task {done.taskId}</p>}
-                <div className="flex justify-end gap-2 pt-1">
-                  <Button variant="primary" onClick={() => setOpen(false)}><Check size={14} className="shrink-0" />Done</Button>
-                </div>
-              </div>
+              <>
+                <AlertDialog.Header>
+                  <AlertDialog.Icon status="success" />
+                  <AlertDialog.Heading>Uninstall command sent</AlertDialog.Heading>
+                </AlertDialog.Header>
+                <AlertDialog.Body>
+                  <div className="text-xs text-text-secondary space-y-2">
+                    <p>The agent on <span className="mono text-text-primary">{hostname}</span> was ordered to uninstall itself.</p>
+                    <p>The device{findingCount ? ` and its ${findingCount} finding${findingCount === 1 ? "" : "s"}` : ""} will disappear automatically once the agent confirms it uninstalled itself (usually within a minute).</p>
+                    {done.taskId && <p className="mono text-2xs text-text-muted">task {done.taskId}</p>}
+                  </div>
+                </AlertDialog.Body>
+                <AlertDialog.Footer>
+                  <Button variant="primary" onPress={() => setOpen(false)}><Check size={14} className="shrink-0" />Done</Button>
+                </AlertDialog.Footer>
+              </>
             ) : (
               <>
-                <div className="text-xs text-text-secondary space-y-2">
-                  {online ? (
-                    <p>Agent is <span className="text-teal-600 dark:text-teal-400 font-medium">ONLINE</span> — it will be ordered to <span className="text-text-primary font-medium">uninstall itself</span> (service removed, files wiped), then the device{findingCount ? ` and its ${findingCount} finding${findingCount === 1 ? "" : "s"}` : ""} is deleted.</p>
-                  ) : (
-                    <p>Agent is <span className="text-vermilion font-medium">OFFLINE</span> — the device{findingCount ? ` and its ${findingCount} finding${findingCount === 1 ? "" : "s"}` : ""} will be deleted now. If the agent ever comes back it re-enrolls as a new device.</p>
-                  )}
-                  <p className="mono text-2xs text-text-muted">Audit: device.deleted will be written with hash-chain</p>
-                </div>
-                {msg && <div className="text-xs text-vermilion">{msg}</div>}
-                <div className="flex justify-end gap-2 flex-wrap">
+                <AlertDialog.Header>
+                  <AlertDialog.Icon status="danger" />
+                  <AlertDialog.Heading>Remove {hostname}?</AlertDialog.Heading>
+                </AlertDialog.Header>
+                <AlertDialog.Body>
+                  <div className="text-xs text-text-secondary space-y-2">
+                    {online ? (
+                      <p>Agent is <span className="text-teal-600 dark:text-teal-400 font-medium">ONLINE</span> — it will be ordered to <span className="text-text-primary font-medium">uninstall itself</span> (service removed, files wiped), then the device{findingCount ? ` and its ${findingCount} finding${findingCount === 1 ? "" : "s"}` : ""} is deleted.</p>
+                    ) : (
+                      <p>Agent is <span className="text-vermilion font-medium">OFFLINE</span> — the device{findingCount ? ` and its ${findingCount} finding${findingCount === 1 ? "" : "s"}` : ""} will be deleted now. If the agent ever comes back it re-enrolls as a new device.</p>
+                    )}
+                    <p className="mono text-2xs text-text-muted">Audit: device.deleted will be written with hash-chain</p>
+                    {msg && <div className="text-xs text-vermilion">{msg}</div>}
+                  </div>
+                </AlertDialog.Body>
+                <AlertDialog.Footer>
                   {online && (
                     <Tooltip>
                       <Tooltip.Trigger>
-                        <Button variant="secondary" loading={busy} onClick={() => doDelete(true)}>
+                        <Button variant="secondary" loading={busy} onPress={() => doDelete(true)}>
                           <Trash2 size={14} className="shrink-0" />Force delete now
                         </Button>
                       </Tooltip.Trigger>
                       <Tooltip.Content>Delete now without waiting for the agent</Tooltip.Content>
                     </Tooltip>
                   )}
-                  <Button variant="secondary" onClick={() => setOpen(false)} disabled={busy}>Cancel</Button>
-                  <Button variant="danger" loading={busy} onClick={() => doDelete(false)}>
+                  <Button variant="secondary" onPress={() => setOpen(false)} disabled={busy}>Cancel</Button>
+                  <Button variant="danger" loading={busy} onPress={() => doDelete(false)}>
                     <Trash2 size={14} className="shrink-0" />{online ? "Uninstall + remove" : "Remove device"}
                   </Button>
-                </div>
+                </AlertDialog.Footer>
               </>
             )}
-          </div>
-        </div>
-      )}
+          </AlertDialog.Dialog>
+        </AlertDialog.Container>
+      </AlertDialog.Backdrop>
     </>
   );
 }

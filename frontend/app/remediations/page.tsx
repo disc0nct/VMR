@@ -3,16 +3,20 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Button, EmptyState } from "../../components/ui";
+import { PopupToast } from "../../components/toast";
 import { humanStatus } from "../../components/format";
 import { Pager } from "../../components/pager";
 import { useRole } from "../../components/rbac";
 import {
+  Alert,
+  AlertDialog,
   Button as HeroButton,
   Checkbox,
   Chip,
   Input,
   Label,
   Modal,
+  ScrollShadow,
   Skeleton,
   Switch,
   Table,
@@ -33,10 +37,13 @@ const STATUS_CHIP: Record<string, "success" | "warning" | "danger" | "accent" | 
 
 function ErrorState({ message, onRetry }: { message: string; onRetry: () => void }) {
   return (
-    <div className="border border-danger/30 bg-danger/10 rounded-lg p-4 text-center space-y-2">
-      <div className="mono text-xs text-danger">{message}</div>
-      <Button variant="secondary" onClick={onRetry}>Retry</Button>
-    </div>
+    <Alert status="danger">
+      <Alert.Indicator />
+      <Alert.Content>
+        <Alert.Description className="mono text-xs">{message}</Alert.Description>
+        <div className="pt-1"><Button variant="secondary" onClick={onRetry}>Retry</Button></div>
+      </Alert.Content>
+    </Alert>
   );
 }
 
@@ -307,7 +314,17 @@ export default function RemediationsPage() {
         title="Remediations"
         subtitle="Operator queue - approve, dispatch, verify, roll back. Agents execute signed commands."
       />
-      {autoRemMsg && <div className="text-2xs text-text-secondary mb-1">{autoRemMsg}</div>}
+      {autoRem && !autoRemMsg && (
+        <div className="mx-4 lg:mx-6 mt-3">
+          <Alert status="warning">
+            <Alert.Indicator />
+            <Alert.Content>
+              <Alert.Description className="text-xs">Auto-remediation is ON — agents execute package updates automatically after each scan, within policy thresholds. Ensure maintenance windows and rollback are configured.</Alert.Description>
+            </Alert.Content>
+          </Alert>
+        </div>
+      )}
+      <PopupToast message={autoRemMsg} />
       <Content>
         <Card padding="p-3"
           title="Queue"
@@ -387,8 +404,9 @@ export default function RemediationsPage() {
                 <Button variant="ghost" size="sm" className="h-auto px-1 underline" onPress={() => setSelected(new Set())}><X size={12} className="shrink-0" />Clear</Button>
               </div>
             )}
+            <ScrollShadow className="max-h-[600px]">
             <Table variant="secondary">
-              <Table.ScrollContainer className="max-h-[600px] overflow-auto">
+              <Table.ScrollContainer className="overflow-auto">
                   <Table.Content aria-label="Remediation tasks" className="min-w-[1100px]"
                     selectionMode="multiple"
                     selectedKeys={selected}
@@ -615,7 +633,9 @@ export default function RemediationsPage() {
                                   {rj.stdout && (
                                     <div>
                                       <div className="mono text-2xs text-text-muted mb-1">Output from the agent on the host:</div>
-                                      <pre className="whitespace-pre-wrap break-all text-2xs mono text-text-secondary max-h-32 overflow-auto border border-[var(--border-default)] rounded p-2 bg-[var(--bg-surface)]">{String(rj.stdout).slice(0, 1500)}</pre>
+                                      <ScrollShadow className="max-h-32 border border-[var(--border-default)] rounded p-2 bg-[var(--bg-surface)]">
+                                        <pre className="whitespace-pre-wrap break-all text-2xs mono text-text-secondary">{String(rj.stdout).slice(0, 1500)}</pre>
+                                      </ScrollShadow>
                                     </div>
                                   )}
                                   {ver && (
@@ -649,6 +669,7 @@ export default function RemediationsPage() {
                 />
               </Table.Footer>
             </Table>
+            </ScrollShadow>
             </>
           )}
         </Card>
@@ -733,25 +754,25 @@ export default function RemediationsPage() {
         </Modal.Backdrop>
 
         {/* Bulk delete: terminal + pending tasks only; live ones are refused per item */}
-        <Modal.Backdrop isOpen={bulkDeleteOpen} onOpenChange={setBulkDeleteOpen}>
-          <Modal.Container>
-            <Modal.Dialog aria-label="Bulk delete confirm" className="sm:max-w-md">
-              <Modal.CloseTrigger />
-              <Modal.Header>
-                <Modal.Heading>Delete {selected.size} task{selected.size === 1 ? "" : "s"}?</Modal.Heading>
-              </Modal.Header>
-              <Modal.Body>
+        <AlertDialog.Backdrop isOpen={bulkDeleteOpen} onOpenChange={setBulkDeleteOpen} isDismissable={false}>
+          <AlertDialog.Container>
+            <AlertDialog.Dialog aria-label="Bulk delete confirm" className="sm:max-w-md">
+              <AlertDialog.Header>
+                <AlertDialog.Icon status="danger" />
+                <AlertDialog.Heading>Delete {selected.size} task{selected.size === 1 ? "" : "s"}?</AlertDialog.Heading>
+              </AlertDialog.Header>
+              <AlertDialog.Body>
                 <div className="text-xs text-text-secondary">
                   Deleted tasks are removed from the queue (each deletion is audited). Live tasks — scheduled, dispatched, executing, or succeeded-awaiting-verify — are <span className="font-medium text-text-primary">refused individually</span>, never force-deleted.
                 </div>
-              </Modal.Body>
-              <Modal.Footer>
-                <Button variant="secondary" onClick={() => setBulkDeleteOpen(false)}>Cancel</Button>
-                <Button variant="danger" loading={bulkBusy} onClick={() => { setBulkDeleteOpen(false); bulkAct("delete"); }}><Trash2 size={14} className="shrink-0" />Delete</Button>
-              </Modal.Footer>
-            </Modal.Dialog>
-          </Modal.Container>
-        </Modal.Backdrop>
+              </AlertDialog.Body>
+              <AlertDialog.Footer>
+                <Button variant="secondary" onPress={() => setBulkDeleteOpen(false)}>Cancel</Button>
+                <Button variant="danger" loading={bulkBusy} onPress={() => { setBulkDeleteOpen(false); bulkAct("delete"); }}><Trash2 size={14} className="shrink-0" />Delete</Button>
+              </AlertDialog.Footer>
+            </AlertDialog.Dialog>
+          </AlertDialog.Container>
+        </AlertDialog.Backdrop>
 
         <div className="flex items-center justify-between text-2xs text-text-muted mono pt-1">
           <span>Flow: approve → dispatch → agent executes signed command → result → verify → (rollback if needed)</span>

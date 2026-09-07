@@ -5,7 +5,7 @@ import { useRouter } from "next/navigation";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Button, Skeleton, CopyButton, EmptyState } from "../../components/ui";
 import { Download, FileText, RotateCcw, ShieldCheck } from "lucide-react";
-import { Button as HeroButton, ButtonGroup, Chip, Table } from "@heroui/react";
+import { Alert, Button as HeroButton, ButtonGroup, Chip, Table } from "@heroui/react";
 import { AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer, PieChart, Pie, Cell, BarChart, Bar, Legend } from "recharts";
 
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
@@ -319,14 +319,19 @@ export default function ReportsPage() {
                 <Button onClick={handleBundleVerify} loading={bundleLoading}><ShieldCheck size={14} className="shrink-0" />Bundle verify — download + sha256</Button>
                 <Button loading={loadingPdf} onClick={loadPdf}><FileText size={14} className="shrink-0" />Generate compliance PDF</Button>
               </div>
-              {exportError && <div className="mt-3 text-xs text-danger bg-danger/10 border border-danger/20 rounded px-3 py-2">{exportError}</div>}
-              {bundleError && <div className="mt-3 text-xs text-danger bg-danger/10 border border-danger/20 rounded px-3 py-2">{bundleError}</div>}
+              {exportError && (
+                <div className="mt-3"><Alert status="danger"><Alert.Indicator /><Alert.Content><Alert.Description className="text-xs">{exportError}</Alert.Description></Alert.Content></Alert></div>
+              )}
+              {bundleError && (
+                <div className="mt-3"><Alert status="danger"><Alert.Indicator /><Alert.Content><Alert.Description className="text-xs">{bundleError}</Alert.Description></Alert.Content></Alert></div>
+              )}
               {bundleHash && <div className="mt-3 text-xs mono bg-[var(--bg-code)] border border-[var(--border-default)] rounded px-3 py-2 flex items-center justify-between gap-2"><span className="text-text-secondary">sha256(bundle.zip)</span><span className="text-accent break-all">{bundleHash}</span><CopyButton text={bundleHash} label="Copy" /></div>}
-              {pdfError && <div className="mt-3 text-xs text-danger bg-danger/10 border border-danger/20 rounded px-3 py-2">{pdfError}</div>}
-              {pdf && <div className="mt-3 text-xs text-accent bg-accent/10 border border-accent/20 rounded px-3 py-2 flex items-center justify-between">
-                <span className="mono">{pdf.filename} · sha256 {pdf.hash}</span>
-                <span className="flex items-center gap-3"><CopyButton text={pdf.hash || ""} label="Copy hash" /><a href={`data:application/pdf;base64,${pdf.pdf}`} download={pdf.filename} className="underline hover:no-underline font-medium">Download</a></span>
-              </div>}
+              {pdfError && (
+                <div className="mt-3"><Alert status="danger"><Alert.Indicator /><Alert.Content><Alert.Description className="text-xs">{pdfError}</Alert.Description></Alert.Content></Alert></div>
+              )}
+              {pdf && (
+                <div className="mt-3"><Alert status="success"><Alert.Indicator /><Alert.Content><Alert.Description className="text-xs mono flex items-center justify-between gap-2"><span>{pdf.filename} — sha256 {pdf.hash}</span><span className="flex items-center gap-3"><CopyButton text={pdf.hash || ""} label="Copy hash" /><a href={`data:application/pdf;base64,${pdf.pdf}`} download={pdf.filename} className="underline hover:no-underline font-medium">Download</a></span></Alert.Description></Alert.Content></Alert></div>
+              )}
               <div className="mt-3 mono text-2xs text-text-muted">Bundle verify downloads <code>bundle.zip</code> and shows <code>sha256(bundle)</code> inline — hash from header <code>X-Bundle-SHA256</code> or client <code>crypto.subtle.digest</code>.</div>
             </Card>
           </div>

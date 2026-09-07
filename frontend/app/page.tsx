@@ -3,7 +3,7 @@ import { useEffect, useState, useCallback } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Shell, PageHeader, Content } from "../components/shell";
-import { Button, Card, Chip, Skeleton, Spinner, Table, Tooltip } from "@heroui/react";
+import { Alert, Button, Card, Chip, ScrollShadow, Skeleton, Spinner, Table, Tooltip } from "@heroui/react";
 import { EmptyState, Meter, Segments, riskColor } from "../components/ui";
 import { RiskBurndown, KevCountdown, RemediationKanban, EvidenceDiff, SeverityMix, OsMix, EolPosture } from "../components/widgets";
 import { EnrollWizard } from "../components/enroll-wizard";
@@ -121,10 +121,13 @@ function DeviceStatusStrip({ devices, loading }: { devices: any[]; loading: bool
 
 function ErrorState({ message, onRetry }: { message: string; onRetry: () => void }) {
   return (
-    <div className="border border-danger/30 bg-danger/10 rounded-lg p-4 text-center space-y-2">
-      <div className="mono text-xs text-danger">{message}</div>
-      <HButton variant="outline" size="sm" onPress={onRetry}><RotateCcw size={14} className="shrink-0" />Retry</HButton>
-    </div>
+    <Alert status="danger">
+      <Alert.Indicator />
+      <Alert.Content>
+        <Alert.Description className="mono text-xs">{message}</Alert.Description>
+        <div className="pt-1"><HButton variant="outline" size="sm" onPress={onRetry}><RotateCcw size={14} className="shrink-0" />Retry</HButton></div>
+      </Alert.Content>
+    </Alert>
   );
 }
 
@@ -266,8 +269,9 @@ export default function Dashboard() {
                   title="No findings" description="Install an agent on a host. It scans every 6h and findings appear here automatically." />
                 )
               ) : (
+                <ScrollShadow className="max-h-[420px]">
                 <HTable>
-                  <HTable.ScrollContainer className="max-h-[420px] overflow-auto">
+                  <HTable.ScrollContainer className="overflow-auto">
                     <HTable.Content aria-label="Findings" className="min-w-[880px]">
                       <HTable.Header className="sticky top-0 z-10">
                         <HTable.Column>Severity</HTable.Column>
@@ -344,6 +348,7 @@ export default function Dashboard() {
                     </HTable.Content>
                   </HTable.ScrollContainer>
                 </HTable>
+                </ScrollShadow>
               )}
             </Card.Content>
           </Card>

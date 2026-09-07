@@ -5,13 +5,14 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Button, EmptyState } from "../../components/ui";
+import { PopupToast } from "../../components/toast";
 import { useAuth, authHeaders } from "../../components/auth";
 import {
+  AlertDialog,
   Chip,
   Input,
   Label,
   ListBox,
-  Modal,
   Select,
   Skeleton,
   Table,
@@ -218,16 +219,16 @@ export default function UsersPage() {
             </Table>
           )}
         </Card>
-        {msg && <div className="text-xs text-text-secondary bg-[var(--bg-code)] border border-[var(--border-default)] rounded px-3 py-2 mono">{msg}</div>}
+        <PopupToast message={msg} onClose={() => setMsg("")} />
         {/* Inline confirmation for Disable and Delete (no native confirm()) */}
-        <Modal.Backdrop isOpen={!!pendingAction} onOpenChange={(open) => { if (!open) setPendingAction(null); }}>
-          <Modal.Container>
-            <Modal.Dialog aria-label="Confirm user action" className="sm:max-w-sm">
-              <Modal.CloseTrigger />
-              <Modal.Header>
-                <Modal.Heading>{pendingAction ? (pendingAction.kind === "disable" ? "Disable user?" : "Delete user?") : ""}</Modal.Heading>
-              </Modal.Header>
-              <Modal.Body>
+        <AlertDialog.Backdrop isOpen={!!pendingAction} onOpenChange={(open) => { if (!open) setPendingAction(null); }} isDismissable={false}>
+          <AlertDialog.Container>
+            <AlertDialog.Dialog aria-label="Confirm user action" className="sm:max-w-sm">
+              <AlertDialog.Header>
+                <AlertDialog.Icon status="danger" />
+                <AlertDialog.Heading>{pendingAction ? (pendingAction.kind === "disable" ? "Disable user?" : "Delete user?") : ""}</AlertDialog.Heading>
+              </AlertDialog.Header>
+              <AlertDialog.Body>
                 {pendingAction && (
                   <div className="text-xs text-text-secondary">
                     {pendingAction.kind === "disable"
@@ -235,14 +236,14 @@ export default function UsersPage() {
                       : <>Delete <span className="mono text-text-primary">{pendingAction.email}</span>? This cannot be undone.</>}
                   </div>
                 )}
-              </Modal.Body>
-              <Modal.Footer>
-                <Button variant="secondary" onClick={() => setPendingAction(null)}>Cancel</Button>
-                <Button variant="danger" loading={actionBusy} onClick={confirmPending}>{pendingAction ? (<>{pendingAction.kind === "disable" ? <Ban size={14} className="shrink-0" /> : <Trash2 size={14} className="shrink-0" />}{pendingAction.kind === "disable" ? "Disable" : "Delete"}</>) : ""}</Button>
-              </Modal.Footer>
-            </Modal.Dialog>
-          </Modal.Container>
-        </Modal.Backdrop>
+              </AlertDialog.Body>
+              <AlertDialog.Footer>
+                <Button variant="secondary" onPress={() => setPendingAction(null)}>Cancel</Button>
+                <Button variant="danger" loading={actionBusy} onPress={confirmPending}>{pendingAction ? (<>{pendingAction.kind === "disable" ? <Ban size={14} className="shrink-0" /> : <Trash2 size={14} className="shrink-0" />}{pendingAction.kind === "disable" ? "Disable" : "Delete"}</>) : ""}</Button>
+              </AlertDialog.Footer>
+            </AlertDialog.Dialog>
+          </AlertDialog.Container>
+        </AlertDialog.Backdrop>
       </Content>
     </Shell>
   );

@@ -3,7 +3,7 @@ import { useEffect, useState, useCallback } from "react";
 import { RefreshCw, Send, Workflow } from "lucide-react";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Button, Skeleton } from "../../components/ui";
-import { Chip, Label, ListBox, Select, Table } from "@heroui/react";
+import { Alert, Chip, Label, ListBox, Select, Table } from "@heroui/react";
 import { useRole } from "../../components/rbac";
 
 const API = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1").replace(/\/$/, "");
@@ -278,10 +278,24 @@ export default function IntegrationsPage() {
                         <span className={ok ? "text-accent" : "text-danger"}>{ok ? "ok" : "fail"}</span>
                       </div>
                       {tr.data.url && <div className="truncate text-text-muted">url: {tr.data.url}</div>}
-                      {tr.data.error && <div className="text-danger">err: {String(tr.data.error).slice(0, 80)}</div>}
+                      {tr.data.error && (
+                        <Alert status="danger">
+                          <Alert.Indicator />
+                          <Alert.Content>
+                            <Alert.Description className="text-xs">err: {String(tr.data.error).slice(0, 80)}</Alert.Description>
+                          </Alert.Content>
+                        </Alert>
+                      )}
                     </div>
                   )}
-                  {tr?.error && <div className="text-xs text-danger">{tr.error}</div>}
+                  {tr?.error && (
+                    <Alert status="danger">
+                      <Alert.Indicator />
+                      <Alert.Content>
+                        <Alert.Description className="text-xs">{tr.error}</Alert.Description>
+                      </Alert.Content>
+                    </Alert>
+                  )}
 
                   <div className="pt-2 border-t border-[var(--border-default)]">
                     <div className="mono text-2xs text-text-muted mb-1">Dispatches — {p.name} only</div>

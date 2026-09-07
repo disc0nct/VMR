@@ -1,5 +1,5 @@
 "use client";
-import { Accordion, Tooltip } from "@heroui/react";
+import { Accordion, ScrollShadow, Tooltip } from "@heroui/react";
 import { humanAction, timeAgo, shortHash, fmtDateTime } from "./format";
 
 export interface EvidenceDiffProps {
@@ -180,8 +180,12 @@ export function EvidenceDiff(props: EvidenceDiffProps) {
           <Accordion.Panel>
             <Accordion.Body>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-2 mt-2">
-                <pre className="mono text-2xs bg-[var(--bg-code)] border border-[var(--border-default)] rounded p-2 overflow-auto max-h-[160px]">{preJson ? JSON.stringify(preJson, null, 2) : "—"}</pre>
-                <pre className="mono text-2xs bg-[var(--bg-code)] border border-[var(--border-default)] rounded p-2 overflow-auto max-h-[160px]">{postJson ? JSON.stringify(postJson, null, 2) : "—"}</pre>
+                <ScrollShadow className="rounded border border-[var(--border-default)] bg-[var(--bg-code)] max-h-[160px]">
+                  <pre className="mono text-2xs p-2">{preJson ? JSON.stringify(preJson, null, 2) : "—"}</pre>
+                </ScrollShadow>
+                <ScrollShadow className="rounded border border-[var(--border-default)] bg-[var(--bg-code)] max-h-[160px]">
+                  <pre className="mono text-2xs p-2">{postJson ? JSON.stringify(postJson, null, 2) : "—"}</pre>
+                </ScrollShadow>
               </div>
             </Accordion.Body>
           </Accordion.Panel>

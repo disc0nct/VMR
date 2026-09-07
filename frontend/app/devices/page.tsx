@@ -1,7 +1,7 @@
 "use client";
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { Chip, Label, SearchField, Table, Tooltip } from "@heroui/react";
+import { Alert, Chip, Label, SearchField, Table, Tooltip } from "@heroui/react";
 import { prettyOs } from "../../components/format";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Skeleton, EmptyState, Button } from "../../components/ui";
@@ -16,10 +16,13 @@ const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
 
 function ErrorState({ message, onRetry }: { message: string; onRetry: () => void }) {
   return (
-    <div className="border border-danger/30 bg-danger/10 rounded-lg p-4 text-center space-y-2">
-      <div className="mono text-xs text-danger">{message}</div>
-      <Button variant="secondary" onClick={onRetry}>Retry</Button>
-    </div>
+    <Alert status="danger">
+      <Alert.Indicator />
+      <Alert.Content>
+        <Alert.Description className="mono text-xs">{message}</Alert.Description>
+        <div className="pt-1"><Button variant="secondary" onClick={onRetry}>Retry</Button></div>
+      </Alert.Content>
+    </Alert>
   );
 }
 

@@ -6,7 +6,7 @@ import { useRouter } from "next/navigation";
 import { EvidenceDiff as EvidenceDiffShared } from "./evidence-diff";
 import { useRole } from "./rbac";
 import { authHeaders } from "./auth";
-import { Button, Card, Chip, Skeleton, Tooltip } from "@heroui/react";
+import { Alert, Button, Card, Chip, Skeleton, Tooltip } from "@heroui/react";
 import { humanStatus } from "./format";
 
 const HButton = Button;
@@ -88,10 +88,13 @@ export function EolPosture() {
 
 function ErrorStateInline({ message, onRetry }: { message: string; onRetry: () => void }) {
   return (
-    <div className="border border-danger/30 bg-danger/10 rounded-lg p-3 text-center space-y-2">
-      <div className="mono text-xs text-danger">{message}</div>
-      <HButton variant="secondary" size="sm" onPress={onRetry}>Retry</HButton>
-    </div>
+    <Alert status="danger">
+      <Alert.Indicator />
+      <Alert.Content>
+        <Alert.Description className="mono text-xs">{message}</Alert.Description>
+        <div className="pt-1"><HButton variant="secondary" size="sm" onPress={onRetry}>Retry</HButton></div>
+      </Alert.Content>
+    </Alert>
   );
 }
 

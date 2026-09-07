@@ -1,7 +1,7 @@
 "use client";
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { Modal } from "@heroui/react";
+import { Alert, Modal } from "@heroui/react";
 import { Calendar, DateField, DatePicker, Input, ListBox, Select, TextArea, TextField } from "@heroui/react";
 import { parseDate } from "@internationalized/date";
 import { Check } from "lucide-react";
@@ -221,7 +221,14 @@ export function EolExceptionModal({ deviceId, hostname, onClose, onDone }: {
                 </DatePicker>
               </div>
             </div>
-            {err && <div className={`text-xs ${err.includes("Failed") || err.includes("must") ? "text-vermilion" : "text-accent"}`}>{err}</div>}
+            {err && (
+              <Alert status={err.includes("Failed") || err.includes("must") ? "danger" : "success"}>
+                <Alert.Indicator />
+                <Alert.Content>
+                  <Alert.Description className="text-xs">{err}</Alert.Description>
+                </Alert.Content>
+              </Alert>
+            )}
           </Modal.Body>
           <Modal.Footer>
             <div className="flex justify-end gap-2 w-full">

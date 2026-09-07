@@ -3,14 +3,16 @@ import { useEffect, useState } from "react";
 import { Plus, RotateCcw, Trash2 } from "lucide-react";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Button, Skeleton, EmptyState } from "../../components/ui";
+import { PopupToast } from "../../components/toast";
 import { useRole } from "../../components/rbac";
 import MaintenanceCalendar from "../../components/maintenance-calendar";
 import {
+  Alert,
+  AlertDialog,
   Chip,
   Input,
   Label,
   ListBox,
-  Modal,
   Select,
   Slider,
   Switch,
@@ -215,7 +217,14 @@ export default function PoliciesPage() {
             <TextField value={config} onChange={setConfig} aria-label="Policy config JSON">
               <TextArea rows={6} className={`w-full mono text-xs ${configError ? "border-danger" : ""}`} />
             </TextField>
-            {configError && <div className="text-xs text-danger">JSON error: {configError}</div>}
+            {configError && (
+              <Alert status="danger">
+                <Alert.Indicator />
+                <Alert.Content>
+                  <Alert.Description className="text-xs">JSON error: {configError}</Alert.Description>
+                </Alert.Content>
+              </Alert>
+            )}
             <Tooltip>
               <Tooltip.Trigger>
                 <span>
@@ -225,9 +234,9 @@ export default function PoliciesPage() {
               <Tooltip.Content>{canCreate ? "Create a new policy" : `Requires Operator role — you are ${roleLabel}`}</Tooltip.Content>
             </Tooltip>
             {!canCreate && <span className="text-2xs text-text-muted ml-2">Requires Operator role — you are {roleLabel}.</span>}
-            {msg && <span className="text-xs text-accent ml-2">{msg}</span>}
           </form>
         </Card>
+        <PopupToast message={msg} onClose={() => setMsg("")} />
 
         {/* List */}
         <Card title="Policies" subtitle={`${policies.length} configured`} padding="p-0">
@@ -274,23 +283,23 @@ export default function PoliciesPage() {
         <MaintenanceCalendar policies={policies} />
 
         {/* Inline delete confirmation (no native confirm()) */}
-        <Modal.Backdrop isOpen={!!pendingDelete} onOpenChange={(open) => { if (!open) setPendingDelete(null); }}>
-          <Modal.Container>
-            <Modal.Dialog aria-label="Delete policy" className="sm:max-w-sm">
-              <Modal.CloseTrigger />
-              <Modal.Header>
-                <Modal.Heading>Delete policy?</Modal.Heading>
-              </Modal.Header>
-              <Modal.Body>
+        <AlertDialog.Backdrop isOpen={!!pendingDelete} onOpenChange={(open) => { if (!open) setPendingDelete(null); }} isDismissable={false}>
+          <AlertDialog.Container>
+            <AlertDialog.Dialog aria-label="Delete policy" className="sm:max-w-sm">
+              <AlertDialog.Header>
+                <AlertDialog.Icon status="danger" />
+                <AlertDialog.Heading>Delete policy?</AlertDialog.Heading>
+              </AlertDialog.Header>
+              <AlertDialog.Body>
                 <div className="text-xs text-text-secondary">Delete policy <span className="mono text-text-primary">&ldquo;{pendingDelete?.name}&rdquo;</span>? This cannot be undone.</div>
-              </Modal.Body>
-              <Modal.Footer>
-                <Button variant="secondary" onClick={() => setPendingDelete(null)}>Cancel</Button>
-                <Button variant="danger" loading={deleting} onClick={confirmDelete}><Trash2 size={14} className="shrink-0" />Delete</Button>
-              </Modal.Footer>
-            </Modal.Dialog>
-          </Modal.Container>
-        </Modal.Backdrop>
+              </AlertDialog.Body>
+              <AlertDialog.Footer>
+                <Button variant="secondary" onPress={() => setPendingDelete(null)}>Cancel</Button>
+                <Button variant="danger" loading={deleting} onPress={confirmDelete}><Trash2 size={14} className="shrink-0" />Delete</Button>
+              </AlertDialog.Footer>
+            </AlertDialog.Dialog>
+          </AlertDialog.Container>
+        </AlertDialog.Backdrop>
       </Content>
     </Shell>
   );

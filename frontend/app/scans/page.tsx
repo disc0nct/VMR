@@ -5,7 +5,7 @@ import { RefreshCw, RotateCcw } from "lucide-react";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Button, EmptyState } from "../../components/ui";
 import { humanStatus } from "../../components/format";
-import { Chip, Skeleton, Table } from "@heroui/react";
+import { Alert, Chip, ScrollShadow, Skeleton, Table } from "@heroui/react";
 
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
 
@@ -57,10 +57,20 @@ export default function ScansPage() {
       <Content>
         <Card padding="p-0" actions={<Button variant="secondary" size="sm" loading={refreshing} onClick={() => loadScans(true)}><RefreshCw size={14} className="shrink-0" />Refresh</Button>}>
           {scansLoading ? <div className="p-4 space-y-2">{[...Array(3)].map((_, i) => <Skeleton key={i} />)}</div>
-          : scansError ? <div className="p-4 text-center space-y-2"><div className="text-xs text-danger">{scansError}</div><Button variant="secondary" onClick={() => loadScans()}><RotateCcw size={14} className="shrink-0" />Retry</Button></div>
+          : scansError ? (
+            <div className="p-4">
+              <Alert status="danger">
+                <Alert.Indicator />
+                <Alert.Content>
+                  <Alert.Description className="text-xs">{scansError}</Alert.Description>
+                  <div className="pt-1"><Button variant="secondary" onClick={() => loadScans()}><RotateCcw size={14} className="shrink-0" />Retry</Button></div>
+                </Alert.Content>
+              </Alert>
+            </div>
+          )
           : scans.length === 0 ? <EmptyState title="No scans yet" description="Scan history appears here after agents complete their first scan cycle." />
           : (
-          <div className="overflow-auto max-h-[300px]">
+          <ScrollShadow className="max-h-[300px]">
             <Table variant="secondary">
               <Table.ScrollContainer>
                 <Table.Content aria-label="Scan history" className="min-w-[560px]">
@@ -100,7 +110,7 @@ export default function ScansPage() {
                 </Table.Content>
               </Table.ScrollContainer>
             </Table>
-          </div>
+          </ScrollShadow>
           )}
         </Card>
       </Content>
