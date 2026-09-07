@@ -655,8 +655,27 @@ export default function FindingsPage() {  const auth = useAuth();
                 </DatePicker.Popover>
               </DatePicker>
             </div>
-            {/* Risk slider */}
-            <div className="min-w-[160px]">
+            {/* Status tabs */}
+            <div className="flex flex-col gap-1">
+              <span className="block text-2xs font-mono uppercase tracking-wide text-text-muted">Status</span>
+              <Tabs
+                selectedKey={filters.status === "All" ? "All" : filters.status.toLowerCase()}
+                onSelectionChange={(k) => setFilters(s => ({ ...s, status: String(k) }))}
+              >
+                <Tabs.ListContainer>
+                  <Tabs.List aria-label="Status">
+                      {["All", "open", "triaged", "dismissed", "verified", "failed"].map(tab => (
+                        <Tabs.Tab key={tab} id={tab} className="capitalize mono text-xs whitespace-nowrap">
+                          {humanStatus(tab)}
+                          <Tabs.Indicator />
+                        </Tabs.Tab>
+                      ))}
+                  </Tabs.List>
+                </Tabs.ListContainer>
+              </Tabs>
+            </div>
+            {/* Risk slider — ml-auto pins slider + KEV toggle to the right edge */}
+            <div className="ml-auto min-w-[160px]">
               <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Risk min: {filters.riskMin}</label>
               <Slider
                 aria-label="Risk min"
@@ -692,25 +711,6 @@ export default function FindingsPage() {  const auth = useAuth();
                   </Switch.Content>
                 </Switch>
               </div>
-            </div>
-            {/* Status tabs */}
-            <div className="flex flex-col gap-1">
-              <span className="block text-2xs font-mono uppercase tracking-wide text-text-muted">Status</span>
-              <Tabs
-                selectedKey={filters.status === "All" ? "All" : filters.status.toLowerCase()}
-                onSelectionChange={(k) => setFilters(s => ({ ...s, status: String(k) }))}
-              >
-                <Tabs.ListContainer>
-                  <Tabs.List aria-label="Status">
-                      {["All", "open", "triaged", "dismissed", "verified", "failed"].map(tab => (
-                        <Tabs.Tab key={tab} id={tab} className="capitalize mono text-xs whitespace-nowrap">
-                          {humanStatus(tab)}
-                          <Tabs.Indicator />
-                        </Tabs.Tab>
-                      ))}
-                  </Tabs.List>
-                </Tabs.ListContainer>
-              </Tabs>
             </div>
           </div>
           </Card.Content>
