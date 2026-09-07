@@ -41,22 +41,47 @@ export default function SettingsPage() {
     }).catch(() => { setLoading(false); setMsg("Cannot reach API — is backend on :3001?"); });
   }
 
+  // Human-readable names for settings keys — the popup toast shows these,
+  // never the raw snake_case key.
+  const SETTING_LABELS: Record<string, string> = {
+    auto_remediation_enabled: "Auto-remediation",
+    auto_verify_remediation: "Auto-verify after remediation",
+  };
+
   async function update(key: string, value: string) {
     setMsg("");
     try {
       const r = await fetch(`${API}/settings`, { method: "PUT", headers: { "Content-Type": "application/json", ...authHeaders() }, body: JSON.stringify({ key, value }) });
       const j = await r.json().catch(() => ({}));
-      if (r.ok) { setMsg(`${key} → ${value}`); setMsgOk(true); load(); }
+      if (r.ok) {
+        const label = SETTING_LABELS[key] || key.replace(/_/g, " ");
+        if (key === "auto_remediation_enabled") {
+          setMsg(value === "true"
+            ? "Auto-remediation is now ON — vulnerable packages will be patched automatically after each scan."
+            : "Auto-remediation is now OFF — agents will no longer patch automatically.");
+        } else if (key === "auto_verify_remediation") {
+          setMsg(value === "true"
+            ? "Auto-verify is now ON — successful tasks are re-scanned and verified automatically."
+            : "Auto-verify is now OFF — successful tasks wait for a manual Verify click.");
+        } else {
+          setMsg(value === "true" || value === "false"
+            ? `${label} is now ${value === "true" ? "ON" : "OFF"}.`
+            : `${label} updated.`);
+        }
+        setMsgOk(true); load();
+      }
       else {
         const err = typeof j.error === "string" ? j.error : JSON.stringify(j.error).slice(0, 80);
-        setMsg(r.status === 401 || r.status === 403 ? `Failed (${r.status}) — requires SuperAdmin: ${err}` : `Failed (${r.status}): ${err}`);
+        setMsg(r.status === 401 || r.status === 403
+          ? "You need SuperAdmin permissions to change settings."
+          : `Couldn't save the setting (${r.status})${err ? `: ${err}` : ""}.`);
         setMsgOk(false);
       }
     } catch {
       setMsg("Network error — cannot reach API (is backend on :3001?)");
       setMsgOk(false);
     }
-    setTimeout(() => setMsg(""), 3000);
+    setTimeout(() => setMsg(""), 5000);
   }
 
   const [triggerArmed, setTriggerArmed] = useState(false);
@@ -78,10 +103,12 @@ export default function SettingsPage() {
       // Never report "Triggered" on a 4xx/5xx — surface the real status + error.
       if (!r.ok) {
         const err = typeof d.error === "string" ? d.error : d.message && typeof d.message === "string" ? d.message : JSON.stringify(d.error || d).slice(0, 100);
-        setMsg(`Trigger failed (${r.status})${err && err !== "{}" ? `: ${err}` : " — the endpoint needs a deviceId/deviceIds target"}`);
+        setMsg(r.status === 401 || r.status === 403
+          ? "You need Operator permissions or higher to trigger scans."
+          : `Couldn't start the fleet scan (${r.status})${err && err !== "{}" ? `: ${err}` : ""}.`);
         setMsgOk(false);
       } else {
-        setMsg(d.message || "Triggered");
+        setMsg(d.message && d.message !== "Triggered" ? d.message : "Fleet scan requested — agents pick it up on their next heartbeat.");
         setMsgOk(true);
       }
     } catch {
@@ -127,16 +154,16 @@ export default function SettingsPage() {
           }
         }
         if (failed) {
-          setMsg(`Settings reset failed — ${failed}`);
+          setMsg(`Couldn't reset settings${failed.startsWith("requires SuperAdmin") ? " — you need SuperAdmin permissions" : ` — ${failed}`}.`);
           setMsgOk(false);
         } else {
           setAutoRem(false);
           load();
-          setMsg("Settings reset: auto_remediation_enabled → false");
+          setMsg("Settings were reset to defaults — auto-remediation is now OFF.");
           setMsgOk(true);
         }
       } catch {
-        setMsg("Settings reset failed — cannot reach API");
+        setMsg("Couldn't reset settings — cannot reach API (is backend on :3001?)");
         setMsgOk(false);
       }
       setResetBusy(false);
@@ -163,7 +190,7 @@ export default function SettingsPage() {
             setDangerModal(null);
             setResetConfirm("");
             setResetResult("");
-            setMsg(`Fleet data deleted — devices: ${d.devices ?? "—"}, findings: ${d.findings ?? "—"}, tasks: ${d.tasks ?? "—"}, scans: ${d.scans ?? "—"}. Refresh the Devices/Findings pages to see the empty fleet.`);
+            setMsg(`All fleet data was deleted — devices: ${d.devices ?? "0"}, findings: ${d.findings ?? "0"}, tasks: ${d.tasks ?? "0"}, scans: ${d.scans ?? "0"}. Refresh the Devices and Findings pages to see the empty fleet.`);
             setMsgOk(true);
             setTimeout(() => setMsg(""), 6000);
           }

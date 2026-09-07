@@ -133,23 +133,27 @@ export default function RemediationsPage() {
   }, [devices]);
 
   async function toggleAutoRem() {
-    if (!canAutoRem) { setAutoRemMsg(`Requires SuperAdmin — you are ${role || "not signed in"}`); setTimeout(() => setAutoRemMsg(""), 3000); return; }
+    if (!canAutoRem) { setAutoRemMsg(`You need SuperAdmin permissions to change auto-remediation — you are signed in as ${role || "not signed in"}.`); setTimeout(() => setAutoRemMsg(""), 6000); return; }
     const newVal = !autoRem;
     setAutoRem(newVal);
     try {
       const r = await fetch(`${API}/settings`, { method: "PUT", headers: { "Content-Type": "application/json", ...(tok() ? { Authorization: `Bearer ${tok()}` } : {}) }, body: JSON.stringify({ key: "auto_remediation_enabled", value: newVal ? "true" : "false" }) });
-      if (!r) { setAutoRem(!newVal); setAutoRemMsg("Network error — cannot reach API"); }
+      if (!r) { setAutoRem(!newVal); setAutoRemMsg("Network error — cannot reach API (is backend on :3001?)"); }
       else if (!r.ok) {
         setAutoRem(!newVal);
         const j = await r.json().catch(() => ({}));
-        setAutoRemMsg(r.status === 401 || r.status === 403 ? `Failed (${r.status}) — requires SuperAdmin` : `Failed (${r.status})${typeof j.error === "string" ? `: ${j.error.slice(0, 80)}` : ""}`);
+        setAutoRemMsg(r.status === 401 || r.status === 403
+          ? "You need SuperAdmin permissions to change auto-remediation."
+          : `Couldn't update auto-remediation (${r.status})${typeof j.error === "string" ? `: ${j.error.slice(0, 80)}` : ""}.`);
       }
-      else setAutoRemMsg(`Auto-remediation ${newVal ? "ENABLED" : "DISABLED"}`);
+      else setAutoRemMsg(newVal
+        ? "Auto-remediation is now ON — vulnerable packages will be patched automatically after each scan."
+        : "Auto-remediation is now OFF — agents will no longer patch automatically.");
     } catch {
       setAutoRem(!newVal);
-      setAutoRemMsg("Network error — cannot reach API");
+      setAutoRemMsg("Network error — cannot reach API (is backend on :3001?)");
     }
-    setTimeout(() => setAutoRemMsg(""), 3000);
+    setTimeout(() => setAutoRemMsg(""), 6000);
   }
   const findingCve = useMemo(() => {
     const m: Record<string, string> = {};
@@ -201,15 +205,21 @@ export default function RemediationsPage() {
       const j = await res.json().catch(() => ({}));
       if (!res.ok) {
         const err = typeof j.error === "string" ? j.error : JSON.stringify(j.error || res.status);
-        flash(`${verb.toUpperCase()} failed: ${err}`);
+        flash(`Couldn't ${verb === "approve" ? "approve" : verb === "reject" ? "reject" : verb === "verify" ? "verify" : "roll back"} the task${err && err !== "{}" ? `: ${err.slice(0, 90)}` : ""}.`);
       } else if (verb === "approve") {
-        const need = j.task?.status === "pending_approval" ? ` — KEV needs 2 approvals (${(j.approvals || []).length} so far)` : "";
-        flash(`Approved${need}`);
+        const need = j.task?.status === "pending_approval" ? ` One more approval is needed (KEV rule).` : "";
+        flash(`Task approved.${need}`);
+      } else if (verb === "reject") {
+        flash("Task rejected. This is final — the finding stays open.");
+      } else if (verb === "verify") {
+        flash(j.task?.status === "verified_fixed" ? "Verified — the fix is confirmed on the host." : "Verification ran.");
+      } else if (verb === "rollback") {
+        flash("Rollback started — the task returns to the queue.");
       } else {
-        flash(`${verb[0].toUpperCase()}${verb.slice(1)} ok — ${j.task?.status || "done"}`);
+        flash(`${verb[0].toUpperCase()}${verb.slice(1)} done.`);
       }
       await load();
-    } catch { flash("Network error"); }
+    } catch { flash("Network error — cannot reach API (is backend on :3001?)"); }
     setBusyId(null);
   }
 
@@ -242,18 +252,19 @@ export default function RemediationsPage() {
       const j = await res.json().catch(() => ({}));
       if (!res.ok) {
         const err = typeof j.error === "string" ? j.error : JSON.stringify(j.error || res.status);
-        flash(`Bulk ${verb} failed: ${err}`);
+        flash(`Couldn't ${verb === "approve" ? "approve" : verb === "reject" ? "reject" : "delete"} the selected tasks${err && err !== "{}" ? `: ${err.slice(0, 90)}` : ""}.`);
       } else {
         const errs = (j.results || []).filter((r: any) => !r.ok);
+        const verbPast = verb === "approve" ? "approved" : verb === "reject" ? "rejected" : "deleted";
         flash(
           j.failed
-            ? `Bulk ${verb}: ${j.ok} ok, ${j.failed} failed (${errs.slice(0, 2).map((r: any) => `${String(r.id).slice(-8)}: ${r.error}`).join("; ")})`
-            : `Bulk ${verb}: ${j.ok} ok`
+            ? `${j.ok} task${j.ok === 1 ? "" : "s"} ${verbPast}, ${j.failed} refused${errs.length ? ` (${errs.slice(0, 2).map((r: any) => String(r.error || "no reason given")).join("; ")})` : ""}.`
+            : `${j.ok} task${j.ok === 1 ? "" : "s"} ${verbPast}.`
         );
         setSelected(new Set());
       }
       await load();
-    } catch { flash("Network error"); }
+    } catch { flash("Network error — cannot reach API (is backend on :3001?)"); }
     setBulkBusy(false);
   }
 
@@ -314,16 +325,6 @@ export default function RemediationsPage() {
         title="Remediations"
         subtitle="Operator queue - approve, dispatch, verify, roll back. Agents execute signed commands."
       />
-      {autoRem && !autoRemMsg && (
-        <div className="mx-4 lg:mx-6 mt-3">
-          <Alert status="warning">
-            <Alert.Indicator />
-            <Alert.Content>
-              <Alert.Description className="text-xs">Auto-remediation is ON — agents execute package updates automatically after each scan, within policy thresholds. Ensure maintenance windows and rollback are configured.</Alert.Description>
-            </Alert.Content>
-          </Alert>
-        </div>
-      )}
       <PopupToast message={autoRemMsg} />
       <Content>
         <Card padding="p-3"

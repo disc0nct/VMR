@@ -414,3 +414,87 @@ html.dark .card {
   min-width: 160px;
   width: 160px;
 }
+/* Filter rows align by the FIELD boxes (bottoms), not the labels — label
+   heights differ between plain <label> and RAC <Label>, which made the
+   FirstSeen columns sit a few px off the Select columns. */
+.vmr-filter-row {
+  align-items: flex-end !important;
+}
+
+/* ═══ DateField skin (platform-wide) ═══
+   The date-input-group --secondary variant paints --default (surface-hover)
+   instead of the field background, so date pickers render as a visibly
+   different rectangle from Select triggers / SearchField groups (which use
+   --field-background). Force the standard field skin — including the same
+   --field-radius the other fields use — on every date box (the markup's
+   rounded-md class otherwise wins the cascade). */
+.date-input-group {
+  background-color: var(--field-background) !important;
+  border-color: var(--field-border) !important;
+  border-radius: var(--field-radius, 8px) !important;
+  padding-block: 0 !important;
+}
+
+/* ═══ ListBox "✓" indicator clearance ═══
+   .list-box-item__indicator is absolutely positioned at the inline end;
+   long item text (hostnames, group names) ran underneath it. Reserve the
+   indicator lane on items that actually have one — nav items (no
+   indicator) keep their current layout. */
+.list-box-item:has(.list-box-item__indicator) {
+  padding-inline-end: calc(var(--spacing) * 7) !important;
+}
+
+/* Select trigger: long values must clip instead of wrapping into the ✓.
+   The value area is flex:1 but the trigger has no overflow policy, so a
+   long hostname pushed the checkmark out of the box. */
+.select__trigger {
+  overflow: hidden;
+}
+.select__value {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ═══ Table action-button hover contrast ═══
+   Ghost buttons inherit --button-bg-hover: var(--default), which can equal
+   the hovered table-row background — some action icons then show NO hover
+   feedback at all. Give every ghost button inside a table cell a clearly
+   visible hover fill in both themes. */
+td .button--ghost:hover,
+td .button--ghost[data-hovered="true"] {
+  background-color: color-mix(in srgb, var(--text-muted) 18%, transparent) !important;
+}
+
+/* ═══ Switch sizing — match the Slider knob scale ═══
+   The Slider's visible knob is 16×16px; HeroUI's default switch is a
+   40×20 control with a smaller knob — visibly lighter than the slider.
+   Size every switch to the slider's scale (control 32×20, knob 16×16)
+   but KEEP the switch's round shapes: pill track, circular knob. */
+.switch .switch__control {
+  width: 32px !important;
+  height: 20px !important;
+  border-radius: 9999px !important;
+}
+.switch .switch__thumb {
+  width: 16px !important;
+  height: 16px !important;
+  border-radius: 9999px !important;
+  margin-inline-start: 2px !important;
+}
+/* Thumb travel: HeroUI positions via margin-inline-start percentages per
+   size on the root's aria-checked/data-selected state — pin the ON state
+   to the new geometry (2px inset each side on a 32px control). */
+.switch[aria-checked="true"] .switch__thumb,
+.switch[data-selected="true"] .switch__thumb {
+  margin-inline-start: 14px !important;
+}
+
+/* ═══ No focus rectangle after mouse clicks ═══
+   React Aria sets data-focus-visible even for pointer-activated buttons in
+   some flows, painting a 2px rectangular ring that "sticks" after clicking
+   (e.g. Logout). Keep the ring for real keyboard focus (browser
+   :focus-visible), drop it when the click came from the mouse. */
+.button[data-focus-visible="true"]:not(:focus-visible) {
+  --tw-ring-color: transparent !important;
+}

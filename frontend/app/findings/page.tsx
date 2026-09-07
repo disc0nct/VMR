@@ -196,10 +196,10 @@ export default function FindingsPage() {  const auth = useAuth();
         }),
       });
       const j = await res.json().catch(() => ({}));
-      if (!res.ok) setRemMsg(`Failed: ${typeof j.error === "string" ? j.error : JSON.stringify(j.error || res.status).slice(0, 80)}`);
-      else setRemMsg(`Task created (${j.task?.status?.replace(/_/g, " ")}) - approve it in the Remediations queue`);
+      if (!res.ok) setRemMsg(`Couldn't create the remediation task${typeof j.error === "string" ? `: ${j.error.slice(0, 80)}` : ` (error ${res.status})`}.`);
+      else setRemMsg(`Remediation task created for ${f.vulnerability?.cveId || "the finding"} — approve it in the Remediations queue.`);
     } catch {
-      setRemMsg("Network error");
+      setRemMsg("Network error — couldn't reach the API (is backend on :3001?)");
     }
     setTimeout(() => setRemMsg(""), 6000);
   }
@@ -228,8 +228,8 @@ export default function FindingsPage() {  const auth = useAuth();
         failed.push(`KB${kb}: network`);
       }
     }
-    if (failed.length) setRemMsg(`Created ${ok.length} task(s): ${ok.join(", ") || "none"} — failed: ${failed.join("; ")}`);
-    else setRemMsg(`Created ${ok.length} task(s): ${ok.join(", ")} — approve them in the Remediations queue`);
+    if (failed.length) setRemMsg(`Created ${ok.length} task${ok.length === 1 ? "" : "s"}${ok.length ? ` (${ok.join(", ")})` : ""} — ${failed.length} failed: ${failed.join("; ")}.`);
+    else setRemMsg(`Created ${ok.length} task${ok.length === 1 ? "" : "s"}${ok.length ? ` (${ok.join(", ")})` : ""} — approve them in the Remediations queue.`);
     setTimeout(() => setRemMsg(""), 8000);
   }
 
@@ -384,18 +384,18 @@ export default function FindingsPage() {  const auth = useAuth();
       });
       const j = await res.json().catch(() => ({}));
       if (!res.ok) {
-        setRemMsg(`Failed bulk ${action}: ${typeof j.error === "string" ? j.error : res.status}`);
+        setRemMsg(`Couldn't ${action === "dismiss" ? "dismiss" : "reopen"} the selected findings${typeof j.error === "string" ? `: ${j.error.slice(0, 80)}` : ` (error ${res.status})`}.`);
       } else {
         const errs = (j.results || []).filter((r: any) => !r.ok);
         setRemMsg(
           j.failed
-            ? `Failed bulk ${action}: ${j.ok} ok, ${j.failed} refused (${errs.slice(0, 2).map((r: any) => `${String(r.id).slice(-8)}: ${r.error}`).join("; ")})`
-            : `${action === "dismiss" ? "Dismissed" : "Reopened"} ${j.ok} finding${j.ok === 1 ? "" : "s"}`
+            ? `${j.ok} finding${j.ok === 1 ? "" : "s"} ${action === "dismiss" ? "dismissed" : "reopened"}, ${j.failed} refused${errs.length ? ` (${errs.slice(0, 2).map((r: any) => String(r.error || "no reason given")).join("; ")})` : ""}.`
+            : `${action === "dismiss" ? "Dismissed" : "Reopened"} ${j.ok} finding${j.ok === 1 ? "" : "s"}.`
         );
         setChecked(new Set());
       }
       fetchFindings();
-    } catch { setRemMsg("Failed bulk action: network error"); }
+    } catch { setRemMsg("Network error — couldn't reach the API (is backend on :3001?)"); }
     setBulkBusy(false);
     setTimeout(() => setRemMsg(""), 6000);
   }
@@ -410,15 +410,15 @@ export default function FindingsPage() {  const auth = useAuth();
   async function handleTriage() {
     if (!triageTarget) return;
     if (triageStatus === "dismissed" && triageReason.trim().length < 5) {
-      setTriageMsg("dismissedReason required (min 5 chars)");
+      setTriageMsg("Please give a reason of at least 5 characters to dismiss this finding.");
       return;
     }
     if (triageStatus === "dismissed" && !can("approve")) {
-      setTriageMsg("Requires Operator to dismiss — you are Analyst/Auditor/Viewer");
+      setTriageMsg("Dismissing findings requires the Operator role or higher.");
       return;
     }
     if (!canTriage) {
-      setTriageMsg("Requires Analyst+ to triage");
+      setTriageMsg("Changing a finding's status requires the Analyst role or higher.");
       return;
     }
     setTriageLoading(true);
@@ -432,16 +432,16 @@ export default function FindingsPage() {  const auth = useAuth();
       });
       const j = await res.json().catch(() => ({}));
       if (!res.ok) {
-        setTriageMsg(typeof j.error === "string" ? j.error : "Failed");
+        setTriageMsg(typeof j.error === "string" ? j.error : `Couldn't save the triage status (error ${res.status}).`);
       } else {
-        setTriageMsg("Triaged");
+        setTriageMsg(`Finding marked as ${triageStatus === "dismissed" ? "dismissed" : triageStatus}.`);
         setTriageTarget(null);
         setTriageReason("");
         fetchFindings();
-        setTimeout(() => setTriageMsg(""), 2000);
+        setTimeout(() => setTriageMsg(""), 3000);
       }
     } catch {
-      setTriageMsg("Network error — cannot reach API");
+      setTriageMsg("Network error — cannot reach API (is backend on :3001?)");
     } finally {
       setTriageLoading(false);
     }
