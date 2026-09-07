@@ -222,7 +222,7 @@ export function Shell({ children, active }: { children: React.ReactNode; active:
 /* Page header for sub-pages */
 export function PageHeader({ title, subtitle, actions }: { title: string; subtitle?: string; actions?: React.ReactNode }) {
   return (
-    <div className="border-b border-[var(--border-default)] px-6 py-4 flex items-center justify-between gap-4 flex-wrap shrink-0 bg-surface">
+    <div className="px-6 pt-4 pb-2 flex items-center justify-between gap-4 flex-wrap shrink-0 bg-surface">
       <div>
         <h1 className="display text-lg font-bold text-text-primary">{title}</h1>
         {subtitle && <p className="text-xs text-text-secondary mt-0.5">{subtitle}</p>}
