@@ -510,6 +510,44 @@ td .button--ghost[data-hovered="true"],
   opacity: 0.45 !important;
 }
 
+/* ═══ Tabs — filled segmented control (platform-wide, both themes) ═══
+   Default HeroUI tabs read as transparent: the track uses --default and the
+   selected pill --segment, which both map to --bg-surface-hover — the same
+   color as the card behind them. Give the control the classic segmented
+   look: a recessed track (darker than the card), a clearly raised white
+   (light) / elevated slate (dark) selected pill, and stronger text
+   contrast for unselected tabs. */
+.tabs__list-container {
+  background-color: var(--bg-code) !important;
+  border: 1px solid var(--border-default);
+  border-radius: 10px;
+}
+.tabs__list {
+  padding: 4px;
+}
+.tabs__tab {
+  color: var(--text-secondary) !important;
+}
+.tabs__tab[data-hovered="true"] {
+  color: var(--text-primary) !important;
+}
+.tabs__indicator {
+  background-color: var(--bg-surface) !important;
+  box-shadow:
+    0 1px 2px rgba(2, 8, 23, 0.18),
+    0 2px 6px rgba(2, 8, 23, 0.12) !important;
+}
+html.dark .tabs__indicator {
+  background-color: var(--bg-surface-hover) !important;
+  box-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.6),
+    0 3px 8px rgba(0, 0, 0, 0.45) !important;
+}
+.tabs__tab[data-selected="true"] {
+  color: var(--text-primary) !important;
+  font-weight: 600;
+}
+
 /* ═══ Login error jiggle ═══
    Auth failures shake the login card (macOS-password-dialog style) instead
    of any page refresh; the Alert below the fields carries the reason. */
