@@ -52,7 +52,7 @@ export default function ScansPage() {
     <Shell active="/scans">
       <PageHeader title="Scans" subtitle="Scan history — agent marks completed on next heartbeat" />
       <Content>
-        <Card padding="p-0" actions={<Button variant="ghost" size="sm" onClick={loadScans}>Refresh</Button>}>
+        <Card padding="p-0" actions={<Button variant="secondary" size="sm" onClick={loadScans}>Refresh</Button>}>
           {scansLoading ? <div className="p-4 space-y-2">{[...Array(3)].map((_, i) => <Skeleton key={i} />)}</div>
           : scansError ? <div className="p-4 text-center space-y-2"><div className="text-xs text-danger">{scansError}</div><Button variant="secondary" onClick={loadScans}>Retry</Button></div>
           : scans.length === 0 ? <EmptyState title="No scans yet" description="Scan history appears here after agents complete their first scan cycle." />

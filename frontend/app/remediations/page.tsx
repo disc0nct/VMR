@@ -81,8 +81,13 @@ export default function RemediationsPage() {
   const [rejectTarget, setRejectTarget] = useState<any | null>(null);
   const [rejectReason, setRejectReason] = useState("");
 
-  const load = useCallback(async () => {
+  const [refreshing, setRefreshing] = useState(false);
+
+  const load = useCallback(async (manual = false) => {
     setLoadError("");
+    // Manual refreshes get visible feedback (button spinner); the 10s
+    // auto-refresh and initial mount pass through silently.
+    if (manual) setRefreshing(true);
     try {
       const [t, d, f] = await Promise.all([
         fetch(`${API}/remediations`, { headers: { Authorization: `Bearer ${tok()}` } }).then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); }),
@@ -100,6 +105,7 @@ export default function RemediationsPage() {
     } catch {}
     setAutoRemLoading(false);
     setLoading(false);
+    setRefreshing(false);
   }, []);
 
   useEffect(() => {
@@ -320,7 +326,7 @@ export default function RemediationsPage() {
                   </Switch.Content>
                 </Switch>
               </span>
-              <Button variant="secondary" size="sm" onClick={load}>Refresh</Button>
+              <Button variant="secondary" size="sm" loading={refreshing} onClick={() => load(true)}>Refresh</Button>
             </div>
           }
         >
