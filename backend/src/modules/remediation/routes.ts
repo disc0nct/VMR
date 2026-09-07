@@ -849,7 +849,7 @@ remediationRouter.post('/:id/verify', async (req, res) => {
     //   2. exit 0/3010 on top of that.
     // A 3010 (reboot required) verifies with rebootRequired=true: the KB is
     // registered in the QFE database, only the servicing restart is pending.
-    if (task.action === 'patch_install' && parsedParams.kb) {
+    if ((task.action === 'patch_install' || task.action === 'wua_update') && parsedParams.kb) {
       const rj = parseJsonField(task.resultJson) || {};
       const exit = Number(rj.exitCode);
       const kb = String(parsedParams.kb);
