@@ -318,8 +318,14 @@ a, input, select, textarea {
 }
 
 /* Logout row: plain <button> (not a ListBox item), so it opts into the SAME
-   hover/active/focus treatment as the nav items above. */
+   box metrics + hover/active/focus treatment as the nav items above:
+   min-height 36px, 8px inline padding (the wrapping p-1 mirrors the ListBox
+   gutter), 8px radius. */
 #logout-row {
+  min-height: 36px;
+  padding-inline: 8px;
+  display: flex;
+  align-items: center;
   transition: color 120ms ease, background-color 120ms ease !important;
   transform: none !important;
   border-radius: 8px;

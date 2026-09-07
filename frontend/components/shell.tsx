@@ -232,18 +232,20 @@ export function Shell({ children, active }: { children: React.ReactNode; active:
             </ListBox>
           )}
           {user && (
-            <button
-              id="logout-row"
-              onClick={handleLogout}
-              title={collapsed ? "Log out" : undefined}
-              aria-label="Log out"
-              className="vmr-nav-row rounded-md py-[7px] text-[13px] w-full text-[var(--text-sidebar)]"
-            >
-              <span className="nav-item-inner flex items-center gap-2.5">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="shrink-0"><path strokeLinecap="round" strokeLinejoin="round" d="M15 12H3m0 0l4-4m-4 4l4 4m10 5h3a2 2 0 002-2V7a2 2 0 00-2-2h-3"/></svg>
-                <span className="nav-label">Log out</span>
-              </span>
-            </button>
+            <div className="p-1 w-full">
+              <button
+                id="logout-row"
+                onClick={handleLogout}
+                title={collapsed ? "Log out" : undefined}
+                aria-label="Log out"
+                className="vmr-nav-row rounded-md py-[7px] text-[13px] w-full text-[var(--text-sidebar)]"
+              >
+                <span className="nav-item-inner flex items-center gap-2.5">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="shrink-0"><path strokeLinecap="round" strokeLinejoin="round" d="M15 12H3m0 0l4-4m-4 4l4 4m10 5h3a2 2 0 002-2V7a2 2 0 00-2-2h-3"/></svg>
+                  <span className="nav-label">Log out</span>
+                </span>
+              </button>
+            </div>
           )}
         </div>
       </aside>
