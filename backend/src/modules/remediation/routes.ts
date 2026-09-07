@@ -16,7 +16,7 @@ import { capArray } from '../../lib/cap.js';
 
 export const remediationRouter = Router();
 
-// Device group — DB first (no hardcoded map as primary)
+// Device group â€” DB first (no hardcoded map as primary)
 async function getDeviceGroup(deviceId: string): Promise<string> {
   const dbOk = await isDbAvailable();
   if (dbOk) {
@@ -33,8 +33,8 @@ export type TaskStatus = 'pending_approval'|'scheduled'|'dispatched'|'executing'
 // Command-injection guard: remediation params are interpolated by the agent
 // into PowerShell -Command / sh -c. Server-side allow-lists for the params
 // that end up in shell command lines (the agent is NOT changed):
-//   patch_install.kb → bare KB number, optional kb/KB prefix
-//   pkg / name / targetVersion → package-name characters only
+//   patch_install.kb â†’ bare KB number, optional kb/KB prefix
+//   pkg / name / targetVersion â†’ package-name characters only
 // Everything else stays permissive this round (agent treats those as data).
 const SAFE_PKG_RE = /^[A-Za-z0-9._+-]+$/;
 const SAFE_KB_RE = /^(kb)?\d+$/i;
@@ -42,7 +42,7 @@ const SAFE_KB_RE = /^(kb)?\d+$/i;
 const createSchema = z.object({
   deviceId: z.string(),
   findingId: z.string().optional(),
-  action: z.enum(['patch_install','pkg_update','software_remove','service_disable','registry_set','firewall_rule','config_hardening','script_run_sandboxed']),
+  action: z.enum(['patch_install','pkg_update','software_remove','service_disable','registry_set','firewall_rule','config_hardening','script_run_sandboxed','wua_update']),
   params: z.record(z.any()),
   dryRun: z.boolean().optional(),
 }).superRefine((val, ctx) => {
@@ -66,7 +66,7 @@ function hashPayload(params: any): string {
 }
 
 // Body type guard for approve/schedule/result/rollback: listed string fields must be
-// strings, listed number fields finite numbers (NaN → 400, fixes spurious 423 from
+// strings, listed number fields finite numbers (NaN â†’ 400, fixes spurious 423 from
 // Number(NaN) freeDiskMb failing precheck instead), force/flags booleans. Unknown
 // extra fields are ignored (approve legitimately carries finding/kev hints).
 function validateBody(body: any, spec: { strings?: string[]; numbers?: string[]; booleans?: string[]; objects?: string[] }): string | null {
@@ -174,12 +174,12 @@ remediationRouter.post('/', async (req, res) => {
     }
   }
   const payloadHash = hashPayload(params);
-  const signature = signCommand(payloadHash); // real Ed25519 — agent can verify against server pubkey
+  const signature = signCommand(payloadHash); // real Ed25519 â€” agent can verify against server pubkey
   // KB catalog stamping: a patch_install with a cached .msu gets msuUrl +
   // msuSha256 baked into the signed params, so the agent can download and
   // `wusa <file> /quiet /norestart` it (bare `wusa /kb:` cannot INSTALL).
   // Fail closed: the agent REQUIRES msuSha256 on the download path, so a
-  // catalog entry without a sha256 is never stamped as msuUrl — the task
+  // catalog entry without a sha256 is never stamped as msuUrl â€” the task
   // falls back to the legacy install path and records why.
   if (action === 'patch_install' && params?.kb) {
     try {
@@ -195,7 +195,7 @@ remediationRouter.post('/', async (req, res) => {
           params.msuSkipped = 'catalog entry missing sha256';
         }
       }
-    } catch { /* catalog unavailable — legacy fallback path still applies */ }
+    } catch { /* catalog unavailable â€” legacy fallback path still applies */ }
   }
   const data = await withDb(async () => {
     const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
@@ -234,7 +234,7 @@ remediationRouter.post('/', async (req, res) => {
       updatedAt: new Date().toISOString(),
     };
     (remediationRouter as any).memoryTasks.push(task);
-    // Cap the fallback store (oldest dropped) — bounded memory during DB outage
+    // Cap the fallback store (oldest dropped) â€” bounded memory during DB outage
     capArray((remediationRouter as any).memoryTasks);
     dispatch('remediation.created', { task });
     audit('remediation.created', task.id, { action, deviceId, signed: true });
@@ -258,10 +258,10 @@ export async function approveTaskById(id: string, user: any, body: any, headers:
   // Explicit body/header echoes (approverId/actorId/X-Actor-Id/X-User-Id) are
   // accepted only when they match that identity (dashboard compat); anything
   // else is rejected so one session cannot mint approvals as another human and
-  // stuff the KEV two-approval quorum. Anonymous callers get 401 — never a
+  // stuff the KEV two-approval quorum. Anonymous callers get 401 â€” never a
   // generated id (audit traceability). Separation of duties: RemediationTask has
   // no creator/actor column in either prisma schema, so creator!==approver cannot
-  // be checked; instead the quorum requires distinct authenticated identities —
+  // be checked; instead the quorum requires distinct authenticated identities â€”
   // re-approving as the same actor is an idempotent no-op (duplicate:true) that
   // never advances the quorum. Residual gap: the task creator is not recorded, so
   // a creator CAN supply the first approval; closing that needs a schema-owned
@@ -272,7 +272,7 @@ export async function approveTaskById(id: string, user: any, body: any, headers:
   const claimedRaw = req.body?.approverId || req.body?.actorId || req.headers['x-actor-id'] || req.headers['x-user-id'];
   const claimed = typeof claimedRaw === 'string' && claimedRaw.trim() ? claimedRaw.trim() : '';
   if (claimed && claimed !== jwtActor) {
-    throw { status: 409, error: 'approverId must match the authenticated user — a second human must approve with their own credentials' };
+    throw { status: 409, error: 'approverId must match the authenticated user â€” a second human must approve with their own credentials' };
   }
   const approverId = jwtActor;
 
@@ -283,7 +283,7 @@ export async function approveTaskById(id: string, user: any, body: any, headers:
   if (!existingApprovals.length && task.approvalId) existingApprovals = [String(task.approvalId)];
 
   // Idempotent duplicate approver check: if already approved by this actor, return current state.
-  // This doubles as quorum protection — the same identity can never count twice toward two approvals.
+  // This doubles as quorum protection â€” the same identity can never count twice toward two approvals.
   if (existingApprovals.includes(approverId)) {
     // still audit for traceability but not duplicate count?
     audit('remediation.approved_duplicate', task.id, { approverId, approvals: existingApprovals }, { status: task.status });
@@ -354,8 +354,8 @@ export async function approveTaskById(id: string, user: any, body: any, headers:
   await audit('remediation.approved', task.id, { approverId: actorForAudit, approvals: evaluated.approvals, requiresTwo: evaluated.needsTwo, newStatus }, { status: 'pending_approval', approvals: existingApprovals });
   dispatch('remediation.approved', { task: updated, approverId: actorForAudit, approvals: evaluated.approvals });
   const msg = evaluated.needsTwo && newStatus === 'pending_approval'
-    ? `Approved by ${approverId} (1/2) — awaiting second approval for KEV`
-    : 'Approved — waits for maintenance window dispatch or immediate';
+    ? `Approved by ${approverId} (1/2) â€” awaiting second approval for KEV`
+    : 'Approved â€” waits for maintenance window dispatch or immediate';
   return ({ task: updated, approvals: evaluated.approvals, message: msg, requiresTwo: evaluated.needsTwo });
 }
 
@@ -368,8 +368,8 @@ remediationRouter.post('/:id/approve', async (req, res) => {
 });
 
 // Reject a pending remediation task (Operator+ via the global WRITE_ROLES gate).
-// Terminal state: a rejected task cannot be approved, scheduled, or re-rejected —
-// create a fresh task instead. The reason is mandatory (≥5 chars, mirrors the
+// Terminal state: a rejected task cannot be approved, scheduled, or re-rejected â€”
+// create a fresh task instead. The reason is mandatory (â‰¥5 chars, mirrors the
 // dismissed-finding bar) and lands in resultJson + the hash-chained audit.
 export async function rejectTaskById(id: string, user: any, body: any) {
   // Shared reject core: identical rules for the single route and bulk ops.
@@ -392,7 +392,7 @@ export async function rejectTaskById(id: string, user: any, body: any) {
   const updated = await updateTask(task.id, where, { status: 'rejected' as TaskStatus, resultJson: newResult });
   await audit('remediation.rejected', task.id, { rejectedBy: jwtActor, reason }, { status: 'pending_approval' });
   dispatch('remediation.rejected', { task: updated, rejectedBy: jwtActor, reason });
-  return ({ task: updated, message: `Rejected by ${jwtActor} — task is closed; create a new task if needed later` });
+  return ({ task: updated, message: `Rejected by ${jwtActor} â€” task is closed; create a new task if needed later` });
 }
 
 remediationRouter.post('/:id/reject', async (req, res) => {
@@ -530,7 +530,7 @@ remediationRouter.post('/:id/schedule', async (req, res) => {
     } catch {
       // Real DB error (not fallback mode): fail closed with 503 instead of
       // treating it as no-policy-allowed (which would dispatch outside a window).
-      return res.status(503).json({ error: 'Policy store unavailable — cannot evaluate maintenance window' });
+      return res.status(503).json({ error: 'Policy store unavailable â€” cannot evaluate maintenance window' });
     }
   } else {
     try { const pm: any = await import('../policy/routes.js'); policies = (pm.policies || []).filter((p: any) => p.type === 'maintenance_window'); } catch {}
@@ -616,7 +616,7 @@ remediationRouter.post('/:id/result', async (req, res) => {
   if (bodyErr) return res.status(400).json({ error: bodyErr });
   if (typeof req.body?.exitCode !== 'number' || !Number.isFinite(req.body.exitCode)) return res.status(400).json({ error: 'exitCode must be a finite number' });
   // Attestation shape: devices hold RSA certs (not Ed25519 keys), so an agent
-  // attestation can never be cryptographically verified here — accept only a
+  // attestation can never be cryptographically verified here â€” accept only a
   // well-formed server-style sig or empty, and record provenance explicitly below.
   const rawSig: unknown = req.body?.attestationSig;
   const sentSig = typeof rawSig === 'string' ? rawSig : '';
@@ -624,7 +624,7 @@ remediationRouter.post('/:id/result', async (req, res) => {
     return res.status(400).json({ error: 'attestationSig must be empty or match /^ed25519:[A-Za-z0-9_-]+$/' });
   }
   // Agent self-update results: not remediation tasks (the gate already
-  // identity-checked the device embedded in the id) — record the outcome in
+  // identity-checked the device embedded in the id) â€” record the outcome in
   // the audit chain and acknowledge, without touching remediation tables.
   const selfUpdate = /^selfupdate-(.+)-(\d+)$/.exec(req.params.id);
   if (selfUpdate) {
@@ -636,7 +636,7 @@ remediationRouter.post('/:id/result', async (req, res) => {
   if (!found) return res.status(404).json({ error: 'Not found' });
   const { task, where } = found;
   const { exitCode, stdout, preHash, postHash, attestationSig } = req.body;
-  // Correct preHash = sha256(JSON(preState)) — not action string (F05 fix)
+  // Correct preHash = sha256(JSON(preState)) â€” not action string (F05 fix)
   const parsedRollback: any = parseJsonField(task.rollbackJson);
   const parsedParams: any = parseJsonField(task.paramsJson);
   const preState = parsedRollback?.preState || parsedParams || {};
@@ -644,7 +644,7 @@ remediationRouter.post('/:id/result', async (req, res) => {
   const finalPreHash = correctPreHash;
   const finalPostHash = postHash || ('sha256:' + crypto.createHash('sha256').update(stdout ? String(stdout) : JSON.stringify({ exitCode })).digest('hex').slice(0, 32));
   // Provenance for honest UI display: 'agent' = agent-supplied sig (shape-checked
-  // only, NOT cryptographically verifiable — devices hold RSA certs);
+  // only, NOT cryptographically verifiable â€” devices hold RSA certs);
   // 'server' = server-signed fallback over the hash pair (same Ed25519 command
   // key, verifiable via the server pubkey); 'none' = failed result with no agent
   // sig (nothing to certify), or server signing unavailable.
@@ -670,7 +670,7 @@ remediationRouter.post('/:id/result', async (req, res) => {
     finalSig = attestationSig;
   }
   const resultJson: any = { exitCode, stdout, preHash: finalPreHash, postHash: finalPostHash, attestationSig: finalSig, attestation, receivedAt: new Date().toISOString() };
-  // wusa exit 3010 = installed + reboot required — a SUCCESS for OS patching
+  // wusa exit 3010 = installed + reboot required â€” a SUCCESS for OS patching
   // (auto-rebooting fleet hosts is not the platform's call; operators reboot).
   const rebootRequired = exitCode === 3010;
   const status = (exitCode === 0 || rebootRequired) ? 'success' : 'failed';
@@ -692,7 +692,7 @@ remediationRouter.post('/:id/result', async (req, res) => {
       }
     } catch {}
   }
-  // uninstall_agent confirmed: the agent self-uninstalled — remove the device row now
+  // uninstall_agent confirmed: the agent self-uninstalled â€” remove the device row now
   // (Prisma cascade drops agent/software/findings/scans/tasks). A failed uninstall
   // leaves the device in place so the operator can retry or force-delete.
   if (task.action === 'uninstall_agent' && status === 'success') {
@@ -730,7 +730,7 @@ remediationRouter.post('/:id/rollback', async (req, res) => {
   const parsedRollback: any = parseJsonField(task.rollbackJson);
   const parsedParams: any = parseJsonField(task.paramsJson);
   if (!parsedRollback?.preState) {
-    return res.status(422).json({ error: 'No preState snapshot for rollback — cannot invert without baseline' });
+    return res.status(422).json({ error: 'No preState snapshot for rollback â€” cannot invert without baseline' });
   }
   const pre = parsedRollback.preState;
   const rollbackJson = {
@@ -787,7 +787,7 @@ remediationRouter.post('/:id/rollback', async (req, res) => {
         updatedAt: new Date().toISOString(),
       };
       (remediationRouter as any).memoryTasks.push(rollbackTask);
-      // Cap the fallback store (oldest dropped) — bounded memory during DB outage
+      // Cap the fallback store (oldest dropped) â€” bounded memory during DB outage
       capArray((remediationRouter as any).memoryTasks);
     }
   } else {
@@ -808,7 +808,7 @@ remediationRouter.post('/:id/rollback', async (req, res) => {
       updatedAt: new Date().toISOString(),
     };
     (remediationRouter as any).memoryTasks.push(rollbackTask);
-    // Cap the fallback store (oldest dropped) — bounded memory during DB outage
+    // Cap the fallback store (oldest dropped) â€” bounded memory during DB outage
     capArray((remediationRouter as any).memoryTasks);
   }
   // Push rollback command to agent (real-time)
@@ -821,7 +821,7 @@ remediationRouter.post('/:id/rollback', async (req, res) => {
   res.json({ task: updated, rollbackTask, inverse });
 });
 
-// Verification: re-correlate the device's software against the fixed CVE — real check, not stub (F08)
+// Verification: re-correlate the device's software against the fixed CVE â€” real check, not stub (F08)
 // Uses semantic version compare via version.ts isVersionLess, handles fixedVersion, and software-removed case
 remediationRouter.post('/:id/verify', async (req, res) => {
   const found = await loadTask(req.params.id);
@@ -841,11 +841,11 @@ remediationRouter.post('/:id/verify', async (req, res) => {
     evidence.cve = finding.vulnerability.cveId;
     const parsedParams = parseJsonField(task.paramsJson) || {};
     // KB patch_install verification: OS KB tasks have no Software row to
-    // re-correlate. The wusa exit code alone is the INSTALLER'S claim — a
+    // re-correlate. The wusa exit code alone is the INSTALLER'S claim â€” a
     // superseded / not-applicable package exits 0 while installing nothing,
     // which produced false "Verified" states in the field. Two-layer rule:
     //   1. agent device-truth postcheck (kbPresent=true in result stdout,
-    //      added by the agent's Get-HotFix probe) — required;
+    //      added by the agent's Get-HotFix probe) â€” required;
     //   2. exit 0/3010 on top of that.
     // A 3010 (reboot required) verifies with rebootRequired=true: the KB is
     // registered in the QFE database, only the servicing restart is pending.
@@ -862,7 +862,7 @@ remediationRouter.post('/:id/verify', async (req, res) => {
       const kbPresent = m ? m[1].toLowerCase() === 'true' : null;
       evidence.kbPresent = kbPresent;
       if (kbPresent === false) {
-        // Installer claimed success but the KB is not on the machine — never Verified.
+        // Installer claimed success but the KB is not on the machine â€” never Verified.
         return { verified: false, finding: findingRecord };
       }
       if ((exit === 0 || exit === 3010) && kbPresent === true) {
@@ -878,7 +878,7 @@ remediationRouter.post('/:id/verify', async (req, res) => {
       // Finding flip coherence: the finding only flips to verified_fixed when
       // the installed KB actually targets this CVE (MSRC lookup). An unrelated
       // lightweight KB proving the deployment path must NOT "fix" an unrelated
-      // CVE — that would recreate the reporting mismatch this check exists for.
+      // CVE â€” that would recreate the reporting mismatch this check exists for.
       if (verified) {
         try {
           const { lookupKbsCached } = await import('../intel/kb-lookup.js');
@@ -894,14 +894,14 @@ remediationRouter.post('/:id/verify', async (req, res) => {
     }
     const targetVersion = parsedParams.targetVersion || finding.vulnerability.fixedVersion;
     const pkgName: string = parsedParams.pkg || parsedParams.name || '';
-    // Check current software version on device — semantic compare, EXACT name
+    // Check current software version on device â€” semantic compare, EXACT name
     // match. A `contains` query here matched lxqt-sudo for a sudo task and
     // "proved" a genuine fix had failed; see lib/auto-verify.ts.
     let sw: any = null;
     if (pkgName) {
       sw = await pickSoftwareRow(task.deviceId, pkgName);
     } else {
-      // No pkg hint — try to infer from finding evidence
+      // No pkg hint â€” try to infer from finding evidence
       const evJson = parseJsonField(finding.evidenceJson) || {};
       const evName = evJson.software?.name || evJson.pkg || '';
       if (evName) sw = await pickSoftwareRow(task.deviceId, evName);
@@ -910,7 +910,7 @@ remediationRouter.post('/:id/verify', async (req, res) => {
     const evidenceSoftwareName: string | null = evidenceJson.software?.name || evidenceJson.pkg || evidenceJson.softwareName || null;
 
     if (!sw) {
-      // Software not found → verified_fixed only if evidenceJson.software.name removed (F08 spec)
+      // Software not found â†’ verified_fixed only if evidenceJson.software.name removed (F08 spec)
       if (evidenceSoftwareName) {
         // Check if evidence software is indeed gone (confirm with second lookup if pkg differs)
         if (evidenceSoftwareName.toLowerCase() === pkgName.toLowerCase() || !pkgName) {
@@ -991,7 +991,7 @@ remediationRouter.post('/:id/verify', async (req, res) => {
   const finalStatus = verified ? 'verified' : 'failed';
   const updated = await updateTask(task.id, where, { status: finalStatus, resultJson: { ...(parseJsonField(task.resultJson) || task.resultJson || {}), verification: evidence, verified } });
 
-  // Evidence bundle — store pre.json/post.json/diff.json with preHash/postHash/changed/verified + S3 put (F08)
+  // Evidence bundle â€” store pre.json/post.json/diff.json with preHash/postHash/changed/verified + S3 put (F08)
   try {
     const ev: any = await import('../report/evidence.js');
     const preState = parseJsonField(task.rollbackJson)?.preState || parseJsonField(task.paramsJson) || {};
@@ -1022,7 +1022,7 @@ remediationRouter.post('/:id/verify', async (req, res) => {
     console.warn('[verify] evidence store failed', String(e).slice(0,120));
   }
   audit(verified ? 'remediation.verified' : 'remediation.verify_failed', task.id, evidence);
-  // ComplianceReport persistence on each verify (Task 8 F11 §22) + nightly cron in report/routes.ts
+  // ComplianceReport persistence on each verify (Task 8 F11 Â§22) + nightly cron in report/routes.ts
   try {
     const { persistComplianceSnapshot } = await import('../report/routes.js');
     // Persist 30d snapshot on every verify (best-effort, no await blocking response if DB down)

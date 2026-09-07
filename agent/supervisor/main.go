@@ -49,7 +49,8 @@ var allowList = map[string]bool{
 	"patch_install": true, "pkg_update": true, "software_remove": true, "service_disable": true,
 	"registry_set": true, "firewall_rule": true, "config_hardening": true, "script_run_sandboxed": true,
 	"run_scan": true,
-	"precheck": true, "postcheck": true, "rollback": true,
+	"wua_update": true, // Windows-Update-Agent install path (edition-safe fallback for EOL hosts)
+	"precheck":   true, "postcheck": true, "rollback": true,
 	"uninstall_agent": true, // operator-initiated device removal: report, self-uninstall, exit
 	"self_update":     true, // agent binary self-update: server pushes {binaryUrl, sha256}; staged swap via svc reinstall
 }
@@ -1485,12 +1486,43 @@ func wusaExitCode(code int) (int, string) {
 }
 
 // kbPostcheck applies the shared device-truth check after any wusa run:
+// on failure it retries via DISM (wusa dies with WU_E_NOT_SUPPORTED on EOL
+// builds whose WU agent is dead — DISM/CBS works offline), and DISM Error 50
+// ("request not supported") is the known MSU-container quirk fixed by
+// extracting the inner .cab. On success/final-failure it probes Get-HotFix:
 // exit 0/3010 only counts as success if the KB is actually present in the
-// QFE database (Get-HotFix). A superseded / not-applicable / deferred
-// package exits 0 while installing NOTHING — without this probe the
-// platform would report "Verified" for a patch that never landed (the
-// exact mismatch observed in the field). Pure passthrough on failure codes.
-func kbPostcheck(out string, code int, kb string) (string, int) {
+// QFE database. A superseded / not-applicable / deferred package exits 0
+// while installing NOTHING — without this probe the platform would report
+// "Verified" for a patch that never landed (mismatch observed in the field).
+func kbPostcheck(out string, code int, kb string, dataDir string) (string, int) {
+	if code != 0 && code != 3010 {
+		// wusa failed: retry with DISM on the same staged MSU. On EOL builds
+		// the WU agent inside wusa is dead (WU_E_NOT_SUPPORTED / 0x80240017)
+		// while CBS+DISM work fully offline. Also covers generic wusa breakage.
+		msu := filepath.Join(dataDir, fmt.Sprintf("kb-%s.msu", strings.TrimPrefix(strings.ToLower(kb), "kb")))
+		if _, statErr := os.Stat(msu); statErr == nil {
+			log.Printf("patch_install: wusa exit %d — DISM fallback for %s", code, msu)
+			dOut, dCode := runCmd(30*time.Minute, "dism", "/online", "/add-package", "/packagepath:"+msu, "/quiet", "/norestart")
+			out = out + "\n--- DISM msu fallback ---\n" + dOut
+			code = dCode
+			if dCode != 0 && strings.Contains(dOut, "Error: 50") {
+				// DISM 10240-era can reject newer MSU containers ("request is
+				// not supported") — extract the inner .cab and add that instead.
+				log.Printf("patch_install: DISM Error 50 (MSU container) — extracting inner cab")
+				cabDir := filepath.Join(dataDir, "kb-cab-"+strings.TrimPrefix(strings.ToLower(kb), "kb"))
+				_ = os.MkdirAll(cabDir, 0700)
+				eOut, eCode := runCmd(5*time.Minute, "expand", msu, "-F:*", cabDir)
+				out = out + "\n--- expand msu ---\n" + eOut
+				if eCode == 0 {
+					if cab := findInnerCab(cabDir); cab != "" {
+						cOut, cCode := runCmd(30*time.Minute, "dism", "/online", "/add-package", "/packagepath:"+cab, "/quiet", "/norestart")
+						out = out + "\n--- DISM cab fallback ---\n" + cOut
+						code = cCode
+					}
+				}
+			}
+		}
+	}
 	if code != 0 && code != 3010 {
 		return out, code
 	}
@@ -1507,6 +1539,28 @@ func kbPostcheck(out string, code int, kb string) (string, int) {
 	}
 	log.Printf("patch_install: wusa exit %d but KB %s absent from Get-HotFix — reporting install failure", code, id)
 	return out, 1
+}
+
+// findInnerCab picks the installable .cab from an extracted MSU: the largest
+// KB-named cab (skips WSUSSCAN.cab, the scan-only stub). Empty when none.
+func findInnerCab(dir string) string {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return ""
+	}
+	best := ""
+	bestSize := int64(-1)
+	for _, e := range entries {
+		name := strings.ToLower(e.Name())
+		if e.IsDir() || !strings.HasSuffix(name, ".cab") || strings.Contains(name, "wsusscan") {
+			continue
+		}
+		if st, serr := e.Info(); serr == nil && st.Size() > bestSize {
+			bestSize = st.Size()
+			best = filepath.Join(dir, e.Name())
+		}
+	}
+	return best
 }
 
 // cleanKbId normalizes a KB reference to the bare digit form Get-HotFix -Id
@@ -1573,14 +1627,14 @@ func execWindows(dataDir string, action, pkg, kb, name, svc, regKey, regValue, r
 		}
 		if msuPath != "" {
 			out, code := runWusaFile(msuPath)
-			return kbPostcheck(out, code, kb)
+			return kbPostcheck(out, code, kb, dataDir)
 		}
 		if msuURL != "" {
 			if derr := downloadAndVerifyMsu(dataDir, kb, msuURL, shaHex); derr != nil {
 				return fmt.Sprintf("patch_install via msuUrl failed: %v — KB %s not installed", derr, kb), 1
 			}
 			out, code := runWusaFile(filepath.Join(dataDir, fmt.Sprintf("kb-%s.msu", strings.TrimPrefix(strings.ToLower(kb), "kb"))))
-			return kbPostcheck(out, code, kb)
+			return kbPostcheck(out, code, kb, dataDir)
 		}
 		// Legacy fallbacks for tasks without msu params (older servers).
 		out, code := runCmd(30*time.Minute, "powershell", "-NoProfile", "-Command",
@@ -1597,7 +1651,83 @@ func execWindows(dataDir string, action, pkg, kb, name, svc, regKey, regValue, r
 			out = out + "\n" + out2
 			code = code2
 		}
-		return kbPostcheck(out, code, kb)
+		return kbPostcheck(out, code, kb, dataDir)
+	case "wua_update":
+		// Windows-Update-Agent install: drives the same COM API the OS itself
+		// uses (Microsoft.Update.Session). This is the path for hosts where
+		// offline MSUs do not apply (edition-scoped/EOL catalogs): the WU
+		// service knows what is actually applicable to THIS image. Windows only.
+		// Feature upgrades (e.g. "Feature update to Windows 10 20H2") are
+		// EXCLUDED unless params.allowUpgrades=true: they need the full setup
+		// container and fail inside the simple COM installer.
+		if runtime.GOOS != "windows" {
+			return "wua_update requires windows", 1
+		}
+		targetKB, _ := params["kb"].(string)
+		allowUpgrades, _ := params["allowUpgrades"].(bool)
+		// NOTE: the WUA search criteria language has no KB filter operator
+		// (KBArticleIDs contains -> WU_E_INVALIDCRITERIA 0x80240032), so the
+		// KB match is applied client-side in the PowerShell loop below.
+		search := "IsInstalled=0 and IsHidden=0"
+		kbFilter := ""
+		if t := cleanKbId(targetKB); t != "" {
+			kbFilter = t
+		}
+		upgradeFilter := "-and -not ($u.BrowseOnly)"
+		if allowUpgrades {
+			upgradeFilter = ""
+		}
+		ps := fmt.Sprintf("$ErrorActionPreference = 'Stop'\n"+
+			"$session = New-Object -ComObject Microsoft.Update.Session\n"+
+			"$searcher = $session.CreateUpdateSearcher()\n"+
+			"$res = $searcher.Search(\"%s\")\n"+
+			"Write-Host (\"found: \" + $res.Updates.Count)\n"+
+			"$coll = New-Object -ComObject Microsoft.Update.UpdateColl\n"+
+			"$kbFilter = \"%s\"\n"+
+			"for ($i=0; $i -lt $res.Updates.Count; $i++) {\n"+
+			"  $u = $res.Updates.Item($i)\n"+
+			"  $isUpgrade = ($u.Categories | Where-Object { $_.Name -eq 'Upgrades' }) -ne $null\n"+
+			"  if ($isUpgrade %s) { Write-Host (\"skipped (feature upgrade): \" + $u.Title); continue }\n"+
+			"  if ($kbFilter) {\n"+
+			"    $kbHit = $false\n"+
+			"    foreach ($kb in $u.KBArticleIDs) { if ($kb -eq $kbFilter) { $kbHit = $true } }\n"+
+			"    if (-not $kbHit) { Write-Host (\"skipped (KB mismatch): \" + $u.Title); continue }\n"+
+			"  }\n"+
+			"  if (-not $u.EulaAccepted) { $u.AcceptEula() | Out-Null }\n"+
+			"  $coll.Add($u) | Out-Null\n"+
+			"  Write-Host (\"queued: \" + $u.Title)\n"+
+			"}\n"+
+			"Write-Host (\"queued count: \" + $coll.Count)\n"+
+			"if ($coll.Count -eq 0) { Write-Host 'wua_no_applicable'; exit 7 }\n"+
+			"$installer = $session.CreateUpdateInstaller()\n"+
+			"$installer.Updates = $coll\n"+
+			"$res2 = $installer.Install()\n"+
+			"Write-Host (\"wua_result: \" + $res2.ResultCode + \" rebootRequired: \" + $res2.RebootRequired)\n"+
+			"for ($i=0; $i -lt $coll.Count; $i++) {\n"+
+			"  $r3 = $res2.GetUpdateResult($i)\n"+
+			"  Write-Host (\"item[$i]: rc=\" + $r3.ResultCode + \" hresult=0x\" + ('{0:X8}' -f $r3.HResult) + \" title=\" + $coll.Item($i).Title)\n"+
+			"}\n"+
+			"if ($res2.RebootRequired) { Write-Host 'wua_reboot_required' }\n"+
+			"if ($res2.ResultCode -ne 2 -and $res2.ResultCode -ne 3) { exit 1 }\n"+
+			"Write-Host 'wua_install_ok'\n", search, kbFilter, upgradeFilter)
+		std, code := runCmd(45*time.Minute, "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps)
+		// Defender signature updates (KB2267602 family) are NOT installable
+		// through the generic WUA COM installer — Microsoft Defender manages
+		// its own signatures (WU_E_MSP_UNEXPECTED 0x80246013, proven live).
+		// The owner-path is Update-MpSignature; when the requested KB is the
+		// sig family (or no KB given and WUA had nothing applicable), fall
+		// back to it before reporting failure.
+		if code != 0 {
+			isSigKb := cleanKbId(targetKB) == "2267602"
+			if isSigKb {
+				log.Printf("wua_update: WUA refused Defender sig (KB2267602) — falling back to Update-MpSignature")
+				sigOut, sigCode := runCmd(30*time.Minute, "powershell", "-NoProfile", "-Command",
+					"try { Update-MpSignature -UpdateSource MicrosoftUpdateServer -ErrorAction Stop; Write-Host 'sig_update_ok' } catch { Write-Host ('sig_update_failed: ' + $_.Exception.Message); exit 1 }\n"+
+						"(Get-MpComputerStatus).AntivirusSignatureVersion")
+				return std + "\n--- Update-MpSignature fallback ---\n" + sigOut, sigCode
+			}
+		}
+		return std, code
 	case "pkg_update", "software_remove":
 		if name == "" {
 			name = pkg
@@ -1875,10 +2005,18 @@ func heartbeat(cfg Config, deviceID string) (Config, bool) {
 			log.Printf("blocked action %s", cmd.Action)
 			continue
 		}
-		// REAL signature verification — fail closed
+		// In-flight dedup: the server can re-deliver a task on consecutive
+		// heartbeats before the first result lands (long-poll re-check races).
+		// Executing twice is harmful (double wusa/upgrade, double service
+		// churn), so skip ids already executing in this process lifetime.
+		if inFlightOrDone(cmd.ID) {
+			log.Printf("command %s already executed recently — skipping duplicate delivery", cmd.ID)
+			continue
+		}
+		// REAL signature verification - fail closed
 		if cfg.ServerPubKey != "" {
 			if !verifyCommand(cmd.PayloadHash, cmd.Signature, cfg.ServerPubKey) {
-				log.Printf("command %s signature INVALID — dropping", cmd.ID)
+				log.Printf("command %s signature INVALID - dropping", cmd.ID)
 				continue
 			}
 		} else if cmd.Action != "run_scan" {
@@ -1889,9 +2027,39 @@ func heartbeat(cfg Config, deviceID string) (Config, bool) {
 			continue
 		}
 		log.Printf("executing %s %v", cmd.Action, cmd.Params)
+		markExecuted(cmd.ID)
 		go execute(cfg, deviceID, cmd.Action, cmd.Params, cmd.ID)
 	}
 	return cfg, true
+}
+
+// seenCommands dedups task deliveries: an id goes in when its execution
+// STARTS and stays (results are idempotent per task id — the server only
+// accepts the first result, so re-execution is never useful). Bounded at
+// 4096 entries with FIFO eviction; a practical heartbeat-rate bound.
+var seenMu sync.Mutex
+var seenOrder []string
+var seenSet = map[string]bool{}
+
+func inFlightOrDone(id string) bool {
+	seenMu.Lock()
+	defer seenMu.Unlock()
+	return seenSet[id]
+}
+
+func markExecuted(id string) {
+	seenMu.Lock()
+	defer seenMu.Unlock()
+	if seenSet[id] {
+		return
+	}
+	seenSet[id] = true
+	seenOrder = append(seenOrder, id)
+	for len(seenOrder) > 4096 {
+		old := seenOrder[0]
+		seenOrder = seenOrder[1:]
+		delete(seenSet, old)
+	}
 }
 
 func enroll(cfg Config) (string, string, string, error) {

@@ -20,6 +20,7 @@ const ACTION_LABELS: Record<string, string> = {
   firewall_rule: "Firewall rule",
   config_hardening: "Harden configuration",
   script_run_sandboxed: "Run script (sandboxed)",
+  wua_update: "Windows Update install",
   rollback: "Rollback",
 };
 
