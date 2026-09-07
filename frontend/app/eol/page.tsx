@@ -76,6 +76,7 @@ export default function EolPage() {
   const [horizons, setHorizons] = useState<{ d90: any[]; d180: any[]; d365: any[] }>({ d90: [], d180: [], d365: [] });
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
+  const [refreshing, setRefreshing] = useState(false);
   const [stateFilter, setStateFilter] = useState("");
   const [modalDevice, setModalDevice] = useState<any | null>(null);
   const [toast, setToast] = useState("");
@@ -88,11 +89,12 @@ export default function EolPage() {
     if (st && EOL_STATES.includes(st)) setStateFilter((cur) => (cur === st ? cur : st));
   }, []);
 
-  const loadAll = useCallback(() => {
+  const loadAll = useCallback((manual = false) => {
     if (auth.loaded && !auth.user) return;
     setLoadError("");
+    if (manual) setRefreshing(true);
     let done = 0;
-    const finish = () => { done++; if (done >= 7) setLoading(false); };
+    const finish = () => { done++; if (done >= 7) { setLoading(false); setRefreshing(false); } };
     const markFail = () => setLoadError("Failed to load lifecycle data. Check the API and retry.");
     const H = authHeaders();
     // Exceptions 403 for Auditor/Viewer (backend: Analyst+ read) — auxiliary
@@ -362,7 +364,7 @@ export default function EolPage() {
               </Select.Popover>
             </Select>
             <Button variant="secondary" size="sm" onClick={exportCsv} disabled={loading || rows.length === 0} title="Download the inventory table as CSV">Export CSV</Button>
-            <Button variant="secondary" size="sm" onClick={() => { setLoading(true); loadAll(); }}>Refresh</Button>
+            <Button variant="secondary" size="sm" loading={refreshing} onClick={() => loadAll(true)}>Refresh</Button>
             </>
           }
         >

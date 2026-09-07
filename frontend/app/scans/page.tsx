@@ -13,8 +13,10 @@ export default function ScansPage() {
   const [scansLoading, setScansLoading] = useState(true);
   const [scansError, setScansError] = useState("");
   const [deviceMap, setDeviceMap] = useState<Record<string, string>>({});
+  const [refreshing, setRefreshing] = useState(false);
 
-  function loadScans() {
+  function loadScans(manual = false) {
+    if (manual) setRefreshing(true);
     setScansLoading(true);
     setScansError("");
     const t = localStorage.getItem("vmr_token");
@@ -26,7 +28,7 @@ export default function ScansPage() {
     }).then(d => {
       const list = d.scans || d.logs || [];
       setScans(Array.isArray(list) ? list : []);
-    }).catch(() => setScansError("Cannot reach API")).finally(() => setScansLoading(false));
+    }).catch(() => setScansError("Cannot reach API")).finally(() => { setScansLoading(false); setRefreshing(false); });
   }
 
   function loadDevices() {
@@ -52,9 +54,9 @@ export default function ScansPage() {
     <Shell active="/scans">
       <PageHeader title="Scans" subtitle="Scan history — agent marks completed on next heartbeat" />
       <Content>
-        <Card padding="p-0" actions={<Button variant="secondary" size="sm" onClick={loadScans}>Refresh</Button>}>
+        <Card padding="p-0" actions={<Button variant="secondary" size="sm" loading={refreshing} onClick={() => loadScans(true)}>Refresh</Button>}>
           {scansLoading ? <div className="p-4 space-y-2">{[...Array(3)].map((_, i) => <Skeleton key={i} />)}</div>
-          : scansError ? <div className="p-4 text-center space-y-2"><div className="text-xs text-danger">{scansError}</div><Button variant="secondary" onClick={loadScans}>Retry</Button></div>
+          : scansError ? <div className="p-4 text-center space-y-2"><div className="text-xs text-danger">{scansError}</div><Button variant="secondary" onClick={() => loadScans()}>Retry</Button></div>
           : scans.length === 0 ? <EmptyState title="No scans yet" description="Scan history appears here after agents complete their first scan cycle." />
           : (
           <div className="overflow-auto max-h-[300px]">

@@ -33,6 +33,7 @@ export default function DevicesPage() {
   const canDelete = can("delete_device");
   const [devices, setDevices] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(12);
   const [showEnroll, setShowEnroll] = useState(false);
@@ -48,13 +49,15 @@ export default function DevicesPage() {
       setTierFilter(normalizeTier(p.get("tier") || ""));
     } catch {}
   }, []);
-  function refresh() {
+  function refresh(manual = false) {
     setLoadError("");
+    if (manual) setRefreshing(true);
     const t = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
     fetch(`${API}/devices`, { headers: t ? { Authorization: `Bearer ${t}` } : {} })
       .then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
       .then(d => { setDevices(d.devices || []); setLoading(false); })
-      .catch(() => { setLoadError("Failed to load hosts. Check the API and retry."); setLoading(false); });
+      .catch(() => { setLoadError("Failed to load hosts. Check the API and retry."); setLoading(false); })
+      .finally(() => setRefreshing(false));
   }
   useEffect(() => {
     refresh();
@@ -106,7 +109,7 @@ export default function DevicesPage() {
             title="Hosts"
             actions={
               <div className="flex items-center gap-2">
-                <Button variant="secondary" size="sm" onClick={() => { setLoading(true); refresh(); }}>Refresh</Button>
+                <Button variant="secondary" size="sm" loading={refreshing} onClick={() => refresh(true)}>Refresh</Button>
                 <Button variant="primary" size="sm" onClick={() => setShowEnroll(s => !s)}>{showEnroll ? "Hide enrollment" : "＋ Enroll new host"}</Button>
               </div>
             }
@@ -164,7 +167,7 @@ export default function DevicesPage() {
                         <Table.Cell><span className="text-text-muted text-2xs whitespace-nowrap">{d.lastSeen ? new Date(d.lastSeen).toLocaleString() : "—"}</span></Table.Cell>
                         {canDelete && (
                           <Table.Cell>
-                            <DeleteDeviceButton deviceId={d.id} hostname={d.hostname} online={d.online} compact onDeleted={refresh} />
+                            <DeleteDeviceButton deviceId={d.id} hostname={d.hostname} online={d.online} compact onDeleted={() => refresh()} />
                           </Table.Cell>
                         )}
                       </Table.Row>

@@ -3,7 +3,7 @@ import { useEffect, useState, useCallback, useMemo, Suspense } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Shell, PageHeader, Content } from "../../components/shell";
-import { EmptyState } from "../../components/ui";
+import { EmptyState, Button as VmrButton } from "../../components/ui";
 import { humanStatus } from "../../components/format";
 import { useAuth } from "../../components/auth";
 import { useRole } from "../../components/rbac";
@@ -104,6 +104,7 @@ export default function FindingsPage() {  const auth = useAuth();
   const [findings, setFindings] = useState<any[]>([]);
   const [stats, setStats] = useState<any>(null);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [groups, setGroups] = useState<string[]>([]);
   const [devices, setDevices] = useState<any[]>([]);
   const [filters, setFilters] = useState<Filters>({ kev: false, riskMin: 0, group: "", q: "", status: "All" });
@@ -219,7 +220,8 @@ export default function FindingsPage() {  const auth = useAuth();
     setTimeout(() => setRemMsg(""), 8000);
   }
 
-  const fetchFindings = useCallback(async () => {
+  const fetchFindings = useCallback(async (manual = false) => {
+    if (manual) setRefreshing(true);
     setLoading(true);
     setFetchError("");
     const params = new URLSearchParams();
@@ -247,6 +249,7 @@ export default function FindingsPage() {  const auth = useAuth();
       setFetchError("Failed to load findings. Check the API and retry.");
     }
     setLoading(false);
+    setRefreshing(false);
   }, [filters]);
 
   useEffect(() => {
@@ -469,7 +472,7 @@ export default function FindingsPage() {  const auth = useAuth();
             <Card.Title className="text-xs font-semibold text-text-primary uppercase tracking-wide">Filters</Card.Title>
             <div className="flex items-center gap-2">
               <span className="mono text-2xs text-text-muted">KEV first · risk desc · SLA asc</span>
-              <Button variant="secondary" size="sm" onPress={fetchFindings}>Refresh</Button>
+              <VmrButton variant="secondary" size="sm" loading={refreshing} onPress={() => fetchFindings(true)}>Refresh</VmrButton>
             </div>
           </Card.Header>
           <Card.Content className="p-3">

@@ -311,7 +311,7 @@ export default function IntegrationsPage() {
           subtitle="Last 5 webhook / adapter deliveries — HMAC X-VMR-Signature sha256=HMAC(secret,rawBody), CEF when X-VMR-Format: CEF"
           actions={
             <div className="flex items-center gap-2">
-              <Button variant="secondary" onClick={fetchDispatches}>Refresh</Button>
+              <Button variant="secondary" size="sm" loading={dispatchLoading} onClick={fetchDispatches}>Refresh</Button>
               <Button variant="secondary" onClick={handleExportN8n}>n8n workflow export</Button>
             </div>
           }
