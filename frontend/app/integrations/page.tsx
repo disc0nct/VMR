@@ -172,15 +172,7 @@ export default function IntegrationsPage() {
     <Shell active="/integrations">
       <PageHeader
         title="Integrations"
-        subtitle="Hub — Greenbone • Wazuh/SIEM (CEF) • OCS • GLPI • Grafana • Tactical RMM — air-gapped stub when --profile lab-full not set"
-        actions={
-          <div className="flex items-center gap-2">
-            <Button variant="secondary" onClick={handleExportN8n}>Export n8n workflow</Button>
-            <span title={canDispatch ? "Send a CEF test event to the SIEM" : `Requires Operator role — you are ${roleLabel}`}>
-              <Button variant="secondary" disabled={!canDispatch} onClick={handleDispatchAll}>Test CEF Dispatch</Button>
-            </span>
-          </div>
-        }
+        subtitle="Hub — Greenbone · Wazuh/SIEM (CEF) · OCS · GLPI · Grafana · Tactical RMM — air-gapped stub when --profile lab-full not set"
       />
       <Content>
         <div className="mono text-2xs text-text-muted">Dispatch activity below is global across all providers — per-provider history is shown on each card.</div>
@@ -204,6 +196,12 @@ export default function IntegrationsPage() {
                   </ListBox>
                 </Select.Popover>
               </Select>
+            </div>
+            <div className="flex items-center gap-2 ml-auto">
+              <Button variant="secondary" size="sm" onClick={handleExportN8n}>Export n8n workflow</Button>
+              <span title={canDispatch ? "Send a CEF test event to the SIEM" : `Requires Operator role — you are ${roleLabel}`}>
+                <Button variant="secondary" size="sm" disabled={!canDispatch} onClick={handleDispatchAll}>Test CEF Dispatch</Button>
+              </span>
             </div>
           </div>
         )}

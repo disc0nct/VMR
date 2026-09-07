@@ -458,12 +458,6 @@ export default function FindingsPage() {  const auth = useAuth();
       <PageHeader
         title="Findings"
         subtitle={`Global queue — ${stats ? `${stats.total} total · ${stats.kevCount} KEV · ${stats.critical} critical · ${stats.overdue} overdue` : "loading"} ${overdueCount ? `· ${overdueCount} overdue now` : ""}`}
-        actions={
-          <div className="flex items-center gap-2">
-            <span className="mono text-2xs text-text-muted">KEV first • risk desc • SLA asc</span>
-            <Button variant="secondary" size="sm" onPress={fetchFindings}>Refresh</Button>
-          </div>
-        }
       />
       <Content>
         <Suspense fallback={null}>
@@ -471,6 +465,13 @@ export default function FindingsPage() {  const auth = useAuth();
         </Suspense>
         {/* Filters bar */}
         <Card>
+          <Card.Header className="flex flex-row flex-wrap items-center justify-between gap-3 px-4 pt-3 pb-2">
+            <Card.Title className="text-xs font-semibold text-text-primary uppercase tracking-wide">Filters</Card.Title>
+            <div className="flex items-center gap-2">
+              <span className="mono text-2xs text-text-muted">KEV first · risk desc · SLA asc</span>
+              <Button variant="secondary" size="sm" onPress={fetchFindings}>Refresh</Button>
+            </div>
+          </Card.Header>
           <Card.Content className="p-3">
           <div className="flex flex-wrap gap-x-4 gap-y-3 items-start">
             {/* Search CVE */}

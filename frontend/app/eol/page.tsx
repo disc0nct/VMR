@@ -266,12 +266,6 @@ export default function EolPage() {
       <PageHeader
         title="Lifecycle"
         subtitle="OS end-of-life posture — which hosts are past vendor support, what expires next, and which exceptions cover the gap"
-        actions={
-          <div className="flex items-center gap-2">
-            <Button variant="secondary" onClick={exportCsv} disabled={loading || rows.length === 0} title="Download the inventory table as CSV">Export CSV</Button>
-            <Button variant="secondary" onClick={() => { setLoading(true); loadAll(); }}>Refresh</Button>
-          </div>
-        }
       />
       <Content>
         {/* Feed freshness: null-safe — a 503/failed fetch renders nothing. */}
@@ -338,6 +332,7 @@ export default function EolPage() {
             : "Hosts at or near end of life, worst first"}
           padding="p-0"
           actions={
+            <>
             <Select
               value={stateFilter || "__all"}
               onChange={(v) => {
@@ -366,6 +361,9 @@ export default function EolPage() {
                 </ListBox>
               </Select.Popover>
             </Select>
+            <Button variant="secondary" size="sm" onClick={exportCsv} disabled={loading || rows.length === 0} title="Download the inventory table as CSV">Export CSV</Button>
+            <Button variant="secondary" size="sm" onClick={() => { setLoading(true); loadAll(); }}>Refresh</Button>
+            </>
           }
         >
           {loading ? (

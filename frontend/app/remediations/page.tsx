@@ -296,32 +296,34 @@ export default function RemediationsPage() {
       <PageHeader
         title="Remediations"
         subtitle="Operator queue - approve, dispatch, verify, roll back. Agents execute signed commands."
-        actions={
-          <div className="flex items-center gap-3 flex-wrap">
-            <span className="flex items-center gap-2" title={canAutoRem ? "Toggle global auto-remediation (also on Policies)" : `Requires SuperAdmin — you are ${role || "not signed in"}`}>
-              <span className="mono text-2xs uppercase tracking-wide text-text-muted">auto-remediation</span>
-              <Chip color={autoRem ? "success" : "default"} variant="soft" size="sm" className="font-mono text-2xs">{autoRemLoading ? "…" : autoRem ? "ON" : "OFF"}</Chip>
-              <Switch
-                isSelected={autoRem}
-                onChange={() => toggleAutoRem()}
-                isDisabled={autoRemLoading || !canAutoRem}
-                aria-label="Toggle auto-remediation"
-                size="sm"
-              >
-                <Switch.Content>
-                  <Switch.Control>
-                    <Switch.Thumb />
-                  </Switch.Control>
-                </Switch.Content>
-              </Switch>
-            </span>
-            <Button variant="secondary" onClick={load}>Refresh</Button>
-          </div>
-        }
       />
       {autoRemMsg && <div className="text-2xs text-text-secondary mb-1">{autoRemMsg}</div>}
       <Content>
-        <Card padding="p-3">
+        <Card padding="p-3"
+          title="Queue"
+          actions={
+            <div className="flex items-center gap-3 flex-wrap">
+              <span className="flex items-center gap-2" title={canAutoRem ? "Toggle global auto-remediation (also on Policies)" : `Requires SuperAdmin — you are ${role || "not signed in"}`}>
+                <span className="mono text-2xs uppercase tracking-wide text-text-muted">auto-remediation</span>
+                <Chip color={autoRem ? "success" : "default"} variant="soft" size="sm" className="font-mono text-2xs">{autoRemLoading ? "…" : autoRem ? "ON" : "OFF"}</Chip>
+                <Switch
+                  isSelected={autoRem}
+                  onChange={() => toggleAutoRem()}
+                  isDisabled={autoRemLoading || !canAutoRem}
+                  aria-label="Toggle auto-remediation"
+                  size="sm"
+                >
+                  <Switch.Content>
+                    <Switch.Control>
+                      <Switch.Thumb />
+                    </Switch.Control>
+                  </Switch.Content>
+                </Switch>
+              </span>
+              <Button variant="secondary" size="sm" onClick={load}>Refresh</Button>
+            </div>
+          }
+        >
           <div className="flex flex-wrap gap-1.5">
             <Tabs
               selectedKey={statusFilter}

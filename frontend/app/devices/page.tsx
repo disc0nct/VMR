@@ -86,13 +86,7 @@ export default function DevicesPage() {
 
   return (
     <Shell active="/devices">
-      <PageHeader title="Devices" subtitle="Managed hosts running the VMR agent"
-        actions={
-          <div className="flex items-center gap-2">
-            <Button variant="secondary" onClick={() => { setLoading(true); refresh(); }}>Refresh</Button>
-            <Button variant="secondary" onClick={() => setShowEnroll(s => !s)}>{showEnroll ? "Hide enrollment" : "＋ Enroll new host"}</Button>
-          </div>
-        } />
+      <PageHeader title="Devices" subtitle="Managed hosts running the VMR agent" />
       <Content>
         {showEnroll && (
           <Card title="Enroll new host" subtitle="Pick the server address the new agent can reach, then run one command on it">
@@ -108,7 +102,15 @@ export default function DevicesPage() {
             action={<Link href="/"><Button variant="primary">Go to enrollment wizard</Button></Link>} /></Card>
         ) : (
           <>
-          <Card padding="p-3">
+          <Card padding="p-3"
+            title="Hosts"
+            actions={
+              <div className="flex items-center gap-2">
+                <Button variant="secondary" size="sm" onClick={() => { setLoading(true); refresh(); }}>Refresh</Button>
+                <Button variant="primary" size="sm" onClick={() => setShowEnroll(s => !s)}>{showEnroll ? "Hide enrollment" : "＋ Enroll new host"}</Button>
+              </div>
+            }
+          >
             <div className="flex flex-wrap gap-4 items-end">
               <div className="flex-1 min-w-[180px]">
                 <SearchField value={search} onChange={setSearch} name="search">

@@ -201,12 +201,7 @@ export default function AuditPage() {
 
   return (
     <Shell active="/audit">
-      <PageHeader title="Audit Trail" subtitle="Immutable hash-chained event log — each entry seals the previous: hₙ = sha256(hₙ₋₁ ‖ event)"
-        actions={
-          <div className="flex items-center gap-2">
-            {chainBadge}
-          </div>
-        } />
+      <PageHeader title="Audit Trail" subtitle="Immutable hash-chained event log — each entry seals the previous: hₙ = sha256(hₙ₋₁ ‖ event)" />
       <Content>
         <div className="w-fit max-w-full">
         <Tabs selectedKey={filter === "" ? "__all" : filter} onSelectionChange={(k) => changeFilter(String(k) === "__all" ? "" : String(k))}>
@@ -245,7 +240,7 @@ export default function AuditPage() {
           {(query || dateFrom || dateTo) && <button onClick={() => { setQuery(""); setDateFrom(""); setDateTo(""); setPage(1); }} className="text-2xs text-accent hover:underline pb-2">Clear</button>}
         </div>
 
-        <Card padding="p-0">
+        <Card padding="p-0" title="Events" actions={chainBadge}>
           {loading ? <div className="p-4 space-y-2">{[...Array(5)].map((_, i) => <Skeleton key={i} className="h-4 w-full" />)}</div>
           : loadError ? <EmptyState title="Could not load audit events" description="The request failed — this is a load error, not an empty log." action={<Button variant="primary" onClick={load}>Retry</Button>} />
           : searched.length === 0 ? <EmptyState title="No audit events" description={events.length === 0 ? "Actions will appear here as they occur — enrollment, triage, approvals, and more." : "No events match the current search / date filters."} />
