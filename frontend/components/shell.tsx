@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import Image from "next/image";
 import { Button as HeroButton, ListBox, Label, Skeleton } from "@heroui/react";
+import { LogOut, PanelLeftClose, PanelLeftOpen } from "lucide-react";
 import { PopupToast } from "./toast";
 import logo from "./logo.png";
 import { usePathname, useRouter } from "next/navigation";
@@ -38,22 +39,10 @@ const NAV: NavItem[] = [
  * Auth-driven topbar user chip. Rendered with `mounted` gating so SSR HTML
  * (empty chip) always matches the first client render — no hydration mismatch.
  */
-function UserChip() {
-  const { user, loaded, logout } = useAuth();
-  const router = useRouter();
+function UserChip({ signingOut }: { signingOut: boolean }) {
+  const { user, loaded } = useAuth();
   const [mounted, setMounted] = useState(false);
-  // While logging out the auth context clears before the navigation lands,
-  // which would re-render the "Sign in" pill here for a split second —
-  // a bright rectangle flash in the topbar. Suppress it for this window.
-  const [signingOut, setSigningOut] = useState(false);
   useEffect(() => setMounted(true), []);
-
-  function handleLogout() {
-    setSigningOut(true);
-    logout();
-    router.push("/login");
-    router.refresh();
-  }
 
   if (!mounted) {
     // Must match server HTML exactly: same fixed-width empty box
@@ -70,7 +59,6 @@ function UserChip() {
           <div className="w-7 h-7 rounded-full bg-accent/20 border border-accent/40 flex items-center justify-center">
             <span className="text-xs font-bold text-accent">{user.email[0].toUpperCase()}</span>
           </div>
-          <HeroButton variant="ghost" size="sm" onPress={handleLogout} className="topbar-ghost text-text-muted hover:text-text-primary">Logout</HeroButton>
         </div>
       ) : signingOut ? (
         <div className="w-7 h-7" aria-hidden />
@@ -90,12 +78,34 @@ function UserChip() {
 }
 
 export function Shell({ children, active }: { children: React.ReactNode; active: string }) {
-  const { user, loaded } = useAuth();
+  const { user, loaded, logout } = useAuth();
   const { can, is } = useRole();
   const router = useRouter();
   const pathname = usePathname();
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  // Desktop collapse (icons-only rail). Persisted; SSR-safe default expanded.
+  const [collapsed, setCollapsed] = useState(false);
+  useEffect(() => {
+    try { if (localStorage.getItem("vmr-sidebar-collapsed") === "1") setCollapsed(true); } catch {}
+  }, []);
+  function toggleCollapsed() {
+    setCollapsed(c => {
+      try { localStorage.setItem("vmr-sidebar-collapsed", c ? "0" : "1"); } catch {}
+      return !c;
+    });
+  }
+  // While logging out the auth context clears before the navigation lands,
+  // which would re-render the "Sign in" pill here for a split second —
+  // a bright rectangle flash in the topbar. Suppress it for this window.
+  const [signingOut, setSigningOut] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+
+  function handleLogout() {
+    setSigningOut(true);
+    logout();
+    router.push("/login");
+    router.refresh();
+  }
 
   // Same gate the old nav list used, as booleans (for the redirect below).
   const activeItem = NAV.find(n => n.href === active);
@@ -106,7 +116,14 @@ export function Shell({ children, active }: { children: React.ReactNode; active:
 
   // HeroUI nav: same RoleGate visibility contract as before, evaluated here
   // (ListBox children must be Items — gates can't wrap them).
+  // Settings lives pinned at the sidebar bottom; everything else scrolls.
   const visibleNav = NAV.filter(n =>
+    n.href !== "/settings" &&
+    (n.action ? can(n.action) : true) &&
+    (n.roles?.length ? is(...n.roles) : true)
+  );
+  const settingsNav = NAV.filter(n =>
+    n.href === "/settings" &&
     (n.action ? can(n.action) : true) &&
     (n.roles?.length ? is(...n.roles) : true)
   );
@@ -144,12 +161,16 @@ export function Shell({ children, active }: { children: React.ReactNode; active:
   return (
     <div className="flex h-screen overflow-hidden">
       {/* Sidebar */}
-      <aside className={`fixed inset-y-0 left-0 z-30 w-[var(--sidebar-w)] bg-sidebar flex flex-col transition-transform lg:translate-x-0 lg:static ${sidebarOpen ? "translate-x-0" : "-translate-x-full"}`}>
+      <aside className={`fixed inset-y-0 left-0 z-30 flex flex-col bg-sidebar transition-all duration-200 lg:translate-x-0 lg:static ${sidebarOpen ? "translate-x-0" : "-translate-x-full"} ${collapsed ? "w-16" : "w-[var(--sidebar-w)]"}`}>
         {/* Logo */}
-        <div className="h-14 flex items-center gap-2.5 px-4 shrink-0">
+        <div className={`h-14 flex items-center gap-2.5 px-4 shrink-0 ${collapsed ? "justify-center px-0" : ""}`}>
           <Image src={logo} alt="VMR" width={28} height={25} className="rounded-md shrink-0" priority />
-          <span className="display font-bold text-[15px] text-[var(--text-sidebar-active)] tracking-tight">VMR</span>
-          <span className="mono text-2xs text-accent mt-0.5">v0.1</span>
+          {!collapsed && (
+            <>
+              <span className="display font-bold text-[15px] text-[var(--text-sidebar-active)] tracking-tight">VMR</span>
+              <span className="mono text-2xs text-accent mt-0.5">v0.1</span>
+            </>
+          )}
         </div>
 
         {/* Nav — HeroUI ListBox (single-select mirrors the active route;
@@ -171,11 +192,11 @@ export function Shell({ children, active }: { children: React.ReactNode; active:
                 id={item.href}
                 textValue={item.label}
                 data-slot="nav-item"
-                className={`rounded-md px-3 py-[7px] text-[13px] ${isActive ? "nav-active text-[var(--text-sidebar-active)]" : "text-[var(--text-sidebar)]"}`}
+                className={`rounded-md py-[7px] text-[13px] ${collapsed ? "px-0 flex justify-center" : "px-3"} ${isActive ? "nav-active text-[var(--text-sidebar-active)]" : "text-[var(--text-sidebar)]"}`}
               >
-                <span className="flex items-center gap-2.5">
+                <span className="flex items-center gap-2.5" title={collapsed ? item.label : undefined}>
                   <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="shrink-0"><path strokeLinecap="round" strokeLinejoin="round" d={item.icon}/></svg>
-                  <Label className="text-[13px] text-current">{item.label}</Label>
+                  {!collapsed && <Label className="text-[13px] text-current">{item.label}</Label>}
                 </span>
               </ListBox.Item>
               );
@@ -183,13 +204,69 @@ export function Shell({ children, active }: { children: React.ReactNode; active:
           </ListBox>
         </nav>
 
-        {/* Footer */}
-        <div className="px-3 py-3 shrink-0">
-          <div className="mono text-2xs text-[var(--text-muted)] leading-relaxed">
-            <div>on-prem · air-gapped</div>
-            <div>hash-chained audit</div>
+        {/* Bottom: Settings, Log out, collapse toggle */}
+        <div className="px-2 pb-2 shrink-0 flex flex-col gap-0.5">
+          {settingsNav.length > 0 && (
+            <ListBox
+              aria-label="Bottom navigation"
+              selectionMode="none"
+              onAction={(key) => goNav(String(key))}
+              className="flex flex-col gap-0.5 w-full"
+            >
+              {settingsNav.map(item => {
+                const isActive = activeItem?.href === item.href;
+                return (
+                <ListBox.Item
+                  key={item.href}
+                  id={item.href}
+                  textValue={item.label}
+                  data-slot="nav-item"
+                  className={`rounded-md py-[7px] text-[13px] ${collapsed ? "px-0 flex justify-center" : "px-3"} ${isActive ? "nav-active text-[var(--text-sidebar-active)]" : "text-[var(--text-sidebar)]"}`}
+                >
+                  <span className="flex items-center gap-2.5" title={collapsed ? item.label : undefined}>
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="shrink-0"><path strokeLinecap="round" strokeLinejoin="round" d={item.icon}/></svg>
+                    {!collapsed && <Label className="text-[13px] text-current">{item.label}</Label>}
+                  </span>
+                </ListBox.Item>
+                );
+              })}
+            </ListBox>
+          )}
+          {user && (
+            <button
+              onClick={handleLogout}
+              title={collapsed ? "Log out" : undefined}
+              className={`rounded-md py-[7px] text-[13px] text-[var(--text-sidebar)] hover:bg-[var(--bg-sidebar-hover)] hover:text-[var(--text-sidebar-active)] transition-colors w-full ${collapsed ? "px-0 flex justify-center" : "px-3"}`}
+            >
+              <span className="flex items-center gap-2.5">
+                <LogOut size={16} className="shrink-0" strokeWidth={1.8} />
+                {!collapsed && <span>Log out</span>}
+              </span>
+            </button>
+          )}
+          <div className={`flex pt-1 ${collapsed ? "justify-center" : "justify-end"}`}>
+            <HeroButton
+              isIconOnly
+              variant="ghost"
+              size="sm"
+              onPress={toggleCollapsed}
+              aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
+              className="text-[var(--text-sidebar)] hover:text-[var(--text-sidebar-active)] hidden lg:inline-flex"
+            >
+              {collapsed ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
+            </HeroButton>
           </div>
         </div>
+
+        {/* Footer */}
+        {!collapsed && (
+          <div className="px-3 py-3 shrink-0">
+            <div className="mono text-2xs text-[var(--text-muted)] leading-relaxed">
+              <div>on-prem · air-gapped</div>
+              <div>hash-chained audit</div>
+            </div>
+          </div>
+        )}
       </aside>
 
       {/* Overlay for mobile */}
@@ -204,7 +281,7 @@ export function Shell({ children, active }: { children: React.ReactNode; active:
           </HeroButton>
           <div className="flex-1" />
           <ThemeToggle />
-          <UserChip />
+          <UserChip signingOut={signingOut} />
         </header>
 
         {/* Content */}
