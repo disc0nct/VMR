@@ -208,16 +208,83 @@ a, button, input, select, textarea {
   }
 }
 
-/* ── HeroUI normalization: single-line chips everywhere.
-   Status/group/state pills must never wrap mid-word inside table cells. */
-@layer components {
-  .chip {
-    @apply whitespace-nowrap;
-  }
-  /* SearchField clear (×) button: plain icon, not a boxed button. */
-  .search-field__clear-button {
-    @apply border-0 bg-transparent shadow-none;
-  }
+/* ═══ HeroUI overrides ═══
+   IMPORTANT: @heroui/styles ships UNLAYERED component CSS, so it beats any
+   Tailwind @layer utilities/components on equal specificity. These overrides
+   are therefore also unlayered, with a [data-slot] bump where needed. */
+
+/* Single-line chips: status/group/state pills never wrap mid-word. */
+.chip { white-space: nowrap; }
+
+/* SearchField clear (×) button: plain ghost icon, not a filled rectangle
+   (`.close-button--default` paints bg-default; kill fill/border/shadow). */
+.search-field__clear-button.close-button,
+.search-field__clear-button {
+  background-color: transparent !important;
+  border: 0 !important;
+  box-shadow: none !important;
+  --button-bg: transparent;
+  --button-bg-hover: color-mix(in srgb, var(--text-muted) 18%, transparent);
+}
+.search-field__clear-button.close-button:hover,
+.search-field__clear-button:hover {
+  background-color: color-mix(in srgb, var(--text-muted) 18%, transparent) !important;
+}
+
+/* Sidebar nav (HeroUI ListBox): kill the flash — no scale/transform or
+   box-shadow transitions, no gray bg-default hover flash on the dark
+   sidebar. Hover/focus use a quiet translucent fill that reads in BOTH
+   themes; active item keeps its own classes from shell.tsx. */
+.list-box-item[data-slot="nav-item"] {
+  transition: color 120ms ease, background-color 120ms ease !important;
+  transform: none !important;
+  border-radius: 8px;
+}
+.list-box-item[data-slot="nav-item"]:active,
+.list-box-item[data-slot="nav-item"][data-pressed="true"] {
+  transform: none !important;
+  box-shadow: none !important;
+}
+.list-box-item[data-slot="nav-item"]:hover,
+.list-box-item[data-slot="nav-item"][data-hovered="true"] {
+  background-color: color-mix(in srgb, var(--accent) 14%, transparent) !important;
+  color: var(--text-sidebar-active);
+  box-shadow: none !important;
+}
+/* Active route: quiet elevated pill (no colored accent bar). Declared after
+   the hover rule so it wins the cascade tie. */
+.list-box-item[data-slot="nav-item"].nav-active,
+.list-box-item[data-slot="nav-item"].nav-active:hover,
+.list-box-item[data-slot="nav-item"].nav-active[data-hovered="true"] {
+  background-color: color-mix(in srgb, var(--accent) 22%, transparent) !important;
+  color: var(--text-sidebar-active);
+  font-weight: 500;
+  box-shadow: none !important;
+}
+.list-box-item[data-slot="nav-item"][data-focus-visible="true"] {
+  background-color: color-mix(in srgb, var(--accent) 20%, transparent) !important;
+  color: var(--text-sidebar-active);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 55%, transparent) !important;
+}
+
+/* ── Platform-wide surface shadow (clarity/visibility) ──
+   Cards, table roots, overlays, popovers, select popovers, modal dialogs,
+   drawers get a consistent elevation in BOTH themes (flat designs lose
+   card boundaries against the app background). Charts already sit on
+   cards, so they inherit it. */
+/* ── Platform-wide surface shadow (clarity/visibility) ──
+   HeroUI's .card hard-codes shadow-none; every widget/KPI/chart panel is a
+   .card, so restore elevation platform-wide in BOTH themes. Modals/popovers
+   keep HeroUI's --overlay-shadow. Charts sit on cards and inherit. */
+.card {
+  box-shadow:
+    0 1px 2px rgba(2, 8, 23, 0.06),
+    0 4px 12px rgba(2, 8, 23, 0.07);
+}
+html.dark .card {
+  box-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.55),
+    0 6px 18px rgba(0, 0, 0, 0.45);
 }
 
 /* ── Component classes (used with @apply or plain CSS) ── */

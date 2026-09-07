@@ -162,7 +162,8 @@ export function Shell({ children, active }: { children: React.ReactNode; active:
                 key={item.href}
                 id={item.href}
                 textValue={item.label}
-                className={`rounded-md px-3 py-[7px] text-[13px] ${isActive ? "bg-[var(--bg-sidebar-hover)] text-[var(--text-sidebar-active)] font-medium shadow-[inset_3px_0_0_var(--accent)]" : "text-[var(--text-sidebar)]"} data-[hovered=true]:bg-[var(--bg-sidebar-hover)] data-[hovered=true]:text-[var(--text-sidebar-active)]`}
+                data-slot="nav-item"
+                className={`rounded-md px-3 py-[7px] text-[13px] ${isActive ? "nav-active text-[var(--text-sidebar-active)]" : "text-[var(--text-sidebar)]"}`}
               >
                 <span className="flex items-center gap-2.5">
                   <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="shrink-0"><path strokeLinecap="round" strokeLinejoin="round" d={item.icon}/></svg>

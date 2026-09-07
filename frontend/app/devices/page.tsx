@@ -171,7 +171,7 @@ export default function DevicesPage() {
                 </Table.Content>
               </Table.ScrollContainer>
               <Table.Footer>
-                <div className="border-t border-[var(--border-default)] p-3">
+                <div className="flex-1 border-t border-[var(--border-default)] p-3">
                   <Pager
                     page={safePage}
                     totalPages={totalPages}

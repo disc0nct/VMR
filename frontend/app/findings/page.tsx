@@ -610,21 +610,24 @@ export default function FindingsPage() {  const auth = useAuth();
               />
               <div className="flex justify-between mono text-2xs text-text-muted"><span>0</span><span>100</span></div>
             </div>
-            {/* KEV toggle */}
+            {/* KEV toggle — wrapper matches the Status tabs row height so the
+                switch centers on the same optical line */}
             <div className="flex flex-col gap-1">
               <span className="block text-2xs font-mono uppercase tracking-wide text-text-muted">KEV only</span>
-              <Switch
-                isSelected={filters.kev}
-                onChange={(v) => setFilters(s => ({ ...s, kev: v }))}
-                aria-label="Toggle KEV filter"
-                size="sm"
-              >
-                <Switch.Content>
-                  <Switch.Control>
-                    <Switch.Thumb />
-                  </Switch.Control>
-                </Switch.Content>
-              </Switch>
+              <div className="relative -top-2 flex h-10 items-center">
+                <Switch
+                  isSelected={filters.kev}
+                  onChange={(v) => setFilters(s => ({ ...s, kev: v }))}
+                  aria-label="Toggle KEV filter"
+                  size="sm"
+                >
+                  <Switch.Content>
+                    <Switch.Control>
+                      <Switch.Thumb />
+                    </Switch.Control>
+                  </Switch.Content>
+                </Switch>
+              </div>
             </div>
             {/* Status tabs */}
             <div className="flex flex-col gap-1">
