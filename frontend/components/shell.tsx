@@ -42,9 +42,14 @@ function UserChip() {
   const { user, loaded, logout } = useAuth();
   const router = useRouter();
   const [mounted, setMounted] = useState(false);
+  // While logging out the auth context clears before the navigation lands,
+  // which would re-render the "Sign in" pill here for a split second —
+  // a bright rectangle flash in the topbar. Suppress it for this window.
+  const [signingOut, setSigningOut] = useState(false);
   useEffect(() => setMounted(true), []);
 
   function handleLogout() {
+    setSigningOut(true);
     logout();
     router.push("/login");
     router.refresh();
@@ -67,6 +72,8 @@ function UserChip() {
           </div>
           <HeroButton variant="ghost" size="sm" onPress={handleLogout} className="topbar-ghost text-text-muted hover:text-text-primary">Logout</HeroButton>
         </div>
+      ) : signingOut ? (
+        <div className="w-7 h-7" aria-hidden />
       ) : loaded ? (
         <Link href="/login" className="px-3.5 py-1.5 rounded-md bg-accent text-white text-xs font-medium hover:bg-[var(--accent-hover)]">Sign in</Link>
       ) : (
