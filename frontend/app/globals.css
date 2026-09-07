@@ -520,7 +520,6 @@ td .button--ghost[data-hovered="true"],
 .tabs__list-container {
   background-color: var(--bg-code) !important;
   border: 1px solid var(--border-default);
-  border-radius: 10px;
 }
 .tabs__list {
   padding: 4px;
