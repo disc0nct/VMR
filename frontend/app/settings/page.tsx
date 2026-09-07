@@ -6,7 +6,7 @@ import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Button, Skeleton } from "../../components/ui";
 import { PopupToast } from "../../components/toast";
 import { useAuth, authHeaders } from "../../components/auth";
-import { AlertDialog, Chip, Input, Switch, Tooltip } from "@heroui/react";
+import { AlertDialog, Alert, Chip, Input, Switch, Tooltip } from "@heroui/react";
 
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
 
@@ -85,6 +85,22 @@ export default function SettingsPage() {
   }
 
   const [triggerArmed, setTriggerArmed] = useState(false);
+  // Auto-rem dry-run preview (POST /remediations/preview): read-only — shows
+  // what the trigger would create right now, and why anything is blocked.
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [preview, setPreview] = useState<any | null>(null);
+  const [previewError, setPreviewError] = useState("");
+
+  async function loadPreview() {
+    setPreviewLoading(true); setPreviewError("");
+    try {
+      const r = await fetch(`${API}/remediations/preview`, { method: "POST", headers: { "Content-Type": "application/json", ...authHeaders() } });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) { setPreviewError(j.error || `Preview failed (${r.status})`); setPreview(null); }
+      else { setPreview(j); }
+    } catch { setPreviewError("Network error — cannot reach API (is backend on :3001?)"); }
+    setPreviewLoading(false);
+  }
 
   async function triggerAll() {
     // Two-step confirm: a fleet-wide scan hits every online agent.
@@ -246,6 +262,35 @@ export default function SettingsPage() {
               <Toggle k="auto_verify_remediation" label="Auto-verify after remediation" desc="When ON, a fresh scan is requested when a task succeeds, and the task is verified automatically once that inventory confirms the fix — no manual Verify click. OFF returns to the old flow: success waits for a manual Verify against whatever inventory exists."
                 on={autoVerify} onToggle={() => { const v = !autoVerify; setAutoVerify(v); update("auto_verify_remediation", v ? "true" : "false"); }}
                 disabled={!canManageSettings} reason={canManageSettings ? undefined : `Requires SuperAdmin — you are ${roleLabel}.`} />
+              {/* Dry-run preview: what would auto-remediation do right now? */}
+              <div className="pt-2 flex items-center gap-2 flex-wrap">
+                <Button variant="secondary" size="sm" loading={previewLoading} onClick={loadPreview}>Preview what would be created</Button>
+                {preview && (
+                  <span className="mono text-2xs text-text-muted">
+                    {preview.breaker?.tripped ? "Circuit breaker is OPEN — nothing will be created." : preview.globalEnabled ? "Simulated — nothing was created." : "Auto-remediation is currently OFF."}
+                  </span>
+                )}
+              </div>
+              {previewError && <Alert status="danger"><Alert.Indicator /><Alert.Content><Alert.Description className="text-xs">{previewError}</Alert.Description></Alert.Content></Alert>}
+              {preview && (
+                <div className="rounded-md border border-[var(--border-default)] bg-[var(--bg-code)]/50 p-3 space-y-1.5">
+                  <div className="text-xs">
+                    <span className="text-text-secondary">Would create </span>
+                    <span className="font-semibold text-text-primary">{preview.wouldCreate?.length ?? 0}</span>
+                    <span className="text-text-secondary"> task(s)</span>
+                    {(preview.wouldCreate?.length ?? 0) > 0 && (
+                      <span className="text-text-muted"> — {preview.wouldCreate.slice(0, 5).map((e: any) => `${e.cve} on ${e.hostname} (risk ${e.risk})`).join(", ")}{preview.wouldCreate.length > 5 ? `, +${preview.wouldCreate.length - 5} more` : ""}</span>
+                    )}
+                  </div>
+                  <div className="text-xs">
+                    <span className="text-text-secondary">Blocked </span>
+                    <span className="font-semibold text-text-primary">{preview.blocked?.length ?? 0}</span>
+                    {(preview.blocked?.length ?? 0) > 0 && (
+                      <span className="text-text-muted"> — {preview.blocked.slice(0, 5).map((e: any) => `${e.cve} on ${e.hostname}: ${e.reason}`).join(", ")}{preview.blocked.length > 5 ? `, +${preview.blocked.length - 5} more` : ""}</span>
+                    )}
+                  </div>
+                </div>
+              )}
               <div className="pt-3 mt-1 border-t border-[var(--border-default)] mono text-2xs text-text-muted">
                 <div>Approval governance: <span className="text-text-primary">Policy › auto_remediate</span> controls <span className="text-accent">kevRequiresTwoApprovals</span> (KEV + risk ≥ threshold needs 2 approvers) and <span className="text-accent">riskThreshold</span> slider. Configure in <Link href="/policies" className="text-accent underline">Policies</Link>.</div>
                 <div className="mt-1">Idempotency: every <span className="mono">POST /remediations</span> accepts <span className="mono">Idempotency-Key</span> header — duplicate <span className="mono">key+hash(payload)</span> within 24h returns <span className="mono">409</span>. Stored in <span className="mono">IdempotencyKey</span> table with SQLite String guard.</div>

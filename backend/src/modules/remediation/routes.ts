@@ -164,6 +164,64 @@ remediationRouter.get('/breaker', async (_req: any, res) => {
   res.json(getRemediationBreaker().snapshot());
 });
 
+// --- Auto-remediation dry-run preview (Tier 2) ---
+// POST /remediations/preview — Operator+: computes what the auto-remediation
+// trigger WOULD create right now (or why each candidate is blocked) without
+// touching any device. Read-only; no tasks, no commands, no breaker effects.
+remediationRouter.post('/preview', async (req: any, res) => {
+  if (bulkRoleOrder((req as any).user?.role || null) < 3) {
+    return res.status(403).json({ error: 'Forbidden: Operator+ required for preview' });
+  }
+  if (!(await isDbAvailable())) return res.status(503).json({ error: 'Preview requires DB' });
+  const { isAutoRemediationEnabled } = await import('../settings/routes.js');
+  const globalEnabled = await isAutoRemediationEnabled();
+  const { getRemediationBreaker } = await import('./breaker-instance.js');
+  const breaker = getRemediationBreaker().snapshot();
+
+  const pol: any = await prisma.policy.findFirst({ where: { type: 'auto_remediate', enabled: true } });
+  const cfg: any = pol ? (typeof pol.configJson === 'string' ? JSON.parse(pol.configJson) : pol.configJson) : {};
+  const policy = pol ? { id: pol.id, riskThreshold: cfg.riskThreshold ?? 90, requireApproval: cfg.requireApproval !== false, allowActions: cfg.allowActions || ['pkg_update'] } : null;
+
+  const wouldCreate: any[] = [];
+  const blocked: any[] = [];
+  if (globalEnabled && policy && policy.allowActions.includes('pkg_update') && !breaker.tripped) {
+    const findings = await prisma.finding.findMany({
+      where: { status: 'open' },
+      include: { device: { include: { agent: { select: { lastHeartbeat: true } } } }, vulnerability: true },
+      take: 500,
+      orderBy: { riskScore: 'desc' },
+    });
+    for (const f of findings) {
+      if (Number(f.riskScore) < policy.riskThreshold) continue;
+      if (!f.vulnerability?.cveId) continue;
+      const dev: any = f.device;
+      const hb = dev?.agent?.lastHeartbeat ? Date.now() - new Date(dev.agent.lastHeartbeat).getTime() : Infinity;
+      const open = await prisma.remediationTask.findFirst({
+        where: { deviceId: f.deviceId, action: 'pkg_update', status: { in: ['pending_approval', 'scheduled', 'dispatched', 'executing'] }, paramsJson: { contains: f.vulnerability.cveId } },
+        select: { id: true },
+      });
+      const recent = await prisma.remediationTask.findFirst({
+        where: { deviceId: f.deviceId, action: 'pkg_update', status: { in: ['failed', 'verified', 'success', 'rolled_back', 'rejected'] }, paramsJson: { contains: f.vulnerability.cveId }, updatedAt: { gte: new Date(Date.now() - 24 * 60 * 60 * 1000) } },
+        select: { id: true },
+      });
+      const entry = { deviceId: f.deviceId, hostname: dev?.hostname || f.deviceId, cve: f.vulnerability.cveId, pkg: ((): string => { try { const p = typeof f.evidenceJson === 'string' ? JSON.parse(f.evidenceJson) : f.evidenceJson; return p?.software?.name || p?.pkg || ''; } catch { return ''; } })(), risk: Number(f.riskScore) };
+      if (hb > 15 * 60 * 1000) blocked.push({ ...entry, reason: 'agent offline (stale heartbeat)' });
+      else if (open) blocked.push({ ...entry, reason: 'task already queued' });
+      else if (recent) blocked.push({ ...entry, reason: 'attempted in the last 24h — needs operator review' });
+      else wouldCreate.push(entry);
+      if (wouldCreate.length >= 100 && blocked.length >= 100) break;
+    }
+  }
+  res.json({
+    globalEnabled,
+    breaker: { tripped: breaker.tripped, reason: breaker.reason, detail: breaker.detail },
+    policy,
+    scanned: true,
+    wouldCreate,
+    blocked,
+  });
+});
+
 remediationRouter.post('/breaker/reset', requireRole('SuperAdmin'), async (req: any, res) => {
   const { getRemediationBreaker } = await import('./breaker-instance.js');
   const before = getRemediationBreaker().snapshot();

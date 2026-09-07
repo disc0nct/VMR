@@ -290,6 +290,24 @@ inventoryRouter.post('/:id/inventory', async (req, res) => {
                     });
                     if (dup) {
                       // already queued — keep the audit trail but do not duplicate
+                    } else
+                    // Verify-loop guard: if the same device+CVE+action reached a
+                    // terminal state within the last 24h, don't auto-recreate —
+                    // the fix didn't stick or was rolled back; an operator must
+                    // look at it (manual creation is never suppressed).
+                    if (await prisma.remediationTask.findFirst({
+                      where: {
+                        deviceId: updated.id,
+                        action: 'pkg_update',
+                        status: { in: ['failed', 'verified', 'success', 'rolled_back', 'rejected'] },
+                        paramsJson: { contains: v.cveId },
+                        updatedAt: { gte: new Date(Date.now() - 24 * 60 * 60 * 1000) },
+                      },
+                    })) {
+                      try {
+                        const { appendAudit } = await import('../audit/routes.js');
+                        await appendAudit({ action: 'remediation.auto_suppressed_recent', targetType: 'device', targetId: updated.id, afterJson: { cve: v.cveId, pkg: s.name, risk, window: '24h' } });
+                      } catch {}
                     } else {
                     const params: any = { pkg: s.name, targetVersion: v.fixedVersion || 'latest', cve: v.cveId };
                     const payloadHash = 'sha256:' + crypto.createHash('sha256').update(JSON.stringify(params)).digest('hex').slice(0, 16);

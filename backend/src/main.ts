@@ -31,6 +31,7 @@ import { isRevoked } from './lib/pki.js';
 // Worker side-effect imports: modules that self-schedule on load.
 // (Pattern used by lifecycle/routes.ts for worker/lifecycle-feed.js.)
 import './worker/slaChecker.js';
+import './worker/task-timeouts.js';
 
 // Express 4 + async handlers with no asyncHandler wrapper means any missed
 // try/catch rejects a promise the router never sees — Node's default is to

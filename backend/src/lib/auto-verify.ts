@@ -139,9 +139,15 @@ export async function verifyTaskSemantics(task: any): Promise<VerifyOutcome> {
 /**
  * Auto-verify hook: called from inventory ingest AFTER the Software table is
  * updated. Verifies success tasks for this device against the fresh rows and,
- * on success, flips task -> verified and finding -> verified_fixed. Failure to
- * verify is silent here (task keeps success; operator can verify manually).
+ * on success, flips task -> verified and finding -> verified_fixed.
+ *
+ * Verify-loop guard (Tier 2): when a success task repeatedly fails to
+ * verify across scans, metadata in resultJson tracks the attempts — after
+ * MAX_AUTO_VERIFY_ATTEMPTS the task is parked as `verify_failed` (audited,
+ * surfaced to operators) instead of being re-checked on every scan forever.
  */
+export const MAX_AUTO_VERIFY_ATTEMPTS = 2;
+
 export async function autoVerifySuccessTasks(deviceId: string): Promise<number> {
   if (!(await isDbAvailable())) return 0;
   let enabled = false;
@@ -159,9 +165,31 @@ export async function autoVerifySuccessTasks(deviceId: string): Promise<number> 
   let count = 0;
   for (const t of tasks) {
     try {
-      const outcome = await verifyTaskSemantics(t);
-      if (!outcome.verified) continue;
       const parsed = parseJsonField(t.resultJson) || {};
+      // Loop guard: past the attempt cap, park the task for manual review.
+      const attempts = Number(parsed.verificationAttempts || 0);
+      if (attempts >= MAX_AUTO_VERIFY_ATTEMPTS) {
+        const merged = { ...parsed, verifyInconclusive: true, parkedAt: new Date().toISOString() };
+        await prisma.remediationTask.update({
+          where: { id: t.id },
+          data: { status: 'failed', resultJson: (isSqliteUrl() ? JSON.stringify(merged) : merged) as any },
+        });
+        try {
+          const a: any = await import('../modules/audit/routes.js');
+          await a.appendAudit({ action: 'remediation.needs_attention', targetType: 'remediation', targetId: t.id, afterJson: { reason: 'verify_inconclusive', attempts, cve: parsed?.verification?.cve } });
+        } catch {}
+        continue;
+      }
+      const outcome = await verifyTaskSemantics(t);
+      if (!outcome.verified) {
+        // count the failed verification attempt on the task metadata
+        const bumped = { ...parsed, verificationAttempts: attempts + 1, lastVerifyCheck: outcome.evidence };
+        await prisma.remediationTask.update({
+          where: { id: t.id },
+          data: { resultJson: (isSqliteUrl() ? JSON.stringify(bumped) : bumped) as any },
+        });
+        continue;
+      }
       const merged = { ...parsed, verification: outcome.evidence, verified: true };
       await prisma.remediationTask.update({
         where: { id: t.id },
