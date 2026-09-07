@@ -189,15 +189,58 @@ body {
 ::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 3px; }
 ::-webkit-scrollbar-thumb:hover { background: var(--text-muted); }
 
-/* ── Focus ── */
-*:focus-visible {
+/* Focus ring: HeroUI components ship their own inset focus ring
+   (status-focused via [data-focus-visible]) — suppress the global outline
+   there to avoid a double indicator; plain elements keep the outline. */
+[data-slot]:focus-visible,
+.list-box-item:focus-visible,
+.list-box-item[data-focus-visible="true"] {
+  outline: none;
+}
+a:focus-visible,
+button:not([data-slot]):focus-visible,
+input:not([data-slot]):focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+[tabindex]:not([data-slot]):not(.list-box-item):focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
   border-radius: 2px;
 }
 
-/* ── Transitions ── */
-a, button, input, select, textarea {
+/* ── Motion: smooth, sleek, reduced-motion-aware ──
+   Global prefers-reduced-motion zeroing (above) covers all of these. */
+/* Page content entrance on route mount (App Router remounts page trees) */
+@keyframes vmr-page-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+main > * {
+  animation: vmr-page-in 240ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+main > *:nth-child(2) { animation-delay: 40ms; }
+main > *:nth-child(3) { animation-delay: 70ms; }
+
+/* Cards: shadow/elevation transitions so hover states glide; gentle lift
+   only for cards that are actually links (KEV countdown, kanban tiles). */
+.card {
+  transition: box-shadow 180ms ease, transform 180ms ease;
+}
+a:focus-visible .card,
+a:hover .card {
+  transform: translateY(-1px);
+}
+
+/* Chips + pills: quiet color transitions */
+.chip {
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+/* ── Transitions ──
+   Legacy micro-transition for plain elements. Buttons are intentionally
+   EXCLUDED — HeroUI's .button runs its own transform+shadow transition
+   (scale press feel); overriding it here killed the press motion. */
+a, input, select, textarea {
   transition: color 150ms ease, background-color 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
 }
 

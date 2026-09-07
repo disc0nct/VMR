@@ -266,7 +266,7 @@ export default function AuditPage() {
                       const before = e.beforeJson ?? e.before ?? null;
                       const after = e.afterJson ?? e.after ?? null;
                       const rows = [
-                        <Table.Row key={e.id} id={String(e.id)} className="cursor-pointer hover:bg-surface-hover" onClick={() => setExpanded(isOpen ? null : String(e.id))}>
+                        <Table.Row key={e.id} id={String(e.id)} className="cursor-pointer hover:bg-surface-hover" onAction={() => setExpanded(isOpen ? null : String(e.id))}>
                           <Table.Cell className="text-text-muted whitespace-nowrap text-2xs"><span title={e.createdAt ? timeAgo(e.createdAt) : "—"}>{fmtDateTime(e.createdAt)}</span></Table.Cell>
                           <Table.Cell>
                             <Chip color={String(e.action || "").includes("approved") ? "success" : String(e.action || "").includes("failed") ? "danger" : "default"} variant="soft" size="sm" className="font-mono text-2xs">

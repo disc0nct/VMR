@@ -722,11 +722,7 @@ export default function FindingsPage() {  const auth = useAuth();
                             key={f.id}
                             id={f.id}
                             className="cursor-pointer"
-                            onClick={(e) => {
-                              const t = e.target as HTMLElement;
-                              if (t.closest("button,a,select,input,textarea,label")) return;
-                              setSelected(f);
-                            }}
+                            onAction={() => setSelected(f)}
                           >
                             <Table.Cell>
                               <input type="checkbox" aria-label={`Select finding ${f.id}`} checked={checked.has(f.id)} onChange={(e) => {
