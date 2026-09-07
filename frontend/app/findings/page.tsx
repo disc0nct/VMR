@@ -861,7 +861,7 @@ export default function FindingsPage() {  const auth = useAuth();
                             </Table.Cell>
                             <Table.Cell><Chip color={f.status === "verified" || f.status === "verified_fixed" ? "success" : f.status === "failed" ? "danger" : "default"} variant="soft" size="sm">{humanStatus(f.status)}</Chip></Table.Cell>
                             <Table.Cell>
-                              <div className="flex gap-1">
+                              <div className="flex items-center gap-1">
                                 {canTriage ? (
                                   <Tooltip>
                                     <Tooltip.Trigger><span className="inline-flex"><Button isIconOnly variant="ghost" size="sm" aria-label="Triage" onPress={() => { setTriageTarget(f); setTriageStatus(f.status === "dismissed" ? "open" : "dismissed"); setTriageReason(f.dismissedReason || ""); }}>
@@ -909,7 +909,7 @@ export default function FindingsPage() {  const auth = useAuth();
                                     <Tooltip.Content>Requires Operator+</Tooltip.Content>
                                   </Tooltip>
                                  )}
-                                <Link href={`/devices/${f.deviceId}#evidence`} aria-label="Evidence" className="text-xs text-accent hover:underline px-2 py-1"><FileText size={14} /></Link>
+                                <Link href={`/devices/${f.deviceId}#evidence`} aria-label="Evidence" className="inline-flex h-8 w-8 items-center justify-center text-accent hover:underline"><FileText size={14} /></Link>
                               </div>
                             </Table.Cell>
                           </Table.Row>

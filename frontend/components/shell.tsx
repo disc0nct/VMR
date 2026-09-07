@@ -65,7 +65,7 @@ function UserChip() {
           <div className="w-7 h-7 rounded-full bg-accent/20 border border-accent/40 flex items-center justify-center">
             <span className="text-xs font-bold text-accent">{user.email[0].toUpperCase()}</span>
           </div>
-          <HeroButton variant="ghost" size="sm" onPress={handleLogout} className="text-text-muted hover:text-text-primary">Logout</HeroButton>
+          <HeroButton variant="ghost" size="sm" onPress={handleLogout} className="topbar-ghost text-text-muted hover:text-text-primary">Logout</HeroButton>
         </div>
       ) : loaded ? (
         <Link href="/login" className="px-3.5 py-1.5 rounded-md bg-accent text-white text-xs font-medium hover:bg-[var(--accent-hover)]">Sign in</Link>
