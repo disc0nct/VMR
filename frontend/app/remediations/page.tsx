@@ -13,6 +13,7 @@ import {
   Button as HeroButton,
   Checkbox,
   Chip,
+  CloseButton,
   Input,
   Label,
   Modal,
@@ -71,6 +72,30 @@ export default function RemediationsPage() {
       if (s && (STATUSES as readonly string[]).includes(s)) setStatusFilter(s);
     } catch {}
   }, []);
+  // Auto-rem daily digest (Tier 3): one rollup card per day instead of
+  // per-event toasts. Acked per calendar day via localStorage.
+  const [digest, setDigest] = useState<any | null>(null);
+  const [digestHidden, setDigestHidden] = useState(true);
+  useEffect(() => {
+    let alive = true;
+    fetch(`${API}/remediations/digest`, { headers: tok() ? { Authorization: `Bearer ${tok()}` } : {} })
+      .then(r => (r.ok ? r.json() : null))
+      .then(d => {
+        if (!alive || !d) return;
+        setDigest(d);
+        try {
+          const key = `vmr-digest-ack-${new Date().toISOString().slice(0, 10)}`;
+          const interesting = d.autoCreated > 0 || d.timedOut > 0 || d.needsAttention?.length > 0 || d.breaker?.tripped;
+          setDigestHidden(localStorage.getItem(key) === "1" || !interesting);
+        } catch { setDigestHidden(true); }
+      })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, []);
+  function ackDigest() {
+    try { localStorage.setItem(`vmr-digest-ack-${new Date().toISOString().slice(0, 10)}`, "1"); } catch {}
+    setDigestHidden(true);
+  }
   const [busyId, setBusyId] = useState<string | null>(null);
   const [msg, setMsg] = useState("");
   const [bulkBusy, setBulkBusy] = useState(false);
@@ -326,6 +351,24 @@ export default function RemediationsPage() {
         subtitle="Operator queue - approve, dispatch, verify, roll back. Agents execute signed commands."
       />
       <PopupToast message={autoRemMsg} />
+      {digest && !digestHidden && (
+        <div className="mx-4 lg:mx-6 mt-3">
+          <Alert status={digest.breaker?.tripped || digest.needsAttention?.length > 0 ? "warning" : "success"}>
+            <Alert.Indicator />
+            <Alert.Content>
+              <Alert.Title className="text-xs font-semibold">Auto-remediation — last 24h</Alert.Title>
+              <Alert.Description className="text-xs">
+                {digest.autoCreated} created · {digest.retried} retried · {digest.timedOut} timed out · {digest.suppressed} skipped (already handled) · {digest.ringWaiting} waiting on canary{digest.errors ? ` · ${digest.errors} errors` : ""}
+                {digest.breaker?.tripped && <span className="block mt-0.5 text-danger font-medium">Circuit breaker OPEN: {digest.breaker.detail}</span>}
+                {digest.needsAttention?.length > 0 && (
+                  <span className="block mt-0.5">Needs review: {digest.needsAttention.slice(0, 3).map((n: any) => (n.cve ? `${n.cve} (${n.reason})` : `task …${String(n.taskId || "").slice(-6)}`)).join(", ")}{digest.needsAttention.length > 3 ? ` +${digest.needsAttention.length - 3} more` : ""}</span>
+                )}
+              </Alert.Description>
+            </Alert.Content>
+            <CloseButton aria-label="Acknowledge digest" onPress={ackDigest} />
+          </Alert>
+        </div>
+      )}
       <Content>
         <Card padding="p-3"
           title="Queue"

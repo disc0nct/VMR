@@ -308,6 +308,45 @@ inventoryRouter.post('/:id/inventory', async (req, res) => {
                         const { appendAudit } = await import('../audit/routes.js');
                         await appendAudit({ action: 'remediation.auto_suppressed_recent', targetType: 'device', targetId: updated.id, afterJson: { cve: v.cveId, pkg: s.name, risk, window: '24h' } });
                       } catch {}
+                    } else
+                    // Change freeze: auto tasks are not created while a freeze
+                    // policy covers this device group (Tier 3).
+                    if ((await (async () => {
+                      const { isFrozen } = await import('../policy/freeze.js');
+                      const freezePols = await prisma.policy.findMany({ where: { type: 'freeze', enabled: true } });
+                      return isFrozen(new Date(), freezePols.map((p: any) => ({ id: p.id, type: p.type, enabled: p.enabled, configJson: typeof p.configJson === 'string' ? JSON.parse(p.configJson) : p.configJson })), String(updated.group || 'default')).frozen;
+                    })()) === true) {
+                      try {
+                        const { appendAudit } = await import('../audit/routes.js');
+                        await appendAudit({ action: 'remediation.auto_frozen', targetType: 'device', targetId: updated.id, afterJson: { cve: v.cveId, pkg: s.name, risk, note: 'change freeze active — finding stays open, task will be created after the freeze lifts' } });
+                      } catch {}
+                    } else
+                    // Canary rings: auto tasks for ring N wait until ring N-1
+                    // already has a success/verified task for the same CVE.
+                    if ((await (async () => {
+                      const { rolloutGate } = await import('../policy/rings.js');
+                      const rolloutGroups: string[] = Array.isArray(cfg.rolloutGroups) ? cfg.rolloutGroups : [];
+                      if (!rolloutGroups.length) return false; // no rings -> no gate
+                      const gate = await rolloutGate(String(updated.group || 'default'), rolloutGroups, async (prevGroup) => {
+                        const ok = await prisma.remediationTask.findFirst({
+                          where: {
+                            status: { in: ['success', 'verified'] },
+                            paramsJson: { contains: v.cveId },
+                            device: { group: prevGroup },
+                          },
+                          select: { id: true },
+                        });
+                        return !!ok;
+                      });
+                      if (!gate.allowed) {
+                        try {
+                          const { appendAudit } = await import('../audit/routes.js');
+                          await appendAudit({ action: 'remediation.auto_ring_waiting', targetType: 'device', targetId: updated.id, afterJson: { cve: v.cveId, pkg: s.name, risk, stage: gate.stage, reason: gate.reason } });
+                        } catch {}
+                      }
+                      return !gate.allowed;
+                    })()) === true) {
+                      // ring gate blocked — audit already written
                     } else {
                     const params: any = { pkg: s.name, targetVersion: v.fixedVersion || 'latest', cve: v.cveId };
                     const payloadHash = 'sha256:' + crypto.createHash('sha256').update(JSON.stringify(params)).digest('hex').slice(0, 16);

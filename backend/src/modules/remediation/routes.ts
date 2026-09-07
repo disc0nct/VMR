@@ -164,6 +164,57 @@ remediationRouter.get('/breaker', async (_req: any, res) => {
   res.json(getRemediationBreaker().snapshot());
 });
 
+// --- Auto-remediation daily digest (Tier 3) ---
+// GET /remediations/digest — last-24h activity rollup for the "one popup, not
+// per-event toasts" UX: auto-created, retried, timed out, suppressed, ring
+// holds, and the tasks needing operator attention. Works without DB (zeros).
+remediationRouter.get('/digest', async (_req: any, res) => {
+  const since = new Date(Date.now() - 24 * 60 * 60 * 1000);
+  const digest: any = {
+    since: since.toISOString(),
+    autoCreated: 0, retried: 0, timedOut: 0, suppressed: 0, ringWaiting: 0, errors: 0,
+    needsAttention: [] as any[],
+    breaker: null as any,
+  };
+  try {
+    if (await isDbAvailable()) {
+      const evts = await (prisma as any).auditEvent.findMany({
+        where: { action: { in: ['remediation.auto_created', 'remediation.auto_retry', 'remediation.timeout', 'remediation.auto_suppressed_recent', 'remediation.auto_ring_waiting', 'remediation.breaker_blocked', 'remediation.auto_error', 'remediation.needs_attention'] }, createdAt: { gte: since } },
+        orderBy: { createdAt: 'desc' },
+        take: 500,
+      });
+      for (const e of evts) {
+        let after: any = null;
+        try { after = e.afterJson ? JSON.parse(e.afterJson) : null; } catch { after = null; }
+        switch (e.action) {
+          case 'remediation.auto_created': digest.autoCreated++; break;
+          case 'remediation.auto_retry': digest.retried++; break;
+          case 'remediation.timeout': digest.timedOut++; break;
+          case 'remediation.auto_suppressed_recent': digest.suppressed++; break;
+          case 'remediation.auto_ring_waiting': digest.ringWaiting++; break;
+          case 'remediation.breaker_blocked': case 'remediation.auto_error': digest.errors++; break;
+          case 'remediation.needs_attention':
+            digest.needsAttention.push({
+              taskId: e.targetId,
+              reason: after?.reason || after?.retriesExhausted != null ? 'retries exhausted' : (after?.reason || 'needs review'),
+              at: e.createdAt,
+              cve: after?.cve || null,
+            });
+            break;
+        }
+      }
+      digest.needsAttention = digest.needsAttention.slice(0, 10);
+    }
+  } catch (e) {
+    console.warn('[remediation] digest query failed', String(e).slice(0, 150));
+  }
+  try {
+    const { getRemediationBreaker } = await import('./breaker-instance.js');
+    digest.breaker = getRemediationBreaker().snapshot();
+  } catch {}
+  res.json(digest);
+});
+
 // --- Auto-remediation dry-run preview (Tier 2) ---
 // POST /remediations/preview — Operator+: computes what the auto-remediation
 // trigger WOULD create right now (or why each candidate is blocked) without
@@ -618,6 +669,42 @@ remediationRouter.post('/:id/schedule', async (req, res) => {
   const requestedWindow = windowId || 'immediate';
   if (requestedWindow !== 'immediate' && !force) {
     if (!win.allowed) return res.status(423).json({ error: `Outside maintenance window for group ${group}`, nextWindow: win.nextWindow, task });
+  }
+  // --- Tier 3: change-freeze gate + window blast-radius cap ---
+  if (!force) {
+    // Freeze: dispatch refused while a freeze policy covers this group.
+    try {
+      let freezePols: any[] = [];
+      if (where === 'db') {
+        freezePols = await prisma.policy.findMany({ where: { type: 'freeze', enabled: true } });
+      } else {
+        try { const pm: any = await import('../policy/routes.js'); freezePols = (pm.policies || []).filter((p: any) => p.type === 'freeze' && p.enabled); } catch {}
+      }
+      const { isFrozen } = await import('../policy/freeze.js');
+      const fr = isFrozen(new Date(), freezePols.map((p: any) => ({ id: p.id, type: p.type, enabled: p.enabled, configJson: parseJsonField(p.configJson) })), group);
+      if (fr.frozen) {
+        return res.status(423).json({ error: `Change freeze active (${fr.reason}) — dispatch blocked for group ${group}`, task });
+      }
+    } catch (freezeErr) {
+      console.warn('[remediation] freeze check failed', String(freezeErr).slice(0, 150));
+    }
+    // Blast-radius cap: maintenance_window policies may set maxAutoTasks;
+    // refuse dispatching beyond that many tasks already handled in this window.
+    try {
+      const winCfg = (policies.find((p: any) => p.id === (win.windowId || '') )?.configJson) || {};
+      const maxAuto = Number(winCfg.maxAutoTasks);
+      if (win.allowed && win.windowId && win.windowId !== 'no_window_policy' && Number.isFinite(maxAuto) && maxAuto > 0) {
+        const inWindowCount = await prisma.remediationTask.count({
+          where: { windowId: win.windowId, status: { in: ['dispatched', 'executing', 'success', 'verified', 'failed'] } },
+        });
+        const { blastRadiusExceeded } = await import('../policy/freeze.js');
+        if (blastRadiusExceeded(inWindowCount, maxAuto)) {
+          return res.status(429).json({ error: `Maintenance window blast-radius cap reached (${inWindowCount}/${maxAuto}) — remaining tasks wait for the next window`, task });
+        }
+      }
+    } catch (capErr) {
+      console.warn('[remediation] blast-radius check failed', String(capErr).slice(0, 150));
+    }
   }
   const rollbackJson = task.rollbackJson || { preState: { ...task.paramsJson, snapshotAt: new Date().toISOString() }, note: 'pre-snapshot stored at dispatch' };
   // Detect AWX orchestrator policy (F06): if configJson.orchestrator==="awx" trigger AWX else pushCommands

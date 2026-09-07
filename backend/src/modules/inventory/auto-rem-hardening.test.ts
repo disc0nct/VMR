@@ -5,6 +5,7 @@
 //     must NOT create a duplicate pending task
 //   - device-health gate: a stale-heartbeat device gets NO auto task
 //   - breaker endpoints: GET snapshot + SuperAdmin-only reset
+// Tier-3 additions: freeze gate blocks auto-creation; digest endpoint shape.
 import { describe, it, expect } from 'vitest';
 import request from 'supertest';
 import jwt from 'jsonwebtoken';
@@ -42,13 +43,15 @@ async function setupAutoRem() {
   return v;
 }
 
-async function teardown(policyId?: string) {
+async function teardown() {
   await prisma.remediationTask.deleteMany({ where: { paramsJson: { contains: PKG } } });
   await prisma.finding.deleteMany({ where: { evidenceJson: { contains: PKG } } });
   await prisma.software.deleteMany({ where: { name: PKG } });
   await prisma.vulnerability.deleteMany({ where: { cveId: CVE } }).catch(() => {});
-  const p = policyId ? null : await prisma.policy.findFirst({ where: { name: 'tier1-test' } });
+  const p = await prisma.policy.findFirst({ where: { name: 'tier1-test' } });
   if (p) await prisma.policy.delete({ where: { id: p.id } }).catch(() => {});
+  const fz = await prisma.policy.findFirst({ where: { name: 'tier3-freeze' } });
+  if (fz) await prisma.policy.delete({ where: { id: fz.id } }).catch(() => {});
   await prisma.platformSetting.upsert({ where: { key: 'auto_remediation_enabled' }, update: { value: 'false' }, create: { key: 'auto_remediation_enabled', value: 'false' } });
 }
 
@@ -137,5 +140,41 @@ describe('auto-remediation trigger hardening (Tier 1)', () => {
     const reset = await request(app).post('/api/v1/remediations/breaker/reset').set('Authorization', sa());
     expect(reset.status).toBe(200);
     expect(reset.body.ok).toBe(true);
+  });
+});
+
+describe('auto-remediation trigger hardening (Tier 3)', () => {
+  it('change freeze blocks auto task creation (finding still recorded)', async () => {
+    if (!(await isDbAvailable())) return;
+    await setupAutoRem();
+    let tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
+    if (!tenant) tenant = await prisma.tenant.create({ data: { name: 'default' } as any });
+    const freeze = await prisma.policy.create({ data: {
+      tenantId: tenant.id, type: 'freeze', name: 'tier3-freeze', enabled: true,
+      configJson: JSON.stringify({ from: '2020-01-01', to: '2099-12-31', group: '*', reason: 'tier3 test freeze' }),
+    } as any });
+    const dev = await createDeviceWithAgent('ar-frozen-' + uid(), 0);
+    try {
+      const r = await postInventory(dev.id);
+      expect(r.status).toBe(200);
+      const tasks = await prisma.remediationTask.findMany({ where: { deviceId: dev.id } });
+      expect(tasks.length).toBe(0);
+      const findings = await prisma.finding.findMany({ where: { deviceId: dev.id } });
+      expect(findings.length).toBeGreaterThanOrEqual(1);
+    } finally {
+      await cleanupDevice(dev.id);
+      await teardown();
+    }
+  }, 60000);
+
+  it('digest endpoint returns a shaped rollup', async () => {
+    const r = await request(app).get('/api/v1/remediations/digest').set('Authorization', sa());
+    expect(r.status).toBe(200);
+    expect(r.body).toHaveProperty('since');
+    for (const k of ['autoCreated', 'retried', 'timedOut', 'suppressed', 'ringWaiting', 'errors']) {
+      expect(typeof r.body[k]).toBe('number');
+    }
+    expect(Array.isArray(r.body.needsAttention)).toBe(true);
+    expect(r.body.breaker).toHaveProperty('tripped');
   });
 });
