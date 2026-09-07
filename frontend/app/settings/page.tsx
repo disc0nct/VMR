@@ -222,11 +222,11 @@ export default function SettingsPage() {
     return (
       <div className="flex items-start justify-between gap-4 py-3 border-b border-[var(--border-default)] last:border-0">
         <div className="flex-1 min-w-0">
-          <div className="text-xs font-medium text-text-primary">{label}</div>
-          <div className="text-2xs text-text-secondary mt-0.5">{desc}</div>
-          {disabled && reason && <div className="text-2xs text-text-muted mt-1">{reason}</div>}
+          <div className="text-sm font-medium text-text-primary">{label}</div>
+          <div className="text-xs text-text-secondary mt-1 leading-relaxed">{desc}</div>
+          {disabled && reason && <div className="text-xs text-text-muted mt-1">{reason}</div>}
         </div>
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-2 shrink-0 pt-0.5">
           <Chip color={on ? "success" : "default"} variant="soft" size="sm">{on ? "ON" : "OFF"}</Chip>
           <Tooltip>
             <Tooltip.Trigger>
@@ -266,7 +266,7 @@ export default function SettingsPage() {
               <div className="pt-2 flex items-center gap-2 flex-wrap">
                 <Button variant="secondary" size="sm" loading={previewLoading} onClick={loadPreview}>Preview what would be created</Button>
                 {preview && (
-                  <span className="mono text-2xs text-text-muted">
+                  <span className="text-xs text-text-muted">
                     {preview.breaker?.tripped ? "Circuit breaker is OPEN — nothing will be created." : preview.globalEnabled ? "Simulated — nothing was created." : "Auto-remediation is currently OFF."}
                   </span>
                 )}
@@ -291,23 +291,30 @@ export default function SettingsPage() {
                   </div>
                 </div>
               )}
-              <div className="pt-3 mt-1 border-t border-[var(--border-default)] mono text-2xs text-text-muted">
-                <div>Approval governance: <span className="text-text-primary">Policy › auto_remediate</span> controls <span className="text-accent">kevRequiresTwoApprovals</span> (KEV + risk ≥ threshold needs 2 approvers) and <span className="text-accent">riskThreshold</span> slider. Configure in <Link href="/policies" className="text-accent underline">Policies</Link>.</div>
-                <div className="mt-1">Idempotency: every <span className="mono">POST /remediations</span> accepts <span className="mono">Idempotency-Key</span> header — duplicate <span className="mono">key+hash(payload)</span> within 24h returns <span className="mono">409</span>. Stored in <span className="mono">IdempotencyKey</span> table with SQLite String guard.</div>
+              <div className="pt-3 mt-1 border-t border-[var(--border-default)] space-y-2">
+                <div className="text-xs text-text-secondary leading-relaxed">
+                  <span className="font-medium text-text-primary">Approval governance</span> — the auto-remediate policy decides the risk threshold and whether KEV findings need two approvers. Configure it in <Link href="/policies" className="text-accent underline">Policies</Link>.
+                </div>
+                <div className="text-xs text-text-secondary leading-relaxed">
+                  <span className="font-medium text-text-primary">Safe retries</span> — task creation is idempotent, so duplicate requests can never double-patch a host.
+                </div>
               </div>
             </Card>
 
             {/* Approval Governance */}
-            <Card title="Approval Governance" subtitle="KEV two-approvals & maintenance windows">
-              <div className="space-y-3 mono text-2xs">
-                <div className="flex items-start gap-2">
-                  <span className="mt-0.5 text-accent">●</span>
-                  <div><span className="font-medium text-text-primary">KEV requires two approvals</span> — when <span className="mono">auto_remediate.configJson.kevRequiresTwoApprovals=true</span> AND <span className="mono">vulnerability.kev=true</span> AND <span className="mono">risk ≥ riskThreshold</span>, 1st <span className="mono">POST /:id/approve</span> keeps <span className="mono">pending_approval</span>, 2nd moves to <span className="mono">scheduled</span>. Approvals stored as <span className="mono">resultJson.approvals: string[]</span> with SQLite String guard; each audited (<span className="mono">remediation.approved</span>).</div>
-                </div>
-                <div className="flex items-start gap-2">
-                  <span className="mt-0.5 text-amber-600">●</span>
-                  <div><span className="font-medium text-text-primary">Maintenance Windows + Blackouts</span> — <span className="mono">Policy(type=maintenance_window, cron, timezone, durationHours, blackouts[])</span>. <span className="mono">isInWindow</span> uses <span className="mono">Intl.DateTimeFormat</span> for timezone, handles midnight span, checks <span className="mono">blackouts YYYY-MM-DD</span>. See <Link href="/policies" className="text-accent underline">Policies › Maintenance Calendar</Link> (weekly grid, amber holidays, next 4 occurrences).</div>
-                </div>
+            <Card title="Approval Governance" subtitle="Extra sign-off for high-risk findings">
+              <div className="space-y-1">
+                <Toggle k="kev_two_approvals" label="KEV requires two approvals"
+                  desc="Exploited vulnerabilities (KEV) need a second approver before any task is dispatched — a second pair of eyes on the riskiest changes."
+                  on={true} onToggle={() => {}}
+                  disabled={true} reason="Configured on the auto-remediate policy in Policies." />
+                <Toggle k="maintenance_windows" label="Maintenance windows"
+                  desc="Tasks only run inside the scheduled window for each device group (with holiday blackouts), so patches never land mid-business-day."
+                  on={true} onToggle={() => {}}
+                  disabled={true} reason="Configured as maintenance window policies in Policies." />
+              </div>
+              <div className="pt-2 text-xs text-text-secondary leading-relaxed">
+                See <Link href="/policies" className="text-accent underline">Policies</Link> to change these.
               </div>
             </Card>
 
@@ -316,15 +323,15 @@ export default function SettingsPage() {
               <div className="space-y-3">
                 <div className="flex items-start justify-between gap-4 py-2">
                   <div>
-                    <div className="text-xs font-medium text-text-primary">Periodic scan interval</div>
-                    <div className="text-2xs text-text-secondary mt-0.5">Full filesystem trivy scan runs every 6 hours by default. Heartbeat every ~30 seconds.</div>
+                    <div className="text-sm font-medium text-text-primary">Periodic scan interval</div>
+                    <div className="text-xs text-text-secondary mt-1 leading-relaxed">Full filesystem trivy scan runs every 6 hours by default. Heartbeat every ~30 seconds.</div>
                   </div>
                   <Chip color="accent" variant="soft" size="sm">6h (built-in)</Chip>
                 </div>
                 <div className="flex items-start justify-between gap-4 py-2 border-t border-[var(--border-default)]">
                   <div>
-                    <div className="text-xs font-medium text-text-primary">On-demand scan</div>
-                    <div className="text-2xs text-text-secondary mt-0.5">Trigger immediately via API or CLI. Agent picks up <span className="mono">run_scan</span> on next heartbeat.</div>
+                    <div className="text-sm font-medium text-text-primary">On-demand scan</div>
+                    <div className="text-xs text-text-secondary mt-1 leading-relaxed">Trigger immediately via API or CLI. Agent picks up <span className="mono">run_scan</span> on next heartbeat.</div>
                   </div>
                   <Button variant="secondary" onClick={triggerAll}>{triggerArmed ? (<><Check size={14} className="shrink-0" />Confirm fleet scan</>) : (<><Radar size={14} className="shrink-0" />Trigger all</>)}</Button>
                 </div>
@@ -340,9 +347,9 @@ export default function SettingsPage() {
                 ].map(([name, desc, install, bin]) => (
                   <div key={name} className="flex items-start justify-between gap-4 py-2 border-b border-[var(--border-default)] last:border-0">
                     <div>
-                      <div className="text-xs font-medium text-text-primary">{name}</div>
-                      <div className="text-2xs text-text-secondary mt-0.5">{desc}</div>
-                      <div className="text-2xs font-mono text-text-muted mt-1">{install}</div>
+                      <div className="text-sm font-medium text-text-primary">{name}</div>
+                      <div className="text-xs text-text-secondary mt-1 leading-relaxed">{desc}</div>
+                      <div className="text-xs font-mono text-text-muted mt-1">{install}</div>
                     </div>
                     <Chip color="accent" variant="soft" size="sm">auto-install</Chip>
                   </div>
@@ -361,8 +368,8 @@ export default function SettingsPage() {
                   ["Hash-chained audit", "Each entry seals the previous: hₙ = sha256(hₙ₋₁ ‖ event). Tamper-evident, append-only."],
                 ].map(([name, desc]) => (
                   <div key={name} className="py-2 border-b border-[var(--border-default)] last:border-0">
-                    <div className="text-xs font-medium text-text-primary">{name}</div>
-                    <div className="text-2xs text-text-secondary mt-0.5">{desc}</div>
+                    <div className="text-sm font-medium text-text-primary">{name}</div>
+                    <div className="text-xs text-text-secondary mt-1 leading-relaxed">{desc}</div>
                   </div>
                 ))}
               </div>
@@ -370,7 +377,7 @@ export default function SettingsPage() {
 
             {/* Environment info */}
             <Card title="Environment">
-              <div className="grid grid-cols-2 gap-3 mono text-2xs">
+              <div className="grid grid-cols-2 gap-3 text-xs">
                 {[
                   ["API", API],
                   ["Database", "SQLite (Windows) or Postgres (Docker)"],
@@ -390,16 +397,16 @@ export default function SettingsPage() {
               <div className="space-y-3">
                 <div className="flex items-start justify-between gap-4 py-2">
                   <div>
-                    <div className="text-xs font-medium text-text-primary">Reset dashboard layout</div>
-                    <div className="text-2xs text-text-secondary mt-0.5">Clears the saved widget order/hidden state (<span className="mono">vmr-dash-layout</span> in localStorage) and restores the default dashboard.</div>
+                    <div className="text-sm font-medium text-text-primary">Reset dashboard layout</div>
+                    <div className="text-xs text-text-secondary mt-1 leading-relaxed">Clears the saved widget order/hidden state (<span className="mono">vmr-dash-layout</span> in localStorage) and restores the default dashboard.</div>
                   </div>
                   <Button variant="secondary" onPress={() => openDanger("layout")}><RotateCcw size={14} className="shrink-0" />Reset layout</Button>
                 </div>
                 <div className="flex items-start justify-between gap-4 py-2 border-t border-[var(--border-default)]">
                   <div>
-                    <div className="text-xs font-medium text-text-primary">Reset settings to defaults</div>
-                    <div className="text-2xs text-text-secondary mt-0.5">Resets exactly <span className="mono">auto_remediation_enabled=false</span> (the only key this page manages) — other settings keys are untouched. Requires SuperAdmin.</div>
-                    {!canManageSettings && <div className="text-2xs text-amber-600 dark:text-amber-400 mt-1">Requires SuperAdmin — you are {roleLabel}.</div>}
+                    <div className="text-sm font-medium text-text-primary">Reset settings to defaults</div>
+                    <div className="text-xs text-text-secondary mt-1 leading-relaxed">Resets exactly <span className="mono">auto_remediation_enabled=false</span> (the only key this page manages) — other settings keys are untouched. Requires SuperAdmin.</div>
+                    {!canManageSettings && <div className="text-xs text-amber-600 dark:text-amber-400 mt-1">Requires SuperAdmin — you are {roleLabel}.</div>}
                   </div>
                   <Tooltip>
                     <Tooltip.Trigger>
@@ -412,9 +419,9 @@ export default function SettingsPage() {
                 </div>
                 <div className="flex items-start justify-between gap-4 py-2 border-t border-[var(--border-default)]">
                   <div>
-                    <div className="text-xs font-semibold text-danger">Reset database (fleet data)</div>
-                    <div className="text-2xs text-text-secondary mt-0.5">Permanently deletes all devices, findings, tasks and scans. Cannot be undone.</div>
-                    {!canManageSettings && <div className="text-2xs text-amber-600 dark:text-amber-400 mt-1">Requires SuperAdmin — you are {roleLabel}.</div>}
+                    <div className="text-sm font-semibold text-danger">Reset database (fleet data)</div>
+                    <div className="text-xs text-text-secondary mt-1 leading-relaxed">Permanently deletes all devices, findings, tasks and scans. Cannot be undone.</div>
+                    {!canManageSettings && <div className="text-xs text-amber-600 dark:text-amber-400 mt-1">Requires SuperAdmin — you are {roleLabel}.</div>}
                   </div>
                   <Tooltip>
                     <Tooltip.Trigger>

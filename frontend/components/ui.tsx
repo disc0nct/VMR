@@ -69,7 +69,7 @@ export function Card({ title, subtitle, actions, children, className = "", paddi
         <HeroCard.Header className="flex flex-row flex-wrap items-center justify-between gap-3 px-4 pt-3 pb-2">
           <div>
             {title && <HeroCard.Title className="text-xs font-semibold text-text-primary uppercase tracking-wide">{title}</HeroCard.Title>}
-            {subtitle && <HeroCard.Description className="text-2xs text-text-muted mt-0.5">{subtitle}</HeroCard.Description>}
+            {subtitle && <HeroCard.Description className="text-xs text-text-muted mt-0.5">{subtitle}</HeroCard.Description>}
           </div>
           {actions && <div className="flex items-center gap-2">{actions}</div>}
         </HeroCard.Header>
