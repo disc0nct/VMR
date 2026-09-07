@@ -317,6 +317,30 @@ a, input, select, textarea {
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 55%, transparent) !important;
 }
 
+/* Logout row: plain <button> (not a ListBox item), so it opts into the SAME
+   hover/active/focus treatment as the nav items above. */
+#logout-row {
+  transition: color 120ms ease, background-color 120ms ease !important;
+  transform: none !important;
+  border-radius: 8px;
+}
+#logout-row:active,
+#logout-row[data-pressed="true"] {
+  transform: none !important;
+  box-shadow: none !important;
+}
+#logout-row:hover {
+  background-color: color-mix(in srgb, var(--accent) 14%, transparent) !important;
+  color: var(--text-sidebar-active);
+  box-shadow: none !important;
+}
+#logout-row:focus-visible {
+  background-color: color-mix(in srgb, var(--accent) 20%, transparent);
+  color: var(--text-sidebar-active);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 55%, transparent);
+  outline-style: none;
+}
+
 /* ── Platform-wide surface shadow (clarity/visibility) ──
    Cards, table roots, overlays, popovers, select popovers, modal dialogs,
    drawers get a consistent elevation in BOTH themes (flat designs lose

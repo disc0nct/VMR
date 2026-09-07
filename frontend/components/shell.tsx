@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import Image from "next/image";
 import { Button as HeroButton, ListBox, Label, Skeleton } from "@heroui/react";
-import { LogOut, PanelLeftClose, PanelLeftOpen } from "lucide-react";
+import { PanelLeftClose, PanelLeftOpen } from "lucide-react";
 import { PopupToast } from "./toast";
 import logo from "./logo.png";
 import { usePathname, useRouter } from "next/navigation";
@@ -233,24 +233,18 @@ export function Shell({ children, active }: { children: React.ReactNode; active:
           )}
           {user && (
             <button
+              id="logout-row"
               onClick={handleLogout}
               title={collapsed ? "Log out" : undefined}
-              className="vmr-nav-row rounded-md py-[7px] text-[13px] text-[var(--text-sidebar)] hover:bg-[var(--bg-sidebar-hover)] hover:text-[var(--text-sidebar-active)] transition-colors w-full"
+              aria-label="Log out"
+              className="vmr-nav-row rounded-md py-[7px] text-[13px] w-full text-[var(--text-sidebar)]"
             >
               <span className="nav-item-inner flex items-center gap-2.5">
-                <LogOut size={16} className="shrink-0" strokeWidth={1.8} />
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="shrink-0"><path strokeLinecap="round" strokeLinejoin="round" d="M15 12H3m0 0l4-4m-4 4l4 4m10 5h3a2 2 0 002-2V7a2 2 0 00-2-2h-3"/></svg>
                 <span className="nav-label">Log out</span>
               </span>
             </button>
           )}
-        </div>
-
-        {/* Footer */}
-        <div className="sidebar-footer px-3 py-3 shrink-0">
-          <div className="mono text-2xs text-[var(--text-muted)] leading-relaxed">
-            <div>on-prem · air-gapped</div>
-            <div>hash-chained audit</div>
-          </div>
         </div>
       </aside>
 
