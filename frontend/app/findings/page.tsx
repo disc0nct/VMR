@@ -127,6 +127,9 @@ export default function FindingsPage() {  const auth = useAuth();
   const [dateTo, setDateTo] = useState("");
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(15);
+  // True filtered count from the server (pre-pagination). Replaces the old
+  // `findings.length` pager math, which was capped at the API's 500-row slice.
+  const [serverTotal, setServerTotal] = useState(0);
   const [selected, setSelected] = useState<any | null>(null);
   const [triageTarget, setTriageTarget] = useState<any | null>(null);
   const [bulkBusy, setBulkBusy] = useState(false);
@@ -237,20 +240,44 @@ export default function FindingsPage() {  const auth = useAuth();
     if (manual) setRefreshing(true);
     setLoading(true);
     setFetchError("");
+    // Server-side pagination: page/pageSize/offset go over the wire along
+    // with EVERY client-filterable dimension (device, severity band, first-seen
+    // window, verified-tab status). The fleet queue holds 10k+ rows — the old
+    // fetch capped at the API's default 500 and paged a truncated slice, which
+    // also made the device dropdown show empty/wrong results for devices whose
+    // findings fell outside the first 500 rows. Server `total` is the true
+    // filtered count; the pager pages through all of it.
     const params = new URLSearchParams();
     if (filters.kev) params.set("kev", "true");
     if (filters.riskMin > 0) params.set("risk_min", String(filters.riskMin));
     if (filters.group) params.set("group", filters.group);
     if (filters.q.trim()) params.set("q", filters.q.trim());
+    // device + severity + first-seen go server-side now
+    if (deviceFilter) params.set("deviceId", deviceFilter);
+    const sevBands: Record<string, [number, number | null]> = {
+      Critical: [90, null],
+      High: [70, 89.999],
+      Medium: [40, 69.999],
+      Low: [0, 39.999],
+    };
+    if (severityFilter !== "All" && sevBands[severityFilter]) {
+      const [lo, hi] = sevBands[severityFilter];
+      params.set("risk_min", String(lo));
+      if (hi !== null) params.set("risk_max", String(hi));
+    }
+    if (dateFrom) params.set("firstSeen_from", dateFrom);
+    if (dateTo) params.set("firstSeen_to", dateTo);
     const stNorm = filters.status.toLowerCase();
     if (filters.status !== "All") {
-      // Verified tab covers both `verified` and `verified_fixed`: the server
-      // only understands single literal statuses, so we fetch unfiltered and
-      // narrow client-side (see `filtered` below).
-      if (stNorm !== "verified") params.set("status", filters.status);
+      // Verified tab covers both `verified` and `verified_fixed` — the server
+      // expands status=verified into an IN-clause over both, so it goes over
+      // the wire like every other tab.
+      params.set("status", stNorm === "verified" ? "verified" : filters.status);
     }
     if (stNorm === "dismissed") params.set("includeDismissed", "true");
-    // for All we hide dismissed by default; for dismissed tab we include
+    // pagination
+    params.set("limit", String(pageSize));
+    params.set("offset", String((page - 1) * pageSize));
     const t = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
     try {
       const res = await fetch(`${API}/findings?${params.toString()}`, { headers: t ? { Authorization: `Bearer ${t}` } : {} });
@@ -258,12 +285,13 @@ export default function FindingsPage() {  const auth = useAuth();
       const j = await res.json();
       setFindings(j.findings || []);
       setStats(j.stats || null);
+      setServerTotal(typeof j.total === "number" ? j.total : (j.findings || []).length);
     } catch {
       setFetchError("Failed to load findings. Check the API and retry.");
     }
     setLoading(false);
     setRefreshing(false);
-  }, [filters]);
+  }, [filters, deviceFilter, severityFilter, dateFrom, dateTo, page, pageSize]);
 
   useEffect(() => {
     fetchFindings();
@@ -314,50 +342,29 @@ export default function FindingsPage() {  const auth = useAuth();
     return m;
   }, [devices]);
 
-  // client-side filters: device + severity + firstSeen range (server still handles kev/risk/group/q/status)
-  // + status narrowing for the Verified tab (covers both `verified` and `verified_fixed`)
-  const filtered = useMemo(() => {
-    const stN = filters.status.toLowerCase();
-    return findings.filter((f: any) => {
-      if (filters.status !== "All") {
-        if (stN === "verified") {
-          if (f.status !== "verified" && f.status !== "verified_fixed") return false;
-        } else if (String(f.status || "").toLowerCase() !== stN) return false;
-      }
-      if (deviceFilter && String(f.deviceId) !== String(deviceFilter)) return false;
-      const r = typeof f.riskScore === "number" ? f.riskScore : 0;
-      if (severityFilter === "Critical" && !(r >= 90)) return false;
-      if (severityFilter === "High" && !(r >= 70 && r <= 89)) return false;
-      if (severityFilter === "Medium" && !(r >= 40 && r <= 69)) return false;
-      if (severityFilter === "Low" && !(r < 40)) return false;
-      if (dateFrom || dateTo) {
-        if (!f.firstSeen) return false;
-        const t = new Date(f.firstSeen).getTime();
-        if (Number.isNaN(t)) return false;
-        if (dateFrom) {
-          const from = new Date(`${dateFrom}T00:00:00`).getTime();
-          if (t < from) return false;
-        }
-        if (dateTo) {
-          const to = new Date(`${dateTo}T23:59:59.999`).getTime();
-          if (t > to) return false;
-        }
-      }
-      return true;
-    });
-  }, [findings, deviceFilter, severityFilter, dateFrom, dateTo, filters.status]);
+  // Server-side filtering: the API already applied device/severity band/
+  // first-seen window/status filters for the requested page (see fetchFindings),
+  // so the old narrowing memo is now a pass-through — rows arrive pre-filtered.
+  // Kept as a plain alias (not a memo) because nothing needs to recompute.
+  const filtered = findings;
 
-  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+  // totalPages/pageEnd come from the SERVER total (the true filtered count),
+  // not the page slice — otherwise the queue caps at the API's 500-row default.
+  const totalPages = Math.max(1, Math.ceil(serverTotal / pageSize));
   const safePage = Math.min(Math.max(1, page), totalPages);
-  const paged = filtered.slice((safePage - 1) * pageSize, safePage * pageSize);
+  // the server already returned exactly this page — no client slicing
+  const paged = filtered;
   const pageNums = pageWindow(safePage, totalPages);
-  const pageStart = filtered.length === 0 ? 0 : (safePage - 1) * pageSize + 1;
-  const pageEnd = filtered.length === 0 ? 0 : Math.min(safePage * pageSize, filtered.length);
+  const pageStart = serverTotal === 0 ? 0 : (safePage - 1) * pageSize + 1;
+  const pageEnd = serverTotal === 0 ? 0 : Math.min(safePage * pageSize, serverTotal);
 
-  // reset to page 1 whenever any filter changes
+  // reset to page 1 whenever any filter changes (pageSize too — the per-page
+  // select already calls setPage(1), this covers filter switches; page/pageSize
+  // are fetch inputs now, so the effect must NOT depend on them or it'd fight
+  // the pager)
   useEffect(() => {
     setPage(1);
-  }, [filters, deviceFilter, severityFilter, dateFrom, dateTo]);
+  }, [filters, deviceFilter, severityFilter, dateFrom, dateTo, pageSize]);
 
   // Esc closes the detail drawer + triage modal + bulk dismiss modal
   useEffect(() => {
@@ -922,7 +929,7 @@ export default function FindingsPage() {  const auth = useAuth();
                   <div className="flex flex-wrap items-center justify-center gap-x-6 gap-y-2 w-full">
                     <Pagination size="sm">
                       <Pagination.Summary>
-                        Showing {pageStart}–{pageEnd} of {filtered.length}
+                        Showing {pageStart}–{pageEnd} of {serverTotal.toLocaleString()}
                       </Pagination.Summary>
                       <Pagination.Content>
                         <Pagination.Item>
@@ -1194,7 +1201,7 @@ export default function FindingsPage() {  const auth = useAuth();
         {/* Footer */}
         <div className="flex items-center justify-between text-2xs text-text-muted mono">
           <span>Sorted KEV-first via server ORDER is_kev DESC, risk DESC, sla_due ASC</span>
-          <span>{paged.length} of {filtered.length} shown (page {safePage}/{totalPages})</span>
+          <span>{paged.length} of {serverTotal.toLocaleString()} shown (page {safePage}/{totalPages})</span>
         </div>
 
         {/* Row-action toast (drawer has its own inline message) */}

@@ -75,6 +75,12 @@ vulnRouter.get('/', async (req, res) => {
   const kev = req.query.kev === 'true' ? true : req.query.kev === 'false' ? false : undefined;
   const status = req.query.status as string | undefined;
   const riskMin = req.query.risk_min ? parseInt(req.query.risk_min as string, 10) : req.query.riskMin ? parseInt(req.query.riskMin as string, 10) : undefined;
+  const riskMax = req.query.risk_max ? parseInt(req.query.risk_max as string, 10) : req.query.riskMax ? parseInt(req.query.riskMax as string, 10) : undefined;
+  // firstSeen window (YYYY-MM-DD or full ISO) — severity bands and the
+  // First-Seen date pair filter SERVER-side so the findings UI can page the
+  // whole queue (10k+ rows) instead of narrowing a capped 500-row slice.
+  const firstFrom = req.query.firstSeen_from as string | undefined;
+  const firstTo = req.query.firstSeen_to as string | undefined;
   const deviceId = req.query.deviceId as string | undefined;
   const group = req.query.group as string | undefined;
   const q = (req.query.q as string | undefined) || (req.query.cve as string | undefined) || (req.query.search as string | undefined);
@@ -114,7 +120,20 @@ vulnRouter.get('/', async (req, res) => {
     }
     if (statusCond) where.status = statusCond;
     if (deviceId) where.deviceId = deviceId;
-    if (riskMin !== undefined && !isNaN(riskMin)) where.riskScore = { gte: riskMin };
+    const riskCond: any = {};
+    if (riskMin !== undefined && !isNaN(riskMin)) riskCond.gte = riskMin;
+    if (riskMax !== undefined && !isNaN(riskMax)) riskCond.lte = riskMax;
+    if (Object.keys(riskCond).length) where.riskScore = riskCond;
+    const firstCond: any = {};
+    if (firstFrom && !isNaN(Date.parse(firstFrom))) firstCond.gte = new Date(firstFrom);
+    if (firstTo && !isNaN(Date.parse(firstTo))) {
+      const d = new Date(firstTo);
+      // date-only upper bound is inclusive to end-of-day (matches the old
+      // client-side `T23:59:59.999` compare)
+      if (/^\d{4}-\d{2}-\d{2}$/.test(firstTo)) d.setUTCHours(23, 59, 59, 999);
+      firstCond.lte = d;
+    }
+    if (Object.keys(firstCond).length) where.firstSeen = firstCond;
     if (group) where.device = { group };
     const vulnCond: any = {};
     if (kev !== undefined) vulnCond.kev = kev;
@@ -175,6 +194,13 @@ vulnRouter.get('/', async (req, res) => {
       }
     }
     if (riskMin !== undefined && !isNaN(riskMin)) filtered = filtered.filter(f => f.riskScore >= riskMin);
+    if (riskMax !== undefined && !isNaN(riskMax)) filtered = filtered.filter(f => f.riskScore <= riskMax);
+    if (firstFrom && !isNaN(Date.parse(firstFrom))) filtered = filtered.filter(f => f.firstSeen && new Date(f.firstSeen) >= new Date(firstFrom));
+    if (firstTo && !isNaN(Date.parse(firstTo))) {
+      const dTo = new Date(firstTo);
+      if (/^\d{4}-\d{2}-\d{2}$/.test(firstTo)) dTo.setUTCHours(23, 59, 59, 999);
+      filtered = filtered.filter(f => f.firstSeen && new Date(f.firstSeen) <= dTo);
+    }
     if (!includeDismissed) {
       const excluded = await getExcludedCves();
       if (excluded.size) {
