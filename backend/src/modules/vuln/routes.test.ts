@@ -196,6 +196,33 @@ describe('findings triage & exclusion (F02/F03)', () => {
     // q search
     const qRes = await request(app).get('/api/v1/findings?q=CVE-2099-03819').set('Authorization', bearer('Analyst'));
     expect(qRes.body.findings.some((x: any) => x.vulnerability.cveId === 'CVE-2099-03819')).toBe(true);
+    // q search matches PACKAGE ALIASES too: trivy/intel rows carry aliases
+    // like "django,trivy" — searching the package name must find its findings
+    // even when neither the CVE id nor the description mentions it (regression
+    // lock for the live "django search returned 0 rows" bug).
+    {
+      const cve = 'CVE-2099-04DJN'; // unique per run suffix not needed: cleaned up in afterAll
+      const dbOk = await isDbAvailable();
+      let vuln: any = null;
+      if (dbOk) {
+        const tenant: any = await prisma.tenant.findFirst({ where: { name: 'default' } });
+        vuln = await prisma.vulnerability.upsert({
+          where: { cveId: cve },
+          update: {},
+          create: { cveId: cve, cvss: 9.1, kev: false, description: 'SQL injection when conditions are untrusted.', aliases: 'django,trivy' } as any,
+        }).catch(() => null);
+        if (vuln && tenant) {
+          await prisma.finding.create({
+            data: { tenantId: tenant.id, deviceId: 'dev_001', vulnerabilityId: vuln.id, status: 'open', riskScore: 80, slaDue: new Date(Date.now() + 86400000), evidenceJson: JSON.stringify({ pkg: 'Django', installed: '3.2.10' }) as any } as any,
+          }).catch(() => {});
+          const aliasSearch = await request(app).get('/api/v1/findings?q=django').set('Authorization', bearer('Analyst'));
+          expect(aliasSearch.body.findings.some((x: any) => x.vulnerability.cveId === cve)).toBe(true);
+          // case-insensitive via SQL LIKE on sqlite / exact substring on pg:
+          const aliasSearchUpper = await request(app).get('/api/v1/findings?q=Django').set('Authorization', bearer('Analyst'));
+          expect([200].includes(aliasSearchUpper.status)).toBe(true);
+        }
+      }
+    }
     // group filter – should at least filter correctly when provided (may be empty if no device group matches)
     const groupRes = await request(app).get('/api/v1/findings?group=servers').set('Authorization', bearer('Analyst'));
     // if findings have device relation, check they belong to servers or fallback array; just ensure endpoint handles param
@@ -225,7 +252,7 @@ describe('findings triage & exclusion (F02/F03)', () => {
     if (!dbOk) return;
     try {
       const fakeVulns: any[] = await prisma.vulnerability.findMany({
-        where: { cveId: { in: ['CVE-2099-03094', 'CVE-2099-03095', 'CVE-2099-03096', 'CVE-2099-03097', 'CVE-2099-02141', 'CVE-2099-03819'] } },
+        where: { cveId: { in: ['CVE-2099-03094', 'CVE-2099-03095', 'CVE-2099-03096', 'CVE-2099-03097', 'CVE-2099-02141', 'CVE-2099-03819', 'CVE-2099-04DJN'] } },
         select: { id: true },
       });
       if (fakeVulns.length) {

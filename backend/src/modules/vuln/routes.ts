@@ -143,9 +143,15 @@ vulnRouter.get('/', async (req, res) => {
     }
     if (Object.keys(vulnCond).length) where.vulnerability = vulnCond;
     if (q) {
+      // Search matches CVE id + description + package aliases. Aliases carry
+      // the trivy/intel package names ("django", "curl", "libxml2"…), so a
+      // package-name search finds its findings even when the CVE text never
+      // mentions the package (proven live: "django" returned 0 rows before
+      // this — the CVE descriptions don't contain the word).
       where.OR = [
         { vulnerability: { cveId: { contains: String(q) } } },
         { vulnerability: { description: { contains: String(q) } } },
+        { vulnerability: { aliases: { contains: String(q) } } },
       ];
     }
     const [total, dbPage] = await Promise.all([
@@ -210,7 +216,7 @@ vulnRouter.get('/', async (req, res) => {
     }
     if (q) {
       const qq = String(q).toLowerCase();
-      filtered = filtered.filter(f => String(f.vulnerability.cveId).toLowerCase().includes(qq) || String(f.vulnerability.description || '').toLowerCase().includes(qq));
+      filtered = filtered.filter(f => String(f.vulnerability.cveId).toLowerCase().includes(qq) || String(f.vulnerability.description || '').toLowerCase().includes(qq) || String(f.vulnerability.aliases || '').toLowerCase().includes(qq));
     }
     if (group) {
       filtered = filtered.filter(f => (f.device?.group === group) || (f.group === group));

@@ -115,8 +115,13 @@ model Finding {
   dismissedReason String?
   dismissedUntil  DateTime?
   @@index([tenantId, status, riskScore(sort: Desc)])
-  @@index([deviceId])
   @@index([vulnerabilityId])
+  // One finding per (device, vulnerability): scanner batches and parallel
+  // inventory POSTs can race the app-level findFirst checks — the unique
+  // index is the hard guarantee. Finding state transitions reuse the SAME row
+  // (dismiss → reopen → verified_fixed), they never create a second one.
+  // (covers deviceId lookups too: leading column of the composite)
+  @@unique([deviceId, vulnerabilityId])
 }
 
 model Policy {

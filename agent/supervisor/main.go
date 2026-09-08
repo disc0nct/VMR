@@ -382,7 +382,9 @@ func runCmd(timeout time.Duration, name string, args ...string) (string, int) {
 }
 
 // --- Trivy scan (optional; graceful when binary absent) ---
-// Runs `trivy fs --format json --scanners vuln <root>` and extracts Results[].Vulnerabilities.
+// Runs `trivy rootfs --format json --scanners vuln <root>` (installed-package
+// analysis — dpkg/rpm status AND pip/npm/etc site-packages; see the rootfs
+// note inside) and extracts Results[].Vulnerabilities.
 	// Output JSON appended to inventory as collectors.trivy: [{cve, pkg, installed, fixed, cvss, severity, title, description}]
 func runTrivy(cfg Config) []map[string]interface{} {
 	trivyBin := os.Getenv("VMR_TRIVY_PATH")
@@ -411,13 +413,29 @@ func runTrivy(cfg Config) []map[string]interface{} {
 	} else {
 		root = "/"
 	}
-	out, code := runCmd(20*time.Minute, trivyBin, "fs", "--format", "json", "--scanners", "vuln", "--quiet", root)
+	// `rootfs` mode (NOT `fs`): `fs` only analyzes lockfiles (requirements.txt,
+	// package.json…), so INSTALLED packages — pip site-packages, npm globals,
+	// anything without a lockfile — were silently invisible on live hosts
+	// (proven live: Django/requests/urllib3 installed on Lubuntu produced zero
+	// findings under `fs` and full CVE lists under `rootfs`). `rootfs` analyzes
+	// installed packages the same way image scanning does.
+	runRootfs := func(extra ...string) (string, int) {
+		args := append([]string{"rootfs", "--format", "json", "--scanners", "vuln", "--quiet"}, extra...)
+		return runCmd(20*time.Minute, trivyBin, append(args, root)...)
+	}
+	out, code := runRootfs()
+	if code != 0 {
+		// Ancient trivy without the rootfs subcommand — degrade to fs so the
+		// dpkg/lockfile level keeps working instead of losing scans entirely.
+		log.Printf("trivy rootfs exited %d, falling back to fs mode", code)
+		out, code = runCmd(20*time.Minute, trivyBin, "fs", "--format", "json", "--scanners", "vuln", "--quiet", root)
+	}
 	if code != 0 {
 		// DB refresh often fails on slow/offline networks (mirror unreachable) while a
 		// perfectly good cached DB sits on disk. A slightly stale DB beats no scan
 		// (air-gapped installs depend on this) — retry with the cache only.
 		log.Printf("trivy full scan exited %d, retrying with cached DB (--skip-db-update)", code)
-		out, code = runCmd(20*time.Minute, trivyBin, "fs", "--format", "json", "--scanners", "vuln", "--quiet", "--skip-db-update", root)
+		out, code = runRootfs("--skip-db-update")
 	}
 	if code != 0 {
 		log.Printf("trivy exited %d — skipping", code)
@@ -1912,7 +1930,12 @@ func execLinux(action, pkg, name, svc, port, script string, params map[string]in
 			return fmt.Sprintf("script_run_sandboxed rejected: script %d bytes exceeds %d-byte cap", len(script), maxScriptBytes), 1
 		}
 		tmp := fmt.Sprintf("/tmp/vmr-script-%d.sh", time.Now().UnixNano())
-		if err := os.WriteFile(tmp, []byte(script), 0700); err != nil {
+		// 0644 (not 0700): the file is executed via runuser/setpriv/su as
+		// `nobody`, which cannot read a root-owned 0700 file — the script
+		// failed with "Can't open /tmp/vmr-script-*.sh" (proven live). The
+		// low-priv runner still constrains WHAT the script can do; world-read
+		// on a per-run random temp file is acceptable.
+		if err := os.WriteFile(tmp, []byte(script), 0644); err != nil {
 			return "write script fail", 1
 		}
 		defer os.Remove(tmp)

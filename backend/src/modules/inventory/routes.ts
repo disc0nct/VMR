@@ -167,10 +167,12 @@ const inventorySchema = z.object({
     ports: z.array(z.record(z.any())).optional(),
     services: z.array(z.record(z.any())).optional(),
     // Optional enrichment collectors (gracefully skipped when absent)
+    // kev is nullable: some agents/replays emit kev:null (no KEV info) — that
+    // is a valid "unknown", not a schema violation (400s killed a real ingest).
     trivy: z.array(z.object({
       cve: z.string(), pkg: z.string().optional(), installed: z.string().optional(), fixed: z.string().optional(),
       cvss: z.number().nullable().optional(), severity: z.string().optional(), title: z.string().optional(), target: z.string().optional(),
-      kev: z.boolean().optional(), // agent-side CISA KEV cache flag (offline catalog)
+      kev: z.boolean().nullable().optional(), // agent-side CISA KEV cache flag (offline catalog)
       description: z.string().optional(), // full trivy Description (NVD text); title is the one-line summary
     })).optional(),
     osquery: z.object({
@@ -225,6 +227,9 @@ inventoryRouter.post('/:id/inventory', async (req, res) => {
               const risk = computeRiskScore({ cvss: v.cvss, isKev: v.kev, criticality: updated.criticality || 3 });
               const slaDue = computeSlaDue(risk, v.kev, v.cvss);
               const evidence: any = { software: s, matchedAlias: true, cpe: s.cpe || `${s.name} ${s.version}`, fixedVersion: v.fixedVersion };
+              // Unique index race guard: a parallel inventory POST may insert
+              // the same (device, vulnerability) between our findFirst and
+              // create. P2002 = duplicate → treat as already-known, skip.
               const createdFinding: any = await prisma.finding.create({
                 data: {
                   tenantId,
@@ -235,7 +240,11 @@ inventoryRouter.post('/:id/inventory', async (req, res) => {
                   evidenceJson: isSqlite ? JSON.stringify(evidence) : evidence,
                   slaDue,
                 } as any,
+              }).catch((createErr: any) => {
+                if (createErr?.code === 'P2002') return null; // lost the race — the other POST created it
+                throw createErr;
               });
+              if (!createdFinding) continue; // lost the insert race — nothing new to audit or auto-remediate
               try {
                 const { appendAudit } = await import('../audit/routes.js');
                 await appendAudit({ action: 'finding.discovered', targetType: 'finding', targetId: createdFinding.id, afterJson: { cve: v.cveId, host: updated.hostname, software: `${s.name} ${s.version}`, risk } });
@@ -503,9 +512,23 @@ inventoryRouter.post('/:id/inventory', async (req, res) => {
           });
         }
 
-        // createMany is atomic and much faster than individual creates
+        // createMany is atomic and much faster than individual creates.
+        // Unique-index race guard: a parallel inventory POST (failover retry,
+        // drain + live overlap) may insert overlapping findings between our
+        // existingFindings read and this createMany — the whole batch would
+        // fail on P2002. On P2002, fall back to per-row creates that skip
+        // duplicates individually so the rest of the batch still lands.
         if (newFindings.length) {
-          await (prisma.finding as any).createMany({ data: newFindings });
+          try {
+            await (prisma.finding as any).createMany({ data: newFindings });
+          } catch (batchErr: any) {
+            if (batchErr?.code !== 'P2002') throw batchErr;
+            for (const nf of newFindings) {
+              await (prisma.finding as any).create({ data: nf }).catch((rowErr: any) => {
+                if (rowErr?.code !== 'P2002') throw rowErr; // skip only dup rows
+              });
+            }
+          }
           if (process.env.LOG_LEVEL === 'debug') console.log(`[trivy] created ${newFindings.length} new findings for ${updated.hostname} (${existingFindingSet.size} already known, ${trivyList.length} total CVEs)`);
 
           // Single audit entry for the batch (not per-finding — 16K audit entries is wasteful)
