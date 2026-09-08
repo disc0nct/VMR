@@ -201,6 +201,10 @@ inventoryRouter.post('/:id/inventory', async (req, res) => {
         ...(parsed.data.criticality ? { criticality: parsed.data.criticality } : {}),
       },
     });
+    // Vulns still version-matched by current software (correlation truth) —
+    // filled by the correlation block, read by the version-compare resolver
+    // that runs after the trivy block.
+    const matchedVulnIds = new Set<string>();
     if (parsed.data.collectors?.software) {
       for (const s of parsed.data.collectors.software) {
         const existing = await prisma.software.findFirst({ where: { deviceId: updated.id, name: s.name } });
@@ -222,6 +226,7 @@ inventoryRouter.post('/:id/inventory', async (req, res) => {
         for (const s of parsed.data.collectors.software) {
           for (const v of candidateVulns(aliasIndex, String(s.name || ''))) {
             if (!matchesVuln(v, s)) continue;
+            matchedVulnIds.add(v.id);
             const existingFinding = await prisma.finding.findFirst({ where: { deviceId: updated.id, vulnerabilityId: v.id } });
             if (!existingFinding) {
               const risk = computeRiskScore({ cvss: v.cvss, isKev: v.kev, criticality: updated.criticality || 3 });
@@ -399,6 +404,11 @@ inventoryRouter.post('/:id/inventory', async (req, res) => {
     }
     // Trivy scanner results: batch-ingest ALL CVEs (auto-upsert Vulnerability) + findings
     const trivy = (parsed.data.collectors as any)?.trivy;
+    // Hoisted for the correlation resolver below (runs after the trivy block):
+    // trivySeen = unique CVEs this scan reported; openTrivyCount = the device's
+    // open trivy-sourced finding count before resolution (small-scan guard).
+    const trivySeen: Map<string, any> = new Map();
+    let openTrivyCount = 0;
     if (Array.isArray(trivy) && trivy.length) {
       try {
         const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
@@ -406,7 +416,7 @@ inventoryRouter.post('/:id/inventory', async (req, res) => {
         const isSqlite = isSqliteUrl();
 
         // 1. Normalize: dedupe by CVE, validate
-        const trivyMap = new Map<string, any>();
+        const trivyMap = trivySeen;
         for (const tv of trivy) {
           if (!tv?.cve || !/^CVE-/i.test(String(tv.cve))) continue;
           const cveId = String(tv.cve).toUpperCase();
@@ -490,15 +500,37 @@ inventoryRouter.post('/:id/inventory', async (req, res) => {
         // 3. Batch-create findings: get existing finding keys for this device, skip already-known
         const existingFindings = await prisma.finding.findMany({
           where: { deviceId: updated.id },
-          select: { vulnerabilityId: true },
+          select: { id: true, vulnerabilityId: true, status: true },
         });
         const existingFindingSet = new Set(existingFindings.map((f: any) => f.vulnerabilityId));
+        // Rediscovered CVEs on rows previously resolved (verified_fixed /
+        // failed) REOPEN the same row — the vulnerability is back. Open-ish
+        // statuses (open/triaged/approved/in_progress) are already tracked and
+        // skipped; dismissed stays dismissed (operator decision).
+        const reopenableStatuses = new Set(['verified_fixed', 'failed']);
+        const vulnIdToFinding = new Map(existingFindings.map((f: any) => [f.vulnerabilityId, f]));
 
         const newFindings: any[] = [];
         for (const tv of trivyList) {
           const cveId = String(tv.cve).toUpperCase();
           const vulnId = vulnIdMap.get(cveId);
-          if (!vulnId || existingFindingSet.has(vulnId)) continue;
+          if (!vulnId) continue;
+          if (existingFindingSet.has(vulnId)) {
+            // Reopen resolved rows when the scanner sees the vuln again
+            const prior = vulnIdToFinding.get(vulnId);
+            if (prior && reopenableStatuses.has(prior.status)) {
+              const cvss = typeof tv.cvss === 'number' ? tv.cvss : null;
+              const vulnRow = existingVulnMap.get(cveId);
+              const isKev = vulnRow?.kev === true || tv.kev === true;
+              const risk = computeRiskScore({ cvss, isKev, criticality: updated.criticality || 3 });
+              const evidence: any = { scanner: 'trivy', pkg: tv.pkg, installed: tv.installed, fixed: tv.fixed, severity: tv.severity, target: tv.target, reopenedAt: new Date().toISOString() };
+              await prisma.finding.update({
+                where: { id: prior.id },
+                data: { status: 'open', riskScore: risk, slaDue: computeSlaDue(risk, isKev, cvss), evidenceJson: isSqlite ? JSON.stringify(evidence) : evidence },
+              }).catch(() => null);
+            }
+            continue;
+          }
           const cvss = typeof tv.cvss === 'number' ? tv.cvss : null;
           // KEV status: intel DB (seeded/imported) wins, else agent-side flag from its offline KEV cache
           const vulnRow = existingVulnMap.get(cveId);
@@ -536,6 +568,114 @@ inventoryRouter.post('/:id/inventory', async (req, res) => {
             const a: any = await import('../audit/routes.js');
             await a.appendAudit({ action: 'finding.batch_discovered', targetType: 'device', targetId: updated.id, afterJson: { scanner: 'trivy', host: updated.hostname, newFindings: newFindings.length, totalCves: trivyList.length } });
           } catch {}
+        }
+
+        // ── Scanner-absence resolution ─────────────────────────────────────
+        // A trivy scan that no longer reports a CVE IS the verification that
+        // the vulnerability is gone (package upgraded/removed — semantic
+        // version compare already gates discovery, so absence = fixed).
+        // Resolve this device's OPEN trivy-sourced findings whose CVE did not
+        // appear in this scan. State transitions reuse the row: verified_fixed
+        // is terminal-unless-rescan sees it again (discovery reopens).
+        // Never auto-resolve dismissed findings (operator decision stands).
+        // Safety: skip on an anomalously small scan (partial trivy output).
+        // "Small" is relative: fewer seen CVEs than 10% of the device's open
+        // trivy findings, UNLESS the device's whole trivy finding population
+        // is small anyway (< 50) — then even a tiny scan is authoritative.
+        // Pool discipline: JS-side filtering + chunked writes (P2024 guard).
+        try {
+          const seenCveIds = [...trivyMap.keys()];
+          const seenSet = new Set(seenCveIds);
+          openTrivyCount = await prisma.finding.count({
+            where: { deviceId: updated.id, status: { in: ['open', 'triaged', 'remediation_approved', 'in_progress', 'failed'] }, evidenceJson: { contains: '"scanner":"trivy"' } },
+          }).catch(() => 0);
+          const smallScan = seenCveIds.length < Math.max(10, openTrivyCount * 0.1) && openTrivyCount >= 50;
+          if (seenCveIds.length > 0 && !smallScan) {
+            const openTrivyFindings: any[] = await prisma.finding.findMany({
+              where: {
+                deviceId: updated.id,
+                status: { in: ['open', 'triaged', 'remediation_approved', 'in_progress', 'failed'] },
+                evidenceJson: { contains: '"scanner":"trivy"' },
+              },
+              select: { id: true, evidenceJson: true, vulnerability: { select: { cveId: true } } },
+              take: 6000,
+            });
+            // Only rows whose CVE did NOT appear in this scan
+            const toResolve = openTrivyFindings.filter((f: any) => !seenSet.has(f.vulnerability.cveId));
+            if (toResolve.length) {
+              const now = new Date();
+              for (let i = 0; i < toResolve.length; i += 10) {
+                await Promise.all(toResolve.slice(i, i + 10).map((f: any) => {
+                  const prior = typeof f.evidenceJson === 'string' ? (() => { try { return JSON.parse(f.evidenceJson); } catch { return f.evidenceJson; } })() : f.evidenceJson;
+                  const res = { scanner: 'trivy', verified: true, method: 'scanner-absent', verifiedAt: now.toISOString(), priorEvidence: prior };
+                  return prisma.finding.update({
+                    where: { id: f.id },
+                    data: { status: 'verified_fixed', lastSeen: now, evidenceJson: (isSqlite ? JSON.stringify(res) : res) as any },
+                  }).catch(() => null);
+                }));
+              }
+              try {
+                const a: any = await import('../audit/routes.js');
+                await a.appendAudit({ action: 'finding.batch_verified', targetType: 'device', targetId: updated.id, afterJson: { scanner: 'trivy', host: updated.hostname, method: 'scanner-absent', resolved: toResolve.length, sample: toResolve.slice(0, 10).map((f: any) => f.vulnerability.cveId) } });
+              } catch {}
+            }
+          }
+        } catch (e) {
+          console.warn('[inventory] scanner-absence resolution failed', String(e).slice(0, 200));
+        }
+
+        // ── Version-compare resolution (alias-correlation findings) ────────
+        // Open correlation findings resolve when EITHER:
+        //  (a) no installed software version-matches the vulnerability anymore
+        //      (upgraded past fixed / package removed), OR
+        //  (b) trivy ran this cycle and did NOT report the CVE at all — on a
+        //      distro host trivy's Ubuntu-aware data is authoritative, so an
+        //      absent CVE means backported fixes the upstream version-compare
+        //      can't see (e.g. python3-urllib3 1.25.8-2ubuntu0.4 vs upstream
+        //      fixed 1.26.17 — apt backport, actually patched).
+        // Runs AFTER the trivy block so trivyMap is in scope. Same pool
+        // discipline (JS filter + chunked writes) and inventory-collapse guard
+        // as the trivy-side resolver.
+        try {
+          const swRows = parsed.data.collectors?.software || [];
+          const storedSw = await prisma.software.count({ where: { deviceId: updated.id } });
+          const isSqlite2 = isSqliteUrl();
+          const trivyRan = trivyMap.size > 0 && (trivyMap.size >= Math.max(10, openTrivyCount * 0.1) || openTrivyCount < 50);
+          if (swRows.length > 0 && (storedSw === 0 || swRows.length >= storedSw * 0.5)) {
+            const openCorr: any[] = await prisma.finding.findMany({
+              where: {
+                deviceId: updated.id,
+                status: { in: ['open', 'triaged', 'remediation_approved', 'in_progress', 'failed'] },
+                evidenceJson: { contains: '"matchedAlias"' },
+              },
+              select: { id: true, evidenceJson: true, vulnerabilityId: true, vulnerability: { select: { cveId: true } } },
+              take: 6000,
+            });
+            const toResolve = openCorr.filter((f: any) => {
+              if (trivyRan && !trivyMap.has(f.vulnerability.cveId)) return true; // trivy: not vulnerable
+              return !matchedVulnIds.has(f.vulnerabilityId); // upstream compare: no longer matches
+            });
+            if (toResolve.length) {
+              const now = new Date();
+              for (let i = 0; i < toResolve.length; i += 10) {
+                await Promise.all(toResolve.slice(i, i + 10).map((f: any) => {
+                  const prior = typeof f.evidenceJson === 'string' ? (() => { try { return JSON.parse(f.evidenceJson); } catch { return null; } })() : f.evidenceJson;
+                  const method = trivyRan && !trivyMap.has(f.vulnerability.cveId) ? 'scanner-absent' : (prior?.software ? 'version-gone' : 'scanner-absent');
+                  const res = { matchedAlias: true, verified: true, method, verifiedAt: now.toISOString(), priorEvidence: prior };
+                  return prisma.finding.update({
+                    where: { id: f.id },
+                    data: { status: 'verified_fixed', lastSeen: now, evidenceJson: (isSqlite2 ? JSON.stringify(res) : res) as any },
+                  }).catch(() => null);
+                }));
+              }
+              try {
+                const a: any = await import('../audit/routes.js');
+                await a.appendAudit({ action: 'finding.batch_verified', targetType: 'device', targetId: updated.id, afterJson: { scanner: 'alias-correlation', host: updated.hostname, method: 'version-compare', resolved: toResolve.length } });
+              } catch {}
+            }
+          }
+        } catch (e) {
+          console.warn('[inventory] correlation resolution failed', String(e).slice(0, 200));
         }
       } catch (e) {
         console.warn('[inventory] trivy ingest failed', String(e).slice(0, 300));
