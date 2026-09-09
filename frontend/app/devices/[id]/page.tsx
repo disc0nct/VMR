@@ -13,7 +13,7 @@ import { EolExceptionModal, EolStateBadge, EOL_DATE_STATES, exceptionStateLabel,
 import { humanAction, humanStatus, timeAgo, fmtDateTime, shortHash, prettyOs } from "../../../components/format";
 import { authHeaders } from "../../../components/auth";
 import { useRole } from "../../../components/rbac";
-import { ArrowLeft, Check, FilePlus2, Radar, Undo2, Wrench } from "lucide-react";
+import { ArrowLeft, Check, ChevronDown, ChevronUp, FilePlus2, Radar, Undo2, Wrench } from "lucide-react";
 
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
 
@@ -75,6 +75,8 @@ export default function DevicePage() {
   const [rollbackOpen, setRollbackOpen] = useState(false);
   const [rollbackReason, setRollbackReason] = useState("operator rollback");
   const [excModalOpen, setExcModalOpen] = useState(false);
+  // Remediation tasks card is collapsible (long history buries the evidence section)
+  const [tasksOpen, setTasksOpen] = useState(false);
 
   function setStatusMsg(m: string) {
     setMsg(m);
@@ -206,13 +208,8 @@ export default function DevicePage() {
       const j = await res.json();
       if (!res.ok) setStatusMsg(`Rescan failed: ${j.error || res.status}`);
       else setStatusMsg(`Rescan triggered: ${j.message || `${j.scans?.length} scan(s)`} — agent will re-collect and correlate`);
-      // refresh scans
-      setTimeout(() => {
-        fetch(`${API}/findings?deviceId=${deviceId}`, { headers: authHeaders() })
-          .then((r) => r.json())
-          .then((d) => setFindings(d.findings || []))
-          .catch(() => { setFindingsError("Failed to load findings for this device."); });
-      }, 1500);
+      // refresh through the paginated fetch (keeps server total + page correct)
+      setTimeout(() => setReloadKey((k) => k + 1), 1500);
     } catch (e: any) {
       setStatusMsg(`Rescan error: ${String(e).slice(0, 80)}`);
     }
@@ -294,11 +291,6 @@ export default function DevicePage() {
         <PageHeader title="Device not found" subtitle="No device with this ID" />
         <Content>
           <ErrorState message={`404 — no device found for ID "${deviceId || "?"}"`} onRetry={() => setReloadKey((k) => k + 1)} />
-          <div className="mt-3">
-            <Link href="/devices" className="mono text-xs text-accent hover:underline">
-              <ArrowLeft size={14} className="shrink-0" />← Back to devices
-            </Link>
-          </div>
         </Content>
       </Shell>
     );
@@ -310,11 +302,6 @@ export default function DevicePage() {
         <PageHeader title="Device" subtitle={`Loading ${deviceId}…`} />
         <Content>
           <ErrorState message={loadError} onRetry={() => setReloadKey((k) => k + 1)} />
-          <div className="mt-3">
-            <Link href="/devices" className="mono text-xs text-accent hover:underline">
-              <ArrowLeft size={14} className="shrink-0" />← Back to devices
-            </Link>
-          </div>
         </Content>
       </Shell>
     );
@@ -333,12 +320,17 @@ export default function DevicePage() {
 
   const d = data.device || data;
   const sw = data.software || [];
+  // Human-friendly identity: lastSeen as plain "17s ago", IP shown as a real
+  // address (strip IPv6-mapped ::ffff: prefix), online dot up front.
+  const ip = String(d.ip || d.ipAddress || "").replace(/^::ffff:/, "") || null;
+  const online = d.online === true || (d.lastSeen && (Date.now() - new Date(d.lastSeen).getTime()) < 5 * 60 * 1000);
+  const onlineLabel = d.online === true ? "Online" : "Offline";
 
   return (
     <Shell active="/devices">
       <PageHeader
         title={d.hostname}
-        subtitle={`${prettyOs(d.os, d.osVersion)} • ${d.arch} • tier ${d.criticality} • group ${d.group}`}
+        subtitle={`${onlineLabel} • ${prettyOs(d.os, d.osVersion)} • ${d.arch} • tier ${d.criticality} • last seen ${timeAgo(d.lastSeen)}`}
         actions={
           <div className="flex items-center gap-2 flex-wrap">
             {canApprove ? (
@@ -412,23 +404,36 @@ export default function DevicePage() {
       <Content>
         {loadError && <div className="mb-3"><ErrorState message={loadError} onRetry={() => setReloadKey((k) => k + 1)} /></div>}
 
+        {/* Identity card: friendly summary on top; technical identifiers in a
+            collapsed monospace strip below (still one click to copy). The
+            single back link lives here — the shell topbar already carries the
+            nav; the PageHeader itself has no duplicate arrow. */}
         <Card>
-          <div className="flex items-center gap-2 flex-wrap">
-            <span className="display text-xl font-bold">{d.hostname}</span>
-            <Chip color="default" variant="soft" size="sm" className="font-mono text-2xs">{d.group}</Chip>
-            {d.certFingerprint && <Chip color="success" variant="soft" size="sm" className="font-mono text-2xs">✓ {shortHash(d.certFingerprint)}</Chip>}
-          </div>
-          <div className="mono text-xs text-text-muted mt-2">
-            {prettyOs(d.os, d.osVersion)} • {d.arch} • tier {d.criticality} • lastSeen {fmtDateTime(d.lastSeen)} ({timeAgo(d.lastSeen)})
-          </div>
-          <div className="mono text-xs text-text-muted mt-1">
-            ID {d.id} • IP {d.ip || d.ipAddress || "—"} • cert {d.certFingerprint ? shortHash(d.certFingerprint) : "—"}
-          </div>
-          <div className="mt-2 flex items-center gap-3 flex-wrap">
-            <Link href="/devices" className="mono text-xs text-accent hover:underline">
-              <ArrowLeft size={14} className="shrink-0" />← Back to devices
+          <div className="flex items-center justify-between gap-3 flex-wrap">
+            <div className="flex items-center gap-3 flex-wrap">
+              <span className={`inline-block h-2.5 w-2.5 rounded-full ${online ? "bg-[var(--success)]" : "bg-[var(--vermilion)]"}`} aria-hidden />
+              <span className="display text-xl font-bold">{d.hostname}</span>
+              <Chip color="default" variant="soft" size="sm">{d.group || "default"}</Chip>
+              <Chip color={online ? "success" : "danger"} variant="soft" size="sm">{onlineLabel}</Chip>
+              {d.certFingerprint && <Chip color="default" variant="soft" size="sm" className="font-mono text-2xs">Certificate verified</Chip>}
+            </div>
+            <Link href="/devices" className="mono text-xs text-accent hover:underline inline-flex items-center gap-1">
+              <ArrowLeft size={14} className="shrink-0" />All devices
             </Link>
-            {canDeleteDevice && (
+          </div>
+          <div className="text-sm text-text-secondary mt-2 flex flex-wrap gap-x-6 gap-y-1">
+            <span><span className="text-text-muted">Operating system:</span> {prettyOs(d.os, d.osVersion)}</span>
+            <span><span className="text-text-muted">Architecture:</span> {d.arch}</span>
+            <span><span className="text-text-muted">Criticality:</span> tier {d.criticality}</span>
+            <span><span className="text-text-muted">Last seen:</span> {timeAgo(d.lastSeen)} ({fmtDateTime(d.lastSeen)})</span>
+            <span><span className="text-text-muted">IP address:</span> {ip || "unknown"}</span>
+          </div>
+          <div className="mono text-2xs text-text-muted mt-2 pt-2 border-t border-[var(--border-default)] flex flex-wrap gap-x-4 gap-y-1">
+            <span>Device ID: {d.id}</span>
+            <span>TLS fingerprint: {d.certFingerprint ? shortHash(d.certFingerprint) : "—"}</span>
+          </div>
+          {canDeleteDevice && (
+            <div className="mt-2">
               <DeleteDeviceButton
                 deviceId={String(d.id)}
                 hostname={d.hostname || String(d.id)}
@@ -437,37 +442,37 @@ export default function DevicePage() {
                 compact
                 onDeleted={() => { router.push("/devices"); }}
               />
-            )}
-          </div>
+            </div>
+          )}
         </Card>
 
-        {/* Lifecycle card — vendor support status (payload always carries the
-            lifecycle object; `unknown` is the truthful "no data" state) */}
-        <Card title="Lifecycle" subtitle="Vendor support status for this host's operating system">
+        {/* Lifecycle card — human sentences, not raw field dumps */}
+        <Card title="Vendor support" subtitle="How long this operating system still receives security updates">
           <div className="flex items-center gap-3 flex-wrap">
             <EolStateBadge state={d.lifecycle?.state} />
-            <span className="mono text-xs text-text-secondary">
-              {/* The derived date is only meaningful past EOL — supported/approaching
-                  rows carry daysSinceEol 0, which would show a false "EOL <today>". */}
+            <span className="text-sm text-text-secondary">
               {EOL_DATE_STATES.includes(d.lifecycle?.state) && eolDateFromDaysSince(d.lifecycle?.daysSinceEol)
-                ? <>EOL {eolDateFromDaysSince(d.lifecycle?.daysSinceEol)} (approx. from {d.lifecycle?.daysSinceEol} days past)</>
+                ? <>Standard support ended <strong>{eolDateFromDaysSince(d.lifecycle?.daysSinceEol)}</strong> — about {d.lifecycle?.daysSinceEol} days ago. Security fixes now arrive only through paid extended support.</>
                 : d.lifecycle?.state === "approaching_eol"
-                  ? "Approaching end of life — see the Lifecycle page horizons for the exact date"
-                  : "EOL date unknown"}
+                  ? "Approaching end of life — plan the upgrade now; see the Lifecycle page for exact dates."
+                  : d.lifecycle?.state === "supported"
+                    ? "Fully supported by the vendor — receiving regular security updates."
+                    : "Support status could not be determined for this operating system."}
             </span>
-            <span className="mono text-xs text-text-muted">OS build {d.lifecycle?.osBuild || "—"}</span>
           </div>
           <div className="mt-2 flex items-center gap-3 flex-wrap">
             {d.lifecycle?.exception ? (
               <span className="inline-flex items-center gap-2">
-                <Chip color="accent" variant="soft" size="sm" className="font-mono text-2xs">{exceptionStateLabel(d.lifecycle.exception.state)}</Chip>
-                <span className="mono text-xs text-text-secondary">
-                  exception active • {d.lifecycle.exception.daysLeft}d left (expires {fmtDateTime(d.lifecycle.exception.expiresAt)})
+                <Chip color="accent" variant="soft" size="sm">{exceptionStateLabel(d.lifecycle.exception.state)}</Chip>
+                <span className="text-xs text-text-secondary">
+                  An approved exception keeps this host exempt from EOL SLA rules for {d.lifecycle.exception.daysLeft} more days (until {fmtDateTime(d.lifecycle.exception.expiresAt)}).
                 </span>
               </span>
             ) : (
-              <span className="mono text-xs text-text-muted">No active exception</span>
+              <span className="text-xs text-text-muted">No exception has been requested for this host.</span>
             )}
+          </div>
+          <div className="mt-2 flex items-center gap-3 flex-wrap">
             {canApprove ? (
               <Button variant="secondary" onClick={() => setExcModalOpen(true)}><FilePlus2 size={14} className="shrink-0" />Request exception</Button>
             ) : (
@@ -481,13 +486,13 @@ export default function DevicePage() {
               </Tooltip>
             )}
             <Link href={`/eol?state=${encodeURIComponent(d.lifecycle?.state || "unknown")}`} className="mono text-xs text-accent hover:underline">
-              View in Lifecycle page →
+              Open Lifecycle page →
             </Link>
           </div>
         </Card>
 
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          <Card title={`INSTALLED SOFTWARE (${sw.length})`}>
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
+          <Card title={`Installed software (${sw.length})`} subtitle="Everything the agent inventoried on this host">
             <ScrollShadow className="max-h-[300px] divide-y divide-[var(--border-default)] mono text-xs">
               {sw.map((s: any, i: number) => (
                 <div key={i} className="py-1.5 flex justify-between">
@@ -502,7 +507,7 @@ export default function DevicePage() {
               {!sw.length && <div className="text-text-muted">No software inventoried</div>}
             </ScrollShadow>
           </Card>
-          <Card title={`FINDINGS (${findingsTotal.toLocaleString()})`}>
+          <Card title={`Findings (${findingsTotal.toLocaleString()})`} subtitle="Vulnerabilities detected on this host — same layout as the Findings page">
             {/* Search + pagination run SERVER-side: the queue can hold
                 thousands of rows and the old unpaginated fetch capped at the
                 API's 500-row default (card showed the wrong count and only a
@@ -523,33 +528,66 @@ export default function DevicePage() {
                 </SearchField.Group>
               </SearchField>
             </div>
-            <ScrollShadow className="space-y-2 max-h-[300px]">
-              {findings.map((f: any) => (
-                <div key={f.id} className="border border-[var(--border-default)] rounded p-2 bg-bg-app">
-                  <div className="mono text-xs flex gap-2 flex-wrap items-center">
-                    <span className="font-semibold">{f.vulnerability?.cveId ?? "—"}</span>
-                    {f.vulnerability?.kev && <Chip color="danger" variant="soft" size="sm">KEV</Chip>}
-                    <span className="bg-[var(--bg-code)] border border-[var(--border-default)] px-1 rounded">risk {f.riskScore}</span>
-                    <span className="border border-[var(--border-default)] px-1 rounded">{f.status}</span>
-                  </div>
-                  <div className="text-xs mt-1">{f.vulnerability?.description ?? "—"}</div>
-                  <div className="mono text-[11px] text-text-muted mt-1">SLA {f.slaDue ? new Date(f.slaDue).toLocaleDateString() : "—"}</div>
-                  <div className="mt-2">
-                    <Button variant="ghost" onClick={() => fetchEvidence(f)} loading={evLoadingId === f.id}>
-                      View evidence
-                    </Button>
-                  </div>
-                </div>
-              ))}
-              {!findings.length && !findingsError && <div className="mono text-xs text-text-muted">No findings{findingsQ ? " match the search" : ""}</div>}
-              {findingsError && !findings.length && (
-                <Alert status="danger">
-                  <Alert.Indicator />
-                  <Alert.Content>
-                    <Alert.Description className="mono text-xs">Failed to load findings. <Button variant="ghost" size="sm" className="h-auto px-1 underline" onPress={() => setReloadKey((k) => k + 1)}>Retry</Button></Alert.Description>
-                  </Alert.Content>
-                </Alert>
-              )}
+            <ScrollShadow className="max-h-[420px]">
+              <Table variant="secondary">
+                <Table.ScrollContainer>
+                  <Table.Content aria-label="Device findings" className="min-w-[760px]">
+                    {/* Same columns/order as the Findings page table, minus
+                        the Device column (we're ON the device) and the bulk
+                        checkbox (no cross-device selection here). */}
+                    <Table.Header className="sticky top-0 z-10 bg-surface">
+                      <Table.Column isRowHeader>CVE</Table.Column>
+                      <Table.Column>Description</Table.Column>
+                      <Table.Column>Risk</Table.Column>
+                      <Table.Column>Status</Table.Column>
+                      <Table.Column>SLA due</Table.Column>
+                      <Table.Column>Actions</Table.Column>
+                    </Table.Header>
+                    <Table.Body
+                      renderEmptyState={() => (
+                        <div className="text-center py-3 text-text-muted text-xs">
+                          {!findings.length && !findingsError && <>{findingsQ ? "No findings match the search." : "No findings on this host."}</>}
+                          {findingsError && !findings.length && <>Failed to load findings. <Button variant="ghost" size="sm" className="h-auto px-1 underline" onPress={() => setReloadKey((k) => k + 1)}>Retry</Button></>}
+                        </div>
+                      )}
+                    >
+                      {findings.map((f: any) => (
+                        <Table.Row key={f.id} id={f.id}>
+                          <Table.Cell>
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="mono text-xs font-semibold">{f.vulnerability?.cveId ?? "—"}</span>
+                              {f.vulnerability?.kev && <Chip color="danger" variant="soft" size="sm">KEV</Chip>}
+                            </div>
+                          </Table.Cell>
+                          <Table.Cell>
+                            <span className="text-xs text-text-secondary line-clamp-2 max-w-[380px] block">{f.vulnerability?.description ?? "—"}</span>
+                          </Table.Cell>
+                          <Table.Cell>
+                            <span className="mono text-xs">{f.riskScore}</span>
+                          </Table.Cell>
+                          <Table.Cell>
+                            <Chip
+                              color={f.status === "verified_fixed" || f.status === "verified" ? "success" : f.status === "failed" ? "danger" : f.status === "dismissed" ? "default" : f.status === "open" ? "warning" : "default"}
+                              variant="soft"
+                              size="sm"
+                            >
+                              {humanStatus(f.status)}
+                            </Chip>
+                          </Table.Cell>
+                          <Table.Cell>
+                            <span className="mono text-xs">{f.slaDue ? new Date(f.slaDue).toLocaleDateString() : "—"}</span>
+                          </Table.Cell>
+                          <Table.Cell>
+                            <Button variant="ghost" size="sm" onClick={() => fetchEvidence(f)} loading={evLoadingId === f.id}>
+                              Evidence
+                            </Button>
+                          </Table.Cell>
+                        </Table.Row>
+                      ))}
+                    </Table.Body>
+                  </Table.Content>
+                </Table.ScrollContainer>
+              </Table>
             </ScrollShadow>
             <div className="pt-2 border-t border-[var(--border-default)]">
               <Pager
@@ -568,7 +606,16 @@ export default function DevicePage() {
           </Card>
         </div>
 
-        <Card title={`REMEDIATION TASKS (${tasks.length})`}>
+        <Card
+          title={`Remediation tasks (${tasks.length})`}
+          subtitle="Remediation actions dispatched to this host — approve in the Remediations queue, verify after execution"
+          actions={
+            <Button variant="ghost" size="sm" onClick={() => setTasksOpen((v) => !v)}>
+              {tasksOpen ? <>Hide <ChevronUp size={14} className="shrink-0" /></> : <>Show all <ChevronDown size={14} className="shrink-0" /></>}
+            </Button>
+          }
+        >
+          {tasksOpen && (
           <div className="overflow-auto">
             <Table variant="secondary">
               <Table.ScrollContainer>
@@ -577,7 +624,7 @@ export default function DevicePage() {
                     <Table.Column isRowHeader>ID</Table.Column>
                     <Table.Column>Action</Table.Column>
                     <Table.Column>Status</Table.Column>
-                    <Table.Column>DryRun</Table.Column>
+                      <Table.Column>Created</Table.Column>
                     <Table.Column>Params</Table.Column>
                   </Table.Header>
                   <Table.Body
@@ -601,7 +648,7 @@ export default function DevicePage() {
                   >
                     {tasks.map((t: any) => (
                       <Table.Row key={t.id} id={t.id}>
-                        <Table.Cell><span className="mono text-2xs">{t.id}</span></Table.Cell>
+                        <Table.Cell><span className="mono text-2xs">{t.id.slice(-10)}</span></Table.Cell>
                         <Table.Cell>
                           <Tooltip>
                             <Tooltip.Trigger><span>{humanAction(t.action)}</span></Tooltip.Trigger>
@@ -609,11 +656,11 @@ export default function DevicePage() {
                           </Tooltip>
                         </Table.Cell>
                         <Table.Cell>
-                          <Chip color={t.status === "verified" || t.status === "verified_fixed" ? "success" : t.status === "failed" ? "danger" : t.status === "pending_approval" ? "warning" : "default"} variant="soft" size="sm" className="font-mono text-2xs">
+                          <Chip color={t.status === "verified" || t.status === "verified_fixed" ? "success" : t.status === "failed" ? "danger" : t.status === "pending_approval" ? "warning" : "default"} variant="soft" size="sm">
                             {humanStatus(t.status)}
                           </Chip>
                         </Table.Cell>
-                        <Table.Cell>{String(t.dryRun)}</Table.Cell>
+                        <Table.Cell><span className="mono text-2xs">{fmtDateTime(t.createdAt)}</span></Table.Cell>
                         <Table.Cell><span className="truncate max-w-[220px] mono text-2xs inline-block">{JSON.stringify(t.paramsJson).slice(0, 80)}</span></Table.Cell>
                       </Table.Row>
                     ))}
@@ -622,6 +669,7 @@ export default function DevicePage() {
               </Table.ScrollContainer>
             </Table>
           </div>
+          )}
         </Card>
 
         <div ref={evidenceRef} id="evidence" className="scroll-mt-4">
