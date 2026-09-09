@@ -40,3 +40,5 @@ backend/backups/
 .audit/
 
 .playwright-mcp/
+
+backend/prisma/test.db*
