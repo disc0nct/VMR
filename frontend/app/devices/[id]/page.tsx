@@ -13,7 +13,7 @@ import { EolExceptionModal, EolStateBadge, EOL_DATE_STATES, exceptionStateLabel,
 import { humanAction, humanStatus, timeAgo, fmtDateTime, shortHash, prettyOs } from "../../../components/format";
 import { authHeaders } from "../../../components/auth";
 import { useRole } from "../../../components/rbac";
-import { ArrowLeft, Check, ChevronDown, ChevronUp, FilePlus2, Radar, Undo2, Wrench } from "lucide-react";
+import { ArrowLeft, Check, ChevronDown, ChevronUp, FilePlus2, FileText, Radar, Undo2, Wrench } from "lucide-react";
 
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
 
@@ -77,6 +77,8 @@ export default function DevicePage() {
   const [excModalOpen, setExcModalOpen] = useState(false);
   // Remediation tasks card is collapsible (long history buries the evidence section)
   const [tasksOpen, setTasksOpen] = useState(false);
+  // Installed software is long too (1.8k+ rows) — collapsible, same pattern
+  const [swOpen, setSwOpen] = useState(false);
 
   function setStatusMsg(m: string) {
     setMsg(m);
@@ -222,12 +224,12 @@ export default function DevicePage() {
   const remList = remOptions.length ? remOptions : findings.filter((f: any) => !(f?.evidenceJson?.os));
   const remTarget = remList.find((f: any) => f.id === remFindingId) || remList[0];
 
-  async function handleRemediate() {
-    if (!remTarget) {
+  async function handleRemediate(target?: any) {
+    const f = target || remTarget;
+    if (!f) {
       setStatusMsg("No findings to remediate");
       return;
     }
-    const f = remTarget;
     const t = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
     const isKb = String(f.vulnerability?.fixedVersion || "").startsWith("KB");
     try {
@@ -381,7 +383,7 @@ export default function DevicePage() {
               </Select>
             )}
             {canApprove ? (
-              <Button variant="primary" onClick={handleRemediate} disabled={!remTarget}>
+              <Button variant="primary" onClick={() => handleRemediate()} disabled={!remTarget}>
                 <Wrench size={14} className="shrink-0" />Remediate
               </Button>
             ) : (
@@ -574,9 +576,29 @@ export default function DevicePage() {
                             <span className="mono text-xs">{f.slaDue ? new Date(f.slaDue).toLocaleDateString() : "—"}</span>
                           </Table.Cell>
                           <Table.Cell>
-                            <Button variant="ghost" size="sm" onClick={() => fetchEvidence(f)} loading={evLoadingId === f.id}>
-                              Evidence
-                            </Button>
+                            <div className="flex items-center gap-1">
+                              {canApprove ? (
+                                <Tooltip>
+                                  <Tooltip.Trigger><span className="inline-flex">
+                                    <Button variant="ghost" size="sm" aria-label="Remediate" onClick={() => { setRemFindingId(f.id); handleRemediate(f); }} title="Remediate"><Wrench size={14} className="shrink-0" /></Button>
+                                  </span></Tooltip.Trigger>
+                                  <Tooltip.Content>Remediate this finding</Tooltip.Content>
+                                </Tooltip>
+                              ) : (
+                                <Tooltip>
+                                  <Tooltip.Trigger><span className="inline-flex">
+                                    <Button variant="ghost" size="sm" aria-label="Remediate" disabled title="Remediate"><Wrench size={14} className="shrink-0" /></Button>
+                                  </span></Tooltip.Trigger>
+                                  <Tooltip.Content>Requires Operator+</Tooltip.Content>
+                                </Tooltip>
+                              )}
+                              <Tooltip>
+                                <Tooltip.Trigger><span className="inline-flex">
+                                  <Button variant="ghost" size="sm" aria-label="Evidence" onClick={() => fetchEvidence(f)} loading={evLoadingId === f.id} className="text-accent" title="Evidence"><FileText size={14} className="shrink-0" /></Button>
+                                </span></Tooltip.Trigger>
+                                <Tooltip.Content>Evidence</Tooltip.Content>
+                              </Tooltip>
+                            </div>
                           </Table.Cell>
                         </Table.Row>
                       ))}
@@ -601,7 +623,16 @@ export default function DevicePage() {
             </div>
           </Card>
 
-          <Card title={`Installed software (${sw.length})`} subtitle="Everything the agent inventoried on this host">
+          <Card
+            title={`Installed software (${sw.length})`}
+            subtitle="Everything the agent inventoried on this host"
+            actions={
+              <Button variant="ghost" size="sm" onClick={() => setSwOpen((v) => !v)}>
+                {swOpen ? <>Hide <ChevronUp size={14} className="shrink-0" /></> : <>Show all <ChevronDown size={14} className="shrink-0" /></>}
+              </Button>
+            }
+          >
+            {swOpen && (
             <ScrollShadow className="max-h-[260px] divide-y divide-[var(--border-default)] mono text-xs">
               {sw.map((s: any, i: number) => (
                 <div key={i} className="py-1.5 flex justify-between">
@@ -615,6 +646,7 @@ export default function DevicePage() {
               ))}
               {!sw.length && <div className="text-text-muted">No software inventoried</div>}
             </ScrollShadow>
+            )}
           </Card>
         </div>
 
