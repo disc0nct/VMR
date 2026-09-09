@@ -163,7 +163,7 @@ export function RiskBurndown({ trends, burndown, loading }: { trends?: any; burn
         <Card.Description className="mono text-xs">0—100 • last 4 weeks • {source} • click a point</Card.Description>
       </Card.Header>
       <Card.Content>
-        {loading ? <Skeleton className="h-[140px] w-full rounded-lg" /> : (<>
+        {loading ? <Skeleton className="h-[140px] w-full rounded-3xl" /> : (<>
         <div className="h-[140px] mt-3 relative">
           <ResponsiveContainer width="100%" height="100%">
             <AreaChart data={data} onClick={(s: any) => { const p = s?.activePayload?.[0]?.payload; if (p?.w) setSelWeek((cur) => (cur === p.w ? null : p.w)); }} style={{ cursor: "pointer" }}><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="var(--warning)" stopOpacity={0.35}/><stop offset="100%" stopColor="var(--warning)" stopOpacity={0}/></linearGradient></defs>
@@ -315,7 +315,7 @@ export function RemediationKanban({ tasks, hostById, loading }: { tasks: any[]; 
       <Card.Content>
         {loading ? (
           <div className="grid grid-cols-2 md:grid-cols-4 gap-2 mt-3">
-            {[...Array(8)].map((_, i) => <Skeleton key={i} className="h-16 w-full rounded-lg" />)}
+            {[...Array(8)].map((_, i) => <Skeleton key={i} className="h-16 w-full rounded-3xl" />)}
           </div>
         ) : (
         <div className="grid grid-cols-2 md:grid-cols-4 gap-2 mt-3">
@@ -380,7 +380,7 @@ export function SeverityMix({ findings, total: totalProp, severity, loading }: {
       </Card.Header>
       <Card.Content>
         {loading ? (
-          <Skeleton className="h-[140px] w-full rounded-lg" />
+          <Skeleton className="h-[140px] w-full rounded-3xl" />
         ) : total === 0 ? (
           <div className="mono text-xs text-text-muted mt-3 bg-[var(--bg-app)] border border-dashed border-[var(--border-default)] rounded p-3 text-center">No findings yet</div>
         ) : (
@@ -438,7 +438,7 @@ export function OsMix({ devices, loading }: { devices?: any[]; loading?: boolean
       </Card.Header>
       <Card.Content>
         {loading ? (
-          <Skeleton className="h-[180px] w-full rounded-lg" />
+          <Skeleton className="h-[180px] w-full rounded-3xl" />
         ) : total === 0 ? (
           <div className="mono text-xs text-text-muted mt-3 bg-[var(--bg-app)] border border-dashed border-[var(--border-default)] rounded p-3 text-center">No hosts enrolled yet</div>
         ) : (

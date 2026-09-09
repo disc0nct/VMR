@@ -701,7 +701,7 @@ export default function RemediationsPage() {
                   </Table.Body>
                 </Table.Content>
               </Table.ScrollContainer>
-              <Table.Footer className="border-t border-[var(--border-default)] p-3 rounded-b-lg">
+              <Table.Footer className="border-t border-[var(--border-default)] p-3 rounded-b-3xl">
                 <Pager
                   page={safePage}
                   totalPages={totalPages}
