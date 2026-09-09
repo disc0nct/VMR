@@ -1006,7 +1006,7 @@ export default function FindingsPage() {  const auth = useAuth();
               {/* Table toolbar: bulk actions (when rows are checked) + view
                   toggle (grouped sponsors expandable package rows; all lists
                   every finding — faster when a group holds thousands). */}
-              <div className="flex flex-wrap items-center gap-2 px-3 py-2 border-b border-[var(--border-default)] bg-[var(--bg-app)]">
+              <div className="flex flex-wrap items-center gap-2 px-3 py-2 rounded-t-3xl bg-[var(--bg-app)]">
               {checked.size > 0 && (
                 <>
                   <span className="mono text-2xs text-text-primary font-medium">{checked.size} selected</span>
