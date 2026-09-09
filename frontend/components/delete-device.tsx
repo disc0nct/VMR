@@ -70,7 +70,7 @@ export function DeleteDeviceButton({
       </Tooltip>
       <AlertDialog.Backdrop isOpen={open} onOpenChange={(o) => { if (!busy) setOpen(o); }} isDismissable={!busy}>
         <AlertDialog.Container>
-          <AlertDialog.Dialog aria-label="Remove device" className="max-w-md">
+          <AlertDialog.Dialog aria-label="Remove device" className="max-w-md vmr-confirm-center">
             {done?.status === "uninstall_pending" ? (
               <>
                 <AlertDialog.Header>
