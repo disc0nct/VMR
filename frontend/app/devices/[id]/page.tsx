@@ -457,10 +457,9 @@ export default function DevicePage() {
       <Content>
         {loadError && <div className="mb-3"><ErrorState message={loadError} onRetry={() => setReloadKey((k) => k + 1)} /></div>}
 
-        {/* Identity card: friendly summary on top; technical identifiers in a
-            collapsed monospace strip below (still one click to copy). The
-            single back link lives here — the shell topbar already carries the
-            nav; the PageHeader itself has no duplicate arrow. */}
+        {/* Identity + vendor support side by side: the two summary cards share
+            one row on wide screens and stack on narrow ones. */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
         <Card>
           <Link href="/devices" className="mono text-xs text-accent hover:underline inline-flex items-center gap-1 mb-2">
             <ArrowLeft size={14} className="shrink-0" />All devices
@@ -541,6 +540,7 @@ export default function DevicePage() {
             </Link>
           </div>
         </Card>
+        </div>
 
         {/* Findings first, full width: the table needs the same horizontal
             room as the Findings page (it was squeezed into a half-width
