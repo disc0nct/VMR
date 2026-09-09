@@ -2,9 +2,18 @@ import { defineConfig } from "vitest/config";
 
 export default defineConfig({
   test: {
-    // Test files share backend/prisma/dev.db — parallel workers fork the audit
-    // hash-chain (two processes append with the same prevHash). Run sequentially.
+    // Sequential: parallel workers fork the audit hash-chain (two processes
+    // appending with the same prevHash).
     fileParallelism: false,
+    // TEST-DB ISOLATION: globalSetup copies backend/prisma/dev.db -> test.db
+    // and every worker gets DATABASE_URL=file:./test.db, so suite fixtures
+    // (CVE-2099-*, test devices/tasks) never write to the live database.
+    // Relative SQLite paths resolve against backend/prisma (schema location),
+    // so this is cwd-independent. See backend/tests/global-setup-isolated-db.mjs.
+    globalSetup: "./backend/tests/global-setup-isolated-db.mjs",
+    env: {
+      DATABASE_URL: "file:./test.db",
+    },
     exclude: [
       "frontend/tests/e2e.spec.ts",
       "node_modules/**",
