@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useState, useCallback, useMemo, Suspense, Fragment } from "react";
+import { useEffect, useState, useCallback, useMemo, useRef, Suspense, Fragment } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Shell, PageHeader, Content } from "../../components/shell";
@@ -75,6 +75,59 @@ function pkgOf(f: any): string {
   return e.pkg ?? e.software?.name ?? e.package ?? "—";
 }
 
+// ── Expandable package groups (shared by the fill loop + the table) ────
+// Findings sharing a package on one host collapse into ONE group row
+// (id "pkg:<deviceId>::<pkg>"); single-finding packages render flat.
+type RowNode = {
+  id: string;
+  group: null | { pkg: string; host: string; deviceId: string; count: number; maxRisk: number; kev: boolean; openCount: number };
+  finding: any | null;
+  children: RowNode[];
+};
+function bucketKey(f: any): string {
+  return `${String(f.deviceId)}::${pkgOf(f)}`;
+}
+function countCollapsedRows(list: any[]): number {
+  const keys = new Set<string>();
+  for (const f of list) keys.add(bucketKey(f));
+  return keys.size;
+}
+function buildTree(list: any[], nameById: Record<string, string>): RowNode[] {
+  const order: string[] = [];
+  const buckets = new Map<string, any[]>();
+  for (const f of list) {
+    const key = bucketKey(f);
+    if (!buckets.has(key)) { buckets.set(key, []); order.push(key); }
+    buckets.get(key)!.push(f);
+  }
+  const out: RowNode[] = [];
+  for (const key of order) {
+    const members = buckets.get(key)!;
+    if (members.length < 2) {
+      const f = members[0];
+      out.push({ id: String(f.id), group: null, finding: f, children: [] });
+      continue;
+    }
+    const first = members[0];
+    const risks = members.map((m: any) => (typeof m.riskScore === "number" ? m.riskScore : 0));
+    out.push({
+      id: `pkg:${key}`,
+      group: {
+        pkg: pkgOf(first),
+        host: first.device?.hostname || nameById[String(first.deviceId)] || String(first.deviceId).slice(-8),
+        deviceId: String(first.deviceId),
+        count: members.length,
+        maxRisk: Math.max(...risks),
+        kev: members.some((m: any) => !!m.vulnerability?.kev),
+        openCount: members.filter((m: any) => !["verified", "verified_fixed", "dismissed"].includes(String(m.status || ""))).length,
+      },
+      finding: null,
+      children: members.map((m: any) => ({ id: String(m.id), group: null, finding: m, children: [] as RowNode[] })),
+    });
+  }
+  return out;
+}
+
 // Module-level (stable identity): applies ?deviceId&severity&kev&status&q on
 // mount AND on same-route query changes. Must live outside the page component
 // — a nested component would remount every render and stomp user edits.
@@ -133,6 +186,16 @@ export default function FindingsPage() {  const auth = useAuth();
   // True filtered count from the server (pre-pagination). Replaces the old
   // `findings.length` pager math, which was capped at the API's 500-row slice.
   const [serverTotal, setServerTotal] = useState(0);
+  // True once the server has no more rows for the current filters — only
+  // then is the collapsed-row total (and page count) exact.
+  const [exhausted, setExhausted] = useState(false);
+  // Fill-loop cursors (refs: mutated across sequential fetches without
+  // re-rendering mid-fill; mirrored into state once per ensurePage call).
+  const nextOffsetRef = useRef(0);
+  const exhaustedRef = useRef(false);
+  const filterKeyRef = useRef("");
+  const reqIdRef = useRef(0);
+  const findingsRef = useRef<any[]>([]);
   // Server-side sorting (?sort=risk|sla|cve|status|firstSeen&dir=). Undefined
   // = the default KEV-first order. RAC cycles asc->desc->asc on repeat clicks;
   // the third click (arriving as ascending while descending is shown) clears.
@@ -278,17 +341,16 @@ export default function FindingsPage() {  const auth = useAuth();
     setTimeout(() => setRemMsg(""), 8000);
   }
 
-  const fetchFindings = useCallback(async (manual = false) => {
-    if (manual) setRefreshing(true);
-    setLoading(true);
-    setFetchError("");
-    // Server-side pagination: page/pageSize/offset go over the wire along
-    // with EVERY client-filterable dimension (device, severity band, first-seen
-    // window, verified-tab status). The fleet queue holds 10k+ rows — the old
-    // fetch capped at the API's default 500 and paged a truncated slice, which
-    // also made the device dropdown show empty/wrong results for devices whose
-    // findings fell outside the first 500 rows. Server `total` is the true
-    // filtered count; the pager pages through all of it.
+  // Identity of the current result set: any change restarts accumulation
+  // from server offset 0 (filter/sort/pageSize all reorder the queue).
+  const filterKey = useMemo(() => JSON.stringify({
+    f: filters, d: deviceFilter, s: severityFilter, df: dateFrom, dt: dateTo,
+    ps: pageSize, sort: sortDescriptor,
+  }), [filters, deviceFilter, severityFilter, dateFrom, dateTo, pageSize, sortDescriptor]);
+
+  // Query params shared by every fill fetch (server applies ALL filters +
+  // sort; only limit/offset vary per fetch).
+  function buildParams(limit: number, offset: number) {
     const params = new URLSearchParams();
     if (filters.kev) params.set("kev", "true");
     if (filters.riskMin > 0) params.set("risk_min", String(filters.riskMin));
@@ -325,27 +387,76 @@ export default function FindingsPage() {  const auth = useAuth();
         params.set("dir", sortDescriptor.direction === "descending" ? "desc" : "asc");
       }
     }
-    // pagination
-    params.set("limit", String(pageSize));
-    params.set("offset", String((page - 1) * pageSize));
-    const t = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
-    try {
-      const res = await fetch(`${API}/findings?${params.toString()}`, { headers: t ? { Authorization: `Bearer ${t}` } : {} });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const j = await res.json();
-      setFindings(j.findings || []);
-      setStats(j.stats || null);
-      setServerTotal(typeof j.total === "number" ? j.total : (j.findings || []).length);
-    } catch {
-      setFetchError("Failed to load findings. Check the API and retry.");
+    params.set("limit", String(limit));
+    params.set("offset", String(offset));
+    return params;
+  }
+
+  // The table renders COLLAPSED rows (a package group = one row) but the
+  // server pages FINDINGS — 15 same-package findings would render as a
+  // single row. So we accumulate wide server slices (FILL_LIMIT) until the
+  // collapsed rows cover the requested UI page (uiPage*pageSize), bounded
+  // per call, and the table slices a full pageSize window of rows.
+  // UI page p = collapsed rows [(p-1)*pageSize, p*pageSize).
+  const FILL_LIMIT = 500; // backend max is 1000; 500 rows ≈ 1 quick query
+  const FILL_FETCH_CAP = 16; // worst case (7.7k one package) exhausts in a call
+  const ensurePage = useCallback(async (uiPage: number, reset: boolean, manual = false) => {
+    const myReq = ++reqIdRef.current;
+    const alive = () => reqIdRef.current === myReq;
+    if (reset || filterKeyRef.current !== filterKey) {
+      filterKeyRef.current = filterKey;
+      nextOffsetRef.current = 0;
+      exhaustedRef.current = false;
+      findingsRef.current = [];
+      setExhausted(false);
     }
-    setLoading(false);
-    setRefreshing(false);
-  }, [filters, deviceFilter, severityFilter, dateFrom, dateTo, page, pageSize, sortDescriptor]);
+    if (manual) setRefreshing(true);
+    setLoading(true);
+    setFetchError("");
+    try {
+      let fetches = 0;
+      while (!exhaustedRef.current && fetches < FILL_FETCH_CAP &&
+          countCollapsedRows(findingsRef.current) < uiPage * pageSize) {
+        const params = buildParams(FILL_LIMIT, nextOffsetRef.current);
+        const t = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
+        const res = await fetch(`${API}/findings?${params.toString()}`, { headers: t ? { Authorization: `Bearer ${t}` } : {} });
+        if (!alive()) return; // superseded by a newer reset/page — drop it
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const j = await res.json();
+        const rows: any[] = j.findings || [];
+        findingsRef.current = [...findingsRef.current, ...rows];
+        nextOffsetRef.current += rows.length;
+        if (typeof j.total === "number") setServerTotal(j.total);
+        if (j.stats) setStats(j.stats);
+        if (rows.length < FILL_LIMIT) exhaustedRef.current = true;
+        fetches++;
+      }
+      if (!alive()) return;
+      setFindings([...findingsRef.current]);
+      setExhausted(exhaustedRef.current);
+    } catch {
+      if (alive()) setFetchError("Failed to load findings. Check the API and retry.");
+    }
+    if (alive()) { setLoading(false); setRefreshing(false); }
+    // NOTE: buildParams intentionally reads render-scope filter state; the
+    // useCallback dep list pins it to the same filterKey identity.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [filterKey, filters, deviceFilter, severityFilter, dateFrom, dateTo, pageSize, sortDescriptor]);
 
   useEffect(() => {
-    fetchFindings();
-  }, [fetchFindings]);
+    // Any result-set change restarts from UI page 1 with a fresh accumulation.
+    setPage(1);
+    setExpandedGroups(new Set());
+    void ensurePage(1, true);
+  }, [filterKey, ensurePage]);
+
+  useEffect(() => {
+    // Pager navigation fills forward through the accumulation (Next clicks
+    // fetch incrementally; already-loaded pages render instantly).
+    // ensurePage identity changes are owned by the filter effect above.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    void ensurePage(page, false);
+  }, [page]);
 
   // Deep link support (dashboard charts, device pages, remediations CVE links):
   // /findings?deviceId=x&severity=High&kev=true&status=open&q=CVE-... .
@@ -392,68 +503,32 @@ export default function FindingsPage() {  const auth = useAuth();
     return m;
   }, [devices]);
 
-  // Server-side filtering: the API already applied device/severity band/
-  // first-seen window/status filters for the requested page (see fetchFindings),
-  // so the old narrowing memo is now a pass-through — rows arrive pre-filtered.
-  // Kept as a plain alias (not a memo) because nothing needs to recompute.
-  const filtered = findings;
+  // Grouping runs over the WHOLE accumulation (not one server page), so a
+  // package split across fetch boundaries still collapses into one group.
+  const tree: RowNode[] = useMemo(() => buildTree(findings, deviceNameById), [findings, deviceNameById]);
 
-  // totalPages/pageEnd come from the SERVER total (the true filtered count),
-  // not the page slice — otherwise the queue caps at the API's 500-row default.
-  const totalPages = Math.max(1, Math.ceil(serverTotal / pageSize));
+  // UI pages are windows over COLLAPSED rows (a group = one row), always
+  // pageSize rows when loaded. serverTotal counts FINDINGS, so it is only an
+  // upper bound until exhausted — then the pager clamps to the exact rows.
+  const serverPages = Math.max(1, Math.ceil(serverTotal / pageSize));
+  const totalPages = exhausted ? Math.max(1, Math.ceil(tree.length / pageSize)) : serverPages;
   const safePage = Math.min(Math.max(1, page), totalPages);
-  // the server already returned exactly this page — no client slicing
-  const paged = filtered;
-  const pageNums = pageWindow(safePage, totalPages);
-  const pageStart = serverTotal === 0 ? 0 : (safePage - 1) * pageSize + 1;
-  const pageEnd = serverTotal === 0 ? 0 : Math.min(safePage * pageSize, serverTotal);
-
-  // ── Expandable package groups ──────────────────────────────────────────
-  // Findings sharing a package on one host collapse into a group row
-  // (id "pkg:<deviceId>:<pkg>"); single-finding packages render flat with no
-  // parent. Grouping applies to the loaded page only — server sort/paging are
-  // unaffected. Group keys expand to member ids in the selection bridge.
-  type RowNode = {
-    id: string;
-    group: null | { pkg: string; host: string; deviceId: string; count: number; maxRisk: number; kev: boolean; openCount: number };
-    finding: any | null;
-    children: RowNode[];
-  };
-  const tree: RowNode[] = useMemo(() => {
-    const order: string[] = [];
-    const buckets = new Map<string, any[]>();
-    for (const f of paged) {
-      const key = `${String(f.deviceId)}::${pkgOf(f)}`;
-      if (!buckets.has(key)) { buckets.set(key, []); order.push(key); }
-      buckets.get(key)!.push(f);
-    }
-    const out: RowNode[] = [];
-    for (const key of order) {
-      const members = buckets.get(key)!;
-      if (members.length < 2) {
-        const f = members[0];
-        out.push({ id: String(f.id), group: null, finding: f, children: [] });
-        continue;
-      }
-      const first = members[0];
-      const risks = members.map((m: any) => (typeof m.riskScore === "number" ? m.riskScore : 0));
-      out.push({
-        id: `pkg:${key}`,
-        group: {
-          pkg: pkgOf(first),
-          host: first.device?.hostname || deviceNameById[String(first.deviceId)] || String(first.deviceId).slice(-8),
-          deviceId: String(first.deviceId),
-          count: members.length,
-          maxRisk: Math.max(...risks),
-          kev: members.some((m: any) => !!m.vulnerability?.kev),
-          openCount: members.filter((m: any) => !["verified", "verified_fixed", "dismissed"].includes(String(m.status || ""))).length,
-        },
-        finding: null,
-        children: members.map((m: any) => ({ id: String(m.id), group: null, finding: m, children: [] as RowNode[] })),
-      });
-    }
-    return out;
-  }, [paged, deviceNameById]);
+  let sliceStart = (safePage - 1) * pageSize;
+  // Far jump past what is loaded (not yet exhausted): show the last loaded
+  // window instead of an empty page; Next clicks keep filling forward.
+  if (sliceStart >= tree.length && tree.length > 0) sliceStart = Math.max(0, tree.length - pageSize);
+  const pageNodes = tree.slice(sliceStart, sliceStart + pageSize);
+  const rowStart = tree.length === 0 ? 0 : sliceStart + 1;
+  const rowEnd = sliceStart + pageNodes.length;
+  // Exact row total for the pager once fully loaded (else findings approx).
+  const pagerTotal = exhausted ? tree.length : serverTotal;
+  // Member findings of the DISPLAYED rows (drives the selection bridge).
+  const displayedFindings = useMemo(
+    () => pageNodes.flatMap((n) => (n.group ? n.children.map((c) => c.finding) : [n.finding])),
+    // pageNodes is a fresh slice each render — recompute is cheap (≤ pageSize).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [tree, safePage, pageSize, sliceStart]
+  );
   const groupMembers = useMemo(() => {
     const m = new Map<string, string[]>();
     for (const n of tree) {
@@ -461,12 +536,12 @@ export default function FindingsPage() {  const auth = useAuth();
     }
     return m;
   }, [tree]);
-  // (group keys expand to member ids in the selection bridge below)
-  // Flattened render list: group header rows interleaved with visible members.
-  // Groups with one finding render as a plain row (no parent).
+  // Flattened render list: the DISPLAYED page window of group headers
+  // interleaved with visible members. Expanding a group adds its member
+  // rows below the header (page may exceed pageSize while expanded).
   const flatRows = useMemo(() => {
     const out: { kind: "group" | "finding"; node?: RowNode; f?: any; indented?: boolean }[] = [];
-    for (const n of tree) {
+    for (const n of pageNodes) {
       if (!n.group) { out.push({ kind: "finding", f: n.finding }); continue; }
       out.push({ kind: "group", node: n });
       if (expandedGroups.has(n.id)) {
@@ -474,7 +549,7 @@ export default function FindingsPage() {  const auth = useAuth();
       }
     }
     return out;
-  }, [tree, expandedGroups]);
+  }, [pageNodes, expandedGroups]);
   function toggleGroup(id: string) {
     setExpandedGroups((prev) => {
       const next = new Set(prev);
@@ -484,17 +559,8 @@ export default function FindingsPage() {  const auth = useAuth();
     });
   }
 
-  // reset to page 1 whenever any filter changes (pageSize too — the per-page
-  // select already calls setPage(1), this covers filter switches; page/pageSize
-  // are fetch inputs now, so the effect must NOT depend on them or it'd fight
-  // the pager). Sort changes refetch too, so they reset the page as well.
-  useEffect(() => {
-    setPage(1);
-  }, [filters, deviceFilter, severityFilter, dateFrom, dateTo, pageSize, sortDescriptor]);
-  // expanded groups reset when the result set changes identity
-  useEffect(() => {
-    setExpandedGroups(new Set());
-  }, [filters, deviceFilter, severityFilter, dateFrom, dateTo, sortDescriptor]);
+  // (Page-1 reset + expanded-group reset on result-set change live in the
+  // filterKey effect above, next to ensurePage.)
 
   // Esc closes the detail drawer + triage modal + bulk dismiss modal
   useEffect(() => {
@@ -558,7 +624,7 @@ export default function FindingsPage() {  const auth = useAuth();
         );
         setChecked(new Set());
       }
-      fetchFindings();
+      void ensurePage(page, true);
     } catch { setRemMsg("Network error — couldn't reach the API (is backend on :3001?)"); }
     setBulkBusy(false);
     setTimeout(() => setRemMsg(""), 6000);
@@ -601,7 +667,7 @@ export default function FindingsPage() {  const auth = useAuth();
         setTriageMsg(`Finding marked as ${triageStatus === "dismissed" ? "dismissed" : triageStatus}.`);
         setTriageTarget(null);
         setTriageReason("");
-        fetchFindings();
+        void ensurePage(page, true);
         setTimeout(() => setTriageMsg(""), 3000);
       }
     } catch {
@@ -649,7 +715,7 @@ export default function FindingsPage() {  const auth = useAuth();
             <Card.Title className="text-xs font-semibold text-text-primary uppercase tracking-wide">Filters</Card.Title>
             <div className="flex items-center gap-2">
               <span className="mono text-2xs text-text-muted">KEV first · risk desc · SLA asc</span>
-              <RefreshButton loading={refreshing} onPress={() => fetchFindings(true)} />
+              <RefreshButton loading={refreshing} onPress={() => ensurePage(page, true, true)} />
             </div>
           </Card.Header>
           <Card.Content className="p-3">
@@ -897,8 +963,8 @@ export default function FindingsPage() {  const auth = useAuth();
           {loading ? (
             <div className="p-4 space-y-2">{[...Array(5)].map((_, i) => <Skeleton key={i} className="h-4 w-full" />)}</div>
           ) : (fetchError && findings.length === 0) ? (
-            <div className="p-4"><ErrorState message={fetchError} onRetry={() => { fetchFindings(); reloadDevices(); }} /></div>
-          ) : filtered.length === 0 ? (
+            <div className="p-4"><ErrorState message={fetchError} onRetry={() => { void ensurePage(page, true); reloadDevices(); }} /></div>
+          ) : findings.length === 0 ? (
             <EmptyState
               icon="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"
               title="No findings"
@@ -945,8 +1011,8 @@ export default function FindingsPage() {  const auth = useAuth();
                       // and never enter the set themselves.
                       setChecked(prev => {
                         const next = new Set(prev);
-                        paged.forEach((f: any) => next.delete(f.id));
-                        if (keys === "all") paged.forEach((f: any) => next.add(f.id));
+                        displayedFindings.forEach((f: any) => next.delete(f.id));
+                        if (keys === "all") displayedFindings.forEach((f: any) => next.add(f.id));
                         else keys.forEach(k => {
                           const ks = String(k);
                           if (groupMembers.has(ks)) groupMembers.get(ks)!.forEach((id) => next.add(id));
@@ -1028,7 +1094,7 @@ export default function FindingsPage() {  const auth = useAuth();
                           </>
                         )}
                       </Table.Column>
-                      <Table.Column>Actions</Table.Column>
+                      <Table.Column className="sticky right-0 z-20 bg-surface-secondary">Actions</Table.Column>
                     </Table.Header>
                     <Table.Body>
                       {flatRows.map((item: any, idx: number) => {
@@ -1067,7 +1133,7 @@ export default function FindingsPage() {  const auth = useAuth();
                                   ? <span className="mono text-2xs text-text-muted whitespace-nowrap">{g.openCount} open</span>
                                   : <Chip color="success" variant="soft" size="sm">Closed</Chip>}
                               </Table.Cell>
-                              <Table.Cell />
+                              <Table.Cell className="sticky right-0" />
                             </Table.Row>
                           );
                         }
@@ -1119,7 +1185,7 @@ export default function FindingsPage() {  const auth = useAuth();
                               )}
                             </Table.Cell>
                             <Table.Cell><Chip color={f.status === "verified" || f.status === "verified_fixed" ? "success" : f.status === "failed" ? "danger" : "default"} variant="soft" size="sm">{humanStatus(f.status)}</Chip></Table.Cell>
-                            <Table.Cell>
+                            <Table.Cell className="sticky right-0">
                               <div className="flex items-center gap-1">
                                 {canTriage ? (
                                   <Tooltip>
@@ -1168,7 +1234,10 @@ export default function FindingsPage() {  const auth = useAuth();
                                     <Tooltip.Content>Requires Operator+</Tooltip.Content>
                                   </Tooltip>
                                  )}
-                                 <Button isIconOnly variant="ghost" size="sm" aria-label="Evidence" onPress={() => openEvidence(f)} className="text-accent"><FileText size={14} /></Button>
+                                 <Tooltip>
+                                   <Tooltip.Trigger><span className="inline-flex"><Button isIconOnly variant="ghost" size="sm" aria-label="Evidence" onPress={() => openEvidence(f)} className="text-accent"><FileText size={14} /></Button></span></Tooltip.Trigger>
+                                   <Tooltip.Content>Evidence</Tooltip.Content>
+                                 </Tooltip>
                               </div>
                             </Table.Cell>
                           </Table.Row>
@@ -1191,8 +1260,8 @@ export default function FindingsPage() {  const auth = useAuth();
            <Pager
              page={safePage}
              totalPages={totalPages}
-             pageSize={pageSize}
-             total={serverTotal}
+              pageSize={pageSize}
+              total={pagerTotal}
              onPage={(p) => setPage(p)}
              onPageSize={(s) => { setPageSize(s); setPage(1); }}
            />
@@ -1408,7 +1477,7 @@ export default function FindingsPage() {  const auth = useAuth();
 
         {/* Footer */}
         <div className="flex items-center justify-between text-2xs text-text-muted mono">
-          <span>Server-side pagination — {paged.length} of {serverTotal.toLocaleString()} shown (page {safePage}/{totalPages})</span>
+          <span>Rows {rowStart}–{rowEnd} of {pagerTotal.toLocaleString()} · {serverTotal.toLocaleString()} findings (page {safePage}/{totalPages}){exhausted ? "" : " · more load as you page"}</span>
         </div>
 
         {/* Evidence modal — per-finding before/after attestation payload */}
