@@ -29,6 +29,28 @@ function hasEvidenceContent(ev: any): boolean {
   );
 }
 
+// Package label for a finding (same rules as the Findings page table):
+// Windows OS findings show a human OS label, otherwise pkg/software/package.
+function pkgOf(f: any): string {
+  let e: any = f?.evidenceJson;
+  if (typeof e === "string") {
+    try { e = JSON.parse(e); } catch { return "—"; }
+  }
+  if (!e || typeof e !== "object") return "—";
+  if (e.os) {
+    const prod = String(e.os.product || "");
+    const rel = String(e.os.release || "");
+    if (prod === "windows-server") return `Windows Server ${rel} (OS)`;
+    if (prod === "windows") {
+      if (rel === "7" || rel === "8" || rel === "8.1") return `Windows ${rel} (OS)`;
+      if (rel && /^\d{4}/.test(rel)) return `Windows 10 ${rel} (OS)`;
+      return "Windows (OS)";
+    }
+    return "Windows (OS)";
+  }
+  return e.pkg ?? e.software?.name ?? e.package ?? "—";
+}
+
 function ErrorState({ message, onRetry }: { message: string; onRetry: () => void }) {
   return (
     <Alert status="danger">
@@ -874,6 +896,10 @@ export default function DevicePage() {
                         the Device column (we're ON the device) and the bulk
                         checkbox (no cross-device selection here). */}
                     <Table.Header className="sticky top-0 z-10">
+                      <Table.Column id="package" defaultWidth={dColWidths.package ?? "2fr"} minWidth={150}>
+                        Package
+                        <Table.ColumnResizer />
+                      </Table.Column>
                       <Table.Column allowsSorting id="cve" isRowHeader defaultWidth={dColWidths.cve ?? "1fr"} minWidth={130}>
                         {({ sortDirection }: any) => (
                           <>
@@ -922,6 +948,9 @@ export default function DevicePage() {
                     >
                       {findings.map((f: any) => (
                         <Table.Row key={f.id} id={f.id}>
+                          <Table.Cell>
+                            <span className="block truncate mono text-2xs text-text-secondary max-w-[160px]" title={pkgOf(f)}>{pkgOf(f)}</span>
+                          </Table.Cell>
                           <Table.Cell>
                             <div className="flex items-center gap-1.5 flex-wrap">
                               <span className="mono text-xs font-semibold">{f.vulnerability?.cveId ?? "—"}</span>
