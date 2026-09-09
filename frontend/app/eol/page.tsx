@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Download, FilePlus2, RefreshCw, RotateCcw } from "lucide-react";
 import { Alert, Chip, ListBox, Select, Skeleton, Table, Tooltip } from "@heroui/react";
+import type { SortDescriptor } from "@heroui/react";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Button, Card, EmptyState, Meter, Stat, RefreshButton } from "../../components/ui";
 import { useAuth, authHeaders } from "../../components/auth";
@@ -56,6 +57,50 @@ function ErrorState({ message, onRetry }: { message: string; onRetry: () => void
   );
 }
 
+// Persisted column widths (localStorage, per table). Loaded once at mount,
+// never reset on data fetch.
+const EOL_COLS_KEY = "vmr-cols:eol:inventory";
+function loadColWidths(): Record<string, number> {
+  try {
+    const raw = typeof window !== "undefined" ? window.localStorage.getItem(EOL_COLS_KEY) : null;
+    if (raw) {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      const out: Record<string, number> = {};
+      for (const k of Object.keys(parsed)) {
+        const v = parsed[k];
+        if (typeof v === "number" && Number.isFinite(v)) out[k] = v;
+      }
+      return out;
+    }
+  } catch {}
+  return {};
+}
+function saveColWidths(widths: ReadonlyMap<unknown, unknown>) {
+  try {
+    const out: Record<string, number> = {};
+    widths.forEach((v, k) => {
+      const n = typeof v === "number" ? v : Number(v);
+      if (Number.isFinite(n)) out[String(k)] = n;
+    });
+    window.localStorage.setItem(EOL_COLS_KEY, JSON.stringify(out));
+  } catch {}
+}
+
+// Numeric/date-aware cell comparator: numbers numerically, ISO dates by time,
+// everything else with localeCompare.
+function compareCells(a: unknown, b: unknown): number {
+  if (a == null && b == null) return 0;
+  if (a == null) return -1;
+  if (b == null) return 1;
+  if (typeof a === "number" && typeof b === "number") return a - b;
+  const sa = String(a);
+  const sb = String(b);
+  const ta = Date.parse(sa);
+  const tb = Date.parse(sb);
+  if (!Number.isNaN(ta) && !Number.isNaN(tb)) return ta - tb;
+  return sa.localeCompare(sb);
+}
+
 /* Lifecycle-state badge → HeroUI Chip. Same label vocabulary as
    EolStateBadge/EOL_STATE_META (shared component, not edited here); the
    unknown-state fallback keeps identical wording. */
@@ -85,6 +130,12 @@ export default function EolPage() {
   const [modalDevice, setModalDevice] = useState<any | null>(null);
   const [toast, setToast] = useState("");
   const [approvePendingId, setApprovePendingId] = useState<string | null>(null);
+  const [colWidths] = useState<Record<string, number>>(loadColWidths);
+  const [sortDescriptor, setSortDescriptor] = useState<SortDescriptor | undefined>(undefined);
+  function handleSortChange(d: SortDescriptor) {
+    // Third click on the same column clears back to default order.
+    setSortDescriptor((prev) => (prev && prev.column === d.column && prev.direction === "descending" ? undefined : d));
+  }
 
   // ?state= deep link (nav + device cards + reports): whitelist the 6 lifecycle
   // states, anything else is ignored rather than guessing.
@@ -166,6 +217,22 @@ export default function EolPage() {
     return [...base].sort((a: any, b: any) => (b.lifecycle?.daysSinceEol ?? -1) - (a.lifecycle?.daysSinceEol ?? -1));
   }, [devices, stateFilter]);
 
+  // Client-side sorting over the full filtered array (default order above is
+  // worst-first; clearing the sort restores it).
+  const eolSortGetters: Record<string, (d: any) => unknown> = {
+    host: (d: any) => d.hostname,
+    state: (d: any) => d.lifecycle?.state,
+    eolDate: (d: any) => eolDateCell(d),
+  };
+  const eolSortGetter = sortDescriptor ? eolSortGetters[String(sortDescriptor.column)] : undefined;
+  const eolSortDir = sortDescriptor?.direction;
+  const sortedRows = eolSortGetter && eolSortDir
+    ? [...rows].sort((a, b) => {
+        const c = compareCells(eolSortGetter(a), eolSortGetter(b));
+        return eolSortDir === "descending" ? -c : c;
+      })
+    : rows;
+
   function showToast(msg: string) {
     setToast(msg);
     setTimeout(() => setToast(""), 6000);
@@ -236,7 +303,7 @@ export default function EolPage() {
         kevByDevice = tally;
       }
     } catch {}
-    const lines = rows.map((d: any) => {
+    const lines = sortedRows.map((d: any) => {
       const exc = activeExcByDevice[d.id];
       const kevCount = kevByDevice ? (kevByDevice[d.id] || 0) : "";
       return [
@@ -395,21 +462,46 @@ export default function EolPage() {
                 : "Every host runs an OS release still inside its vendor support window. Horizon bands below show what expires next."}
             />
           ) : (
-            <Table variant="secondary">
+            <Table>
               <Table.ScrollContainer className="overflow-auto">
-                <Table.Content aria-label="Lifecycle inventory" className="min-w-[900px]">
+                <Table.ResizableContainer onResizeEnd={(widths) => saveColWidths(widths)}>
+                <Table.Content aria-label="Lifecycle inventory" className="min-w-[900px]" sortDescriptor={sortDescriptor} onSortChange={handleSortChange}>
                   <Table.Header className="sticky top-0 z-10 bg-surface">
-                    <Table.Column isRowHeader>Host</Table.Column>
-                    <Table.Column>OS + build</Table.Column>
-                    <Table.Column>State</Table.Column>
-                    <Table.Column>EOL date</Table.Column>
-                    <Table.Column>Days past EOL</Table.Column>
-                    <Table.Column>KEV</Table.Column>
-                    <Table.Column>Exception</Table.Column>
+                    <Table.Column isRowHeader id="host" allowsSorting defaultWidth={colWidths.host ?? 170} minWidth={120}>
+                      {({sortDirection}) => (
+                        <><Table.SortableColumnHeader sortDirection={sortDirection}>Host</Table.SortableColumnHeader><Table.ColumnResizer /></>
+                      )}
+                    </Table.Column>
+                    <Table.Column id="osbuild" defaultWidth={colWidths.osbuild ?? 190} minWidth={130}>
+                      OS + build
+                      <Table.ColumnResizer />
+                    </Table.Column>
+                    <Table.Column id="state" allowsSorting defaultWidth={colWidths.state ?? 150} minWidth={110}>
+                      {({sortDirection}) => (
+                        <><Table.SortableColumnHeader sortDirection={sortDirection}>State</Table.SortableColumnHeader><Table.ColumnResizer /></>
+                      )}
+                    </Table.Column>
+                    <Table.Column id="eolDate" allowsSorting defaultWidth={colWidths.eolDate ?? 190} minWidth={130}>
+                      {({sortDirection}) => (
+                        <><Table.SortableColumnHeader sortDirection={sortDirection}>EOL date</Table.SortableColumnHeader><Table.ColumnResizer /></>
+                      )}
+                    </Table.Column>
+                    <Table.Column id="daysPast" defaultWidth={colWidths.daysPast ?? 120} minWidth={90}>
+                      Days past EOL
+                      <Table.ColumnResizer />
+                    </Table.Column>
+                    <Table.Column id="kev" defaultWidth={colWidths.kev ?? 150} minWidth={110}>
+                      KEV
+                      <Table.ColumnResizer />
+                    </Table.Column>
+                    <Table.Column id="exception" defaultWidth={colWidths.exception ?? 170} minWidth={120}>
+                      Exception
+                      <Table.ColumnResizer />
+                    </Table.Column>
                     <Table.Column>Actions</Table.Column>
                   </Table.Header>
                   <Table.Body>
-                    {rows.map((d: any) => {
+                    {sortedRows.map((d: any) => {
                       const lc = d.lifecycle || {};
                       const eolDate = eolDateCell(d);
                       const exc = lc.exception || activeExcByDevice[d.id] || null;
@@ -462,6 +554,7 @@ export default function EolPage() {
                     })}
                   </Table.Body>
                 </Table.Content>
+                </Table.ResizableContainer>
               </Table.ScrollContainer>
             </Table>
           )}

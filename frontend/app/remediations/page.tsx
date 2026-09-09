@@ -19,6 +19,7 @@ import {
   Modal,
   ScrollShadow,
   Skeleton,
+  Spinner,
   Switch,
   Table,
   Tabs,
@@ -26,6 +27,7 @@ import {
   TextField,
   Tooltip,
 } from "@heroui/react";
+import type { SortDescriptor } from "@heroui/react";
 import { BadgeCheck, Check, RefreshCw, Send, Trash2, Undo2, X } from "lucide-react";
 const API = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1").replace(/\/$/, "");
 
@@ -119,6 +121,47 @@ export default function RemediationsPage() {
 
   const [refreshing, setRefreshing] = useState(false);
 
+  // Client-side sorting over the full FILTERED set (not just the page).
+  // undefined = default order (server order). Third click on the same
+  // column clears back to default.
+  const [sortDescriptor, setSortDescriptor] = useState<SortDescriptor | undefined>(undefined);
+  function handleSortChange(d: SortDescriptor) {
+    setSortDescriptor(prev => {
+      if (prev && prev.column === d.column && prev.direction === "descending" && d.direction === "ascending") {
+        return undefined;
+      }
+      return d;
+    });
+  }
+
+  // Persisted column widths: loaded once at mount, never reset on fetch.
+  const COL_WIDTH_KEY = "vmr-cols:remediations:tasks";
+  const [colWidths] = useState<Record<string, number>>(() => {
+    try {
+      if (typeof window === "undefined") return {};
+      const raw = localStorage.getItem(COL_WIDTH_KEY);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object") return {};
+      const out: Record<string, number> = {};
+      for (const [k, v] of Object.entries(parsed)) {
+        const n = Number(v);
+        if (Number.isFinite(n) && n > 0) out[k] = n;
+      }
+      return out;
+    } catch { return {}; }
+  });
+  function handleResizeEnd(widths: Map<any, any>) {
+    try {
+      const obj: Record<string, number> = {};
+      widths.forEach((w, k) => {
+        const n = typeof w === "number" ? w : Number(String(w).replace(/[^0-9.]/g, ""));
+        if (Number.isFinite(n) && n > 0) obj[String(k)] = n;
+      });
+      localStorage.setItem(COL_WIDTH_KEY, JSON.stringify(obj));
+    } catch {}
+  }
+
   const load = useCallback(async (manual = false) => {
     setLoadError("");
     // Manual refreshes get visible feedback (button spinner); the 10s
@@ -187,9 +230,25 @@ export default function RemediationsPage() {
   }, [findings]);
 
   const filtered = statusFilter === "All" ? tasks : tasks.filter(t => t.status === statusFilter);
-  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+  const sorted = useMemo(() => {
+    if (!sortDescriptor) return filtered;
+    const dir = sortDescriptor.direction === "descending" ? -1 : 1;
+    const val = (t: any): string | number => {
+      if (sortDescriptor.column === "status") return t.status || "";
+      if (sortDescriptor.column === "action") return t.action || "";
+      if (sortDescriptor.column === "created") return t.createdAt ? new Date(t.createdAt).getTime() : 0;
+      return "";
+    };
+    return [...filtered].sort((a, b) => {
+      const av = val(a);
+      const bv = val(b);
+      if (typeof av === "number" && typeof bv === "number") return (av - bv) * dir;
+      return String(av).localeCompare(String(bv)) * dir;
+    });
+  }, [filtered, sortDescriptor]);
+  const totalPages = Math.max(1, Math.ceil(sorted.length / pageSize));
   const safePage = Math.min(Math.max(1, page), totalPages);
-  const paged = filtered.slice((safePage - 1) * pageSize, safePage * pageSize);
+  const paged = sorted.slice((safePage - 1) * pageSize, safePage * pageSize);
 
   // reset to page 1 whenever the status tab changes
   useEffect(() => {
@@ -438,22 +497,31 @@ export default function RemediationsPage() {
                 <span className="mono text-2xs text-text-primary font-medium">{selected.size} selected</span>
                 {canAct ? (
                   <>
-                    <Button variant="primary" loading={bulkBusy} onClick={() => bulkAct("approve")}><Check size={14} className="shrink-0" />Approve</Button>
-                    <Button variant="secondary" onClick={() => { setRejectReason(""); setBulkRejectOpen(true); }}><X size={14} className="shrink-0" />Reject</Button>
-                    <Button variant="danger" onClick={() => setBulkDeleteOpen(true)}><Trash2 size={14} className="shrink-0" />Delete</Button>
+                    {(statusFilter === "All" || statusFilter === "pending_approval") && (
+                      <Button variant="primary" className="button--approve" loading={bulkBusy} onClick={() => bulkAct("approve")}><Check size={14} className="shrink-0" />Approve</Button>
+                    )}
+                    {(statusFilter === "All" || statusFilter === "pending_approval") && (
+                      <Button variant="secondary" className="button--reject" onClick={() => { setRejectReason(""); setBulkRejectOpen(true); }}><X size={14} className="shrink-0" />Reject</Button>
+                    )}
+                    {(statusFilter === "All" || statusFilter === "success" || statusFilter === "verified" || statusFilter === "failed" || statusFilter === "rolled_back" || statusFilter === "rejected") && (
+                      <Button variant="danger" onClick={() => setBulkDeleteOpen(true)}><Trash2 size={14} className="shrink-0" />Delete</Button>
+                    )}
                   </>
                 ) : (
                   <span className="mono text-2xs text-text-muted">Bulk actions need Operator role</span>
                 )}
-                <Button variant="ghost" size="sm" className="h-auto px-1 underline" onPress={() => setSelected(new Set())}><X size={12} className="shrink-0" />Clear</Button>
+                <Button variant="secondary" onPress={() => setSelected(new Set())}><X size={14} className="shrink-0" />Clear selection</Button>
               </div>
             )}
             <ScrollShadow className="max-h-[600px]">
-            <Table variant="secondary">
+            <Table>
+              <Table.ResizableContainer onResizeEnd={handleResizeEnd}>
               <Table.ScrollContainer className="overflow-auto">
                   <Table.Content aria-label="Remediation tasks" className="min-w-[1100px]"
                     selectionMode="multiple"
                     selectedKeys={selected}
+                    sortDescriptor={sortDescriptor}
+                    onSortChange={handleSortChange}
                     onSelectionChange={(keys) => {
                       // Bridge RAC selection to our page-scoped Set: replace the
                       // ids of rows currently rendered, keep cross-page picks.
@@ -472,13 +540,46 @@ export default function RemediationsPage() {
                         <Checkbox.Content><Checkbox.Control><Checkbox.Indicator /></Checkbox.Control></Checkbox.Content>
                       </Checkbox>
                     </Table.Column>
-                    <Table.Column isRowHeader>Status</Table.Column>
-                    <Table.Column>Action</Table.Column>
-                    <Table.Column>Target</Table.Column>
-                    <Table.Column>CVE</Table.Column>
-                    <Table.Column>Device</Table.Column>
-                    <Table.Column>Created</Table.Column>
-                    <Table.Column>Actions</Table.Column>
+                    <Table.Column id="status" allowsSorting isRowHeader minWidth={110} defaultWidth={colWidths["status"] ?? undefined}>
+                      {({sortDirection}) => (
+                        <>
+                          <Table.SortableColumnHeader sortDirection={sortDirection}>Status</Table.SortableColumnHeader>
+                          <Table.ColumnResizer />
+                        </>
+                      )}
+                    </Table.Column>
+                    <Table.Column id="action" allowsSorting minWidth={120} defaultWidth={colWidths["action"] ?? undefined}>
+                      {({sortDirection}) => (
+                        <>
+                          <Table.SortableColumnHeader sortDirection={sortDirection}>Action</Table.SortableColumnHeader>
+                          <Table.ColumnResizer />
+                        </>
+                      )}
+                    </Table.Column>
+                    <Table.Column id="target" minWidth={100} defaultWidth={colWidths["target"] ?? undefined}>
+                      Target
+                      <Table.ColumnResizer />
+                    </Table.Column>
+                    <Table.Column id="cve" minWidth={100} defaultWidth={colWidths["cve"] ?? undefined}>
+                      CVE
+                      <Table.ColumnResizer />
+                    </Table.Column>
+                    <Table.Column id="device" minWidth={100} defaultWidth={colWidths["device"] ?? undefined}>
+                      Device
+                      <Table.ColumnResizer />
+                    </Table.Column>
+                    <Table.Column id="created" allowsSorting minWidth={100} defaultWidth={colWidths["created"] ?? undefined}>
+                      {({sortDirection}) => (
+                        <>
+                          <Table.SortableColumnHeader sortDirection={sortDirection}>Created</Table.SortableColumnHeader>
+                          <Table.ColumnResizer />
+                        </>
+                      )}
+                    </Table.Column>
+                    <Table.Column id="actions" minWidth={100} defaultWidth={colWidths["actions"] ?? undefined}>
+                      Actions
+                      <Table.ColumnResizer />
+                    </Table.Column>
                   </Table.Header>
                   <Table.Body>
                     {paged.flatMap((t: any) => {
@@ -503,7 +604,20 @@ export default function RemediationsPage() {
                             <Checkbox.Content><Checkbox.Control><Checkbox.Indicator /></Checkbox.Control></Checkbox.Content>
                           </Checkbox></Table.Cell>
                           <Table.Cell>
-                            {hasResult ? (
+                            {(t.status === "dispatched" || t.status === "executing") ? (
+                              <span className="flex items-center gap-1.5">
+                                <Spinner size="sm" color="current" />
+                                <span className="mono text-2xs text-text-secondary">{t.status === "dispatched" ? "Dispatched…" : "Executing…"}</span>
+                                {hasResult && (
+                                  <Tooltip>
+                                    <Tooltip.Trigger>
+                                      <HeroButton isIconOnly variant="ghost" size="sm" aria-label="Toggle details" onPress={() => setExpanded(open ? null : t.id)}>{open ? "▾" : "▸"}</HeroButton>
+                                    </Tooltip.Trigger>
+                                    <Tooltip.Content>Toggle details</Tooltip.Content>
+                                  </Tooltip>
+                                )}
+                              </span>
+                            ) : hasResult ? (
                               <span className="flex items-center gap-1.5">
                                 <Chip color={STATUS_CHIP[t.status] || "default"} variant="soft" size="sm" className="font-mono text-2xs">{statusLabel}</Chip>
                                 <Tooltip>
@@ -701,6 +815,7 @@ export default function RemediationsPage() {
                   </Table.Body>
                 </Table.Content>
               </Table.ScrollContainer>
+              </Table.ResizableContainer>
               <Table.Footer className="border-t border-[var(--border-default)] p-3 rounded-b-3xl">
                 <Pager
                   page={safePage}

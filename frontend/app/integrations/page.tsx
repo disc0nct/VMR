@@ -4,6 +4,7 @@ import { RefreshCw, Send, Workflow } from "lucide-react";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Button, Skeleton, RefreshButton } from "../../components/ui";
 import { Alert, Chip, Label, ListBox, Select, Table } from "@heroui/react";
+import type { SortDescriptor } from "@heroui/react";
 import { useRole } from "../../components/rbac";
 
 const API = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1").replace(/\/$/, "");
@@ -32,6 +33,50 @@ function authHeaders(): Record<string, string> {
   return t ? { Authorization: `Bearer ${t}` } : {};
 }
 
+// Persisted column widths (localStorage, per table). Loaded once at mount,
+// never reset on data fetch.
+const DISPATCH_COLS_KEY = "vmr-cols:integrations:dispatches";
+function loadColWidths(): Record<string, number> {
+  try {
+    const raw = typeof window !== "undefined" ? window.localStorage.getItem(DISPATCH_COLS_KEY) : null;
+    if (raw) {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      const out: Record<string, number> = {};
+      for (const k of Object.keys(parsed)) {
+        const v = parsed[k];
+        if (typeof v === "number" && Number.isFinite(v)) out[k] = v;
+      }
+      return out;
+    }
+  } catch {}
+  return {};
+}
+function saveColWidths(widths: ReadonlyMap<unknown, unknown>) {
+  try {
+    const out: Record<string, number> = {};
+    widths.forEach((v, k) => {
+      const n = typeof v === "number" ? v : Number(v);
+      if (Number.isFinite(n)) out[String(k)] = n;
+    });
+    window.localStorage.setItem(DISPATCH_COLS_KEY, JSON.stringify(out));
+  } catch {}
+}
+
+// Numeric/date-aware cell comparator: numbers numerically, ISO dates by time,
+// everything else with localeCompare.
+function compareCells(a: unknown, b: unknown): number {
+  if (a == null && b == null) return 0;
+  if (a == null) return -1;
+  if (b == null) return 1;
+  if (typeof a === "number" && typeof b === "number") return a - b;
+  const sa = String(a);
+  const sb = String(b);
+  const ta = Date.parse(sa);
+  const tb = Date.parse(sb);
+  if (!Number.isNaN(ta) && !Number.isNaN(tb)) return ta - tb;
+  return sa.localeCompare(sb);
+}
+
 export default function IntegrationsPage() {
   const { can, role } = useRole();
   // Dispatching to external systems is privileged — same bar as remediation approval.
@@ -44,6 +89,12 @@ export default function IntegrationsPage() {
   const [dispatchMsg, setDispatchMsg] = useState("");
   const [openFindings, setOpenFindings] = useState<any[]>([]);
   const [pickedFindingId, setPickedFindingId] = useState<string>("");
+  const [colWidths] = useState<Record<string, number>>(loadColWidths);
+  const [sortDescriptor, setSortDescriptor] = useState<SortDescriptor | undefined>(undefined);
+  function handleSortChange(d: SortDescriptor) {
+    // Third click on the same column clears back to default order.
+    setSortDescriptor((prev) => (prev && prev.column === d.column && prev.direction === "descending" ? undefined : d));
+  }
 
   const fetchDispatches = useCallback(async () => {
     setDispatchLoading(true);
@@ -168,6 +219,19 @@ export default function IntegrationsPage() {
       setDispatchMsg("Dispatch failed — cannot reach API");
     }
   }
+
+  const dispatchSortGetters: Record<string, (d: any) => unknown> = {
+    provider: (d: any) => d.provider || d.url || "",
+    status: (d: any) => (d.ok ? 1 : 0),
+  };
+  const dispatchSortGetter = sortDescriptor ? dispatchSortGetters[String(sortDescriptor.column)] : undefined;
+  const dispatchSortDir = sortDescriptor?.direction;
+  const sortedDispatches = dispatchSortGetter && dispatchSortDir
+    ? [...dispatches].sort((a, b) => {
+        const c = compareCells(dispatchSortGetter(a), dispatchSortGetter(b));
+        return dispatchSortDir === "descending" ? -c : c;
+      })
+    : dispatches;
 
   return (
     <Shell active="/integrations">
@@ -342,20 +406,44 @@ export default function IntegrationsPage() {
               <div className="mono text-2xs text-text-muted mt-2">Stub URLs: siem.local, jira.local, hook-test, example.com, email — simulated without network (air-gapped).</div>
             </div>
           ) : (
-            <Table variant="secondary">
+            <Table>
               <Table.ScrollContainer className="overflow-auto">
-                <Table.Content aria-label="Recent dispatches" className="min-w-[720px]">
+                <Table.ResizableContainer onResizeEnd={(widths) => saveColWidths(widths)}>
+                <Table.Content aria-label="Recent dispatches" className="min-w-[720px]" sortDescriptor={sortDescriptor} onSortChange={handleSortChange}>
                   <Table.Header>
-                    <Table.Column isRowHeader>Time</Table.Column>
-                    <Table.Column>Event</Table.Column>
-                    <Table.Column>Provider</Table.Column>
-                    <Table.Column>Format</Table.Column>
-                    <Table.Column>Target</Table.Column>
-                    <Table.Column>Status</Table.Column>
-                    <Table.Column>Latency</Table.Column>
+                    <Table.Column isRowHeader id="time" defaultWidth={colWidths.time ?? 110} minWidth={80}>
+                      Time
+                      <Table.ColumnResizer />
+                    </Table.Column>
+                    <Table.Column id="event" defaultWidth={colWidths.event ?? 170} minWidth={120}>
+                      Event
+                      <Table.ColumnResizer />
+                    </Table.Column>
+                    <Table.Column id="provider" allowsSorting defaultWidth={colWidths.provider ?? 130} minWidth={100}>
+                      {({sortDirection}) => (
+                        <><Table.SortableColumnHeader sortDirection={sortDirection}>Provider</Table.SortableColumnHeader><Table.ColumnResizer /></>
+                      )}
+                    </Table.Column>
+                    <Table.Column id="format" defaultWidth={colWidths.format ?? 100} minWidth={80}>
+                      Format
+                      <Table.ColumnResizer />
+                    </Table.Column>
+                    <Table.Column id="target" defaultWidth={colWidths.target ?? 180} minWidth={120}>
+                      Target
+                      <Table.ColumnResizer />
+                    </Table.Column>
+                    <Table.Column id="status" allowsSorting defaultWidth={colWidths.status ?? 110} minWidth={90}>
+                      {({sortDirection}) => (
+                        <><Table.SortableColumnHeader sortDirection={sortDirection}>Status</Table.SortableColumnHeader><Table.ColumnResizer /></>
+                      )}
+                    </Table.Column>
+                    <Table.Column id="latency" defaultWidth={colWidths.latency ?? 110} minWidth={80}>
+                      Latency
+                      <Table.ColumnResizer />
+                    </Table.Column>
                   </Table.Header>
                   <Table.Body>
-                    {dispatches.slice(0, 5).map((d: any, i: number) => (
+                    {sortedDispatches.slice(0, 5).map((d: any, i: number) => (
                       <Table.Row key={i} id={i}>
                         <Table.Cell className="mono text-2xs text-text-muted">{d.timestamp ? new Date(d.timestamp).toLocaleTimeString() : "—"}</Table.Cell>
                         <Table.Cell className="mono text-xs text-text-primary">{d.event || "—"}</Table.Cell>
@@ -368,6 +456,7 @@ export default function IntegrationsPage() {
                     ))}
                   </Table.Body>
                 </Table.Content>
+                </Table.ResizableContainer>
               </Table.ScrollContainer>
             </Table>
           )}

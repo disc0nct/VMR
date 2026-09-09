@@ -6,8 +6,53 @@ import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Button, EmptyState, RefreshButton } from "../../components/ui";
 import { humanStatus } from "../../components/format";
 import { Alert, Chip, ScrollShadow, Skeleton, Table } from "@heroui/react";
+import type { SortDescriptor } from "@heroui/react";
 
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
+
+// Persisted column widths (localStorage, per table). Loaded once at mount,
+// never reset on data fetch.
+const SCANS_COLS_KEY = "vmr-cols:scans:history";
+function loadColWidths(): Record<string, number> {
+  try {
+    const raw = typeof window !== "undefined" ? window.localStorage.getItem(SCANS_COLS_KEY) : null;
+    if (raw) {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      const out: Record<string, number> = {};
+      for (const k of Object.keys(parsed)) {
+        const v = parsed[k];
+        if (typeof v === "number" && Number.isFinite(v)) out[k] = v;
+      }
+      return out;
+    }
+  } catch {}
+  return {};
+}
+function saveColWidths(widths: ReadonlyMap<unknown, unknown>) {
+  try {
+    const out: Record<string, number> = {};
+    widths.forEach((v, k) => {
+      const n = typeof v === "number" ? v : Number(v);
+      if (Number.isFinite(n)) out[String(k)] = n;
+    });
+    window.localStorage.setItem(SCANS_COLS_KEY, JSON.stringify(out));
+  } catch {}
+}
+
+// Numeric/date-aware cell comparator: numbers numerically, ISO dates by time,
+// everything else with localeCompare.
+function compareCells(a: unknown, b: unknown): number {
+  if (a == null && b == null) return 0;
+  if (a == null) return -1;
+  if (b == null) return 1;
+  if (typeof a === "number" && typeof b === "number") return a - b;
+  const sa = String(a);
+  const sb = String(b);
+  const ta = Date.parse(sa);
+  const tb = Date.parse(sb);
+  if (!Number.isNaN(ta) && !Number.isNaN(tb)) return ta - tb;
+  return sa.localeCompare(sb);
+}
 
 export default function ScansPage() {
   const [scans, setScans] = useState<any[]>([]);
@@ -15,6 +60,12 @@ export default function ScansPage() {
   const [scansError, setScansError] = useState("");
   const [deviceMap, setDeviceMap] = useState<Record<string, string>>({});
   const [refreshing, setRefreshing] = useState(false);
+  const [colWidths] = useState<Record<string, number>>(loadColWidths);
+  const [sortDescriptor, setSortDescriptor] = useState<SortDescriptor | undefined>(undefined);
+  function handleSortChange(d: SortDescriptor) {
+    // Third click on the same column clears back to default order.
+    setSortDescriptor((prev) => (prev && prev.column === d.column && prev.direction === "descending" ? undefined : d));
+  }
 
   function loadScans(manual = false) {
     if (manual) setRefreshing(true);
@@ -51,6 +102,23 @@ export default function ScansPage() {
     loadDevices();
   }, []);
 
+  const scanSortGetters: Record<string, (s: any) => unknown> = {
+    device: (s: any) => {
+      const deviceId = s.deviceId || s.device || "";
+      return deviceId ? deviceMap[deviceId] || deviceId : "";
+    },
+    status: (s: any) => s.status,
+    started: (s: any) => s.startedAt ?? s.started ?? s.createdAt,
+  };
+  const scanSortGetter = sortDescriptor ? scanSortGetters[String(sortDescriptor.column)] : undefined;
+  const scanSortDir = sortDescriptor?.direction;
+  const sortedScans = scanSortGetter && scanSortDir
+    ? [...scans].sort((a, b) => {
+        const c = compareCells(scanSortGetter(a), scanSortGetter(b));
+        return scanSortDir === "descending" ? -c : c;
+      })
+    : scans;
+
   return (
     <Shell active="/scans">
       <PageHeader title="Scans" subtitle="Scan history — agent marks completed on next heartbeat" />
@@ -71,17 +139,33 @@ export default function ScansPage() {
           : scans.length === 0 ? <EmptyState title="No scans yet" description="Scan history appears here after agents complete their first scan cycle." />
           : (
           <ScrollShadow className="max-h-[300px]">
-            <Table variant="secondary">
+            <Table>
               <Table.ScrollContainer>
-                <Table.Content aria-label="Scan history" className="min-w-[560px]">
+                <Table.ResizableContainer onResizeEnd={(widths) => saveColWidths(widths)}>
+                <Table.Content aria-label="Scan history" className="min-w-[560px]" sortDescriptor={sortDescriptor} onSortChange={handleSortChange}>
                   <Table.Header className="sticky top-0 z-10 bg-surface">
-                    <Table.Column isRowHeader>Device</Table.Column>
-                    <Table.Column>Status</Table.Column>
-                    <Table.Column>Hash</Table.Column>
-                    <Table.Column>Started</Table.Column>
+                    <Table.Column isRowHeader id="device" allowsSorting defaultWidth={colWidths.device ?? 170} minWidth={120}>
+                      {({sortDirection}) => (
+                        <><Table.SortableColumnHeader sortDirection={sortDirection}>Device</Table.SortableColumnHeader><Table.ColumnResizer /></>
+                      )}
+                    </Table.Column>
+                    <Table.Column id="status" allowsSorting defaultWidth={colWidths.status ?? 130} minWidth={100}>
+                      {({sortDirection}) => (
+                        <><Table.SortableColumnHeader sortDirection={sortDirection}>Status</Table.SortableColumnHeader><Table.ColumnResizer /></>
+                      )}
+                    </Table.Column>
+                    <Table.Column id="hash" defaultWidth={colWidths.hash ?? 170} minWidth={120}>
+                      Hash
+                      <Table.ColumnResizer />
+                    </Table.Column>
+                    <Table.Column id="started" allowsSorting defaultWidth={colWidths.started ?? 190} minWidth={140}>
+                      {({sortDirection}) => (
+                        <><Table.SortableColumnHeader sortDirection={sortDirection}>Started</Table.SortableColumnHeader><Table.ColumnResizer /></>
+                      )}
+                    </Table.Column>
                   </Table.Header>
                   <Table.Body>
-                    {scans.slice(0, 10).map((s: any) => {
+                    {sortedScans.slice(0, 10).map((s: any) => {
                       const hash = s.reportHash ?? s.hash ?? null;
                       const started = s.startedAt ?? s.started ?? s.createdAt ?? null;
                       const deviceId = s.deviceId || s.device || "";
@@ -108,6 +192,7 @@ export default function ScansPage() {
                       ); })}
                   </Table.Body>
                 </Table.Content>
+                </Table.ResizableContainer>
               </Table.ScrollContainer>
             </Table>
           </ScrollShadow>

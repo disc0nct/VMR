@@ -81,6 +81,36 @@ export default function DevicePage() {
   const [dDateFrom, setDDateFrom] = useState("");
   const [dDateTo, setDDateTo] = useState("");
   const [dGroup, setDGroup] = useState("");
+  // Server-side sorting (?sort= keys mirror the Findings page). Undefined =
+  // default KEV-first order; third click on a column clears it.
+  const [dSort, setDSort] = useState<{ column: string; dir: "asc" | "desc" } | null>(null);
+  const [dPrevSort, setDPrevSort] = useState<{ column: string; dir: string } | null>(null);
+  function handleDSort(d: { column: string | number; direction: string }) {
+    const col = String(d.column);
+    if (dPrevSort && dPrevSort.column === col && dPrevSort.dir === "descending") {
+      setDSort(null);
+      setDPrevSort(null);
+    } else {
+      setDSort({ column: col, dir: d.direction === "descending" ? "desc" : "asc" });
+      setDPrevSort({ column: col, dir: String(d.direction) });
+    }
+  }
+  // Persisted column widths (localStorage) — resizing survives refresh and
+  // refetch: widths load once at mount and are never reset by data loads.
+  const [dColWidths, setDColWidths] = useState<Record<string, number>>(() => {
+    try {
+      const raw = typeof window !== "undefined" ? localStorage.getItem("vmr-cols:device:findings") : null;
+      return raw ? JSON.parse(raw) : {};
+    } catch { return {}; }
+  });
+  function handleDResizeEnd(widths: Map<any, any>) {
+    try {
+      const next: Record<string, number> = {};
+      widths.forEach((w: any, k: any) => { next[String(k)] = Math.round(Number(w)); });
+      setDColWidths(next);
+      localStorage.setItem("vmr-cols:device:findings", JSON.stringify(next));
+    } catch {}
+  }
   const [reloadKey, setReloadKey] = useState(0);
   const [remFindingId, setRemFindingId] = useState("");
   const [rollbackOpen, setRollbackOpen] = useState(false);
@@ -174,6 +204,10 @@ export default function DevicePage() {
     if (dDateTo) p.set("firstSeen_to", dDateTo);
     if (dStatus !== "All") p.set("status", dStatus.toLowerCase() === "verified" ? "verified" : dStatus);
     if (dStatus.toLowerCase() === "dismissed") p.set("includeDismissed", "true");
+    if (dSort && ["risk", "sla", "cve", "status", "firstSeen"].includes(dSort.column)) {
+      p.set("sort", dSort.column);
+      p.set("dir", dSort.dir);
+    }
     fetch(`${API}/findings?${p.toString()}`, { headers: authHeaders() })
       .then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
       .then((d) => {
@@ -190,12 +224,12 @@ export default function DevicePage() {
       .then((d) => setTasks(d.tasks || []))
       .catch(() => { setTasksError("Failed to load remediation tasks."); });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [deviceId, reloadKey, findingsPage, findingsQ, dSeverity, dStatus, dRiskMin, dKev, dDateFrom, dDateTo, dGroup, findingsPageSize]);
+  }, [deviceId, reloadKey, findingsPage, findingsQ, dSeverity, dStatus, dRiskMin, dKev, dDateFrom, dDateTo, dGroup, findingsPageSize, dSort]);
 
   // reset to page 1 whenever any filter changes
   useEffect(() => {
     setFindingsPage(1);
-  }, [findingsQ, dSeverity, dStatus, dRiskMin, dKev, dDateFrom, dDateTo, dGroup, findingsPageSize]);
+  }, [findingsQ, dSeverity, dStatus, dRiskMin, dKev, dDateFrom, dDateTo, dGroup, findingsPageSize, dSort]);
 
   // Receiving side of findings-page `#evidence` links: scroll the evidence
   // anchor into view when the URL hash is present (runs once data renders).
@@ -828,18 +862,55 @@ export default function DevicePage() {
               </div>
             </div>
             <ScrollShadow className="max-h-[420px]">
-              <Table variant="secondary">
+              <Table>
                 <Table.ScrollContainer>
-                  <Table.Content aria-label="Device findings" className="min-w-[760px]">
+                  <Table.ResizableContainer onResizeEnd={handleDResizeEnd}>
+                  <Table.Content
+                    aria-label="Device findings"
+                    className="min-w-[760px]"
+                    sortDescriptor={dSort ? { column: dSort.column, direction: dSort.dir === "desc" ? "descending" : "ascending" } : undefined}
+                    onSortChange={handleDSort}
+                  >
                     {/* Same columns/order as the Findings page table, minus
                         the Device column (we're ON the device) and the bulk
                         checkbox (no cross-device selection here). */}
                     <Table.Header className="sticky top-0 z-10 bg-surface">
-                      <Table.Column isRowHeader>CVE</Table.Column>
-                      <Table.Column>Description</Table.Column>
-                      <Table.Column>Risk</Table.Column>
-                      <Table.Column>Status</Table.Column>
-                      <Table.Column>SLA due</Table.Column>
+                      <Table.Column allowsSorting id="cve" isRowHeader defaultWidth={dColWidths.cve} minWidth={130}>
+                        {({ sortDirection }: any) => (
+                          <>
+                            <Table.SortableColumnHeader sortDirection={sortDirection}>CVE</Table.SortableColumnHeader>
+                            <Table.ColumnResizer />
+                          </>
+                        )}
+                      </Table.Column>
+                      <Table.Column id="description" defaultWidth={dColWidths.description} minWidth={200}>
+                        Description
+                        <Table.ColumnResizer />
+                      </Table.Column>
+                      <Table.Column allowsSorting id="risk" defaultWidth={dColWidths.risk} minWidth={70}>
+                        {({ sortDirection }: any) => (
+                          <>
+                            <Table.SortableColumnHeader sortDirection={sortDirection}>Risk</Table.SortableColumnHeader>
+                            <Table.ColumnResizer />
+                          </>
+                        )}
+                      </Table.Column>
+                      <Table.Column allowsSorting id="status" defaultWidth={dColWidths.status} minWidth={110}>
+                        {({ sortDirection }: any) => (
+                          <>
+                            <Table.SortableColumnHeader sortDirection={sortDirection}>Status</Table.SortableColumnHeader>
+                            <Table.ColumnResizer />
+                          </>
+                        )}
+                      </Table.Column>
+                      <Table.Column allowsSorting id="sla" defaultWidth={dColWidths.sla} minWidth={110}>
+                        {({ sortDirection }: any) => (
+                          <>
+                            <Table.SortableColumnHeader sortDirection={sortDirection}>SLA due</Table.SortableColumnHeader>
+                            <Table.ColumnResizer />
+                          </>
+                        )}
+                      </Table.Column>
                       <Table.Column>Actions</Table.Column>
                     </Table.Header>
                     <Table.Body
@@ -905,6 +976,7 @@ export default function DevicePage() {
                       ))}
                     </Table.Body>
                   </Table.Content>
+                  </Table.ResizableContainer>
                 </Table.ScrollContainer>
               </Table>
             </ScrollShadow>

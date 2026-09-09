@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Shell, PageHeader, Content } from "../components/shell";
 import { Alert, Button, Card, Chip, ScrollShadow, Skeleton, Spinner, Table, Tooltip } from "@heroui/react";
-import { EmptyState, Meter, Segments, riskColor } from "../components/ui";
+import { EmptyState, Meter, RefreshButton, Segments, riskColor } from "../components/ui";
 import { RiskBurndown, KevCountdown, RemediationKanban, EvidenceDiff, SeverityMix, OsMix, EolPosture } from "../components/widgets";
 import { EnrollWizard } from "../components/enroll-wizard";
 import { humanAction, humanStatus, timeAgo, prettyOs } from "../components/format";
@@ -155,7 +155,7 @@ export default function Dashboard() {
     if (auth.loaded && !auth.user) router.replace("/login?next=%2F");
   }, [auth.loaded, auth.user, router]);
 
-  const loadAll = useCallback(() => {
+  const loadAll = useCallback((_manual?: boolean) => {
     if (auth.loaded && !auth.user) return;
     setLoadError("");
     let done = 0;
@@ -489,6 +489,7 @@ export default function Dashboard() {
       <PageHeader title="Dashboard" subtitle="Security posture overview — what's exposed, what's next, prove it's fixed"
         actions={
           <div className="flex items-center gap-2">
+            <RefreshButton onClick={() => loadAll(true)} />
             <HButton variant="outline" size="sm" onPress={() => setCustomize(c => !c)}>{customize ? <><Check size={14} className="shrink-0" />Done</> : <><Settings2 size={14} className="shrink-0" />Customize</>}</HButton>
           </div>
         } />

@@ -18,9 +18,54 @@ import {
   Table,
   TextField,
 } from "@heroui/react";
+import type { SortDescriptor } from "@heroui/react";
 
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
 const ROLES = ["SuperAdmin", "TenantAdmin", "Analyst", "Operator", "Auditor", "Viewer"];
+
+// Persisted column widths (localStorage, per table). Loaded once at mount,
+// never reset on data fetch.
+const USERS_COLS_KEY = "vmr-cols:users:list";
+function loadColWidths(): Record<string, number> {
+  try {
+    const raw = typeof window !== "undefined" ? window.localStorage.getItem(USERS_COLS_KEY) : null;
+    if (raw) {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      const out: Record<string, number> = {};
+      for (const k of Object.keys(parsed)) {
+        const v = parsed[k];
+        if (typeof v === "number" && Number.isFinite(v)) out[k] = v;
+      }
+      return out;
+    }
+  } catch {}
+  return {};
+}
+function saveColWidths(widths: ReadonlyMap<unknown, unknown>) {
+  try {
+    const out: Record<string, number> = {};
+    widths.forEach((v, k) => {
+      const n = typeof v === "number" ? v : Number(v);
+      if (Number.isFinite(n)) out[String(k)] = n;
+    });
+    window.localStorage.setItem(USERS_COLS_KEY, JSON.stringify(out));
+  } catch {}
+}
+
+// Numeric/date-aware cell comparator: numbers numerically, ISO dates by time,
+// everything else with localeCompare.
+function compareCells(a: unknown, b: unknown): number {
+  if (a == null && b == null) return 0;
+  if (a == null) return -1;
+  if (b == null) return 1;
+  if (typeof a === "number" && typeof b === "number") return a - b;
+  const sa = String(a);
+  const sb = String(b);
+  const ta = Date.parse(sa);
+  const tb = Date.parse(sb);
+  if (!Number.isNaN(ta) && !Number.isNaN(tb)) return ta - tb;
+  return sa.localeCompare(sb);
+}
 
 export default function UsersPage() {
   const auth = useAuth();
@@ -32,6 +77,12 @@ export default function UsersPage() {
   const [email, setEmail] = useState(""); const [password, setPassword] = useState(""); const [role, setRole] = useState("Viewer");
   const [pendingAction, setPendingAction] = useState<null | { kind: "disable" | "delete"; id: string; email: string }>(null);
   const [actionBusy, setActionBusy] = useState(false);
+  const [colWidths] = useState<Record<string, number>>(loadColWidths);
+  const [sortDescriptor, setSortDescriptor] = useState<SortDescriptor | undefined>(undefined);
+  function handleSortChange(d: SortDescriptor) {
+    // Third click on the same column clears back to default order.
+    setSortDescriptor((prev) => (prev && prev.column === d.column && prev.direction === "descending" ? undefined : d));
+  }
 
   // Whole page is SuperAdmin-only: anyone else is sent back to / with a message.
   const pageDenied = auth.loaded && !auth.isSuperAdmin;
@@ -125,6 +176,19 @@ export default function UsersPage() {
     );
   }
 
+  const userSortGetters: Record<string, (u: any) => unknown> = {
+    email: (u: any) => u.email,
+    role: (u: any) => u.role,
+  };
+  const userSortGetter = sortDescriptor ? userSortGetters[String(sortDescriptor.column)] : undefined;
+  const userSortDir = sortDescriptor?.direction;
+  const sortedUsers = userSortGetter && userSortDir
+    ? [...users].sort((a, b) => {
+        const c = compareCells(userSortGetter(a), userSortGetter(b));
+        return userSortDir === "descending" ? -c : c;
+      })
+    : users;
+
   return (
     <Shell active="/users">
       <PageHeader title="Users & RBAC" subtitle="Manage access — SuperAdmin only" />
@@ -166,18 +230,33 @@ export default function UsersPage() {
           : loadDenied ? <EmptyState title="No permission" description="Listing users requires SuperAdmin — sign in with an admin account." action={<Link href="/login"><Button variant="primary">Sign in</Button></Link>} />
           : users.length === 0 ? <EmptyState title="No users found" description="No user accounts exist yet — create the first one above." />
           : (
-            <Table variant="secondary">
+            <Table>
               <Table.ScrollContainer className="overflow-auto">
-                <Table.Content aria-label="Users" className="min-w-[640px]">
+                <Table.ResizableContainer onResizeEnd={(widths) => saveColWidths(widths)}>
+                <Table.Content aria-label="Users" className="min-w-[640px]" sortDescriptor={sortDescriptor} onSortChange={handleSortChange}>
                   <Table.Header className="sticky top-0 z-10 bg-surface">
-                    <Table.Column isRowHeader>Email</Table.Column>
-                    <Table.Column>Role</Table.Column>
-                    <Table.Column>MFA</Table.Column>
-                    <Table.Column>Status</Table.Column>
+                    <Table.Column isRowHeader id="email" allowsSorting defaultWidth={colWidths.email ?? 220} minWidth={150}>
+                      {({sortDirection}) => (
+                        <><Table.SortableColumnHeader sortDirection={sortDirection}>Email</Table.SortableColumnHeader><Table.ColumnResizer /></>
+                      )}
+                    </Table.Column>
+                    <Table.Column id="role" allowsSorting defaultWidth={colWidths.role ?? 150} minWidth={110}>
+                      {({sortDirection}) => (
+                        <><Table.SortableColumnHeader sortDirection={sortDirection}>Role</Table.SortableColumnHeader><Table.ColumnResizer /></>
+                      )}
+                    </Table.Column>
+                    <Table.Column id="mfa" defaultWidth={colWidths.mfa ?? 110} minWidth={80}>
+                      MFA
+                      <Table.ColumnResizer />
+                    </Table.Column>
+                    <Table.Column id="status" defaultWidth={colWidths.status ?? 110} minWidth={80}>
+                      Status
+                      <Table.ColumnResizer />
+                    </Table.Column>
                     <Table.Column>Actions</Table.Column>
                   </Table.Header>
                   <Table.Body>
-                    {users.map((u: any) => (
+                    {sortedUsers.map((u: any) => (
                       <Table.Row key={u.id} id={u.id} className="hover:bg-surface-hover">
                         <Table.Cell className="mono text-text-primary">{u.email}</Table.Cell>
                         <Table.Cell>
@@ -215,6 +294,7 @@ export default function UsersPage() {
                     ))}
                   </Table.Body>
                 </Table.Content>
+                </Table.ResizableContainer>
               </Table.ScrollContainer>
             </Table>
           )}

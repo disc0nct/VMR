@@ -332,4 +332,26 @@ describe('findings pagination (audit fix 2a)', () => {
     expect(res.body.limit).toBe(1000);
     expect(res.body.findings.length).toBe(2);
   });
+
+  it('sort=risk orders by riskScore (asc flips it)', async () => {
+    const desc = await request(app).get(`/api/v1/findings?limit=5&q=${CVE_Q}&sort=risk&dir=desc`).set('Authorization', bearer('Analyst'));
+    expect(desc.status).toBe(200);
+    expect(desc.body.findings[0].riskScore).toBe(92);
+    const asc = await request(app).get(`/api/v1/findings?limit=5&q=${CVE_Q}&sort=risk&dir=asc`).set('Authorization', bearer('Analyst'));
+    expect(asc.status).toBe(200);
+    expect(asc.body.findings[0].riskScore).toBe(91);
+  });
+
+  it('sort=cve orders by CVE id ascending by default', async () => {
+    const res = await request(app).get(`/api/v1/findings?limit=5&q=${CVE_Q}&sort=cve`).set('Authorization', bearer('Analyst'));
+    expect(res.status).toBe(200);
+    const ids = res.body.findings.map((f: any) => f.vulnerability.cveId);
+    expect(ids).toEqual([CVE_Q + '1', CVE_Q + '2']);
+  });
+
+  it('unknown sort key falls back to the default KEV-first order', async () => {
+    const res = await request(app).get(`/api/v1/findings?limit=5&q=${CVE_Q}&sort=nonsense`).set('Authorization', bearer('Analyst'));
+    expect(res.status).toBe(200);
+    expect(res.body.findings[0].riskScore).toBe(92);
+  });
 });

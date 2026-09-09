@@ -21,8 +21,53 @@ import {
   TextField,
   Tooltip,
 } from "@heroui/react";
+import type { SortDescriptor } from "@heroui/react";
 
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
+
+// Persisted column widths (localStorage, per table). Loaded once at mount,
+// never reset on data fetch.
+const POLICIES_COLS_KEY = "vmr-cols:policies:list";
+function loadColWidths(): Record<string, number> {
+  try {
+    const raw = typeof window !== "undefined" ? window.localStorage.getItem(POLICIES_COLS_KEY) : null;
+    if (raw) {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      const out: Record<string, number> = {};
+      for (const k of Object.keys(parsed)) {
+        const v = parsed[k];
+        if (typeof v === "number" && Number.isFinite(v)) out[k] = v;
+      }
+      return out;
+    }
+  } catch {}
+  return {};
+}
+function saveColWidths(widths: ReadonlyMap<unknown, unknown>) {
+  try {
+    const out: Record<string, number> = {};
+    widths.forEach((v, k) => {
+      const n = typeof v === "number" ? v : Number(v);
+      if (Number.isFinite(n)) out[String(k)] = n;
+    });
+    window.localStorage.setItem(POLICIES_COLS_KEY, JSON.stringify(out));
+  } catch {}
+}
+
+// Numeric/date-aware cell comparator: numbers numerically, ISO dates by time,
+// everything else with localeCompare.
+function compareCells(a: unknown, b: unknown): number {
+  if (a == null && b == null) return 0;
+  if (a == null) return -1;
+  if (b == null) return 1;
+  if (typeof a === "number" && typeof b === "number") return a - b;
+  const sa = String(a);
+  const sb = String(b);
+  const ta = Date.parse(sa);
+  const tb = Date.parse(sb);
+  if (!Number.isNaN(ta) && !Number.isNaN(tb)) return ta - tb;
+  return sa.localeCompare(sb);
+}
 
 export default function PoliciesPage() {
   const [policies, setPolicies] = useState<any[]>([]);
@@ -39,6 +84,12 @@ export default function PoliciesPage() {
   const [policiesError, setPoliciesError] = useState("");
   const [pendingDelete, setPendingDelete] = useState<{ id: string; name: string } | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [colWidths] = useState<Record<string, number>>(loadColWidths);
+  const [sortDescriptor, setSortDescriptor] = useState<SortDescriptor | undefined>(undefined);
+  function handleSortChange(d: SortDescriptor) {
+    // Third click on the same column clears back to default order.
+    setSortDescriptor((prev) => (prev && prev.column === d.column && prev.direction === "descending" ? undefined : d));
+  }
   const { can, role } = useRole();
   const canCreate = can("create_policy");
   const canDelete = can("delete_policy");
@@ -144,6 +195,19 @@ export default function PoliciesPage() {
     }
   }
 
+  const policySortGetters: Record<string, (p: any) => unknown> = {
+    type: (p: any) => p.type,
+    name: (p: any) => p.name,
+  };
+  const policySortGetter = sortDescriptor ? policySortGetters[String(sortDescriptor.column)] : undefined;
+  const policySortDir = sortDescriptor?.direction;
+  const sortedPolicies = policySortGetter && policySortDir
+    ? [...policies].sort((a, b) => {
+        const c = compareCells(policySortGetter(a), policySortGetter(b));
+        return policySortDir === "descending" ? -c : c;
+      })
+    : policies;
+
   return (
     <Shell active="/policies">
       <PageHeader title="Policies" subtitle="Scan frequency, SLA, maintenance windows, auto-remediation" />
@@ -244,18 +308,33 @@ export default function PoliciesPage() {
           : policiesError ? <EmptyState title="Could not load policies" description={policiesError} action={<Button variant="primary" onClick={load}><RotateCcw size={14} className="shrink-0" />Retry</Button>} />
           : policies.length === 0 ? <EmptyState title="No policies" description="Create one above to control scanning, SLA, and auto-remediation behavior." />
           : (
-            <Table variant="secondary">
+            <Table>
               <Table.ScrollContainer className="overflow-auto">
-                <Table.Content aria-label="Policies">
+                <Table.ResizableContainer onResizeEnd={(widths) => saveColWidths(widths)}>
+                <Table.Content aria-label="Policies" sortDescriptor={sortDescriptor} onSortChange={handleSortChange}>
                   <Table.Header>
-                    <Table.Column isRowHeader>Type</Table.Column>
-                    <Table.Column>Name</Table.Column>
-                    <Table.Column>Config</Table.Column>
-                    <Table.Column>Status</Table.Column>
+                    <Table.Column isRowHeader id="type" allowsSorting defaultWidth={colWidths.type ?? 170} minWidth={120}>
+                      {({sortDirection}) => (
+                        <><Table.SortableColumnHeader sortDirection={sortDirection}>Type</Table.SortableColumnHeader><Table.ColumnResizer /></>
+                      )}
+                    </Table.Column>
+                    <Table.Column id="name" allowsSorting defaultWidth={colWidths.name ?? 180} minWidth={120}>
+                      {({sortDirection}) => (
+                        <><Table.SortableColumnHeader sortDirection={sortDirection}>Name</Table.SortableColumnHeader><Table.ColumnResizer /></>
+                      )}
+                    </Table.Column>
+                    <Table.Column id="config" defaultWidth={colWidths.config ?? 250} minWidth={150}>
+                      Config
+                      <Table.ColumnResizer />
+                    </Table.Column>
+                    <Table.Column id="status" defaultWidth={colWidths.status ?? 110} minWidth={80}>
+                      Status
+                      <Table.ColumnResizer />
+                    </Table.Column>
                     <Table.Column></Table.Column>
                   </Table.Header>
                   <Table.Body>
-                    {policies.map((p: any) => (
+                    {sortedPolicies.map((p: any) => (
                       <Table.Row key={p.id} id={p.id}>
                         <Table.Cell><span className="mono text-text-secondary whitespace-nowrap">{{ scan_freq: "Scan frequency", sla: "SLA", auto_remediate: "Auto remediation", maintenance_window: "Maintenance window", exclusion: "Exclusion" }[String(p.type)] || String(p.type).replace(/_/g, " ")}</span></Table.Cell>
                         <Table.Cell><span className="text-text-primary font-medium">{p.name}</span></Table.Cell>
@@ -274,6 +353,7 @@ export default function PoliciesPage() {
                     ))}
                   </Table.Body>
                 </Table.Content>
+                </Table.ResizableContainer>
               </Table.ScrollContainer>
             </Table>
           )}

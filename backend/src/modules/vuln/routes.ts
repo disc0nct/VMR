@@ -102,6 +102,27 @@ vulnRouter.get('/', async (req, res) => {
   const offsetRaw = parseInt(String(req.query.offset ?? ''), 10);
   const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(limitRaw, 1), MAX_LIMIT) : DEFAULT_LIMIT;
   const offset = Number.isFinite(offsetRaw) ? Math.max(offsetRaw, 0) : 0;
+  // --- Sorting (?sort=risk|sla|cve|status|firstSeen&dir=asc|desc) ---
+  // Whitelisted keys only; unknown values fall back to the default KEV-first
+  // order. Each key has a sane default direction; explicit dir wins.
+  const SORT_KEYS: Record<string, { order: any; defaultDir: 'asc' | 'desc' }> = {
+    risk: { order: 'riskScore', defaultDir: 'desc' },
+    sla: { order: 'slaDue', defaultDir: 'asc' },
+    cve: { order: { vulnerability: { cveId: null } }, defaultDir: 'asc' },
+    status: { order: 'status', defaultDir: 'asc' },
+    firstSeen: { order: 'firstSeen', defaultDir: 'desc' },
+  };
+  const sortRaw = String(req.query.sort ?? '').trim();
+  const dirRaw = String(req.query.dir ?? '').trim().toLowerCase();
+  const sortDef = SORT_KEYS[sortRaw] || null;
+  const sortDir: 'asc' | 'desc' = dirRaw === 'asc' || dirRaw === 'desc' ? dirRaw : (sortDef ? sortDef.defaultDir : 'desc');
+  const buildOrderBy = (): any => {
+    if (!sortDef) return [{ vulnerability: { kev: 'desc' } }, { riskScore: 'desc' }, { slaDue: 'asc' }];
+    const o = sortDef.order;
+    if (typeof o === 'string') return [{ [o]: sortDir }];
+    // relation sort: { vulnerability: { cveId: null } } -> inject direction
+    return [{ vulnerability: { cveId: sortDir } }];
+  };
   const result = await withDb(async () => {
     const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
     const where: any = {};
@@ -159,9 +180,10 @@ vulnRouter.get('/', async (req, res) => {
       prisma.finding.findMany({
         where,
         include: { vulnerability: true, device: true },
-        // KEV-first sort pushed into SQL so consecutive pages stitch into the
-        // same stable order the client previously saw over the full set
-        orderBy: [{ vulnerability: { kev: 'desc' } }, { riskScore: 'desc' }, { slaDue: 'asc' }],
+        // Default KEV-first sort pushed into SQL so consecutive pages stitch
+        // into the same stable order the client previously saw over the full
+        // set; explicit ?sort= overrides it (see buildOrderBy above).
+        orderBy: buildOrderBy(),
         take: limit,
         skip: offset,
       }),
@@ -221,7 +243,23 @@ vulnRouter.get('/', async (req, res) => {
     if (group) {
       filtered = filtered.filter(f => (f.device?.group === group) || (f.group === group));
     }
-    filtered.sort((a, b) => (Number(b.vulnerability.kev) - Number(a.vulnerability.kev)) || (b.riskScore - a.riskScore) || (new Date(a.slaDue).getTime() - new Date(b.slaDue).getTime()));
+    if (sortDef) {
+      const val = (f: any) => {
+        if (sortRaw === 'risk') return Number(f.riskScore ?? 0);
+        if (sortRaw === 'sla') return new Date(f.slaDue).getTime() || 0;
+        if (sortRaw === 'cve') return String(f.vulnerability?.cveId || '');
+        if (sortRaw === 'status') return String(f.status || '');
+        return new Date(f.firstSeen).getTime() || 0; // firstSeen
+      };
+      const mul = sortDir === 'desc' ? -1 : 1;
+      filtered.sort((a, b) => {
+        const va = val(a), vb = val(b);
+        if (typeof va === 'number' && typeof vb === 'number') return (va - vb) * mul;
+        return String(va).localeCompare(String(vb)) * mul;
+      });
+    } else {
+      filtered.sort((a, b) => (Number(b.vulnerability.kev) - Number(a.vulnerability.kev)) || (b.riskScore - a.riskScore) || (new Date(a.slaDue).getTime() - new Date(b.slaDue).getTime()));
+    }
     const total = filtered.length;
     const page = filtered.slice(offset, offset + limit);
     const stats = {

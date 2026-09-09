@@ -656,3 +656,39 @@ html:not([data-sb="collapsed"]) .icon-when-collapsed { display: none !important;
   align-items: center !important;
   text-align: center !important;
 }
+
+/* Remediation bulk Approve (green) + Reject (grey).
+   Plain CSS on BEM classes - HeroUI v3 ships unlayered styles, so
+   Tailwind utilities would lose the cascade here. */
+.button--approve {
+  --button-bg: var(--success, #16a34a);
+  --button-bg-hover: color-mix(in srgb, var(--success, #16a34a) 85%, black);
+  --button-bg-pressed: color-mix(in srgb, var(--success, #16a34a) 75%, black);
+  --button-fg: #FFFFFF;
+  background-color: var(--button-bg) !important;
+  color: var(--button-fg) !important;
+}
+.button--approve:hover,
+.button--approve[data-hovered="true"] {
+  background-color: var(--button-bg-hover) !important;
+}
+.button--approve:active,
+.button--approve[data-pressed="true"] {
+  background-color: var(--button-bg-pressed) !important;
+}
+.button--reject {
+  --button-bg: var(--default);
+  --button-bg-hover: color-mix(in srgb, var(--default) 70%, var(--text-muted));
+  --button-bg-pressed: color-mix(in srgb, var(--default) 60%, var(--text-muted));
+  --button-fg: var(--text-secondary);
+  background-color: var(--button-bg) !important;
+  color: var(--button-fg) !important;
+}
+.button--reject:hover,
+.button--reject[data-hovered="true"] {
+  background-color: var(--button-bg-hover) !important;
+}
+.button--reject:active,
+.button--reject[data-pressed="true"] {
+  background-color: var(--button-bg-pressed) !important;
+}

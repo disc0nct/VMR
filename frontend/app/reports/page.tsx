@@ -6,9 +6,58 @@ import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Button, Skeleton, CopyButton, EmptyState } from "../../components/ui";
 import { Download, FileText, RotateCcw, ShieldCheck } from "lucide-react";
 import { Alert, Button as HeroButton, ButtonGroup, Chip, Table } from "@heroui/react";
+import type { SortDescriptor } from "@heroui/react";
 import { AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer, PieChart, Pie, Cell, BarChart, Bar, Legend } from "recharts";
 
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
+
+// Persisted column widths (localStorage, per table). Loaded once at mount,
+// never reset on data fetch.
+function loadColWidths(key: string): Record<string, number> {
+  try {
+    const raw = typeof window !== "undefined" ? window.localStorage.getItem(key) : null;
+    if (raw) {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      const out: Record<string, number> = {};
+      for (const k of Object.keys(parsed)) {
+        const v = parsed[k];
+        if (typeof v === "number" && Number.isFinite(v)) out[k] = v;
+      }
+      return out;
+    }
+  } catch {}
+  return {};
+}
+function saveColWidths(key: string, widths: ReadonlyMap<unknown, unknown>) {
+  try {
+    const out: Record<string, number> = {};
+    widths.forEach((v, k) => {
+      const n = typeof v === "number" ? v : Number(v);
+      if (Number.isFinite(n)) out[String(k)] = n;
+    });
+    window.localStorage.setItem(key, JSON.stringify(out));
+  } catch {}
+}
+const MATRIX_COLS_KEY = "vmr-cols:reports:matrix";
+const COMPLIANCE_COLS_KEY = "vmr-cols:reports:compliance";
+
+// Numeric/date-aware cell comparator: numbers numerically, ISO dates by time,
+// everything else with localeCompare.
+function compareCells(a: unknown, b: unknown): number {
+  if (a == null && b == null) return 0;
+  if (a == null) return -1;
+  if (b == null) return 1;
+  if (typeof a === "number" && typeof b === "number") return a - b;
+  const sa = String(a);
+  const sb = String(b);
+  const ta = Date.parse(sa);
+  const tb = Date.parse(sb);
+  if (!Number.isNaN(ta) && !Number.isNaN(tb)) return ta - tb;
+  return sa.localeCompare(sb);
+}
+function matrixTotal(row: any): number {
+  return (row.critical || 0) + (row.high || 0) + (row.medium || 0) + (row.low || 0);
+}
 
 export default function ReportsPage() {
   const router = useRouter();
@@ -27,6 +76,18 @@ export default function ReportsPage() {
   const [summaryLoading, setSummaryLoading] = useState(true);
   const [complianceLoading, setComplianceLoading] = useState(true);
   const [trendsLoading, setTrendsLoading] = useState(true);
+  const [matrixWidths] = useState<Record<string, number>>(() => loadColWidths(MATRIX_COLS_KEY));
+  const [complianceWidths] = useState<Record<string, number>>(() => loadColWidths(COMPLIANCE_COLS_KEY));
+  const [matrixSort, setMatrixSort] = useState<SortDescriptor | undefined>(undefined);
+  const [complianceSort, setComplianceSort] = useState<SortDescriptor | undefined>(undefined);
+  function handleMatrixSortChange(d: SortDescriptor) {
+    // Third click on the same column clears back to default order.
+    setMatrixSort((prev) => (prev && prev.column === d.column && prev.direction === "descending" ? undefined : d));
+  }
+  function handleComplianceSortChange(d: SortDescriptor) {
+    // Third click on the same column clears back to default order.
+    setComplianceSort((prev) => (prev && prev.column === d.column && prev.direction === "descending" ? undefined : d));
+  }
 
   function authHeader(): Record<string, string> {
     const t = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
@@ -169,6 +230,34 @@ export default function ReportsPage() {
     ["Post validation", kpi(summary?.remediation?.validationRate, "%"), "display text-xl font-bold text-accent"],
   ] : [];
 
+  const matrixSortGetters: Record<string, (row: any) => unknown> = {
+    os: (row: any) => row.os,
+    total: (row: any) => matrixTotal(row),
+  };
+  const matrixSortGetter = matrixSort ? matrixSortGetters[String(matrixSort.column)] : undefined;
+  const matrixSortDir = matrixSort?.direction;
+  const matrixRows: any[] = summary?.osSeverityMatrix || [];
+  const sortedMatrix = matrixSortGetter && matrixSortDir
+    ? [...matrixRows].sort((a, b) => {
+        const c = compareCells(matrixSortGetter(a), matrixSortGetter(b));
+        return matrixSortDir === "descending" ? -c : c;
+      })
+    : matrixRows;
+
+  const complianceSortGetters: Record<string, (r: any) => unknown> = {
+    period: (r: any) => r.period,
+    generated: (r: any) => r.generatedAt,
+  };
+  const complianceSortGetter = complianceSort ? complianceSortGetters[String(complianceSort.column)] : undefined;
+  const complianceSortDir = complianceSort?.direction;
+  const complianceRows: any[] = compliance?.reports || [];
+  const sortedCompliance = complianceSortGetter && complianceSortDir
+    ? [...complianceRows].sort((a, b) => {
+        const c = compareCells(complianceSortGetter(a), complianceSortGetter(b));
+        return complianceSortDir === "descending" ? -c : c;
+      })
+    : complianceRows;
+
   return (
     <Shell active="/reports">
       <PageHeader title="Reports & Compliance" subtitle="Executive summaries, CIS benchmarks, SLA compliance, exports" />
@@ -260,32 +349,54 @@ export default function ReportsPage() {
 
         {/* OS × severity matrix: findings per OS row and severity column */}
         <Card title="Findings by OS and severity" subtitle="Which operating systems carry the critical load">
-          {(summary?.osSeverityMatrix || []).length ? (
+          {sortedMatrix.length ? (
             <div className="overflow-auto">
-              <Table variant="secondary">
+              <Table>
                 <Table.ScrollContainer>
-                  <Table.Content aria-label="Findings by OS and severity" className="min-w-[560px]">
+                  <Table.ResizableContainer onResizeEnd={(widths) => saveColWidths(MATRIX_COLS_KEY, widths)}>
+                  <Table.Content aria-label="Findings by OS and severity" className="min-w-[560px]" sortDescriptor={matrixSort} onSortChange={handleMatrixSortChange}>
                     <Table.Header>
-                      <Table.Column isRowHeader>OS</Table.Column>
-                      <Table.Column>Critical (≥90)</Table.Column>
-                      <Table.Column>High (70–89)</Table.Column>
-                      <Table.Column>Medium (40–69)</Table.Column>
-                      <Table.Column>Low (&lt;40)</Table.Column>
-                      <Table.Column>Total</Table.Column>
+                      <Table.Column isRowHeader id="os" allowsSorting defaultWidth={matrixWidths.os ?? 160} minWidth={110}>
+                        {({sortDirection}) => (
+                          <><Table.SortableColumnHeader sortDirection={sortDirection}>OS</Table.SortableColumnHeader><Table.ColumnResizer /></>
+                        )}
+                      </Table.Column>
+                      <Table.Column id="critical" defaultWidth={matrixWidths.critical ?? 120} minWidth={90}>
+                        Critical (≥90)
+                        <Table.ColumnResizer />
+                      </Table.Column>
+                      <Table.Column id="high" defaultWidth={matrixWidths.high ?? 120} minWidth={90}>
+                        High (70–89)
+                        <Table.ColumnResizer />
+                      </Table.Column>
+                      <Table.Column id="medium" defaultWidth={matrixWidths.medium ?? 120} minWidth={90}>
+                        Medium (40–69)
+                        <Table.ColumnResizer />
+                      </Table.Column>
+                      <Table.Column id="low" defaultWidth={matrixWidths.low ?? 110} minWidth={80}>
+                        Low (&lt;40)
+                        <Table.ColumnResizer />
+                      </Table.Column>
+                      <Table.Column id="total" allowsSorting defaultWidth={matrixWidths.total ?? 110} minWidth={80}>
+                        {({sortDirection}) => (
+                          <><Table.SortableColumnHeader sortDirection={sortDirection}>Total</Table.SortableColumnHeader><Table.ColumnResizer /></>
+                        )}
+                      </Table.Column>
                     </Table.Header>
                     <Table.Body>
-                      {(summary.osSeverityMatrix || []).map((row: any) => (
+                      {sortedMatrix.map((row: any) => (
                         <Table.Row key={row.os} id={row.os}>
                           <Table.Cell><span className="font-medium">{row.os}</span></Table.Cell>
                           <Table.Cell><span className="mono text-xs">{row.critical}</span></Table.Cell>
                           <Table.Cell><span className="mono text-xs">{row.high}</span></Table.Cell>
                           <Table.Cell><span className="mono text-xs">{row.medium}</span></Table.Cell>
                           <Table.Cell><span className="mono text-xs">{row.low}</span></Table.Cell>
-                          <Table.Cell><span className="mono text-xs font-semibold">{(row.critical || 0) + (row.high || 0) + (row.medium || 0) + (row.low || 0)}</span></Table.Cell>
+                          <Table.Cell><span className="mono text-xs font-semibold">{matrixTotal(row)}</span></Table.Cell>
                         </Table.Row>
                       ))}
                     </Table.Body>
                   </Table.Content>
+                  </Table.ResizableContainer>
                 </Table.ScrollContainer>
               </Table>
             </div>
@@ -298,23 +409,50 @@ export default function ReportsPage() {
             <Card title="Compliance — reports" subtitle={`Period ${period} • ${compliance?.reports?.length || 0} reports • hash per-report`}>
               {compliance ? (
                 <div className="overflow-auto">
-                  <Table variant="secondary">
+                  <Table>
                     <Table.ScrollContainer>
-                      <Table.Content aria-label="Compliance reports" className="min-w-[760px]">
+                      <Table.ResizableContainer onResizeEnd={(widths) => saveColWidths(COMPLIANCE_COLS_KEY, widths)}>
+                      <Table.Content aria-label="Compliance reports" className="min-w-[760px]" sortDescriptor={complianceSort} onSortChange={handleComplianceSortChange}>
                         <Table.Header>
-                          <Table.Column isRowHeader>Period</Table.Column>
-                          <Table.Column>CIS</Table.Column>
-                          <Table.Column>SLA</Table.Column>
-                          <Table.Column>Hosts</Table.Column>
-                          <Table.Column>Findings</Table.Column>
-                          <Table.Column>Fixed</Table.Column>
-                          <Table.Column>Hash</Table.Column>
-                          <Table.Column>Generated</Table.Column>
+                          <Table.Column isRowHeader id="period" allowsSorting defaultWidth={complianceWidths.period ?? 130} minWidth={100}>
+                            {({sortDirection}) => (
+                              <><Table.SortableColumnHeader sortDirection={sortDirection}>Period</Table.SortableColumnHeader><Table.ColumnResizer /></>
+                            )}
+                          </Table.Column>
+                          <Table.Column id="cis" defaultWidth={complianceWidths.cis ?? 90} minWidth={70}>
+                            CIS
+                            <Table.ColumnResizer />
+                          </Table.Column>
+                          <Table.Column id="sla" defaultWidth={complianceWidths.sla ?? 90} minWidth={70}>
+                            SLA
+                            <Table.ColumnResizer />
+                          </Table.Column>
+                          <Table.Column id="hosts" defaultWidth={complianceWidths.hosts ?? 90} minWidth={70}>
+                            Hosts
+                            <Table.ColumnResizer />
+                          </Table.Column>
+                          <Table.Column id="findings" defaultWidth={complianceWidths.findings ?? 100} minWidth={80}>
+                            Findings
+                            <Table.ColumnResizer />
+                          </Table.Column>
+                          <Table.Column id="fixed" defaultWidth={complianceWidths.fixed ?? 90} minWidth={70}>
+                            Fixed
+                            <Table.ColumnResizer />
+                          </Table.Column>
+                          <Table.Column id="hash" defaultWidth={complianceWidths.hash ?? 150} minWidth={110}>
+                            Hash
+                            <Table.ColumnResizer />
+                          </Table.Column>
+                          <Table.Column id="generated" allowsSorting defaultWidth={complianceWidths.generated ?? 180} minWidth={140}>
+                            {({sortDirection}) => (
+                              <><Table.SortableColumnHeader sortDirection={sortDirection}>Generated</Table.SortableColumnHeader><Table.ColumnResizer /></>
+                            )}
+                          </Table.Column>
                         </Table.Header>
                         <Table.Body renderEmptyState={() => (
                           <div className="text-center py-3 text-text-muted text-xs">No reports yet — verify a remediation to persist ComplianceReport</div>
                         )}>
-                          {(compliance.reports || []).map((r: any) => (
+                          {sortedCompliance.map((r: any) => (
                             <Table.Row key={r.id} id={r.id}>
                               <Table.Cell className="mono"><Chip color="default" variant="soft" size="sm">{r.period}</Chip></Table.Cell>
                               <Table.Cell className="mono">{r.cisScore ?? compliance.cis?.score ?? '—'}</Table.Cell>
@@ -328,6 +466,7 @@ export default function ReportsPage() {
                           ))}
                         </Table.Body>
                       </Table.Content>
+                      </Table.ResizableContainer>
                     </Table.ScrollContainer>
                   </Table>
                 </div>

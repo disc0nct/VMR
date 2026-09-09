@@ -32,7 +32,9 @@ describe('audit full-chain verify endpoint', () => {
     expect(Number.isNaN(new Date(res.body.checkedAt).getTime())).toBe(false);
   });
 
-  it('full recompute detects a tampered event', async () => {
+  // Full recompute walks the ENTIRE chain (83k+ events on a live dev DB),
+  // so this test gets a generous timeout — the default 5s is for unit-speed.
+  it('full recompute detects a tampered event', { timeout: 180000 }, async () => {
     const dbOk = await isDbAvailable();
     if (dbOk) {
       // Tamper the newest probe event in place, verify the endpoint flips to

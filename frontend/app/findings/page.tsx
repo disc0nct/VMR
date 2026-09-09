@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useState, useCallback, useMemo, Suspense } from "react";
+import { useEffect, useState, useCallback, useMemo, Suspense, Fragment } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Shell, PageHeader, Content } from "../../components/shell";
@@ -39,8 +39,9 @@ import {
   TextField,
   Tooltip,
 } from "@heroui/react";
+import type { SortDescriptor } from "@heroui/react";
 import { parseDate } from "@internationalized/date";
-import { ArrowUpCircle, Check, EyeOff, FileText, Package, RefreshCw, RotateCcw, Tag, Wrench, X } from "lucide-react";
+import { ArrowUpCircle, Check, ChevronRight, EyeOff, FileText, Package, RefreshCw, RotateCcw, Tag, Wrench, X } from "lucide-react";
 
 const API = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1").replace(/\/$/, "");
 
@@ -132,6 +133,40 @@ export default function FindingsPage() {  const auth = useAuth();
   // True filtered count from the server (pre-pagination). Replaces the old
   // `findings.length` pager math, which was capped at the API's 500-row slice.
   const [serverTotal, setServerTotal] = useState(0);
+  // Server-side sorting (?sort=risk|sla|cve|status|firstSeen&dir=). Undefined
+  // = the default KEV-first order. RAC cycles asc->desc->asc on repeat clicks;
+  // the third click (arriving as ascending while descending is shown) clears.
+  const [sortDescriptor, setSortDescriptor] = useState<SortDescriptor | undefined>(undefined);
+  const [prevSort, setPrevSort] = useState<{ column: string; direction: string } | null>(null);
+  function handleSortChange(d: SortDescriptor) {
+    const col = String(d.column);
+    if (prevSort && prevSort.column === col && prevSort.direction === "descending") {
+      setSortDescriptor(undefined);
+      setPrevSort(null);
+    } else {
+      setSortDescriptor(d);
+      setPrevSort({ column: col, direction: String(d.direction) });
+    }
+  }
+  // Expandable package groups: expanded group ids ("pkg:<deviceId>:<pkg>").
+  // Survives paging within the session; resets when filters change.
+  const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set());
+  // Persisted column widths (localStorage) — resizing survives refresh and
+  // refetch: widths load once at mount and are never reset by data loads.
+  const [colWidths, setColWidths] = useState<Record<string, number>>(() => {
+    try {
+      const raw = typeof window !== "undefined" ? localStorage.getItem("vmr-cols:findings:main") : null;
+      return raw ? JSON.parse(raw) : {};
+    } catch { return {}; }
+  });
+  function handleResizeEnd(widths: Map<any, any>) {
+    try {
+      const next: Record<string, number> = {};
+      widths.forEach((w: any, k: any) => { next[String(k)] = Math.round(Number(w)); });
+      setColWidths(next);
+      localStorage.setItem("vmr-cols:findings:main", JSON.stringify(next));
+    } catch {}
+  }
   const [selected, setSelected] = useState<any | null>(null);
   const [triageTarget, setTriageTarget] = useState<any | null>(null);
   const [bulkBusy, setBulkBusy] = useState(false);
@@ -282,6 +317,14 @@ export default function FindingsPage() {  const auth = useAuth();
       params.set("status", stNorm === "verified" ? "verified" : filters.status);
     }
     if (stNorm === "dismissed") params.set("includeDismissed", "true");
+    // sorting (server-side; default KEV-first when unset)
+    if (sortDescriptor) {
+      const col = String(sortDescriptor.column);
+      if (["risk", "sla", "cve", "status", "firstSeen"].includes(col)) {
+        params.set("sort", col);
+        params.set("dir", sortDescriptor.direction === "descending" ? "desc" : "asc");
+      }
+    }
     // pagination
     params.set("limit", String(pageSize));
     params.set("offset", String((page - 1) * pageSize));
@@ -298,7 +341,7 @@ export default function FindingsPage() {  const auth = useAuth();
     }
     setLoading(false);
     setRefreshing(false);
-  }, [filters, deviceFilter, severityFilter, dateFrom, dateTo, page, pageSize]);
+  }, [filters, deviceFilter, severityFilter, dateFrom, dateTo, page, pageSize, sortDescriptor]);
 
   useEffect(() => {
     fetchFindings();
@@ -365,13 +408,93 @@ export default function FindingsPage() {  const auth = useAuth();
   const pageStart = serverTotal === 0 ? 0 : (safePage - 1) * pageSize + 1;
   const pageEnd = serverTotal === 0 ? 0 : Math.min(safePage * pageSize, serverTotal);
 
+  // ── Expandable package groups ──────────────────────────────────────────
+  // Findings sharing a package on one host collapse into a group row
+  // (id "pkg:<deviceId>:<pkg>"); single-finding packages render flat with no
+  // parent. Grouping applies to the loaded page only — server sort/paging are
+  // unaffected. Group keys expand to member ids in the selection bridge.
+  type RowNode = {
+    id: string;
+    group: null | { pkg: string; host: string; deviceId: string; count: number; maxRisk: number; kev: boolean; openCount: number };
+    finding: any | null;
+    children: RowNode[];
+  };
+  const tree: RowNode[] = useMemo(() => {
+    const order: string[] = [];
+    const buckets = new Map<string, any[]>();
+    for (const f of paged) {
+      const key = `${String(f.deviceId)}::${pkgOf(f)}`;
+      if (!buckets.has(key)) { buckets.set(key, []); order.push(key); }
+      buckets.get(key)!.push(f);
+    }
+    const out: RowNode[] = [];
+    for (const key of order) {
+      const members = buckets.get(key)!;
+      if (members.length < 2) {
+        const f = members[0];
+        out.push({ id: String(f.id), group: null, finding: f, children: [] });
+        continue;
+      }
+      const first = members[0];
+      const risks = members.map((m: any) => (typeof m.riskScore === "number" ? m.riskScore : 0));
+      out.push({
+        id: `pkg:${key}`,
+        group: {
+          pkg: pkgOf(first),
+          host: first.device?.hostname || deviceNameById[String(first.deviceId)] || String(first.deviceId).slice(-8),
+          deviceId: String(first.deviceId),
+          count: members.length,
+          maxRisk: Math.max(...risks),
+          kev: members.some((m: any) => !!m.vulnerability?.kev),
+          openCount: members.filter((m: any) => !["verified", "verified_fixed", "dismissed"].includes(String(m.status || ""))).length,
+        },
+        finding: null,
+        children: members.map((m: any) => ({ id: String(m.id), group: null, finding: m, children: [] as RowNode[] })),
+      });
+    }
+    return out;
+  }, [paged, deviceNameById]);
+  const groupMembers = useMemo(() => {
+    const m = new Map<string, string[]>();
+    for (const n of tree) {
+      if (n.group) m.set(n.id, n.children.map((c) => c.id));
+    }
+    return m;
+  }, [tree]);
+  // (group keys expand to member ids in the selection bridge below)
+  // Flattened render list: group header rows interleaved with visible members.
+  // Groups with one finding render as a plain row (no parent).
+  const flatRows = useMemo(() => {
+    const out: { kind: "group" | "finding"; node?: RowNode; f?: any; indented?: boolean }[] = [];
+    for (const n of tree) {
+      if (!n.group) { out.push({ kind: "finding", f: n.finding }); continue; }
+      out.push({ kind: "group", node: n });
+      if (expandedGroups.has(n.id)) {
+        for (const c of n.children) out.push({ kind: "finding", f: c.finding, indented: true });
+      }
+    }
+    return out;
+  }, [tree, expandedGroups]);
+  function toggleGroup(id: string) {
+    setExpandedGroups((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
   // reset to page 1 whenever any filter changes (pageSize too — the per-page
   // select already calls setPage(1), this covers filter switches; page/pageSize
   // are fetch inputs now, so the effect must NOT depend on them or it'd fight
-  // the pager)
+  // the pager). Sort changes refetch too, so they reset the page as well.
   useEffect(() => {
     setPage(1);
-  }, [filters, deviceFilter, severityFilter, dateFrom, dateTo, pageSize]);
+  }, [filters, deviceFilter, severityFilter, dateFrom, dateTo, pageSize, sortDescriptor]);
+  // expanded groups reset when the result set changes identity
+  useEffect(() => {
+    setExpandedGroups(new Set());
+  }, [filters, deviceFilter, severityFilter, dateFrom, dateTo, sortDescriptor]);
 
   // Esc closes the detail drawer + triage modal + bulk dismiss modal
   useEffect(() => {
@@ -809,23 +932,32 @@ export default function FindingsPage() {  const auth = useAuth();
                   <Button variant="ghost" size="sm" className="h-auto px-1 underline" onPress={() => setChecked(new Set())}><X size={14} className="shrink-0" />Clear</Button>
                 </div>
               )}
-              <ScrollShadow className="max-h-[600px]">
-              <Table variant="secondary">
-                <Table.ScrollContainer className="overflow-auto">
-                  <Table.Content aria-label="Findings" className="min-w-[1100px]"
+               <ScrollShadow className="max-h-[600px]">
+               <Table>
+                 <Table.ScrollContainer className="overflow-auto">
+                   <Table.ResizableContainer onResizeEnd={handleResizeEnd}>
+                   <Table.Content aria-label="Findings" className="min-w-[1100px]"
                     selectionMode="multiple"
                     selectedKeys={checked}
                     onSelectionChange={(keys) => {
                       // Bridge RAC selection to our page-scoped Set: replace the
                       // ids of rows currently rendered, keep cross-page picks.
+                      // Group keys ("pkg:…") expand to their member finding ids
+                      // and never enter the set themselves.
                       setChecked(prev => {
                         const next = new Set(prev);
                         paged.forEach((f: any) => next.delete(f.id));
                         if (keys === "all") paged.forEach((f: any) => next.add(f.id));
-                        else keys.forEach(k => next.add(String(k)));
+                        else keys.forEach(k => {
+                          const ks = String(k);
+                          if (groupMembers.has(ks)) groupMembers.get(ks)!.forEach((id) => next.add(id));
+                          else next.add(ks);
+                        });
                         return next;
                       });
                     }}
+                    sortDescriptor={sortDescriptor}
+                    onSortChange={handleSortChange}
                   >
                     <Table.Header className="sticky top-0 z-10 bg-surface">
                       <Table.Column className="w-10">
@@ -841,20 +973,107 @@ export default function FindingsPage() {  const auth = useAuth();
                           </Checkbox.Content>
                         </Checkbox>
                       </Table.Column>
-                      <Table.Column isRowHeader>CVE</Table.Column>
-                      <Table.Column>Package</Table.Column>
-                      <Table.Column>Description</Table.Column>
-                      <Table.Column>CVSS</Table.Column>
-                      <Table.Column>Risk</Table.Column>
-                      <Table.Column>KEV</Table.Column>
-                      <Table.Column>Device</Table.Column>
-                      <Table.Column>Group</Table.Column>
-                      <Table.Column>SLA due</Table.Column>
-                      <Table.Column>Status</Table.Column>
+                      <Table.Column allowsSorting id="cve" isRowHeader defaultWidth={colWidths.cve} minWidth={130}>
+                        {({ sortDirection }: any) => (
+                          <>
+                            <Table.SortableColumnHeader sortDirection={sortDirection}>CVE</Table.SortableColumnHeader>
+                            <Table.ColumnResizer />
+                          </>
+                        )}
+                      </Table.Column>
+                      <Table.Column id="package" defaultWidth={colWidths.package} minWidth={150}>
+                        Package
+                        <Table.ColumnResizer />
+                      </Table.Column>
+                      <Table.Column id="description" defaultWidth={colWidths.description} minWidth={200}>
+                        Description
+                        <Table.ColumnResizer />
+                      </Table.Column>
+                      <Table.Column id="cvss" defaultWidth={colWidths.cvss} minWidth={70}>
+                        CVSS
+                        <Table.ColumnResizer />
+                      </Table.Column>
+                      <Table.Column allowsSorting id="risk" defaultWidth={colWidths.risk} minWidth={70}>
+                        {({ sortDirection }: any) => (
+                          <>
+                            <Table.SortableColumnHeader sortDirection={sortDirection}>Risk</Table.SortableColumnHeader>
+                            <Table.ColumnResizer />
+                          </>
+                        )}
+                      </Table.Column>
+                      <Table.Column id="kev" defaultWidth={colWidths.kev} minWidth={70}>
+                        KEV
+                        <Table.ColumnResizer />
+                      </Table.Column>
+                      <Table.Column id="device" defaultWidth={colWidths.device} minWidth={130}>
+                        Device
+                        <Table.ColumnResizer />
+                      </Table.Column>
+                      <Table.Column id="group" defaultWidth={colWidths.group} minWidth={100}>
+                        Group
+                        <Table.ColumnResizer />
+                      </Table.Column>
+                      <Table.Column allowsSorting id="sla" defaultWidth={colWidths.sla} minWidth={110}>
+                        {({ sortDirection }: any) => (
+                          <>
+                            <Table.SortableColumnHeader sortDirection={sortDirection}>SLA due</Table.SortableColumnHeader>
+                            <Table.ColumnResizer />
+                          </>
+                        )}
+                      </Table.Column>
+                      <Table.Column allowsSorting id="status" defaultWidth={colWidths.status} minWidth={110}>
+                        {({ sortDirection }: any) => (
+                          <>
+                            <Table.SortableColumnHeader sortDirection={sortDirection}>Status</Table.SortableColumnHeader>
+                            <Table.ColumnResizer />
+                          </>
+                        )}
+                      </Table.Column>
                       <Table.Column>Actions</Table.Column>
                     </Table.Header>
                     <Table.Body>
-                      {paged.map((f: any) => {
+                      {flatRows.map((item: any, idx: number) => {
+                        // ── Package group header row ──
+                        if (item.kind === "group") {
+                          const g = item.node.group;
+                          const members = item.node.children.map((c: any) => c.finding);
+                          const risks = members.map((m: any) => (typeof m.riskScore === "number" ? m.riskScore : 0));
+                          const maxRisk = Math.max(...risks);
+                          const gRiskColor = maxRisk >= 90 ? "text-vermilion" : maxRisk >= 70 ? "text-amber-600 dark:text-amber-400" : "text-teal-600 dark:text-teal-400";
+                          const isOpen = expandedGroups.has(item.node.id);
+                          const gHost = members[0]?.device?.hostname || deviceNameById[String(members[0]?.deviceId)] || "";
+                          const gGroup = members[0]?.device?.group;
+                          return (
+                            <Table.Row key={item.node.id} id={item.node.id} textValue={`${g.pkg} (${g.count} findings)`}>
+                              <Table.Cell />
+                              <Table.Cell><span className="mono text-2xs text-text-muted whitespace-nowrap">{g.count} findings</span></Table.Cell>
+                              <Table.Cell textValue={g.pkg}>
+                                <span className="flex items-center gap-1.5">
+                                  <Button isIconOnly variant="ghost" size="sm" aria-label={isOpen ? `Collapse ${g.pkg}` : `Expand ${g.pkg}`} onPress={() => toggleGroup(item.node.id)}>
+                                    <ChevronRight size={14} className={isOpen ? "rotate-90 transition-transform" : "transition-transform"} />
+                                  </Button>
+                                  <span className="block truncate mono text-xs font-semibold text-text-primary max-w-[160px]">{g.pkg}</span>
+                                  <Chip color="default" variant="soft" size="sm">{g.count}</Chip>
+                                </span>
+                              </Table.Cell>
+                              <Table.Cell><span className="block truncate text-xs text-text-muted max-w-[260px]">{g.openCount} open on {gHost || "host"}</span></Table.Cell>
+                              <Table.Cell><span className="mono text-text-muted">—</span></Table.Cell>
+                              <Table.Cell><span className={`mono font-bold ${gRiskColor}`}>{maxRisk}</span></Table.Cell>
+                              <Table.Cell>{g.kev ? <Chip color="danger" variant="soft" size="sm">KEV</Chip> : <span className="mono text-2xs text-text-muted">—</span>}</Table.Cell>
+                              <Table.Cell><span className="mono text-text-secondary text-2xs whitespace-nowrap">{gHost || "—"}</span></Table.Cell>
+                              <Table.Cell>{gGroup && gGroup !== "default" ? <Chip color="default" variant="soft" size="sm">{gGroup}</Chip> : <span className="mono text-2xs text-text-muted">{gGroup || "—"}</span>}</Table.Cell>
+                              <Table.Cell><span className="mono text-2xs text-text-muted">—</span></Table.Cell>
+                              <Table.Cell>
+                                {g.openCount > 0
+                                  ? <span className="mono text-2xs text-text-muted whitespace-nowrap">{g.openCount} open</span>
+                                  : <Chip color="success" variant="soft" size="sm">Closed</Chip>}
+                              </Table.Cell>
+                              <Table.Cell />
+                            </Table.Row>
+                          );
+                        }
+                        // ── Finding row (indented when under an open group) ──
+                        const f = item.f;
                         const slaDue = f.slaDue ? new Date(f.slaDue) : null;
                         const overdue = slaDue ? slaDue.getTime() < Date.now() : false;
                         const riskColor = f.riskScore >= 90 ? "text-vermilion" : f.riskScore >= 70 ? "text-amber-600 dark:text-amber-400" : "text-teal-600 dark:text-teal-400";
@@ -879,7 +1098,7 @@ export default function FindingsPage() {  const auth = useAuth();
                                 </Checkbox.Content>
                               </Checkbox>
                             </Table.Cell>
-                            <Table.Cell><span className="mono font-medium text-text-primary whitespace-nowrap">{f.vulnerability?.cveId ?? "—"}</span></Table.Cell>
+                            <Table.Cell><span className="mono font-medium text-text-primary whitespace-nowrap">{item.indented && <span className="inline-block w-5" aria-hidden />}{f.vulnerability?.cveId ?? "—"}</span></Table.Cell>
                             <Table.Cell>
                               <span className="block truncate mono text-2xs text-text-secondary max-w-[160px]">{pkgOf(f)}</span>
                             </Table.Cell>
@@ -957,10 +1176,11 @@ export default function FindingsPage() {  const auth = useAuth();
                         );
                       })}
                      </Table.Body>
-                   </Table.Content>
-                 </Table.ScrollContainer>
-               </Table>
-               </ScrollShadow>
+                    </Table.Content>
+                   </Table.ResizableContainer>
+                  </Table.ScrollContainer>
+                </Table>
+                </ScrollShadow>
              </>
            )}
            </Card.Content>
@@ -979,7 +1199,7 @@ export default function FindingsPage() {  const auth = useAuth();
              onPageSize={(s) => { setPageSize(s); setPage(1); }}
            />
          )}
-         <div className="text-2xs text-text-muted mono">Sorted KEV-first via server ORDER is_kev DESC, risk DESC, sla_due ASC</div>
+          <div className="text-2xs text-text-muted mono">Sorted {sortDescriptor ? `${sortDescriptor.column} ${sortDescriptor.direction === "descending" ? "desc" : "asc"}` : "KEV-first via server ORDER is_kev DESC, risk DESC, sla_due ASC"}</div>
 
         {/* Right-hand detail drawer */}
         <Drawer.Backdrop isOpen={!!selected} onOpenChange={(open) => { if (!open) setSelected(null); }}>

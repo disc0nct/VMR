@@ -8,6 +8,7 @@ import { authHeaders } from "../../components/auth";
 import { useRole } from "../../components/rbac";
 import { humanAuditAction, fmtDateTime, timeAgo, shortHash } from "../../components/format";
 import { Button as HeroButton, Calendar, Chip, DateField, DatePicker, Label, ScrollShadow, SearchField, Skeleton, Table, Tabs, Tooltip } from "@heroui/react";
+import type { SortDescriptor } from "@heroui/react";
 import { RotateCcw } from "lucide-react";
 import { parseDate } from "@internationalized/date";
 
@@ -97,6 +98,50 @@ function humanTarget(e: any): string {
   return `${targetType}/${shortId}`;
 }
 
+// Persisted column widths (localStorage, per table). Loaded once at mount,
+// never reset on data fetch.
+const AUDIT_COLS_KEY = "vmr-cols:audit:events";
+function loadColWidths(): Record<string, number> {
+  try {
+    const raw = typeof window !== "undefined" ? window.localStorage.getItem(AUDIT_COLS_KEY) : null;
+    if (raw) {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      const out: Record<string, number> = {};
+      for (const k of Object.keys(parsed)) {
+        const v = parsed[k];
+        if (typeof v === "number" && Number.isFinite(v)) out[k] = v;
+      }
+      return out;
+    }
+  } catch {}
+  return {};
+}
+function saveColWidths(widths: ReadonlyMap<unknown, unknown>) {
+  try {
+    const out: Record<string, number> = {};
+    widths.forEach((v, k) => {
+      const n = typeof v === "number" ? v : Number(v);
+      if (Number.isFinite(n)) out[String(k)] = n;
+    });
+    window.localStorage.setItem(AUDIT_COLS_KEY, JSON.stringify(out));
+  } catch {}
+}
+
+// Numeric/date-aware cell comparator: numbers numerically, ISO dates by time,
+// everything else with localeCompare.
+function compareCells(a: unknown, b: unknown): number {
+  if (a == null && b == null) return 0;
+  if (a == null) return -1;
+  if (b == null) return 1;
+  if (typeof a === "number" && typeof b === "number") return a - b;
+  const sa = String(a);
+  const sb = String(b);
+  const ta = Date.parse(sa);
+  const tb = Date.parse(sb);
+  if (!Number.isNaN(ta) && !Number.isNaN(tb)) return ta - tb;
+  return sa.localeCompare(sb);
+}
+
 export default function AuditPage() {
   const router = useRouter();
   const { can, loaded } = useRole() as { can: (a: string) => boolean; loaded: boolean };
@@ -131,6 +176,12 @@ export default function AuditPage() {
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
   const [expanded, setExpanded] = useState<string | null>(null);
+  const [colWidths] = useState<Record<string, number>>(loadColWidths);
+  const [sortDescriptor, setSortDescriptor] = useState<SortDescriptor | undefined>(undefined);
+  function handleSortChange(d: SortDescriptor) {
+    // Third click on the same column clears back to default order.
+    setSortDescriptor((prev) => (prev && prev.column === d.column && prev.direction === "descending" ? undefined : d));
+  }
 
   async function load() {
     setLoading(true);
@@ -191,10 +242,23 @@ export default function AuditPage() {
     return true;
   });
 
-  const total = searched.length;
+  const auditSortGetters: Record<string, (e: any) => unknown> = {
+    timestamp: (e: any) => e.createdAt,
+    action: (e: any) => e.action,
+  };
+  const auditSortGetter = sortDescriptor ? auditSortGetters[String(sortDescriptor.column)] : undefined;
+  const auditSortDir = sortDescriptor?.direction;
+  const sorted = auditSortGetter && auditSortDir
+    ? [...searched].sort((a, b) => {
+        const c = compareCells(auditSortGetter(a), auditSortGetter(b));
+        return auditSortDir === "descending" ? -c : c;
+      })
+    : searched;
+
+  const total = sorted.length;
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
   const safePage = Math.min(Math.max(1, page), totalPages);
-  const visible = searched.slice((safePage - 1) * pageSize, safePage * pageSize);
+  const visible = sorted.slice((safePage - 1) * pageSize, safePage * pageSize);
 
   const chainBadge = loading
     ? <Chip color="default" variant="soft" size="sm" className="font-mono text-2xs">VERIFYING…</Chip>
@@ -304,15 +368,33 @@ export default function AuditPage() {
           : searched.length === 0 ? <EmptyState title="No audit events" description={events.length === 0 ? "Actions will appear here as they occur — enrollment, triage, approvals, and more." : "No events match the current search / date filters."} />
           : (
             <ScrollShadow className="max-h-[70vh]">
-            <Table variant="secondary">
+            <Table>
               <Table.ScrollContainer className="overflow-auto">
-                <Table.Content aria-label="Audit events" className="min-w-[760px]">
+                <Table.ResizableContainer onResizeEnd={(widths) => saveColWidths(widths)}>
+                <Table.Content aria-label="Audit events" className="min-w-[760px]" sortDescriptor={sortDescriptor} onSortChange={handleSortChange}>
                   <Table.Header className="sticky top-0 z-10 bg-surface">
-                    <Table.Column isRowHeader>Timestamp</Table.Column>
-                    <Table.Column>Action</Table.Column>
-                    <Table.Column>Target</Table.Column>
-                    <Table.Column>Actor</Table.Column>
-                    <Table.Column>Hash</Table.Column>
+                    <Table.Column isRowHeader id="timestamp" allowsSorting defaultWidth={colWidths.timestamp ?? 170} minWidth={130}>
+                      {({sortDirection}) => (
+                        <><Table.SortableColumnHeader sortDirection={sortDirection}>Timestamp</Table.SortableColumnHeader><Table.ColumnResizer /></>
+                      )}
+                    </Table.Column>
+                    <Table.Column id="action" allowsSorting defaultWidth={colWidths.action ?? 170} minWidth={120}>
+                      {({sortDirection}) => (
+                        <><Table.SortableColumnHeader sortDirection={sortDirection}>Action</Table.SortableColumnHeader><Table.ColumnResizer /></>
+                      )}
+                    </Table.Column>
+                    <Table.Column id="target" defaultWidth={colWidths.target ?? 200} minWidth={130}>
+                      Target
+                      <Table.ColumnResizer />
+                    </Table.Column>
+                    <Table.Column id="actor" defaultWidth={colWidths.actor ?? 130} minWidth={90}>
+                      Actor
+                      <Table.ColumnResizer />
+                    </Table.Column>
+                    <Table.Column id="hash" defaultWidth={colWidths.hash ?? 150} minWidth={110}>
+                      Hash
+                      <Table.ColumnResizer />
+                    </Table.Column>
                   </Table.Header>
                   <Table.Body>
                     {visible.flatMap((e: any) => {
@@ -399,6 +481,7 @@ export default function AuditPage() {
                     })}
                   </Table.Body>
                 </Table.Content>
+                </Table.ResizableContainer>
               </Table.ScrollContainer>
             </Table>
             </ScrollShadow>
