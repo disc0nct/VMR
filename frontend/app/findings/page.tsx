@@ -187,12 +187,15 @@ export default function FindingsPage() {  const auth = useAuth();
   // group rows; "flat" lists every finding (the pre-grouping layout) — a big
   // expanded group can render thousands of rows and feel slow, so the user
   // picks. Persisted; does NOT change the result set, only the rendering.
+  // NOTE: always renders "grouped" on first paint and applies the stored
+  // choice in an effect — reading localStorage in the initializer would
+  // render different footer text than the SSR HTML (React #418 hydration
+  // mismatch) whenever "flat" was stored.
   type FindingsView = "grouped" | "flat";
-  const [view, setView] = useState<FindingsView>(() => {
-    try {
-      return typeof window !== "undefined" && localStorage.getItem("vmr-findings-view") === "flat" ? "flat" : "grouped";
-    } catch { return "grouped"; }
-  });
+  const [view, setView] = useState<FindingsView>("grouped");
+  useEffect(() => {
+    try { if (localStorage.getItem("vmr-findings-view") === "flat") setView("flat"); } catch {}
+  }, []);
   function setViewPersisted(v: FindingsView) {
     setView(v);
     try { localStorage.setItem("vmr-findings-view", v); } catch {}

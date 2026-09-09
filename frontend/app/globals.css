@@ -692,3 +692,46 @@ html:not([data-sb="collapsed"]) .icon-when-collapsed { display: none !important;
 .button--reject[data-pressed="true"] {
   background-color: var(--button-bg-pressed) !important;
 }
+
+/* Autohide scrollbars for tables.
+   Covers the HeroUI horizontal scrollers (.table__resizable-container /
+   .table__scroll-container) and the vertical ScrollShadow that wraps a
+   table (:has(table) keeps widget scroll areas untouched). Thumbs stay
+   invisible until the region is hovered — no permanent scrollbar gutter.
+   Plain CSS on BEM classes (see button overrides above for why). */
+.table__resizable-container,
+.table__scroll-container,
+.scroll-shadow--vertical:has(table) {
+  scrollbar-width: thin !important;
+  scrollbar-color: transparent transparent !important;
+}
+.table__resizable-container:hover,
+.table__scroll-container:hover,
+.scroll-shadow--vertical:has(table):hover {
+  scrollbar-color: var(--border-default) transparent !important;
+}
+.table__resizable-container::-webkit-scrollbar,
+.table__scroll-container::-webkit-scrollbar,
+.scroll-shadow--vertical:has(table)::-webkit-scrollbar {
+  width: 8px !important;
+  height: 8px !important;
+}
+.table__resizable-container::-webkit-scrollbar-thumb,
+.table__scroll-container::-webkit-scrollbar-thumb,
+.scroll-shadow--vertical:has(table)::-webkit-scrollbar-thumb {
+  background: transparent !important;
+  border-radius: 999px !important;
+}
+.table__resizable-container:hover::-webkit-scrollbar-thumb,
+.table__scroll-container:hover::-webkit-scrollbar-thumb,
+.scroll-shadow--vertical:has(table):hover::-webkit-scrollbar-thumb {
+  background: var(--border-default) !important;
+}
+.table__resizable-container::-webkit-scrollbar-track,
+.table__scroll-container::-webkit-scrollbar-track,
+.scroll-shadow--vertical:has(table)::-webkit-scrollbar-track,
+.table__resizable-container::-webkit-scrollbar-corner,
+.table__scroll-container::-webkit-scrollbar-corner,
+.scroll-shadow--vertical:has(table)::-webkit-scrollbar-corner {
+  background: transparent !important;
+}
