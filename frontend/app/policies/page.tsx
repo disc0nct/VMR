@@ -177,7 +177,7 @@ export default function PoliciesPage() {
             </div>
             {/* Auto-remediate granular controls */}
             {type === "auto_remediate" && (
-              <div className="bg-[var(--bg-code)]/50 border border-[var(--border-default)] rounded-md p-3 space-y-3">
+              <div className="bg-[var(--bg-code)]/50 border border-[var(--border-default)] rounded p-3 space-y-3">
                 <div className="flex items-center justify-between gap-3">
                   <div>
                     <div className="text-xs font-medium text-text-primary">KEV requires two approvals</div>

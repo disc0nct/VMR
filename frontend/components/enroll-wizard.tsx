@@ -176,7 +176,7 @@ export function EnrollWizard({ compact = false }: { compact?: boolean }) {
         )}
       </div>
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
-        <div className="border border-[var(--border-default)] rounded-md p-3 space-y-2">
+        <div className="border border-[var(--border-default)] rounded p-3 space-y-2">
           <div className="flex items-center justify-between gap-2">
             <div className="text-xs font-semibold text-text-primary">Windows — PowerShell (Admin)</div>
             <Select
@@ -211,7 +211,7 @@ export function EnrollWizard({ compact = false }: { compact?: boolean }) {
             </div>
           )}
         </div>
-        <div className="border border-[var(--border-default)] rounded-md p-3 space-y-2">
+        <div className="border border-[var(--border-default)] rounded p-3 space-y-2">
           <div className="text-xs font-semibold text-text-primary">Linux — curl</div>
           <code className="block text-2xs mono bg-[var(--bg-code)] border border-[var(--border-default)] rounded p-2 break-all whitespace-pre-wrap text-text-secondary">{linuxCmd}</code>
           <CopyButton text={linuxCmd} label="Copy Linux command" />

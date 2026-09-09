@@ -179,7 +179,7 @@ export default function ReportsPage() {
           {summary ? (
             <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
               {kpiCards.map(([label, value, cls]) => (
-                <div key={label as string} className="bg-[var(--bg-code)] border border-[var(--border-default)] rounded-md p-2.5">
+                <div key={label as string} className="bg-[var(--bg-code)] border border-[var(--border-default)] rounded p-2.5">
                   <div className="text-2xs font-mono uppercase text-text-muted">{label}</div>
                   <div className={cls as string}>{value as string}</div>
                 </div>

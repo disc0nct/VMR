@@ -273,7 +273,7 @@ export default function SettingsPage() {
               </div>
               {previewError && <Alert status="danger"><Alert.Indicator /><Alert.Content><Alert.Description className="text-xs">{previewError}</Alert.Description></Alert.Content></Alert>}
               {preview && (
-                <div className="rounded-md border border-[var(--border-default)] bg-[var(--bg-code)]/50 p-3 space-y-1.5">
+                <div className="rounded border border-[var(--border-default)] bg-[var(--bg-code)]/50 p-3 space-y-1.5">
                   <div className="text-xs">
                     <span className="text-text-secondary">Would create </span>
                     <span className="font-semibold text-text-primary">{preview.wouldCreate?.length ?? 0}</span>

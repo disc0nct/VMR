@@ -209,7 +209,7 @@ export default function IntegrationsPage() {
         {n8nMsg && <div className="text-xs text-accent bg-accent/10 border border-accent/20 rounded px-3 py-2">{n8nMsg}</div>}
         {dispatchMsg && <div className="text-xs text-text-secondary bg-[var(--bg-code)] border border-[var(--border-default)] rounded px-3 py-2">{dispatchMsg}</div>}
 
-        <div className="bg-[var(--bg-code)] border border-[var(--border-default)] rounded-md px-3 py-2 mono text-2xs text-text-muted">
+        <div className="bg-[var(--bg-code)] border border-[var(--border-default)] rounded px-3 py-2 mono text-2xs text-text-muted">
           <span className="font-semibold text-text-secondary">Lab mode:</span> All adapters stub when env vars not set (<span className="mono">WAZUH_URL</span>,{" "}
           <span className="mono">GLPI_URL+APP_TOKEN+USER_TOKEN</span>, <span className="mono">GRAFANA_URL</span>, <span className="mono">OCS_URL</span>) — Windows-native dev without Docker keeps working. Set vars and run{" "}
           <span className="mono">docker compose --profile lab-full up</span> for real connections.
