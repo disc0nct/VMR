@@ -497,7 +497,15 @@ export default function DevicePage() {
         </Card>
 
         {/* Lifecycle card — human sentences, not raw field dumps */}
-        <Card title="Vendor support" subtitle="How long this operating system still receives security updates">
+        <Card
+          title="Vendor support"
+          subtitle="How long this operating system still receives security updates"
+          actions={
+            <Link href={`/eol?state=${encodeURIComponent(d.lifecycle?.state || "unknown")}`} className="mono text-xs text-accent hover:underline">
+              Open Lifecycle page →
+            </Link>
+          }
+        >
           <div className="flex items-center gap-3 flex-wrap">
             <EolStateBadge state={d.lifecycle?.state} />
             <span className="text-sm text-text-secondary">
@@ -535,9 +543,7 @@ export default function DevicePage() {
                 <Tooltip.Content>Requires Operator+ to request an EOL exception</Tooltip.Content>
               </Tooltip>
             )}
-            <Link href={`/eol?state=${encodeURIComponent(d.lifecycle?.state || "unknown")}`} className="mono text-xs text-accent hover:underline">
-              Open Lifecycle page →
-            </Link>
+            {/* Link moved to the card corner (actions) — see above. */}
           </div>
         </Card>
         </div>
