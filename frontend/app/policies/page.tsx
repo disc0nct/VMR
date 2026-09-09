@@ -27,7 +27,7 @@ const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
 
 // Persisted column widths (localStorage, per table). Loaded once at mount,
 // never reset on data fetch.
-const POLICIES_COLS_KEY = "vmr-cols:policies:list";
+const POLICIES_COLS_KEY = "vmr-cols:policies:list:v2";
 function loadColWidths(): Record<string, number> {
   try {
     const raw = typeof window !== "undefined" ? window.localStorage.getItem(POLICIES_COLS_KEY) : null;
@@ -309,25 +309,24 @@ export default function PoliciesPage() {
           : policies.length === 0 ? <EmptyState title="No policies" description="Create one above to control scanning, SLA, and auto-remediation behavior." />
           : (
             <Table>
-              <Table.ScrollContainer className="overflow-auto">
                 <Table.ResizableContainer onResizeEnd={(widths) => saveColWidths(widths)}>
                 <Table.Content aria-label="Policies" sortDescriptor={sortDescriptor} onSortChange={handleSortChange}>
                   <Table.Header>
-                    <Table.Column isRowHeader id="type" allowsSorting defaultWidth={colWidths.type ?? 170} minWidth={120}>
+                    <Table.Column isRowHeader id="type" allowsSorting defaultWidth={colWidths.type ?? "1fr"} minWidth={120}>
                       {({sortDirection}) => (
                         <><Table.SortableColumnHeader sortDirection={sortDirection}>Type</Table.SortableColumnHeader><Table.ColumnResizer /></>
                       )}
                     </Table.Column>
-                    <Table.Column id="name" allowsSorting defaultWidth={colWidths.name ?? 180} minWidth={120}>
+                    <Table.Column id="name" allowsSorting defaultWidth={colWidths.name ?? "1fr"} minWidth={120}>
                       {({sortDirection}) => (
                         <><Table.SortableColumnHeader sortDirection={sortDirection}>Name</Table.SortableColumnHeader><Table.ColumnResizer /></>
                       )}
                     </Table.Column>
-                    <Table.Column id="config" defaultWidth={colWidths.config ?? 250} minWidth={150}>
+                    <Table.Column id="config" defaultWidth={colWidths.config ?? "2fr"} minWidth={150}>
                       Config
                       <Table.ColumnResizer />
                     </Table.Column>
-                    <Table.Column id="status" defaultWidth={colWidths.status ?? 110} minWidth={80}>
+                    <Table.Column id="status" defaultWidth={colWidths.status ?? "1fr"} minWidth={80}>
                       Status
                       <Table.ColumnResizer />
                     </Table.Column>
@@ -354,7 +353,6 @@ export default function PoliciesPage() {
                   </Table.Body>
                 </Table.Content>
                 </Table.ResizableContainer>
-              </Table.ScrollContainer>
             </Table>
           )}
         </Card>

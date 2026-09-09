@@ -36,7 +36,7 @@ function normalizeTier(raw: string): string {
 
 // Persisted column widths (localStorage, per table). Loaded once at mount,
 // never reset on data fetch.
-const DEVICES_COLS_KEY = "vmr-cols:devices:list";
+const DEVICES_COLS_KEY = "vmr-cols:devices:list:v2";
 function loadColWidths(): Record<string, number> {
   try {
     const raw = typeof window !== "undefined" ? window.localStorage.getItem(DEVICES_COLS_KEY) : null;
@@ -213,38 +213,37 @@ export default function DevicesPage() {
           ) : (
           <Card padding="p-0">
             <Table>
-              <Table.ScrollContainer>
                 <Table.ResizableContainer onResizeEnd={(widths) => saveColWidths(widths)}>
                 <Table.Content aria-label="Devices" className="min-w-[900px]" sortDescriptor={sortDescriptor} onSortChange={handleSortChange}>
                   <Table.Header>
-                    <Table.Column id="status" allowsSorting defaultWidth={colWidths.status ?? 110} minWidth={90}>
+                    <Table.Column id="status" allowsSorting defaultWidth={colWidths.status ?? "1fr"} minWidth={90}>
                       {({sortDirection}) => (
                         <><Table.SortableColumnHeader sortDirection={sortDirection}>Status</Table.SortableColumnHeader><Table.ColumnResizer /></>
                       )}
                     </Table.Column>
-                    <Table.Column isRowHeader id="hostname" allowsSorting defaultWidth={colWidths.hostname ?? 180} minWidth={120}>
+                    <Table.Column isRowHeader id="hostname" allowsSorting defaultWidth={colWidths.hostname ?? "1fr"} minWidth={120}>
                       {({sortDirection}) => (
                         <><Table.SortableColumnHeader sortDirection={sortDirection}>Hostname</Table.SortableColumnHeader><Table.ColumnResizer /></>
                       )}
                     </Table.Column>
-                    <Table.Column id="os" allowsSorting defaultWidth={colWidths.os ?? 200} minWidth={120}>
+                    <Table.Column id="os" allowsSorting defaultWidth={colWidths.os ?? "1fr"} minWidth={120}>
                       {({sortDirection}) => (
                         <><Table.SortableColumnHeader sortDirection={sortDirection}>OS</Table.SortableColumnHeader><Table.ColumnResizer /></>
                       )}
                     </Table.Column>
-                    <Table.Column id="group" defaultWidth={colWidths.group ?? 130} minWidth={90}>
+                    <Table.Column id="group" defaultWidth={colWidths.group ?? "1fr"} minWidth={90}>
                       Group
                       <Table.ColumnResizer />
                     </Table.Column>
-                    <Table.Column id="tier" defaultWidth={colWidths.tier ?? 90} minWidth={70}>
+                    <Table.Column id="tier" defaultWidth={colWidths.tier ?? "1fr"} minWidth={70}>
                       Tier
                       <Table.ColumnResizer />
                     </Table.Column>
-                    <Table.Column id="cert" defaultWidth={colWidths.cert ?? 150} minWidth={100}>
+                    <Table.Column id="cert" defaultWidth={colWidths.cert ?? "1fr"} minWidth={100}>
                       Certificate
                       <Table.ColumnResizer />
                     </Table.Column>
-                    <Table.Column id="lastSeen" allowsSorting defaultWidth={colWidths.lastSeen ?? 190} minWidth={140}>
+                    <Table.Column id="lastSeen" allowsSorting defaultWidth={colWidths.lastSeen ?? "1fr"} minWidth={140}>
                       {({sortDirection}) => (
                         <><Table.SortableColumnHeader sortDirection={sortDirection}>Last seen</Table.SortableColumnHeader><Table.ColumnResizer /></>
                       )}
@@ -271,7 +270,6 @@ export default function DevicesPage() {
                   </Table.Body>
                 </Table.Content>
                 </Table.ResizableContainer>
-              </Table.ScrollContainer>
               <Table.Footer>
                 <div className="flex-1 border-t border-[var(--border-default)] p-3 rounded-b-3xl">
                   <Pager

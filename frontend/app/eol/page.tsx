@@ -59,7 +59,7 @@ function ErrorState({ message, onRetry }: { message: string; onRetry: () => void
 
 // Persisted column widths (localStorage, per table). Loaded once at mount,
 // never reset on data fetch.
-const EOL_COLS_KEY = "vmr-cols:eol:inventory";
+const EOL_COLS_KEY = "vmr-cols:eol:inventory:v2";
 function loadColWidths(): Record<string, number> {
   try {
     const raw = typeof window !== "undefined" ? window.localStorage.getItem(EOL_COLS_KEY) : null;
@@ -463,38 +463,37 @@ export default function EolPage() {
             />
           ) : (
             <Table>
-              <Table.ScrollContainer className="overflow-auto">
                 <Table.ResizableContainer onResizeEnd={(widths) => saveColWidths(widths)}>
                 <Table.Content aria-label="Lifecycle inventory" className="min-w-[900px]" sortDescriptor={sortDescriptor} onSortChange={handleSortChange}>
-                  <Table.Header className="sticky top-0 z-10 bg-surface">
-                    <Table.Column isRowHeader id="host" allowsSorting defaultWidth={colWidths.host ?? 170} minWidth={120}>
+                  <Table.Header className="sticky top-0 z-10">
+                    <Table.Column isRowHeader id="host" allowsSorting defaultWidth={colWidths.host ?? "1fr"} minWidth={120}>
                       {({sortDirection}) => (
                         <><Table.SortableColumnHeader sortDirection={sortDirection}>Host</Table.SortableColumnHeader><Table.ColumnResizer /></>
                       )}
                     </Table.Column>
-                    <Table.Column id="osbuild" defaultWidth={colWidths.osbuild ?? 190} minWidth={130}>
+                    <Table.Column id="osbuild" defaultWidth={colWidths.osbuild ?? "1fr"} minWidth={130}>
                       OS + build
                       <Table.ColumnResizer />
                     </Table.Column>
-                    <Table.Column id="state" allowsSorting defaultWidth={colWidths.state ?? 150} minWidth={110}>
+                    <Table.Column id="state" allowsSorting defaultWidth={colWidths.state ?? "1fr"} minWidth={110}>
                       {({sortDirection}) => (
                         <><Table.SortableColumnHeader sortDirection={sortDirection}>State</Table.SortableColumnHeader><Table.ColumnResizer /></>
                       )}
                     </Table.Column>
-                    <Table.Column id="eolDate" allowsSorting defaultWidth={colWidths.eolDate ?? 190} minWidth={130}>
+                    <Table.Column id="eolDate" allowsSorting defaultWidth={colWidths.eolDate ?? "1fr"} minWidth={130}>
                       {({sortDirection}) => (
                         <><Table.SortableColumnHeader sortDirection={sortDirection}>EOL date</Table.SortableColumnHeader><Table.ColumnResizer /></>
                       )}
                     </Table.Column>
-                    <Table.Column id="daysPast" defaultWidth={colWidths.daysPast ?? 120} minWidth={90}>
+                    <Table.Column id="daysPast" defaultWidth={colWidths.daysPast ?? "1fr"} minWidth={90}>
                       Days past EOL
                       <Table.ColumnResizer />
                     </Table.Column>
-                    <Table.Column id="kev" defaultWidth={colWidths.kev ?? 150} minWidth={110}>
+                    <Table.Column id="kev" defaultWidth={colWidths.kev ?? "1fr"} minWidth={110}>
                       KEV
                       <Table.ColumnResizer />
                     </Table.Column>
-                    <Table.Column id="exception" defaultWidth={colWidths.exception ?? 170} minWidth={120}>
+                    <Table.Column id="exception" defaultWidth={colWidths.exception ?? "1fr"} minWidth={120}>
                       Exception
                       <Table.ColumnResizer />
                     </Table.Column>
@@ -555,7 +554,6 @@ export default function EolPage() {
                   </Table.Body>
                 </Table.Content>
                 </Table.ResizableContainer>
-              </Table.ScrollContainer>
             </Table>
           )}
         </Card>

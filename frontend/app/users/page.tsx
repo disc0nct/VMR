@@ -25,7 +25,7 @@ const ROLES = ["SuperAdmin", "TenantAdmin", "Analyst", "Operator", "Auditor", "V
 
 // Persisted column widths (localStorage, per table). Loaded once at mount,
 // never reset on data fetch.
-const USERS_COLS_KEY = "vmr-cols:users:list";
+const USERS_COLS_KEY = "vmr-cols:users:list:v2";
 function loadColWidths(): Record<string, number> {
   try {
     const raw = typeof window !== "undefined" ? window.localStorage.getItem(USERS_COLS_KEY) : null;
@@ -231,25 +231,24 @@ export default function UsersPage() {
           : users.length === 0 ? <EmptyState title="No users found" description="No user accounts exist yet — create the first one above." />
           : (
             <Table>
-              <Table.ScrollContainer className="overflow-auto">
                 <Table.ResizableContainer onResizeEnd={(widths) => saveColWidths(widths)}>
                 <Table.Content aria-label="Users" className="min-w-[640px]" sortDescriptor={sortDescriptor} onSortChange={handleSortChange}>
-                  <Table.Header className="sticky top-0 z-10 bg-surface">
-                    <Table.Column isRowHeader id="email" allowsSorting defaultWidth={colWidths.email ?? 220} minWidth={150}>
+                  <Table.Header className="sticky top-0 z-10">
+                    <Table.Column isRowHeader id="email" allowsSorting defaultWidth={colWidths.email ?? "2fr"} minWidth={150}>
                       {({sortDirection}) => (
                         <><Table.SortableColumnHeader sortDirection={sortDirection}>Email</Table.SortableColumnHeader><Table.ColumnResizer /></>
                       )}
                     </Table.Column>
-                    <Table.Column id="role" allowsSorting defaultWidth={colWidths.role ?? 150} minWidth={110}>
+                    <Table.Column id="role" allowsSorting defaultWidth={colWidths.role ?? "1fr"} minWidth={110}>
                       {({sortDirection}) => (
                         <><Table.SortableColumnHeader sortDirection={sortDirection}>Role</Table.SortableColumnHeader><Table.ColumnResizer /></>
                       )}
                     </Table.Column>
-                    <Table.Column id="mfa" defaultWidth={colWidths.mfa ?? 110} minWidth={80}>
+                    <Table.Column id="mfa" defaultWidth={colWidths.mfa ?? "1fr"} minWidth={80}>
                       MFA
                       <Table.ColumnResizer />
                     </Table.Column>
-                    <Table.Column id="status" defaultWidth={colWidths.status ?? 110} minWidth={80}>
+                    <Table.Column id="status" defaultWidth={colWidths.status ?? "1fr"} minWidth={80}>
                       Status
                       <Table.ColumnResizer />
                     </Table.Column>
@@ -295,7 +294,6 @@ export default function UsersPage() {
                   </Table.Body>
                 </Table.Content>
                 </Table.ResizableContainer>
-              </Table.ScrollContainer>
             </Table>
           )}
         </Card>

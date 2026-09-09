@@ -35,7 +35,7 @@ function authHeaders(): Record<string, string> {
 
 // Persisted column widths (localStorage, per table). Loaded once at mount,
 // never reset on data fetch.
-const DISPATCH_COLS_KEY = "vmr-cols:integrations:dispatches";
+const DISPATCH_COLS_KEY = "vmr-cols:integrations:dispatches:v2";
 function loadColWidths(): Record<string, number> {
   try {
     const raw = typeof window !== "undefined" ? window.localStorage.getItem(DISPATCH_COLS_KEY) : null;
@@ -407,37 +407,36 @@ export default function IntegrationsPage() {
             </div>
           ) : (
             <Table>
-              <Table.ScrollContainer className="overflow-auto">
                 <Table.ResizableContainer onResizeEnd={(widths) => saveColWidths(widths)}>
                 <Table.Content aria-label="Recent dispatches" className="min-w-[720px]" sortDescriptor={sortDescriptor} onSortChange={handleSortChange}>
                   <Table.Header>
-                    <Table.Column isRowHeader id="time" defaultWidth={colWidths.time ?? 110} minWidth={80}>
+                    <Table.Column isRowHeader id="time" defaultWidth={colWidths.time ?? "1fr"} minWidth={80}>
                       Time
                       <Table.ColumnResizer />
                     </Table.Column>
-                    <Table.Column id="event" defaultWidth={colWidths.event ?? 170} minWidth={120}>
+                    <Table.Column id="event" defaultWidth={colWidths.event ?? "1fr"} minWidth={120}>
                       Event
                       <Table.ColumnResizer />
                     </Table.Column>
-                    <Table.Column id="provider" allowsSorting defaultWidth={colWidths.provider ?? 130} minWidth={100}>
+                    <Table.Column id="provider" allowsSorting defaultWidth={colWidths.provider ?? "1fr"} minWidth={100}>
                       {({sortDirection}) => (
                         <><Table.SortableColumnHeader sortDirection={sortDirection}>Provider</Table.SortableColumnHeader><Table.ColumnResizer /></>
                       )}
                     </Table.Column>
-                    <Table.Column id="format" defaultWidth={colWidths.format ?? 100} minWidth={80}>
+                    <Table.Column id="format" defaultWidth={colWidths.format ?? "1fr"} minWidth={80}>
                       Format
                       <Table.ColumnResizer />
                     </Table.Column>
-                    <Table.Column id="target" defaultWidth={colWidths.target ?? 180} minWidth={120}>
+                    <Table.Column id="target" defaultWidth={colWidths.target ?? "1fr"} minWidth={120}>
                       Target
                       <Table.ColumnResizer />
                     </Table.Column>
-                    <Table.Column id="status" allowsSorting defaultWidth={colWidths.status ?? 110} minWidth={90}>
+                    <Table.Column id="status" allowsSorting defaultWidth={colWidths.status ?? "1fr"} minWidth={90}>
                       {({sortDirection}) => (
                         <><Table.SortableColumnHeader sortDirection={sortDirection}>Status</Table.SortableColumnHeader><Table.ColumnResizer /></>
                       )}
                     </Table.Column>
-                    <Table.Column id="latency" defaultWidth={colWidths.latency ?? 110} minWidth={80}>
+                    <Table.Column id="latency" defaultWidth={colWidths.latency ?? "1fr"} minWidth={80}>
                       Latency
                       <Table.ColumnResizer />
                     </Table.Column>
@@ -457,7 +456,6 @@ export default function IntegrationsPage() {
                   </Table.Body>
                 </Table.Content>
                 </Table.ResizableContainer>
-              </Table.ScrollContainer>
             </Table>
           )}
           <div className="px-4 py-2 border-t border-[var(--border-default)] mono text-2xs text-text-muted flex items-center justify-between">

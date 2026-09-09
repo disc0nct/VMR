@@ -99,7 +99,7 @@ export default function DevicePage() {
   // refetch: widths load once at mount and are never reset by data loads.
   const [dColWidths, setDColWidths] = useState<Record<string, number>>(() => {
     try {
-      const raw = typeof window !== "undefined" ? localStorage.getItem("vmr-cols:device:findings") : null;
+      const raw = typeof window !== "undefined" ? localStorage.getItem("vmr-cols:device:findings:v2") : null;
       return raw ? JSON.parse(raw) : {};
     } catch { return {}; }
   });
@@ -108,7 +108,7 @@ export default function DevicePage() {
       const next: Record<string, number> = {};
       widths.forEach((w: any, k: any) => { next[String(k)] = Math.round(Number(w)); });
       setDColWidths(next);
-      localStorage.setItem("vmr-cols:device:findings", JSON.stringify(next));
+      localStorage.setItem("vmr-cols:device:findings:v2", JSON.stringify(next));
     } catch {}
   }
   const [reloadKey, setReloadKey] = useState(0);
@@ -863,7 +863,6 @@ export default function DevicePage() {
             </div>
             <ScrollShadow className="max-h-[420px]">
               <Table>
-                <Table.ScrollContainer>
                   <Table.ResizableContainer onResizeEnd={handleDResizeEnd}>
                   <Table.Content
                     aria-label="Device findings"
@@ -874,8 +873,8 @@ export default function DevicePage() {
                     {/* Same columns/order as the Findings page table, minus
                         the Device column (we're ON the device) and the bulk
                         checkbox (no cross-device selection here). */}
-                    <Table.Header className="sticky top-0 z-10 bg-surface">
-                      <Table.Column allowsSorting id="cve" isRowHeader defaultWidth={dColWidths.cve} minWidth={130}>
+                    <Table.Header className="sticky top-0 z-10">
+                      <Table.Column allowsSorting id="cve" isRowHeader defaultWidth={dColWidths.cve ?? "1fr"} minWidth={130}>
                         {({ sortDirection }: any) => (
                           <>
                             <Table.SortableColumnHeader sortDirection={sortDirection}>CVE</Table.SortableColumnHeader>
@@ -883,11 +882,11 @@ export default function DevicePage() {
                           </>
                         )}
                       </Table.Column>
-                      <Table.Column id="description" defaultWidth={dColWidths.description} minWidth={200}>
+                      <Table.Column id="description" defaultWidth={dColWidths.description ?? "2fr"} minWidth={200}>
                         Description
                         <Table.ColumnResizer />
                       </Table.Column>
-                      <Table.Column allowsSorting id="risk" defaultWidth={dColWidths.risk} minWidth={70}>
+                      <Table.Column allowsSorting id="risk" defaultWidth={dColWidths.risk ?? "1fr"} minWidth={70}>
                         {({ sortDirection }: any) => (
                           <>
                             <Table.SortableColumnHeader sortDirection={sortDirection}>Risk</Table.SortableColumnHeader>
@@ -895,7 +894,7 @@ export default function DevicePage() {
                           </>
                         )}
                       </Table.Column>
-                      <Table.Column allowsSorting id="status" defaultWidth={dColWidths.status} minWidth={110}>
+                      <Table.Column allowsSorting id="status" defaultWidth={dColWidths.status ?? "1fr"} minWidth={110}>
                         {({ sortDirection }: any) => (
                           <>
                             <Table.SortableColumnHeader sortDirection={sortDirection}>Status</Table.SortableColumnHeader>
@@ -903,7 +902,7 @@ export default function DevicePage() {
                           </>
                         )}
                       </Table.Column>
-                      <Table.Column allowsSorting id="sla" defaultWidth={dColWidths.sla} minWidth={110}>
+                      <Table.Column allowsSorting id="sla" defaultWidth={dColWidths.sla ?? "1fr"} minWidth={110}>
                         {({ sortDirection }: any) => (
                           <>
                             <Table.SortableColumnHeader sortDirection={sortDirection}>SLA due</Table.SortableColumnHeader>
@@ -977,7 +976,6 @@ export default function DevicePage() {
                     </Table.Body>
                   </Table.Content>
                   </Table.ResizableContainer>
-                </Table.ScrollContainer>
               </Table>
             </ScrollShadow>
             <div className="pt-2 border-t border-[var(--border-default)]">

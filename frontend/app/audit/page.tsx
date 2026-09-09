@@ -100,7 +100,7 @@ function humanTarget(e: any): string {
 
 // Persisted column widths (localStorage, per table). Loaded once at mount,
 // never reset on data fetch.
-const AUDIT_COLS_KEY = "vmr-cols:audit:events";
+const AUDIT_COLS_KEY = "vmr-cols:audit:events:v2";
 function loadColWidths(): Record<string, number> {
   try {
     const raw = typeof window !== "undefined" ? window.localStorage.getItem(AUDIT_COLS_KEY) : null;
@@ -369,29 +369,28 @@ export default function AuditPage() {
           : (
             <ScrollShadow className="max-h-[70vh]">
             <Table>
-              <Table.ScrollContainer className="overflow-auto">
                 <Table.ResizableContainer onResizeEnd={(widths) => saveColWidths(widths)}>
                 <Table.Content aria-label="Audit events" className="min-w-[760px]" sortDescriptor={sortDescriptor} onSortChange={handleSortChange}>
-                  <Table.Header className="sticky top-0 z-10 bg-surface">
-                    <Table.Column isRowHeader id="timestamp" allowsSorting defaultWidth={colWidths.timestamp ?? 170} minWidth={130}>
+                  <Table.Header className="sticky top-0 z-10">
+                    <Table.Column isRowHeader id="timestamp" allowsSorting defaultWidth={colWidths.timestamp ?? "1fr"} minWidth={130}>
                       {({sortDirection}) => (
                         <><Table.SortableColumnHeader sortDirection={sortDirection}>Timestamp</Table.SortableColumnHeader><Table.ColumnResizer /></>
                       )}
                     </Table.Column>
-                    <Table.Column id="action" allowsSorting defaultWidth={colWidths.action ?? 170} minWidth={120}>
+                    <Table.Column id="action" allowsSorting defaultWidth={colWidths.action ?? "1fr"} minWidth={120}>
                       {({sortDirection}) => (
                         <><Table.SortableColumnHeader sortDirection={sortDirection}>Action</Table.SortableColumnHeader><Table.ColumnResizer /></>
                       )}
                     </Table.Column>
-                    <Table.Column id="target" defaultWidth={colWidths.target ?? 200} minWidth={130}>
+                    <Table.Column id="target" defaultWidth={colWidths.target ?? "1fr"} minWidth={130}>
                       Target
                       <Table.ColumnResizer />
                     </Table.Column>
-                    <Table.Column id="actor" defaultWidth={colWidths.actor ?? 130} minWidth={90}>
+                    <Table.Column id="actor" defaultWidth={colWidths.actor ?? "1fr"} minWidth={90}>
                       Actor
                       <Table.ColumnResizer />
                     </Table.Column>
-                    <Table.Column id="hash" defaultWidth={colWidths.hash ?? 150} minWidth={110}>
+                    <Table.Column id="hash" defaultWidth={colWidths.hash ?? "1fr"} minWidth={110}>
                       Hash
                       <Table.ColumnResizer />
                     </Table.Column>
@@ -482,7 +481,6 @@ export default function AuditPage() {
                   </Table.Body>
                 </Table.Content>
                 </Table.ResizableContainer>
-              </Table.ScrollContainer>
             </Table>
             </ScrollShadow>
           )}

@@ -155,7 +155,7 @@ export default function FindingsPage() {  const auth = useAuth();
   // refetch: widths load once at mount and are never reset by data loads.
   const [colWidths, setColWidths] = useState<Record<string, number>>(() => {
     try {
-      const raw = typeof window !== "undefined" ? localStorage.getItem("vmr-cols:findings:main") : null;
+      const raw = typeof window !== "undefined" ? localStorage.getItem("vmr-cols:findings:main:v2") : null;
       return raw ? JSON.parse(raw) : {};
     } catch { return {}; }
   });
@@ -164,7 +164,7 @@ export default function FindingsPage() {  const auth = useAuth();
       const next: Record<string, number> = {};
       widths.forEach((w: any, k: any) => { next[String(k)] = Math.round(Number(w)); });
       setColWidths(next);
-      localStorage.setItem("vmr-cols:findings:main", JSON.stringify(next));
+      localStorage.setItem("vmr-cols:findings:main:v2", JSON.stringify(next));
     } catch {}
   }
   const [selected, setSelected] = useState<any | null>(null);
@@ -933,9 +933,8 @@ export default function FindingsPage() {  const auth = useAuth();
                 </div>
               )}
                <ScrollShadow className="max-h-[600px]">
-               <Table>
-                 <Table.ScrollContainer className="overflow-auto">
-                   <Table.ResizableContainer onResizeEnd={handleResizeEnd}>
+                <Table>
+                    <Table.ResizableContainer onResizeEnd={handleResizeEnd}>
                    <Table.Content aria-label="Findings" className="min-w-[1100px]"
                     selectionMode="multiple"
                     selectedKeys={checked}
@@ -959,8 +958,8 @@ export default function FindingsPage() {  const auth = useAuth();
                     sortDescriptor={sortDescriptor}
                     onSortChange={handleSortChange}
                   >
-                    <Table.Header className="sticky top-0 z-10 bg-surface">
-                      <Table.Column className="w-10">
+                    <Table.Header className="sticky top-0 z-10">
+                      <Table.Column className="pe-0" defaultWidth={36} minWidth={36}>
                         <Checkbox
                           aria-label="Select all on page"
                           slot="selection"
@@ -973,7 +972,11 @@ export default function FindingsPage() {  const auth = useAuth();
                           </Checkbox.Content>
                         </Checkbox>
                       </Table.Column>
-                      <Table.Column allowsSorting id="cve" isRowHeader defaultWidth={colWidths.cve} minWidth={130}>
+                      <Table.Column id="package" defaultWidth={colWidths.package ?? "2fr"} minWidth={150}>
+                        Package
+                        <Table.ColumnResizer />
+                      </Table.Column>
+                      <Table.Column allowsSorting id="cve" isRowHeader defaultWidth={colWidths.cve ?? "1fr"} minWidth={130}>
                         {({ sortDirection }: any) => (
                           <>
                             <Table.SortableColumnHeader sortDirection={sortDirection}>CVE</Table.SortableColumnHeader>
@@ -981,19 +984,15 @@ export default function FindingsPage() {  const auth = useAuth();
                           </>
                         )}
                       </Table.Column>
-                      <Table.Column id="package" defaultWidth={colWidths.package} minWidth={150}>
-                        Package
-                        <Table.ColumnResizer />
-                      </Table.Column>
-                      <Table.Column id="description" defaultWidth={colWidths.description} minWidth={200}>
+                      <Table.Column id="description" defaultWidth={colWidths.description ?? "2fr"} minWidth={200}>
                         Description
                         <Table.ColumnResizer />
                       </Table.Column>
-                      <Table.Column id="cvss" defaultWidth={colWidths.cvss} minWidth={70}>
+                      <Table.Column id="cvss" defaultWidth={colWidths.cvss ?? "1fr"} minWidth={70}>
                         CVSS
                         <Table.ColumnResizer />
                       </Table.Column>
-                      <Table.Column allowsSorting id="risk" defaultWidth={colWidths.risk} minWidth={70}>
+                      <Table.Column allowsSorting id="risk" defaultWidth={colWidths.risk ?? "1fr"} minWidth={70}>
                         {({ sortDirection }: any) => (
                           <>
                             <Table.SortableColumnHeader sortDirection={sortDirection}>Risk</Table.SortableColumnHeader>
@@ -1001,19 +1000,19 @@ export default function FindingsPage() {  const auth = useAuth();
                           </>
                         )}
                       </Table.Column>
-                      <Table.Column id="kev" defaultWidth={colWidths.kev} minWidth={70}>
+                      <Table.Column id="kev" defaultWidth={colWidths.kev ?? "1fr"} minWidth={70}>
                         KEV
                         <Table.ColumnResizer />
                       </Table.Column>
-                      <Table.Column id="device" defaultWidth={colWidths.device} minWidth={130}>
+                      <Table.Column id="device" defaultWidth={colWidths.device ?? "1fr"} minWidth={130}>
                         Device
                         <Table.ColumnResizer />
                       </Table.Column>
-                      <Table.Column id="group" defaultWidth={colWidths.group} minWidth={100}>
+                      <Table.Column id="group" defaultWidth={colWidths.group ?? "1fr"} minWidth={100}>
                         Group
                         <Table.ColumnResizer />
                       </Table.Column>
-                      <Table.Column allowsSorting id="sla" defaultWidth={colWidths.sla} minWidth={110}>
+                      <Table.Column allowsSorting id="sla" defaultWidth={colWidths.sla ?? "1fr"} minWidth={110}>
                         {({ sortDirection }: any) => (
                           <>
                             <Table.SortableColumnHeader sortDirection={sortDirection}>SLA due</Table.SortableColumnHeader>
@@ -1021,7 +1020,7 @@ export default function FindingsPage() {  const auth = useAuth();
                           </>
                         )}
                       </Table.Column>
-                      <Table.Column allowsSorting id="status" defaultWidth={colWidths.status} minWidth={110}>
+                      <Table.Column allowsSorting id="status" defaultWidth={colWidths.status ?? "1fr"} minWidth={110}>
                         {({ sortDirection }: any) => (
                           <>
                             <Table.SortableColumnHeader sortDirection={sortDirection}>Status</Table.SortableColumnHeader>
@@ -1046,7 +1045,6 @@ export default function FindingsPage() {  const auth = useAuth();
                           return (
                             <Table.Row key={item.node.id} id={item.node.id} textValue={`${g.pkg} (${g.count} findings)`}>
                               <Table.Cell />
-                              <Table.Cell><span className="mono text-2xs text-text-muted whitespace-nowrap">{g.count} findings</span></Table.Cell>
                               <Table.Cell textValue={g.pkg}>
                                 <span className="flex items-center gap-1.5">
                                   <Button isIconOnly variant="ghost" size="sm" aria-label={isOpen ? `Collapse ${g.pkg}` : `Expand ${g.pkg}`} onPress={() => toggleGroup(item.node.id)}>
@@ -1056,6 +1054,7 @@ export default function FindingsPage() {  const auth = useAuth();
                                   <Chip color="default" variant="soft" size="sm">{g.count}</Chip>
                                 </span>
                               </Table.Cell>
+                              <Table.Cell><span className="mono text-2xs text-text-muted whitespace-nowrap">{g.count} findings</span></Table.Cell>
                               <Table.Cell><span className="block truncate text-xs text-text-muted max-w-[260px]">{g.openCount} open on {gHost || "host"}</span></Table.Cell>
                               <Table.Cell><span className="mono text-text-muted">—</span></Table.Cell>
                               <Table.Cell><span className={`mono font-bold ${gRiskColor}`}>{maxRisk}</span></Table.Cell>
@@ -1085,7 +1084,7 @@ export default function FindingsPage() {  const auth = useAuth();
                             className="cursor-pointer"
                             onAction={() => setSelected(f)}
                           >
-                            <Table.Cell>
+                            <Table.Cell className="pe-0">
                               <Checkbox
                                 aria-label={`Select finding ${f.id}`}
                                 slot="selection"
@@ -1098,10 +1097,10 @@ export default function FindingsPage() {  const auth = useAuth();
                                 </Checkbox.Content>
                               </Checkbox>
                             </Table.Cell>
-                            <Table.Cell><span className="mono font-medium text-text-primary whitespace-nowrap">{item.indented && <span className="inline-block w-5" aria-hidden />}{f.vulnerability?.cveId ?? "—"}</span></Table.Cell>
                             <Table.Cell>
                               <span className="block truncate mono text-2xs text-text-secondary max-w-[160px]">{pkgOf(f)}</span>
                             </Table.Cell>
+                            <Table.Cell><span className="mono font-medium text-text-primary whitespace-nowrap">{item.indented && <span className="inline-block w-5" aria-hidden />}{f.vulnerability?.cveId ?? "—"}</span></Table.Cell>
                             <Table.Cell>
                               <span className="block truncate text-xs text-text-secondary max-w-[260px]">{desc}</span>
                             </Table.Cell>
@@ -1176,10 +1175,9 @@ export default function FindingsPage() {  const auth = useAuth();
                         );
                       })}
                      </Table.Body>
-                    </Table.Content>
-                   </Table.ResizableContainer>
-                  </Table.ScrollContainer>
-                </Table>
+                     </Table.Content>
+                    </Table.ResizableContainer>
+                 </Table>
                 </ScrollShadow>
              </>
            )}

@@ -38,8 +38,8 @@ function saveColWidths(key: string, widths: ReadonlyMap<unknown, unknown>) {
     window.localStorage.setItem(key, JSON.stringify(out));
   } catch {}
 }
-const MATRIX_COLS_KEY = "vmr-cols:reports:matrix";
-const COMPLIANCE_COLS_KEY = "vmr-cols:reports:compliance";
+const MATRIX_COLS_KEY = "vmr-cols:reports:matrix:v2";
+const COMPLIANCE_COLS_KEY = "vmr-cols:reports:compliance:v2";
 
 // Numeric/date-aware cell comparator: numbers numerically, ISO dates by time,
 // everything else with localeCompare.
@@ -352,32 +352,31 @@ export default function ReportsPage() {
           {sortedMatrix.length ? (
             <div className="overflow-auto">
               <Table>
-                <Table.ScrollContainer>
                   <Table.ResizableContainer onResizeEnd={(widths) => saveColWidths(MATRIX_COLS_KEY, widths)}>
                   <Table.Content aria-label="Findings by OS and severity" className="min-w-[560px]" sortDescriptor={matrixSort} onSortChange={handleMatrixSortChange}>
                     <Table.Header>
-                      <Table.Column isRowHeader id="os" allowsSorting defaultWidth={matrixWidths.os ?? 160} minWidth={110}>
+                      <Table.Column isRowHeader id="os" allowsSorting defaultWidth={matrixWidths.os ?? "1fr"} minWidth={110}>
                         {({sortDirection}) => (
                           <><Table.SortableColumnHeader sortDirection={sortDirection}>OS</Table.SortableColumnHeader><Table.ColumnResizer /></>
                         )}
                       </Table.Column>
-                      <Table.Column id="critical" defaultWidth={matrixWidths.critical ?? 120} minWidth={90}>
+                      <Table.Column id="critical" defaultWidth={matrixWidths.critical ?? "1fr"} minWidth={90}>
                         Critical (≥90)
                         <Table.ColumnResizer />
                       </Table.Column>
-                      <Table.Column id="high" defaultWidth={matrixWidths.high ?? 120} minWidth={90}>
+                      <Table.Column id="high" defaultWidth={matrixWidths.high ?? "1fr"} minWidth={90}>
                         High (70–89)
                         <Table.ColumnResizer />
                       </Table.Column>
-                      <Table.Column id="medium" defaultWidth={matrixWidths.medium ?? 120} minWidth={90}>
+                      <Table.Column id="medium" defaultWidth={matrixWidths.medium ?? "1fr"} minWidth={90}>
                         Medium (40–69)
                         <Table.ColumnResizer />
                       </Table.Column>
-                      <Table.Column id="low" defaultWidth={matrixWidths.low ?? 110} minWidth={80}>
+                      <Table.Column id="low" defaultWidth={matrixWidths.low ?? "1fr"} minWidth={80}>
                         Low (&lt;40)
                         <Table.ColumnResizer />
                       </Table.Column>
-                      <Table.Column id="total" allowsSorting defaultWidth={matrixWidths.total ?? 110} minWidth={80}>
+                      <Table.Column id="total" allowsSorting defaultWidth={matrixWidths.total ?? "1fr"} minWidth={80}>
                         {({sortDirection}) => (
                           <><Table.SortableColumnHeader sortDirection={sortDirection}>Total</Table.SortableColumnHeader><Table.ColumnResizer /></>
                         )}
@@ -397,7 +396,6 @@ export default function ReportsPage() {
                     </Table.Body>
                   </Table.Content>
                   </Table.ResizableContainer>
-                </Table.ScrollContainer>
               </Table>
             </div>
           ) : <div className="mono text-xs text-text-muted p-6 text-center">No OS/severity data — add hosts to generate distribution</div>}
@@ -410,40 +408,39 @@ export default function ReportsPage() {
               {compliance ? (
                 <div className="overflow-auto">
                   <Table>
-                    <Table.ScrollContainer>
                       <Table.ResizableContainer onResizeEnd={(widths) => saveColWidths(COMPLIANCE_COLS_KEY, widths)}>
                       <Table.Content aria-label="Compliance reports" className="min-w-[760px]" sortDescriptor={complianceSort} onSortChange={handleComplianceSortChange}>
                         <Table.Header>
-                          <Table.Column isRowHeader id="period" allowsSorting defaultWidth={complianceWidths.period ?? 130} minWidth={100}>
+                          <Table.Column isRowHeader id="period" allowsSorting defaultWidth={complianceWidths.period ?? "1fr"} minWidth={100}>
                             {({sortDirection}) => (
                               <><Table.SortableColumnHeader sortDirection={sortDirection}>Period</Table.SortableColumnHeader><Table.ColumnResizer /></>
                             )}
                           </Table.Column>
-                          <Table.Column id="cis" defaultWidth={complianceWidths.cis ?? 90} minWidth={70}>
+                          <Table.Column id="cis" defaultWidth={complianceWidths.cis ?? "1fr"} minWidth={70}>
                             CIS
                             <Table.ColumnResizer />
                           </Table.Column>
-                          <Table.Column id="sla" defaultWidth={complianceWidths.sla ?? 90} minWidth={70}>
+                          <Table.Column id="sla" defaultWidth={complianceWidths.sla ?? "1fr"} minWidth={70}>
                             SLA
                             <Table.ColumnResizer />
                           </Table.Column>
-                          <Table.Column id="hosts" defaultWidth={complianceWidths.hosts ?? 90} minWidth={70}>
+                          <Table.Column id="hosts" defaultWidth={complianceWidths.hosts ?? "1fr"} minWidth={70}>
                             Hosts
                             <Table.ColumnResizer />
                           </Table.Column>
-                          <Table.Column id="findings" defaultWidth={complianceWidths.findings ?? 100} minWidth={80}>
+                          <Table.Column id="findings" defaultWidth={complianceWidths.findings ?? "1fr"} minWidth={80}>
                             Findings
                             <Table.ColumnResizer />
                           </Table.Column>
-                          <Table.Column id="fixed" defaultWidth={complianceWidths.fixed ?? 90} minWidth={70}>
+                          <Table.Column id="fixed" defaultWidth={complianceWidths.fixed ?? "1fr"} minWidth={70}>
                             Fixed
                             <Table.ColumnResizer />
                           </Table.Column>
-                          <Table.Column id="hash" defaultWidth={complianceWidths.hash ?? 150} minWidth={110}>
+                          <Table.Column id="hash" defaultWidth={complianceWidths.hash ?? "1fr"} minWidth={110}>
                             Hash
                             <Table.ColumnResizer />
                           </Table.Column>
-                          <Table.Column id="generated" allowsSorting defaultWidth={complianceWidths.generated ?? 180} minWidth={140}>
+                          <Table.Column id="generated" allowsSorting defaultWidth={complianceWidths.generated ?? "1fr"} minWidth={140}>
                             {({sortDirection}) => (
                               <><Table.SortableColumnHeader sortDirection={sortDirection}>Generated</Table.SortableColumnHeader><Table.ColumnResizer /></>
                             )}
@@ -467,7 +464,6 @@ export default function ReportsPage() {
                         </Table.Body>
                       </Table.Content>
                       </Table.ResizableContainer>
-                    </Table.ScrollContainer>
                   </Table>
                 </div>
               ) : complianceLoading ? <Skeleton className="h-24" />

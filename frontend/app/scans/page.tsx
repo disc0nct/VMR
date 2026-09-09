@@ -12,7 +12,7 @@ const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
 
 // Persisted column widths (localStorage, per table). Loaded once at mount,
 // never reset on data fetch.
-const SCANS_COLS_KEY = "vmr-cols:scans:history";
+const SCANS_COLS_KEY = "vmr-cols:scans:history:v2";
 function loadColWidths(): Record<string, number> {
   try {
     const raw = typeof window !== "undefined" ? window.localStorage.getItem(SCANS_COLS_KEY) : null;
@@ -140,25 +140,24 @@ export default function ScansPage() {
           : (
           <ScrollShadow className="max-h-[300px]">
             <Table>
-              <Table.ScrollContainer>
                 <Table.ResizableContainer onResizeEnd={(widths) => saveColWidths(widths)}>
                 <Table.Content aria-label="Scan history" className="min-w-[560px]" sortDescriptor={sortDescriptor} onSortChange={handleSortChange}>
-                  <Table.Header className="sticky top-0 z-10 bg-surface">
-                    <Table.Column isRowHeader id="device" allowsSorting defaultWidth={colWidths.device ?? 170} minWidth={120}>
+                  <Table.Header className="sticky top-0 z-10">
+                    <Table.Column isRowHeader id="device" allowsSorting defaultWidth={colWidths.device ?? "1fr"} minWidth={120}>
                       {({sortDirection}) => (
                         <><Table.SortableColumnHeader sortDirection={sortDirection}>Device</Table.SortableColumnHeader><Table.ColumnResizer /></>
                       )}
                     </Table.Column>
-                    <Table.Column id="status" allowsSorting defaultWidth={colWidths.status ?? 130} minWidth={100}>
+                    <Table.Column id="status" allowsSorting defaultWidth={colWidths.status ?? "1fr"} minWidth={100}>
                       {({sortDirection}) => (
                         <><Table.SortableColumnHeader sortDirection={sortDirection}>Status</Table.SortableColumnHeader><Table.ColumnResizer /></>
                       )}
                     </Table.Column>
-                    <Table.Column id="hash" defaultWidth={colWidths.hash ?? 170} minWidth={120}>
+                    <Table.Column id="hash" defaultWidth={colWidths.hash ?? "1fr"} minWidth={120}>
                       Hash
                       <Table.ColumnResizer />
                     </Table.Column>
-                    <Table.Column id="started" allowsSorting defaultWidth={colWidths.started ?? 190} minWidth={140}>
+                    <Table.Column id="started" allowsSorting defaultWidth={colWidths.started ?? "1fr"} minWidth={140}>
                       {({sortDirection}) => (
                         <><Table.SortableColumnHeader sortDirection={sortDirection}>Started</Table.SortableColumnHeader><Table.ColumnResizer /></>
                       )}
@@ -193,7 +192,6 @@ export default function ScansPage() {
                   </Table.Body>
                 </Table.Content>
                 </Table.ResizableContainer>
-              </Table.ScrollContainer>
             </Table>
           </ScrollShadow>
           )}

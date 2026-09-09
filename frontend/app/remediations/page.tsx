@@ -135,7 +135,7 @@ export default function RemediationsPage() {
   }
 
   // Persisted column widths: loaded once at mount, never reset on fetch.
-  const COL_WIDTH_KEY = "vmr-cols:remediations:tasks";
+  const COL_WIDTH_KEY = "vmr-cols:remediations:tasks:v2";
   const [colWidths] = useState<Record<string, number>>(() => {
     try {
       if (typeof window === "undefined") return {};
@@ -516,7 +516,6 @@ export default function RemediationsPage() {
             <ScrollShadow className="max-h-[600px]">
             <Table>
               <Table.ResizableContainer onResizeEnd={handleResizeEnd}>
-              <Table.ScrollContainer className="overflow-auto">
                   <Table.Content aria-label="Remediation tasks" className="min-w-[1100px]"
                     selectionMode="multiple"
                     selectedKeys={selected}
@@ -534,13 +533,13 @@ export default function RemediationsPage() {
                       });
                     }}
                   >
-                  <Table.Header className="sticky top-0 z-10 bg-surface">
-                    <Table.Column className="w-10">
+                  <Table.Header className="sticky top-0 z-10">
+                    <Table.Column className="pe-0" defaultWidth={36} minWidth={36}>
                       <Checkbox slot="selection" aria-label="Select all on page">
                         <Checkbox.Content><Checkbox.Control><Checkbox.Indicator /></Checkbox.Control></Checkbox.Content>
                       </Checkbox>
                     </Table.Column>
-                    <Table.Column id="status" allowsSorting isRowHeader minWidth={110} defaultWidth={colWidths["status"] ?? undefined}>
+                    <Table.Column id="status" allowsSorting isRowHeader minWidth={110} defaultWidth={colWidths["status"] ?? "1fr"}>
                       {({sortDirection}) => (
                         <>
                           <Table.SortableColumnHeader sortDirection={sortDirection}>Status</Table.SortableColumnHeader>
@@ -548,7 +547,7 @@ export default function RemediationsPage() {
                         </>
                       )}
                     </Table.Column>
-                    <Table.Column id="action" allowsSorting minWidth={120} defaultWidth={colWidths["action"] ?? undefined}>
+                    <Table.Column id="action" allowsSorting minWidth={120} defaultWidth={colWidths["action"] ?? "1fr"}>
                       {({sortDirection}) => (
                         <>
                           <Table.SortableColumnHeader sortDirection={sortDirection}>Action</Table.SortableColumnHeader>
@@ -556,19 +555,19 @@ export default function RemediationsPage() {
                         </>
                       )}
                     </Table.Column>
-                    <Table.Column id="target" minWidth={100} defaultWidth={colWidths["target"] ?? undefined}>
+                    <Table.Column id="target" minWidth={100} defaultWidth={colWidths["target"] ?? "1fr"}>
                       Target
                       <Table.ColumnResizer />
                     </Table.Column>
-                    <Table.Column id="cve" minWidth={100} defaultWidth={colWidths["cve"] ?? undefined}>
+                    <Table.Column id="cve" minWidth={100} defaultWidth={colWidths["cve"] ?? "1fr"}>
                       CVE
                       <Table.ColumnResizer />
                     </Table.Column>
-                    <Table.Column id="device" minWidth={100} defaultWidth={colWidths["device"] ?? undefined}>
+                    <Table.Column id="device" minWidth={100} defaultWidth={colWidths["device"] ?? "1fr"}>
                       Device
                       <Table.ColumnResizer />
                     </Table.Column>
-                    <Table.Column id="created" allowsSorting minWidth={100} defaultWidth={colWidths["created"] ?? undefined}>
+                    <Table.Column id="created" allowsSorting minWidth={100} defaultWidth={colWidths["created"] ?? "1fr"}>
                       {({sortDirection}) => (
                         <>
                           <Table.SortableColumnHeader sortDirection={sortDirection}>Created</Table.SortableColumnHeader>
@@ -576,7 +575,7 @@ export default function RemediationsPage() {
                         </>
                       )}
                     </Table.Column>
-                    <Table.Column id="actions" minWidth={100} defaultWidth={colWidths["actions"] ?? undefined}>
+                    <Table.Column id="actions" minWidth={100} defaultWidth={colWidths["actions"] ?? "1fr"}>
                       Actions
                       <Table.ColumnResizer />
                     </Table.Column>
@@ -814,7 +813,6 @@ export default function RemediationsPage() {
                     })}
                   </Table.Body>
                 </Table.Content>
-              </Table.ScrollContainer>
               </Table.ResizableContainer>
               <Table.Footer className="border-t border-[var(--border-default)] p-3 rounded-b-3xl">
                 <Pager
