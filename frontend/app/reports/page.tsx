@@ -185,7 +185,7 @@ export default function ReportsPage() {
                 </div>
               ))}
             </div>
-          ) : summaryLoading ? <div className="grid grid-cols-2 md:grid-cols-5 gap-3">{[...Array(5)].map((_, i) => <Skeleton key={i} className="h-[68px] rounded-3xl" />)}</div>
+          ) : summaryLoading ? <div className="grid grid-cols-2 md:grid-cols-5 gap-3">{[...Array(5)].map((_, i) => <Skeleton key={i} className="h-[68px]" />)}</div>
           : <EmptyState title="Could not load report summary" description="The summary request failed — KPIs are unavailable, not zero." action={<Button variant="primary" onClick={loadAll}><RotateCcw size={14} className="shrink-0" />Retry</Button>} />}
           {summary && <div className="mt-3 mono text-2xs text-text-muted">Risk {summary.riskScore} • SLA {summary?.compliance?.slaCompliance ?? "—"}% • CIS {summary?.compliance?.cisScore ?? "—"} • {summary?.devices?.total ?? "—"} hosts • {summary?.findings?.total ?? "—"} findings • MTTR {summary?.remediation?.mttrHours ?? "—"}h • auto {summary?.remediation?.autoRate ?? "—"}% • playbooks {summary?.remediation?.playbookSuccessRate ?? "—"}% • reappeared {summary?.findings?.reappeared ?? 0}</div>}
         </Card>
@@ -206,7 +206,7 @@ export default function ReportsPage() {
                 </AreaChart>
               </ResponsiveContainer>
             </div>
-          ) : (trendsLoading || summaryLoading || complianceLoading) ? <Skeleton className="h-[220px] rounded-3xl" />
+          ) : (trendsLoading || summaryLoading || complianceLoading) ? <Skeleton className="h-[220px]" />
           : <EmptyState title="Could not load trend data" description="The burndown request failed — the chart is unavailable, not empty." action={<Button variant="primary" onClick={loadAll}><RotateCcw size={14} className="shrink-0" />Retry</Button>} />}
           {burndownData.length ? <div className="mt-2 flex gap-4 mono text-2xs text-text-muted"><span className="flex items-center gap-1"><span className="w-3 h-0.5 bg-amber-500" /> riskAvg</span><span className="flex items-center gap-1"><span className="w-3 h-0.5 bg-[var(--danger)]" /> open</span><span className="flex items-center gap-1"><span className="w-3 h-0.5 bg-[var(--accent)]" /> closed</span><span className="ml-auto">click a point for week detail</span></div> : null}
           {(() => {
