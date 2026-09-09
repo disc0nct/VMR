@@ -243,8 +243,11 @@ authRouter.post('/enroll', enrollIpGuard, async (req, res) => {
           },
         });
         deviceId = device.id;
+        // Enrollment IS a check-in: the agent just talked to us, so record a
+        // heartbeat now — otherwise the host shows Offline (online derives
+        // from Agent.lastHeartbeat < 5min) until its first heartbeat cycle.
         await prisma.agent.create({
-          data: { deviceId, version: '0.1.0', status: 'pending', ipAddress: ipAddress || req.ip, certExpiry: issued.expiresAt },
+          data: { deviceId, version: '0.1.0', status: 'active', lastHeartbeat: new Date(), ipAddress: ipAddress || req.ip, certExpiry: issued.expiresAt },
         });
         try {
           const { appendAudit } = await import('../audit/routes.js');
@@ -319,8 +322,10 @@ authRouter.post('/', enrollIpGuard, async (req, res) => {
           },
         });
         deviceId = device.id;
+        // Same instant-online rule as POST /enroll above: enrollment counts
+        // as the first heartbeat.
         await prisma.agent.create({
-          data: { deviceId, version: '0.1.0', status: 'pending', ipAddress: ipAddress || req.ip, certExpiry: issued.expiresAt },
+          data: { deviceId, version: '0.1.0', status: 'active', lastHeartbeat: new Date(), ipAddress: ipAddress || req.ip, certExpiry: issued.expiresAt },
         });
         try {
           const { appendAudit } = await import('../audit/routes.js');
