@@ -33,6 +33,10 @@ export function Button({ variant = "secondary", loading, disabled, title, classN
   const render = title !== undefined
     ? (props: Parameters<NonNullable<ButtonProps["render"]>>[0]) => <button {...props} title={title} />
     : undefined;
+  // Icon-only buttons (row actions) have a fixed square box: rendering the
+  // spinner BESIDE the icon overflows and off-centers the animation. Show the
+  // spinner alone there — the button's own flex centering keeps it centered.
+  const iconOnly = (props as { isIconOnly?: boolean }).isIconOnly === true;
   return (
     <HeroButton
       variant={BTN_VARIANT_MAP[variant]}
@@ -45,8 +49,8 @@ export function Button({ variant = "secondary", loading, disabled, title, classN
     >
       {loading ? (
         <>
+          {!iconOnly && (children as React.ReactNode)}
           <Spinner size="sm" color="current" />
-          {children as React.ReactNode}
         </>
       ) : (children as React.ReactNode)}
     </HeroButton>
