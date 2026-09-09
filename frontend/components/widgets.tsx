@@ -88,11 +88,13 @@ export function EolPosture() {
 
 function ErrorStateInline({ message, onRetry }: { message: string; onRetry: () => void }) {
   return (
-    <div role="alert" className="border border-vermilion/30 bg-vermilion/5 rounded-lg p-5 my-2 flex flex-col items-center justify-center text-center gap-2">
-      <span className="w-8 h-8 rounded-full bg-vermilion/10 border border-vermilion/30 flex items-center justify-center text-vermilion text-base leading-none" aria-hidden>!</span>
-      <p className="mono text-xs text-text-secondary max-w-sm">{message}</p>
-      <div className="pt-1"><HButton variant="secondary" size="sm" onPress={onRetry}>Retry</HButton></div>
-    </div>
+    <Alert status="danger" className="flex-col items-center gap-2 py-5 text-center">
+      <Alert.Indicator />
+      <Alert.Content className="flex flex-col items-center text-center">
+        <Alert.Description className="mono text-xs">{message}</Alert.Description>
+        <div className="pt-2"><HButton variant="secondary" size="sm" onPress={onRetry}>Retry</HButton></div>
+      </Alert.Content>
+    </Alert>
   );
 }
 

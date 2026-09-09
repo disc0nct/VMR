@@ -53,11 +53,11 @@ function pkgOf(f: any): string {
 
 function ErrorState({ message, onRetry }: { message: string; onRetry: () => void }) {
   return (
-    <Alert status="danger">
+    <Alert status="danger" className="flex-col items-center gap-2 py-5 text-center">
       <Alert.Indicator />
-      <Alert.Content>
-        <Alert.Description className="mono text-xs text-center">{message}</Alert.Description>
-        <div className="pt-1 flex justify-center"><Button variant="secondary" onClick={onRetry}>Retry</Button></div>
+      <Alert.Content className="flex flex-col items-center text-center">
+        <Alert.Description className="mono text-xs">{message}</Alert.Description>
+        <div className="pt-2"><Button variant="secondary" onClick={onRetry}>Retry</Button></div>
       </Alert.Content>
     </Alert>
   );
