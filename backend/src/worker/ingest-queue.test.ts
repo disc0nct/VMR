@@ -1,0 +1,153 @@
+// Async ingest queue tests: enqueue -> worker drains -> findings land and
+// scans complete; 404 preserved for unknown devices; poison jobs
+// dead-letter after max attempts without stalling the worker.
+import { describe, it, expect, afterEach } from 'vitest';
+import request from 'supertest';
+import jwt from 'jsonwebtoken';
+import { app } from '../main.js';
+import { prisma, isDbAvailable } from '../lib/prisma.js';
+import { processInventoryJob } from '../modules/inventory/routes.js';
+import {
+  enqueueIngestJob,
+  startIngestWorker,
+  stopIngestWorker,
+  waitForIngestJob,
+  getIngestJob,
+  deleteIngestJob,
+  readJournalEntries,
+} from './ingest-queue.js';
+
+const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
+const uid = () => Math.random().toString(36).slice(2, 8);
+
+function bearer(role: string) {
+  const token = jwt.sign({ sub: 'test-' + role.toLowerCase(), email: `${role.toLowerCase()}@test.local`, role, tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' });
+  return `Bearer ${token}`;
+}
+
+function trivyBody(cve: string, pkg: string) {
+  return {
+    hostname: 'ing-q-host',
+    os: 'Linux',
+    osVersion: '22.04',
+    arch: 'x64',
+    collectors: {
+      trivy: [{ cve, pkg, installed: '1.0', fixed: '2.0', cvss: 9.1, severity: 'CRITICAL', kev: false }],
+    },
+  };
+}
+
+async function createDevice(id: string) {
+  let tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
+  if (!tenant) tenant = await prisma.tenant.create({ data: { name: 'default' } as any });
+  return prisma.device.create({
+    data: { id, tenantId: tenant.id, hostname: 'ing-q-' + id.slice(-4), os: 'Linux', osVersion: '22.04', arch: 'x64', criticality: 3, group: 'servers' } as any,
+  });
+}
+
+async function cleanupDevice(id: string, cves: string[]) {
+  try {
+    const vulns: any[] = await prisma.vulnerability.findMany({ where: { cveId: { in: cves } }, select: { id: true } });
+    if (vulns.length) {
+      await prisma.finding.deleteMany({ where: { vulnerabilityId: { in: vulns.map((v: any) => v.id) } } }).catch(() => {});
+      await prisma.vulnerability.deleteMany({ where: { id: { in: vulns.map((v: any) => v.id) } } }).catch(() => {});
+    }
+  } catch {}
+  try { await prisma.scan.deleteMany({ where: { deviceId: id } }); } catch {}
+  try { await prisma.software.deleteMany({ where: { deviceId: id } }); } catch {}
+  try { await prisma.remediationTask.deleteMany({ where: { deviceId: id } }); } catch {}
+  try { await prisma.agent.deleteMany({ where: { deviceId: id } }); } catch {}
+  try { await prisma.device.delete({ where: { id } }); } catch {}
+}
+
+afterEach(() => {
+  stopIngestWorker();
+});
+
+describe('ingest queue', () => {
+  it('drains an enqueued trivy payload into findings and completes scans', async () => {
+    if (!(await isDbAvailable())) return;
+    const deviceId = 'dev_ing_q_' + uid();
+    const cve = 'CVE-2099-INGQ' + uid().toUpperCase();
+    const pkg = 'ingqpkg' + uid();
+    await createDevice(deviceId);
+    const scan = await prisma.scan.create({ data: { deviceId, status: 'requested' } as any });
+    try {
+      const jobId = await enqueueIngestJob(deviceId, trivyBody(cve, pkg));
+      expect(typeof jobId).toBe('string');
+      startIngestWorker({ concurrency: 1, pollMs: 50 });
+      const terminal = await waitForIngestJob(jobId, 30000);
+      expect(terminal).toBe('done');
+      const finding = await prisma.finding.findFirst({ where: { deviceId, vulnerability: { cveId: cve } } });
+      expect(finding?.status).toBe('open');
+      const sc: any = await prisma.scan.findUnique({ where: { id: scan.id } });
+      expect(sc?.status).toBe('completed');
+    } finally {
+      await cleanupDevice(deviceId, [cve]);
+    }
+  }, 60000);
+
+  it('preserves 404 for unknown devices (route + extracted job)', async () => {
+    if (!(await isDbAvailable())) return;
+    const missing = 'dev_ing_missing_' + uid();
+    // Direct job call returns null (the route maps it to 404).
+    const direct = await processInventoryJob(missing, trivyBody('CVE-2099-INGQX', 'ingqx'));
+    expect(direct).toBeNull();
+    // Route path (sync under NODE_ENV=test) still 404s.
+    const r = await request(app)
+      .post(`/api/v1/agents/${missing}/inventory`)
+      .set('Authorization', bearer('Analyst'))
+      .send(trivyBody('CVE-2099-INGQY', 'ingqy'));
+    expect(r.status).toBe(404);
+    // Zod validation still 400s before any queue work.
+    const devId = 'dev_ing_q_' + uid();
+    const cve = 'CVE-2099-INGQ' + uid().toUpperCase();
+    await createDevice(devId);
+    try {
+      const bad = await request(app)
+        .post(`/api/v1/agents/${devId}/inventory`)
+        .set('Authorization', bearer('Analyst'))
+        .send({ hostname: 'x' });
+      expect(bad.status).toBe(400);
+    } finally {
+      await cleanupDevice(devId, [cve]);
+    }
+  }, 60000);
+
+  it('dead-letters a poison job after max attempts without hanging the worker', async () => {
+    if (!(await isDbAvailable())) return;
+    const prevBase = process.env.VMR_INGEST_RETRY_BASE_MS;
+    process.env.VMR_INGEST_RETRY_BASE_MS = '100';
+    const missing = 'dev_ing_gone_' + uid();
+    const deviceId = 'dev_ing_q_' + uid();
+    const cve = 'CVE-2099-INGQ' + uid().toUpperCase();
+    const pkg = 'ingqpkg' + uid();
+    let poisonId = '';
+    let validId = '';
+    try {
+      // No device row: every attempt fails (device deleted mid-flight).
+      poisonId = await enqueueIngestJob(missing, trivyBody('CVE-2099-INGQZ', 'ingqz'));
+      startIngestWorker({ concurrency: 1, pollMs: 50 });
+      const terminal = await waitForIngestJob(poisonId, 30000);
+      expect(terminal).toBe('dead');
+      const poison = getIngestJob(poisonId);
+      expect(poison?.status).toBe('dead');
+      expect(poison?.attempts).toBe(3);
+      const events = readJournalEntries(poisonId).map((e: any) => e.event);
+      expect(events).toContain('enqueued');
+      expect(events).toContain('dead');
+      // The worker is still alive: a later valid job drains normally.
+      await createDevice(deviceId);
+      validId = await enqueueIngestJob(deviceId, trivyBody(cve, pkg));
+      expect(await waitForIngestJob(validId, 30000)).toBe('done');
+      const finding = await prisma.finding.findFirst({ where: { deviceId, vulnerability: { cveId: cve } } });
+      expect(finding?.status).toBe('open');
+    } finally {
+      if (poisonId) deleteIngestJob(poisonId);
+      if (validId) deleteIngestJob(validId);
+      await cleanupDevice(deviceId, [cve]);
+      if (prevBase === undefined) delete process.env.VMR_INGEST_RETRY_BASE_MS;
+      else process.env.VMR_INGEST_RETRY_BASE_MS = prevBase;
+    }
+  }, 60000);
+});

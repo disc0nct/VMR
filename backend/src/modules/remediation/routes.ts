@@ -13,7 +13,7 @@ import { evaluateApproval } from './approval.js';
 import { resolveServerUrl } from '../../lib/net.js';
 import { checkIdempotency, storeIdempotency, getIdempotencyKeyFromReq } from '../../lib/idempotency.js';
 import { capArray } from '../../lib/cap.js';
-import { requireRole } from '../../middleware/auth.js';
+import { VmrError, toErrorBody, warn } from '../../lib/errors.js';
 
 export const remediationRouter = Router();
 
@@ -215,7 +215,7 @@ remediationRouter.get('/digest', async (_req: any, res) => {
       digest.needsAttention = digest.needsAttention.slice(0, 10);
     }
   } catch (e) {
-    console.warn('[remediation] digest query failed', String(e).slice(0, 150));
+    warn('remediation digest', e, 150);
   }
   try {
     const { getRemediationBreaker } = await import('./breaker-instance.js');
@@ -230,9 +230,9 @@ remediationRouter.get('/digest', async (_req: any, res) => {
 // touching any device. Read-only; no tasks, no commands, no breaker effects.
 remediationRouter.post('/preview', async (req: any, res) => {
   if (bulkRoleOrder((req as any).user?.role || null) < 3) {
-    return res.status(403).json({ error: 'Forbidden: Operator+ required for preview' });
+    return res.status(403).json({ error: 'Forbidden: Operator+ required for preview', code: 'FORBIDDEN' });
   }
-  if (!(await isDbAvailable())) return res.status(503).json({ error: 'Preview requires DB' });
+  if (!(await isDbAvailable())) return res.status(503).json({ error: 'Preview requires DB', code: 'DB_UNAVAILABLE' });
   const { isAutoRemediationEnabled } = await import('../settings/routes.js');
   const globalEnabled = await isAutoRemediationEnabled();
   const { getRemediationBreaker } = await import('./breaker-instance.js');
@@ -282,7 +282,17 @@ remediationRouter.post('/preview', async (req: any, res) => {
   });
 });
 
-remediationRouter.post('/breaker/reset', requireRole('SuperAdmin'), async (req: any, res) => {
+remediationRouter.post('/breaker/reset', async (req: any, res) => {
+  // Role gate lives here (instead of requireRole middleware) so the 403
+  // carries the taxonomy code. Message text matches requireRole exactly.
+  if (!(req as any).user) {
+    const eb = toErrorBody(new VmrError('AUTH_REQUIRED', 'Unauthorized'));
+    return res.status(eb.status).json(eb.body);
+  }
+  if ((req as any).user?.role !== 'SuperAdmin') {
+    const eb = toErrorBody(new VmrError('FORBIDDEN', 'Forbidden: SuperAdmin required'));
+    return res.status(eb.status).json(eb.body);
+  }
   const { getRemediationBreaker } = await import('./breaker-instance.js');
   const before = getRemediationBreaker().snapshot();
   getRemediationBreaker().reset();
@@ -296,20 +306,23 @@ remediationRouter.post('/breaker/reset', requireRole('SuperAdmin'), async (req: 
 
 remediationRouter.get('/:id', async (req, res) => {
   const found = await loadTask(req.params.id);
-  if (!found) return res.status(404).json({ error: 'Not found' });
+  if (!found) return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
   res.json({ task: found.task, source: found.where === 'db' ? 'db' : 'fallback' });
 });
 
 remediationRouter.post('/', async (req, res) => {
   const parsed = createSchema.safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: parsed.error.issues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; ') });
+  if (!parsed.success) {
+    const eb = toErrorBody(parsed.error);
+    return res.status(eb.status).json(eb.body);
+  }
   const { deviceId, findingId, action, params, dryRun } = parsed.data;
   // Idempotency guard: key+hash(payload) 24h, 409 duplicate
   const idemKey = getIdempotencyKeyFromReq(req);
   if (idemKey) {
     const chk = await checkIdempotency(idemKey, req.body);
     if (chk.duplicate) {
-      return res.status(409).json({ error: 'Duplicate idempotent request', idempotencyKey: idemKey, payloadHash: chk.payloadHash, composite: chk.composite });
+      return res.status(409).json({ error: 'Duplicate idempotent request', code: 'CONFLICT', idempotencyKey: idemKey, payloadHash: chk.payloadHash, composite: chk.composite });
     }
   }
   const payloadHash = hashPayload(params);
@@ -385,14 +398,14 @@ remediationRouter.post('/', async (req, res) => {
 
 export async function approveTaskById(id: string, user: any, body: any, headers: any = {}) {
   // Shared approve core: identical rules for the single route and bulk ops.
-  // Throws { status, error } with the same codes the single route returns.
+  // Throws VmrError with the same codes the single route returns.
   const req = { params: { id }, body: body ?? {}, headers, user } as any;
   const bodyErr = validateBody(req.body, { strings: ['approverId', 'actorId', 'reason'], numbers: ['riskScore', 'risk'], booleans: ['kev'], objects: ['finding', 'vulnerability', '_finding'] });
-  if (bodyErr) throw { status: 400, error: bodyErr };
+  if (bodyErr) throw new VmrError('VALIDATION', bodyErr);
   const found = await loadTask(req.params.id);
-  if (!found) throw { status: 404, error: 'Not found' };
+  if (!found) throw new VmrError('NOT_FOUND', 'Not found');
   const { task, where } = found;
-  if (task.status !== 'pending_approval') throw { status: 409, error: `Cannot approve from ${task.status}` };
+  if (task.status !== 'pending_approval') throw new VmrError('CONFLICT', `Cannot approve from ${task.status}`);
   // Actor extraction: the approver is ALWAYS the authenticated JWT identity.
   // Explicit body/header echoes (approverId/actorId/X-Actor-Id/X-User-Id) are
   // accepted only when they match that identity (dashboard compat); anything
@@ -407,11 +420,11 @@ export async function approveTaskById(id: string, user: any, body: any, headers:
   // createdBy column (no migrations in this change).
   const jwtActorRaw = user?.id || user?.sub || user?.email;
   const jwtActor = typeof jwtActorRaw === 'string' && jwtActorRaw.trim() ? jwtActorRaw.trim() : '';
-  if (!jwtActor) throw { status: 401, error: 'Authentication required to approve' };
+  if (!jwtActor) throw new VmrError('AUTH_REQUIRED', 'Authentication required to approve');
   const claimedRaw = req.body?.approverId || req.body?.actorId || req.headers['x-actor-id'] || req.headers['x-user-id'];
   const claimed = typeof claimedRaw === 'string' && claimedRaw.trim() ? claimedRaw.trim() : '';
   if (claimed && claimed !== jwtActor) {
-    throw { status: 409, error: 'approverId must match the authenticated user â€” a second human must approve with their own credentials' };
+    throw new VmrError('CONFLICT', 'approverId must match the authenticated user â€” a second human must approve with their own credentials');
   }
   const approverId = jwtActor;
 
@@ -515,7 +528,8 @@ remediationRouter.post('/:id/approve', async (req, res) => {
   try {
     res.json(await approveTaskById(req.params.id, (req as any).user, req.body, req.headers));
   } catch (e: any) {
-    return res.status(e?.status || 500).json({ error: e?.error || 'Internal error' });
+    const eb = toErrorBody(e);
+    return res.status(eb.status).json(eb.body);
   }
 });
 
@@ -525,20 +539,20 @@ remediationRouter.post('/:id/approve', async (req, res) => {
 // dismissed-finding bar) and lands in resultJson + the hash-chained audit.
 export async function rejectTaskById(id: string, user: any, body: any) {
   // Shared reject core: identical rules for the single route and bulk ops.
-  // Throws { status, error } with the same codes the single route returns.
+  // Throws VmrError with the same codes the single route returns.
   const req = { params: { id }, body: body ?? {}, headers: {}, user } as any;
   const bodyErr = validateBody(req.body, { strings: ['reason', 'actorId'] });
-  if (bodyErr) throw { status: 400, error: bodyErr };
+  if (bodyErr) throw new VmrError('VALIDATION', bodyErr);
   const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
-  if (reason.length < 5) throw { status: 400, error: 'reason must be at least 5 characters' };
+  if (reason.length < 5) throw new VmrError('VALIDATION', 'reason must be at least 5 characters');
   const found = await loadTask(req.params.id);
-  if (!found) throw { status: 404, error: 'Not found' };
+  if (!found) throw new VmrError('NOT_FOUND', 'Not found');
   const { task, where } = found;
-  if (task.status !== 'pending_approval') throw { status: 409, error: `Cannot reject from ${task.status}` };
+  if (task.status !== 'pending_approval') throw new VmrError('CONFLICT', `Cannot reject from ${task.status}`);
   // Actor is always the authenticated JWT identity (same rule as approve).
   const jwtActorRaw = user?.id || user?.sub || user?.email;
   const jwtActor = typeof jwtActorRaw === 'string' && jwtActorRaw.trim() ? jwtActorRaw.trim() : '';
-  if (!jwtActor) throw { status: 401, error: 'Authentication required to reject' };
+  if (!jwtActor) throw new VmrError('AUTH_REQUIRED', 'Authentication required to reject');
   const curResult: any = parseJsonField(task.resultJson) || {};
   const newResult = { ...curResult, rejected: true, rejectedBy: jwtActor, rejectedReason: reason, rejectedAt: new Date().toISOString() };
   const updated = await updateTask(task.id, where, { status: 'rejected' as TaskStatus, resultJson: newResult });
@@ -551,7 +565,8 @@ remediationRouter.post('/:id/reject', async (req, res) => {
   try {
     res.json(await rejectTaskById(req.params.id, (req as any).user, req.body));
   } catch (e: any) {
-    return res.status(e?.status || 500).json({ error: e?.error || 'Internal error' });
+    const eb = toErrorBody(e);
+    return res.status(eb.status).json(eb.body);
   }
 });
 
@@ -562,10 +577,10 @@ const DELETABLE_TASK_STATUSES = ['pending_approval', 'rejected', 'verified', 'fa
 
 export async function deleteTaskById(id: string, actor: string) {
   const found = await loadTask(id);
-  if (!found) throw { status: 404, error: 'Not found' };
+  if (!found) throw new VmrError('NOT_FOUND', 'Not found');
   const { task, where } = found;
   if (!DELETABLE_TASK_STATUSES.includes(task.status)) {
-    throw { status: 409, error: `Cannot delete ${task.status} task - only ${DELETABLE_TASK_STATUSES.join(', ')}` };
+    throw new VmrError('CONFLICT', `Cannot delete ${task.status} task - only ${DELETABLE_TASK_STATUSES.join(', ')}`);
   }
   if (where === 'db') {
     await prisma.remediationTask.delete({ where: { id } });
@@ -589,18 +604,18 @@ remediationRouter.post('/bulk', async (req, res) => {
   const user = (req as any).user;
   const role = user?.role || null;
   if (bulkRoleOrder(role) < 3) {
-    return res.status(403).json({ error: 'Forbidden: Operator+ required for bulk remediation ops' });
+    return res.status(403).json({ error: 'Forbidden: Operator+ required for bulk remediation ops', code: 'FORBIDDEN' });
   }
   const actorRaw = user?.id || user?.sub || user?.email;
   const actor = typeof actorRaw === 'string' && actorRaw.trim() ? actorRaw.trim() : '';
-  if (!actor) return res.status(401).json({ error: 'Authentication required' });
+  if (!actor) return res.status(401).json({ error: 'Authentication required', code: 'AUTH_REQUIRED' });
   const b: any = req.body ?? {};
   const ids = b.ids;
   if (!Array.isArray(ids) || ids.length === 0 || ids.length > 100 || !ids.every((x: any) => typeof x === 'string')) {
-    return res.status(400).json({ error: 'ids must be a non-empty array of at most 100 task ids' });
+    return res.status(400).json({ error: 'ids must be a non-empty array of at most 100 task ids', code: 'VALIDATION' });
   }
   if (!['approve', 'reject', 'delete'].includes(b.action)) {
-    return res.status(400).json({ error: 'action must be one of: approve, reject, delete' });
+    return res.status(400).json({ error: 'action must be one of: approve, reject, delete', code: 'VALIDATION' });
   }
   const results: any[] = [];
   for (const id of ids) {
@@ -616,7 +631,8 @@ remediationRouter.post('/bulk', async (req, res) => {
         results.push({ id, ok: true, deleted: true });
       }
     } catch (e: any) {
-      results.push({ id, ok: false, error: e?.error || 'Internal error' });
+      const eb = toErrorBody(e);
+      results.push({ id, ok: false, error: eb.body.error, code: eb.body.code });
     }
   }
   const ok = results.filter((r: any) => r.ok).length;
@@ -654,9 +670,9 @@ function getPlaybookForTask(task: any, extraVars?: any): string {
 
 remediationRouter.post('/:id/schedule', async (req, res) => {
   const bodyErr = validateBody(req.body, { strings: ['windowId', 'limit', 'vmr_limit', 'hostname', 'orchestrator'], numbers: ['freeDiskMb'], booleans: ['force', 'connectivity', 'useAwx'], objects: ['extraVars'] });
-  if (bodyErr) return res.status(400).json({ error: bodyErr });
+  if (bodyErr) return res.status(400).json({ error: bodyErr, code: 'VALIDATION' });
   const found = await loadTask(req.params.id);
-  if (!found) return res.status(404).json({ error: 'Not found' });
+  if (!found) return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
   let { task, where } = found;
   const { windowId, force } = req.body;
   const group = await getDeviceGroup(task.deviceId);
@@ -671,7 +687,7 @@ remediationRouter.post('/:id/schedule', async (req, res) => {
     const failed = await updateTask(task.id, where, { status: 'failed', resultJson: { precheck: pre.checks, reason: 'precheck.failed', at: new Date().toISOString() } });
     await audit('remediation.precheck_failed', task.id, { checks: pre.checks });
     try { const d: any = await import('../integration/dispatcher.js'); await d.dispatch('remediation.precheck_failed', { task: failed, checks: pre.checks }); } catch {}
-    return res.status(423).json({ error: 'Precheck failed', checks: pre.checks, task: failed });
+    return res.status(423).json({ error: 'Precheck failed', code: 'PRECHECK_FAILED', checks: pre.checks, task: failed });
   }
   // Load real policies from DB (window check)
   let policies: any[] = [];
@@ -682,7 +698,7 @@ remediationRouter.post('/:id/schedule', async (req, res) => {
     } catch {
       // Real DB error (not fallback mode): fail closed with 503 instead of
       // treating it as no-policy-allowed (which would dispatch outside a window).
-      return res.status(503).json({ error: 'Policy store unavailable â€” cannot evaluate maintenance window' });
+      return res.status(503).json({ error: 'Policy store unavailable â€” cannot evaluate maintenance window', code: 'DB_UNAVAILABLE' });
     }
   } else {
     try { const pm: any = await import('../policy/routes.js'); policies = (pm.policies || []).filter((p: any) => p.type === 'maintenance_window'); } catch {}
@@ -690,7 +706,7 @@ remediationRouter.post('/:id/schedule', async (req, res) => {
   const win = findWindowForDevice(group, policies);
   const requestedWindow = windowId || 'immediate';
   if (requestedWindow !== 'immediate' && !force) {
-    if (!win.allowed) return res.status(423).json({ error: `Outside maintenance window for group ${group}`, nextWindow: win.nextWindow, task });
+    if (!win.allowed) return res.status(423).json({ error: `Outside maintenance window for group ${group}`, code: 'WINDOW_BLOCKED', nextWindow: win.nextWindow, task });
   }
   // --- Tier 3: change-freeze gate + window blast-radius cap ---
   if (!force) {
@@ -705,10 +721,10 @@ remediationRouter.post('/:id/schedule', async (req, res) => {
       const { isFrozen } = await import('../policy/freeze.js');
       const fr = isFrozen(new Date(), freezePols.map((p: any) => ({ id: p.id, type: p.type, enabled: p.enabled, configJson: parseJsonField(p.configJson) })), group);
       if (fr.frozen) {
-        return res.status(423).json({ error: `Change freeze active (${fr.reason}) — dispatch blocked for group ${group}`, task });
+        return res.status(423).json({ error: `Change freeze active (${fr.reason}) — dispatch blocked for group ${group}`, code: 'FROZEN', task });
       }
     } catch (freezeErr) {
-      console.warn('[remediation] freeze check failed', String(freezeErr).slice(0, 150));
+        warn('remediation freeze', freezeErr, 150);
     }
     // Blast-radius cap: maintenance_window policies may set maxAutoTasks;
     // refuse dispatching beyond that many tasks already handled in this window.
@@ -721,11 +737,11 @@ remediationRouter.post('/:id/schedule', async (req, res) => {
         });
         const { blastRadiusExceeded } = await import('../policy/freeze.js');
         if (blastRadiusExceeded(inWindowCount, maxAuto)) {
-          return res.status(429).json({ error: `Maintenance window blast-radius cap reached (${inWindowCount}/${maxAuto}) — remaining tasks wait for the next window`, task });
+          return res.status(429).json({ error: `Maintenance window blast-radius cap reached (${inWindowCount}/${maxAuto}) — remaining tasks wait for the next window`, code: 'BLAST_RADIUS', task });
         }
       }
     } catch (capErr) {
-      console.warn('[remediation] blast-radius check failed', String(capErr).slice(0, 150));
+        warn('remediation blast-radius', capErr, 150);
     }
   }
   const rollbackJson = task.rollbackJson || { preState: { ...task.paramsJson, snapshotAt: new Date().toISOString() }, note: 'pre-snapshot stored at dispatch' };
@@ -801,15 +817,15 @@ remediationRouter.post('/:id/schedule', async (req, res) => {
 
 remediationRouter.post('/:id/result', async (req, res) => {
   const bodyErr = validateBody(req.body, { strings: ['stdout', 'preHash', 'postHash', 'attestationSig'] });
-  if (bodyErr) return res.status(400).json({ error: bodyErr });
-  if (typeof req.body?.exitCode !== 'number' || !Number.isFinite(req.body.exitCode)) return res.status(400).json({ error: 'exitCode must be a finite number' });
+  if (bodyErr) return res.status(400).json({ error: bodyErr, code: 'VALIDATION' });
+  if (typeof req.body?.exitCode !== 'number' || !Number.isFinite(req.body.exitCode)) return res.status(400).json({ error: 'exitCode must be a finite number', code: 'VALIDATION' });
   // Attestation shape: devices hold RSA certs (not Ed25519 keys), so an agent
   // attestation can never be cryptographically verified here â€” accept only a
   // well-formed server-style sig or empty, and record provenance explicitly below.
   const rawSig: unknown = req.body?.attestationSig;
   const sentSig = typeof rawSig === 'string' ? rawSig : '';
   if (sentSig !== '' && !/^ed25519:[A-Za-z0-9_-]+$/.test(sentSig)) {
-    return res.status(400).json({ error: 'attestationSig must be empty or match /^ed25519:[A-Za-z0-9_-]+$/' });
+    return res.status(400).json({ error: 'attestationSig must be empty or match /^ed25519:[A-Za-z0-9_-]+$/', code: 'VALIDATION' });
   }
   // Agent self-update results: not remediation tasks (the gate already
   // identity-checked the device embedded in the id) â€” record the outcome in
@@ -821,7 +837,7 @@ remediationRouter.post('/:id/result', async (req, res) => {
     return res.json({ ok: true, kind: 'self_update' });
   }
   const found = await loadTask(req.params.id);
-  if (!found) return res.status(404).json({ error: 'Not found' });
+  if (!found) return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
   const { task, where } = found;
   const { exitCode, stdout, preHash, postHash, attestationSig } = req.body;
   // Correct preHash = sha256(JSON(preState)) â€” not action string (F05 fix)
@@ -875,7 +891,7 @@ remediationRouter.post('/:id/result', async (req, res) => {
       const { getRemediationBreaker } = await import('./breaker-instance.js');
       getRemediationBreaker().record(task.deviceId, task.action, status === 'success' ? 'success' : 'failed');
     } catch (bkErr) {
-      console.warn('[remediation] breaker record failed', String(bkErr).slice(0, 150));
+        warn('remediation breaker', bkErr, 150);
     }
   }
   // Auto-verify chain: verification compares the last scan's software rows, so
@@ -910,7 +926,7 @@ remediationRouter.post('/:id/result', async (req, res) => {
         await auditDevice({ afterUninstall: true, uninstallTask: task.id });
       }
     } catch (e) {
-      console.warn('[remediation] uninstall cleanup failed', String(e).slice(0, 200));
+      warn('remediation uninstall', e, 200);
     }
   }
   res.json({ task: updated });
@@ -918,25 +934,25 @@ remediationRouter.post('/:id/result', async (req, res) => {
 
 remediationRouter.post('/:id/rollback', async (req, res) => {
   const bodyErr = validateBody(req.body, { strings: ['reason'] });
-  if (bodyErr) return res.status(400).json({ error: bodyErr });
+  if (bodyErr) return res.status(400).json({ error: bodyErr, code: 'VALIDATION' });
   const found = await loadTask(req.params.id);
-  if (!found) return res.status(404).json({ error: 'Not found' });
+  if (!found) return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
   const { task, where } = found;
   // verified tasks are also rollbackable: the remediation succeeded and was proven,
   // but a rollback (revert to preState) remains a valid compensating action post-verification
   if (!['success','failed','dispatched','executing','verified'].includes(task.status)) {
-    return res.status(409).json({ error: `Cannot rollback from ${task.status}` });
+    return res.status(409).json({ error: `Cannot rollback from ${task.status}`, code: 'CONFLICT' });
   }
   const parsedRollback: any = parseJsonField(task.rollbackJson);
   const parsedParams: any = parseJsonField(task.paramsJson);
   if (!parsedRollback?.preState) {
-    return res.status(422).json({ error: 'No preState snapshot for rollback — cannot invert without baseline' });
+    return res.status(422).json({ error: 'No preState snapshot for rollback — cannot invert without baseline', code: 'PRECHECK_FAILED' });
   }
   // Some actions have no meaningful inverse: a reboot already happened, and a
   // snapshot IS the safety net (restoring it is a manual DR decision, not an
   // automated inverse task).
   if (task.action === 'system_reboot' || task.action === 'snapshot_create') {
-    return res.status(422).json({ error: `Action ${task.action} has no automated inverse — reboot completed / snapshot retained for manual restore` });
+    return res.status(422).json({ error: `Action ${task.action} has no automated inverse — reboot completed / snapshot retained for manual restore`, code: 'PRECHECK_FAILED' });
   }
   const pre = parsedRollback.preState;
   const rollbackJson = {
@@ -1031,9 +1047,9 @@ remediationRouter.post('/:id/rollback', async (req, res) => {
 // Uses semantic version compare via version.ts isVersionLess, handles fixedVersion, and software-removed case
 remediationRouter.post('/:id/verify', async (req, res) => {
   const found = await loadTask(req.params.id);
-  if (!found) return res.status(404).json({ error: 'Not found' });
+  if (!found) return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
   const { task, where } = found;
-  if (task.status !== 'success') return res.status(409).json({ error: `Cannot verify from ${task.status}, need success` });
+  if (task.status !== 'success') return res.status(409).json({ error: `Cannot verify from ${task.status}, need success`, code: 'CONFLICT' });
 
   let verified = false;
   let evidence: any = { checkedAt: new Date().toISOString(), taskId: task.id, method: 're-correlation' };
@@ -1225,7 +1241,7 @@ remediationRouter.post('/:id/verify', async (req, res) => {
       evidence.hashValid = true;
     }
   } catch (e) {
-    console.warn('[verify] evidence store failed', String(e).slice(0,120));
+    warn('verify evidence', e, 120);
   }
   audit(verified ? 'remediation.verified' : 'remediation.verify_failed', task.id, evidence);
   // ComplianceReport persistence on each verify (Task 8 F11 Â§22) + nightly cron in report/routes.ts

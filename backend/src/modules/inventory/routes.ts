@@ -196,9 +196,17 @@ const inventorySchema = z.object({
   }).optional(),
 });
 
-inventoryRouter.post('/:id/inventory', async (req, res) => {
-  const parsed = inventorySchema.safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: parsed.error.issues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; ') });
+// Extracted ingest core: the full inventory pipeline (software upsert,
+// alias-correlation, trivy ingest, resolvers, audits, auto-rem triggers) for
+// one device. Returns exactly what POST /:id/inventory returned inline
+// (null = unknown device, mapped to 404 by the route). Shared by the sync
+// request path below and the async ingest worker (worker/ingest-queue.js).
+// Pure extraction: no ingest semantics changed.
+export async function processInventoryJob(deviceId: string, body: any): Promise<any> {
+  // Local aliases keep the extracted body verbatim: it historically read
+  // req.params.id / parsed.data from the route closure.
+  const req = { params: { id: deviceId } } as any;
+  const parsed = { data: body } as any;
   const result = await withDb(async () => {
     const dev: any = await prisma.device.findUnique({ where: { id: req.params.id }, include: { agent: { select: { lastHeartbeat: true } } } });
     if (!dev) return null;
@@ -818,8 +826,34 @@ inventoryRouter.post('/:id/inventory', async (req, res) => {
     }
     return { accepted: true, device: dev, source: 'fallback' };
   });
-  if (!result) return res.status(404).json({ error: 'Device not found' });
-  res.json(result);
+  return result;
+}
+
+inventoryRouter.post('/:id/inventory', async (req, res) => {
+  const parsed = inventorySchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: parsed.error.issues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; ') });
+  // Sync path (tests + opt-in VMR_SYNC_INGEST=1): run the full ingest inline.
+  const syncIngest = process.env.VMR_SYNC_INGEST === '1' || process.env.NODE_ENV === 'test';
+  if (syncIngest) {
+    const result = await processInventoryJob(req.params.id, parsed.data);
+    if (!result) return res.status(404).json({ error: 'Device not found' });
+    return res.json(result);
+  }
+  // Async path: one cheap indexed existence check (404 preserved), then
+  // enqueue and ack fast. No ingest work happens in the request path.
+  const exists = await withDb(async () => {
+    const dev = await prisma.device.findUnique({ where: { id: req.params.id }, select: { id: true } });
+    return !!dev;
+  }, async () => {
+    await ensureFallbackSeeded();
+    return devices.some((d: any) => d.id === req.params.id);
+  });
+  if (!exists) return res.status(404).json({ error: 'Device not found' });
+  // Dynamic import: ingest-queue.js dynamically imports this module back to
+  // run jobs, so a static import here would be a module cycle.
+  const { enqueueIngestJob } = await import('../../worker/ingest-queue.js');
+  const jobId = await enqueueIngestJob(req.params.id, parsed.data);
+  return res.status(202).json({ accepted: true, jobId });
 });
 
 // Build agent commands: dispatched remediations + requested scans

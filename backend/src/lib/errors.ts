@@ -1,0 +1,123 @@
+// Error taxonomy: stable codes for the UI, logs, and future alerting.
+// Every API error body keeps the legacy { error: string } field so existing
+// clients and tests keep passing; code is purely additive. The global
+// errorHandler in middleware/errorHandler.ts returns { error }; bodies built
+// here match that shape and add code.
+
+// Stable error codes. Canonical HTTP status per code lives in
+// VmrError.CODE_STATUS below.
+export type ErrorCode =
+  | 'VALIDATION'
+  | 'AUTH_REQUIRED'
+  | 'FORBIDDEN'
+  | 'NOT_FOUND'
+  | 'CONFLICT'
+  | 'RATE_LIMITED'
+  | 'DEVICE_OFFLINE'
+  | 'PRECHECK_FAILED'
+  | 'WINDOW_BLOCKED'
+  | 'FROZEN'
+  | 'BREAKER_OPEN'
+  | 'BLAST_RADIUS'
+  | 'TIMEOUT'
+  | 'UPSTREAM_UNAVAILABLE'
+  | 'DB_UNAVAILABLE'
+  | 'INTERNAL';
+
+export class VmrError extends Error {
+  static CODE_STATUS: Record<ErrorCode, number> = {
+    VALIDATION: 400,
+    AUTH_REQUIRED: 401,
+    FORBIDDEN: 403,
+    NOT_FOUND: 404,
+    CONFLICT: 409,
+    RATE_LIMITED: 429,
+    DEVICE_OFFLINE: 422,
+    PRECHECK_FAILED: 422,
+    WINDOW_BLOCKED: 423,
+    FROZEN: 423,
+    BREAKER_OPEN: 503,
+    BLAST_RADIUS: 429,
+    TIMEOUT: 408,
+    UPSTREAM_UNAVAILABLE: 502,
+    DB_UNAVAILABLE: 503,
+    INTERNAL: 500,
+  };
+
+  code: ErrorCode;
+  status: number;
+  details?: unknown;
+
+  constructor(code: ErrorCode, message: string, details?: unknown) {
+    super(message);
+    this.name = 'VmrError';
+    this.code = code;
+    this.status = VmrError.CODE_STATUS[code];
+    if (details !== undefined) this.details = details;
+  }
+}
+
+// Minimal zod-error shape, duck-typed so callers can pass a ZodError without
+// importing zod here.
+interface ZodIssueLike {
+  path: Array<string | number>;
+  message: string;
+}
+
+function isZodError(e: unknown): e is { issues: ZodIssueLike[] } {
+  if (!e || typeof e !== 'object') return false;
+  return Array.isArray((e as { issues?: unknown }).issues);
+}
+
+// Same joining the remediation create route always used inline.
+function formatZodIssues(e: { issues: ZodIssueLike[] }): string {
+  return e.issues.map((i) => `${(i.path || []).join('.')}: ${i.message}`).join('; ');
+}
+
+// Map anything thrown into an HTTP status plus a legacy-compatible body.
+// VmrError keeps its code/status/message. Legacy { status, error } throws keep
+// their status/message and gain code INTERNAL. Zod errors become
+// VALIDATION/400 with the same joined message the routes built inline.
+// Anything else is INTERNAL/500 'Internal error', exactly what the old
+// catch blocks (res.status(e?.status || 500).json({ error: e?.error || ... }))
+// produced for non-conforming throws.
+export function toErrorBody(e: unknown): { status: number; body: { error: string; code: ErrorCode } } {
+  if (e instanceof VmrError) {
+    return { status: e.status, body: { error: e.message, code: e.code } };
+  }
+  if (isZodError(e)) {
+    return { status: 400, body: { error: formatZodIssues(e), code: 'VALIDATION' } };
+  }
+  if (e && typeof e === 'object') {
+    const legacy = e as { status?: unknown; error?: unknown };
+    if (typeof legacy.status === 'number' && typeof legacy.error === 'string') {
+      return { status: legacy.status, body: { error: legacy.error, code: 'INTERNAL' } };
+    }
+    if (typeof legacy.status === 'number') {
+      return { status: legacy.status, body: { error: 'Internal error', code: 'INTERNAL' } };
+    }
+  }
+  return { status: 500, body: { error: 'Internal error', code: 'INTERNAL' } };
+}
+
+// Single structured console.warn replacement for error logs.
+// Emits "[tag] message (code=...)" truncated to maxLen chars.
+export function warn(tag: string, err: unknown, maxLen = 200): void {
+  let message: string;
+  let code: string = 'INTERNAL';
+  if (err instanceof VmrError) {
+    message = err.message;
+    code = err.code;
+  } else if (err instanceof Error) {
+    message = err.message;
+  } else if (typeof err === 'string') {
+    message = err;
+  } else {
+    try {
+      message = String(JSON.stringify(err));
+    } catch {
+      message = String(err);
+    }
+  }
+  console.warn(`[${tag}] ${message.slice(0, maxLen)} (code=${code})`);
+}
