@@ -169,10 +169,16 @@ vulnRouter.get('/', async (req, res) => {
       // package-name search finds its findings even when the CVE text never
       // mentions the package (proven live: "django" returned 0 rows before
       // this — the CVE descriptions don't contain the word).
+      // Package/software name ALSO lives in evidenceJson (a string column on
+      // sqlite — a contains match is the supported operator there, mirroring
+      // the inventory scanner-absence resolver), and the device hostname via
+      // the device relation (live: searching a hostname returned 0 rows).
       where.OR = [
         { vulnerability: { cveId: { contains: String(q) } } },
         { vulnerability: { description: { contains: String(q) } } },
         { vulnerability: { aliases: { contains: String(q) } } },
+        { evidenceJson: { contains: String(q) } },
+        { device: { hostname: { contains: String(q) } } },
       ];
     }
     const [total, dbPage] = await Promise.all([
@@ -238,7 +244,10 @@ vulnRouter.get('/', async (req, res) => {
     }
     if (q) {
       const qq = String(q).toLowerCase();
-      filtered = filtered.filter(f => String(f.vulnerability.cveId).toLowerCase().includes(qq) || String(f.vulnerability.description || '').toLowerCase().includes(qq) || String(f.vulnerability.aliases || '').toLowerCase().includes(qq));
+      filtered = filtered.filter(f => String(f.vulnerability.cveId).toLowerCase().includes(qq) || String(f.vulnerability.description || '').toLowerCase().includes(qq) || String(f.vulnerability.aliases || '').toLowerCase().includes(qq)
+        || JSON.stringify((f as any).evidenceJson || '').toLowerCase().includes(qq)
+        || String((f as any).hostname || (f as any).device?.hostname || '').toLowerCase().includes(qq)
+        || String((f as any).deviceId || '').toLowerCase().includes(qq));
     }
     if (group) {
       filtered = filtered.filter(f => (f.device?.group === group) || (f.group === group));
@@ -277,11 +286,32 @@ vulnRouter.get('/:id', async (req, res) => {
   const data = await withDb(async () => {
     const f: any = await prisma.finding.findUnique({ where: { id: req.params.id }, include: { vulnerability: true, device: true } });
     if (!f) return null;
-    return { finding: { ...f, hostname: f.device?.hostname || f.deviceId, description: f.vulnerability?.description || '', firstSeen: f.firstSeen.toISOString(), lastSeen: f.lastSeen.toISOString(), slaDue: f.slaDue?.toISOString(), evidenceJson: parseJsonField(f.evidenceJson) }, source: 'db' };
+    // Linked remediation tasks for this finding (newest first). Empty array
+    // when none — the finding page renders its remediation history from this.
+    let linkedTasks: any[] = [];
+    try {
+      const rows: any[] = await prisma.remediationTask.findMany({
+        where: { findingId: req.params.id },
+        select: { id: true, status: true, action: true, updatedAt: true },
+        orderBy: { updatedAt: 'desc' },
+      });
+      linkedTasks = rows.map((t: any) => ({ id: t.id, status: t.status, action: t.action, updatedAt: t.updatedAt instanceof Date ? t.updatedAt.toISOString() : t.updatedAt }));
+    } catch { linkedTasks = []; }
+    return { finding: { ...f, hostname: f.device?.hostname || f.deviceId, description: f.vulnerability?.description || '', firstSeen: f.firstSeen.toISOString(), lastSeen: f.lastSeen.toISOString(), slaDue: f.slaDue?.toISOString(), evidenceJson: parseJsonField(f.evidenceJson), linkedTasks }, source: 'db' };
   }, async () => {
     const f = findings.find(x => x.id === req.params.id);
     if (!f) return null;
-    return { finding: f, source: 'fallback' };
+    // Memory fallback: same shape from the in-memory task store, else [].
+    let linkedTasks: any[] = [];
+    try {
+      const remMod: any = await import('../remediation/routes.js');
+      const mem: any[] = (remMod.remediationRouter as any)?.memoryTasks || [];
+      linkedTasks = mem
+        .filter((t: any) => t.findingId === req.params.id)
+        .map((t: any) => ({ id: t.id, status: t.status, action: t.action, updatedAt: t.updatedAt instanceof Date ? t.updatedAt.toISOString() : t.updatedAt }))
+        .sort((a: any, b: any) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
+    } catch { linkedTasks = []; }
+    return { finding: { ...f, linkedTasks }, source: 'fallback' };
   });
   if (!data) return res.status(404).json({ error: 'Not found' });
   res.json(data);

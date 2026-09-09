@@ -134,6 +134,7 @@ export default function DevicePage() {
     } catch {}
   }
   const [reloadKey, setReloadKey] = useState(0);
+  const [rescanLoading, setRescanLoading] = useState(false);
   const [remFindingId, setRemFindingId] = useState("");
   const [rollbackOpen, setRollbackOpen] = useState(false);
   const [rollbackReason, setRollbackReason] = useState("operator rollback");
@@ -296,6 +297,7 @@ export default function DevicePage() {
 
   async function handleRescan() {
     const t = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
+    setRescanLoading(true);
     try {
       const res = await fetch(`${API}/scans/trigger`, {
         method: "POST",
@@ -310,6 +312,7 @@ export default function DevicePage() {
     } catch (e: any) {
       setStatusMsg(`Rescan error: ${String(e).slice(0, 80)}`);
     }
+    setRescanLoading(false);
   }
 
   // Remediation target: operator picks which finding (dropdown, default first).
@@ -491,14 +494,14 @@ export default function DevicePage() {
         actions={
           <div className="flex items-center gap-2 flex-wrap">
             {canApprove ? (
-              <Button variant="secondary" onClick={handleRescan}>
-                <Radar size={14} className="shrink-0" />Rescan
+              <Button variant="secondary" onClick={handleRescan} loading={rescanLoading}>
+                <Radar size={14} className="shrink-0" />Rescan now
               </Button>
             ) : (
               <Tooltip>
                 <Tooltip.Trigger>
                   <span className="inline-flex">
-                    <Button variant="secondary" disabled><Radar size={14} className="shrink-0" />Rescan</Button>
+                    <Button variant="secondary" disabled><Radar size={14} className="shrink-0" />Rescan now</Button>
                   </span>
                 </Tooltip.Trigger>
                 <Tooltip.Content>Requires Operator+</Tooltip.Content>
@@ -588,6 +591,22 @@ export default function DevicePage() {
       />
       <Content>
         {loadError && <div className="mb-3"><ErrorState message={loadError} onRetry={() => setReloadKey((k) => k + 1)} /></div>}
+        {/* Pending-reboot signal from the device payload (graceful when the
+            backend doesn't send it — nothing renders). Device detail only. */}
+        {d?.pendingReboot?.flag ? (
+          <Alert status="warning">
+            <Alert.Indicator />
+            <Alert.Content>
+              <Alert.Title className="text-xs font-semibold">Pending reboot</Alert.Title>
+              <Alert.Description className="text-xs">
+                This host reported that a reboot is required
+                {typeof d.pendingReboot.reason === "string" && d.pendingReboot.reason ? ` — ${d.pendingReboot.reason}` : " (for example, staged updates)"}
+                {d.pendingReboot.since && !Number.isNaN(new Date(d.pendingReboot.since).getTime()) ? ` · since ${new Date(d.pendingReboot.since).toLocaleString()}` : ""}.
+                Schedule one with the Reboot action above.
+              </Alert.Description>
+            </Alert.Content>
+          </Alert>
+        ) : null}
 
         {/* Identity + vendor support side by side: the two summary cards share
             one row on wide screens and stack on narrow ones. */}
@@ -709,7 +728,7 @@ export default function DevicePage() {
                   <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Search CVE</Label>
                   <SearchField.Group>
                     <SearchField.SearchIcon />
-                    <SearchField.Input placeholder="CVE-2024-3094 or keyword" className="mono text-xs" />
+                    <SearchField.Input placeholder="CVE ID or description keyword" className="mono text-xs" />
                     <SearchField.ClearButton />
                   </SearchField.Group>
                 </SearchField>

@@ -62,6 +62,72 @@ function fallbackLifecyclePayload(d: any): any {
   return { state: 'unknown', daysSinceEol: null, osBuild: d?.osBuild ?? null, exception: null };
 }
 
+// Pending-reboot derivation: the LATEST task result for the device decides.
+// A latest result with exitCode 3010 / rebootRequired=true means the agent
+// installed something that still needs a restart; any newer non-reboot
+// result (or no result at all) clears it — absent reboot evidence the flag
+// is false. Shape: { flag, since, source }.
+function emptyPendingReboot(): { flag: boolean; since: string | null; source: any } {
+  return { flag: false, since: null, source: null };
+}
+
+function pendingRebootFromTasks(newestFirst: any[]): { flag: boolean; since: string | null; source: any } {
+  const withResult = (newestFirst || [])
+    .map((t: any) => {
+      let rj: any = {};
+      try { rj = typeof t.resultJson === 'string' ? JSON.parse(t.resultJson) : (t.resultJson || {}); } catch { rj = {}; }
+      return { t, rj };
+    })
+    .filter((x: any) => x.rj && (x.rj.exitCode !== undefined || x.rj.rebootRequired !== undefined));
+  if (!withResult.length) return emptyPendingReboot();
+  const latest = withResult[0];
+  const exit = Number(latest.rj.exitCode);
+  if (!(exit === 3010 || latest.rj.rebootRequired === true)) return emptyPendingReboot();
+  const updatedAt = latest.t.updatedAt instanceof Date ? latest.t.updatedAt.toISOString() : latest.t.updatedAt;
+  return {
+    flag: true,
+    since: updatedAt || null,
+    source: { taskId: latest.t.id, action: latest.t.action, exitCode: Number.isFinite(exit) ? exit : null },
+  };
+}
+
+async function pendingRebootForDevices(deviceIds: string[]): Promise<Map<string, { flag: boolean; since: string | null; source: any }>> {
+  const map = new Map<string, { flag: boolean; since: string | null; source: any }>();
+  for (const id of deviceIds) map.set(id, emptyPendingReboot());
+  if (!deviceIds.length) return map;
+  if (await isDbAvailable()) {
+    try {
+      const rows: any[] = await prisma.remediationTask.findMany({
+        where: { deviceId: { in: deviceIds } },
+        select: { id: true, deviceId: true, action: true, updatedAt: true, resultJson: true },
+        orderBy: { updatedAt: 'desc' },
+      });
+      const byDevice = new Map<string, any[]>();
+      for (const r of rows) {
+        if (!byDevice.has(r.deviceId)) byDevice.set(r.deviceId, []);
+        byDevice.get(r.deviceId)!.push(r);
+      }
+      for (const [id, tasks] of byDevice) map.set(id, pendingRebootFromTasks(tasks));
+      return map;
+    } catch { /* fall through to the memory store */ }
+  }
+  try {
+    const remMod: any = await import('../remediation/routes.js');
+    const mem: any[] = (remMod.remediationRouter as any)?.memoryTasks || [];
+    const byDevice = new Map<string, any[]>();
+    for (const t of mem) {
+      if (!deviceIds.includes(t.deviceId)) continue;
+      if (!byDevice.has(t.deviceId)) byDevice.set(t.deviceId, []);
+      byDevice.get(t.deviceId)!.push(t);
+    }
+    for (const [id, tasks] of byDevice) {
+      tasks.sort((a: any, b: any) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
+      map.set(id, pendingRebootFromTasks(tasks));
+    }
+  } catch {}
+  return map;
+}
+
 // Remove a device from the in-memory fallback store (used when the DB is down
 // and by the remediation result hook after a confirmed agent uninstall).
 export async function deleteFallbackDevice(deviceId: string): Promise<{ deleted: boolean; softwareRemoved: number }> {
@@ -116,6 +182,8 @@ inventoryRouter.get('/', async (req, res) => {
     const tenantIdForLifecycle = tenant?.id;
     const excRows: any[] = await prisma.eolException.findMany({ where: tenantIdForLifecycle ? { tenantId: tenantIdForLifecycle } : {} });
     const excByDevice = new Map(excRows.map((e: any) => [e.deviceId, e]));
+    // Pending-reboot flags: one batched task query for all listed devices.
+    const rebootByDevice = await pendingRebootForDevices(devs.map((d: any) => d.id));
     // Compute online/offline: agent lastHeartbeat within 5 minutes = online
     const now = Date.now();
     const devicesWithStatus = devs.map((d: any) => {
@@ -129,6 +197,7 @@ inventoryRouter.get('/', async (req, res) => {
         lastHeartbeat: d.agent?.lastHeartbeat?.toISOString() || null,
         heartbeatAgeSeconds: hb ? Math.round(ageMs / 1000) : null,
         lifecycle: deviceLifecyclePayload(d, excByDevice.get(d.id) || null),
+        pendingReboot: rebootByDevice.get(d.id) || emptyPendingReboot(),
       };
     });
     const onlineCount = devicesWithStatus.filter((d: any) => d.online).length;

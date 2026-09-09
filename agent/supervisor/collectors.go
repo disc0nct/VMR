@@ -7,12 +7,15 @@ package main
 import (
 	"bufio"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 )
@@ -43,6 +46,10 @@ func collectInventoryNative() map[string]interface{} {
 		collectors["services"] = linuxServices()
 		collectors["certs"] = certsCollector()
 		collectors["cis"] = cisCollector()
+		// New structured collector (additive): pending-reboot signals.
+		// Unknown to the current backend schema (stripped on ingest, no 400)
+		// — documented for the next backend rev; software rows above land today.
+		collectors["pendingReboot"] = pendingRebootCollector()
 	case "windows":
 		result["os"] = "Windows"
 		result["osVersion"] = winOSVersion()
@@ -52,6 +59,15 @@ func collectInventoryNative() map[string]interface{} {
 		collectors["services"] = winServices()
 		collectors["certs"] = certsCollector()
 		collectors["cis"] = cisCollector()
+		// New structured collectors (additive): KB detail + pending-reboot.
+		// KBs are ALSO merged into collectors.software as vendor=windows-kb
+		// rows (see winPackages) so the current backend ingests them today;
+		// the rich hotfixes/pendingReboot objects are forward-compatible
+		// (stripped by the current zod schema, never a 400).
+		if hf := winHotfixDetails(); len(hf) > 0 {
+			collectors["hotfixes"] = hf
+		}
+		collectors["pendingReboot"] = pendingRebootCollector()
 	}
 	result["collectors"] = collectors
 	return result
@@ -194,19 +210,26 @@ func linuxPackages() []map[string]string {
 	var pkgs []map[string]string
 	// Debian/Ubuntu: parse /var/lib/dpkg/status (fast, no subprocess)
 	if data, err := os.ReadFile("/var/lib/dpkg/status"); err == nil {
-		return parseDpkgStatus(string(data))
-	}
-	// RHEL/CentOS: rpm -qa
-	out, err := exec.Command("rpm", "-qa", "--queryformat", "%{NAME}\t%{VERSION}\n").Output()
-	if err == nil {
-		for _, line := range strings.Split(string(out), "\n") {
-			parts := strings.SplitN(line, "\t", 2)
-			if len(parts) == 2 {
-				pkgs = append(pkgs, map[string]string{"name": parts[0], "version": parts[1], "vendor": "rpm"})
+		pkgs = append(pkgs, parseDpkgStatus(string(data))...)
+	} else {
+		// RHEL/CentOS: rpm -qa (only when dpkg status is absent)
+		out, err := exec.Command("rpm", "-qa", "--queryformat", "%{NAME}\t%{VERSION}\n").Output()
+		if err == nil {
+			for _, line := range strings.Split(string(out), "\n") {
+				parts := strings.SplitN(line, "\t", 2)
+				if len(parts) == 2 {
+					pkgs = append(pkgs, map[string]string{"name": parts[0], "version": parts[1], "vendor": "rpm"})
+				}
 			}
 		}
 	}
-	return pkgs
+	// Additive language-ecosystem inventory (fail-soft: absent tools yield nil).
+	// vendor is free-form in the backend Software model, so "pip"/"npm" land
+	// today with no migration. Canonical names only (never paths) so the
+	// server's exact-name-first matcher (pickSoftwareRow) keeps working.
+	pkgs = append(pkgs, pipPackages()...)
+	pkgs = append(pkgs, npmPackages()...)
+	return normalizeSoftwareRows(pkgs)
 }
 
 func linuxPorts() []map[string]string {
@@ -351,15 +374,43 @@ func winPackages() []map[string]string {
 					version = strings.TrimSpace(parts[1])
 				}
 			} else if line == "" && name != "" {
-				if !seen[name] {
-					seen[name] = true
+				if !seen[strings.ToLower(name)] {
+					seen[strings.ToLower(name)] = true
 					pkgs = append(pkgs, map[string]string{"name": name, "version": version, "vendor": "windows"})
 				}
 				name, version = "", ""
 			}
 		}
+		// Trailing entry without a blank-line terminator (reg output trunc).
+		if name != "" && !seen[strings.ToLower(name)] {
+			seen[strings.ToLower(name)] = true
+			pkgs = append(pkgs, map[string]string{"name": name, "version": version, "vendor": "windows"})
+		}
 	}
-	return pkgs
+	// Additive only: existing registry rows above are untouched. Language
+	// ecosystems (fail-soft) and the wmic/Get-HotFix/CBS cross-check below
+	// append vendor-tagged rows deduped by lowercase name.
+	for _, p := range pipPackages() {
+		if !seen[strings.ToLower(p["name"])] {
+			seen[strings.ToLower(p["name"])] = true
+			pkgs = append(pkgs, p)
+		}
+	}
+	for _, p := range npmPackages() {
+		if !seen[strings.ToLower(p["name"])] {
+			seen[strings.ToLower(p["name"])] = true
+			pkgs = append(pkgs, p)
+		}
+	}
+	if kbRows, _ := winHotfixSoftware(); len(kbRows) > 0 {
+		for _, kb := range kbRows {
+			if !seen[strings.ToLower(kb["name"])] {
+				seen[strings.ToLower(kb["name"])] = true
+				pkgs = append(pkgs, kb)
+			}
+		}
+	}
+	return normalizeSoftwareRows(pkgs)
 }
 
 func winPorts() []map[string]string {
@@ -419,6 +470,667 @@ func winServices() []map[string]string {
 		}
 	}
 	return svcs
+}
+
+// --- Language-ecosystem software inventory (pip/npm, additive, fail-soft) ---
+// Every collector here logs + returns nil when its tool is absent — inventory
+// must never fail because pip/npm is missing. Rows reuse the backend Software
+// model as-is (name/version/vendor, no migration): vendor is free-form so
+// "pip"/"npm" land today, and canonical bare names (never paths) satisfy the
+// server's exact-name-first matcher (pickSoftwareRow).
+
+// parsePipFreeze parses `pip freeze [--all]` output into vendor=pip rows.
+// Skips comments, options (-e/--...), editable installs, URLs and paths so
+// only canonical names (e.g. urllib3, not ./pkg or git+https://...) are
+// emitted. Pure helper so it is unit-testable.
+func parsePipFreeze(data string) []map[string]string {
+	var out []map[string]string
+	seen := map[string]bool{}
+	for _, raw := range strings.Split(data, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "-") {
+			continue
+		}
+		// PEP 508 direct reference: "name @ file:///..." / "name @ https://..."
+		if idx := strings.Index(line, " @ "); idx > 0 {
+			name := strings.TrimSpace(line[:idx])
+			if i := strings.Index(name, "["); i >= 0 {
+				name = strings.TrimSpace(name[:i])
+			}
+			if name == "" || strings.ContainsAny(name, "/\\: \t") {
+				continue
+			}
+			if key := strings.ToLower(name); !seen[key] {
+				seen[key] = true
+				out = append(out, map[string]string{"name": name, "version": "0", "vendor": "pip"})
+			}
+			continue
+		}
+		if idx := strings.Index(line, "=="); idx > 0 {
+			name := strings.TrimSpace(line[:idx])
+			ver := strings.TrimSpace(line[idx+2:])
+			// Strip environment markers ("urllib3==1.26.18; python_version>'2.7'").
+			if i := strings.Index(ver, ";"); i >= 0 {
+				ver = strings.TrimSpace(ver[:i])
+			}
+			// Strip extras ("requests[security]==2.31.0" -> "requests").
+			if i := strings.Index(name, "["); i >= 0 {
+				name = strings.TrimSpace(name[:i])
+			}
+			// Never emit paths/URLs as names (exact-name-first requirement).
+			if name == "" || ver == "" || strings.ContainsAny(name, "/\\: \t@") {
+				continue
+			}
+			if key := strings.ToLower(name); !seen[key] {
+				seen[key] = true
+				out = append(out, map[string]string{"name": name, "version": ver, "vendor": "pip"})
+			}
+			continue
+		}
+		// Anything else (bare tokens without ==): only accept clean bare names,
+		// never paths — otherwise skip.
+		if strings.ContainsAny(line, "/\\: \t@") {
+			continue
+		}
+		if key := strings.ToLower(line); !seen[key] {
+			seen[key] = true
+			out = append(out, map[string]string{"name": line, "version": "0", "vendor": "pip"})
+		}
+	}
+	return out
+}
+
+// pipFreezeFrom runs one interpreter's freeze query (fail-soft: nil on error).
+func pipFreezeFrom(bin string, args ...string) []map[string]string {
+	out, code := runCmd(30*time.Second, bin, args...)
+	if code != 0 || strings.TrimSpace(out) == "" {
+		return nil
+	}
+	return parsePipFreeze(out)
+}
+
+// pipPackages collects `pip freeze` from every interpreter present
+// (python3/python via -m pip, pip3/pip directly), deduped by lowercase name.
+func pipPackages() []map[string]string {
+	var out []map[string]string
+	seen := map[string]bool{}
+	collect := func(rows []map[string]string) {
+		for _, r := range rows {
+			if key := strings.ToLower(r["name"]); key != "" && !seen[key] {
+				seen[key] = true
+				out = append(out, r)
+			}
+		}
+	}
+	if _, err := exec.LookPath("pip3"); err == nil {
+		collect(pipFreezeFrom("pip3", "freeze", "--all"))
+	}
+	if _, err := exec.LookPath("pip"); err == nil {
+		collect(pipFreezeFrom("pip", "freeze", "--all"))
+	}
+	if _, err := exec.LookPath("python3"); err == nil {
+		collect(pipFreezeFrom("python3", "-m", "pip", "freeze", "--all"))
+	}
+	if _, err := exec.LookPath("python"); err == nil {
+		collect(pipFreezeFrom("python", "-m", "pip", "freeze", "--all"))
+	}
+	if len(out) == 0 {
+		log.Printf("pip inventory: no interpreter present (tried pip3/pip/python3/python) — skipping")
+	}
+	return out
+}
+
+// parseNpmLsJson parses `npm ls -g --depth=0 --json` output into vendor=npm
+// rows. Accepts the standard {"dependencies": {"name": {"version": "x"}}}
+// shape; returns nil on malformed/empty input (fail-soft). Sorted by name for
+// deterministic payloads. Pure helper so it is unit-testable.
+func parseNpmLsJson(data string) []map[string]string {
+	trimmed := strings.TrimSpace(data)
+	if trimmed == "" {
+		return nil
+	}
+	var parsed struct {
+		Dependencies map[string]struct {
+			Version string `json:"version"`
+		} `json:"dependencies"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+		return nil
+	}
+	if len(parsed.Dependencies) == 0 {
+		return nil
+	}
+	var out []map[string]string
+	for name, d := range parsed.Dependencies {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		ver := strings.TrimSpace(d.Version)
+		if ver == "" {
+			ver = "0"
+		}
+		out = append(out, map[string]string{"name": name, "version": ver, "vendor": "npm"})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i]["name"] < out[j]["name"] })
+	return out
+}
+
+// npmPackages collects `npm ls -g --depth=0 --json` globals (fail-soft).
+func npmPackages() []map[string]string {
+	if _, err := exec.LookPath("npm"); err != nil {
+		log.Printf("npm inventory: npm not on PATH — skipping")
+		return nil
+	}
+	out, _ := runCmd(60*time.Second, "npm", "ls", "-g", "--depth=0", "--json")
+	// npm exits non-zero for extraneous/peer problems while still printing
+	// valid JSON — parse whenever the body looks like JSON.
+	rows := parseNpmLsJson(out)
+	if rows == nil && strings.TrimSpace(out) != "" {
+		log.Printf("npm inventory: unparseable output (%d bytes) — skipping", len(out))
+	}
+	return rows
+}
+
+// --- Windows hotfix cross-check (additive, fail-soft) ---
+// The registry Uninstall inventory (winPackages) only sees a thin KB subset.
+// wmic qfe + Get-HotFix see cumulative updates; CBS package enumeration sees
+// servicing-stack payloads. All three are cross-checked and merged, deduped by
+// KB number. Rows reuse Software as vendor=windows-kb (name=KBxxxxxxx,
+// version=installedOn or "0"); rich title/installedOn live in the separate
+// collectors.hotfixes detail objects (forward-compatible new field).
+
+var kbNumberRe = regexp.MustCompile(`(?i)KB\s*:?\s*(\d{6,8})`)
+
+// normalizeKbId canonicalizes "KB5040442" / "kb:5040442" / "5040442" to
+// "KB5040442" (upper-KB + digits). Pure helper so it is unit-testable.
+func normalizeKbId(s string) (string, bool) {
+	m := kbNumberRe.FindStringSubmatch(s)
+	if len(m) < 2 {
+		return "", false
+	}
+	return "KB" + m[1], true
+}
+
+// parseCbsPackageKb extracts the KB number from a CBS/DISM package identity
+// ("Package_for_KB5040442~31bf3856ad364e35~amd64~~10.0.1.0" -> "KB5040442").
+// Pure helper so it is unit-testable.
+func parseCbsPackageKb(s string) (string, bool) {
+	return normalizeKbId(s)
+}
+
+// parseWmicQfeCsv parses `wmic qfe ... /format:csv` output. The header row
+// names the columns (Node,Description,HotFixID,InstalledOn,...); column order
+// varies by query so indexes resolve from the header. Returns software rows
+// (name=KB, version=installedOn|0, vendor=windows-kb) plus detail objects
+// {kb,title,installedOn,source:"wmic"}. Pure helper so it is unit-testable.
+func parseWmicQfeCsv(data string) ([]map[string]string, []map[string]interface{}) {
+	var rows []map[string]string
+	var details []map[string]interface{}
+	lines := strings.Split(strings.TrimSpace(data), "\n")
+	if len(lines) < 2 {
+		return nil, nil
+	}
+	headerIdx := -1
+	var cols []string
+	for i, ln := range lines {
+		if strings.Contains(strings.ToLower(ln), "hotfixid") {
+			headerIdx = i
+			cols = strings.Split(ln, ",")
+			for j := range cols {
+				cols[j] = strings.ToLower(strings.TrimSpace(cols[j]))
+			}
+			break
+		}
+	}
+	if headerIdx < 0 {
+		return nil, nil
+	}
+	kbCol, descCol, dateCol := -1, -1, -1
+	for i, c := range cols {
+		switch c {
+		case "hotfixid":
+			kbCol = i
+		case "description":
+			descCol = i
+		case "installedon":
+			dateCol = i
+		}
+	}
+	if kbCol < 0 {
+		return nil, nil
+	}
+	seen := map[string]bool{}
+	for _, ln := range lines[headerIdx+1:] {
+		ln = strings.TrimSpace(ln)
+		if ln == "" {
+			continue
+		}
+		fields := strings.Split(ln, ",")
+		if kbCol >= len(fields) {
+			continue
+		}
+		kb, ok := normalizeKbId(strings.TrimSpace(fields[kbCol]))
+		if !ok || seen[kb] {
+			continue
+		}
+		seen[kb] = true
+		title, installedOn := "", ""
+		if descCol >= 0 && descCol < len(fields) {
+			title = strings.TrimSpace(fields[descCol])
+		}
+		if dateCol >= 0 && dateCol < len(fields) {
+			installedOn = strings.TrimSpace(fields[dateCol])
+		}
+		ver := installedOn
+		if ver == "" {
+			ver = "0"
+		}
+		rows = append(rows, map[string]string{"name": kb, "version": ver, "vendor": "windows-kb"})
+		details = append(details, map[string]interface{}{"kb": kb, "title": title, "installedOn": installedOn, "source": "wmic"})
+	}
+	return rows, details
+}
+
+// parseGetHotFixJson parses
+// `Get-HotFix | Select HotFixID,Description,InstalledOn | ConvertTo-Json`
+// output (array or single object). When the host predates ConvertTo-Json
+// (PS 2.0) the output degrades to `@{HotFixID=...; ...}` lines — those are
+// parsed line-wise into the same real objects (never stored as strings).
+// Pure helper so it is unit-testable.
+func parseGetHotFixJson(data string) ([]map[string]string, []map[string]interface{}) {
+	trimmed := strings.TrimSpace(data)
+	if trimmed == "" {
+		return nil, nil
+	}
+	// Fast path: real JSON (array or single object).
+	var arr []map[string]string
+	if err := json.Unmarshal([]byte(trimmed), &arr); err == nil && len(arr) > 0 {
+		r, d := hotfixRowsFromParsed(arr)
+		return r, d
+	}
+	var single map[string]string
+	if err := json.Unmarshal([]byte(trimmed), &single); err == nil && len(single) > 0 {
+		// Single object (or a JSON string scalar that decoded oddly) — only
+		// accept when it actually carries a HotFixID-ish key.
+		hasID := false
+		for k := range single {
+			if strings.EqualFold(k, "HotFixID") {
+				hasID = true
+				break
+			}
+		}
+		if hasID {
+			r, d := hotfixRowsFromParsed([]map[string]string{single})
+			return r, d
+		}
+	}
+	// Fallback: PowerShell hashtable-string lines (one @{...} per line/object).
+	var rows []map[string]string
+	var details []map[string]interface{}
+	seen := map[string]bool{}
+	for _, ln := range strings.Split(trimmed, "\n") {
+		ln = strings.TrimSpace(ln)
+		if ln == "" {
+			continue
+		}
+		// A line may embed the hashtable inside table noise — extract braces.
+		candidate := ln
+		if i := strings.Index(ln, "@{"); i >= 0 {
+			candidate = ln[i:]
+		}
+		m, ok := parsePowerShellHashtable(candidate)
+		if !ok {
+			continue
+		}
+		lower := map[string]string{}
+		for k, v := range m {
+			lower[strings.ToLower(k)] = v
+		}
+		kb, ok := normalizeKbId(lower["hotfixid"])
+		if !ok || seen[kb] {
+			continue
+		}
+		seen[kb] = true
+		installedOn := lower["installedon"]
+		ver := installedOn
+		if ver == "" {
+			ver = "0"
+		}
+		rows = append(rows, map[string]string{"name": kb, "version": ver, "vendor": "windows-kb"})
+		details = append(details, map[string]interface{}{"kb": kb, "title": lower["description"], "installedOn": installedOn, "source": "hotfix"})
+	}
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	return rows, details
+}
+
+// hotfixField case-insensitively fetches a key from a decoded JSON object.
+func hotfixField(m map[string]string, key string) string {
+	for k, v := range m {
+		if strings.EqualFold(k, key) {
+			return v
+		}
+	}
+	return ""
+}
+
+func hotfixRowsFromParsed(maps []map[string]string) ([]map[string]string, []map[string]interface{}) {
+	var rows []map[string]string
+	var details []map[string]interface{}
+	seen := map[string]bool{}
+	for _, h := range maps {
+		kb, ok := normalizeKbId(hotfixField(h, "HotFixID"))
+		if !ok || seen[kb] {
+			continue
+		}
+		seen[kb] = true
+		installedOn := strings.TrimSpace(hotfixField(h, "InstalledOn"))
+		ver := installedOn
+		if ver == "" {
+			ver = "0"
+		}
+		rows = append(rows, map[string]string{"name": kb, "version": ver, "vendor": "windows-kb"})
+		details = append(details, map[string]interface{}{"kb": kb, "title": strings.TrimSpace(hotfixField(h, "Description")), "installedOn": installedOn, "source": "hotfix"})
+	}
+	return rows, details
+}
+
+// cbsKbNames enumerates CBS servicing package identities via the registry
+// (cheap, offline) and extracts KB numbers. Fail-soft: nil when the key is
+// absent (non-Windows test hosts, ancient builds).
+func cbsKbNames() ([]map[string]string, []map[string]interface{}) {
+	out, code := runCmd(30*time.Second, "reg", "query", `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\Packages`)
+	if code != 0 || strings.TrimSpace(out) == "" {
+		return nil, nil
+	}
+	var rows []map[string]string
+	var details []map[string]interface{}
+	seen := map[string]bool{}
+	for _, ln := range strings.Split(out, "\n") {
+		kb, ok := parseCbsPackageKb(ln)
+		if !ok || seen[kb] {
+			continue
+		}
+		seen[kb] = true
+		rows = append(rows, map[string]string{"name": kb, "version": "0", "vendor": "windows-kb"})
+		details = append(details, map[string]interface{}{"kb": kb, "title": "", "installedOn": "", "source": "cbs"})
+	}
+	return rows, details
+}
+
+// winHotfixSoftware cross-checks wmic qfe, Get-HotFix JSON and CBS packages,
+// merging deduped software rows + detail objects. Additive only; every source
+// fails soft (absent tool => that source contributes nothing).
+func winHotfixSoftware() ([]map[string]string, []map[string]interface{}) {
+	var rows []map[string]string
+	var details []map[string]interface{}
+	seen := map[string]bool{}
+	merge := func(r []map[string]string, d []map[string]interface{}) {
+		for _, row := range r {
+			if key := strings.ToLower(row["name"]); key != "" && !seen[key] {
+				seen[key] = true
+				rows = append(rows, row)
+			}
+		}
+		details = append(details, d...)
+	}
+	if _, err := exec.LookPath("wmic"); err == nil {
+		out, _ := runCmd(60*time.Second, "wmic", "qfe", "get", "HotFixID,Description,InstalledOn", "/format:csv")
+		if strings.TrimSpace(out) != "" {
+			r, d := parseWmicQfeCsv(out)
+			merge(r, d)
+		}
+	} else {
+		log.Printf("hotfix inventory: wmic not present — skipping wmic source")
+	}
+	out, _ := runCmd(60*time.Second, "powershell", "-NoProfile", "-Command",
+		"Get-HotFix | Select-Object HotFixID,Description,InstalledOn | ConvertTo-Json -Depth 2")
+	if strings.TrimSpace(out) != "" {
+		r, d := parseGetHotFixJson(out)
+		merge(r, d)
+	} else {
+		log.Printf("hotfix inventory: Get-HotFix produced no output — skipping")
+	}
+	if r, d := cbsKbNames(); len(r) > 0 {
+		merge(r, d)
+	}
+	return rows, details
+}
+
+// winHotfixDetails returns the rich hotfix objects for collectors.hotfixes
+// (kb/title/installedOn/source). Nil when nothing was found — the caller omits
+// the field. Shares winHotfixSoftware so the software rows and details agree.
+func winHotfixDetails() []map[string]interface{} {
+	_, details := winHotfixSoftware()
+	// Cap: cumulative-update hosts stay small (<100), but bound anyway.
+	if len(details) > 500 {
+		details = details[:500]
+	}
+	return details
+}
+
+// --- Pending-reboot signals (additive, fail-soft) ---
+// Shape (collectors.pendingReboot, NEW field documented for the next backend
+// rev; stripped by the current zod schema, never a 400):
+//
+//	{"pending": bool, "reasons": ["..."], "details": {...}}
+//
+// Linux details: {"file": "/var/run/reboot-required", "packages": [...]}
+// Windows details: {"cbsRebootPending": bool, "wuauRebootRequired": bool,
+// "pendingFileRename": bool} — one reg query per key, exit 0 == signal present.
+
+// parseRebootRequiredPkgs parses /var/run/reboot-required.pkgs (one package
+// per line) into a capped list. Pure helper so it is unit-testable.
+func parseRebootRequiredPkgs(data string) []string {
+	var out []string
+	for _, ln := range strings.Split(data, "\n") {
+		ln = strings.TrimSpace(ln)
+		if ln == "" || strings.HasPrefix(ln, "#") {
+			continue
+		}
+		out = append(out, ln)
+		if len(out) >= 100 {
+			break
+		}
+	}
+	return out
+}
+
+// pendingRebootResult builds the canonical pendingReboot object. Pure helper.
+func pendingRebootResult(pending bool, reasons []string, details map[string]interface{}) map[string]interface{} {
+	if reasons == nil {
+		reasons = []string{}
+	}
+	if details == nil {
+		details = map[string]interface{}{}
+	}
+	return map[string]interface{}{"pending": pending, "reasons": reasons, "details": details}
+}
+
+func linuxPendingReboot() map[string]interface{} {
+	for _, f := range []string{"/var/run/reboot-required", "/run/reboot-required"} {
+		if _, err := os.Stat(f); err == nil {
+			var pkgs []string
+			for _, pf := range []string{"/var/run/reboot-required.pkgs", "/run/reboot-required.pkgs"} {
+				if data, err := os.ReadFile(pf); err == nil {
+					pkgs = parseRebootRequiredPkgs(string(data))
+					break
+				}
+			}
+			if pkgs == nil {
+				pkgs = []string{}
+			}
+			return pendingRebootResult(true, []string{"reboot-required"},
+				map[string]interface{}{"file": f, "packages": pkgs})
+		}
+	}
+	return pendingRebootResult(false, []string{}, map[string]interface{}{})
+}
+
+// regKeyPresent reports whether `reg query <key> [/v <value>]` exits 0
+// (key/value present). Fail-soft: any error means absent, never fatal.
+func regKeyPresent(key string, valueArgs ...string) bool {
+	args := append([]string{"query", key}, valueArgs...)
+	_, code := runCmd(10*time.Second, "reg", args...)
+	return code == 0
+}
+
+func windowsPendingReboot() map[string]interface{} {
+	cbs := regKeyPresent(`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending`)
+	wuau := regKeyPresent(`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired`)
+	pendingFile := regKeyPresent(`HKLM\SYSTEM\CurrentControlSet\Control\Session Manager`, "/v", "PendingFileRenameOperations")
+	var reasons []string
+	if cbs {
+		reasons = append(reasons, "cbs:RebootPending")
+	}
+	if wuau {
+		reasons = append(reasons, "wuau:RebootRequired")
+	}
+	if pendingFile {
+		reasons = append(reasons, "session-manager:PendingFileRenameOperations")
+	}
+	if reasons == nil {
+		reasons = []string{}
+	}
+	return pendingRebootResult(len(reasons) > 0, reasons, map[string]interface{}{
+		"cbsRebootPending": cbs, "wuauRebootRequired": wuau, "pendingFileRename": pendingFile,
+	})
+}
+
+// pendingRebootCollector dispatches per-OS (fail-soft: never nil, never errors).
+func pendingRebootCollector() map[string]interface{} {
+	if runtime.GOOS == "windows" {
+		return windowsPendingReboot()
+	}
+	return linuxPendingReboot()
+}
+
+// --- PowerShell hashtable evidence fix ---
+// Live hosts showed Windows evidence rendering as PowerShell hashtable strings
+// ("@{name=...; version=...}") — a structured object stringified at the
+// source (default PowerShell formatting without ConvertTo-Json, or Go
+// fmt.Sprintf("%v")). Evidence fields must carry real JSON objects: parse at
+// the source, never stringify. The helpers below are the conversion point,
+// and every software path normalizes through them.
+
+// parsePowerShellHashtable parses "@{k=v; k2=v2}" (PowerShell's default
+// hashtable/object ToString) into a map. Values may be single/double-quoted.
+// Returns ok=false for non-hashtable input. Pure helper so it is unit-testable.
+func parsePowerShellHashtable(s string) (map[string]string, bool) {
+	t := strings.TrimSpace(s)
+	if !strings.HasPrefix(t, "@{") || !strings.HasSuffix(t, "}") || len(t) < 4 {
+		return nil, false
+	}
+	inner := strings.TrimSpace(t[2 : len(t)-1])
+	if inner == "" {
+		return nil, false
+	}
+	// PowerShell separates entries with ';' (newlines occur in wrapped output).
+	inner = strings.ReplaceAll(inner, "\r\n", ";")
+	inner = strings.ReplaceAll(inner, "\n", ";")
+	out := map[string]string{}
+	for _, part := range strings.Split(inner, ";") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		idx := strings.Index(part, "=")
+		if idx < 0 {
+			continue
+		}
+		k := strings.TrimSpace(part[:idx])
+		v := strings.TrimSpace(part[idx+1:])
+		if len(v) >= 2 && ((v[0] == '"' && v[len(v)-1] == '"') || (v[0] == '\'' && v[len(v)-1] == '\'')) {
+			v = v[1 : len(v)-1]
+		}
+		if k == "" {
+			continue
+		}
+		out[k] = v
+	}
+	if len(out) == 0 {
+		return nil, false
+	}
+	return out, true
+}
+
+// softwareFromHashtable converts one "@{...}" string into a real software row
+// {name, version, vendor}, mapping common PowerShell property names
+// (DisplayName/Name/HotFixID, DisplayVersion/Version/InstalledOn,
+// Publisher/Vendor). Pure helper so it is unit-testable.
+func softwareFromHashtable(s, defaultVendor string) (map[string]string, bool) {
+	m, ok := parsePowerShellHashtable(s)
+	if !ok {
+		return nil, false
+	}
+	lower := map[string]string{}
+	for k, v := range m {
+		lower[strings.ToLower(strings.TrimSpace(k))] = strings.TrimSpace(v)
+	}
+	name := lower["displayname"]
+	if name == "" {
+		name = lower["name"]
+	}
+	if name == "" {
+		name = lower["hotfixid"]
+	}
+	if name == "" {
+		return nil, false
+	}
+	ver := lower["displayversion"]
+	if ver == "" {
+		ver = lower["version"]
+	}
+	if ver == "" {
+		ver = lower["installedon"]
+	}
+	if ver == "" {
+		ver = "0"
+	}
+	vendor := lower["publisher"]
+	if vendor == "" {
+		vendor = lower["vendor"]
+	}
+	if vendor == "" {
+		vendor = defaultVendor
+	}
+	if vendor == "" {
+		vendor = "windows"
+	}
+	return map[string]string{"name": name, "version": ver, "vendor": vendor}, true
+}
+
+// normalizeSoftwareRow converts a row whose name embeds a "@{...}" hashtable
+// string into a real object; all other rows pass through untouched.
+func normalizeSoftwareRow(row map[string]string) map[string]string {
+	if row == nil {
+		return row
+	}
+	if name := row["name"]; strings.Contains(name, "@{") {
+		defVendor := row["vendor"]
+		if defVendor == "" {
+			defVendor = "windows"
+		}
+		if i := strings.Index(name, "@{"); i >= 0 {
+			if converted, ok := softwareFromHashtable(name[i:], defVendor); ok {
+				return converted
+			}
+		}
+	}
+	return row
+}
+
+// normalizeSoftwareRows maps normalizeSoftwareRow over a slice (nil-safe).
+func normalizeSoftwareRows(rows []map[string]string) []map[string]string {
+	if rows == nil {
+		return nil
+	}
+	for i, r := range rows {
+		rows[i] = normalizeSoftwareRow(r)
+	}
+	return rows
 }
 
 // parseWinStoreLine parses one `subject|notAfter|issuer` row emitted by

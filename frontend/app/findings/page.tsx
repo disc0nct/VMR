@@ -7,7 +7,7 @@ import { EmptyState, Button as VmrButton, RefreshButton } from "../../components
 import { Pager } from "../../components/pager";
 import { EvidenceDiff } from "../../components/evidence-diff";
 import { PopupToast } from "../../components/toast";
-import { humanStatus, pickRemediationAction } from "../../components/format";
+import { humanAction, humanStatus, pickRemediationAction } from "../../components/format";
 import { useAuth } from "../../components/auth";
 import { useRole } from "../../components/rbac";
 import {
@@ -73,6 +73,48 @@ function pkgOf(f: any): string {
     return "Windows (OS)";
   }
   return e.pkg ?? e.software?.name ?? e.package ?? "—";
+}
+
+// Evidence matched by alias rather than exact package evidence — a weak
+// match the analyst should confirm before remediating. evidenceJson arrives
+// as an object or a JSON string; anything else is not a weak match.
+function isWeakMatch(f: any): boolean {
+  let e: any = f?.evidenceJson;
+  if (typeof e === "string") {
+    try { e = JSON.parse(e); } catch { return false; }
+  }
+  return !!e && typeof e === "object" && (e as any).matchedAlias === true;
+}
+
+const WEAK_MATCH_TIP = "CVE matched by alias, not by exact package evidence — please confirm this finding applies to the host before remediating.";
+
+function WeakMatchChip() {
+  return (
+    <Tooltip>
+      <Tooltip.Trigger><span className="inline-flex"><Chip color="warning" variant="soft" size="sm" className="font-mono text-2xs">Weak match</Chip></span></Tooltip.Trigger>
+      <Tooltip.Content>{WEAK_MATCH_TIP}</Tooltip.Content>
+    </Tooltip>
+  );
+}
+
+// Dry-run info for a KB article: size / expected offline time ONLY from
+// fields the kb-lookup API actually sent — never invented. Returns null when
+// the article carries no size info (the caller renders "size unknown").
+function kbSizeLine(art: any): string | null {
+  if (!art || typeof art !== "object") return null;
+  const parts: string[] = [];
+  const bytes = art.sizeBytes ?? art.downloadBytes ?? null;
+  if (typeof bytes === "number" && Number.isFinite(bytes) && bytes > 0) {
+    parts.push(bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`);
+  } else {
+    const size = art.size ?? art.sizeMb ?? art.downloadSize ?? null;
+    if (typeof size === "number" && Number.isFinite(size) && size > 0) parts.push(`${size} MB`);
+    else if (typeof size === "string" && size.trim()) parts.push(size.trim());
+  }
+  const mins = art.offlineMinutes ?? art.expectedOfflineMinutes ?? art.installMinutes ?? art.estimatedMinutes ?? null;
+  if (typeof mins === "number" && Number.isFinite(mins) && mins > 0) parts.push(`~${mins} min offline`);
+  else if (typeof mins === "string" && String(mins).trim()) parts.push(String(mins).trim());
+  return parts.length ? parts.join(" · ") : null;
 }
 
 // ── Expandable package groups (shared by the fill loop + the table) ────
@@ -630,6 +672,29 @@ export default function FindingsPage() {  const auth = useAuth();
     setEvLoading(false);
   }
 
+  // ── Linked tasks ──────────────────────────────────────────────────────
+  // The finding-detail API (GET /findings/:id) may carry `linkedTasks`
+  // [{id,status,action,updatedAt}]. The backend hasn't necessarily shipped
+  // it yet — an absent/non-array field hides the drawer section entirely
+  // instead of breaking.
+  const [linkedTasks, setLinkedTasks] = useState<any[] | null>(null);
+  const [linkedLoading, setLinkedLoading] = useState(false);
+  useEffect(() => {
+    if (!selected?.id) { setLinkedTasks(null); return; }
+    const embedded = (selected as any).linkedTasks;
+    if (Array.isArray(embedded)) { setLinkedTasks(embedded); return; }
+    let alive = true;
+    setLinkedLoading(true);
+    const t = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
+    fetch(`${API}/findings/${encodeURIComponent(String(selected.id))}`, { headers: t ? { Authorization: `Bearer ${t}` } : {} })
+      .then(r => (r.ok ? r.json() : null))
+      .then(j => { if (!alive) return; const lt = j?.finding?.linkedTasks; setLinkedTasks(Array.isArray(lt) ? lt : null); })
+      .catch(() => { if (alive) setLinkedTasks(null); })
+      .finally(() => { if (alive) setLinkedLoading(false); });
+    return () => { alive = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selected && (selected as any).id]);
+
   // Optimized batch triage: ONE request for the whole selection (single HTTP
   // round-trip; server applies per-item rules and reports each outcome).
   async function bulkTriage(action: "dismiss" | "reopen", reason?: string) {
@@ -761,7 +826,7 @@ export default function FindingsPage() {  const auth = useAuth();
                 <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Search CVE</Label>
                 <SearchField.Group>
                   <SearchField.SearchIcon />
-                  <SearchField.Input placeholder="CVE-2024-3094 or keyword" className="mono text-xs" />
+                  <SearchField.Input placeholder="CVE ID or description keyword" className="mono text-xs" />
                   <SearchField.ClearButton />
                 </SearchField.Group>
               </SearchField>
@@ -1228,7 +1293,13 @@ export default function FindingsPage() {  const auth = useAuth();
                             </Table.Cell>
                             <Table.Cell><span className="mono">{f.vulnerability?.cvss ?? "—"}</span></Table.Cell>
                             <Table.Cell><span className={`mono font-bold ${riskColor}`}>{f.riskScore}</span></Table.Cell>
-                            <Table.Cell>{f.vulnerability?.kev ? <Chip color="danger" variant="soft" size="sm">KEV</Chip> : <span className="mono text-2xs text-text-muted">—</span>}</Table.Cell>
+                            <Table.Cell>
+                              <span className="flex items-center gap-1 flex-wrap">
+                                {f.vulnerability?.kev ? <Chip color="danger" variant="soft" size="sm">KEV</Chip> : null}
+                                {isWeakMatch(f) ? <WeakMatchChip /> : null}
+                                {!f.vulnerability?.kev && !isWeakMatch(f) ? <span className="mono text-2xs text-text-muted">—</span> : null}
+                              </span>
+                            </Table.Cell>
                             <Table.Cell><span className="mono text-text-secondary text-2xs block truncate">{f.device?.hostname || deviceNameById[String(f.deviceId)] || f.deviceId?.slice(-8)}</span></Table.Cell>
                             <Table.Cell>{f.device?.group && f.device?.group !== "default" ? <Chip color="default" variant="soft" size="sm">{f.device.group}</Chip> : <span className="mono text-2xs text-text-muted">{f.device?.group || "—"}</span>}</Table.Cell>
                             <Table.Cell>
@@ -1333,6 +1404,7 @@ export default function FindingsPage() {  const auth = useAuth();
                 <div className="flex items-center gap-2 flex-wrap">
                   <Drawer.Heading className="mono">{selected?.vulnerability?.cveId ?? "—"}</Drawer.Heading>
                   {selected?.vulnerability?.kev && <Chip color="danger" variant="soft" size="sm">KEV</Chip>}
+                  {selected && isWeakMatch(selected) && <WeakMatchChip />}
                 </div>
                 <div className="mono text-2xs text-text-muted mt-1">Finding {selected?.id}</div>
               </Drawer.Header>
@@ -1399,6 +1471,25 @@ export default function FindingsPage() {  const auth = useAuth();
                 <div>firstSeen: {selected?.firstSeen ? new Date(selected.firstSeen).toLocaleString() : "—"}</div>
                 <div>lastSeen: {selected?.lastSeen ? new Date(selected.lastSeen).toLocaleString() : "—"}</div>
               </div>
+              {linkedLoading ? (
+                <div className="mono text-2xs text-text-muted">Loading linked tasks…</div>
+              ) : linkedTasks !== null ? (
+                <div className="border border-[var(--border-default)] rounded p-2 space-y-1">
+                  <div className="text-2xs text-text-muted uppercase mono">Linked tasks{linkedTasks.length ? ` (${linkedTasks.length})` : ""}</div>
+                  {linkedTasks.length === 0 ? (
+                    <div className="mono text-2xs text-text-muted">No linked tasks yet.</div>
+                  ) : (
+                    linkedTasks.map((lt: any) => (
+                      <div key={String(lt.id)} className="flex items-center gap-2 mono text-2xs flex-wrap">
+                        <Link href="/remediations" className="text-accent hover:underline">…{String(lt.id).slice(-8)}</Link>
+                        <Chip color={lt.status === "verified" || lt.status === "verified_fixed" ? "success" : lt.status === "failed" ? "danger" : "default"} variant="soft" size="sm">{humanStatus(lt.status)}</Chip>
+                        <span className="text-text-secondary">{humanAction(lt.action)}</span>
+                        <span className="text-text-muted">{lt.updatedAt ? new Date(lt.updatedAt).toLocaleString() : ""}</span>
+                      </div>
+                    ))
+                  )}
+                </div>
+              ) : null}
               <div className="flex gap-2 pt-1 flex-wrap">
                 {canTriage ? (
                   <Button variant="primary" size="sm" onPress={() => selected && openTriageFor(selected)}><Tag size={14} className="shrink-0" />Triage</Button>
@@ -1436,6 +1527,11 @@ export default function FindingsPage() {  const auth = useAuth();
                   </Tooltip>
                  )}
                 {selected && <Link href={`/devices/${selected.deviceId}`} className="text-xs text-accent hover:underline px-2 py-1.5">Open device</Link>}
+                {/* Detector findings track OS end of life, not a patchable CVE —
+                    route the operator to the Lifecycle page for an exception. */}
+                {selected && String(selected?.vulnerability?.cveId || "").startsWith("EOL-") && (
+                  <Link href="/eol" className="text-xs text-accent hover:underline px-2 py-1.5">Manage exception →</Link>
+                )}
               </div>
                 </div>
               </Drawer.Body>
@@ -1621,6 +1717,8 @@ export default function FindingsPage() {  const auth = useAuth();
                             {isBest && <span className="ml-1.5 text-2xs px-1 rounded bg-accent/20 text-accent border border-accent/40">recommended for this host</span>}
                             {cat && <span className="ml-1.5 text-2xs">✓ installable (catalogued)</span>}
                             {art?.product && <span className="block text-2xs text-text-muted truncate">{art.product}</span>}
+                            <span className="block text-2xs text-text-muted">{kbSizeLine(art) ?? "size unknown"}</span>
+                            {art?.rebootRequired === true && <span className="block text-2xs text-amber-600 dark:text-amber-400">reboot required</span>}
                           </span>
                         </span>
                       );

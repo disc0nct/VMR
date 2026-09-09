@@ -8,6 +8,8 @@
 // VmrError.CODE_STATUS below.
 export type ErrorCode =
   | 'VALIDATION'
+  | 'INVALID_PKG'
+  | 'KB_NOT_CATALOGUED'
   | 'AUTH_REQUIRED'
   | 'FORBIDDEN'
   | 'NOT_FOUND'
@@ -27,6 +29,8 @@ export type ErrorCode =
 export class VmrError extends Error {
   static CODE_STATUS: Record<ErrorCode, number> = {
     VALIDATION: 400,
+    INVALID_PKG: 400,
+    KB_NOT_CATALOGUED: 409,
     AUTH_REQUIRED: 401,
     FORBIDDEN: 403,
     NOT_FOUND: 404,

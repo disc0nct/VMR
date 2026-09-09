@@ -6,7 +6,7 @@ import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb, isSqliteUrl, parseJsonField } from '../../lib/db.js';
 import { signCommand } from '../../lib/pki.js';
 import { isVersionLess, compareVersions } from '../../lib/version.js';
-import { pickSoftwareRow } from '../../lib/auto-verify.js';
+import { pickSoftwareRow, evaluateAbsenceVerification, isLifecycleDetectorFinding, stdoutAssertsFixedVersion } from '../../lib/auto-verify.js';
 import { runPrecheck } from './precheck.js';
 import { buildRollbackParams } from './validation.js';
 import { evaluateApproval } from './approval.js';
@@ -39,6 +39,11 @@ export type TaskStatus = 'pending_approval'|'scheduled'|'dispatched'|'executing'
 // Everything else stays permissive this round (agent treats those as data).
 const SAFE_PKG_RE = /^[A-Za-z0-9._+-]+$/;
 const SAFE_KB_RE = /^(kb)?\d+$/i;
+// Detector/vulnerability ids are never installable package names: the live
+// E2E caught remediation tasks created with pkg=CVE-… / EOL-… (usually a
+// cveId wired into the pkg field by automation). Such tasks can never
+// verify and their agent commands are nonsense — refuse at creation.
+const INVALID_PKG_RE = /^(CVE-|EOL-)/i;
 
 const createSchema = z.object({
   deviceId: z.string(),
@@ -57,6 +62,12 @@ const createSchema = z.object({
     for (const key of ['pkg', 'name', 'targetVersion'] as const) {
       if (p[key] !== undefined && !SAFE_PKG_RE.test(String(p[key]))) {
         add(key, `${key} must match ^[A-Za-z0-9._+-]+$`);
+      }
+    }
+    // CVE/EOL detector ids in pkg/name are a wiring bug, not a package.
+    for (const key of ['pkg', 'name'] as const) {
+      if (p[key] !== undefined && INVALID_PKG_RE.test(String(p[key]).trim())) {
+        add(key, `${key} must be a package name, not a vulnerability/detector id (matches /^CVE-/i or /^EOL-/i) [INVALID_PKG]`);
       }
     }
   }
@@ -314,6 +325,11 @@ remediationRouter.post('/', async (req, res) => {
   const parsed = createSchema.safeParse(req.body);
   if (!parsed.success) {
     const eb = toErrorBody(parsed.error);
+    // Machine code for the CVE/EOL-as-pkg wiring bug (automation matches on
+    // code, not message text).
+    if (eb.body.error.includes('[INVALID_PKG]')) {
+      return res.status(400).json({ error: eb.body.error.replace(' [INVALID_PKG]', ''), code: 'INVALID_PKG' });
+    }
     return res.status(eb.status).json(eb.body);
   }
   const { deviceId, findingId, action, params, dryRun } = parsed.data;
@@ -668,12 +684,83 @@ function getPlaybookForTask(task: any, extraVars?: any): string {
   return 'application_update.yml';
 }
 
+// --- Pre-dispatch KB gate (fail fast on doomed patch_install) ---
+// A patch_install's only reliable install path is the cached MSU (bare
+// `wusa /kb:` cannot INSTALL — see the agent/routes.ts catalog contract).
+// This consults the SAME sources the kb-lookup route
+// (modules/lifecycle/routes.ts) uses: loadMsuCatalog (the on-disk MSU store)
+// + lookupKbsCached/rankKbsForDevice (intel/kb-lookup.js MSRC/NVD mapping).
+// A refusal is 409 KB_NOT_CATALOGUED with a human message and leaves the
+// task untouched (still pending_approval/scheduled) instead of dispatching a
+// doomed task. Deliberately fail-open when intel is unreachable or the CVE
+// is unmapped (air-gapped labs, unknown CVEs): a cached MSU is ground truth
+// there — only a positive mismatch (cached, but the mapping knows this
+// CVE's KBs and this isn't one of them) or a cache miss refuses.
+export async function checkKbInstallable(task: any): Promise<{ ok: boolean; kb: string; cve: string | null; catalogued: string[]; bestKb: string | null; reason?: string; message?: string }> {
+  const params = parseJsonField(task.paramsJson) || {};
+  const kbNum = String(params.kb || '').replace(/^kb/i, '').replace(/\D/g, '');
+  if (!kbNum) return { ok: true, kb: '', cve: null, catalogued: [], bestKb: null };
+  let catalog: Record<string, any> = {};
+  try {
+    const { loadMsuCatalog } = await import('../agent/routes.js');
+    catalog = loadMsuCatalog() || {};
+  } catch { catalog = {}; }
+  const catalogued = Object.keys(catalog);
+  const entryOk = !!catalog[kbNum]?.file;
+  let cve: string | null = null;
+  let bestKb: string | null = null;
+  let knownKbs: string[] = [];
+  let intelUnreachable = false;
+  if (task.findingId && await isDbAvailable()) {
+    try {
+      const f: any = await prisma.finding.findUnique({ where: { id: task.findingId }, include: { vulnerability: true } });
+      cve = f?.vulnerability?.cveId || null;
+      if (cve) {
+        try {
+          const { lookupKbsCached, rankKbsForDevice } = await import('../intel/kb-lookup.js');
+          const kbl = await lookupKbsCached(cve);
+          knownKbs = kbl.kbs || [];
+          let device: any = null;
+          try { device = await prisma.device.findUnique({ where: { id: task.deviceId } }); } catch { device = null; }
+          const ranked = rankKbsForDevice(kbl.articles || [], device ? { os: device.os, osVersion: device.osVersion, osBuild: device.osBuild, arch: device.arch } : null);
+          bestKb = ranked.bestKb ?? (knownKbs.includes(kbNum) ? kbNum : null);
+        } catch {
+          intelUnreachable = true;
+        }
+      }
+    } catch { /* finding/device unreadable — the catalog alone judges */ }
+  } else if (!task.findingId && entryOk) {
+    bestKb = kbNum;
+  }
+  if (!entryOk) {
+    return {
+      ok: false, kb: kbNum, cve, catalogued, bestKb, reason: 'catalog-miss',
+      message: `KB ${kbNum} is not catalogued for install${cve ? ` (${cve})` : ''}: no cached MSU on the server — cache it in agent/dist/msu-catalog.json before dispatching. Refusing a dispatch that cannot install.`,
+    };
+  }
+  if (!intelUnreachable && knownKbs.length > 0 && !knownKbs.includes(kbNum)) {
+    return {
+      ok: false, kb: kbNum, cve, catalogued, bestKb, reason: 'kb-not-for-cve',
+      message: `KB ${kbNum} is not mapped to ${cve} (expected ${bestKb || knownKbs.slice(0, 5).join(', ')}) — refusing dispatch; use the kb-lookup recommendation.`,
+    };
+  }
+  return { ok: true, kb: kbNum, cve, catalogued, bestKb };
+}
+
 remediationRouter.post('/:id/schedule', async (req, res) => {
   const bodyErr = validateBody(req.body, { strings: ['windowId', 'limit', 'vmr_limit', 'hostname', 'orchestrator'], numbers: ['freeDiskMb'], booleans: ['force', 'connectivity', 'useAwx'], objects: ['extraVars'] });
   if (bodyErr) return res.status(400).json({ error: bodyErr, code: 'VALIDATION' });
   const found = await loadTask(req.params.id);
   if (!found) return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
   let { task, where } = found;
+  // --- Pre-dispatch KB gate: refuse doomed patch_install before any state change ---
+  if (task.action === 'patch_install' && (parseJsonField(task.paramsJson) || {})?.kb) {
+    const gate = await checkKbInstallable(task);
+    if (!gate.ok) {
+      audit('remediation.kb_gate_blocked', task.id, { kb: gate.kb, cve: gate.cve, reason: gate.reason, catalogued: gate.catalogued, bestKb: gate.bestKb });
+      return res.status(409).json({ error: gate.message, code: 'KB_NOT_CATALOGUED', kb: gate.kb, cve: gate.cve, catalogued: gate.catalogued, bestKb: gate.bestKb });
+    }
+  }
   const { windowId, force } = req.body;
   const group = await getDeviceGroup(task.deviceId);
   // --- F05 precheck: disk/connectivity/version before dispatch ---
@@ -1133,20 +1220,29 @@ remediationRouter.post('/:id/verify', async (req, res) => {
 
     if (!sw) {
       // Software not found â†’ verified_fixed only if evidenceJson.software.name removed (F08 spec)
-      if (evidenceSoftwareName) {
-        // Check if evidence software is indeed gone (confirm with second lookup if pkg differs)
-        if (evidenceSoftwareName.toLowerCase() === pkgName.toLowerCase() || !pkgName) {
-          verified = true;
-        } else {
-          const evSw = await pickSoftwareRow(task.deviceId, evidenceSoftwareName);
-          verified = !evSw;
-        }
-      } else if (pkgName) {
-        // No evidence name but pkg searched and not found => consider removed
-        verified = true;
-      } else {
-        verified = false;
+      // Hardened: absence alone never verifies (live E2E false-Verified).
+      // Shared verdict with auto-verify — see evaluateAbsenceVerification in
+      // lib/auto-verify.ts. The second lookup keeps the old evidence-name
+      // semantics: a still-present evidence package disproves absence.
+      const rj = parseJsonField(task.resultJson) || {};
+      const stdout = typeof rj.stdout === 'string' ? rj.stdout : '';
+      const exit = rj.exitCode !== undefined && rj.exitCode !== null ? Number(rj.exitCode) : undefined;
+      let evidenceStillPresent = false;
+      if (evidenceSoftwareName && pkgName && evidenceSoftwareName.toLowerCase() !== pkgName.toLowerCase()) {
+        const evSw = await pickSoftwareRow(task.deviceId, evidenceSoftwareName);
+        evidenceStillPresent = !!evSw;
       }
+      const absence = evaluateAbsenceVerification({
+        taskAction: task.action,
+        lifecycleDetector: isLifecycleDetectorFinding({ vulnerability: finding.vulnerability, evidenceJson: finding.evidenceJson }),
+        targetVersion,
+        stdout,
+        exitCode: exit,
+        evidenceStillPresent,
+      });
+      verified = absence.verified;
+      evidence.absenceReason = absence.reason;
+      evidence.stdoutAssertsFix = stdoutAssertsFixedVersion(stdout, targetVersion);
       evidence.method = 'software-removed';
       evidence.evidenceSoftwareName = evidenceSoftwareName;
       evidence.searchedPkg = pkgName;

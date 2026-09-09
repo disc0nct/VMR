@@ -42,6 +42,119 @@ export async function pickSoftwareRow(deviceId: string, pkgName: string): Promis
 }
 
 /**
+ * Verify hardening (live E2E: false "Verified" states).
+ *
+ * Package-absence (no Software row matches the task pkg) used to verify a
+ * fix by itself. Absence is not evidence of a fix — a renamed package, a
+ * CVE id passed as `pkg`, or a missing collector all look identical to a
+ * genuine removal. The rules below are shared by manual Verify
+ * (POST /:id/verify) and auto-verify so both paths agree:
+ *
+ * - Absence alone NEVER verifies. A positive assertion is required: either
+ *   the agent's result stdout parses to an installed version >= the fixed
+ *   (target) version, or the kbPresent=true device-truth path applied
+ *   (patch_install branch above, kept intact).
+ * - Genuine removals still verify: a `software_remove` task whose target
+ *   package is gone achieved exactly what it asked for.
+ * - Lifecycle-detector findings (EOL-* CVE or evidenceJson.lifecycle) NEVER
+ *   verify via absence — an OS end-of-life verdict cannot be fixed by a
+ *   package disappearing. They additionally fail closed on tool-missing
+ *   stdout (/commandnotfound|not recognized/i, whitespace-insensitive so the
+ *   bash "command not found" and cmd "not recognized" forms both match) or a
+ *   non-zero agent exit.
+ * - A non-zero (non-3010) exit or tool-missing stdout blocks ANY absence
+ *   verdict: a failed command proves nothing.
+ */
+
+// Version-like tokens in free-form agent stdout ("upgraded openssl 3.0.2 ->
+// 3.0.14", "postcheck 1.25.3"). The highest token is compared, not the
+// first, so "old -> new" upgrade lines assert the NEW version.
+export function extractStdoutVersions(stdout: string): string[] {
+  if (!stdout || typeof stdout !== 'string') return [];
+  const m = stdout.match(/\d+\.\d+(?:\.\d+)*(?:[-+][A-Za-z0-9.]+)*/g);
+  return m ? [...new Set(m)] : [];
+}
+
+// True when stdout names a version at or above the fixed (target) version.
+// 'latest'/empty targets cannot be asserted — there is nothing to compare.
+export function stdoutAssertsFixedVersion(stdout: string, fixedVersion: string | null | undefined): boolean {
+  if (!stdout || !fixedVersion || fixedVersion === 'latest') return false;
+  try {
+    return extractStdoutVersions(stdout).some((v) => compareVersions(v, String(fixedVersion)) >= 0);
+  } catch {
+    return false;
+  }
+}
+
+// Agent tool-missing signals: "winget: command not found" (bash),
+// "'winget' is not recognized as an internal or external command" (cmd).
+// Whitespace/punctuation-insensitive so both spellings match the documented
+// /commandnotfound|not recognized/i contract.
+export function stdoutIndicatesMissingTool(stdout: string): boolean {
+  if (!stdout || typeof stdout !== 'string') return false;
+  const norm = stdout.toLowerCase().replace(/[\s_\-]+/g, '');
+  return norm.includes('commandnotfound') || norm.includes('notrecognized');
+}
+
+// Lifecycle-detector finding: the EOL- CVE prefix OR a lifecycle verdict in
+// evidence (see lib/lifecycle-sync.ts detectEol evidence shape).
+export function isLifecycleDetectorFinding(finding: any): boolean {
+  if (!finding) return false;
+  const cve = String(finding?.vulnerability?.cveId || '');
+  if (cve.startsWith('EOL-')) return true;
+  let ev: any = finding?.evidenceJson;
+  if (typeof ev === 'string') {
+    try { ev = JSON.parse(ev); } catch { return false; }
+  }
+  return !!(ev && typeof ev === 'object' && (ev as any).lifecycle);
+}
+
+export interface AbsenceEvalInput {
+  taskAction?: string;
+  lifecycleDetector: boolean;
+  targetVersion?: string | null;
+  stdout?: string;
+  // Agent exit for the task result, when known. 0 and 3010 (reboot required)
+  // are the success states; anything else blocks an absence verdict.
+  exitCode?: number;
+  // The evidence-named package still has a Software row: the vulnerable
+  // package is demonstrably still present, so absence is disproven outright.
+  evidenceStillPresent?: boolean;
+}
+
+// Central absence verdict. Returns verified + a machine-readable reason for
+// the evidence trail (evidence.absenceReason).
+export function evaluateAbsenceVerification(input: AbsenceEvalInput): { verified: boolean; reason: string } {
+  const stdout = typeof input.stdout === 'string' ? input.stdout : '';
+  const exit = input.exitCode;
+  if (typeof exit === 'number' && Number.isFinite(exit) && exit !== 0 && exit !== 3010) {
+    return { verified: false, reason: 'non-zero-exit' };
+  }
+  if (stdoutIndicatesMissingTool(stdout)) {
+    return { verified: false, reason: 'tool-missing' };
+  }
+  if (input.evidenceStillPresent) {
+    return { verified: false, reason: 'evidence-package-still-present' };
+  }
+  if (input.lifecycleDetector) {
+    // EOL verdicts need positive evidence of remediation, never absence.
+    if (stdoutAssertsFixedVersion(stdout, input.targetVersion)) {
+      return { verified: true, reason: 'stdout-version-asserts-fix' };
+    }
+    return { verified: false, reason: 'lifecycle-requires-positive-evidence' };
+  }
+  // Removal tasks asked for exactly this outcome.
+  if (input.taskAction === 'software_remove') {
+    return { verified: true, reason: 'software-removed-by-intent' };
+  }
+  // Updates: absence alone proves nothing without a version assertion.
+  if (stdoutAssertsFixedVersion(stdout, input.targetVersion)) {
+    return { verified: true, reason: 'stdout-version-asserts-fix' };
+  }
+  return { verified: false, reason: 'absence-without-positive-evidence' };
+}
+
+/**
  * Semantic verification of a success task against CURRENT software inventory.
  * Exact-name-first matching: `contains` previously matched lxqt-sudo when
  * verifying sudo and produced false "not fixed" verdicts.
@@ -108,17 +221,30 @@ export async function verifyTaskSemantics(task: any): Promise<VerifyOutcome> {
   const evidenceSoftwareName: string | null = evJson.software?.name || evJson.pkg || evJson.softwareName || null;
 
   if (!sw) {
-    if (evidenceSoftwareName) {
-      if (evidenceSoftwareName.toLowerCase() === wanted.toLowerCase() || !wanted) {
-        verified = true;
-      } else {
-        const evSw = await pickSoftwareRow(task.deviceId, evidenceSoftwareName);
-        verified = !evSw;
-      }
-    } else if (wanted) {
-      verified = true;
+    // Hardened: absence alone never verifies (see evaluateAbsenceVerification
+    // above). The second lookup keeps the old evidence-name semantics: when
+    // the task pkg differs from the evidence package name, a still-present
+    // evidence package disproves absence outright.
+    const rj = parseJsonField(task.resultJson) || {};
+    const stdout = typeof rj.stdout === 'string' ? rj.stdout : '';
+    const exit = rj.exitCode !== undefined && rj.exitCode !== null ? Number(rj.exitCode) : undefined;
+    let evidenceStillPresent = false;
+    if (evidenceSoftwareName && wanted && evidenceSoftwareName.toLowerCase() !== wanted.toLowerCase()) {
+      const evSw = await pickSoftwareRow(task.deviceId, evidenceSoftwareName);
+      evidenceStillPresent = !!evSw;
     }
+    const absence = evaluateAbsenceVerification({
+      taskAction: task.action,
+      lifecycleDetector: isLifecycleDetectorFinding({ vulnerability: finding.vulnerability, evidenceJson: finding.evidenceJson }),
+      targetVersion,
+      stdout,
+      exitCode: exit,
+      evidenceStillPresent,
+    });
+    verified = absence.verified;
     evidence.method = 'software-removed';
+    evidence.absenceReason = absence.reason;
+    evidence.stdoutAssertsFix = stdoutAssertsFixedVersion(stdout, targetVersion);
     evidence.evidenceSoftwareName = evidenceSoftwareName;
     evidence.searchedPkg = wanted;
     evidence.softwareMissing = true;

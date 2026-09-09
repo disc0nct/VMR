@@ -10,6 +10,31 @@ import '../../worker/lifecycle-feed.js';
 
 export const lifecycleRouter = Router();
 
+// GET / — JSON index of the available lifecycle subpaths (the root was a
+// bare 404; consoles and SOAR clients discover the surface from here).
+// Same Analyst+ read gate as the sibling endpoints.
+lifecycleRouter.get(
+  '/',
+  authRequired,
+  requireRole('SuperAdmin', 'TenantAdmin', 'Operator', 'Analyst'),
+  async (_req, res) => {
+    res.json({
+      service: 'lifecycle',
+      routes: [
+        { path: 'summary', method: 'GET', description: 'Fleet lifecycle rollup (EOL share, KEV-on-EOL, exception coverage)' },
+        { path: 'releases', method: 'GET', description: 'LifecycleRelease catalog (?product=)' },
+        { path: 'horizons', method: 'GET', description: 'Approaching-EOL devices ordered by urgency (?within=90|180|365)' },
+        { path: 'kb-lookup/:cveId', method: 'GET', description: 'Windows update KB articles for a CVE (?deviceId= ranks for the host)' },
+        { path: 'feed', method: 'GET', description: 'endoflife.date sync freshness' },
+        { path: 'exceptions', method: 'GET', description: 'EOL exceptions (?deviceId=)' },
+        { path: 'exceptions', method: 'POST', description: 'Create a per-device EOL exception (Operator+)' },
+        { path: 'exceptions/:id/approve', method: 'POST', description: 'Second-human quorum approval (Operator+)' },
+        { path: 'evaluate/:deviceId', method: 'POST', description: 'Manual Windows-OS lifecycle evaluation (Operator+)' },
+      ],
+    });
+  }
+);
+
 // LifecycleRelease catalog (seeded from prisma/lifecycle-snapshot.json via
 // `npm run seed:lifecycle`). Analyst+ read — Auditor/Viewer are excluded.
 lifecycleRouter.get(

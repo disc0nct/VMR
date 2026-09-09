@@ -597,6 +597,38 @@ export default function RemediationsPage() {
                       const ts = t.updatedAt || t.createdAt ? new Date(t.updatedAt || t.createdAt).getTime() : 0;
                       const silentSecs = mounted && ts && !Number.isNaN(ts) ? Math.floor((Date.now() - ts) / 1000) : 0;
                       const silentOver60 = (t.status === "dispatched" || t.status === "executing") && silentSecs > 60;
+                      // Attestation states: verified (success + verified) vs
+                      // pending-verify (success, attested, awaiting verify) vs
+                      // unverified (success with attestation none/empty — grey,
+                      // never a success look). resultJson.attestation is one of
+                      // 'agent' | 'server' | 'none' (or absent).
+                      const att = typeof rj?.attestation === "string" ? rj.attestation : "";
+                      const attested = att === "agent" || att === "server";
+                      const taskVerified = t.status === "verified" || t.status === "verified_fixed";
+                      const successPending = t.status === "success" && attested;
+                      const successNoAtt = t.status === "success" && !attested;
+                      let chipColor: "success" | "warning" | "danger" | "accent" | "default" = STATUS_CHIP[t.status] || "default";
+                      let chipLabel = statusLabel;
+                      let chipTip: string | null = null;
+                      if (taskVerified) {
+                        chipColor = "success";
+                      } else if (successPending) {
+                        chipColor = "warning";
+                        chipLabel = "Pending verify";
+                        chipTip = "Command succeeded — awaiting verification";
+                      } else if (successNoAtt) {
+                        chipColor = "default";
+                        chipLabel = "Unverified";
+                        chipTip = "No attestation recorded — the result was never verified";
+                      }
+                      const statusChip = chipTip ? (
+                        <Tooltip>
+                          <Tooltip.Trigger><span className="inline-flex"><Chip color={chipColor} variant="soft" size="sm" className="font-mono text-2xs">{chipLabel}</Chip></span></Tooltip.Trigger>
+                          <Tooltip.Content>{chipTip}</Tooltip.Content>
+                        </Tooltip>
+                      ) : (
+                        <Chip color={chipColor} variant="soft" size="sm" className="font-mono text-2xs">{chipLabel}</Chip>
+                      );
                       const rows = [
                         <Table.Row key={t.id} id={t.id} className={`hover:bg-surface-hover ${selected.has(t.id) ? "bg-accent/5" : ""}`}>
                           <Table.Cell><Checkbox slot="selection" aria-label={`Select task ${t.id}`}>
@@ -618,7 +650,7 @@ export default function RemediationsPage() {
                               </span>
                             ) : hasResult ? (
                               <span className="flex items-center gap-1.5">
-                                <Chip color={STATUS_CHIP[t.status] || "default"} variant="soft" size="sm" className="font-mono text-2xs">{statusLabel}</Chip>
+                                {statusChip}
                                 <Tooltip>
                                   <Tooltip.Trigger>
                                     <HeroButton isIconOnly variant="ghost" size="sm" aria-label="Toggle details" onPress={() => setExpanded(open ? null : t.id)}>{open ? "▾" : "▸"}</HeroButton>
@@ -627,7 +659,7 @@ export default function RemediationsPage() {
                                 </Tooltip>
                               </span>
                             ) : (
-                              <Chip color={STATUS_CHIP[t.status] || "default"} variant="soft" size="sm" className="font-mono text-2xs">{statusLabel}</Chip>
+                              statusChip
                             )}
                           </Table.Cell>
                           <Table.Cell className="mono text-xs text-text-primary">{t.action.replace(/_/g, " ")}</Table.Cell>
