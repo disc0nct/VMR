@@ -696,8 +696,7 @@ function getPlaybookForTask(task: any, extraVars?: any): string {
 // is unmapped (air-gapped labs, unknown CVEs): a cached MSU is ground truth
 // there — only a positive mismatch (cached, but the mapping knows this
 // CVE's KBs and this isn't one of them) or a cache miss refuses.
-export async function checkKbInstallable(task: any): Promise<{ ok: boolean; kb: string; cve: string | null; catalogued: string[]; bestKb: string | null; reason?: string; message?: string }> {
-  const params = parseJsonField(task.paramsJson) || {};
+export async function checkKbInstallable(task: any): Promise<{ ok: boolean; kb: string; cve: string | null; catalogued: string[]; bestKb: string | null; reason?: string; message?: string; fixPath?: string; kbLookup?: string | null }> {  const params = parseJsonField(task.paramsJson) || {};
   const kbNum = String(params.kb || '').replace(/^kb/i, '').replace(/\D/g, '');
   if (!kbNum) return { ok: true, kb: '', cve: null, catalogued: [], bestKb: null };
   let catalog: Record<string, any> = {};
@@ -732,19 +731,27 @@ export async function checkKbInstallable(task: any): Promise<{ ok: boolean; kb: 
   } else if (!task.findingId && entryOk) {
     bestKb = kbNum;
   }
+  // Operator guidance shared by both refusal reasons: the concrete next
+  // action (cache WHICH MSU, where) + the kb-lookup path for this CVE so the
+  // UI can link the mapped-KB list (live E2E: refusals named the problem but
+  // not the fix).
+  const kbLookup = cve ? `/api/v1/lifecycle/kb-lookup/${cve}` : null;
+  const wantKb = bestKb || kbNum;
+  const fixPath = `Download the MSU for KB${wantKb} from the Microsoft Update Catalog, drop it in agent/dist/msu/, and add its filename + sha256 to agent/dist/msu-catalog.json — then re-dispatch.`
+    + (catalogued.length ? ` Already cached: KB${catalogued.join(', KB')}.` : ' Nothing is cached yet.');
   if (!entryOk) {
     return {
-      ok: false, kb: kbNum, cve, catalogued, bestKb, reason: 'catalog-miss',
-      message: `KB ${kbNum} is not catalogued for install${cve ? ` (${cve})` : ''}: no cached MSU on the server — cache it in agent/dist/msu-catalog.json before dispatching. Refusing a dispatch that cannot install.`,
+      ok: false, kb: kbNum, cve, catalogued, bestKb, reason: 'catalog-miss', fixPath, kbLookup,
+      message: `KB ${kbNum} is not catalogued for install${cve ? ` (${cve})` : ''} — no cached MSU on the server. Fix: ${fixPath}`,
     };
   }
   if (!intelUnreachable && knownKbs.length > 0 && !knownKbs.includes(kbNum)) {
     return {
-      ok: false, kb: kbNum, cve, catalogued, bestKb, reason: 'kb-not-for-cve',
-      message: `KB ${kbNum} is not mapped to ${cve} (expected ${bestKb || knownKbs.slice(0, 5).join(', ')}) — refusing dispatch; use the kb-lookup recommendation.`,
+      ok: false, kb: kbNum, cve, catalogued, bestKb, reason: 'kb-not-for-cve', fixPath, kbLookup,
+      message: `KB ${kbNum} is not mapped to ${cve} (MSRC expects ${bestKb || knownKbs.slice(0, 5).join(', ')}). Fix: ${fixPath}`,
     };
   }
-  return { ok: true, kb: kbNum, cve, catalogued, bestKb };
+  return { ok: true, kb: kbNum, cve, catalogued, bestKb, fixPath, kbLookup };
 }
 
 remediationRouter.post('/:id/schedule', async (req, res) => {
@@ -758,7 +765,7 @@ remediationRouter.post('/:id/schedule', async (req, res) => {
     const gate = await checkKbInstallable(task);
     if (!gate.ok) {
       audit('remediation.kb_gate_blocked', task.id, { kb: gate.kb, cve: gate.cve, reason: gate.reason, catalogued: gate.catalogued, bestKb: gate.bestKb });
-      return res.status(409).json({ error: gate.message, code: 'KB_NOT_CATALOGUED', kb: gate.kb, cve: gate.cve, catalogued: gate.catalogued, bestKb: gate.bestKb });
+      return res.status(409).json({ error: gate.message, code: 'KB_NOT_CATALOGUED', kb: gate.kb, cve: gate.cve, catalogued: gate.catalogued, bestKb: gate.bestKb, fixPath: gate.fixPath, kbLookup: gate.kbLookup });
     }
   }
   const { windowId, force } = req.body;

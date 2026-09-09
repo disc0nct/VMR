@@ -1069,16 +1069,23 @@ export default function DevicePage() {
           >
             {swOpen && (
             <ScrollShadow className="max-h-[260px] divide-y divide-[var(--border-default)] mono text-xs">
-              {sw.map((s: any, i: number) => (
+              {sw.map((s: any, i: number) => {
+                // "Scanner says patched": this package is installed but the
+                // host's trivy run reported it clean (Ubuntu backports) or it
+                // carries only resolved findings — no re-flagging needed.
+                const patched = (data.scannerPatchedNames || []).includes(String(s.name).toLowerCase());
+                return (
                 <div key={i} className="py-1.5 flex justify-between">
                   <span>
                     {s.name} {s.version}
+                    {patched && <span className="ml-1.5 text-2xs px-1 rounded bg-teal-500/10 text-teal-600 dark:text-teal-400 border border-teal-500/30" title="Installed, but the host scanner reported it clean (distro backport) or its findings were resolved — no action needed">scanner: patched</span>}
                   </span>
                   <span className="text-text-muted truncate ml-2">
                     {s.cpe || ""}
                   </span>
                 </div>
-              ))}
+                );
+              })}
               {!sw.length && <div className="text-text-muted">No software inventoried</div>}
             </ScrollShadow>
             )}
@@ -1138,6 +1145,14 @@ export default function DevicePage() {
                           <Chip color={t.status === "verified" || t.status === "verified_fixed" ? "success" : t.status === "failed" ? "danger" : t.status === "pending_approval" ? "warning" : "default"} variant="soft" size="sm">
                             {humanStatus(t.status)}
                           </Chip>
+                          {/* Offline-wait telemetry: a scheduled task waiting on a device
+                              that has been offline since before it was scheduled. */}
+                          {t.status === "scheduled" && !d?.online && d?.lastHeartbeat && t.createdAt && new Date(d.lastHeartbeat).getTime() < new Date(t.createdAt).getTime() && (
+                            <Tooltip>
+                              <Tooltip.Trigger><span className="ml-1 text-2xs text-text-muted underline decoration-dotted">delivery pending</span></Tooltip.Trigger>
+                              <Tooltip.Content>Agent offline since {new Date(d.lastHeartbeat).toLocaleString()} — the task dispatches when the agent checks in</Tooltip.Content>
+                            </Tooltip>
+                          )}
                         </Table.Cell>
                         <Table.Cell><span className="mono text-2xs">{fmtDateTime(t.createdAt)}</span></Table.Cell>
                         <Table.Cell><span className="truncate max-w-[220px] mono text-2xs inline-block">{JSON.stringify(t.paramsJson).slice(0, 80)}</span></Table.Cell>

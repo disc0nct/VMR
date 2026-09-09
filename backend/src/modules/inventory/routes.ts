@@ -351,13 +351,29 @@ inventoryRouter.get('/:id', async (req, res) => {
     const isOnline = hbAgeMs < 5 * 60 * 1000;
     const rebootTaskDerived = await pendingRebootForDevices([d.id]);
     const hotfix = await hotfixCoverageForDevices([d.id], new Map([[d.id, d.os]]));
-    return { device: { ...d, ip: d.agent?.ipAddress, online: isOnline, lastHeartbeat: d.agent?.lastHeartbeat?.toISOString() || null, heartbeatAgeSeconds: hb ? Math.round(hbAgeMs / 1000) : null, lifecycle: deviceLifecyclePayload(d, exc), pendingReboot: mergeReboot(rebootTaskDerived.get(d.id), d.pendingRebootJson), hotfixCoverage: hotfix.get(d.id) || null }, software: sw, source: 'db' };
+    // Scanner-says-patched context (live E2E lesson): a package can be
+    // installed with NO open findings because the host's trivy run reported
+    // it clean (Ubuntu backports) — without that context an analyst may
+    // re-flag it manually. Count resolved-finding evidence per package name.
+    const resolvedRows = await prisma.finding.findMany({
+      where: { deviceId: d.id, status: { in: ['verified_fixed', 'dismissed'] } },
+      select: { evidenceJson: true },
+      take: 2000,
+    }).catch(() => [] as any[]);
+    const patchedNames = new Set<string>();
+    for (const row of resolvedRows) {
+      let ev: any = row.evidenceJson;
+      try { ev = typeof ev === 'string' ? JSON.parse(ev) : ev; } catch { continue; }
+      const n = String(ev?.software?.name || ev?.pkg || ev?.package || '').toLowerCase();
+      if (n) patchedNames.add(n);
+    }
+    return { device: { ...d, ip: d.agent?.ipAddress, online: isOnline, lastHeartbeat: d.agent?.lastHeartbeat?.toISOString() || null, heartbeatAgeSeconds: hb ? Math.round(hbAgeMs / 1000) : null, lifecycle: deviceLifecyclePayload(d, exc), pendingReboot: mergeReboot(rebootTaskDerived.get(d.id), d.pendingRebootJson), hotfixCoverage: hotfix.get(d.id) || null }, software: sw, scannerPatchedNames: [...patchedNames], source: 'db' };
   }, async () => {
     await ensureFallbackSeeded();
     const d = devices.find(x => x.id === req.params.id);
     if (!d) return null;
     const sw = softwareDb.filter(s => s.deviceId === d.id);
-    return { device: { ...d, lifecycle: fallbackLifecyclePayload(d) }, software: sw, source: 'fallback' };
+    return { device: { ...d, lifecycle: fallbackLifecyclePayload(d) }, software: sw, scannerPatchedNames: [], source: 'fallback' };
   });
   if (!data) return res.status(404).json({ error: 'Device not found' });
   res.json(data);
@@ -371,6 +387,9 @@ const inventorySchema = z.object({
   arch: z.string().optional(),
   criticality: z.number().min(1).max(4).optional(),
   ipAddress: z.string().nullable().optional(),
+  // Build-stamped agent version (ldflags) — persisted to Agent.version so the
+  // fleet view tracks self-updates. Optional: old agents omit it.
+  agentVersion: z.string().max(32).optional(),
   collectors: z.object({
     software: z.array(z.object({ name: z.string(), version: z.string(), vendor: z.string().optional(), cpe: z.string().optional() })).optional(),
     ports: z.array(z.record(z.any())).optional(),
@@ -990,13 +1009,18 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
         console.warn('[inventory] osquery merge failed', String(e).slice(0, 150));
       }
     }
-    if (parsed.data.ipAddress) {
-      await prisma.agent.upsert({
-        where: { deviceId: updated.id },
-        update: { ipAddress: parsed.data.ipAddress, lastHeartbeat: new Date(), status: 'active' },
-        create: { deviceId: updated.id, version: '0.1.0', status: 'active', ipAddress: parsed.data.ipAddress },
-      });
-    }
+    // Agent version: persist whatever the agent reports so the fleet view
+    // tracks self-updates (heartbeat carries it too; inventory is the
+    // authoritative write because it accompanies the binary swap).
+    const agentVersion: string | null = (() => {
+      const v = (parsed.data as any)?.agentVersion;
+      return typeof v === 'string' && v.trim() ? v.trim().slice(0, 32) : null;
+    })();
+    await prisma.agent.upsert({
+      where: { deviceId: updated.id },
+      update: { ipAddress: parsed.data.ipAddress, lastHeartbeat: new Date(), status: 'active', ...(agentVersion ? { version: agentVersion } : {}) },
+      create: { deviceId: updated.id, version: agentVersion || '0.1.0', status: 'active', ipAddress: parsed.data.ipAddress },
+    });
     // Mark any requested/running scans for this device as completed (real scan cycle)
     try {
       const openScans = await prisma.scan.findMany({ where: { deviceId: updated.id, status: { in: ['requested', 'running'] } } });
@@ -1190,12 +1214,19 @@ inventoryRouter.post('/:id/heartbeat', async (req, res) => {
     const dev: any = await prisma.device.findUnique({ where: { id: req.params.id }, include: { agent: true } });
     if (!dev) return null;
     await prisma.device.update({ where: { id: req.params.id }, data: { lastSeen: new Date() } });
+    // Agent version tracking: the agent stamps its build version (ldflags or
+    // sha-derived) into the heartbeat; the DB keeps it current so the fleet
+    // list reflects self-updates instead of the enroll-time default forever.
+    const reportedVersion = String(req.body?.agentVersion || req.headers['x-vmr-agent-version'] || '').trim().slice(0, 32);
     if (dev.agent) {
-      await prisma.agent.update({ where: { id: dev.agent.id }, data: { lastHeartbeat: new Date(), status: 'active' } });
+      await prisma.agent.update({
+        where: { id: dev.agent.id },
+        data: { lastHeartbeat: new Date(), status: 'active', ...(reportedVersion && reportedVersion !== dev.agent.version ? { version: reportedVersion } : {}) },
+      });
     } else {
       // Heartbeat from a device with no Agent row (e.g. created via dashboard) — upsert one
       // so online/offline (computed from Agent.lastHeartbeat) reflects reality.
-      await prisma.agent.create({ data: { deviceId: dev.id, version: String(req.headers['x-vmr-agent-version'] || '0.1.0'), status: 'active', ipAddress: req.ip || null } });
+      await prisma.agent.create({ data: { deviceId: dev.id, version: reportedVersion || '0.1.0', status: 'active', ipAddress: req.ip || null } });
     }
     let { commands } = await collectCommands(req.params.id);
     // Agent self-update: if the agent reports a binary sha256 that differs

@@ -287,6 +287,20 @@ if (process.env.NODE_ENV !== 'test') {
   } else {
     server = app.listen(PORT, () => logger.info(`VMR backend on :${PORT} (on-prem, HTTP dev — set TLS_KEY_PATH/TLS_CERT_PATH for https)`));
   }
+  // Legacy queue hygiene: quarantine pre-hardening tasks that can never
+  // execute or were false-verified under the old absence rules. One-time
+  // per boot, audited, never blocks startup. See legacy-sweep.ts.
+  void (async () => {
+    try {
+      const { sweepLegacyTasks } = await import('./legacy-sweep.js');
+      const r = await sweepLegacyTasks();
+      if (r.invalidPkgQuarantined || r.falseVerifiedFlipped) {
+        logger.info({ ...r }, '[legacy-sweep] quarantined stale remediation tasks');
+      }
+    } catch (e) {
+      logger.warn({ err: String(e).slice(0, 160) }, '[legacy-sweep] skipped (non-fatal)');
+    }
+  })();
 }
 
 // Graceful shutdown: stop accepting new connections, let in-flight requests

@@ -36,6 +36,26 @@ import (
 // REAL execution: Windows (wusa/PSWindowsUpdate/registry/netsh/sc), Linux (apt/dnf/systemctl).
 // Ed25519 command verification against server pubkey. Collector path fixed (relative to binary).
 
+// AgentVersion is stamped at build time via -ldflags (falling back to a
+// sha-derived suffix of the binary when unset) so the server's fleet view
+// tracks self-updates instead of showing the enroll-time default forever.
+// See Makefile/build commands: -X main.AgentVersion=<ver>.
+var AgentVersion = "dev"
+
+// effectiveAgentVersion returns the stamped version, or a sha-derived one
+// ("0.2.0+<sha12>") when built without ldflags — always distinguishable from
+// the old hardcoded "0.1.0".
+func effectiveAgentVersion() string {
+	if AgentVersion != "" && AgentVersion != "dev" {
+		return AgentVersion
+	}
+	sha := selfSha256()
+	if len(sha) >= 12 {
+		return "0.2.0+" + sha[:12]
+	}
+	return "0.2.0"
+}
+
 type Config struct {
 	ServerURL      string   `json:"serverUrl"`
 	ServerURLs     []string `json:"serverUrls,omitempty"` // ordered failover list (primary first); installer-baked, self-healing via heartbeat
@@ -665,6 +685,11 @@ func collectInventory(cfg Config) map[string]interface{} {
 		if oq, ok := runOsquery(); ok {
 			collectors["osquery"] = oq
 		}
+	}
+	// Agent version travels with every inventory so the server's fleet view
+	// tracks self-updates (heartbeat carries it too — belt and braces).
+	if top, ok := data["agentVersion"]; !ok || top == nil {
+		data["agentVersion"] = effectiveAgentVersion()
 	}
 	return data
 }
@@ -2650,7 +2675,7 @@ func heartbeatBackoff(fails int) time.Duration {
 func heartbeat(cfg Config, deviceID string) (Config, bool) {
 	// Long-poll: hold up to 25s for pushed commands (sub-second dispatch) — falls back to data-only response.
 	// tryPost rotates across the server failover list on network errors.
-	b, _ := json.Marshal(map[string]interface{}{"status": "online", "inventoryHash": "stub", "agentSha256": selfSha256()})
+	b, _ := json.Marshal(map[string]interface{}{"status": "online", "inventoryHash": "stub", "agentSha256": selfSha256(), "agentVersion": effectiveAgentVersion()})
 	hbPath := fmt.Sprintf("/api/v1/agents/%s/heartbeat?wait=25000", deviceID)
 	resp, err := tryPostPoll(cfg, hbPath, b)
 	if err != nil {
