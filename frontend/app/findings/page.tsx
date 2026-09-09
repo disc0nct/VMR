@@ -1176,7 +1176,7 @@ export default function FindingsPage() {  const auth = useAuth();
                                   <Chip color="default" variant="soft" size="sm">{g.count}</Chip>
                                 </span>
                               </Table.Cell>
-                              <Table.Cell><span className="mono text-2xs text-text-muted whitespace-nowrap">{g.count} findings</span></Table.Cell>
+                              <Table.Cell><span className="mono text-2xs text-text-muted block truncate">{g.count} findings</span></Table.Cell>
                               <Table.Cell><span className="block truncate text-xs text-text-muted max-w-[260px]">{g.openCount} open on {gHost || "host"}</span></Table.Cell>
                               <Table.Cell><span className="mono text-text-muted">—</span></Table.Cell>
                               <Table.Cell><span className={`mono font-bold ${gRiskColor}`}>{maxRisk}</span></Table.Cell>
@@ -1222,14 +1222,14 @@ export default function FindingsPage() {  const auth = useAuth();
                             <Table.Cell>
                               <span className="block truncate mono text-2xs text-text-secondary max-w-[160px]">{pkgOf(f)}</span>
                             </Table.Cell>
-                            <Table.Cell><span className="mono font-medium text-text-primary whitespace-nowrap">{item.indented && <span className="inline-block w-5" aria-hidden />}{f.vulnerability?.cveId ?? "—"}</span></Table.Cell>
+                            <Table.Cell><span className="mono font-medium text-text-primary block truncate">{item.indented && <span className="inline-block w-5" aria-hidden />}{f.vulnerability?.cveId ?? "—"}</span></Table.Cell>
                             <Table.Cell>
                               <span className="block truncate text-xs text-text-secondary max-w-[260px]">{desc}</span>
                             </Table.Cell>
                             <Table.Cell><span className="mono">{f.vulnerability?.cvss ?? "—"}</span></Table.Cell>
                             <Table.Cell><span className={`mono font-bold ${riskColor}`}>{f.riskScore}</span></Table.Cell>
                             <Table.Cell>{f.vulnerability?.kev ? <Chip color="danger" variant="soft" size="sm">KEV</Chip> : <span className="mono text-2xs text-text-muted">—</span>}</Table.Cell>
-                            <Table.Cell><span className="mono text-text-secondary text-2xs whitespace-nowrap">{f.device?.hostname || deviceNameById[String(f.deviceId)] || f.deviceId?.slice(-8)}</span></Table.Cell>
+                            <Table.Cell><span className="mono text-text-secondary text-2xs block truncate">{f.device?.hostname || deviceNameById[String(f.deviceId)] || f.deviceId?.slice(-8)}</span></Table.Cell>
                             <Table.Cell>{f.device?.group && f.device?.group !== "default" ? <Chip color="default" variant="soft" size="sm">{f.device.group}</Chip> : <span className="mono text-2xs text-text-muted">{f.device?.group || "—"}</span>}</Table.Cell>
                             <Table.Cell>
                               {slaDue ? (
