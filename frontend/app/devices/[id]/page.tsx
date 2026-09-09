@@ -81,7 +81,6 @@ export default function DevicePage() {
   const [dDateFrom, setDDateFrom] = useState("");
   const [dDateTo, setDDateTo] = useState("");
   const [dGroup, setDGroup] = useState("");
-  const [fleetDevices, setFleetDevices] = useState<any[]>([]);
   const [reloadKey, setReloadKey] = useState(0);
   const [remFindingId, setRemFindingId] = useState("");
   const [rollbackOpen, setRollbackOpen] = useState(false);
@@ -183,10 +182,6 @@ export default function DevicePage() {
         // 404 on every page load for devices without evidence). See below.
       })
       .catch(() => { setFindingsError("Failed to load findings for this device."); });
-    fetch(`${API}/devices`, { headers: authHeaders() })
-      .then((r) => r.json())
-      .then((d) => setFleetDevices(d.devices || []))
-      .catch(() => {});
     fetch(`${API}/remediations?deviceId=${deviceId}`, { headers: authHeaders() })
       .then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
       .then((d) => setTasks(d.tasks || []))
@@ -558,9 +553,9 @@ export default function DevicePage() {
                 API's 500-row default (card showed the wrong count and only a
                 truncated slice). Search hits cveId/description/aliases. */}
             {/* Filters — SAME bar as the Findings page (same order, same labels,
-                same server params). Device is locked to this host; "All
-                devices" jumps to the fleet Findings page. Sort label mirrors
-                the Findings page (KEV first · risk desc · SLA asc). */}
+                same server params), minus the Device dropdown: this card is
+                already scoped to this host. Sort label mirrors the Findings
+                page (KEV first · risk desc · SLA asc). */}
             <div className="flex items-center justify-between gap-3 flex-wrap mb-2">
               <span className="text-xs font-semibold uppercase tracking-wide">Filters</span>
               <span className="mono text-2xs text-text-muted">KEV first · risk desc · SLA asc</span>
@@ -600,25 +595,6 @@ export default function DevicePage() {
                       {(d.group ? [d.group] : []).map((g: string) => (
                         <ListBox.Item key={g} id={g} textValue={g}>{g}<ListBox.ItemIndicator /></ListBox.Item>
                       ))}
-                    </ListBox>
-                  </Select.Popover>
-                </Select>
-              </div>
-              <div className="min-w-[160px]">
-                <Select
-                  value={deviceId}
-                  onChange={(v) => { if (v != null && String(v) === "__all") router.push("/findings"); }}
-                  aria-label="Device"
-                >
-                  <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Device</Label>
-                  <Select.Trigger>
-                    <Select.Value />
-                    <Select.Indicator />
-                  </Select.Trigger>
-                  <Select.Popover>
-                    <ListBox>
-                      <ListBox.Item id={deviceId} textValue={d.hostname || deviceId}>{d.hostname || deviceId}<ListBox.ItemIndicator /></ListBox.Item>
-                      <ListBox.Item id="__all" textValue="All devices (Findings page)">All devices (Findings page)<ListBox.ItemIndicator /></ListBox.Item>
                     </ListBox>
                   </Select.Popover>
                 </Select>
