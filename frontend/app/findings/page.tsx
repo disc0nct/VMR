@@ -1039,8 +1039,8 @@ export default function FindingsPage() {  const auth = useAuth();
                     selectedKey={view}
                     onSelectionChange={(k) => setViewPersisted(String(k) === "flat" ? "flat" : "grouped")}
                   >
-                    <Tabs.ListContainer>
-                      <Tabs.List aria-label="Table view">
+                    <Tabs.ListContainer className="rounded-full overflow-hidden">
+                      <Tabs.List aria-label="Table view" className="rounded-full">
                         <Tabs.Tab id="grouped" className="mono text-xs whitespace-nowrap">
                           Grouped
                           <Tabs.Indicator />
