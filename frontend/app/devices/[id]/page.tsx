@@ -2,7 +2,8 @@
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
-import { Alert, Chip, Input, Label, ListBox, Modal, ScrollShadow, SearchField, Select, Table, TextField, Tooltip } from "@heroui/react";
+import { parseDate } from "@internationalized/date";
+import { Alert, Calendar, Chip, DateField, DatePicker, Input, Label, ListBox, Modal, ScrollShadow, SearchField, Select, Slider, Switch, Table, Tabs, TextField, Tooltip } from "@heroui/react";
 import { Shell, PageHeader, Content } from "../../../components/shell";
 import { Card, Button } from "../../../components/ui";
 import { Pager } from "../../../components/pager";
@@ -70,6 +71,17 @@ export default function DevicePage() {
   const [findingsQ, setFindingsQ] = useState("");
   const [findingsQInput, setFindingsQInput] = useState("");
   const [findingsTotal, setFindingsTotal] = useState(0);
+  // Full filter bar — SAME controls as the Findings page (KEV, risk, group,
+  // device, severity, FirstSeen window, status tabs, risk slider). Device is
+  // locked to this host; everything else filters server-side like /findings.
+  const [dSeverity, setDSeverity] = useState("All");
+  const [dStatus, setDStatus] = useState("All");
+  const [dRiskMin, setDRiskMin] = useState(0);
+  const [dKev, setDKev] = useState(false);
+  const [dDateFrom, setDDateFrom] = useState("");
+  const [dDateTo, setDDateTo] = useState("");
+  const [dGroup, setDGroup] = useState("");
+  const [fleetDevices, setFleetDevices] = useState<any[]>([]);
   const [reloadKey, setReloadKey] = useState(0);
   const [remFindingId, setRemFindingId] = useState("");
   const [rollbackOpen, setRollbackOpen] = useState(false);
@@ -138,8 +150,28 @@ export default function DevicePage() {
     // rows — the unpaginated fetch used to cap at the API's 500-row default and
     // the card showed "FINDINGS (500)" while the true count was 4187. limit/
     // offset page the SERVER's filtered set; server `total` is the real count.
+    // Every filterable dimension goes over the wire (same params as /findings):
+    // kev, risk_min + severity band, group, status, FirstSeen window, q.
     const p = new URLSearchParams({ deviceId, limit: String(FINDINGS_PAGE_SIZE), offset: String((findingsPage - 1) * FINDINGS_PAGE_SIZE) });
     if (findingsQ.trim()) p.set("q", findingsQ.trim());
+    if (dKev) p.set("kev", "true");
+    if (dRiskMin > 0) p.set("risk_min", String(dRiskMin));
+    if (dGroup) p.set("group", dGroup);
+    const sevBands: Record<string, [number, number | null]> = {
+      Critical: [90, null],
+      High: [70, 89.999],
+      Medium: [40, 69.999],
+      Low: [0, 39.999],
+    };
+    if (dSeverity !== "All" && sevBands[dSeverity]) {
+      const [lo, hi] = sevBands[dSeverity];
+      p.set("risk_min", String(Math.max(lo, dRiskMin)));
+      if (hi !== null) p.set("risk_max", String(hi));
+    }
+    if (dDateFrom) p.set("firstSeen_from", dDateFrom);
+    if (dDateTo) p.set("firstSeen_to", dDateTo);
+    if (dStatus !== "All") p.set("status", dStatus.toLowerCase() === "verified" ? "verified" : dStatus);
+    if (dStatus.toLowerCase() === "dismissed") p.set("includeDismissed", "true");
     fetch(`${API}/findings?${p.toString()}`, { headers: authHeaders() })
       .then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
       .then((d) => {
@@ -151,12 +183,21 @@ export default function DevicePage() {
         // 404 on every page load for devices without evidence). See below.
       })
       .catch(() => { setFindingsError("Failed to load findings for this device."); });
+    fetch(`${API}/devices`, { headers: authHeaders() })
+      .then((r) => r.json())
+      .then((d) => setFleetDevices(d.devices || []))
+      .catch(() => {});
     fetch(`${API}/remediations?deviceId=${deviceId}`, { headers: authHeaders() })
       .then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
       .then((d) => setTasks(d.tasks || []))
       .catch(() => { setTasksError("Failed to load remediation tasks."); });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [deviceId, reloadKey, findingsPage, findingsQ]);
+  }, [deviceId, reloadKey, findingsPage, findingsQ, dSeverity, dStatus, dRiskMin, dKev, dDateFrom, dDateTo, dGroup, findingsPageSize]);
+
+  // reset to page 1 whenever any filter changes
+  useEffect(() => {
+    setFindingsPage(1);
+  }, [findingsQ, dSeverity, dStatus, dRiskMin, dKev, dDateFrom, dDateTo, dGroup, findingsPageSize]);
 
   // Receiving side of findings-page `#evidence` links: scroll the evidence
   // anchor into view when the URL hash is present (runs once data renders).
@@ -510,21 +551,218 @@ export default function DevicePage() {
                 thousands of rows and the old unpaginated fetch capped at the
                 API's 500-row default (card showed the wrong count and only a
                 truncated slice). Search hits cveId/description/aliases. */}
-            <div className="flex flex-wrap items-end gap-3 mb-2">
-              <SearchField
-                value={findingsQInput}
-                onChange={setFindingsQInput}
-                onSubmit={() => { setFindingsQ(findingsQInput); setFindingsPage(1); }}
-                name="findings-search"
-                aria-label="Search findings"
-              >
-                <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Search findings (CVE, package, text)</Label>
-                <SearchField.Group className="min-w-[260px]">
-                  <SearchField.SearchIcon />
-                  <SearchField.Input placeholder="e.g. CVE-2023-38545 or curl" className="mono text-xs" />
-                  <SearchField.ClearButton />
-                </SearchField.Group>
-              </SearchField>
+            {/* Filters — SAME bar as the Findings page (same order, same labels,
+                same server params). Device is locked to this host; "All
+                devices" jumps to the fleet Findings page. Sort label mirrors
+                the Findings page (KEV first · risk desc · SLA asc). */}
+            <div className="flex items-center justify-between gap-3 flex-wrap mb-2">
+              <span className="text-xs font-semibold uppercase tracking-wide">Filters</span>
+              <span className="mono text-2xs text-text-muted">KEV first · risk desc · SLA asc</span>
+            </div>
+            <div className="vmr-filter-row flex flex-wrap gap-x-4 gap-y-3 items-start mb-2">
+              <div className="flex-1 min-w-[180px]">
+                <SearchField
+                  value={findingsQInput}
+                  onChange={setFindingsQInput}
+                  onSubmit={() => { setFindingsQ(findingsQInput); setFindingsPage(1); }}
+                  name="findings-search"
+                  aria-label="Search findings"
+                >
+                  <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Search CVE</Label>
+                  <SearchField.Group>
+                    <SearchField.SearchIcon />
+                    <SearchField.Input placeholder="CVE-2024-3094 or keyword" className="mono text-xs" />
+                    <SearchField.ClearButton />
+                  </SearchField.Group>
+                </SearchField>
+              </div>
+              <div className="min-w-[140px]">
+                <Select
+                  value={dGroup || "__all"}
+                  onChange={(v) => { const key = v == null ? "" : String(v); setDGroup(key === "__all" ? "" : key); }}
+                  placeholder="All groups"
+                  aria-label="Group"
+                >
+                  <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Group</Label>
+                  <Select.Trigger>
+                    <Select.Value />
+                    <Select.Indicator />
+                  </Select.Trigger>
+                  <Select.Popover>
+                    <ListBox>
+                      <ListBox.Item id="__all" textValue="All groups">All groups<ListBox.ItemIndicator /></ListBox.Item>
+                      {(d.group ? [d.group] : []).map((g: string) => (
+                        <ListBox.Item key={g} id={g} textValue={g}>{g}<ListBox.ItemIndicator /></ListBox.Item>
+                      ))}
+                    </ListBox>
+                  </Select.Popover>
+                </Select>
+              </div>
+              <div className="min-w-[160px]">
+                <Select
+                  value={deviceId}
+                  onChange={(v) => { if (v != null && String(v) === "__all") router.push("/findings"); }}
+                  aria-label="Device"
+                >
+                  <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Device</Label>
+                  <Select.Trigger>
+                    <Select.Value />
+                    <Select.Indicator />
+                  </Select.Trigger>
+                  <Select.Popover>
+                    <ListBox>
+                      <ListBox.Item id={deviceId} textValue={d.hostname || deviceId}>{d.hostname || deviceId}<ListBox.ItemIndicator /></ListBox.Item>
+                      <ListBox.Item id="__all" textValue="All devices (Findings page)">All devices (Findings page)<ListBox.ItemIndicator /></ListBox.Item>
+                    </ListBox>
+                  </Select.Popover>
+                </Select>
+              </div>
+              <div className="min-w-[140px]">
+                <Select
+                  value={dSeverity}
+                  onChange={(v) => setDSeverity(v == null ? "All" : String(v))}
+                  placeholder="All"
+                  aria-label="Severity"
+                >
+                  <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Severity</Label>
+                  <Select.Trigger>
+                    <Select.Value />
+                    <Select.Indicator />
+                  </Select.Trigger>
+                  <Select.Popover>
+                    <ListBox>
+                      <ListBox.Item id="All" textValue="All">All<ListBox.ItemIndicator /></ListBox.Item>
+                      <ListBox.Item id="Critical" textValue="Critical (≥90)">Critical (≥90)<ListBox.ItemIndicator /></ListBox.Item>
+                      <ListBox.Item id="High" textValue="High (70–89)">High (70–89)<ListBox.ItemIndicator /></ListBox.Item>
+                      <ListBox.Item id="Medium" textValue="Medium (40–69)">Medium (40–69)<ListBox.ItemIndicator /></ListBox.Item>
+                      <ListBox.Item id="Low" textValue="Low (<40)">{"Low (<40)"}<ListBox.ItemIndicator /></ListBox.Item>
+                    </ListBox>
+                  </Select.Popover>
+                </Select>
+              </div>
+              <div className="flex items-start gap-x-4">
+                <div className="date-field-col">
+                  <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">FirstSeen from</label>
+                  <DatePicker
+                    aria-label="First seen from"
+                    className="w-full"
+                    value={dDateFrom ? parseDate(dDateFrom) : null}
+                    onChange={(v) => setDDateFrom(v ? v.toString() : "")}
+                  >
+                    <DateField.Group fullWidth className="rounded-md border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5">
+                      <DateField.Input>{(segment) => <DateField.Segment segment={segment} />}</DateField.Input>
+                      <DateField.Suffix>
+                        <DatePicker.Trigger>
+                          <DatePicker.TriggerIndicator />
+                        </DatePicker.Trigger>
+                      </DateField.Suffix>
+                    </DateField.Group>
+                    <DatePicker.Popover>
+                      <Calendar aria-label="First seen from">
+                        <Calendar.Header>
+                          <Calendar.YearPickerTrigger>
+                            <Calendar.YearPickerTriggerHeading />
+                            <Calendar.YearPickerTriggerIndicator />
+                          </Calendar.YearPickerTrigger>
+                          <Calendar.NavButton slot="previous" />
+                          <Calendar.NavButton slot="next" />
+                        </Calendar.Header>
+                        <Calendar.Grid>
+                          <Calendar.GridHeader>{(day) => <Calendar.HeaderCell>{day}</Calendar.HeaderCell>}</Calendar.GridHeader>
+                          <Calendar.GridBody>{(date) => <Calendar.Cell date={date} />}</Calendar.GridBody>
+                        </Calendar.Grid>
+                      </Calendar>
+                    </DatePicker.Popover>
+                  </DatePicker>
+                </div>
+                <div className="date-field-col">
+                  <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">FirstSeen to</label>
+                  <DatePicker
+                    aria-label="First seen to"
+                    className="w-full"
+                    value={dDateTo ? parseDate(dDateTo) : null}
+                    onChange={(v) => setDDateTo(v ? v.toString() : "")}
+                  >
+                    <DateField.Group fullWidth className="rounded-md border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5">
+                      <DateField.Input>{(segment) => <DateField.Segment segment={segment} />}</DateField.Input>
+                      <DateField.Suffix>
+                        <DatePicker.Trigger>
+                          <DatePicker.TriggerIndicator />
+                        </DatePicker.Trigger>
+                      </DateField.Suffix>
+                    </DateField.Group>
+                    <DatePicker.Popover>
+                      <Calendar aria-label="First seen to">
+                        <Calendar.Header>
+                          <Calendar.YearPickerTrigger>
+                            <Calendar.YearPickerTriggerHeading />
+                            <Calendar.YearPickerTriggerIndicator />
+                          </Calendar.YearPickerTrigger>
+                          <Calendar.NavButton slot="previous" />
+                          <Calendar.NavButton slot="next" />
+                        </Calendar.Header>
+                        <Calendar.Grid>
+                          <Calendar.GridHeader>{(day) => <Calendar.HeaderCell>{day}</Calendar.HeaderCell>}</Calendar.GridHeader>
+                          <Calendar.GridBody>{(date) => <Calendar.Cell date={date} />}</Calendar.GridBody>
+                        </Calendar.Grid>
+                      </Calendar>
+                    </DatePicker.Popover>
+                  </DatePicker>
+                </div>
+              </div>
+              <div className="flex flex-col gap-1">
+                <span className="block text-2xs font-mono uppercase tracking-wide text-text-muted">Status</span>
+                <Tabs
+                  selectedKey={dStatus === "All" ? "All" : dStatus.toLowerCase()}
+                  onSelectionChange={(k) => setDStatus(String(k))}
+                >
+                  <Tabs.ListContainer>
+                    <Tabs.List aria-label="Status">
+                      {["All", "open", "triaged", "dismissed", "verified", "failed"].map(tab => (
+                        <Tabs.Tab key={tab} id={tab} className="capitalize mono text-xs whitespace-nowrap">
+                          {humanStatus(tab)}
+                          <Tabs.Indicator />
+                        </Tabs.Tab>
+                      ))}
+                    </Tabs.List>
+                  </Tabs.ListContainer>
+                </Tabs>
+              </div>
+              <div className="ml-auto min-w-[160px]">
+                <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Risk min: {dRiskMin}</label>
+                <Slider
+                  aria-label="Risk min"
+                  minValue={0}
+                  maxValue={100}
+                  step={1}
+                  value={dRiskMin}
+                  onChange={(v) => setDRiskMin(Array.isArray(v) ? v[0] : v)}
+                  className="w-full"
+                >
+                  <Slider.Track>
+                    <Slider.Fill />
+                    <Slider.Thumb />
+                  </Slider.Track>
+                </Slider>
+                <div className="flex justify-between mono text-2xs text-text-muted"><span>0</span><span>100</span></div>
+              </div>
+              <div className="flex flex-col gap-1">
+                <span className="block text-2xs font-mono uppercase tracking-wide text-text-muted">KEV only</span>
+                <div className="relative -top-2 flex h-10 items-center">
+                  <Switch
+                    isSelected={dKev}
+                    onChange={(v) => setDKev(v)}
+                    aria-label="Toggle KEV filter"
+                    size="sm"
+                  >
+                    <Switch.Content>
+                      <Switch.Control>
+                        <Switch.Thumb />
+                      </Switch.Control>
+                    </Switch.Content>
+                  </Switch>
+                </div>
+              </div>
             </div>
             <ScrollShadow className="max-h-[420px]">
               <Table variant="secondary">
