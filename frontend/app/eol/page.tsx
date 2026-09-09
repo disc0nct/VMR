@@ -293,7 +293,7 @@ export default function EolPage() {
 
         {/* Summary stat row */}
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-          {loading ? (<><Skeleton className="h-[76px]" /><Skeleton className="h-[76px]" /><Skeleton className="h-[76px]" /><Skeleton className="h-[76px]" /></>) : (
+          {loading ? (<><Skeleton className="h-[76px] rounded-lg" /><Skeleton className="h-[76px] rounded-lg" /><Skeleton className="h-[76px] rounded-lg" /><Skeleton className="h-[76px] rounded-lg" /></>) : (
             <>
               <Stat label="Fleet % EOL" value={`${fleetPctEol}%`} accent={fleetPctEol > 0 ? "danger" : "default"}
                 sub={`${byState.eol ?? 0} of ${devices.length} hosts past end of life`}
