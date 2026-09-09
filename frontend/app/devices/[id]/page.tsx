@@ -441,13 +441,13 @@ export default function DevicePage() {
               )}
             </div>
           </div>
-          <div className="text-sm text-text-secondary mt-2 flex flex-wrap gap-x-6 gap-y-1">
-            <span><span className="text-text-muted">Operating system:</span> {prettyOs(d.os, d.osVersion)}</span>
-            <span><span className="text-text-muted">Architecture:</span> {d.arch}</span>
-            <span><span className="text-text-muted">Criticality:</span> tier {d.criticality}</span>
-            <span><span className="text-text-muted">Last seen:</span> {lastActiveIso ? <>{timeAgo(lastActiveIso)} ({fmtDateTime(lastActiveIso)})</> : "never"}</span>
-            <span><span className="text-text-muted">IP address:</span> {ip || "unknown"}</span>
-          </div>
+          <dl className="text-sm text-text-secondary mt-2 space-y-1">
+            <div className="flex gap-2"><dt className="text-text-muted w-36 shrink-0">Operating system</dt><dd>{prettyOs(d.os, d.osVersion)}</dd></div>
+            <div className="flex gap-2"><dt className="text-text-muted w-36 shrink-0">Architecture</dt><dd>{d.arch}</dd></div>
+            <div className="flex gap-2"><dt className="text-text-muted w-36 shrink-0">Criticality</dt><dd>tier {d.criticality}</dd></div>
+            <div className="flex gap-2"><dt className="text-text-muted w-36 shrink-0">Last seen</dt><dd>{lastActiveIso ? <>{timeAgo(lastActiveIso)} ({fmtDateTime(lastActiveIso)})</> : "never"}</dd></div>
+            <div className="flex gap-2"><dt className="text-text-muted w-36 shrink-0">IP address</dt><dd>{ip || "unknown"}</dd></div>
+          </dl>
           <div className="mono text-2xs text-text-muted mt-2 pt-2 border-t border-[var(--border-default)] flex flex-wrap gap-x-4 gap-y-1">
             <span>Device ID: {d.id}</span>
             <span>TLS fingerprint: {d.certFingerprint ? shortHash(d.certFingerprint) : "—"}</span>
@@ -499,22 +499,10 @@ export default function DevicePage() {
           </div>
         </Card>
 
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
-          <Card title={`Installed software (${sw.length})`} subtitle="Everything the agent inventoried on this host">
-            <ScrollShadow className="max-h-[300px] divide-y divide-[var(--border-default)] mono text-xs">
-              {sw.map((s: any, i: number) => (
-                <div key={i} className="py-1.5 flex justify-between">
-                  <span>
-                    {s.name} {s.version}
-                  </span>
-                  <span className="text-text-muted truncate ml-2">
-                    {s.cpe || ""}
-                  </span>
-                </div>
-              ))}
-              {!sw.length && <div className="text-text-muted">No software inventoried</div>}
-            </ScrollShadow>
-          </Card>
+        {/* Findings first, full width: the table needs the same horizontal
+            room as the Findings page (it was squeezed into a half-width
+            column before). Installed software follows below. */}
+        <div className="space-y-5">
           <Card title={`Findings (${findingsTotal.toLocaleString()})`} subtitle="Vulnerabilities detected on this host — same layout as the Findings page">
             {/* Search + pagination run SERVER-side: the queue can hold
                 thousands of rows and the old unpaginated fetch capped at the
@@ -611,6 +599,22 @@ export default function DevicePage() {
                 Sorted KEV-first, risk desc — <Link href={`/findings?deviceId=${deviceId}`} className="text-accent hover:underline">view all in Findings</Link>
               </div>
             </div>
+          </Card>
+
+          <Card title={`Installed software (${sw.length})`} subtitle="Everything the agent inventoried on this host">
+            <ScrollShadow className="max-h-[260px] divide-y divide-[var(--border-default)] mono text-xs">
+              {sw.map((s: any, i: number) => (
+                <div key={i} className="py-1.5 flex justify-between">
+                  <span>
+                    {s.name} {s.version}
+                  </span>
+                  <span className="text-text-muted truncate ml-2">
+                    {s.cpe || ""}
+                  </span>
+                </div>
+              ))}
+              {!sw.length && <div className="text-text-muted">No software inventoried</div>}
+            </ScrollShadow>
           </Card>
         </div>
 
