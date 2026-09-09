@@ -364,7 +364,7 @@ export default function PoliciesPage() {
         <AlertDialog.Backdrop isOpen={!!pendingDelete} onOpenChange={(open) => { if (!open) setPendingDelete(null); }} isDismissable={false}>
           <AlertDialog.Container>
             <AlertDialog.Dialog aria-label="Delete policy" className="sm:max-w-sm">
-              <AlertDialog.Header>
+              <AlertDialog.Header className="items-center text-center">
                 <AlertDialog.Icon status="danger" />
                 <AlertDialog.Heading>Delete policy?</AlertDialog.Heading>
               </AlertDialog.Header>

@@ -302,7 +302,7 @@ export default function UsersPage() {
         <AlertDialog.Backdrop isOpen={!!pendingAction} onOpenChange={(open) => { if (!open) setPendingAction(null); }} isDismissable={false}>
           <AlertDialog.Container>
             <AlertDialog.Dialog aria-label="Confirm user action" className="sm:max-w-sm">
-              <AlertDialog.Header>
+              <AlertDialog.Header className="items-center text-center">
                 <AlertDialog.Icon status="danger" />
                 <AlertDialog.Heading>{pendingAction ? (pendingAction.kind === "disable" ? "Disable user?" : "Delete user?") : ""}</AlertDialog.Heading>
               </AlertDialog.Header>

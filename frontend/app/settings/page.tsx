@@ -440,7 +440,7 @@ export default function SettingsPage() {
         <AlertDialog.Backdrop isOpen={!!dangerModal} onOpenChange={(open) => { if (!open) setDangerModal(null); }} isDismissable={false}>
           <AlertDialog.Container>
             <AlertDialog.Dialog aria-label="Danger zone confirmation" className="max-w-md">
-              <AlertDialog.Header>
+              <AlertDialog.Header className="items-center text-center">
                 <AlertDialog.Icon status="danger" />
                 <AlertDialog.Heading>
                   {dangerModal === "layout" && "Reset dashboard layout?"}

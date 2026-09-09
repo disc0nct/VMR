@@ -914,7 +914,7 @@ export default function RemediationsPage() {
         <AlertDialog.Backdrop isOpen={bulkDeleteOpen} onOpenChange={setBulkDeleteOpen} isDismissable={false}>
           <AlertDialog.Container>
             <AlertDialog.Dialog aria-label="Bulk delete confirm" className="sm:max-w-md">
-              <AlertDialog.Header>
+              <AlertDialog.Header className="items-center text-center">
                 <AlertDialog.Icon status="danger" />
                 <AlertDialog.Heading>Delete {selected.size} task{selected.size === 1 ? "" : "s"}?</AlertDialog.Heading>
               </AlertDialog.Header>
