@@ -38,3 +38,5 @@ backend/backups/
 
 # Internal audit evidence (untracked by design — session-local review notes)
 .audit/
+
+.playwright-mcp/
