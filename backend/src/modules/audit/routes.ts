@@ -207,6 +207,26 @@ if (process.env.NODE_ENV !== 'production' && chain.length === 0) {
   appendMemory({ id: 'a_003', tenantId: 't_default', actorId: 'u_operator', action: 'remediation.approved', targetType: 'remediation', targetId: 't_001', beforeJson: { status: 'pending_approval' }, afterJson: { status: 'scheduled' }, createdAt: new Date().toISOString() });
 }
 
+// Full-chain verification: recomputes the ENTIRE hash chain with verifyChain
+// (not the windowed check). Read-only; same RBAC as the other audit GET
+// routes (any authenticated role via the global GET guard, no extra gate).
+// Returns { chainValid, events, checkedAt }.
+auditRouter.get('/verify', async (_req, res) => {
+  const data = await withDb(async () => {
+    const rows: any[] = await prisma.auditEvent.findMany({ orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] });
+    const mapped = rows.map((e: any) => ({
+      ...e,
+      beforeJson: parseJsonField(e.beforeJson),
+      afterJson: parseJsonField(e.afterJson),
+      createdAt: e.createdAt.toISOString ? e.createdAt.toISOString() : String(e.createdAt),
+    }));
+    return { chainValid: verifyChain(mapped), events: mapped.length, checkedAt: new Date().toISOString() };
+  }, async () => {
+    return { chainValid: verifyChain(chain), events: chain.length, checkedAt: new Date().toISOString() };
+  });
+  res.json(data);
+});
+
 auditRouter.get('/', async (req, res) => {
   const action = req.query.action as string | undefined;
   const targetType = req.query.targetType as string | undefined;

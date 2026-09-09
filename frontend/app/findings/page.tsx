@@ -7,7 +7,7 @@ import { EmptyState, Button as VmrButton, RefreshButton } from "../../components
 import { Pager } from "../../components/pager";
 import { EvidenceDiff } from "../../components/evidence-diff";
 import { PopupToast } from "../../components/toast";
-import { humanStatus } from "../../components/format";
+import { humanStatus, pickRemediationAction } from "../../components/format";
 import { useAuth } from "../../components/auth";
 import { useRole } from "../../components/rbac";
 import {
@@ -187,16 +187,21 @@ export default function FindingsPage() {  const auth = useAuth();
     const isKb = f.vulnerability?.fixedVersion?.startsWith("KB");
     const isOsFinding = !!f?.evidenceJson?.os;
     const kb = kbOverride || (isKb ? String(f.vulnerability?.fixedVersion).replace(/^KB/i, "") : "");
+    // Language packages route to pip/npm; OS packages keep pkg_update.
+    const lang = (!isKb && !isOsFinding) ? pickRemediationAction(f) : null;
+    const action = isKb || isOsFinding ? "patch_install" : (lang?.action || "pkg_update");
     try {
       const res = await fetch(`${API}/remediations`, {
         method: "POST",
         headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) },
         body: JSON.stringify({
           deviceId: f.deviceId, findingId: f.id,
-          action: isKb || isOsFinding ? "patch_install" : "pkg_update",
+          action,
           params: {
             ...(isKb || isOsFinding ? { kb } : {}),
-            pkg: f.evidenceJson?.software?.name || f.evidenceJson?.pkg || f.vulnerability?.cveId, targetVersion: f.vulnerability?.fixedVersion || "latest", cve: f.vulnerability?.cveId,
+            pkg: (lang && lang.action !== "pkg_update" ? lang.pkg : "") || f.evidenceJson?.software?.name || f.evidenceJson?.pkg || f.vulnerability?.cveId,
+            targetVersion: lang && lang.action !== "pkg_update" ? (lang.targetVersion || "latest") : (f.vulnerability?.fixedVersion || "latest"),
+            cve: f.vulnerability?.cveId,
           },
         }),
       });

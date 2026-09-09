@@ -75,6 +75,41 @@ function computeDistribution(findings: any[], devices: any[]) {
   return { os, criticality };
 }
 
+export type OsSeverityRow = { os: string; critical: number; high: number; medium: number; low: number };
+
+// OS bucketing mirrors computeDistribution: windows -> Windows,
+// linux/ubuntu/debian -> Linux, everything else -> Other. Derived from
+// finding.device.os (fallback to finding.os for memory fixtures).
+export function bucketOsForMatrix(f: any): string {
+  const s = String(f?.device?.os || (f as any)?.os || '').toLowerCase();
+  if (s.includes('windows')) return 'Windows';
+  if (s.includes('linux') || s.includes('ubuntu') || s.includes('debian')) return 'Linux';
+  return 'Other';
+}
+
+// OS x severity matrix over the same finding slice the summary uses.
+// Severity bands match the fleet/PDF thresholds: critical>=90,
+// high 70-89, medium 40-69, low<40 by riskScore.
+export function computeOsSeverityMatrix(findings: any[]): OsSeverityRow[] {
+  const rows: OsSeverityRow[] = [
+    { os: 'Windows', critical: 0, high: 0, medium: 0, low: 0 },
+    { os: 'Linux', critical: 0, high: 0, medium: 0, low: 0 },
+    { os: 'Other', critical: 0, high: 0, medium: 0, low: 0 },
+  ];
+  const byOs: Record<string, OsSeverityRow> = { Windows: rows[0], Linux: rows[1], Other: rows[2] };
+  for (const f of findings) {
+    const os = bucketOsForMatrix(f);
+    const r = Number(f?.riskScore ?? 0);
+    let band: 'critical' | 'high' | 'medium' | 'low';
+    if (r >= 90) band = 'critical';
+    else if (r >= 70) band = 'high';
+    else if (r >= 40) band = 'medium';
+    else band = 'low';
+    byOs[os][band]++;
+  }
+  return rows;
+}
+
 // Audit fix 2c (mitigation, not a full fix): cap the in-memory load so a large
 // fleet cannot OOM the report endpoints. Default 1000, ?limit up to 5000.
 // The capped slice feeds the heavy distribution metrics (burndown, MTTR,
@@ -306,6 +341,7 @@ async function computeSummaryData(period: string = '30d', limitRaw?: unknown) {
   const trend = burndown.map(b => b.riskAvg); // For backwards compat
 
   const distribution = computeDistribution(findings, devices);
+  const osSeverityMatrix = computeOsSeverityMatrix(findings);
   // Add OS distribution by findings device os as well
   const deviceCount = devices.length;
   const online = devices.filter((d:any)=> d.online || d.agent?.status==='active' || (d.lastSeen && new Date(d.lastSeen).getTime() > Date.now()-5*60*1000)).length;
@@ -345,6 +381,7 @@ async function computeSummaryData(period: string = '30d', limitRaw?: unknown) {
         nonConformes,
       },
       distribution,
+      osSeverityMatrix,
       slaCompliance,
       cisScore,
       mttrHours,
@@ -409,6 +446,7 @@ reportRouter.get('/summary', async (req, res) => {
       remediation: metrics.remediation,
       compliance: metrics.compliance,
       distribution: metrics.distribution,
+      osSeverityMatrix: metrics.osSeverityMatrix,
       // Back-compat top-level aliases also for simple clients
       slaCompliance: metrics.slaCompliance,
       cisScore: metrics.cisScore,
@@ -428,6 +466,7 @@ reportRouter.get('/summary', async (req, res) => {
       remediation: { pendingApproval: 0, scheduled: 0, dispatched: 0, success: 0, failed: 0, total: 0, mttrHours: 0, detectionToCorrectionHours: 0, playbookSuccessRate: 0, autoRate: 0, validationRate: 0 },
       compliance: { cisScore: 0, slaCompliance: 100, conformite: 50, nonConformes: 0 },
       distribution: { os: { Windows: 0, Linux: 0, other: 0 }, criticality: { '1':0,'2':0,'3':0,'4':0 } },
+      osSeverityMatrix: computeOsSeverityMatrix([]),
       source: 'error',
     });
   }

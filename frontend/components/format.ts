@@ -21,6 +21,10 @@ const ACTION_LABELS: Record<string, string> = {
   config_hardening: "Harden configuration",
   script_run_sandboxed: "Run script (sandboxed)",
   wua_update: "Windows Update install",
+  pip_update: "Python package update",
+  npm_update: "Node package update",
+  system_reboot: "Reboot host",
+  snapshot_create: "Snapshot host",
   rollback: "Rollback",
 };
 
@@ -108,4 +112,24 @@ export function prettyOs(family: string | null | undefined, os: string | null | 
   if (!fam) return name;
   if (name.toLowerCase().includes(fam.toLowerCase())) return name;
   return `${fam} ${name}`;
+}
+
+/**
+ * Pick the remediation action for a finding from its evidence shape.
+ * Trivy language-package evidence (target "Python"/site-packages, or an npm
+ * target) routes to the language package managers; everything else keeps the
+ * OS package manager. Returns action + safe pkg/targetVersion (first fixed
+ * version only — trivy fixed lists like "2.0.6, 1.26.17" are not installable
+ * as-is, and "None" means no pinned fix known).
+ */
+export function pickRemediationAction(f: any): { action: "pip_update" | "npm_update" | "pkg_update"; pkg: string; targetVersion: string } {
+  const ev: any = f?.evidenceJson || {};
+  const target = String(ev.target || "");
+  const pkg = String(ev.software?.name || ev.pkg || "");
+  const rawFixed = String(f?.vulnerability?.fixedVersion || "latest");
+  const firstFixed = (rawFixed.split(",")[0] || "").trim() || "latest";
+  const pinned = /^none$/i.test(firstFixed) ? "latest" : firstFixed;
+  if (/python|pip|site-packages|dist-packages/i.test(target)) return { action: "pip_update", pkg, targetVersion: pinned };
+  if (/npm|node\.js|javascript/i.test(target)) return { action: "npm_update", pkg, targetVersion: pinned };
+  return { action: "pkg_update", pkg, targetVersion: rawFixed || "latest" };
 }

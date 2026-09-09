@@ -94,6 +94,8 @@ model Vulnerability {
   advisoryUrl String?
   fixedVersion String?
   aliases      String?   // comma-separated product keywords for correlation (e.g. "xz,xz-utils")
+  epss         Float?    // FIRST.org EPSS probability 0..1 (exploit prediction), refreshed daily by the epss worker
+  epssUpdatedAt DateTime?
   findings    Finding[]
   patches     Patch[]
   @@index([kev, cvss])

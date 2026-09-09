@@ -43,7 +43,7 @@ const SAFE_KB_RE = /^(kb)?\d+$/i;
 const createSchema = z.object({
   deviceId: z.string(),
   findingId: z.string().optional(),
-  action: z.enum(['patch_install','pkg_update','software_remove','service_disable','registry_set','firewall_rule','config_hardening','script_run_sandboxed','wua_update']),
+  action: z.enum(['patch_install','pkg_update','software_remove','service_disable','registry_set','firewall_rule','config_hardening','script_run_sandboxed','wua_update','pip_update','npm_update','system_reboot','snapshot_create']),
   params: z.record(z.any()),
   dryRun: z.boolean().optional(),
 }).superRefine((val, ctx) => {
@@ -53,11 +53,20 @@ const createSchema = z.object({
   if (val.action === 'patch_install' && p.kb !== undefined && !SAFE_KB_RE.test(String(p.kb))) {
     add('kb', 'kb must be a KB number (matches /^kb?\\d+$/i, e.g. "KB5031354" or "5031354")');
   }
-  if (val.action === 'pkg_update' || val.action === 'software_remove') {
+  if (val.action === 'pkg_update' || val.action === 'software_remove' || val.action === 'pip_update' || val.action === 'npm_update') {
     for (const key of ['pkg', 'name', 'targetVersion'] as const) {
       if (p[key] !== undefined && !SAFE_PKG_RE.test(String(p[key]))) {
         add(key, `${key} must match ^[A-Za-z0-9._+-]+$`);
       }
+    }
+  }
+  if (val.action === 'system_reboot') {
+    if (p.delaySeconds !== undefined) {
+      const n = Number(p.delaySeconds);
+      if (!Number.isFinite(n) || n < 0 || n > 3600) add('delaySeconds', 'delaySeconds must be a number 0..3600');
+    }
+    if (p.message !== undefined && (typeof p.message !== 'string' || p.message.length > 200 || /[;&|$`"'\n\r]/.test(p.message))) {
+      add('message', 'message must be a string <= 200 chars without shell metacharacters');
     }
   }
 });
@@ -421,7 +430,9 @@ export async function approveTaskById(id: string, user: any, body: any, headers:
   }
 
   // Resolve requiresTwoApprovals policy: auto_remediate.configJson.kevRequiresTwoApprovals
-  let policyConfig: any = { kevRequiresTwoApprovals: false, riskThreshold: 90 };
+  // plus criticalAssetsRequireTwoApprovals (secure default ON): tier-4 assets
+  // always need two distinct humans, KEV or not.
+  let policyConfig: any = { kevRequiresTwoApprovals: false, criticalAssetsRequireTwoApprovals: true, riskThreshold: 90 };
   let findingForCheck: any = null;
   // Try DB load for policy + finding
   const dbOk = await isDbAvailable();
@@ -433,6 +444,7 @@ export async function approveTaskById(id: string, user: any, body: any, headers:
       const auto = parsedPols.find((p: any) => p.configJson?.kevRequiresTwoApprovals === true) || parsedPols[0];
       if (auto?.configJson) {
         policyConfig.kevRequiresTwoApprovals = !!auto.configJson.kevRequiresTwoApprovals;
+        policyConfig.criticalAssetsRequireTwoApprovals = auto.configJson.criticalAssetsRequireTwoApprovals !== false;
         policyConfig.riskThreshold = auto.configJson.riskThreshold ?? auto.configJson.risk_threshold ?? 90;
         policyConfig.requireApproval = auto.configJson.requireApproval ?? true;
       }
@@ -442,6 +454,15 @@ export async function approveTaskById(id: string, user: any, body: any, headers:
         const f: any = await prisma.finding.findUnique({ where: { id: task.findingId }, include: { vulnerability: true } });
         if (f) {
           findingForCheck = { vulnerability: { kev: !!f.vulnerability?.kev }, riskScore: f.riskScore ?? 0 };
+          // Wire the host's asset criticality through so the critical-asset
+          // two-human gate (approval.ts) can evaluate tier-4 hosts.
+          try {
+            const dev: any = await prisma.device.findUnique({ where: { id: task.deviceId }, select: { criticality: true } });
+            if (dev && typeof dev.criticality === 'number') {
+              findingForCheck.assetCriticality = dev.criticality;
+              findingForCheck.device = { criticality: dev.criticality };
+            }
+          } catch {}
         }
       } catch {}
     }
@@ -483,10 +504,11 @@ export async function approveTaskById(id: string, user: any, body: any, headers:
   const actorForAudit = approverId;
   await audit('remediation.approved', task.id, { approverId: actorForAudit, approvals: evaluated.approvals, requiresTwo: evaluated.needsTwo, newStatus }, { status: 'pending_approval', approvals: existingApprovals });
   dispatch('remediation.approved', { task: updated, approverId: actorForAudit, approvals: evaluated.approvals });
+  const reasonLabel = (evaluated as any).reason === 'critical-asset' ? 'critical asset' : 'KEV';
   const msg = evaluated.needsTwo && newStatus === 'pending_approval'
-    ? `Approved by ${approverId} (1/2) â€” awaiting second approval for KEV`
-    : 'Approved â€” waits for maintenance window dispatch or immediate';
-  return ({ task: updated, approvals: evaluated.approvals, message: msg, requiresTwo: evaluated.needsTwo });
+    ? `Approved by ${approverId} (1/2) — awaiting second approval for ${reasonLabel}`
+    : 'Approved — waits for maintenance window dispatch or immediate';
+  return ({ task: updated, approvals: evaluated.approvals, message: msg, requiresTwo: evaluated.needsTwo, reason: (evaluated as any).reason || null });
 }
 
 remediationRouter.post('/:id/approve', async (req, res) => {
@@ -908,7 +930,13 @@ remediationRouter.post('/:id/rollback', async (req, res) => {
   const parsedRollback: any = parseJsonField(task.rollbackJson);
   const parsedParams: any = parseJsonField(task.paramsJson);
   if (!parsedRollback?.preState) {
-    return res.status(422).json({ error: 'No preState snapshot for rollback â€” cannot invert without baseline' });
+    return res.status(422).json({ error: 'No preState snapshot for rollback — cannot invert without baseline' });
+  }
+  // Some actions have no meaningful inverse: a reboot already happened, and a
+  // snapshot IS the safety net (restoring it is a manual DR decision, not an
+  // automated inverse task).
+  if (task.action === 'system_reboot' || task.action === 'snapshot_create') {
+    return res.status(422).json({ error: `Action ${task.action} has no automated inverse — reboot completed / snapshot retained for manual restore` });
   }
   const pre = parsedRollback.preState;
   const rollbackJson = {

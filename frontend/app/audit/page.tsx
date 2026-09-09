@@ -106,6 +106,22 @@ export default function AuditPage() {
   const [events, setEvents] = useState<any[]>([]);
   // null = unknown: the backend sometimes omits chainValid — never default-true.
   const [chainValid, setChainValid] = useState<boolean | null>(null);
+  // Full-chain verification (recomputes the ENTIRE hash chain server-side,
+  // not just the visible 500-row window). Separate state: it can take a while
+  // on a long chain, and its result replaces the badge when it lands.
+  const [fullVerify, setFullVerify] = useState<{ running: boolean; checkedAt?: string; events?: number; valid?: boolean; error?: string }>({ running: false });
+  async function verifyFullChain() {
+    setFullVerify({ running: true });
+    try {
+      const r = await fetch(`${API}/audit/verify`, { headers: authHeaders() });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const d = await r.json();
+      setFullVerify({ running: false, checkedAt: d.checkedAt, events: d.events, valid: !!d.chainValid });
+      if (typeof d.chainValid === "boolean") setChainValid(d.chainValid);
+    } catch (e: any) {
+      setFullVerify({ running: false, error: String(e?.message || e).slice(0, 80) });
+    }
+  }
   const [filter, setFilter] = useState<string>("");
   const [query, setQuery] = useState<string>("");
   const [dateFrom, setDateFrom] = useState<string>("");
@@ -268,7 +284,21 @@ export default function AuditPage() {
           {(query || dateFrom || dateTo) && <HeroButton variant="ghost" size="sm" onClick={() => { setQuery(""); setDateFrom(""); setDateTo(""); setPage(1); }}>Clear</HeroButton>}
         </div>
 
-        <Card padding="p-0" title="Events" actions={chainBadge}>
+        <Card padding="p-0" title="Events" actions={<div className="flex items-center gap-2 flex-wrap">{chainBadge}
+          <HeroButton
+            variant="outline"
+            size="sm"
+            onPress={verifyFullChain}
+            isDisabled={fullVerify.running}
+            aria-label="Recompute the entire hash chain server-side (not just the visible window)"
+          >
+            {fullVerify.running ? "Verifying full chain…" : "Verify full chain"}
+          </HeroButton>
+          {fullVerify.events != null && !fullVerify.running && !fullVerify.error && (
+            <span className="mono text-2xs text-text-muted">{fullVerify.events} events{fullVerify.checkedAt ? ` · ${new Date(fullVerify.checkedAt).toLocaleTimeString()}` : ""}</span>
+          )}
+          {fullVerify.error && <span className="mono text-2xs text-text-muted">verify failed: {fullVerify.error}</span>}
+        </div>}>
           {loading ? <div className="p-4 space-y-2">{[...Array(5)].map((_, i) => <Skeleton key={i} className="h-4 w-full" />)}</div>
           : loadError ? <EmptyState title="Could not load audit events" description="The request failed — this is a load error, not an empty log." action={<Button variant="primary" onClick={load}><RotateCcw size={14} className="shrink-0" />Retry</Button>} />
           : searched.length === 0 ? <EmptyState title="No audit events" description={events.length === 0 ? "Actions will appear here as they occur — enrollment, triage, approvals, and more." : "No events match the current search / date filters."} />

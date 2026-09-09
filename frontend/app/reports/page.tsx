@@ -258,6 +258,40 @@ export default function ReportsPage() {
           </Card>
         </div>
 
+        {/* OS × severity matrix: findings per OS row and severity column */}
+        <Card title="Findings by OS and severity" subtitle="Which operating systems carry the critical load">
+          {(summary?.osSeverityMatrix || []).length ? (
+            <div className="overflow-auto">
+              <Table variant="secondary">
+                <Table.ScrollContainer>
+                  <Table.Content aria-label="Findings by OS and severity" className="min-w-[560px]">
+                    <Table.Header>
+                      <Table.Column isRowHeader>OS</Table.Column>
+                      <Table.Column>Critical (≥90)</Table.Column>
+                      <Table.Column>High (70–89)</Table.Column>
+                      <Table.Column>Medium (40–69)</Table.Column>
+                      <Table.Column>Low (&lt;40)</Table.Column>
+                      <Table.Column>Total</Table.Column>
+                    </Table.Header>
+                    <Table.Body>
+                      {(summary.osSeverityMatrix || []).map((row: any) => (
+                        <Table.Row key={row.os} id={row.os}>
+                          <Table.Cell><span className="font-medium">{row.os}</span></Table.Cell>
+                          <Table.Cell><span className="mono text-xs">{row.critical}</span></Table.Cell>
+                          <Table.Cell><span className="mono text-xs">{row.high}</span></Table.Cell>
+                          <Table.Cell><span className="mono text-xs">{row.medium}</span></Table.Cell>
+                          <Table.Cell><span className="mono text-xs">{row.low}</span></Table.Cell>
+                          <Table.Cell><span className="mono text-xs font-semibold">{(row.critical || 0) + (row.high || 0) + (row.medium || 0) + (row.low || 0)}</span></Table.Cell>
+                        </Table.Row>
+                      ))}
+                    </Table.Body>
+                  </Table.Content>
+                </Table.ScrollContainer>
+              </Table>
+            </div>
+          ) : <div className="mono text-xs text-text-muted p-6 text-center">No OS/severity data — add hosts to generate distribution</div>}
+        </Card>
+
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
           <div className="lg:col-span-2 space-y-4">
             {/* Compliance table per-report hash */}

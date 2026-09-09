@@ -11,10 +11,10 @@ import { EvidenceDiff } from "../../../components/evidence-diff";
 import { DeleteDeviceButton } from "../../../components/delete-device";
 import { PopupToast } from "../../../components/toast";
 import { EolExceptionModal, EolStateBadge, EOL_DATE_STATES, exceptionStateLabel, eolDateFromDaysSince } from "../../../components/eol-exception-modal";
-import { humanAction, humanStatus, timeAgo, fmtDateTime, shortHash, prettyOs } from "../../../components/format";
+import { humanAction, humanStatus, pickRemediationAction, timeAgo, fmtDateTime, shortHash, prettyOs } from "../../../components/format";
 import { authHeaders } from "../../../components/auth";
 import { useRole } from "../../../components/rbac";
-import { ArrowLeft, Check, ChevronDown, ChevronUp, FilePlus2, FileText, Radar, Undo2, Wrench } from "lucide-react";
+import { ArrowLeft, Camera, Check, ChevronDown, ChevronUp, FilePlus2, FileText, Power, Radar, Undo2, Wrench } from "lucide-react";
 
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
 
@@ -85,6 +85,9 @@ export default function DevicePage() {
   const [remFindingId, setRemFindingId] = useState("");
   const [rollbackOpen, setRollbackOpen] = useState(false);
   const [rollbackReason, setRollbackReason] = useState("operator rollback");
+  const [rebootOpen, setRebootOpen] = useState(false);
+  const [rebootDelay, setRebootDelay] = useState("60");
+  const [rebootMessage, setRebootMessage] = useState("VMR scheduled reboot");
   const [excModalOpen, setExcModalOpen] = useState(false);
   // Remediation tasks card is collapsible (long history buries the evidence section)
   const [tasksOpen, setTasksOpen] = useState(false);
@@ -268,6 +271,8 @@ export default function DevicePage() {
     }
     const t = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
     const isKb = String(f.vulnerability?.fixedVersion || "").startsWith("KB");
+    const lang = !isKb ? pickRemediationAction(f) : null;
+    const action = isKb ? "patch_install" : (lang?.action || "pkg_update");
     try {
       const res = await fetch(`${API}/remediations`, {
         method: "POST",
@@ -275,8 +280,8 @@ export default function DevicePage() {
         body: JSON.stringify({
           deviceId: deviceId,
           findingId: f.id,
-          action: isKb ? "patch_install" : "pkg_update",
-          params: { pkg: f.evidenceJson?.software?.name || f.vulnerability?.cveId || "openssl", targetVersion: f.vulnerability?.fixedVersion || "latest", cve: f.vulnerability?.cveId },
+          action,
+          params: { pkg: (lang && lang.action !== "pkg_update" ? lang.pkg : "") || f.evidenceJson?.software?.name || f.vulnerability?.cveId || "openssl", targetVersion: lang && lang.action !== "pkg_update" ? (lang.targetVersion || "latest") : (f.vulnerability?.fixedVersion || "latest"), cve: f.vulnerability?.cveId },
         }),
       });
       const j = await res.json();
@@ -321,6 +326,54 @@ export default function DevicePage() {
     } catch (e: any) {
       setStatusMsg(`Rollback error: ${String(e).slice(0, 80)}`);
     }
+  }
+
+  async function handleSnapshot() {
+    const t = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
+    try {
+      const res = await fetch(`${API}/remediations`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) },
+        body: JSON.stringify({ deviceId: deviceId, action: "snapshot_create", params: {} }),
+      });
+      const j = await res.json();
+      if (!res.ok) setStatusMsg(`Snapshot failed: ${typeof j.error === "string" ? j.error.slice(0, 80) : res.status}`);
+      else {
+        setStatusMsg(`Snapshot task created (${j.task.id}) — approve it in the Remediations queue.`);
+        fetch(`${API}/remediations?deviceId=${deviceId}`, { headers: authHeaders() })
+          .then((r) => r.json())
+          .then((d) => setTasks(d.tasks || []))
+          .catch(() => { setTasksError("Failed to load remediation tasks."); });
+      }
+    } catch {
+      setStatusMsg("Network error — couldn't reach the API (is backend on :3001?)");
+    }
+    setTimeout(() => setStatusMsg(""), 6000);
+  }
+
+  async function confirmReboot() {
+    const delay = Math.max(0, Math.min(3600, Number(rebootDelay) || 0));
+    setRebootOpen(false);
+    const t = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
+    try {
+      const res = await fetch(`${API}/remediations`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) },
+        body: JSON.stringify({ deviceId: deviceId, action: "system_reboot", params: { delaySeconds: delay, message: rebootMessage.trim() || "VMR scheduled reboot" } }),
+      });
+      const j = await res.json();
+      if (!res.ok) setStatusMsg(`Reboot failed: ${typeof j.error === "string" ? j.error.slice(0, 80) : res.status}`);
+      else {
+        setStatusMsg(`Reboot task created (${j.task.id}) — approve it in the Remediations queue.`);
+        fetch(`${API}/remediations?deviceId=${deviceId}`, { headers: authHeaders() })
+          .then((r) => r.json())
+          .then((d) => setTasks(d.tasks || []))
+          .catch(() => { setTasksError("Failed to load remediation tasks."); });
+      }
+    } catch {
+      setStatusMsg("Network error — couldn't reach the API (is backend on :3001?)");
+    }
+    setTimeout(() => setStatusMsg(""), 6000);
   }
 
   if (!deviceId || notFound) {
@@ -441,6 +494,34 @@ export default function DevicePage() {
                 <Tooltip.Trigger>
                   <span className="inline-flex">
                     <Button variant="ghost" disabled><Undo2 size={14} className="shrink-0" />Rollback</Button>
+                  </span>
+                </Tooltip.Trigger>
+                <Tooltip.Content>Requires Operator+</Tooltip.Content>
+              </Tooltip>
+            )}
+            {canApprove ? (
+              <Button variant="secondary" onClick={handleSnapshot}>
+                <Camera size={14} className="shrink-0" />Snapshot
+              </Button>
+            ) : (
+              <Tooltip>
+                <Tooltip.Trigger>
+                  <span className="inline-flex">
+                    <Button variant="secondary" disabled><Camera size={14} className="shrink-0" />Snapshot</Button>
+                  </span>
+                </Tooltip.Trigger>
+                <Tooltip.Content>Requires Operator+</Tooltip.Content>
+              </Tooltip>
+            )}
+            {canApprove ? (
+              <Button variant="ghost" onClick={() => setRebootOpen(true)}>
+                <Power size={14} className="shrink-0" />Reboot
+              </Button>
+            ) : (
+              <Tooltip>
+                <Tooltip.Trigger>
+                  <span className="inline-flex">
+                    <Button variant="ghost" disabled><Power size={14} className="shrink-0" />Reboot</Button>
                   </span>
                 </Tooltip.Trigger>
                 <Tooltip.Content>Requires Operator+</Tooltip.Content>
@@ -973,6 +1054,45 @@ export default function DevicePage() {
             <Modal.Footer>
               <Button variant="secondary" onClick={() => setRollbackOpen(false)}>Cancel</Button>
               <Button variant="primary" onClick={confirmRollback} disabled={!rollbackReason.trim()}><Check size={14} className="shrink-0" />Confirm</Button>
+            </Modal.Footer>
+          </Modal.Dialog>
+        </Modal.Container>
+      </Modal.Backdrop>
+      {/* Reboot confirm modal — a reboot is disruptive, never one click */}
+      <Modal.Backdrop isOpen={rebootOpen} onOpenChange={(open) => { if (!open) setRebootOpen(false); }}>
+        <Modal.Container>
+          <Modal.Dialog aria-label="Reboot host" className="sm:max-w-md">
+            <Modal.CloseTrigger />
+            <Modal.Header>
+              <Modal.Heading>Reboot {d.hostname}?</Modal.Heading>
+            </Modal.Header>
+            <Modal.Body>
+              <div className="space-y-3">
+                <p className="text-xs text-text-secondary">The agent schedules a controlled reboot after the grace period. Unsaved work on the host will be lost.</p>
+                <div>
+                  <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Grace period (seconds, 0–3600)</label>
+                  <TextField value={rebootDelay} onChange={setRebootDelay} className="w-full">
+                    <Input
+                      placeholder="60"
+                      inputMode="numeric"
+                      className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary placeholder:text-text-muted focus:border-accent outline-none"
+                    />
+                  </TextField>
+                </div>
+                <div>
+                  <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Message shown on the host</label>
+                  <TextField value={rebootMessage} onChange={setRebootMessage} className="w-full">
+                    <Input
+                      placeholder="VMR scheduled reboot"
+                      className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary placeholder:text-text-muted focus:border-accent outline-none"
+                    />
+                  </TextField>
+                </div>
+              </div>
+            </Modal.Body>
+            <Modal.Footer>
+              <Button variant="secondary" onClick={() => setRebootOpen(false)}>Cancel</Button>
+              <Button variant="primary" onClick={confirmReboot}><Power size={14} className="shrink-0" />Reboot host</Button>
             </Modal.Footer>
           </Modal.Dialog>
         </Modal.Container>

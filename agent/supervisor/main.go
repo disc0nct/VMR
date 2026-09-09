@@ -27,6 +27,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"math"
 	"net"
 	"net/url"
 )
@@ -54,6 +55,7 @@ var allowList = map[string]bool{
 	"precheck":   true, "postcheck": true, "rollback": true,
 	"uninstall_agent": true, // operator-initiated device removal: report, self-uninstall, exit
 	"self_update":     true, // agent binary self-update: server pushes {binaryUrl, sha256}; staged swap via svc reinstall
+	"system_reboot": true, "pip_update": true, "npm_update": true, "snapshot_create": true,
 }
 
 func loadConfig(p string) Config {
@@ -1615,6 +1617,464 @@ func safeShellToken(s string) error {
 	return nil
 }
 
+// --- system_reboot helpers (pure, unit-tested; ASCII-only) ---
+// Contract: params {delaySeconds?: number (default 60, max 3600), message?: string}.
+// Linux: shutdown -r +<minutes> (ceil to minutes, min 1). Windows: shutdown /r
+// /t <seconds> (clamped to 600, the Windows /t maximum) with /c message
+// truncated to 100 chars.
+func parseRebootDelay(params map[string]interface{}) (int, error) {
+	const defDelay = 60
+	const maxDelay = 3600
+	if params == nil {
+		return defDelay, nil
+	}
+	v, ok := params["delaySeconds"]
+	if !ok || v == nil {
+		return defDelay, nil
+	}
+	var f float64
+	switch n := v.(type) {
+	case float64:
+		f = n
+	case float32:
+		f = float64(n)
+	case int:
+		f = float64(n)
+	case int32:
+		f = float64(n)
+	case int64:
+		f = float64(n)
+	case uint:
+		f = float64(n)
+	case uint32:
+		f = float64(n)
+	case uint64:
+		f = float64(n)
+	case json.Number:
+		ff, err := n.Float64()
+		if err != nil {
+			return 0, fmt.Errorf("system_reboot: delaySeconds must be a number")
+		}
+		f = ff
+	default:
+		return 0, fmt.Errorf("system_reboot: delaySeconds must be a number")
+	}
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, fmt.Errorf("system_reboot: delaySeconds must be a finite number")
+	}
+	if f < 0 {
+		return 0, fmt.Errorf("system_reboot: delaySeconds must be non-negative")
+	}
+	if f > maxDelay {
+		f = maxDelay
+	}
+	return int(f), nil
+}
+
+// rebootMinutes converts seconds to shutdown(8) +minutes (ceil, min 1).
+func rebootMinutes(delaySeconds int) int {
+	if delaySeconds < 60 {
+		return 1
+	}
+	return (delaySeconds + 59) / 60
+}
+
+// clampWindowsRebootDelay clamps to the Windows shutdown /t range 0..600.
+func clampWindowsRebootDelay(delaySeconds int) int {
+	if delaySeconds > 600 {
+		return 600
+	}
+	if delaySeconds < 0 {
+		return 0
+	}
+	return delaySeconds
+}
+
+// truncateRebootMessage truncates to n runes (Windows /c limit handling).
+func truncateRebootMessage(msg string, n int) string {
+	r := []rune(msg)
+	if len(r) <= n {
+		return msg
+	}
+	return string(r[:n])
+}
+
+// validateRebootMessage rejects shell metacharacters in the wall message.
+// Spaces are allowed; ; & | $ ` \ " ' and control chars are refused.
+func validateRebootMessage(msg string) error {
+	for _, c := range msg {
+		switch c {
+		case ';', '&', '|', '$', '`', '\\', '"', '\'':
+			return fmt.Errorf("system_reboot: message contains unsafe character %q", c)
+		case '\n', '\r', '\x00':
+			return fmt.Errorf("system_reboot: message contains unsafe character")
+		}
+	}
+	return nil
+}
+
+// buildRebootLinuxArgs returns shutdown(8) argv for the given delay/message.
+func buildRebootLinuxArgs(delaySeconds int, message string) []string {
+	args := []string{"-r", fmt.Sprintf("+%d", rebootMinutes(delaySeconds))}
+	if strings.TrimSpace(message) != "" {
+		args = append(args, message)
+	}
+	return args
+}
+
+// buildRebootWindowsArgs returns shutdown.exe argv for the given delay/message.
+func buildRebootWindowsArgs(delaySeconds int, message string) []string {
+	t := clampWindowsRebootDelay(delaySeconds)
+	args := []string{"/r", "/t", strconv.Itoa(t)}
+	if strings.TrimSpace(message) != "" {
+		args = append(args, "/c", truncateRebootMessage(message, 100))
+	}
+	return args
+}
+
+func handleSystemReboot(goos string, params map[string]interface{}) (string, int) {
+	delay, err := parseRebootDelay(params)
+	if err != nil {
+		return err.Error(), 1
+	}
+	msg := ""
+	if params != nil {
+		if raw, exists := params["message"]; exists && raw != nil {
+			s, ok := raw.(string)
+			if !ok {
+				return "system_reboot: message must be a string", 1
+			}
+			msg = s
+		}
+	}
+	if msg != "" {
+		if err := validateRebootMessage(msg); err != nil {
+			return err.Error(), 1
+		}
+	}
+	if goos == "windows" {
+		delay = clampWindowsRebootDelay(delay)
+		args := buildRebootWindowsArgs(delay, msg)
+		out, code := runCmd(30*time.Second, "shutdown", args...)
+		if code != 0 {
+			return out, code
+		}
+		return fmt.Sprintf("reboot scheduled in %ds\n%s", delay, out), 0
+	}
+	args := buildRebootLinuxArgs(delay, msg)
+	out, code := runCmd(30*time.Second, "shutdown", args...)
+	if code != 0 {
+		return out, code
+	}
+	return fmt.Sprintf("reboot scheduled in %ds\n%s", delay, out), 0
+}
+
+// --- pip_update / npm_update helpers (pure, unit-tested; ASCII-only) ---
+
+// validatePkgStrict validates a package name with safeShellToken and rejects
+// spaces (package names are single tokens; spaces are only allowed for
+// display names like winget ids, never for pip/npm).
+func validatePkgStrict(action, pkg string) error {
+	if strings.Contains(pkg, " ") || strings.Contains(pkg, "\t") || strings.Contains(pkg, "\n") {
+		return fmt.Errorf("%s: pkg contains unsafe characters", action)
+	}
+	if err := safeShellToken(pkg); err != nil {
+		return fmt.Errorf("%s: pkg contains unsafe characters", action)
+	}
+	return nil
+}
+
+func validateTargetVersion(action, ver string) error {
+	if strings.Contains(ver, " ") || strings.Contains(ver, "\t") || strings.Contains(ver, "\n") {
+		return fmt.Errorf("%s: targetVersion contains unsafe characters", action)
+	}
+	if err := safeShellToken(ver); err != nil {
+		return fmt.Errorf("%s: targetVersion contains unsafe characters", action)
+	}
+	return nil
+}
+
+// pipTarget renders "pkg" or "pkg==ver" (ver "latest"/empty means upgrade).
+func pipTarget(pkg, targetVersion string) string {
+	v := strings.TrimSpace(targetVersion)
+	if v == "" || strings.EqualFold(v, "latest") {
+		return pkg
+	}
+	return pkg + "==" + v
+}
+
+// buildPipArgs returns the pip subcommand argv: install --quiet [--upgrade]
+// <target>. Callers prepend "-m pip" for python interpreters or use directly
+// for pip3/pip binaries.
+func buildPipArgs(pkg, targetVersion string) []string {
+	target := pipTarget(pkg, targetVersion)
+	v := strings.TrimSpace(targetVersion)
+	if v == "" || strings.EqualFold(v, "latest") {
+		return []string{"install", "--quiet", "--upgrade", target}
+	}
+	return []string{"install", "--quiet", target}
+}
+
+// pipInstallArgv builds the full binary+argv for one interpreter candidate.
+func pipInstallArgv(interp, pkg, targetVersion string) (string, []string) {
+	tail := buildPipArgs(pkg, targetVersion)
+	if interp == "pip3" || interp == "pip" {
+		return interp, tail
+	}
+	return interp, append([]string{"-m", "pip"}, tail...)
+}
+
+// pipShowArgv builds the post-install verify command for one interpreter.
+func pipShowArgv(interp, pkg string) (string, []string) {
+	if interp == "pip3" || interp == "pip" {
+		return interp, []string{"show", pkg}
+	}
+	return interp, []string{"-m", "pip", "show", pkg}
+}
+
+// parsePipShow extracts Name/Version lines from `pip show` output.
+func parsePipShow(out string) (name, version string, ok bool) {
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, "Name:") {
+			name = strings.TrimSpace(strings.TrimPrefix(line, "Name:"))
+		} else if strings.HasPrefix(line, "Version:") {
+			version = strings.TrimSpace(strings.TrimPrefix(line, "Version:"))
+		}
+	}
+	if name == "" || version == "" {
+		return "", "", false
+	}
+	return name, version, true
+}
+
+// pipVerifyOK reports whether `pip show` output proves the package present.
+func pipVerifyOK(out string, code int, pkg string) bool {
+	if code != 0 {
+		return false
+	}
+	name, _, ok := parsePipShow(out)
+	if !ok {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(name), strings.TrimSpace(pkg))
+}
+
+func pipCandidates() []string { return []string{"python3", "python", "pip3", "pip"} }
+
+func handlePipUpdate(pkg string, params map[string]interface{}) (string, int) {
+	p := strings.TrimSpace(pkg)
+	if p == "" {
+		if params != nil {
+			if s, _ := params["name"].(string); strings.TrimSpace(s) != "" {
+				p = strings.TrimSpace(s)
+			}
+		}
+	}
+	if p == "" {
+		return "pip_update requires pkg", 1
+	}
+	if err := validatePkgStrict("pip_update", p); err != nil {
+		log.Printf("pip_update: pkg rejected: %v", err)
+		return err.Error(), 1
+	}
+	targetVersion := ""
+	if params != nil {
+		if s, ok := params["targetVersion"].(string); ok {
+			targetVersion = strings.TrimSpace(s)
+		} else if raw, exists := params["targetVersion"]; exists && raw != nil {
+			return "pip_update: targetVersion must be a string", 1
+		}
+	}
+	if targetVersion != "" && !strings.EqualFold(targetVersion, "latest") {
+		if err := validateTargetVersion("pip_update", targetVersion); err != nil {
+			log.Printf("pip_update: targetVersion rejected: %v", err)
+			return err.Error(), 1
+		}
+	}
+	var lastOut string
+	tried := 0
+	for _, interp := range pipCandidates() {
+		if _, err := exec.LookPath(interp); err != nil {
+			continue
+		}
+		tried++
+		bin, argv := pipInstallArgv(interp, p, targetVersion)
+		instOut, instCode := runCmd(15*time.Minute, bin, argv...)
+		if instCode != 0 {
+			lastOut = instOut
+			continue
+		}
+		sbin, sargv := pipShowArgv(interp, p)
+		showOut, showCode := runCmd(60*time.Second, sbin, sargv...)
+		combined := instOut + "\n--- pip show " + p + " ---\n" + showOut
+		if n, v, ok := parsePipShow(showOut); ok {
+			combined = combined + fmt.Sprintf("\nName: %s\nVersion: %s", n, v)
+		}
+		if !pipVerifyOK(showOut, showCode, p) {
+			return combined + fmt.Sprintf("\npip_update: package %s not present after install", p), 1
+		}
+		return combined, 0
+	}
+	if tried == 0 {
+		return "pip_update: no python/pip found (tried python3, python, pip3, pip)", 1
+	}
+	return lastOut + fmt.Sprintf("\npip_update: package %s install failed", p), 1
+}
+
+// npmTarget renders "pkg" or "pkg@ver" (ver "latest"/empty means upgrade).
+func npmTarget(pkg, targetVersion string) string {
+	v := strings.TrimSpace(targetVersion)
+	if v == "" || strings.EqualFold(v, "latest") {
+		return pkg
+	}
+	return pkg + "@" + v
+}
+
+// buildNpmArgs returns npm global install argv with audit/fund disabled.
+func buildNpmArgs(pkg, targetVersion string) []string {
+	return []string{"install", "-g", "--no-audit", "--no-fund", npmTarget(pkg, targetVersion)}
+}
+
+// npmVerifyOK reports whether `npm ls -g` output proves the package present.
+func npmVerifyOK(out string, code int, pkg string) bool {
+	if code != 0 {
+		return false
+	}
+	return strings.Contains(out, pkg)
+}
+
+func handleNpmUpdate(pkg string, params map[string]interface{}) (string, int) {
+	p := strings.TrimSpace(pkg)
+	if p == "" {
+		if params != nil {
+			if s, _ := params["name"].(string); strings.TrimSpace(s) != "" {
+				p = strings.TrimSpace(s)
+			}
+		}
+	}
+	if p == "" {
+		return "npm_update requires pkg", 1
+	}
+	if err := validatePkgStrict("npm_update", p); err != nil {
+		log.Printf("npm_update: pkg rejected: %v", err)
+		return err.Error(), 1
+	}
+	targetVersion := ""
+	if params != nil {
+		if s, ok := params["targetVersion"].(string); ok {
+			targetVersion = strings.TrimSpace(s)
+		} else if raw, exists := params["targetVersion"]; exists && raw != nil {
+			return "npm_update: targetVersion must be a string", 1
+		}
+	}
+	if targetVersion != "" && !strings.EqualFold(targetVersion, "latest") {
+		if err := validateTargetVersion("npm_update", targetVersion); err != nil {
+			log.Printf("npm_update: targetVersion rejected: %v", err)
+			return err.Error(), 1
+		}
+	}
+	if _, err := exec.LookPath("npm"); err != nil {
+		return "npm_update: npm not found", 1
+	}
+	instOut, instCode := runCmd(15*time.Minute, "npm", buildNpmArgs(p, targetVersion)...)
+	if instCode != 0 {
+		return instOut, instCode
+	}
+	showOut, showCode := runCmd(60*time.Second, "npm", "ls", "-g", p, "--depth=0")
+	combined := instOut + "\n--- npm ls -g " + p + " ---\n" + showOut
+	if !npmVerifyOK(showOut, showCode, p) {
+		return combined + fmt.Sprintf("\nnpm_update: package %s not present after install", p), 1
+	}
+	return combined, 0
+}
+
+// --- snapshot_create helpers (pure, unit-tested; ASCII-only) ---
+// Linux detection order: (a) btrfs root, (b) LVM root, (c) dpkg-state fallback.
+// LVM snapshots use a fixed 2G size (-L 2G). Windows uses Checkpoint-Computer
+// (restore points must be enabled or the checkpoint fails with exit 1).
+
+func isBtrfsRoot(statOut string, subvolumeShowOK bool) bool {
+	return strings.TrimSpace(statOut) == "btrfs" && subvolumeShowOK
+}
+
+func isLvmRoot(findmntSource string, hasLvs bool) bool {
+	if !hasLvs {
+		return false
+	}
+	s := strings.TrimSpace(findmntSource)
+	return strings.HasPrefix(s, "/dev/mapper/") || strings.HasPrefix(s, "/dev/vg")
+}
+
+// parseSnapshotKind maps detection evidence to a snapshot kind.
+func parseSnapshotKind(statOut, findmntSource string, btrfsOK, hasLvs bool) string {
+	if isBtrfsRoot(statOut, btrfsOK) {
+		return "btrfs"
+	}
+	if isLvmRoot(findmntSource, hasLvs) {
+		return "lvm"
+	}
+	return "dpkg-state"
+}
+
+func btrfsSnapshotPath(ts int64) string {
+	return fmt.Sprintf("/.snapshots/vmr-%d", ts)
+}
+
+func lvmSnapshotName(shortid string) string {
+	return fmt.Sprintf("vmr-%s", shortid)
+}
+
+func dpkgSelectionsPath(ts int64) string {
+	return fmt.Sprintf("/var/lib/vmr/snapshot-%d.selections", ts)
+}
+
+func handleSnapshotLinux() (string, int) {
+	statOut, _ := runCmd(10*time.Second, "stat", "-f", "-c", "%T", "/")
+	btrfsOK := false
+	if _, err := exec.LookPath("btrfs"); err == nil {
+		if _, code := runCmd(10*time.Second, "btrfs", "subvolume", "show", "/"); code == 0 {
+			btrfsOK = true
+		}
+	}
+	findmntOut, _ := runCmd(10*time.Second, "findmnt", "-no", "SOURCE", "/")
+	_, lvsErr := exec.LookPath("lvs")
+	kind := parseSnapshotKind(statOut, findmntOut, btrfsOK, lvsErr == nil)
+	switch kind {
+	case "btrfs":
+		ts := time.Now().UnixNano()
+		dest := btrfsSnapshotPath(ts)
+		_, _ = runCmd(10*time.Second, "mkdir", "-p", "/.snapshots")
+		out, code := runCmd(5*time.Minute, "btrfs", "subvolume", "snapshot", "/", dest)
+		stdout := fmt.Sprintf("snapshotId=%s\nkind=btrfs\n%s", dest, out)
+		return stdout, code
+	case "lvm":
+		source := strings.TrimSpace(findmntOut)
+		shortid := fmt.Sprintf("%d", time.Now().UnixNano()%1000000)
+		name := lvmSnapshotName(shortid)
+		// Fixed 2G snapshot size (documented): covers pre-remediation churn.
+		out, code := runCmd(5*time.Minute, "lvcreate", "-s", "-n", name, "-L", "2G", source)
+		stdout := fmt.Sprintf("snapshotId=%s\nkind=lvm\nsource=%s\nsize=2G\n%s", name, source, out)
+		return stdout, code
+	default:
+		ts := time.Now().UnixNano()
+		path := dpkgSelectionsPath(ts)
+		_ = os.MkdirAll("/var/lib/vmr", 0755)
+		out, code := runCmd(60*time.Second, "sh", "-c", fmt.Sprintf("dpkg --get-selections > %s", shQuote(path)))
+		stdout := fmt.Sprintf("snapshotId=%s\nkind=dpkg-state\n%s", path, out)
+		return stdout, code
+	}
+}
+
+func handleSnapshotWindows() (string, int) {
+	id := fmt.Sprintf("vmr-%d", time.Now().UnixNano())
+	out, code := runCmd(10*time.Minute, "powershell", "-NoProfile", "-Command",
+		`Checkpoint-Computer -Description "VMR pre-remediation" -RestorePointType MODIFY_SETTINGS`)
+	if code != 0 {
+		return fmt.Sprintf("snapshotId=%s\nkind=restore-point\n%s\nrestore points must be enabled (Enable-ComputerRestore on the system drive) - checkpoint failed", id, out), 1
+	}
+	return fmt.Sprintf("snapshotId=%s\nkind=restore-point\n%s", id, out), 0
+}
+
 func execWindows(dataDir string, action, pkg, kb, name, svc, regKey, regValue, regData, regType, port, dirFW, script string, params map[string]interface{}) (string, int) {
 	switch action {
 	case "patch_install":
@@ -1822,6 +2282,22 @@ func execWindows(dataDir string, action, pkg, kb, name, svc, regKey, regValue, r
 		}
 		defer os.Remove(tmp)
 		return runCmd(15*time.Minute, "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", tmp)
+	case "system_reboot":
+		return handleSystemReboot("windows", params)
+	case "pip_update":
+		p := pkg
+		if p == "" {
+			p = name
+		}
+		return handlePipUpdate(p, params)
+	case "npm_update":
+		p := pkg
+		if p == "" {
+			p = name
+		}
+		return handleNpmUpdate(p, params)
+	case "snapshot_create":
+		return handleSnapshotWindows()
 	case "run_scan":
 		return "scan handled by supervisor inventory cycle", 0
 	default:
@@ -1940,6 +2416,22 @@ func execLinux(action, pkg, name, svc, port, script string, params map[string]in
 		}
 		defer os.Remove(tmp)
 		return runScriptLowPriv(tmp)
+	case "system_reboot":
+		return handleSystemReboot("linux", params)
+	case "pip_update":
+		p := pkg
+		if p == "" {
+			p = name
+		}
+		return handlePipUpdate(p, params)
+	case "npm_update":
+		p := pkg
+		if p == "" {
+			p = name
+		}
+		return handleNpmUpdate(p, params)
+	case "snapshot_create":
+		return handleSnapshotLinux()
 	case "run_scan":
 		return "scan handled by supervisor inventory cycle", 0
 	default:

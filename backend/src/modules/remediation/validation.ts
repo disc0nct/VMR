@@ -20,6 +20,8 @@ export type RollbackTaskParams = {
  * - windows_patch: wusa /uninstall /kb:XXXX for windows_patch/patch_install with kb
  * - linux pkg_update: yum history undo / apt install pkg=oldVersion
  * - app snap: snap revert
+ * - pip_update: pip install pkg==oldVersion (downgrade to pre-remediation pin)
+ * - npm_update: npm install -g pkg@oldVersion
  */
 export function buildRollbackParams(task: TaskLike): RollbackTaskParams {
   const params = task.paramsJson || {};
@@ -70,6 +72,46 @@ export function buildRollbackParams(task: TaskLike): RollbackTaskParams {
       params: { pkg, rollback: true },
       command: `snap revert ${pkg}`,
       description: `snap revert ${pkg}`,
+    };
+  }
+
+  // pip_update rollback -> pin back to the pre-remediation version
+  if (action === "pip_update") {
+    const pkg: string = params.pkg || params.name || preState.pkg || "unknown";
+    const oldVersion: string = preState.version || preState.oldVersion || params.oldVersion || "";
+    if (oldVersion) {
+      return {
+        action: "pip_update",
+        params: { pkg, targetVersion: oldVersion, rollback: true, oldVersion },
+        command: `pip install ${pkg}==${oldVersion}`,
+        description: `downgrade ${pkg} to ${oldVersion}`,
+      };
+    }
+    return {
+      action: "pip_update",
+      params: { pkg, rollback: true },
+      command: `pip uninstall -y ${pkg}`,
+      description: `uninstall ${pkg} (no prior version recorded)`,
+    };
+  }
+
+  // npm_update rollback -> pin back to the pre-remediation version
+  if (action === "npm_update") {
+    const pkg: string = params.pkg || params.name || preState.pkg || "unknown";
+    const oldVersion: string = preState.version || preState.oldVersion || params.oldVersion || "";
+    if (oldVersion) {
+      return {
+        action: "npm_update",
+        params: { pkg, targetVersion: oldVersion, rollback: true, oldVersion },
+        command: `npm install -g ${pkg}@${oldVersion}`,
+        description: `downgrade ${pkg} to ${oldVersion}`,
+      };
+    }
+    return {
+      action: "npm_update",
+      params: { pkg, rollback: true },
+      command: `npm uninstall -g ${pkg}`,
+      description: `uninstall ${pkg} (no prior version recorded)`,
     };
   }
 

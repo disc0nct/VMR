@@ -8,6 +8,11 @@ import { computeRiskScore, computeSlaDue } from '../../lib/risk.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb, isSqliteUrl } from '../../lib/db.js';
 import { matchesVuln, buildAliasIndex, candidateVulns } from '../../lib/version.js';
+import { epssToExploitScore } from '../intel/epss.js';
+// EPSS -> exploitMaturity (0-10 scale): null/unknown stays undefined so
+// scoring falls back to the KEV/hasExploit defaults (no regression).
+const epssMaturity = (v: any): number | undefined =>
+  (v && typeof v.epss === 'number' ? epssToExploitScore(v.epss) : undefined);
 import { storeEvidence } from '../report/evidence.js';
 import { signCommand, serverPublicKeyB64 } from '../../lib/pki.js';
 import { getLanUrls, backendPort } from '../../lib/net.js';
@@ -257,7 +262,7 @@ inventoryRouter.post('/:id/inventory', async (req, res) => {
             if (trivyReportedCves.size > 0 && !trivyReportedCves.has(v.cveId) && v.fixedVersion) continue;
             const existingFinding = await prisma.finding.findFirst({ where: { deviceId: updated.id, vulnerabilityId: v.id } });
             if (!existingFinding) {
-              const risk = computeRiskScore({ cvss: v.cvss, isKev: v.kev, criticality: updated.criticality || 3 });
+              const risk = computeRiskScore({ cvss: v.cvss, isKev: v.kev, criticality: updated.criticality || 3, exploitMaturity: epssMaturity(v) });
               const slaDue = computeSlaDue(risk, v.kev, v.cvss);
               const evidence: any = { software: s, matchedAlias: true, cpe: s.cpe || `${s.name} ${s.version}`, fixedVersion: v.fixedVersion };
               // Unique index race guard: a parallel inventory POST may insert
@@ -515,7 +520,7 @@ inventoryRouter.post('/:id/inventory', async (req, res) => {
           if (flippedIds.length) {
             const openF = await prisma.finding.findMany({ where: { vulnerabilityId: { in: flippedIds }, status: 'open' }, include: { vulnerability: true, device: true } as any });
             for (const f of openF as any[]) {
-              const risk = computeRiskScore({ cvss: f.vulnerability.cvss, isKev: true, criticality: f.device?.criticality || 3 });
+              const risk = computeRiskScore({ cvss: f.vulnerability.cvss, isKev: true, criticality: f.device?.criticality || 3, exploitMaturity: epssMaturity(f.vulnerability) });
               const slaDue = computeSlaDue(risk, true, f.vulnerability.cvss);
               await prisma.finding.update({ where: { id: f.id }, data: { riskScore: risk, slaDue } }).catch(() => {});
             }
@@ -550,7 +555,7 @@ inventoryRouter.post('/:id/inventory', async (req, res) => {
               const cvss = typeof tv.cvss === 'number' ? tv.cvss : null;
               const vulnRow = existingVulnMap.get(cveId);
               const isKev = vulnRow?.kev === true || tv.kev === true;
-              const risk = computeRiskScore({ cvss, isKev, criticality: updated.criticality || 3 });
+              const risk = computeRiskScore({ cvss, isKev, criticality: updated.criticality || 3, exploitMaturity: epssMaturity(vulnRow) });
               const evidence: any = { scanner: 'trivy', pkg: tv.pkg, installed: tv.installed, fixed: tv.fixed, severity: tv.severity, target: tv.target, reopenedAt: new Date().toISOString() };
               await prisma.finding.update({
                 where: { id: prior.id },
@@ -563,7 +568,7 @@ inventoryRouter.post('/:id/inventory', async (req, res) => {
           // KEV status: intel DB (seeded/imported) wins, else agent-side flag from its offline KEV cache
           const vulnRow = existingVulnMap.get(cveId);
           const isKev = vulnRow?.kev === true || tv.kev === true;
-          const risk = computeRiskScore({ cvss, isKev, criticality: updated.criticality || 3 });
+          const risk = computeRiskScore({ cvss, isKev, criticality: updated.criticality || 3, exploitMaturity: epssMaturity(vulnRow) });
           const slaDue = computeSlaDue(risk, isKev, cvss);
           const evidence: any = { scanner: 'trivy', pkg: tv.pkg, installed: tv.installed, fixed: tv.fixed, severity: tv.severity, target: tv.target };
           newFindings.push({

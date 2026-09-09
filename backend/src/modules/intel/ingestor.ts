@@ -2,6 +2,11 @@ import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import { isDbAvailable, prisma } from '../../lib/prisma.js';
 import { computeRiskScore, computeSlaDue } from '../../lib/risk.js';
+import { epssToExploitScore } from './epss.js';
+// EPSS -> exploitMaturity (0-10 scale): null/unknown stays undefined so
+// scoring falls back to the KEV/hasExploit defaults (no regression).
+const epssMaturity = (v: any): number | undefined =>
+  (v && typeof v.epss === 'number' ? epssToExploitScore(v.epss) : undefined);
 import pino from 'pino';
 
 const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
@@ -148,12 +153,12 @@ export async function ingestBundle(bundle: Buffer, filename: string, signatureB6
         skipped++;
       }
     }
-    // Recompute risk for open findings (join with updated vuln cvss/kev)
+    // Recompute risk for open findings (join with updated vuln cvss/kev/epss)
     let recomputed = 0;
     try {
       const findings = await prisma.finding.findMany({ where: { status: { not: 'verified_fixed' } }, include: { vulnerability: true, device: true } });
       for (const f of findings) {
-        const risk = computeRiskScore({ cvss: f.vulnerability.cvss, isKev: f.vulnerability.kev, criticality: f.device.criticality, exposure: 0 });
+        const risk = computeRiskScore({ cvss: f.vulnerability.cvss, isKev: f.vulnerability.kev, criticality: f.device.criticality, exposure: 0, exploitMaturity: epssMaturity(f.vulnerability) });
         const slaDue = computeSlaDue(risk, f.vulnerability.kev, f.vulnerability.cvss);
         await prisma.finding.update({ where: { id: f.id }, data: { riskScore: risk, slaDue } });
         recomputed++;

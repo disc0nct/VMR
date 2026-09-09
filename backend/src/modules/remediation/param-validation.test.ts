@@ -102,3 +102,64 @@ describe('create schema â€” command-injection param validation (Fix 3)', () => {
     }
   });
 });
+
+describe("create schema — pip/npm/reboot/snapshot actions", () => {
+  it("accepts pip_update + npm_update with safe pkg names", async () => {
+    if (!(await isDbAvailable())) return;
+    const dev = await createDevice();
+    try {
+      for (const [action, pkg] of [["pip_update", "requests"], ["npm_update", "lodash"]] as const) {
+        const r = await request(app).post("/api/v1/remediations").set("Authorization", op).send({
+          deviceId: dev.id, action, params: { pkg, targetVersion: "9.9.9" },
+        });
+        expect(r.status).toBe(201);
+      }
+    } finally {
+      await cleanup(dev.id);
+    }
+  });
+  it("rejects pip_update shell injection in pkg", async () => {
+    if (!(await isDbAvailable())) return;
+    const dev = await createDevice();
+    try {
+      const r = await request(app).post("/api/v1/remediations").set("Authorization", op).send({
+        deviceId: dev.id, action: "pip_update", params: { pkg: "requests; rm -rf /" },
+      });
+      expect(r.status).toBe(400);
+    } finally {
+      await cleanup(dev.id);
+    }
+  });
+  it("accepts system_reboot with sane delay, rejects bad delay/message", async () => {
+    if (!(await isDbAvailable())) return;
+    const dev = await createDevice();
+    try {
+      const ok = await request(app).post("/api/v1/remediations").set("Authorization", op).send({
+        deviceId: dev.id, action: "system_reboot", params: { delaySeconds: 120, message: "Security patch reboot" },
+      });
+      expect(ok.status).toBe(201);
+      const badDelay = await request(app).post("/api/v1/remediations").set("Authorization", op).send({
+        deviceId: dev.id, action: "system_reboot", params: { delaySeconds: 99999 },
+      });
+      expect(badDelay.status).toBe(400);
+      const badMsg = await request(app).post("/api/v1/remediations").set("Authorization", op).send({
+        deviceId: dev.id, action: "system_reboot", params: { message: "reboot; rm -rf /" },
+      });
+      expect(badMsg.status).toBe(400);
+    } finally {
+      await cleanup(dev.id);
+    }
+  });
+  it("accepts snapshot_create with empty params", async () => {
+    if (!(await isDbAvailable())) return;
+    const dev = await createDevice();
+    try {
+      const r = await request(app).post("/api/v1/remediations").set("Authorization", op).send({
+        deviceId: dev.id, action: "snapshot_create", params: {},
+      });
+      expect(r.status).toBe(201);
+    } finally {
+      await cleanup(dev.id);
+    }
+  });
+});

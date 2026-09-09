@@ -191,20 +191,9 @@ integrationRouter.get('/:provider/test', async (req, res) => {
       }
     }
     if (provider === 'tactical' || provider === 'tacticalrmm' || provider === 'rmm') {
-      const url = process.env.TACTICAL_URL || process.env.TACTICAL_RMM_URL || "";
-      if (!url) {
-        return res.json({ provider: 'tactical', ok: true, latency: Date.now() - start, stub: true, url: 'stub://tactical', message: stubMessage('Tactical RMM', 'TACTICAL_URL') });
-      }
-      // probe tactical
-      try {
-        const controller = new AbortController();
-        const t = setTimeout(() => controller.abort(), 3500);
-        const resP = await fetch(url, { method: 'GET', signal: controller.signal } as any);
-        clearTimeout(t);
-        return res.json({ provider: 'tactical', ok: resP.ok || resP.status < 500, latency: Date.now() - start, stub: false, url, status: resP.status });
-      } catch (e: any) {
-        return res.json({ provider: 'tactical', ok: false, latency: Date.now() - start, stub: false, url, error: String(e).slice(0, 80) });
-      }
+      const mod: any = await import('./adapters/tactical.js');
+      const r = await mod.testConnection();
+      return res.json({ provider: 'tactical', ok: r.ok, latency: r.latency, stub: !!r.stub, url: r.url, error: r.error, agentCount: r.agentCount, status: r.status, ...(r.stub ? { message: stubMessage('Tactical RMM', 'TACTICAL_URL + TACTICAL_TOKEN') } : {}) });
     }
     // Generic fallback: try dispatch log provider or stub
     return res.json({ provider, ok: true, latency: Date.now() - start, stub: true, url: `stub://${provider}`, message: `Unknown provider '${provider}' — no live check available; running in stub mode.` });
@@ -251,6 +240,11 @@ integrationRouter.post('/:provider/dispatch', async (req, res) => {
       const mod: any = await import('./adapters/ocs.js');
       const r = await mod.dispatch(event, payload);
       return res.json({ provider, ...r, ...(r.stub ? stubNote('OCS Inventory', 'OCS_URL') : {}) });
+    }
+    if (provider === 'tactical' || provider === 'tacticalrmm' || provider === 'rmm') {
+      const mod: any = await import('./adapters/tactical.js');
+      const r = await mod.dispatch(event, payload);
+      return res.json({ provider: 'tactical', ...r, ...(r.stub ? stubNote('Tactical RMM', 'TACTICAL_URL + TACTICAL_TOKEN') : {}) });
     }
     // generic via dispatcher
     const data: any = format && String(format).toUpperCase() === 'CEF' ? { event, data: payload, format: 'CEF' } : payload;

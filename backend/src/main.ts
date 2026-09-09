@@ -32,6 +32,7 @@ import { isRevoked } from './lib/pki.js';
 // (Pattern used by lifecycle/routes.ts for worker/lifecycle-feed.js.)
 import './worker/slaChecker.js';
 import './worker/task-timeouts.js';
+import './worker/epss-refresh.js';
 
 // Express 4 + async handlers with no asyncHandler wrapper means any missed
 // try/catch rejects a promise the router never sees — Node's default is to
