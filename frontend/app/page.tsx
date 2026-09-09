@@ -74,9 +74,9 @@ function DeviceStatusStrip({ devices, loading }: { devices: any[]; loading: bool
       <Card.Content className="p-3 pt-0">
         {loading ? (
           <div className="flex flex-wrap gap-2">
-            <Skeleton className="h-7 w-28 skeleton--r-full" />
-            <Skeleton className="h-7 w-28 skeleton--r-full" />
-            <Skeleton className="h-7 w-28 skeleton--r-full" />
+            <Skeleton className="h-7 w-28 rounded-full" />
+            <Skeleton className="h-7 w-28 rounded-full" />
+            <Skeleton className="h-7 w-28 rounded-full" />
           </div>
         ) : devices.length === 0 ? (
           <div className="text-xs text-text-muted mono">No agents enrolled yet — see enrollment below</div>
@@ -513,7 +513,7 @@ export default function Dashboard() {
 
         {/* Stats row */}
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-          {loading ? (<><Skeleton className="h-[104px] w-full skeleton--r-card" /><Skeleton className="h-[104px] w-full skeleton--r-card" /><Skeleton className="h-[104px] w-full skeleton--r-card" /><Skeleton className="h-[104px] w-full skeleton--r-card" /></>) : (
+          {loading ? (<><Skeleton className="h-[76px] w-full" /><Skeleton className="h-[76px] w-full" /><Skeleton className="h-[76px] w-full" /><Skeleton className="h-[76px] w-full" /></>) : (
             <>
               {(() => {
                 const score = Number(summary?.riskScore);

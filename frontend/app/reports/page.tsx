@@ -185,7 +185,7 @@ export default function ReportsPage() {
                 </div>
               ))}
             </div>
-          ) : summaryLoading ? <div className="grid grid-cols-2 md:grid-cols-5 gap-3">{[...Array(5)].map((_, i) => <Skeleton key={i} className="h-[68px]" />)}</div>
+          ) : summaryLoading ? <Skeleton className="h-24" />
           : <EmptyState title="Could not load report summary" description="The summary request failed — KPIs are unavailable, not zero." action={<Button variant="primary" onClick={loadAll}><RotateCcw size={14} className="shrink-0" />Retry</Button>} />}
           {summary && <div className="mt-3 mono text-2xs text-text-muted">Risk {summary.riskScore} • SLA {summary?.compliance?.slaCompliance ?? "—"}% • CIS {summary?.compliance?.cisScore ?? "—"} • {summary?.devices?.total ?? "—"} hosts • {summary?.findings?.total ?? "—"} findings • MTTR {summary?.remediation?.mttrHours ?? "—"}h • auto {summary?.remediation?.autoRate ?? "—"}% • playbooks {summary?.remediation?.playbookSuccessRate ?? "—"}% • reappeared {summary?.findings?.reappeared ?? 0}</div>}
         </Card>
@@ -331,7 +331,7 @@ export default function ReportsPage() {
                     </Table.ScrollContainer>
                   </Table>
                 </div>
-              ) : complianceLoading ? <div className="space-y-2 p-1">{[...Array(5)].map((_, i) => <Skeleton key={i} className="h-6 w-full" />)}</div>
+              ) : complianceLoading ? <Skeleton className="h-24" />
               : <EmptyState title="Could not load compliance reports" description="The compliance request failed — reports are unavailable, not empty." action={<Button variant="primary" onClick={loadAll}><RotateCcw size={14} className="shrink-0" />Retry</Button>} />}
             </Card>
 
@@ -342,7 +342,7 @@ export default function ReportsPage() {
                   <span className="mono text-xs text-text-primary">{b.id}</span>
                   <span className={`text-xs font-mono ${b.passed / b.total > 0.8 ? "text-accent" : "text-amber-600 dark:text-amber-400"}`}>{b.passed}/{b.total}</span>
                 </div>
-              )) : complianceLoading ? <div className="space-y-2">{[...Array(4)].map((_, i) => <Skeleton key={i} className="h-4 w-full" />)}</div>
+              )) : complianceLoading ? <Skeleton />
               : <div className="mono text-xs text-text-muted p-6 text-center">Compliance data unavailable — fix the API and retry</div>}
             </Card>
 

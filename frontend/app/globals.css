@@ -648,21 +648,6 @@ html:not([data-sb="collapsed"]) .icon-when-collapsed { display: none !important;
   --tw-ring-color: transparent !important;
 }
 
-/* ═══ Skeleton radius overrides ═══
-   HeroUI's .skeleton sets its own border-radius, which beats any Tailwind
-   rounded-* utility on the element (same cascade trap as .card) — so radius
-   classes passed to <Skeleton> never applied and every loader rendered at
-   the library default. These companions win by source order (same
-   specificity, loaded after @heroui/styles) and let each loader match what
-   it stands in for: --r-card (24px, same as .card) for card/panel previews,
-   --r-full for pills and avatars. Text/row loaders keep the library default. */
-.skeleton--r-card {
-  border-radius: 24px;
-}
-.skeleton--r-full {
-  border-radius: 9999px;
-}
-
 /* ═══ Centered confirm-dialog header ═══*/
    Delete-device (and future danger confirms): icon above a centered title.
    Plain CSS on the BEM classes — HeroUI v3 ships unlayered styles, so

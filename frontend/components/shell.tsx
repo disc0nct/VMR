@@ -70,7 +70,7 @@ function UserChip({ signingOut }: { signingOut: boolean }) {
             <Skeleton className="h-3 w-24" />
             <Skeleton className="h-2 w-12 ml-auto" />
           </div>
-          <Skeleton className="h-7 w-7 skeleton--r-full" />
+          <Skeleton className="h-7 w-7 rounded-full" />
         </div>
       )}
     </div>
