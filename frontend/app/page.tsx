@@ -513,7 +513,7 @@ export default function Dashboard() {
 
         {/* Stats row */}
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-          {loading ? (<><Skeleton className="h-[76px] w-full rounded-3xl" /><Skeleton className="h-[76px] w-full rounded-3xl" /><Skeleton className="h-[76px] w-full rounded-3xl" /><Skeleton className="h-[76px] w-full rounded-3xl" /></>) : (
+          {loading ? (<><Skeleton className="h-[104px] w-full rounded-3xl" /><Skeleton className="h-[104px] w-full rounded-3xl" /><Skeleton className="h-[104px] w-full rounded-3xl" /><Skeleton className="h-[104px] w-full rounded-3xl" /></>) : (
             <>
               {(() => {
                 const score = Number(summary?.riskScore);

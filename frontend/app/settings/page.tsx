@@ -252,7 +252,7 @@ export default function SettingsPage() {
       <PageHeader title="Settings" subtitle="Platform configuration — global switches, scan behavior, integrations" />
       <PopupToast message={msg} ok={msgOk} onClose={() => setMsg("")} />
       <Content>
-        {loading ? <div className="space-y-4"><Skeleton className="h-20 rounded-3xl" /><Skeleton className="h-20 rounded-3xl" /><Skeleton className="h-20 rounded-3xl" /></div> : (
+        {loading ? <div className="space-y-4"><Skeleton className="h-[140px] rounded-3xl" /><Skeleton className="h-[140px] rounded-3xl" /><Skeleton className="h-[140px] rounded-3xl" /></div> : (
           <div className="space-y-5 max-w-3xl">
             {/* Auto-remediation */}
             <Card title="Remediation" subtitle="Controls automatic patching behavior">

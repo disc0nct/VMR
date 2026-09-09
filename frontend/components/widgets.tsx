@@ -315,7 +315,7 @@ export function RemediationKanban({ tasks, hostById, loading }: { tasks: any[]; 
       <Card.Content>
         {loading ? (
           <div className="grid grid-cols-2 md:grid-cols-4 gap-2 mt-3">
-            {[...Array(8)].map((_, i) => <Skeleton key={i} className="h-16 w-full rounded-3xl" />)}
+            {[...Array(8)].map((_, i) => <Skeleton key={i} className="h-[120px] w-full rounded-3xl" />)}
           </div>
         ) : (
         <div className="grid grid-cols-2 md:grid-cols-4 gap-2 mt-3">
