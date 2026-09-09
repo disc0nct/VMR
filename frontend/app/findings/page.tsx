@@ -183,6 +183,20 @@ export default function FindingsPage() {  const auth = useAuth();
   const [dateTo, setDateTo] = useState("");
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(15);
+  // Table view: "grouped" collapses same-package findings into expandable
+  // group rows; "flat" lists every finding (the pre-grouping layout) — a big
+  // expanded group can render thousands of rows and feel slow, so the user
+  // picks. Persisted; does NOT change the result set, only the rendering.
+  type FindingsView = "grouped" | "flat";
+  const [view, setView] = useState<FindingsView>(() => {
+    try {
+      return typeof window !== "undefined" && localStorage.getItem("vmr-findings-view") === "flat" ? "flat" : "grouped";
+    } catch { return "grouped"; }
+  });
+  function setViewPersisted(v: FindingsView) {
+    setView(v);
+    try { localStorage.setItem("vmr-findings-view", v); } catch {}
+  }
   // True filtered count from the server (pre-pagination). Replaces the old
   // `findings.length` pager math, which was capped at the API's 500-row slice.
   const [serverTotal, setServerTotal] = useState(0);
@@ -415,8 +429,11 @@ export default function FindingsPage() {  const auth = useAuth();
     setFetchError("");
     try {
       let fetches = 0;
+      // Fill target depends on the view: flat needs pageSize FINDINGS,
+      // grouped needs pageSize COLLAPSED rows (a group counts as one).
+      const covered = () => (view === "flat" ? findingsRef.current.length : countCollapsedRows(findingsRef.current));
       while (!exhaustedRef.current && fetches < FILL_FETCH_CAP &&
-          countCollapsedRows(findingsRef.current) < uiPage * pageSize) {
+          covered() < uiPage * pageSize) {
         const params = buildParams(FILL_LIMIT, nextOffsetRef.current);
         const t = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
         const res = await fetch(`${API}/findings?${params.toString()}`, { headers: t ? { Authorization: `Bearer ${t}` } : {} });
@@ -441,22 +458,25 @@ export default function FindingsPage() {  const auth = useAuth();
     // NOTE: buildParams intentionally reads render-scope filter state; the
     // useCallback dep list pins it to the same filterKey identity.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [filterKey, filters, deviceFilter, severityFilter, dateFrom, dateTo, pageSize, sortDescriptor]);
+  }, [filterKey, filters, deviceFilter, severityFilter, dateFrom, dateTo, pageSize, sortDescriptor, view]);
 
   useEffect(() => {
     // Any result-set change restarts from UI page 1 with a fresh accumulation.
+    // (view is deliberately NOT a dep — switching views keeps page + cache.)
     setPage(1);
     setExpandedGroups(new Set());
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     void ensurePage(1, true);
-  }, [filterKey, ensurePage]);
+  }, [filterKey]);
 
   useEffect(() => {
     // Pager navigation fills forward through the accumulation (Next clicks
-    // fetch incrementally; already-loaded pages render instantly).
+    // fetch incrementally; already-loaded pages render instantly). A view
+    // switch re-ensures too (flat may need more raw findings loaded).
     // ensurePage identity changes are owned by the filter effect above.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     void ensurePage(page, false);
-  }, [page]);
+  }, [page, view]);
 
   // Deep link support (dashboard charts, device pages, remediations CVE links):
   // /findings?deviceId=x&severity=High&kev=true&status=open&q=CVE-... .
@@ -505,30 +525,36 @@ export default function FindingsPage() {  const auth = useAuth();
 
   // Grouping runs over the WHOLE accumulation (not one server page), so a
   // package split across fetch boundaries still collapses into one group.
+  // Flat view skips grouping entirely (tree still built — countCollapsedRows
+  // in the fill loop needs the same buckets — but is not rendered).
   const tree: RowNode[] = useMemo(() => buildTree(findings, deviceNameById), [findings, deviceNameById]);
 
-  // UI pages are windows over COLLAPSED rows (a group = one row), always
-  // pageSize rows when loaded. serverTotal counts FINDINGS, so it is only an
-  // upper bound until exhausted — then the pager clamps to the exact rows.
+  // UI pages are windows over DISPLAYED rows: collapsed rows in grouped view
+  // (a group = one row), raw findings in flat view. serverTotal counts
+  // FINDINGS, so in grouped view it is only an upper bound until exhausted —
+  // then the pager clamps to the exact rows.
   const serverPages = Math.max(1, Math.ceil(serverTotal / pageSize));
-  const totalPages = exhausted ? Math.max(1, Math.ceil(tree.length / pageSize)) : serverPages;
+  const groupedTotalPages = exhausted ? Math.max(1, Math.ceil(tree.length / pageSize)) : serverPages;
+  const flatLoadedTotal = exhausted ? findings.length : serverTotal;
+  const flatTotalPages = Math.max(1, Math.ceil(flatLoadedTotal / pageSize));
+  const totalPages = view === "flat" ? flatTotalPages : groupedTotalPages;
   const safePage = Math.min(Math.max(1, page), totalPages);
+  const dataLen = view === "flat" ? findings.length : tree.length;
   let sliceStart = (safePage - 1) * pageSize;
   // Far jump past what is loaded (not yet exhausted): show the last loaded
   // window instead of an empty page; Next clicks keep filling forward.
-  if (sliceStart >= tree.length && tree.length > 0) sliceStart = Math.max(0, tree.length - pageSize);
-  const pageNodes = tree.slice(sliceStart, sliceStart + pageSize);
-  const rowStart = tree.length === 0 ? 0 : sliceStart + 1;
-  const rowEnd = sliceStart + pageNodes.length;
-  // Exact row total for the pager once fully loaded (else findings approx).
-  const pagerTotal = exhausted ? tree.length : serverTotal;
+  if (sliceStart >= dataLen && dataLen > 0) sliceStart = Math.max(0, dataLen - pageSize);
+  const pageNodes = view === "flat" ? [] : tree.slice(sliceStart, sliceStart + pageSize);
+  const flatPageFindings = view === "flat" ? findings.slice(sliceStart, sliceStart + pageSize) : [];
+  const shownCount = view === "flat" ? flatPageFindings.length : pageNodes.length;
+  const rowStart = dataLen === 0 ? 0 : sliceStart + 1;
+  const rowEnd = sliceStart + shownCount;
+  // Exact total for the pager once fully loaded (else findings approx).
+  const pagerTotal = view === "flat" ? flatLoadedTotal : (exhausted ? tree.length : serverTotal);
   // Member findings of the DISPLAYED rows (drives the selection bridge).
-  const displayedFindings = useMemo(
-    () => pageNodes.flatMap((n) => (n.group ? n.children.map((c) => c.finding) : [n.finding])),
-    // pageNodes is a fresh slice each render — recompute is cheap (≤ pageSize).
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [tree, safePage, pageSize, sliceStart]
-  );
+  const displayedFindings = view === "flat"
+    ? flatPageFindings
+    : pageNodes.flatMap((n) => (n.group ? n.children.map((c) => c.finding) : [n.finding]));
   const groupMembers = useMemo(() => {
     const m = new Map<string, string[]>();
     for (const n of tree) {
@@ -536,10 +562,12 @@ export default function FindingsPage() {  const auth = useAuth();
     }
     return m;
   }, [tree]);
-  // Flattened render list: the DISPLAYED page window of group headers
-  // interleaved with visible members. Expanding a group adds its member
-  // rows below the header (page may exceed pageSize while expanded).
+  // Flattened render list. Grouped: the DISPLAYED page window of group
+  // headers interleaved with visible members (expanding adds member rows
+  // below the header, so the page may exceed pageSize while expanded).
+  // Flat: every finding renders as its own row, no headers.
   const flatRows = useMemo(() => {
+    if (view === "flat") return flatPageFindings.map((f: any) => ({ kind: "finding" as const, f }));
     const out: { kind: "group" | "finding"; node?: RowNode; f?: any; indented?: boolean }[] = [];
     for (const n of pageNodes) {
       if (!n.group) { out.push({ kind: "finding", f: n.finding }); continue; }
@@ -549,7 +577,7 @@ export default function FindingsPage() {  const auth = useAuth();
       }
     }
     return out;
-  }, [pageNodes, expandedGroups]);
+  }, [view, flatPageFindings, pageNodes, expandedGroups]);
   function toggleGroup(id: string) {
     setExpandedGroups((prev) => {
       const next = new Set(prev);
@@ -972,8 +1000,12 @@ export default function FindingsPage() {  const auth = useAuth();
             />
           ) : (
             <>
+              {/* Table toolbar: bulk actions (when rows are checked) + view
+                  toggle (grouped sponsors expandable package rows; all lists
+                  every finding — faster when a group holds thousands). */}
+              <div className="flex flex-wrap items-center gap-2 px-3 py-2 border-b border-[var(--border-default)] bg-[var(--bg-app)]">
               {checked.size > 0 && (
-                <div className="flex flex-wrap items-center gap-2 px-3 py-2 border-b border-[var(--border-default)] bg-[var(--bg-app)]">
+                <>
                   <span className="mono text-2xs text-text-primary font-medium">{checked.size} selected</span>
                   <ButtonGroup>
                     {can("approve") ? (
@@ -996,8 +1028,29 @@ export default function FindingsPage() {  const auth = useAuth();
                     )}
                   </ButtonGroup>
                   <Button variant="ghost" size="sm" className="h-auto px-1 underline" onPress={() => setChecked(new Set())}><X size={14} className="shrink-0" />Clear</Button>
-                </div>
+                </>
               )}
+                <div className="ml-auto flex items-center gap-2">
+                  <span className="mono text-2xs uppercase tracking-wide text-text-muted">View</span>
+                  <Tabs
+                    selectedKey={view}
+                    onSelectionChange={(k) => setViewPersisted(String(k) === "flat" ? "flat" : "grouped")}
+                  >
+                    <Tabs.ListContainer>
+                      <Tabs.List aria-label="Table view">
+                        <Tabs.Tab id="grouped" className="mono text-xs whitespace-nowrap">
+                          Grouped
+                          <Tabs.Indicator />
+                        </Tabs.Tab>
+                        <Tabs.Tab id="flat" className="mono text-xs whitespace-nowrap">
+                          All
+                          <Tabs.Indicator />
+                        </Tabs.Tab>
+                      </Tabs.List>
+                    </Tabs.ListContainer>
+                  </Tabs>
+                </div>
+              </div>
                <ScrollShadow className="max-h-[600px]">
                 <Table>
                     <Table.ResizableContainer onResizeEnd={handleResizeEnd}>
@@ -1477,7 +1530,7 @@ export default function FindingsPage() {  const auth = useAuth();
 
         {/* Footer */}
         <div className="flex items-center justify-between text-2xs text-text-muted mono">
-          <span>Rows {rowStart}–{rowEnd} of {pagerTotal.toLocaleString()} · {serverTotal.toLocaleString()} findings (page {safePage}/{totalPages}){exhausted ? "" : " · more load as you page"}</span>
+          <span>{view === "flat" ? `Findings ${rowStart}–${rowEnd}` : `Rows ${rowStart}–${rowEnd}`} of {pagerTotal.toLocaleString()} · {serverTotal.toLocaleString()} findings (page {safePage}/{totalPages}){exhausted ? "" : " · more load as you page"}</span>
         </div>
 
         {/* Evidence modal — per-finding before/after attestation payload */}
