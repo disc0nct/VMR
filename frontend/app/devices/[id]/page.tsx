@@ -321,16 +321,26 @@ export default function DevicePage() {
   const d = data.device || data;
   const sw = data.software || [];
   // Human-friendly identity: lastSeen as plain "17s ago", IP shown as a real
-  // address (strip IPv6-mapped ::ffff: prefix), online dot up front.
+  // address (strip IPv6-mapped ::ffff: prefix).
   const ip = String(d.ip || d.ipAddress || "").replace(/^::ffff:/, "") || null;
-  const online = d.online === true || (d.lastSeen && (Date.now() - new Date(d.lastSeen).getTime()) < 5 * 60 * 1000);
-  const onlineLabel = d.online === true ? "Online" : "Offline";
+  // ONE online truth for the whole card (dot + label + chip): prefer the
+  // server's heartbeat verdict, else the freshest of heartbeat/lastSeen.
+  // (The old code colored the dot by lastSeen but labeled from d.online,
+  // which the detail endpoint never sent — green dot next to "Offline".)
+  const hbMs = d.lastHeartbeat ? new Date(d.lastHeartbeat).getTime() : 0;
+  const seenMs = d.lastSeen ? new Date(d.lastSeen).getTime() : 0;
+  const lastActiveMs = Math.max(hbMs, seenMs);
+  const online = typeof d.online === "boolean"
+    ? d.online
+    : (lastActiveMs > 0 && (Date.now() - lastActiveMs) < 5 * 60 * 1000);
+  const onlineLabel = online ? "Online" : "Offline";
+  const lastActiveIso = lastActiveMs > 0 ? new Date(lastActiveMs).toISOString() : null;
 
   return (
     <Shell active="/devices">
       <PageHeader
-        title={d.hostname}
-        subtitle={`${onlineLabel} • ${prettyOs(d.os, d.osVersion)} • ${d.arch} • tier ${d.criticality} • last seen ${timeAgo(d.lastSeen)}`}
+        title="Device details"
+        subtitle="Host inventory, findings and remediation history"
         actions={
           <div className="flex items-center gap-2 flex-wrap">
             {canApprove ? (
@@ -409,41 +419,39 @@ export default function DevicePage() {
             single back link lives here — the shell topbar already carries the
             nav; the PageHeader itself has no duplicate arrow. */}
         <Card>
-          <div className="flex items-center justify-between gap-3 flex-wrap">
+          <Link href="/devices" className="mono text-xs text-accent hover:underline inline-flex items-center gap-1 mb-2">
+            <ArrowLeft size={14} className="shrink-0" />All devices
+          </Link>
+          <div className="flex items-center gap-3 flex-wrap">
             <div className="flex items-center gap-3 flex-wrap">
               <span className={`inline-block h-2.5 w-2.5 rounded-full ${online ? "bg-[var(--success)]" : "bg-[var(--vermilion)]"}`} aria-hidden />
               <span className="display text-xl font-bold">{d.hostname}</span>
               <Chip color="default" variant="soft" size="sm">{d.group || "default"}</Chip>
               <Chip color={online ? "success" : "danger"} variant="soft" size="sm">{onlineLabel}</Chip>
               {d.certFingerprint && <Chip color="default" variant="soft" size="sm" className="font-mono text-2xs">Certificate verified</Chip>}
+              {canDeleteDevice && (
+                <DeleteDeviceButton
+                  deviceId={String(d.id)}
+                  hostname={d.hostname || String(d.id)}
+                  online={online}
+                  findingCount={findingsTotal}
+                  compact
+                  onDeleted={() => { router.push("/devices"); }}
+                />
+              )}
             </div>
-            <Link href="/devices" className="mono text-xs text-accent hover:underline inline-flex items-center gap-1">
-              <ArrowLeft size={14} className="shrink-0" />All devices
-            </Link>
           </div>
           <div className="text-sm text-text-secondary mt-2 flex flex-wrap gap-x-6 gap-y-1">
             <span><span className="text-text-muted">Operating system:</span> {prettyOs(d.os, d.osVersion)}</span>
             <span><span className="text-text-muted">Architecture:</span> {d.arch}</span>
             <span><span className="text-text-muted">Criticality:</span> tier {d.criticality}</span>
-            <span><span className="text-text-muted">Last seen:</span> {timeAgo(d.lastSeen)} ({fmtDateTime(d.lastSeen)})</span>
+            <span><span className="text-text-muted">Last seen:</span> {lastActiveIso ? <>{timeAgo(lastActiveIso)} ({fmtDateTime(lastActiveIso)})</> : "never"}</span>
             <span><span className="text-text-muted">IP address:</span> {ip || "unknown"}</span>
           </div>
           <div className="mono text-2xs text-text-muted mt-2 pt-2 border-t border-[var(--border-default)] flex flex-wrap gap-x-4 gap-y-1">
             <span>Device ID: {d.id}</span>
             <span>TLS fingerprint: {d.certFingerprint ? shortHash(d.certFingerprint) : "—"}</span>
           </div>
-          {canDeleteDevice && (
-            <div className="mt-2">
-              <DeleteDeviceButton
-                deviceId={String(d.id)}
-                hostname={d.hostname || String(d.id)}
-                online={d.online}
-                findingCount={findingsTotal}
-                compact
-                onDeleted={() => { router.push("/devices"); }}
-              />
-            </div>
-          )}
         </Card>
 
         {/* Lifecycle card — human sentences, not raw field dumps */}

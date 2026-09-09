@@ -143,7 +143,14 @@ inventoryRouter.get('/:id', async (req, res) => {
     if (!d) return null;
     const sw = await prisma.software.findMany({ where: { deviceId: d.id } });
     const exc: any = await prisma.eolException.findUnique({ where: { deviceId: d.id } });
-    return { device: { ...d, ip: d.agent?.ipAddress, lifecycle: deviceLifecyclePayload(d, exc) }, software: sw, source: 'db' };
+    // Same online rule as the list endpoint (agent heartbeat < 5 min). The
+    // detail payload previously omitted `online` entirely, so the device page
+    // derived status from the (hourly) inventory lastSeen and disagreed with
+    // the devices list (green dot vs "Offline" label).
+    const hb = d.agent?.lastHeartbeat ? new Date(d.agent.lastHeartbeat).getTime() : 0;
+    const hbAgeMs = hb ? Date.now() - hb : Infinity;
+    const isOnline = hbAgeMs < 5 * 60 * 1000;
+    return { device: { ...d, ip: d.agent?.ipAddress, online: isOnline, lastHeartbeat: d.agent?.lastHeartbeat?.toISOString() || null, heartbeatAgeSeconds: hb ? Math.round(hbAgeMs / 1000) : null, lifecycle: deviceLifecyclePayload(d, exc) }, software: sw, source: 'db' };
   }, async () => {
     await ensureFallbackSeeded();
     const d = devices.find(x => x.id === req.params.id);
