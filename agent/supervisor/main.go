@@ -2845,35 +2845,56 @@ if (Test-Path $staged) {
 			log.Printf("self_update swap: helper spawned (will replace binary after exit + restart service)")
 		}
 	default: // linux
-		script := filepath.Join(cfg.DataDir, "self_swap.sh")
-		content := fmt.Sprintf(`#!/bin/sh
-# VMR agent self-update swap (auto-generated)
-STAGED='%s'
-EXE='%s'
-PID0=%d
-i=0
-while [ $i -lt 60 ]; do
-  kill -0 "$PID0" 2>/dev/null || break
-  sleep 1
-  i=$((i+1))
-done
-if [ -f "$STAGED" ]; then
-  cp "$STAGED" "$EXE.new" && chmod 0755 "$EXE.new" && mv "$EXE.new" "$EXE"
-  rm -f "$STAGED"
-  systemctl restart vmr-agent 2>/dev/null || true
-fi
-`, staged, exe, pid)
-		if err := os.WriteFile(script, []byte(content), 0700); err != nil {
-			log.Printf("self_update swap: write helper: %v", err)
+		// Synchronous swap: renaming a file over a running executable is safe
+		// on Linux (the running process keeps the old inode mapped). No
+		// detached helper is used — and none is wanted: a helper spawned here
+		// lives in the service's cgroup, so systemd kills it during the very
+		// restart it is supposed to perform, and the staged binary silently
+		// never lands (proven live: vmr-agent.update stranded, old binary
+		// kept running across two self_update cycles).
+		newPath := exe + ".new"
+		if err := copyFilePreserve(staged, newPath); err != nil {
+			log.Printf("self_update swap: stage copy: %v", err)
 			return
 		}
-		c := exec.Command("sh", "-c", fmt.Sprintf("nohup sh %s >/dev/null 2>&1 &", script))
-		if err := c.Start(); err != nil {
-			log.Printf("self_update swap: spawn helper: %v", err)
-		} else {
-			log.Printf("self_update swap: helper spawned (will replace binary + systemctl restart vmr-agent)")
+		if err := os.Chmod(newPath, 0755); err != nil {
+			log.Printf("self_update swap: chmod: %v", err)
+			os.Remove(newPath)
+			return
 		}
+		if err := os.Rename(newPath, exe); err != nil {
+			log.Printf("self_update swap: rename: %v", err)
+			os.Remove(newPath)
+			return
+		}
+		os.Remove(staged)
+		log.Printf("self_update swap: binary replaced, restarting vmr-agent service")
+		c := exec.Command("systemctl", "restart", "vmr-agent")
+		if err := c.Start(); err != nil {
+			log.Printf("self_update swap: systemctl restart not started (non-systemd?): %v", err)
+		}
+		// The caller exits right after this; under systemd the restart above
+		// SIGTERMs us and the unit comes back on the new binary. Without
+		// systemd the operator restarts the agent manually.
 	}
+}
+
+// copyFilePreserve copies src to dst (overwriting) preserving no metadata
+// except what the caller chmods afterwards. Small helper so the self-update
+// swap path stays dependency-free.
+func copyFilePreserve(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0755)
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+	_, err = io.Copy(out, in)
+	return err
 }
 
 // ensureTools silently installs trivy and osquery if not present.
