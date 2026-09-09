@@ -91,7 +91,7 @@ export function Card({ title, subtitle, actions, children, className = "", paddi
   title?: string; subtitle?: string; actions?: React.ReactNode; children: React.ReactNode; className?: string; padding?: string;
 }) {
   return (
-    <HeroCard variant="transparent" className={`bg-surface border border-[var(--border-default)] rounded-lg shadow-sm ${className}`}>
+    <HeroCard variant="transparent" className={`bg-surface border border-[var(--border-default)] shadow-sm ${className}`}>
       {(title || actions) && (
         <HeroCard.Header className="flex flex-row flex-wrap items-center justify-between gap-3 px-4 pt-3 pb-2">
           <div>
@@ -114,7 +114,7 @@ export function Stat({ label, value, sub, accent = "default", meter, valueColor 
 }) {
   const color = accent === "danger" ? "text-danger" : accent === "accent" ? "text-accent" : accent === "warning" ? "text-amber-600 dark:text-amber-400" : "text-text-primary";
   return (
-    <HeroCard variant="transparent" className="bg-surface border border-[var(--border-default)] rounded-lg p-4 flex flex-col">
+    <HeroCard variant="transparent" className="bg-surface border border-[var(--border-default)] p-4 flex flex-col">
       <div className="text-2xs font-mono uppercase tracking-[0.08em] text-text-muted">{label}</div>
       <div className="display text-2xl font-bold mt-1" style={valueColor ? { color: valueColor } : undefined}>
         {!valueColor && <span className={color}>{value}</span>}
