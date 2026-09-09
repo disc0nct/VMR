@@ -1172,8 +1172,8 @@ export default function FindingsPage() {  const auth = useAuth();
                                   <Button isIconOnly variant="ghost" size="sm" aria-label={isOpen ? `Collapse ${g.pkg}` : `Expand ${g.pkg}`} onPress={() => toggleGroup(item.node.id)}>
                                     <ChevronRight size={14} className={isOpen ? "rotate-90 transition-transform" : "transition-transform"} />
                                   </Button>
-                                  <span className="block truncate mono text-xs font-semibold text-text-primary max-w-[160px]">{g.pkg}</span>
-                                  <Chip color="default" variant="soft" size="sm">{g.count}</Chip>
+                                  <span className="block truncate mono text-xs font-semibold text-text-primary max-w-[160px] flex-1 min-w-0">{g.pkg}</span>
+                                  <Chip color="default" variant="soft" size="sm" className="shrink-0 min-w-12 justify-center tabular-nums">{g.count}</Chip>
                                 </span>
                               </Table.Cell>
                               <Table.Cell><span className="mono text-2xs text-text-muted block truncate">{g.count} findings</span></Table.Cell>
