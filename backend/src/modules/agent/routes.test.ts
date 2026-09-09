@@ -76,13 +76,17 @@ describe("agent install + heartbeat failover contract", () => {
     const path = require("node:path");
     const distDir = path.resolve(path.dirname(require("node:url").fileURLToPath(import.meta.url)), "../../../..", "agent", "dist");
     const catalogPath = path.join(distDir, "msu-catalog.json");
+    // Save + restore the REAL catalog (the KB gate reads it live): a
+    // previous fixture write+rm here deleted it and broke T05's dispatch.
+    const realCatalog = fs.existsSync(catalogPath) ? fs.readFileSync(catalogPath, "utf8") : null;
     fs.writeFileSync(catalogPath, JSON.stringify({ "4012212": { file: "x.msu" }, "9999999": { file: "y.msu" } }));
     try {
       const r = await request(app).get("/api/v1/agent/msu-catalog");
       expect(r.status).toBe(200);
       expect(r.body.kbs).toEqual(["4012212", "9999999"]);
     } finally {
-      fs.rmSync(catalogPath, { force: true });
+      if (realCatalog !== null) fs.writeFileSync(catalogPath, realCatalog);
+      else fs.rmSync(catalogPath, { force: true });
     }
   });
 });
@@ -105,8 +109,10 @@ describe("GET /api/v1/agent/msu/:kb (KB catalog)", () => {
 
   it("serves a catalogued msu with hash headers", async () => {
     // Fixture: write a placeholder catalog + msu (into the msu/ subdir the
-    // route serves from), clean up after.
+    // route serves from), clean up after. Real catalog is saved + restored —
+    // rmSync here previously deleted it for the rest of the suite (T05 gate).
     fs.mkdirSync(msuDir, { recursive: true });
+    const realCatalog = fs.existsSync(catalogPath) ? fs.readFileSync(catalogPath, "utf8") : null;
     fs.writeFileSync(msuPath, "MSU-FIXTURE-BYTES");
     fs.writeFileSync(catalogPath, JSON.stringify({
       "9999999": { file: "test-kb-fixture.msu", sha256: require("node:crypto").createHash("sha256").update("MSU-FIXTURE-BYTES").digest("hex") },
@@ -118,18 +124,21 @@ describe("GET /api/v1/agent/msu/:kb (KB catalog)", () => {
       expect(Buffer.from(r.body).toString()).toBe("MSU-FIXTURE-BYTES");
     } finally {
       fs.rmSync(msuPath, { force: true });
-      fs.rmSync(catalogPath, { force: true });
+      if (realCatalog !== null) fs.writeFileSync(catalogPath, realCatalog);
+      else fs.rmSync(catalogPath, { force: true });
     }
   });
 
   it("404s when a catalogued KBs file is missing on disk", async () => {
+    const realCatalog = fs.existsSync(catalogPath) ? fs.readFileSync(catalogPath, "utf8") : null;
     fs.writeFileSync(catalogPath, JSON.stringify({ "8888888": { file: "missing-file.msu" } }));
     try {
       const r = await request(app).get("/api/v1/agent/msu/8888888");
       expect(r.status).toBe(404);
       expect(r.body.error).toContain("not cached on disk");
     } finally {
-      fs.rmSync(catalogPath, { force: true });
+      if (realCatalog !== null) fs.writeFileSync(catalogPath, realCatalog);
+      else fs.rmSync(catalogPath, { force: true });
     }
   });
 });

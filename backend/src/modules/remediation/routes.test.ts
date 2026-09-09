@@ -373,6 +373,9 @@ describe("KB catalog stamping + wusa-exit verification", () => {
     if (!(await isDbAvailable())) return;
     const crypto = require("node:crypto");
     const sha = crypto.createHash("sha256").update("MSU-TEST-BYTES").digest("hex");
+    // Save + restore the REAL catalog (the KB gate reads it live): a fixture
+    // write+rm here previously deleted it and broke T05's dispatch.
+    const realCatalog = fs.existsSync(catalogPath) ? fs.readFileSync(catalogPath, "utf8") : null;
     fs.writeFileSync(catalogPath, JSON.stringify({ "7777777": { file: "KB7777777.msu", sha256: sha } }));
     const { tenant, dev } = await createDevice("rt-msu-" + uid());
     const { vuln, finding } = await createVulnFinding(dev.id, (tenant as any).id, "M");
@@ -385,13 +388,15 @@ describe("KB catalog stamping + wusa-exit verification", () => {
       expect(c.body.task.paramsJson.msuSha256).toBe(sha);
       expect(c.body.task.paramsJson.msuSkipped).toBeUndefined();
     } finally {
-      fs.rmSync(catalogPath, { force: true });
+      if (realCatalog !== null) fs.writeFileSync(catalogPath, realCatalog);
+      else fs.rmSync(catalogPath, { force: true });
       await cleanup({ deviceId: dev.id, vulnIds: [vuln.id] });
     }
   });
 
   it("does NOT stamp msuUrl when the catalog entry lacks sha256 (agent fail-closes) — records msuSkipped", async () => {
     if (!(await isDbAvailable())) return;
+    const realCatalog = fs.existsSync(catalogPath) ? fs.readFileSync(catalogPath, "utf8") : null;
     fs.writeFileSync(catalogPath, JSON.stringify({ "8888888": { file: "KB8888888.msu" } }));
     const { tenant, dev } = await createDevice("rt-msu-nosha-" + uid());
     const { vuln, finding } = await createVulnFinding(dev.id, (tenant as any).id, "N");
@@ -404,7 +409,8 @@ describe("KB catalog stamping + wusa-exit verification", () => {
       expect(c.body.task.paramsJson.msuSha256).toBeUndefined();
       expect(c.body.task.paramsJson.msuSkipped).toBe("catalog entry missing sha256");
     } finally {
-      fs.rmSync(catalogPath, { force: true });
+      if (realCatalog !== null) fs.writeFileSync(catalogPath, realCatalog);
+      else fs.rmSync(catalogPath, { force: true });
       await cleanup({ deviceId: dev.id, vulnIds: [vuln.id] });
     }
   });

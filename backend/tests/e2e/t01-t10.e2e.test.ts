@@ -501,7 +501,28 @@ describe("T01-T10 E2E — PFE Gap Closure", () => {
   });
 
   it("T05 Patch Windows — patch_install + reboot flag (KB marked success)", async () => {
-    const params = { kb: "KB5034441", cve: "CVE-2099-00500", reboot: true };
+    // KB gate contract: patch_install only schedules for KBs with a cached,
+    // hashed MSU in agent/dist/msu-catalog.json (uncatalogued KBs are refused
+    // 409 KB_NOT_CATALOGUED). Seed the catalog entry for this test's KB
+    // (save/restore the real catalog) so the dispatch is deterministic no
+    // matter which suites ran before.
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const crypto = require("node:crypto");
+    // NOTE: tests/e2e is 3 levels below the repo root (backend/tests/e2e ->
+    // root is 3x up), unlike backend/src/modules/agent which is 4 deep.
+    const distDir = path.resolve(path.dirname(require("node:url").fileURLToPath(import.meta.url)), "../../..", "agent", "dist");
+    const catalogPath = path.join(distDir, "msu-catalog.json");
+    const msuDir = path.join(distDir, "msu");
+    const realCatalog = fs.existsSync(catalogPath) ? fs.readFileSync(catalogPath, "utf8") : null;
+    fs.mkdirSync(msuDir, { recursive: true });
+    fs.writeFileSync(path.join(msuDir, "KB4577586-fixture.msu"), "MSU-T05-FIXTURE-BYTES");
+    fs.writeFileSync(catalogPath, JSON.stringify({
+      ...(realCatalog ? JSON.parse(realCatalog) : {}),
+      "4577586": { file: "KB4577586-fixture.msu", sha256: crypto.createHash("sha256").update("MSU-T05-FIXTURE-BYTES").digest("hex") },
+    }));
+    try {
+      const params = { kb: "KB4577586", cve: "CVE-2099-00500", reboot: true };
     const createRes = await request(app)
       .post("/api/v1/remediations")
       .set("Authorization", bearer("Operator"))
@@ -530,7 +551,7 @@ describe("T01-T10 E2E — PFE Gap Closure", () => {
     const result = await request(app)
       .post(`/api/v1/remediations/${winTaskId}/result`)
       .set("Authorization", bearer("Operator"))
-      .send({ exitCode: 0, stdout: "Installed KB5034441, reboot_required=true", preHash: "sha256:pre-win", postHash: "sha256:post-win", attestationSig: "ed25519:win" });
+      .send({ exitCode: 0, stdout: "Installed KB4577586, reboot_required=true", preHash: "sha256:pre-win", postHash: "sha256:post-win", attestationSig: "ed25519:win" });
     expect(result.status).toBe(200);
     expect(result.body.task.status).toBe("success");
 
@@ -541,6 +562,12 @@ describe("T01-T10 E2E — PFE Gap Closure", () => {
     const resJson: any = fetched.body.task.resultJson || fetched.body.task.resultJson === "string" ? fetched.body.task.resultJson : result.body.task.resultJson;
     const stdout = typeof resJson === "string" ? JSON.parse(resJson).stdout : resJson?.stdout;
     if (stdout) expect(String(stdout).toLowerCase()).toContain("reboot");
+    } finally {
+      // Restore the real catalog (T05 seeded its own fixture entry above).
+      if (realCatalog !== null) fs.writeFileSync(catalogPath, realCatalog);
+      else fs.rmSync(catalogPath, { force: true });
+      fs.rmSync(path.join(msuDir, "KB4577586-fixture.msu"), { force: true });
+    }
   });
 
   it("T06 Post-check — precheck disk/connectivity ok (checks payload in audit)", async () => {
