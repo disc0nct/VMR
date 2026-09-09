@@ -463,6 +463,24 @@ export function loadMsuCatalog(): Record<string, MsuCatalogEntry> {
   }
 }
 
+// Real KB size/offline estimation source: the actual cached .msu bytes.
+// { sizeBytes: null } for unknown KBs (never invent numbers) — the findings
+// UI renders "size unknown" for those, and the remediate-KB modal shows the
+// true on-disk size for catalogued ones. Exported for the vuln routes to
+// annotate KbArticles + for unit tests.
+export function msuSizeForKb(kb: string): { sizeBytes: number | null } {
+  const kbNum = String(kb || '').replace(/^kb/i, '').replace(/\D/g, '');
+  if (!kbNum) return { sizeBytes: null };
+  const entry = loadMsuCatalog()[kbNum];
+  if (!entry?.file) return { sizeBytes: null };
+  try {
+    const st = fs.statSync(path.join(MSU_DIR, entry.file));
+    return { sizeBytes: Number.isFinite(st.size) ? st.size : null };
+  } catch {
+    return { sizeBytes: null };
+  }
+}
+
 const MSU_DIR = path.join(DIST_DIR, 'msu');
 
 agentRouter.get('/msu/:kb', (req, res) => {

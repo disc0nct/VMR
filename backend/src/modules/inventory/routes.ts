@@ -71,6 +71,36 @@ function emptyPendingReboot(): { flag: boolean; since: string | null; source: an
   return { flag: false, since: null, source: null };
 }
 
+// Merge task-derived 3010 reboot evidence with the agent-collector signal
+// (Device.pendingRebootJson). Either source being positive sets the flag;
+// `since` = earliest positive timestamp; both sources ride along in `source`
+// so the UI can show WHY. `reason` is a flat human string (UI convenience).
+// Pure + exported for unit tests.
+export function mergeReboot(taskDerived: { flag: boolean; since: string | null; source: any } | undefined, agentJson: any): { flag: boolean; since: string | null; source: any; reason: string | null } {
+  let agent: any = null;
+  try {
+    agent = typeof agentJson === 'string' ? JSON.parse(agentJson) : agentJson;
+  } catch { agent = null; }
+  const agentFlag = !!(agent && agent.flag === true);
+  const taskFlag = !!(taskDerived && taskDerived.flag === true);
+  if (!agentFlag && !taskFlag) return { flag: false, since: null, source: null, reason: null };
+  const sincandidates = [taskDerived?.since, agent?.since].filter((s: any): s is string => typeof s === 'string' && !Number.isNaN(new Date(s).getTime()));
+  const since = sincandidates.length ? sincandidates.sort((a: string, b: string) => new Date(a).getTime() - new Date(b).getTime())[0] : null;
+  const agentReasons: string[] = agentFlag ? (Array.isArray(agent?.reasons) ? agent.reasons.map(String) : []) : [];
+  const reason = taskFlag
+    ? 'a remediation result reported exit code 3010 / reboot required'
+    : agentReasons.join('; ') || 'the agent reported OS reboot-pending signals';
+  return {
+    flag: true,
+    since,
+    source: {
+      taskDerived: taskFlag ? (taskDerived!.source ?? true) : null,
+      agentCollector: agentFlag ? { reasons: agentReasons, since: agent?.since || null } : null,
+    },
+    reason,
+  };
+}
+
 function pendingRebootFromTasks(newestFirst: any[]): { flag: boolean; since: string | null; source: any } {
   const withResult = (newestFirst || [])
     .map((t: any) => {
@@ -89,6 +119,98 @@ function pendingRebootFromTasks(newestFirst: any[]): { flag: boolean; since: str
     since: updatedAt || null,
     source: { taskId: latest.t.id, action: latest.t.action, exitCode: Number.isFinite(exit) ? exit : null },
   };
+}
+
+// ── Hotfix-coverage plausibility heuristic (live E2E finding) ─────────────
+// A Windows host carrying many OS-build findings while reporting only a
+// couple of KB rows means the collector is missing cumulatives (1507 RTM
+// showed 1174 vulns vs 2 helper KBs; Win7 SP1 showed zero OS KBs). Rather
+// than blocking ingest, the device payloads surface a structured warning the
+// UI/ops can act on (fix the collector, don't trust "patched" appearance).
+// Pure + exported for unit tests.
+export interface HotfixCoverage {
+  kbCount: number;
+  openOsFindingCount: number | null; // null when not computed (list path)
+  implausible: boolean;
+  reason: string | null;
+}
+
+// Heuristic thresholds: any real Windows install has SOME QFE rows; a host
+// with open OS findings (KB/CPE evidence) but fewer than 3 KBs is almost
+// certainly under-collecting. Pure + exported for unit tests.
+export function evaluateHotfixCoverage(
+  os: string | null | undefined,
+  kbCount: number,
+  openOsFindingCount: number | null
+): HotfixCoverage {
+  const isWindows = String(os || '').toLowerCase().includes('win');
+  if (!isWindows) return { kbCount, openOsFindingCount, implausible: false, reason: null };
+  if (kbCount >= 3) return { kbCount, openOsFindingCount, implausible: false, reason: null };
+  // < 3 KB rows on a Windows host: suspicious only when there is evidence of
+  // OS-level exposure. List path passes null (finding counts not loaded);
+  // device detail passes the real count.
+  const osFindings = openOsFindingCount ?? 0;
+  if (osFindings >= 20) {
+    return {
+      kbCount,
+      openOsFindingCount,
+      implausible: true,
+      reason: `Only ${kbCount} KB hotfix${kbCount === 1 ? '' : 'es'} reported against ${osFindings} open OS findings — hotfix inventory is likely incomplete (collector may be missing cumulative updates).`,
+    };
+  }
+  // No finding counts available (list path): still flag a total absence of
+  // KB rows on a Windows host — no real install has zero QFE history.
+  if (openOsFindingCount === null && kbCount === 0) {
+    return {
+      kbCount,
+      openOsFindingCount,
+      implausible: true,
+      reason: 'Windows host reports zero KB hotfix rows — hotfix inventory is likely incomplete (collector may be missing cumulative updates).',
+    };
+  }
+  return { kbCount, openOsFindingCount, implausible: false, reason: null };
+}
+
+// Batched hotfix-coverage computation for the device list. KB rows hide in
+// names like "Update for Windows 10 (KB4480730)" — SQLite `contains` is
+// case-insensitive LIKE but has no regex, so load the WINDOWS devices'
+// software names and count with a real regex in JS. Linux devices are
+// skipped (heuristic is Windows-only).
+export async function hotfixCoverageForDevices(deviceIds: string[], osByDevice: Map<string, string>): Promise<Map<string, HotfixCoverage>> {
+  const map = new Map<string, HotfixCoverage>();
+  const winIds = deviceIds.filter((id) => String(osByDevice.get(id) || '').toLowerCase().includes('win'));
+  for (const id of deviceIds) {
+    if (!winIds.includes(id)) map.set(id, evaluateHotfixCoverage(osByDevice.get(id) || null, 0, null));
+  }
+  if (!winIds.length || !(await isDbAvailable())) return map;
+  try {
+    const nameRows: any[] = await prisma.software.findMany({
+      where: { deviceId: { in: winIds } },
+      select: { deviceId: true, name: true },
+    });
+    const kbByDevice = new Map<string, number>();
+    for (const row of nameRows) {
+      if (/\bKB\d{6,8}\b/i.test(String(row.name || ''))) {
+        kbByDevice.set(row.deviceId, (kbByDevice.get(row.deviceId) || 0) + 1);
+      }
+    }
+    const findingRows: any[] = await prisma.finding.groupBy({
+      by: ['deviceId'],
+      where: { deviceId: { in: winIds }, status: 'open', OR: [
+        { vulnerability: { fixedVersion: { startsWith: 'KB' } } },
+        { evidenceJson: { contains: '"cpe":' } },
+        { evidenceJson: { contains: '"os":' } },
+      ] },
+      _count: { id: true },
+    }).catch(() => [] as any[]);
+    const findingsByDevice = new Map<string, number>();
+    for (const row of findingRows) findingsByDevice.set(row.deviceId, row._count?.id || 0);
+    for (const id of winIds) {
+      const os = osByDevice.get(id) || null;
+      map.set(id, evaluateHotfixCoverage(os, kbByDevice.get(id) || 0, findingsByDevice.get(id) ?? null));
+    }
+  } catch { /* keep the per-device defaults computed above */ }
+  return map;
 }
 
 async function pendingRebootForDevices(deviceIds: string[]): Promise<Map<string, { flag: boolean; since: string | null; source: any }>> {
@@ -184,6 +306,8 @@ inventoryRouter.get('/', async (req, res) => {
     const excByDevice = new Map(excRows.map((e: any) => [e.deviceId, e]));
     // Pending-reboot flags: one batched task query for all listed devices.
     const rebootByDevice = await pendingRebootForDevices(devs.map((d: any) => d.id));
+    // Hotfix-coverage plausibility (Windows hosts): batched KB-row + finding counts.
+    const hotfixByDevice = await hotfixCoverageForDevices(devs.map((d: any) => d.id), new Map(devs.map((d: any) => [d.id, d.os])));
     // Compute online/offline: agent lastHeartbeat within 5 minutes = online
     const now = Date.now();
     const devicesWithStatus = devs.map((d: any) => {
@@ -197,7 +321,8 @@ inventoryRouter.get('/', async (req, res) => {
         lastHeartbeat: d.agent?.lastHeartbeat?.toISOString() || null,
         heartbeatAgeSeconds: hb ? Math.round(ageMs / 1000) : null,
         lifecycle: deviceLifecyclePayload(d, excByDevice.get(d.id) || null),
-        pendingReboot: rebootByDevice.get(d.id) || emptyPendingReboot(),
+        pendingReboot: mergeReboot(rebootByDevice.get(d.id), d.pendingRebootJson),
+        hotfixCoverage: hotfixByDevice.get(d.id) || null,
       };
     });
     const onlineCount = devicesWithStatus.filter((d: any) => d.online).length;
@@ -224,7 +349,9 @@ inventoryRouter.get('/:id', async (req, res) => {
     const hb = d.agent?.lastHeartbeat ? new Date(d.agent.lastHeartbeat).getTime() : 0;
     const hbAgeMs = hb ? Date.now() - hb : Infinity;
     const isOnline = hbAgeMs < 5 * 60 * 1000;
-    return { device: { ...d, ip: d.agent?.ipAddress, online: isOnline, lastHeartbeat: d.agent?.lastHeartbeat?.toISOString() || null, heartbeatAgeSeconds: hb ? Math.round(hbAgeMs / 1000) : null, lifecycle: deviceLifecyclePayload(d, exc) }, software: sw, source: 'db' };
+    const rebootTaskDerived = await pendingRebootForDevices([d.id]);
+    const hotfix = await hotfixCoverageForDevices([d.id], new Map([[d.id, d.os]]));
+    return { device: { ...d, ip: d.agent?.ipAddress, online: isOnline, lastHeartbeat: d.agent?.lastHeartbeat?.toISOString() || null, heartbeatAgeSeconds: hb ? Math.round(hbAgeMs / 1000) : null, lifecycle: deviceLifecyclePayload(d, exc), pendingReboot: mergeReboot(rebootTaskDerived.get(d.id), d.pendingRebootJson), hotfixCoverage: hotfix.get(d.id) || null }, software: sw, source: 'db' };
   }, async () => {
     await ensureFallbackSeeded();
     const d = devices.find(x => x.id === req.params.id);
@@ -261,6 +388,14 @@ const inventorySchema = z.object({
       software: z.array(z.record(z.any())).optional(),
       ports: z.array(z.record(z.any())).optional(),
       services: z.array(z.record(z.any())).optional(),
+    }).passthrough().optional(),
+    // Agent OS-level pending-reboot signal (Windows CBS/WUAU keys, Linux
+    // /var/run/reboot-required). Shape from agent pendingRebootResult():
+    // { pending: boolean, reasons: string[], details: object }.
+    pendingReboot: z.object({
+      pending: z.boolean(),
+      reasons: z.array(z.string()).optional(),
+      details: z.record(z.any()).optional(),
     }).passthrough().optional(),
   }).optional(),
 });
@@ -305,6 +440,20 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
         .filter((t: any) => t?.cve && /^CVE-/i.test(String(t.cve)))
         .map((t: any) => String(t.cve).toUpperCase())
     );
+    // Agent-collector pending-reboot signal: persisted on the Device so the
+    // UI can distinguish OS-level "reboot pending" (collector keys) from
+    // task-derived 3010 evidence. Absent collector -> null (no signal this
+    // cycle; the task-derived path still applies).
+    const agentReboot = (parsed.data.collectors as any)?.pendingReboot;
+    const rebootPersist = (() => {
+      if (!agentReboot || typeof agentReboot !== 'object') return {};
+      const flag = agentReboot.pending === true;
+      const reasons = Array.isArray(agentReboot.reasons) ? agentReboot.reasons.map(String).slice(0, 10) : [];
+      const since = typeof agentReboot.since === 'string' ? agentReboot.since : new Date().toISOString();
+      const value = isSqliteUrl() ? JSON.stringify({ flag, since, source: 'agent-collector', reasons }) : { flag, since, source: 'agent-collector', reasons };
+      return { pendingRebootJson: value as any };
+    })();
+    await prisma.device.update({ where: { id: updated.id }, data: rebootPersist }).catch(() => {});
     if (parsed.data.collectors?.software) {
       for (const s of parsed.data.collectors.software) {
         const existing = await prisma.software.findFirst({ where: { deviceId: updated.id, name: s.name } });
@@ -880,6 +1029,18 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
     } catch (e) {
       console.warn('[inventory] auto-verify failed', String(e).slice(0, 150));
     }
+    // Hotfix-coverage plausibility: warn (audit + device payload flag) when a
+    // Windows host with many OS findings reports suspiciously few KB rows —
+    // the collector is likely missing cumulative updates (live E2E finding).
+    try {
+      const cov = await hotfixCoverageForDevices([updated.id], new Map([[updated.id, updated.os]]));
+      const c = cov.get(updated.id);
+      if (c?.implausible) {
+        await auditDevice('device.hotfix_coverage_warning', updated.id, {
+          hostname: updated.hostname, kbCount: c.kbCount, openOsFindingCount: c.openOsFindingCount, reason: c.reason,
+        });
+      }
+    } catch {}
     return { accepted: true, device: updated, source: 'db' };
   }, async () => {
     await ensureFallbackSeeded();

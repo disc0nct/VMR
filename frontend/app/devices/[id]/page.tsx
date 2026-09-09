@@ -607,6 +607,22 @@ export default function DevicePage() {
             </Alert.Content>
           </Alert>
         ) : null}
+        {/* Hotfix-coverage plausibility (backend heuristic): a Windows host
+            reporting very few KB rows against many open OS findings means the
+            collector is missing cumulative updates — treat patch state with
+            suspicion. Renders nothing when the backend sends no field. */}
+        {d?.hotfixCoverage?.implausible ? (
+          <Alert status="warning">
+            <Alert.Indicator />
+            <Alert.Content>
+              <Alert.Title className="text-xs font-semibold">Hotfix inventory looks incomplete</Alert.Title>
+              <Alert.Description className="text-xs">
+                {d.hotfixCoverage.reason || "Only a few KB hotfixes were reported for this Windows host."}
+                {" "}Findings may overstate real exposure — check the agent's hotfix collector.
+              </Alert.Description>
+            </Alert.Content>
+          </Alert>
+        ) : null}
 
         {/* Identity + vendor support side by side: the two summary cards share
             one row on wide screens and stack on narrow ones. */}

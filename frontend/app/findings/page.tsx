@@ -100,6 +100,10 @@ function WeakMatchChip() {
 // Dry-run info for a KB article: size / expected offline time ONLY from
 // fields the kb-lookup API actually sent — never invented. Returns null when
 // the article carries no size info (the caller renders "size unknown").
+// sizeBytes comes from the on-disk cached MSU (msuSizeForKb) for catalogued
+// KBs — real bytes, so the operator sees actual download size before
+// dispatching. Offline estimate is deliberately NOT invented: a size-only
+// line renders without any "~N min" claim when no measured field exists.
 function kbSizeLine(art: any): string | null {
   if (!art || typeof art !== "object") return null;
   const parts: string[] = [];
@@ -181,13 +185,11 @@ function QueryReader({ onParams }: { onParams: (p: URLSearchParams) => void }) {
 
 function ErrorState({ message, onRetry }: { message: string; onRetry: () => void }) {
   return (
-    <Alert status="danger">
-      <Alert.Indicator />
-      <Alert.Content>
-        <Alert.Description className="mono text-xs text-center">{message}</Alert.Description>
-        <div className="pt-1 flex justify-center"><Button variant="secondary" size="sm" onPress={onRetry}><RotateCcw size={14} className="shrink-0" />Retry</Button></div>
-      </Alert.Content>
-    </Alert>
+    <div role="alert" className="border border-vermilion/30 bg-vermilion/5 rounded-lg p-6 my-2 flex flex-col items-center justify-center text-center gap-2">
+      <span className="w-9 h-9 rounded-full bg-vermilion/10 border border-vermilion/30 flex items-center justify-center text-vermilion text-lg leading-none" aria-hidden>!</span>
+      <p className="mono text-xs text-text-secondary max-w-sm">{message}</p>
+      <div className="pt-1"><Button variant="secondary" size="sm" onPress={onRetry}><RotateCcw size={14} className="shrink-0" />Retry</Button></div>
+    </div>
   );
 }
 
@@ -1717,7 +1719,7 @@ export default function FindingsPage() {  const auth = useAuth();
                             {isBest && <span className="ml-1.5 text-2xs px-1 rounded bg-accent/20 text-accent border border-accent/40">recommended for this host</span>}
                             {cat && <span className="ml-1.5 text-2xs">✓ installable (catalogued)</span>}
                             {art?.product && <span className="block text-2xs text-text-muted truncate">{art.product}</span>}
-                            <span className="block text-2xs text-text-muted">{kbSizeLine(art) ?? "size unknown"}</span>
+                            <span className="block text-2xs text-text-muted">{kbSizeLine(art) ?? (cat ? "installable — cached MSU" : "size unknown")}</span>
                             {art?.rebootRequired === true && <span className="block text-2xs text-amber-600 dark:text-amber-400">reboot required</span>}
                           </span>
                         </span>

@@ -239,12 +239,20 @@ lifecycleRouter.get(
     const { ranked, bestKb } = rankKbsForDevice(result.articles, device);
     // Intersect with what the operator has actually cached as installable.
     let catalogued: string[] = [];
+    let msuSize: ((kb: string) => { sizeBytes: number | null }) | null = null;
     try {
-      const { loadMsuCatalog } = await import('../agent/routes.js');
-      const cat = loadMsuCatalog();
+      const agentRoutes = await import('../agent/routes.js');
+      const cat = agentRoutes.loadMsuCatalog();
       catalogued = Object.keys(cat);
+      // Real KB dry-run data: the cached .msu bytes on disk. Articles for
+      // catalogued KBs carry sizeBytes (null stays null for unknown KBs —
+      // the UI shows "size unknown", never an invented number).
+      msuSize = agentRoutes.msuSizeForKb;
     } catch {}
-    res.json({ ...result, articles: ranked, bestKb, catalogued });
+    const articles = msuSize
+      ? ranked.map((a: any) => ({ ...a, ...(a.kb ? msuSize!(a.kb) : {}) }))
+      : ranked;
+    res.json({ ...result, articles, bestKb, catalogued });
   }
 );
 

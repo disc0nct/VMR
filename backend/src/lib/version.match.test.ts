@@ -24,6 +24,20 @@ describe("matchesVuln token-boundary matching", () => {
     expect(matchesVuln(v("somepkg,trivy", "9.9.9"), { name: "trivy", version: "0.69.1" })).toBe(false);
     expect(matchesVuln(v("osquery", "9.9.9"), { name: "osquery", version: "5.0.0" })).toBe(false);
   });
+  it("product-family compounds never match the bare tool (the lxqt-sudo FP)", () => {
+    // Live E2E: CVE-2021-3156 (sudo 1.8.x/1.9.x) matched LXQt's own sudo
+    // frontend (0.14.x) because "sudo" is a whole token of "lxqt-sudo".
+    expect(matchesVuln(v("sudo", "1.9.5p2"), { name: "lxqt-sudo", version: "0.14.1" })).toBe(false);
+    expect(matchesVuln(v("sudo", "1.9.5p2"), { name: "lxqt-sudo", version: "0.14.1-0ubuntu1" })).toBe(false);
+    // Same family guard for other desktop stacks:
+    expect(matchesVuln(v("polkit", "0.105"), { name: "xfce-polkit", version: "0.3" })).toBe(false);
+    expect(matchesVuln(v("terminal", "1.0"), { name: "gnome-terminal", version: "3.44" })).toBe(false);
+    // ...but vendor/ecosystem qualifiers still match (same product):
+    expect(matchesVuln(v("chrome", "121"), { name: "google-chrome-stable", version: "120" })).toBe(true);
+    expect(matchesVuln(v("urllib3", "1.26.19"), { name: "python3-urllib3", version: "1.25.8" })).toBe(true);
+    // ...and the bare tool itself still matches:
+    expect(matchesVuln(v("sudo", "1.9.5p2"), { name: "sudo", version: "1.8.31" })).toBe(true);
+  });
   it("version gate still applies", () => {
     expect(matchesVuln(v("nginx", "1.25.3"), { name: "nginx", version: "1.26.0" })).toBe(false);
     expect(matchesVuln(v("nginx"), { name: "nginx", version: "1.18.0" })).toBe(true); // no fixedVersion → flag

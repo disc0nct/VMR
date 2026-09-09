@@ -47,6 +47,11 @@ model Device {
   lifecycleState   String   @default("unknown")
   lifecycleCheckedAt DateTime?
   daysSinceEol     Int?
+  // Agent-collector pending-reboot state (collectors.pendingReboot): the
+  // agent reports OS-level reboot signals (Windows CBS/WUAU registry keys,
+  // Linux /var/run/reboot-required) with each inventory. JSON shape:
+  // { flag, since, source: "agent-collector", reasons: string[] }.
+  pendingRebootJson String?
   software       Software[]
   findings       Finding[]
   scans          Scan[]

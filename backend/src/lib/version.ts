@@ -143,6 +143,27 @@ function tokenMatchesAlias(tok: string, alias: string): boolean {
   if (tok.startsWith(alias) && /^\d+$/.test(tok.slice(alias.length))) return true;
   return false;
 }
+// Product-family prefixes that ship their own variant of generically-named
+// tools: <family>-<tool> is a DIFFERENT product, not the aliased one.
+// Live E2E FP: CVE-2021-3156 (sudo) matched "lxqt-sudo" — LXQt's own sudo
+// frontend, versioned 0.14.x — because "sudo" is a whole token inside it.
+// Vendor qualifiers (google-chrome = chrome) and ecosystem qualifiers
+// (python3-urllib3 = urllib3) are deliberately NOT in this list: those
+// compound names denote the same product and must keep matching.
+export const PRODUCT_FAMILY_PREFIXES = new Set([
+  'lxqt', 'lxde', 'xfce', 'xfce4', 'kde', 'gnome', 'mate', 'cinnamon',
+  'budgie', 'pantheon', 'deepin', 'enlightenment', 'plasma',
+]);
+// True when toks[i] matches the single-token alias AND the name is not a
+// product-family compound (a family prefix token precedes the match).
+function aliasHitsToken(toks: string[], i: number, alias: string): boolean {
+  if (!tokenMatchesAlias(toks[i], alias)) return false;
+  if (toks.length <= 1) return true;
+  for (let j = 0; j < i; j++) {
+    if (PRODUCT_FAMILY_PREFIXES.has(toks[j])) return false;
+  }
+  return true;
+}
 // Provenance tags written by scanner ingest (every trivy row gets alias "trivy").
 // They mark WHERE a CVE came from — they are not product names and must never
 // match software (otherwise the trivy package itself would hit every trivy CVE).
@@ -154,7 +175,9 @@ export function matchesVuln(vuln: any, sw: { name: string; version: string }): b
   const hit = aliases.some((a) => {
     const at = nameTokens(a);
     if (!at.length) return false;
-    if (at.length === 1) return toks.some((t) => tokenMatchesAlias(t, at[0]));
+    if (at.length === 1) {
+      return toks.some((t, i) => aliasHitsToken(toks, i, at[0]));
+    }
     // multi-token alias = a specific package name ("xz-utils", "linux-headers-5.15.0-46"):
     // exact normalized identity, not a token run (the index serves it as such).
     return at.join('-') === toks.join('-');
