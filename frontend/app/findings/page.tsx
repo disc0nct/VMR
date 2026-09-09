@@ -4,6 +4,8 @@ import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { EmptyState, Button as VmrButton, RefreshButton } from "../../components/ui";
+import { Pager } from "../../components/pager";
+import { EvidenceDiff } from "../../components/evidence-diff";
 import { PopupToast } from "../../components/toast";
 import { humanStatus } from "../../components/format";
 import { useAuth } from "../../components/auth";
@@ -375,6 +377,33 @@ export default function FindingsPage() {  const auth = useAuth();
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [selected, triageTarget, bulkDismissOpen]);
+
+  // ── Evidence modal ──────────────────────────────────────────────────────
+  // Per-row action: fetches THIS finding's before/after attestation payload
+  // and shows it in place. The old row button NAVIGATED to
+  // /devices/:id#evidence, losing the finding context entirely (the device
+  // page auto-picked some other finding) — that was the "Evidence shows the
+  // wrong thing / nothing" bug.
+  const [evTarget, setEvTarget] = useState<any>(null);
+  const [evData, setEvData] = useState<any>(null);
+  const [evLoading, setEvLoading] = useState(false);
+  const [evMsg, setEvMsg] = useState("");
+  async function openEvidence(f: any) {
+    setEvTarget(f); setEvData(null); setEvLoading(true); setEvMsg("");
+    try {
+      const t = localStorage.getItem("vmr_token");
+      const res = await fetch(`${API}/reports/evidence/${f.deviceId}/${f.id}/diff`, { headers: t ? { Authorization: `Bearer ${t}` } : {} });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const j = await res.json();
+      const ev = j.evidence || null;
+      const hasContent = ev && (ev.preJson || ev.pre || ev.postJson || ev.post || ev.prePath || ev.postPath || ev.preHash || ev.postHash);
+      if (hasContent) setEvData(ev);
+      else setEvMsg("No evidence recorded yet for this finding — run a remediation and verify to generate a before/after attestation.");
+    } catch (e: any) {
+      setEvMsg(`Failed to load evidence: ${String(e?.message || e).slice(0, 80)}`);
+    }
+    setEvLoading(false);
+  }
 
   // Optimized batch triage: ONE request for the whole selection (single HTTP
   // round-trip; server applies per-item rules and reports each outcome).
@@ -916,80 +945,36 @@ export default function FindingsPage() {  const auth = useAuth();
                                     <Tooltip.Content>Requires Operator+</Tooltip.Content>
                                   </Tooltip>
                                  )}
-                                <Link href={`/devices/${f.deviceId}#evidence`} aria-label="Evidence" className="inline-flex h-8 w-8 items-center justify-center text-accent hover:underline"><FileText size={14} /></Link>
+                                 <Button isIconOnly variant="ghost" size="sm" aria-label="Evidence" onPress={() => openEvidence(f)} className="text-accent"><FileText size={14} /></Button>
                               </div>
                             </Table.Cell>
                           </Table.Row>
                         );
                       })}
-                    </Table.Body>
-                  </Table.Content>
-                </Table.ScrollContainer>
-                <Table.Footer>
-                  <div className="flex flex-wrap items-center justify-center gap-x-6 gap-y-2 w-full">
-                    <Pagination size="sm">
-                      <Pagination.Summary>
-                        Showing {pageStart}–{pageEnd} of {serverTotal.toLocaleString()}
-                      </Pagination.Summary>
-                      <Pagination.Content>
-                        <Pagination.Item>
-                          <Pagination.Previous isDisabled={safePage <= 1} onPress={() => setPage(safePage - 1)}>
-                            <Pagination.PreviousIcon />
-                            Prev
-                          </Pagination.Previous>
-                        </Pagination.Item>
-                        {pageNums.map((n, i) =>
-                          n === "…" ? (
-                            <Pagination.Item key={`e${i}`}>
-                              <Pagination.Ellipsis />
-                            </Pagination.Item>
-                          ) : (
-                            <Pagination.Item key={n}>
-                              <Pagination.Link isActive={n === safePage} onPress={() => setPage(n)}>
-                                {n}
-                              </Pagination.Link>
-                            </Pagination.Item>
-                          )
-                        )}
-                        <Pagination.Item>
-                          <Pagination.Next isDisabled={safePage >= totalPages} onPress={() => setPage(safePage + 1)}>
-                            Next
-                            <Pagination.NextIcon />
-                          </Pagination.Next>
-                        </Pagination.Item>
-                      </Pagination.Content>
-                    </Pagination>
-                    <span className="flex items-center gap-1.5 mono text-2xs text-text-muted">
-                      Per page
-                      <Select
-                        value={String(pageSize)}
-                        onChange={(v) => { setPageSize(Number(v)); setPage(1); }}
-                        aria-label="Per page"
-                      >
-                        <Select.Trigger>
-                          <Select.Value />
-                          <Select.Indicator />
-                        </Select.Trigger>
-                        <Select.Popover>
-                          <ListBox>
-                            {[10, 15, 25, 50, 100].map(s => (
-                              <ListBox.Item key={s} id={String(s)} textValue={String(s)}>
-                                {s}
-                                <ListBox.ItemIndicator />
-                              </ListBox.Item>
-                            ))}
-                          </ListBox>
-                        </Select.Popover>
-                      </Select>
-                    </span>
-                  </div>
-                </Table.Footer>
-              </Table>
-              </ScrollShadow>
-            </>
-          )}
-          </Card.Content>
-        </Card>
+                     </Table.Body>
+                   </Table.Content>
+                 </Table.ScrollContainer>
+               </Table>
+               </ScrollShadow>
+             </>
+           )}
+           </Card.Content>
+         </Card>
+
+         {/* Pagination dock — SAME design as the audit page: shared Pager
+             rendered BELOW the card (not inside the table card); only the
+             finding rows scroll, inside the ScrollShadow above. */}
+         {!loading && !(fetchError && findings.length === 0) && findings.length > 0 && (
+           <Pager
+             page={safePage}
+             totalPages={totalPages}
+             pageSize={pageSize}
+             total={serverTotal}
+             onPage={(p) => setPage(p)}
+             onPageSize={(s) => { setPageSize(s); setPage(1); }}
+           />
+         )}
+         <div className="text-2xs text-text-muted mono">Sorted KEV-first via server ORDER is_kev DESC, risk DESC, sla_due ASC</div>
 
         {/* Right-hand detail drawer */}
         <Drawer.Backdrop isOpen={!!selected} onOpenChange={(open) => { if (!open) setSelected(null); }}>
@@ -1200,9 +1185,37 @@ export default function FindingsPage() {  const auth = useAuth();
 
         {/* Footer */}
         <div className="flex items-center justify-between text-2xs text-text-muted mono">
-          <span>Sorted KEV-first via server ORDER is_kev DESC, risk DESC, sla_due ASC</span>
-          <span>{paged.length} of {serverTotal.toLocaleString()} shown (page {safePage}/{totalPages})</span>
+          <span>Server-side pagination — {paged.length} of {serverTotal.toLocaleString()} shown (page {safePage}/{totalPages})</span>
         </div>
+
+        {/* Evidence modal — per-finding before/after attestation payload */}
+        <Modal.Backdrop isOpen={!!evTarget} onOpenChange={(open) => { if (!open) setEvTarget(null); }}>
+          <Modal.Container>
+            <Modal.Dialog aria-label="Finding evidence" className="sm:max-w-2xl">
+              <Modal.CloseTrigger />
+              <Modal.Header>
+                <div>
+                  <div className="font-semibold">Evidence — {evTarget?.vulnerability?.cveId ?? ""}</div>
+                  <div className="text-xs text-text-muted">{deviceNameById[evTarget?.deviceId] || evTarget?.hostname || ""} · {humanStatus(evTarget?.status)}</div>
+                </div>
+              </Modal.Header>
+              <Modal.Body>
+                {evLoading && <div className="p-4 space-y-2">{[...Array(4)].map((_, i) => <Skeleton key={i} className="h-4 w-full" />)}</div>}
+                {!evLoading && evMsg && <div className="mono text-xs text-text-muted">{evMsg}</div>}
+                {!evLoading && evData && (
+                  <EvidenceDiff
+                    preJson={evData?.preJson || evData?.pre}
+                    postJson={evData?.postJson || evData?.post}
+                    attestationSig={evData?.attestationSig || evData?.attestation}
+                  />
+                )}
+              </Modal.Body>
+              <Modal.Footer>
+                <Button variant="secondary" size="sm" onPress={() => setEvTarget(null)}>Close</Button>
+              </Modal.Footer>
+            </Modal.Dialog>
+          </Modal.Container>
+        </Modal.Backdrop>
 
         {/* Row-action toast (drawer has its own inline message) */}
         <PopupToast message={remMsg} onClose={() => setRemMsg("")} />

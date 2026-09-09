@@ -15,8 +15,31 @@ function tokenize(v: string): (number | string)[] {
 
 /** -1 if a<b, 0 if equal, 1 if a>b. Numeric chunks compare numerically. */
 export function compareVersions(a: string, b: string): number {
-  const ta = tokenize(a);
-  const tb = tokenize(b);
+  // Debian epochs ("1:1.2.11"): absent epoch = 0, compared before everything.
+  // Without this, "1:0.9" tokenizes as ["1","0","9"] and mis-compares against
+  // epoch-less "1.2" → ["1","2"] (epoch token read as a version token).
+  const splitEpoch = (v: string): [number, string] => {
+    const m = /^(\d+):/.exec(v);
+    return m ? [parseInt(m[1], 10), v.slice(m[0].length)] : [0, v];
+  };
+  const [ea, ra] = splitEpoch(String(a || '0'));
+  const [eb, rb] = splitEpoch(String(b || '0'));
+  if (ea !== eb) return ea < eb ? -1 : 1;
+
+  // Debian tilde pre-releases ("1.0~rc1" < "1.0"): a '~' suffix sorts BEFORE
+  // the same base version. Tokenizing straight through would rank "rc1" as a
+  // newer suffix — the exact FN that marks a vulnerable pre-release patched.
+  const pa = ra.split('~');
+  const pb = rb.split('~');
+  const base = cmpTokens(tokenize(pa[0]), tokenize(pb[0]));
+  if (base !== 0) return base;
+  if (pa.length > 1 && pb.length === 1) return -1;
+  if (pa.length === 1 && pb.length > 1) return 1;
+  if (pa.length > 1 && pb.length > 1) return cmpTokens(tokenize(pa[1]), tokenize(pb[1]));
+  return 0;
+}
+
+function cmpTokens(ta: (number | string)[], tb: (number | string)[]): number {
   const len = Math.max(ta.length, tb.length);
   for (let i = 0; i < len; i++) {
     const x = ta[i], y = tb[i];

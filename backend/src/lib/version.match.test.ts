@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { matchesVuln, buildAliasIndex, candidateVulns } from "./version.js";
+import { matchesVuln, buildAliasIndex, candidateVulns, isVersionLess, compareVersions } from "./version.js";
 
 const v = (aliases: string, fixedVersion?: string) => ({ cveId: "CVE-TEST", aliases, fixedVersion });
 
@@ -54,5 +54,29 @@ describe("buildAliasIndex/candidateVulns equivalence (fast path == full scan)", 
   it("provenance-only aliases produce no candidates", () => {
     const idx = buildAliasIndex([{ cveId: "P", aliases: "trivy", fixedVersion: "9.9.9" }]);
     expect(candidateVulns(idx, "trivy").length).toBe(0);
+  });
+});
+
+describe("strict version comparison (epochs, tildes, distro suffixes)", () => {
+  it("orders Debian epochs before any version content", () => {
+    expect(isVersionLess("1.2.11", "1:0.9")).toBe(true);
+    expect(isVersionLess("1:0.9", "1.2.11")).toBe(false);
+    expect(isVersionLess("1:1.2.11.dfsg-2ubuntu1.4", "1:1.2.11.dfsg-2ubuntu1.5")).toBe(true);
+    expect(isVersionLess("1:1.2.11.dfsg-2ubuntu1.5", "1:1.2.11.dfsg-2ubuntu1.5")).toBe(false);
+  });
+  it("orders tilde pre-releases BEFORE the same base version (FN guard)", () => {
+    expect(isVersionLess("1.0~rc1", "1.0")).toBe(true);
+    expect(isVersionLess("1.0", "1.0~rc1")).toBe(false);
+    expect(isVersionLess("1.0~rc1", "1.0~rc2")).toBe(true);
+    expect(isVersionLess("2.9.10+dfsg-5", "2.9.10+dfsg-5ubuntu0.20.04.1")).toBe(true);
+  });
+  it("dfsg/rebuild suffixes sort correctly", () => {
+    expect(isVersionLess("1.2.11", "1.2.11.dfsg")).toBe(true);
+    expect(isVersionLess("7.68.0-1ubuntu2.6", "7.68.0-1ubuntu2.25")).toBe(true);
+  });
+  it("matchesVuln honours epoch + tilde semantics", () => {
+    expect(matchesVuln(v("zlib1g", "1:1.2.11.dfsg-2ubuntu1.6"), { name: "zlib1g", version: "1:1.2.11.dfsg-2ubuntu1.5" })).toBe(true);
+    expect(matchesVuln(v("zlib1g", "1:1.2.11.dfsg-2ubuntu1.6"), { name: "zlib1g", version: "1:1.2.11.dfsg-2ubuntu1.6" })).toBe(false);
+    expect(matchesVuln(v("pkg", "1.0"), { name: "pkg", version: "1.0~rc1" })).toBe(true);
   });
 });

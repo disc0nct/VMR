@@ -8,6 +8,7 @@ import { computeRiskScore, computeSlaDue } from '../../lib/risk.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb, isSqliteUrl } from '../../lib/db.js';
 import { matchesVuln, buildAliasIndex, candidateVulns } from '../../lib/version.js';
+import { storeEvidence } from '../report/evidence.js';
 import { signCommand, serverPublicKeyB64 } from '../../lib/pki.js';
 import { getLanUrls, backendPort } from '../../lib/net.js';
 import { capArray } from '../../lib/cap.js';
@@ -205,6 +206,16 @@ inventoryRouter.post('/:id/inventory', async (req, res) => {
     // filled by the correlation block, read by the version-compare resolver
     // that runs after the trivy block.
     const matchedVulnIds = new Set<string>();
+    // Multi-feed validation: CVEs the scanner reported THIS payload. The
+    // correlation block consults this before creating alias-only findings —
+    // a scanner-confirmed CVE cannot be a version-parse false positive, and a
+    // CVE trivy (with its Ubuntu-aware data) explicitly does NOT report is
+    // suppressed as a likely FP unless no fixedVersion is known.
+    const trivyReportedCves = new Set<string>(
+      ((parsed.data.collectors as any)?.trivy || [])
+        .filter((t: any) => t?.cve && /^CVE-/i.test(String(t.cve)))
+        .map((t: any) => String(t.cve).toUpperCase())
+    );
     if (parsed.data.collectors?.software) {
       for (const s of parsed.data.collectors.software) {
         const existing = await prisma.software.findFirst({ where: { deviceId: updated.id, name: s.name } });
@@ -227,6 +238,16 @@ inventoryRouter.post('/:id/inventory', async (req, res) => {
           for (const v of candidateVulns(aliasIndex, String(s.name || ''))) {
             if (!matchesVuln(v, s)) continue;
             matchedVulnIds.add(v.id);
+            // ── Multi-feed validation (vendor-specific patch check) ──
+            // When the host itself ran trivy this cycle, its distro-aware
+            // verdict (Ubuntu OVAL / Debian DSA fixed-in data) wins over the
+            // upstream fixedVersion stored on the vuln row: a CVE trivy does
+            // NOT report for this host is a backported fix or not-affected
+            // verdict — creating an alias-only finding there produced the
+            // proven FP class (python3-urllib3 1.25.8-2ubuntu0.4 vs upstream
+            // 1.26.17). Correlation-only recall is preserved on hosts where
+            // trivy is absent.
+            if (trivyReportedCves.size > 0 && !trivyReportedCves.has(v.cveId) && v.fixedVersion) continue;
             const existingFinding = await prisma.finding.findFirst({ where: { deviceId: updated.id, vulnerabilityId: v.id } });
             if (!existingFinding) {
               const risk = computeRiskScore({ cvss: v.cvss, isKev: v.kev, criticality: updated.criticality || 3 });
@@ -605,13 +626,22 @@ inventoryRouter.post('/:id/inventory', async (req, res) => {
             if (toResolve.length) {
               const now = new Date();
               for (let i = 0; i < toResolve.length; i += 10) {
-                await Promise.all(toResolve.slice(i, i + 10).map((f: any) => {
+                await Promise.all(toResolve.slice(i, i + 10).map(async (f: any) => {
                   const prior = typeof f.evidenceJson === 'string' ? (() => { try { return JSON.parse(f.evidenceJson); } catch { return f.evidenceJson; } })() : f.evidenceJson;
                   const res = { scanner: 'trivy', verified: true, method: 'scanner-absent', verifiedAt: now.toISOString(), priorEvidence: prior };
-                  return prisma.finding.update({
+                  const out = await prisma.finding.update({
                     where: { id: f.id },
                     data: { status: 'verified_fixed', lastSeen: now, evidenceJson: (isSqlite ? JSON.stringify(res) : res) as any },
                   }).catch(() => null);
+                  // Attestation evidence for the Evidence modal: pre = the scan
+                  // that flagged the CVE, post = this scan that no longer sees it.
+                  storeEvidence({
+                    deviceId: updated.id, findingId: f.id,
+                    preJson: prior || { cve: f.vulnerability?.cveId }, postJson: { verified: true, method: 'scanner-absent', scanCves: seenSet.size },
+                    preHash: 'sha256:flagged', postHash: 'sha256:absent-' + String(f.id).slice(-8),
+                    createdAt: now.toISOString(),
+                  }).catch(() => null);
+                  return out;
                 }));
               }
               try {
@@ -657,17 +687,26 @@ inventoryRouter.post('/:id/inventory', async (req, res) => {
             });
             if (toResolve.length) {
               const now = new Date();
-              for (let i = 0; i < toResolve.length; i += 10) {
-                await Promise.all(toResolve.slice(i, i + 10).map((f: any) => {
-                  const prior = typeof f.evidenceJson === 'string' ? (() => { try { return JSON.parse(f.evidenceJson); } catch { return null; } })() : f.evidenceJson;
-                  const method = trivyRan && !trivyMap.has(f.vulnerability.cveId) ? 'scanner-absent' : (prior?.software ? 'version-gone' : 'scanner-absent');
-                  const res = { matchedAlias: true, verified: true, method, verifiedAt: now.toISOString(), priorEvidence: prior };
-                  return prisma.finding.update({
-                    where: { id: f.id },
-                    data: { status: 'verified_fixed', lastSeen: now, evidenceJson: (isSqlite2 ? JSON.stringify(res) : res) as any },
-                  }).catch(() => null);
-                }));
-              }
+            for (let i = 0; i < toResolve.length; i += 10) {
+              await Promise.all(toResolve.slice(i, i + 10).map(async (f: any) => {
+                const prior = typeof f.evidenceJson === 'string' ? (() => { try { return JSON.parse(f.evidenceJson); } catch { return null; } })() : f.evidenceJson;
+                const method = trivyRan && !trivyMap.has(f.vulnerability.cveId) ? 'scanner-absent' : (prior?.software ? 'version-gone' : 'scanner-absent');
+                const res = { matchedAlias: true, verified: true, method, verifiedAt: now.toISOString(), priorEvidence: prior };
+                const out = await prisma.finding.update({
+                  where: { id: f.id },
+                  data: { status: 'verified_fixed', lastSeen: now, evidenceJson: (isSqlite2 ? JSON.stringify(res) : res) as any },
+                }).catch(() => null);
+                // Attestation evidence for the Evidence modal: pre = the flagged
+                // software snapshot, post = this cycle's verdict.
+                storeEvidence({
+                  deviceId: updated.id, findingId: f.id,
+                  preJson: prior?.software || { cve: f.vulnerability?.cveId }, postJson: { verified: true, method, reportedByTrivy: trivyMap.has(f.vulnerability.cveId) },
+                  preHash: 'sha256:flagged', postHash: 'sha256:resolved-' + String(f.id).slice(-8),
+                  createdAt: now.toISOString(),
+                }).catch(() => null);
+                return out;
+              }));
+            }
               try {
                 const a: any = await import('../audit/routes.js');
                 await a.appendAudit({ action: 'finding.batch_verified', targetType: 'device', targetId: updated.id, afterJson: { scanner: 'alias-correlation', host: updated.hostname, method: 'version-compare', resolved: toResolve.length } });

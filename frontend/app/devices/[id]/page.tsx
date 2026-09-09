@@ -2,9 +2,10 @@
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
-import { Alert, Chip, Input, ListBox, Modal, ScrollShadow, Select, Table, TextField, Tooltip } from "@heroui/react";
+import { Alert, Chip, Input, Label, ListBox, Modal, ScrollShadow, SearchField, Select, Table, TextField, Tooltip } from "@heroui/react";
 import { Shell, PageHeader, Content } from "../../../components/shell";
 import { Card, Button } from "../../../components/ui";
+import { Pager } from "../../../components/pager";
 import { EvidenceDiff } from "../../../components/evidence-diff";
 import { DeleteDeviceButton } from "../../../components/delete-device";
 import { PopupToast } from "../../../components/toast";
@@ -62,6 +63,13 @@ export default function DevicePage() {
   const [loadError, setLoadError] = useState("");
   const [findingsError, setFindingsError] = useState("");
   const [tasksError, setTasksError] = useState("");
+  // Findings card pagination + search (server-side; see fetch above)
+  const [findingsPageSize, setFindingsPageSize] = useState(20);
+  const FINDINGS_PAGE_SIZE = findingsPageSize;
+  const [findingsPage, setFindingsPage] = useState(1);
+  const [findingsQ, setFindingsQ] = useState("");
+  const [findingsQInput, setFindingsQInput] = useState("");
+  const [findingsTotal, setFindingsTotal] = useState(0);
   const [reloadKey, setReloadKey] = useState(0);
   const [remFindingId, setRemFindingId] = useState("");
   const [rollbackOpen, setRollbackOpen] = useState(false);
@@ -122,11 +130,18 @@ export default function DevicePage() {
       })
       .then((d) => { if (d) setData(d); })
       .catch(() => { setLoadError("Failed to load device. Check the API and retry."); });
-    fetch(`${API}/findings?deviceId=${deviceId}`, { headers: authHeaders() })
+    // Server-side pagination: the device's finding queue can hold thousands of
+    // rows — the unpaginated fetch used to cap at the API's 500-row default and
+    // the card showed "FINDINGS (500)" while the true count was 4187. limit/
+    // offset page the SERVER's filtered set; server `total` is the real count.
+    const p = new URLSearchParams({ deviceId, limit: String(FINDINGS_PAGE_SIZE), offset: String((findingsPage - 1) * FINDINGS_PAGE_SIZE) });
+    if (findingsQ.trim()) p.set("q", findingsQ.trim());
+    fetch(`${API}/findings?${p.toString()}`, { headers: authHeaders() })
       .then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
       .then((d) => {
         const list = d.findings || [];
         setFindings(list);
+        setFindingsTotal(typeof d.total === "number" ? d.total : list.length);
         setRemFindingId((cur) => cur || (list[0] ? list[0].id : ""));
         // NOTE: no blind evidence prefetch here (it used to fire a guaranteed
         // 404 on every page load for devices without evidence). See below.
@@ -137,7 +152,7 @@ export default function DevicePage() {
       .then((d) => setTasks(d.tasks || []))
       .catch(() => { setTasksError("Failed to load remediation tasks."); });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [deviceId, reloadKey]);
+  }, [deviceId, reloadKey, findingsPage, findingsQ]);
 
   // Receiving side of findings-page `#evidence` links: scroll the evidence
   // anchor into view when the URL hash is present (runs once data renders).
@@ -418,7 +433,7 @@ export default function DevicePage() {
                 deviceId={String(d.id)}
                 hostname={d.hostname || String(d.id)}
                 online={d.online}
-                findingCount={findings.length}
+                findingCount={findingsTotal}
                 compact
                 onDeleted={() => { router.push("/devices"); }}
               />
@@ -487,12 +502,29 @@ export default function DevicePage() {
               {!sw.length && <div className="text-text-muted">No software inventoried</div>}
             </ScrollShadow>
           </Card>
-          <Card title={`FINDINGS (${findings.length})`}>
+          <Card title={`FINDINGS (${findingsTotal.toLocaleString()})`}>
+            {/* Search + pagination run SERVER-side: the queue can hold
+                thousands of rows and the old unpaginated fetch capped at the
+                API's 500-row default (card showed the wrong count and only a
+                truncated slice). Search hits cveId/description/aliases. */}
+            <div className="flex flex-wrap items-end gap-3 mb-2">
+              <SearchField
+                value={findingsQInput}
+                onChange={setFindingsQInput}
+                onSubmit={() => { setFindingsQ(findingsQInput); setFindingsPage(1); }}
+                name="findings-search"
+                aria-label="Search findings"
+              >
+                <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Search findings (CVE, package, text)</Label>
+                <SearchField.Group className="min-w-[260px]">
+                  <SearchField.SearchIcon />
+                  <SearchField.Input placeholder="e.g. CVE-2023-38545 or curl" className="mono text-xs" />
+                  <SearchField.ClearButton />
+                </SearchField.Group>
+              </SearchField>
+            </div>
             <ScrollShadow className="space-y-2 max-h-[300px]">
-              {/* Cap at 20: rendering all 4k+ finding cards made the page
-              ~15k px tall — "View evidence" scrolled into a DOM so heavy it
-              felt dead. Full list lives in the Findings tab (filtered). */}
-              {findings.slice(0, 20).map((f: any) => (
+              {findings.map((f: any) => (
                 <div key={f.id} className="border border-[var(--border-default)] rounded p-2 bg-bg-app">
                   <div className="mono text-xs flex gap-2 flex-wrap items-center">
                     <span className="font-semibold">{f.vulnerability?.cveId ?? "—"}</span>
@@ -509,7 +541,7 @@ export default function DevicePage() {
                   </div>
                 </div>
               ))}
-              {!findings.length && !findingsError && <div className="mono text-xs text-text-muted">No findings</div>}
+              {!findings.length && !findingsError && <div className="mono text-xs text-text-muted">No findings{findingsQ ? " match the search" : ""}</div>}
               {findingsError && !findings.length && (
                 <Alert status="danger">
                   <Alert.Indicator />
@@ -517,12 +549,22 @@ export default function DevicePage() {
                     <Alert.Description className="mono text-xs">Failed to load findings. <Button variant="ghost" size="sm" className="h-auto px-1 underline" onPress={() => setReloadKey((k) => k + 1)}>Retry</Button></Alert.Description>
                   </Alert.Content>
                 </Alert>
-              )}              {findings.length > 20 && (
-                <div className="mono text-[11px] text-text-muted pt-1 border-t border-[var(--border-default)]">
-                  Showing top 20 of {findings.length} (KEV/risk order) — <Link href={`/findings?deviceId=${deviceId}`} className="text-accent hover:underline">view all in Findings</Link>
-                </div>
               )}
             </ScrollShadow>
+            <div className="pt-2 border-t border-[var(--border-default)]">
+              <Pager
+                page={findingsPage}
+                totalPages={Math.max(1, Math.ceil(findingsTotal / FINDINGS_PAGE_SIZE))}
+                pageSize={FINDINGS_PAGE_SIZE}
+                pageSizes={[20, 50, 100]}
+                total={findingsTotal}
+                onPage={(p) => setFindingsPage(p)}
+                onPageSize={(s) => { setFindingsPageSize(s); setFindingsPage(1); }}
+              />
+              <div className="mono text-[11px] text-text-muted pt-1">
+                Sorted KEV-first, risk desc — <Link href={`/findings?deviceId=${deviceId}`} className="text-accent hover:underline">view all in Findings</Link>
+              </div>
+            </div>
           </Card>
         </div>
 
