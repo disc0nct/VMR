@@ -73,7 +73,7 @@ export function DeleteDeviceButton({
           <AlertDialog.Dialog aria-label="Remove device" className="max-w-md vmr-confirm-center">
             {done?.status === "uninstall_pending" ? (
               <>
-                <AlertDialog.Header>
+                <AlertDialog.Header className="items-center text-center">
                   <AlertDialog.Icon status="success" />
                   <AlertDialog.Heading>Uninstall command sent</AlertDialog.Heading>
                 </AlertDialog.Header>
@@ -90,7 +90,7 @@ export function DeleteDeviceButton({
               </>
             ) : (
               <>
-                <AlertDialog.Header>
+                <AlertDialog.Header className="items-center text-center">
                   <AlertDialog.Icon status="danger" />
                   <AlertDialog.Heading>Remove {hostname}?</AlertDialog.Heading>
                 </AlertDialog.Header>

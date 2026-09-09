@@ -91,8 +91,8 @@ function ErrorStateInline({ message, onRetry }: { message: string; onRetry: () =
     <Alert status="danger">
       <Alert.Indicator />
       <Alert.Content>
-        <Alert.Description className="mono text-xs">{message}</Alert.Description>
-        <div className="pt-1"><HButton variant="secondary" size="sm" onPress={onRetry}>Retry</HButton></div>
+        <Alert.Description className="mono text-xs text-center">{message}</Alert.Description>
+        <div className="pt-1 flex justify-center"><HButton variant="secondary" size="sm" onPress={onRetry}>Retry</HButton></div>
       </Alert.Content>
     </Alert>
   );

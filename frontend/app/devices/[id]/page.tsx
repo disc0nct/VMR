@@ -56,8 +56,8 @@ function ErrorState({ message, onRetry }: { message: string; onRetry: () => void
     <Alert status="danger">
       <Alert.Indicator />
       <Alert.Content>
-        <Alert.Description className="mono text-xs">{message}</Alert.Description>
-        <div className="pt-1"><Button variant="secondary" onClick={onRetry}>Retry</Button></div>
+        <Alert.Description className="mono text-xs text-center">{message}</Alert.Description>
+        <div className="pt-1 flex justify-center"><Button variant="secondary" onClick={onRetry}>Retry</Button></div>
       </Alert.Content>
     </Alert>
   );
@@ -1082,7 +1082,7 @@ export default function DevicePage() {
                             <Alert status="danger">
                               <Alert.Indicator />
                               <Alert.Content>
-                                <Alert.Description className="text-xs">Failed to load remediation tasks. <Button variant="ghost" size="sm" className="h-auto px-1 underline" onPress={() => setReloadKey((k) => k + 1)}>Retry</Button></Alert.Description>
+                                <Alert.Description className="text-xs text-center">Failed to load remediation tasks. <Button variant="ghost" size="sm" className="h-auto px-1 underline" onPress={() => setReloadKey((k) => k + 1)}>Retry</Button></Alert.Description>
                               </Alert.Content>
                             </Alert>
                           </div>

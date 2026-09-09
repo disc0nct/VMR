@@ -50,8 +50,8 @@ function ErrorState({ message, onRetry }: { message: string; onRetry: () => void
     <Alert status="danger">
       <Alert.Indicator />
       <Alert.Content>
-        <Alert.Description className="mono text-xs">{message}</Alert.Description>
-        <div className="pt-1"><Button variant="secondary" onClick={onRetry}><RotateCcw size={14} className="shrink-0" />Retry</Button></div>
+        <Alert.Description className="mono text-xs text-center">{message}</Alert.Description>
+        <div className="pt-1 flex justify-center"><Button variant="secondary" onClick={onRetry}><RotateCcw size={14} className="shrink-0" />Retry</Button></div>
       </Alert.Content>
     </Alert>
   );
