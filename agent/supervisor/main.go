@@ -1732,6 +1732,164 @@ func buildRebootWindowsArgs(delaySeconds int, message string) []string {
 	return args
 }
 
+// isDisplayToken reports whether a `who` field looks like an X display
+// (":0", ":0.0", "host:0") as opposed to a time ("03:41") or a bare IP.
+func isDisplayToken(cand string) bool {
+	if cand == "" || !strings.Contains(cand, ":") {
+		return false
+	}
+	// A leading colon can only be a local display (":0") — times never
+	// start with one. Validate the screen number after it.
+	if strings.HasPrefix(cand, ":") {
+		return validScreen(cand[1:])
+	}
+	// clock times ("03:41", "03:41:22") are not displays
+	isTime := true
+	colonCount := 0
+	for _, c := range cand {
+		if c == ':' {
+			colonCount++
+		} else if c < '0' || c > '9' {
+			isTime = false
+			break
+		}
+	}
+	if isTime && colonCount >= 1 && colonCount <= 2 {
+		return false
+	}
+	// otherwise the part after the last colon must be a screen number
+	return validScreen(cand[strings.LastIndex(cand, ":")+1:])
+}
+
+// validScreen reports whether s is a screen number ("0", "0.0").
+func validScreen(s string) bool {
+	if s == "" {
+		return false
+	}
+	num := s
+	if dot := strings.Index(s, "."); dot >= 0 {
+		var rest string
+		num, rest = s[:dot], s[dot+1:]
+		if num == "" || rest == "" {
+			return false
+		}
+		for _, c := range rest {
+			if c < '0' || c > '9' {
+				return false
+			}
+		}
+	}
+	if num == "" {
+		return false
+	}
+	for _, c := range num {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// parseWhoDisplays extracts {user, display} pairs from `who` output for
+// graphical logins. The display sits in the LINE field on some systems
+// ("user :0 ...") and in the trailing COMMENT on others
+// ("user tty1 ... (:0)") — check both. Pure + tested.
+func parseWhoDisplays(whoOut string) [][2]string {
+	var out [][2]string
+	seen := map[string]bool{}
+	for _, line := range strings.Split(whoOut, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		user := fields[0]
+		disp := ""
+		for _, f := range fields[1:] {
+			cand := strings.Trim(f, "()")
+			if isDisplayToken(cand) {
+				disp = cand
+				break
+			}
+		}
+		if disp == "" {
+			continue
+		}
+		key := user + "\x00" + disp
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, [2]string{user, disp})
+		if len(out) >= 10 {
+			break
+		}
+	}
+	return out
+}
+
+// notifyDesktopReboot sends a best-effort GUI popup to every logged-in
+// graphical user BEFORE the shutdown is scheduled. shutdown(8) only emits a
+// wall broadcast, which never surfaces as a popup on LXQt/GNOME/KDE desktops
+// (proven live: operator watching the host saw no warning). Uses notify-send
+// as the target user with their display/bus; missing notify-send, missing
+// display, or any error degrades to a log line — the shutdown itself (with
+// its wall broadcast) still proceeds. Returns a one-line report for stdout.
+func notifyDesktopReboot(delaySeconds int, msg string) string {
+	if msg == "" {
+		msg = "System reboot scheduled by VMR"
+	}
+	title := fmt.Sprintf("Reboot in %ds - VMR", delaySeconds)
+	body := msg
+	whoOut, code := runCmd(10*time.Second, "who")
+	if code != 0 || strings.TrimSpace(whoOut) == "" {
+		return "desktop-notify: no logged-in users found"
+	}
+	sessions := parseWhoDisplays(whoOut)
+	if len(sessions) == 0 {
+		return "desktop-notify: no graphical sessions (wall broadcast only)"
+	}
+	notifyBin, err := exec.LookPath("notify-send")
+	if err != nil {
+		return "desktop-notify: unavailable (notify-send missing; wall broadcast only)"
+	}
+	sent := 0
+	var lastErr string
+	for _, s := range sessions {
+		user, disp := s[0], s[1]
+		uidOut, uidCode := runCmd(10*time.Second, "id", "-u", user)
+		uid := strings.TrimSpace(uidOut)
+		if uidCode != 0 || uid == "" {
+			lastErr = "uid lookup failed for " + user
+			continue
+		}
+		env := []string{
+			"DISPLAY=" + disp,
+			"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/" + uid + "/bus",
+		}
+		// runuser preferred (already used by the low-priv runner), su fallback.
+		var out string
+		var c int
+		if _, err := exec.LookPath("runuser"); err == nil {
+			out, c = runCmd(10*time.Second, "runuser", "-u", user, "--", "env", env[0], env[1], notifyBin, "-u", "critical", "-t", "0", title, body)
+		} else {
+			out, c = runCmd(10*time.Second, "su", user, "-s", "/bin/sh", "-c", "DISPLAY="+disp+" DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/"+uid+"/bus "+notifyBin+" -u critical -t 0 "+shQuote(title)+" "+shQuote(body))
+		}
+		_ = out
+		if c == 0 {
+			sent++
+		} else {
+			lastErr = "notify-send failed for " + user
+		}
+	}
+	if sent > 0 {
+		return fmt.Sprintf("desktop-notify: popup sent to %d session(s)", sent)
+	}
+	if lastErr == "" {
+		lastErr = "unknown error"
+	}
+	return "desktop-notify: failed (" + lastErr + "; wall broadcast only)"
+}
+
 func handleSystemReboot(goos string, params map[string]interface{}) (string, int) {
 	delay, err := parseRebootDelay(params)
 	if err != nil {
@@ -1762,11 +1920,13 @@ func handleSystemReboot(goos string, params map[string]interface{}) (string, int
 		return fmt.Sprintf("reboot scheduled in %ds\n%s", delay, out), 0
 	}
 	args := buildRebootLinuxArgs(delay, msg)
+	// Desktop popup FIRST (best-effort): wall alone never reaches GUI users.
+	notifyReport := notifyDesktopReboot(delay, msg)
 	out, code := runCmd(30*time.Second, "shutdown", args...)
 	if code != 0 {
 		return out, code
 	}
-	return fmt.Sprintf("reboot scheduled in %ds\n%s", delay, out), 0
+	return fmt.Sprintf("reboot scheduled in %ds\n%s\n%s", delay, notifyReport, out), 0
 }
 
 // --- pip_update / npm_update helpers (pure, unit-tested; ASCII-only) ---

@@ -344,3 +344,48 @@ func TestAllowListNewActions(t *testing.T) {
 		}
 	}
 }
+
+func TestParseWhoDisplaysGraphical(t *testing.T) {
+	out := parseWhoDisplays("user     :0           2026-09-09 03:40 (:0)\nroot     pts/0        2026-09-09 03:41 (192.168.1.22)\n")
+	if len(out) != 1 || out[0][0] != "user" || out[0][1] != ":0" {
+		t.Fatalf("expected one graphical session, got %#v", out)
+	}
+}
+
+func TestParseWhoDisplaysEmpty(t *testing.T) {
+	if out := parseWhoDisplays(""); len(out) != 0 {
+		t.Fatalf("expected none, got %#v", out)
+	}
+	if out := parseWhoDisplays("root pts/0 2026-09-09 (ssh)\n"); len(out) != 0 {
+		t.Fatalf("expected no graphical sessions, got %#v", out)
+	}
+}
+
+func TestParseWhoDisplaysDedupes(t *testing.T) {
+	out := parseWhoDisplays("user :0 2026-09-09 (:0)\nuser :0 2026-09-09 (:0)\nuser :1 2026-09-09 (:1)\n")
+	if len(out) != 2 {
+		t.Fatalf("expected 2 unique sessions, got %#v", out)
+	}
+}
+func TestParseWhoDisplaysCommentField(t *testing.T) {
+	// Lubuntu style: display lives in the trailing comment, not the line field
+	out := parseWhoDisplays("user     tty1         2026-09-09 03:52 (:0)\nroot     pts/0        2026-09-09 03:41 (192.168.1.22)\n")
+	if len(out) != 1 {
+		t.Fatalf("expected 1 session (ssh has no display), got %#v", out)
+	}
+	if out[0][0] != "user" || out[0][1] != ":0" {
+		t.Fatalf("expected user/:0 first, got %#v", out[0])
+	}
+}
+func TestIsDisplayToken(t *testing.T) {
+	cases := map[string]bool{
+		":0": true, ":0.0": true, "host:0": true, "mybox:10.0": true,
+		"03:41": false, "03:41:22": false, "192.168.1.22": false,
+		"pts/0": false, "tty1": false, "": false, ":": false,
+	}
+	for in, want := range cases {
+		if got := isDisplayToken(in); got != want {
+			t.Errorf("isDisplayToken(%q) = %v, want %v", in, got, want)
+		}
+	}
+}
