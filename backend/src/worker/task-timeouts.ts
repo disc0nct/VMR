@@ -25,11 +25,12 @@ export async function sweepTimedOutTasks(now: number = Date.now()): Promise<Swee
   const out: SweepOutcome = { timedOut: 0, retried: 0, parked: 0 };
   if (!(await isDbAvailable())) return out;
 
-  const active = await prisma.remediationTask.findMany({
-    where: { status: { in: ACTIVE_STATUSES } },
-    take: 200,
-    orderBy: { updatedAt: 'asc' },
-  });
+    const active = await prisma.remediationTask.findMany({
+      where: { status: { in: ACTIVE_STATUSES } },
+      select: { id: true, deviceId: true, action: true, paramsJson: true, payloadHash: true, signature: true, findingId: true, tenantId: true, dryRun: true, resultJson: true, updatedAt: true },
+      take: 200,
+      orderBy: { updatedAt: 'asc' },
+    });
 
   for (const t of active) {
     const budget = actionTimeoutMs(String(t.action));
@@ -49,7 +50,14 @@ export async function sweepTimedOutTasks(now: number = Date.now()): Promise<Swee
     });
     const attempt = prior.length; // including this one
 
+    // Preserve any agent-supplied result already on the row (live incident:
+    // a resurrected task carried a real exit-127 agent result that the
+    // timeout marker overwrote). Timeout metadata overlays it; the agent's
+    // exitCode/stdout/attestation survive for forensics.
+    let priorResult: any = {};
+    try { priorResult = typeof t.resultJson === 'string' ? JSON.parse(t.resultJson) : (t.resultJson || {}); } catch { priorResult = {}; }
     const resultJson: any = {
+      ...priorResult,
       timeout: true,
       errorClass: 'timeout' as const,
       reason: `No agent result within ${Math.round(budget / 60000)} min`,

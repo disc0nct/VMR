@@ -105,11 +105,19 @@ export default function DevicesPage() {
       setTierFilter(normalizeTier(p.get("tier") || ""));
     } catch {}
   }, []);
+  // Server-side q (hostname/group/os — see inventory routes): debounced so
+  // typing doesn't fan out a request per keystroke; empty string = all hosts.
+  const [serverQ, setServerQ] = useState("");
+  useEffect(() => {
+    const t = setTimeout(() => setServerQ(search.trim()), 350);
+    return () => clearTimeout(t);
+  }, [search]);
   function refresh(manual = false) {
     setLoadError("");
     if (manual) setRefreshing(true);
     const t = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
-    fetch(`${API}/devices`, { headers: t ? { Authorization: `Bearer ${t}` } : {} })
+    const qs = serverQ ? `?q=${encodeURIComponent(serverQ)}` : "";
+    fetch(`${API}/devices${qs}`, { headers: t ? { Authorization: `Bearer ${t}` } : {} })
       .then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
       .then(d => { setDevices(d.devices || []); setLoading(false); })
       .catch(() => { setLoadError("Failed to load hosts. Check the API and retry."); setLoading(false); })
@@ -117,7 +125,8 @@ export default function DevicesPage() {
   }
   useEffect(() => {
     refresh();
-  }, []);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [serverQ]);
 
   // reset to page 1 whenever filters change
   useEffect(() => {
@@ -134,8 +143,11 @@ export default function DevicesPage() {
   };
   const filtered = devices.filter(d =>
     osMatches(d) &&
-    (!tierFilter || normalizeTier(`T${d.criticality}`) === normalizeTier(tierFilter) || `T${d.criticality}` === tierFilter) &&
-    (!search.trim() || String(d?.hostname || "").toLowerCase().includes(search.trim().toLowerCase()))
+    (!tierFilter || normalizeTier(`T${d.criticality}`) === normalizeTier(tierFilter) || `T${d.criticality}` === tierFilter)
+    // hostname-only client narrowing: server q already matched
+    // hostname/group/os, so re-filtering hostname here can't hide a server
+    // hit — it only narrows while the debounced query is in flight.
+    && (!search.trim() || String(d?.hostname || "").toLowerCase().includes(search.trim().toLowerCase()) || (serverQ && search.trim() === serverQ))
   );
   const hasFilters = Boolean(osFilter || tierFilter || search.trim());
   function clearFilters() { setOsFilter(""); setTierFilter(""); setSearch(""); }

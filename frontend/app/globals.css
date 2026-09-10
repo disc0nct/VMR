@@ -735,3 +735,14 @@ html:not([data-sb="collapsed"]) .icon-when-collapsed { display: none !important;
 .scroll-shadow--vertical:has(table)::-webkit-scrollbar-corner {
   background: transparent !important;
 }
+
+/* Table selection checkboxes: the visual indicator span sits on top of the
+   native input and intercepts pointer clicks in some browsers/automation
+   (live E2E: Playwright native clicks timed out on row checkboxes). Let
+   clicks pass through to the label/input underneath — the control is still
+   keyboard-focusable and the whole cell remains clickable. Plain CSS like
+   the scrollbar overrides above (HeroUI ships unlayered styles). */
+.checkbox__indicator,
+[data-slot="checkbox-default-indicator--checkmark"] {
+  pointer-events: none !important;
+}

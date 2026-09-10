@@ -290,7 +290,9 @@ async function computeSummaryData(period: string = '30d', limitRaw?: unknown) {
     if (dbOk) {
       const { prisma: p2 } = await import('../../lib/prisma.js');
       try {
-        const pols: any[] = await p2.policy.findMany({ where: { type: 'auto_remediate', enabled: true } });
+        // Most-recently-touched enabled policy wins (same rule as the
+        // preview/approve/trigger paths — see remediation/routes.ts).
+        const pols: any[] = await p2.policy.findMany({ where: { type: 'auto_remediate', enabled: true }, orderBy: { updatedAt: 'desc' } });
         if (pols.length) {
           const cfg: any = parseJsonField(pols[0].configJson);
           threshold = cfg.riskThreshold ?? cfg.risk_threshold ?? 90;

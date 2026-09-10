@@ -28,14 +28,14 @@ async function createDeviceWithAgent(hostname: string, heartbeatAgeMs: number) {
   return dev;
 }
 
-async function createFinding(dev: any, risk: number) {
+async function createFinding(dev: any, risk: number, withPkg = true) {
   const vuln = await prisma.vulnerability.upsert({
     where: { cveId: CVE },
     update: {},
-    create: { cveId: CVE, cvss: 9.8, kev: false, description: 'preview test', publishedAt: new Date(), fixedVersion: '9.9.9', aliases: PKG } as any,
+    create: { cveId: CVE, cvss: 9.8, kev: false, description: 'preview test', publishedAt: new Date(), fixedVersion: '9.9.9', aliases: 'openssl' } as any,
   });
   const f: any = await prisma.finding.create({
-    data: { tenantId: dev.tenantId, deviceId: dev.id, vulnerabilityId: vuln.id, status: 'open', riskScore: risk, slaDue: new Date() } as any,
+    data: { tenantId: dev.tenantId, deviceId: dev.id, vulnerabilityId: vuln.id, status: 'open', riskScore: risk, slaDue: new Date(), ...(withPkg ? { evidenceJson: JSON.stringify({ software: { name: 'openssl', version: '3.0.2' } }) } : {}) } as any,
   });
   return { vuln, finding: f };
 }
@@ -79,6 +79,7 @@ describe('POST /remediations/preview (dry-run)', () => {
       expect(freshEntry).toBeTruthy();
       expect(freshEntry.cve).toBe(CVE);
       expect(freshEntry.risk).toBe(95);
+      expect(freshEntry.pkg).toBe('openssl');
 
       const staleEntry = r.body.blocked.find((e: any) => e.deviceId === stale.id);
       expect(staleEntry).toBeTruthy();
@@ -87,6 +88,28 @@ describe('POST /remediations/preview (dry-run)', () => {
       // low-risk finding must be absent from both lists
       expect(r.body.wouldCreate.find((e: any) => e.deviceId === lowRisk.id)).toBeUndefined();
       expect(r.body.blocked.find((e: any) => e.deviceId === lowRisk.id)).toBeUndefined();
+
+      // package-less findings (EOL detectors and friends) never reach
+      // wouldCreate — they are blocked with an explicit reason instead of
+      // becoming un-executable empty-pkg tasks (live E2E). Distinct vuln:
+      // the (device, vulnerability) pair is unique.
+      const noPkgVuln = await prisma.vulnerability.create({
+        data: { cveId: 'CVE-2099-NOPKG', cvss: 9.0, kev: false, description: 'package-less fixture', aliases: '' } as any,
+      });
+      const noPkgFinding = await prisma.finding.create({
+        data: { tenantId: (await prisma.tenant.findFirst({ where: { name: 'default' } }))!.id, deviceId: fresh.id, vulnerabilityId: noPkgVuln.id, status: 'open', riskScore: 95, slaDue: new Date() } as any,
+      });
+      try {
+        const rNoPkg = await request(app).post('/api/v1/remediations/preview').set('Authorization', sa());
+        expect(rNoPkg.status).toBe(200);
+        const blockedNoPkg = (rNoPkg.body.blocked || []).find((e: any) => e.deviceId === fresh.id && !e.pkg);
+        expect(blockedNoPkg).toBeTruthy();
+        expect(blockedNoPkg.reason).toContain('no package evidence');
+        expect((rNoPkg.body.wouldCreate || []).some((e: any) => !e.pkg)).toBe(false);
+      } finally {
+        await prisma.finding.delete({ where: { id: noPkgFinding.id } }).catch(() => {});
+        await prisma.vulnerability.delete({ where: { id: noPkgVuln.id } }).catch(() => {});
+      }
 
       // simulated open task -> preview flips to "already queued"
       await prisma.remediationTask.create({ data: {

@@ -302,6 +302,11 @@ inventoryRouter.get('/', async (req, res) => {
   const group = req.query.group as string | undefined;
   const data = await withDb(async () => {
     const where: any = {};
+    const qRaw = String(req.query.q ?? '').trim();
+    // Devices list search (live E2E: only findings had `q` — operators type
+    // a hostname into the one search box they can see). Matches hostname,
+    // group, or os (case-insensitive on sqlite LIKE).
+    if (qRaw) where.OR = [{ hostname: { contains: qRaw } }, { group: { contains: qRaw } }, { os: { contains: qRaw } }];
     // Get default tenant
     const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
     if (tenant) where.tenantId = tenant.id;
@@ -401,7 +406,7 @@ const inventorySchema = z.object({
   // fleet view tracks self-updates. Optional: old agents omit it.
   agentVersion: z.string().max(32).optional(),
   collectors: z.object({
-    software: z.array(z.object({ name: z.string(), version: z.string(), vendor: z.string().optional(), cpe: z.string().optional() })).optional(),
+    software: z.array(z.object({ name: z.string(), version: z.string(), vendor: z.string().optional(), cpe: z.string().optional(), arch: z.string().max(32).optional() })).optional(),
     ports: z.array(z.record(z.any())).optional(),
     services: z.array(z.record(z.any())).optional(),
     // Optional enrichment collectors (gracefully skipped when absent)
@@ -413,6 +418,13 @@ const inventorySchema = z.object({
       kev: z.boolean().nullable().optional(), // agent-side CISA KEV cache flag (offline catalog)
       description: z.string().optional(), // full trivy Description (NVD text); title is the one-line summary
     })).optional(),
+    // Package-manager capability facts (agent-reported install tooling):
+    // { winget: true, choco: false, dism: true, apt: true, ... }. Stored on
+    // the Agent row; pkg_update create/schedule consults it so a Windows
+    // host with no winget/choco gets a KB-gate-style refusal instead of a
+    // doomed task that "succeeds" with CommandNotFound stdout (live E2E).
+    // Partial maps merge with stored facts (agents report incrementally).
+    managers: z.record(z.boolean()).optional(),
     osquery: z.object({
       software: z.array(z.record(z.any())).optional(),
       ports: z.array(z.record(z.any())).optional(),
@@ -469,6 +481,31 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
         .filter((t: any) => t?.cve && /^CVE-/i.test(String(t.cve)))
         .map((t: any) => String(t.cve).toUpperCase())
     );
+    // Package-manager capability facts: merged into the Agent row so the
+    // pkg_update gate can refuse doomed Windows tasks (no winget/choco) the
+    // way the KB gate refuses uncached MSUs. Partial maps merge with stored
+    // facts (agents report incrementally); explicit false clears a stale true.
+    try {
+      const incoming = (parsed.data.collectors as any)?.managers;
+      if (incoming && typeof incoming === 'object' && !Array.isArray(incoming)) {
+        const stored: Record<string, boolean> = {};
+        try {
+          const dev = await prisma.device.findUnique({ where: { id: updated.id }, include: { agent: true } });
+          const prev = (dev as any)?.agent?.managersJson;
+          Object.assign(stored, typeof prev === 'string' ? JSON.parse(prev) : (prev || {}));
+        } catch {}
+        for (const [k, v] of Object.entries(incoming)) {
+          if (typeof v === 'boolean' && /^[A-Za-z0-9._-]{1,32}$/.test(k)) stored[k] = v;
+        }
+        await prisma.agent.upsert({
+          where: { deviceId: updated.id },
+          update: { managersJson: JSON.stringify(stored) },
+          create: { deviceId: updated.id, version: '0.1.0', status: 'active', managersJson: JSON.stringify(stored) },
+        });
+      }
+    } catch (e) {
+      console.warn('[inventory] managers merge failed', String(e).slice(0, 150));
+    }
     // Agent-collector pending-reboot signal: persisted on the Device so the
     // UI can distinguish OS-level "reboot pending" (collector keys) from
     // task-derived 3010 evidence. Absent collector -> null (no signal this
@@ -485,11 +522,12 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
     await prisma.device.update({ where: { id: updated.id }, data: rebootPersist }).catch(() => {});
     if (parsed.data.collectors?.software) {
       for (const s of parsed.data.collectors.software) {
+        const arch = typeof (s as any).arch === 'string' && (s as any).arch.trim() ? String((s as any).arch).slice(0, 32) : undefined;
         const existing = await prisma.software.findFirst({ where: { deviceId: updated.id, name: s.name } });
         if (existing) {
-          await prisma.software.update({ where: { id: existing.id }, data: { version: s.version, vendor: s.vendor, cpe: s.cpe } });
+          await prisma.software.update({ where: { id: existing.id }, data: { version: s.version, vendor: s.vendor, cpe: s.cpe, ...(arch !== undefined ? { arch } : {}) } });
         } else {
-          await prisma.software.create({ data: { deviceId: updated.id, name: s.name, version: s.version, vendor: s.vendor, cpe: s.cpe } });
+          await prisma.software.create({ data: { deviceId: updated.id, name: s.name, version: s.version, vendor: s.vendor, cpe: s.cpe, ...(arch !== undefined ? { arch } : {}) } });
         }
       }
       // Auto-correlation: data-driven (aliases + semantic version compare) — no hardcoded rules
@@ -568,7 +606,7 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
                     await appendAudit({ action: 'remediation.auto_skipped_offline', targetType: 'device', targetId: updated.id, afterJson: { cve: v.cveId, risk } });
                   } catch {}
                 } else {
-                const pol: any = await prisma.policy.findFirst({ where: { type: 'auto_remediate', enabled: true } });
+                const pol: any = await prisma.policy.findFirst({ where: { type: 'auto_remediate', enabled: true }, orderBy: { updatedAt: 'desc' } });
                 if (pol) {
                   const cfg: any = typeof pol.configJson === 'string' ? JSON.parse(pol.configJson) : pol.configJson;
                   const threshold = cfg.riskThreshold ?? 90;
@@ -1037,6 +1075,20 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
       for (const sc of openScans) {
         await prisma.scan.update({ where: { id: sc.id }, data: { status: 'completed', finishedAt: new Date(), reportHash: 'sha256:' + crypto.createHash('sha256').update(JSON.stringify(parsed.data.collectors?.software || [])).digest('hex').slice(0, 16) } });
       }
+    } catch {}
+    // Record the ingest itself as a completed scan row: the agent inventory
+    // cycle IS how most hosts are scanned, but nothing wrote Scan rows for
+    // it — GET /scans?deviceId= showed zero scans for fully-ingested hosts
+    // (live E2E: "first scan complete" was unobservable via /scans). One row
+    // per ingest, capped by retention below.
+    try {
+      await prisma.scan.create({
+        data: { deviceId: updated.id, status: 'completed', startedAt: new Date(), finishedAt: new Date(), reportHash: 'sha256:' + crypto.createHash('sha256').update(JSON.stringify({ sw: (parsed.data.collectors?.software || []).length, pkg: (parsed.data.collectors as any)?.pendingReboot ? 1 : 0 })).digest('hex').slice(0, 16) },
+      });
+      // Retention: keep the last 20 scan rows per device so daily ingests don't
+      // grow the table unboundedly.
+      const stale: any[] = await prisma.scan.findMany({ where: { deviceId: updated.id }, select: { id: true }, orderBy: { startedAt: 'desc' }, skip: 20 });
+      if (stale.length) await prisma.scan.deleteMany({ where: { id: { in: stale.map((s: any) => s.id) } } });
     } catch {}
     // Lifecycle sync: osBuild is persisted above, this ingest's findings exist —
     // now classify the OS (Device.lifecycleState) and let an EOL verdict create

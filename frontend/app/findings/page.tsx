@@ -1650,6 +1650,42 @@ export default function FindingsPage() {  const auth = useAuth();
               <Modal.Body>
                 {evLoading && <div className="p-4 space-y-2">{[...Array(4)].map((_, i) => <Skeleton key={i} className="h-4 w-full" />)}</div>}
                 {!evLoading && evMsg && <div className="mono text-xs text-text-muted">{evMsg}</div>}
+                {/* Detection evidence: WHY this finding exists (build vs fix,
+                    EOL, KEV due, aliases) — proves the finding is real even
+                    when no remediation attestation has been recorded yet. */}
+                {!evLoading && (() => {
+                  const v = evTarget?.vulnerability || {};
+                  const ev = (() => { try { return typeof evTarget?.evidenceJson === "string" ? JSON.parse(evTarget.evidenceJson) : (evTarget?.evidenceJson || {}); } catch { return {}; } })();
+                  const swName = ev?.software?.name || ev?.pkg || ev?.package || null;
+                  const osCpe = ev?.os?.cpe || null;
+                  const fullBuild = ev?.os?.fullBuild || null;
+                  const fixedBuild = ev?.os?.fixedBuild || null;
+                  const eolDate = ev?.lifecycle?.eolDate || null;
+                  const kevDue = v?.kevDueDate || null;
+                  const matchedAlias = ev?.matchedAlias === true;
+                  const scannerSev = ev?.trivy?.severity || ev?.severity || null;
+                  const rows: Array<[string, React.ReactNode]> = [];
+                  if (osCpe) rows.push(["OS", <span key="os" className="mono text-xs font-medium text-text-primary">{osCpe}</span>]);
+                  if (fullBuild) rows.push(["Installed build", <span key="fb" className="mono text-xs">{fullBuild}</span>]);
+                  if (fixedBuild) rows.push(["Fixed in", <span key="fx" className="mono text-xs">{fixedBuild && fixedBuild !== "*" ? fixedBuild : "no patch published (end of life)"}</span>]);
+                  if (swName) rows.push(["Package", <span key="pkg" className="mono text-xs">{swName}{ev?.software?.version ? ` ${ev.software.version}` : ""}</span>]);
+                  if (eolDate) rows.push(["OS end of life", <span key="eol" className="mono text-xs text-danger">{eolDate}</span>]);
+                  if (kevDue) rows.push(["KEV due", <span key="kev" className="mono text-xs text-danger">{new Date(kevDue).toLocaleDateString()}</span>]);
+                  if (scannerSev) rows.push(["Scanner severity", <span key="ssev" className="mono text-xs">{String(scannerSev)} (scanner scale — platform risk above may differ)</span>]);
+                  if (matchedAlias) rows.push(["Match", <span key="wm" className="mono text-xs text-warning">weak match — confirm before remediating</span>]);
+                  if (!rows.length) return null;
+                  return (
+                    <div className="mb-3 border border-[var(--border-default)] rounded p-2.5 space-y-1">
+                      <div className="text-2xs font-mono uppercase tracking-wide text-text-muted">Detection evidence</div>
+                      {rows.map(([k, val]) => (
+                        <div key={k} className="flex items-center justify-between gap-3 text-xs">
+                          <span className="text-text-muted">{k}</span>
+                          {val}
+                        </div>
+                      ))}
+                    </div>
+                  );
+                })()}
                 {!evLoading && evData && (
                   <EvidenceDiff
                     preJson={evData?.preJson || evData?.pre}
@@ -1697,6 +1733,17 @@ export default function FindingsPage() {  const auth = useAuth();
                         <Button variant="ghost" size="sm" className="h-auto px-1 underline" type="button" onClick={() => setKbSelected(new Set(kbLookup.catalogued.filter((k: string) => kbLookup.kbs.includes(k))))}>select all catalogued</Button>
                         <Button variant="ghost" size="sm" className="h-auto px-1 underline" type="button" onClick={() => setKbSelected(new Set())}>clear</Button>
                       </span>
+                    </div>
+                    {/* Deployability at a glance (live E2E: operators created tasks
+                        for KBs that could never dispatch — the gate refused them
+                        409 after review). Cached = on this server, ready to go. */}
+                    <div className="text-2xs mono px-2.5 py-1 rounded-md border border-[var(--border-default)] text-text-secondary">
+                      {(() => {
+                        const mapped = kbLookup.catalogued.filter((k: string) => kbLookup.kbs.includes(k));
+                        return mapped.length
+                          ? <span><span className="text-teal-600 dark:text-teal-400 font-medium">{mapped.length} of {kbLookup.kbs.length} mapped KB(s) cached</span> (KB{mapped.join(", KB")}) — dispatchable now</span>
+                          : <span><span className="text-amber-600 dark:text-amber-400 font-medium">0 of {kbLookup.kbs.length} mapped KBs cached</span> — dispatch will be refused until an MSU is cached (see catalogued list in the refusal)</span>;
+                      })()}
                     </div>
                     {kbLookup.kbs.map((k) => {
                       const art = (kbLookup.articles || []).find((a: any) => a.kb === k);

@@ -76,6 +76,18 @@ vulnRouter.get('/', async (req, res) => {
   const status = req.query.status as string | undefined;
   const riskMin = req.query.risk_min ? parseInt(req.query.risk_min as string, 10) : req.query.riskMin ? parseInt(req.query.riskMin as string, 10) : undefined;
   const riskMax = req.query.risk_max ? parseInt(req.query.risk_max as string, 10) : req.query.riskMax ? parseInt(req.query.riskMax as string, 10) : undefined;
+  // First-class severity bands (same cutoffs the UI dropdown uses): live E2E
+  // found `?severity=critical` silently ignored — the backend only honored
+  // risk_min/max, so a scoped query returned the unfiltered set with no
+  // error. Bands compose with every other filter (deviceId, kev, group…).
+  const SEVERITY_BANDS: Record<string, { gte: number; lte?: number }> = {
+    critical: { gte: 90 },
+    high: { gte: 70, lte: 89 },
+    medium: { gte: 40, lte: 69 },
+    low: { gte: 0, lte: 39 },
+  };
+  const severityRaw = String(req.query.severity ?? '').trim().toLowerCase();
+  const severityBand = severityRaw && severityRaw !== 'all' ? (SEVERITY_BANDS[severityRaw] ?? null) : null;
   // firstSeen window (YYYY-MM-DD or full ISO) — severity bands and the
   // First-Seen date pair filter SERVER-side so the findings UI can page the
   // whole queue (10k+ rows) instead of narrowing a capped 500-row slice.
@@ -85,6 +97,16 @@ vulnRouter.get('/', async (req, res) => {
   const group = req.query.group as string | undefined;
   const q = (req.query.q as string | undefined) || (req.query.cve as string | undefined) || (req.query.search as string | undefined);
   const includeDismissed = req.query.includeDismissed === 'true';
+  // `pkg:<name>` qualifier: package-exact search. Without it, short package
+  // names substring-match CVE descriptions ("tree" hit device-tree kernel
+  // text — live E2E). With it, only rows whose evidence package name or
+  // vulnerability alias equals the name (case-insensitive) match.
+  let pkgExact: string | null = null;
+  let qText: string | null = q ? String(q) : null;
+  if (qText) {
+    const m = qText.match(/^\s*pkg:\s*(\S+)\s*$/i);
+    if (m) { pkgExact = m[1].toLowerCase(); qText = null; }
+  }
   // --- Pagination (audit fix 2a: this list was unbounded) ---
   // ?limit (default 500, max 1000) + ?offset. The default is generous because
   // the dashboard/findings/eol UIs fetch WITHOUT limit and do client-side
@@ -144,6 +166,11 @@ vulnRouter.get('/', async (req, res) => {
     const riskCond: any = {};
     if (riskMin !== undefined && !isNaN(riskMin)) riskCond.gte = riskMin;
     if (riskMax !== undefined && !isNaN(riskMax)) riskCond.lte = riskMax;
+    // Explicit risk_min/max win over the severity band when both are sent.
+    if (severityBand && riskMin === undefined && riskMax === undefined) {
+      riskCond.gte = severityBand.gte;
+      if (severityBand.lte !== undefined) riskCond.lte = severityBand.lte;
+    }
     if (Object.keys(riskCond).length) where.riskScore = riskCond;
     const firstCond: any = {};
     if (firstFrom && !isNaN(Date.parse(firstFrom))) firstCond.gte = new Date(firstFrom);
@@ -163,7 +190,12 @@ vulnRouter.get('/', async (req, res) => {
       if (excluded.size) vulnCond.cveId = { notIn: [...excluded] };
     }
     if (Object.keys(vulnCond).length) where.vulnerability = vulnCond;
-    if (q) {
+    if (pkgExact) {
+      where.OR = [
+        { vulnerability: { aliases: { contains: pkgExact } } },
+        { evidenceJson: { contains: pkgExact } },
+      ];
+    } else if (qText) {
       // Search matches CVE id + description + package aliases. Aliases carry
       // the trivy/intel package names ("django", "curl", "libxml2"…), so a
       // package-name search finds its findings even when the CVE text never
@@ -174,11 +206,11 @@ vulnRouter.get('/', async (req, res) => {
       // the inventory scanner-absence resolver), and the device hostname via
       // the device relation (live: searching a hostname returned 0 rows).
       where.OR = [
-        { vulnerability: { cveId: { contains: String(q) } } },
-        { vulnerability: { description: { contains: String(q) } } },
-        { vulnerability: { aliases: { contains: String(q) } } },
-        { evidenceJson: { contains: String(q) } },
-        { device: { hostname: { contains: String(q) } } },
+        { vulnerability: { cveId: { contains: qText } } },
+        { vulnerability: { description: { contains: qText } } },
+        { vulnerability: { aliases: { contains: qText } } },
+        { evidenceJson: { contains: qText } },
+        { device: { hostname: { contains: qText } } },
       ];
     }
     const [total, dbPage] = await Promise.all([
@@ -206,6 +238,24 @@ vulnRouter.get('/', async (req, res) => {
       vulnerability: f.vulnerability,
       device: f.device,
     }));
+    // Exact-package ranking: when the query names a package (aliases or
+    // evidence package equality, case-insensitive), those rows sort first so
+    // substring description hits (the "tree" E2E case) don't bury them.
+    if (qText && !sortDef) {
+      const needle = qText.toLowerCase();
+      const evPkg = (ev: any): string => {
+        try {
+          const e = typeof ev === 'string' ? JSON.parse(ev) : ev;
+          return String(e?.software?.name || e?.pkg || e?.package || '').toLowerCase();
+        } catch { return ''; }
+      };
+      const evAliases = (v: any): string[] => String(v?.aliases || '').toLowerCase().split(/[,\s]+/).filter(Boolean);
+      page.sort((a: any, b: any) => {
+        const aExact = evPkg(a.evidenceJson) === needle || evAliases(a.vulnerability).includes(needle) ? 0 : 1;
+        const bExact = evPkg(b.evidenceJson) === needle || evAliases(b.vulnerability).includes(needle) ? 0 : 1;
+        return aExact - bExact;
+      });
+    }
     // stats stay GLOBAL (previously computed over the whole table, ignoring
     // tenant/filters) — now via counts instead of a second unbounded findMany
     const [statsTotal, kevCount, criticalCount, overdueCount] = await Promise.all([
@@ -229,6 +279,22 @@ vulnRouter.get('/', async (req, res) => {
     }
     if (riskMin !== undefined && !isNaN(riskMin)) filtered = filtered.filter(f => f.riskScore >= riskMin);
     if (riskMax !== undefined && !isNaN(riskMax)) filtered = filtered.filter(f => f.riskScore <= riskMax);
+    if (severityBand && riskMin === undefined && riskMax === undefined) {
+      filtered = filtered.filter(f => Number(f.riskScore ?? 0) >= severityBand.gte && (severityBand.lte === undefined || Number(f.riskScore ?? 0) <= severityBand.lte));
+    }
+    // `pkg:<name>` qualifier mirrors the SQL path: evidence package-name or
+    // vulnerability-alias equality only (case-insensitive).
+    if (pkgExact) {
+      filtered = filtered.filter((f: any) => {
+        let evName = '';
+        try {
+          const ev = typeof f.evidenceJson === 'string' ? JSON.parse(f.evidenceJson) : f.evidenceJson;
+          evName = String(ev?.software?.name || ev?.pkg || ev?.package || '').toLowerCase();
+        } catch {}
+        const aliases = String(f.vulnerability?.aliases || '').toLowerCase().split(/[,\s]+/).filter(Boolean);
+        return evName === pkgExact || aliases.includes(pkgExact);
+      });
+    }
     if (firstFrom && !isNaN(Date.parse(firstFrom))) filtered = filtered.filter(f => f.firstSeen && new Date(f.firstSeen) >= new Date(firstFrom));
     if (firstTo && !isNaN(Date.parse(firstTo))) {
       const dTo = new Date(firstTo);
@@ -242,8 +308,8 @@ vulnRouter.get('/', async (req, res) => {
       }
       filtered = filtered.filter(f => f.status !== 'dismissed');
     }
-    if (q) {
-      const qq = String(q).toLowerCase();
+    if (qText) {
+      const qq = String(qText).toLowerCase();
       filtered = filtered.filter(f => String(f.vulnerability.cveId).toLowerCase().includes(qq) || String(f.vulnerability.description || '').toLowerCase().includes(qq) || String(f.vulnerability.aliases || '').toLowerCase().includes(qq)
         || JSON.stringify((f as any).evidenceJson || '').toLowerCase().includes(qq)
         || String((f as any).hostname || (f as any).device?.hostname || '').toLowerCase().includes(qq)

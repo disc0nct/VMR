@@ -50,6 +50,9 @@ func collectInventoryNative() map[string]interface{} {
 		// Unknown to the current backend schema (stripped on ingest, no 400)
 		// — documented for the next backend rev; software rows above land today.
 		collectors["pendingReboot"] = pendingRebootCollector()
+		// Package-manager capability facts for the server-side pkg_update
+		// gate (backend collectors.managers). Same forward-compat note.
+		collectors["managers"] = managerCapabilities()
 	case "windows":
 		result["os"] = "Windows"
 		result["osVersion"] = winOSVersion()
@@ -68,6 +71,8 @@ func collectInventoryNative() map[string]interface{} {
 			collectors["hotfixes"] = hf
 		}
 		collectors["pendingReboot"] = pendingRebootCollector()
+		// Capability facts for the pkg_update gate (see the linux branch).
+		collectors["managers"] = managerCapabilities()
 	}
 	result["collectors"] = collectors
 	return result
@@ -1007,6 +1012,49 @@ func pendingRebootCollector() map[string]interface{} {
 	return linuxPendingReboot()
 }
 
+// --- Package-manager capability facts (E2E follow-up) ---
+// The server-side pkg_update gate refuses dispatches whose host reported
+// none of the needed installers — but today nothing reports them. This
+// collector probes for the managers the remediation engine can drive and
+// returns {<manager>: bool}; absence of the whole block = "unknown" and the
+// gate treats unknown as deployable (old agents). Fail-soft: a broken probe
+// reports false for its own manager, never an error.
+func managerCapabilities() map[string]bool {
+	caps := map[string]bool{}
+	probe := func(name string, bins ...string) {
+		for _, b := range bins {
+			if _, err := exec.LookPath(b); err == nil {
+				caps[name] = true
+				return
+			}
+		}
+		caps[name] = false
+	}
+	if runtime.GOOS == "windows" {
+		probe("winget", "winget")
+		probe("choco", "choco")
+		probe("dism", "dism")
+		probe("powershell", "powershell")
+		// Interpreters double as ecosystem managers for pip/npm actions.
+		probe("python", "python", "python3", "py")
+		probe("node", "node", "nodejs")
+		probe("npm", "npm")
+	} else {
+		probe("apt", "apt", "apt-get")
+		probe("dpkg", "dpkg", "dpkg-query")
+		probe("yum", "yum")
+		probe("dnf", "dnf")
+		probe("rpm", "rpm")
+		probe("zypper", "zypper")
+		probe("pacman", "pacman")
+		probe("pip", "pip3", "pip")
+		probe("npm", "npm")
+		probe("python", "python3", "python")
+		probe("node", "node", "nodejs")
+	}
+	return caps
+}
+
 // --- PowerShell hashtable evidence fix ---
 // Live hosts showed Windows evidence rendering as PowerShell hashtable strings
 // ("@{name=...; version=...}") — a structured object stringified at the
@@ -1118,6 +1166,13 @@ func normalizeSoftwareRow(row map[string]string) map[string]string {
 				return converted
 			}
 		}
+	}
+	// Architecture enrichment (E2E follow-up: per-package arch was
+	// unverifiable via the API — Software.arch exists server-side now).
+	// Host-native only (the process bitness IS the OS bitness for the
+	// packages these collectors enumerate): GOARCH normal form, never empty.
+	if row["arch"] == "" {
+		row["arch"] = mapArch(runtime.GOARCH)
 	}
 	return row
 }

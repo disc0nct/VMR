@@ -227,6 +227,29 @@ describe('findings triage & exclusion (F02/F03)', () => {
     const groupRes = await request(app).get('/api/v1/findings?group=servers').set('Authorization', bearer('Analyst'));
     // if findings have device relation, check they belong to servers or fallback array; just ensure endpoint handles param
     expect(groupRes.status).toBe(200);
+    // severity bands compose with every other filter (live E2E: ?severity=
+    // was silently ignored — scoped queries returned the unfiltered set).
+    const crit = await request(app).get('/api/v1/findings?severity=critical').set('Authorization', bearer('Analyst'));
+    expect(crit.status).toBe(200);
+    expect(crit.body.findings.every((x: any) => x.riskScore >= 90)).toBe(true);
+    const highScoped = await request(app).get('/api/v1/findings?deviceId=dev_001&severity=high').set('Authorization', bearer('Analyst'));
+    expect(highScoped.status).toBe(200);
+    expect(highScoped.body.findings.every((x: any) => x.riskScore >= 70 && x.riskScore <= 89 && x.deviceId === 'dev_001')).toBe(true);
+    const med = await request(app).get('/api/v1/findings?severity=medium').set('Authorization', bearer('Analyst'));
+    expect(med.body.findings.every((x: any) => x.riskScore >= 40 && x.riskScore <= 69)).toBe(true);
+    // pkg: qualifier — package-exact only (no description-substring noise).
+    const pkgExact = await request(app).get('/api/v1/findings?q=pkg%3ADjango').set('Authorization', bearer('Analyst'));
+    expect(pkgExact.status).toBe(200);
+    expect(pkgExact.body.findings.some((x: any) => x.vulnerability.cveId === 'CVE-2099-04DJN')).toBe(true);
+    expect(pkgExact.body.findings.every((x: any) => {
+      let evName = '';
+      try {
+        const ev = typeof x.evidenceJson === 'string' ? JSON.parse(x.evidenceJson) : x.evidenceJson;
+        evName = String(ev?.software?.name || ev?.pkg || ev?.package || '').toLowerCase();
+      } catch {}
+      const aliases = String(x.vulnerability?.aliases || '').toLowerCase().split(/[,\s]+/).filter(Boolean);
+      return evName === 'django' || aliases.includes('django');
+    })).toBe(true);
     // KEV-first sort verification
     const all = await request(app).get('/api/v1/findings').set('Authorization', bearer('Analyst'));
     const list = all.body.findings;

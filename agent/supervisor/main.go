@@ -398,11 +398,31 @@ func runCmd(timeout time.Duration, name string, args ...string) (string, int) {
 	go func() { done <- cmd.Wait() }()
 	select {
 	case <-done:
-		return out.String(), cmd.ProcessState.ExitCode()
+		code := cmd.ProcessState.ExitCode()
+		// Tool-missing normalizer (live E2E: winget's CommandNotFoundException
+		// arrived with exit 0 via the powershell wrapper and was recorded as a
+		// false "success"). An exit-0 result whose output proves the installer
+		// binary never ran becomes exit 127 with a clear marker — the server
+		// coerces any stragglers via its own stdout guard as belt-and-braces.
+		if code == 0 && toolMissingInOutput(out.String()) {
+			return out.String() + "\n[vmr] installer command not found — coercing exit 0 -> 127", 127
+		}
+		return out.String(), code
 	case <-time.After(timeout):
 		_ = cmd.Process.Kill()
 		return "timeout after " + timeout.String(), 124
 	}
+}
+
+// toolMissingInOutput mirrors the server contract
+// (backend/lib/auto-verify.ts stdoutIndicatesMissingTool): "command not
+// found" / "not recognized" spellings from bash, cmd and PowerShell.
+func toolMissingInOutput(out string) bool {
+	norm := strings.ToLower(out)
+	for _, sep := range []string{" ", "_", "-"} {
+		norm = strings.ReplaceAll(norm, sep, "")
+	}
+	return strings.Contains(norm, "commandnotfound") || strings.Contains(norm, "notrecognized")
 }
 
 // --- Trivy scan (optional; graceful when binary absent) ---

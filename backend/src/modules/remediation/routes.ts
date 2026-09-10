@@ -250,7 +250,7 @@ remediationRouter.post('/preview', async (req: any, res) => {
   const { getRemediationBreaker } = await import('./breaker-instance.js');
   const breaker = getRemediationBreaker().snapshot();
 
-  const pol: any = await prisma.policy.findFirst({ where: { type: 'auto_remediate', enabled: true } });
+  const pol: any = await prisma.policy.findFirst({ where: { type: 'auto_remediate', enabled: true }, orderBy: { updatedAt: 'desc' } });
   const cfg: any = pol ? (typeof pol.configJson === 'string' ? JSON.parse(pol.configJson) : pol.configJson) : {};
   const policy = pol ? { id: pol.id, riskThreshold: cfg.riskThreshold ?? 90, requireApproval: cfg.requireApproval !== false, allowActions: cfg.allowActions || ['pkg_update'] } : null;
 
@@ -277,6 +277,14 @@ remediationRouter.post('/preview', async (req: any, res) => {
         select: { id: true },
       });
       const entry = { deviceId: f.deviceId, hostname: dev?.hostname || f.deviceId, cve: f.vulnerability.cveId, pkg: ((): string => { try { const p = typeof f.evidenceJson === 'string' ? JSON.parse(f.evidenceJson) : f.evidenceJson; return p?.software?.name || p?.pkg || ''; } catch { return ''; } })(), risk: Number(f.riskScore) };
+      // Empty-pkg candidates (EOL detectors and other package-less findings)
+      // can never verify a pkg_update — proposing them wasted operator review
+      // and once created a nonsense task (live E2E). Skip them from the
+      // would-create list with an explicit reason instead.
+      if (!entry.pkg) {
+        blocked.push({ ...entry, reason: 'no package evidence — needs operator review' });
+        continue;
+      }
       if (hb > 15 * 60 * 1000) blocked.push({ ...entry, reason: 'agent offline (stale heartbeat)' });
       else if (open) blocked.push({ ...entry, reason: 'task already queued' });
       else if (recent) blocked.push({ ...entry, reason: 'attempted in the last 24h — needs operator review' });
@@ -755,12 +763,79 @@ export async function checkKbInstallable(task: any): Promise<{ ok: boolean; kb: 
   return { ok: true, kb: kbNum, cve, catalogued, bestKb, fixPath, kbLookup };
 }
 
+// Pre-dispatch package-manager capability gate: the pkg_update/-remove
+// mirror of the KB gate. The action needs an installer on the host
+// (Windows: any of winget/choco/dism for system packages; pip/npm actions
+// need their own interpreters, reported the same way). Facts come from the
+// agent's collectors.managers, persisted per-Agent by inventory ingest.
+// Unknown (host never reported) means deployable — only a POSITIVE "all
+// required managers absent" blocks. Pure logic, exported for tests.
+export interface ManagerGateResult {
+  ok: boolean;
+  needed: string[];
+  have: Record<string, boolean>;
+  os: string;
+  message?: string;
+  fixPath?: string;
+}
+export function managerGateVerdict(os: string, action: string, have: Record<string, boolean> | null | undefined, reported: boolean): ManagerGateResult {
+  const windows = String(os || '').toLowerCase().includes('win');
+  // NOTE: dism is deliberately NOT sufficient for pkg_update/software_remove —
+  // the agent drives those exclusively through winget today (main.go), and
+  // dism only services MSU packages (the patch_install/DISM fallback path).
+  // Counting dism would re-admit the exact Win10-1507 false-success class.
+  const needed = action === 'pip_update' ? ['pip'] : action === 'npm_update' ? ['npm'] : windows ? ['winget', 'choco'] : ['apt', 'dpkg', 'yum', 'dnf', 'rpm', 'zypper', 'pacman'];
+  if (!reported) return { ok: true, needed, have: {}, os };
+  const present = needed.filter((m) => have?.[m] === true);
+  if (present.length) return { ok: true, needed, have: have || {}, os };
+  const haveList = Object.entries(have || {}).filter(([, v]) => v === true).map(([k]) => k);
+  return {
+    ok: false,
+    needed,
+    have: have || {},
+    os,
+    message: `${action} needs one of [${needed.join(', ')}] on this host, but the agent reported none of them${haveList.length ? ` (reported present: ${haveList.join(', ')})` : ' (nothing reported present)'}. Refusing a dispatch that would fail with command-not-found.`,
+    fixPath: windows
+      ? 'Install winget (App Installer from the Microsoft Store) or Chocolatey on the host so package actions have an installer — then re-dispatch.'
+      : 'Ensure a system package manager (apt/dpkg, yum/dnf, zypper or pacman) is installed and reported by the agent — then re-dispatch.',
+  };
+}
+
+export async function checkPkgManagerCapable(task: any): Promise<ManagerGateResult> {
+  const action = String(task?.action || '');
+  const params = parseJsonField(task.paramsJson) || {};
+  void params;
+  let os = '';
+  let managers: Record<string, boolean> | null = null;
+  let reported = false;
+  if (await isDbAvailable()) {
+    try {
+      const dev: any = await prisma.device.findUnique({ where: { id: task.deviceId }, include: { agent: true } });
+      os = String(dev?.os || '');
+      const raw = (dev as any)?.agent?.managersJson;
+      if (raw !== undefined && raw !== null) {
+        reported = true;
+        try { managers = typeof raw === 'string' ? JSON.parse(raw) : raw; } catch { managers = {}; }
+      }
+    } catch { return { ok: true, needed: [], have: {}, os }; }
+  }
+  return managerGateVerdict(os, action, managers, reported);
+}
+
 remediationRouter.post('/:id/schedule', async (req, res) => {
   const bodyErr = validateBody(req.body, { strings: ['windowId', 'limit', 'vmr_limit', 'hostname', 'orchestrator'], numbers: ['freeDiskMb'], booleans: ['force', 'connectivity', 'useAwx'], objects: ['extraVars'] });
   if (bodyErr) return res.status(400).json({ error: bodyErr, code: 'VALIDATION' });
   const found = await loadTask(req.params.id);
   if (!found) return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
   let { task, where } = found;
+  // State guard: terminal tasks can never be re-scheduled (live incident:
+  // a failed task was re-dispatched by a stray schedule call, resurrecting
+  // it and letting the timeout sweeper overwrite the agent's real result).
+  // Retry flows create a NEW task row (auto_retry) — never reuse this one.
+  const TERMINAL_TASK_STATUSES = ['success', 'failed', 'verified', 'verified_fixed', 'rolled_back', 'rejected'];
+  if (TERMINAL_TASK_STATUSES.includes(String(task.status))) {
+    return res.status(409).json({ error: `Cannot schedule from ${task.status} — terminal tasks stay terminal; create a fresh task to retry`, code: 'CONFLICT', status: task.status });
+  }
   // --- Pre-dispatch KB gate: refuse doomed patch_install before any state change ---
   if (task.action === 'patch_install' && (parseJsonField(task.paramsJson) || {})?.kb) {
     const gate = await checkKbInstallable(task);
@@ -768,6 +843,20 @@ remediationRouter.post('/:id/schedule', async (req, res) => {
       audit('remediation.kb_gate_blocked', task.id, { kb: gate.kb, cve: gate.cve, reason: gate.reason, catalogued: gate.catalogued, bestKb: gate.bestKb });
       return res.status(409).json({ error: gate.message, code: 'KB_NOT_CATALOGUED', kb: gate.kb, cve: gate.cve, catalogued: gate.catalogued, bestKb: gate.bestKb, fixPath: gate.fixPath, kbLookup: gate.kbLookup });
     }
+  }
+  // --- Pre-dispatch package-manager capability gate: the Windows mirror of
+  // the KB gate. A pkg_update that needs winget/choco/dism on a host that
+  // reported none of them would CommandNotFound its way to a false "success"
+  // (live E2E: 1507 boxes have no winget). Hosts that never reported
+  // capabilities (old agents) are NOT blocked — unknown means deployable.
+  if (['pkg_update', 'pip_update', 'npm_update', 'software_remove'].includes(task.action)) {
+    try {
+      const mgrGate = await checkPkgManagerCapable(task);
+      if (!mgrGate.ok) {
+        audit('remediation.manager_gate_blocked', task.id, { action: task.action, needed: mgrGate.needed, have: mgrGate.have, os: mgrGate.os });
+        return res.status(409).json({ error: mgrGate.message, code: 'MANAGER_MISSING', needed: mgrGate.needed, have: mgrGate.have, fixPath: mgrGate.fixPath });
+      }
+    } catch { /* gate failure must never block a legitimate dispatch */ }
   }
   const { windowId, force } = req.body;
   const group = await getDeviceGroup(task.deviceId);
@@ -974,7 +1063,22 @@ remediationRouter.post('/:id/result', async (req, res) => {
   // wusa exit 3010 = installed + reboot required — a SUCCESS for OS patching
   // (auto-rebooting fleet hosts is not the platform's call; operators reboot).
   const rebootRequired = exitCode === 3010;
-  const status = (exitCode === 0 || rebootRequired) ? 'success' : 'failed';
+  // Server-side tool-missing guard (belt-and-braces with the agent wrapper):
+  // an exit-0 result whose stdout proves the package manager never ran
+  // ("winget not recognized", "command not found") is NOT a success — the
+  // live E2E caught exactly this recorded as success/exitCode 0. Coerce to
+  // failed with a machine-readable errorCode so queues stop overstating.
+  let status = (exitCode === 0 || rebootRequired) ? 'success' : 'failed';
+  let errorCode: string | null = null;
+  if (status === 'success') {
+    const { stdoutIndicatesMissingTool } = await import('../../lib/auto-verify.js');
+    if (stdoutIndicatesMissingTool(String(stdout || ''))) {
+      status = 'failed';
+      errorCode = 'TOOL_MISSING';
+      resultJson.errorCode = errorCode;
+      resultJson.errorDetail = 'Result stdout shows the package manager command was not found — nothing was installed. Install winget/choco (Windows) or check PATH, then retry.';
+    }
+  }
   if (rebootRequired) resultJson.rebootRequired = true;
   const updated = await updateTask(task.id, where, { resultJson, status });
   audit(status === 'success' ? 'remediation.succeeded' : 'remediation.failed', task.id, { exitCode, preHash: finalPreHash });
@@ -1253,7 +1357,11 @@ remediationRouter.post('/:id/verify', async (req, res) => {
       verified = absence.verified;
       evidence.absenceReason = absence.reason;
       evidence.stdoutAssertsFix = stdoutAssertsFixedVersion(stdout, targetVersion);
-      evidence.method = 'software-removed';
+      // Method label is action-aware: "software-removed" only describes
+      // software_remove tasks; for updates the absence case is a
+      // package-absence check (the shared "software-removed" label on
+      // install-task verifies confused operators — live E2E).
+      evidence.method = task.action === 'software_remove' ? 'software-removed' : 'package-absence';
       evidence.evidenceSoftwareName = evidenceSoftwareName;
       evidence.searchedPkg = pkgName;
       evidence.softwareMissing = true;
