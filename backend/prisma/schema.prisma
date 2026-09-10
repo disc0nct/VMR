@@ -47,6 +47,11 @@ model Device {
   lifecycleState   String   @default("unknown")
   lifecycleCheckedAt DateTime?
   daysSinceEol     Int?
+  // Latest agent-reported listening-ports / running-services snapshots
+  // (collectors.ports/services + osquery enrichment). Json on postgres
+  // (String on sqlite); overwritten by each ingest that carries them.
+  portsJson        Json?
+  servicesJson     Json?
   software       Software[]
   findings       Finding[]
   scans          Scan[]

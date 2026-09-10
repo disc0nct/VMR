@@ -736,12 +736,17 @@ html:not([data-sb="collapsed"]) .icon-when-collapsed { display: none !important;
   background: transparent !important;
 }
 
-/* Table selection checkboxes: the visual indicator span sits on top of the
-   native input and intercepts pointer clicks in some browsers/automation
-   (live E2E: Playwright native clicks timed out on row checkboxes). Let
-   clicks pass through to the label/input underneath — the control is still
-   keyboard-focusable and the whole cell remains clickable. Plain CSS like
-   the scrollbar overrides above (HeroUI ships unlayered styles). */
+/* Table selection checkboxes: the visual box + indicator stack sits on top of
+    the native input inside the RAC label (control is relative, indicator
+    z-10) and intercepts hit-testing in some browsers/automation (live E2E:
+    Playwright native clicks timed out on row checkboxes — the decorative
+    overlay received the events, not the label/input). Let clicks pass through
+    the ENTIRE decorative stack to the <label> underneath: native label
+    activation still forwards every pointer click to the input, hover/pressed
+    states still key off the label attributes, and keyboard focus (Space on the
+    native input) is untouched. Plain CSS like the scrollbar overrides above
+    (HeroUI ships unlayered styles). */
+.checkbox__control,
 .checkbox__indicator,
 .checkbox__control::before,
 [data-slot="checkbox-default-indicator--checkmark"],

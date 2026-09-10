@@ -3,11 +3,11 @@ import { useEffect, useState, useCallback, useMemo, useRef, Suspense, Fragment }
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Shell, PageHeader, Content } from "../../components/shell";
-import { EmptyState, Button as VmrButton, RefreshButton } from "../../components/ui";
+import { EmptyState, Button as VmrButton, RefreshButton, CopyButton } from "../../components/ui";
 import { Pager } from "../../components/pager";
 import { EvidenceDiff } from "../../components/evidence-diff";
 import { PopupToast } from "../../components/toast";
-import { humanAction, humanStatus, pickRemediationAction } from "../../components/format";
+import { humanAction, humanStatus, pickRemediationAction, isKbQuery, kbHintMessage, kbCacheInstructions, formatDeviceLifecycle, shouldShowVerifiedOpenNote } from "../../components/format";
 import { useAuth } from "../../components/auth";
 import { useRole } from "../../components/rbac";
 import {
@@ -252,6 +252,9 @@ export default function FindingsPage() {  const auth = useAuth();
   // True once the server has no more rows for the current filters — only
   // then is the collapsed-row total (and page count) exact.
   const [exhausted, setExhausted] = useState(false);
+  // KB reverse-search hint: GET /findings?q=KBnnnn returns `kbHint: {kb,cves}`
+  // alongside (possibly zero) rows — drives the empty-state hint, never a table.
+  const [kbHint, setKbHint] = useState<{ kb: string; cves: string[] } | null>(null);
   // Fill-loop cursors (refs: mutated across sequential fetches without
   // re-rendering mid-fill; mirrored into state once per ensurePage call).
   const nextOffsetRef = useRef(0);
@@ -472,6 +475,7 @@ export default function FindingsPage() {  const auth = useAuth();
       exhaustedRef.current = false;
       findingsRef.current = [];
       setExhausted(false);
+      setKbHint(null);
     }
     if (manual) setRefreshing(true);
     setLoading(true);
@@ -494,6 +498,10 @@ export default function FindingsPage() {  const auth = useAuth();
         nextOffsetRef.current += rows.length;
         if (typeof j.total === "number") setServerTotal(j.total);
         if (j.stats) setStats(j.stats);
+        // KB reverse-search hint rides every slice identically — keep the latest.
+        if (j.kbHint && typeof j.kbHint.kb === "string") {
+          setKbHint({ kb: j.kbHint.kb, cves: Array.isArray(j.kbHint.cves) ? j.kbHint.cves.map((c: any) => String(c)) : [] });
+        }
         if (rows.length < FILL_LIMIT) exhaustedRef.current = true;
         fetches++;
       }
@@ -789,6 +797,20 @@ export default function FindingsPage() {  const auth = useAuth();
   const selSwInstalled = selSw?.installed || selSwVersion;
   const selSwFixed = selSw?.fixed || selSw?.fixedVersion || selected?.vulnerability?.fixedVersion || "—";
   const selOs = selected?.evidenceJson?.os || null;
+  // Lifecycle state for the OS-evidence drawer row: device-relation fields
+  // first (lifecycleState/daysSinceEol ride the findings payload), detector
+  // evidenceJson.lifecycle ({state,daysSinceEol,eolDate}) as fallback.
+  const selEvLifecycle = (() => {
+    try {
+      const e = typeof selected?.evidenceJson === "string" ? JSON.parse(selected.evidenceJson) : (selected?.evidenceJson || {});
+      return e?.lifecycle && typeof e.lifecycle === "object" ? e.lifecycle : null;
+    } catch { return null; }
+  })();
+  const selLifecycleText = formatDeviceLifecycle({
+    state: (selected as any)?.device?.lifecycleState ?? selEvLifecycle?.state,
+    daysSinceEol: (selected as any)?.device?.daysSinceEol ?? selEvLifecycle?.daysSinceEol,
+    eolDate: selEvLifecycle?.eolDate,
+  });
   const selRiskColor = selected
     ? (selected.riskScore >= 90 ? "text-vermilion" : selected.riskScore >= 70 ? "text-amber-600 dark:text-amber-400" : "text-teal-600 dark:text-teal-400")
     : "";
@@ -830,9 +852,10 @@ export default function FindingsPage() {  const auth = useAuth();
                 <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Search CVE</Label>
                 <SearchField.Group>
                   <SearchField.SearchIcon />
-                  <SearchField.Input placeholder="CVE ID or description keyword" className="mono text-xs" />
+                  <SearchField.Input placeholder="CVE ID, keyword, or pkg:<name>" className="mono text-xs" />
                   <SearchField.ClearButton />
                 </SearchField.Group>
+                <div className="mono text-2xs text-text-muted mt-1">Tip: <span className="text-text-secondary">pkg:openssl</span> matches the exact package — short words otherwise also match description text.</div>
               </SearchField>
             </div>
             {/* Group dropdown */}
@@ -1065,11 +1088,28 @@ export default function FindingsPage() {  const auth = useAuth();
           ) : (fetchError && findings.length === 0) ? (
             <div className="p-4"><ErrorState message={fetchError} onRetry={() => { void ensurePage(page, true); reloadDevices(); }} /></div>
           ) : findings.length === 0 ? (
-            <EmptyState
-              icon="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"
-              title="No findings"
-              description="No findings match current filters. Try adjusting KEV, risk, group, or search."
-            />
+            <>
+              {/* KB reverse-search hint: q=KBnnnn returned 0 rows but the
+                  payload says whether the KB links to known CVEs — a bare
+                  empty state would hide that. */}
+              {kbHint && isKbQuery(filters.q) && (
+                <div className="mb-3 border border-[var(--border-default)] rounded p-2.5 bg-[var(--bg-code)]">
+                  <div className="mono text-xs text-text-secondary">{kbHintMessage(kbHint.kb, kbHint.cves)}</div>
+                  {kbHint.cves.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5 mt-2">
+                      {kbHint.cves.slice(0, 12).map((cve) => (
+                        <Button key={cve} variant="ghost" size="sm" className="mono text-2xs" onPress={() => setFilters(s => ({ ...s, q: cve }))}>{cve}</Button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+              <EmptyState
+                icon="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"
+                title="No findings"
+                description={kbHint && isKbQuery(filters.q) ? "No findings match the current filters — see the KB hint above." : "No findings match current filters. Try adjusting KEV, risk, group, or search."}
+              />
+            </>
           ) : (
             <>
               {/* Table toolbar: bulk actions (when rows are checked) + view
@@ -1451,6 +1491,7 @@ export default function FindingsPage() {  const auth = useAuth();
                   <div><span className="text-text-muted">os: </span><span className="text-text-primary">{selOs.product === "windows-server" ? `Windows Server ${selOs.release || ""}` : selOs.release === "7" || selOs.release === "8" || selOs.release === "8.1" ? `Windows ${selOs.release}` : selOs.release && /^\d{4}/.test(String(selOs.release)) ? `Windows 10 ${selOs.release}` : "Windows"}</span></div>
                   <div><span className="text-text-muted">installed build: </span><span className="text-text-primary">{selOs.fullBuild || "—"}</span></div>
                   <div><span className="text-text-muted">fixed in build: </span><span className={selOs.fixedBuild === "*" ? "text-vermilion" : "text-text-primary"}>{selOs.fixedBuild === "*" ? "none (OS end of life — no patch exists)" : (selOs.fixedBuild || "—")}</span></div>
+                  <div><span className="text-text-muted">lifecycle: </span><span className="text-text-primary">{selLifecycleText}</span></div>
                   <div><span className="text-text-muted">source: </span><span className="text-text-secondary">{selOs.source || "nvd"}</span></div>
                 </div>
               ) : (
@@ -1513,6 +1554,9 @@ export default function FindingsPage() {  const auth = useAuth();
                         <span className="text-text-muted">{lt.updatedAt ? new Date(lt.updatedAt).toLocaleString() : ""}</span>
                       </div>
                     ))
+                  )}
+                  {shouldShowVerifiedOpenNote(selected?.status, linkedTasks) && (
+                    <div className="mono text-2xs text-text-secondary border border-[var(--border-default)] rounded px-2 py-1.5 bg-[var(--bg-code)]">task verified — requested version confirmed; finding stays open because the installed version is still affected</div>
                   )}
                 </div>
               ) : null}
@@ -1788,6 +1832,18 @@ export default function FindingsPage() {  const auth = useAuth();
                           : <span><span className="text-amber-600 dark:text-amber-400 font-medium">0 of {kbLookup.kbs.length} mapped KBs cached</span> — dispatch will be refused until an MSU is cached (see catalogued list in the refusal)</span>;
                       })()}
                     </div>
+                    {/* One-click cache instructions for the selected (or best)
+                        KB: MSU filename pattern + msu-catalog.json snippet. */}
+                    {(() => {
+                      const kbForCopy = [...kbSelected][0] || kbLookup.bestKb || kbLookup.kbs[0];
+                      if (!kbForCopy) return null;
+                      return (
+                        <div className="flex items-center gap-2 text-2xs mono text-text-secondary">
+                          <span>{kbSelected.size > 1 ? `Cache ${kbSelected.size} KBs for offline dispatch:` : `Cache KB${kbForCopy} for offline dispatch:`}</span>
+                          <CopyButton text={kbCacheInstructions(kbForCopy)} label="Copy cache instructions" />
+                        </div>
+                      );
+                    })()}
                     {/* Catalogued∩mapped state before task creation: the best KB
                         for this host (ranked by OS/arch via ?deviceId=) plus the
                         concrete fix path when the selection isn't deployable —
@@ -1816,7 +1872,16 @@ export default function FindingsPage() {  const auth = useAuth();
                       const cat = kbLookup.catalogued.includes(k);
                       const isChecked = kbSelected.has(k);
                       return (
-                        <span key={k} className={`flex items-start gap-2 mono text-xs px-2.5 py-1.5 rounded-md border cursor-pointer ${isChecked ? "border-accent bg-[var(--bg-code)] text-text-primary" : "border-[var(--border-default)] text-text-secondary hover:border-accent"}`}>
+                        <span
+                          key={k}
+                          onClick={(e) => {
+                            // Row click toggles (the cursor-pointer promises it);
+                            // clicks inside the checkbox label are left to label
+                            // activation so the selection doesn't toggle twice.
+                            if ((e.target as HTMLElement).closest?.("label")) return;
+                            setKbSelected(s => { const n = new Set(s); if (n.has(k)) n.delete(k); else n.add(k); return n; });
+                          }}
+                          className={`flex items-start gap-2 mono text-xs px-2.5 py-1.5 rounded-md border cursor-pointer ${isChecked ? "border-accent bg-[var(--bg-code)] text-text-primary" : "border-[var(--border-default)] text-text-secondary hover:border-accent"}`}>
                           <Checkbox
                             aria-label={`Select KB${k}`}
                             isSelected={isChecked}

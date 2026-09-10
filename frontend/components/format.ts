@@ -122,8 +122,7 @@ export function prettyOs(family: string | null | undefined, os: string | null | 
  * version only — trivy fixed lists like "2.0.6, 1.26.17" are not installable
  * as-is, and "None" means no pinned fix known).
  */
-export function pickRemediationAction(f: any): { action: "pip_update" | "npm_update" | "pkg_update"; pkg: string; targetVersion: string } {
-  const ev: any = f?.evidenceJson || {};
+export function pickRemediationAction(f: any): { action: "pip_update" | "npm_update" | "pkg_update"; pkg: string; targetVersion: string } {  const ev: any = f?.evidenceJson || {};
   const target = String(ev.target || "");
   const pkg = String(ev.software?.name || ev.pkg || "");
   const rawFixed = String(f?.vulnerability?.fixedVersion || "latest");
@@ -132,4 +131,106 @@ export function pickRemediationAction(f: any): { action: "pip_update" | "npm_upd
   if (/python|pip|site-packages|dist-packages/i.test(target)) return { action: "pip_update", pkg, targetVersion: pinned };
   if (/npm|node\.js|javascript/i.test(target)) return { action: "npm_update", pkg, targetVersion: pinned };
   return { action: "pkg_update", pkg, targetVersion: rawFixed || "latest" };
+}
+
+/* ── Frontend-fix helpers (pure, unit-tested in components/fixes.test.ts) ── */
+
+/** True when a findings search string is a KB reverse-search query
+ * (mirrors the backend route: `KBnnnnnn` or bare 6–8 digits). */
+export function isKbQuery(q: string | null | undefined): boolean {
+  if (q == null) return false;
+  return /^(?:kb)?(\d{6,8})$/i.test(String(q).trim());
+}
+
+/** Empty-state hint for a `q=KBnnnn` findings search that returned 0 rows
+ * but carried a backward-compatible `kbHint: { kb, cves }` payload. */
+export function kbHintMessage(kb: string, cves: string[]): string {
+  const label = String(kb || "").trim() || "This KB";
+  const list = (Array.isArray(cves) ? cves : []).map((c) => String(c).trim()).filter(Boolean);
+  if (list.length === 0) {
+    return `${label} isn't linked to any known CVE in local data — no findings reference it. Check the KB number or search the CVE directly.`;
+  }
+  return `${label} is linked to ${list.length} known CVE${list.length === 1 ? "" : "s"} in local data (${list.join(", ")}) — but none match the current filters. Try searching one of the linked CVEs.`;
+}
+
+/** One-click cache instructions for the Remediate-KB modal: MSU filename
+ * pattern + msu-catalog.json snippet for the given KB (digits or KB-prefixed). */
+export function kbCacheInstructions(kb: string | null | undefined): string {
+  const digits = String(kb || "").replace(/^kb/i, "").replace(/\D/g, "");
+  const tag = digits ? `KB${digits}` : "KB<nnnnnnn>";
+  const file = digits ? `windows10.0-kb${digits}-x64.msu` : "windows10.0-kb<nnnnnnn>-x64.msu";
+  const key = digits || "<nnnnnnn>";
+  return [
+    `Cache ${tag} for offline dispatch:`,
+    `1. Download the MSU from the Microsoft Update Catalog (https://www.catalog.update.microsoft.com/Search.aspx?q=${tag})`,
+    `2. Save it as agent/dist/msu/${file}`,
+    `3. Add its filename + sha256 to agent/dist/msu-catalog.json:`,
+    `{`,
+    `  "${key}": {`,
+    `    "file": "${file}",`,
+    `    "sha256": "<sha256 of the .msu file>"`,
+    `  }`,
+    `}`,
+    `4. Re-check GET /api/v1/lifecycle/kb-lookup/<CVE> — the KB should show as installable (catalogued), then re-dispatch.`,
+  ].join("\n");
+}
+
+/** "state · Nd past EOL · <eolDate>" lifecycle line for the finding drawer /
+ * evidence views. Accepts the device-relation fields (lifecycleState /
+ * daysSinceEol) or the detector evidence shape (state / daysSinceEol /
+ * eolDate); unknown state renders literally so missing data never blanks. */
+export function formatDeviceLifecycle(input: {
+  state?: unknown; lifecycleState?: unknown; daysSinceEol?: unknown; eolDate?: unknown;
+} | null | undefined): string {
+  const raw = input && typeof input === "object" ? input : {};
+  const state = String((raw as any).state ?? (raw as any).lifecycleState ?? "unknown").trim() || "unknown";
+  const days = (raw as any).daysSinceEol;
+  const daysPart = typeof days === "number" && Number.isFinite(days) && days > 0 ? `${days}d past EOL` : null;
+  const eolDate = (raw as any).eolDate != null && String((raw as any).eolDate).trim()
+    ? String((raw as any).eolDate).trim()
+    : null;
+  return [state, daysPart, eolDate].filter(Boolean).join(" · ");
+}
+
+/** Clarifying note condition: a linked task is verified but the finding is
+ * still open — the verified version vs the still-affected installed version. */
+export function shouldShowVerifiedOpenNote(findingStatus: unknown, linkedTasks: unknown): boolean {
+  const st = String(findingStatus || "").toLowerCase();
+  if (st !== "open" && st !== "triaged") return false;
+  if (!Array.isArray(linkedTasks)) return false;
+  return linkedTasks.some((t: any) => {
+    const s = String(t?.status || "").toLowerCase();
+    return s === "verified" || s === "verified_fixed";
+  });
+}
+
+/** Audit window-scope note condition: the list endpoint returns a
+ * window-scoped `chainValid` (chainScope === "window") — when the analyst is
+ * looking at a filtered query, say so explicitly to prevent tampering misreads. */
+export function shouldShowAuditWindowNote(
+  chainScope: unknown,
+  filtersActive: boolean,
+  chainValid: boolean | null,
+): boolean {
+  return chainScope === "window" && filtersActive && chainValid !== null;
+}
+
+/** Normalize a tier deep-link value ("4" → "T4", "t4" → "T4", passthrough). */
+export function normalizeTierParam(raw: string | null | undefined): string {
+  const v = String(raw || "").trim().toUpperCase();
+  if (/^[1-5]$/.test(v)) return `T${v}`;
+  if (/^T[1-5]$/.test(v)) return v;
+  return String(raw || "").trim();
+}
+
+/** Parse the devices list deep-link params (?q=&status=&os=&tier=).
+ * status vocabulary: "online" | "offline" | "" only. */
+export function parseDevicesParams(sp: URLSearchParams): { q: string; status: string; os: string; tier: string } {
+  const statusRaw = String(sp.get("status") || "").trim().toLowerCase();
+  return {
+    q: sp.get("q") || "",
+    status: statusRaw === "online" || statusRaw === "offline" ? statusRaw : "",
+    os: sp.get("os") || "",
+    tier: normalizeTierParam(sp.get("tier") || ""),
+  };
 }

@@ -133,6 +133,12 @@ async function computeSummaryData(period: string = '30d', limitRaw?: unknown) {
   let tasks: any[] = [];
   let auditEvents: any[] = [];
   let source = 'empty';
+  // Uncapped population sizes for the `totalCapped`/`totalUncapped` clarity
+  // fields below. The capped slice above feeds the heavy distribution metrics;
+  // these stay exact (cheap count() queries / full store lengths, no row load).
+  let findingsUncapped: number | null = null;
+  let devicesUncapped: number | null = null;
+  let tasksUncapped: number | null = null;
   if (dbOk) {
     try {
       findings = await prisma.finding.findMany({ include: { vulnerability: true, device: true }, orderBy: { riskScore: 'desc' }, take: cap });
@@ -171,7 +177,9 @@ async function computeSummaryData(period: string = '30d', limitRaw?: unknown) {
     // Fallback memory (same cap applies)
     try {
       const vulnMod: any = await import('../vuln/routes.js');
-      findings = (vulnMod.findings || []).slice(0, cap);
+      const memAll: any[] = vulnMod.findings || [];
+      findingsUncapped = memAll.length;
+      findings = memAll.slice(0, cap);
       // Filter by period? For summary we show total but burndown already per week; keep all for summary totals
       source = 'memory';
     } catch {}
@@ -255,6 +263,26 @@ async function computeSummaryData(period: string = '30d', limitRaw?: unknown) {
     };
   }
   const totalFindings = findings.length;
+  // Backward-compatible clarity fix: `findings.total` (and the devices /
+  // remediation totals) describe the CAPPED slice while `fleet` is uncapped —
+  // consumers misread the capped number as the fleet size. Keep every existing
+  // field untouched and add an explicit `totalCapped` flag plus the uncapped
+  // population (`totalUncapped`) wherever the cap applies.
+  if (findingsUncapped === null) findingsUncapped = fleet?.total ?? totalFindings;
+  if (devicesUncapped === null) {
+    if (dbOk) {
+      try { devicesUncapped = await prisma.device.count(); } catch { devicesUncapped = devices.length; }
+    } else {
+      devicesUncapped = devices.length;
+    }
+  }
+  if (tasksUncapped === null) {
+    if (dbOk) {
+      try { tasksUncapped = await prisma.remediationTask.count(); } catch { tasksUncapped = tasks.length; }
+    } else {
+      tasksUncapped = tasks.length;
+    }
+  }
   const kevCount = findings.filter((f: any) => f.vulnerability?.kev).length;
   const critical = findings.filter((f: any) => f.riskScore >= 90).length;
   const criticalOpen = findings.filter((f: any) => f.riskScore >= 90 && !['verified_fixed','verified','dismissed'].includes(f.status)).length;
@@ -360,8 +388,8 @@ async function computeSummaryData(period: string = '30d', limitRaw?: unknown) {
       riskScore: avgRisk,
       trend,
       burndown,
-      devices: { total: deviceCount, online, offline, coverage },
-      findings: { total: totalFindings, critical, kev: kevCount, overdue: overdueCount, fixed7d, criticalOpen, criticalFixed, reappeared, nonConformes, fleet },
+      devices: { total: deviceCount, online, offline, coverage, totalCapped: (devicesUncapped as number) > deviceCount, totalUncapped: devicesUncapped },
+      findings: { total: totalFindings, critical, kev: kevCount, overdue: overdueCount, fixed7d, criticalOpen, criticalFixed, reappeared, nonConformes, fleet, totalCapped: (findingsUncapped as number) > totalFindings, totalUncapped: findingsUncapped },
       remediation: {
         pendingApproval,
         scheduled,
@@ -369,6 +397,8 @@ async function computeSummaryData(period: string = '30d', limitRaw?: unknown) {
         success,
         failed,
         total: totalTasks,
+        totalCapped: (tasksUncapped as number) > totalTasks,
+        totalUncapped: tasksUncapped,
         mttrHours,
         detectionToCorrectionHours,
         playbookSuccessRate,
@@ -463,9 +493,9 @@ reportRouter.get('/summary', async (req, res) => {
       riskScore: 0,
       trend: [],
       burndown: computeBurndown([]),
-      devices: { total: 0, online: 0, offline: 0, coverage: 0 },
-      findings: { total: 0, critical: 0, kev: 0, overdue: 0, fixed7d: 0, criticalOpen: 0, criticalFixed: 0, reappeared: 0, nonConformes: 0 },
-      remediation: { pendingApproval: 0, scheduled: 0, dispatched: 0, success: 0, failed: 0, total: 0, mttrHours: 0, detectionToCorrectionHours: 0, playbookSuccessRate: 0, autoRate: 0, validationRate: 0 },
+      devices: { total: 0, online: 0, offline: 0, coverage: 0, totalCapped: false, totalUncapped: 0 },
+      findings: { total: 0, critical: 0, kev: 0, overdue: 0, fixed7d: 0, criticalOpen: 0, criticalFixed: 0, reappeared: 0, nonConformes: 0, totalCapped: false, totalUncapped: 0 },
+      remediation: { pendingApproval: 0, scheduled: 0, dispatched: 0, success: 0, failed: 0, total: 0, totalCapped: false, totalUncapped: 0, mttrHours: 0, detectionToCorrectionHours: 0, playbookSuccessRate: 0, autoRate: 0, validationRate: 0 },
       compliance: { cisScore: 0, slaCompliance: 100, conformite: 50, nonConformes: 0 },
       distribution: { os: { Windows: 0, Linux: 0, other: 0 }, criticality: { '1':0,'2':0,'3':0,'4':0 } },
       osSeverityMatrix: computeOsSeverityMatrix([]),

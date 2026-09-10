@@ -1,9 +1,10 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState, Suspense } from "react";
 import Link from "next/link";
+import { useSearchParams } from "next/navigation";
 import { Alert, Chip, Label, SearchField, Table, Tooltip } from "@heroui/react";
 import type { SortDescriptor } from "@heroui/react";
-import { prettyOs } from "../../components/format";
+import { prettyOs, parseDevicesParams } from "../../components/format";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Skeleton, EmptyState, Button, RefreshButton } from "../../components/ui";
 
@@ -32,6 +33,16 @@ function normalizeTier(raw: string): string {
   if (/^[1-5]$/.test(v)) return `T${v}`;
   if (/^T[1-5]$/.test(v)) return v;
   return raw;
+}
+
+// Module-level (stable identity): applies ?q&status&os&tier on mount AND on
+// same-route query changes — the findings page ?deviceId= pattern. Must live
+// outside the page component — a nested component would remount every render
+// and stomp user edits.
+function QueryReader({ onParams }: { onParams: (p: URLSearchParams) => void }) {
+  const sp = useSearchParams();
+  useEffect(() => { onParams(sp); }, [sp, onParams]);
+  return null;
 }
 
 // Persisted column widths (localStorage, per table). Loaded once at mount,
@@ -95,16 +106,24 @@ export default function DevicesPage() {
     // Third click on the same column clears back to default order.
     setSortDescriptor((prev) => (prev && prev.column === d.column && prev.direction === "descending" ? undefined : d));
   }
-  // Deep links from dashboard OS-mix donut / tier bars: /devices?os=Linux&tier=T4
+  // Deep links from dashboard OS-mix donut / tier bars / findings queue:
+  // /devices?q=wks&status=online&os=Linux&tier=T4 — applied on mount AND on
+  // same-route query changes via QueryReader below (a mount-only
+  // location.search read misses client-side navigation / back-forward).
   const [osFilter, setOsFilter] = useState("");
   const [tierFilter, setTierFilter] = useState("");
-  useEffect(() => {
-    try {
-      const p = new URLSearchParams(window.location.search);
-      setOsFilter(p.get("os") || "");
-      setTierFilter(normalizeTier(p.get("tier") || ""));
-    } catch {}
+  const [statusFilter, setStatusFilter] = useState("");
+  const applyParams = useCallback((p: URLSearchParams) => {
+    const parsed = parseDevicesParams(p);
+    // Set-if-present (never blank a filter the URL doesn't mention) so
+    // unrelated same-route param changes don't wipe user edits; an explicit
+    // empty ?q= still clears the search box.
+    if (p.has("q")) setSearch((prev) => (prev === parsed.q ? prev : parsed.q));
+    if (p.has("status")) setStatusFilter((prev) => (prev === parsed.status ? prev : parsed.status));
+    if (p.get("os") != null && p.get("os") !== "") setOsFilter((prev) => (prev === parsed.os ? prev : parsed.os));
+    if (p.get("tier") != null && p.get("tier") !== "") setTierFilter((prev) => (prev === parsed.tier ? prev : parsed.tier));
   }, []);
+  // (QueryReader below, module-level, applies URL params incl. same-route navs.)
   // Server-side q (hostname/group/os — see inventory routes): debounced so
   // typing doesn't fan out a request per keystroke; empty string = all hosts.
   const [serverQ, setServerQ] = useState("");
@@ -112,6 +131,21 @@ export default function DevicesPage() {
     const t = setTimeout(() => setServerQ(search.trim()), 350);
     return () => clearTimeout(t);
   }, [search]);
+  // Keep the URL ?q= in sync with the search box (findings ?deviceId= mirrors
+  // URL→box; devices also writes box→URL so deep-links stay shareable).
+  // replaceState doesn't notify useSearchParams — no apply loop.
+  const syncQRef = useRef(false);
+  useEffect(() => {
+    if (!syncQRef.current) { syncQRef.current = true; return; }
+    try {
+      const url = new URL(window.location.href);
+      const cur = url.searchParams.get("q") ?? "";
+      if (cur === serverQ) return;
+      if (serverQ) url.searchParams.set("q", serverQ);
+      else url.searchParams.delete("q");
+      window.history.replaceState(null, "", url.toString());
+    } catch {}
+  }, [serverQ]);
   function refresh(manual = false) {
     setLoadError("");
     if (manual) setRefreshing(true);
@@ -131,7 +165,14 @@ export default function DevicesPage() {
   // reset to page 1 whenever filters change
   useEffect(() => {
     setPage(1);
-  }, [osFilter, tierFilter, search]);
+  }, [osFilter, tierFilter, statusFilter, search]);
+
+  const statusMatches = (d: any) => {
+    if (!statusFilter) return true;
+    if (statusFilter === "online") return !!d.online;
+    if (statusFilter === "offline") return !d.online;
+    return true;
+  };
 
   const osMatches = (d: any) => {
     if (!osFilter) return true;
@@ -143,13 +184,14 @@ export default function DevicesPage() {
   };
   const filtered = devices.filter(d =>
     osMatches(d) &&
+    statusMatches(d) &&
     (!tierFilter || normalizeTier(`T${d.criticality}`) === normalizeTier(tierFilter) || `T${d.criticality}` === tierFilter)
     // No hostname re-filtering here: the debounced server `q` already matched
     // hostname/group/os, and client-side narrowing would hide server hits
     // (e.g. group/OS matches whose hostname lacks the query text).
   );
-  const hasFilters = Boolean(osFilter || tierFilter || search.trim());
-  function clearFilters() { setOsFilter(""); setTierFilter(""); setSearch(""); }
+  const hasFilters = Boolean(osFilter || tierFilter || statusFilter || search.trim());
+  function clearFilters() { setOsFilter(""); setTierFilter(""); setStatusFilter(""); setSearch(""); }
   const deviceSortGetters: Record<string, (d: any) => unknown> = {
     status: (d: any) => (d.online ? 1 : 0),
     hostname: (d: any) => d.hostname,
@@ -172,6 +214,9 @@ export default function DevicesPage() {
     <Shell active="/devices">
       <PageHeader title="Devices" subtitle="Managed hosts running the VMR agent" />
       <Content>
+        <Suspense fallback={null}>
+          <QueryReader onParams={applyParams} />
+        </Suspense>
         {showEnroll && (
           <Card title="Enroll new host" subtitle="Pick the server address the new agent can reach, then run one command on it">
             <EnrollWizard compact />
@@ -206,11 +251,12 @@ export default function DevicesPage() {
                   </SearchField.Group>
                 </SearchField>
               </div>
-              {(osFilter || tierFilter) && (
+              {(osFilter || tierFilter || statusFilter) && (
                 <div className="flex items-center gap-2 mono text-xs">
                   <span className="text-text-muted">Filtered by:</span>
                   {osFilter && <Tooltip><Tooltip.Trigger><Button variant="ghost" size="sm" className="h-6 rounded px-2 py-0.5 bg-[var(--bg-code)] border border-[var(--border-default)] text-text-primary hover:border-vermilion" onClick={() => setOsFilter("")}>{osFilter} ✕</Button></Tooltip.Trigger><Tooltip.Content>Clear OS filter</Tooltip.Content></Tooltip>}
                   {tierFilter && <Tooltip><Tooltip.Trigger><Button variant="ghost" size="sm" className="h-6 rounded px-2 py-0.5 bg-[var(--bg-code)] border border-[var(--border-default)] text-text-primary hover:border-vermilion" onClick={() => setTierFilter("")}>{tierFilter} ✕</Button></Tooltip.Trigger><Tooltip.Content>Clear tier filter</Tooltip.Content></Tooltip>}
+                  {statusFilter && <Tooltip><Tooltip.Trigger><Button variant="ghost" size="sm" className="h-6 rounded px-2 py-0.5 bg-[var(--bg-code)] border border-[var(--border-default)] text-text-primary hover:border-vermilion" onClick={() => setStatusFilter("")}>{statusFilter} ✕</Button></Tooltip.Trigger><Tooltip.Content>Clear status filter (?status=online|offline)</Tooltip.Content></Tooltip>}
                   <span className="text-text-muted">{filtered.length} of {devices.length} hosts</span>
                 </div>
               )}

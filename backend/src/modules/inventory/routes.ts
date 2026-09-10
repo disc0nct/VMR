@@ -37,6 +37,42 @@ if (process.env.NODE_ENV !== 'test') startLivenessSweeper();
 // Canonical activation predicate (shared lib) — lifecycle/routes.ts re-exports it.
 import { exceptionActiveState } from '../lifecycle/routes.js';
 
+// Finding states a fresh ingest may REOPEN onto the same row when the
+// vulnerability is seen again. Dismissed stays dismissed (operator decision);
+// open-ish states are already tracked and skipped. Shared by the trivy
+// discovery block and the alias-correlation block below.
+export const FINDING_REOPENABLE_STATUSES: ReadonlySet<string> = new Set(['verified_fixed', 'failed']);
+
+// Reopen a previously resolved correlation finding whose package STILL
+// version-matches the vulnerability (regression after a verify). Reuses the
+// same row (the @@unique(deviceId, vulnerabilityId) guarantee), refreshes
+// risk/SLA/evidence, and stamps reopenedAt. Returns true when it reopened.
+export async function reopenCorrelationFinding(existing: any, vuln: any, software: any, device: any): Promise<boolean> {
+  if (!existing || !FINDING_REOPENABLE_STATUSES.has(String(existing.status))) return false;
+  try {
+    const risk = computeRiskScore({ cvss: vuln.cvss, isKev: vuln.kev, criticality: device.criticality || 3, exploitMaturity: epssMaturity(vuln) });
+    const slaDue = computeSlaDue(risk, vuln.kev, vuln.cvss);
+    const evidence: any = {
+      software,
+      matchedAlias: true,
+      cpe: (software as any)?.cpe || `${(software as any)?.name} ${(software as any)?.version}`,
+      fixedVersion: vuln.fixedVersion,
+      reopenedAt: new Date().toISOString(),
+    };
+    await prisma.finding.update({
+      where: { id: existing.id },
+      data: {
+        status: 'open',
+        riskScore: risk,
+        slaDue,
+        lastSeen: new Date(),
+        evidenceJson: (isSqliteUrl() ? JSON.stringify(evidence) : evidence) as any,
+      } as any,
+    });
+    return true;
+  } catch { return false; }
+}
+
 export const inventoryRouter = Router();
 
 const DAY_MS = 86400000;
@@ -175,6 +211,45 @@ export function mergeReboot(taskDerived: { flag: boolean; since: string | null; 
     },
     reason,
   };
+}
+
+// ── Ports/services snapshots (latest-only retention) ─────────────────────
+// The agent reports listening ports + running services every cycle
+// (collectors.ports/services, plus the osquery enrichment collectors). The
+// backend accepts them in the ingest schema but historically dropped them.
+// They are now persisted as the LATEST snapshot on the Device row
+// (portsJson/servicesJson): each ingest overwrites, nothing historical is
+// kept, and a cycle that omits the collectors leaves the previous snapshot
+// untouched (partial reporters must not wipe a good snapshot). Snapshots are
+// entry-capped so a pathological host cannot bloat the row. Pure + exported
+// for unit tests.
+export const MAX_PORTS_SNAPSHOT = 500;
+export const MAX_SERVICES_SNAPSHOT = 500;
+
+export function pickPortsSnapshot(collectors: any): any[] | null {
+  const cands = [collectors?.ports, collectors?.osquery?.ports];
+  for (const c of cands) {
+    if (Array.isArray(c)) return c.slice(0, MAX_PORTS_SNAPSHOT);
+  }
+  return null;
+}
+
+export function pickServicesSnapshot(collectors: any): any[] | null {
+  const cands = [collectors?.services, collectors?.osquery?.services];
+  for (const c of cands) {
+    if (Array.isArray(c)) return c.slice(0, MAX_SERVICES_SNAPSHOT);
+  }
+  return null;
+}
+
+// Parse a stored snapshot back to an array (sqlite keeps a JSON string,
+// postgres a Json value). Never throws — unparseable/missing → [].
+export function parseSnapshotJson(raw: unknown): any[] {
+  try {
+    if (raw === null || raw === undefined) return [];
+    const v = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    return Array.isArray(v) ? v : [];
+  } catch { return []; }
 }
 
 function pendingRebootFromTasks(newestFirst: any[]): { flag: boolean; since: string | null; source: any } {
@@ -451,13 +526,13 @@ inventoryRouter.get('/:id', async (req, res) => {
       const n = String(ev?.software?.name || ev?.pkg || ev?.package || '').toLowerCase();
       if (n) patchedNames.add(n);
     }
-    return { device: { ...d, ip: d.agent?.ipAddress, online: isOnline, lastHeartbeat: d.agent?.lastHeartbeat?.toISOString() || null, heartbeatAgeSeconds: hb ? Math.round(hbAgeMs / 1000) : null, lifecycle: deviceLifecyclePayload(d, exc), pendingReboot: mergeReboot(rebootTaskDerived.get(d.id), d.pendingRebootJson), hotfixCoverage: hotfix.get(d.id) || null }, software: sw, scannerPatchedNames: [...patchedNames], source: 'db' };
+    return { device: { ...d, ip: d.agent?.ipAddress, online: isOnline, lastHeartbeat: d.agent?.lastHeartbeat?.toISOString() || null, heartbeatAgeSeconds: hb ? Math.round(hbAgeMs / 1000) : null, lifecycle: deviceLifecyclePayload(d, exc), pendingReboot: mergeReboot(rebootTaskDerived.get(d.id), d.pendingRebootJson), hotfixCoverage: hotfix.get(d.id) || null, ports: parseSnapshotJson((d as any).portsJson), services: parseSnapshotJson((d as any).servicesJson) }, software: sw, scannerPatchedNames: [...patchedNames], source: 'db' };
   }, async () => {
     await ensureFallbackSeeded();
     const d = devices.find(x => x.id === req.params.id);
     if (!d) return null;
     const sw = softwareDb.filter(s => s.deviceId === d.id);
-    return { device: { ...d, lifecycle: fallbackLifecyclePayload(d) }, software: sw, scannerPatchedNames: [], source: 'fallback' };
+    return { device: { ...d, lifecycle: fallbackLifecyclePayload(d), ports: [], services: [] }, software: sw, scannerPatchedNames: [], source: 'fallback' };
   });
   if (!data) return res.status(404).json({ error: 'Device not found' });
   res.json(data);
@@ -589,6 +664,21 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
       return { pendingRebootJson: value as any };
     })();
     await prisma.device.update({ where: { id: updated.id }, data: rebootPersist }).catch(() => {});
+    // Ports/services latest-snapshot persistence (see helpers above). Only
+    // cycles that actually carry the collectors overwrite the snapshot.
+    try {
+      const collectorsBag = (parsed.data.collectors as any) || {};
+      const portsSnap = pickPortsSnapshot(collectorsBag);
+      const servicesSnap = pickServicesSnapshot(collectorsBag);
+      const netPersist: any = {};
+      if (portsSnap) netPersist.portsJson = isSqliteUrl() ? JSON.stringify(portsSnap) : portsSnap;
+      if (servicesSnap) netPersist.servicesJson = isSqliteUrl() ? JSON.stringify(servicesSnap) : servicesSnap;
+      if (Object.keys(netPersist).length) {
+        await prisma.device.update({ where: { id: updated.id }, data: netPersist }).catch(() => {});
+      }
+    } catch (e) {
+      console.warn('[inventory] ports/services snapshot failed', String(e).slice(0, 150));
+    }
     if (parsed.data.collectors?.software) {
       for (const s of parsed.data.collectors.software) {
         const arch = typeof (s as any).arch === 'string' && (s as any).arch.trim() ? String((s as any).arch).slice(0, 32) : undefined;
@@ -664,6 +754,12 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
             // trivy is absent.
             if (trivyReportedCves.size > 0 && !trivyReportedCves.has(v.cveId) && v.fixedVersion) continue;
             const existingFinding = await prisma.finding.findFirst({ where: { deviceId: updated.id, vulnerabilityId: v.id } });
+            if (existingFinding) {
+              // Regression after a verify: the package still version-matches,
+              // so the resolved row reopens to open (same row, no duplicate).
+              // Dismissed stays dismissed — see FINDING_REOPENABLE_STATUSES.
+              await reopenCorrelationFinding(existingFinding, v, s, updated);
+            }
             if (!existingFinding) {
               const risk = computeRiskScore({ cvss: v.cvss, isKev: v.kev, criticality: updated.criticality || 3, exploitMaturity: epssMaturity(v) });
               const slaDue = computeSlaDue(risk, v.kev, v.cvss);
@@ -955,7 +1051,8 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
         // failed) REOPEN the same row — the vulnerability is back. Open-ish
         // statuses (open/triaged/approved/in_progress) are already tracked and
         // skipped; dismissed stays dismissed (operator decision).
-        const reopenableStatuses = new Set(['verified_fixed', 'failed']);
+        // (Set lives in FINDING_REOPENABLE_STATUSES — shared with the
+        // alias-correlation reopen above.)
         const vulnIdToFinding = new Map(existingFindings.map((f: any) => [f.vulnerabilityId, f]));
 
         const newFindings: any[] = [];
@@ -966,7 +1063,7 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
           if (existingFindingSet.has(vulnId)) {
             // Reopen resolved rows when the scanner sees the vuln again
             const prior = vulnIdToFinding.get(vulnId);
-            if (prior && reopenableStatuses.has(prior.status)) {
+            if (prior && FINDING_REOPENABLE_STATUSES.has(prior.status)) {
               const cvss = typeof tv.cvss === 'number' ? tv.cvss : null;
               const vulnRow = existingVulnMap.get(cveId);
               const isKev = vulnRow?.kev === true || tv.kev === true;

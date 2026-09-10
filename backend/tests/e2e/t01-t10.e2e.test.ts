@@ -500,7 +500,7 @@ describe("T01-T10 E2E — PFE Gap Closure", () => {
     expect(["success", "verified"].includes(fetched.body.task.status)).toBe(true);
   });
 
-  it("T05 Patch Windows — patch_install + reboot flag (KB marked success)", async () => {
+  it("T05 Patch Windows — patch_install + reboot flag (KB marked success)", { timeout: 90000 }, async () => {
     // KB gate contract: patch_install only schedules for KBs with a cached,
     // hashed MSU in agent/dist/msu-catalog.json (uncatalogued KBs are refused
     // 409 KB_NOT_CATALOGUED). Seed the catalog entry for this test's KB

@@ -209,9 +209,32 @@ async function dispatch(event: string, data: any) {
   try { const d: any = await import('../integration/dispatcher.js'); await d.dispatch(event, data); } catch {}
 }
 
+function errorCodeOf(task: any): string | null {
+  try {
+    const rj = parseJsonField(task?.resultJson);
+    const code = rj?.errorCode;
+    return typeof code === 'string' && code ? code : null;
+  } catch { return null; }
+}
+
 remediationRouter.get('/', async (req, res) => {
   const status = req.query.status as string | undefined;
   const deviceId = req.query.deviceId as string | undefined;
+  // Exact-match filter on resultJson.errorCode (e.g. TOOL_MISSING). Parsed in
+  // JS so the match is exact on every provider (sqlite stores resultJson as a
+  // string column, postgres as Json) and composes with status/deviceId.
+  const errorCode = typeof req.query.errorCode === 'string' && req.query.errorCode.trim()
+    ? req.query.errorCode.trim()
+    : undefined;
+  // --- Pagination (mirrors the findings route): ?limit (default 500, max
+  // 1000, min 1) + ?offset (>= 0). `total` is the filtered count BEFORE
+  // paging. limit/offset ride along in the envelope (additive).
+  const DEFAULT_LIMIT = 500;
+  const MAX_LIMIT = 1000;
+  const limitRaw = parseInt(String(req.query.limit ?? ''), 10);
+  const offsetRaw = parseInt(String(req.query.offset ?? ''), 10);
+  const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(limitRaw, 1), MAX_LIMIT) : DEFAULT_LIMIT;
+  const offset = Number.isFinite(offsetRaw) ? Math.max(offsetRaw, 0) : 0;
   const data = await withDb(async () => {
     const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
     const where: any = {};
@@ -219,13 +242,18 @@ remediationRouter.get('/', async (req, res) => {
     if (status) where.status = status;
     if (deviceId) where.deviceId = deviceId;
     const dbTasks: any[] = await prisma.remediationTask.findMany({ where, orderBy: { createdAt: 'desc' } });
-    return { tasks: dbTasks.map(serializeTask), total: dbTasks.length, source: 'db' };
+    const serialized = dbTasks.map(serializeTask);
+    const filtered = errorCode ? serialized.filter((t: any) => errorCodeOf(t) === errorCode) : serialized;
+    const total = filtered.length;
+    return { tasks: filtered.slice(offset, offset + limit), total, limit, offset, source: 'db' };
   }, async () => {
     let tasks: any[] = (remediationRouter as any).memoryTasks || [];
     if (status) tasks = tasks.filter(t => t.status === status);
     if (deviceId) tasks = tasks.filter(t => t.deviceId === deviceId);
+    if (errorCode) tasks = tasks.filter(t => errorCodeOf(t) === errorCode);
     tasks = [...tasks].sort((a,b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-    return { tasks, total: tasks.length, source: 'fallback' };
+    const total = tasks.length;
+    return { tasks: tasks.slice(offset, offset + limit), total, limit, offset, source: 'fallback' };
   });
   res.json(data);
 });

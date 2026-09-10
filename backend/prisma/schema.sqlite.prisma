@@ -52,6 +52,11 @@ model Device {
   // Linux /var/run/reboot-required) with each inventory. JSON shape:
   // { flag, since, source: "agent-collector", reasons: string[] }.
   pendingRebootJson String?
+  // Latest agent-reported listening-ports / running-services snapshots
+  // (collectors.ports/services + osquery enrichment). JSON string on sqlite;
+  // overwritten by each ingest that carries them (latest-only, no history).
+  portsJson    String?
+  servicesJson String?
   software       Software[]
   findings       Finding[]
   scans          Scan[]

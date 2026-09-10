@@ -6,7 +6,7 @@ import { Card, Button, EmptyState } from "../../components/ui";
 import { Pager } from "../../components/pager";
 import { authHeaders } from "../../components/auth";
 import { useRole } from "../../components/rbac";
-import { humanAuditAction, fmtDateTime, timeAgo, shortHash } from "../../components/format";
+import { humanAuditAction, fmtDateTime, timeAgo, shortHash, shouldShowAuditWindowNote } from "../../components/format";
 import { Button as HeroButton, Calendar, Chip, DateField, DatePicker, Label, ScrollShadow, SearchField, Skeleton, Table, Tabs, Tooltip } from "@heroui/react";
 import type { SortDescriptor } from "@heroui/react";
 import { RotateCcw } from "lucide-react";
@@ -151,6 +151,9 @@ export default function AuditPage() {
   const [events, setEvents] = useState<any[]>([]);
   // null = unknown: the backend sometimes omits chainValid — never default-true.
   const [chainValid, setChainValid] = useState<boolean | null>(null);
+  // Scope of that verdict: the list endpoint verifies the returned WINDOW
+  // only (chainScope: "window") — the full-chain verdict comes from /verify.
+  const [chainScope, setChainScope] = useState<string | null>(null);
   // Full-chain verification (recomputes the ENTIRE hash chain server-side,
   // not just the visible 500-row window). Separate state: it can take a while
   // on a long chain, and its result replaces the badge when it lands.
@@ -198,6 +201,7 @@ export default function AuditPage() {
       const d = await r.json();
       setEvents(d.events || []);
       setChainValid(typeof d.chainValid === "boolean" ? d.chainValid : null);
+      setChainScope(typeof d.chainScope === "string" ? d.chainScope : null);
     } catch {
       setLoadError(true);
     } finally {
@@ -347,6 +351,13 @@ export default function AuditPage() {
           </div>
           {(query || dateFrom || dateTo) && <HeroButton variant="ghost" size="sm" onClick={() => { setQuery(""); setDateFrom(""); setDateTo(""); setPage(1); }}>Clear</HeroButton>}
         </div>
+        {/* Window-scope clarifier: a filtered query's CHAIN VALID covers the
+            shown window only, not the full chain — prevents tampering misreads. */}
+        {shouldShowAuditWindowNote(chainScope, Boolean(filter || q || dateFrom || dateTo), chainValid) && (
+          <div className="mono text-2xs text-text-muted border border-[var(--border-default)] rounded px-2.5 py-1.5 bg-[var(--bg-code)]">
+            Window-scoped check — {chainValid ? "CHAIN VALID" : "CHAIN BROKEN"} covers the {searched.length} shown event{searched.length === 1 ? "" : "s"} in this filtered window, not the full chain. Use “Verify full chain” for the whole log.
+          </div>
+        )}
 
         <Card padding="p-0" title="Events" actions={<div className="flex items-center gap-2 flex-wrap">{chainBadge}
           <HeroButton
