@@ -3711,16 +3711,21 @@ func runAgent(cfg Config, deviceID string) {
 		_ = resp.Body.Close()
 		log.Printf("Device inventory sent to the VMR platform (%.1f KB).", float64(len(b))/1024)
 	}
-	doInventory()
+	// Initial inventory runs CONCURRENTLY with the heartbeat loop: on Linux
+	// collectInventory includes a full trivy rootfs scan over / (10-20 min),
+	// and blocking the startup path on it meant the agent sent ZERO
+	// heartbeats for that whole window — the platform's liveness tracker
+	// (90s offline window) marked the host offline right after enrollment,
+	// and it stayed offline until the scan finished. Heartbeats must start
+	// immediately; the inventory lands whenever the scan completes.
+	go doInventory()
 
 	scanTicker := time.NewTicker(6 * time.Hour)
 	defer scanTicker.Stop()
 
 	// Long-poll loop: each heartbeat blocks up to 25s server-side for pushed commands,
 	// so effective cycle is ~30s with sub-second command delivery; also acts as liveness.
-	// NOTE: there is deliberately no self-update ticker. The agent never
-	// auto-replaces its own binary (no manifest verification/replace/restart
-	// path exists); upgrades ship via the installer packages only.
+	// NOTE: self-updates are push-driven (self_update command) — no ticker here.
 	hbFails := 0
 	for {
 		var ok bool
