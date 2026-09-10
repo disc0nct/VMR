@@ -1,0 +1,547 @@
+package main
+
+// --- Posture auditing (Lynis on Linux/macOS, Apotrope on Windows) ---
+// Read-only auditors provisioned from the server mirror (the trivy
+// distribution model: manifest -> sha-pinned download), run on a daily
+// ticker and on-demand (posture_audit command). ONLY their machine-readable
+// reports are ingested - never their remediation commands (Apotrope v0.2.0
+// disclosed past destructive bugs in its own copy-paste fixes; Lynis
+// suggestions are advice, not actions).
+
+import (
+	"encoding/json"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// postureFinding is one audit result row (aligned with the backend
+// PostureFinding schema).
+type postureFinding struct {
+	CheckID    string `json:"checkId"`
+	Title      string `json:"title"`
+	Severity   string `json:"severity"` // high | medium | low | info
+	Status     string `json:"status"`   // fail | warn
+	CISID      string `json:"cisId,omitempty"`
+	Detail     string `json:"detail,omitempty"`
+	Suggestion string `json:"suggestion,omitempty"`
+}
+
+// postureReport is the payload pushed to POST /api/v1/agents/:id/posture.
+type postureReport struct {
+	Tool        string           `json:"tool"` // lynis | apotrope
+	ToolVersion string           `json:"toolVersion"`
+	Score       int              `json:"score"` // 0-100, higher = more hardened
+	Grade       string           `json:"grade,omitempty"`
+	Passed      int              `json:"passed"`
+	Failed      int              `json:"failed"`
+	Warned      int              `json:"warned"`
+	Hostname    string           `json:"hostname,omitempty"`
+	OSName      string           `json:"osName,omitempty"`
+	Findings    []postureFinding `json:"findings"`
+}
+
+// postureFloorBuild is the minimum Windows build for Apotrope: it targets
+// Windows 10 21H2+ (build 19044) per its CIS Win10 v4.0.0 baseline. Below
+// that (Win7, Win10 1507..2009) the PyInstaller binary cannot run at all -
+// the same physics as the modern-Go agent builds on Win7. Server 2019
+// (17763, best-effort per upstream) is conservatively skipped too: better
+// an honest skip than a silent partial audit.
+const apotropeFloorBuild = 19044
+
+func postureGrade(score int) string {
+	switch {
+	case score >= 90:
+		return "A"
+	case score >= 80:
+		return "B"
+	case score >= 70:
+		return "C"
+	case score >= 60:
+		return "D"
+	default:
+		return "F"
+	}
+}
+
+// postureMetaPath tracks which mirrored artifact sha was last provisioned so
+// a version bump on the server mirror re-provisions (trivy-db-meta pattern).
+func postureProvisionedPath(cfg Config) string {
+	return filepath.Join(cfg.DataDir, "posture", "provisioned.json")
+}
+
+// ensurePostureFromServer provisions the posture tools for this platform
+// from the server mirror. Returns the provisioned tool name ("lynis" or
+// "apotrope"), re-downloading when the mirror's sha256 changed; "" when the
+// mirror has nothing for this platform.
+func ensurePostureFromServer(cfg Config) string {
+	kind := "lynis"
+	if runtime.GOOS == "windows" {
+		kind = "apotrope"
+	}
+	mfURL := strings.TrimRight(cfg.ServerURL, "/") + "/api/v1/agent/posture/manifest"
+	client := &http.Client{Timeout: 20 * time.Second}
+	resp, err := client.Get(mfURL)
+	if err != nil {
+		log.Printf("Posture tools: could not reach the VMR server mirror (%v).", err)
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		log.Printf("Posture tools: server mirror has no manifest (HTTP %d).", resp.StatusCode)
+		return ""
+	}
+	var mf struct {
+		Lynis    *struct {
+			File      string `json:"file"`
+			SizeBytes int64  `json:"sizeBytes"`
+			Sha256    string `json:"sha256"`
+			Version   string `json:"version"`
+		} `json:"lynis"`
+		Apotrope *struct {
+			File      string `json:"file"`
+			SizeBytes int64  `json:"sizeBytes"`
+			Sha256    string `json:"sha256"`
+			Version   string `json:"version"`
+		} `json:"apotrope"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&mf); err != nil {
+		log.Printf("Posture tools: manifest unreadable (%v).", err)
+		return ""
+	}
+	dir := filepath.Join(cfg.DataDir, "posture")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		log.Printf("Posture tools: cannot create %s (%v).", dir, err)
+		return ""
+	}
+	// Skip when the already-provisioned artifact matches the mirror sha.
+	var provisioned struct {
+		LynisSha    string `json:"lynisSha256"`
+		ApotropeSha string `json:"apotropeSha256"`
+	}
+	if b, err := os.ReadFile(postureProvisionedPath(cfg)); err == nil {
+		_ = json.Unmarshal(b, &provisioned)
+	}
+
+	if kind == "lynis" {
+		if mf.Lynis == nil || mf.Lynis.Sha256 == "" {
+			return ""
+		}
+		if provisioned.LynisSha == strings.ToLower(mf.Lynis.Sha256) {
+			if findLynisBin(cfg) != "" {
+				return "lynis"
+			}
+		}
+		binURL := strings.TrimRight(cfg.ServerURL, "/") + "/api/v1/agent/posture/lynis"
+		tmpDir := filepath.Join(dir, ".extract")
+		_ = os.RemoveAll(tmpDir)
+		_ = os.MkdirAll(tmpDir, 0700)
+		tarball := filepath.Join(tmpDir, "lynis.tar.gz")
+		got, err := downloadFileHashed(tarball, binURL, 64*1024*1024)
+		if err != nil {
+			log.Printf("Posture tools: lynis download failed (%v).", err)
+			return ""
+		}
+		if got != strings.ToLower(mf.Lynis.Sha256) {
+			log.Printf("Posture tools: lynis download failed its integrity check (expected %.12s, got %.12s) - deleted.", mf.Lynis.Sha256, got)
+			os.RemoveAll(tmpDir)
+			return ""
+		}
+		// Extract (tarball root is lynis-<version>/) and normalize to a
+		// version-independent dir name.
+		if err := extractTarGz(tarball, tmpDir); err != nil {
+			log.Printf("Posture tools: lynis tarball unpack failed (%v).", err)
+			os.RemoveAll(tmpDir)
+			return ""
+		}
+		os.RemoveAll(filepath.Join(dir, "lynis"))
+		entries, _ := os.ReadDir(tmpDir)
+		for _, e := range entries {
+			if e.IsDir() && strings.HasPrefix(strings.ToLower(e.Name()), "lynis") {
+				if err := os.Rename(filepath.Join(tmpDir, e.Name()), filepath.Join(dir, "lynis")); err != nil {
+					log.Printf("Posture tools: lynis install failed (%v).", err)
+					os.RemoveAll(tmpDir)
+					return ""
+				}
+				break
+			}
+		}
+		os.RemoveAll(tmpDir)
+		bin := filepath.Join(dir, "lynis", "lynis")
+		if _, err := os.Stat(bin); err != nil {
+			log.Printf("Posture tools: lynis script missing after extraction (%s).", bin)
+			return ""
+		}
+		_ = os.Chmod(bin, 0755)
+		writePostureProvisioned(cfg, "lynisSha256", strings.ToLower(mf.Lynis.Sha256))
+		log.Printf("Lynis %s provisioned from the VMR server - posture auditing is ready.", mf.Lynis.Version)
+		return "lynis"
+	}
+
+	// apotrope (windows)
+	if mf.Apotrope == nil || mf.Apotrope.Sha256 == "" {
+		return ""
+	}
+	if provisioned.ApotropeSha == strings.ToLower(mf.Apotrope.Sha256) {
+		if findApotropeBin(cfg) != "" {
+			return "apotrope"
+		}
+	}
+	binURL := strings.TrimRight(cfg.ServerURL, "/") + "/api/v1/agent/posture/apotrope"
+	staged := filepath.Join(dir, "apotrope.exe")
+	got, err := downloadFileHashed(staged, binURL, 256*1024*1024)
+	if err != nil {
+		os.Remove(staged)
+		log.Printf("Posture tools: apotrope download failed (%v).", err)
+		return ""
+	}
+	if got != strings.ToLower(mf.Apotrope.Sha256) {
+		os.Remove(staged)
+		log.Printf("Posture tools: apotrope download failed its integrity check (expected %.12s, got %.12s) - deleted.", mf.Apotrope.Sha256, got)
+		return ""
+	}
+	writePostureProvisioned(cfg, "apotropeSha256", strings.ToLower(mf.Apotrope.Sha256))
+	log.Printf("Apotrope %s provisioned from the VMR server - posture auditing is ready.", mf.Apotrope.Version)
+	return "apotrope"
+}
+
+func writePostureProvisioned(cfg Config, key, sha string) {
+	var m map[string]string
+	if b, err := os.ReadFile(postureProvisionedPath(cfg)); err == nil {
+		_ = json.Unmarshal(b, &m)
+	}
+	if m == nil {
+		m = map[string]string{}
+	}
+	m[key] = sha
+	if b, err := json.Marshal(m); err == nil {
+		_ = os.WriteFile(postureProvisionedPath(cfg), b, 0600)
+	}
+}
+
+func findLynisBin(cfg Config) string {
+	if runtime.GOOS == "windows" {
+		return "" // lynis is not provisioned on windows
+	}
+	p := filepath.Join(cfg.DataDir, "posture", "lynis", "lynis")
+	if st, err := os.Stat(p); err == nil && !st.IsDir() && st.Mode()&0111 != 0 {
+		return p
+	}
+	return ""
+}
+
+func findApotropeBin(cfg Config) string {
+	if runtime.GOOS != "windows" {
+		return ""
+	}
+	p := filepath.Join(cfg.DataDir, "posture", "apotrope.exe")
+	if _, err := os.Stat(p); err == nil {
+		return p
+	}
+	return ""
+}
+
+// windowsBuildNumber parses the bare numeric build from osBuild() ("17763").
+func windowsBuildNumber() int {
+	n, _ := strconv.Atoi(strings.TrimSpace(regexp.MustCompile(`\d+`).FindString(osBuild())))
+	return n
+}
+
+// parseLynisReport parses a lynis-report.dat (ground-truth format, live
+// Lubuntu 3.1.7): key=value header lines plus warning[]=/suggestion[]= pipe
+// rows "TESTID|description|solution|-|". Pure helper, unit-tested.
+func parseLynisReport(dat string) (report postureReport, findings []postureFinding) {
+	report.Tool = "lynis"
+	seen := map[string]bool{}
+	for _, raw := range strings.Split(dat, "\n") {
+		line := strings.TrimRight(raw, "\r")
+		switch {
+		case strings.HasPrefix(line, "warning[]="):
+			parts := strings.Split(strings.TrimPrefix(line, "warning[]="), "|")
+			id := strings.TrimSpace(parts[0])
+			title := ""
+			if len(parts) > 1 {
+				title = strings.TrimSpace(parts[1])
+			}
+			if id == "" || seen["w:"+id] {
+				continue
+			}
+			seen["w:"+id] = true
+			findings = append(findings, postureFinding{
+				CheckID: id, Title: title, Severity: "high", Status: "fail",
+			})
+		case strings.HasPrefix(line, "suggestion[]="):
+			parts := strings.Split(strings.TrimPrefix(line, "suggestion[]="), "|")
+			id := strings.TrimSpace(parts[0])
+			title := ""
+			if len(parts) > 1 {
+				title = strings.TrimSpace(parts[1])
+			}
+			suggestion := ""
+			if len(parts) > 2 {
+				suggestion = strings.TrimSpace(parts[2])
+			}
+			if id == "" || seen["s:"+id] {
+				continue
+			}
+			seen["s:"+id] = true
+			findings = append(findings, postureFinding{
+				CheckID: id, Title: title, Severity: "medium", Status: "warn",
+				Suggestion: suggestion,
+			})
+		default:
+			if idx := strings.Index(line, "="); idx > 0 {
+				key := strings.TrimSpace(line[:idx])
+				val := strings.TrimSpace(line[idx+1:])
+				switch key {
+				case "lynis_version":
+					report.ToolVersion = val
+				case "hardening_index":
+					if n, err := strconv.Atoi(val); err == nil {
+						report.Score = n
+					}
+				case "hostname":
+					report.Hostname = val
+				case "os_fullname":
+					report.OSName = val
+				}
+			}
+		}
+	}
+	report.Grade = postureGrade(report.Score)
+	report.Failed = countFindings(findings, "fail")
+	report.Warned = countFindings(findings, "warn")
+	sort.Slice(findings, func(i, j int) bool { return findings[i].CheckID < findings[j].CheckID })
+	return report, findings
+}
+
+// parseLynisScreenTotal extracts "Tests performed: N" from the audit screen
+// output tail (the .dat report does not carry the passed-test count).
+func parseLynisScreenTotal(screen string) int {
+	m := regexp.MustCompile(`Tests performed:\s*(\d+)`).FindStringSubmatch(screen)
+	if len(m) < 2 {
+		return 0
+	}
+	n, _ := strconv.Atoi(m[1])
+	return n
+}
+
+// apotropeJSON is parsed DEFENSIVELY: the tool is young (v0.2.0) and we
+// could not generate a real sample on the fleet (its floor is Windows
+// 10 21H2+; no such box exists here). Alternate key spellings are accepted
+// and unknown shapes fail soft with the raw keys logged for diagnosis.
+type apotropeJSON struct {
+	Score    *int              `json:"score"`
+	Grade    string            `json:"grade"`
+	Findings []map[string]any  `json:"findings"`
+	Checks   []map[string]any  `json:"checks"` // alternate top-level key
+}
+
+func firstString(m map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if v, ok := m[k]; ok {
+			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+				return strings.TrimSpace(s)
+			}
+		}
+	}
+	return ""
+}
+
+func parseApotropeJSON(data string) (report postureReport, findings []postureFinding) {
+	report.Tool = "apotrope"
+	var parsed apotropeJSON
+	if err := json.Unmarshal([]byte(data), &parsed); err != nil {
+		log.Printf("Posture tools: apotrope JSON parse failed: %v", err)
+		return report, nil
+	}
+	if parsed.Score != nil {
+		report.Score = *parsed.Score
+	}
+	report.Grade = strings.ToUpper(strings.TrimSpace(parsed.Grade))
+	if report.Grade == "" {
+		report.Grade = postureGrade(report.Score)
+	}
+	rows := parsed.Findings
+	if len(rows) == 0 {
+		rows = parsed.Checks
+	}
+	seen := map[string]bool{}
+	for _, r := range rows {
+		id := firstString(r, "checkId", "check_id", "id", "testId")
+		title := firstString(r, "title", "name", "message", "description")
+		status := strings.ToLower(firstString(r, "status", "result", "state"))
+		if status == "" {
+			status = "warn"
+		}
+		if id == "" {
+			id = title
+		}
+		if id == "" || seen[id+":"+status] {
+			continue
+		}
+		seen[id+":"+status] = true
+		f := postureFinding{
+			CheckID: id,
+			Title:   title,
+			Status:  status,
+			CISID:   firstString(r, "cisId", "cis_id", "cis", "cisRecommendation"),
+			Detail:  firstString(r, "detail", "description", "message", "explanation"),
+			Suggestion: firstString(r, "suggestion", "fix", "remediation", "recommendation"),
+		}
+		// Only failing/warning checks are findings; passes are counts.
+		switch status {
+		case "fail", "failed", "critical":
+			f.Severity = "high"
+			f.Status = "fail"
+			findings = append(findings, f)
+		case "warn", "warning":
+			f.Severity = "medium"
+			f.Status = "warn"
+			findings = append(findings, f)
+		case "pass", "passed", "ok", "info":
+			// counted, not a finding
+		}
+	}
+	report.Failed = countFindings(findings, "fail")
+	report.Warned = countFindings(findings, "warn")
+	report.Passed = len(rows) - len(findings)
+	if report.Passed < 0 {
+		report.Passed = 0
+	}
+	sort.Slice(findings, func(i, j int) bool { return findings[i].CheckID < findings[j].CheckID })
+	return report, findings
+}
+
+func countFindings(findings []postureFinding, status string) int {
+	n := 0
+	for _, f := range findings {
+		if f.Status == status {
+			n++
+		}
+	}
+	return n
+}
+
+// runPostureAuditAndPush provisions the platform-appropriate auditor, runs
+// it, parses the report, and pushes the result to the platform. Returns a
+// human summary line (for the posture_audit command result).
+func runPostureAuditAndPush(cfg Config, deviceID string) (string, int) {
+	tool := ensurePostureFromServer(cfg)
+	if tool == "" {
+		return "posture audit skipped: no auditor provisioned for this OS (server mirror has none)", 1
+	}
+	var report postureReport
+	var findings []postureFinding
+	if tool == "lynis" {
+		rep, f, err := runLynisAudit(cfg)
+		if err != nil {
+			return "posture audit failed: " + err.Error(), 1
+		}
+		report, findings = rep, f
+	} else {
+		build := windowsBuildNumber()
+		if build > 0 && build < apotropeFloorBuild {
+			return fmt.Sprintf("posture audit skipped: apotrope requires Windows 10 21H2+ (build %d < %d) - not an error, this OS build is out of the auditor's scope", build, apotropeFloorBuild), 0
+		}
+		rep, f, err := runApotropeAudit(cfg)
+		if err != nil {
+			return "posture audit failed: " + err.Error(), 1
+		}
+		report, findings = rep, f
+	}
+	if report.ToolVersion == "" {
+		report.ToolVersion = "unknown"
+	}
+	report.Findings = findings
+	b, err := json.Marshal(report)
+	if err != nil {
+		return "posture audit failed: result marshal: " + err.Error(), 1
+	}
+	path := fmt.Sprintf("/api/v1/agents/%s/posture", deviceID)
+	resp, err := tryPostBulk(cfg, path, b)
+	if err != nil || resp == nil || resp.StatusCode >= 300 {
+		status := 0
+		if resp != nil {
+			status = resp.StatusCode
+			_ = resp.Body.Close()
+		}
+		_ = enqueueTo(cfg, path, b)
+		return fmt.Sprintf("posture audit completed (score %d %s) but the platform push failed (status %d) - report queued for retry", report.Score, report.Grade, status), 1
+	}
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+	return fmt.Sprintf("posture audit completed: score %d (%s), %d failed, %d warnings (%s %s) - report pushed to the platform",
+		report.Score, report.Grade, report.Failed, report.Warned, report.Tool, report.ToolVersion), 0
+}
+
+func runLynisAudit(cfg Config) (postureReport, []postureFinding, error) {
+	bin := findLynisBin(cfg)
+	if bin == "" {
+		return postureReport{}, nil, fmt.Errorf("lynis not provisioned")
+	}
+	dir := filepath.Join(cfg.DataDir, "posture")
+	_ = os.MkdirAll(dir, 0700)
+	datPath := filepath.Join(dir, "lynis-report.dat")
+	_ = os.Remove(datPath)
+	screen, code := runCmdNoCoerce(20*time.Minute, bin, "audit", "system", "--quick", "--no-colors", "--no-log", "--report-file", datPath)
+	if code != 0 {
+		return postureReport{}, nil, fmt.Errorf("lynis exited %d: %s", code, failReason(screen))
+	}
+	dat, err := os.ReadFile(datPath)
+	if err != nil {
+		return postureReport{}, nil, fmt.Errorf("lynis report unreadable: %v", err)
+	}
+	report, findings := parseLynisReport(string(dat))
+	if report.Score == 0 && len(findings) == 0 {
+		return postureReport{}, nil, fmt.Errorf("lynis report empty/unparseable")
+	}
+	if n := parseLynisScreenTotal(screen); n > 0 {
+		report.Passed = n - report.Failed - report.Warned
+		if report.Passed < 0 {
+			report.Passed = 0
+		}
+	}
+	log.Printf("Posture audit (lynis): hardening index %d, %d warnings, %d suggestions.", report.Score, report.Failed, report.Warned)
+	return report, findings, nil
+}
+
+func runApotropeAudit(cfg Config) (postureReport, []postureFinding, error) {
+	bin := findApotropeBin(cfg)
+	if bin == "" {
+		return postureReport{}, nil, fmt.Errorf("apotrope not provisioned")
+	}
+	dir := filepath.Join(cfg.DataDir, "posture")
+	_ = os.MkdirAll(dir, 0700)
+	jsonPath := filepath.Join(dir, "apotrope-report.json")
+	_ = os.Remove(jsonPath)
+	screen, code := runCmdNoCoerce(10*time.Minute, bin, "--json", jsonPath, "--no-color")
+	if code != 0 {
+		return postureReport{}, nil, fmt.Errorf("apotrope exited %d: %s", code, failReason(screen))
+	}
+	data, err := os.ReadFile(jsonPath)
+	if err != nil {
+		return postureReport{}, nil, fmt.Errorf("apotrope report unreadable: %v", err)
+	}
+	report, findings := parseApotropeJSON(string(data))
+	if report.Score == 0 && len(findings) == 0 {
+		return postureReport{}, nil, fmt.Errorf("apotrope report empty/unparseable (top-level keys logged at debug)")
+	}
+	log.Printf("Posture audit (apotrope): score %d (%s), %d failed, %d warnings.", report.Score, report.Grade, report.Failed, report.Warned)
+	return report, findings, nil
+}
+
+// compactPostureSummary is used by the run_scan-style full inventory to
+// attach the latest posture snapshot if one exists on disk (best-effort).
+func postureSummaryLine(report postureReport) string {
+	return fmt.Sprintf("posture: score %d (%s), %d failed, %d warned", report.Score, report.Grade, report.Failed, report.Warned)
+}

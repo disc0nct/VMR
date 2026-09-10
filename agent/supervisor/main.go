@@ -1643,6 +1643,11 @@ func execute(cfg Config, deviceID, action string, params map[string]interface{},
 		stdout, exitCode = handleRollback(params)
 	} else if action == "self_update" {
 		stdout, exitCode = handleSelfUpdate(cfg, params)
+	} else if action == "posture_audit" {
+		// On-demand posture audit (UI "Run audit now"): provisions the
+		// platform-appropriate auditor (Lynis/Apotrope) from the server
+		// mirror, runs it read-only, and pushes the report to the platform.
+		stdout, exitCode = runPostureAuditAndPush(cfg, deviceID)
 	} else {
 		switch runtime.GOOS {
 		case "windows":
@@ -4177,9 +4182,18 @@ func runAgent(cfg Config, deviceID string) {
 		ensureTrivyDBFresh(cfg)
 		doInventory()
 	}()
+	// First posture audit runs concurrently with startup (Lynis takes
+	// minutes; heartbeats must never wait on it).
+	go func() {
+		if s, code := runPostureAuditAndPush(cfg, deviceID); code == 0 {
+			log.Printf("%s", s)
+		}
+	}()
 
 	scanTicker := time.NewTicker(6 * time.Hour)
 	defer scanTicker.Stop()
+	postureTicker := time.NewTicker(24 * time.Hour)
+	defer postureTicker.Stop()
 
 	// Long-poll loop: each heartbeat blocks up to 25s server-side for pushed commands,
 	// so effective cycle is ~30s with sub-second command delivery; also acts as liveness.
@@ -4212,6 +4226,15 @@ func runAgent(cfg Config, deviceID string) {
 		ensureTrivyDBFresh(cfg)
 		doInventory()
 	}()
+		// Daily posture audit: concurrent with the heartbeat loop (an audit
+		// takes minutes of CPU and must never delay command delivery).
+		case <-postureTicker.C:
+			log.Printf("Starting the scheduled posture audit (every 24 hours).")
+			go func() {
+				if s, code := runPostureAuditAndPush(cfg, deviceID); code != 0 {
+					log.Printf("%s", s)
+				}
+			}()
 		default:
 		}
 	}
