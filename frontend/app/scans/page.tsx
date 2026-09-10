@@ -4,6 +4,7 @@ import Link from "next/link";
 import { RefreshCw, RotateCcw } from "lucide-react";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Button, EmptyState, RefreshButton } from "../../components/ui";
+import { Pager } from "../../components/pager";
 import { humanStatus } from "../../components/format";
 import { Alert, Chip, ScrollShadow, Skeleton, Table } from "@heroui/react";
 import type { SortDescriptor } from "@heroui/react";
@@ -62,24 +63,33 @@ export default function ScansPage() {
   const [refreshing, setRefreshing] = useState(false);
   const [colWidths] = useState<Record<string, number>>(loadColWidths);
   const [sortDescriptor, setSortDescriptor] = useState<SortDescriptor | undefined>(undefined);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(15);
+  const [total, setTotal] = useState(0);
   function handleSortChange(d: SortDescriptor) {
     // Third click on the same column clears back to default order.
     setSortDescriptor((prev) => (prev && prev.column === d.column && prev.direction === "descending" ? undefined : d));
   }
 
-  function loadScans(manual = false) {
+  function loadScans(targetPage = page, targetPageSize = pageSize, manual = false) {
     if (manual) setRefreshing(true);
     setScansLoading(true);
     setScansError("");
     const t = localStorage.getItem("vmr_token");
-    // GET /scans → { scans: [{ id, deviceId, status, startedAt, finishedAt, reportHash }] }
-    // r.ok check: a 401/500 body must not resolve as an empty scan history.
-    fetch(`${API}/scans`, { headers: t ? { Authorization: `Bearer ${t}` } : {} }).then(r => {
+    // GET /scans -> { scans, total, limit, offset }: one server window per UI
+    // page — no client-side truncation and no silent cap.
+    const params = new URLSearchParams({ limit: String(targetPageSize), offset: String((targetPage - 1) * targetPageSize) });
+    fetch(`${API}/scans?${params}`, { headers: t ? { Authorization: `Bearer ${t}` } : {} }).then(r => {
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       return r.json();
     }).then(d => {
       const list = d.scans || d.logs || [];
+      const serverTotal = typeof d.total === "number" ? d.total : Array.isArray(list) ? list.length : 0;
       setScans(Array.isArray(list) ? list : []);
+      setTotal(serverTotal);
+      const totalPages = Math.max(1, Math.ceil(serverTotal / targetPageSize));
+      const safeTargetPage = Math.min(Math.max(1, targetPage), totalPages);
+      if (safeTargetPage !== targetPage) setPage(safeTargetPage);
     }).catch(() => setScansError("Cannot reach API")).finally(() => { setScansLoading(false); setRefreshing(false); });
   }
 
@@ -98,9 +108,12 @@ export default function ScansPage() {
   }
 
   useEffect(() => {
-    loadScans();
+    loadScans(page, pageSize);
     loadDevices();
-  }, []);
+    // loadScans is a render-scope function by design: the closure captures the
+    // current page/pageSize, and the explicit deps below trigger each window.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [page, pageSize]);
 
   const scanSortGetters: Record<string, (s: any) => unknown> = {
     device: (s: any) => {
@@ -119,11 +132,14 @@ export default function ScansPage() {
       })
     : scans;
 
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const safePage = Math.min(Math.max(1, page), totalPages);
+
   return (
     <Shell active="/scans">
       <PageHeader title="Scans" subtitle="Scan history — agent marks completed on next heartbeat" />
       <Content>
-        <Card padding="p-0" actions={<RefreshButton loading={refreshing} onClick={() => loadScans(true)} />}>
+        <Card padding="p-0" actions={<RefreshButton loading={refreshing} onClick={() => loadScans(page, pageSize, true)} />}>
           {scansLoading ? <div className="p-4 space-y-2">{[...Array(3)].map((_, i) => <Skeleton key={i} />)}</div>
           : scansError ? (
             <div className="p-4">
@@ -131,7 +147,7 @@ export default function ScansPage() {
                 <Alert.Indicator />
                 <Alert.Content>
                   <Alert.Description className="text-xs">{scansError}</Alert.Description>
-                  <div className="pt-1"><Button variant="secondary" onClick={() => loadScans()}><RotateCcw size={14} className="shrink-0" />Retry</Button></div>
+                  <div className="pt-1"><Button variant="secondary" onClick={() => loadScans(page, pageSize)}><RotateCcw size={14} className="shrink-0" />Retry</Button></div>
                 </Alert.Content>
               </Alert>
             </div>
@@ -164,7 +180,7 @@ export default function ScansPage() {
                     </Table.Column>
                   </Table.Header>
                   <Table.Body>
-                    {sortedScans.slice(0, 10).map((s: any) => {
+                    {sortedScans.map((s: any) => {
                       const hash = s.reportHash ?? s.hash ?? null;
                       const started = s.startedAt ?? s.started ?? s.createdAt ?? null;
                       const deviceId = s.deviceId || s.device || "";
@@ -194,6 +210,19 @@ export default function ScansPage() {
                 </Table.ResizableContainer>
             </Table>
           </ScrollShadow>
+          )}
+          {!scansLoading && !scansError && total > 0 && (
+            <div className="pt-3 px-3 pb-3 border-t border-[var(--border-default)] rounded-b-3xl">
+              <Pager
+                page={safePage}
+                totalPages={totalPages}
+                pageSize={pageSize}
+                pageSizes={[15, 25, 50, 100]}
+                total={total}
+                onPage={(p) => setPage(p)}
+                onPageSize={(s) => { setPageSize(s); setPage(1); }}
+              />
+            </div>
           )}
         </Card>
       </Content>

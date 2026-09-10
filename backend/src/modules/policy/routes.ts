@@ -44,7 +44,7 @@ const patchSchema = z.object({
 
 policyRouter.post('/', authRequired, requireRole('SuperAdmin', 'TenantAdmin', 'Operator'), async (req, res) => {
   const parsed = createSchema.safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: parsed.error.issues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; ') });
+  if (!parsed.success) return res.status(400).json({ error: parsed.error.issues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; '), code: 'VALIDATION' });
   const data = await withDb(async () => {
     const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
     const tenantId = tenant?.id || 't_default';
@@ -69,7 +69,7 @@ policyRouter.post('/', authRequired, requireRole('SuperAdmin', 'TenantAdmin', 'O
 
 policyRouter.patch('/:id', authRequired, requireRole('SuperAdmin', 'TenantAdmin', 'Operator'), async (req, res) => {
   const parsed = patchSchema.safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: parsed.error.issues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; ') });
+  if (!parsed.success) return res.status(400).json({ error: parsed.error.issues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; '), code: 'VALIDATION' });
   // Mass-assignment guard: only whitelisted fields are updatable
   const body: any = parsed.data;
   const patch: any = { updatedAt: new Date() };
@@ -92,7 +92,7 @@ policyRouter.patch('/:id', authRequired, requireRole('SuperAdmin', 'TenantAdmin'
     Object.assign(p, { ...patch, updatedAt: new Date().toISOString() });
     return { policy: p, source: 'fallback' };
   });
-  if (!data) return res.status(404).json({ error: 'Not found' });
+  if (!data) return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
   res.json(data);
 });
 
@@ -108,7 +108,7 @@ policyRouter.delete('/:id', authRequired, requireRole('SuperAdmin', 'TenantAdmin
     if (policies.length === before) return null;
     return { ok: true, source: 'fallback' };
   });
-  if (!data) return res.status(404).json({ error: 'Not found' });
+  if (!data) return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
   res.json(data);
 });
 
@@ -138,7 +138,7 @@ policyRouter.post('/:id/trigger', async (req, res) => {
     const p = policies.find(x => x.id === req.params.id);
     return p ? { ...p } : null;
   });
-  if (!found) return res.status(404).json({ error: 'Policy not found' });
+  if (!found) return res.status(404).json({ error: 'Policy not found', code: 'NOT_FOUND' });
 
   // Resolve playbook/vars from request or policy configJson
   const playbook = req.body.playbook || (found as any).configJson?.playbook || (found as any).configJson?.playbookFile || 'windows_patch.yml';
@@ -148,7 +148,7 @@ policyRouter.post('/:id/trigger', async (req, res) => {
   // explicit { confirmAll: true } flag when targeting the whole fleet.
   if (rawLimit === undefined || rawLimit === null || String(rawLimit).trim() === '' || String(rawLimit) === 'all') {
     if (req.body.confirmAll !== true) {
-      return res.status(400).json({ error: 'Refusing fleet-wide trigger: provide an explicit limit or { confirmAll: true }' });
+      return res.status(400).json({ error: 'Refusing fleet-wide trigger: provide an explicit limit or { confirmAll: true }', code: 'VALIDATION' });
     }
   }
   const limit = rawLimit === undefined || rawLimit === null || String(rawLimit).trim() === '' ? 'all' : String(rawLimit);

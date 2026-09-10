@@ -43,10 +43,10 @@ const PROVIDERS = [
 integrationRouter.get('/webhooks', (_req, res) => res.json({ webhooks }));
 integrationRouter.post('/webhooks', (req, res) => {
   const { url, event, secret } = req.body ?? {};
-  if (!url || !event) return res.status(400).json({ error: 'url and event required' });
-  if (invalidWebhookUrl(url)) return res.status(400).json({ error: 'url must be a valid http(s) URL (max 2048 chars)' });
-  if (typeof event !== 'string' || !event.trim()) return res.status(400).json({ error: 'event must be a non-empty string' });
-  if (secret !== undefined && typeof secret !== 'string') return res.status(400).json({ error: 'secret must be a string when provided' });
+  if (!url || !event) return res.status(400).json({ error: 'url and event required', code: 'VALIDATION' });
+  if (invalidWebhookUrl(url)) return res.status(400).json({ error: 'url must be a valid http(s) URL (max 2048 chars)', code: 'VALIDATION' });
+  if (typeof event !== 'string' || !event.trim()) return res.status(400).json({ error: 'event must be a non-empty string', code: 'VALIDATION' });
+  if (secret !== undefined && typeof secret !== 'string') return res.status(400).json({ error: 'secret must be a string when provided', code: 'VALIDATION' });
   const wh = { id: 'wh_' + Math.random().toString(36).slice(2,6), url, event, enabled: true, secret: secret ? '***' : undefined };
   webhooks.push(wh);
   res.status(201).json({ webhook: wh });
@@ -55,7 +55,7 @@ integrationRouter.post('/webhooks', (req, res) => {
 integrationRouter.post('/webhooks/:id/test', async (req, res) => {
   try {
     const wh = webhooks.find(w => w.id === req.params.id);
-    if (!wh) return res.status(404).json({ error: 'Not found' });
+    if (!wh) return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
     // Support CEF via header X-VMR-Format or body format
     const format = (req.headers['x-vmr-format'] as string) || req.body?.format || req.query.format as string | undefined;
     const payload = { test: true, finding: { cve: 'CVE-2024-38193', risk: 96 }, webhookId: wh.id };
@@ -84,12 +84,12 @@ integrationRouter.post('/webhooks/:id/test', async (req, res) => {
 integrationRouter.post('/ticketing/jira', async (req, res) => {
   try {
     const { findingId, cve } = req.body ?? {};
-    if (!findingId && !cve) return res.status(400).json({ error: 'findingId or cve required' });
+    if (!findingId && !cve) return res.status(400).json({ error: 'findingId or cve required', code: 'VALIDATION' });
     if (findingId !== undefined && (typeof findingId !== 'string' || !findingId.trim())) {
-      return res.status(400).json({ error: 'findingId must be a non-empty string' });
+      return res.status(400).json({ error: 'findingId must be a non-empty string', code: 'VALIDATION' });
     }
     if (cve !== undefined && (typeof cve !== 'string' || !cve.trim())) {
-      return res.status(400).json({ error: 'cve must be a non-empty string' });
+      return res.status(400).json({ error: 'cve must be a non-empty string', code: 'VALIDATION' });
     }
     const ticket = await createJiraTicket({ id: findingId || cve, cve });
     res.status(201).json({ ticket });
@@ -207,7 +207,7 @@ integrationRouter.post('/:provider/dispatch', async (req, res) => {
   const provider = String(req.params.provider).toLowerCase();
   const event = req.body?.event || 'finding.created';
   if (typeof event !== 'string' || !event.trim() || event.length > 256) {
-    return res.status(400).json({ error: 'event must be a non-empty string (max 256 chars)' });
+    return res.status(400).json({ error: 'event must be a non-empty string (max 256 chars)', code: 'VALIDATION' });
   }
   const payload = req.body?.payload || req.body?.data || { test: true, cve: 'CVE-2024-3094' };
   const format = req.body?.format || req.headers['x-vmr-format'] as string | undefined;
@@ -217,7 +217,7 @@ integrationRouter.post('/:provider/dispatch', async (req, res) => {
       return res.status(413).json({ provider, error: 'payload too large (max 256KB)' });
     }
   } catch {
-    return res.status(400).json({ provider, error: 'payload must be JSON-serializable' });
+    return res.status(400).json({ provider, error: 'payload must be JSON-serializable', code: 'VALIDATION' });
   }
   const stubNote = (name: string, envHint: string) => ({ message: `${name} not configured (set ${envHint}) — dispatch simulated in stub mode, nothing reached a live server.` });
   try {
@@ -283,11 +283,11 @@ integrationRouter.get('/n8n/workflow', (_req, res) => {
 integrationRouter.post('/n8n/test', async (req, res) => {
   try {
     const url = req.body?.url || process.env.N8N_WEBHOOK_URL;
-    if (!url) return res.status(400).json({ error: 'url or N8N_WEBHOOK_URL env required' });
-    if (invalidWebhookUrl(url)) return res.status(400).json({ error: 'url must be a valid http(s) URL (max 2048 chars)' });
+    if (!url) return res.status(400).json({ error: 'url or N8N_WEBHOOK_URL env required', code: 'VALIDATION' });
+    if (invalidWebhookUrl(url)) return res.status(400).json({ error: 'url must be a valid http(s) URL (max 2048 chars)', code: 'VALIDATION' });
     const findingId = req.body?.findingId;
     if (findingId !== undefined && (typeof findingId !== 'string' || !findingId.trim())) {
-      return res.status(400).json({ error: 'findingId must be a non-empty string' });
+      return res.status(400).json({ error: 'findingId must be a non-empty string', code: 'VALIDATION' });
     }
     // Optional real findingId → build the probe from a REAL finding; otherwise send
     // a clearly-labeled synthetic probe (never a fake CVE that looks like a real finding).
