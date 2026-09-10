@@ -85,7 +85,24 @@ settingsRouter.get('/auto-remediation', async (_req: any, res) => {
 // PUT  /settings  (key: trivy_auto_update_engine|trivy_auto_update_db)
 // POST /settings/trivy/check     — unified "Check for Updates" (SuperAdmin)
 
-const TRIVY_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../agent/dist/trivy');
+// Resolve the trivy mirror robustly: built dist lives at dist/modules/settings,
+// dev runs from src/modules/settings — try both relative depths, then the
+// process working directory (backend started via run-windows.ps1 / npm start
+// from backend/). First candidate containing trivy-meta.json wins.
+function resolveTrivyDir(): string {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    path.resolve(here, '../../../../agent/dist/trivy'),
+    path.resolve(here, '../../../agent/dist/trivy'),
+    path.resolve(process.cwd(), '../agent/dist/trivy'),
+    path.resolve(process.cwd(), 'agent/dist/trivy'),
+  ];
+  for (const c of candidates) {
+    try { if (fs.existsSync(path.join(c, 'trivy-meta.json'))) return c; } catch {}
+  }
+  return candidates[0];
+}
+const TRIVY_DIR = resolveTrivyDir();
 
 function trivyStatusPayload() {
   let stagedVersion: string | null = null;

@@ -41,7 +41,20 @@ export async function isDbAutoUpdateEnabled(): Promise<boolean> {
   } catch { return true; }
 }
 
-const TRIVY_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../agent/dist/trivy');
+function resolveTrivyDir(): string {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    path.resolve(here, '../../../agent/dist/trivy'),
+    path.resolve(here, '../../../../agent/dist/trivy'),
+    path.resolve(process.cwd(), '../agent/dist/trivy'),
+    path.resolve(process.cwd(), 'agent/dist/trivy'),
+  ];
+  for (const c of candidates) {
+    try { if (fs.existsSync(path.join(c, 'trivy-meta.json'))) return c; } catch {}
+  }
+  return candidates[0];
+}
+const TRIVY_DIR = resolveTrivyDir();
 
 function stagedVersion(): string | null {
   try {
@@ -135,7 +148,20 @@ export async function checkTrivyRelease(): Promise<TrivyCheckResult> {
 export async function syncTrivyDbIfStale(maxAgeMs: number = 24 * 3600 * 1000): Promise<{ ok: boolean; skipped?: string; error?: string }> {
   if (!(await isDbAutoUpdateEnabled())) return { ok: false, skipped: 'trivy_auto_update_db=false' };
   try {
-    const TRIVY_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../agent/dist/trivy');
+    function resolveTrivyDir(): string {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    path.resolve(here, '../../../agent/dist/trivy'),
+    path.resolve(here, '../../../../agent/dist/trivy'),
+    path.resolve(process.cwd(), '../agent/dist/trivy'),
+    path.resolve(process.cwd(), 'agent/dist/trivy'),
+  ];
+  for (const c of candidates) {
+    try { if (fs.existsSync(path.join(c, 'trivy-meta.json'))) return c; } catch {}
+  }
+  return candidates[0];
+}
+const TRIVY_DIR = resolveTrivyDir();
     const seed = path.join(TRIVY_DIR, 'trivy-db.tar.gz');
     if (fs.existsSync(seed)) {
       const age = Date.now() - fs.statSync(seed).mtimeMs;
@@ -171,7 +197,20 @@ let started = false;
  * fetch from GitHub releases, verify, stage. Network-required â€” best effort.
  */
 export async function syncTrivyMirror(version: string): Promise<{ ok: boolean; error?: string }> {
-  const TRIVY_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../agent/dist/trivy');
+  function resolveTrivyDir(): string {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    path.resolve(here, '../../../agent/dist/trivy'),
+    path.resolve(here, '../../../../agent/dist/trivy'),
+    path.resolve(process.cwd(), '../agent/dist/trivy'),
+    path.resolve(process.cwd(), 'agent/dist/trivy'),
+  ];
+  for (const c of candidates) {
+    try { if (fs.existsSync(path.join(c, 'trivy-meta.json'))) return c; } catch {}
+  }
+  return candidates[0];
+}
+const TRIVY_DIR = resolveTrivyDir();
   fs.mkdirSync(TRIVY_DIR, { recursive: true });
   const base = `https://github.com/aquasecurity/trivy/releases/download/v${version}`;
   const targets: Array<{ asset: string; out: string; isExe: boolean }> = [

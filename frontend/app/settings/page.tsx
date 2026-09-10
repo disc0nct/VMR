@@ -32,6 +32,7 @@ export default function SettingsPage() {
 
   // --- Trivy engine & DB lifecycle ---
   const [trivy, setTrivy] = useState<any | null>(null);
+  const [trivyLoading, setTrivyLoading] = useState(true);
   const [trivyChecking, setTrivyChecking] = useState(false);
   const [trivyCheckResult, setTrivyCheckResult] = useState("");
 
@@ -39,7 +40,8 @@ export default function SettingsPage() {
     fetch(`${API}/settings/trivy`, { headers: authHeaders() })
       .then(r => (r.ok ? r.json() : Promise.reject(r.status)))
       .then(d => setTrivy(d))
-      .catch(() => setTrivy(null));
+      .catch(() => setTrivy(null))
+      .finally(() => setTrivyLoading(false));
   }
 
   async function checkTrivyUpdates() {
@@ -377,40 +379,65 @@ export default function SettingsPage() {
               <div className="space-y-4">
                 {/* Version & health rows */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div className="border border-[var(--border-default)] rounded-lg p-3">
-                    <div className="text-2xs font-mono uppercase tracking-wide text-text-muted">Engine (trivy binary)</div>
-                    <div className="mt-1.5 flex items-baseline gap-2 flex-wrap">
-                      <span className="text-sm font-semibold text-text-primary mono">{trivy?.stagedVersion || "not mirrored"}</span>
-                      {trivy?.updateAvailable && trivy?.latest && (
-                        <span className="text-2xs px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-600 dark:text-amber-400 border border-amber-500/30">update available: {trivy.latest}</span>
-                      )}
-                      {!trivy?.updateAvailable && trivy?.latest && (
-                        <span className="text-2xs px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30">up to date</span>
+                  <div className="border border-[var(--border-default)] rounded-lg p-4 flex flex-col gap-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-2xs font-mono uppercase tracking-wide text-text-muted">Engine — trivy binary</span>
+                      {trivy === null ? (
+                        <Chip color="default" variant="soft" size="sm">unknown</Chip>
+                      ) : trivy.stagedVersion && trivy.updateAvailable ? (
+                        <Chip color="warning" variant="soft" size="sm">update available</Chip>
+                      ) : trivy.stagedVersion ? (
+                        <Chip color="success" variant="soft" size="sm">up to date</Chip>
+                      ) : (
+                        <Chip color="default" variant="soft" size="sm">not mirrored</Chip>
                       )}
                     </div>
-                    <div className="text-2xs text-text-muted mt-1">
-                      {trivy?.lastChecked ? `last checked ${new Date(trivy.lastChecked).toLocaleString()}` : "never checked"}
-                      {trivy?.binaries && ` · ${Object.keys(trivy.binaries).length} platform build(s) mirrored`}
+                    <div className="flex items-baseline gap-2 flex-wrap">
+                      <span className="text-lg font-semibold text-text-primary mono">{trivy?.stagedVersion || "—"}</span>
+                      {trivy?.stagedVersion && trivy?.updateAvailable && trivy?.latest && (
+                        <span className="text-xs text-text-muted">→ <span className="text-amber-600 dark:text-amber-400 font-semibold">{trivy.latest}</span></span>
+                      )}
+                    </div>
+                    <div className="text-2xs text-text-muted space-y-0.5">
+                      <div>{trivy?.lastChecked ? <>Last checked <b className="text-text-secondary">{new Date(trivy.lastChecked).toLocaleString()}</b></> : "Never checked — run a check below"}</div>
+                      <div>
+                        {trivyLoading ? "Loading mirror state…" : trivy?.binaries && Object.keys(trivy.binaries).length > 0
+                          ? <>{Object.keys(trivy.binaries).length} platform build{Object.keys(trivy.binaries).length === 1 ? "" : "s"} mirrored for agents</>
+                          : "No platform builds mirrored — run scripts/sync-trivy.ps1 on the server"}
+                      </div>
                     </div>
                   </div>
-                  <div className="border border-[var(--border-default)] rounded-lg p-3">
-                    <div className="text-2xs font-mono uppercase tracking-wide text-text-muted">Vulnerability database (trivy-db)</div>
-                    <div className="mt-1.5 flex items-baseline gap-2 flex-wrap">
-                      <span className="text-sm font-semibold text-text-primary mono">{trivy?.dbSeed ? `${(trivy.dbSeed.sizeBytes / 1048576).toFixed(0)} MB` : "not seeded"}</span>
+                  <div className="border border-[var(--border-default)] rounded-lg p-4 flex flex-col gap-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-2xs font-mono uppercase tracking-wide text-text-muted">Database — trivy-db</span>
+                      {trivyLoading ? (
+                        <Chip color="default" variant="soft" size="sm">…</Chip>
+                      ) : trivy?.dbSeed ? (
+                        <Chip color="success" variant="soft" size="sm">seeded</Chip>
+                      ) : (
+                        <Chip color="warning" variant="soft" size="sm">not seeded</Chip>
+                      )}
+                    </div>
+                    <div className="flex items-baseline gap-2 flex-wrap">
+                      <span className="text-lg font-semibold text-text-primary mono">{trivy?.dbSeed ? `${(trivy.dbSeed.sizeBytes / 1048576).toFixed(0)} MB` : "—"}</span>
                       {trivy?.dbSeed && <span className="text-2xs text-text-muted">seeded {new Date(trivy.dbSeed.modifiedAt).toLocaleString()}</span>}
                     </div>
-                    <div className="text-2xs text-text-muted mt-1">served to agents at provisioning · agents pull from this server, never the public internet</div>
+                    <div className="text-2xs text-text-muted space-y-0.5">
+                      <div>Synced on schedule when auto-update is ON (below).</div>
+                      <div>Agents pull from this server at provisioning — never the public internet.</div>
+                    </div>
                   </div>
                 </div>
 
                 {/* Unified check button */}
                 <div className="flex items-center gap-3 flex-wrap">
                   <Button variant="secondary" onClick={checkTrivyUpdates} disabled={trivyChecking || !canManageSettings}>
-                    {trivyChecking ? "Checking…" : (<><RefreshCw size={14} className="shrink-0" />Check for Updates</>)}
+                    <RefreshCw size={14} className={`shrink-0 ${trivyChecking ? "animate-spin" : ""}`} />
+                    {trivyChecking ? "Checking…" : "Check for Updates"}
                   </Button>
                   {!canManageSettings && <span className="text-2xs text-text-muted">Requires SuperAdmin to check or change.</span>}
                   {trivyCheckResult && (
-                    <span className={`text-xs ${trivyCheckResult.includes("error") || trivyCheckResult.includes("fail") ? "text-vermilion" : "text-text-secondary"}`}>{trivyCheckResult}</span>
+                    <span className={`text-xs ${/error|fail|Cannot|Network/i.test(trivyCheckResult) ? "text-vermilion" : "text-text-secondary"}`}>{trivyCheckResult}</span>
                   )}
                 </div>
 

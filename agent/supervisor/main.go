@@ -34,7 +34,7 @@ import (
 	"net/url"
 )
 
-// VMR Agent Supervisor — Go (cross-platform service wrapper)
+// VMR Agent Supervisor - Go (cross-platform service wrapper)
 // REAL execution: Windows (wusa/PSWindowsUpdate/registry/netsh/sc), Linux (apt/dnf/systemctl).
 // Ed25519 command verification against server pubkey. Collector path fixed (relative to binary).
 
@@ -45,7 +45,7 @@ import (
 var AgentVersion = "dev"
 
 // effectiveAgentVersion returns the stamped version, or a sha-derived one
-// ("0.2.0+<sha12>") when built without ldflags — always distinguishable from
+// ("0.2.0+<sha12>") when built without ldflags - always distinguishable from
 // the old hardcoded "0.1.0".
 func effectiveAgentVersion() string {
 	if AgentVersion != "" && AgentVersion != "dev" {
@@ -87,7 +87,7 @@ func loadConfig(p string) Config {
 	}
 	var c Config
 	if err := json.Unmarshal(b, &c); err != nil {
-		log.Printf("WARNING: corrupt config file %s: %v — using defaults", p, err)
+		log.Printf("WARNING: corrupt config file %s: %v - using defaults", p, err)
 	}
 	if c.DataDir == "" {
 		c.DataDir = "./data"
@@ -126,7 +126,7 @@ func collectorPath(cfg Config) string {
 // /remediations/:id/result instead of the inventory endpoint. Pre-upgrade
 // files without an envelope fall back to the inventory endpoint.
 // Head-of-line policy (documented): transport/5xx failures break the drain
-// (server down — preserve order, retry next heartbeat); 4xx responses are
+// (server down - preserve order, retry next heartbeat); 4xx responses are
 // poison (the server will never accept them) so the file is quarantined to
 // <name>.poison and the drain continues past it.
 func queueDir(cfg Config) string { return filepath.Join(cfg.DataDir, "queue") }
@@ -175,7 +175,7 @@ func enqueueTo(cfg Config, path string, payload []byte) error {
 	dir := queueDir(cfg)
 	_ = os.MkdirAll(dir, 0700)
 	if size := queueDirSize(dir); size >= maxQueueBytes {
-		log.Printf("queue full (%d bytes >= %d) — dropping payload for %s", size, maxQueueBytes, path)
+		log.Printf("queue full (%d bytes >= %d) - dropping payload for %s", size, maxQueueBytes, path)
 		return fmt.Errorf("queue full (%d bytes)", size)
 	}
 	if len(payload) == 0 {
@@ -284,7 +284,7 @@ func (f *fingerprintRoundTripper) RoundTrip(req *http.Request) (*http.Response, 
 	return f.base.RoundTrip(req)
 }
 
-// --- TLS with CA pin (mTLS) — hardened, no InsecureSkipVerify ---
+// --- TLS with CA pin (mTLS) - hardened, no InsecureSkipVerify ---
 // buildTransport holds the shared TLS + fingerprint wiring; httpClient (long
 // timeout, for heartbeat long-poll) and httpClientShort (failover rotation)
 // differ only in timeout.
@@ -407,7 +407,7 @@ func runCmd(timeout time.Duration, name string, args ...string) (string, int) {
 
 // --- Trivy scan (optional; graceful when binary absent) ---
 // Runs `trivy rootfs --format json --scanners vuln <root>` (installed-package
-// analysis — dpkg/rpm status AND pip/npm/etc site-packages; see the rootfs
+// analysis - dpkg/rpm status AND pip/npm/etc site-packages; see the rootfs
 // note inside) and extracts Results[].Vulnerabilities.
 	// Output JSON appended to inventory as collectors.trivy: [{cve, pkg, installed, fixed, cvss, severity, title, description}]
 func runTrivy(cfg Config) []map[string]interface{} {
@@ -417,7 +417,7 @@ func runTrivy(cfg Config) []map[string]interface{} {
 	}
 	if _, terr := exec.LookPath(trivyBin); terr != nil {
 		// ensureTools stages the binary into the agent data dir, but its PATH
-		// export only lasts for the installing process — check the well-known
+		// export only lasts for the installing process - check the well-known
 		// location explicitly so service restarts still find it.
 		staged := filepath.Join(cfg.DataDir, "trivy.exe")
 		if runtime.GOOS != "windows" {
@@ -428,7 +428,7 @@ func runTrivy(cfg Config) []map[string]interface{} {
 		}
 	}
 	if _, terr := exec.LookPath(trivyBin); terr != nil {
-		log.Printf("trivy not found (optional) — skipping local scan")
+		log.Printf("trivy not installed yet - vulnerability scan will run once it is set up.")
 		return nil
 	}
 	root := cfg.DataDir
@@ -438,8 +438,8 @@ func runTrivy(cfg Config) []map[string]interface{} {
 		root = "/"
 	}
 	// `rootfs` mode (NOT `fs`): `fs` only analyzes lockfiles (requirements.txt,
-	// package.json…), so INSTALLED packages — pip site-packages, npm globals,
-	// anything without a lockfile — were silently invisible on live hosts
+	// package.json…), so INSTALLED packages - pip site-packages, npm globals,
+	// anything without a lockfile - were silently invisible on live hosts
 	// (proven live: Django/requests/urllib3 installed on Lubuntu produced zero
 	// findings under `fs` and full CVE lists under `rootfs`). `rootfs` analyzes
 	// installed packages the same way image scanning does.
@@ -449,7 +449,7 @@ func runTrivy(cfg Config) []map[string]interface{} {
 	}
 	out, code := runRootfs()
 	if code != 0 {
-		// Ancient trivy without the rootfs subcommand — degrade to fs so the
+		// Ancient trivy without the rootfs subcommand - degrade to fs so the
 		// dpkg/lockfile level keeps working instead of losing scans entirely.
 		log.Printf("trivy rootfs exited %d, falling back to fs mode", code)
 		out, code = runCmd(20*time.Minute, trivyBin, "fs", "--format", "json", "--scanners", "vuln", "--quiet", root)
@@ -457,12 +457,12 @@ func runTrivy(cfg Config) []map[string]interface{} {
 	if code != 0 {
 		// DB refresh often fails on slow/offline networks (mirror unreachable) while a
 		// perfectly good cached DB sits on disk. A slightly stale DB beats no scan
-		// (air-gapped installs depend on this) — retry with the cache only.
+		// (air-gapped installs depend on this) - retry with the cache only.
 		log.Printf("trivy full scan exited %d, retrying with cached DB (--skip-db-update)", code)
 		out, code = runRootfs("--skip-db-update")
 	}
 	if code != 0 {
-		log.Printf("trivy exited %d — skipping", code)
+		log.Printf("trivy scan could not complete (exit code %d) - will retry on the next scan.", code)
 		return nil
 	}
 	var parsed struct {
@@ -544,18 +544,18 @@ func refreshKEVCache(cfg Config) {
 	client := &http.Client{Timeout: 60 * time.Second}
 	resp, err := client.Get(kevFeedURL)
 	if err != nil {
-		log.Printf("KEV catalog refresh failed (%v) — using cached set", err)
+		log.Printf("KEV catalog refresh failed (%v) - using cached set", err)
 		return
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil || resp.StatusCode >= 300 {
-		log.Printf("KEV catalog refresh failed (status/err) — using cached set")
+		log.Printf("KEV catalog refresh failed (status/err) - using cached set")
 		return
 	}
 	set, err := parseKEVFeed(body)
 	if err != nil || len(set) == 0 {
-		log.Printf("KEV catalog parse failed — using cached set")
+		log.Printf("KEV catalog parse failed - using cached set")
 		return
 	}
 	if err := os.WriteFile(path, body, 0600); err != nil {
@@ -612,7 +612,7 @@ func findOsquery() string {
 	return ""
 }
 
-// osqueryWindowsCandidates — pure helper (unit-testable): the official MSI
+// osqueryWindowsCandidates - pure helper (unit-testable): the official MSI
 // layout in priority order for the given %ProgramFiles% root. osqueryi.exe
 // sits at the MSI root; osqueryd lives one level deeper (service binary,
 // also accepts -S shell mode as fallback).
@@ -629,10 +629,10 @@ func osqueryWindowsCandidates(programFiles string) []string {
 func runOsquery() (map[string]interface{}, bool) {
 	bin := findOsquery()
 	if bin == "" {
-		log.Printf("osquery not found (optional) — skipping enrichment")
+		log.Printf("osquery not installed yet - device details will be basic until it is set up.")
 		return nil, false
 	}
-	log.Printf("osquery: using %s", bin)
+	log.Printf("osquery ready (%s) - collecting detailed device info.", bin)
 	// Software + listening ports + kernel in one batch (each query returns a JSON array)
 	queries := buildOsqueryQueries(runtime.GOOS)
 	results := map[string]interface{}{}
@@ -654,7 +654,7 @@ func runOsquery() (map[string]interface{}, bool) {
 
 // buildOsqueryQueries returns the valid per-OS osquery pack. The `programs`
 // table is Windows-only, so on Linux software inventory queries the
-// deb_packages/rpm_packages tables combined with UNION ALL — a single valid
+// deb_packages/rpm_packages tables combined with UNION ALL - a single valid
 // statement. (The old code appended "OR ..." to "FROM programs" with no
 // WHERE/UNION, which was invalid SQL and failed every run on Linux.)
 // Pure function so it is unit-testable. Callers keep the silent-continue
@@ -689,7 +689,7 @@ func collectInventory(cfg Config) map[string]interface{} {
 		}
 	}
 	// Agent version travels with every inventory so the server's fleet view
-	// tracks self-updates (heartbeat carries it too — belt and braces).
+	// tracks self-updates (heartbeat carries it too - belt and braces).
 	if top, ok := data["agentVersion"]; !ok || top == nil {
 		data["agentVersion"] = effectiveAgentVersion()
 	}
@@ -1155,7 +1155,7 @@ func handleRollback(params map[string]interface{}) (string, int) {
 		}
 		return "rollback requires kb or pkg on windows", 1
 	}
-	// Linux rollback (pkg-targeted only — never a blind `history undo last`,
+	// Linux rollback (pkg-targeted only - never a blind `history undo last`,
 	// which would revert an unrelated transaction)
 	if pkg != "" && oldVersion != "" {
 		// try apt downgrade, then yum/dnf pkg-targeted downgrade, then snap revert
@@ -1229,9 +1229,9 @@ func buildUninstallScript(goos, dataDir string) string {
 // handleUninstall reports success FIRST (the server deletes the device row on
 // receipt), then detaches the platform cleanup script and exits. Detach-before-exit
 // is required: on Linux the cleanup stops our own systemd unit; on Windows it
-// deletes our own service — neither can run while we are still alive.
+// deletes our own service - neither can run while we are still alive.
 func handleUninstall(cfg Config, deviceID, taskID string) {
-	log.Printf("uninstall_agent: device removed by operator — reporting and self-uninstalling")
+	log.Printf("uninstall_agent: device removed by operator - reporting and self-uninstalling")
 	stdout := fmt.Sprintf("agent self-uninstall on %s (device %s)", runtime.GOOS, deviceID)
 	preHash := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte("uninstall_agent"+taskID)))[:24]
 	postHash := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(stdout)))[:24]
@@ -1263,14 +1263,14 @@ func handleUninstall(cfg Config, deviceID, taskID string) {
 		}
 		var c *exec.Cmd
 		if _, err := exec.LookPath("systemd-run"); err == nil {
-			// systemd-run puts the cleanup in its OWN transient unit — surviving
+			// systemd-run puts the cleanup in its OWN transient unit - surviving
 			// our service stop. setsid/nohup do NOT escape the unit's cgroup:
 			// systemd's control-group kill mode would SIGKILL the script the
 			// moment we exit, leaving the unit + data behind.
 			c = exec.Command("systemd-run", "--quiet", fmt.Sprintf("--unit=vmr-uninstall-cleanup-%d", time.Now().UnixNano()), "/bin/bash", tmp)
 			// Run (not Start): systemd-run returns as soon as the unit is
 			// registered with the bus. Starting it async and exiting immediately
-			// races the cgroup kill — systemd-run itself dies before enqueuing.
+			// races the cgroup kill - systemd-run itself dies before enqueuing.
 			if out, rerr := c.CombinedOutput(); rerr != nil {
 				log.Printf("uninstall: systemd-run failed (%v: %s), falling back to setsid", rerr, truncate(strings.TrimSpace(string(out)), 120))
 				sc := exec.Command("setsid", "bash", tmp)
@@ -1319,13 +1319,7 @@ func execute(cfg Config, deviceID, action string, params map[string]interface{},
 		return // handleUninstall exits the process after detaching cleanup
 	}
 	if action == "run_scan" {
-		isFull := false
-		if v, ok := params["full"]; ok {
-			if b, ok := v.(bool); ok {
-				isFull = b
-			}
-		}
-		log.Printf("run_scan triggered (full=%v) — re-collecting inventory and posting full payload so server correlates and returns diff", isFull)
+		log.Printf("Scan requested by operator - collecting fresh device information...")
 		inv := collectInventory(cfg)
 		b, _ := json.Marshal(map[string]interface{}{"os": inv["os"], "osVersion": inv["osVersion"], "osBuild": inv["osBuild"], "arch": inv["arch"], "hostname": inv["hostname"], "ipAddress": inv["ipAddress"], "collectors": inv["collectors"]})
 		scanPath := fmt.Sprintf("/api/v1/agents/%s/inventory", deviceID)
@@ -1343,7 +1337,7 @@ func execute(cfg Config, deviceID, action string, params map[string]interface{},
 			os.Exit(1) // stale identity wiped above; supervisor restart re-enrolls
 		}
 		_ = resp.Body.Close()
-		log.Printf("run_scan inventory sent (%d bytes) — scan will be marked completed by server", len(b))
+		log.Printf("Scan results sent to the VMR platform (%.1f KB).", float64(len(b))/1024)
 		return
 	}
 	// F05/F09 real precheck/postcheck/rollback handlers
@@ -1375,14 +1369,14 @@ func execute(cfg Config, deviceID, action string, params map[string]interface{},
 	}
 	// self_update: swap the binary AFTER the result is reported (either posted
 	// live or queued). On success the process MUST exit: the swap helper waits
-	// for our PID, then restarts the service — without exiting, the old image
+	// for our PID, then restarts the service - without exiting, the old image
 	// keeps heartbeating from memory while the disk binary is already replaced
 	// and the update never lands (Windows Start-Service on a running service
 	// is a no-op; only the explicit exit makes the restart real).
 	if action == "self_update" && exitCode == 0 {
 		performStagedSwap(cfg)
 		time.Sleep(500 * time.Millisecond)
-		log.Printf("self_update: exiting so the swap helper can restart the agent on the new binary")
+		log.Printf("Restarting to finish the agent update...")
 		os.Exit(0)
 	}
 	if err == nil {
@@ -1413,7 +1407,7 @@ func firewallShouldBlock(params map[string]interface{}) bool {
 }
 
 // firewalldPortArgs returns the firewall-cmd argv for (un)blocking a TCP port
-// as two separate invocations (add/remove + reload) — never a literal "&&",
+// as two separate invocations (add/remove + reload) - never a literal "&&",
 // which exec passes as a plain argument (no shell) and always fails.
 // Pure helper so it is unit-testable.
 func firewalldPortArgs(port string, block bool) (first []string, second []string) {
@@ -1483,7 +1477,7 @@ func lowPrivRunner() string {
 //
 // RESIDUAL RISK (documented): scripts still execute code on the host with at
 // least the agent's privileges. The size cap, timeout, and nobody-fallback
-// raise the bar but do not sandbox syscalls, filesystem, or network access —
+// raise the bar but do not sandbox syscalls, filesystem, or network access -
 // treat script_run_sandboxed as privileged code execution gated by Ed25519
 // command signatures, not as an isolated sandbox.
 func runScriptLowPriv(tmpFile string) (string, int) {
@@ -1491,7 +1485,7 @@ func runScriptLowPriv(tmpFile string) (string, int) {
 		args := lowPrivArgs(method, tmpFile)
 		return runCmd(15*time.Minute, args[0], args[1:]...)
 	}
-	log.Printf("script_run_sandboxed: no low-privilege backend (runuser/setpriv/su) — running as current user")
+	log.Printf("script_run_sandboxed: no low-privilege backend (runuser/setpriv/su) - running as current user")
 	return runCmd(15*time.Minute, "sh", tmpFile)
 }
 
@@ -1504,7 +1498,7 @@ func isStubIdentity(deviceID string) bool {
 
 // downloadAndVerifyMsu fetches a KB installer from the VMR server (or any
 // URL the task carries), staging it into the agent data dir. The SHA-256
-// from the signed task params is MANDATORY (fail closed — the agent never
+// from the signed task params is MANDATORY (fail closed - the agent never
 // downloads and executes a patch with no integrity check) and must match:
 // the server is the only trust anchor, same model as the agent binary itself.
 func downloadAndVerifyMsu(dataDir, kb, url, shaHex string) error {
@@ -1531,23 +1525,23 @@ func downloadAndVerifyMsu(dataDir, kb, url, shaHex string) error {
 }
 
 // wusaExitCode normalizes installer exit codes: 0 = installed, 3010 =
-// installed + reboot required (still a success — rebooting fleet hosts is the
+// installed + reboot required (still a success - rebooting fleet hosts is the
 // operator's call). Anything else is a failure.
 func wusaExitCode(code int) (int, string) {
 	if code == 3010 {
-		return 0, "installed successfully — REBOOT REQUIRED (exit 3010)"
+		return 0, "installed successfully - REBOOT REQUIRED (exit 3010)"
 	}
 	return code, ""
 }
 
 // kbPostcheck applies the shared device-truth check after any wusa run:
 // on failure it retries via DISM (wusa dies with WU_E_NOT_SUPPORTED on EOL
-// builds whose WU agent is dead — DISM/CBS works offline), and DISM Error 50
+// builds whose WU agent is dead - DISM/CBS works offline), and DISM Error 50
 // ("request not supported") is the known MSU-container quirk fixed by
 // extracting the inner .cab. On success/final-failure it probes Get-HotFix:
 // exit 0/3010 only counts as success if the KB is actually present in the
 // QFE database. A superseded / not-applicable / deferred package exits 0
-// while installing NOTHING — without this probe the platform would report
+// while installing NOTHING - without this probe the platform would report
 // "Verified" for a patch that never landed (mismatch observed in the field).
 func kbPostcheck(out string, code int, kb string, dataDir string) (string, int) {
 	if code != 0 && code != 3010 {
@@ -1556,14 +1550,14 @@ func kbPostcheck(out string, code int, kb string, dataDir string) (string, int) 
 		// while CBS+DISM work fully offline. Also covers generic wusa breakage.
 		msu := filepath.Join(dataDir, fmt.Sprintf("kb-%s.msu", strings.TrimPrefix(strings.ToLower(kb), "kb")))
 		if _, statErr := os.Stat(msu); statErr == nil {
-			log.Printf("patch_install: wusa exit %d — DISM fallback for %s", code, msu)
+			log.Printf("patch_install: wusa exit %d - DISM fallback for %s", code, msu)
 			dOut, dCode := runCmd(30*time.Minute, "dism", "/online", "/add-package", "/packagepath:"+msu, "/quiet", "/norestart")
 			out = out + "\n--- DISM msu fallback ---\n" + dOut
 			code = dCode
 			if dCode != 0 && strings.Contains(dOut, "Error: 50") {
 				// DISM 10240-era can reject newer MSU containers ("request is
-				// not supported") — extract the inner .cab and add that instead.
-				log.Printf("patch_install: DISM Error 50 (MSU container) — extracting inner cab")
+				// not supported") - extract the inner .cab and add that instead.
+				log.Printf("patch_install: DISM Error 50 (MSU container) - extracting inner cab")
 				cabDir := filepath.Join(dataDir, "kb-cab-"+strings.TrimPrefix(strings.ToLower(kb), "kb"))
 				_ = os.MkdirAll(cabDir, 0700)
 				eOut, eCode := runCmd(5*time.Minute, "expand", msu, "-F:*", cabDir)
@@ -1592,7 +1586,7 @@ func kbPostcheck(out string, code int, kb string, dataDir string) (string, int) 
 		}
 		return out, norm
 	}
-	log.Printf("patch_install: wusa exit %d but KB %s absent from Get-HotFix — reporting install failure", code, id)
+	log.Printf("patch_install: wusa exit %d but KB %s absent from Get-HotFix - reporting install failure", code, id)
 	return out, 1
 }
 
@@ -1765,7 +1759,7 @@ func isDisplayToken(cand string) bool {
 	if cand == "" || !strings.Contains(cand, ":") {
 		return false
 	}
-	// A leading colon can only be a local display (":0") — times never
+	// A leading colon can only be a local display (":0") - times never
 	// start with one. Validate the screen number after it.
 	if strings.HasPrefix(cand, ":") {
 		return validScreen(cand[1:])
@@ -1820,7 +1814,7 @@ func validScreen(s string) bool {
 // parseWhoDisplays extracts {user, display} pairs from `who` output for
 // graphical logins. The display sits in the LINE field on some systems
 // ("user :0 ...") and in the trailing COMMENT on others
-// ("user tty1 ... (:0)") — check both. Pure + tested.
+// ("user tty1 ... (:0)") - check both. Pure + tested.
 func parseWhoDisplays(whoOut string) [][2]string {
 	var out [][2]string
 	seen := map[string]bool{}
@@ -1859,7 +1853,7 @@ func parseWhoDisplays(whoOut string) [][2]string {
 // wall broadcast, which never surfaces as a popup on LXQt/GNOME/KDE desktops
 // (proven live: operator watching the host saw no warning). Uses notify-send
 // as the target user with their display/bus; missing notify-send, missing
-// display, or any error degrades to a log line — the shutdown itself (with
+// display, or any error degrades to a log line - the shutdown itself (with
 // its wall broadcast) still proceeds. Returns a one-line report for stdout.
 func notifyDesktopReboot(delaySeconds int, msg string) string {
 	if msg == "" {
@@ -2276,7 +2270,7 @@ func execWindows(dataDir string, action, pkg, kb, name, svc, regKey, regValue, r
 			return "patch_install: kb contains unsafe characters", 1
 		}
 		// Order: staged .msu (absolute path) -> msuUrl download -> legacy
-		// PSWindowsUpdate -> bare `wusa /kb:` (which can only UNINSTALL — kept
+		// PSWindowsUpdate -> bare `wusa /kb:` (which can only UNINSTALL - kept
 		// as the last resort so old behavior never changes shape).
 		msuPath, _ := params["msuPath"].(string)
 		msuURL, _ := params["msuUrl"].(string)
@@ -2288,7 +2282,7 @@ func execWindows(dataDir string, action, pkg, kb, name, svc, regKey, regValue, r
 				out = out + "\n" + note
 			}
 			// Cleanup: remove the staged .msu after successful install (exit 0
-			// or 3010). Only files inside the agent's data dir are touched —
+			// or 3010). Only files inside the agent's data dir are touched -
 			// external msuPath files are left for the operator.
 			if code == 0 || code == 3010 {
 				if strings.EqualFold(filepath.Dir(msu), dataDir) {
@@ -2304,7 +2298,7 @@ func execWindows(dataDir string, action, pkg, kb, name, svc, regKey, regValue, r
 		}
 		if msuURL != "" {
 			if derr := downloadAndVerifyMsu(dataDir, kb, msuURL, shaHex); derr != nil {
-				return fmt.Sprintf("patch_install via msuUrl failed: %v — KB %s not installed", derr, kb), 1
+				return fmt.Sprintf("patch_install via msuUrl failed: %v - KB %s not installed", derr, kb), 1
 			}
 			out, code := runWusaFile(filepath.Join(dataDir, fmt.Sprintf("kb-%s.msu", strings.TrimPrefix(strings.ToLower(kb), "kb"))))
 			return kbPostcheck(out, code, kb, dataDir)
@@ -2316,7 +2310,7 @@ func execWindows(dataDir string, action, pkg, kb, name, svc, regKey, regValue, r
 			out2, code2 := runCmd(30*time.Minute, "wusa", "/quiet", "/norestart", "/kb:"+strings.TrimPrefix(strings.TrimPrefix(strings.ToLower(kb), "kb"), ":"))
 			note := ""
 			if code2 == 3010 {
-				note = "installed successfully — REBOOT REQUIRED (exit 3010)"
+				note = "installed successfully - REBOOT REQUIRED (exit 3010)"
 			}
 			if note != "" {
 				out2 = out2 + "\n" + note
@@ -2385,7 +2379,7 @@ func execWindows(dataDir string, action, pkg, kb, name, svc, regKey, regValue, r
 			"Write-Host 'wua_install_ok'\n", search, kbFilter, upgradeFilter)
 		std, code := runCmd(45*time.Minute, "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps)
 		// Defender signature updates (KB2267602 family) are NOT installable
-		// through the generic WUA COM installer — Microsoft Defender manages
+		// through the generic WUA COM installer - Microsoft Defender manages
 		// its own signatures (WU_E_MSP_UNEXPECTED 0x80246013, proven live).
 		// The owner-path is Update-MpSignature; when the requested KB is the
 		// sig family (or no KB given and WUA had nothing applicable), fall
@@ -2393,7 +2387,7 @@ func execWindows(dataDir string, action, pkg, kb, name, svc, regKey, regValue, r
 		if code != 0 {
 			isSigKb := cleanKbId(targetKB) == "2267602"
 			if isSigKb {
-				log.Printf("wua_update: WUA refused Defender sig (KB2267602) — falling back to Update-MpSignature")
+				log.Printf("wua_update: WUA refused Defender sig (KB2267602) - falling back to Update-MpSignature")
 				sigOut, sigCode := runCmd(30*time.Minute, "powershell", "-NoProfile", "-Command",
 					"try { Update-MpSignature -UpdateSource MicrosoftUpdateServer -ErrorAction Stop; Write-Host 'sig_update_ok' } catch { Write-Host ('sig_update_failed: ' + $_.Exception.Message); exit 1 }\n"+
 						"(Get-MpComputerStatus).AntivirusSignatureVersion")
@@ -2459,7 +2453,7 @@ func execWindows(dataDir string, action, pkg, kb, name, svc, regKey, regValue, r
 		}
 		// Size cap (RCE-as-SYSTEM guard); see runScriptLowPriv residual-risk note.
 		// No low-privilege backend exists for service processes on Windows, so
-		// this runs as the service account — gated by Ed25519 signatures only.
+		// this runs as the service account - gated by Ed25519 signatures only.
 		if !scriptSizeOK(script) {
 			return fmt.Sprintf("script_run_sandboxed rejected: script %d bytes exceeds %d-byte cap", len(script), maxScriptBytes), 1
 		}
@@ -2511,7 +2505,7 @@ func execLinux(action, pkg, name, svc, port, script string, params map[string]in
 			return "pkg_update requires pkg/name", 1
 		}
 		// name is interpolated into the `sh -c` string below (apt path) and
-		// passed as argv to dnf/yum — refuse shell metacharacters either way.
+		// passed as argv to dnf/yum - refuse shell metacharacters either way.
 		if err := safeShellToken(name); err != nil {
 			log.Printf("pkg_update: name rejected: %v", err)
 			return "pkg_update: name contains unsafe characters", 1
@@ -2560,7 +2554,7 @@ func execLinux(action, pkg, name, svc, port, script string, params map[string]in
 		if _, err := exec.LookPath("firewall-cmd"); err == nil {
 			// Two separate invocations: block = --add-port, unblock =
 			// --remove-port, then reload. ("--reload" must never be passed
-			// as a literal "&&" argv — exec has no shell.)
+			// as a literal "&&" argv - exec has no shell.)
 			first, second := firewalldPortArgs(port, block)
 			out1, code1 := runCmd(5*time.Minute, "firewall-cmd", first...)
 			if code1 != 0 {
@@ -2594,7 +2588,7 @@ func execLinux(action, pkg, name, svc, port, script string, params map[string]in
 		}
 		tmp := fmt.Sprintf("/tmp/vmr-script-%d.sh", time.Now().UnixNano())
 		// 0644 (not 0700): the file is executed via runuser/setpriv/su as
-		// `nobody`, which cannot read a root-owned 0700 file — the script
+		// `nobody`, which cannot read a root-owned 0700 file - the script
 		// failed with "Can't open /tmp/vmr-script-*.sh" (proven live). The
 		// low-priv runner still constrains WHAT the script can do; world-read
 		// on a per-run random temp file is acceptable.
@@ -2628,7 +2622,7 @@ func execLinux(action, pkg, name, svc, port, script string, params map[string]in
 
 // shouldAdoptPubKey: adopt the server-advertised Ed25519 key ONLY when we have
 // none (trust-on-first-use). A key change mid-identity must go through a fresh
-// enrollment, never a heartbeat — otherwise a rogue server could swap keys and
+// enrollment, never a heartbeat - otherwise a rogue server could swap keys and
 // sign arbitrary commands.
 func shouldAdoptPubKey(current, advertised string) bool {
 	return current == "" && advertised != ""
@@ -2648,7 +2642,7 @@ func persistConfig(cfg Config) {
 // a fleet-wide backend restart turns every agent into a ~5s retry hammer.
 // heartbeatBackoff returns the sleep duration after consecutive heartbeat
 // failures. Fast-start ladder (Tier: reconnect hardening): 2s, 5s, 15s, then
-// exponential 30s..480s. Previously it started at 30s and doubled — a backend
+// exponential 30s..480s. Previously it started at 30s and doubled - a backend
 // restart left agents sleeping up to 8 minutes, showing "offline" on the
 // dashboard while the server was already healthy again.
 func heartbeatBackoff(fails int) time.Duration {
@@ -2673,20 +2667,20 @@ func heartbeatBackoff(fails int) time.Duration {
 
 // heartbeat sends the long-poll heartbeat and dispatches any pushed commands.
 // Second return is false when the backend is unreachable/unhealthy (transport
-// error or 5xx) — the caller applies reconnect backoff on consecutive failures.
+// error or 5xx) - the caller applies reconnect backoff on consecutive failures.
 func heartbeat(cfg Config, deviceID string) (Config, bool) {
-	// Long-poll: hold up to 25s for pushed commands (sub-second dispatch) — falls back to data-only response.
+	// Long-poll: hold up to 25s for pushed commands (sub-second dispatch) - falls back to data-only response.
 	// tryPost rotates across the server failover list on network errors.
 	b, _ := json.Marshal(map[string]interface{}{"status": "online", "inventoryHash": "stub", "agentSha256": selfSha256(), "agentVersion": effectiveAgentVersion()})
 	hbPath := fmt.Sprintf("/api/v1/agents/%s/heartbeat?wait=25000", deviceID)
 	resp, err := tryPostPoll(cfg, hbPath, b)
 	if err != nil {
-		log.Printf("heartbeat fail: %v (queued)", err)
+		log.Printf("Could not reach the VMR server (%v) - commands are queued and will be delivered when the connection returns.", err)
 		return cfg, false
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 500 {
-		log.Printf("heartbeat: backend unhealthy (HTTP %d)", resp.StatusCode)
+		log.Printf("VMR server is starting up or busy (HTTP %d) - retrying shortly.", resp.StatusCode)
 		return cfg, false
 	}
 	if noteDeviceStatus(cfg, hbPath, resp.StatusCode) {
@@ -2712,16 +2706,16 @@ func heartbeat(cfg Config, deviceID string) (Config, bool) {
 	// Self-healing: adopt server-advertised addresses (covers server renumbering).
 	if len(res.ServerURLs) > 0 {
 		if defaultPool.merge(res.ServerURLs) {
-			log.Printf("heartbeat: learned %d server address(es) from server", len(res.ServerURLs))
+			log.Printf("Server list updated from the VMR platform (%d address(es) known).", len(res.ServerURLs))
 		}
 	}
 	// Self-healing: a reinstalled config.json (installer rewrote it while keeping
-	// device_id) has no serverPubKey — without it every signed command is refused
+	// device_id) has no serverPubKey - without it every signed command is refused
 	// fail-closed. Adopt the advertised key once (TOFU) and persist it.
 	if shouldAdoptPubKey(cfg.ServerPubKey, res.ServerPublicKey) {
 		cfg.ServerPubKey = res.ServerPublicKey
 		persistConfig(cfg)
-		log.Printf("heartbeat: adopted server public key (%s…) — signed commands now verifiable", res.ServerPublicKey[:12])
+		log.Printf("Secure channel established - commands from the VMR platform are now signature-verified.")
 	}
 	for _, cmd := range res.Commands {
 		if !allowList[cmd.Action] {
@@ -2733,7 +2727,7 @@ func heartbeat(cfg Config, deviceID string) (Config, bool) {
 		// Executing twice is harmful (double wusa/upgrade, double service
 		// churn), so skip ids already executing in this process lifetime.
 		if inFlightOrDone(cmd.ID) {
-			log.Printf("command %s already executed recently — skipping duplicate delivery", cmd.ID)
+			log.Printf("command %s already executed recently - skipping duplicate delivery", cmd.ID)
 			continue
 		}
 		// REAL signature verification - fail closed
@@ -2749,7 +2743,7 @@ func heartbeat(cfg Config, deviceID string) (Config, bool) {
 			log.Printf("command %s refused: no serverPubKey configured (fail-closed; only run_scan allowed unsigned)", cmd.ID)
 			continue
 		}
-		log.Printf("executing %s %v", cmd.Action, cmd.Params)
+		log.Printf("Received task from the platform: %s %v", humanActionName(cmd.Action), cmd.Params)
 		markExecuted(cmd.ID)
 		go execute(cfg, deviceID, cmd.Action, cmd.Params, cmd.ID)
 	}
@@ -2757,7 +2751,7 @@ func heartbeat(cfg Config, deviceID string) (Config, bool) {
 }
 
 // seenCommands dedups task deliveries: an id goes in when its execution
-// STARTS and stays (results are idempotent per task id — the server only
+// STARTS and stays (results are idempotent per task id - the server only
 // accepts the first result, so re-execution is never useful). Bounded at
 // 4096 entries with FIFO eviction; a practical heartbeat-rate bound.
 var seenMu sync.Mutex
@@ -2845,7 +2839,7 @@ func enroll(cfg Config) (string, string, string, error) {
 	keyDER := x509.MarshalPKCS1PrivateKey(key)
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: keyDER})
 	if err := os.WriteFile(filepath.Join(cfg.DataDir, "device.key"), keyPEM, 0600); err != nil {
-		log.Fatalf("enroll: cannot persist device.key: %v — cannot proceed securely without key material", err)
+		log.Fatalf("enroll: cannot persist device.key: %v - cannot proceed securely without key material", err)
 	}
 	var persistErr error
 	if res.DeviceCert != "" {
@@ -2973,7 +2967,7 @@ func handleSelfUpdate(cfg Config, params map[string]interface{}) (string, int) {
 		os.Remove(staged)
 		return "self_update staged binary implausible", 1
 	}
-	log.Printf("self_update: new agent binary staged (%s, sha ok) — swap scheduled after result report", staged)
+	log.Printf("New agent version downloaded and verified - installing after this task completes.")
 	return "self_update staged ok", 0
 }
 
@@ -3029,12 +3023,12 @@ if (Test-Path $staged) {
 		if err := c.Start(); err != nil {
 			log.Printf("self_update swap: spawn helper: %v", err)
 		} else {
-			log.Printf("self_update swap: helper spawned (will replace binary after exit + restart service)")
+			log.Printf("Update helper running - the agent will restart on the new version in a moment.")
 		}
 	default: // linux
 		// Synchronous swap: renaming a file over a running executable is safe
 		// on Linux (the running process keeps the old inode mapped). No
-		// detached helper is used — and none is wanted: a helper spawned here
+		// detached helper is used - and none is wanted: a helper spawned here
 		// lives in the service's cgroup, so systemd kills it during the very
 		// restart it is supposed to perform, and the staged binary silently
 		// never lands (proven live: vmr-agent.update stranded, old binary
@@ -3088,7 +3082,7 @@ func copyFilePreserve(src, dst string) error {
 // The VMR server mirrors trivy binaries + a DB seed under /agent/trivy/*.
 // The agent asks the SERVER first; only when the server has no mirror does
 // it fall back to the public GitHub releases (online hosts). This keeps
-// firewalled/offline endpoints fully functional — the operator syncs
+// firewalled/offline endpoints fully functional - the operator syncs
 // agent/dist/trivy/ once via scripts/sync-trivy.ps1.
 // Result: "server" (installed from VMR server), "present".
 func ensureTrivyFromServer(cfg Config) (string, bool) {
@@ -3106,12 +3100,12 @@ func ensureTrivyFromServer(cfg Config) (string, bool) {
 	client := &http.Client{Timeout: 20 * time.Second}
 	resp, err := client.Get(mfURL)
 	if err != nil {
-		log.Printf("trivy server-mirror: manifest unreachable: %v", err)
+		log.Printf("Could not reach the VMR server for the trivy package (%v) - will try public download instead.", err)
 		return "", false
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		log.Printf("trivy server-mirror: manifest HTTP %d (no mirror configured)", resp.StatusCode)
+		log.Printf("VMR server has no trivy mirror staged yet (HTTP %d) - will try public download instead.", resp.StatusCode)
 		return "", false
 	}
 	var mf struct {
@@ -3129,28 +3123,28 @@ func ensureTrivyFromServer(cfg Config) (string, bool) {
 		} `json:"db"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&mf); err != nil {
-		log.Printf("trivy server-mirror: bad manifest: %v", err)
+		log.Printf("VMR server trivy manifest unreadable (%v) - will try public download instead.", err)
 		return "", false
 	}
 	if !mf.Available || mf.Binary == nil {
-		log.Printf("trivy server-mirror: no binary mirrored for %s/%s", runtime.GOOS, runtime.GOARCH)
+		log.Printf("VMR server mirror has no trivy build for %s/%s - will try public download instead.", runtime.GOOS, runtime.GOARCH)
 		return "", false
 	}
 	binURL := strings.TrimRight(cfg.ServerURL, "/") + "/api/v1/agent/trivy/binary?os=" + runtime.GOOS + "&arch=" + runtime.GOARCH
 	// sha256 is pinned by the server manifest (hashed server-side over the
-	// exact mirrored bytes) — the same fail-closed model as MSU/self-update.
+	// exact mirrored bytes) - the same fail-closed model as MSU/self-update.
 	got, err := downloadFileHashed(staged, binURL, 300*1024*1024)
 	if err != nil {
 		os.Remove(staged)
-		log.Printf("trivy server-mirror: download failed: %v", err)
+		log.Printf("Downloading trivy from the VMR server failed (%v) - will try public download instead.", err)
 		return "", false
 	}
 	if mf.Binary.Sha256 != "" && got != strings.ToLower(mf.Binary.Sha256) {
 		os.Remove(staged)
-		log.Printf("trivy server-mirror: sha mismatch (want %.12s got %.12s) — removed", mf.Binary.Sha256, got)
+		log.Printf("Trivy download failed its integrity check (expected %.12s, got %.12s) - deleted and will retry later.", mf.Binary.Sha256, got)
 		return "", false
 	}
-	log.Printf("trivy server-mirror: installed %s (%s, %d bytes) from VMR server", staged, mf.Version, mf.Binary.SizeBytes)
+	log.Printf("Trivy %s installed from the VMR server (%.1f MB) - scanner is ready.", mf.Version, float64(mf.Binary.SizeBytes)/1048576)
 	// DB seed: trivy needs a vulnerability DB; on offline hosts it cannot
 	// download one itself. The server optionally mirrors trivy-db.tar.gz.
 	if mf.DB != nil && mf.DB.SizeBytes > 0 {
@@ -3160,20 +3154,20 @@ func ensureTrivyFromServer(cfg Config) (string, bool) {
 		seed := filepath.Join(dbDir, "trivy-db.tar.gz")
 		dbGot, derr := downloadFileHashed(seed, dbURL, 1024*1024*1024)
 		if derr == nil && (mf.DB.Sha256 == "" || dbGot == strings.ToLower(mf.DB.Sha256)) {
-			log.Printf("trivy server-mirror: DB seed staged (%d bytes) — extracting to cache", mf.DB.SizeBytes)
+			log.Printf("Vulnerability database seed received (%.1f MB) - unpacking...", float64(mf.DB.SizeBytes)/1048576)
 			// Trivy's cache dir: %LocalAppData%\trivy (win) or ~/.cache/trivy (linux).
 			cache := trivyCacheDir()
 			if err := extractTarGz(seed, cache); err != nil {
-				log.Printf("trivy server-mirror: DB seed extract failed: %v", err)
+				log.Printf("Could not unpack the vulnerability database (%v) - trivy will download it on first scan instead.", err)
 			} else {
-				log.Printf("trivy server-mirror: DB seed extracted to %s", cache)
+				log.Printf("Vulnerability database ready (no internet download needed).")
 			}
 			os.Remove(seed)
 		} else if derr != nil {
-			log.Printf("trivy server-mirror: DB seed download failed (binary still installed): %v", derr)
+			log.Printf("Vulnerability database seed could not be downloaded (%v) - trivy will fetch it on first scan.", derr)
 		} else {
 			os.Remove(seed)
-			log.Printf("trivy server-mirror: DB seed sha mismatch — skipped (binary ok)")
+			log.Printf("Vulnerability database seed failed its integrity check - trivy will fetch a fresh copy on first scan.")
 		}
 	}
 	os.Setenv("PATH", os.Getenv("PATH")+string(os.PathListSeparator)+dataDir)
@@ -3181,7 +3175,7 @@ func ensureTrivyFromServer(cfg Config) (string, bool) {
 }
 
 // trivyCacheDir returns trivy's default cache location per OS.
-// Windows: %LocalAppData%\trivy (verified live with trivy 0.74 — the DB
+// Windows: %LocalAppData%\trivy (verified live with trivy 0.74 - the DB
 // lands in AppData\Local\trivy\db, NOT Roaming).
 func trivyCacheDir() string {
 	if runtime.GOOS == "windows" {
@@ -3253,6 +3247,35 @@ func extractTarGz(src, destDir string) error {
 // Skips silently on failure (agent still works without them) and only tries once per boot.
 var toolsInstalled = false
 
+// humanActionName maps an agent action code to plain words for logs.
+func humanActionName(action string) string {
+	names := map[string]string{
+		"patch_install":        "Install Windows patch",
+		"pkg_update":           "Update package",
+		"software_remove":      "Remove software",
+		"service_disable":      "Disable service",
+		"registry_set":         "Set registry value",
+		"firewall_rule":        "Apply firewall rule",
+		"config_hardening":     "Apply security hardening",
+		"script_run_sandboxed": "Run operator script",
+		"run_scan":             "Security scan",
+		"wua_update":           "Windows Update install",
+		"precheck":             "Pre-installation check",
+		"postcheck":            "Post-installation check",
+		"rollback":             "Roll back change",
+		"uninstall_agent":      "Uninstall this agent",
+		"self_update":          "Update the agent itself",
+		"system_reboot":        "Reboot the system",
+		"pip_update":           "Update Python packages",
+		"npm_update":           "Update npm packages",
+		"snapshot_create":      "Create restore point",
+	}
+	if n, ok := names[action]; ok {
+		return n
+	}
+	return action
+}
+
 func ensureTools(cfg Config) {
 	if toolsInstalled {
 		return
@@ -3260,7 +3283,7 @@ func ensureTools(cfg Config) {
 	toolsInstalled = true
 
 	goos := runtime.GOOS
-	log.Printf("ensureTools: checking trivy/osquery on %s", goos)
+	log.Printf("Checking security tools (trivy, osquery) on %s...", goos)
 
 	trivyBin := os.Getenv("VMR_TRIVY_PATH")
 	if trivyBin == "" {
@@ -3275,7 +3298,7 @@ func ensureTools(cfg Config) {
 		}
 	}
 	// findOsquery covers PATH + the MSI's non-PATH install location
-	// (C:\Program Files\osquery) + the VMR_OSQUERY_PATH override — a
+	// (C:\Program Files\osquery) + the VMR_OSQUERY_PATH override - a
 	// LookPath-only check made installed osquery invisible and triggered a
 	// redundant MSI re-download on every boot.
 	osqueryFound := findOsquery() != ""
@@ -3289,7 +3312,7 @@ func ensureTools(cfg Config) {
 		}
 	}
 	if trivyFound && osqueryFound {
-		log.Printf("ensureTools: trivy + osquery already present")
+		log.Printf("Security tools ready - trivy and osquery are installed.")
 		return
 	}
 
@@ -3299,7 +3322,7 @@ func ensureTools(cfg Config) {
 	case "windows":
 		ensureToolsWindows(trivyFound, osqueryFound)
 	default:
-		log.Printf("ensureTools: unsupported OS %s — skipping", goos)
+		log.Printf("ensureTools: unsupported OS %s - skipping", goos)
 	}
 }
 
@@ -3316,7 +3339,7 @@ func ensureToolsLinux(trivyFound, osqueryFound bool) {
 		if !isRoot && hasSudo {
 			parts = append(parts, "sudo", "-n")
 		} else if !isRoot {
-			log.Printf("ensureTools: not root and no sudo — cannot install")
+			log.Printf("ensureTools: not root and no sudo - cannot install")
 			return false
 		}
 		parts = append(parts, strings.Fields(cmdStr)...)
@@ -3375,7 +3398,7 @@ func ensureToolsLinux(trivyFound, osqueryFound bool) {
 			}
 			// Asset naming: trivy_{ver}_Linux-{64bit|ARM64}.tar.gz
 			dlURL := fmt.Sprintf("https://github.com/aquasecurity/trivy/releases/download/v%s/trivy_%s_Linux-%s.tar.gz", trivyVer, trivyVer, archStr)
-			log.Printf("ensureTools: downloading trivy from %s", dlURL)
+			log.Printf("Downloading trivy from the public source (server mirror had none)...")
 			dlCmd := fmt.Sprintf("wget -qO /tmp/trivy.tar.gz %s", dlURL)
 			extractCmd := "tar -C /usr/local/bin -xzf /tmp/trivy.tar.gz trivy"
 			chmodCmd := "chmod +x /usr/local/bin/trivy"
@@ -3429,7 +3452,7 @@ func ensureToolsLinux(trivyFound, osqueryFound bool) {
 		}
 	}
 
-	log.Printf("ensureTools: done — trivy=%v osquery=%v", trivyFound, osqueryFound)
+	log.Printf("Tool check complete: trivy=%v, osquery=%v.", trivyFound, osqueryFound)
 }
 
 // httpDownloadFile fetches url to dst (atomic via .tmp). Pure Go: pre-1803
@@ -3468,12 +3491,12 @@ func httpDownloadFile(dst, url string, timeout time.Duration) error {
 
 // msuMaxDownloadBytes caps patch-install downloads at 2GB: an MSU is far
 // smaller, so anything past this is a rogue/misconfigured server or a
-// resource-exhaustion attempt — fail instead of filling the disk / RAM.
+// resource-exhaustion attempt - fail instead of filling the disk / RAM.
 const msuMaxDownloadBytes int64 = 2 * 1024 * 1024 * 1024
 
 // downloadFileHashed fetches url to dst (atomic via .tmp) while computing
 // the SHA-256 of the transferred bytes on the fly (TeeReader into the hasher
-// — never buffers the whole body in RAM). Returns the lowercase hex digest.
+// - never buffers the whole body in RAM). Returns the lowercase hex digest.
 // The copy is capped at maxBytes: exceeding it aborts with an error, leaving
 // the temp file removed and nothing staged.
 func downloadFileHashed(dst, url string, maxBytes int64) (string, error) {
@@ -3605,8 +3628,8 @@ func ensureToolsWindows(trivyFound, osqueryFound bool) {	// winget is the primar
 			}
 		}
 	} else {
-		// No winget/choco — download Trivy + osquery directly from GitHub Releases / osquery.io
-		log.Printf("ensureTools: no winget/choco — direct download from GitHub Releases")
+		// No winget/choco - download Trivy + osquery directly from GitHub Releases / osquery.io
+		log.Printf("ensureTools: no winget/choco - direct download from GitHub Releases")
 		dataDir := os.Getenv("ProgramData") + "\\VMR"
 		_ = os.MkdirAll(dataDir, 0700)
 
@@ -3617,33 +3640,33 @@ func ensureToolsWindows(trivyFound, osqueryFound bool) {	// winget is the primar
 			}
 			trivyVer := "0.74.0"
 			dlURL := fmt.Sprintf("https://github.com/aquasecurity/trivy/releases/download/v%s/trivy_%s_Windows-%s.zip", trivyVer, trivyVer, archStr)
-			log.Printf("ensureTools: downloading trivy from %s", dlURL)
+			log.Printf("Downloading trivy from the public source (server mirror had none)...")
 			// Pure-Go download + unzip: pre-1803 Windows builds (e.g. 10240)
 			// ship neither curl.exe nor tar.exe, so shelling out fails there.
 			if derr := httpDownloadFile(dataDir+"\\trivy.zip", dlURL, 300*time.Second); derr != nil {
-				log.Printf("ensureTools: trivy download failed: %s", truncate(derr.Error(), 200))
-			} else if names, uerr := unzipFile(dataDir+"\\trivy.zip", dataDir); uerr != nil {
-				log.Printf("ensureTools: trivy unzip failed: %s", truncate(uerr.Error(), 200))
+				log.Printf("Trivy download failed: %s", truncate(derr.Error(), 200))
+			} else if _, uerr := unzipFile(dataDir+"\\trivy.zip", dataDir); uerr != nil {
+				log.Printf("Trivy package could not be unpacked: %s", truncate(uerr.Error(), 200))
 			} else {
 				os.Remove(dataDir + "\\trivy.zip")
 				// Add to PATH for this session
 				os.Setenv("PATH", os.Getenv("PATH")+";"+dataDir)
 				if _, err := exec.LookPath(dataDir + "\\trivy.exe"); err == nil {
-					log.Printf("ensureTools: trivy installed at %s\\trivy.exe (%d entries)", dataDir, len(names))
+					log.Printf("Trivy installed and ready for vulnerability scanning.")
 					trivyFound = true
 				}
 			}
 		}
 		if !osqueryFound {
 			dlURL := "https://pkg.osquery.io/windows/osquery-5.12.1.msi"
-			log.Printf("ensureTools: downloading osquery from %s", dlURL)
+			log.Printf("Downloading osquery (device inventory tool)...")
 			if derr := httpDownloadFile(dataDir+"\\osquery.msi", dlURL, 300*time.Second); derr != nil {
 				log.Printf("ensureTools: osquery download failed: %s", truncate(derr.Error(), 200))
 			} else {
 				_, c2 := runCmd(300*time.Second, "msiexec", "/i", dataDir+"\\osquery.msi", "/quiet", "/norestart")
 				if c2 == 0 {
 					if _, err := exec.LookPath("osqueryi"); err == nil {
-						log.Printf("ensureTools: osquery installed via MSI")
+						log.Printf("osquery installed - detailed device inventory enabled.")
 						osqueryFound = true
 					}
 				}
@@ -3651,16 +3674,19 @@ func ensureToolsWindows(trivyFound, osqueryFound bool) {	// winget is the primar
 		}
 	}
 
-	log.Printf("ensureTools: done — trivy=%v osquery=%v", trivyFound, osqueryFound)
+	log.Printf("Tool check complete: trivy=%v, osquery=%v.", trivyFound, osqueryFound)
 }
 
-// runAgent is the main agent loop — used by both console and Windows-service modes
+// runAgent is the main agent loop - used by both console and Windows-service modes
 func runAgent(cfg Config, deviceID string) {
-	if n := len(effectiveServers(cfg)); n > 1 {
-		log.Printf("VMR agent supervisor starting device=%s server=%s (+%d failover) data=%s os=%s", deviceID, cfg.ServerURL, n-1, cfg.DataDir, runtime.GOOS)
-	} else {
-		log.Printf("VMR agent supervisor starting device=%s server=%s data=%s os=%s", deviceID, cfg.ServerURL, cfg.DataDir, runtime.GOOS)
-	}
+	log.Printf("==============================================================")
+	log.Printf("  VMR Agent starting up")
+	log.Printf("  Host ID : %s", deviceID)
+	log.Printf("  Server  : %s%s", cfg.ServerURL, func() string { if n := len(effectiveServers(cfg)); n > 1 { return fmt.Sprintf(" (+%d backup server(s))", n-1) }; return "" }())
+	log.Printf("  Data    : %s", cfg.DataDir)
+	log.Printf("  System  : %s", runtime.GOOS)
+	log.Printf("  Log file: %s (tail it live: Get-Content <file> -Wait)", logFilePath(cfg.DataDir))
+	log.Printf("==============================================================")
 
 	// Silently install trivy/osquery before first inventory (runs in background, agent doesn't block)
 	go ensureTools(cfg)
@@ -3683,7 +3709,7 @@ func runAgent(cfg Config, deviceID string) {
 			os.Exit(1) // stale identity wiped above; supervisor restart re-enrolls
 		}
 		_ = resp.Body.Close()
-		log.Printf("inventory sent (%d bytes)", len(b))
+		log.Printf("Device inventory sent to the VMR platform (%.1f KB).", float64(len(b))/1024)
 	}
 	doInventory()
 
@@ -3705,7 +3731,7 @@ func runAgent(cfg Config, deviceID string) {
 			// fleet-wide backend restart doesn't have every agent hammering every ~5s.
 			hbFails++
 			backoff := heartbeatBackoff(hbFails)
-			log.Printf("heartbeat failed (%d consecutive) — backing off %v", hbFails, backoff+jitter)
+			log.Printf("heartbeat failed (%d consecutive) - backing off %v", hbFails, backoff+jitter)
 			time.Sleep(backoff + jitter)
 		} else {
 			hbFails = 0
@@ -3713,7 +3739,7 @@ func runAgent(cfg Config, deviceID string) {
 		}
 		select {
 		case <-scanTicker.C:
-			log.Printf("periodic scan (6h)")
+			log.Printf("Starting the scheduled security scan (every 6 hours).")
 	// Initial full scan runs CONCURRENTLY with the heartbeat loop: a trivy pass
 	// takes minutes, and blocking on it delayed command delivery (an operator
 	// Remove click sat unhandled until the scan finished).
@@ -3732,7 +3758,7 @@ func main() {
 
 	cfg := loadConfig(*cfgPath)
 	saveAgentConfigPath(*cfgPath)
-	// CLI flags override config file — allows one-liner install: vmr-agent -server URL -token TOKEN
+	// CLI flags override config file - allows one-liner install: vmr-agent -server URL -token TOKEN
 	if *serverFlag != "" {
 		cfg.ServerURL = *serverFlag
 	}
@@ -3741,7 +3767,7 @@ func main() {
 	}
 	_ = os.MkdirAll(cfg.DataDir, 0700)
 	_ = os.MkdirAll(queueDir(cfg), 0700)
-	// Persistent rolling log: <dataDir>/vmr-agent.log — stderr alone is
+	// Persistent rolling log: <dataDir>/vmr-agent.log - stderr alone is
 	// invisible under the Windows SCM, so this is the only durable record.
 	// Console mode mirrors to stderr; realtime: Get-Content -Wait -Tail 50.
 	_ = openLogFile(cfg.DataDir, true)
@@ -3771,7 +3797,7 @@ func main() {
 		if b, err := os.ReadFile(filepath.Join(cfg.DataDir, "device_id")); err == nil {
 			deviceID = string(bytes.TrimSpace(b))
 		} else if cfg.EnrollToken != "" {
-			// Auto-enroll: no device_id file but we have a token — enroll now (plug & play)
+			// Auto-enroll: no device_id file but we have a token - enroll now (plug & play)
 			log.Printf("auto-enrolling with token...")
 			var enrollErr error
 			deviceID, serverPub, _, enrollErr = enroll(cfg)
@@ -3782,7 +3808,7 @@ func main() {
 				// Never persist a stub identity and never run deaf: exit so the
 				// supervisor restarts us with backoff and retries enrollment.
 			 // (Expired token? Reinstall with a fresh one from the console.)
-				log.Printf("ERROR: enrollment failed (server unreachable or token expired?) — exiting to retry; reinstall with a fresh token if this persists")
+				log.Printf("ERROR: enrollment failed (server unreachable or token expired?) - exiting to retry; reinstall with a fresh token if this persists")
 				os.Exit(1)
 			}
 			if err := os.WriteFile(filepath.Join(cfg.DataDir, "device_id"), []byte(deviceID), 0600); err != nil {
@@ -3797,7 +3823,7 @@ func main() {
 				}
 			}
 		} else {
-			log.Printf("ERROR: no device_id and no enroll token — use -server URL -token TOKEN for auto-enroll")
+			log.Printf("ERROR: no device_id and no enroll token - use -server URL -token TOKEN for auto-enroll")
 			os.Exit(1)
 		}
 	}
