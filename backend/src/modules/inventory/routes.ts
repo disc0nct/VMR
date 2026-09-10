@@ -1403,6 +1403,127 @@ inventoryRouter.post('/:id/inventory', async (req, res) => {
   return res.status(202).json({ accepted: true, jobId });
 });
 
+// --- Posture audit ingestion (Lynis on Linux/macOS, Apotrope on Windows) ---
+// The agent provisions the auditor from the server mirror, runs it READ-ONLY
+// and pushes the machine-readable report here. We ingest scores + findings;
+// the tools' own remediation commands are never executed.
+const postureSchema = z.object({
+  tool: z.enum(['lynis', 'apotrope']),
+  toolVersion: z.string().max(64),
+  score: z.number().int().min(0).max(100),
+  grade: z.string().max(2).optional(),
+  passed: z.number().int().min(0).default(0),
+  failed: z.number().int().min(0).default(0),
+  warned: z.number().int().min(0).default(0),
+  hostname: z.string().max(128).optional(),
+  osName: z.string().max(128).optional(),
+  findings: z.array(z.object({
+    checkId: z.string().min(1).max(128),
+    title: z.string().max(512).default(''),
+    severity: z.enum(['high', 'medium', 'low', 'info']).default('medium'),
+    status: z.enum(['fail', 'warn']).default('warn'),
+    cisId: z.string().max(64).optional(),
+    detail: z.string().max(2000).optional(),
+    suggestion: z.string().max(2000).optional(),
+  })).max(500),
+});
+
+/** Posture ingestion gate: platformSetting posture_auto_audit (default ON). */
+export async function postureAutoAuditEnabled(): Promise<boolean> {
+  if (!(await isDbAvailable())) return true; // memory fallback: nothing to gate with
+  try {
+    const s = await prisma.platformSetting.findUnique({ where: { key: 'posture_auto_audit' } });
+    return s ? s.value !== 'false' : true;
+  } catch { return true; }
+}
+
+inventoryRouter.post('/:id/posture', async (req, res) => {
+  markAlive(req.params.id); // authenticated agent contact = liveness proof
+  const parsed = postureSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: parsed.error.issues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; ') });
+  if (!(await postureAutoAuditEnabled())) {
+    return res.status(409).json({ error: 'Posture auditing is disabled on the platform (posture_auto_audit=false) - report dropped', code: 'POSTURE_DISABLED' });
+  }
+  const data = parsed.data;
+  const result = await withDb<{ stored: number; auditId: string | null } | null>(async () => {
+    const dev = await prisma.device.findUnique({ where: { id: req.params.id }, select: { id: true } });
+    if (!dev) return null;
+    const audit = await prisma.postureAudit.create({
+      data: {
+        deviceId: req.params.id,
+        tool: data.tool,
+        toolVersion: data.toolVersion,
+        score: data.score,
+        grade: data.grade ?? null,
+        passedCount: data.passed,
+        failedCount: data.failed,
+        warnedCount: data.warned,
+        osName: data.osName ?? null,
+      },
+    });
+    if (data.findings.length) {
+      await prisma.postureFinding.createMany({
+        data: data.findings.map((f) => ({
+          auditId: audit.id,
+          deviceId: req.params.id,
+          tool: data.tool,
+          checkId: f.checkId,
+          title: f.title,
+          severity: f.severity,
+          status: f.status,
+          cisId: f.cisId ?? null,
+          detail: f.detail ?? null,
+          suggestion: f.suggestion ?? null,
+        })),
+      });
+    }
+    // Denormalized snapshot for devices list/detail views.
+    await prisma.device.update({
+      where: { id: req.params.id },
+      data: { postureScore: data.score, postureGrade: data.grade ?? null, postureAt: new Date() },
+    });
+    try {
+      const { appendAudit } = await import('../audit/routes.js');
+      await appendAudit({ action: 'posture.audit_ingested', targetType: 'device', targetId: req.params.id, afterJson: { tool: data.tool, version: data.toolVersion, score: data.score, grade: data.grade, findings: data.findings.length } });
+    } catch {}
+    return { stored: data.findings.length, auditId: audit.id };
+  }, async () => {
+    // Memory fallback: snapshot on the in-memory device row.
+    await ensureFallbackSeeded();
+    const d = devices.find((x: any) => x.id === req.params.id);
+    if (!d) return null;
+    d.postureScore = data.score;
+    d.postureGrade = data.grade ?? null;
+    d.postureAt = new Date().toISOString();
+    return { stored: data.findings.length, auditId: null as string | null };
+  });
+  if (result === null) return res.status(404).json({ error: 'Device not found' });
+  return res.json({ ok: true, ...result });
+});
+
+// GET latest posture audit for a device (device-detail Posture card).
+// Mounted at both /devices/:id/posture (UI, JWT-authenticated) and
+// /agents/:id/posture (agent-scope). Latest audit only - findings belong to
+// their audit and full history is retained per audit.
+inventoryRouter.get('/:id/posture', async (req, res) => {
+  const result = await withDb<any | null>(async () => {
+    const audits = await prisma.postureAudit.findMany({
+      where: { deviceId: req.params.id },
+      orderBy: { createdAt: 'desc' },
+      take: 1,
+      include: { findings: { orderBy: [{ status: 'asc' }, { checkId: 'asc' }] } },
+    });
+    return audits[0] || null;
+  }, async () => {
+    await ensureFallbackSeeded();
+    const d = devices.find((x: any) => x.id === req.params.id);
+    if (!d || d.postureScore === undefined || d.postureScore === null) return null;
+    return { tool: 'unknown', score: d.postureScore, grade: d.postureGrade, createdAt: d.postureAt, findings: [] };
+  });
+  if (!result) return res.status(404).json({ error: 'No posture audit for this device' });
+  return res.json(result);
+});
+
 // Build agent commands: dispatched remediations + requested scans
 // + agent self-update when the reporting binary hash differs from the dist
 // artifact the server would serve. The self_update command carries an

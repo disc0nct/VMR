@@ -94,7 +94,7 @@ app.get('/api/v1/health', (_req, res) => res.json({ status: 'ok' }));
 // Agent-facing paths (device identity via enroll token / device id, no user JWT):
 // agents/<id>/(heartbeat|inventory|result) — result is the agent's command-report endpoint
 // and remediations/<id>/result is its alias (agent posts there per shared protocol)
-const agentPath = /^\/api\/v1\/(agents\/[^/]+\/(heartbeat|inventory|result)|remediations\/[^/]+\/result($|\?)|enroll($|\/)|agent\/)/;
+const agentPath = /^\/api\/v1\/(agents\/[^/]+\/(heartbeat|inventory|result|posture)|remediations\/[^/]+\/result($|\?)|enroll($|\/)|agent\/)/;
 // Auth routes (login, enroll-token) are pre-auth by design:
 const authPath = /^\/api\/v1\/auth\/(login|enroll-token|enroll($|\/))/;
 const PUBLIC_READ = process.env.VMR_PUBLIC_READ === 'true'; // opt-in: GETs require auth unless explicitly enabled
@@ -212,7 +212,7 @@ app.use('/api/v1', async (req: any, res, next) => {
       } catch {}
       return next();
     }
-    const devMatch = url.match(/\/agents\/([^\/\?]+)\/(heartbeat|inventory|result)/) || url.match(/\/devices\/([^\/\?]+)\/inventory/);
+    const devMatch = url.match(/\/agents\/([^\/\?]+)\/(heartbeat|inventory|result|posture)/) || url.match(/\/devices\/([^\/\?]+)\/inventory/);
     if (devMatch) {
       const deviceId = devMatch[1];
       if (deviceId && deviceId !== 'enroll' && deviceId !== 'agent' && deviceId !== 'enroll-token') {
