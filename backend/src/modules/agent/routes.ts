@@ -580,3 +580,68 @@ agentRouter.get('/trivy/db', (_req, res) => {
 function sha256File(p: string): string {
   return crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');
 }
+
+// --- Posture auditing tools from the SERVER (air-gapped-safe) ---
+// Lynis (Linux/macOS) tarball + Apotrope (Windows) exe, mirrored by the
+// operator (agent/dist/posture/ + posture-meta.json) and served sha-pinned —
+// the same distribution model as trivy. Agents run these as READ-ONLY
+// posture auditors; only their machine-readable reports are ingested.
+// POSTURE-META CONTRACT (agent/dist/posture/posture-meta.json):
+//   {
+//     "lynis":    { "version": "3.1.7", "tarball": { "file": "lynis-3.1.7.tar.gz" } },
+//     "apotrope": { "version": "0.2.0", "exe":     { "file": "apotrope.exe" } }
+//   }
+// sha256/sizeBytes are computed server-side over the exact mirrored bytes
+// (never trusted from the meta file) — the same fail-closed model as trivy.
+const POSTURE_DIR = path.join(DIST_DIR, 'posture');
+
+function postureMeta(): Record<string, any> {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(POSTURE_DIR, 'posture-meta.json'), 'utf8'));
+  } catch { return {}; }
+}
+
+export function postureArtifact(kind: 'lynis' | 'apotrope'): { file: string; sizeBytes: number; sha256: string } | null {
+  const entry = postureMeta()?.[kind];
+  const file = kind === 'lynis' ? entry?.tarball?.file : entry?.exe?.file;
+  if (!file || typeof file !== 'string') return null;
+  // Path-traversal guard: only bare filenames inside POSTURE_DIR.
+  if (file.includes('/') || file.includes('\\') || file.includes('..')) return null;
+  const p = path.join(POSTURE_DIR, file);
+  if (!fs.existsSync(p)) return null;
+  return { file, sizeBytes: fs.statSync(p).size, sha256: sha256File(p) };
+}
+
+// GET /agent/posture/manifest — what posture tools are mirrored (and their
+// pinned digests)? Agents check this before downloading anything.
+agentRouter.get('/posture/manifest', (_req, res) => {
+  const meta = postureMeta();
+  const lynis = postureArtifact('lynis');
+  const apotrope = postureArtifact('apotrope');
+  res.json({
+    available: !!(lynis || apotrope),
+    lynis: lynis ? { ...lynis, version: meta?.lynis?.version || null } : null,
+    apotrope: apotrope ? { ...apotrope, version: meta?.apotrope?.version || null } : null,
+    source: 'server-mirror',
+  });
+});
+
+// GET /agent/posture/lynis — stream the Lynis tarball (extract on the agent).
+agentRouter.get('/posture/lynis', (_req, res) => {
+  const artifact = postureArtifact('lynis');
+  if (!artifact) return res.status(404).json({ error: 'lynis tarball not mirrored', hint: 'scripts/sync-posture.ps1' });
+  res.setHeader('Content-Type', 'application/gzip');
+  res.setHeader('X-Posture-SHA256', artifact.sha256);
+  res.setHeader('Content-Disposition', `attachment; filename="${artifact.file}"`);
+  return res.sendFile(path.join(POSTURE_DIR, artifact.file));
+});
+
+// GET /agent/posture/apotrope — stream the Apotrope exe.
+agentRouter.get('/posture/apotrope', (_req, res) => {
+  const artifact = postureArtifact('apotrope');
+  if (!artifact) return res.status(404).json({ error: 'apotrope exe not mirrored', hint: 'scripts/sync-posture.ps1' });
+  res.setHeader('Content-Type', 'application/octet-stream');
+  res.setHeader('X-Posture-SHA256', artifact.sha256);
+  res.setHeader('Content-Disposition', `attachment; filename="${artifact.file}"`);
+  return res.sendFile(path.join(POSTURE_DIR, artifact.file));
+});

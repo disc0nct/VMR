@@ -142,3 +142,64 @@ describe("GET /api/v1/agent/msu/:kb (KB catalog)", () => {
     }
   });
 });
+
+describe("GET /api/v1/agent/posture/* (Lynis + Apotrope mirror)", () => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const distDir = path.resolve(path.dirname(require("node:url").fileURLToPath(import.meta.url)), "../../../..", "agent", "dist");
+  const postureDir = path.join(distDir, "posture");
+  const metaPath = path.join(postureDir, "posture-meta.json");
+
+  it("manifest lists mirrored lynis + apotrope with server-computed sha256 + versions", async () => {
+    // Requires the operator-staged mirror (agent/dist/posture/) — skipped
+    // on bare checkouts without it.
+    if (!fs.existsSync(path.join(postureDir, "lynis-3.1.7.tar.gz"))) return;
+    const r = await request(app).get("/api/v1/agent/posture/manifest");
+    expect(r.status).toBe(200);
+    expect(r.body.available).toBe(true);
+    expect(r.body.lynis.version).toBe("3.1.7");
+    expect(r.body.lynis.file).toBe("lynis-3.1.7.tar.gz");
+    expect(r.body.lynis.sha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(r.body.lynis.sizeBytes).toBeGreaterThan(0);
+    expect(r.body.apotrope.version).toBe("0.2.0");
+    expect(r.body.apotrope.file).toBe("apotrope.exe");
+    expect(r.body.apotrope.sha256).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it("serves the lynis tarball + apotrope exe with pinned-hash headers", async () => {
+    if (!fs.existsSync(path.join(postureDir, "lynis-3.1.7.tar.gz"))) return;
+    const rl = await request(app).get("/api/v1/agent/posture/lynis");
+    expect(rl.status).toBe(200);
+    expect(rl.headers["x-posture-sha256"]).toMatch(/^[0-9a-f]{64}$/);
+    const ra = await request(app).get("/api/v1/agent/posture/apotrope");
+    expect(ra.status).toBe(200);
+    expect(ra.headers["x-posture-sha256"]).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it("404s with the staging hint when nothing is mirrored", async () => {
+    const realMeta = fs.existsSync(metaPath) ? fs.readFileSync(metaPath, "utf8") : null;
+    fs.writeFileSync(metaPath, JSON.stringify({ lynis: { version: "9", tarball: { file: "no-such-file.tar.gz" } } }));
+    try {
+      const r = await request(app).get("/api/v1/agent/posture/lynis");
+      expect(r.status).toBe(404);
+      expect(r.body.error).toContain("not mirrored");
+      expect(r.body.hint).toContain("sync-posture");
+    } finally {
+      if (realMeta !== null) fs.writeFileSync(metaPath, realMeta);
+      else fs.rmSync(metaPath, { force: true });
+    }
+  });
+
+  it("path-traversal guard: meta entries cannot escape the posture dir", async () => {
+    const realMeta = fs.existsSync(metaPath) ? fs.readFileSync(metaPath, "utf8") : null;
+    fs.writeFileSync(metaPath, JSON.stringify({ apotrope: { version: "0", exe: { file: "../trivy/trivy-db.tar.gz" } } }));
+    try {
+      const r = await request(app).get("/api/v1/agent/posture/manifest");
+      expect(r.status).toBe(200);
+      expect(r.body.apotrope).toBeNull();
+    } finally {
+      if (realMeta !== null) fs.writeFileSync(metaPath, realMeta);
+      else fs.rmSync(metaPath, { force: true });
+    }
+  });
+});
