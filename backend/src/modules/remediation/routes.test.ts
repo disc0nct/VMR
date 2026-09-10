@@ -255,10 +255,24 @@ describe("POST /api/v1/remediations/:id/reject", () => {
       const viewer = await request(app).post(`/api/v1/remediations/${task.id}/reject`)
         .set("Authorization", bearer("Viewer")).send({ reason: "not needed on this host" });
       expect([401, 403]).toContain(viewer.status);
-      // Reject from non-pending -> 409 (transition first)
+      // Reject from approved-but-never-dispatched (scheduled, no windowId/result)
+      // is safe -> 200 (gate-blocked probes can be cleaned up)
       const approveFirst = await request(app).post(`/api/v1/remediations/${task.id}/approve`).set("Authorization", op()).send({});
       expect(approveFirst.status).toBe(200);
-      const late = await request(app).post(`/api/v1/remediations/${task.id}/reject`).set("Authorization", op()).send({ reason: "too late" });
+      const early = await request(app).post(`/api/v1/remediations/${task.id}/reject`).set("Authorization", op()).send({ reason: "gate blocked, cleaning up" });
+      expect(early.status).toBe(200);
+      expect(early.body.task.status).toBe("rejected");
+      // A scheduled task that WAS dispatched (windowId + dispatchedAt) still refuses -> 409
+      const t1b = await request(app).post("/api/v1/remediations")
+        .set("Authorization", op()).set("Idempotency-Key", "rejb-" + uid())
+        .send({ deviceId: dev.id, action: "pkg_update", params: { pkg: "openssl" } });
+      expect(t1b.status).toBe(201);
+      await request(app).post(`/api/v1/remediations/${t1b.body.task.id}/approve`).set("Authorization", op()).send({});
+      await prisma.remediationTask.update({
+        where: { id: t1b.body.task.id },
+        data: { windowId: "immediate", resultJson: JSON.stringify({ dispatchedAt: new Date().toISOString() }) },
+      });
+      const late = await request(app).post(`/api/v1/remediations/${t1b.body.task.id}/reject`).set("Authorization", op()).send({ reason: "too late" });
       expect(late.status).toBe(409);
       // Second task: happy path
       const t2 = await request(app).post("/api/v1/remediations")
@@ -337,8 +351,13 @@ describe("POST /api/v1/remediations/bulk (optimized batch ops)", () => {
       const t1 = await prisma.remediationTask.findUnique({ where: { id: m1.task.id } });
       expect((t1 as any).status).toBe("rejected");
       expect((t1 as any).resultJson?.rejectedReason || JSON.parse((t1 as any).resultJson || "{}").rejectedReason).toBe("Bulk rejection: superseded by CW-42");
-      // approve m3 -> scheduled (live) -> bulk delete must refuse it, delete the two rejected
+      // approve m3 -> scheduled but DISPATCHED (windowId + dispatchedAt) -> bulk
+      // delete must refuse it, delete the two rejected
       await request(app).post(`/api/v1/remediations/${m3.task.id}/approve`).set("Authorization", op()).send({});
+      await prisma.remediationTask.update({
+        where: { id: m3.task.id },
+        data: { windowId: "immediate", resultJson: JSON.stringify({ dispatchedAt: new Date().toISOString() }) },
+      });
       const del = await request(app).post("/api/v1/remediations/bulk").set("Authorization", op())
         .send({ ids: [m1.task.id, m2.task.id, m3.task.id], action: "delete" });
       expect(del.status).toBe(200);

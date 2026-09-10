@@ -87,13 +87,32 @@ export function stdoutAssertsFixedVersion(stdout: string, fixedVersion: string |
 }
 
 // Agent tool-missing signals: "winget: command not found" (bash),
-// "'winget' is not recognized as an internal or external command" (cmd).
+// "'winget' is not recognized as an internal or external command" (cmd),
+// "No such file or directory" for the manager binary (posix exec miss),
+// and exit 127 (handled by the caller via exit code, documented here).
 // Whitespace/punctuation-insensitive so both spellings match the documented
 // /commandnotfound|not recognized/i contract.
+const TOOL_MISSING_MANAGERS = ['winget','choco','dism','apt','dpkg','yum','dnf','rpm','zypper','pacman','pip','pip3','npm','python','python3','wusa'];
 export function stdoutIndicatesMissingTool(stdout: string): boolean {
   if (!stdout || typeof stdout !== 'string') return false;
-  const norm = stdout.toLowerCase().replace(/[\s_\-]+/g, '');
-  return norm.includes('commandnotfound') || norm.includes('notrecognized');
+  const lower = stdout.toLowerCase();
+  const norm = lower.replace(/[\s_\-]+/g, '');
+  if (norm.includes('commandnotfound') || norm.includes('notrecognized')) return true;
+  // "is not recognized as an internal or external command" is covered above
+  // via notreconized, but keep an explicit case-insensitive substring check
+  // for readability / future norm changes.
+  if (lower.includes('is not recognized as an internal or external command')) return true;
+  if (lower.includes('command not found')) return true;
+  // POSIX exec miss: "No such file or directory" naming the manager binary.
+  // Require a manager token to avoid flagging unrelated missing data files.
+  if (lower.includes('no such file or directory')) {
+    if (TOOL_MISSING_MANAGERS.some((m) => lower.includes(m))) return true;
+  }
+  return false;
+}
+
+export function isToolMissingExit(exitCode: unknown): boolean {
+  return typeof exitCode === 'number' && Number.isFinite(exitCode) && exitCode === 127;
 }
 
 // Lifecycle-detector finding: the EOL- CVE prefix OR a lifecycle verdict in
@@ -302,7 +321,7 @@ export async function autoVerifySuccessTasks(deviceId: string): Promise<number> 
         });
         try {
           const a: any = await import('../modules/audit/routes.js');
-          await a.appendAudit({ action: 'remediation.needs_attention', targetType: 'remediation', targetId: t.id, afterJson: { reason: 'verify_inconclusive', attempts, cve: parsed?.verification?.cve } });
+          await a.appendAudit({ action: 'remediation.needs_attention', targetType: 'remediation', targetId: t.id, afterJson: { reason: 'verify_inconclusive', attempts, cve: parsed?.verification?.cve, taskId: t.id, deviceId: (t as any).deviceId } });
         } catch {}
         continue;
       }

@@ -229,6 +229,33 @@ export default function RemediationsPage() {
     return m;
   }, [findings]);
 
+  // Needs-attention join: the digest rolls up remediation.needs_attention
+  // audit events ({taskId, reason, cve}) for the last 24h; a backend
+  // workstream may also stamp an attention reason onto the task itself.
+  // Either source renders a chip — absent fields skip silently, never break.
+  const attentionByTask = useMemo(() => {
+    const m = new Map<string, any>();
+    for (const n of digest?.needsAttention || []) {
+      if (n && n.taskId) m.set(String(n.taskId), n);
+    }
+    return m;
+  }, [digest]);
+  function attentionOf(t: any): string | null {
+    const direct = t?.attentionReason || t?.attention_reason || t?.needsAttentionReason ||
+      (typeof t?.needsAttention === "string" ? t.needsAttention : t?.needsAttention?.reason) ||
+      (typeof t?.attention === "string" ? t.attention : t?.attention?.reason);
+    if (typeof direct === "string" && direct.trim()) return direct.trim();
+    if (t?.needsAttention === true || t?.attention === true) {
+      const hit = attentionByTask.get(String(t?.id));
+      if (hit && typeof hit.reason === "string" && hit.reason.trim()) return hit.reason.trim();
+      return "needs review";
+    }
+    const hit = attentionByTask.get(String(t?.id));
+    if (hit && typeof hit.reason === "string" && hit.reason.trim()) return hit.reason.trim();
+    if (hit) return "needs review";
+    return null;
+  }
+
   const filtered = statusFilter === "All" ? tasks : tasks.filter(t => t.status === statusFilter);
   const sorted = useMemo(() => {
     if (!sortDescriptor) return filtered;
@@ -376,8 +403,14 @@ export default function RemediationsPage() {
 
   // Turn the server's verification evidence object into one plain-English
   // sentence (+ whether it passed), covering every shape the verify route emits:
-  // version-compare, software-removed, no-finding, finding-missing, fallback.
-  function humanVerification(v: any): { text: string; ok: boolean | null } | null {
+  // version-compare, software-removed, package-absence, agent-attestation,
+  // no-finding, finding-missing, rescan, fallback.
+  // "software-removed" only describes software_remove tasks — for install /
+  // update tasks the same absence check is a package-absence probe, so those
+  // render the honest "package-absent (installed …)" label with whatever
+  // installed-version detail the payload carries (live E2E: install-task
+  // chips reading "software-removed" confused operators).
+  function humanVerification(v: any, action?: string): { text: string; ok: boolean | null } | null {
     if (!v || typeof v !== "object") return null;
     switch (v.method) {
       case "version-compare": {
@@ -386,11 +419,20 @@ export default function RemediationsPage() {
           ? { ok: true, text: `Verified fixed — installed ${v.installedVersion} meets or exceeds the required ${v.targetVersion}.` }
           : { ok: false, text: `Not fixed — installed ${v.installedVersion} is still older than the required ${v.targetVersion}. The command ran, but the host's package manager had no newer build of this package (kernel CVEs on Ubuntu ship as new versioned packages, not same-name upgrades).` };
       }
+      case "package-absence":
       case "software-removed": {
         const name = v.evidenceSoftwareName || v.searchedPkg || "the package";
+        const installed = v.installedVersion ? ` (installed ${v.installedVersion})` : "";
+        const removed = v.method === "software-removed" && action === "software_remove";
         return v.softwareMissing
-          ? { ok: true, text: `Verified fixed — ${name} is no longer installed on the host.` }
-          : { ok: false, text: `Not fixed — ${name} is still installed on the host.` };
+          ? removed
+            ? { ok: true, text: `Verified fixed — ${name} was removed from the host.` }
+            : { ok: true, text: `Verified fixed — package-absent: ${name} is not installed on the host${installed}.` }
+          : { ok: false, text: `Not fixed — ${name} is still installed on the host${installed}.` };
+      }
+      case "agent-attestation": {
+        const ok = typeof v.verified === "boolean" ? v.verified : null;
+        return { ok, text: "Agent attested a state change (before/after fingerprints differ) — no package version on record to compare." };
       }
       case "no-finding":
         return { ok: null, text: "No finding is linked to this task, so there was nothing to re-check on the host." };
@@ -629,6 +671,15 @@ export default function RemediationsPage() {
                       ) : (
                         <Chip color={chipColor} variant="soft" size="sm" className="font-mono text-2xs">{chipLabel}</Chip>
                       );
+                      // Needs-attention flag (digest join or task-level reason):
+                      // warning chip with the reason on hover; null when absent.
+                      const attentionReason = attentionOf(t);
+                      const attentionChip = attentionReason ? (
+                        <Tooltip>
+                          <Tooltip.Trigger><span className="inline-flex"><Chip color="warning" variant="soft" size="sm" className="font-mono text-2xs">Needs attention</Chip></span></Tooltip.Trigger>
+                          <Tooltip.Content>{attentionReason}</Tooltip.Content>
+                        </Tooltip>
+                      ) : null;
                       const rows = [
                         <Table.Row key={t.id} id={t.id} className={`hover:bg-surface-hover ${selected.has(t.id) ? "bg-accent/5" : ""}`}>
                           <Table.Cell><Checkbox slot="selection" aria-label={`Select task ${t.id}`}>
@@ -636,9 +687,10 @@ export default function RemediationsPage() {
                           </Checkbox></Table.Cell>
                           <Table.Cell>
                             {(t.status === "dispatched" || t.status === "executing") ? (
-                              <span className="flex items-center gap-1.5">
+                              <span className="flex items-center gap-1.5 flex-wrap">
                                 <Spinner size="sm" color="current" />
                                 <span className="mono text-2xs text-text-secondary">{t.status === "dispatched" ? "Dispatched…" : "Executing…"}</span>
+                                {attentionChip}
                                 {hasResult && (
                                   <Tooltip>
                                     <Tooltip.Trigger>
@@ -649,8 +701,9 @@ export default function RemediationsPage() {
                                 )}
                               </span>
                             ) : hasResult ? (
-                              <span className="flex items-center gap-1.5">
+                              <span className="flex items-center gap-1.5 flex-wrap">
                                 {statusChip}
+                                {attentionChip}
                                 <Tooltip>
                                   <Tooltip.Trigger>
                                     <HeroButton isIconOnly variant="ghost" size="sm" aria-label="Toggle details" onPress={() => setExpanded(open ? null : t.id)}>{open ? "▾" : "▸"}</HeroButton>
@@ -659,7 +712,10 @@ export default function RemediationsPage() {
                                 </Tooltip>
                               </span>
                             ) : (
-                              statusChip
+                              <span className="flex items-center gap-1.5 flex-wrap">
+                                {statusChip}
+                                {attentionChip}
+                              </span>
                             )}
                           </Table.Cell>
                           <Table.Cell className="mono text-xs text-text-primary">{t.action.replace(/_/g, " ")}</Table.Cell>
@@ -792,7 +848,7 @@ export default function RemediationsPage() {
                       ];
                       if (open && hasResult && rj) {
                         rows.push((() => {
-                          const ver = humanVerification(rj.verification);
+                          const ver = humanVerification(rj.verification, t.action);
                           const cmdOk = rj.exitCode === 0;
                           const summary = ver?.ok === false
                             ? "The command ran on the host, but verification found the vulnerability is still there — the finding stays open."

@@ -107,6 +107,48 @@ vulnRouter.get('/', async (req, res) => {
     const m = qText.match(/^\s*pkg:\s*(\S+)\s*$/i);
     if (m) { pkgExact = m[1].toLowerCase(); qText = null; }
   }
+  // KB reverse search: `q=KBnnnnn` (or bare digits) resolves KB→CVE(s) via
+  // fixedVersion/evidence/catalog data and returns linked findings plus a
+  // backward-compatible `kbHint: { kb, cves }` object. Previously returned 0.
+  let kbDigits: string | null = null;
+  let kbCanonical: string | null = null;
+  if (qText && !pkgExact) {
+    const km = String(qText).trim().match(/^(?:kb)?(\d{6,8})$/i);
+    if (km) {
+      kbDigits = km[1];
+      kbCanonical = 'KB' + kbDigits;
+      // KB queries use the dedicated path below; clear the generic substring
+      // search so it does not also run.
+      qText = null;
+    }
+  }
+
+  // Resolve KB→CVE(s) from existing data: vulnerabilities whose fixedVersion
+  // names the KB or whose description cites it, plus findings whose evidence
+  // carries the KB (missingKb / os evidence). Pure lookup, exported for tests.
+  async function resolveKbCves(kbNum: string, kbKb: string): Promise<string[]> {
+    const set = new Set<string>();
+    try {
+      const vulns: any[] = await prisma.vulnerability.findMany({
+        where: { OR: [{ fixedVersion: { contains: kbNum } }, { description: { contains: kbKb } }] },
+        select: { cveId: true },
+        take: 200,
+      });
+      for (const v of vulns) if (v?.cveId) set.add(String(v.cveId).toUpperCase());
+    } catch {}
+    try {
+      const evRows: any[] = await prisma.finding.findMany({
+        where: { OR: [{ evidenceJson: { contains: kbNum } }, { evidenceJson: { contains: kbKb } }] },
+        select: { vulnerability: { select: { cveId: true } } },
+        take: 500,
+      });
+      for (const r of evRows) {
+        const c = (r as any)?.vulnerability?.cveId;
+        if (c) set.add(String(c).toUpperCase());
+      }
+    } catch {}
+    return [...set].sort();
+  }
   // --- Pagination (audit fix 2a: this list was unbounded) ---
   // ?limit (default 500, max 1000) + ?offset. The default is generous because
   // the dashboard/findings/eol UIs fetch WITHOUT limit and do client-side
@@ -190,7 +232,24 @@ vulnRouter.get('/', async (req, res) => {
       if (excluded.size) vulnCond.cveId = { notIn: [...excluded] };
     }
     if (Object.keys(vulnCond).length) where.vulnerability = vulnCond;
-    if (pkgExact) {
+    let kbHint: { kb: string; cves: string[] } | null = null;
+    if (kbDigits && kbCanonical) {
+      // KB reverse search: resolve KB→CVE(s) first (for the hint), then match
+      // linked findings: vuln fixedVersion/description cites the KB, evidence
+      // carries the KB (missingKb / os evidence), or the vuln is in the
+      // resolved CVE set. Composes with deviceId/severity/kev/group filters
+      // above (AND), like every other qualifier.
+      const kbCves = await resolveKbCves(kbDigits, kbCanonical);
+      kbHint = { kb: kbCanonical, cves: kbCves };
+      const kbOr: any[] = [
+        { evidenceJson: { contains: kbDigits } },
+        { evidenceJson: { contains: kbCanonical } },
+        { vulnerability: { fixedVersion: { contains: kbDigits } } },
+        { vulnerability: { description: { contains: kbCanonical } } },
+      ];
+      if (kbCves.length) kbOr.push({ vulnerability: { cveId: { in: kbCves } } });
+      where.OR = kbOr;
+    } else if (pkgExact) {
       where.OR = [
         { vulnerability: { aliases: { contains: pkgExact } } },
         { evidenceJson: { contains: pkgExact } },
@@ -265,7 +324,7 @@ vulnRouter.get('/', async (req, res) => {
       prisma.finding.count({ where: { slaDue: { lt: new Date() } } }),
     ]);
     const stats = { total: statsTotal, kevCount, critical: criticalCount, overdue: overdueCount };
-    return { findings: page, total, limit, offset, stats, source: 'db' };
+    return kbHint ? { findings: page, total, limit, offset, stats, source: 'db', kbHint } : { findings: page, total, limit, offset, stats, source: 'db' };
   }, async () => {
     let filtered = [...findings].map((f: any) => ({ ...f, hostname: f.device?.hostname || f.deviceId, description: f.vulnerability?.description || '' }));
     if (deviceId) filtered = filtered.filter(f => f.deviceId === deviceId);
@@ -308,6 +367,32 @@ vulnRouter.get('/', async (req, res) => {
       }
       filtered = filtered.filter(f => f.status !== 'dismissed');
     }
+    let kbHintMem: { kb: string; cves: string[] } | null = null;
+    if (kbDigits && kbCanonical) {
+      // Memory fallback mirror of the SQL KB path: fixedVersion/description
+      // cites plus evidence carries, resolved to a CVE set for the hint.
+      const cveSet = new Set<string>();
+      for (const f of filtered) {
+        const cve = String((f as any).vulnerability?.cveId || '').toUpperCase();
+        const fixed = String((f as any).vulnerability?.fixedVersion || '');
+        const desc = String((f as any).vulnerability?.description || '');
+        const evStr = JSON.stringify((f as any).evidenceJson || '');
+        if (fixed.includes(kbDigits) || desc.toLowerCase().includes(kbCanonical.toLowerCase()) || evStr.includes(kbDigits) || evStr.toLowerCase().includes(kbCanonical.toLowerCase())) {
+          if (cve) cveSet.add(cve);
+        }
+      }
+      const cves = [...cveSet].sort();
+      kbHintMem = { kb: kbCanonical, cves };
+      const dl = kbDigits.toLowerCase();
+      const kl = kbCanonical.toLowerCase();
+      filtered = filtered.filter((f: any) => {
+        if (cves.length && cves.includes(String(f.vulnerability?.cveId || '').toUpperCase())) return true;
+        if (String(f.vulnerability?.fixedVersion || '').includes(kbDigits!)) return true;
+        if (String(f.vulnerability?.description || '').toLowerCase().includes(kl)) return true;
+        const evStr = JSON.stringify(f.evidenceJson || '').toLowerCase();
+        return evStr.includes(dl) || evStr.includes(kl);
+      });
+    }
     if (qText) {
       const qq = String(qText).toLowerCase();
       filtered = filtered.filter(f => String(f.vulnerability.cveId).toLowerCase().includes(qq) || String(f.vulnerability.description || '').toLowerCase().includes(qq) || String(f.vulnerability.aliases || '').toLowerCase().includes(qq)
@@ -343,7 +428,7 @@ vulnRouter.get('/', async (req, res) => {
       critical: findings.filter(f => f.riskScore >= 90).length,
       overdue: findings.filter(f => new Date(f.slaDue) < new Date()).length,
     };
-    return { findings: page, total, limit, offset, stats, source: 'fallback' };
+    return kbHintMem ? { findings: page, total, limit, offset, stats, source: 'fallback', kbHint: kbHintMem } : { findings: page, total, limit, offset, stats, source: 'fallback' };
   });
   res.json(result);
 });

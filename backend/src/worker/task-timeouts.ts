@@ -119,7 +119,7 @@ export async function sweepTimedOutTasks(now: number = Date.now()): Promise<Swee
       out.parked++;
       try {
         const a: any = await import('../modules/audit/routes.js');
-        await a.appendAudit({ action: 'remediation.needs_attention', targetType: 'remediation', targetId: t.id, afterJson: { deviceId: t.deviceId, action: t.action, retriesExhausted: MAX_AUTO_RETRIES, classification: classification.errorClass } });
+        await a.appendAudit({ action: 'remediation.needs_attention', targetType: 'remediation', targetId: t.id, afterJson: { deviceId: t.deviceId, action: t.action, retriesExhausted: MAX_AUTO_RETRIES, classification: classification.errorClass, reason: 'retries exhausted', taskId: t.id } });
       } catch {}
     }
   }

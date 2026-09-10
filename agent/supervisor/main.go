@@ -25,6 +25,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -387,6 +388,21 @@ func tamperCheck() {
 
 // run real commands with output capture and timeout
 func runCmd(timeout time.Duration, name string, args ...string) (string, int) {
+	return runCmdFull(timeout, true, name, args...)
+}
+
+// runTrivyCmd runs a scanner command WITHOUT the installer tool-missing
+// coercion. The coercion pattern-matches output for "command not found" /
+// "not recognized" prose - which trivy's result JSON legitimately contains
+// inside CVE titles and descriptions (live: an exit-0 scan over a rootfs
+// whose CVE set included such phrasing was coerced to exit 127 and the
+// whole scan was discarded as "could not complete"). Scanner output is
+// never a command-not-found verdict; pass it through untouched.
+func runTrivyCmd(timeout time.Duration, name string, args ...string) (string, int) {
+	return runCmdFull(timeout, false, name, args...)
+}
+
+func runCmdFull(timeout time.Duration, coerceInstallerToolMissing bool, name string, args ...string) (string, int) {
 	cmd := exec.Command(name, args...)
 	var out bytes.Buffer
 	cmd.Stdout = &out
@@ -399,13 +415,24 @@ func runCmd(timeout time.Duration, name string, args ...string) (string, int) {
 	select {
 	case <-done:
 		code := cmd.ProcessState.ExitCode()
+		if !coerceInstallerToolMissing {
+			return out.String(), code
+		}
 		// Tool-missing normalizer (live E2E: winget's CommandNotFoundException
 		// arrived with exit 0 via the powershell wrapper and was recorded as a
 		// false "success"). An exit-0 result whose output proves the installer
 		// binary never ran becomes exit 127 with a clear marker — the server
 		// coerces any stragglers via its own stdout guard as belt-and-braces.
+		// The TOOL_MISSING line is the machine-readable contract; the [vmr]
+		// line keeps the human-readable history.
 		if code == 0 && toolMissingInOutput(out.String()) {
-			return out.String() + "\n[vmr] installer command not found — coercing exit 0 -> 127", 127
+			return out.String() + "\n[vmr] installer command not found — coercing exit 0 -> 127\nTOOL_MISSING: installer command not found (see output)", 127
+		}
+		// Even when the wrapper propagates a non-zero exit, the raw shell
+		// prose ("not recognized", "command not found") is not machine
+		// readable — append the marker so the server guard classifies it.
+		if code != 0 && toolMissingInOutput(out.String()) && !strings.Contains(out.String(), "TOOL_MISSING:") {
+			return out.String() + "\nTOOL_MISSING: installer command not found (see output)", code
 		}
 		return out.String(), code
 	case <-time.After(timeout):
@@ -423,6 +450,48 @@ func toolMissingInOutput(out string) bool {
 		norm = strings.ReplaceAll(norm, sep, "")
 	}
 	return strings.Contains(norm, "commandnotfound") || strings.Contains(norm, "notrecognized")
+}
+
+// toolMissingResult builds the honest TOOL_MISSING response for a dispatched
+// action whose package-manager binary is absent. Non-zero exit (127, the
+// conventional "command not found") plus a `TOOL_MISSING: <tool> not found`
+// marker line so the server guard can classify it without scraping shell
+// prose. Pure helper so it is unit-testable. Go 1.20-compatible.
+func toolMissingResult(tool string) (string, int) {
+	tool = strings.TrimSpace(tool)
+	if tool == "" {
+		tool = "package-manager"
+	}
+	return fmt.Sprintf("TOOL_MISSING: %s not found", tool), 127
+}
+
+// selectWindowsPkgManager picks the Windows installer backend from probe
+// results: winget preferred, choco fallback, "" when neither exists.
+// Pure helper so it is unit-testable.
+func selectWindowsPkgManager(hasWinget, hasChoco bool) string {
+	if hasWinget {
+		return "winget"
+	}
+	if hasChoco {
+		return "choco"
+	}
+	return ""
+}
+
+// selectLinuxPkgManager picks the Linux installer backend from probe
+// results: apt-get preferred, then dnf, then yum, "" when none exists.
+// Pure helper so it is unit-testable.
+func selectLinuxPkgManager(hasApt, hasDnf, hasYum bool) string {
+	if hasApt {
+		return "apt-get"
+	}
+	if hasDnf {
+		return "dnf"
+	}
+	if hasYum {
+		return "yum"
+	}
+	return ""
 }
 
 // --- Trivy scan (optional; graceful when binary absent) ---
@@ -463,26 +532,33 @@ func runTrivy(cfg Config) []map[string]interface{} {
 	// (proven live: Django/requests/urllib3 installed on Lubuntu produced zero
 	// findings under `fs` and full CVE lists under `rootfs`). `rootfs` analyzes
 	// installed packages the same way image scanning does.
-	runRootfs := func(extra ...string) (string, int) {
+	rootfsArgs := func(extra ...string) []string {
 		args := append([]string{"rootfs", "--format", "json", "--scanners", "vuln", "--quiet"}, extra...)
-		return runCmd(20*time.Minute, trivyBin, append(args, root)...)
+		return append(args, root)
 	}
-	out, code := runRootfs()
+	// Scans NEVER update the DB from the internet by default: the vulnerability
+	// DB is seeded at install and refreshed from the VMR server's auto-updating
+	// mirror (ensureTrivyDBFresh, runs before every scheduled scan). Trivy's
+	// native update-then-scan made the whole scan fail on slow/offline links
+	// (live: rootfs exited 1 -> fs fallback also exited 1 -> two ~20-minute
+	// wasted attempts before the cached-DB retry); a server-mirrored DB makes
+	// per-scan internet refresh redundant.
+	out, code := runTrivyCmd(20*time.Minute, trivyBin, rootfsArgs("--skip-db-update")...)
 	if code != 0 {
+		log.Printf("trivy rootfs (cached DB) exited %d: %s", code, failReason(out))
 		// Ancient trivy without the rootfs subcommand - degrade to fs so the
 		// dpkg/lockfile level keeps working instead of losing scans entirely.
-		log.Printf("trivy rootfs exited %d, falling back to fs mode", code)
-		out, code = runCmd(20*time.Minute, trivyBin, "fs", "--format", "json", "--scanners", "vuln", "--quiet", root)
+		log.Printf("Retrying in fs mode (cached DB).")
+		out, code = runTrivyCmd(20*time.Minute, trivyBin, "fs", "--format", "json", "--scanners", "vuln", "--quiet", "--skip-db-update", root)
 	}
 	if code != 0 {
-		// DB refresh often fails on slow/offline networks (mirror unreachable) while a
-		// perfectly good cached DB sits on disk. A slightly stale DB beats no scan
-		// (air-gapped installs depend on this) - retry with the cache only.
-		log.Printf("trivy full scan exited %d, retrying with cached DB (--skip-db-update)", code)
-		out, code = runRootfs("--skip-db-update")
+		// Last resort: no usable cached DB (fresh install with no seed) and
+		// the host does have internet - let trivy bootstrap the DB itself.
+		log.Printf("Cached DB unusable (%s) - retrying with a fresh database download (last resort).", failReason(out))
+		out, code = runTrivyCmd(20*time.Minute, trivyBin, rootfsArgs()...)
 	}
 	if code != 0 {
-		log.Printf("trivy scan could not complete (exit code %d) - will retry on the next scan.", code)
+		log.Printf("trivy scan could not complete (exit code %d): %s - will retry on the next scan.", code, failReason(out))
 		return nil
 	}
 	var parsed struct {
@@ -525,6 +601,39 @@ func runTrivy(cfg Config) []map[string]interface{} {
 	}
 	log.Printf("trivy: %d vulnerabilities detected", len(vulns))
 	return vulns
+}
+
+// failReason extracts a short, printable reason from a failed command's
+// output (last non-empty line) for scan-failure log lines. Non-ASCII is
+// dropped (Windows consoles render UTF-8 as mojibake) and the result is
+// capped. Pure helper, unit-tested.
+func failReason(out string) string {
+	out = strings.TrimSpace(out)
+	if out == "" {
+		return "no output"
+	}
+	lines := strings.Split(out, "\n")
+	reason := ""
+	for i := len(lines) - 1; i >= 0; i-- {
+		if s := strings.TrimSpace(lines[i]); s != "" {
+			reason = s
+			break
+		}
+	}
+	var b strings.Builder
+	for _, r := range reason {
+		if r >= 32 && r < 127 {
+			b.WriteRune(r)
+		}
+	}
+	s := b.String()
+	if len(s) > 160 {
+		s = s[:160] + "..."
+	}
+	if s == "" {
+		return "no printable output"
+	}
+	return s
 }
 
 // --- CISA KEV cache (offline-first) ---
@@ -646,28 +755,134 @@ func osqueryWindowsCandidates(programFiles string) []string {
 	}
 }
 
+// parseOsqueryVersion extracts a version token from `osqueryi --version`
+// output ("osqueryi version 5.12.1" -> "5.12.1"). Returns "" when no
+// version-like token is found. Pure helper so it is unit-testable.
+func parseOsqueryVersion(out string) string {
+	for _, f := range strings.Fields(out) {
+		t := strings.Trim(f, "v(),;\"'")
+		if t == "" {
+			continue
+		}
+		dots := 0
+		digits := 0
+		ok := true
+		for _, c := range t {
+			if c >= '0' && c <= '9' {
+				digits++
+			} else if c == '.' {
+				dots++
+			} else {
+				ok = false
+				break
+			}
+		}
+		if ok && digits > 0 && dots > 0 {
+			return t
+		}
+	}
+	return ""
+}
+
+// osqueryVersionString resolves the installed osquery version for
+// observability (fail-soft: "unknown" when the binary refuses --version).
+// Win7/Go1.20-safe: plain exec, no newer stdlib.
+func osqueryVersionString(bin string) string {
+	if strings.TrimSpace(bin) == "" {
+		return "unknown"
+	}
+	out, code := runCmd(10*time.Second, bin, "--version")
+	if v := parseOsqueryVersion(out); v != "" && code == 0 {
+		return v
+	}
+	if t := strings.TrimSpace(out); t != "" && code == 0 {
+		if len(t) > 64 {
+			t = t[:64]
+		}
+		return t
+	}
+	return "unknown"
+}
+
+// enrichOsquerySoftwareRows ensures osquery software rows carry arch/vendor
+// completeness like the native collectors (arch defaults to host-normal
+// form, never empty; vendor defaults to "osquery"). Mutates arr in place.
+func enrichOsquerySoftwareRows(arr []map[string]interface{}) {
+	arch := mapArch(runtime.GOARCH)
+	if strings.TrimSpace(arch) == "" {
+		arch = "unknown"
+	}
+	for _, r := range arr {
+		if r == nil {
+			continue
+		}
+		if v, ok := r["arch"].(string); !ok || strings.TrimSpace(v) == "" {
+			r["arch"] = arch
+		}
+		if v, ok := r["vendor"].(string); !ok || strings.TrimSpace(v) == "" {
+			r["vendor"] = "osquery"
+		}
+	}
+}
+
 func runOsquery() (map[string]interface{}, bool) {
 	bin := findOsquery()
 	if bin == "" {
 		log.Printf("osquery not installed yet - device details will be basic until it is set up.")
 		return nil, false
 	}
-	log.Printf("osquery ready (%s) - collecting detailed device info.", bin)
+	ver := osqueryVersionString(bin)
+	log.Printf("osquery ready (%s version %s) - collecting detailed device info.", bin, ver)
 	// Software + listening ports + kernel in one batch (each query returns a JSON array)
 	queries := buildOsqueryQueries(runtime.GOOS)
 	results := map[string]interface{}{}
+	totalRows := 0
+	// Per-query diagnostics for the zero-row warning below.
+	type qDiag struct {
+		key  string
+		code int
+		rows int
+		note string
+	}
+	var diags []qDiag
 	for key, q := range queries {
 		out, code := runCmd(60*time.Second, bin, "-S", "--json", q)
 		if code != 0 {
+			diags = append(diags, qDiag{key: key, code: code, note: "exit=" + strconv.Itoa(code) + " out=" + truncate(strings.TrimSpace(out), 200)})
 			continue
 		}
 		var arr []map[string]interface{}
-		if err := json.Unmarshal([]byte(out), &arr); err == nil {
-			results[key] = arr
+		if err := json.Unmarshal([]byte(out), &arr); err != nil {
+			diags = append(diags, qDiag{key: key, code: code, note: "parse-fail out=" + truncate(strings.TrimSpace(out), 200)})
+			continue
 		}
+		if key == "software" {
+			enrichOsquerySoftwareRows(arr)
+		}
+		results[key] = arr
+		totalRows += len(arr)
+		diags = append(diags, qDiag{key: key, code: code, rows: len(arr)})
 	}
-	if len(results) == 0 {
-		return nil, false
+	if len(results) == 0 || totalRows == 0 {
+		// Structured zero-row warning (Win7 gap: osquery 5.12.1 present,
+		// nothing merged). Inventory schema unchanged — log only.
+		tables := make([]string, 0, len(queries))
+		for k := range queries {
+			tables = append(tables, k)
+		}
+		sort.Strings(tables)
+		var parts []string
+		for _, d := range diags {
+			if d.note != "" {
+				parts = append(parts, d.key+":"+d.note)
+			} else {
+				parts = append(parts, d.key+":exit="+strconv.Itoa(d.code)+" rows="+strconv.Itoa(d.rows))
+			}
+		}
+		log.Printf("osquery zero-row: version=%q bin=%q tables=%v totalRows=%d queries=%d details=[%s]", ver, bin, tables, totalRows, len(queries), strings.Join(parts, "; "))
+		if len(results) == 0 {
+			return nil, false
+		}
 	}
 	return results, true
 }
@@ -2060,7 +2275,22 @@ func pipVerifyOK(out string, code int, pkg string) bool {
 	return strings.EqualFold(strings.TrimSpace(name), strings.TrimSpace(pkg))
 }
 
-func pipCandidates() []string { return []string{"python3", "python", "pip3", "pip"} }
+// pipCandidates lists interpreter binaries tried for pip_update in order.
+// Includes the Windows `py` launcher (PEP 397) so Store/per-user installs
+// with no `python` on PATH still resolve. pipInstallArgv/pipShowArgv treat
+// any non-pip entry as `-m pip` based, so `py` works unchanged.
+func pipCandidates() []string { return []string{"python3", "python", "pip3", "pip", "py"} }
+
+// runNpmCmd runs npm portably: direct exec on Linux, `cmd /c npm` on
+// Windows where npm is a .cmd shim CreateProcess cannot run directly
+// (Go 1.20, Win7). Go 1.20-compatible.
+func runNpmCmd(timeout time.Duration, args ...string) (string, int) {
+	if runtime.GOOS == "windows" {
+		full := append([]string{"/c", "npm"}, args...)
+		return runCmd(timeout, "cmd", full...)
+	}
+	return runCmd(timeout, "npm", args...)
+}
 
 func handlePipUpdate(pkg string, params map[string]interface{}) (string, int) {
 	p := strings.TrimSpace(pkg)
@@ -2117,7 +2347,8 @@ func handlePipUpdate(pkg string, params map[string]interface{}) (string, int) {
 		return combined, 0
 	}
 	if tried == 0 {
-		return "pip_update: no python/pip found (tried python3, python, pip3, pip)", 1
+		marker, code := toolMissingResult("pip")
+		return fmt.Sprintf("pip_update: no python/pip found (tried python3, python, pip3, pip, py)\n%s", marker), code
 	}
 	return lastOut + fmt.Sprintf("\npip_update: package %s install failed", p), 1
 }
@@ -2174,14 +2405,15 @@ func handleNpmUpdate(pkg string, params map[string]interface{}) (string, int) {
 			return err.Error(), 1
 		}
 	}
-	if _, err := exec.LookPath("npm"); err != nil {
-		return "npm_update: npm not found", 1
+	if !npmBinPresent() {
+		marker, code := toolMissingResult("npm")
+		return fmt.Sprintf("npm_update: npm not found\n%s", marker), code
 	}
-	instOut, instCode := runCmd(15*time.Minute, "npm", buildNpmArgs(p, targetVersion)...)
+	instOut, instCode := runNpmCmd(15*time.Minute, buildNpmArgs(p, targetVersion)...)
 	if instCode != 0 {
 		return instOut, instCode
 	}
-	showOut, showCode := runCmd(60*time.Second, "npm", "ls", "-g", p, "--depth=0")
+	showOut, showCode := runNpmCmd(60*time.Second, "ls", "-g", p, "--depth=0")
 	combined := instOut + "\n--- npm ls -g " + p + " ---\n" + showOut
 	if !npmVerifyOK(showOut, showCode, p) {
 		return combined + fmt.Sprintf("\nnpm_update: package %s not present after install", p), 1
@@ -2423,10 +2655,26 @@ func execWindows(dataDir string, action, pkg, kb, name, svc, regKey, regValue, r
 			return "pkg_update requires pkg/name param", 1
 		}
 		// Same injection guard as patch_install: name is interpolated into the
-		// winget -Command string below.
+		// winget/choco command strings below.
 		if err := safeShellToken(name); err != nil {
 			log.Printf("%s: name rejected: %v", action, err)
 			return fmt.Sprintf("%s: name contains unsafe characters", action), 1
+		}
+		// Tool-missing honesty: no silent success when neither installer
+		// exists (Win7 hosts often have neither). Non-zero + TOOL_MISSING
+		// so the server guard classifies it instead of recording success.
+		_, wgErr := exec.LookPath("winget")
+		_, chErr := exec.LookPath("choco")
+		mgr := selectWindowsPkgManager(wgErr == nil, chErr == nil)
+		if mgr == "" {
+			marker, code := toolMissingResult("winget/choco")
+			return fmt.Sprintf("%s: no installer found (tried winget, choco)\n%s", action, marker), code
+		}
+		if mgr == "choco" {
+			if action == "pkg_update" {
+				return runCmd(30*time.Minute, "choco", "upgrade", "-y", "--no-progress", name)
+			}
+			return runCmd(30*time.Minute, "choco", "uninstall", "-y", "--no-progress", name)
 		}
 		// winget for real Windows software management
 		args := []string{"-NoProfile", "-Command"}
@@ -2509,11 +2757,20 @@ func execWindows(dataDir string, action, pkg, kb, name, svc, regKey, regValue, r
 func execLinux(action, pkg, name, svc, port, script string, params map[string]interface{}) (string, int) {
 	switch action {
 	case "patch_install":
-		// apt full-upgrade (security) / dnf update --security
-		if _, err := exec.LookPath("apt-get"); err == nil {
+		// apt full-upgrade (security) / dnf update --security. Honest when
+		// no manager exists: non-zero + TOOL_MISSING instead of a bare
+		// `yum: start error` with no marker.
+		_, aptErr := exec.LookPath("apt-get")
+		_, dnfErr := exec.LookPath("dnf")
+		_, yumErr := exec.LookPath("yum")
+		if selectLinuxPkgManager(aptErr == nil, dnfErr == nil, yumErr == nil) == "" {
+			marker, code := toolMissingResult("apt/dpkg/dnf/yum")
+			return fmt.Sprintf("patch_install: no package manager found (tried apt-get, dnf, yum)\n%s", marker), code
+		}
+		if aptErr == nil {
 			return runCmd(45*time.Minute, "sh", "-c", "DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold")
 		}
-		if _, err := exec.LookPath("dnf"); err == nil {
+		if dnfErr == nil {
 			return runCmd(45*time.Minute, "dnf", "-y", "update", "--security")
 		}
 		return runCmd(45*time.Minute, "yum", "-y", "update", "--security")
@@ -2530,10 +2787,17 @@ func execLinux(action, pkg, name, svc, port, script string, params map[string]in
 			log.Printf("pkg_update: name rejected: %v", err)
 			return "pkg_update: name contains unsafe characters", 1
 		}
-		if _, err := exec.LookPath("apt-get"); err == nil {
+		_, aptErr := exec.LookPath("apt-get")
+		_, dnfErr := exec.LookPath("dnf")
+		_, yumErr := exec.LookPath("yum")
+		if selectLinuxPkgManager(aptErr == nil, dnfErr == nil, yumErr == nil) == "" {
+			marker, code := toolMissingResult("apt/dpkg/dnf/yum")
+			return fmt.Sprintf("pkg_update: no package manager found (tried apt-get, dnf, yum)\n%s", marker), code
+		}
+		if aptErr == nil {
 			return runCmd(30*time.Minute, "sh", "-c", fmt.Sprintf("DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install --only-upgrade -y %s", name))
 		}
-		if _, err := exec.LookPath("dnf"); err == nil {
+		if dnfErr == nil {
 			return runCmd(30*time.Minute, "dnf", "-y", "update", name)
 		}
 		return runCmd(30*time.Minute, "yum", "-y", "update", name)
@@ -2545,10 +2809,17 @@ func execLinux(action, pkg, name, svc, port, script string, params map[string]in
 			log.Printf("software_remove: name rejected: %v", err)
 			return "software_remove: name contains unsafe characters", 1
 		}
-		if _, err := exec.LookPath("apt-get"); err == nil {
+		_, aptErr2 := exec.LookPath("apt-get")
+		_, dnfErr2 := exec.LookPath("dnf")
+		_, yumErr2 := exec.LookPath("yum")
+		if selectLinuxPkgManager(aptErr2 == nil, dnfErr2 == nil, yumErr2 == nil) == "" {
+			marker, code := toolMissingResult("apt/dpkg/dnf/yum")
+			return fmt.Sprintf("software_remove: no package manager found (tried apt-get, dnf, yum)\n%s", marker), code
+		}
+		if aptErr2 == nil {
 			return runCmd(15*time.Minute, "apt-get", "remove", "-y", name)
 		}
-		if _, err := exec.LookPath("dnf"); err == nil {
+		if dnfErr2 == nil {
 			return runCmd(15*time.Minute, "dnf", "-y", "remove", name)
 		}
 		return runCmd(15*time.Minute, "yum", "-y", "remove", name)
@@ -3105,6 +3376,43 @@ func copyFilePreserve(src, dst string) error {
 // firewalled/offline endpoints fully functional - the operator syncs
 // agent/dist/trivy/ once via scripts/sync-trivy.ps1.
 // Result: "server" (installed from VMR server), "present".
+// trivyManifest mirrors the server's GET /agent/trivy/manifest response.
+type trivyManifest struct {
+	Available bool   `json:"available"`
+	Version   string `json:"version"`
+	Binary    *struct {
+		File      string `json:"file"`
+		SizeBytes int64  `json:"sizeBytes"`
+		Sha256    string `json:"sha256"`
+	} `json:"binary"`
+	DB *struct {
+		File      string `json:"file"`
+		SizeBytes int64  `json:"sizeBytes"`
+		Sha256    string `json:"sha256"`
+	} `json:"db"`
+}
+
+// fetchTrivyManifest retrieves the server mirror's trivy manifest.
+// Shared by provisioning (ensureTrivyFromServer) and DB refresh
+// (ensureTrivyDBFresh).
+func fetchTrivyManifest(cfg Config) (*trivyManifest, error) {
+	mfURL := strings.TrimRight(cfg.ServerURL, "/") + "/api/v1/agent/trivy/manifest?os=" + runtime.GOOS + "&arch=" + runtime.GOARCH
+	client := &http.Client{Timeout: 20 * time.Second}
+	resp, err := client.Get(mfURL)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return nil, fmt.Errorf("server mirror has no trivy manifest (HTTP %d)", resp.StatusCode)
+	}
+	var mf trivyManifest
+	if err := json.NewDecoder(resp.Body).Decode(&mf); err != nil {
+		return nil, err
+	}
+	return &mf, nil
+}
+
 func ensureTrivyFromServer(cfg Config) (string, bool) {
 	dataDir := cfg.DataDir
 	name := "trivy"
@@ -3116,34 +3424,9 @@ func ensureTrivyFromServer(cfg Config) (string, bool) {
 		return "present", true
 	}
 	// Manifest: what does the server mirror for our platform?
-	mfURL := strings.TrimRight(cfg.ServerURL, "/") + "/api/v1/agent/trivy/manifest?os=" + runtime.GOOS + "&arch=" + runtime.GOARCH
-	client := &http.Client{Timeout: 20 * time.Second}
-	resp, err := client.Get(mfURL)
+	mf, err := fetchTrivyManifest(cfg)
 	if err != nil {
 		log.Printf("Could not reach the VMR server for the trivy package (%v) - will try public download instead.", err)
-		return "", false
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		log.Printf("VMR server has no trivy mirror staged yet (HTTP %d) - will try public download instead.", resp.StatusCode)
-		return "", false
-	}
-	var mf struct {
-		Available bool   `json:"available"`
-		Version   string `json:"version"`
-		Binary    *struct {
-			File      string `json:"file"`
-			SizeBytes int64  `json:"sizeBytes"`
-			Sha256    string `json:"sha256"`
-		} `json:"binary"`
-		DB *struct {
-			File      string `json:"file"`
-			SizeBytes int64  `json:"sizeBytes"`
-			Sha256    string `json:"sha256"`
-		} `json:"db"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&mf); err != nil {
-		log.Printf("VMR server trivy manifest unreadable (%v) - will try public download instead.", err)
 		return "", false
 	}
 	if !mf.Available || mf.Binary == nil {
@@ -3181,6 +3464,7 @@ func ensureTrivyFromServer(cfg Config) (string, bool) {
 				log.Printf("Could not unpack the vulnerability database (%v) - trivy will download it on first scan instead.", err)
 			} else {
 				log.Printf("Vulnerability database ready (no internet download needed).")
+				writeTrivyDBMeta(cfg, strings.ToLower(mf.DB.Sha256))
 			}
 			os.Remove(seed)
 		} else if derr != nil {
@@ -3206,6 +3490,77 @@ func trivyCacheDir() string {
 		home = "/root"
 	}
 	return filepath.Join(home, ".cache", "trivy")
+}
+
+// trivyDBMetaPath records which DB seed the agent last unpacked, so
+// ensureTrivyDBFresh can tell when the server mirror has something newer.
+func trivyDBMetaPath(cfg Config) string {
+	return filepath.Join(cfg.DataDir, "trivy-db-meta.json")
+}
+
+func writeTrivyDBMeta(cfg Config, sha string) {
+	type dbMeta struct {
+		Sha256    string `json:"sha256"`
+		FetchedAt string `json:"fetchedAt"`
+	}
+	b, err := json.Marshal(dbMeta{Sha256: sha, FetchedAt: time.Now().UTC().Format(time.RFC3339)})
+	if err == nil {
+		_ = os.WriteFile(trivyDBMetaPath(cfg), b, 0600)
+	}
+}
+
+// ensureTrivyDBFresh keeps the agent's cached vulnerability DB in sync with
+// the server's auto-updating mirror. Scans run with --skip-db-update (see
+// runTrivy), so THIS is the only DB freshness path: compare the mirror
+// manifest's DB sha256 against the last-seeded one and re-extract when the
+// server has something newer. Runs before every scheduled scan so the scan
+// that follows uses the fresh copy. Silent no-op when the mirror is
+// unreachable (a stale DB beats no DB) or the binary is not provisioned yet
+// (ensureTrivyFromServer owns that path, including the first seed).
+func ensureTrivyDBFresh(cfg Config) {
+	name := "trivy"
+	if runtime.GOOS == "windows" {
+		name = "trivy.exe"
+	}
+	if _, err := os.Stat(filepath.Join(cfg.DataDir, name)); err != nil {
+		return
+	}
+	mf, err := fetchTrivyManifest(cfg)
+	if err != nil || mf == nil || !mf.Available || mf.DB == nil || mf.DB.Sha256 == "" {
+		return
+	}
+	var local struct {
+		Sha256 string `json:"sha256"`
+	}
+	if b, err := os.ReadFile(trivyDBMetaPath(cfg)); err == nil {
+		_ = json.Unmarshal(b, &local)
+	}
+	if local.Sha256 == strings.ToLower(mf.DB.Sha256) {
+		return
+	}
+	dbDir := filepath.Join(cfg.DataDir, ".trivy-db-seed")
+	_ = os.MkdirAll(dbDir, 0700)
+	seed := filepath.Join(dbDir, "trivy-db.tar.gz")
+	dbURL := strings.TrimRight(cfg.ServerURL, "/") + "/api/v1/agent/trivy/db"
+	got, err := downloadFileHashed(seed, dbURL, 1024*1024*1024)
+	if err != nil {
+		os.Remove(seed)
+		log.Printf("Vulnerability database update from the VMR server failed (%v) - keeping the current copy.", err)
+		return
+	}
+	if got != strings.ToLower(mf.DB.Sha256) {
+		os.Remove(seed)
+		log.Printf("Vulnerability database update failed its integrity check - keeping the current copy.")
+		return
+	}
+	if err := extractTarGz(seed, trivyCacheDir()); err != nil {
+		os.Remove(seed)
+		log.Printf("Could not unpack the updated vulnerability database (%v) - keeping the current copy.", err)
+		return
+	}
+	os.Remove(seed)
+	writeTrivyDBMeta(cfg, strings.ToLower(mf.DB.Sha256))
+	log.Printf("Vulnerability database updated from the VMR server (%.1f MB) - next scans use the fresh copy.", float64(mf.DB.SizeBytes)/1048576)
 }
 
 // extractTarGz unpacks a .tar.gz archive into destDir with path-traversal
@@ -3738,7 +4093,12 @@ func runAgent(cfg Config, deviceID string) {
 	// (90s offline window) marked the host offline right after enrollment,
 	// and it stayed offline until the scan finished. Heartbeats must start
 	// immediately; the inventory lands whenever the scan completes.
-	go doInventory()
+	// ensureTrivyDBFresh runs first so the scan uses the freshest mirrored
+	// DB (no-op when already current; skips entirely pre-provisioning).
+	go func() {
+		ensureTrivyDBFresh(cfg)
+		doInventory()
+	}()
 
 	scanTicker := time.NewTicker(6 * time.Hour)
 	defer scanTicker.Stop()
@@ -3765,10 +4125,15 @@ func runAgent(cfg Config, deviceID string) {
 		select {
 		case <-scanTicker.C:
 			log.Printf("Starting the scheduled security scan (every 6 hours).")
-	// Initial full scan runs CONCURRENTLY with the heartbeat loop: a trivy pass
+	// Scheduled full scan runs CONCURRENTLY with the heartbeat loop: a trivy pass
 	// takes minutes, and blocking on it delayed command delivery (an operator
-	// Remove click sat unhandled until the scan finished).
-	go doInventory()
+	// Remove click sat unhandled until the scan finished). DB refresh precedes
+	// the scan in the same goroutine so the scan always sees the newest
+	// server-mirrored database.
+	go func() {
+		ensureTrivyDBFresh(cfg)
+		doInventory()
+	}()
 		default:
 		}
 	}

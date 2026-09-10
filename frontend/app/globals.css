@@ -743,6 +743,8 @@ html:not([data-sb="collapsed"]) .icon-when-collapsed { display: none !important;
    keyboard-focusable and the whole cell remains clickable. Plain CSS like
    the scrollbar overrides above (HeroUI ships unlayered styles). */
 .checkbox__indicator,
-[data-slot="checkbox-default-indicator--checkmark"] {
+.checkbox__control::before,
+[data-slot="checkbox-default-indicator--checkmark"],
+[data-slot="checkbox-default-indicator--indeterminate"] {
   pointer-events: none !important;
 }

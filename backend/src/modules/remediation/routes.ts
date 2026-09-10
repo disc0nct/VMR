@@ -120,6 +120,59 @@ function serializeTask(t: any) {
   };
 }
 
+// Advisory finding suggestions for pkg_update-style creates: open findings on
+// the same device whose package evidence matches `pkg` (case-insensitive
+// equality on software.name/pkg/package). Purely advisory (limit 5) — the
+// caller may wire findingId on a follow-up; creation never blocks on it.
+export async function suggestFindingIds(deviceId: string, pkg: string, limit = 5): Promise<string[]> {
+  const want = String(pkg || '').trim().toLowerCase();
+  if (!deviceId || !want) return [];
+  try {
+    if (await isDbAvailable()) {
+      // Narrow at the DB level first: the device may have thousands of open
+      // findings, and the match is often low-risk (never in a top-N by score).
+      // evidenceJson is a string column on sqlite: contains keeps every row
+      // that merely mentions the package; exact name equality below decides.
+      const rows: any[] = await prisma.finding.findMany({
+        where: { deviceId, status: 'open', evidenceJson: { contains: want } },
+        select: { id: true, evidenceJson: true },
+        take: 100,
+        orderBy: { riskScore: 'desc' },
+      });
+      const out: string[] = [];
+      for (const r of rows) {
+        let ev: any = null;
+        try { ev = typeof r.evidenceJson === 'string' ? JSON.parse(r.evidenceJson) : r.evidenceJson; } catch { ev = null; }
+        // Package name lives in several shapes: correlation rows use
+        // software.name, trivy rows use priorEvidence.pkg, older rows use
+        // top-level pkg/package. Check all (case-insensitive).
+        const name = String(ev?.software?.name || ev?.priorEvidence?.pkg || ev?.priorEvidence?.name || ev?.pkg || ev?.package || '').trim().toLowerCase();
+        if (name && name === want) {
+          out.push(String(r.id));
+          if (out.length >= limit) break;
+        }
+      }
+      return out;
+    }
+  } catch { /* fall through to memory */ }
+  try {
+    const { findings: memFindings } = await import('../vuln/routes.js');
+    const out: string[] = [];
+    for (const f of (memFindings as any[]) || []) {
+      if (String((f as any).deviceId) !== String(deviceId)) continue;
+      if (String((f as any).status) !== 'open') continue;
+      let ev: any = (f as any).evidenceJson;
+      try { ev = typeof ev === 'string' ? JSON.parse(ev) : ev; } catch { ev = null; }
+      const name = String(ev?.software?.name || ev?.priorEvidence?.pkg || ev?.priorEvidence?.name || ev?.pkg || ev?.package || '').trim().toLowerCase();
+      if (name && name === want) {
+        out.push(String((f as any).id));
+        if (out.length >= limit) break;
+      }
+    }
+    return out;
+  } catch { return []; }
+}
+
 // Unified task loader: DB primary, memory fallback
 async function loadTask(id: string): Promise<{ task: any; where: 'db' | 'memory' } | null> {
   if (await isDbAvailable()) {
@@ -276,13 +329,15 @@ remediationRouter.post('/preview', async (req: any, res) => {
         where: { deviceId: f.deviceId, action: 'pkg_update', status: { in: ['failed', 'verified', 'success', 'rolled_back', 'rejected'] }, paramsJson: { contains: f.vulnerability.cveId }, updatedAt: { gte: new Date(Date.now() - 24 * 60 * 60 * 1000) } },
         select: { id: true },
       });
-      const entry = { deviceId: f.deviceId, hostname: dev?.hostname || f.deviceId, cve: f.vulnerability.cveId, pkg: ((): string => { try { const p = typeof f.evidenceJson === 'string' ? JSON.parse(f.evidenceJson) : f.evidenceJson; return p?.software?.name || p?.pkg || ''; } catch { return ''; } })(), risk: Number(f.riskScore) };
+      const rawPkg: string = ((): string => { try { const p = typeof f.evidenceJson === 'string' ? JSON.parse(f.evidenceJson) : f.evidenceJson; return String(p?.software?.name || p?.pkg || p?.package || ''); } catch { return ''; } })();
+      const entry = { deviceId: f.deviceId, hostname: dev?.hostname || f.deviceId, cve: f.vulnerability.cveId, pkg: rawPkg.trim(), risk: Number(f.riskScore) };
       // Empty-pkg candidates (EOL detectors and other package-less findings)
       // can never verify a pkg_update — proposing them wasted operator review
-      // and once created a nonsense task (live E2E). Skip them from the
-      // would-create list with an explicit reason instead.
+      // and once created a nonsense task (live E2E). They NEVER belong in
+      // wouldCreate; they belong in blocked with an explicit reason instead.
+      // Whitespace-only counts as empty.
       if (!entry.pkg) {
-        blocked.push({ ...entry, reason: 'no package evidence — needs operator review' });
+        blocked.push({ ...entry, pkg: '', reason: 'no package evidence — needs operator review' });
         continue;
       }
       if (hb > 15 * 60 * 1000) blocked.push({ ...entry, reason: 'agent offline (stale heartbeat)' });
@@ -418,7 +473,15 @@ remediationRouter.post('/', async (req, res) => {
     if (idemKey) await storeIdempotency(idemKey, req.body, { task, source: 'fallback' });
     return { task, source: 'fallback' };
   });
-  res.status(201).json(data);
+  // Advisory finding suggestions (purely informational, never blocks creation).
+  let suggestedFindingIds: string[] = [];
+  try {
+    const pkgHint = String((params as any)?.pkg || (params as any)?.name || '').trim();
+    if (['pkg_update','pip_update','npm_update','software_remove'].includes(String(action)) && pkgHint) {
+      suggestedFindingIds = await suggestFindingIds(String(deviceId), pkgHint, 5);
+    }
+  } catch { suggestedFindingIds = []; }
+  res.status(201).json({ ...data, suggestedFindingIds });
 });
 
 export async function approveTaskById(id: string, user: any, body: any, headers: any = {}) {
@@ -558,10 +621,32 @@ remediationRouter.post('/:id/approve', async (req, res) => {
   }
 });
 
+// A scheduled task that was never dispatched (no windowId, no dispatchedAt,
+// no result) never left the queue — rejecting/deleting it is safe. Once the
+// scheduler has dispatched it (windowId set, dispatchedAt/awxJobId/exitCode
+// in resultJson), the agent may already hold the command: reject/delete must
+// refuse with 409 so operators use rollback instead of yanking a live task.
+export function wasNeverDispatched(task: any): boolean {
+  if (!task) return false;
+  if ((task as any).windowId) return false;
+  let rj: any = null;
+  try {
+    const raw = (task as any).resultJson;
+    rj = typeof raw === 'string' ? JSON.parse(raw) : raw;
+  } catch { rj = null; }
+  if (!rj || (typeof rj === 'object' && Object.keys(rj).length === 0)) return true;
+  if (typeof rj !== 'object' || rj === null) return true;
+  if ((rj as any).dispatchedAt || (rj as any).awxJobId || (rj as any).awxUrl) return false;
+  if ((rj as any).exitCode !== undefined || (rj as any).stdout !== undefined) return false;
+  if ((rj as any).timeout || (rj as any).receivedAt) return false;
+  return true;
+}
+
 // Reject a pending remediation task (Operator+ via the global WRITE_ROLES gate).
-// Terminal state: a rejected task cannot be approved, scheduled, or re-rejected â€”
-// create a fresh task instead. The reason is mandatory (â‰¥5 chars, mirrors the
+// Terminal state: a rejected task cannot be approved, scheduled, or re-rejected —
+// create a fresh task instead. The reason is mandatory (≥5 chars, mirrors the
 // dismissed-finding bar) and lands in resultJson + the hash-chained audit.
+// Scheduled tasks are rejectable ONLY when never dispatched (see above).
 export async function rejectTaskById(id: string, user: any, body: any) {
   // Shared reject core: identical rules for the single route and bulk ops.
   // Throws VmrError with the same codes the single route returns.
@@ -573,7 +658,8 @@ export async function rejectTaskById(id: string, user: any, body: any) {
   const found = await loadTask(req.params.id);
   if (!found) throw new VmrError('NOT_FOUND', 'Not found');
   const { task, where } = found;
-  if (task.status !== 'pending_approval') throw new VmrError('CONFLICT', `Cannot reject from ${task.status}`);
+  const canReject = task.status === 'pending_approval' || (task.status === 'scheduled' && wasNeverDispatched(task));
+  if (!canReject) throw new VmrError('CONFLICT', `Cannot reject from ${task.status}`);
   // Actor is always the authenticated JWT identity (same rule as approve).
   const jwtActorRaw = user?.id || user?.sub || user?.email;
   const jwtActor = typeof jwtActorRaw === 'string' && jwtActorRaw.trim() ? jwtActorRaw.trim() : '';
@@ -581,7 +667,7 @@ export async function rejectTaskById(id: string, user: any, body: any) {
   const curResult: any = parseJsonField(task.resultJson) || {};
   const newResult = { ...curResult, rejected: true, rejectedBy: jwtActor, rejectedReason: reason, rejectedAt: new Date().toISOString() };
   const updated = await updateTask(task.id, where, { status: 'rejected' as TaskStatus, resultJson: newResult });
-  await audit('remediation.rejected', task.id, { rejectedBy: jwtActor, reason }, { status: 'pending_approval' });
+  await audit('remediation.rejected', task.id, { rejectedBy: jwtActor, reason }, { status: task.status });
   dispatch('remediation.rejected', { task: updated, rejectedBy: jwtActor, reason });
   return ({ task: updated, message: `Rejected by ${jwtActor} â€” task is closed; create a new task if needed later` });
 }
@@ -595,16 +681,19 @@ remediationRouter.post('/:id/reject', async (req, res) => {
   }
 });
 
-// Terminal states a task may be deleted from. Live items (scheduled,
-// dispatched, executing) and success (awaiting verify) must go through the
-// flow, never the bin.
+// Terminal states a task may be deleted from. Live items (dispatched,
+// executing) and success (awaiting verify) must go through the flow, never
+// the bin. A scheduled task that was never dispatched (see wasNeverDispatched)
+// never left the queue and is deletable; once dispatched it refuses like the
+// other live states.
 const DELETABLE_TASK_STATUSES = ['pending_approval', 'rejected', 'verified', 'failed', 'rolled_back'];
 
 export async function deleteTaskById(id: string, actor: string) {
   const found = await loadTask(id);
   if (!found) throw new VmrError('NOT_FOUND', 'Not found');
   const { task, where } = found;
-  if (!DELETABLE_TASK_STATUSES.includes(task.status)) {
+  const deletable = DELETABLE_TASK_STATUSES.includes(task.status) || (task.status === 'scheduled' && wasNeverDispatched(task));
+  if (!deletable) {
     throw new VmrError('CONFLICT', `Cannot delete ${task.status} task - only ${DELETABLE_TASK_STATUSES.join(', ')}`);
   }
   if (where === 'db') {
@@ -1065,23 +1154,29 @@ remediationRouter.post('/:id/result', async (req, res) => {
   const rebootRequired = exitCode === 3010;
   // Server-side tool-missing guard (belt-and-braces with the agent wrapper):
   // an exit-0 result whose stdout proves the package manager never ran
-  // ("winget not recognized", "command not found") is NOT a success — the
-  // live E2E caught exactly this recorded as success/exitCode 0. Coerce to
-  // failed with a machine-readable errorCode so queues stop overstating.
+  // ("winget not recognized", "command not found", "No such file or
+  // directory" for the manager binary, exit 127) is NOT a success — the
+  // live E2E caught exactly this recorded as success/exitCode 0. Coerce a
+  // reported success to failed with a machine-readable errorCode so queues
+  // stop overstating. An already-failed result carrying the same signals
+  // (notably exit 127) keeps failed but is still tagged TOOL_MISSING for
+  // forensics. Persisted in resultJson and surfaced on the task row.
   let status = (exitCode === 0 || rebootRequired) ? 'success' : 'failed';
   let errorCode: string | null = null;
-  if (status === 'success') {
-    const { stdoutIndicatesMissingTool } = await import('../../lib/auto-verify.js');
-    if (stdoutIndicatesMissingTool(String(stdout || ''))) {
-      status = 'failed';
+  {
+    const { stdoutIndicatesMissingTool, isToolMissingExit } = await import('../../lib/auto-verify.js');
+    const stdoutStr = String(stdout || '');
+    const toolMissing = stdoutIndicatesMissingTool(stdoutStr) || isToolMissingExit(exitCode);
+    if (toolMissing) {
+      if (status === 'success') status = 'failed';
       errorCode = 'TOOL_MISSING';
       resultJson.errorCode = errorCode;
-      resultJson.errorDetail = 'Result stdout shows the package manager command was not found — nothing was installed. Install winget/choco (Windows) or check PATH, then retry.';
+      resultJson.errorDetail = 'Result stdout/exit shows the package manager command was not found — nothing was installed. Install winget/choco (Windows) or check PATH, then retry.';
     }
   }
   if (rebootRequired) resultJson.rebootRequired = true;
   const updated = await updateTask(task.id, where, { resultJson, status });
-  audit(status === 'success' ? 'remediation.succeeded' : 'remediation.failed', task.id, { exitCode, preHash: finalPreHash });
+  audit(status === 'success' ? 'remediation.succeeded' : 'remediation.failed', task.id, { exitCode, preHash: finalPreHash, ...(errorCode ? { errorCode } : {}) });
   dispatch(status === 'success' ? 'remediation.succeeded' : 'remediation.failed', { task: updated });
   // Circuit breaker feed: every terminal outcome feeds the auto-rem breaker
   // (successes roll the per-device consecutive counter back; failures/timeouts
@@ -1104,8 +1199,10 @@ remediationRouter.post('/:id/result', async (req, res) => {
     try {
       const { isAutoVerifyEnabled } = await import('../settings/routes.js');
       if (await isAutoVerifyEnabled()) {
-        await prisma.scan.create({ data: { deviceId: task.deviceId, status: 'requested' } as any });
-        audit('remediation.auto_scan_requested', task.id, { deviceId: task.deviceId });
+        const scan: any = await prisma.scan.create({ data: { deviceId: task.deviceId, status: 'requested' } as any });
+        // Enriched audit: include the resulting scan id where available
+        // (backward-compatible addition — deviceId stays).
+        await audit('remediation.auto_scan_requested', task.id, { deviceId: task.deviceId, ...(scan?.id ? { scanId: scan.id } : {}) });
       }
     } catch {}
   }

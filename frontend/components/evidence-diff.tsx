@@ -24,6 +24,25 @@ function pick(...vals: any[]): any {
   return undefined;
 }
 
+// Honest verify-method labels: the raw "software-removed" method only means
+// removal for software_remove tasks — install/update absence probes are
+// package-absence checks (remediation verify route), and scanner-driven
+// resolutions are scanner-absent. The raw value stays in the tooltip.
+const METHOD_LABELS: Record<string, string> = {
+  "software-removed": "Software removed",
+  "package-absence": "Package absent",
+  "scanner-absent": "Scanner absent",
+  "version-compare": "Version compare",
+  "version-gone": "Version gone",
+  "agent-attestation": "Agent attestation",
+};
+
+function humanMethod(m: unknown): string {
+  const raw = String(m ?? "");
+  if (Object.prototype.hasOwnProperty.call(METHOD_LABELS, raw)) return METHOD_LABELS[raw];
+  return humanAction(raw);
+}
+
 export function EvidenceDiff(props: EvidenceDiffProps) {
   let prePath = props.prePath;
   let postPath = props.postPath;
@@ -137,7 +156,7 @@ export function EvidenceDiff(props: EvidenceDiffProps) {
           <div className="flex gap-2"><dt className="text-text-muted w-20 shrink-0">Method</dt>
             <dd className="text-text-secondary">
               <Tooltip>
-                <Tooltip.Trigger><span>{method ? humanAction(String(method)) : "—"}</span></Tooltip.Trigger>
+                <Tooltip.Trigger><span>{method ? humanMethod(method) : "—"}</span></Tooltip.Trigger>
                 <Tooltip.Content>{method ? String(method) : "—"}</Tooltip.Content>
               </Tooltip>
             </dd>

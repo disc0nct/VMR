@@ -243,6 +243,28 @@ auditRouter.get('/', async (req, res) => {
   const offsetRaw = parseInt(String(req.query.offset ?? ''), 10);
   const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(limitRaw, 1), MAX_LIMIT) : DEFAULT_LIMIT;
   const offset = Number.isFinite(offsetRaw) ? Math.max(offsetRaw, 0) : 0;
+  // Enrichment (backward-compatible additions, never removes fields):
+  // - remediation.needs_attention events always carry the reason + owning
+  //   task link (afterJson.reason + afterJson.taskId, derived from
+  //   retriesExhausted/classification + targetId for legacy rows).
+  // - remediation.auto_scan_requested events carry the resulting scan id
+  //   where available (afterJson.scanId, stored at creation time).
+  // The stored chain is never mutated here — enrichment is presentation-only
+  // on the list payloads.
+  const enrichAuditEvent = (e: any): any => {
+    if (!e || typeof e !== 'object') return e;
+    if (e.action === 'remediation.needs_attention') {
+      const after = (e.afterJson && typeof e.afterJson === 'object') ? { ...e.afterJson } : {};
+      if (!after.reason) {
+        if (after.retriesExhausted != null) after.reason = 'retries exhausted';
+        else if (after.classification) after.reason = String(after.classification);
+        else after.reason = 'needs review';
+      }
+      if (!after.taskId && e.targetId) after.taskId = String(e.targetId);
+      return { ...e, afterJson: after };
+    }
+    return e;
+  };
   const data = await withDb(async () => {
     const where: any = {};
     if (action) where.action = action;
@@ -252,16 +274,22 @@ auditRouter.get('/', async (req, res) => {
       // migration runs at startup — the read path must never mutate (audit immutability)
       prisma.auditEvent.findMany({ where, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: limit, skip: offset }),
     ]);
-    const mapped = dbPage.map((e: any) => ({ ...e, beforeJson: parseJsonField(e.beforeJson), afterJson: parseJsonField(e.afterJson), createdAt: e.createdAt.toISOString() }));
-    return { events: mapped, total, limit, offset, chainValid: verifyChainWindow(mapped), chainScope: 'window', source: 'db' };
+    const raw = dbPage.map((e: any) => ({ ...e, beforeJson: parseJsonField(e.beforeJson), afterJson: parseJsonField(e.afterJson), createdAt: e.createdAt.toISOString() }));
+    // chainValid is computed over the STORED payloads (pre-enrichment) so the
+    // presentation-only reason/taskId additions never break the hash check.
+    const chainValid = verifyChainWindow(raw);
+    const mapped = raw.map(enrichAuditEvent);
+    return { events: mapped, total, limit, offset, chainValid, chainScope: 'window', source: 'db' };
   }, async () => {
     let filtered = [...chain];
     if (action) filtered = filtered.filter(e => e.action === action);
     if (targetType) filtered = filtered.filter(e => e.targetType === targetType);
     filtered.sort((a,b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
     const total = filtered.length;
-    const page = filtered.slice(offset, offset + limit);
-    return { events: page, total, limit, offset, chainValid: verifyChainWindow(page), chainScope: 'window', source: 'fallback' };
+    const rawPage = filtered.slice(offset, offset + limit);
+    const chainValid = verifyChainWindow(rawPage);
+    const page = rawPage.map(enrichAuditEvent);
+    return { events: page, total, limit, offset, chainValid, chainScope: 'window', source: 'fallback' };
   });
   res.json(data);
 });

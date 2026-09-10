@@ -1471,6 +1471,28 @@ export default function FindingsPage() {  const auth = useAuth();
                   <div><span className="text-text-muted">fixed: </span><span className="text-text-primary">{selSwFixed}</span></div>
                 </div>
               )}
+              {selected && (() => {
+                // Detection notes the OS/software boxes above don't carry:
+                // EOL lifecycle state, KEV due date, scanner method. Renders
+                // only when at least one is present — otherwise null.
+                let ev: any = {};
+                try { ev = typeof selected?.evidenceJson === "string" ? JSON.parse(selected.evidenceJson) : (selected?.evidenceJson || {}); } catch { ev = {}; }
+                const v = selected?.vulnerability || {};
+                const items: Array<[string, React.ReactNode]> = [];
+                const lc = ev?.lifecycle && typeof ev.lifecycle === "object" ? ev.lifecycle : null;
+                if (lc && (lc.state || lc.eolDate)) items.push(["Lifecycle", <span key="dlc" className="text-text-primary">{[lc.state, typeof lc.daysSinceEol === "number" && lc.daysSinceEol ? `${lc.daysSinceEol}d past EOL` : null, lc.eolDate].filter(Boolean).join(" · ")}</span>]);
+                if (v?.kevDueDate) items.push(["KEV due", <span key="dkev" className="text-danger">{new Date(v.kevDueDate).toLocaleDateString()}</span>]);
+                const dScanner = typeof ev?.scanner === "string" ? ev.scanner : null;
+                const dScanMethod = typeof ev?.method === "string" ? ev.method : null;
+                if (dScanner || dScanMethod) items.push(["Scanner", <span key="dscan" className="text-text-secondary">{[dScanner, dScanMethod].filter(Boolean).join(" · ")}</span>]);
+                if (!items.length) return null;
+                return (
+                  <div className="border border-[var(--border-default)] rounded p-2 mono text-xs space-y-1">
+                    <div className="text-2xs text-text-muted uppercase">Detection</div>
+                    {items.map(([k, val]) => (<div key={k}><span className="text-text-muted">{k}: </span>{val}</div>))}
+                  </div>
+                );
+              })()}
               <div className="mono text-xs text-text-muted space-y-1">
                 <div>firstSeen: {selected?.firstSeen ? new Date(selected.firstSeen).toLocaleString() : "—"}</div>
                 <div>lastSeen: {selected?.lastSeen ? new Date(selected.lastSeen).toLocaleString() : "—"}</div>
@@ -1656,21 +1678,42 @@ export default function FindingsPage() {  const auth = useAuth();
                 {!evLoading && (() => {
                   const v = evTarget?.vulnerability || {};
                   const ev = (() => { try { return typeof evTarget?.evidenceJson === "string" ? JSON.parse(evTarget.evidenceJson) : (evTarget?.evidenceJson || {}); } catch { return {}; } })();
-                  const swName = ev?.software?.name || ev?.pkg || ev?.package || null;
+                  const swName = ev?.software?.name || ev?.priorEvidence?.pkg || ev?.priorEvidence?.name || ev?.pkg || ev?.package || null;
+                  // Installed/fixed span the trivy shape ({pkg,installed,fixed}),
+                  // the alias-correlation shape ({software:{name,version,installed,
+                  // fixed},fixedVersion}) and the generic {version,fixedVersion} rows.
+                  const swInstalled = ev?.software?.installed || ev?.software?.version || ev?.installed || ev?.version || null;
+                  const swFixed = ev?.software?.fixed || ev?.software?.fixedVersion || ev?.fixed || ev?.fixedVersion || v?.fixedVersion || null;
                   const osCpe = ev?.os?.cpe || null;
                   const fullBuild = ev?.os?.fullBuild || null;
                   const fixedBuild = ev?.os?.fixedBuild || null;
-                  const eolDate = ev?.lifecycle?.eolDate || null;
+                  // EOL lifecycle notes from the detector ({lifecycle:{state,
+                  // eolDate,daysSinceEol}} — lifecycle-sync.ts detectEol).
+                  const lc = ev?.lifecycle && typeof ev.lifecycle === "object" ? ev.lifecycle : null;
+                  const eolDate = lc?.eolDate || null;
+                  const eolState = lc?.state || null;
+                  const eolDays = typeof lc?.daysSinceEol === "number" && Number.isFinite(lc.daysSinceEol) ? lc.daysSinceEol : null;
                   const kevDue = v?.kevDueDate || null;
                   const matchedAlias = ev?.matchedAlias === true;
                   const scannerSev = ev?.trivy?.severity || ev?.severity || null;
+                  // Scanner method: open trivy rows carry {scanner:'trivy',...};
+                  // scanner-resolved rows carry {method:'scanner-absent',
+                  // priorEvidence} (inventory routes scanner-absence resolver).
+                  const scanner = typeof ev?.scanner === "string" ? ev.scanner : null;
+                  const scanMethod = typeof ev?.method === "string" ? ev.method : null;
+                  const prior = ev?.priorEvidence && typeof ev.priorEvidence === "object" ? ev.priorEvidence : null;
+                  const priorPkg = prior ? (prior?.software?.name || prior?.pkg || prior?.package || null) : null;
+                  const priorVer = prior ? (prior?.software?.version || prior?.installed || prior?.version || null) : null;
                   const rows: Array<[string, React.ReactNode]> = [];
                   if (osCpe) rows.push(["OS", <span key="os" className="mono text-xs font-medium text-text-primary">{osCpe}</span>]);
                   if (fullBuild) rows.push(["Installed build", <span key="fb" className="mono text-xs">{fullBuild}</span>]);
                   if (fixedBuild) rows.push(["Fixed in", <span key="fx" className="mono text-xs">{fixedBuild && fixedBuild !== "*" ? fixedBuild : "no patch published (end of life)"}</span>]);
-                  if (swName) rows.push(["Package", <span key="pkg" className="mono text-xs">{swName}{ev?.software?.version ? ` ${ev.software.version}` : ""}</span>]);
-                  if (eolDate) rows.push(["OS end of life", <span key="eol" className="mono text-xs text-danger">{eolDate}</span>]);
+                  if (swName) rows.push(["Package", <span key="pkg" className="mono text-xs">{swName}</span>]);
+                  if (swInstalled) rows.push(["Installed", <span key="ins" className="mono text-xs">{String(swInstalled)}</span>]);
+                  if (swFixed) rows.push(["Fixed", <span key="fix" className="mono text-xs">{String(swFixed)}</span>]);
+                  if (eolState || eolDate) rows.push(["OS lifecycle", <span key="eol" className="mono text-xs text-danger">{[eolState, eolDays ? `${eolDays}d past EOL` : null, eolDate].filter(Boolean).join(" · ")}</span>]);
                   if (kevDue) rows.push(["KEV due", <span key="kev" className="mono text-xs text-danger">{new Date(kevDue).toLocaleDateString()}</span>]);
+                  if (scanner || scanMethod) rows.push(["Scanner", <span key="scan" className="mono text-xs">{[scanner, scanMethod].filter(Boolean).join(" · ")}{priorPkg ? ` (prior: ${priorPkg}${priorVer ? ` ${priorVer}` : ""})` : ""}</span>]);
                   if (scannerSev) rows.push(["Scanner severity", <span key="ssev" className="mono text-xs">{String(scannerSev)} (scanner scale — platform risk above may differ)</span>]);
                   if (matchedAlias) rows.push(["Match", <span key="wm" className="mono text-xs text-warning">weak match — confirm before remediating</span>]);
                   if (!rows.length) return null;
@@ -1745,6 +1788,28 @@ export default function FindingsPage() {  const auth = useAuth();
                           : <span><span className="text-amber-600 dark:text-amber-400 font-medium">0 of {kbLookup.kbs.length} mapped KBs cached</span> — dispatch will be refused until an MSU is cached (see catalogued list in the refusal)</span>;
                       })()}
                     </div>
+                    {/* Catalogued∩mapped state before task creation: the best KB
+                        for this host (ranked by OS/arch via ?deviceId=) plus the
+                        concrete fix path when the selection isn't deployable —
+                        mirrors the server KB gate message (409 KB_NOT_CATALOGUED)
+                        so the operator sees it BEFORE creating the task. */}
+                    {kbLookup.bestKb ? (
+                      <div className="text-2xs mono text-text-secondary">Best for this host: <span className="text-text-primary font-medium">KB{kbLookup.bestKb}</span> (ranked by OS/arch — pre-selected)</div>
+                    ) : (
+                      <div className="text-2xs mono text-text-muted">No host-specific recommendation — pick the KB matching this host&apos;s OS/arch.</div>
+                    )}
+                    {(() => {
+                      const cve = kbPrompt?.vulnerability?.cveId || "";
+                      const notCached = [...kbSelected].filter((k) => !kbLookup.catalogued.includes(k));
+                      if (!notCached.length) return null;
+                      const anchor = notCached[0] || kbLookup.bestKb || kbLookup.kbs[0];
+                      if (!anchor) return null;
+                      return (
+                        <div className="text-2xs mono px-2.5 py-1 rounded-md border border-amber-600/40 text-amber-600 dark:text-amber-400">
+                          Not deployable yet{notCached.length > 1 ? ` (${notCached.length} selected)` : ""} — download the MSU for KB{anchor} from the Microsoft Update Catalog, drop it in agent/dist/msu/, and add its filename + sha256 to agent/dist/msu-catalog.json — then re-dispatch. (Check: GET /api/v1/lifecycle/kb-lookup/{cve})
+                        </div>
+                      );
+                    })()}
                     {kbLookup.kbs.map((k) => {
                       const art = (kbLookup.articles || []).find((a: any) => a.kb === k);
                       const isBest = art?.match === "best";
@@ -1776,12 +1841,17 @@ export default function FindingsPage() {  const auth = useAuth();
                     })}
                   </div>
                 ) : (
-                  <TextField value={kbInput} onChange={setKbInput} autoFocus>
-                    <Input
-                      placeholder="No KB found automatically — type manually"
-                      className="mono text-xs"
-                    />
-                  </TextField>
+                  <>
+                    {kbLookup.source === "error" && (
+                      <div className="mono text-2xs text-vermilion mb-1">KB lookup failed (network/API) — type the KB manually.</div>
+                    )}
+                    <TextField value={kbInput} onChange={setKbInput} autoFocus>
+                      <Input
+                        placeholder="No KB found automatically — type manually"
+                        className="mono text-xs"
+                      />
+                    </TextField>
+                  </>
                 )}
               {kbLookup.kbs.length > 0 && !kbLookup.loading && kbInput && !kbLookup.kbs.includes(kbInput.replace(/^kb/i, "")) && (
                   <div className="mono text-2xs text-text-muted mt-1">custom: {kbInput}</div>

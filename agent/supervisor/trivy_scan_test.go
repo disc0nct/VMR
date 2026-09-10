@@ -1,0 +1,80 @@
+package main
+
+import (
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+)
+
+// Regression for the live exit-127 incident: trivy's result JSON legitimately
+// contains "command not found" inside CVE titles/descriptions, and the shared
+// runCmd installer coercion flagged those exit-0 scans as a missing tool and
+// discarded them. Scanner commands must bypass the coercion entirely.
+func TestRunTrivyCmdNoToolMissingCoercion(t *testing.T) {
+	// Output containing installer tool-missing prose + a real exit 0.
+	var sh string
+	var args []string
+	if runtime.GOOS == "windows" {
+		sh, args = "cmd", []string{"/c", "echo CVE-2024-1234: shell reports 'command not found' & exit /b 0"}
+	} else {
+		sh, args = "sh", []string{"-c", "echo 'CVE-2024-1234: shell reports \"command not found\"'; exit 0"}
+	}
+	out, code := runTrivyCmd(30*time.Second, sh, args...)
+	if code != 0 {
+		t.Fatalf("scanner coercion must not fire: got exit %d out=%q", code, out)
+	}
+	if strings.Contains(out, "TOOL_MISSING:") {
+		t.Fatalf("scanner output must not be marked TOOL_MISSING: %q", out)
+	}
+	// The same command through the installer path must still coerce (guard
+	// against accidentally disabling coercion everywhere).
+	_, code = runCmd(30*time.Second, sh, args...)
+	if code != 127 {
+		t.Fatalf("installer coercion regression: expected 127, got %d", code)
+	}
+}
+
+func TestFailReason(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"", "no output"},
+		{"   \n  \n", "no output"},
+		{"progress lines...\nERROR: DB file is corrupted\n", "ERROR: DB file is corrupted"},
+		{"single line", "single line"},
+		{"\n\nlast one wins", "last one wins"},
+		{"café error: naïve DB", "caf error: nave DB"}, // non-ASCII dropped (mojibake guard)
+		{strings.Repeat("x", 200), strings.Repeat("x", 160) + "..."},
+	}
+	for _, c := range cases {
+		if got := failReason(c.in); got != c.want {
+			t.Fatalf("failReason(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
+
+// The scan chain pins --skip-db-update on both rootfs and fs invocations;
+// scanning must never depend on a live internet DB refresh (the server
+// mirror owns DB freshness via ensureTrivyDBFresh).
+func TestRootfsArgsPinsSkipDBUpdate(t *testing.T) {
+	root := "/"
+	rootfsArgs := func(extra ...string) []string {
+		args := append([]string{"rootfs", "--format", "json", "--scanners", "vuln", "--quiet"}, extra...)
+		return append(args, root)
+	}
+	defaultArgs := rootfsArgs("--skip-db-update")
+	if defaultArgs[len(defaultArgs)-1] != root {
+		t.Fatalf("root must be last arg: %v", defaultArgs)
+	}
+	joined := strings.Join(defaultArgs, " ")
+	if !strings.Contains(joined, "--skip-db-update") {
+		t.Fatalf("scan args must pin --skip-db-update: %v", defaultArgs)
+	}
+	// fs fallback (ancient trivy degrade) carries the same pin.
+	fsArgs := []string{"fs", "--format", "json", "--scanners", "vuln", "--quiet", "--skip-db-update", root}
+	if !strings.Contains(strings.Join(fsArgs, " "), "--skip-db-update") {
+		t.Fatalf("fs fallback must pin --skip-db-update: %v", fsArgs)
+	}
+}

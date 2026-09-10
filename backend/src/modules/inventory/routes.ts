@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { computeRiskScore, computeSlaDue } from '../../lib/risk.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb, isSqliteUrl } from '../../lib/db.js';
-import { matchesVuln, buildAliasIndex, candidateVulns } from '../../lib/version.js';
+import { matchesVuln, buildAliasIndex, candidateVulns, compareVersions } from '../../lib/version.js';
 import { epssToExploitScore } from '../intel/epss.js';
 // EPSS -> exploitMaturity (0-10 scale): null/unknown stays undefined so
 // scoring falls back to the KEV/hasExploit defaults (no regression).
@@ -40,6 +40,75 @@ import { exceptionActiveState } from '../lifecycle/routes.js';
 export const inventoryRouter = Router();
 
 const DAY_MS = 86400000;
+
+// Pip/npm case-insensitive normalization: PEP 503 / npm both treat names
+// case-insensitively (`Django` == `django`). The agent may report `Django`
+// from one interpreter and `django` from another in the same payload, and
+// historic rows carry the original casing. Normalizing pip/npm names to
+// lowercase at ingest reconciles `Django 2.2` + `django 4.2.30` to one row
+// (newest version wins). Non-ecosystem software keeps its original case.
+export function isEcosystemRow(vendor: unknown): boolean {
+  const v = String(vendor || '').trim().toLowerCase();
+  return v === 'pip' || v === 'npm';
+}
+
+export function normalizeEcosystemName(name: string, vendor: unknown): string {
+  const raw = String(name || '');
+  return isEcosystemRow(vendor) ? raw.trim().toLowerCase() : raw;
+}
+
+// One-shot reconciliation for existing duplicate rows: case-insensitive
+// grouping per device+ecosystem (vendor lower + name lower) for pip/npm rows;
+// keep the row with the highest version (compareVersions), delete the rest.
+// Returns { groups, removed }. Safe to run repeatedly (idempotent).
+export async function reconcileDuplicateSoftware(): Promise<{ groups: number; removed: number }> {
+  const out = { groups: 0, removed: 0 };
+  if (!(await isDbAvailable())) return out;
+  try {
+    const rows: any[] = await prisma.software.findMany({ select: { id: true, deviceId: true, name: true, version: true, vendor: true } });
+    const byKey = new Map<string, any[]>();
+    for (const r of rows) {
+      if (!isEcosystemRow((r as any).vendor)) continue;
+      const key = `${r.deviceId}\u0000${String((r as any).vendor || '').toLowerCase()}\u0000${String(r.name || '').toLowerCase()}`;
+      const arr = byKey.get(key);
+      if (arr) arr.push(r);
+      else byKey.set(key, [r]);
+    }
+    for (const [, group] of byKey) {
+      if (group.length < 2) continue;
+      // Keep the highest version; ties keep the first row.
+      let keep = group[0];
+      for (const cand of group.slice(1)) {
+        try {
+          if (compareVersions(String(cand.version || '0'), String(keep.version || '0')) > 0) keep = cand;
+        } catch { /* keep current on compare failure */ }
+      }
+      const dropIds = group.filter((r: any) => r.id !== keep.id).map((r: any) => r.id);
+      if (!dropIds.length) continue;
+      // Normalize the keeper's name to lowercase so future ingests match exactly.
+      try {
+        const lowerName = String(keep.name || '').toLowerCase();
+        if (keep.name !== lowerName) {
+          await prisma.software.update({ where: { id: keep.id }, data: { name: lowerName } }).catch(() => {});
+        }
+      } catch {}
+      await prisma.software.deleteMany({ where: { id: { in: dropIds } } }).catch(() => {});
+      out.groups++;
+      out.removed += dropIds.length;
+    }
+  } catch { /* reconciliation must never throw */ }
+  return out;
+}
+
+// Boot-time sweep (skipped under vitest): existing fleets may already carry
+// `Django` + `django` rows from before normalization. One fire-and-forget pass
+// at import heals them; the exported function above remains the one-shot path
+// for ops/scripts.
+if (process.env.NODE_ENV !== 'test') {
+  void (async () => {
+    try { await reconcileDuplicateSoftware(); } catch {}
+  })();
+}
 
 // SOAR-ready lifecycle shape on every device payload: {state, daysSinceEol,
 // osBuild, exception}. exception is the ACTIVE exception (unexpired + quorum)
@@ -523,11 +592,52 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
     if (parsed.data.collectors?.software) {
       for (const s of parsed.data.collectors.software) {
         const arch = typeof (s as any).arch === 'string' && (s as any).arch.trim() ? String((s as any).arch).slice(0, 32) : undefined;
-        const existing = await prisma.software.findFirst({ where: { deviceId: updated.id, name: s.name } });
-        if (existing) {
-          await prisma.software.update({ where: { id: existing.id }, data: { version: s.version, vendor: s.vendor, cpe: s.cpe, ...(arch !== undefined ? { arch } : {}) } });
+        // Pip/npm normalization: lowercase the name so `Django` and `django`
+        // reconcile to one row. Non-ecosystem software keeps original case.
+        const normName = normalizeEcosystemName(String((s as any).name || ''), (s as any).vendor);
+        const eco = isEcosystemRow((s as any).vendor);
+        let existing: any = null;
+        if (eco) {
+          // Case-insensitive lookup for ecosystem rows (heals historic mixed-case rows).
+          const candidates: any[] = await prisma.software.findMany({ where: { deviceId: updated.id } });
+          const want = normName.toLowerCase();
+          const matches = candidates.filter((c: any) => String(c.name || '').toLowerCase() === want);
+          if (matches.length) {
+            // Multiple historic duplicates in one device: keep newest, drop rest now.
+            let keep = matches[0];
+            for (const cand of matches.slice(1)) {
+              try {
+                if (compareVersions(String(cand.version || '0'), String(keep.version || '0')) > 0) keep = cand;
+              } catch {}
+            }
+            const drop = matches.filter((m: any) => m.id !== keep.id);
+            if (drop.length) await prisma.software.deleteMany({ where: { id: { in: drop.map((d: any) => d.id) } } }).catch(() => {});
+            existing = keep;
+            // Heal the keeper's casing when it predates normalization.
+            if (String(existing.name) !== normName) {
+              await prisma.software.update({ where: { id: existing.id }, data: { name: normName } }).catch(() => {});
+              existing = { ...existing, name: normName };
+            }
+          } else {
+            existing = await prisma.software.findFirst({ where: { deviceId: updated.id, name: normName } });
+          }
         } else {
-          await prisma.software.create({ data: { deviceId: updated.id, name: s.name, version: s.version, vendor: s.vendor, cpe: s.cpe, ...(arch !== undefined ? { arch } : {}) } });
+          existing = await prisma.software.findFirst({ where: { deviceId: updated.id, name: (s as any).name } });
+        }
+        if (existing) {
+          // Newest-version wins: never downgrade an ecosystem row with a stale
+          // report from another interpreter in the same payload.
+          let nextVersion = (s as any).version;
+          if (eco) {
+            try {
+              if (compareVersions(String((s as any).version || '0'), String(existing.version || '0')) < 0) {
+                nextVersion = existing.version;
+              }
+            } catch {}
+          }
+          await prisma.software.update({ where: { id: existing.id }, data: { ...(eco ? { name: normName } : {}), version: nextVersion, vendor: (s as any).vendor, cpe: (s as any).cpe, ...(arch !== undefined ? { arch } : {}) } });
+        } else {
+          await prisma.software.create({ data: { deviceId: updated.id, name: eco ? normName : (s as any).name, version: (s as any).version, vendor: (s as any).vendor, cpe: (s as any).cpe, ...(arch !== undefined ? { arch } : {}) } });
         }
       }
       // Auto-correlation: data-driven (aliases + semantic version compare) — no hardcoded rules
@@ -688,7 +798,18 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
                     })()) === true) {
                       // ring gate blocked — audit already written
                     } else {
-                    const params: any = { pkg: s.name, targetVersion: v.fixedVersion || 'latest', cve: v.cveId };
+                    // Empty-pkg guard (mirrors POST /remediations/preview):
+                    // package-less findings (EOL detectors, whitespace-only
+                    // names) must never auto-create a pkg_update — they would
+                    // be unverifiable nonsense tasks. Skip with an audit.
+                    const autoPkg = String((s as any)?.name || '').trim();
+                    if (!autoPkg) {
+                      try {
+                        const { appendAudit } = await import('../audit/routes.js');
+                        await appendAudit({ action: 'remediation.auto_suppressed_recent', targetType: 'device', targetId: updated.id, afterJson: { cve: v.cveId, pkg: '', risk, window: 'no-package-evidence', reason: 'no package evidence — needs operator review' } });
+                      } catch {}
+                    } else {
+                    const params: any = { pkg: autoPkg, targetVersion: v.fixedVersion || 'latest', cve: v.cveId };
                     const payloadHash = 'sha256:' + crypto.createHash('sha256').update(JSON.stringify(params)).digest('hex').slice(0, 16);
                     await prisma.remediationTask.create({
                       data: {
@@ -707,6 +828,7 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
                       const { appendAudit } = await import('../audit/routes.js');
                       await appendAudit({ action: 'remediation.auto_created', targetType: 'device', targetId: updated.id, afterJson: { cve: v.cveId, pkg: s.name, risk, policyId: pol.id, requireApproval } });
                     } catch {}
+                    }
                     }
                   }
                 }
@@ -1040,14 +1162,25 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
         const toUpdate: any[] = [];
         for (const s of oq.software) {
           if (!s?.name) continue;
-          const key = String(s.name).toLowerCase();
-          const existing = existingSwMap.get(key);
+          // Normalize pip/npm names to lowercase here too (same contract as
+          // the primary collectors.software path above).
+          const oqNorm = normalizeEcosystemName(String(s.name), (s as any).vendor);
+          const key = oqNorm.toLowerCase();
+          const existing = existingSwMap.get(key) || existingSwMap.get(String(s.name).toLowerCase());
           if (existing) {
             if (s.version && existing.version !== String(s.version)) {
-              toUpdate.push(prisma.software.update({ where: { id: existing.id }, data: { version: String(s.version) } }));
+              // Newest-version wins so a stale reporter never downgrades the row.
+              let next = String(s.version);
+              try {
+                if (compareVersions(String(s.version || '0'), String(existing.version || '0')) < 0) next = String(existing.version);
+              } catch {}
+              toUpdate.push(prisma.software.update({ where: { id: existing.id }, data: { ...(isEcosystemRow((s as any).vendor) ? { name: oqNorm.slice(0, 200) } : {}), version: next } }));
+            } else if (isEcosystemRow((s as any).vendor) && String(existing.name) !== oqNorm) {
+              toUpdate.push(prisma.software.update({ where: { id: existing.id }, data: { name: oqNorm.slice(0, 200) } }));
             }
           } else {
-            toCreate.push({ deviceId: updated.id, name: String(s.name).slice(0, 200), version: String(s.version || '0'), vendor: s.vendor ? String(s.vendor).slice(0, 100) : 'osquery' });
+            const createName = isEcosystemRow((s as any).vendor) ? oqNorm.slice(0, 200) : String(s.name).slice(0, 200);
+            toCreate.push({ deviceId: updated.id, name: createName, version: String(s.version || '0'), vendor: s.vendor ? String(s.vendor).slice(0, 100) : 'osquery' });
           }
         }
         // Batch

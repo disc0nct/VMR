@@ -142,11 +142,18 @@ func osBuild() string {
 }
 
 func mapArch(a string) string {
+	if strings.TrimSpace(a) == "" {
+		return "unknown"
+	}
 	switch a {
 	case "amd64":
 		return "x86_64"
 	case "arm64":
 		return "aarch64"
+	case "386":
+		return "x86"
+	case "arm":
+		return "arm"
 	default:
 		return a
 	}
@@ -555,7 +562,10 @@ func pipFreezeFrom(bin string, args ...string) []map[string]string {
 }
 
 // pipPackages collects `pip freeze` from every interpreter present
-// (python3/python via -m pip, pip3/pip directly), deduped by lowercase name.
+// (python3/python/py via -m pip, pip3/pip directly), deduped by lowercase
+// name. Windows hosts commonly expose only the `py` launcher or a Store
+// `python.exe` with no `python3` — probe `py` too so those hosts still
+// report pip ecosystems. Fail-soft: absent interpreters yield zero rows.
 func pipPackages() []map[string]string {
 	var out []map[string]string
 	seen := map[string]bool{}
@@ -579,8 +589,14 @@ func pipPackages() []map[string]string {
 	if _, err := exec.LookPath("python"); err == nil {
 		collect(pipFreezeFrom("python", "-m", "pip", "freeze", "--all"))
 	}
+	// Windows `py` launcher (PEP 397): `py -m pip freeze` reaches the same
+	// site-packages when neither python3 nor python is on PATH (Store,
+	// per-user installs, Win7-era setups). Pure exe, no shell needed.
+	if _, err := exec.LookPath("py"); err == nil {
+		collect(pipFreezeFrom("py", "-m", "pip", "freeze", "--all"))
+	}
 	if len(out) == 0 {
-		log.Printf("pip inventory: no interpreter present (tried pip3/pip/python3/python) — skipping")
+		log.Printf("pip inventory: no interpreter present (tried pip3/pip/python3/python/py) — skipping")
 	}
 	return out
 }
@@ -621,13 +637,44 @@ func parseNpmLsJson(data string) []map[string]string {
 	return out
 }
 
+// npmBinPresent reports whether an npm entry point is reachable. On Windows
+// npm ships as an npm.cmd shim; LookPath("npm") usually resolves it via
+// PATHEXT, but some Win7/PATH layouts only resolve the explicit .cmd name,
+// so probe both. Pure-ish (PATH lookup only) and fail-soft.
+func npmBinPresent() bool {
+	if _, err := exec.LookPath("npm"); err == nil {
+		return true
+	}
+	if runtime.GOOS == "windows" {
+		if _, err := exec.LookPath("npm.cmd"); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// runNpmLs runs `npm ls -g --depth=0 --json` portably. npm on Windows is a
+// .cmd shim which CreateProcess cannot execute directly (Go 1.20, Win7) —
+// route through `cmd /c` there; direct exec elsewhere. Returns combined
+// output (exit code ignored: npm prints valid JSON on non-zero for
+// extraneous/peer issues).
+func runNpmLs() string {
+	if runtime.GOOS == "windows" {
+		out, _ := runCmd(60*time.Second, "cmd", "/c", "npm", "ls", "-g", "--depth=0", "--json")
+		return out
+	}
+	out, _ := runCmd(60*time.Second, "npm", "ls", "-g", "--depth=0", "--json")
+	return out
+}
+
 // npmPackages collects `npm ls -g --depth=0 --json` globals (fail-soft).
+// Absent node/npm yields zero rows, never an error.
 func npmPackages() []map[string]string {
-	if _, err := exec.LookPath("npm"); err != nil {
+	if !npmBinPresent() {
 		log.Printf("npm inventory: npm not on PATH — skipping")
 		return nil
 	}
-	out, _ := runCmd(60*time.Second, "npm", "ls", "-g", "--depth=0", "--json")
+	out := runNpmLs()
 	// npm exits non-zero for extraneous/peer problems while still printing
 	// valid JSON — parse whenever the body looks like JSON.
 	rows := parseNpmLsJson(out)
@@ -1036,9 +1083,13 @@ func managerCapabilities() map[string]bool {
 		probe("dism", "dism")
 		probe("powershell", "powershell")
 		// Interpreters double as ecosystem managers for pip/npm actions.
+		// python covers python/python3/py (Store, launcher, legacy);
+		// pip is probed separately so the server gate sees the real
+		// `pip freeze` capability even when only `py -m pip` exists.
 		probe("python", "python", "python3", "py")
+		probe("pip", "pip3", "pip")
 		probe("node", "node", "nodejs")
-		probe("npm", "npm")
+		probe("npm", "npm", "npm.cmd")
 	} else {
 		probe("apt", "apt", "apt-get")
 		probe("dpkg", "dpkg", "dpkg-query")
@@ -1151,7 +1202,10 @@ func softwareFromHashtable(s, defaultVendor string) (map[string]string, bool) {
 }
 
 // normalizeSoftwareRow converts a row whose name embeds a "@{...}" hashtable
-// string into a real object; all other rows pass through untouched.
+// string into a real object, then guarantees arch/vendor completeness:
+// every row leaves here with a non-empty arch (host-native GOARCH normal
+// form via mapArch, "unknown" when undetectable) and a truthful vendor
+// ("unknown" only when no source claimed one — never empty).
 func normalizeSoftwareRow(row map[string]string) map[string]string {
 	if row == nil {
 		return row
@@ -1163,7 +1217,7 @@ func normalizeSoftwareRow(row map[string]string) map[string]string {
 		}
 		if i := strings.Index(name, "@{"); i >= 0 {
 			if converted, ok := softwareFromHashtable(name[i:], defVendor); ok {
-				return converted
+				row = converted
 			}
 		}
 	}
@@ -1171,8 +1225,14 @@ func normalizeSoftwareRow(row map[string]string) map[string]string {
 	// unverifiable via the API — Software.arch exists server-side now).
 	// Host-native only (the process bitness IS the OS bitness for the
 	// packages these collectors enumerate): GOARCH normal form, never empty.
-	if row["arch"] == "" {
+	if strings.TrimSpace(row["arch"]) == "" {
 		row["arch"] = mapArch(runtime.GOARCH)
+		if strings.TrimSpace(row["arch"]) == "" {
+			row["arch"] = "unknown"
+		}
+	}
+	if strings.TrimSpace(row["vendor"]) == "" {
+		row["vendor"] = "unknown"
 	}
 	return row
 }

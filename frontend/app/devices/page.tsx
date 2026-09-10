@@ -144,10 +144,9 @@ export default function DevicesPage() {
   const filtered = devices.filter(d =>
     osMatches(d) &&
     (!tierFilter || normalizeTier(`T${d.criticality}`) === normalizeTier(tierFilter) || `T${d.criticality}` === tierFilter)
-    // hostname-only client narrowing: server q already matched
-    // hostname/group/os, so re-filtering hostname here can't hide a server
-    // hit — it only narrows while the debounced query is in flight.
-    && (!search.trim() || String(d?.hostname || "").toLowerCase().includes(search.trim().toLowerCase()) || (serverQ && search.trim() === serverQ))
+    // No hostname re-filtering here: the debounced server `q` already matched
+    // hostname/group/os, and client-side narrowing would hide server hits
+    // (e.g. group/OS matches whose hostname lacks the query text).
   );
   const hasFilters = Boolean(osFilter || tierFilter || search.trim());
   function clearFilters() { setOsFilter(""); setTierFilter(""); setSearch(""); }
@@ -199,10 +198,10 @@ export default function DevicesPage() {
             <div className="vmr-filter-row flex flex-wrap gap-4 items-end">
               <div className="flex-1 min-w-[180px]">
                 <SearchField value={search} onChange={setSearch} name="search">
-                  <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Search hostname</Label>
+                  <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Search hosts</Label>
                   <SearchField.Group>
                     <SearchField.SearchIcon />
-                    <SearchField.Input placeholder="Filter by hostname…" className="mono text-xs" />
+                    <SearchField.Input placeholder="Hostname, group, or OS…" className="mono text-xs" />
                     <SearchField.ClearButton />
                   </SearchField.Group>
                 </SearchField>
