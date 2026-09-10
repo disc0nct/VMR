@@ -1,6 +1,6 @@
 "use client";
 import { useEffect, useState } from "react";
-import { Check, Radar, RotateCcw, Trash2 } from "lucide-react";
+import { Check, Radar, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
 import Link from "next/link";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Button, Skeleton } from "../../components/ui";
@@ -28,7 +28,41 @@ export default function SettingsPage() {
   const canManageSettings = auth.isSuperAdmin;
   const roleLabel = auth.user?.role || "not signed in";
 
-  useEffect(() => { auth.load(); load(); }, []);
+  useEffect(() => { auth.load(); load(); loadTrivy(); }, []);
+
+  // --- Trivy engine & DB lifecycle ---
+  const [trivy, setTrivy] = useState<any | null>(null);
+  const [trivyChecking, setTrivyChecking] = useState(false);
+  const [trivyCheckResult, setTrivyCheckResult] = useState("");
+
+  function loadTrivy() {
+    fetch(`${API}/settings/trivy`, { headers: authHeaders() })
+      .then(r => (r.ok ? r.json() : Promise.reject(r.status)))
+      .then(d => setTrivy(d))
+      .catch(() => setTrivy(null));
+  }
+
+  async function checkTrivyUpdates() {
+    setTrivyChecking(true);
+    setTrivyCheckResult("");
+    try {
+      const r = await fetch(`${API}/settings/trivy/check`, { method: "POST", headers: { "Content-Type": "application/json", ...authHeaders() } });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        setTrivyCheckResult(r.status === 403 ? "Requires SuperAdmin permissions." : `Check failed (${r.status})${typeof j.error === "string" ? `: ${j.error}` : ""}`);
+      } else {
+        const e = j.engine || {};
+        if (e.error) setTrivyCheckResult(`Engine check failed: ${e.error}`);
+        else if (e.updateAvailable) setTrivyCheckResult(`New engine version ${e.latest} available${j.engine?.autoSynced ? "" : " — enable auto-update or run scripts/sync-trivy.ps1"}.`);
+        else setTrivyCheckResult(`Engine up to date (${e.staged}) · DB ${j.db?.ok ? "re-synced" : (j.db?.skipped || j.db?.error || "current")}.`);
+        loadTrivy();
+      }
+    } catch {
+      setTrivyCheckResult("Network error — cannot reach API (is backend on :3001?)");
+    }
+    setTrivyChecking(false);
+    setTimeout(() => setTrivyCheckResult(""), 12000);
+  }
 
   function load() {
     fetch(`${API}/settings`, { headers: authHeaders() }).then(r => r.json()).then(d => {
@@ -335,6 +369,62 @@ export default function SettingsPage() {
                   </div>
                   <Button variant="secondary" onClick={triggerAll}>{triggerArmed ? (<><Check size={14} className="shrink-0" />Confirm fleet scan</>) : (<><Radar size={14} className="shrink-0" />Trigger all</>)}</Button>
                 </div>
+              </div>
+            </Card>
+
+            {/* Trivy engine + DB lifecycle */}
+            <Card title="Trivy engine & vulnerability database" subtitle="Versions, update checks, and auto-update policy for the deep-scanning stack">
+              <div className="space-y-4">
+                {/* Version & health rows */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="border border-[var(--border-default)] rounded-lg p-3">
+                    <div className="text-2xs font-mono uppercase tracking-wide text-text-muted">Engine (trivy binary)</div>
+                    <div className="mt-1.5 flex items-baseline gap-2 flex-wrap">
+                      <span className="text-sm font-semibold text-text-primary mono">{trivy?.stagedVersion || "not mirrored"}</span>
+                      {trivy?.updateAvailable && trivy?.latest && (
+                        <span className="text-2xs px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-600 dark:text-amber-400 border border-amber-500/30">update available: {trivy.latest}</span>
+                      )}
+                      {!trivy?.updateAvailable && trivy?.latest && (
+                        <span className="text-2xs px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30">up to date</span>
+                      )}
+                    </div>
+                    <div className="text-2xs text-text-muted mt-1">
+                      {trivy?.lastChecked ? `last checked ${new Date(trivy.lastChecked).toLocaleString()}` : "never checked"}
+                      {trivy?.binaries && ` · ${Object.keys(trivy.binaries).length} platform build(s) mirrored`}
+                    </div>
+                  </div>
+                  <div className="border border-[var(--border-default)] rounded-lg p-3">
+                    <div className="text-2xs font-mono uppercase tracking-wide text-text-muted">Vulnerability database (trivy-db)</div>
+                    <div className="mt-1.5 flex items-baseline gap-2 flex-wrap">
+                      <span className="text-sm font-semibold text-text-primary mono">{trivy?.dbSeed ? `${(trivy.dbSeed.sizeBytes / 1048576).toFixed(0)} MB` : "not seeded"}</span>
+                      {trivy?.dbSeed && <span className="text-2xs text-text-muted">seeded {new Date(trivy.dbSeed.modifiedAt).toLocaleString()}</span>}
+                    </div>
+                    <div className="text-2xs text-text-muted mt-1">served to agents at provisioning · agents pull from this server, never the public internet</div>
+                  </div>
+                </div>
+
+                {/* Unified check button */}
+                <div className="flex items-center gap-3 flex-wrap">
+                  <Button variant="secondary" onClick={checkTrivyUpdates} disabled={trivyChecking || !canManageSettings}>
+                    {trivyChecking ? "Checking…" : (<><RefreshCw size={14} className="shrink-0" />Check for Updates</>)}
+                  </Button>
+                  {!canManageSettings && <span className="text-2xs text-text-muted">Requires SuperAdmin to check or change.</span>}
+                  {trivyCheckResult && (
+                    <span className={`text-xs ${trivyCheckResult.includes("error") || trivyCheckResult.includes("fail") ? "text-vermilion" : "text-text-secondary"}`}>{trivyCheckResult}</span>
+                  )}
+                </div>
+
+                {/* Granular auto-update toggles */}
+                <Toggle k="trivy_auto_update_engine" label="Auto-update engine binary"
+                  desc="When a new Trivy release is detected upstream, the server mirror fetches and stages the new build automatically. Agents provision the new engine at their next install/scan cycle."
+                  on={trivy?.autoUpdateEngine ?? true}
+                  onToggle={() => { const v = !(trivy?.autoUpdateEngine ?? true); setTrivy((t: any) => ({ ...t, autoUpdateEngine: v })); update("trivy_auto_update_engine", v ? "true" : "false"); }}
+                  disabled={!canManageSettings} reason={canManageSettings ? undefined : `Requires SuperAdmin — you are ${roleLabel}`} />
+                <Toggle k="trivy_auto_update_db" label="Auto-update database (trivy-db)"
+                  desc="Keeps the mirrored vulnerability DB fresh — the seed re-syncs on a daily schedule (and whenever a check finds it older than 24h). Agents seed their local cache from this mirror."
+                  on={trivy?.autoUpdateDb ?? true}
+                  onToggle={() => { const v = !(trivy?.autoUpdateDb ?? true); setTrivy((t: any) => ({ ...t, autoUpdateDb: v })); update("trivy_auto_update_db", v ? "true" : "false"); }}
+                  disabled={!canManageSettings} reason={canManageSettings ? undefined : `Requires SuperAdmin — you are ${roleLabel}`} />
               </div>
             </Card>
 

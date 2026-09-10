@@ -1,5 +1,9 @@
 import { Router } from 'express';
 import { z } from 'zod';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb } from '../../lib/db.js';
 import { authRequired, requireRole } from '../../middleware/auth.js';
@@ -50,7 +54,7 @@ settingsRouter.get('/', async (_req: any, res) => {
 });
 
 const updateSchema = z.object({
-  key: z.enum(['auto_remediation_enabled', 'auto_verify_remediation', 'scan_frequency_hours', 'default_scan_group', 'max_findings_per_scan'] as [string, ...string[]]),
+  key: z.enum(['auto_remediation_enabled', 'auto_verify_remediation', 'scan_frequency_hours', 'default_scan_group', 'max_findings_per_scan', 'trivy_auto_update_engine', 'trivy_auto_update_db'] as [string, ...string[]]),
   value: z.string(),
 });
 
@@ -59,7 +63,7 @@ settingsRouter.put('/', requireRole('SuperAdmin'), async (req: any, res) => {
   if (!parsed.success) return res.status(400).json({ error: parsed.error.issues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; ') });
   if (!(await isDbAvailable())) return res.status(503).json({ error: 'Settings require DB' });
   const { key, value } = parsed.data;
-  if ((key === 'auto_remediation_enabled' || key === 'auto_verify_remediation') && !['true', 'false'].includes(value)) {
+  if ((key === 'auto_remediation_enabled' || key === 'auto_verify_remediation' || key === 'trivy_auto_update_engine' || key === 'trivy_auto_update_db') && !['true', 'false'].includes(value)) {
     return res.status(400).json({ error: `${key} must be "true" or "false"` });
   }
   await prisma.platformSetting.upsert({ where: { key }, update: { value }, create: { key, value } });
@@ -73,6 +77,68 @@ settingsRouter.put('/', requireRole('SuperAdmin'), async (req: any, res) => {
 settingsRouter.get('/auto-remediation', async (_req: any, res) => {
   const enabled = await isAutoRemediationEnabled();
   res.json({ auto_remediation_enabled: enabled });
+});
+
+// --- Trivy engine + DB lifecycle (Settings page) ---
+// GET  /settings/trivy           — status: staged/latest versions, db age,
+//                                  lastChecked, both toggle states
+// PUT  /settings  (key: trivy_auto_update_engine|trivy_auto_update_db)
+// POST /settings/trivy/check     — unified "Check for Updates" (SuperAdmin)
+
+const TRIVY_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../agent/dist/trivy');
+
+function trivyStatusPayload() {
+  let stagedVersion: string | null = null;
+  try {
+    const meta = JSON.parse(fs.readFileSync(path.join(TRIVY_DIR, 'trivy-meta.json'), 'utf8'));
+    stagedVersion = String(meta.version || '') || null;
+  } catch {}
+  let dbSeed: { sizeBytes: number; modifiedAt: string } | null = null;
+  try {
+    const st = fs.statSync(path.join(TRIVY_DIR, 'trivy-db.tar.gz'));
+    dbSeed = { sizeBytes: st.size, modifiedAt: st.mtime.toISOString() };
+  } catch {}
+  const binaryFiles = ['trivy-windows-amd64.exe', 'trivy-linux-amd64', 'trivy-linux-arm64'];
+  const binaries: Record<string, { sizeBytes: number; sha256: string }> = {};
+  for (const f of binaryFiles) {
+    try {
+      const p = path.join(TRIVY_DIR, f);
+      const st = fs.statSync(p);
+      binaries[f] = { sizeBytes: st.size, sha256: crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex') };
+    } catch {}
+  }
+  return { stagedVersion, dbSeed, binaries };
+}
+
+settingsRouter.get('/trivy', async (_req: any, res) => {
+  if (!(await isDbAvailable())) return res.status(503).json({ error: 'Settings require DB' });
+  const rows = await prisma.platformSetting.findMany({ where: { key: { in: ['trivy_update_available', 'trivy_last_checked', 'trivy_auto_update_engine', 'trivy_auto_update_db'] } } });
+  const map: Record<string, string> = {};
+  for (const r of rows) map[r.key] = r.value;
+  let updateInfo: any = null;
+  try { updateInfo = map.trivy_update_available ? JSON.parse(map.trivy_update_available) : null; } catch {}
+  res.json({
+    ...trivyStatusPayload(),
+    latest: updateInfo?.latest ?? null,
+    updateAvailable: !!updateInfo,
+    lastChecked: map.trivy_last_checked ?? null,
+    autoUpdateEngine: map.trivy_auto_update_engine ? map.trivy_auto_update_engine !== 'false' : true,
+    autoUpdateDb: map.trivy_auto_update_db ? map.trivy_auto_update_db !== 'false' : true,
+  });
+});
+
+settingsRouter.post('/trivy/check', requireRole('SuperAdmin'), async (_req: any, res) => {
+  // Unified update check: queries upstream for the engine release AND runs
+  // the db freshness check (which re-syncs when the db toggle is ON and the
+  // seed is stale). Reports both results.
+  const { checkTrivyRelease, syncTrivyDbIfStale } = await import('../../worker/trivy-release.js');
+  const engine = await checkTrivyRelease();
+  const db = await syncTrivyDbIfStale();
+  try {
+    const a: any = await import('../audit/routes.js');
+    await a.appendAudit({ action: 'trivy.manual_check', targetType: 'platform', targetId: 'trivy', afterJson: { engine, db } });
+  } catch {}
+  res.json({ engine, db, ...trivyStatusPayload(), lastChecked: new Date().toISOString() });
 });
 
 // --- Fleet-data reset (Settings Danger Zone) ---

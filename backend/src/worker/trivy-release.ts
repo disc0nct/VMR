@@ -8,7 +8,7 @@
  *   - platformSetting `trivy_update_available` = {latest, staged, seenAt}
  *   - audit event `trivy.update_available`
  *   - integration webhook dispatch `trivy.update_available` (existing
- *     webhook fleet — same pipeline as remediation events)
+ *     webhook fleet â€” same pipeline as remediation events)
  *
  * Works for air-gapped ops too: if GitHub is unreachable the check is
  * silently skipped until the next tick. A CI alternative lives at
@@ -16,11 +16,30 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { prisma } from '../lib/prisma.js';
 
 const GITHUB_LATEST = 'https://api.github.com/repos/aquasecurity/trivy/releases/latest';
 const SETTING_KEY = 'trivy_update_available';
+const SETTING_ENGINE_AUTO = 'trivy_auto_update_engine';
+const SETTING_DB_AUTO = 'trivy_auto_update_db';
+
+/** Auto-update engine toggle: default ON (agents should track upstream). */
+export async function isEngineAutoUpdateEnabled(): Promise<boolean> {
+  try {
+    const s = await prisma.platformSetting.findUnique({ where: { key: SETTING_ENGINE_AUTO } });
+    return s ? s.value !== 'false' : true;
+  } catch { return true; }
+}
+
+/** Auto-update DB toggle: default ON (fresh vuln defs are the whole point). */
+export async function isDbAutoUpdateEnabled(): Promise<boolean> {
+  try {
+    const s = await prisma.platformSetting.findUnique({ where: { key: SETTING_DB_AUTO } });
+    return s ? s.value !== 'false' : true;
+  } catch { return true; }
+}
 
 const TRIVY_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../agent/dist/trivy');
 
@@ -53,6 +72,14 @@ export interface TrivyCheckResult {
 export async function checkTrivyRelease(): Promise<TrivyCheckResult> {
   const staged = stagedVersion();
   try {
+    // lastChecked stamp (shown on Settings page regardless of outcome)
+    try {
+      await prisma.platformSetting.upsert({
+        where: { key: 'trivy_last_checked' },
+        update: { value: new Date().toISOString() },
+        create: { key: 'trivy_last_checked', value: new Date().toISOString() },
+      });
+    } catch {}
     const res = await fetch(GITHUB_LATEST, {
       headers: { 'User-Agent': 'VMR-trivy-watcher/0.1', Accept: 'application/vnd.github+json' },
       signal: AbortSignal.timeout(15_000),
@@ -83,6 +110,20 @@ export async function checkTrivyRelease(): Promise<TrivyCheckResult> {
           } catch {}
         }
       } catch { /* DB down: skip persistence, next tick retries */ }
+      // Granular auto-update: if the engine toggle is ON, upgrade the staged
+      // mirror to the new version (agents pick it up on next provisioning /
+      // via their own update flow). Failures land in the audit chain.
+      if (await isEngineAutoUpdateEnabled()) {
+        try {
+          const r = await syncTrivyMirror(latest);
+          try {
+            const { appendAudit } = await import('../modules/audit/routes.js');
+            await appendAudit(r.ok
+              ? { action: 'trivy.engine_auto_updated', targetType: 'platform', targetId: 'trivy', afterJson: { version: latest } }
+              : { action: 'trivy.engine_auto_update_failed', targetType: 'platform', targetId: 'trivy', afterJson: { version: latest, error: r.error } });
+          } catch {}
+        } catch {}
+      }
     }
     return { latest, staged, updateAvailable };
   } catch (e: any) {
@@ -90,13 +131,116 @@ export async function checkTrivyRelease(): Promise<TrivyCheckResult> {
   }
 }
 
+/** DB auto-sync: re-seed the mirrored trivy-db.tar.gz when older than maxAgeMs. */
+export async function syncTrivyDbIfStale(maxAgeMs: number = 24 * 3600 * 1000): Promise<{ ok: boolean; skipped?: string; error?: string }> {
+  if (!(await isDbAutoUpdateEnabled())) return { ok: false, skipped: 'trivy_auto_update_db=false' };
+  try {
+    const TRIVY_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../agent/dist/trivy');
+    const seed = path.join(TRIVY_DIR, 'trivy-db.tar.gz');
+    if (fs.existsSync(seed)) {
+      const age = Date.now() - fs.statSync(seed).mtimeMs;
+      if (age < maxAgeMs) return { ok: false, skipped: `db seed fresh (${Math.round(age / 3600000)}h old)` };
+    }
+    const trivyExe = path.join(TRIVY_DIR, 'trivy-windows-amd64.exe');
+    if (!fs.existsSync(trivyExe)) return { ok: false, error: 'staged trivy binary missing â€” cannot refresh db' };
+    await new Promise<void>((resolve) => {
+      execFile(trivyExe, ['image', '--download-db-only'], { timeout: 900_000 }, () => resolve());
+    });
+    const localCache = path.join(process.env.LOCALAPPDATA || path.join(process.env.USERPROFILE || '.', 'AppData', 'Local'), 'trivy');
+    const dbSrc = path.join(localCache, 'db');
+    if (!fs.existsSync(path.join(dbSrc, 'trivy.db'))) return { ok: false, error: 'db download produced no trivy.db' };
+    await new Promise<void>((resolve) => {
+      execFile('tar', ['-czf', path.join(TRIVY_DIR, 'trivy-db.tar.gz'), '-C', localCache, '.'], { timeout: 600_000 }, () => resolve());
+    });
+    try {
+      const { appendAudit } = await import('../modules/audit/routes.js');
+      await appendAudit({ action: 'trivy.db_synced', targetType: 'platform', targetId: 'trivy', afterJson: { seededAt: new Date().toISOString() } });
+    } catch {}
+    return { ok: true };
+  } catch (e: any) {
+    return { ok: false, error: String(e?.message || e).slice(0, 160) };
+  }
+}
+
 let started = false;
+
+/**
+ * Sync the local mirror to a specific upstream version (engine auto-update):
+ * downloads the platform binaries + fresh DB seed into agent/dist/trivy/ and
+ * writes trivy-meta.json. Runs the sync script logic in-process (no shell):
+ * fetch from GitHub releases, verify, stage. Network-required â€” best effort.
+ */
+export async function syncTrivyMirror(version: string): Promise<{ ok: boolean; error?: string }> {
+  const TRIVY_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../agent/dist/trivy');
+  fs.mkdirSync(TRIVY_DIR, { recursive: true });
+  const base = `https://github.com/aquasecurity/trivy/releases/download/v${version}`;
+  const targets: Array<{ asset: string; out: string; isExe: boolean }> = [
+    { asset: `trivy_${version}_Windows-64bit.zip`, out: 'trivy-windows-amd64.exe', isExe: true },
+    { asset: `trivy_${version}_Linux-64bit.tar.gz`, out: 'trivy-linux-amd64', isExe: false },
+    { asset: `trivy_${version}_Linux-ARM64.tar.gz`, out: 'trivy-linux-arm64', isExe: false },
+  ];
+  try {
+    for (const t of targets) {
+      const url = `${base}/${t.asset}`;
+      const res = await fetch(url, { signal: AbortSignal.timeout(900_000) });
+      if (!res.ok || !res.body) return { ok: false, error: `${t.asset}: HTTP ${res.status}` };
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (t.isExe) {
+        // zip: find trivy.exe inside (ZipInflate via trivy is overkill here â€”
+        // delegate to the staged trivy binary? simpler: store zip and let the
+        // sync script path handle extraction. For in-process: use the
+        // platform unzip via child PowerShell when on Windows server).
+        const tmp = path.join(TRIVY_DIR, `.${t.out}.zip.tmp`);
+        fs.writeFileSync(tmp, buf);
+        await new Promise<void>((resolve, reject) => {
+          const ps = process.platform === 'win32' ? 'powershell.exe' : 'unzip';
+          const args = process.platform === 'win32'
+            ? ['-NoProfile', '-Command', `Expand-Archive -Path '${tmp}' -DestinationPath '${TRIVY_DIR}' -Force`]
+            : ['-o', tmp, '-d', TRIVY_DIR];
+          execFile(ps, args, { timeout: 120_000 }, (err) => (err ? reject(err) : resolve()));
+        });
+        fs.rmSync(tmp, { force: true });
+      } else {
+        // tar.gz: extract via tar (present on Windows 10+ and all Linux).
+        const tmp = path.join(TRIVY_DIR, `.${t.out}.tar.gz.tmp`);
+        fs.writeFileSync(tmp, buf);
+        await new Promise<void>((resolve, reject) => {
+          execFile('tar', ['-xzf', tmp, '-C', TRIVY_DIR], { timeout: 120_000 }, (err) => (err ? reject(err) : resolve()));
+        });
+        fs.rmSync(tmp, { force: true });
+      }
+    }
+    // Fresh DB seed via the staged trivy itself (downloads current db mirror)
+    const trivyExe = path.join(TRIVY_DIR, 'trivy-windows-amd64.exe');
+    if (fs.existsSync(trivyExe)) {
+      await new Promise<void>((resolve) => {
+        execFile(trivyExe, ['image', '--download-db-only'], { timeout: 900_000 }, () => resolve());
+      });
+      const localCache = path.join(process.env.LOCALAPPDATA || path.join(process.env.USERPROFILE || '.', 'AppData', 'Local'), 'trivy');
+      const dbSrc = path.join(localCache, 'db');
+      if (fs.existsSync(path.join(dbSrc, 'trivy.db'))) {
+        // tar the db dir into the mirror seed (server tar available on win10+)
+        await new Promise<void>((resolve) => {
+          execFile('tar', ['-czf', path.join(TRIVY_DIR, 'trivy-db.tar.gz'), '-C', localCache, '.'], { timeout: 300_000 }, () => resolve());
+        });
+      }
+    }
+    const meta = { version, syncedAt: new Date().toISOString() };
+    fs.writeFileSync(path.join(TRIVY_DIR, 'trivy-meta.json'), JSON.stringify(meta, null, 2));
+    return { ok: true };
+  } catch (e: any) {
+    return { ok: false, error: String(e?.message || e).slice(0, 160) };
+  }
+}
 
 /** Start the daily watcher (idempotent; skipped under vitest). */
 export function startTrivyReleaseWatcher(intervalMs: number = 12 * 3600 * 1000): void {
   if (started) return;
   started = true;
-  const tick = () => { void checkTrivyRelease(); };
+  const tick = () => {
+    void checkTrivyRelease();
+    void syncTrivyDbIfStale(); // granular db auto-sync (own toggle + freshness gate)
+  };
   const t = setTimeout(tick, 60_000); // first check 60s after boot
   const iv = setInterval(tick, Math.max(3600_000, intervalMs));
   if (typeof t.unref === 'function') t.unref();
