@@ -80,7 +80,11 @@ func openLogFileLocked(dataDir string, toStderr bool) error {
 		w = io.MultiWriter(f, os.Stderr)
 	}
 	log.SetOutput(w)
-	log.SetFlags(log.LstdFlags | log.LUTC)
+	// Local system time (LstdFlags default): journald, Event Viewer and the
+	// file all show the same wall-clock the operator sees. An earlier build
+	// used LUTC here, which produced a confusing 1h+ mismatch against
+	// journald/Event Viewer timestamps on non-UTC hosts.
+	log.SetFlags(log.LstdFlags)
 	agentLogState.file = f
 	agentLogState.size = st.Size()
 	log.Printf("agent logging to %s (%s)", p, logFlushNote)
