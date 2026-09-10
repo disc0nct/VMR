@@ -1,0 +1,10 @@
+{
+  "lynis": {
+    "version": "3.1.7",
+    "tarball": { "file": "lynis-3.1.7.tar.gz" }
+  },
+  "apotrope": {
+    "version": "0.2.0",
+    "exe": { "file": "apotrope.exe" }
+  }
+}
