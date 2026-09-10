@@ -1733,10 +1733,15 @@ export default function FindingsPage() {  const auth = useAuth();
                   const fixedBuild = ev?.os?.fixedBuild || null;
                   // EOL lifecycle notes from the detector ({lifecycle:{state,
                   // eolDate,daysSinceEol}} — lifecycle-sync.ts detectEol).
+                  // Parity with the drawer OS-evidence lifecycle row: device
+                  // relation first (lifecycleState/daysSinceEol ride the
+                  // findings payload), detector evidenceJson.lifecycle fallback.
                   const lc = ev?.lifecycle && typeof ev.lifecycle === "object" ? ev.lifecycle : null;
-                  const eolDate = lc?.eolDate || null;
-                  const eolState = lc?.state || null;
-                  const eolDays = typeof lc?.daysSinceEol === "number" && Number.isFinite(lc.daysSinceEol) ? lc.daysSinceEol : null;
+                  const lifecycleText = formatDeviceLifecycle({
+                    state: (evTarget as any)?.device?.lifecycleState ?? lc?.state,
+                    daysSinceEol: (evTarget as any)?.device?.daysSinceEol ?? lc?.daysSinceEol,
+                    eolDate: lc?.eolDate,
+                  });
                   const kevDue = v?.kevDueDate || null;
                   const matchedAlias = ev?.matchedAlias === true;
                   const scannerSev = ev?.trivy?.severity || ev?.severity || null;
@@ -1755,7 +1760,7 @@ export default function FindingsPage() {  const auth = useAuth();
                   if (swName) rows.push(["Package", <span key="pkg" className="mono text-xs">{swName}</span>]);
                   if (swInstalled) rows.push(["Installed", <span key="ins" className="mono text-xs">{String(swInstalled)}</span>]);
                   if (swFixed) rows.push(["Fixed", <span key="fix" className="mono text-xs">{String(swFixed)}</span>]);
-                  if (eolState || eolDate) rows.push(["OS lifecycle", <span key="eol" className="mono text-xs text-danger">{[eolState, eolDays ? `${eolDays}d past EOL` : null, eolDate].filter(Boolean).join(" · ")}</span>]);
+                  if (lifecycleText && lifecycleText !== "unknown") rows.push(["Lifecycle", <span key="eol" className="mono text-xs text-text-primary">{lifecycleText}</span>]);
                   if (kevDue) rows.push(["KEV due", <span key="kev" className="mono text-xs text-danger">{new Date(kevDue).toLocaleDateString()}</span>]);
                   if (scanner || scanMethod) rows.push(["Scanner", <span key="scan" className="mono text-xs">{[scanner, scanMethod].filter(Boolean).join(" · ")}{priorPkg ? ` (prior: ${priorPkg}${priorVer ? ` ${priorVer}` : ""})` : ""}</span>]);
                   if (scannerSev) rows.push(["Scanner severity", <span key="ssev" className="mono text-xs">{String(scannerSev)} (scanner scale — platform risk above may differ)</span>]);

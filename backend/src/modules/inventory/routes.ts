@@ -534,7 +534,7 @@ inventoryRouter.get('/:id', async (req, res) => {
     const sw = softwareDb.filter(s => s.deviceId === d.id);
     return { device: { ...d, lifecycle: fallbackLifecyclePayload(d), ports: [], services: [] }, software: sw, scannerPatchedNames: [], source: 'fallback' };
   });
-  if (!data) return res.status(404).json({ error: 'Device not found' });
+  if (!data) return res.status(404).json({ error: 'Device not found', code: 'NOT_FOUND' });
   res.json(data);
 });
 

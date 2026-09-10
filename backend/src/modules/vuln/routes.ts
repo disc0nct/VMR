@@ -71,6 +71,23 @@ function getRoleFromReq(req: any): { role: string | null; actorId: string | null
   }
 }
 
+// Canonical severity bands (same cutoffs the UI dropdown uses). Keys are
+// lowercase; normalizeSeverityBand lowercases + trims the raw query value so
+// `?severity=high`, `?severity=High`, `?severity=HIGH` (and surrounding
+// whitespace) all resolve identically. `all`/empty/unknown → null (no filter).
+export const SEVERITY_BANDS: Record<string, { gte: number; lte?: number }> = {
+  critical: { gte: 90 },
+  high: { gte: 70, lte: 89 },
+  medium: { gte: 40, lte: 69 },
+  low: { gte: 0, lte: 39 },
+};
+
+export function normalizeSeverityBand(raw: unknown): { gte: number; lte?: number } | null {
+  const key = String(raw ?? '').trim().toLowerCase();
+  if (!key || key === 'all') return null;
+  return SEVERITY_BANDS[key] ?? null;
+}
+
 vulnRouter.get('/', async (req, res) => {
   const kev = req.query.kev === 'true' ? true : req.query.kev === 'false' ? false : undefined;
   const status = req.query.status as string | undefined;
@@ -80,14 +97,9 @@ vulnRouter.get('/', async (req, res) => {
   // found `?severity=critical` silently ignored — the backend only honored
   // risk_min/max, so a scoped query returned the unfiltered set with no
   // error. Bands compose with every other filter (deviceId, kev, group…).
-  const SEVERITY_BANDS: Record<string, { gte: number; lte?: number }> = {
-    critical: { gte: 90 },
-    high: { gte: 70, lte: 89 },
-    medium: { gte: 40, lte: 69 },
-    low: { gte: 0, lte: 39 },
-  };
-  const severityRaw = String(req.query.severity ?? '').trim().toLowerCase();
-  const severityBand = severityRaw && severityRaw !== 'all' ? (SEVERITY_BANDS[severityRaw] ?? null) : null;
+  // Matching is case-insensitive (`high`, `High`, `HIGH` all map to the same
+  // band) in both the DB and fallback paths via normalizeSeverityBand below.
+  const severityBand = normalizeSeverityBand(req.query.severity);
   // firstSeen window (YYYY-MM-DD or full ISO) — severity bands and the
   // First-Seen date pair filter SERVER-side so the findings UI can page the
   // whole queue (10k+ rows) instead of narrowing a capped 500-row slice.
@@ -464,7 +476,7 @@ vulnRouter.get('/:id', async (req, res) => {
     } catch { linkedTasks = []; }
     return { finding: { ...f, linkedTasks }, source: 'fallback' };
   });
-  if (!data) return res.status(404).json({ error: 'Not found' });
+  if (!data) return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
   res.json(data);
 });
 

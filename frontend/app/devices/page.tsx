@@ -225,7 +225,7 @@ export default function DevicesPage() {
         {loading ? <div className="space-y-2">{[...Array(4)].map((_, i) => <Skeleton key={i} className="h-12" />)}</div>
         : (loadError && devices.length === 0) ? (
           <ErrorState message={loadError} onRetry={() => { setLoading(true); refresh(); }} />
-        ) : devices.length === 0 ? (
+        ) : devices.length === 0 && !hasFilters ? (
           <Card><EmptyState icon="M9 3v2m6-2v2M9 19v2m6-2v2M5 9H3m2 6H3m18-6h-2m-2 6h2M7 19h10a2 2 0 002-2V7a2 2 0 00-2-2H7a2 2 0 00-2 2v10a2 2 0 002 2zM9 9h6v6H9z"
             title="No devices" description="Install the VMR agent on your hosts. Use the enrollment wizard on the dashboard to get started."
             action={<Link href="/"><Button variant="primary">Go to enrollment wizard</Button></Link>} /></Card>

@@ -102,12 +102,12 @@ authRouter.post('/login', async (req, res) => {
     return res.status(429).json({ error: 'Too many login attempts — wait 5 minutes' });
   }
   const user: any = await findUserReal(email);
-  if (!user || !bcrypt.compareSync(password, user.passwordHash)) return res.status(401).json({ error: 'Invalid credentials' });
+  if (!user || !bcrypt.compareSync(password, user.passwordHash)) return res.status(401).json({ error: 'Invalid credentials', code: 'AUTH_REQUIRED' });
   // MFA check: if enabled, a valid TOTP code is mandatory
   if (user.mfaEnabled) {
-    if (!totpCode) return res.status(401).json({ error: 'MFA required', mfaRequired: true });
+    if (!totpCode) return res.status(401).json({ error: 'MFA required', code: 'AUTH_REQUIRED', mfaRequired: true });
     if (!user.mfaSecret || !verifyTotp(user.mfaSecret, totpCode)) {
-      return res.status(401).json({ error: 'Invalid MFA code', mfaRequired: true });
+      return res.status(401).json({ error: 'Invalid MFA code', code: 'AUTH_REQUIRED', mfaRequired: true });
     }
   }
   const token = jwt.sign({ sub: user.id, email: user.email, role: user.role, tenantId: user.tenantId }, JWT_SECRET, { expiresIn: '8h' });
@@ -123,8 +123,8 @@ authRouter.post('/logout', async (req, res) => {
 // --- MFA setup: returns secret + otpauth URL; must then be confirmed with a valid code ---
 authRouter.post('/mfa/setup', async (req, res, next) => {
   const h = req.headers.authorization;
-  if (!h?.startsWith('Bearer ')) return res.status(401).json({ error: 'Missing token' });
-  let p: any; try { p = jwt.verify(h.slice(7), JWT_SECRET, { algorithms: ['HS256'] }); } catch { return res.status(401).json({ error: 'Invalid token' }); }
+  if (!h?.startsWith('Bearer ')) return res.status(401).json({ error: 'Missing token', code: 'AUTH_REQUIRED' });
+  let p: any; try { p = jwt.verify(h.slice(7), JWT_SECRET, { algorithms: ['HS256'] }); } catch { return res.status(401).json({ error: 'Invalid token', code: 'AUTH_REQUIRED' }); }
   try {
     const dbOk = await isDbAvailable();
     if (!dbOk) return res.status(503).json({ error: 'MFA setup requires DB' });
@@ -136,15 +136,15 @@ authRouter.post('/mfa/setup', async (req, res, next) => {
 
 authRouter.post('/mfa/enable', async (req, res, next) => {
   const h = req.headers.authorization;
-  if (!h?.startsWith('Bearer ')) return res.status(401).json({ error: 'Missing token' });
-  let p: any; try { p = jwt.verify(h.slice(7), JWT_SECRET, { algorithms: ['HS256'] }); } catch { return res.status(401).json({ error: 'Invalid token' }); }
+  if (!h?.startsWith('Bearer ')) return res.status(401).json({ error: 'Missing token', code: 'AUTH_REQUIRED' });
+  let p: any; try { p = jwt.verify(h.slice(7), JWT_SECRET, { algorithms: ['HS256'] }); } catch { return res.status(401).json({ error: 'Invalid token', code: 'AUTH_REQUIRED' }); }
   try {
     const { code } = req.body;
     const dbOk = await isDbAvailable();
     if (!dbOk) return res.status(503).json({ error: 'MFA requires DB' });
     const user = await prisma.user.findUnique({ where: { id: p.sub } });
     if (!user?.mfaSecret) return res.status(400).json({ error: 'Run /mfa/setup first' });
-    if (!verifyTotp(user.mfaSecret, code)) return res.status(401).json({ error: 'Invalid code — check authenticator app' });
+    if (!verifyTotp(user.mfaSecret, code)) return res.status(401).json({ error: 'Invalid code — check authenticator app', code: 'AUTH_REQUIRED' });
     await prisma.user.update({ where: { id: p.sub }, data: { mfaEnabled: true } });
     res.json({ ok: true, mfaEnabled: true });
   } catch (e) { next(e); }
@@ -152,12 +152,12 @@ authRouter.post('/mfa/enable', async (req, res, next) => {
 
 authRouter.post('/mfa/disable', async (req, res, next) => {
   const h = req.headers.authorization;
-  if (!h?.startsWith('Bearer ')) return res.status(401).json({ error: 'Missing token' });
-  let p: any; try { p = jwt.verify(h.slice(7), JWT_SECRET, { algorithms: ['HS256'] }); } catch { return res.status(401).json({ error: 'Invalid token' }); }
+  if (!h?.startsWith('Bearer ')) return res.status(401).json({ error: 'Missing token', code: 'AUTH_REQUIRED' });
+  let p: any; try { p = jwt.verify(h.slice(7), JWT_SECRET, { algorithms: ['HS256'] }); } catch { return res.status(401).json({ error: 'Invalid token', code: 'AUTH_REQUIRED' }); }
   try {
     const { password } = req.body;
     const user: any = await findUserReal(p.email);
-    if (!user || !bcrypt.compareSync(password || '', user.passwordHash)) return res.status(401).json({ error: 'Password required to disable MFA' });
+    if (!user || !bcrypt.compareSync(password || '', user.passwordHash)) return res.status(401).json({ error: 'Password required to disable MFA', code: 'AUTH_REQUIRED' });
     const dbOk = await isDbAvailable();
     if (dbOk) await prisma.user.update({ where: { id: p.sub }, data: { mfaEnabled: false, mfaSecret: null } });
     res.json({ ok: true, mfaEnabled: false });
@@ -166,13 +166,13 @@ authRouter.post('/mfa/disable', async (req, res, next) => {
 
 authRouter.get('/me', async (req, res) => {
   const h = req.headers.authorization;
-  if (!h) return res.status(401).json({ error: 'Missing token' });
+  if (!h) return res.status(401).json({ error: 'Missing token', code: 'AUTH_REQUIRED' });
   try {
     const token = h.slice(7);
-    if (await isTokenRevoked(token)) return res.status(401).json({ error: 'Token revoked (logged out)' });
+    if (await isTokenRevoked(token)) return res.status(401).json({ error: 'Token revoked (logged out)', code: 'AUTH_REQUIRED' });
     const p: any = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] });
     res.json({ id: p.sub, email: p.email, role: p.role, tenantId: p.tenantId });
-  } catch { res.status(401).json({ error: 'Invalid token' }); }
+  } catch { res.status(401).json({ error: 'Invalid token', code: 'AUTH_REQUIRED' }); }
 });
 
 // Enrollment: issues one-time enrollment token (for agent installer). Requires a valid

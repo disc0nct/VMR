@@ -99,19 +99,19 @@ export default function ReportsPage() {
     fetch(`${API}/reports/summary?period=${period}`, { headers: authHeader() }).then(async r => {
       if (!r.ok) throw new Error(`summary ${r.status}`);
       setSummary(await r.json());
-    }).catch(() => { /* summary stays null Ã¢â€ â€™ error card + Retry below */ }).finally(() => setSummaryLoading(false));
+    }).catch(() => { /* summary stays null → error card + Retry below */ }).finally(() => setSummaryLoading(false));
     // Same pattern as summary: on failure the state stays null and loading
-    // flips false Ã¢â€ â€™ the card renders an error state, never an infinite skeleton.
+    // flips false → the card renders an error state, never an infinite skeleton.
     setComplianceLoading(true);
     fetch(`${API}/reports/compliance?period=${period}`, { headers: authHeader() }).then(async r => {
       if (!r.ok) throw new Error(`compliance ${r.status}`);
       setCompliance(await r.json());
-    }).catch(() => { /* compliance stays null Ã¢â€ â€™ error card + Retry below */ }).finally(() => setComplianceLoading(false));
+    }).catch(() => { /* compliance stays null → error card + Retry below */ }).finally(() => setComplianceLoading(false));
     setTrendsLoading(true);
     fetch(`${API}/reports/trends?period=${period}`, { headers: authHeader() }).then(async r => {
       if (!r.ok) throw new Error(`trends ${r.status}`);
       setTrends(await r.json());
-    }).catch(() => { /* trends stays null Ã¢â€ â€™ error card + Retry below */ }).finally(() => setTrendsLoading(false));
+    }).catch(() => { /* trends stays null → error card + Retry below */ }).finally(() => setTrendsLoading(false));
   }
 
   useEffect(loadAll, [period]);
@@ -120,7 +120,7 @@ export default function ReportsPage() {
     setExportError("");
     try {
       const res = await fetch(`${API}/reports/export/csv`, { headers: authHeader() });
-      // Never save an error page as .csv Ã¢â‚¬â€ check ok + content-type first.
+      // Never save an error page as .csv — check ok + content-type first.
       if (!res.ok) {
         let detail = "";
         try { detail = (await res.text()).slice(0, 100); } catch {}
@@ -139,7 +139,7 @@ export default function ReportsPage() {
       a.remove();
       URL.revokeObjectURL(url);
     } catch {
-      setExportError("CSV export failed Ã¢â‚¬â€ cannot reach API");
+      setExportError("CSV export failed — cannot reach API");
     }
   }
 
@@ -157,7 +157,7 @@ export default function ReportsPage() {
         setPdf(await res.json());
       }
     } catch {
-      setPdfError("PDF generation failed Ã¢â‚¬â€ cannot reach API");
+      setPdfError("PDF generation failed — cannot reach API");
     }
     setLoadingPdf(false);
   }
@@ -168,7 +168,7 @@ export default function ReportsPage() {
     setBundleError("");
     try {
       const res = await fetch(`${API}/reports/evidence/bundle.zip`, { headers: authHeader() });
-      // Never save an error page as .zip Ã¢â‚¬â€ check ok before blobbing.
+      // Never save an error page as .zip — check ok before blobbing.
       if (!res.ok) {
         let detail = "";
         try { detail = (await res.text()).slice(0, 100); } catch {}
@@ -197,14 +197,14 @@ export default function ReportsPage() {
       a.remove();
       URL.revokeObjectURL(url);
     } catch (e: any) {
-      setBundleError("Bundle download failed Ã¢â‚¬â€ cannot reach API");
+      setBundleError("Bundle download failed — cannot reach API");
     }
     setBundleLoading(false);
   }
 
-  // KPI helper: missing values render bare "Ã¢â‚¬â€", never "Ã¢â‚¬â€%" or "Ã¢â‚¬â€h".
+  // KPI helper: missing values render bare "—", never "—%" or "—h".
   function kpi(v: any, suffix = ""): string {
-    return v === null || v === undefined || v === "" ? "Ã¢â‚¬â€" : `${v}${suffix}`;
+    return v === null || v === undefined || v === "" ? "—" : `${v}${suffix}`;
   }
 
   const burndownData = trends?.burndown || summary?.burndown || compliance?.burndown || [];
@@ -230,6 +230,24 @@ export default function ReportsPage() {
     ["Post validation", kpi(summary?.remediation?.validationRate, "%"), "display text-xl font-bold text-accent"],
   ] : [];
 
+  // Capped-totals clarity (A13 UI): findings.total / devices.total describe
+  // the capped slice while fleet.total / totalUncapped are exact. Render
+  // "1000 of 7687" + a clarifier so the strip/matrix can't be misread.
+  const findingsTotal = summary?.findings?.total;
+  const findingsUncapped = summary?.findings?.totalUncapped ?? summary?.findings?.fleet?.total;
+  const findingsCapped = Boolean(summary?.findings?.totalCapped)
+    && typeof findingsUncapped === "number" && typeof findingsTotal === "number"
+    && findingsUncapped > findingsTotal;
+  const findingsLabel = findingsTotal == null || findingsTotal === undefined ? "—"
+    : findingsCapped ? `${findingsTotal} of ${findingsUncapped}` : `${findingsTotal}`;
+  const devicesTotal = summary?.devices?.total;
+  const devicesUncapped = summary?.devices?.totalUncapped;
+  const devicesCapped = Boolean(summary?.devices?.totalCapped)
+    && typeof devicesUncapped === "number" && typeof devicesTotal === "number"
+    && devicesUncapped > devicesTotal;
+  const devicesLabel = devicesTotal == null || devicesTotal === undefined ? "—"
+    : devicesCapped ? `${devicesTotal} of ${devicesUncapped}` : `${devicesTotal}`;
+
   const matrixSortGetters: Record<string, (row: any) => unknown> = {
     os: (row: any) => row.os,
     total: (row: any) => matrixTotal(row),
@@ -243,6 +261,8 @@ export default function ReportsPage() {
         return matrixSortDir === "descending" ? -c : c;
       })
     : matrixRows;
+
+  const matrixSum = matrixRows.reduce((a: number, r: any) => a + matrixTotal(r), 0);
 
   const complianceSortGetters: Record<string, (r: any) => unknown> = {
     period: (r: any) => r.period,
@@ -262,8 +282,8 @@ export default function ReportsPage() {
     <Shell active="/reports">
       <PageHeader title="Reports & Compliance" subtitle="Executive summaries, CIS benchmarks, SLA compliance, exports" />
       <Content>
-        {/* 10 KPIs Ã‚Â§10 */}
-        <Card title="KPIs Ã¢â‚¬â€ 10 compliance metrics" subtitle={`Period ${period} Ã¢â‚¬Â¢ source: ${summary?.source || "Ã¢â‚¬â€"}`}
+        {/* 10 KPIs §10 */}
+        <Card title="KPIs — 10 compliance metrics" subtitle={`Period ${period} • source: ${summary?.source || "—"}`}
           actions={<ButtonGroup className="mono text-xs"><HeroButton variant={period==="7d" ? "primary" : "outline"} size="sm" onPress={() => setPeriod("7d")}>7d</HeroButton><HeroButton variant={period==="30d" ? "primary" : "outline"} size="sm" onPress={() => setPeriod("30d")}>30d</HeroButton><HeroButton variant={period==="90d" ? "primary" : "outline"} size="sm" onPress={() => setPeriod("90d")}>90d</HeroButton></ButtonGroup>}>
           {summary ? (
             <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
@@ -275,12 +295,12 @@ export default function ReportsPage() {
               ))}
             </div>
           ) : summaryLoading ? <Skeleton className="h-24" />
-          : <EmptyState title="Could not load report summary" description="The summary request failed Ã¢â‚¬â€ KPIs are unavailable, not zero." action={<Button variant="primary" onClick={loadAll}><RotateCcw size={14} className="shrink-0" />Retry</Button>} />}
-          {summary && <div className="mt-3 mono text-2xs text-text-muted">Risk {summary.riskScore} Ã¢â‚¬Â¢ SLA {summary?.compliance?.slaCompliance ?? "Ã¢â‚¬â€"}% Ã¢â‚¬Â¢ CIS {summary?.compliance?.cisScore ?? "Ã¢â‚¬â€"} Ã¢â‚¬Â¢ {summary?.devices?.total ?? "Ã¢â‚¬â€"} hosts Ã¢â‚¬Â¢ {summary?.findings?.total ?? "Ã¢â‚¬â€"} findings Ã¢â‚¬Â¢ MTTR {summary?.remediation?.mttrHours ?? "Ã¢â‚¬â€"}h Ã¢â‚¬Â¢ auto {summary?.remediation?.autoRate ?? "Ã¢â‚¬â€"}% Ã¢â‚¬Â¢ playbooks {summary?.remediation?.playbookSuccessRate ?? "Ã¢â‚¬â€"}% Ã¢â‚¬Â¢ reappeared {summary?.findings?.reappeared ?? 0}</div>}
+          : <EmptyState title="Could not load report summary" description="The summary request failed — KPIs are unavailable, not zero." action={<Button variant="primary" onClick={loadAll}><RotateCcw size={14} className="shrink-0" />Retry</Button>} />}
+          {summary && <div className="mt-3 mono text-2xs text-text-muted">Risk {summary.riskScore} • SLA {summary?.compliance?.slaCompliance ?? "—"}% • CIS {summary?.compliance?.cisScore ?? "—"} • {devicesLabel} hosts • {findingsLabel} findings{findingsCapped ? " (capped sample — matrix sums to the capped slice)" : ""} • MTTR {summary?.remediation?.mttrHours ?? "—"}h • auto {summary?.remediation?.autoRate ?? "—"}% • playbooks {summary?.remediation?.playbookSuccessRate ?? "—"}% • reappeared {summary?.findings?.reappeared ?? 0}</div>}
         </Card>
 
         {/* Burndown full-width */}
-        <Card title="Risk Burndown Ã¢â‚¬â€ 4 weeks" subtitle={`Burndown [{week, open, closed, riskAvg}] Ã¢â‚¬Â¢ period ${period} Ã¢â‚¬Â¢ full-width`}>
+        <Card title="Risk Burndown — 4 weeks" subtitle={`Burndown [{week, open, closed, riskAvg}] • period ${period} • full-width`}>
           {burndownData.length ? (
             <div className="h-[220px] mt-2">
               <ResponsiveContainer width="100%" height="100%">
@@ -296,7 +316,7 @@ export default function ReportsPage() {
               </ResponsiveContainer>
             </div>
           ) : (trendsLoading || summaryLoading || complianceLoading) ? <Skeleton className="h-[220px]" />
-          : <EmptyState title="Could not load trend data" description="The burndown request failed Ã¢â‚¬â€ the chart is unavailable, not empty." action={<Button variant="primary" onClick={loadAll}><RotateCcw size={14} className="shrink-0" />Retry</Button>} />}
+          : <EmptyState title="Could not load trend data" description="The burndown request failed — the chart is unavailable, not empty." action={<Button variant="primary" onClick={loadAll}><RotateCcw size={14} className="shrink-0" />Retry</Button>} />}
           {burndownData.length ? <div className="mt-2 flex gap-4 mono text-2xs text-text-muted"><span className="flex items-center gap-1"><span className="w-3 h-0.5 bg-amber-500" /> riskAvg</span><span className="flex items-center gap-1"><span className="w-3 h-0.5 bg-[var(--danger)]" /> open</span><span className="flex items-center gap-1"><span className="w-3 h-0.5 bg-[var(--accent)]" /> closed</span><span className="ml-auto">click a point for week detail</span></div> : null}
           {(() => {
             const sel = selWeek ? burndownData.find((b: any) => b.week === selWeek) : null;
@@ -306,9 +326,9 @@ export default function ReportsPage() {
             const delta = prev ? Math.round(((sel.riskAvg ?? 0) - (prev.riskAvg ?? 0)) * 10) / 10 : null;
             return (
               <div className="mt-2 mono text-2xs rounded border border-[var(--border-default)] bg-[var(--bg-app)] px-2 py-1.5 text-text-primary">
-                Week {sel.week}: risk avg {sel.riskAvg ?? "Ã¢â‚¬â€"}
-                {delta != null && <span className={delta <= 0 ? " text-teal-600 dark:text-teal-400" : " text-vermilion"}> ({delta > 0 ? "Ã¢â€“Â² +" : "Ã¢â€“Â¼ "}{delta} vs {prev?.week})</span>}
-                {" "}<span className="text-text-muted">Ã¢â‚¬Â¢</span> {sel.open ?? 0} open <span className="text-text-muted">Ã¢â‚¬Â¢</span> {sel.closed ?? 0} closed
+                Week {sel.week}: risk avg {sel.riskAvg ?? "—"}
+                {delta != null && <span className={delta <= 0 ? " text-teal-600 dark:text-teal-400" : " text-vermilion"}> ({delta > 0 ? "▲ +" : "▼ "}{delta} vs {prev?.week})</span>}
+                {" "}<span className="text-text-muted">•</span> {sel.open ?? 0} open <span className="text-text-muted">•</span> {sel.closed ?? 0} closed
               </div>
             );
           })()}
@@ -316,7 +336,7 @@ export default function ReportsPage() {
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           {/* Distribution donut Windows/Linux + Criticality bar */}
-          <Card title="OS distribution" subtitle="Windows / Linux Ã¢â‚¬Â¢ click a slice to filter devices">
+          <Card title="OS distribution" subtitle="Windows / Linux • click a slice to filter devices">
             {osData.length ? (
               <div className="h-[180px]">
                 <ResponsiveContainer width="100%" height="100%">
@@ -329,9 +349,9 @@ export default function ReportsPage() {
                   </PieChart>
                 </ResponsiveContainer>
               </div>
-            ) : <div className="mono text-xs text-text-muted p-6 text-center">No OS data Ã¢â‚¬â€ add hosts to generate distribution</div>}
+            ) : <div className="mono text-xs text-text-muted p-6 text-center">No OS data — add hosts to generate distribution</div>}
           </Card>
-          <Card title="Criticality distribution" subtitle="T1-T4 Ã¢â‚¬Â¢ click a bar to filter devices">
+          <Card title="Criticality distribution" subtitle="T1-T4 • click a bar to filter devices">
             {critData.length ? (
               <div className="h-[180px]">
                 <ResponsiveContainer width="100%" height="100%">
@@ -347,9 +367,10 @@ export default function ReportsPage() {
           </Card>
         </div>
 
-        {/* OS Ãƒâ€” severity matrix: findings per OS row and severity column */}
-        <Card title="Findings by OS and severity" subtitle="Which operating systems carry the critical load">
+        {/* OS × severity matrix: findings per OS row and severity column */}
+        <Card title="Findings by OS and severity" subtitle={findingsCapped ? `Which operating systems carry the critical load • showing ${findingsLabel} findings (capped sample)` : "Which operating systems carry the critical load"}>
           {sortedMatrix.length ? (
+            <>
             <div className="overflow-auto">
               <Table>
                   <Table.ResizableContainer onResizeEnd={(widths) => saveColWidths(MATRIX_COLS_KEY, widths)}>
@@ -361,15 +382,15 @@ export default function ReportsPage() {
                         )}
                       </Table.Column>
                       <Table.Column id="critical" defaultWidth={matrixWidths.critical ?? "1fr"} minWidth={90}>
-                        Critical (Ã¢â€°Â¥90)
+                        Critical (≥90)
                         <Table.ColumnResizer />
                       </Table.Column>
                       <Table.Column id="high" defaultWidth={matrixWidths.high ?? "1fr"} minWidth={90}>
-                        High (70Ã¢â‚¬â€œ89)
+                        High (70–89)
                         <Table.ColumnResizer />
                       </Table.Column>
                       <Table.Column id="medium" defaultWidth={matrixWidths.medium ?? "1fr"} minWidth={90}>
-                        Medium (40Ã¢â‚¬â€œ69)
+                        Medium (40–69)
                         <Table.ColumnResizer />
                       </Table.Column>
                       <Table.Column id="low" defaultWidth={matrixWidths.low ?? "1fr"} minWidth={80}>
@@ -398,13 +419,15 @@ export default function ReportsPage() {
                   </Table.ResizableContainer>
               </Table>
             </div>
-          ) : <div className="mono text-xs text-text-muted p-6 text-center">No OS/severity data Ã¢â‚¬â€ add hosts to generate distribution</div>}
+            {findingsCapped && <div className="mt-2 mono text-2xs text-text-muted">Matrix sums to the capped slice ({matrixSum} of {findingsUncapped} fleet findings) — not the full fleet.</div>}
+            </>
+          ) : <div className="mono text-xs text-text-muted p-6 text-center">No OS/severity data — add hosts to generate distribution</div>}
         </Card>
 
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
           <div className="lg:col-span-2 space-y-4">
             {/* Compliance table per-report hash */}
-            <Card title="Compliance Ã¢â‚¬â€ reports" subtitle={`Period ${period} Ã¢â‚¬Â¢ ${compliance?.reports?.length || 0} reports Ã¢â‚¬Â¢ hash per-report`}>
+            <Card title="Compliance — reports" subtitle={`Period ${period} • ${compliance?.reports?.length || 0} reports • hash per-report`}>
               {compliance ? (
                 <div className="overflow-auto">
                   <Table>
@@ -447,18 +470,18 @@ export default function ReportsPage() {
                           </Table.Column>
                         </Table.Header>
                         <Table.Body renderEmptyState={() => (
-                          <div className="text-center py-3 text-text-muted text-xs">No reports yet Ã¢â‚¬â€ verify a remediation to persist ComplianceReport</div>
+                          <div className="text-center py-3 text-text-muted text-xs">No reports yet — verify a remediation to persist ComplianceReport</div>
                         )}>
                           {sortedCompliance.map((r: any) => (
                             <Table.Row key={r.id} id={r.id}>
                               <Table.Cell className="mono"><Chip color="default" variant="soft" size="sm">{r.period}</Chip></Table.Cell>
-                              <Table.Cell className="mono">{r.cisScore ?? compliance.cis?.score ?? 'Ã¢â‚¬â€'}</Table.Cell>
-                              <Table.Cell className="mono">{r.slaCompliance ?? compliance.sla?.compliance ?? 'Ã¢â‚¬â€'}%</Table.Cell>
+                              <Table.Cell className="mono">{r.cisScore ?? compliance.cis?.score ?? '—'}</Table.Cell>
+                              <Table.Cell className="mono">{r.slaCompliance ?? compliance.sla?.compliance ?? '—'}%</Table.Cell>
                               <Table.Cell>{r.totalDevices}</Table.Cell>
                               <Table.Cell>{r.totalFindings}</Table.Cell>
                               <Table.Cell className="text-accent">{r.fixedCount}</Table.Cell>
-                              <Table.Cell className="mono text-2xs">{r.hash?.slice(0,16) || 'Ã¢â‚¬â€'}<span className="text-text-muted">Ã¢â‚¬Â¦</span></Table.Cell>
-                              <Table.Cell className="mono text-2xs text-text-muted">{r.generatedAt ? new Date(r.generatedAt).toLocaleString() : 'Ã¢â‚¬â€'}</Table.Cell>
+                              <Table.Cell className="mono text-2xs">{r.hash?.slice(0,16) || '—'}<span className="text-text-muted">…</span></Table.Cell>
+                              <Table.Cell className="mono text-2xs text-text-muted">{r.generatedAt ? new Date(r.generatedAt).toLocaleString() : '—'}</Table.Cell>
                             </Table.Row>
                           ))}
                         </Table.Body>
@@ -467,7 +490,7 @@ export default function ReportsPage() {
                   </Table>
                 </div>
               ) : complianceLoading ? <Skeleton className="h-24" />
-              : <EmptyState title="Could not load compliance reports" description="The compliance request failed Ã¢â‚¬â€ reports are unavailable, not empty." action={<Button variant="primary" onClick={loadAll}><RotateCcw size={14} className="shrink-0" />Retry</Button>} />}
+              : <EmptyState title="Could not load compliance reports" description="The compliance request failed — reports are unavailable, not empty." action={<Button variant="primary" onClick={loadAll}><RotateCcw size={14} className="shrink-0" />Retry</Button>} />}
             </Card>
 
             {/* CIS benchmarks */}
@@ -478,14 +501,14 @@ export default function ReportsPage() {
                   <span className={`text-xs font-mono ${b.passed / b.total > 0.8 ? "text-accent" : "text-amber-600 dark:text-amber-400"}`}>{b.passed}/{b.total}</span>
                 </div>
               )) : complianceLoading ? <Skeleton />
-              : <div className="mono text-xs text-text-muted p-6 text-center">Compliance data unavailable Ã¢â‚¬â€ fix the API and retry</div>}
+              : <div className="mono text-xs text-text-muted p-6 text-center">Compliance data unavailable — fix the API and retry</div>}
             </Card>
 
             {/* Exports + bundle verify */}
             <Card title="Exports & bundle verify">
               <div className="flex flex-wrap gap-2">
                 <Button onClick={handleExportCsv}><Download size={14} className="shrink-0" />Export CSV</Button>
-                <Button onClick={handleBundleVerify} loading={bundleLoading}><ShieldCheck size={14} className="shrink-0" />Bundle verify Ã¢â‚¬â€ download + sha256</Button>
+                <Button onClick={handleBundleVerify} loading={bundleLoading}><ShieldCheck size={14} className="shrink-0" />Bundle verify — download + sha256</Button>
                 <Button loading={loadingPdf} onClick={loadPdf}><FileText size={14} className="shrink-0" />Generate compliance PDF</Button>
               </div>
               {exportError && (
@@ -499,9 +522,9 @@ export default function ReportsPage() {
                 <div className="mt-3"><Alert status="danger"><Alert.Indicator /><Alert.Content><Alert.Description className="text-xs">{pdfError}</Alert.Description></Alert.Content></Alert></div>
               )}
               {pdf && (
-                <div className="mt-3"><Alert status="success"><Alert.Indicator /><Alert.Content><Alert.Description className="text-xs mono flex items-center justify-between gap-2"><span>{pdf.filename} Ã¢â‚¬â€ sha256 {pdf.hash}</span><span className="flex items-center gap-3"><CopyButton text={pdf.hash || ""} label="Copy hash" /><a href={`data:application/pdf;base64,${pdf.pdf}`} download={pdf.filename} className="underline hover:no-underline font-medium">Download</a></span></Alert.Description></Alert.Content></Alert></div>
+                <div className="mt-3"><Alert status="success"><Alert.Indicator /><Alert.Content><Alert.Description className="text-xs mono flex items-center justify-between gap-2"><span>{pdf.filename} — sha256 {pdf.hash}</span><span className="flex items-center gap-3"><CopyButton text={pdf.hash || ""} label="Copy hash" /><a href={`data:application/pdf;base64,${pdf.pdf}`} download={pdf.filename} className="underline hover:no-underline font-medium">Download</a></span></Alert.Description></Alert.Content></Alert></div>
               )}
-              <div className="mt-3 mono text-2xs text-text-muted">Bundle verify downloads <code>bundle.zip</code> and shows <code>sha256(bundle)</code> inline Ã¢â‚¬â€ hash from header <code>X-Bundle-SHA256</code> or client <code>crypto.subtle.digest</code>.</div>
+              <div className="mt-3 mono text-2xs text-text-muted">Bundle verify downloads <code>bundle.zip</code> and shows <code>sha256(bundle)</code> inline — hash from header <code>X-Bundle-SHA256</code> or client <code>crypto.subtle.digest</code>.</div>
             </Card>
           </div>
 
@@ -511,7 +534,7 @@ export default function ReportsPage() {
               {[
                 ["Security team", "Findings queue KEV-first, risk-sorted. Triage and dismiss false positives."],
                 ["IT operations", "Remediation kanban, maintenance windows, rollback with evidence."],
-                ["Executives", "Risk burndown, MTTR, SLA compliance, coverage Ã¢â‚¬â€ business language."],
+                ["Executives", "Risk burndown, MTTR, SLA compliance, coverage — business language."],
                 ["Auditors", "Hash-chained audit, CIS score, evidence bundle, PDF with attestation."],
               ].map(([role, desc]) => (
                 <div key={role} className="border-b border-[var(--border-default)] pb-2 last:border-0 last:pb-0">
@@ -519,13 +542,13 @@ export default function ReportsPage() {
                   <div className="text-text-secondary mt-0.5">{desc}</div>
                 </div>
               ))}
-              <div className="text-2xs text-text-muted pt-2 border-t border-[var(--border-default)]">RBAC: Viewer read-only Ã‚Â· Auditor audit+reports Ã‚Â· Analyst triage Ã‚Â· Operator approve Ã‚Â· SuperAdmin all</div>
+              <div className="text-2xs text-text-muted pt-2 border-t border-[var(--border-default)]">RBAC: Viewer read-only · Auditor audit+reports · Analyst triage · Operator approve · SuperAdmin all</div>
               {summary && <div className="pt-3 border-t border-[var(--border-default)] space-y-1 mono text-2xs">
-                <div>Compliance {summary?.compliance?.conformite ?? "Ã¢â‚¬â€"}% Ã¢â‚¬Â¢ CIS {summary?.compliance?.cisScore ?? "Ã¢â‚¬â€"} Ã¢â‚¬Â¢ SLA {summary?.compliance?.slaCompliance ?? "Ã¢â‚¬â€"}%</div>
-                <div>Critical {summary?.findings?.critical ?? "Ã¢â‚¬â€"} (open {summary?.findings?.criticalOpen ?? "Ã¢â‚¬â€"} / fixed {summary?.findings?.criticalFixed ?? "Ã¢â‚¬â€"})</div>
-                <div>Auto rate {summary?.remediation?.autoRate ?? "Ã¢â‚¬â€"}% Ã¢â‚¬Â¢ Playbook success {summary?.remediation?.playbookSuccessRate ?? "Ã¢â‚¬â€"}% Ã¢â‚¬Â¢ MTTR {summary?.remediation?.mttrHours ?? "Ã¢â‚¬â€"}h</div>
-                <div>Non-compliant {summary?.compliance?.nonConformes ?? "Ã¢â‚¬â€"} Ã¢â‚¬Â¢ OS distribution Windows {summary?.distribution?.os?.Windows ?? "Ã¢â‚¬â€"} / Linux {summary?.distribution?.os?.Linux ?? "Ã¢â‚¬â€"} Ã¢â‚¬Â¢ Reappeared {summary?.findings?.reappeared ?? 0}</div>
-                <div>Detection to fix {summary?.remediation?.detectionToCorrectionHours ?? summary?.remediation?.mttrHours ?? "Ã¢â‚¬â€"}h Ã¢â‚¬Â¢ Post validation {summary?.remediation?.validationRate ?? "Ã¢â‚¬â€"}%</div>
+                <div>Compliance {summary?.compliance?.conformite ?? "—"}% • CIS {summary?.compliance?.cisScore ?? "—"} • SLA {summary?.compliance?.slaCompliance ?? "—"}%</div>
+                <div>Critical {summary?.findings?.critical ?? "—"} (open {summary?.findings?.criticalOpen ?? "—"} / fixed {summary?.findings?.criticalFixed ?? "—"})</div>
+                <div>Auto rate {summary?.remediation?.autoRate ?? "—"}% • Playbook success {summary?.remediation?.playbookSuccessRate ?? "—"}% • MTTR {summary?.remediation?.mttrHours ?? "—"}h</div>
+                <div>Non-compliant {summary?.compliance?.nonConformes ?? "—"} • OS distribution Windows {summary?.distribution?.os?.Windows ?? "—"} / Linux {summary?.distribution?.os?.Linux ?? "—"} • Reappeared {summary?.findings?.reappeared ?? 0}</div>
+                <div>Detection to fix {summary?.remediation?.detectionToCorrectionHours ?? summary?.remediation?.mttrHours ?? "—"}h • Post validation {summary?.remediation?.validationRate ?? "—"}%</div>
               </div>}
             </div>
           </Card>

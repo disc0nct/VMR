@@ -316,7 +316,7 @@ export default function RemediationsPage() {
       const j = await res.json().catch(() => ({}));
       if (!res.ok) {
         const err = typeof j.error === "string" ? j.error : JSON.stringify(j.error || res.status);
-        flash(`Couldn't ${verb === "approve" ? "approve" : verb === "reject" ? "reject" : verb === "verify" ? "verify" : "roll back"} the task${err && err !== "{}" ? `: ${err.slice(0, 90)}` : ""}.`);
+        flash(`Couldn't ${verb === "approve" ? "approve" : verb === "reject" ? "reject" : verb === "verify" ? "verify" : verb === "schedule" ? "dispatch" : "roll back"} the task${err && err !== "{}" ? `: ${err.slice(0, 90)}` : ""}.`);
       } else if (verb === "approve") {
         const need = j.task?.status === "pending_approval" ? ` One more approval is needed (KEV rule).` : "";
         flash(`Task approved.${need}`);
@@ -628,7 +628,7 @@ export default function RemediationsPage() {
                       const rj = typeof t.resultJson === "string" ? (() => { try { return JSON.parse(t.resultJson); } catch { return null; } })() : t.resultJson;
                       const hasResult = Boolean(rj && (rj.stdout || rj.verification || rj.exitCode !== undefined || rj.preHash || rj.postHash || rj.receivedAt));
                       const target = p.pkg || p.kb || p.name || p.service || p.key || "—";
-                      const cve = (t.findingId && findingCve[t.findingId]) || p.cve || "";
+                      const cve = (t.findingId && findingCve[t.findingId]) || (t as any).finding?.vulnerability?.cveId || (t as any).finding?.cveId || (t as any).finding?.cve || (t as any).vulnerability?.cveId || p.cve || p.cveId || "";
                       const open = expanded === t.id;
                       // "failed" after a clean exit + failed verification means NOT FIXED,
                       // not "the command broke" — label it so operators don't retry blindly.

@@ -26,21 +26,21 @@ async function isTokenRevoked(token: string): Promise<boolean> {
 
 export async function authRequired(req: AuthRequest, res: Response, next: NextFunction) {
   const header = req.headers.authorization;
-  if (!header?.startsWith('Bearer ')) return res.status(401).json({ error: 'Missing token' });
+  if (!header?.startsWith('Bearer ')) return res.status(401).json({ error: 'Missing token', code: 'AUTH_REQUIRED' });
   try {
     const payload = jwt.verify(header.slice(7), JWT_SECRET, { algorithms: ['HS256'] }) as any;
-    if (await isTokenRevoked(header.slice(7))) return res.status(401).json({ error: 'Token revoked (logged out)' });
+    if (await isTokenRevoked(header.slice(7))) return res.status(401).json({ error: 'Token revoked (logged out)', code: 'AUTH_REQUIRED' });
     req.user = { id: payload.sub, email: payload.email, role: payload.role, tenantId: payload.tenantId };
     next();
   } catch {
-    return res.status(401).json({ error: 'Invalid token' });
+    return res.status(401).json({ error: 'Invalid token', code: 'AUTH_REQUIRED' });
   }
 }
 
 export function requireRole(...roles: string[]) {
   return (req: AuthRequest, res: Response, next: NextFunction) => {
-    if (!req.user) return res.status(401).json({ error: 'Unauthorized' });
-    if (!roles.includes(req.user.role)) return res.status(403).json({ error: 'Forbidden: ' + roles.join(',') + ' required' });
+    if (!req.user) return res.status(401).json({ error: 'Unauthorized', code: 'AUTH_REQUIRED' });
+    if (!roles.includes(req.user.role)) return res.status(403).json({ error: 'Forbidden: ' + roles.join(',') + ' required', code: 'FORBIDDEN' });
     next();
   };
 }

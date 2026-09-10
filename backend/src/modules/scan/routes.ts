@@ -14,15 +14,30 @@ let scans: any[] = [
 
 scanRouter.get('/', async (req, res) => {
   const deviceId = req.query.deviceId as string | undefined;
+  // --- Pagination (mirrors the remediations route): ?limit (default 500, max
+  // 1000, min 1) + ?offset (>= 0). `total` is the filtered count BEFORE
+  // paging. limit/offset ride along in the envelope (additive).
+  const DEFAULT_LIMIT = 500;
+  const MAX_LIMIT = 1000;
+  const limitRaw = parseInt(String(req.query.limit ?? ''), 10);
+  const offsetRaw = parseInt(String(req.query.offset ?? ''), 10);
+  const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(limitRaw, 1), MAX_LIMIT) : DEFAULT_LIMIT;
+  const offset = Number.isFinite(offsetRaw) ? Math.max(offsetRaw, 0) : 0;
   const data = await withDb(async () => {
     const where: any = {};
     if (deviceId) where.deviceId = deviceId;
-    const dbScans: any[] = await prisma.scan.findMany({ where, orderBy: { startedAt: 'desc' } });
+    const [total, dbScans]: [number, any[]] = await Promise.all([
+      prisma.scan.count({ where }),
+      prisma.scan.findMany({ where, orderBy: { startedAt: 'desc' }, take: limit, skip: offset }),
+    ]);
     const mapped = dbScans.map((s: any) => ({ ...s, startedAt: s.startedAt.toISOString(), finishedAt: s.finishedAt?.toISOString(), reportHash: s.reportHash }));
-    return { scans: mapped, source: 'db' };
+    return { scans: mapped, total, limit, offset, source: 'db' };
   }, async () => {
-    const filtered = deviceId ? scans.filter(s => s.deviceId === deviceId) : scans;
-    return { scans: filtered, source: 'fallback' };
+    const filtered = deviceId ? scans.filter(s => s.deviceId === deviceId) : [...scans];
+    // Stable newest-first order mirrors the DB path so consecutive pages stitch.
+    filtered.sort((a: any, b: any) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime());
+    const total = filtered.length;
+    return { scans: filtered.slice(offset, offset + limit), total, limit, offset, source: 'fallback' };
   });
   res.json(data);
 });
@@ -113,6 +128,6 @@ scanRouter.get('/:id', async (req, res) => {
     if (!s) return null;
     return { scan: s, source: 'fallback' };
   });
-  if (!data) return res.status(404).json({ error: 'Not found' });
+  if (!data) return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
   res.json(data);
 });
