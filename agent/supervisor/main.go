@@ -520,6 +520,28 @@ func runTrivy(cfg Config) []map[string]interface{} {
 		log.Printf("trivy not installed yet - vulnerability scan will run once it is set up.")
 		return nil
 	}
+	// Trivy-crash marker: some OS/binary combos crash DETERMINISTICALLY at
+	// startup (live: trivy 0.74 is built with modern Go, which dropped
+	// Windows 7 - every scan dies with exit 2 and a runtime register dump,
+	// burning three attempts + a DB refresh each cycle). One crash with exit
+	// 2 records the scanner binary's sha256; later scans skip while the same
+	// binary is staged and re-enable automatically when the mirror ships a
+	// different (possibly compatible) build.
+	markerPath := filepath.Join(cfg.DataDir, "trivy-crashed.json")
+	type crashMarker struct {
+		BinarySha256 string `json:"binarySha256"`
+		ExitCode     int    `json:"exitCode"`
+		Reason       string `json:"reason"`
+		At           string `json:"at"`
+	}
+	binSha := sha256LocalFile(trivyBin)
+	if b, err := os.ReadFile(markerPath); err == nil {
+		var m crashMarker
+		if json.Unmarshal(b, &m) == nil && m.BinarySha256 != "" && m.BinarySha256 == binSha {
+			log.Printf("trivy scan skipped on this OS: this scanner build is known to crash here (%s) - OS patching is unaffected. A different scanner build from the server mirror re-enables scanning automatically.", m.Reason)
+			return nil
+		}
+	}
 	root := cfg.DataDir
 	if runtime.GOOS == "windows" {
 		root = `C:\`
@@ -558,6 +580,24 @@ func runTrivy(cfg Config) []map[string]interface{} {
 		out, code = runTrivyCmd(20*time.Minute, trivyBin, rootfsArgs()...)
 	}
 	if code != 0 {
+		// Exit 2 with a runtime dump = the scanner binary itself cannot run
+		// on this OS (Go 1.21+ dropped Windows 7; the crash repeats
+		// identically every time). Record the binary sha so future scans
+		// skip instead of repeating a doomed cycle; a different staged
+		// build clears the marker implicitly.
+		if code == 2 {
+			m := crashMarker{
+				BinarySha256: binSha,
+				ExitCode:     code,
+				Reason:       "scanner runtime fatal error (exit 2) - build incompatible with this OS",
+				At:           time.Now().UTC().Format(time.RFC3339),
+			}
+			if b, err := json.Marshal(m); err == nil {
+				_ = os.WriteFile(markerPath, b, 0600)
+			}
+			log.Printf("trivy cannot run on this OS (scanner build crashes with exit 2) - vulnerability scanning disabled for this scanner build; OS patching is unaffected. Staging a compatible trivy build on the server mirror re-enables scanning.")
+			return nil
+		}
 		log.Printf("trivy scan could not complete (exit code %d): %s - will retry on the next scan.", code, failReason(out))
 		return nil
 	}
@@ -603,12 +643,26 @@ func runTrivy(cfg Config) []map[string]interface{} {
 	return vulns
 }
 
+// sha256LocalFile hashes a local file (streaming; used to key the trivy
+// crash marker to the exact staged scanner binary). Returns "" on error.
+func sha256LocalFile(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
 // failReason extracts a short, printable reason from a failed command's
 // output (last non-empty line) for scan-failure log lines. Non-ASCII is
 // dropped (Windows consoles render UTF-8 as mojibake) and the result is
 // capped. Pure helper, unit-tested.
-func failReason(out string) string {
-	out = strings.TrimSpace(out)
+func failReason(out string) string {	out = strings.TrimSpace(out)
 	if out == "" {
 		return "no output"
 	}
@@ -3509,6 +3563,29 @@ func writeTrivyDBMeta(cfg Config, sha string) {
 	}
 }
 
+// findTrivyBin resolves the trivy binary exactly like runTrivy does:
+// VMR_TRIVY_PATH override, then PATH, then the staged data-dir copy.
+// Returns "" when the scanner is not provisioned yet.
+func findTrivyBin(cfg Config) string {
+	if p := os.Getenv("VMR_TRIVY_PATH"); p != "" {
+		if _, err := exec.LookPath(p); err == nil {
+			return p
+		}
+	}
+	name := "trivy"
+	if runtime.GOOS == "windows" {
+		name = "trivy.exe"
+	}
+	if _, err := exec.LookPath(name); err == nil {
+		return name
+	}
+	staged := filepath.Join(cfg.DataDir, name)
+	if _, err := os.Stat(staged); err == nil {
+		return staged
+	}
+	return ""
+}
+
 // ensureTrivyDBFresh keeps the agent's cached vulnerability DB in sync with
 // the server's auto-updating mirror. Scans run with --skip-db-update (see
 // runTrivy), so THIS is the only DB freshness path: compare the mirror
@@ -3518,11 +3595,7 @@ func writeTrivyDBMeta(cfg Config, sha string) {
 // unreachable (a stale DB beats no DB) or the binary is not provisioned yet
 // (ensureTrivyFromServer owns that path, including the first seed).
 func ensureTrivyDBFresh(cfg Config) {
-	name := "trivy"
-	if runtime.GOOS == "windows" {
-		name = "trivy.exe"
-	}
-	if _, err := os.Stat(filepath.Join(cfg.DataDir, name)); err != nil {
+	if findTrivyBin(cfg) == "" {
 		return
 	}
 	mf, err := fetchTrivyManifest(cfg)
