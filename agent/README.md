@@ -82,3 +82,28 @@ promotes the winner, and persists the order — no re-enrollment needed.
 | `VMR_TRIVY_PATH` | `trivy` | Custom trivy binary path |
 | `VMR_OSQUERY_PATH` | `osqueryi` | Custom osquery binary path |
 | `VMR_DEVICE_ID` | auto | Pre-set device ID (skip enrollment) |
+
+## Windows 7 builds (IMPORTANT - toolchain pinning)
+
+Windows 7 is only supported by Go up to **1.20**. Go 1.21+ produces binaries
+that Windows 7 cannot load ("not a valid Win32 application" at install/run).
+
+The win7 flavor MUST be built with the pinned Go 1.20 toolchain in an
+isolated module dir - never with the modern toolchain, even though the
+build succeeds there:
+
+    # isolated dir with its own go.mod (go 1.20, x/sys v0.17.0)
+    Copy-Item agent\supervisor\*.go C:\temp\vmr-win7\
+    Set-Content C:\temp\vmr-win7\go.mod "module vmr-agent`n`ngo 1.20`n`nrequire golang.org/x/sys v0.17.0"
+    $env:GOFLAGS = "-mod=mod"; $env:GOTOOLCHAIN = "local"
+    C:\tools\go-1.20.14\bin\go.exe build -trimpath -ldflags "-s -w" `
+      -o agent\dist\vmr-agent-windows-amd64-win7.exe C:\temp\vmr-win7\
+
+VERIFY after every win7 build (the check catches silent toolchain drift):
+
+    Select-String -Path agent\dist\vmr-agent-windows-amd64-win7.exe -Pattern "go1\.27" -Quiet
+    # MUST be False. If True, the wrong toolchain was used - rebuild.
+
+Deployment gotcha: after `sc delete`, Windows keeps the service
+"marked for deletion" while any process holds an SCM handle - a reboot
+clears it before re-creating the service.
