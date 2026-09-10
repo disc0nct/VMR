@@ -815,7 +815,7 @@ export default function DevicePage() {
                           <span className="mono text-text-muted">{f.checkId}</span>
                           {f.cisId ? <span className="mono text-text-muted"> · CIS {f.cisId}</span> : null}
                           <span className="text-text-secondary"> — {f.title || f.detail || "check reported a weakness"}</span>
-                          {f.suggestion ? <div className="text-text-muted mt-0.5">Fix: {f.suggestion}</div> : null}
+                          {f.suggestion && f.suggestion !== "-" ? <div className="text-text-muted mt-0.5">Fix: {f.suggestion}</div> : null}
                         </div>
                       </li>
                     ))}
