@@ -7,11 +7,12 @@ import (
 	"time"
 )
 
-// Regression for the live exit-127 incident: trivy's result JSON legitimately
-// contains "command not found" inside CVE titles/descriptions, and the shared
-// runCmd installer coercion flagged those exit-0 scans as a missing tool and
-// discarded them. Scanner commands must bypass the coercion entirely.
-func TestRunTrivyCmdNoToolMissingCoercion(t *testing.T) {
+// Regression for the live exit-127 incidents: trivy's result JSON legitimately
+// contains "command not found" inside CVE titles/descriptions, and pip freeze
+// lists Ubuntu's real "command-not-found" package - the shared runCmd
+// installer coercion flagged those exit-0 runs as a missing tool and
+// discarded them. Inventory/scanner commands must bypass the coercion.
+func TestRunCmdNoCoerceSkipsToolMissingCoercion(t *testing.T) {
 	// Output containing installer tool-missing prose + a real exit 0.
 	var sh string
 	var args []string
@@ -20,7 +21,7 @@ func TestRunTrivyCmdNoToolMissingCoercion(t *testing.T) {
 	} else {
 		sh, args = "sh", []string{"-c", "echo 'CVE-2024-1234: shell reports \"command not found\"'; exit 0"}
 	}
-	out, code := runTrivyCmd(30*time.Second, sh, args...)
+	out, code := runCmdNoCoerce(30*time.Second, sh, args...)
 	if code != 0 {
 		t.Fatalf("scanner coercion must not fire: got exit %d out=%q", code, out)
 	}
@@ -32,6 +33,27 @@ func TestRunTrivyCmdNoToolMissingCoercion(t *testing.T) {
 	_, code = runCmd(30*time.Second, sh, args...)
 	if code != 127 {
 		t.Fatalf("installer coercion regression: expected 127, got %d", code)
+	}
+}
+
+// Regression for the live Lubuntu pip-inventory incident: pip freeze lists
+// Ubuntu's real "command-not-found" distribution; the parser must emit it as
+// a normal package row (the coercion upstream of the parser was what zeroed
+// the inventory - the parser itself is name-agnostic).
+func TestParsePipFreezeUbuntuCommandNotFoundPackage(t *testing.T) {
+	rows := parsePipFreeze("command-not-found==0.3\nasgiref==3.8.1\nurllib3==1.26.18\n")
+	if len(rows) != 3 {
+		t.Fatalf("expected 3 rows, got %d: %v", len(rows), rows)
+	}
+	byName := map[string]string{}
+	for _, r := range rows {
+		byName[r["name"]] = r["version"]
+	}
+	if byName["command-not-found"] != "0.3" {
+		t.Fatalf("command-not-found must be inventoried as a real package: %v", byName)
+	}
+	if byName["urllib3"] != "1.26.18" {
+		t.Fatalf("urllib3 row wrong: %v", byName)
 	}
 }
 

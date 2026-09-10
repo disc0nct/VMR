@@ -553,8 +553,14 @@ func parsePipFreeze(data string) []map[string]string {
 }
 
 // pipFreezeFrom runs one interpreter's freeze query (fail-soft: nil on error).
+// runCmdNoCoerce, NOT runCmd: pip freeze legitimately lists Ubuntu's real
+// "command-not-found" package, and the installer tool-missing coercion
+// normalizes that name into its "commandnotfound" marker - flagging the
+// exit-0 freeze as a missing tool (exit 127) and silently zeroing the whole
+// pip inventory (live: Lubuntu logged "no interpreter present" while pip,
+// pip3 and python3 all worked).
 func pipFreezeFrom(bin string, args ...string) []map[string]string {
-	out, code := runCmd(30*time.Second, bin, args...)
+	out, code := runCmdNoCoerce(30*time.Second, bin, args...)
 	if code != 0 || strings.TrimSpace(out) == "" {
 		return nil
 	}
@@ -569,7 +575,9 @@ func pipFreezeFrom(bin string, args ...string) []map[string]string {
 func pipPackages() []map[string]string {
 	var out []map[string]string
 	seen := map[string]bool{}
-	collect := func(rows []map[string]string) {
+	var found []string
+	collect := func(bin string, rows []map[string]string) {
+		found = append(found, bin)
 		for _, r := range rows {
 			if key := strings.ToLower(r["name"]); key != "" && !seen[key] {
 				seen[key] = true
@@ -578,25 +586,32 @@ func pipPackages() []map[string]string {
 		}
 	}
 	if _, err := exec.LookPath("pip3"); err == nil {
-		collect(pipFreezeFrom("pip3", "freeze", "--all"))
+		collect("pip3", pipFreezeFrom("pip3", "freeze", "--all"))
 	}
 	if _, err := exec.LookPath("pip"); err == nil {
-		collect(pipFreezeFrom("pip", "freeze", "--all"))
+		collect("pip", pipFreezeFrom("pip", "freeze", "--all"))
 	}
 	if _, err := exec.LookPath("python3"); err == nil {
-		collect(pipFreezeFrom("python3", "-m", "pip", "freeze", "--all"))
+		collect("python3", pipFreezeFrom("python3", "-m", "pip", "freeze", "--all"))
 	}
 	if _, err := exec.LookPath("python"); err == nil {
-		collect(pipFreezeFrom("python", "-m", "pip", "freeze", "--all"))
+		collect("python", pipFreezeFrom("python", "-m", "pip", "freeze", "--all"))
 	}
 	// Windows `py` launcher (PEP 397): `py -m pip freeze` reaches the same
 	// site-packages when neither python3 nor python is on PATH (Store,
 	// per-user installs, Win7-era setups). Pure exe, no shell needed.
 	if _, err := exec.LookPath("py"); err == nil {
-		collect(pipFreezeFrom("py", "-m", "pip", "freeze", "--all"))
+		collect("py", pipFreezeFrom("py", "-m", "pip", "freeze", "--all"))
 	}
 	if len(out) == 0 {
-		log.Printf("pip inventory: no interpreter present (tried pip3/pip/python3/python/py) — skipping")
+		// Accurate diagnosis: "nothing found" and "found but froze nothing"
+		// are different problems - the old message claimed no interpreter
+		// even when pip/python3 existed and only the freeze had failed.
+		if len(found) == 0 {
+			log.Printf("pip inventory: no Python interpreter present (tried pip3/pip/python3/python/py) - skipping")
+		} else {
+			log.Printf("pip inventory: interpreters present (%s) but freeze produced no packages - skipping", strings.Join(found, ", "))
+		}
 	}
 	return out
 }
@@ -660,10 +675,10 @@ func npmBinPresent() bool {
 // extraneous/peer issues).
 func runNpmLs() string {
 	if runtime.GOOS == "windows" {
-		out, _ := runCmd(60*time.Second, "cmd", "/c", "npm", "ls", "-g", "--depth=0", "--json")
+		out, _ := runCmdNoCoerce(60*time.Second, "cmd", "/c", "npm", "ls", "-g", "--depth=0", "--json")
 		return out
 	}
-	out, _ := runCmd(60*time.Second, "npm", "ls", "-g", "--depth=0", "--json")
+	out, _ := runCmdNoCoerce(60*time.Second, "npm", "ls", "-g", "--depth=0", "--json")
 	return out
 }
 

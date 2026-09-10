@@ -391,14 +391,16 @@ func runCmd(timeout time.Duration, name string, args ...string) (string, int) {
 	return runCmdFull(timeout, true, name, args...)
 }
 
-// runTrivyCmd runs a scanner command WITHOUT the installer tool-missing
+// runCmdNoCoerce runs a command WITHOUT the installer tool-missing
 // coercion. The coercion pattern-matches output for "command not found" /
-// "not recognized" prose - which trivy's result JSON legitimately contains
-// inside CVE titles and descriptions (live: an exit-0 scan over a rootfs
-// whose CVE set included such phrasing was coerced to exit 127 and the
-// whole scan was discarded as "could not complete"). Scanner output is
-// never a command-not-found verdict; pass it through untouched.
-func runTrivyCmd(timeout time.Duration, name string, args ...string) (string, int) {
+// "not recognized" prose - which inventory/query output legitimately
+// contains: pip freeze lists Ubuntu's real "command-not-found" package,
+// and CVE titles/descriptions (trivy JSON) use the same phrase (live:
+// pip inventory on Lubuntu produced zero rows and exit-0 trivy scans were
+// discarded as exit 127). Inventory and scanner output is never a
+// command-not-found verdict; pass it through untouched. The coercion
+// remains for REMEDIATION commands only (runCmd).
+func runCmdNoCoerce(timeout time.Duration, name string, args ...string) (string, int) {
 	return runCmdFull(timeout, false, name, args...)
 }
 
@@ -565,19 +567,19 @@ func runTrivy(cfg Config) []map[string]interface{} {
 	// (live: rootfs exited 1 -> fs fallback also exited 1 -> two ~20-minute
 	// wasted attempts before the cached-DB retry); a server-mirrored DB makes
 	// per-scan internet refresh redundant.
-	out, code := runTrivyCmd(20*time.Minute, trivyBin, rootfsArgs("--skip-db-update")...)
+	out, code := runCmdNoCoerce(20*time.Minute, trivyBin, rootfsArgs("--skip-db-update")...)
 	if code != 0 {
 		log.Printf("trivy rootfs (cached DB) exited %d: %s", code, failReason(out))
 		// Ancient trivy without the rootfs subcommand - degrade to fs so the
 		// dpkg/lockfile level keeps working instead of losing scans entirely.
 		log.Printf("Retrying in fs mode (cached DB).")
-		out, code = runTrivyCmd(20*time.Minute, trivyBin, "fs", "--format", "json", "--scanners", "vuln", "--quiet", "--skip-db-update", root)
+		out, code = runCmdNoCoerce(20*time.Minute, trivyBin, "fs", "--format", "json", "--scanners", "vuln", "--quiet", "--skip-db-update", root)
 	}
 	if code != 0 {
 		// Last resort: no usable cached DB (fresh install with no seed) and
 		// the host does have internet - let trivy bootstrap the DB itself.
 		log.Printf("Cached DB unusable (%s) - retrying with a fresh database download (last resort).", failReason(out))
-		out, code = runTrivyCmd(20*time.Minute, trivyBin, rootfsArgs()...)
+		out, code = runCmdNoCoerce(20*time.Minute, trivyBin, rootfsArgs()...)
 	}
 	if code != 0 {
 		// Exit 2 with a runtime dump = the scanner binary itself cannot run
@@ -900,7 +902,10 @@ func runOsquery() (map[string]interface{}, bool) {
 	}
 	var diags []qDiag
 	for key, q := range queries {
-		out, code := runCmd(60*time.Second, bin, "-S", "--json", q)
+		// runCmdNoCoerce: os_packages JSON on Ubuntu includes the real
+		// "command-not-found" package - the installer coercion would flag
+		// the exit-0 query as a missing tool and drop the whole result.
+		out, code := runCmdNoCoerce(60*time.Second, bin, "-S", "--json", q)
 		if code != 0 {
 			diags = append(diags, qDiag{key: key, code: code, note: "exit=" + strconv.Itoa(code) + " out=" + truncate(strings.TrimSpace(out), 200)})
 			continue
@@ -4295,3 +4300,4 @@ func main() {
 	}
 	runAgent(cfg, deviceID)
 }
+
