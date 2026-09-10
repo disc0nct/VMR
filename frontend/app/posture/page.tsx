@@ -1,12 +1,14 @@
 "use client";
-// Posture page â€” the configuration-hardening counterpart of the Findings
+// Posture page - the configuration-hardening counterpart of the Findings
 // page: fleet-wide latest-audit findings (Lynis / Apotrope), device scores,
 // and the POSTURE-OWN remediation workflow (proposed -> approved -> applied
 // -> verified by re-audit). Deliberately separate from the CVE remediation
 // pipeline; catalog scripts are platform-reviewed, never auditor-pasted.
+// NOTE: keep every user-visible string ASCII - consoles and editors on this
+// machine mangle non-ASCII (mojibake), and PS5.1 edits double-encode it.
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { Alert, Chip, SearchField, Label, Select, ListBox, ScrollShadow } from "@heroui/react";
+import { Alert, Chip, SearchField, Label, Select, ListBox, ScrollShadow, Table } from "@heroui/react";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Button } from "../../components/ui";
 import { fmtDateTime, timeAgo } from "../../components/format";
@@ -17,21 +19,20 @@ const API = process.env.NEXT_PUBLIC_API || "http://localhost:3001/api/v1";
 
 const OPS = ["SuperAdmin", "TenantAdmin", "Analyst", "Operator"];
 
-type RemediationState = { id: string; status: string; action: string; verifiedAuditId: string | null; updatedAt: string };
-
-function gradeChipClass(grade: string): string {
+function gradeChipColor(grade: string): any {
   switch (grade) {
-    case "A": return "text-[var(--success)]";
-    case "B": return "text-[var(--accent)]";
-    case "C": return "text-[var(--warning)]";
-    case "D": return "text-[var(--warning)]";
-    case "F": return "text-[var(--vermilion)]";
-    default: return "text-text-muted";
+    case "A": return "success";
+    case "B": return "accent";
+    case "C": return "warning";
+    case "D": return "warning";
+    case "F": return "danger";
+    default: return "default";
   }
 }
 
 function sevChip(status: string) {
-  return status === "fail" ? <Chip color="danger" variant="soft" size="sm" className="uppercase shrink-0">fail</Chip>
+  return status === "fail"
+    ? <Chip color="danger" variant="soft" size="sm" className="uppercase shrink-0">fail</Chip>
     : <Chip color="warning" variant="soft" size="sm" className="uppercase shrink-0">warn</Chip>;
 }
 
@@ -56,6 +57,7 @@ export default function PosturePage() {
   const canAct = is(...OPS);
   const [devices, setDevices] = useState<any[]>([]);
   const [findings, setFindings] = useState<any[]>([]);
+  const [rems, setRems] = useState<any[]>([]);
   const [loadError, setLoadError] = useState("");
   const [statusMsg, setStatusMsg] = useState("");
   const [q, setQ] = useState("");
@@ -70,25 +72,43 @@ export default function PosturePage() {
       .then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
       .then((d) => { setDevices(d.devices || []); setFindings(d.findings || []); })
       .catch(() => setLoadError("Failed to load posture data. Check the API and retry."));
+    fetch(`${API}/posture/remediations`, { headers: authHeaders() })
+      .then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
+      .then((d) => setRems(d.remediations || []))
+      .catch(() => setRems([]));
   }, [reloadKey]);
 
-  const filtered = findings.filter((f) => {
-    if (sevFilter !== "All" && f.status !== sevFilter.toLowerCase()) return false;
-    if (q.trim()) {
-      const needle = q.trim().toLowerCase();
-      const hay = `${f.checkId} ${f.title} ${f.hostname} ${f.cisId || ""}`.toLowerCase();
-      if (!hay.includes(needle)) return false;
+  // Evidence line for a remediation row: verified -> the proving audit;
+  // failed/rejected -> the reason or command output excerpt.
+  const evidenceLine = (r: any): string | null => {
+    if (!r) return null;
+    if (r.status === "verified") {
+      return r.verifiedAuditId ? `evidence: audit ${String(r.verifiedAuditId).slice(-8)} (${timeAgo(r.updatedAt)})` : `verified (${timeAgo(r.updatedAt)})`;
     }
-    return true;
-  });
+    if (r.status === "failed") {
+      let excerpt = "command failed";
+      try {
+        const rj = typeof r.resultJson === "string" ? JSON.parse(r.resultJson) : r.resultJson;
+        if (rj?.stdout) excerpt = String(rj.stdout).slice(0, 140);
+      } catch {}
+      return excerpt;
+    }
+    if (r.status === "rejected") {
+      try {
+        const rj = typeof r.resultJson === "string" ? JSON.parse(r.resultJson) : r.resultJson;
+        if (rj?.rejectReason) return `rejected: ${String(rj.rejectReason).slice(0, 120)}`;
+      } catch {}
+      return null;
+    }
+    return timeAgo(r.updatedAt);
+  };
 
   const requestAudit = async (deviceId: string, hostname: string) => {
     setBusy(`audit:${deviceId}`);
     try {
-      const t = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
       const res = await fetch(`${API}/posture/devices/${deviceId}/audit-request`, {
         method: "POST",
-        headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) },
+        headers: { "Content-Type": "application/json", ...authHeaders() },
         body: "{}",
       });
       const j = await res.json().catch(() => ({}));
@@ -96,35 +116,20 @@ export default function PosturePage() {
         setStatusMsg(`Audit request failed: ${typeof j.error === "string" ? j.error : JSON.stringify(j.error)}`);
       } else {
         setStatusMsg(j.duplicate ? `An audit is already in progress on ${hostname}.` : `Audit requested on ${hostname} - scores update when it completes.`);
-        // Poll until the device's posture snapshot changes, then refresh.
-        const tries = setInterval(() => {
-          fetch(`${API}/posture/findings`, { headers: authHeaders() })
-            .then((r) => r.json())
-            .then((d) => {
-              const dev = (d.devices || []).find((x: any) => x.deviceId === deviceId);
-              setDevices(d.devices || []);
-              setFindings(d.findings || []);
-              if (dev && dev.lastAuditAt && new Date(dev.lastAuditAt).getTime() > Date.now() - 60000) clearInterval(tries);
-            })
-            .catch(() => {});
-        }, 20000);
-        setTimeout(() => { clearInterval(tries); setBusy(""); }, 15 * 60 * 1000);
-        setBusy(""); // request accepted; the card poll above refreshes data
       }
     } catch {
       setStatusMsg("Audit request failed: network error.");
     } finally {
-      if (busy === `audit:${deviceId}`) setBusy("");
+      setBusy("");
     }
   };
 
   const proposeRemediation = async (deviceId: string, checkId: string) => {
     setBusy(`rem:${deviceId}:${checkId}`);
     try {
-      const t = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
       const res = await fetch(`${API}/posture/devices/${deviceId}/remediations`, {
         method: "POST",
-        headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) },
+        headers: { "Content-Type": "application/json", ...authHeaders() },
         body: JSON.stringify({ checkId }),
       });
       const j = await res.json().catch(() => ({}));
@@ -144,10 +149,9 @@ export default function PosturePage() {
   const approve = async (remId: string) => {
     setBusy(`appr:${remId}`);
     try {
-      const t = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
       const res = await fetch(`${API}/posture/remediations/${remId}/approve`, {
         method: "POST",
-        headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) },
+        headers: { "Content-Type": "application/json", ...authHeaders() },
         body: "{}",
       });
       const j = await res.json().catch(() => ({}));
@@ -167,10 +171,9 @@ export default function PosturePage() {
   const reject = async (remId: string) => {
     setBusy(`rej:${remId}`);
     try {
-      const t = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
       const res = await fetch(`${API}/posture/remediations/${remId}/reject`, {
         method: "POST",
-        headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) },
+        headers: { "Content-Type": "application/json", ...authHeaders() },
         body: JSON.stringify({ reason: "Rejected by operator from the Posture page" }),
       });
       if (!res.ok) {
@@ -186,6 +189,16 @@ export default function PosturePage() {
       setBusy("");
     }
   };
+
+  const filtered = findings.filter((f) => {
+    if (sevFilter !== "All" && f.status !== sevFilter.toLowerCase()) return false;
+    if (q.trim()) {
+      const needle = q.trim().toLowerCase();
+      const hay = `${f.checkId} ${f.title} ${f.hostname} ${f.cisId || ""}`.toLowerCase();
+      if (!hay.includes(needle)) return false;
+    }
+    return true;
+  });
 
   return (
     <Shell active="/posture">
@@ -224,13 +237,13 @@ export default function PosturePage() {
                 <Link key={d.deviceId} href={`/devices/${d.deviceId}`} className="block">
                   <div className="border border-[var(--border-default)] rounded-lg px-4 py-3 hover:border-[var(--accent)] transition-colors min-w-[220px]">
                     <div className="flex items-center gap-2">
-                      <span className={`display text-2xl font-bold ${gradeChipClass(d.grade || "")}`}>{d.score}</span>
+                      <span className={`display text-2xl font-bold ${gradeChipColor(d.grade || "")}`}>{d.score}</span>
                       <span className="text-2xs text-text-muted">/ 100</span>
-                      <Chip color={d.grade === "A" ? "success" : d.grade === "B" ? "accent" : d.grade === "F" ? "danger" : "warning"} variant="soft" size="sm">{d.grade || "?"}</Chip>
+                      <Chip color={gradeChipColor(d.grade || "")} variant="soft" size="sm">{d.grade || "?"}</Chip>
                     </div>
                     <div className="text-xs font-semibold mt-1">{d.hostname}</div>
-                    <div className="text-2xs text-text-muted">{d.tool} {d.toolVersion} Â· {timeAgo(d.lastAuditAt)}</div>
-                    <div className="text-2xs text-text-muted mt-1">{d.failedCount} failed Â· {d.warnedCount} warnings</div>
+                    <div className="text-2xs text-text-muted">{d.tool} {d.toolVersion} - {timeAgo(d.lastAuditAt)}</div>
+                    <div className="text-2xs text-text-muted mt-1">{d.failedCount} failed - {d.warnedCount} warnings</div>
                     {canAct ? (
                       <Button
                         variant="secondary"
@@ -246,6 +259,69 @@ export default function PosturePage() {
                 </Link>
               ))}
             </div>
+          )}
+        </Card>
+
+        {/* Remediation activity - the posture-own workflow's state. A VERIFIED
+            check disappears from the findings table (it passes now), so its
+            evidence lives HERE; FAILED rows carry the command output. */}
+        <Card title={`Remediation activity (${rems.length})`} subtitle="Posture-own workflow - every change is verified by a re-audit, with the evidence audit recorded">
+          {rems.length === 0 ? (
+            <p className="text-xs text-text-muted">
+              No posture remediations yet. Remediate a catalogued finding below - the workflow tracks proposal, approval, application and the re-audit that proves it.
+            </p>
+          ) : (
+            <ScrollShadow className="max-h-80">
+              <Table>
+                <Table.Content aria-label="Posture remediation activity" className="min-w-[760px]">
+                  <Table.Header className="sticky top-0 z-10">
+                    <Table.Column id="state" isRowHeader>State</Table.Column>
+                    <Table.Column id="check">Check</Table.Column>
+                    <Table.Column id="host">Host</Table.Column>
+                    <Table.Column id="evidence">Evidence / detail</Table.Column>
+                    <Table.Column id="actions">Actions</Table.Column>
+                  </Table.Header>
+                  <Table.Body>
+                    {rems.map((r) => {
+                      const ev = evidenceLine(r);
+                      return (
+                        <Table.Row key={r.id} id={r.id} textValue={`${r.checkId} ${r.status}`}>
+                          <Table.Cell>{remChip(r.status)}</Table.Cell>
+                          <Table.Cell>
+                            <span className="mono text-text-muted">{r.checkId}</span>
+                            <div className="text-text-secondary">{r.title}</div>
+                          </Table.Cell>
+                          <Table.Cell>
+                            <Link href={`/devices/${r.deviceId}`} className="text-accent hover:underline">{r.device?.hostname || r.deviceId}</Link>
+                          </Table.Cell>
+                          <Table.Cell>
+                            {ev ? (
+                              <div className={r.status === "failed" ? "text-[var(--vermilion)]" : r.status === "verified" ? "text-[var(--success)]" : "text-text-secondary"}>{ev}</div>
+                            ) : (
+                              <span className="text-text-muted">-</span>
+                            )}
+                          </Table.Cell>
+                          <Table.Cell>
+                            {canAct && r.status === "proposed" ? (
+                              <div className="flex gap-1.5 flex-wrap">
+                                <Button size="sm" variant="secondary" disabled={busy === `appr:${r.id}`} onClick={() => approve(r.id)}>
+                                  {busy === `appr:${r.id}` ? "..." : "Approve"}
+                                </Button>
+                                <Button size="sm" variant="secondary" disabled={busy === `rej:${r.id}`} onClick={() => reject(r.id)}>
+                                  {busy === `rej:${r.id}` ? "..." : "Reject"}
+                                </Button>
+                              </div>
+                            ) : (
+                              <span className="text-2xs text-text-muted">{fmtDateTime(r.updatedAt)}</span>
+                            )}
+                          </Table.Cell>
+                        </Table.Row>
+                      );
+                    })}
+                  </Table.Body>
+                </Table.Content>
+              </Table>
+            </ScrollShadow>
           )}
         </Card>
 
@@ -289,79 +365,82 @@ export default function PosturePage() {
               {findings.length === 0 ? "No posture findings yet - run an audit on a host above." : "No findings match the current filters."}
             </p>
           ) : (
-            <ScrollShadow className="max-h-[560px] border border-[var(--border-default)] rounded-lg">
-              <table className="w-full text-xs">
-                <thead>
-                  <tr className="text-left text-2xs font-mono uppercase tracking-wide text-text-muted border-b border-[var(--border-default)]">
-                    <th className="px-3 py-2">Result</th>
-                    <th className="px-3 py-2">Check</th>
-                    <th className="px-3 py-2">Host</th>
-                    <th className="px-3 py-2">CIS</th>
-                    <th className="px-3 py-2">Remediation</th>
-                    <th className="px-3 py-2 text-right">Actions</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[var(--border-default)]">
-                  {filtered.map((f) => {
-                    const active = f.remediation && ["proposed", "approved", "dispatched", "applied", "verify_pending"].includes(f.remediation.status);
-                    return (
-                      <tr key={f.findingId} className="align-top">
-                        <td className="px-3 py-2">{sevChip(f.status)}</td>
-                        <td className="px-3 py-2">
-                          <span className="mono text-text-muted">{f.checkId}</span>
-                          <div className="text-text-secondary">{f.title || "check reported a weakness"}</div>
-                          {f.suggestion && f.suggestion !== "-" ? <div className="text-2xs text-text-muted mt-0.5">{f.suggestion}</div> : null}
-                        </td>
-                        <td className="px-3 py-2">
-                          <Link href={`/devices/${f.deviceId}`} className="text-accent hover:underline">{f.hostname}</Link>
-                          <div className="text-2xs text-text-muted">{timeAgo(f.auditedAt)}</div>
-                        </td>
-                        <td className="px-3 py-2 mono text-2xs text-text-muted">{f.cisId || "â€”"}</td>
-                        <td className="px-3 py-2">
-                          <div className="flex flex-col gap-1 items-start">
-                            {remChip(f.remediation?.status || null)}
-                            {f.remediation?.status === "verified" ? (
-                              <span className="text-2xs text-[var(--success)]">check passed on the next audit</span>
-                            ) : null}
-                            {f.remediation?.status === "verify_pending" ? (
-                              <span className="text-2xs text-text-muted">waiting for the next audit to confirm</span>
-                            ) : null}
-                          </div>
-                        </td>
-                        <td className="px-3 py-2">
-                          {canAct ? (
-                            <div className="flex gap-1.5 justify-end flex-wrap">
-                              {!f.remediation && f.catalogued ? (
-                                <Button size="sm" variant="secondary" disabled={busy === `rem:${f.deviceId}:${f.checkId}`}
-                                  onClick={() => proposeRemediation(f.deviceId, f.checkId)}>
-                                  {busy === `rem:${f.deviceId}:${f.checkId}` ? "..." : "Remediate"}
-                                </Button>
+            <ScrollShadow className="max-h-[560px]">
+              <Table>
+                <Table.Content aria-label="Posture findings" className="min-w-[900px]">
+                  <Table.Header className="sticky top-0 z-10">
+                    <Table.Column id="result" isRowHeader>Result</Table.Column>
+                    <Table.Column id="check">Check</Table.Column>
+                    <Table.Column id="host">Host</Table.Column>
+                    <Table.Column id="cis">CIS</Table.Column>
+                    <Table.Column id="rem">Remediation</Table.Column>
+                    <Table.Column id="actions">Actions</Table.Column>
+                  </Table.Header>
+                  <Table.Body>
+                    {filtered.map((f) => {
+                      const active = f.remediation && ["proposed", "approved", "dispatched", "applied", "verify_pending"].includes(f.remediation.status);
+                      return (
+                        <Table.Row key={f.findingId} id={f.findingId} textValue={`${f.checkId} ${f.hostname}`}>
+                          <Table.Cell>{sevChip(f.status)}</Table.Cell>
+                          <Table.Cell>
+                            <span className="mono text-text-muted">{f.checkId}</span>
+                            <div className="text-text-secondary">{f.title || "check reported a weakness"}</div>
+                            {f.suggestion && f.suggestion !== "-" ? <div className="text-2xs text-text-muted mt-0.5">{f.suggestion}</div> : null}
+                          </Table.Cell>
+                          <Table.Cell>
+                            <Link href={`/devices/${f.deviceId}`} className="text-accent hover:underline">{f.hostname}</Link>
+                            <div className="text-2xs text-text-muted">{timeAgo(f.auditedAt)}</div>
+                          </Table.Cell>
+                          <Table.Cell><span className="mono text-2xs text-text-muted">{f.cisId || "-"}</span></Table.Cell>
+                          <Table.Cell>
+                            <div className="flex flex-col gap-1 items-start">
+                              {remChip(f.remediation?.status || null)}
+                              {f.remediation?.status === "verified" ? (
+                                <span className="text-2xs text-[var(--success)]">check passed on the next audit</span>
                               ) : null}
-                              {f.remediation?.status === "proposed" ? (
-                                <>
-                                  <Button size="sm" variant="secondary" disabled={busy === `appr:${f.remediation.id}`}
-                                    onClick={() => approve(f.remediation.id)}>
-                                    {busy === `appr:${f.remediation.id}` ? "..." : "Approve"}
-                                  </Button>
-                                  <Button size="sm" variant="secondary" disabled={busy === `rej:${f.remediation.id}`}
-                                    onClick={() => reject(f.remediation.id)}>
-                                    {busy === `rej:${f.remediation.id}` ? "..." : "Reject"}
-                                  </Button>
-                                </>
+                              {f.remediation?.status === "verify_pending" ? (
+                                <span className="text-2xs text-text-muted">waiting for the next audit to confirm</span>
                               ) : null}
-                              {!f.catalogued && !f.remediation ? (
-                                <span className="text-2xs text-text-muted">not in catalog</span>
+                              {f.remediation?.status === "failed" && f.remediation.evidence ? (
+                                <div className="text-2xs text-[var(--vermilion)] max-w-[260px]">{f.remediation.evidence}</div>
                               ) : null}
                             </div>
-                          ) : (
-                            <span className="text-2xs text-text-muted">read-only</span>
-                          )}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
+                          </Table.Cell>
+                          <Table.Cell>
+                            {canAct ? (
+                              <div className="flex gap-1.5 flex-wrap">
+                                {!f.remediation && f.catalogued ? (
+                                  <Button size="sm" variant="secondary" disabled={busy === `rem:${f.deviceId}:${f.checkId}`}
+                                    onClick={() => proposeRemediation(f.deviceId, f.checkId)}>
+                                    {busy === `rem:${f.deviceId}:${f.checkId}` ? "..." : "Remediate"}
+                                  </Button>
+                                ) : null}
+                                {f.remediation?.status === "proposed" ? (
+                                  <>
+                                    <Button size="sm" variant="secondary" disabled={busy === `appr:${f.remediation.id}`}
+                                      onClick={() => approve(f.remediation.id)}>
+                                      {busy === `appr:${f.remediation.id}` ? "..." : "Approve"}
+                                    </Button>
+                                    <Button size="sm" variant="secondary" disabled={busy === `rej:${f.remediation.id}`}
+                                      onClick={() => reject(f.remediation.id)}>
+                                      {busy === `rej:${f.remediation.id}` ? "..." : "Reject"}
+                                    </Button>
+                                  </>
+                                ) : null}
+                                {!f.catalogued && !f.remediation ? (
+                                  <span className="text-2xs text-text-muted">not in catalog</span>
+                                ) : null}
+                              </div>
+                            ) : (
+                              <span className="text-2xs text-text-muted">read-only</span>
+                            )}
+                          </Table.Cell>
+                        </Table.Row>
+                      );
+                    })}
+                  </Table.Body>
+                </Table.Content>
+              </Table>
             </ScrollShadow>
           )}
         </Card>
