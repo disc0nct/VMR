@@ -264,6 +264,15 @@ postureRouter.get('/findings', async (req, res) => {
       const key = `${r.deviceId}:${r.checkId}`;
       if (!remState.has(key)) remState.set(key, r); // first = most recent
     }
+    // Evidence excerpt for UI display: why a remediation failed (command
+    // output / reject reason) - verified rows carry the evidence audit id.
+    const evidenceExcerpt = (r: any): string | null => {
+      try {
+        const rj = typeof r.resultJson === 'string' ? JSON.parse(r.resultJson) : r.resultJson;
+        if (!rj) return null;
+        return String(rj.rejectReason || rj.stdout || '').slice(0, 160) || null;
+      } catch { return null; }
+    };
     const devices = [...latestByDevice.values()].map((a: any) => ({
       deviceId: a.deviceId,
       hostname: a.device?.hostname || a.deviceId,
@@ -291,7 +300,7 @@ postureRouter.get('/findings', async (req, res) => {
           cisId: f.cisId,
           suggestion: f.suggestion,
           auditedAt: a.createdAt,
-          remediation: rem ? { id: rem.id, status: rem.status, action: rem.action, verifiedAuditId: rem.verifiedAuditId, updatedAt: rem.updatedAt } : null,
+          remediation: rem ? { id: rem.id, status: rem.status, action: rem.action, verifiedAuditId: rem.verifiedAuditId, updatedAt: rem.updatedAt, evidence: evidenceExcerpt(rem) } : null,
           catalogued: !!postureCatalogFor(f.checkId),
         });
       }
