@@ -24,6 +24,7 @@ const NAV: NavItem[] = [
   { href: "/", label: "Dashboard", icon: "M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0h6", count: null },
   { href: "/findings", label: "Findings", icon: "M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z", count: null, roles: [...OPS, "Viewer"] },
   { href: "/remediations", label: "Remediations", icon: "M9 12l2 2 4-4m6 2a9 9 0 11-18 0 18 18 0 0118 0z", count: null, roles: [...OPS, "Viewer"] },
+  { href: "/posture", label: "Posture", icon: "M9 12l2 2 4-4M7.835 4.697a3.42 3.42 0 001.946-.806 3.42 3.42 0 014.438 0 3.42 3.42 0 001.946.806 3.42 3.42 0 013.138 3.138 3.42 3.42 0 00.806 1.946 3.42 3.42 0 010 4.438 3.42 3.42 0 00-.806 1.946 3.42 3.42 0 01-3.138 3.138 3.42 3.42 0 00-1.946.806 3.42 3.42 0 01-4.438 0 3.42 3.42 0 00-1.946-.806 3.42 3.42 0 01-3.138-3.138 3.42 3.42 0 00-.806-1.946 3.42 3.42 0 010-4.438 3.42 3.42 0 00.806-1.946 3.42 3.42 0 013.138-3.138z", count: null, roles: [...OPS, "Viewer"] },
   { href: "/devices", label: "Devices", icon: "M9 3v2m6-2v2M9 19v2m6-2v2M5 9H3m2 6H3m18-6h-2m-2 6h2M7 19h10a2 2 0 002-2V7a2 2 0 00-2-2H7a2 2 0 00-2 2v10a2 2 0 002 2zM9 9h6v6H9z", count: null, roles: [...OPS, "Viewer"] },
   { href: "/scans", label: "Scans", icon: "M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z", count: null, roles: [...OPS, "Viewer"] },
   { href: "/eol", label: "Lifecycle", icon: "M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z", count: null },

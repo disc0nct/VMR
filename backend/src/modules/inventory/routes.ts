@@ -1482,6 +1482,15 @@ inventoryRouter.post('/:id/posture', async (req, res) => {
       where: { id: req.params.id },
       data: { postureScore: data.score, postureGrade: data.grade ?? null, postureAt: new Date() },
     });
+    // Posture workflow hooks: a fresh report (a) completes any running
+    // on-demand audit request for this device, (b) re-evaluates verify_pending
+    // posture remediations - a checkId absent from the new findings is
+    // VERIFIED (evidence = this audit id).
+    try {
+      const pm = await import('../posture/routes.js');
+      await pm.completeRunningRequests(req.params.id, audit.id);
+      await pm.verifyPostureRemediations(req.params.id, audit.id, new Set(data.findings.map((f: any) => String(f.checkId || '').toUpperCase())));
+    } catch {}
     try {
       const { appendAudit } = await import('../audit/routes.js');
       await appendAudit({ action: 'posture.audit_ingested', targetType: 'device', targetId: req.params.id, afterJson: { tool: data.tool, version: data.toolVersion, score: data.score, grade: data.grade, findings: data.findings.length } });
@@ -1610,17 +1619,27 @@ async function collectCommands(deviceId: string): Promise<{ commands: any[]; sca
     where: { deviceId, OR: [{ status: 'requested' }, { status: 'running', startedAt: { lt: staleBefore } }] },
     take: 3,
   });
-  for (const sc of scanReqs) {
-    // REAL Ed25519 signature over the payload hash — the old hardcoded
-    // 'ed25519:scan' placeholder was rejected by any agent holding the server
-    // pubkey (agents verify every command fail-closed).
-    const params = { full: true };
-    const payloadHash = 'sha256:' + crypto.createHash('sha256').update(JSON.stringify(params)).digest('hex').slice(0, 16);
-    commands.push({ id: sc.id, action: 'run_scan', params, payloadHash, signature: signCommand(payloadHash) });
-    await prisma.scan.update({ where: { id: sc.id }, data: { status: 'running', startedAt: new Date() } });
-    scanMarked = true;
-  }
-  return { commands, scanMarked };
+    for (const sc of scanReqs) {
+      // REAL Ed25519 signature over the payload hash — the old hardcoded
+      // 'ed25519:scan' placeholder was rejected by any agent holding the server
+      // pubkey (agents verify every command fail-closed).
+      const params = { full: true };
+      const payloadHash = 'sha256:' + crypto.createHash('sha256').update(JSON.stringify(params)).digest('hex').slice(0, 16);
+      commands.push({ id: sc.id, action: 'run_scan', params, payloadHash, signature: signCommand(payloadHash) });
+      await prisma.scan.update({ where: { id: sc.id }, data: { status: 'running', startedAt: new Date() } });
+      scanMarked = true;
+    }
+    // Posture workflow commands (Scan pattern): on-demand audit requests +
+    // approved posture remediations. Deliberately NOT RemediationTasks -
+    // posture is its own lifecycle (posture module owns it).
+    try {
+      const pm = await import('../posture/routes.js');
+      const auditReqs = await pm.collectPostureCommands(deviceId);
+      commands.push(...auditReqs.commands);
+      const remCmds = await pm.collectPostureRemediationCommands(deviceId);
+      commands.push(...remCmds.commands);
+    } catch {}
+    return { commands, scanMarked };
 }
 
 inventoryRouter.post('/:id/heartbeat', async (req, res) => {

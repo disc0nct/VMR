@@ -49,7 +49,10 @@ const INVALID_PKG_RE = /^(CVE-|EOL-)/i;
 const createSchema = z.object({
   deviceId: z.string(),
   findingId: z.string().optional(),
-  action: z.enum(['patch_install','pkg_update','software_remove','service_disable','registry_set','firewall_rule','config_hardening','script_run_sandboxed','wua_update','pip_update','npm_update','system_reboot','snapshot_create','posture_audit']),
+  action: z.enum(['patch_install','pkg_update','software_remove','service_disable','registry_set','firewall_rule','config_hardening','script_run_sandboxed','wua_update','pip_update','npm_update','system_reboot','snapshot_create']),
+  // NOTE: posture_audit was REMOVED from this enum - posture audits are
+  // measurements, not remediations. On-demand audits flow through
+  // PostureAuditRequest (posture module) instead of the remediation pipeline.
   params: z.record(z.any()),
   dryRun: z.boolean().optional(),
 }).superRefine((val, ctx) => {
@@ -1139,11 +1142,24 @@ remediationRouter.post('/:id/result', async (req, res) => {
     return res.json({ ok: true, kind: 'self_update' });
   }
   const found = await loadTask(req.params.id);
-  if (!found) return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
+  if (!found) {
+    // Posture commands (audit requests + posture remediations) are NOT
+    // RemediationTasks - the agent posts their results generically, so
+    // resolve them here (posture module owns the lifecycle update).
+    try {
+      const pm = await import('../posture/routes.js');
+      const handled = await pm.handlePostureCommandResult(req.params.id, req.body);
+      if (handled) {
+        const rj: any = req.body || {};
+        return res.json({ ok: true, kind: 'posture', exitCode: rj.exitCode });
+      }
+    } catch {}
+    return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
+  }
   const { task, where } = found;
   markAlive(task.deviceId); // command result = liveness proof for the device
   const { exitCode, stdout, preHash, postHash, attestationSig } = req.body;
-  // Correct preHash = sha256(JSON(preState)) â€” not action string (F05 fix)
+  // Correct preHash = sha256(JSON(preState)) — not action string (F05 fix)
   const parsedRollback: any = parseJsonField(task.rollbackJson);
   const parsedParams: any = parseJsonField(task.paramsJson);
   const preState = parsedRollback?.preState || parsedParams || {};

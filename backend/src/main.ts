@@ -17,6 +17,7 @@ import { auditRouter } from './modules/audit/routes.js';
 import { integrationRouter } from './modules/integration/routes.js';
 import { intelRouter } from './modules/intel/routes.js';
 import { agentRouter } from './modules/agent/routes.js';
+import { postureRouter } from './modules/posture/routes.js';
 import { usersRouter } from './modules/users/routes.js';
 import { settingsRouter } from './modules/settings/routes.js';
 import { rateLimitMiddleware } from './middleware/rateLimit.js';
@@ -199,7 +200,20 @@ app.use('/api/v1', async (req: any, res, next) => {
         const { isDbAvailable, prisma } = await import('./lib/prisma.js');
         if (await isDbAvailable()) {
           const task: any = await prisma.remediationTask.findUnique({ where: { id: taskId }, select: { deviceId: true } });
-          if (!task) return res.status(404).json({ error: 'Remediation task not found' });
+          if (!task) {
+            // Posture workflow commands (audit requests + posture
+            // remediations) also report here with their own ids - resolve
+            // them the SAME fail-closed way against their device.
+            const auditReq: any = await prisma.postureAuditRequest.findUnique({ where: { id: taskId }, select: { deviceId: true } });
+            const postureRow: any = auditReq || await prisma.postureRemediation.findUnique({ where: { id: taskId }, select: { deviceId: true } });
+            if (!postureRow) return res.status(404).json({ error: 'Remediation task not found' });
+            const pchk = await deviceIdentityCheck(req, postureRow.deviceId);
+            if (pchk !== 'ok') {
+              if (pchk === 'fallthrough') return res.status(401).json({ error: 'Invalid or missing client cert fingerprint' });
+              return res.status(pchk.status).json({ error: pchk.error });
+            }
+            return next();
+          }
           const chk = await deviceIdentityCheck(req, task.deviceId);
           if (chk !== 'ok') {
             // Fail closed: a resolvable task's device must authenticate. An
@@ -245,6 +259,7 @@ app.use('/api/v1/audit', auditRouter);
 app.use('/api/v1/integrations', integrationRouter);
 app.use('/api/v1/intel', intelRouter);
 app.use('/api/v1/agent', agentRouter);
+app.use('/api/v1/posture', postureRouter);
 // Users management — SuperAdmin only
 app.use('/api/v1/users', authRequired, requireRole('SuperAdmin'), usersRouter);
 // Platform settings — all authenticated users can read, SuperAdmin only for writes

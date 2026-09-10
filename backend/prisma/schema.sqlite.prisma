@@ -33,44 +33,46 @@ model User {
 }
 
 model Device {
-  id                 String            @id @default(cuid())
-  tenantId           String
-  tenant             Tenant            @relation(fields: [tenantId], references: [id])
-  hostname           String
-  os                 String
-  osVersion          String
-  arch               String
-  criticality        Int               @default(2) // 1-4
-  lastSeen           DateTime          @default(now())
-  certFingerprint    String?           @unique
-  group              String            @default("default")
-  osBuild            String?
-  lifecycleState     String            @default("unknown")
-  lifecycleCheckedAt DateTime?
-  daysSinceEol       Int?
+  id                   String                @id @default(cuid())
+  tenantId             String
+  tenant               Tenant                @relation(fields: [tenantId], references: [id])
+  hostname             String
+  os                   String
+  osVersion            String
+  arch                 String
+  criticality          Int                   @default(2) // 1-4
+  lastSeen             DateTime              @default(now())
+  certFingerprint      String?               @unique
+  group                String                @default("default")
+  osBuild              String?
+  lifecycleState       String                @default("unknown")
+  lifecycleCheckedAt   DateTime?
+  daysSinceEol         Int?
   // Agent-collector pending-reboot state (collectors.pendingReboot): the
   // agent reports OS-level reboot signals (Windows CBS/WUAU registry keys,
   // Linux /var/run/reboot-required) with each inventory. JSON shape:
   // { flag, since, source: "agent-collector", reasons: string[] }.
-  pendingRebootJson  String?
+  pendingRebootJson    String?
   // Latest agent-reported listening-ports / running-services snapshots
   // (collectors.ports/services + osquery enrichment). JSON string on sqlite;
   // overwritten by each ingest that carries them (latest-only, no history).
-  portsJson          String?
-  servicesJson       String?
-  software           Software[]
-  findings           Finding[]
-  scans              Scan[]
-  agent              Agent?
-  remediationTasks   RemediationTask[]
+  portsJson            String?
+  servicesJson         String?
+  software             Software[]
+  findings             Finding[]
+  scans                Scan[]
+  agent                Agent?
+  remediationTasks     RemediationTask[]
   // Latest posture audit snapshot (denormalized for list views; full
   // history lives in PostureAudit/PostureFinding).
-  postureScore       Int? // 0-100, higher = more hardened
-  postureGrade       String? // A-F
-  postureAt          DateTime?
-  postureAudits      PostureAudit[]
-  postureFindings    PostureFinding[]
-  createdAt          DateTime          @default(now())
+  postureScore         Int? // 0-100, higher = more hardened
+  postureGrade         String? // A-F
+  postureAt            DateTime?
+  postureAudits        PostureAudit[]
+  postureFindings      PostureFinding[]
+  postureAuditRequests PostureAuditRequest[]
+  postureRemediations  PostureRemediation[]
+  createdAt            DateTime              @default(now())
 
   @@index([tenantId, lastSeen])
   @@index([tenantId, group])
@@ -354,3 +356,50 @@ model EolException {
   createdAt     DateTime @default(now())
 }
 
+// PostureAuditRequest: an operator-initiated on-demand posture audit.
+// Deliberately NOT a RemediationTask - an audit is a read-only measurement,
+// not a mutation: no approval ceremony, no rollback, no precheck. Lifecycle
+// mirrors the Scan pattern: requested -> running (command delivered) ->
+// completed (report ingested) / failed. Stale 'running' (>30min) re-arms
+// like scans do.
+model PostureAuditRequest {
+  id          String   @id @default(cuid())
+  deviceId    String
+  device      Device   @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  requestedBy String // JWT identity of the operator who clicked Run audit now
+  status      String   @default("requested") // requested | running | completed | failed
+  reason      String? // failure reason when status=failed
+  auditId     String? // the PostureAudit produced on completion
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([deviceId, status])
+}
+
+// PostureRemediation: posture findings get their OWN remediation workflow -
+// configuration changes verified by RE-AUDIT (the check must pass on the
+// next Lynis/Apotrope run), never by exit codes alone. Execution reuses the
+// shared agent action executor (signed commands); the lifecycle, approval
+// (single approval - config edits, not package mutations) and verification
+// are posture-specific. Suggestion text from auditors is advisory input;
+// the actual change is always a platform-reviewed catalog/script.
+model PostureRemediation {
+  id              String   @id @default(cuid())
+  deviceId        String
+  device          Device   @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  checkId         String // Lynis test id / Apotrope check id this remediates
+  title           String
+  action          String // agent action executed (e.g. script_run_sandboxed)
+  paramsJson      String // action params (sqlite String; postgres Json)
+  rationale       String? // auditor suggestion text (advisory)
+  status          String   @default("proposed") // proposed | rejected | approved | dispatched | applied | failed | verify_pending | verified
+  requestedBy     String?
+  approvedBy      String?
+  resultJson      String? // last command result (exitCode/stdout summary)
+  verifiedAuditId String? // audit that proved the check passes
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@index([deviceId, checkId])
+  @@index([status])
+}

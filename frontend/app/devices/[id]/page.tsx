@@ -263,19 +263,19 @@ export default function DevicePage() {
     setFindingsPage(1);
   }, [findingsQ, dSeverity, dStatus, dRiskMin, dKev, dDateFrom, dDateTo, dGroup, findingsPageSize, dSort]);
 
-  // On-demand posture audit: dispatch the posture_audit task, then poll the
-  // posture endpoint until a NEWER audit appears (Lynis takes minutes,
+  // On-demand posture audit: request it via the POSTURE-OWN workflow
+  // (PostureAuditRequest - NOT a remediation task: an audit is a read-only
+  // measurement), then poll until a NEWER audit appears (Lynis takes minutes,
   // Apotrope ~22s; 40 x 15s = 10 min cap, then the operator refreshes).
   const runPostureAudit = async () => {
     if (postureBusy || !deviceId) return;
     setPostureBusy(true);
     const startedAt = posture?.createdAt ? new Date(posture.createdAt).getTime() : 0;
     try {
-      const t = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
-      const res = await fetch(`${API}/remediations`, {
+      const res = await fetch(`${API}/posture/devices/${deviceId}/audit-request`, {
         method: "POST",
-        headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) },
-        body: JSON.stringify({ deviceId, action: "posture_audit", params: {} }),
+        headers: { "Content-Type": "application/json", ...authHeaders() },
+        body: "{}",
       });
       const j = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -283,7 +283,7 @@ export default function DevicePage() {
         setPostureBusy(false);
         return;
       }
-      setStatusMsg("Posture audit dispatched - the card updates when the audit completes.");
+      setStatusMsg(j.duplicate ? "An audit is already in progress on this host." : "Posture audit requested - the card updates when it completes.");
       let tries = 0;
       const poll = setInterval(() => {
         tries++;
@@ -777,9 +777,12 @@ export default function DevicePage() {
           title="Security posture"
           subtitle="Configuration hardening audit - read-only (Lynis on Linux, Apotrope on Windows)"
           actions={
-            <Button variant="secondary" disabled={postureBusy} onClick={runPostureAudit}>
-              <Radar size={14} className="shrink-0" />{postureBusy ? "Auditing..." : "Run audit now"}
-            </Button>
+            <div className="flex items-center gap-2">
+              <Link href="/posture" className="mono text-xs text-accent hover:underline">Open Posture page →</Link>
+              <Button variant="secondary" disabled={postureBusy} onClick={runPostureAudit}>
+                <Radar size={14} className="shrink-0" />{postureBusy ? "Requested..." : "Run audit now"}
+              </Button>
+            </div>
           }
         >
           {posture ? (
