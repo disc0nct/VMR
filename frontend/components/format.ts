@@ -21,6 +21,7 @@ const ACTION_LABELS: Record<string, string> = {
   config_hardening: "Harden configuration",
   script_run_sandboxed: "Run script (sandboxed)",
   wua_update: "Windows Update install",
+  posture_audit: "Posture audit",
   pip_update: "Python package update",
   npm_update: "Node package update",
   system_reboot: "Reboot host",

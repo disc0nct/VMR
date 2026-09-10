@@ -49,7 +49,7 @@ const INVALID_PKG_RE = /^(CVE-|EOL-)/i;
 const createSchema = z.object({
   deviceId: z.string(),
   findingId: z.string().optional(),
-  action: z.enum(['patch_install','pkg_update','software_remove','service_disable','registry_set','firewall_rule','config_hardening','script_run_sandboxed','wua_update','pip_update','npm_update','system_reboot','snapshot_create']),
+  action: z.enum(['patch_install','pkg_update','software_remove','service_disable','registry_set','firewall_rule','config_hardening','script_run_sandboxed','wua_update','pip_update','npm_update','system_reboot','snapshot_create','posture_audit']),
   params: z.record(z.any()),
   dryRun: z.boolean().optional(),
 }).superRefine((val, ctx) => {

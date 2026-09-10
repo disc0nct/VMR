@@ -85,6 +85,9 @@ export default function DevicePage() {
   const [notFound, setNotFound] = useState(false);
   const [loadError, setLoadError] = useState("");
   const [findingsError, setFindingsError] = useState("");
+  // Posture audit (Lynis/Apotrope): latest audit + on-demand dispatch state.
+  const [posture, setPosture] = useState<any>(null);
+  const [postureBusy, setPostureBusy] = useState(false);
   const [tasksError, setTasksError] = useState("");
   // Findings card pagination + search (server-side; see fetch above)
   const [findingsPageSize, setFindingsPageSize] = useState(20);
@@ -246,6 +249,12 @@ export default function DevicePage() {
       .then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
       .then((d) => setTasks(d.tasks || []))
       .catch(() => { setTasksError("Failed to load remediation tasks."); });
+    // Latest posture audit (404 = none yet - the card shows the honest
+    // empty state; 401/other errors land in the same bucket).
+    fetch(`${API}/devices/${deviceId}/posture`, { headers: authHeaders() })
+      .then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
+      .then((p) => setPosture(p))
+      .catch(() => setPosture(null));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [deviceId, reloadKey, findingsPage, findingsQ, dSeverity, dStatus, dRiskMin, dKev, dDateFrom, dDateTo, dGroup, findingsPageSize, dSort]);
 
@@ -253,6 +262,52 @@ export default function DevicePage() {
   useEffect(() => {
     setFindingsPage(1);
   }, [findingsQ, dSeverity, dStatus, dRiskMin, dKev, dDateFrom, dDateTo, dGroup, findingsPageSize, dSort]);
+
+  // On-demand posture audit: dispatch the posture_audit task, then poll the
+  // posture endpoint until a NEWER audit appears (Lynis takes minutes,
+  // Apotrope ~22s; 40 x 15s = 10 min cap, then the operator refreshes).
+  const runPostureAudit = async () => {
+    if (postureBusy || !deviceId) return;
+    setPostureBusy(true);
+    const startedAt = posture?.createdAt ? new Date(posture.createdAt).getTime() : 0;
+    try {
+      const t = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
+      const res = await fetch(`${API}/remediations`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) },
+        body: JSON.stringify({ deviceId, action: "posture_audit", params: {} }),
+      });
+      const j = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setStatusMsg(`Posture audit failed: ${typeof j.error === "string" ? j.error : JSON.stringify(j.error)}`);
+        setPostureBusy(false);
+        return;
+      }
+      setStatusMsg("Posture audit dispatched - the card updates when the audit completes.");
+      let tries = 0;
+      const poll = setInterval(() => {
+        tries++;
+        fetch(`${API}/devices/${deviceId}/posture`, { headers: authHeaders() })
+          .then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
+          .then((p) => {
+            const at = new Date(p.createdAt).getTime();
+            if (!startedAt || at > startedAt + 1000) {
+              setPosture(p);
+              clearInterval(poll);
+              setPostureBusy(false);
+              fetch(`${API}/remediations?deviceId=${deviceId}`, { headers: authHeaders() })
+                .then((r) => r.json())
+                .then((d) => setTasks(d.tasks || []))
+                .catch(() => {});
+            }
+          })
+          .catch(() => {});
+        if (tries >= 40) { clearInterval(poll); setPostureBusy(false); }
+      }, 15000);
+    } catch {
+      setPostureBusy(false);
+    }
+  };
 
   // Receiving side of findings-page `#evidence` links: scroll the evidence
   // anchor into view when the URL hash is present (runs once data renders).
@@ -714,6 +769,69 @@ export default function DevicePage() {
           </div>
         </Card>
         </div>
+
+        {/* Posture card - configuration hardening (Lynis on Linux/macOS,
+            Apotrope on Windows). Read-only auditor output; the platform
+            never executes the tools' own remediation commands. */}
+        <Card
+          title="Security posture"
+          subtitle="Configuration hardening audit - read-only (Lynis on Linux, Apotrope on Windows)"
+          actions={
+            <Button variant="secondary" disabled={postureBusy} onClick={runPostureAudit}>
+              <Radar size={14} className="shrink-0" />{postureBusy ? "Auditing..." : "Run audit now"}
+            </Button>
+          }
+        >
+          {posture ? (
+            <div className="space-y-3">
+              <div className="flex items-center gap-4 flex-wrap">
+                <div className="flex items-baseline gap-2">
+                  <span className="display text-3xl font-bold">{posture.score}</span>
+                  <span className="text-xs text-text-muted">/ 100</span>
+                </div>
+                {(() => {
+                  const meta: Record<string, { color: any; label: string }> = {
+                    A: { color: "success", label: "Excellent" },
+                    B: { color: "accent", label: "Good" },
+                    C: { color: "warning", label: "Fair" },
+                    D: { color: "warning", label: "Poor" },
+                    F: { color: "danger", label: "Critical" },
+                  };
+                  const m = meta[String(posture.grade || "").toUpperCase()] || { color: "default" as const, label: "ungraded" };
+                  return <Chip color={m.color} variant="soft">{posture.grade || "?"} · {m.label}</Chip>;
+                })()}
+                <div className="text-xs text-text-secondary space-y-0.5">
+                  <div>{posture.tool === "lynis" ? "Lynis" : posture.tool === "apotrope" ? "Apotrope" : "Auditor"} {posture.toolVersion || ""}{posture.createdAt ? ` · ${fmtDateTime(posture.createdAt)}` : ""}</div>
+                  <div>{posture.failedCount ?? 0} failed · {posture.warnedCount ?? 0} warnings · {posture.passedCount ?? 0} passed</div>
+                </div>
+              </div>
+              {posture.findings?.length ? (
+                <ScrollShadow className="max-h-64 border border-[var(--border-default)] rounded-lg">
+                  <ul className="divide-y divide-[var(--border-default)]">
+                    {posture.findings.map((f: any) => (
+                      <li key={f.id || f.checkId} className="px-3 py-2 flex items-start gap-2 text-xs">
+                        <Chip color={f.status === "fail" ? "danger" : "warning"} variant="soft" size="sm" className="shrink-0 uppercase">{f.status === "fail" ? "fail" : "warn"}</Chip>
+                        <div className="min-w-0">
+                          <span className="mono text-text-muted">{f.checkId}</span>
+                          {f.cisId ? <span className="mono text-text-muted"> · CIS {f.cisId}</span> : null}
+                          <span className="text-text-secondary"> — {f.title || f.detail || "check reported a weakness"}</span>
+                          {f.suggestion ? <div className="text-text-muted mt-0.5">Fix: {f.suggestion}</div> : null}
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                </ScrollShadow>
+              ) : (
+                <p className="text-xs text-text-muted">The latest audit found no failed or warning checks.</p>
+              )}
+            </div>
+          ) : (
+            <p className="text-xs text-text-muted">
+              No posture audit yet. Run one now — the agent provisions Lynis (Linux) or Apotrope (Windows) from this server, runs it read-only, and reports the score here.
+              {" "}Apotrope requires Windows 10 21H2+; older Windows builds report an explicit skip instead of an audit.
+            </p>
+          )}
+        </Card>
 
         {/* Findings first, full width: the table needs the same horizontal
             room as the Findings page (it was squeezed into a half-width
