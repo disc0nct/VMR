@@ -435,6 +435,15 @@ func countFindings(findings []postureFinding, status string) int {
 // it, parses the report, and pushes the result to the platform. Returns a
 // human summary line (for the posture_audit command result).
 func runPostureAuditAndPush(cfg Config, deviceID string) (string, int) {
+	// Windows floor check BEFORE provisioning: an out-of-scope OS build
+	// (Win7, Win10 1507..2009) must not burn a 21MB Apotrope download it
+	// can never run (same physics as modern-Go binaries on Win7).
+	if runtime.GOOS == "windows" {
+		build := windowsBuildNumber()
+		if build > 0 && build < apotropeFloorBuild {
+			return fmt.Sprintf("posture audit skipped: apotrope requires Windows 10 21H2+ (build %d < %d) - not an error, this OS build is out of the auditor's scope", build, apotropeFloorBuild), 0
+		}
+	}
 	tool := ensurePostureFromServer(cfg)
 	if tool == "" {
 		return "posture audit skipped: no auditor provisioned for this OS (server mirror has none)", 1
@@ -448,10 +457,6 @@ func runPostureAuditAndPush(cfg Config, deviceID string) (string, int) {
 		}
 		report, findings = rep, f
 	} else {
-		build := windowsBuildNumber()
-		if build > 0 && build < apotropeFloorBuild {
-			return fmt.Sprintf("posture audit skipped: apotrope requires Windows 10 21H2+ (build %d < %d) - not an error, this OS build is out of the auditor's scope", build, apotropeFloorBuild), 0
-		}
 		rep, f, err := runApotropeAudit(cfg)
 		if err != nil {
 			return "posture audit failed: " + err.Error(), 1
@@ -493,7 +498,7 @@ func runLynisAudit(cfg Config) (postureReport, []postureFinding, error) {
 	_ = os.MkdirAll(dir, 0700)
 	datPath := filepath.Join(dir, "lynis-report.dat")
 	_ = os.Remove(datPath)
-	screen, code := runCmdNoCoerce(20*time.Minute, bin, "audit", "system", "--quick", "--no-colors", "--no-log", "--report-file", datPath)
+	screen, code := runCmdInDir(filepath.Dir(bin), 20*time.Minute, bin, "audit", "system", "--quick", "--no-colors", "--no-log", "--report-file", datPath)
 	if code != 0 {
 		return postureReport{}, nil, fmt.Errorf("lynis exited %d: %s", code, failReason(screen))
 	}

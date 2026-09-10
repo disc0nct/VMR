@@ -93,6 +93,9 @@ go build -o vmr-agent.exe ./agent/supervisor
 
 Real execution: Windows `wusa/winget/reg/netsh/sc`, Linux `apt/dnf/systemctl/ufw`. Ed25519 fail-closed command verification, offline file-queue, 6h periodic scan + long-poll heartbeat. See `agent/README.md`.
 
+### Posture auditing (Lynis + Apotrope)
+Configuration-hardening audits complement CVE scanning: **Lynis** (Linux/macOS) runs daily + on demand and reports its hardening index; **Apotrope** (Windows 10 21H2+/11, MIT) scores CIS controls 0-100. Both tools are distributed from the server mirror (`agent/dist/posture/`, sha-pinned — `scripts/sync-posture.ps1`), run **read-only**, and only their machine-readable reports are ingested (`POST /api/v1/agents/:id/posture`). Findings (test/CIS ids, severities, fix text) live on the device detail page's **Security posture** card with a "Run audit now" button. The platform never executes the auditors' own fix commands; out-of-scope OS builds (Win7, Win10 <21H2) report an explicit skip. Ingestion gate: platform setting `posture_auto_audit` (default on).
+
 ## Tests — T01–T10 (PFE Gap Closure)
 
 Matrix exécutée dans `backend/tests/e2e/t01-t10.e2e.test.ts` (10/10, single file, supertest + bearer helpers):

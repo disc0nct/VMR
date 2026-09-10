@@ -79,6 +79,7 @@ var allowList = map[string]bool{
 	"uninstall_agent": true, // operator-initiated device removal: report, self-uninstall, exit
 	"self_update":     true, // agent binary self-update: server pushes {binaryUrl, sha256}; staged swap via svc reinstall
 	"system_reboot": true, "pip_update": true, "npm_update": true, "snapshot_create": true,
+	"posture_audit": true, // read-only Lynis/Apotrope audit + report push (on-demand from the UI)
 }
 
 func loadConfig(p string) Config {
@@ -388,7 +389,7 @@ func tamperCheck() {
 
 // run real commands with output capture and timeout
 func runCmd(timeout time.Duration, name string, args ...string) (string, int) {
-	return runCmdFull(timeout, true, name, args...)
+	return runCmdFull(timeout, true, "", name, args...)
 }
 
 // runCmdNoCoerce runs a command WITHOUT the installer tool-missing
@@ -401,11 +402,21 @@ func runCmd(timeout time.Duration, name string, args ...string) (string, int) {
 // command-not-found verdict; pass it through untouched. The coercion
 // remains for REMEDIATION commands only (runCmd).
 func runCmdNoCoerce(timeout time.Duration, name string, args ...string) (string, int) {
-	return runCmdFull(timeout, false, name, args...)
+	return runCmdFull(timeout, false, "", name, args...)
 }
 
-func runCmdFull(timeout time.Duration, coerceInstallerToolMissing bool, name string, args ...string) (string, int) {
+// runCmdInDir is runCmdNoCoerce with an explicit working directory - tools
+// that resolve resources relative to CWD need it (live: Lynis 3.1.7 fatals
+// with "can't find include directory" unless CWD is its own directory).
+func runCmdInDir(dir string, timeout time.Duration, name string, args ...string) (string, int) {
+	return runCmdFull(timeout, false, dir, name, args...)
+}
+
+func runCmdFull(timeout time.Duration, coerceInstallerToolMissing bool, dir, name string, args ...string) (string, int) {
 	cmd := exec.Command(name, args...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &out
@@ -4183,9 +4194,11 @@ func runAgent(cfg Config, deviceID string) {
 		doInventory()
 	}()
 	// First posture audit runs concurrently with startup (Lynis takes
-	// minutes; heartbeats must never wait on it).
+	// minutes; heartbeats must never wait on it). The summary line logs on
+	// SUCCESS AND FAILURE - a silently swallowed audit failure once left
+	// the boot path with zero diagnostics (live).
 	go func() {
-		if s, code := runPostureAuditAndPush(cfg, deviceID); code == 0 {
+		if s, _ := runPostureAuditAndPush(cfg, deviceID); s != "" {
 			log.Printf("%s", s)
 		}
 	}()
@@ -4231,7 +4244,7 @@ func runAgent(cfg Config, deviceID string) {
 		case <-postureTicker.C:
 			log.Printf("Starting the scheduled posture audit (every 24 hours).")
 			go func() {
-				if s, code := runPostureAuditAndPush(cfg, deviceID); code != 0 {
+				if s, _ := runPostureAuditAndPush(cfg, deviceID); s != "" {
 					log.Printf("%s", s)
 				}
 			}()

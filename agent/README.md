@@ -107,3 +107,24 @@ VERIFY after every win7 build (the check catches silent toolchain drift):
 Deployment gotcha: after `sc delete`, Windows keeps the service
 "marked for deletion" while any process holds an SCM handle - a reboot
 clears it before re-creating the service.
+
+## Posture auditing (Lynis / Apotrope)
+
+The agent runs READ-ONLY configuration-hardening audits and pushes
+machine-readable reports to the platform (POST /api/v1/agents/:id/posture):
+
+- **Lynis** (Linux/macOS): `lynis audit system --quick --no-colors --no-log
+  --report-file <dat>` - parses hardening_index + warning[]/suggestion[] rows
+  (warnings = high/fail, suggestions = medium/warn).
+- **Apotrope** (Windows): `apotrope.exe --json <path> --no-color` - parses
+  the 0-100 score, grade and CIS-mapped findings. Requires Windows 10 21H2+
+  (build 19044+); older builds skip with an explicit log line BEFORE any
+  download.
+
+Provisioning: both tools come from the server mirror
+(GET /agent/posture/manifest|lynis|apotrope, sha-pinned - never the public
+internet). provisioned.json tracks the staged artifact sha; a mirror version
+bump re-provisions. Schedule: first audit concurrent with startup, then
+every 24h (postureTicker), plus the on-demand `posture_audit` command.
+
+The tools' own remediation commands are NEVER executed - audit data only.
