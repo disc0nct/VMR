@@ -27,6 +27,13 @@ function lanServerUrls(): string[] {
   }
 }
 import { waitForCommands, pushCommands } from '../../lib/realtime.js';
+// Real-time liveness registry (instant online/offline) — see lib/liveness.ts.
+import { markAlive, markOfflineNow, isLive, startLivenessSweeper, OFFLINE_AFTER_MS } from '../../lib/liveness.js';
+
+// Liveness sweeper: flips Agent.status active<->offline every 15s based on
+// the real-time registry (and starts once at import — routes load in prod
+// before the first request). Skipped under vitest via NODE_ENV=test.
+if (process.env.NODE_ENV !== 'test') startLivenessSweeper();
 // Canonical activation predicate (shared lib) — lifecycle/routes.ts re-exports it.
 import { exceptionActiveState } from '../lifecycle/routes.js';
 
@@ -308,12 +315,14 @@ inventoryRouter.get('/', async (req, res) => {
     const rebootByDevice = await pendingRebootForDevices(devs.map((d: any) => d.id));
     // Hotfix-coverage plausibility (Windows hosts): batched KB-row + finding counts.
     const hotfixByDevice = await hotfixCoverageForDevices(devs.map((d: any) => d.id), new Map(devs.map((d: any) => [d.id, d.os])));
-    // Compute online/offline: agent lastHeartbeat within 5 minutes = online
+    // Compute online/offline: real-time liveness registry (fresh beat within
+    // 90s = online), falling back to the DB lastHeartbeat when the registry
+    // is cold (backend restart). Sweeper keeps Agent.status in sync.
     const now = Date.now();
     const devicesWithStatus = devs.map((d: any) => {
       const hb = d.agent?.lastHeartbeat ? new Date(d.agent.lastHeartbeat).getTime() : 0;
       const ageMs = hb ? now - hb : Infinity;
-      const isOnline = ageMs < 5 * 60 * 1000; // 5 min threshold
+      const isOnline = isLive(d.id, d.agent?.lastHeartbeat, now);
       return {
         ...d,
         ip: d.agent?.ipAddress,
@@ -342,13 +351,14 @@ inventoryRouter.get('/:id', async (req, res) => {
     if (!d) return null;
     const sw = await prisma.software.findMany({ where: { deviceId: d.id } });
     const exc: any = await prisma.eolException.findUnique({ where: { deviceId: d.id } });
-    // Same online rule as the list endpoint (agent heartbeat < 5 min). The
-    // detail payload previously omitted `online` entirely, so the device page
-    // derived status from the (hourly) inventory lastSeen and disagreed with
-    // the devices list (green dot vs "Offline" label).
+    // Same online rule as the list endpoint (real-time liveness: fresh beat
+    // within 90s; DB lastHeartbeat fallback). The detail payload previously
+    // omitted `online` entirely, so the device page derived status from the
+    // (hourly) inventory lastSeen and disagreed with the devices list
+    // (green dot vs "Offline" label).
     const hb = d.agent?.lastHeartbeat ? new Date(d.agent.lastHeartbeat).getTime() : 0;
     const hbAgeMs = hb ? Date.now() - hb : Infinity;
-    const isOnline = hbAgeMs < 5 * 60 * 1000;
+    const isOnline = isLive(d.id, d.agent?.lastHeartbeat);
     const rebootTaskDerived = await pendingRebootForDevices([d.id]);
     const hotfix = await hotfixCoverageForDevices([d.id], new Map([[d.id, d.os]]));
     // Scanner-says-patched context (live E2E lesson): a package can be
@@ -1084,6 +1094,7 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
 }
 
 inventoryRouter.post('/:id/inventory', async (req, res) => {
+  markAlive(req.params.id); // any authenticated agent contact = liveness proof
   const parsed = inventorySchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.issues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; ') });
   // Sync path (tests + opt-in VMR_SYNC_INGEST=1): run the full ingest inline.
@@ -1210,7 +1221,18 @@ async function collectCommands(deviceId: string): Promise<{ commands: any[]; sca
 }
 
 inventoryRouter.post('/:id/heartbeat', async (req, res) => {
-  const result = await withDb(async () => {
+  // Real-time liveness: the agent just contacted us — it is ONLINE now
+  // (registry refreshed; the sweeper flips Agent.status to active).
+  markAlive(req.params.id);
+  // Socket-drop hook: the long-poll heartbeat keeps a TCP connection open up
+  // to 25s. If it closes BEFORE the server responds, the agent crashed or
+  // lost connectivity — flip to offline instantly (sub-second), no waiting
+  // for the 90s silence window. `closed` is only set on abnormal termination.
+  let closed = false;
+  const onClose = () => { closed = true; markOfflineNow(req.params.id); };
+  req.on('close', onClose);
+  try {
+    const result = await withDb(async () => {
     const dev: any = await prisma.device.findUnique({ where: { id: req.params.id }, include: { agent: true } });
     if (!dev) return null;
     await prisma.device.update({ where: { id: req.params.id }, data: { lastSeen: new Date() } });
@@ -1221,6 +1243,8 @@ inventoryRouter.post('/:id/heartbeat', async (req, res) => {
     if (dev.agent) {
       await prisma.agent.update({
         where: { id: dev.agent.id },
+        // Sweep racing the response can have flipped status to offline while
+        // the request ran; always restore active — the beat IS liveness proof.
         data: { lastHeartbeat: new Date(), status: 'active', ...(reportedVersion && reportedVersion !== dev.agent.version ? { version: reportedVersion } : {}) },
       });
     } else {
@@ -1260,8 +1284,16 @@ inventoryRouter.post('/:id/heartbeat', async (req, res) => {
     } catch {}
     return { status: 'ok', commands, serverTime: new Date().toISOString(), source: 'fallback', serverUrls: lanServerUrls(), serverPublicKey: serverPublicKeyB64() };
   });
+  req.removeListener('close', onClose);
   if (!result) return res.status(404).json({ error: 'Device not found' });
+  // Normal completion: if the socket dropped mid-handler the offline hook
+  // already fired; do not let the final write resurrect a dead connection.
+  if (closed) return;
   res.json(result);
+  } catch (e: any) {
+    req.removeListener('close', onClose);
+    throw e;
+  }
 });
 
 const createDeviceSchema = z.object({
@@ -1358,11 +1390,11 @@ inventoryRouter.put('/:id', async (req, res) => {
   res.json(result);
 });
 
-// Online = agent heartbeat within 5 minutes (same threshold as GET /devices).
+// Online = real-time liveness (fresh beat within 90s; DB lastHeartbeat
+// fallback when the registry is cold). Same threshold as GET /devices.
 function isAgentOnline(lastHeartbeat: any): boolean {
-  if (!lastHeartbeat) return false;
-  const ageMs = Date.now() - new Date(lastHeartbeat).getTime();
-  return Number.isFinite(ageMs) && ageMs < 5 * 60 * 1000;
+  const t = lastHeartbeat ? new Date(lastHeartbeat).getTime() : NaN;
+  return Number.isFinite(t) && Date.now() - t < OFFLINE_AFTER_MS;
 }
 
 // Heartbeat check by id — used by the auto-remediation trigger when the

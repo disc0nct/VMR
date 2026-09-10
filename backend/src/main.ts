@@ -34,6 +34,8 @@ import './worker/slaChecker.js';
 import './worker/ingest-queue.js';
 import './worker/task-timeouts.js';
 import './worker/epss-refresh.js';
+import { startTrivyReleaseWatcher } from './worker/trivy-release.js';
+if (process.env.NODE_ENV !== 'test') startTrivyReleaseWatcher();
 
 // Express 4 + async handlers with no asyncHandler wrapper means any missed
 // try/catch rejects a promise the router never sees — Node's default is to

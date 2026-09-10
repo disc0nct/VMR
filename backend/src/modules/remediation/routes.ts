@@ -14,6 +14,7 @@ import { resolveServerUrl } from '../../lib/net.js';
 import { checkIdempotency, storeIdempotency, getIdempotencyKeyFromReq } from '../../lib/idempotency.js';
 import { capArray } from '../../lib/cap.js';
 import { VmrError, toErrorBody, warn } from '../../lib/errors.js';
+import { markAlive } from '../../lib/liveness.js';
 
 export const remediationRouter = Router();
 
@@ -926,6 +927,7 @@ remediationRouter.post('/:id/result', async (req, res) => {
   // the audit chain and acknowledge, without touching remediation tables.
   const selfUpdate = /^selfupdate-(.+)-(\d+)$/.exec(req.params.id);
   if (selfUpdate) {
+    markAlive(selfUpdate[1]); // command result = liveness proof for the device
     const ok = req.body.exitCode === 0;
     audit(ok ? 'agent.self_update_succeeded' : 'agent.self_update_failed', req.params.id, { deviceId: selfUpdate[1], exitCode: req.body.exitCode, stdout: String(req.body.stdout || '').slice(0, 200) });
     return res.json({ ok: true, kind: 'self_update' });
@@ -933,6 +935,7 @@ remediationRouter.post('/:id/result', async (req, res) => {
   const found = await loadTask(req.params.id);
   if (!found) return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
   const { task, where } = found;
+  markAlive(task.deviceId); // command result = liveness proof for the device
   const { exitCode, stdout, preHash, postHash, attestationSig } = req.body;
   // Correct preHash = sha256(JSON(preState)) â€” not action string (F05 fix)
   const parsedRollback: any = parseJsonField(task.rollbackJson);

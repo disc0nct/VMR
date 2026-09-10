@@ -9,6 +9,7 @@ import { RateLimiterMemory } from 'rate-limiter-flexible';
 import { issueDeviceCert, serverPublicKeyB64, isRevoked } from '../../lib/pki.js';
 import { authRequired, requireRole } from '../../middleware/auth.js';
 import { getIpKey } from '../../middleware/rateLimit.js';
+import { markAlive } from '../../lib/liveness.js';
 
 export const authRouter = Router();
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
@@ -249,6 +250,10 @@ authRouter.post('/enroll', enrollIpGuard, async (req, res) => {
         await prisma.agent.create({
           data: { deviceId, version: '0.1.0', status: 'active', lastHeartbeat: new Date(), ipAddress: ipAddress || req.ip, certExpiry: issued.expiresAt },
         });
+        // Instant online: seed the real-time liveness registry so the first
+        // UI fetch after the handshake shows Online without waiting for the
+        // sweeper or the first heartbeat.
+        markAlive(deviceId);
         try {
           const { appendAudit } = await import('../audit/routes.js');
           await appendAudit({ action: 'device.enrolled', targetType: 'device', targetId: deviceId, afterJson: { hostname: host, os, certSerial: issued.serial } });
@@ -327,6 +332,7 @@ authRouter.post('/', enrollIpGuard, async (req, res) => {
         await prisma.agent.create({
           data: { deviceId, version: '0.1.0', status: 'active', lastHeartbeat: new Date(), ipAddress: ipAddress || req.ip, certExpiry: issued.expiresAt },
         });
+        markAlive(deviceId);
         try {
           const { appendAudit } = await import('../audit/routes.js');
           await appendAudit({ action: 'device.enrolled', targetType: 'device', targetId: deviceId, afterJson: { hostname: host, os, certSerial: issued.serial } });

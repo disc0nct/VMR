@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import path from 'node:path';
 import fs from 'node:fs';
+import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { getLanUrls, resolveServerUrl, backendPort } from '../../lib/net.js';
 
@@ -514,3 +515,68 @@ agentRouter.get('/msu-catalog', (_req, res) => {
 agentRouter.get('/health', (req, res) => {
   res.json({ status: 'ok', enroll: '/api/v1/enroll', install: { windows: '/api/v1/agent/install.ps1', linux: '/api/v1/agent/install.sh' } });
 });
+
+// --- Trivy distribution from the SERVER (air-gapped-safe) ---
+// Agents pull the trivy binary + initial vulnerability DB from this server
+// (operator mirrors agent/dist/trivy/), never from the public internet.
+// Layout (see scripts/sync-trivy.ps1):
+//   agent/dist/trivy/trivy-windows-amd64.exe   (pe binary)
+//   agent/dist/trivy/trivy-linux-amd64[.exe]   (elf binary, no suffix required)
+//   agent/dist/trivy/trivy-linux-arm64
+//   agent/dist/trivy/trivy-db.tar.gz           (optional `trivy image --download-db-only` cache)
+//   agent/dist/trivy/trivy-meta.json           (optional {version, sha256...})
+const TRIVY_DIR = path.join(DIST_DIR, 'trivy');
+
+function trivyFileForPlatform(goos: string, arch: string): string | null {
+  const a = arch.includes('arm') || arch.includes('aarch64') ? 'arm64' : 'amd64';
+  if (goos === 'windows') return `trivy-windows-${a}.exe`;
+  return `trivy-linux-${a}`;
+}
+
+function trivyMeta(): Record<string, any> {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(TRIVY_DIR, 'trivy-meta.json'), 'utf8'));
+  } catch { return {}; }
+}
+
+// GET /agent/trivy/manifest?os=windows&arch=amd64 — agent asks what is
+// available for its platform BEFORE downloading (saves a 50MB miss).
+agentRouter.get('/trivy/manifest', (req, res) => {
+  const goos = String(req.query.os || '').toLowerCase();
+  const arch = String(req.query.arch || 'amd64').toLowerCase();
+  if (!['windows', 'linux'].includes(goos)) return res.status(400).json({ error: 'os must be windows|linux' });
+  const file = trivyFileForPlatform(goos, arch);
+  const p = path.join(TRIVY_DIR, file!);
+  const bin = fs.existsSync(p) ? { file, sizeBytes: fs.statSync(p).size, sha256: sha256File(p) } : null;
+  const dbFile = path.join(TRIVY_DIR, 'trivy-db.tar.gz');
+  const db = fs.existsSync(dbFile) ? { file: 'trivy-db.tar.gz', sizeBytes: fs.statSync(dbFile).size, sha256: sha256File(dbFile) } : null;
+  const meta = trivyMeta();
+  res.json({ available: !!bin, binary: bin, db, version: meta.version || null, source: 'server-mirror' });
+});
+
+// GET /agent/trivy/binary?os=&arch= — stream the trivy binary.
+agentRouter.get('/trivy/binary', (req, res) => {
+  const goos = String(req.query.os || '').toLowerCase();
+  const arch = String(req.query.arch || 'amd64').toLowerCase();
+  if (!['windows', 'linux'].includes(goos)) return res.status(400).json({ error: 'os must be windows|linux' });
+  const file = trivyFileForPlatform(goos, arch);
+  const p = path.join(TRIVY_DIR, file!);
+  if (!fs.existsSync(p)) return res.status(404).json({ error: `trivy binary not mirrored: ${file}`, hint: 'scripts/sync-trivy.ps1' });
+  res.setHeader('Content-Type', 'application/octet-stream');
+  res.setHeader('Content-Disposition', `attachment; filename="${file}"`);
+  return res.sendFile(p);
+});
+
+// GET /agent/trivy/db — stream the trivy-db seed archive (trivy --download-db-only cache).
+agentRouter.get('/trivy/db', (_req, res) => {
+  const p = path.join(TRIVY_DIR, 'trivy-db.tar.gz');
+  if (!fs.existsSync(p)) return res.status(404).json({ error: 'trivy-db seed not mirrored', hint: 'scripts/sync-trivy.ps1' });
+  res.setHeader('Content-Type', 'application/gzip');
+  res.setHeader('Content-Disposition', 'attachment; filename="trivy-db.tar.gz"');
+  return res.sendFile(p);
+});
+
+// sha256 helper (hex) used by the manifest — same digest the agent pins.
+function sha256File(p: string): string {
+  return crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');
+}
