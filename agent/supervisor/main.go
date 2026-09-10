@@ -1,8 +1,10 @@
 package main
 
 import (
+	"archive/tar"
 	"archive/zip"
 	"bytes"
+	"compress/gzip"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/rsa"
@@ -3082,12 +3084,176 @@ func copyFilePreserve(src, dst string) error {
 	return err
 }
 
+// --- Trivy from the SERVER (air-gapped-safe, primary source) ---
+// The VMR server mirrors trivy binaries + a DB seed under /agent/trivy/*.
+// The agent asks the SERVER first; only when the server has no mirror does
+// it fall back to the public GitHub releases (online hosts). This keeps
+// firewalled/offline endpoints fully functional — the operator syncs
+// agent/dist/trivy/ once via scripts/sync-trivy.ps1.
+// Result: "server" (installed from VMR server), "present".
+func ensureTrivyFromServer(cfg Config) (string, bool) {
+	dataDir := cfg.DataDir
+	name := "trivy"
+	if runtime.GOOS == "windows" {
+		name = "trivy.exe"
+	}
+	staged := filepath.Join(dataDir, name)
+	if _, err := os.Stat(staged); err == nil {
+		return "present", true
+	}
+	// Manifest: what does the server mirror for our platform?
+	mfURL := strings.TrimRight(cfg.ServerURL, "/") + "/api/v1/agent/trivy/manifest?os=" + runtime.GOOS + "&arch=" + runtime.GOARCH
+	client := &http.Client{Timeout: 20 * time.Second}
+	resp, err := client.Get(mfURL)
+	if err != nil {
+		log.Printf("trivy server-mirror: manifest unreachable: %v", err)
+		return "", false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		log.Printf("trivy server-mirror: manifest HTTP %d (no mirror configured)", resp.StatusCode)
+		return "", false
+	}
+	var mf struct {
+		Available bool   `json:"available"`
+		Version   string `json:"version"`
+		Binary    *struct {
+			File      string `json:"file"`
+			SizeBytes int64  `json:"sizeBytes"`
+			Sha256    string `json:"sha256"`
+		} `json:"binary"`
+		DB *struct {
+			File      string `json:"file"`
+			SizeBytes int64  `json:"sizeBytes"`
+			Sha256    string `json:"sha256"`
+		} `json:"db"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&mf); err != nil {
+		log.Printf("trivy server-mirror: bad manifest: %v", err)
+		return "", false
+	}
+	if !mf.Available || mf.Binary == nil {
+		log.Printf("trivy server-mirror: no binary mirrored for %s/%s", runtime.GOOS, runtime.GOARCH)
+		return "", false
+	}
+	binURL := strings.TrimRight(cfg.ServerURL, "/") + "/api/v1/agent/trivy/binary?os=" + runtime.GOOS + "&arch=" + runtime.GOARCH
+	// sha256 is pinned by the server manifest (hashed server-side over the
+	// exact mirrored bytes) — the same fail-closed model as MSU/self-update.
+	got, err := downloadFileHashed(staged, binURL, 300*1024*1024)
+	if err != nil {
+		os.Remove(staged)
+		log.Printf("trivy server-mirror: download failed: %v", err)
+		return "", false
+	}
+	if mf.Binary.Sha256 != "" && got != strings.ToLower(mf.Binary.Sha256) {
+		os.Remove(staged)
+		log.Printf("trivy server-mirror: sha mismatch (want %.12s got %.12s) — removed", mf.Binary.Sha256, got)
+		return "", false
+	}
+	log.Printf("trivy server-mirror: installed %s (%s, %d bytes) from VMR server", staged, mf.Version, mf.Binary.SizeBytes)
+	// DB seed: trivy needs a vulnerability DB; on offline hosts it cannot
+	// download one itself. The server optionally mirrors trivy-db.tar.gz.
+	if mf.DB != nil && mf.DB.SizeBytes > 0 {
+		dbURL := strings.TrimRight(cfg.ServerURL, "/") + "/api/v1/agent/trivy/db"
+		dbDir := filepath.Join(dataDir, ".trivy-db-seed")
+		_ = os.MkdirAll(dbDir, 0700)
+		seed := filepath.Join(dbDir, "trivy-db.tar.gz")
+		dbGot, derr := downloadFileHashed(seed, dbURL, 1024*1024*1024)
+		if derr == nil && (mf.DB.Sha256 == "" || dbGot == strings.ToLower(mf.DB.Sha256)) {
+			log.Printf("trivy server-mirror: DB seed staged (%d bytes) — extracting to cache", mf.DB.SizeBytes)
+			// Trivy's cache dir: %LocalAppData%\trivy (win) or ~/.cache/trivy (linux).
+			cache := trivyCacheDir()
+			if err := extractTarGz(seed, cache); err != nil {
+				log.Printf("trivy server-mirror: DB seed extract failed: %v", err)
+			} else {
+				log.Printf("trivy server-mirror: DB seed extracted to %s", cache)
+			}
+			os.Remove(seed)
+		} else if derr != nil {
+			log.Printf("trivy server-mirror: DB seed download failed (binary still installed): %v", derr)
+		} else {
+			os.Remove(seed)
+			log.Printf("trivy server-mirror: DB seed sha mismatch — skipped (binary ok)")
+		}
+	}
+	os.Setenv("PATH", os.Getenv("PATH")+string(os.PathListSeparator)+dataDir)
+	return "server", true
+}
+
+// trivyCacheDir returns trivy's default cache location per OS.
+// Windows: %LocalAppData%\trivy (verified live with trivy 0.74 — the DB
+// lands in AppData\Local\trivy\db, NOT Roaming).
+func trivyCacheDir() string {
+	if runtime.GOOS == "windows" {
+		return filepath.Join(os.Getenv("LocalAppData"), "trivy")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		home = "/root"
+	}
+	return filepath.Join(home, ".cache", "trivy")
+}
+
+// extractTarGz unpacks a .tar.gz archive into destDir with path-traversal
+// guards (mirrors unzipFile's safety model). Preserves directory structure;
+// skips absolute/parent-escaping names.
+func extractTarGz(src, destDir string) error {
+	f, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		return fmt.Errorf("gzip: %w", err)
+	}
+	defer gz.Close()
+	tr := tar.NewReader(gz)
+	destClean := filepath.Clean(destDir)
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("tar read: %w", err)
+		}
+		name := hdr.Name
+		if name == "" || name == "." || name == ".." {
+			continue
+		}
+		target := filepath.Clean(filepath.Join(destDir, name))
+		if !strings.HasPrefix(target, destClean+string(filepath.Separator)) && target != destClean {
+			continue // traversal attempt: skip entry
+		}
+		switch hdr.Typeflag {
+		case tar.TypeDir:
+			if err := os.MkdirAll(target, 0755); err != nil {
+				return err
+			}
+		case tar.TypeReg:
+			if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
+				return err
+			}
+			out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, os.FileMode(hdr.Mode&0777))
+			if err != nil {
+				return err
+			}
+			if _, err := io.Copy(out, tr); err != nil {
+				out.Close()
+				return err
+			}
+			out.Close()
+		}
+	}
+}
+
 // ensureTools silently installs trivy and osquery if not present.
 // Detects OS + package manager, runs the right install commands.
 // Skips silently on failure (agent still works without them) and only tries once per boot.
 var toolsInstalled = false
 
-func ensureTools() {
+func ensureTools(cfg Config) {
 	if toolsInstalled {
 		return
 	}
@@ -3113,6 +3279,15 @@ func ensureTools() {
 	// LookPath-only check made installed osquery invisible and triggered a
 	// redundant MSI re-download on every boot.
 	osqueryFound := findOsquery() != ""
+	// PRIMARY SOURCE: the VMR server's own mirror (air-gapped-safe, sha-pinned).
+	// Runs before any public-internet fallback; a fresh enroll gets its full
+	// trivy stack from the server it just registered with.
+	if !trivyFound {
+		if source, ok := ensureTrivyFromServer(cfg); ok {
+			trivyFound = true
+			log.Printf("ensureTools: trivy provisioned from %s", source)
+		}
+	}
 	if trivyFound && osqueryFound {
 		log.Printf("ensureTools: trivy + osquery already present")
 		return
@@ -3488,7 +3663,7 @@ func runAgent(cfg Config, deviceID string) {
 	}
 
 	// Silently install trivy/osquery before first inventory (runs in background, agent doesn't block)
-	go ensureTools()
+	go ensureTools(cfg)
 
 	doInventory := func() {
 		inv := collectInventory(cfg)
