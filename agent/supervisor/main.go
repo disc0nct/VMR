@@ -1660,6 +1660,16 @@ func execute(cfg Config, deviceID, action string, params map[string]interface{},
 		// mirror, runs it read-only, and pushes the report to the platform.
 		stdout, exitCode = runPostureAuditAndPush(cfg, deviceID)
 	} else {
+		// Built-in managers (v2): a Windows pkg_update/software_remove on a
+		// host with no usable manager silently provisions the
+		// build-appropriate one (choco on old builds, winget otherwise)
+		// from the server mirror first. Fail-soft — execWindows keeps its
+		// original TOOL_MISSING refusal when provisioning can't help.
+		if runtime.GOOS == "windows" && (action == "pkg_update" || action == "software_remove") {
+			if selectManagerForBuild(windowsBuildNumber(), findWingetBin() != "", findChocoBin() != "") == "" {
+				ensureManagersFromServer(cfg)
+			}
+		}
 		switch runtime.GOOS {
 		case "windows":
 			stdout, exitCode = execWindows(cfg.DataDir, action, pkg, kb, name, svc, regKey, regValue, regData, regType, port, dirFW, script, params)
@@ -2735,6 +2745,13 @@ func execWindows(dataDir string, action, pkg, kb, name, svc, regKey, regValue, r
 			log.Printf("%s: name rejected: %v", action, err)
 			return fmt.Sprintf("%s: name contains unsafe characters", action), 1
 		}
+		// Mirrored-package fast path (v2): the server stamped msiUrl +
+		// msiSha256 into the signed params, so install the mirrored bytes
+		// with msiexec — no winget/choco needed at all. Takes precedence
+		// over the manager path; falls through to it when unstamped.
+		if msiURL, _ := params["msiUrl"].(string); msiURL != "" {
+			return installMsiFromURL(msiURL, params)
+		}
 		// Tool-missing honesty: no silent success when neither installer
 		// exists (Win7 hosts often have neither). Non-zero + TOOL_MISSING
 		// so the server guard classifies it instead of recording success.
@@ -3054,6 +3071,16 @@ func heartbeat(cfg Config, deviceID string) (Config, bool) {
 	}
 	body, _ := io.ReadAll(resp.Body)
 	drainQueue(cfg, deviceID)
+	// Built-in managers (v2): a Windows host reporting no usable manager
+	// silently provisions the build-appropriate one in the background (at
+	// most hourly) so the next pkg_update passes the server gate without
+	// operator action. Async — never delays command processing.
+	if runtime.GOOS == "windows" &&
+		selectManagerForBuild(windowsBuildNumber(), findWingetBin() != "", findChocoBin() != "") == "" &&
+		managersRetryDue(cfg) {
+		recordManagersAttempt(cfg)
+		go ensureManagersFromServer(cfg)
+	}
 
 	var res struct {
 		Commands []struct {
