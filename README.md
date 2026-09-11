@@ -17,7 +17,7 @@ What it does (all Windows-native):
 1. `npm install` (root + backend + frontend) — no Linux
 2. SQLite at `backend/prisma/dev.db` via `prisma/schema.sqlite.prisma` (no postgres, no docker)
 3. `npx prisma migrate` + `npx tsx src/seed.ts` (default tenant + RBAC users + policies; CVE catalog is scanner-built only — no seeded vulns, no demo hosts)
-4. `npx tsc` + `next build` (12 routes)
+4. `npx tsc` + `next build` (15 routes)
 5. Starts **backend** `http://localhost:3001/health` and **frontend** `http://localhost:3000` in two new CMD windows
 
 **Verify (in a new PowerShell):**
@@ -64,10 +64,11 @@ Default logins (seed):
 
 ## CLI (vmrctl)
 ```
-node vmrctl.js login admin@vmr.local Admin123!
+node vmrctl.js login admin@vmr.local Admin123! [--json]
 node vmrctl.js status | devices | findings --kev | audit 20 | users
 node vmrctl.js enroll-token      # prints agent install one-liners
 node vmrctl.js scan <deviceId> | remediate <deviceId> <findingId> | approve <taskId> | dispatch <taskId>
+node vmrctl.js intel-import <bundle.json> [sig]    # import offline CVE bundle (SuperAdmin)
 ```
 
 ## Realtime & HA
@@ -122,7 +123,7 @@ npx vitest run --reporter=verbose
 npx playwright test frontend/tests/e2e.spec.ts
 ```
 
-Screenshots `before/after` dans `docs/rapport-pfe/rapport.md` §23 (placeholders `screenshots/t01-...png`).
+Screenshots dans `docs/rapport-pfe/rapport.md` (`screenshots/*.jpg` ; les captures before/after T01 n'ont volontairement pas été prises — voir §23).
 
 ## Docs
 - Spec: `docs/superpowers/specs/2026-08-28-vmr-platform-design.md`

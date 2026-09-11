@@ -22,7 +22,7 @@ powershell -ExecutionPolicy Bypass -File .\run-windows.ps1
 1. `[1/5]` Vérifie **Node** (`node --version`)
 2. `[2/5]` `npm install` (root + backend + frontend)
 3. `[3/5]` SQLite via `prisma/schema.sqlite.prisma`: `prisma generate` + `prisma migrate deploy` (drift → message `migrate dev` manuel, jamais auto-créé) + `generate` (final) + `npx tsx src/seed.ts` (tenant `default`, 5 users RBAC, policies — **0 CVEs seedés** : le catalogue vient exclusivement des scans; findings démo si `DEMO_SEED=1`). Sauvegarde pré-migration de `dev.db` vers `backend/backups/` (7 conservées, non-bloquante)
-4. `[4/5]` Build: `npx tsc -p tsconfig.json` (backend) + `next build` (frontend, 12 routes) + binaires agent (`go build` ×3 vers `agent/dist` si Go présent, sinon ignoré)
+4. `[4/5]` Build: `npx tsc -p tsconfig.json` (backend) + `next build` (frontend, 15 routes) + binaires agent (`go build` ×3 vers `agent/dist` si Go présent, sinon ignoré)
 5. `[5/5]` Lance **backend** `http://localhost:3001/health` et **frontend** `http://localhost:3000` en **mode production** (`npm run start` → `node dist/main.js` + `next start`) dans 2 fenêtres CMD
 
 **Vérifier (nouveau PowerShell):**

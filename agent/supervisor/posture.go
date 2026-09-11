@@ -545,8 +545,3 @@ func runApotropeAudit(cfg Config) (postureReport, []postureFinding, error) {
 	return report, findings, nil
 }
 
-// compactPostureSummary is used by the run_scan-style full inventory to
-// attach the latest posture snapshot if one exists on disk (best-effort).
-func postureSummaryLine(report postureReport) string {
-	return fmt.Sprintf("posture: score %d (%s), %d failed, %d warned", report.Score, report.Grade, report.Failed, report.Warned)
-}

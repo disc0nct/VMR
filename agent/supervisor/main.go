@@ -100,28 +100,6 @@ func loadConfig(p string) Config {
 	return c
 }
 
-// collectorPath: resolve collect.py relative to THIS binary's directory (fixes ../collector cwd bug)
-func collectorPath(cfg Config) string {
-	// prefer installed location <dataDir>/collect.py
-	p := filepath.Join(cfg.DataDir, "collect.py")
-	if _, err := os.Stat(p); err == nil {
-		return p
-	}
-	// fallback: relative to binary (repo layout agent/supervisor/../collector/collect.py)
-	if exe, err := os.Executable(); err == nil {
-		p2 := filepath.Join(filepath.Dir(exe), "..", "collector", "collect.py")
-		if _, err := os.Stat(p2); err == nil {
-			return p2
-		}
-	}
-	// fallback: cwd relative (dev mode)
-	p3 := filepath.Join("..", "collector", "collect.py")
-	if _, err := os.Stat(p3); err == nil {
-		return p3
-	}
-	return ""
-}
-
 // --- File queue (offline) ---
 // Queue files are envelopes: {"path": <POST target>, "body": <payload>}.
 // The target is stored at enqueue time so remediation results replay to

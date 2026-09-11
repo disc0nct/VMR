@@ -2,7 +2,7 @@
 /**
  * vmrctl — VMR on-prem CLI
  * Usage:
- *   node vmrctl.js login <email> <password>            # stores token in .vmr-token
+ *   node vmrctl.js login <email> <password> [--json]   # stores token in .vmr-token
  *   node vmrctl.js status                              # platform summary
  *   node vmrctl.js devices                             # list hosts
  *   node vmrctl.js findings [--kev] [--risk-min 90]    # list findings
@@ -35,11 +35,16 @@ async function main() {
   const [cmd, ...args] = process.argv.slice(2);
   switch (cmd) {
     case 'login': {
-      const r = await fetch(`${API}/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email: args[0], password: args[1] }) });
+      // --json prints the raw login response (token included) for scripting:
+      //   node vmrctl.js login admin@vmr.local 'Admin123!' --json | jq -r .token
+      const jsonMode = args.includes('--json');
+      const creds = args.filter(a => a !== '--json');
+      const r = await fetch(`${API}/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email: creds[0], password: creds[1] }) });
       const d = await r.json();
       if (!r.ok) { console.error('✗ login failed:', d.error); process.exit(1); }
       fs.writeFileSync(TOKEN_FILE, d.token);
-      console.log(`✓ logged in as ${d.user.email} (${d.user.role}) — token saved to ${TOKEN_FILE}`);
+      if (jsonMode) console.log(j(d));
+      else console.log(`✓ logged in as ${d.user.email} (${d.user.role}) — token saved to ${TOKEN_FILE}`);
       break;
     }
     case 'status': {

@@ -16,7 +16,14 @@ export type RemediationTask = {
   id: string;
   deviceId: string;
   findingId?: string;
-  action: "patch_install" | "pkg_update" | "software_remove" | "service_disable" | "registry_set" | "firewall_rule" | "config_hardening" | "script_run_sandboxed";
+  // The agent's execution allow-list (agent/supervisor/main.go) supports 17
+  // actions; the original 8-action union was stale and drifted from reality.
+  action:
+    | "patch_install" | "pkg_update" | "software_remove" | "service_disable"
+    | "registry_set" | "firewall_rule" | "config_hardening" | "script_run_sandboxed"
+    | "run_scan" | "wua_update" | "precheck" | "postcheck" | "rollback"
+    | "uninstall_agent" | "self_update" | "self_update_windows" | "self_update_linux"
+    | "system_reboot" | "pip_update" | "npm_update" | "snapshot_create" | "posture_audit";
   paramsJson: any;
   status: "pending_approval" | "scheduled" | "dispatched" | "executing" | "success" | "failed" | "rolled_back" | "verified";
   dryRun: boolean;
