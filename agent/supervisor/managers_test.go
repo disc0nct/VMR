@@ -6,6 +6,7 @@ package main
 // safely anywhere with `go test`, including the Go 1.20 win7 toolchain.
 
 import (
+	"net"
 	"strings"
 	"testing"
 )
@@ -69,6 +70,21 @@ func TestManagersRetryDue(t *testing.T) {
 	recordManagersAttempt(cfg)
 	if managersRetryDue(cfg) {
 		t.Fatal("host attempted just now must not be due again")
+	}
+}
+
+// --- outbound IP discovery (device IP regression) ---
+
+func TestOutboundIPShape(t *testing.T) {
+	// No network assertion (sandbox may be offline): the helper must never
+	// panic and must return "" or a bare parseable IP literal (no port,
+	// no CIDR, no hostname).
+	ip := outboundIP()
+	if ip == "" {
+		return
+	}
+	if parsed := net.ParseIP(ip); parsed == nil {
+		t.Fatalf("outboundIP %q is not a bare parseable IP literal", ip)
 	}
 }
 

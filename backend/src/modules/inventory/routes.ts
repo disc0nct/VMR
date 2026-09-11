@@ -1331,10 +1331,17 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
       const v = (parsed.data as any)?.agentVersion;
       return typeof v === 'string' && v.trim() ? v.trim().slice(0, 32) : null;
     })();
+    // Reported IP: persist only a non-empty value. Agents that report
+    // nothing (or "") must never blank a good stored IP back to unknown -
+    // that wiped every fleet IP to NULL in the field.
+    const reportedIp: string | null = (() => {
+      const v = (parsed.data as any)?.ipAddress;
+      return typeof v === 'string' && v.trim() ? v.trim().slice(0, 64) : null;
+    })();
     await prisma.agent.upsert({
       where: { deviceId: updated.id },
-      update: { ipAddress: parsed.data.ipAddress, lastHeartbeat: new Date(), status: 'active', ...(agentVersion ? { version: agentVersion } : {}) },
-      create: { deviceId: updated.id, version: agentVersion || '0.1.0', status: 'active', ipAddress: parsed.data.ipAddress },
+      update: { ...(reportedIp ? { ipAddress: reportedIp } : {}), lastHeartbeat: new Date(), status: 'active', ...(agentVersion ? { version: agentVersion } : {}) },
+      create: { deviceId: updated.id, version: agentVersion || '0.1.0', status: 'active', ...(reportedIp ? { ipAddress: reportedIp } : {}) },
     });
     // Mark any requested/running scans for this device as completed (real scan cycle)
     try {

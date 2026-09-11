@@ -998,7 +998,32 @@ func collectInventory(cfg Config) map[string]interface{} {
 	if top, ok := data["agentVersion"]; !ok || top == nil {
 		data["agentVersion"] = effectiveAgentVersion()
 	}
+	// Device IP travels with every inventory so the fleet view shows the
+	// host address instead of "unknown". Best-effort: empty when
+	// undiscoverable, and the server never blanks a good stored IP.
+	if top, ok := data["ipAddress"]; !ok || top == nil || top == "" {
+		if ip := outboundIP(); ip != "" {
+			data["ipAddress"] = ip
+		}
+	}
 	return data
+}
+
+// outboundIP returns the host outbound IP as a bare literal (no port): a
+// UDP dial selects the egress interface address without sending traffic.
+// "" when undiscoverable (offline sandbox, no route). Pure stdlib (net),
+// cross-platform, safe on the Go 1.20 win7 toolchain.
+func outboundIP() string {
+	conn, err := net.DialTimeout("udp", "8.8.8.8:80", 2*time.Second)
+	if err != nil {
+		return ""
+	}
+	defer conn.Close()
+	addr, ok := conn.LocalAddr().(*net.UDPAddr)
+	if !ok || addr == nil || addr.IP == nil {
+		return ""
+	}
+	return addr.IP.String()
 }
 
 // verifyCommand: REAL Ed25519 verification against server pubkey (base64url JWK x)
