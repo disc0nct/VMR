@@ -60,3 +60,69 @@ describe('self_update task creation (fleet rollout)', () => {
     }
   });
 });
+
+// self_update verify gap: these tasks carry no findingId, so the verify
+// endpoint used to fail them with method=no-finding even when the rollout
+// genuinely succeeded. Device-truth (agent version carries the rolled-out
+// build hash + exit 0) now verifies them.
+describe('self_update verify (no-finding gap)', () => {
+  const SHA = 'b'.repeat(64); // sha12 = bbbbbbbbbbbb
+  const GOOD_VERSION = '0.2.0+bbbbbbbbbbbb';
+
+  async function driveToSuccess(deviceId: string, sha: string) {
+    const c = await request(app).post('/api/v1/remediations').set('Authorization', op()).send({
+      deviceId, action: 'self_update',
+      params: { binaryUrl: 'http://vmr:3001/api/v1/agent/download/vmr-agent-linux-amd64', binarySha256: sha, reason: 'verify gap test' },
+    });
+    expect(c.status).toBe(201);
+    const taskId = c.body.task.id as string;
+    expect(await request(app).post(`/api/v1/remediations/${taskId}/approve`).set('Authorization', op()).send({})).toMatchObject({ status: 200 });
+    const sched = await request(app).post(`/api/v1/remediations/${taskId}/schedule`).set('Authorization', op()).send({ windowId: 'immediate', force: true });
+    expect([200, 201]).toContain(sched.status);
+    const res = await request(app).post(`/api/v1/remediations/${taskId}/result`).set('Authorization', op()).send({
+      exitCode: 0, stdout: 'self_update staged ok',
+    });
+    expect(res.status).toBe(200);
+    expect(res.body.task.status).toBe('success');
+    return taskId;
+  }
+
+  it('verifies when exit 0 and agent version carries the rolled-out hash', { timeout: 60000 }, async () => {
+    if (!(await isDbAvailable())) return;
+    const deviceId = await ensureDevice('verifyok');
+    let taskId = '';
+    try {
+      await prisma.agent.upsert({
+        where: { deviceId }, create: { deviceId, version: GOOD_VERSION } as any, update: { version: GOOD_VERSION },
+      });
+      taskId = await driveToSuccess(deviceId, SHA);
+      const ver = await request(app).post(`/api/v1/remediations/${taskId}/verify`).set('Authorization', op()).send({});
+      expect(ver.status).toBe(200);
+      expect(ver.body.verified).toBe(true);
+      expect(ver.body.evidence.method).toBe('agent-version+exit-code');
+      const t = await prisma.remediationTask.findUnique({ where: { id: taskId } });
+      expect((t as any)?.status).toBe('verified');
+    } finally {
+      await cleanupTasks(taskId ? [taskId] : [], deviceId);
+    }
+  });
+
+  it('stays failed when the agent never picked up the new build', { timeout: 60000 }, async () => {
+    if (!(await isDbAvailable())) return;
+    const deviceId = await ensureDevice('verifyno');
+    let taskId = '';
+    try {
+      await prisma.agent.upsert({
+        where: { deviceId }, create: { deviceId, version: '0.1.0+aaaaaaaaaaaa' } as any, update: { version: '0.1.0+aaaaaaaaaaaa' },
+      });
+      taskId = await driveToSuccess(deviceId, SHA);
+      const ver = await request(app).post(`/api/v1/remediations/${taskId}/verify`).set('Authorization', op()).send({});
+      expect(ver.status).toBe(200);
+      expect(ver.body.verified).toBe(false);
+      const t = await prisma.remediationTask.findUnique({ where: { id: taskId } });
+      expect((t as any)?.status).toBe('failed');
+    } finally {
+      await cleanupTasks(taskId ? [taskId] : [], deviceId);
+    }
+  });
+});

@@ -1420,6 +1420,31 @@ remediationRouter.post('/:id/verify', async (req, res) => {
   let findingRecord: any = null;
 
   const data = await withDb(async () => {
+    if (task.action === 'self_update') {
+      // Self-update has no finding to re-correlate: verify via agent
+      // device-truth instead of failing with no-finding. A rollout is proven
+      // when the agent reported exit 0 AND the device's current agent version
+      // carries the rolled-out build hash (params.binarySha256, first 12 hex
+      // chars — the same suffix agents report in their version string).
+      const rj = parseJsonField(task.resultJson) || {};
+      const exit = Number(rj.exitCode);
+      const params = parseJsonField(task.paramsJson) || {};
+      const expectedSha = String(params.binarySha256 || '').toLowerCase();
+      evidence.method = 'agent-version+exit-code';
+      evidence.exitCode = exit;
+      let agentVersion: string | null = null;
+      try {
+        const dev: any = await prisma.device.findUnique({ where: { id: task.deviceId }, include: { agent: true } });
+        agentVersion = (dev as any)?.agent?.version || null;
+      } catch {}
+      evidence.agentVersion = agentVersion;
+      const sha12 = expectedSha.slice(0, 12);
+      evidence.expectedSha12 = sha12 || null;
+      const versionMatch = !!agentVersion && !!sha12 && String(agentVersion).includes(sha12);
+      evidence.versionMatch = versionMatch;
+      verified = exit === 0 && versionMatch;
+      return { verified, finding: null };
+    }
     if (!task.findingId) { evidence.method = 'no-finding'; return { verified: false, finding: null }; }
     const finding: any = await prisma.finding.findUnique({ where: { id: task.findingId }, include: { vulnerability: true } });
     if (!finding) { evidence.method = 'finding-missing'; return { verified: false, finding: null }; }
