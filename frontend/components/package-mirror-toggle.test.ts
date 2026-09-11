@@ -31,4 +31,32 @@ describe("settings package-mirror retention toggle (v2)", () => {
     expect(src).toContain("package_mirror_retain_server");
     expect(src).toContain("SuperAdmin");
   });
+
+  it("has a section nav covering the reorganized sections", () => {
+    const src = page();
+    for (const id of ["automation", "scanning", "mirrors", "platform", "danger"]) {
+      expect(src, `missing section anchor ${id}`).toContain(`id="${id}"`);
+    }
+    expect(src).toContain("SECTIONS");
+  });
+
+  it("package mirror card shows live manager + staged-app state", () => {
+    const src = page();
+    expect(src).toContain("/agent/managers/manifest");
+    expect(src).toContain("/agent/packages/manifest");
+    expect(src).toContain("stagedApps");
+  });
+
+  it("reset-to-defaults covers every key this page manages", () => {
+    const src = page();
+    expect(src).toContain('package_mirror_retain_server: "true"');
+    expect(src).toContain('auto_verify_remediation: "true"');
+  });
+
+  it("deep-tools list reflects what agents actually provision", () => {
+    const src = page();
+    for (const tool of ["Lynis", "Apotrope", "winget", "Chocolatey"]) {
+      expect(src, `missing tool row ${tool}`).toContain(tool);
+    }
+  });
 });

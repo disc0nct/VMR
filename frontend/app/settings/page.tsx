@@ -6,7 +6,7 @@ import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Button, Skeleton } from "../../components/ui";
 import { PopupToast } from "../../components/toast";
 import { useAuth, authHeaders } from "../../components/auth";
-import { AlertDialog, Alert, Chip, Input, Switch, Tooltip } from "@heroui/react";
+import { AlertDialog, Alert, Chip, Input, Switch, Tooltip, Button as HeroButton } from "@heroui/react";
 
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
 
@@ -32,13 +32,42 @@ export default function SettingsPage() {
   const canManageSettings = auth.isSuperAdmin;
   const roleLabel = auth.user?.role || "not signed in";
 
-  useEffect(() => { auth.load(); load(); loadTrivy(); }, []);
+  useEffect(() => { auth.load(); load(); loadTrivy(); loadMirrors(); }, []);
 
   // --- Trivy engine & DB lifecycle ---
   const [trivy, setTrivy] = useState<any | null>(null);
   const [trivyLoading, setTrivyLoading] = useState(true);
   const [trivyChecking, setTrivyChecking] = useState(false);
   const [trivyCheckResult, setTrivyCheckResult] = useState("");
+
+  // --- Package + manager mirrors (v2, live state) ---
+  const [managers, setManagers] = useState<any | null>(null);
+  const [packages, setPackages] = useState<any | null>(null);
+  const [mirrorsLoading, setMirrorsLoading] = useState(true);
+
+  function loadMirrors() {
+    setMirrorsLoading(true);
+    Promise.all([
+      fetch(`${API}/agent/managers/manifest`, { headers: authHeaders() }).then(r => (r.ok ? r.json() : null)).catch(() => null),
+      fetch(`${API}/agent/packages/manifest`, { headers: authHeaders() }).then(r => (r.ok ? r.json() : null)).catch(() => null),
+    ]).then(([m, p]) => {
+      setManagers(m);
+      setPackages(p);
+    }).finally(() => setMirrorsLoading(false));
+  }
+
+  // Staged apps, newest first — derived live from the packages manifest.
+  const stagedApps: Array<{ name: string; version: string; sizeBytes: number }> = (() => {
+    try {
+      const apps = packages?.apps;
+      if (!apps || typeof apps !== "object") return [];
+      return Object.keys(apps).map((name) => ({
+        name,
+        version: String(apps[name]?.version || "—"),
+        sizeBytes: Number(apps[name]?.sizeBytes || 0),
+      })).sort((a, b) => a.name.localeCompare(b.name));
+    } catch { return []; }
+  })();
 
   function loadTrivy() {
     fetch(`${API}/settings/trivy`, { headers: authHeaders() })
@@ -193,10 +222,10 @@ export default function SettingsPage() {
       setResetBusy(true);
       try {
         // Known settings keys used by this page — reset exactly those.
-        // Honest scope: this resets ONLY auto_remediation_enabled=false (the single
-        // key this UI manages). Other keys (scan_frequency_hours, default_scan_group,
+        // Honest scope: auto-remediation OFF, auto-verify ON, package-mirror
+        // retention ON. Other keys (scan_frequency_hours, default_scan_group,
         // max_findings_per_scan) are left untouched.
-        const defaults: Record<string, string> = { auto_remediation_enabled: "false" };
+        const defaults: Record<string, string> = { auto_remediation_enabled: "false", auto_verify_remediation: "true", package_mirror_retain_server: "true" };
         let failed = "";
         for (const [k, v] of Object.entries(defaults)) {
           const r = await fetch(`${API}/settings`, {
@@ -216,8 +245,10 @@ export default function SettingsPage() {
           setMsgOk(false);
         } else {
           setAutoRem(false);
+          setAutoVerify(true);
+          setRetainPkgs(true);
           load();
-          setMsg("Settings were reset to defaults — auto-remediation is now OFF.");
+          setMsg("Settings were reset to defaults — auto-remediation OFF, auto-verify ON, package retention ON.");
           setMsgOk(true);
         }
       } catch {
@@ -289,6 +320,21 @@ export default function SettingsPage() {
     );
   }
 
+  // Section registry: the page is organized into five anchored groups and
+  // the nav below is rendered from this list (HeroUI-only controls), so
+  // sections stay in sync with navigation by construction.
+  const SECTIONS = [
+    { id: "automation", label: "Automation" },
+    { id: "scanning", label: "Scanning" },
+    { id: "mirrors", label: "Mirrors" },
+    { id: "platform", label: "Platform" },
+    { id: "danger", label: "Danger zone" },
+  ];
+
+  function scrollToSection(id: string) {
+    try { document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" }); } catch {}
+  }
+
   return (
     <Shell active="/settings">
       <PageHeader title="Settings" subtitle="Platform configuration — global switches, scan behavior, integrations" />
@@ -296,6 +342,16 @@ export default function SettingsPage() {
       <Content>
         {loading ? <div className="space-y-4"><Skeleton className="h-20" /><Skeleton className="h-20" /><Skeleton className="h-20" /></div> : (
           <div className="space-y-5 max-w-3xl">
+            {/* Section nav — rendered from SECTIONS so it can't drift */}
+            <div className="flex flex-wrap gap-2" role="navigation" aria-label="Settings sections">
+              {SECTIONS.map((s) => (
+                <HeroButton key={s.id} variant="outline" size="sm" onPress={() => scrollToSection(s.id)} aria-label={`Go to ${s.label}`}>
+                  {s.label}
+                </HeroButton>
+              ))}
+            </div>
+            {/* Automation */}
+            <div id="automation" className="scroll-mt-4 space-y-5">
             {/* Auto-remediation */}
             <Card title="Remediation" subtitle="Controls automatic patching behavior">
               <Toggle k="auto_remediation_enabled" label="Auto-remediation" desc="When ON, vulnerable packages are automatically patched on agents after each scan. Requires an auto_remediate policy with riskThreshold."
@@ -359,7 +415,10 @@ export default function SettingsPage() {
                 See <Link href="/policies" className="text-accent underline">Policies</Link> to change these.
               </div>
             </Card>
+            </div>
 
+            {/* Scanning */}
+            <div id="scanning" className="scroll-mt-4 space-y-5">
             {/* Scan behavior */}
             <Card title="Scan behavior" subtitle="Agent polling and scan frequency">
               <div className="space-y-3">
@@ -467,6 +526,10 @@ export default function SettingsPage() {
                 {[
                   ["Trivy", "Full filesystem vulnerability scanner", "winget install aquasecurity.trivy / apt install trivy", "trivy"],
                   ["osquery", "SQL-based inventory (packages, ports, services, users)", "winget install osquery.osquery / apt install osquery", "osqueryi"],
+                  ["Lynis", "Read-only Linux hardening audits (score + CIS-mapped findings), mirrored on this server", "agent/dist/posture/lynis-*.tar.gz", "lynis"],
+                  ["Apotrope", "Read-only Windows hardening audits, 21H2+ only, mirrored on this server", "agent/dist/posture/apotrope.exe", "apotrope.exe"],
+                  ["winget", "Windows package manager, auto-provisioned from this server on 21H2+", "agent/dist/managers/winget-*.msixbundle", "winget"],
+                  ["Chocolatey", "Windows package manager fallback, auto-provisioned on all builds incl. 1507/Win7", "agent/dist/managers/chocolatey-*.nupkg", "choco"],
                 ].map(([name, desc, install, bin]) => (
                   <div key={name} className="flex items-start justify-between gap-4 py-2 border-b border-[var(--border-default)] last:border-0">
                     <div>
@@ -479,17 +542,69 @@ export default function SettingsPage() {
                 ))}
               </div>
             </Card>
+            </div>
 
+            {/* Mirrors */}
+            <div id="mirrors" className="scroll-mt-4 space-y-5">
             {/* Package mirror (v2: built-in managers + on-demand app MSIs) */}
             <Card title="Package mirror" subtitle="Built-in winget/choco + staged app installers">
               <Toggle k="package_mirror_retain_server" label="Keep packages on server"
                 desc="When ON, staged app installers stay on this server's disk after serving, so air-gapped hosts can always provision from the mirror. When OFF, the server is a pass-through cache: it fetches the installer upstream on demand, streams it to the agent, and deletes it right after serving (saves disk, needs internet)."
                 on={retainPkgs} onToggle={() => { const v = !retainPkgs; setRetainPkgs(v); update("package_mirror_retain_server", v ? "true" : "false"); }}
                 disabled={!canManageSettings} reason={canManageSettings ? undefined : `Requires SuperAdmin — you are ${roleLabel}.`} />
-              <div className="pt-3 mt-1 border-t border-[var(--border-default)] text-xs text-text-secondary leading-relaxed">
-                Apps enter the mirror on demand only — run <span className="mono">scripts/sync-packages.ps1 -App &lt;name&gt; -Version &lt;ver&gt; -Url &lt;msi&gt;</span> on the server when an app is first needed. Managers (winget/choco) are always kept, like trivy.
+              <div className="pt-3 mt-1 border-t border-[var(--border-default)] space-y-3">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span className="text-2xs font-mono uppercase tracking-wide text-text-muted">Mirrored managers</span>
+                  <HeroButton variant="outline" size="sm" onPress={() => loadMirrors()} aria-label="Refresh mirror state">
+                    {mirrorsLoading ? "Refreshing…" : "Refresh"}
+                  </HeroButton>
+                </div>
+                {mirrorsLoading && !managers && !packages ? (
+                  <div className="text-xs text-text-muted">Loading mirror state…</div>
+                ) : (
+                  <div className="space-y-2">
+                    {[["winget", managers?.winget], ["choco", managers?.choco]].map(([name, m]: any[]) => (
+                      <div key={name} className="flex items-center justify-between gap-2 flex-wrap">
+                        <span className="text-xs text-text-primary mono">{name} <span className="text-text-muted">{m?.version || ""}</span></span>
+                        {m ? (
+                          <Chip color="success" variant="soft" size="sm">{(m.sizeBytes / 1048576).toFixed(1)} MB mirrored</Chip>
+                        ) : (
+                          <Chip color="default" variant="soft" size="sm">not mirrored</Chip>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span className="text-2xs font-mono uppercase tracking-wide text-text-muted">Staged apps ({stagedApps.length})</span>
+                  {packages && (
+                    <Chip color={packages.retained === false ? "warning" : "default"} variant="soft" size="sm">
+                      {packages.retained === false ? "pass-through (not retained)" : "retained on server"}
+                    </Chip>
+                  )}
+                </div>
+                {stagedApps.length === 0 ? (
+                  <div className="text-xs text-text-muted">No apps staged — nothing is pre-staged by design.</div>
+                ) : (
+                  <div className="space-y-2">
+                    {stagedApps.map((a) => (
+                      <div key={a.name} className="flex items-center justify-between gap-2 flex-wrap">
+                        <span className="text-xs text-text-primary mono">{a.name} <span className="text-text-muted">{a.version}</span></span>
+                        <Chip color="success" variant="soft" size="sm">{a.sizeBytes > 0 ? `${(a.sizeBytes / 1048576).toFixed(1)} MB` : "staged"}</Chip>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                <div className="text-xs text-text-secondary leading-relaxed">
+                  Apps enter the mirror on demand only — run <span className="mono">scripts/sync-packages.ps1 -App &lt;name&gt; -Version &lt;ver&gt; -Url &lt;msi&gt;</span> on the server when an app is first needed. Managers (winget/choco) are always kept, like trivy.
+                </div>
               </div>
             </Card>
+            </div>
+
+            {/* Platform */}
+            <div id="platform" className="scroll-mt-4 space-y-5">
+            {/* Security */}
 
             {/* Security */}
             <Card title="Security" subtitle="Authentication, encryption, signing">
@@ -525,7 +640,10 @@ export default function SettingsPage() {
                 ))}
               </div>
             </Card>
+            </div>
 
+            {/* Danger zone */}
+            <div id="danger" className="scroll-mt-4 space-y-5">
             {/* Danger zone */}
             <Card title="Danger zone" subtitle="Irreversible actions — proceed with care" className="border-danger/40">
               <div className="space-y-3">
@@ -539,7 +657,7 @@ export default function SettingsPage() {
                 <div className="flex items-start justify-between gap-4 py-2 border-t border-[var(--border-default)]">
                   <div>
                     <div className="text-sm font-medium text-text-primary">Reset settings to defaults</div>
-                    <div className="text-xs text-text-secondary mt-1 leading-relaxed">Resets exactly <span className="mono">auto_remediation_enabled=false</span> (the only key this page manages) — other settings keys are untouched. Requires SuperAdmin.</div>
+                    <div className="text-xs text-text-secondary mt-1 leading-relaxed">Resets the keys this page manages (<span className="mono">auto_remediation_enabled=false</span>, <span className="mono">auto_verify_remediation=true</span>, <span className="mono">package_mirror_retain_server=true</span>) — other settings keys are untouched. Requires SuperAdmin.</div>
                     {!canManageSettings && <div className="text-xs text-amber-600 dark:text-amber-400 mt-1">Requires SuperAdmin — you are {roleLabel}.</div>}
                   </div>
                   <Tooltip>
@@ -568,6 +686,7 @@ export default function SettingsPage() {
                 </div>
               </div>
             </Card>
+            </div>
           </div>
         )}
         {/* WARNING alert dialog for danger-zone actions (requires explicit action) */}
@@ -587,7 +706,7 @@ export default function SettingsPage() {
                   <div className="text-xs text-text-secondary">This clears <span className="mono">vmr-dash-layout</span> from this browser and restores the default widget order. No server data is affected.</div>
                 )}
                 {dangerModal === "settings" && (
-                  <div className="text-xs text-text-secondary">This sets known settings back to defaults: <span className="mono">auto_remediation_enabled=false</span>. Agents stop auto-patching until re-enabled.</div>
+                  <div className="text-xs text-text-secondary">This sets known settings back to defaults: <span className="mono">auto_remediation_enabled=false</span>, <span className="mono">auto_verify_remediation=true</span>, <span className="mono">package_mirror_retain_server=true</span>. Agents stop auto-patching until re-enabled.</div>
                 )}
                 {dangerModal === "fleet" && (
                   <div className="space-y-3">
