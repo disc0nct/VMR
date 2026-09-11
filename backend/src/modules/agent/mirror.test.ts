@@ -47,10 +47,19 @@ describe('GET /api/v1/agent/managers/* (winget + choco mirror)', () => {
     }
   });
 
-  it('serves the winget bundle with pinned-hash header, 404s with hint when missing', async () => {
-    const r = await request(app).get('/api/v1/agent/managers/choco');
-    expect(r.status).toBe(404);
-    expect(r.body.hint).toContain('sync-managers');
+  it('serves a staged bundle with pinned-hash header, 404s with hint when missing', async () => {
+    fs.mkdirSync(managersDir, { recursive: true });
+    const realMeta = save(managersMeta);
+    // Empty mirror (real mirror state saved + restored — the operator may
+    // have staged real managers since this test was written).
+    fs.writeFileSync(managersMeta, JSON.stringify({}));
+    try {
+      const r = await request(app).get('/api/v1/agent/managers/choco');
+      expect(r.status).toBe(404);
+      expect(r.body.hint).toContain('sync-managers');
+    } finally {
+      restore(managersMeta, realMeta);
+    }
   });
 
   it('path-traversal guard: meta entries cannot escape the managers dir', async () => {

@@ -49,7 +49,7 @@ const INVALID_PKG_RE = /^(CVE-|EOL-)/i;
 const createSchema = z.object({
   deviceId: z.string(),
   findingId: z.string().optional(),
-  action: z.enum(['patch_install','pkg_update','software_remove','service_disable','registry_set','firewall_rule','config_hardening','script_run_sandboxed','wua_update','pip_update','npm_update','system_reboot','snapshot_create']),
+  action: z.enum(['patch_install','pkg_update','software_remove','service_disable','registry_set','firewall_rule','config_hardening','script_run_sandboxed','wua_update','pip_update','npm_update','system_reboot','snapshot_create','self_update']),
   // NOTE: posture_audit was REMOVED from this enum - posture audits are
   // measurements, not remediations. On-demand audits flow through
   // PostureAuditRequest (posture module) instead of the remediation pipeline.
@@ -83,6 +83,12 @@ const createSchema = z.object({
     if (p.message !== undefined && (typeof p.message !== 'string' || p.message.length > 200 || /[;&|$`"'\n\r]/.test(p.message))) {
       add('message', 'message must be a string <= 200 chars without shell metacharacters');
     }
+  }
+  if (val.action === 'self_update') {
+    // Fleet rollout: the agent requires binaryUrl + binarySha256 (fail-closed
+    // download) — reject at create time instead of dispatching a doomed task.
+    if (typeof p.binaryUrl !== 'string' || !p.binaryUrl.trim()) add('binaryUrl', 'binaryUrl is required');
+    if (typeof p.binarySha256 !== 'string' || !/^[0-9a-fA-F]{64}$/.test(p.binarySha256.trim())) add('binarySha256', 'binarySha256 must be a 64-char hex sha256');
   }
 });
 
