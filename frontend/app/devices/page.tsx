@@ -1,5 +1,5 @@
 "use client";
-import { useCallback, useEffect, useRef, useState, Suspense } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, Suspense } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Alert, Chip, Label, SearchField, Table, Tooltip } from "@heroui/react";
@@ -100,6 +100,20 @@ export default function DevicesPage() {
   const [showEnroll, setShowEnroll] = useState(false);
   const [search, setSearch] = useState("");
   const [loadError, setLoadError] = useState("");
+  // Search scroll lock: typing/clearing the search must not move the page
+  // scrollbar or the inner table scroll (see findings page for the pattern).
+  const scrollLock = useRef({ y: 0, until: 0, mainH: 0, inners: [] as { el: HTMLElement; top: number }[] });
+  const lockScroll = () => {
+    const main = document.querySelector('main');
+    scrollLock.current = {
+      y: main ? main.scrollTop : window.scrollY,
+      until: Date.now() + 2500,
+      mainH: main ? main.scrollHeight : 0,
+      inners: Array.from(document.querySelectorAll('.table__scroll-container, .scroll-shadow, [class*="scroll-container"]'))
+        .map((el) => ({ el: el as HTMLElement, top: (el as HTMLElement).scrollTop }))
+        .filter((s) => s.top > 0),
+    };
+  };
   const [colWidths] = useState<Record<string, number>>(loadColWidths);
   const [sortDescriptor, setSortDescriptor] = useState<SortDescriptor | undefined>(undefined);
   function handleSortChange(d: SortDescriptor) {
@@ -131,6 +145,27 @@ export default function DevicesPage() {
     const t = setTimeout(() => setServerQ(search.trim()), 350);
     return () => clearTimeout(t);
   }, [search]);
+  // Scroll lock restore - placed AFTER serverQ's declaration. While the
+  // search window is active, EVERY render restores window scroll + the inner
+  // table scroll positions (results arriving must not move anything).
+  useLayoutEffect(() => {
+    const main = document.querySelector('main');
+    if (!main) return;
+    if (Date.now() > scrollLock.current.until) {
+      if (main.style.minHeight) main.style.minHeight = '';
+      return;
+    }
+    // Freeze the scrollable height so the browser cannot clamp the saved
+    // scroll position when the filtered result set is shorter (the actual
+    // cause of the scrollbar jumping during searches).
+    if (scrollLock.current.mainH) main.style.minHeight = scrollLock.current.mainH + 'px';
+    main.scrollTop = scrollLock.current.y;
+    for (const s of scrollLock.current.inners) {
+      if (s.el.isConnected) s.el.scrollTop = s.top;
+    }
+    const t = setTimeout(() => { main.style.minHeight = ''; }, 2600);
+    return () => clearTimeout(t);
+  });
   // Keep the URL ?q= in sync with the search box (findings ?deviceId= mirrors
   // URL→box; devices also writes box→URL so deep-links stay shareable).
   // replaceState doesn't notify useSearchParams — no apply loop.
@@ -153,7 +188,14 @@ export default function DevicesPage() {
     const qs = serverQ ? `?q=${encodeURIComponent(serverQ)}` : "";
     fetch(`${API}/devices${qs}`, { headers: t ? { Authorization: `Bearer ${t}` } : {} })
       .then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
-      .then(d => { setDevices(d.devices || []); setLoading(false); })
+      .then(d => {
+        // Anti-flicker: refetches return the same list in a NEW array
+        // (clearing the search, refresh button) - skipping identical data
+        // keeps the table from re-rendering/flashing for no reason.
+        const next = JSON.stringify(d.devices || []);
+        setDevices(prev => (JSON.stringify(prev) === next ? prev : (d.devices || [])));
+        setLoading(false);
+      })
       .catch(() => { setLoadError("Failed to load hosts. Check the API and retry."); setLoading(false); })
       .finally(() => setRefreshing(false));
   }
@@ -191,7 +233,7 @@ export default function DevicesPage() {
     // (e.g. group/OS matches whose hostname lacks the query text).
   );
   const hasFilters = Boolean(osFilter || tierFilter || statusFilter || search.trim());
-  function clearFilters() { setOsFilter(""); setTierFilter(""); setStatusFilter(""); setSearch(""); }
+  function clearFilters() { lockScroll(); setOsFilter(""); setTierFilter(""); setStatusFilter(""); setSearch(""); }
   const deviceSortGetters: Record<string, (d: any) => unknown> = {
     status: (d: any) => (d.online ? 1 : 0),
     hostname: (d: any) => d.hostname,
@@ -242,7 +284,7 @@ export default function DevicesPage() {
           >
             <div className="vmr-filter-row flex flex-wrap gap-4 items-end">
               <div className="flex-1 min-w-[180px]">
-                <SearchField value={search} onChange={setSearch} name="search">
+                <SearchField value={search} onChange={(v: string) => { lockScroll(); setSearch(v || ""); }} name="search">
                   <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Search hosts</Label>
                   <SearchField.Group>
                     <SearchField.SearchIcon />
@@ -266,7 +308,7 @@ export default function DevicesPage() {
             <Card><EmptyState icon="M9 3v2m6-2v2M9 19v2m6-2v2M5 9H3m2 6H3m18-6h-2m-2 6h2M7 19h10a2 2 0 002-2V7a2 2 0 00-2-2H7a2 2 0 00-2 2v10a2 2 0 002 2zM9 9h6v6H9z"
               title="No hosts match"
               description={hasFilters ? "No hosts match the current filters." : "No hosts to show."}
-              action={hasFilters ? <Button variant="secondary" onClick={clearFilters}><X size={12} className="shrink-0" />Clear filters</Button> : undefined} /></Card>
+              action={hasFilters ? <Button variant="secondary" onClick={clearFilters}><X size={12} className="shrink-0" />Clear search</Button> : undefined} /></Card>
           ) : (
           <Card padding="p-0">
             <Table>

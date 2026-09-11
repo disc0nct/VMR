@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useState, useCallback, useMemo, useRef, Suspense, Fragment } from "react";
+import { useEffect, useState, useCallback, useMemo, useRef, Suspense, Fragment, useLayoutEffect } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Shell, PageHeader, Content } from "../../components/shell";
@@ -223,12 +223,52 @@ export default function FindingsPage() {  const auth = useAuth();
   const [groups, setGroups] = useState<string[]>([]);
   const [devices, setDevices] = useState<any[]>([]);
   const [filters, setFilters] = useState<Filters>({ kev: false, riskMin: 0, group: "", q: "", status: "All" });
+  // Search scroll lock: typing in any search bar must not move the page
+  // scrollbar. The lock is captured BEFORE the state change (in onChange
+  // handlers) and restored pre-paint on every search-driven render; it
+  // unlocks after 800ms idle so manual scrolling always wins afterwards.
+  const scrollLock = useRef({ y: 0, until: 0, mainH: 0, inners: [] as { el: HTMLElement; top: number }[] });
+  const lockScroll = () => {
+    const main = document.querySelector('main');
+    scrollLock.current = {
+      y: main ? main.scrollTop : window.scrollY,
+      until: Date.now() + 2500,
+      mainH: main ? main.scrollHeight : 0,
+      inners: Array.from(document.querySelectorAll('.table__scroll-container, .scroll-shadow, [class*="scroll-container"]'))
+        .map((el) => ({ el: el as HTMLElement, top: (el as HTMLElement).scrollTop }))
+        .filter((s) => s.top > 0),
+    };
+  };
   const [deviceFilter, setDeviceFilter] = useState("");
   const [severityFilter, setSeverityFilter] = useState("All");
   const [dateFrom, setDateFrom] = useState("");
   const [dateTo, setDateTo] = useState("");
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(15);
+  // Scroll lock restore v2: while a search is active (2.5s after the last
+  // keystroke), EVERY render restores the exact pre-search scroll position
+  // pre-paint - intermediate loading paints, data arrival, all of it. The
+  // scrollbar physically cannot move until the window expires. The results
+  // ScrollShadow also keeps a fixed height (min-h = max-h below) so the
+  // document height - and the scrollbar thumb - never changes.
+  useLayoutEffect(() => {
+    const main = document.querySelector('main');
+    if (!main) return;
+    if (Date.now() > scrollLock.current.until) {
+      if (main.style.minHeight) main.style.minHeight = '';
+      return;
+    }
+    // Freeze the scrollable height so the browser cannot clamp the saved
+    // scroll position when the filtered result set is shorter (the actual
+    // cause of the scrollbar jumping during searches).
+    if (scrollLock.current.mainH) main.style.minHeight = scrollLock.current.mainH + 'px';
+    main.scrollTop = scrollLock.current.y;
+    for (const s of scrollLock.current.inners) {
+      if (s.el.isConnected) s.el.scrollTop = s.top;
+    }
+    const t = setTimeout(() => { main.style.minHeight = ''; }, 2600);
+    return () => clearTimeout(t);
+  });
   // Table view: "grouped" collapses same-package findings into expandable
   // group rows; "flat" lists every finding (the pre-grouping layout) — a big
   // expanded group can render thousands of rows and feel slow, so the user
@@ -846,7 +886,7 @@ export default function FindingsPage() {  const auth = useAuth();
             <div className="flex-1 min-w-[180px]">
               <SearchField
                 value={filters.q}
-                onChange={(v) => setFilters(s => ({ ...s, q: v }))}
+                onChange={(v) => { lockScroll(); setFilters(s => ({ ...s, q: v })); }}
                 name="q"
               >
                 <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Search CVE</Label>
@@ -855,7 +895,6 @@ export default function FindingsPage() {  const auth = useAuth();
                   <SearchField.Input placeholder="CVE ID, keyword, or pkg:<name>" className="mono text-xs" />
                   <SearchField.ClearButton />
                 </SearchField.Group>
-                <div className="mono text-2xs text-text-muted mt-1">Tip: <span className="text-text-secondary">pkg:openssl</span> matches the exact package — short words otherwise also match description text.</div>
               </SearchField>
             </div>
             {/* Group dropdown */}
@@ -1115,7 +1154,7 @@ export default function FindingsPage() {  const auth = useAuth();
               {/* Table toolbar: bulk actions (when rows are checked) + view
                   toggle (grouped sponsors expandable package rows; all lists
                   every finding — faster when a group holds thousands). */}
-              <div className="flex flex-wrap items-center gap-2 px-3 py-2 rounded-t-3xl bg-[var(--bg-app)]">
+              <div className="flex flex-wrap items-center gap-2 px-3 py-2">
               {checked.size > 0 && (
                 <>
                   <span className="mono text-2xs text-text-primary font-medium">{checked.size} selected</span>
@@ -1148,8 +1187,8 @@ export default function FindingsPage() {  const auth = useAuth();
                     selectedKey={view}
                     onSelectionChange={(k) => setViewPersisted(String(k) === "flat" ? "flat" : "grouped")}
                   >
-                    <Tabs.ListContainer className="rounded-full overflow-hidden">
-                      <Tabs.List aria-label="Table view" className="rounded-full">
+                    <Tabs.ListContainer className="rounded-full overflow-hidden bg-transparent">
+                    <Tabs.List aria-label="Table view" className="rounded-full bg-transparent">
                         <Tabs.Tab id="grouped" className="mono text-xs whitespace-nowrap">
                           Grouped
                           <Tabs.Indicator />
@@ -1163,7 +1202,7 @@ export default function FindingsPage() {  const auth = useAuth();
                   </Tabs>
                 </div>
               </div>
-               <ScrollShadow className="max-h-[600px]">
+               <ScrollShadow className="max-h-[600px] min-h-[600px]">
                 <Table>
                     <Table.ResizableContainer onResizeEnd={handleResizeEnd}>
                    <Table.Content aria-label="Findings" className="min-w-[1100px]"

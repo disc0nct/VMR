@@ -753,3 +753,10 @@ html:not([data-sb="collapsed"]) .icon-when-collapsed { display: none !important;
 [data-slot="checkbox-default-indicator--indeterminate"] {
   pointer-events: none !important;
 }
+
+/* The last column's resize handle is useless (nothing to its right to
+   redistribute space to) and reads as a visual bug - hide it on every
+   table. HeroUI ships unlayered styles, so plain CSS matches. */
+.table__header .table__column:last-child .table__column-resizer {
+  display: none;
+}

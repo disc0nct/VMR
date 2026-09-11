@@ -6,11 +6,12 @@
 // pipeline; catalog scripts are platform-reviewed, never auditor-pasted.
 // NOTE: keep every user-visible string ASCII - consoles and editors on this
 // machine mangle non-ASCII (mojibake), and PS5.1 edits double-encode it.
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { Alert, Chip, SearchField, Label, Select, ListBox, ScrollShadow, Table } from "@heroui/react";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Button } from "../../components/ui";
+import { Pager } from "../../components/pager";
 import { fmtDateTime, timeAgo } from "../../components/format";
 import { authHeaders } from "../../components/auth";
 import { useRole } from "../../components/rbac";
@@ -65,6 +66,41 @@ export default function PosturePage() {
   const [sevFilter, setSevFilter] = useState("All");
   const [busy, setBusy] = useState("");
   const [reloadKey, setReloadKey] = useState(0);
+  // Findings pagination (Findings-page design: shared Pager BELOW the card).
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(20);
+  // Search scroll lock: typing/clearing the search must not move the page
+  // scrollbar or the inner table scroll (same pattern as Findings/Devices).
+  const scrollLock = useRef({ y: 0, until: 0, mainH: 0, inners: [] as { el: HTMLElement; top: number }[] });
+  const lockScroll = () => {
+    const main = document.querySelector('main');
+    scrollLock.current = {
+      y: main ? main.scrollTop : window.scrollY,
+      until: Date.now() + 2500,
+      mainH: main ? main.scrollHeight : 0,
+      inners: Array.from(document.querySelectorAll('.table__scroll-container, .scroll-shadow, [class*="scroll-container"]'))
+        .map((el) => ({ el: el as HTMLElement, top: (el as HTMLElement).scrollTop }))
+        .filter((s) => s.top > 0),
+    };
+  };
+  useLayoutEffect(() => {
+    const main = document.querySelector('main');
+    if (!main) return;
+    if (Date.now() > scrollLock.current.until) {
+      if (main.style.minHeight) main.style.minHeight = '';
+      return;
+    }
+    // Freeze the scrollable height so the browser cannot clamp the saved
+    // scroll position when the filtered result set is shorter (the actual
+    // cause of the scrollbar jumping during searches).
+    if (scrollLock.current.mainH) main.style.minHeight = scrollLock.current.mainH + 'px';
+    main.scrollTop = scrollLock.current.y;
+    for (const s of scrollLock.current.inners) {
+      if (s.el.isConnected) s.el.scrollTop = s.top;
+    }
+    const t = setTimeout(() => { main.style.minHeight = ''; }, 2600);
+    return () => clearTimeout(t);
+  });
 
   useEffect(() => {
     setLoadError("");
@@ -200,6 +236,13 @@ export default function PosturePage() {
     return true;
   });
 
+  // Client-side pagination over the filtered set; page resets on filter
+  // changes and clamps when the set shrinks.
+  useEffect(() => { setPage(1); }, [q, sevFilter, pageSize]);
+  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+  const safePage = Math.min(Math.max(1, page), totalPages);
+  const paged = filtered.slice((safePage - 1) * pageSize, safePage * pageSize);
+
   return (
     <Shell active="/posture">
       <PageHeader
@@ -331,7 +374,7 @@ export default function PosturePage() {
             <div className="min-w-[260px] flex-1">
               <SearchField
                 value={qInput}
-                onChange={(v: string) => { setQInput(v || ""); setQ(v || ""); }}
+                onChange={(v: string) => { lockScroll(); setQInput(v || ""); setQ(v || ""); }}
                 aria-label="Search findings"
               >
                 <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Search check / host / CIS</Label>
@@ -343,7 +386,7 @@ export default function PosturePage() {
               </SearchField>
             </div>
             <div className="min-w-[150px]">
-              <Select value={sevFilter} onChange={(v: any) => setSevFilter(v == null ? "All" : String(v))} aria-label="Result type">
+              <Select value={sevFilter} onChange={(v: any) => { lockScroll(); setSevFilter(v == null ? "All" : String(v)); }} aria-label="Result type">
                 <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Result</Label>
                 <Select.Trigger>
                   <Select.Value />
@@ -365,7 +408,7 @@ export default function PosturePage() {
               {findings.length === 0 ? "No posture findings yet - run an audit on a host above." : "No findings match the current filters."}
             </p>
           ) : (
-            <ScrollShadow className="max-h-[560px]">
+            <ScrollShadow className="max-h-[560px] min-h-[560px]">
               <Table>
                 <Table.Content aria-label="Posture findings" className="min-w-[900px]">
                   <Table.Header className="sticky top-0 z-10">
@@ -377,7 +420,7 @@ export default function PosturePage() {
                     <Table.Column id="actions">Actions</Table.Column>
                   </Table.Header>
                   <Table.Body>
-                    {filtered.map((f) => {
+                    {paged.map((f) => {
                       const active = f.remediation && ["proposed", "approved", "dispatched", "applied", "verify_pending"].includes(f.remediation.status);
                       return (
                         <Table.Row key={f.findingId} id={f.findingId} textValue={`${f.checkId} ${f.hostname}`}>
@@ -444,6 +487,19 @@ export default function PosturePage() {
             </ScrollShadow>
           )}
         </Card>
+
+        {/* Pagination dock - SAME design as the Findings page: shared Pager
+            rendered BELOW the card (not inside it). */}
+        {filtered.length > 0 && (
+          <Pager
+            page={safePage}
+            totalPages={totalPages}
+            pageSize={pageSize}
+            total={filtered.length}
+            onPage={(p) => { lockScroll(); setPage(p); }}
+            onPageSize={(s) => { lockScroll(); setPageSize(s); setPage(1); }}
+          />
+        )}
       </Content>
     </Shell>
   );
