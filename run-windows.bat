@@ -64,7 +64,7 @@ echo   Migrations OK
 call npx prisma generate --schema=prisma/schema.sqlite.prisma > "%VMR_TMPLOG%" 2>&1
 if errorlevel 1 (type "%VMR_TMPLOG%" & popd & echo Prisma client FAILED & exit /b 1)
 call npx tsx src/seed.ts
-if errorlevel 1 echo Seed warning - DB may already be seeded
+if errorlevel 1 (popd & echo Seed FAILED & exit /b 1)
 popd
 
 echo [4/5] Building backend and frontend...

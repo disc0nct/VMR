@@ -258,7 +258,10 @@ ok ".dockerignore files written"
 
 # ---------- 5. build & start ----------
 info "Building & starting stack (this can take a few minutes on first run)…"
-$DC up -d --build
+# Profile "full" enables Redis/NATS/MinIO (evidence store, shared cache).
+# Backend degrades gracefully when they are absent, but the on-prem install
+# provisions them, so start with the full profile.
+$DC --profile full up -d --build
 ok "Stack started"
 
 # ---------- 5b. ansible collections (patch playbooks) ----------

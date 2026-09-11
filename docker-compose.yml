@@ -52,7 +52,6 @@ services:
     environment:
       DATABASE_URL: postgres://vmr:${POSTGRES_PASSWORD:-vmr_local_only}@postgres:5432/vmr
       REDIS_URL: redis://redis:6379
-      NATS_URL: nats://nats:4222
       S3_ENDPOINT: http://minio:9000
       S3_ACCESS_KEY: ${MINIO_ROOT_USER:-vmr}
       S3_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-vmrminio123}
@@ -65,11 +64,25 @@ services:
       NODE_ENV: production
       TLS_CERT_PATH: ${TLS_CERT_PATH:-}
       TLS_KEY_PATH: ${TLS_KEY_PATH:-}
-    depends_on: { postgres: { condition: service_healthy }, redis: { condition: service_started }, nats: { condition: service_started }, minio: { condition: service_started } }
-    volumes: [./backend:/app, /app/node_modules, ./tls:/tls:ro]
+    # Redis/NATS/MinIO are optional (profile "full"); backend degrades to in-memory
+    # storage when they are absent, so the dependency edges must not hard-require them.
+    # `required: false` needs Compose >= 2.20.
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_started, required: false }
+      nats: { condition: service_started, required: false }
+      minio: { condition: service_started, required: false }
+    # /app/dist anonymous volume keeps the image-built output visible even though
+    # ./backend is bind-mounted over /app (fresh clones have no local dist/).
+    volumes: [./backend:/app, /app/node_modules, /app/dist, ./tls:/tls:ro]
 
   frontend:
-    build: { context: ./frontend, dockerfile: Dockerfile }
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      # NEXT_PUBLIC_* is baked at build time — pass it as a build arg, not runtime env.
+      args:
+        NEXT_PUBLIC_API_URL: http://${VMR_PUBLIC_HOST:-localhost}:3001/api/v1
     restart: unless-stopped
     ports: ["3000:3000"]
     environment:

@@ -71,7 +71,8 @@ try {
       $side = "$DbFile$ext"
       if (Test-Path -LiteralPath $side) { Copy-Item -LiteralPath $side -Destination (Join-Path $BackupDir "dev-$Stamp.db$ext") -Force }
     }
-    Get-ChildItem -LiteralPath $BackupDir -Filter "dev-*.db" | Sort-Object CreationTime -Descending | Select-Object -Skip 7 | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
+    # Retention: prune both the .db backups and their -wal/-shm/-journal sidecars
+    Get-ChildItem -LiteralPath $BackupDir -Filter "dev-*.db*" | Group-Object { $_.Name -replace '\.(db|db-journal|db-wal|db-shm)$', '' } | Sort-Object { $_.Group[0].CreationTime } -Descending | Select-Object -Skip 7 | ForEach-Object { $_.Group | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force } }
     Write-Host "  Pre-migrate backup OK (backups\dev-$Stamp.db)" -ForegroundColor Green
   }
 } catch { Write-Host "  Pre-migrate backup warning (continuing): $($_.Exception.Message)" -ForegroundColor Yellow }

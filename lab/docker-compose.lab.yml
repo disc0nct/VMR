@@ -185,7 +185,10 @@ networks:
       config:
         - subnet: 192.168.56.0/24
           gateway: 192.168.56.1
-  # Isolated lab network — no route to host prod; Vagrant VMs also on 192.168.56.0/24
+  # Lab-only bridge for the lab services themselves (192.168.57.0/24).
+  # NOT internal:true — the lab containers need outbound access (package
+  # installs, feed fetches); isolation from prod comes from the separate
+  # subnet, not from an internal network. Vagrant VMs stay on 192.168.56.0/24.
   vmr_isolated:
     name: vmr_isolated
     driver: bridge
