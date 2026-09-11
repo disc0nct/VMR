@@ -14,8 +14,6 @@ const memoryIpLimiter = new RateLimiterMemory({ points: 1000, duration: 60, keyP
 
 export let userLimiter: RateLimiterMemory | RateLimiterRedis = memoryUserLimiter;
 export let ipLimiter: RateLimiterMemory | RateLimiterRedis = memoryIpLimiter;
-// legacy alias for compatibility
-export const limiter = ipLimiter;
 
 // Redis upgrade state. A Redis outage at runtime degrades to the memory
 // insurance limiters (never 500/429-everyone); the verify loop below also

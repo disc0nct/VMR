@@ -178,27 +178,22 @@ export function serverPublicKeyB64(): string {
   return getOrCreateSigningKey().publicKeyB64;
 }
 
-/** SHA-256 of CA cert (for agent CA pinning config) */
-export function caFingerprint(): string {
-  const ca = getOrCreateCa();
-  const der = forge.asn1.toDer(forge.pki.certificateToAsn1(ca.cert)).getBytes();
-  const md = forge.md.sha256.create();
-  md.update(der);
-  return md.digest().toHex();
-}
-
 /** Verify peer certificate pin matches expected hex sha256 of leaf Raw ( DER ) — hardened mTLS pin */
 export function verifyPin(rawDer: Buffer, expectedPin: string): boolean {
   const pin = crypto.createHash('sha256').update(rawDer).digest('hex');
   return pin.toLowerCase() === expectedPin.toLowerCase();
 }
 
-/** Revoke a device cert (append serial to CRL file; heartbeat/enroll can check) */
+/** Revoke a device cert (append serial to CRL file; heartbeat/enroll can check).
+ *  Serial 0 padding: device certs are issued with serials that node-forge stores
+ *  as positive integers (no leading zero byte) — normalizes both forms so the
+ *  CRL lookup can't be bypassed by representation differences. */
 const CRL_PATH = path.join(CA_DIR, 'crl.json');
 export function revokeDeviceCert(serial: string): void {
+  const norm = (s: string) => s.replace(/^0+/, '').toLowerCase();
   let crl: string[] = [];
   try { crl = JSON.parse(fs.readFileSync(CRL_PATH, 'utf8')); } catch {}
-  if (!crl.includes(serial)) crl.push(serial);
+  if (!crl.some((s) => norm(s) === norm(serial))) crl.push(serial);
   fs.writeFileSync(CRL_PATH, JSON.stringify(crl, null, 2));
 }
 

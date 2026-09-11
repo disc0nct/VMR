@@ -67,13 +67,16 @@ export async function isTokenRevoked(token: string): Promise<boolean> {
 
 // Hardcoded fallback ONLY when DB is not available (Windows sqlite not yet migrated or in-memory mode)
 // Real data is in Prisma (sqlite file:./dev.db or postgres). This fallback ensures `npm run dev` works even before `npx prisma migrate`
-const fallbackUsers: any[] = [
+// PRODUCTION GUARD: known-password fallback accounts must never authenticate in
+// production — a DB outage there is a fail-closed event, not a downgrade to demo users.
+const fallbackUsersEnabled = process.env.NODE_ENV !== 'production' && process.env.VMR_ALLOW_DEMO_USERS !== 'false';
+const fallbackUsers: any[] = fallbackUsersEnabled ? [
   { id: 'u_admin', email: 'admin@vmr.local', passwordHash: bcrypt.hashSync('Admin123!', 10), role: 'SuperAdmin', tenantId: 't_default' },
   { id: 'u_analyst', email: 'analyst@vmr.local', passwordHash: bcrypt.hashSync('Analyst123!', 10), role: 'Analyst', tenantId: 't_default' },
   { id: 'u_operator', email: 'operator@vmr.local', passwordHash: bcrypt.hashSync('Operator123!', 10), role: 'Operator', tenantId: 't_default' },
   { id: 'u_auditor', email: 'auditor@vmr.local', passwordHash: bcrypt.hashSync('Auditor123!', 10), role: 'Auditor', tenantId: 't_default' },
   { id: 'u_viewer', email: 'viewer@vmr.local', passwordHash: bcrypt.hashSync('Viewer123!', 10), role: 'Viewer', tenantId: 't_default' },
-];
+] : [];
 
 async function findUserReal(email: string) {
   const dbOk = await isDbAvailable();
@@ -194,17 +197,18 @@ function invalidOsBuildField(v: any): boolean {
   return v !== undefined && (typeof v !== 'string' || v.length > 128);
 }
 
-authRouter.post('/enroll', enrollIpGuard, async (req, res) => {
+// Shared enrollment core — used by both POST /enroll (mounted at /api/v1/auth/enroll)
+// and POST / (mounted at /api/v1/enroll). Single implementation keeps the CSR
+// validation, tenant resolution, cert issuance and instant-online rules in sync.
+async function enrollDevice(req: any, res: any) {
   const { enrollToken, csr, hostname, os, osVersion, arch, ipAddress, osBuild } = req.body;
   if (!enrollToken || !csr) return res.status(400).json({ error: 'enrollToken and csr required' });
   if ([hostname, os, osVersion, arch].some(invalidEnrollField)) return res.status(400).json({ error: 'hostname/os/osVersion/arch must be non-empty strings (max 128 chars)' });
   if (invalidOsBuildField(osBuild)) return res.status(400).json({ error: 'osBuild must be a string (max 128 chars)' });
   try {
     const payload: any = jwt.verify(enrollToken, ENROLL_SECRET, { algorithms: ['HS256'] });
-    // Validate enroll token scope
     if (payload.scope !== 'enroll') return res.status(401).json({ error: 'Invalid enroll token scope' });
     const tenantIdRaw = payload.tenantId || 't_default';
-    // Resolve tenant
     let tenantId = tenantIdRaw;
     const dbOk = await isDbAvailable();
     if (dbOk) {
@@ -263,11 +267,13 @@ authRouter.post('/enroll', enrollIpGuard, async (req, res) => {
       }
     }
     res.json({ deviceId, deviceCert: issued.certPem, caChain: issued.caChainPem, certFingerprint: issued.fingerprintSha256, serverPublicKey: serverPublicKeyB64(), tenantId, enrolledAt: new Date().toISOString() });
-  } catch (e) { 
+  } catch (e) {
     console.warn('[enroll] failed', String(e).slice(0,120));
-    res.status(401).json({ error: 'Invalid or expired enrollToken' }); 
+    res.status(401).json({ error: 'Invalid or expired enrollToken' });
   }
-});
+}
+
+authRouter.post('/enroll', enrollIpGuard, enrollDevice);
 
 // Also support GET for browser convenience (wazuh-like)
 authRouter.get('/enroll', async (req, res) => {
@@ -280,73 +286,7 @@ authRouter.get('/enroll', async (req, res) => {
 });
 
 // Support POST /api/v1/enroll directly (when mounted at /api/v1/enroll) — wazuh-like one-liner
-authRouter.post('/', enrollIpGuard, async (req, res) => {
-  // Duplicate of /enroll for mount at /api/v1/enroll
-  const { enrollToken, csr, hostname, os, osVersion, arch, ipAddress, osBuild } = req.body;
-  if (!enrollToken || !csr) return res.status(400).json({ error: 'enrollToken and csr required' });
-  if ([hostname, os, osVersion, arch].some(invalidEnrollField)) return res.status(400).json({ error: 'hostname/os/osVersion/arch must be non-empty strings (max 128 chars)' });
-  if (invalidOsBuildField(osBuild)) return res.status(400).json({ error: 'osBuild must be a string (max 128 chars)' });
-  try {
-    const payload: any = jwt.verify(enrollToken, ENROLL_SECRET, { algorithms: ['HS256'] });
-    if (payload.scope !== 'enroll') return res.status(401).json({ error: 'Invalid enroll token scope' });
-    const tenantIdRaw = payload.tenantId || 't_default';
-    let tenantId = tenantIdRaw;
-    const dbOk = await isDbAvailable();
-    if (dbOk) {
-      try {
-        const tenant = await prisma.tenant.findFirst({ where: { name: tenantIdRaw === 't_default' ? 'default' : tenantIdRaw } });
-        if (tenant) tenantId = tenant.id;
-        else {
-          const created = await prisma.tenant.create({ data: { name: tenantIdRaw } });
-          tenantId = created.id;
-        }
-      } catch {}
-    }
-    let deviceId = 'dev_' + Math.random().toString(36).slice(2, 9);
-    let issued: ReturnType<typeof issueDeviceCert> | null = null;
-    try {
-      issued = issueDeviceCert(csr, deviceId);
-    } catch (e: any) {
-      return res.status(e.status || 400).json({ error: 'CSR rejected: ' + e.message });
-    }
-    if (dbOk) {
-      try {
-        const host = hostname || `host-${deviceId.slice(4,8)}`;
-        const device = await prisma.device.create({
-          data: {
-            tenantId,
-            hostname: host,
-            os: os || 'Unknown',
-            osVersion: osVersion || '0.0.0',
-            ...(osBuild ? { osBuild: osBuild as string } : {}),
-            arch: arch || 'x64',
-            criticality: 2,
-            group: 'default',
-            certFingerprint: issued.fingerprintSha256,
-            lastSeen: new Date(),
-          },
-        });
-        deviceId = device.id;
-        // Same instant-online rule as POST /enroll above: enrollment counts
-        // as the first heartbeat.
-        await prisma.agent.create({
-          data: { deviceId, version: '0.1.0', status: 'active', lastHeartbeat: new Date(), ipAddress: ipAddress || req.ip, certExpiry: issued.expiresAt },
-        });
-        markAlive(deviceId);
-        try {
-          const { appendAudit } = await import('../audit/routes.js');
-          await appendAudit({ action: 'device.enrolled', targetType: 'device', targetId: deviceId, afterJson: { hostname: host, os, certSerial: issued.serial } });
-        } catch {}
-      } catch (e) {
-        console.warn('[enroll /] DB device create failed, using stub', String(e).slice(0,120));
-      }
-    }
-    res.json({ deviceId, deviceCert: issued.certPem, caChain: issued.caChainPem, certFingerprint: issued.fingerprintSha256, serverPublicKey: serverPublicKeyB64(), tenantId, enrolledAt: new Date().toISOString() });
-  } catch (e) { 
-    console.warn('[enroll /] failed', String(e).slice(0,120));
-    res.status(401).json({ error: 'Invalid or expired enrollToken' }); 
-  }
-});
+authRouter.post('/', enrollIpGuard, enrollDevice);
 
 // Verify a device cert: fingerprint format + stored fingerprint match + expiry + CRL.
 authRouter.post('/verify-cert', async (req, res) => {

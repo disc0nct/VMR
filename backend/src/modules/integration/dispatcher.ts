@@ -177,7 +177,18 @@ export async function dispatch(eventOrOpts: any, data?: any, opts?: any): Promis
   const results: any[] = [];
 
   for (const wh of matching) {
-    const secret = wh.secret && wh.secret !== '***' ? wh.secret : process.env.WEBHOOK_SECRET || 'dev_webhook_secret';
+    // Webhook signing secret: per-webhook secret > WEBHOOK_SECRET env.
+    // The 'dev_webhook_secret' fallback is dev/test-only — in production a
+    // missing secret fails closed (delivery refused) rather than silently
+    // signing with a public constant.
+    const envWhSecret = process.env.WEBHOOK_SECRET;
+    const prodNoSecret = process.env.NODE_ENV === 'production' && !envWhSecret && !(wh.secret && wh.secret !== '***');
+    if (prodNoSecret) {
+      results.push({ webhookId: wh.id, status: 0, ok: false, body: 'WEBHOOK_SECRET not configured — refusing to sign with dev default (production fail-closed)', error: true });
+      logger.warn({ event, webhook: wh.id }, 'webhook skipped: no WEBHOOK_SECRET in production');
+      continue;
+    }
+    const secret = wh.secret && wh.secret !== '***' ? wh.secret : envWhSecret || 'dev_webhook_secret';
     const sig = hmacSign(payload, secret);
     // On-prem stub: siem.local / jira.local / hook-test-* are simulated without network (air-gapped)
     // Also stub any .local, example.com, email, servicenow/snow, grafana, wazuh, glpi, ocs, tactical

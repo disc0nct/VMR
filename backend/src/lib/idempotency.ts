@@ -30,15 +30,9 @@ export async function checkIdempotency(key: string, payload: any): Promise<{ dup
   if (!key) return { duplicate: false, payloadHash: hashPayload(payload), composite: '' };
   const payloadHash = hashPayload(payload);
   const id = compositeId(key, payloadHash);
-  // Try DB first
+  // Try DB first (Prisma model path; the model may not exist on older schemas)
   if (await isDbAvailable()) {
     try {
-      const row: any = await prisma.$queryRaw`SELECT * FROM "IdempotencyKey" WHERE id = ${id} LIMIT 1` as any;
-      // Prisma raw returns array
-      // Fallback to findUnique if raw fails
-    } catch {}
-    try {
-      // Use Prisma model if exists - else catch
       const found: any = await (prisma as any).idempotencyKey?.findUnique?.({ where: { id } });
       if (found) {
         const exp = found.expiresAt ? new Date(found.expiresAt).getTime() : 0;

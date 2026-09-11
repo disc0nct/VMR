@@ -333,7 +333,12 @@ integrationRouter.post('/n8n/test', async (req, res) => {
     // Also directly POST an HMAC-signed payload to the given n8n URL (skip stub check)
     const crypto = await import('node:crypto');
     const payload = JSON.stringify({ event: 'finding.created', timestamp: new Date().toISOString(), data: probe });
-    const secret = process.env.WEBHOOK_SECRET || 'dev_webhook_secret';
+    // Production fail-closed: never HMAC-sign with the public dev default.
+    const envWhSecret = process.env.WEBHOOK_SECRET;
+    if (process.env.NODE_ENV === 'production' && !envWhSecret) {
+      return res.status(400).json({ error: 'WEBHOOK_SECRET not configured (required in production for n8n HMAC signing)' });
+    }
+    const secret = envWhSecret || 'dev_webhook_secret';
     const sig = 'sha256=' + crypto.createHmac('sha256', secret).update(payload).digest('hex');
     let delivered = false, status = 0;
     try {
