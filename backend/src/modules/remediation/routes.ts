@@ -460,6 +460,22 @@ remediationRouter.post('/', async (req, res) => {
       }
     } catch { /* catalog unavailable â€” legacy fallback path still applies */ }
   }
+  // Mirrored-package stamping (v2, mirrors the MSU-stamping contract): a
+  // pkg_update whose package matches a staged mirror app gets msiUrl +
+  // msiSha256 baked into the signed params, so the agent installs the
+  // mirrored bytes with msiexec instead of needing winget/choco at all.
+  // Unmatched packages keep the legacy manager path (params untouched).
+  if (action === 'pkg_update' && params?.pkg) {
+    try {
+      const { resolveMirroredPackage } = await import('../agent/routes.js');
+      const hit = resolveMirroredPackage(String(params.pkg));
+      if (hit?.sha256) {
+        const origin = resolveServerUrl(req).replace(/\/$/, '');
+        params.msiUrl = `${origin}/api/v1/agent/packages/${hit.app}`;
+        params.msiSha256 = hit.sha256;
+      }
+    } catch { /* mirror unavailable — legacy fallback path still applies */ }
+  }
   const data = await withDb(async () => {
     const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
     const tenantId = tenant?.id || 't_default';

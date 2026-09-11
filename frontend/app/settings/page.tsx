@@ -17,6 +17,10 @@ export default function SettingsPage() {
   const [msg, setMsg] = useState("");
   const [autoRem, setAutoRem] = useState(false);
   const [autoVerify, setAutoVerify] = useState(true);
+  // Package-mirror retention (v2): ON (default) keeps staged app MSIs on
+  // server disk for air-gapped serving; OFF makes the server a pass-through
+  // cache (fetch upstream, stream to agent, delete after serving).
+  const [retainPkgs, setRetainPkgs] = useState(true);
   const [msgOk, setMsgOk] = useState(false);
   const [dangerModal, setDangerModal] = useState<null | "layout" | "settings" | "fleet">(null);
   const [resetConfirm, setResetConfirm] = useState("");
@@ -72,6 +76,7 @@ export default function SettingsPage() {
         setSettings(d.settings);
         setAutoRem(d.settings.auto_remediation_enabled === "true");
         setAutoVerify(d.settings.auto_verify_remediation !== "false"); // default ON
+        setRetainPkgs(d.settings.package_mirror_retain_server !== "false"); // default ON
       }
       setLoading(false);
     }).catch(() => { setLoading(false); setMsg("Cannot reach API — is backend on :3001?"); });
@@ -82,6 +87,7 @@ export default function SettingsPage() {
   const SETTING_LABELS: Record<string, string> = {
     auto_remediation_enabled: "Auto-remediation",
     auto_verify_remediation: "Auto-verify after remediation",
+    package_mirror_retain_server: "Keep packages on server",
   };
 
   async function update(key: string, value: string) {
@@ -471,6 +477,17 @@ export default function SettingsPage() {
                     <Chip color="accent" variant="soft" size="sm">auto-install</Chip>
                   </div>
                 ))}
+              </div>
+            </Card>
+
+            {/* Package mirror (v2: built-in managers + on-demand app MSIs) */}
+            <Card title="Package mirror" subtitle="Built-in winget/choco + staged app installers">
+              <Toggle k="package_mirror_retain_server" label="Keep packages on server"
+                desc="When ON, staged app installers stay on this server's disk after serving, so air-gapped hosts can always provision from the mirror. When OFF, the server is a pass-through cache: it fetches the installer upstream on demand, streams it to the agent, and deletes it right after serving (saves disk, needs internet)."
+                on={retainPkgs} onToggle={() => { const v = !retainPkgs; setRetainPkgs(v); update("package_mirror_retain_server", v ? "true" : "false"); }}
+                disabled={!canManageSettings} reason={canManageSettings ? undefined : `Requires SuperAdmin — you are ${roleLabel}.`} />
+              <div className="pt-3 mt-1 border-t border-[var(--border-default)] text-xs text-text-secondary leading-relaxed">
+                Apps enter the mirror on demand only — run <span className="mono">scripts/sync-packages.ps1 -App &lt;name&gt; -Version &lt;ver&gt; -Url &lt;msi&gt;</span> on the server when an app is first needed. Managers (winget/choco) are always kept, like trivy.
               </div>
             </Card>
 

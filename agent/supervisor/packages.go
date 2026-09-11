@@ -1,0 +1,151 @@
+package main
+
+// --- On-demand per-app package staging (v2) ---
+// Agent side of the server package mirror: fetch a staged installer by app
+// id (sha-pinned, 100 MB cap), use it for the remediation, then delete the
+// transient copy on verified success (the server keeps its staged copy iff
+// the package_mirror_retain_server toggle is ON). Pure helpers are
+// unit-testable; network/install paths fail soft like the manager flow.
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
+	"time"
+)
+
+// stageAppIDRe is the app-id vocabulary shared with the server
+// (backend APP_ID_RE + stage endpoint): lowercase, max 64 chars.
+var stageAppIDRe = regexp.MustCompile(`^[a-z0-9._-]{1,64}$`)
+
+// validateStageAppID rejects anything that is not a safe mirror key.
+func validateStageAppID(app string) error {
+	if !stageAppIDRe.MatchString(app) {
+		return fmt.Errorf("invalid app id %q (use [a-z0-9._-], max 64 chars)", app)
+	}
+	return nil
+}
+
+// stageFileName joins the staged filename the server uses:
+// <app>-<version><ext> (e.g. 7zip-22.01.msi). Pure helper, unit-tested.
+func stageFileName(app, version, ext string) string {
+	return app + "-" + version + ext
+}
+
+type packageManifestEntry struct {
+	File      string `json:"file"`
+	SizeBytes int64  `json:"sizeBytes"`
+	Sha256    string `json:"sha256"`
+	Version   string `json:"version"`
+}
+
+// packageStagedPath is the transient on-host copy (deleted after a verified
+// install; the server copy is the durable one).
+func packageStagedPath(cfg Config, file string) string {
+	return filepath.Join(cfg.DataDir, "packages", filepath.Base(file))
+}
+
+// ensurePackageFromServer fetches a staged installer for (app, version) from
+// the server mirror, verifying its sha256. Returns the local staged path or
+// an error (caller keeps its original NOT_MIRRORED refusal on error).
+func ensurePackageFromServer(cfg Config, app, version string) (string, error) {
+	if err := validateStageAppID(app); err != nil {
+		return "", err
+	}
+	if runtime.GOOS != "windows" {
+		return "", fmt.Errorf("per-app package mirror is windows-only")
+	}
+	mfURL := strings.TrimRight(cfg.ServerURL, "/") + "/api/v1/agent/packages/manifest"
+	client := &http.Client{Timeout: 20 * time.Second}
+	resp, err := client.Get(mfURL)
+	if err != nil {
+		return "", fmt.Errorf("package mirror unreachable: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return "", fmt.Errorf("package mirror manifest HTTP %d", resp.StatusCode)
+	}
+	var mf struct {
+		Apps map[string]packageManifestEntry `json:"apps"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&mf); err != nil {
+		return "", fmt.Errorf("package manifest unreadable: %v", err)
+	}
+	entry, ok := mf.Apps[app]
+	if !ok || entry.Sha256 == "" {
+		return "", fmt.Errorf("package not mirrored: %s (stage it: sync-packages.ps1 -App %s -Version <ver>)", app, app)
+	}
+	if version != "" && entry.Version != "" && entry.Version != version {
+		return "", fmt.Errorf("mirrored %s is version %s, need %s", app, entry.Version, version)
+	}
+	want := strings.ToLower(entry.Sha256)
+	dir := filepath.Join(cfg.DataDir, "packages")
+	_ = os.MkdirAll(dir, 0700)
+	staged := packageStagedPath(cfg, entry.File)
+	binURL := strings.TrimRight(cfg.ServerURL, "/") + "/api/v1/agent/packages/" + app
+	got, err := downloadFileHashed(staged, binURL, 100*1024*1024)
+	if err != nil {
+		os.Remove(staged)
+		return "", fmt.Errorf("package download failed: %v", err)
+	}
+	if got != want {
+		os.Remove(staged)
+		return "", fmt.Errorf("package download failed its integrity check - deleted")
+	}
+	return staged, nil
+}
+
+// deleteStagedPackage removes the transient on-host copy after a verified
+// install (server retention is governed by the toggle, not the host).
+func deleteStagedPackage(stagedPath string) {
+	if stagedPath == "" {
+		return
+	}
+	_ = os.Remove(stagedPath)
+}
+
+var msiShaRe = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
+
+// installMsiFromURL installs a server-mirrored app installer with msiexec
+// (the pkg_update equivalent of the wusa download path): the SHA-256 from
+// the signed task params is MANDATORY (fail closed — never download and
+// execute installer bytes without an integrity check) and only http(s)
+// URLs are fetched. On success the transient copy is deleted (the server
+// copy is durable iff the retention toggle is ON). Validation failures
+// return before any download or exec, so they are unit-testable offline.
+func installMsiFromURL(msiURL string, params map[string]interface{}) (string, int) {
+	sha, _ := params["msiSha256"].(string)
+	sha = strings.ToLower(strings.TrimSpace(sha))
+	if !msiShaRe.MatchString(sha) {
+		return "msi install refused: msiSha256 missing or malformed (signed task params required)", 1
+	}
+	if !strings.HasPrefix(msiURL, "http://") && !strings.HasPrefix(msiURL, "https://") {
+		return "msi install refused: msiUrl must be http(s)", 1
+	}
+	staged := filepath.Join(os.TempDir(), "vmr-pkg-"+sha[:16]+".msi")
+	got, err := downloadFileHashed(staged, msiURL, 150*1024*1024)
+	if err != nil {
+		os.Remove(staged)
+		return fmt.Sprintf("msi download failed: %v", err), 1
+	}
+	if got != sha {
+		os.Remove(staged)
+		return fmt.Sprintf("msi sha256 mismatch: want %s got %s", sha, got), 1
+	}
+	out, code := runCmd(30*time.Minute, "msiexec", "/i", staged, "/quiet", "/norestart")
+	// 3010 = installed + reboot required (still a success — rebooting fleet
+	// hosts is the operator's call; the pending-reboot collector surfaces it).
+	if code == 0 || code == 3010 {
+		os.Remove(staged)
+		if code == 3010 {
+			return out + "\ninstalled successfully - REBOOT REQUIRED (exit 3010)", 0
+		}
+		return out, 0
+	}
+	return out, code
+}

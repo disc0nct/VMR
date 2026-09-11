@@ -3,6 +3,7 @@ import { z } from 'zod';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import multer from 'multer';
 import { fileURLToPath } from 'node:url';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb } from '../../lib/db.js';
@@ -16,7 +17,16 @@ export const SETTING_KEYS = [
   'scan_frequency_hours',
   'default_scan_group',
   'max_findings_per_scan',
+  'package_mirror_retain_server',
 ] as const;
+
+/** Package-mirror retention (v2): ON (default) keeps staged app MSIs on
+ * server disk for air-gapped serving; OFF makes the server a pass-through
+ * cache (fetch upstream, stream to agent, delete). */
+export async function isPackageMirrorRetained(): Promise<boolean> {
+  const v = await getSetting('package_mirror_retain_server');
+  return v !== 'false'; // default true
+}
 
 async function getSetting(key: string): Promise<string | null> {
   if (!(await isDbAvailable())) return null;
@@ -50,11 +60,12 @@ settingsRouter.get('/', async (_req: any, res) => {
   for (const r of rows) map[r.key] = r.value;
   if (!('auto_remediation_enabled' in map)) map['auto_remediation_enabled'] = 'false';
   if (!('auto_verify_remediation' in map)) map['auto_verify_remediation'] = 'true';
+  if (!('package_mirror_retain_server' in map)) map['package_mirror_retain_server'] = 'true';
   res.json({ settings: map, keys: SETTING_KEYS, source: 'db' });
 });
 
 const updateSchema = z.object({
-  key: z.enum(['auto_remediation_enabled', 'auto_verify_remediation', 'scan_frequency_hours', 'default_scan_group', 'max_findings_per_scan', 'trivy_auto_update_engine', 'trivy_auto_update_db'] as [string, ...string[]]),
+  key: z.enum(['auto_remediation_enabled', 'auto_verify_remediation', 'scan_frequency_hours', 'default_scan_group', 'max_findings_per_scan', 'package_mirror_retain_server', 'trivy_auto_update_engine', 'trivy_auto_update_db'] as [string, ...string[]]),
   value: z.string(),
 });
 
@@ -63,7 +74,7 @@ settingsRouter.put('/', requireRole('SuperAdmin'), async (req: any, res) => {
   if (!parsed.success) return res.status(400).json({ error: parsed.error.issues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; ') });
   if (!(await isDbAvailable())) return res.status(503).json({ error: 'Settings require DB' });
   const { key, value } = parsed.data;
-  if ((key === 'auto_remediation_enabled' || key === 'auto_verify_remediation' || key === 'trivy_auto_update_engine' || key === 'trivy_auto_update_db') && !['true', 'false'].includes(value)) {
+  if ((key === 'auto_remediation_enabled' || key === 'auto_verify_remediation' || key === 'package_mirror_retain_server' || key === 'trivy_auto_update_engine' || key === 'trivy_auto_update_db') && !['true', 'false'].includes(value)) {
     return res.status(400).json({ error: `${key} must be "true" or "false"` });
   }
   await prisma.platformSetting.upsert({ where: { key }, update: { value }, create: { key, value } });
@@ -163,6 +174,8 @@ settingsRouter.post('/trivy/check', requireRole('SuperAdmin'), async (_req: any,
 //   GET  /api/v1/settings/reset-preview
 //   POST /api/v1/settings/reset
 
+const resetSchema = z.object({ scope: z.literal('fleet') });
+
 // Live counts WITHOUT deleting. Never 404: DB counts primary,
 // in-memory stores fallback (same dynamic-import pattern as inventory/vuln/remediation routes).
 settingsRouter.get('/reset-preview', async (_req: any, res: any, next: any) => {
@@ -189,7 +202,67 @@ settingsRouter.get('/reset-preview', async (_req: any, res: any, next: any) => {
   } catch (e) { next(e); }
 });
 
-const resetSchema = z.object({ scope: z.literal('fleet') });
+// --- On-demand per-app package staging (v2) ---
+// POST /settings/packages/stage (SuperAdmin, multipart: installer file +
+// app + version fields) — stages ONE app installer into
+// agent/dist/packages/ + packages-meta.json so agents can provision it via
+// GET /agent/packages/:app. This is the on-demand path: nothing is
+// pre-staged; the operator stages an app when first needed (or runs
+// scripts/sync-packages.ps1 -App <name> -Version <ver> on the server).
+const stageUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 150 * 1024 * 1024 } });
+const STAGE_APP_RE = /^[a-z0-9._-]{1,64}$/;
+
+function packagesDir(): string {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    path.resolve(here, '../../../../agent/dist/packages'),
+    path.resolve(here, '../../../agent/dist/packages'),
+    path.resolve(process.cwd(), '../agent/dist/packages'),
+    path.resolve(process.cwd(), 'agent/dist/packages'),
+  ];
+  for (const c of candidates) {
+    try {
+      const st = fs.statSync(c);
+      if (st.isDirectory()) return c;
+    } catch {}
+  }
+  return candidates[0];
+}
+
+settingsRouter.post('/packages/stage', requireRole('SuperAdmin'), stageUpload.single('installer'), async (req: any, res) => {
+  const app = String(req.body?.app || '').toLowerCase();
+  const version = String(req.body?.version || '').slice(0, 32);
+  const file = (req as any).file;
+  if (!STAGE_APP_RE.test(app)) return res.status(400).json({ error: 'app must match [a-z0-9._-], max 64 chars', code: 'VALIDATION' });
+  if (!version.trim()) return res.status(400).json({ error: 'version is required', code: 'VALIDATION' });
+  if (!file?.buffer?.length) return res.status(400).json({ error: 'installer file required (field: installer)', code: 'VALIDATION' });
+  const origExt = path.extname(String(file.originalname || '')).toLowerCase();
+  if (!/^\.(msi|exe|msix|msixbundle|nupkg|zip)$/.test(origExt)) {
+    return res.status(400).json({ error: 'installer must be .msi/.exe/.msix/.msixbundle/.nupkg/.zip', code: 'VALIDATION' });
+  }
+  const dir = packagesDir();
+  fs.mkdirSync(dir, { recursive: true });
+  const fileName = `${app}-${version}${origExt}`;
+  // Belt-and-braces: constructed name can never escape (app/version charsets).
+  if (fileName.includes('/') || fileName.includes('\\') || fileName.includes('..')) {
+    return res.status(400).json({ error: 'invalid app/version combination', code: 'VALIDATION' });
+  }
+  fs.writeFileSync(path.join(dir, fileName), file.buffer);
+  const sha256 = crypto.createHash('sha256').update(file.buffer).digest('hex');
+  let meta: any = {};
+  const metaPath = path.join(dir, 'packages-meta.json');
+  try { meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')); } catch {}
+  if (!meta || typeof meta !== 'object' || Array.isArray(meta)) meta = {};
+  if (!meta.apps || typeof meta.apps !== 'object') meta.apps = {};
+  meta.apps[app] = { version, file: fileName };
+  meta.syncedAt = new Date().toISOString();
+  fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2));
+  try {
+    const a: any = await import('../audit/routes.js');
+    await a.appendAudit({ action: 'package.staged', targetType: 'package', targetId: `${app}@${version}`, actorId: req.user?.id, afterJson: { app, version, file: fileName, sizeBytes: file.buffer.length, sha256 } });
+  } catch {}
+  res.json({ ok: true, app, version, file: fileName, sizeBytes: file.buffer.length, sha256 });
+});
 
 // Deletes ONLY fleet runtime data (devices + their agents, software, findings,
 // remediation tasks, scans). PRESERVES users, policies, vulnerabilities/intel,

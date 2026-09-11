@@ -128,3 +128,30 @@ bump re-provisions. Schedule: first audit concurrent with startup, then
 every 24h (postureTicker), plus the on-demand `posture_audit` command.
 
 The tools' own remediation commands are NEVER executed - audit data only.
+
+## Built-in package managers (winget / Chocolatey)
+
+Windows `pkg_update` needs winget or choco, but fleet hosts (Win10 1507,
+Win7) often have neither (`dism` alone does not count). Instead of failing
+with `MANAGER_MISSING`, the agent silently provisions the build-appropriate
+manager from the server mirror:
+
+- **Adaptive:** build 19044+ (21H2) prefers winget with choco fallback;
+  older builds get Chocolatey only (winget can never run there).
+- **Mirror-first hybrid:** `GET /api/v1/agent/managers/manifest|winget|choco`
+  (sha-pinned, staged by `scripts/sync-managers.ps1`); falls back to public
+  internet only when the mirror has nothing.
+- **Silent:** provisioned in the background at most hourly
+  (`DataDir/managers/provisioned.json` tracks mirror sha + last attempt)
+  and right before `pkg_update` execution; every failure is a log line and
+  the original gate refusal is preserved as fallback.
+
+## On-demand app packages
+
+Nothing is pre-staged. When an app is first needed, the operator stages it
+(`scripts/sync-packages.ps1 -App <name> -Version <ver> -Url <msi>` or
+`POST /api/v1/settings/packages/stage`), and agents fetch it sha-verified
+via `GET /api/v1/agent/packages/:app`, install with `msiexec /quiet`, then
+delete the transient copy after verified success. The server keeps staged
+MSIs iff the `package_mirror_retain_server` toggle is ON (default);
+otherwise it is a pass-through cache (fetch upstream, stream, delete).

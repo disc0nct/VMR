@@ -645,3 +645,161 @@ agentRouter.get('/posture/apotrope', (_req, res) => {
   res.setHeader('Content-Disposition', `attachment; filename="${artifact.file}"`);
   return res.sendFile(path.join(POSTURE_DIR, artifact.file));
 });
+
+// --- Built-in package managers from the SERVER (v2, air-gapped-safe) ---
+// Winget (Windows 1809+) + Chocolatey (all Windows builds incl. 1507/Win7)
+// are mirrored by the operator (agent/dist/managers/ + managers-meta.json)
+// and served sha-pinned — the same distribution model as trivy/posture.
+// Agents silently auto-provision the build-appropriate manager instead of
+// failing pkg_update with MANAGER_MISSING.
+// MANAGERS-META CONTRACT (agent/dist/managers/managers-meta.json):
+//   {
+//     "winget": { "version": "1.8.0", "file": "winget-1.8.0.msixbundle" },
+//     "choco":  { "version": "2.2.2", "file": "chocolatey-2.2.2.nupkg" }
+//   }
+// sha256/sizeBytes are computed server-side over the exact mirrored bytes
+// (never trusted from the meta file) — the same fail-closed model.
+const MANAGERS_DIR = path.join(DIST_DIR, 'managers');
+
+function managersMeta(): Record<string, any> {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(MANAGERS_DIR, 'managers-meta.json'), 'utf8'));
+  } catch { return {}; }
+}
+
+export function managerArtifact(kind: 'winget' | 'choco'): { file: string; sizeBytes: number; sha256: string } | null {
+  const entry = managersMeta()?.[kind];
+  const file = entry?.file;
+  if (!file || typeof file !== 'string') return null;
+  // Path-traversal guard: only bare filenames inside MANAGERS_DIR.
+  if (file.includes('/') || file.includes('\\') || file.includes('..')) return null;
+  const p = path.join(MANAGERS_DIR, file);
+  if (!fs.existsSync(p)) return null;
+  return { file, sizeBytes: fs.statSync(p).size, sha256: sha256File(p) };
+}
+
+// GET /agent/managers/manifest — which managers are mirrored (and their
+// pinned digests)? Agents check this before downloading anything.
+agentRouter.get('/managers/manifest', (_req, res) => {
+  const meta = managersMeta();
+  const winget = managerArtifact('winget');
+  const choco = managerArtifact('choco');
+  res.json({
+    available: !!(winget || choco),
+    winget: winget ? { ...winget, version: meta?.winget?.version || null } : null,
+    choco: choco ? { ...choco, version: meta?.choco?.version || null } : null,
+    source: 'server-mirror',
+  });
+});
+
+// GET /agent/managers/winget|choco — stream the manager installer.
+agentRouter.get('/managers/:kind', (req, res) => {
+  const kind = String(req.params.kind || '').toLowerCase();
+  if (kind !== 'winget' && kind !== 'choco') return res.status(400).json({ error: 'kind must be winget|choco', code: 'VALIDATION' });
+  const artifact = managerArtifact(kind as 'winget' | 'choco');
+  if (!artifact) return res.status(404).json({ error: `${kind} installer not mirrored`, hint: 'scripts/sync-managers.ps1' });
+  res.setHeader('Content-Type', 'application/octet-stream');
+  res.setHeader('X-Manager-SHA256', artifact.sha256);
+  res.setHeader('Content-Disposition', `attachment; filename="${artifact.file}"`);
+  return res.sendFile(path.join(MANAGERS_DIR, artifact.file));
+});
+
+// --- Per-app package mirror from the SERVER (v2, ON-DEMAND) ---
+// Nothing is pre-staged: apps enter agent/dist/packages/ only when first
+// needed (operator runs scripts/sync-packages.ps1 -App <name> -Version
+// <ver>, or POSTs the installer to /settings/packages/stage). A serve miss
+// returns 404 PACKAGE_NOT_MIRRORED with stage instructions (fail-closed).
+// PACKAGES-META CONTRACT (agent/dist/packages/packages-meta.json):
+//   { "apps": { "<app>": { "version": "22.01", "file": "7zip-22.01.msi" } } }
+// sha256/sizeBytes are computed server-side over the exact staged bytes.
+// Retention honors the package_mirror_retain_server toggle (default ON):
+// OFF = pass-through cache — the staged file is deleted after serving.
+const PACKAGES_DIR = path.join(DIST_DIR, 'packages');
+const APP_ID_RE = /^[a-z0-9._-]{1,64}$/;
+
+function packagesMeta(): Record<string, any> {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(PACKAGES_DIR, 'packages-meta.json'), 'utf8'));
+  } catch { return {}; }
+}
+
+// listMirroredPackages returns every staged app id with its pinned version
+// (mirror owner; remediation stamping consumes this, never the FS directly).
+export function listMirroredPackages(): Record<string, { version: string; file: string }> {
+  const apps = packagesMeta()?.apps;
+  if (!apps || typeof apps !== 'object' || Array.isArray(apps)) return {};
+  const out: Record<string, { version: string; file: string }> = {};
+  for (const name of Object.keys(apps)) {
+    if (!APP_ID_RE.test(name)) continue;
+    const e = apps[name];
+    if (e && typeof e.version === 'string' && typeof e.file === 'string') out[name] = { version: e.version, file: e.file };
+  }
+  return out;
+}
+
+// resolveMirroredPackage maps a remediation package name to a staged mirror
+// app (lowercase + strip everything outside the app-id vocabulary, e.g.
+// "7zip" → "7zip"). Returns null when nothing staged matches — the caller
+// keeps the legacy winget/choco path.
+export function resolveMirroredPackage(pkgName: string): { app: string; version: string; file: string; sha256: string; sizeBytes: number } | null {
+  const norm = String(pkgName || '').toLowerCase().replace(/[^a-z0-9._-]/g, '');
+  if (!norm) return null;
+  const staged = listMirroredPackages();
+  if (!staged[norm]) return null;
+  const artifact = packageArtifact(norm);
+  if (!artifact) return null;
+  return { app: norm, version: staged[norm].version, file: artifact.file, sha256: artifact.sha256, sizeBytes: artifact.sizeBytes };
+}
+
+export function packageArtifact(app: string): { file: string; sizeBytes: number; sha256: string } | null {
+  if (!APP_ID_RE.test(app)) return null;
+  const entry = packagesMeta()?.apps?.[app];
+  const file = entry?.file;
+  if (!file || typeof file !== 'string') return null;
+  // Path-traversal guard: only bare filenames inside PACKAGES_DIR.
+  if (file.includes('/') || file.includes('\\') || file.includes('..')) return null;
+  const p = path.join(PACKAGES_DIR, file);
+  if (!fs.existsSync(p)) return null;
+  return { file, sizeBytes: fs.statSync(p).size, sha256: sha256File(p) };
+}
+
+// GET /agent/packages/manifest — which apps are staged (and digests)?
+agentRouter.get('/packages/manifest', async (_req, res) => {
+  const meta = packagesMeta();
+  const apps: Record<string, any> = {};
+  const staged = meta?.apps && typeof meta.apps === 'object' ? meta.apps : {};
+  for (const name of Object.keys(staged)) {
+    const a = packageArtifact(name);
+    if (a) apps[name] = { ...a, version: staged[name]?.version || null };
+  }
+  let retained = true;
+  try {
+    const { isPackageMirrorRetained } = await import('../settings/routes.js');
+    retained = await isPackageMirrorRetained();
+  } catch {}
+  res.json({ available: Object.keys(apps).length > 0, apps, retained, source: 'server-mirror' });
+});
+
+// GET /agent/packages/:app — stream a staged installer (sha-pinned).
+agentRouter.get('/packages/:app', async (req, res) => {
+  const app = String(req.params.app || '').toLowerCase();
+  if (!APP_ID_RE.test(app)) return res.status(400).json({ error: 'invalid app id (use [a-z0-9._-], max 64 chars)', code: 'VALIDATION' });
+  const artifact = packageArtifact(app);
+  if (!artifact) return res.status(404).json({ error: `package not mirrored: ${app}`, code: 'PACKAGE_NOT_MIRRORED', hint: 'stage it on demand: scripts/sync-packages.ps1 -App <name> -Version <ver> or POST /api/v1/settings/packages/stage' });
+  res.setHeader('Content-Type', 'application/octet-stream');
+  res.setHeader('X-Package-SHA256', artifact.sha256);
+  res.setHeader('Content-Disposition', `attachment; filename="${artifact.file}"`);
+  // Toggle OFF = pass-through cache: delete the staged file once served.
+  // The agent already holds its bytes (or the download failed and nothing
+  // was consumed) — deletion only affects future serves, which re-fetch.
+  let retained = true;
+  try {
+    const { isPackageMirrorRetained } = await import('../settings/routes.js');
+    retained = await isPackageMirrorRetained();
+  } catch {}
+  const filePath = path.join(PACKAGES_DIR, artifact.file);
+  if (!retained) {
+    res.on('finish', () => { try { fs.rmSync(filePath, { force: true }); } catch {} });
+  }
+  return res.sendFile(filePath);
+});

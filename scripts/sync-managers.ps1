@@ -1,0 +1,68 @@
+# Sync-Managers mirror staging script (PS 5.1, ASCII-only)
+# Downloads the Windows package-manager installers into agent/dist/managers/
+# so agents can provision them from the VMR server (air-gapped-safe):
+#   - Winget   (Windows 10 1809+ only) - MSIXbundle from GitHub releases
+#   - Chocolatey (all Windows builds incl. 1507/Win7) - nupkg from community feed
+#
+# Usage:  powershell -File scripts\sync-managers.ps1 [-WingetVersion 1.8.0] [-ChocoVersion 2.2.2]
+#         (omit a version to use the latest release)
+#
+# Layout produced (served by GET /agent/managers/manifest|winget|choco):
+#   agent/dist/managers/winget-<ver>.msixbundle
+#   agent/dist/managers/chocolatey.<ver>.nupkg
+#   agent/dist/managers/managers-meta.json  { winget{version,file}, choco{version,file} }
+# sha256/sizeBytes are computed server-side at request time (never trusted
+# from the meta file) - the same fail-closed model as the trivy mirror.
+param(
+  [string]$WingetVersion = "",
+  [string]$ChocoVersion = ""
+)
+$ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
+$hdr = @{ "User-Agent" = "VMR-sync-managers/0.1" }
+
+$repoRoot = Split-Path -Parent $PSScriptRoot
+$dest = Join-Path $repoRoot "agent\dist\managers"
+New-Item -ItemType Directory -Force -Path $dest | Out-Null
+
+# 1. Winget: MSIXbundle from the official GitHub releases. Microsoft signs
+# the bundle; the server re-hashes staged bytes at serve time.
+if (-not $WingetVersion) {
+  Write-Host "Resolving latest winget release from GitHub API..."
+  $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/microsoft/winget-cli/releases/latest" -Headers $hdr -TimeoutSec 30
+  $WingetVersion = ($rel.tag_name -replace "^v", "")
+  if (-not $WingetVersion) { throw "could not resolve latest winget version" }
+}
+$wingetFile = "winget-$WingetVersion.msixbundle"
+Write-Host "Staging winget v$WingetVersion"
+Invoke-WebRequest -Uri "https://github.com/microsoft/winget-cli/releases/download/v$WingetVersion/Microsoft.DesktopAppInstaller_8wekyb3d8bbwe.msixbundle" -OutFile (Join-Path $dest $wingetFile) -Headers $hdr -UseBasicParsing -TimeoutSec 900
+$wingetLen = (Get-Item (Join-Path $dest $wingetFile)).Length
+if ($wingetLen -lt 1000000) { throw "winget bundle suspiciously small ($wingetLen bytes) - refusing to stage" }
+Write-Host "  staged $wingetFile ($wingetLen bytes)"
+
+# 2. Chocolatey: nupkg from the community feed API (works on 1507/Win7 where
+# winget can never run - this is the adaptive fallback manager).
+if (-not $ChocoVersion) {
+  Write-Host "Resolving latest chocolatey release from community feed..."
+  [xml]$nuspec = (Invoke-WebRequest -Uri "https://community.chocolatey.org/api/v2/package/chocolatey/" -Headers $hdr -UseBasicParsing -TimeoutSec 60).Content
+  $ChocoVersion = $nuspec.package.metadata.version
+  if (-not $ChocoVersion) { throw "could not resolve latest chocolatey version" }
+}
+$chocoFile = "chocolatey.$ChocoVersion.nupkg"
+Write-Host "Staging chocolatey v$ChocoVersion"
+Invoke-WebRequest -Uri "https://community.chocolatey.org/api/v2/package/chocolatey/$ChocoVersion" -OutFile (Join-Path $dest $chocoFile) -Headers $hdr -UseBasicParsing -TimeoutSec 900
+$chocoLen = (Get-Item (Join-Path $dest $chocoFile)).Length
+if ($chocoLen -lt 100000) { throw "chocolatey nupkg suspiciously small ($chocoLen bytes) - refusing to stage" }
+Write-Host "  staged $chocoFile ($chocoLen bytes)"
+
+# 3. Meta (versions read by the server manifest route)
+$meta = @{
+  winget   = @{ version = $WingetVersion; file = $wingetFile }
+  choco    = @{ version = $ChocoVersion;  file = $chocoFile }
+  syncedAt = (Get-Date).ToUniversalTime().ToString("o")
+} | ConvertTo-Json -Depth 5
+[System.IO.File]::WriteAllText((Join-Path $dest "managers-meta.json"), $meta)
+Write-Host "Done. Mirror contents:"
+Get-ChildItem $dest | ForEach-Object { Write-Host ("  {0}  {1:N0} bytes" -f $_.Name, $_.Length) }
+Write-Host ""
+Write-Host "Agents now provision managers from this server: /api/v1/agent/managers/manifest"
