@@ -323,4 +323,3 @@ func ensureManagersFromServer(cfg Config) string {
 	}
 	return ""
 }
-
