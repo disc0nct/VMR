@@ -648,7 +648,7 @@ html:not([data-sb="collapsed"]) .icon-when-collapsed { display: none !important;
   --tw-ring-color: transparent !important;
 }
 
-/* ═══ Centered confirm-dialog header ═══*/
+/* ═══ Centered confirm-dialog header ═══
    Delete-device (and future danger confirms): icon above a centered title.
    Plain CSS on the BEM classes — HeroUI v3 ships unlayered styles, so
    Tailwind utilities would lose the cascade here. */
