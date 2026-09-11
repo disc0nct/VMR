@@ -76,8 +76,10 @@ frontend/app/settings/page.tsx
   toggle UI in Agent/Mirrors section (SuperAdmin)
 
 backend/src/modules/remediation/routes.ts
-  managerGateVerdict: missing-but-provisionable → silent ensure → re-check
-  → only then 409 with fixPath preserved
+  managerGateVerdict UNCHANGED (stays fail-closed 409) — silent provisioning
+  happens agent-side instead (see below), so the gate needs no weakening:
+  after the agent provisions, its heartbeat flips managersJson and the next
+  task passes. MSI stamping added at task create (msiUrl + msiSha256).
   pkg_update execution: ensurePackageFromServer → msiexec /quiet when mirrored
 backend/src/modules/inventory/routes.ts
   no change — managersJson merge already surfaces provisioned managers
