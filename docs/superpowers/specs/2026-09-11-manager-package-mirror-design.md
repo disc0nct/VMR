@@ -51,9 +51,11 @@ scripts/sync-managers.ps1 --WingetVersion <pin> --ChocoVersion <pin>
      computed server-side at request time, never trusted from meta —
      same fail-closed model as trivy/posture mirrors)
 
-scripts/sync-packages.ps1  (new; pinned per app: 7zip 22.01, Chrome 120,
-  Firefox 120, VLC 3.0.20 — top 5 ≈ 200 MB)
-  → agent/dist/packages/{7zip-22.01.msi, chrome-120.msi, …, packages-meta.json}
+scripts/sync-packages.ps1 -App <name> -Version <ver>  (new; ON-DEMAND —
+  nothing pre-staged: an app enters the mirror only when first needed, via
+  this script or POST /settings/packages/stage; a serve miss returns 404
+  PACKAGE_NOT_MIRRORED with stage instructions, fail-closed)
+  → agent/dist/packages/{<app>-<ver>.msi, …, packages-meta.json}
   → GET /api/v1/agent/packages/manifest|<app>  (toggle-aware serve)
 
 agent/supervisor/managers.go (new, ~180 lines)
@@ -160,8 +162,8 @@ backend/src/modules/inventory/routes.ts
 - Store/MSIX on 1507 → choco fallback (both mirrored).
 - Choco community supply-chain risk → pin + sha-verify + serve only
   VMR-mirrored MSI, no direct community fetch when ON.
-- Disk: ON ≈ 230 MB server (30 MB managers + ~200 MB top 5);
-  OFF ≈ 0 MB + per-request fetch.
+- Disk: ON ≈ 30 MB managers + only staged apps (on-demand, e.g. ~2–90 MB
+  each); OFF ≈ 0 MB retained + per-request fetch.
 - Win7 toolchain: `managers.go`/`packages.go` must compile under Go
   1.20 (win7 flavor) — no generics newer than 1.20, verify with the
   pinned-toolchain check in `agent/README.md`.
