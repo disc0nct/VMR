@@ -34,23 +34,54 @@ if (-not $WingetVersion) {
   if (-not $WingetVersion) { throw "could not resolve latest winget version" }
 }
 $wingetFile = "winget-$WingetVersion.msixbundle"
-Write-Host "Staging winget v$WingetVersion"
-Invoke-WebRequest -Uri "https://github.com/microsoft/winget-cli/releases/download/v$WingetVersion/Microsoft.DesktopAppInstaller_8wekyb3d8bbwe.msixbundle" -OutFile (Join-Path $dest $wingetFile) -Headers $hdr -UseBasicParsing -TimeoutSec 900
+if (Test-Path (Join-Path $dest $wingetFile)) {
+  Write-Host "  $wingetFile already staged - skipping download"
+} else {
+  Write-Host "Staging winget v$WingetVersion"
+  Invoke-WebRequest -Uri "https://github.com/microsoft/winget-cli/releases/download/v$WingetVersion/Microsoft.DesktopAppInstaller_8wekyb3d8bbwe.msixbundle" -OutFile (Join-Path $dest $wingetFile) -Headers $hdr -UseBasicParsing -TimeoutSec 900
+}
 $wingetLen = (Get-Item (Join-Path $dest $wingetFile)).Length
 if ($wingetLen -lt 1000000) { throw "winget bundle suspiciously small ($wingetLen bytes) - refusing to stage" }
 Write-Host "  staged $wingetFile ($wingetLen bytes)"
 
 # 2. Chocolatey: nupkg from the community feed API (works on 1507/Win7 where
-# winget can never run - this is the adaptive fallback manager).
+# winget can never run - this is the adaptive fallback manager). The
+# versionless package URL always serves the latest nupkg; the true version
+# is read back out of the embedded .nuspec (fail-closed on mismatch).
 if (-not $ChocoVersion) {
   Write-Host "Resolving latest chocolatey release from community feed..."
-  [xml]$nuspec = (Invoke-WebRequest -Uri "https://community.chocolatey.org/api/v2/package/chocolatey/" -Headers $hdr -UseBasicParsing -TimeoutSec 60).Content
-  $ChocoVersion = $nuspec.package.metadata.version
-  if (-not $ChocoVersion) { throw "could not resolve latest chocolatey version" }
+  $tmpNupkg = Join-Path $env:TEMP ("choco-latest-" + [guid]::NewGuid().ToString("N").Substring(0, 8) + ".nupkg")
+  try {
+    Invoke-WebRequest -Uri "https://community.chocolatey.org/api/v2/package/chocolatey/" -OutFile $tmpNupkg -Headers $hdr -UseBasicParsing -TimeoutSec 900
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($tmpNupkg)
+    try {
+      $nuspecEntry = $zip.Entries | Where-Object { $_.FullName -like "*.nuspec" } | Select-Object -First 1
+      if (-not $nuspecEntry) { throw "no .nuspec inside chocolatey nupkg" }
+      $reader = New-Object System.IO.StreamReader($nuspecEntry.Open())
+      try { [xml]$nuspec = $reader.ReadToEnd() } finally { $reader.Close() }
+      $ChocoVersion = $nuspec.package.metadata.version
+    } finally { $zip.Dispose() }
+  } finally {
+    if ($ChocoVersion) {
+      $ChocoVersion = $ChocoVersion.Trim()
+      # The versionless URL already gave us the latest artifact: keep it as
+      # the staged file so the step below skips its re-download.
+      Move-Item $tmpNupkg (Join-Path $dest ("chocolatey.$ChocoVersion.nupkg")) -Force
+    }
+    else { Remove-Item $tmpNupkg -Force -ErrorAction SilentlyContinue }
+  }
+  if (-not $ChocoVersion) { throw "could not resolve latest chocolatey version (pass -ChocoVersion explicitly)" }
+  $ChocoVersion = $ChocoVersion.Trim()
+  Write-Host "  latest chocolatey is v$ChocoVersion"
 }
 $chocoFile = "chocolatey.$ChocoVersion.nupkg"
-Write-Host "Staging chocolatey v$ChocoVersion"
-Invoke-WebRequest -Uri "https://community.chocolatey.org/api/v2/package/chocolatey/$ChocoVersion" -OutFile (Join-Path $dest $chocoFile) -Headers $hdr -UseBasicParsing -TimeoutSec 900
+if (Test-Path (Join-Path $dest $chocoFile)) {
+  Write-Host "  $chocoFile already staged - skipping download"
+} else {
+  Write-Host "Staging chocolatey v$ChocoVersion"
+  Invoke-WebRequest -Uri "https://community.chocolatey.org/api/v2/package/chocolatey/$ChocoVersion" -OutFile (Join-Path $dest $chocoFile) -Headers $hdr -UseBasicParsing -TimeoutSec 900
+}
 $chocoLen = (Get-Item (Join-Path $dest $chocoFile)).Length
 if ($chocoLen -lt 100000) { throw "chocolatey nupkg suspiciously small ($chocoLen bytes) - refusing to stage" }
 Write-Host "  staged $chocoFile ($chocoLen bytes)"
