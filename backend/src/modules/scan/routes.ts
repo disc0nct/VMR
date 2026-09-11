@@ -45,13 +45,13 @@ scanRouter.get('/', async (req, res) => {
 scanRouter.post('/trigger', async (req, res) => {
   const { deviceId, deviceIds, full, confirmAll } = req.body ?? {};
   if (deviceId !== undefined && (typeof deviceId !== 'string' || !deviceId.trim())) {
-    return res.status(400).json({ error: 'deviceId must be a non-empty string' });
+    return res.status(400).json({ error: 'deviceId must be a non-empty string', code: 'VALIDATION' });
   }
   if (deviceIds !== undefined && (!Array.isArray(deviceIds) || deviceIds.length === 0 || deviceIds.length > 500 || !deviceIds.every((d: any) => typeof d === 'string' && !!d.trim()))) {
-    return res.status(400).json({ error: 'deviceIds must be a non-empty array of non-empty strings (max 500)' });
+    return res.status(400).json({ error: 'deviceIds must be a non-empty array of non-empty strings (max 500)', code: 'VALIDATION' });
   }
   if (confirmAll !== undefined && typeof confirmAll !== 'boolean') {
-    return res.status(400).json({ error: 'confirmAll must be a boolean' });
+    return res.status(400).json({ error: 'confirmAll must be a boolean', code: 'VALIDATION' });
   }
   // Fleet-wide trigger ONLY on explicit { confirmAll: true } — an empty body ({})
   // or { confirmAll: false } never triggers a fleet scan (400 below).
@@ -71,7 +71,7 @@ scanRouter.post('/trigger', async (req, res) => {
     targets = ids;
   } else {
     targets = deviceIds || (deviceId ? [deviceId] : []);
-    if (targets.length === 0) return res.status(400).json({ error: 'deviceId or deviceIds required (or confirmAll:true for a fleet-wide scan)' });
+    if (targets.length === 0) return res.status(400).json({ error: 'deviceId or deviceIds required (or confirmAll:true for a fleet-wide scan)', code: 'VALIDATION' });
   }
   const data = await withDb(async () => {
     // DB mode only: every target must exist, otherwise 404 (fallback memory mode keeps old behavior)

@@ -22,9 +22,11 @@ async function cleanupDevice(deviceId: string) {
 }
 
 describe('POST /scans/trigger fleet-wide guard', () => {
-  it('empty body {} never triggers a fleet scan (400)', async () => {
+  it('empty body {} never triggers a fleet scan (400 VALIDATION)', async () => {
     const r = await request(app).post('/api/v1/scans/trigger').set('Authorization', op()).send({});
     expect(r.status).toBe(400);
+    expect(typeof r.body.error).toBe('string');
+    expect(r.body.code).toBe('VALIDATION');
   });
 
   it('{ confirmAll:false } without targets is also 400', async () => {

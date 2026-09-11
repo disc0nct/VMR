@@ -730,6 +730,43 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
           await prisma.software.create({ data: { deviceId: updated.id, name: eco ? normName : (s as any).name, version: (s as any).version, vendor: (s as any).vendor, cpe: (s as any).cpe, ...(arch !== undefined ? { arch } : {}) } });
         }
       }
+      // Absence reconciliation (R8): a package present in storage but absent
+      // from this cycle's list is uninstalled — prune it so stale rows can't
+      // survive full rescans forever. Scoped per vendor: additive/partial
+      // reporters (pip/npm enrichment is fail-soft) only reconcile their own
+      // scope and can never wipe another scope's rows. An empty/absent list
+      // carries no information and never prunes.
+      try {
+        const incoming = parsed.data.collectors.software;
+        if (Array.isArray(incoming) && incoming.length > 0) {
+          const scopeOf = (vendor: any) => String(vendor ?? '').toLowerCase();
+          const keyOf = (name: any, vendor: any) => {
+            const n = String(name || '');
+            return isEcosystemRow(vendor) ? n.toLowerCase() : n;
+          };
+          const presentScopes = new Set<string>();
+          const presentKeys = new Set<string>();
+          for (const s of incoming) {
+            const scope = scopeOf((s as any).vendor);
+            const key = keyOf((s as any).name, (s as any).vendor);
+            if (!key) continue;
+            presentScopes.add(scope);
+            presentKeys.add(`${scope} ${key}`);
+          }
+          if (presentScopes.size > 0) {
+            const stored: any[] = await prisma.software.findMany({ where: { deviceId: updated.id }, select: { id: true, name: true, vendor: true } });
+            const staleIds = stored
+              .filter((row: any) => presentScopes.has(scopeOf(row.vendor)) && !presentKeys.has(`${scopeOf(row.vendor)} ${keyOf(row.name, row.vendor)}`))
+              .map((row: any) => row.id);
+            if (staleIds.length > 0) {
+              await prisma.software.deleteMany({ where: { id: { in: staleIds } } });
+              await appendAuditSafe({ action: 'inventory.software_pruned', targetType: 'device', targetId: updated.id, afterJson: { pruned: staleIds.length, scopes: [...presentScopes] } });
+            }
+          }
+        }
+      } catch (e) {
+        console.warn('[inventory] software prune failed', String(e).slice(0, 150));
+      }
       // Auto-correlation: data-driven (aliases + semantic version compare) — no hardcoded rules
       try {
         const vulns: any[] = await prisma.vulnerability.findMany();

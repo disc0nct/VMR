@@ -27,8 +27,8 @@ describe('audit pagination + windowed chain check (audit fix 2b)', () => {
     expect(res.status).toBe(200);
     expect(res.body.events.length).toBe(1);
     expect(res.body.total).toBe(3);
-    expect(res.body.chainValid).toBe(true);
-    expect(res.body.chainScope).toBe('window');
+    expect(res.body.chainValid).toBeNull();
+    expect(res.body.chainScope).toBe('filtered');
   });
 
   it('offset=1 skips the first event (no page overlap)', async () => {
@@ -41,8 +41,8 @@ describe('audit pagination + windowed chain check (audit fix 2b)', () => {
     expect(p3.body.total).toBe(3);
     const got = [p1.body.events[0]?.id, p2.body.events[0]?.id, p3.body.events[0]?.id].sort();
     expect(got).toEqual([...ids].sort());
-    expect(p2.body.chainValid).toBe(true);
-    expect(p3.body.chainValid).toBe(true);
+    expect(p2.body.chainValid).toBeNull();
+    expect(p3.body.chainValid).toBeNull();
   });
 
   it('multi-row page (limit=2) verifies as a window anchored at stored prevHash', async () => {
@@ -50,7 +50,7 @@ describe('audit pagination + windowed chain check (audit fix 2b)', () => {
     expect(res.status).toBe(200);
     expect(res.body.events.length).toBe(2);
     expect(res.body.total).toBe(3);
-    expect(res.body.chainValid).toBe(true);
+    expect(res.body.chainValid).toBeNull();
   });
 
   it('limit above max clamps to 500', async () => {
@@ -58,5 +58,20 @@ describe('audit pagination + windowed chain check (audit fix 2b)', () => {
     expect(res.status).toBe(200);
     expect(res.body.limit).toBe(500);
     expect(res.body.events.length).toBe(3);
+  });
+
+  it('filtered queries cannot chain-verify non-consecutive rows: chainValid=null, scope=filtered', async () => {
+    const res = await request(app).get(`/api/v1/audit?action=${ACTION}&limit=3`).set('Authorization', bearer('Auditor'));
+    expect(res.status).toBe(200);
+    expect(res.body.total).toBe(3);
+    expect(res.body.chainValid).toBeNull();
+    expect(res.body.chainScope).toBe('filtered');
+  });
+
+  it('unfiltered queries keep the windowed boolean verdict', async () => {
+    const res = await request(app).get('/api/v1/audit?limit=5').set('Authorization', bearer('Auditor'));
+    expect(res.status).toBe(200);
+    expect(typeof res.body.chainValid).toBe('boolean');
+    expect(res.body.chainScope).toBe('window');
   });
 });

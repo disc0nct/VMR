@@ -31,7 +31,7 @@ import type { SortDescriptor } from "@heroui/react";
 import { BadgeCheck, Check, RefreshCw, Send, Trash2, Undo2, X } from "lucide-react";
 const API = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1").replace(/\/$/, "");
 
-const STATUSES = ["All", "pending_approval", "scheduled", "dispatched", "executing", "success", "verified", "failed", "rolled_back", "rejected"] as const;
+const STATUSES = ["All", "pending_approval", "scheduled", "dispatched", "executing", "success", "verified", "failed", "verify_failed", "rolled_back", "rejected"] as const;
 
 const STATUS_CHIP: Record<string, "success" | "warning" | "danger" | "accent" | "default"> = {
   pending_approval: "warning", scheduled: "accent", dispatched: "accent", executing: "accent",
@@ -545,7 +545,7 @@ export default function RemediationsPage() {
                     {(statusFilter === "All" || statusFilter === "pending_approval") && (
                       <Button variant="secondary" className="button--reject" onClick={() => { setRejectReason(""); setBulkRejectOpen(true); }}><X size={14} className="shrink-0" />Reject</Button>
                     )}
-                    {(statusFilter === "All" || statusFilter === "success" || statusFilter === "verified" || statusFilter === "failed" || statusFilter === "rolled_back" || statusFilter === "rejected") && (
+                    {(statusFilter === "All" || statusFilter === "success" || statusFilter === "verified" || statusFilter === "failed" || statusFilter === "verify_failed" || statusFilter === "rolled_back" || statusFilter === "rejected") && (
                       <Button variant="danger" onClick={() => setBulkDeleteOpen(true)}><Trash2 size={14} className="shrink-0" />Delete</Button>
                     )}
                   </>

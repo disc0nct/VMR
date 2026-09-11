@@ -275,11 +275,16 @@ auditRouter.get('/', async (req, res) => {
       prisma.auditEvent.findMany({ where, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: limit, skip: offset }),
     ]);
     const raw = dbPage.map((e: any) => ({ ...e, beforeJson: parseJsonField(e.beforeJson), afterJson: parseJsonField(e.afterJson), createdAt: e.createdAt.toISOString() }));
+    // Filtered queries return non-consecutive rows, so the windowed check
+    // cannot verify them — a structurally-false `false` would read as
+    // tamper. Return null + scope 'filtered' instead (R8); the full-chain
+    // verdict lives at GET /audit/verify.
+    const filtered = !!(action || targetType);
     // chainValid is computed over the STORED payloads (pre-enrichment) so the
     // presentation-only reason/taskId additions never break the hash check.
-    const chainValid = verifyChainWindow(raw);
+    const chainValid = filtered ? null : verifyChainWindow(raw);
     const mapped = raw.map(enrichAuditEvent);
-    return { events: mapped, total, limit, offset, chainValid, chainScope: 'window', source: 'db' };
+    return { events: mapped, total, limit, offset, chainValid, chainScope: filtered ? 'filtered' : 'window', source: 'db' };
   }, async () => {
     let filtered = [...chain];
     if (action) filtered = filtered.filter(e => e.action === action);
@@ -287,9 +292,10 @@ auditRouter.get('/', async (req, res) => {
     filtered.sort((a,b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
     const total = filtered.length;
     const rawPage = filtered.slice(offset, offset + limit);
-    const chainValid = verifyChainWindow(rawPage);
+    const isFiltered = !!(action || targetType);
+    const chainValid = isFiltered ? null : verifyChainWindow(rawPage);
     const page = rawPage.map(enrichAuditEvent);
-    return { events: page, total, limit, offset, chainValid, chainScope: 'window', source: 'fallback' };
+    return { events: page, total, limit, offset, chainValid, chainScope: isFiltered ? 'filtered' : 'window', source: 'fallback' };
   });
   res.json(data);
 });

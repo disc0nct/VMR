@@ -298,13 +298,17 @@ export function FindingStream({ findings, onRemediate }: { findings: any[]; onRe
 }
 
 export function RemediationKanban({ tasks, hostById, loading }: { tasks: any[]; hostById?: Record<string, string>; loading?: boolean }) {
-  // Full 8-status lifecycle (backend TaskStatus): pending_approval → scheduled →
-  // dispatched → executing → success → verified, plus failed → rolled_back.
-  // Previously dispatched|executing|verified|rolled_back collapsed into the wrong
-  // buckets — each status now gets its own column.
-  const ORDER = ["pending_approval", "scheduled", "dispatched", "executing", "success", "failed", "verified", "rolled_back"];
+  // Full 10-status lifecycle (backend TaskStatus): pending_approval → scheduled →
+  // dispatched → executing → success → verified, plus failed → rolled_back,
+  // rejected, and verify_failed (parked by auto-verify after exhausting
+  // attempts — needs operator review, never pending work). Previously
+  // rejected|verify_failed collapsed into pending_approval and inflated the
+  // Pending count. Each status now gets its own column; a status the kanban
+  // doesn't know is counted visibly instead of mis-filed.
+  const ORDER = ["pending_approval", "scheduled", "dispatched", "executing", "success", "failed", "verified", "rolled_back", "rejected", "verify_failed"];
   const cols: Record<string, any[]> = Object.fromEntries(ORDER.map(k => [k, []]));
-  for (const t of tasks) { const k = (cols as any)[t.status] ? t.status : "pending_approval"; cols[k].push(t); }
+  const unclassified: any[] = [];
+  for (const t of tasks) { if ((cols as any)[t.status]) (cols as any)[t.status].push(t); else unclassified.push(t); }
   const MAX_SHOWN = 2;
   return (
     <Card>
@@ -332,8 +336,13 @@ export function RemediationKanban({ tasks, hostById, loading }: { tasks: any[]; 
               </div>
             </Link>
             ); })}
-        </div>
-        )}
+          </div>
+          )}
+          {unclassified.length > 0 && (
+            <div className="mono text-2xs text-text-muted mt-2">
+              {unclassified.length} task{unclassified.length === 1 ? "" : "s"} with unrecognized status — <Link href="/remediations" className="text-accent hover:underline">open the queue →</Link>
+            </div>
+          )}
       </Card.Content>
     </Card>
   );
