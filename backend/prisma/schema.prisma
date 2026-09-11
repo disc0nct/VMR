@@ -53,6 +53,9 @@ model Device {
   // (String on sqlite); overwritten by each ingest that carries them.
   portsJson            Json?
   servicesJson         Json?
+  // Agent-reported pending-reboot signals (wuau/registry/file-rename keys).
+  // Kept in schema parity with sqlite (migration 20260909170000).
+  pendingRebootJson    Json?
   software             Software[]
   findings             Finding[]
   scans                Scan[]
@@ -124,6 +127,11 @@ model Agent {
   lastHeartbeat DateTime  @default(now())
   certExpiry    DateTime?
   ipAddress     String?
+  // Agent-reported package-manager capability facts (collectors.managers):
+  // { winget: true, choco: false, ... }. Json on postgres (String on sqlite).
+  // Read by the pkg_update create/schedule capability gate — schema parity
+  // with sqlite (migration 20260910120000).
+  managersJson  Json?
 
   @@index([status, lastHeartbeat])
 }
@@ -136,6 +144,8 @@ model Software {
   version     String
   vendor      String?
   cpe         String?
+  // Package architecture (amd64/arm64...) — parity with sqlite schema.
+  arch        String?
   installedAt DateTime?
 
   @@index([deviceId])

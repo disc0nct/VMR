@@ -1,4 +1,4 @@
-// Tier-1 auto-remediation hardening — trigger-path integration tests.
+﻿// Tier-1 auto-remediation hardening â€” trigger-path integration tests.
 // Exercises POST /devices/:id/inventory (the auto-rem trigger) against the
 // real app + SQLite test DB:
 //   - open-task dedup: a second inventory with the same vulnerable package
@@ -27,7 +27,7 @@ const PKG = 'dev_auto_rem_tier1';
 
 async function setupAutoRem() {
   // global toggle + auto_remediate policy (requireApproval=false so tasks
-  // land 'scheduled' — deterministic for the dedup assertions)
+  // land 'scheduled' â€” deterministic for the dedup assertions)
   await prisma.platformSetting.upsert({ where: { key: 'auto_remediation_enabled' }, update: { value: 'true' }, create: { key: 'auto_remediation_enabled', value: 'true' } });
   const existing = await prisma.policy.findFirst({ where: { type: 'auto_remediate' } });
   if (existing) await prisma.policy.delete({ where: { id: existing.id } });
@@ -44,8 +44,8 @@ async function setupAutoRem() {
 }
 
 async function teardown() {
-  await prisma.remediationTask.deleteMany({ where: { paramsJson: { contains: PKG } } });
-  await prisma.finding.deleteMany({ where: { evidenceJson: { contains: PKG } } });
+  await prisma.remediationTask.deleteMany({ where: { paramsJson: { contains: PKG } as any } });
+  await prisma.finding.deleteMany({ where: { evidenceJson: { contains: PKG } as any } });
   await prisma.software.deleteMany({ where: { name: PKG } });
   await prisma.vulnerability.deleteMany({ where: { cveId: CVE } }).catch(() => {});
   const p = await prisma.policy.findFirst({ where: { name: 'tier1-test' } });
@@ -96,7 +96,7 @@ describe('auto-remediation trigger hardening (Tier 1)', () => {
       expect(r2.status).toBe(200);
       const r3 = await postInventory(dev.id);
       expect(r3.status).toBe(200);
-      const tasks = await prisma.remediationTask.findMany({ where: { deviceId: dev.id, paramsJson: { contains: PKG } } });
+      const tasks = await prisma.remediationTask.findMany({ where: { deviceId: dev.id, paramsJson: { contains: PKG } as any } });
       expect(tasks.length).toBeLessThanOrEqual(1);
       if (tasks.length === 1) {
         const s = String(tasks[0].status);
@@ -111,7 +111,7 @@ describe('auto-remediation trigger hardening (Tier 1)', () => {
   it('skips auto task creation for a stale-heartbeat device', async () => {
     if (!(await isDbAvailable())) return;
     await setupAutoRem();
-    // 30 min old heartbeat — far past the 15 min online window
+    // 30 min old heartbeat â€” far past the 15 min online window
     const dev = await createDeviceWithAgent('ar-stale-' + uid(), 30 * 60 * 1000);
     try {
       const r = await postInventory(dev.id);

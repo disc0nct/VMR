@@ -1,8 +1,8 @@
-// Remediation timeout sweeper (Tier 2 stability).
+﻿// Remediation timeout sweeper (Tier 2 stability).
 //
 // A dispatched/executing task whose agent goes silent past its action budget
-// is failed server-side, classified, fed to the circuit breaker, and — for
-// transient/timeout failures under the retry cap — re-queued automatically
+// is failed server-side, classified, fed to the circuit breaker, and â€” for
+// transient/timeout failures under the retry cap â€” re-queued automatically
 // with backoff metadata in the audit trail.
 //
 // Startup cron at the bottom: first sweep 90s after boot, then every 60s,
@@ -88,7 +88,7 @@ export async function sweepTimedOutTasks(now: number = Date.now()): Promise<Swee
         deviceId: t.deviceId,
         action: t.action,
         status: { in: ['failed', 'verified', 'success', 'rolled_back', 'rejected'] },
-        ...(cve ? { paramsJson: { contains: cve } } : {}),
+        ...(cve ? { paramsJson: { contains: cve } as any } : {}),
       },
       select: { id: true },
     });
@@ -96,7 +96,7 @@ export async function sweepTimedOutTasks(now: number = Date.now()): Promise<Swee
     const classification: FailureClassification = { errorClass: 'timeout', retryable: true, detail: 'agent silent past budget' };
 
     if (retriesAlready < MAX_AUTO_RETRIES) {
-      const payloadHash = t.payloadHash; // identical params → identical hash/signature
+      const payloadHash = t.payloadHash; // identical params â†’ identical hash/signature
       await prisma.remediationTask.create({
         data: {
           tenantId: t.tenantId,
