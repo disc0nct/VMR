@@ -1154,10 +1154,9 @@ export default function FindingsPage() {  const auth = useAuth();
               {/* Table toolbar: bulk actions (when rows are checked) + view
                   toggle (grouped sponsors expandable package rows; all lists
                   every finding — faster when a group holds thousands).
-                  px-4 matches the table columns' padding-inline
-                  (calc(var(--spacing) * 4)) so the toolbar edges align
-                  with the table content. */}
-              <div className="flex flex-wrap items-center gap-2 px-4 py-2">
+                  px-0 keeps the toolbar flush with the table edges
+                  (verified live against the table spacing). */}
+              <div className="flex flex-wrap items-center gap-2 px-0 py-2">
               {checked.size > 0 && (
                 <>
                   <span className="mono text-2xs text-text-primary font-medium">{checked.size} selected</span>
