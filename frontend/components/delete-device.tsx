@@ -1,17 +1,13 @@
-"use client";
+﻿"use client";
 import { useState } from "react";
 import { Check, Trash2 } from "lucide-react";
 import { AlertDialog, Tooltip } from "@heroui/react";
 import { Button } from "./ui";
+import { API, authHeaders } from "./api";
 
-const API = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1").replace(/\/$/, "");
-
-function token(): string | null {
-  return typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
-}
 
 /**
- * DeleteDeviceButton — remove a device. When the agent is online the server
+ * DeleteDeviceButton â€” remove a device. When the agent is online the server
  * dispatches a signed `uninstall_agent` command first (device row disappears
  * once the agent confirms); offline devices are deleted immediately.
  */
@@ -39,10 +35,9 @@ export function DeleteDeviceButton({
     setBusy(true);
     setMsg("");
     try {
-      const t = token();
       const res = await fetch(`${API}/devices/${encodeURIComponent(deviceId)}${force ? "?force=true" : ""}`, {
         method: "DELETE",
-        headers: t ? { Authorization: `Bearer ${t}` } : {},
+        headers: authHeaders(),
       });
       const j = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -97,9 +92,9 @@ export function DeleteDeviceButton({
                 <AlertDialog.Body>
                   <div className="text-xs text-text-secondary space-y-2">
                     {online ? (
-                      <p>Agent is <span className="text-teal-600 dark:text-teal-400 font-medium">ONLINE</span> — it will be ordered to <span className="text-text-primary font-medium">uninstall itself</span> (service removed, files wiped), then the device{findingCount ? ` and its ${findingCount} finding${findingCount === 1 ? "" : "s"}` : ""} is deleted.</p>
+                      <p>Agent is <span className="text-teal-600 dark:text-teal-400 font-medium">ONLINE</span> â€” it will be ordered to <span className="text-text-primary font-medium">uninstall itself</span> (service removed, files wiped), then the device{findingCount ? ` and its ${findingCount} finding${findingCount === 1 ? "" : "s"}` : ""} is deleted.</p>
                     ) : (
-                      <p>Agent is <span className="text-vermilion font-medium">OFFLINE</span> — the device{findingCount ? ` and its ${findingCount} finding${findingCount === 1 ? "" : "s"}` : ""} will be deleted now. If the agent ever comes back it re-enrolls as a new device.</p>
+                      <p>Agent is <span className="text-vermilion font-medium">OFFLINE</span> â€” the device{findingCount ? ` and its ${findingCount} finding${findingCount === 1 ? "" : "s"}` : ""} will be deleted now. If the agent ever comes back it re-enrolls as a new device.</p>
                     )}
                     <p className="mono text-2xs text-text-muted">Audit: device.deleted will be written with hash-chain</p>
                     {msg && <div className="text-xs text-vermilion">{msg}</div>}

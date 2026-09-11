@@ -1,15 +1,15 @@
 "use client";
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { RefreshCw, RotateCcw } from "lucide-react";
+import { RotateCcw } from "lucide-react";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Button, EmptyState, RefreshButton } from "../../components/ui";
 import { Pager } from "../../components/pager";
 import { humanStatus } from "../../components/format";
 import { Alert, Chip, ScrollShadow, Skeleton, Table } from "@heroui/react";
 import type { SortDescriptor } from "@heroui/react";
+import { API } from "../../components/api";
 
-const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
 
 // Persisted column widths (localStorage, per table). Loaded once at mount,
 // never reset on data fetch.
@@ -77,7 +77,7 @@ export default function ScansPage() {
     setScansError("");
     const t = localStorage.getItem("vmr_token");
     // GET /scans -> { scans, total, limit, offset }: one server window per UI
-    // page — no client-side truncation and no silent cap.
+    // page â€” no client-side truncation and no silent cap.
     const params = new URLSearchParams({ limit: String(targetPageSize), offset: String((targetPage - 1) * targetPageSize) });
     fetch(`${API}/scans?${params}`, { headers: t ? { Authorization: `Bearer ${t}` } : {} }).then(r => {
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
@@ -137,7 +137,7 @@ export default function ScansPage() {
 
   return (
     <Shell active="/scans">
-      <PageHeader title="Scans" subtitle="Scan history — agent marks completed on next heartbeat" />
+      <PageHeader title="Scans" subtitle="Scan history â€” agent marks completed on next heartbeat" />
       <Content>
         <Card padding="p-0" actions={<RefreshButton loading={refreshing} onClick={() => loadScans(page, pageSize, true)} />}>
           {scansLoading ? <div className="p-4 space-y-2">{[...Array(3)].map((_, i) => <Skeleton key={i} />)}</div>
@@ -193,16 +193,16 @@ export default function ScansPage() {
                           ) : deviceId ? (
                             String(deviceId).slice(-8)
                           ) : (
-                            "—"
+                            "â€”"
                           )}
                         </Table.Cell>
                         <Table.Cell>
-                          <Chip color={s.status === "completed" ? "success" : s.status === "failed" ? "danger" : "default"} variant="soft" size="sm">{s.status ? humanStatus(s.status) : "—"}</Chip>
+                          <Chip color={s.status === "completed" ? "success" : s.status === "failed" ? "danger" : "default"} variant="soft" size="sm">{s.status ? humanStatus(s.status) : "â€”"}</Chip>
                         </Table.Cell>
                         <Table.Cell>
-                          <span className="mono text-2xs text-text-muted truncate max-w-[160px] inline-block align-middle" title={hash || ""}>{hash ? `${String(hash).slice(0, 24)}…` : "—"}</span>
+                          <span className="mono text-2xs text-text-muted truncate max-w-[160px] inline-block align-middle" title={hash || ""}>{hash ? `${String(hash).slice(0, 24)}â€¦` : "â€”"}</span>
                         </Table.Cell>
-                        <Table.Cell><span className="mono text-2xs text-text-muted">{started ? new Date(started).toLocaleString() : "—"}</span></Table.Cell>
+                        <Table.Cell><span className="mono text-2xs text-text-muted">{started ? new Date(started).toLocaleString() : "â€”"}</span></Table.Cell>
                       </Table.Row>
                       ); })}
                   </Table.Body>

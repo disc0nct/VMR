@@ -1,4 +1,4 @@
-"use client";
+﻿"use client";
 import { useEffect, useState } from "react";
 import { Check, Radar, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
 import Link from "next/link";
@@ -7,8 +7,40 @@ import { Card, Button, Skeleton } from "../../components/ui";
 import { PopupToast } from "../../components/toast";
 import { useAuth, authHeaders } from "../../components/auth";
 import { AlertDialog, Alert, Chip, Input, Switch, Tooltip, Button as HeroButton } from "@heroui/react";
+import { API } from "../../components/api";
 
-const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
+
+// Module-scope Toggle (hoisted out of SettingsPage so it is not re-created on
+// every render). `k` is the platform-setting key — kept for readability and
+// the static layout tests, not used in the render body.
+function Toggle({ k, label, desc, on, onToggle, disabled, reason }: { k: string; label: string; desc: string; on: boolean; onToggle: () => void; disabled?: boolean; reason?: string }) {
+  return (
+    <div className="flex items-start justify-between gap-4 py-3 border-b border-[var(--border-default)] last:border-0">
+      <div className="flex-1 min-w-0">
+        <div className="text-sm font-medium text-text-primary">{label}</div>
+        <div className="text-xs text-text-secondary mt-1 leading-relaxed">{desc}</div>
+        {disabled && reason && <div className="text-xs text-text-muted mt-1">{reason}</div>}
+      </div>
+      <div className="flex items-center gap-2 shrink-0 pt-0.5">
+        <Chip color={on ? "success" : "default"} variant="soft" size="sm">{on ? "ON" : "OFF"}</Chip>
+        <Tooltip>
+          <Tooltip.Trigger>
+            <span>
+              <Switch isSelected={on} onChange={() => onToggle()} isDisabled={disabled} aria-label={label} size="sm">
+                <Switch.Content>
+                  <Switch.Control>
+                    <Switch.Thumb />
+                  </Switch.Control>
+                </Switch.Content>
+              </Switch>
+            </span>
+          </Tooltip.Trigger>
+          <Tooltip.Content>{disabled ? reason : `Toggle ${label}`}</Tooltip.Content>
+        </Tooltip>
+      </div>
+    </div>
+  );
+}
 
 export default function SettingsPage() {
   const auth = useAuth();
@@ -27,7 +59,7 @@ export default function SettingsPage() {
   const [resetResult, setResetResult] = useState("");
   const [resetBusy, setResetBusy] = useState(false);
   // Server truth (settings/routes.ts): PUT /settings and POST /settings/reset both
-  // requireRole('SuperAdmin'). The UI gates to SuperAdmin-only — notably the fleet
+  // requireRole('SuperAdmin'). The UI gates to SuperAdmin-only â€” notably the fleet
   // reset is NOT Operator-allowed server-side, so it isn't here either.
   const canManageSettings = auth.isSuperAdmin;
   const roleLabel = auth.user?.role || "not signed in";
@@ -56,14 +88,14 @@ export default function SettingsPage() {
     }).finally(() => setMirrorsLoading(false));
   }
 
-  // Staged apps, newest first — derived live from the packages manifest.
+  // Staged apps, newest first â€” derived live from the packages manifest.
   const stagedApps: Array<{ name: string; version: string; sizeBytes: number }> = (() => {
     try {
       const apps = packages?.apps;
       if (!apps || typeof apps !== "object") return [];
       return Object.keys(apps).map((name) => ({
         name,
-        version: String(apps[name]?.version || "—"),
+        version: String(apps[name]?.version || "â€”"),
         sizeBytes: Number(apps[name]?.sizeBytes || 0),
       })).sort((a, b) => a.name.localeCompare(b.name));
     } catch { return []; }
@@ -88,12 +120,12 @@ export default function SettingsPage() {
       } else {
         const e = j.engine || {};
         if (e.error) setTrivyCheckResult(`Engine check failed: ${e.error}`);
-        else if (e.updateAvailable) setTrivyCheckResult(`New engine version ${e.latest} available${j.engine?.autoSynced ? "" : " — enable auto-update or run scripts/sync-trivy.ps1"}.`);
-        else setTrivyCheckResult(`Engine up to date (${e.staged}) · DB ${j.db?.ok ? "re-synced" : (j.db?.skipped || j.db?.error || "current")}.`);
+        else if (e.updateAvailable) setTrivyCheckResult(`New engine version ${e.latest} available${j.engine?.autoSynced ? "" : " â€” enable auto-update or run scripts/sync-trivy.ps1"}.`);
+        else setTrivyCheckResult(`Engine up to date (${e.staged}) Â· DB ${j.db?.ok ? "re-synced" : (j.db?.skipped || j.db?.error || "current")}.`);
         loadTrivy();
       }
     } catch {
-      setTrivyCheckResult("Network error — cannot reach API (is backend on :3001?)");
+      setTrivyCheckResult("Network error â€” cannot reach API (is backend on :3001?)");
     }
     setTrivyChecking(false);
     setTimeout(() => setTrivyCheckResult(""), 12000);
@@ -108,10 +140,10 @@ export default function SettingsPage() {
         setRetainPkgs(d.settings.package_mirror_retain_server !== "false"); // default ON
       }
       setLoading(false);
-    }).catch(() => { setLoading(false); setMsg("Cannot reach API — is backend on :3001?"); });
+    }).catch(() => { setLoading(false); setMsg("Cannot reach API â€” is backend on :3001?"); });
   }
 
-  // Human-readable names for settings keys — the popup toast shows these,
+  // Human-readable names for settings keys â€” the popup toast shows these,
   // never the raw snake_case key.
   const SETTING_LABELS: Record<string, string> = {
     auto_remediation_enabled: "Auto-remediation",
@@ -128,12 +160,12 @@ export default function SettingsPage() {
         const label = SETTING_LABELS[key] || key.replace(/_/g, " ");
         if (key === "auto_remediation_enabled") {
           setMsg(value === "true"
-            ? "Auto-remediation is now ON — vulnerable packages will be patched automatically after each scan."
-            : "Auto-remediation is now OFF — agents will no longer patch automatically.");
+            ? "Auto-remediation is now ON â€” vulnerable packages will be patched automatically after each scan."
+            : "Auto-remediation is now OFF â€” agents will no longer patch automatically.");
         } else if (key === "auto_verify_remediation") {
           setMsg(value === "true"
-            ? "Auto-verify is now ON — successful tasks are re-scanned and verified automatically."
-            : "Auto-verify is now OFF — successful tasks wait for a manual Verify click.");
+            ? "Auto-verify is now ON â€” successful tasks are re-scanned and verified automatically."
+            : "Auto-verify is now OFF â€” successful tasks wait for a manual Verify click.");
         } else {
           setMsg(value === "true" || value === "false"
             ? `${label} is now ${value === "true" ? "ON" : "OFF"}.`
@@ -149,14 +181,14 @@ export default function SettingsPage() {
         setMsgOk(false);
       }
     } catch {
-      setMsg("Network error — cannot reach API (is backend on :3001?)");
+      setMsg("Network error â€” cannot reach API (is backend on :3001?)");
       setMsgOk(false);
     }
     setTimeout(() => setMsg(""), 5000);
   }
 
   const [triggerArmed, setTriggerArmed] = useState(false);
-  // Auto-rem dry-run preview (POST /remediations/preview): read-only — shows
+  // Auto-rem dry-run preview (POST /remediations/preview): read-only â€” shows
   // what the trigger would create right now, and why anything is blocked.
   const [previewLoading, setPreviewLoading] = useState(false);
   const [preview, setPreview] = useState<any | null>(null);
@@ -169,7 +201,7 @@ export default function SettingsPage() {
       const j = await r.json().catch(() => ({}));
       if (!r.ok) { setPreviewError(j.error || `Preview failed (${r.status})`); setPreview(null); }
       else { setPreview(j); }
-    } catch { setPreviewError("Network error — cannot reach API (is backend on :3001?)"); }
+    } catch { setPreviewError("Network error â€” cannot reach API (is backend on :3001?)"); }
     setPreviewLoading(false);
   }
 
@@ -187,7 +219,7 @@ export default function SettingsPage() {
     try {
       const r = await fetch(`${API}/scans/trigger`, { method: "POST", headers: { "Content-Type": "application/json", ...authHeaders() }, body: JSON.stringify({ confirmAll: true }) });
       const d = await r.json().catch(() => ({}));
-      // Never report "Triggered" on a 4xx/5xx — surface the real status + error.
+      // Never report "Triggered" on a 4xx/5xx â€” surface the real status + error.
       if (!r.ok) {
         const err = typeof d.error === "string" ? d.error : d.message && typeof d.message === "string" ? d.message : JSON.stringify(d.error || d).slice(0, 100);
         setMsg(r.status === 401 || r.status === 403
@@ -195,11 +227,11 @@ export default function SettingsPage() {
           : `Couldn't start the fleet scan (${r.status})${err && err !== "{}" ? `: ${err}` : ""}.`);
         setMsgOk(false);
       } else {
-        setMsg(d.message && d.message !== "Triggered" ? d.message : "Fleet scan requested — agents pick it up on their next heartbeat.");
+        setMsg(d.message && d.message !== "Triggered" ? d.message : "Fleet scan requested â€” agents pick it up on their next heartbeat.");
         setMsgOk(true);
       }
     } catch {
-      setMsg("Network error — cannot reach API (is backend on :3001?)");
+      setMsg("Network error â€” cannot reach API (is backend on :3001?)");
       setMsgOk(false);
     }
     setTimeout(() => setMsg(""), 4000);
@@ -221,7 +253,7 @@ export default function SettingsPage() {
     } else if (dangerModal === "settings") {
       setResetBusy(true);
       try {
-        // Known settings keys used by this page — reset exactly those.
+        // Known settings keys used by this page â€” reset exactly those.
         // Honest scope: auto-remediation OFF, auto-verify ON, package-mirror
         // retention ON. Other keys (scan_frequency_hours, default_scan_group,
         // max_findings_per_scan) are left untouched.
@@ -241,18 +273,18 @@ export default function SettingsPage() {
           }
         }
         if (failed) {
-          setMsg(`Couldn't reset settings${failed.startsWith("requires SuperAdmin") ? " — you need SuperAdmin permissions" : ` — ${failed}`}.`);
+          setMsg(`Couldn't reset settings${failed.startsWith("requires SuperAdmin") ? " â€” you need SuperAdmin permissions" : ` â€” ${failed}`}.`);
           setMsgOk(false);
         } else {
           setAutoRem(false);
           setAutoVerify(true);
           setRetainPkgs(true);
           load();
-          setMsg("Settings were reset to defaults — auto-remediation OFF, auto-verify ON, package retention ON.");
+          setMsg("Settings were reset to defaults â€” auto-remediation OFF, auto-verify ON, package retention ON.");
           setMsgOk(true);
         }
       } catch {
-        setMsg("Couldn't reset settings — cannot reach API (is backend on :3001?)");
+        setMsg("Couldn't reset settings â€” cannot reach API (is backend on :3001?)");
         setMsgOk(false);
       }
       setResetBusy(false);
@@ -272,14 +304,14 @@ export default function SettingsPage() {
           const j = await r.json().catch(() => ({}));
           if (!r.ok) {
             const err = typeof j.error === "string" ? j.error : JSON.stringify(j.error).slice(0, 120);
-            setResetResult(r.status === 401 || r.status === 403 ? `Failed (${r.status}) — requires SuperAdmin: ${err}` : `Failed (${r.status}): ${err}`);
+            setResetResult(r.status === 401 || r.status === 403 ? `Failed (${r.status}) â€” requires SuperAdmin: ${err}` : `Failed (${r.status}): ${err}`);
           } else {
             const d = j.deleted || {};
             // Close on success and hint at a refresh: the fleet lists are stale now.
             setDangerModal(null);
             setResetConfirm("");
             setResetResult("");
-            setMsg(`All fleet data was deleted — devices: ${d.devices ?? "0"}, findings: ${d.findings ?? "0"}, tasks: ${d.tasks ?? "0"}, scans: ${d.scans ?? "0"}. Refresh the Devices and Findings pages to see the empty fleet.`);
+            setMsg(`All fleet data was deleted â€” devices: ${d.devices ?? "0"}, findings: ${d.findings ?? "0"}, tasks: ${d.tasks ?? "0"}, scans: ${d.scans ?? "0"}. Refresh the Devices and Findings pages to see the empty fleet.`);
             setMsgOk(true);
             setTimeout(() => setMsg(""), 6000);
           }
@@ -291,34 +323,8 @@ export default function SettingsPage() {
     }
   }
 
-  function Toggle({ k, label, desc, on, onToggle, disabled, reason }: { k: string; label: string; desc: string; on: boolean; onToggle: () => void; disabled?: boolean; reason?: string }) {
-    return (
-      <div className="flex items-start justify-between gap-4 py-3 border-b border-[var(--border-default)] last:border-0">
-        <div className="flex-1 min-w-0">
-          <div className="text-sm font-medium text-text-primary">{label}</div>
-          <div className="text-xs text-text-secondary mt-1 leading-relaxed">{desc}</div>
-          {disabled && reason && <div className="text-xs text-text-muted mt-1">{reason}</div>}
-        </div>
-        <div className="flex items-center gap-2 shrink-0 pt-0.5">
-          <Chip color={on ? "success" : "default"} variant="soft" size="sm">{on ? "ON" : "OFF"}</Chip>
-          <Tooltip>
-            <Tooltip.Trigger>
-              <span>
-                <Switch isSelected={on} onChange={() => onToggle()} isDisabled={loading || disabled} aria-label={label} size="sm">
-                  <Switch.Content>
-                    <Switch.Control>
-                      <Switch.Thumb />
-                    </Switch.Control>
-                  </Switch.Content>
-                </Switch>
-              </span>
-            </Tooltip.Trigger>
-            <Tooltip.Content>{disabled ? reason : `Toggle ${label}`}</Tooltip.Content>
-          </Tooltip>
-        </div>
-      </div>
-    );
-  }
+  // Nested-component note: Toggle now lives at module scope (it was
+  // re-created on every render when declared inside SettingsPage).
 
   // Section registry: the page is organized into five anchored groups and
   // the nav below is rendered from this list (HeroUI-only controls), so
@@ -337,12 +343,12 @@ export default function SettingsPage() {
 
   return (
     <Shell active="/settings">
-      <PageHeader title="Settings" subtitle="Platform configuration — global switches, scan behavior, integrations" />
+      <PageHeader title="Settings" subtitle="Platform configuration â€” global switches, scan behavior, integrations" />
       <PopupToast message={msg} ok={msgOk} onClose={() => setMsg("")} />
       <Content>
         {loading ? <div className="space-y-4"><Skeleton className="h-20" /><Skeleton className="h-20" /><Skeleton className="h-20" /></div> : (
           <div className="space-y-5 max-w-3xl">
-            {/* Section nav — rendered from SECTIONS so it can't drift */}
+            {/* Section nav â€” rendered from SECTIONS so it can't drift */}
             <div className="flex flex-wrap gap-2" role="navigation" aria-label="Settings sections">
               {SECTIONS.map((s) => (
                 <HeroButton key={s.id} variant="outline" size="sm" onPress={() => scrollToSection(s.id)} aria-label={`Go to ${s.label}`}>
@@ -356,16 +362,16 @@ export default function SettingsPage() {
             <Card title="Remediation" subtitle="Controls automatic patching behavior">
               <Toggle k="auto_remediation_enabled" label="Auto-remediation" desc="When ON, vulnerable packages are automatically patched on agents after each scan. Requires an auto_remediate policy with riskThreshold."
                 on={autoRem} onToggle={() => { const v = !autoRem; setAutoRem(v); update("auto_remediation_enabled", v ? "true" : "false"); }}
-                disabled={!canManageSettings} reason={canManageSettings ? undefined : `Requires SuperAdmin — you are ${roleLabel}.`} />
-              <Toggle k="auto_verify_remediation" label="Auto-verify after remediation" desc="When ON, a fresh scan is requested when a task succeeds, and the task is verified automatically once that inventory confirms the fix — no manual Verify click. OFF returns to the old flow: success waits for a manual Verify against whatever inventory exists."
+                disabled={!canManageSettings} reason={canManageSettings ? undefined : `Requires SuperAdmin â€” you are ${roleLabel}.`} />
+              <Toggle k="auto_verify_remediation" label="Auto-verify after remediation" desc="When ON, a fresh scan is requested when a task succeeds, and the task is verified automatically once that inventory confirms the fix â€” no manual Verify click. OFF returns to the old flow: success waits for a manual Verify against whatever inventory exists."
                 on={autoVerify} onToggle={() => { const v = !autoVerify; setAutoVerify(v); update("auto_verify_remediation", v ? "true" : "false"); }}
-                disabled={!canManageSettings} reason={canManageSettings ? undefined : `Requires SuperAdmin — you are ${roleLabel}.`} />
+                disabled={!canManageSettings} reason={canManageSettings ? undefined : `Requires SuperAdmin â€” you are ${roleLabel}.`} />
               {/* Dry-run preview: what would auto-remediation do right now? */}
               <div className="pt-2 flex items-center gap-2 flex-wrap">
                 <Button variant="secondary" size="sm" loading={previewLoading} onClick={loadPreview}>Preview what would be created</Button>
                 {preview && (
                   <span className="text-xs text-text-muted">
-                    {preview.breaker?.tripped ? "Circuit breaker is OPEN — nothing will be created." : preview.globalEnabled ? "Simulated — nothing was created." : "Auto-remediation is currently OFF."}
+                    {preview.breaker?.tripped ? "Circuit breaker is OPEN â€” nothing will be created." : preview.globalEnabled ? "Simulated â€” nothing was created." : "Auto-remediation is currently OFF."}
                   </span>
                 )}
               </div>
@@ -377,24 +383,24 @@ export default function SettingsPage() {
                     <span className="font-semibold text-text-primary">{preview.wouldCreate?.length ?? 0}</span>
                     <span className="text-text-secondary"> task(s)</span>
                     {(preview.wouldCreate?.length ?? 0) > 0 && (
-                      <span className="text-text-muted"> — {preview.wouldCreate.slice(0, 5).map((e: any) => `${e.cve} on ${e.hostname} (risk ${e.risk})`).join(", ")}{preview.wouldCreate.length > 5 ? `, +${preview.wouldCreate.length - 5} more` : ""}</span>
+                      <span className="text-text-muted"> â€” {preview.wouldCreate.slice(0, 5).map((e: any) => `${e.cve} on ${e.hostname} (risk ${e.risk})`).join(", ")}{preview.wouldCreate.length > 5 ? `, +${preview.wouldCreate.length - 5} more` : ""}</span>
                     )}
                   </div>
                   <div className="text-xs">
                     <span className="text-text-secondary">Blocked </span>
                     <span className="font-semibold text-text-primary">{preview.blocked?.length ?? 0}</span>
                     {(preview.blocked?.length ?? 0) > 0 && (
-                      <span className="text-text-muted"> — {preview.blocked.slice(0, 5).map((e: any) => `${e.cve} on ${e.hostname}: ${e.reason}`).join(", ")}{preview.blocked.length > 5 ? `, +${preview.blocked.length - 5} more` : ""}</span>
+                      <span className="text-text-muted"> â€” {preview.blocked.slice(0, 5).map((e: any) => `${e.cve} on ${e.hostname}: ${e.reason}`).join(", ")}{preview.blocked.length > 5 ? `, +${preview.blocked.length - 5} more` : ""}</span>
                     )}
                   </div>
                 </div>
               )}
               <div className="pt-3 mt-1 border-t border-[var(--border-default)] space-y-2">
                 <div className="text-xs text-text-secondary leading-relaxed">
-                  <span className="font-medium text-text-primary">Approval governance</span> — the auto-remediate policy decides the risk threshold and whether KEV findings need two approvers. Configure it in <Link href="/policies" className="text-accent underline">Policies</Link>.
+                  <span className="font-medium text-text-primary">Approval governance</span> â€” the auto-remediate policy decides the risk threshold and whether KEV findings need two approvers. Configure it in <Link href="/policies" className="text-accent underline">Policies</Link>.
                 </div>
                 <div className="text-xs text-text-secondary leading-relaxed">
-                  <span className="font-medium text-text-primary">Safe retries</span> — task creation is idempotent, so duplicate requests can never double-patch a host.
+                  <span className="font-medium text-text-primary">Safe retries</span> â€” task creation is idempotent, so duplicate requests can never double-patch a host.
                 </div>
               </div>
             </Card>
@@ -403,7 +409,7 @@ export default function SettingsPage() {
             <Card title="Approval Governance" subtitle="Extra sign-off for high-risk findings">
               <div className="space-y-1">
                 <Toggle k="kev_two_approvals" label="KEV requires two approvals"
-                  desc="Exploited vulnerabilities (KEV) need a second approver before any task is dispatched — a second pair of eyes on the riskiest changes."
+                  desc="Exploited vulnerabilities (KEV) need a second approver before any task is dispatched â€” a second pair of eyes on the riskiest changes."
                   on={true} onToggle={() => {}}
                   disabled={true} reason="Configured on the auto-remediate policy in Policies." />
                 <Toggle k="maintenance_windows" label="Maintenance windows"
@@ -446,7 +452,7 @@ export default function SettingsPage() {
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div className="border border-[var(--border-default)] rounded-lg p-4 flex flex-col gap-2">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-2xs font-mono uppercase tracking-wide text-text-muted">Engine — trivy binary</span>
+                      <span className="text-2xs font-mono uppercase tracking-wide text-text-muted">Engine â€” trivy binary</span>
                       {trivy === null ? (
                         <Chip color="default" variant="soft" size="sm">unknown</Chip>
                       ) : trivy.stagedVersion && trivy.updateAvailable ? (
@@ -458,25 +464,25 @@ export default function SettingsPage() {
                       )}
                     </div>
                     <div className="flex items-baseline gap-2 flex-wrap">
-                      <span className="text-lg font-semibold text-text-primary mono">{trivy?.stagedVersion || "—"}</span>
+                      <span className="text-lg font-semibold text-text-primary mono">{trivy?.stagedVersion || "â€”"}</span>
                       {trivy?.stagedVersion && trivy?.updateAvailable && trivy?.latest && (
-                        <span className="text-xs text-text-muted">→ <span className="text-amber-600 dark:text-amber-400 font-semibold">{trivy.latest}</span></span>
+                        <span className="text-xs text-text-muted">â†’ <span className="text-amber-600 dark:text-amber-400 font-semibold">{trivy.latest}</span></span>
                       )}
                     </div>
                     <div className="text-2xs text-text-muted space-y-0.5">
-                      <div>{trivy?.lastChecked ? <>Last checked <b className="text-text-secondary">{new Date(trivy.lastChecked).toLocaleString()}</b></> : "Never checked — run a check below"}</div>
+                      <div>{trivy?.lastChecked ? <>Last checked <b className="text-text-secondary">{new Date(trivy.lastChecked).toLocaleString()}</b></> : "Never checked â€” run a check below"}</div>
                       <div>
-                        {trivyLoading ? "Loading mirror state…" : trivy?.binaries && Object.keys(trivy.binaries).length > 0
+                        {trivyLoading ? "Loading mirror stateâ€¦" : trivy?.binaries && Object.keys(trivy.binaries).length > 0
                           ? <>{Object.keys(trivy.binaries).length} platform build{Object.keys(trivy.binaries).length === 1 ? "" : "s"} mirrored for agents</>
-                          : "No platform builds mirrored — run scripts/sync-trivy.ps1 on the server"}
+                          : "No platform builds mirrored â€” run scripts/sync-trivy.ps1 on the server"}
                       </div>
                     </div>
                   </div>
                   <div className="border border-[var(--border-default)] rounded-lg p-4 flex flex-col gap-2">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-2xs font-mono uppercase tracking-wide text-text-muted">Database — trivy-db</span>
+                      <span className="text-2xs font-mono uppercase tracking-wide text-text-muted">Database â€” trivy-db</span>
                       {trivyLoading ? (
-                        <Chip color="default" variant="soft" size="sm">…</Chip>
+                        <Chip color="default" variant="soft" size="sm">â€¦</Chip>
                       ) : trivy?.dbSeed ? (
                         <Chip color="success" variant="soft" size="sm">seeded</Chip>
                       ) : (
@@ -484,12 +490,12 @@ export default function SettingsPage() {
                       )}
                     </div>
                     <div className="flex items-baseline gap-2 flex-wrap">
-                      <span className="text-lg font-semibold text-text-primary mono">{trivy?.dbSeed ? `${(trivy.dbSeed.sizeBytes / 1048576).toFixed(0)} MB` : "—"}</span>
+                      <span className="text-lg font-semibold text-text-primary mono">{trivy?.dbSeed ? `${(trivy.dbSeed.sizeBytes / 1048576).toFixed(0)} MB` : "â€”"}</span>
                       {trivy?.dbSeed && <span className="text-2xs text-text-muted">seeded {new Date(trivy.dbSeed.modifiedAt).toLocaleString()}</span>}
                     </div>
                     <div className="text-2xs text-text-muted space-y-0.5">
                       <div>Synced on schedule when auto-update is ON (below).</div>
-                      <div>Agents pull from this server at provisioning — never the public internet.</div>
+                      <div>Agents pull from this server at provisioning â€” never the public internet.</div>
                     </div>
                   </div>
                 </div>
@@ -498,7 +504,7 @@ export default function SettingsPage() {
                 <div className="flex items-center gap-3 flex-wrap">
                   <Button variant="secondary" onClick={checkTrivyUpdates} disabled={trivyChecking || !canManageSettings}>
                     <RefreshCw size={14} className={`shrink-0 ${trivyChecking ? "animate-spin" : ""}`} />
-                    {trivyChecking ? "Checking…" : "Check for Updates"}
+                    {trivyChecking ? "Checkingâ€¦" : "Check for Updates"}
                   </Button>
                   {!canManageSettings && <span className="text-2xs text-text-muted">Requires SuperAdmin to check or change.</span>}
                   {trivyCheckResult && (
@@ -511,12 +517,12 @@ export default function SettingsPage() {
                   desc="When a new Trivy release is detected upstream, the server mirror fetches and stages the new build automatically. Agents provision the new engine at their next install/scan cycle."
                   on={trivy?.autoUpdateEngine ?? true}
                   onToggle={() => { const v = !(trivy?.autoUpdateEngine ?? true); setTrivy((t: any) => ({ ...t, autoUpdateEngine: v })); update("trivy_auto_update_engine", v ? "true" : "false"); }}
-                  disabled={!canManageSettings} reason={canManageSettings ? undefined : `Requires SuperAdmin — you are ${roleLabel}`} />
+                  disabled={!canManageSettings} reason={canManageSettings ? undefined : `Requires SuperAdmin â€” you are ${roleLabel}`} />
                 <Toggle k="trivy_auto_update_db" label="Auto-update database (trivy-db)"
-                  desc="Keeps the mirrored vulnerability DB fresh — the seed re-syncs on a daily schedule (and whenever a check finds it older than 24h). Agents seed their local cache from this mirror."
+                  desc="Keeps the mirrored vulnerability DB fresh â€” the seed re-syncs on a daily schedule (and whenever a check finds it older than 24h). Agents seed their local cache from this mirror."
                   on={trivy?.autoUpdateDb ?? true}
                   onToggle={() => { const v = !(trivy?.autoUpdateDb ?? true); setTrivy((t: any) => ({ ...t, autoUpdateDb: v })); update("trivy_auto_update_db", v ? "true" : "false"); }}
-                  disabled={!canManageSettings} reason={canManageSettings ? undefined : `Requires SuperAdmin — you are ${roleLabel}`} />
+                  disabled={!canManageSettings} reason={canManageSettings ? undefined : `Requires SuperAdmin â€” you are ${roleLabel}`} />
               </div>
             </Card>
 
@@ -530,7 +536,7 @@ export default function SettingsPage() {
                   ["Apotrope", "Read-only Windows hardening audits, 21H2+ only, mirrored on this server", "agent/dist/posture/apotrope.exe", "apotrope.exe"],
                   ["winget", "Windows package manager, auto-provisioned from this server on 21H2+", "agent/dist/managers/winget-*.msixbundle", "winget"],
                   ["Chocolatey", "Windows package manager fallback, auto-provisioned on all builds incl. 1507/Win7", "agent/dist/managers/chocolatey-*.nupkg", "choco"],
-                ].map(([name, desc, install, bin]) => (
+                ].map(([name, desc, install]) => (
                   <div key={name} className="flex items-start justify-between gap-4 py-2 border-b border-[var(--border-default)] last:border-0">
                     <div>
                       <div className="text-sm font-medium text-text-primary">{name}</div>
@@ -551,16 +557,16 @@ export default function SettingsPage() {
               <Toggle k="package_mirror_retain_server" label="Keep packages on server"
                 desc="When ON, staged app installers stay on this server's disk after serving, so air-gapped hosts can always provision from the mirror. When OFF, the server is a pass-through cache: it fetches the installer upstream on demand, streams it to the agent, and deletes it right after serving (saves disk, needs internet)."
                 on={retainPkgs} onToggle={() => { const v = !retainPkgs; setRetainPkgs(v); update("package_mirror_retain_server", v ? "true" : "false"); }}
-                disabled={!canManageSettings} reason={canManageSettings ? undefined : `Requires SuperAdmin — you are ${roleLabel}.`} />
+                disabled={!canManageSettings} reason={canManageSettings ? undefined : `Requires SuperAdmin â€” you are ${roleLabel}.`} />
               <div className="pt-3 mt-1 border-t border-[var(--border-default)] space-y-3">
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <span className="text-2xs font-mono uppercase tracking-wide text-text-muted">Mirrored managers</span>
                   <HeroButton variant="outline" size="sm" onPress={() => loadMirrors()} aria-label="Refresh mirror state">
-                    {mirrorsLoading ? "Refreshing…" : "Refresh"}
+                    {mirrorsLoading ? "Refreshingâ€¦" : "Refresh"}
                   </HeroButton>
                 </div>
                 {mirrorsLoading && !managers && !packages ? (
-                  <div className="text-xs text-text-muted">Loading mirror state…</div>
+                  <div className="text-xs text-text-muted">Loading mirror stateâ€¦</div>
                 ) : (
                   <div className="space-y-2">
                     {[["winget", managers?.winget], ["choco", managers?.choco]].map(([name, m]: any[]) => (
@@ -584,7 +590,7 @@ export default function SettingsPage() {
                   )}
                 </div>
                 {stagedApps.length === 0 ? (
-                  <div className="text-xs text-text-muted">No apps staged — nothing is pre-staged by design.</div>
+                  <div className="text-xs text-text-muted">No apps staged â€” nothing is pre-staged by design.</div>
                 ) : (
                   <div className="space-y-2">
                     {stagedApps.map((a) => (
@@ -596,7 +602,7 @@ export default function SettingsPage() {
                   </div>
                 )}
                 <div className="text-xs text-text-secondary leading-relaxed">
-                  Apps enter the mirror on demand only — run <span className="mono">scripts/sync-packages.ps1 -App &lt;name&gt; -Version &lt;ver&gt; -Url &lt;msi&gt;</span> on the server when an app is first needed. Managers (winget/choco) are always kept, like trivy.
+                  Apps enter the mirror on demand only â€” run <span className="mono">scripts/sync-packages.ps1 -App &lt;name&gt; -Version &lt;ver&gt; -Url &lt;msi&gt;</span> on the server when an app is first needed. Managers (winget/choco) are always kept, like trivy.
                 </div>
               </div>
             </Card>
@@ -610,11 +616,11 @@ export default function SettingsPage() {
             <Card title="Security" subtitle="Authentication, encryption, signing">
               <div className="space-y-3">
                 {[
-                  ["RBAC", "6 roles: SuperAdmin → TenantAdmin → Analyst → Operator → Auditor → Viewer. Enforced on all API writes."],
-                  ["MFA (TOTP)", "Setup via /auth/mfa/setup → scan QR → enable. Login requires 6-digit code when enabled."],
+                  ["RBAC", "6 roles: SuperAdmin â†’ TenantAdmin â†’ Analyst â†’ Operator â†’ Auditor â†’ Viewer. Enforced on all API writes."],
+                  ["MFA (TOTP)", "Setup via /auth/mfa/setup â†’ scan QR â†’ enable. Login requires 6-digit code when enabled."],
                   ["X.509 device certs", "Each agent gets a real certificate from the embedded VMR CA on enrollment."],
                   ["Ed25519 command signing", "Remediation commands are signed; agents verify with server pubkey (fail-closed)."],
-                  ["Hash-chained audit", "Each entry seals the previous: hₙ = sha256(hₙ₋₁ ‖ event). Tamper-evident, append-only."],
+                  ["Hash-chained audit", "Each entry seals the previous: hâ‚™ = sha256(hâ‚™â‚‹â‚ â€– event). Tamper-evident, append-only."],
                 ].map(([name, desc]) => (
                   <div key={name} className="py-2 border-b border-[var(--border-default)] last:border-0">
                     <div className="text-sm font-medium text-text-primary">{name}</div>
@@ -630,7 +636,7 @@ export default function SettingsPage() {
                 {[
                   ["API", API],
                   ["Database", "SQLite (Windows) or Postgres (Docker)"],
-                  ["Cache", "Redis optional — in-memory fallback"],
+                  ["Cache", "Redis optional â€” in-memory fallback"],
                   ["Agent binary", "Go, single file, ~10 MB"],
                 ].map(([k, v]) => (
                   <div key={k} className="bg-[var(--bg-code)] rounded p-2">
@@ -645,7 +651,7 @@ export default function SettingsPage() {
             {/* Danger zone */}
             <div id="danger" className="scroll-mt-4 space-y-5">
             {/* Danger zone */}
-            <Card title="Danger zone" subtitle="Irreversible actions — proceed with care" className="border-danger/40">
+            <Card title="Danger zone" subtitle="Irreversible actions â€” proceed with care" className="border-danger/40">
               <div className="space-y-3">
                 <div className="flex items-start justify-between gap-4 py-2">
                   <div>
@@ -657,8 +663,8 @@ export default function SettingsPage() {
                 <div className="flex items-start justify-between gap-4 py-2 border-t border-[var(--border-default)]">
                   <div>
                     <div className="text-sm font-medium text-text-primary">Reset settings to defaults</div>
-                    <div className="text-xs text-text-secondary mt-1 leading-relaxed">Resets the keys this page manages (<span className="mono">auto_remediation_enabled=false</span>, <span className="mono">auto_verify_remediation=true</span>, <span className="mono">package_mirror_retain_server=true</span>) — other settings keys are untouched. Requires SuperAdmin.</div>
-                    {!canManageSettings && <div className="text-xs text-amber-600 dark:text-amber-400 mt-1">Requires SuperAdmin — you are {roleLabel}.</div>}
+                    <div className="text-xs text-text-secondary mt-1 leading-relaxed">Resets the keys this page manages (<span className="mono">auto_remediation_enabled=false</span>, <span className="mono">auto_verify_remediation=true</span>, <span className="mono">package_mirror_retain_server=true</span>) â€” other settings keys are untouched. Requires SuperAdmin.</div>
+                    {!canManageSettings && <div className="text-xs text-amber-600 dark:text-amber-400 mt-1">Requires SuperAdmin â€” you are {roleLabel}.</div>}
                   </div>
                   <Tooltip>
                     <Tooltip.Trigger>
@@ -666,14 +672,14 @@ export default function SettingsPage() {
                         <Button variant="secondary" disabled={!canManageSettings} onPress={() => openDanger("settings")}><RotateCcw size={14} className="shrink-0" />Reset settings</Button>
                       </span>
                     </Tooltip.Trigger>
-                    <Tooltip.Content>{canManageSettings ? "Reset auto_remediation_enabled to false" : `Requires SuperAdmin — you are ${roleLabel}`}</Tooltip.Content>
+                    <Tooltip.Content>{canManageSettings ? "Reset auto_remediation_enabled to false" : `Requires SuperAdmin â€” you are ${roleLabel}`}</Tooltip.Content>
                   </Tooltip>
                 </div>
                 <div className="flex items-start justify-between gap-4 py-2 border-t border-[var(--border-default)]">
                   <div>
                     <div className="text-sm font-semibold text-danger">Reset database (fleet data)</div>
                     <div className="text-xs text-text-secondary mt-1 leading-relaxed">Permanently deletes all devices, findings, tasks and scans. Cannot be undone.</div>
-                    {!canManageSettings && <div className="text-xs text-amber-600 dark:text-amber-400 mt-1">Requires SuperAdmin — you are {roleLabel}.</div>}
+                    {!canManageSettings && <div className="text-xs text-amber-600 dark:text-amber-400 mt-1">Requires SuperAdmin â€” you are {roleLabel}.</div>}
                   </div>
                   <Tooltip>
                     <Tooltip.Trigger>
@@ -681,7 +687,7 @@ export default function SettingsPage() {
                         <Button variant="danger" disabled={!canManageSettings} onPress={() => openDanger("fleet")}><Trash2 size={14} className="shrink-0" />Reset fleet data</Button>
                       </span>
                     </Tooltip.Trigger>
-                    <Tooltip.Content>{canManageSettings ? "Permanently delete all fleet data" : `Requires SuperAdmin — you are ${roleLabel}`}</Tooltip.Content>
+                    <Tooltip.Content>{canManageSettings ? "Permanently delete all fleet data" : `Requires SuperAdmin â€” you are ${roleLabel}`}</Tooltip.Content>
                   </Tooltip>
                 </div>
               </div>
@@ -711,7 +717,7 @@ export default function SettingsPage() {
                 {dangerModal === "fleet" && (
                   <div className="space-y-3">
                     <div className="text-xs text-text-secondary">This <span className="font-semibold text-danger">permanently deletes all fleet data</span>: devices, findings, remediation tasks and scans. Audit history may be preserved by the backend. <span className="font-medium">This cannot be undone.</span></div>
-                    <div className="text-xs text-text-secondary">Enrolled agents detect the wipe and re-enroll automatically <span className="font-medium">while their install token is still valid (15 min)</span> — older agents must be reinstalled with a fresh token from the Devices page.</div>
+                    <div className="text-xs text-text-secondary">Enrolled agents detect the wipe and re-enroll automatically <span className="font-medium">while their install token is still valid (15 min)</span> â€” older agents must be reinstalled with a fresh token from the Devices page.</div>
                     <Input value={resetConfirm} onChange={e => setResetConfirm(e.target.value)} placeholder="Type RESET to confirm"
                       className="w-full bg-[var(--bg-input)] border border-danger/50 rounded-md px-3 py-1.5 mono text-xs text-text-primary placeholder:text-text-muted" />
                     {resetResult && <div className="text-xs mono bg-[var(--bg-code)] border border-[var(--border-default)] rounded px-3 py-2 text-text-secondary break-all">{resetResult}</div>}

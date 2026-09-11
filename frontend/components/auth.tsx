@@ -1,6 +1,9 @@
 "use client";
 import { createContext, useCallback, useContext, useEffect, useState } from "react";
 import { roleCan } from "./rbac";
+import { API, authHeaders } from "./api";
+
+export { getToken, authHeaders, notifyAuthChange } from "./api";
 
 export type Role = "SuperAdmin" | "TenantAdmin" | "Analyst" | "Operator" | "Auditor" | "Viewer" | null;
 
@@ -61,8 +64,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     // /auth/me once on mount; 401 → clear stale creds so the proxy redirects
     // to /login on the next navigation.
     if (localStorage.getItem("vmr_token")) {
-      const api = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1").replace(/\/$/, "");
-      fetch(`${api}/auth/me`, { headers: authHeaders() })
+      fetch(`${API}/auth/me`, { headers: authHeaders() })
         .then(r => { if (r.status === 401) { localStorage.removeItem("vmr_token"); localStorage.removeItem("vmr_user"); window.dispatchEvent(new Event("vmr-auth-change")); } })
         .catch(() => {});
     }
@@ -84,8 +86,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     localStorage.removeItem("vmr_user");
     document.cookie = "vmr_token=; path=/; max-age=0; SameSite=Lax";
     window.dispatchEvent(new Event("vmr-auth-change"));
-    const api = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1").replace(/\/$/, "");
-    if (hasToken) fetch(`${api}/auth/logout`, { method: "POST", headers }).catch(() => {});
+    if (hasToken) fetch(`${API}/auth/logout`, { method: "POST", headers }).catch(() => {});
   }, []);
 
   return (
@@ -102,19 +103,4 @@ export function useAuth(): AuthCtx {
   // AuthProvider wraps the whole app in app/layout.tsx, so this never fires.
   if (!ctx) throw new Error("useAuth must be used inside <AuthProvider>");
   return ctx;
-}
-
-export function getToken() {
-  return typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
-}
-
-export function authHeaders(): Record<string, string> {
-  const t = getToken();
-  const h: Record<string, string> = {};
-  if (t) h.Authorization = `Bearer ${t}`;
-  return h;
-}
-
-export function notifyAuthChange() {
-  if (typeof window !== "undefined") window.dispatchEvent(new Event("vmr-auth-change"));
 }

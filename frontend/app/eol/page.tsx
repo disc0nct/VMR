@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useMemo, useState, Suspense } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { Download, FilePlus2, RefreshCw, RotateCcw } from "lucide-react";
+import { Download, FilePlus2, RotateCcw } from "lucide-react";
 import { Alert, Chip, ListBox, Select, Skeleton, Table, Tooltip } from "@heroui/react";
 import type { SortDescriptor } from "@heroui/react";
 import { Shell, PageHeader, Content } from "../../components/shell";
@@ -18,8 +18,8 @@ import {
   exceptionStateLabel,
   eolDateFromDaysSince,
 } from "../../components/eol-exception-modal";
+import { API } from "../../components/api";
 
-const API = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1").replace(/\/$/, "");
 
 // Default inventory scope: hosts past or near end of life. ?state= can narrow
 // to any of the 6 lifecycle states (deep links like /eol?state=eol).
@@ -38,7 +38,7 @@ const EOL_STATE_CHIP_COLOR: Record<string, "success" | "warning" | "danger" | "a
 
 // Module-level (stable identity), same shape as findings/page.tsx: applies
 // ?state= on mount AND on same-route query changes. Must live outside the page
-// component — a nested component would remount every render.
+// component â€” a nested component would remount every render.
 function QueryReader({ onParams }: { onParams: (p: URLSearchParams) => void }) {
   const sp = useSearchParams();
   useEffect(() => { onParams(sp); }, [sp, onParams]);
@@ -101,7 +101,7 @@ function compareCells(a: unknown, b: unknown): number {
   return sa.localeCompare(sb);
 }
 
-/* Lifecycle-state badge → HeroUI Chip. Same label vocabulary as
+/* Lifecycle-state badge â†’ HeroUI Chip. Same label vocabulary as
    EolStateBadge/EOL_STATE_META (shared component, not edited here); the
    unknown-state fallback keeps identical wording. */
 function EolStateChip({ state }: { state: string | null | undefined }) {
@@ -116,7 +116,7 @@ function EolStateChip({ state }: { state: string | null | undefined }) {
 export default function EolPage() {
   const auth = useAuth();
   const { can } = useRole();
-  const canApprove = can("approve"); // Operator+ — matches backend WRITE_ROLES for exceptions
+  const canApprove = can("approve"); // Operator+ â€” matches backend WRITE_ROLES for exceptions
 
   const [summary, setSummary] = useState<any>(null);
   const [devices, setDevices] = useState<any[]>([]);
@@ -152,7 +152,7 @@ export default function EolPage() {
     const finish = () => { done++; if (done >= 7) { setLoading(false); setRefreshing(false); } };
     const markFail = () => setLoadError("Failed to load lifecycle data. Check the API and retry.");
     const H = authHeaders();
-    // Exceptions 403 for Auditor/Viewer (backend: Analyst+ read) — auxiliary
+    // Exceptions 403 for Auditor/Viewer (backend: Analyst+ read) â€” auxiliary
     // data, so its failure clears the strip silently instead of failing the page.
     fetch(`${API}/lifecycle/summary`, { headers: H }).then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); }).then(setSummary).catch(markFail).finally(finish);
     fetch(`${API}/devices`, { headers: H }).then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); }).then(d => setDevices(d.devices || [])).catch(markFail).finally(finish);
@@ -250,17 +250,17 @@ export default function EolPage() {
       const j = await res.json().catch(() => ({}));
       if (!res.ok) {
         if (res.status === 403 && String(j.error || "").includes("quorum")) {
-          showToast("A second approver must confirm this exception — the person who recorded it cannot approve it alone.");
+          showToast("A second approver must confirm this exception â€” the person who recorded it cannot approve it alone.");
         } else if (res.status === 409) {
-          showToast("Failed: this exception has expired — request a new one for the device.");
+          showToast("Failed: this exception has expired â€” request a new one for the device.");
         } else {
           showToast(`Failed: ${typeof j.error === "string" ? j.error : JSON.stringify(j.error || res.status).slice(0, 120)}`);
         }
       } else {
         const host = hostById[exc.deviceId] || exc.deviceId;
         showToast(j.exception?.active
-          ? `Exception for ${host} approved — it is now active and covers the device.`
-          : `Exception for ${host} approved — recorded, still waiting on quorum.`);
+          ? `Exception for ${host} approved â€” it is now active and covers the device.`
+          : `Exception for ${host} approved â€” recorded, still waiting on quorum.`);
         loadAll();
       }
     } catch (e: any) {
@@ -274,16 +274,16 @@ export default function EolPage() {
     const host = modalDevice ? (modalDevice.hostname || modalDevice.id) : "";
     setModalDevice(null);
     if (exception && exception.active) {
-      showToast(`Exception recorded for ${host} — it is active until ${new Date(exception.expiresAt).toLocaleDateString()}.`);
+      showToast(`Exception recorded for ${host} â€” it is active until ${new Date(exception.expiresAt).toLocaleDateString()}.`);
     } else {
-      showToast(`Exception recorded for ${host} — a second approver must confirm it before it takes effect.`);
+      showToast(`Exception recorded for ${host} â€” a second approver must confirm it before it takes effect.`);
     }
     loadAll();
   }
 
   // The audit artifact: what the table shows is exactly what gets exported.
   // KEV tallies come from a lazy findings fetch at export time (the dashboard
-  // fetches /findings wholesale too — rows carry vulnerability.kev and
+  // fetches /findings wholesale too â€” rows carry vulnerability.kev and
   // deviceId, per vuln/routes.ts GET / include). If the fetch fails the cell
   // is an honest empty string, never a fabricated 0.
   async function exportCsv() {
@@ -330,26 +330,26 @@ export default function EolPage() {
   // bands so a host appears once (windows are cumulative server-side).
   const bands = [
     { title: "Next 90 days", rows: horizons.d90, tone: "danger" as const },
-    { title: "91–180 days", rows: horizons.d180.filter((r: any) => r.daysLeft > 90), tone: "warning" as const },
-    { title: "181–365 days", rows: horizons.d365.filter((r: any) => r.daysLeft > 180), tone: "neutral" as const },
+    { title: "91â€“180 days", rows: horizons.d180.filter((r: any) => r.daysLeft > 90), tone: "warning" as const },
+    { title: "181â€“365 days", rows: horizons.d365.filter((r: any) => r.daysLeft > 180), tone: "neutral" as const },
   ];
 
   return (
     <Shell active="/eol">
       <PageHeader
         title="Lifecycle"
-        subtitle="OS end-of-life posture — which hosts are past vendor support, what expires next, and which exceptions cover the gap"
+        subtitle="OS end-of-life posture â€” which hosts are past vendor support, what expires next, and which exceptions cover the gap"
       />
       <Content>
-        {/* Feed freshness: null-safe — a 503/failed fetch renders nothing. */}
+        {/* Feed freshness: null-safe â€” a 503/failed fetch renders nothing. */}
         {feed && (
           <div className="mono text-xs text-text-muted">
-            Lifecycle data as of {feed.updatedAt ? new Date(feed.updatedAt).toLocaleDateString() : "never synced"} · {feed.rows ?? 0} releases
+            Lifecycle data as of {feed.updatedAt ? new Date(feed.updatedAt).toLocaleDateString() : "never synced"} Â· {feed.rows ?? 0} releases
           </div>
         )}
         {feed && (!feed.updatedAt || Number.isNaN(new Date(feed.updatedAt).getTime()) || Date.now() - new Date(feed.updatedAt).getTime() > 14 * 86400000) && (
           <div className="mono text-xs text-amber-600 dark:text-amber-400" role="status">
-            Lifecycle dates may be stale — last successful sync {feed.updatedAt && !Number.isNaN(new Date(feed.updatedAt).getTime()) ? new Date(feed.updatedAt).toLocaleDateString() : "never"}.
+            Lifecycle dates may be stale â€” last successful sync {feed.updatedAt && !Number.isNaN(new Date(feed.updatedAt).getTime()) ? new Date(feed.updatedAt).toLocaleDateString() : "never"}.
           </div>
         )}
         <Suspense fallback={null}>
@@ -376,7 +376,7 @@ export default function EolPage() {
           )}
         </div>
 
-        {/* Pending approvals — accepted-risk requests waiting on a second approver */}
+        {/* Pending approvals â€” accepted-risk requests waiting on a second approver */}
         {pendingApprovals.length > 0 && (
           <Card title="Pending approvals" subtitle="Accepted-risk exceptions need a second, different approver before they take effect" padding="p-3">
             <div className="space-y-1.5">
@@ -384,7 +384,7 @@ export default function EolPage() {
                 <div key={e.id} className="flex items-center justify-between gap-2 text-xs py-1.5 border-b border-[var(--border-default)] last:border-0">
                   <div className="min-w-0">
                     <Link href={`/devices/${e.deviceId}`} className="mono text-text-primary font-medium hover:text-accent">{hostById[e.deviceId] || e.deviceId}</Link>
-                    <span className="text-text-muted"> • {exceptionStateLabel(e.state)} • owner {e.owner || "—"} • expires {e.expiresAt ? new Date(e.expiresAt).toLocaleDateString() : "—"} ({e.daysLeft}d left)</span>
+                    <span className="text-text-muted"> â€¢ {exceptionStateLabel(e.state)} â€¢ owner {e.owner || "â€”"} â€¢ expires {e.expiresAt ? new Date(e.expiresAt).toLocaleDateString() : "â€”"} ({e.daysLeft}d left)</span>
                   </div>
                   {canApprove ? (
                     <Button variant="primary" loading={approvePendingId === e.id} disabled={approvePendingId !== null} onClick={() => handleApprove(e)}>Approve</Button>
@@ -402,10 +402,10 @@ export default function EolPage() {
           </Card>
         )}
 
-        {/* Inventory table — EOL + approaching hosts (or one ?state= slice) */}
+        {/* Inventory table â€” EOL + approaching hosts (or one ?state= slice) */}
         <Card
           title="Lifecycle inventory"
-          subtitle={loading ? "…" : stateFilter
+          subtitle={loading ? "â€¦" : stateFilter
             ? `Hosts in state: ${EOL_STATE_META[stateFilter]?.label || stateFilter}`
             : "Hosts at or near end of life, worst first"}
           padding="p-0"
@@ -458,7 +458,7 @@ export default function EolPage() {
               icon="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"
               title={stateFilter ? `No hosts in "${EOL_STATE_META[stateFilter]?.label || stateFilter}"` : "No end-of-life hosts"}
               description={stateFilter
-                ? "No host currently reports this lifecycle state — clear the filter to see hosts at or near end of life."
+                ? "No host currently reports this lifecycle state â€” clear the filter to see hosts at or near end of life."
                 : "Every host runs an OS release still inside its vendor support window. Horizon bands below show what expires next."}
             />
           ) : (
@@ -515,10 +515,10 @@ export default function EolPage() {
                           </Table.Cell>
                           <Table.Cell><EolStateChip state={lc.state} /></Table.Cell>
                           <Table.Cell className="mono text-xs text-text-secondary whitespace-nowrap">
-                            {eolDate ? <>{eolDate} <span className="text-2xs text-text-muted">({timeAgo(eolDate)})</span></> : "—"}
+                            {eolDate ? <>{eolDate} <span className="text-2xs text-text-muted">({timeAgo(eolDate)})</span></> : "â€”"}
                           </Table.Cell>
                           <Table.Cell className={`mono text-xs font-bold ${typeof lc.daysSinceEol === "number" && EOL_DATE_STATES.includes(lc.state) ? "text-danger" : "text-text-muted"}`}>
-                            {typeof lc.daysSinceEol === "number" && EOL_DATE_STATES.includes(lc.state) ? lc.daysSinceEol : "—"}
+                            {typeof lc.daysSinceEol === "number" && EOL_DATE_STATES.includes(lc.state) ? lc.daysSinceEol : "â€”"}
                           </Table.Cell>
                           <Table.Cell>
                             <Tooltip>
@@ -558,9 +558,9 @@ export default function EolPage() {
           )}
         </Card>
 
-        {/* Horizon bands — replacement planning windows from GET /horizons */}
+        {/* Horizon bands â€” replacement planning windows from GET /horizons */}
         <div>
-          <div className="text-2xs font-mono uppercase tracking-[0.08em] text-text-muted mb-2">Replacement horizons — releases approaching end of life</div>
+          <div className="text-2xs font-mono uppercase tracking-[0.08em] text-text-muted mb-2">Replacement horizons â€” releases approaching end of life</div>
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
             {bands.map(band => (
               <Card key={band.title} title={band.title} subtitle={band.rows.length ? `${band.rows.length} host${band.rows.length === 1 ? "" : "s"} in window` : undefined} padding="p-0">
@@ -570,7 +570,7 @@ export default function EolPage() {
                       className="flex items-center justify-between gap-2 px-4 py-2.5 hover:bg-surface-hover">
                       <div className="min-w-0">
                         <div className="mono text-xs font-medium text-text-primary truncate">{r.hostname}</div>
-                        <div className="text-2xs text-text-muted truncate">{r.os} {r.osVersion} • {r.cycle} • EOL {r.eolDate}</div>
+                        <div className="text-2xs text-text-muted truncate">{r.os} {r.osVersion} â€¢ {r.cycle} â€¢ EOL {r.eolDate}</div>
                       </div>
                       <Chip color={band.tone === "danger" ? "danger" : band.tone === "warning" ? "warning" : "default"} variant="soft" size="sm" className="font-mono text-2xs">{r.daysLeft}d left</Chip>
                     </Link>

@@ -369,57 +369,11 @@ html.dark .card {
 
 /* ── Component classes (used with @apply or plain CSS) ── */
 
-/* Sidebar nav item */
-.nav-item {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 7px 12px;
-  border-radius: 6px;
-  font-size: 13px;
-  color: var(--text-sidebar);
-  text-decoration: none;
-  cursor: pointer;
-  border: none;
-  background: transparent;
-  width: 100%;
-  text-align: left;
-}
-.nav-item:hover { background: var(--bg-sidebar-hover); color: var(--text-sidebar-active); }
-.nav-item.active { background: var(--bg-sidebar-hover); color: var(--text-sidebar-active); font-weight: 500; }
-.nav-item.active::before { content: ''; position: absolute; left: 0; top: 4px; bottom: 4px; width: 3px; border-radius: 2px; background: var(--accent); }
-
-/* Table */
-.data-table { width: 100%; border-collapse: collapse; font-size: 12px; }
-.data-table th {
-  text-align: left;
-  padding: 8px 12px;
-  font-family: "JetBrains Mono", monospace;
-  font-size: 10px;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--text-muted);
-  border-bottom: 1px solid var(--border-default);
-  font-weight: 500;
-  white-space: nowrap;
-  position: sticky;
-  top: 0;
-  background: var(--bg-surface);
-  z-index: 1;
-}
-.data-table td { padding: 8px 12px; border-bottom: 1px solid var(--border-default); vertical-align: middle; }
-.data-table tbody tr:hover { background: var(--bg-surface-hover); }
+/* Sidebar nav item — the component uses data-slot="nav-item" + .nav-item-inner;
+   class-based .nav-item rules were removed as dead (never applied). */
 
 /* Recharts tick color */
 .recharts-cartesian-axis-tick-value { fill: var(--text-muted); font-size: 10px; }
-
-/* Fix: audit widgets token bleed — ensure audit/log widgets use var(--bg-surface) not hardcoded slate */
-/* All .audit-widget, .widget, .kpi-card must inherit var tokens; no bg-slate* hardcoded remains after Task 8 */
-.audit-widget, .widget-risk, .widget-kev, .widget-kanban, .widget-evidence {
-  background: var(--bg-surface);
-  border-color: var(--border-default);
-  color: var(--text-primary);
-}
 
 /* ═══ Filter-row alignment (platform-wide) ═══
    HeroUI ships three different field heights: Select trigger renders 38px
@@ -634,17 +588,6 @@ html:not([data-sb="collapsed"]) .icon-when-collapsed { display: none !important;
    (e.g. Logout). Keep the ring for real keyboard focus (browser
    :focus-visible), drop it when the click came from the mouse. */
 .button[data-focus-visible="true"]:not(:focus-visible) {
-  --tw-ring-color: transparent !important;
-}
-
-/* Topbar ghost buttons (Logout): the ghost hover/press fill (--default) is
-   a bright rectangle against the dark topbar — affordance comes from the
-   text brightening instead. */
-.topbar-ghost {
-  --button-bg-hover: transparent !important;
-  --button-bg-pressed: transparent !important;
-}
-.topbar-ghost[data-focus-visible="true"] {
   --tw-ring-color: transparent !important;
 }
 

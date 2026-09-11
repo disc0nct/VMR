@@ -159,7 +159,6 @@ export function MaintenanceCalendar({ policies, blackouts: globalBlackouts }: Pr
                     // For MVP, cell amber if any window in group has blackout that lands on that DOW in next 7 days
                     const upcomingDates: string[] = [];
                     for (const w of ws) {
-                      const nexts = cronNextOccurrences(w, 1);
                       // also check blackouts length: if blackout date corresponds to this dow
                       for (const bd of (w.blackouts||[])) {
                         try { 

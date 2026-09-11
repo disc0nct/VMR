@@ -69,7 +69,11 @@ describe("Task 8 — widgets F11 §22 dashboard hardening", () => {
     expect(txt).toContain("--slate0");
     expect(txt).toContain("--slate1");
     expect(txt).toContain("--vermilion");
-    expect(txt).toContain("audit-widget");
+    // audit-widget/.widget-* rules were dead CSS (no TSX referenced them) and
+    // were removed; the token-bleed regression guard is now the widget source
+    // itself (see "widgets use var(--bg-surface) tokens" above).
+    expect(txt).not.toContain("audit-widget");
+    expect(txt).not.toContain("bg-slate1");
   });
 
   it("tailwind v4 @theme maps legacy palette to vars (config file removed in HeroUI v4 trial)", async () => {

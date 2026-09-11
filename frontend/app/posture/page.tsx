@@ -1,4 +1,4 @@
-"use client";
+﻿"use client";
 // Posture page - the configuration-hardening counterpart of the Findings
 // page: fleet-wide latest-audit findings (Lynis / Apotrope), device scores,
 // and the POSTURE-OWN remediation workflow (proposed -> approved -> applied
@@ -15,8 +15,8 @@ import { Pager } from "../../components/pager";
 import { fmtDateTime, timeAgo } from "../../components/format";
 import { authHeaders } from "../../components/auth";
 import { useRole } from "../../components/rbac";
+import { API } from "../../components/api";
 
-const API = process.env.NEXT_PUBLIC_API || "http://localhost:3001/api/v1";
 
 const OPS = ["SuperAdmin", "TenantAdmin", "Analyst", "Operator"];
 
@@ -421,7 +421,6 @@ export default function PosturePage() {
                   </Table.Header>
                   <Table.Body>
                     {paged.map((f) => {
-                      const active = f.remediation && ["proposed", "approved", "dispatched", "applied", "verify_pending"].includes(f.remediation.status);
                       return (
                         <Table.Row key={f.findingId} id={f.findingId} textValue={`${f.checkId} ${f.hostname}`}>
                           <Table.Cell>{sevChip(f.status)}</Table.Cell>

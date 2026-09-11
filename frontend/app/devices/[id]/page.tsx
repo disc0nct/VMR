@@ -15,10 +15,10 @@ import { humanAction, humanStatus, pickRemediationAction, timeAgo, fmtDateTime, 
 import { authHeaders } from "../../../components/auth";
 import { useRole } from "../../../components/rbac";
 import { ArrowLeft, Camera, Check, ChevronDown, ChevronUp, FilePlus2, FileText, Power, Radar, Undo2, Wrench } from "lucide-react";
+import { API } from "../../../components/api";
 
-const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
 
-const NO_EVIDENCE_MSG = "No evidence recorded yet — run a remediation and verify to generate before/after attestation";
+const NO_EVIDENCE_MSG = "No evidence recorded yet â€” run a remediation and verify to generate before/after attestation";
 
 function hasEvidenceContent(ev: any): boolean {
   if (!ev || typeof ev !== "object") return false;
@@ -34,9 +34,9 @@ function hasEvidenceContent(ev: any): boolean {
 function pkgOf(f: any): string {
   let e: any = f?.evidenceJson;
   if (typeof e === "string") {
-    try { e = JSON.parse(e); } catch { return "—"; }
+    try { e = JSON.parse(e); } catch { return "â€”"; }
   }
-  if (!e || typeof e !== "object") return "—";
+  if (!e || typeof e !== "object") return "â€”";
   if (e.os) {
     const prod = String(e.os.product || "");
     const rel = String(e.os.release || "");
@@ -48,7 +48,7 @@ function pkgOf(f: any): string {
     }
     return "Windows (OS)";
   }
-  return e.pkg ?? e.software?.name ?? e.package ?? "—";
+  return e.pkg ?? e.software?.name ?? e.package ?? "â€”";
 }
 
 function ErrorState({ message, onRetry }: { message: string; onRetry: () => void }) {
@@ -96,7 +96,7 @@ export default function DevicePage() {
   const [findingsQ, setFindingsQ] = useState("");
   const [findingsQInput, setFindingsQInput] = useState("");
   const [findingsTotal, setFindingsTotal] = useState(0);
-  // Full filter bar — SAME controls as the Findings page (KEV, risk, group,
+  // Full filter bar â€” SAME controls as the Findings page (KEV, risk, group,
   // device, severity, FirstSeen window, status tabs, risk slider). Device is
   // locked to this host; everything else filters server-side like /findings.
   const [dSeverity, setDSeverity] = useState("All");
@@ -120,7 +120,7 @@ export default function DevicePage() {
       setDPrevSort({ column: col, dir: String(d.direction) });
     }
   }
-  // Persisted column widths (localStorage) — resizing survives refresh and
+  // Persisted column widths (localStorage) â€” resizing survives refresh and
   // refetch: widths load once at mount and are never reset by data loads.
   const [dColWidths, setDColWidths] = useState<Record<string, number>>(() => {
     try {
@@ -147,7 +147,7 @@ export default function DevicePage() {
   const [excModalOpen, setExcModalOpen] = useState(false);
   // Remediation tasks card is collapsible (long history buries the evidence section)
   const [tasksOpen, setTasksOpen] = useState(false);
-  // Installed software is long too (1.8k+ rows) — collapsible, same pattern
+  // Installed software is long too (1.8k+ rows) â€” collapsible, same pattern
   const [swOpen, setSwOpen] = useState(false);
 
   function setStatusMsg(m: string) {
@@ -161,14 +161,14 @@ export default function DevicePage() {
     setEvError("");
     const done = () => {
       setEvLoadingId(null);
-      // Always scroll to the Evidence section — success OR "no evidence" — so
+      // Always scroll to the Evidence section â€” success OR "no evidence" â€” so
       // the click visibly does something. Mount-time prefetch passes
       // scroll=false so the page doesn't jump on load.
       if (scroll) requestAnimationFrame(() => evidenceRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }));
     };
     try {
       // Server returns 200 + { evidence: null } when nothing was recorded yet
-      // (never remediated) — no 404, no legacy fallback (that route never
+      // (never remediated) â€” no 404, no legacy fallback (that route never
       // existed; the old fallback fetch was pure console noise).
       const res = await fetch(`${API}/reports/evidence/${deviceId}/${f.id}/diff`, { headers: authHeaders() });
       if (res.ok) {
@@ -205,7 +205,7 @@ export default function DevicePage() {
       .then((d) => { if (d) setData(d); })
       .catch(() => { setLoadError("Failed to load device. Check the API and retry."); });
     // Server-side pagination: the device's finding queue can hold thousands of
-    // rows — the unpaginated fetch used to cap at the API's 500-row default and
+    // rows â€” the unpaginated fetch used to cap at the API's 500-row default and
     // the card showed "FINDINGS (500)" while the true count was 4187. limit/
     // offset page the SERVER's filtered set; server `total` is the real count.
     // Every filterable dimension goes over the wire (same params as /findings):
@@ -320,13 +320,13 @@ export default function DevicePage() {
     } catch {}
   }, [data]);
 
-  // Mount-time evidence prefetch — ONLY when evidence can exist: the finding
+  // Mount-time evidence prefetch â€” ONLY when evidence can exist: the finding
   // must be linked to a task that actually reported a result. Otherwise this
   // fires a guaranteed-404 on every page load (console noise, no value).
   const autoEvidenceTried = useRef(false);
   useEffect(() => {
     if (autoEvidenceTried.current || !findings.length) return;
-    if (!tasks.length && !tasksError) return; // tasks still loading — wait
+    if (!tasks.length && !tasksError) return; // tasks still loading â€” wait
     autoEvidenceTried.current = true;
     const withResult = new Set(
       tasks.filter((t: any) => {
@@ -361,7 +361,7 @@ export default function DevicePage() {
       });
       const j = await res.json();
       if (!res.ok) setStatusMsg(`Rescan failed: ${j.error || res.status}`);
-      else setStatusMsg(`Rescan triggered: ${j.message || `${j.scans?.length} scan(s)`} — agent will re-collect and correlate`);
+      else setStatusMsg(`Rescan triggered: ${j.message || `${j.scans?.length} scan(s)`} â€” agent will re-collect and correlate`);
       // refresh through the paginated fetch (keeps server total + page correct)
       setTimeout(() => setReloadKey((k) => k + 1), 1500);
     } catch (e: any) {
@@ -453,14 +453,14 @@ export default function DevicePage() {
       const j = await res.json();
       if (!res.ok) setStatusMsg(`Snapshot failed: ${typeof j.error === "string" ? j.error.slice(0, 80) : res.status}`);
       else {
-        setStatusMsg(`Snapshot task created (${j.task.id}) — approve it in the Remediations queue.`);
+        setStatusMsg(`Snapshot task created (${j.task.id}) â€” approve it in the Remediations queue.`);
         fetch(`${API}/remediations?deviceId=${deviceId}`, { headers: authHeaders() })
           .then((r) => r.json())
           .then((d) => setTasks(d.tasks || []))
           .catch(() => { setTasksError("Failed to load remediation tasks."); });
       }
     } catch {
-      setStatusMsg("Network error — couldn't reach the API (is backend on :3001?)");
+      setStatusMsg("Network error â€” couldn't reach the API (is backend on :3001?)");
     }
     setTimeout(() => setStatusMsg(""), 6000);
   }
@@ -478,14 +478,14 @@ export default function DevicePage() {
       const j = await res.json();
       if (!res.ok) setStatusMsg(`Reboot failed: ${typeof j.error === "string" ? j.error.slice(0, 80) : res.status}`);
       else {
-        setStatusMsg(`Reboot task created (${j.task.id}) — approve it in the Remediations queue.`);
+        setStatusMsg(`Reboot task created (${j.task.id}) â€” approve it in the Remediations queue.`);
         fetch(`${API}/remediations?deviceId=${deviceId}`, { headers: authHeaders() })
           .then((r) => r.json())
           .then((d) => setTasks(d.tasks || []))
           .catch(() => { setTasksError("Failed to load remediation tasks."); });
       }
     } catch {
-      setStatusMsg("Network error — couldn't reach the API (is backend on :3001?)");
+      setStatusMsg("Network error â€” couldn't reach the API (is backend on :3001?)");
     }
     setTimeout(() => setStatusMsg(""), 6000);
   }
@@ -495,7 +495,7 @@ export default function DevicePage() {
       <Shell active="/devices">
         <PageHeader title="Device not found" subtitle="No device with this ID" />
         <Content>
-          <ErrorState message={`404 — no device found for ID "${deviceId || "?"}"`} onRetry={() => setReloadKey((k) => k + 1)} />
+          <ErrorState message={`404 â€” no device found for ID "${deviceId || "?"}"`} onRetry={() => setReloadKey((k) => k + 1)} />
         </Content>
       </Shell>
     );
@@ -504,7 +504,7 @@ export default function DevicePage() {
   if (loadError && !data) {
     return (
       <Shell active="/devices">
-        <PageHeader title="Device" subtitle={`Loading ${deviceId}…`} />
+        <PageHeader title="Device" subtitle={`Loading ${deviceId}â€¦`} />
         <Content>
           <ErrorState message={loadError} onRetry={() => setReloadKey((k) => k + 1)} />
         </Content>
@@ -515,9 +515,9 @@ export default function DevicePage() {
   if (!data) {
     return (
       <Shell active="/devices">
-        <PageHeader title="Device" subtitle={`Loading ${deviceId}…`} />
+        <PageHeader title="Device" subtitle={`Loading ${deviceId}â€¦`} />
         <Content>
-          <div className="mono text-sm text-text-muted p-6">Loading device {deviceId}…</div>
+          <div className="mono text-sm text-text-muted p-6">Loading device {deviceId}â€¦</div>
         </Content>
       </Shell>
     );
@@ -531,7 +531,7 @@ export default function DevicePage() {
   // ONE online truth for the whole card (dot + label + chip): prefer the
   // server's heartbeat verdict, else the freshest of heartbeat/lastSeen.
   // (The old code colored the dot by lastSeen but labeled from d.online,
-  // which the detail endpoint never sent — green dot next to "Offline".)
+  // which the detail endpoint never sent â€” green dot next to "Offline".)
   const hbMs = d.lastHeartbeat ? new Date(d.lastHeartbeat).getTime() : 0;
   const seenMs = d.lastSeen ? new Date(d.lastSeen).getTime() : 0;
   const lastActiveMs = Math.max(hbMs, seenMs);
@@ -576,8 +576,8 @@ export default function DevicePage() {
                 <Select.Popover>
                   <ListBox>
                     {remList.map((f: any) => (
-                      <ListBox.Item key={f.id} id={f.id} textValue={(f.vulnerability?.cveId || f.id) + ` · risk ${f.riskScore ?? "—"} · ${f.status || "open"}`}>
-                        {(f.vulnerability?.cveId || f.id) + ` · risk ${f.riskScore ?? "—"} · ${f.status || "open"}`}
+                      <ListBox.Item key={f.id} id={f.id} textValue={(f.vulnerability?.cveId || f.id) + ` Â· risk ${f.riskScore ?? "â€”"} Â· ${f.status || "open"}`}>
+                        {(f.vulnerability?.cveId || f.id) + ` Â· risk ${f.riskScore ?? "â€”"} Â· ${f.status || "open"}`}
                         <ListBox.ItemIndicator />
                       </ListBox.Item>
                     ))}
@@ -647,7 +647,7 @@ export default function DevicePage() {
       <Content>
         {loadError && <div className="mb-3"><ErrorState message={loadError} onRetry={() => setReloadKey((k) => k + 1)} /></div>}
         {/* Pending-reboot signal from the device payload (graceful when the
-            backend doesn't send it — nothing renders). Device detail only. */}
+            backend doesn't send it â€” nothing renders). Device detail only. */}
         {d?.pendingReboot?.flag ? (
           <Alert status="warning">
             <Alert.Indicator />
@@ -655,8 +655,8 @@ export default function DevicePage() {
               <Alert.Title className="text-xs font-semibold">Pending reboot</Alert.Title>
               <Alert.Description className="text-xs">
                 This host reported that a reboot is required
-                {typeof d.pendingReboot.reason === "string" && d.pendingReboot.reason ? ` — ${d.pendingReboot.reason}` : " (for example, staged updates)"}
-                {d.pendingReboot.since && !Number.isNaN(new Date(d.pendingReboot.since).getTime()) ? ` · since ${new Date(d.pendingReboot.since).toLocaleString()}` : ""}.
+                {typeof d.pendingReboot.reason === "string" && d.pendingReboot.reason ? ` â€” ${d.pendingReboot.reason}` : " (for example, staged updates)"}
+                {d.pendingReboot.since && !Number.isNaN(new Date(d.pendingReboot.since).getTime()) ? ` Â· since ${new Date(d.pendingReboot.since).toLocaleString()}` : ""}.
                 Schedule one with the Reboot action above.
               </Alert.Description>
             </Alert.Content>
@@ -664,7 +664,7 @@ export default function DevicePage() {
         ) : null}
         {/* Hotfix-coverage plausibility (backend heuristic): a Windows host
             reporting very few KB rows against many open OS findings means the
-            collector is missing cumulative updates — treat patch state with
+            collector is missing cumulative updates â€” treat patch state with
             suspicion. Renders nothing when the backend sends no field. */}
         {d?.hotfixCoverage?.implausible ? (
           <Alert status="warning">
@@ -673,7 +673,7 @@ export default function DevicePage() {
               <Alert.Title className="text-xs font-semibold">Hotfix inventory looks incomplete</Alert.Title>
               <Alert.Description className="text-xs">
                 {d.hotfixCoverage.reason || "Only a few KB hotfixes were reported for this Windows host."}
-                {" "}Findings may overstate real exposure — check the agent's hotfix collector.
+                {" "}Findings may overstate real exposure â€” check the agent&apos;s hotfix collector.
               </Alert.Description>
             </Alert.Content>
           </Alert>
@@ -714,17 +714,17 @@ export default function DevicePage() {
           </dl>
           <div className="mono text-2xs text-text-muted mt-2 pt-2 border-t border-[var(--border-default)] flex flex-wrap gap-x-4 gap-y-1">
             <span>Device ID: {d.id}</span>
-            <span>TLS fingerprint: {d.certFingerprint ? shortHash(d.certFingerprint) : "—"}</span>
+            <span>TLS fingerprint: {d.certFingerprint ? shortHash(d.certFingerprint) : "â€”"}</span>
           </div>
         </Card>
 
-        {/* Lifecycle card — human sentences, not raw field dumps */}
+        {/* Lifecycle card â€” human sentences, not raw field dumps */}
         <Card
           title="Vendor support"
           subtitle="How long this operating system still receives security updates"
           actions={
             <Link href={`/eol?state=${encodeURIComponent(d.lifecycle?.state || "unknown")}`} className="mono text-xs text-accent hover:underline">
-              Open Lifecycle page →
+              Open Lifecycle page â†’
             </Link>
           }
         >
@@ -732,11 +732,11 @@ export default function DevicePage() {
             <EolStateBadge state={d.lifecycle?.state} />
             <span className="text-sm text-text-secondary">
               {EOL_DATE_STATES.includes(d.lifecycle?.state) && eolDateFromDaysSince(d.lifecycle?.daysSinceEol)
-                ? <>Standard support ended <strong>{eolDateFromDaysSince(d.lifecycle?.daysSinceEol)}</strong> — about {d.lifecycle?.daysSinceEol} days ago. Security fixes now arrive only through paid extended support.</>
+                ? <>Standard support ended <strong>{eolDateFromDaysSince(d.lifecycle?.daysSinceEol)}</strong> â€” about {d.lifecycle?.daysSinceEol} days ago. Security fixes now arrive only through paid extended support.</>
                 : d.lifecycle?.state === "approaching_eol"
-                  ? "Approaching end of life — plan the upgrade now; see the Lifecycle page for exact dates."
+                  ? "Approaching end of life â€” plan the upgrade now; see the Lifecycle page for exact dates."
                   : d.lifecycle?.state === "supported"
-                    ? "Fully supported by the vendor — receiving regular security updates."
+                    ? "Fully supported by the vendor â€” receiving regular security updates."
                     : "Support status could not be determined for this operating system."}
             </span>
           </div>
@@ -765,7 +765,7 @@ export default function DevicePage() {
                 <Tooltip.Content>Requires Operator+ to request an EOL exception</Tooltip.Content>
               </Tooltip>
             )}
-            {/* Link moved to the card corner (actions) — see above. */}
+            {/* Link moved to the card corner (actions) â€” see above. */}
           </div>
         </Card>
         </div>
@@ -778,7 +778,7 @@ export default function DevicePage() {
           subtitle="Configuration hardening audit - read-only (Lynis on Linux, Apotrope on Windows)"
           actions={
             <div className="flex items-center gap-2">
-              <Link href="/posture" className="mono text-xs text-accent hover:underline">Open Posture page →</Link>
+              <Link href="/posture" className="mono text-xs text-accent hover:underline">Open Posture page â†’</Link>
               <Button variant="secondary" disabled={postureBusy} onClick={runPostureAudit}>
                 <Radar size={14} className="shrink-0" />{postureBusy ? "Requested..." : "Run audit now"}
               </Button>
@@ -801,11 +801,11 @@ export default function DevicePage() {
                     F: { color: "danger", label: "Critical" },
                   };
                   const m = meta[String(posture.grade || "").toUpperCase()] || { color: "default" as const, label: "ungraded" };
-                  return <Chip color={m.color} variant="soft">{posture.grade || "?"} · {m.label}</Chip>;
+                  return <Chip color={m.color} variant="soft">{posture.grade || "?"} Â· {m.label}</Chip>;
                 })()}
                 <div className="text-xs text-text-secondary space-y-0.5">
-                  <div>{posture.tool === "lynis" ? "Lynis" : posture.tool === "apotrope" ? "Apotrope" : "Auditor"} {posture.toolVersion || ""}{posture.createdAt ? ` · ${fmtDateTime(posture.createdAt)}` : ""}</div>
-                  <div>{posture.failedCount ?? 0} failed · {posture.warnedCount ?? 0} warnings · {posture.passedCount ?? 0} passed</div>
+                  <div>{posture.tool === "lynis" ? "Lynis" : posture.tool === "apotrope" ? "Apotrope" : "Auditor"} {posture.toolVersion || ""}{posture.createdAt ? ` Â· ${fmtDateTime(posture.createdAt)}` : ""}</div>
+                  <div>{posture.failedCount ?? 0} failed Â· {posture.warnedCount ?? 0} warnings Â· {posture.passedCount ?? 0} passed</div>
                 </div>
               </div>
               {posture.findings?.length ? (
@@ -816,8 +816,8 @@ export default function DevicePage() {
                         <Chip color={f.status === "fail" ? "danger" : "warning"} variant="soft" size="sm" className="shrink-0 uppercase">{f.status === "fail" ? "fail" : "warn"}</Chip>
                         <div className="min-w-0">
                           <span className="mono text-text-muted">{f.checkId}</span>
-                          {f.cisId ? <span className="mono text-text-muted"> · CIS {f.cisId}</span> : null}
-                          <span className="text-text-secondary"> — {f.title || f.detail || "check reported a weakness"}</span>
+                          {f.cisId ? <span className="mono text-text-muted"> Â· CIS {f.cisId}</span> : null}
+                          <span className="text-text-secondary"> â€” {f.title || f.detail || "check reported a weakness"}</span>
                           {f.suggestion && f.suggestion !== "-" ? <div className="text-text-muted mt-0.5">Fix: {f.suggestion}</div> : null}
                         </div>
                       </li>
@@ -830,7 +830,7 @@ export default function DevicePage() {
             </div>
           ) : (
             <p className="text-xs text-text-muted">
-              No posture audit yet. Run one now — the agent provisions Lynis (Linux) or Apotrope (Windows) from this server, runs it read-only, and reports the score here.
+              No posture audit yet. Run one now â€” the agent provisions Lynis (Linux) or Apotrope (Windows) from this server, runs it read-only, and reports the score here.
               {" "}Apotrope requires Windows 10 21H2+; older Windows builds report an explicit skip instead of an audit.
             </p>
           )}
@@ -840,18 +840,18 @@ export default function DevicePage() {
             room as the Findings page (it was squeezed into a half-width
             column before). Installed software follows below. */}
         <div className="space-y-5">
-          <Card title={`Findings (${findingsTotal.toLocaleString()})`} subtitle="Vulnerabilities detected on this host — same layout as the Findings page">
+          <Card title={`Findings (${findingsTotal.toLocaleString()})`} subtitle="Vulnerabilities detected on this host â€” same layout as the Findings page">
             {/* Search + pagination run SERVER-side: the queue can hold
                 thousands of rows and the old unpaginated fetch capped at the
                 API's 500-row default (card showed the wrong count and only a
                 truncated slice). Search hits cveId/description/aliases. */}
-            {/* Filters — SAME bar as the Findings page (same order, same labels,
+            {/* Filters â€” SAME bar as the Findings page (same order, same labels,
                 same server params), minus the Device dropdown: this card is
                 already scoped to this host. Sort label mirrors the Findings
-                page (KEV first · risk desc · SLA asc). */}
+                page (KEV first Â· risk desc Â· SLA asc). */}
             <div className="flex items-center justify-between gap-3 flex-wrap mb-2">
               <span className="text-xs font-semibold uppercase tracking-wide">Filters</span>
-              <span className="mono text-2xs text-text-muted">KEV first · risk desc · SLA asc</span>
+              <span className="mono text-2xs text-text-muted">KEV first Â· risk desc Â· SLA asc</span>
             </div>
             <div className="vmr-filter-row flex flex-wrap gap-x-4 gap-y-3 items-start mb-2">
               <div className="flex-1 min-w-[180px]">
@@ -907,9 +907,9 @@ export default function DevicePage() {
                   <Select.Popover>
                     <ListBox>
                       <ListBox.Item id="All" textValue="All">All<ListBox.ItemIndicator /></ListBox.Item>
-                      <ListBox.Item id="Critical" textValue="Critical (≥90)">Critical (≥90)<ListBox.ItemIndicator /></ListBox.Item>
-                      <ListBox.Item id="High" textValue="High (70–89)">High (70–89)<ListBox.ItemIndicator /></ListBox.Item>
-                      <ListBox.Item id="Medium" textValue="Medium (40–69)">Medium (40–69)<ListBox.ItemIndicator /></ListBox.Item>
+                      <ListBox.Item id="Critical" textValue="Critical (â‰¥90)">Critical (â‰¥90)<ListBox.ItemIndicator /></ListBox.Item>
+                      <ListBox.Item id="High" textValue="High (70â€“89)">High (70â€“89)<ListBox.ItemIndicator /></ListBox.Item>
+                      <ListBox.Item id="Medium" textValue="Medium (40â€“69)">Medium (40â€“69)<ListBox.ItemIndicator /></ListBox.Item>
                       <ListBox.Item id="Low" textValue="Low (<40)">{"Low (<40)"}<ListBox.ItemIndicator /></ListBox.Item>
                     </ListBox>
                   </Select.Popover>
@@ -1109,12 +1109,12 @@ export default function DevicePage() {
                           </Table.Cell>
                           <Table.Cell>
                             <div className="flex items-center gap-1.5 flex-wrap">
-                              <span className="mono text-xs font-semibold">{f.vulnerability?.cveId ?? "—"}</span>
+                              <span className="mono text-xs font-semibold">{f.vulnerability?.cveId ?? "â€”"}</span>
                               {f.vulnerability?.kev && <Chip color="danger" variant="soft" size="sm">KEV</Chip>}
                             </div>
                           </Table.Cell>
                           <Table.Cell>
-                            <span className="text-xs text-text-secondary line-clamp-2 max-w-[380px] block">{f.vulnerability?.description ?? "—"}</span>
+                            <span className="text-xs text-text-secondary line-clamp-2 max-w-[380px] block">{f.vulnerability?.description ?? "â€”"}</span>
                           </Table.Cell>
                           <Table.Cell>
                             <span className="mono text-xs">{f.riskScore}</span>
@@ -1129,7 +1129,7 @@ export default function DevicePage() {
                             </Chip>
                           </Table.Cell>
                           <Table.Cell>
-                            <span className="mono text-xs">{f.slaDue ? new Date(f.slaDue).toLocaleDateString() : "—"}</span>
+                            <span className="mono text-xs">{f.slaDue ? new Date(f.slaDue).toLocaleDateString() : "â€”"}</span>
                           </Table.Cell>
                           <Table.Cell>
                             <div className="flex items-center gap-1">
@@ -1174,7 +1174,7 @@ export default function DevicePage() {
                 onPageSize={(s) => { setFindingsPageSize(s); setFindingsPage(1); }}
               />
               <div className="mono text-[11px] text-text-muted pt-1">
-                Sorted KEV-first, risk desc — <Link href={`/findings?deviceId=${deviceId}`} className="text-accent hover:underline">view all in Findings</Link>
+                Sorted KEV-first, risk desc â€” <Link href={`/findings?deviceId=${deviceId}`} className="text-accent hover:underline">view all in Findings</Link>
               </div>
             </div>
           </Card>
@@ -1193,13 +1193,13 @@ export default function DevicePage() {
               {sw.map((s: any, i: number) => {
                 // "Scanner says patched": this package is installed but the
                 // host's trivy run reported it clean (Ubuntu backports) or it
-                // carries only resolved findings — no re-flagging needed.
+                // carries only resolved findings â€” no re-flagging needed.
                 const patched = (data.scannerPatchedNames || []).includes(String(s.name).toLowerCase());
                 return (
                 <div key={i} className="py-1.5 flex justify-between">
                   <span>
                     {s.name} {s.version}
-                    {patched && <span className="ml-1.5 text-2xs px-1 rounded bg-teal-500/10 text-teal-600 dark:text-teal-400 border border-teal-500/30" title="Installed, but the host scanner reported it clean (distro backport) or its findings were resolved — no action needed">scanner: patched</span>}
+                    {patched && <span className="ml-1.5 text-2xs px-1 rounded bg-teal-500/10 text-teal-600 dark:text-teal-400 border border-teal-500/30" title="Installed, but the host scanner reported it clean (distro backport) or its findings were resolved â€” no action needed">scanner: patched</span>}
                   </span>
                   <span className="text-text-muted truncate ml-2">
                     {s.cpe || ""}
@@ -1215,7 +1215,7 @@ export default function DevicePage() {
 
         <Card
           title={`Remediation tasks (${tasks.length})`}
-          subtitle="Remediation actions dispatched to this host — approve in the Remediations queue, verify after execution"
+          subtitle="Remediation actions dispatched to this host â€” approve in the Remediations queue, verify after execution"
           actions={
             <Button variant="ghost" size="sm" onClick={() => setTasksOpen((v) => !v)}>
               {tasksOpen ? <>Hide <ChevronUp size={14} className="shrink-0" /></> : <>Show all <ChevronDown size={14} className="shrink-0" /></>}
@@ -1271,7 +1271,7 @@ export default function DevicePage() {
                           {t.status === "scheduled" && !d?.online && d?.lastHeartbeat && t.createdAt && new Date(d.lastHeartbeat).getTime() < new Date(t.createdAt).getTime() && (
                             <Tooltip>
                               <Tooltip.Trigger><span className="ml-1 text-2xs text-text-muted underline decoration-dotted">delivery pending</span></Tooltip.Trigger>
-                              <Tooltip.Content>Agent offline since {new Date(d.lastHeartbeat).toLocaleString()} — the task dispatches when the agent checks in</Tooltip.Content>
+                              <Tooltip.Content>Agent offline since {new Date(d.lastHeartbeat).toLocaleString()} â€” the task dispatches when the agent checks in</Tooltip.Content>
                             </Tooltip>
                           )}
                         </Table.Cell>
@@ -1288,8 +1288,8 @@ export default function DevicePage() {
         </Card>
 
         <div ref={evidenceRef} id="evidence" className="scroll-mt-4">
-          <h3 className="text-sm font-semibold mb-2">Evidence{evFor ? <span className="text-text-muted font-normal"> — {evFor}</span> : null}</h3>
-          {evLoadingId && <div className="mono text-xs text-text-muted mb-2">Loading evidence…</div>}
+          <h3 className="text-sm font-semibold mb-2">Evidence{evFor ? <span className="text-text-muted font-normal"> â€” {evFor}</span> : null}</h3>
+          {evLoadingId && <div className="mono text-xs text-text-muted mb-2">Loading evidenceâ€¦</div>}
           {evError && <div className="mono text-xs text-text-secondary border border-[var(--border-default)] bg-[var(--bg-code)] rounded px-2 py-1.5 mb-2">{evError}</div>}
           <EvidenceDiff
             prePath={evidence?.preHash || evidence?.prePath}
@@ -1299,7 +1299,7 @@ export default function DevicePage() {
             attestationSig={evidence?.attestationSig || evidence?.attestation}
             hashValid={evidence?.verified ?? evidence?.hashValid}
           />
-          {!evidence && !evError && <div className="mono text-xs text-text-muted mt-2">Select a finding “View evidence” or run verify to populate evidence diff. Fetched via GET /reports/evidence/:device/:finding/diff</div>}
+          {!evidence && !evError && <div className="mono text-xs text-text-muted mt-2">Select a finding â€œView evidenceâ€ or run verify to populate evidence diff. Fetched via GET /reports/evidence/:device/:finding/diff</div>}
         </div>
       </Content>
       {/* Rollback reason modal (audited) */}
@@ -1328,7 +1328,7 @@ export default function DevicePage() {
           </Modal.Dialog>
         </Modal.Container>
       </Modal.Backdrop>
-      {/* Reboot confirm modal — a reboot is disruptive, never one click */}
+      {/* Reboot confirm modal â€” a reboot is disruptive, never one click */}
       <Modal.Backdrop isOpen={rebootOpen} onOpenChange={(open) => { if (!open) setRebootOpen(false); }}>
         <Modal.Container>
           <Modal.Dialog aria-label="Reboot host" className="sm:max-w-md">
@@ -1340,7 +1340,7 @@ export default function DevicePage() {
               <div className="space-y-3">
                 <p className="text-xs text-text-secondary">The agent schedules a controlled reboot after the grace period. Unsaved work on the host will be lost.</p>
                 <div>
-                  <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Grace period (seconds, 0–3600)</label>
+                  <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Grace period (seconds, 0â€“3600)</label>
                   <TextField value={rebootDelay} onChange={setRebootDelay} className="w-full">
                     <Input
                       placeholder="60"
@@ -1376,9 +1376,9 @@ export default function DevicePage() {
           onDone={(exception: any) => {
             setExcModalOpen(false);
             if (exception?.active) {
-              setStatusMsg(`Exception recorded — it is active until ${exception.expiresAt ? new Date(exception.expiresAt).toLocaleDateString() : "—"}.`);
+              setStatusMsg(`Exception recorded â€” it is active until ${exception.expiresAt ? new Date(exception.expiresAt).toLocaleDateString() : "â€”"}.`);
             } else {
-              setStatusMsg("Exception recorded — a second approver must confirm it before it takes effect.");
+              setStatusMsg("Exception recorded â€” a second approver must confirm it before it takes effect.");
             }
             setReloadKey((k) => k + 1); // re-fetch device payload to pick up lifecycle.exception
           }}

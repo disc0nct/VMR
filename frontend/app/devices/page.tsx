@@ -12,9 +12,9 @@ import { Pager } from "../../components/pager";
 import { EnrollWizard } from "../../components/enroll-wizard";
 import { DeleteDeviceButton } from "../../components/delete-device";
 import { useRole } from "../../components/rbac";
-import { RefreshCw, UserPlus, X } from "lucide-react";
+import { UserPlus, X } from "lucide-react";
+import { API } from "../../components/api";
 
-const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
 
 function ErrorState({ message, onRetry }: { message: string; onRetry: () => void }) {
   return (
@@ -36,8 +36,8 @@ function normalizeTier(raw: string): string {
 }
 
 // Module-level (stable identity): applies ?q&status&os&tier on mount AND on
-// same-route query changes — the findings page ?deviceId= pattern. Must live
-// outside the page component — a nested component would remount every render
+// same-route query changes â€” the findings page ?deviceId= pattern. Must live
+// outside the page component â€” a nested component would remount every render
 // and stomp user edits.
 function QueryReader({ onParams }: { onParams: (p: URLSearchParams) => void }) {
   const sp = useSearchParams();
@@ -121,7 +121,7 @@ export default function DevicesPage() {
     setSortDescriptor((prev) => (prev && prev.column === d.column && prev.direction === "descending" ? undefined : d));
   }
   // Deep links from dashboard OS-mix donut / tier bars / findings queue:
-  // /devices?q=wks&status=online&os=Linux&tier=T4 — applied on mount AND on
+  // /devices?q=wks&status=online&os=Linux&tier=T4 â€” applied on mount AND on
   // same-route query changes via QueryReader below (a mount-only
   // location.search read misses client-side navigation / back-forward).
   const [osFilter, setOsFilter] = useState("");
@@ -138,7 +138,7 @@ export default function DevicesPage() {
     if (p.get("tier") != null && p.get("tier") !== "") setTierFilter((prev) => (prev === parsed.tier ? prev : parsed.tier));
   }, []);
   // (QueryReader below, module-level, applies URL params incl. same-route navs.)
-  // Server-side q (hostname/group/os — see inventory routes): debounced so
+  // Server-side q (hostname/group/os â€” see inventory routes): debounced so
   // typing doesn't fan out a request per keystroke; empty string = all hosts.
   const [serverQ, setServerQ] = useState("");
   useEffect(() => {
@@ -167,8 +167,8 @@ export default function DevicesPage() {
     return () => clearTimeout(t);
   });
   // Keep the URL ?q= in sync with the search box (findings ?deviceId= mirrors
-  // URL→box; devices also writes box→URL so deep-links stay shareable).
-  // replaceState doesn't notify useSearchParams — no apply loop.
+  // URLâ†’box; devices also writes boxâ†’URL so deep-links stay shareable).
+  // replaceState doesn't notify useSearchParams â€” no apply loop.
   const syncQRef = useRef(false);
   useEffect(() => {
     if (!syncQRef.current) { syncQRef.current = true; return; }
@@ -288,7 +288,7 @@ export default function DevicesPage() {
                   <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Search hosts</Label>
                   <SearchField.Group>
                     <SearchField.SearchIcon />
-                    <SearchField.Input placeholder="Hostname, group, or OS…" className="mono text-xs" />
+                    <SearchField.Input placeholder="Hostname, group, or OSâ€¦" className="mono text-xs" />
                     <SearchField.ClearButton />
                   </SearchField.Group>
                 </SearchField>
@@ -296,9 +296,9 @@ export default function DevicesPage() {
               {(osFilter || tierFilter || statusFilter) && (
                 <div className="flex items-center gap-2 mono text-xs">
                   <span className="text-text-muted">Filtered by:</span>
-                  {osFilter && <Tooltip><Tooltip.Trigger><Button variant="ghost" size="sm" className="h-6 rounded px-2 py-0.5 bg-[var(--bg-code)] border border-[var(--border-default)] text-text-primary hover:border-vermilion" onClick={() => setOsFilter("")}>{osFilter} ✕</Button></Tooltip.Trigger><Tooltip.Content>Clear OS filter</Tooltip.Content></Tooltip>}
-                  {tierFilter && <Tooltip><Tooltip.Trigger><Button variant="ghost" size="sm" className="h-6 rounded px-2 py-0.5 bg-[var(--bg-code)] border border-[var(--border-default)] text-text-primary hover:border-vermilion" onClick={() => setTierFilter("")}>{tierFilter} ✕</Button></Tooltip.Trigger><Tooltip.Content>Clear tier filter</Tooltip.Content></Tooltip>}
-                  {statusFilter && <Tooltip><Tooltip.Trigger><Button variant="ghost" size="sm" className="h-6 rounded px-2 py-0.5 bg-[var(--bg-code)] border border-[var(--border-default)] text-text-primary hover:border-vermilion" onClick={() => setStatusFilter("")}>{statusFilter} ✕</Button></Tooltip.Trigger><Tooltip.Content>Clear status filter (?status=online|offline)</Tooltip.Content></Tooltip>}
+                  {osFilter && <Tooltip><Tooltip.Trigger><Button variant="ghost" size="sm" className="h-6 rounded px-2 py-0.5 bg-[var(--bg-code)] border border-[var(--border-default)] text-text-primary hover:border-vermilion" onClick={() => setOsFilter("")}>{osFilter} âœ•</Button></Tooltip.Trigger><Tooltip.Content>Clear OS filter</Tooltip.Content></Tooltip>}
+                  {tierFilter && <Tooltip><Tooltip.Trigger><Button variant="ghost" size="sm" className="h-6 rounded px-2 py-0.5 bg-[var(--bg-code)] border border-[var(--border-default)] text-text-primary hover:border-vermilion" onClick={() => setTierFilter("")}>{tierFilter} âœ•</Button></Tooltip.Trigger><Tooltip.Content>Clear tier filter</Tooltip.Content></Tooltip>}
+                  {statusFilter && <Tooltip><Tooltip.Trigger><Button variant="ghost" size="sm" className="h-6 rounded px-2 py-0.5 bg-[var(--bg-code)] border border-[var(--border-default)] text-text-primary hover:border-vermilion" onClick={() => setStatusFilter("")}>{statusFilter} âœ•</Button></Tooltip.Trigger><Tooltip.Content>Clear status filter (?status=online|offline)</Tooltip.Content></Tooltip>}
                   <span className="text-text-muted">{filtered.length} of {devices.length} hosts</span>
                 </div>
               )}
@@ -355,10 +355,10 @@ export default function DevicesPage() {
                         <Table.Cell>{d.online ? <Chip color="success" variant="soft" size="sm">Online</Chip> : <Chip color="danger" variant="soft" size="sm">Offline</Chip>}</Table.Cell>
                         <Table.Cell><Link href={`/devices/${d.id}`} className="text-accent hover:underline mono font-medium whitespace-nowrap">{d.hostname}</Link></Table.Cell>
                         <Table.Cell><span className="text-text-secondary">{prettyOs(d.os, d.osVersion)}</span></Table.Cell>
-                        <Table.Cell>{d.group && d.group !== "default" ? <Chip color="default" variant="soft" size="sm">{d.group}</Chip> : <span className="mono text-2xs text-text-muted">{d.group || "—"}</span>}</Table.Cell>
+                        <Table.Cell>{d.group && d.group !== "default" ? <Chip color="default" variant="soft" size="sm">{d.group}</Chip> : <span className="mono text-2xs text-text-muted">{d.group || "â€”"}</span>}</Table.Cell>
                         <Table.Cell>{d.criticality >= 4 ? <Chip color="danger" variant="soft" size="sm">T{d.criticality}</Chip> : <Chip color="default" variant="soft" size="sm">T{d.criticality}</Chip>}</Table.Cell>
-                        <Table.Cell>{d.certFingerprint ? <Chip color="success" variant="soft" size="sm">✓ {String(d.certFingerprint).slice(0, 12)}…</Chip> : <span className="text-text-muted text-2xs">none</span>}</Table.Cell>
-                        <Table.Cell><span className="text-text-muted text-2xs whitespace-nowrap">{d.lastSeen ? new Date(d.lastSeen).toLocaleString() : "—"}</span></Table.Cell>
+                        <Table.Cell>{d.certFingerprint ? <Chip color="success" variant="soft" size="sm">âœ“ {String(d.certFingerprint).slice(0, 12)}â€¦</Chip> : <span className="text-text-muted text-2xs">none</span>}</Table.Cell>
+                        <Table.Cell><span className="text-text-muted text-2xs whitespace-nowrap">{d.lastSeen ? new Date(d.lastSeen).toLocaleString() : "â€”"}</span></Table.Cell>
                         {canDelete && (
                           <Table.Cell>
                             <DeleteDeviceButton deviceId={d.id} hostname={d.hostname} online={d.online} compact onDeleted={() => refresh()} />
