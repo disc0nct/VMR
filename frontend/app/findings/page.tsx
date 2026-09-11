@@ -1153,8 +1153,11 @@ export default function FindingsPage() {  const auth = useAuth();
             <>
               {/* Table toolbar: bulk actions (when rows are checked) + view
                   toggle (grouped sponsors expandable package rows; all lists
-                  every finding — faster when a group holds thousands). */}
-              <div className="flex flex-wrap items-center gap-2 px-3 py-2">
+                  every finding — faster when a group holds thousands).
+                  px-4 matches the table columns' padding-inline
+                  (calc(var(--spacing) * 4)) so the toolbar edges align
+                  with the table content. */}
+              <div className="flex flex-wrap items-center gap-2 px-4 py-2">
               {checked.size > 0 && (
                 <>
                   <span className="mono text-2xs text-text-primary font-medium">{checked.size} selected</span>
@@ -1187,8 +1190,8 @@ export default function FindingsPage() {  const auth = useAuth();
                     selectedKey={view}
                     onSelectionChange={(k) => setViewPersisted(String(k) === "flat" ? "flat" : "grouped")}
                   >
-                    <Tabs.ListContainer className="findings-view-tabs rounded-full overflow-hidden bg-transparent">
-                    <Tabs.List aria-label="Table view" className="rounded-full bg-transparent">
+                    <Tabs.ListContainer>
+                    <Tabs.List aria-label="Table view">
                         <Tabs.Tab id="grouped" className="mono text-xs whitespace-nowrap">
                           Grouped
                           <Tabs.Indicator />
