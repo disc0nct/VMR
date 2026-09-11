@@ -10,6 +10,8 @@ export type ErrorCode =
   | 'VALIDATION'
   | 'INVALID_PKG'
   | 'KB_NOT_CATALOGUED'
+  | 'MANAGER_MISSING'
+  | 'PACKAGE_NOT_MIRRORED'
   | 'AUTH_REQUIRED'
   | 'FORBIDDEN'
   | 'NOT_FOUND'
@@ -31,6 +33,8 @@ export class VmrError extends Error {
     VALIDATION: 400,
     INVALID_PKG: 400,
     KB_NOT_CATALOGUED: 409,
+    MANAGER_MISSING: 409,
+    PACKAGE_NOT_MIRRORED: 404,
     AUTH_REQUIRED: 401,
     FORBIDDEN: 403,
     NOT_FOUND: 404,
