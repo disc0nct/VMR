@@ -760,3 +760,10 @@ html:not([data-sb="collapsed"]) .icon-when-collapsed { display: none !important;
 .table__header .table__column:last-child .table__column-resizer {
   display: none;
 }
+
+/* Grouped/All view tabs (Findings page): drop the HeroUI default padding
+   (padding: var(--spacing) / padding-inline: calc(var(--spacing) * 3)) so
+   the tabs align with the table cell padding instead of floating inset. */
+.findings-view-tabs, .findings-view-tabs .tabs__list {
+  padding: 0;
+}
