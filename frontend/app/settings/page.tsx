@@ -569,7 +569,7 @@ export default function SettingsPage() {
                   <div className="text-xs text-text-muted">Loading mirror state…</div>
                 ) : (
                   <div className="space-y-2">
-                    {[["winget", managers?.winget], ["choco", managers?.choco]].map(([name, m]: any[]) => (
+                    {[["winget", managers?.winget], ["choco", managers?.choco], ["choco-legacy", managers?.chocoLegacy]].map(([name, m]: any[]) => (
                       <div key={name} className="flex items-center justify-between gap-2 flex-wrap">
                         <span className="text-xs text-text-primary mono">{name} <span className="text-text-muted">{m?.version || ""}</span></span>
                         {m ? (
