@@ -179,7 +179,7 @@ func TestResultManagerFactsUseWellKnownFallback(t *testing.T) {
 func TestChocoKindForHost(t *testing.T) {
 	// Live E2E: choco 2.x requires .NET 4.8; provisioning it onto a .NET 4.6
 	// box (Win10 1507) chains into a failing NDP48 retry loop + ~11GB of
-	// C:\ hex-dir churn. Legacy 1.1.0 runs on .NET 4.x.
+	// C:\ hex-dir churn. Legacy 1.4.7 runs on .NET 4.x.
 	if got := chocoKindForHost(true, false); got != "choco-legacy" {
 		t.Fatalf("legacy mirrored + no .NET 4.8 must pick choco-legacy, got %q", got)
 	}

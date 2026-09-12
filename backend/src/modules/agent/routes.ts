@@ -656,7 +656,7 @@ agentRouter.get('/posture/apotrope', (_req, res) => {
 //   {
 //     "winget": { "version": "1.8.0", "file": "winget-1.8.0.msixbundle" },
 //     "choco":  { "version": "2.2.2", "file": "chocolatey-2.2.2.nupkg" },
-//     "chocoLegacy": { "version": "1.1.0", "file": "chocolatey.1.1.0.nupkg" }
+//     "chocoLegacy": { "version": "1.4.7", "file": "chocolatey.1.4.7.nupkg" }
 //   }
 // R2: choco 2.x requires .NET 4.8 — .NET-floor hosts (Win10 1507, .NET 4.6)
 // get the legacy 1.x build instead (runs on .NET 4.x). Served under kind

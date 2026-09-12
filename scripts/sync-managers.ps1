@@ -5,12 +5,12 @@
 #   - Chocolatey (all Windows builds incl. 1507/Win7) - nupkg from community feed
 #   - Chocolatey legacy 1.x (.NET 4.x floor hosts: Win10 1507, .NET 4.6) -
 #     choco 2.x requires .NET 4.8 and chains into a failing NDP48 retry loop
-#     there (live E2E); legacy 1.1.0 runs on .NET 4.x and is PINNED on purpose
+#     there (live E2E); legacy 1.4.7 runs on .NET 4.x and is PINNED on purpose
 #     (resolving "latest" would re-admit 2.x).
 #
-# Usage:  powershell -File scripts\sync-managers.ps1 [-WingetVersion 1.8.0] [-ChocoVersion 2.2.2] [-ChocoLegacyVersion 1.1.0]
+# Usage:  powershell -File scripts\sync-managers.ps1 [-WingetVersion 1.8.0] [-ChocoVersion 2.2.2] [-ChocoLegacyVersion 1.4.7]
 #         (omit a version to use the latest release; ChocoLegacyVersion defaults
-#         to the pinned 1.1.0 - pass "" to skip staging legacy entirely)
+#         to the pinned 1.4.7 - pass "" to skip staging legacy entirely)
 #
 # Layout produced (served by GET /agent/managers/manifest|winget|choco|choco-legacy):
 #   agent/dist/managers/winget-<ver>.msixbundle
@@ -21,7 +21,7 @@
 param(
   [string]$WingetVersion = "",
   [string]$ChocoVersion = "",
-  [string]$ChocoLegacyVersion = "1.1.0"
+  [string]$ChocoLegacyVersion = "1.4.7"
 )
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
@@ -93,7 +93,7 @@ if ($chocoLen -lt 100000) { throw "chocolatey nupkg suspiciously small ($chocoLe
 Write-Host "  staged $chocoFile ($chocoLen bytes)"
 
 # 2b. Chocolatey legacy 1.x (.NET 4.x floor): versioned community feed URL,
-# pinned to 1.1.0 by default (see header). Skipped when -ChocoLegacyVersion "".
+# pinned to 1.4.7 by default (see header). Skipped when -ChocoLegacyVersion "".
 $legacyFile = $null
 $legacyVersionOut = $null
 if ($ChocoLegacyVersion -and $ChocoLegacyVersion.Trim()) {
