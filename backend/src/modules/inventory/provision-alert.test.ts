@@ -28,6 +28,7 @@ async function createDevice(hostname: string) {
 
 async function cleanupDevice(deviceId: string) {
   try { await prisma.agent.deleteMany({ where: { deviceId } }); } catch {}
+  try { await (prisma as any).auditEvent.deleteMany({ where: { targetId: deviceId } }); } catch {}
   try { await prisma.device.delete({ where: { id: deviceId } }); } catch {}
 }
 
@@ -51,6 +52,8 @@ describe("heartbeat provision-failure alerting", () => {
   it("counts failures without firing below threshold", async () => {
     if (!(await isDbAvailable())) return;
     const dev = await createDevice('prov-count-' + uid());
+    const stub: any = { id: 'wh_provc_' + uid(), url: 'https://siem.local/prov', event: FAIL_EVT, enabled: true };
+    webhooks.push(stub);
     const since = new Date().toISOString();
     try {
       for (let i = 0; i < PROVISION_FAIL_ALERT_AFTER - 1; i++) {
@@ -60,8 +63,12 @@ describe("heartbeat provision-failure alerting", () => {
       const a = await agentRow(dev.id);
       expect(a.provisionFailCount).toBe(PROVISION_FAIL_ALERT_AFTER - 1);
       expect(a.lastProvisionFailKind).toBe('choco-legacy');
-      expect(eventCount(FAIL_EVT, since)).toBe(0);
-    } finally { await cleanupDevice(dev.id); }
+      expect(eventCount(FAIL_EVT, since, stub.url)).toBe(0);
+    } finally {
+      const ix = webhooks.findIndex((w: any) => w.id === stub.id);
+      if (ix >= 0) webhooks.splice(ix, 1);
+      await cleanupDevice(dev.id);
+    }
   });
 
   it("fires exactly once at threshold, then stays quiet on further failures", async () => {

@@ -22,11 +22,15 @@ export interface StreakResult extends ProvisionStreak {
   fireFailed: boolean;
   fireRecovered: boolean;
 }
-
-export function evaluateProvisionStreak(prev: ProvisionStreak, report: ProvisionReport): StreakResult {  const count = Math.max(0, Math.floor(prev.count) || 0);
+export function evaluateProvisionStreak(prev: ProvisionStreak, report: ProvisionReport): StreakResult {
+  const count = Math.max(0, Math.floor(prev.count) || 0);
   const kind = typeof report.kind === 'string' && report.kind ? report.kind.slice(0, 64) : '';
   if (!kind) return { count, kind: prev.kind, fireFailed: false, fireRecovered: false };
   if (report.ok) {
+    // Any-kind success recovers: the agent reports ok for the kind it just
+    // verified, and a healed host must not keep a stale chip. If the old
+    // kind is still failing, its next failure rebuilds the streak and
+    // re-fires — self-correcting, never stuck.
     if (count > 0) return { count: 0, kind: prev.kind, fireFailed: false, fireRecovered: true };
     return { count: 0, kind: prev.kind, fireFailed: false, fireRecovered: false };
   }
@@ -34,7 +38,7 @@ export function evaluateProvisionStreak(prev: ProvisionStreak, report: Provision
     return { count: 1, kind, fireFailed: false, fireRecovered: false };
   }
   const next = count + 1;
-  return { count: next, kind: kind || prev.kind, fireFailed: next === PROVISION_FAIL_ALERT_AFTER, fireRecovered: false };
+  return { count: next, kind, fireFailed: next === PROVISION_FAIL_ALERT_AFTER, fireRecovered: false };
 }
 
 export interface ParsedProvision {

@@ -1728,16 +1728,19 @@ inventoryRouter.post('/:id/heartbeat', async (req, res) => {
     try {
       const prov = parseProvisionBlock((req.body as any)?.provision);
       if (prov) {
-        const fresh: any = await prisma.agent.findUnique({ where: { deviceId: req.params.id } });
+        // dev.agent is current for streak fields (the beat update above only
+        // touches lastHeartbeat/status/version); re-fetch only for dashboard-
+        // created devices whose Agent row was just upserted.
+        const fresh: any = dev.agent ?? await prisma.agent.findUnique({ where: { deviceId: req.params.id } });
         if (fresh) {
           const prev = { count: fresh.provisionFailCount || 0, kind: fresh.lastProvisionFailKind || null };
           const next = evaluateProvisionStreak(prev, prov);
           if (next.count !== prev.count || (next.kind || null) !== (prev.kind || null)) {
             await prisma.agent.update({ where: { id: fresh.id }, data: {
               provisionFailCount: next.count,
-              lastProvisionFailKind: next.kind,
-              ...(next.count > 0 ? { lastProvisionFailureAt: new Date() } : {}),
-            } as any });
+              lastProvisionFailKind: next.count > 0 ? next.kind : null,
+              lastProvisionFailureAt: next.count > 0 ? new Date() : null,
+            } });
           }
           const base = { deviceId: dev.id, hostname: dev.hostname, kind: next.kind || prov.kind, consecutiveFailures: next.count, at: new Date().toISOString() };
           if (next.fireFailed) {
@@ -1750,7 +1753,7 @@ inventoryRouter.post('/:id/heartbeat', async (req, res) => {
           }
         }
       }
-    } catch {}
+    } catch (e) { console.warn('[inventory] provision streak update failed', String((e as any)?.message || e).slice(0, 150)); }
     let { commands } = await collectCommands(req.params.id);
     // Agent self-update: if the agent reports a binary sha256 that differs
     // from the dist artifact for its OS/arch, push a signed self_update
