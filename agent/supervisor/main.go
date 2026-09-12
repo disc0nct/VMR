@@ -406,8 +406,13 @@ func runCmdFull(timeout time.Duration, coerceInstallerToolMissing bool, dir, nam
 	select {
 	case <-done:
 		code := cmd.ProcessState.ExitCode()
+		// Encoding choke point: raw console bytes become valid UTF-8 HERE,
+		// before any pattern-matching, markers, JSON, or server POSTs — so a
+		// legacy-codepage console (Windows) can never inject mojibake into
+		// evidence, findings, or logs. See decode.go.
+		decoded := decodeConsoleOutput(out.Bytes())
 		if !coerceInstallerToolMissing {
-			return out.String(), code
+			return decoded, code
 		}
 		// Tool-missing normalizer (live E2E: winget's CommandNotFoundException
 		// arrived with exit 0 via the powershell wrapper and was recorded as a
@@ -416,16 +421,16 @@ func runCmdFull(timeout time.Duration, coerceInstallerToolMissing bool, dir, nam
 		// coerces any stragglers via its own stdout guard as belt-and-braces.
 		// The TOOL_MISSING line is the machine-readable contract; the [vmr]
 		// line keeps the human-readable history.
-		if code == 0 && toolMissingInOutput(out.String()) {
-			return out.String() + "\n[vmr] installer command not found — coercing exit 0 -> 127\nTOOL_MISSING: installer command not found (see output)", 127
+		if code == 0 && toolMissingInOutput(decoded) {
+			return decoded + "\n[vmr] installer command not found — coercing exit 0 -> 127\nTOOL_MISSING: installer command not found (see output)", 127
 		}
 		// Even when the wrapper propagates a non-zero exit, the raw shell
 		// prose ("not recognized", "command not found") is not machine
 		// readable — append the marker so the server guard classifies it.
-		if code != 0 && toolMissingInOutput(out.String()) && !strings.Contains(out.String(), "TOOL_MISSING:") {
-			return out.String() + "\nTOOL_MISSING: installer command not found (see output)", code
+		if code != 0 && toolMissingInOutput(decoded) && !strings.Contains(decoded, "TOOL_MISSING:") {
+			return decoded + "\nTOOL_MISSING: installer command not found (see output)", code
 		}
-		return out.String(), code
+		return decoded, code
 	case <-time.After(timeout):
 		_ = cmd.Process.Kill()
 		return "timeout after " + timeout.String(), 124
