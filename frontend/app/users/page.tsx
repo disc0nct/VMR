@@ -1,4 +1,4 @@
-﻿"use client";
+"use client";
 import { useEffect, useState } from "react";
 import { Ban, Check, Trash2, UserPlus } from "lucide-react";
 import Link from "next/link";
@@ -88,7 +88,7 @@ export default function UsersPage() {
   const pageDenied = auth.loaded && !auth.isSuperAdmin;
   useEffect(() => {
     if (!pageDenied) return;
-    try { sessionStorage.setItem("vmr_notice", "Users & RBAC requires SuperAdmin â€” you were sent back to the dashboard."); } catch {}
+    try { sessionStorage.setItem("vmr_notice", "Users & RBAC requires SuperAdmin — you were sent back to the dashboard."); } catch {}
     const t = setTimeout(() => router.replace("/"), 1500);
     return () => clearTimeout(t);
   }, [pageDenied, router]);
@@ -106,7 +106,7 @@ export default function UsersPage() {
       }
       else if (d.error) { setMsg(typeof d.error === "string" ? d.error : JSON.stringify(d.error).slice(0, 120)); }
       else setUsers(d.users || []);
-    }).catch(() => setMsg("Network error â€” cannot reach API (is backend on :3001?)")).finally(() => setLoading(false));
+    }).catch(() => setMsg("Network error — cannot reach API (is backend on :3001?)")).finally(() => setLoading(false));
   }
 
   async function createUser(e: React.FormEvent) {
@@ -121,8 +121,8 @@ export default function UsersPage() {
     }
   }
   function describeFailure(r: Response | null, body: any): string {
-    if (!r) return "Network error â€” cannot reach API (is backend on :3001?)";
-    if (r.status === 401 || r.status === 403) return `Permission denied (${r.status}) â€” requires SuperAdmin`;
+    if (!r) return "Network error — cannot reach API (is backend on :3001?)";
+    if (r.status === 401 || r.status === 403) return `Permission denied (${r.status}) — requires SuperAdmin`;
     const err = body?.error;
     return `Failed (${r.status})${typeof err === "string" ? `: ${err}` : err ? `: ${JSON.stringify(err).slice(0, 100)}` : ""}`;
   }
@@ -165,10 +165,10 @@ export default function UsersPage() {
   if (pageDenied) {
     return (
       <Shell active="/users">
-        <PageHeader title="Users & RBAC" subtitle="Manage access â€” SuperAdmin only" />
+        <PageHeader title="Users & RBAC" subtitle="Manage access — SuperAdmin only" />
         <Content>
           <Card title="Not authorized">
-            <div className="text-xs text-text-secondary">Users &amp; RBAC requires the SuperAdmin role â€” redirecting to the dashboardâ€¦</div>
+            <div className="text-xs text-text-secondary">Users &amp; RBAC requires the SuperAdmin role — redirecting to the dashboard…</div>
             <div className="mt-3"><Link href="/"><Button variant="secondary">Back to dashboard now</Button></Link></div>
           </Card>
         </Content>
@@ -191,7 +191,7 @@ export default function UsersPage() {
 
   return (
     <Shell active="/users">
-      <PageHeader title="Users & RBAC" subtitle="Manage access â€” SuperAdmin only" />
+      <PageHeader title="Users & RBAC" subtitle="Manage access — SuperAdmin only" />
       <Content>
         {auth.isSuperAdmin && (
           <Card title="Create user">
@@ -227,8 +227,8 @@ export default function UsersPage() {
 
         <Card title="Users" subtitle={`${users.length} accounts`} padding="p-0">
           {loading ? <div className="p-4 space-y-2">{[...Array(4)].map((_, i) => <Skeleton key={i} className="h-4 w-full" />)}</div>
-          : loadDenied ? <EmptyState title="No permission" description="Listing users requires SuperAdmin â€” sign in with an admin account." action={<Link href="/login"><Button variant="primary">Sign in</Button></Link>} />
-          : users.length === 0 ? <EmptyState title="No users found" description="No user accounts exist yet â€” create the first one above." />
+          : loadDenied ? <EmptyState title="No permission" description="Listing users requires SuperAdmin — sign in with an admin account." action={<Link href="/login"><Button variant="primary">Sign in</Button></Link>} />
+          : users.length === 0 ? <EmptyState title="No users found" description="No user accounts exist yet — create the first one above." />
           : (
             <Table>
                 <Table.ResizableContainer onResizeEnd={(widths) => saveColWidths(widths)}>
@@ -277,7 +277,7 @@ export default function UsersPage() {
                             <Chip color="default" variant="soft" size="sm" className="font-mono text-2xs">{u.role}</Chip>
                           )}
                         </Table.Cell>
-                        <Table.Cell>{u.mfaEnabled ? <Chip color="success" variant="soft" size="sm" className="font-mono text-2xs">MFA ON</Chip> : <span className="text-text-muted text-2xs">â€”</span>}</Table.Cell>
+                        <Table.Cell>{u.mfaEnabled ? <Chip color="success" variant="soft" size="sm" className="font-mono text-2xs">MFA ON</Chip> : <span className="text-text-muted text-2xs">—</span>}</Table.Cell>
                         <Table.Cell>{u.disabled ? <Chip color="danger" variant="soft" size="sm" className="font-mono text-2xs">Disabled</Chip> : <Chip color="success" variant="soft" size="sm" className="font-mono text-2xs">Active</Chip>}</Table.Cell>
                         <Table.Cell>
                           <div className="flex gap-1">

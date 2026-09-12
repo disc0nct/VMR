@@ -55,11 +55,11 @@ type Filters = {
 function pkgOf(f: any): string {
   let e: any = f?.evidenceJson;
   if (typeof e === "string") {
-    try { e = JSON.parse(e); } catch { return "â€”"; }
+    try { e = JSON.parse(e); } catch { return "—"; }
   }
-  if (!e || typeof e !== "object") return "â€”";
-  // Windows OS findings carry os evidence (product/release/build) â€” the
-  // "package" is the OS itself, so show a human OS label instead of "â€”".
+  if (!e || typeof e !== "object") return "—";
+  // Windows OS findings carry os evidence (product/release/build) — the
+  // "package" is the OS itself, so show a human OS label instead of "—".
   if (e.os) {
     const prod = String(e.os.product || "");
     const rel = String(e.os.release || "");
@@ -71,10 +71,10 @@ function pkgOf(f: any): string {
     }
     return "Windows (OS)";
   }
-  return e.pkg ?? e.software?.name ?? e.package ?? "â€”";
+  return e.pkg ?? e.software?.name ?? e.package ?? "—";
 }
 
-// Evidence matched by alias rather than exact package evidence â€” a weak
+// Evidence matched by alias rather than exact package evidence — a weak
 // match the analyst should confirm before remediating. evidenceJson arrives
 // as an object or a JSON string; anything else is not a weak match.
 function isWeakMatch(f: any): boolean {
@@ -85,7 +85,7 @@ function isWeakMatch(f: any): boolean {
   return !!e && typeof e === "object" && (e as any).matchedAlias === true;
 }
 
-const WEAK_MATCH_TIP = "CVE matched by alias, not by exact package evidence â€” please confirm this finding applies to the host before remediating.";
+const WEAK_MATCH_TIP = "CVE matched by alias, not by exact package evidence — please confirm this finding applies to the host before remediating.";
 
 function WeakMatchChip() {
   return (
@@ -97,10 +97,10 @@ function WeakMatchChip() {
 }
 
 // Dry-run info for a KB article: size / expected offline time ONLY from
-// fields the kb-lookup API actually sent â€” never invented. Returns null when
+// fields the kb-lookup API actually sent — never invented. Returns null when
 // the article carries no size info (the caller renders "size unknown").
 // sizeBytes comes from the on-disk cached MSU (msuSizeForKb) for catalogued
-// KBs â€” real bytes, so the operator sees actual download size before
+// KBs — real bytes, so the operator sees actual download size before
 // dispatching. Offline estimate is deliberately NOT invented: a size-only
 // line renders without any "~N min" claim when no measured field exists.
 function kbSizeLine(art: any): string | null {
@@ -117,10 +117,10 @@ function kbSizeLine(art: any): string | null {
   const mins = art.offlineMinutes ?? art.expectedOfflineMinutes ?? art.installMinutes ?? art.estimatedMinutes ?? null;
   if (typeof mins === "number" && Number.isFinite(mins) && mins > 0) parts.push(`~${mins} min offline`);
   else if (typeof mins === "string" && String(mins).trim()) parts.push(String(mins).trim());
-  return parts.length ? parts.join(" Â· ") : null;
+  return parts.length ? parts.join(" · ") : null;
 }
 
-// â”€â”€ Expandable package groups (shared by the fill loop + the table) â”€â”€â”€â”€
+// ── Expandable package groups (shared by the fill loop + the table) ────
 // Findings sharing a package on one host collapse into ONE group row
 // (id "pkg:<deviceId>::<pkg>"); single-finding packages render flat.
 type RowNode = {
@@ -175,7 +175,7 @@ function buildTree(list: any[], nameById: Record<string, string>): RowNode[] {
 
 // Module-level (stable identity): applies ?deviceId&severity&kev&status&q on
 // mount AND on same-route query changes. Must live outside the page component
-// â€” a nested component would remount every render and stomp user edits.
+// — a nested component would remount every render and stomp user edits.
 function QueryReader({ onParams }: { onParams: (p: URLSearchParams) => void }) {
   const sp = useSearchParams();
   useEffect(() => { onParams(sp); }, [sp, onParams]);
@@ -194,19 +194,19 @@ function ErrorState({ message, onRetry }: { message: string; onRetry: () => void
   );
 }
 
-// Same page-window semantics as the shared Pager (1, 2, pageÂ±1, lastÂ±1,
-// last with â€¦ gaps) â€” replicated here so the HeroUI Pagination shows the
+// Same page-window semantics as the shared Pager (1, 2, page±1, last±1,
+// last with … gaps) — replicated here so the HeroUI Pagination shows the
 // identical window without cross-file coupling.
-export function pageWindow(page: number, totalPages: number): Array<number | "â€¦"> {
+export function pageWindow(page: number, totalPages: number): Array<number | "…"> {
   if (totalPages <= 7) {
     return Array.from({ length: totalPages }, (_, i) => i + 1);
   }
   const pages = new Set<number>([1, 2, page - 1, page, page + 1, totalPages - 1, totalPages]);
   const sorted = [...pages].filter(p => p >= 1 && p <= totalPages).sort((a, b) => a - b);
-  const out: Array<number | "â€¦"> = [];
+  const out: Array<number | "…"> = [];
   let prev = 0;
   for (const p of sorted) {
-    if (prev && p - prev > 1) out.push("â€¦");
+    if (prev && p - prev > 1) out.push("…");
     out.push(p);
     prev = p;
   }
@@ -269,11 +269,11 @@ export default function FindingsPage() {
     return () => clearTimeout(t);
   });
   // Table view: "grouped" collapses same-package findings into expandable
-  // group rows; "flat" lists every finding (the pre-grouping layout) â€” a big
+  // group rows; "flat" lists every finding (the pre-grouping layout) — a big
   // expanded group can render thousands of rows and feel slow, so the user
   // picks. Persisted; does NOT change the result set, only the rendering.
   // NOTE: always renders "grouped" on first paint and applies the stored
-  // choice in an effect â€” reading localStorage in the initializer would
+  // choice in an effect — reading localStorage in the initializer would
   // render different footer text than the SSR HTML (React #418 hydration
   // mismatch) whenever "flat" was stored.
   type FindingsView = "grouped" | "flat";
@@ -288,11 +288,11 @@ export default function FindingsPage() {
   // True filtered count from the server (pre-pagination). Replaces the old
   // `findings.length` pager math, which was capped at the API's 500-row slice.
   const [serverTotal, setServerTotal] = useState(0);
-  // True once the server has no more rows for the current filters â€” only
+  // True once the server has no more rows for the current filters — only
   // then is the collapsed-row total (and page count) exact.
   const [exhausted, setExhausted] = useState(false);
   // KB reverse-search hint: GET /findings?q=KBnnnn returns `kbHint: {kb,cves}`
-  // alongside (possibly zero) rows â€” drives the empty-state hint, never a table.
+  // alongside (possibly zero) rows — drives the empty-state hint, never a table.
   const [kbHint, setKbHint] = useState<{ kb: string; cves: string[] } | null>(null);
   // Fill-loop cursors (refs: mutated across sequential fetches without
   // re-rendering mid-fill; mirrored into state once per ensurePage call).
@@ -319,7 +319,7 @@ export default function FindingsPage() {
   // Expandable package groups: expanded group ids ("pkg:<deviceId>:<pkg>").
   // Survives paging within the session; resets when filters change.
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set());
-  // Persisted column widths (localStorage) â€” resizing survives refresh and
+  // Persisted column widths (localStorage) — resizing survives refresh and
   // refetch: widths load once at mount and are never reset by data loads.
   const [colWidths, setColWidths] = useState<Record<string, number>>(() => {
     try {
@@ -341,8 +341,8 @@ export default function FindingsPage() {
   const [bulkDismissOpen, setBulkDismissOpen] = useState(false);
   const [bulkReason, setBulkReason] = useState("");
   // Bulk selection: ids of checked rows on this page (the drawer uses
-  // `selected` for the open finding â€” different state, different name).
-  // Stale ids are harmless â€” the server reports them per item (404).
+  // `selected` for the open finding — different state, different name).
+  // Stale ids are harmless — the server reports them per item (404).
   const [checked, setChecked] = useState<Set<string>>(new Set());
   const [triageStatus, setTriageStatus] = useState("triaged");
   const [triageReason, setTriageReason] = useState("");
@@ -361,7 +361,7 @@ export default function FindingsPage() {
   // prerequisite). Empty set = create nothing.
   const [kbSelected, setKbSelected] = useState<Set<string>>(new Set());
 
-  // Auto-lookup the KB for the CVE the moment the prompt opens â€” the
+  // Auto-lookup the KB for the CVE the moment the prompt opens — the
   // operator should never have to type a KB number manually. deviceId ranks
   // KBs against the device's OS/arch server-side (MSRC lists one KB per
   // affected product).
@@ -410,9 +410,9 @@ export default function FindingsPage() {
       });
       const j = await res.json().catch(() => ({}));
       if (!res.ok) setRemMsg(`Couldn't create the remediation task${typeof j.error === "string" ? `: ${j.error.slice(0, 80)}` : ` (error ${res.status})`}.`);
-      else setRemMsg(`Remediation task created for ${f.vulnerability?.cveId || "the finding"} â€” approve it in the Remediations queue.`);
+      else setRemMsg(`Remediation task created for ${f.vulnerability?.cveId || "the finding"} — approve it in the Remediations queue.`);
     } catch {
-      setRemMsg("Network error â€” couldn't reach the API (is backend on :3001?)");
+      setRemMsg("Network error — couldn't reach the API (is backend on :3001?)");
     }
     setTimeout(() => setRemMsg(""), 6000);
   }
@@ -441,8 +441,8 @@ export default function FindingsPage() {
         failed.push(`KB${kb}: network`);
       }
     }
-    if (failed.length) setRemMsg(`Created ${ok.length} task${ok.length === 1 ? "" : "s"}${ok.length ? ` (${ok.join(", ")})` : ""} â€” ${failed.length} failed: ${failed.join("; ")}.`);
-    else setRemMsg(`Created ${ok.length} task${ok.length === 1 ? "" : "s"}${ok.length ? ` (${ok.join(", ")})` : ""} â€” approve them in the Remediations queue.`);
+    if (failed.length) setRemMsg(`Created ${ok.length} task${ok.length === 1 ? "" : "s"}${ok.length ? ` (${ok.join(", ")})` : ""} — ${failed.length} failed: ${failed.join("; ")}.`);
+    else setRemMsg(`Created ${ok.length} task${ok.length === 1 ? "" : "s"}${ok.length ? ` (${ok.join(", ")})` : ""} — approve them in the Remediations queue.`);
     setTimeout(() => setRemMsg(""), 8000);
   }
 
@@ -478,7 +478,7 @@ export default function FindingsPage() {
     if (dateTo) params.set("firstSeen_to", dateTo);
     const stNorm = filters.status.toLowerCase();
     if (filters.status !== "All") {
-      // Verified tab covers both `verified` and `verified_fixed` â€” the server
+      // Verified tab covers both `verified` and `verified_fixed` — the server
       // expands status=verified into an IN-clause over both, so it goes over
       // the wire like every other tab.
       params.set("status", stNorm === "verified" ? "verified" : filters.status);
@@ -498,12 +498,12 @@ export default function FindingsPage() {
   }
 
   // The table renders COLLAPSED rows (a package group = one row) but the
-  // server pages FINDINGS â€” 15 same-package findings would render as a
+  // server pages FINDINGS — 15 same-package findings would render as a
   // single row. So we accumulate wide server slices (FILL_LIMIT) until the
   // collapsed rows cover the requested UI page (uiPage*pageSize), bounded
   // per call, and the table slices a full pageSize window of rows.
   // UI page p = collapsed rows [(p-1)*pageSize, p*pageSize).
-  const FILL_LIMIT = 500; // backend max is 1000; 500 rows â‰ˆ 1 quick query
+  const FILL_LIMIT = 500; // backend max is 1000; 500 rows ≈ 1 quick query
   const FILL_FETCH_CAP = 16; // worst case (7.7k one package) exhausts in a call
   const ensurePage = useCallback(async (uiPage: number, reset: boolean, manual = false) => {
     const myReq = ++reqIdRef.current;
@@ -529,7 +529,7 @@ export default function FindingsPage() {
         const params = buildParams(FILL_LIMIT, nextOffsetRef.current);
         const t = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
         const res = await fetch(`${API}/findings?${params.toString()}`, { headers: t ? { Authorization: `Bearer ${t}` } : {} });
-        if (!alive()) return; // superseded by a newer reset/page â€” drop it
+        if (!alive()) return; // superseded by a newer reset/page — drop it
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const j = await res.json();
         const rows: any[] = j.findings || [];
@@ -537,7 +537,7 @@ export default function FindingsPage() {
         nextOffsetRef.current += rows.length;
         if (typeof j.total === "number") setServerTotal(j.total);
         if (j.stats) setStats(j.stats);
-        // KB reverse-search hint rides every slice identically â€” keep the latest.
+        // KB reverse-search hint rides every slice identically — keep the latest.
         if (j.kbHint && typeof j.kbHint.kb === "string") {
           setKbHint({ kb: j.kbHint.kb, cves: Array.isArray(j.kbHint.cves) ? j.kbHint.cves.map((c: any) => String(c)) : [] });
         }
@@ -558,7 +558,7 @@ export default function FindingsPage() {
 
   useEffect(() => {
     // Any result-set change restarts from UI page 1 with a fresh accumulation.
-    // (view is deliberately NOT a dep â€” switching views keeps page + cache.)
+    // (view is deliberately NOT a dep — switching views keeps page + cache.)
     setPage(1);
     setExpandedGroups(new Set());
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -577,7 +577,7 @@ export default function FindingsPage() {
   // Deep link support (dashboard charts, device pages, remediations CVE links):
   // /findings?deviceId=x&severity=High&kev=true&status=open&q=CVE-... .
   // useSearchParams under Suspense so SAME-route query changes (client-side
-  // navigation / back-forward / manual URL edit) also apply â€” a mount-only
+  // navigation / back-forward / manual URL edit) also apply — a mount-only
   // location.search read misses those. Wrapped in useCallback identity via refs.
   const applyParams = useCallback((p: URLSearchParams) => {
     const did = p.get("deviceId");
@@ -621,13 +621,13 @@ export default function FindingsPage() {
 
   // Grouping runs over the WHOLE accumulation (not one server page), so a
   // package split across fetch boundaries still collapses into one group.
-  // Flat view skips grouping entirely (tree still built â€” countCollapsedRows
-  // in the fill loop needs the same buckets â€” but is not rendered).
+  // Flat view skips grouping entirely (tree still built — countCollapsedRows
+  // in the fill loop needs the same buckets — but is not rendered).
   const tree: RowNode[] = useMemo(() => buildTree(findings, deviceNameById), [findings, deviceNameById]);
 
   // UI pages are windows over DISPLAYED rows: collapsed rows in grouped view
   // (a group = one row), raw findings in flat view. serverTotal counts
-  // FINDINGS, so in grouped view it is only an upper bound until exhausted â€”
+  // FINDINGS, so in grouped view it is only an upper bound until exhausted —
   // then the pager clamps to the exact rows.
   const serverPages = Math.max(1, Math.ceil(serverTotal / pageSize));
   const groupedTotalPages = exhausted ? Math.max(1, Math.ceil(tree.length / pageSize)) : serverPages;
@@ -696,11 +696,11 @@ export default function FindingsPage() {
     return () => window.removeEventListener("keydown", onKey);
   }, [selected, triageTarget, bulkDismissOpen]);
 
-  // â”€â”€ Evidence modal â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+  // ── Evidence modal ──────────────────────────────────────────────────────
   // Per-row action: fetches THIS finding's before/after attestation payload
   // and shows it in place. The old row button NAVIGATED to
   // /devices/:id#evidence, losing the finding context entirely (the device
-  // page auto-picked some other finding) â€” that was the "Evidence shows the
+  // page auto-picked some other finding) — that was the "Evidence shows the
   // wrong thing / nothing" bug.
   const [evTarget, setEvTarget] = useState<any>(null);
   const [evData, setEvData] = useState<any>(null);
@@ -716,17 +716,17 @@ export default function FindingsPage() {
       const ev = j.evidence || null;
       const hasContent = ev && (ev.preJson || ev.pre || ev.postJson || ev.post || ev.prePath || ev.postPath || ev.preHash || ev.postHash);
       if (hasContent) setEvData(ev);
-      else setEvMsg("No evidence recorded yet for this finding â€” run a remediation and verify to generate a before/after attestation.");
+      else setEvMsg("No evidence recorded yet for this finding — run a remediation and verify to generate a before/after attestation.");
     } catch (e: any) {
       setEvMsg(`Failed to load evidence: ${String(e?.message || e).slice(0, 80)}`);
     }
     setEvLoading(false);
   }
 
-  // â”€â”€ Linked tasks â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+  // ── Linked tasks ──────────────────────────────────────────────────────
   // The finding-detail API (GET /findings/:id) may carry `linkedTasks`
   // [{id,status,action,updatedAt}]. The backend hasn't necessarily shipped
-  // it yet â€” an absent/non-array field hides the drawer section entirely
+  // it yet — an absent/non-array field hides the drawer section entirely
   // instead of breaking.
   const [linkedTasks, setLinkedTasks] = useState<any[] | null>(null);
   const [linkedLoading, setLinkedLoading] = useState(false);
@@ -772,7 +772,7 @@ export default function FindingsPage() {
         setChecked(new Set());
       }
       void ensurePage(page, true);
-    } catch { setRemMsg("Network error â€” couldn't reach the API (is backend on :3001?)"); }
+    } catch { setRemMsg("Network error — couldn't reach the API (is backend on :3001?)"); }
     setBulkBusy(false);
     setTimeout(() => setRemMsg(""), 6000);
   }
@@ -818,7 +818,7 @@ export default function FindingsPage() {
         setTimeout(() => setTriageMsg(""), 3000);
       }
     } catch {
-      setTriageMsg("Network error â€” cannot reach API (is backend on :3001?)");
+      setTriageMsg("Network error — cannot reach API (is backend on :3001?)");
     } finally {
       setTriageLoading(false);
     }
@@ -828,13 +828,13 @@ export default function FindingsPage() {
 
   const selSlaDue = selected?.slaDue ? new Date(selected.slaDue) : null;
   const selOverdue = selSlaDue ? selSlaDue.getTime() < Date.now() : false;
-  const selDesc = selected ? (selected.description || selected.vulnerability?.description || "â€”") : "";
-  const selHostname = selected ? (selected.hostname || selected.device?.hostname || deviceNameById[String(selected.deviceId)] || (selected.deviceId ? String(selected.deviceId).slice(-8) : "â€”")) : "â€”";
+  const selDesc = selected ? (selected.description || selected.vulnerability?.description || "—") : "";
+  const selHostname = selected ? (selected.hostname || selected.device?.hostname || deviceNameById[String(selected.deviceId)] || (selected.deviceId ? String(selected.deviceId).slice(-8) : "—")) : "—";
   const selSw = selected?.evidenceJson?.software || null;
-  const selSwName = selSw?.name || selected?.evidenceJson?.pkg || selected?.evidenceJson?.package || "â€”";
-  const selSwVersion = selSw?.version || selected?.evidenceJson?.version || "â€”";
+  const selSwName = selSw?.name || selected?.evidenceJson?.pkg || selected?.evidenceJson?.package || "—";
+  const selSwVersion = selSw?.version || selected?.evidenceJson?.version || "—";
   const selSwInstalled = selSw?.installed || selSwVersion;
-  const selSwFixed = selSw?.fixed || selSw?.fixedVersion || selected?.vulnerability?.fixedVersion || "â€”";
+  const selSwFixed = selSw?.fixed || selSw?.fixedVersion || selected?.vulnerability?.fixedVersion || "—";
   const selOs = selected?.evidenceJson?.os || null;
   // Lifecycle state for the OS-evidence drawer row: device-relation fields
   // first (lifecycleState/daysSinceEol ride the findings payload), detector
@@ -864,7 +864,7 @@ export default function FindingsPage() {
     <Shell active="/findings">
       <PageHeader
         title="Findings"
-        subtitle={`Global queue â€” ${stats ? `${stats.total} total Â· ${stats.kevCount} KEV Â· ${stats.critical} critical Â· ${stats.overdue} overdue` : "loading"} ${overdueCount ? `Â· ${overdueCount} overdue now` : ""}`}
+        subtitle={`Global queue — ${stats ? `${stats.total} total · ${stats.kevCount} KEV · ${stats.critical} critical · ${stats.overdue} overdue` : "loading"} ${overdueCount ? `· ${overdueCount} overdue now` : ""}`}
       />
       <Content>
         <Suspense fallback={null}>
@@ -875,7 +875,7 @@ export default function FindingsPage() {
           <Card.Header className="flex flex-row flex-wrap items-center justify-between gap-3 px-4 pt-3 pb-2">
             <Card.Title className="text-xs font-semibold text-text-primary uppercase tracking-wide">Filters</Card.Title>
             <div className="flex items-center gap-2">
-              <span className="mono text-2xs text-text-muted">KEV first Â· risk desc Â· SLA asc</span>
+              <span className="mono text-2xs text-text-muted">KEV first · risk desc · SLA asc</span>
               <RefreshButton loading={refreshing} onPress={() => ensurePage(page, true, true)} />
             </div>
           </Card.Header>
@@ -976,15 +976,15 @@ export default function FindingsPage() {
                 <Select.Popover>
                   <ListBox>
                     <ListBox.Item id="All" textValue="All">All<ListBox.ItemIndicator /></ListBox.Item>
-                    <ListBox.Item id="Critical" textValue="Critical (â‰¥90)">Critical (â‰¥90)<ListBox.ItemIndicator /></ListBox.Item>
-                    <ListBox.Item id="High" textValue="High (70â€“89)">High (70â€“89)<ListBox.ItemIndicator /></ListBox.Item>
-                    <ListBox.Item id="Medium" textValue="Medium (40â€“69)">Medium (40â€“69)<ListBox.ItemIndicator /></ListBox.Item>
+                    <ListBox.Item id="Critical" textValue="Critical (≥90)">Critical (≥90)<ListBox.ItemIndicator /></ListBox.Item>
+                    <ListBox.Item id="High" textValue="High (70–89)">High (70–89)<ListBox.ItemIndicator /></ListBox.Item>
+                    <ListBox.Item id="Medium" textValue="Medium (40–69)">Medium (40–69)<ListBox.ItemIndicator /></ListBox.Item>
                     <ListBox.Item id="Low" textValue="Low (<40)">{"Low (<40)"}<ListBox.ItemIndicator /></ListBox.Item>
                   </ListBox>
                 </Select.Popover>
               </Select>
             </div>
-            {/* FirstSeen date range â€” the from/to pair shares one flex item so
+            {/* FirstSeen date range — the from/to pair shares one flex item so
                 the two boxes always stay side-by-side and identically sized,
                 even when the filter row wraps. */}
             <div className="flex items-start gap-x-4">
@@ -1076,7 +1076,7 @@ export default function FindingsPage() {
                 </Tabs.ListContainer>
               </Tabs>
             </div>
-            {/* Risk slider â€” ml-auto pins slider + KEV toggle to the right edge */}
+            {/* Risk slider — ml-auto pins slider + KEV toggle to the right edge */}
             <div className="ml-auto min-w-[160px]">
               <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Risk min: {filters.riskMin}</label>
               <Slider
@@ -1095,7 +1095,7 @@ export default function FindingsPage() {
               </Slider>
               <div className="flex justify-between mono text-2xs text-text-muted"><span>0</span><span>100</span></div>
             </div>
-            {/* KEV toggle â€” wrapper matches the Status tabs row height so the
+            {/* KEV toggle — wrapper matches the Status tabs row height so the
                 switch centers on the same optical line */}
             <div className="flex flex-col gap-1">
               <span className="block text-2xs font-mono uppercase tracking-wide text-text-muted">KEV only</span>
@@ -1128,7 +1128,7 @@ export default function FindingsPage() {
           ) : findings.length === 0 ? (
             <>
               {/* KB reverse-search hint: q=KBnnnn returned 0 rows but the
-                  payload says whether the KB links to known CVEs â€” a bare
+                  payload says whether the KB links to known CVEs — a bare
                   empty state would hide that. */}
               {kbHint && isKbQuery(filters.q) && (
                 <div className="mb-3 border border-[var(--border-default)] rounded p-2.5 bg-[var(--bg-code)]">
@@ -1145,14 +1145,14 @@ export default function FindingsPage() {
               <EmptyState
                 icon="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"
                 title="No findings"
-                description={kbHint && isKbQuery(filters.q) ? "No findings match the current filters â€” see the KB hint above." : "No findings match current filters. Try adjusting KEV, risk, group, or search."}
+                description={kbHint && isKbQuery(filters.q) ? "No findings match the current filters — see the KB hint above." : "No findings match current filters. Try adjusting KEV, risk, group, or search."}
               />
             </>
           ) : (
             <>
               {/* Table toolbar: bulk actions (when rows are checked) + view
                   toggle (grouped sponsors expandable package rows; all lists
-                  every finding â€” faster when a group holds thousands).
+                  every finding — faster when a group holds thousands).
                   px-0 keeps the toolbar flush with the table edges
                   (verified live against the table spacing). */}
               <div className="flex flex-wrap items-center gap-2 px-0 py-2">
@@ -1212,7 +1212,7 @@ export default function FindingsPage() {
                     onSelectionChange={(keys) => {
                       // Bridge RAC selection to our page-scoped Set: replace the
                       // ids of rows currently rendered, keep cross-page picks.
-                      // Group keys ("pkg:â€¦") expand to their member finding ids
+                      // Group keys ("pkg:…") expand to their member finding ids
                       // and never enter the set themselves.
                       setChecked(prev => {
                         const next = new Set(prev);
@@ -1303,7 +1303,7 @@ export default function FindingsPage() {
                     </Table.Header>
                     <Table.Body>
                       {flatRows.map((item: any, idx: number) => {
-                        // â”€â”€ Package group header row â”€â”€
+                        // ── Package group header row ──
                         if (item.kind === "group") {
                           const g = item.node.group;
                           const members = item.node.children.map((c: any) => c.finding);
@@ -1327,12 +1327,12 @@ export default function FindingsPage() {
                               </Table.Cell>
                               <Table.Cell><span className="mono text-2xs text-text-muted block truncate">{g.count} findings</span></Table.Cell>
                               <Table.Cell><span className="block truncate text-xs text-text-muted max-w-[260px]">{g.openCount} open on {gHost || "host"}</span></Table.Cell>
-                              <Table.Cell><span className="mono text-text-muted">â€”</span></Table.Cell>
+                              <Table.Cell><span className="mono text-text-muted">—</span></Table.Cell>
                               <Table.Cell><span className={`mono font-bold ${gRiskColor}`}>{maxRisk}</span></Table.Cell>
-                              <Table.Cell>{g.kev ? <Chip color="danger" variant="soft" size="sm">KEV</Chip> : <span className="mono text-2xs text-text-muted">â€”</span>}</Table.Cell>
-                              <Table.Cell><span className="mono text-text-secondary text-2xs whitespace-nowrap">{gHost || "â€”"}</span></Table.Cell>
-                              <Table.Cell>{gGroup && gGroup !== "default" ? <Chip color="default" variant="soft" size="sm">{gGroup}</Chip> : <span className="mono text-2xs text-text-muted">{gGroup || "â€”"}</span>}</Table.Cell>
-                              <Table.Cell><span className="mono text-2xs text-text-muted">â€”</span></Table.Cell>
+                              <Table.Cell>{g.kev ? <Chip color="danger" variant="soft" size="sm">KEV</Chip> : <span className="mono text-2xs text-text-muted">—</span>}</Table.Cell>
+                              <Table.Cell><span className="mono text-text-secondary text-2xs whitespace-nowrap">{gHost || "—"}</span></Table.Cell>
+                              <Table.Cell>{gGroup && gGroup !== "default" ? <Chip color="default" variant="soft" size="sm">{gGroup}</Chip> : <span className="mono text-2xs text-text-muted">{gGroup || "—"}</span>}</Table.Cell>
+                              <Table.Cell><span className="mono text-2xs text-text-muted">—</span></Table.Cell>
                               <Table.Cell>
                                 {g.openCount > 0
                                   ? <span className="mono text-2xs text-text-muted whitespace-nowrap">{g.openCount} open</span>
@@ -1342,12 +1342,12 @@ export default function FindingsPage() {
                             </Table.Row>
                           );
                         }
-                        // â”€â”€ Finding row (indented when under an open group) â”€â”€
+                        // ── Finding row (indented when under an open group) ──
                         const f = item.f;
                         const slaDue = f.slaDue ? new Date(f.slaDue) : null;
                         const overdue = slaDue ? slaDue.getTime() < Date.now() : false;
                         const riskColor = f.riskScore >= 90 ? "text-vermilion" : f.riskScore >= 70 ? "text-amber-600 dark:text-amber-400" : "text-teal-600 dark:text-teal-400";
-                        const desc = f.description || f.vulnerability?.description || "â€”";
+                        const desc = f.description || f.vulnerability?.description || "—";
                         return (
                           <Table.Row
                             key={f.id}
@@ -1371,28 +1371,28 @@ export default function FindingsPage() {
                             <Table.Cell>
                               <span className="block truncate mono text-2xs text-text-secondary max-w-[160px]">{pkgOf(f)}</span>
                             </Table.Cell>
-                            <Table.Cell><span className="mono font-medium text-text-primary block truncate">{item.indented && <span className="inline-block w-5" aria-hidden />}{f.vulnerability?.cveId ?? "â€”"}</span></Table.Cell>
+                            <Table.Cell><span className="mono font-medium text-text-primary block truncate">{item.indented && <span className="inline-block w-5" aria-hidden />}{f.vulnerability?.cveId ?? "—"}</span></Table.Cell>
                             <Table.Cell>
                               <span className="block truncate text-xs text-text-secondary max-w-[260px]">{desc}</span>
                             </Table.Cell>
-                            <Table.Cell><span className="mono">{f.vulnerability?.cvss ?? "â€”"}</span></Table.Cell>
+                            <Table.Cell><span className="mono">{f.vulnerability?.cvss ?? "—"}</span></Table.Cell>
                             <Table.Cell><span className={`mono font-bold ${riskColor}`}>{f.riskScore}</span></Table.Cell>
                             <Table.Cell>
                               <span className="flex items-center gap-1 flex-wrap">
                                 {f.vulnerability?.kev ? <Chip color="danger" variant="soft" size="sm">KEV</Chip> : null}
                                 {isWeakMatch(f) ? <WeakMatchChip /> : null}
-                                {!f.vulnerability?.kev && !isWeakMatch(f) ? <span className="mono text-2xs text-text-muted">â€”</span> : null}
+                                {!f.vulnerability?.kev && !isWeakMatch(f) ? <span className="mono text-2xs text-text-muted">—</span> : null}
                               </span>
                             </Table.Cell>
                             <Table.Cell><span className="mono text-text-secondary text-2xs block truncate">{f.device?.hostname || deviceNameById[String(f.deviceId)] || f.deviceId?.slice(-8)}</span></Table.Cell>
-                            <Table.Cell>{f.device?.group && f.device?.group !== "default" ? <Chip color="default" variant="soft" size="sm">{f.device.group}</Chip> : <span className="mono text-2xs text-text-muted">{f.device?.group || "â€”"}</span>}</Table.Cell>
+                            <Table.Cell>{f.device?.group && f.device?.group !== "default" ? <Chip color="default" variant="soft" size="sm">{f.device.group}</Chip> : <span className="mono text-2xs text-text-muted">{f.device?.group || "—"}</span>}</Table.Cell>
                             <Table.Cell>
                               {slaDue ? (
                                 <span className={`mono text-2xs px-1.5 py-0.5 rounded border whitespace-nowrap ${overdue ? "bg-vermilion text-white border-vermilion" : "bg-[var(--bg-code)] text-text-muted border-[var(--border-default)]"}`}>
                                   {slaDue.toLocaleDateString()} {overdue && "OVERDUE"}
                                 </span>
                               ) : (
-                                <span className="mono text-2xs text-text-muted">â€”</span>
+                                <span className="mono text-2xs text-text-muted">—</span>
                               )}
                             </Table.Cell>
                             <Table.Cell><Chip color={f.status === "verified" || f.status === "verified_fixed" ? "success" : f.status === "failed" ? "danger" : "default"} variant="soft" size="sm">{humanStatus(f.status)}</Chip></Table.Cell>
@@ -1415,10 +1415,10 @@ export default function FindingsPage() {
                                     f?.evidenceJson?.os?.fixedBuild && f?.evidenceJson?.os?.fixedBuild !== "*" ? (
                                       canRemediate ? (
                                         <Tooltip>
-                                        <Tooltip.Trigger><span className="inline-flex"><Button isIconOnly variant="ghost" size="sm" aria-label="Remediate KBâ€¦" onPress={() => { setKbPrompt(f); setKbInput(""); }}>
+                                        <Tooltip.Trigger><span className="inline-flex"><Button isIconOnly variant="ghost" size="sm" aria-label="Remediate KB…" onPress={() => { setKbPrompt(f); setKbInput(""); }}>
                                           <Package size={14} />
                                         </Button></span></Tooltip.Trigger>
-                                        <Tooltip.Content>Remediate KBâ€¦</Tooltip.Content>
+                                        <Tooltip.Content>Remediate KB…</Tooltip.Content>
                                       </Tooltip>
                                       ) : (
                                         <Tooltip>
@@ -1429,7 +1429,7 @@ export default function FindingsPage() {
                                     ) : (
                                       <Tooltip>
                                         <Tooltip.Trigger><span className="inline-flex"><Button isIconOnly variant="ghost" size="sm" isDisabled aria-label="OS Upgrade"><ArrowUpCircle size={14} /></Button></span></Tooltip.Trigger>
-                                        <Tooltip.Content>No patch available â€” this OS is end of life; no Windows update fixes this CVE. OS replacement or compensating controls required.</Tooltip.Content>
+                                        <Tooltip.Content>No patch available — this OS is end of life; no Windows update fixes this CVE. OS replacement or compensating controls required.</Tooltip.Content>
                                       </Tooltip>
                                     )
                                   ) : canRemediate ? (
@@ -1464,7 +1464,7 @@ export default function FindingsPage() {
            </Card.Content>
          </Card>
 
-         {/* Pagination dock â€” SAME design as the audit page: shared Pager
+         {/* Pagination dock — SAME design as the audit page: shared Pager
              rendered BELOW the card (not inside the table card); only the
              finding rows scroll, inside the ScrollShadow above. */}
          {!loading && !(fetchError && findings.length === 0) && findings.length > 0 && (
@@ -1486,7 +1486,7 @@ export default function FindingsPage() {
               <Drawer.CloseTrigger />
               <Drawer.Header>
                 <div className="flex items-center gap-2 flex-wrap">
-                  <Drawer.Heading className="mono">{selected?.vulnerability?.cveId ?? "â€”"}</Drawer.Heading>
+                  <Drawer.Heading className="mono">{selected?.vulnerability?.cveId ?? "—"}</Drawer.Heading>
                   {selected?.vulnerability?.kev && <Chip color="danger" variant="soft" size="sm">KEV</Chip>}
                   {selected && isWeakMatch(selected) && <WeakMatchChip />}
                 </div>
@@ -1498,11 +1498,11 @@ export default function FindingsPage() {
               <div className="grid grid-cols-2 gap-2 mono text-xs">
                 <div className="border border-[var(--border-default)] rounded p-2">
                   <div className="text-2xs text-text-muted uppercase">CVSS</div>
-                  <div className="text-text-primary font-semibold">{selected?.vulnerability?.cvss ?? "â€”"}</div>
+                  <div className="text-text-primary font-semibold">{selected?.vulnerability?.cvss ?? "—"}</div>
                 </div>
                 <div className="border border-[var(--border-default)] rounded p-2">
                   <div className="text-2xs text-text-muted uppercase">Risk</div>
-                  <div className={`font-bold ${selRiskColor}`}>{selected?.riskScore ?? "â€”"}</div>
+                  <div className={`font-bold ${selRiskColor}`}>{selected?.riskScore ?? "—"}</div>
                 </div>
               </div>
               <div className="mono text-xs">
@@ -1512,7 +1512,7 @@ export default function FindingsPage() {
                     {selSlaDue.toLocaleDateString()} {selOverdue && "OVERDUE"}
                   </span>
                 ) : (
-                  <span className="text-text-muted">â€”</span>
+                  <span className="text-text-muted">—</span>
                 )}
               </div>
               <div>
@@ -1525,12 +1525,12 @@ export default function FindingsPage() {
               </div>
               {selOs ? (
                 /* OS finding: the vulnerable "package" is the operating
-                   system itself â€” render OS evidence, not empty software fields. */
+                   system itself — render OS evidence, not empty software fields. */
                 <div className="border border-[var(--border-default)] rounded p-2 mono text-xs space-y-1">
                   <div className="text-2xs text-text-muted uppercase">OS evidence</div>
                   <div><span className="text-text-muted">os: </span><span className="text-text-primary">{selOs.product === "windows-server" ? `Windows Server ${selOs.release || ""}` : selOs.release === "7" || selOs.release === "8" || selOs.release === "8.1" ? `Windows ${selOs.release}` : selOs.release && /^\d{4}/.test(String(selOs.release)) ? `Windows 10 ${selOs.release}` : "Windows"}</span></div>
-                  <div><span className="text-text-muted">installed build: </span><span className="text-text-primary">{selOs.fullBuild || "â€”"}</span></div>
-                  <div><span className="text-text-muted">fixed in build: </span><span className={selOs.fixedBuild === "*" ? "text-vermilion" : "text-text-primary"}>{selOs.fixedBuild === "*" ? "none (OS end of life â€” no patch exists)" : (selOs.fixedBuild || "â€”")}</span></div>
+                  <div><span className="text-text-muted">installed build: </span><span className="text-text-primary">{selOs.fullBuild || "—"}</span></div>
+                  <div><span className="text-text-muted">fixed in build: </span><span className={selOs.fixedBuild === "*" ? "text-vermilion" : "text-text-primary"}>{selOs.fixedBuild === "*" ? "none (OS end of life — no patch exists)" : (selOs.fixedBuild || "—")}</span></div>
                   <div><span className="text-text-muted">lifecycle: </span><span className="text-text-primary">{selLifecycleText}</span></div>
                   <div><span className="text-text-muted">source: </span><span className="text-text-secondary">{selOs.source || "nvd"}</span></div>
                 </div>
@@ -1555,17 +1555,17 @@ export default function FindingsPage() {
               {selected && (() => {
                 // Detection notes the OS/software boxes above don't carry:
                 // EOL lifecycle state, KEV due date, scanner method. Renders
-                // only when at least one is present â€” otherwise null.
+                // only when at least one is present — otherwise null.
                 let ev: any = {};
                 try { ev = typeof selected?.evidenceJson === "string" ? JSON.parse(selected.evidenceJson) : (selected?.evidenceJson || {}); } catch { ev = {}; }
                 const v = selected?.vulnerability || {};
                 const items: Array<[string, React.ReactNode]> = [];
                 const lc = ev?.lifecycle && typeof ev.lifecycle === "object" ? ev.lifecycle : null;
-                if (lc && (lc.state || lc.eolDate)) items.push(["Lifecycle", <span key="dlc" className="text-text-primary">{[lc.state, typeof lc.daysSinceEol === "number" && lc.daysSinceEol ? `${lc.daysSinceEol}d past EOL` : null, lc.eolDate].filter(Boolean).join(" Â· ")}</span>]);
+                if (lc && (lc.state || lc.eolDate)) items.push(["Lifecycle", <span key="dlc" className="text-text-primary">{[lc.state, typeof lc.daysSinceEol === "number" && lc.daysSinceEol ? `${lc.daysSinceEol}d past EOL` : null, lc.eolDate].filter(Boolean).join(" · ")}</span>]);
                 if (v?.kevDueDate) items.push(["KEV due", <span key="dkev" className="text-danger">{new Date(v.kevDueDate).toLocaleDateString()}</span>]);
                 const dScanner = typeof ev?.scanner === "string" ? ev.scanner : null;
                 const dScanMethod = typeof ev?.method === "string" ? ev.method : null;
-                if (dScanner || dScanMethod) items.push(["Scanner", <span key="dscan" className="text-text-secondary">{[dScanner, dScanMethod].filter(Boolean).join(" Â· ")}</span>]);
+                if (dScanner || dScanMethod) items.push(["Scanner", <span key="dscan" className="text-text-secondary">{[dScanner, dScanMethod].filter(Boolean).join(" · ")}</span>]);
                 if (!items.length) return null;
                 return (
                   <div className="border border-[var(--border-default)] rounded p-2 mono text-xs space-y-1">
@@ -1575,11 +1575,11 @@ export default function FindingsPage() {
                 );
               })()}
               <div className="mono text-xs text-text-muted space-y-1">
-                <div>firstSeen: {selected?.firstSeen ? new Date(selected.firstSeen).toLocaleString() : "â€”"}</div>
-                <div>lastSeen: {selected?.lastSeen ? new Date(selected.lastSeen).toLocaleString() : "â€”"}</div>
+                <div>firstSeen: {selected?.firstSeen ? new Date(selected.firstSeen).toLocaleString() : "—"}</div>
+                <div>lastSeen: {selected?.lastSeen ? new Date(selected.lastSeen).toLocaleString() : "—"}</div>
               </div>
               {linkedLoading ? (
-                <div className="mono text-2xs text-text-muted">Loading linked tasksâ€¦</div>
+                <div className="mono text-2xs text-text-muted">Loading linked tasks…</div>
               ) : linkedTasks !== null ? (
                 <div className="border border-[var(--border-default)] rounded p-2 space-y-1">
                   <div className="text-2xs text-text-muted uppercase mono">Linked tasks{linkedTasks.length ? ` (${linkedTasks.length})` : ""}</div>
@@ -1588,7 +1588,7 @@ export default function FindingsPage() {
                   ) : (
                     linkedTasks.map((lt: any) => (
                       <div key={String(lt.id)} className="flex items-center gap-2 mono text-2xs flex-wrap">
-                        <Link href="/remediations" className="text-accent hover:underline">â€¦{String(lt.id).slice(-8)}</Link>
+                        <Link href="/remediations" className="text-accent hover:underline">…{String(lt.id).slice(-8)}</Link>
                         <Chip color={lt.status === "verified" || lt.status === "verified_fixed" ? "success" : lt.status === "failed" ? "danger" : "default"} variant="soft" size="sm">{humanStatus(lt.status)}</Chip>
                         <span className="text-text-secondary">{humanAction(lt.action)}</span>
                         <span className="text-text-muted">{lt.updatedAt ? new Date(lt.updatedAt).toLocaleString() : ""}</span>
@@ -1596,7 +1596,7 @@ export default function FindingsPage() {
                     ))
                   )}
                   {shouldShowVerifiedOpenNote(selected?.status, linkedTasks) && (
-                    <div className="mono text-2xs text-text-secondary border border-[var(--border-default)] rounded px-2 py-1.5 bg-[var(--bg-code)]">task verified â€” requested version confirmed; finding stays open because the installed version is still affected</div>
+                    <div className="mono text-2xs text-text-secondary border border-[var(--border-default)] rounded px-2 py-1.5 bg-[var(--bg-code)]">task verified — requested version confirmed; finding stays open because the installed version is still affected</div>
                   )}
                 </div>
               ) : null}
@@ -1613,8 +1613,8 @@ export default function FindingsPage() {
                     selected?.evidenceJson?.os?.fixedBuild && selected?.evidenceJson?.os?.fixedBuild !== "*" ? (
                       canRemediate ? (
                         <Tooltip>
-                          <Tooltip.Trigger><span className="inline-flex"><Button variant="secondary" size="sm" onPress={() => { if (selected) { setKbPrompt(selected); setKbInput(""); } }}><Package size={14} className="shrink-0" />Remediate KBâ€¦</Button></span></Tooltip.Trigger>
-                          <Tooltip.Content>{`Remediate this OS CVE via a Windows update (KB) â€” installed build ${selected?.evidenceJson?.os?.fullBuild || "?"}, fixed in ${selected?.evidenceJson?.os?.fixedBuild || "?"}`}</Tooltip.Content>
+                          <Tooltip.Trigger><span className="inline-flex"><Button variant="secondary" size="sm" onPress={() => { if (selected) { setKbPrompt(selected); setKbInput(""); } }}><Package size={14} className="shrink-0" />Remediate KB…</Button></span></Tooltip.Trigger>
+                          <Tooltip.Content>{`Remediate this OS CVE via a Windows update (KB) — installed build ${selected?.evidenceJson?.os?.fullBuild || "?"}, fixed in ${selected?.evidenceJson?.os?.fixedBuild || "?"}`}</Tooltip.Content>
                         </Tooltip>
                       ) : (
                         <Tooltip>
@@ -1625,7 +1625,7 @@ export default function FindingsPage() {
                     ) : (
                       <Tooltip>
                         <Tooltip.Trigger><span className="inline-flex"><Button variant="secondary" size="sm" isDisabled><ArrowUpCircle size={14} className="shrink-0" />OS Upgrade</Button></span></Tooltip.Trigger>
-                        <Tooltip.Content>No patch available â€” this OS is end of life; no Windows update fixes this CVE. OS replacement or compensating controls required.</Tooltip.Content>
+                        <Tooltip.Content>No patch available — this OS is end of life; no Windows update fixes this CVE. OS replacement or compensating controls required.</Tooltip.Content>
                       </Tooltip>
                     )
                   ) : canRemediate ? (
@@ -1637,10 +1637,10 @@ export default function FindingsPage() {
                   </Tooltip>
                  )}
                 {selected && <Link href={`/devices/${selected.deviceId}`} className="text-xs text-accent hover:underline px-2 py-1.5">Open device</Link>}
-                {/* Detector findings track OS end of life, not a patchable CVE â€”
+                {/* Detector findings track OS end of life, not a patchable CVE —
                     route the operator to the Lifecycle page for an exception. */}
                 {selected && String(selected?.vulnerability?.cveId || "").startsWith("EOL-") && (
-                  <Link href="/eol" className="text-xs text-accent hover:underline px-2 py-1.5">Manage exception â†’</Link>
+                  <Link href="/eol" className="text-xs text-accent hover:underline px-2 py-1.5">Manage exception →</Link>
                 )}
               </div>
                 </div>
@@ -1655,10 +1655,10 @@ export default function FindingsPage() {
             <Modal.Dialog aria-label="Triage finding" className="sm:max-w-md">
               <Modal.CloseTrigger />
               <Modal.Header>
-                <Modal.Heading>Triage {triageTarget?.vulnerability?.cveId ?? "â€”"}</Modal.Heading>
+                <Modal.Heading>Triage {triageTarget?.vulnerability?.cveId ?? "—"}</Modal.Heading>
               </Modal.Header>
               <Modal.Body>
-                <div className="text-xs text-text-secondary">Device {triageTarget?.hostname || triageTarget?.device?.hostname || (triageTarget?.deviceId ? deviceNameById[String(triageTarget.deviceId)] || String(triageTarget.deviceId).slice(-8) : "â€”")} â€¢ risk {triageTarget?.riskScore} â€¢ {triageTarget?.vulnerability?.description?.slice(0,80) ?? ""}</div>
+                <div className="text-xs text-text-secondary">Device {triageTarget?.hostname || triageTarget?.device?.hostname || (triageTarget?.deviceId ? deviceNameById[String(triageTarget.deviceId)] || String(triageTarget.deviceId).slice(-8) : "—")} • risk {triageTarget?.riskScore} • {triageTarget?.vulnerability?.description?.slice(0,80) ?? ""}</div>
                 <Select value={triageStatus} onChange={(v) => setTriageStatus(v == null ? "triaged" : String(v))} placeholder="Select status">
                   <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Status</Label>
                   <Select.Trigger>
@@ -1679,7 +1679,7 @@ export default function FindingsPage() {
                     <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Dismissed reason *</Label>
                     <TextArea
                       rows={3}
-                      placeholder="false positive per vendor â€” required"
+                      placeholder="false positive per vendor — required"
                       className="mono text-xs"
                     />
                     <div className="mono text-2xs text-text-muted mt-1">{triageReason.trim().length}/5 min</div>
@@ -1706,7 +1706,7 @@ export default function FindingsPage() {
         </Modal.Backdrop>
 
         {/* Bulk dismiss: one reason for the whole selection (audited per finding).
-            Dismiss is the audited equivalent of delete here â€” findings are never
+            Dismiss is the audited equivalent of delete here — findings are never
             hard-deleted so the audit trail and evidence bundles stay intact. */}
         <Modal.Backdrop isOpen={bulkDismissOpen} onOpenChange={setBulkDismissOpen}>
           <Modal.Container>
@@ -1739,25 +1739,25 @@ export default function FindingsPage() {
 
         {/* Footer */}
         <div className="flex items-center justify-between text-2xs text-text-muted mono">
-          <span>{view === "flat" ? `Findings ${rowStart}â€“${rowEnd}` : `Rows ${rowStart}â€“${rowEnd}`} of {pagerTotal.toLocaleString()} Â· {serverTotal.toLocaleString()} findings (page {safePage}/{totalPages}){exhausted ? "" : " Â· more load as you page"}</span>
+          <span>{view === "flat" ? `Findings ${rowStart}–${rowEnd}` : `Rows ${rowStart}–${rowEnd}`} of {pagerTotal.toLocaleString()} · {serverTotal.toLocaleString()} findings (page {safePage}/{totalPages}){exhausted ? "" : " · more load as you page"}</span>
         </div>
 
-        {/* Evidence modal â€” per-finding before/after attestation payload */}
+        {/* Evidence modal — per-finding before/after attestation payload */}
         <Modal.Backdrop isOpen={!!evTarget} onOpenChange={(open) => { if (!open) setEvTarget(null); }}>
           <Modal.Container>
             <Modal.Dialog aria-label="Finding evidence" className="sm:max-w-2xl">
               <Modal.CloseTrigger />
               <Modal.Header>
                 <div>
-                  <div className="font-semibold">Evidence â€” {evTarget?.vulnerability?.cveId ?? ""}</div>
-                  <div className="text-xs text-text-muted">{deviceNameById[evTarget?.deviceId] || evTarget?.hostname || ""} Â· {humanStatus(evTarget?.status)}</div>
+                  <div className="font-semibold">Evidence — {evTarget?.vulnerability?.cveId ?? ""}</div>
+                  <div className="text-xs text-text-muted">{deviceNameById[evTarget?.deviceId] || evTarget?.hostname || ""} · {humanStatus(evTarget?.status)}</div>
                 </div>
               </Modal.Header>
               <Modal.Body>
                 {evLoading && <div className="p-4 space-y-2">{[...Array(4)].map((_, i) => <Skeleton key={i} className="h-4 w-full" />)}</div>}
                 {!evLoading && evMsg && <div className="mono text-xs text-text-muted">{evMsg}</div>}
                 {/* Detection evidence: WHY this finding exists (build vs fix,
-                    EOL, KEV due, aliases) â€” proves the finding is real even
+                    EOL, KEV due, aliases) — proves the finding is real even
                     when no remediation attestation has been recorded yet. */}
                 {!evLoading && (() => {
                   const v = evTarget?.vulnerability || {};
@@ -1772,7 +1772,7 @@ export default function FindingsPage() {
                   const fullBuild = ev?.os?.fullBuild || null;
                   const fixedBuild = ev?.os?.fixedBuild || null;
                   // EOL lifecycle notes from the detector ({lifecycle:{state,
-                  // eolDate,daysSinceEol}} â€” lifecycle-sync.ts detectEol).
+                  // eolDate,daysSinceEol}} — lifecycle-sync.ts detectEol).
                   // Parity with the drawer OS-evidence lifecycle row: device
                   // relation first (lifecycleState/daysSinceEol ride the
                   // findings payload), detector evidenceJson.lifecycle fallback.
@@ -1802,9 +1802,9 @@ export default function FindingsPage() {
                   if (swFixed) rows.push(["Fixed", <span key="fix" className="mono text-xs">{String(swFixed)}</span>]);
                   if (lifecycleText && lifecycleText !== "unknown") rows.push(["Lifecycle", <span key="eol" className="mono text-xs text-text-primary">{lifecycleText}</span>]);
                   if (kevDue) rows.push(["KEV due", <span key="kev" className="mono text-xs text-danger">{new Date(kevDue).toLocaleDateString()}</span>]);
-                  if (scanner || scanMethod) rows.push(["Scanner", <span key="scan" className="mono text-xs">{[scanner, scanMethod].filter(Boolean).join(" Â· ")}{priorPkg ? ` (prior: ${priorPkg}${priorVer ? ` ${priorVer}` : ""})` : ""}</span>]);
-                  if (scannerSev) rows.push(["Scanner severity", <span key="ssev" className="mono text-xs">{String(scannerSev)} (scanner scale â€” platform risk above may differ)</span>]);
-                  if (matchedAlias) rows.push(["Match", <span key="wm" className="mono text-xs text-warning">weak match â€” confirm before remediating</span>]);
+                  if (scanner || scanMethod) rows.push(["Scanner", <span key="scan" className="mono text-xs">{[scanner, scanMethod].filter(Boolean).join(" · ")}{priorPkg ? ` (prior: ${priorPkg}${priorVer ? ` ${priorVer}` : ""})` : ""}</span>]);
+                  if (scannerSev) rows.push(["Scanner severity", <span key="ssev" className="mono text-xs">{String(scannerSev)} (scanner scale — platform risk above may differ)</span>]);
+                  if (matchedAlias) rows.push(["Match", <span key="wm" className="mono text-xs text-warning">weak match — confirm before remediating</span>]);
                   if (!rows.length) return null;
                   return (
                     <div className="mb-3 border border-[var(--border-default)] rounded p-2.5 space-y-1">
@@ -1837,7 +1837,7 @@ export default function FindingsPage() {
         <PopupToast message={remMsg} onClose={() => setRemMsg("")} />
 
         {/* OS finding KB prompt: auto-fetches the KB number for the CVE from
-            NVD (server kb-lookup) and pre-fills it â€” operator just confirms.
+            NVD (server kb-lookup) and pre-fills it — operator just confirms.
             Server stamps msuUrl/msuSha256 if the KB is catalogued. */}
         <Modal.Backdrop isOpen={!!kbPrompt} onOpenChange={(open) => { if (!open) setKbPrompt(null); }}>
           <Modal.Container>
@@ -1848,33 +1848,33 @@ export default function FindingsPage() {
               </Modal.Header>
               <Modal.Body>
               <div className="text-2xs text-text-secondary">
-                Installed build: {kbPrompt?.evidenceJson?.os?.fullBuild || "?"} Â· fixed in: {kbPrompt?.evidenceJson?.os?.fixedBuild || "?"}
+                Installed build: {kbPrompt?.evidenceJson?.os?.fullBuild || "?"} · fixed in: {kbPrompt?.evidenceJson?.os?.fixedBuild || "?"}
               </div>
               <div>
                 <span className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">KB article number(s) *</span>
                 {kbLookup.loading ? (
-                  <div className="mono text-xs text-text-muted py-1.5 flex items-center gap-2"><Spinner size="sm" />Looking up the KB for {kbPrompt?.vulnerability?.cveId}â€¦</div>
+                  <div className="mono text-xs text-text-muted py-1.5 flex items-center gap-2"><Spinner size="sm" />Looking up the KB for {kbPrompt?.vulnerability?.cveId}…</div>
                 ) : kbLookup.kbs.length > 0 ? (
                   <div className="space-y-1">
                     {/* Ranked list: the KB matching THIS host's OS/arch first.
                         Checkboxes enable multi-select (e.g. rollup + SSU); the
                         best match is pre-selected. */}
                     <div className="flex items-center justify-between text-2xs mono text-text-muted">
-                      <span>{kbLookup.kbs.length} KB(s) published for this CVE â€” ranked for this host</span>
+                      <span>{kbLookup.kbs.length} KB(s) published for this CVE — ranked for this host</span>
                       <span className="flex gap-1.5">
                         <Button variant="ghost" size="sm" className="h-auto px-1 underline" type="button" onClick={() => setKbSelected(new Set(kbLookup.catalogued.filter((k: string) => kbLookup.kbs.includes(k))))}>select all catalogued</Button>
                         <Button variant="ghost" size="sm" className="h-auto px-1 underline" type="button" onClick={() => setKbSelected(new Set())}>clear</Button>
                       </span>
                     </div>
                     {/* Deployability at a glance (live E2E: operators created tasks
-                        for KBs that could never dispatch â€” the gate refused them
+                        for KBs that could never dispatch — the gate refused them
                         409 after review). Cached = on this server, ready to go. */}
                     <div className="text-2xs mono px-2.5 py-1 rounded-md border border-[var(--border-default)] text-text-secondary">
                       {(() => {
                         const mapped = kbLookup.catalogued.filter((k: string) => kbLookup.kbs.includes(k));
                         return mapped.length
-                          ? <span><span className="text-teal-600 dark:text-teal-400 font-medium">{mapped.length} of {kbLookup.kbs.length} mapped KB(s) cached</span> (KB{mapped.join(", KB")}) â€” dispatchable now</span>
-                          : <span><span className="text-amber-600 dark:text-amber-400 font-medium">0 of {kbLookup.kbs.length} mapped KBs cached</span> â€” dispatch will be refused until an MSU is cached (see catalogued list in the refusal)</span>;
+                          ? <span><span className="text-teal-600 dark:text-teal-400 font-medium">{mapped.length} of {kbLookup.kbs.length} mapped KB(s) cached</span> (KB{mapped.join(", KB")}) — dispatchable now</span>
+                          : <span><span className="text-amber-600 dark:text-amber-400 font-medium">0 of {kbLookup.kbs.length} mapped KBs cached</span> — dispatch will be refused until an MSU is cached (see catalogued list in the refusal)</span>;
                       })()}
                     </div>
                     {/* One-click cache instructions for the selected (or best)
@@ -1889,15 +1889,15 @@ export default function FindingsPage() {
                         </div>
                       );
                     })()}
-                    {/* Cataloguedâˆ©mapped state before task creation: the best KB
+                    {/* Catalogued∩mapped state before task creation: the best KB
                         for this host (ranked by OS/arch via ?deviceId=) plus the
-                        concrete fix path when the selection isn't deployable â€”
+                        concrete fix path when the selection isn't deployable —
                         mirrors the server KB gate message (409 KB_NOT_CATALOGUED)
                         so the operator sees it BEFORE creating the task. */}
                     {kbLookup.bestKb ? (
-                      <div className="text-2xs mono text-text-secondary">Best for this host: <span className="text-text-primary font-medium">KB{kbLookup.bestKb}</span> (ranked by OS/arch â€” pre-selected)</div>
+                      <div className="text-2xs mono text-text-secondary">Best for this host: <span className="text-text-primary font-medium">KB{kbLookup.bestKb}</span> (ranked by OS/arch — pre-selected)</div>
                     ) : (
-                      <div className="text-2xs mono text-text-muted">No host-specific recommendation â€” pick the KB matching this host&apos;s OS/arch.</div>
+                      <div className="text-2xs mono text-text-muted">No host-specific recommendation — pick the KB matching this host&apos;s OS/arch.</div>
                     )}
                     {(() => {
                       const cve = kbPrompt?.vulnerability?.cveId || "";
@@ -1907,7 +1907,7 @@ export default function FindingsPage() {
                       if (!anchor) return null;
                       return (
                         <div className="text-2xs mono px-2.5 py-1 rounded-md border border-amber-600/40 text-amber-600 dark:text-amber-400">
-                          Not deployable yet{notCached.length > 1 ? ` (${notCached.length} selected)` : ""} â€” download the MSU for KB{anchor} from the Microsoft Update Catalog, drop it in agent/dist/msu/, and add its filename + sha256 to agent/dist/msu-catalog.json â€” then re-dispatch. (Check: GET /api/v1/lifecycle/kb-lookup/{cve})
+                          Not deployable yet{notCached.length > 1 ? ` (${notCached.length} selected)` : ""} — download the MSU for KB{anchor} from the Microsoft Update Catalog, drop it in agent/dist/msu/, and add its filename + sha256 to agent/dist/msu-catalog.json — then re-dispatch. (Check: GET /api/v1/lifecycle/kb-lookup/{cve})
                         </div>
                       );
                     })()}
@@ -1941,9 +1941,9 @@ export default function FindingsPage() {
                           <span className="min-w-0 flex-1">
                             <span className="text-text-primary">KB{k}</span>
                             {isBest && <span className="ml-1.5 text-2xs px-1 rounded bg-accent/20 text-accent border border-accent/40">recommended for this host</span>}
-                            {cat && <span className="ml-1.5 text-2xs">âœ“ installable (catalogued)</span>}
+                            {cat && <span className="ml-1.5 text-2xs">✓ installable (catalogued)</span>}
                             {art?.product && <span className="block text-2xs text-text-muted truncate">{art.product}</span>}
-                            <span className="block text-2xs text-text-muted">{kbSizeLine(art) ?? (cat ? "installable â€” cached MSU" : "size unknown")}</span>
+                            <span className="block text-2xs text-text-muted">{kbSizeLine(art) ?? (cat ? "installable — cached MSU" : "size unknown")}</span>
                             {art?.rebootRequired === true && <span className="block text-2xs text-amber-600 dark:text-amber-400">reboot required</span>}
                           </span>
                         </span>
@@ -1953,11 +1953,11 @@ export default function FindingsPage() {
                 ) : (
                   <>
                     {kbLookup.source === "error" && (
-                      <div className="mono text-2xs text-vermilion mb-1">KB lookup failed (network/API) â€” type the KB manually.</div>
+                      <div className="mono text-2xs text-vermilion mb-1">KB lookup failed (network/API) — type the KB manually.</div>
                     )}
                     <TextField value={kbInput} onChange={setKbInput} autoFocus>
                       <Input
-                        placeholder="No KB found automatically â€” type manually"
+                        placeholder="No KB found automatically — type manually"
                         className="mono text-xs"
                       />
                     </TextField>
@@ -1968,7 +1968,7 @@ export default function FindingsPage() {
                 )}
                 <div className="text-2xs mono mt-1 text-text-muted">
                   {kbLookup.source === "msrc" ? "KB list from Microsoft Security Update Guide (MSRC)" : kbLookup.source === "nvd-reference" ? "KB extracted from NVD references" : kbLookup.source === "nvd-description" ? "KB extracted from NVD description" : kbLookup.kbs.length === 0 ? "No KB found for this CVE" : ""}
-                  {kbLookup.catalogued.length > 0 ? ` Â· ${kbLookup.catalogued.length} KB catalogued on server` : " Â· no KB catalogued on server yet (agent/dist/msu)"}
+                  {kbLookup.catalogued.length > 0 ? ` · ${kbLookup.catalogued.length} KB catalogued on server` : " · no KB catalogued on server yet (agent/dist/msu)"}
                 </div>
               </div>
               </Modal.Body>

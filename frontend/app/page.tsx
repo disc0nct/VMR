@@ -1,4 +1,4 @@
-﻿"use client";
+"use client";
 import { useEffect, useState, useCallback } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -24,11 +24,11 @@ const HTable = Table;
 function pkgOf(f: any): string {
   let e: any = f?.evidenceJson;
   if (typeof e === "string") {
-    try { e = JSON.parse(e); } catch { return "â€”"; }
+    try { e = JSON.parse(e); } catch { return "—"; }
   }
-  if (!e || typeof e !== "object") return "â€”";
-  // Windows OS findings carry os evidence (product/release/build) â€” the
-  // "package" is the OS itself, so show a human OS label instead of "â€”".
+  if (!e || typeof e !== "object") return "—";
+  // Windows OS findings carry os evidence (product/release/build) — the
+  // "package" is the OS itself, so show a human OS label instead of "—".
   if (e.os) {
     const prod = String(e.os.product || "");
     const rel = String(e.os.release || "");
@@ -40,11 +40,11 @@ function pkgOf(f: any): string {
     }
     return "Windows (OS)";
   }
-  return e.pkg ?? e.software?.name ?? e.package ?? "â€”";
+  return e.pkg ?? e.software?.name ?? e.package ?? "—";
 }
 
-/* â”€â”€ Widget layout: persisted per user in localStorage. Layout = 2-col grid, each
-   widget knows its col span + collapsed state. Adjustable + dynamic. â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
+/* ── Widget layout: persisted per user in localStorage. Layout = 2-col grid, each
+   widget knows its col span + collapsed state. Adjustable + dynamic. ───────── */
 type WidgetKey = "burndown" | "kev" | "kanban" | "evidence" | "findings" | "remediation" | "topvulns" | "hosts" | "deviceStatus" | "severityMix" | "osMix" | "eol";
 type WidgetCfg = { order: WidgetKey[]; hidden: WidgetKey[] };
 const DEFAULT_LAYOUT: WidgetCfg = {
@@ -59,7 +59,7 @@ function loadLayout(): WidgetCfg {
   return DEFAULT_LAYOUT;
 }
 
-/* â”€â”€ Compact device status strip (moved to top per feedback) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
+/* ── Compact device status strip (moved to top per feedback) ─────────────────── */
 function DeviceStatusStrip({ devices, loading }: { devices: any[]; loading: boolean }) {
   const online = devices.filter((d: any) => d.online);
   const offline = devices.filter((d: any) => !d.online);
@@ -68,7 +68,7 @@ function DeviceStatusStrip({ devices, loading }: { devices: any[]; loading: bool
       <Card.Header>
         <div>
           <Card.Title className="text-xs font-semibold uppercase tracking-wide">Device status</Card.Title>
-          <Card.Description className="text-2xs">{loading ? "â€¦" : `${online.length} online Â· ${offline.length} offline`}</Card.Description>
+          <Card.Description className="text-2xs">{loading ? "…" : `${online.length} online · ${offline.length} offline`}</Card.Description>
         </div>
       </Card.Header>
       <Card.Content className="p-3 pt-0">
@@ -79,11 +79,11 @@ function DeviceStatusStrip({ devices, loading }: { devices: any[]; loading: bool
             <Skeleton className="h-7 w-28 rounded-full" />
           </div>
         ) : devices.length === 0 ? (
-          <div className="text-xs text-text-muted mono">No agents enrolled yet â€” see enrollment below</div>
+          <div className="text-xs text-text-muted mono">No agents enrolled yet — see enrollment below</div>
         ) : (
           <div className="flex flex-wrap gap-2">
             {online.map((d: any) => {
-              const tip = `${d.os} ${d.osVersion} Â· hb ${d.heartbeatAgeSeconds ?? "?"}s ago`;
+              const tip = `${d.os} ${d.osVersion} · hb ${d.heartbeatAgeSeconds ?? "?"}s ago`;
               return (
                 <Tooltip key={d.id} delay={0}>
                   <Link href={`/devices/${d.id}`} title={tip}
@@ -98,7 +98,7 @@ function DeviceStatusStrip({ devices, loading }: { devices: any[]; loading: bool
               );
             })}
             {offline.map((d: any) => {
-              const tip = `${d.os} ${d.osVersion} Â· last seen ${d.lastSeen ? new Date(d.lastSeen).toLocaleString() : "?"}`;
+              const tip = `${d.os} ${d.osVersion} · last seen ${d.lastSeen ? new Date(d.lastSeen).toLocaleString() : "?"}`;
               return (
                 <Tooltip key={d.id} delay={0}>
                   <Link href={`/devices/${d.id}`} title={tip}
@@ -205,7 +205,7 @@ export default function Dashboard() {
       });
       const j = await res.json().catch(() => ({}));
       if (!res.ok) setRemMsg(`Failed: ${typeof j.error === "string" ? j.error : JSON.stringify(j.error || res.status).slice(0, 120)}`);
-      else { setRemMsg(`Task ${j.task?.id ?? ""} created (${(j.task?.status || "").replace(/_/g, " ")}) â€” approve it in the Remediations queue`); loadAll(); }
+      else { setRemMsg(`Task ${j.task?.id ?? ""} created (${(j.task?.status || "").replace(/_/g, " ")}) — approve it in the Remediations queue`); loadAll(); }
     } catch (e: any) {
       setRemMsg(`Failed: ${String(e?.message || e).slice(0, 120)}`);
     } finally {
@@ -214,7 +214,7 @@ export default function Dashboard() {
     setTimeout(() => setRemMsg(""), 6000);
   }
 
-  // â”€â”€ layout persistence helpers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+  // ── layout persistence helpers ────────────────────────────────────────────
   function saveLayout(next: WidgetCfg) { setLayout(next); try { localStorage.setItem("vmr-dash-layout", JSON.stringify(next)); } catch {} }
   function toggleHidden(k: WidgetKey) {
     const hidden = layout.hidden.includes(k) ? layout.hidden.filter(x => x !== k) : [...layout.hidden, k];
@@ -241,7 +241,7 @@ export default function Dashboard() {
   const hostById: Record<string, string> = {};
   for (const d of devices) hostById[d.id] = d.hostname;
 
-  /* widget render registry â€” order/hidden come from layout state */
+  /* widget render registry — order/hidden come from layout state */
   const widgets: Record<string, { title: string; span2?: boolean; render: () => React.ReactNode }> = {
     deviceStatus: { title: "Device status", render: () => <DeviceStatusStrip devices={devices} loading={loading} /> },
     burndown: {
@@ -257,9 +257,9 @@ export default function Dashboard() {
             <Card.Header className="flex flex-row items-start justify-between gap-3">
               <div>
                 <Card.Title className="text-xs font-semibold uppercase tracking-wide">Findings</Card.Title>
-                <Card.Description className="text-2xs">{`${total} total Â· ${kev} KEV Â· ${critical} critical`}</Card.Description>
+                <Card.Description className="text-2xs">{`${total} total · ${kev} KEV · ${critical} critical`}</Card.Description>
               </div>
-              <Link href="/findings" className="text-xs text-accent hover:underline">View all â†’</Link>
+              <Link href="/findings" className="text-xs text-accent hover:underline">View all →</Link>
             </Card.Header>
             <Card.Content className="p-0">
               {loading ? <div className="p-4 space-y-2">{[...Array(5)].map((_, i) => <Skeleton key={i} className="h-4 w-full" />)}</div>
@@ -295,7 +295,7 @@ export default function Dashboard() {
                           return (
                             <HTable.Row key={f.id}>
                               <HTable.Cell>{sev}</HTable.Cell>
-                              <HTable.Cell><span className="mono font-medium whitespace-nowrap">{f.vulnerability?.cveId ?? "â€”"}</span></HTable.Cell>
+                              <HTable.Cell><span className="mono font-medium whitespace-nowrap">{f.vulnerability?.cveId ?? "—"}</span></HTable.Cell>
                               <HTable.Cell>
                                 <span className="mono text-2xs text-text-secondary max-w-[160px]">
                                   <span className="block truncate" title={pkgOf(f)}>{pkgOf(f)}</span>
@@ -303,7 +303,7 @@ export default function Dashboard() {
                               </HTable.Cell>
                               <HTable.Cell>
                                 <span className="text-text-secondary text-2xs max-w-[320px] truncate block" title={f.vulnerability?.description || f.description || ""}>
-                                  {f.description || f.vulnerability?.description?.slice(0, 90) || "â€”"}
+                                  {f.description || f.vulnerability?.description?.slice(0, 90) || "—"}
                                 </span>
                               </HTable.Cell>
                               <HTable.Cell>
@@ -326,7 +326,7 @@ export default function Dashboard() {
                                   </Tooltip.Content>
                                 </Tooltip>
                               </HTable.Cell>
-                              <HTable.Cell><Link href={`/devices/${f.deviceId}`} className="mono text-xs text-accent hover:underline whitespace-nowrap">{f.hostname || f.device?.hostname || hostById[f.deviceId] || (f.deviceId && f.deviceId.slice(-8)) || "â€”"}</Link></HTable.Cell>
+                              <HTable.Cell><Link href={`/devices/${f.deviceId}`} className="mono text-xs text-accent hover:underline whitespace-nowrap">{f.hostname || f.device?.hostname || hostById[f.deviceId] || (f.deviceId && f.deviceId.slice(-8)) || "—"}</Link></HTable.Cell>
                               <HTable.Cell>{auth.can("approve") && (
                                 <Tooltip delay={0}>
                                   <Tooltip.Trigger><span className="inline-flex">
@@ -377,7 +377,7 @@ export default function Dashboard() {
                   <div key={t.id} className="flex items-center justify-between gap-2 text-xs py-1.5 border-b border-[var(--border-default)] last:border-0">
                     <div className="min-w-0">
                       <div className="mono text-text-primary truncate" title={t.action}>{humanAction(t.action || "")}</div>
-                      <div className="text-2xs text-text-muted" title={t.status}>{hostById[t.deviceId] || (t.deviceId && t.deviceId.slice(-8)) || "â€”"} Â· {humanStatus(t.status || "")}{(t.createdAt || t.updatedAt) ? ` Â· ${timeAgo(t.updatedAt || t.createdAt)}` : ""}</div>
+                      <div className="text-2xs text-text-muted" title={t.status}>{hostById[t.deviceId] || (t.deviceId && t.deviceId.slice(-8)) || "—"} · {humanStatus(t.status || "")}{(t.createdAt || t.updatedAt) ? ` · ${timeAgo(t.updatedAt || t.createdAt)}` : ""}</div>
                     </div>
                     <Chip color={t.status === "verified" ? "success" : t.status === "failed" ? "danger" : t.status === "pending_approval" ? "warning" : "default"} size="sm" variant="soft">{humanStatus(t.status || "")}</Chip>
                   </div>
@@ -400,14 +400,14 @@ export default function Dashboard() {
               <div className="space-y-2">
                 {findings.slice(0, 5).map((f: any) => {
                   const pkg = pkgOf(f);
-                  const desc = f.description || f.vulnerability?.description?.slice(0, 60) || "â€”";
+                  const desc = f.description || f.vulnerability?.description?.slice(0, 60) || "—";
                   return (
                   <div key={f.id} className="text-xs">
                     <div className="flex items-center justify-between">
-                      <span className="mono text-text-primary font-medium">{f.vulnerability?.cveId ?? "â€”"}</span>
+                      <span className="mono text-text-primary font-medium">{f.vulnerability?.cveId ?? "—"}</span>
                       <span className={`mono font-bold ${f.riskScore >= 80 ? "text-danger" : f.riskScore >= 50 ? "text-warning" : "text-text-muted"}`}>{f.riskScore}</span>
                     </div>
-                    <div className="text-2xs text-text-muted truncate">{pkg && pkg !== "â€”" ? <><span className="mono text-accent">{pkg}</span>{" Â· "}</> : ""}{desc}</div>
+                    <div className="text-2xs text-text-muted truncate">{pkg && pkg !== "—" ? <><span className="mono text-accent">{pkg}</span>{" · "}</> : ""}{desc}</div>
                   </div>
                   );
                 })}
@@ -448,7 +448,7 @@ export default function Dashboard() {
                     <HTable.Body>
                       {devices.slice(0, 10).map((d: any) => {
                         const hb = d.lastHeartbeat || d.lastSeen;
-                        const hbTitle = hb ? timeAgo(hb) : "â€”";
+                        const hbTitle = hb ? timeAgo(hb) : "—";
                         return (
                           <HTable.Row key={d.id}>
                             <HTable.Cell>{d.online ? <Chip color="success" size="sm" variant="soft">Online</Chip> : <Chip color="danger" size="sm" variant="soft">Offline</Chip>}</HTable.Cell>
@@ -459,7 +459,7 @@ export default function Dashboard() {
                             <HTable.Cell>
                               <Tooltip delay={0}>
                                 <Tooltip.Trigger aria-label={hb ? `Last heartbeat ${hbTitle}` : "No heartbeat"}>
-                                  <span className="text-text-muted text-2xs whitespace-nowrap" title={hb ? hbTitle : "â€”"}>{d.lastHeartbeat ? new Date(d.lastHeartbeat).toLocaleString() : d.lastSeen ? new Date(d.lastSeen).toLocaleString() : "â€”"}{hb ? ` (${timeAgo(hb)})` : ""}</span>
+                                  <span className="text-text-muted text-2xs whitespace-nowrap" title={hb ? hbTitle : "—"}>{d.lastHeartbeat ? new Date(d.lastHeartbeat).toLocaleString() : d.lastSeen ? new Date(d.lastSeen).toLocaleString() : "—"}{hb ? ` (${timeAgo(hb)})` : ""}</span>
                                 </Tooltip.Trigger>
                                 <Tooltip.Content>
                                   <p>{hb ? hbTitle : "No heartbeat yet"}</p>
@@ -486,7 +486,7 @@ export default function Dashboard() {
 
   return (
     <Shell active="/">
-      <PageHeader title="Dashboard" subtitle="Security posture overview â€” what's exposed, what's next, prove it's fixed"
+      <PageHeader title="Dashboard" subtitle="Security posture overview — what's exposed, what's next, prove it's fixed"
         actions={
           <div className="flex items-center gap-2">
             <RefreshButton onClick={() => loadAll(true)} />
@@ -497,7 +497,7 @@ export default function Dashboard() {
         {loadError && !loading && (
           <ErrorState message={loadError} onRetry={() => { setLoading(true); loadAll(); }} />
         )}
-        {/* Empty fleet â†’ enrollment first so no scrolling is needed */}
+        {/* Empty fleet → enrollment first so no scrolling is needed */}
         {fleetEmpty && (
           <Card>
             <Card.Header>
@@ -540,9 +540,9 @@ export default function Dashboard() {
                 <Card.Content className="flex flex-col gap-1 p-4">
                   <div className="text-2xs font-mono uppercase tracking-[0.08em] text-text-muted">Risk Score</div>
                   <div className="display text-2xl font-bold mt-1" style={rc ? { color: rc } : undefined}>
-                    <span>{summary?.riskScore ?? "â€”"}</span>
+                    <span>{summary?.riskScore ?? "—"}</span>
                   </div>
-                  <div className="text-2xs text-text-muted mt-0.5">{`source: ${summary?.source || "â€”"}`}</div>
+                  <div className="text-2xs text-text-muted mt-0.5">{`source: ${summary?.source || "—"}`}</div>
                   {hasScore ? <div className="mt-auto pt-2"><Meter pct={score} color={rc as string} label={`Risk score ${score} of 100`} /></div> : undefined}
                 </Card.Content>
               </Card>
@@ -552,7 +552,7 @@ export default function Dashboard() {
                   <div className="display text-2xl font-bold mt-1">
                     <span className={total > 0 ? "text-warning" : "text-accent"}>{total}</span>
                   </div>
-                  <div className="text-2xs text-text-muted mt-0.5">{`${critical} critical Â· ${overdue} overdue`}</div>
+                  <div className="text-2xs text-text-muted mt-0.5">{`${critical} critical · ${overdue} overdue`}</div>
                   {total > 0 ? (
                     <div className="mt-auto pt-2">
                       <div className="space-y-1">
@@ -579,7 +579,7 @@ export default function Dashboard() {
                   <div className="display text-2xl font-bold mt-1">
                     <span className={kev > 0 ? "text-danger" : "text-accent"}>{kev}</span>
                   </div>
-                  <div className="text-2xs text-text-muted mt-0.5">{kev > 0 ? `${kevOverdue} of ${kev} past SLA` : "clear â€” no known-exploited CVEs"}</div>
+                  <div className="text-2xs text-text-muted mt-0.5">{kev > 0 ? `${kevOverdue} of ${kev} past SLA` : "clear — no known-exploited CVEs"}</div>
                   <div className="mt-auto pt-2">
                     {kev > 0
                       ? <Meter pct={(kevOverdue / kev) * 100} color="var(--danger)" trackColor="color-mix(in srgb, var(--warning) 25%, transparent)" label={`${kevOverdue} of ${kev} KEV findings past SLA`} />
@@ -593,7 +593,7 @@ export default function Dashboard() {
                   <div className="display text-2xl font-bold mt-1">
                     <span className="text-text-primary">{devices.length}</span>
                   </div>
-                  <div className="text-2xs text-text-muted mt-0.5">{summary?.devices?.coverage != null ? `${summary.devices.coverage}% coverage` : `${onlineCount} online Â· ${offlineCount} offline`}</div>
+                  <div className="text-2xs text-text-muted mt-0.5">{summary?.devices?.coverage != null ? `${summary.devices.coverage}% coverage` : `${onlineCount} online · ${offlineCount} offline`}</div>
                   {devices.length > 0 ? (
                     <div className="mt-auto pt-2">
                       <div className="space-y-1">
@@ -622,7 +622,7 @@ export default function Dashboard() {
             <Card.Header>
               <div>
                 <Card.Title className="text-xs font-semibold uppercase tracking-wide">Customize dashboard</Card.Title>
-                <Card.Description className="text-2xs">Reorder (â—€ â–¶), show/hide widgets. Saved per browser.</Card.Description>
+                <Card.Description className="text-2xs">Reorder (◀ ▶), show/hide widgets. Saved per browser.</Card.Description>
               </div>
             </Card.Header>
             <Card.Content>
@@ -641,7 +641,7 @@ export default function Dashboard() {
           </Card>
         )}
 
-        {/* Widget grid â€” two columns, wide widgets span both.
+        {/* Widget grid — two columns, wide widgets span both.
             Device status and the EOL posture are hidden while the fleet is
             empty (nothing to show). */}
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-stretch">
@@ -655,7 +655,7 @@ export default function Dashboard() {
 
         {/* Footer */}
         <div className="flex items-center justify-between text-2xs text-text-muted mono pt-2 pb-4">
-          <span>VMR on-prem Â· signed artifacts Â· hash-chained audit</span>
+          <span>VMR on-prem · signed artifacts · hash-chained audit</span>
           <span>{summary?.source && `source: ${summary.source}`}</span>
         </div>
       </Content>

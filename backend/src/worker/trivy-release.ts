@@ -8,7 +8,7 @@
  *   - platformSetting `trivy_update_available` = {latest, staged, seenAt}
  *   - audit event `trivy.update_available`
  *   - integration webhook dispatch `trivy.update_available` (existing
- *     webhook fleet â€” same pipeline as remediation events)
+ *     webhook fleet — same pipeline as remediation events)
  *
  * Works for air-gapped ops too: if GitHub is unreachable the check is
  * silently skipped until the next tick. A CI alternative lives at
@@ -168,7 +168,7 @@ const TRIVY_DIR = resolveTrivyDir();
       if (age < maxAgeMs) return { ok: false, skipped: `db seed fresh (${Math.round(age / 3600000)}h old)` };
     }
     const trivyExe = path.join(TRIVY_DIR, 'trivy-windows-amd64.exe');
-    if (!fs.existsSync(trivyExe)) return { ok: false, error: 'staged trivy binary missing â€” cannot refresh db' };
+    if (!fs.existsSync(trivyExe)) return { ok: false, error: 'staged trivy binary missing — cannot refresh db' };
     await new Promise<void>((resolve) => {
       execFile(trivyExe, ['image', '--download-db-only'], { timeout: 900_000 }, () => resolve());
     });
@@ -194,7 +194,7 @@ let started = false;
  * Sync the local mirror to a specific upstream version (engine auto-update):
  * downloads the platform binaries + fresh DB seed into agent/dist/trivy/ and
  * writes trivy-meta.json. Runs the sync script logic in-process (no shell):
- * fetch from GitHub releases, verify, stage. Network-required â€” best effort.
+ * fetch from GitHub releases, verify, stage. Network-required — best effort.
  */
 export async function syncTrivyMirror(version: string): Promise<{ ok: boolean; error?: string }> {
   function resolveTrivyDir(): string {
@@ -225,7 +225,7 @@ const TRIVY_DIR = resolveTrivyDir();
       if (!res.ok || !res.body) return { ok: false, error: `${t.asset}: HTTP ${res.status}` };
       const buf = Buffer.from(await res.arrayBuffer());
       if (t.isExe) {
-        // zip: find trivy.exe inside (ZipInflate via trivy is overkill here â€”
+        // zip: find trivy.exe inside (ZipInflate via trivy is overkill here —
         // delegate to the staged trivy binary? simpler: store zip and let the
         // sync script path handle extraction. For in-process: use the
         // platform unzip via child PowerShell when on Windows server).

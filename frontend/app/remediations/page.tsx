@@ -53,7 +53,7 @@ function ErrorState({ message, onRetry }: { message: string; onRetry: () => void
 export default function RemediationsPage() {
   const { can, is, role } = useRole();
   const canAct = can("approve"); // Operator+ approves/dispatches/verifies/rolls back
-  // Global auto-remediation switch (same setting the Policies page owns â€”
+  // Global auto-remediation switch (same setting the Policies page owns —
   // mirrored here because this is where operators live). SuperAdmin-only.
   const [autoRem, setAutoRem] = useState(false);
   const [autoRemLoading, setAutoRemLoading] = useState(true);
@@ -101,10 +101,10 @@ export default function RemediationsPage() {
   const [bulkRejectOpen, setBulkRejectOpen] = useState(false);
   const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
   // Bulk selection: ids of checked rows (page-scoped "select all" + per-row).
-  // Stale ids are harmless â€” the server reports them per item (404) in results.
+  // Stale ids are harmless — the server reports them per item (404) in results.
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [expanded, setExpanded] = useState<string | null>(null);
-  // Mount gate: silentSecs derives from wall-clock Date.now() â€” SSR and
+  // Mount gate: silentSecs derives from wall-clock Date.now() — SSR and
   // hydration would disagree (React #418). Pre-mount, assume not-silent.
   const [mounted, setMounted] = useState(false);
   useEffect(() => { setMounted(true); }, []);
@@ -198,12 +198,12 @@ export default function RemediationsPage() {
   }, [devices]);
 
   async function toggleAutoRem() {
-    if (!canAutoRem) { setAutoRemMsg(`You need SuperAdmin permissions to change auto-remediation â€” you are signed in as ${role || "not signed in"}.`); setTimeout(() => setAutoRemMsg(""), 6000); return; }
+    if (!canAutoRem) { setAutoRemMsg(`You need SuperAdmin permissions to change auto-remediation — you are signed in as ${role || "not signed in"}.`); setTimeout(() => setAutoRemMsg(""), 6000); return; }
     const newVal = !autoRem;
     setAutoRem(newVal);
     try {
       const r = await fetch(`${API}/settings`, { method: "PUT", headers: { "Content-Type": "application/json", ...authHeaders() }, body: JSON.stringify({ key: "auto_remediation_enabled", value: newVal ? "true" : "false" }) });
-      if (!r) { setAutoRem(!newVal); setAutoRemMsg("Network error â€” cannot reach API (is backend on :3001?)"); }
+      if (!r) { setAutoRem(!newVal); setAutoRemMsg("Network error — cannot reach API (is backend on :3001?)"); }
       else if (!r.ok) {
         setAutoRem(!newVal);
         const j = await r.json().catch(() => ({}));
@@ -212,11 +212,11 @@ export default function RemediationsPage() {
           : `Couldn't update auto-remediation (${r.status})${typeof j.error === "string" ? `: ${j.error.slice(0, 80)}` : ""}.`);
       }
       else setAutoRemMsg(newVal
-        ? "Auto-remediation is now ON â€” vulnerable packages will be patched automatically after each scan."
-        : "Auto-remediation is now OFF â€” agents will no longer patch automatically.");
+        ? "Auto-remediation is now ON — vulnerable packages will be patched automatically after each scan."
+        : "Auto-remediation is now OFF — agents will no longer patch automatically.");
     } catch {
       setAutoRem(!newVal);
-      setAutoRemMsg("Network error â€” cannot reach API (is backend on :3001?)");
+      setAutoRemMsg("Network error — cannot reach API (is backend on :3001?)");
     }
     setTimeout(() => setAutoRemMsg(""), 6000);
   }
@@ -229,7 +229,7 @@ export default function RemediationsPage() {
   // Needs-attention join: the digest rolls up remediation.needs_attention
   // audit events ({taskId, reason, cve}) for the last 24h; a backend
   // workstream may also stamp an attention reason onto the task itself.
-  // Either source renders a chip â€” absent fields skip silently, never break.
+  // Either source renders a chip — absent fields skip silently, never break.
   const attentionByTask = useMemo(() => {
     const m = new Map<string, any>();
     for (const n of digest?.needsAttention || []) {
@@ -327,16 +327,16 @@ export default function RemediationsPage() {
         if (gp.kb && gp.kb.ok === false) blocks.push("KB gate would block dispatch");
         flash(`Task approved.${need}${blocks.length ? ` Warning: ${blocks.join("; ")} (${gp.managers?.reason || gp.kb?.reason || "see task"}).` : ""}`);
       } else if (verb === "reject") {
-        flash("Task rejected. This is final â€” the finding stays open.");
+        flash("Task rejected. This is final — the finding stays open.");
       } else if (verb === "verify") {
-        flash(j.task?.status === "verified_fixed" ? "Verified â€” the fix is confirmed on the host." : "Verification ran.");
+        flash(j.task?.status === "verified_fixed" ? "Verified — the fix is confirmed on the host." : "Verification ran.");
       } else if (verb === "rollback") {
-        flash("Rollback started â€” the task returns to the queue.");
+        flash("Rollback started — the task returns to the queue.");
       } else {
         flash(`${verb[0].toUpperCase()}${verb.slice(1)} done.`);
       }
       await load();
-    } catch { flash("Network error â€” cannot reach API (is backend on :3001?)"); }
+    } catch { flash("Network error — cannot reach API (is backend on :3001?)"); }
     setBusyId(null);
   }
 
@@ -381,7 +381,7 @@ export default function RemediationsPage() {
         setSelected(new Set());
       }
       await load();
-    } catch { flash("Network error â€” cannot reach API (is backend on :3001?)"); }
+    } catch { flash("Network error — cannot reach API (is backend on :3001?)"); }
     setBulkBusy(false);
   }
 
@@ -411,9 +411,9 @@ export default function RemediationsPage() {
   // sentence (+ whether it passed), covering every shape the verify route emits:
   // version-compare, software-removed, package-absence, agent-attestation,
   // no-finding, finding-missing, rescan, fallback.
-  // "software-removed" only describes software_remove tasks â€” for install /
+  // "software-removed" only describes software_remove tasks — for install /
   // update tasks the same absence check is a package-absence probe, so those
-  // render the honest "package-absent (installed â€¦)" label with whatever
+  // render the honest "package-absent (installed …)" label with whatever
   // installed-version detail the payload carries (live E2E: install-task
   // chips reading "software-removed" confused operators).
   function humanVerification(v: any, action?: string): { text: string; ok: boolean | null } | null {
@@ -422,8 +422,8 @@ export default function RemediationsPage() {
       case "version-compare": {
         const ok = (typeof v.compare === "number" ? v.compare : -1) >= 0;
         return ok
-          ? { ok: true, text: `Verified fixed â€” installed ${v.installedVersion} meets or exceeds the required ${v.targetVersion}.` }
-          : { ok: false, text: `Not fixed â€” installed ${v.installedVersion} is still older than the required ${v.targetVersion}. The command ran, but the host's package manager had no newer build of this package (kernel CVEs on Ubuntu ship as new versioned packages, not same-name upgrades).` };
+          ? { ok: true, text: `Verified fixed — installed ${v.installedVersion} meets or exceeds the required ${v.targetVersion}.` }
+          : { ok: false, text: `Not fixed — installed ${v.installedVersion} is still older than the required ${v.targetVersion}. The command ran, but the host's package manager had no newer build of this package (kernel CVEs on Ubuntu ship as new versioned packages, not same-name upgrades).` };
       }
       case "package-absence":
       case "software-removed": {
@@ -432,20 +432,20 @@ export default function RemediationsPage() {
         const removed = v.method === "software-removed" && action === "software_remove";
         return v.softwareMissing
           ? removed
-            ? { ok: true, text: `Verified fixed â€” ${name} was removed from the host.` }
-            : { ok: true, text: `Verified fixed â€” package-absent: ${name} is not installed on the host${installed}.` }
-          : { ok: false, text: `Not fixed â€” ${name} is still installed on the host${installed}.` };
+            ? { ok: true, text: `Verified fixed — ${name} was removed from the host.` }
+            : { ok: true, text: `Verified fixed — package-absent: ${name} is not installed on the host${installed}.` }
+          : { ok: false, text: `Not fixed — ${name} is still installed on the host${installed}.` };
       }
       case "agent-attestation": {
         const ok = typeof v.verified === "boolean" ? v.verified : null;
-        return { ok, text: "Agent attested a state change (before/after fingerprints differ) â€” no package version on record to compare." };
+        return { ok, text: "Agent attested a state change (before/after fingerprints differ) — no package version on record to compare." };
       }
       case "no-finding":
         return { ok: null, text: "No finding is linked to this task, so there was nothing to re-check on the host." };
       case "finding-missing":
-        return { ok: null, text: "The linked finding no longer exists (device removed or finding dismissed) â€” verification skipped." };
+        return { ok: null, text: "The linked finding no longer exists (device removed or finding dismissed) — verification skipped." };
       case "rescan":
-        return { ok: !!v.stillVulnerable ? false : true, text: v.stillVulnerable ? "A fresh scan still reports this CVE on the host." : "A fresh scan no longer reports this CVE â€” fixed." };
+        return { ok: !!v.stillVulnerable ? false : true, text: v.stillVulnerable ? "A fresh scan still reports this CVE on the host." : "A fresh scan no longer reports this CVE — fixed." };
       default:
         return { ok: typeof v.verified === "boolean" ? v.verified : null, text: `Verification (${v.method || "unknown"}): ${JSON.stringify(v).slice(0, 160)}` };
     }
@@ -463,12 +463,12 @@ export default function RemediationsPage() {
           <Alert status={digest.breaker?.tripped || digest.needsAttention?.length > 0 ? "warning" : "success"}>
             <Alert.Indicator />
             <Alert.Content>
-              <Alert.Title className="text-xs font-semibold">Auto-remediation â€” last 24h</Alert.Title>
+              <Alert.Title className="text-xs font-semibold">Auto-remediation — last 24h</Alert.Title>
               <Alert.Description className="text-xs">
-                {digest.autoCreated} created Â· {digest.retried} retried Â· {digest.timedOut} timed out Â· {digest.suppressed} skipped (already handled) Â· {digest.ringWaiting} waiting on canary{digest.errors ? ` Â· ${digest.errors} errors` : ""}
+                {digest.autoCreated} created · {digest.retried} retried · {digest.timedOut} timed out · {digest.suppressed} skipped (already handled) · {digest.ringWaiting} waiting on canary{digest.errors ? ` · ${digest.errors} errors` : ""}
                 {digest.breaker?.tripped && <span className="block mt-0.5 text-danger font-medium">Circuit breaker OPEN: {digest.breaker.detail}</span>}
                 {digest.needsAttention?.length > 0 && (
-                  <span className="block mt-0.5">Needs review: {digest.needsAttention.slice(0, 3).map((n: any) => (n.cve ? `${n.cve} (${n.reason})` : `task â€¦${String(n.taskId || "").slice(-6)}`)).join(", ")}{digest.needsAttention.length > 3 ? ` +${digest.needsAttention.length - 3} more` : ""}</span>
+                  <span className="block mt-0.5">Needs review: {digest.needsAttention.slice(0, 3).map((n: any) => (n.cve ? `${n.cve} (${n.reason})` : `task …${String(n.taskId || "").slice(-6)}`)).join(", ")}{digest.needsAttention.length > 3 ? ` +${digest.needsAttention.length - 3} more` : ""}</span>
                 )}
               </Alert.Description>
             </Alert.Content>
@@ -485,7 +485,7 @@ export default function RemediationsPage() {
                 <Tooltip.Trigger>
                   <span className="flex items-center gap-2">
                     <span className="mono text-2xs uppercase tracking-wide text-text-muted">auto-remediation</span>
-                    <Chip color={autoRem ? "success" : "default"} variant="soft" size="sm" className="font-mono text-2xs">{autoRemLoading ? "â€¦" : autoRem ? "ON" : "OFF"}</Chip>
+                    <Chip color={autoRem ? "success" : "default"} variant="soft" size="sm" className="font-mono text-2xs">{autoRemLoading ? "…" : autoRem ? "ON" : "OFF"}</Chip>
                     <Switch
                       isSelected={autoRem}
                       onChange={() => toggleAutoRem()}
@@ -501,7 +501,7 @@ export default function RemediationsPage() {
                     </Switch>
                   </span>
                 </Tooltip.Trigger>
-                <Tooltip.Content>{canAutoRem ? "Toggle global auto-remediation (also on Policies)" : `Requires SuperAdmin â€” you are ${role || "not signed in"}`}</Tooltip.Content>
+                <Tooltip.Content>{canAutoRem ? "Toggle global auto-remediation (also on Policies)" : `Requires SuperAdmin — you are ${role || "not signed in"}`}</Tooltip.Content>
               </Tooltip>
               <RefreshButton loading={refreshing} onClick={() => load(true)} />
             </div>
@@ -633,11 +633,11 @@ export default function RemediationsPage() {
                       const p = paramsOf(t);
                       const rj = typeof t.resultJson === "string" ? (() => { try { return JSON.parse(t.resultJson); } catch { return null; } })() : t.resultJson;
                       const hasResult = Boolean(rj && (rj.stdout || rj.verification || rj.exitCode !== undefined || rj.preHash || rj.postHash || rj.receivedAt));
-                      const target = p.pkg || p.kb || p.name || p.service || p.key || "â€”";
+                      const target = p.pkg || p.kb || p.name || p.service || p.key || "—";
                       const cve = (t.findingId && findingCve[t.findingId]) || (t as any).finding?.vulnerability?.cveId || (t as any).finding?.cveId || (t as any).finding?.cve || (t as any).vulnerability?.cveId || p.cve || p.cveId || "";
                       const open = expanded === t.id;
                       // "failed" after a clean exit + failed verification means NOT FIXED,
-                      // not "the command broke" â€” label it so operators don't retry blindly.
+                      // not "the command broke" — label it so operators don't retry blindly.
                       const statusLabel = t.status === "failed" && rj && rj.exitCode === 0 && rj.verification
                         ? "Not fixed"
                         : humanStatus(t.status);
@@ -647,7 +647,7 @@ export default function RemediationsPage() {
                       const silentOver60 = (t.status === "dispatched" || t.status === "executing") && silentSecs > 60;
                       // Attestation states: verified (success + verified) vs
                       // pending-verify (success, attested, awaiting verify) vs
-                      // unverified (success with attestation none/empty â€” grey,
+                      // unverified (success with attestation none/empty — grey,
                       // never a success look). resultJson.attestation is one of
                       // 'agent' | 'server' | 'none' (or absent).
                       const att = typeof rj?.attestation === "string" ? rj.attestation : "";
@@ -663,11 +663,11 @@ export default function RemediationsPage() {
                       } else if (successPending) {
                         chipColor = "warning";
                         chipLabel = "Pending verify";
-                        chipTip = "Command succeeded â€” awaiting verification";
+                        chipTip = "Command succeeded — awaiting verification";
                       } else if (successNoAtt) {
                         chipColor = "default";
                         chipLabel = "Unverified";
-                        chipTip = "No attestation recorded â€” the result was never verified";
+                        chipTip = "No attestation recorded — the result was never verified";
                       }
                       const statusChip = chipTip ? (
                         <Tooltip>
@@ -695,12 +695,12 @@ export default function RemediationsPage() {
                             {(t.status === "dispatched" || t.status === "executing") ? (
                               <span className="flex items-center gap-1.5 flex-wrap">
                                 <Spinner size="sm" color="current" />
-                                <span className="mono text-2xs text-text-secondary">{t.status === "dispatched" ? "Dispatchedâ€¦" : "Executingâ€¦"}</span>
+                                <span className="mono text-2xs text-text-secondary">{t.status === "dispatched" ? "Dispatched…" : "Executing…"}</span>
                                 {attentionChip}
                                 {hasResult && (
                                   <Tooltip>
                                     <Tooltip.Trigger>
-                                      <HeroButton isIconOnly variant="ghost" size="sm" aria-label="Toggle details" onPress={() => setExpanded(open ? null : t.id)}>{open ? "â–¾" : "â–¸"}</HeroButton>
+                                      <HeroButton isIconOnly variant="ghost" size="sm" aria-label="Toggle details" onPress={() => setExpanded(open ? null : t.id)}>{open ? "▾" : "▸"}</HeroButton>
                                     </Tooltip.Trigger>
                                     <Tooltip.Content>Toggle details</Tooltip.Content>
                                   </Tooltip>
@@ -712,7 +712,7 @@ export default function RemediationsPage() {
                                 {attentionChip}
                                 <Tooltip>
                                   <Tooltip.Trigger>
-                                    <HeroButton isIconOnly variant="ghost" size="sm" aria-label="Toggle details" onPress={() => setExpanded(open ? null : t.id)}>{open ? "â–¾" : "â–¸"}</HeroButton>
+                                    <HeroButton isIconOnly variant="ghost" size="sm" aria-label="Toggle details" onPress={() => setExpanded(open ? null : t.id)}>{open ? "▾" : "▸"}</HeroButton>
                                   </Tooltip.Trigger>
                                   <Tooltip.Content>Toggle details</Tooltip.Content>
                                 </Tooltip>
@@ -731,9 +731,9 @@ export default function RemediationsPage() {
                               <Tooltip.Content>{String(target)}</Tooltip.Content>
                             </Tooltip>
                           </Table.Cell>
-                          <Table.Cell className="mono text-2xs whitespace-nowrap">{cve ? <Link href={`/findings?q=${cve}`} className="text-accent hover:underline">{cve}</Link> : <span className="text-text-muted">â€”</span>}</Table.Cell>
-                          <Table.Cell className="mono text-2xs whitespace-nowrap">{t.deviceId ? <Link href={`/devices/${t.deviceId}`} className="text-accent hover:underline">{deviceName[t.deviceId] || String(t.deviceId).slice(-8)}</Link> : "â€”"}</Table.Cell>
-                          <Table.Cell className="mono text-2xs text-text-muted whitespace-nowrap">{t.createdAt ? new Date(t.createdAt).toLocaleString() : "â€”"}</Table.Cell>
+                          <Table.Cell className="mono text-2xs whitespace-nowrap">{cve ? <Link href={`/findings?q=${cve}`} className="text-accent hover:underline">{cve}</Link> : <span className="text-text-muted">—</span>}</Table.Cell>
+                          <Table.Cell className="mono text-2xs whitespace-nowrap">{t.deviceId ? <Link href={`/devices/${t.deviceId}`} className="text-accent hover:underline">{deviceName[t.deviceId] || String(t.deviceId).slice(-8)}</Link> : "—"}</Table.Cell>
+                          <Table.Cell className="mono text-2xs text-text-muted whitespace-nowrap">{t.createdAt ? new Date(t.createdAt).toLocaleString() : "—"}</Table.Cell>
                           <Table.Cell>
                             <div className="flex gap-1 flex-wrap">
                               {!canAct ? (
@@ -814,7 +814,7 @@ export default function RemediationsPage() {
                                     </Tooltip>
                                   </span>
                                 ) : (
-                                  <span className="mono text-2xs text-text-muted self-center">waiting for agent (â‰¤60s)</span>
+                                  <span className="mono text-2xs text-text-muted self-center">waiting for agent (≤60s)</span>
                                 )
                               ) : t.status === "success" ? (
                                 <>
@@ -854,7 +854,7 @@ export default function RemediationsPage() {
                                   </Tooltip>
                                 </>
                               ) : (
-                                <span className="mono text-2xs text-text-muted">â€”</span>
+                                <span className="mono text-2xs text-text-muted">—</span>
                               )}
                             </div>
                           </Table.Cell>
@@ -865,7 +865,7 @@ export default function RemediationsPage() {
                           const ver = humanVerification(rj.verification, t.action);
                           const cmdOk = rj.exitCode === 0;
                           const summary = ver?.ok === false
-                            ? "The command ran on the host, but verification found the vulnerability is still there â€” the finding stays open."
+                            ? "The command ran on the host, but verification found the vulnerability is still there — the finding stays open."
                             : ver?.ok === true
                               ? "Command ran and verification confirmed the fix."
                               : cmdOk
@@ -877,7 +877,7 @@ export default function RemediationsPage() {
                                 <div className="text-xs space-y-2 p-2">
                                   {rj.rejected && (
                                     <div className="font-medium text-vermilion">
-                                      Rejected by {rj.rejectedBy || "an operator"} on {rj.rejectedAt ? new Date(rj.rejectedAt).toLocaleString() : "unknown date"} â€” no command was sent to the host.
+                                      Rejected by {rj.rejectedBy || "an operator"} on {rj.rejectedAt ? new Date(rj.rejectedAt).toLocaleString() : "unknown date"} — no command was sent to the host.
                                       {rj.rejectedReason ? ` Reason: ${rj.rejectedReason}` : ""}
                                     </div>
                                   )}
@@ -887,7 +887,7 @@ export default function RemediationsPage() {
                                     <span className={cmdOk ? "text-teal-600 dark:text-teal-400" : "text-vermilion"}>
                                       {cmdOk ? "command completed successfully" : `command failed (exit ${rj.exitCode})`}
                                     </span>
-                                    {rj.receivedAt && <span className="text-text-muted"> â€¢ reported {new Date(rj.receivedAt).toLocaleString()}</span>}
+                                    {rj.receivedAt && <span className="text-text-muted"> • reported {new Date(rj.receivedAt).toLocaleString()}</span>}
                                   </div>
                                   {rj.stdout && (
                                     <div>
@@ -903,7 +903,7 @@ export default function RemediationsPage() {
                                     </div>
                                   )}
                                   <div className="mono text-2xs text-text-muted">
-                                    Before/after state fingerprints (tamper-evident): {String(rj.preHash || "â€”").slice(0, 20)}â€¦ â†’ {String(rj.postHash || "â€”").slice(0, 20)}â€¦
+                                    Before/after state fingerprints (tamper-evident): {String(rj.preHash || "—").slice(0, 20)}… → {String(rj.postHash || "—").slice(0, 20)}…
                                   </div>
                                 </div>
                               </Table.Cell>
@@ -1022,7 +1022,7 @@ export default function RemediationsPage() {
               </AlertDialog.Header>
               <AlertDialog.Body>
                 <div className="text-xs text-text-secondary">
-                  Deleted tasks are removed from the queue (each deletion is audited). Live tasks â€” scheduled, dispatched, executing, or succeeded-awaiting-verify â€” are <span className="font-medium text-text-primary">refused individually</span>, never force-deleted.
+                  Deleted tasks are removed from the queue (each deletion is audited). Live tasks — scheduled, dispatched, executing, or succeeded-awaiting-verify — are <span className="font-medium text-text-primary">refused individually</span>, never force-deleted.
                 </div>
               </AlertDialog.Body>
               <AlertDialog.Footer>
@@ -1034,8 +1034,8 @@ export default function RemediationsPage() {
         </AlertDialog.Backdrop>
 
         <div className="flex items-center justify-between text-2xs text-text-muted mono pt-1">
-          <span>Flow: approve â†’ dispatch â†’ agent executes signed command â†’ result â†’ verify â†’ (rollback if needed)</span>
-          <span>{paged.length} of {filtered.length} shown (page {safePage}/{totalPages}) â€¢ auto-refresh 10s</span>
+          <span>Flow: approve → dispatch → agent executes signed command → result → verify → (rollback if needed)</span>
+          <span>{paged.length} of {filtered.length} shown (page {safePage}/{totalPages}) • auto-refresh 10s</span>
         </div>
       </Content>
       {msg && (

@@ -1,4 +1,4 @@
-﻿"use client";
+"use client";
 import { Suspense, useEffect, useState } from "react";
 import Link from "next/link";
 import Image from "next/image";
@@ -66,9 +66,9 @@ function LoginInner() {
           document.cookie = "vmr_token=; path=/; max-age=0; SameSite=Lax";
         } catch { /* ignore */ }
         notifyAuthChange();
-        setMsg("Session expired â€” please sign in again.");
+        setMsg("Session expired — please sign in again.");
       } catch {
-        if (!cancelled) setMsg(`Cannot reach API at ${api} â€” is the backend running on :3001?`);
+        if (!cancelled) setMsg(`Cannot reach API at ${api} — is the backend running on :3001?`);
       } finally {
         if (!cancelled) setChecking(false);
       }
@@ -90,8 +90,8 @@ function LoginInner() {
       const j = await r.json().catch(() => ({}));
       if (!r.ok) {
         if (j.mfaRequired) { setMfaRequired(true); setMsg("Enter the 6-digit code from your authenticator app"); return; }
-        setMsg(j.error === "Invalid credentials" ? "Invalid credentials â€” check email and password" : `Error: ${typeof j.error === "string" ? j.error : JSON.stringify(j.error)}`);
-        if (!r.status) setMsg(`Cannot reach API at ${api} â€” is the backend running on :3001?`);
+        setMsg(j.error === "Invalid credentials" ? "Invalid credentials — check email and password" : `Error: ${typeof j.error === "string" ? j.error : JSON.stringify(j.error)}`);
+        if (!r.status) setMsg(`Cannot reach API at ${api} — is the backend running on :3001?`);
         jiggle();
         return;
       }
@@ -99,7 +99,7 @@ function LoginInner() {
       localStorage.setItem("vmr_user", JSON.stringify(j.user));
       document.cookie = `vmr_token=${j.token}; path=/; max-age=28800; SameSite=Lax`;
       notifyAuthChange();
-      setMsgOk(true); setMsg(`Welcome, ${j.user.role} â€” taking you to the consoleâ€¦`);
+      setMsgOk(true); setMsg(`Welcome, ${j.user.role} — taking you to the console…`);
       // Navigate at once (no dead pause), then enforce arrival: if a client-
       // router quirk ever swallows the push, fall back to a full reload so the
       // user can never be stuck staring at this form after a successful login.
@@ -112,7 +112,7 @@ function LoginInner() {
           }
         } catch { try { window.location.assign(nextPath); } catch {} }
       }, 1500);
-    } catch { setMsg(`Network error â€” is the backend running on :3001?`); jiggle(); }
+    } catch { setMsg(`Network error — is the backend running on :3001?`); jiggle(); }
     finally { setLoading(false); }
   }
 
@@ -124,7 +124,7 @@ function LoginInner() {
           <div className="flex flex-col items-center mb-8 text-center">
             <Image src={logo} alt="VMR" width={72} height={64} className="rounded-2xl" priority />
             <div className="display text-xl font-bold text-text-primary mt-4">VMR Console</div>
-            <div className="text-2xs text-text-muted mt-1">Vulnerability Management & Remediation Â· On-prem</div>
+            <div className="text-2xs text-text-muted mt-1">Vulnerability Management & Remediation · On-prem</div>
           </div>
 
           <form onSubmit={submit}>
@@ -150,7 +150,7 @@ function LoginInner() {
                     className="w-full bg-[var(--bg-input)] border border-amber-500/40 rounded-md px-3 py-2 text-sm text-text-primary focus:border-accent outline-none tracking-[0.3em] text-center" />
                 </TextField>
               )}
-              <Button variant="primary" type="submit" loading={loading} disabled={checking} className="w-full !py-2">{checking ? "Checking sessionâ€¦" : loading ? "Signing inâ€¦" : "Sign in"}</Button>
+              <Button variant="primary" type="submit" loading={loading} disabled={checking} className="w-full !py-2">{checking ? "Checking session…" : loading ? "Signing in…" : "Sign in"}</Button>
               {msg && (
                 <Alert status={msgOk ? "accent" : "danger"} className="text-xs">
                   <Alert.Indicator />
@@ -163,13 +163,13 @@ function LoginInner() {
           </form>
 
           <div className="mt-4 text-center">
-            <Link href="/" className="text-xs text-accent hover:underline">â† Back to console</Link>
+            <Link href="/" className="text-xs text-accent hover:underline">← Back to console</Link>
           </div>
 
           <div className="mt-6 text-center text-2xs text-text-muted leading-relaxed">
             <div className="font-mono">admin@vmr.local / Admin123! (SuperAdmin)</div>
-            <div className="font-mono">analyst@vmr.local / Analyst123! Â· operator@vmr.local / Operator123!</div>
-            <div className="font-mono">auditor@vmr.local / Auditor123! Â· viewer@vmr.local / Viewer123!</div>
+            <div className="font-mono">analyst@vmr.local / Analyst123! · operator@vmr.local / Operator123!</div>
+            <div className="font-mono">auditor@vmr.local / Auditor123! · viewer@vmr.local / Viewer123!</div>
             <div className="mt-1 text-text-muted/60">Run <span className="mono">npx tsx src/seed.ts</span> in backend/ if login fails</div>
           </div>
         </div>

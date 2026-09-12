@@ -1,4 +1,4 @@
-﻿import { Router } from 'express';
+import { Router } from 'express';
 import { z } from 'zod';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -27,14 +27,14 @@ function lanServerUrls(): string[] {
   }
 }
 import { waitForCommands, pushCommands } from '../../lib/realtime.js';
-// Real-time liveness registry (instant online/offline) â€” see lib/liveness.ts.
+// Real-time liveness registry (instant online/offline) — see lib/liveness.ts.
 import { markAlive, markOfflineNow, isLive, startLivenessSweeper, OFFLINE_AFTER_MS } from '../../lib/liveness.js';
 
 // Liveness sweeper: flips Agent.status active<->offline every 15s based on
-// the real-time registry (and starts once at import â€” routes load in prod
+// the real-time registry (and starts once at import — routes load in prod
 // before the first request). Skipped under vitest via NODE_ENV=test.
 if (process.env.NODE_ENV !== 'test') startLivenessSweeper();
-// Canonical activation predicate (shared lib) â€” lifecycle/routes.ts re-exports it.
+// Canonical activation predicate (shared lib) — lifecycle/routes.ts re-exports it.
 import { exceptionActiveState } from '../lifecycle/routes.js';
 
 // Finding states a fresh ingest may REOPEN onto the same row when the
@@ -148,7 +148,7 @@ if (process.env.NODE_ENV !== 'test') {
 
 // SOAR-ready lifecycle shape on every device payload: {state, daysSinceEol,
 // osBuild, exception}. exception is the ACTIVE exception (unexpired + quorum)
-// or null â€” expired/pending rows stay history, never surfaced as active.
+// or null — expired/pending rows stay history, never surfaced as active.
 function deviceLifecyclePayload(d: any, excRow: any | null): any {
   const now = Date.now();
   let exception: any = null;
@@ -168,7 +168,7 @@ function deviceLifecyclePayload(d: any, excRow: any | null): any {
 }
 
 // Fallback (DB-down) shape: no lifecycle/exception data exists in memory, but
-// the object contract is unconditional â€” `unknown` is the truthful member of
+// the object contract is unconditional — `unknown` is the truthful member of
 // the 6-state vocabulary for "no lifecycle data", so consumers never null-guard.
 function fallbackLifecyclePayload(d: any): any {
   return { state: 'unknown', daysSinceEol: null, osBuild: d?.osBuild ?? null, exception: null };
@@ -177,7 +177,7 @@ function fallbackLifecyclePayload(d: any): any {
 // Pending-reboot derivation: the LATEST task result for the device decides.
 // A latest result with exitCode 3010 / rebootRequired=true means the agent
 // installed something that still needs a restart; any newer non-reboot
-// result (or no result at all) clears it â€” absent reboot evidence the flag
+// result (or no result at all) clears it — absent reboot evidence the flag
 // is false. Shape: { flag, since, source }.
 function emptyPendingReboot(): { flag: boolean; since: string | null; source: any } {
   return { flag: false, since: null, source: null };
@@ -213,7 +213,7 @@ export function mergeReboot(taskDerived: { flag: boolean; since: string | null; 
   };
 }
 
-// â”€â”€ Ports/services snapshots (latest-only retention) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── Ports/services snapshots (latest-only retention) ─────────────────────
 // The agent reports listening ports + running services every cycle
 // (collectors.ports/services, plus the osquery enrichment collectors). The
 // backend accepts them in the ingest schema but historically dropped them.
@@ -243,7 +243,7 @@ export function pickServicesSnapshot(collectors: any): any[] | null {
 }
 
 // Parse a stored snapshot back to an array (sqlite keeps a JSON string,
-// postgres a Json value). Never throws â€” unparseable/missing â†’ [].
+// postgres a Json value). Never throws — unparseable/missing → [].
 export function parseSnapshotJson(raw: unknown): any[] {
   try {
     if (raw === null || raw === undefined) return [];
@@ -272,7 +272,7 @@ function pendingRebootFromTasks(newestFirst: any[]): { flag: boolean; since: str
   };
 }
 
-// â”€â”€ Hotfix-coverage plausibility heuristic (live E2E finding) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── Hotfix-coverage plausibility heuristic (live E2E finding) ─────────────
 // A Windows host carrying many OS-build findings while reporting only a
 // couple of KB rows means the collector is missing cumulatives (1507 RTM
 // showed 1174 vulns vs 2 helper KBs; Win7 SP1 showed zero OS KBs). Rather
@@ -306,24 +306,24 @@ export function evaluateHotfixCoverage(
       kbCount,
       openOsFindingCount,
       implausible: true,
-      reason: `Only ${kbCount} KB hotfix${kbCount === 1 ? '' : 'es'} reported against ${osFindings} open OS findings â€” hotfix inventory is likely incomplete (collector may be missing cumulative updates).`,
+      reason: `Only ${kbCount} KB hotfix${kbCount === 1 ? '' : 'es'} reported against ${osFindings} open OS findings — hotfix inventory is likely incomplete (collector may be missing cumulative updates).`,
     };
   }
   // No finding counts available (list path): still flag a total absence of
-  // KB rows on a Windows host â€” no real install has zero QFE history.
+  // KB rows on a Windows host — no real install has zero QFE history.
   if (openOsFindingCount === null && kbCount === 0) {
     return {
       kbCount,
       openOsFindingCount,
       implausible: true,
-      reason: 'Windows host reports zero KB hotfix rows â€” hotfix inventory is likely incomplete (collector may be missing cumulative updates).',
+      reason: 'Windows host reports zero KB hotfix rows — hotfix inventory is likely incomplete (collector may be missing cumulative updates).',
     };
   }
   return { kbCount, openOsFindingCount, implausible: false, reason: null };
 }
 
 // Batched hotfix-coverage computation for the device list. KB rows hide in
-// names like "Update for Windows 10 (KB4480730)" â€” SQLite `contains` is
+// names like "Update for Windows 10 (KB4480730)" — SQLite `contains` is
 // case-insensitive LIKE but has no regex, so load the WINDOWS devices'
 // software names and count with a real regex in JS. Linux devices are
 // skipped (heuristic is Windows-only).
@@ -447,7 +447,7 @@ inventoryRouter.get('/', async (req, res) => {
   const data = await withDb(async () => {
     const where: any = {};
     const qRaw = String(req.query.q ?? '').trim();
-    // Devices list search (live E2E: only findings had `q` â€” operators type
+    // Devices list search (live E2E: only findings had `q` — operators type
     // a hostname into the one search box they can see). Matches hostname,
     // group, or os (case-insensitive on sqlite LIKE).
     if (qRaw) where.OR = [{ hostname: { contains: qRaw } }, { group: { contains: qRaw } }, { os: { contains: qRaw } }];
@@ -512,7 +512,7 @@ inventoryRouter.get('/:id', async (req, res) => {
     const hotfix = await hotfixCoverageForDevices([d.id], new Map([[d.id, d.os]]));
     // Scanner-says-patched context (live E2E lesson): a package can be
     // installed with NO open findings because the host's trivy run reported
-    // it clean (Ubuntu backports) â€” without that context an analyst may
+    // it clean (Ubuntu backports) — without that context an analyst may
     // re-flag it manually. Count resolved-finding evidence per package name.
     const resolvedRows = await prisma.finding.findMany({
       where: { deviceId: d.id, status: { in: ['verified_fixed', 'dismissed'] } },
@@ -546,7 +546,7 @@ const inventorySchema = z.object({
   arch: z.string().optional(),
   criticality: z.number().min(1).max(4).optional(),
   ipAddress: z.string().nullable().optional(),
-  // Build-stamped agent version (ldflags) â€” persisted to Agent.version so the
+  // Build-stamped agent version (ldflags) — persisted to Agent.version so the
   // fleet view tracks self-updates. Optional: old agents omit it.
   agentVersion: z.string().max(32).optional(),
   collectors: z.object({
@@ -554,7 +554,7 @@ const inventorySchema = z.object({
     ports: z.array(z.record(z.any())).optional(),
     services: z.array(z.record(z.any())).optional(),
     // Optional enrichment collectors (gracefully skipped when absent)
-    // kev is nullable: some agents/replays emit kev:null (no KEV info) â€” that
+    // kev is nullable: some agents/replays emit kev:null (no KEV info) — that
     // is a valid "unknown", not a schema violation (400s killed a real ingest).
     trivy: z.array(z.object({
       cve: z.string(), pkg: z.string().optional(), installed: z.string().optional(), fixed: z.string().optional(),
@@ -611,12 +611,12 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
         ...(parsed.data.criticality ? { criticality: parsed.data.criticality } : {}),
       },
     });
-    // Vulns still version-matched by current software (correlation truth) â€”
+    // Vulns still version-matched by current software (correlation truth) —
     // filled by the correlation block, read by the version-compare resolver
     // that runs after the trivy block.
     const matchedVulnIds = new Set<string>();
     // Multi-feed validation: CVEs the scanner reported THIS payload. The
-    // correlation block consults this before creating alias-only findings â€”
+    // correlation block consults this before creating alias-only findings —
     // a scanner-confirmed CVE cannot be a version-parse false positive, and a
     // CVE trivy (with its Ubuntu-aware data) explicitly does NOT report is
     // suppressed as a likely FP unless no fixedVersion is known.
@@ -731,7 +731,7 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
         }
       }
       // Absence reconciliation (R8): a package present in storage but absent
-      // from this cycle's list is uninstalled â€” prune it so stale rows can't
+      // from this cycle's list is uninstalled — prune it so stale rows can't
       // survive full rescans forever. Scoped per vendor: additive/partial
       // reporters (pip/npm enrichment is fail-soft) only reconcile their own
       // scope and can never wipe another scope's rows. An empty/absent list
@@ -767,10 +767,10 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
       } catch (e) {
         console.warn('[inventory] software prune failed', String(e).slice(0, 150));
       }
-      // Auto-correlation: data-driven (aliases + semantic version compare) â€” no hardcoded rules
+      // Auto-correlation: data-driven (aliases + semantic version compare) — no hardcoded rules
       try {
         const vulns: any[] = await prisma.vulnerability.findMany();
-        // O(1)-per-package candidate lookup â€” scanning all 4k+ vulns per package
+        // O(1)-per-package candidate lookup — scanning all 4k+ vulns per package
         // re-tokenized millions of strings and timed out agent inventory POSTs.
         const aliasIndex = buildAliasIndex(vulns);
         const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
@@ -780,12 +780,12 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
           for (const v of candidateVulns(aliasIndex, String(s.name || ''))) {
             if (!matchesVuln(v, s)) continue;
             matchedVulnIds.add(v.id);
-            // â”€â”€ Multi-feed validation (vendor-specific patch check) â”€â”€
+            // ── Multi-feed validation (vendor-specific patch check) ──
             // When the host itself ran trivy this cycle, its distro-aware
             // verdict (Ubuntu OVAL / Debian DSA fixed-in data) wins over the
             // upstream fixedVersion stored on the vuln row: a CVE trivy does
             // NOT report for this host is a backported fix or not-affected
-            // verdict â€” creating an alias-only finding there produced the
+            // verdict — creating an alias-only finding there produced the
             // proven FP class (python3-urllib3 1.25.8-2ubuntu0.4 vs upstream
             // 1.26.17). Correlation-only recall is preserved on hosts where
             // trivy is absent.
@@ -794,7 +794,7 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
             if (existingFinding) {
               // Regression after a verify: the package still version-matches,
               // so the resolved row reopens to open (same row, no duplicate).
-              // Dismissed stays dismissed â€” see FINDING_REOPENABLE_STATUSES.
+              // Dismissed stays dismissed — see FINDING_REOPENABLE_STATUSES.
               await reopenCorrelationFinding(existingFinding, v, s, updated);
             }
             if (!existingFinding) {
@@ -803,7 +803,7 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
               const evidence: any = { software: s, matchedAlias: true, cpe: s.cpe || `${s.name} ${s.version}`, fixedVersion: v.fixedVersion };
               // Unique index race guard: a parallel inventory POST may insert
               // the same (device, vulnerability) between our findFirst and
-              // create. P2002 = duplicate â†’ treat as already-known, skip.
+              // create. P2002 = duplicate → treat as already-known, skip.
               const createdFinding: any = await prisma.finding.create({
                 data: {
                   tenantId,
@@ -815,10 +815,10 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
                   slaDue,
                 } as any,
               }).catch((createErr: any) => {
-                if (createErr?.code === 'P2002') return null; // lost the race â€” the other POST created it
+                if (createErr?.code === 'P2002') return null; // lost the race — the other POST created it
                 throw createErr;
               });
-              if (!createdFinding) continue; // lost the insert race â€” nothing new to audit or auto-remediate
+              if (!createdFinding) continue; // lost the insert race — nothing new to audit or auto-remediate
               try {
                 const { appendAudit } = await import('../audit/routes.js');
                 await appendAudit({ action: 'finding.discovered', targetType: 'finding', targetId: createdFinding.id, afterJson: { cve: v.cveId, host: updated.hostname, software: `${s.name} ${s.version}`, risk } });
@@ -830,7 +830,7 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
                 const { openTaskStatuses } = await import('../remediation/breaker.js');
                 const globalEnabled = await isAutoRemediationEnabled();
                 if (!globalEnabled) {
-                  // Auto-remediation is globally disabled â€” skip
+                  // Auto-remediation is globally disabled — skip
                 } else {
                 // Circuit breaker: stop creating tasks when tasks are failing abnormally
                 const breaker = getRemediationBreaker();
@@ -872,10 +872,10 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
                       },
                     });
                     if (dup) {
-                      // already queued â€” keep the audit trail but do not duplicate
+                      // already queued — keep the audit trail but do not duplicate
                     } else
                     // Verify-loop guard: if the same device+CVE+action reached a
-                    // terminal state within the last 24h, don't auto-recreate â€”
+                    // terminal state within the last 24h, don't auto-recreate —
                     // the fix didn't stick or was rolled back; an operator must
                     // look at it (manual creation is never suppressed).
                     if (await prisma.remediationTask.findFirst({
@@ -901,7 +901,7 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
                     })()) === true) {
                       try {
                         const { appendAudit } = await import('../audit/routes.js');
-                        await appendAudit({ action: 'remediation.auto_frozen', targetType: 'device', targetId: updated.id, afterJson: { cve: v.cveId, pkg: s.name, risk, note: 'change freeze active â€” finding stays open, task will be created after the freeze lifts' } });
+                        await appendAudit({ action: 'remediation.auto_frozen', targetType: 'device', targetId: updated.id, afterJson: { cve: v.cveId, pkg: s.name, risk, note: 'change freeze active — finding stays open, task will be created after the freeze lifts' } });
                       } catch {}
                     } else
                     // Canary rings: auto tasks for ring N wait until ring N-1
@@ -929,17 +929,17 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
                       }
                       return !gate.allowed;
                     })()) === true) {
-                      // ring gate blocked â€” audit already written
+                      // ring gate blocked — audit already written
                     } else {
                     // Empty-pkg guard (mirrors POST /remediations/preview):
                     // package-less findings (EOL detectors, whitespace-only
-                    // names) must never auto-create a pkg_update â€” they would
+                    // names) must never auto-create a pkg_update — they would
                     // be unverifiable nonsense tasks. Skip with an audit.
                     const autoPkg = String((s as any)?.name || '').trim();
                     if (!autoPkg) {
                       try {
                         const { appendAudit } = await import('../audit/routes.js');
-                        await appendAudit({ action: 'remediation.auto_suppressed_recent', targetType: 'device', targetId: updated.id, afterJson: { cve: v.cveId, pkg: '', risk, window: 'no-package-evidence', reason: 'no package evidence â€” needs operator review' } });
+                        await appendAudit({ action: 'remediation.auto_suppressed_recent', targetType: 'device', targetId: updated.id, afterJson: { cve: v.cveId, pkg: '', risk, window: 'no-package-evidence', reason: 'no package evidence — needs operator review' } });
                       } catch {}
                     } else {
                     const params: any = { pkg: autoPkg, targetVersion: v.fixedVersion || 'latest', cve: v.cveId };
@@ -1060,7 +1060,7 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
         }
         // KEV just flipped false->true on some rows (agent CISA cache): recompute
         // risk/SLA on their OPEN findings cluster-wide, like the intel importer
-        // does â€” otherwise old findings keep pre-KEV scores forever.
+        // does — otherwise old findings keep pre-KEV scores forever.
         try {
           const flippedIds = [...vulnIdMap.entries()]
             .filter(([cve]) => { const ex = existingVulnMap.get(cve); return ex && ex.kev !== true && trivyMap.get(cve)?.kev === true; })
@@ -1085,10 +1085,10 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
         });
         const existingFindingSet = new Set(existingFindings.map((f: any) => f.vulnerabilityId));
         // Rediscovered CVEs on rows previously resolved (verified_fixed /
-        // failed) REOPEN the same row â€” the vulnerability is back. Open-ish
+        // failed) REOPEN the same row — the vulnerability is back. Open-ish
         // statuses (open/triaged/approved/in_progress) are already tracked and
         // skipped; dismissed stays dismissed (operator decision).
-        // (Set lives in FINDING_REOPENABLE_STATUSES â€” shared with the
+        // (Set lives in FINDING_REOPENABLE_STATUSES — shared with the
         // alias-correlation reopen above.)
         const vulnIdToFinding = new Map(existingFindings.map((f: any) => [f.vulnerabilityId, f]));
 
@@ -1129,7 +1129,7 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
         // createMany is atomic and much faster than individual creates.
         // Unique-index race guard: a parallel inventory POST (failover retry,
         // drain + live overlap) may insert overlapping findings between our
-        // existingFindings read and this createMany â€” the whole batch would
+        // existingFindings read and this createMany — the whole batch would
         // fail on P2002. On P2002, fall back to per-row creates that skip
         // duplicates individually so the rest of the batch still lands.
         if (newFindings.length) {
@@ -1145,16 +1145,16 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
           }
           if (process.env.LOG_LEVEL === 'debug') console.log(`[trivy] created ${newFindings.length} new findings for ${updated.hostname} (${existingFindingSet.size} already known, ${trivyList.length} total CVEs)`);
 
-          // Single audit entry for the batch (not per-finding â€” 16K audit entries is wasteful)
+          // Single audit entry for the batch (not per-finding — 16K audit entries is wasteful)
           try {
             const a: any = await import('../audit/routes.js');
             await a.appendAudit({ action: 'finding.batch_discovered', targetType: 'device', targetId: updated.id, afterJson: { scanner: 'trivy', host: updated.hostname, newFindings: newFindings.length, totalCves: trivyList.length } });
           } catch {}
         }
 
-        // â”€â”€ Scanner-absence resolution â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        // ── Scanner-absence resolution ─────────────────────────────────────
         // A trivy scan that no longer reports a CVE IS the verification that
-        // the vulnerability is gone (package upgraded/removed â€” semantic
+        // the vulnerability is gone (package upgraded/removed — semantic
         // version compare already gates discovery, so absence = fixed).
         // Resolve this device's OPEN trivy-sourced findings whose CVE did not
         // appear in this scan. State transitions reuse the row: verified_fixed
@@ -1163,7 +1163,7 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
         // Safety: skip on an anomalously small scan (partial trivy output).
         // "Small" is relative: fewer seen CVEs than 10% of the device's open
         // trivy findings, UNLESS the device's whole trivy finding population
-        // is small anyway (< 50) â€” then even a tiny scan is authoritative.
+        // is small anyway (< 50) — then even a tiny scan is authoritative.
         // Pool discipline: JS-side filtering + chunked writes (P2024 guard).
         try {
           const seenCveIds = [...trivyMap.keys()];
@@ -1215,15 +1215,15 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
           console.warn('[inventory] scanner-absence resolution failed', String(e).slice(0, 200));
         }
 
-        // â”€â”€ Version-compare resolution (alias-correlation findings) â”€â”€â”€â”€â”€â”€â”€â”€
+        // ── Version-compare resolution (alias-correlation findings) ────────
         // Open correlation findings resolve when EITHER:
         //  (a) no installed software version-matches the vulnerability anymore
         //      (upgraded past fixed / package removed), OR
-        //  (b) trivy ran this cycle and did NOT report the CVE at all â€” on a
+        //  (b) trivy ran this cycle and did NOT report the CVE at all — on a
         //      distro host trivy's Ubuntu-aware data is authoritative, so an
         //      absent CVE means backported fixes the upstream version-compare
         //      can't see (e.g. python3-urllib3 1.25.8-2ubuntu0.4 vs upstream
-        //      fixed 1.26.17 â€” apt backport, actually patched).
+        //      fixed 1.26.17 — apt backport, actually patched).
         // Runs AFTER the trivy block so trivyMap is in scope. Same pool
         // discipline (JS filter + chunked writes) and inventory-collapse guard
         // as the trivy-side resolver.
@@ -1352,7 +1352,7 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
     } catch {}
     // Record the ingest itself as a completed scan row: the agent inventory
     // cycle IS how most hosts are scanned, but nothing wrote Scan rows for
-    // it â€” GET /scans?deviceId= showed zero scans for fully-ingested hosts
+    // it — GET /scans?deviceId= showed zero scans for fully-ingested hosts
     // (live E2E: "first scan complete" was unobservable via /scans). One row
     // per ingest, capped by retention below.
     try {
@@ -1364,7 +1364,7 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
       const stale: any[] = await prisma.scan.findMany({ where: { deviceId: updated.id }, select: { id: true }, orderBy: { startedAt: 'desc' }, skip: 20 });
       if (stale.length) await prisma.scan.deleteMany({ where: { id: { in: stale.map((s: any) => s.id) } } });
     } catch {}
-    // Lifecycle sync: osBuild is persisted above, this ingest's findings exist â€”
+    // Lifecycle sync: osBuild is persisted above, this ingest's findings exist —
     // now classify the OS (Device.lifecycleState) and let an EOL verdict create
     // its detector finding + uplift/compress this device's open findings.
     // Wrapped so a lifecycle failure can never fail the inventory ingest.
@@ -1390,7 +1390,7 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
       console.warn('[inventory] auto-verify failed', String(e).slice(0, 150));
     }
     // Hotfix-coverage plausibility: warn (audit + device payload flag) when a
-    // Windows host with many OS findings reports suspiciously few KB rows â€”
+    // Windows host with many OS findings reports suspiciously few KB rows —
     // the collector is likely missing cumulative updates (live E2E finding).
     try {
       const cov = await hotfixCoverageForDevices([updated.id], new Map([[updated.id, updated.os]]));
@@ -1655,7 +1655,7 @@ async function collectCommands(deviceId: string): Promise<{ commands: any[]; sca
   const commands = pending.map((t: any) => ({ id: t.id, action: t.action, params: (() => { try { return typeof t.paramsJson === 'string' ? JSON.parse(t.paramsJson) : t.paramsJson; } catch { return t.paramsJson; } })(), payloadHash: t.payloadHash, signature: t.signature }));
   let scanMarked = false;
   // Only 'requested' scans are delivered; 'running' means the agent is already
-  // scanning (a full trivy pass takes minutes â€” re-delivering every 30s was a
+  // scanning (a full trivy pass takes minutes — re-delivering every 30s was a
   // duplicate-command storm). 'running' older than 30min = agent died mid-scan,
   // re-arm it once.
   const staleBefore = new Date(Date.now() - 30 * 60 * 1000);
@@ -1664,7 +1664,7 @@ async function collectCommands(deviceId: string): Promise<{ commands: any[]; sca
     take: 3,
   });
     for (const sc of scanReqs) {
-      // REAL Ed25519 signature over the payload hash â€” the old hardcoded
+      // REAL Ed25519 signature over the payload hash — the old hardcoded
       // 'ed25519:scan' placeholder was rejected by any agent holding the server
       // pubkey (agents verify every command fail-closed).
       const params = { full: true };
@@ -1687,12 +1687,12 @@ async function collectCommands(deviceId: string): Promise<{ commands: any[]; sca
 }
 
 inventoryRouter.post('/:id/heartbeat', async (req, res) => {
-  // Real-time liveness: the agent just contacted us â€” it is ONLINE now
+  // Real-time liveness: the agent just contacted us — it is ONLINE now
   // (registry refreshed; the sweeper flips Agent.status to active).
   markAlive(req.params.id);
   // Socket-drop hook: the long-poll heartbeat keeps a TCP connection open up
   // to 25s. If it closes BEFORE the server responds, the agent crashed or
-  // lost connectivity â€” flip to offline instantly (sub-second), no waiting
+  // lost connectivity — flip to offline instantly (sub-second), no waiting
   // for the 90s silence window. `closed` is only set on abnormal termination.
   let closed = false;
   const onClose = () => { closed = true; markOfflineNow(req.params.id); };
@@ -1710,11 +1710,11 @@ inventoryRouter.post('/:id/heartbeat', async (req, res) => {
       await prisma.agent.update({
         where: { id: dev.agent.id },
         // Sweep racing the response can have flipped status to offline while
-        // the request ran; always restore active â€” the beat IS liveness proof.
+        // the request ran; always restore active — the beat IS liveness proof.
         data: { lastHeartbeat: new Date(), status: 'active', ...(reportedVersion && reportedVersion !== dev.agent.version ? { version: reportedVersion } : {}) },
       });
     } else {
-      // Heartbeat from a device with no Agent row (e.g. created via dashboard) â€” upsert one
+      // Heartbeat from a device with no Agent row (e.g. created via dashboard) — upsert one
       // so online/offline (computed from Agent.lastHeartbeat) reflects reality.
       await prisma.agent.create({ data: { deviceId: dev.id, version: reportedVersion || '0.1.0', status: 'active', ipAddress: req.ip || null } });
     }
@@ -1727,7 +1727,7 @@ inventoryRouter.post('/:id/heartbeat', async (req, res) => {
     if (suCmd) {
       commands = [...commands, suCmd];
     }
-    // Long-poll: agent passes ?wait=<ms> â€” hold until a command is pushed (sub-second dispatch) or timeout
+    // Long-poll: agent passes ?wait=<ms> — hold until a command is pushed (sub-second dispatch) or timeout
     const waitMs = parseInt(req.query.wait as string, 10) || 0;
     if (waitMs > 0 && commands.length === 0) {
       const pushed = await waitForCommands(req.params.id, Math.min(waitMs, 25000));
@@ -1798,7 +1798,7 @@ inventoryRouter.post('/', async (req, res) => {
     return { device: dev, source: 'db' };
   }, async () => {
     const id = 'dev_' + Math.random().toString(36).slice(2, 8);
-    // Fallback store picks only known fields â€” never ...req.body
+    // Fallback store picks only known fields — never ...req.body
     const dev: any = {
       id,
       tenantId: 't_default',
@@ -1812,14 +1812,14 @@ inventoryRouter.post('/', async (req, res) => {
     };
     if (parsed.data.ipAddress) dev.ipAddress = parsed.data.ipAddress;
     devices.push(dev);
-    // Cap the fallback store (oldest dropped) â€” bounded memory during DB outage
+    // Cap the fallback store (oldest dropped) — bounded memory during DB outage
     capArray(devices);
     return { device: dev, source: 'fallback' };
   });
   res.status(201).json(data);
 });
 
-// PUT /devices/:id â€” rename/group/criticality update (zod-validated, audited via device.updated).
+// PUT /devices/:id — rename/group/criticality update (zod-validated, audited via device.updated).
 const updateDeviceSchema = z.object({
   hostname: z.string().min(1).max(256).optional(),
   os: z.string().min(1).max(128).optional(),
@@ -1863,7 +1863,7 @@ function isAgentOnline(lastHeartbeat: any): boolean {
   return Number.isFinite(t) && Date.now() - t < OFFLINE_AFTER_MS;
 }
 
-// Heartbeat check by id â€” used by the auto-remediation trigger when the
+// Heartbeat check by id — used by the auto-remediation trigger when the
 // surrounding query did not include the agent relation.
 async function isAgentOnlineById(deviceId: string): Promise<boolean> {
   try {
@@ -1881,12 +1881,12 @@ async function auditDevice(action: string, targetId: string, afterJson?: any) {
   } catch {}
 }
 
-// DELETE /devices/:id â€” remove a device.
+// DELETE /devices/:id — remove a device.
 // - Agent ONLINE (heartbeat < 5 min): dispatches a signed `uninstall_agent` command
 //   (instant via long-poll push + persisted as a dispatched task). The device row is
 //   removed when the agent reports uninstall success (see POST /remediations/:id/result).
 //   Returns 202 { status: 'uninstall_pending' }.
-// - Agent OFFLINE or never enrolled: deletes the device immediately â€” Prisma cascade
+// - Agent OFFLINE or never enrolled: deletes the device immediately — Prisma cascade
 //   removes agent/software/findings/scans/tasks. Returns 200 { status: 'deleted' }.
 // - ?force=true: delete immediately even when the agent looks online (dead agent that
 //   never confirms; a returning agent re-enrolls as a new device).
@@ -1903,7 +1903,7 @@ inventoryRouter.delete('/:id', async (req, res) => {
     if (!force && online) {
       const params = { reason: `device ${dev.hostname} deleted by ${actor}` };
       const payloadHash = 'sha256:' + crypto.createHash('sha256').update(JSON.stringify(params)).digest('hex').slice(0, 16);
-      const signature = signCommand(payloadHash); // real Ed25519 â€” agent verifies before uninstalling
+      const signature = signCommand(payloadHash); // real Ed25519 — agent verifies before uninstalling
       const task: any = await prisma.remediationTask.create({
         data: {
           tenantId: dev.tenantId,
@@ -1939,7 +1939,7 @@ inventoryRouter.delete('/:id', async (req, res) => {
         const payloadHash = 'sha256:' + crypto.createHash('sha256').update(JSON.stringify(params)).digest('hex').slice(0, 16);
         const task = { id: 't_' + Math.random().toString(36).slice(2, 8), tenantId: 't_default', deviceId, action: 'uninstall_agent', paramsJson: params, payloadHash, signature: signCommand(payloadHash), status: 'dispatched', createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
         (remMod.remediationRouter as any).memoryTasks.push(task);
-        // Cap the shared fallback store (oldest dropped) â€” bounded memory during DB outage
+        // Cap the shared fallback store (oldest dropped) — bounded memory during DB outage
         capArray((remMod.remediationRouter as any).memoryTasks);
         pushCommands(deviceId, [{ id: task.id, action: 'uninstall_agent', params, payloadHash, signature: task.signature }]);
         await auditDevice('device.uninstall_dispatched', deviceId, { hostname: dev.hostname, taskId: task.id, actor });

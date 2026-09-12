@@ -215,7 +215,7 @@ export async function verifyTaskSemantics(task: any): Promise<VerifyOutcome> {
   const evJson = parseJsonField(finding.evidenceJson) || {};
   const evName: string = evJson.software?.name || evJson.pkg || evJson.package || '';
 
-  // KB patch_install tasks MUST take the device-evidence path below â€” the
+  // KB patch_install tasks MUST take the device-evidence path below — the
   // software-absence logic further down is what produced false "Verified"
   // states: the task pkg for an OS finding is the CVE id, no Software row
   // ever matches it, and "absence" then verified a patch that never landed.

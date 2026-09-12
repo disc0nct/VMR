@@ -8,7 +8,7 @@ import { Badge, Button } from "./ui";
 import { API } from "./api";
 
 
-/* â”€â”€ Shared human labels + badge variants for lifecycle states â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+/* ── Shared human labels + badge variants for lifecycle states ───────────────
    Used by the /eol page, the device detail card, and the EolPosture widget so
    all three surfaces word the 6-state vocabulary identically. */
 export const EOL_STATE_META: Record<string, { label: string; variant: "success" | "warning" | "danger" | "info" | "neutral" }> = {
@@ -32,22 +32,22 @@ export const EXCEPTION_STATE_LABELS: Record<string, string> = {
   "scheduled-replacement": "Scheduled replacement",
 };
 export function exceptionStateLabel(state: string | null | undefined): string {
-  if (!state) return "â€”";
+  if (!state) return "—";
   return EXCEPTION_STATE_LABELS[state] || state;
 }
 
-/* The EOL date is not on the device payload â€” only daysSinceEol is. Deriving
+/* The EOL date is not on the device payload — only daysSinceEol is. Deriving
    the calendar date from it is honest arithmetic (detector counts days past
    EOL from the release EOL date), surfaced with an "approx." hint in the UI.
    The arithmetic is only meaningful for states past EOL: supported/approaching
-   rows carry daysSinceEol 0, which would render a false "EOL <today>" â€” those
+   rows carry daysSinceEol 0, which would render a false "EOL <today>" — those
    states get null and callers show the real date from horizons data instead. */
 export function eolDateFromDaysSince(daysSinceEol: number | null | undefined): string | null {
   if (typeof daysSinceEol !== "number" || !Number.isFinite(daysSinceEol) || daysSinceEol < 0) return null;
   return new Date(Date.now() - daysSinceEol * 86400000).toISOString().slice(0, 10);
 }
 
-/* States whose daysSinceEol is a real "days past EOL" figure â€” only these may
+/* States whose daysSinceEol is a real "days past EOL" figure — only these may
    render the derived calendar date. Shared by the device card and the /eol
    inventory table + CSV so all three agree on when a date is shown. */
 export const EOL_DATE_STATES = ["eol", "eol_grace", "extended_support"] as const;
@@ -55,8 +55,8 @@ export const EOL_DATE_STATES = ["eol", "eol_grace", "extended_support"] as const
 const MAX_EXCEPTION_DAYS = 180; // mirrors backend MAX_EXCEPTION_DAYS
 const DAY_MS = 86400000;
 
-/* â”€â”€ EOL exception request modal â€” shared by the /eol inventory rows and the
-   device detail lifecycle card (single source for the request flow). â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
+/* ── EOL exception request modal — shared by the /eol inventory rows and the
+   device detail lifecycle card (single source for the request flow). ───────── */
 export function EolExceptionModal({ deviceId, hostname, onClose, onDone }: {
   deviceId: string;
   hostname?: string;
@@ -72,7 +72,7 @@ export function EolExceptionModal({ deviceId, hostname, onClose, onDone }: {
   });
   const [err, setErr] = useState("");
   const [loading, setLoading] = useState(false);
-  const reasonOk = reason.trim().length >= 20; // backend enforces â‰¥20 chars
+  const reasonOk = reason.trim().length >= 20; // backend enforces ≥20 chars
   const ownerOk = owner.trim().length > 0;
   const maxDate = new Date(Date.now() + MAX_EXCEPTION_DAYS * DAY_MS).toISOString().slice(0, 10);
   const minDate = new Date(Date.now() + DAY_MS).toISOString().slice(0, 10);
@@ -100,11 +100,11 @@ export function EolExceptionModal({ deviceId, hostname, onClose, onDone }: {
       if (!res.ok) {
         const msg = typeof j.error === "string" ? j.error : "";
         if (res.status === 403 && msg.includes("quorum")) {
-          setErr("A second approver must confirm this exception â€” it has been recorded as pending.");
+          setErr("A second approver must confirm this exception — it has been recorded as pending.");
         } else if (res.status === 403) {
           setErr("Requires Operator role to request an EOL exception.");
         } else if (res.status === 409) {
-          setErr("This device already has an active exception â€” request a new one after it expires.");
+          setErr("This device already has an active exception — request a new one after it expires.");
         } else {
           setErr(`Failed: ${msg || JSON.stringify(j.error || res.status).slice(0, 160)}`);
         }
@@ -159,7 +159,7 @@ export function EolExceptionModal({ deviceId, hostname, onClose, onDone }: {
               <TextField value={reason} onChange={setReason} className="w-full">
                 <TextArea
                   rows={3}
-                  placeholder="e.g. vendor patch scheduled for the October maintenance window â€” required"
+                  placeholder="e.g. vendor patch scheduled for the October maintenance window — required"
                   className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary placeholder:text-text-muted focus:border-accent outline-none"
                 />
               </TextField>
@@ -236,7 +236,7 @@ export function EolExceptionModal({ deviceId, hostname, onClose, onDone }: {
               </Button>
             </div>
           </Modal.Footer>
-          <div className="px-6 pb-4 mono text-2xs text-text-muted">Audit: lifecycle.exception_created will be written with hash-chain â€¢ <Link href="/audit" className="text-accent hover:underline">Audit log</Link></div>
+          <div className="px-6 pb-4 mono text-2xs text-text-muted">Audit: lifecycle.exception_created will be written with hash-chain • <Link href="/audit" className="text-accent hover:underline">Audit log</Link></div>
         </Modal.Dialog>
       </Modal.Container>
     </Modal.Backdrop>

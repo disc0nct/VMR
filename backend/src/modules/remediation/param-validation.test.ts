@@ -103,7 +103,7 @@ describe('create schema — command-injection param validation (Fix 3)', () => {
   });
 });
 
-describe("create schema � pip/npm/reboot/snapshot actions", () => {
+describe("create schema — pip/npm/reboot/snapshot actions", () => {
   it("accepts pip_update + npm_update with safe pkg names", async () => {
     if (!(await isDbAvailable())) return;
     const dev = await createDevice();

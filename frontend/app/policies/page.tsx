@@ -99,12 +99,12 @@ export default function PoliciesPage() {
     setPoliciesError("");
     // r.ok check: a 401/500 body must not resolve as an empty policy list.
     // Conditional-spread auth header: GET /policies is auth-gated server-side
-    // (PUBLIC_READ defaults closed) â€” without it every load 401s.
+    // (PUBLIC_READ defaults closed) — without it every load 401s.
     const t = localStorage.getItem("vmr_token");
     fetch(`${API}/policies`, { headers: t ? { Authorization: `Bearer ${t}` } : {} })
       .then(r => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); })
       .then(d => setPolicies(d.policies || []))
-      .catch(() => setPoliciesError("Failed to load policies â€” check the API and retry."))
+      .catch(() => setPoliciesError("Failed to load policies — check the API and retry."))
       .finally(() => setPoliciesLoading(false));
   }
   useEffect(load, []);
@@ -159,13 +159,13 @@ export default function PoliciesPage() {
     setCreating(false);
   }
   async function toggle(p: any) {
-    if (!canCreate) { setMsg(`Requires Operator role to toggle policies â€” you are ${roleLabel}`); return; }
+    if (!canCreate) { setMsg(`Requires Operator role to toggle policies — you are ${roleLabel}`); return; }
     const t = localStorage.getItem("vmr_token");
     let r: Response | null = null;
     try {
       r = await fetch(`${API}/policies/${p.id}`, { method: "PATCH", headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) }, body: JSON.stringify({ enabled: !p.enabled }) });
     } catch { r = null; }
-    if (!r) { setMsg("Network error â€” cannot reach API"); return; }
+    if (!r) { setMsg("Network error — cannot reach API"); return; }
     if (r.ok) load();
     else {
       let detail = "";
@@ -175,7 +175,7 @@ export default function PoliciesPage() {
   }
   async function confirmDelete() {
     if (!pendingDelete) return;
-    if (!canDelete) { setMsg(`Requires SuperAdmin role to delete policies â€” you are ${roleLabel}`); setPendingDelete(null); return; }
+    if (!canDelete) { setMsg(`Requires SuperAdmin role to delete policies — you are ${roleLabel}`); setPendingDelete(null); return; }
     const { id, name } = pendingDelete;
     setDeleting(true);
     const t = localStorage.getItem("vmr_token");
@@ -185,7 +185,7 @@ export default function PoliciesPage() {
     } catch { r = null; }
     setDeleting(false);
     setPendingDelete(null);
-    if (!r) { setMsg("Network error â€” cannot reach API"); return; }
+    if (!r) { setMsg("Network error — cannot reach API"); return; }
     if (r.ok) { setMsg(`Deleted "${name}"`); load(); }
     else {
       let detail = "";
@@ -244,7 +244,7 @@ export default function PoliciesPage() {
                 <div className="flex items-center justify-between gap-3">
                   <div>
                     <div className="text-xs font-medium text-text-primary">KEV requires two approvals</div>
-                    <div className="text-2xs text-text-secondary">When ON, KEV + risk â‰¥ threshold needs 2 distinct approvers (pending_approval â†’ scheduled after 2nd)</div>
+                    <div className="text-2xs text-text-secondary">When ON, KEV + risk ≥ threshold needs 2 distinct approvers (pending_approval → scheduled after 2nd)</div>
                   </div>
                   <div className="flex items-center gap-2">
                     <Switch isSelected={kevTwoApprovals} onChange={(v) => setKevTwoApprovals(v)} aria-label="KEV requires two approvals" size="sm">
@@ -260,7 +260,7 @@ export default function PoliciesPage() {
                 <div>
                   <div className="flex items-center justify-between">
                     <label className="text-xs font-medium text-text-primary">Risk threshold <span className="mono text-accent ml-1">{riskThreshold}</span></label>
-                    <span className="text-2xs text-text-muted">Auto-remediate only when risk â‰¥ threshold; KEV double-approval uses same threshold</span>
+                    <span className="text-2xs text-text-muted">Auto-remediate only when risk ≥ threshold; KEV double-approval uses same threshold</span>
                   </div>
                   <Slider aria-label="Risk threshold" minValue={0} maxValue={100} step={1} value={riskThreshold}
                     onChange={(v) => setRiskThreshold(Array.isArray(v) ? v[0] : v)} className="w-full mt-1">
@@ -271,7 +271,7 @@ export default function PoliciesPage() {
                   </Slider>
                   <div className="flex justify-between mono text-2xs text-text-muted"><span>0</span><span>50</span><span>100 (critical)</span></div>
                 </div>
-                <div className="mono text-2xs text-text-muted">JSON below syncs automatically â€” checkbox & slider are the source of truth for these two fields.</div>
+                <div className="mono text-2xs text-text-muted">JSON below syncs automatically — checkbox & slider are the source of truth for these two fields.</div>
               </div>
             )}
             {type === "maintenance_window" && (
@@ -294,9 +294,9 @@ export default function PoliciesPage() {
                   <Button variant="primary" loading={creating} disabled={!!configError || !canCreate} type="submit"><Plus size={14} className="shrink-0" />Create policy</Button>
                 </span>
               </Tooltip.Trigger>
-              <Tooltip.Content>{canCreate ? "Create a new policy" : `Requires Operator role â€” you are ${roleLabel}`}</Tooltip.Content>
+              <Tooltip.Content>{canCreate ? "Create a new policy" : `Requires Operator role — you are ${roleLabel}`}</Tooltip.Content>
             </Tooltip>
-            {!canCreate && <span className="text-2xs text-text-muted ml-2">Requires Operator role â€” you are {roleLabel}.</span>}
+            {!canCreate && <span className="text-2xs text-text-muted ml-2">Requires Operator role — you are {roleLabel}.</span>}
           </form>
         </Card>
         <PopupToast message={msg} onClose={() => setMsg("")} />
@@ -344,9 +344,9 @@ export default function PoliciesPage() {
                             <Switch.Content><Switch.Control><Switch.Thumb /></Switch.Control></Switch.Content>
                           </Switch> : <Tooltip><Tooltip.Trigger><span><Switch isSelected={p.enabled} onChange={() => toggle(p)} isDisabled={!canCreate} aria-label={`Toggle policy ${p.name}`} size="sm">
                             <Switch.Content><Switch.Control><Switch.Thumb /></Switch.Control></Switch.Content>
-                          </Switch></span></Tooltip.Trigger><Tooltip.Content>{`Requires Operator role â€” you are ${roleLabel}`}</Tooltip.Content></Tooltip>}
+                          </Switch></span></Tooltip.Trigger><Tooltip.Content>{`Requires Operator role — you are ${roleLabel}`}</Tooltip.Content></Tooltip>}
                         </Table.Cell>
-                        <Table.Cell>{canDelete ? <Button variant="ghost" aria-label="Delete" onClick={() => setPendingDelete({ id: p.id, name: p.name })} className="!text-danger"><Trash2 size={14} className="shrink-0" /></Button> : <Tooltip><Tooltip.Trigger><span><Button variant="ghost" aria-label="Delete" disabled className="!text-danger"><Trash2 size={14} className="shrink-0" /></Button></span></Tooltip.Trigger><Tooltip.Content>{`Requires SuperAdmin role â€” you are ${roleLabel}`}</Tooltip.Content></Tooltip>}</Table.Cell>
+                        <Table.Cell>{canDelete ? <Button variant="ghost" aria-label="Delete" onClick={() => setPendingDelete({ id: p.id, name: p.name })} className="!text-danger"><Trash2 size={14} className="shrink-0" /></Button> : <Tooltip><Tooltip.Trigger><span><Button variant="ghost" aria-label="Delete" disabled className="!text-danger"><Trash2 size={14} className="shrink-0" /></Button></span></Tooltip.Trigger><Tooltip.Content>{`Requires SuperAdmin role — you are ${roleLabel}`}</Tooltip.Content></Tooltip>}</Table.Cell>
                       </Table.Row>
                     ))}
                   </Table.Body>

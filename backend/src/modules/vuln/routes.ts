@@ -1,4 +1,4 @@
-﻿import { Router } from 'express';
+import { Router } from 'express';
 import jwt from 'jsonwebtoken';
 import { computeRiskScore } from '../../lib/risk.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
@@ -74,7 +74,7 @@ function getRoleFromReq(req: any): { role: string | null; actorId: string | null
 // Canonical severity bands (same cutoffs the UI dropdown uses). Keys are
 // lowercase; normalizeSeverityBand lowercases + trims the raw query value so
 // `?severity=high`, `?severity=High`, `?severity=HIGH` (and surrounding
-// whitespace) all resolve identically. `all`/empty/unknown â†’ null (no filter).
+// whitespace) all resolve identically. `all`/empty/unknown → null (no filter).
 export const SEVERITY_BANDS: Record<string, { gte: number; lte?: number }> = {
   critical: { gte: 90 },
   high: { gte: 70, lte: 89 },
@@ -94,13 +94,13 @@ vulnRouter.get('/', async (req, res) => {
   const riskMin = req.query.risk_min ? parseInt(req.query.risk_min as string, 10) : req.query.riskMin ? parseInt(req.query.riskMin as string, 10) : undefined;
   const riskMax = req.query.risk_max ? parseInt(req.query.risk_max as string, 10) : req.query.riskMax ? parseInt(req.query.riskMax as string, 10) : undefined;
   // First-class severity bands (same cutoffs the UI dropdown uses): live E2E
-  // found `?severity=critical` silently ignored â€” the backend only honored
+  // found `?severity=critical` silently ignored — the backend only honored
   // risk_min/max, so a scoped query returned the unfiltered set with no
-  // error. Bands compose with every other filter (deviceId, kev, groupâ€¦).
+  // error. Bands compose with every other filter (deviceId, kev, group…).
   // Matching is case-insensitive (`high`, `High`, `HIGH` all map to the same
   // band) in both the DB and fallback paths via normalizeSeverityBand below.
   const severityBand = normalizeSeverityBand(req.query.severity);
-  // firstSeen window (YYYY-MM-DD or full ISO) â€” severity bands and the
+  // firstSeen window (YYYY-MM-DD or full ISO) — severity bands and the
   // First-Seen date pair filter SERVER-side so the findings UI can page the
   // whole queue (10k+ rows) instead of narrowing a capped 500-row slice.
   const firstFrom = req.query.firstSeen_from as string | undefined;
@@ -111,7 +111,7 @@ vulnRouter.get('/', async (req, res) => {
   const includeDismissed = req.query.includeDismissed === 'true';
   // `pkg:<name>` qualifier: package-exact search. Without it, short package
   // names substring-match CVE descriptions ("tree" hit device-tree kernel
-  // text â€” live E2E). With it, only rows whose evidence package name or
+  // text — live E2E). With it, only rows whose evidence package name or
   // vulnerability alias equals the name (case-insensitive) match.
   let pkgExact: string | null = null;
   let qText: string | null = q ? String(q) : null;
@@ -119,7 +119,7 @@ vulnRouter.get('/', async (req, res) => {
     const m = qText.match(/^\s*pkg:\s*(\S+)\s*$/i);
     if (m) { pkgExact = m[1].toLowerCase(); qText = null; }
   }
-  // KB reverse search: `q=KBnnnnn` (or bare digits) resolves KBâ†’CVE(s) via
+  // KB reverse search: `q=KBnnnnn` (or bare digits) resolves KB→CVE(s) via
   // fixedVersion/evidence/catalog data and returns linked findings plus a
   // backward-compatible `kbHint: { kb, cves }` object. Previously returned 0.
   let kbDigits: string | null = null;
@@ -135,7 +135,7 @@ vulnRouter.get('/', async (req, res) => {
     }
   }
 
-  // Resolve KBâ†’CVE(s) from existing data: vulnerabilities whose fixedVersion
+  // Resolve KB→CVE(s) from existing data: vulnerabilities whose fixedVersion
   // names the KB or whose description cites it, plus findings whose evidence
   // carries the KB (missingKb / os evidence). Pure lookup, exported for tests.
   async function resolveKbCves(kbNum: string, kbKb: string): Promise<string[]> {
@@ -246,7 +246,7 @@ vulnRouter.get('/', async (req, res) => {
     if (Object.keys(vulnCond).length) where.vulnerability = vulnCond;
     let kbHint: { kb: string; cves: string[] } | null = null;
     if (kbDigits && kbCanonical) {
-      // KB reverse search: resolve KBâ†’CVE(s) first (for the hint), then match
+      // KB reverse search: resolve KB→CVE(s) first (for the hint), then match
       // linked findings: vuln fixedVersion/description cites the KB, evidence
       // carries the KB (missingKb / os evidence), or the vuln is in the
       // resolved CVE set. Composes with deviceId/severity/kev/group filters
@@ -268,12 +268,12 @@ vulnRouter.get('/', async (req, res) => {
       ];
     } else if (qText) {
       // Search matches CVE id + description + package aliases. Aliases carry
-      // the trivy/intel package names ("django", "curl", "libxml2"â€¦), so a
+      // the trivy/intel package names ("django", "curl", "libxml2"…), so a
       // package-name search finds its findings even when the CVE text never
       // mentions the package (proven live: "django" returned 0 rows before
-      // this â€” the CVE descriptions don't contain the word).
+      // this — the CVE descriptions don't contain the word).
       // Package/software name ALSO lives in evidenceJson (a string column on
-      // sqlite â€” a contains match is the supported operator there, mirroring
+      // sqlite — a contains match is the supported operator there, mirroring
       // the inventory scanner-absence resolver), and the device hostname via
       // the device relation (live: searching a hostname returned 0 rows).
       where.OR = [
@@ -328,7 +328,7 @@ vulnRouter.get('/', async (req, res) => {
       });
     }
     // stats stay GLOBAL (previously computed over the whole table, ignoring
-    // tenant/filters) â€” now via counts instead of a second unbounded findMany
+    // tenant/filters) — now via counts instead of a second unbounded findMany
     const [statsTotal, kevCount, criticalCount, overdueCount] = await Promise.all([
       prisma.finding.count(),
       prisma.finding.count({ where: { vulnerability: { kev: true } } }),
@@ -450,7 +450,7 @@ vulnRouter.get('/:id', async (req, res) => {
     const f: any = await prisma.finding.findUnique({ where: { id: req.params.id }, include: { vulnerability: true, device: true } });
     if (!f) return null;
     // Linked remediation tasks for this finding (newest first). Empty array
-    // when none â€” the finding page renders its remediation history from this.
+    // when none — the finding page renders its remediation history from this.
     let linkedTasks: any[] = [];
     try {
       const rows: any[] = await prisma.remediationTask.findMany({
@@ -587,7 +587,7 @@ vulnRouter.get('/vulns/list', async (_req, res) => {
   res.json(data);
 });
 
-// Correlation endpoint: data-driven matcher (lib/version.js) over ALL vulns â€”
+// Correlation endpoint: data-driven matcher (lib/version.js) over ALL vulns —
 // alias token match + semantic version < fixedVersion. No hardcoded CVE rules.
 const MAX_CORRELATE_ENTRIES = 2000;
 const MAX_CORRELATE_STR = 512;

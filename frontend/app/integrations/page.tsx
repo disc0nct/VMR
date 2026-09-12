@@ -20,12 +20,12 @@ type Provider = {
 };
 
 const PROVIDERS: Provider[] = [
-  { id: "greenbone", name: "Greenbone", subtitle: "OpenVAS / GVM", description: "Greenbone OpenVAS Scanner 23 â€” OMP XML ingest, Trivy-compatible", env: "GVM_HOST", icon: "M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z" },
-  { id: "wazuh", name: "Wazuh / SIEM", subtitle: "SIEM â€¢ CEF", description: "Wazuh Manager 4.8 â€” POST /manager/api/v1/events + CEF:0|VMR|", env: "WAZUH_URL", icon: "M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" },
-  { id: "ocs", name: "OCS Inventory", subtitle: "Inventory", description: "OCS Inventory NG 2.12 â€” GET /ocsapi/v1/computers â†’ Device", env: "OCS_URL", icon: "M5 12h14M5 12a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v4a2 2 0 01-2 2M5 12a2 2 0 00-2 2v4a2 2 0 002 2h14a2 2 0 002-2v-4a2 2 0 00-2-2m-2-4h.01M17 16h.01" },
-  { id: "glpi", name: "GLPI", subtitle: "Ticketing", description: "GLPI 10 â€” initSession + POST /apirest.php/Ticket, stub if no env", env: "GLPI_URL", icon: "M15 5v2m0 4v2m0 4v2M5 5a2 2 0 00-2 2v3a2 2 0 110 4v3a2 2 0 002 2h14a2 2 0 002-2v-3a2 2 0 110-4V7a2 2 0 00-2-2H5z" },
-  { id: "grafana", name: "Grafana", subtitle: "Dashboards", description: "Grafana 10 â€” POST /api/dashboards/db burndown, GET /api/health", env: "GRAFANA_URL", icon: "M7 12l3-3 3 3 4-4M8 21l4-4 4 4M3 4h18M4 4h16v12a1 1 0 01-1 1H5a1 1 0 01-1-1V4z" },
-  { id: "tactical", name: "Tactical RMM", subtitle: "Endpoint Mgmt", description: "Tactical RMM â€” mesh scheduling, lab-full profile only", env: "TACTICAL_URL", icon: "M9 3v2m6-2v2M9 19v2m6-2v2M5 9H3m2 6H3m18-6h-2m2 6h2M7 19h10a2 2 0 002-2V7a2 2 0 00-2-2H7a2 2 0 00-2 2v10a2 2 0 002 2zM9 9h6v6H9z" },
+  { id: "greenbone", name: "Greenbone", subtitle: "OpenVAS / GVM", description: "Greenbone OpenVAS Scanner 23 — OMP XML ingest, Trivy-compatible", env: "GVM_HOST", icon: "M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z" },
+  { id: "wazuh", name: "Wazuh / SIEM", subtitle: "SIEM • CEF", description: "Wazuh Manager 4.8 — POST /manager/api/v1/events + CEF:0|VMR|", env: "WAZUH_URL", icon: "M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" },
+  { id: "ocs", name: "OCS Inventory", subtitle: "Inventory", description: "OCS Inventory NG 2.12 — GET /ocsapi/v1/computers → Device", env: "OCS_URL", icon: "M5 12h14M5 12a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v4a2 2 0 01-2 2M5 12a2 2 0 00-2 2v4a2 2 0 002 2h14a2 2 0 002-2v-4a2 2 0 00-2-2m-2-4h.01M17 16h.01" },
+  { id: "glpi", name: "GLPI", subtitle: "Ticketing", description: "GLPI 10 — initSession + POST /apirest.php/Ticket, stub if no env", env: "GLPI_URL", icon: "M15 5v2m0 4v2m0 4v2M5 5a2 2 0 00-2 2v3a2 2 0 110 4v3a2 2 0 002 2h14a2 2 0 002-2v-3a2 2 0 110-4V7a2 2 0 00-2-2H5z" },
+  { id: "grafana", name: "Grafana", subtitle: "Dashboards", description: "Grafana 10 — POST /api/dashboards/db burndown, GET /api/health", env: "GRAFANA_URL", icon: "M7 12l3-3 3 3 4-4M8 21l4-4 4 4M3 4h18M4 4h16v12a1 1 0 01-1 1H5a1 1 0 01-1-1V4z" },
+  { id: "tactical", name: "Tactical RMM", subtitle: "Endpoint Mgmt", description: "Tactical RMM — mesh scheduling, lab-full profile only", env: "TACTICAL_URL", icon: "M9 3v2m6-2v2M9 19v2m6-2v2M5 9H3m2 6H3m18-6h-2m2 6h2M7 19h10a2 2 0 002-2V7a2 2 0 00-2-2H7a2 2 0 00-2 2v10a2 2 0 002 2zM9 9h6v6H9z" },
 ];
 
 // Persisted column widths (localStorage, per table). Loaded once at mount,
@@ -74,7 +74,7 @@ function compareCells(a: unknown, b: unknown): number {
 
 export default function IntegrationsPage() {
   const { can, role } = useRole();
-  // Dispatching to external systems is privileged â€” same bar as remediation approval.
+  // Dispatching to external systems is privileged — same bar as remediation approval.
   const canDispatch = can("dispatch");
   const roleLabel = role || "not signed in";
   const [testResults, setTestResults] = useState<Record<string, { loading: boolean; data?: any; error?: string }>>({});
@@ -128,7 +128,7 @@ export default function IntegrationsPage() {
 
   function dispatchesFor(providerId: string): any[] {
     // Each card shows only its own provider's dispatches (matched via the
-    // provider field or the target URL) â€” the full list lives in the table below.
+    // provider field or the target URL) — the full list lives in the table below.
     const aliases: Record<string, string[]> = {
       greenbone: ["greenbone", "gvm", "openvas"],
       wazuh: ["wazuh", "siem"],
@@ -163,7 +163,7 @@ export default function IntegrationsPage() {
     setN8nMsg("");
     try {
       const res = await fetch(`${API}/integrations/n8n/workflow`, { headers: authHeaders() });
-      // Never download an error page as .json â€” check ok first.
+      // Never download an error page as .json — check ok first.
       if (!res.ok) {
         let detail = "";
         try { detail = (await res.text()).slice(0, 80); } catch {}
@@ -190,11 +190,11 @@ export default function IntegrationsPage() {
     if (!canDispatch) return;
     const picked = openFindings.find((f: any) => f.id === pickedFindingId) || null;
     // Real finding when the picker has one; otherwise a clearly-labeled synthetic
-    // probe â€” the same shape the backend dispatch endpoint already defaults to.
+    // probe — the same shape the backend dispatch endpoint already defaults to.
     const payload = picked
       ? { cve: picked.vulnerability?.cveId || picked.cve || "unknown", risk: picked.riskScore ?? null, host: picked.hostname || picked.device?.hostname || picked.deviceId || "unknown", findingId: picked.id }
       : { cve: "CVE-2024-3094", risk: 95, host: "synthetic-probe", test: true, synthetic: true };
-    setDispatchMsg(picked ? `Dispatching CEF for ${payload.cve}â€¦` : "Dispatching synthetic probe (no open findings â€” labeled test event)â€¦");
+    setDispatchMsg(picked ? `Dispatching CEF for ${payload.cve}…` : "Dispatching synthetic probe (no open findings — labeled test event)…");
     try {
       const res = await fetch(`${API}/integrations/wazuh/dispatch`, {
         method: "POST",
@@ -211,7 +211,7 @@ export default function IntegrationsPage() {
       fetchDispatches();
       setTimeout(() => setDispatchMsg(""), 4000);
     } catch {
-      setDispatchMsg("Dispatch failed â€” cannot reach API");
+      setDispatchMsg("Dispatch failed — cannot reach API");
     }
   }
 
@@ -232,10 +232,10 @@ export default function IntegrationsPage() {
     <Shell active="/integrations">
       <PageHeader
         title="Integrations"
-        subtitle="Hub â€” Greenbone Â· Wazuh/SIEM (CEF) Â· OCS Â· GLPI Â· Grafana Â· Tactical RMM â€” air-gapped stub when --profile lab-full not set"
+        subtitle="Hub — Greenbone · Wazuh/SIEM (CEF) · OCS · GLPI · Grafana · Tactical RMM — air-gapped stub when --profile lab-full not set"
       />
       <Content>
-        <div className="mono text-2xs text-text-muted">Dispatch activity below is global across all providers â€” per-provider history is shown on each card.</div>
+        <div className="mono text-2xs text-text-muted">Dispatch activity below is global across all providers — per-provider history is shown on each card.</div>
         {openFindings.length > 0 && (
           <div className="flex items-center gap-2 flex-wrap">
             <div className="w-full max-w-md">
@@ -248,8 +248,8 @@ export default function IntegrationsPage() {
                 <Select.Popover>
                   <ListBox>
                     {openFindings.map((f: any) => (
-                      <ListBox.Item key={f.id} id={f.id} textValue={`${f.vulnerability?.cveId || f.id} â€¢ risk ${f.riskScore ?? "â€”"} â€¢ ${f.hostname || f.device?.hostname || f.deviceId || ""}`}>
-                        {f.vulnerability?.cveId || f.id} â€¢ risk {f.riskScore ?? "â€”"} â€¢ {f.hostname || f.device?.hostname || f.deviceId || ""}
+                      <ListBox.Item key={f.id} id={f.id} textValue={`${f.vulnerability?.cveId || f.id} • risk ${f.riskScore ?? "—"} • ${f.hostname || f.device?.hostname || f.deviceId || ""}`}>
+                        {f.vulnerability?.cveId || f.id} • risk {f.riskScore ?? "—"} • {f.hostname || f.device?.hostname || f.deviceId || ""}
                         <ListBox.ItemIndicator />
                       </ListBox.Item>
                     ))}
@@ -259,7 +259,7 @@ export default function IntegrationsPage() {
             </div>
             <div className="flex items-center gap-2 ml-auto">
               <Button variant="secondary" size="sm" onClick={handleExportN8n}><Workflow size={14} className="shrink-0" />Export n8n workflow</Button>
-              <span title={canDispatch ? "Send a CEF test event to the SIEM" : `Requires Operator role â€” you are ${roleLabel}`}>
+              <span title={canDispatch ? "Send a CEF test event to the SIEM" : `Requires Operator role — you are ${roleLabel}`}>
                 <Button variant="secondary" size="sm" disabled={!canDispatch} onClick={handleDispatchAll}><Send size={14} className="shrink-0" />Test CEF Dispatch</Button>
               </span>
             </div>
@@ -270,7 +270,7 @@ export default function IntegrationsPage() {
 
         <div className="bg-[var(--bg-code)] border border-[var(--border-default)] rounded px-3 py-2 mono text-2xs text-text-muted">
           <span className="font-semibold text-text-secondary">Lab mode:</span> All adapters stub when env vars not set (<span className="mono">WAZUH_URL</span>,{" "}
-          <span className="mono">GLPI_URL+APP_TOKEN+USER_TOKEN</span>, <span className="mono">GRAFANA_URL</span>, <span className="mono">OCS_URL</span>) â€” Windows-native dev without Docker keeps working. Set vars and run{" "}
+          <span className="mono">GLPI_URL+APP_TOKEN+USER_TOKEN</span>, <span className="mono">GRAFANA_URL</span>, <span className="mono">OCS_URL</span>) — Windows-native dev without Docker keeps working. Set vars and run{" "}
           <span className="mono">docker compose --profile lab-full up</span> for real connections.
         </div>
 
@@ -280,7 +280,7 @@ export default function IntegrationsPage() {
             const tr = testResults[p.id];
             const ok = tr?.data?.ok;
             const latency = tr?.data?.latency;
-            // Missing stub flag = unknown â€” never show green "connected" on ambiguity.
+            // Missing stub flag = unknown — never show green "connected" on ambiguity.
             const stubKnown = tr?.data && typeof tr.data.stub === "boolean" ? tr.data.stub : null;
             const isStub = stubKnown === true;
             const statusBadge = ok === undefined
@@ -294,7 +294,7 @@ export default function IntegrationsPage() {
               <Card
                 key={p.id}
                 title={p.name}
-                subtitle={`${p.subtitle} â€¢ ${p.env}`}
+                subtitle={`${p.subtitle} • ${p.env}`}
                 className="flex flex-col"
                 actions={statusBadge}
               >
@@ -312,7 +312,7 @@ export default function IntegrationsPage() {
                   </div>
 
                   <div className="flex items-center gap-2">
-                    <span title={canDispatch ? `Test the ${p.name} connection` : `Requires Operator role â€” you are ${roleLabel}`}>
+                    <span title={canDispatch ? `Test the ${p.name} connection` : `Requires Operator role — you are ${roleLabel}`}>
                       <Button variant="secondary" aria-label="Test connection" loading={!!tr?.loading} disabled={!canDispatch} onClick={() => handleTest(p.id)}>
                         <Send size={14} className="shrink-0" />
                       </Button>
@@ -357,11 +357,11 @@ export default function IntegrationsPage() {
                   )}
 
                   <div className="pt-2 border-t border-[var(--border-default)]">
-                    <div className="mono text-2xs text-text-muted mb-1">Dispatches â€” {p.name} only</div>
+                    <div className="mono text-2xs text-text-muted mb-1">Dispatches — {p.name} only</div>
                     {dispatchLoading ? (
                       <Skeleton className="h-6" />
                     ) : mine.length === 0 ? (
-                      <div className="mono text-2xs text-text-muted">No {p.name} dispatches yet â€” trigger a test.</div>
+                      <div className="mono text-2xs text-text-muted">No {p.name} dispatches yet — trigger a test.</div>
                     ) : (
                       <div className="space-y-1">
                         {mine.slice(0, 2).map((d: any, i: number) => (
@@ -382,7 +382,7 @@ export default function IntegrationsPage() {
         {/* Last 5 dispatches table */}
         <Card
           title="Recent dispatches"
-          subtitle="Last 5 webhook / adapter deliveries â€” HMAC X-VMR-Signature sha256=HMAC(secret,rawBody), CEF when X-VMR-Format: CEF"
+          subtitle="Last 5 webhook / adapter deliveries — HMAC X-VMR-Signature sha256=HMAC(secret,rawBody), CEF when X-VMR-Format: CEF"
           actions={
             <div className="flex items-center gap-2">
               <RefreshButton loading={dispatchLoading} onClick={fetchDispatches} />
@@ -397,8 +397,8 @@ export default function IntegrationsPage() {
             </div>
           ) : dispatches.length === 0 ? (
             <div className="p-6 text-center">
-              <div className="mono text-xs text-text-muted">No dispatches â€” run a Test connection or create a finding/remediation to trigger webhooks.</div>
-              <div className="mono text-2xs text-text-muted mt-2">Stub URLs: siem.local, jira.local, hook-test, example.com, email â€” simulated without network (air-gapped).</div>
+              <div className="mono text-xs text-text-muted">No dispatches — run a Test connection or create a finding/remediation to trigger webhooks.</div>
+              <div className="mono text-2xs text-text-muted mt-2">Stub URLs: siem.local, jira.local, hook-test, example.com, email — simulated without network (air-gapped).</div>
             </div>
           ) : (
             <Table>
@@ -439,13 +439,13 @@ export default function IntegrationsPage() {
                   <Table.Body>
                     {sortedDispatches.slice(0, 5).map((d: any, i: number) => (
                       <Table.Row key={i} id={i}>
-                        <Table.Cell className="mono text-2xs text-text-muted">{d.timestamp ? new Date(d.timestamp).toLocaleTimeString() : "â€”"}</Table.Cell>
-                        <Table.Cell className="mono text-xs text-text-primary">{d.event || "â€”"}</Table.Cell>
+                        <Table.Cell className="mono text-2xs text-text-muted">{d.timestamp ? new Date(d.timestamp).toLocaleTimeString() : "—"}</Table.Cell>
+                        <Table.Cell className="mono text-xs text-text-primary">{d.event || "—"}</Table.Cell>
                         <Table.Cell><Chip color="default" variant="soft" size="sm">{d.provider || (d.url?.includes("siem") ? "siem" : d.url?.includes("glpi") ? "glpi" : d.url?.includes("grafana") ? "grafana" : "webhook")}</Chip></Table.Cell>
                         <Table.Cell className="mono text-2xs">{d.format || (d.cef ? "CEF" : "JSON")}</Table.Cell>
-                        <Table.Cell><span className="block mono text-2xs text-text-secondary truncate max-w-[180px]">{d.url || "â€”"}</span></Table.Cell>
+                        <Table.Cell><span className="block mono text-2xs text-text-secondary truncate max-w-[180px]">{d.url || "—"}</span></Table.Cell>
                         <Table.Cell>{d.ok ? <Chip color="success" variant="soft" size="sm">ok {d.status || 200}</Chip> : <Chip color="danger" variant="soft" size="sm">fail {d.status || 0}</Chip>}</Table.Cell>
-                        <Table.Cell className="mono text-2xs">{d.latencyMs != null ? `${d.latencyMs} ms` : "â€”"}</Table.Cell>
+                        <Table.Cell className="mono text-2xs">{d.latencyMs != null ? `${d.latencyMs} ms` : "—"}</Table.Cell>
                       </Table.Row>
                     ))}
                   </Table.Body>
@@ -454,13 +454,13 @@ export default function IntegrationsPage() {
             </Table>
           )}
           <div className="px-4 py-2 border-t border-[var(--border-default)] mono text-2xs text-text-muted flex items-center justify-between">
-            <span>HMAC: X-VMR-Signature = sha256=HMAC(secret,rawBody) â€¢ CEF: CEF:0|VMR|Remediation|1.0|...|cs1=CVE</span>
-            <span>{dispatches.length} shown â€¢ total {dispatches.length}</span>
+            <span>HMAC: X-VMR-Signature = sha256=HMAC(secret,rawBody) • CEF: CEF:0|VMR|Remediation|1.0|...|cs1=CVE</span>
+            <span>{dispatches.length} shown • total {dispatches.length}</span>
           </div>
         </Card>
 
         <div className="mono text-2xs text-text-muted text-center">
-          Windows-native dev without Docker keeps working â€” all adapters stub when env vars are missing (set them and run docker compose --profile lab-full up for real connections).
+          Windows-native dev without Docker keeps working — all adapters stub when env vars are missing (set them and run docker compose --profile lab-full up for real connections).
         </div>
       </Content>
     </Shell>

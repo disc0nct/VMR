@@ -1,4 +1,4 @@
-﻿// Tier-1 auto-remediation hardening â€” trigger-path integration tests.
+// Tier-1 auto-remediation hardening — trigger-path integration tests.
 // Exercises POST /devices/:id/inventory (the auto-rem trigger) against the
 // real app + SQLite test DB:
 //   - open-task dedup: a second inventory with the same vulnerable package
@@ -27,7 +27,7 @@ const PKG = 'dev_auto_rem_tier1';
 
 async function setupAutoRem() {
   // global toggle + auto_remediate policy (requireApproval=false so tasks
-  // land 'scheduled' â€” deterministic for the dedup assertions)
+  // land 'scheduled' — deterministic for the dedup assertions)
   await prisma.platformSetting.upsert({ where: { key: 'auto_remediation_enabled' }, update: { value: 'true' }, create: { key: 'auto_remediation_enabled', value: 'true' } });
   const existing = await prisma.policy.findFirst({ where: { type: 'auto_remediate' } });
   if (existing) await prisma.policy.delete({ where: { id: existing.id } });
@@ -111,7 +111,7 @@ describe('auto-remediation trigger hardening (Tier 1)', () => {
   it('skips auto task creation for a stale-heartbeat device', async () => {
     if (!(await isDbAvailable())) return;
     await setupAutoRem();
-    // 30 min old heartbeat â€” far past the 15 min online window
+    // 30 min old heartbeat — far past the 15 min online window
     const dev = await createDeviceWithAgent('ar-stale-' + uid(), 30 * 60 * 1000);
     try {
       const r = await postInventory(dev.id);

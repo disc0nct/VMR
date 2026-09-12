@@ -30,7 +30,7 @@ export function EolPosture() {
   }
   useEffect(() => { load(); }, []);
 
-  // Zero EOL hosts â†’ EmptyState (never fake zeros); the summary still reports
+  // Zero EOL hosts → EmptyState (never fake zeros); the summary still reports
   // the real fleet numbers for the sections below.
   const pctEol = Number(summary?.fleetPctEol ?? 0);
   const kevOnEol = Number(summary?.kevOnEol ?? 0);
@@ -40,7 +40,7 @@ export function EolPosture() {
     <Card className="h-full cursor-pointer" onClick={() => router.push("/eol")} title="Open the Lifecycle page">
       <Card.Header className="flex flex-row items-center justify-between gap-2">
         <Card.Title className="text-sm font-semibold">OS LIFECYCLE</Card.Title>
-        <Card.Description className="mono text-xs">{summary?.generatedAt ? `as of ${new Date(summary.generatedAt).toLocaleString()}` : "fleet rollup"} â€¢ click to open</Card.Description>
+        <Card.Description className="mono text-xs">{summary?.generatedAt ? `as of ${new Date(summary.generatedAt).toLocaleString()}` : "fleet rollup"} • click to open</Card.Description>
       </Card.Header>
       <Card.Content className="flex flex-col gap-2">
         {loading ? (
@@ -56,7 +56,7 @@ export function EolPosture() {
         ) : pctEol <= 0 && kevOnEol <= 0 && meanDays <= 0 && !(summary?.byState?.eol > 0) ? (
           <EmptyStateCompact
             title="No end-of-life hosts"
-            description="Every host in the fleet is still inside its vendor's support window â€” nothing needs an EOL exception."
+            description="Every host in the fleet is still inside its vendor's support window — nothing needs an EOL exception."
           />
         ) : (
           <>
@@ -64,7 +64,7 @@ export function EolPosture() {
               <span className="display text-3xl font-bold">{pctEol}%</span>
               <Chip color={kevOnEol > 0 ? "danger" : "default"} size="sm" variant="soft">{kevOnEol} KEV on EOL</Chip>
             </div>
-            <div className="mono text-xs text-text-muted mt-1">{meanDays > 0 ? `mean ${meanDays} days past EOL` : "no days-past-EOL data"} â€¢ {Math.round(coverage * 100)}% EOL exceptions active</div>
+            <div className="mono text-xs text-text-muted mt-1">{meanDays > 0 ? `mean ${meanDays} days past EOL` : "no days-past-EOL data"} • {Math.round(coverage * 100)}% EOL exceptions active</div>
             <div className="mt-auto pt-3 grid grid-cols-3 gap-2 mono text-2xs text-text-secondary">
               <div className="border border-[var(--border-default)] rounded bg-[var(--bg-app)] px-2 py-1.5">
                 <div className="text-[var(--danger)] font-bold">{summary?.byState?.eol ?? 0}</div>
@@ -160,7 +160,7 @@ export function RiskBurndown({ trends, burndown, loading }: { trends?: any; burn
     <Card>
       <Card.Header className="flex flex-row items-center justify-between gap-2">
         <Card.Title className="text-sm font-semibold">RISK BURNDOWN</Card.Title>
-        <Card.Description className="mono text-xs">0â€”100 â€¢ last 4 weeks â€¢ {source} â€¢ click a point</Card.Description>
+        <Card.Description className="mono text-xs">0—100 • last 4 weeks • {source} • click a point</Card.Description>
       </Card.Header>
       <Card.Content>
         {loading ? <Skeleton className="h-[140px] w-full" /> : (<>
@@ -173,17 +173,17 @@ export function RiskBurndown({ trends, burndown, loading }: { trends?: any; burn
               <Area type="monotone" dataKey="risk" stroke="var(--warning)" fill="url(#g)" strokeWidth={2} dot={{ r: 3, cursor: "pointer" }} activeDot={{ r: 5, cursor: "pointer" }} />
             </AreaChart>
           </ResponsiveContainer>
-          {!hasReal && <div className="absolute inset-0 flex items-center justify-center"><span className="mono text-xs bg-[var(--bg-app)]/90 border border-[var(--border-default)] rounded px-2 py-1 text-text-muted">No data â€” add a host to generate risk history</span></div>}
+          {!hasReal && <div className="absolute inset-0 flex items-center justify-center"><span className="mono text-xs bg-[var(--bg-app)]/90 border border-[var(--border-default)] rounded px-2 py-1 text-text-muted">No data — add a host to generate risk history</span></div>}
         </div>
         {sel && (
           <div className="mt-2 mono text-2xs rounded border border-[var(--border-default)] bg-[var(--bg-app)] px-2 py-1.5 flex items-center justify-between gap-2 flex-wrap">
             <span className="text-text-primary">
-              Week {sel.w}: risk avg {sel.risk ?? "â€”"}
-              {riskDelta != null && <span className={riskDelta <= 0 ? "text-accent" : "text-danger"}> ({riskDelta > 0 ? "â–² +" : "â–¼ "}{riskDelta} vs {prev?.w})</span>}
-              {sel.open != null && <> â€¢ {sel.open} open</>}
-              {sel.closed != null && <> â€¢ {sel.closed} closed</>}
+              Week {sel.w}: risk avg {sel.risk ?? "—"}
+              {riskDelta != null && <span className={riskDelta <= 0 ? "text-accent" : "text-danger"}> ({riskDelta > 0 ? "▲ +" : "▼ "}{riskDelta} vs {prev?.w})</span>}
+              {sel.open != null && <> • {sel.open} open</>}
+              {sel.closed != null && <> • {sel.closed} closed</>}
             </span>
-            <HButton variant="ghost" size="sm" onPress={() => router.push("/reports")}>Full trends â†’</HButton>
+            <HButton variant="ghost" size="sm" onPress={() => router.push("/reports")}>Full trends →</HButton>
           </div>
         )}
         </>)}
@@ -234,8 +234,8 @@ export function KevCountdown({ findings, hostById, nextKev }: { findings?: any[]
         <Card.Content className="p-4">
           <div className="text-sm font-semibold flex items-center gap-2"><span className="w-2 h-2 rounded-full bg-[var(--danger)] transition-opacity" /> KEV COUNTDOWN {overdue && <Chip color="danger" size="sm" variant="soft">OVERDUE</Chip>}</div>
           <div className="mt-2 mono text-2xl font-bold">{overdue ? '00' : String(diffH).padStart(2,'0')}<span className="text-sm text-text-secondary">h</span> {overdue ? '00' : String(diffM).padStart(2,'0')}<span className="text-sm text-text-secondary">m</span></div>
-          <div className="text-xs text-text-secondary mt-1">{kev.vulnerability.cveId} â€¢ {kev.vulnerability.description?.slice(0,40)} â€¢ {kev.hostname || kev.device?.hostname || hostById?.[kev.deviceId] || kev.deviceId} â€¢ SLA {slaDue.toLocaleDateString()}</div>
-          <div className="mt-2 mono text-xs bg-[var(--bg-app)] border border-[var(--danger)]/20 rounded px-2 py-1 text-text-secondary">Next window: Sat 02:00 UTC â€¢ 4h â€¢ approver required {kev.riskScore ? `â€¢ risk ${kev.riskScore}` : ''} â€¢ click to open KEV queue â†’</div>
+          <div className="text-xs text-text-secondary mt-1">{kev.vulnerability.cveId} • {kev.vulnerability.description?.slice(0,40)} • {kev.hostname || kev.device?.hostname || hostById?.[kev.deviceId] || kev.deviceId} • SLA {slaDue.toLocaleDateString()}</div>
+          <div className="mt-2 mono text-xs bg-[var(--bg-app)] border border-[var(--danger)]/20 rounded px-2 py-1 text-text-secondary">Next window: Sat 02:00 UTC • 4h • approver required {kev.riskScore ? `• risk ${kev.riskScore}` : ''} • click to open KEV queue →</div>
         </Card.Content>
       </Card>
     </Link>
@@ -247,14 +247,14 @@ export function FindingStream({ findings, onRemediate }: { findings: any[]; onRe
   const canRemediate = can("approve");
   if (!findings.length) return (
     <Card>
-      <Card.Content className="p-6 text-sm text-text-muted">No findings yet â€” install an agent on a host; it scans every 6h and findings appear here automatically.</Card.Content>
+      <Card.Content className="p-6 text-sm text-text-muted">No findings yet — install an agent on a host; it scans every 6h and findings appear here automatically.</Card.Content>
     </Card>
   );
   return (
     <Card>
       <Card.Header className="flex flex-row items-center justify-between gap-2 px-4 py-3">
         <Card.Title className="text-sm font-semibold">PRIORITIZED FINDINGS</Card.Title>
-        <Card.Description className="mono text-xs">KEV first â€¢ risk desc â€¢ SLA asc</Card.Description>
+        <Card.Description className="mono text-xs">KEV first • risk desc • SLA asc</Card.Description>
       </Card.Header>
       <Card.Content className="p-0">
         <div className="divide-y divide-[var(--border-default)]">
@@ -270,23 +270,23 @@ export function FindingStream({ findings, onRemediate }: { findings: any[]; onRe
                   {(() => { const overdue = f.slaDue && new Date(f.slaDue) < new Date(); return <Chip color={overdue ? "danger" : "default"} size="sm" variant="soft">SLA {new Date(f.slaDue).toLocaleDateString()} {overdue && 'OVERDUE'}</Chip>; })()}
                 </div>
                 <div className="text-sm mt-1">{f.vulnerability.description}</div>
-                <div className="mono text-xs text-text-muted mt-1 truncate">{f.deviceId} â€¢ {f.evidenceJson ? JSON.stringify(f.evidenceJson).slice(0,80) : ""}</div>
+                <div className="mono text-xs text-text-muted mt-1 truncate">{f.deviceId} • {f.evidenceJson ? JSON.stringify(f.evidenceJson).slice(0,80) : ""}</div>
               </div>
               <div className="hidden sm:flex flex-col gap-1 shrink-0">
                 {f?.evidenceJson?.os ? (
                   f?.evidenceJson?.os?.fixedBuild && f?.evidenceJson?.os?.fixedBuild !== "*" ? (
                     canRemediate ? (
-                      <HButton variant="secondary" size="sm" onPress={() => onRemediate?.(f)} aria-label="OS CVE â€” Remediate via KB from the Findings page">Remediate KBâ€¦</HButton>
+                      <HButton variant="secondary" size="sm" onPress={() => onRemediate?.(f)} aria-label="OS CVE — Remediate via KB from the Findings page">Remediate KB…</HButton>
                     ) : (
-                      <span title="Requires Operator â€” you are Viewer/Auditor" className="inline-flex"><HButton variant="secondary" size="sm" isDisabled>OS upgrade</HButton></span>
+                      <span title="Requires Operator — you are Viewer/Auditor" className="inline-flex"><HButton variant="secondary" size="sm" isDisabled>OS upgrade</HButton></span>
                     )
                   ) : (
-                    <span className="inline-flex"><HButton variant="secondary" size="sm" isDisabled aria-label="No patch available â€” this OS is end of life; no Windows update fixes this CVE">OS Upgrade</HButton></span>
+                    <span className="inline-flex"><HButton variant="secondary" size="sm" isDisabled aria-label="No patch available — this OS is end of life; no Windows update fixes this CVE">OS Upgrade</HButton></span>
                   )
                 ) : canRemediate ? (
                   <HButton variant="primary" size="sm" onPress={()=>onRemediate?.(f)}>Remediate</HButton>
                 ) : (
-                  <span title="Requires Operator â€” you are Viewer/Auditor" className="inline-flex"><HButton variant="secondary" size="sm" isDisabled>Remediate</HButton></span>
+                  <span title="Requires Operator — you are Viewer/Auditor" className="inline-flex"><HButton variant="secondary" size="sm" isDisabled>Remediate</HButton></span>
                 )}
               </div>
             </div>
@@ -298,10 +298,10 @@ export function FindingStream({ findings, onRemediate }: { findings: any[]; onRe
 }
 
 export function RemediationKanban({ tasks, hostById, loading }: { tasks: any[]; hostById?: Record<string, string>; loading?: boolean }) {
-  // Full 10-status lifecycle (backend TaskStatus): pending_approval â†’ scheduled â†’
-  // dispatched â†’ executing â†’ success â†’ verified, plus failed â†’ rolled_back,
+  // Full 10-status lifecycle (backend TaskStatus): pending_approval → scheduled →
+  // dispatched → executing → success → verified, plus failed → rolled_back,
   // rejected, and verify_failed (parked by auto-verify after exhausting
-  // attempts â€” needs operator review, never pending work). Previously
+  // attempts — needs operator review, never pending work). Previously
   // rejected|verify_failed collapsed into pending_approval and inflated the
   // Pending count. Each status now gets its own column; a status the kanban
   // doesn't know is counted visibly instead of mis-filed.
@@ -313,8 +313,8 @@ export function RemediationKanban({ tasks, hostById, loading }: { tasks: any[]; 
   return (
     <Card>
       <Card.Header className="flex flex-row items-center justify-between gap-2">
-        <Card.Title className="text-sm font-semibold">REMEDIATION â€” KANBAN</Card.Title>
-        <Link href="/remediations" className="text-2xs text-accent hover:underline">Open queue â†’</Link>
+        <Card.Title className="text-sm font-semibold">REMEDIATION — KANBAN</Card.Title>
+        <Link href="/remediations" className="text-2xs text-accent hover:underline">Open queue →</Link>
       </Card.Header>
       <Card.Content>
         {loading ? (
@@ -326,12 +326,12 @@ export function RemediationKanban({ tasks, hostById, loading }: { tasks: any[]; 
           {ORDER.map((k)=>{ const list = cols[k] as any[]; const extra = list.length - MAX_SHOWN;
             return (
             <Link key={k} href={`/remediations?status=${k}`} className="rounded bg-[var(--bg-app)] border border-[var(--border-default)] p-2 block hover:border-accent/50 transition-colors" title={`Open the ${k.replace(/_/g, " ")} queue`}>
-              <div className="mono text-[11px] tracking-wide text-text-muted">{humanStatus(k).toUpperCase()} â€¢ {list.length} {list.length > 0 && <span className="text-accent">â†’</span>}</div>
+              <div className="mono text-[11px] tracking-wide text-text-muted">{humanStatus(k).toUpperCase()} • {list.length} {list.length > 0 && <span className="text-accent">→</span>}</div>
               <div className="mt-1.5 space-y-1.5">
                 {list.slice(0, MAX_SHOWN).map((t:any)=>(
                   <div key={t.id} className="mono text-xs bg-[var(--bg-surface)] border border-[var(--border-default)] rounded px-2 py-1">{t.action}<div className="text-text-muted truncate">{hostById?.[t.deviceId] || t.hostname || t.deviceId}</div></div>
                 ))}
-                {!list.length && <div className="mono text-xs text-text-muted/60">â€”</div>}
+                {!list.length && <div className="mono text-xs text-text-muted/60">—</div>}
                 {extra > 0 && <div className="mono text-2xs text-accent">+{extra} more</div>}
               </div>
             </Link>
@@ -340,7 +340,7 @@ export function RemediationKanban({ tasks, hostById, loading }: { tasks: any[]; 
           )}
           {unclassified.length > 0 && (
             <div className="mono text-2xs text-text-muted mt-2">
-              {unclassified.length} task{unclassified.length === 1 ? "" : "s"} with unrecognized status â€” <Link href="/remediations" className="text-accent hover:underline">open the queue â†’</Link>
+              {unclassified.length} task{unclassified.length === 1 ? "" : "s"} with unrecognized status — <Link href="/remediations" className="text-accent hover:underline">open the queue →</Link>
             </div>
           )}
       </Card.Content>
@@ -385,7 +385,7 @@ export function SeverityMix({ findings, total: totalProp, severity, loading }: {
     <Card className="h-full">
       <Card.Header className="flex flex-row items-center justify-between gap-2">
         <Card.Title className="text-sm font-semibold">SEVERITY MIX</Card.Title>
-        <Card.Description className="mono text-xs">{total} findings â€¢ click a bar</Card.Description>
+        <Card.Description className="mono text-xs">{total} findings • click a bar</Card.Description>
       </Card.Header>
       <Card.Content>
         {loading ? (
@@ -418,7 +418,7 @@ export function SeverityMix({ findings, total: totalProp, severity, loading }: {
 
 export function OsMix({ devices, loading }: { devices?: any[]; loading?: boolean }) {
   const router = useRouter();
-  // OS buckets mirror devices/page.tsx `osMatches` filter predicate exactly â€”
+  // OS buckets mirror devices/page.tsx `osMatches` filter predicate exactly —
   // keep both in sync (see comment there pointing back here):
   //   windows: os includes "win"
   //   linux:   os includes "lin" | "ubuntu" | "debian"
@@ -443,7 +443,7 @@ export function OsMix({ devices, loading }: { devices?: any[]; loading?: boolean
     <Card className="h-full">
       <Card.Header className="flex flex-row items-center justify-between gap-2">
         <Card.Title className="text-sm font-semibold">OS MIX</Card.Title>
-        <Card.Description className="mono text-xs">{total} hosts â€¢ click a slice</Card.Description>
+        <Card.Description className="mono text-xs">{total} hosts • click a slice</Card.Description>
       </Card.Header>
       <Card.Content>
         {loading ? (
@@ -478,7 +478,7 @@ export function ComplianceFooter({ summary }: { summary: any }) {
         <Card.Content className="flex flex-col gap-2">
           <Skeleton className="h-4 w-1/3" />
           <div className="mono text-xs text-text-muted">
-            Loading complianceâ€¦ (real CIS/SLA from DB)
+            Loading compliance… (real CIS/SLA from DB)
           </div>
         </Card.Content>
       </Card>
@@ -490,8 +490,8 @@ export function ComplianceFooter({ summary }: { summary: any }) {
         <span className="text-text-secondary">Compliance</span>
         <span>CIS <b className="text-[var(--accent)]">{summary.compliance.cisScore}</b></span>
         <span>SLA <b className="text-[var(--accent)]">{summary.compliance.slaCompliance}%</b></span>
-        <span className="text-text-muted">â€¢ PDF export â€¢ evidence bundle â€¢ audit chain â€¢ {summary.source}</span>
-        <span className="ml-auto text-text-muted">vmr on-prem â€¢ signed artifacts â€¢ hash-chained audit</span>
+        <span className="text-text-muted">• PDF export • evidence bundle • audit chain • {summary.source}</span>
+        <span className="ml-auto text-text-muted">vmr on-prem • signed artifacts • hash-chained audit</span>
       </Card.Content>
     </Card>
   );

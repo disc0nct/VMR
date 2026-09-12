@@ -1,4 +1,4 @@
-﻿"use client";
+"use client";
 import { useEffect, useRef, useState } from "react";
 import { Check, KeyRound } from "lucide-react";
 import { Input, ListBox, Select, TextField, Tooltip } from "@heroui/react";
@@ -11,13 +11,13 @@ const TOKEN_TTL_S = 15 * 60; // installer tokens are valid 15 min server-side
 
 /**
  * Shared enrollment wizard: server-address picker (LAN IPs that agents on
- * OTHER machines can actually reach â€” never localhost) + one-liner install
+ * OTHER machines can actually reach — never localhost) + one-liner install
  * commands with a fresh enroll token. Used by the dashboard empty state and
  * the Devices page so it is always reachable, not just on empty fleets.
  */
 export function EnrollWizard({ compact = false }: { compact?: boolean }) {
   const { can, role } = useRole();
-  // Minting installer tokens is privileged â€” Operator or above.
+  // Minting installer tokens is privileged — Operator or above.
   const canGenerate = can("dispatch");
   const roleLabel = role || "not signed in";
   const [enrollToken, setEnrollToken] = useState("");
@@ -40,13 +40,13 @@ export function EnrollWizard({ compact = false }: { compact?: boolean }) {
       const res = await fetch(`${API}/auth/enroll-token`, { method: "POST", headers: { "Content-Type": "application/json", ...authHeaders() }, body: JSON.stringify({ tenantId: "t_default" }) });
       const d = await res.json().catch(() => ({}));
       if (!res.ok || !d.enrollToken) {
-        setTokenMsg(res.status === 401 ? "Session expired â€” sign in again, then retry" : (d.error || `Failed (${res.status})`));
+        setTokenMsg(res.status === 401 ? "Session expired — sign in again, then retry" : (d.error || `Failed (${res.status})`));
         return;
       }
       setEnrollToken(d.enrollToken);
       setTokenAt(new Date());
       refreshedFor.current = "";
-      if (!silent) setTokenMsg("Token updated â€” valid 15 min. Copy the command below.");
+      if (!silent) setTokenMsg("Token updated — valid 15 min. Copy the command below.");
     } catch {
       setTokenMsg("Backend unreachable (is :3001 running?)");
     } finally {
@@ -79,7 +79,7 @@ export function EnrollWizard({ compact = false }: { compact?: boolean }) {
   }
 
   useEffect(() => {
-    // Minting installer tokens is privileged â€” only auto-mint for Operator+.
+    // Minting installer tokens is privileged — only auto-mint for Operator+.
     if (canGenerate) requestToken(true);
     const saved = (() => { try { return localStorage.getItem("vmr-server-url") || ""; } catch { return ""; } })();
     fetch(`${API}/agent/server-urls`).then(r => r.json()).then(d => {
@@ -110,7 +110,7 @@ export function EnrollWizard({ compact = false }: { compact?: boolean }) {
 
   const winCmd = `powershell -ExecutionPolicy Bypass -Command "iwr -Uri ${serverUrl}/api/v1/agent/install.ps1?token=${enrollToken} -OutFile install.ps1; .\\install.ps1"`;
   // Windows 7 / Server 2008 R2 ship PowerShell 2.0: no Invoke-WebRequest, so use
-  // the .NET WebClient â€” and no $variables (an outer PS prompt would expand them
+  // the .NET WebClient — and no $variables (an outer PS prompt would expand them
   // before the inner -Command runs). Semicolon-separated single line: survives
   // copy/paste paths that strip line breaks (multi-line paste broke real installs).
   const win7Cmd = `Set-ExecutionPolicy Bypass -Scope Process -Force; (New-Object Net.WebClient).DownloadFile('${serverUrl}/api/v1/agent/install-win7.ps1?token=${enrollToken}', 'install-win7.ps1'); .\\install-win7.ps1`;
@@ -119,7 +119,7 @@ export function EnrollWizard({ compact = false }: { compact?: boolean }) {
   return (
     <div className="space-y-4">
       <div>
-        <label className="block text-2xs font-mono uppercase tracking-[0.08em] text-text-muted mb-1.5">Server address â€” must be reachable from the target host (not localhost)</label>
+        <label className="block text-2xs font-mono uppercase tracking-[0.08em] text-text-muted mb-1.5">Server address — must be reachable from the target host (not localhost)</label>
         {serverUrls.length ? (
           <>
             <Select
@@ -144,8 +144,8 @@ export function EnrollWizard({ compact = false }: { compact?: boolean }) {
                       <ListBox.ItemIndicator />
                     </ListBox.Item>
                   ))}
-                  <ListBox.Item id="__other__" textValue="Otherâ€¦ (type manually)">
-                    Otherâ€¦ (type manually)
+                  <ListBox.Item id="__other__" textValue="Other… (type manually)">
+                    Other… (type manually)
                     <ListBox.ItemIndicator />
                   </ListBox.Item>
                 </ListBox>
@@ -171,14 +171,14 @@ export function EnrollWizard({ compact = false }: { compact?: boolean }) {
                   className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-3 py-2 text-sm mono text-text-primary placeholder:text-text-muted focus:border-accent outline-none" />
               </TextField>
             </div>
-            {urlsFailed && <div className="text-2xs text-text-muted">Could not auto-detect server addresses â€” type the URL agents must reach manually.</div>}
+            {urlsFailed && <div className="text-2xs text-text-muted">Could not auto-detect server addresses — type the URL agents must reach manually.</div>}
           </div>
         )}
       </div>
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
         <div className="border border-[var(--border-default)] rounded p-3 space-y-2">
           <div className="flex items-center justify-between gap-2">
-            <div className="text-xs font-semibold text-text-primary">Windows â€” PowerShell (Admin)</div>
+            <div className="text-xs font-semibold text-text-primary">Windows — PowerShell (Admin)</div>
             <Select
               value={winVariant}
               onChange={v => setWinVariant((v == null ? "modern" : String(v)) as "modern" | "win7")}
@@ -207,12 +207,12 @@ export function EnrollWizard({ compact = false }: { compact?: boolean }) {
           <CopyButton text={winVariant === "win7" ? win7Cmd : winCmd} label="Copy Windows command" />
           {winVariant === "win7" && (
             <div className="text-2xs text-text-muted">
-              Windows 7 uses a separate legacy agent build (Go 1.20 â€” modern Go cannot run there) and PowerShell 2.0-compatible commands. The console command assumes a Windows PowerShell prompt; if you are at a plain cmd prompt, prefix with <span className="mono">powershell</span>.
+              Windows 7 uses a separate legacy agent build (Go 1.20 — modern Go cannot run there) and PowerShell 2.0-compatible commands. The console command assumes a Windows PowerShell prompt; if you are at a plain cmd prompt, prefix with <span className="mono">powershell</span>.
             </div>
           )}
         </div>
         <div className="border border-[var(--border-default)] rounded p-3 space-y-2">
-          <div className="text-xs font-semibold text-text-primary">Linux â€” curl</div>
+          <div className="text-xs font-semibold text-text-primary">Linux — curl</div>
           <code className="block text-2xs mono bg-[var(--bg-code)] border border-[var(--border-default)] rounded p-2 break-all whitespace-pre-wrap text-text-secondary">{linuxCmd}</code>
           <CopyButton text={linuxCmd} label="Copy Linux command" />
         </div>
@@ -231,12 +231,12 @@ export function EnrollWizard({ compact = false }: { compact?: boolean }) {
               </Button>
             </span>
           </Tooltip.Trigger>
-          <Tooltip.Content>{canGenerate ? "Mint a fresh 15-minute installer token" : `Requires Operator role â€” you are ${roleLabel}`}</Tooltip.Content>
+          <Tooltip.Content>{canGenerate ? "Mint a fresh 15-minute installer token" : `Requires Operator role — you are ${roleLabel}`}</Tooltip.Content>
         </Tooltip>
-        {!canGenerate && <span className="text-2xs text-text-muted">Requires Operator role to mint installer tokens â€” you are {roleLabel}.</span>}
+        {!canGenerate && <span className="text-2xs text-text-muted">Requires Operator role to mint installer tokens — you are {roleLabel}.</span>}
         {tokenLeftS !== null && tokenAt && (
           <span className={`text-2xs mono ${tokenExpired ? "text-vermilion" : tokenLeftS <= 60 ? "text-amber-600 dark:text-amber-400" : "text-text-muted"}`}>
-            {tokenExpired ? "token expired â€” generate a new one" : `token expires in ${fmtCountdown(tokenLeftS)}${tokenLeftS <= 60 ? " â€” refreshingâ€¦" : ""}`}
+            {tokenExpired ? "token expired — generate a new one" : `token expires in ${fmtCountdown(tokenLeftS)}${tokenLeftS <= 60 ? " — refreshing…" : ""}`}
           </span>
         )}
         {tokenMsg && (
@@ -245,7 +245,7 @@ export function EnrollWizard({ compact = false }: { compact?: boolean }) {
           </span>
         )}
         {tokenAt && !tokenMsg && tokenLeftS === null && (
-          <span className="text-2xs mono text-text-muted">token minted {tokenAt.toLocaleTimeString()} Â· expires 15 min later</span>
+          <span className="text-2xs mono text-text-muted">token minted {tokenAt.toLocaleTimeString()} · expires 15 min later</span>
         )}
       </div>
     </div>
