@@ -1684,6 +1684,14 @@ func execute(cfg Config, deviceID, action string, params map[string]interface{},
 	preHash := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(action+taskID)))[:24]
 	postHash := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(stdout)))[:24]
 	payload := map[string]interface{}{"exitCode": exitCode, "stdout": truncate(stdout, 4000), "preHash": preHash, "postHash": postHash, "attestationSig": ""}
+	// R1 feedback loop: manager-gated actions carry fresh manager facts so
+	// the server can reconcile Agent.managersJson on result ingest. This is
+	// what unblocks re-dispatch after a mid-task mirror-provision without an
+	// agent restart (the running process's PATH predates the install, but
+	// resultManagerFacts reads disk truth via well-known locations).
+	if action == "pkg_update" || action == "software_remove" || action == "pip_update" || action == "npm_update" {
+		payload["managers"] = resultManagerFacts()
+	}
 	b, _ := json.Marshal(payload)
 	resp, err := tryPost(cfg, fmt.Sprintf("/api/v1/remediations/%s/result", taskID), b)
 	if err != nil {

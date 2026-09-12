@@ -655,8 +655,12 @@ agentRouter.get('/posture/apotrope', (_req, res) => {
 // MANAGERS-META CONTRACT (agent/dist/managers/managers-meta.json):
 //   {
 //     "winget": { "version": "1.8.0", "file": "winget-1.8.0.msixbundle" },
-//     "choco":  { "version": "2.2.2", "file": "chocolatey-2.2.2.nupkg" }
+//     "choco":  { "version": "2.2.2", "file": "chocolatey-2.2.2.nupkg" },
+//     "chocoLegacy": { "version": "1.1.0", "file": "chocolatey.1.1.0.nupkg" }
 //   }
+// R2: choco 2.x requires .NET 4.8 — .NET-floor hosts (Win10 1507, .NET 4.6)
+// get the legacy 1.x build instead (runs on .NET 4.x). Served under kind
+// 'choco-legacy'; the agent selects via chocoKindForHost().
 // sha256/sizeBytes are computed server-side over the exact mirrored bytes
 // (never trusted from the meta file) — the same fail-closed model.
 const MANAGERS_DIR = path.join(DIST_DIR, 'managers');
@@ -667,8 +671,11 @@ function managersMeta(): Record<string, any> {
   } catch { return {}; }
 }
 
-export function managerArtifact(kind: 'winget' | 'choco'): { file: string; sizeBytes: number; sha256: string } | null {
-  const entry = managersMeta()?.[kind];
+// kind 'choco-legacy' maps to the camelCase meta key (URL-safe name).
+const MANAGER_META_KEY: Record<string, string> = { winget: 'winget', choco: 'choco', 'choco-legacy': 'chocoLegacy' };
+
+export function managerArtifact(kind: 'winget' | 'choco' | 'choco-legacy'): { file: string; sizeBytes: number; sha256: string } | null {
+  const entry = managersMeta()?.[MANAGER_META_KEY[kind]];
   const file = entry?.file;
   if (!file || typeof file !== 'string') return null;
   // Path-traversal guard: only bare filenames inside MANAGERS_DIR.
@@ -684,19 +691,21 @@ agentRouter.get('/managers/manifest', (_req, res) => {
   const meta = managersMeta();
   const winget = managerArtifact('winget');
   const choco = managerArtifact('choco');
+  const chocoLegacy = managerArtifact('choco-legacy');
   res.json({
-    available: !!(winget || choco),
+    available: !!(winget || choco || chocoLegacy),
     winget: winget ? { ...winget, version: meta?.winget?.version || null } : null,
     choco: choco ? { ...choco, version: meta?.choco?.version || null } : null,
+    chocoLegacy: chocoLegacy ? { ...chocoLegacy, version: meta?.chocoLegacy?.version || null } : null,
     source: 'server-mirror',
   });
 });
 
-// GET /agent/managers/winget|choco — stream the manager installer.
+// GET /agent/managers/winget|choco|choco-legacy — stream the manager installer.
 agentRouter.get('/managers/:kind', (req, res) => {
   const kind = String(req.params.kind || '').toLowerCase();
-  if (kind !== 'winget' && kind !== 'choco') return res.status(400).json({ error: 'kind must be winget|choco', code: 'VALIDATION' });
-  const artifact = managerArtifact(kind as 'winget' | 'choco');
+  if (kind !== 'winget' && kind !== 'choco' && kind !== 'choco-legacy') return res.status(400).json({ error: 'kind must be winget|choco|choco-legacy', code: 'VALIDATION' });
+  const artifact = managerArtifact(kind as 'winget' | 'choco' | 'choco-legacy');
   if (!artifact) return res.status(404).json({ error: `${kind} installer not mirrored`, hint: 'scripts/sync-managers.ps1' });
   res.setHeader('Content-Type', 'application/octet-stream');
   res.setHeader('X-Manager-SHA256', artifact.sha256);

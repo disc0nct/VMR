@@ -74,6 +74,43 @@ describe('GET /api/v1/agent/managers/* (winget + choco mirror)', () => {
       restore(managersMeta, realMeta);
     }
   });
+
+  // R2 choco-legacy (1.x for .NET-floor hosts): same mirror contract as
+  // choco 2.x, served under kind 'choco-legacy' / meta key 'chocoLegacy'.
+  it('manifest always carries a chocoLegacy key (null when unmirrored)', async () => {
+    const r = await request(app).get('/api/v1/agent/managers/manifest');
+    expect(r.status).toBe(200);
+    expect('chocoLegacy' in r.body).toBe(true);
+  });
+
+  it('manifest lists a staged choco-legacy with server-computed sha256', async () => {
+    fs.mkdirSync(managersDir, { recursive: true });
+    const realMeta = save(managersMeta);
+    fs.writeFileSync(path.join(managersDir, 'chocolatey-legacy-test.nupkg'), 'CHOCO-LEGACY-FIXTURE');
+    fs.writeFileSync(managersMeta, JSON.stringify({ chocoLegacy: { version: '1.1.0', file: 'chocolatey-legacy-test.nupkg' } }));
+    try {
+      const r = await request(app).get('/api/v1/agent/managers/manifest');
+      expect(r.status).toBe(200);
+      expect(r.body.chocoLegacy.version).toBe('1.1.0');
+      expect(r.body.chocoLegacy.sha256).toBe(crypto.createHash('sha256').update('CHOCO-LEGACY-FIXTURE').digest('hex'));
+    } finally {
+      fs.rmSync(path.join(managersDir, 'chocolatey-legacy-test.nupkg'), { force: true });
+      restore(managersMeta, realMeta);
+    }
+  });
+
+  it('GET /managers/choco-legacy 404s with hint when unmirrored (kind accepted, not rejected)', async () => {
+    fs.mkdirSync(managersDir, { recursive: true });
+    const realMeta = save(managersMeta);
+    fs.writeFileSync(managersMeta, JSON.stringify({}));
+    try {
+      const r = await request(app).get('/api/v1/agent/managers/choco-legacy');
+      expect(r.status).toBe(404);
+      expect(r.body.hint).toContain('sync-managers');
+    } finally {
+      restore(managersMeta, realMeta);
+    }
+  });
 });
 
 // Per-app package mirror (v2, on-demand): nothing pre-staged; apps enter via

@@ -16,6 +16,7 @@ package main
 
 import (
 	"archive/zip"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -25,6 +26,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -57,6 +59,30 @@ func selectManagerForBuild(build int, hasWinget, hasChoco bool) string {
 	return ""
 }
 
+// resultManagerFacts builds the fresh manager-facts map attached to manager-
+// gated task results (R1 feedback loop). It starts from the same PATH probes
+// as inventory collection, then overrides winget/choco with the well-known-
+// location fallbacks: a manager the agent just mirror-provisioned is
+// installed on disk but invisible to the running process's stale PATH (live
+// E2E: choco provisioned mid-task, PATH refreshed only on service restart).
+// Reporting disk truth lets the server reconcile Agent.managersJson without
+// an agent restart.
+// isChocoKind reports whether a provision kind resolves to the Chocolatey
+// binary identity — both "choco" (2.x) and "choco-legacy" (1.x) install and
+// verify through choco.exe.
+func isChocoKind(kindName string) bool {
+	return kindName == "choco" || kindName == "choco-legacy"
+}
+
+func resultManagerFacts() map[string]bool {
+	caps := managerCapabilities()
+	if runtime.GOOS == "windows" {
+		caps["winget"] = findWingetBin() != ""
+		caps["choco"] = findChocoBin() != ""
+	}
+	return caps
+}
+
 // managersProvisionedPath tracks which mirrored manager shas were last
 // provisioned so a version bump on the server mirror re-provisions
 // (trivy-db-meta / posture provisioned.json pattern).
@@ -72,9 +98,70 @@ type managerManifestEntry struct {
 }
 
 type managersManifest struct {
-	Available bool                  `json:"available"`
-	Winget    *managerManifestEntry `json:"winget"`
-	Choco     *managerManifestEntry `json:"choco"`
+	Available   bool                  `json:"available"`
+	Winget      *managerManifestEntry `json:"winget"`
+	Choco       *managerManifestEntry `json:"choco"`
+	ChocoLegacy *managerManifestEntry `json:"chocoLegacy,omitempty"`
+}
+
+// dotnet48MinRelease is the NDP\v4\Full Release DWORD for .NET 4.8 (528040).
+// Choco 2.x requires it; legacy 1.x runs on .NET 4.x.
+const dotnet48MinRelease = 528040
+
+// parseDotnetRelease extracts the Release DWORD from `reg query ... /v
+// Release` output (hex 0x... or decimal). Returns 0 when absent or
+// unparseable. Pure, tested.
+func parseDotnetRelease(out string) int {
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		for i, f := range fields {
+			if !strings.EqualFold(f, "Release") || i+2 >= len(fields) {
+				continue
+			}
+			if !strings.EqualFold(fields[i+1], "REG_DWORD") {
+				continue
+			}
+			raw := strings.TrimSpace(fields[i+2])
+			if strings.HasPrefix(strings.ToLower(raw), "0x") {
+				if v, err := strconv.ParseInt(raw[2:], 16, 64); err == nil && v > 0 {
+					return int(v)
+				}
+				continue
+			}
+			if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+				return v
+			}
+		}
+	}
+	return 0
+}
+
+// dotnet48Present reports whether .NET Framework 4.8+ is installed (Release
+// DWORD >= 528040). Non-Windows returns true (not applicable, never consulted
+// there — ensureManagersFromServer is windows-only).
+func dotnet48Present() bool {
+	if runtime.GOOS != "windows" {
+		return true
+	}
+	out, err := exec.Command("reg", "query", `HKLM\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full`, "/v", "Release").CombinedOutput()
+	if err != nil {
+		return false
+	}
+	return parseDotnetRelease(string(out)) >= dotnet48MinRelease
+}
+
+// chocoKindForHost picks which mirrored Chocolatey to provision: "choco"
+// (2.x) when .NET 4.8 is present, "choco-legacy" (1.x, runs on .NET 4.x)
+// when it isn't and the mirror carries it, "" to skip a doomed provision
+// otherwise. Pure, tested.
+func chocoKindForHost(mirrorHasLegacy, dotnet48 bool) string {
+	if !dotnet48 {
+		if mirrorHasLegacy {
+			return "choco-legacy"
+		}
+		return ""
+	}
+	return "choco"
 }
 
 func fetchManagersManifest(cfg Config) *managersManifest {
@@ -193,7 +280,39 @@ func installWingetFromServer(bundlePath string) error {
 // (offline equivalent of the official install.ps1): extract the nupkg (a
 // zip) and run its bundled tools/chocolateyInstall.ps1, which performs the
 // ProgramData layout, PATH and shim setup.
-func installChocoFromServer(nupkgPath string) error {
+//
+// R4 bootstrap hardening (live E2E: the NDP48 extractor inside the choco
+// bootstrap dumped ~11GB of hex dirs into C:\ because the Services-session
+// TEMP resolved there, then looped): the installer subprocess gets TMP/TEMP
+// pinned to an agent-owned tmp dir under DataDir, plus a hard timeout so a
+// hung NDP run dies instead of churning disk forever.
+func installerTmpDir(dataDir string) (string, error) {
+	tmp := filepath.Join(dataDir, "tmp")
+	if err := os.MkdirAll(tmp, 0700); err != nil {
+		return "", err
+	}
+	return tmp, nil
+}
+
+// installerEnv returns the process environment with TMP/TEMP pinned to the
+// agent tmp dir (replacing any inherited values exactly once).
+func installerEnv(tmpDir string) []string {
+	out := make([]string, 0, len(os.Environ())+2)
+	for _, e := range os.Environ() {
+		if strings.HasPrefix(e, "TMP=") || strings.HasPrefix(e, "TEMP=") {
+			continue
+		}
+		out = append(out, e)
+	}
+	return append(out, "TMP="+tmpDir, "TEMP="+tmpDir)
+}
+
+// chocoInstallTimeout bounds one chocolateyInstall.ps1 run: a legitimate
+// install (incl. NDP48 on old builds) finishes well inside it; a hung retry
+// loop gets killed instead of filling the boot disk.
+const chocoInstallTimeout = 45 * time.Minute
+
+func installChocoFromServer(dataDir, nupkgPath string) error {
 	chocoDir := os.Getenv("ProgramData") + `\chocolatey`
 	if os.Getenv("ProgramData") == "" {
 		chocoDir = `C:\ProgramData\chocolatey`
@@ -234,8 +353,19 @@ func installChocoFromServer(nupkgPath string) error {
 	if _, err := os.Stat(installScript); err != nil {
 		return fmt.Errorf("chocolateyInstall.ps1 missing after nupkg extract")
 	}
-	out, err := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-		"-File", installScript).CombinedOutput()
+	tmpDir, err := installerTmpDir(dataDir)
+	if err != nil {
+		return fmt.Errorf("cannot create installer tmp dir: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), chocoInstallTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+		"-File", installScript)
+	cmd.Env = installerEnv(tmpDir)
+	out, err := cmd.CombinedOutput()
+	if ctx.Err() == context.DeadlineExceeded {
+		return fmt.Errorf("chocolateyInstall.ps1 timed out after %v (runaway installer killed)", chocoInstallTimeout)
+	}
 	if err != nil {
 		return fmt.Errorf("chocolateyInstall.ps1 failed: %v: %s", err, strings.TrimSpace(string(out)))
 	}
@@ -278,48 +408,64 @@ func ensureManagersFromServer(cfg Config) string {
 	dir := filepath.Join(cfg.DataDir, "managers")
 	_ = os.MkdirAll(dir, 0700)
 	for _, k := range order {
-		if k.entry == nil || k.entry.Sha256 == "" {
-			continue
-		}
-		want := strings.ToLower(k.entry.Sha256)
-		if provisioned[k.name+"Sha256"] == want {
-			// Mirror sha already provisioned: re-check the binary (a user
-			// may have uninstalled the manager since).
-			if (k.name == "winget" && findWingetBin() != "") || (k.name == "choco" && findChocoBin() != "") {
-				return k.name
+		kindName, entry := k.name, k.entry
+		if k.name == "choco" {
+			// R2: never provision choco 2.x onto a .NET-floor host — the 2.x
+			// installer chains into a failing NDP48 retry loop (live E2E on
+			// Win10 1507: ~11GB of C:\ hex-dir churn). Prefer the mirrored
+			// legacy 1.x build there; skip entirely when it isn't mirrored.
+			kindName = chocoKindForHost(mf.ChocoLegacy != nil && mf.ChocoLegacy.Sha256 != "", dotnet48Present())
+			if kindName == "" {
+				log.Printf("Managers: host lacks .NET 4.8 and no choco-legacy is mirrored — skipping choco provision (stage one with sync-managers.ps1 -ChocoLegacyVersion).")
+				continue
+			}
+			if kindName == "choco-legacy" {
+				entry = mf.ChocoLegacy
 			}
 		}
-		binURL := strings.TrimRight(cfg.ServerURL, "/") + "/api/v1/agent/managers/" + k.name
-		staged := filepath.Join(dir, filepath.Base(k.entry.File))
+		if entry == nil || entry.Sha256 == "" {
+			continue
+		}
+		want := strings.ToLower(entry.Sha256)
+		if provisioned[kindName+"Sha256"] == want {
+			// Mirror sha already provisioned: re-check the binary (a user
+			// may have uninstalled the manager since). Legacy shares the
+			// choco binary identity.
+			if (kindName == "winget" && findWingetBin() != "") || (isChocoKind(kindName) && findChocoBin() != "") {
+				return kindName
+			}
+		}
+		binURL := strings.TrimRight(cfg.ServerURL, "/") + "/api/v1/agent/managers/" + kindName
+		staged := filepath.Join(dir, filepath.Base(entry.File))
 		got, err := downloadFileHashed(staged, binURL, 64*1024*1024)
 		if err != nil {
 			os.Remove(staged)
-			log.Printf("Managers: %s download failed (%v).", k.name, err)
+			log.Printf("Managers: %s download failed (%v).", kindName, err)
 			continue
 		}
 		if got != want {
 			os.Remove(staged)
-			log.Printf("Managers: %s download failed its integrity check - deleted.", k.name)
+			log.Printf("Managers: %s download failed its integrity check - deleted.", kindName)
 			continue
 		}
 		var installErr error
-		if k.name == "winget" {
+		if kindName == "winget" {
 			installErr = installWingetFromServer(staged)
 		} else {
-			installErr = installChocoFromServer(staged)
+			installErr = installChocoFromServer(cfg.DataDir, staged)
 		}
 		os.Remove(staged)
 		if installErr != nil {
-			log.Printf("Managers: %s install failed (%v).", k.name, installErr)
+			log.Printf("Managers: %s install failed (%v).", kindName, installErr)
 			continue
 		}
-		writeManagersProvisioned(cfg, k.name+"Sha256", want)
+		writeManagersProvisioned(cfg, kindName+"Sha256", want)
 		// Verify the manager is actually usable before claiming success.
-		if (k.name == "winget" && findWingetBin() != "") || (k.name == "choco" && findChocoBin() != "") {
-			log.Printf("Managers: %s provisioned from the VMR server - pkg_update unblocked.", k.name)
-			return k.name
+		if (kindName == "winget" && findWingetBin() != "") || (isChocoKind(kindName) && findChocoBin() != "") {
+			log.Printf("Managers: %s provisioned from the VMR server - pkg_update unblocked.", kindName)
+			return kindName
 		}
-		log.Printf("Managers: %s installed but not found afterwards.", k.name)
+		log.Printf("Managers: %s installed but not found afterwards.", kindName)
 	}
 	return ""
 }
