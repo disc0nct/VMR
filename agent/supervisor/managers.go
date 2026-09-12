@@ -317,18 +317,35 @@ func installChocoFromServer(dataDir, nupkgPath string) error {
 	if os.Getenv("ProgramData") == "" {
 		chocoDir = `C:\ProgramData\chocolatey`
 	}
+	// The bundled tools/chocolateyInstall.ps1 starts by DELETING
+	// $chocolateyPath\{tools,helpers,redirects,chocolateyInstall} and then
+	// repopulates them from its own $thisScriptFolder (tools\chocolateyInstall).
+	// Running it from inside the live ProgramData tree therefore makes it
+	// delete its own source: it exits 0 having installed nothing ("installed
+	// but not found afterwards" on Win7 + Win10 1507, live). Extract to a
+	// staging dir under the agent-owned tmp and run it from there instead.
+	tmpDir, err := installerTmpDir(dataDir)
+	if err != nil {
+		return fmt.Errorf("cannot create installer tmp dir: %v", err)
+	}
+	stageDir := filepath.Join(tmpDir, "choco-stage")
+	_ = os.RemoveAll(stageDir)
+	if err := os.MkdirAll(stageDir, 0755); err != nil {
+		return fmt.Errorf("cannot create %s: %v", stageDir, err)
+	}
+	defer os.RemoveAll(stageDir)
+	if err := os.MkdirAll(chocoDir, 0755); err != nil {
+		return fmt.Errorf("cannot create %s: %v", chocoDir, err)
+	}
 	zr, err := zip.OpenReader(nupkgPath)
 	if err != nil {
 		return fmt.Errorf("choco nupkg unreadable: %v", err)
 	}
 	defer zr.Close()
-	if err := os.MkdirAll(chocoDir, 0755); err != nil {
-		return fmt.Errorf("cannot create %s: %v", chocoDir, err)
-	}
 	for _, f := range zr.File {
-		// Zip-slip guard: every entry must stay inside chocoDir.
-		dest := filepath.Join(chocoDir, filepath.FromSlash(f.Name))
-		if !strings.HasPrefix(filepath.Clean(dest), filepath.Clean(chocoDir)+string(os.PathSeparator)) && filepath.Clean(dest) != filepath.Clean(chocoDir) {
+		// Zip-slip guard: every entry must stay inside the staging dir.
+		dest := filepath.Join(stageDir, filepath.FromSlash(f.Name))
+		if !strings.HasPrefix(filepath.Clean(dest), filepath.Clean(stageDir)+string(os.PathSeparator)) && filepath.Clean(dest) != filepath.Clean(stageDir) {
 			continue
 		}
 		if f.FileInfo().IsDir() {
@@ -349,13 +366,9 @@ func installChocoFromServer(dataDir, nupkgPath string) error {
 		out.Close()
 		rc.Close()
 	}
-	installScript := filepath.Join(chocoDir, "tools", "chocolateyInstall.ps1")
+	installScript := filepath.Join(stageDir, "tools", "chocolateyInstall.ps1")
 	if _, err := os.Stat(installScript); err != nil {
 		return fmt.Errorf("chocolateyInstall.ps1 missing after nupkg extract")
-	}
-	tmpDir, err := installerTmpDir(dataDir)
-	if err != nil {
-		return fmt.Errorf("cannot create installer tmp dir: %v", err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), chocoInstallTimeout)
 	defer cancel()
