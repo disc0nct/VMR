@@ -352,7 +352,14 @@ export default function DevicesPage() {
                   <Table.Body>
                     {paged.map((d: any) => (
                       <Table.Row key={d.id} id={d.id}>
-                        <Table.Cell>{d.online ? <Chip color="success" variant="soft" size="sm">Online</Chip> : <Chip color="danger" variant="soft" size="sm">Offline</Chip>}</Table.Cell>
+                        <Table.Cell>
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            {d.online ? <Chip color="success" variant="soft" size="sm">Online</Chip> : <Chip color="danger" variant="soft" size="sm">Offline</Chip>}
+                            {d.provisionHealth && (
+                              <Tooltip><Tooltip.Trigger><Chip color="warning" variant="soft" size="sm">Mgr {d.provisionHealth.kind} failing</Chip></Tooltip.Trigger><Tooltip.Content>Manager provisioning failed {d.provisionHealth.consecutiveFailures}x on this host (manager.provision_failed)</Tooltip.Content></Tooltip>
+                            )}
+                          </div>
+                        </Table.Cell>
                         <Table.Cell><Link href={`/devices/${d.id}`} className="text-accent hover:underline mono font-medium whitespace-nowrap">{d.hostname}</Link></Table.Cell>
                         <Table.Cell><span className="text-text-secondary">{prettyOs(d.os, d.osVersion)}</span></Table.Cell>
                         <Table.Cell>{d.group && d.group !== "default" ? <Chip color="default" variant="soft" size="sm">{d.group}</Chip> : <span className="mono text-2xs text-text-muted">{d.group || "—"}</span>}</Table.Cell>

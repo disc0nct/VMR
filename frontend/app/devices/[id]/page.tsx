@@ -724,6 +724,9 @@ export default function DevicePage() {
               <span className="display text-xl font-bold">{d.hostname}</span>
               <Chip color="default" variant="soft" size="sm">{d.group || "default"}</Chip>
               <Chip color={online ? "success" : "danger"} variant="soft" size="sm">{onlineLabel}</Chip>
+              {d.provisionHealth && (
+                <Chip color="warning" variant="soft" size="sm">Manager {d.provisionHealth.kind} failing ×{d.provisionHealth.consecutiveFailures}</Chip>
+              )}
               {d.certFingerprint && <Chip color="default" variant="soft" size="sm" className="font-mono text-2xs">Certificate verified</Chip>}
               {canDeleteDevice && (
                 <DeleteDeviceButton
