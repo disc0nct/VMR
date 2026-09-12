@@ -115,6 +115,25 @@ export function isToolMissingExit(exitCode: unknown): boolean {
   return typeof exitCode === 'number' && Number.isFinite(exitCode) && exitCode === 127;
 }
 
+// R3 MSU applicability classification: wusa WU_E_NOT_SUPPORTED (0x80240017 =
+// 2149842967) or a DISM Error 50 ("the request is not supported") in stdout
+// proves the update is NOT APPLICABLE to this host (wrong build/edition,
+// already superseded, servicing stack too old) — not a generic failure.
+// DISM Error 5 (access denied) is deliberately EXCLUDED: privilege failure,
+// retryable, must stay a generic failure.
+export const WU_E_NOT_SUPPORTED = 2149842967;
+export function isNotApplicableExit(exitCode: unknown): boolean {
+  return typeof exitCode === 'number' && Number.isFinite(exitCode) && exitCode === WU_E_NOT_SUPPORTED;
+}
+export function stdoutIndicatesNotApplicable(stdout: unknown): boolean {
+  if (!stdout || typeof stdout !== 'string') return false;
+  const lower = stdout.toLowerCase();
+  // DISM "Error: 50" requires the not-supported language next to it so a
+  // stray "50" (exit codes, counts, KB numbers) never classifies.
+  if (!/error\s*:\s*50\b/.test(lower)) return false;
+  return lower.includes('not supported') || lower.includes('not applicable');
+}
+
 // Lifecycle-detector finding: the EOL- CVE prefix OR a lifecycle verdict in
 // evidence (see lib/lifecycle-sync.ts detectEol evidence shape).
 export function isLifecycleDetectorFinding(finding: any): boolean {

@@ -537,8 +537,33 @@ remediationRouter.post('/', async (req, res) => {
   res.status(201).json({ ...data, suggestedFindingIds });
 });
 
-export async function approveTaskById(id: string, user: any, body: any, headers: any = {}) {
-  // Shared approve core: identical rules for the single route and bulk ops.
+// F1 pre-approval readiness preview: run the schedule-time gates dry-run so
+// approvers see dispatch blockers BEFORE approval (live E2E: two humans
+// approved a doomed KB + a manager-less pkg_update that could only fail at
+// schedule). Advisory only — NEVER blocks approval (host state, mirror
+// contents, and policies may all change before dispatch). Fail-soft: any
+// preview error yields nulls, never a 500. Pure-ish helper, exported for tests.
+export async function previewDispatchGates(task: any): Promise<{ kb: { ok: boolean; reason?: string } | null; managers: { ok: boolean; reason?: string } | null }> {
+  const out: { kb: { ok: boolean; reason?: string } | null; managers: { ok: boolean; reason?: string } | null } = { kb: null, managers: null };
+  try {
+    const params: any = parseJsonField((task as any)?.paramsJson) || {};
+    if ((task as any)?.action === 'patch_install' && params?.kb) {
+      try {
+        const gate = await checkKbInstallable(task);
+        out.kb = gate.ok ? { ok: true } : { ok: false, reason: String((gate as any).reason || (gate as any).message || 'kb gate would block') };
+      } catch { out.kb = null; }
+    }
+    if (['pkg_update', 'pip_update', 'npm_update', 'software_remove'].includes(String((task as any)?.action || ''))) {
+      try {
+        const gate = await checkPkgManagerCapable(task);
+        out.managers = gate.ok ? { ok: true } : { ok: false, reason: String((gate as any).message || 'manager gate would block') };
+      } catch { out.managers = null; }
+    }
+  } catch { /* advisory only */ }
+  return out;
+}
+
+export async function approveTaskById(id: string, user: any, body: any, headers: any = {}) {  // Shared approve core: identical rules for the single route and bulk ops.
   // Throws VmrError with the same codes the single route returns.
   const req = { params: { id }, body: body ?? {}, headers, user } as any;
   const bodyErr = validateBody(req.body, { strings: ['approverId', 'actorId', 'reason'], numbers: ['riskScore', 'risk'], booleans: ['kev'], objects: ['finding', 'vulnerability', '_finding'] });
@@ -580,7 +605,7 @@ export async function approveTaskById(id: string, user: any, body: any, headers:
   if (existingApprovals.includes(approverId)) {
     // still audit for traceability but not duplicate count?
     audit('remediation.approved_duplicate', task.id, { approverId, approvals: existingApprovals }, { status: task.status });
-    return ({ task, approvals: existingApprovals, message: 'Already approved by this actor', duplicate: true });
+    return ({ task, approvals: existingApprovals, message: 'Already approved by this actor', duplicate: true, gatePreview: await previewDispatchGates(task) });
   }
 
   // Resolve requiresTwoApprovals policy: auto_remediate.configJson.kevRequiresTwoApprovals
@@ -662,7 +687,7 @@ export async function approveTaskById(id: string, user: any, body: any, headers:
   const msg = evaluated.needsTwo && newStatus === 'pending_approval'
     ? `Approved by ${approverId} (1/2) â€” awaiting second approval for ${reasonLabel}`
     : 'Approved â€” waits for maintenance window dispatch or immediate';
-  return ({ task: updated, approvals: evaluated.approvals, message: msg, requiresTwo: evaluated.needsTwo, reason: (evaluated as any).reason || null });
+  return ({ task: updated, approvals: evaluated.approvals, message: msg, requiresTwo: evaluated.needsTwo, reason: (evaluated as any).reason || null, gatePreview: await previewDispatchGates(task) });
 }
 
 remediationRouter.post('/:id/approve', async (req, res) => {
@@ -937,9 +962,46 @@ export function managerGateVerdict(os: string, action: string, have: Record<stri
     os,
     message: `${action} needs one of [${needed.join(', ')}] on this host, but the agent reported none of them${haveList.length ? ` (reported present: ${haveList.join(', ')})` : ' (nothing reported present)'}. Refusing a dispatch that would fail with command-not-found.`,
     fixPath: windows
-      ? 'Install winget (App Installer from the Microsoft Store) or Chocolatey on the host so package actions have an installer â€” then re-dispatch.'
-      : 'Ensure a system package manager (apt/dpkg, yum/dnf, zypper or pacman) is installed and reported by the agent â€” then re-dispatch.',
+      ? 'Install winget (App Installer from the Microsoft Store) or Chocolatey on the host so package actions have an installer — then re-dispatch. (If the agent just provisioned a manager from the server mirror, its facts refresh on the next result/inventory — retry dispatch then.)'
+      : 'Ensure a system package manager (apt/dpkg, yum/dnf, zypper or pacman) is installed and reported by the agent — then re-dispatch.',
   };
+}
+
+// R1 manager-capability feedback loop: the agent reports fresh manager facts
+// in the task-result payload (e.g. after mirror-provisioning choco mid-task).
+// Sanitize agent-supplied input (plain object, boolean values, sane keys,
+// capped entries) — returns null when nothing usable remains. Pure, exported.
+export function sanitizeManagerFacts(raw: unknown): Record<string, boolean> | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const out: Record<string, boolean> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof v !== 'boolean') continue;
+    if (!/^[a-z0-9_.-]{1,32}$/.test(k)) continue;
+    out[k] = v;
+    if (Object.keys(out).length >= 32) break;
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+// Merge fresh agent-reported facts over the stored ones (fresh wins per key,
+// unknown old keys preserved). Tolerates sqlite-String / postgres-Json shapes
+// and garbage. Pure, exported.
+export function mergeManagerFacts(existing: unknown, fresh: Record<string, boolean> | null): Record<string, boolean> {
+  let base: Record<string, boolean> = {};
+  try {
+    const parsed = typeof existing === 'string' ? JSON.parse(existing) : existing;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        if (typeof v === 'boolean') base[k] = v;
+      }
+    }
+  } catch { /* garbage stored facts — start clean */ }
+  if (fresh && typeof fresh === 'object') {
+    for (const [k, v] of Object.entries(fresh)) {
+      if (typeof v === 'boolean') base[k] = v;
+    }
+  }
+  return base;
 }
 
 export async function checkPkgManagerCapable(task: any): Promise<ManagerGateResult> {
@@ -1141,7 +1203,7 @@ remediationRouter.post('/:id/schedule', async (req, res) => {
 });
 
 remediationRouter.post('/:id/result', async (req, res) => {
-  const bodyErr = validateBody(req.body, { strings: ['stdout', 'preHash', 'postHash', 'attestationSig'] });
+  const bodyErr = validateBody(req.body, { strings: ['stdout', 'preHash', 'postHash', 'attestationSig'], objects: ['managers'] });
   if (bodyErr) return res.status(400).json({ error: bodyErr, code: 'VALIDATION' });
   if (typeof req.body?.exitCode !== 'number' || !Number.isFinite(req.body.exitCode)) return res.status(400).json({ error: 'exitCode must be a finite number', code: 'VALIDATION' });
   // Attestation shape: devices hold RSA certs (not Ed25519 keys), so an agent
@@ -1236,11 +1298,60 @@ remediationRouter.post('/:id/result', async (req, res) => {
       if (status === 'success') status = 'failed';
       errorCode = 'TOOL_MISSING';
       resultJson.errorCode = errorCode;
-      resultJson.errorDetail = 'Result stdout/exit shows the package manager command was not found â€” nothing was installed. Install winget/choco (Windows) or check PATH, then retry.';
+      resultJson.errorDetail = 'Result stdout/exit shows the package manager command was not found — nothing was installed. Install winget/choco (Windows) or check PATH, then retry.';
     }
+  }
+  // R3 MSU applicability classification: a patch_install whose host proves
+  // the update is NOT APPLICABLE (wusa 0x80240017 / DISM Error 50) is
+  // classified, not generically failed — the operator stops burning approval
+  // cycles on a doomed KB. The linked finding (open/triaged only — allowlist,
+  // so in_progress/failed/verified/dismissed rows are never touched) is
+  // auto-suppressed with an audit note; reversible by manual triage.
+  // Fail-soft throughout: classification and suppression must never break
+  // result ingest (the result post is the agent's only ack path).
+  if (!errorCode && task.action === 'patch_install') {
+    try {
+      const { stdoutIndicatesNotApplicable, isNotApplicableExit } = await import('../../lib/auto-verify.js');
+      const notApplicable = isNotApplicableExit(exitCode) || stdoutIndicatesNotApplicable(String(stdout || ''));
+      if (notApplicable) {
+        errorCode = 'NOT_APPLICABLE';
+        resultJson.errorCode = errorCode;
+        const kb = String((parsedParams as any)?.kb || 'this KB');
+        resultJson.errorDetail = `${kb} is not applicable to this host (wusa 0x80240017 / DISM Error 50) — wrong build/edition, already superseded, or servicing stack too old. No change was made; pick a build-accurate KB.`;
+        try {
+          const fid = (task as any).findingId;
+          if (fid && where === 'db' && await isDbAvailable()) {
+            const frow: any = await prisma.finding.findUnique({ where: { id: fid } });
+            if (frow && ['open', 'triaged'].includes(String(frow.status))) {
+              const { triageFindingById } = await import('../vuln/routes.js');
+              await triageFindingById(fid, {
+                role: 'SuperAdmin', actorId: null, status: 'dismissed',
+                dismissedReason: `[auto-suppress] ${kb} not applicable to this host build (wusa 0x80240017 / DISM 50) — the CVE↔KB mapping assumed a different build; re-map the CVE or reopen manually.`,
+              });
+            }
+          }
+        } catch { /* suppression must never break result ingest */ }
+      }
+    } catch { /* classification must never break result ingest */ }
   }
   if (rebootRequired) resultJson.rebootRequired = true;
   const updated = await updateTask(task.id, where, { resultJson, status });
+  // R1 manager-capability feedback loop: the agent may carry fresh manager
+  // facts in the result (it just mirror-provisioned a manager mid-task).
+  // Reconcile them into Agent.managersJson so the NEXT schedule-gate read
+  // sees reality — no agent restart needed. Best-effort telemetry: never
+  // fails the result post.
+  try {
+    const freshManagers = sanitizeManagerFacts((req.body as any)?.managers);
+    if (freshManagers && where === 'db' && await isDbAvailable()) {
+      const devRow: any = await prisma.device.findUnique({ where: { id: task.deviceId }, include: { agent: true } });
+      const agentRow: any = (devRow as any)?.agent;
+      if (agentRow) {
+        const merged = mergeManagerFacts((agentRow as any).managersJson, freshManagers);
+        await prisma.agent.update({ where: { id: agentRow.id }, data: { managersJson: (isSqliteUrl() ? JSON.stringify(merged) : merged) as any } });
+      }
+    }
+  } catch { /* telemetry reconcile must never break result ingest */ }
   audit(status === 'success' ? 'remediation.succeeded' : 'remediation.failed', task.id, { exitCode, preHash: finalPreHash, ...(errorCode ? { errorCode } : {}) });
   dispatch(status === 'success' ? 'remediation.succeeded' : 'remediation.failed', { task: updated });
   // Circuit breaker feed: every terminal outcome feeds the auto-rem breaker
@@ -1404,6 +1515,66 @@ remediationRouter.post('/:id/rollback', async (req, res) => {
   audit('remediation.rollback_dispatched', rollbackTask.id, { from: task.id, command: inverse.command });
   dispatch('remediation.rollback_dispatched', { task: rollbackTask, from: task.id });
   res.json({ task: updated, rollbackTask, inverse });
+});
+
+// F3 task-level retry: a terminal `failed` task with a retryable outcome
+// (TOOL_MISSING, generic failures, precheck failures) is cloned into a fresh
+// pending_approval task — terminal rows stay terminal (the schedule guard
+// forbids reuse). NOT_APPLICABLE is excluded: re-dispatching a
+// build-mismatched KB is doomed; pick a build-accurate KB instead.
+remediationRouter.post('/:id/retry', async (req, res) => {
+  const found = await loadTask(req.params.id);
+  if (!found) return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
+  const { task, where } = found;
+  if (String(task.status) !== 'failed') {
+    return res.status(409).json({ error: `Only failed tasks can be retried (status is ${task.status}) — create a fresh task instead`, code: 'CONFLICT', status: task.status });
+  }
+  const prevResult: any = parseJsonField((task as any).resultJson) || {};
+  if (String(prevResult.errorCode || '') === 'NOT_APPLICABLE') {
+    return res.status(409).json({ error: 'This task failed as NOT_APPLICABLE (update not applicable to the host build) — retrying the same KB is doomed; pick a build-accurate KB instead', code: 'NOT_APPLICABLE' });
+  }
+  const params: any = parseJsonField((task as any).paramsJson) || {};
+  const payloadHash = 'sha256:' + crypto.createHash('sha256').update(JSON.stringify(params)).digest('hex').slice(0, 16);
+  const signature = signCommand(payloadHash);
+  if (where === 'db' && await isDbAvailable()) {
+    const isSqlite = isSqliteUrl();
+    const clone: any = await prisma.remediationTask.create({
+      data: {
+        tenantId: (task as any).tenantId,
+        deviceId: (task as any).deviceId,
+        findingId: (task as any).findingId ?? null,
+        action: (task as any).action,
+        paramsJson: (isSqlite ? JSON.stringify(params) : params) as any,
+        payloadHash,
+        signature,
+        status: 'pending_approval',
+        dryRun: false,
+      } as any,
+    });
+    const mapped = serializeTask(clone);
+    dispatch('remediation.created', { task: mapped });
+    audit('remediation.retry', mapped.id, { retryOf: task.id, action: mapped.action, deviceId: mapped.deviceId });
+    return res.status(201).json({ task: mapped, retryOf: task.id });
+  }
+  (remediationRouter as any).memoryTasks = (remediationRouter as any).memoryTasks || [];
+  const mem = {
+    id: 't_' + Math.random().toString(36).slice(2, 8),
+    tenantId: (task as any).tenantId || 't_default',
+    deviceId: (task as any).deviceId,
+    findingId: (task as any).findingId,
+    action: (task as any).action,
+    paramsJson: params,
+    payloadHash,
+    signature,
+    status: 'pending_approval',
+    dryRun: false,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  };
+  (remediationRouter as any).memoryTasks.push(mem);
+  capArray((remediationRouter as any).memoryTasks);
+  audit('remediation.retry', mem.id, { retryOf: task.id, action: mem.action, deviceId: mem.deviceId });
+  return res.status(201).json({ task: mem, retryOf: task.id });
 });
 
 // Verification: re-correlate the device's software against the fixed CVE Ã¢â‚¬â€ real check, not stub (F08)
