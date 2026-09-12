@@ -553,7 +553,7 @@ export default function SettingsPage() {
             {/* Mirrors */}
             <div id="mirrors" className="scroll-mt-4 space-y-5">
             {/* Package mirror (v2: built-in managers + on-demand app MSIs) */}
-            <Card title="Package mirror" subtitle="Built-in winget/choco + staged app installers">
+            <Card title="Package mirror" subtitle="Built-in winget/choco/choco-legacy + staged app installers">
               <Toggle k="package_mirror_retain_server" label="Keep packages on server"
                 desc="When ON, staged app installers stay on this server's disk after serving, so air-gapped hosts can always provision from the mirror. When OFF, the server is a pass-through cache: it fetches the installer upstream on demand, streams it to the agent, and deletes it right after serving (saves disk, needs internet)."
                 on={retainPkgs} onToggle={() => { const v = !retainPkgs; setRetainPkgs(v); update("package_mirror_retain_server", v ? "true" : "false"); }}
@@ -602,7 +602,7 @@ export default function SettingsPage() {
                   </div>
                 )}
                 <div className="text-xs text-text-secondary leading-relaxed">
-                  Apps enter the mirror on demand only — run <span className="mono">scripts/sync-packages.ps1 -App &lt;name&gt; -Version &lt;ver&gt; -Url &lt;msi&gt;</span> on the server when an app is first needed. Managers (winget/choco) are always kept, like trivy.
+                  Apps enter the mirror on demand only — run <span className="mono">scripts/sync-packages.ps1 -App &lt;name&gt; -Version &lt;ver&gt; -Url &lt;msi&gt;</span> on the server when an app is first needed. Managers (winget/choco/choco-legacy) are always kept, like trivy.
                 </div>
               </div>
             </Card>
