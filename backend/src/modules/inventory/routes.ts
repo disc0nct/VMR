@@ -17,6 +17,7 @@ import { storeEvidence } from '../report/evidence.js';
 import { signCommand, serverPublicKeyB64, revokeDeviceCert } from '../../lib/pki.js';
 import { getLanUrls, backendPort } from '../../lib/net.js';
 import { capArray } from '../../lib/cap.js';
+import { evaluateProvisionStreak, parseProvisionBlock, provisionHealthOf } from '../../lib/provision-health.js';
 
 // Advertised server addresses for agent failover (same source as /agent/server-urls).
 function lanServerUrls(): string[] {
@@ -481,6 +482,7 @@ inventoryRouter.get('/', async (req, res) => {
         lifecycle: deviceLifecyclePayload(d, excByDevice.get(d.id) || null),
         pendingReboot: mergeReboot(rebootByDevice.get(d.id), d.pendingRebootJson),
         hotfixCoverage: hotfixByDevice.get(d.id) || null,
+        provisionHealth: provisionHealthOf(d.agent),
       };
     });
     const onlineCount = devicesWithStatus.filter((d: any) => d.online).length;
@@ -526,7 +528,7 @@ inventoryRouter.get('/:id', async (req, res) => {
       const n = String(ev?.software?.name || ev?.pkg || ev?.package || '').toLowerCase();
       if (n) patchedNames.add(n);
     }
-    return { device: { ...d, ip: d.agent?.ipAddress, online: isOnline, lastHeartbeat: d.agent?.lastHeartbeat?.toISOString() || null, heartbeatAgeSeconds: hb ? Math.round(hbAgeMs / 1000) : null, lifecycle: deviceLifecyclePayload(d, exc), pendingReboot: mergeReboot(rebootTaskDerived.get(d.id), d.pendingRebootJson), hotfixCoverage: hotfix.get(d.id) || null, ports: parseSnapshotJson((d as any).portsJson), services: parseSnapshotJson((d as any).servicesJson) }, software: sw, scannerPatchedNames: [...patchedNames], source: 'db' };
+    return { device: { ...d, ip: d.agent?.ipAddress, online: isOnline, lastHeartbeat: d.agent?.lastHeartbeat?.toISOString() || null, heartbeatAgeSeconds: hb ? Math.round(hbAgeMs / 1000) : null, lifecycle: deviceLifecyclePayload(d, exc), pendingReboot: mergeReboot(rebootTaskDerived.get(d.id), d.pendingRebootJson), hotfixCoverage: hotfix.get(d.id) || null, ports: parseSnapshotJson((d as any).portsJson), services: parseSnapshotJson((d as any).servicesJson), provisionHealth: provisionHealthOf(d.agent) }, software: sw, scannerPatchedNames: [...patchedNames], source: 'db' };
   }, async () => {
     await ensureFallbackSeeded();
     const d = devices.find(x => x.id === req.params.id);
@@ -1718,6 +1720,37 @@ inventoryRouter.post('/:id/heartbeat', async (req, res) => {
       // so online/offline (computed from Agent.lastHeartbeat) reflects reality.
       await prisma.agent.create({ data: { deviceId: dev.id, version: reportedVersion || '0.1.0', status: 'active', ipAddress: req.ip || null } });
     }
+    // Provision-failure alerting (v1): the agent reports each manager-provision
+    // outcome in `provision: {kind, ok, error?}`. Keep a per-device+kind
+    // consecutive-failure streak on Agent; fire manager.provision_failed once
+    // at the threshold, manager.provision_recovered on the next success.
+    // Malformed blocks are ignored (heartbeat stays 200). DB path only.
+    try {
+      const prov = parseProvisionBlock((req.body as any)?.provision);
+      if (prov) {
+        const fresh: any = await prisma.agent.findUnique({ where: { deviceId: req.params.id } });
+        if (fresh) {
+          const prev = { count: fresh.provisionFailCount || 0, kind: fresh.lastProvisionFailKind || null };
+          const next = evaluateProvisionStreak(prev, prov);
+          if (next.count !== prev.count || (next.kind || null) !== (prev.kind || null)) {
+            await prisma.agent.update({ where: { id: fresh.id }, data: {
+              provisionFailCount: next.count,
+              lastProvisionFailKind: next.kind,
+              ...(next.count > 0 ? { lastProvisionFailureAt: new Date() } : {}),
+            } as any });
+          }
+          const base = { deviceId: dev.id, hostname: dev.hostname, kind: next.kind || prov.kind, consecutiveFailures: next.count, at: new Date().toISOString() };
+          if (next.fireFailed) {
+            const payload = { ...base, lastError: prov.error };
+            try { const m: any = await import('../audit/routes.js'); if (m.appendAudit) await m.appendAudit({ action: 'manager.provision_failed', targetType: 'device', targetId: dev.id, afterJson: payload }); } catch {}
+            try { const d: any = await import('../integration/dispatcher.js'); if (d.dispatch) await d.dispatch('manager.provision_failed', payload); } catch {}
+          } else if (next.fireRecovered) {
+            try { const m: any = await import('../audit/routes.js'); if (m.appendAudit) await m.appendAudit({ action: 'manager.provision_recovered', targetType: 'device', targetId: dev.id, afterJson: base }); } catch {}
+            try { const d: any = await import('../integration/dispatcher.js'); if (d.dispatch) await d.dispatch('manager.provision_recovered', base); } catch {}
+          }
+        }
+      }
+    } catch {}
     let { commands } = await collectCommands(req.params.id);
     // Agent self-update: if the agent reports a binary sha256 that differs
     // from the dist artifact for its OS/arch, push a signed self_update

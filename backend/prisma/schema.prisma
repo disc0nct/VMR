@@ -132,6 +132,13 @@ model Agent {
   // Read by the pkg_update create/schedule capability gate — schema parity
   // with sqlite (migration 20260910120000).
   managersJson  Json?
+  // Consecutive manager-provision failures (heartbeat `provision` block):
+  // manager.provision_failed fires at 3 per device+kind, a later success
+  // fires manager.provision_recovered and resets to 0 - schema parity
+  // with sqlite (migration 20260912125340_agent_provision_health).
+  provisionFailCount     Int       @default(0)
+  lastProvisionFailKind  String?
+  lastProvisionFailureAt DateTime?
 
   @@index([status, lastHeartbeat])
 }

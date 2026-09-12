@@ -133,6 +133,12 @@ model Agent {
   // { winget: true, choco: false, ... }. JSON string on sqlite. Merged
   // incrementally; read by the pkg_update create/schedule capability gate.
   managersJson  String?
+  // Consecutive manager-provision failures (heartbeat `provision` block):
+  // manager.provision_failed fires at 3 per device+kind, a later success
+  // fires manager.provision_recovered and resets to 0.
+  provisionFailCount     Int       @default(0)
+  lastProvisionFailKind  String?
+  lastProvisionFailureAt DateTime?
 
   @@index([status, lastHeartbeat])
 }
