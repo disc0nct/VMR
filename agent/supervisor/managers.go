@@ -196,10 +196,107 @@ func readManagersProvisioned(cfg Config) map[string]string {
 func writeManagersProvisioned(cfg Config, key, sha string) {
 	m := readManagersProvisioned(cfg)
 	m[key] = sha
+	saveManagersProvisioned(cfg, m)
+}
+
+func saveManagersProvisioned(cfg Config, m map[string]string) {
 	if b, err := json.Marshal(m); err == nil {
 		_ = os.MkdirAll(filepath.Join(cfg.DataDir, "managers"), 0700)
 		_ = os.WriteFile(managersProvisionedPath(cfg), b, 0600)
 	}
+}
+
+// Provision-outcome streaks for heartbeat alerting (v1): every provision
+// attempt records its outcome; the heartbeat carries the streak so the
+// server can fire manager.provision_failed after N consecutive failures.
+// Stored inside provisioned.json as a JSON string value (same file, no new
+// state files, forward/backward compatible with older agents).
+type provisionStreak struct {
+	Kind                string `json:"kind"`
+	ConsecutiveFailures int    `json:"consecutiveFailures"`
+	LastError           string `json:"lastError"`
+	LastAt              int64  `json:"lastAt"`
+}
+
+func readProvisionStreak(cfg Config) provisionStreak {
+	var st provisionStreak
+	raw := readManagersProvisioned(cfg)["provisionStreak"]
+	if raw == "" {
+		return st
+	}
+	_ = json.Unmarshal([]byte(raw), &st)
+	if st.ConsecutiveFailures < 0 {
+		st.ConsecutiveFailures = 0
+	}
+	return st
+}
+
+func recordProvisionOutcome(cfg Config, kind string, ok bool, errMsg string) {
+	if kind == "" {
+		return
+	}
+	st := readProvisionStreak(cfg)
+	if ok {
+		if st.ConsecutiveFailures == 0 {
+			return // already clean — no disk churn per heartbeat
+		}
+		m := readManagersProvisioned(cfg)
+		delete(m, "provisionStreak")
+		saveManagersProvisioned(cfg, m)
+		return
+	}
+	if st.Kind != "" && st.Kind != kind {
+		st = provisionStreak{}
+	}
+	st.Kind = kind
+	st.ConsecutiveFailures++
+	if len(errMsg) > 300 {
+		errMsg = errMsg[:300]
+	}
+	st.LastError = errMsg
+	st.LastAt = time.Now().Unix()
+	m := readManagersProvisioned(cfg)
+	if b, err := json.Marshal(st); err == nil {
+		m["provisionStreak"] = string(b)
+		saveManagersProvisioned(cfg, m)
+	}
+}
+
+func provisionKindBinaryPresent(kind string) bool {
+	if kind == "winget" {
+		return findWingetBin() != ""
+	}
+	if isChocoKind(kind) {
+		return findChocoBin() != ""
+	}
+	return false
+}
+
+// streakHeartbeatBlock is pure (unit-tested): nil when nothing to report,
+// success when ground truth shows the binary present even if the recorded
+// state is stale (e.g. the operator installed manually while the hourly
+// ensure never ran), failure shape otherwise.
+func streakHeartbeatBlock(st provisionStreak, binaryPresent bool) map[string]interface{} {
+	if st.ConsecutiveFailures <= 0 || st.Kind == "" {
+		return nil
+	}
+	if binaryPresent {
+		return map[string]interface{}{"kind": st.Kind, "ok": true}
+	}
+	return map[string]interface{}{"kind": st.Kind, "ok": false, "error": st.LastError}
+}
+
+// provisionHeartbeatBlock is the IO wrapper for the heartbeat sender.
+func provisionHeartbeatBlock(cfg Config) map[string]interface{} {
+	st := readProvisionStreak(cfg)
+	if st.ConsecutiveFailures <= 0 || st.Kind == "" {
+		return nil
+	}
+	if provisionKindBinaryPresent(st.Kind) {
+		recordProvisionOutcome(cfg, st.Kind, true, "")
+		return map[string]interface{}{"kind": st.Kind, "ok": true}
+	}
+	return streakHeartbeatBlock(st, false)
 }
 
 // managersRetryInterval caps silent provision attempts: a host with no
@@ -456,11 +553,13 @@ func ensureManagersFromServer(cfg Config) string {
 		if err != nil {
 			os.Remove(staged)
 			log.Printf("Managers: %s download failed (%v).", kindName, err)
+			recordProvisionOutcome(cfg, kindName, false, fmt.Sprintf("download failed: %v", err))
 			continue
 		}
 		if got != want {
 			os.Remove(staged)
 			log.Printf("Managers: %s download failed its integrity check - deleted.", kindName)
+			recordProvisionOutcome(cfg, kindName, false, "download failed its integrity check")
 			continue
 		}
 		var installErr error
@@ -472,15 +571,18 @@ func ensureManagersFromServer(cfg Config) string {
 		os.Remove(staged)
 		if installErr != nil {
 			log.Printf("Managers: %s install failed (%v).", kindName, installErr)
+			recordProvisionOutcome(cfg, kindName, false, fmt.Sprintf("install failed: %v", installErr))
 			continue
 		}
 		writeManagersProvisioned(cfg, kindName+"Sha256", want)
 		// Verify the manager is actually usable before claiming success.
 		if (kindName == "winget" && findWingetBin() != "") || (isChocoKind(kindName) && findChocoBin() != "") {
 			log.Printf("Managers: %s provisioned from the VMR server - pkg_update unblocked.", kindName)
+			recordProvisionOutcome(cfg, kindName, true, "")
 			return kindName
 		}
 		log.Printf("Managers: %s installed but not found afterwards.", kindName)
+		recordProvisionOutcome(cfg, kindName, false, "installed but not found afterwards")
 	}
 	return ""
 }

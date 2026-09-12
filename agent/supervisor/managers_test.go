@@ -262,3 +262,54 @@ func TestIsChocoKind(t *testing.T) {
 		t.Fatal("non-choco kinds must not resolve to choco")
 	}
 }
+
+// --- provision-outcome streaks (heartbeat `provision` block) ---
+
+func TestRecordProvisionOutcomeStreak(t *testing.T) {
+	cfg := Config{DataDir: t.TempDir()}
+	if got := readProvisionStreak(cfg); got.ConsecutiveFailures != 0 {
+		t.Fatalf("fresh host must have empty streak, got %+v", got)
+	}
+	recordProvisionOutcome(cfg, "choco-legacy", false, "boom")
+	recordProvisionOutcome(cfg, "choco-legacy", false, "boom again")
+	st := readProvisionStreak(cfg)
+	if st.Kind != "choco-legacy" || st.ConsecutiveFailures != 2 || st.LastError != "boom again" {
+		t.Fatalf("streak must accumulate per kind, got %+v", st)
+	}
+	recordProvisionOutcome(cfg, "winget", false, "other")
+	if st := readProvisionStreak(cfg); st.Kind != "winget" || st.ConsecutiveFailures != 1 {
+		t.Fatalf("kind switch must restart the streak, got %+v", st)
+	}
+	recordProvisionOutcome(cfg, "winget", true, "")
+	if st := readProvisionStreak(cfg); st.ConsecutiveFailures != 0 {
+		t.Fatalf("success must reset the streak, got %+v", st)
+	}
+}
+
+func TestStreakHeartbeatBlockShapes(t *testing.T) {
+	if b := streakHeartbeatBlock(provisionStreak{}, false); b != nil {
+		t.Fatalf("empty streak must report nothing, got %v", b)
+	}
+	fail := provisionStreak{Kind: "choco-legacy", ConsecutiveFailures: 3, LastError: "boom"}
+	b := streakHeartbeatBlock(fail, false)
+	if b == nil || b["kind"] != "choco-legacy" || b["ok"] != false {
+		t.Fatalf("failing streak must report kind+ok:false, got %v", b)
+	}
+	if b := streakHeartbeatBlock(fail, true); b == nil || b["ok"] != true {
+		// Ground truth wins: a present binary heals the streak even if the
+		// recorded state is stale (e.g. operator installed manually while
+		// the hourly ensure never ran).
+		t.Fatalf("present binary must report success, got %v", b)
+	}
+}
+
+func TestProvisionHeartbeatBlockEmpty(t *testing.T) {
+	cfg := Config{DataDir: t.TempDir()}
+	if b := provisionHeartbeatBlock(cfg); b != nil {
+		t.Fatalf("host with no streak must omit the block, got %v", b)
+	}
+	recordProvisionOutcome(cfg, "choco", false, "x")
+	if b := provisionHeartbeatBlock(cfg); b == nil || b["kind"] != "choco" {
+		t.Fatalf("recorded failure must surface in the block, got %v", b)
+	}
+}

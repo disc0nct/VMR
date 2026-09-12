@@ -3070,7 +3070,14 @@ func heartbeatBackoff(fails int) time.Duration {
 func heartbeat(cfg Config, deviceID string) (Config, bool) {
 	// Long-poll: hold up to 25s for pushed commands (sub-second dispatch) - falls back to data-only response.
 	// tryPost rotates across the server failover list on network errors.
-	b, _ := json.Marshal(map[string]interface{}{"status": "online", "inventoryHash": "stub", "agentSha256": selfSha256(), "agentVersion": effectiveAgentVersion()})
+	hb := map[string]interface{}{"status": "online", "inventoryHash": "stub", "agentSha256": selfSha256(), "agentVersion": effectiveAgentVersion()}
+	// Provision-failure alerting (v1): report the local provision streak (if
+	// any) so the server can fire manager.provision_failed after N
+	// consecutive failures. Omitted when clean — no heartbeat bloat.
+	if pb := provisionHeartbeatBlock(cfg); pb != nil {
+		hb["provision"] = pb
+	}
+	b, _ := json.Marshal(hb)
 	hbPath := fmt.Sprintf("/api/v1/agents/%s/heartbeat?wait=25000", deviceID)
 	resp, err := tryPostPoll(cfg, hbPath, b)
 	if err != nil {
