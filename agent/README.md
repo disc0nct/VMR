@@ -31,6 +31,10 @@ GOOS=linux GOARCH=amd64 go build -o vmr-agent-linux-amd64 .
 GOOS=linux GOARCH=arm64 go build -o vmr-agent-linux-arm64 .
 GOOS=windows GOARCH=amd64 go build -o vmr-agent.exe .
 ```
+Preferred: `powershell -File scripts\build-agents.ps1` from the repo root —
+builds all 4 flavors (incl. the pinned Win7 toolchain), verifies headers +
+toolchain markers, and stages to `agent/dist` (add `-RunTests` to gate on
+the full suite).
 
 ## What it does (zero manual steps)
 1. **Auto-enrolls** on first boot (generates real RSA-2048 keypair + CSR → gets X.509 cert from VMR CA)
