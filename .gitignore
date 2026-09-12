@@ -5,6 +5,7 @@ out
 .env
 .env.local
 *.log
+*.log.*
 coverage
 pgdata
 redisdata
