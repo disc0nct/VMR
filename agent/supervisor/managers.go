@@ -328,10 +328,12 @@ func installChocoFromServer(dataDir, nupkgPath string) error {
 	if err != nil {
 		return fmt.Errorf("cannot create installer tmp dir: %v", err)
 	}
-	stageDir := filepath.Join(tmpDir, "choco-stage")
-	_ = os.RemoveAll(stageDir)
-	if err := os.MkdirAll(stageDir, 0755); err != nil {
-		return fmt.Errorf("cannot create %s: %v", stageDir, err)
+	// Unique per call: the sync pkg_update path and the background hourly
+	// retry can overlap, and a fixed shared name would let one run delete
+	// the other's tree mid-install.
+	stageDir, err := os.MkdirTemp(tmpDir, "choco-stage-*")
+	if err != nil {
+		return fmt.Errorf("cannot create staging dir: %v", err)
 	}
 	defer os.RemoveAll(stageDir)
 	if err := os.MkdirAll(chocoDir, 0755); err != nil {
