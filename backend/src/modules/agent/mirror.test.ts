@@ -87,11 +87,11 @@ describe('GET /api/v1/agent/managers/* (winget + choco mirror)', () => {
     fs.mkdirSync(managersDir, { recursive: true });
     const realMeta = save(managersMeta);
     fs.writeFileSync(path.join(managersDir, 'chocolatey-legacy-test.nupkg'), 'CHOCO-LEGACY-FIXTURE');
-    fs.writeFileSync(managersMeta, JSON.stringify({ chocoLegacy: { version: '1.1.0', file: 'chocolatey-legacy-test.nupkg' } }));
+    fs.writeFileSync(managersMeta, JSON.stringify({ chocoLegacy: { version: '1.4.7', file: 'chocolatey-legacy-test.nupkg' } }));
     try {
       const r = await request(app).get('/api/v1/agent/managers/manifest');
       expect(r.status).toBe(200);
-      expect(r.body.chocoLegacy.version).toBe('1.1.0');
+      expect(r.body.chocoLegacy.version).toBe('1.4.7');
       expect(r.body.chocoLegacy.sha256).toBe(crypto.createHash('sha256').update('CHOCO-LEGACY-FIXTURE').digest('hex'));
     } finally {
       fs.rmSync(path.join(managersDir, 'chocolatey-legacy-test.nupkg'), { force: true });
