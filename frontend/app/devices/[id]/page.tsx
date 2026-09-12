@@ -14,7 +14,7 @@ import { EolExceptionModal, EolStateBadge, EOL_DATE_STATES, exceptionStateLabel,
 import { humanAction, humanStatus, pickRemediationAction, timeAgo, fmtDateTime, shortHash, prettyOs } from "../../../components/format";
 import { authHeaders } from "../../../components/auth";
 import { useRole } from "../../../components/rbac";
-import { ArrowLeft, Camera, Check, ChevronDown, ChevronUp, FilePlus2, FileText, Power, Radar, Undo2, Wrench } from "lucide-react";
+import { ArrowLeft, Camera, Check, ChevronDown, ChevronUp, FilePlus2, FileText, Power, Radar, RefreshCw, Undo2, Wrench } from "lucide-react";
 import { API } from "../../../components/api";
 
 
@@ -377,8 +377,26 @@ export default function DevicePage() {
   const remList = remOptions.length ? remOptions : findings.filter((f: any) => !(f?.evidenceJson?.os));
   const remTarget = remList.find((f: any) => f.id === remFindingId) || remList[0];
 
-  async function handleRemediate(target?: any) {
-    const f = target || remTarget;
+  // F2 operator refresh: re-ask the agent for fresh facts (inventory incl.
+  // manager capabilities) without waiting for the 6h cycle or crafting a
+  // scan elsewhere. The server pushes a lightweight run_scan; the agent
+  // reports on its next heartbeat.
+  async function handleRefreshInventory() {
+    try {
+      const res = await fetch(`${API}/scans/trigger`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...authHeaders() },
+        body: JSON.stringify({ deviceId: deviceId }),
+      });
+      const j = await res.json().catch(() => ({}));
+      if (!res.ok) setStatusMsg(`Refresh failed: ${typeof j.error === "string" ? j.error : res.status}`);
+      else setStatusMsg("Inventory refresh requested — fresh facts land on the next heartbeat");
+    } catch (e: any) {
+      setStatusMsg(`Refresh error: ${String(e).slice(0, 80)}`);
+    }
+  }
+
+  async function handleRemediate(target?: any) {    const f = target || remTarget;
     if (!f) {
       setStatusMsg("No findings to remediate");
       return;
@@ -608,6 +626,20 @@ export default function DevicePage() {
                 <Tooltip.Trigger>
                   <span className="inline-flex">
                     <Button variant="ghost" disabled><Undo2 size={14} className="shrink-0" />Rollback</Button>
+                  </span>
+                </Tooltip.Trigger>
+                <Tooltip.Content>Requires Operator+</Tooltip.Content>
+              </Tooltip>
+            )}
+            {canApprove ? (
+              <Button variant="ghost" onClick={handleRefreshInventory}>
+                <RefreshCw size={14} className="shrink-0" />Refresh
+              </Button>
+            ) : (
+              <Tooltip>
+                <Tooltip.Trigger>
+                  <span className="inline-flex">
+                    <Button variant="ghost" disabled><RefreshCw size={14} className="shrink-0" />Refresh</Button>
                   </span>
                 </Tooltip.Trigger>
                 <Tooltip.Content>Requires Operator+</Tooltip.Content>

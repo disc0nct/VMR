@@ -13,9 +13,14 @@
 #   xz-utils 5.4.1 — CVE-2024-3094 demo
 #   nginx 1.18.0 — CVE-2023-44487 (HTTP/2 Rapid Reset)
 #   chrome 120.0.0.0 + 7zip 22.01 on Windows — old app vulns
+#   win10-vuln (R5 fixture): a CURRENT Windows 10 build (22H2) so the wusa
+#   success path is provable end-to-end — the 1507-era fleet box cannot take
+#   modern MSUs (servicing stack rejects them), which only ever exercises the
+#   honest-failure path.
 #
 # Usage:
 #   vagrant up ubuntu-vuln ubuntu-vuln2 win11-vuln
+#   vagrant up win10-vuln   (R5 wusa-success fixture, boots separately: 4GB)
 #   vagrant provision ubuntu-vuln --provision-with shell
 # ------------------------------------------------------------
 
@@ -75,12 +80,37 @@ Vagrant.configure("2") do |config|
     node.vm.provision "shell", privileged: true, path: "vulnerable/provision-win11.ps1"
   end
 
+  # ── Windows 10 vulnerable VM (R5 wusa-success fixture) ────────────────────
+  # Same app fixtures as win11-vuln, but on a CURRENT Windows 10 build (22H2):
+  # modern SSUs/CUs apply here, so patch_install can be proven end-to-end
+  # (success path), not just the honest-failure path the 1507 box yields.
+  # Boots separately (4GB) — not in the default `vagrant up` set.
+  config.vm.define "win10-vuln", autostart: false do |node|
+    node.vm.box = "gusztavvargadr/windows-10"
+    node.vm.hostname = "win10-vuln"
+    node.vm.network "private_network", ip: "192.168.56.13", netmask: "255.255.255.0"
+    node.vm.provider "virtualbox" do |vb|
+      vb.name = "vmr-win10-vuln"
+      vb.memory = 4096
+      vb.cpus = 2
+    end
+    # WinRM communicator for provisioning (same as win11-vuln)
+    node.vm.communicator = "winrm"
+    node.winrm.username = "vagrant"
+    node.winrm.password = "vagrant"
+    node.winrm.transport = :plaintext
+    node.winrm.basic_auth_only = true
+    # Same generic app fixtures (provision-win11.ps1 is OS-agnostic choco/winget)
+    node.vm.provision "shell", privileged: true, path: "vulnerable/provision-win11.ps1"
+  end
+
   # Post-up message
   config.vm.post_up_message = <<-MSG
     VMR Lab VMs up on isolated 192.168.56.0/24:
       ubuntu-vuln  -> 192.168.56.10  (openssl 3.0.2-0ubuntu1.12, xz-utils 5.4.1, nginx 1.18.0)
       ubuntu-vuln2 -> 192.168.56.11  (same fixtures, group servers-2)
       win11-vuln   -> 192.168.56.12  (7zip 22.01, Chrome 120)
+      win10-vuln   -> 192.168.56.13  (R5 fixture, separate boot: current Win10 for the wusa success path)
     WARNING: Intentionally vulnerable — isolated lab only. Do NOT expose to internet/prod.
   MSG
 end

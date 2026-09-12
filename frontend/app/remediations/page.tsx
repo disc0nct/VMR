@@ -28,7 +28,7 @@ import {
   Tooltip,
 } from "@heroui/react";
 import type { SortDescriptor } from "@heroui/react";
-import { BadgeCheck, Check, Send, Trash2, Undo2, X } from "lucide-react";
+import { BadgeCheck, Check, RotateCcw, Send, Trash2, Undo2, X } from "lucide-react";
 import { API, authHeaders } from "../../components/api";
 
 const STATUSES = ["All", "pending_approval", "scheduled", "dispatched", "executing", "success", "verified", "failed", "verify_failed", "rolled_back", "rejected"] as const;
@@ -313,10 +313,19 @@ export default function RemediationsPage() {
       const j = await res.json().catch(() => ({}));
       if (!res.ok) {
         const err = typeof j.error === "string" ? j.error : JSON.stringify(j.error || res.status);
-        flash(`Couldn't ${verb === "approve" ? "approve" : verb === "reject" ? "reject" : verb === "verify" ? "verify" : verb === "schedule" ? "dispatch" : "roll back"} the task${err && err !== "{}" ? `: ${err.slice(0, 90)}` : ""}.`);
+        // Gate refusals (MANAGER_MISSING, KB_NOT_CATALOGUED) carry fixPath —
+        // surface the concrete next action, not just the refusal.
+        const fix = typeof j.fixPath === "string" && j.fixPath.trim() ? ` Fix: ${j.fixPath.slice(0, 160)}` : "";
+        flash(`Couldn't ${verb === "approve" ? "approve" : verb === "reject" ? "reject" : verb === "verify" ? "verify" : verb === "schedule" ? "dispatch" : "roll back"} the task${err && err !== "{}" ? `: ${err.slice(0, 90)}` : ""}.${fix}`);
       } else if (verb === "approve") {
         const need = j.task?.status === "pending_approval" ? ` One more approval is needed (KEV rule).` : "";
-        flash(`Task approved.${need}`);
+        // F1 gate preview: warn at approve time when dispatch will likely
+        // block (advisory only — host state may change before dispatch).
+        const gp = j.gatePreview || {};
+        const blocks: string[] = [];
+        if (gp.managers && gp.managers.ok === false) blocks.push("manager gate would block dispatch");
+        if (gp.kb && gp.kb.ok === false) blocks.push("KB gate would block dispatch");
+        flash(`Task approved.${need}${blocks.length ? ` Warning: ${blocks.join("; ")} (${gp.managers?.reason || gp.kb?.reason || "see task"}).` : ""}`);
       } else if (verb === "reject") {
         flash("Task rejected. This is final â€” the finding stays open.");
       } else if (verb === "verify") {
@@ -830,12 +839,20 @@ export default function RemediationsPage() {
                                   <Tooltip.Content>Rollback</Tooltip.Content>
                                 </Tooltip>
                               ) : t.status === "failed" ? (
-                                <Tooltip>
-                                  <Tooltip.Trigger>
-                                    <Button variant="ghost" isIconOnly aria-label="Rollback" loading={busyId === t.id + "rollback"} onClick={() => openRollback(t)}><Undo2 size={14} className="shrink-0" /></Button>
-                                  </Tooltip.Trigger>
-                                  <Tooltip.Content>Rollback</Tooltip.Content>
-                                </Tooltip>
+                                <>
+                                  <Tooltip>
+                                    <Tooltip.Trigger>
+                                      <Button variant="secondary" isIconOnly aria-label="Retry" loading={busyId === t.id + "retry"} onClick={() => act(t.id, "retry")}><RotateCcw size={14} className="shrink-0" /></Button>
+                                    </Tooltip.Trigger>
+                                    <Tooltip.Content>Retry as a fresh task (failed tasks stay terminal)</Tooltip.Content>
+                                  </Tooltip>
+                                  <Tooltip>
+                                    <Tooltip.Trigger>
+                                      <Button variant="ghost" isIconOnly aria-label="Rollback" loading={busyId === t.id + "rollback"} onClick={() => openRollback(t)}><Undo2 size={14} className="shrink-0" /></Button>
+                                    </Tooltip.Trigger>
+                                    <Tooltip.Content>Rollback</Tooltip.Content>
+                                  </Tooltip>
+                                </>
                               ) : (
                                 <span className="mono text-2xs text-text-muted">â€”</span>
                               )}

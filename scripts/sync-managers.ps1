@@ -3,19 +3,25 @@
 # so agents can provision them from the VMR server (air-gapped-safe):
 #   - Winget   (Windows 10 1809+ only) - MSIXbundle from GitHub releases
 #   - Chocolatey (all Windows builds incl. 1507/Win7) - nupkg from community feed
+#   - Chocolatey legacy 1.x (.NET 4.x floor hosts: Win10 1507, .NET 4.6) -
+#     choco 2.x requires .NET 4.8 and chains into a failing NDP48 retry loop
+#     there (live E2E); legacy 1.1.0 runs on .NET 4.x and is PINNED on purpose
+#     (resolving "latest" would re-admit 2.x).
 #
-# Usage:  powershell -File scripts\sync-managers.ps1 [-WingetVersion 1.8.0] [-ChocoVersion 2.2.2]
-#         (omit a version to use the latest release)
+# Usage:  powershell -File scripts\sync-managers.ps1 [-WingetVersion 1.8.0] [-ChocoVersion 2.2.2] [-ChocoLegacyVersion 1.1.0]
+#         (omit a version to use the latest release; ChocoLegacyVersion defaults
+#         to the pinned 1.1.0 - pass "" to skip staging legacy entirely)
 #
-# Layout produced (served by GET /agent/managers/manifest|winget|choco):
+# Layout produced (served by GET /agent/managers/manifest|winget|choco|choco-legacy):
 #   agent/dist/managers/winget-<ver>.msixbundle
 #   agent/dist/managers/chocolatey.<ver>.nupkg
-#   agent/dist/managers/managers-meta.json  { winget{version,file}, choco{version,file} }
+#   agent/dist/managers/managers-meta.json  { winget{version,file}, choco{version,file}, chocoLegacy{version,file} }
 # sha256/sizeBytes are computed server-side at request time (never trusted
 # from the meta file) - the same fail-closed model as the trivy mirror.
 param(
   [string]$WingetVersion = "",
-  [string]$ChocoVersion = ""
+  [string]$ChocoVersion = "",
+  [string]$ChocoLegacyVersion = "1.1.0"
 )
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
@@ -86,12 +92,32 @@ $chocoLen = (Get-Item (Join-Path $dest $chocoFile)).Length
 if ($chocoLen -lt 100000) { throw "chocolatey nupkg suspiciously small ($chocoLen bytes) - refusing to stage" }
 Write-Host "  staged $chocoFile ($chocoLen bytes)"
 
+# 2b. Chocolatey legacy 1.x (.NET 4.x floor): versioned community feed URL,
+# pinned to 1.1.0 by default (see header). Skipped when -ChocoLegacyVersion "".
+$legacyFile = $null
+$legacyVersionOut = $null
+if ($ChocoLegacyVersion -and $ChocoLegacyVersion.Trim()) {
+  $legacyVersionOut = $ChocoLegacyVersion.Trim()
+  $legacyFile = "chocolatey.$legacyVersionOut.nupkg"
+  if (Test-Path (Join-Path $dest $legacyFile)) {
+    Write-Host "  $legacyFile already staged - skipping download"
+  } else {
+    Write-Host "Staging chocolatey legacy v$legacyVersionOut (.NET 4.x floor)"
+    Invoke-WebRequest -Uri "https://community.chocolatey.org/api/v2/package/chocolatey/$legacyVersionOut" -OutFile (Join-Path $dest $legacyFile) -Headers $hdr -UseBasicParsing -TimeoutSec 900
+  }
+  $legacyLen = (Get-Item (Join-Path $dest $legacyFile)).Length
+  if ($legacyLen -lt 100000) { throw "chocolatey legacy nupkg suspiciously small ($legacyLen bytes) - refusing to stage" }
+  Write-Host "  staged $legacyFile ($legacyLen bytes)"
+}
+
 # 3. Meta (versions read by the server manifest route)
 $meta = @{
   winget   = @{ version = $WingetVersion; file = $wingetFile }
   choco    = @{ version = $ChocoVersion;  file = $chocoFile }
   syncedAt = (Get-Date).ToUniversalTime().ToString("o")
-} | ConvertTo-Json -Depth 5
+}
+if ($legacyFile) { $meta['chocoLegacy'] = @{ version = $legacyVersionOut; file = $legacyFile } }
+$meta = $meta | ConvertTo-Json -Depth 5
 [System.IO.File]::WriteAllText((Join-Path $dest "managers-meta.json"), $meta)
 Write-Host "Done. Mirror contents:"
 Get-ChildItem $dest | ForEach-Object { Write-Host ("  {0}  {1:N0} bytes" -f $_.Name, $_.Length) }

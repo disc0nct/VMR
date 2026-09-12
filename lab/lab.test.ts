@@ -34,6 +34,12 @@ describe("lab adapters", () => {
     const vf = readFileSync(path.join(repoRoot, "lab", "Vagrantfile"), "utf-8");
     expect(vf).toMatch(/ubuntu-vuln/);
     expect(vf).toMatch(/win11-vuln/);
+    // R5 wusa-success fixture: current Win10 on its own IP, autostart off,
+    // reusing the generic Windows provision script (no new provisioner).
+    expect(vf).toMatch(/win10-vuln/);
+    expect(vf).toMatch(/192\.168\.56\.13/);
+    expect(vf).toMatch(/autostart:\s*false/);
+    expect(vf).toMatch(/win10-vuln[\s\S]{0,800}provision-win11\.ps1/);
     expect(vf).toMatch(/192\.168\.56/);
     // vuln versions
     expect(vf).toMatch(/3\.0\.2/);
