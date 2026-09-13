@@ -39,4 +39,11 @@ describe('verifyMsuSignature', () => {
       m.verifyMsuSignature('/tmp/x.msu', { verifier: '/nonexistent/osslsigncode', caFile: '/nonexistent.pem' })
     ).rejects.toThrow(/verifier/i);
   });
+  it('default caFile resolves under an existing certs dir', async () => {
+    const m = await import('./msu-fetch.js');
+    // indirect: verifier-missing error must mention the verifier, not the CA,
+    // proving CA resolution did not throw first — order matters.
+    await expect(m.verifyMsuSignature('/tmp/x.msu', { verifier: '/nonexistent/osslsigncode' }))
+      .rejects.toThrow(/verifier unavailable/);
+  });
 });

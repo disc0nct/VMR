@@ -63,6 +63,18 @@ export function sanitizeMsuFilename(kb: string, hint?: string): string {
 
 // Fail-closed Authenticode verification. Verifier MUST exist and exit 0,
 // otherwise ingest throws and nothing is indexed. No skip flag exists.
+//
+// Spike findings (2026-09-13, osslsigncode 2.14, genuine KB5066587 + KB4577586):
+// - MSU CAB containers parse fine; content digest match is tamper-evident.
+// - The SAME pinned bundle serves as -CAfile AND -TSA-CAfile: the TSA chain
+//   (Time-Stamp PCA 2010) roots at Microsoft Root CA 2010, and a verified
+//   countersignature anchors validation at signing time — so MSUs whose leaf
+//   has since expired still verify (both shipped fixtures prove this).
+// - -ignore-crl/-ignore-cdp: CRL fetches would otherwise fail-closed offline
+//   AND bypass the egress proxy (osslsigncode honors only its own -p flag).
+//   Revocation is therefore explicitly NOT checked — documented tradeoff for
+//   deterministic air-gap-safe verification. Digest + pinned-chain +
+//   timestamp anchoring is what carries the trust.
 export function verifyMsuSignature(
   file: string,
   opts: { verifier?: string; caFile?: string; timeoutMs?: number } = {}
@@ -70,7 +82,7 @@ export function verifyMsuSignature(
   const verifier = opts.verifier ?? 'osslsigncode';
   const caFile = opts.caFile ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../certs/microsoft-root.pem');
   return new Promise((resolve, reject) => {
-    execFile(verifier, ['verify', '-CAfile', caFile, '-in', file], { timeout: opts.timeoutMs ?? VERIFY_TIMEOUT_MS },
+    execFile(verifier, ['verify', '-CAfile', caFile, '-TSA-CAfile', caFile, '-ignore-crl', '-ignore-cdp', '-in', file], { timeout: opts.timeoutMs ?? VERIFY_TIMEOUT_MS },
       (err, _stdout, stderr) => {
         if (err) {
           const missing = (err as any)?.code === 'ENOENT';
