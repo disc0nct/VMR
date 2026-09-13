@@ -464,6 +464,21 @@ export function loadMsuCatalog(): Record<string, MsuCatalogEntry> {
   }
 }
 
+// Atomic catalog write: tmp + fsync + rename. Readers (loadMsuCatalog,
+// GET /msu/:kb) see the old or the new file — never a torn write.
+export function saveMsuCatalogAtomic(catalog: Record<string, MsuCatalogEntry>): void {
+  const target = path.join(DIST_DIR, 'msu-catalog.json');
+  const tmp = `${target}.tmp-${process.pid}`;
+  const fd = fs.openSync(tmp, 'w');
+  try {
+    fs.writeFileSync(fd, JSON.stringify(catalog, null, 2) + '\n');
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.renameSync(tmp, target);
+}
+
 // Real KB size/offline estimation source: the actual cached .msu bytes.
 // { sizeBytes: null } for unknown KBs (never invent numbers) — the findings
 // UI renders "size unknown" for those, and the remediate-KB modal shows the
