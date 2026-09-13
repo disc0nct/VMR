@@ -360,30 +360,137 @@ export default function FindingsPage() {
   // selected KB (a CVE fix can span a monthly rollup + a servicing-stack
   // prerequisite). Empty set = create nothing.
   const [kbSelected, setKbSelected] = useState<Set<string>>(new Set());
+  // Compatible-only default: the server ranks every article
+  // (match best|family|other); the list shows best+family unless the
+  // operator toggles "show all". Unranked articles (no match info — NVD
+  // source or no-device context) count as compatible.
+  const [kbShowAll, setKbShowAll] = useState(false);
+  const kbMatchOf = (k: string) => (kbLookup.articles || []).find((a: any) => a.kb === k)?.match;
+  const kbIsCompatible = (k: string) => { const m = kbMatchOf(k); return !m || m === "best" || m === "family"; };
+  const kbVisibleKbs = kbShowAll ? kbLookup.kbs : kbLookup.kbs.filter(kbIsCompatible);
+  const kbHiddenCount = kbLookup.kbs.length - kbVisibleKbs.length;
+  // MSU auto-fetch state (per-KB job snapshot, upload toggle + messages,
+  // poller handles). Beside kbLookup: the modal owns the whole flow.
+  const [kbFetch, setKbFetch] = useState<Record<string, { status: string; percent: number | null; bytes: number; error: string | null }>>({});
+  const [kbShowUpload, setKbShowUpload] = useState<Record<string, boolean>>({});
+  const [kbUploadMsg, setKbUploadMsg] = useState<Record<string, string | null>>({});
+  const kbPollers = useRef<Record<string, ReturnType<typeof setInterval>>>({});
 
   // Auto-lookup the KB for the CVE the moment the prompt opens — the
   // operator should never have to type a KB number manually. deviceId ranks
   // KBs against the device's OS/arch server-side (MSRC lists one KB per
-  // affected product).
-  useEffect(() => {
-    if (!kbPrompt) return;
-    const cve = kbPrompt.vulnerability?.cveId;
+  // affected product). Extracted as refreshKbLookup (same body the effect
+  // always ran) so the MSU fetch poller can re-run it on `ready` — wired,
+  // not cloned: catalogued flips and the modal goes deployable by itself.
+  const refreshKbLookup = useCallback(async () => {
+    const cve = kbPrompt?.vulnerability?.cveId;
     if (!cve) return;
     setKbLookup({ loading: true, kbs: [], catalogued: [], source: "" });
     setKbSelected(new Set());
+    setKbShowAll(false);
     setKbInput("");
     const t = localStorage.getItem("vmr_token");
-    fetch(`${API}/lifecycle/kb-lookup/${encodeURIComponent(cve)}?deviceId=${encodeURIComponent(kbPrompt.deviceId || "")}`, {
-      headers: t ? { Authorization: `Bearer ${t}` } : {},
-    })
-      .then(r => (r.ok ? r.json() : { kbs: [], catalogued: [], articles: [], source: "error" }))
-      .then(j => {
-        setKbLookup({ loading: false, kbs: j.kbs || [], catalogued: j.catalogued || [], source: j.source || "", articles: j.articles || [], bestKb: j.bestKb || null });
-        // Pre-select the KB ranked best for this host (operator can add more).
-        if (j.bestKb) setKbSelected(new Set([j.bestKb]));
-      })
-      .catch(() => setKbLookup({ loading: false, kbs: [], catalogued: [], articles: [], source: "error" }));
+    try {
+      const r = await fetch(`${API}/lifecycle/kb-lookup/${encodeURIComponent(cve)}?deviceId=${encodeURIComponent(kbPrompt.deviceId || "")}`, {
+        headers: t ? { Authorization: `Bearer ${t}` } : {},
+      });
+      const j = r.ok ? await r.json() : { kbs: [], catalogued: [], articles: [], source: "error" };
+      setKbLookup({ loading: false, kbs: j.kbs || [], catalogued: j.catalogued || [], source: j.source || "", articles: j.articles || [], bestKb: j.bestKb || null });
+      // Pre-select the KB ranked best for this host (operator can add more).
+      if (j.bestKb) setKbSelected(new Set([j.bestKb]));
+    } catch {
+      setKbLookup({ loading: false, kbs: [], catalogued: [], articles: [], source: "error" });
+    }
   }, [kbPrompt]);
+  useEffect(() => {
+    if (!kbPrompt?.vulnerability?.cveId) return;
+    setKbFetch({});
+    setKbShowUpload({});
+    setKbUploadMsg({});
+    refreshKbLookup();
+  }, [kbPrompt, refreshKbLookup]);
+
+  // MSU auto-fetch: per-KB job status polled at 1s. On `ready` the shared
+  // refreshKbLookup above re-runs (new catalogued KB); on `error` the honest
+  // server message renders with the air-gap upload toggle.
+  const stopPollKb = useCallback((kb: string) => {
+    const t = kbPollers.current[kb];
+    if (t) { clearInterval(t); delete kbPollers.current[kb]; }
+  }, []);
+  const pollKb = useCallback((kb: string) => {
+    stopPollKb(kb);
+    kbPollers.current[kb] = setInterval(async () => {
+      try {
+        const t = localStorage.getItem("vmr_token");
+        const r = await fetch(`${API}/lifecycle/kb-fetch/${encodeURIComponent(kb)}`, {
+          headers: t ? { Authorization: `Bearer ${t}` } : {},
+        });
+        const j = await r.json();
+        setKbFetch((m) => ({ ...m, [kb]: { status: j.status, percent: j.percent ?? null, bytes: j.bytes ?? 0, error: j.error ?? null } }));
+        if (j.status === "ready" || j.status === "error") {
+          stopPollKb(kb);
+          if (j.status === "ready") refreshKbLookup();
+        }
+      } catch { stopPollKb(kb); }
+    }, 1000);
+  }, [stopPollKb, refreshKbLookup]);
+  // Never leak intervals past modal close/unmount.
+  useEffect(() => () => { Object.values(kbPollers.current).forEach(clearInterval); }, []);
+
+  const startKbFetch = useCallback(async (kb: string) => {
+    const cve = kbPrompt?.vulnerability?.cveId || "";
+    const t = localStorage.getItem("vmr_token");
+    setKbFetch((m) => ({ ...m, [kb]: { status: "downloading", percent: null, bytes: 0, error: null } }));
+    try {
+      const r = await fetch(`${API}/lifecycle/kb-fetch/${encodeURIComponent(kb)}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) },
+        body: JSON.stringify({ cveId: cve || undefined }),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok && r.status !== 202) {
+        setKbFetch((m) => ({ ...m, [kb]: { status: "error", percent: null, bytes: 0, error: typeof j.error === "string" ? j.error : `Fetch failed (error ${r.status})` } }));
+        return;
+      }
+      setKbFetch((m) => ({ ...m, [kb]: { status: j.status || "downloading", percent: j.percent ?? null, bytes: j.bytes ?? 0, error: j.error ?? null } }));
+      if (j.status === "ready") refreshKbLookup();
+      else if (j.status === "downloading" || j.status === "verifying") pollKb(kb);
+    } catch {
+      setKbFetch((m) => ({ ...m, [kb]: { status: "error", percent: null, bytes: 0, error: "Network error — couldn't reach the API (is backend on :3001?)" } }));
+    }
+  }, [kbPrompt, pollKb, refreshKbLookup]);
+
+  const uploadKbMsu = useCallback(async (kb: string, file: File) => {
+    if (file.size > 2 * 1024 * 1024 * 1024) {
+      setKbUploadMsg((m) => ({ ...m, [kb]: "File exceeds the 2 GB upload cap." }));
+      return;
+    }
+    const t = localStorage.getItem("vmr_token");
+    setKbFetch((m) => ({ ...m, [kb]: { status: "uploading", percent: null, bytes: file.size, error: null } }));
+    setKbUploadMsg((m) => ({ ...m, [kb]: null }));
+    try {
+      const fd = new FormData();
+      fd.append("msu", file);
+      fd.append("kb", kb);
+      const r = await fetch(`${API}/lifecycle/msu-upload`, {
+        method: "POST",
+        headers: t ? { Authorization: `Bearer ${t}` } : {},
+        body: fd,
+      });
+      const j = await r.json().catch(() => ({}));
+      if (r.status === 201) {
+        setKbFetch((m) => ({ ...m, [kb]: { status: "ready", percent: 100, bytes: file.size, error: null } }));
+        refreshKbLookup();
+      } else {
+        // 413/422: render the server message verbatim.
+        setKbFetch((m) => ({ ...m, [kb]: { status: "error", percent: null, bytes: 0, error: null } }));
+        setKbUploadMsg((m) => ({ ...m, [kb]: typeof j.error === "string" ? j.error : `Upload failed (error ${r.status})` }));
+      }
+    } catch {
+      setKbFetch((m) => ({ ...m, [kb]: { status: "error", percent: null, bytes: 0, error: null } }));
+      setKbUploadMsg((m) => ({ ...m, [kb]: "Network error — couldn't reach the API (is backend on :3001?)" }));
+    }
+  }, [refreshKbLookup]);
 
   async function handleRemediate(f: any, kbOverride?: string) {
     const t = localStorage.getItem("vmr_token");
@@ -1860,9 +1967,12 @@ export default function FindingsPage() {
                         Checkboxes enable multi-select (e.g. rollup + SSU); the
                         best match is pre-selected. */}
                     <div className="flex items-center justify-between text-2xs mono text-text-muted">
-                      <span>{kbLookup.kbs.length} KB(s) published for this CVE — ranked for this host</span>
+                      <span>{kbShowAll ? `${kbLookup.kbs.length} KB(s) published for this CVE` : `${kbVisibleKbs.length} of ${kbLookup.kbs.length} compatible — ranked for this host`}</span>
                       <span className="flex gap-1.5">
-                        <Button variant="ghost" size="sm" className="h-auto px-1 underline" type="button" onClick={() => setKbSelected(new Set(kbLookup.catalogued.filter((k: string) => kbLookup.kbs.includes(k))))}>select all catalogued</Button>
+                        {kbHiddenCount > 0 && (
+                          <Button variant="ghost" size="sm" className="h-auto px-1 underline" type="button" onClick={() => setKbShowAll(v => !v)}>{kbShowAll ? "compatible only" : `show all ${kbLookup.kbs.length}`}</Button>
+                        )}
+                        <Button variant="ghost" size="sm" className="h-auto px-1 underline" type="button" onClick={() => setKbSelected(new Set(kbLookup.catalogued.filter((k: string) => kbVisibleKbs.includes(k))))}>select all catalogued</Button>
                         <Button variant="ghost" size="sm" className="h-auto px-1 underline" type="button" onClick={() => setKbSelected(new Set())}>clear</Button>
                       </span>
                     </div>
@@ -1880,7 +1990,7 @@ export default function FindingsPage() {
                     {/* One-click cache instructions for the selected (or best)
                         KB: MSU filename pattern + msu-catalog.json snippet. */}
                     {(() => {
-                      const kbForCopy = [...kbSelected][0] || kbLookup.bestKb || kbLookup.kbs[0];
+                      const kbForCopy = [...kbSelected][0] || kbLookup.bestKb || kbVisibleKbs[0] || kbLookup.kbs[0];
                       if (!kbForCopy) return null;
                       return (
                         <div className="flex items-center gap-2 text-2xs mono text-text-secondary">
@@ -1903,17 +2013,78 @@ export default function FindingsPage() {
                       const cve = kbPrompt?.vulnerability?.cveId || "";
                       const notCached = [...kbSelected].filter((k) => !kbLookup.catalogued.includes(k));
                       if (!notCached.length) return null;
-                      const anchor = notCached[0] || kbLookup.bestKb || kbLookup.kbs[0];
+                      const anchor = notCached[0] || kbLookup.bestKb || kbVisibleKbs[0] || kbLookup.kbs[0];
                       if (!anchor) return null;
                       return (
                         <div className="text-2xs mono px-2.5 py-1 rounded-md border border-amber-600/40 text-amber-600 dark:text-amber-400">
                           Not deployable yet{notCached.length > 1 ? ` (${notCached.length} selected)` : ""} — download the MSU for KB{anchor} from the Microsoft Update Catalog, drop it in agent/dist/msu/, and add its filename + sha256 to agent/dist/msu-catalog.json — then re-dispatch. (Check: GET /api/v1/lifecycle/kb-lookup/{cve})
+                          {/* MSU auto-fetch (Operator+): fetch from Microsoft
+                              with live progress, or upload the .msu by hand
+                              for air-gapped servers. Server verifies
+                              Authenticode fail-closed before cataloguing. */}
+                          {canRemediate && notCached.map((kb) => {
+                            const st = kbFetch[kb];
+                            const showUpload = kbShowUpload[kb] || st?.status === "error";
+                            return (
+                              <div key={kb} className="mt-1.5 flex flex-col gap-1 border-t border-amber-600/20 pt-1.5">
+                                <div className="flex items-center gap-2">
+                                  <span className="text-text-primary font-medium">KB{kb}</span>
+                                  {(!st || st.status === "idle") && (
+                                    <Button variant="secondary" size="sm" className="h-auto px-2 py-0.5" type="button" onPress={() => startKbFetch(kb)}>Fetch from Microsoft</Button>
+                                  )}
+                                  {(st?.status === "downloading" || st?.status === "verifying") && (
+                                    <span className="inline-flex items-center gap-1.5 text-text-secondary">
+                                      <Spinner size="sm" />
+                                      {st.status === "verifying" ? "Verifying signature…" : st.percent != null ? `${st.percent}%` : "Downloading…"}
+                                      {st.bytes > 0 && <span className="text-text-muted">({(st.bytes / 1048576).toFixed(1)} MB)</span>}
+                                    </span>
+                                  )}
+                                  {st?.status === "downloading" && st.percent != null && (
+                                    <span className="inline-block h-1 w-24 overflow-hidden rounded bg-[var(--border-default)]">
+                                      <span className="block h-full bg-accent" style={{ width: `${Math.min(100, Math.max(0, st.percent))}%` }} />
+                                    </span>
+                                  )}
+                                  {st?.status === "uploading" && (
+                                    <span className="inline-flex items-center gap-1.5 text-text-secondary"><Spinner size="sm" />Uploading…</span>
+                                  )}
+                                  {st?.status === "ready" && (
+                                    <span className="text-emerald-600 dark:text-emerald-400">✓ MSU cached — refreshing catalog…</span>
+                                  )}
+                                  {st?.status === "error" && st.error && (
+                                    <span className="text-vermilion normal-case">{st.error}</span>
+                                  )}
+                                  {(!st || st.status === "idle" || st.status === "error") && (
+                                    <button type="button" className="underline text-text-muted" onClick={() => setKbShowUpload((m) => ({ ...m, [kb]: !m[kb] }))}>
+                                      {showUpload ? "hide upload" : "Upload MSU instead"}
+                                    </button>
+                                  )}
+                                </div>
+                                {showUpload && (!st || st.status === "idle" || st.status === "error") && (
+                                  <div className="flex items-center gap-2 normal-case">
+                                    <input
+                                      type="file"
+                                      accept=".msu"
+                                      className="max-w-full text-text-secondary file:mr-2 file:rounded file:border file:border-[var(--border-default)] file:bg-transparent file:px-2 file:py-0.5 file:text-text-primary"
+                                      onChange={(e) => {
+                                        const f = e.target.files?.[0];
+                                        e.target.value = "";
+                                        if (f) uploadKbMsu(kb, f);
+                                      }}
+                                    />
+                                    {kbUploadMsg[kb] && <span className="text-vermilion">{kbUploadMsg[kb]}</span>}
+                                  </div>
+                                )}
+                                {kbUploadMsg[kb] && !showUpload && <span className="text-vermilion normal-case">{kbUploadMsg[kb]}</span>}
+                              </div>
+                            );
+                          })}
                         </div>
                       );
                     })()}
-                    {kbLookup.kbs.map((k) => {
+                    {kbVisibleKbs.map((k) => {
                       const art = (kbLookup.articles || []).find((a: any) => a.kb === k);
                       const isBest = art?.match === "best";
+                      const compat = kbIsCompatible(k);
                       const cat = kbLookup.catalogued.includes(k);
                       const isChecked = kbSelected.has(k);
                       return (
@@ -1926,7 +2097,7 @@ export default function FindingsPage() {
                             if ((e.target as HTMLElement).closest?.("label")) return;
                             setKbSelected(s => { const n = new Set(s); if (n.has(k)) n.delete(k); else n.add(k); return n; });
                           }}
-                          className={`flex items-start gap-2 mono text-xs px-2.5 py-1.5 rounded-md border cursor-pointer ${isChecked ? "border-accent bg-[var(--bg-code)] text-text-primary" : "border-[var(--border-default)] text-text-secondary hover:border-accent"}`}>
+                          className={`flex items-start gap-2 mono text-xs px-2.5 py-1.5 rounded-md border cursor-pointer ${isChecked ? "border-accent bg-[var(--bg-code)] text-text-primary" : "border-[var(--border-default)] text-text-secondary hover:border-accent"} ${!compat ? "opacity-60" : ""}`}>
                           <Checkbox
                             aria-label={`Select KB${k}`}
                             isSelected={isChecked}
@@ -1941,6 +2112,7 @@ export default function FindingsPage() {
                           <span className="min-w-0 flex-1">
                             <span className="text-text-primary">KB{k}</span>
                             {isBest && <span className="ml-1.5 text-2xs px-1 rounded bg-accent/20 text-accent border border-accent/40">recommended for this host</span>}
+                            {!compat && <span className="ml-1.5 text-2xs text-text-muted">not matched to this host</span>}
                             {cat && <span className="ml-1.5 text-2xs">✓ installable (catalogued)</span>}
                             {art?.product && <span className="block text-2xs text-text-muted truncate">{art.product}</span>}
                             <span className="block text-2xs text-text-muted">{kbSizeLine(art) ?? (cat ? "installable — cached MSU" : "size unknown")}</span>
