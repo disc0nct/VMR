@@ -913,6 +913,7 @@ export async function checkKbInstallable(task: any): Promise<{ ok: boolean; kb: 
   const kbLookup = cve ? `/api/v1/lifecycle/kb-lookup/${cve}` : null;
   const wantKb = bestKb || kbNum;
   const fixPath = `Download the MSU for KB${wantKb} from the Microsoft Update Catalog, drop it in agent/dist/msu/, and add its filename + sha256 to agent/dist/msu-catalog.json — then re-dispatch.`
+    + ` Or press [Fetch from Microsoft] in this dialog (SuperAdmin/Operator), or POST /api/v1/lifecycle/kb-fetch/${wantKb}.`
     + (catalogued.length ? ` Already cached: KB${catalogued.join(', KB')}.` : ' Nothing is cached yet.');
   if (!entryOk) {
     return {

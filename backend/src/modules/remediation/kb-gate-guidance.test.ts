@@ -20,6 +20,7 @@ describe("KB gate refusal guidance", () => {
     expect(gate.fixPath).toContain("KB1111111");
     expect(gate.fixPath).toContain("agent/dist/msu/");
     expect(gate.fixPath).toContain("sha256");
+    expect(gate.fixPath).toContain("kb-fetch/1111111"); // auto-fetch pointer (no manual drop needed)
     expect(gate.kbLookup).toBeNull(); // no findingId -> no CVE -> no lookup link
   });
 
