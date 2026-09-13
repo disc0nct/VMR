@@ -70,12 +70,14 @@ async function getVaultRedis(): Promise<any> {
       lazyConnect: false,
       enableReadyCheck: false,
     });
+    // Listener BEFORE first I/O: an 'error' with no listener throws, so a
+    // down Redis prints "[ioredis] Unhandled error event" without this.
+    client.on('error', () => {});
     // race ping 1s
     await Promise.race([
       client.ping(),
       new Promise((_, rej) => setTimeout(() => rej(new Error('redis timeout')), 1000)),
     ]);
-    client.on('error', () => {});
     vaultRedis = client;
     return vaultRedis;
   } catch {

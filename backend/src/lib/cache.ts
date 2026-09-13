@@ -47,45 +47,76 @@ function memoryBackend(): CacheBackend {
   };
 }
 
-let backend: CacheBackend | null = null;
+let backend: CacheBackend | null = null; // set only for a live Redis client
+let memBackend: CacheBackend | null = null;
+let backendKind: 'redis' | 'memory' | 'uninitialized' = 'uninitialized';
 let redisClient: any = null;
+let initPromise: Promise<CacheBackend | null> | null = null;
+let negativeUntil = 0;
+let warned = false;
+
+const NEGATIVE_CACHE_MS = 30000;
 
 export async function getCache(): Promise<CacheBackend> {
   if (backend) return backend;
+  // First-use race: concurrent callers share one init so a down Redis means
+  // one failed client (not one per caller) and one warning, never a burst of
+  // unhandled ECONNREFUSED errors.
+  if (initPromise) return (await initPromise) ?? mem();
+  initPromise = initRedis().finally(() => { initPromise = null; });
+  return (await initPromise) ?? mem();
+}
+
+function mem(): CacheBackend {
+  if (!memBackend) memBackend = memoryBackend();
+  if (backendKind === 'uninitialized') backendKind = 'memory';
+  return memBackend;
+}
+
+async function initRedis(): Promise<CacheBackend | null> {
   const url = process.env.REDIS_URL;
-  if (url) {
-    try {
-      const RedisMod = await import('ioredis');
-      const Redis: any = (RedisMod as any).default ?? RedisMod;
-      redisClient = new Redis(url, {
-        connectTimeout: 2000,
-        maxRetriesPerRequest: 1,
-        retryStrategy: () => null, // no endless reconnects — fail back to memory
-      });
-      await Promise.race([redisClient.ping(), new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 2000))]);
-      redisClient.on('error', () => { /* logged once below */ });
-      backend = {
-        kind: 'redis',
-        async blacklistAdd(token, ttlSeconds) { await redisClient.setex(`vmr:revoked:${token}`, ttlSeconds, '1'); },
-        async blacklistHas(token) { return (await redisClient.get(`vmr:revoked:${token}`)) === '1'; },
-        async incrWithTtl(key, windowSeconds) {
-          const n = await redisClient.incr(`vmr:rl:${key}`);
-          if (n === 1) await redisClient.expire(`vmr:rl:${key}`, windowSeconds);
-          return n;
-        },
-      };
-      logger.info('[cache] Redis backend connected');
-      return backend;
-    } catch (e) {
+  // Negative cache: while Redis is known-down, fail straight to memory
+  // (a later call past the window retries, so recovery heals by itself).
+  if (!url || Date.now() < negativeUntil) return null;
+  let client: any = null;
+  try {
+    const RedisMod = await import('ioredis');
+    const Redis: any = (RedisMod as any).default ?? RedisMod;
+    client = new Redis(url, {
+      connectTimeout: 2000,
+      maxRetriesPerRequest: 1,
+      retryStrategy: () => null, // no endless reconnects — fail back to memory
+    });
+    // Listener BEFORE first I/O: an 'error' with no listener throws, so this
+    // ordering (not after a successful ping) is what keeps ECONNREFUSED quiet.
+    client.on('error', () => { /* surfaced once via the warn below */ });
+    await Promise.race([client.ping(), new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 2000))]);
+    redisClient = client;
+    backend = {
+      kind: 'redis',
+      async blacklistAdd(token, ttlSeconds) { await redisClient.setex(`vmr:revoked:${token}`, ttlSeconds, '1'); },
+      async blacklistHas(token) { return (await redisClient.get(`vmr:revoked:${token}`)) === '1'; },
+      async incrWithTtl(key, windowSeconds) {
+        const n = await redisClient.incr(`vmr:rl:${key}`);
+        if (n === 1) await redisClient.expire(`vmr:rl:${key}`, windowSeconds);
+        return n;
+      },
+    };
+    warned = false; // healthy again — a future outage may log once more
+    backendKind = 'redis';
+    logger.info('[cache] Redis backend connected');
+    return backend;
+  } catch (e) {
+    if (!warned) {
+      warned = true;
       logger.warn('[cache] REDIS_URL set but unreachable — using in-memory (single instance mode)');
-      try { redisClient?.disconnect(); } catch {}
-      redisClient = null;
     }
+    try { client?.disconnect(); } catch {}
+    negativeUntil = Date.now() + NEGATIVE_CACHE_MS;
+    return null;
   }
-  backend = memoryBackend();
-  return backend;
 }
 
 export function cacheKind(): 'redis' | 'memory' | 'uninitialized' {
-  return backend?.kind || 'uninitialized';
+  return backendKind;
 }
