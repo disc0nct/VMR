@@ -16,8 +16,11 @@ export type RemediationTask = {
   id: string;
   deviceId: string;
   findingId?: string;
-  // The agent's execution allow-list (agent/supervisor/main.go) supports 17
-  // actions; the original 8-action union was stale and drifted from reality.
+  // Canonical action union: 22 actions (drift table: shared 22 × agent 20 × backend 20).
+  // - agent/supervisor/main.go allow-list: 20 (run_scan…uninstall_agent, no self_update_windows/_linux split, no posture_audit)
+  // - backend remediation/routes.ts createSchema: 20 (aligned, posture_audit excluded by design → PostureAuditRequest)
+  // - shared keeps superset 22 (adds self_update_windows/_linux aliases + posture_audit for posture module typing)
+  // posture_audit MUST NOT be sent via /remediations (rejected) — use /posture/* instead.
   action:
     | "patch_install" | "pkg_update" | "software_remove" | "service_disable"
     | "registry_set" | "firewall_rule" | "config_hardening" | "script_run_sandboxed"

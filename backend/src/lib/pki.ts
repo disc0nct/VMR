@@ -198,5 +198,10 @@ export function revokeDeviceCert(serial: string): void {
 }
 
 export function isRevoked(serial: string): boolean {
-  try { return JSON.parse(fs.readFileSync(CRL_PATH, 'utf8')).includes(serial); } catch { return false; }
+  const norm = (s: string) => s.replace(/^0+/, '').toLowerCase();
+  try {
+    const crl: string[] = JSON.parse(fs.readFileSync(CRL_PATH, 'utf8'));
+    const target = norm(serial);
+    return crl.some((s) => norm(String(s)) === target);
+  } catch { return false; }
 }

@@ -122,7 +122,8 @@ export function getIngestJob(jobId: string): IngestJobRecord | null {
 }
 
 // Operational cleanup for a terminal (done/dead) job file. The journal keeps
-// the history; this only removes the payload file.
+// the history; this only removes the payload file. TTL GC: dead files older
+// than 7d are purged by gcIngestQueue() to prevent disk leak.
 export function deleteIngestJob(jobId: string): boolean {
   try {
     fs.unlinkSync(jobPath(jobId));
@@ -130,6 +131,45 @@ export function deleteIngestJob(jobId: string): boolean {
   } catch {
     return false;
   }
+}
+
+// GC: purge dead/done payload leftovers + rotate journal >10MB. Runs hourly.
+const JOURNAL_MAX_BYTES = 10 * 1024 * 1024;
+const DEAD_TTL_MS = 7 * 24 * 3600 * 1000;
+export function gcIngestQueue(now: number = Date.now()): { purged: number; rotated: boolean } {
+  let purged = 0;
+  try {
+    const dir = ingestQueueDir();
+    const files = fs.readdirSync(dir);
+    for (const f of files) {
+      if (!f.endsWith('.json')) continue;
+      const job = readJobFile(f.slice(0, -'.json'.length));
+      if (!job) { try { fs.unlinkSync(path.join(dir, f)); purged++; } catch {} continue; }
+      if ((job.status === 'dead' || (job as any).status === 'done') && (job as any).updatedAt) {
+        try {
+          const t = new Date((job as any).updatedAt).getTime();
+          if (Number.isFinite(t) && now - t > DEAD_TTL_MS) { fs.unlinkSync(jobPath(job.jobId)); purged++; }
+        } catch {}
+      } else if (job.status === 'dead' && !((job as any).updatedAt)) {
+        // Legacy dead without timestamp: check file mtime
+        try {
+          const st = fs.statSync(jobPath(job.jobId));
+          if (now - st.mtimeMs > DEAD_TTL_MS) { fs.unlinkSync(jobPath(job.jobId)); purged++; }
+        } catch {}
+      }
+    }
+    // Journal rotation
+    let rotated = false;
+    try {
+      const jp = journalPath();
+      const st = fs.statSync(jp);
+      if (st.size > JOURNAL_MAX_BYTES) {
+        fs.renameSync(jp, jp + `.${new Date().toISOString().slice(0,10)}.bak`);
+        rotated = true;
+      }
+    } catch {}
+    return { purged, rotated };
+  } catch { return { purged, rotated: false }; }
 }
 
 // Parsed journal entries (oldest first), optionally filtered to one job.
@@ -287,11 +327,15 @@ export function startIngestWorker(opts: { concurrency?: number; pollMs?: number 
   const pollMs = opts.pollMs ?? 2000;
   if (ingestTimer) return { stop: stopIngestWorker };
   replayJournal();
+  // Hourly GC for dead payloads + journal rotation (prevents disk leak)
+  try { gcIngestQueue(); } catch {}
+  const gcTimer = setInterval(() => { try { gcIngestQueue(); } catch {} }, 3600_000);
+  try { (gcTimer as any).unref?.(); } catch {}
   ingestTimer = setInterval(() => {
     ingestTick().catch((e) => logger.error(e));
   }, pollMs);
   if (typeof ingestTimer.unref === 'function') ingestTimer.unref();
-  logger.info(`Ingest worker scheduled every ${pollMs}ms (concurrency ${ingestConcurrency})`);
+  logger.info(`Ingest worker scheduled every ${pollMs}ms (concurrency ${ingestConcurrency}) + hourly GC`);
   return { stop: stopIngestWorker };
 }
 

@@ -4,7 +4,7 @@ import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb } from '../../lib/db.js';
 import { signCommand } from '../../lib/pki.js';
 import { POSTURE_CATALOG, postureCatalogFor } from '../../lib/posture-catalog.js';
-import crypto from 'node:crypto';
+import { hashPayloadShort } from '../../lib/hash.js';
 
 /**
  * POSTURE WORKFLOW (own remediation domain - deliberately separate from the
@@ -97,7 +97,7 @@ export async function collectPostureCommands(deviceId: string): Promise<{ comman
     });
     for (const r of reqs) {
       const params = {};
-      const payloadHash = 'sha256:' + crypto.createHash('sha256').update(JSON.stringify(params)).digest('hex').slice(0, 16);
+      const payloadHash = hashPayloadShort(params);
       commands.push({ id: r.id, action: 'posture_audit', params, payloadHash, signature: signCommand(payloadHash) });
       await prisma.postureAuditRequest.update({ where: { id: r.id }, data: { status: 'running' } });
       marked = true;
@@ -329,7 +329,7 @@ export async function collectPostureRemediationCommands(deviceId: string): Promi
     for (const rem of rems) {
       let params: any = {};
       try { params = typeof rem.paramsJson === 'string' ? JSON.parse(rem.paramsJson) : rem.paramsJson; } catch {}
-      const payloadHash = 'sha256:' + crypto.createHash('sha256').update(JSON.stringify(params)).digest('hex').slice(0, 16);
+      const payloadHash = hashPayloadShort(params);
       commands.push({ id: rem.id, action: rem.action, params, payloadHash, signature: signCommand(payloadHash) });
       await prisma.postureRemediation.update({ where: { id: rem.id }, data: { status: 'dispatched' } });
       marked = true;

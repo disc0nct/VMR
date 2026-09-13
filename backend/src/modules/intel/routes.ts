@@ -1,6 +1,10 @@
 import { Router } from 'express';
 import multer from 'multer';
-const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 100 * 1024 * 1024 } });
+import os from 'node:os';
+import fs from 'node:fs';
+import path from 'node:path';
+// Disk storage (not memory): 100MB intel bundles × concurrent agents must never sit in Node heap (OOM).
+const upload = multer({ storage: multer.diskStorage({ destination: (_req, _file, cb) => { try { fs.mkdirSync(path.join(os.tmpdir(), 'vmr-intel'), { recursive: true }); } catch {} cb(null, path.join(os.tmpdir(), 'vmr-intel')); }, filename: (_req, file, cb) => cb(null, `bundle-${Date.now()}-${Math.random().toString(36).slice(2,8)}-${file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0,60)}`) }), limits: { fileSize: 100 * 1024 * 1024, files: 2 } });
 import { ingestBundle } from './ingestor.js';
 import { prisma } from '../../lib/prisma.js';
 import { withDb } from '../../lib/db.js';
@@ -58,19 +62,38 @@ intelRouter.get('/status', async (_req, res) => res.json(await currentStatus()))
 intelRouter.post('/import', upload.fields([{ name: 'bundle', maxCount: 1 }, { name: 'signature', maxCount: 1 }]), async (req: any, res) => {
   const bundleFile = req.files?.bundle?.[0] || req.file;
   if (!bundleFile) return res.status(400).json({ error: 'bundle file required (field: bundle)' });
-  // signature can be field or file
+  // signature can be field or file (disk or memory)
   let sig: string | undefined = req.body?.signature;
-  if (req.files?.signature?.[0]) sig = req.files.signature[0].buffer.toString('utf8').trim();
+  try {
+    const sigFile = req.files?.signature?.[0];
+    if (sigFile) {
+      if (sigFile.buffer) sig = sigFile.buffer.toString('utf8').trim();
+      else if (sigFile.path) sig = fs.readFileSync(sigFile.path, 'utf8').trim();
+    }
+  } catch {}
   // Also support header X-VMR-Bundle-Signature
   if (!sig && req.headers['x-vmr-bundle-signature']) sig = String(req.headers['x-vmr-bundle-signature']);
+  // Resolve bundle bytes: disk storage → read + unlink; memory → buffer directly.
+  let bundleBytes: Buffer | null = null;
   try {
-    const result = await ingestBundle(bundleFile.buffer, bundleFile.originalname, sig);
+    if (bundleFile.buffer) bundleBytes = bundleFile.buffer;
+    else if (bundleFile.path) bundleBytes = fs.readFileSync(bundleFile.path);
+  } catch (e: any) {
+    return res.status(400).json({ error: 'bundle unreadable: ' + String(e?.message || e).slice(0,120) });
+  }
+  if (!bundleBytes) { try { if (bundleFile.path) fs.unlinkSync(bundleFile.path); } catch {} return res.status(400).json({ error: 'bundle unreadable' }); }
+  try {
+    const result = await ingestBundle(bundleBytes, bundleFile.originalname, sig);
     lastImportMarker = result.lastImport;
     const status = { lastImport: result.lastImport, cveCount: result.cveCount, kevCount: result.kevCount, sources: INTEL_SOURCES };
     res.json({ ok: true, imported: bundleFile.originalname, size: bundleFile.size, upserted: result.upserted, skipped: result.skipped, recomputed: result.recomputed, verified: result.verified, status, message: `Bundle ingested ${result.upserted} vulns, ${result.recomputed} findings recomputed, verified=${result.verified}` });
   } catch (e: any) {
     const status = e.status || 500;
     res.status(status).json({ error: e.message || 'ingest failed' });
+  } finally {
+    // Always cleanup temp files (success AND failure) — prevents 100MB leak per rejected bundle
+    try { if (bundleFile.path) fs.unlinkSync(bundleFile.path); } catch {}
+    try { const sf = req.files?.signature?.[0]; if (sf?.path) fs.unlinkSync(sf.path); } catch {}
   }
 });
 

@@ -73,8 +73,15 @@ function appendMemory(event: any) {
 // Serialize DB appends: read-prev + insert happens inside a transaction so SQLite's
 // write lock prevents prevHash forks even across multiple processes. (Postgres: use
 // SELECT ... FOR UPDATE / advisory lock for the same guarantee — runbook note.)
+// Bounded queue (1000 chained ops): overflow throws 429+retry-after instead of
+// unbounded promise-chain growth. Depth counts queued+running (incremented
+// synchronously per caller, decremented when that caller's turn completes),
+// so concurrent bursts correctly observe depth == burst size.
 let appendQueue: Promise<any> = Promise.resolve();
+let appendQueueDepth = 0;
+const APPEND_QUEUE_MAX = 1000;
 let migrationDone: Promise<void> | null = null;
+export function getAuditQueueDepth(): number { return appendQueueDepth; }
 
 async function appendDbOnce(event: any): Promise<any> {
   // actorId has FK to User — only real cuid user ids stored (else null)
@@ -124,6 +131,10 @@ async function appendDb(event: any): Promise<any> {
   // them from the durable DB hash chain. 3 attempts, 500ms/1500ms backoff; any
   // non-lock error (or exhausted retries) still returns the failure to appendAudit,
   // which falls back to memory exactly as before.
+  // Bounded: if queue depth exceeds APPEND_QUEUE_MAX, throw immediately (caller maps to 429+retry-after).
+  if (appendQueueDepth >= APPEND_QUEUE_MAX) {
+    throw Object.assign(new Error('audit queue full — retry after 1s'), { status: 429, retryAfter: 1 });
+  }
   const isLockError = (e: any): boolean => {
     const msg = String(e?.message ?? e ?? '');
     const code = String(e?.code ?? '');
@@ -133,12 +144,14 @@ async function appendDb(event: any): Promise<any> {
   const backoffMs = [500, 1500]; // delay before retry 2 and 3
   let lastErr: any;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    const run = appendQueue.then(() => appendDbOnce(event));
+    appendQueueDepth++;
+    const run = appendQueue.then(() => appendDbOnce(event)).finally(() => { appendQueueDepth = Math.max(0, appendQueueDepth - 1); });
     appendQueue = run.catch(() => {}); // keep the queue alive on errors
     try {
       return await run;
     } catch (e) {
       lastErr = e;
+      if ((e as any)?.status === 429) throw e;
       if (!isLockError(e) || attempt === maxAttempts) throw e;
       console.warn(`[audit] SQLite lock contention, retry ${attempt}/${maxAttempts - 1}`, String(e).slice(0, 120));
       await new Promise((r) => setTimeout(r, backoffMs[attempt - 1]));

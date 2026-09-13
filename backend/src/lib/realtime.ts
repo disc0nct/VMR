@@ -49,12 +49,14 @@ function resolveLocal(deviceId: string, commands: any[]): boolean {
 }
 
 // --- Redis fan-out (best-effort; absence/failure === in-process behavior) ---
+// Single pattern subscription (vmr:cmd:*) shared by all devices — eliminates
+// per-heartbeat SUBSCRIBE/UNSUBSCRIBE churn (25s long-poll × fleet size).
 
-const wiredSubscribers = new WeakSet<object>();
-const subRefCounts = new Map<string, number>();
-let activeSub: any = null;
+const CMD_PATTERN = 'vmr:cmd:*';
+let patternSubscribed = false;
+let patternSubConn: any = null;
 
-function onRedisMessage(channel: string, payload: string): void {
+function onRedisPMessage(pattern: string, channel: string, payload: string): void {
   if (!channel.startsWith(CMD_CHANNEL_PREFIX)) return;
   const deviceId = channel.slice(CMD_CHANNEL_PREFIX.length);
   if (!deviceId || !waiters.has(deviceId)) return;
@@ -63,51 +65,50 @@ function onRedisMessage(channel: string, payload: string): void {
   resolveLocal(deviceId, commands);
 }
 
+function onRedisMessage(channel: string, payload: string): void {
+  onRedisPMessage(CMD_PATTERN, channel, payload);
+}
+
 async function publishCommands(deviceId: string, commands: any[]): Promise<void> {
   const client = await getSharedRedis();
   if (!client) return;
   await client.publish(realtimeChannel(deviceId), serializeCommands(commands));
 }
 
-async function subscribeDevice(deviceId: string): Promise<void> {
-  const sub = await getSharedSubscriber();
+async function ensurePatternSubscribed(): Promise<void> {
+  const sub: any = await getSharedSubscriber();
   if (!sub) return;
-  if (sub !== activeSub) {
-    // Fresh subscriber connection holds no subscriptions — reset bookkeeping.
-    activeSub = sub;
-    subRefCounts.clear();
-  }
-  if (!wiredSubscribers.has(sub)) {
-    wiredSubscribers.add(sub);
-    sub.on('message', onRedisMessage);
-  }
-  const channel = realtimeChannel(deviceId);
-  const count = (subRefCounts.get(channel) ?? 0) + 1;
-  subRefCounts.set(channel, count);
-  if (count > 1) return; // already subscribed on the shared connection
+  if (patternSubscribed && patternSubConn === sub) return;
   try {
-    await sub.subscribe(channel);
+    if (!sub.__vmrPatternWired) {
+      sub.__vmrPatternWired = true;
+      // ioredis emits 'pmessage' for psubscribe; also handle 'message' for compat
+      if (typeof sub.on === 'function') {
+        try { sub.on('pmessage', onRedisPMessage); } catch {}
+        try { sub.on('message', onRedisMessage); } catch {}
+      }
+    }
+    // Prefer psubscribe (one subscription for all devices)
+    if (typeof sub.psubscribe === 'function') {
+      await sub.psubscribe(CMD_PATTERN);
+    } else {
+      // Fallback client without psubscribe: no-op (in-process only)
+      return;
+    }
+    patternSubscribed = true;
+    patternSubConn = sub;
   } catch {
-    subRefCounts.delete(channel);
+    patternSubscribed = false;
   }
 }
 
-async function unsubscribeDevice(deviceId: string): Promise<void> {
-  const channel = realtimeChannel(deviceId);
-  const count = (subRefCounts.get(channel) ?? 1) - 1;
-  if (count > 0) {
-    subRefCounts.set(channel, count);
-    return;
-  }
-  subRefCounts.delete(channel);
-  const sub = activeSub;
-  if (sub && sub.status !== 'end' && sub.status !== 'close') {
-    try {
-      await sub.unsubscribe(channel);
-    } catch {
-      // best-effort only
-    }
-  }
+// Legacy per-device API kept for tests/compat — now no-ops (pattern covers all).
+async function subscribeDevice(_deviceId: string): Promise<void> {
+  await ensurePatternSubscribed();
+}
+
+async function unsubscribeDevice(_deviceId: string): Promise<void> {
+  // Intentionally no per-device UNSUBSCRIBE — shared pattern stays subscribed.
 }
 
 /** Agent asks: block up to timeoutMs for commands. Resolves with null on timeout. */

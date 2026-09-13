@@ -156,11 +156,12 @@ export async function triggerAwxJob(opts: TriggerAwxJobOpts): Promise<TriggerAwx
   const playbook = opts.playbook;
   const limit = opts.limit;
   const extraVars = opts.extraVars || {};
-  // Air-gapped / dev stub: no AWX_URL -> no network
+  // Air-gapped / dev stub: no AWX_URL -> no network. Explicit stub shape so callers
+  // never mistake it for a real launch: stub:true + Warning + ok:true (dev) vs ok:false (error).
   if (!process.env.AWX_URL) {
     const jobId = `awx-stub-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    logger.info({ playbook, limit, extraVars, jobId }, "AWX stub dispatched (no AWX_URL)");
-    return { stub: true, jobId, playbook, limit };
+    logger.info({ playbook, limit, extraVars, jobId }, "AWX stub dispatched (no AWX_URL) — set AWX_URL for real orchestration");
+    return { stub: true, jobId, playbook, limit, ok: true, warning: 'AWX_URL not configured — agent push path used (awx-stub)' } as any;
   }
   const awxUrl = process.env.AWX_URL.replace(/\/+$/, "");
   const templateId = opts.templateId ?? process.env.AWX_TEMPLATE_ID ?? process.env.AWX_JOB_TEMPLATE_ID ?? "1";
@@ -202,9 +203,9 @@ export async function triggerAwxJob(opts: TriggerAwxJobOpts): Promise<TriggerAwx
     logger.info({ playbook, limit, jobId, status: res.status, ok: res.ok }, "AWX job launched");
     return { stub: false, jobId, url, status: res.status, ok: !!res.ok, playbook, limit };
   } catch (e: any) {
-    logger.warn({ playbook, limit, err: String(e).slice(0, 200) }, "AWX launch failed — returning stub with error");
-    // fail-open to stub so dev not blocked
-    return { stub: true, jobId: `awx-error-stub-${Date.now()}`, playbook, limit, ok: false };
+    logger.warn({ playbook, limit, err: String(e).slice(0, 200) }, "AWX launch failed — returning error stub (ok:false, stub:true)");
+    // fail-open to stub so dev not blocked, but explicit error shape (never silent success)
+    return { stub: true, jobId: `awx-error-stub-${Date.now()}`, playbook, limit, ok: false, warning: 'AWX unreachable — fell back to agent push (awx-error-stub)' } as any;
   }
 }
 

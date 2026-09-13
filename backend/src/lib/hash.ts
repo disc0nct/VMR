@@ -9,3 +9,13 @@ import crypto from 'node:crypto';
 export function sha256Json(v: any): string {
   return 'sha256:' + crypto.createHash('sha256').update(JSON.stringify(v)).digest('hex');
 }
+
+/** Short command payload hash: sha256: + first 16 hex (Ed25519 payload id). */
+export function hashPayloadShort(params: any): string {
+  return 'sha256:' + crypto.createHash('sha256').update(JSON.stringify(params)).digest('hex').slice(0, 16);
+}
+
+/** Raw hex sha256 of string/buffer (files, pins, reports). */
+export function sha256Hex(data: string | Buffer): string {
+  return crypto.createHash('sha256').update(data).digest('hex');
+}

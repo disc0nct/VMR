@@ -1,11 +1,12 @@
 import type { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
+import { getJwtSecret } from '../lib/vault.js';
 
 export interface AuthRequest extends Request {
   user?: { id: string; email: string; role: string; tenantId: string };
 }
 
-const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
+// Lazy secret — never capture at import time so rotation / test env changes apply.
 
 // HS256 pin: a user-supplied JWT must never be accepted with a different alg
 // (jsonwebtoken only crosses families like RS256 with a key-type mismatch, but
@@ -28,7 +29,7 @@ export async function authRequired(req: AuthRequest, res: Response, next: NextFu
   const header = req.headers.authorization;
   if (!header?.startsWith('Bearer ')) return res.status(401).json({ error: 'Missing token', code: 'AUTH_REQUIRED' });
   try {
-    const payload = jwt.verify(header.slice(7), JWT_SECRET, { algorithms: ['HS256'] }) as any;
+    const payload = jwt.verify(header.slice(7), getJwtSecret(), { algorithms: ['HS256'] }) as any;
     if (await isTokenRevoked(header.slice(7))) return res.status(401).json({ error: 'Token revoked (logged out)', code: 'AUTH_REQUIRED' });
     req.user = { id: payload.sub, email: payload.email, role: payload.role, tenantId: payload.tenantId };
     next();

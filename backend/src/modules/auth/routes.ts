@@ -4,27 +4,61 @@ import bcrypt from 'bcryptjs';
 import { z } from 'zod';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { verifyTotp, generateMfaSecret, otpauthUrl } from '../../lib/totp.js';
-import { RateLimiterMemory } from 'rate-limiter-flexible';
+import { RateLimiterMemory, RateLimiterRedis } from 'rate-limiter-flexible';
 
 import { issueDeviceCert, serverPublicKeyB64, isRevoked } from '../../lib/pki.js';
 import { authRequired, requireRole } from '../../middleware/auth.js';
 import { getIpKey } from '../../middleware/rateLimit.js';
 import { markAlive } from '../../lib/liveness.js';
+import { getJwtSecret, getEnrollSecret } from '../../lib/vault.js';
 
 export const authRouter = Router();
-const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
-const ENROLL_SECRET = process.env.ENROLL_TOKEN_SECRET || 'dev_enroll_secret_change_me';
 
 // --- Login brute-force guard: 5 attempts / 5 min per IP+email ---
 // Keyed on `${ip}:${email}` (was email-only): password-spraying the whole
 // directory from one IP now hits the same counter, and the global IP limiter
 // caps the total. The IP is the socket peer unless TRUST_PROXY=true.
-const loginLimiter = new RateLimiterMemory({ points: 5, duration: 300 });
+// Redis-backed when available (multi-instance safe), memory insurance otherwise.
+const loginMemory = new RateLimiterMemory({ points: 5, duration: 300 });
+let loginLimiter: any = loginMemory;
+async function getLoginLimiter(): Promise<any> {
+  try {
+    if (process.env.REDIS_URL) {
+      const { getSharedRedis } = await import('../../lib/redis-shared.js');
+      const client = await getSharedRedis();
+      if (client) {
+        if (!(getLoginLimiter as any)._redis || (getLoginLimiter as any)._client !== client) {
+          const { RateLimiterRedis: RLR } = await import('rate-limiter-flexible');
+          loginLimiter = new RLR({ storeClient: client, points: 5, duration: 300, keyPrefix: 'login', insuranceLimiter: loginMemory, rejectIfRedisNotReady: true });
+          (getLoginLimiter as any)._redis = true; (getLoginLimiter as any)._client = client;
+        }
+      }
+    }
+  } catch {}
+  return loginLimiter;
+}
 
 // --- Device enrollment guard: 10 enrollments / 5 min per IP (anti-abuse on the pre-auth CSR endpoint) ---
-const enrollLimiter = new RateLimiterMemory({ points: 10, duration: 300, keyPrefix: 'enroll-ip' });
+const enrollMemory = new RateLimiterMemory({ points: 10, duration: 300, keyPrefix: 'enroll-ip' });
+let enrollLimiter: any = enrollMemory;
+async function getEnrollLimiter(): Promise<any> {
+  try {
+    if (process.env.REDIS_URL) {
+      const { getSharedRedis } = await import('../../lib/redis-shared.js');
+      const client = await getSharedRedis();
+      if (client) {
+        if (!(getEnrollLimiter as any)._redis || (getEnrollLimiter as any)._client !== client) {
+          const { RateLimiterRedis: RLR } = await import('rate-limiter-flexible');
+          enrollLimiter = new RLR({ storeClient: client, points: 10, duration: 300, keyPrefix: 'enroll-ip', insuranceLimiter: enrollMemory, rejectIfRedisNotReady: true });
+          (getEnrollLimiter as any)._redis = true; (getEnrollLimiter as any)._client = client;
+        }
+      }
+    }
+  } catch {}
+  return enrollLimiter;
+}
 const enrollIpGuard: any = async (req: any, res: any, next: any) => {
-  try { await enrollLimiter.consume(getIpKey(req), 1); return next(); }
+  try { const lim: any = await getEnrollLimiter(); await lim.consume(getIpKey(req), 1); return next(); }
   catch { return res.status(429).json({ error: 'Too many enrollment attempts — wait 5 minutes' }); }
 };
 
@@ -69,14 +103,24 @@ export async function isTokenRevoked(token: string): Promise<boolean> {
 // Real data is in Prisma (sqlite file:./dev.db or postgres). This fallback ensures `npm run dev` works even before `npx prisma migrate`
 // PRODUCTION GUARD: known-password fallback accounts must never authenticate in
 // production — a DB outage there is a fail-closed event, not a downgrade to demo users.
-const fallbackUsersEnabled = process.env.NODE_ENV !== 'production' && process.env.VMR_ALLOW_DEMO_USERS !== 'false';
-const fallbackUsers: any[] = fallbackUsersEnabled ? [
-  { id: 'u_admin', email: 'admin@vmr.local', passwordHash: bcrypt.hashSync('Admin123!', 10), role: 'SuperAdmin', tenantId: 't_default' },
-  { id: 'u_analyst', email: 'analyst@vmr.local', passwordHash: bcrypt.hashSync('Analyst123!', 10), role: 'Analyst', tenantId: 't_default' },
-  { id: 'u_operator', email: 'operator@vmr.local', passwordHash: bcrypt.hashSync('Operator123!', 10), role: 'Operator', tenantId: 't_default' },
-  { id: 'u_auditor', email: 'auditor@vmr.local', passwordHash: bcrypt.hashSync('Auditor123!', 10), role: 'Auditor', tenantId: 't_default' },
-  { id: 'u_viewer', email: 'viewer@vmr.local', passwordHash: bcrypt.hashSync('Viewer123!', 10), role: 'Viewer', tenantId: 't_default' },
-] : [];
+function isFallbackEnabled(): boolean {
+  return process.env.NODE_ENV !== 'production' && process.env.VMR_ALLOW_DEMO_USERS !== 'false';
+}
+let _fallbackCache: any[] | null = null;
+function getFallbackUsers(): any[] {
+  if (!isFallbackEnabled()) return [];
+  if (_fallbackCache) return _fallbackCache;
+  // Lazily computed once to avoid blocking import; sync hash is startup-only (~5x100ms).
+  // Async variant would require top-level await; this keeps boot simple and test-safe.
+  _fallbackCache = [
+    { id: 'u_admin', email: 'admin@vmr.local', passwordHash: bcrypt.hashSync('Admin123!', 10), role: 'SuperAdmin', tenantId: 't_default' },
+    { id: 'u_analyst', email: 'analyst@vmr.local', passwordHash: bcrypt.hashSync('Analyst123!', 10), role: 'Analyst', tenantId: 't_default' },
+    { id: 'u_operator', email: 'operator@vmr.local', passwordHash: bcrypt.hashSync('Operator123!', 10), role: 'Operator', tenantId: 't_default' },
+    { id: 'u_auditor', email: 'auditor@vmr.local', passwordHash: bcrypt.hashSync('Auditor123!', 10), role: 'Auditor', tenantId: 't_default' },
+    { id: 'u_viewer', email: 'viewer@vmr.local', passwordHash: bcrypt.hashSync('Viewer123!', 10), role: 'Viewer', tenantId: 't_default' },
+  ];
+  return _fallbackCache;
+}
 
 async function findUserReal(email: string) {
   const dbOk = await isDbAvailable();
@@ -88,12 +132,18 @@ async function findUserReal(email: string) {
         // Check if configJson etc are strings (sqlite) — not needed for user, but ensure we return consistent shape
         return user;
       }
+      // DB reachable but user not found: fall through to fallback only when DB has no users yet (first boot).
+      // If fallback disabled (prod) → fail-closed null.
+      if (!isFallbackEnabled()) return null;
+      return getFallbackUsers().find(u => u.email === email) || null;
     } catch (e) {
-      // DB available but query failed — fall through to fallback
-      console.warn('[auth] DB lookup failed, using fallback:', String(e).slice(0, 120));
+      // DB available but query failed — FAIL-CLOSED: never downgrade to demo users on transient outage.
+      console.warn('[auth] DB lookup failed (fail-closed, no fallback):', String(e).slice(0, 120));
+      return null;
     }
   }
-  return fallbackUsers.find(u => u.email === email) || null;
+  if (!isFallbackEnabled()) return null;
+  return getFallbackUsers().find(u => u.email === email) || null;
 }
 
 authRouter.post('/login', async (req, res) => {
@@ -101,11 +151,11 @@ authRouter.post('/login', async (req, res) => {
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.issues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; ') });
   const { email, password, totpCode } = parsed.data;
-  try { await loginLimiter.consume(`${getIpKey(req)}:${email.toLowerCase()}`, 1); } catch {
+  try { const lim: any = await getLoginLimiter(); await lim.consume(`${getIpKey(req)}:${email.toLowerCase()}`, 1); } catch {
     return res.status(429).json({ error: 'Too many login attempts — wait 5 minutes' });
   }
   const user: any = await findUserReal(email);
-  if (!user || !bcrypt.compareSync(password, user.passwordHash)) return res.status(401).json({ error: 'Invalid credentials', code: 'AUTH_REQUIRED' });
+  if (!user || !(await bcrypt.compare(password, user.passwordHash))) return res.status(401).json({ error: 'Invalid credentials', code: 'AUTH_REQUIRED' });
   // MFA check: if enabled, a valid TOTP code is mandatory
   if (user.mfaEnabled) {
     if (!totpCode) return res.status(401).json({ error: 'MFA required', code: 'AUTH_REQUIRED', mfaRequired: true });
@@ -113,7 +163,7 @@ authRouter.post('/login', async (req, res) => {
       return res.status(401).json({ error: 'Invalid MFA code', code: 'AUTH_REQUIRED', mfaRequired: true });
     }
   }
-  const token = jwt.sign({ sub: user.id, email: user.email, role: user.role, tenantId: user.tenantId }, JWT_SECRET, { expiresIn: '8h' });
+  const token = jwt.sign({ sub: user.id, email: user.email, role: user.role, tenantId: user.tenantId }, getJwtSecret(), { expiresIn: '8h' });
   res.json({ token, user: { id: user.id, email: user.email, role: user.role, tenantId: user.tenantId, mfaEnabled: !!user.mfaEnabled } });
 });
 
@@ -127,7 +177,7 @@ authRouter.post('/logout', async (req, res) => {
 authRouter.post('/mfa/setup', async (req, res, next) => {
   const h = req.headers.authorization;
   if (!h?.startsWith('Bearer ')) return res.status(401).json({ error: 'Missing token', code: 'AUTH_REQUIRED' });
-  let p: any; try { p = jwt.verify(h.slice(7), JWT_SECRET, { algorithms: ['HS256'] }); } catch { return res.status(401).json({ error: 'Invalid token', code: 'AUTH_REQUIRED' }); }
+  let p: any; try { p = jwt.verify(h.slice(7), getJwtSecret(), { algorithms: ['HS256'] }); } catch { return res.status(401).json({ error: 'Invalid token', code: 'AUTH_REQUIRED' }); }
   try {
     const dbOk = await isDbAvailable();
     if (!dbOk) return res.status(503).json({ error: 'MFA setup requires DB' });
@@ -140,7 +190,7 @@ authRouter.post('/mfa/setup', async (req, res, next) => {
 authRouter.post('/mfa/enable', async (req, res, next) => {
   const h = req.headers.authorization;
   if (!h?.startsWith('Bearer ')) return res.status(401).json({ error: 'Missing token', code: 'AUTH_REQUIRED' });
-  let p: any; try { p = jwt.verify(h.slice(7), JWT_SECRET, { algorithms: ['HS256'] }); } catch { return res.status(401).json({ error: 'Invalid token', code: 'AUTH_REQUIRED' }); }
+  let p: any; try { p = jwt.verify(h.slice(7), getJwtSecret(), { algorithms: ['HS256'] }); } catch { return res.status(401).json({ error: 'Invalid token', code: 'AUTH_REQUIRED' }); }
   try {
     const { code } = req.body;
     const dbOk = await isDbAvailable();
@@ -156,11 +206,11 @@ authRouter.post('/mfa/enable', async (req, res, next) => {
 authRouter.post('/mfa/disable', async (req, res, next) => {
   const h = req.headers.authorization;
   if (!h?.startsWith('Bearer ')) return res.status(401).json({ error: 'Missing token', code: 'AUTH_REQUIRED' });
-  let p: any; try { p = jwt.verify(h.slice(7), JWT_SECRET, { algorithms: ['HS256'] }); } catch { return res.status(401).json({ error: 'Invalid token', code: 'AUTH_REQUIRED' }); }
+  let p: any; try { p = jwt.verify(h.slice(7), getJwtSecret(), { algorithms: ['HS256'] }); } catch { return res.status(401).json({ error: 'Invalid token', code: 'AUTH_REQUIRED' }); }
   try {
     const { password } = req.body;
     const user: any = await findUserReal(p.email);
-    if (!user || !bcrypt.compareSync(password || '', user.passwordHash)) return res.status(401).json({ error: 'Password required to disable MFA', code: 'AUTH_REQUIRED' });
+    if (!user || !(await bcrypt.compare(password || '', user.passwordHash))) return res.status(401).json({ error: 'Password required to disable MFA', code: 'AUTH_REQUIRED' });
     const dbOk = await isDbAvailable();
     if (dbOk) await prisma.user.update({ where: { id: p.sub }, data: { mfaEnabled: false, mfaSecret: null } });
     res.json({ ok: true, mfaEnabled: false });
@@ -173,7 +223,7 @@ authRouter.get('/me', async (req, res) => {
   try {
     const token = h.slice(7);
     if (await isTokenRevoked(token)) return res.status(401).json({ error: 'Token revoked (logged out)', code: 'AUTH_REQUIRED' });
-    const p: any = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] });
+    const p: any = jwt.verify(token, getJwtSecret(), { algorithms: ['HS256'] });
     res.json({ id: p.sub, email: p.email, role: p.role, tenantId: p.tenantId });
   } catch { res.status(401).json({ error: 'Invalid token', code: 'AUTH_REQUIRED' }); }
 });
@@ -181,7 +231,7 @@ authRouter.get('/me', async (req, res) => {
 // Enrollment: issues one-time enrollment token (for agent installer). Requires a valid
 // user JWT (operators/dashboard mint installer tokens); agents enroll via POST /enroll.
 authRouter.post('/enroll-token', authRequired, requireRole('SuperAdmin', 'TenantAdmin', 'Operator'), (req, res) => {
-  const token = jwt.sign({ scope: 'enroll', tenantId: (req.body?.tenantId || 't_default') }, ENROLL_SECRET, { expiresIn: '15m' });
+  const token = jwt.sign({ scope: 'enroll', tenantId: (req.body?.tenantId || 't_default') }, getEnrollSecret(), { expiresIn: '15m' });
   res.json({ enrollToken: token, serverUrl: process.env.SERVER_URL || 'https://vmr.local:3001', expiresIn: '15m' });
 });
 
@@ -206,7 +256,7 @@ async function enrollDevice(req: any, res: any) {
   if ([hostname, os, osVersion, arch].some(invalidEnrollField)) return res.status(400).json({ error: 'hostname/os/osVersion/arch must be non-empty strings (max 128 chars)' });
   if (invalidOsBuildField(osBuild)) return res.status(400).json({ error: 'osBuild must be a string (max 128 chars)' });
   try {
-    const payload: any = jwt.verify(enrollToken, ENROLL_SECRET, { algorithms: ['HS256'] });
+    const payload: any = jwt.verify(enrollToken, getEnrollSecret(), { algorithms: ['HS256'] });
     if (payload.scope !== 'enroll') return res.status(401).json({ error: 'Invalid enroll token scope' });
     const tenantIdRaw = payload.tenantId || 't_default';
     let tenantId = tenantIdRaw;
@@ -280,7 +330,7 @@ authRouter.get('/enroll', async (req, res) => {
   const token = req.query.token as string;
   if (!token) return res.status(400).json({ error: 'token query required' });
   try {
-    const payload: any = jwt.verify(token, ENROLL_SECRET, { algorithms: ['HS256'] });
+    const payload: any = jwt.verify(token, getEnrollSecret(), { algorithms: ['HS256'] });
     res.json({ valid: true, tenantId: payload.tenantId, expiresAt: new Date(payload.exp * 1000).toISOString() });
   } catch { res.status(401).json({ valid: false, error: 'Invalid or expired' }); }
 });

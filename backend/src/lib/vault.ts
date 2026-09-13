@@ -14,16 +14,57 @@ import { prisma, isDbAvailable } from './prisma.js';
 const VAULT_CACHE_TTL_MS = 5 * 60 * 1000; // 5m per spec
 
 function getVaultKey(): Buffer {
-  const raw = process.env.VAULT_MASTER_KEY || process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min_for_local';
-  if (process.env.VAULT_MASTER_KEY) {
+  const master = process.env.VAULT_MASTER_KEY;
+  if (master) {
     // hex64 → 32 bytes
-    if (/^[0-9a-fA-F]{64}$/.test(raw)) return Buffer.from(raw, 'hex');
-    // if 64 hex with optional 0x? already handled
+    if (/^[0-9a-fA-F]{64}$/.test(master)) return Buffer.from(master, 'hex');
     // otherwise hash to 32 bytes (lab / raw string)
-    return crypto.createHash('sha256').update(raw).digest();
+    return crypto.createHash('sha256').update(master).digest();
   }
-  // lab derive from JWT_SECRET
+  // Fail-closed in production: deriving the vault key from JWT_SECRET means
+  // one leaked JWT secret decrypts the entire SecretVault.
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('VAULT_MASTER_KEY is required in production (64-hex). Refusing to derive vault key from JWT_SECRET.');
+  }
+  const raw = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min_for_local';
+  // Lab/dev only: warn once so operators notice weak key separation.
+  if (!(globalThis as any).__vmrVaultWarned) {
+    (globalThis as any).__vmrVaultWarned = true;
+    try { console.warn('[vault] VAULT_MASTER_KEY not set — deriving lab key from JWT_SECRET. Set VAULT_MASTER_KEY in production.'); } catch {}
+  }
   return crypto.createHash('sha256').update(raw).digest();
+}
+
+export function isVaultConfigured(): boolean {
+  return !!process.env.VAULT_MASTER_KEY;
+}
+
+/** Lazy, fail-closed secret readers — never capture at import time. */
+export function getJwtSecret(): string {
+  const s = process.env.JWT_SECRET;
+  if (!s || s.startsWith('dev_only') || s.startsWith('change_me') || s.length < 32) {
+    if (process.env.NODE_ENV === 'production') throw new Error('JWT_SECRET must be set to 32+ random chars in production');
+    return s || 'dev_only_change_me_32_chars_min';
+  }
+  return s;
+}
+
+export function getEnrollSecret(): string {
+  const s = process.env.ENROLL_TOKEN_SECRET;
+  if (!s || s.startsWith('dev_') || s.startsWith('change_me') || s.length < 16) {
+    if (process.env.NODE_ENV === 'production') throw new Error('ENROLL_TOKEN_SECRET must be set in production');
+    return s || 'dev_enroll_secret_change_me';
+  }
+  return s;
+}
+
+export function getWebhookSecret(): string | null {
+  const s = process.env.WEBHOOK_SECRET;
+  if (!s || s === 'dev_webhook_secret') {
+    if (process.env.NODE_ENV === 'production') throw new Error('WEBHOOK_SECRET is REQUIRED in production');
+    return s || null;
+  }
+  return s;
 }
 
 export async function seal(plaintext: string): Promise<string> {
@@ -49,41 +90,14 @@ export async function open(ciphertext: string): Promise<string> {
   return dec.toString('utf8');
 }
 
-// --- Cache (Redis 5m else memory) ---
+// --- Cache (Redis 5m else memory) — consolidated on shared client (1 conn, not 3) ---
 const vaultMemCache = new Map<string, { value: string; exp: number }>();
-let vaultRedis: any = null;
-let vaultRedisTried = false;
 
 async function getVaultRedis(): Promise<any> {
-  if (vaultRedis) return vaultRedis;
-  if (vaultRedisTried) return null;
-  const url = process.env.REDIS_URL;
-  if (!url) return null;
-  vaultRedisTried = true;
   try {
-    const RedisMod: any = await import('ioredis');
-    const Redis: any = (RedisMod as any).default ?? RedisMod;
-    const client: any = new Redis(url, {
-      connectTimeout: 1000,
-      maxRetriesPerRequest: 1,
-      retryStrategy: () => null,
-      lazyConnect: false,
-      enableReadyCheck: false,
-    });
-    // Listener BEFORE first I/O: an 'error' with no listener throws, so a
-    // down Redis prints "[ioredis] Unhandled error event" without this.
-    client.on('error', () => {});
-    // race ping 1s
-    await Promise.race([
-      client.ping(),
-      new Promise((_, rej) => setTimeout(() => rej(new Error('redis timeout')), 1000)),
-    ]);
-    vaultRedis = client;
-    return vaultRedis;
-  } catch {
-    vaultRedis = null;
-    return null;
-  }
+    const { getSharedRedis } = await import('./redis-shared.js');
+    return await getSharedRedis();
+  } catch { return null; }
 }
 
 async function cacheGet(key: string): Promise<string | null> {

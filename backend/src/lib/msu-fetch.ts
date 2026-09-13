@@ -44,15 +44,29 @@ export function getFetchStatus(kb: string): FetchJobSnapshot {
 
 function diskFreeBytes(): number {
   try {
-    // Node has no statvfs; approximate via the MSU dir filesystem check:
-    // executor note — if `check-disk-space` is unavailable, shell `df -k`
-    // is NOT allowed (exec policy); instead require MSU_DIR to exist and
-    // enforce the reservation ledger + UNKNOWN_SIZE_RESERVE only.
     fs.mkdirSync(MSU_DIR, { recursive: true });
-    return Number.MAX_SAFE_INTEGER;
+    // Real free-space via statfs (Node 19+). Falls back to reservation ledger only.
+    try {
+      const st: any = (fs as any).statfsSync ? (fs as any).statfsSync(MSU_DIR) : null;
+      if (st && typeof st.bavail === 'number' && typeof st.bsize === 'number') {
+        const free = Number(st.bavail) * Number(st.bsize);
+        if (Number.isFinite(free) && free > 0) return free;
+      }
+    } catch {}
+    // Fail-closed quota: if we cannot probe, enforce a conservative cap —
+    // refuse new 2GB reservations when ledger already holds >4GB outstanding.
+    // This prevents unbounded queue growth from filling disk mid-stream.
+    const LEDGER_CAP = 4_000_000_000;
+    // Return ledger-aware ceiling: callers check reservedBytes+reserve > free.
+    // With no probe, report LEDGER_CAP as the ceiling so the gate still bites.
+    return LEDGER_CAP;
   } catch {
     return 0;
   }
+}
+
+export function getDiskStats(): { free: number; reserved: number; msuDir: string } {
+  return { free: diskFreeBytes(), reserved: reservedBytes, msuDir: MSU_DIR };
 }
 
 export function sanitizeMsuFilename(kb: string, hint?: string): string {

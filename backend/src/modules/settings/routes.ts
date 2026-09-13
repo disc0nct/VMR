@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import crypto from 'node:crypto';
 import multer from 'multer';
 import { fileURLToPath } from 'node:url';
@@ -209,7 +210,7 @@ settingsRouter.get('/reset-preview', async (_req: any, res: any, next: any) => {
 // GET /agent/packages/:app. This is the on-demand path: nothing is
 // pre-staged; the operator stages an app when first needed (or runs
 // scripts/sync-packages.ps1 -App <name> -Version <ver> on the server).
-const stageUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 150 * 1024 * 1024 } });
+const stageUpload = multer({ storage: multer.diskStorage({ destination: (_req, _file, cb) => { const d = path.join(os.tmpdir(), 'vmr-stage'); try { fs.mkdirSync(d, { recursive: true }); } catch {} cb(null, d); }, filename: (_req, file, cb) => cb(null, `stage-${Date.now()}-${Math.random().toString(36).slice(2,8)}-${file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0,60)}`) }), limits: { fileSize: 150 * 1024 * 1024, files: 1 } });
 const STAGE_APP_RE = /^[a-z0-9._-]{1,64}$/;
 
 function packagesDir(): string {
@@ -233,11 +234,18 @@ settingsRouter.post('/packages/stage', requireRole('SuperAdmin'), stageUpload.si
   const app = String(req.body?.app || '').toLowerCase();
   const version = String(req.body?.version || '').slice(0, 32);
   const file = (req as any).file;
-  if (!STAGE_APP_RE.test(app)) return res.status(400).json({ error: 'app must match [a-z0-9._-], max 64 chars', code: 'VALIDATION' });
-  if (!version.trim()) return res.status(400).json({ error: 'version is required', code: 'VALIDATION' });
-  if (!file?.buffer?.length) return res.status(400).json({ error: 'installer file required (field: installer)', code: 'VALIDATION' });
+  if (!STAGE_APP_RE.test(app)) { try { if (file?.path) fs.unlinkSync(file.path); } catch {} return res.status(400).json({ error: 'app must match [a-z0-9._-], max 64 chars', code: 'VALIDATION' }); }
+  if (!version.trim()) { try { if (file?.path) fs.unlinkSync(file.path); } catch {} return res.status(400).json({ error: 'version is required', code: 'VALIDATION' }); }
+  // Support both disk (path) and memory (buffer) uploads
+  let installerBytes: Buffer | null = null;
+  try {
+    if (file?.buffer?.length) installerBytes = file.buffer;
+    else if (file?.path) installerBytes = fs.readFileSync(file.path);
+  } catch {}
+  if (!installerBytes?.length) { try { if (file?.path) fs.unlinkSync(file.path); } catch {} return res.status(400).json({ error: 'installer file required (field: installer)', code: 'VALIDATION' }); }
   const origExt = path.extname(String(file.originalname || '')).toLowerCase();
   if (!/^\.(msi|exe|msix|msixbundle|nupkg|zip)$/.test(origExt)) {
+    try { if (file?.path) fs.unlinkSync(file.path); } catch {}
     return res.status(400).json({ error: 'installer must be .msi/.exe/.msix/.msixbundle/.nupkg/.zip', code: 'VALIDATION' });
   }
   const dir = packagesDir();
@@ -245,10 +253,19 @@ settingsRouter.post('/packages/stage', requireRole('SuperAdmin'), stageUpload.si
   const fileName = `${app}-${version}${origExt}`;
   // Belt-and-braces: constructed name can never escape (app/version charsets).
   if (fileName.includes('/') || fileName.includes('\\') || fileName.includes('..')) {
+    try { if (file?.path) fs.unlinkSync(file.path); } catch {}
     return res.status(400).json({ error: 'invalid app/version combination', code: 'VALIDATION' });
   }
-  fs.writeFileSync(path.join(dir, fileName), file.buffer);
-  const sha256 = crypto.createHash('sha256').update(file.buffer).digest('hex');
+  // Stream copy (no double-buffer): disk tmp → final dest
+  try {
+    if (file?.path) fs.copyFileSync(file.path, path.join(dir, fileName));
+    else fs.writeFileSync(path.join(dir, fileName), installerBytes);
+  } catch (e: any) {
+    try { if (file?.path) fs.unlinkSync(file.path); } catch {}
+    return res.status(500).json({ error: 'stage write failed: ' + String(e?.message || e).slice(0,120) });
+  }
+  try { if (file?.path) fs.unlinkSync(file.path); } catch {}
+  const sha256 = crypto.createHash('sha256').update(installerBytes).digest('hex');
   let meta: any = {};
   const metaPath = path.join(dir, 'packages-meta.json');
   try { meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')); } catch {}
@@ -259,9 +276,9 @@ settingsRouter.post('/packages/stage', requireRole('SuperAdmin'), stageUpload.si
   fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2));
   try {
     const a: any = await import('../audit/routes.js');
-    await a.appendAudit({ action: 'package.staged', targetType: 'package', targetId: `${app}@${version}`, actorId: req.user?.id, afterJson: { app, version, file: fileName, sizeBytes: file.buffer.length, sha256 } });
+    await a.appendAudit({ action: 'package.staged', targetType: 'package', targetId: `${app}@${version}`, actorId: req.user?.id, afterJson: { app, version, file: fileName, sizeBytes: installerBytes.length, sha256 } });
   } catch {}
-  res.json({ ok: true, app, version, file: fileName, sizeBytes: file.buffer.length, sha256 });
+  res.json({ ok: true, app, version, file: fileName, sizeBytes: installerBytes.length, sha256 });
 });
 
 // Deletes ONLY fleet runtime data (devices + their agents, software, findings,

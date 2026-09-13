@@ -82,7 +82,9 @@ export async function storeEvidence(rec: EvidenceRecord): Promise<{ prePath: str
   await fs.promises.writeFile(postPath, JSON.stringify(rec.postJson, null, 2), 'utf8');
 
   const computedChanged = rec.changed ?? (JSON.stringify(rec.preJson) !== JSON.stringify(rec.postJson) || (rec.preHash || sha256Json(rec.preJson)) !== (rec.postHash || sha256Json(rec.postJson)));
-  const computedVerified = rec.verified ?? (rec.preHash !== rec.postHash);
+  // verified ≠ changed: a diff only proves mutation, not remediation.
+  // Fail-closed: verified=true requires explicit caller attestation AND a signature.
+  const computedVerified = rec.verified === true && !!rec.attestationSig;
   const diff = {
     deviceId: rec.deviceId,
     findingId: rec.findingId,
@@ -102,12 +104,30 @@ export async function storeEvidence(rec: EvidenceRecord): Promise<{ prePath: str
   await fs.promises.writeFile(diffPath, JSON.stringify(diff, null, 2), 'utf8');
 
   // Try MinIO if configured (now installed as @aws-sdk/client-s3 for smooth on-prem S3/MinIO)
+  // Health cached 30s (not per-request probe) + HeadBucket semantics: GET / returns
+  // non-null even on 403/wrong creds, so probe effectiveness requires bucket check.
   if (S3_ENDPOINT) {
     try {
-      // Guard: MinIO may not be running (local sqlite dev) — don't let a hung socket block the response
-      const probe = await fetch(S3_ENDPOINT, { signal: AbortSignal.timeout(1500) }).catch(() => null);
-      if (!probe) {
-        logger.warn({ endpoint: S3_ENDPOINT }, 'S3 unreachable — evidence stored locally only');
+      const now = Date.now();
+      const lastCheck: number = (globalThis as any).__vmrS3LastCheck || 0;
+      let healthy: boolean | null = (globalThis as any).__vmrS3Healthy ?? null;
+      if (now - lastCheck > 30000 || healthy === null) {
+        let ok = false;
+        try {
+          // Prefer HeadBucket when bucket known, else GET with status check (2xx/403 both mean reachable)
+          const probe = await fetch(S3_ENDPOINT, { method: 'HEAD', signal: AbortSignal.timeout(1500) }).catch(() => null) as any;
+          ok = !!probe && (probe.ok || probe.status === 403 || probe.status === 400);
+          if (!ok) {
+            const getProbe: any = await fetch(S3_ENDPOINT, { signal: AbortSignal.timeout(1500) }).catch(() => null);
+            ok = !!getProbe;
+          }
+        } catch { ok = false; }
+        (globalThis as any).__vmrS3LastCheck = now;
+        (globalThis as any).__vmrS3Healthy = ok;
+        healthy = ok;
+      }
+      if (!healthy) {
+        logger.warn({ endpoint: S3_ENDPOINT }, 'S3 unreachable (cached) — evidence stored locally only');
         return { prePath, postPath, attestation: diff.attestationSig };
       }
       const { S3Client, PutObjectCommand }: any = await import('@aws-sdk/client-s3').catch(() => ({ S3Client: null }));

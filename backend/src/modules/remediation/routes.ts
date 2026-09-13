@@ -5,6 +5,7 @@ import { findWindowForDevice } from '../policy/window.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb, isSqliteUrl, parseJsonField } from '../../lib/db.js';
 import { signCommand } from '../../lib/pki.js';
+import { hashPayloadShort } from '../../lib/hash.js';
 import { isVersionLess, compareVersions } from '../../lib/version.js';
 import { pickSoftwareRow, evaluateAbsenceVerification, isLifecycleDetectorFinding, stdoutAssertsFixedVersion } from '../../lib/auto-verify.js';
 import { runPrecheck } from './precheck.js';
@@ -49,7 +50,10 @@ const INVALID_PKG_RE = /^(CVE-|EOL-)/i;
 const createSchema = z.object({
   deviceId: z.string(),
   findingId: z.string().optional(),
-  action: z.enum(['patch_install','pkg_update','software_remove','service_disable','registry_set','firewall_rule','config_hardening','script_run_sandboxed','wua_update','pip_update','npm_update','system_reboot','snapshot_create','self_update']),
+  // Aligned with shared/types.ts (22) × agent allow-list (20): includes agent-valid
+  // ops that previously bypassed this endpoint (run_scan/precheck/postcheck/rollback/uninstall_agent).
+  // posture_audit stays EXCLUDED by design (measurement via PostureAuditRequest, not remediation).
+  action: z.enum(['patch_install','pkg_update','software_remove','service_disable','registry_set','firewall_rule','config_hardening','script_run_sandboxed','wua_update','pip_update','npm_update','system_reboot','snapshot_create','self_update','run_scan','precheck','postcheck','rollback','uninstall_agent','reboot']),
   // NOTE: posture_audit was REMOVED from this enum - posture audits are
   // measurements, not remediations. On-demand audits flow through
   // PostureAuditRequest (posture module) instead of the remediation pipeline.
@@ -93,7 +97,7 @@ const createSchema = z.object({
 });
 
 function hashPayload(params: any): string {
-  return 'sha256:' + crypto.createHash('sha256').update(JSON.stringify(params)).digest('hex').slice(0,16);
+  return hashPayloadShort(params);
 }
 
 // Body type guard for approve/schedule/result/rollback: listed string fields must be
@@ -1535,7 +1539,7 @@ remediationRouter.post('/:id/retry', async (req, res) => {
     return res.status(409).json({ error: 'This task failed as NOT_APPLICABLE (update not applicable to the host build) — retrying the same KB is doomed; pick a build-accurate KB instead', code: 'NOT_APPLICABLE' });
   }
   const params: any = parseJsonField((task as any).paramsJson) || {};
-  const payloadHash = 'sha256:' + crypto.createHash('sha256').update(JSON.stringify(params)).digest('hex').slice(0, 16);
+  const payloadHash = hashPayloadShort(params);
   const signature = signCommand(payloadHash);
   if (where === 'db' && await isDbAvailable()) {
     const isSqlite = isSqliteUrl();

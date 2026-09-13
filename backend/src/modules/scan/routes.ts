@@ -1,9 +1,9 @@
 import { Router } from 'express';
-import crypto from 'node:crypto';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb } from '../../lib/db.js';
 import { signCommand } from '../../lib/pki.js';
 import { capArray } from '../../lib/cap.js';
+import { hashPayloadShort } from '../../lib/hash.js';
 export const scanRouter = Router();
 
 // Fallback when DB not available — real data in Prisma
@@ -91,7 +91,7 @@ scanRouter.post('/trigger', async (req, res) => {
       try {
         const { pushCommands } = await import('../../lib/realtime.js');
         const payload = { action: 'run_scan', deviceId: did, full: !!full };
-        const payloadHash = 'sha256:' + crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex').slice(0,16);
+        const payloadHash = hashPayloadShort(payload);
         const signature = signCommand(payloadHash);
         const delivered = pushCommands(did, [{ id: scan.id, action: 'run_scan', params: { full: !!full }, payloadHash, signature }]);
         // Delivered via long-poll: mark running NOW, else the next heartbeat's
@@ -104,14 +104,14 @@ scanRouter.post('/trigger', async (req, res) => {
     const created: any[] = [];
     for (const did of targets) {
       const payload = { action: 'run_scan', deviceId: did, full: !!full };
-      const payloadHash = 'sha256:' + crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex').slice(0,16);
+      const payloadHash = hashPayloadShort(payload);
       const signature = signCommand(payloadHash);
       created.push({ id: 's_' + Math.random().toString(36).slice(2,6), deviceId: did, status: 'running', startedAt: new Date().toISOString(), full: !!full, payloadHash, signature, finishedAt: null as any, reportHash: null as any });
     }
     scans.push(...created);
     // Cap the fallback store (oldest dropped) — bounded memory during DB outage
     capArray(scans);
-    created.forEach((c: any) => { c.status = 'completed'; c.finishedAt = new Date(Date.now()+2000).toISOString(); c.reportHash = 'sha256:'+crypto.createHash('sha256').update(JSON.stringify({ deviceId: c.deviceId, full: c.full })).digest('hex').slice(0,16); });
+    created.forEach((c: any) => { c.status = 'completed'; c.finishedAt = new Date(Date.now()+2000).toISOString(); c.reportHash = hashPayloadShort({ deviceId: c.deviceId, full: c.full }); });
     return { scans: created, source: 'fallback', fleet, message: `Triggered ${created.length} scan(s). Agents will report on next heartbeat.` };
   });
   if ((data as any)?.missing) return res.status(404).json({ error: 'Unknown device(s)', missing: (data as any).missing });

@@ -31,20 +31,44 @@ export function markAlive(deviceId: string): void {
   if (deviceId) lastSeen.set(deviceId, Date.now());
 }
 
-/** Socket-drop hook: the long-poll connection closed unexpectedly. */
+/** Socket-drop hook: the long-poll connection closed unexpectedly.
+ * Batched to avoid DB write storms on fleet flap: coalesces rapid drops per
+ * device (5s window) and serializes via a queue drained every 2s. */
+const pendingOffline = new Map<string, number>();
+let offlineFlushTimer: any = null;
+function scheduleOfflineFlush(): void {
+  if (offlineFlushTimer) return;
+  offlineFlushTimer = setTimeout(() => {
+    offlineFlushTimer = null;
+    void flushPendingOffline();
+  }, 2000);
+  try { offlineFlushTimer.unref?.(); } catch {}
+}
+async function flushPendingOffline(): Promise<void> {
+  if (pendingOffline.size === 0) return;
+  const batch = [...pendingOffline.entries()];
+  pendingOffline.clear();
+  try {
+    if (!(await isDbAvailable())) return;
+    // Single query for all pending devices
+    const ids = batch.map(([id]) => id);
+    const rows: any[] = await prisma.agent.findMany({ where: { deviceId: { in: ids }, status: { not: 'offline' } }, select: { id: true } });
+    if (rows.length === 0) return;
+    await prisma.agent.updateMany({ where: { id: { in: rows.map(r => r.id) } }, data: { status: 'offline' } });
+  } catch { /* best-effort */ }
+}
 export function markOfflineNow(deviceId: string): void {
   if (!deviceId) return;
   lastSeen.delete(deviceId);
-  // Persist immediately (fire-and-forget): the fleet view reads this.
-  void (async () => {
-    try {
-      if (!(await isDbAvailable())) return;
-      const a = await prisma.agent.findUnique({ where: { deviceId }, select: { id: true, status: true } });
-      if (a && a.status !== 'offline') {
-        await prisma.agent.update({ where: { id: a.id }, data: { status: 'offline' } });
-      }
-    } catch { /* best-effort */ }
-  })();
+  const now = Date.now();
+  const last = pendingOffline.get(deviceId);
+  if (last && now - last < 5000) return; // coalesce flapping socket
+  pendingOffline.set(deviceId, now);
+  // Also publish to Redis for multi-instance visibility (best-effort, no await)
+  try {
+    import('./redis-shared.js').then(m => m.getSharedRedis().then(c => c?.publish?.('vmr:liveness', JSON.stringify({ deviceId, status: 'offline', ts: now }))).catch(() => {}));
+  } catch {}
+  scheduleOfflineFlush();
 }
 
 /**
@@ -62,18 +86,23 @@ export function isLive(deviceId: string, dbLastHeartbeat: Date | string | null |
 
 /**
  * Sweeper tick: flip Agent.status rows whose persisted state disagrees with
- * liveness. Runs every 15s; touches only rows whose state actually changed.
+ * liveness. Runs every 15s; single UPDATE per direction (no N+1).
  */
 export async function sweepLiveness(): Promise<void> {
   try {
     if (!(await isDbAvailable())) return;
-    const agents = await prisma.agent.findMany({ select: { deviceId: true, status: true, lastHeartbeat: true } });
-    for (const a of agents) {
-      const live = isLive(a.deviceId, a.lastHeartbeat);
-      const want = live ? 'active' : 'offline';
-      if (a.status !== want) {
-        await prisma.agent.update({ where: { id: (a as any).id }, data: { status: want } });
-      }
+    const cutoff = new Date(Date.now() - OFFLINE_AFTER_MS);
+    // Devices with recent heartbeat but marked offline → active (one query)
+    // Devices with stale heartbeat but marked active → offline (one query)
+    // Uses lastHeartbeat (indexed-ish) instead of loading full table + per-row update.
+    await prisma.agent.updateMany({ where: { status: 'offline', lastHeartbeat: { gt: cutoff } }, data: { status: 'active' } });
+    await prisma.agent.updateMany({ where: { status: { not: 'offline' }, lastHeartbeat: { lt: cutoff } }, data: { status: 'offline' } });
+    // In-memory registry overrides: devices seen live this process but DB stale (race) → active
+    const now = Date.now();
+    const liveIds: string[] = [];
+    for (const [id, ts] of lastSeen.entries()) if (now - ts < OFFLINE_AFTER_MS) liveIds.push(id);
+    if (liveIds.length > 0 && liveIds.length < 5000) {
+      await prisma.agent.updateMany({ where: { deviceId: { in: liveIds }, status: 'offline' }, data: { status: 'active' } });
     }
   } catch { /* never crash the process over status sweeps */ }
 }

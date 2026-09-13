@@ -39,12 +39,23 @@ import { startTrivyReleaseWatcher } from './worker/trivy-release.js';
 if (process.env.NODE_ENV !== 'test') startTrivyReleaseWatcher();
 
 // Express 4 + async handlers with no asyncHandler wrapper means any missed
-// try/catch rejects a promise the router never sees — Node's default is to
-// crash the process. Log but don't crash; pino-http middleware logs the
-// request context for correlation.
+// try/catch rejects a promise the router never sees. Count + graceful shutdown:
+// drain long-polls, close server, then exit (non-zero) so orchestrators restart
+// cleanly instead of limping with corrupted in-memory state.
+let unhandledCount = 0;
 process.on('unhandledRejection', (reason) => {
-  console.error('[FATAL] unhandled rejection:', reason);
+  unhandledCount++;
+  console.error(`[FATAL] unhandled rejection #${unhandledCount}:`, reason);
+  // Auth/crypto invariant failures must crash fast; others drain gracefully.
+  const msg = String((reason as any)?.message || reason || '');
+  const isCritical = /JWT|vault|pki|Ed25519|CRL|sign/i.test(msg);
+  if (isCritical || unhandledCount >= 5) {
+    console.error('[FATAL] critical unhandled rejection — shutting down for restart');
+    try { (globalThis as any).__vmrServer?.close?.(() => process.exit(1)); } catch {}
+    setTimeout(() => process.exit(1), 3000).unref?.();
+  }
 });
+export function getUnhandledCount(): number { return unhandledCount; }
 
 const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
 
@@ -100,7 +111,7 @@ const agentPath = /^\/api\/v1\/(agents\/[^/]+\/(heartbeat|inventory|result|postu
 const authPath = /^\/api\/v1\/auth\/(login|enroll-token|enroll($|\/))/;
 const PUBLIC_READ = process.env.VMR_PUBLIC_READ === 'true'; // opt-in: GETs require auth unless explicitly enabled
 const WRITE_ROLES = ['SuperAdmin', 'TenantAdmin', 'Analyst', 'Operator']; // Auditor/Viewer = read-only (least privilege)
-const JWT_SECRET_MAIN = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
+// Lazy secret: never capture at import (rotation/test-env safe, prod length-checked via vault helper).
 
 // Shared device-identity decision for agent-scoped endpoints: mTLS fingerprint
 // pin against the enrolled Device.certFingerprint, with a user-JWT fallback
@@ -142,7 +153,8 @@ async function deviceIdentityCheck(req: any, deviceId: string): Promise<'ok' | '
       const h = req.headers.authorization as string | undefined;
       if (h?.startsWith('Bearer ')) {
         try {
-          const decoded: any = jwt.verify(h.slice(7), JWT_SECRET_MAIN, { algorithms: ['HS256'] });
+          const { getJwtSecret } = await import('./lib/vault.js');
+          const decoded: any = jwt.verify(h.slice(7), getJwtSecret(), { algorithms: ['HS256'] });
           // Security fix: the agent-path JWT fallback previously accepted ANY valid
           // user JWT, so a read-only Viewer/Auditor could POST inventory/heartbeat/
           // result data for any device. Restrict to the write-privilege set
@@ -293,8 +305,9 @@ if (process.env.NODE_ENV === 'production' && !(TLS_KEY && TLS_CERT && fs.existsS
   process.exit(1);
 }
 // Captured from the listen() call below so SIGINT/SIGTERM can drain connections
-// before process exit (graceful shutdown).
+// before process exit (graceful shutdown). Also exposed for unhandledRejection handler.
 let server: any = null;
+(globalThis as any).__vmrServer = { close: (cb: any) => { try { return server?.close(cb) ?? cb?.(); } catch { try { cb?.(); } catch {} } } };
 if (process.env.NODE_ENV !== 'test') {
   if (TLS_KEY && TLS_CERT && fs.existsSync(TLS_KEY) && fs.existsSync(TLS_CERT)) {
     server = https.createServer(

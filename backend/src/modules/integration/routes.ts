@@ -339,6 +339,9 @@ integrationRouter.post('/n8n/test', async (req, res) => {
       return res.status(400).json({ error: 'WEBHOOK_SECRET not configured (required in production for n8n HMAC signing)' });
     }
     const secret = envWhSecret || 'dev_webhook_secret';
+    if (!envWhSecret && process.env.NODE_ENV !== 'production' && !url.includes('.local') && !url.includes('example.com') && !url.includes('hook-test')) {
+      try { console.warn('[webhook] signing real URL with dev default secret — set WEBHOOK_SECRET for any non-local target'); } catch {}
+    }
     const sig = 'sha256=' + crypto.createHmac('sha256', secret).update(payload).digest('hex');
     let delivered = false, status = 0;
     try {

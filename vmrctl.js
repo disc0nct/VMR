@@ -19,15 +19,22 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const API = process.env.VMR_API_URL || 'http://localhost:3001/api/v1';
-const TOKEN_FILE = path.join(process.cwd(), '.vmr-token');
+const TOKEN_FILE = process.env.VMR_TOKEN_FILE || path.join(process.cwd(), '.vmr-token');
 
 function token() { return process.env.VMR_TOKEN || (fs.existsSync(TOKEN_FILE) ? fs.readFileSync(TOKEN_FILE, 'utf8').trim() : ''); }
 function headers() { const t = token(); return { 'Content-Type': 'application/json', ...(t ? { Authorization: `Bearer ${t}` } : {}) }; }
 async function req(method, p, body) {
-  const r = await fetch(`${API}${p}`, { method, headers: headers(), body: body ? JSON.stringify(body) : undefined });
-  const j = await r.json().catch(() => ({}));
-  if (!r.ok) { console.error(`✗ ${r.status}:`, JSON.stringify(j.error || j).slice(0, 300)); process.exit(1); }
-  return j;
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), 15000);
+  try {
+    const r = await fetch(`${API}${p}`, { method, headers: headers(), body: body ? JSON.stringify(body) : undefined, signal: ctrl.signal });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) { console.error(`✗ ${r.status}:`, JSON.stringify(j.error || j).slice(0, 300)); process.exit(1); }
+    return j;
+  } catch (e) {
+    if (e.name === 'AbortError') { console.error('✗ request timed out after 15s:', method, p); process.exit(1); }
+    throw e;
+  } finally { clearTimeout(t); }
 }
 const j = (o) => JSON.stringify(o, null, 2);
 
@@ -37,14 +44,22 @@ async function main() {
     case 'login': {
       // --json prints the raw login response (token included) for scripting:
       //   node vmrctl.js login admin@vmr.local 'Admin123!' --json | jq -r .token
+      // SECURITY: --json echoes the bearer token to stdout/shell history. Prefer
+      // VMR_TOKEN env or .vmr-token file (0600) for scripting.
       const jsonMode = args.includes('--json');
       const creds = args.filter(a => a !== '--json');
-      const r = await fetch(`${API}/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email: creds[0], password: creds[1] }) });
-      const d = await r.json();
+      const ctrl = new AbortController();
+      const to = setTimeout(() => ctrl.abort(), 15000);
+      let r, d;
+      try {
+        r = await fetch(`${API}/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email: creds[0], password: creds[1] }), signal: ctrl.signal });
+        d = await r.json();
+      } finally { clearTimeout(to); }
       if (!r.ok) { console.error('✗ login failed:', d.error); process.exit(1); }
-      fs.writeFileSync(TOKEN_FILE, d.token);
-      if (jsonMode) console.log(j(d));
-      else console.log(`✓ logged in as ${d.user.email} (${d.user.role}) — token saved to ${TOKEN_FILE}`);
+      fs.writeFileSync(TOKEN_FILE, d.token, { mode: 0o600 });
+      try { fs.chmodSync(TOKEN_FILE, 0o600); } catch {}
+      if (jsonMode) { console.error('! warning: token printed to stdout — prefer VMR_TOKEN env'); console.log(j(d)); }
+      else console.log(`✓ logged in as ${d.user.email} (${d.user.role}) — token saved to ${TOKEN_FILE} (0600)`);
       break;
     }
     case 'status': {
@@ -71,11 +86,14 @@ async function main() {
     }
     case 'enroll-token': {
       const d = await req('POST', '/auth/enroll-token', { tenantId: 't_default' });
-      console.log(`Enrollment token (15m):\n${d.enrollToken}`);
-      console.log(`\nAgent install one-liner (Windows admin):`);
-      console.log(`  powershell -ExecutionPolicy Bypass -Command "iwr -Uri ${API.replace('/api/v1','')}/api/v1/agent/install.ps1?token=${d.enrollToken} -OutFile install.ps1; .\\install.ps1"`);
-      console.log(`\nLinux:`);
-      console.log(`  curl -s ${API.replace('/api/v1','')}/api/v1/agent/install.sh?token=${d.enrollToken} | sudo bash`);
+      console.log(`Enrollment token (15m, single-use recommended):`);
+      console.log(d.enrollToken);
+      console.log(`\nAgent enroll (token via env/file, NOT URL — URLs leak to shell history/proxy logs):`);
+      console.log(`  $env:VMR_ENROLL_TOKEN='${d.enrollToken.slice(0,12)}…'`);
+      console.log(`  Windows: $env:VMR_ENROLL_TOKEN='<token>'; .\\vmr-agent -server ${API.replace('/api/v1','')} -tokenEnv VMR_ENROLL_TOKEN`);
+      console.log(`  Linux:   VMR_ENROLL_TOKEN='<token>' ./vmr-agent -server ${API.replace('/api/v1','')} -tokenEnv VMR_ENROLL_TOKEN`);
+      console.log(`\nLegacy URL one-liners (avoid — token in process list/history):`);
+      console.log(`  powershell -ExecutionPolicy Bypass -Command "iwr -Uri ${API.replace('/api/v1','')}/api/v1/agent/install.ps1 -Headers @{Authorization='Bearer <token>'} -OutFile install.ps1; .\\install.ps1"`);
       break;
     }
     case 'scan': {
@@ -87,7 +105,12 @@ async function main() {
       const f = await req('GET', `/findings/${args[1]}`);
       const finding = f.finding;
       const isKb = (finding.vulnerability.fixedVersion || '').startsWith('KB');
-      const d = await req('POST', '/remediations', { deviceId: args[0], findingId: args[1], action: isKb ? 'patch_install' : 'pkg_update', params: { pkg: finding.evidenceJson?.software?.name || finding.vulnerability.cveId, targetVersion: finding.vulnerability.fixedVersion || 'latest', cve: finding.vulnerability.cveId } });
+      const pkgName = finding.evidenceJson?.software?.name;
+      if (!isKb && (!pkgName || /^CVE-/i.test(pkgName) || /^EOL-/i.test(pkgName))) {
+        console.error('✗ cannot remediate: finding has no package name (evidenceJson.software.name missing). Inspect finding evidence and pass explicit pkg via API.');
+        process.exit(1);
+      }
+      const d = await req('POST', '/remediations', { deviceId: args[0], findingId: args[1], action: isKb ? 'patch_install' : 'pkg_update', params: isKb ? { kb: finding.vulnerability.fixedVersion, cve: finding.vulnerability.cveId } : { pkg: pkgName, targetVersion: finding.vulnerability.fixedVersion || 'latest', cve: finding.vulnerability.cveId } });
       console.log(`✓ task ${d.task.id} (${d.task.status}) — Ed25519 signed; approve with: node vmrctl.js approve ${d.task.id}`);
       break;
     }
