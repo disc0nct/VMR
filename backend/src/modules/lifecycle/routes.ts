@@ -5,6 +5,13 @@ import { withDb, parseJsonField } from '../../lib/db.js';
 import { appendAudit } from '../audit/routes.js';
 import { resolveIdentity, evaluateWindowsOs, DETECTOR_ALIAS } from '../../lib/lifecycle-sync.js';
 import { lookupKbsCached } from '../intel/kb-lookup.js';
+import multer from 'multer';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { getFetchStatus, startFetchJob, ingestMsu } from '../../lib/msu-fetch.js';
+import { isAllowedMsuUrl } from '../../lib/msu-egress.js';
 // Side-effect: weekly endoflife.date refresh cron (module-level timers, skipped in test)
 import '../../worker/lifecycle-feed.js';
 
@@ -30,6 +37,9 @@ lifecycleRouter.get(
         { path: 'exceptions', method: 'POST', description: 'Create a per-device EOL exception (Operator+)' },
         { path: 'exceptions/:id/approve', method: 'POST', description: 'Second-human quorum approval (Operator+)' },
         { path: 'evaluate/:deviceId', method: 'POST', description: 'Manual Windows-OS lifecycle evaluation (Operator+)' },
+        { path: 'kb-fetch/:kb', method: 'POST', description: 'Fetch a missing MSU from Microsoft (Operator+; 202 accepted, poll GET)' },
+        { path: 'kb-fetch/:kb', method: 'GET', description: 'Poll MSU fetch status (Operator+)' },
+        { path: 'msu-upload', method: 'POST', description: "Air-gap MSU upload, field 'msu' + optional 'kb' (Operator+, 2 GB cap)" },
       ],
     });
   }
@@ -471,3 +481,71 @@ lifecycleRouter.post(
     res.json(r);
   }
 );
+
+// --- MSU auto-fetch + air-gap upload (Operator+) ---
+// Disk-streamed everywhere: downloads stream to .part files, uploads land
+// via multer diskStorage — a 1.5 GB MSU must never sit in a Node buffer.
+
+const msuUpload = multer({
+  storage: multer.diskStorage({
+    // os.tmpdir: portable (/tmp on prod Alpine, %TEMP% on Windows dev —
+    // a hardcoded /tmp would land on the drive root under Windows).
+    destination: (_req, _file, cb) => { const d = path.join(os.tmpdir(), 'vmr-msu-upload'); fs.mkdirSync(d, { recursive: true }); cb(null, d); },
+    filename: (_req, file, cb) => cb(null, `${Date.now()}-${String(file.originalname).split(/[\\/]/).pop()!.replace(/[^a-zA-Z0-9._-]/g, '_')}.part`),
+  }),
+  limits: { fileSize: 2_000_000_000 },
+});
+
+// POST /kb-fetch/:kb — start (202) or attach to running job (200). Operator+.
+lifecycleRouter.post('/kb-fetch/:kb', authRequired, requireRole(...WRITE_ROLES), async (req, res) => {
+  const user = (req as any).user;
+  const kb = String(req.params.kb || '').replace(/^kb/i, '').replace(/\D/g, '');
+  if (!kb) return res.status(400).json({ error: 'KB number required' });
+  const { downloadUrl, cveId } = req.body ?? {};
+  if (downloadUrl && !isAllowedMsuUrl(String(downloadUrl))) {
+    return res.status(400).json({ error: 'downloadUrl is not on the Microsoft CDN allowlist' });
+  }
+  const current = getFetchStatus(kb);
+  if (current.status === 'downloading' || current.status === 'verifying') return res.status(200).json(current);
+  await appendAudit({ action: 'lifecycle.msu_fetch_started', targetType: 'msu', targetId: kb, actorId: user.id, afterJson: { cveId: cveId ?? null, downloadUrl: downloadUrl ?? null } });
+  // NOTE: resolves the Task-3 REVIEW NOTE — pass cveId through so the MSRC
+  // preferred step works; startFetchJob signature: (kb, { cveId?, downloadUrl?, events? }).
+  const snap = await startFetchJob(kb, {
+    cveId: cveId ? String(cveId) : undefined,
+    downloadUrl: downloadUrl ? String(downloadUrl) : undefined,
+    events: { onDone: (s) => appendAudit({ action: s.status === 'ready' ? 'lifecycle.msu_fetch_ready' : 'lifecycle.msu_fetch_failed', targetType: 'msu', targetId: kb, actorId: user.id, afterJson: { file: (s as any).file ?? null, sha256: (s as any).sha256 ?? null, error: s.error } }).catch(() => {}) },
+  });
+  res.status(202).json(snap);
+});
+
+// GET /kb-fetch/:kb — poll. Same role gate (don't leak fetch state to viewers).
+lifecycleRouter.get('/kb-fetch/:kb', authRequired, requireRole(...WRITE_ROLES), async (req, res) => {
+  res.json(getFetchStatus(String(req.params.kb || '')));
+});
+
+// POST /msu-upload — air-gap path. Field 'msu', optional text field 'kb'.
+lifecycleRouter.post('/msu-upload', authRequired, requireRole(...WRITE_ROLES), (req, res) => {
+  msuUpload.single('msu')(req, res, async (err: any) => {
+    const user = (req as any).user;
+    if (err?.code === 'LIMIT_FILE_SIZE') return res.status(413).json({ error: 'MSU exceeds the 2 GB upload cap' });
+    if (err) return res.status(400).json({ error: String(err.message || err).slice(0, 300) });
+    const f = (req as any).file;
+    if (!f) return res.status(400).json({ error: "field 'msu' required" });
+    try {
+      const kb = String((req as any).body?.kb || f.originalname || '').replace(/^kb/i, '').replace(/\D/g, '');
+      if (!kb) { fs.unlinkSync(f.path); return res.status(400).json({ error: 'KB number required (kb field or filename)' }); }
+      const sha256 = await new Promise<string>((resolve, reject) => {
+        const h = crypto.createHash('sha256');
+        fs.createReadStream(f.path).on('data', (c) => h.update(c as Buffer)).on('end', () => resolve(h.digest('hex'))).on('error', reject);
+      });
+      const out = await ingestMsu({ kb, tmpFile: f.path, sha256, filename: String(f.originalname || '') });
+      await appendAudit({ action: 'lifecycle.msu_uploaded', targetType: 'msu', targetId: kb, actorId: user.id, afterJson: out });
+      res.status(201).json({ kb, ...out });
+    } catch (e: any) {
+      try { fs.unlinkSync(f.path); } catch { /* already moved/indexed or gone */ }
+      const msg = String(e?.message || e);
+      if (/verif/i.test(msg)) return res.status(422).json({ error: msg.slice(0, 500) });
+      res.status(400).json({ error: msg.slice(0, 500) });
+    }
+  });
+});
