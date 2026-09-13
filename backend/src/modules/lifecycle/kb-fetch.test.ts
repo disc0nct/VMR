@@ -22,6 +22,12 @@ describe('kb-fetch', () => {
       .set('Authorization', bearer('Operator')).send({ downloadUrl: 'https://evil.com/x.msu' });
     expect(res.status).toBe(400);
   });
+  it('POST rejects catalog search-page links: only direct .msu files are downloadable', async () => {
+    const res = await request(app).post('/api/v1/lifecycle/kb-fetch/5052006')
+      .set('Authorization', bearer('Operator')).send({ downloadUrl: 'https://catalog.update.microsoft.com/v7/site/Search.aspx?q=KB5052006' });
+    expect(res.status).toBe(400);
+    expect(String(res.body?.error || '')).toMatch(/direct .msu/i);
+  });
   it('Viewer cannot start fetches', async () => {
     const res = await request(app).post('/api/v1/lifecycle/kb-fetch/5034123').set('Authorization', bearer('Viewer'));
     expect(res.status).toBe(403);

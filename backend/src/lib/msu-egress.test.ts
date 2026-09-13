@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { isAllowedMsuUrl, buildDispatcher } from './msu-egress.js';
+import { isAllowedMsuUrl, isDirectMsuFileUrl, buildDispatcher } from './msu-egress.js';
 
 describe('isAllowedMsuUrl', () => {
   it('allows Microsoft CDN hosts', () => {
@@ -12,6 +12,22 @@ describe('isAllowedMsuUrl', () => {
     expect(isAllowedMsuUrl('https://download.windowsupdate.com.evil.com/x.msu')).toBe(false);
     expect(isAllowedMsuUrl('http://download.windowsupdate.com/x.msu')).toBe(false);
     expect(isAllowedMsuUrl('not a url')).toBe(false);
+  });
+});
+
+describe('isDirectMsuFileUrl', () => {
+  it('accepts direct .msu file links on the CDN (query strings ignored)', () => {
+    expect(isDirectMsuFileUrl('https://download.windowsupdate.com/d/msdownload/update/software/secu/2024/01/windows11.0-kb5034123-x64_abc.msu')).toBe(true);
+    expect(isDirectMsuFileUrl('https://msdl.microsoft.com/download/symbols/x.MSU')).toBe(true);
+    expect(isDirectMsuFileUrl('https://download.microsoft.com/download/x/y.msu?dl=1')).toBe(true);
+  });
+  it('rejects catalog search/dialog pages: MSRC links are not files', () => {
+    // 113/113 sampled MSRC downloadUrls are Search.aspx links — feeding one
+    // to the downloader would fetch HTML, so the gate must refuse them.
+    expect(isDirectMsuFileUrl('https://catalog.update.microsoft.com/v7/site/Search.aspx?q=KB5052006')).toBe(false);
+    expect(isDirectMsuFileUrl('https://catalog.update.microsoft.com/DownloadDialog.aspx')).toBe(false);
+    expect(isDirectMsuFileUrl('https://evil.com/x.msu')).toBe(false);
+    expect(isDirectMsuFileUrl('http://download.windowsupdate.com/x.msu')).toBe(false);
   });
 });
 

@@ -3,7 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { isAllowedMsuUrl, buildDispatcher, scrapeCatalogCdnUrl } from './msu-egress.js';
+import { isAllowedMsuUrl, isDirectMsuFileUrl, buildDispatcher, scrapeCatalogCdnUrl } from './msu-egress.js';
 import { loadMsuCatalog, saveMsuCatalogAtomic } from '../modules/agent/routes.js';
 
 // backend/src/lib/msu-fetch.ts -> ../../../agent/dist == <repo>/agent/dist
@@ -99,21 +99,28 @@ export function verifyMsuSignature(
 export interface IngestEvents { onDone?: (snap: FetchJobSnapshot) => void; }
 
 async function streamToFileWithHash(url: string, destPart: string, signal: AbortSignal, onBytes: (n: number, total: number | null) => void): Promise<string> {
-  // Redirects re-validated hop-by-hop (R2): fetch follows them internally,
-  // so pre-resolve the final URL with manual redirect walking first.
+  // Redirects re-validated hop-by-hop (R2): redirect:'manual' EVERYWHERE —
+  // the default follow mode would silently chase a 302 off the allowlist and
+  // download attacker bytes (the pre-walk alone cannot see them). A 200 ends
+  // the walk and its body IS the download (downloaded once, never twice);
+  // anything unsigned fails closed later at Authenticode verify.
+  if (!isAllowedMsuUrl(url)) throw new Error('resolved URL is not on the Microsoft CDN allowlist');
   let current = url;
-  for (let hop = 0; hop < 5; hop++) {
-    const head = await fetch(current, { method: 'GET', headers: { 'User-Agent': 'VMR-intel/0.1', Range: 'bytes=0-0' }, signal, dispatcher: buildDispatcher() } as any);
-    const loc = head.headers.get('location');
-    if (head.status >= 300 && head.status < 400 && loc) {
-      current = new URL(loc, current).toString();
-      if (!isAllowedMsuUrl(current)) throw new Error(`redirect leaves Microsoft CDN allowlist: ${new URL(current).hostname}`);
+  let res: Response;
+  for (let hop = 0; ; hop++) {
+    const next: Response = await fetch(current, { headers: { 'User-Agent': 'VMR-intel/0.1' }, signal, dispatcher: buildDispatcher(), redirect: 'manual' } as any);
+    const loc = next.headers.get('location');
+    if (next.status >= 300 && next.status < 400 && loc) {
+      const hopUrl = new URL(loc, current).toString();
+      await next.body?.cancel().catch(() => {});
+      if (hop >= 9) throw new Error('too many redirects resolving MSU download');
+      if (!isAllowedMsuUrl(hopUrl)) throw new Error(`redirect leaves Microsoft CDN allowlist: ${new URL(hopUrl).hostname}`);
+      current = hopUrl;
       continue;
     }
+    res = next;
     break;
   }
-  if (!isAllowedMsuUrl(current)) throw new Error('resolved URL is not on the Microsoft CDN allowlist');
-  const res = await fetch(current, { headers: { 'User-Agent': 'VMR-intel/0.1' }, signal, dispatcher: buildDispatcher() } as any);
   if (!res.ok || !res.body) throw new Error(`download failed: HTTP ${res.status}`);
   const total = res.headers.get('content-length') ? Number(res.headers.get('content-length')) : null;
   const reserve = total && Number.isFinite(total) ? total : UNKNOWN_SIZE_RESERVE;
@@ -190,8 +197,8 @@ export function startFetchJob(kb: string, opts: StartFetchOpts = {}): Promise<Fe
     const snap: FetchJobSnapshot = { kb: digits, status: 'error', percent: null, bytes: 0, totalBytes: null, error: 'fetch pool full (2 concurrent) — try again shortly' };
     return Promise.resolve(snap);
   }
-  if (opts.downloadUrl && !isAllowedMsuUrl(opts.downloadUrl)) {
-    return Promise.resolve({ kb: digits, status: 'error', percent: null, bytes: 0, totalBytes: null, error: 'downloadUrl is not on the Microsoft CDN allowlist' } as FetchJobSnapshot);
+  if (opts.downloadUrl && !isDirectMsuFileUrl(opts.downloadUrl)) {
+    return Promise.resolve({ kb: digits, status: 'error', percent: null, bytes: 0, totalBytes: null, error: 'downloadUrl must be a direct https .msu file link on the Microsoft CDN allowlist (catalog search-page links are not downloadable files)' } as FetchJobSnapshot);
   }
   const controller = new AbortController();
   const job = { kb: digits, status: 'downloading', percent: null, bytes: 0, totalBytes: null, error: null, controller, done: null as any } as Job;
@@ -218,7 +225,10 @@ async function runFetch(job: Job, opts: StartFetchOpts): Promise<FetchJobSnapsho
         const { lookupKbsCached } = await import('../modules/intel/kb-lookup.js');
         const kbl = await lookupKbsCached(String(opts.cveId)).catch(() => null);
         const art = kbl?.articles?.find((a) => a.kb === job.kb && a.downloadUrl);
-        if (art?.downloadUrl && isAllowedMsuUrl(art.downloadUrl)) url = art.downloadUrl;
+        // MSRC downloadUrls are catalog SEARCH page links in practice, not
+        // files — only a direct .msu link is usable; anything else falls
+        // through to override/scrape instead of downloading HTML.
+        if (art?.downloadUrl && isDirectMsuFileUrl(art.downloadUrl)) url = art.downloadUrl;
       } catch { /* MSRC unreachable — fall through to override/scrape */ }
     }
     if (!url && opts.downloadUrl) url = opts.downloadUrl;

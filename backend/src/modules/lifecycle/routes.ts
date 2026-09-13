@@ -11,7 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { getFetchStatus, startFetchJob, ingestMsu } from '../../lib/msu-fetch.js';
-import { isAllowedMsuUrl } from '../../lib/msu-egress.js';
+import { isDirectMsuFileUrl } from '../../lib/msu-egress.js';
 // Side-effect: weekly endoflife.date refresh cron (module-level timers, skipped in test)
 import '../../worker/lifecycle-feed.js';
 
@@ -486,6 +486,10 @@ lifecycleRouter.post(
 // Disk-streamed everywhere: downloads stream to .part files, uploads land
 // via multer diskStorage — a 1.5 GB MSU must never sit in a Node buffer.
 
+// 2 GB hard cap for air-gap MSU uploads (multer aborts → 413). Exported so
+// the integration suite pins the contract value alongside the live 413 test.
+export const MSU_UPLOAD_LIMIT_BYTES = 2_000_000_000;
+
 const msuUpload = multer({
   storage: multer.diskStorage({
     // os.tmpdir: portable (/tmp on prod Alpine, %TEMP% on Windows dev —
@@ -493,7 +497,7 @@ const msuUpload = multer({
     destination: (_req, _file, cb) => { const d = path.join(os.tmpdir(), 'vmr-msu-upload'); fs.mkdirSync(d, { recursive: true }); cb(null, d); },
     filename: (_req, file, cb) => cb(null, `${Date.now()}-${String(file.originalname).split(/[\\/]/).pop()!.replace(/[^a-zA-Z0-9._-]/g, '_')}.part`),
   }),
-  limits: { fileSize: 2_000_000_000 },
+  limits: { fileSize: MSU_UPLOAD_LIMIT_BYTES },
 });
 
 // POST /kb-fetch/:kb — start (202) or attach to running job (200). Operator+.
@@ -502,8 +506,8 @@ lifecycleRouter.post('/kb-fetch/:kb', authRequired, requireRole(...WRITE_ROLES),
   const kb = String(req.params.kb || '').replace(/^kb/i, '').replace(/\D/g, '');
   if (!kb) return res.status(400).json({ error: 'KB number required' });
   const { downloadUrl, cveId } = req.body ?? {};
-  if (downloadUrl && !isAllowedMsuUrl(String(downloadUrl))) {
-    return res.status(400).json({ error: 'downloadUrl is not on the Microsoft CDN allowlist' });
+  if (downloadUrl && !isDirectMsuFileUrl(String(downloadUrl))) {
+    return res.status(400).json({ error: 'paste the direct .msu file link from the catalog download dialog (https .msu on a Microsoft CDN host) — catalog search-page links are not downloadable files' });
   }
   const current = getFetchStatus(kb);
   if (current.status === 'downloading' || current.status === 'verifying') return res.status(200).json(current);
