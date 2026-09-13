@@ -150,41 +150,85 @@ export function rankKbsForDevice(
   // majority of managed fleet devices are workstations; a mis-ranked server
   // KB simply fails "not applicable" while a client KB on a server would too).
   const isServerDevice = /server/.test(osVer) || /server/.test(devOs);
+  // Host generation: a bare build number >= 22000 is Windows 11 even when the
+  // inventory OS string just says "Windows". hostKnownWindows gates the
+  // Win11-row demotion so it also applies when the inventory is too vague to
+  // prove Win10 (e.g. missing build) — a Windows host that isn't Win11 still
+  // can't install Win11 packages.
+  const hostKnownWindows = /windows/.test(osVer) || /windows/.test(devOs);
+  const hostIsWin11 = hostKnownWindows && (/windows 11/.test(osVer) || /windows 11/.test(devOs) || Number(build) >= 22000);
+  const isArmHost = arch.includes("arm");
+  const isX64Host = wantX64 && !isArmHost;
+
+  // Hard mismatch: returns true when the product can NEVER install on this
+  // host. Hard mismatches score -200 (match "other", hidden by default but
+  // one toggle away) instead of leaking into "family" via partial bonuses.
+  // Previously Win11/Server/wrong-release/x86 rows all showed by default on
+  // a Win10 host (e.g. 9 of 17 "compatible" for a 1507 host) — the modal's
+  // primary list must hold only deployable candidates.
+  const hardMismatch = (p: string): boolean => {
+    const isServerProduct = /server/.test(p);
+    const isWin11Product = /windows 11/.test(p);
+    const isWin10Product = /windows 10/.test(p);
+    const isExplicitClientProduct = /windows (10|11|7|8|vista|xp)|windows rt/.test(p);
+    // OS generation: Win11 packages never apply to a Windows host that isn't
+    // Win11, and vice versa.
+    if (hostKnownWindows && !hostIsWin11 && isWin11Product) return true;
+    if (hostIsWin11 && isWin10Product) return true;
+    // Server/client edition: explicit cross-edition rows never apply.
+    // (Unattributed products keep soft scoring — without a signal we can't judge.)
+    if (!isServerDevice && isServerProduct) return true;
+    if (isServerDevice && !isServerProduct && isExplicitClientProduct) return true;
+    // Release inside the generation (only when the host build maps to a known
+    // release — otherwise we can't judge and keep soft scoring).
+    if (win10Release) {
+      // Case-insensitive: products are lowercased but release keys ("22H2")
+      // are not — a case-sensitive match silently never fires (latent bug:
+      // the old +60 release bonus below never applied to versioned rows).
+      const relEsc = win10Release.replace(/[.+*]/g, "\\$&");
+      const namesThisRelease = new RegExp(`version ${relEsc}\\b`, "i").test(p);
+      const namesAnyRelease = /version \d{2}h\d|version \d{4}/.test(p);
+      if (namesAnyRelease && !namesThisRelease) return true;
+      // Bare "Windows 10/11 for ..." products are the Gold release (1507 /
+      // 21H2 respectively) — wrong on any other known release.
+      if (!namesAnyRelease) {
+        if (/windows 10 for/.test(p) && win10Release !== "1507") return true;
+        if (hostIsWin11 && /windows 11 for/.test(p) && win10Release !== "21H2") return true;
+      }
+    }
+    // Architecture: an explicitly foreign-arch package never installs.
+    if (isX64Host && /arm|itanium/.test(p)) return true;
+    if (isX64Host && /x86|32-bit/.test(p) && !/x64|64-bit/.test(p)) return true;
+    if (wantX86 && /x64/.test(p)) return true;
+    if (isArmHost && /x64-based/.test(p) && !/arm/.test(p)) return true;
+    return false;
+  };
 
   const scoreOf = (a: KbArticle): number => {
     const p = String(a.product || "").toLowerCase();
     if (!p) return 0;
+    if (hardMismatch(p)) return -200;
     const isServerProduct = /server/.test(p);
-    // Server/client mismatch is a strong penalty, not a hard reject — the
-    // operator can still see it below the fold.
     let s = 0;
     if (isServerDevice && isServerProduct) s += 20;
-    if (isServerDevice && !isServerProduct) s -= 60;
-    if (!isServerDevice && isServerProduct) s -= 60;
     // Family match dominates: KBs for another Windows generation are noise.
     if (win7Family && /windows 7|server 2008 r2/.test(p)) s += 100;
     if (win10Family && /windows 10|windows 11|server 201[69]|server 2022/.test(p)) s += 100;
     if (!win7Family && !win10Family && /windows (vista|xp)/.test(p)) s -= 40;
     // Release match inside the family (e.g. "Version 1607" == 1607). The bare
-    // "Windows 10 for x64-based Systems" product IS release 1507/Gold — exact
-    // release beats any other same-family product. A same-family KB for a
-    // DIFFERENT release (22H2 patch on a 1507 host) scores family-level only —
-    // it will never apply, so it must not badge as "recommended".
+    // "Windows 10 for x64-based Systems" product IS release 1507/Gold (and
+    // bare "Windows 11 for ..." IS 21H2) — exact release makes "recommended".
     if (win10Release) {
       const relEsc = win10Release.replace(/[.+*]/g, "\\$&");
-      if (new RegExp(`version ${relEsc}\\b`).test(p)) s += 60;
+      if (new RegExp(`version ${relEsc}\\b`, "i").test(p)) s += 60;
       if (win10Release === "1507" && /windows 10 for/.test(p) && !/version \d/.test(p)) s += 60;
-      // Demote other Win10/11 releases explicitly (22H2/23H2/... patches).
-      if (!new RegExp(`version ${relEsc}\\b`).test(p) && /version \d{2}h\d|version \d{4}/.test(p) && /windows (10|11)/.test(p)) s -= 30;
+      if (hostIsWin11 && win10Release === "21H2" && /windows 11 for/.test(p) && !/version \d/.test(p)) s += 60;
     }
     // Service-pack hint.
     if (/service pack 1|sp1/.test(p) && (win7Family || build === "7601")) s += 10;
     // Arch match: a 64-bit host should not install the x86 package.
     if (wantX64 && /x64|64-bit/.test(p)) s += 50;
     if (wantX86 && /x86|32-bit/.test(p) && !/64/.test(p)) s += 50;
-    // Penalize products that clearly disagree with the arch.
-    if (wantX64 && /itanium|arm/.test(p)) s -= 40;
-    if (wantX64 && /32-bit/.test(p) && !/64/.test(p)) s -= 30;
     return s;
   };
 
