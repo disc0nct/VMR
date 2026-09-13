@@ -374,6 +374,7 @@ export default function FindingsPage() {
   const [kbFetch, setKbFetch] = useState<Record<string, { status: string; percent: number | null; bytes: number; error: string | null }>>({});
   const [kbShowUpload, setKbShowUpload] = useState<Record<string, boolean>>({});
   const [kbUploadMsg, setKbUploadMsg] = useState<Record<string, string | null>>({});
+  const [kbDragOver, setKbDragOver] = useState<Record<string, boolean>>({});
   const kbPollers = useRef<Record<string, ReturnType<typeof setInterval>>>({});
 
   // Auto-lookup the KB for the CVE the moment the prompt opens — the
@@ -410,6 +411,7 @@ export default function FindingsPage() {
     setKbFetch({});
     setKbShowUpload({});
     setKbUploadMsg({});
+    setKbDragOver({});
     refreshKbLookup();
   }, [kbPrompt, refreshKbLookup]);
 
@@ -2038,7 +2040,11 @@ export default function FindingsPage() {
                                   {(st?.status === "downloading" || st?.status === "verifying") && (
                                     <span className="inline-flex items-center gap-1.5 text-text-secondary">
                                       <Spinner size="sm" />
-                                      {st.status === "verifying" ? "Verifying signature…" : st.percent != null ? `${st.percent}%` : "Downloading…"}
+                                      {st.status === "verifying"
+                                        ? "Verifying SHA256 checksum & indexing catalog…"
+                                        : st.percent != null
+                                          ? `Downloading KB${kb} from Microsoft Catalog… (${st.percent}%)`
+                                          : `Downloading KB${kb} from Microsoft Catalog…`}
                                       {st.bytes > 0 && <span className="text-text-muted">({(st.bytes / 1048576).toFixed(1)} MB)</span>}
                                     </span>
                                   )}
@@ -2051,7 +2057,7 @@ export default function FindingsPage() {
                                     <span className="inline-flex items-center gap-1.5 text-text-secondary"><Spinner size="sm" />Uploading…</span>
                                   )}
                                   {st?.status === "ready" && (
-                                    <span className="text-emerald-600 dark:text-emerald-400">✓ MSU cached — refreshing catalog…</span>
+                                    <span className="text-emerald-600 dark:text-emerald-400">Ready for dispatch ✓</span>
                                   )}
                                   {st?.status === "error" && st.error && (
                                     <span className="text-vermilion normal-case">{st.error}</span>
@@ -2063,17 +2069,43 @@ export default function FindingsPage() {
                                   )}
                                 </div>
                                 {showUpload && (!st || st.status === "idle" || st.status === "error") && (
-                                  <div className="flex items-center gap-2 normal-case">
-                                    <input
-                                      type="file"
-                                      accept=".msu"
-                                      className="max-w-full text-text-secondary file:mr-2 file:rounded file:border file:border-[var(--border-default)] file:bg-transparent file:px-2 file:py-0.5 file:text-text-primary"
-                                      onChange={(e) => {
-                                        const f = e.target.files?.[0];
-                                        e.target.value = "";
-                                        if (f) uploadKbMsu(kb, f);
+                                  <div className="normal-case">
+                                    <div
+                                      role="button"
+                                      tabIndex={0}
+                                      aria-label={`Drop the KB${kb} .msu file here, or activate to browse`}
+                                      className={`flex items-center justify-center gap-2 rounded-md border border-dashed px-3 py-2.5 text-text-secondary transition-colors ${kbDragOver[kb] ? "border-accent bg-accent/10 text-text-primary" : "border-[var(--border-default)] hover:border-accent"}`}
+                                      onDragOver={(e) => { e.preventDefault(); setKbDragOver((m) => ({ ...m, [kb]: true })); }}
+                                      onDragLeave={() => setKbDragOver((m) => ({ ...m, [kb]: false }))}
+                                      onDrop={(e) => {
+                                        e.preventDefault();
+                                        setKbDragOver((m) => ({ ...m, [kb]: false }));
+                                        const f = e.dataTransfer.files?.[0];
+                                        if (!f) return;
+                                        if (!/\.msu$/i.test(f.name)) {
+                                          setKbUploadMsg((m) => ({ ...m, [kb]: `Expected an .msu file, got "${f.name.slice(0, 60)}".` }));
+                                          return;
+                                        }
+                                        uploadKbMsu(kb, f);
                                       }}
-                                    />
+                                      onClick={(e) => { (e.currentTarget.querySelector('input[type="file"]') as HTMLInputElement | null)?.click(); }}
+                                      onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); (e.currentTarget.querySelector('input[type="file"]') as HTMLInputElement | null)?.click(); } }}
+                                    >
+                                      <Package size={14} className="shrink-0" />
+                                      <span>Drag & drop the .msu here, or <span className="underline">browse</span></span>
+                                      <input
+                                        type="file"
+                                        accept=".msu"
+                                        tabIndex={-1}
+                                        className="hidden"
+                                        onClick={(e) => e.stopPropagation()}
+                                        onChange={(e) => {
+                                          const f = e.target.files?.[0];
+                                          e.target.value = "";
+                                          if (f) uploadKbMsu(kb, f);
+                                        }}
+                                      />
+                                    </div>
                                     {kbUploadMsg[kb] && <span className="text-vermilion">{kbUploadMsg[kb]}</span>}
                                   </div>
                                 )}
