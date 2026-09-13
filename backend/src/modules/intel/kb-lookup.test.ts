@@ -87,6 +87,22 @@ describe("rankKbsForDevice", () => {
     expect(byKb["5019959"]).toBe("family");
     expect(byKb["5018427"]).toBe("other");
   });
+  it("Win10 host: legacy Win7/8/8.1 rows hide (no arch-points leak)", () => {
+    const { ranked, bestKb } = rankKbsForDevice(
+      [
+        art("5004950", "Windows 10 for x64-based Systems"),
+        art("5014001", "Windows 8.1 for x64-based Systems"),
+        art("5014002", "Windows 7 for x64-based Systems"),
+      ],
+      WIN10_1507_X64
+    );
+    expect(bestKb).toBe("5004950");
+    expect(Object.fromEntries(ranked.map((a) => [a.kb, a.match]))).toEqual({
+      "5004950": "best",
+      "5014001": "other",
+      "5014002": "other",
+    });
+  });
   it("no device: unranked, bestKb null", () => {
     const { ranked, bestKb } = rankKbsForDevice(PRINT_NIGHTMARE, null);
     expect(bestKb).toBeNull();

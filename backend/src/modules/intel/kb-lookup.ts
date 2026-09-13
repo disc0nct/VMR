@@ -179,6 +179,12 @@ export function rankKbsForDevice(
     // (Unattributed products keep soft scoring — without a signal we can't judge.)
     if (!isServerDevice && isServerProduct) return true;
     if (isServerDevice && !isServerProduct && isExplicitClientProduct) return true;
+    // Legacy client generations: Win7/8/8.1/RT/Vista/XP rows never apply to
+    // a modern (Win10/11) host, and Win10/11 rows never apply to a Win7 host.
+    // (Previously these survived on arch points alone and cluttered the
+    // default list — e.g. Win8.1 rows on a Win10 1507 host.)
+    if ((win10Family || hostIsWin11) && !isServerDevice && /windows (7|8\.1|8\b|rt|vista|xp)\b/.test(p)) return true;
+    if (win7Family && !isServerDevice && /windows (10|11|8\.1|8\b|rt|vista|xp)\b/.test(p)) return true;
     // Release inside the generation (only when the host build maps to a known
     // release — otherwise we can't judge and keep soft scoring).
     if (win10Release) {

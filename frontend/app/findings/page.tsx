@@ -3,11 +3,11 @@ import { useEffect, useState, useCallback, useMemo, useRef, Suspense, Fragment, 
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Shell, PageHeader, Content } from "../../components/shell";
-import { EmptyState, RefreshButton, CopyButton } from "../../components/ui";
+import { EmptyState, RefreshButton } from "../../components/ui";
 import { Pager } from "../../components/pager";
 import { EvidenceDiff } from "../../components/evidence-diff";
 import { PopupToast } from "../../components/toast";
-import { humanAction, humanStatus, pickRemediationAction, isKbQuery, kbHintMessage, kbCacheInstructions, formatDeviceLifecycle, shouldShowVerifiedOpenNote } from "../../components/format";
+import { humanAction, humanStatus, pickRemediationAction, isKbQuery, kbHintMessage, formatDeviceLifecycle, shouldShowVerifiedOpenNote } from "../../components/format";
 import { useRole } from "../../components/rbac";
 import {
   Alert,
@@ -22,9 +22,11 @@ import {
   Drawer,
   Input,
   Label,
+  Link as HeroUILink,
   ListBox,
   Modal,
   Pagination,
+  ProgressBar,
   ScrollShadow,
   SearchField,
   Select,
@@ -1982,113 +1984,125 @@ export default function FindingsPage() {
                     {/* Ranked list: the KB matching THIS host's OS/arch first.
                         Checkboxes enable multi-select (e.g. rollup + SSU); the
                         best match is pre-selected. */}
-                    <div className="flex items-center justify-between text-2xs mono text-text-muted">
+                    <div className="flex items-center justify-between gap-2 text-2xs mono text-text-muted">
                       <span>{kbShowAll ? `${kbLookup.kbs.length} KB(s) published for this CVE` : `${kbVisibleKbs.length} of ${kbLookup.kbs.length} compatible — ranked for this host`}</span>
-                      <span className="flex gap-1.5">
+                      <span className="flex shrink-0 gap-1.5">
                         {kbHiddenCount > 0 && (
                           <Button variant="ghost" size="sm" className="h-auto px-1 underline" type="button" onClick={() => setKbShowAll(v => !v)}>{kbShowAll ? "compatible only" : `show all ${kbLookup.kbs.length}`}</Button>
                         )}
-                        <Button variant="ghost" size="sm" className="h-auto px-1 underline" type="button" onClick={() => setKbSelected(new Set(kbLookup.catalogued.filter((k: string) => kbVisibleKbs.includes(k))))}>select all catalogued</Button>
                         <Button variant="ghost" size="sm" className="h-auto px-1 underline" type="button" onClick={() => setKbSelected(new Set())}>clear</Button>
                       </span>
                     </div>
                     {/* Deployability at a glance (live E2E: operators created tasks
                         for KBs that could never dispatch — the gate refused them
                         409 after review). Cached = on this server, ready to go. */}
-                    <div className="text-2xs mono px-2.5 py-1 rounded-md border border-[var(--border-default)] text-text-secondary">
-                      {(() => {
-                        const mapped = kbLookup.catalogued.filter((k: string) => kbLookup.kbs.includes(k));
-                        return mapped.length
-                          ? <span><span className="text-teal-600 dark:text-teal-400 font-medium">{mapped.length} of {kbLookup.kbs.length} mapped KB(s) cached</span> (KB{mapped.join(", KB")}) — dispatchable now</span>
-                          : <span><span className="text-amber-600 dark:text-amber-400 font-medium">0 of {kbLookup.kbs.length} mapped KBs cached</span> — dispatch will be refused until an MSU is cached (see catalogued list in the refusal)</span>;
-                      })()}
-                    </div>
-                    {/* One-click cache instructions for the selected (or best)
-                        KB: MSU filename pattern + msu-catalog.json snippet. */}
                     {(() => {
-                      const kbForCopy = [...kbSelected][0] || kbLookup.bestKb || kbVisibleKbs[0] || kbLookup.kbs[0];
-                      if (!kbForCopy) return null;
-                      return (
-                        <div className="flex items-center gap-2 text-2xs mono text-text-secondary">
-                          <span>{kbSelected.size > 1 ? `Cache ${kbSelected.size} KBs for offline dispatch:` : `Cache KB${kbForCopy} for offline dispatch:`}</span>
-                          <CopyButton text={kbCacheInstructions(kbForCopy)} label="Copy cache instructions" />
-                        </div>
+                      const mapped = kbLookup.catalogued.filter((k: string) => kbLookup.kbs.includes(k));
+                      return mapped.length ? (
+                        <Alert status="success">
+                          <Alert.Indicator />
+                          <Alert.Content>
+                            <Alert.Title>{mapped.length} of {kbLookup.kbs.length} mapped KB(s) cached</Alert.Title>
+                            <Alert.Description>KB{mapped.join(", KB")} — dispatchable now.</Alert.Description>
+                          </Alert.Content>
+                        </Alert>
+                      ) : (
+                        <Alert status="warning">
+                          <Alert.Indicator />
+                          <Alert.Content>
+                            <Alert.Title>0 of {kbLookup.kbs.length} mapped KBs cached</Alert.Title>
+                            <Alert.Description>Dispatch will be refused until an MSU is cached.</Alert.Description>
+                          </Alert.Content>
+                        </Alert>
                       );
                     })()}
-                    {/* Catalogued∩mapped state before task creation: the best KB
-                        for this host (ranked by OS/arch via ?deviceId=) plus the
-                        concrete fix path when the selection isn't deployable —
-                        mirrors the server KB gate message (409 KB_NOT_CATALOGUED)
-                        so the operator sees it BEFORE creating the task. */}
-                    {kbLookup.bestKb ? (
-                      <div className="text-2xs mono text-text-secondary">Best for this host: <span className="text-text-primary font-medium">KB{kbLookup.bestKb}</span> (ranked by OS/arch — pre-selected)</div>
-                    ) : (
+                    {/* No host-specific recommendation: the ranked row carries
+                        the "recommended" badge and is pre-selected instead. */}
+                    {!kbLookup.bestKb && (
                       <div className="text-2xs mono text-text-muted">No host-specific recommendation — pick the KB matching this host&apos;s OS/arch.</div>
                     )}
                     {(() => {
-                      const cve = kbPrompt?.vulnerability?.cveId || "";
                       const notCached = [...kbSelected].filter((k) => !kbLookup.catalogued.includes(k));
                       if (!notCached.length) return null;
                       const anchor = notCached[0] || kbLookup.bestKb || kbVisibleKbs[0] || kbLookup.kbs[0];
                       if (!anchor) return null;
                       return (
-                        <div className="text-2xs mono px-2.5 py-1 rounded-md border border-amber-600/40 text-amber-600 dark:text-amber-400">
-                          Not deployable yet{notCached.length > 1 ? ` (${notCached.length} selected)` : ""} — download the MSU for KB{anchor} from the Microsoft Update Catalog, drop it in agent/dist/msu/, and add its filename + sha256 to agent/dist/msu-catalog.json — then re-dispatch. (Check: GET /api/v1/lifecycle/kb-lookup/{cve})
-                          {/* MSU auto-fetch (Operator+): fetch from Microsoft
-                              with live progress, or upload the .msu by hand
-                              for air-gapped servers. Server verifies
-                              Authenticode fail-closed before cataloguing. */}
-                          {canRemediate && notCached.map((kb) => {
-                            const st = kbFetch[kb];
-                            const showUpload = kbShowUpload[kb] || st?.status === "error";
-                            return (
-                              <div key={kb} className="mt-1.5 flex flex-col gap-1 border-t border-amber-600/20 pt-1.5">
-                                <div className="flex items-center gap-2">
-                                  <span className="text-text-primary font-medium">KB{kb}</span>
-                                  {(!st || st.status === "idle") && (
-                                    <Button variant="secondary" size="sm" className="h-auto px-2 py-0.5" type="button" onPress={() => startKbFetch(kb)}>Fetch from Microsoft</Button>
+                        <Alert status="warning">
+                          <Alert.Indicator />
+                          <Alert.Content>
+                            <Alert.Title>Not deployable yet{notCached.length > 1 ? ` (${notCached.length} selected)` : ""} — KB{anchor} has no cached MSU</Alert.Title>
+                            <Alert.Description>
+                              Fetch it, upload the .msu, or drop the file in agent/dist/msu/ with its sha256 in msu-catalog.json — then re-dispatch.
+                            </Alert.Description>
+                            {/* MSU auto-fetch (Operator+): live progress, manual
+                                upload for air-gapped servers, or a pasted
+                                direct link (learned for one-click next time).
+                                The server verifies Authenticode fail-closed. */}
+                            {canRemediate && notCached.map((kb) => {
+                              const st = kbFetch[kb];
+                              const showUpload = kbShowUpload[kb] || st?.status === "error";
+                              const busy = st?.status === "downloading" || st?.status === "verifying" || st?.status === "uploading";
+                              return (
+                                <div key={kb} className="mt-2 flex flex-col gap-1.5 border-t border-[var(--border-default)] pt-2">
+                                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                                    <span className="mono font-medium">KB{kb}</span>
+                                    {(!st || st.status === "idle") && (
+                                      <Button variant="secondary" size="sm" type="button" onPress={() => startKbFetch(kb)}>Fetch from Microsoft</Button>
+                                    )}
+                                    {st?.status === "ready" && (
+                                      <>
+                                        <Chip color="success" size="sm">Ready for dispatch</Chip>
+                                        {kbPasteUsed[kb] && <span>link saved — next Fetch is one-click</span>}
+                                      </>
+                                    )}
+                                    {st?.status === "error" && st.error && (
+                                      <span>{st.error}</span>
+                                    )}
+                                    {(!st || st.status === "idle" || st.status === "error") && (
+                                      <>
+                                        <Button variant="ghost" size="sm" className="h-auto px-1 underline" type="button" onClick={() => setKbShowUpload((m) => ({ ...m, [kb]: !m[kb] }))}>
+                                          {showUpload ? "hide upload" : "Upload MSU instead"}
+                                        </Button>
+                                        <Button variant="ghost" size="sm" className="h-auto px-1 underline" type="button" onClick={() => setKbShowPaste((m) => ({ ...m, [kb]: !m[kb] }))}>
+                                          {kbShowPaste[kb] ? "hide link" : "paste direct link"}
+                                        </Button>
+                                      </>
+                                    )}
+                                  </div>
+                                  {busy && (
+                                    <div className="flex flex-col gap-1">
+                                      <span className="inline-flex items-center gap-1.5">
+                                        {(st.percent == null || st.status !== "downloading") && <Spinner size="sm" />}
+                                        {st.status === "verifying"
+                                          ? "Verifying checksum & indexing…"
+                                          : st.status === "uploading"
+                                            ? "Uploading…"
+                                            : st.percent != null
+                                              ? `Downloading from Microsoft Catalog… (${st.percent}%)`
+                                              : "Downloading from Microsoft Catalog…"}
+                                        {st.bytes > 0 && <span>({(st.bytes / 1048576).toFixed(1)} MB)</span>}
+                                      </span>
+                                      <ProgressBar
+                                        aria-label={st.status === "downloading" && st.percent != null ? `MSU download progress KB${kb}` : `MSU ${st.status} KB${kb}`}
+                                        value={st.status === "downloading" && st.percent != null ? st.percent : 0}
+                                        isIndeterminate={st.status !== "downloading" || st.percent == null}
+                                        size="sm"
+                                        className="w-full max-w-56"
+                                      >
+                                        <ProgressBar.Track>
+                                          <ProgressBar.Fill />
+                                        </ProgressBar.Track>
+                                      </ProgressBar>
+                                    </div>
                                   )}
-                                  {(st?.status === "downloading" || st?.status === "verifying") && (
-                                    <span className="inline-flex items-center gap-1.5 text-text-secondary">
-                                      <Spinner size="sm" />
-                                      {st.status === "verifying"
-                                        ? "Verifying SHA256 checksum & indexing catalog…"
-                                        : st.percent != null
-                                          ? `Downloading KB${kb} from Microsoft Catalog… (${st.percent}%)`
-                                          : `Downloading KB${kb} from Microsoft Catalog…`}
-                                      {st.bytes > 0 && <span className="text-text-muted">({(st.bytes / 1048576).toFixed(1)} MB)</span>}
-                                    </span>
-                                  )}
-                                  {st?.status === "downloading" && st.percent != null && (
-                                    <span className="inline-block h-1 w-24 overflow-hidden rounded bg-[var(--border-default)]">
-                                      <span className="block h-full bg-accent" style={{ width: `${Math.min(100, Math.max(0, st.percent))}%` }} />
-                                    </span>
-                                  )}
-                                  {st?.status === "uploading" && (
-                                    <span className="inline-flex items-center gap-1.5 text-text-secondary"><Spinner size="sm" />Uploading…</span>
-                                  )}
-                                  {st?.status === "ready" && (
-                                    <span className="text-emerald-600 dark:text-emerald-400">Ready for dispatch ✓{kbPasteUsed[kb] ? " (link saved — next Fetch is one-click)" : ""}</span>
-                                  )}
-                                  {st?.status === "error" && st.error && (
-                                    <span className="text-vermilion normal-case">{st.error}</span>
-                                  )}
-                                  {(!st || st.status === "idle" || st.status === "error") && (
-                                    <>
-                                      <button type="button" className="underline text-text-muted" onClick={() => setKbShowUpload((m) => ({ ...m, [kb]: !m[kb] }))}>
-                                        {showUpload ? "hide upload" : "Upload MSU instead"}
-                                      </button>
-                                      <button type="button" className="underline text-text-muted" onClick={() => setKbShowPaste((m) => ({ ...m, [kb]: !m[kb] }))}>
-                                        {kbShowPaste[kb] ? "hide link" : "paste direct link"}
-                                      </button>
-                                    </>
-                                  )}
-                                </div>
                                 {kbShowPaste[kb] && (!st || st.status === "idle" || st.status === "error") && (
-                                  <div className="flex flex-col gap-1 normal-case text-text-secondary">
+                                  <div className="flex flex-col gap-1">
                                     <span>
-                                      <a className="underline" href={`https://www.catalog.update.microsoft.com/Search.aspx?q=KB${kb}`} target="_blank" rel="noreferrer">Open the catalog search for KB{kb}</a>
-                                      {" "}→ click Download for this KB → copy the direct .msu file link → paste it here. A verified link is saved, so the next Fetch is one-click.
+                                      <HeroUILink href={`https://www.catalog.update.microsoft.com/Search.aspx?q=KB${kb}`} target="_blank" rel="noreferrer" className="underline">
+                                        Open the catalog search for KB{kb}
+                                        <HeroUILink.Icon />
+                                      </HeroUILink>
+                                      {" "}→ Download → copy the direct .msu link → paste it here. Verified links are saved for one-click next time.
                                     </span>
                                     <span className="flex items-center gap-2">
                                       <TextField value={kbPasteUrl[kb] || ""} onChange={(v) => setKbPasteUrl((m) => ({ ...m, [kb]: String(v) }))} aria-label={`Direct .msu link for KB${kb}`} className="flex-1">
@@ -2152,7 +2166,8 @@ export default function FindingsPage() {
                               </div>
                             );
                           })}
-                        </div>
+                          </Alert.Content>
+                        </Alert>
                       );
                     })()}
                     {kbVisibleKbs.map((k) => {
@@ -2184,13 +2199,15 @@ export default function FindingsPage() {
                             </Checkbox.Content>
                           </Checkbox>
                           <span className="min-w-0 flex-1">
-                            <span className="text-text-primary">KB{k}</span>
-                            {isBest && <span className="ml-1.5 text-2xs px-1 rounded bg-accent/20 text-accent border border-accent/40">recommended for this host</span>}
-                            {!compat && <span className="ml-1.5 text-2xs text-text-muted">not matched to this host</span>}
-                            {cat && <span className="ml-1.5 text-2xs">✓ installable (catalogued)</span>}
+                            <span className="flex flex-wrap items-center gap-1.5">
+                              <span className="text-text-primary">KB{k}</span>
+                              {isBest && <Chip color="accent" size="sm">recommended for this host</Chip>}
+                              {!compat && <Chip size="sm">not matched to this host</Chip>}
+                              {cat && <Chip color="success" size="sm">✓ installable</Chip>}
+                              {art?.rebootRequired === true && <Chip color="warning" size="sm">reboot required</Chip>}
+                            </span>
                             {art?.product && <span className="block text-2xs text-text-muted truncate">{art.product}</span>}
                             <span className="block text-2xs text-text-muted">{kbSizeLine(art) ?? (cat ? "installable — cached MSU" : "size unknown")}</span>
-                            {art?.rebootRequired === true && <span className="block text-2xs text-amber-600 dark:text-amber-400">reboot required</span>}
                           </span>
                         </span>
                       );
@@ -2214,7 +2231,6 @@ export default function FindingsPage() {
                 )}
                 <div className="text-2xs mono mt-1 text-text-muted">
                   {kbLookup.source === "msrc" ? "KB list from Microsoft Security Update Guide (MSRC)" : kbLookup.source === "nvd-reference" ? "KB extracted from NVD references" : kbLookup.source === "nvd-description" ? "KB extracted from NVD description" : kbLookup.kbs.length === 0 ? "No KB found for this CVE" : ""}
-                  {kbLookup.catalogued.length > 0 ? ` · ${kbLookup.catalogued.length} KB catalogued on server` : " · no KB catalogued on server yet (agent/dist/msu)"}
                 </div>
               </div>
               </Modal.Body>
