@@ -375,6 +375,12 @@ export default function FindingsPage() {
   const [kbShowUpload, setKbShowUpload] = useState<Record<string, boolean>>({});
   const [kbUploadMsg, setKbUploadMsg] = useState<Record<string, string | null>>({});
   const [kbDragOver, setKbDragOver] = useState<Record<string, boolean>>({});
+  // Paste-a-link flow: the operator copies the direct .msu file link from
+  // the catalog download dialog (which has no machine endpoint to drive).
+  // A verified paste is LEARNED server-side, so the next Fetch is one-click.
+  const [kbShowPaste, setKbShowPaste] = useState<Record<string, boolean>>({});
+  const [kbPasteUrl, setKbPasteUrl] = useState<Record<string, string>>({});
+  const [kbPasteUsed, setKbPasteUsed] = useState<Record<string, boolean>>({});
   const kbPollers = useRef<Record<string, ReturnType<typeof setInterval>>>({});
 
   // Auto-lookup the KB for the CVE the moment the prompt opens — the
@@ -412,6 +418,9 @@ export default function FindingsPage() {
     setKbShowUpload({});
     setKbUploadMsg({});
     setKbDragOver({});
+    setKbShowPaste({});
+    setKbPasteUrl({});
+    setKbPasteUsed({});
     refreshKbLookup();
   }, [kbPrompt, refreshKbLookup]);
 
@@ -442,15 +451,17 @@ export default function FindingsPage() {
   // Never leak intervals past modal close/unmount.
   useEffect(() => () => { Object.values(kbPollers.current).forEach(clearInterval); }, []);
 
-  const startKbFetch = useCallback(async (kb: string) => {
+  const startKbFetch = useCallback(async (kb: string, downloadUrl?: string) => {
     const cve = kbPrompt?.vulnerability?.cveId || "";
     const t = localStorage.getItem("vmr_token");
+    const pasted = (downloadUrl || "").trim();
+    if (pasted) setKbPasteUsed((m) => ({ ...m, [kb]: true }));
     setKbFetch((m) => ({ ...m, [kb]: { status: "downloading", percent: null, bytes: 0, error: null } }));
     try {
       const r = await fetch(`${API}/lifecycle/kb-fetch/${encodeURIComponent(kb)}`, {
         method: "POST",
         headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) },
-        body: JSON.stringify({ cveId: cve || undefined }),
+        body: JSON.stringify({ cveId: cve || undefined, downloadUrl: pasted || undefined }),
       });
       const j = await r.json().catch(() => ({}));
       if (!r.ok && r.status !== 202) {
@@ -2057,17 +2068,45 @@ export default function FindingsPage() {
                                     <span className="inline-flex items-center gap-1.5 text-text-secondary"><Spinner size="sm" />Uploading…</span>
                                   )}
                                   {st?.status === "ready" && (
-                                    <span className="text-emerald-600 dark:text-emerald-400">Ready for dispatch ✓</span>
+                                    <span className="text-emerald-600 dark:text-emerald-400">Ready for dispatch ✓{kbPasteUsed[kb] ? " (link saved — next Fetch is one-click)" : ""}</span>
                                   )}
                                   {st?.status === "error" && st.error && (
                                     <span className="text-vermilion normal-case">{st.error}</span>
                                   )}
                                   {(!st || st.status === "idle" || st.status === "error") && (
-                                    <button type="button" className="underline text-text-muted" onClick={() => setKbShowUpload((m) => ({ ...m, [kb]: !m[kb] }))}>
-                                      {showUpload ? "hide upload" : "Upload MSU instead"}
-                                    </button>
+                                    <>
+                                      <button type="button" className="underline text-text-muted" onClick={() => setKbShowUpload((m) => ({ ...m, [kb]: !m[kb] }))}>
+                                        {showUpload ? "hide upload" : "Upload MSU instead"}
+                                      </button>
+                                      <button type="button" className="underline text-text-muted" onClick={() => setKbShowPaste((m) => ({ ...m, [kb]: !m[kb] }))}>
+                                        {kbShowPaste[kb] ? "hide link" : "paste direct link"}
+                                      </button>
+                                    </>
                                   )}
                                 </div>
+                                {kbShowPaste[kb] && (!st || st.status === "idle" || st.status === "error") && (
+                                  <div className="flex flex-col gap-1 normal-case text-text-secondary">
+                                    <span>
+                                      <a className="underline" href={`https://www.catalog.update.microsoft.com/Search.aspx?q=KB${kb}`} target="_blank" rel="noreferrer">Open the catalog search for KB{kb}</a>
+                                      {" "}→ click Download for this KB → copy the direct .msu file link → paste it here. A verified link is saved, so the next Fetch is one-click.
+                                    </span>
+                                    <span className="flex items-center gap-2">
+                                      <TextField value={kbPasteUrl[kb] || ""} onChange={(v) => setKbPasteUrl((m) => ({ ...m, [kb]: String(v) }))} aria-label={`Direct .msu link for KB${kb}`} className="flex-1">
+                                        <Input placeholder="https://download.windowsupdate.com/…/file.msu" className="mono text-xs" />
+                                      </TextField>
+                                      <Button
+                                        variant="secondary"
+                                        size="sm"
+                                        className="h-auto px-2 py-0.5"
+                                        type="button"
+                                        isDisabled={!(kbPasteUrl[kb] || "").trim() || st?.status === "downloading" || st?.status === "verifying" || st?.status === "uploading"}
+                                        onPress={() => startKbFetch(kb, kbPasteUrl[kb])}
+                                      >
+                                        Fetch link
+                                      </Button>
+                                    </span>
+                                  </div>
+                                )}
                                 {showUpload && (!st || st.status === "idle" || st.status === "error") && (
                                   <div className="normal-case">
                                     <div

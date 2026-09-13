@@ -5,6 +5,7 @@ import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { isAllowedMsuUrl, isDirectMsuFileUrl, buildDispatcher, scrapeCatalogCdnUrl } from './msu-egress.js';
 import { loadMsuCatalog, saveMsuCatalogAtomic } from '../modules/agent/routes.js';
+import { loadMsuUrlMap, recordMsuUrl, forgetMsuUrl, MsuUrlSource } from './msu-urls.js';
 
 // backend/src/lib/msu-fetch.ts -> ../../../agent/dist == <repo>/agent/dist
 // (dev: backend/src/lib -> backend root is ../..; repo root is one more up).
@@ -226,34 +227,55 @@ export function startFetchJob(kb: string, opts: StartFetchOpts = {}): Promise<Fe
 async function runFetch(job: Job, opts: StartFetchOpts): Promise<FetchJobSnapshot> {
   const timeout = setTimeout(() => job.controller.abort(new Error('fetch timed out')), FETCH_TIMEOUT_MS);
   try {
-    // 1. MSRC downloadUrl preferred (exact update) → 2. operator override →
-    // 3. catalog scrape (best-effort). All candidates must pass the allowlist.
+    // Resolution order: 1. MSRC direct file (exact update) → 2. operator
+    // override → 3. LEARNED url (taught by a past verified ingest) →
+    // 4. catalog scrape (best-effort). MSRC links are search pages in
+    // practice and the catalog file list is browser-control mediated (no
+    // machine endpoint to drive), so only direct .msu links are usable —
+    // anything else falls through instead of downloading HTML. Explicit
+    // sources (1/2/4) fail LOUD; the learned entry fails SOFT (evict + fall
+    // through) because links rot.
     let url: string | null = null;
+    let source: MsuUrlSource = 'scrape';
     if (opts.cveId) {
       try {
         const { lookupKbsCached } = await import('../modules/intel/kb-lookup.js');
         const kbl = await lookupKbsCached(String(opts.cveId)).catch(() => null);
         const art = kbl?.articles?.find((a) => a.kb === job.kb && a.downloadUrl);
-        // MSRC downloadUrls are catalog SEARCH page links in practice, not
-        // files — only a direct .msu link is usable; anything else falls
-        // through to override/scrape instead of downloading HTML.
-        if (art?.downloadUrl && isDirectMsuFileUrl(art.downloadUrl)) url = art.downloadUrl;
-      } catch { /* MSRC unreachable — fall through to override/scrape */ }
+        if (art?.downloadUrl && isDirectMsuFileUrl(art.downloadUrl)) { url = art.downloadUrl; source = 'msrc'; }
+      } catch { /* MSRC unreachable — fall through */ }
     }
-    if (!url && opts.downloadUrl) url = opts.downloadUrl;
-    url ??= await scrapeCatalogCdnUrl(job.kb).catch(() => null);
-    if (!url) throw new Error('no direct MSU download found for this KB (the server may be offline) — upload the .msu manually');
-    job.status = 'downloading';
-    const finalName = sanitizeMsuFilename(job.kb);
-    const destPart = path.join(MSU_DIR, `${finalName}.${Date.now()}.part`);
-    fs.mkdirSync(MSU_DIR, { recursive: true });
-    const sha256 = await streamToFileWithHash(url, destPart, job.controller.signal, (bytes, total) => {
-      job.bytes = bytes; job.totalBytes = total;
-      job.percent = total ? Math.floor((bytes / total) * 100) : null;
-    });
-    job.status = 'verifying'; job.percent = null;
-    const { file } = await ingestMsu({ kb: job.kb, tmpFile: destPart, sha256, filename: finalName });
-    return { kb: job.kb, status: 'ready', percent: 100, bytes: job.bytes, totalBytes: job.totalBytes, error: null, file, sha256 };
+    if (!url && opts.downloadUrl) { url = opts.downloadUrl; source = 'override'; }
+    let learnedUrl: string | null = null;
+    if (!url) {
+      const entry = loadMsuUrlMap()[job.kb]?.url;
+      if (entry && isDirectMsuFileUrl(entry)) learnedUrl = entry;
+    }
+    const attempt = async (u: string, s: MsuUrlSource): Promise<FetchJobSnapshot> => {
+      job.status = 'downloading';
+      const finalName = sanitizeMsuFilename(job.kb);
+      const destPart = path.join(MSU_DIR, `${finalName}.${Date.now()}.part`);
+      fs.mkdirSync(MSU_DIR, { recursive: true });
+      const sha256 = await streamToFileWithHash(u, destPart, job.controller.signal, (bytes, total) => {
+        job.bytes = bytes; job.totalBytes = total;
+        job.percent = total ? Math.floor((bytes / total) * 100) : null;
+      });
+      job.status = 'verifying'; job.percent = null;
+      const { file } = await ingestMsu({ kb: job.kb, tmpFile: destPart, sha256, filename: finalName });
+      recordMsuUrl(job.kb, u, s); // teach: every verified ingest improves the next Fetch
+      return { kb: job.kb, status: 'ready', percent: 100, bytes: job.bytes, totalBytes: job.totalBytes, error: null, file, sha256 };
+    };
+    if (url) return attempt(url, source);
+    if (learnedUrl) {
+      try {
+        return await attempt(learnedUrl, 'learned');
+      } catch {
+        forgetMsuUrl(job.kb); // rotted: evict and fall through to the honest error
+      }
+    }
+    const scraped = await scrapeCatalogCdnUrl(job.kb).catch(() => null);
+    if (scraped && isDirectMsuFileUrl(scraped)) return attempt(scraped, 'scrape');
+    throw new Error('no direct MSU download found for this KB (the server may be offline) — upload the .msu manually');
   } finally {
     clearTimeout(timeout);
   }

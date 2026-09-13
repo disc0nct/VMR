@@ -27,6 +27,7 @@ import { app } from '../src/main.js';
 import { __setAllowlistForTests } from '../src/lib/msu-egress.js';
 import { startFetchJob } from '../src/lib/msu-fetch.js';
 import { loadMsuCatalog, saveMsuCatalogAtomic } from '../src/modules/agent/routes.js';
+import { loadMsuUrlMap, recordMsuUrl, forgetMsuUrl } from '../src/lib/msu-urls.js';
 import { MSU_UPLOAD_LIMIT_BYTES } from '../src/modules/lifecycle/routes.js';
 import { prisma } from '../src/lib/prisma.js';
 
@@ -45,6 +46,8 @@ const KB_HAPPY = '8999999'; // guaranteed absent from the shipped catalog
 const KB_EVIL = '8999998';
 const KB_CORRUPT = '8999001';
 const KB_AIRGAP = '8999997';
+const KB_LEARNED = '8999996';
+const KB_ROT = '8999995';
 
 // Sync probe at import: happy-path tests need the real verifier binary.
 // Missing binary → skip with reason (CI without osslsigncode stays green;
@@ -94,6 +97,9 @@ function scrubTestCatalogKey(kb: string): void {
     delete catalog[kb];
     saveMsuCatalogAtomic(catalog);
   }
+  // The learned URL map is per-KB state too — scrub alongside the catalog so
+  // learned entries never leak between tests (or into the shipped fixtures).
+  forgetMsuUrl(kb);
   for (const f of fs.readdirSync(MSU_DIR)) {
     if (f.startsWith(`KB${kb}-`)) {
       try { fs.unlinkSync(path.join(MSU_DIR, f)); } catch { /* keep going */ }
@@ -130,6 +136,8 @@ beforeAll(async () => {
   scrubTestCatalogKey(KB_EVIL);
   scrubTestCatalogKey(KB_CORRUPT);
   scrubTestCatalogKey(KB_AIRGAP);
+  scrubTestCatalogKey(KB_LEARNED);
+  scrubTestCatalogKey(KB_ROT);
 });
 
 afterAll(async () => {
@@ -138,6 +146,8 @@ afterAll(async () => {
   scrubTestCatalogKey(KB_EVIL);
   scrubTestCatalogKey(KB_CORRUPT);
   scrubTestCatalogKey(KB_AIRGAP);
+  scrubTestCatalogKey(KB_LEARNED);
+  scrubTestCatalogKey(KB_ROT);
   await closeServer();
 });
 
@@ -174,6 +184,34 @@ describe('redirect handling', () => {
   });
 });
 
+describe('learned url cache', () => {
+  it('a taught url makes the next fetch one-click (no override needed)', { timeout: 120000 }, async () => {
+    if (!HAS_VERIFIER) {
+      console.warn('[integration] osslsigncode missing — skipping learned-hit path');
+      return;
+    }
+    recordMsuUrl(KB_LEARNED, `${base}/good.msu`, 'override');
+    try {
+      const snap = await startFetchJob(KB_LEARNED, {});
+      expect(snap.status).toBe('ready');
+      expect(snap.sha256).toBe(GENUINE_SHA256);
+      // Re-recorded as learned: the map entry stays warm for the time after.
+      expect(loadMsuUrlMap()[KB_LEARNED]).toMatchObject({ url: `${base}/good.msu`, source: 'learned' });
+    } finally {
+      scrubTestCatalogKey(KB_LEARNED);
+    }
+  });
+  it('a rotted learned url is evicted and falls through honestly', { timeout: 60000 }, async () => {
+    recordMsuUrl(KB_ROT, `${base}/gone.msu`, 'override');
+    const snap = await startFetchJob(KB_ROT, {});
+    expect(snap.status).toBe('error');
+    expect(snap.error || '').toMatch(/no direct MSU download found/);
+    expect(loadMsuUrlMap()[KB_ROT]).toBeUndefined(); // evicted, not retried forever
+    expect(loadMsuCatalog()[KB_ROT]).toBeUndefined(); // nothing indexed
+    scrubTestCatalogKey(KB_ROT);
+  });
+});
+
 describe('mocked-HTTP happy path (genuine signed bytes)', () => {
   it('downloads, verifies, catalogs with the shipped SHA256 + audits', { timeout: 120000 }, async () => {
     if (!HAS_VERIFIER) {
@@ -193,6 +231,8 @@ describe('mocked-HTTP happy path (genuine signed bytes)', () => {
       expect(final.sha256).toBe(GENUINE_SHA256); // byte-identity through the pipeline
       expect(final.file).toMatch(/\.msu$/);
       expect(loadMsuCatalog()[KB_HAPPY]).toEqual({ file: final.file, sha256: GENUINE_SHA256 });
+      // The verified ingest teaches the URL map: the next Fetch needs no paste.
+      expect(loadMsuUrlMap()[KB_HAPPY]).toMatchObject({ url: `${base}/redir-local`, source: 'override' });
       await waitForAudit('lifecycle.msu_fetch_ready', KB_HAPPY);
     } finally {
       scrubTestCatalogKey(KB_HAPPY);
