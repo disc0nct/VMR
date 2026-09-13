@@ -403,6 +403,9 @@ export default function FindingsPage() {
     }
   }, [kbPrompt]);
   useEffect(() => {
+    // Modal closed or switched finding: never poll a stale KB behind it.
+    Object.values(kbPollers.current).forEach(clearInterval);
+    kbPollers.current = {};
     if (!kbPrompt?.vulnerability?.cveId) return;
     setKbFetch({});
     setKbShowUpload({});

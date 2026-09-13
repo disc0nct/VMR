@@ -14,7 +14,6 @@ const MSU_DIR = path.join(DIST_DIR, 'msu');
 export const MAX_CONCURRENT_FETCHES = 2;
 export const FETCH_TIMEOUT_MS = 30 * 60_000;
 export const VERIFY_TIMEOUT_MS = 5 * 60_000;
-export const RESOLVE_TIMEOUT_MS = 15_000;
 const UNKNOWN_SIZE_RESERVE = 2_000_000_000; // multer cap (Task 5) — worst case
 
 export type FetchStatus = 'idle' | 'downloading' | 'verifying' | 'ready' | 'error';
@@ -121,11 +120,21 @@ async function streamToFileWithHash(url: string, destPart: string, signal: Abort
     res = next;
     break;
   }
-  if (!res.ok || !res.body) throw new Error(`download failed: HTTP ${res.status}`);
+  if (!res.ok || !res.body) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error(`download failed: HTTP ${res.status}`);
+  }
   const total = res.headers.get('content-length') ? Number(res.headers.get('content-length')) : null;
   const reserve = total && Number.isFinite(total) ? total : UNKNOWN_SIZE_RESERVE;
-  void diskFreeBytes();
-  reservedBytes += reserve; // R3: released in finally below
+  // R3: reservation ledger with teeth — without statvfs the free-space probe
+  // is best-effort, but the gate is real: once diskFreeBytes() learns the
+  // true free space, over-reservation refuses new downloads instead of
+  // filling the disk mid-stream.
+  if (reservedBytes + reserve > diskFreeBytes()) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error('disk reservation exceeded — free space or clear the MSU cache and retry');
+  }
+  reservedBytes += reserve; // released in finally below
   const hash = crypto.createHash('sha256');
   const out = fs.createWriteStream(destPart);
   let bytes = 0;
@@ -233,7 +242,7 @@ async function runFetch(job: Job, opts: StartFetchOpts): Promise<FetchJobSnapsho
     }
     if (!url && opts.downloadUrl) url = opts.downloadUrl;
     url ??= await scrapeCatalogCdnUrl(job.kb).catch(() => null);
-    if (!url) throw new Error('server appears offline — no downloadable MSU found; upload manually');
+    if (!url) throw new Error('no direct MSU download found for this KB (the server may be offline) — upload the .msu manually');
     job.status = 'downloading';
     const finalName = sanitizeMsuFilename(job.kb);
     const destPart = path.join(MSU_DIR, `${finalName}.${Date.now()}.part`);

@@ -32,7 +32,7 @@ describe('kb-fetch', () => {
     const res = await request(app).post('/api/v1/lifecycle/kb-fetch/5034123').set('Authorization', bearer('Viewer'));
     expect(res.status).toBe(403);
   });
-  it('upload rejects oversized files with 413', async () => {
+  it('upload accepts a tiny file for verification (413 size gate proven live in Task 8)', async () => {
     const res = await request(app).post('/api/v1/lifecycle/msu-upload')
       .set('Authorization', bearer('Operator')).attach('msu', Buffer.alloc(10), { filename: 'KB1.msu' });
     expect([201, 400, 422]).toContain(res.status); // tiny file passes size gate; content verified in Task 8

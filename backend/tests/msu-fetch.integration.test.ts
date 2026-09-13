@@ -169,7 +169,7 @@ describe('redirect handling', () => {
     // never fetch HTML into the verify path.
     const snap = await startFetchJob('5052006', { cveId: 'CVE-2025-21391' });
     expect(snap.status).toBe('error');
-    expect(snap.error || '').toMatch(/no downloadable MSU found/);
+    expect(snap.error || '').toMatch(/no direct MSU download found/);
     expect(loadMsuCatalog()['5052006']).toBeUndefined();
   });
 });
