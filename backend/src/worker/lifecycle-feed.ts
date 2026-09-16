@@ -2,7 +2,7 @@
  * Weekly EOL-date refresh from endoflife.date (offline-safe, never throws).
  *
  * The LifecycleRelease catalog is otherwise a hand-seeded snapshot and goes
- * stale silently; this worker re-syncs eolDate per [product, cycle] from the
+ * stale silently; this worker re-syncs dates per [product, cycle] from the
  * public feed and records freshness in platformSetting so the UI can show
  * "Lifecycle data as of …" (+ a staleness warning past 14 days).
  *
@@ -10,8 +10,24 @@
  * LifecycleRelease rows + lifecycle_feed_* platformSetting keys + audit
  * events — never Device columns. Feed rows only ever overwrite eolDate (a
  * null feed date means "still supported", matching lifecycleStateFor);
- * extendedDate/extendedKind are set only when the feed provides an
- * extended-support date and are never clobbered with nulls.
+ * extendedDate is set only when the feed provides an extended-support date
+ * and is never clobbered with nulls.
+ *
+ * 3-date mapping (docs/eol-detection-prompt.md appendix — the feed's `eol`
+ * field is NOT standard-end for every product):
+ * - debian: eolDate comes from the feed `support` field (standard end), NOT
+ *   `eol` (which is the LTS end). Mapping `eol` straight through once
+ *   corrupted every Debian row's standard/extended split — locked by test.
+ * - everything else: eolDate comes from `eol` as before.
+ * - extendedDate comes from `extendedSupport` (v0) + the v1-style names;
+ *   `support`/`eoasFrom` never map (not extended support).
+ * Vendor-pin protection: rows whose source is NOT 'endoflife.date'
+ * (e.g. 'canonical-esm', 'canonical-announce') are NEVER date-written —
+ * the vendor beats the aggregator (2026-09-16 precedent: feed said ubuntu
+ * 25.04 EOL 01-17, vendor announcement said 01-15). Feed-vs-pin
+ * disagreements are counted and audited so drift surfaces instead of
+ * silently winning. Windows '10'/'11' aggregate rows never match a feed
+ * cycle name and are therefore never touched (hand-maintained mirrors).
  *
  * Startup cron lives at the bottom of this file (report/routes.ts shape:
  * first run 60s after boot, then every 7d, skipped when NODE_ENV=test).
@@ -48,6 +64,8 @@ export interface FeedRefreshResult {
   added: number;
   updated: number;
   failed: number;
+  pinned: number;
+  disagreements: Array<{ product: string; cycle: string; field: string; pinned: string | null; feed: string | null }>;
 }
 
 export interface FeedStatus {
@@ -113,15 +131,51 @@ function eolDateFromCycle(c: any): Date | null | undefined {
   return undefined;
 }
 
-// Only genuine extended-support dates map here (v1 eoesFrom-style fields).
-// eoasFrom (end of ACTIVE support) and v0 `support` deliberately do NOT map:
-// they are not extended support and must not touch extendedDate.
+// Only genuine extended-support dates map here. eoasFrom (end of ACTIVE
+// support), v0 `support` (standard end) deliberately do NOT map: they are
+// not extended support and must not touch extendedDate. v0 `extendedSupport`
+// IS the ELTS/ESM/ESU end and maps (without it, Debian ELTS revisions like
+// the 2026-09-16 bullseye->2031 update would never arrive automatically).
 function extendedDateFromCycle(c: any): Date | null {
-  for (const k of ['eoesFrom', 'extendedSupportUntil', 'esmUntil', 'esuUntil', 'extendedUntil']) {
+  for (const k of ['eoesFrom', 'extendedSupport', 'extendedSupportUntil', 'esmUntil', 'esuUntil', 'extendedUntil']) {
     const d = parseFeedDate(c?.[k]);
     if (d) return d;
   }
   return null;
+}
+
+// Products whose feed `eol` field is NOT the standard-support end. Debian:
+// `eol` = LTS end, `support` = standard end — and our eolDate column means
+// standard end (docs/eol-detection-prompt.md appendix). Every other feed
+// product's `eol` already is the standard end.
+const STANDARD_END_VIA_SUPPORT = new Set(['debian']);
+
+// Standard-end date for the row, or undefined when the cycle carries no
+// usable info (caller skips the cycle). For STANDARD_END_VIA_SUPPORT
+// products the `support` field wins when present; otherwise (incl. v1
+// shape) falls back to the shared eol logic — never null-clobbers from a
+// merely-absent field.
+function standardDateFromCycle(product: string, c: any): Date | null | undefined {
+  if (STANDARD_END_VIA_SUPPORT.has(product) && c?.support !== undefined) {
+    if (c.support === false) return null; // still supported
+    if (c.support === true) return undefined;
+    if (typeof c.support === 'string') return parseFeedDate(c.support) ?? undefined;
+    return undefined;
+  }
+  return eolDateFromCycle(c);
+}
+
+// Sources the feed is allowed to overwrite. Anything else (vendor pins like
+// 'canonical-esm' / 'canonical-announce') is authoritative over the
+// aggregator and must survive the refresh untouched.
+function isFeedOwned(source: unknown): boolean {
+  return !source || source === 'endoflife.date';
+}
+
+function isoDay(d: Date | string | null | undefined): string | null {
+  if (!d) return null;
+  const t = new Date(d).getTime();
+  return Number.isNaN(t) ? null : new Date(t).toISOString().slice(0, 10);
 }
 
 async function fetchJson(url: string): Promise<{ ok: boolean; status: number; json: any }> {
@@ -169,12 +223,12 @@ async function auditFeed(action: 'lifecycle.feed_updated' | 'lifecycle.feed_fail
 }
 
 export async function refreshLifecycleFeed(products: readonly string[] = FEED_PRODUCTS): Promise<FeedRefreshResult> {
-  const out: FeedRefreshResult = { added: 0, updated: 0, failed: 0 };
+  const out: FeedRefreshResult = { added: 0, updated: 0, failed: 0, pinned: 0, disagreements: [] };
   let firstError: string | null = null;
   try {
     if (!(await isDbAvailable())) {
       console.warn('[lifecycle-feed] DB unavailable — keeping old lifecycle data');
-      return { added: 0, updated: 0, failed: products.length };
+      return { added: 0, updated: 0, failed: products.length, pinned: 0, disagreements: [] };
     }
     const list = [...products];
     for (let i = 0; i < list.length; i++) {
@@ -189,15 +243,35 @@ export async function refreshLifecycleFeed(products: readonly string[] = FEED_PR
           try {
             const cycle = cycleName(c);
             if (!cycle) continue;
-            const eolDate = eolDateFromCycle(c);
+            const eolDate = standardDateFromCycle(product, c);
             if (eolDate === undefined) continue; // no usable EOL info — never clobber
-            const data: any = { eolDate, estimated: false, source: 'endoflife.date' };
-            const extDate = extendedDateFromCycle(c);
-            if (extDate) data.extendedDate = extDate; // only when provided — never null
-            // extendedKind untouched: the feed carries no kind token in our vocabulary
-            const existing = await prisma.lifecycleRelease.findUnique({
+            const existing: any = await prisma.lifecycleRelease.findUnique({
               where: { product_cycle: { product, cycle } },
             });
+            if (existing && !isFeedOwned(existing.source)) {
+              // Vendor-pinned row: the vendor beats the aggregator. Never
+              // write; record a disagreement when the feed says otherwise so
+              // drift surfaces in the audit instead of silently winning.
+              out.pinned++;
+              const extDate = extendedDateFromCycle(c);
+              for (const [field, pin, feed] of [
+                ['eolDate', isoDay(existing.eolDate), eolDate ? isoDay(eolDate) : null],
+                ['extendedDate', isoDay(existing.extendedDate), extDate ? isoDay(extDate) : null],
+              ] as Array<[string, string | null, string | null]>) {
+                if (feed !== null && pin !== feed && out.disagreements.length < 25) {
+                  out.disagreements.push({ product, cycle, field, pinned: pin, feed });
+                }
+              }
+              continue;
+            }
+            const data: any = { eolDate, source: 'endoflife.date' };
+            const extDate = extendedDateFromCycle(c);
+            if (extDate) data.extendedDate = extDate; // only when provided — never null
+            // estimated: projections clear once the feed fills a previously
+            // dateless field; otherwise the human-owned flag is preserved.
+            if (!existing) data.estimated = false;
+            else if ((existing.eolDate == null && eolDate !== null) || (existing.extendedDate == null && extDate)) data.estimated = false;
+            // extendedKind untouched: the feed carries no kind token in our vocabulary
             await prisma.lifecycleRelease.upsert({
               where: { product_cycle: { product, cycle } },
               update: data,
@@ -220,7 +294,7 @@ export async function refreshLifecycleFeed(products: readonly string[] = FEED_PR
     const synced = out.added + out.updated;
     if (synced > 0) {
       const nowIso = new Date().toISOString();
-      const detail = `${out.added} added, ${out.updated} updated`.slice(0, 200);
+      const detail = `${out.added} added, ${out.updated} updated, ${out.pinned} vendor-pinned, ${out.disagreements.length} disagreements`.slice(0, 200);
       try {
         await setSetting(KEY_UPDATED_AT, nowIso);
         await setSetting(KEY_STATUS, 'ok');
@@ -228,7 +302,7 @@ export async function refreshLifecycleFeed(products: readonly string[] = FEED_PR
       } catch (e) {
         console.warn(`[lifecycle-feed] failed to persist feed status: ${String(e).slice(0, 120)}`);
       }
-      await auditFeed('lifecycle.feed_updated', { added: out.added, updated: out.updated, failed: out.failed });
+      await auditFeed('lifecycle.feed_updated', { added: out.added, updated: out.updated, failed: out.failed, pinned: out.pinned, disagreements: out.disagreements });
     } else {
       const detail = `0 synced, ${out.failed} failed${firstError ? ': ' + firstError : ''}`.slice(0, 200);
       try {
