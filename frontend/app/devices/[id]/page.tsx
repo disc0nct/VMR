@@ -787,13 +787,15 @@ export default function DevicePage() {
           <div className="flex items-center gap-3 flex-wrap">
             <EolStateBadge state={d.lifecycle?.state} />
             <span className="text-sm text-text-secondary">
-              {EOL_DATE_STATES.includes(d.lifecycle?.state) && eolDateFromDaysSince(d.lifecycle?.daysSinceEol)
-                ? <>Standard support ended <strong>{eolDateFromDaysSince(d.lifecycle?.daysSinceEol)}</strong> — about {d.lifecycle?.daysSinceEol} days ago. Security fixes now arrive only through paid extended support.</>
-                : d.lifecycle?.state === "approaching_eol"
-                  ? "Approaching end of life — plan the upgrade now; see the Lifecycle page for exact dates."
-                  : d.lifecycle?.state === "supported"
-                    ? "Fully supported by the vendor — receiving regular security updates."
-                    : "Support status could not be determined for this operating system."}
+              {d.lifecycle?.state === "eol" && eolDateFromDaysSince(d.lifecycle?.daysSinceEol)
+                ? <>Support ended <strong>{eolDateFromDaysSince(d.lifecycle?.daysSinceEol)}</strong> — about {d.lifecycle?.daysSinceEol} days ago. The vendor issues no security fixes for this release anymore, including paid programs. Replace the OS or isolate the host.</>
+                : EOL_DATE_STATES.includes(d.lifecycle?.state) && eolDateFromDaysSince(d.lifecycle?.daysSinceEol)
+                  ? <>Standard support ended <strong>{eolDateFromDaysSince(d.lifecycle?.daysSinceEol)}</strong> — about {d.lifecycle?.daysSinceEol} days ago. Security fixes now arrive only through paid extended support — verify this host is enrolled, otherwise treat it as unpatched.</>
+                  : d.lifecycle?.state === "approaching_eol"
+                    ? "Approaching end of life — plan the upgrade now; see the Lifecycle page for exact dates."
+                    : d.lifecycle?.state === "supported"
+                      ? "Fully supported by the vendor — receiving regular security updates."
+                      : "Support status could not be determined for this operating system."}
             </span>
           </div>
           <div className="mt-2 flex items-center gap-3 flex-wrap">
