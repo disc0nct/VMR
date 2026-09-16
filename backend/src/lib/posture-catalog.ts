@@ -113,6 +113,75 @@ export const POSTURE_CATALOG: PostureCatalogEntry[] = [
     verifyHint: 'Next audit reports FINT-4350 as passed or no longer flags it.',
     rationale: 'Install a file integrity tool to monitor changes to critical and sensitive files',
   },
+  {
+    checkId: 'ACCT-9622',
+    title: 'Enable process accounting (acct)',
+    os: 'linux',
+    action: 'config_hardening', // root execution - service enablement requires it (script_run_sandboxed drops to nobody on Linux)
+    // Lynis ACCT-9622 passes on the EXISTENCE of an accounting file
+    // (/var/account/pacct, /var/log/account/pacct or /var/log/pacct) - the
+    // acct service creates /var/log/account/pacct on start (live-verified
+    // shape on Ubuntu: no config edits needed, install + enable suffices).
+    script: [
+      '# VMR posture remediation - ACCT-9622: process accounting via acct',
+      'DEBIAN_FRONTEND=noninteractive apt-get install -y acct',
+      'systemctl enable --now acct',
+    ].join('\n'),
+    verifyHint: 'Next audit reports ACCT-9622 as passed once /var/log/account/pacct exists.',
+    rationale: 'Enable process accounting',
+  },
+  {
+    checkId: 'ACCT-9626',
+    title: 'Enable sysstat accounting collection',
+    os: 'linux',
+    action: 'config_hardening', // root execution - /etc changes require it (script_run_sandboxed drops to nobody on Linux)
+    // Lynis ACCT-9626 passes when /etc/default/sysstat carries ENABLED=true
+    // (first branch it checks) - same grep-before-write shape as AUTH-9328.
+    script: [
+      '# VMR posture remediation - ACCT-9626: sysstat collection',
+      'DEBIAN_FRONTEND=noninteractive apt-get install -y sysstat',
+      'if grep -qE "^ENABLED=" /etc/default/sysstat 2>/dev/null; then sed -i "s/^ENABLED=.*/ENABLED=\\"true\\"/" /etc/default/sysstat; else printf "ENABLED=\\"true\\"\n" >> /etc/default/sysstat; fi',
+      'systemctl enable --now sysstat',
+    ].join('\n'),
+    verifyHint: 'Next audit reports ACCT-9626 as passed once sysstat is enabled (data appears after the first collection cycle).',
+    rationale: 'Enable sysstat to collect accounting',
+  },
+  {
+    checkId: 'AUTH-9230',
+    title: 'Configure password hashing rounds in /etc/login.defs',
+    os: 'linux',
+    action: 'config_hardening', // root execution - /etc changes require it (script_run_sandboxed drops to nobody on Linux)
+    // Lynis AUTH-9230: skipped entirely when ENCRYPT_METHOD is YESCRYPT, else
+    // the effective rounds are min(MIN,MAX) and must be >= 5000. Never
+    // downgrade an existing YESCRYPT method; only ADD missing keys and RAISE
+    // sub-5000 values (existing >= 5000 values are left alone). New passwords
+    // only - cannot lock anyone out.
+    script: [
+      '# VMR posture remediation - AUTH-9230: password hashing rounds (never downgrades YESCRYPT)',
+      'if ! grep -qiE "^ENCRYPT_METHOD[[:space:]]+yescrypt" /etc/login.defs 2>/dev/null; then if grep -qE "^ENCRYPT_METHOD" /etc/login.defs 2>/dev/null; then sed -i "s/^ENCRYPT_METHOD.*/ENCRYPT_METHOD SHA512/" /etc/login.defs; else printf "ENCRYPT_METHOD SHA512\\n" >> /etc/login.defs; fi; fi',
+      'for K in SHA_CRYPT_MIN_ROUNDS SHA_CRYPT_MAX_ROUNDS; do if grep -qE "^${K}[[:space:]]" /etc/login.defs 2>/dev/null; then V=$(grep -E "^${K}[[:space:]]" /etc/login.defs | awk "{print \\$2}"); case "$V" in ""|*[!0-9]*) V=0;; esac; [ "$V" -ge 5000 ] 2>/dev/null || sed -i "s/^${K}[[:space:]].*/${K} 5000/" /etc/login.defs; else printf "${K} 5000\\n" >> /etc/login.defs; fi; done',
+    ].join('\n'),
+    verifyHint: 'Next audit reports AUTH-9230 as configured (rounds >= 5000).',
+    rationale: 'Configure password hashing rounds in /etc/login.defs',
+  },
+  {
+    checkId: 'AUTH-9262',
+    title: 'Install password-strength module (libpam-pwquality)',
+    os: 'linux',
+    action: 'config_hardening', // root execution - package install requires it (script_run_sandboxed drops to nobody on Linux)
+    // Lynis AUTH-9262 checks for the PRESENCE of pam_cracklib.so /
+    // pam_passwdqc.so / pam_pwquality.so in the PAM module directories - no
+    // PAM-stack configuration involved (verified against upstream
+    // include/tests_authentication). Install-only therefore flips the check;
+    // enabling the module in common-password stays a manual step on purpose
+    // (a malformed password stack breaks password changes).
+    script: [
+      '# VMR posture remediation - AUTH-9262: password-strength module present (PAM stack edits stay manual)',
+      'DEBIAN_FRONTEND=noninteractive apt-get install -y libpam-pwquality',
+    ].join('\n'),
+    verifyHint: 'Next audit reports AUTH-9262 as passed once pam_pwquality.so exists in the PAM module directories. Enabling it in common-password stays manual.',
+    rationale: 'Install a PAM module for password strength testing like pam_cracklib or pam_passwdqc or libpam-passwdqc',
+  },
 ];
 
 const catalogByCheck = new Map(POSTURE_CATALOG.map((e) => [e.checkId, e]));
