@@ -261,8 +261,9 @@ describe('EOL exceptions — quorum & lifecycle', () => {
     // Creator + approver in the foreign tenant
     const foreignOperator = jwt.sign({ sub: 'test-foreign-operator', email: 'foreign-operator@test.local', role: 'Operator', tenantId: 'tenant_eol_exc_t6_foreign' }, JWT_SECRET, { expiresIn: '1h' });
     const foreignTenantAdmin = jwt.sign({ sub: 'test-foreign-tenantadmin', email: 'foreign-tenantadmin@test.local', role: 'TenantAdmin', tenantId: 'tenant_eol_exc_t6_foreign' }, JWT_SECRET, { expiresIn: '1h' });
-    // The routes resolve the tenant by name 'default' (sibling pattern), so the
-    // foreign fixture tenant is minted with that name for the create/approve calls.
+    // The routes resolve the request tenant via currentTenantId (JWT claim,
+    // default-tenant fallback), so the foreign fixture tenant is minted with
+    // its own name for the create/approve calls.
     void foreignOperator;
     void foreignTenantAdmin;
 

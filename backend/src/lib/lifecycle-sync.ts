@@ -74,8 +74,11 @@ function baseRisk(vuln: any, device: any): number {
 }
 
 async function detectEol(device: any, identity: OsIdentity, lc: { state: LifecycleState; daysSinceEol: number | null; release?: any }) {
-  const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
-  const tenantId = tenant?.id || device.tenantId;
+  // Detector findings belong to the DEVICE's tenant — never the platform
+  // default. The old code resolved {name:'default'} first, which attributed
+  // every tenant's EOL detectors to `default` (tenant-B findings invisible to
+  // tenant-B, visible to default). Device.tenantId is NOT NULL by schema.
+  const tenantId = device.tenantId;
   const isSqlite = isSqliteUrl();
   const cveId = `EOL-${identity.product.toUpperCase()}-${identity.cycle.toUpperCase()}`;
   const eolIso = lc.release?.eolDate ? new Date(lc.release.eolDate).toISOString().slice(0, 10) : 'unknown';

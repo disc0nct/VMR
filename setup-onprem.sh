@@ -260,7 +260,9 @@ ok ".dockerignore files written"
 info "Building & starting stack (this can take a few minutes on first run)…"
 # Profile "full" enables Redis/NATS/MinIO (evidence store, shared cache).
 # Backend degrades gracefully when they are absent, but the on-prem install
-# provisions them, so start with the full profile.
+# provisions them, so start with the full profile. NOTE: NATS is
+# reserved/unwired (no backend client; realtime is Redis pub/sub +
+# file-journal) — it ships for future use, nothing depends on it.
 $DC --profile full up -d --build
 ok "Stack started"
 

@@ -235,7 +235,7 @@ export function KevCountdown({ findings, hostById, nextKev }: { findings?: any[]
           <div className="text-sm font-semibold flex items-center gap-2"><span className="w-2 h-2 rounded-full bg-[var(--danger)] transition-opacity" /> KEV COUNTDOWN {overdue && <Chip color="danger" size="sm" variant="soft">OVERDUE</Chip>}</div>
           <div className="mt-2 mono text-2xl font-bold">{overdue ? '00' : String(diffH).padStart(2,'0')}<span className="text-sm text-text-secondary">h</span> {overdue ? '00' : String(diffM).padStart(2,'0')}<span className="text-sm text-text-secondary">m</span></div>
           <div className="text-xs text-text-secondary mt-1">{kev.vulnerability.cveId} • {kev.vulnerability.description?.slice(0,40)} • {kev.hostname || kev.device?.hostname || hostById?.[kev.deviceId] || kev.deviceId} • SLA {slaDue.toLocaleDateString()}</div>
-          <div className="mt-2 mono text-xs bg-[var(--bg-app)] border border-[var(--danger)]/20 rounded px-2 py-1 text-text-secondary">Next window: Sat 02:00 UTC • 4h • approver required {kev.riskScore ? `• risk ${kev.riskScore}` : ''} • click to open KEV queue →</div>
+          <div className="mt-2 mono text-xs bg-[var(--bg-app)] border border-[var(--danger)]/20 rounded px-2 py-1 text-text-secondary">SLA {slaDue.toLocaleString()} {kev.riskScore ? `• risk ${kev.riskScore}` : ''} • click to open KEV queue →</div>
         </Card.Content>
       </Card>
     </Link>

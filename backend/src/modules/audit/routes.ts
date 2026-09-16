@@ -6,6 +6,36 @@ import { capArray } from '../../lib/cap.js';
 import { requireRole } from '../../middleware/auth.js';
 export const auditRouter = Router();
 
+// Tenant scope for audit reads. Data reality: appendAudit stamps the LITERAL
+// 't_default' on every row whose caller passes no tenantId (today: virtually
+// all rows), so a naive `where: { tenantId: <real-id> }` would return NOTHING.
+// Legacy platform rows ('t_default') belong to the `default` tenant's scope:
+// default-tenant callers see [own-id + 't_default'], foreign callers see only
+// their own id. `tenantFiltered` tells list endpoints whether the page can be
+// chain-consecutive: foreign slices never are (window check must be nulled,
+// not misreported), and default slices are only consecutive when no
+// out-of-scope rows exist anywhere in the table.
+// Exported for the report module (its auditEvents section needs the same
+// legacy mapping; findings/devices/tasks use real tenantIds).
+export async function auditScope(req: any): Promise<{ where: any; tenantFiltered: boolean }> {
+  const { currentTenantId } = await import('../../lib/tenant.js');
+  const tenantId = await currentTenantId(req);
+  // Fail closed: an unresolvable tenant matches nothing (never the full
+  // chain), and the slice is definitionally non-consecutive.
+  if (!tenantId) return { where: { tenantId: { in: [] } }, tenantFiltered: true };
+  const dflt: any = await prisma.tenant.findFirst({ where: { name: 'default' }, select: { id: true } }).catch(() => null);
+  const isDefault = !!dflt && String(dflt.id) === String(tenantId);
+  const scopeIds = isDefault ? [String(tenantId), 't_default'] : [String(tenantId)];
+  const where: any = { tenantId: scopeIds.length === 1 ? scopeIds[0] : { in: scopeIds } };
+  if (!isDefault) return { where, tenantFiltered: true };
+  try {
+    const outside = await prisma.auditEvent.count({ where: { tenantId: { notIn: scopeIds } } });
+    return { where, tenantFiltered: outside > 0 };
+  } catch {
+    return { where, tenantFiltered: true };
+  }
+}
+
 // Fallback in-memory chain when DB not available — real chain is in Prisma (sqlite file:./dev.db or postgres)
 let chain: any[] = [];
 let prevHash = 'genesis';
@@ -224,8 +254,13 @@ if (process.env.NODE_ENV !== 'production' && chain.length === 0) {
 // (not the windowed check). Read-only; same RBAC as the other audit GET
 // routes (any authenticated role via the global GET guard, no extra gate).
 // Returns { chainValid, valid (alias), events, checkedAt }.
-auditRouter.get('/verify', async (_req, res) => {
+auditRouter.get('/verify', async (req, res) => {
   const data = await withDb(async () => {
+    // The hash chain is append-only and links across tenants, so validity is
+    // a GLOBAL structural property (a per-tenant slice cannot be verified
+    // honestly). Bodies never leave this endpoint — only the verdict plus a
+    // tenant-scoped event count, so no foreign content is disclosed.
+    const scope = await auditScope(req);
     const rows: any[] = await prisma.auditEvent.findMany({ orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] });
     const mapped = rows.map((e: any) => ({
       ...e,
@@ -234,7 +269,8 @@ auditRouter.get('/verify', async (_req, res) => {
       createdAt: e.createdAt.toISOString ? e.createdAt.toISOString() : String(e.createdAt),
     }));
     const chainValid = verifyChain(mapped);
-    return { chainValid, valid: chainValid, events: mapped.length, checkedAt: new Date().toISOString() };
+    const scoped = await prisma.auditEvent.count({ where: scope.where }).catch(() => mapped.length);
+    return { chainValid, valid: chainValid, events: scoped, checkedAt: new Date().toISOString() };
   }, async () => {
     const chainValid = verifyChain(chain);
     return { chainValid, valid: chainValid, events: chain.length, checkedAt: new Date().toISOString() };
@@ -280,8 +316,12 @@ auditRouter.get('/', async (req, res) => {
     }
     return e;
   };
+  // Hoisted so the DB and fallback closures share one scope computation.
+  const scope = await auditScope(req);
   const data = await withDb(async () => {
-    const where: any = {};
+    // Tenant scoping via auditScope (legacy 't_default' rows read as default
+    // scope — see helper). Non-consecutive slices null the window check.
+    const where: any = { ...scope.where };
     if (action) where.action = action;
     if (targetType) where.targetType = targetType;
     const [total, dbPage] = await Promise.all([
@@ -293,24 +333,31 @@ auditRouter.get('/', async (req, res) => {
     // Filtered queries return non-consecutive rows, so the windowed check
     // cannot verify them — a structurally-false `false` would read as
     // tamper. Return null + scope 'filtered' instead (R8); the full-chain
-    // verdict lives at GET /audit/verify.
+    // verdict lives at GET /audit/verify. A tenant slice that excludes rows
+    // (scope.tenantFiltered) is likewise non-consecutive → null with scope
+    // 'tenant-filtered' rather than a false tamper alarm.
     const filtered = !!(action || targetType);
+    const tenantFiltered = scope.tenantFiltered && !filtered;
     // chainValid is computed over the STORED payloads (pre-enrichment) so the
     // presentation-only reason/taskId additions never break the hash check.
-    const chainValid = filtered ? null : verifyChainWindow(raw);
+    const chainValid = (filtered || tenantFiltered) ? null : verifyChainWindow(raw);
     const mapped = raw.map(enrichAuditEvent);
-    return { events: mapped, total, limit, offset, chainValid, chainScope: filtered ? 'filtered' : 'window', source: 'db' };
+    return { events: mapped, total, limit, offset, chainValid, chainScope: filtered ? 'filtered' : tenantFiltered ? 'tenant-filtered' : 'window', source: 'db' };
   }, async () => {
     let filtered = [...chain];
+    // Same tenant scope as the DB path (memory rows carry tenantId too).
+    const tCond: any = (scope.where as any)?.tenantId;
+    if (typeof tCond === 'string') filtered = filtered.filter((e: any) => String(e.tenantId) === tCond);
+    else if (tCond?.in) filtered = filtered.filter((e: any) => (tCond.in as string[]).map(String).includes(String(e.tenantId)));
     if (action) filtered = filtered.filter(e => e.action === action);
     if (targetType) filtered = filtered.filter(e => e.targetType === targetType);
     filtered.sort((a,b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
     const total = filtered.length;
     const rawPage = filtered.slice(offset, offset + limit);
     const isFiltered = !!(action || targetType);
-    const chainValid = isFiltered ? null : verifyChainWindow(rawPage);
+    const chainValid = (isFiltered || scope.tenantFiltered) ? null : verifyChainWindow(rawPage);
     const page = rawPage.map(enrichAuditEvent);
-    return { events: page, total, limit, offset, chainValid, chainScope: isFiltered ? 'filtered' : 'window', source: 'fallback' };
+    return { events: page, total, limit, offset, chainValid, chainScope: isFiltered ? 'filtered' : scope.tenantFiltered ? 'tenant-filtered' : 'window', source: 'fallback' };
   });
   res.json(data);
 });

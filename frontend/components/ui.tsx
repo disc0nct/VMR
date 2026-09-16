@@ -155,8 +155,9 @@ export function Segments({ parts, label }: {
   parts: { value: number; color: string; name: string }[]; label?: string;
 }) {
   const total = parts.reduce((n, p) => n + Math.max(0, p.value), 0);
+  const text = parts.filter((p) => p.value > 0).map((p) => `${p.name}: ${p.value}`).join(", ");
   return (
-    <div className="flex h-1.5 rounded-full overflow-hidden bg-[var(--bg-code)]" role="img" aria-label={label}>
+    <div className="flex h-1.5 rounded-full overflow-hidden bg-[var(--bg-code)]" role="img" aria-label={label ? `${label} — ${text}` : text}>
       {total <= 0 ? null : parts.filter(p => p.value > 0).map((p, i) => (
         <div key={`${p.name}-${i}`} title={`${p.name}: ${p.value}`} className="h-full transition-[width] duration-500"
           style={{ width: `${(Math.max(0, p.value) / total) * 100}%`, backgroundColor: p.color }} />

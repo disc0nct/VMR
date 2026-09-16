@@ -32,8 +32,11 @@ export function PopupToast({ message, status, ok, onClose, ttlMs }: {
     return () => clearTimeout(t);
   }, [message, ttl]);
   if (!message) return null;
+  // Assertive for failures (announced immediately), polite otherwise.
+  // The Alert itself has no live region, so the wrapper carries it.
+  const live = inferred === "danger" ? "assertive" : "polite";
   return (
-    <div className="fixed bottom-4 right-4 z-50 w-full max-w-sm pointer-events-none">
+    <div className="fixed bottom-4 right-4 z-50 w-full max-w-sm pointer-events-none" role="status" aria-live={live}>
       <Alert status={inferred} className="pointer-events-auto shadow-xl">
         <Alert.Indicator />
         <Alert.Content>

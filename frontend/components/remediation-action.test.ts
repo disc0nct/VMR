@@ -28,12 +28,24 @@ describe("pickRemediationAction kernel purge routing", () => {
       vulnerability: { fixedVersion: "5.15.0-138.148~20.04.1" },
     };
     const r = pickRemediationAction(f);
-    expect(r.action).toBe("software_remove");
-    expect(r.pkg).toBe("linux-headers-5.15.0-46-generic");
-    expect((r as any).purge).toBe(true);
+    expect(r?.action).toBe("software_remove");
+    expect(r?.pkg).toBe("linux-headers-5.15.0-46-generic");
+    expect((r as any)?.purge).toBe(true);
   });
   it("non-kernel debian packages still pkg_update", () => {
     const f = { evidenceJson: { software: { name: "libssl1.1", version: "1.1.1f", vendor: "debian" } }, vulnerability: { fixedVersion: "1.1.1f-1ubuntu2.8" } };
-    expect(pickRemediationAction(f).action).toBe("pkg_update");
+    expect(pickRemediationAction(f)?.action).toBe("pkg_update");
+  });
+  it("refuses (null) when no real package exists: OS labels and lockfile targets never become action pkgs", () => {
+    const osLabel = { evidenceJson: { os: { product: "windows", release: "7" }, pkg: "Windows 7 (7601)", target: "/" }, vulnerability: { fixedVersion: "none" } };
+    expect(pickRemediationAction(osLabel)).toBeNull();
+    const lock = { evidenceJson: { scanner: "trivy", pkg: "poetry.lock", target: "poetry.lock" }, vulnerability: {} };
+    expect(pickRemediationAction(lock)).toBeNull();
+  });
+  it("pins the FIRST fixed version for every action (multi-fix lists are not installable)", () => {
+    const f = { evidenceJson: { software: { name: "openssl", version: "1.0" } }, vulnerability: { fixedVersion: "2.0.6, 1.26.17" } };
+    expect(pickRemediationAction(f)?.targetVersion).toBe("2.0.6");
+    const none = { evidenceJson: { software: { name: "openssl", version: "1.0" } }, vulnerability: { fixedVersion: "None" } };
+    expect(pickRemediationAction(none)?.targetVersion).toBe("latest");
   });
 });

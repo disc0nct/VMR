@@ -68,6 +68,11 @@ model Device {
   postureScore         Int? // 0-100, higher = more hardened
   postureGrade         String? // A-F
   postureAt            DateTime?
+  // Heartbeat-reported auditor facts (agent heartbeat postureTool blocks):
+  // which auditor build last ran on the host. Nullable + additive; the
+  // audit rows stay the source of truth for scores and findings.
+  postureTool          String?
+  postureToolVersion   String?
   postureAudits        PostureAudit[]
   postureFindings      PostureFinding[]
   postureAuditRequests PostureAuditRequest[]

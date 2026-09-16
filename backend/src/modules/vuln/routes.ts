@@ -8,10 +8,13 @@ import { currentTenantId } from '../../lib/tenant.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb, parseJsonField, isSqliteUrl } from '../../lib/db.js';
 import { matchesVuln, buildAliasIndex, candidateVulns } from '../../lib/version.js';
+import { getJwtSecret } from '../../lib/vault.js';
 
 export const vulnRouter = Router();
 
-const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
+// NOTE: JWT secret is read LAZILY via getJwtSecret() (lib/vault.ts) — never
+// captured at import time. An import-time capture goes stale after secret
+// rotation and bypasses the length/prefix fail-closed checks.
 
 // Fallback in-memory when DB not available (Windows without `prisma migrate`)
 // Real data is in Prisma (sqlite file:./dev.db or postgres) seeded via `seed.ts` + `intel` ingestor
@@ -70,7 +73,7 @@ function getRoleFromReq(req: any): { role: string | null; actorId: string | null
   const h = req.headers.authorization as string | undefined;
   if (!h?.startsWith('Bearer ')) return { role: null, actorId: null };
   try {
-    const payload: any = jwt.verify(h.slice(7), JWT_SECRET, { algorithms: ['HS256'] });
+    const payload: any = jwt.verify(h.slice(7), getJwtSecret(), { algorithms: ['HS256'] });
     return { role: payload.role || null, actorId: payload.sub || null };
   } catch {
     return { role: null, actorId: null };
@@ -227,9 +230,11 @@ vulnRouter.get('/', async (req, res) => {
     return [{ vulnerability: { cveId: sortDir } }];
   };
   const result = await withDb(async () => {
-    const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
+    // Request-tenant scoping (was: hardcoded {name:'default'} — tenant-B read
+    // tenant-A findings). getExcludedCves below already uses currentTenantId.
+    const tenantId = await currentTenantId(req);
     const where: any = {};
-    if (tenant) where.tenantId = tenant.id;
+    if (tenantId) where.tenantId = tenantId;
     // status filter: 'All' means no filter; operator-closed findings
     // (dismissed / false_positive / risk_accepted) are hidden unless
     // includeDismissed=true (wrap string filters in {in:[...]} so the two

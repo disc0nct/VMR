@@ -33,7 +33,10 @@ export function classifyFindingEvidence(raw: unknown): EvidenceKind {
 }
 
 /** KB number (digits only) harvested from kb-named evidence fields ONLY - a
- * bare digit run inside versions/builds is never a KB. */
+ * bare digit run inside versions/builds is never a KB. Within a kb-named
+ * field, the KB may be embedded in prose ("KB5040442 installed", "see
+ * KB 5040442") — match the KB-prefixed form anywhere in the value, else the
+ * whole value when it is exactly a KB-ish number. */
 export function extractEvidenceKb(raw: unknown): string {
   const ev = asObject(raw);
   if (!ev || typeof ev !== 'object') return '';
@@ -41,6 +44,8 @@ export function extractEvidenceKb(raw: unknown): string {
   const visit = (obj: any, key?: string) => {
     if (!obj || out.length) return;
     if (typeof obj === 'string' && key && /kb/i.test(key)) {
+      const em = obj.match(/(?:^|[^\dA-Za-z])KB[-\s]?(\d{5,8})(?![\d])/i);
+      if (em) { out.push(em[1]); return; }
       const m = obj.match(/^(?:KB)?(\d{5,8})$/i);
       if (m) { out.push(m[1]); return; }
     }

@@ -66,6 +66,10 @@ model Device {
   postureScore         Int? // 0-100, higher = more hardened
   postureGrade         String? // A-F
   postureAt            DateTime?
+  // Heartbeat-reported auditor facts (parity with schema.sqlite.prisma;
+  // sqlite migration posture_tool_columns). Nullable + additive.
+  postureTool          String?
+  postureToolVersion   String?
   postureAudits        PostureAudit[]
   postureFindings      PostureFinding[]
   postureAuditRequests PostureAuditRequest[]
@@ -418,7 +422,13 @@ model PostureRemediation {
   checkId         String // Lynis test id / Apotrope check id this remediates
   title           String
   action          String // agent action executed (e.g. script_run_sandboxed)
-  paramsJson      String // action params (sqlite String; postgres Json)
+  paramsJson      String // INTENTIONALLY String on BOTH dialects (unlike the
+                         // String->Json duality columns): every writer
+                         // stringifies and every reader parses string-or-object,
+                         // so the column is dialect-proof without a pg Json
+                         // migration (which has no migration history to ride on).
+                         // Do NOT "fix" to Json without guarded writes at all 7
+                         // sites in modules/posture/routes.ts + a pg migration.
   rationale       String? // auditor suggestion text (advisory)
   status          String   @default("proposed") // proposed | rejected | approved | dispatched | applied | failed | verify_pending | verified
   requestedBy     String?

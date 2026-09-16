@@ -31,6 +31,9 @@ describe('extractEvidenceKb', () => {
     expect(extractEvidenceKb({ os: { fixedBuild: '10.0.10240.18967' } })).toBe(''); // NOT a KB
     expect(extractEvidenceKb({ scanner: 'trivy', fixed: '1.26.18' })).toBe('');
     expect(extractEvidenceKb('{"kb":"KB1234567"}')).toBe('1234567');
+    expect(extractEvidenceKb({ missingKb: 'KB5040442 installed, reboot required' })).toBe('5040442');
+    expect(extractEvidenceKb({ kbHint: 'see KB 5031354 for details' })).toBe('5031354');
+    expect(extractEvidenceKb({ kb: '10.0.10240.18967' })).toBe(''); // KB-prefixed form required when embedded
   });
 });
 

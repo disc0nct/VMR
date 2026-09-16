@@ -6,7 +6,7 @@
 // pipeline; catalog scripts are platform-reviewed, never auditor-pasted.
 // NOTE: keep every user-visible string ASCII - consoles and editors on this
 // machine mangle non-ASCII (mojibake), and PS5.1 edits double-encode it.
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { Alert, Chip, SearchField, Label, Select, ListBox, ScrollShadow, Table } from "@heroui/react";
 import { Shell, PageHeader, Content } from "../../components/shell";
@@ -53,6 +53,19 @@ function remChip(status: string | null) {
   return <Chip color={m.color} variant="soft" size="sm" className="shrink-0">{m.label}</Chip>;
 }
 
+function serverMsg(j: any, fallback: string): string {
+  if (j && typeof j.conflict === "string" && j.conflict.trim()) return j.conflict;
+  if (j && typeof j.error === "string" && j.error.trim()) return j.error;
+  if (j && j.error !== undefined && j.error !== null) {
+    try {
+      return JSON.stringify(j.error);
+    } catch {
+      return fallback;
+    }
+  }
+  return fallback;
+}
+
 export default function PosturePage() {
   const { is } = useRole();
   const canAct = is(...OPS);
@@ -67,9 +80,17 @@ export default function PosturePage() {
   const [sevFilter, setSevFilter] = useState("All");
   const [busy, setBusy] = useState("");
   const [reloadKey, setReloadKey] = useState(0);
+  // Server-driven pagination (when the API returns total/page/pageSize);
+  // null = server did not paginate, fall back to client-side slicing.
+  const [serverTotal, setServerTotal] = useState<number | null>(null);
+  const [remError, setRemError] = useState("");
   // Findings pagination (Findings-page design: shared Pager BELOW the card).
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
+  // Latest busy value for the polling tick (the interval closure would
+  // otherwise capture a stale value and poll mid-action).
+  const busyRef = useRef("");
+  useEffect(() => { busyRef.current = busy; }, [busy]);
   // Search scroll lock: typing/clearing the search must not move the page
   // scrollbar or the inner table scroll (same pattern as Findings/Devices).
   const scrollLock = useRef({ y: 0, until: 0, mainH: 0, inners: [] as { el: HTMLElement; top: number }[] });
@@ -101,19 +122,51 @@ export default function PosturePage() {
     }
     const t = setTimeout(() => { main.style.minHeight = ''; }, 2600);
     return () => clearTimeout(t);
-  });
+  }, [page, pageSize, q, findings.length]);
+
+  // Filter-after-paginate guard: searching/filtering a 20-row server slice
+  // would only search the current page. When a filter is active, fetch the
+  // server max (page=1, pageSize=500) once and page client-side over the
+  // filtered set; otherwise use server pagination as before. effPage/effSize
+  // freeze while filtering so page turns do not refetch the same 500 rows.
+  const filterActive = q.trim() !== "" || sevFilter !== "All";
+  const effPage = filterActive ? 1 : page;
+  const effSize = filterActive ? 500 : pageSize;
 
   useEffect(() => {
+    const ctrl = new AbortController();
+    const sig = ctrl.signal;
     setLoadError("");
-    fetch(`${API}/posture/findings`, { headers: authHeaders() })
+    setRemError("");
+    fetch(`${API}/posture/findings?page=${effPage}&pageSize=${effSize}`, { headers: authHeaders(), signal: sig })
       .then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
-          .then((d) => { setDevices(d.devices || []); setSkippedHosts(d.skippedHosts || []); setFindings(d.findings || []); })
-      .catch(() => setLoadError("Failed to load posture data. Check the API and retry."));
-    fetch(`${API}/posture/remediations`, { headers: authHeaders() })
+          .then((d) => {
+            if (sig.aborted) return;
+            setDevices(d.devices || []);
+            setSkippedHosts(d.skippedHosts || []);
+            setFindings(d.findings || []);
+            // Server pagination is optional: only trust it when the fields
+            // are present with the expected shapes.
+            if (typeof d.total === "number" && Number.isFinite(d.total)) {
+              setServerTotal(d.total);
+            } else {
+              setServerTotal(null);
+            }
+          })
+      .catch((e: any) => { if (sig.aborted || e?.name === "AbortError") return; setLoadError("Failed to load posture data. Check the API and retry."); });
+    fetch(`${API}/posture/remediations`, { headers: authHeaders(), signal: sig })
       .then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
-      .then((d) => setRems(d.remediations || []))
-      .catch(() => setRems([]));
-  }, [reloadKey]);
+      .then((d) => { if (sig.aborted) return; setRems(d.remediations || []); setRemError(""); })
+      // Keep previous rows on failure - the card stays useful and the
+      // Alert below offers a Retry.
+      .catch((e: any) => { if (sig.aborted || e?.name === "AbortError") return; setRemError("Failed to load remediation activity. Showing last known rows."); });
+    // Poll every 30s; skip the tick while an action is in flight.
+    const t = setInterval(() => {
+      if (busyRef.current) return;
+      setReloadKey((k) => k + 1);
+    }, 30000);
+    return () => { ctrl.abort(); clearInterval(t); };
+  }, [reloadKey, effPage, effSize, filterActive]);
 
   // Evidence line for a remediation row: verified -> the proving audit;
   // failed/rejected -> the reason or command output excerpt.
@@ -150,7 +203,7 @@ export default function PosturePage() {
       });
       const j = await res.json().catch(() => ({}));
       if (!res.ok) {
-        setStatusMsg(`Audit request failed: ${typeof j.error === "string" ? j.error : JSON.stringify(j.error)}`);
+        setStatusMsg(`Audit request failed: ${serverMsg(j, "unknown error")}`);
       } else {
         setStatusMsg(j.duplicate ? `An audit is already in progress on ${hostname}.` : `Audit requested on ${hostname} - scores update when it completes.`);
       }
@@ -171,7 +224,7 @@ export default function PosturePage() {
       });
       const j = await res.json().catch(() => ({}));
       if (!res.ok) {
-        setStatusMsg(`Remediation proposal failed: ${typeof j.error === "string" ? j.error : JSON.stringify(j.error)}`);
+        setStatusMsg(`Remediation proposal failed: ${serverMsg(j, "unknown error")}`);
       } else {
         setStatusMsg(`Proposed ${checkId} - approve it to dispatch the reviewed change.`);
         setReloadKey((k) => k + 1);
@@ -193,7 +246,7 @@ export default function PosturePage() {
       });
       const j = await res.json().catch(() => ({}));
       if (!res.ok) {
-        setStatusMsg(`Approve failed: ${typeof j.error === "string" ? j.error : JSON.stringify(j.error)}`);
+        setStatusMsg(`Approve failed: ${serverMsg(j, "unknown error")}`);
       } else {
         setStatusMsg("Approved - the change dispatches on the agent's next heartbeat and is verified by the next audit.");
         setReloadKey((k) => k + 1);
@@ -215,7 +268,7 @@ export default function PosturePage() {
       });
       if (!res.ok) {
         const j = await res.json().catch(() => ({}));
-        setStatusMsg(`Reject failed: ${typeof j.error === "string" ? j.error : JSON.stringify(j.error)}`);
+        setStatusMsg(`Reject failed: ${serverMsg(j, "unknown error")}`);
       } else {
         setStatusMsg("Rejected.");
         setReloadKey((k) => k + 1);
@@ -227,7 +280,7 @@ export default function PosturePage() {
     }
   };
 
-  const filtered = findings.filter((f) => {
+  const filtered = useMemo(() => findings.filter((f) => {
     if (sevFilter !== "All" && f.status !== sevFilter.toLowerCase()) return false;
     if (q.trim()) {
       const needle = q.trim().toLowerCase();
@@ -235,20 +288,30 @@ export default function PosturePage() {
       if (!hay.includes(needle)) return false;
     }
     return true;
-  });
+  }), [findings, sevFilter, q]);
 
-  // Client-side pagination over the filtered set; page resets on filter
-  // changes and clamps when the set shrinks.
+  // Pagination: prefer the server total when the API paginates (the fetch
+  // above already asked for this page); otherwise slice client-side as
+  // before. While filtering, force the client path over the 500-row set so
+  // search covers more than the current page. Page resets on filter changes
+  // and clamps when the set shrinks.
   useEffect(() => { setPage(1); }, [q, sevFilter, pageSize]);
-  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+  const serverPaged = serverTotal !== null && !filterActive;
+  const displayTotal = serverPaged ? (serverTotal as number) : filtered.length;
+  const totalPages = Math.max(1, Math.ceil(displayTotal / pageSize));
   const safePage = Math.min(Math.max(1, page), totalPages);
-  const paged = filtered.slice((safePage - 1) * pageSize, safePage * pageSize);
+  const paged = serverPaged ? filtered : filtered.slice((safePage - 1) * pageSize, safePage * pageSize);
 
   return (
     <Shell active="/posture">
       <PageHeader
         title="Posture"
         subtitle="Configuration hardening across the fleet - Lynis (Linux) and Apotrope (Windows) audits, remediated in their own workflow and verified by re-audit"
+        actions={
+          <Button variant="secondary" size="sm" onClick={() => setReloadKey((k) => k + 1)}>
+            Refresh
+          </Button>
+        }
       />
       <Content>
         {loadError ? (
@@ -326,6 +389,18 @@ export default function PosturePage() {
         {/* Remediation activity - the posture-own workflow's state. A VERIFIED
             check disappears from the findings table (it passes now), so its
             evidence lives HERE; FAILED rows carry the command output. */}
+        {remError ? (
+          <Alert status="danger">
+            <Alert.Indicator />
+            <Alert.Content>
+              <Alert.Title className="text-xs font-semibold">Remediation activity may be stale</Alert.Title>
+              <Alert.Description className="text-xs">{remError}</Alert.Description>
+            </Alert.Content>
+            <Button variant="secondary" size="sm" className="shrink-0" onClick={() => setReloadKey((k) => k + 1)}>
+              Retry
+            </Button>
+          </Alert>
+        ) : null}
         <Card title={`Remediation activity (${rems.length})`} subtitle="Posture-own workflow - every change is verified by a re-audit, with the evidence audit recorded">
           {rems.length === 0 ? (
             <p className="text-xs text-text-muted">
@@ -387,7 +462,7 @@ export default function PosturePage() {
         </Card>
 
         {/* Fleet findings */}
-        <Card title={`Findings (${filtered.length.toLocaleString()})`} subtitle="Latest audit per host - remediate via the platform-reviewed catalog, verified by re-audit">
+        <Card title={`Findings (${displayTotal.toLocaleString()})`} subtitle="Latest audit per host - remediate via the platform-reviewed catalog, verified by re-audit">
           <div className="flex gap-3 flex-wrap mb-3">
             <div className="min-w-[260px] flex-1">
               <SearchField
@@ -507,12 +582,12 @@ export default function PosturePage() {
 
         {/* Pagination dock - SAME design as the Findings page: shared Pager
             rendered BELOW the card (not inside it). */}
-        {filtered.length > 0 && (
+        {displayTotal > 0 && (
           <Pager
             page={safePage}
             totalPages={totalPages}
             pageSize={pageSize}
-            total={filtered.length}
+            total={displayTotal}
             onPage={(p) => { lockScroll(); setPage(p); }}
             onPageSize={(s) => { lockScroll(); setPageSize(s); setPage(1); }}
           />

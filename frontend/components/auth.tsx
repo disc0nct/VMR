@@ -79,14 +79,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const logout = useCallback(() => {
     // Capture headers BEFORE clearing storage so the logout call (if any) is
     // authenticated; authHeaders() omits Authorization when logged out, so we
-    // never emit `Bearer null` / `Bearer undefined`.
+    // never emit `Bearer null` / `Bearer undefined`. The call is UNCONDITIONAL
+    // (not gated on a localStorage token): cookie-only sessions have no Bearer
+    // but still need the backend to clear the HttpOnly cookie; the endpoint is
+    // safe to hit logged-out (revokes-if-present + clears, never errors).
     const headers = authHeaders();
-    const hasToken = Boolean(headers.Authorization);
     localStorage.removeItem("vmr_token");
     localStorage.removeItem("vmr_user");
+    // Clears any legacy JS-readable cookie from older builds; the HttpOnly
+    // server cookie is cleared by POST /auth/logout below (credentials carry
+    // it, and the backend clearCookies it).
     document.cookie = "vmr_token=; path=/; max-age=0; SameSite=Lax";
     window.dispatchEvent(new Event("vmr-auth-change"));
-    if (hasToken) fetch(`${API}/auth/logout`, { method: "POST", headers }).catch(() => {});
+    fetch(`${API}/auth/logout`, { method: "POST", headers, credentials: "include" }).catch(() => {});
   }, []);
 
   return (

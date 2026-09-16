@@ -120,7 +120,40 @@ if errorlevel 1 goto BuildAgentFail
 set GOOS=
 set GOARCH=
 popd
+rem 4. Win7 / Server 2008 R2 artifact: SEPARATE binary built with the legacy
+rem    Go 1.20 toolchain (last Go whose PE headers Win7 loads; a modern-Go
+rem    binary silently refuses to start there - the round-5 bricking class).
+call :BuildAgentWin7
 echo   Agent binaries OK ^(agent\dist^)
+goto :eof
+:BuildAgentWin7
+if not exist "C:\tools\go-1.20.14\bin\go.exe" (
+  echo   Win7 agent skipped ^(legacy Go not at C:\tools\go-1.20.14 - modern agent unaffected^)
+  goto :eof
+)
+set VMRROOT=%CD%
+set TMPBUILD=%TEMP%\vmr-agent-win7-%RANDOM%%RANDOM%
+mkdir "%TMPBUILD%" >nul 2>&1
+copy "agent\supervisor\*.go" "%TMPBUILD%\" >nul 2>&1
+if exist "agent\supervisor\go.sum" copy "agent\supervisor\go.sum" "%TMPBUILD%\" >nul 2>&1
+powershell -NoProfile -Command "(Get-Content 'agent\supervisor\go.mod' -Raw) -replace 'go 1\.[0-9.]+','go 1.20' -replace 'golang.org/x/sys v[0-9.]+','golang.org/x/sys v0.17.0' | Set-Content '%TMPBUILD%\go.mod' -NoNewline -Encoding ASCII" >nul 2>&1
+pushd "%TMPBUILD%"
+set GOOS=windows
+set GOARCH=amd64
+set GOFLAGS=-mod=mod
+call "C:\tools\go-1.20.14\bin\go.exe" build -trimpath -ldflags "-s -w" -o "%VMRROOT%\agent\dist\vmr-agent-windows-amd64-win7.exe" . >nul 2>&1
+if errorlevel 1 (
+  echo   Win7 agent build failed ^(modern agent unaffected - start continues^)
+) else (
+  echo   Win7 agent OK ^(vmr-agent-windows-amd64-win7.exe, Go 1.20 build^)
+)
+set GOFLAGS=
+set GOOS=
+set GOARCH=
+popd
+rd /s /q "%TMPBUILD%" >nul 2>&1
+set VMRROOT=
+set TMPBUILD=
 goto :eof
 :BuildAgentFail
 set GOOS=

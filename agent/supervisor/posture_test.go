@@ -1,8 +1,12 @@
 package main
 
 import (
+	"encoding/json"
+	"os"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Fixtures below are REAL output captured live from Lynis 3.1.7 on the
@@ -105,7 +109,10 @@ func TestParseApotropeJSONDefensiveFixture(t *testing.T) {
 	    {"check_id": "RDP-004", "title": "RDP without NLA", "result": "fail"}
 	  ]
 	}`
-	report, findings := parseApotropeJSON(data)
+	report, findings, err := parseApotropeJSON(data)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	if report.Score != 75 || report.Grade != "C" {
 		t.Fatalf("score/grade wrong: %d %q", report.Score, report.Grade)
 	}
@@ -134,9 +141,32 @@ func TestParseApotropeJSONDefensiveFixture(t *testing.T) {
 }
 
 func TestParseApotropeJSONGarbageFailsSoft(t *testing.T) {
-	report, findings := parseApotropeJSON("this is not json")
+	report, findings, err := parseApotropeJSON("this is not json")
+	if err != nil {
+		t.Fatalf("garbage must fail soft without error: %v", err)
+	}
 	if report.Tool != "apotrope" || len(findings) != 0 {
 		t.Fatalf("garbage must fail soft: %+v %v", report, findings)
+	}
+}
+
+func TestParseApotropeJSONScoreRangeRejected(t *testing.T) {
+	for _, score := range []int{-1, -50, 101, 250} {
+		data := `{"score": ` + strconv.Itoa(score) + `, "findings": []}`
+		report, _, err := parseApotropeJSON(data)
+		if err == nil {
+			t.Fatalf("score %d must be rejected, got report %+v", score, report)
+		}
+		if !strings.Contains(err.Error(), "out of 0-100 range") {
+			t.Fatalf("score %d error must name the range, got: %v", score, err)
+		}
+	}
+	// Boundary scores stay valid.
+	for _, score := range []int{0, 100} {
+		data := `{"score": ` + strconv.Itoa(score) + `, "findings": []}`
+		if _, _, err := parseApotropeJSON(data); err != nil {
+			t.Fatalf("score %d must be accepted, got: %v", score, err)
+		}
 	}
 }
 
@@ -160,5 +190,100 @@ func TestWindowsBuildNumberParsing(t *testing.T) {
 	}
 	for in := range cases {
 		_ = in // exercised via runPostureAuditAndPush integration, not here
+	}
+}
+
+func TestTryBeginAuditContention(t *testing.T) {
+	// Ensure a clean start even if a prior test leaked the slot.
+	endAudit()
+	if !tryBeginAudit() {
+		t.Fatalf("first tryBeginAudit should succeed")
+	}
+	if tryBeginAudit() {
+		// Leaked double-acquire: release both before failing.
+		endAudit()
+		endAudit()
+		t.Fatalf("second tryBeginAudit while held should return false")
+	}
+	endAudit()
+	if !tryBeginAudit() {
+		t.Fatalf("tryBeginAudit after endAudit should succeed")
+	}
+	endAudit()
+}
+
+func TestPostureLastAuditWriteReadRoundtrip(t *testing.T) {
+	cfg := Config{DataDir: t.TempDir()}
+	if tool, ver, at, queued := readPostureLastAudit(cfg); tool != "" || ver != "" || at != "" || queued {
+		t.Fatalf("expected empty for missing last-audit, got %q %q %q %v", tool, ver, at, queued)
+	}
+	writePostureLastAudit(cfg, "lynis", "3.1.7", "2026-09-16T00:00:00Z", false)
+	tool, ver, at, queued := readPostureLastAudit(cfg)
+	if tool != "lynis" || ver != "3.1.7" || at != "2026-09-16T00:00:00Z" || queued {
+		t.Fatalf("roundtrip mismatch: %q %q %q %v", tool, ver, at, queued)
+	}
+	// Queued path roundtrips queued=true.
+	writePostureLastAudit(cfg, "apotrope", "0.2.0", "2026-09-16T01:00:00Z", true)
+	if tool, ver, at, queued := readPostureLastAudit(cfg); tool != "apotrope" || ver != "0.2.0" || at != "2026-09-16T01:00:00Z" || !queued {
+		t.Fatalf("queued roundtrip mismatch: %q %q %q %v", tool, ver, at, queued)
+	}
+	// omitempty backward-compat: queued=false stays omitted so pre-upgrade
+	// records keep their exact old shape, and old files without the field
+	// read back as queued=false.
+	writePostureLastAudit(cfg, "lynis", "3.1.7", "2026-09-16T00:00:00Z", false)
+	raw, _ := os.ReadFile(postureLastAuditPath(cfg))
+	if strings.Contains(string(raw), "queued") {
+		t.Fatalf("queued=false must be omitted: %s", string(raw))
+	}
+	legacy := `{"tool":"lynis","version":"3.1.7","at":"2026-09-16T00:00:00Z"}`
+	_ = os.WriteFile(postureLastAuditPath(cfg), []byte(legacy), 0600)
+	if _, _, _, queued := readPostureLastAudit(cfg); queued {
+		t.Fatalf("legacy record without queued must read back false")
+	}
+	// Corrupt file must read back as unknown, not error.
+	_ = os.WriteFile(postureLastAuditPath(cfg), []byte("not json"), 0600)
+	if tool, ver, at, queued := readPostureLastAudit(cfg); tool != "" || ver != "" || at != "" || queued {
+		t.Fatalf("expected empty for corrupt last-audit, got %q %q %q %v", tool, ver, at, queued)
+	}
+}
+
+func TestPostureAuditedAtNowRFC3339(t *testing.T) {
+	s := postureAuditedAtNow()
+	if s == "" {
+		t.Fatalf("empty timestamp")
+	}
+	if _, err := time.Parse(time.RFC3339, s); err != nil {
+		t.Fatalf("not RFC3339: %q (%v)", s, err)
+	}
+}
+
+func TestPostureReportFreshnessJSON(t *testing.T) {
+	// runPostureAuditAndPush needs network + a real auditor, so freshness
+	// is covered here at the report/JSON level plus the timestamp helper
+	// above. No Windows-only Apotrope golden test: no real sample exists.
+	r := postureReport{
+		Tool: "lynis", ToolVersion: "3.1.7", Score: 63,
+		AuditedAt: "2026-09-16T00:00:00Z", DurationSec: 42,
+		Findings: []postureFinding{},
+	}
+	b, err := json.Marshal(r)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var m map[string]interface{}
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if m["auditedAt"] != "2026-09-16T00:00:00Z" {
+		t.Fatalf("auditedAt missing/wrong: %s", string(b))
+	}
+	if n, ok := m["durationSec"].(float64); !ok || int(n) != 42 {
+		t.Fatalf("durationSec missing/wrong: %s", string(b))
+	}
+	// omitempty: zero values stay omitted for backward compat.
+	empty := postureReport{Tool: "lynis"}
+	be, _ := json.Marshal(empty)
+	if strings.Contains(string(be), "auditedAt") || strings.Contains(string(be), "durationSec") {
+		t.Fatalf("zero freshness fields must be omitted: %s", string(be))
 	}
 }

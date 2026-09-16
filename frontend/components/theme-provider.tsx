@@ -19,9 +19,13 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     localStorage.setItem("vmr-theme", t);
   }
   function toggle() {
-    const next = theme === "dark" ? "light" : "dark";
-    apply(next);
-    setTheme(next);
+    // Functional update: rapid double-toggles otherwise race on the stale
+    // `theme` closure (both flips read the same value, net no-op).
+    setTheme((t) => {
+      const next = t === "dark" ? "light" : "dark";
+      apply(next);
+      return next;
+    });
   }
   return <Ctx.Provider value={{ theme, toggle }}>{children}</Ctx.Provider>;
 }

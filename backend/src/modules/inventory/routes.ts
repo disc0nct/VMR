@@ -41,6 +41,7 @@ import { deriveFindingPackage, firstFixed as firstFixedLib } from '../../lib/fin
 import { findingIndexFields, taskIndexFields, isKernelPinnedPkg } from '../../lib/finding-index.js';
 import { policyScoped, policiesScoped } from '../../lib/policy.js';
 import { findingRiskFor } from '../../lib/finding-risk.js';
+import { postureGradeFor } from '../../lib/posture-grade.js';
 
 // Finding states a fresh ingest may REOPEN onto the same row when the
 // vulnerability is seen again. Dismissed stays dismissed (operator decision);
@@ -700,14 +701,17 @@ inventoryRouter.get('/', async (req, res) => {
     // a hostname into the one search box they can see). Matches hostname,
     // group, or os (case-insensitive on sqlite LIKE).
     if (qRaw) where.OR = [{ hostname: { contains: qRaw } }, { group: { contains: qRaw } }, { os: { contains: qRaw } }];
-    // Get default tenant
-    const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
-    if (tenant) where.tenantId = tenant.id;
+    // Request-tenant scoping (was: hardcoded {name:'default'} — tenant-B read
+    // tenant-A hosts). Unresolvable tenant sees nothing (fail closed).
+    const { currentTenantId: ctid } = await import('../../lib/tenant.js');
+    const listTid = await ctid(req);
+    if (listTid) where.tenantId = listTid;
+    else where.tenantId = { in: [] };
     if (group) where.group = group;
     const devs = await prisma.device.findMany({ where, orderBy: { lastSeen: 'desc' }, include: { agent: true } });
     // Lifecycle payloads: one batched query for all active exceptions (no N+1).
-    const tenantIdForLifecycle = tenant?.id;
-    const excRows: any[] = await prisma.eolException.findMany({ where: tenantIdForLifecycle ? { tenantId: tenantIdForLifecycle } : {} });
+    const tenantIdForLifecycle = listTid;
+    const excRows: any[] = await prisma.eolException.findMany({ where: tenantIdForLifecycle ? { tenantId: tenantIdForLifecycle } : { tenantId: { in: [] } } });
     const excByDevice = new Map(excRows.map((e: any) => [e.deviceId, e]));
     // Pending-reboot flags: one batched task query for all listed devices.
     const rebootByDevice = await pendingRebootForDevices(devs.map((d: any) => d.id));
@@ -900,8 +904,8 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
         }
         await prisma.agent.upsert({
           where: { deviceId: updated.id },
-          update: { managersJson: JSON.stringify(stored) },
-          create: { deviceId: updated.id, version: '0.1.0', status: 'active', managersJson: JSON.stringify(stored) },
+          update: { managersJson: (isSqliteUrl() ? JSON.stringify(stored) : stored) as any },
+          create: { deviceId: updated.id, version: '0.1.0', status: 'active', managersJson: (isSqliteUrl() ? JSON.stringify(stored) : stored) as any },
         });
       }
     } catch (e) {
@@ -1646,6 +1650,7 @@ const postureSchema = z.object({
   warned: z.number().int().min(0).default(0),
   hostname: z.string().max(128).optional(),
   osName: z.string().max(128).optional(),
+  auditedAt: z.string().max(64).optional(),
   findings: z.array(z.object({
     checkId: z.string().min(1).max(128),
     title: z.string().max(512).default(''),
@@ -1667,13 +1672,52 @@ export async function postureAutoAuditEnabled(): Promise<boolean> {
 }
 
 inventoryRouter.post('/:id/posture', async (req, res) => {
-  markAlive(req.params.id); // authenticated agent contact = liveness proof
   const parsed = postureSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.issues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; ') });
+  // Tenant guard runs BEFORE markAlive (mirrors GET /:id/posture):
+  // cross-tenant callers get 404 without disclosing existence and must not
+  // refresh liveness for a device outside their tenant. A guard failure is
+  // a 500, a foreign device a 404.
+  {
+    let scoped: any = null;
+    try {
+      const { deviceInTenant } = await import('../../lib/tenant.js');
+      scoped = await deviceInTenant(req.params.id, req);
+    } catch {
+      return res.status(500).json({ error: 'Tenant check failed' });
+    }
+    if (scoped === null && (await isDbAvailable())) return res.status(404).json({ error: 'Device not found' });
+  }
+  markAlive(req.params.id); // scoped agent contact = liveness proof
   if (!(await postureAutoAuditEnabled())) {
     return res.status(409).json({ error: 'Posture auditing is disabled on the platform (posture_auto_audit=false) - report dropped', code: 'POSTURE_DISABLED' });
   }
   const data = parsed.data;
+  // Stale-report gate: an auditedAt older than 48h is dropped with NO writes.
+  // Fresh/parseable continues; absent continues (older agents omit the field —
+  // the push itself is liveness). Unparseable-when-present and future-dated
+  // reports (>5min clock skew, mirroring the heartbeat future bound) are
+  // dropped: neither is an honest fresh audit.
+  if (data.auditedAt !== undefined) {
+    const at = Date.parse(data.auditedAt);
+    if (!Number.isFinite(at)) {
+      return res.status(409).json({ error: 'Posture report auditedAt is not a parseable timestamp - report dropped', code: 'INVALID_REPORT' });
+    }
+    if (at - Date.now() > 5 * 60 * 1000) {
+      return res.status(409).json({ error: 'Posture report auditedAt is in the future - report dropped', code: 'FUTURE_REPORT' });
+    }
+    if (Date.now() - at > 48 * 3600 * 1000) {
+      try {
+        const { appendAudit } = await import('../audit/routes.js');
+        await appendAudit({ action: 'posture.audit_stale_dropped', targetType: 'device', targetId: req.params.id, afterJson: { auditedAt: data.auditedAt } });
+      } catch {}
+      return res.status(409).json({ error: 'Posture report is stale (auditedAt older than 48h) - report dropped', code: 'STALE_REPORT' });
+    }
+  }
+  // Server-side grade: the client grade is untrusted input, always re-derived
+  // from the numeric score; the server value feeds the audit row, the device
+  // snapshot, and the audit log.
+  const grade = postureGradeFor(data.score);
   const result = await withDb<{ stored: number; auditId: string | null } | null>(async () => {
     const dev = await prisma.device.findUnique({ where: { id: req.params.id }, select: { id: true } });
     if (!dev) return null;
@@ -1683,7 +1727,7 @@ inventoryRouter.post('/:id/posture', async (req, res) => {
         tool: data.tool,
         toolVersion: data.toolVersion,
         score: data.score,
-        grade: data.grade ?? null,
+        grade,
         passedCount: data.passed,
         failedCount: data.failed,
         warnedCount: data.warned,
@@ -1696,7 +1740,7 @@ inventoryRouter.post('/:id/posture', async (req, res) => {
           auditId: audit.id,
           deviceId: req.params.id,
           tool: data.tool,
-          checkId: f.checkId,
+          checkId: String(f.checkId || '').trim().toUpperCase(),
           title: f.title,
           severity: f.severity,
           status: f.status,
@@ -1709,7 +1753,7 @@ inventoryRouter.post('/:id/posture', async (req, res) => {
     // Denormalized snapshot for devices list/detail views.
     await prisma.device.update({
       where: { id: req.params.id },
-      data: { postureScore: data.score, postureGrade: data.grade ?? null, postureAt: new Date() },
+      data: { postureScore: data.score, postureGrade: grade, postureAt: new Date() },
     });
     // Posture workflow hooks: a fresh report (a) completes any running
     // on-demand audit request for this device, (b) re-evaluates verify_pending
@@ -1718,11 +1762,16 @@ inventoryRouter.post('/:id/posture', async (req, res) => {
     try {
       const pm = await import('../posture/routes.js');
       await pm.completeRunningRequests(req.params.id, audit.id);
-      await pm.verifyPostureRemediations(req.params.id, audit.id, new Set(data.findings.map((f: any) => String(f.checkId || '').toUpperCase())));
+      await pm.verifyPostureRemediations(
+        req.params.id,
+        audit.id,
+        new Set(data.findings.map((f: any) => String(f.checkId || '').toUpperCase())),
+        { tool: data.tool, failed: data.failed, warned: data.warned, findingCount: data.findings.length },
+      );
     } catch {}
     try {
       const { appendAudit } = await import('../audit/routes.js');
-      await appendAudit({ action: 'posture.audit_ingested', targetType: 'device', targetId: req.params.id, afterJson: { tool: data.tool, version: data.toolVersion, score: data.score, grade: data.grade, findings: data.findings.length } });
+      await appendAudit({ action: 'posture.audit_ingested', targetType: 'device', targetId: req.params.id, afterJson: { tool: data.tool, version: data.toolVersion, score: data.score, grade, findings: data.findings.length } });
     } catch {}
     return { stored: data.findings.length, auditId: audit.id };
   }, async () => {
@@ -1731,7 +1780,7 @@ inventoryRouter.post('/:id/posture', async (req, res) => {
     const d = devices.find((x: any) => x.id === req.params.id);
     if (!d) return null;
     d.postureScore = data.score;
-    d.postureGrade = data.grade ?? null;
+    d.postureGrade = grade;
     d.postureAt = new Date().toISOString();
     return { stored: data.findings.length, auditId: null as string | null };
   });
@@ -1745,18 +1794,35 @@ inventoryRouter.post('/:id/posture', async (req, res) => {
 // their audit and full history is retained per audit.
 inventoryRouter.get('/:id/posture', async (req, res) => {
   {
-    const { deviceInTenant } = await import('../../lib/tenant.js');
-    const scoped = await deviceInTenant(req.params.id, req);
+    let scoped: any = null;
+    try {
+      const { deviceInTenant } = await import('../../lib/tenant.js');
+      scoped = await deviceInTenant(req.params.id, req);
+    } catch {
+      return res.status(500).json({ error: 'Tenant check failed' });
+    }
     if (scoped === null && (await isDbAvailable())) return res.status(404).json({ error: 'No posture audit for this device' });
   }
   const result = await withDb<any | null>(async () => {
+    // Heartbeat-reported auditor facts ride along with the latest audit so
+    // the device card can show which tool build last ran on the host.
+    let pTool: string | null = null;
+    let pToolVer: string | null = null;
+    try {
+      const d: any = await prisma.device.findUnique({ where: { id: req.params.id }, select: { postureTool: true, postureToolVersion: true } });
+      if (d && typeof d.postureTool === 'string' && d.postureTool) pTool = d.postureTool;
+      if (d && typeof d.postureToolVersion === 'string' && d.postureToolVersion) pToolVer = d.postureToolVersion;
+    } catch {}
     const audits = await prisma.postureAudit.findMany({
       where: { deviceId: req.params.id },
       orderBy: { createdAt: 'desc' },
       take: 1,
       include: { findings: { orderBy: [{ status: 'asc' }, { checkId: 'asc' }] } },
     });
-    if (audits[0]) return audits[0];
+    if (audits[0]) {
+      const a: any = audits[0];
+      return { ...a, postureTool: pTool ?? a.tool ?? null, postureToolVersion: pToolVer ?? a.toolVersion ?? null };
+    }
     // No audit row: surface the honest SKIP reason from the latest completed
     // request (out-of-scope OS build etc.) so the UI never dead-ends on
     // "no audit - run one now" for a host that can never produce one.
@@ -1764,13 +1830,13 @@ inventoryRouter.get('/:id/posture', async (req, res) => {
       where: { deviceId: req.params.id, status: 'completed', reason: { not: null } },
       orderBy: { updatedAt: 'desc' },
     });
-    if (skip) return { skipped: true, reason: skip.reason, requestedAt: skip.createdAt, updatedAt: skip.updatedAt };
+    if (skip) return { skipped: true, reason: skip.reason, requestedAt: skip.createdAt, updatedAt: skip.updatedAt, postureTool: pTool, postureToolVersion: pToolVer };
     return null;
   }, async () => {
     await ensureFallbackSeeded();
     const d = devices.find((x: any) => x.id === req.params.id);
     if (!d || d.postureScore === undefined || d.postureScore === null) return null;
-    return { tool: 'unknown', score: d.postureScore, grade: d.postureGrade, createdAt: d.postureAt, findings: [] };
+    return { tool: 'unknown', score: d.postureScore, grade: d.postureGrade, createdAt: d.postureAt, findings: [], postureTool: (d as any).postureTool ?? null, postureToolVersion: (d as any).postureToolVersion ?? null };
   });
   if (!result) return res.status(404).json({ error: 'No posture audit for this device' });
   return res.json(result);
@@ -1923,7 +1989,30 @@ inventoryRouter.post('/:id/heartbeat', async (req, res) => {
     const result = await withDb(async () => {
     const dev: any = await prisma.device.findUnique({ where: { id: req.params.id }, include: { agent: true } });
     if (!dev) return null;
-    await prisma.device.update({ where: { id: req.params.id }, data: { lastSeen: new Date() } });
+    // Posture tool facts (heartbeat): the agent reports which auditor build
+    // it last ran (postureTool/postureToolVersion) plus when
+    // (postureLastAuditAt). Tool/version persist on every report; postureAt
+    // only advances on a valid recent timestamp NEWER than the stored value
+    // - heartbeat must never regress the ingest-stamped postureAt.
+    let posturePatch: Record<string, unknown> = {};
+    try {
+      const pTool = String((req.body as any)?.postureTool || '').trim().slice(0, 64);
+      const pToolVer = String((req.body as any)?.postureToolVersion || '').trim().slice(0, 64);
+      const patch: Record<string, unknown> = {};
+      if (pTool) patch.postureTool = pTool;
+      if (pToolVer) patch.postureToolVersion = pToolVer;
+      const rawAuditAt = (req.body as any)?.postureLastAuditAt;
+      if (typeof rawAuditAt === 'string' && rawAuditAt.trim()) {
+        const t = Date.parse(rawAuditAt.trim());
+        const nowMs = Date.now();
+        if (Number.isFinite(t) && t <= nowMs + 5 * 60 * 1000 && nowMs - t <= 48 * 3600 * 1000) {
+          const stored = dev.postureAt ? new Date(dev.postureAt).getTime() : NaN;
+          if (!Number.isFinite(stored) || t > stored) patch.postureAt = new Date(t);
+        }
+      }
+      posturePatch = patch;
+    } catch {}
+    await prisma.device.update({ where: { id: req.params.id }, data: { lastSeen: new Date(), ...posturePatch } });
     // Agent version tracking: the agent stamps its build version (ldflags or
     // sha-derived) into the heartbeat; the DB keeps it current so the fleet
     // list reflects self-updates instead of the enroll-time default forever.
@@ -1935,7 +2024,7 @@ inventoryRouter.post('/:id/heartbeat', async (req, res) => {
     let diskJsonPatch: Record<string, unknown> = {};
     const diskMb = Number((req.body as any)?.disk?.freeMb ?? (req.body as any)?.diskFreeMb);
     if (Number.isFinite(diskMb) && diskMb >= 0) {
-      diskJsonPatch = { diskJson: JSON.stringify({ freeMb: Math.round(diskMb), at: new Date().toISOString() }) };
+      diskJsonPatch = { diskJson: (isSqliteUrl() ? JSON.stringify({ freeMb: Math.round(diskMb), at: new Date().toISOString() }) : { freeMb: Math.round(diskMb), at: new Date().toISOString() }) as any };
     }
     if (dev.agent) {
       await prisma.agent.update({
@@ -2005,6 +2094,21 @@ inventoryRouter.post('/:id/heartbeat', async (req, res) => {
     const dev = devices.find(d => d.id === req.params.id);
     if (!dev) return null;
     dev.lastSeen = new Date().toISOString();
+    try {
+      const pTool = String((req.body as any)?.postureTool || '').trim().slice(0, 64);
+      const pToolVer = String((req.body as any)?.postureToolVersion || '').trim().slice(0, 64);
+      if (pTool) (dev as any).postureTool = pTool;
+      if (pToolVer) (dev as any).postureToolVersion = pToolVer;
+      const rawAuditAt = (req.body as any)?.postureLastAuditAt;
+      if (typeof rawAuditAt === 'string' && rawAuditAt.trim()) {
+        const t = Date.parse(rawAuditAt.trim());
+        const nowMs = Date.now();
+        if (Number.isFinite(t) && t <= nowMs + 5 * 60 * 1000 && nowMs - t <= 48 * 3600 * 1000) {
+          const stored = (dev as any).postureAt ? new Date((dev as any).postureAt).getTime() : NaN;
+          if (!Number.isFinite(stored) || t > stored) (dev as any).postureAt = new Date(t).toISOString();
+        }
+      }
+    } catch {}
     const commands: any[] = [];
     // Fallback: check in-memory tasks
     try {

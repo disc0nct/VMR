@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { POSTURE_CATALOG, postureCatalogFor } from './posture-catalog.js';
+import { CATALOG_VERSION, POSTURE_CATALOG, postureCatalogFor, scriptSha } from './posture-catalog.js';
 
 // Lock-test for the posture remediation catalog: this file is the safety
 // boundary (auditor text is NEVER executed - only these reviewed scripts
@@ -108,6 +108,53 @@ describe('posture-catalog contract', () => {
       for (const re of FORBIDDEN) {
         expect(re.test(e.script), `${e.checkId} forbids ${re}`).toBe(false);
       }
+    }
+  });
+
+  it('catalog version is a non-empty string', () => {
+    expect(typeof CATALOG_VERSION).toBe('string');
+    expect(CATALOG_VERSION.trim().length).toBeGreaterThan(0);
+  });
+
+  it('scriptSha is stable, 64-hex, and discriminates scripts', () => {
+    const shas = new Set<string>();
+    for (const e of POSTURE_CATALOG) {
+      const a = scriptSha(e.script);
+      const b = scriptSha(e.script);
+      expect(a, `${e.checkId} sha stable`).toBe(b);
+      // eslint-disable-next-line no-control-regex
+      expect(/^[0-9a-f]{64}$/.test(a), `${e.checkId} sha format`).toBe(true);
+      shas.add(a);
+    }
+    // Distinct scripts get distinct shas (BANN-7126/BANN-7130 intentionally
+    // share one script covering both files, so compare against the distinct
+    // script count, not the entry count).
+    expect(shas.size).toBe(new Set(POSTURE_CATALOG.map((e) => e.script)).size);
+    expect(scriptSha('a')).not.toBe(scriptSha('b'));
+  });
+
+  it('titles, verifyHints, and rationales are ASCII-only', () => {
+    for (const e of POSTURE_CATALOG) {
+      for (const field of ['title', 'verifyHint', 'rationale'] as const) {
+        // eslint-disable-next-line no-control-regex
+        expect(/^[\x00-\x7F]*$/.test(e[field]), `${e.checkId} ${field} ascii`).toBe(true);
+      }
+    }
+  });
+
+  it('every apt-get install entry carries an apt-get update guard', () => {
+    for (const e of POSTURE_CATALOG) {
+      if (/apt-get install/.test(e.script)) {
+        expect(/apt-get update/.test(e.script), `${e.checkId} update guard`).toBe(true);
+      }
+    }
+  });
+
+  it('every entry has non-empty verifyHint + rationale and action config_hardening', () => {
+    for (const e of POSTURE_CATALOG) {
+      expect(e.verifyHint.trim().length, `${e.checkId} verifyHint`).toBeGreaterThan(0);
+      expect(e.rationale.trim().length, `${e.checkId} rationale`).toBeGreaterThan(0);
+      expect(e.action, `${e.checkId} action`).toBe('config_hardening');
     }
   });
 });

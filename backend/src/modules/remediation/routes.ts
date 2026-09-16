@@ -19,6 +19,7 @@ import { checkIdempotency, storeIdempotency, getIdempotencyKeyFromReq } from '..
 import { capArray } from '../../lib/cap.js';
 import { VmrError, toErrorBody, warn } from '../../lib/errors.js';
 import { markAlive } from '../../lib/liveness.js';
+import { currentTenantId } from '../../lib/tenant.js';
 
 export const remediationRouter = Router();
 
@@ -270,9 +271,13 @@ remediationRouter.get('/', async (req, res) => {
   const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(limitRaw, 1), MAX_LIMIT) : DEFAULT_LIMIT;
   const offset = Number.isFinite(offsetRaw) ? Math.max(offsetRaw, 0) : 0;
   const data = await withDb(async () => {
-    const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
+    // Request-tenant scoping (was: hardcoded {name:'default'} — tenant-B
+    // operators saw tenant-A tasks). Unresolvable tenant → no filter only
+    // when no tenant resolves at all (fail-open matches sibling list routes;
+    // deviceId/status filters still apply).
+    const tenantId = await currentTenantId(req);
     const where: any = {};
-    if (tenant) where.tenantId = tenant.id;
+    if (tenantId) where.tenantId = tenantId;
     if (status) where.status = status;
     if (deviceId) where.deviceId = deviceId;
     const dbTasks: any[] = await prisma.remediationTask.findMany({ where, orderBy: { createdAt: 'desc' } });

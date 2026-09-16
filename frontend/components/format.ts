@@ -1,6 +1,8 @@
 /* Shared human-readable formatters for VMR dashboard widgets.
    Frozen exports — other agents import these by name. Do not rename. */
 
+import { derivePackageForAction, firstFixedVersion } from "../lib/finding-package";
+
 function capWord(w: string): string {
   if (!w) return w;
   return w.charAt(0).toUpperCase() + w.slice(1).toLowerCase();
@@ -148,18 +150,25 @@ export function isKernelPinnedName(pkg: string): boolean {
   );
 }
 
-export function pickRemediationAction(f: any): { action: "pip_update" | "npm_update" | "pkg_update" | "software_remove"; pkg: string; targetVersion: string; purge?: boolean } {  const ev: any = f?.evidenceJson || {};
+export function pickRemediationAction(f: any): { action: "pip_update" | "npm_update" | "pkg_update" | "software_remove"; pkg: string; targetVersion: string; purge?: boolean } | null {
+  // Single-derivation: package identity comes from derivePackageForAction()
+  // (lib/finding-package.ts — real installable packages only, never OS
+  // labels or lockfile targets) and the version from firstFixedVersion()
+  // (mirror of backend firstFixed()). A previous revision re-derived the pkg
+  // chain inline and returned the raw multi-fix list for pkg_update — both
+  // bypasses are closed here.
+  // Refuses (null) when no real package exists: callers fall back to a plain
+  // pkg_update with their own pkg chain, and the backend INVALID_PKG gate
+  // refuses the doomed task with guidance instead of queueing it.
+  const ev: any = f?.evidenceJson || {};
   const target = String(ev.target || "");
-  // Real package names only (a pip/npm pkg param must never be an OS label):
-  // software > pkg > package > priorEvidence of a resolved row.
-  const pkg = String(ev.software?.name || ev.pkg || ev.package || ev.priorEvidence?.software?.name || ev.priorEvidence?.pkg || "");
+  const pkg = derivePackageForAction(ev);
+  if (!pkg) return null;
   if (isKernelPinnedName(pkg)) return { action: "software_remove", pkg, targetVersion: "latest", purge: true };
-  const rawFixed = String(f?.vulnerability?.fixedVersion || "latest");
-  const firstFixed = (rawFixed.split(",")[0] || "").trim() || "latest";
-  const pinned = /^none$/i.test(firstFixed) ? "latest" : firstFixed;
+  const pinned = firstFixedVersion(f?.vulnerability?.fixedVersion ?? "latest");
   if (/python|pip|site-packages|dist-packages/i.test(target)) return { action: "pip_update", pkg, targetVersion: pinned };
   if (/npm|node\.js|javascript/i.test(target)) return { action: "npm_update", pkg, targetVersion: pinned };
-  return { action: "pkg_update", pkg, targetVersion: rawFixed || "latest" };
+  return { action: "pkg_update", pkg, targetVersion: pinned };
 }
 
 /* ── Frontend-fix helpers (pure, unit-tested in components/fixes.test.ts) ── */

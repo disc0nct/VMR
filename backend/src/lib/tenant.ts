@@ -3,8 +3,11 @@
 // open a tenant-B device detail and even schedule tasks onto a tenant-B host).
 import { prisma } from './prisma.js';
 
-const tenantCache = new Map<string, string | null>();
 const CACHE_TTL_MS = 60_000;
+// Bounded claim->tenant cache: entries expire by TTL and the map is swept
+// when it grows past CAP (unbounded growth = slow memory leak on tenants
+// with many distinct claims).
+const CACHE_CAP = 5000;
 type CacheEntry = { id: string | null; at: number };
 const cache = new Map<string, CacheEntry>();
 
@@ -26,6 +29,11 @@ export async function currentTenantId(req: any): Promise<string | null> {
       id = dflt?.id || null;
     }
   } catch { id = null; }
+  if (cache.size >= CACHE_CAP) {
+    const cutoff = Date.now() - CACHE_TTL_MS;
+    for (const [k, v] of cache) if (v.at < cutoff) cache.delete(k);
+    if (cache.size >= CACHE_CAP) cache.clear(); // pathological churn: drop all, TTL rebuilds
+  }
   cache.set(key, { id, at: Date.now() });
   return id;
 }

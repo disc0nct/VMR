@@ -40,6 +40,7 @@ import './worker/scan-scheduler.js';
 import './worker/scan-watchdog.js';
 import './worker/epss-refresh.js';
 import './worker/msrc-refresh.js';
+import './worker/posture-sweep.js';
 import { startTrivyReleaseWatcher } from './worker/trivy-release.js';
 if (process.env.NODE_ENV !== 'test') startTrivyReleaseWatcher();
 
@@ -78,7 +79,10 @@ app.use(helmet({
 // Missing Allow Origin ... 500" while CORS_ORIGIN listed only localhost).
 // CORS_ORIGIN adds remote consoles; it can no longer remove the loopback set.
 const LOOPBACK_ORIGINS = ['http://localhost:3000', 'http://127.0.0.1:3000', 'http://[::1]:3000'];
-const rawCors = process.env.CORS_ORIGIN?.split(',').map(s => s.trim()).filter(Boolean);
+// Trailing slashes stripped: operators write CORS_ORIGIN=http://host:3000/
+// but browsers send Origin WITHOUT the slash — an unstripped entry never
+// matches and produces a surprise 403.
+const rawCors = process.env.CORS_ORIGIN?.split(',').map(s => s.trim().replace(/\/+$/, '')).filter(Boolean);
 const corsOriginList = [...new Set([...(rawCors ?? []), ...LOOPBACK_ORIGINS])];
 const corsOptions: any = {
   origin: (origin: string | undefined, cb: (err: Error | null, allow?: boolean) => void) => {
@@ -95,7 +99,7 @@ app.use(cors(corsOptions));
 // is ~23MB of JSON. The override must be matched BEFORE the global parser —
 // body-parser sets req._body once parsed, so the global parser below skips
 // requests the inventory parser already handled.
-const INVENTORY_POST_RE = /^\/api\/v1\/(?:agents|devices)\/[^/]+\/inventory$/;
+const INVENTORY_POST_RE = /^\/api\/v1\/(?:agents|devices)\/[^/]+\/(inventory|posture)$/;
 app.use((req: any, res, next) => {
   if (req.method === 'POST' && INVENTORY_POST_RE.test((req.originalUrl || req.url).split('?')[0])) {
     return express.json({ limit: '25mb' })(req, res, next);
@@ -129,17 +133,21 @@ const WRITE_ROLES = ['SuperAdmin', 'TenantAdmin', 'Analyst', 'Operator']; // Aud
 // pin against the enrolled Device.certFingerprint, with a user-JWT fallback
 // (operators/dashboard acting for a device). Returns:
 //   'ok'          — identity verified (fingerprint or valid, unrevoked JWT)
-//   'fallthrough' — unknown device id or DB unavailable → let the route 404
+//   'fallthrough' — unknown device id → let the route 404
+//   'unavailable' — DB unreachable mid-check → gate answers 503 (fail closed;
+//                   previously fell through to the route's memory fallback
+//                   with NO authentication during outages)
 //   {status, error} — reject with this response
 // (Extracted so /remediations/:id/result can apply the SAME check after
 // resolving its TASK id to a device — see the gate below.)
-async function deviceIdentityCheck(req: any, deviceId: string): Promise<'ok' | 'fallthrough' | { status: number; error: string }> {
+async function deviceIdentityCheck(req: any, deviceId: string): Promise<'ok' | 'fallthrough' | 'unavailable' | { status: number; error: string }> {
   const fpHeader = (req.headers['x-vmr-cert-fingerprint'] as string) || '';
   try {
     const { isDbAvailable } = await import('./lib/prisma.js');
-    // Skip the mTLS/CRL check entirely when DB is unavailable (fallback
-    // in-memory stores have no cert state; routes handle auth themselves).
-    if (!(await isDbAvailable())) return 'fallthrough';
+    // Fail closed when the DB is unreachable: cert state lives in the DB, so
+    // there is nothing to verify against. Agents retry on 503 (heartbeat
+    // cadence + push retry queues); unauthenticated fallback writes are worse.
+    if (!(await isDbAvailable())) return 'unavailable';
     const { prisma } = await import('./lib/prisma.js');
     const dev: any = await prisma.device.findUnique({ where: { id: deviceId }, select: { certFingerprint: true, agent: { select: { certExpiry: true } } } });
     // Unknown IDs fall through to the route 404 (do not 401 here).
@@ -187,7 +195,9 @@ async function deviceIdentityCheck(req: any, deviceId: string): Promise<'ok' | '
     }
     return 'ok';
   } catch {
-    return 'fallthrough';
+    // DB flaked mid-check (or revocation-list read failed): fail closed, do
+    // NOT fall through to an unauthenticated route fallback.
+    return 'unavailable';
   }
 }
 
@@ -214,6 +224,7 @@ app.use('/api/v1', async (req: any, res, next) => {
       const selfUpdate = taskId.match(/^selfupdate-(.+)-(\d+)$/);
       if (selfUpdate) {
         const chk = await deviceIdentityCheck(req, selfUpdate[1]);
+        if (chk === 'unavailable') return res.status(503).json({ error: 'Database unavailable — retry shortly', code: 'DB_UNAVAILABLE' });
         if (chk !== 'ok' && chk !== 'fallthrough') {
           return res.status(chk.status).json({ error: chk.error });
         }
@@ -232,6 +243,7 @@ app.use('/api/v1', async (req: any, res, next) => {
             const postureRow: any = auditReq || await prisma.postureRemediation.findUnique({ where: { id: taskId }, select: { deviceId: true } });
             if (!postureRow) return res.status(404).json({ error: 'Remediation task not found' });
             const pchk = await deviceIdentityCheck(req, postureRow.deviceId);
+            if (pchk === 'unavailable') return res.status(503).json({ error: 'Database unavailable — retry shortly', code: 'DB_UNAVAILABLE' });
             if (pchk !== 'ok') {
               if (pchk === 'fallthrough') return res.status(401).json({ error: 'Invalid or missing client cert fingerprint' });
               return res.status(pchk.status).json({ error: pchk.error });
@@ -239,6 +251,7 @@ app.use('/api/v1', async (req: any, res, next) => {
             return next();
           }
           const chk = await deviceIdentityCheck(req, task.deviceId);
+          if (chk === 'unavailable') return res.status(503).json({ error: 'Database unavailable — retry shortly', code: 'DB_UNAVAILABLE' });
           if (chk !== 'ok') {
             // Fail closed: a resolvable task's device must authenticate. An
             // unknown device after task resolution is a referential anomaly —
@@ -246,15 +259,29 @@ app.use('/api/v1', async (req: any, res, next) => {
             if (chk === 'fallthrough') return res.status(401).json({ error: 'Invalid or missing client cert fingerprint' });
             return res.status(chk.status).json({ error: chk.error });
           }
+        } else {
+          // DB unreachable: task ids cannot be resolved to devices, so no
+          // identity check is possible — refuse rather than accept an
+          // unauthenticated result post (task-result forgery window).
+          return res.status(503).json({ error: 'Database unavailable — retry shortly', code: 'DB_UNAVAILABLE' });
         }
-      } catch {}
+      } catch {
+        return res.status(503).json({ error: 'Database unavailable — retry shortly', code: 'DB_UNAVAILABLE' });
+      }
       return next();
     }
+    // NOTE: /devices/:id/posture is deliberately NOT device-identity gated
+    // here: the devices mount serves user-JWT console reads (GET) alongside
+    // agent pushes, and the global gate below already requires a valid JWT
+    // for every write. Gating this pattern on a fingerprint would 401 the
+    // console's own posture reads; the ingestion route enforces its own
+    // tenant guard before markAlive.
     const devMatch = url.match(/\/agents\/([^\/\?]+)\/(heartbeat|inventory|result|posture)/) || url.match(/\/devices\/([^\/\?]+)\/inventory/);
     if (devMatch) {
       const deviceId = devMatch[1];
       if (deviceId && deviceId !== 'enroll' && deviceId !== 'agent' && deviceId !== 'enroll-token') {
         const chk = await deviceIdentityCheck(req, deviceId);
+        if (chk === 'unavailable') return res.status(503).json({ error: 'Database unavailable — retry shortly', code: 'DB_UNAVAILABLE' });
         if (chk !== 'ok' && chk !== 'fallthrough') {
           return res.status(chk.status).json({ error: chk.error });
         }
@@ -263,6 +290,14 @@ app.use('/api/v1', async (req: any, res, next) => {
     return next();
   }
   if (authPath.test(url)) return next();            // pre-auth routes
+  // POST /auth/logout is intentionally unauthenticated at the gate: it revokes
+  // the Bearer token when one is presented AND always clears the HttpOnly
+  // session cookie. Gating it behind the write-role check 403'd read-only
+  // roles (their cookie survived logout to JWT expiry), and requiring a
+  // Bearer would strand cookie-only sessions. Abuse potential is nil:
+  // SameSite=Lax cookies don't ride cross-site POSTs, so a foreign page
+  // cannot log the victim out.
+  if (req.path === '/auth/logout') return next();
   if (PUBLIC_READ && req.method === 'GET') return next();
   // Chain: verify JWT first (populates req.user), then blacklist check, then RBAC role check
   return authRequired(req as any, res, async () => {

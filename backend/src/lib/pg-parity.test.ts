@@ -42,4 +42,38 @@ describe('pg-parity: no substring filters on JSON-duality columns in production 
     }
     expect(offenders, 'reintroduced JSON-substring filters:\n' + offenders.join('\n')).toEqual([]);
   });
+
+  it('no unguarded `JSON.stringify` writes to Json-on-pg columns in production code', () => {
+    // Columns that are native Json on postgres must be written via
+    // `(isSqliteUrl() ? JSON.stringify(v) : v)` — a bare stringify stores a
+    // JSON string INSIDE the Json column on pg (double-encode; readers then
+    // see a string where they expect an object). Columns deliberately String
+    // on BOTH dialects (PostureRemediation params/resultJson, EolException
+    // approvalsJson — writers stringify, readers parse string-or-object) are
+    // allowlisted per file below.
+    const WRITE_RE = /\b(paramsJson|resultJson|rollbackJson|evidenceJson|configJson|managersJson|diskJson|portsJson|servicesJson|pendingRebootJson)\s*:\s*JSON\.stringify\(/g;
+    const STRING_ON_BOTH = new Set([
+      'modules/posture/routes.ts', // PostureRemediation.*Json: String on both dialects by design
+      'modules/lifecycle/routes.ts', // EolException.approvalsJson: String on both dialects by design
+    ]);
+    const src = path.resolve(__dirname, '..');
+    const offenders: string[] = [];
+    for (const file of walk(src)) {
+      const rel = path.relative(src, file).replace(/\\/g, '/');
+      if (STRING_ON_BOTH.has(rel)) continue;
+      const t = fs.readFileSync(file, 'utf8');
+      for (const m of t.matchAll(WRITE_RE)) {
+        const upto = t.slice(0, m.index);
+        const lineStart = upto.lastIndexOf('\n', upto.length - 1) + 1;
+        const prevLineStart = upto.lastIndexOf('\n', Math.max(0, lineStart - 2)) + 1;
+        const ctx = t.slice(prevLineStart, m.index + m[0].length);
+        // Inline `(isSqliteUrl() ? JSON.stringify(v) : v)` on the same line
+        // is the sanctioned pattern (helper-based jsonFor() writes don't
+        // match this regex at all, so they pass trivially).
+        if (/isSqliteUrl/.test(ctx)) continue;
+        offenders.push(`${rel}: ${m[0].replace(/\s+/g, ' ').slice(0, 70)}`);
+      }
+    }
+    expect(offenders, 'unguarded JSON.stringify writes to Json-on-pg columns:\n' + offenders.join('\n')).toEqual([]);
+  });
 });

@@ -143,7 +143,23 @@ async function computeSummaryData(period: string = '30d', limitRaw?: unknown, te
   let tasksUncapped: number | null = null;
   if (dbOk) {
     try {
-      findings = await prisma.finding.findMany({ include: { vulnerability: true, device: true }, orderBy: { riskScore: 'desc' }, take: cap });
+      // Tenant scoping: every query below is filtered to the caller's tenant.
+      // Previously tenantId was accepted but ignored (only policyScoped used
+      // it), so tenant-B operators received fleet-wide findings/devices/tasks
+      // and cross-tenant counts. Null tenant = platform rollup (snapshotter).
+      const tWhere: any = tenantId ? { tenantId } : {};
+      // Audit rows are stamped literal 't_default' by appendAudit (see
+      // auditScope in modules/audit/routes.ts): map legacy platform rows into
+      // the default tenant's scope or auditEvents would be empty for everyone.
+      let auditWhere: any = { tenantId: { in: [] } };
+      if (tenantId) {
+        try {
+          const { defaultTenantId } = await import('../../lib/policy.js');
+          const dflt = await defaultTenantId().catch(() => null);
+          auditWhere = (dflt && String(dflt) === String(tenantId)) ? { tenantId: { in: [tenantId, 't_default'] } } : { tenantId };
+        } catch { auditWhere = { tenantId }; }
+      }
+      findings = await prisma.finding.findMany({ where: tWhere, include: { vulnerability: true, device: true }, orderBy: { riskScore: 'desc' }, take: cap });
       findings = findings.map((f: any) => ({
         ...f,
         firstSeen: f.firstSeen instanceof Date ? f.firstSeen.toISOString() : f.firstSeen,
@@ -153,9 +169,9 @@ async function computeSummaryData(period: string = '30d', limitRaw?: unknown, te
         vulnerability: f.vulnerability,
         device: f.device,
       }));
-      devices = await prisma.device.findMany({ include: { agent: true }, take: cap });
+      devices = await prisma.device.findMany({ where: tWhere, include: { agent: true }, take: cap });
       devices = devices.map((d: any) => ({ ...d, lastSeen: d.lastSeen instanceof Date ? d.lastSeen.toISOString() : d.lastSeen }));
-      tasks = await prisma.remediationTask.findMany({ orderBy: { createdAt: 'desc' }, take: cap });
+      tasks = await prisma.remediationTask.findMany({ where: tWhere, orderBy: { createdAt: 'desc' }, take: cap });
       // Normalize tasks Json
       tasks = tasks.map((t: any) => ({
         ...t,
@@ -163,7 +179,7 @@ async function computeSummaryData(period: string = '30d', limitRaw?: unknown, te
         resultJson: parseJsonField(t.resultJson),
         rollbackJson: parseJsonField(t.rollbackJson),
       }));
-      try { auditEvents = await prisma.auditEvent.findMany({ orderBy: { createdAt: 'desc' }, take: 200 }); } catch {}
+      try { auditEvents = await prisma.auditEvent.findMany({ where: auditWhere, orderBy: { createdAt: 'desc' }, take: 200 }); } catch {}
       auditEvents = auditEvents.map((a: any) => ({
         ...a,
         beforeJson: parseJsonField(a.beforeJson),
@@ -213,16 +229,17 @@ async function computeSummaryData(period: string = '30d', limitRaw?: unknown, te
   if (dbOk) {
     try {
       const now = new Date();
+      const tWhere: any = tenantId ? { tenantId } : {};
       const [fTotal, fKev, fCrit, fHigh, fMed, fLow, fOverdue, nextKev] = await Promise.all([
-        prisma.finding.count(),
-        prisma.finding.count({ where: { vulnerability: { kev: true } } }),
-        prisma.finding.count({ where: { riskScore: { gte: 90 } } }),
-        prisma.finding.count({ where: { riskScore: { gte: 70, lt: 90 } } }),
-        prisma.finding.count({ where: { riskScore: { gte: 40, lt: 70 } } }),
-        prisma.finding.count({ where: { riskScore: { lt: 40 } } }),
-        prisma.finding.count({ where: { slaDue: { lt: now }, status: { notIn: FLEET_CLOSED } } }),
+        prisma.finding.count({ where: tWhere }),
+        prisma.finding.count({ where: { ...tWhere, vulnerability: { kev: true } } }),
+        prisma.finding.count({ where: { ...tWhere, riskScore: { gte: 90 } } }),
+        prisma.finding.count({ where: { ...tWhere, riskScore: { gte: 70, lt: 90 } } }),
+        prisma.finding.count({ where: { ...tWhere, riskScore: { gte: 40, lt: 70 } } }),
+        prisma.finding.count({ where: { ...tWhere, riskScore: { lt: 40 } } }),
+        prisma.finding.count({ where: { ...tWhere, slaDue: { lt: now }, status: { notIn: FLEET_CLOSED } } }),
         prisma.finding.findFirst({
-          where: { vulnerability: { kev: true }, slaDue: { not: null }, status: { notIn: FLEET_CLOSED } },
+          where: { ...tWhere, vulnerability: { kev: true }, slaDue: { not: null }, status: { notIn: FLEET_CLOSED } },
           orderBy: { slaDue: 'asc' },
           include: { vulnerability: true, device: true },
         }),
@@ -271,16 +288,17 @@ async function computeSummaryData(period: string = '30d', limitRaw?: unknown, te
   // field untouched and add an explicit `totalCapped` flag plus the uncapped
   // population (`totalUncapped`) wherever the cap applies.
   if (findingsUncapped === null) findingsUncapped = fleet?.total ?? totalFindings;
+  const uncappedWhere: any = tenantId ? { tenantId } : {};
   if (devicesUncapped === null) {
     if (dbOk) {
-      try { devicesUncapped = await prisma.device.count(); } catch { devicesUncapped = devices.length; }
+      try { devicesUncapped = await prisma.device.count({ where: uncappedWhere }); } catch { devicesUncapped = devices.length; }
     } else {
       devicesUncapped = devices.length;
     }
   }
   if (tasksUncapped === null) {
     if (dbOk) {
-      try { tasksUncapped = await prisma.remediationTask.count(); } catch { tasksUncapped = tasks.length; }
+      try { tasksUncapped = await prisma.remediationTask.count({ where: uncappedWhere }); } catch { tasksUncapped = tasks.length; }
     } else {
       tasksUncapped = tasks.length;
     }

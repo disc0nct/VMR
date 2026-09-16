@@ -23,9 +23,20 @@ scanRouter.get('/', async (req, res) => {
   const offsetRaw = parseInt(String(req.query.offset ?? ''), 10);
   const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(limitRaw, 1), MAX_LIMIT) : DEFAULT_LIMIT;
   const offset = Number.isFinite(offsetRaw) ? Math.max(offsetRaw, 0) : 0;
+  // Hoisted so the DB and fallback closures share one tenant resolution.
+  // Unresolvable tenant (null) = fail closed: the DB path matches nothing
+  // and the fallback serves nothing (memory rows predate tenant stamping and
+  // cannot be attributed safely).
+  const { currentTenantId } = await import('../../lib/tenant.js');
+  const tenantId = await currentTenantId(req);
   const data = await withDb(async () => {
+    // Tenant scoping via the scan's device (Scan has no tenantId column):
+    // without this any authenticated Viewer could enumerate every tenant's
+    // scans. An explicit foreign ?deviceId simply yields an empty page.
     const where: any = {};
     if (deviceId) where.deviceId = deviceId;
+    if (tenantId) where.device = { tenantId };
+    else where.device = { tenantId: { in: [] } };
     const [total, dbScans]: [number, any[]] = await Promise.all([
       prisma.scan.count({ where }),
       prisma.scan.findMany({ where, orderBy: { startedAt: 'desc' }, take: limit, skip: offset }),
@@ -33,6 +44,7 @@ scanRouter.get('/', async (req, res) => {
     const mapped = dbScans.map((s: any) => ({ ...s, startedAt: s.startedAt.toISOString(), finishedAt: s.finishedAt?.toISOString(), reportHash: s.reportHash }));
     return { scans: mapped, total, limit, offset, source: 'db' };
   }, async () => {
+    if (!tenantId) return { scans: [], total: 0, limit, offset, source: 'fallback' };
     const filtered = deviceId ? scans.filter(s => s.deviceId === deviceId) : [...scans];
     // Stable newest-first order mirrors the DB path so consecutive pages stitch.
     filtered.sort((a: any, b: any) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime());
@@ -133,10 +145,18 @@ scanRouter.post('/trigger', async (req, res) => {
 });
 
 scanRouter.get('/:id', async (req, res) => {
+  const { currentTenantId } = await import('../../lib/tenant.js');
+  const tenantId = await currentTenantId(req);
+  // Fail closed when the tenant is unresolvable: the memory rows predate
+  // tenant stamping and cannot be attributed safely.
+  if (!tenantId) return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
   const data = await withDb(async () => {
-    const s: any = await prisma.scan.findUnique({ where: { id: req.params.id } });
+    const s: any = await prisma.scan.findUnique({ where: { id: req.params.id }, include: { device: { select: { tenantId: true } } } });
     if (!s) return null;
-    return { scan: { ...s, startedAt: s.startedAt.toISOString(), finishedAt: s.finishedAt?.toISOString() }, source: 'db' };
+    // No existence leak: a scan on a foreign tenant's host reads as missing.
+    if (String((s as any).device?.tenantId || '') !== String(tenantId)) return null;
+    const { device: _drop, ...scan } = s as any;
+    return { scan: { ...scan, startedAt: s.startedAt.toISOString(), finishedAt: s.finishedAt?.toISOString() }, source: 'db' };
   }, async () => {
     const s = scans.find(x => x.id === req.params.id);
     if (!s) return null;

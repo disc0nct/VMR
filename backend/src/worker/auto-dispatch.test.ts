@@ -65,6 +65,17 @@ describe('auto-dispatch worker', () => {
     if (!(await isDbAvailable())) return;
     const dev = await fixture();
     const today = new Date().toISOString().slice(0, 10);
+    // Test isolation (same as tenant-window-enforcement.test.ts): test.db
+    // inherits the live dev.db platform settings, and enforcement may be OFF
+    // there. Pin it ON for this test, restore afterwards.
+    let hadSetting = false;
+    let prevSetting = '';
+    try {
+      const prev: any = await prisma.platformSetting.findUnique({ where: { key: 'maintenance_windows' } });
+      hadSetting = !!prev;
+      if (prev) prevSetting = String(prev.value);
+      await prisma.platformSetting.upsert({ where: { key: 'maintenance_windows' }, update: { value: 'true' }, create: { key: 'maintenance_windows', value: 'true' } as any });
+    } catch {}
     try {
       let tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
       await prisma.policy.create({ data: { tenantId: tenant!.id, type: 'maintenance_window', name: 'auto-test-win-' + uid(), enabled: true, configJson: JSON.stringify({ group: GROUP, cron: '0 2 * * *', timezone: 'UTC', durationHours: 4, blackouts: [today] }) } as any });
@@ -84,7 +95,13 @@ describe('auto-dispatch worker', () => {
       await prisma.policy.deleteMany({ where: { type: 'maintenance_window', configJson: { contains: GROUP } as any } }).catch(() => {});
       out = await autoDispatchScheduled(Date.now() + 120000);
       expect(await status(id)).toBe('dispatched');
-    } finally { await cleanup(dev.id); }
+    } finally {
+      try {
+        if (hadSetting) await prisma.platformSetting.upsert({ where: { key: 'maintenance_windows' }, update: { value: prevSetting }, create: { key: 'maintenance_windows', value: prevSetting } as any });
+        else await prisma.platformSetting.delete({ where: { key: 'maintenance_windows' } }).catch(() => {});
+      } catch {}
+      await cleanup(dev.id);
+    }
   }, 25000);
 
   it('doomed dispatch (host reported no package managers) FAILS the task honestly instead of retrying forever', async () => {

@@ -132,9 +132,21 @@ export async function scheduleScansByPolicy(now: Date = new Date()): Promise<Sca
       const gs: any = await prisma.platformSetting.findUnique({ where: { key: 'default_scan_group' } });
       const g = String(gs?.value || '*').trim() || '*';
       const anchor = new Date(now.getTime() - hours * 3600000);
+      // Platform settings are global (no tenant column), so the platform
+      // default must NOT sweep foreign tenants' hosts: it covers the
+      // `default` tenant only. Non-default tenants get scans exclusively via
+      // their own scan_freq policies (per-policy path above, R6-4 scoped).
+      // No default tenant row → fail closed (scan nothing) rather than fan
+      // out across every tenant on the platform.
+      const dflt: any = await prisma.tenant.findFirst({ where: { name: 'default' }, select: { id: true } }).catch(() => null);
+      if (!dflt?.id) return out;
       const devs: any[] = await prisma.device.findMany({
-        where: { ...(g === '*' || g.toLowerCase() === 'all' ? {} : { group: g }) },
+        where: { tenantId: dflt.id, ...(g === '*' || g.toLowerCase() === 'all' ? {} : { group: g }) },
         select: { id: true, hostname: true },
+        // Deterministic stalest-first order (no ORDER BY = arbitrary 500 on
+        // pg): the least-recently-seen hosts get covered first, and the
+        // 500-row cap is a documented bound, not a silent lottery.
+        orderBy: { lastSeen: 'asc' },
         take: 500,
       });
       for (const d of devs) {

@@ -176,14 +176,39 @@ authRouter.post('/login', async (req, res) => {
     }
   }
   const token = jwt.sign({ sub: user.id, email: user.email, role: user.role, tenantId: user.tenantId }, getJwtSecret(), { expiresIn: '8h' });
+  // HttpOnly session cookie (the Next.js proxy gate reads it server-side):
+  // XSS can no longer steal the session via document.cookie/localStorage
+  // alone. Secure only behind TLS (localhost dev stays http). The JSON body
+  // keeps carrying the token for the Authorization-header flow (native
+  // clients, vmrctl) — both credentials are accepted, either suffices.
+  // NOTE (residual): the frontend still persists the JSON token in
+  // localStorage for that header flow, so a full XSS session-theft requires
+  // script access EITHER WAY today — the HttpOnly cookie wins only for the
+  // proxy gate + cookie-only clients. Path forward: cookie-only auth
+  // (credentials:include on all 20 fetch sites) + drop the localStorage write.
+  try {
+    res.cookie('vmr_token', token, sessionCookieOptions(req));
+  } catch {}
   res.json({ token, user: { id: user.id, email: user.email, role: user.role, tenantId: user.tenantId, mfaEnabled: !!user.mfaEnabled } });
 });
 
 authRouter.post('/logout', async (req, res) => {
   const h = req.headers.authorization;
   if (h?.startsWith('Bearer ')) await revokeToken(h.slice(7));
+  // Mirror the login cookie attributes (Secure included): a bare
+  // clearCookie({path}) can leave the Secure/HttpOnly cookie retained.
+  // maxAge is omitted (express deprecates it on clearCookie; expiry in the
+  // past is automatic).
+  try { const { maxAge: _drop, ...clearOpts } = sessionCookieOptions(req); res.clearCookie('vmr_token', clearOpts); } catch {}
   res.json({ ok: true });
 });
+
+// Shared login/logout cookie attributes: Secure follows the actual transport
+// (x-forwarded-proto behind TLS terminators, req.secure direct).
+function sessionCookieOptions(req: any) {
+  const secure = (req as any).secure === true || String(req.headers?.['x-forwarded-proto'] || '').split(',')[0].trim() === 'https';
+  return { httpOnly: true, sameSite: 'lax' as const, secure, maxAge: 8 * 3600 * 1000, path: '/' };
+}
 
 // --- MFA setup: returns secret + otpauth URL; must then be confirmed with a valid code ---
 authRouter.post('/mfa/setup', async (req, res, next) => {

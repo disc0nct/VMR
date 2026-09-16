@@ -57,7 +57,7 @@ export function DeleteDeviceButton({
     <>
       <Tooltip>
         <Tooltip.Trigger>
-          <Button variant="ghost" isIconOnly={compact} aria-label={compact ? "Remove" : undefined} onClick={() => { setOpen(true); setMsg(""); setDone(null); }}>
+          <Button variant="ghost" isIconOnly={compact} aria-label={compact ? `Remove ${hostname}` : undefined} onClick={() => { setOpen(true); setMsg(""); setDone(null); }}>
             {compact ? <Trash2 size={14} className="shrink-0" /> : <><Trash2 size={14} className="shrink-0" />Remove device</>}
           </Button>
         </Tooltip.Trigger>

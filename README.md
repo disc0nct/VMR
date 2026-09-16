@@ -39,7 +39,7 @@ docker compose up --build
 # backend http://localhost:3001/health
 # frontend http://localhost:3000
 # minio http://localhost:9001 (vmr / vmrminio123)
-# nats http://localhost:8222
+# nats http://localhost:8222 (reserved/unwired: no backend client yet — realtime is Redis pub/sub + file-journal; see AGENTS.md)
 ```
 > On Windows without Docker, use the Windows section above. Docker Desktop on Windows needs WSL — this project does NOT require it.
 
@@ -74,7 +74,7 @@ node vmrctl.js intel-import <bundle.json> [sig]    # import offline CVE bundle (
 ## Realtime & HA
 - Command dispatch is **realtime**: agents long-poll `heartbeat?wait=25000`; approve/dispatch/scan-trigger **push** to connected agents instantly (~1ms measured; worst case one 60s cycle).
 - **Redis optional**: set `REDIS_URL` and token-blacklist/rate-limits move to Redis (multi-instance safe). Without it → in-memory (single instance).
-- **HA**: run N backend replicas behind a reverse proxy (nginx/traefik) with sticky-free LB; DB is the source of truth; with Redis profile enabled the blacklist/rate-limits are shared. `docker compose --profile full up` adds Redis/NATS/MinIO.
+- **HA**: run N backend replicas behind a reverse proxy (nginx/traefik) with sticky-free LB; DB is the source of truth; with Redis profile enabled the blacklist/rate-limits are shared. `docker compose --profile full up` adds Redis/NATS/MinIO (NATS is reserved/unwired — no backend client; realtime stays Redis pub/sub + file-journal).
 - HTTPS: set `TLS_KEY_PATH`/`TLS_CERT_PATH` env → backend serves TLS natively.
 
 ## Agent

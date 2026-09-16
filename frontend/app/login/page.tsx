@@ -25,14 +25,18 @@ function LoginInner() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const nextPath = safeNextPath(searchParams.get("next") || "/");
-  const [email, setEmail] = useState("admin@vmr.local");
-  const [password, setPassword] = useState("Admin123!");
+  // No credential prefill: demo defaults must never ship in the bundle.
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
   const [totpCode, setTotpCode] = useState("");
   const [mfaRequired, setMfaRequired] = useState(false);
   const [msg, setMsg] = useState("");
   const [msgOk, setMsgOk] = useState(false);
   const [loading, setLoading] = useState(false);
   const [checking, setChecking] = useState(false);
+  // Hide "Back to console" when a session is stored: authed users clicking it
+  // loop / -> proxy -> /login. It only shows for genuinely logged-out visitors.
+  const [hasSession, setHasSession] = useState(false);
   // Jiggle: shakes the card on auth errors so the failure is felt, not just
   // read. Times out after the animation; no remount, no focus loss.
   const [jiggling, setJiggling] = useState(false);
@@ -54,10 +58,12 @@ function LoginInner() {
       let storedUser: string | null = null;
       try { storedUser = localStorage.getItem("vmr_user"); } catch { storedUser = null; }
       if (!getToken() || !storedUser) return;
+      if (!cancelled) setHasSession(true);
       setChecking(true);
-      const api = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1").replace(/\/$/, "");
+      // Single API base (components/api.ts: build-time default, runtime
+      // /runtime-config.js override) — never re-derived inline.
       try {
-        const r = await fetch(`${api}/auth/me`, { headers: authHeaders() });
+        const r = await fetch(`${api}/auth/me`, { headers: authHeaders(), credentials: "include" });
         if (cancelled) return;
         if (r.ok) { router.replace(nextPath); return; }
         try {
@@ -80,7 +86,6 @@ function LoginInner() {
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     setLoading(true); setMsg("");
-    const api = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1").replace(/\/$/, "");
     try {
       const r = await fetch(`${api}/auth/login`, {
         method: "POST", headers: { "Content-Type": "application/json" },
@@ -97,7 +102,9 @@ function LoginInner() {
       }
       localStorage.setItem("vmr_token", j.token);
       localStorage.setItem("vmr_user", JSON.stringify(j.user));
-      document.cookie = `vmr_token=${j.token}; path=/; max-age=28800; SameSite=Lax`;
+      // No document.cookie write: the backend sets an HttpOnly vmr_token
+      // cookie on login (XSS-proof session for the proxy gate); the token
+      // above feeds the Authorization header only.
       notifyAuthChange();
       setMsgOk(true); setMsg(`Welcome, ${j.user.role} — taking you to the console…`);
       // Navigate at once (no dead pause), then enforce arrival: if a client-
@@ -162,16 +169,22 @@ function LoginInner() {
             </Card>
           </Form>
 
+          {!hasSession && (
           <div className="mt-4 text-center">
             <Link href="/" className="text-xs text-accent hover:underline">← Back to console</Link>
           </div>
+          )}
 
+          {/* Demo credentials are a DEV convenience only: stripped from
+              production bundles (NEXT_PUBLIC build has NODE_ENV=production). */}
+          {process.env.NODE_ENV !== "production" && (
           <div className="mt-6 text-center text-2xs text-text-muted leading-relaxed">
             <div className="font-mono">admin@vmr.local / Admin123! (SuperAdmin)</div>
             <div className="font-mono">analyst@vmr.local / Analyst123! · operator@vmr.local / Operator123!</div>
             <div className="font-mono">auditor@vmr.local / Auditor123! · viewer@vmr.local / Viewer123!</div>
             <div className="mt-1 text-text-muted/60">Run <span className="mono">npx tsx src/seed.ts</span> in backend/ if login fails</div>
           </div>
+          )}
         </div>
       </div>
     </div>

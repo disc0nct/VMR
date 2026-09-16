@@ -279,6 +279,11 @@ export default function FindingsPage() {
   // True once the server has no more rows for the current filters — only
   // then is the collapsed-row total (and page count) exact.
   const [exhausted, setExhausted] = useState(false);
+  // Client accumulation cap: the fill loop below holds rows in memory, so an
+  // unbounded queue (10k+ findings) would freeze the tab. Past the cap the
+  // table stops accumulating and says so — refine filters to see the rest.
+  // Server-side paging stays exact via serverTotal; only the client cache is capped.
+  const [truncated, setTruncated] = useState(false);
   // KB reverse-search hint: GET /findings?q=KBnnnn returns `kbHint: {kb,cves}`
   // alongside (possibly zero) rows — drives the empty-state hint, never a table.
   const [kbHint, setKbHint] = useState<{ kb: string; cves: string[] } | null>(null);
@@ -286,6 +291,7 @@ export default function FindingsPage() {
   // re-rendering mid-fill; mirrored into state once per ensurePage call).
   const nextOffsetRef = useRef(0);
   const exhaustedRef = useRef(false);
+  const truncatedRef = useRef(false);
   const filterKeyRef = useRef("");
   const reqIdRef = useRef(0);
   const findingsRef = useRef<any[]>([]);
@@ -621,6 +627,7 @@ export default function FindingsPage() {
   // UI page p = collapsed rows [(p-1)*pageSize, p*pageSize).
   const FILL_LIMIT = 500; // backend max is 1000; 500 rows ≈ 1 quick query
   const FILL_FETCH_CAP = 16; // worst case (7.7k one package) exhausts in a call
+  const ACCUM_CAP = 2000; // max rows held in memory per filter set (see `truncated`)
   const ensurePage = useCallback(async (uiPage: number, reset: boolean, manual = false) => {
     const myReq = ++reqIdRef.current;
     const alive = () => reqIdRef.current === myReq;
@@ -628,8 +635,10 @@ export default function FindingsPage() {
       filterKeyRef.current = filterKey;
       nextOffsetRef.current = 0;
       exhaustedRef.current = false;
+      truncatedRef.current = false;
       findingsRef.current = [];
       setExhausted(false);
+      setTruncated(false);
       setKbHint(null);
     }
     if (manual) setRefreshing(true);
@@ -650,6 +659,11 @@ export default function FindingsPage() {
         const j = await res.json();
         const rows: any[] = j.findings || [];
         findingsRef.current = [...findingsRef.current, ...rows];
+        if (findingsRef.current.length >= ACCUM_CAP) {
+          findingsRef.current = findingsRef.current.slice(0, ACCUM_CAP);
+          truncatedRef.current = true;
+          exhaustedRef.current = true; // stop paging: further rows are dropped, not shown
+        }
         nextOffsetRef.current += rows.length;
         if (typeof j.total === "number") setServerTotal(j.total);
         if (j.stats) setStats(j.stats);
@@ -663,6 +677,7 @@ export default function FindingsPage() {
       if (!alive()) return;
       setFindings([...findingsRef.current]);
       setExhausted(exhaustedRef.current);
+      setTruncated(truncatedRef.current);
     } catch {
       if (alive()) setFetchError("Failed to load findings. Check the API and retry.");
     }
@@ -1934,7 +1949,7 @@ export default function FindingsPage() {
 
         {/* Footer */}
         <div className="flex items-center justify-between text-2xs text-text-muted mono">
-          <span>{view === "flat" ? `Findings ${rowStart}–${rowEnd}` : `Rows ${rowStart}–${rowEnd}`} of {pagerTotal.toLocaleString()} · {serverTotal.toLocaleString()} findings (page {safePage}/{totalPages}){exhausted ? "" : " · more load as you page"}</span>
+          <span>{view === "flat" ? `Findings ${rowStart}–${rowEnd}` : `Rows ${rowStart}–${rowEnd}`} of {pagerTotal.toLocaleString()} · {serverTotal.toLocaleString()} findings (page {safePage}/{totalPages}){exhausted ? "" : " · more load as you page"}{truncated ? ` · showing first ${ACCUM_CAP.toLocaleString()} — refine filters to see the rest` : ""}</span>
         </div>
 
         {/* Evidence modal — per-finding before/after attestation payload */}

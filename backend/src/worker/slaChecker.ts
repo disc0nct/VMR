@@ -122,9 +122,15 @@ export async function checkOverdue(): Promise<{ overdue: OverdueFinding[]; count
   return { overdue, count: overdue.length };
 }
 
-// If run as worker cron, interval from env
-if (process.env.SLA_CHECK_INTERVAL_MS) {
-  const ms = parseInt(process.env.SLA_CHECK_INTERVAL_MS, 10) || 3600000;
-  setInterval(() => checkOverdue().catch((e) => logger.error(e)), ms);
-  logger.info(`SLA checker scheduled every ${ms}ms`);
+// If run as worker cron, interval from env (default: every 1h in prod).
+// Previously only self-scheduled when SLA_CHECK_INTERVAL_MS was set, so a
+// default production boot never ticked the SLA overdue path. Skipped under
+// NODE_ENV=test like every other worker cron.
+if (process.env.NODE_ENV !== 'test' && process.env.SLA_CHECK_INTERVAL_MS !== 'off') {
+  const raw = process.env.SLA_CHECK_INTERVAL_MS;
+  const ms = raw !== undefined ? parseInt(raw, 10) : 3600000;
+  const every = Number.isFinite(ms) && ms > 0 ? ms : 3600000;
+  setTimeout(() => checkOverdue().catch((e) => logger.error(e)), 60 * 1000);
+  setInterval(() => checkOverdue().catch((e) => logger.error(e)), every);
+  logger.info(`SLA checker scheduled every ${every}ms`);
 }

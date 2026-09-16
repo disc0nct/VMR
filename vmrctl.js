@@ -81,6 +81,7 @@ async function main() {
       const rm = args.includes('--risk-min') ? `&risk_min=${args[args.indexOf('--risk-min') + 1]}` : '';
       const d = await req('GET', `/findings?${kev}${rm}`);
       console.log(`Findings (${d.stats.total} total, ${d.stats.kevCount} KEV):`);
+      // padEnd never truncates (long statuses just widen the column) — safe by design.
       for (const f of d.findings) console.log(`  ${f.vulnerability.cveId.padEnd(16)} risk ${String(f.riskScore).padEnd(4)} ${f.vulnerability.kev ? 'KEV ' : '    '} ${f.status.padEnd(12)} ${f.deviceId}`);
       break;
     }
@@ -108,6 +109,12 @@ async function main() {
       const pkgName = finding.evidenceJson?.software?.name;
       if (!isKb && (!pkgName || /^CVE-/i.test(pkgName) || /^EOL-/i.test(pkgName))) {
         console.error('✗ cannot remediate: finding has no package name (evidenceJson.software.name missing). Inspect finding evidence and pass explicit pkg via API.');
+        process.exit(1);
+      }
+      // Kernel-pinned and OS-label rows mint doomed pkg_update tasks (the API
+      // INVALID_PKG gate would refuse them): fail here with guidance instead.
+      if (!isKb && (/^linux-(headers|image|modules)-/i.test(pkgName) || /windows.+os|\(os\)/i.test(pkgName) || /\.msu$/i.test(pkgName))) {
+        console.error(`✗ cannot remediate '${pkgName}' via pkg_update (kernel-pinned/OS-label — use the console Remediate button which routes purge/KB correctly).`);
         process.exit(1);
       }
       const d = await req('POST', '/remediations', { deviceId: args[0], findingId: args[1], action: isKb ? 'patch_install' : 'pkg_update', params: isKb ? { kb: finding.vulnerability.fixedVersion, cve: finding.vulnerability.cveId } : { pkg: pkgName, targetVersion: finding.vulnerability.fixedVersion || 'latest', cve: finding.vulnerability.cveId } });

@@ -20,6 +20,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -46,6 +47,8 @@ type postureReport struct {
 	Warned      int              `json:"warned"`
 	Hostname    string           `json:"hostname,omitempty"`
 	OSName      string           `json:"osName,omitempty"`
+	AuditedAt   string           `json:"auditedAt,omitempty"`
+	DurationSec int              `json:"durationSec,omitempty"`
 	Findings    []postureFinding `json:"findings"`
 }
 
@@ -356,15 +359,24 @@ func firstString(m map[string]any, keys ...string) string {
 	return ""
 }
 
-func parseApotropeJSON(data string) (report postureReport, findings []postureFinding) {
-	report.Tool = "apotrope"
+func parseApotropeJSON(data string) (postureReport, []postureFinding, error) {
+	report := postureReport{Tool: "apotrope"}
 	var parsed apotropeJSON
 	if err := json.Unmarshal([]byte(data), &parsed); err != nil {
 		log.Printf("Posture tools: apotrope JSON parse failed: %v", err)
-		return report, nil
+		return report, nil, nil
 	}
 	if parsed.Score != nil {
 		report.Score = *parsed.Score
+	}
+	// Score scale is UNVERIFIED: no real Apotrope sample exists on the fleet
+	// (its floor is Windows 10 21H2+; no such box here), so the 0-100 range
+	// must be re-locked against a real sample when one is available. Until
+	// then an out-of-range score is rejected outright instead of being graded
+	// F wrongly. Note the backend independently derives grade from score, so
+	// the grade carried here is advisory only.
+	if report.Score < 0 || report.Score > 100 {
+		return postureReport{Tool: "apotrope"}, nil, fmt.Errorf("apotrope score %d out of 0-100 range - ungraded, report rejected", report.Score)
 	}
 	report.Grade = strings.ToUpper(strings.TrimSpace(parsed.Grade))
 	if report.Grade == "" {
@@ -374,6 +386,7 @@ func parseApotropeJSON(data string) (report postureReport, findings []postureFin
 	if len(rows) == 0 {
 		rows = parsed.Checks
 	}
+	var findings []postureFinding
 	seen := map[string]bool{}
 	for _, r := range rows {
 		id := firstString(r, "checkId", "check_id", "id", "testId")
@@ -418,7 +431,7 @@ func parseApotropeJSON(data string) (report postureReport, findings []postureFin
 		report.Passed = 0
 	}
 	sort.Slice(findings, func(i, j int) bool { return findings[i].CheckID < findings[j].CheckID })
-	return report, findings
+	return report, findings, nil
 }
 
 func countFindings(findings []postureFinding, status string) int {
@@ -431,10 +444,95 @@ func countFindings(findings []postureFinding, status string) int {
 	return n
 }
 
+// auditMu bounds overlapping posture audits: the daily ticker, the boot
+// audit, and on-demand posture_audit commands all funnel through
+// runPostureAuditAndPush and must never run two auditors at once.
+var auditMu sync.Mutex
+var auditRunning bool
+
+// tryBeginAudit claims the audit slot. Returns false when another audit is
+// already running (caller must skip honestly). Go 1.20-compatible:
+// sync.Mutex + bool, no atomic.Bool.
+func tryBeginAudit() bool {
+	auditMu.Lock()
+	defer auditMu.Unlock()
+	if auditRunning {
+		return false
+	}
+	auditRunning = true
+	return true
+}
+
+// endAudit releases the audit slot claimed by tryBeginAudit.
+func endAudit() {
+	auditMu.Lock()
+	defer auditMu.Unlock()
+	auditRunning = false
+}
+
+// postureAuditedAtNow returns the current UTC time in RFC3339 for the
+// postureReport AuditedAt freshness field. Pure helper for unit tests.
+func postureAuditedAtNow() string {
+	return time.Now().UTC().Format(time.RFC3339)
+}
+
+// postureLastAudit is the persisted last-audit health record surfaced in
+// the heartbeat payload.
+type postureLastAudit struct {
+	Tool    string `json:"tool"`
+	Version string `json:"version"`
+	At      string `json:"at"`
+	// Queued is true when the report was queued for retry instead of pushed
+	// live (platform push failed). Omitted when false so pre-upgrade records
+	// keep their exact old shape (backward-compat).
+	Queued bool `json:"queued,omitempty"`
+}
+
+// postureLastAuditPath is posture/last-audit.json under cfg.DataDir.
+func postureLastAuditPath(cfg Config) string {
+	return filepath.Join(cfg.DataDir, "posture", "last-audit.json")
+}
+
+// writePostureLastAudit persists {tool, version, at, queued} as JSON 0600.
+// queued is true on the queued-push path (report stored for retry) and false
+// on a live push. Callers must only persist when the report is safely stored
+// (pushed or queued) - never after a failed enqueue (e.g. full disk), or the
+// heartbeat would advertise freshness for a report that exists nowhere.
+func writePostureLastAudit(cfg Config, tool, version, at string, queued bool) {
+	dir := filepath.Join(cfg.DataDir, "posture")
+	_ = os.MkdirAll(dir, 0700)
+	b, err := json.Marshal(postureLastAudit{Tool: tool, Version: version, At: at, Queued: queued})
+	if err != nil {
+		return
+	}
+	_ = os.WriteFile(postureLastAuditPath(cfg), b, 0600)
+}
+
+// readPostureLastAudit returns the persisted (tool, version, at, queued).
+// Empty strings mean unknown (no audit yet or unreadable file); queued is
+// false for pre-upgrade records that predate the field.
+func readPostureLastAudit(cfg Config) (tool, version, at string, queued bool) {
+	b, err := os.ReadFile(postureLastAuditPath(cfg))
+	if err != nil {
+		return "", "", "", false
+	}
+	var rec postureLastAudit
+	if err := json.Unmarshal(b, &rec); err != nil {
+		return "", "", "", false
+	}
+	return strings.TrimSpace(rec.Tool), strings.TrimSpace(rec.Version), strings.TrimSpace(rec.At), rec.Queued
+}
+
 // runPostureAuditAndPush provisions the platform-appropriate auditor, runs
 // it, parses the report, and pushes the result to the platform. Returns a
 // human summary line (for the posture_audit command result).
 func runPostureAuditAndPush(cfg Config, deviceID string) (string, int) {
+	if !tryBeginAudit() {
+		// Exit 0 by design: a concurrent skip means there is nothing to do,
+		// not an error - the in-flight audit reports on its own.
+		return "posture audit already running - skipping concurrent run", 0
+	}
+	defer endAudit()
 	// Windows floor check BEFORE provisioning: an out-of-scope OS build
 	// (Win7, Win10 1507..2009) must not burn a 21MB Apotrope download it
 	// can never run (same physics as modern-Go binaries on Win7).
@@ -450,6 +548,7 @@ func runPostureAuditAndPush(cfg Config, deviceID string) (string, int) {
 	}
 	var report postureReport
 	var findings []postureFinding
+	start := time.Now()
 	if tool == "lynis" {
 		rep, f, err := runLynisAudit(cfg)
 		if err != nil {
@@ -463,10 +562,16 @@ func runPostureAuditAndPush(cfg Config, deviceID string) (string, int) {
 		}
 		report, findings = rep, f
 	}
+	durationSec := int(time.Since(start).Seconds())
+	if durationSec < 0 {
+		durationSec = 0
+	}
 	if report.ToolVersion == "" {
 		report.ToolVersion = "unknown"
 	}
 	report.Findings = findings
+	report.AuditedAt = postureAuditedAtNow()
+	report.DurationSec = durationSec
 	b, err := json.Marshal(report)
 	if err != nil {
 		return "posture audit failed: result marshal: " + err.Error(), 1
@@ -479,12 +584,23 @@ func runPostureAuditAndPush(cfg Config, deviceID string) (string, int) {
 			status = resp.StatusCode
 			_ = resp.Body.Close()
 		}
-		_ = enqueueTo(cfg, path, b)
+		// Persist last-audit ONLY when the report is safely stored. An
+		// enqueue failure (e.g. full disk) means the report exists nowhere:
+		// writing freshness then would lie to the heartbeat consumer.
+		if qerr := enqueueTo(cfg, path, b); qerr != nil {
+			log.Printf("posture audit: platform push failed (status %d) and queueing failed (%v) - report dropped, last-audit not updated", status, qerr)
+			return fmt.Sprintf("posture audit completed (score %d %s) but the platform push failed (status %d) and the report could not be queued (%v)", report.Score, report.Grade, status, qerr), 1
+		}
+		writePostureLastAudit(cfg, report.Tool, report.ToolVersion, report.AuditedAt, true)
+		// Exit 1 by design: the audit ran but the platform is not yet
+		// updated - non-zero keeps the on-demand command visibly pending
+		// until the queue drains.
 		return fmt.Sprintf("posture audit completed (score %d %s) but the platform push failed (status %d) - report queued for retry", report.Score, report.Grade, status), 1
 	}
 	if resp != nil {
 		_ = resp.Body.Close()
 	}
+	writePostureLastAudit(cfg, report.Tool, report.ToolVersion, report.AuditedAt, false)
 	return fmt.Sprintf("posture audit completed: score %d (%s), %d failed, %d warnings (%s %s) - report pushed to the platform",
 		report.Score, report.Grade, report.Failed, report.Warned, report.Tool, report.ToolVersion), 0
 }
@@ -537,7 +653,10 @@ func runApotropeAudit(cfg Config) (postureReport, []postureFinding, error) {
 	if err != nil {
 		return postureReport{}, nil, fmt.Errorf("apotrope report unreadable: %v", err)
 	}
-	report, findings := parseApotropeJSON(string(data))
+	report, findings, perr := parseApotropeJSON(string(data))
+	if perr != nil {
+		return postureReport{}, nil, perr
+	}
 	if report.Score == 0 && len(findings) == 0 {
 		return postureReport{}, nil, fmt.Errorf("apotrope report empty/unparseable (top-level keys logged at debug)")
 	}

@@ -59,13 +59,22 @@ try {
       }
       if ($Found -contains $PkiDir) { Copy-Item -LiteralPath $PkiDir -Destination (Join-Path $Stage "pki") -Recurse -Force }
       if ($Found -contains $EvidenceDir) { Copy-Item -LiteralPath $EvidenceDir -Destination (Join-Path $Stage "evidence") -Recurse -Force }
-      if ($Found -contains $BackendEnv) { Copy-Item -LiteralPath $BackendEnv -Destination (Join-Path $Stage "backend.env") -Force }
-      if ($Found -contains $FrontendEnv) { Copy-Item -LiteralPath $FrontendEnv -Destination (Join-Path $Stage "frontend.env") -Force }
+      # Secrets are NEVER zipped in plaintext: env files are stored with
+      # secret values redacted (see Write-RedactedEnv below). The live .env
+      # must be re-created from the vault on restore — placeholders in the
+      # zip are marked and restore-windows.ps1 refuses to apply them.
+      if ($Found -contains $BackendEnv) { Write-RedactedEnv -Src $BackendEnv -Dst (Join-Path $Stage "backend.env") }
+      if ($Found -contains $FrontendEnv) { Write-RedactedEnv -Src $FrontendEnv -Dst (Join-Path $Stage "frontend.env") }
+      $Manifest = @{ tool = "backup-windows.ps1"; createdAt = (Get-Date).ToUniversalTime().ToString("o"); host = $env:COMPUTERNAME; secrets = "redacted (see backend.env/frontend.env headers)"; chainCheck = "after any restore run: cd backend; npx tsx scripts/chain-check.ts (must report 0 mismatches)" } | ConvertTo-Json
+      Set-Content -LiteralPath (Join-Path $Stage "manifest.json") -Value $Manifest -Encoding ASCII
       Add-Type -AssemblyName System.IO.Compression.FileSystem
       [System.IO.Compression.ZipFile]::CreateFromDirectory($Stage, $ZipPath)
     } finally {
       Remove-Item -LiteralPath $Stage -Recurse -Force -ErrorAction SilentlyContinue
     }
+    # Tighten ACLs: full control for Administrators + the backing-up user only
+    # (backups still contain the DB + PKI + evidence). Non-fatal if icacls fails.
+    try { & icacls $ZipPath /inheritance:r /grant:r "BUILTIN\Administrators:(F)" "$env:USERNAME:(F)" | Out-Null } catch {}
     Write-Host "Backup created: $ZipPath"
     Get-ChildItem -LiteralPath $BackupDir -Filter "vmr-backup-*.zip" |
       Sort-Object CreationTime -Descending |
@@ -74,8 +83,33 @@ try {
     Write-Host "Retention: kept newest 7 backups in $BackupDir"
   }
   Write-Host "NOTE: backup does not verify the audit chain. After any restore, run: cd backend; npx tsx scripts/chain-check.ts"
+  Write-Host "NOTE: secrets in the zip are REDACTED placeholders - re-create live .env files from your vault after restore."
   exit 0
 } catch {
   Write-Host "Backup FAILED: $($_.Exception.Message)"
   exit 1
+}
+
+# Copies an env file with secret values redacted. Any KEY=VALUE line whose
+# name looks like a secret (SECRET/PRIVATE/TOKEN/PASSWORD/KEY/SIGNATURE) has
+# its value replaced; structure, comments and non-secret values are kept so
+# the file documents the expected shape. ASCII-only (PS 5.1 safe).
+function Write-RedactedEnv($Src, $Dst) {
+  $secretRx = 'SECRET|PRIVATE|TOKEN|PASSWORD|PASSWD|\bKEY\b|KEY_|_KEY|SIGNATURE'
+  # DATABASE_URL carries pg credentials in the authority section
+  # (postgresql://user:pass@host/db) — redact the whole value; sqlite
+  # file: URLs are harmless but redacting them too keeps one code path.
+  $out = @('# VMR BACKUP COPY - secret values REDACTED. Restore NEVER applies this file to a live .env; re-create secrets from your vault.')
+  foreach ($line in (Get-Content -LiteralPath $Src -Encoding ASCII)) {
+    # Every -match clobbers $Matches, so snapshot the name into a plain
+    # string BEFORE testing it against the secret pattern.
+    $nm = $null
+    if ($line -match '^\s*(?<name>[^#\s=][^=]*?)\s*=(.*)$') { $nm = $Matches['name'].Trim() }
+    if ($nm -and (($nm -match $secretRx) -or ($nm -eq 'DATABASE_URL'))) {
+      $out += ($nm + '=***REDACTED-BY-VMR-BACKUP***')
+    } else {
+      $out += $line
+    }
+  }
+  Set-Content -LiteralPath $Dst -Value $out -Encoding ASCII
 }

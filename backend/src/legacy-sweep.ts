@@ -1,4 +1,10 @@
 import { prisma, isDbAvailable } from './lib/prisma.js';
+import { isSqliteUrl } from './lib/db.js';
+
+// Dialect-safe JSON write: RemediationTask.resultJson is String on sqlite but
+// native Json on postgres — an unguarded JSON.stringify double-encodes on pg
+// (stores a JSON string inside the Json column; readers then see a string).
+const jsonFor = (v: any): any => (isSqliteUrl() ? JSON.stringify(v) : v) as any;
 
 /**
  * Legacy queue hygiene (one-time sweep, runs at boot): pre-hardening fleets
@@ -37,7 +43,7 @@ export async function sweepLegacyTasks(): Promise<{ invalidPkgQuarantined: numbe
       const rj = { quarantined: true, quarantineReason: `legacy invalid pkg "${pkg}" — never deliverable (INVALID_PKG rule)`, sweptAt: new Date().toISOString() };
       await prisma.remediationTask.update({
         where: { id: t.id },
-        data: { status: 'rejected', resultJson: JSON.stringify(rj) } as any,
+        data: { status: 'rejected', resultJson: jsonFor(rj) } as any,
       }).catch(() => {});
       out.invalidPkgQuarantined++;
       try {
@@ -67,7 +73,7 @@ export async function sweepLegacyTasks(): Promise<{ invalidPkgQuarantined: numbe
       const merged = { ...rj, verification: { ...(rj.verification || {}), revoked: true }, ...note };
       await prisma.remediationTask.update({
         where: { id: t.id },
-        data: { status: 'verify_failed', resultJson: JSON.stringify(merged) } as any,
+        data: { status: 'verify_failed', resultJson: jsonFor(merged) } as any,
       }).catch(() => {});
       out.falseVerifiedFlipped++;
       try {

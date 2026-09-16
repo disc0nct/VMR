@@ -72,8 +72,11 @@ export async function refreshEpssScores(): Promise<{ scored: number; failed: num
   return { scored, failed };
 }
 
-// If run as worker cron, interval from env (default: every 24h, first run after 60s)
-if (process.env.EPSS_REFRESH_INTERVAL_MS || process.env.EPSS_REFRESH !== 'off') {
+// If run as worker cron, interval from env (default: every 24h, first run after 60s).
+// Never self-schedules under NODE_ENV=test: importing main.ts in vitest would
+// otherwise cause live egress to api.first.org + DB writes from test workers
+// (every other worker has this guard; EPSS was the one exception).
+if (process.env.NODE_ENV !== 'test' && (process.env.EPSS_REFRESH_INTERVAL_MS || process.env.EPSS_REFRESH !== 'off')) {
   const ms = parseInt(process.env.EPSS_REFRESH_INTERVAL_MS || '', 10) || 24 * 3600 * 1000;
   setTimeout(() => refreshEpssScores().catch((e) => logger.error(e)), 60 * 1000);
   setInterval(() => refreshEpssScores().catch((e) => logger.error(e)), ms);

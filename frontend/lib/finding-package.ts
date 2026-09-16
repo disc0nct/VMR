@@ -93,6 +93,17 @@ export function pkgCell(f: any, device?: DeviceFallback): string {
 }
 
 /**
+ * First installable fixed version: trivy fixed lists like "2.0.6, 1.26.17"
+ * are not installable as-is (only the first entry pins), and the "None"
+ * sentinel means no pinned fix is known. Mirrors backend firstFixed()
+ * (backend/src/lib/finding-package.ts) — keep the two in step.
+ */
+export function firstFixedVersion(raw: unknown): string {
+  const first = String(raw ?? "").split(",")[0].trim();
+  return !first || /^none$/i.test(first) ? "latest" : first;
+}
+
+/**
  * Package name for ACTION payloads (remediate/create-task params): REAL
  * installable packages only - unlike the display derivation, never falls back
  * to OS/EOL labels or lockfile targets (a pkg_update for "poetry.lock" or

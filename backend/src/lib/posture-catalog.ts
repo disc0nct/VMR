@@ -10,6 +10,17 @@
  * (grep-before-write), and small (script_run_sandboxed caps size).
  */
 
+import crypto from 'node:crypto';
+
+// Bump CATALOG_VERSION on every catalog edit so approvals and fleet clients
+// can detect a stale reviewed set (approvals pin version + per-script sha).
+export const CATALOG_VERSION = '2';
+
+// sha256 hex of a catalog script, for approval pinning and drift detection.
+export function scriptSha(script: string): string {
+  return crypto.createHash('sha256').update(script, 'utf8').digest('hex');
+}
+
 export interface PostureCatalogEntry {
   checkId: string;
   title: string;
@@ -107,6 +118,7 @@ export const POSTURE_CATALOG: PostureCatalogEntry[] = [
     action: 'config_hardening', // root execution - /etc changes require it (script_run_sandboxed drops to nobody on Linux)
     script: [
       '# VMR posture remediation - FINT-4350: install + enable auditd',
+      '(apt-get update -qq || true)',
       'DEBIAN_FRONTEND=noninteractive apt-get install -y auditd',
       'systemctl enable --now auditd',
     ].join('\n'),
@@ -124,6 +136,7 @@ export const POSTURE_CATALOG: PostureCatalogEntry[] = [
     // shape on Ubuntu: no config edits needed, install + enable suffices).
     script: [
       '# VMR posture remediation - ACCT-9622: process accounting via acct',
+      '(apt-get update -qq || true)',
       'DEBIAN_FRONTEND=noninteractive apt-get install -y acct',
       'systemctl enable --now acct',
     ].join('\n'),
@@ -139,6 +152,7 @@ export const POSTURE_CATALOG: PostureCatalogEntry[] = [
     // (first branch it checks) - same grep-before-write shape as AUTH-9328.
     script: [
       '# VMR posture remediation - ACCT-9626: sysstat collection',
+      '(apt-get update -qq || true)',
       'DEBIAN_FRONTEND=noninteractive apt-get install -y sysstat',
       'if grep -qE "^ENABLED=" /etc/default/sysstat 2>/dev/null; then sed -i "s/^ENABLED=.*/ENABLED=\\"true\\"/" /etc/default/sysstat; else printf "ENABLED=\\"true\\"\n" >> /etc/default/sysstat; fi',
       'systemctl enable --now sysstat',
@@ -177,6 +191,7 @@ export const POSTURE_CATALOG: PostureCatalogEntry[] = [
     // (a malformed password stack breaks password changes).
     script: [
       '# VMR posture remediation - AUTH-9262: password-strength module present (PAM stack edits stay manual)',
+      '(apt-get update -qq || true)',
       'DEBIAN_FRONTEND=noninteractive apt-get install -y libpam-pwquality',
     ].join('\n'),
     verifyHint: 'Next audit reports AUTH-9262 as passed once pam_pwquality.so exists in the PAM module directories. Enabling it in common-password stays manual.',

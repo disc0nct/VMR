@@ -73,6 +73,15 @@ export default function DevicePage() {
   // Posture audit (Lynis/Apotrope): latest audit + on-demand dispatch state.
   const [posture, setPosture] = useState<any>(null);
   const [postureBusy, setPostureBusy] = useState(false);
+  // On-demand audit poll handle: cleared when the audit lands, after 40
+  // tries, or on unmount (no setState after unmount).
+  const auditPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  useEffect(() => {
+    return () => { if (auditPollRef.current) clearInterval(auditPollRef.current); };
+  }, []);
+  // Score history for the lightweight SVG sparkline (last 20 audits).
+  // Empty = unknown (endpoint missing or no history) -> no chart.
+  const [postureHistory, setPostureHistory] = useState<any[]>([]);
   const [tasksError, setTasksError] = useState("");
   // Findings card pagination + search (server-side; see fetch above)
   const [findingsPageSize, setFindingsPageSize] = useState(20);
@@ -176,19 +185,22 @@ export default function DevicePage() {
   }
 
   useEffect(() => {
+    const ctrl = new AbortController();
+    const sig = ctrl.signal;
     setNotFound(false);
     setLoadError("");
     setFindingsError("");
     setTasksError("");
     autoEvidenceTried.current = false;
-    fetch(`${API}/devices/${deviceId}`, { headers: authHeaders() })
+    fetch(`${API}/devices/${deviceId}`, { headers: authHeaders(), signal: sig })
       .then((r) => {
+        if (sig.aborted) return null;
         if (r.status === 404) { setNotFound(true); return null; }
         if (!r.ok) throw new Error(String(r.status));
         return r.json();
       })
-      .then((d) => { if (d) setData(d); })
-      .catch(() => { setLoadError("Failed to load device. Check the API and retry."); });
+      .then((d) => { if (!sig.aborted && d) setData(d); })
+      .catch((e: any) => { if (sig.aborted || e?.name === "AbortError") return; setLoadError("Failed to load device. Check the API and retry."); });
     // Server-side pagination: the device's finding queue can hold thousands of
     // rows — the unpaginated fetch used to cap at the API's 500-row default and
     // the card showed "FINDINGS (500)" while the true count was 4187. limit/
@@ -219,9 +231,10 @@ export default function DevicePage() {
       p.set("sort", dSort.column);
       p.set("dir", dSort.dir);
     }
-    fetch(`${API}/findings?${p.toString()}`, { headers: authHeaders() })
+    fetch(`${API}/findings?${p.toString()}`, { headers: authHeaders(), signal: sig })
       .then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
       .then((d) => {
+        if (sig.aborted) return;
         const list = d.findings || [];
         setFindings(list);
         setFindingsTotal(typeof d.total === "number" ? d.total : list.length);
@@ -229,17 +242,34 @@ export default function DevicePage() {
         // NOTE: no blind evidence prefetch here (it used to fire a guaranteed
         // 404 on every page load for devices without evidence). See below.
       })
-      .catch(() => { setFindingsError("Failed to load findings for this device."); });
-    fetch(`${API}/remediations?deviceId=${deviceId}`, { headers: authHeaders() })
+      .catch((e: any) => { if (sig.aborted || e?.name === "AbortError") return; setFindingsError("Failed to load findings for this device."); });
+    fetch(`${API}/remediations?deviceId=${deviceId}`, { headers: authHeaders(), signal: sig })
       .then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
-      .then((d) => setTasks(d.tasks || []))
-      .catch(() => { setTasksError("Failed to load remediation tasks."); });
+      .then((d) => { if (!sig.aborted) setTasks(d.tasks || []); })
+      .catch((e: any) => { if (sig.aborted || e?.name === "AbortError") return; setTasksError("Failed to load remediation tasks."); });
     // Latest posture audit (404 = none yet - the card shows the honest
     // empty state; 401/other errors land in the same bucket).
-    fetch(`${API}/devices/${deviceId}/posture`, { headers: authHeaders() })
+    fetch(`${API}/devices/${deviceId}/posture`, { headers: authHeaders(), signal: sig })
       .then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
-      .then((p) => setPosture(p))
-      .catch(() => setPosture(null));
+      .then((p) => { if (!sig.aborted) setPosture(p); })
+      .catch((e: any) => { if (sig.aborted || e?.name === "AbortError") return; setPosture(null); });
+    // Score history for the sparkline (optional endpoint - failure is
+    // silent: the trend hides and the card is otherwise unchanged).
+    // Endpoint returns newest-first, so take the newest 20 and reverse to
+    // chronological (oldest -> newest left-to-right) for the plot.
+    fetch(`${API}/posture/devices/${deviceId}/history`, { headers: authHeaders(), signal: sig })
+      .then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
+      .then((d) => {
+        if (sig.aborted) return;
+        const raw = Array.isArray(d?.audits) ? d.audits : Array.isArray(d?.history) ? d.history : Array.isArray(d) ? d : [];
+        const pts = raw
+          .filter((a: any) => a && Number.isFinite(Number(a.score)))
+          .slice(0, 20)
+          .reverse();
+        setPostureHistory(pts);
+      })
+      .catch(() => {});
+    return () => { ctrl.abort(); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [deviceId, reloadKey, findingsPage, findingsQ, dSeverity, dStatus, dRiskMin, dKev, dDateFrom, dDateTo, dGroup, findingsPageSize, dSort]);
 
@@ -269,6 +299,7 @@ export default function DevicePage() {
         return;
       }
       setStatusMsg(j.duplicate ? "An audit is already in progress on this host." : "Posture audit requested - the card updates when it completes.");
+      if (auditPollRef.current) clearInterval(auditPollRef.current);
       let tries = 0;
       const poll = setInterval(() => {
         tries++;
@@ -280,6 +311,7 @@ export default function DevicePage() {
             if (p.skipped) {
               setPosture(p);
               clearInterval(poll);
+              if (auditPollRef.current === poll) auditPollRef.current = null;
               setPostureBusy(false);
               return;
             }
@@ -287,6 +319,7 @@ export default function DevicePage() {
             if (!startedAt || at > startedAt + 1000) {
               setPosture(p);
               clearInterval(poll);
+              if (auditPollRef.current === poll) auditPollRef.current = null;
               setPostureBusy(false);
               fetch(`${API}/remediations?deviceId=${deviceId}`, { headers: authHeaders() })
                 .then((r) => r.json())
@@ -295,8 +328,9 @@ export default function DevicePage() {
             }
           })
           .catch(() => {});
-        if (tries >= 40) { clearInterval(poll); setPostureBusy(false); }
+        if (tries >= 40) { clearInterval(poll); if (auditPollRef.current === poll) auditPollRef.current = null; setPostureBusy(false); }
       }, 15000);
+      auditPollRef.current = poll;
     } catch {
       setPostureBusy(false);
     }
@@ -876,6 +910,36 @@ export default function DevicePage() {
                   <div>{posture.failedCount ?? 0} failed · {posture.warnedCount ?? 0} warnings · {posture.passedCount ?? 0} passed</div>
                 </div>
               </div>
+              {/* Score trend sparkline (last 20 audits, pure SVG, no new
+                  deps). Absent when the history endpoint is missing or
+                  there are fewer than 2 points - the card is unchanged. */}
+              {postureHistory.length >= 2 ? (() => {
+                const W = 220;
+                const H = 48;
+                const PAD = 4;
+                const scores = postureHistory.map((a: any) => {
+                  const s = Number(a.score);
+                  return Math.max(0, Math.min(100, Number.isFinite(s) ? s : 0));
+                });
+                const n = scores.length;
+                const xy = scores.map((s: number, i: number) => {
+                  const x = n === 1 ? W / 2 : PAD + (i / (n - 1)) * (W - PAD * 2);
+                  const y = H - PAD - (s / 100) * (H - PAD * 2);
+                  return `${x.toFixed(1)},${y.toFixed(1)}`;
+                });
+                const last = scores[n - 1];
+                const first = scores[0];
+                const lastXY = xy[n - 1].split(",");
+                return (
+                  <div>
+                    <div className="text-2xs text-text-muted">Score trend (last {n} audits): {first} -&gt; {last}</div>
+                    <svg width={W} height={H} viewBox={`0 0 ${W} ${H}`} role="img" aria-label={`Posture score trend, last ${n} audits`}>
+                      <polyline points={xy.join(" ")} fill="none" stroke="var(--accent)" strokeWidth="2" strokeLinejoin="round" strokeLinecap="round" />
+                      <circle cx={lastXY[0]} cy={lastXY[1]} r="3" fill="var(--accent)" />
+                    </svg>
+                  </div>
+                );
+              })() : null}
               {posture.findings?.length ? (
                 <ScrollShadow className="max-h-64 border border-[var(--border-default)] rounded-lg">
                   <ul className="divide-y divide-[var(--border-default)]">

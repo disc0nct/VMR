@@ -102,12 +102,17 @@ describe('per-route body limits', () => {
     if (!(await isDbAvailable())) return;
     const dev = await createDevice();
     try {
-      // ~1200 entries × ~1KB ≈ 1.2MB JSON — over the 1mb global limit, well
+      // ~300 entries × ~4KB ≈ 1.2MB JSON — over the 1mb global limit, well
       // under the 25mb route override. CVE year 2999 is a dedicated test prefix
-      // (cleaned below, never colliding with other fixtures).
-      const trivy = Array.from({ length: 1200 }, (_, i) => ({
+      // (cleaned below, never colliding with other fixtures). Row count is
+      // deliberately modest: each trivy row fans out to vuln upsert + finding
+      // + policy/audit writes, and 1200 rows on a production-sized sqlite file
+      // exceeds the 30s budget (the contract under test is the BODY LIMIT,
+      // not ingest throughput — pipeline batching is covered by dedup/resolve
+      // suites with small payloads).
+      const trivy = Array.from({ length: 300 }, (_, i) => ({
         cve: `CVE-2999-${String(10000 + i)}`, pkg: `pkg-${i % 40}`, installed: '1.0.0', fixed: '1.0.1',
-        cvss: 5.0, severity: 'MEDIUM', title: `filler vulnerability ${i}`, description: 'x'.repeat(800),
+        cvss: 5.0, severity: 'MEDIUM', title: `filler vulnerability ${i}`, description: 'x'.repeat(3600),
       }));
       const r = await request(app).post(`/api/v1/agents/${dev.id}/inventory`)
         .set('Authorization', op())
@@ -120,7 +125,7 @@ describe('per-route body limits', () => {
       try { await prisma.vulnerability.deleteMany({ where: { cveId: { startsWith: 'CVE-2999-' } } }); } catch {}
       await cleanup(dev.id);
     }
-  }, 30000);
+  }, 120000);
 });
 
 describe('agent gate — POST /remediations/:id/result resolves task→device identity', () => {

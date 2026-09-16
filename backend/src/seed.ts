@@ -27,13 +27,34 @@ async function seed() {
     { email: 'viewer@vmr.local', password: 'Viewer123!', role: 'Viewer' },
   ];
   for (const u of users) {
-    const hash = bcrypt.hashSync(u.password, 10);
-    await prisma.user.upsert({
-      where: { email: u.email },
-      update: { passwordHash: hash, role: u.role, tenantId: tenant.id },
-      create: { email: u.email, passwordHash: hash, role: u.role, tenantId: tenant.id },
-    });
-    console.log(`[seed] user ${u.email} (${u.role})`);
+    // Create-only credentials: an unconditional upsert would silently revert
+    // every operator password/role change to the weak defaults on each boot
+    // (run-windows.ps1 seeds on every start). Existing rows are left untouched
+    // unless the operator explicitly opts in with RESET_DEFAULT_USERS=1.
+    const existing = await prisma.user.findUnique({ where: { email: u.email } });
+    if (!existing) {
+      const hash = bcrypt.hashSync(u.password, 10);
+      try {
+        await prisma.user.create({
+          data: { email: u.email, passwordHash: hash, role: u.role, tenantId: tenant.id },
+        });
+        console.log(`[seed] user ${u.email} (${u.role}) created`);
+      } catch (e: any) {
+        // Concurrent double-boot race (two servers seeding at once): the loser
+        // hits the email unique constraint — the row exists, nothing to do.
+        if (String((e as any)?.code || '') === 'P2002') console.log(`[seed] user ${u.email} exists (concurrent seed) — credentials preserved`);
+        else throw e;
+      }
+    } else if (process.env.RESET_DEFAULT_USERS === '1') {
+      const hash = bcrypt.hashSync(u.password, 10);
+      await prisma.user.update({
+        where: { email: u.email },
+        data: { passwordHash: hash, role: u.role, tenantId: tenant.id },
+      });
+      console.log(`[seed] user ${u.email} (${u.role}) RESET to defaults (RESET_DEFAULT_USERS=1)`);
+    } else {
+      console.log(`[seed] user ${u.email} exists — credentials preserved (set RESET_DEFAULT_USERS=1 to reset)`);
+    }
   }
 
   // No demo devices by default — real hosts come from agent enrollment (like Wazuh)

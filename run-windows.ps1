@@ -1,5 +1,6 @@
 # VMR - Windows Native Run (PowerShell, no Docker/WSL/Linux/Python)
-# Requires: Node 20+, Go 1.21+ (only if building agent)
+# Requires: Node 20+, Go 1.27+ (only if building agent; Go 1.20.14 at
+# C:\tools\go-1.20.14 for the Win7 legacy artifact)
 Set-Location $PSScriptRoot
 Write-Host "=== VMR Windows Native Start (PowerShell) ===" -ForegroundColor Cyan
 
@@ -143,9 +144,9 @@ if (Test-Cmd go) {
       $TmpBuild = Join-Path $env:TEMP ("vmr-agent-win7-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
       New-Item -ItemType Directory -Path $TmpBuild -Force | Out-Null
       Copy-Item (Join-Path $AgentSrc "*.go") $TmpBuild
-      $gm = Get-Content (Join-Path $AgentSrc "go.mod") -Raw
+      $gm = Get-Content (Join-Path $AgentSrc "go.mod") -Raw -Encoding ASCII
       $gm = $gm -replace 'go 1\.[0-9.]+', 'go 1.20' -replace 'golang.org/x/sys v[0-9.]+', 'golang.org/x/sys v0.17.0'
-      Set-Content (Join-Path $TmpBuild "go.mod") -Value $gm -NoNewline
+      Set-Content (Join-Path $TmpBuild "go.mod") -Value $gm -NoNewline -Encoding ASCII
       if (Test-Path (Join-Path $AgentSrc "go.sum")) { Copy-Item (Join-Path $AgentSrc "go.sum") $TmpBuild -Force }
       Push-Location $TmpBuild
       $env:GOOS = "windows"; $env:GOARCH = "amd64"

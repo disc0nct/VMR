@@ -68,6 +68,17 @@ describe("maintenance-window enforcement", () => {
     const now = new Date();
     const past = new Date(now.getTime() - 6 * 60 * 60 * 1000); // window yesterday-ish: never open
     let pol: any;
+    // Test isolation: test.db is a copy of the LIVE dev.db, whose operator may
+    // have flipped maintenance_windows off in Settings. Pin enforcement ON for
+    // this test (restored in finally) instead of assuming the ambient value.
+    let hadSetting = false;
+    let prevSetting = '';
+    try {
+      const prev: any = await prisma.platformSetting.findUnique({ where: { key: 'maintenance_windows' } });
+      hadSetting = !!prev;
+      if (prev) prevSetting = String(prev.value);
+      await prisma.platformSetting.upsert({ where: { key: 'maintenance_windows' }, update: { value: 'true' }, create: { key: 'maintenance_windows', value: 'true' } as any });
+    } catch {}
     try {
       pol = await prisma.policy.create({
         data: {
@@ -91,7 +102,10 @@ describe("maintenance-window enforcement", () => {
       expect(s3.status).toBe(200);
     } finally {
       try { await prisma.policy.delete({ where: { id: pol?.id } }); } catch {}
-      await prisma.platformSetting.delete({ where: { key: 'maintenance_windows' } }).catch(() => {});
+      try {
+        if (hadSetting) await prisma.platformSetting.upsert({ where: { key: 'maintenance_windows' }, update: { value: prevSetting }, create: { key: 'maintenance_windows', value: prevSetting } as any });
+        else await prisma.platformSetting.delete({ where: { key: 'maintenance_windows' } }).catch(() => {});
+      } catch {}
       await cleanup(dev.id, t.id);
     }
   }, 30000);

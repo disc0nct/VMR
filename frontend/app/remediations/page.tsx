@@ -35,7 +35,7 @@ const STATUSES = ["All", "pending_approval", "scheduled", "dispatched", "executi
 
 const STATUS_CHIP: Record<string, "success" | "warning" | "danger" | "accent" | "default"> = {
   pending_approval: "warning", scheduled: "accent", dispatched: "accent", executing: "accent",
-  success: "success", verified: "success", failed: "danger", rolled_back: "default", rejected: "danger",
+  success: "success", verified: "success", failed: "danger", verify_failed: "danger", rolled_back: "default", rejected: "danger",
 };
 
 function ErrorState({ message, onRetry }: { message: string; onRetry: () => void }) {

@@ -40,7 +40,83 @@ function jwtActor(user: any): string {
   return typeof raw === 'string' && raw.trim() ? raw.trim() : '';
 }
 
-const VERIFIED_STATUSES = new Set(['verified', 'rejected']);
+// Tenant resolution for posture reads: currentTenantId() (JWT claim with
+// default-tenant fallback) first, then the raw JWT claim resolved against the
+// tenant table. Null = unresolvable: callers MUST treat null as an empty set
+// (fail closed), never as an unscoped fleet view. The user field is
+// req.user.tenantId (see lib/tenant.ts).
+async function scopedTenantId(req: any): Promise<string | null> {
+  try {
+    const { currentTenantId } = await import('../../lib/tenant.js');
+    const tid = await currentTenantId(req);
+    if (tid) return tid;
+  } catch {}
+  const raw = String(req?.user?.tenantId || '').trim();
+  if (!raw) return null;
+  try {
+    const t: any = await prisma.tenant.findFirst({ where: { OR: [{ id: raw }, { name: raw }] }, select: { id: true } });
+    if (t?.id) return t.id;
+  } catch {}
+  return raw;
+}
+
+// Stale-catalog guard: propose-time pins {catalogVersion, scriptSha} live in
+// paramsJson (kept a string; parsed defensively). Approval recomputes the
+// current pin and refuses when the catalog moved under a proposed change.
+function storedCatalogPin(rem: any): { catalogVersion: string; scriptSha: string } | null {
+  try {
+    const p = typeof rem.paramsJson === 'string' ? JSON.parse(rem.paramsJson) : rem.paramsJson;
+    if (!p || typeof p !== 'object') return null;
+    if (p.catalogVersion === undefined || p.scriptSha === undefined) return null;
+    return { catalogVersion: String(p.catalogVersion), scriptSha: String(p.scriptSha) };
+  } catch { return null; }
+}
+
+async function currentCatalogPin(checkId: string): Promise<{ catalogVersion: string; scriptSha: string } | null> {
+  try {
+    const cat: any = await import('../../lib/posture-catalog.js');
+    const entry = typeof cat.postureCatalogFor === 'function' ? cat.postureCatalogFor(checkId) : null;
+    if (!entry) return null;
+    const catalogVersion = String(cat.CATALOG_VERSION ?? '1');
+    let sha = '';
+    try {
+      if (typeof cat.scriptSha === 'function') sha = String(cat.scriptSha(entry.script));
+      else {
+        const h: any = await import('../../lib/hash.js');
+        sha = String(h.hashPayloadShort(entry.script));
+      }
+    } catch {
+      try {
+        const h: any = await import('../../lib/hash.js');
+        sha = String(h.hashPayloadShort(entry.script));
+      } catch { sha = ''; }
+    }
+    return { catalogVersion, scriptSha: sha };
+  } catch { return null; }
+}
+
+// provenance alike: parsed defensively from paramsJson, null when absent.
+function provenanceOf(row: any): { catalogVersion: string; scriptSha: string } | null {
+  return storedCatalogPin(row);
+}
+
+function withProvenance(row: any): any {
+  return { ...row, provenance: provenanceOf(row) };
+}
+
+// Approval-time catalog comparison. Returns a 409 payload when the stored
+// pin exists and disagrees with (or outlived) the current catalog, else
+// null. Legacy rows without pins predate provenance: nothing to compare.
+async function catalogStaleConflict(rem: any): Promise<any | null> {
+  const stored = storedCatalogPin(rem);
+  if (!stored) return null;
+  const current = await currentCatalogPin(rem.checkId);
+  const msg = `Posture catalog changed since this remediation was proposed (stored v${stored.catalogVersion} vs current v${current ? current.catalogVersion : 'unknown'}) - re-propose to review the current script`;
+  if (!current || stored.catalogVersion !== current.catalogVersion || stored.scriptSha !== current.scriptSha) {
+    return { conflict: msg, error: msg, code: 'CATALOG_STALE', stored, current: current ?? { catalogVersion: null, scriptSha: null } };
+  }
+  return null;
+}
 
 // --- 1. Audit requests ---------------------------------------------------
 
@@ -120,25 +196,59 @@ const createRemediationSchema = z.object({
 
 // Fleet-wide / per-device listing with the latest audit context.
 postureRouter.get('/devices/:id/remediations', async (req, res) => {
+  const { deviceInTenant } = await import('../../lib/tenant.js');
+  let allowed: any = null;
+  try { allowed = await deviceInTenant(req.params.id, req); } catch { return res.status(500).json({ error: 'Tenant check failed' }); }
+  if (!allowed) return res.status(404).json({ error: 'Not found' });
   const result = await withDb(async () => {
-    return prisma.postureRemediation.findMany({
+    const rows: any[] = await prisma.postureRemediation.findMany({
       where: { deviceId: req.params.id },
       orderBy: { updatedAt: 'desc' },
       take: 200,
     });
+    return rows.map(withProvenance);
   }, async () => []);
   return res.json({ remediations: result || [] });
 });
 
 postureRouter.get('/remediations', async (req, res) => {
   const deviceId = typeof req.query.deviceId === 'string' ? req.query.deviceId : undefined;
+  if (deviceId) {
+    const { deviceInTenant } = await import('../../lib/tenant.js');
+    let allowed: any = null;
+    try { allowed = await deviceInTenant(deviceId, req); } catch { return res.status(500).json({ error: 'Tenant check failed' }); }
+    if (!allowed) return res.status(404).json({ error: 'Not found' });
+  }
   const result = await withDb(async () => {
-    return prisma.postureRemediation.findMany({
-      where: deviceId ? { deviceId } : undefined,
+    if (deviceId) {
+      const rows: any[] = await prisma.postureRemediation.findMany({
+        where: { deviceId },
+        orderBy: { updatedAt: 'desc' },
+        take: 500,
+        include: { device: { select: { hostname: true } } },
+      });
+      return rows.map(withProvenance);
+    }
+    // Tenant prefilter (TN2): without it a tenant-A list call leaks
+    // tenant-B rows. Fail-closed default: an unresolvable tenant (null tid,
+    // DB error) sees an EMPTY set, never the unscoped fleet. Every JWT
+    // carries a tenant claim, so no legitimate caller needs the legacy
+    // unscoped fallback.
+    let scope: any = { deviceId: { in: [] } };
+    try {
+      const tid = await scopedTenantId(req);
+      if (tid) {
+        const tdevs = await prisma.device.findMany({ where: { tenantId: tid }, select: { id: true } });
+        scope = { deviceId: { in: tdevs.map((d: any) => d.id) } };
+      }
+    } catch {}
+    const rows: any[] = await prisma.postureRemediation.findMany({
+      where: scope,
       orderBy: { updatedAt: 'desc' },
       take: 500,
       include: { device: { select: { hostname: true } } },
     });
+    return rows.map(withProvenance);
   }, async () => []);
   return res.json({ remediations: result || [] });
 });
@@ -181,13 +291,25 @@ postureRouter.post('/devices/:id/remediations', async (req, res) => {
       where: { deviceId: req.params.id, checkId, status: { in: ['proposed', 'approved', 'dispatched', 'applied', 'verify_pending'] } },
     });
     if (active) return { conflict: `An active posture remediation for ${checkId} already exists (${active.status})`, existing: active };
+    // Provenance stamp: which catalog revision produced this script hash,
+    // so a later catalog edit cannot silently change an approved change.
+    let catalogVersion = '1';
+    let scriptSha = hashPayloadShort(entry.script);
+    try {
+      const mod: any = await import('../../lib/posture-catalog.js');
+      catalogVersion = String(mod.CATALOG_VERSION ?? '1');
+      if (typeof mod.scriptSha === 'function') scriptSha = String(mod.scriptSha(entry.script));
+    } catch {}
     const remediation = await prisma.postureRemediation.create({
       data: {
         deviceId: req.params.id,
         checkId,
         title: entry.title,
         action: entry.action,
-        paramsJson: JSON.stringify({ script: entry.script }),
+        // auditTool binds verification to the auditor family that flagged the
+        // check (lynis vs apotrope have disjoint check namespaces — a tool
+        // switch must not mass-verify the other tool's pending rows).
+        paramsJson: JSON.stringify({ script: entry.script, catalogVersion, scriptSha, auditTool: latestAudit.tool }),
         rationale: entry.rationale,
         requestedBy: actor,
       },
@@ -208,7 +330,56 @@ postureRouter.post('/remediations/:id/approve', async (req, res) => {
   const result = await withDb(async () => {
     const rem: any = await prisma.postureRemediation.findUnique({ where: { id: req.params.id } });
     if (!rem) return null;
+    {
+      const { deviceInTenant } = await import('../../lib/tenant.js');
+      let allowed: any = null;
+      try { allowed = await deviceInTenant(rem.deviceId, req); } catch { return res.status(500).json({ error: 'Tenant check failed' }); }
+      if (!allowed) return null;
+    }
     if (rem.status !== 'proposed') return { conflict: `Cannot approve from ${rem.status}` };
+    // Two-person approval gate (platformSetting posture_two_approvals,
+    // default off = single-approve legacy behavior). When on, the first
+    // approve records firstApproval in resultJson and keeps 'proposed';
+    // only a DIFFERENT actor completes the transition to 'approved'.
+    let twoOn = false;
+    try {
+      const s: any = await prisma.platformSetting.findUnique({ where: { key: 'posture_two_approvals' } });
+      twoOn = !!s && String(s.value).toLowerCase() === 'true';
+    } catch {}
+    if (twoOn) {
+      let prev: any = {};
+      try { prev = typeof rem.resultJson === 'string' ? JSON.parse(rem.resultJson) : (rem.resultJson || {}); } catch { prev = {}; }
+      if (!prev || typeof prev !== 'object') prev = {};
+      const first = (prev as any).firstApproval;
+      if (!first || typeof first.by !== 'string' || !first.by) {
+        // Stale-catalog check belongs on the FIRST approval too: otherwise a
+        // first approver can pin a superseded script and the second approver
+        // only learns at completion time (previously checked on second only).
+        const staleFirst = await catalogStaleConflict(rem);
+        if (staleFirst) return staleFirst;
+        const merged = { ...prev, firstApproval: { by: actor, at: new Date().toISOString() } };
+        const updated = await prisma.postureRemediation.update({
+          where: { id: rem.id },
+          data: { resultJson: JSON.stringify(merged) },
+        });
+        await appendAuditSafe({ action: 'posture.remediation_first_approval', targetType: 'device', targetId: rem.deviceId, afterJson: { remediationId: rem.id, checkId: rem.checkId, by: actor } });
+        return { remediation: updated, needSecond: true };
+      }
+      if (String(first.by) === String(actor)) {
+        return { conflict: 'Second approval must come from a different approver', code: 'NEED_SECOND_APPROVER' };
+      }
+      const staleSecond = await catalogStaleConflict(rem);
+      if (staleSecond) return staleSecond;
+      const merged = { ...prev, secondApproval: { by: actor, at: new Date().toISOString() } };
+      const updated = await prisma.postureRemediation.update({
+        where: { id: rem.id },
+        data: { status: 'approved', approvedBy: actor, resultJson: JSON.stringify(merged) },
+      });
+      await appendAuditSafe({ action: 'posture.remediation_approved', targetType: 'device', targetId: rem.deviceId, afterJson: { remediationId: rem.id, checkId: rem.checkId, approvedBy: actor } });
+      return { remediation: updated };
+    }
+    const staleSingle = await catalogStaleConflict(rem);
+    if (staleSingle) return staleSingle;
     const updated = await prisma.postureRemediation.update({
       where: { id: rem.id },
       data: { status: 'approved', approvedBy: actor },
@@ -218,6 +389,7 @@ postureRouter.post('/remediations/:id/approve', async (req, res) => {
   }, async () => null);
   if (result === null) return res.status(404).json({ error: 'Not found' });
   if ('conflict' in (result as any)) return res.status(409).json(result);
+  if ((result as any).needSecond) return res.json({ ok: true, remediation: (result as any).remediation, needSecond: true });
   return res.json({ ok: true, remediation: (result as any).remediation });
 });
 
@@ -229,15 +401,31 @@ postureRouter.post('/remediations/:id/reject', async (req, res) => {
   const result = await withDb(async () => {
     const rem: any = await prisma.postureRemediation.findUnique({ where: { id: req.params.id } });
     if (!rem) return null;
+    {
+      const { deviceInTenant } = await import('../../lib/tenant.js');
+      let allowed: any = null;
+      try { allowed = await deviceInTenant(rem.deviceId, req); } catch { return res.status(500).json({ error: 'Tenant check failed' }); }
+      if (!allowed) return null;
+    }
     // verify_pending is rejectable: "applied change did not satisfy the
     // audit" is exactly when an operator rejects and re-proposes with a
     // corrected catalog script (live: the first KRNL-5820 script only
     // covered limits.conf - the next audit still flagged the check).
-    if (!['proposed', 'approved', 'verify_pending', 'failed'].includes(rem.status)) return { conflict: `Cannot reject from ${rem.status}` };
-    const updated = await prisma.postureRemediation.update({
-      where: { id: rem.id },
+    // 'dispatched' is rejectable too: recall a change still queued on the
+    // host. The fresh resultJson below drops any pending firstApproval,
+    // so a rejected two-person flow restarts cleanly.
+    if (!['proposed', 'approved', 'dispatched', 'verify_pending', 'failed'].includes(rem.status)) return { conflict: `Cannot reject from ${rem.status}` };
+    // Conditional write on the READ status: the agent's result handler moves
+    // dispatched->verify_pending/failed via the same conditional pattern. An
+    // unconditional update here would clobber a result that landed between
+    // our read and this write (applied change orphaned as 'rejected', never
+    // verified). Loser of the race gets an explicit 409, never silent loss.
+    const rejected = await prisma.postureRemediation.updateMany({
+      where: { id: rem.id, status: rem.status },
       data: { status: 'rejected', resultJson: JSON.stringify({ rejectReason: reason, rejectedBy: actor }) },
     });
+    if (rejected.count === 0) return { conflict: `Remediation moved from ${rem.status} while rejecting — reload and retry`, code: 'STATE_RACE' };
+    const updated: any = await prisma.postureRemediation.findUnique({ where: { id: rem.id } });
     await appendAuditSafe({ action: 'posture.remediation_rejected', targetType: 'device', targetId: rem.deviceId, afterJson: { remediationId: rem.id, checkId: rem.checkId, reason } });
     return { remediation: updated };
   }, async () => null);
@@ -257,20 +445,67 @@ postureRouter.get('/catalog', (_req, res) => {
 // flattened with device context + the current remediation state per
 // (deviceId, checkId). Dedicated to the /posture page (Findings-page-style).
 postureRouter.get('/findings', async (req, res) => {
+  const page = Math.max(1, parseInt(String(req.query.page || '1'), 10) || 1);
+  const pageSize = Math.min(500, Math.max(1, parseInt(String(req.query.pageSize || '100'), 10) || 100));
   const result = await withDb(async () => {
-    const audits = await prisma.postureAudit.findMany({
-      orderBy: { createdAt: 'desc' },
-      take: 300,
-      include: { findings: true, device: { select: { hostname: true, postureScore: true, postureGrade: true } } },
+    // Tenant prefilter (TN2): only this tenant's devices feed the fleet
+    // page. Fail-closed: an unresolvable tenant yields an empty device set,
+    // never the whole fleet (previous null-tid branch enumerated every
+    // device row for SuperAdmin-without-tenant/no-user callers).
+    let tenantIds: string[] = [];
+    try {
+      const tid = await scopedTenantId(req);
+      if (tid) {
+        const tdevs = await prisma.device.findMany({ where: { tenantId: tid }, select: { id: true } });
+        tenantIds = tdevs.map((d: any) => d.id);
+      }
+    } catch { tenantIds = []; }
+    // Device-anchored latest-per-device: groupBy lists every device holding
+    // audits (no take:300 pre-truncate, so fleets past 300 devices keep all
+    // hosts); a lightweight id scan resolves each device's latest audit id
+    // and only those audits (+findings) are fetched, capped at 5000.
+    const groups: any[] = await (prisma.postureAudit.groupBy as any)({
+      by: ['deviceId'],
+      where: { deviceId: { in: tenantIds } },
+      _max: { createdAt: true },
     });
-    const latestByDevice = new Map<string, any>();
-    for (const a of audits) {
-      if (!latestByDevice.has(a.deviceId)) latestByDevice.set(a.deviceId, a);
+    const auditedIds = groups.map((g: any) => String(g.deviceId));
+    let audits: any[] = [];
+    // Hoisted for the truncation flag below (hosts past the 5000-audit cap
+    // must be signalled, not silently dropped).
+    let latestIds: string[] = [];
+    let capped: string[] = [];
+    if (auditedIds.length) {
+      const idScan: any[] = await prisma.postureAudit.findMany({
+        where: { deviceId: { in: auditedIds } },
+        select: { id: true, deviceId: true },
+        orderBy: { createdAt: 'desc' },
+      });
+      const seen = new Set<string>();
+      for (const row of idScan) {
+        const did = String(row.deviceId);
+        if (!seen.has(did)) { seen.add(did); latestIds.push(String(row.id)); }
+      }
+      capped = latestIds.slice(0, 5000);
+      if (capped.length) {
+        audits = await prisma.postureAudit.findMany({
+          where: { id: { in: capped } },
+          include: { findings: true, device: { select: { hostname: true, postureScore: true, postureGrade: true, postureTool: true, postureToolVersion: true } } },
+        });
+      }
     }
+    const latestByDevice = new Map<string, any>();
+    for (const a of audits) latestByDevice.set(String(a.deviceId), a);
     const deviceIds = [...latestByDevice.keys()];
+    // Feeds are honestly capped: past 5000 audits / 2000 remediations the
+    // page sets truncated flags instead of silently dropping hosts (a dropped
+    // host reads as "healthy", and a dropped remediation reads as "none").
+    const auditsTruncated = latestIds.length > capped.length;
     const rems = deviceIds.length
-      ? await prisma.postureRemediation.findMany({ where: { deviceId: { in: deviceIds } }, orderBy: { updatedAt: 'desc' } })
+      ? await prisma.postureRemediation.findMany({ where: { deviceId: { in: deviceIds } }, orderBy: { updatedAt: 'desc' }, take: 2001 })
       : [];
+    const remsTruncated = rems.length > 2000;
+    if (remsTruncated) rems.length = 2000;
     const remState = new Map<string, any>();
     for (const r of rems) {
       const key = `${r.deviceId}:${r.checkId}`;
@@ -290,6 +525,8 @@ postureRouter.get('/findings', async (req, res) => {
       hostname: a.device?.hostname || a.deviceId,
       tool: a.tool,
       toolVersion: a.toolVersion,
+      postureTool: a.device?.postureTool ?? a.tool ?? null,
+      postureToolVersion: a.device?.postureToolVersion ?? a.toolVersion ?? null,
       score: a.score,
       grade: a.grade,
       failedCount: a.failedCount,
@@ -303,9 +540,9 @@ postureRouter.get('/findings', async (req, res) => {
     // "no card" is never mistaken for "nothing to see".
     let skippedHosts: any[] = [];
     try {
-      const auditedIds = new Set(devices.map((d: any) => d.deviceId));
-      const allDevs = await prisma.device.findMany({ select: { id: true, hostname: true } });
-      const missing = allDevs.filter((d: any) => !auditedIds.has(d.id));
+      const auditedSet = new Set(devices.map((d: any) => String(d.deviceId)));
+      const allDevs: any[] = await prisma.device.findMany({ where: { id: { in: tenantIds } }, select: { id: true, hostname: true } });
+      const missing = allDevs.filter((d: any) => !auditedSet.has(String(d.id)));
       if (missing.length) {
         const skipReqs = await prisma.postureAuditRequest.findMany({
           where: { deviceId: { in: missing.map((d: any) => d.id) }, status: 'completed', reason: { not: null } },
@@ -344,8 +581,87 @@ postureRouter.get('/findings', async (req, res) => {
     // Severity then checkId for a stable, risk-first table.
     const sevRank: Record<string, number> = { high: 0, medium: 1, low: 2, info: 3 };
     findings.sort((a, b) => (sevRank[a.severity] ?? 9) - (sevRank[b.severity] ?? 9) || a.checkId.localeCompare(b.checkId));
-    return { devices, findings, skippedHosts, catalog: POSTURE_CATALOG.map((e) => ({ checkId: e.checkId, title: e.title, os: e.os, verifyHint: e.verifyHint, rationale: e.rationale })) };
-  }, async () => ({ devices: [], findings: [], skippedHosts: [], catalog: [] }));
+    const total = findings.length;
+    const paged = findings.slice((page - 1) * pageSize, page * pageSize);
+    return { devices, findings: paged, total, page, pageSize, skippedHosts, truncated: { audits: auditsTruncated, remediations: remsTruncated }, catalog: POSTURE_CATALOG.map((e) => ({ checkId: e.checkId, title: e.title, os: e.os, verifyHint: e.verifyHint, rationale: e.rationale })) };
+  }, async () => ({ devices: [], findings: [], total: 0, page, pageSize, skippedHosts: [], truncated: { audits: false, remediations: false }, catalog: [] }));
+  return res.json(result);
+});
+
+// Per-device audit history (latest 100, newest first). Tenant-guarded: a
+// foreign device answers 404, never an empty list (no existence oracle).
+postureRouter.get('/devices/:id/history', async (req, res) => {
+  const { deviceInTenant } = await import('../../lib/tenant.js');
+  let allowed: any = null;
+  try { allowed = await deviceInTenant(req.params.id, req); } catch { return res.status(500).json({ error: 'Tenant check failed' }); }
+  if (!allowed) return res.status(404).json({ error: 'Not found' });
+  const result = await withDb(async () => {
+    return prisma.postureAudit.findMany({
+      where: { deviceId: req.params.id },
+      orderBy: { createdAt: 'desc' },
+      take: 100,
+      select: { id: true, tool: true, toolVersion: true, score: true, grade: true, passedCount: true, failedCount: true, warnedCount: true, createdAt: true },
+    });
+  }, async () => []);
+  return res.json({ audits: result || [] });
+});
+
+// Top uncatalogued checks fleet-wide: latest-per-device findings whose
+// checkId has no platform-reviewed remediation, grouped by checkId.
+// Same tenant scoping as GET /findings.
+postureRouter.get('/uncatalogued-top', async (req, res) => {
+  const result = await withDb(async () => {
+    let tenantIds: string[] = [];
+    try {
+      const tid = await scopedTenantId(req);
+      if (tid) {
+        const tdevs = await prisma.device.findMany({ where: { tenantId: tid }, select: { id: true } });
+        tenantIds = tdevs.map((d: any) => d.id);
+      }
+    } catch { tenantIds = []; }
+    // Device-anchored like GET /findings: every device's latest audit feeds
+    // the grouping (no take:300 pre-truncate on large fleets).
+    const groups2: any[] = await (prisma.postureAudit.groupBy as any)({
+      by: ['deviceId'],
+      where: { deviceId: { in: tenantIds } },
+      _max: { createdAt: true },
+    });
+    const auditedIds = groups2.map((g: any) => String(g.deviceId));
+    let audits: any[] = [];
+    if (auditedIds.length) {
+      const idScan: any[] = await prisma.postureAudit.findMany({
+        where: { deviceId: { in: auditedIds } },
+        select: { id: true, deviceId: true },
+        orderBy: { createdAt: 'desc' },
+      });
+      const seen = new Set<string>();
+      const latestIds: string[] = [];
+      for (const row of idScan) {
+        const did = String(row.deviceId);
+        if (!seen.has(did)) { seen.add(did); latestIds.push(String(row.id)); }
+      }
+      const capped = latestIds.slice(0, 5000);
+      if (capped.length) {
+        audits = await prisma.postureAudit.findMany({
+          where: { id: { in: capped } },
+          include: { findings: true },
+        });
+      }
+    }
+    const latestByDevice = new Map<string, any>();
+    for (const a of audits) latestByDevice.set(String(a.deviceId), a);
+    const groups = new Map<string, any>();
+    for (const a of latestByDevice.values()) {
+      for (const f of (a.findings || [])) {
+        if (postureCatalogFor(f.checkId)) continue;
+        const g = groups.get(f.checkId) || { checkId: f.checkId, title: f.title, count: 0, severity: f.severity };
+        g.count += 1;
+        groups.set(f.checkId, g);
+      }
+    }
+    const top = [...groups.values()].sort((x, y) => y.count - x.count).slice(0, 50);
+    return { uncatalogued: top };
+  }, async () => ({ uncatalogued: [] }));
   return res.json(result);
 });
 
@@ -358,6 +674,40 @@ export async function collectPostureRemediationCommands(deviceId: string): Promi
   let marked = false;
   if (!(await isDbAvailable())) return { commands, marked };
   try {
+    // Dispatch gate: mirror the remediation module's schedule gate
+    // (union maintenance_window + freeze for the TARGET device tenant and
+    // group). Posture dispatch has no windowId/force ceremony, so a covered
+    // group outside its window (or under freeze) simply keeps its approved
+    // rows for the next tick. NOTE: the policy type system has no
+    // posture-specific type, so this reuses the generic
+    // maintenance_window/freeze types best-effort.
+    try {
+      const dev: any = await prisma.device.findUnique({ where: { id: deviceId }, select: { tenantId: true, group: true } });
+      const tenantId = dev?.tenantId ?? null;
+      const group = dev?.group ?? 'default';
+      const parseCfg = (p: any): any => {
+        try { return typeof p.configJson === 'string' ? JSON.parse(p.configJson) : (p.configJson || {}); } catch { return {}; }
+      };
+      const { policiesScoped } = await import('../../lib/policy.js');
+      let enforceWindows = true;
+      try {
+        const s: any = await prisma.platformSetting.findUnique({ where: { key: 'maintenance_windows' } });
+        if (s && String(s.value).toLowerCase() === 'false') enforceWindows = false;
+      } catch {}
+      if (enforceWindows) {
+        const winPols: any[] = await policiesScoped('maintenance_window', tenantId, 'union');
+        const { findWindowForDevice } = await import('../policy/window.js');
+        const win = findWindowForDevice(group, winPols.map((p: any) => ({ id: p.id, type: p.type, enabled: p.enabled, configJson: parseCfg(p) })));
+        if (!win.allowed) return { commands, marked };
+      }
+      const freezePols: any[] = await policiesScoped('freeze', tenantId, 'union');
+      const { isFrozen } = await import('../policy/freeze.js');
+      const fr = isFrozen(new Date(), freezePols.map((p: any) => ({ id: p.id, type: p.type, enabled: p.enabled, configJson: parseCfg(p) })), group);
+      if (fr.frozen) return { commands, marked };
+    } catch {
+      // Gate unreadable: fail closed (rows stay approved for next tick).
+      return { commands, marked };
+    }
     const rems = await prisma.postureRemediation.findMany({
       where: { deviceId, status: 'approved' },
       take: 3,
@@ -368,6 +718,7 @@ export async function collectPostureRemediationCommands(deviceId: string): Promi
       const payloadHash = hashPayloadShort(params);
       commands.push({ id: rem.id, action: rem.action, params, payloadHash, signature: signCommand(payloadHash) });
       await prisma.postureRemediation.update({ where: { id: rem.id }, data: { status: 'dispatched' } });
+      await appendAuditSafe({ action: 'posture.remediation_dispatched', targetType: 'device', targetId: rem.deviceId, afterJson: { remediationId: rem.id, checkId: rem.checkId, action: rem.action } });
       marked = true;
     }
   } catch {}
@@ -401,12 +752,20 @@ export async function handlePostureCommandResult(id: string, body: any): Promise
     const rem: any = await prisma.postureRemediation.findUnique({ where: { id } });
     if (rem) {
       markAlive(rem.deviceId);
-      if (rem.status !== 'dispatched') return true; // late duplicate result
+      // Operator reject of a dispatched remediation is best-effort
+      // pre-collection: once the agent collects the command the result below
+      // wins the race, so a reject landing after apply-but-before-result must
+      // not orphan the work. Conditional write: only a still-'dispatched'
+      // row transitions; anything else is a late duplicate.
       const ok = exit === 0 || exit === 3010;
-      await prisma.postureRemediation.update({
-        where: { id },
+      const applied = await prisma.postureRemediation.updateMany({
+        where: { id, status: 'dispatched' },
         data: { status: ok ? 'verify_pending' : 'failed', resultJson: JSON.stringify({ exitCode: exit, stdout: stdout.slice(0, 1000) }) },
       });
+      if (applied.count === 0) {
+        await appendAuditSafe({ action: 'posture.result_late_duplicate', targetType: 'device', targetId: rem.deviceId, afterJson: { remediationId: rem.id, checkId: rem.checkId, exitCode: exit, status: rem.status } });
+        return true;
+      }
       await appendAuditSafe({ action: ok ? 'posture.remediation_applied' : 'posture.remediation_failed', targetType: 'device', targetId: rem.deviceId, afterJson: { remediationId: rem.id, checkId: rem.checkId, exitCode: exit } });
       return true;
     }
@@ -418,20 +777,140 @@ export async function handlePostureCommandResult(id: string, body: any): Promise
 // lands. A verify_pending remediation whose checkId no longer appears in the
 // new findings is VERIFIED (evidence = that audit id). Still-flagged checks
 // stay verify_pending - the operator decides (re-apply or reject).
-export async function verifyPostureRemediations(deviceId: string, auditId: string, flaggedCheckIds: Set<string>) {
+//
+// Two anti-false-verify bindings (applied when `evidence` is supplied by the
+// ingestion route; direct callers without it get the legacy absence check):
+//  1. Tool binding: the remediation's propose-time auditor family
+//     (paramsJson.auditTool) must match the verifying audit's tool. A
+//     lynis->apotrope switch has disjoint check namespaces, so the new audit
+//     can never prove the old tool's checks fixed - those rows stay
+//     verify_pending instead of mass-verifying by omission.
+//  2. Completeness binding: the report's findings array must hold at least
+//     failed+warned entries (every fail/warn produces one finding). A short
+//     report proves nothing about the missing checks - verify nothing.
+export async function verifyPostureRemediations(
+  deviceId: string,
+  auditId: string,
+  flaggedCheckIds: Set<string>,
+  evidence?: { tool?: string; failed?: number; warned?: number; findingCount?: number },
+) {
   if (!(await isDbAvailable())) return;
   try {
+    if (evidence) {
+      const failed = Number(evidence.failed ?? 0);
+      const warned = Number(evidence.warned ?? 0);
+      const count = Number(evidence.findingCount ?? 0);
+      if (Number.isFinite(failed) && Number.isFinite(warned) && Number.isFinite(count) && count < failed + warned) {
+        await appendAuditSafe({ action: 'posture.verify_deferred_incomplete', targetType: 'device', targetId: deviceId, afterJson: { auditId, findingCount: count, failed, warned } });
+        return;
+      }
+    }
     const pending = await prisma.postureRemediation.findMany({ where: { deviceId, status: 'verify_pending' } });
     for (const rem of pending) {
       if (!flaggedCheckIds.has(rem.checkId)) {
+        // Propose-time auditor family (null for legacy rows predating the
+        // auditTool stamp). Hoisted so the verified audit below can mark the
+        // legacy population measurably.
+        let storedTool: string | null = null;
+        if (evidence?.tool) {
+          try {
+            const p = typeof rem.paramsJson === 'string' ? JSON.parse(rem.paramsJson) : rem.paramsJson;
+            storedTool = p && typeof p.auditTool === 'string' ? p.auditTool : null;
+          } catch { storedTool = null; }
+          // Stamped rows on a tool-switched audit stay pending (a lynis->
+          // apotrope switch has disjoint check namespaces, so the new audit
+          // can never prove the old tool's checks fixed).
+          if (storedTool && storedTool !== evidence.tool) {
+            await appendAuditSafe({ action: 'posture.verify_deferred_tool_switch', targetType: 'device', targetId: deviceId, afterJson: { remediationId: rem.id, checkId: rem.checkId, proposedUnder: storedTool, auditTool: evidence.tool, auditId } });
+            continue;
+          }
+        }
         await prisma.postureRemediation.update({
           where: { id: rem.id },
           data: { status: 'verified', verifiedAuditId: auditId },
         });
-        await appendAuditSafe({ action: 'posture.remediation_verified', targetType: 'device', targetId: deviceId, afterJson: { remediationId: rem.id, checkId: rem.checkId, auditId } });
+        await appendAuditSafe({ action: 'posture.remediation_verified', targetType: 'device', targetId: deviceId, afterJson: { remediationId: rem.id, checkId: rem.checkId, auditId, ...(evidence?.tool ? { auditTool: evidence.tool, legacy: storedTool === null } : {}) } });
       }
     }
   } catch {}
+}
+
+// Stuck-dispatch sweeper (driven daily by worker/posture-sweep.ts):
+// a 'dispatched' remediation whose agent never reported back within 24h is
+// re-armed to 'approved' for redelivery (attempt counter in resultJson);
+// after 5 unanswered dispatches it is 'failed' (dispatch-exhausted).
+// 'requested' audit requests never collected within 24h expire to 'failed'.
+// Never throws - the worker tick must survive a poisoned row.
+export async function sweepPostureStuck(now: number = Date.now()): Promise<{ redelivered: number; exhausted: number; expired: number }> {
+  const out = { redelivered: 0, exhausted: 0, expired: 0 };
+  try {
+    if (!(await isDbAvailable())) return out;
+  } catch { return out; }
+  const cutoff = new Date(now - 24 * 60 * 60 * 1000);
+  // Oldest-first paging with skip until a short page, so fleets with >200
+  // stuck rows are fully swept. Ids are collected before any write, so the
+  // status updates below cannot shift later pages.
+  try {
+    const stuck: any[] = [];
+    let skip = 0;
+    for (;;) {
+      const page: any[] = await prisma.postureRemediation.findMany({
+        where: { status: 'dispatched', updatedAt: { lt: cutoff } },
+        orderBy: { updatedAt: 'asc' },
+        skip,
+        take: 200,
+        select: { id: true, deviceId: true, checkId: true, resultJson: true },
+      });
+      for (const r of page) stuck.push(r);
+      if (page.length < 200) break;
+      skip += page.length;
+    }
+    console.log(`[posture-sweep] stuck-dispatch candidates=${stuck.length}`);
+    for (const r of stuck) {
+      try {
+        let prev: any = {};
+        try { prev = typeof r.resultJson === 'string' ? JSON.parse(r.resultJson) : (r.resultJson || {}); } catch { prev = {}; }
+        if (!prev || typeof prev !== 'object') prev = {};
+        const attempts = Number((prev as any).attempts || 0) + 1;
+        const merged: any = { ...prev, redelivered: true, attempts };
+        if (attempts >= 5) {
+          merged.reason = 'dispatch-exhausted';
+          await prisma.postureRemediation.update({ where: { id: r.id }, data: { status: 'failed', resultJson: JSON.stringify(merged) } });
+          out.exhausted += 1;
+          await appendAuditSafe({ action: 'posture.remediation_dispatch_exhausted', targetType: 'device', targetId: r.deviceId, afterJson: { remediationId: r.id, checkId: r.checkId, attempts } });
+        } else {
+          await prisma.postureRemediation.update({ where: { id: r.id }, data: { status: 'approved', resultJson: JSON.stringify(merged) } });
+          out.redelivered += 1;
+          await appendAuditSafe({ action: 'posture.remediation_redelivered', targetType: 'device', targetId: r.deviceId, afterJson: { remediationId: r.id, checkId: r.checkId, attempts } });
+        }
+      } catch {}
+    }
+  } catch {}
+  try {
+    const stale: any[] = [];
+    let skip = 0;
+    for (;;) {
+      const page: any[] = await prisma.postureAuditRequest.findMany({
+        where: { status: 'requested', updatedAt: { lt: cutoff } },
+        orderBy: { updatedAt: 'asc' },
+        skip,
+        take: 200,
+        select: { id: true, deviceId: true },
+      });
+      for (const s of page) stale.push(s);
+      if (page.length < 200) break;
+      skip += page.length;
+    }
+    console.log(`[posture-sweep] expired-request candidates=${stale.length}`);
+    for (const s of stale) {
+      try {
+        await prisma.postureAuditRequest.update({ where: { id: s.id }, data: { status: 'failed', reason: 'expired-never-collected' } });
+        out.expired += 1;
+        await appendAuditSafe({ action: 'posture.audit_request_expired', targetType: 'device', targetId: s.deviceId, afterJson: { requestId: s.id } });
+      } catch {}
+    }
+  } catch {}
+  return out;
 }
 
 // memory fallback helpers (same contract as the inventory module uses)
@@ -440,4 +919,3 @@ async function ensureFallbackSeeded() {
   if (typeof m.ensureFallbackSeeded === 'function') await m.ensureFallbackSeeded();
 }
 const devices: any[] = ((globalThis as any).__vmrDevices ||= []);
-void VERIFIED_STATUSES;

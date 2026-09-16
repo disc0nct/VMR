@@ -3,6 +3,7 @@ import { authRequired, requireRole } from '../../middleware/auth.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb, parseJsonField } from '../../lib/db.js';
 import { appendAudit } from '../audit/routes.js';
+import { currentTenantId } from '../../lib/tenant.js';
 import { resolveIdentity, evaluateWindowsOs, DETECTOR_ALIAS } from '../../lib/lifecycle-sync.js';
 import { lookupKbsCached } from '../intel/kb-lookup.js';
 import multer from 'multer';
@@ -107,9 +108,9 @@ lifecycleRouter.get(
   requireRole(...READ_ROLES),
   async (req, res) => {
     const summary = await withDb(async () => {
-      const tenant = await requestTenant();
+      const tenantId = await requestTenantId(req);
       const deviceWhere: any = {};
-      if (tenant) deviceWhere.tenantId = tenant.id;
+      if (tenantId) deviceWhere.tenantId = tenantId;
       const devices: any[] = await prisma.device.findMany({
         where: deviceWhere,
         select: { id: true, lifecycleState: true, daysSinceEol: true },
@@ -126,7 +127,7 @@ lifecycleRouter.get(
       // exclusion runs in JS (vuln/routes.ts GET / join style): a SQL `NOT` over a list
       // hits three-valued logic on NULL aliases (LIKE on NULL → NULL → row dropped).
       const kevFindings: any[] = await prisma.finding.findMany({
-        where: { status: 'open', device: { lifecycleState: 'eol' }, ...(tenant ? { tenantId: tenant.id } : {}) },
+        where: { status: 'open', device: { lifecycleState: 'eol' }, ...(tenantId ? { tenantId } : {}) },
         include: { vulnerability: { select: { kev: true, cveId: true, aliases: true } } },
       });
       const kevOnEol = kevFindings.filter((f: any) =>
@@ -184,9 +185,9 @@ lifecycleRouter.get(
       return res.status(400).json({ error: `within must be one of: ${HORIZON_WINDOWS.join(', ')}` });
     }
     const horizons = await withDb(async () => {
-      const tenant = await requestTenant();
+      const tenantId = await requestTenantId(req);
       const deviceWhere: any = { lifecycleState: 'approaching_eol' };
-      if (tenant) deviceWhere.tenantId = tenant.id;
+      if (tenantId) deviceWhere.tenantId = tenantId;
       const devices: any[] = await prisma.device.findMany({ where: deviceWhere });
       if (!devices.length) return [] as any[];
       const releases: any[] = await prisma.lifecycleRelease.findMany();
@@ -273,10 +274,12 @@ const MAX_EXCEPTION_DAYS = 180;
 const DAY_MS = 86400000;
 const WRITE_ROLES = ['SuperAdmin', 'TenantAdmin', 'Operator'] as const;
 
-// Tenant scoping mirrors sibling routes (vuln/routes.ts:83-85, remediation/routes.ts:115-117):
-// resolve the request's tenant by name 'default'; no row → no filter on reads, 't_default' on writes.
-async function requestTenant() {
-  return withDb(() => prisma.tenant.findFirst({ where: { name: 'default' } }), () => null);
+// Tenant scoping uses currentTenantId(req) (JWT claim, default-tenant
+// fallback) — the same helper as the vuln/remediation/posture routes. A
+// previous revision resolved {name:'default'} unconditionally, which served
+// tenant-B operators the default tenant's rollup and 404'd their own devices.
+async function requestTenantId(req: any): Promise<string | null> {
+  return withDb(() => currentTenantId(req), () => null);
 }
 
 // Prisma unique-violation guard for the concurrent-create race (P2002).
@@ -347,8 +350,7 @@ lifecycleRouter.post(
     }
     if (errors.length) return res.status(400).json({ error: errors.join('; ') });
 
-    const tenant = await requestTenant();
-    const tenantId = tenant?.id || 't_default'; // remediation create pattern (routes.ts:154)
+    const tenantId = (await requestTenantId(req)) || 't_default'; // remediation create pattern (routes.ts:154)
 
     const device = await withDb(() => prisma.device.findUnique({ where: { id: deviceId } }), () => null);
     if (!device) return res.status(404).json({ error: `Device not found: ${deviceId}` });
@@ -409,8 +411,7 @@ lifecycleRouter.post(
     if (!row) return res.status(404).json({ error: 'Exception not found' });
     // Tenant scoping: a foreign exception is indistinguishable from a missing one
     // (no existence leak, mirrors sibling single-item 404 behavior).
-    const tenant = await requestTenant();
-    const tenantId = tenant?.id || 't_default';
+    const tenantId = (await requestTenantId(req)) || 't_default';
     if ((row as any).tenantId !== tenantId) return res.status(404).json({ error: 'Exception not found' });
     const now = Date.now();
     if (new Date(row.expiresAt).getTime() <= now) {
@@ -447,9 +448,9 @@ lifecycleRouter.get(
   requireRole('SuperAdmin', 'TenantAdmin', 'Operator', 'Analyst'),
   async (req, res) => {
     const deviceId = (req.query.deviceId as string | undefined)?.trim();
-    const tenant = await requestTenant();
+    const tenantId = await requestTenantId(req);
     const where: any = {};
-    if (tenant) where.tenantId = tenant.id; // vuln/routes.ts:85 pattern
+    if (tenantId) where.tenantId = tenantId; // vuln/routes.ts:85 pattern
     if (deviceId) where.deviceId = deviceId;
     const rows = await withDb(
       () =>
@@ -472,8 +473,7 @@ lifecycleRouter.post(
   authRequired,
   requireRole(...WRITE_ROLES),
   async (req, res) => {
-    const tenant = await requestTenant();
-    const tenantId = tenant?.id || 't_default';
+    const tenantId = (await requestTenantId(req)) || 't_default';
     const device = await withDb(() => prisma.device.findUnique({ where: { id: req.params.deviceId } }), () => null);
     if (!device) return res.status(404).json({ error: `Device not found: ${req.params.deviceId}` });
     if ((device as any).tenantId !== tenantId) return res.status(404).json({ error: `Device not found: ${req.params.deviceId}` }); // no existence leak
@@ -505,7 +505,10 @@ const msuUpload = multer({
 // than the 10-minute drip; capped so one call can't hammer the SUG API).
 lifecycleRouter.post('/msrc/refresh', authRequired, requireRole(...WRITE_ROLES), async (req, res) => {
   try {
-    const limit = req.body?.limit != null ? Number(req.body.limit) : undefined;
+    // Server-side clamp (the "capped" comment is enforced here, not trusted
+    // from the client): 1..100 per call so one request cannot hammer the SUG API.
+    const rawLimit = req.body?.limit != null ? Number(req.body.limit) : undefined;
+    const limit = rawLimit === undefined ? undefined : (Number.isFinite(rawLimit) ? Math.min(Math.max(Math.floor(rawLimit), 1), 100) : undefined);
     const { refreshMsrcKbMap } = await import('../../worker/msrc-refresh.js');
     const stats = await refreshMsrcKbMap({ limit });
     res.json({ ok: true, ...stats });

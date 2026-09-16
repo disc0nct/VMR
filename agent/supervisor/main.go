@@ -433,6 +433,10 @@ func runCmdFull(timeout time.Duration, coerceInstallerToolMissing bool, dir, nam
 		}
 		return decoded, code
 	case <-time.After(timeout):
+		// Kill targets the direct child only; grandchildren are reparented
+		// by the OS and not waited on. Overlap is bounded by the posture
+		// audit mutex (concurrent audits skip), so timed-out auditors
+		// cannot pile up. No process-group changes: cross-platform risk.
 		_ = cmd.Process.Kill()
 		return "timeout after " + timeout.String(), 124
 	}
@@ -3341,6 +3345,24 @@ func heartbeat(cfg Config, deviceID string) (Config, bool) {
 	// consecutive failures. Omitted when clean — no heartbeat bloat.
 	if pb := provisionHeartbeatBlock(cfg); pb != nil {
 		hb["provision"] = pb
+	}
+	// Posture health: last stored audit (tool/version/at/queued) so the
+	// platform can show freshness without waiting for the next report.
+	// Omitted when unknown (no audit yet). postureQueued is only sent when
+	// true (report queued for retry, not yet live on the platform).
+	if pTool, pVer, pAt, pQueued := readPostureLastAudit(cfg); pTool != "" || pVer != "" || pAt != "" {
+		if pAt != "" {
+			hb["postureLastAuditAt"] = pAt
+		}
+		if pTool != "" {
+			hb["postureTool"] = pTool
+		}
+		if pVer != "" {
+			hb["postureToolVersion"] = pVer
+		}
+		if pQueued {
+			hb["postureQueued"] = true
+		}
 	}
 	b, _ := json.Marshal(hb)
 	hbPath := fmt.Sprintf("/api/v1/agents/%s/heartbeat?wait=25000", deviceID)

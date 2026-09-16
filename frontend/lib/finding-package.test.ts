@@ -1,5 +1,5 @@
 ﻿import { describe, it, expect } from "vitest";
-import { deriveFindingPackage, osPackageLabel, pkgCell, derivePackageForAction } from "./finding-package";
+import { deriveFindingPackage, osPackageLabel, pkgCell, derivePackageForAction, firstFixedVersion } from "./finding-package";
 
 // Mirror of backend/src/lib/finding-package.ts - the UI must show the SAME
 // package identity as exports/verification (production readiness 2026-09-15:
@@ -34,6 +34,14 @@ describe("frontend finding-package", () => {
     expect(derivePackageForAction({ lifecycle: { state: "eol" }, pkg: "Microsoft Windows 7 (OS)" })).toBe("");
     expect(derivePackageForAction({ verified: true, priorEvidence: { software: { name: "django" } } })).toBe("django");
     expect(pkgCell({ evidenceJson: { scanner: "trivy", pkg: "poetry.lock", target: "poetry.lock" } })).toBe("poetry.lock"); // DISPLAY keeps the target; ACTION does not
+  });
+  it("firstFixedVersion mirrors backend firstFixed (first entry wins, None/empty -> latest)", () => {
+    expect(firstFixedVersion("2.0.6, 1.26.17")).toBe("2.0.6");
+    expect(firstFixedVersion("None")).toBe("latest");
+    expect(firstFixedVersion("none")).toBe("latest");
+    expect(firstFixedVersion("")).toBe("latest");
+    expect(firstFixedVersion(undefined)).toBe("latest");
+    expect(firstFixedVersion("1.1.1f-1ubuntu2.8")).toBe("1.1.1f-1ubuntu2.8");
   });
 });
 

@@ -88,6 +88,14 @@ try {
       $Rel = $f.FullName.Substring($Tmp.Length + 1) -replace "\\", "/"
       $Target = Get-RestoreTarget $Rel
       if ($null -eq $Target) { Write-Host "WARNING: skipping unknown entry: $Rel"; $Skipped++; continue }
+      # Redacted secret placeholders (backup-windows.ps1 redacts .env values
+      # since 2026-09): NEVER overwrite a live .env with placeholders.
+      if (($Rel -eq "backend.env" -or $Rel -eq "frontend.env") -and (Test-RedactedEnv -Path $f.FullName)) {
+        Write-Host "SKIP (redacted secrets placeholder, re-create live secrets from your vault): $Rel"; $Skipped++; continue
+      }
+      if (($Rel -eq "backend.env" -or $Rel -eq "frontend.env")) {
+        Write-Host "WARNING: legacy backup with PLAINTEXT secrets - rotate secrets after restore: $Rel"
+      }
       $Parent = Split-Path -Parent $Target
       if (-not (Test-Path -LiteralPath $Parent -PathType Container)) { New-Item -ItemType Directory -Path $Parent -Force | Out-Null }
       Copy-Item -LiteralPath $f.FullName -Destination $Target -Force
@@ -101,6 +109,7 @@ try {
   Write-Host ""
   Write-Host "Restore complete: $Restored file(s) restored, $Skipped skipped."
   Write-Host "Post-restore steps (from the repo root):"
+  Write-Host "  0. Re-create backend/.env and frontend/.env secrets from your vault (backups carry REDACTED placeholders only)"
   Write-Host "  1. cd backend; npx prisma generate --schema=prisma/schema.sqlite.prisma"
   Write-Host "  2. npx prisma migrate deploy --schema=prisma/schema.sqlite.prisma"
   Write-Host "  3. Seed is SKIPPED (the restored DB already contains users and data)"
@@ -110,4 +119,13 @@ try {
 } catch {
   Write-Host "Restore FAILED: $($_.Exception.Message)"
   exit 1
+}
+
+# True when an extracted *.env file is a redacted backup placeholder (never a
+# live secrets file): first line is the backup marker.
+function Test-RedactedEnv($Path) {
+  try {
+    $first = Get-Content -LiteralPath $Path -Encoding ASCII -TotalCount 1
+    return ($first -match 'VMR BACKUP COPY - secret values REDACTED')
+  } catch { return $false }
 }

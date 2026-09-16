@@ -5,7 +5,7 @@ import { prisma, isDbAvailable } from "../lib/prisma.js";
 import { app } from "../main.js";
 import { prevCronOccurrence } from "./scan-scheduler.js";
 import { sweepBacklogAutoRem } from "./auto-dispatch.js";
-import { agentBinaryFile } from "../modules/inventory/routes.js";
+import { agentBinaryFile } from "../lib/agent-binary.js";
 
 describe('agentBinaryFile flavor router (round-5 Win7 bricking incident)', () => {
   const win7Legacy = { os: 'Windows', osVersion: 'Microsoft Windows [Version 6.1.7601]', osBuild: '7601.24560' };

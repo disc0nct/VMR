@@ -12,10 +12,11 @@ import { useRole } from "./rbac";
 
 // Visibility contract (enforced identically for the link list AND the
 // forbidden-page redirect below — both read the same gate fields):
-// - Viewer: everything except Users / Settings / Policies / Integrations.
+// - Viewer: everything except Users / Settings / Policies / Integrations / Lifecycle.
 // - Users: SuperAdmin only (expressed as action="create_user", which only
 //   SuperAdmin holds — no hand-rolled role check).
-// - Auditor: Dashboard + Audit + Reports only.
+// - Auditor: Dashboard + Audit + Reports only (backend lifecycle reads are
+//   Analyst+ and 403 Auditor/Viewer, so Lifecycle stays OPS-only here too).
 // - Analyst / Operator / TenantAdmin: everything except Users.
 const OPS = ["SuperAdmin", "TenantAdmin", "Analyst", "Operator"];
 type NavItem = { href: string; label: string; icon: string; count: null; action?: string; roles?: string[] };
@@ -26,7 +27,7 @@ const NAV: NavItem[] = [
   { href: "/posture", label: "Posture", icon: "M9 12l2 2 4-4M7.835 4.697a3.42 3.42 0 001.946-.806 3.42 3.42 0 014.438 0 3.42 3.42 0 001.946.806 3.42 3.42 0 013.138 3.138 3.42 3.42 0 00.806 1.946 3.42 3.42 0 010 4.438 3.42 3.42 0 00-.806 1.946 3.42 3.42 0 01-3.138 3.138 3.42 3.42 0 00-1.946.806 3.42 3.42 0 01-4.438 0 3.42 3.42 0 00-1.946-.806 3.42 3.42 0 01-3.138-3.138 3.42 3.42 0 00-.806-1.946 3.42 3.42 0 010-4.438 3.42 3.42 0 00.806-1.946 3.42 3.42 0 013.138-3.138z", count: null, roles: [...OPS, "Viewer"] },
   { href: "/devices", label: "Devices", icon: "M9 3v2m6-2v2M9 19v2m6-2v2M5 9H3m2 6H3m18-6h-2m-2 6h2M7 19h10a2 2 0 002-2V7a2 2 0 00-2-2H7a2 2 0 00-2 2v10a2 2 0 002 2zM9 9h6v6H9z", count: null, roles: [...OPS, "Viewer"] },
   { href: "/scans", label: "Scans", icon: "M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z", count: null, roles: [...OPS, "Viewer"] },
-  { href: "/eol", label: "Lifecycle", icon: "M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z", count: null },
+  { href: "/eol", label: "Lifecycle", icon: "M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z", count: null, roles: OPS },
   { href: "/policies", label: "Policies", icon: "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z", count: null, roles: OPS },
   { href: "/users", label: "Users", icon: "M12 4.354a4 4 0 110 5.292M15 21H3v-1a6 6 0 0112 0v1zm0 0h6v-1a6 6 0 00-9-5.197M13 7a4 4 0 11-8 0 4 4 0 018 0z", count: null, action: "create_user" },
   { href: "/audit", label: "Audit", icon: "M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-6 9l2 2 4-4", count: null },
@@ -269,12 +270,13 @@ export function Shell({ children, active }: { children: React.ReactNode; active:
             size="sm"
             onPress={() => { if (window.innerWidth < 1024) setSidebarOpen(!sidebarOpen); else toggleCollapsed(); }}
             aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
+            aria-expanded={!collapsed}
             className="text-text-secondary hover:text-text-primary"
           >
             <PanelLeftClose size={18} className="icon-when-expanded" />
             <PanelLeftOpen size={18} className="icon-when-collapsed" />
           </HeroButton>
-          <HeroButton isIconOnly variant="ghost" size="sm" className="lg:hidden" onPress={() => setSidebarOpen(!sidebarOpen)} aria-label="Menu">
+          <HeroButton isIconOnly variant="ghost" size="sm" className="lg:hidden" onPress={() => setSidebarOpen(!sidebarOpen)} aria-label="Menu" aria-expanded={sidebarOpen}>
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
           </HeroButton>
           <div className="flex-1" />
