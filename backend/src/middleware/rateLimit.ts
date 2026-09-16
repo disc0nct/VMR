@@ -95,27 +95,38 @@ export function getIpKey(req: Request): string {
   return (req as any).ip || (req as any).connection?.remoteAddress || 'anon';
 }
 
-export async function isRateLimited(req: Request): Promise<boolean> {
+// Consume one point from both buckets; returns null when allowed, else the
+// rejection details (which limiter tripped + seconds to back off). The 429
+// middleware turns this into Retry-After + X-RateLimit-* headers (field-test P1).
+export async function rateCheck(req: Request): Promise<{ retryAfterSeconds: number; limit: number } | null> {
   const ipKey = getIpKey(req);
   try {
     await ipLimiter.consume(ipKey);
-  } catch {
-    return true;
+  } catch (rej: any) {
+    return { retryAfterSeconds: Math.max(1, Math.ceil((Number(rej?.msBeforeNext) || 60000) / 1000)), limit: 1000 };
   }
   const userKey = getUserKey(req);
   if (userKey) {
     try {
       await userLimiter.consume(userKey);
-    } catch {
-      return true;
+    } catch (rej: any) {
+      return { retryAfterSeconds: Math.max(1, Math.ceil((Number(rej?.msBeforeNext) || 60000) / 1000)), limit: 100 };
     }
   }
-  return false;
+  return null;
+}
+
+export async function isRateLimited(req: Request): Promise<boolean> {
+  return (await rateCheck(req)) !== null;
 }
 
 export async function rateLimitMiddleware(req: Request, res: Response, next: NextFunction) {
-  if (await isRateLimited(req)) {
-    return res.status(429).json({ error: 'Too many requests' });
+  const hit = await rateCheck(req);
+  if (hit) {
+    res.set('Retry-After', String(hit.retryAfterSeconds));
+    res.set('X-RateLimit-Limit', String(hit.limit));
+    res.set('X-RateLimit-Remaining', '0');
+    return res.status(429).json({ error: 'Too many requests', retryAfterSeconds: hit.retryAfterSeconds });
   }
   next();
 }

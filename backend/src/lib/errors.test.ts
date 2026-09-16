@@ -54,10 +54,27 @@ describe('VmrError taxonomy', () => {
 });
 
 describe('toErrorBody legacy compat', () => {
-  it('preserves legacy { status, error } throws, adding code INTERNAL', () => {
+  it('preserves legacy { status, error } throws, mapping the status to its taxonomy code', () => {
+    // Round-5 A6.1: legacy throws used to all answer code INTERNAL (409s
+    // included); toErrorBody now maps status -> code so clients can branch.
     const mapped = toErrorBody({ status: 409, error: 'Cannot approve from scheduled' });
     expect(mapped.status).toBe(409);
-    expect(mapped.body).toEqual({ error: 'Cannot approve from scheduled', code: 'INTERNAL' });
+    expect(mapped.body).toEqual({ error: 'Cannot approve from scheduled', code: 'CONFLICT' });
+    expect(toErrorBody({ status: 403, error: 'nope' }).body.code).toBe('FORBIDDEN');
+    expect(toErrorBody({ status: 404, error: 'nope' }).body.code).toBe('NOT_FOUND');
+    expect(toErrorBody({ status: 500, error: 'nope' }).body.code).toBe('INTERNAL');
+  });
+
+  it('keeps the MESSAGE of Object.assign(new Error(msg), { status }) throws (round-5 QA P1-3)', () => {
+    // pki CSR + audit-queue-full surface these; dropping the text turned
+    // actionable 400/429 responses into generic 'Internal error'.
+    const e = Object.assign(new Error('CSR signature verification failed'), { status: 400 });
+    const r = toErrorBody(e);
+    expect(r.status).toBe(400);
+    expect(r.body.error).toBe('CSR signature verification failed');
+    expect(r.body.code).toBe('VALIDATION');
+    const busy = Object.assign(new Error('audit queue full - retry after 1s'), { status: 429 });
+    expect(toErrorBody(busy).body).toEqual({ error: 'audit queue full - retry after 1s', code: 'RATE_LIMITED' });
   });
 
   it('maps zod errors to VALIDATION/400 joining issues exactly like the routes did', () => {

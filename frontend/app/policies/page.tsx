@@ -9,6 +9,7 @@ import MaintenanceCalendar from "../../components/maintenance-calendar";
 import {
   Alert,
   AlertDialog,
+  Form,
   Input,
   Label,
   ListBox,
@@ -213,7 +214,7 @@ export default function PoliciesPage() {
       <Content>
         {/* Create */}
         <Card title="Create policy">
-          <form onSubmit={create} className="space-y-3">
+          <Form onSubmit={create} className="space-y-3">
             <div className="flex flex-wrap gap-3 items-end">
               <div>
                 <Select value={type} onChange={(v) => { if (v != null) handleTypeChange(String(v)); }}>
@@ -259,7 +260,7 @@ export default function PoliciesPage() {
                 </div>
                 <div>
                   <div className="flex items-center justify-between">
-                    <label className="text-xs font-medium text-text-primary">Risk threshold <span className="mono text-accent ml-1">{riskThreshold}</span></label>
+                    <Label className="text-xs font-medium text-text-primary">Risk threshold <span className="mono text-accent ml-1">{riskThreshold}</span></Label>
                     <span className="text-2xs text-text-muted">Auto-remediate only when risk ≥ threshold; KEV double-approval uses same threshold</span>
                   </div>
                   <Slider aria-label="Risk threshold" minValue={0} maxValue={100} step={1} value={riskThreshold}
@@ -297,7 +298,7 @@ export default function PoliciesPage() {
               <Tooltip.Content>{canCreate ? "Create a new policy" : `Requires Operator role — you are ${roleLabel}`}</Tooltip.Content>
             </Tooltip>
             {!canCreate && <span className="text-2xs text-text-muted ml-2">Requires Operator role — you are {roleLabel}.</span>}
-          </form>
+          </Form>
         </Card>
         <PopupToast message={msg} onClose={() => setMsg("")} />
 

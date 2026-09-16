@@ -6,7 +6,7 @@ const DESKTOP_RELEASES: Record<string, string> = {
   "16299": "1709", "17134": "1803", "17763": "1809", "18362": "1903",
   "18363": "1909", "19041": "2004", "19042": "20H2", "19043": "21H1",
   "19044": "21H2", "19045": "22H2", "22000": "21H2", "22621": "22H2",
-  "22631": "23H2", "26100": "24H2",
+  "22631": "23H2", "26100": "24H2", "26200": "25H2",
 };
 const SERVER_RELEASES: Record<string, string> = {
   "14393": "2016", "17763": "2019", "20348": "2022", "26100": "2025",
@@ -40,16 +40,40 @@ export function windowsCpe(product: string, release: string, build: string): str
   return `${prefix}_${rel}`;
 }
 
-const TRIPLE_RE = /(\d+)\.(\d+)\.(\d+)/;
+const TRIPLE_RE = /(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?/;
+// 'build.ubr' shape reported by round-5 agents (registry CurrentBuildNumber +
+// UBR) when osVersion carries no 4th segment.
+const BUILD_REV_RE = /(?:^|\D)(\d{4,5})\.(\d+)(?:\D|$)/;
 
+/**
+ * Full build "x.y.z.rev" (rev = cumulative update revision / UBR). Legacy
+ * agents report only the build -> rev falls back to 0 (RTM); callers that
+ * need the difference use windowsIdentity().revisionKnown.
+ */
 export function windowsFullBuild(osVersion?: string, osBuild?: string): string | null {
-  const m = `${osVersion ?? ""} ${osBuild ?? ""}`.match(TRIPLE_RE);
-  if (!m) return null;
-  return `${m[1]}.${m[2]}.${m[3]}.0`;
+  const hay = `${osVersion ?? ""} ${osBuild ?? ""}`;
+  const m = hay.match(TRIPLE_RE);
+  if (m) {
+    let rev = m[4] || "";
+    if (!rev) {
+      // triple came from osVersion; revision came as 'build.ubr' in osBuild
+      const br = `${osBuild ?? ""}`.match(BUILD_REV_RE);
+      if (br && br[1] === m[3]) rev = br[2];
+    }
+    return `${m[1]}.${m[2]}.${m[3]}.${rev || "0"}`;
+  }
+  const tripleOnly = `${osVersion ?? ""}`.match(TRIPLE_RE);
+  if (!tripleOnly) return null;
+  const br = `${osBuild ?? ""}`.match(BUILD_REV_RE);
+  const rev = br && br[1] === tripleOnly[3] ? br[2] : "0";
+  return `${tripleOnly[1]}.${tripleOnly[2]}.${tripleOnly[3]}.${rev}`;
 }
 
 export function windowsIdentity(os?: string, osVersion?: string, osBuild?: string) {
-  const norm = normalizeOs(os ?? "", osVersion ?? "", osBuild);
+  // Lifecycle normalization wants the BARE build (revision would break the
+  // SERVER_BUILD_MAP / release map lookups); strip it before the join.
+  const baseBuild = (osBuild || "").split(".")[0];
+  const norm = normalizeOs(os ?? "", osVersion ?? "", baseBuild);
   if (!norm || (norm.product !== "windows" && norm.product !== "windows-server")) return null;
   const buildMatch = `${osVersion ?? ""} ${osBuild ?? ""}`.match(/(?:^|\D)(\d{4,5})(?:\D|$)/);
   const build = buildMatch ? buildMatch[1] : norm.cycle;
@@ -59,7 +83,12 @@ export function windowsIdentity(os?: string, osVersion?: string, osBuild?: strin
   if (!release) return null;
   const fullBuild = windowsFullBuild(osVersion, osBuild);
   if (!fullBuild) return null;
-  return { product: norm.product, release, fullBuild };
+  // revisionKnown: a real UBR was reported. '.0' from a legacy agent is NOT
+  // knowledge of RTM - resolvers keep flagging (conservative) but the flag
+  // tells operators/UI why a fully-serviced host may still show findings
+  // until the agent updates.
+  const revisionKnown = fullBuild.split(".")[3] !== "0";
+  return { product: norm.product, release, fullBuild, revisionKnown };
 }
 
 export function matchesWindowsPatch(

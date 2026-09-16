@@ -1,5 +1,6 @@
 import { prisma, isDbAvailable } from '../lib/prisma.js';
 import { exceptionActiveState } from '../lib/eol-exception.js';
+import { FINDING_SETTLED } from '../lib/statuses.js';
 import pino from 'pino';
 const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
 
@@ -30,7 +31,7 @@ export async function checkOverdue(): Promise<{ overdue: OverdueFinding[]; count
     const rows = await prisma.finding.findMany({
       where: {
         slaDue: { lt: now },
-        status: { notIn: ['verified_fixed', 'verified', 'dismissed', 'rolled_back'] },
+        status: { notIn: [...FINDING_SETTLED] },
       },
       include: { vulnerability: true },
     });
@@ -39,7 +40,7 @@ export async function checkOverdue(): Promise<{ overdue: OverdueFinding[]; count
     const mod: any = await import('../modules/vuln/routes.js');
     const findings: any[] = mod.findings;
     overdue = findings
-      .filter((f) => f.slaDue && new Date(f.slaDue) < now && !['verified_fixed', 'verified', 'dismissed', 'rolled_back'].includes(f.status))
+      .filter((f) => f.slaDue && new Date(f.slaDue) < now && !FINDING_SETTLED.includes(f.status))
       .map((f) => ({ id: f.id, deviceId: f.deviceId, cveId: f.vulnerability.cveId, slaDue: new Date(f.slaDue), riskScore: f.riskScore }));
   }
 

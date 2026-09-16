@@ -1,7 +1,7 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
 import { Check, KeyRound } from "lucide-react";
-import { Input, ListBox, Select, TextField, Tooltip } from "@heroui/react";
+import { Form, Input, Label, ListBox, Select, TextField, Tooltip } from "@heroui/react";
 import { Button, CopyButton } from "./ui";
 import { authHeaders } from "./auth";
 import { useRole } from "./rbac";
@@ -119,7 +119,7 @@ export function EnrollWizard({ compact = false }: { compact?: boolean }) {
   return (
     <div className="space-y-4">
       <div>
-        <label className="block text-2xs font-mono uppercase tracking-[0.08em] text-text-muted mb-1.5">Server address — must be reachable from the target host (not localhost)</label>
+        <Label className="block text-2xs font-mono uppercase tracking-[0.08em] text-text-muted mb-1.5">Server address — must be reachable from the target host (not localhost)</Label>
         {serverUrls.length ? (
           <>
             <Select
@@ -152,13 +152,13 @@ export function EnrollWizard({ compact = false }: { compact?: boolean }) {
               </Select.Popover>
             </Select>
             {showCustomUrl && (
-              <form onSubmit={submitCustomUrl} className="flex gap-2 mt-2 max-w-md">
+              <Form onSubmit={submitCustomUrl} className="flex gap-2 mt-2 max-w-md">
                 <TextField value={customUrl} onChange={setCustomUrl} className="flex-1">
                   <Input placeholder="http://192.168.1.20:3001"
                     className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-3 py-2 text-sm mono text-text-primary placeholder:text-text-muted focus:border-accent outline-none" />
                 </TextField>
                 <Button variant="secondary" type="submit"><Check size={14} className="shrink-0" />Use</Button>
-              </form>
+              </Form>
             )}
           </>
         ) : (

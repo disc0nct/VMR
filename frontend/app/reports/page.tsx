@@ -4,7 +4,7 @@ import { useRouter } from "next/navigation";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Button, Skeleton, CopyButton, EmptyState } from "../../components/ui";
 import { Download, FileText, RotateCcw, ShieldCheck } from "lucide-react";
-import { Alert, Button as HeroButton, ButtonGroup, Chip, Table } from "@heroui/react";
+import { Alert, Button as HeroButton, ButtonGroup, Chip, Link, Table } from "@heroui/react";
 import type { SortDescriptor } from "@heroui/react";
 import { AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer, PieChart, Pie, Cell, BarChart, Bar, Legend } from "recharts";
 import { API } from "../../components/api";
@@ -366,7 +366,7 @@ export default function ReportsPage() {
           </Card>
         </div>
 
-        {/* OS Ã— severity matrix: findings per OS row and severity column */}
+        {/* OS × severity matrix: findings per OS row and severity column */}
         <Card title="Findings by OS and severity" subtitle={findingsCapped ? `Which operating systems carry the critical load • showing ${findingsLabel} findings (capped sample)` : "Which operating systems carry the critical load"}>
           {sortedMatrix.length ? (
             <>
@@ -521,7 +521,7 @@ export default function ReportsPage() {
                 <div className="mt-3"><Alert status="danger"><Alert.Indicator /><Alert.Content><Alert.Description className="text-xs">{pdfError}</Alert.Description></Alert.Content></Alert></div>
               )}
               {pdf && (
-                <div className="mt-3"><Alert status="success"><Alert.Indicator /><Alert.Content><Alert.Description className="text-xs mono flex items-center justify-between gap-2"><span>{pdf.filename} — sha256 {pdf.hash}</span><span className="flex items-center gap-3"><CopyButton text={pdf.hash || ""} label="Copy hash" /><a href={`data:application/pdf;base64,${pdf.pdf}`} download={pdf.filename} className="underline hover:no-underline font-medium">Download</a></span></Alert.Description></Alert.Content></Alert></div>
+                <div className="mt-3"><Alert status="success"><Alert.Indicator /><Alert.Content><Alert.Description className="text-xs mono flex items-center justify-between gap-2"><span>{pdf.filename} — sha256 {pdf.hash}</span><span className="flex items-center gap-3"><CopyButton text={pdf.hash || ""} label="Copy hash" /><Link href={`data:application/pdf;base64,${pdf.pdf}`} download={pdf.filename} className="underline hover:no-underline font-medium">Download</Link></span></Alert.Description></Alert.Content></Alert></div>
               )}
               <div className="mt-3 mono text-2xs text-text-muted">Bundle verify downloads <code>bundle.zip</code> and shows <code>sha256(bundle)</code> inline — hash from header <code>X-Bundle-SHA256</code> or client <code>crypto.subtle.digest</code>.</div>
             </Card>

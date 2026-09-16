@@ -57,6 +57,7 @@ export default function PosturePage() {
   const { is } = useRole();
   const canAct = is(...OPS);
   const [devices, setDevices] = useState<any[]>([]);
+  const [skippedHosts, setSkippedHosts] = useState<any[]>([]);
   const [findings, setFindings] = useState<any[]>([]);
   const [rems, setRems] = useState<any[]>([]);
   const [loadError, setLoadError] = useState("");
@@ -106,7 +107,7 @@ export default function PosturePage() {
     setLoadError("");
     fetch(`${API}/posture/findings`, { headers: authHeaders() })
       .then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
-      .then((d) => { setDevices(d.devices || []); setFindings(d.findings || []); })
+          .then((d) => { setDevices(d.devices || []); setSkippedHosts(d.skippedHosts || []); setFindings(d.findings || []); })
       .catch(() => setLoadError("Failed to load posture data. Check the API and retry."));
     fetch(`${API}/posture/remediations`, { headers: authHeaders() })
       .then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
@@ -270,11 +271,12 @@ export default function PosturePage() {
 
         {/* Host posture summary */}
         <Card title="Hosts" subtitle="Latest audit per host - click through for the full report">
-          {devices.length === 0 ? (
+          {devices.length === 0 && skippedHosts.length === 0 ? (
             <p className="text-xs text-text-muted">
               No posture audits yet. Audits run daily on Linux hosts (Lynis) and on demand; Apotrope covers Windows 10 21H2+.
             </p>
           ) : (
+            <>
             <div className="flex gap-3 flex-wrap">
               {devices.map((d) => (
                 <Link key={d.deviceId} href={`/devices/${d.deviceId}`} className="block">
@@ -301,7 +303,23 @@ export default function PosturePage() {
                   </div>
                 </Link>
               ))}
+              {/* Hosts the auditor cannot cover (OS below Apotrope's floor etc.)
+                  carry an explicit skip from the last on-demand request - the
+                  honest alternative to an absent card (field-test round 3). */}
+              {skippedHosts.map((s) => (
+                <Link key={`skip-${s.deviceId}`} href={`/devices/${s.deviceId}`} className="block">
+                  <div className="border border-dashed border-[var(--border-strong)] rounded-lg px-4 py-3 min-w-[220px] opacity-90">
+                    <div className="flex items-center gap-2">
+                      <Chip color="warning" variant="soft" size="sm">Audit skipped</Chip>
+                    </div>
+                    <div className="text-xs font-semibold mt-1">{s.hostname}</div>
+                    <div className="text-2xs text-text-muted mt-1 line-clamp-2 max-w-[240px]">{s.reason}</div>
+                    <div className="text-2xs text-text-muted mt-1">{timeAgo(s.at)}</div>
+                  </div>
+                </Link>
+              ))}
             </div>
+            </>
           )}
         </Card>
 

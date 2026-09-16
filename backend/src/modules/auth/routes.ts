@@ -59,7 +59,14 @@ async function getEnrollLimiter(): Promise<any> {
 }
 const enrollIpGuard: any = async (req: any, res: any, next: any) => {
   try { const lim: any = await getEnrollLimiter(); await lim.consume(getIpKey(req), 1); return next(); }
-  catch { return res.status(429).json({ error: 'Too many enrollment attempts — wait 5 minutes' }); }
+  catch (rej: any) {
+    // Field-test fix (P1): 429s carry Retry-After + X-RateLimit-* so callers back off precisely.
+    const secs = Math.max(1, Math.ceil((Number(rej?.msBeforeNext) || 300000) / 1000));
+    res.set('Retry-After', String(secs));
+    res.set('X-RateLimit-Limit', '10');
+    res.set('X-RateLimit-Remaining', '0');
+    return res.status(429).json({ error: 'Too many enrollment attempts - wait 5 minutes', retryAfterSeconds: secs });
+  }
 };
 
 // --- Logout token blacklist: Redis when available, in-memory fallback ---
@@ -151,8 +158,13 @@ authRouter.post('/login', async (req, res) => {
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.issues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; ') });
   const { email, password, totpCode } = parsed.data;
-  try { const lim: any = await getLoginLimiter(); await lim.consume(`${getIpKey(req)}:${email.toLowerCase()}`, 1); } catch {
-    return res.status(429).json({ error: 'Too many login attempts — wait 5 minutes' });
+  try { const lim: any = await getLoginLimiter(); await lim.consume(`${getIpKey(req)}:${email.toLowerCase()}`, 1); } catch (rej: any) {
+    // Field-test fix (P1): 429s carry Retry-After + X-RateLimit-* so callers back off precisely.
+    const secs = Math.max(1, Math.ceil((Number(rej?.msBeforeNext) || 300000) / 1000));
+    res.set('Retry-After', String(secs));
+    res.set('X-RateLimit-Limit', '5');
+    res.set('X-RateLimit-Remaining', '0');
+    return res.status(429).json({ error: 'Too many login attempts - wait 5 minutes', retryAfterSeconds: secs });
   }
   const user: any = await findUserReal(email);
   if (!user || !(await bcrypt.compare(password, user.passwordHash))) return res.status(401).json({ error: 'Invalid credentials', code: 'AUTH_REQUIRED' });
@@ -348,7 +360,10 @@ authRouter.post('/verify-cert', async (req, res) => {
     if (isRevoked(fingerprint)) return res.status(401).json({ valid: false, error: 'Certificate revoked' });
     if (deviceId !== undefined) {
       if (typeof deviceId !== 'string' || !deviceId.trim()) return res.status(400).json({ valid: false, error: 'Invalid deviceId' });
-      if (isRevoked(deviceId)) return res.status(401).json({ valid: false, error: 'Certificate revoked' });
+      // NOTE: no isRevoked(deviceId) here — the CRL holds cert serials /
+      // fingerprints, not device IDs, so a device-ID lookup is semantically
+      // wrong. Revocation is enforced via the fingerprint CRL check above
+      // plus the stored-fingerprint match and expiry below.
       if (await isDbAvailable()) {
         const dev: any = await prisma.device.findUnique({ where: { id: deviceId }, select: { certFingerprint: true, agent: { select: { certExpiry: true } } } });
         if (!dev) return res.status(404).json({ valid: false, error: 'Unknown device' });

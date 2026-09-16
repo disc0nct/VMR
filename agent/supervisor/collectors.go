@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"encoding/xml"
 	"log"
 	"os"
 	"os/exec"
@@ -16,6 +17,7 @@ import (
 	"regexp"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -111,13 +113,21 @@ func basicSystemInfo() map[string]string {
 
 // osBuild returns the build identity consumed by the backend's EOL lifecycle
 // join: Linux "<VERSION_ID> kernel <uname -r>" (e.g. "22.04 kernel
-// 5.15.0-91-generic"), Windows bare build number (e.g. "17763"). Empty string
-// when undetectable; capped at 128 chars to match the backend schema cap —
-// a longer value would get the whole enroll/inventory POST rejected.
+// 5.15.0-91-generic"), Windows build, plus the UBR revision when the OS
+// exposes one (e.g. "17763", "10240.17394" - round-5 servicing resolution).
+// Empty string when undetectable; capped at 128 chars to match the backend
+// schema cap - a longer value would get the whole enroll/inventory POST rejected.
 func osBuild() string {
 	var b string
 	if runtime.GOOS == "windows" {
 		b = parseWindowsBuild(winOSVersion())
+		// Round-5: report build.UBR (4th servicing segment) so the backend's
+		// windows-os matcher can RESOLVE findings once patched. Previously the
+		// revision was invisible (hard-pinned .0) and KB-gated findings could
+		// never close on fully-serviced hosts.
+		if u := winUBR(); u != "" && u != "0" {
+			b = joinWinBuild(b, u)
+		}
 	} else {
 		var vid, kernel string
 		if data, err := os.ReadFile("/etc/os-release"); err == nil {
@@ -422,7 +432,133 @@ func winPackages() []map[string]string {
 			}
 		}
 	}
+	// P1 field gap: choco installs to %ProgramData%\chocolatey\lib\<pkg>
+	// (shim exes + nuspec metadata) with no registry Uninstall row, so the
+	// registry inventory above misses them entirely (live: nano 2.4.1 +
+	// putty 0.79 installed, zero software rows). Merge vendor=choco rows
+	// from the offline lib dir (same struct/channel, server
+	// alias-correlation picks them up with zero backend changes).
+	for _, p := range chocoLibPackages() {
+		if !seen[strings.ToLower(p["name"])] {
+			seen[strings.ToLower(p["name"])] = true
+			pkgs = append(pkgs, p)
+		}
+	}
 	return normalizeSoftwareRows(pkgs)
+}
+
+// --- Chocolatey lib inventory (additive, fail-soft) ---
+// Enumerates %ProgramData%\chocolatey\lib\*\*.nuspec (fallback
+// %ChocolateyInstall%\lib), parsing package id + version from nuspec XML.
+// Offline file reads only: never executes anything, no network (air-gap
+// safe). Best-effort: missing dirs, unreadable files and malformed XML are
+// skipped silently - never fails the whole inventory. Capped at 500 rows.
+
+type chocoNuspecXML struct {
+	Metadata struct {
+		ID      string `xml:"id"`
+		Version string `xml:"version"`
+	} `xml:"metadata"`
+}
+
+// parseChocoNuspec extracts (id, version) from nuspec XML bytes. Returns
+// ok=false for malformed XML or missing id/version. Pure helper so it is
+// unit-testable.
+func parseChocoNuspec(data []byte) (string, string, bool) {
+	if len(data) == 0 || len(data) > 1<<20 {
+		return "", "", false
+	}
+	var n chocoNuspecXML
+	if err := xml.Unmarshal(data, &n); err != nil {
+		return "", "", false
+	}
+	id := strings.ToLower(strings.TrimSpace(n.Metadata.ID))
+	ver := strings.TrimSpace(n.Metadata.Version)
+	if id == "" || ver == "" {
+		return "", "", false
+	}
+	return id, ver, true
+}
+
+// chocoLibDir resolves the live choco lib dir: %ProgramData%\chocolatey\lib
+// first, %ChocolateyInstall%\lib fallback. Empty when neither exists
+// (non-Windows test hosts, choco absent) - callers treat that as zero rows.
+func chocoLibDir() string {
+	if pd := os.Getenv("ProgramData"); pd != "" {
+		if cand := filepath.Join(pd, "chocolatey", "lib"); isDirPath(cand) {
+			return cand
+		}
+	}
+	if ci := os.Getenv("ChocolateyInstall"); ci != "" {
+		if cand := filepath.Join(ci, "lib"); isDirPath(cand) {
+			return cand
+		}
+	}
+	if runtime.GOOS == "windows" {
+		if cand := `C:\ProgramData\chocolatey\lib`; isDirPath(cand) {
+			return cand
+		}
+	}
+	return ""
+}
+
+func isDirPath(p string) bool {
+	st, err := os.Stat(p)
+	return err == nil && st.IsDir()
+}
+
+// chocoLibPackagesFromDir enumerates one lib dir into vendor=choco rows
+// (name=lowercased id, version=nuspec version). Pure-FS helper (no exec, no
+// env) so it is unit-testable with a fixture dir.
+func chocoLibPackagesFromDir(libDir string) []map[string]string {
+	if strings.TrimSpace(libDir) == "" {
+		return nil
+	}
+	entries, err := os.ReadDir(libDir)
+	if err != nil {
+		return nil
+	}
+	var out []map[string]string
+	for _, e := range entries {
+		if len(out) >= 500 {
+			break
+		}
+		if !e.IsDir() {
+			continue
+		}
+		pkgDir := filepath.Join(libDir, e.Name())
+		nuspecs, err := filepath.Glob(filepath.Join(pkgDir, "*.nuspec"))
+		if err != nil || len(nuspecs) == 0 {
+			continue
+		}
+		sort.Strings(nuspecs)
+		for _, np := range nuspecs {
+			if len(out) >= 500 {
+				break
+			}
+			data, err := os.ReadFile(np)
+			if err != nil {
+				continue
+			}
+			id, ver, ok := parseChocoNuspec(data)
+			if !ok {
+				continue
+			}
+			out = append(out, map[string]string{"name": id, "version": ver, "vendor": "choco"})
+			break // one row per package dir (first valid nuspec wins)
+		}
+	}
+	return out
+}
+
+// chocoLibPackages collects the live host lib dir (fail-soft: nil when
+// choco is absent or the dir is unreadable).
+func chocoLibPackages() []map[string]string {
+	dir := chocoLibDir()
+	if dir == "" {
+		return nil
+	}
+	return chocoLibPackagesFromDir(dir)
 }
 
 func winPorts() []map[string]string {
@@ -1044,6 +1180,61 @@ func regKeyPresent(key string, valueArgs ...string) bool {
 	return code == 0
 }
 
+// parseRegValue extracts a named value from `reg query` output lines shaped
+// "UBR    REG_DWORD    0x4392" (hex) or "CurrentBuildNumber REG_SZ  17763"
+// (string). REG_DWORD is decimalized; anything else returns the raw token.
+// "" when the value is absent/garbled (fail-soft - old Windows has no UBR).
+func parseRegValue(out, valueName string) string {
+	for _, line := range strings.Split(out, "\n") {
+		f := strings.Fields(strings.TrimRight(line, "\r"))
+		if len(f) < 3 || !strings.EqualFold(f[0], valueName) {
+			continue
+		}
+		typ := strings.ToUpper(f[1])
+		raw := f[len(f)-1]
+		if strings.HasPrefix(typ, "REG_DWORD") {
+			if strings.HasPrefix(strings.ToLower(raw), "0x") {
+				if n, err := strconv.ParseUint(raw[2:], 16, 64); err == nil {
+					return strconv.FormatUint(n, 10)
+				}
+				return ""
+			}
+			if n, err := strconv.ParseUint(raw, 10, 64); err == nil {
+				return strconv.FormatUint(n, 10)
+			}
+			return ""
+		}
+		return raw
+	}
+	return ""
+}
+
+// joinWinBuild composes the round-5 backend contract "build.UBR" (cumulative
+// update revision) from the bare build and a decimal UBR string. Empty parts
+// degrade to the build alone (Win7/pre-CBS shapes).
+func joinWinBuild(build, ubr string) string {
+	build = strings.TrimSpace(build)
+	ubr = strings.TrimSpace(ubr)
+	if build == "" || ubr == "" {
+		return build
+	}
+	if strings.Contains(build, ".") {
+		return build
+	}
+	return build + "." + ubr
+}
+
+// winUBR reads the CurrentVersion UBR value (REG_DWORD) - the 4th build
+// segment servicing installs bump on every patch Tuesday.
+func winUBR() string {
+	key := `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion`
+	out, code := runCmd(10*time.Second, "reg", "query", key, "/v", "UBR")
+	if code != 0 {
+		return ""
+	}
+	return parseRegValue(out, "UBR")
+}
+
 func windowsPendingReboot() map[string]interface{} {
 	cbs := regKeyPresent(`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending`)
 	wuau := regKeyPresent(`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired`)
@@ -1429,6 +1620,7 @@ func enrichCertFile(entry map[string]string, path string) map[string]string {
 	}
 	return entry
 }
+
 // cisCollector checks 3 CIS L1 controls: ufw enabled, password policy, auditd
 func cisCollector() map[string]interface{} {
 	result := map[string]interface{}{}

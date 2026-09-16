@@ -83,8 +83,17 @@ export async function storeEvidence(rec: EvidenceRecord): Promise<{ prePath: str
 
   const computedChanged = rec.changed ?? (JSON.stringify(rec.preJson) !== JSON.stringify(rec.postJson) || (rec.preHash || sha256Json(rec.preJson)) !== (rec.postHash || sha256Json(rec.postJson)));
   // verified ≠ changed: a diff only proves mutation, not remediation.
-  // Fail-closed: verified=true requires explicit caller attestation AND a signature.
-  const computedVerified = rec.verified === true && !!rec.attestationSig;
+  // Fail-closed: verified=true requires explicit caller attestation AND a
+  // signature - caller-supplied (agent-signed) or the server's own Ed25519
+  // over the hash pair. The sig must be computed BEFORE the flag is
+  // evaluated: resolver/verify rows carry no agent sig and sign internally
+  // below, and an ordering bug once persisted a server-signed resolver row as
+  // verified:false (round-6 T07).
+  const callerSig = rec.attestationSig && rec.attestationSig !== 'unsigned' ? rec.attestationSig : '';
+  const sig = callerSig || signEvidencePair(rec.preHash || sha256Json(rec.preJson), rec.postHash || sha256Json(rec.postJson));
+  // QA F6.2: 'unsigned' is signEvidencePair's failure marker - never let it
+  // (caller-supplied or regenerated) attest a verified row.
+  const computedVerified = rec.verified === true && !!sig && sig !== 'unsigned';
   const diff = {
     deviceId: rec.deviceId,
     findingId: rec.findingId,
@@ -96,7 +105,7 @@ export async function storeEvidence(rec: EvidenceRecord): Promise<{ prePath: str
     // Real attestation: when the agent didn't sign the evidence itself, the
     // SERVER signs the hash pair with its Ed25519 key (same key that signs
     // commands) — verifiable, not a 'stub_sig_' placeholder.
-    attestationSig: rec.attestationSig || signEvidencePair(rec.preHash || sha256Json(rec.preJson), rec.postHash || sha256Json(rec.postJson)),
+    attestationSig: sig, // server signs the hash pair with its Ed25519 key
     createdAt: rec.createdAt,
     preJson: rec.preJson,
     postJson: rec.postJson,

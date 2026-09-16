@@ -5,7 +5,7 @@ export type Finding = {
   deviceId: string;
   vulnerabilityId: string;
   vulnerability: Vulnerability;
-  status: "open" | "triaged" | "pending_approval" | "scheduled" | "dispatched" | "success" | "failed" | "verified" | "verified_fixed" | "dismissed";
+  status: "open" | "triaged" | "remediation_approved" | "in_progress" | "failed" | "verified" | "verified_fixed" | "dismissed" | "false_positive" | "risk_accepted";
   riskScore: number;
   slaDue: string;
   firstSeen: string;

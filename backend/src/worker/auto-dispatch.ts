@@ -1,0 +1,316 @@
+// Auto-dispatch worker (production readiness 2026-09-15, GAP1).
+//
+// The final leg that never existed: tasks parked in 'scheduled' (created by
+// auto-remediation with requireApproval=false, or approved by a human) were
+// ONLY ever delivered by a manual "Dispatch now" click - the agent polls
+// 'dispatched' work, so "automatic patching" silently stopped at queue
+// insertion. This worker drives every due scheduled task through the exact
+// same dispatchTaskCore gate stack the manual button runs
+// (maintenance-window/blackout, freeze, blast-radius, precheck with honest
+// disk source, package mutex, KB/manager capability gates):
+//
+//   - transient gate (window closed / blast radius / mutex / freeze): leave
+//     scheduled, retry next tick, audit remediation.auto_dispatch_wait ONCE;
+//   - terminal gate (host has no package manager / KB not catalogued): the
+//     task can NEVER succeed - fail it honestly (errorCode preserved) so the
+//     circuit breaker + operator digest see reality instead of an eternal queue;
+//   - success: dispatched (the core's own audits + finding -> in_progress).
+//
+// Cron pattern mirrors worker/task-timeouts.ts (skipped under NODE_ENV=test).
+import { prisma, isDbAvailable } from '../lib/prisma.js';
+import { isKernelPinnedPkg } from '../lib/finding-index.js';
+import { isSqliteUrl } from '../lib/db.js';
+import { dispatchTaskCore, promoteLinkedFinding, SAFE_PKG_RE, INVALID_PKG_RE } from '../modules/remediation/routes.js';
+
+const SETTLE_MS = 30 * 1000; // don't race a manual dispatch from the same tick
+const BATCH = 20;
+
+const RETRY_CODES = new Set(['WINDOW_BLOCKED', 'BLAST_RADIUS', 'PACKAGE_OP_BUSY', 'FROZEN', 'DB_UNAVAILABLE']);
+const DOOMED_CODES = new Set(['MANAGER_MISSING', 'KB_NOT_CATALOGUED']);
+
+export interface AutoDispatchOutcome {
+  scanned: number;
+  dispatched: number;
+  blocked: number;
+  failedTerminal: number;
+}
+
+/** Synthetic req/res pair: dispatchTaskCore keeps the express shape verbatim. */
+async function coreDispatch(taskId: string): Promise<{ status: number; body: any }> {
+  const req: any = { params: { id: taskId }, body: {}, headers: {}, user: undefined, get: () => undefined };
+  const res: any = {
+    statusCode: 200,
+    body: null as any,
+    status(n: number) { this.statusCode = n; return this; },
+    json(b: any) { this.body = b; return this; },
+    send(b: any) { this.body = b; return this; },
+  };
+  try {
+    await dispatchTaskCore(req, res);
+  } catch (e: any) {
+    return { status: 500, body: { error: String(e?.message || e).slice(0, 200), code: 'WORKER_CORE_THREW' } };
+  }
+  return { status: res.statusCode, body: res.body };
+}
+
+async function appendAuditSafe(a: any) {
+  try {
+    const { appendAudit } = await import('../modules/audit/routes.js');
+    await appendAudit(a);
+  } catch { /* audit must never break the loop */ }
+}
+
+export async function autoDispatchScheduled(now: number = Date.now()): Promise<AutoDispatchOutcome> {
+  const out: AutoDispatchOutcome = { scanned: 0, dispatched: 0, blocked: 0, failedTerminal: 0 };
+  if (!(await isDbAvailable())) return out;
+  let due: any[] = [];
+  try {
+    due = await prisma.remediationTask.findMany({
+      where: { status: 'scheduled', updatedAt: { lt: new Date(now - SETTLE_MS) } },
+      select: { id: true, deviceId: true, findingId: true, action: true, resultJson: true },
+      take: BATCH,
+      orderBy: { updatedAt: 'asc' },
+    });
+  } catch { return out; }
+  out.scanned = due.length;
+
+  for (const t of due) {
+    let prior: any = {};
+    try { prior = typeof t.resultJson === 'string' ? JSON.parse(t.resultJson || '{}') : (t.resultJson || {}); } catch { prior = {}; }
+    const r = await coreDispatch(t.id);
+
+    if (r.status === 200 && r.body?.dispatched === true) {
+      out.dispatched++;
+      await appendAuditSafe({ action: 'remediation.auto_dispatched', targetType: 'remediation', targetId: t.id, afterJson: { deviceId: t.deviceId, action: t.action, window: r.body.window?.windowId || r.body.window?.reason || null } });
+      continue;
+    }
+
+    const code = String(r.body?.code || '');
+    // Precheck failure: the core ALREADY failed the task (honest disk gate).
+    if (r.status === 423 && code === 'PRECHECK_FAILED') { out.failedTerminal++; continue; }
+    if (DOOMED_CODES.has(code) && r.status !== 503) {
+      // Doomed forever under current host facts: fail once, tell the breaker,
+      // surface to the operator. Re-dispatch after the host gains a manager is
+      // a fresh task (retry flow), never a resurrection of this row.
+      const merged = { ...(typeof prior === 'object' ? prior : {}), autoDispatchBlocked: { code, message: String(r.body?.error || '').slice(0, 300), at: new Date(now).toISOString() }, errorCode: code, reason: 'auto_dispatch_doomed' };
+      await prisma.remediationTask.update({ where: { id: t.id }, data: { status: 'failed', resultJson: (isSqliteUrl() ? JSON.stringify(merged) : merged) as any } }).catch(() => {});
+      await promoteLinkedFinding(t.findingId, 'open', ['remediation_approved', 'in_progress']).catch(() => {});
+      try {
+        const { getRemediationBreaker } = await import('../modules/remediation/breaker-instance.js');
+        getRemediationBreaker().record(String(t.deviceId), String(t.action), 'failed');
+      } catch {}
+      await appendAuditSafe({ action: 'remediation.needs_attention', targetType: 'remediation', targetId: t.id, afterJson: { reason: code, deviceId: t.deviceId, action: t.action, note: 'auto-dispatch found the host incapable (manager/KB gate); task failed without executing' } });
+      out.failedTerminal++;
+      continue;
+    }
+    if (RETRY_CODES.has(code) || r.status === 503) {
+      out.blocked++;
+      const wait = { code, nextWindow: r.body?.nextWindow || null, at: new Date(now).toISOString() };
+      const alreadyWaiting = !!prior?.autoDispatchWait; // first wait of any code audits; alternation (window->mutex) stays quiet
+      const merged = { ...(typeof prior === 'object' ? prior : {}), autoDispatchWait: { ...wait, firstAt: alreadyWaiting ? prior.autoDispatchWait?.firstAt || wait.at : wait.at } };
+      await prisma.remediationTask.update({ where: { id: t.id }, data: { resultJson: (isSqliteUrl() ? JSON.stringify(merged) : merged) as any } }).catch(() => {});
+      if (!alreadyWaiting) {
+        await appendAuditSafe({ action: 'remediation.auto_dispatch_wait', targetType: 'remediation', targetId: t.id, afterJson: { deviceId: t.deviceId, action: t.action, code, nextWindow: wait.nextWindow, note: 'task stays scheduled; retried every tick until its window opens / the host frees up' } });
+      }
+      continue;
+    }
+    // Anything else (404 race, unexpected): leave for the next tick; a
+    // persistent non-matching status is visible via the digest + watchdog.
+    out.blocked++;
+  }
+  return out;
+}
+
+// ── Backlog sweep (GAP4 machinery, production readiness 2026-09-15) ──────────
+// Previously enabling auto-remediation only affected findings discovered AFTER
+// the flip - a 90-point backlog discovered yesterday stayed manual forever
+// while the preview promised otherwise. This sweep walks still-open findings
+// above the policy threshold and feeds them through the SAME trigger
+// (maybeAutoRemediate owns every gate). Silent pre-skips (already queued /
+// attempted <24h / no real software package name) keep the audit trail clean;
+// the batch cap drains big backlogs gradually instead of stampeding.
+export interface SweepOutcome { evaluated: number; queued: number; rejectedDurable?: number }
+
+// Starvation rotation (QA HIGH-4): permanently pre-skipped rows (action not
+// allowed, blank/doomed package, existing open task) would otherwise occupy the
+// same top-risk window every tick and block lower candidates forever. The
+// window advances by its size each tick and wraps, so every row is visited.
+let sweepOffset = 0;
+const SWEEP_WINDOW = 25;
+
+export async function sweepBacklogAutoRem(now: number = Date.now()): Promise<SweepOutcome> {
+  const out: SweepOutcome = { evaluated: 0, queued: 0, rejectedDurable: 0 };
+  if (!(await isDbAvailable())) return out;
+  const { maybeAutoRemediate } = await import('../modules/inventory/routes.js');
+  const { isAutoRemediationEnabled } = await import('../modules/settings/routes.js');
+  if (!(await isAutoRemediationEnabled())) return out;
+  // R6-4: per-tenant auto_remediate policies (override mode). SQL prefilter
+  // uses the MIN threshold across all enabled policies; each row is then
+  // gated by ITS OWN device tenant's policy - a tenant without an enabled
+  // policy contributes nothing, and no tenant's config can sweep another's
+  // backlog. (maybeAutoRemediate re-gates authoritatively; this is only the
+  // candidate feed.)
+  const polsByTenant = new Map<string, any>();
+  let minThreshold = Number.POSITIVE_INFINITY;
+  try {
+    const pols: any[] = await prisma.policy.findMany({ where: { type: 'auto_remediate', enabled: true }, orderBy: { updatedAt: 'desc' } });
+    for (const p of pols) {
+      const tid = String((p as any)?.tenantId || '');
+      if (!tid || polsByTenant.has(tid)) continue; // most-recent wins per tenant (override rule)
+      polsByTenant.set(tid, p);
+    }
+    if (!polsByTenant.size) return out;
+    const parseCfg = (p: any) => { try { return typeof p.configJson === 'string' ? JSON.parse(p.configJson) : (p.configJson || {}); } catch { return {}; } };
+    for (const p of polsByTenant.values()) {
+      const c = parseCfg(p);
+      minThreshold = Math.min(minThreshold, Number(c.riskThreshold ?? 90));
+    }
+  } catch { return out; }
+  let rows: any[] = [];
+  const whereBase: any = {
+    status: 'open',
+    riskScore: { gte: Number.isFinite(minThreshold) ? minThreshold : 90 },
+    evidenceKind: { in: ['correlation', 'trivy'] },
+  };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      rows = await prisma.finding.findMany({
+        where: whereBase,
+        include: { vulnerability: true, device: { include: { agent: { select: { lastHeartbeat: true } } } } } as any,
+        take: SWEEP_WINDOW,
+        skip: sweepOffset,
+        orderBy: { riskScore: 'desc' },
+      });
+      if (rows.length) break;
+      sweepOffset = 0; // wrapped past the end
+    } catch { return out; }
+  }
+  sweepOffset += SWEEP_WINDOW;
+  for (const f of rows) {
+    out.evaluated++;
+    try {
+      // R6-4: per-row gate by the DEVICE tenant's policy (override).
+      const devTid = String((f as any)?.device?.tenantId || (f as any)?.tenantId || '');
+      const polT = polsByTenant.get(devTid);
+      if (!polT) continue;
+      let cfgT: any = {};
+      try { cfgT = typeof polT.configJson === 'string' ? JSON.parse(polT.configJson) : (polT.configJson || {}); } catch { continue; }
+      const thresholdT = Number(cfgT.riskThreshold ?? 90);
+      if (Number(f.riskScore || 0) < thresholdT) continue;
+      const allowActions: string[] = cfgT.allowActions || ['pkg_update'];
+      const requireApproval = cfgT.requireApproval !== false;
+      const ev = typeof f.evidenceJson === 'string' ? JSON.parse(f.evidenceJson || '{}') : (f.evidenceJson || {});
+      // REAL software name only (same rule as the original trigger): a trivy
+      // row's package, or a correlation software name. OS/EOL labels are never
+      // auto-patched by pkg_update.
+      const rawTrivyPkg = ev?.scanner === 'trivy' ? String(ev?.pkg || '').trim() : '';
+      // HIGH-3: a trivy row whose "package" is the stamped scan TARGET
+      // (poetry.lock, Gemfile.lock) is not an installable package - the
+      // ingest-time trigger only used a RAW PkgName; keep that rule here.
+      const pkg = String(ev?.software?.name || (rawTrivyPkg && rawTrivyPkg !== String(ev?.target || '').trim() ? rawTrivyPkg : '')).trim();
+      if (!pkg) continue;
+      if (!SAFE_PKG_RE.test(pkg) || INVALID_PKG_RE.test(pkg)) continue; // silent (rotating window re-visits; no audit spam)
+      const cveId = String(f.vulnerability?.cveId || '');
+      if (!cveId) continue;
+      // E3 (round-5): a trivy lockfile hit with no matching installed Software
+      // row is not host-patchable (choco 'minimist' doomed failures). Rows
+      // without software.name MUST prove existence in inventory; the row also
+      // supplies the vendor for manager routing.
+      let vendor = String(ev?.software?.vendor || '').trim().toLowerCase();
+      if (!ev?.software?.name) {
+        // Case-tolerant lookup (sqlite compares BINARY; pip/npm rows are
+        // stored lowercased at ingest while evidence pkg may carry case).
+        const swRow: any = await prisma.software.findFirst({ where: { OR: [{ deviceId: f.deviceId, name: pkg }, { deviceId: f.deviceId, name: pkg.toLowerCase() }] }, select: { vendor: true } }).catch(() => null);
+        if (!swRow) continue;
+        vendor = vendor || String(swRow.vendor || '').trim().toLowerCase();
+      }
+      // Same manager-routing rule as the ingest trigger (pip/npm evidence can
+      // never be fixed by pkg_update). QA F1.1/F1.2 mirror: kernel-pinned
+      // packages compute the REROUTED action here too, so the allow-gate,
+      // dup/rejected checks and queued-counting all track the action the
+      // trigger will actually create (software_remove), not the doomed one.
+      let act = vendor === 'pip' ? 'pip_update' : vendor === 'npm' ? 'npm_update' : 'pkg_update';
+      if (isKernelPinnedPkg(pkg) && allowActions.includes('software_remove')) act = 'software_remove';
+      if (!allowActions.includes(act)) continue;
+      // A human REJECT is permanent for automation (QA HIGH-2): the finding is
+      // promoted back to 'open', but the sweep must never resurrect the task the
+      // operator declined — check for any prior rejected task on this cve+action
+      // (unbounded, unlike the 24h verify-loop guard).
+      if (await prisma.remediationTask.findFirst({
+        where: { deviceId: f.deviceId, action: act, status: 'rejected', targetCve: cveId },
+        select: { id: true },
+      })) {
+        out.rejectedDurable = (out.rejectedDurable || 0) + 1;
+        continue;
+      }
+      const { openTaskStatuses } = await import('../modules/remediation/breaker.js');
+      const dup = await prisma.remediationTask.findFirst({
+        where: { deviceId: f.deviceId, action: act, status: { in: openTaskStatuses() }, OR: [{ findingId: f.id }, { targetCve: cveId }] },
+        select: { id: true },
+      });
+      if (dup) continue;
+      const recent = await prisma.remediationTask.findFirst({
+        where: { deviceId: f.deviceId, action: act, status: { in: ['failed', 'verified', 'success', 'rolled_back', 'rejected', 'verify_failed'] }, OR: [{ targetCve: cveId }, { targetPkg: pkg }], updatedAt: { gte: new Date(now - 24 * 60 * 60 * 1000) } },
+        select: { id: true },
+      });
+      if (recent) continue;
+      await maybeAutoRemediate({ device: f.device, agentHeartbeat: f.device?.agent?.lastHeartbeat ?? null, tenantId: f.tenantId, createdFindingId: f.id, cveId, pkgRaw: pkg, targetVersionRaw: f.vulnerability?.fixedVersion, risk: Number(f.riskScore), vendorRaw: vendor });
+      const created: any = await prisma.remediationTask.findFirst({ where: { findingId: f.id, action: act }, select: { id: true, status: true } });
+      if (created && (requireApproval ? created.status === 'pending_approval' : created.status === 'scheduled')) out.queued++;
+    } catch { /* per-finding failures are covered by the trigger's own audit */ }
+  }
+  return out;
+}
+
+/**
+ * Boot/periodic reconciliation (round-5 E1): findings left promoted
+ * (remediation_approved / in_progress) whose task chain died - server restart
+ * mid-flight, terminal outcome written by an older build, rollback/reject race
+ * - are demoted to 'failed' (a reopenable state), so the next scan decides
+ * their fate instead of them hanging invisible in every automation path.
+ */
+export async function reconcileOrphanPromotions(): Promise<{ demoted: number }> {
+  const out = { demoted: 0 };
+  if (!(await isDbAvailable())) return out;
+  const { openTaskStatuses } = await import('../modules/remediation/breaker.js');
+  let promoted: any[] = [];
+  try {
+    promoted = await prisma.finding.findMany({
+      where: { status: { in: ['remediation_approved', 'in_progress'] } },
+      select: { id: true, deviceId: true },
+      take: 500,
+    });
+  } catch { return out; }
+  for (const f of promoted) {
+    try {
+      const live = await prisma.remediationTask.count({ where: { findingId: f.id, status: { in: openTaskStatuses() } } });
+      if (live === 0) {
+        await prisma.finding.update({ where: { id: f.id }, data: { status: 'failed' } as any }).catch(() => {});
+        out.demoted++;
+      }
+    } catch { /* per-row failsafe */ }
+  }
+  if (out.demoted) {
+    try {
+      const { appendAudit } = await import('../modules/audit/routes.js');
+      await appendAudit({ action: 'remediation.orphan_promotions_reconciled', targetType: 'system', targetId: 'findings', afterJson: { demoted: out.demoted, note: 'promoted findings without a live task demoted to failed (reopenable)' } });
+    } catch {}
+  }
+  return out;
+}
+
+// Startup cron (test runs call autoDispatchScheduled() directly).
+let lastReconcileAt = 0;
+if (process.env.NODE_ENV !== 'test') {
+  const run = async () => {
+    try { await autoDispatchScheduled(); } catch (e) { console.warn('[auto-dispatch] sweep failed', String(e).slice(0, 200)); }
+    try { await sweepBacklogAutoRem(); } catch (e) { console.warn('[auto-dispatch] backlog sweep failed', String(e).slice(0, 200)); }
+    // Orphan reconciliation: once shortly after boot, then every 15 min.
+    if (Date.now() - lastReconcileAt > 15 * 60 * 1000) {
+      lastReconcileAt = Date.now();
+      try { await reconcileOrphanPromotions(); } catch (e) { console.warn('[auto-dispatch] reconcile failed', String(e).slice(0, 160)); }
+    }
+  };
+  setTimeout(run, 45 * 1000);
+  setInterval(run, 60 * 1000);
+}

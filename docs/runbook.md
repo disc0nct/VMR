@@ -114,9 +114,15 @@ curl http://localhost:3001/api/v1/policies/orchestrator/status
 ```
 
 ### 3.7 Intégrations
-- `GET /api/v1/integrations/:provider/test` (Greenbone, Wazuh, OCS, GLPI, Grafana, Tactical RMM) — `Test connection` button dans `/integrations`.
+- `GET /api/v1/integrations` (summary `{providers, endpoints[]}`) + `GET /api/v1/integrations/:provider/test` (Greenbone, Wazuh, OCS, GLPI, Grafana, Tactical RMM) — `Test connection` button dans `/integrations`.
 - `dispatcher.ts` supporte `format=CEF` (`CEF:0|VMR|Remediation|1.0|...|cs1=CVE`) pour SIEM.
 - GLPI: `GLPI_URL+APP_TOKEN+USER_TOKEN` → `POST /apirest.php/Ticket`, sinon stub.
+
+### 3.8 Field notes — Windows fleet (heartbeat-only health, offline Win7, choco)
+- **Heartbeat-only health:** Online/Offline derives from the agent heartbeat (`Agent.lastHeartbeat`, 90s window + 15s sweeper), never ICMP. Win10 may show ICMP False while the agent reports True — trust the agent; ICMP is host-firewall noise. Stale inventory (`heartbeatAgeSeconds > 120` or `lastSeen > 5 min`) shows "Inventory stale — rescan" in the UI; trigger `POST /scans/trigger` and wait one heartbeat (~60s).
+- **Apotrope floor:** posture audits require Windows 10 21H2+. Older builds (Win7 / early Win10) return an explicit skip instead of a score — the device page shows the skip message; do not retry it as a failure.
+- **Win7 offline / USB sneakernet:** Win7 hosts run PS2 with BITS transfer blocked and downloads (certutil/Invoke-WebRequest) failing. Posture (Apotrope), trivy DB refresh, and MSU fetch cannot run on-host: mirror trivy DB, `agent/dist/msu/` + `msu-catalog.json`, and evidence via USB, then dispatch from the server cache.
+- **Choco version discovery:** run `choco search <pkg> --all-versions` before pinning `targetVersion` — the newest upstream version may not exist in the mirror (e.g. nano 2.9.3 missing, 2.4.1 exists). Pin only versions present in the mirror.
 
 ## 4. Incidents & Rollback
 
@@ -149,3 +155,121 @@ curl http://localhost:3001/api/v1/policies/orchestrator/status
 
 - **Validation:** `python scripts/office/validate.py docs/rapport-pfe/*.docx` (XSD si docx) + `npx vitest run backend/tests/e2e/t01-t10.e2e.test.ts` (10/10) + `pandoc` pdf.
 - **Bureautique:** `npm run build` doit compiler (12 routes + proxy intact).
+
+## 8. Round-3 hardening - operational deltas (2026-09-14)
+
+- **Rebuild workflow:** always `powershell -File scripts\rebuild.ps1 [-Backend] [-Frontend]` - builds first, restarts only on success, kills stale watchers, health-checks both URLs. Never hand-roll tsc+kill sequences.
+- **Maintenance windows are now ENFORCED.** An `immediate` schedule without `force:true` is gated by the group's `maintenance_window` policy: outside-window or blackout day -> `423 WINDOW_BLOCKED` (+ `reason`, `nextWindow`); cap `maxAutoTasks` -> `429 BLAST_RADIUS`. Platform toggle: Settings > Maintenance windows (setting key `maintenance_windows`, default ON). `force:true` = deliberate break-glass (audited via remediation.dispatched windowId).
+- **Precheck honesty:** `precheck.source` in schedule responses/audit = `agent-reported` (real disk free via heartbeat `disk.freeMb`, fresh <30min) | `injected` (test/lab override via body/params) | `unverified-default` (old agent - optimistic 2048MB). Upgrade agents to see real numbers.
+- **Scan lifecycle is auditable:** audit actions `scan.requested`, `scan.delivered`, `scan.completed`, `scan.failed`; `startedAt` no longer rewritten at delivery. Watchdog worker (`src/worker/scan-watchdog.ts`, every 5min): stuck scans >30min -> failed+audited+webhook `scan.failed`; host silent >10min -> webhook `agent.offline` (6h cooldown per device).
+- **Per-host package mutex:** second package-class task (pkg/pip/npm/software_remove/patch_install/wua_update) while one is in flight -> `409 PACKAGE_OP_BUSY` (apt/wusa cannot run concurrently). `ignoreMutex:true` overrides.
+- **Param contracts normalized at create:** numeric `port` stringified; `pkg`<->`name` aliased on package actions; firewall accepts custom `name` (sanitized), echoes resolved rule name, `block` accepts string "true"/"false"; rollback DELETES the rule (inverse tasks for firewall_rule and service_disable added - previously re-applied).
+- **True rollback:** registry_set captures oldValue/oldMissing at execution -> rollback restores the prior value (or deletes the created value); service_disable rollback re-enables + starts (note: some protected services, e.g. lfsvc, refuse start-type restore - agent reports it honestly as failed).
+- **Verify staleness guard:** manual Verify against scan-based evidence (version-compare/software-removed/package-absence) BEFORE any completed rescan lands no longer flips a success task to failed; response carries `stale:true` and auto-verify confirms when fresh inventory arrives. Live-state methods (agent-version, kbPresent) still decide immediately.
+- **Cross-tenant hardening:** device console routes (detail GET/PUT/DELETE, posture GET/audit-request/remediations, remediations create, scans trigger) are tenant-scoped - foreign-tenant ids answer 404 (regression tests in `tenant-window-enforcement.test.ts`).
+- **Signed intel bundles:** set `INTEL_PUBLIC_KEY` (base64url raw ed25519 pubkey) to enforce; tampered/unsigned -> 401. `VMR_ALLOW_UNSIGNED_BUNDLES=1` only for air-gapped dev imports.
+- **Webhook delivery is verifiable live:** POST /integrations/webhooks {url,event,secret} + /:id/test?format=CEF; outbound carries `X-VMR-Signature: sha256=HMAC(WEBHOOK_SECRET or per-hook secret, rawBody)`.
+- **Mirror apps (Windows):** stage MSI: `scripts\sync-packages.ps1 -App <id> -Version <ver> -Url <msi>` (or POST /settings/packages/stage). `pkg_update {pkg:<id>}` gets msiUrl+msiSha256 stamped -> agent msiexec from the server (no winget/choco). `software_remove` falls back to Add/Remove-Programs registry -> `msiexec /x {ProductCode}` - works for MSI-installed apps managers cannot see. NOTE: installing an OLDER msi over a newer version is a silent MSI no-op (exit 0, version unchanged) - intended semantics: targetVersion = minimum fixed version.
+- **Liveness tuning:** `VMR_LIVENESS_MS` env (floor 45s, default 90s) - raise on fleets with fast reboot churn or where operators need offline flapping visible; reboot-pending now surfaced as a device-list chip (`pendingReboot.flag`).
+
+## 9. Round-4 production readiness - operational deltas (2026-09-15)
+
+- **Package column is guaranteed:** every finding resolves a package identity via the canonical
+  chain `software.name > pkg > package > OS label (Windows 10 1507 (10240)) > EOL label >
+  priorEvidence > scan target` (`lib/finding-package.ts`, mirrored in the frontend). Existing blanks
+  were repaired by `npx tsx scripts/backfill-finding-package.ts` (idempotent - run it after
+  importing catalogs from any older DB). A blank cell is now a bug: report it.
+- **Auto-remediation is end-to-end.** Enabling Settings > Auto-remediation now means: backlog sweep
+  queues tasks for already-open findings within ~1 min (retroactive), new discoveries queue at
+  ingest, and the `auto-dispatch` worker delivers scheduled tasks through the real gate stack
+  (window/blackout/freeze/blast-radius/mutex/precheck). Window-blocked work WAITS (audited
+  `remediation.auto_dispatch_wait` once); doomed hosts (no manager / KB not catalogued) FAIL the
+  task honestly instead of queue-piling. `requireApproval:false` also promotes findings to
+  `remediation_approved` automatically.
+- **Finding lifecycle is visible:** statuses now include `remediation_approved` (approved/queued),
+  `in_progress` (dispatched or undo running), `failed` (execution failed / verify inconclusive /
+  parked), plus operator-closed `dismissed`, `false_positive` (Analyst+ w/ optional reason) and
+  `risk_accepted` (Operator+ w/ mandatory justification). All three operator-closed states are
+  hidden by default, exempt from SLA/report math, and NEVER reopened by rescans (FP stays FP).
+  Rollback reopens the finding (verified_fixed -> in_progress while the inverse runs).
+- **Verification honesty:** inconclusive auto-verify parks as `verify_failed` (distinct from
+  `failed`; retryable). A completed scan whose inventory no longer shows a CVE auto-closes the
+  finding (`scanner-absent`); targets that cannot verify (versioned kernel headers, stale catalog
+  pins) park for operators instead of lying. Rescan-on-success happens even with auto-verify OFF
+  (the toggle only gates the automatic flip).
+- **Managers route correctly:** pip/npm evidence auto-creates `pip_update`/`npm_update` (apt cannot
+  upgrade a pip package); multi-fix targets ("5.2.16, 6.0.7") reduce to the first fix.
+- **Bulk remediation:** findings-page multi-select > Remediate (or `POST /remediations/bulk-create
+  {findingIds}`) - per-ecosystem actions, OS-level rows refused with a reason, deduped, audited.
+- **Scheduling is real:** `scan_freq` policies (cron+group+criticality) request scans via
+  `worker/scan-scheduler.ts`; Settings > Scanning "Server-side scan scheduler" (keys
+  `scan_frequency_hours` + `default_scan_group`) covers devices no policy matches. '*' in
+  minute/hour normalizes to daily-at-00:00 (never every-minute).
+- **Governance switch:** Settings > KEV two-approvals now persists `kev_two_approvals` and
+  overrides the policy's `kevRequiresTwoApprovals` in the approve route (row absent = policy wins).
+- **Editing rule (repo-wide):** backend/frontend sources are UTF-8 - never rewrite them with
+  PowerShell Get-Content/Set-Content (BOM + mojibake; one such incident was caught and reverted
+  2026-09-15). Use the edit tool or byte-safe .NET calls.
+- **After any src change:** `scripts\rebuild.ps1` before testing (stale `node dist/main.js` serves
+  old code). New workers: auto-dispatch (60s), scan-scheduler (5min), scan-watchdog (5min).
+
+## 10. Round-5 hardening deltas (2026-09-15)
+
+- **Version semantics are tool-faithful now:** dpkg verrevcmp parity verified against live
+  `dpkg --compare-versions` (epochs `:`/`!`, tildes, digit-vs-letter runs, `-0` revs, case), PEP440
+  for pip vendors, semver-lite for npm. Multi-fix `fixedVersion` ("1.26.19, 2.2.2") resolves per
+  same-major branch; `>0.7.0` operator junk in catalog data is normalized. If a version verdict
+  looks wrong, check the vendor -> dialect routing first (`lib/version.ts`).
+- **Windows servicing is real:** agents report `build.UBR` (registry UBR); `10.0.x.0` means
+  revision-UNKNOWN (legacy agent), not RTM. After updating agents, windows-os findings can resolve
+  at the actual cumulative-update level.
+- **One risk formula:** `lib/finding-risk.ts findingRiskFor()` - all writers use it;
+  `scripts/round5-reconcile.ts` heals historical drift (idempotent, safe to rerun after imports).
+  EPSS refresh now recomputes affected findings and selects frozen-EPSS rows (epssUpdatedAt NULL).
+- **No zombie promotions:** verify-fail, timeout-park and boot reconciliation demote orphaned
+  `in_progress`/`remediation_approved` findings to `failed` (reopenable). If a finding ever shows
+  in_progress with no live task, the worker heals it within 15 min - report it anyway.
+- **Operator decisions stick:** REJECTED auto tasks are never recreated by the backlog sweep
+  (permanent); false-positive/risk-accepted statuses are hidden by default, survive rescans, and
+  the triage modal offers one-click application to all same-package siblings (`POST
+  /findings/bulk {ids, action:'false_positive'|'risk_accepted', reason}`).
+- **Lockfile findings are not host work:** auto-remediation only patches packages present in the
+  device's software inventory (audited `not-a-host-package`); trivy scanner-self findings
+  (trivy/osquery/apotrope binaries) are filtered agent-side - patch those via the mirror's
+  auto-update toggles, never host pkg_update.
+- **Search is literal:** `%`/`_` are not wildcards (response carries `searchNotice`); selecting an
+  operator-closed status tab implies includeDismissed server-side. `/api/v1` now always answers
+  JSON envelopes with `code` (no HTML 404s, parse errors = VALIDATION, no stacks).
+- **Test CVE convention:** synthetic ids must use the `CVE-2099-<digits>` shape (all-digit,
+  `^CVE-\d{4}-\d{4,}$`-valid) so they never impersonate real catalog data if a run leaks.
+
+## 11. Round-6 deltas (2026-09-15): MSRC KB-closure, kernel purge, tenant-scoped policies
+
+- **Kernel purge flow:** version-pinned packages (`linux-headers|linux-image|linux-modules*
+  -<version>`) never take `pkg_update` - the auto trigger and bulk-create route them to
+  `software_remove` with `purge:true`, ONE task per superseded package (CVE fan-out dedup on
+  `targetPkg`). Suppressed (audited) if the tenant policy's allowActions lacks
+  `software_remove`. The agent refuses to purge the RUNNING kernel family. Remediated packages
+  disappear from inventory and the absence-resolver closes the whole fan-out as `verified_fixed`.
+- **MSRC CVE→KB auto-close:** `worker/msrc-refresh.ts` maps `fixedVersion:'*'` Windows rules to
+  fix-KB `Patch` rows (`source:'msrc'`, negative `msrc-none`). `evaluateWindowsOs` closes a '*'
+  finding as `false_positive` (reason `[auto-msrc]…`) when the agent's `windows-kb` inventory
+  contains a mapped KB. Controls: env `MSRC_DISABLED=1`, `MSRC_REFRESH_BATCH`; endpoint
+  `POST /lifecycle/msrc/refresh {limit}` to drain the backlog (pace ~4 CVE/s - keep batches
+  ≤200 on one call). First full backfill on this install: 2,706 CVEs → ~35.5k KB rows.
+  Outbound egress now also includes `api.msrc.microsoft.com` (add to proxy allowlists).
+- **Dialect-safe index columns:** queries use `Finding.evidenceKind/evidencePkg/evidenceKb` and
+  `RemediationTask.targetCve/targetPkg`; stamped at every writer + boot self-heal. If adding a
+  persisted evidence field, update `lib/finding-index.ts` and BOTH schemas, then run
+  `scripts/round6-denormalize.ts` (idempotent).
+- **Policies are tenant-scoped** (`lib/policy.ts`): permissive types (auto_remediate, scan_freq,
+  orchestrator) apply ONLY to their own tenant's devices (override); restrictive types (freeze,
+  maintenance_window, exclusion) apply own + `default` (union). All existing rows live in the
+  `default` tenant - single-tenant ops unchanged. SuperAdmin can target/read across tenants via
+  the API `?tenantId=`/`body.tenantId`; other roles see only their own. New policy reads MUST
+  go through `policyScoped/policiesScoped` (raw global `policy.findMany` reintroduces the leak).
+- **Destructive reset test** now runs on every suite (isolated test.db snapshot/restore).
+  `VMR_TEST_DESTRUCTIVE=1` forces the live dev.db proof instead — and there the wipe is
+  PERMANENT (no snapshot): stop the stack first, back up `prisma/dev.db`, expect a re-seed +
+  agent re-enroll afterwards.
+

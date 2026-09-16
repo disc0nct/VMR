@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
+import { VmrError } from './lib/errors.js';
 import helmet from 'helmet';
 import pino from 'pino';
 import * as pinoHttpMod from 'pino-http';
@@ -34,7 +35,11 @@ import { isRevoked } from './lib/pki.js';
 import './worker/slaChecker.js';
 import './worker/ingest-queue.js';
 import './worker/task-timeouts.js';
+import './worker/auto-dispatch.js';
+import './worker/scan-scheduler.js';
+import './worker/scan-watchdog.js';
 import './worker/epss-refresh.js';
+import './worker/msrc-refresh.js';
 import { startTrivyReleaseWatcher } from './worker/trivy-release.js';
 if (process.env.NODE_ENV !== 'test') startTrivyReleaseWatcher();
 
@@ -66,14 +71,21 @@ app.use(helmet({
   hsts: { maxAge: 63072000, includeSubDomains: true, preload: true },
   contentSecurityPolicy: getCspConfig(),
 }));
- // CORS strict origin list (air-gapped on-prem)
+ // CORS strict origin list (air-gapped on-prem). Loopback variants of the
+// console port are ALWAYS allowed - the frontend and backend sit on the same
+// machine, and a browser typing 127.0.0.1/[::1] instead of localhost used to
+// hit a headerless 500 on the preflight (user report 2026-09-16: "CORS
+// Missing Allow Origin ... 500" while CORS_ORIGIN listed only localhost).
+// CORS_ORIGIN adds remote consoles; it can no longer remove the loopback set.
+const LOOPBACK_ORIGINS = ['http://localhost:3000', 'http://127.0.0.1:3000', 'http://[::1]:3000'];
 const rawCors = process.env.CORS_ORIGIN?.split(',').map(s => s.trim()).filter(Boolean);
-const corsOriginList = rawCors && rawCors.length ? rawCors : ['http://localhost:3000', 'http://127.0.0.1:3000'];
+const corsOriginList = [...new Set([...(rawCors ?? []), ...LOOPBACK_ORIGINS])];
 const corsOptions: any = {
   origin: (origin: string | undefined, cb: (err: Error | null, allow?: boolean) => void) => {
     if (!origin) return cb(null, true);
     if (corsOriginList.includes(origin)) return cb(null, true);
-    return cb(new Error('Not allowed by CORS'));
+    // Honest 403 with code instead of a generic 500 from the error funnel.
+    return cb(new VmrError('FORBIDDEN', `Origin not allowed by CORS: ${origin}`));
   },
   credentials: true,
 };
@@ -281,6 +293,11 @@ app.use('/api/v1/settings', settingsRouter);
 app.use('/api/v1/agents', inventoryRouter);
 app.use('/api/v1/enroll', authRouter);
 
+// API catch-all: unmatched /api/v1 paths answer the JSON envelope (round-5
+// A6.2: they used to fall through to Express' HTML 404, breaking clients that
+// parse `code` on every response).
+app.use('/api/v1', (_req, res) => res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' }));
+
 app.use(errorHandler);
 
 const PORT_PARSED = parseInt(process.env.PORT || '3001', 10);
@@ -329,6 +346,20 @@ if (process.env.NODE_ENV !== 'test') {
       }
     } catch (e) {
       logger.warn({ err: String(e).slice(0, 160) }, '[legacy-sweep] skipped (non-fatal)');
+    }
+  })();
+  // Round-6 self-heal: denormalize the dialect-safe search/dedup index
+  // columns for rows written before they existed (fresh seed, imports,
+  // older deployments). Idempotent comparator; never blocks startup.
+  void (async () => {
+    try {
+      const { denormalizeJsonIndexes } = await import('./lib/denormalize.js');
+      const r = await denormalizeJsonIndexes();
+      if (r.findingsUpdated || r.tasksUpdated || r.failed) {
+        logger.info({ ...r }, '[denormalize] index columns healed');
+      }
+    } catch (e) {
+      logger.warn({ err: String(e).slice(0, 160) }, '[denormalize] skipped (non-fatal)');
     }
   })();
 }

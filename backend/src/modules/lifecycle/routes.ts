@@ -501,6 +501,18 @@ const msuUpload = multer({
 });
 
 // POST /kb-fetch/:kb — start (202) or attach to running job (200). Operator+.
+// Round-6: on-demand MSRC CVE->KB mapping batch (drains the '*' backfill faster
+// than the 10-minute drip; capped so one call can't hammer the SUG API).
+lifecycleRouter.post('/msrc/refresh', authRequired, requireRole(...WRITE_ROLES), async (req, res) => {
+  try {
+    const limit = req.body?.limit != null ? Number(req.body.limit) : undefined;
+    const { refreshMsrcKbMap } = await import('../../worker/msrc-refresh.js');
+    const stats = await refreshMsrcKbMap({ limit });
+    res.json({ ok: true, ...stats });
+  } catch (e: any) {
+    res.status(500).json({ error: e?.message || 'msrc refresh failed' });
+  }
+});
 lifecycleRouter.post('/kb-fetch/:kb', authRequired, requireRole(...WRITE_ROLES), async (req, res) => {
   const user = (req as any).user;
   const kb = String(req.params.kb || '').replace(/^kb/i, '').replace(/\D/g, '');

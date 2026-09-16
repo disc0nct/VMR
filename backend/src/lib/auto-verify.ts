@@ -7,7 +7,8 @@
  */
 import { prisma, isDbAvailable } from './prisma.js';
 import { isSqliteUrl } from './db.js';
-import { isVersionLess, compareVersions } from './version.js';
+import { isVersionLess, compareVersions, dialectForVendor } from './version.js';
+import { deriveFindingPackage } from './finding-package.js';
 
 function parseJsonField(v: any): any {
   if (v == null) return null;
@@ -213,7 +214,8 @@ export async function verifyTaskSemantics(task: any): Promise<VerifyOutcome> {
   const targetVersion = parsedParams.targetVersion || finding.vulnerability?.fixedVersion;
   const pkgName: string = parsedParams.pkg || parsedParams.name || '';
   const evJson = parseJsonField(finding.evidenceJson) || {};
-  const evName: string = evJson.software?.name || evJson.pkg || evJson.package || '';
+  // Canonical derivation incl. OS/EOL labels + priorEvidence (see lib/finding-package).
+  const evName: string = evJson.software?.name || evJson.pkg || evJson.package || deriveFindingPackage(evJson);
 
   // KB patch_install tasks MUST take the device-evidence path below — the
   // software-absence logic further down is what produced false "Verified"
@@ -256,7 +258,9 @@ export async function verifyTaskSemantics(task: any): Promise<VerifyOutcome> {
   if (wanted) {
     sw = await pickSoftwareRow(task.deviceId, wanted);
   }
-  const evidenceSoftwareName: string | null = evJson.software?.name || evJson.pkg || evJson.softwareName || null;
+  // Software-row lookups only want a REAL software name; OS/EOL labels are not
+  // software rows, so use the narrow chain here and let derive cover the rest.
+  const evidenceSoftwareName: string | null = evJson.software?.name || evJson.pkg || evJson.package || evJson.softwareName || evJson.priorEvidence?.software?.name || evJson.priorEvidence?.pkg || null;
 
   if (!sw) {
     // Hardened: absence alone never verifies (see evaluateAbsenceVerification
@@ -287,10 +291,10 @@ export async function verifyTaskSemantics(task: any): Promise<VerifyOutcome> {
     evidence.searchedPkg = wanted;
     evidence.softwareMissing = true;
   } else if (targetVersion && targetVersion !== 'latest') {
-    verified = !isVersionLess(sw.version, targetVersion);
+    verified = !isVersionLess(sw.version, targetVersion, dialectForVendor(sw.vendor));
     evidence.installedVersion = sw.version;
     evidence.targetVersion = targetVersion;
-    evidence.compare = compareVersions(sw.version, targetVersion);
+    evidence.compare = compareVersions(sw.version, targetVersion, dialectForVendor(sw.vendor));
     evidence.method = 'version-compare';
     evidence.semantic = true;
   } else {
@@ -334,10 +338,22 @@ export async function autoVerifySuccessTasks(deviceId: string): Promise<number> 
       const attempts = Number(parsed.verificationAttempts || 0);
       if (attempts >= MAX_AUTO_VERIFY_ATTEMPTS) {
         const merged = { ...parsed, verifyInconclusive: true, parkedAt: new Date().toISOString() };
+        // Park as verify_failed (a distinct terminal-but-not-failed state):
+        // the COMMAND succeeded (exit 0); only VERIFICATION was inconclusive
+        // after the attempt cap. Marking the whole task `failed` conflated the
+        // two and (production readiness 2026-09-15) lost the honest success.
         await prisma.remediationTask.update({
           where: { id: t.id },
-          data: { status: 'failed', resultJson: (isSqliteUrl() ? JSON.stringify(merged) : merged) as any },
+          data: { status: 'verify_failed', resultJson: (isSqliteUrl() ? JSON.stringify(merged) : merged) as any },
         });
+        // The finding falls back to 'failed' (needs operator review) unless an
+        // operator already closed it (dismissed/false_positive/risk_accepted).
+        if (t.findingId) {
+          await prisma.finding.updateMany({
+            where: { id: t.findingId, status: { notIn: ['dismissed', 'false_positive', 'risk_accepted', 'verified_fixed'] } },
+            data: { status: 'failed' } as any,
+          }).catch(() => {});
+        }
         try {
           const a: any = await import('../modules/audit/routes.js');
           await a.appendAudit({ action: 'remediation.needs_attention', targetType: 'remediation', targetId: t.id, afterJson: { reason: 'verify_inconclusive', attempts, cve: parsed?.verification?.cve, taskId: t.id, deviceId: (t as any).deviceId } });
@@ -360,7 +376,14 @@ export async function autoVerifySuccessTasks(deviceId: string): Promise<number> 
         data: { status: 'verified', resultJson: (isSqliteUrl() ? JSON.stringify(merged) : merged) as any },
       });
       if (t.findingId) {
-        await prisma.finding.updateMany({ where: { id: t.findingId, status: { not: 'verified_fixed' } }, data: { status: 'verified_fixed' } });
+        // Respect the verifier's own finding verdict (e.g. an unrelated KB
+        // keeps the finding open) instead of blanket verified_fixed; operator
+        // terminal decisions are never overwritten.
+        const nextStatus = String(outcome.findingStatus || 'verified_fixed');
+        await prisma.finding.updateMany({
+          where: { id: t.findingId, status: { notIn: ['dismissed', 'false_positive', 'risk_accepted'] } },
+          data: { status: nextStatus } as any,
+        });
       }
       try {
         const a: any = await import('../modules/audit/routes.js');

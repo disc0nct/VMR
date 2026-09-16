@@ -1,6 +1,10 @@
 import { Router } from 'express';
 import jwt from 'jsonwebtoken';
+import { toErrorBody } from '../../lib/errors.js';
 import { computeRiskScore } from '../../lib/risk.js';
+import { deriveFindingPackage } from '../../lib/finding-package.js';
+import { FINDING_OPERATOR_CLOSED } from '../../lib/statuses.js';
+import { currentTenantId } from '../../lib/tenant.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb, parseJsonField, isSqliteUrl } from '../../lib/db.js';
 import { matchesVuln, buildAliasIndex, candidateVulns } from '../../lib/version.js';
@@ -26,12 +30,14 @@ export let findings: any[] = [
   { id: 'f_004', tenantId: 't_default', deviceId: 'dev_001', vulnerabilityId: 'v_003', vulnerability: vulns[2], status: 'open', riskScore: 58, firstSeen: new Date(Date.now()-86400000*10).toISOString(), lastSeen: new Date().toISOString(), slaDue: new Date(Date.now()+86400000*14).toISOString(), evidenceJson: { config: 'SmartScreen disabled' } },
 ];
 
-async function getExcludedCves(): Promise<Set<string>> {
+async function getExcludedCves(tenantId?: string | null): Promise<Set<string>> {
   const set = new Set<string>();
   const dbOk = await isDbAvailable();
   if (dbOk) {
     try {
-      const pols: any[] = await prisma.policy.findMany({ where: { type: 'exclusion', enabled: true } });
+      // R6-4: exclusions are restrictive - own tenant + default platform rows.
+      const { policiesScoped } = await import('../../lib/policy.js');
+      const pols: any[] = await policiesScoped('exclusion', tenantId ?? null, 'union');
       for (const p of pols) {
         const cfg: any = parseJsonField(p.configJson);
         if (!cfg) continue;
@@ -108,7 +114,12 @@ vulnRouter.get('/', async (req, res) => {
   const deviceId = req.query.deviceId as string | undefined;
   const group = req.query.group as string | undefined;
   const q = (req.query.q as string | undefined) || (req.query.cve as string | undefined) || (req.query.search as string | undefined);
-  const includeDismissed = req.query.includeDismissed === 'true';
+  const statusSel = String((req.query.status as string) || '').toLowerCase();
+  // Explicitly selecting an operator-closed status implies includeDismissed
+  // (round-5 A4: the False Positive / Risk accepted tabs were self-
+  // contradicting empty traps otherwise - the filter hid what it asked for).
+  const includeDismissed = req.query.includeDismissed === 'true' || FINDING_OPERATOR_CLOSED.includes(statusSel);
+  let searchNotice: string | null = null;
   // `pkg:<name>` qualifier: package-exact search. Without it, short package
   // names substring-match CVE descriptions ("tree" hit device-tree kernel
   // text — live E2E). With it, only rows whose evidence package name or
@@ -118,6 +129,22 @@ vulnRouter.get('/', async (req, res) => {
   if (qText) {
     const m = qText.match(/^\s*pkg:\s*(\S+)\s*$/i);
     if (m) { pkgExact = m[1].toLowerCase(); qText = null; }
+  }
+  // '%' is the dangerous LIKE wildcard (q=% matched the entire table -
+  // round-5 A2); a '%' needle can never be a real CVE/package substring, so
+  // force an empty result and explain. '_' also wildcards a single char in
+  // LIKE, but it IS legal in real package names (importlib_metadata), so it
+  // stays - the over-match is a harmless superset, never a lost row.
+  // (The sentinel must be NUL-free: SQLite text bindings terminate at \u0000,
+  // which truncated the param to '' and matched EVERYTHING - live-caught.)
+  const IMPOSSIBLE = '\u2400vmr-no-wildcard-search\u2400';
+  if (qText && qText.includes('%')) {
+    searchNotice = 'Search is literal: % is not a supported wildcard; the query cannot match any CVE/package and returned nothing.';
+    qText = IMPOSSIBLE;
+  }
+  if (pkgExact && pkgExact.includes('%')) {
+    searchNotice = 'Search is literal: % is not a supported wildcard; no package is named that.';
+    pkgExact = IMPOSSIBLE;
   }
   // KB reverse search: `q=KBnnnnn` (or bare digits) resolves KB→CVE(s) via
   // fixedVersion/evidence/catalog data and returns linked findings plus a
@@ -150,7 +177,7 @@ vulnRouter.get('/', async (req, res) => {
     } catch {}
     try {
       const evRows: any[] = await prisma.finding.findMany({
-        where: { OR: [{ evidenceJson: { contains: kbNum } as any }, { evidenceJson: { contains: kbKb } as any }] },
+        where: { evidenceKb: { contains: kbNum } },
         select: { vulnerability: { select: { cveId: true } } },
         take: 500,
       });
@@ -203,7 +230,8 @@ vulnRouter.get('/', async (req, res) => {
     const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
     const where: any = {};
     if (tenant) where.tenantId = tenant.id;
-    // status filter: 'All' means no filter; dismissed is hidden unless
+    // status filter: 'All' means no filter; operator-closed findings
+    // (dismissed / false_positive / risk_accepted) are hidden unless
     // includeDismissed=true (wrap string filters in {in:[...]} so the two
     // conditions compose into one status predicate).
     let statusCond: any;
@@ -211,9 +239,9 @@ vulnRouter.get('/', async (req, res) => {
       statusCond = (status === 'verified' || status === 'verified_fixed') ? { in: ['verified', 'verified_fixed'] } : status;
     }
     if (!includeDismissed) {
-      if (statusCond === undefined) statusCond = { not: 'dismissed' };
+      if (statusCond === undefined) statusCond = { notIn: [...FINDING_OPERATOR_CLOSED] };
       else if (typeof statusCond === 'string') statusCond = { in: [statusCond] };
-      if (statusCond.in) statusCond = { in: statusCond.in.filter((s: string) => s !== 'dismissed') };
+      if (statusCond.in) statusCond = { in: statusCond.in.filter((s: string) => !FINDING_OPERATOR_CLOSED.includes(s)) };
     }
     if (statusCond) where.status = statusCond;
     if (deviceId) where.deviceId = deviceId;
@@ -240,7 +268,7 @@ vulnRouter.get('/', async (req, res) => {
     const vulnCond: any = {};
     if (kev !== undefined) vulnCond.kev = kev;
     if (!includeDismissed) {
-      const excluded = await getExcludedCves();
+      const excluded = await getExcludedCves(await currentTenantId(req));
       if (excluded.size) vulnCond.cveId = { notIn: [...excluded] };
     }
     if (Object.keys(vulnCond).length) where.vulnerability = vulnCond;
@@ -254,8 +282,7 @@ vulnRouter.get('/', async (req, res) => {
       const kbCves = await resolveKbCves(kbDigits, kbCanonical);
       kbHint = { kb: kbCanonical, cves: kbCves };
       const kbOr: any[] = [
-        { evidenceJson: { contains: kbDigits } },
-        { evidenceJson: { contains: kbCanonical } },
+        { evidenceKb: { contains: kbDigits } },
         { vulnerability: { fixedVersion: { contains: kbDigits } } },
         { vulnerability: { description: { contains: kbCanonical } } },
       ];
@@ -264,7 +291,7 @@ vulnRouter.get('/', async (req, res) => {
     } else if (pkgExact) {
       where.OR = [
         { vulnerability: { aliases: { contains: pkgExact } } },
-        { evidenceJson: { contains: pkgExact } },
+        { evidencePkg: { contains: pkgExact } },
       ];
     } else if (qText) {
       // Search matches CVE id + description + package aliases. Aliases carry
@@ -280,7 +307,10 @@ vulnRouter.get('/', async (req, res) => {
         { vulnerability: { cveId: { contains: qText } } },
         { vulnerability: { description: { contains: qText } } },
         { vulnerability: { aliases: { contains: qText } } },
-        { evidenceJson: { contains: qText } },
+        { evidencePkg: { contains: qText } },
+        // Deep raw-evidence grep is sqlite-only (String vs Json duality); on
+        // pg the structured arms above cover package identity searches.
+        ...(isSqliteUrl() ? [{ evidenceJson: { contains: qText } } as any] : []),
         { device: { hostname: { contains: qText } } },
       ];
     }
@@ -317,7 +347,7 @@ vulnRouter.get('/', async (req, res) => {
       const evPkg = (ev: any): string => {
         try {
           const e = typeof ev === 'string' ? JSON.parse(ev) : ev;
-          return String(e?.software?.name || e?.pkg || e?.package || '').toLowerCase();
+          return String(e?.software?.name || e?.pkg || e?.package || deriveFindingPackage(e)).toLowerCase();
         } catch { return ''; }
       };
       const evAliases = (v: any): string[] => String(v?.aliases || '').toLowerCase().split(/[,\s]+/).filter(Boolean);
@@ -336,7 +366,41 @@ vulnRouter.get('/', async (req, res) => {
       prisma.finding.count({ where: { slaDue: { lt: new Date() } } }),
     ]);
     const stats = { total: statsTotal, kevCount, critical: criticalCount, overdue: overdueCount };
-    return kbHint ? { findings: page, total, limit, offset, stats, source: 'db', kbHint } : { findings: page, total, limit, offset, stats, source: 'db' };
+    // scopedStats: same shape as stats but computed over the ACTIVE FILTERS
+    // (the `where` above: deviceId, kev, status, risk/severity band,
+    // firstSeen, group, q/pkgExact/kb text search). scopedStats.total is the
+    // already-computed filtered `total`; the sub-counts intersect `where`
+    // with each facet so a deviceId-scoped query stays per-device.
+    const now = new Date();
+    const baseVuln: any = (where as any).vulnerability || {};
+    const scopedKevWhere: any | null = baseVuln.kev === false
+      ? null
+      : { ...where, vulnerability: { ...baseVuln, kev: true } };
+    const baseRisk: any = (where as any).riskScore || null;
+    let scopedCritWhere: any | null;
+    if (baseRisk) {
+      const gte = Math.max(90, baseRisk.gte ?? 90);
+      const lte = baseRisk.lte;
+      scopedCritWhere = (lte !== undefined && gte > lte) ? null : { ...where, riskScore: { ...baseRisk, gte } };
+    } else {
+      scopedCritWhere = { ...where, riskScore: { gte: 90 } };
+    }
+    const baseSla: any = (where as any).slaDue || null;
+    let scopedOverdueWhere: any;
+    if (baseSla) {
+      const lt = baseSla.lt ? new Date(Math.min(new Date(baseSla.lt).getTime(), now.getTime())) : now;
+      scopedOverdueWhere = { ...where, slaDue: { ...baseSla, lt } };
+    } else {
+      scopedOverdueWhere = { ...where, slaDue: { lt: now } };
+    }
+    const [scopedKev, scopedCrit, scopedOver] = await Promise.all([
+      scopedKevWhere ? prisma.finding.count({ where: scopedKevWhere }) : Promise.resolve(0),
+      scopedCritWhere ? prisma.finding.count({ where: scopedCritWhere }) : Promise.resolve(0),
+      prisma.finding.count({ where: scopedOverdueWhere }),
+    ]);
+    const scopedStats = { total, kevCount: scopedKev, critical: scopedCrit, overdue: scopedOver };
+    const notice = searchNotice ? { searchNotice } : {};
+    return kbHint ? { findings: page, total, limit, offset, stats, scopedStats, source: 'db', kbHint, ...notice } : { findings: page, total, limit, offset, stats, scopedStats, source: 'db', ...notice };
   }, async () => {
     let filtered = [...findings].map((f: any) => ({ ...f, hostname: f.device?.hostname || f.deviceId, description: f.vulnerability?.description || '' }));
     if (deviceId) filtered = filtered.filter(f => f.deviceId === deviceId);
@@ -360,7 +424,7 @@ vulnRouter.get('/', async (req, res) => {
         let evName = '';
         try {
           const ev = typeof f.evidenceJson === 'string' ? JSON.parse(f.evidenceJson) : f.evidenceJson;
-          evName = String(ev?.software?.name || ev?.pkg || ev?.package || '').toLowerCase();
+          evName = String(ev?.software?.name || ev?.pkg || ev?.package || deriveFindingPackage(ev)).toLowerCase();
         } catch {}
         const aliases = String(f.vulnerability?.aliases || '').toLowerCase().split(/[,\s]+/).filter(Boolean);
         return evName === pkgExact || aliases.includes(pkgExact);
@@ -373,11 +437,11 @@ vulnRouter.get('/', async (req, res) => {
       filtered = filtered.filter(f => f.firstSeen && new Date(f.firstSeen) <= dTo);
     }
     if (!includeDismissed) {
-      const excluded = await getExcludedCves();
+      const excluded = await getExcludedCves(await currentTenantId(req));
       if (excluded.size) {
         filtered = filtered.filter(f => !excluded.has(String(f.vulnerability.cveId).toUpperCase()));
       }
-      filtered = filtered.filter(f => f.status !== 'dismissed');
+      filtered = filtered.filter(f => !FINDING_OPERATOR_CLOSED.includes(String(f.status)));
     }
     let kbHintMem: { kb: string; cves: string[] } | null = null;
     if (kbDigits && kbCanonical) {
@@ -440,7 +504,16 @@ vulnRouter.get('/', async (req, res) => {
       critical: findings.filter(f => f.riskScore >= 90).length,
       overdue: findings.filter(f => new Date(f.slaDue) < new Date()).length,
     };
-    return kbHintMem ? { findings: page, total, limit, offset, stats, source: 'fallback', kbHint: kbHintMem } : { findings: page, total, limit, offset, stats, source: 'fallback' };
+    // scopedStats mirrors the db path: same shape as stats but over the
+    // ACTIVE FILTERS (`filtered` pre-pagination). stats stays global.
+    const scopedStats = {
+      total,
+      kevCount: filtered.filter(f => f.vulnerability.kev).length,
+      critical: filtered.filter(f => f.riskScore >= 90).length,
+      overdue: filtered.filter(f => new Date(f.slaDue) < new Date()).length,
+    };
+    const noticeMem = searchNotice ? { searchNotice } : {};
+    return kbHintMem ? { findings: page, total, limit, offset, stats, scopedStats, source: 'fallback', kbHint: kbHintMem, ...noticeMem } : { findings: page, total, limit, offset, stats, scopedStats, source: 'fallback', ...noticeMem };
   });
   res.json(result);
 });
@@ -486,17 +559,22 @@ export async function triageFindingById(id: string, opts: { role: string | null;
   const { role, actorId, status, dismissedReason } = opts;
   const order = role ? (TRIAGE_ROLE_ORDER[role] ?? -1) : -1;
   const targetStatus = status || 'triaged';
-  // RoleGate: Analyst+ can triage, Operator+ can dismiss
+  // RoleGate: Analyst+ can triage and mark false positives; Operator+ can dismiss or
+  // accept risk (both demand a written justification); false_positive requires an
+  // optional reason (the auditor wants a note, the analyst gets speed).
   if (!role || order < 2) {
     throw { status: 403, error: 'Forbidden: Analyst+ required for triage' };
+  }
+  if (targetStatus === 'risk_accepted' && order < 3) {
+    throw { status: 403, error: 'Forbidden: Operator+ required to accept risk' };
   }
   if (targetStatus === 'dismissed' && order < 3) {
     throw { status: 403, error: 'Forbidden: Operator+ required to dismiss' };
   }
-  if (targetStatus === 'dismissed' && (!dismissedReason || String(dismissedReason).trim().length < 5)) {
-    throw { status: 400, error: 'dismissedReason required (min 5 chars) when dismissing' };
+  if ((targetStatus === 'dismissed' || targetStatus === 'risk_accepted') && (!dismissedReason || String(dismissedReason).trim().length < 5)) {
+    throw { status: 400, error: `dismissedReason required (min 5 chars) when ${targetStatus === 'dismissed' ? 'dismissing' : 'accepting risk'}` };
   }
-  const allowedStatuses = ['open', 'triaged', 'dismissed', 'verified', 'verified_fixed', 'remediation_approved', 'in_progress', 'failed'];
+  const allowedStatuses = ['open', 'triaged', 'dismissed', 'verified', 'verified_fixed', 'remediation_approved', 'in_progress', 'failed', 'false_positive', 'risk_accepted'];
   if (!allowedStatuses.includes(targetStatus)) {
     throw { status: 400, error: 'Invalid status' };
   }
@@ -509,7 +587,7 @@ export async function triageFindingById(id: string, opts: { role: string | null;
       where: { id: id },
       data: {
         status: targetStatus,
-        dismissedReason: targetStatus === 'dismissed' ? dismissedReason : null,
+        dismissedReason: ['dismissed', 'risk_accepted', 'false_positive'].includes(targetStatus) ? (dismissedReason || null) : null,
         lastSeen: new Date(),
         evidenceJson: f.evidenceJson,
       } as any,
@@ -519,16 +597,46 @@ export async function triageFindingById(id: string, opts: { role: string | null;
       const auditMod: any = await import('../audit/routes.js');
       await auditMod.appendAudit({ action: 'finding.triage', targetType: 'finding', targetId: updated.id, actorId: actorId || undefined, beforeJson: { status: prevStatus }, afterJson: { status: targetStatus, dismissedReason: dismissedReason || null } });
     } catch {}
-    return { finding: { ...updated, firstSeen: updated.firstSeen.toISOString(), lastSeen: updated.lastSeen.toISOString(), slaDue: updated.slaDue?.toISOString(), evidenceJson: parseJsonField(updated.evidenceJson) }, source: 'db' };
+    // Operator-closed decisions usually apply to the PACKAGE, not one CVE
+    // (round-5 B1: a proven Ubuntu backport FP re-surfaced for every sibling
+    // CVE of the same package). Surface the siblings so the UI can offer
+    // "apply to all N" (which posts back through /findings/bulk).
+    let siblings: any[] = [];
+    if (['false_positive', 'dismissed', 'risk_accepted'].includes(targetStatus)) {
+      try {
+        const { deriveFindingPackage } = await import('../../lib/finding-package.js');
+        const myPkg = deriveFindingPackage(updated.evidenceJson);
+        if (myPkg) {
+          // Structured evidence package equality on the indexed column
+          // (dialect-safe; the JS pass below still demands exact derived-name
+          // identity, the LIKE arm only narrows).
+          const samePkg: any[] = await prisma.finding.findMany({
+            where: {
+              deviceId: updated.deviceId,
+              status: { in: ['open', 'triaged'] },
+              id: { not: updated.id },
+              evidencePkg: myPkg,
+            },
+            include: { vulnerability: { select: { cveId: true } } },
+            take: 200,
+          });
+          siblings = samePkg
+            .filter((x: any) => deriveFindingPackage(x.evidenceJson) === myPkg)
+            .slice(0, 50)
+            .map((x: any) => ({ id: x.id, cve: x.vulnerability?.cveId, riskScore: x.riskScore }));
+        }
+      } catch { /* sibling surfacing is advisory */ }
+    }
+    return { finding: { ...updated, firstSeen: updated.firstSeen.toISOString(), lastSeen: updated.lastSeen.toISOString(), slaDue: updated.slaDue?.toISOString(), evidenceJson: parseJsonField(updated.evidenceJson) }, siblings, source: 'db' };
   }, async () => {
     const f = findings.find(x => x.id === id);
     if (!f) return null;
     const prevStatus = f.status;
     f.status = targetStatus;
-    if (targetStatus === 'dismissed') {
-      f.dismissedReason = dismissedReason;
+    if (['dismissed', 'risk_accepted', 'false_positive'].includes(targetStatus)) {
+      (f as any).dismissedReason = dismissedReason;
     } else {
-      delete f.dismissedReason;
+      delete (f as any).dismissedReason;
     }
     f.lastSeen = new Date().toISOString();
     try {
@@ -550,15 +658,15 @@ vulnRouter.post('/bulk', async (req, res) => {
   if (!Array.isArray(ids) || ids.length === 0 || ids.length > 100 || !ids.every((x: any) => typeof x === 'string')) {
     return res.status(400).json({ error: 'ids must be a non-empty array of at most 100 finding ids' });
   }
-  const byAction: Record<string, string> = { dismiss: 'dismissed', reopen: 'open', triage: 'triaged' };
+  const byAction: Record<string, string> = { dismiss: 'dismissed', dismissed: 'dismissed', reopen: 'open', triage: 'triaged', false_positive: 'false_positive', risk_accepted: 'risk_accepted' };
   const targetStatus = byAction[b.action];
   if (!targetStatus) {
-    return res.status(400).json({ error: 'action must be one of: dismiss, reopen, triage' });
+    return res.status(400).json({ error: 'action must be one of: dismiss, reopen, triage, false_positive, risk_accepted', code: 'VALIDATION' });
   }
   const results: any[] = [];
   for (const id of ids) {
     try {
-      const r = await triageFindingById(id, { role, actorId, status: targetStatus, dismissedReason: targetStatus === 'dismissed' ? b.reason : undefined });
+      const r = await triageFindingById(id, { role, actorId, status: targetStatus, dismissedReason: ['dismissed', 'risk_accepted', 'false_positive'].includes(targetStatus) ? b.reason : undefined });
       results.push({ id, ok: true, status: (r as any).finding.status });
     } catch (e: any) {
       results.push({ id, ok: false, error: e?.error || 'Internal error' });
@@ -573,7 +681,8 @@ vulnRouter.post('/:id/triage', async (req, res) => {
   try {
     res.json(await triageFindingById(req.params.id, { role, actorId, status: req.body?.status, dismissedReason: req.body?.dismissedReason }));
   } catch (e: any) {
-    return res.status(e?.status || 500).json({ error: e?.error || 'Internal error' });
+    const eb = toErrorBody(e);
+    return res.status(eb.status).json(eb.body);
   }
 });
 

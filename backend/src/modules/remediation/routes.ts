@@ -6,8 +6,11 @@ import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb, isSqliteUrl, parseJsonField } from '../../lib/db.js';
 import { signCommand } from '../../lib/pki.js';
 import { hashPayloadShort } from '../../lib/hash.js';
-import { isVersionLess, compareVersions } from '../../lib/version.js';
+import { isVersionLess, compareVersions, dialectForVendor } from '../../lib/version.js';
 import { pickSoftwareRow, evaluateAbsenceVerification, isLifecycleDetectorFinding, stdoutAssertsFixedVersion } from '../../lib/auto-verify.js';
+import { deriveFindingPackage } from '../../lib/finding-package.js';
+import { taskIndexFields, isKernelPinnedPkg } from '../../lib/finding-index.js';
+import { policyScoped, policiesScoped } from '../../lib/policy.js';
 import { runPrecheck } from './precheck.js';
 import { buildRollbackParams } from './validation.js';
 import { evaluateApproval } from './approval.js';
@@ -31,7 +34,7 @@ async function getDeviceGroup(deviceId: string): Promise<string> {
   return 'default';
 }
 
-export type TaskStatus = 'pending_approval'|'scheduled'|'dispatched'|'executing'|'success'|'failed'|'rolled_back'|'verified'|'rejected';
+export type TaskStatus = 'pending_approval'|'scheduled'|'dispatched'|'executing'|'success'|'failed'|'rolled_back'|'verified'|'verify_failed'|'rejected';
 
 // Command-injection guard: remediation params are interpolated by the agent
 // into PowerShell -Command / sh -c. Server-side allow-lists for the params
@@ -39,13 +42,13 @@ export type TaskStatus = 'pending_approval'|'scheduled'|'dispatched'|'executing'
 //   patch_install.kb → bare KB number, optional kb/KB prefix
 //   pkg / name / targetVersion → package-name characters only
 // Everything else stays permissive this round (agent treats those as data).
-const SAFE_PKG_RE = /^[A-Za-z0-9._+-]+$/;
+export const SAFE_PKG_RE = /^[A-Za-z0-9._+-]+$/;
 const SAFE_KB_RE = /^(kb)?\d+$/i;
 // Detector/vulnerability ids are never installable package names: the live
 // E2E caught remediation tasks created with pkg=CVE-… / EOL-… (usually a
 // cveId wired into the pkg field by automation). Such tasks can never
 // verify and their agent commands are nonsense — refuse at creation.
-const INVALID_PKG_RE = /^(CVE-|EOL-)/i;
+export const INVALID_PKG_RE = /^(CVE-|EOL-)/i;
 
 const createSchema = z.object({
   deviceId: z.string(),
@@ -100,6 +103,24 @@ function hashPayload(params: any): string {
   return hashPayloadShort(params);
 }
 
+// Normalize action params to the agent's execution contract (see create
+// route). Returns a shallow copy; unknown actions pass through untouched.
+export function normalizeActionParams(action: string, params: any): any {
+  if (!params || typeof params !== 'object') return params;
+  const p: any = { ...params };
+  // firewall_rule/service port: the agent requires a STRING port (a JSON
+  // number silently failed execution with "firewall_rule requires port").
+  if (action === 'firewall_rule' && typeof p.port === 'number' && Number.isFinite(p.port)) p.port = String(Math.trunc(p.port));
+  // Package targets: accept `pkg` or `name` interchangeably; the agent's
+  // software_remove/pip/npm paths read `name`, pkg_update reads `pkg`.
+  const pkgActions = ['pkg_update', 'software_remove', 'pip_update', 'npm_update'];
+  if (pkgActions.includes(action)) {
+    if (!p.pkg && typeof p.name === 'string') p.pkg = p.name;
+    if (!p.name && typeof p.pkg === 'string') p.name = p.pkg;
+  }
+  return p;
+}
+
 // Body type guard for approve/schedule/result/rollback: listed string fields must be
 // strings, listed number fields finite numbers (NaN → 400, fixes spurious 423 from
 // Number(NaN) freeDiskMb failing precheck instead), force/flags booleans. Unknown
@@ -147,7 +168,7 @@ export async function suggestFindingIds(deviceId: string, pkg: string, limit = 5
       // evidenceJson is a string column on sqlite: contains keeps every row
       // that merely mentions the package; exact name equality below decides.
       const rows: any[] = await prisma.finding.findMany({
-        where: { deviceId, status: 'open', evidenceJson: { contains: want } as any },
+        where: { deviceId, status: 'open', evidencePkg: { contains: want } },
         select: { id: true, evidenceJson: true },
         take: 100,
         orderBy: { riskScore: 'desc' },
@@ -311,7 +332,7 @@ remediationRouter.get('/digest', async (_req: any, res) => {
           case 'remediation.needs_attention':
             digest.needsAttention.push({
               taskId: e.targetId,
-              reason: after?.reason || after?.retriesExhausted != null ? 'retries exhausted' : (after?.reason || 'needs review'),
+              reason: (after?.reason ? String(after.reason) : after?.retriesExhausted != null ? 'retries exhausted' : 'needs review'),
               at: e.createdAt,
               cve: after?.cve || null,
             });
@@ -344,15 +365,22 @@ remediationRouter.post('/preview', async (req: any, res) => {
   const { getRemediationBreaker } = await import('./breaker-instance.js');
   const breaker = getRemediationBreaker().snapshot();
 
-  const pol: any = await prisma.policy.findFirst({ where: { type: 'auto_remediate', enabled: true }, orderBy: { updatedAt: 'desc' } });
+  const callerTenant = await (async () => { const { currentTenantId } = await import('../../lib/tenant.js'); return currentTenantId(req); })();
+  const pol: any = await policyScoped('auto_remediate', callerTenant);
   const cfg: any = pol ? (typeof pol.configJson === 'string' ? JSON.parse(pol.configJson) : pol.configJson) : {};
   const policy = pol ? { id: pol.id, riskThreshold: cfg.riskThreshold ?? 90, requireApproval: cfg.requireApproval !== false, allowActions: cfg.allowActions || ['pkg_update'] } : null;
 
   const wouldCreate: any[] = [];
   const blocked: any[] = [];
-  if (globalEnabled && policy && policy.allowActions.includes('pkg_update') && !breaker.tripped) {
+  // QA F4.2: candidates are tenant-scoped (SuperAdmin sees all - their tenant
+  // IS the platform view); previously any write-role Operator previewed (and
+  // leaked) the whole platform's fleet. The action gate now mirrors the
+  // trigger reroute so kernel-pinned rows are proposed as software_remove
+  // purge instead of a doomed pkg_update.
+  const isSuper = String((req as any).user?.role || '') === 'SuperAdmin';
+  if (globalEnabled && policy && !breaker.tripped && (policy.allowActions.includes('pkg_update') || policy.allowActions.includes('software_remove'))) {
     const findings = await prisma.finding.findMany({
-      where: { status: 'open' },
+      where: { status: 'open', ...(isSuper ? {} : { tenantId: callerTenant || '__unresolved__' }) },
       include: { device: { include: { agent: { select: { lastHeartbeat: true } } } }, vulnerability: true },
       take: 500,
       orderBy: { riskScore: 'desc' },
@@ -362,16 +390,20 @@ remediationRouter.post('/preview', async (req: any, res) => {
       if (!f.vulnerability?.cveId) continue;
       const dev: any = f.device;
       const hb = dev?.agent?.lastHeartbeat ? Date.now() - new Date(dev.agent.lastHeartbeat).getTime() : Infinity;
+      const rawPkg: string = ((): string => { try { const p = typeof f.evidenceJson === 'string' ? JSON.parse(f.evidenceJson) : f.evidenceJson; if (p?.os || p?.lifecycle) return ''; const swName = String(p?.software?.name || '').trim(); const trivyPkg = p?.scanner === 'trivy' && String(p?.pkg || '').trim() !== String(p?.target || '').trim() ? String(p?.pkg || '').trim() : ''; return swName || trivyPkg || String(p?.package || '').trim(); } catch { return ''; } })();
+      const entryPkg = rawPkg.trim();
+      const kernelPinned = !!entryPkg && isKernelPinnedPkg(entryPkg);
+      const suggested = kernelPinned && policy.allowActions.includes('software_remove') ? 'software_remove' : 'pkg_update';
+      if (!policy.allowActions.includes(suggested)) continue; // same gate the trigger applies
       const open = await prisma.remediationTask.findFirst({
-        where: { deviceId: f.deviceId, action: 'pkg_update', status: { in: ['pending_approval', 'scheduled', 'dispatched', 'executing'] }, paramsJson: { contains: f.vulnerability.cveId } as any },
+        where: { deviceId: f.deviceId, action: suggested, status: { in: ['pending_approval', 'scheduled', 'dispatched', 'executing'] }, OR: [{ targetCve: f.vulnerability.cveId }, ...(entryPkg ? [{ targetPkg: entryPkg }] : [])] },
         select: { id: true },
       });
       const recent = await prisma.remediationTask.findFirst({
-        where: { deviceId: f.deviceId, action: 'pkg_update', status: { in: ['failed', 'verified', 'success', 'rolled_back', 'rejected'] }, paramsJson: { contains: f.vulnerability.cveId } as any, updatedAt: { gte: new Date(Date.now() - 24 * 60 * 60 * 1000) } },
+        where: { deviceId: f.deviceId, action: suggested, status: { in: ['failed', 'verified', 'success', 'rolled_back', 'rejected', 'verify_failed'] }, OR: [{ targetCve: f.vulnerability.cveId }, ...(entryPkg ? [{ targetPkg: entryPkg }] : [])], updatedAt: { gte: new Date(Date.now() - 24 * 60 * 60 * 1000) } },
         select: { id: true },
       });
-      const rawPkg: string = ((): string => { try { const p = typeof f.evidenceJson === 'string' ? JSON.parse(f.evidenceJson) : f.evidenceJson; return String(p?.software?.name || p?.pkg || p?.package || ''); } catch { return ''; } })();
-      const entry = { deviceId: f.deviceId, hostname: dev?.hostname || f.deviceId, cve: f.vulnerability.cveId, pkg: rawPkg.trim(), risk: Number(f.riskScore) };
+      const entry = { deviceId: f.deviceId, hostname: dev?.hostname || f.deviceId, cve: f.vulnerability.cveId, pkg: entryPkg, risk: Number(f.riskScore), action: suggested, ...(suggested === 'software_remove' ? { purge: true } : {}) };
       // Empty-pkg candidates (EOL detectors and other package-less findings)
       // can never verify a pkg_update — proposing them wasted operator review
       // and once created a nonsense task (live E2E). They NEVER belong in
@@ -393,9 +425,96 @@ remediationRouter.post('/preview', async (req: any, res) => {
     breaker: { tripped: breaker.tripped, reason: breaker.reason, detail: breaker.detail },
     policy,
     scanned: true,
+    // GAP4 honesty: wouldCreate is backed by machinery - the backlog sweep
+    // (worker/auto-dispatch.ts) queues these automatically once enabled, and
+    // ongoing discovery fires the trigger inline at ingest. sweepActive mirrors
+    // the REAL switch (round-5: it used to claim true while disabled).
+    sweepActive: globalEnabled,
+    note: globalEnabled ? 'Backlog sweep + ingest-time trigger both active; these tasks will be created and dispatched through the normal gate stack.' : 'Enable auto-remediation in Settings to make this real (backlog sweep starts within a minute of enabling).',
     wouldCreate,
     blocked,
   });
+});
+
+// Bulk findings -> tasks (GAP3, production readiness 2026-09-15): turn a
+// multi-selected set of findings into approval-ready tasks in ONE action.
+// Action per evidence shape (pip/npm evidence routes to its manager, everything
+// else to the OS package manager); OS-level rows are honestly refused with a
+// reason (they need the KB remediation flow, not pkg_update). Tasks land at
+// pending_approval exactly like the per-finding Remediate button; deduped
+// against any open task for the same finding.
+remediationRouter.post('/bulk-create', async (req: any, res) => {
+  if (bulkRoleOrder((req as any).user?.role || null) < 3) {
+    return res.status(403).json({ error: 'Forbidden: Operator+ required for bulk remediation', code: 'FORBIDDEN' });
+  }
+  if (!(await isDbAvailable())) return res.status(503).json({ error: 'DB unavailable', code: 'DB_UNAVAILABLE' });
+  const ids = Array.isArray(req.body?.findingIds) ? (req.body.findingIds as unknown[]).slice(0, 100).map(String) : [];
+  if (!ids.length) return res.status(400).json({ error: 'findingIds (non-empty array) required', code: 'VALIDATION' });
+  const created: any[] = [];
+  const skipped: any[] = [];
+  const { currentTenantId } = await import('../../lib/tenant.js');
+  const { firstFixed } = await import('../../lib/finding-package.js');
+  const callerTenant = await currentTenantId(req);
+  let tenantId = callerTenant || 't_default';
+  try { if (!callerTenant) { const t: any = await prisma.tenant.findFirst({ where: { name: 'default' } }); tenantId = t?.id || tenantId; } } catch {}
+  const isSqlite = isSqliteUrl();
+  for (const fid of ids) {
+    try {
+      const f: any = await prisma.finding.findUnique({ where: { id: fid }, include: { vulnerability: true, device: true } });
+      if (!f) { skipped.push({ findingId: fid, reason: 'not found' }); continue; }
+      // Tenant guard (QA pass HIGH-1, TN2 class): queueing against another
+      // tenant's device must not be possible through the bulk door.
+      if (callerTenant && String(f.tenantId) !== String(callerTenant)) { skipped.push({ findingId: fid, reason: 'not in your tenant' }); continue; }
+      if (['dismissed', 'false_positive', 'risk_accepted'].includes(String(f.status))) { skipped.push({ findingId: fid, reason: 'operator-closed finding' }); continue; }
+      if (!['open', 'triaged', 'in_progress', 'failed'].includes(String(f.status))) { skipped.push({ findingId: fid, reason: `status ${f.status}` }); continue; }
+      let ev: any = {};
+      try { ev = typeof f.evidenceJson === 'string' ? JSON.parse(f.evidenceJson || '{}') : (f.evidenceJson || {}); } catch { ev = {}; }
+      if (ev?.os || ev?.lifecycle) { skipped.push({ findingId: fid, reason: 'OS-level finding - use the KB remediation flow (findings detail)' }); continue; }
+      const pkg = String(ev?.software?.name || ev?.pkg || '').trim();
+      if (!pkg) { skipped.push({ findingId: fid, reason: 'no package evidence' }); continue; }
+      // Same package-name contract the manual create enforces (QA MEDIUM-10):
+      // no shell-hostile strings, no CVE/EOL detector ids, no lockfile targets.
+      if (!SAFE_PKG_RE.test(pkg) || INVALID_PKG_RE.test(pkg) || (!ev?.software?.name && pkg === String(ev?.target || '').trim())) {
+        skipped.push({ findingId: fid, reason: 'package evidence is not an installable package name' });
+        continue;
+      }
+      const vendor = String(ev?.software?.vendor || '').toLowerCase();
+      // Round-6: version-pinned kernel packages get the purge-removal flow
+      // (apt cannot upgrade them) - same rule the auto trigger applies.
+      const kernelPinned = isKernelPinnedPkg(pkg);
+      const action = kernelPinned ? 'software_remove' : vendor === 'pip' ? 'pip_update' : vendor === 'npm' ? 'npm_update' : 'pkg_update';
+      const targetVersion = firstFixed(ev?.fixedVersion || f.vulnerability?.fixedVersion || 'latest');
+      const cve = String(f.vulnerability?.cveId || '');
+      const params = normalizeActionParams(action, { pkg, targetVersion, ...(kernelPinned ? { purge: true } : {}), ...(cve ? { cve } : {}) });
+      // Kernel-pinned fan-out: ONE purge task covers every CVE finding on the
+      // superseded package (7,659-row class) - dedup at package level too.
+      const openDup = await prisma.remediationTask.findFirst({ where: { status: { in: ['pending_approval', 'scheduled', 'dispatched', 'executing'] }, OR: [{ findingId: fid }, ...(kernelPinned ? [{ deviceId: f.deviceId, action, targetPkg: pkg }] : [])] }, select: { id: true } });
+      if (openDup) { skipped.push({ findingId: fid, reason: 'task already queued' }); continue; }
+      const payloadHash = hashPayloadShort(params);
+      const task: any = await prisma.remediationTask.create({
+        data: {
+          tenantId: f.tenantId || tenantId,
+          deviceId: f.deviceId,
+          findingId: fid,
+          action,
+          paramsJson: isSqlite ? JSON.stringify(params) : (params as any),
+          ...taskIndexFields(params),
+          payloadHash,
+          signature: signCommand(payloadHash),
+          status: 'pending_approval',
+          dryRun: false,
+        } as any,
+      });
+      created.push({ id: task.id, findingId: fid, action, pkg: String(params.pkg || ''), targetVersion, cve, status: 'pending_approval' });
+    } catch (e: any) {
+      skipped.push({ findingId: fid, reason: String(e?.message || e).slice(0, 120) });
+    }
+  }
+  try {
+    const a: any = await import('../audit/routes.js');
+    await a.appendAudit({ action: 'remediation.bulk_created', targetType: 'remediation', targetId: 'bulk', actorId: (req as any).user?.sub || null, afterJson: { created: created.length, skipped: skipped.length, createdIds: created.map((c) => c.id).slice(0, 50) } });
+  } catch {}
+  res.json({ created, skipped });
 });
 
 remediationRouter.post('/breaker/reset', async (req: any, res) => {
@@ -437,7 +556,21 @@ remediationRouter.post('/', async (req, res) => {
     }
     return res.status(eb.status).json(eb.body);
   }
-  const { deviceId, findingId, action, params, dryRun } = parsed.data;
+  const { deviceId, findingId, action, params: rawParams, dryRun } = parsed.data;
+  // Tenant guard (round-3 TN2): a task may only target a device of the
+  // caller's tenant - scheduling is a write into that host's command queue.
+  {
+    const { deviceInTenant } = await import('../../lib/tenant.js');
+    if (await isDbAvailable()) {
+      const devRow = await deviceInTenant(deviceId, req);
+      if (!devRow) return res.status(404).json({ error: 'Device not found', code: 'NOT_FOUND' });
+    }
+  }
+  // Param contract normalization (live E2E 2026-09-14: numeric `port` and
+  // `pkg`-vs-`name` naming mismatches were accepted by the API but rejected
+  // by the agent at execution time, surfacing as late failed tasks). The
+  // agent reads strings; package actions name the target `pkg` or `name`.
+  const params = normalizeActionParams(action, rawParams);
   // Idempotency guard: key+hash(payload) 24h, 409 duplicate
   const idemKey = getIdempotencyKeyFromReq(req);
   if (idemKey) {
@@ -497,6 +630,7 @@ remediationRouter.post('/', async (req, res) => {
         findingId,
         action,
         paramsJson: (isSqlite ? JSON.stringify(params) : params) as any,
+        ...taskIndexFields(params),
         payloadHash,
         signature,
         status: 'pending_approval',
@@ -621,7 +755,9 @@ export async function approveTaskById(id: string, user: any, body: any, headers:
   const dbOk = await isDbAvailable();
   if (dbOk) {
     try {
-      const pols: any[] = await prisma.policy.findMany({ where: { type: 'auto_remediate', enabled: true } });
+      // R6-4: KEV governance reads the TARGET device's tenant policy (override).
+      const dv: any = await prisma.device.findUnique({ where: { id: task.deviceId }, select: { tenantId: true } });
+      const pols: any[] = await policiesScoped('auto_remediate', dv?.tenantId ?? null);
       // Prefer an explicitly-KEV-governance policy (kevRequiresTwoApprovals), else the first enabled one
       const parsedPols = pols.map((p: any) => ({ ...p, configJson: parseJsonField(p.configJson) }));
       const auto = parsedPols.find((p: any) => p.configJson?.kevRequiresTwoApprovals === true) || parsedPols[0];
@@ -631,6 +767,10 @@ export async function approveTaskById(id: string, user: any, body: any, headers:
         policyConfig.riskThreshold = auto.configJson.riskThreshold ?? auto.configJson.risk_threshold ?? 90;
         policyConfig.requireApproval = auto.configJson.requireApproval ?? true;
       }
+    } catch {}
+    try {
+      const ks: any = await prisma.platformSetting.findUnique({ where: { key: 'kev_two_approvals' } });
+      if (ks) policyConfig.kevRequiresTwoApprovals = ks.value !== 'false';
     } catch {}
     if (task.findingId) {
       try {
@@ -683,6 +823,9 @@ export async function approveTaskById(id: string, user: any, body: any, headers:
   const newResult = { ...curResult, approvals: evaluated.approvals, lastApprover: approverId, requiresTwo: evaluated.needsTwo };
   const newStatus = evaluated.newStatus;
   const updated = await updateTask(task.id, where, { resultJson: newResult, status: newStatus, approvalId: evaluated.approvals[0] || approverId });
+  // Approval complete (status moved out of pending_approval) -> finding shows
+  // remediation_approved; re-approval of a pending task leaves it untouched.
+  if (String(newStatus) === 'scheduled') await promoteLinkedFinding(task.findingId, 'remediation_approved', ['open', 'triaged', 'failed']);
   // Audit each approval (hash-chain)
   const actorForAudit = approverId;
   await audit('remediation.approved', task.id, { approverId: actorForAudit, approvals: evaluated.approvals, requiresTwo: evaluated.needsTwo, newStatus }, { status: 'pending_approval', approvals: existingApprovals });
@@ -708,6 +851,21 @@ remediationRouter.post('/:id/approve', async (req, res) => {
 // scheduler has dispatched it (windowId set, dispatchedAt/awxJobId/exitCode
 // in resultJson), the agent may already hold the command: reject/delete must
 // refuse with 409 so operators use rollback instead of yanking a live task.
+// Finding lifecycle granularity (production readiness 2026-09-15): the task
+// state machine drives the linked finding's status so operators see
+// remediation_approved -> in_progress without opening the task. The `from`
+// list makes each transition explicit - operator terminal decisions
+// (dismissed / false_positive / risk_accepted) are never in any `from` list.
+export async function promoteLinkedFinding(findingId: string | null | undefined, to: string, from: string[]): Promise<void> {
+  if (!findingId) return;
+  try {
+    await prisma.finding.updateMany({
+      where: { id: findingId, status: { in: from } },
+      data: { status: to } as any,
+    });
+  } catch { /* finding may have been deleted mid-flight; never fail the task op */ }
+}
+
 export function wasNeverDispatched(task: any): boolean {
   if (!task) return false;
   if ((task as any).windowId) return false;
@@ -749,6 +907,8 @@ export async function rejectTaskById(id: string, user: any, body: any) {
   const curResult: any = parseJsonField(task.resultJson) || {};
   const newResult = { ...curResult, rejected: true, rejectedBy: jwtActor, rejectedReason: reason, rejectedAt: new Date().toISOString() };
   const updated = await updateTask(task.id, where, { status: 'rejected' as TaskStatus, resultJson: newResult });
+  // Rejection before dispatch releases the finding back to the open queue.
+  await promoteLinkedFinding(task.findingId, 'open', ['remediation_approved']);
   await audit('remediation.rejected', task.id, { rejectedBy: jwtActor, reason }, { status: task.status });
   dispatch('remediation.rejected', { task: updated, rejectedBy: jwtActor, reason });
   return ({ task: updated, message: `Rejected by ${jwtActor} — task is closed; create a new task if needed later` });
@@ -768,7 +928,7 @@ remediationRouter.post('/:id/reject', async (req, res) => {
 // the bin. A scheduled task that was never dispatched (see wasNeverDispatched)
 // never left the queue and is deletable; once dispatched it refuses like the
 // other live states.
-const DELETABLE_TASK_STATUSES = ['pending_approval', 'rejected', 'verified', 'failed', 'rolled_back'];
+const DELETABLE_TASK_STATUSES = ['pending_approval', 'rejected', 'verified', 'failed', 'rolled_back', 'verify_failed'];
 
 export async function deleteTaskById(id: string, actor: string) {
   const found = await loadTask(id);
@@ -1030,7 +1190,12 @@ export async function checkPkgManagerCapable(task: any): Promise<ManagerGateResu
   return managerGateVerdict(os, action, managers, reported);
 }
 
-remediationRouter.post('/:id/schedule', async (req, res) => {
+// Exported as dispatchTaskCore (req/res shape preserved verbatim so the route
+// and the auto-dispatch worker share EXACTLY the same gates: KB/manager gates,
+// package mutex, precheck with honest source, maintenance-window enforcement,
+// freeze, blast-radius, rollback snapshot, AWX/agent delivery, audits). The
+// worker calls it with a synthetic req + recording res (see worker/auto-dispatch.ts).
+export async function dispatchTaskCore(req: any, res: any): Promise<void> {
   const bodyErr = validateBody(req.body, { strings: ['windowId', 'limit', 'vmr_limit', 'hostname', 'orchestrator'], numbers: ['freeDiskMb'], booleans: ['force', 'connectivity', 'useAwx'], objects: ['extraVars'] });
   if (bodyErr) return res.status(400).json({ error: bodyErr, code: 'VALIDATION' });
   const found = await loadTask(req.params.id);
@@ -1040,10 +1205,15 @@ remediationRouter.post('/:id/schedule', async (req, res) => {
   // a failed task was re-dispatched by a stray schedule call, resurrecting
   // it and letting the timeout sweeper overwrite the agent's real result).
   // Retry flows create a NEW task row (auto_retry) — never reuse this one.
-  const TERMINAL_TASK_STATUSES = ['success', 'failed', 'verified', 'verified_fixed', 'rolled_back', 'rejected'];
+  const TERMINAL_TASK_STATUSES = ['success', 'failed', 'verified', 'verified_fixed', 'rolled_back', 'rejected', 'verify_failed'];
   if (TERMINAL_TASK_STATUSES.includes(String(task.status))) {
     return res.status(409).json({ error: `Cannot schedule from ${task.status} — terminal tasks stay terminal; create a fresh task to retry`, code: 'CONFLICT', status: task.status });
   }
+  // Re-dispatch of a dispatched task stays ALLOWED by contract
+  // (schedule-terminal-guard.test.ts): the agent dedups by task id, and the
+  // rollbackJson snapshot below PRESERVES the first preState, so a double click
+  // (or a worker/manual race) is an idempotent re-push, never a baseline
+  // re-snapshot. Terminal statuses above stay refused; that is the real guard.
   // --- Pre-dispatch KB gate: refuse doomed patch_install before any state change ---
   if (task.action === 'patch_install' && (parseJsonField(task.paramsJson) || {})?.kb) {
     const gate = await checkKbInstallable(task);
@@ -1066,26 +1236,64 @@ remediationRouter.post('/:id/schedule', async (req, res) => {
       }
     } catch { /* gate failure must never block a legitimate dispatch */ }
   }
+  // --- Per-host package-operation mutex (live E2E 2026-09-14: two package
+  // tasks dispatched together hit "Could not get lock /var/lib/apt/lists/
+  // lock" — apt/dpkg/wusa cannot run concurrently on one host). One in-flight
+  // package op per device; ignoreMutex:true overrides deliberately. ---
+  const PKG_MUTEX_ACTIONS = ['pkg_update', 'pip_update', 'npm_update', 'software_remove', 'patch_install', 'wua_update'];
+  if (PKG_MUTEX_ACTIONS.includes(task.action) && where === 'db' && req.body?.ignoreMutex !== true) {
+    try {
+      const busy: any = await prisma.remediationTask.findFirst({
+        where: { deviceId: task.deviceId, id: { not: task.id }, status: { in: ['dispatched', 'executing'] }, action: { in: PKG_MUTEX_ACTIONS } },
+        select: { id: true, action: true },
+      });
+      if (busy) {
+        return res.status(409).json({ error: `Another package operation (${busy.action}, task ${busy.id}) is in flight on this host — apt/dpkg/wusa serialize per host. Wait for it to finish, or pass ignoreMutex:true to override.`, code: 'PACKAGE_OP_BUSY', busyTaskId: busy.id });
+      }
+    } catch { /* mutex is advisory: a DB read miss must not block dispatch */ }
+  }
   const { windowId, force } = req.body;
   const group = await getDeviceGroup(task.deviceId);
+  // R6-4: resolve the task's DEVICE tenant once - window/freeze/orchestrator
+  // policy reads below must be scoped to it (previously every read was global).
+  let devTenantId: string | null = null;
+  try { const dt: any = await prisma.device.findUnique({ where: { id: task.deviceId }, select: { tenantId: true } }); devTenantId = dt?.tenantId || null; } catch {}
   // --- F05 precheck: disk/connectivity/version before dispatch ---
-  // freeDiskMb can be injected via body/task params for lab/test (T08), else default 2048 (pass)
+  // freeDiskMb resolution (live E2E 2026-09-14 honesty finding: the check
+  // could ONLY ever see a request-injected number, so "precheck passed"
+  // proved nothing about the real host). Priority: explicit body/task-param
+  // override (labelled 'injected') > agent-reported free disk within 30min
+  // ('agent-reported') > optimistic 2048 default ('unverified-default').
   const minDiskMb = 500;
-  const freeDiskMb = req.body.freeDiskMb !== undefined ? Number(req.body.freeDiskMb) : (task.paramsJson?.freeDiskMb !== undefined ? Number(task.paramsJson.freeDiskMb) : 2048);
+  let freeDiskMb = 2048;
+  let precheckSource: 'injected' | 'agent-reported' | 'unverified-default' = 'unverified-default';
+  if (req.body.freeDiskMb !== undefined) { freeDiskMb = Number(req.body.freeDiskMb); precheckSource = 'injected'; }
+  else if (task.paramsJson?.freeDiskMb !== undefined) { freeDiskMb = Number(task.paramsJson.freeDiskMb); precheckSource = 'injected'; }
+  else if (where === 'db') {
+    try {
+      const agentRow: any = await prisma.agent.findUnique({ where: { deviceId: task.deviceId } });
+      const dj = parseJsonField((agentRow as any)?.diskJson);
+      const at = dj?.at ? new Date(dj.at).getTime() : 0;
+      if (dj && typeof dj.freeMb === 'number' && Number.isFinite(dj.freeMb) && at > Date.now() - 30 * 60 * 1000) {
+        freeDiskMb = dj.freeMb; precheckSource = 'agent-reported';
+      }
+    } catch { /* fall back to the optimistic default, labelled as such */ }
+  }
   const connectivity = req.body.connectivity !== undefined ? !!req.body.connectivity : (task.paramsJson?.connectivity !== undefined ? !!task.paramsJson.connectivity : true);
   const version = task.paramsJson?.targetVersion || task.paramsJson?.version || '1.0';
   const pre = await runPrecheck({ deviceId: task.deviceId, freeDiskMb, connectivity, version }, { minDiskMb });
   if (!pre.ok) {
-    const failed = await updateTask(task.id, where, { status: 'failed', resultJson: { precheck: pre.checks, reason: 'precheck.failed', at: new Date().toISOString() } });
-    await audit('remediation.precheck_failed', task.id, { checks: pre.checks });
+    const failed = await updateTask(task.id, where, { status: 'failed', resultJson: { precheck: { ...pre.checks, source: precheckSource }, reason: 'precheck.failed', at: new Date().toISOString() } });
+    await promoteLinkedFinding(task.findingId, 'failed', ['in_progress', 'remediation_approved']);
+    await audit('remediation.precheck_failed', task.id, { checks: pre.checks, source: precheckSource });
     try { const d: any = await import('../integration/dispatcher.js'); await d.dispatch('remediation.precheck_failed', { task: failed, checks: pre.checks }); } catch {}
-    return res.status(423).json({ error: 'Precheck failed', code: 'PRECHECK_FAILED', checks: pre.checks, task: failed });
+    return res.status(423).json({ error: 'Precheck failed', code: 'PRECHECK_FAILED', checks: { ...pre.checks, source: precheckSource }, task: failed });
   }
   // Load real policies from DB (window check)
   let policies: any[] = [];
   if (where === 'db') {
     try {
-      const dbPols = await prisma.policy.findMany({ where: { type: 'maintenance_window', enabled: true } });
+      const dbPols = await policiesScoped('maintenance_window', devTenantId, 'union');
       policies = dbPols.map((p: any) => ({ id: p.id, type: p.type, enabled: p.enabled, configJson: parseJsonField(p.configJson) }));
     } catch {
       // Real DB error (not fallback mode): fail closed with 503 instead of
@@ -1097,8 +1305,20 @@ remediationRouter.post('/:id/schedule', async (req, res) => {
   }
   const win = findWindowForDevice(group, policies);
   const requestedWindow = windowId || 'immediate';
-  if (requestedWindow !== 'immediate' && !force) {
-    if (!win.allowed) return res.status(423).json({ error: `Outside maintenance window for group ${group}`, code: 'WINDOW_BLOCKED', nextWindow: win.nextWindow, task });
+  // Maintenance-window ENFORCEMENT (field-test round 3): the gate previously
+  // only applied when the caller VOLUNTARILY named a windowId - every
+  // "immediate" schedule bypassed windows entirely, so the policy+blackout
+  // engine and the Settings switch were theater ("patches never land
+  // mid-business-day" was not true). Enforcement is now default-on (platform
+  // setting maintenance_windows, override to 'false' to opt out); force:true
+  // remains the explicit break-glass override.
+  let enforceWindows = true;
+  try {
+    const sm: any = await import('../settings/routes.js');
+    if (typeof sm.isMaintenanceWindowsEnforced === 'function') enforceWindows = await sm.isMaintenanceWindowsEnforced();
+  } catch { /* settings unreadable: fail closed (enforce) */ }
+  if (!force && (requestedWindow !== 'immediate' || enforceWindows)) {
+    if (!win.allowed) return res.status(423).json({ error: `Outside maintenance window for group ${group}`, code: 'WINDOW_BLOCKED', nextWindow: win.nextWindow, reason: win.reason, task });
   }
   // --- Tier 3: change-freeze gate + window blast-radius cap ---
   if (!force) {
@@ -1106,7 +1326,7 @@ remediationRouter.post('/:id/schedule', async (req, res) => {
     try {
       let freezePols: any[] = [];
       if (where === 'db') {
-        freezePols = await prisma.policy.findMany({ where: { type: 'freeze', enabled: true } });
+        freezePols = await policiesScoped('freeze', devTenantId, 'union');
       } else {
         try { const pm: any = await import('../policy/routes.js'); freezePols = (pm.policies || []).filter((p: any) => p.type === 'freeze' && p.enabled); } catch {}
       }
@@ -1144,7 +1364,15 @@ remediationRouter.post('/:id/schedule', async (req, res) => {
   try {
     if (await isDbAvailable()) {
       try {
-        const allPols: any[] = await prisma.policy.findMany({ where: { enabled: true } });
+          // QA F4.1: orchestrator (AWX) routing is PERMISSIVE (override mode) -
+          // only the device's own tenant's policies, never another tenant's
+          // AWX template/creds (routing a foreign tenant's hosts through an
+          // AWX job is a cross-tenant leak, not a safety net). Unresolved
+          // device tenant falls back to 'default' (= single-tenant behavior).
+          const effTenant = devTenantId || await (await import('../../lib/policy.js')).defaultTenantId();
+          const allPols: any[] = effTenant
+            ? await prisma.policy.findMany({ where: { enabled: true, tenantId: effTenant } })
+            : [];
         orchestratorPolicies = allPols.map((p: any) => ({ id: p.id, type: p.type, enabled: p.enabled, configJson: parseJsonField(p.configJson) }));
       } catch {}
     } else {
@@ -1161,8 +1389,15 @@ remediationRouter.post('/:id/schedule', async (req, res) => {
     // Also respect policy directly passed param
     if (task.paramsJson?.orchestrator && String(task.paramsJson.orchestrator).toLowerCase() === 'awx') useAwx = true;
   } catch {}
-  const updated = await updateTask(task.id, where, { windowId: requestedWindow, status: 'dispatched', rollbackJson });
-  audit('remediation.dispatched', task.id, { windowId: requestedWindow, group, orchestrator: useAwx ? 'awx' : 'agent' });
+  // Persist the MATCHING policy window as the task's windowId when enforced
+  // dispatch rode a real window (field-test round 3: tasks saved windowId
+  // 'immediate' even when a policy window authorized them, so the
+  // maxAutoTasks blast-radius cap counted zero and never fired).
+  const effectiveWindowId = (win.windowId && win.windowId !== 'no_window_policy' && win.allowed) ? win.windowId : requestedWindow;
+  const updated = await updateTask(task.id, where, { windowId: effectiveWindowId, status: 'dispatched', rollbackJson });
+  // Dispatched = work is on the wire -> finding reads in_progress.
+  await promoteLinkedFinding(task.findingId, 'in_progress', ['open', 'triaged', 'remediation_approved', 'failed']);
+  audit('remediation.dispatched', task.id, { windowId: effectiveWindowId, group, orchestrator: useAwx ? 'awx' : 'agent' });
 
   if (useAwx) {
     // AWX bridge: launch job template with limit+extra_vars
@@ -1188,14 +1423,14 @@ remediationRouter.post('/:id/schedule', async (req, res) => {
       });
       audit('remediation.awx_dispatched', task.id, { jobId: awxRes.jobId, playbook, limit: limitHost, stub: awxRes.stub });
       try { const d: any = await import('../integration/dispatcher.js'); await d.dispatch('remediation.awx_dispatched', { task: withAwx, awx: awxRes }); } catch {}
-      return res.json({ task: withAwx, dispatched: true, awx: awxRes, orchestrator: 'awx', playbook, limit: limitHost, window: win, precheck: pre.checks });
+      return res.json({ task: withAwx, dispatched: true, awx: awxRes, orchestrator: 'awx', playbook, limit: limitHost, window: win, precheck: { ...pre.checks, source: precheckSource } });
     } catch (e: any) {
       // fallback to agent push if AWX launch throws
       try {
         const { pushCommands } = await import('../../lib/realtime.js');
         pushCommands(task.deviceId, [{ id: task.id, action: task.action, params: task.paramsJson, payloadHash: task.payloadHash, signature: task.signature }]);
       } catch {}
-      return res.json({ task: updated, dispatched: true, orchestrator: 'agent-fallback', window: win, precheck: pre.checks, awxError: String(e).slice(0, 200) });
+      return res.json({ task: updated, dispatched: true, orchestrator: 'agent-fallback', window: win, precheck: { ...pre.checks, source: precheckSource }, awxError: String(e).slice(0, 200) });
     }
   }
 
@@ -1204,8 +1439,12 @@ remediationRouter.post('/:id/schedule', async (req, res) => {
     const { pushCommands } = await import('../../lib/realtime.js');
     pushCommands(task.deviceId, [{ id: task.id, action: task.action, params: task.paramsJson, payloadHash: task.payloadHash, signature: task.signature }]);
   } catch {}
-  res.json({ task: updated, dispatched: true, orchestrator: 'agent', window: win, precheck: pre.checks });
-});
+  res.json({ task: updated, dispatched: true, orchestrator: 'agent', window: win, precheck: { ...pre.checks, source: precheckSource } });
+}
+
+// Thin route wrapper - all logic lives in dispatchTaskCore (shared with the
+// auto-dispatch worker; production readiness 2026-09-15 GAP1).
+remediationRouter.post('/:id/schedule', async (req, res) => dispatchTaskCore(req, res));
 
 remediationRouter.post('/:id/result', async (req, res) => {
   const bodyErr = validateBody(req.body, { strings: ['stdout', 'preHash', 'postHash', 'attestationSig'], objects: ['managers'] });
@@ -1340,7 +1579,41 @@ remediationRouter.post('/:id/result', async (req, res) => {
     } catch { /* classification must never break result ingest */ }
   }
   if (rebootRequired) resultJson.rebootRequired = true;
+  // registry_set prior-value capture (field-test round 3): the agent echoes
+  // the pre-change value (`oldValue=...` / `oldMissing=1`) it read before
+  // writing. Fold it into rollbackJson.preState so a later rollback restores
+  // what was actually there instead of replaying the intended write.
+  if (task.action === 'registry_set' && where === 'db' && await isDbAvailable()) {
+    try {
+      const sout = String(stdout || '');
+      const oldLine = sout.split(/\r?\n/).find((l: string) => l.startsWith('oldValue='));
+      const oldMissing = /(^|\n)oldMissing=1(\s|$)/.test(sout);
+      if (oldLine || oldMissing) {
+        const cur: any = parseJsonField(task.rollbackJson) || {};
+        const merged = { ...cur, preState: { ...(cur.preState || {}), ...(oldLine ? { oldValue: oldLine.slice('oldValue='.length) } : {}), ...(oldMissing ? { oldMissing: true } : {}) } };
+        resultJson.rollbackCapture = merged.preState;
+        await prisma.remediationTask.update({ where: { id: task.id }, data: { rollbackJson: (isSqliteUrl() ? JSON.stringify(merged) : merged) as any } }).catch(() => {});
+      }
+    } catch { /* capture is additive; a miss only degrades rollback to best-effort */ }
+  }
+  // Dependency-conflict surfacing (field-test round 3): `pip install X==new`
+  // exits 0 while printing "ERROR: flask 2.0.1 requires ..." lines - the
+  // upgrade landed but broke consumers. Flag for review without changing the
+  // honest exit-code verdict (verification still judges the real version).
+  if (status === 'success' && ['pip_update', 'npm_update'].includes(task.action) && /\bERROR:/.test(String(stdout || ''))) {
+    resultJson.needsAttention = 'dependency-conflicts';
+  }
+  if (status === 'success' && resultJson.needsAttention) {
+    try { await audit('remediation.needs_attention', task.id, { reason: resultJson.needsAttention, deviceId: task.deviceId }); } catch {}
+  }
   const updated = await updateTask(task.id, where, { resultJson, status });
+  // Failed execution surfaces on the finding too (no zombie in_progress):
+  // 'failed' is a reopenable state, so the next scan that still sees the vuln
+  // brings the finding back to open automatically (production readiness 2026-09-15).
+  // NOT_APPLICABLE is excluded by contract: a build-mismatched update was never
+  // an attempt on THIS finding - the finding keeps its state so another KB can
+  // be picked (see not-applicable.test.ts).
+  if (status === 'failed' && resultJson.errorCode !== 'NOT_APPLICABLE') await promoteLinkedFinding(task.findingId, 'failed', ['in_progress', 'remediation_approved']);
   // R1 manager-capability feedback loop: the agent may carry fresh manager
   // facts in the result (it just mirror-provisioned a manager mid-task).
   // Reconcile them into Agent.managersJson so the NEXT schedule-gate read
@@ -1371,22 +1644,18 @@ remediationRouter.post('/:id/result', async (req, res) => {
         warn('remediation breaker', bkErr, 150);
     }
   }
-  // Auto-verify chain: verification compares the last scan's software rows, so
-  // on success request a fresh scan ( honored by auto_verify_remediation ). The
-  // agent picks it up on its next heartbeat; when that inventory lands, the
-  // ingest hook auto-verifies the task. uninstall_agent is excluded (the host
-  // is intentionally gone).
+  // Auto-verify chain (production readiness 2026-09-15, GAP5): a fresh scan
+  // is requested on EVERY success, independent of the auto_verify_remediation
+  // toggle - the toggle gates only the automatic verified_fixed flip. Before,
+  // turning auto-verify off silently stopped rescans too, so findings/KBs
+  // stayed unverifiable without any operator noticing.
   if (status === 'success' && task.action !== 'uninstall_agent') {
     try {
-      const { isAutoVerifyEnabled } = await import('../settings/routes.js');
-      if (await isAutoVerifyEnabled()) {
-        const scan: any = await prisma.scan.create({ data: { deviceId: task.deviceId, status: 'requested' } as any });
-        // Enriched audit: include the resulting scan id where available
-        // (backward-compatible addition — deviceId stays).
-        await audit('remediation.auto_scan_requested', task.id, { deviceId: task.deviceId, ...(scan?.id ? { scanId: scan.id } : {}) });
-      }
+      const scan: any = await prisma.scan.create({ data: { deviceId: task.deviceId, status: 'requested' } as any });
+      await audit('remediation.auto_scan_requested', task.id, { deviceId: task.deviceId, ...(scan?.id ? { scanId: scan.id } : {}) });
     } catch {}
   }
+
   // uninstall_agent confirmed: the agent self-uninstalled — remove the device row now
   // (Prisma cascade drops agent/software/findings/scans/tasks). A failed uninstall
   // leaves the device in place so the operator can retry or force-delete.
@@ -1443,6 +1712,10 @@ remediationRouter.post('/:id/rollback', async (req, res) => {
   };
   // Mark original as rolled_back
   const updated = await updateTask(task.id, where, { status: 'rolled_back', rollbackJson });
+  // A rollback returns the finding to open (verified/working states) - the fix
+  // was reverted, so the vulnerability is live again (production readiness
+  // 2026-09-15: before this, rollback left verified_fixed findings looking fixed).
+  await promoteLinkedFinding(task.findingId, 'open', ['verified_fixed', 'verified', 'in_progress', 'remediation_approved', 'failed']);
   audit('remediation.rolled_back', task.id, { reason: rollbackJson.reason });
   // --- Create new inverse rollback task (real wusa/yum/snap) ---
   const inverse = buildRollbackParams({ action: task.action, paramsJson: parsedParams, rollbackJson: parsedRollback });
@@ -1461,6 +1734,7 @@ remediationRouter.post('/:id/rollback', async (req, res) => {
           findingId: task.findingId || null,
           action: inverse.action as any,
           paramsJson: (isSqlite ? JSON.stringify(newParams) : newParams) as any,
+          ...taskIndexFields(newParams),
           payloadHash,
           signature,
           status: 'dispatched',
@@ -1469,6 +1743,10 @@ remediationRouter.post('/:id/rollback', async (req, res) => {
         } as any,
       });
       rollbackTask = serializeTask(created);
+      // The inverse compensating task is created ALREADY dispatched (it is
+      // live work on the same finding): reflect that on the finding status so
+      // the queue shows 'in progress' for the undo, not a stale 'open'.
+      await promoteLinkedFinding(task.findingId, 'in_progress', ['open']);
     } catch (e) {
       // fallback to memory if DB create fails
       (remediationRouter as any).memoryTasks = (remediationRouter as any).memoryTasks || [];
@@ -1531,8 +1809,8 @@ remediationRouter.post('/:id/retry', async (req, res) => {
   const found = await loadTask(req.params.id);
   if (!found) return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
   const { task, where } = found;
-  if (String(task.status) !== 'failed') {
-    return res.status(409).json({ error: `Only failed tasks can be retried (status is ${task.status}) — create a fresh task instead`, code: 'CONFLICT', status: task.status });
+  if (!['failed', 'verify_failed'].includes(String(task.status))) {
+    return res.status(409).json({ error: `Only failed or verification-inconclusive tasks can be retried (status is ${task.status}) — create a fresh task instead`, code: 'CONFLICT', status: task.status });
   }
   const prevResult: any = parseJsonField((task as any).resultJson) || {};
   if (String(prevResult.errorCode || '') === 'NOT_APPLICABLE') {
@@ -1550,6 +1828,7 @@ remediationRouter.post('/:id/retry', async (req, res) => {
         findingId: (task as any).findingId ?? null,
         action: (task as any).action,
         paramsJson: (isSqlite ? JSON.stringify(params) : params) as any,
+        ...taskIndexFields(params),
         payloadHash,
         signature,
         status: 'pending_approval',
@@ -1672,8 +1951,12 @@ remediationRouter.post('/:id/verify', async (req, res) => {
           evidence.kbCveMatch = kbl.kbs.includes(kb);
         } catch { evidence.kbCveMatch = null; }
         if (evidence.kbCveMatch === true) {
-          await prisma.finding.update({ where: { id: finding.id }, data: { status: 'verified_fixed' } });
-          findingRecord = { ...finding, status: 'verified_fixed' };
+      // Operator terminal decisions stay: never flip dismissed/false_positive/
+      // risk_accepted rows to verified_fixed from a task verification.
+          const flip = await prisma.finding.updateMany({ where: { id: finding.id, status: { notIn: ['dismissed', 'false_positive', 'risk_accepted'] } }, data: { status: 'verified_fixed' } } as any);
+          // Response mirrors reality (QA LOW-17): an operator-closed row stays
+          // closed and the payload says so - no ghost verified_fixed display.
+          findingRecord = flip && flip.count ? { ...finding, status: 'verified_fixed' } : { ...finding, verifiedFixedSkipped: 'operator-closed' };
         }
       }
       return { verified, finding: findingRecord };
@@ -1687,13 +1970,14 @@ remediationRouter.post('/:id/verify', async (req, res) => {
     if (pkgName) {
       sw = await pickSoftwareRow(task.deviceId, pkgName);
     } else {
-      // No pkg hint — try to infer from finding evidence
+      // No pkg hint — try to infer from finding evidence (canonical derivation
+      // incl. priorEvidence of resolved rows; lib/finding-package).
       const evJson = parseJsonField(finding.evidenceJson) || {};
-      const evName = evJson.software?.name || evJson.pkg || '';
+      const evName = evJson.software?.name || evJson.pkg || evJson.package || deriveFindingPackage(evJson);
       if (evName) sw = await pickSoftwareRow(task.deviceId, evName);
     }
     const evidenceJson = parseJsonField(finding.evidenceJson) || {};
-    const evidenceSoftwareName: string | null = evidenceJson.software?.name || evidenceJson.pkg || evidenceJson.softwareName || null;
+    const evidenceSoftwareName: string | null = evidenceJson.software?.name || evidenceJson.pkg || evidenceJson.package || evidenceJson.softwareName || evidenceJson.priorEvidence?.software?.name || evidenceJson.priorEvidence?.pkg || null;
 
     if (!sw) {
       // Software not found → verified_fixed only if evidenceJson.software.name removed (F08 spec)
@@ -1730,12 +2014,13 @@ remediationRouter.post('/:id/verify', async (req, res) => {
       evidence.softwareMissing = true;
     } else if (targetVersion && targetVersion !== 'latest') {
       // Real semantic compare: installed >= fixed  <=>  !isVersionLess(installed, fixed)
-      const cmp = isVersionLess(sw.version, targetVersion);
+      // dialect from the software row's vendor (pip/npm rows are not dpkg versions).
+      const cmp = isVersionLess(sw.version, targetVersion, dialectForVendor(sw.vendor));
       verified = !cmp;
       // Also verify via compareVersions for logging
       evidence.installedVersion = sw.version;
       evidence.targetVersion = targetVersion;
-      evidence.compare = compareVersions(sw.version, targetVersion);
+      evidence.compare = compareVersions(sw.version, targetVersion, dialectForVendor(sw.vendor));
       evidence.method = 'version-compare';
       evidence.semantic = true;
     } else {
@@ -1744,8 +2029,8 @@ remediationRouter.post('/:id/verify', async (req, res) => {
       evidence.method = 'agent-attestation';
     }
     if (verified) {
-      await prisma.finding.update({ where: { id: finding.id }, data: { status: 'verified_fixed' } });
-      findingRecord = { ...finding, status: 'verified_fixed' };
+      const flip = await prisma.finding.updateMany({ where: { id: finding.id, status: { notIn: ['dismissed', 'false_positive', 'risk_accepted'] } }, data: { status: 'verified_fixed' } } as any);
+      findingRecord = flip && flip.count ? { ...finding, status: 'verified_fixed' } : { ...finding, verifiedFixedSkipped: 'operator-closed' };
     }
     return { verified, finding: findingRecord };
   }, async () => {
@@ -1787,8 +2072,36 @@ remediationRouter.post('/:id/verify', async (req, res) => {
 
   verified = (data as any).verified;
   findingRecord = (data as any).finding || null;
-  const finalStatus = verified ? 'verified' : 'failed';
+  // Stale-inventory guard (field-test round 3, jinja2 case): a NOT-verified
+  // verdict computed from SOFTWARE INVENTORY before any completed rescan
+  // landed after task completion proves nothing - success already requested
+  // that rescan. Keep the task `success` (ingest auto-verify confirms when
+  // fresh rows land) instead of flipping it to a permanent `failed` that
+  // contradicts the finding's later verified_fixed transition. Live-state
+  // methods (agent version, wusa kbPresent, attestation hashes) read
+  // non-inventory truth and still decide immediately.
+  const STALE_GATED_METHODS = new Set(['version-compare', 'software-removed', 'package-absence', 're-correlation']);
+  let verifyStale = false;
+  if (!verified && STALE_GATED_METHODS.has(String(evidence.method)) && where === 'db' && String(task.status) === 'success' && await isDbAvailable()) {
+    try {
+      const completedAfter: any = await prisma.scan.findFirst({
+        where: { deviceId: task.deviceId, status: 'completed', finishedAt: { gt: new Date(task.updatedAt) } },
+        select: { id: true },
+      });
+      if (!completedAfter) {
+        verifyStale = true;
+        evidence.stale = true;
+        evidence.note = 'No completed rescan after task completion yet - verdict inconclusive; auto-verify confirms when fresh inventory lands.';
+      }
+    } catch {}
+  }
+  const finalStatus = verified ? 'verified' : verifyStale ? 'success' : 'failed';
   const updated = await updateTask(task.id, where, { status: finalStatus, resultJson: { ...(parseJsonField(task.resultJson) || task.resultJson || {}), verification: evidence, verified } });
+  // A DEFINITIVE failed verification demotes the linked finding out of
+  // in_progress/remediation_approved -> failed (reopenable) - round-5 A1:
+  // without this, verify-failed tasks left findings promoted with no live
+  // task, permanently invisible to the rescan-reopen path.
+  if (!verified && !verifyStale) await promoteLinkedFinding(task.findingId, 'failed', ['in_progress', 'remediation_approved']);
 
   // Evidence bundle — store pre.json/post.json/diff.json with preHash/postHash/changed/verified + S3 put (F08)
   try {
@@ -1820,7 +2133,7 @@ remediationRouter.post('/:id/verify', async (req, res) => {
   } catch (e) {
     warn('verify evidence', e, 120);
   }
-  audit(verified ? 'remediation.verified' : 'remediation.verify_failed', task.id, evidence);
+  audit(verified ? 'remediation.verified' : verifyStale ? 'remediation.verify_stale' : 'remediation.verify_failed', task.id, evidence);
   // ComplianceReport persistence on each verify (Task 8 F11 §22) + nightly cron in report/routes.ts
   try {
     const { persistComplianceSnapshot } = await import('../report/routes.js');
@@ -1830,5 +2143,5 @@ remediationRouter.post('/:id/verify', async (req, res) => {
   } catch {}
   // Return both task and finding for test expectations (finding.status===verified_fixed)
   const updatedFinding = findingRecord ? { ...findingRecord, status: verified ? 'verified_fixed' : findingRecord.status } : null;
-  res.json({ task: updated, verified, evidence, finding: updatedFinding });
+  res.json({ task: updated, verified, stale: verifyStale || undefined, evidence, finding: updatedFinding });
 });

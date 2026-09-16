@@ -7,7 +7,7 @@ import { EmptyState, RefreshButton } from "../../components/ui";
 import { Pager } from "../../components/pager";
 import { EvidenceDiff } from "../../components/evidence-diff";
 import { PopupToast } from "../../components/toast";
-import { humanAction, humanStatus, pickRemediationAction, isKbQuery, kbHintMessage, formatDeviceLifecycle, shouldShowVerifiedOpenNote } from "../../components/format";
+import { humanAction, humanStatus, pickRemediationAction, isKbQuery, kbHintMessage, formatDeviceLifecycle, shouldShowVerifiedOpenNote, findingChipColor } from "../../components/format";
 import { useRole } from "../../components/rbac";
 import {
   Alert,
@@ -44,6 +44,7 @@ import type { SortDescriptor } from "@heroui/react";
 import { parseDate } from "@internationalized/date";
 import { ArrowUpCircle, Check, ChevronRight, EyeOff, FileText, Package, RotateCcw, Tag, Wrench, X } from "lucide-react";
 import { API } from "../../components/api";
+import { deriveFindingPackage, derivePackageForAction, pkgCell } from "../../lib/finding-package";
 
 
 type Filters = {
@@ -55,25 +56,10 @@ type Filters = {
 };
 
 function pkgOf(f: any): string {
-  let e: any = f?.evidenceJson;
-  if (typeof e === "string") {
-    try { e = JSON.parse(e); } catch { return "—"; }
-  }
-  if (!e || typeof e !== "object") return "—";
-  // Windows OS findings carry os evidence (product/release/build) — the
-  // "package" is the OS itself, so show a human OS label instead of "—".
-  if (e.os) {
-    const prod = String(e.os.product || "");
-    const rel = String(e.os.release || "");
-    if (prod === "windows-server") return `Windows Server ${rel} (OS)`;
-    if (prod === "windows") {
-      if (rel === "7" || rel === "8" || rel === "8.1") return `Windows ${rel} (OS)`;
-      if (rel && /^\d{4}/.test(rel)) return `Windows 10 ${rel} (OS)`;
-      return "Windows (OS)";
-    }
-    return "Windows (OS)";
-  }
-  return e.pkg ?? e.software?.name ?? e.package ?? "—";
+  // Canonical chain (mirror of backend/src/lib/finding-package.ts): software >
+  // non-blank pkg/package > OS/EOL label > priorEvidence > scan target. The old
+  // `e.pkg ?? ...` let a trivy pkg:"" render as a literally BLANK cell.
+  return pkgCell(f, f?.device ? { os: f.device.os, osBuild: f.device.osBuild } : undefined);
 }
 
 // Evidence matched by alias rather than exact package evidence — a weak
@@ -166,7 +152,7 @@ function buildTree(list: any[], nameById: Record<string, string>): RowNode[] {
         count: members.length,
         maxRisk: Math.max(...risks),
         kev: members.some((m: any) => !!m.vulnerability?.kev),
-        openCount: members.filter((m: any) => !["verified", "verified_fixed", "dismissed"].includes(String(m.status || ""))).length,
+        openCount: members.filter((m: any) => !["verified", "verified_fixed", "dismissed", "false_positive", "risk_accepted"].includes(String(m.status || ""))).length,
       },
       finding: null,
       children: members.map((m: any) => ({ id: String(m.id), group: null, finding: m, children: [] as RowNode[] })),
@@ -350,6 +336,10 @@ export default function FindingsPage() {
   const [triageReason, setTriageReason] = useState("");
   const [triageMsg, setTriageMsg] = useState("");
   const [triageLoading, setTriageLoading] = useState(false);
+  // Sibling package-level decision affordance (round-5 B1): triaging one
+  // proven-FP CVE of a package usually applies to its siblings - the backend
+  // returns them so we can offer one-click inheritance instead of re-flagging.
+  const [triageSiblings, setTriageSiblings] = useState<any[]>([]);
   const [fetchError, setFetchError] = useState("");
 
   const canTriage = can("triage");
@@ -527,7 +517,8 @@ export default function FindingsPage() {
           action,
           params: {
             ...(isKb || isOsFinding ? { kb } : {}),
-            pkg: (lang && lang.action !== "pkg_update" ? lang.pkg : "") || f.evidenceJson?.software?.name || f.evidenceJson?.pkg || f.vulnerability?.cveId,
+            ...(lang && (lang as any).purge ? { purge: true } : {}),
+            pkg: (lang && lang.action !== "pkg_update" ? lang.pkg : "") || derivePackageForAction(f.evidenceJson) || f.vulnerability?.cveId,
             targetVersion: lang && lang.action !== "pkg_update" ? (lang.targetVersion || "latest") : (f.vulnerability?.fixedVersion || "latest"),
             cve: f.vulnerability?.cveId,
           },
@@ -556,7 +547,7 @@ export default function FindingsPage() {
           headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}), "Idempotency-Key": idem },
           body: JSON.stringify({
             deviceId: f.deviceId, findingId: f.id, action: "patch_install",
-            params: { kb, pkg: f.evidenceJson?.software?.name || f.evidenceJson?.pkg || f.vulnerability?.cveId, targetVersion: f.vulnerability?.fixedVersion || "latest", cve: f.vulnerability?.cveId },
+            params: { kb, pkg: derivePackageForAction(f.evidenceJson) || f.vulnerability?.cveId, targetVersion: f.vulnerability?.fixedVersion || "latest", cve: f.vulnerability?.cveId },
           }),
         });
         const j = await res.json().catch(() => ({}));
@@ -608,7 +599,7 @@ export default function FindingsPage() {
       // the wire like every other tab.
       params.set("status", stNorm === "verified" ? "verified" : filters.status);
     }
-    if (stNorm === "dismissed") params.set("includeDismissed", "true");
+    if (["dismissed", "false_positive", "risk_accepted"].includes(stNorm)) params.set("includeDismissed", "true");
     // sorting (server-side; default KEV-first when unset)
     if (sortDescriptor) {
       const col = String(sortDescriptor.column);
@@ -909,13 +900,43 @@ export default function FindingsPage() {
     bulkTriage("dismiss", reason);
   }
 
+  // Bulk findings -> tasks (GAP3): one call creates pending_approval tasks
+  // for every actionable selection row; OS-level/package-less rows come back
+  // in skipped[] with the server's reason.
+  async function bulkRemediate() {
+    const ids = [...checked].map(String).filter((i) => !i.startsWith("pkg:"));
+    if (!ids.length) return;
+    setBulkBusy(true);
+    try {
+      const t = localStorage.getItem("vmr_token");
+      const res = await fetch(`${API}/remediations/bulk-create`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) },
+        body: JSON.stringify({ findingIds: ids }),
+      });
+      const j = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setRemMsg(`Bulk remediation failed${typeof j.error === "string" ? `: ${j.error.slice(0, 80)}` : ` (error ${res.status})`}.`);
+      } else {
+        const sk = (j.skipped || []).length;
+        setRemMsg(j.created?.length
+          ? `${j.created.length} task${j.created.length === 1 ? "" : "s"} queued for approval${sk ? ` — ${sk} skipped (first reason: ${String(j.skipped[0]?.reason || "").slice(0, 60)})` : ""}.`
+          : `Nothing to queue (${sk} skipped — see remediation flows for OS-level findings).`);
+        setChecked(new Set());
+        void ensurePage(page, true);
+      }
+    } catch { setRemMsg("Network error — couldn't reach the API (is backend on :3001?)"); }
+    setBulkBusy(false);
+    setTimeout(() => setRemMsg(""), 8000);
+  }
+
   async function handleTriage() {
     if (!triageTarget) return;
-    if (triageStatus === "dismissed" && triageReason.trim().length < 5) {
-      setTriageMsg("Please give a reason of at least 5 characters to dismiss this finding.");
+    if ((triageStatus === "dismissed" || triageStatus === "risk_accepted") && triageReason.trim().length < 5) {
+      setTriageMsg(triageStatus === "dismissed" ? "Please give a reason of at least 5 characters to dismiss this finding." : "Please give a justification of at least 5 characters to accept this risk.");
       return;
     }
-    if (triageStatus === "dismissed" && !can("approve")) {
+    if ((triageStatus === "dismissed" || triageStatus === "risk_accepted") && !can("approve")) {
       setTriageMsg("Dismissing findings requires the Operator role or higher.");
       return;
     }
@@ -936,16 +957,47 @@ export default function FindingsPage() {
       if (!res.ok) {
         setTriageMsg(typeof j.error === "string" ? j.error : `Couldn't save the triage status (error ${res.status}).`);
       } else {
-        setTriageMsg(`Finding marked as ${triageStatus === "dismissed" ? "dismissed" : triageStatus}.`);
-        setTriageTarget(null);
-        setTriageReason("");
-        void ensurePage(page, true);
-        setTimeout(() => setTriageMsg(""), 3000);
+        const sibs = Array.isArray(j.siblings) ? j.siblings : [];
+        if (sibs.length && ["dismissed", "false_positive", "risk_accepted"].includes(triageStatus)) {
+          setTriageSiblings(sibs);
+          setTriageMsg(`Finding marked. This package has ${sibs.length} more open finding${sibs.length === 1 ? "" : "s"} on this device - apply the same decision to all?`);
+          void ensurePage(page, true);
+        } else {
+          setTriageMsg(`Finding marked as ${triageStatus === "dismissed" ? "dismissed" : triageStatus}.`);
+          setTriageTarget(null);
+          setTriageReason("");
+          void ensurePage(page, true);
+          setTimeout(() => setTriageMsg(""), 3000);
+        }
       }
     } catch {
       setTriageMsg("Network error — cannot reach API (is backend on :3001?)");
     } finally {
       setTriageLoading(false);
+    }
+  }
+
+  async function applyTriageToSiblings() {
+    if (!triageSiblings.length) return;
+    setTriageLoading(true);
+    try {
+      const t = localStorage.getItem("vmr_token");
+      const res = await fetch(`${API}/findings/bulk`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) },
+        body: JSON.stringify({ ids: triageSiblings.map((s: any) => s.id), action: triageStatus === "dismissed" ? "dismiss" : triageStatus, reason: triageReason || "inherited package-level operator decision" }),
+      });
+      const j = await res.json().catch(() => ({}));
+      if (!res.ok) setTriageMsg(typeof j.error === "string" ? j.error : `Couldn't apply the package decision (error ${res.status}).`);
+      else setTriageMsg(`Package decision applied to ${j.ok}/${triageSiblings.length} sibling finding${triageSiblings.length === 1 ? "" : "s"}.`);
+    } catch {
+      setTriageMsg("Network error — cannot reach API (is backend on :3001?)");
+    } finally {
+      setTriageSiblings([]);
+      setTriageTarget(null);
+      setTriageLoading(false);
+      void ensurePage(page, true);
+      setTimeout(() => setTriageMsg(""), 5000);
     }
   }
 
@@ -956,7 +1008,7 @@ export default function FindingsPage() {
   const selDesc = selected ? (selected.description || selected.vulnerability?.description || "—") : "";
   const selHostname = selected ? (selected.hostname || selected.device?.hostname || deviceNameById[String(selected.deviceId)] || (selected.deviceId ? String(selected.deviceId).slice(-8) : "—")) : "—";
   const selSw = selected?.evidenceJson?.software || null;
-  const selSwName = selSw?.name || selected?.evidenceJson?.pkg || selected?.evidenceJson?.package || "—";
+  const selSwName = deriveFindingPackage(selected?.evidenceJson, selected?.device ? { os: selected.device.os, osBuild: selected.device.osBuild } : undefined) || "—";
   const selSwVersion = selSw?.version || selected?.evidenceJson?.version || "—";
   const selSwInstalled = selSw?.installed || selSwVersion;
   const selSwFixed = selSw?.fixed || selSw?.fixedVersion || selected?.vulnerability?.fixedVersion || "—";
@@ -980,6 +1032,7 @@ export default function FindingsPage() {
     : "";
 
   function openTriageFor(f: any) {
+    setTriageSiblings([]);
     setTriageTarget(f);
     setTriageStatus(f.status === "dismissed" ? "open" : "dismissed");
     setTriageReason(f.dismissedReason || "");
@@ -1191,7 +1244,7 @@ export default function FindingsPage() {
               >
                 <Tabs.ListContainer>
                   <Tabs.List aria-label="Status">
-                      {["All", "open", "triaged", "dismissed", "verified", "failed"].map(tab => (
+                      {["All", "open", "triaged", "in_progress", "dismissed", "false_positive", "risk_accepted", "verified", "failed"].map(tab => (
                         <Tabs.Tab key={tab} id={tab} className="capitalize mono text-xs whitespace-nowrap">
                           {humanStatus(tab)}
                           <Tabs.Indicator />
@@ -1286,10 +1339,13 @@ export default function FindingsPage() {
                   <span className="mono text-2xs text-text-primary font-medium">{checked.size} selected</span>
                   <ButtonGroup>
                     {can("approve") ? (
-                      <Button variant="secondary" size="sm" onPress={() => { setBulkReason(""); setBulkDismissOpen(true); }}><EyeOff size={14} className="shrink-0" />Dismiss</Button>
+                      <>
+                        <Button variant="secondary" size="sm" isPending={bulkBusy} onPress={bulkRemediate}><Wrench size={14} className="shrink-0" />Remediate</Button>
+                        <Button variant="secondary" size="sm" onPress={() => { setBulkReason(""); setBulkDismissOpen(true); }}><EyeOff size={14} className="shrink-0" />Dismiss</Button>
+                      </>
                     ) : (
                       <Tooltip>
-                        <Tooltip.Trigger><span className="inline-flex opacity-50"><Button variant="secondary" size="sm" isDisabled><EyeOff size={14} className="shrink-0" />Dismiss</Button></span></Tooltip.Trigger>
+                        <Tooltip.Trigger aria-label="Bulk dismiss"><span className="inline-flex opacity-50"><Button variant="secondary" size="sm" isDisabled><EyeOff size={14} className="shrink-0" />Dismiss</Button></span></Tooltip.Trigger>
                         <Tooltip.Content>Requires Operator role to dismiss</Tooltip.Content>
                       </Tooltip>
                     )}
@@ -1520,12 +1576,12 @@ export default function FindingsPage() {
                                 <span className="mono text-2xs text-text-muted">—</span>
                               )}
                             </Table.Cell>
-                            <Table.Cell><Chip color={f.status === "verified" || f.status === "verified_fixed" ? "success" : f.status === "failed" ? "danger" : "default"} variant="soft" size="sm">{humanStatus(f.status)}</Chip></Table.Cell>
+                            <Table.Cell><Chip color={findingChipColor(f.status)} variant="soft" size="sm">{humanStatus(f.status)}</Chip></Table.Cell>
                             <Table.Cell className="sticky right-0">
                               <div className="flex items-center gap-1">
                                 {canTriage ? (
                                   <Tooltip>
-                                    <Tooltip.Trigger><span className="inline-flex"><Button isIconOnly variant="ghost" size="sm" aria-label="Triage" onPress={() => { setTriageTarget(f); setTriageStatus(f.status === "dismissed" ? "open" : "dismissed"); setTriageReason(f.dismissedReason || ""); }}>
+                                    <Tooltip.Trigger aria-label="Triage finding"><span className="inline-flex"><Button isIconOnly variant="ghost" size="sm" aria-label="Triage" onPress={() => { setTriageSiblings([]); setTriageTarget(f); setTriageStatus(f.status === "dismissed" ? "open" : "dismissed"); setTriageReason(f.dismissedReason || ""); }}>
                                       <Tag size={14} />
                                     </Button></span></Tooltip.Trigger>
                                     <Tooltip.Content>Triage</Tooltip.Content>
@@ -1641,7 +1697,7 @@ export default function FindingsPage() {
                 )}
               </div>
               <div>
-                {selected && <Chip color={selected.status === "verified" || selected.status === "verified_fixed" ? "success" : selected.status === "failed" ? "danger" : "default"} variant="soft" size="sm">{humanStatus(selected.status)}</Chip>}
+                {selected && <Chip color={findingChipColor(selected.status)} variant="soft" size="sm">{humanStatus(selected.status)}</Chip>}
               </div>
               <div className="mono text-xs">
                 <span className="text-text-muted">Device: </span>
@@ -1714,7 +1770,7 @@ export default function FindingsPage() {
                     linkedTasks.map((lt: any) => (
                       <div key={String(lt.id)} className="flex items-center gap-2 mono text-2xs flex-wrap">
                         <Link href="/remediations" className="text-accent hover:underline">…{String(lt.id).slice(-8)}</Link>
-                        <Chip color={lt.status === "verified" || lt.status === "verified_fixed" ? "success" : lt.status === "failed" ? "danger" : "default"} variant="soft" size="sm">{humanStatus(lt.status)}</Chip>
+                        <Chip color={findingChipColor(lt.status)} variant="soft" size="sm">{humanStatus(lt.status)}</Chip>
                         <span className="text-text-secondary">{humanAction(lt.action)}</span>
                         <span className="text-text-muted">{lt.updatedAt ? new Date(lt.updatedAt).toLocaleString() : ""}</span>
                       </div>
@@ -1775,7 +1831,7 @@ export default function FindingsPage() {
         </Drawer.Backdrop>
 
         {/* Triage modal */}
-        <Modal.Backdrop isOpen={!!triageTarget} onOpenChange={(open) => { if (!open) setTriageTarget(null); }}>
+        <Modal.Backdrop isOpen={!!triageTarget} onOpenChange={(open) => { if (!open) { setTriageSiblings([]); setTriageTarget(null); } }}>
           <Modal.Container>
             <Modal.Dialog aria-label="Triage finding" className="sm:max-w-md">
               <Modal.CloseTrigger />
@@ -1793,18 +1849,20 @@ export default function FindingsPage() {
                   <Select.Popover>
                     <ListBox>
                       <ListBox.Item id="triaged" textValue="triaged">Triaged<ListBox.ItemIndicator /></ListBox.Item>
+                      <ListBox.Item id="false_positive" textValue="false_positive">False positive (Analyst+)<ListBox.ItemIndicator /></ListBox.Item>
+                      <ListBox.Item id="risk_accepted" textValue="risk_accepted">Risk accepted (Operator+)<ListBox.ItemIndicator /></ListBox.Item>
                       <ListBox.Item id="dismissed" textValue="dismissed">Dismissed<ListBox.ItemIndicator /></ListBox.Item>
                       <ListBox.Item id="open" textValue="open">Open<ListBox.ItemIndicator /></ListBox.Item>
                       <ListBox.Item id="verified" textValue="verified">Verified<ListBox.ItemIndicator /></ListBox.Item>
                     </ListBox>
                   </Select.Popover>
                 </Select>
-                {triageStatus === "dismissed" && (
+                {(triageStatus === "dismissed" || triageStatus === "risk_accepted") && (
                   <TextField value={triageReason} onChange={setTriageReason}>
-                    <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Dismissed reason *</Label>
+                    <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">{triageStatus === "dismissed" ? "Dismissed reason *" : "Justification *"}</Label>
                     <TextArea
                       rows={3}
-                      placeholder="false positive per vendor — required"
+                      placeholder={triageStatus === "dismissed" ? "false positive per vendor - required" : "compensating control / acceptance rationale - required"}
                       className="mono text-xs"
                     />
                     <div className="mono text-2xs text-text-muted mt-1">{triageReason.trim().length}/5 min</div>
@@ -1818,12 +1876,24 @@ export default function FindingsPage() {
                     </Alert.Content>
                   </Alert>
                 )}
+                {triageSiblings.length > 0 && (
+                  <div className="rounded-lg border border-accent/40 bg-accent-soft/20 p-2.5 space-y-2">
+                    <div className="text-xs text-text-secondary leading-relaxed">
+                      <span className="font-medium text-text-primary">Package-level decision?</span> {triageSiblings.length} more open finding{triageSiblings.length === 1 ? "" : "s"} on this device share the same package
+                      {triageSiblings.slice(0, 3).map((s: any) => ` ${s.cve}`).join(",")}{triageSiblings.length > 3 ? ` +${triageSiblings.length - 3} more` : ""}. Each new CVE on a proven-FP package re-flags it - applying the same decision now saves analyst time.
+                    </div>
+                    <div className="flex gap-2">
+                      <Button size="sm" variant="primary" isPending={triageLoading} onPress={applyTriageToSiblings}>Apply to all {triageSiblings.length}</Button>
+                      <Button size="sm" variant="ghost" onPress={() => { setTriageSiblings([]); setTriageTarget(null); setTriageReason(""); }}>Keep this one only</Button>
+                    </div>
+                  </div>
+                )}
                 <div className="mono text-2xs text-text-muted">Audit: finding.triage will be written with hash-chain</div>
               </Modal.Body>
               <Modal.Footer>
-                <Button variant="secondary" size="sm" onPress={() => setTriageTarget(null)}>Cancel</Button>
-                <Button variant="primary" size="sm" isPending={triageLoading} isDisabled={triageStatus === "dismissed" && triageReason.trim().length < 5} onPress={handleTriage}>
-                  {triageLoading ? <span className="inline-flex items-center gap-1.5"><Spinner color="current" size="sm" />Confirm</span> : <><Check size={14} className="shrink-0" />Confirm</>}
+                <Button variant="secondary" size="sm" onPress={() => { setTriageSiblings([]); setTriageTarget(null); }}>Cancel</Button>
+                <Button variant="primary" size="sm" isPending={triageLoading} isDisabled={["dismissed", "risk_accepted"].includes(triageStatus) && triageReason.trim().length < 5} onPress={triageSiblings.length > 0 ? applyTriageToSiblings : handleTriage}>
+                  {triageLoading ? <span className="inline-flex items-center gap-1.5"><Spinner color="current" size="sm" />{triageSiblings.length > 0 ? "Applying" : "Confirm"}</span> : <><Check size={14} className="shrink-0" />{triageSiblings.length > 0 ? "Apply to siblings" : "Confirm"}</>}
                 </Button>
               </Modal.Footer>
             </Modal.Dialog>

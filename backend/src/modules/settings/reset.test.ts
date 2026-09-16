@@ -1,4 +1,6 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, afterAll } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
 import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import { app } from '../../main.js';
@@ -13,6 +15,45 @@ function bearer(role: string) {
 
 const rand = () => Math.random().toString(36).slice(2, 8);
 const isSqlite = () => (process.env.DATABASE_URL || '').startsWith('file:');
+
+// R6-5: DESTRUCTIVE wipe gating. vitest workers get DATABASE_URL=file:./test.db
+// (global-setup copies dev.db per run; each test FILE is its own process), so
+// running the reset there can never touch the real dev DB. We still snapshot
+// test.db before the wipe and restore it in afterAll (after disconnect) so the
+// later files see the copied fleet. VMR_TEST_DESTRUCTIVE=1 against any other
+// DB stays an explicit operator-driven live proof with no restore.
+const dbUrl = String(process.env.DATABASE_URL || '');
+const isolatedTestDb = /(^|[\\/])test\.db(\?.*)?$/.test(dbUrl);
+const destructive = process.env.VMR_TEST_DESTRUCTIVE === '1' || isolatedTestDb;
+const itDestructive = destructive ? it : it.skip;
+const PRISMA_DIR = 'prisma';
+let snapDir: string | null = null;
+function snapshotTestDb() {
+  if (!isolatedTestDb || !fs.existsSync(path.join(PRISMA_DIR, 'test.db'))) return;
+  snapDir = path.join(PRISMA_DIR, 'test.db.r6snap');
+  fs.rmSync(snapDir, { recursive: true, force: true });
+  fs.mkdirSync(snapDir, { recursive: true });
+  for (const f of ['test.db', 'test.db-wal', 'test.db-shm']) {
+    if (fs.existsSync(path.join(PRISMA_DIR, f))) fs.copyFileSync(path.join(PRISMA_DIR, f), path.join(snapDir, f));
+  }
+}
+function restoreTestDb() {
+  if (!snapDir || !fs.existsSync(snapDir)) return;
+  // QA F5.1: Windows can briefly hold file handles past $disconnect (engine
+  // shutdown races). Retry the whole restore instead of cascading a wiped
+  // test.db into every later file.
+  const attempt = () => {
+    for (const f of ['test.db-wal', 'test.db-shm']) { try { if (fs.existsSync(path.join(PRISMA_DIR, f)) && !fs.existsSync(path.join(snapDir!, f))) fs.rmSync(path.join(PRISMA_DIR, f), { force: true }); } catch {} }
+    for (const f of fs.readdirSync(snapDir!)) fs.copyFileSync(path.join(snapDir!, f), path.join(PRISMA_DIR, f));
+  };
+  let lastErr: unknown = null;
+  for (let i = 0; i < 6; i++) {
+    try { attempt(); lastErr = null; break; } catch (e) { lastErr = e; const t = Date.now(); while (Date.now() - t < 200) { /* spin */ } }
+  }
+  if (lastErr) throw lastErr;
+  fs.rmSync(snapDir, { recursive: true, force: true });
+  snapDir = null;
+}
 
 describe('settings danger-zone auth', () => {
   it('PUT/POST without token → 401', async () => {
@@ -45,11 +86,9 @@ describe('settings fleet reset', () => {
     expect(res.body.remediations).toBe(res.body.tasks);
   });
 
-  // DESTRUCTIVE: wipes EVERY device/finding/task/scan in the shared dev DB
-  // (including live enrolled agents). Gated behind VMR_TEST_DESTRUCTIVE=1.
-  // CI/full proof: VMR_TEST_DESTRUCTIVE=1 npx vitest run src/modules/settings/reset.test.ts
-  const itDestructive = process.env.VMR_TEST_DESTRUCTIVE === '1' ? it : it.skip;
+  // DESTRUCTIVE: see gate + snapshot/restore helpers at module top (R6-5).
   itDestructive('SuperAdmin reset wipes canary fleet data but preserves users, policies and audit chain', async () => {
+    snapshotTestDb();
     const dbOk = await isDbAvailable();
     const tag = rand();
     let deviceId: string | null = null;
@@ -164,4 +203,12 @@ describe('settings fleet reset', () => {
       }
     }
   }, 20000);
+});
+
+afterAll(async () => {
+  // R6-5: drop the worker's connection first (Windows file locks), then roll
+  // the isolated test.db back so the NEXT test file's fresh process sees the
+  // copied fleet again.
+  try { await prisma.$disconnect(); } catch {}
+  restoreTestDb();
 });

@@ -60,6 +60,16 @@ export function humanStatus(s: string): string {
   return titleCase(String(s).replace(/_/g, " "));
 }
 
+/** Chip color for FINDING statuses (shared by findings table, detail, device page). */
+export function findingChipColor(s: string): "success" | "danger" | "warning" | "default" {
+  switch (String(s)) {
+    case "verified": case "verified_fixed": return "success";
+    case "failed": return "danger";
+    case "remediation_approved": case "in_progress": return "warning";
+    default: return "default"; // open/triaged/dismissed/false_positive/risk_accepted
+  }
+}
+
 /** "remediation.approved" → "Remediation approved" (generic: . and _ become spaces). */
 export function humanAuditAction(a: string): string {
   if (a == null) return "—";
@@ -118,14 +128,32 @@ export function prettyOs(family: string | null | undefined, os: string | null | 
 /**
  * Pick the remediation action for a finding from its evidence shape.
  * Trivy language-package evidence (target "Python"/site-packages, or an npm
- * target) routes to the language package managers; everything else keeps the
- * OS package manager. Returns action + safe pkg/targetVersion (first fixed
- * version only — trivy fixed lists like "2.0.6, 1.26.17" are not installable
- * as-is, and "None" means no pinned fix known).
+ * target) routes to the language package managers; VERSION-NAMED kernel
+ * packages (round-6: linux-headers-5.15.0-46-generic) route to
+ * software_remove+purge - apt cannot upgrade a version-pinned package, the
+ * superseded one must be REMOVED. Everything else keeps the OS manager.
+ * Returns action + safe pkg/targetVersion (first fixed version only - trivy
+ * fixed lists like "2.0.6, 1.26.17" are not installable as-is, and "None"
+ * means no pinned fix known).
  */
-export function pickRemediationAction(f: any): { action: "pip_update" | "npm_update" | "pkg_update"; pkg: string; targetVersion: string } {  const ev: any = f?.evidenceJson || {};
+export function isKernelPinnedName(pkg: string): boolean {
+  const s = String(pkg || "");
+  if (!s.startsWith("linux-")) return false;
+  // QA F7.2 mirror: HWE split names ("linux-hwe-5.15-headers-5.15.0-46").
+  let rest = s.slice(6);
+  const hm = /^hwe-\d+\.\d+-(.*)$/.exec(rest);
+  if (hm) rest = hm[1];
+  return ["headers-", "image-", "modules-extra-", "modules-"].some(
+    (fam) => rest.startsWith(fam) && rest.length > fam.length && rest[fam.length] >= "0" && rest[fam.length] <= "9",
+  );
+}
+
+export function pickRemediationAction(f: any): { action: "pip_update" | "npm_update" | "pkg_update" | "software_remove"; pkg: string; targetVersion: string; purge?: boolean } {  const ev: any = f?.evidenceJson || {};
   const target = String(ev.target || "");
-  const pkg = String(ev.software?.name || ev.pkg || "");
+  // Real package names only (a pip/npm pkg param must never be an OS label):
+  // software > pkg > package > priorEvidence of a resolved row.
+  const pkg = String(ev.software?.name || ev.pkg || ev.package || ev.priorEvidence?.software?.name || ev.priorEvidence?.pkg || "");
+  if (isKernelPinnedName(pkg)) return { action: "software_remove", pkg, targetVersion: "latest", purge: true };
   const rawFixed = String(f?.vulnerability?.fixedVersion || "latest");
   const firstFixed = (rawFixed.split(",")[0] || "").trim() || "latest";
   const pinned = /^none$/i.test(firstFixed) ? "latest" : firstFixed;

@@ -74,6 +74,22 @@ function saveColWidths(widths: ReadonlyMap<unknown, unknown>) {
   } catch {}
 }
 
+// Inventory staleness uses ONLY already-returned fields (heartbeatAgeSeconds,
+// lastHeartbeat, lastSeen). Stale when heartbeat > 120s or last contact > 5 min.
+function staleMessageFor(d: any): string | null {
+  const hbAge = typeof d?.heartbeatAgeSeconds === "number" && Number.isFinite(d.heartbeatAgeSeconds)
+    ? d.heartbeatAgeSeconds
+    : null;
+  if (hbAge != null && hbAge > 120) return `Inventory stale - last heartbeat ${hbAge}s ago, rescan`;
+  const last = d?.lastHeartbeat || d?.lastSeen || null;
+  const t = last ? new Date(last).getTime() : NaN;
+  if (Number.isFinite(t) && Date.now() - t > 5 * 60 * 1000) {
+    const secs = Math.round((Date.now() - t) / 1000);
+    return `Inventory stale - last heartbeat ${secs}s ago, rescan`;
+  }
+  return null;
+}
+
 // Numeric/date-aware cell comparator: numbers numerically, ISO dates by time,
 // everything else with localeCompare.
 function compareCells(a: unknown, b: unknown): number {
@@ -270,7 +286,7 @@ export default function DevicesPage() {
         ) : devices.length === 0 && !hasFilters ? (
           <Card><EmptyState icon="M9 3v2m6-2v2M9 19v2m6-2v2M5 9H3m2 6H3m18-6h-2m-2 6h2M7 19h10a2 2 0 002-2V7a2 2 0 00-2-2H7a2 2 0 00-2 2v10a2 2 0 002 2zM9 9h6v6H9z"
             title="No devices" description="Install the VMR agent on your hosts. Use the enrollment wizard on the dashboard to get started."
-            action={<Link href="/"><Button variant="primary">Go to enrollment wizard</Button></Link>} /></Card>
+            action={<Button variant="primary" onPress={() => setShowEnroll(true)}>Go to enrollment wizard</Button>} /></Card>
         ) : (
           <>
           <Card padding="p-3"
@@ -358,6 +374,15 @@ export default function DevicesPage() {
                             {d.provisionHealth && (
                               <Tooltip><Tooltip.Trigger><Chip color="warning" variant="soft" size="sm">Mgr {d.provisionHealth.kind} failing</Chip></Tooltip.Trigger><Tooltip.Content>Manager provisioning failed {d.provisionHealth.consecutiveFailures}x on this host (manager.provision_failed)</Tooltip.Content></Tooltip>
                             )}
+                            {d.pendingReboot?.flag && (
+                              <Tooltip><Tooltip.Trigger><Chip color="warning" variant="soft" size="sm">Reboot pending</Chip></Tooltip.Trigger><Tooltip.Content>A remediation needs a reboot to take effect{d.pendingReboot.since ? ` (since ${new Date(d.pendingReboot.since).toLocaleString()})` : ''} - open the device and use Reboot.</Tooltip.Content></Tooltip>
+                            )}
+                            {(() => {
+                              const stale = staleMessageFor(d);
+                              return stale ? (
+                                <Tooltip><Tooltip.Trigger><span className="inline-flex"><Chip color="warning" variant="soft" size="sm" className="whitespace-nowrap">Stale - rescan</Chip></span></Tooltip.Trigger><Tooltip.Content>{stale}</Tooltip.Content></Tooltip>
+                              ) : null;
+                            })()}
                           </div>
                         </Table.Cell>
                         <Table.Cell><Link href={`/devices/${d.id}`} className="text-accent hover:underline mono font-medium whitespace-nowrap">{d.hostname}</Link></Table.Cell>

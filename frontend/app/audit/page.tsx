@@ -316,7 +316,7 @@ export default function AuditPage() {
             </SearchField.Group>
           </SearchField>
           <div className="date-field-col">
-            <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">From</label>
+            <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">From</Label>
             <DatePicker aria-label="From" className="w-full"
               value={dateFrom ? parseDate(dateFrom) : null}
               onChange={(v) => { setDateFrom(v ? v.toString() : ""); setPage(1); }}>
@@ -333,7 +333,7 @@ export default function AuditPage() {
             </DatePicker>
           </div>
           <div className="date-field-col">
-            <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">To</label>
+            <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">To</Label>
             <DatePicker aria-label="To" className="w-full"
               value={dateTo ? parseDate(dateTo) : null}
               onChange={(v) => { setDateTo(v ? v.toString() : ""); setPage(1); }}>

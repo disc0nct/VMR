@@ -1,0 +1,165 @@
+// scan_freq policy scheduler (GAP8, production readiness 2026-09-15).
+//
+// Policies of type scan_freq ({ group, cron, timezone, criticality? }) are now
+// REAL: every tick we compute the most recent cron occurrence and request a
+// scan for each in-scope device whose LAST completed scan is older than that
+// occurrence (or never scanned). One in-flight (requested/running) scan per
+// device caps the queue; the agent delivers its own inventory via heartbeat
+// pickup of 'requested' scans (collectCommands), and scan-watchdog already
+// guards the stuck ones.
+//
+// criticality (optional): minimum device criticality in scope (seeded
+// 'Critical daily' = 4 => only tier-4 hosts get that cadence). group '*' or
+// omitted = all groups.
+import { prisma, isDbAvailable } from '../lib/prisma.js';
+
+const DAY = 86400000;
+const WD_MAP: Record<string, number> = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+
+/**
+ * Most recent occurrence (as UTC epoch) of a daily/weekly "m h * * dow"
+ * cron at or before `now`, honoring the policy timezone. A '*' in the
+ * minute/hour field normalizes to 0 => "daily at 00:00 tz" semantics -
+ * deliberately NOT every-minute: a scan_freq must never drive an infinite
+ * scan loop against a live fleet. Closed-form per-day search (<=50 Intl
+ * evaluations), never the minute-stepping brute force from window.ts.
+ */
+export function prevCronOccurrence(cron: string, timezone: string, now: Date): Date | null {
+  const parts = String(cron || '').trim().split(/\s+/);
+  if (parts.length !== 5) return null;
+  const [mS, hS, domS, monS, dS] = parts;
+  if (domS !== '*' || monS !== '*') return null; // only daily/weekly shapes
+  const minute = mS === '*' ? 0 : parseInt(mS, 10);
+  const hour = hS === '*' ? 0 : parseInt(hS, 10);
+  // dow: '*', single, comma list ('1,3,5'), range ('1-5'), 7=Sunday.
+  let dowSet: Set<number> | null = null;
+  if (dS !== '*') {
+    dowSet = new Set<number>();
+    for (const tok of String(dS).split(',')) {
+      const rng = tok.split('-');
+      if (rng.length === 2) {
+        let a = parseInt(rng[0], 10); let b = parseInt(rng[1], 10);
+        if (!Number.isFinite(a) || !Number.isFinite(b)) return null;
+        if (a === 7) a = 0; if (b === 7) b = 0;
+        for (let d = a; d <= b; d++) if (d >= 0 && d <= 6) dowSet.add(d);
+        if (!dowSet.size) return null;
+      } else {
+        const single = parseInt(tok, 10);
+        if (!Number.isFinite(single) || single < 0 || single > 7) return null;
+        dowSet.add(single === 7 ? 0 : single);
+      }
+    }
+  }
+  if (!Number.isFinite(minute) || minute < 0 || minute > 59) return null;
+  if (!Number.isFinite(hour) || hour < 0 || hour > 23) return null;
+  const tz = timezone || 'UTC';
+  let fmt: Intl.DateTimeFormat;
+  try {
+    fmt = new Intl.DateTimeFormat('en-US', { timeZone: tz, weekday: 'short', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
+  } catch { fmt = new Intl.DateTimeFormat('en-US', { timeZone: 'UTC', weekday: 'short', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }); }
+  const zoned = (d: Date) => { const m: Record<string, string> = {}; for (const p of fmt.formatToParts(d)) m[p.type] = p.value; return m; };
+  for (let back = 0; back < 50; back++) {
+    const probe = zoned(new Date(now.getTime() - back * DAY));
+    const y = parseInt(probe.year, 10), mo = parseInt(probe.month, 10), dnum = parseInt(probe.day, 10);
+    if (!Number.isFinite(y) || !Number.isFinite(mo) || !Number.isFinite(dnum)) continue;
+    if (dowSet && !dowSet.has(WD_MAP[probe.weekday] ?? -1)) continue;
+    // wall-clock occurrence for this local date, expressed as UTC epoch:
+    // Date.UTC(y,mo,d,h,m) is the naive guess; correct once by the tz offset
+    // observed at that instant (single-pass; DST edges shift <=1h, acceptable
+    // for a scan window).
+    const naive = Date.UTC(y, mo - 1, dnum, hour, minute);
+    const wall = zoned(new Date(naive));
+    const wH = parseInt(wall.hour === '24' ? '0' : wall.hour, 10);
+    const wallMs = Date.UTC(parseInt(wall.year, 10), parseInt(wall.month, 10) - 1, parseInt(wall.day, 10), wH, parseInt(wall.minute, 10));
+    const offset = wallMs - naive; // tz shift (negative east of UTC)
+    const occ = new Date(naive - offset);
+    if (occ.getTime() <= now.getTime()) return occ;
+  }
+  return null;
+}
+
+export interface ScanSchedOutcome { policies: number; requested: number; skippedInflight: number }
+
+export async function scheduleScansByPolicy(now: Date = new Date()): Promise<ScanSchedOutcome> {
+  const out: ScanSchedOutcome = { policies: 0, requested: 0, skippedInflight: 0 };
+  const policyCovered = new Set<string>();
+  if (!(await isDbAvailable())) return out;
+  let pols: any[] = [];
+  try {
+    pols = await prisma.policy.findMany({ where: { type: 'scan_freq', enabled: true } });
+  } catch { return out; }
+  for (const p of pols) {
+    out.policies++;
+    let cfg: any = {};
+    try { cfg = typeof p.configJson === 'string' ? JSON.parse(p.configJson) : (p.configJson || {}); } catch { continue; }
+    if (!cfg?.cron) continue;
+    const anchor = prevCronOccurrence(String(cfg.cron), String(cfg.timezone || 'UTC'), now);
+    if (!anchor) continue; // unsupported/malformed cron shape (not daily/weekly) - skipped
+    const minCrit = Number.isFinite(Number(cfg.criticality)) && Number(cfg.criticality) > 0 ? Number(cfg.criticality) : 1;
+    const group = String(cfg.group || '*');
+    let devices: any[] = [];
+    try {
+      devices = await prisma.device.findMany({
+        // R6-4: a tenant's scan policy must only pull that tenant's devices.
+        where: { ...(group === '*' ? {} : { group }), criticality: { gte: minCrit }, ...(p.tenantId ? { tenantId: String(p.tenantId) } : {}) },
+        select: { id: true, hostname: true, group: true },
+        take: 500,
+      });
+    } catch { continue; }
+    for (const d of devices) policyCovered.add(d.id);
+    for (const d of devices) {
+      try {
+        const inflight = await prisma.scan.count({ where: { deviceId: d.id, status: { in: ['requested', 'running'] } } });
+        if (inflight > 0) { out.skippedInflight++; continue; }
+        const last: any = await prisma.scan.findFirst({ where: { deviceId: d.id, status: 'completed' }, orderBy: { finishedAt: 'desc' }, select: { finishedAt: true } });
+        if (last?.finishedAt && new Date(last.finishedAt).getTime() >= anchor.getTime()) continue; // already scanned since this tick
+        const scan: any = await prisma.scan.create({ data: { deviceId: d.id, policyId: p.id, status: 'requested' } as any });
+        out.requested++;
+        try {
+          const { appendAudit } = await import('../modules/audit/routes.js');
+          await appendAudit({ action: 'scan.scheduled', targetType: 'scan', targetId: scan?.id || d.id, afterJson: { deviceId: d.id, host: d.hostname, policyId: p.id, policy: p.name, cron: cfg.cron, anchor: anchor.toISOString() } });
+        } catch {}
+      } catch { /* per-device failure must not stop the sweep */ }
+    }
+  }
+  // Platform-level default cadence (Settings > Scan behavior): scan_frequency_hours
+  // covers devices NO scan_freq policy matched (default_scan_group scopes it).
+  // This makes those two settings keys REAL instead of stored theater.
+  try {
+    const s: any = await prisma.platformSetting.findUnique({ where: { key: 'scan_frequency_hours' } });
+    const hours = Number(s?.value || 0);
+    if (Number.isFinite(hours) && hours >= 1) {
+      const gs: any = await prisma.platformSetting.findUnique({ where: { key: 'default_scan_group' } });
+      const g = String(gs?.value || '*').trim() || '*';
+      const anchor = new Date(now.getTime() - hours * 3600000);
+      const devs: any[] = await prisma.device.findMany({
+        where: { ...(g === '*' || g.toLowerCase() === 'all' ? {} : { group: g }) },
+        select: { id: true, hostname: true },
+        take: 500,
+      });
+      for (const d of devs) {
+        if (policyCovered.has(d.id)) continue;
+        try {
+          const inflight = await prisma.scan.count({ where: { deviceId: d.id, status: { in: ['requested', 'running'] } } });
+          if (inflight > 0) { out.skippedInflight++; continue; }
+          const last: any = await prisma.scan.findFirst({ where: { deviceId: d.id, status: 'completed' }, orderBy: { finishedAt: 'desc' }, select: { finishedAt: true } });
+          if (last?.finishedAt && new Date(last.finishedAt).getTime() >= anchor.getTime()) continue;
+          await prisma.scan.create({ data: { deviceId: d.id, status: 'requested' } as any });
+          out.requested++;
+          try {
+            const { appendAudit } = await import('../modules/audit/routes.js');
+            await appendAudit({ action: 'scan.scheduled', targetType: 'scan', targetId: d.id, afterJson: { deviceId: d.id, host: d.hostname, reason: 'platform-default-cadence', hours } });
+          } catch {}
+        } catch { /* per-device failure is bounded */ }
+      }
+    }
+  } catch { /* settings unreadable: policy-only behavior */ }
+  return out;
+}
+
+// Self-scheduling (same test-guarded pattern as task-timeouts / auto-dispatch).
+if (process.env.NODE_ENV !== 'test') {
+  const run = () => scheduleScansByPolicy().catch((e) => console.warn('[scan-scheduler] sweep failed', String(e).slice(0, 200)));
+  setTimeout(run, 60 * 1000);
+  setInterval(run, 5 * 60 * 1000);
+}

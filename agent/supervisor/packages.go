@@ -149,3 +149,105 @@ func installMsiFromURL(msiURL string, params map[string]interface{}) (string, in
 	}
 	return out, code
 }
+
+// --- software_remove: MSI registry fallback (mirror-staged apps) ---
+//
+// choco/winget only manage what they installed; an app placed by the
+// mirrored-package path (or any MSI) is invisible to them but fully
+// described by the Add/Remove Programs registry. normalizeAppName +
+// pickMsiUninstallTarget are pure (unit-tested); msiUninstallByDisplayName
+// wires them to real processes.
+
+func normalizeAppName(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(s) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// appNameMatch: boundary-safe bidirectional prefix matching on normalized
+// app names. displayStartsWithName uses TOKEN boundaries (each consumed
+// token of the display name must be fully covered), so name 'sudo' never
+// matches display 'Sudoku 1.0' (token 'Sudoku' overshoots), while '7zip'
+// matches '7-Zip 22.01 (x64)' (tokens 7+Zip). The reverse direction (the
+// normalized display name is a full prefix of the requested name, e.g.
+// 'Notepad++' for 'notepadplusplus') needs no boundary: the display is
+// already complete.
+func appNameMatch(display, norm string) bool {
+	dn := normalizeAppName(display)
+	if dn == "" || norm == "" {
+		return false
+	}
+	if dn == norm {
+		return true
+	}
+	if strings.HasPrefix(norm, dn) {
+		return true
+	}
+	toks := regexp.MustCompile(`[^A-Za-z0-9]+`).Split(display, -1)
+	acc := ""
+	for _, tk := range toks {
+		acc += normalizeAppName(tk)
+		if acc == norm {
+			return true
+		}
+		if len(acc) > len(norm) {
+			return false
+		}
+	}
+	return false
+}
+
+// pickMsiUninstallTarget selects the best entry ("id\tdisplayName" lines from
+// the Uninstall registry) for a requested app name. Only WinInstaller GUID
+// keys qualify (they are safe argv for msiexec /x). Matching is boundary-safe
+// (see appNameMatch) with a >=4 normalized-char floor, so '7zip' hits
+// '7-Zip 22.01 (x64)' and 'notepadplusplus' hits 'Notepad++' while 'sudo'
+// never hits 'sudoku' and 'vlc' hits nothing. Shortest display wins.
+func pickMsiUninstallTarget(name string, lines []string) (string, bool) {
+	norm := normalizeAppName(name)
+	if len(norm) < 4 {
+		return "", false
+	}
+	guidRe := regexp.MustCompile(`^\{[0-9A-Fa-f][0-9A-Fa-f-]{4,}\}$`)
+	best, bestId := "", ""
+	for _, ln := range lines {
+		parts := strings.SplitN(strings.TrimSpace(ln), "\t", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		id, display := parts[0], parts[1]
+		if !guidRe.MatchString(id) {
+			continue
+		}
+		dn := normalizeAppName(display)
+		if len(dn) >= 4 && appNameMatch(display, norm) {
+			if best == "" || len(dn) < len(best) {
+				best, bestId = dn, id
+			}
+		}
+	}
+	return bestId, bestId != ""
+}
+
+func msiUninstallByDisplayName(name string) (string, int) {
+	ps := "Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'," +
+		"'HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*' -ErrorAction SilentlyContinue | " +
+		"ForEach-Object { if ($_.PSChildName -and $_.DisplayName) { Write-Output ($_.PSChildName + [char]9 + $_.DisplayName) } }"
+	out, code := runCmd(5*time.Minute, "powershell", "-NoProfile", "-Command", ps)
+	if code != 0 {
+		return "msi registry enumeration failed: " + out, 1
+	}
+	id, ok := pickMsiUninstallTarget(name, strings.Split(out, "\n"))
+	if !ok {
+		return "no MSI-tracked install found for " + name + " (managers and registry both missed)", 1
+	}
+	uout, ucode := runCmd(30*time.Minute, "msiexec", "/x", id, "/quiet", "/norestart")
+	if ucode == 0 || ucode == 3010 {
+		return uout + "\nmsiexec /x " + id + " uninstall ok", 0
+	}
+	return uout + "\nmsiexec /x " + id + " failed", ucode
+}

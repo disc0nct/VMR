@@ -6,7 +6,7 @@ import logo from "../../components/logo.png";
 import { useRouter, useSearchParams } from "next/navigation";
 import { ThemeToggle } from "../../components/theme-toggle";
 import { Button } from "../../components/ui";
-import { Alert, Card, Input, Label, TextField } from "@heroui/react";
+import { Alert, Card, Form, Input, Label, TextField } from "@heroui/react";
 import { notifyAuthChange, authHeaders, getToken } from "../../components/auth";
 import { API as api } from "../../components/api";
 
@@ -127,7 +127,7 @@ function LoginInner() {
             <div className="text-2xs text-text-muted mt-1">Vulnerability Management & Remediation · On-prem</div>
           </div>
 
-          <form onSubmit={submit}>
+          <Form onSubmit={submit}>
             <Card
               variant="transparent"
               className="bg-surface border border-[var(--border-default)] rounded-lg shadow-sm p-6 space-y-4"
@@ -160,7 +160,7 @@ function LoginInner() {
                 </Alert>
               )}
             </Card>
-          </form>
+          </Form>
 
           <div className="mt-4 text-center">
             <Link href="/" className="text-xs text-accent hover:underline">← Back to console</Link>

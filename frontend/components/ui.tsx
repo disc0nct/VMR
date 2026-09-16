@@ -5,8 +5,10 @@ import {
   Button as HeroButton,
   Card as HeroCard,
   Chip,
+  Meter as HeroMeter,
   Skeleton as HeroSkeleton,
   Spinner,
+  Typography,
   type ButtonProps,
 } from "@heroui/react";
 
@@ -28,8 +30,9 @@ const BTN_VARIANT_MAP: Record<BtnVariant, NonNullable<ButtonProps["variant"]>> =
 export function Button({ variant = "secondary", loading, disabled, title, className = "", children, ...props }:
   Omit<ButtonProps, "variant" | "isDisabled" | "isPending"> & { variant?: BtnVariant; loading?: boolean; className?: string; disabled?: boolean; title?: string }) {
   // Legacy native `title` support: HeroUI's RAC button has no title prop, so
-  // when one is provided we take over the underlying <button> element via the
-  // typed render prop and set it there (same DOM output as before).
+  // when one is provided we take over the underlying element via the
+  // documented render prop (which renders a <button> by design — this is
+  // HeroUI's own API, not a stock-component fallback).
   const render = title !== undefined
     ? (props: Parameters<NonNullable<ButtonProps["render"]>>[0]) => <button {...props} title={title} />
     : undefined;
@@ -133,16 +136,17 @@ export function riskColor(value: number): string {
   return `hsl(${Math.round(hue)}, 75%, 45%)`;
 }
 
-/* ── Meter: single fill bar (progress with dynamic color) ── */
+/* ── Meter: HeroUI Meter (keeps the dynamic risk color via Fill style) ── */
 export function Meter({ pct, color, trackColor, label }: {
   pct: number; color: string; trackColor?: string; label?: string;
 }) {
   const p = Math.max(0, Math.min(100, Number(pct) || 0));
   return (
-    <div className="h-1.5 rounded-full overflow-hidden" style={{ backgroundColor: trackColor || "var(--bg-code)" }}
-      role="progressbar" aria-valuenow={Math.round(p)} aria-valuemin={0} aria-valuemax={100} aria-label={label}>
-      <div className="h-full rounded-full transition-[width,background-color] duration-500" style={{ width: `${p}%`, backgroundColor: color }} />
-    </div>
+    <HeroMeter aria-label={label ?? "Progress"} value={p} minValue={0} maxValue={100}>
+      <HeroMeter.Track style={trackColor ? { backgroundColor: trackColor } : undefined}>
+        <HeroMeter.Fill style={{ backgroundColor: color }} />
+      </HeroMeter.Track>
+    </HeroMeter>
   );
 }
 
@@ -161,17 +165,19 @@ export function Segments({ parts, label }: {
   );
 }
 
-/* ── Empty State ── */
+/* ── Empty State ── HeroUI Card + Typography */
 export function EmptyState({ icon, title, description, action }: { icon?: string; title: string; description: string; action?: React.ReactNode }) {
   return (
-    <div className="flex flex-col items-center justify-center py-12 px-4 text-center">
-      <div className="w-12 h-12 rounded-full bg-[var(--bg-code)] border border-[var(--border-default)] flex items-center justify-center mb-4">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="var(--text-muted)" strokeWidth="1.5">{icon && <path strokeLinecap="round" strokeLinejoin="round" d={icon}/>}</svg>
-      </div>
-      <div className="text-sm font-medium text-text-primary">{title}</div>
-      <div className="text-xs text-text-secondary mt-1 max-w-sm">{description}</div>
-      {action && <div className="mt-4">{action}</div>}
-    </div>
+    <HeroCard variant="transparent" className="bg-surface border border-[var(--border-default)]">
+      <HeroCard.Content className="flex flex-col items-center justify-center py-12 px-4 text-center">
+        <div className="w-12 h-12 rounded-full bg-[var(--bg-code)] border border-[var(--border-default)] flex items-center justify-center mb-4">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="var(--text-muted)" strokeWidth="1.5">{icon && <path strokeLinecap="round" strokeLinejoin="round" d={icon}/>}</svg>
+        </div>
+        <Typography type="h6" weight="medium" className="text-text-primary">{title}</Typography>
+        <Typography type="body-xs" color="muted" className="mt-1 max-w-sm">{description}</Typography>
+        {action && <div className="mt-4">{action}</div>}
+      </HeroCard.Content>
+    </HeroCard>
   );
 }
 
@@ -217,7 +223,7 @@ export function CopyButton({ text, label = "Copy" }: { text: string; label?: str
   );
 }
 
-/* ── Section Label ── */
+/* ── Section Label ── HeroUI Typography */
 export function SectionLabel({ children }: { children: React.ReactNode }) {
-  return <div className="text-2xs font-mono uppercase tracking-[0.08em] text-text-muted mb-2">{children}</div>;
+  return <Typography type="body-xs" color="muted" className="font-mono uppercase tracking-[0.08em] mb-2">{children}</Typography>;
 }

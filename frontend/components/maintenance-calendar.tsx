@@ -1,5 +1,6 @@
 "use client";
 import { useMemo } from "react";
+import { Card, Chip, Table } from "@heroui/react";
 
 type WindowPolicy = {
   id?: string;
@@ -113,114 +114,122 @@ export function MaintenanceCalendar({ policies, blackouts: globalBlackouts }: Pr
 
   if (!windows.length) {
     return (
-      <div className="bg-surface border border-[var(--border-default)] rounded-lg p-4">
-        <div className="text-xs font-semibold text-text-primary uppercase tracking-wide">Maintenance Calendar</div>
-        <div className="text-2xs text-text-muted mt-2">No maintenance windows configured. Create a <span className="mono text-accent">maintenance_window</span> policy to gate dispatch.</div>
-      </div>
+      <Card variant="transparent" className="bg-surface border border-[var(--border-default)]">
+        <Card.Header>
+          <Card.Title className="text-xs font-semibold uppercase tracking-wide">Maintenance Calendar</Card.Title>
+          <Card.Description className="text-2xs mt-2">No maintenance windows configured. Create a maintenance_window policy to gate dispatch.</Card.Description>
+        </Card.Header>
+      </Card>
     );
   }
 
   return (
     <div className="space-y-4">
-      {/* Weekly grid */}
-      <div className="bg-surface border border-[var(--border-default)] rounded-lg overflow-hidden">
-        <div className="px-4 py-3 border-b border-[var(--border-default)] flex items-center justify-between">
+      {/* Weekly grid — HeroUI Table */}
+      <Card variant="transparent" className="bg-surface border border-[var(--border-default)] overflow-hidden">
+        <Card.Header className="px-4 py-3 border-b border-[var(--border-default)] flex flex-row items-center justify-between gap-2">
           <div>
-            <div className="text-xs font-semibold text-text-primary uppercase tracking-wide">Maintenance Windows — Weekly View</div>
-            <div className="text-2xs text-text-muted mt-0.5">Per-group windows · blackout holidays <span className="inline-block w-2 h-2 bg-amber-500 rounded-sm align-middle ml-1" /> amber · windows teal</div>
+            <Card.Title className="text-xs font-semibold uppercase tracking-wide">Maintenance Windows — Weekly View</Card.Title>
+            <Card.Description className="text-2xs mt-0.5">
+              Per-group windows · blackout holidays <Chip color="warning" size="sm" variant="soft" className="mx-1">amber</Chip> windows teal
+            </Card.Description>
           </div>
-          <span className="mono text-2xs text-text-muted">{windows.length} window(s) • {groups.length} group(s)</span>
-        </div>
-        <div className="overflow-x-auto">
-          <table className="w-full text-xs border-collapse">
-            <thead>
-              <tr>
-                <th className="text-left mono text-2xs uppercase tracking-widest text-text-muted px-3 py-2 border-b border-[var(--border-default)] bg-[var(--bg-code)]/50" style={{minWidth:120}}>Group</th>
-                {DAYS.map((d)=> (
-                  <th key={d} className="text-center mono text-2xs uppercase tracking-widest text-text-muted px-2 py-2 border-b border-[var(--border-default)] bg-[var(--bg-code)]/50" style={{minWidth:90}}>{d}</th>
-                ))}
-                <th className="text-left mono text-2xs uppercase tracking-widest text-text-muted px-3 py-2 border-b border-[var(--border-default)] bg-[var(--bg-code)]/50">Next 4</th>
-              </tr>
-            </thead>
-            <tbody>
-              {grid.map(row=> (
-                <tr key={row.group} className="border-b last:border-0 border-[var(--border-default)] hover:bg-surface-hover/50">
-                  <td className="px-3 py-2 font-medium text-text-primary">
-                    <div className="flex items-center gap-2">
-                      <span className="w-2 h-2 rounded-full bg-teal-500" style={{background:'#14B8A6'}} />
-                      {row.group}
-                    </div>
-                    <div className="mono text-2xs text-text-muted mt-0.5">{row.windows.map(w=> `${humanSchedule(w)} · ${w.timezone} · ${w.durationHours}h window`).join(', ')}</div>
-                  </td>
-                  {DAYS.map((_, dow)=> {
-                    const ws = row.perDow[dow] || [];
-                    const has = ws.length>0;
-                    // Check if any blackout falls on next occurrence of this dow? Simplify: show blackout if any policy blackout date's dow matches? Instead highlight amber if that dow date is blackout upcoming
-                    // For MVP, cell amber if any window in group has blackout that lands on that DOW in next 7 days
-                    const upcomingDates: string[] = [];
-                    for (const w of ws) {
-                      // also check blackouts length: if blackout date corresponds to this dow
-                      for (const bd of (w.blackouts||[])) {
-                        try { 
-                          const d = new Date(bd+"T12:00:00Z");
-                          // get dow in w.timezone for that date
-                          const fmt = new Intl.DateTimeFormat('en-US', { timeZone: w.timezone||'UTC', weekday:'short' });
-                          const wd = fmt.format(d);
-                          const map: Record<string,number>={Sun:0,Mon:1,Tue:2,Wed:3,Thu:4,Fri:5,Sat:6};
-                          if (map[wd]===dow) upcomingDates.push(bd);
-                        } catch {}
-                      }
-                    }
-                    const isBlackout = upcomingDates.length>0;
-                    return (
-                      <td key={dow} className={`px-2 py-2 text-center align-top ${isBlackout ? 'bg-amber-500/10 border-amber-500/20' : ''}`} style={isBlackout? {background:'rgba(245,158,11,0.12)'}: {}}>
-                        {has ? (
-                          <div className="space-y-1">
-                            {ws.map((w, i)=> {
-                              const parsed = parseCronCron(w.cron);
-                              return (
-                                <div key={i} className={`mono text-2xs px-1.5 py-1 rounded border ${isBlackout ? 'bg-amber-500/20 border-amber-500/30 text-amber-700 dark:text-amber-300' : 'bg-teal-500/10 border-teal-500/30 text-teal-700 dark:text-teal-300'}`} style={isBlackout? {}:{}}>
-                                  {parsed ? `${String(parsed.hour).padStart(2,'0')}:${String(parsed.minute).padStart(2,'0')}` : w.cron}
-                                  <span className="block text-2xs opacity-70">+{w.durationHours}h {w.timezone}</span>
-                                </div>
-                              );
-                            })}
-                            {isBlackout && <div className="mono text-2xs text-amber-600 dark:text-amber-400">Paused for blackout {upcomingDates[0]}</div>}
-                          </div>
-                        ) : (
-                          <span className="text-text-muted">—</span>
-                        )}
-                      </td>
-                    );
-                  })}
-                  <td className="px-3 py-2 align-top mono text-2xs text-text-secondary max-w-[220px]">
-                    {row.windows.slice(0,2).map(w=> {
-                      const nexts = cronNextOccurrences(w, 4);
-                      return (
-                        <div key={w.id || w.cron} className="mb-1">
-                          <div className="text-accent font-medium">{w.group} • {humanSchedule(w)} · {w.timezone} · {w.durationHours}h window</div>
-                          {nexts.length ? (
-                            <ul className="list-disc pl-3 space-y-0.5">
-                              {nexts.map((d,i)=> (
-                                <li key={i} className={`${w.blackouts?.includes(d.toISOString().slice(0,10)) ? 'text-amber-600' : ''}`}>{d.toLocaleString('en-GB', { timeZone: w.timezone, weekday:'short', day:'2-digit', month:'short', hour:'2-digit', minute:'2-digit', timeZoneName:'short' })}</li>
-                              ))}
-                            </ul>
-                          ) : <span className="text-text-muted">no upcoming</span>}
+          <span className="mono text-2xs text-text-muted shrink-0">{windows.length} window(s) • {groups.length} group(s)</span>
+        </Card.Header>
+        <Card.Content className="p-0">
+          <Table>
+            <Table.ScrollContainer>
+              <Table.Content aria-label="Maintenance windows weekly view" className="min-w-[900px]">
+                <Table.Header>
+                  <Table.Column isRowHeader id="group">Group</Table.Column>
+                  {DAYS.map((d) => (
+                    <Table.Column key={d} id={d}>{d}</Table.Column>
+                  ))}
+                  <Table.Column id="next">Next 4</Table.Column>
+                </Table.Header>
+                <Table.Body>
+                  {grid.map(row => (
+                    <Table.Row key={row.group} id={row.group}>
+                      <Table.Cell>
+                        <div className="flex items-center gap-2 font-medium text-text-primary">
+                          <span className="w-2 h-2 rounded-full shrink-0" style={{ background: '#14B8A6' }} />
+                          {row.group}
                         </div>
-                      );
-                    })}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-        <div className="px-4 py-2 bg-[var(--bg-code)]/30 border-t border-[var(--border-default)] flex flex-wrap gap-3 text-2xs mono text-text-muted">
-          <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-sm bg-teal-500/20 border border-teal-500/30 inline-block" /> Window (teal)</span>
-          <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-sm bg-amber-500/20 border border-amber-500/30 inline-block" /> Blackout holiday (amber)</span>
+                        <div className="mono text-2xs text-text-muted mt-0.5">{row.windows.map(w => `${humanSchedule(w)} · ${w.timezone} · ${w.durationHours}h window`).join(', ')}</div>
+                      </Table.Cell>
+                      {DAYS.map((_, dow) => {
+                        const ws = row.perDow[dow] || [];
+                        const has = ws.length > 0;
+                        const upcomingDates: string[] = [];
+                        for (const w of ws) {
+                          for (const bd of (w.blackouts || [])) {
+                            try {
+                              const d = new Date(bd + "T12:00:00Z");
+                              const fmt = new Intl.DateTimeFormat('en-US', { timeZone: w.timezone || 'UTC', weekday: 'short' });
+                              const wd = fmt.format(d);
+                              const map: Record<string, number> = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+                              if (map[wd] === dow) upcomingDates.push(bd);
+                            } catch {}
+                          }
+                        }
+                        const isBlackout = upcomingDates.length > 0;
+                        return (
+                          <Table.Cell key={dow}>
+                            {has ? (
+                              <div className="space-y-1">
+                                {ws.map((w, i) => {
+                                  const parsed = parseCronCron(w.cron);
+                                  return (
+                                    <Chip
+                                      key={i}
+                                      color={isBlackout ? "warning" : "accent"}
+                                      size="sm"
+                                      variant="soft"
+                                      className="mono text-2xs"
+                                    >
+                                      {parsed ? `${String(parsed.hour).padStart(2, '0')}:${String(parsed.minute).padStart(2, '0')}` : w.cron}
+                                      <span className="block text-2xs opacity-70">+{w.durationHours}h {w.timezone}</span>
+                                    </Chip>
+                                  );
+                                })}
+                                {isBlackout && <div className="mono text-2xs text-amber-600 dark:text-amber-400">Paused for blackout {upcomingDates[0]}</div>}
+                              </div>
+                            ) : (
+                              <span className="text-text-muted">—</span>
+                            )}
+                          </Table.Cell>
+                        );
+                      })}
+                      <Table.Cell>
+                        {row.windows.slice(0, 2).map(w => {
+                          const nexts = cronNextOccurrences(w, 4);
+                          return (
+                            <div key={w.id || w.cron} className="mb-1 mono text-2xs text-text-secondary">
+                              <div className="text-accent font-medium">{w.group} • {humanSchedule(w)} · {w.timezone} · {w.durationHours}h window</div>
+                              {nexts.length ? (
+                                <ul className="list-disc pl-3 space-y-0.5">
+                                  {nexts.map((d, i) => (
+                                    <li key={i} className={`${w.blackouts?.includes(d.toISOString().slice(0, 10)) ? 'text-amber-600' : ''}`}>{d.toLocaleString('en-GB', { timeZone: w.timezone, weekday: 'short', day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', timeZoneName: 'short' })}</li>
+                                  ))}
+                                </ul>
+                              ) : <span className="text-text-muted">no upcoming</span>}
+                            </div>
+                          );
+                        })}
+                      </Table.Cell>
+                    </Table.Row>
+                  ))}
+                </Table.Body>
+              </Table.Content>
+            </Table.ScrollContainer>
+          </Table>
+        </Card.Content>
+        <Card.Footer className="px-4 py-2 bg-[var(--bg-code)]/30 border-t border-[var(--border-default)] flex flex-wrap gap-3 text-2xs mono text-text-muted">
+          <span className="flex items-center gap-1.5"><Chip color="accent" size="sm" variant="soft">Window (teal)</Chip></span>
+          <span className="flex items-center gap-1.5"><Chip color="warning" size="sm" variant="soft">Blackout holiday (amber)</Chip></span>
           <span>Timezone via Intl • duration may span midnight</span>
-        </div>
-      </div>
+        </Card.Footer>
+      </Card>
     </div>
   );
 }

@@ -16,7 +16,7 @@ describe("windowsReleaseFromBuild", () => {
   it("maps Win11 23H2 build to 23H2 (not 22H2)", () => {
     expect(windowsReleaseFromBuild("windows", "22631")).toBe("23H2");
     expect(windowsIdentity("Windows", "Microsoft Windows [Version 10.0.22631]", "22631")).toEqual({
-      product: "windows", release: "23H2", fullBuild: "10.0.22631.0",
+      product: "windows", release: "23H2", fullBuild: "10.0.22631.0", revisionKnown: false,
     });
   });
 });
@@ -24,7 +24,7 @@ describe("windowsReleaseFromBuild", () => {
 describe("windowsIdentity", () => {
   it("builds the real Win10 1507 agent shape", () => {
     expect(windowsIdentity("Windows", "Microsoft Windows [Version 10.0.10240]", "10240")).toEqual({
-      product: "windows", release: "1507", fullBuild: "10.0.10240.0",
+      product: "windows", release: "1507", fullBuild: "10.0.10240.0", revisionKnown: false,
     });
   });
   it("returns null for Linux", () => {
@@ -65,5 +65,36 @@ describe("windowsCpe/windowsFullBuild", () => {
   });
   it("matches a server identity against a bare-product server patch", () => {
     expect(matchesWindowsPatch({ product: "windows-server", release: "2019", fullBuild: "10.0.17763.0" }, { pkg: "windows_server_2019", fixedVersion: "10.0.17763.9999" })).toBe(true);
+  });
+});
+
+// Round-5 (2026-09-15): the cumulative-update revision (UBR) was discarded
+// ("10.0.10240.0" hard-pinned), so KB-gated windows-os findings could NEVER
+// resolve - a fully-serviced host stayed vulnerable forever. The agent now
+// reports build.UBR (registry CurrentBuildNumber + UBR) and the identity keeps
+// the revision when known, marking revisionKnown:false for legacy agents.
+describe("UBR (update build revision) - round-5", () => {
+  it("windowsFullBuild picks up the revision from 'build.ubr' osBuild", () => {
+    expect(windowsFullBuild("Microsoft Windows [Version 10.0.10240]", "10240.17394")).toBe("10.0.10240.17394");
+    expect(windowsFullBuild("Microsoft Windows [Version 10.0.10240.17394]", "10240")).toBe("10.0.10240.17394");
+    expect(windowsFullBuild("Microsoft Windows [Version 10.0.10240]", "10240")).toBe("10.0.10240.0");
+  });
+  it("windowsIdentity carries the revision + revisionKnown and keeps release mapping", () => {
+    const id = windowsIdentity("Windows", "Microsoft Windows [Version 10.0.10240]", "10240.17394");
+    expect(id).toEqual({ product: "windows", release: "1507", fullBuild: "10.0.10240.17394", revisionKnown: true });
+    const legacy = windowsIdentity("Windows", "Microsoft Windows [Version 10.0.10240]", "10240");
+    expect(legacy).toEqual({ product: "windows", release: "1507", fullBuild: "10.0.10240.0", revisionKnown: false });
+  });
+  it("servicing to the fix line RESOLVES the patch match (was forever-true)", () => {
+    const fixed = { pkg: "windows_10_1507", fixedVersion: "10.0.10240.17394" };
+    expect(matchesWindowsPatch({ product: "windows", release: "1507", fullBuild: "10.0.10240.17394" }, fixed)).toBe(false); // at/above fix
+    expect(matchesWindowsPatch({ product: "windows", release: "1507", fullBuild: "10.0.10240.17393" }, fixed)).toBe(true); // below fix
+    // revision UNKNOWN (.0): conservative - keep flagging (never falsely resolve), the host reports UBR after agent update
+    expect(matchesWindowsPatch({ product: "windows", release: "1507", fullBuild: "10.0.10240.0" }, fixed)).toBe(true);
+  });
+  it("Win11 25H2 (26200) maps - future hosts get coverage instead of silent zero-findings", () => {
+    const id = windowsIdentity("Windows", "Microsoft Windows [Version 10.0.26200]", "26200.1");
+    expect(id).toEqual({ product: "windows", release: "25H2", fullBuild: "10.0.26200.1", revisionKnown: true });
+    expect(windowsCpe("windows", "25H2", "26200")).toBe("windows_11_25h2");
   });
 });

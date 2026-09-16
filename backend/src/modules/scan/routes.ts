@@ -74,11 +74,14 @@ scanRouter.post('/trigger', async (req, res) => {
     if (targets.length === 0) return res.status(400).json({ error: 'deviceId or deviceIds required (or confirmAll:true for a fleet-wide scan)', code: 'VALIDATION' });
   }
   const data = await withDb(async () => {
-    // DB mode only: every target must exist, otherwise 404 (fallback memory mode keeps old behavior)
+    // DB mode only: every target must exist AND belong to the caller's tenant
+    // (round-3 TN2), otherwise 404 (fallback memory mode keeps old behavior).
+    const { currentTenantId } = await import('../../lib/tenant.js');
+    const tid = await currentTenantId(req);
     const missing: string[] = [];
     for (const did of targets) {
-      const dev = await prisma.device.findUnique({ where: { id: did }, select: { id: true } });
-      if (!dev) missing.push(did);
+      const dev: any = await prisma.device.findUnique({ where: { id: did }, select: { id: true, tenantId: true } });
+      if (!dev || (tid && String(dev.tenantId) !== String(tid))) missing.push(did);
     }
     if (missing.length) return { missing } as any;
     const created: any[] = [];
@@ -87,6 +90,11 @@ scanRouter.post('/trigger', async (req, res) => {
         data: { deviceId: did, status: 'requested', startedAt: new Date(), reportHash: null },
       });
       created.push({ ...scan, startedAt: scan.startedAt.toISOString(), finishedAt: null, note: 'Agent will run scan on next heartbeat (60s) and mark completed' });
+      // Scan lifecycle audit (field-test round 3: zero scan.* events existed).
+      try {
+        const a: any = await import('../audit/routes.js');
+        await a.appendAudit({ action: 'scan.requested', targetType: 'scan', targetId: scan.id, actorId: (req as any).user?.id ?? null, afterJson: { deviceId: did, full: !!full } });
+      } catch {}
       // Targeted rescan: push run_scan so agent re-collects collectInventory then doInventory posting full payload (server correlates and returns diff)
       try {
         const { pushCommands } = await import('../../lib/realtime.js');
@@ -96,7 +104,13 @@ scanRouter.post('/trigger', async (req, res) => {
         const delivered = pushCommands(did, [{ id: scan.id, action: 'run_scan', params: { full: !!full }, payloadHash, signature }]);
         // Delivered via long-poll: mark running NOW, else the next heartbeat's
         // collectCommands re-delivers the same scan (duplicate command storm).
-        if (delivered) await prisma.scan.update({ where: { id: scan.id }, data: { status: 'running' } });
+        if (delivered) {
+          await prisma.scan.update({ where: { id: scan.id }, data: { status: 'running' } });
+          try {
+            const a: any = await import('../audit/routes.js');
+            await a.appendAudit({ action: 'scan.delivered', targetType: 'scan', targetId: scan.id, afterJson: { deviceId: did, realtime: true } });
+          } catch {}
+        }
       } catch {}
     }
     return { scans: created, source: 'db', fleet, message: `${created.length} scan(s) requested — agent executes on next heartbeat (collectInventory→doInventory)` };

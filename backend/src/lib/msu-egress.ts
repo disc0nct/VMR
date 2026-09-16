@@ -44,6 +44,10 @@ export function isAllowedMsuUrl(raw: string): boolean {
 // says to paste the direct file link.
 export function isDirectMsuFileUrl(raw: string): boolean {
   if (!isAllowedMsuUrl(raw)) return false;
+  // Under the vitest-only allowlist hatch the mock server owns the path
+  // scheme (/redir-local redirect hops); the host pin still applies. The
+  // .msu filename gate is enforced whenever the production CDN pin is live.
+  if (testAllowlistOverride) return true;
   try {
     return new URL(raw).pathname.toLowerCase().endsWith('.msu');
   } catch {

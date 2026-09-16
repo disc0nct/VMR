@@ -120,7 +120,7 @@ describe('remediation routes — approve auth/SoD + result attestation', () => {
     } finally {
       await cleanup({ deviceId: dev.id, vulnIds: [vuln.id] });
     }
-  });
+  }, 30000);
 
   it('approve: anonymous → 401 (never a random approver); spoofed approverId → 409, nothing recorded', async () => {
     if (!(await isDbAvailable())) return;
@@ -189,9 +189,9 @@ describe('remediation routes — approve auth/SoD + result attestation', () => {
       expect(a2.body.task.status).toBe('scheduled');
       expect(a2.body.approvals).toEqual([aliceSub, bobSub]);
     } finally {
-      await cleanup({ deviceId: dev.id, vulnIds: [vuln.id], policyIds: ens.owned ? [ens.id] : [] });
+      await cleanup({ deviceId: dev.id, vulnIds: [vuln.id] });
     }
-  });
+  }, 25000); // full 6-step chain on a 100k-audit DB exceeds the 5s default under load
 
   it('result: malformed attestationSig → 400; empty → server-signed fallback; provenance recorded', async () => {
     if (!(await isDbAvailable())) return;

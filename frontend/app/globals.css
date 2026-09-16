@@ -317,10 +317,10 @@ a, input, select, textarea {
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 55%, transparent) !important;
 }
 
-/* Logout row: plain <button> (not a ListBox item), so it opts into the SAME
-   box metrics + hover/active/focus treatment as the nav items above:
-   min-height 36px, 8px inline padding (the wrapping p-1 mirrors the ListBox
-   gutter), 8px radius. */
+/* Logout row: HeroUI Button (ghost, fullWidth) with the SAME box metrics +
+   hover/active/focus treatment as the nav items above: min-height 36px,
+   8px inline padding (the wrapping p-1 mirrors the ListBox gutter), 8px
+   radius, left-aligned content. */
 #logout-row {
   min-height: 36px;
   padding-inline: 8px;

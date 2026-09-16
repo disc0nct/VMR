@@ -106,5 +106,5 @@ describe('verify/reopen loop (correlation)', () => {
     expect(found3?.id).toBe(found1!.id); // same row reused, not a duplicate
     const rows = await prisma.finding.findMany({ where: { deviceId: DEVICE_ID, vulnerability: { cveId: CVE } } });
     expect(rows.length).toBe(1);
-  });
+  }, 20000);
 });

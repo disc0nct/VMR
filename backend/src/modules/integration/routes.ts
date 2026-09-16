@@ -40,6 +40,28 @@ const PROVIDERS = [
   { id: 'tactical', name: 'Tactical RMM', subtitle: 'Endpoint Mgmt', description: 'Tactical RMM — agent mesh, script dispatch', env: 'TACTICAL_URL', icon: 'M9 3v2m6-2v2M9 19v2m6-2v2M5 9H3m2 6H3m18-6h-2m2 6h2M7 19h10a2 2 0 002-2V7a2 2 0 00-2-2H7a2 2 0 00-2 2v10a2 2 0 002 2zM9 9h6v6H9z' },
 ];
 
+// Root summary: lists available subpaths so GET /api/v1/integrations is
+// discoverable instead of 404 (mounted at /api/v1/integrations in main.ts).
+integrationRouter.get('/', (_req, res) => {
+  res.json({
+    providers: PROVIDERS,
+    endpoints: [
+      '/webhooks',
+      '/webhooks/:id/test',
+      '/ticketing/jira',
+      '/siem/test',
+      '/ticketing/test',
+      '/dispatches',
+      '/logs',
+      '/providers',
+      '/:provider/test',
+      '/:provider/dispatch',
+      '/n8n/workflow',
+      '/n8n/test',
+    ],
+  });
+});
+
 integrationRouter.get('/webhooks', (_req, res) => res.json({ webhooks }));
 integrationRouter.post('/webhooks', (req, res) => {
   const { url, event, secret } = req.body ?? {};

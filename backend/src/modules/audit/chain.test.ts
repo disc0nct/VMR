@@ -32,6 +32,13 @@ describe('audit full-chain verify endpoint', () => {
     expect(Number.isNaN(new Date(res.body.checkedAt).getTime())).toBe(false);
   });
 
+  it('GET /verify exposes valid alias mirroring chainValid (field-UI compat)', async () => {
+    const res = await request(app).get('/api/v1/audit/verify').set('Authorization', bearer('Auditor'));
+    expect(res.status).toBe(200);
+    expect(typeof res.body.chainValid).toBe('boolean');
+    expect(res.body.valid).toBe(res.body.chainValid);
+  });
+
   // Full recompute walks the ENTIRE chain (83k+ events on a live dev DB),
   // so this test gets a generous timeout — the default 5s is for unit-speed.
   it('full recompute detects a tampered event', { timeout: 180000 }, async () => {
@@ -49,6 +56,7 @@ describe('audit full-chain verify endpoint', () => {
         const bad = await request(app).get('/api/v1/audit/verify').set('Authorization', bearer('Auditor'));
         expect(bad.status).toBe(200);
         expect(bad.body.chainValid).toBe(false);
+        expect(bad.body.valid).toBe(false);
         expect(typeof bad.body.events).toBe('number');
       } finally {
         await prisma.auditEvent.update({ where: { id: target.id }, data: { beforeJson: rawBefore as any, afterJson: rawAfter as any } }).catch(() => {});

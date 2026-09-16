@@ -132,6 +132,11 @@ model Agent {
   // Read by the pkg_update create/schedule capability gate — schema parity
   // with sqlite (migration 20260910120000).
   managersJson  Json?
+  // Agent-reported free disk on its system volume (heartbeat `disk` block):
+  // { freeMb, at }. Json on postgres (String on sqlite). Read by the schedule
+  // precheck so the disk gate sees real host state, not just request-injected
+  // numbers (field-test round 3, 2026-09-14). Parity with schema.sqlite.prisma.
+  diskJson      Json?
   // Consecutive manager-provision failures (heartbeat `provision` block):
   // manager.provision_failed fires at 3 per device+kind, a later success
   // fires manager.provision_recovered and resets to 0 - schema parity
@@ -194,6 +199,12 @@ model Finding {
   evidenceJson    Json?
   dismissedReason String?
   dismissedUntil  DateTime?
+  // Round-6 dialect-safe index columns (mirrors schema.sqlite.prisma -
+  // substring filters on evidenceJson are sqlite-only; these Strings work on
+  // both). Populated at write time; backfill: scripts/round6-denormalize.ts.
+  evidenceKind    String?
+  evidencePkg     String?
+  evidenceKb      String?
 
   // One finding per (device, vulnerability): scanner batches and parallel
   // inventory POSTs can race the app-level findFirst checks — the unique
@@ -203,6 +214,9 @@ model Finding {
   @@unique([deviceId, vulnerabilityId])
   @@index([tenantId, status, riskScore(sort: Desc)])
   @@index([vulnerabilityId])
+  @@index([deviceId, evidenceKind])
+  @@index([evidencePkg])
+  @@index([evidenceKb])
 }
 
 model Policy {
@@ -251,9 +265,16 @@ model RemediationTask {
   rollbackJson Json? // richer: {preState, postState, reason, revertedTo, compensatingAction, inverseFrom, command, snapshotAt, note}
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
+  // Round-6 dialect-safe index columns (mirrors schema.sqlite.prisma):
+  // paramsJson substring filters are sqlite-only; dedup/verify-loop/ring
+  // queries use these instead. Set via taskIndexFields() at create time.
+  targetCve    String?
+  targetPkg    String?
 
   @@index([tenantId, status])
   @@index([deviceId])
+  @@index([deviceId, action, targetCve])
+  @@index([deviceId, action, targetPkg])
 }
 
 model Patch {

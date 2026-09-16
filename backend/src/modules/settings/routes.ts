@@ -19,6 +19,11 @@ export const SETTING_KEYS = [
   'default_scan_group',
   'max_findings_per_scan',
   'package_mirror_retain_server',
+  'trivy_auto_update_engine',
+  'trivy_auto_update_db',
+  'maintenance_windows',
+  'posture_auto_audit',
+  'kev_two_approvals',
 ] as const;
 
 /** Package-mirror retention (v2): ON (default) keeps staged app MSIs on
@@ -51,6 +56,16 @@ export async function isAutoVerifyEnabled(): Promise<boolean> {
   return v !== 'false'; // default true
 }
 
+/**
+ * Maintenance-window enforcement at dispatch (field-test round 3): previously
+ * "immediate" schedules skipped the window gate entirely. Default ON; set
+ * 'false' to let any schedule dispatch immediately regardless of policy windows.
+ */
+export async function isMaintenanceWindowsEnforced(): Promise<boolean> {
+  const v = await getSetting('maintenance_windows');
+  return v !== 'false'; // default true
+}
+
 // All settings reads require auth, writes require SuperAdmin
 settingsRouter.use('/', authRequired);
 
@@ -62,11 +77,13 @@ settingsRouter.get('/', async (_req: any, res) => {
   if (!('auto_remediation_enabled' in map)) map['auto_remediation_enabled'] = 'false';
   if (!('auto_verify_remediation' in map)) map['auto_verify_remediation'] = 'true';
   if (!('package_mirror_retain_server' in map)) map['package_mirror_retain_server'] = 'true';
+  if (!('maintenance_windows' in map)) map['maintenance_windows'] = 'true';
+  if (!('posture_auto_audit' in map)) map['posture_auto_audit'] = 'true';
   res.json({ settings: map, keys: SETTING_KEYS, source: 'db' });
 });
 
 const updateSchema = z.object({
-  key: z.enum(['auto_remediation_enabled', 'auto_verify_remediation', 'scan_frequency_hours', 'default_scan_group', 'max_findings_per_scan', 'package_mirror_retain_server', 'trivy_auto_update_engine', 'trivy_auto_update_db'] as [string, ...string[]]),
+  key: z.enum(['auto_remediation_enabled', 'auto_verify_remediation', 'scan_frequency_hours', 'default_scan_group', 'max_findings_per_scan', 'package_mirror_retain_server', 'trivy_auto_update_engine', 'trivy_auto_update_db', 'maintenance_windows', 'posture_auto_audit', 'kev_two_approvals'] as [string, ...string[]]),
   value: z.string(),
 });
 

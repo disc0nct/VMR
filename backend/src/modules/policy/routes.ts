@@ -3,6 +3,8 @@ import { z } from 'zod';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb, parseJsonField, isSqliteUrl } from '../../lib/db.js';
 import { authRequired, requireRole } from '../../middleware/auth.js';
+import { currentTenantId } from '../../lib/tenant.js';
+import { defaultTenantId } from '../../lib/policy.js';
 export const policyRouter = Router();
 
 // Fallback when DB not available — real data is in Prisma (seeded)
@@ -17,9 +19,24 @@ export let policies: any[] = [
 policyRouter.get('/', async (req, res) => {
   const type = req.query.type as string | undefined;
   const data = await withDb(async () => {
-    const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
+    // R6-4: SuperAdmin sees everything (or ?tenantId=<id|name>); every other
+    // caller (incl. anonymous GET under VMR_PUBLIC_READ) is pinned to the
+    // 'default' tenant they resolve to - previously this route only ever
+    // listed the default tenant's rows regardless of caller.
+    const isSuper = String((req as any).user?.role || '') === 'SuperAdmin';
     const where: any = {};
-    if (tenant) where.tenantId = tenant.id;
+    let tid: string | null = null;
+    if (isSuper) {
+      const want = String(req.query.tenantId || '').trim();
+      if (want) {
+        const t: any = await prisma.tenant.findFirst({ where: { OR: [{ id: want }, { name: want }] }, select: { id: true } });
+        if (!t) return { policies: [], source: 'db' as const };
+        tid = t.id;
+      }
+    } else {
+      tid = await currentTenantId(req) ?? await defaultTenantId();
+    }
+    if (tid) where.tenantId = tid;
     if (type) where.type = type;
     const dbPols: any[] = await prisma.policy.findMany({ where, orderBy: { updatedAt: 'desc' } });
     const mapped = dbPols.map((p: any) => ({ ...p, configJson: parseJsonField(p.configJson), createdAt: p.createdAt.toISOString(), updatedAt: p.updatedAt.toISOString() }));
@@ -31,7 +48,7 @@ policyRouter.get('/', async (req, res) => {
   res.json(data);
 });
 
-const createSchema = z.object({ type: z.string(), name: z.string(), configJson: z.record(z.any()), enabled: z.boolean().optional() });
+const createSchema = z.object({ type: z.string(), name: z.string(), configJson: z.record(z.any()), enabled: z.boolean().optional(), tenantId: z.string().optional() });
 
 // PATCH validation: previously body.name/configJson/enabled were read raw —
 // enabled:"false" (truthy string) flipped policies ON and a string configJson
@@ -46,8 +63,17 @@ policyRouter.post('/', authRequired, requireRole('SuperAdmin', 'TenantAdmin', 'O
   const parsed = createSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.issues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; '), code: 'VALIDATION' });
   const data = await withDb(async () => {
-    const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
-    const tenantId = tenant?.id || 't_default';
+    // R6-4: policies are created IN A TENANT. SuperAdmin may target one via
+    // body.tenantId (id or name); everyone else is pinned to their own
+    // (previously hardcoded to 'default' for all callers).
+    const isSuper = String((req as any).user?.role || '') === 'SuperAdmin';
+    let tenantId: string | null = null;
+    if (isSuper && parsed.data.tenantId) {
+      const t: any = await prisma.tenant.findFirst({ where: { OR: [{ id: String(parsed.data.tenantId) }, { name: String(parsed.data.tenantId) }] }, select: { id: true } });
+      if (!t) return { error: 'Unknown tenantId', code: 'NOT_FOUND' } as any;
+      tenantId = t.id;
+    }
+    if (!tenantId) tenantId = (await currentTenantId(req)) || await defaultTenantId() || 't_default';
     const isSqlite = isSqliteUrl();
     const pol: any = await prisma.policy.create({
       data: {
@@ -64,6 +90,7 @@ policyRouter.post('/', authRequired, requireRole('SuperAdmin', 'TenantAdmin', 'O
     policies.push(pol);
     return { policy: pol, source: 'fallback' };
   });
+  if ((data as any)?.error) return res.status(404).json(data);
   res.status(201).json(data);
 });
 
@@ -79,6 +106,10 @@ policyRouter.patch('/:id', authRequired, requireRole('SuperAdmin', 'TenantAdmin'
   const data = await withDb(async () => {
     const existing: any = await prisma.policy.findUnique({ where: { id: req.params.id } });
     if (!existing) return null;
+    // R6-4: tenant guard - non-SuperAdmin may only touch their own tenant's
+    // policy; out-of-scope ids 404 (no existence disclosure).
+    const isSuper = String((req as any).user?.role || '') === 'SuperAdmin';
+    if (!isSuper) { const caller = await currentTenantId(req); if (caller && existing.tenantId && existing.tenantId !== caller) return null; }
     const isSqlite = isSqliteUrl();
     const updateData: any = { ...patch };
     if (updateData.configJson && typeof updateData.configJson === 'object') {
@@ -100,6 +131,8 @@ policyRouter.delete('/:id', authRequired, requireRole('SuperAdmin', 'TenantAdmin
   const data = await withDb(async () => {
     const existing: any = await prisma.policy.findUnique({ where: { id: req.params.id } });
     if (!existing) return null;
+    const isSuper = String((req as any).user?.role || '') === 'SuperAdmin';
+    if (!isSuper) { const caller = await currentTenantId(req); if (caller && existing.tenantId && existing.tenantId !== caller) return null; }
     await prisma.policy.delete({ where: { id: req.params.id } });
     return { ok: true, source: 'db' };
   }, async () => {
@@ -129,10 +162,13 @@ policyRouter.get('/orchestrator/status', async (_req, res) => {
   });
 });
 
-policyRouter.post('/:id/trigger', async (req, res) => {
+policyRouter.post('/:id/trigger', authRequired, requireRole('SuperAdmin', 'TenantAdmin', 'Operator'), async (req, res) => {
   const found = await withDb(async () => {
     const p: any = await prisma.policy.findUnique({ where: { id: req.params.id } });
     if (!p) return null;
+    // R6-4: launching an AWX playbook from another tenant's policy is off-limits.
+    const isSuper = String((req as any).user?.role || '') === 'SuperAdmin';
+    if (!isSuper) { const caller = await currentTenantId(req); if (caller && p.tenantId && p.tenantId !== caller) return null; }
     return { ...p, configJson: parseJsonField(p.configJson) };
   }, async () => {
     const p = policies.find(x => x.id === req.params.id);

@@ -1,7 +1,6 @@
 "use client";
 import { useEffect, useState } from "react";
 import { Ban, Check, Trash2, UserPlus } from "lucide-react";
-import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Button, EmptyState } from "../../components/ui";
@@ -10,6 +9,7 @@ import { useAuth, authHeaders } from "../../components/auth";
 import {
   AlertDialog,
   Chip,
+  Form,
   Input,
   Label,
   ListBox,
@@ -169,7 +169,7 @@ export default function UsersPage() {
         <Content>
           <Card title="Not authorized">
             <div className="text-xs text-text-secondary">Users &amp; RBAC requires the SuperAdmin role — redirecting to the dashboard…</div>
-            <div className="mt-3"><Link href="/"><Button variant="secondary">Back to dashboard now</Button></Link></div>
+            <div className="mt-3"><Button variant="secondary" onPress={() => router.push("/")}>Back to dashboard now</Button></div>
           </Card>
         </Content>
       </Shell>
@@ -195,7 +195,7 @@ export default function UsersPage() {
       <Content>
         {auth.isSuperAdmin && (
           <Card title="Create user">
-            <form onSubmit={createUser} className="flex flex-wrap gap-3 items-end">
+            <Form onSubmit={createUser} className="flex flex-wrap gap-3 items-end">
               <TextField value={email} onChange={setEmail} type="email" isRequired className="w-56">
                 <Label className="block text-2xs font-mono uppercase text-text-muted mb-1">Email</Label>
                 <Input className="mono text-xs w-full" />
@@ -221,13 +221,13 @@ export default function UsersPage() {
                 </Select>
               </div>
               <Button variant="primary" type="submit"><UserPlus size={14} className="shrink-0" />Create</Button>
-            </form>
+            </Form>
           </Card>
         )}
 
         <Card title="Users" subtitle={`${users.length} accounts`} padding="p-0">
           {loading ? <div className="p-4 space-y-2">{[...Array(4)].map((_, i) => <Skeleton key={i} className="h-4 w-full" />)}</div>
-          : loadDenied ? <EmptyState title="No permission" description="Listing users requires SuperAdmin — sign in with an admin account." action={<Link href="/login"><Button variant="primary">Sign in</Button></Link>} />
+          : loadDenied ? <EmptyState title="No permission" description="Listing users requires SuperAdmin — sign in with an admin account." action={<Button variant="primary" onPress={() => router.push("/login")}>Sign in</Button>} />
           : users.length === 0 ? <EmptyState title="No users found" description="No user accounts exist yet — create the first one above." />
           : (
             <Table>

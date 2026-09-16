@@ -35,7 +35,7 @@ describe('paranoia — security hardening', () => {
     // Generate keypair
     const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
     const pubB64 = (publicKey.export({ format: 'jwk' }) as any).x as string;
-    const bundle = Buffer.from(JSON.stringify([{ cveId: 'CVE-2024-9999' }]));
+    const bundle = Buffer.from(JSON.stringify([{ cveId: 'CVE-2099-99999' }]));
     const sig = crypto.sign(null, bundle, privateKey).toString('base64');
     const ok = verifyBundleSignature(bundle, sig, pubB64);
     expect(ok.verified).toBe(true);

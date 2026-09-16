@@ -1,0 +1,74 @@
+// Scan + fleet-liveness watchdog (field-test round 3, "no alerting on scan
+// failure / stale heartbeat" gap). Self-scheduled on import like the other
+// workers (main.ts side-effect import).
+//
+//  1. Scan budget: a requested/running scan older than SCAN_BUDGET_MS never
+//     got its inventory back (agent died mid-trivy, queue poisoned, host gone).
+//     Fail it, audit scan.failed, dispatch the webhook. Ingested results that
+//     still arrive late re-open the cycle naturally (next ingest completes any
+//     requested/running rows; a failed row just records the outage).
+//  2. Offline alert: a device whose Agent beat goes silent past the alert
+//     window fires agent.offline once per device per ALERT_COOLDOWN (in-memory
+//     dedupe; a restart may re-alert once - acceptable, this is a nudge).
+import { prisma, isDbAvailable } from '../lib/prisma.js';
+
+export const SCAN_BUDGET_MS = 30 * 60 * 1000;
+export const OFFLINE_ALERT_AFTER_MS = 10 * 60 * 1000;
+export const OFFLINE_ALERT_COOLDOWN_MS = 6 * 60 * 60 * 1000;
+
+const lastOfflineAlertAt = new Map<string, number>();
+
+export async function sweepScanWatchdog(now: number = Date.now()): Promise<{ scansFailed: number; offlineAlerts: number }> {
+  const out = { scansFailed: 0, offlineAlerts: 0 };
+  if (!(await isDbAvailable())) return out;
+  const auditMod: any = await import('../modules/audit/routes.js').catch(() => ({}));
+  const dispatcher: any = await import('../modules/integration/dispatcher.js').catch(() => ({}));
+
+  // 1) stuck scans
+  try {
+    const cutoff = new Date(now - SCAN_BUDGET_MS);
+    const stuck = await prisma.scan.findMany({
+      where: { status: { in: ['requested', 'running'] }, startedAt: { lt: cutoff } },
+      take: 100,
+      select: { id: true, deviceId: true, status: true, startedAt: true },
+    });
+    for (const sc of stuck) {
+      await prisma.scan.update({
+        where: { id: sc.id },
+        data: { status: 'failed', finishedAt: new Date(), reportHash: null } as any,
+      });
+      out.scansFailed++;
+      try {
+        if (auditMod.appendAudit) await auditMod.appendAudit({ action: 'scan.failed', targetType: 'scan', targetId: sc.id, afterJson: { deviceId: sc.deviceId, reason: 'agent did not return inventory within budget', startedAt: sc.startedAt } });
+      } catch {}
+      try { if (dispatcher.dispatch) await dispatcher.dispatch('scan.failed', { scanId: sc.id, deviceId: sc.deviceId }); } catch {}
+    }
+  } catch { /* watchdog must never crash the tick */ }
+
+  // 2) silent hosts
+  try {
+    const silentAfter = new Date(now - OFFLINE_ALERT_AFTER_MS);
+    const silent = await prisma.agent.findMany({
+      where: { lastHeartbeat: { lt: silentAfter } },
+      take: 200,
+      select: { deviceId: true, lastHeartbeat: true },
+    });
+    for (const a of silent) {
+      const last = lastOfflineAlertAt.get(a.deviceId) || 0;
+      if (now - last < OFFLINE_ALERT_COOLDOWN_MS) continue;
+      lastOfflineAlertAt.set(a.deviceId, now);
+      out.offlineAlerts++;
+      try { if (dispatcher.dispatch) await dispatcher.dispatch('agent.offline', { deviceId: a.deviceId, lastHeartbeat: a.lastHeartbeat }); } catch {}
+    }
+    // prune the dedupe map for devices that recovered
+    for (const [id, at] of lastOfflineAlertAt) if (now - at > 24 * 60 * 60 * 1000) lastOfflineAlertAt.delete(id);
+  } catch {}
+
+  return out;
+}
+
+if (process.env.NODE_ENV !== 'test') {
+  const run = () => sweepScanWatchdog().catch((e) => console.warn('[scan-watchdog] sweep failed', String(e).slice(0, 200)));
+  setTimeout(run, 120 * 1000);
+  setInterval(run, 5 * 60 * 1000);
+}

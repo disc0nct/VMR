@@ -153,7 +153,7 @@ describe('findings triage & exclusion (F02/F03)', () => {
   });
 
   it('exclusion policy filters CVE when enabled', async () => {
-    const testCve = 'CVE-2024-9999';
+    const testCve = 'CVE-2099-99999';
     const f = await createFinding({ cve: testCve, risk: 80 });
     const pol = await createExclusion([testCve]);
     const list = await request(app).get('/api/v1/findings').set('Authorization', bearer('Analyst'));

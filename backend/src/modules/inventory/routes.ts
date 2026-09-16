@@ -37,6 +37,10 @@ import { markAlive, markOfflineNow, isLive, startLivenessSweeper, OFFLINE_AFTER_
 if (process.env.NODE_ENV !== 'test') startLivenessSweeper();
 // Canonical activation predicate (shared lib) — lifecycle/routes.ts re-exports it.
 import { exceptionActiveState } from '../lifecycle/routes.js';
+import { deriveFindingPackage, firstFixed as firstFixedLib } from '../../lib/finding-package.js';
+import { findingIndexFields, taskIndexFields, isKernelPinnedPkg } from '../../lib/finding-index.js';
+import { policyScoped, policiesScoped } from '../../lib/policy.js';
+import { findingRiskFor } from '../../lib/finding-risk.js';
 
 // Finding states a fresh ingest may REOPEN onto the same row when the
 // vulnerability is seen again. Dismissed stays dismissed (operator decision);
@@ -51,8 +55,7 @@ export const FINDING_REOPENABLE_STATUSES: ReadonlySet<string> = new Set(['verifi
 export async function reopenCorrelationFinding(existing: any, vuln: any, software: any, device: any): Promise<boolean> {
   if (!existing || !FINDING_REOPENABLE_STATUSES.has(String(existing.status))) return false;
   try {
-    const risk = computeRiskScore({ cvss: vuln.cvss, isKev: vuln.kev, criticality: device.criticality || 3, exploitMaturity: epssMaturity(vuln) });
-    const slaDue = computeSlaDue(risk, vuln.kev, vuln.cvss);
+    const { riskScore: risk, slaDue } = findingRiskFor(vuln, device);
     const evidence: any = {
       software,
       matchedAlias: true,
@@ -68,6 +71,7 @@ export async function reopenCorrelationFinding(existing: any, vuln: any, softwar
         slaDue,
         lastSeen: new Date(),
         evidenceJson: (isSqliteUrl() ? JSON.stringify(evidence) : evidence) as any,
+        ...findingIndexFields(evidence),
       } as any,
     });
     return true;
@@ -75,6 +79,251 @@ export async function reopenCorrelationFinding(existing: any, vuln: any, softwar
 }
 
 export const inventoryRouter = Router();
+
+// ── Shared auto-remediation trigger (GAP2, production readiness 2026-09-15) ──
+// Extracted verbatim from the alias-correlation new-finding branch so the
+// TRIVY discovery path (and future paths) get the SAME gate stack: global
+// toggle, circuit breaker, device-online, policy existence + risk threshold +
+// allow-list, open-task dedup, 24h verify-loop suppression, change freeze,
+// canary rings, empty-package guard. With requireApproval=false the queued
+// task now also promotes the finding to remediation_approved (mirrors the
+// manual approve route, S2) so the operator sees it as spoken-for; the
+// auto-dispatch worker delivers it through the real window/mutex gates.
+export interface AutoRemediateContext {
+  device: any;
+  agentHeartbeat?: Date | null;
+  tenantId: string;
+  createdFindingId: string;
+  cveId: string;
+  pkgRaw: unknown;
+  targetVersionRaw?: unknown;
+  risk: number;
+  /** Evidence software vendor ('pip'/'npm'/...) when known: routes the task to
+   * the manager that can actually fix it (apt cannot upgrade a pip package). */
+  vendorRaw?: unknown;
+}
+
+/** First catalogued fix only — local binding + re-export from lib/finding-package (single source). */
+const firstFixed = firstFixedLib;
+export { firstFixedLib as firstFixed };
+
+export async function maybeAutoRemediate(ctx: AutoRemediateContext): Promise<void> {
+  const { device: updated, tenantId, cveId, risk } = ctx;
+  const _cid = ctx.createdFindingId;
+  try {
+    const { isAutoRemediationEnabled } = await import('../settings/routes.js');
+    const { getRemediationBreaker } = await import('../remediation/breaker-instance.js');
+    const { openTaskStatuses } = await import('../remediation/breaker.js');
+    const globalEnabled = await isAutoRemediationEnabled();
+    if (!globalEnabled) return;
+    // Circuit breaker: stop creating tasks when tasks are failing abnormally
+    const breaker = getRemediationBreaker();
+    const bk = breaker.canAutoCreate();
+    if (!bk.allowed) {
+      try {
+        const { appendAudit } = await import('../audit/routes.js');
+        await appendAudit({ action: 'remediation.breaker_blocked', targetType: 'device', targetId: updated.id, afterJson: { reason: bk.state.reason, detail: bk.state.detail } });
+      } catch {}
+      return;
+    }
+    // Device-health gate: only create auto tasks for devices with a fresh agent heartbeat
+    if (!isAgentOnline(ctx.agentHeartbeat) && !(await isAgentOnlineById(updated.id))) {
+      try {
+        const { appendAudit } = await import('../audit/routes.js');
+        await appendAudit({ action: 'remediation.auto_skipped_offline', targetType: 'device', targetId: updated.id, afterJson: { cve: cveId, risk } });
+      } catch {}
+      return;
+    }
+    // R6-4: per-tenant scoping - only THIS device's tenant may auto-remediate it.
+    const pol: any = await policyScoped('auto_remediate', (updated as any).tenantId);
+    if (!pol) return;
+    const cfg: any = typeof pol.configJson === 'string' ? JSON.parse(pol.configJson) : pol.configJson;
+    const threshold = cfg.riskThreshold ?? 90;
+    const allowActions: string[] = cfg.allowActions || ['pkg_update'];
+    // Route to the manager that can ACTUALLY fix the evidence package: apt
+    // cannot upgrade a pip/npm-installed package (production demo catch 2026-09-15).
+    const vendor = String(ctx.vendorRaw ?? '').trim().toLowerCase();
+    let action = vendor === 'pip' ? 'pip_update' : vendor === 'npm' ? 'npm_update' : 'pkg_update';
+    // QA F1.1: the allowActions gate moved BELOW the kernel reroute - an
+    // allowActions:['software_remove'] policy must be able to REACH the
+    // reroute (previously pkg_update failed the gate first and the purge
+    // path was dead code under its own most-likely config).
+    if (risk < threshold) return;
+    const requireApproval = cfg.requireApproval !== false;
+    // Empty-pkg guard (runs BEFORE the queue gates): package-less findings
+    // (lockfile-only trivy rows, whitespace names) must never auto-create a
+    // pkg_update - unverifiable nonsense tasks. Suppressed WITH an audit so
+    // the operator sees why the finding stays manual.
+    const autoPkg = String(ctx.pkgRaw ?? '').trim();
+    if (!autoPkg) {
+      try {
+        const { appendAudit } = await import('../audit/routes.js');
+        await appendAudit({ action: 'remediation.auto_suppressed_recent', targetType: 'device', targetId: updated.id, afterJson: { cve: cveId, pkg: '', risk, window: 'no-package-evidence', reason: 'no package evidence — needs operator review' } });
+      } catch {}
+      return;
+    }
+    // Package-name contract (QA MEDIUM-10): identical to manual create — shell
+    // unsafe strings, CVE/EOL ids, and lockfile-target identities never spawn
+    // tasks (they would fail at the host and pollute the breaker).
+    try {
+      const { SAFE_PKG_RE, INVALID_PKG_RE } = await import('../remediation/routes.js');
+      if (!SAFE_PKG_RE.test(autoPkg) || INVALID_PKG_RE.test(autoPkg)) {
+        try {
+          const { appendAudit } = await import('../audit/routes.js');
+          await appendAudit({ action: 'remediation.auto_suppressed_recent', targetType: 'device', targetId: updated.id, afterJson: { cve: cveId, pkg: autoPkg, risk, window: 'invalid-package-name', reason: 'evidence package name fails the create-time contract — needs operator review' } });
+        } catch {}
+        return;
+      }
+    } catch { /* regex module unavailable: fall through to creation (agent-side safeShellToken still guards) */ }
+    // Kernel-pinned packages (round-6): apt cannot upgrade a version-pinned
+    // package - the honest remediation is REMOVING the superseded one (purge).
+    // Reroute when the policy allows software_remove; otherwise suppress with
+    // an audit instead of queueing a doomed pkg_update.
+    const kernelPinned = isKernelPinnedPkg(autoPkg);
+    if (kernelPinned) {
+      if (allowActions.includes('software_remove')) {
+        action = 'software_remove';
+      } else {
+        // QA F1.3 throttle: the fan-out class means thousands of findings hit
+        // this branch per sweep - audit once per device+package per 24h.
+        let already = false;
+        try {
+          const since = new Date(Date.now() - 24 * 60 * 60 * 1000);
+          const prior: any[] = await prisma.auditEvent.findMany({
+            where: { action: 'remediation.auto_suppressed_recent', targetId: updated.id, createdAt: { gte: since } },
+            select: { afterJson: true }, take: 100, orderBy: { createdAt: 'desc' },
+          } as any);
+          already = prior.some((a: any) => {
+            try { const j = typeof a.afterJson === 'string' ? JSON.parse(a.afterJson) : a.afterJson; return j?.window === 'kernel-pinned-package' && String(j?.pkg || '') === autoPkg; } catch { return false; }
+          });
+        } catch {}
+        if (!already) {
+          try {
+            const { appendAudit } = await import('../audit/routes.js');
+            await appendAudit({ action: 'remediation.auto_suppressed_recent', targetType: 'device', targetId: updated.id, afterJson: { cve: cveId, pkg: autoPkg, risk, window: 'kernel-pinned-package', reason: 'superseded kernel package needs purge-removal; policy allowActions lacks software_remove' } });
+          } catch {}
+        }
+        return;
+      }
+    }
+    if (!allowActions.includes(action)) return;
+    // Dedup: skip if an open task already exists for this device+CVE+action.
+    const dup = await prisma.remediationTask.findFirst({
+      where: {
+        deviceId: updated.id,
+        action,
+        status: { in: openTaskStatuses() },
+        OR: [
+          { targetCve: cveId },
+          { findingId: _cid },
+          // One purge task per superseded PACKAGE fixes every CVE finding on
+          // it (4,074-row fan-out class) - package dedup for kernel-pinned.
+          ...(kernelPinned ? [{ targetPkg: autoPkg }] : []),
+        ],
+      },
+    });
+    if (dup) return; // already queued — keep silent (audit exists from creation)
+    // Verify-loop guard: terminal state for the same device+CVE+action in 24h
+    // means the fix didn't stick; an operator must look (manual is unlimited).
+    if (await prisma.remediationTask.findFirst({
+      where: {
+        deviceId: updated.id,
+        action,
+        status: { in: ['failed', 'verified', 'success', 'rolled_back', 'rejected', 'verify_failed'] },
+        // Pkg-keyed as well as CVE-keyed (round-5 E2): apt/pip failures are
+        // per-PACKAGE ("already newest version" repeats for every CVE of the
+        // package) - suppressing only by CVE let 9 doomed tasks pile up.
+        OR: [{ targetCve: cveId }, { targetPkg: autoPkg }],
+        updatedAt: { gte: new Date(Date.now() - 24 * 60 * 60 * 1000) },
+      },
+    })) {
+      try {
+        const { appendAudit } = await import('../audit/routes.js');
+        await appendAudit({ action: 'remediation.auto_suppressed_recent', targetType: 'device', targetId: updated.id, afterJson: { cve: cveId, pkg: ctx.pkgRaw, risk, window: '24h' } });
+      } catch {}
+      return;
+    }
+    // Change freeze (Tier 3): auto tasks are not created while frozen.
+    if ((await (async () => {
+      const { isFrozen } = await import('../policy/freeze.js');
+      // R6-4: freezes are restrictive - own-tenant + default platform freeze both hold.
+      const freezePols = await policiesScoped('freeze', (updated as any).tenantId, 'union');
+      return isFrozen(new Date(), freezePols.map((p: any) => ({ id: p.id, type: p.type, enabled: p.enabled, configJson: typeof p.configJson === 'string' ? JSON.parse(p.configJson) : p.configJson })), String(updated.group || 'default')).frozen;
+    })()) === true) {
+      try {
+        const { appendAudit } = await import('../audit/routes.js');
+        await appendAudit({ action: 'remediation.auto_frozen', targetType: 'device', targetId: updated.id, afterJson: { cve: cveId, pkg: ctx.pkgRaw, risk, note: 'change freeze active — finding stays open, task will be created after the freeze lifts' } });
+      } catch {}
+      return;
+    }
+    // Canary rings: ring N waits for a ring N-1 success on the same CVE.
+    {
+      const { rolloutGate } = await import('../policy/rings.js');
+      const rolloutGroups: string[] = Array.isArray(cfg.rolloutGroups) ? cfg.rolloutGroups : [];
+      if (rolloutGroups.length) {
+        const gate = await rolloutGate(String(updated.group || 'default'), rolloutGroups, async (prevGroup) => {
+          const ok = await prisma.remediationTask.findFirst({
+            where: {
+              status: { in: ['success', 'verified'] },
+              targetCve: cveId,
+              device: { group: prevGroup },
+            },
+            select: { id: true },
+          });
+          return !!ok;
+        });
+        if (!gate.allowed) {
+          try {
+            const { appendAudit } = await import('../audit/routes.js');
+            await appendAudit({ action: 'remediation.auto_ring_waiting', targetType: 'device', targetId: updated.id, afterJson: { cve: cveId, pkg: ctx.pkgRaw, risk, stage: gate.stage, reason: gate.reason } });
+          } catch {}
+          return;
+        }
+      }
+    }
+    const targetVersion = firstFixed(ctx.targetVersionRaw);
+    const params: any = { pkg: autoPkg, targetVersion, cve: cveId, ...(kernelPinned ? { purge: true } : {}) };
+    const payloadHash = 'sha256:' + crypto.createHash('sha256').update(JSON.stringify(params)).digest('hex').slice(0, 16);
+    const isSqlite = isSqliteUrl();
+    await prisma.remediationTask.create({
+      data: {
+        tenantId,
+        deviceId: updated.id,
+        findingId: _cid,
+        action,
+        paramsJson: isSqlite ? JSON.stringify(params) : params,
+        ...taskIndexFields(params),
+        payloadHash,
+        signature: signCommand(payloadHash),
+        status: requireApproval ? 'pending_approval' : 'scheduled',
+        dryRun: false,
+      } as any,
+    });
+    try {
+      const { appendAudit } = await import('../audit/routes.js');
+      await appendAudit({ action: 'remediation.auto_created', targetType: 'device', targetId: updated.id, afterJson: { cve: cveId, pkg: autoPkg, risk, policyId: pol.id, requireApproval, action } });
+    } catch {}
+    if (!requireApproval) {
+      // Mirrors POST /:id/approve's promotion (S2): the queue already owns it.
+      await prisma.finding.updateMany({
+        where: { id: _cid, status: { in: ['open', 'triaged', 'failed'] } },
+        data: { status: 'remediation_approved' } as any,
+      }).catch(() => {});
+    }
+  } catch (autoRemErr) {
+    // Never swallow silently again: log + audit. The task pipeline
+    // (create/sign/dispatch) must stay observable when it breaks.
+    console.warn('[auto-rem] trigger failed:', String(autoRemErr).slice(0, 200));
+    try {
+      const { appendAudit } = await import('../audit/routes.js');
+      await appendAudit({ action: 'remediation.auto_error', targetType: 'device', targetId: updated.id, afterJson: { error: String(autoRemErr).slice(0, 300) } });
+    } catch {}
+  }
+}
+
+// True when a trivy-reported CVE belongs to a REAL package on this device
+// (not a bare lockfile target): the candidate list feeding the auto trigger.
+const trivyRealPkg = (tv: any): string => String(tv?.pkg ?? '').trim();
 
 const DAY_MS = 86400000;
 
@@ -350,8 +599,7 @@ export async function hotfixCoverageForDevices(deviceIds: string[], osByDevice: 
       by: ['deviceId'],
       where: { deviceId: { in: winIds }, status: 'open', OR: [
         { vulnerability: { fixedVersion: { startsWith: 'KB' } } },
-        { evidenceJson: { contains: '"cpe":' } as any },
-        { evidenceJson: { contains: '"os":' } as any },
+        { evidenceKind: { in: ['windows-os', 'correlation'] } },
       ] },
       _count: { id: true },
     }).catch(() => [] as any[]);
@@ -497,6 +745,13 @@ inventoryRouter.get('/', async (req, res) => {
 });
 
 inventoryRouter.get('/:id', async (req, res) => {
+  // Tenant guard (round-3 TN2): console device reads are tenant-scoped;
+  // foreign-tenant ids answer 404 like unknown ones. Memory mode skips it.
+  {
+    const { deviceInTenant } = await import('../../lib/tenant.js');
+    const scoped = await deviceInTenant(req.params.id, req);
+    if (scoped === null && (await isDbAvailable())) return res.status(404).json({ error: 'Device not found', code: 'NOT_FOUND' });
+  }
   const data = await withDb(async () => {
     const d: any = await prisma.device.findUnique({ where: { id: req.params.id }, include: { agent: true, software: true } });
     if (!d) return null;
@@ -517,7 +772,7 @@ inventoryRouter.get('/:id', async (req, res) => {
     // it clean (Ubuntu backports) — without that context an analyst may
     // re-flag it manually. Count resolved-finding evidence per package name.
     const resolvedRows = await prisma.finding.findMany({
-      where: { deviceId: d.id, status: { in: ['verified_fixed', 'dismissed'] } },
+      where: { deviceId: d.id, status: { in: ['verified_fixed', 'verified', 'dismissed', 'false_positive'] } },
       select: { evidenceJson: true },
       take: 2000,
     }).catch(() => [] as any[]);
@@ -800,8 +1055,7 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
               await reopenCorrelationFinding(existingFinding, v, s, updated);
             }
             if (!existingFinding) {
-              const risk = computeRiskScore({ cvss: v.cvss, isKev: v.kev, criticality: updated.criticality || 3, exploitMaturity: epssMaturity(v) });
-              const slaDue = computeSlaDue(risk, v.kev, v.cvss);
+              const { riskScore: risk, slaDue } = findingRiskFor(v, updated);
               const evidence: any = { software: s, matchedAlias: true, cpe: s.cpe || `${s.name} ${s.version}`, fixedVersion: v.fixedVersion };
               // Unique index race guard: a parallel inventory POST may insert
               // the same (device, vulnerability) between our findFirst and
@@ -814,6 +1068,7 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
                   status: 'open',
                   riskScore: risk,
                   evidenceJson: isSqlite ? JSON.stringify(evidence) : evidence,
+                  ...findingIndexFields(evidence),
                   slaDue,
                 } as any,
               }).catch((createErr: any) => {
@@ -825,159 +1080,9 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
                 const { appendAudit } = await import('../audit/routes.js');
                 await appendAudit({ action: 'finding.discovered', targetType: 'finding', targetId: createdFinding.id, afterJson: { cve: v.cveId, host: updated.hostname, software: `${s.name} ${s.version}`, risk } });
               } catch {}
-              // Auto-remediation check (global toggle + breaker + device health + policy + risk >= threshold + open-task dedup)
-              try {
-                const { isAutoRemediationEnabled } = await import('../settings/routes.js');
-                const { getRemediationBreaker } = await import('../remediation/breaker-instance.js');
-                const { openTaskStatuses } = await import('../remediation/breaker.js');
-                const globalEnabled = await isAutoRemediationEnabled();
-                if (!globalEnabled) {
-                  // Auto-remediation is globally disabled — skip
-                } else {
-                // Circuit breaker: stop creating tasks when tasks are failing abnormally
-                const breaker = getRemediationBreaker();
-                const bk = breaker.canAutoCreate();
-                if (!bk.allowed) {
-                  try {
-                    const { appendAudit } = await import('../audit/routes.js');
-                    await appendAudit({ action: 'remediation.breaker_blocked', targetType: 'device', targetId: updated.id, afterJson: { reason: bk.state.reason, detail: bk.state.detail } });
-                  } catch {}
-                } else
-                // Device-health gate: only create auto tasks for devices with a
-                // fresh agent heartbeat (agents poll ~30s; 15 min = visibly stale)
-                if (!isAgentOnline(dev.agent?.lastHeartbeat) && !(await isAgentOnlineById(updated.id))) {
-                  try {
-                    const { appendAudit } = await import('../audit/routes.js');
-                    await appendAudit({ action: 'remediation.auto_skipped_offline', targetType: 'device', targetId: updated.id, afterJson: { cve: v.cveId, risk } });
-                  } catch {}
-                } else {
-                const pol: any = await prisma.policy.findFirst({ where: { type: 'auto_remediate', enabled: true }, orderBy: { updatedAt: 'desc' } });
-                if (pol) {
-                  const cfg: any = typeof pol.configJson === 'string' ? JSON.parse(pol.configJson) : pol.configJson;
-                  const threshold = cfg.riskThreshold ?? 90;
-                  const allowActions: string[] = cfg.allowActions || ['pkg_update'];
-                  if (risk >= threshold && allowActions.includes('pkg_update')) {
-                    const requireApproval = cfg.requireApproval !== false;
-                    // Dedup: skip if an open task already exists for this
-                    // device+CVE+action (pending/scheduled/dispatched/executing).
-                    // Without this, every 6h scan re-creates the same task
-                    // while the first one waits in the queue.
-                    const dup = await prisma.remediationTask.findFirst({
-                      where: {
-                        deviceId: updated.id,
-                        action: 'pkg_update',
-                        status: { in: openTaskStatuses() },
-                        OR: [
-                          { paramsJson: { contains: v.cveId } as any },
-                          { findingId: createdFinding.id },
-                        ],
-                      },
-                    });
-                    if (dup) {
-                      // already queued — keep the audit trail but do not duplicate
-                    } else
-                    // Verify-loop guard: if the same device+CVE+action reached a
-                    // terminal state within the last 24h, don't auto-recreate —
-                    // the fix didn't stick or was rolled back; an operator must
-                    // look at it (manual creation is never suppressed).
-                    if (await prisma.remediationTask.findFirst({
-                      where: {
-                        deviceId: updated.id,
-                        action: 'pkg_update',
-                        status: { in: ['failed', 'verified', 'success', 'rolled_back', 'rejected'] },
-                        paramsJson: { contains: v.cveId } as any,
-                        updatedAt: { gte: new Date(Date.now() - 24 * 60 * 60 * 1000) },
-                      },
-                    })) {
-                      try {
-                        const { appendAudit } = await import('../audit/routes.js');
-                        await appendAudit({ action: 'remediation.auto_suppressed_recent', targetType: 'device', targetId: updated.id, afterJson: { cve: v.cveId, pkg: s.name, risk, window: '24h' } });
-                      } catch {}
-                    } else
-                    // Change freeze: auto tasks are not created while a freeze
-                    // policy covers this device group (Tier 3).
-                    if ((await (async () => {
-                      const { isFrozen } = await import('../policy/freeze.js');
-                      const freezePols = await prisma.policy.findMany({ where: { type: 'freeze', enabled: true } });
-                      return isFrozen(new Date(), freezePols.map((p: any) => ({ id: p.id, type: p.type, enabled: p.enabled, configJson: typeof p.configJson === 'string' ? JSON.parse(p.configJson) : p.configJson })), String(updated.group || 'default')).frozen;
-                    })()) === true) {
-                      try {
-                        const { appendAudit } = await import('../audit/routes.js');
-                        await appendAudit({ action: 'remediation.auto_frozen', targetType: 'device', targetId: updated.id, afterJson: { cve: v.cveId, pkg: s.name, risk, note: 'change freeze active — finding stays open, task will be created after the freeze lifts' } });
-                      } catch {}
-                    } else
-                    // Canary rings: auto tasks for ring N wait until ring N-1
-                    // already has a success/verified task for the same CVE.
-                    if ((await (async () => {
-                      const { rolloutGate } = await import('../policy/rings.js');
-                      const rolloutGroups: string[] = Array.isArray(cfg.rolloutGroups) ? cfg.rolloutGroups : [];
-                      if (!rolloutGroups.length) return false; // no rings -> no gate
-                      const gate = await rolloutGate(String(updated.group || 'default'), rolloutGroups, async (prevGroup) => {
-                        const ok = await prisma.remediationTask.findFirst({
-                          where: {
-                            status: { in: ['success', 'verified'] },
-                            paramsJson: { contains: v.cveId } as any,
-                            device: { group: prevGroup },
-                          },
-                          select: { id: true },
-                        });
-                        return !!ok;
-                      });
-                      if (!gate.allowed) {
-                        try {
-                          const { appendAudit } = await import('../audit/routes.js');
-                          await appendAudit({ action: 'remediation.auto_ring_waiting', targetType: 'device', targetId: updated.id, afterJson: { cve: v.cveId, pkg: s.name, risk, stage: gate.stage, reason: gate.reason } });
-                        } catch {}
-                      }
-                      return !gate.allowed;
-                    })()) === true) {
-                      // ring gate blocked — audit already written
-                    } else {
-                    // Empty-pkg guard (mirrors POST /remediations/preview):
-                    // package-less findings (EOL detectors, whitespace-only
-                    // names) must never auto-create a pkg_update — they would
-                    // be unverifiable nonsense tasks. Skip with an audit.
-                    const autoPkg = String((s as any)?.name || '').trim();
-                    if (!autoPkg) {
-                      try {
-                        const { appendAudit } = await import('../audit/routes.js');
-                        await appendAudit({ action: 'remediation.auto_suppressed_recent', targetType: 'device', targetId: updated.id, afterJson: { cve: v.cveId, pkg: '', risk, window: 'no-package-evidence', reason: 'no package evidence — needs operator review' } });
-                      } catch {}
-                    } else {
-                    const params: any = { pkg: autoPkg, targetVersion: v.fixedVersion || 'latest', cve: v.cveId };
-                    const payloadHash = 'sha256:' + crypto.createHash('sha256').update(JSON.stringify(params)).digest('hex').slice(0, 16);
-                    await prisma.remediationTask.create({
-                      data: {
-                        tenantId,
-                        deviceId: updated.id,
-                        findingId: createdFinding.id,
-                        action: 'pkg_update',
-                        paramsJson: isSqlite ? JSON.stringify(params) : params,
-                        payloadHash,
-                        signature: signCommand(payloadHash),
-                        status: requireApproval ? 'pending_approval' : 'scheduled',
-                        dryRun: false,
-                      } as any,
-                    });
-                    try {
-                      const { appendAudit } = await import('../audit/routes.js');
-                      await appendAudit({ action: 'remediation.auto_created', targetType: 'device', targetId: updated.id, afterJson: { cve: v.cveId, pkg: s.name, risk, policyId: pol.id, requireApproval } });
-                    } catch {}
-                    }
-                    }
-                  }
-                }
-                }
-                }
-              } catch (autoRemErr) {
-                // Never swallow silently again: log + audit. The task pipeline
-                // (create/sign/dispatch) must stay observable when it breaks.
-                console.warn('[auto-rem] trigger failed:', String(autoRemErr).slice(0, 200));
-                try {
-                  const { appendAudit } = await import('../audit/routes.js');
-                  await appendAudit({ action: 'remediation.auto_error', targetType: 'device', targetId: updated.id, afterJson: { error: String(autoRemErr).slice(0, 300) } });
-                } catch {}
-              }
+              // Auto-remediation (shared trigger - GAP2 extraction): all gates
+              // moved verbatim into maybeAutoRemediate above.
+              await maybeAutoRemediate({ device: updated, agentHeartbeat: dev?.agent?.lastHeartbeat ?? null, tenantId, createdFindingId: createdFinding.id, cveId: v.cveId, pkgRaw: s.name, targetVersionRaw: v.fixedVersion, risk, vendorRaw: (s as any).vendor });
             }
           }
         }
@@ -1003,10 +1108,22 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
         for (const tv of trivy) {
           if (!tv?.cve || !/^CVE-/i.test(String(tv.cve))) continue;
           const cveId = String(tv.cve).toUpperCase();
-          // Keep the entry with the highest CVSS per CVE
+          // Keep the entry with the highest CVSS per CVE. The finding row is
+          // unique per (device, CVE), so a second package hit by the SAME CVE
+          // would silently lose its name — accumulate the extra package names
+          // (alsoPkgs) onto the kept entry instead of dropping them.
           const existing = trivyMap.get(cveId);
-          if (!existing || (typeof tv.cvss === 'number' && tv.cvss > (existing.cvss || 0))) {
+          if (!existing) {
             trivyMap.set(cveId, tv);
+          } else if (typeof tv.cvss === 'number' && tv.cvss > (existing.cvss || 0)) {
+            const extra = [String(existing.pkg ?? '').trim(), ...((existing as any).alsoPkgs || [])].filter(Boolean);
+            (tv as any).alsoPkgs = Array.from(new Set([...extra, ...(String(tv.pkg ?? '').trim() ? [] : [])]));
+            trivyMap.set(cveId, tv);
+          } else {
+            const nm = String(tv.pkg ?? '').trim();
+            if (nm && nm !== String(existing.pkg ?? '').trim()) {
+              (existing as any).alsoPkgs = Array.from(new Set([...((existing as any).alsoPkgs || []), nm]));
+            }
           }
         }
         const trivyList = [...trivyMap.values()];
@@ -1033,6 +1150,7 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
               // Preserve aliases + existing KEV intel, add pkg
               const aliasSet = new Set(String(existingVuln.aliases || '').split(',').map((s: string) => s.trim()).filter(Boolean));
               if (tv.pkg) aliasSet.add(String(tv.pkg).toLowerCase());
+              for (const ap of (tv as any).alsoPkgs || []) if (ap) aliasSet.add(String(ap).toLowerCase());
               aliasSet.add('trivy');
               const aliases = [...aliasSet].join(',');
               // KEV is upgrade-only: intel DB or agent-side KEV cache can flag it, never unflag
@@ -1053,8 +1171,9 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
             } else {
               // New CVE: honor agent-side KEV cache flag (agent merges CISA KEV offline bundle)
               const fullDesc = tv.description ? String(tv.description).slice(0, 2000) : '';
+              const aliasNames = Array.from(new Set([tv.pkg, ...((tv as any).alsoPkgs || [])].filter(Boolean).map((p: string) => String(p).toLowerCase())));
               toCreate.push(prisma.vulnerability.create({
-                data: { cveId, cvss, kev: tv.kev === true, description: fullDesc || (tv.title ? String(tv.title).slice(0, 500) : `Trivy: ${tv.pkg}`), fixedVersion: tv.fixed ? String(tv.fixed) : undefined, aliases: tv.pkg ? `${String(tv.pkg).toLowerCase()},trivy` : 'trivy' },
+                data: { cveId, cvss, kev: tv.kev === true, description: fullDesc || (tv.title ? String(tv.title).slice(0, 500) : `Trivy: ${tv.pkg}`), fixedVersion: tv.fixed ? String(tv.fixed) : undefined, aliases: aliasNames.length ? `${aliasNames.join(',')},trivy` : 'trivy' },
               }).then((v: any) => { vulnIdMap.set(cveId, v.id); return v; }).catch(() => null));
             }
           }
@@ -1070,8 +1189,7 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
           if (flippedIds.length) {
             const openF = await prisma.finding.findMany({ where: { vulnerabilityId: { in: flippedIds }, status: 'open' }, include: { vulnerability: true, device: true } as any });
             for (const f of openF as any[]) {
-              const risk = computeRiskScore({ cvss: f.vulnerability.cvss, isKev: true, criticality: f.device?.criticality || 3, exploitMaturity: epssMaturity(f.vulnerability) });
-              const slaDue = computeSlaDue(risk, true, f.vulnerability.cvss);
+              const { riskScore: risk, slaDue } = findingRiskFor({ ...(f.vulnerability || {}), kev: true }, f.device);
               await prisma.finding.update({ where: { id: f.id }, data: { riskScore: risk, slaDue } }).catch(() => {});
             }
             if (process.env.LOG_LEVEL === 'debug') console.log(`[trivy] KEV flip recomputed ${openF.length} open findings`);
@@ -1083,7 +1201,7 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
         // 3. Batch-create findings: get existing finding keys for this device, skip already-known
         const existingFindings = await prisma.finding.findMany({
           where: { deviceId: updated.id },
-          select: { id: true, vulnerabilityId: true, status: true },
+          select: { id: true, vulnerabilityId: true, status: true, evidenceJson: true },
         });
         const existingFindingSet = new Set(existingFindings.map((f: any) => f.vulnerabilityId));
         // Rediscovered CVEs on rows previously resolved (verified_fixed /
@@ -1094,7 +1212,16 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
         // alias-correlation reopen above.)
         const vulnIdToFinding = new Map(existingFindings.map((f: any) => [f.vulnerabilityId, f]));
 
+        // Package identity for trivy rows (production readiness 2026-09-15):
+        // fs-mode lockfile records can arrive with a BLANK PkgName; the row must
+        // not render package-less. Fallback ladder: reported pkg -> prior
+        // evidence identity of the same finding (reopen merge, no clobber) ->
+        // scan target file (lockfiles carry real identity) -> ''.
+        const targetLabel = (t: any) => { const s = String(t ?? '').trim(); return s && !['/', '.', '\\'].includes(s) ? s : ''; };
+        const trivyPkgFor = (tv: any, priorIdentity: string) => String(tv.pkg ?? '').trim() || priorIdentity || targetLabel(tv.target);
+
         const newFindings: any[] = [];
+        const autoCandidates: Array<{ vulnerabilityId: string; cveId: string; pkg: string; targetVersion: string | null; risk: number }> = [];
         for (const tv of trivyList) {
           const cveId = String(tv.cve).toUpperCase();
           const vulnId = vulnIdMap.get(cveId);
@@ -1106,12 +1233,19 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
               const cvss = typeof tv.cvss === 'number' ? tv.cvss : null;
               const vulnRow = existingVulnMap.get(cveId);
               const isKev = vulnRow?.kev === true || tv.kev === true;
-              const risk = computeRiskScore({ cvss, isKev, criticality: updated.criticality || 3, exploitMaturity: epssMaturity(vulnRow) });
-              const evidence: any = { scanner: 'trivy', pkg: tv.pkg, installed: tv.installed, fixed: tv.fixed, severity: tv.severity, target: tv.target, reopenedAt: new Date().toISOString() };
+              const { riskScore: risk, slaDue } = findingRiskFor({ ...(vulnRow || {}), cvss, kev: isKev }, updated);
+              let priorIdentity = '';
+              try { priorIdentity = deriveFindingPackage(prior.evidenceJson); } catch { /* malformed prior evidence: no identity to carry */ }
+              const mergedPkg = trivyPkgFor(tv, priorIdentity);
+              const evidence: any = { scanner: 'trivy', pkg: mergedPkg, installed: tv.installed, fixed: tv.fixed, severity: tv.severity, target: tv.target, ...(((tv as any).alsoPkgs || []).length ? { alsoPkgs: (tv as any).alsoPkgs } : {}), reopenedAt: new Date().toISOString() };
+              if (priorIdentity && mergedPkg && mergedPkg !== String(tv.pkg ?? '').trim()) evidence.priorPackage = priorIdentity;
               await prisma.finding.update({
                 where: { id: prior.id },
-                data: { status: 'open', riskScore: risk, slaDue: computeSlaDue(risk, isKev, cvss), evidenceJson: isSqlite ? JSON.stringify(evidence) : evidence },
+                data: { status: 'open', riskScore: risk, slaDue, evidenceJson: isSqlite ? JSON.stringify(evidence) : evidence, ...findingIndexFields(evidence) },
               }).catch(() => null);
+              // Regression after a fix: the same trigger stack may re-queue the
+              // patch (its own dup/24h guards decide). GAP2 coverage for reopen.
+              autoCandidates.push({ vulnerabilityId: vulnId, cveId, pkg: trivyRealPkg(tv), targetVersion: tv.fixed ? String(tv.fixed) : null, risk });
             }
             continue;
           }
@@ -1119,13 +1253,13 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
           // KEV status: intel DB (seeded/imported) wins, else agent-side flag from its offline KEV cache
           const vulnRow = existingVulnMap.get(cveId);
           const isKev = vulnRow?.kev === true || tv.kev === true;
-          const risk = computeRiskScore({ cvss, isKev, criticality: updated.criticality || 3, exploitMaturity: epssMaturity(vulnRow) });
-          const slaDue = computeSlaDue(risk, isKev, cvss);
-          const evidence: any = { scanner: 'trivy', pkg: tv.pkg, installed: tv.installed, fixed: tv.fixed, severity: tv.severity, target: tv.target };
+          const { riskScore: risk, slaDue } = findingRiskFor({ ...(vulnRow || {}), cvss, kev: isKev }, updated);
+          const evidence: any = { scanner: 'trivy', pkg: trivyPkgFor(tv, ''), installed: tv.installed, fixed: tv.fixed, severity: tv.severity, target: tv.target, ...(((tv as any).alsoPkgs || []).length ? { alsoPkgs: (tv as any).alsoPkgs } : {}) };
           newFindings.push({
             tenantId, deviceId: updated.id, vulnerabilityId: vulnId, status: 'open', riskScore: risk,
-            evidenceJson: isSqlite ? JSON.stringify(evidence) : evidence, slaDue,
+            evidenceJson: isSqlite ? JSON.stringify(evidence) : evidence, slaDue, ...findingIndexFields(evidence),
           });
+          autoCandidates.push({ vulnerabilityId: vulnId, cveId, pkg: trivyRealPkg(tv), targetVersion: tv.fixed ? String(tv.fixed) : null, risk });
         }
 
         // createMany is atomic and much faster than individual creates.
@@ -1154,6 +1288,45 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
           } catch {}
         }
 
+        // GAP2 (production readiness 2026-09-15): trivy discovery/reopen feeds
+        // the SAME auto-remediation trigger as alias-correlation. Cheap when
+        // the feature is off (one settings read), real package names only
+        // (lockfile-target identities cannot be patched by pkg_update).
+        if (autoCandidates.length) {
+          try {
+            const sm: any = await import('../settings/routes.js');
+            if (await sm.isAutoRemediationEnabled()) {
+              for (const cand of autoCandidates) {
+                const frow: any = await prisma.finding.findFirst({ where: { deviceId: updated.id, vulnerabilityId: cand.vulnerabilityId }, select: { id: true } });
+                if (!frow) continue;
+                if (!cand.pkg) {
+                  // Empty identity: let the trigger itself file the
+                  // no-package-evidence suppression audit (operator visibility).
+                  await maybeAutoRemediate({ device: updated, agentHeartbeat: dev?.agent?.lastHeartbeat ?? null, tenantId, createdFindingId: frow.id, cveId: cand.cveId, pkgRaw: '', targetVersionRaw: cand.targetVersion, risk: cand.risk });
+                  continue;
+                }
+                // E3 (round-5): trivy lockfile/ecosystem hits (node_modules,
+                // Go module deps) are NOT host packages - only queue when the
+                // package exists in this device's real inventory.
+                let swRow: any = null;
+                try {
+                  swRow = await prisma.software.findFirst({ where: { OR: [{ deviceId: updated.id, name: cand.pkg }, { deviceId: updated.id, name: cand.pkg.toLowerCase() }] }, select: { vendor: true, name: true } });
+                } catch {}
+                if (!swRow) {
+                  try {
+                    const { appendAudit } = await import('../audit/routes.js');
+                    await appendAudit({ action: 'remediation.auto_suppressed_recent', targetType: 'device', targetId: updated.id, afterJson: { cve: cand.cveId, pkg: cand.pkg, risk: cand.risk, window: 'not-a-host-package', reason: 'lockfile/ecosystem finding - no matching installed Software row; host manager cannot patch it' } });
+                  } catch {}
+                  continue;
+                }
+                await maybeAutoRemediate({ device: updated, agentHeartbeat: dev?.agent?.lastHeartbeat ?? null, tenantId, createdFindingId: frow.id, cveId: cand.cveId, pkgRaw: cand.pkg, targetVersionRaw: cand.targetVersion, risk: cand.risk, vendorRaw: swRow.vendor });
+              }
+            }
+          } catch (e) {
+            console.warn('[auto-rem] trivy-path trigger failed', String(e).slice(0, 160));
+          }
+        }
+
         // ── Scanner-absence resolution ─────────────────────────────────────
         // A trivy scan that no longer reports a CVE IS the verification that
         // the vulnerability is gone (package upgraded/removed — semantic
@@ -1171,7 +1344,7 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
           const seenCveIds = [...trivyMap.keys()];
           const seenSet = new Set(seenCveIds);
           openTrivyCount = await prisma.finding.count({
-            where: { deviceId: updated.id, status: { in: ['open', 'triaged', 'remediation_approved', 'in_progress', 'failed'] }, evidenceJson: { contains: '"scanner":"trivy"' } as any },
+            where: { deviceId: updated.id, status: { in: ['open', 'triaged', 'remediation_approved', 'in_progress', 'failed'] }, evidenceKind: 'trivy' },
           }).catch(() => 0);
           const smallScan = seenCveIds.length < Math.max(10, openTrivyCount * 0.1) && openTrivyCount >= 50;
           if (seenCveIds.length > 0 && !smallScan) {
@@ -1179,7 +1352,7 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
               where: {
                 deviceId: updated.id,
                 status: { in: ['open', 'triaged', 'remediation_approved', 'in_progress', 'failed'] },
-                evidenceJson: { contains: '"scanner":"trivy"' } as any,
+                evidenceKind: 'trivy',
               },
               select: { id: true, evidenceJson: true, vulnerability: { select: { cveId: true } } },
               take: 6000,
@@ -1194,7 +1367,7 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
                   const res = { scanner: 'trivy', verified: true, method: 'scanner-absent', verifiedAt: now.toISOString(), priorEvidence: prior };
                   const out = await prisma.finding.update({
                     where: { id: f.id },
-                    data: { status: 'verified_fixed', lastSeen: now, evidenceJson: (isSqlite ? JSON.stringify(res) : res) as any },
+                    data: { status: 'verified_fixed', lastSeen: now, evidenceJson: (isSqlite ? JSON.stringify(res) : res) as any, ...findingIndexFields(res) },
                   }).catch(() => null);
                   // Attestation evidence for the Evidence modal: pre = the scan
                   // that flagged the CVE, post = this scan that no longer sees it.
@@ -1202,6 +1375,7 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
                     deviceId: updated.id, findingId: f.id,
                     preJson: prior || { cve: f.vulnerability?.cveId }, postJson: { verified: true, method: 'scanner-absent', scanCves: seenSet.size },
                     preHash: 'sha256:flagged', postHash: 'sha256:absent-' + String(f.id).slice(-8),
+                    verified: true, // top-level attestation flag the evidence-diff endpoint requires
                     createdAt: now.toISOString(),
                   }).catch(() => null);
                   return out;
@@ -1216,36 +1390,42 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
         } catch (e) {
           console.warn('[inventory] scanner-absence resolution failed', String(e).slice(0, 200));
         }
-
-        // ── Version-compare resolution (alias-correlation findings) ────────
-        // Open correlation findings resolve when EITHER:
-        //  (a) no installed software version-matches the vulnerability anymore
-        //      (upgraded past fixed / package removed), OR
-        //  (b) trivy ran this cycle and did NOT report the CVE at all — on a
-        //      distro host trivy's Ubuntu-aware data is authoritative, so an
-        //      absent CVE means backported fixes the upstream version-compare
-        //      can't see (e.g. python3-urllib3 1.25.8-2ubuntu0.4 vs upstream
-        //      fixed 1.26.17 — apt backport, actually patched).
-        // Runs AFTER the trivy block so trivyMap is in scope. Same pool
-        // discipline (JS filter + chunked writes) and inventory-collapse guard
-        // as the trivy-side resolver.
-        try {
+      } catch (e) {
+        console.warn('[inventory] trivy ingest failed', String(e).slice(0, 300));
+      }
+    }
+    // ── Version-compare resolution (alias-correlation findings) ────────
+    // Open correlation findings resolve when EITHER:
+    //  (a) no installed software version-matches the vulnerability anymore
+    //      (upgraded past fixed / package removed), OR
+    //  (b) trivy ran this cycle and did NOT report the CVE at all — on a
+    //      distro host trivy's Ubuntu-aware data is authoritative, so an
+    //      absent CVE means backported fixes the upstream version-compare
+    //      can't see (e.g. python3-urllib3 1.25.8-2ubuntu0.4 vs upstream
+    //      fixed 1.26.17 — apt backport, actually patched).
+    // Lives OUTSIDE the if(trivy) wrapper (live purge E2E 2026-09-15: nested
+    // inside it, a post-remediation inventory WITHOUT a trivy section skipped
+    // this resolver entirely and 4,073 purged-package findings stayed open
+    // forever). trivySeen/openTrivyCount were already hoisted for exactly
+    // this. Same pool discipline (JS filter + chunked writes) and
+    // inventory-collapse guard as the trivy-side resolver.
+    try {
           const swRows = parsed.data.collectors?.software || [];
           const storedSw = await prisma.software.count({ where: { deviceId: updated.id } });
           const isSqlite2 = isSqliteUrl();
-          const trivyRan = trivyMap.size > 0 && (trivyMap.size >= Math.max(10, openTrivyCount * 0.1) || openTrivyCount < 50);
+          const trivyRan = trivySeen.size > 0 && (trivySeen.size >= Math.max(10, openTrivyCount * 0.1) || openTrivyCount < 50);
           if (swRows.length > 0 && (storedSw === 0 || swRows.length >= storedSw * 0.5)) {
             const openCorr: any[] = await prisma.finding.findMany({
               where: {
                 deviceId: updated.id,
                 status: { in: ['open', 'triaged', 'remediation_approved', 'in_progress', 'failed'] },
-                evidenceJson: { contains: '"matchedAlias"' } as any,
+                evidenceKind: 'correlation',
               },
               select: { id: true, evidenceJson: true, vulnerabilityId: true, vulnerability: { select: { cveId: true } } },
               take: 6000,
             });
             const toResolve = openCorr.filter((f: any) => {
-              if (trivyRan && !trivyMap.has(f.vulnerability.cveId)) return true; // trivy: not vulnerable
+              if (trivyRan && !trivySeen.has(f.vulnerability.cveId)) return true; // trivy: not vulnerable
               return !matchedVulnIds.has(f.vulnerabilityId); // upstream compare: no longer matches
             });
             if (toResolve.length) {
@@ -1253,19 +1433,20 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
             for (let i = 0; i < toResolve.length; i += 10) {
               await Promise.all(toResolve.slice(i, i + 10).map(async (f: any) => {
                 const prior = typeof f.evidenceJson === 'string' ? (() => { try { return JSON.parse(f.evidenceJson); } catch { return null; } })() : f.evidenceJson;
-                const method = trivyRan && !trivyMap.has(f.vulnerability.cveId) ? 'scanner-absent' : (prior?.software ? 'version-gone' : 'scanner-absent');
+                const method = trivyRan && !trivySeen.has(f.vulnerability.cveId) ? 'scanner-absent' : (prior?.software ? 'version-gone' : 'scanner-absent');
                 const res = { matchedAlias: true, verified: true, method, verifiedAt: now.toISOString(), priorEvidence: prior };
                 const out = await prisma.finding.update({
                   where: { id: f.id },
-                  data: { status: 'verified_fixed', lastSeen: now, evidenceJson: (isSqlite2 ? JSON.stringify(res) : res) as any },
+                  data: { status: 'verified_fixed', lastSeen: now, evidenceJson: (isSqlite2 ? JSON.stringify(res) : res) as any, ...findingIndexFields(res) },
                 }).catch(() => null);
                 // Attestation evidence for the Evidence modal: pre = the flagged
                 // software snapshot, post = this cycle's verdict.
                 storeEvidence({
                   deviceId: updated.id, findingId: f.id,
-                  preJson: prior?.software || { cve: f.vulnerability?.cveId }, postJson: { verified: true, method, reportedByTrivy: trivyMap.has(f.vulnerability.cveId) },
-                  preHash: 'sha256:flagged', postHash: 'sha256:resolved-' + String(f.id).slice(-8),
-                  createdAt: now.toISOString(),
+                  preJson: prior?.software || { cve: f.vulnerability?.cveId }, postJson: { verified: true, method, reportedByTrivy: trivySeen.has(f.vulnerability.cveId) },
+                    preHash: 'sha256:flagged', postHash: 'sha256:resolved-' + String(f.id).slice(-8),
+                    verified: true, // top-level attestation flag the evidence-diff endpoint requires
+                    createdAt: now.toISOString(),
                 }).catch(() => null);
                 return out;
               }));
@@ -1276,13 +1457,9 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
               } catch {}
             }
           }
-        } catch (e) {
-          console.warn('[inventory] correlation resolution failed', String(e).slice(0, 200));
-        }
       } catch (e) {
-        console.warn('[inventory] trivy ingest failed', String(e).slice(0, 300));
+        console.warn('[inventory] correlation resolution failed', String(e).slice(0, 200));
       }
-    }
     // osquery enrichment: batch-merge software into inventory
     const oq = (parsed.data.collectors as any)?.osquery;
     if (oq && Array.isArray(oq.software)) {
@@ -1345,11 +1522,33 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
       update: { ...(reportedIp ? { ipAddress: reportedIp } : {}), lastHeartbeat: new Date(), status: 'active', ...(agentVersion ? { version: agentVersion } : {}) },
       create: { deviceId: updated.id, version: agentVersion || '0.1.0', status: 'active', ...(reportedIp ? { ipAddress: reportedIp } : {}) },
     });
+    // Lifecycle sync FIRST (round-5 G1): osBuild is persisted above; classify
+    // the OS and let an EOL verdict + windows-os catalog create their findings
+    // BEFORE the Scan rows are stamped completed - so no finding's lastSeen is
+    // newer than the scan that produced it (forensic ordering invariant).
+    // Wrapped so a lifecycle failure can never fail the inventory ingest.
+    try {
+      const { refreshDeviceLifecycle } = await import('../../lib/lifecycle-sync.js');
+      await refreshDeviceLifecycle(updated.id);
+    } catch (e) {
+      console.warn('[inventory] lifecycle sync failed', String(e).slice(0, 150));
+    }
+    try {
+      const { evaluateWindowsOs } = await import('../../lib/lifecycle-sync.js');
+      await evaluateWindowsOs(updated.id);
+    } catch (e) {
+      console.warn('[inventory] windows-os evaluate failed:', String(e).slice(0, 200));
+    }
     // Mark any requested/running scans for this device as completed (real scan cycle)
     try {
       const openScans = await prisma.scan.findMany({ where: { deviceId: updated.id, status: { in: ['requested', 'running'] } } });
       for (const sc of openScans) {
-        await prisma.scan.update({ where: { id: sc.id }, data: { status: 'completed', finishedAt: new Date(), reportHash: 'sha256:' + crypto.createHash('sha256').update(JSON.stringify(parsed.data.collectors?.software || [])).digest('hex').slice(0, 16) } });
+        const reportHash = 'sha256:' + crypto.createHash('sha256').update(JSON.stringify(parsed.data.collectors?.software || [])).digest('hex').slice(0, 16);
+        await prisma.scan.update({ where: { id: sc.id }, data: { status: 'completed', finishedAt: new Date(), reportHash } });
+        // Scan lifecycle auditability (field-test round 3: scans had ZERO audit
+        // events and startedAt was rewritten at delivery, so scan timing was
+        // not forensically reconstructable).
+        await appendAuditSafe({ action: 'scan.completed', targetType: 'scan', targetId: sc.id, afterJson: { deviceId: updated.id, requestedAt: sc.startedAt, reportHash } });
       }
     } catch {}
     // Record the ingest itself as a completed scan row: the agent inventory
@@ -1366,22 +1565,6 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
       const stale: any[] = await prisma.scan.findMany({ where: { deviceId: updated.id }, select: { id: true }, orderBy: { startedAt: 'desc' }, skip: 20 });
       if (stale.length) await prisma.scan.deleteMany({ where: { id: { in: stale.map((s: any) => s.id) } } });
     } catch {}
-    // Lifecycle sync: osBuild is persisted above, this ingest's findings exist —
-    // now classify the OS (Device.lifecycleState) and let an EOL verdict create
-    // its detector finding + uplift/compress this device's open findings.
-    // Wrapped so a lifecycle failure can never fail the inventory ingest.
-    try {
-      const { refreshDeviceLifecycle } = await import('../../lib/lifecycle-sync.js');
-      await refreshDeviceLifecycle(updated.id);
-    } catch (e) {
-      console.warn('[inventory] lifecycle sync failed', String(e).slice(0, 150));
-    }
-    try {
-      const { evaluateWindowsOs } = await import('../../lib/lifecycle-sync.js');
-      await evaluateWindowsOs(updated.id);
-    } catch (e) {
-      console.warn('[inventory] windows-os evaluate failed:', String(e).slice(0, 200));
-    }
     // Auto-verify: fresh inventory is exactly what verification needs. Any task
     // sitting in `success` for this device is re-checked with manual-Verify
     // semantics (honored by the auto_verify_remediation toggle, default ON).
@@ -1561,6 +1744,11 @@ inventoryRouter.post('/:id/posture', async (req, res) => {
 // /agents/:id/posture (agent-scope). Latest audit only - findings belong to
 // their audit and full history is retained per audit.
 inventoryRouter.get('/:id/posture', async (req, res) => {
+  {
+    const { deviceInTenant } = await import('../../lib/tenant.js');
+    const scoped = await deviceInTenant(req.params.id, req);
+    if (scoped === null && (await isDbAvailable())) return res.status(404).json({ error: 'No posture audit for this device' });
+  }
   const result = await withDb<any | null>(async () => {
     const audits = await prisma.postureAudit.findMany({
       where: { deviceId: req.params.id },
@@ -1568,7 +1756,16 @@ inventoryRouter.get('/:id/posture', async (req, res) => {
       take: 1,
       include: { findings: { orderBy: [{ status: 'asc' }, { checkId: 'asc' }] } },
     });
-    return audits[0] || null;
+    if (audits[0]) return audits[0];
+    // No audit row: surface the honest SKIP reason from the latest completed
+    // request (out-of-scope OS build etc.) so the UI never dead-ends on
+    // "no audit - run one now" for a host that can never produce one.
+    const skip = await prisma.postureAuditRequest.findFirst({
+      where: { deviceId: req.params.id, status: 'completed', reason: { not: null } },
+      orderBy: { updatedAt: 'desc' },
+    });
+    if (skip) return { skipped: true, reason: skip.reason, requestedAt: skip.createdAt, updatedAt: skip.updatedAt };
+    return null;
   }, async () => {
     await ensureFallbackSeeded();
     const d = devices.find((x: any) => x.id === req.params.id);
@@ -1602,15 +1799,33 @@ function distBinarySha(binaryFile: string): string | null {
   distShaCache.set(binaryFile, { sha, at: Date.now() });
   return sha;
 }
-function agentBinaryFile(device: any): string | null {
+/**
+ * Pure flavor router (exported + regression-tested): which dist binary an
+ * agent may be given. Round-5 incident: the legacy check compared
+ * `osBuild === '7601'` - once UBR-aware agents reported '7601.24560' the
+ * comparison failed and a Win7 box was pushed the MODERN (Go 1.25) binary it
+ * cannot boot. Detection is now build-FAMILY numeric (tolerant of the '.rev'
+ * suffix and of osVersion strings without product names):
+ * build-FAMILY numeric (tolerant of the '.rev' suffix and of osVersion strings
+ * without product names):
+ *   build >= 10240 (Win10+) -> modern flavor
+ *   build <  10240          -> legacy flavor (Go 1.20; Win8/8.1 included -
+ *                              the modern toolchain dropped sub-Win10 support)
+ *   build unknown           -> name heuristics, default modern
+ */
+export function agentBinaryFile(device: any): string | null {
   const os = String(device?.os || '').toLowerCase();
   if (os.includes('windows')) {
-    // Win7-family hosts run the Go 1.20-built legacy binary.
-    const ver = String(device?.osVersion || '');
-    if (/windows (7|server 2008)/i.test(ver) || String(device?.osBuild || '') === '7601') {
-      return 'vmr-agent-windows-amd64-win7.exe';
+    const ver = `${device?.osVersion || ''} ${device?.osBuild || ''}`;
+    const bm = String(device?.osBuild || '').match(/^(\d{4,5})/) || ver.match(/Version\s+\d+\.\d+\.(\d{4,5})/) || ver.match(/(?:^|\D)(\d{4,5})(?:\D|$)/);
+    const build = bm ? parseInt(bm[1], 10) : NaN;
+    let legacy: boolean;
+    if (Number.isFinite(build)) {
+      legacy = build < 10240;
+    } else {
+      legacy = /windows\s*(nt|95|98|2000|xp|vista|7|8(?![\. ]?1)?|server\s(2003|2008))\b/i.test(ver) && !/server\s2012/i.test(ver);
     }
-    return 'vmr-agent-windows-amd64.exe';
+    return legacy ? 'vmr-agent-windows-amd64-win7.exe' : 'vmr-agent-windows-amd64.exe';
   }
   if (os.includes('linux')) {
     const arch = String(device?.arch || '').toLowerCase();
@@ -1672,7 +1887,12 @@ async function collectCommands(deviceId: string): Promise<{ commands: any[]; sca
       const params = { full: true };
       const payloadHash = 'sha256:' + crypto.createHash('sha256').update(JSON.stringify(params)).digest('hex').slice(0, 16);
       commands.push({ id: sc.id, action: 'run_scan', params, payloadHash, signature: signCommand(payloadHash) });
-      await prisma.scan.update({ where: { id: sc.id }, data: { status: 'running', startedAt: new Date() } });
+      // Do NOT rewrite startedAt here (field-test round 3): overwriting it at
+      // delivery destroyed the request timestamp and made started/finished
+      // identical. The row keeps its request time; delivery is audited instead.
+      const reArm = sc.status === 'running';
+      if (!reArm) await prisma.scan.update({ where: { id: sc.id }, data: { status: 'running' } });
+      await appendAuditSafe({ action: 'scan.delivered', targetType: 'scan', targetId: sc.id, afterJson: { deviceId, requestedAt: sc.startedAt, reArm } });
       scanMarked = true;
     }
     // Posture workflow commands (Scan pattern): on-demand audit requests +
@@ -1708,12 +1928,21 @@ inventoryRouter.post('/:id/heartbeat', async (req, res) => {
     // sha-derived) into the heartbeat; the DB keeps it current so the fleet
     // list reflects self-updates instead of the enroll-time default forever.
     const reportedVersion = String(req.body?.agentVersion || req.headers['x-vmr-agent-version'] || '').trim().slice(0, 32);
+    // Disk telemetry (field-test round 3): agent reports free MB of its
+    // system volume; server stamps the arrival time (trust boundary) and the
+    // schedule precheck prefers this over the optimistic default. Written with
+    // the same stringified-JSON convention as managersJson.
+    let diskJsonPatch: Record<string, unknown> = {};
+    const diskMb = Number((req.body as any)?.disk?.freeMb ?? (req.body as any)?.diskFreeMb);
+    if (Number.isFinite(diskMb) && diskMb >= 0) {
+      diskJsonPatch = { diskJson: JSON.stringify({ freeMb: Math.round(diskMb), at: new Date().toISOString() }) };
+    }
     if (dev.agent) {
       await prisma.agent.update({
         where: { id: dev.agent.id },
         // Sweep racing the response can have flipped status to offline while
         // the request ran; always restore active — the beat IS liveness proof.
-        data: { lastHeartbeat: new Date(), status: 'active', ...(reportedVersion && reportedVersion !== dev.agent.version ? { version: reportedVersion } : {}) },
+        data: { lastHeartbeat: new Date(), status: 'active', ...diskJsonPatch, ...(reportedVersion && reportedVersion !== dev.agent.version ? { version: reportedVersion } : {}) },
       });
     } else {
       // Heartbeat from a device with no Agent row (e.g. created via dashboard) — upsert one
@@ -1872,6 +2101,11 @@ inventoryRouter.put('/:id', async (req, res) => {
   const result = await withDb(async () => {
     const dev: any = await prisma.device.findUnique({ where: { id: req.params.id } });
     if (!dev) return null;
+    {
+      const { currentTenantId } = await import('../../lib/tenant.js');
+      const tid = await currentTenantId(req);
+      if (tid && String(dev.tenantId) !== String(tid)) return null; // tenant guard (TN2)
+    }
     const before = { hostname: dev.hostname, os: dev.os, osVersion: dev.osVersion, arch: dev.arch, group: dev.group, criticality: dev.criticality };
     const updated = await prisma.device.update({ where: { id: req.params.id }, data: { ...parsed.data, lastSeen: new Date() } });
     try {
@@ -1934,6 +2168,11 @@ inventoryRouter.delete('/:id', async (req, res) => {
   const data = await withDb(async (): Promise<{ http: number; body: any } | null> => {
     const dev: any = await prisma.device.findUnique({ where: { id: deviceId }, include: { agent: true } });
     if (!dev) return null;
+    {
+      const { currentTenantId } = await import('../../lib/tenant.js');
+      const tid = await currentTenantId(req);
+      if (tid && String(dev.tenantId) !== String(tid)) return { http: 404, body: { error: 'Device not found', code: 'NOT_FOUND' } }; // tenant guard (TN2)
+    }
     const findingsRemoved = await prisma.finding.count({ where: { deviceId } });
     const online = isAgentOnline(dev.agent?.lastHeartbeat);
     if (!force && online) {

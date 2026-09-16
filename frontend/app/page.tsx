@@ -11,6 +11,7 @@ import { humanAction, humanStatus, timeAgo, prettyOs } from "../components/forma
 import { useAuth, authHeaders } from "../components/auth";
 import { Check, ChevronLeft, ChevronRight, Plus, RotateCcw, Settings2, Wrench, X } from "lucide-react";
 import { API } from "../components/api";
+import { pkgCell, derivePackageForAction } from "../lib/finding-package";
 
 // Trial toolchain note: @heroui/react 3.2.4 derives Button/Table prop types
 // from react-aria-components via ComponentPropsWithRef; under the repo's
@@ -22,25 +23,7 @@ const HTable = Table;
 
 
 function pkgOf(f: any): string {
-  let e: any = f?.evidenceJson;
-  if (typeof e === "string") {
-    try { e = JSON.parse(e); } catch { return "—"; }
-  }
-  if (!e || typeof e !== "object") return "—";
-  // Windows OS findings carry os evidence (product/release/build) — the
-  // "package" is the OS itself, so show a human OS label instead of "—".
-  if (e.os) {
-    const prod = String(e.os.product || "");
-    const rel = String(e.os.release || "");
-    if (prod === "windows-server") return `Windows Server ${rel} (OS)`;
-    if (prod === "windows") {
-      if (rel === "7" || rel === "8" || rel === "8.1") return `Windows ${rel} (OS)`;
-      if (rel && /^\d{4}/.test(rel)) return `Windows 10 ${rel} (OS)`;
-      return "Windows (OS)";
-    }
-    return "Windows (OS)";
-  }
-  return e.pkg ?? e.software?.name ?? e.package ?? "—";
+  return pkgCell(f, f?.device ? { os: f.device.os, osBuild: f.device.osBuild } : undefined);
 }
 
 /* ── Widget layout: persisted per user in localStorage. Layout = 2-col grid, each
@@ -200,7 +183,7 @@ export default function Dashboard() {
         body: JSON.stringify({
           deviceId: f.deviceId, findingId: f.id,
           action: isKb ? "patch_install" : "pkg_update",
-          params: { pkg: f.evidenceJson?.software?.name || f.vulnerability?.cveId, targetVersion: f.vulnerability?.fixedVersion || "latest", cve: f.vulnerability?.cveId },
+          params: { pkg: derivePackageForAction(f.evidenceJson) || f.vulnerability?.cveId, targetVersion: f.vulnerability?.fixedVersion || "latest", cve: f.vulnerability?.cveId },
         }),
       });
       const j = await res.json().catch(() => ({}));
@@ -329,7 +312,7 @@ export default function Dashboard() {
                               <HTable.Cell><Link href={`/devices/${f.deviceId}`} className="mono text-xs text-accent hover:underline whitespace-nowrap">{f.hostname || f.device?.hostname || hostById[f.deviceId] || (f.deviceId && f.deviceId.slice(-8)) || "—"}</Link></HTable.Cell>
                               <HTable.Cell>{auth.can("approve") && (
                                 <Tooltip delay={0}>
-                                  <Tooltip.Trigger><span className="inline-flex">
+                                  <Tooltip.Trigger aria-label="Remediate"><span className="inline-flex">
                                     <HButton isIconOnly variant="ghost" size="sm" aria-label="Remediate" onPress={() => { void handleRemediate(f); }} isPending={remPendingId === f.id} isDisabled={remPendingId !== null}>
                                       {({ isPending }: any) => (
                                         isPending ? <Spinner color="current" size="sm" /> : <Wrench size={14} className="shrink-0" />
@@ -379,7 +362,7 @@ export default function Dashboard() {
                       <div className="mono text-text-primary truncate" title={t.action}>{humanAction(t.action || "")}</div>
                       <div className="text-2xs text-text-muted" title={t.status}>{hostById[t.deviceId] || (t.deviceId && t.deviceId.slice(-8)) || "—"} · {humanStatus(t.status || "")}{(t.createdAt || t.updatedAt) ? ` · ${timeAgo(t.updatedAt || t.createdAt)}` : ""}</div>
                     </div>
-                    <Chip color={t.status === "verified" ? "success" : t.status === "failed" ? "danger" : t.status === "pending_approval" ? "warning" : "default"} size="sm" variant="soft">{humanStatus(t.status || "")}</Chip>
+                    <Chip color={t.status === "verified" ? "success" : t.status === "failed" ? "danger" : t.status === "verify_failed" ? "danger" : t.status === "pending_approval" ? "warning" : "default"} size="sm" variant="soft">{humanStatus(t.status || "")}</Chip>
                   </div>
                 ))}
               </div>

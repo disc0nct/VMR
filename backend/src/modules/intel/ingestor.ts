@@ -153,14 +153,19 @@ export async function ingestBundle(bundle: Buffer, filename: string, signatureB6
         skipped++;
       }
     }
-    // Recompute risk for open findings (join with updated vuln cvss/kev/epss)
+    // Recompute risk for automation-mutable findings through the CANONICAL
+    // derivation (round-5 C1: this writer used to pass exposure:0 and the raw
+    // criticality, leaving ±1 drift vs the discovery path - SLA bucket flips).
+    // Detector rows (pinned) and operator terminal decisions are excluded.
     let recomputed = 0;
     try {
-      const findings = await prisma.finding.findMany({ where: { status: { not: 'verified_fixed' } }, include: { vulnerability: true, device: true } });
+      const { findingRiskFor, isDetectorVuln, RISK_RECOMPUTABLE_STATUSES } = await import('../../lib/finding-risk.js');
+      const findings = await prisma.finding.findMany({ where: { status: { in: [...RISK_RECOMPUTABLE_STATUSES] } }, include: { vulnerability: true, device: true } });
       for (const f of findings) {
-        const risk = computeRiskScore({ cvss: f.vulnerability.cvss, isKev: f.vulnerability.kev, criticality: f.device.criticality, exposure: 0, exploitMaturity: epssMaturity(f.vulnerability) });
-        const slaDue = computeSlaDue(risk, f.vulnerability.kev, f.vulnerability.cvss);
-        await prisma.finding.update({ where: { id: f.id }, data: { riskScore: risk, slaDue } });
+        if (isDetectorVuln(f.vulnerability)) continue;
+        const { riskScore, slaDue } = findingRiskFor(f.vulnerability, f.device);
+        if (f.riskScore === riskScore && f.slaDue && Math.abs(f.slaDue.getTime() - slaDue.getTime()) < 1000) continue;
+        await prisma.finding.update({ where: { id: f.id }, data: { riskScore, slaDue } });
         recomputed++;
       }
     } catch (e) {

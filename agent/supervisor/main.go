@@ -20,19 +20,20 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
-	"math"
-	"net"
-	"net/url"
 )
 
 // VMR Agent Supervisor - Go (cross-platform service wrapper)
@@ -73,12 +74,12 @@ type Config struct {
 var allowList = map[string]bool{
 	"patch_install": true, "pkg_update": true, "software_remove": true, "service_disable": true,
 	"registry_set": true, "firewall_rule": true, "config_hardening": true, "script_run_sandboxed": true,
-	"run_scan": true,
+	"run_scan":   true,
 	"wua_update": true, // Windows-Update-Agent install path (edition-safe fallback for EOL hosts)
 	"precheck":   true, "postcheck": true, "rollback": true,
 	"uninstall_agent": true, // operator-initiated device removal: report, self-uninstall, exit
 	"self_update":     true, // agent binary self-update: server pushes {binaryUrl, sha256}; staged swap via svc reinstall
-	"system_reboot": true, "pip_update": true, "npm_update": true, "snapshot_create": true,
+	"system_reboot":   true, "pip_update": true, "npm_update": true, "snapshot_create": true,
 	"posture_audit": true, // read-only Lynis/Apotrope audit + report push (on-demand from the UI)
 }
 
@@ -494,7 +495,7 @@ func selectLinuxPkgManager(hasApt, hasDnf, hasYum bool) string {
 // Runs `trivy rootfs --format json --scanners vuln <root>` (installed-package
 // analysis - dpkg/rpm status AND pip/npm/etc site-packages; see the rootfs
 // note inside) and extracts Results[].Vulnerabilities.
-	// Output JSON appended to inventory as collectors.trivy: [{cve, pkg, installed, fixed, cvss, severity, title, description}]
+// Output JSON appended to inventory as collectors.trivy: [{cve, pkg, installed, fixed, cvss, severity, title, description}]
 func runTrivy(cfg Config) []map[string]interface{} {
 	trivyBin := os.Getenv("VMR_TRIVY_PATH")
 	if trivyBin == "" {
@@ -597,45 +598,149 @@ func runTrivy(cfg Config) []map[string]interface{} {
 		log.Printf("trivy scan could not complete (exit code %d): %s - will retry on the next scan.", code, failReason(out))
 		return nil
 	}
-	var parsed struct {
-		Results []struct {
-			Target          string `json:"Target"`
-			Vulnerabilities []struct {
-				VulnerabilityID  string  `json:"VulnerabilityID"`
-				PkgName          string  `json:"PkgName"`
-				InstalledVersion string  `json:"InstalledVersion"`
-				FixedVersion     string  `json:"FixedVersion"`
-				Title            string  `json:"Title"`
-				Description      string  `json:"Description"`
-				Severity         string  `json:"Severity"`
-				CVSS             map[string]struct {
-					V3Score float64 `json:"V3Score"`
-				} `json:"CVSS"`
-			} `json:"Vulnerabilities"`
-		} `json:"Results"`
-	}
+	var parsed trivyReport
 	if err := json.Unmarshal([]byte(out), &parsed); err != nil {
 		log.Printf("trivy parse: %v", err)
 		return nil
 	}
-	var vulns []map[string]interface{}
 	kevSet := loadKEVSet(cfg) // offline-first: cached CISA catalog, refreshed daily
+	vulns := trivyVulnsFromReport(parsed, kevSet)
+	log.Printf("trivy: %d vulnerabilities detected", len(vulns))
+	return vulns
+}
+
+// --- trivy JSON -> server payload (pure, unit-tested in trivy_pkg_identity_test.go) ---
+
+type trivyCvssSource struct {
+	V3Score float64 `json:"V3Score"`
+}
+
+type trivyVulnEntry struct {
+	VulnerabilityID  string                     `json:"VulnerabilityID"`
+	PkgName          string                     `json:"PkgName"`
+	PkgID            string                     `json:"PkgID"`
+	PkgPath          string                     `json:"PkgPath"`
+	InstalledVersion string                     `json:"InstalledVersion"`
+	FixedVersion     string                     `json:"FixedVersion"`
+	Title            string                     `json:"Title"`
+	Description      string                     `json:"Description"`
+	Severity         string                     `json:"Severity"`
+	CVSS             map[string]trivyCvssSource `json:"CVSS"`
+}
+
+type trivyResultBlock struct {
+	Target          string           `json:"Target"`
+	Vulnerabilities []trivyVulnEntry `json:"Vulnerabilities"`
+}
+
+type trivyReport struct {
+	Results []trivyResultBlock `json:"Results"`
+}
+
+// firstNonEmptyStr returns the first non-blank string ("" if none).
+func firstNonEmptyStr(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+// isKernelPinnedPkg reports a version-NAMED kernel family package
+// (linux-headers-5.15.0-46-generic, linux-image-6.2.0-39, linux-modules-...,
+// linux-modules-extra-...). Meta packages (linux-headers-generic) carry no
+// version and are NOT pinned. These are the superseded-removal class: they
+// cannot be apt-upgraded to another package's version, remediation removes
+// them once a newer kernel is installed.
+func isKernelPinnedPkg(name string) bool {
+	if !strings.HasPrefix(name, "linux-") {
+		return false
+	}
+	rest := strings.TrimPrefix(name, "linux-")
+	// QA F7.2 mirror: HWE split names put the flavor before the family
+	// ("linux-hwe-5.15-headers-5.15.0-46").
+	if m := hweSplitRe.FindStringSubmatch(rest); m != nil {
+		rest = m[1]
+	}
+	for _, fam := range []string{"headers-", "image-", "modules-extra-", "modules-"} {
+		if strings.HasPrefix(rest, fam) && len(rest) > len(fam) {
+			c := rest[len(fam)]
+			if c >= '0' && c <= '9' {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+var hweSplitRe = regexp.MustCompile(`^hwe-\d+\.\d+-(.*)$`)
+
+// kernelRunningRelease returns `uname -r` (e.g. 5.15.0-139-generic) once,
+// cached; "" when undetectable (then the caller must NOT refuse).
+var kernelReleaseOnce sync.Once
+var kernelReleaseVal string
+
+func kernelRunningRelease() string {
+	kernelReleaseOnce.Do(func() {
+		if out, err := exec.Command("uname", "-r").Output(); err == nil {
+			kernelReleaseVal = strings.TrimSpace(string(out))
+		}
+	})
+	return kernelReleaseVal
+}
+
+// scannerSelfBinaries are the tools the agent itself installs/updates; a
+// rootfs scan reports their embedded Go modules as "host vulnerabilities"
+// that are unactionable by design (fixed by the trivy/osquery auto-update
+// channel, not by patching the host) - classic FP factory, excluded here.
+var scannerSelfBinaries = map[string]bool{
+	"trivy": true, "trivy.exe": true, "osqueryd": true, "osqueryd.exe": true,
+	"apotrope": true, "apotrope.exe": true,
+}
+
+// isScannerSelfTarget reports a trivy result whose TARGET is one of our own
+// scanner binaries ("usr/local/bin/trivy", "C:\\...\\osqueryd.exe" ...).
+func isScannerSelfTarget(target string) bool {
+	t := strings.ToLower(strings.TrimSpace(target))
+	if t == "" {
+		return false
+	}
+	base := t
+	if i := strings.LastIndexAny(t, `/\`); i >= 0 {
+		base = t[i+1:]
+	}
+	return scannerSelfBinaries[base]
+}
+
+// trivyVulnsFromReport maps parsed trivy JSON to the collector payload.
+// Package identity must survive: lockfile/rootfs adapters can leave PkgName
+// blank while PkgID/PkgPath still carry it (production readiness 2026-09-15 -
+// blank pkg made findings render with an empty Package column server-side).
+func trivyVulnsFromReport(parsed trivyReport, kevSet map[string]bool) []map[string]interface{} {
+	var vulns []map[string]interface{}
 	for _, r := range parsed.Results {
+		if isScannerSelfTarget(r.Target) {
+			continue
+		}
 		for _, v := range r.Vulnerabilities {
+			if isScannerSelfTarget(v.PkgPath) {
+				continue
+			}
 			score := 0.0
 			for _, src := range v.CVSS {
 				if src.V3Score > score {
 					score = src.V3Score
 				}
 			}
+			pkg := firstNonEmptyStr(v.PkgName, v.PkgID, v.PkgPath)
 			vulns = append(vulns, map[string]interface{}{
-				"cve": v.VulnerabilityID, "pkg": v.PkgName, "installed": v.InstalledVersion,
+				"cve": v.VulnerabilityID, "pkg": pkg, "installed": v.InstalledVersion,
 				"fixed": v.FixedVersion, "cvss": score, "severity": v.Severity, "title": v.Title,
 				"description": v.Description, "target": r.Target, "kev": kevSet[strings.ToUpper(v.VulnerabilityID)],
 			})
 		}
 	}
-	log.Printf("trivy: %d vulnerabilities detected", len(vulns))
 	return vulns
 }
 
@@ -658,7 +763,8 @@ func sha256LocalFile(path string) string {
 // output (last non-empty line) for scan-failure log lines. Non-ASCII is
 // dropped (Windows consoles render UTF-8 as mojibake) and the result is
 // capped. Pure helper, unit-tested.
-func failReason(out string) string {	out = strings.TrimSpace(out)
+func failReason(out string) string {
+	out = strings.TrimSpace(out)
 	if out == "" {
 		return "no output"
 	}
@@ -1737,6 +1843,32 @@ func firewallShouldBlock(params map[string]interface{}) bool {
 			if b, ok := v.(bool); ok {
 				return b
 			}
+			// String form (HTTP/JSON round-trip): "true"/"false". Anything else
+			// (missing/empty) keeps the secure default: block.
+			if s, ok := v.(string); ok {
+				ls := strings.ToLower(strings.TrimSpace(s))
+				if ls == "false" {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+// safeRuleName accepts a stable operator-provided firewall rule name:
+// letters/digits/space/dot/underscore/dash, 1-64 chars, no metacharacters
+// (the name reaches netsh argv unquoted-by-shell, defense in depth).
+func safeRuleName(s string) bool {
+	if s == "" || len(s) > 64 {
+		return false
+	}
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case r == ' ' || r == '.' || r == '_' || r == '-':
+		default:
+			return false
 		}
 	}
 	return true
@@ -2774,6 +2906,33 @@ func execWindows(dataDir string, action, pkg, kb, name, svc, regKey, regValue, r
 		_, wgErr := exec.LookPath("winget")
 		_, chErr := exec.LookPath("choco")
 		mgr := selectWindowsPkgManager(wgErr == nil, chErr == nil)
+		if action == "software_remove" {
+			// Removal honesty chain (field-test round 3): managers only uninstall
+			// what THEY installed. Mirror-staged/MSI apps live in the Add/Remove
+			// Programs registry instead - try the manager (when present), then the
+			// msiexec registry fallback before declaring failure. msiexec is
+			// always available on Windows, so no TOOL_MISSING path here.
+			var mgrOut string
+			var mgrCode int
+			switch mgr {
+			case "choco":
+				mgrOut, mgrCode = runCmd(30*time.Minute, "choco", "uninstall", "-y", "--no-progress", name)
+				if mgrCode == 0 {
+					return mgrOut, 0
+				}
+			case "winget":
+				wpw := []string{"-NoProfile", "-Command", fmt.Sprintf("winget uninstall --id '%s' --silent 2>&1; exit $LASTEXITCODE", name)}
+				mgrOut, mgrCode = runCmd(30*time.Minute, "powershell", wpw...)
+				if mgrCode == 0 {
+					return mgrOut, 0
+				}
+			}
+			fbOut, fbCode := msiUninstallByDisplayName(name)
+			if fbCode == 0 {
+				return mgrOut + "\n--- manager missed it; MSI registry uninstall ok ---\n" + fbOut, 0
+			}
+			return mgrOut + "\n--- manager missed it; MSI registry fallback: ---\n" + fbOut, fbCode
+		}
 		if mgr == "" {
 			marker, code := toolMissingResult("winget/choco")
 			return fmt.Sprintf("%s: no installer found (tried winget, choco)\n%s", action, marker), code
@@ -2796,25 +2955,106 @@ func execWindows(dataDir string, action, pkg, kb, name, svc, regKey, regValue, r
 		if svc == "" {
 			return "service_disable requires service param", 1
 		}
-		// Stop first so a running service actually stops, then disable future starts.
-		out1, _ := runCmd(5*time.Minute, "sc", "stop", svc)
+		// Rollback branch (field-test round 3: the generic inverse re-ran the
+		// disable): restore the service to demand-start and try to start it.
+		if rb, _ := params["rollback"].(bool); rb {
+			outR, codeR := runCmd(5*time.Minute, "sc", "config", svc, "start=", "demand")
+			outS, _ := runCmd(5*time.Minute, "sc", "start", svc)
+			return outR + "\n" + outS + "\nservice_disable rolled back (start=demand, start attempted)", codeR
+		}
+		// Stop first so a running service actually stops, then disable future
+		// starts. Exit aggregation (field-test round 3): `sc stop` failing with
+		// 1062 (service not running) is the desired end state, not a failure -
+		// but the old code dropped ALL stop failures on the floor and reported
+		// the config exit code alone, so a real stop denial could masquerade
+		// as success. Non-1062 stop failures now surface (unless config also
+		// succeeded AND the service is verifiably not RUNNING).
+		out1, code1 := runCmd(5*time.Minute, "sc", "stop", svc)
 		out2, code2 := runCmd(5*time.Minute, "sc", "config", svc, "start=", "disabled")
-		return out1 + "\n" + out2, code2
+		out := out1 + "\n" + out2
+		if code1 != 0 && !strings.Contains(out1, "1062") {
+			q, qc := runCmd(1*time.Minute, "sc", "query", svc)
+			if qc == 0 && strings.Contains(q, "1  STOPPED") {
+				return out + "\nstop command errored but service is STOPPED (state verified)", 0
+			}
+			return out + "\nservice_disable: stop failed and service is not verifiably stopped", code1
+		}
+		return out, code2
 	case "registry_set":
 		if regKey == "" || regValue == "" {
 			return "registry_set requires key+value params", 1
 		}
-		return runCmd(5*time.Minute, "reg", "add", regKey, "/v", regValue, "/t", regType, "/d", regData, "/f")
+		// Hive transparency (field-test round 3): the service runs as SYSTEM,
+		// so an operator-written "HKCU\..." lands in the SYSTEM profile, not
+		// the console user's. Echo the effective location so the task result
+		// documents reality instead of silently mis-scoping.
+		note := ""
+		upper := strings.ToUpper(strings.TrimSpace(regKey))
+		if strings.HasPrefix(upper, "HKCU") || strings.HasPrefix(upper, "HKEY_CURRENT_USER") {
+			note = "\nnote: HKCU resolves to the service account (SYSTEM) hive here; for a specific interactive user pass the full HKU\\<SID>\\... path"
+		}
+		// Rollback branch: the server merged the captured pre-change value into
+		// preState (oldValue / oldMissing below). Restore exactly what was there.
+		if rb, _ := params["rollback"].(bool); rb {
+			if om, _ := params["oldMissing"].(bool); om {
+				outD, codeD := runCmd(5*time.Minute, "reg", "delete", regKey, "/v", regValue, "/f")
+				return outD + "\nregistry_set rolled back (value deleted - key held no prior value)", codeD
+			}
+			if oldData, okd := params["oldValue"].(string); okd && oldData != "" {
+				outU, codeU := runCmd(5*time.Minute, "reg", "add", regKey, "/v", regValue, "/t", regType, "/d", oldData, "/f")
+				return outU + "\nregistry_set rolled back to prior value", codeU
+			}
+			return "registry_set rollback: no prior value captured in preState", 1
+		}
+		// Capture the prior value (best-effort) so a later rollback restores
+		// reality instead of replaying the intended write. reg query output:
+		//   ValueName    REG_TYPE    Data
+		oldOut, oldCode := runCmd(1*time.Minute, "reg", "query", regKey, "/v", regValue)
+		oldEcho := "oldMissing=1"
+		if oldCode == 0 {
+			for _, line := range strings.Split(oldOut, "\n") {
+				li := strings.TrimSpace(line)
+				if !strings.Contains(li, "REG_") || !strings.HasPrefix(li, regValue) {
+					continue
+				}
+				if idx := strings.LastIndex(li, "    "); idx >= 0 {
+					oldEcho = "oldValue=" + strings.TrimSpace(li[idx:])
+				} else {
+					parts := strings.Fields(li)
+					if len(parts) >= 3 {
+						oldEcho = "oldValue=" + parts[len(parts)-1]
+					} else {
+						oldEcho = "oldValue="
+					}
+				}
+				break
+			}
+		}
+		out, code := runCmd(5*time.Minute, "reg", "add", regKey, "/v", regValue, "/t", regType, "/d", regData, "/f")
+		return out + note + "\nwritten: " + regKey + "\\value=" + regValue + "\n" + oldEcho, code
 	case "firewall_rule":
 		if port == "" {
 			return "firewall_rule requires port param", 1
 		}
+		// Optional stable name (validated); default remains the VMR-<dir>-<port>
+		// convention. Rollback reconstructs the SAME name from the stored
+		// preState params, so honoring the name keeps add/remove paired
+		// (field-test round 3: name param was silently ignored server-side).
 		ruleName := fmt.Sprintf("VMR-%s-%s", dirFW, port)
+		if cn, ok := params["name"].(string); ok && safeRuleName(cn) {
+			ruleName = cn
+		}
+		// Delete branch (rollback): remove by the exact resolved name.
+		if del, _ := params["delete"].(bool); del {
+			outD, codeD := runCmd(5*time.Minute, "netsh", "advfirewall", "firewall", "delete", "rule", "name="+ruleName)
+			return outD + "\nrule deleted: " + ruleName, codeD
+		}
 		args := []string{"advfirewall", "firewall", "add", "rule", "name=" + ruleName, "dir=" + dirFW, "action=block", "protocol=TCP", "localport=" + port}
-		if params["block"] == false {
+		if !firewallShouldBlock(params) {
 			args[5] = "action=allow"
 		}
-		return runCmd(5*time.Minute, "netsh", args...)
+		out, code := runCmd(5*time.Minute, "netsh", args...)
+		return out + "\nrule: " + ruleName, code
 	case "config_hardening":
 		// SmartScreen ON as CIS baseline example, extendable via params
 		if regKey == "" {
@@ -2917,6 +3157,16 @@ func execLinux(action, pkg, name, svc, port, script string, params map[string]in
 			log.Printf("software_remove: name rejected: %v", err)
 			return "software_remove: name contains unsafe characters", 1
 		}
+		// Kernel-pinned packages (linux-headers-5.15.0-46-generic etc.) are the
+		// superseded-removal remediation class: apt cannot "upgrade" a version-
+		// named package, so the server routes them here with purge:true. The
+		// running kernel's own family packages are refused (boot integrity).
+		purge, _ := params["purge"].(bool)
+		if isKernelPinnedPkg(name) {
+			if rel := kernelRunningRelease(); rel != "" && strings.Contains(name, rel) {
+				return fmt.Sprintf("software_remove: refusing to remove %s - it belongs to the RUNNING kernel (%s)", name, rel), 1
+			}
+		}
 		_, aptErr2 := exec.LookPath("apt-get")
 		_, dnfErr2 := exec.LookPath("dnf")
 		_, yumErr2 := exec.LookPath("yum")
@@ -2925,6 +3175,9 @@ func execLinux(action, pkg, name, svc, port, script string, params map[string]in
 			return fmt.Sprintf("software_remove: no package manager found (tried apt-get, dnf, yum)\n%s", marker), code
 		}
 		if aptErr2 == nil {
+			if purge {
+				return runCmd(15*time.Minute, "apt-get", "purge", "-y", name)
+			}
 			return runCmd(15*time.Minute, "apt-get", "remove", "-y", name)
 		}
 		if dnfErr2 == nil {
@@ -2935,6 +3188,9 @@ func execLinux(action, pkg, name, svc, port, script string, params map[string]in
 		if svc == "" {
 			return "service_disable requires service", 1
 		}
+		if rb, _ := params["rollback"].(bool); rb {
+			return runCmd(5*time.Minute, "systemctl", "enable", "--now", svc)
+		}
 		return runCmd(5*time.Minute, "systemctl", "disable", "--now", svc)
 	case "registry_set":
 		return "registry_set not applicable on linux (use config_hardening)", 1
@@ -2942,7 +3198,10 @@ func execLinux(action, pkg, name, svc, port, script string, params map[string]in
 		if port == "" {
 			return "firewall_rule requires port", 1
 		}
-		block := firewallShouldBlock(params)
+		// delete:true (server rollback inverse) un-blocks: route through the
+		// existing unblock paths instead of layering a second rule.
+		del, _ := params["delete"].(bool)
+		block := firewallShouldBlock(params) && !del
 		if _, err := exec.LookPath("ufw"); err == nil {
 			if block {
 				return runCmd(5*time.Minute, "ufw", "deny", port+"/tcp")
@@ -3071,6 +3330,12 @@ func heartbeat(cfg Config, deviceID string) (Config, bool) {
 	// Long-poll: hold up to 25s for pushed commands (sub-second dispatch) - falls back to data-only response.
 	// tryPost rotates across the server failover list on network errors.
 	hb := map[string]interface{}{"status": "online", "inventoryHash": "stub", "agentSha256": selfSha256(), "agentVersion": effectiveAgentVersion()}
+	// Disk telemetry (field-test round 3): the server schedule precheck gates
+	// on free space it could never actually measure. Report MB free on the
+	// system volume with every heartbeat; server stamps its own arrival time.
+	if mb, ok := freeMBSystem(); ok {
+		hb["disk"] = map[string]interface{}{"freeMb": mb}
+	}
 	// Provision-failure alerting (v1): report the local provision streak (if
 	// any) so the server can fire manager.provision_failed after N
 	// consecutive failures. Omitted when clean — no heartbeat bloat.
@@ -3205,8 +3470,8 @@ func enroll(cfg Config) (string, string, string, error) {
 	hostname, _ := os.Hostname()
 	template := &x509.CertificateRequest{
 		Subject: pkix.Name{
-			CommonName:   hostname,
-			Organization: []string{"VMR"},
+			CommonName:         hostname,
+			Organization:       []string{"VMR"},
 			OrganizationalUnit: []string{"device"},
 		},
 	}
@@ -3809,7 +4074,8 @@ func ensureTools(cfg Config) {
 		trivyBin = "trivy"
 	}
 
-	_, trivyErr := exec.LookPath(trivyBin); trivyFound := trivyErr == nil
+	_, trivyErr := exec.LookPath(trivyBin)
+	trivyFound := trivyErr == nil
 	if !trivyFound && goos == "windows" {
 		// Same staged location runTrivy falls back to (survives restarts).
 		if _, serr := os.Stat(filepath.Join(os.Getenv("ProgramData"), "VMR", "trivy.exe")); serr == nil {
@@ -3847,11 +4113,15 @@ func ensureTools(cfg Config) {
 
 func ensureToolsLinux(trivyFound, osqueryFound bool) {
 	// Detect package manager
-	_, aptErr := exec.LookPath("apt-get"); hasApt := aptErr == nil
-	_, dnfErr := exec.LookPath("dnf"); hasDnf := dnfErr == nil
-	_, yumErr := exec.LookPath("yum"); hasYum := yumErr == nil
+	_, aptErr := exec.LookPath("apt-get")
+	hasApt := aptErr == nil
+	_, dnfErr := exec.LookPath("dnf")
+	hasDnf := dnfErr == nil
+	_, yumErr := exec.LookPath("yum")
+	hasYum := yumErr == nil
 	isRoot := os.Geteuid() == 0
-	_, sudoErr := exec.LookPath("sudo"); hasSudo := sudoErr == nil
+	_, sudoErr := exec.LookPath("sudo")
+	hasSudo := sudoErr == nil
 
 	run := func(cmdStr string, timeout time.Duration) bool {
 		var parts []string
@@ -4104,9 +4374,11 @@ func unzipFile(zipPath, dir string) ([]string, error) {
 	return names, nil
 }
 
-func ensureToolsWindows(trivyFound, osqueryFound bool) {	// winget is the primary package manager on modern Windows
-	_, wgErr := exec.LookPath("winget"); hasWinget := wgErr == nil
-	_, chErr := exec.LookPath("choco"); hasChoco := chErr == nil
+func ensureToolsWindows(trivyFound, osqueryFound bool) { // winget is the primary package manager on modern Windows
+	_, wgErr := exec.LookPath("winget")
+	hasWinget := wgErr == nil
+	_, chErr := exec.LookPath("choco")
+	hasChoco := chErr == nil
 
 	if hasWinget {
 		if !trivyFound {
@@ -4201,7 +4473,12 @@ func runAgent(cfg Config, deviceID string) {
 	log.Printf("==============================================================")
 	log.Printf("  VMR Agent starting up")
 	log.Printf("  Host ID : %s", deviceID)
-	log.Printf("  Server  : %s%s", cfg.ServerURL, func() string { if n := len(effectiveServers(cfg)); n > 1 { return fmt.Sprintf(" (+%d backup server(s))", n-1) }; return "" }())
+	log.Printf("  Server  : %s%s", cfg.ServerURL, func() string {
+		if n := len(effectiveServers(cfg)); n > 1 {
+			return fmt.Sprintf(" (+%d backup server(s))", n-1)
+		}
+		return ""
+	}())
 	log.Printf("  Data    : %s", cfg.DataDir)
 	log.Printf("  System  : %s", runtime.GOOS)
 	log.Printf("  Log file: %s (tail it live: Get-Content <file> -Wait)", logFilePath(cfg.DataDir))
@@ -4280,15 +4557,15 @@ func runAgent(cfg Config, deviceID string) {
 		select {
 		case <-scanTicker.C:
 			log.Printf("Starting the scheduled security scan (every 6 hours).")
-	// Scheduled full scan runs CONCURRENTLY with the heartbeat loop: a trivy pass
-	// takes minutes, and blocking on it delayed command delivery (an operator
-	// Remove click sat unhandled until the scan finished). DB refresh precedes
-	// the scan in the same goroutine so the scan always sees the newest
-	// server-mirrored database.
-	go func() {
-		ensureTrivyDBFresh(cfg)
-		doInventory()
-	}()
+			// Scheduled full scan runs CONCURRENTLY with the heartbeat loop: a trivy pass
+			// takes minutes, and blocking on it delayed command delivery (an operator
+			// Remove click sat unhandled until the scan finished). DB refresh precedes
+			// the scan in the same goroutine so the scan always sees the newest
+			// server-mirrored database.
+			go func() {
+				ensureTrivyDBFresh(cfg)
+				doInventory()
+			}()
 		// Daily posture audit: concurrent with the heartbeat loop (an audit
 		// takes minutes of CPU and must never delay command delivery).
 		case <-postureTicker.C:
@@ -4361,7 +4638,7 @@ func main() {
 			if isStubIdentity(deviceID) {
 				// Never persist a stub identity and never run deaf: exit so the
 				// supervisor restarts us with backoff and retries enrollment.
-			 // (Expired token? Reinstall with a fresh one from the console.)
+				// (Expired token? Reinstall with a fresh one from the console.)
 				log.Printf("ERROR: enrollment failed (server unreachable or token expired?) - exiting to retry; reinstall with a fresh token if this persists")
 				os.Exit(1)
 			}
@@ -4386,4 +4663,3 @@ func main() {
 	}
 	runAgent(cfg, deviceID)
 }
-

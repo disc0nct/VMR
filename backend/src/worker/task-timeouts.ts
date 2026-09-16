@@ -11,6 +11,7 @@
 import { prisma, isDbAvailable } from '../lib/prisma.js';
 import { isSqliteUrl } from '../lib/db.js';
 import { actionTimeoutMs, MAX_AUTO_RETRIES, type FailureClassification } from '../modules/remediation/timeouts.js';
+import { taskIndexFields } from '../lib/finding-index.js';
 
 const ACTIVE_STATUSES = ['dispatched', 'executing'];
 
@@ -68,6 +69,13 @@ export async function sweepTimedOutTasks(now: number = Date.now()): Promise<Swee
       data: { status: 'failed', resultJson: (isSqliteUrl() ? JSON.stringify(resultJson) : resultJson) as any },
     });
     out.timedOut++;
+    // Round-5 (A1/E1): a timed-out task must demote its promoted finding too -
+    // otherwise 'in_progress' findings linger with no live work and the
+    // reopenable-state machinery never sees them.
+    try {
+      const { promoteLinkedFinding } = await import('../modules/remediation/routes.js');
+      await promoteLinkedFinding((t as any).findingId, 'failed', ['in_progress', 'remediation_approved']);
+    } catch {}
 
     try {
       const a: any = await import('../modules/audit/routes.js');
@@ -88,7 +96,7 @@ export async function sweepTimedOutTasks(now: number = Date.now()): Promise<Swee
         deviceId: t.deviceId,
         action: t.action,
         status: { in: ['failed', 'verified', 'success', 'rolled_back', 'rejected'] },
-        ...(cve ? { paramsJson: { contains: cve } as any } : {}),
+        ...(cve ? { targetCve: cve } : {}),
       },
       select: { id: true },
     });
@@ -102,6 +110,7 @@ export async function sweepTimedOutTasks(now: number = Date.now()): Promise<Swee
           tenantId: t.tenantId,
           deviceId: t.deviceId,
           findingId: t.findingId,
+          ...taskIndexFields(params),
           action: t.action,
           paramsJson: t.paramsJson,
           payloadHash,

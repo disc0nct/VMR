@@ -21,8 +21,11 @@ import { prisma, isDbAvailable } from './prisma.js';
 
 /** Heartbeat cadence (agent long-polls 25s + sleeps ~5s + jitter). */
 export const HEARTBEAT_INTERVAL_MS = 30_000;
-/** A device is offline after this much silence (3 missed beats). */
-export const OFFLINE_AFTER_MS = 90_000;
+/** A device is offline after this much silence (3 missed beats). Tunable via
+ *  VMR_LIVENESS_MS (field-test round 3: a 24s VM reboot never flipped the
+ *  dot; on slow-to-reboot fleets operators may want a wider window). Floor
+ *  45s (never below 1.5 missed beats), ceiling 10min. */
+export const OFFLINE_AFTER_MS = Math.min(600_000, Math.max(45_000, Number(process.env.VMR_LIVENESS_MS) || 90_000));
 
 const lastSeen = new Map<string, number>();
 

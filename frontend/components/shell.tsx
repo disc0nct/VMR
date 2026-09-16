@@ -1,8 +1,7 @@
 "use client";
 import { useEffect, useState } from "react";
-import Link from "next/link";
 import Image from "next/image";
-import { Button as HeroButton, ListBox, Label, Skeleton } from "@heroui/react";
+import { Button as HeroButton, ListBox, Label, Skeleton, Typography } from "@heroui/react";
 import { PanelLeftClose, PanelLeftOpen } from "lucide-react";
 import { PopupToast } from "./toast";
 import logo from "./logo.png";
@@ -42,6 +41,7 @@ const NAV: NavItem[] = [
  */
 function UserChip({ signingOut }: { signingOut: boolean }) {
   const { user, loaded } = useAuth();
+  const router = useRouter();
   const [mounted, setMounted] = useState(false);
   useEffect(() => setMounted(true), []);
 
@@ -54,8 +54,8 @@ function UserChip({ signingOut }: { signingOut: boolean }) {
       {user ? (
         <div className="flex items-center gap-3">
           <div className="text-right hidden sm:block">
-            <div className="text-xs font-medium text-text-primary">{user.email}</div>
-            <div className="text-2xs text-accent font-mono">{user.role}</div>
+            <Typography type="body-xs" weight="medium" className="text-text-primary">{user.email}</Typography>
+            <Typography type="code" className="text-accent text-2xs">{user.role}</Typography>
           </div>
           <div className="w-7 h-7 rounded-full bg-accent/20 border border-accent/40 flex items-center justify-center">
             <span className="text-xs font-bold text-accent">{user.email[0].toUpperCase()}</span>
@@ -64,7 +64,7 @@ function UserChip({ signingOut }: { signingOut: boolean }) {
       ) : signingOut ? (
         <div className="w-7 h-7" aria-hidden />
       ) : loaded ? (
-        <Link href="/login" className="px-3.5 py-1.5 rounded-md bg-accent text-white text-xs font-medium hover:bg-[var(--accent-hover)]">Sign in</Link>
+        <HeroButton size="sm" onPress={() => router.push("/login")}>Sign in</HeroButton>
       ) : (
         <div className="flex items-center gap-3" aria-hidden>
           <div className="hidden sm:block space-y-1">
@@ -234,18 +234,20 @@ export function Shell({ children, active }: { children: React.ReactNode; active:
           )}
           {user && (
             <div className="p-1 w-full">
-              <button
+              <HeroButton
                 id="logout-row"
-                onClick={handleLogout}
-                title={collapsed ? "Log out" : undefined}
+                variant="ghost"
+                size="sm"
+                fullWidth
+                onPress={handleLogout}
                 aria-label="Log out"
-                className="vmr-nav-row rounded-md py-[7px] text-[13px] w-full text-[var(--text-sidebar)]"
+                className="vmr-nav-row rounded-md py-[7px] text-[13px] w-full justify-start font-normal text-[var(--text-sidebar)]"
               >
                 <span className="nav-item-inner flex items-center gap-2.5">
                   <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="shrink-0"><path strokeLinecap="round" strokeLinejoin="round" d="M15 12H3m0 0l4-4m-4 4l4 4m10 5h3a2 2 0 002-2V7a2 2 0 00-2-2h-3"/></svg>
                   <span className="nav-label">Log out</span>
                 </span>
-              </button>
+              </HeroButton>
             </div>
           )}
         </div>
@@ -295,8 +297,8 @@ export function PageHeader({ title, subtitle, actions }: { title: string; subtit
   return (
     <div className="px-6 pt-4 pb-2 flex items-center justify-between gap-4 flex-wrap shrink-0 bg-surface">
       <div>
-        <h1 className="display text-lg font-bold text-text-primary">{title}</h1>
-        {subtitle && <p className="text-xs text-text-secondary mt-0.5">{subtitle}</p>}
+        <Typography type="h4" weight="bold" className="text-text-primary">{title}</Typography>
+        {subtitle && <Typography type="body-xs" color="muted" className="mt-0.5">{subtitle}</Typography>}
       </div>
       {actions && <div className="flex items-center gap-2">{actions}</div>}
     </div>

@@ -72,12 +72,12 @@ describe('getEpss cache hit/miss/stale-fallback', () => {
     await fs.mkdir(path.dirname(cachePath), { recursive: true });
     await fs.writeFile(
       cachePath,
-      JSON.stringify({ 'CVE-2024-9999': { score: 0.2, percentile: 0.6, fetchedAt: Date.now() } }),
+      JSON.stringify({ 'CVE-2099-99999': { score: 0.2, percentile: 0.6, fetchedAt: Date.now() } }),
       'utf8',
     );
-    const spy = vi.fn(async () => okResponse(epssPayload('0.9', '0.99', 'CVE-2024-9999')));
+    const spy = vi.fn(async () => okResponse(epssPayload('0.9', '0.99', 'CVE-2099-99999')));
     vi.stubGlobal('fetch', spy);
-    const res = await getEpss('CVE-2024-9999');
+    const res = await getEpss('CVE-2099-99999');
     expect(res).toEqual({ score: 0.2, percentile: 0.6 });
     expect(spy).not.toHaveBeenCalled();
   });

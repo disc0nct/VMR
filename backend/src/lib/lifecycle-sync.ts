@@ -11,7 +11,12 @@ import { prisma, isDbAvailable } from './prisma.js';
 import { isSqliteUrl } from './db.js';
 import { normalizeOs, lifecycleStateFor, EOL_SLA_DAYS, type LifecycleState, type OsIdentity } from './lifecycle.js';
 import { applyEolUplift, eolSlaCap, computeRiskScore, computeSlaDue } from './risk.js';
+import { findingRiskFor, epssMaturity } from './finding-risk.js';
+import { isDetectorVuln as isDetectorVulnShared } from './finding-risk.js';
+import { osPackageLabel, eolPackageLabel } from './finding-package.js';
+import { findingIndexFields } from './finding-index.js';
 import { matchesWindowsPatch, windowsCpe, windowsIdentity } from "./windows-os.js";
+import { kbNamesFromInstalledSoftware, kbCoversFinding } from "./msrc-kb.js";
 
 const MS_PER_DAY = 86400000;
 export const DETECTOR_ALIAS = 'lifecycle-detector';
@@ -60,11 +65,12 @@ export async function refreshDeviceLifecycle(deviceId: string): Promise<{ state:
   return out;
 }
 
-// Base risk from the current vulnerability + device data, then uplift —
-// recomputing from base (the KEV-flip recompute pattern) keeps repeated EOL
-// ingests idempotent instead of stacking +15 on every check-in.
+// Base risk from the current vulnerability + device data (NO uplift), then
+// callers apply applyEolUplift for the EOL pass. Round-5 C2: this base now
+// includes the EPSS exploit-maturity term (it was silently dropped here, so
+// windows-os/EOL rows drifted from every EPSS-aware recompute).
 function baseRisk(vuln: any, device: any): number {
-  return computeRiskScore({ cvss: vuln?.cvss, isKev: vuln?.kev === true, criticality: device.criticality || 3 });
+  return computeRiskScore({ cvss: vuln?.cvss, isKev: vuln?.kev === true, criticality: device.criticality || 3, exploitMaturity: epssMaturity(vuln) });
 }
 
 async function detectEol(device: any, identity: OsIdentity, lc: { state: LifecycleState; daysSinceEol: number | null; release?: any }) {
@@ -89,7 +95,7 @@ async function detectEol(device: any, identity: OsIdentity, lc: { state: Lifecyc
   // non-eol states) — supersede it before opening the new detector.
   await resolveOpenDetectors(device, lc.state, cveId);
 
-  const evidence: any = { lifecycle: { state: lc.state, daysSinceEol: lc.daysSinceEol, eolDate: eolIso } };
+  const evidence: any = { lifecycle: { state: lc.state, daysSinceEol: lc.daysSinceEol, eolDate: eolIso, product: identity.product, cycle: identity.cycle }, pkg: eolPackageLabel(identity.product, identity.cycle, device) };
   const storedEvidence = (isSqlite ? JSON.stringify(evidence) : evidence) as any;
   const slaDue = new Date(Date.now() + EOL_SLA_DAYS * MS_PER_DAY);
 
@@ -99,15 +105,15 @@ async function detectEol(device: any, identity: OsIdentity, lc: { state: Lifecyc
   let isNewDetection = false;
   if (openDetector) {
     // refresh evidence + re-anchor the SLA; risk stays pinned at 95
-    detectorFinding = await prisma.finding.update({ where: { id: openDetector.id }, data: { riskScore: DETECTOR_RISK, slaDue, evidenceJson: storedEvidence } });
+    detectorFinding = await prisma.finding.update({ where: { id: openDetector.id }, data: { riskScore: DETECTOR_RISK, slaDue, evidenceJson: storedEvidence, ...findingIndexFields(evidence) } });
   } else if (existing.length) {
     // re-detection after a resolve: reopen the singleton detector row
     const latest = [...existing].sort((a: any, b: any) => new Date(b.lastSeen).getTime() - new Date(a.lastSeen).getTime())[0];
-    detectorFinding = await prisma.finding.update({ where: { id: latest.id }, data: { status: 'open', riskScore: DETECTOR_RISK, slaDue, evidenceJson: storedEvidence } });
+    detectorFinding = await prisma.finding.update({ where: { id: latest.id }, data: { status: 'open', riskScore: DETECTOR_RISK, slaDue, evidenceJson: storedEvidence, ...findingIndexFields(evidence) } });
     isNewDetection = true;
   } else {
     detectorFinding = await prisma.finding.create({
-      data: { tenantId, deviceId: device.id, vulnerabilityId: detectorVuln.id, status: 'open', riskScore: DETECTOR_RISK, slaDue, evidenceJson: storedEvidence } as any,
+      data: { tenantId, deviceId: device.id, vulnerabilityId: detectorVuln.id, status: 'open', riskScore: DETECTOR_RISK, slaDue, evidenceJson: storedEvidence, ...findingIndexFields(evidence) } as any,
     });
     isNewDetection = true;
   }
@@ -141,10 +147,9 @@ async function detectEol(device: any, identity: OsIdentity, lc: { state: Lifecyc
 
 // Detector findings are marked by the EOL- cveId prefix OR the
 // lifecycle-detector alias. They are NEVER recompute subjects (their risk is
-// pinned) and every open one is a resolution candidate.
-function isDetectorVuln(vuln: any): boolean {
-  return String(vuln?.cveId || '').startsWith('EOL-') || String(vuln?.aliases || '').includes(DETECTOR_ALIAS);
-}
+// pinned) and every open one is a resolution candidate. Canonical definition
+// lives in lib/finding-risk.ts (shared with the intel ingestor recompute).
+const isDetectorVuln = isDetectorVulnShared;
 
 // Resolve open detector findings to verified_fixed (rows kept for history) and
 // audit lifecycle.supported_restored. `exceptCveId` keeps the CURRENT detector
@@ -216,19 +221,54 @@ export async function evaluateWindowsOs(deviceId: string) {
   const hostBuild = String(ident.fullBuild).split(".")[2] ?? "";
   const hostCpe = windowsCpe(ident.product, ident.release, hostBuild);
   const patches: any[] = await prisma.patch.findMany({ where: { os: "windows", pkg: hostCpe }, include: { vulnerability: true } });
+  // Round-6: MSRC fix-KB oracle. NVD carries no version for EOL families, so
+  // every windows_* patch there reads fixedVersion '*' - permanently flagged on
+  // fully-serviced hosts. When the worker mapped CVE->KB (Patch source 'msrc')
+  // and the agent reports that KB installed (Software vendor 'windows-kb'),
+  // the CVE is IN on this host: never create, and the resolver below closes
+  // any existing finding as false_positive (not verified_fixed - nothing was
+  // remediated; the report was wrong for this host).
+  const msrcRows: any[] = await prisma.patch.findMany({ where: { os: "windows", pkg: hostCpe, source: "msrc" }, select: { vulnerabilityId: true, fixedVersion: true } } as any);
+  const kbMap = new Map<string, string[]>();
+  for (const r of msrcRows) {
+    const kb = String(r?.fixedVersion || "");
+    if (!/^KB\d{5,8}$/i.test(kb)) continue;
+    const arr = kbMap.get(r.vulnerabilityId) || [];
+    if (!arr.includes(kb)) arr.push(kb);
+    kbMap.set(r.vulnerabilityId, arr);
+  }
+  let installedKbs: Set<string> | null = null;
+  const getInstalledKbs = async () => {
+    if (installedKbs === null) {
+      const rows: any[] = await prisma.software.findMany({ where: { deviceId: device.id, vendor: "windows-kb" }, select: { name: true, vendor: true }, take: 2000 } as any);
+      installedKbs = kbNamesFromInstalledSoftware(rows);
+    }
+    return installedKbs;
+  };
+  const kbClosedIds = new Set<string>();
   const matchedVulnIds = new Set<string>();
   const toCreate: any[] = [];
   for (const p of patches) {
     if (!p?.vulnerability?.id) continue;
     if (matchedVulnIds.has(p.vulnerability.id)) continue;
+    if (/^KB\d{5,8}$/i.test(String(p.fixedVersion || ""))) continue; // mapping row, not a version rule
     if (!matchesWindowsPatch(ident, { pkg: p.pkg, fixedVersion: p.fixedVersion })) continue;
+    const kbList = kbMap.get(p.vulnerability.id);
+    if (kbList?.length && String(p.fixedVersion) === "*" && kbCoversFinding(kbList, await getInstalledKbs())) {
+      kbClosedIds.add(p.vulnerability.id);
+      continue;
+    }
     matchedVulnIds.add(p.vulnerability.id);
     const existing = await prisma.finding.findFirst({ where: { deviceId: device.id, vulnerabilityId: p.vulnerability.id } });
     if (existing) continue;
-    const risk = computeRiskScore({ cvss: p.vulnerability.cvss, isKev: !!p.vulnerability.kev, criticality: device.criticality || 3 });
-    const slaDue = computeSlaDue(risk, !!p.vulnerability.kev, p.vulnerability.cvss);
-    const evidence: any = { os: { product: ident.product, release: ident.release, fullBuild: ident.fullBuild, fixedBuild: p.fixedVersion, cpe: String(p.pkg).toLowerCase(), source: p.source || "nvd" } };
-    toCreate.push({ tenantId, deviceId: device.id, vulnerabilityId: p.vulnerability.id, status: "open", riskScore: risk, evidenceJson: isSqlite ? JSON.stringify(evidence) : evidence, slaDue, cveId: p.vulnerability.cveId, host: device.hostname, riskCopy: risk } as any);
+    // Canonical derivation incl. the EPSS term (round-5 C2: this create path
+    // used to drop exploitMaturity, leaving drift against every later recompute).
+    const { riskScore: risk, slaDue } = findingRiskFor(p.vulnerability, device);
+    const evidence: any = { os: { product: ident.product, release: ident.release, fullBuild: ident.fullBuild, fixedBuild: p.fixedVersion, cpe: String(p.pkg).toLowerCase(), source: p.source || "nvd", ...(ident.revisionKnown ? {} : { revisionKnown: false }) } };
+    // OS package identity (production readiness: the Package column must never
+    // be blank — for OS findings the "package" IS the OS build).
+    (evidence as any).pkg = osPackageLabel(evidence.os);
+    toCreate.push({ tenantId, deviceId: device.id, vulnerabilityId: p.vulnerability.id, status: "open", riskScore: risk, evidenceJson: isSqlite ? JSON.stringify(evidence) : evidence, ...findingIndexFields(evidence), slaDue, cveId: p.vulnerability.cveId, host: device.hostname, riskCopy: risk } as any);
   }
   // Bulk insert like the trivy path: per-row creates + audits stall inventory
   // POSTs for minutes on real catalogs (1000+ matches per host).
@@ -242,17 +282,40 @@ export async function evaluateWindowsOs(deviceId: string) {
       await appendAudit({ action: "finding.batch_discovered", targetType: "device", targetId: device.id, afterJson: { scanner: "windows-os", host: device.hostname, newFindings: created, totalCves: matchedVulnIds.size, sample: toCreate.slice(0, 10).map((r: any) => r.cveId) } });
     } catch {}
   }
-  // Resolve: open findings carrying our os-evidence marker that no longer match any patch.
+  // Resolve: findings carrying our os-evidence marker that no longer match any
+  // patch. Status list mirrors the trivy/alias resolvers (round-5 D3: 'open'
+  // alone left triaged/in_progress windows-os rows stuck forever on serviced
+  // hosts); operator-closed rows are never touched.
   let resolved = 0;
-  const open: any[] = await prisma.finding.findMany({ where: { deviceId: device.id, status: "open" } });
+  const open: any[] = await prisma.finding.findMany({ where: { deviceId: device.id, status: { in: ['open', 'triaged', 'remediation_approved', 'in_progress', 'failed'] } } });
   const staleIds: string[] = [];
+  const kbFpIds: string[] = [];
   for (const f of open) {
     if (!readOsEvidence(f)) continue;
     if (matchedVulnIds.has(f.vulnerabilityId)) continue;
+    if (kbClosedIds.has(f.vulnerabilityId)) { kbFpIds.push(f.id); continue; }
     staleIds.push(f.id);
   }
+  if (kbFpIds.length) {
+    // QA F3.2: never close under a live task - a dispatched remediation's
+    // result path still owns the finding row (mirrors the trigger's dedup).
+    let closeIds = kbFpIds;
+    try {
+      const { openTaskStatuses } = await import('../modules/remediation/breaker.js');
+      const busy: any[] = await prisma.remediationTask.findMany({ where: { findingId: { in: kbFpIds }, status: { in: openTaskStatuses() } }, select: { findingId: true } } as any);
+      const busySet = new Set(busy.map((b: any) => b.findingId));
+      closeIds = kbFpIds.filter((id: string) => !busySet.has(id));
+    } catch { /* breaker import unavailable: proceed (update is status-guarded) */ }
+    if (closeIds.length) {
+      const res: any = await prisma.finding.updateMany({ where: { id: { in: closeIds }, status: { in: ['open', 'triaged', 'remediation_approved', 'in_progress', 'failed'] } }, data: { status: "false_positive", dismissedReason: "[auto-msrc] fix KB installed on host (agent windows-kb inventory)" } as any });
+      try {
+        const { appendAudit } = await import("../modules/audit/routes.js");
+        await appendAudit({ action: "finding.batch_auto_closed_kb", targetType: "device", targetId: device.id, afterJson: { reason: "msrc-fix-kb-installed", closed: res?.count ?? closeIds.length, deferredLiveTasks: kbFpIds.length - closeIds.length } });
+      } catch {}
+    }
+  }
   if (staleIds.length) {
-    const res: any = await prisma.finding.updateMany({ where: { id: { in: staleIds }, status: "open" }, data: { status: "verified_fixed" } as any });
+    const res: any = await prisma.finding.updateMany({ where: { id: { in: staleIds }, status: { in: ['open', 'triaged', 'remediation_approved', 'in_progress', 'failed'] } }, data: { status: "verified_fixed" } as any });
     resolved = res?.count ?? staleIds.length;
     try {
       const { appendAudit } = await import("../modules/audit/routes.js");

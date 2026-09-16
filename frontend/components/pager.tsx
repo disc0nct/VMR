@@ -1,6 +1,6 @@
 "use client";
 
-import { Button as HeroButton, ListBox, Select as HeroSelect } from "@heroui/react";
+import { Label, ListBox, Pagination, Select as HeroSelect } from "@heroui/react";
 
 type PagerProps = {
   page: number;
@@ -28,9 +28,9 @@ function pageWindow(page: number, totalPages: number): Array<number | "…"> {
   return out;
 }
 
-/* Pager on HeroUI: page controls are HeroUI Buttons (RAC press semantics),
-   the per-page selector is a HeroUI Select. Page-window + count copy are
-   unchanged so every page keeps its exact pagination behavior. */
+/* Pager on HeroUI: page controls are HeroUI Pagination (RAC press semantics),
+   the per-page selector is a HeroUI Select + Label. Page-window + count copy
+   are unchanged so every page keeps its exact pagination behavior. */
 export function Pager({ page, totalPages, pageSize, pageSizes = [10, 15, 25, 50, 100], total, onPage, onPageSize }: PagerProps) {
   const safeTotalPages = Math.max(1, totalPages);
   const safePage = Math.min(Math.max(1, page), safeTotalPages);
@@ -38,34 +38,38 @@ export function Pager({ page, totalPages, pageSize, pageSizes = [10, 15, 25, 50,
   const end = total === 0 ? 0 : Math.min(safePage * pageSize, total);
   const nums = pageWindow(safePage, safeTotalPages);
   return (
-    <div className="flex flex-1 flex-wrap items-center justify-center gap-x-6 gap-y-2 w-full">
-      <div className="mono text-2xs text-text-muted">
+    <Pagination size="sm" className="flex-1 w-full">
+      <Pagination.Summary className="mono text-2xs text-text-muted">
         Showing {start}–{end} of {total}
-      </div>
-      <div className="flex items-center gap-1.5 flex-wrap">
-        <HeroButton size="sm" variant="outline" isDisabled={safePage <= 1} onPress={() => onPage(safePage - 1)} aria-label="Previous page">
-          ‹ Prev
-        </HeroButton>
+      </Pagination.Summary>
+      <Pagination.Content>
+        <Pagination.Item>
+          <Pagination.Previous isDisabled={safePage <= 1} onPress={() => onPage(safePage - 1)} aria-label="Previous page">
+            <Pagination.PreviousIcon />
+            Prev
+          </Pagination.Previous>
+        </Pagination.Item>
         {nums.map((n, i) =>
           n === "…" ? (
-            <span key={`e${i}`} className="mono text-2xs text-text-muted px-1">…</span>
+            <Pagination.Item key={`e${i}`}>
+              <Pagination.Ellipsis />
+            </Pagination.Item>
           ) : (
-            <HeroButton
-              key={n}
-              size="sm"
-              variant={n === safePage ? "primary" : "outline"}
-              onPress={() => onPage(n)}
-              aria-current={n === safePage ? "page" : undefined}
-            >
-              {n}
-            </HeroButton>
+            <Pagination.Item key={n}>
+              <Pagination.Link isActive={n === safePage} onPress={() => onPage(n)} aria-current={n === safePage ? "page" : undefined}>
+                {n}
+              </Pagination.Link>
+            </Pagination.Item>
           )
         )}
-        <HeroButton size="sm" variant="outline" isDisabled={safePage >= safeTotalPages} onPress={() => onPage(safePage + 1)} aria-label="Next page">
-          Next ›
-        </HeroButton>
-      </div>
-      <label className="flex items-center gap-1.5 mono text-2xs text-text-muted">
+        <Pagination.Item>
+          <Pagination.Next isDisabled={safePage >= safeTotalPages} onPress={() => onPage(safePage + 1)} aria-label="Next page">
+            Next
+            <Pagination.NextIcon />
+          </Pagination.Next>
+        </Pagination.Item>
+      </Pagination.Content>
+      <Label className="flex items-center gap-1.5 mono text-2xs text-text-muted">
         Per page
         <HeroSelect
           aria-label="Rows per page"
@@ -88,7 +92,7 @@ export function Pager({ page, totalPages, pageSize, pageSizes = [10, 15, 25, 50,
             </ListBox>
           </HeroSelect.Popover>
         </HeroSelect>
-      </label>
-    </div>
+      </Label>
+    </Pagination>
   );
 }

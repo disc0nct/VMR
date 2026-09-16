@@ -1,5 +1,7 @@
 import { Router } from 'express';
 import crypto from 'node:crypto';
+import { FINDING_SETTLED } from '../../lib/statuses.js';
+import { currentTenantId } from '../../lib/tenant.js';
 import { getEvidenceDiff, getEvidenceBundle, storeEvidence, safeEvidenceSegment } from './evidence.js';
 import { generateCompliancePdfStub } from './pdf.js';
 export const reportRouter = Router();
@@ -29,7 +31,7 @@ function computeBurndown(findings: any[]): { week: string; open: number; closed:
       const d = new Date(f.firstSeen);
       return d >= start && d < end;
     });
-    const open = slice.filter((f: any) => !['verified_fixed', 'verified', 'dismissed'].includes(f.status)).length;
+    const open = slice.filter((f: any) => !FINDING_SETTLED.includes(f.status)).length;
     const closed = slice.filter((f: any) => ['verified_fixed', 'verified'].includes(f.status)).length;
     const riskAvg = slice.length ? Math.round(slice.reduce((a: number, b: any) => a + (b.riskScore || 0), 0) / slice.length) : 0;
     buckets.push({ week: label, open, closed, riskAvg });
@@ -120,7 +122,7 @@ export function computeOsSeverityMatrix(findings: any[]): OsSeverityRow[] {
 const REPORT_CAP_DEFAULT = 1000;
 const REPORT_CAP_MAX = 5000;
 
-async function computeSummaryData(period: string = '30d', limitRaw?: unknown) {
+async function computeSummaryData(period: string = '30d', limitRaw?: unknown, tenantId?: string | null) {
   const parsedCap = parseInt(String(limitRaw ?? ''), 10);
   const cap = Number.isFinite(parsedCap) ? Math.min(Math.max(parsedCap, 1), REPORT_CAP_MAX) : REPORT_CAP_DEFAULT;
   const days = period === '7d' ? 7 : period === '90d' ? 90 : 30;
@@ -206,7 +208,7 @@ async function computeSummaryData(period: string = '30d', limitRaw?: unknown) {
   // mix (which previously counted whatever capped slice happened to load).
   // Same thresholds as the client buckets (r>=90/70/40) and the summary
   // critical/overdue definitions; memory fallback counts its own store.
-  const FLEET_CLOSED = ['verified_fixed', 'verified', 'dismissed'];
+  const FLEET_CLOSED: string[] = [...FINDING_SETTLED];
   let fleet: any = null;
   if (dbOk) {
     try {
@@ -285,9 +287,9 @@ async function computeSummaryData(period: string = '30d', limitRaw?: unknown) {
   }
   const kevCount = findings.filter((f: any) => f.vulnerability?.kev).length;
   const critical = findings.filter((f: any) => f.riskScore >= 90).length;
-  const criticalOpen = findings.filter((f: any) => f.riskScore >= 90 && !['verified_fixed','verified','dismissed'].includes(f.status)).length;
+  const criticalOpen = findings.filter((f: any) => f.riskScore >= 90 && !FINDING_SETTLED.includes(f.status)).length;
   const criticalFixed = findings.filter((f: any) => f.riskScore >= 90 && ['verified_fixed','verified'].includes(f.status)).length;
-  const overdue = findings.filter((f: any) => f.slaDue && new Date(f.slaDue) < new Date() && !['verified_fixed','verified','dismissed'].includes(f.status));
+  const overdue = findings.filter((f: any) => f.slaDue && new Date(f.slaDue) < new Date() && !FINDING_SETTLED.includes(f.status));
   const overdueCount = overdue.length;
   const fixedCount = findings.filter((f: any) => ['verified_fixed','verified'].includes(f.status)).length;
   const fixed7d = findings.filter((f: any) => ['verified_fixed','verified'].includes(f.status) && new Date(f.lastSeen).getTime() > Date.now() - 7*86400000).length;
@@ -316,13 +318,13 @@ async function computeSummaryData(period: string = '30d', limitRaw?: unknown) {
     // Try to read auto threshold from policy
     let threshold = 90;
     if (dbOk) {
-      const { prisma: p2 } = await import('../../lib/prisma.js');
       try {
-        // Most-recently-touched enabled policy wins (same rule as the
-        // preview/approve/trigger paths — see remediation/routes.ts).
-        const pols: any[] = await p2.policy.findMany({ where: { type: 'auto_remediate', enabled: true }, orderBy: { updatedAt: 'desc' } });
-        if (pols.length) {
-          const cfg: any = parseJsonField(pols[0].configJson);
+        // R6-4: most-recently-touched enabled policy FOR THIS TENANT wins (null
+        // tenant falls back to the 'default' tenant = single-tenant behavior).
+        const { policyScoped: polScoped } = await import('../../lib/policy.js');
+        const pol: any = await polScoped('auto_remediate', tenantId ?? null);
+        if (pol) {
+          const cfg: any = parseJsonField(pol.configJson);
           threshold = cfg.riskThreshold ?? cfg.risk_threshold ?? 90;
         }
       } catch {}
@@ -467,7 +469,7 @@ if (process.env.NODE_ENV !== 'test') {
 reportRouter.get('/summary', async (req, res) => {
   const period = (req.query.period as string) || '30d';
   try {
-    const { metrics, source } = await computeSummaryData(period, req.query.limit);
+    const { metrics, source } = await computeSummaryData(period, req.query.limit, await currentTenantId(req));
     // Burndown for frontend RiskBurndown
     return res.json({
       riskScore: metrics.riskScore,
@@ -510,7 +512,7 @@ reportRouter.get('/compliance', async (req, res) => {
     const { isDbAvailable, prisma } = await import('../../lib/prisma.js');
     const { parseJsonField } = await import('../../lib/db.js');
     const dbOk = await isDbAvailable();
-    const { metrics, source } = await computeSummaryData(period, req.query.limit);
+    const { metrics, source } = await computeSummaryData(period, req.query.limit, await currentTenantId(req));
     let reports: any[] = [];
     let reportsWithHash: any[] = [];
     if (dbOk) {
@@ -572,29 +574,33 @@ reportRouter.get('/compliance', async (req, res) => {
 reportRouter.get('/export/csv', async (_req, res) => {
   res.setHeader('Content-Type', 'text/csv');
   res.setHeader('Content-Disposition', 'attachment; filename="findings.csv"');
+  // Package uses the canonical derivation (single source of truth) so the
+  // export never shows a blank where the UI shows an identity (round-4).
+  const { deriveFindingPackage } = await import('../../lib/finding-package.js');
+  const cell = (v: unknown) => { const s = String(v ?? ''); return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
   try {
     const { isDbAvailable, prisma } = await import('../../lib/prisma.js');
     if (await isDbAvailable()) {
       const findings: any[] = await prisma.finding.findMany({ include: { vulnerability: true, device: true } });
-      const header = 'id,cve,risk,status,device,hostname\n';
-      const rows = findings.map((f: any) => `${f.id},${f.vulnerability.cveId},${f.riskScore},${f.status},${f.deviceId},${f.device.hostname}`).join('\n');
+      const header = 'id,cve,package,risk,status,device,hostname\n';
+      const rows = findings.map((f: any) => `${f.id},${f.vulnerability.cveId},${cell(deriveFindingPackage(f.evidenceJson))},${f.riskScore},${f.status},${f.deviceId},${cell(f.device.hostname)}`).join('\n');
       return res.send(header + rows);
     }
   } catch {}
   try {
     const vulnMod: any = await import('../vuln/routes.js');
     const findings: any[] = vulnMod.findings || [];
-    const header = 'id,cve,risk,status,device,hostname\n';
-    const rows = findings.map((f: any) => `${f.id},${f.vulnerability.cveId},${f.riskScore},${f.status},${f.deviceId},${f.device?.hostname || ''}`).join('\n');
+    const header = 'id,cve,package,risk,status,device,hostname\n';
+    const rows = findings.map((f: any) => `${f.id},${f.vulnerability.cveId},${cell(deriveFindingPackage(f.evidenceJson))},${f.riskScore},${f.status},${f.deviceId},${cell(f.device?.hostname || '')}`).join('\n');
     return res.send(header + rows);
   } catch {}
-  res.send('id,cve,risk,status,device,hostname\n');
+  res.send('id,cve,package,risk,status,device,hostname\n');
 });
 
 reportRouter.get('/trends', async (req, res) => {
   const period = (req.query.period as string) || '30d';
   try {
-    const { metrics, source } = await computeSummaryData(period, req.query.limit);
+    const { metrics, source } = await computeSummaryData(period, req.query.limit, await currentTenantId(req));
     const burndown = metrics.burndown;
     const weeks = burndown.map(b => b.week);
     const risk = burndown.map(b => b.riskAvg);
@@ -702,7 +708,7 @@ reportRouter.get('/compliance/pdf', async (req, res) => {
     const { isDbAvailable, prisma } = await import('../../lib/prisma.js');
     const { parseJsonField } = await import('../../lib/db.js');
     const dbOk = await isDbAvailable();
-    const { metrics, source, findings: allFindings } = await computeSummaryData(period, req.query.limit);
+    const { metrics, source, findings: allFindings } = await computeSummaryData(period, req.query.limit, await currentTenantId(req));
     const findings: any[] = (allFindings as any[]) || [];
 
     // severity bands + status counts + KEV rows come from the same findings

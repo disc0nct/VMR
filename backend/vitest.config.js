@@ -11,6 +11,10 @@ export default defineConfig({
   test: {
     fileParallelism: false,
     globalSetup: "./tests/global-setup-isolated-db.mjs",
+    // Test-only Prisma middleware emulating the writers' index stamping for
+    // direct-DB seeds (tests/setup-index-stamp.ts). Never loaded by the
+    // running server.
+    setupFiles: ["./tests/setup-index-stamp.ts"],
     env: {
       DATABASE_URL: "file:./test.db",
     },

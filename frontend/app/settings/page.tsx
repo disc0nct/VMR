@@ -149,6 +149,7 @@ export default function SettingsPage() {
     auto_remediation_enabled: "Auto-remediation",
     auto_verify_remediation: "Auto-verify after remediation",
     package_mirror_retain_server: "Keep packages on server",
+    maintenance_windows: "Maintenance windows",
   };
 
   async function update(key: string, value: string) {
@@ -360,7 +361,7 @@ export default function SettingsPage() {
             <div id="automation" className="scroll-mt-4 space-y-5">
             {/* Auto-remediation */}
             <Card title="Remediation" subtitle="Controls automatic patching behavior">
-              <Toggle k="auto_remediation_enabled" label="Auto-remediation" desc="When ON, vulnerable packages are automatically patched on agents after each scan. Requires an auto_remediate policy with riskThreshold."
+              <Toggle k="auto_remediation_enabled" label="Auto-remediation" desc="When ON: every open finding above the policy risk threshold (new discoveries AND the existing backlog) gets a pkg_update task, auto-dispatched through maintenance-window/mutex/precheck gates, re-scanned and auto-verified. Requires an auto_remediate policy (riskThreshold, allowActions, requireApproval)."
                 on={autoRem} onToggle={() => { const v = !autoRem; setAutoRem(v); update("auto_remediation_enabled", v ? "true" : "false"); }}
                 disabled={!canManageSettings} reason={canManageSettings ? undefined : `Requires SuperAdmin — you are ${roleLabel}.`} />
               <Toggle k="auto_verify_remediation" label="Auto-verify after remediation" desc="When ON, a fresh scan is requested when a task succeeds, and the task is verified automatically once that inventory confirms the fix — no manual Verify click. OFF returns to the old flow: success waits for a manual Verify against whatever inventory exists."
@@ -409,13 +410,14 @@ export default function SettingsPage() {
             <Card title="Approval Governance" subtitle="Extra sign-off for high-risk findings">
               <div className="space-y-1">
                 <Toggle k="kev_two_approvals" label="KEV requires two approvals"
-                  desc="Exploited vulnerabilities (KEV) need a second approver before any task is dispatched — a second pair of eyes on the riskiest changes."
-                  on={true} onToggle={() => {}}
-                  disabled={true} reason="Configured on the auto-remediate policy in Policies." />
+                  desc="When ON, exploited vulnerabilities (KEV) need a second, different approver before dispatch — a second pair of eyes on the riskiest changes. When unset, the auto-remediate policy decides."
+                  on={settings.kev_two_approvals === "true"}
+                  onToggle={() => update("kev_two_approvals", settings.kev_two_approvals === "true" ? "false" : "true")}
+                  disabled={!canManageSettings} reason={canManageSettings ? undefined : `Requires SuperAdmin — you are ${roleLabel}.`} />
                 <Toggle k="maintenance_windows" label="Maintenance windows"
-                  desc="Tasks only run inside the scheduled window for each device group (with holiday blackouts), so patches never land mid-business-day."
-                  on={true} onToggle={() => {}}
-                  disabled={true} reason="Configured as maintenance window policies in Policies." />
+                  desc="Tasks only run inside the scheduled window for each device group (with holiday blackouts), so patches never land mid-business-day. Scheduling with force:true remains the explicit break-glass override."
+                  on={settings.maintenance_windows !== "false"}
+                  onToggle={() => update("maintenance_windows", settings.maintenance_windows === "false" ? "true" : "false")} />
               </div>
               <div className="pt-2 text-xs text-text-secondary leading-relaxed">
                 See <Link href="/policies" className="text-accent underline">Policies</Link> to change these.
@@ -434,6 +436,27 @@ export default function SettingsPage() {
                     <div className="text-xs text-text-secondary mt-1 leading-relaxed">Full filesystem trivy scan runs every 6 hours by default. Heartbeat every ~30 seconds.</div>
                   </div>
                   <Chip color="accent" variant="soft" size="sm">6h (built-in)</Chip>
+                </div>
+                <div className="flex items-start justify-between gap-4 py-2 border-t border-[var(--border-default)]">
+                  <div>
+                    <div className="text-sm font-medium text-text-primary">Server-side scan scheduler</div>
+                    <div className="text-xs text-text-secondary mt-1 leading-relaxed">Additionally requests scans from the server (honored by every online agent) for devices no scan_freq policy covers. Policy crons (Policies page) always win.</div>
+                    <div className="flex items-center gap-2 mt-2">
+                      <span className="text-2xs font-mono uppercase tracking-wide text-text-muted">group</span>
+                      <Input
+                        defaultValue={settings.default_scan_group || "*"}
+                        aria-label="Default scan scheduler group ('*' for all)"
+                        className="max-w-40 mono text-xs"
+                        placeholder="*"
+                        onBlur={(e) => { const v = String((e.target as HTMLInputElement).value || "*").trim() || "*"; if (v !== (settings.default_scan_group || "")) update("default_scan_group", v); }}
+                      />
+                    </div>
+                  </div>
+                  <div className="flex gap-1 shrink-0">
+                    {[["Off", "0"], ["Daily", "24"], ["Weekly", "168"]].map(([label, v]) => (
+                      <HeroButton key={v} size="sm" variant={(settings.scan_frequency_hours || "0") === v ? "primary" : "secondary"} onPress={() => update("scan_frequency_hours", v)}>{label}</HeroButton>
+                    ))}
+                  </div>
                 </div>
                 <div className="flex items-start justify-between gap-4 py-2 border-t border-[var(--border-default)]">
                   <div>

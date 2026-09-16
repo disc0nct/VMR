@@ -16,6 +16,7 @@ import { authHeaders } from "../../../components/auth";
 import { useRole } from "../../../components/rbac";
 import { ArrowLeft, Camera, Check, ChevronDown, ChevronUp, FilePlus2, FileText, Power, Radar, RefreshCw, Undo2, Wrench } from "lucide-react";
 import { API } from "../../../components/api";
+import { pkgCell, derivePackageForAction } from "../../../lib/finding-package";
 
 
 const NO_EVIDENCE_MSG = "No evidence recorded yet — run a remediation and verify to generate before/after attestation";
@@ -29,26 +30,10 @@ function hasEvidenceContent(ev: any): boolean {
   );
 }
 
-// Package label for a finding (same rules as the Findings page table):
-// Windows OS findings show a human OS label, otherwise pkg/software/package.
+// Package label for a finding: canonical chain shared with the Findings page,
+// exports and the backend (frontend/lib/finding-package.ts).
 function pkgOf(f: any): string {
-  let e: any = f?.evidenceJson;
-  if (typeof e === "string") {
-    try { e = JSON.parse(e); } catch { return "—"; }
-  }
-  if (!e || typeof e !== "object") return "—";
-  if (e.os) {
-    const prod = String(e.os.product || "");
-    const rel = String(e.os.release || "");
-    if (prod === "windows-server") return `Windows Server ${rel} (OS)`;
-    if (prod === "windows") {
-      if (rel === "7" || rel === "8" || rel === "8.1") return `Windows ${rel} (OS)`;
-      if (rel && /^\d{4}/.test(rel)) return `Windows 10 ${rel} (OS)`;
-      return "Windows (OS)";
-    }
-    return "Windows (OS)";
-  }
-  return e.pkg ?? e.software?.name ?? e.package ?? "—";
+  return pkgCell(f, f?.device ? { os: f.device.os, osBuild: f.device.osBuild } : undefined);
 }
 
 function ErrorState({ message, onRetry }: { message: string; onRetry: () => void }) {
@@ -290,6 +275,14 @@ export default function DevicePage() {
         fetch(`${API}/devices/${deviceId}/posture`, { headers: authHeaders() })
           .then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
           .then((p) => {
+            // Honest-skip payload (out-of-scope OS build): land it immediately -
+            // there is no audit row coming, so timestamp polling would never end.
+            if (p.skipped) {
+              setPosture(p);
+              clearInterval(poll);
+              setPostureBusy(false);
+              return;
+            }
             const at = new Date(p.createdAt).getTime();
             if (!startedAt || at > startedAt + 1000) {
               setPosture(p);
@@ -413,7 +406,7 @@ export default function DevicePage() {
           deviceId: deviceId,
           findingId: f.id,
           action,
-          params: { pkg: (lang && lang.action !== "pkg_update" ? lang.pkg : "") || f.evidenceJson?.software?.name || f.vulnerability?.cveId || "openssl", targetVersion: lang && lang.action !== "pkg_update" ? (lang.targetVersion || "latest") : (f.vulnerability?.fixedVersion || "latest"), cve: f.vulnerability?.cveId },
+          params: { ...(lang && (lang as any).purge ? { purge: true } : {}), pkg: (lang && lang.action !== "pkg_update" ? lang.pkg : "") || derivePackageForAction(f.evidenceJson) || f.vulnerability?.cveId, targetVersion: lang && lang.action !== "pkg_update" ? (lang.targetVersion || "latest") : (f.vulnerability?.fixedVersion || "latest"), cve: f.vulnerability?.cveId },
         }),
       });
       const j = await res.json();
@@ -558,6 +551,17 @@ export default function DevicePage() {
     : (lastActiveMs > 0 && (Date.now() - lastActiveMs) < 5 * 60 * 1000);
   const onlineLabel = online ? "Online" : "Offline";
   const lastActiveIso = lastActiveMs > 0 ? new Date(lastActiveMs).toISOString() : null;
+  // Inventory staleness (uses ONLY already-returned fields: heartbeatAgeSeconds,
+  // lastHeartbeat, lastSeen). Stale when the heartbeat is older than 120s or
+  // the last contact is older than 5 min - the operator should rescan.
+  const hbAgeSecs = typeof d.heartbeatAgeSeconds === "number" && Number.isFinite(d.heartbeatAgeSeconds)
+    ? d.heartbeatAgeSeconds
+    : (hbMs > 0 ? Math.round((Date.now() - hbMs) / 1000) : null);
+  const lastActiveAgeMs = lastActiveMs > 0 ? Date.now() - lastActiveMs : Number.POSITIVE_INFINITY;
+  const isStaleInventory = (hbAgeSecs != null && hbAgeSecs > 120) || lastActiveAgeMs > 5 * 60 * 1000;
+  const staleMsg = hbAgeSecs != null
+    ? `Inventory stale - last heartbeat ${hbAgeSecs}s ago, rescan`
+    : (lastActiveIso ? `Inventory stale - last seen ${timeAgo(lastActiveIso)}, rescan` : "Inventory stale - no heartbeat yet, rescan");
 
   return (
     <Shell active="/devices">
@@ -710,6 +714,15 @@ export default function DevicePage() {
             </Alert.Content>
           </Alert>
         ) : null}
+        {isStaleInventory ? (
+          <Alert status="warning" className="border-warning">
+            <Alert.Indicator />
+            <Alert.Content>
+              <Alert.Title className="text-xs font-semibold">Inventory stale</Alert.Title>
+              <Alert.Description className="text-xs">{staleMsg}</Alert.Description>
+            </Alert.Content>
+          </Alert>
+        ) : null}
 
         {/* Identity + vendor support side by side: the two summary cards share
             one row on wide screens and stack on narrow ones. */}
@@ -724,6 +737,14 @@ export default function DevicePage() {
               <span className="display text-xl font-bold">{d.hostname}</span>
               <Chip color="default" variant="soft" size="sm">{d.group || "default"}</Chip>
               <Chip color={online ? "success" : "danger"} variant="soft" size="sm">{onlineLabel}</Chip>
+              {isStaleInventory && (
+                <Tooltip>
+                  <Tooltip.Trigger>
+                    <span className="inline-flex"><Chip color="warning" variant="soft" size="sm">{staleMsg}</Chip></span>
+                  </Tooltip.Trigger>
+                  <Tooltip.Content>Inventory is older than 120s (heartbeat) or 5 min (last seen) - use Rescan now</Tooltip.Content>
+                </Tooltip>
+              )}
               {d.provisionHealth && (
                 <Chip color="warning" variant="soft" size="sm">Manager {d.provisionHealth.kind} failing ×{d.provisionHealth.consecutiveFailures}</Chip>
               )}
@@ -820,7 +841,17 @@ export default function DevicePage() {
             </div>
           }
         >
-          {posture ? (
+          {posture?.skipped ? (
+            <Alert status="warning" className="text-xs">
+              <Alert.Indicator />
+              <Alert.Content>
+                <Alert.Description>
+                  This host cannot be audited: {String(posture.reason || "the auditor is out of scope for this OS build")}.
+                  {" No score will ever appear here until the OS reaches the auditor's supported floor (Apotrope needs Windows 10 21H2 or later)."}
+                </Alert.Description>
+              </Alert.Content>
+            </Alert>
+          ) : posture ? (
             <div className="space-y-3">
               <div className="flex items-center gap-4 flex-wrap">
                 <div className="flex items-baseline gap-2">
@@ -952,7 +983,7 @@ export default function DevicePage() {
               </div>
               <div className="flex items-start gap-x-4">
                 <div className="date-field-col">
-                  <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">FirstSeen from</label>
+                  <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">FirstSeen from</Label>
                   <DatePicker
                     aria-label="First seen from"
                     className="w-full"
@@ -986,7 +1017,7 @@ export default function DevicePage() {
                   </DatePicker>
                 </div>
                 <div className="date-field-col">
-                  <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">FirstSeen to</label>
+                  <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">FirstSeen to</Label>
                   <DatePicker
                     aria-label="First seen to"
                     className="w-full"
@@ -1039,7 +1070,7 @@ export default function DevicePage() {
                 </Tabs>
               </div>
               <div className="ml-auto min-w-[160px]">
-                <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Risk min: {dRiskMin}</label>
+                <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Risk min: {dRiskMin}</Label>
                 <Slider
                   aria-label="Risk min"
                   minValue={0}
@@ -1170,21 +1201,21 @@ export default function DevicePage() {
                             <div className="flex items-center gap-1">
                               {canApprove ? (
                                 <Tooltip>
-                                  <Tooltip.Trigger><span className="inline-flex">
+                                  <Tooltip.Trigger aria-label="Remediate"><span className="inline-flex">
                                     <Button variant="ghost" size="sm" aria-label="Remediate" onClick={() => { setRemFindingId(f.id); handleRemediate(f); }} title="Remediate"><Wrench size={14} className="shrink-0" /></Button>
                                   </span></Tooltip.Trigger>
                                   <Tooltip.Content>Remediate this finding</Tooltip.Content>
                                 </Tooltip>
                               ) : (
                                 <Tooltip>
-                                  <Tooltip.Trigger><span className="inline-flex">
+                                  <Tooltip.Trigger aria-label="Remediate"><span className="inline-flex">
                                     <Button variant="ghost" size="sm" aria-label="Remediate" disabled title="Remediate"><Wrench size={14} className="shrink-0" /></Button>
                                   </span></Tooltip.Trigger>
                                   <Tooltip.Content>Requires Operator+</Tooltip.Content>
                                 </Tooltip>
                               )}
                               <Tooltip>
-                                <Tooltip.Trigger><span className="inline-flex">
+                                <Tooltip.Trigger aria-label="Evidence"><span className="inline-flex">
                                   <Button variant="ghost" size="sm" aria-label="Evidence" onClick={() => fetchEvidence(f)} loading={evLoadingId === f.id} className="text-accent" title="Evidence"><FileText size={14} className="shrink-0" /></Button>
                                 </span></Tooltip.Trigger>
                                 <Tooltip.Content>Evidence</Tooltip.Content>
@@ -1347,7 +1378,7 @@ export default function DevicePage() {
             </Modal.Header>
             <Modal.Body>
               <div>
-                <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Reason (audited) *</label>
+                <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Reason (audited) *</Label>
                 <TextField value={rollbackReason} onChange={setRollbackReason} className="w-full">
                   <Input
                     placeholder="operator rollback"
@@ -1375,7 +1406,7 @@ export default function DevicePage() {
               <div className="space-y-3">
                 <p className="text-xs text-text-secondary">The agent schedules a controlled reboot after the grace period. Unsaved work on the host will be lost.</p>
                 <div>
-                  <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Grace period (seconds, 0–3600)</label>
+                  <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Grace period (seconds, 0–3600)</Label>
                   <TextField value={rebootDelay} onChange={setRebootDelay} className="w-full">
                     <Input
                       placeholder="60"
@@ -1385,7 +1416,7 @@ export default function DevicePage() {
                   </TextField>
                 </div>
                 <div>
-                  <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Message shown on the host</label>
+                  <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Message shown on the host</Label>
                   <TextField value={rebootMessage} onChange={setRebootMessage} className="w-full">
                     <Input
                       placeholder="VMR scheduled reboot"

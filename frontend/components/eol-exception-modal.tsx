@@ -1,7 +1,7 @@
 "use client";
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { Alert, Calendar, DateField, DatePicker, Input, ListBox, Modal, Select, TextArea, TextField } from "@heroui/react";
+import { Alert, Calendar, DateField, DatePicker, Input, Label, ListBox, Modal, Select, TextArea, TextField } from "@heroui/react";
 import { parseDate } from "@internationalized/date";
 import { Check } from "lucide-react";
 import { Badge, Button } from "./ui";
@@ -131,7 +131,7 @@ export function EolExceptionModal({ deviceId, hostname, onClose, onDone }: {
               {hostname ? <>Record why <span className="mono text-text-primary">{hostname}</span> keeps running past its end-of-life date. Accepted-risk exceptions need a second approver; the other types take effect immediately.</> : <>Record why this host keeps running past its end-of-life date.</>}
             </div>
             <div>
-              <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Exception type</label>
+              <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Exception type</Label>
               <Select
                 value={state}
                 onChange={v => setState(v == null ? "" : String(v))}
@@ -155,7 +155,7 @@ export function EolExceptionModal({ deviceId, hostname, onClose, onDone }: {
               </Select>
             </div>
             <div>
-              <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Reason *</label>
+              <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Reason *</Label>
               <TextField value={reason} onChange={setReason} className="w-full">
                 <TextArea
                   rows={3}
@@ -167,7 +167,7 @@ export function EolExceptionModal({ deviceId, hostname, onClose, onDone }: {
             </div>
             <div className="grid grid-cols-2 gap-2">
               <div>
-                <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Owner *</label>
+                <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Owner *</Label>
                 <TextField value={owner} onChange={setOwner} className="w-full">
                   <Input
                     placeholder="name or team"
@@ -176,7 +176,7 @@ export function EolExceptionModal({ deviceId, hostname, onClose, onDone }: {
                 </TextField>
               </div>
               <div>
-                <label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Expires (max {MAX_EXCEPTION_DAYS}d)</label>
+                <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Expires (max {MAX_EXCEPTION_DAYS}d)</Label>
                 <DatePicker
                   value={expiresAt ? parseDate(expiresAt) : null}
                   onChange={(v) => setExpiresAt(v ? v.toString() : "")}

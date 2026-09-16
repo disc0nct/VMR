@@ -38,4 +38,13 @@ describe('integration error shape (404 NOT_FOUND + 400 VALIDATION)', () => {
     expect(r.body.error).toBe('findingId or cve required');
     expect(r.body.code).toBe('VALIDATION');
   });
+
+  it('GET /integrations root returns summary { providers, endpoints[] } (no 404)', async () => {
+    const r = await request(app).get('/api/v1/integrations').set('Authorization', admin());
+    expect(r.status).toBe(200);
+    expect(Array.isArray(r.body.providers)).toBe(true);
+    expect(Array.isArray(r.body.endpoints)).toBe(true);
+    expect(r.body.endpoints).toContain('/webhooks');
+    expect(r.body.endpoints).toContain('/providers');
+  });
 });

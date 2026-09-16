@@ -125,7 +125,9 @@ describe("auto-verify after success", () => {
     const t = await prisma.remediationTask.findUnique({ where: { id: taskId } });
     expect((t as any).status).toBe('success'); // unchanged, awaiting manual verify
     const f = await prisma.finding.findUnique({ where: { id: finding.id } });
-    expect((f as any).status).toBe('open');
+    // S2 lifecycle granularity: mkTask APPROVED the task, so the finding now
+    // reads remediation_approved (not plain 'open') while verification waits.
+    expect((f as any).status).toBe('remediation_approved');
     track(dev.id, cve);
     await sweep(dev.id, [cve]);
   });

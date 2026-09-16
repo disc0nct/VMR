@@ -2,8 +2,8 @@ import { describe, it, expect } from "vitest";
 
 // These helpers mirror the logic in frontend/app/findings/page.tsx and backend triage RoleGate
 function validateDismissedReason(status: string, reason: string): boolean {
-  if (status === "dismissed") return reason.trim().length >= 5;
-  return true;
+  if (status === "dismissed" || status === "risk_accepted") return reason.trim().length >= 5;
+  return true; // false_positive carries an OPTIONAL reason (Analyst convenience)
 }
 
 const ROLE_ORDER: Record<string, number> = { Viewer: 0, Auditor: 1, Analyst: 2, Operator: 3, TenantAdmin: 4, SuperAdmin: 5 };
@@ -13,6 +13,15 @@ function canTriage(role: string): boolean {
 function canDismiss(role: string): boolean {
   return (ROLE_ORDER[role] ?? -1) >= 3; // Operator+
 }
+// Operator-terminal writes: false_positive is an ANALYST judgement call;
+// risk_accepted and dismissed demand Operator+ (acceptance of residual risk).
+function canMarkFalsePositive(role: string): boolean {
+  return canTriage(role);
+}
+function canAcceptRisk(role: string): boolean {
+  return canDismiss(role);
+}
+const OPERATOR_CLOSED = ["dismissed", "false_positive", "risk_accepted"];
 
 describe("findings triage — frontend validation (F02/F03)", () => {
   it("dismiss requires dismissedReason min 5 chars", () => {
@@ -20,6 +29,10 @@ describe("findings triage — frontend validation (F02/F03)", () => {
     expect(validateDismissedReason("dismissed", "no")).toBe(false);
     expect(validateDismissedReason("dismissed", "false positive per vendor")).toBe(true);
     expect(validateDismissedReason("triaged", "")).toBe(true);
+    // risk_accepted demands the same written justification; false_positive does not
+    expect(validateDismissedReason("risk_accepted", "")).toBe(false);
+    expect(validateDismissedReason("risk_accepted", "compensating control in place")).toBe(true);
+    expect(validateDismissedReason("false_positive", "")).toBe(true);
   });
 
   it("RoleGate: Analyst can triage but only Operator can dismiss", () => {
@@ -30,6 +43,13 @@ describe("findings triage — frontend validation (F02/F03)", () => {
     expect(canDismiss("Operator")).toBe(true);
     expect(canDismiss("TenantAdmin")).toBe(true);
     expect(canDismiss("SuperAdmin")).toBe(true);
+  });
+
+  it("false_positive is Analyst+; risk_accepted is Operator+ (mirrors backend triage gate)", () => {
+    expect(canMarkFalsePositive("Analyst")).toBe(true);
+    expect(canMarkFalsePositive("Viewer")).toBe(false);
+    expect(canAcceptRisk("Analyst")).toBe(false);
+    expect(canAcceptRisk("Operator")).toBe(true);
   });
 
   it("KEV-first sort: is_kev DESC, risk DESC, sla_due ASC", () => {
@@ -60,7 +80,7 @@ describe("findings triage — frontend validation (F02/F03)", () => {
     function filter(list: any[], includeDismissed: boolean) {
       let out = [...list];
       if (!includeDismissed) {
-        out = out.filter(f => !excluded.has(f.vulnerability.cveId) && f.status !== "dismissed");
+        out = out.filter(f => !excluded.has(f.vulnerability.cveId) && !OPERATOR_CLOSED.includes(f.status as string));
       }
       return out;
     }
@@ -69,5 +89,10 @@ describe("findings triage — frontend validation (F02/F03)", () => {
     expect(filter([f1], true).length).toBe(1);
     expect(filter([f3], false).length).toBe(0);
     expect(filter([f3], true).length).toBe(1);
+    // false_positive / risk_accepted behave exactly like dismissed by default
+    const ffp = { vulnerability: { cveId: "CVE-2024-9999" }, status: "false_positive" };
+    const fra = { vulnerability: { cveId: "CVE-2024-9998" }, status: "risk_accepted" };
+    expect(filter([ffp, fra], false).length).toBe(0);
+    expect(filter([ffp, fra], true).length).toBe(2);
   });
 });

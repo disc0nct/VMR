@@ -133,6 +133,11 @@ model Agent {
   // { winget: true, choco: false, ... }. JSON string on sqlite. Merged
   // incrementally; read by the pkg_update create/schedule capability gate.
   managersJson  String?
+  // Agent-reported free disk on its system volume (heartbeat `disk` block):
+  // { freeMb, at }. String (JSON) on sqlite; Json on postgres. Read by the
+  // schedule precheck so the disk gate can see real host state instead of
+  // only request-injected numbers (field-test round 3, 2026-09-14).
+  diskJson      String?
   // Consecutive manager-provision failures (heartbeat `provision` block):
   // manager.provision_failed fires at 3 per device+kind, a later success
   // fires manager.provision_recovered and resets to 0.
@@ -193,6 +198,12 @@ model Finding {
   evidenceJson    String?
   dismissedReason String?
   dismissedUntil  DateTime?
+  // Round-6 dialect-safe index columns (evidenceJson is String here / Json on
+  // pg, so substring filters on it are sqlite-only). Populated at write time,
+  // backfilled by scripts/round6-denormalize.ts; lock test src/lib/pg-parity.
+  evidenceKind    String?       // trivy | correlation | windows-os | eol (classifier in lib/finding-index.ts)
+  evidencePkg     String?       // canonical derived package identity (display == search parity)
+  evidenceKb      String?       // KB digits (no prefix) from kb-named evidence fields
 
   // One finding per (device, vulnerability): scanner batches and parallel
   // inventory POSTs can race the app-level findFirst checks — the unique
@@ -202,6 +213,9 @@ model Finding {
   @@unique([deviceId, vulnerabilityId])
   @@index([tenantId, status, riskScore(sort: Desc)])
   @@index([vulnerabilityId])
+  @@index([deviceId, evidenceKind])
+  @@index([evidencePkg])
+  @@index([evidenceKb])
 }
 
 model Policy {
@@ -250,9 +264,17 @@ model RemediationTask {
   rollbackJson String? // richer: {preState, postState, reason, revertedTo, compensatingAction, inverseFrom, command, snapshotAt, note} — String for sqlite
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
+  // Round-6 dialect-safe index columns: dedup/verify-loop/ring queries used to
+  // substring-match paramsJson (String here / Json on pg). Set at create time
+  // via taskIndexFields() (lib/finding-index.ts); backfilled by
+  // scripts/round6-denormalize.ts.
+  targetCve    String?
+  targetPkg    String?
 
   @@index([tenantId, status])
   @@index([deviceId])
+  @@index([deviceId, action, targetCve])
+  @@index([deviceId, action, targetPkg])
 }
 
 model Patch {

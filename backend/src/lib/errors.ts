@@ -101,10 +101,19 @@ export function toErrorBody(e: unknown): { status: number; body: { error: string
   if (e && typeof e === 'object') {
     const legacy = e as { status?: unknown; error?: unknown };
     if (typeof legacy.status === 'number' && typeof legacy.error === 'string') {
-      return { status: legacy.status, body: { error: legacy.error, code: 'INTERNAL' } };
+      // Map the legacy status to its taxonomy code (round-5 A6.1: everything
+      // used to answer code:INTERNAL even for 403s/404s thrown the old way).
+      const s = legacy.status;
+      const code: ErrorCode = s === 400 ? 'VALIDATION' : s === 401 ? 'AUTH_REQUIRED' : s === 403 ? 'FORBIDDEN' : s === 404 ? 'NOT_FOUND' : s === 409 ? 'CONFLICT' : s === 429 ? 'RATE_LIMITED' : s >= 500 ? 'INTERNAL' : 'VALIDATION';
+      return { status: s, body: { error: legacy.error, code } };
     }
     if (typeof legacy.status === 'number') {
-      return { status: legacy.status, body: { error: 'Internal error', code: 'INTERNAL' } };
+      // Object.assign(new Error('msg'), { status }) throws carry the text on
+      // .message, not .error (round-5 QA: enrollment CSR / audit-queue-full
+      // messages were being replaced by 'Internal error').
+      const msg = (e as any)?.message;
+      const usable = typeof msg === 'string' && msg.trim() && legacy.status < 500 ? msg : 'Internal error';
+      return { status: legacy.status, body: { error: usable, code: legacy.status >= 500 ? 'INTERNAL' : legacy.status === 429 ? 'RATE_LIMITED' : legacy.status === 403 ? 'FORBIDDEN' : legacy.status === 404 ? 'NOT_FOUND' : legacy.status === 409 ? 'CONFLICT' : 'VALIDATION' } };
     }
   }
   return { status: 500, body: { error: 'Internal error', code: 'INTERNAL' } };

@@ -64,6 +64,34 @@ export function buildRollbackParams(task: TaskLike): RollbackTaskParams {
     };
   }
 
+  // firewall_rule rollback: DELETE the rule (the generic inverse re-added it -
+  // field-test round 3 caught "rolled_back" leaving a duplicate block rule).
+  if (action === "firewall_rule") {
+    const port: string = String(params.port || preState.port || "");
+    const dir: string = String(params.direction || preState.direction || "in");
+    const rawName: string = String(params.name || preState.name || "");
+    const safeName = /^[A-Za-z0-9 ._-]{1,64}$/.test(rawName) ? rawName : "";
+    return {
+      action: "firewall_rule",
+      params: { port, direction: dir, ...(safeName ? { name: safeName } : {}), delete: true, rollback: true },
+      command: `netsh advfirewall firewall delete rule name=${safeName || `VMR-${dir}-${port}`}`,
+      description: `delete firewall rule on port ${port}`,
+    };
+  }
+
+  // service_disable rollback: re-enable + start (generic inverse re-ran the
+  // disable). The agent's rollback branch flips start type back to demand and
+  // attempts a start.
+  if (action === "service_disable") {
+    const svc: string = String(params.service || preState.service || "");
+    return {
+      action: "service_disable",
+      params: { service: svc, rollback: true },
+      command: `sc config ${svc} start= demand & sc start ${svc}`,
+      description: `re-enable service ${svc}`,
+    };
+  }
+
   // Snap / app revert
   if (action === "software_remove" || params.snap || preState.snap) {
     const pkg = params.pkg || params.name || preState.pkg || "app";

@@ -48,8 +48,14 @@ postureRouter.post('/devices/:id/audit-request', async (req, res) => {
   const actor = jwtActor((req as any).user);
   if (!actor) return res.status(401).json({ error: 'Authentication required' });
   const result = await withDb(async () => {
-    const dev = await prisma.device.findUnique({ where: { id: req.params.id }, select: { id: true } });
+    const dev = await prisma.device.findUnique({ where: { id: req.params.id }, select: { id: true, tenantId: true } });
     if (!dev) return null;
+    {
+      // Tenant guard (round-3 TN2): audits queue commands onto the host.
+      const { currentTenantId } = await import('../../lib/tenant.js');
+      const tid = await currentTenantId(req);
+      if (tid && String(dev.tenantId) !== String(tid)) return null;
+    }
     // One live request per device: requested|running absorbs re-clicks.
     const live = await prisma.postureAuditRequest.findFirst({
       where: { deviceId: req.params.id, status: { in: ['requested', 'running'] } },
@@ -150,8 +156,14 @@ postureRouter.post('/devices/:id/remediations', async (req, res) => {
     return res.status(404).json({ error: `Check ${checkId} is not in the posture remediation catalog - the platform only offers reviewed, idempotent changes`, code: 'NOT_CATALOGUED' });
   }
   const result = await withDb(async () => {
-    const dev = await prisma.device.findUnique({ where: { id: req.params.id }, select: { id: true, os: true } });
+    const dev = await prisma.device.findUnique({ where: { id: req.params.id }, select: { id: true, os: true, tenantId: true } });
     if (!dev) return null;
+    {
+      // Tenant guard (round-3 TN2): approved remediations execute on the host.
+      const { currentTenantId } = await import('../../lib/tenant.js');
+      const tid = await currentTenantId(req);
+      if (tid && String(dev.tenantId) !== String(tid)) return null;
+    }
     if (!String(dev.os || '').toLowerCase().includes('linux')) {
       return { conflict: 'This catalog entry targets Linux hosts' };
     }
@@ -285,6 +297,30 @@ postureRouter.get('/findings', async (req, res) => {
       passedCount: a.passedCount,
       lastAuditAt: a.createdAt,
     }));
+    // Skipped hosts (field-test round 3): devices with NO audit ever but a
+    // completed request carrying an honest skip reason (out-of-scope OS build,
+    // e.g. Apotrope floor Win10 21H2). The fleet page lists them explicitly so
+    // "no card" is never mistaken for "nothing to see".
+    let skippedHosts: any[] = [];
+    try {
+      const auditedIds = new Set(devices.map((d: any) => d.deviceId));
+      const allDevs = await prisma.device.findMany({ select: { id: true, hostname: true } });
+      const missing = allDevs.filter((d: any) => !auditedIds.has(d.id));
+      if (missing.length) {
+        const skipReqs = await prisma.postureAuditRequest.findMany({
+          where: { deviceId: { in: missing.map((d: any) => d.id) }, status: 'completed', reason: { not: null } },
+          orderBy: { updatedAt: 'desc' },
+        });
+        const byDevice = new Map<string, any>();
+        for (const r of skipReqs) if (!byDevice.has(r.deviceId)) byDevice.set(r.deviceId, r);
+        skippedHosts = missing
+          .filter((d: any) => byDevice.has(d.id))
+          .map((d: any) => {
+            const r = byDevice.get(d.id);
+            return { deviceId: d.id, hostname: d.hostname, reason: String(r.reason).slice(0, 300), at: r.updatedAt };
+          });
+      }
+    } catch { /* skipped-list is additive; never break the findings payload */ }
     const findings: any[] = [];
     for (const a of latestByDevice.values()) {
       for (const f of a.findings) {
@@ -308,8 +344,8 @@ postureRouter.get('/findings', async (req, res) => {
     // Severity then checkId for a stable, risk-first table.
     const sevRank: Record<string, number> = { high: 0, medium: 1, low: 2, info: 3 };
     findings.sort((a, b) => (sevRank[a.severity] ?? 9) - (sevRank[b.severity] ?? 9) || a.checkId.localeCompare(b.checkId));
-    return { devices, findings, catalog: POSTURE_CATALOG.map((e) => ({ checkId: e.checkId, title: e.title, os: e.os, verifyHint: e.verifyHint, rationale: e.rationale })) };
-  }, async () => ({ devices: [], findings: [], catalog: [] }));
+    return { devices, findings, skippedHosts, catalog: POSTURE_CATALOG.map((e) => ({ checkId: e.checkId, title: e.title, os: e.os, verifyHint: e.verifyHint, rationale: e.rationale })) };
+  }, async () => ({ devices: [], findings: [], skippedHosts: [], catalog: [] }));
   return res.json(result);
 });
 
@@ -350,9 +386,15 @@ export async function handlePostureCommandResult(id: string, body: any): Promise
     const req: any = await prisma.postureAuditRequest.findUnique({ where: { id } });
     if (req) {
       markAlive(req.deviceId); // command result = liveness proof for the device
+      // Real audits push /agents/:id/posture BEFORE this result lands, so
+      // req.auditId is already set. exit 0 with NO auditId is the honest-skip
+      // path (e.g. Apotrope floor: Win < 21H2) - keep the agent's explanation
+      // in `reason` instead of dropping it (live E2E 2026-09-14: skip message
+      // discarded -> device page showed a dead "Run audit now" forever).
+      const skipMsg = exit === 0 && !req.auditId ? stdout.slice(0, 500) : null;
       await prisma.postureAuditRequest.update({
         where: { id },
-        data: { status: exit === 0 ? 'completed' : 'failed', reason: exit === 0 ? null : stdout.slice(0, 500) },
+        data: { status: exit === 0 ? 'completed' : 'failed', reason: exit === 0 ? skipMsg : stdout.slice(0, 500) },
       });
       return true;
     }

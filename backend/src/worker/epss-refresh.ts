@@ -13,22 +13,27 @@ export async function refreshEpssScores(): Promise<{ scored: number; failed: num
   let scored = 0, failed = 0;
   if (!(await isDbAvailable())) return { scored, failed };
   const cutoff = new Date(Date.now() - 24 * 3600 * 1000);
-  // Selectable = never attempted (both null) OR attempted over 24h ago.
-  // (SQLite NULL < cutoff is UNKNOWN, never true — hence the explicit branch.)
+  // Selectable = never stamped OR stamped over 24h ago. Round-5 C4: rows with
+  // epss set but epssUpdatedAt NULL (legacy/frozen state - 1,895 rows) matched
+  // NEITHER old arm (SQLite NULL<date is UNKNOWN), pinning stale exploit
+  // probability into finding risk forever. Any null epssUpdatedAt is selectable.
   const rows: any[] = await prisma.vulnerability.findMany({
-    where: { OR: [{ epss: null, epssUpdatedAt: null }, { epssUpdatedAt: { lt: cutoff } }] },
-    select: { id: true, cveId: true },
-    orderBy: { epssUpdatedAt: 'asc' },
+    where: { OR: [{ epssUpdatedAt: null }, { epssUpdatedAt: { lt: cutoff } }] },
+    select: { id: true, cveId: true, epss: true },
+    orderBy: [{ epssUpdatedAt: 'asc' }, { publishedAt: 'asc' }],
     take: BATCH,
   });
+  const changedIds: string[] = [];
   for (const row of rows) {
     try {
       const hit = await getEpss(row.cveId);
       if (hit) {
+        const next = Math.max(0, Math.min(1, hit.score));
         await prisma.vulnerability.update({
           where: { id: row.id },
-          data: { epss: Math.max(0, Math.min(1, hit.score)), epssUpdatedAt: new Date() },
+          data: { epss: next, epssUpdatedAt: new Date() },
         });
+        if (row.epss !== next) changedIds.push(row.id);
         scored++;
       } else {
         // Stamp misses too: retry in 24h instead of hammering unscorable CVEs every run
@@ -37,6 +42,30 @@ export async function refreshEpssScores(): Promise<{ scored: number; failed: num
       }
     } catch {
       failed++;
+    }
+  }
+  // EPSS moved -> refresh the mutable findings that scored from it (mirrors the
+  // KEV-flip recompute; risk feeds SLA math, so stale exploit probability
+  // silently mis-buckets deadlines).
+  if (changedIds.length) {
+    try {
+      const { findingRiskFor, isDetectorVuln, RISK_RECOMPUTABLE_STATUSES } = await import('../lib/finding-risk.js');
+      const affected = await prisma.finding.findMany({
+        where: { vulnerabilityId: { in: changedIds }, status: { in: [...RISK_RECOMPUTABLE_STATUSES] } },
+        include: { vulnerability: true, device: true },
+        take: 3000,
+      });
+      let rc = 0;
+      for (const f of affected as any[]) {
+        if (isDetectorVuln(f.vulnerability)) continue;
+        const { riskScore, slaDue } = findingRiskFor(f.vulnerability, f.device);
+        if (f.riskScore === riskScore) continue;
+        await prisma.finding.update({ where: { id: f.id }, data: { riskScore, slaDue } }).catch(() => {});
+        rc++;
+      }
+      if (rc) logger.info({ recomputed: rc }, 'EPSS refresh recompute applied');
+    } catch (e) {
+      logger.warn({ err: String(e).slice(0, 150) }, 'EPSS refresh recompute failed');
     }
   }
   if (scored || failed) logger.info({ scored, failed }, 'EPSS refresh completed');
