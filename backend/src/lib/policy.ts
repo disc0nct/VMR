@@ -51,3 +51,45 @@ export async function policyScoped(type: string, tenantId?: string | null, mode:
   const rows = await policiesScoped(type, tenantId, mode);
   return rows[0] ?? null;
 }
+
+/**
+ * Tenant-grouped override feed (workers): most-recent enabled policy of
+ * `type` per tenant, via the SAME override rule as policiesScoped. Lives here
+ * (inside lib/policy.ts) so worker sweeps never issue a raw global
+ * `policy.findMany` themselves — the pg-parity/policy-scope lock test bans raw
+ * policy reads outside this module.
+ */
+export async function overridePoliciesByTenant(type: string): Promise<Map<string, any>> {
+  const out = new Map<string, any>();
+  try {
+    const pols: any[] = await prisma.policy.findMany({ where: { type, enabled: true }, orderBy: { updatedAt: 'desc' } });
+    for (const p of pols) {
+      const tid = String((p as any)?.tenantId || '');
+      if (!tid || out.has(tid)) continue;
+      out.set(tid, p);
+    }
+  } catch { /* fail-closed: empty feed sweeps nothing */ }
+  return out;
+}
+
+/**
+ * Tenant-grouped FULL feed (workers): EVERY enabled policy of `type`,
+ * grouped per tenant (updatedAt desc within a tenant). Use when the worker
+ * must honor several same-tenant policies at once (e.g. two scan_freq crons
+ * — daily-critical + weekly-full — for one tenant). Consumption stays
+ * tenant-pinned per policy (each policy only pulls its own tenant's rows),
+ * so the global-shaped feed cannot leak across tenants.
+ */
+export async function policiesByTenant(type: string): Promise<Map<string, any[]>> {
+  const out = new Map<string, any[]>();
+  try {
+    const pols: any[] = await prisma.policy.findMany({ where: { type, enabled: true }, orderBy: { updatedAt: 'desc' } });
+    for (const p of pols) {
+      const tid = String((p as any)?.tenantId || '');
+      if (!tid) continue;
+      if (!out.has(tid)) out.set(tid, []);
+      out.get(tid)!.push(p);
+    }
+  } catch { /* fail-closed: empty feed sweeps nothing */ }
+  return out;
+}

@@ -64,7 +64,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     // /auth/me once on mount; 401 → clear stale creds so the proxy redirects
     // to /login on the next navigation.
     if (localStorage.getItem("vmr_token")) {
-      fetch(`${API}/auth/me`, { headers: authHeaders() })
+      // credentials:include: the probe must carry the HttpOnly vmr_token
+      // cookie — without it cookie-only sessions never validate, and a
+      // cookie-absent 401 could wipe a valid Bearer token from storage.
+      fetch(`${API}/auth/me`, { headers: authHeaders(), credentials: "include" })
         .then(r => { if (r.status === 401) { localStorage.removeItem("vmr_token"); localStorage.removeItem("vmr_user"); window.dispatchEvent(new Event("vmr-auth-change")); } })
         .catch(() => {});
     }

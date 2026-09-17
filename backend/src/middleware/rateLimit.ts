@@ -1,6 +1,5 @@
 import type { Request, Response, NextFunction } from 'express';
 import { RateLimiterMemory, RateLimiterRedis } from 'rate-limiter-flexible';
-import jwt from 'jsonwebtoken';
 import pino from 'pino';
 
 const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
@@ -65,17 +64,13 @@ if (process.env.REDIS_URL) {
 }
 
 function getUserKey(req: Request): string | null {
+  // Post-auth only: key by the VERIFIED sub (req.user, populated by
+  // authRequired after HS256 verification). Pre-auth requests (no req.user)
+  // are keyed by IP alone via the ipLimiter — decoding the unverified JWT
+  // here would let an attacker mint arbitrary subs and shard the bucket.
   const u: any = (req as any).user;
   if (u?.id) return String(u.id);
   if (u?.sub) return String(u.sub);
-  const h = req.headers.authorization;
-  if (typeof h === 'string' && h.startsWith('Bearer ')) {
-    try {
-      const decoded: any = jwt.decode(h.slice(7));
-      if (decoded?.sub) return String(decoded.sub);
-      if (decoded?.id) return String(decoded.id);
-    } catch {}
-  }
   return null;
 }
 

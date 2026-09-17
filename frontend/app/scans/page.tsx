@@ -139,7 +139,7 @@ export default function ScansPage() {
     <Shell active="/scans">
       <PageHeader title="Scans" subtitle="Scan history — agent marks completed on next heartbeat" />
       <Content>
-        <Card padding="p-0" actions={<RefreshButton loading={refreshing} onClick={() => loadScans(page, pageSize, true)} />}>
+        <Card padding="p-0" actions={<RefreshButton loading={refreshing} onPress={() => loadScans(page, pageSize, true)} />}>
           {scansLoading ? <div className="p-4 space-y-2">{[...Array(3)].map((_, i) => <Skeleton key={i} />)}</div>
           : scansError ? (
             <div className="p-4">
@@ -147,7 +147,7 @@ export default function ScansPage() {
                 <Alert.Indicator />
                 <Alert.Content>
                   <Alert.Description className="text-xs">{scansError}</Alert.Description>
-                  <div className="pt-1"><Button variant="secondary" onClick={() => loadScans(page, pageSize)}><RotateCcw size={14} className="shrink-0" />Retry</Button></div>
+                  <div className="pt-1"><Button variant="secondary" onPress={() => loadScans(page, pageSize)}><RotateCcw size={14} className="shrink-0" />Retry</Button></div>
                 </Alert.Content>
               </Alert>
             </div>

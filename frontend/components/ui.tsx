@@ -62,7 +62,10 @@ export function Button({ variant = "secondary", loading, disabled, title, classN
 
 /* ── RefreshButton ── the RefreshCw arrow itself spins inside the button
    while loading (no generic spinner) — the refresh affordance stays the
-   same icon the user already knows. */
+   same icon the user already knows.
+   Press API: use onPress (HeroUI RAC semantics — pointer + keyboard).
+   @deprecated onClick passthrough: kept only for unmigrated call sites;
+   new call sites must use onPress. No behavior change. */
 export function RefreshButton({ loading, onPress, onClick, label = "Refresh", className = "" }: {
   loading?: boolean; onPress?: () => void; onClick?: () => void; label?: string; className?: string;
 }) {

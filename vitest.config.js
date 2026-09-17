@@ -11,6 +11,10 @@ export default defineConfig({
     // Relative SQLite paths resolve against backend/prisma (schema location),
     // so this is cwd-independent. See backend/tests/global-setup-isolated-db.mjs.
     globalSetup: "./backend/tests/global-setup-isolated-db.mjs",
+    // NOTE: no setupFiles here by design — backend/tests/setup-index-stamp.ts
+    // is a backend Prisma shim (backend/vitest.config.js loads it). Loading it
+    // from the ROOT config would force backend Prisma state into frontend
+    // suites; root runs are not part of CI (CI runs per-workspace configs).
     env: {
       DATABASE_URL: "file:./test.db",
     },

@@ -24,9 +24,20 @@ export async function refreshMsrcKbMap(opts?: { limit?: number; only?: string[] 
   if (!(await isDbAvailable())) return out;
   const limit = Math.max(1, Math.min(200, Number(opts?.limit ?? process.env.MSRC_REFRESH_BATCH ?? 20) || 20));
   // Pending = windows '*' rules whose CVE has neither an msrc row nor a none marker.
-  // take 10000 = margin over distinct star CVEs (QA F2.3: a silently-truncated
-  // star window would stall the drain once distinct '*' CVEs passed the cap).
-  const starPatches: any[] = await prisma.patch.findMany({ where: { os: 'windows', fixedVersion: '*' }, select: { vulnerabilityId: true }, take: 10000, distinct: ['vulnerabilityId'] } as any);
+  // Paged (no 10k silent truncation): walk all distinct star vulnerabilityIds.
+  const starPatches: any[] = [];
+  {
+    let skip = 0;
+    for (;;) {
+      // Deterministic page order (same field as distinct): concurrent patch
+      // inserts can shift offsets between pages, but this worker re-runs
+      // periodically so a skipped star is caught on the next pass.
+      const page: any[] = await prisma.patch.findMany({ where: { os: 'windows', fixedVersion: '*' }, select: { vulnerabilityId: true }, take: 2000, skip, distinct: ['vulnerabilityId'], orderBy: { vulnerabilityId: 'asc' } } as any);
+      starPatches.push(...page);
+      if (page.length < 2000) break;
+      skip += page.length;
+    }
+  }
   const starIds = [...new Set(starPatches.map((s) => String(s?.vulnerabilityId || '')).filter(Boolean))];
   // Already-mapped computed with an IN over the star set - a full findMany with
   // a take-cap silently DROPS mapped rows once the KB table outgrows it (live

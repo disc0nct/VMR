@@ -192,7 +192,7 @@ settingsRouter.post('/trivy/check', requireRole('SuperAdmin'), async (_req: any,
 //   GET  /api/v1/settings/reset-preview
 //   POST /api/v1/settings/reset
 
-const resetSchema = z.object({ scope: z.literal('fleet') });
+const resetSchema = z.object({ scope: z.literal('fleet'), confirm: z.literal('RESET') });
 
 // Live counts WITHOUT deleting. Never 404: DB counts primary,
 // in-memory stores fallback (same dynamic-import pattern as inventory/vuln/remediation routes).
@@ -306,6 +306,38 @@ settingsRouter.post('/reset', requireRole('SuperAdmin'), async (req: any, res: a
   try {
     const parsed = resetSchema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: parsed.error.issues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; ') });
+    // Fresh re-auth: JWT must have been issued within the last 5 minutes.
+    try {
+      const { default: jwtFresh } = await import('jsonwebtoken');
+      const { getJwtSecret: getFreshSecret } = await import('../../lib/vault.js');
+      let raw: string | null = null;
+      const h = req.headers?.authorization;
+      if (typeof h === 'string' && h.startsWith('Bearer ')) raw = h.slice(7);
+      else if (typeof req.headers?.cookie === 'string') {
+        for (const part of String(req.headers.cookie).split(';')) {
+          const kv = part.trim().split('=');
+          if (kv[0] === 'vmr_token' && kv.slice(1).join('=')) { try { raw = decodeURIComponent(kv.slice(1).join('=')); } catch { raw = null; } break; }
+        }
+      } else if ((req as any).cookies?.vmr_token) raw = String((req as any).cookies.vmr_token);
+      if (!raw) return res.status(401).json({ error: 'Fresh login required for fleet reset', code: 'AUTH_REQUIRED' });
+      const dec: any = jwtFresh.verify(raw, getFreshSecret(), { algorithms: ['HS256'] });
+      const iatMs = Number(dec?.iat || 0) * 1000;
+      if (!Number.isFinite(iatMs) || !iatMs || (Date.now() - iatMs) > 5 * 60 * 1000) {
+        return res.status(401).json({ error: 'Token too old for fleet reset — re-login within the last 5 minutes', code: 'REAUTH_REQUIRED' });
+      }
+    } catch (e: any) {
+      // Expired token is a re-login prompt (same UX as stale iat), not an
+      // access problem — map TokenExpiredError to REAUTH_REQUIRED so the UI
+      // never mislabels it "requires SuperAdmin".
+      if (e && (e.name === 'TokenExpiredError' || /expired/i.test(String(e?.message || '')))) {
+        return res.status(401).json({ error: 'Token expired for fleet reset — re-login within the last 5 minutes', code: 'REAUTH_REQUIRED' });
+      }
+      return res.status(401).json({ error: 'Fresh login required for fleet reset', code: 'AUTH_REQUIRED' });
+    }
+    try {
+      const aPre: any = await import('../audit/routes.js');
+      await aPre.appendAudit({ action: 'system.reset_requested', targetType: 'system', targetId: 'fleet', actorId: req.user?.id, afterJson: { scope: 'fleet', confirm: 'RESET' } });
+    } catch {}
     let deleted: { devices: number; findings: number; tasks: number; scans: number };
     if (await isDbAvailable()) {
       try {

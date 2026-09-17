@@ -4,12 +4,15 @@ package main
 
 import "syscall"
 
-// freeMBSystem reports free MB on the volume hosting the agent's data dir
-// root ("/" for reporting simplicity - the system volume is what apt/dnf
-// patching needs space on, and that is what the precheck gates).
-func freeMBSystem() (float64, bool) {
+// freeMBSystemForDir reports free MB on the volume hosting dir (the agent
+// data dir by default — the volume apt/dnf patching and staging need space
+// on, and what the precheck gates). Empty dir falls back to "/".
+func freeMBSystemForDir(dir string) (float64, bool) {
+	if dir == "" {
+		dir = "/"
+	}
 	var st syscall.Statfs_t
-	if err := syscall.Statfs("/", &st); err != nil {
+	if err := syscall.Statfs(dir, &st); err != nil {
 		return 0, false
 	}
 	free := st.Bavail * uint64(st.Bsize)

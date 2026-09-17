@@ -395,7 +395,7 @@ remediationRouter.post('/preview', async (req: any, res) => {
       if (!f.vulnerability?.cveId) continue;
       const dev: any = f.device;
       const hb = dev?.agent?.lastHeartbeat ? Date.now() - new Date(dev.agent.lastHeartbeat).getTime() : Infinity;
-      const rawPkg: string = ((): string => { try { const p = typeof f.evidenceJson === 'string' ? JSON.parse(f.evidenceJson) : f.evidenceJson; if (p?.os || p?.lifecycle) return ''; const swName = String(p?.software?.name || '').trim(); const trivyPkg = p?.scanner === 'trivy' && String(p?.pkg || '').trim() !== String(p?.target || '').trim() ? String(p?.pkg || '').trim() : ''; return swName || trivyPkg || String(p?.package || '').trim(); } catch { return ''; } })();
+      const rawPkg: string = ((): string => { try { const p = typeof f.evidenceJson === 'string' ? JSON.parse(f.evidenceJson) : f.evidenceJson; if (p?.os || p?.lifecycle) return ''; const derived = deriveFindingPackage(p, f.device ? { os: (f.device as any).os, osBuild: (f.device as any).osBuild } : undefined); if (!p?.software?.name && p?.scanner === 'trivy' && String(p?.pkg || '').trim() && String(p?.pkg || '').trim() === String(p?.target || '').trim()) return ''; return derived; } catch { return ''; } })();
       const entryPkg = rawPkg.trim();
       const kernelPinned = !!entryPkg && isKernelPinnedPkg(entryPkg);
       const suggested = kernelPinned && policy.allowActions.includes('software_remove') ? 'software_remove' : 'pkg_update';
@@ -488,6 +488,27 @@ remediationRouter.post('/bulk-create', async (req: any, res) => {
       // (apt cannot upgrade them) - same rule the auto trigger applies.
       const kernelPinned = isKernelPinnedPkg(pkg);
       const action = kernelPinned ? 'software_remove' : vendor === 'pip' ? 'pip_update' : vendor === 'npm' ? 'npm_update' : 'pkg_update';
+      // Mirror maybeAutoRemediate allow-check: a kernel-pinned purge queued
+      // while the device tenant's auto_remediate policy disallows
+      // software_remove is a doomed task — skip with a suppression audit.
+      if (kernelPinned) {
+        try {
+          const pol: any = await policyScoped('auto_remediate', (f as any).tenantId || (f as any).device?.tenantId, 'override');
+          if (pol) {
+            let cfg: any = {};
+            try { cfg = typeof pol.configJson === 'string' ? JSON.parse(pol.configJson) : (pol.configJson || {}); } catch {}
+            const allowed: string[] = Array.isArray(cfg.allowActions) ? cfg.allowActions : ['pkg_update'];
+            if (!allowed.includes('software_remove')) {
+              skipped.push({ findingId: fid, reason: 'policy disallows software_remove for kernel-pinned package' });
+              try {
+                const a: any = await import('../audit/routes.js');
+                await a.appendAudit({ action: 'remediation.auto_suppressed_recent', targetType: 'device', targetId: f.deviceId, afterJson: { cve: String(f.vulnerability?.cveId || ''), pkg, window: 'kernel-pinned-package', reason: 'bulk-create: policy allowActions lacks software_remove' } });
+              } catch {}
+              continue;
+            }
+          }
+        } catch { /* policy unreadable: proceed (manual bulk is operator-driven) */ }
+      }
       const targetVersion = firstFixed(ev?.fixedVersion || f.vulnerability?.fixedVersion || 'latest');
       const cve = String(f.vulnerability?.cveId || '');
       const params = normalizeActionParams(action, { pkg, targetVersion, ...(kernelPinned ? { purge: true } : {}), ...(cve ? { cve } : {}) });
@@ -1246,14 +1267,22 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
   // lock" — apt/dpkg/wusa cannot run concurrently on one host). One in-flight
   // package op per device; ignoreMutex:true overrides deliberately. ---
   const PKG_MUTEX_ACTIONS = ['pkg_update', 'pip_update', 'npm_update', 'software_remove', 'patch_install', 'wua_update'];
-  if (PKG_MUTEX_ACTIONS.includes(task.action) && where === 'db' && req.body?.ignoreMutex !== true) {
+  if (PKG_MUTEX_ACTIONS.includes(task.action) && req.body?.ignoreMutex !== true) {
     try {
-      const busy: any = await prisma.remediationTask.findFirst({
-        where: { deviceId: task.deviceId, id: { not: task.id }, status: { in: ['dispatched', 'executing'] }, action: { in: PKG_MUTEX_ACTIONS } },
-        select: { id: true, action: true },
-      });
-      if (busy) {
-        return res.status(409).json({ error: `Another package operation (${busy.action}, task ${busy.id}) is in flight on this host — apt/dpkg/wusa serialize per host. Wait for it to finish, or pass ignoreMutex:true to override.`, code: 'PACKAGE_OP_BUSY', busyTaskId: busy.id });
+      if (where === 'db') {
+        const busy: any = await prisma.remediationTask.findFirst({
+          where: { deviceId: task.deviceId, id: { not: task.id }, status: { in: ['dispatched', 'executing'] }, action: { in: PKG_MUTEX_ACTIONS } },
+          select: { id: true, action: true },
+        });
+        if (busy) {
+          return res.status(409).json({ error: `Another package operation (${busy.action}, task ${busy.id}) is in flight on this host — apt/dpkg/wusa serialize per host. Wait for it to finish, or pass ignoreMutex:true to override.`, code: 'PACKAGE_OP_BUSY', busyTaskId: busy.id });
+        }
+      } else {
+        const mem: any[] = (remediationRouter as any).memoryTasks || [];
+        const busy = mem.find((x: any) => x.deviceId === task.deviceId && x.id !== task.id && ['dispatched', 'executing'].includes(String(x.status)) && PKG_MUTEX_ACTIONS.includes(String(x.action)));
+        if (busy) {
+          return res.status(409).json({ error: `Another package operation (${busy.action}, task ${busy.id}) is in flight on this host — apt/dpkg/wusa serialize per host. Wait for it to finish, or pass ignoreMutex:true to override.`, code: 'PACKAGE_OP_BUSY', busyTaskId: busy.id });
+        }
       }
     } catch { /* mutex is advisory: a DB read miss must not block dispatch */ }
   }
@@ -1264,13 +1293,18 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
   let devTenantId: string | null = null;
   try { const dt: any = await prisma.device.findUnique({ where: { id: task.deviceId }, select: { tenantId: true } }); devTenantId = dt?.tenantId || null; } catch {}
   // --- F05 precheck: disk/connectivity/version before dispatch ---
-  // freeDiskMb resolution (live E2E 2026-09-14 honesty finding: the check
-  // could ONLY ever see a request-injected number, so "precheck passed"
-  // proved nothing about the real host). Priority: explicit body/task-param
-  // override (labelled 'injected') > agent-reported free disk within 30min
-  // ('agent-reported') > optimistic 2048 default ('unverified-default').
+  // freeDiskMb resolution: explicit body/task-param override (labelled
+  // 'injected') > agent-reported free disk within 30min ('agent-reported') >
+  // legacy 2048MB default ('unverified-default'). The default is HONEST but
+  // COMPATIBLE: every dispatch response carries precheck.source plus an
+  // explicit unverified:true flag, and a `precheck_unverified` audit entry is
+  // appended — so no caller can mistake it for a verified disk reading — but
+  // scheduling is NOT refused. Refusing (409 park) broke the dispatch
+  // contract across the e2e gate (T04/T05/T06/T10) and suites whose fixtures
+  // legitimately lack disk facts. Unknown disk proceeds flagged; KNOWN
+  // insufficient disk (<500MB) still fails closed via runPrecheck → 423 below.
   const minDiskMb = 500;
-  let freeDiskMb = 2048;
+  let freeDiskMb = 0;
   let precheckSource: 'injected' | 'agent-reported' | 'unverified-default' = 'unverified-default';
   if (req.body.freeDiskMb !== undefined) { freeDiskMb = Number(req.body.freeDiskMb); precheckSource = 'injected'; }
   else if (task.paramsJson?.freeDiskMb !== undefined) { freeDiskMb = Number(task.paramsJson.freeDiskMb); precheckSource = 'injected'; }
@@ -1282,7 +1316,16 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
       if (dj && typeof dj.freeMb === 'number' && Number.isFinite(dj.freeMb) && at > Date.now() - 30 * 60 * 1000) {
         freeDiskMb = dj.freeMb; precheckSource = 'agent-reported';
       }
-    } catch { /* fall back to the optimistic default, labelled as such */ }
+    } catch { /* stays unverified-default — flagged below */ }
+  }
+  if (precheckSource === 'unverified-default') {
+    // No agent-reported reading: fall back to the legacy 2048MB default AND
+    // flag it — the dispatch responses below surface source + unverified:true.
+    freeDiskMb = 2048;
+    try {
+      const { appendAudit } = await import('../audit/routes.js');
+      await appendAudit({ action: 'remediation.precheck_unverified', targetType: 'remediation', targetId: task.id, afterJson: { deviceId: task.deviceId, reason: 'no agent-reported freeDiskMb within 30min — proceeding on legacy 2048MB default, flagged unverified', minDiskMb, proceeded: true } });
+    } catch {}
   }
   const connectivity = req.body.connectivity !== undefined ? !!req.body.connectivity : (task.paramsJson?.connectivity !== undefined ? !!task.paramsJson.connectivity : true);
   const version = task.paramsJson?.targetVersion || task.paramsJson?.version || '1.0';
@@ -1428,14 +1471,14 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
       });
       audit('remediation.awx_dispatched', task.id, { jobId: awxRes.jobId, playbook, limit: limitHost, stub: awxRes.stub });
       try { const d: any = await import('../integration/dispatcher.js'); await d.dispatch('remediation.awx_dispatched', { task: withAwx, awx: awxRes }); } catch {}
-      return res.json({ task: withAwx, dispatched: true, awx: awxRes, orchestrator: 'awx', playbook, limit: limitHost, window: win, precheck: { ...pre.checks, source: precheckSource } });
+      return res.json({ task: withAwx, dispatched: true, awx: awxRes, orchestrator: 'awx', playbook, limit: limitHost, window: win, precheck: { ...pre.checks, source: precheckSource, unverified: precheckSource === 'unverified-default' } });
     } catch (e: any) {
       // fallback to agent push if AWX launch throws
       try {
         const { pushCommands } = await import('../../lib/realtime.js');
         pushCommands(task.deviceId, [{ id: task.id, action: task.action, params: task.paramsJson, payloadHash: task.payloadHash, signature: task.signature }]);
       } catch {}
-      return res.json({ task: updated, dispatched: true, orchestrator: 'agent-fallback', window: win, precheck: { ...pre.checks, source: precheckSource }, awxError: String(e).slice(0, 200) });
+      return res.json({ task: updated, dispatched: true, orchestrator: 'agent-fallback', window: win, precheck: { ...pre.checks, source: precheckSource, unverified: precheckSource === 'unverified-default' }, awxError: String(e).slice(0, 200) });
     }
   }
 
@@ -1444,7 +1487,7 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
     const { pushCommands } = await import('../../lib/realtime.js');
     pushCommands(task.deviceId, [{ id: task.id, action: task.action, params: task.paramsJson, payloadHash: task.payloadHash, signature: task.signature }]);
   } catch {}
-  res.json({ task: updated, dispatched: true, orchestrator: 'agent', window: win, precheck: { ...pre.checks, source: precheckSource } });
+  res.json({ task: updated, dispatched: true, orchestrator: 'agent', window: win, precheck: { ...pre.checks, source: precheckSource, unverified: precheckSource === 'unverified-default' } });
 }
 
 // Thin route wrapper - all logic lives in dispatchTaskCore (shared with the

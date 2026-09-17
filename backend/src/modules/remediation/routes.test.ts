@@ -83,6 +83,11 @@ describe('remediation routes — approve auth/SoD + result attestation', () => {
     if (!(await isDbAvailable())) return;
     const { tenant, dev } = await createDevice('rt-happy-' + uid());
     const { vuln, finding } = await createVulnFinding(dev.id, (tenant as any).id, 'H');
+    // Precheck honesty (fix25): dispatch needs fresh agent-reported disk.
+    try {
+      const diskJson = JSON.stringify({ freeMb: 5000, at: new Date().toISOString() });
+      await prisma.agent.upsert({ where: { deviceId: dev.id }, update: { diskJson } as any, create: { deviceId: dev.id, version: 'test', status: 'online', lastHeartbeat: new Date(), diskJson } as any });
+    } catch {}
     try {
       const c = await request(app).post('/api/v1/remediations').set('Authorization', op()).send({
         deviceId: dev.id, findingId: finding.id, action: 'pkg_update', params: { pkg: 'openssl', targetVersion: '3.0.14' },

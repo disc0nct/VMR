@@ -142,8 +142,9 @@ describe('settings fleet reset', () => {
         userId = uRes.body.user.id;
       }
 
-      // Reset
-      const reset = await request(app).post('/api/v1/settings/reset').set('Authorization', bearer('SuperAdmin')).send({ scope: 'fleet' });
+      // Reset (fleet wipe now requires explicit confirm + fresh re-auth token —
+      // bearer() signs iat=now, so the 5-minute freshness check passes).
+      const reset = await request(app).post('/api/v1/settings/reset').set('Authorization', bearer('SuperAdmin')).send({ scope: 'fleet', confirm: 'RESET' });
       expect(reset.status).toBe(200);
       for (const k of ['devices', 'findings', 'tasks', 'scans']) {
         expect(typeof reset.body.deleted[k]).toBe('number');

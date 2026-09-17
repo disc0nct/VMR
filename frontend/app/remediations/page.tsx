@@ -60,6 +60,13 @@ export default function RemediationsPage() {
   const [autoRemMsg, setAutoRemMsg] = useState("");
   const canAutoRem = is("SuperAdmin");
   const [tasks, setTasks] = useState<any[]>([]);
+  // Server paging (scans-page pattern, fix #11): `tasks` is the ACTIVE tab's
+  // server window (?status + limit/offset); `serverTotal` is the server's
+  // pre-page tab count driving the pager. Tab COUNT badges need every
+  // status, so `countsTasks` comes from a separate status-less fetch
+  // (limit 500, rows ignored) — exact while the queue stays under 500.
+  const [serverTotal, setServerTotal] = useState(0);
+  const [countsTasks, setCountsTasks] = useState<any[]>([]);
   const [devices, setDevices] = useState<any[]>([]);
   const [findings, setFindings] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
@@ -165,12 +172,24 @@ export default function RemediationsPage() {
     // auto-refresh and initial mount pass through silently.
     if (manual) setRefreshing(true);
     try {
-      const [t, d, f] = await Promise.all([
-        fetch(`${API}/remediations`, { headers: authHeaders() }).then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); }),
+      // Server-paged rows: active tab window (?status omitted for All).
+      const remParams = new URLSearchParams({ limit: String(pageSize), offset: String((page - 1) * pageSize) });
+      if (statusFilter !== "All") remParams.set("status", statusFilter);
+      const [t, c, d, f] = await Promise.all([
+        fetch(`${API}/remediations?${remParams}`, { headers: authHeaders() }).then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); }),
+        // Counts-only fetch for the status-tab badges (no ?status → every
+        // status; rows discarded, only lengths per status are used).
+        fetch(`${API}/remediations?limit=500&offset=0`, { headers: authHeaders() }).then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); }),
         fetch(`${API}/devices`, { headers: authHeaders() }).then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); }),
         fetch(`${API}/findings`, { headers: authHeaders() }).then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); }),
       ]);
       setTasks(t.tasks || []);
+      setCountsTasks(c.tasks || []);
+      const tot = typeof t.total === "number" && Number.isFinite(t.total) ? t.total : (t.tasks || []).length;
+      setServerTotal(tot);
+      // Clamp a stale page (tab switch shrank the queue) like the scans page.
+      const tp = Math.max(1, Math.ceil(tot / pageSize));
+      setPage(p => Math.min(Math.max(1, p), tp));
       setDevices(d.devices || []);
       setFindings(f.findings || []);
     } catch { setLoadError("Failed to load remediations. Check the API and retry."); }
@@ -182,7 +201,7 @@ export default function RemediationsPage() {
     setAutoRemLoading(false);
     setLoading(false);
     setRefreshing(false);
-  }, []);
+  }, [statusFilter, page, pageSize]);
 
   useEffect(() => {
     load();
@@ -253,6 +272,9 @@ export default function RemediationsPage() {
     return null;
   }
 
+  // `tasks` is already the server's status-filtered window (?status above),
+  // so this re-filter is a no-op safety net. Client sorting applies to the
+  // loaded window only (scans-page precedent — server owns the order).
   const filtered = statusFilter === "All" ? tasks : tasks.filter(t => t.status === statusFilter);
   const sorted = useMemo(() => {
     if (!sortDescriptor) return filtered;
@@ -270,19 +292,22 @@ export default function RemediationsPage() {
       return String(av).localeCompare(String(bv)) * dir;
     });
   }, [filtered, sortDescriptor]);
-  const totalPages = Math.max(1, Math.ceil(sorted.length / pageSize));
+  const totalPages = Math.max(1, Math.ceil(serverTotal / pageSize));
   const safePage = Math.min(Math.max(1, page), totalPages);
-  const paged = sorted.slice((safePage - 1) * pageSize, safePage * pageSize);
+  // Server-windowed: no client slice (the fetch above asked for this page).
+  const paged = sorted;
 
   // reset to page 1 whenever the status tab changes
   useEffect(() => {
     setPage(1);
   }, [statusFilter]);
+  // Tab badges come from the status-less counts fetch (every status), not
+  // the active tab's window — otherwise only the active tab shows a count.
   const counts = useMemo(() => {
     const c: Record<string, number> = {};
-    for (const t of tasks) c[t.status] = (c[t.status] || 0) + 1;
+    for (const t of countsTasks) c[t.status] = (c[t.status] || 0) + 1;
     return c;
-  }, [tasks]);
+  }, [countsTasks]);
 
   // Esc closes the rollback modal
   useEffect(() => {
@@ -332,6 +357,11 @@ export default function RemediationsPage() {
         flash(j.task?.status === "verified_fixed" ? "Verified — the fix is confirmed on the host." : "Verification ran.");
       } else if (verb === "rollback") {
         flash("Rollback started — the task returns to the queue.");
+      } else if (verb === "schedule") {
+        // Honest precheck: the server flags dispatches that rode the legacy
+        // disk default (no recent agent report) — say so, don't look verified.
+        const unverified = (j as any)?.precheck?.unverified === true;
+        flash(`Dispatch started.${unverified ? " Note: host disk space is unverified (no recent agent report) — dispatched on default; check the host if the task stalls." : ""}`);
       } else {
         flash(`${verb[0].toUpperCase()}${verb.slice(1)} done.`);
       }
@@ -740,43 +770,43 @@ export default function RemediationsPage() {
                                 t.status === "pending_approval" ? (
                                   <>
                                     <Tooltip>
-                                      <Tooltip.Trigger><span className="opacity-50"><Button variant="ghost" isIconOnly disabled aria-label="Approve"><Check size={14} className="shrink-0" /></Button></span></Tooltip.Trigger>
+                                      <Tooltip.Trigger><span className="opacity-50" tabIndex={0}><Button variant="ghost" isIconOnly disabled aria-label="Approve"><Check size={14} className="shrink-0" /></Button></span></Tooltip.Trigger>
                                       <Tooltip.Content>Requires Operator role to approve</Tooltip.Content>
                                     </Tooltip>
                                     <Tooltip>
-                                      <Tooltip.Trigger><span className="opacity-50"><Button variant="ghost" isIconOnly disabled aria-label="Reject"><X size={14} className="shrink-0" /></Button></span></Tooltip.Trigger>
+                                      <Tooltip.Trigger><span className="opacity-50" tabIndex={0}><Button variant="ghost" isIconOnly disabled aria-label="Reject"><X size={14} className="shrink-0" /></Button></span></Tooltip.Trigger>
                                       <Tooltip.Content>Requires Operator role to reject</Tooltip.Content>
                                     </Tooltip>
                                   </>
                                 ) : t.status === "scheduled" ? (
                                   <Tooltip>
-                                    <Tooltip.Trigger><span className="opacity-50"><Button variant="ghost" isIconOnly disabled aria-label="Dispatch now"><Send size={14} className="shrink-0" /></Button></span></Tooltip.Trigger>
+                                    <Tooltip.Trigger><span className="opacity-50" tabIndex={0}><Button variant="ghost" isIconOnly disabled aria-label="Dispatch now"><Send size={14} className="shrink-0" /></Button></span></Tooltip.Trigger>
                                     <Tooltip.Content>Requires Operator role to dispatch</Tooltip.Content>
                                   </Tooltip>
                                 ) : t.status === "success" ? (
                                   <>
                                     <Tooltip>
-                                      <Tooltip.Trigger><span className="opacity-50"><Button variant="primary" isIconOnly disabled aria-label="Verify"><BadgeCheck size={14} className="shrink-0" /></Button></span></Tooltip.Trigger>
+                                      <Tooltip.Trigger><span className="opacity-50" tabIndex={0}><Button variant="primary" isIconOnly disabled aria-label="Verify"><BadgeCheck size={14} className="shrink-0" /></Button></span></Tooltip.Trigger>
                                       <Tooltip.Content>Requires Operator role to verify</Tooltip.Content>
                                     </Tooltip>
                                     <Tooltip>
-                                      <Tooltip.Trigger><span className="opacity-50"><Button variant="ghost" isIconOnly disabled aria-label="Rollback"><Undo2 size={14} className="shrink-0" /></Button></span></Tooltip.Trigger>
+                                      <Tooltip.Trigger><span className="opacity-50" tabIndex={0}><Button variant="ghost" isIconOnly disabled aria-label="Rollback"><Undo2 size={14} className="shrink-0" /></Button></span></Tooltip.Trigger>
                                       <Tooltip.Content>Requires Operator role to roll back</Tooltip.Content>
                                     </Tooltip>
                                   </>
                                 ) : (t.status === "verified" || t.status === "failed") ? (
                                   <Tooltip>
-                                    <Tooltip.Trigger><span className="opacity-50"><Button variant="ghost" isIconOnly disabled aria-label="Rollback"><Undo2 size={14} className="shrink-0" /></Button></span></Tooltip.Trigger>
+                                    <Tooltip.Trigger><span className="opacity-50" tabIndex={0}><Button variant="ghost" isIconOnly disabled aria-label="Rollback"><Undo2 size={14} className="shrink-0" /></Button></span></Tooltip.Trigger>
                                     <Tooltip.Content>Requires Operator role to roll back</Tooltip.Content>
                                   </Tooltip>
                                 ) : silentOver60 ? (
                                   <Tooltip>
-                                    <Tooltip.Trigger><span className="opacity-50"><Button variant="ghost" isIconOnly disabled aria-label="Retry dispatch"><Send size={14} className="shrink-0" /></Button></span></Tooltip.Trigger>
+                                    <Tooltip.Trigger><span className="opacity-50" tabIndex={0}><Button variant="ghost" isIconOnly disabled aria-label="Retry dispatch"><Send size={14} className="shrink-0" /></Button></span></Tooltip.Trigger>
                                     <Tooltip.Content>Requires Operator role to dispatch</Tooltip.Content>
                                   </Tooltip>
                                 ) : (
                                   <Tooltip>
-                                    <Tooltip.Trigger><span className="opacity-50"><Button variant="ghost" isIconOnly disabled aria-label="Approve"><Check size={14} className="shrink-0" /></Button></span></Tooltip.Trigger>
+                                    <Tooltip.Trigger><span className="opacity-50" tabIndex={0}><Button variant="ghost" isIconOnly disabled aria-label="Approve"><Check size={14} className="shrink-0" /></Button></span></Tooltip.Trigger>
                                     <Tooltip.Content>Requires Operator role</Tooltip.Content>
                                   </Tooltip>
                                 )
@@ -922,7 +952,7 @@ export default function RemediationsPage() {
                   totalPages={totalPages}
                   pageSize={pageSize}
                   pageSizes={[15, 25, 50, 100]}
-                  total={filtered.length}
+                  total={serverTotal}
                   onPage={(p) => setPage(p)}
                   onPageSize={(s) => { setPageSize(s); setPage(1); }}
                 />

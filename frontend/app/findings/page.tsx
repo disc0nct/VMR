@@ -182,24 +182,10 @@ function ErrorState({ message, onRetry }: { message: string; onRetry: () => void
   );
 }
 
-// Same page-window semantics as the shared Pager (1, 2, page±1, last±1,
-// last with … gaps) — replicated here so the HeroUI Pagination shows the
-// identical window without cross-file coupling.
-export function pageWindow(page: number, totalPages: number): Array<number | "…"> {
-  if (totalPages <= 7) {
-    return Array.from({ length: totalPages }, (_, i) => i + 1);
-  }
-  const pages = new Set<number>([1, 2, page - 1, page, page + 1, totalPages - 1, totalPages]);
-  const sorted = [...pages].filter(p => p >= 1 && p <= totalPages).sort((a, b) => a - b);
-  const out: Array<number | "…"> = [];
-  let prev = 0;
-  for (const p of sorted) {
-    if (prev && p - prev > 1) out.push("…");
-    out.push(p);
-    prev = p;
-  }
-  return out;
-}
+// Page-window helper lives in the shared Pager (components/pager.tsx) —
+// this page previously duplicated it line-for-line (fix #13). Re-exported
+// here so any external importer keeps working.
+export { pageWindow } from "../../components/pager";
 
 export default function FindingsPage() {
   const { can } = useRole();
@@ -1189,7 +1175,7 @@ export default function FindingsPage() {
                   value={dateFrom ? parseDate(dateFrom) : null}
                   onChange={(v) => setDateFrom(v ? v.toString() : "")}
                 >
-                  <DateField.Group fullWidth className="rounded-md border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5">
+                  <DateField.Group fullWidth className="rounded-md border border-border-default bg-[var(--bg-input)] px-2.5">
                     <DateField.Input>{(segment) => <DateField.Segment segment={segment} />}</DateField.Input>
                     <DateField.Suffix>
                       <DatePicker.Trigger>
@@ -1223,7 +1209,7 @@ export default function FindingsPage() {
                   value={dateTo ? parseDate(dateTo) : null}
                   onChange={(v) => setDateTo(v ? v.toString() : "")}
                 >
-                  <DateField.Group fullWidth className="rounded-md border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5">
+                  <DateField.Group fullWidth className="rounded-md border border-border-default bg-[var(--bg-input)] px-2.5">
                     <DateField.Input>{(segment) => <DateField.Segment segment={segment} />}</DateField.Input>
                     <DateField.Suffix>
                       <DatePicker.Trigger>
@@ -1324,7 +1310,7 @@ export default function FindingsPage() {
                   payload says whether the KB links to known CVEs — a bare
                   empty state would hide that. */}
               {kbHint && isKbQuery(filters.q) && (
-                <div className="mb-3 border border-[var(--border-default)] rounded p-2.5 bg-[var(--bg-code)]">
+                <div className="mb-3 border border-border-default rounded p-2.5 bg-[var(--bg-code)]">
                   <div className="mono text-xs text-text-secondary">{kbHintMessage(kbHint.kb, kbHint.cves)}</div>
                   {kbHint.cves.length > 0 && (
                     <div className="flex flex-wrap gap-1.5 mt-2">
@@ -1353,6 +1339,12 @@ export default function FindingsPage() {
                 <>
                   <span className="mono text-2xs text-text-primary font-medium">{checked.size} selected</span>
                   <ButtonGroup>
+                    {/* tabIndex={0} on disabled-action wrappers (fix #17): a
+                        disabled RAC button leaves the tab order, so without a
+                        focusable trigger keyboard users can never open the
+                        tooltip explaining WHY the action is unavailable. The
+                        buttons themselves stay isDisabled. Same pattern on
+                        every disabled row/drawer action below + remediations. */}
                     {can("approve") ? (
                       <>
                         <Button variant="secondary" size="sm" isPending={bulkBusy} onPress={bulkRemediate}><Wrench size={14} className="shrink-0" />Remediate</Button>
@@ -1360,7 +1352,7 @@ export default function FindingsPage() {
                       </>
                     ) : (
                       <Tooltip>
-                        <Tooltip.Trigger aria-label="Bulk dismiss"><span className="inline-flex opacity-50"><Button variant="secondary" size="sm" isDisabled><EyeOff size={14} className="shrink-0" />Dismiss</Button></span></Tooltip.Trigger>
+                        <Tooltip.Trigger aria-label="Bulk dismiss"><span className="inline-flex opacity-50" tabIndex={0}><Button variant="secondary" size="sm" isDisabled><EyeOff size={14} className="shrink-0" />Dismiss</Button></span></Tooltip.Trigger>
                         <Tooltip.Content>Requires Operator role to dismiss</Tooltip.Content>
                       </Tooltip>
                     )}
@@ -1370,7 +1362,7 @@ export default function FindingsPage() {
                       </Button>
                     ) : (
                       <Tooltip>
-                        <Tooltip.Trigger><span className="inline-flex opacity-50"><Button variant="ghost" size="sm" isDisabled><RotateCcw size={14} className="shrink-0" />Reopen</Button></span></Tooltip.Trigger>
+                        <Tooltip.Trigger><span className="inline-flex opacity-50" tabIndex={0}><Button variant="ghost" size="sm" isDisabled><RotateCcw size={14} className="shrink-0" />Reopen</Button></span></Tooltip.Trigger>
                         <Tooltip.Content>Requires Analyst role to reopen</Tooltip.Content>
                       </Tooltip>
                     )}
@@ -1584,7 +1576,7 @@ export default function FindingsPage() {
                             <Table.Cell>{f.device?.group && f.device?.group !== "default" ? <Chip color="default" variant="soft" size="sm">{f.device.group}</Chip> : <span className="mono text-2xs text-text-muted">{f.device?.group || "—"}</span>}</Table.Cell>
                             <Table.Cell>
                               {slaDue ? (
-                                <span className={`mono text-2xs px-1.5 py-0.5 rounded border whitespace-nowrap ${overdue ? "bg-vermilion text-white border-vermilion" : "bg-[var(--bg-code)] text-text-muted border-[var(--border-default)]"}`}>
+                                <span className={`mono text-2xs px-1.5 py-0.5 rounded border whitespace-nowrap ${overdue ? "bg-vermilion text-white border-vermilion" : "bg-[var(--bg-code)] text-text-muted border-border-default"}`}>
                                   {slaDue.toLocaleDateString()} {overdue && "OVERDUE"}
                                 </span>
                               ) : (
@@ -1603,7 +1595,7 @@ export default function FindingsPage() {
                                   </Tooltip>
                                 ) : (
                                   <Tooltip>
-                                    <Tooltip.Trigger><span className="inline-flex"><Button isIconOnly variant="ghost" size="sm" isDisabled aria-label="Triage"><Tag size={14} /></Button></span></Tooltip.Trigger>
+                                    <Tooltip.Trigger><span className="inline-flex" tabIndex={0}><Button isIconOnly variant="ghost" size="sm" isDisabled aria-label="Triage"><Tag size={14} /></Button></span></Tooltip.Trigger>
                                     <Tooltip.Content>Requires Analyst+</Tooltip.Content>
                                   </Tooltip>
                                 )}
@@ -1618,13 +1610,13 @@ export default function FindingsPage() {
                                       </Tooltip>
                                       ) : (
                                         <Tooltip>
-                                          <Tooltip.Trigger><span className="inline-flex"><Button isIconOnly variant="ghost" size="sm" isDisabled aria-label="OS upgrade"><ArrowUpCircle size={14} /></Button></span></Tooltip.Trigger>
+                                          <Tooltip.Trigger><span className="inline-flex" tabIndex={0}><Button isIconOnly variant="ghost" size="sm" isDisabled aria-label="OS upgrade"><ArrowUpCircle size={14} /></Button></span></Tooltip.Trigger>
                                           <Tooltip.Content>Requires Operator+</Tooltip.Content>
                                         </Tooltip>
                                       )
                                     ) : (
                                       <Tooltip>
-                                        <Tooltip.Trigger><span className="inline-flex"><Button isIconOnly variant="ghost" size="sm" isDisabled aria-label="OS Upgrade"><ArrowUpCircle size={14} /></Button></span></Tooltip.Trigger>
+                                        <Tooltip.Trigger><span className="inline-flex" tabIndex={0}><Button isIconOnly variant="ghost" size="sm" isDisabled aria-label="OS Upgrade"><ArrowUpCircle size={14} /></Button></span></Tooltip.Trigger>
                                         <Tooltip.Content>No patch available — this OS is end of life; no Windows update fixes this CVE. OS replacement or compensating controls required.</Tooltip.Content>
                                       </Tooltip>
                                     )
@@ -1637,7 +1629,7 @@ export default function FindingsPage() {
                                   </Tooltip>
                                  ) : (
                                    <Tooltip>
-                                    <Tooltip.Trigger><span className="inline-flex"><Button isIconOnly variant="ghost" size="sm" isDisabled aria-label="Remediate"><Wrench size={14} /></Button></span></Tooltip.Trigger>
+                                    <Tooltip.Trigger><span className="inline-flex" tabIndex={0}><Button isIconOnly variant="ghost" size="sm" isDisabled aria-label="Remediate"><Wrench size={14} /></Button></span></Tooltip.Trigger>
                                     <Tooltip.Content>Requires Operator+</Tooltip.Content>
                                   </Tooltip>
                                  )}
@@ -1692,11 +1684,11 @@ export default function FindingsPage() {
                 <div className="space-y-3">
               <div className="text-xs text-text-secondary leading-relaxed">{selDesc}</div>
               <div className="grid grid-cols-2 gap-2 mono text-xs">
-                <div className="border border-[var(--border-default)] rounded p-2">
+                <div className="border border-border-default rounded p-2">
                   <div className="text-2xs text-text-muted uppercase">CVSS</div>
                   <div className="text-text-primary font-semibold">{selected?.vulnerability?.cvss ?? "—"}</div>
                 </div>
-                <div className="border border-[var(--border-default)] rounded p-2">
+                <div className="border border-border-default rounded p-2">
                   <div className="text-2xs text-text-muted uppercase">Risk</div>
                   <div className={`font-bold ${selRiskColor}`}>{selected?.riskScore ?? "—"}</div>
                 </div>
@@ -1704,7 +1696,7 @@ export default function FindingsPage() {
               <div className="mono text-xs">
                 <span className="text-text-muted">SLA due: </span>
                 {selSlaDue ? (
-                  <span className={`px-1.5 py-0.5 rounded border ${selOverdue ? "bg-vermilion text-white border-vermilion" : "bg-[var(--bg-code)] text-text-muted border-[var(--border-default)]"}`}>
+                  <span className={`px-1.5 py-0.5 rounded border ${selOverdue ? "bg-vermilion text-white border-vermilion" : "bg-[var(--bg-code)] text-text-muted border-border-default"}`}>
                     {selSlaDue.toLocaleDateString()} {selOverdue && "OVERDUE"}
                   </span>
                 ) : (
@@ -1722,7 +1714,7 @@ export default function FindingsPage() {
               {selOs ? (
                 /* OS finding: the vulnerable "package" is the operating
                    system itself — render OS evidence, not empty software fields. */
-                <div className="border border-[var(--border-default)] rounded p-2 mono text-xs space-y-1">
+                <div className="border border-border-default rounded p-2 mono text-xs space-y-1">
                   <div className="text-2xs text-text-muted uppercase">OS evidence</div>
                   <div><span className="text-text-muted">os: </span><span className="text-text-primary">{selOs.product === "windows-server" ? `Windows Server ${selOs.release || ""}` : selOs.release === "7" || selOs.release === "8" || selOs.release === "8.1" ? `Windows ${selOs.release}` : selOs.release && /^\d{4}/.test(String(selOs.release)) ? `Windows 10 ${selOs.release}` : "Windows"}</span></div>
                   <div><span className="text-text-muted">installed build: </span><span className="text-text-primary">{selOs.fullBuild || "—"}</span></div>
@@ -1731,7 +1723,7 @@ export default function FindingsPage() {
                   <div><span className="text-text-muted">source: </span><span className="text-text-secondary">{selOs.source || "nvd"}</span></div>
                 </div>
               ) : (
-                <div className="border border-[var(--border-default)] rounded p-2 mono text-xs space-y-1">
+                <div className="border border-border-default rounded p-2 mono text-xs space-y-1">
                   <div className="text-2xs text-text-muted uppercase">Software evidence</div>
                   <div><span className="text-text-muted">name: </span><span className="text-text-primary">{selSwName}</span></div>
                   <div><span className="text-text-muted">version: </span><span className="text-text-primary">{selSwVersion}</span></div>
@@ -1740,7 +1732,7 @@ export default function FindingsPage() {
                 </div>
               )}
               {selOs && selSw && (
-                <div className="border border-[var(--border-default)] rounded p-2 mono text-xs space-y-1">
+                <div className="border border-border-default rounded p-2 mono text-xs space-y-1">
                   <div className="text-2xs text-text-muted uppercase">Software evidence</div>
                   <div><span className="text-text-muted">name: </span><span className="text-text-primary">{selSwName}</span></div>
                   <div><span className="text-text-muted">version: </span><span className="text-text-primary">{selSwVersion}</span></div>
@@ -1764,7 +1756,7 @@ export default function FindingsPage() {
                 if (dScanner || dScanMethod) items.push(["Scanner", <span key="dscan" className="text-text-secondary">{[dScanner, dScanMethod].filter(Boolean).join(" · ")}</span>]);
                 if (!items.length) return null;
                 return (
-                  <div className="border border-[var(--border-default)] rounded p-2 mono text-xs space-y-1">
+                  <div className="border border-border-default rounded p-2 mono text-xs space-y-1">
                     <div className="text-2xs text-text-muted uppercase">Detection</div>
                     {items.map(([k, val]) => (<div key={k}><span className="text-text-muted">{k}: </span>{val}</div>))}
                   </div>
@@ -1777,7 +1769,7 @@ export default function FindingsPage() {
               {linkedLoading ? (
                 <div className="mono text-2xs text-text-muted">Loading linked tasks…</div>
               ) : linkedTasks !== null ? (
-                <div className="border border-[var(--border-default)] rounded p-2 space-y-1">
+                <div className="border border-border-default rounded p-2 space-y-1">
                   <div className="text-2xs text-text-muted uppercase mono">Linked tasks{linkedTasks.length ? ` (${linkedTasks.length})` : ""}</div>
                   {linkedTasks.length === 0 ? (
                     <div className="mono text-2xs text-text-muted">No linked tasks yet.</div>
@@ -1792,7 +1784,7 @@ export default function FindingsPage() {
                     ))
                   )}
                   {shouldShowVerifiedOpenNote(selected?.status, linkedTasks) && (
-                    <div className="mono text-2xs text-text-secondary border border-[var(--border-default)] rounded px-2 py-1.5 bg-[var(--bg-code)]">task verified — requested version confirmed; finding stays open because the installed version is still affected</div>
+                    <div className="mono text-2xs text-text-secondary border border-border-default rounded px-2 py-1.5 bg-[var(--bg-code)]">task verified — requested version confirmed; finding stays open because the installed version is still affected</div>
                   )}
                 </div>
               ) : null}
@@ -1801,7 +1793,7 @@ export default function FindingsPage() {
                   <Button variant="primary" size="sm" onPress={() => selected && openTriageFor(selected)}><Tag size={14} className="shrink-0" />Triage</Button>
                 ) : (
                   <Tooltip>
-                    <Tooltip.Trigger><span className="inline-flex"><Button variant="primary" size="sm" isDisabled><Tag size={14} className="shrink-0" />Triage</Button></span></Tooltip.Trigger>
+                    <Tooltip.Trigger><span className="inline-flex" tabIndex={0}><Button variant="primary" size="sm" isDisabled><Tag size={14} className="shrink-0" />Triage</Button></span></Tooltip.Trigger>
                     <Tooltip.Content>Requires Analyst+</Tooltip.Content>
                   </Tooltip>
                 )}
@@ -1814,13 +1806,13 @@ export default function FindingsPage() {
                         </Tooltip>
                       ) : (
                         <Tooltip>
-                          <Tooltip.Trigger><span className="inline-flex"><Button variant="secondary" size="sm" isDisabled><ArrowUpCircle size={14} className="shrink-0" />OS upgrade</Button></span></Tooltip.Trigger>
+                          <Tooltip.Trigger><span className="inline-flex" tabIndex={0}><Button variant="secondary" size="sm" isDisabled><ArrowUpCircle size={14} className="shrink-0" />OS upgrade</Button></span></Tooltip.Trigger>
                           <Tooltip.Content>Requires Operator+</Tooltip.Content>
                         </Tooltip>
                       )
                     ) : (
                       <Tooltip>
-                        <Tooltip.Trigger><span className="inline-flex"><Button variant="secondary" size="sm" isDisabled><ArrowUpCircle size={14} className="shrink-0" />OS Upgrade</Button></span></Tooltip.Trigger>
+                        <Tooltip.Trigger><span className="inline-flex" tabIndex={0}><Button variant="secondary" size="sm" isDisabled><ArrowUpCircle size={14} className="shrink-0" />OS Upgrade</Button></span></Tooltip.Trigger>
                         <Tooltip.Content>No patch available — this OS is end of life; no Windows update fixes this CVE. OS replacement or compensating controls required.</Tooltip.Content>
                       </Tooltip>
                     )
@@ -1828,7 +1820,7 @@ export default function FindingsPage() {
                    <Button variant="secondary" size="sm" onPress={() => selected && handleRemediate(selected)}><Wrench size={14} className="shrink-0" />Remediate</Button>
                  ) : (
                    <Tooltip>
-                    <Tooltip.Trigger><span className="inline-flex"><Button variant="secondary" size="sm" isDisabled><Wrench size={14} className="shrink-0" />Remediate</Button></span></Tooltip.Trigger>
+                    <Tooltip.Trigger><span className="inline-flex" tabIndex={0}><Button variant="secondary" size="sm" isDisabled><Wrench size={14} className="shrink-0" />Remediate</Button></span></Tooltip.Trigger>
                     <Tooltip.Content>Requires Operator+</Tooltip.Content>
                   </Tooltip>
                  )}
@@ -2017,7 +2009,7 @@ export default function FindingsPage() {
                   if (matchedAlias) rows.push(["Match", <span key="wm" className="mono text-xs text-warning">weak match — confirm before remediating</span>]);
                   if (!rows.length) return null;
                   return (
-                    <div className="mb-3 border border-[var(--border-default)] rounded p-2.5 space-y-1">
+                    <div className="mb-3 border border-border-default rounded p-2.5 space-y-1">
                       <div className="text-2xs font-mono uppercase tracking-wide text-text-muted">Detection evidence</div>
                       {rows.map(([k, val]) => (
                         <div key={k} className="flex items-center justify-between gap-3 text-xs">
@@ -2073,9 +2065,9 @@ export default function FindingsPage() {
                       <span>{kbShowAll ? `${kbLookup.kbs.length} KB(s) published for this CVE` : `${kbVisibleKbs.length} of ${kbLookup.kbs.length} compatible — ranked for this host`}</span>
                       <span className="flex shrink-0 gap-1.5">
                         {kbHiddenCount > 0 && (
-                          <Button variant="ghost" size="sm" className="h-auto px-1 underline" type="button" onClick={() => setKbShowAll(v => !v)}>{kbShowAll ? "compatible only" : `show all ${kbLookup.kbs.length}`}</Button>
+                          <Button variant="ghost" size="sm" className="h-auto px-1 underline" type="button" onPress={() => setKbShowAll(v => !v)}>{kbShowAll ? "compatible only" : `show all ${kbLookup.kbs.length}`}</Button>
                         )}
-                        <Button variant="ghost" size="sm" className="h-auto px-1 underline" type="button" onClick={() => setKbSelected(new Set())}>clear</Button>
+                        <Button variant="ghost" size="sm" className="h-auto px-1 underline" type="button" onPress={() => setKbSelected(new Set())}>clear</Button>
                       </span>
                     </div>
                     {/* Deployability at a glance (live E2E: operators created tasks
@@ -2128,7 +2120,7 @@ export default function FindingsPage() {
                               const showUpload = kbShowUpload[kb] || st?.status === "error";
                               const busy = st?.status === "downloading" || st?.status === "verifying" || st?.status === "uploading";
                               return (
-                                <div key={kb} className="mt-2 flex flex-col gap-1.5 border-t border-[var(--border-default)] pt-2">
+                                <div key={kb} className="mt-2 flex flex-col gap-1.5 border-t border-border-default pt-2">
                                   <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                                     <span className="mono font-medium">KB{kb}</span>
                                     {(!st || st.status === "idle") && (
@@ -2145,10 +2137,10 @@ export default function FindingsPage() {
                                     )}
                                     {(!st || st.status === "idle" || st.status === "error") && (
                                       <>
-                                        <Button variant="ghost" size="sm" className="h-auto px-1 underline" type="button" onClick={() => setKbShowUpload((m) => ({ ...m, [kb]: !m[kb] }))}>
+                                        <Button variant="ghost" size="sm" className="h-auto px-1 underline" type="button" onPress={() => setKbShowUpload((m) => ({ ...m, [kb]: !m[kb] }))}>
                                           {showUpload ? "hide upload" : "Upload MSU instead"}
                                         </Button>
-                                        <Button variant="ghost" size="sm" className="h-auto px-1 underline" type="button" onClick={() => setKbShowPaste((m) => ({ ...m, [kb]: !m[kb] }))}>
+                                        <Button variant="ghost" size="sm" className="h-auto px-1 underline" type="button" onPress={() => setKbShowPaste((m) => ({ ...m, [kb]: !m[kb] }))}>
                                           {kbShowPaste[kb] ? "hide link" : "paste direct link"}
                                         </Button>
                                       </>
@@ -2212,7 +2204,7 @@ export default function FindingsPage() {
                                       role="button"
                                       tabIndex={0}
                                       aria-label={`Drop the KB${kb} .msu file here, or activate to browse`}
-                                      className={`flex items-center justify-center gap-2 rounded-md border border-dashed px-3 py-2.5 text-text-secondary transition-colors ${kbDragOver[kb] ? "border-accent bg-accent/10 text-text-primary" : "border-[var(--border-default)] hover:border-accent"}`}
+                                      className={`flex items-center justify-center gap-2 rounded-md border border-dashed px-3 py-2.5 text-text-secondary transition-colors ${kbDragOver[kb] ? "border-accent bg-accent/10 text-text-primary" : "border-border-default hover:border-accent"}`}
                                       onDragOver={(e) => { e.preventDefault(); setKbDragOver((m) => ({ ...m, [kb]: true })); }}
                                       onDragLeave={() => setKbDragOver((m) => ({ ...m, [kb]: false }))}
                                       onDrop={(e) => {
@@ -2271,7 +2263,7 @@ export default function FindingsPage() {
                             if ((e.target as HTMLElement).closest?.("label")) return;
                             setKbSelected(s => { const n = new Set(s); if (n.has(k)) n.delete(k); else n.add(k); return n; });
                           }}
-                          className={`flex items-start gap-2 mono text-xs px-2.5 py-1.5 rounded-md border cursor-pointer ${isChecked ? "border-accent bg-[var(--bg-code)] text-text-primary" : "border-[var(--border-default)] text-text-secondary hover:border-accent"} ${!compat ? "opacity-60" : ""}`}>
+                          className={`flex items-start gap-2 mono text-xs px-2.5 py-1.5 rounded-md border cursor-pointer ${isChecked ? "border-accent bg-[var(--bg-code)] text-text-primary" : "border-border-default text-text-secondary hover:border-accent"} ${!compat ? "opacity-60" : ""}`}>
                           <Checkbox
                             aria-label={`Select KB${k}`}
                             isSelected={isChecked}
@@ -2286,6 +2278,7 @@ export default function FindingsPage() {
                           <span className="min-w-0 flex-1">
                             <span className="flex flex-wrap items-center gap-1.5">
                               <span className="text-text-primary">KB{k}</span>
+                              {/* color="accent": valid HeroUI v3 Chip color → brand --accent (globals.css). */}
                               {isBest && <Chip color="accent" size="sm">recommended for this host</Chip>}
                               {!compat && <Chip size="sm">not matched to this host</Chip>}
                               {cat && <Chip color="success" size="sm">✓ installable</Chip>}

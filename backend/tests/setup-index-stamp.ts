@@ -27,6 +27,8 @@ async function installIndexStamping() {
         if (params.action === 'create' || params.action === 'update') stampFrom(params.args?.data);
         else if (params.action === 'createMany') (Array.isArray(params.args?.data) ? params.args.data : [params.args?.data]).forEach(stampFrom);
         else if (params.action === 'upsert') { stampFrom(params.args?.create); stampFrom(params.args?.update); }
+        else if (params.action === 'updateMany') stampFrom(params.args?.data);
+        else if (params.action === 'deleteMany') { /* no-op safe: index columns die with the row */ }
       }
       if (params?.model === 'RemediationTask') {
         const stampTask = (data: any) => {
@@ -34,8 +36,10 @@ async function installIndexStamping() {
             Object.assign(data, taskIndexFields(data.paramsJson));
           }
         };
-        if (params.action === 'create') stampTask(params.args?.data);
-        else if (params.action === 'upsert') { stampTask(params.args?.create); }
+        if (params.action === 'create' || params.action === 'update') stampTask(params.args?.data);
+        else if (params.action === 'upsert') { stampTask(params.args?.create); stampTask(params.args?.update); }
+        else if (params.action === 'updateMany') stampTask(params.args?.data);
+        else if (params.action === 'deleteMany') { /* no-op safe */ }
       }
     } catch { /* stamping shim must never break a query */ }
     return next(params);

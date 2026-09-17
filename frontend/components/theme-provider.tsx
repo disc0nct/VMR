@@ -7,9 +7,14 @@ const Ctx = createContext<{ theme: Theme; toggle: () => void } | null>(null);
 export function ThemeProvider({ children }: { children: React.ReactNode }) {
   const [theme, setTheme] = useState<Theme>("dark");
   useEffect(() => {
+    // Mount truth is the DOM class the pre-paint script (layout.tsx
+    // themeInit) set BEFORE first paint — reading it avoids any flash and
+    // any re-derivation drift. Saved value wins when present (the script
+    // applied exactly that); otherwise the class already encodes the
+    // OS preference; matchMedia is the last resort if the script never ran.
     const saved = localStorage.getItem("vmr-theme") as Theme | null;
-    const prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
-    const initial = saved || (prefersDark ? "dark" : "light");
+    const domDark = document.documentElement.classList.contains("dark");
+    const initial: Theme = saved ?? (domDark ? "dark" : (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"));
     apply(initial);
     setTheme(initial);
   }, []);

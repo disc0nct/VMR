@@ -1,5 +1,5 @@
 ﻿import { describe, it, expect } from "vitest";
-import { deriveFindingPackage, osPackageLabel, pkgCell, derivePackageForAction, firstFixedVersion } from "./finding-package";
+import { deriveFindingPackage, osPackageLabel, pkgCell, derivePackageForAction, firstFixedVersion, firstFixed } from "./finding-package";
 
 // Mirror of backend/src/lib/finding-package.ts - the UI must show the SAME
 // package identity as exports/verification (production readiness 2026-09-15:
@@ -42,6 +42,26 @@ describe("frontend finding-package", () => {
     expect(firstFixedVersion("")).toBe("latest");
     expect(firstFixedVersion(undefined)).toBe("latest");
     expect(firstFixedVersion("1.1.1f-1ubuntu2.8")).toBe("1.1.1f-1ubuntu2.8");
+  });
+  // Fix #3: canonical `firstFixed` mirrors the backend stream's alias; the
+  // old name stays as a deprecated alias. Both must always agree.
+  it("firstFixed alias parity: both names exist and agree on every shape", () => {
+    expect(typeof firstFixed).toBe("function");
+    for (const v of ["2.0.6, 1.26.17", "None", "none", "", undefined, "1.1.1f-1ubuntu2.8", "  KB5066587  ", null, 0]) {
+      expect(firstFixed(v)).toBe(firstFixedVersion(v as any));
+    }
+    expect(firstFixed("2.0.6, 1.26.17")).toBe("2.0.6");
+    expect(firstFixed("None")).toBe("latest");
+  });
+  // Fix #4: pkgCell contract — blank/unknown identity renders the em-dash
+  // placeholder, never an empty cell. Backend readers must use
+  // derivePackage(), never a ||-chain (see contract comment in lib).
+  it("pkgCell renders em-dash for every blank identity shape", () => {
+    expect(pkgCell({ evidenceJson: { scanner: "trivy", pkg: "", target: "/" } })).toBe("—");
+    expect(pkgCell({ evidenceJson: "" })).toBe("—");
+    expect(pkgCell({ evidenceJson: null })).toBe("—");
+    expect(pkgCell(null)).toBe("—");
+    expect(pkgCell(undefined)).toBe("—");
   });
 });
 

@@ -1,4 +1,7 @@
 import { describe, it, expect } from "vitest";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { pickRemediationAction, isKernelPinnedName } from "./format";
 
 // Round-6: version-named kernel packages (linux-headers-5.15.0-46-generic)
@@ -47,5 +50,52 @@ describe("pickRemediationAction kernel purge routing", () => {
     expect(pickRemediationAction(f)?.targetVersion).toBe("2.0.6");
     const none = { evidenceJson: { software: { name: "openssl", version: "1.0" } }, vulnerability: { fixedVersion: "None" } };
     expect(pickRemediationAction(none)?.targetVersion).toBe("latest");
+  });
+});
+
+// Fix #5: HeroUI v3 buttons fire onPress (RAC press semantics: pointer +
+// keyboard). Raw onClick on a HeroUI Button misses Space-key activation.
+// No jsdom in this harness — assert the source contract: the listed HeroUI
+// Button call sites wire onPress, and the shared wrapper documents onClick
+// as deprecated passthrough.
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const readSrc = (rel: string) => fs.readFileSync(path.join(repoRoot, rel), "utf-8");
+
+describe("HeroUI onPress standardization (fix #5)", () => {
+  it("findings KB-modal toggles use onPress, not onClick", () => {
+    const src = readSrc("app/findings/page.tsx");
+    expect(src).toContain("onPress={() => setKbShowAll");
+    expect(src).toContain("onPress={() => setKbSelected(new Set())}");
+    expect(src).not.toContain("onClick={() => setKbShowAll");
+    expect(src).not.toContain("onClick={() => setKbSelected(new Set())}");
+  });
+
+  it("error boundary retry uses onPress", () => {
+    const src = readSrc("app/error.tsx");
+    expect(src).toContain("onPress={reset}");
+    expect(src).not.toContain("onClick={reset}");
+  });
+
+  it("scans page actions use onPress", () => {
+    const src = readSrc("app/scans/page.tsx");
+    expect(src).toContain("onPress={() => loadScans(page, pageSize, true)}");
+    expect(src).toContain("onPress={() => loadScans(page, pageSize)}");
+    expect(src).not.toMatch(/<(RefreshButton|Button)[^>]*onClick/);
+  });
+
+  it("shared RefreshButton keeps onClick only as deprecated passthrough", () => {
+    const src = readSrc("components/ui.tsx");
+    expect(src).toMatch(/@deprecated/i);
+    expect(src).toContain("onClick");
+  });
+});
+
+// Unverified-disk honesty: dispatches riding the legacy disk default must say
+// so in the operator flash (server sends precheck.unverified).
+describe("dispatch unverified-disk notice", () => {
+  it("schedule success surfaces the precheck.unverified flag", () => {
+    const src = readSrc("app/remediations/page.tsx");
+    expect(src).toContain("precheck?.unverified");
+    expect(src).toMatch(/disk space is unverified/);
   });
 });

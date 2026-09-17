@@ -5,6 +5,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/rsa"
@@ -16,6 +17,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -99,6 +101,35 @@ func loadConfig(p string) Config {
 		c.ServerURL = "http://localhost:3001"
 	}
 	return c
+}
+
+// cleanDeviceID normalizes a device identity read from disk or the enroll
+// response: editors/provisioning leave trailing newlines and an untrimmed
+// id 404s every device-scoped call. Used on ALL device_id read paths
+// (console main, Windows service). Pure helper for testing.
+func cleanDeviceID(s string) string {
+	return strings.TrimSpace(s)
+}
+
+// resolveEnrollToken merges the -token / -tokenEnv CLI surface into one
+// enroll token: the literal -token flag wins (precedence), otherwise the
+// -tokenEnv flag names an environment variable whose VALUE is the token
+// (so `vmr-agent -server URL -tokenEnv VMR_ENROLL_TOKEN` never places the
+// secret on the command line / in shell history). A named-but-empty env var
+// is an operator error (fail closed), never a silent empty-token enroll.
+// Empty/empty yields ("", nil) so the config-file token survives.
+func resolveEnrollToken(flagToken, tokenEnvName string) (string, error) {
+	if strings.TrimSpace(flagToken) != "" {
+		return strings.TrimSpace(flagToken), nil
+	}
+	if strings.TrimSpace(tokenEnvName) != "" {
+		name := strings.TrimSpace(tokenEnvName)
+		if v := strings.TrimSpace(os.Getenv(name)); v != "" {
+			return v, nil
+		}
+		return "", fmt.Errorf("-tokenEnv %q names an env var that is empty or unset", name)
+	}
+	return "", nil
 }
 
 // --- File queue (offline) ---
@@ -269,6 +300,65 @@ func (f *fingerprintRoundTripper) RoundTrip(req *http.Request) (*http.Response, 
 // buildTransport holds the shared TLS + fingerprint wiring; httpClient (long
 // timeout, for heartbeat long-poll) and httpClientShort (failover rotation)
 // differ only in timeout.
+//
+// CA-vs-leaf pinning model (hardening fix): the agent pins the server
+// LEAF's SubjectPublicKeyInfo (SPKI) — hex(sha256(RawSubjectPublicKeyInfo)) —
+// derived from the FIRST certificate of the enroll-time CaChain (the server
+// sends a leaf-first chain). SPKI survives leaf re-issuance under the same
+// key where a Raw-DER pin would break. The verify callback accepts a pin
+// matching ANY presented cert in EITHER form (SPKI current, Raw-DER legacy)
+// so CA-pinned and pre-fix Raw-pinned fleets keep verifying; enroll derives
+// the leaf SPKI going forward. enrollPinForChainPEM and certPinMatchesAny
+// are the single derivation/match pair shared by both sides — they must
+// never drift apart (see TestEnrollPinMatchesVerifyPinForFixtureChain).
+func pinForDER(der []byte) string {
+	h := sha256.Sum256(der)
+	return hex.EncodeToString(h[:])
+}
+
+// spkiPinForDER returns hex(sha256(cert.RawSubjectPublicKeyInfo)) for DER
+// bytes, or an error when they do not parse as X.509 (fail closed).
+func spkiPinForDER(der []byte) (string, error) {
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		return "", err
+	}
+	if len(cert.RawSubjectPublicKeyInfo) == 0 {
+		return "", fmt.Errorf("certificate carries no SubjectPublicKeyInfo")
+	}
+	h := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
+	return hex.EncodeToString(h[:]), nil
+}
+
+// enrollPinForChainPEM derives the enroll-time pin: the SPKI pin of the
+// FIRST CERTIFICATE block of a leaf-first PEM chain. Errors on garbage so
+// callers never persist an empty pin.
+func enrollPinForChainPEM(chainPEM string) (string, error) {
+	block, _ := pem.Decode([]byte(chainPEM))
+	if block == nil {
+		return "", fmt.Errorf("no PEM CERTIFICATE block in chain")
+	}
+	pin, err := spkiPinForDER(block.Bytes)
+	if err != nil {
+		return "", fmt.Errorf("first chain cert unparseable: %w", err)
+	}
+	return pin, nil
+}
+
+// certPinMatchesAny reports whether pin matches ANY presented cert in either
+// the current SPKI form or the legacy Raw-DER form (backward compat for
+// pins persisted before the SPKI migration).
+func certPinMatchesAny(rawCerts [][]byte, pin string) bool {
+	for _, der := range rawCerts {
+		if pinForDER(der) == pin {
+			return true
+		}
+		if spki, err := spkiPinForDER(der); err == nil && strings.EqualFold(spki, pin) {
+			return true
+		}
+	}
+	return false
+}
 func buildTransport(cfg Config) http.RoundTripper {
 	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
 	// Always load CA for RootCAs if exists (hardened, even when CaPin empty)
@@ -285,15 +375,17 @@ func buildTransport(cfg Config) http.RoundTripper {
 		}
 	}
 	if cfg.CaPin != "" {
-		// Hardened pin: hex(sha256(leaf.Raw)) === caPin (leaf, not intermediate)
+		// Pinned chain: the pin identifies the server leaf (SPKI, current)
+		// or a legacy Raw-DER pin — accepted against ANY presented cert so
+		// CA-pinned and pre-SPKI fleets keep verifying (see pinning model).
 		tlsCfg.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 			if len(rawCerts) == 0 {
 				return fmt.Errorf("no peer certificates")
 			}
-			h := sha256.Sum256(rawCerts[0])
-			pin := hex.EncodeToString(h[:])
-			if !strings.EqualFold(pin, cfg.CaPin) {
-				return fmt.Errorf("server CA pin mismatch: got %s want %s", pin, cfg.CaPin)
+			if !certPinMatchesAny(rawCerts, cfg.CaPin) {
+				leafRaw := pinForDER(rawCerts[0])
+				leafSPKI, _ := spkiPinForDER(rawCerts[0])
+				return fmt.Errorf("server CA pin mismatch: got raw %s spki %s want %s", leafRaw, leafSPKI, cfg.CaPin)
 			}
 			// If RootCAs loaded, also verify chain to fail-closed on invalid chain
 			if tlsCfg.RootCAs != nil {
@@ -594,7 +686,7 @@ func runTrivy(cfg Config) []map[string]interface{} {
 				At:           time.Now().UTC().Format(time.RFC3339),
 			}
 			if b, err := json.Marshal(m); err == nil {
-				_ = os.WriteFile(markerPath, b, 0600)
+				_ = writeFileAtomic(markerPath, b, 0600)
 			}
 			log.Printf("trivy cannot run on this OS (scanner build crashes with exit 2) - vulnerability scanning disabled for this scanner build; OS patching is unaffected. Staging a compatible trivy build on the server mirror re-enables scanning.")
 			return nil
@@ -684,6 +776,105 @@ var hweSplitRe = regexp.MustCompile(`^hwe-\d+\.\d+-(.*)$`)
 // cached; "" when undetectable (then the caller must NOT refuse).
 var kernelReleaseOnce sync.Once
 var kernelReleaseVal string
+
+// kernelPkgRelease extracts the version-release core + flavor from a
+// version-named kernel package: "linux-image-5.15.0-139-generic" goes to
+// ("5.15.0-139", "generic"); the HWE split shape
+// "linux-hwe-5.15-headers-5.15.0-46" goes to ("5.15.0-46", ""); the distro
+// suffix shape "...-generic-hwe-20.04" keeps the full flavor tail.
+// Returns ("","") when the shape is unrecognized.
+func kernelPkgRelease(name string) (core, flavor string) {
+	if !strings.HasPrefix(name, "linux-") {
+		return "", ""
+	}
+	rest := strings.TrimPrefix(name, "linux-")
+	// QA F7.2 mirror: HWE split names put the flavor before the family
+	// ("linux-hwe-5.15-headers-5.15.0-46").
+	if m := hweSplitRe.FindStringSubmatch(rest); m != nil {
+		rest = m[1]
+	}
+	ver := ""
+	for _, fam := range []string{"headers-", "image-", "modules-extra-", "modules-"} {
+		if strings.HasPrefix(rest, fam) && len(rest) > len(fam) {
+			ver = rest[len(fam):]
+			break
+		}
+	}
+	if ver == "" {
+		return "", ""
+	}
+	return splitKernelRelease(ver)
+}
+
+// splitKernelRelease splits "5.15.0-139-generic" into ("5.15.0-139",
+// "generic"): the core is the dotted-numeric leading token plus a numeric
+// ABI token when present; the rest is flavor (possibly empty).
+func splitKernelRelease(v string) (core, flavor string) {
+	parts := strings.Split(v, "-")
+	if len(parts) == 0 || !isDottedNumeric(parts[0]) {
+		return "", ""
+	}
+	core = parts[0]
+	rest := parts[1:]
+	if len(rest) > 0 && isNumTok(rest[0]) {
+		core += "-" + rest[0]
+		rest = rest[1:]
+	}
+	return core, strings.Join(rest, "-")
+}
+
+// isDottedNumeric reports digit/dot tokens with at least one dot
+// ("5.15.0" yes; "generic", "5", "" no).
+func isDottedNumeric(s string) bool {
+	if s == "" {
+		return false
+	}
+	dots := false
+	for i := 0; i < len(s); i++ {
+		switch {
+		case s[i] == '.':
+			dots = true
+		case s[i] >= '0' && s[i] <= '9':
+		default:
+			return false
+		}
+	}
+	return dots
+}
+
+// kernelPkgIsRunning reports whether a version-named kernel package belongs
+// to the RUNNING kernel (uname -r): exact version-core equality plus flavor
+// agreement (with distro-suffix tolerance, e.g. "generic-hwe-20.04" counts
+// as the "generic" family). This replaces the old strings.Contains(name,
+// rel), which substring-matched across ABIs ("5.15.0-13" is a string prefix
+// of "5.15.0-139", so superseded kernels were misclassified as running and
+// never cleaned — or, with a short/container uname, unrelated). An empty or
+// unparseable running release never refuses (undetectable → must NOT
+// refuse); non-pinned packages never match.
+func kernelPkgIsRunning(name, runningRel string) bool {
+	if !isKernelPinnedPkg(name) {
+		return false
+	}
+	runningRel = strings.TrimSpace(runningRel)
+	if runningRel == "" {
+		return false
+	}
+	pc, pf := kernelPkgRelease(name)
+	rc, rf := splitKernelRelease(runningRel)
+	if pc == "" || rc == "" || pc != rc {
+		return false
+	}
+	if pf == "" || rf == "" {
+		return true // unknown flavor: fail closed (refuse)
+	}
+	if pf == rf {
+		return true
+	}
+	if strings.HasPrefix(pf, rf+"-") || strings.HasPrefix(rf, pf+"-") {
+		return true
+	}
+	return false
+}
 
 func kernelRunningRelease() string {
 	kernelReleaseOnce.Do(func() {
@@ -800,7 +991,9 @@ func failReason(out string) string {
 // The catalog is a ~50KB JSON the agent refreshes at most daily; a stale or
 // missing cache degrades gracefully (no KEV flags) instead of failing scans.
 // This is what makes air-gapped/offline installs keep KEV detection working.
-const kevFeedURL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
+// kevFeedURL is a var (not const) so tests can point it at a loopback
+// mirror; the production default is the public CISA feed.
+var kevFeedURL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
 
 func kevCachePath(cfg Config) string { return filepath.Join(cfg.DataDir, "kev_known.json") }
 
@@ -823,6 +1016,39 @@ func parseKEVFeed(body []byte) (map[string]bool, error) {
 	return set, nil
 }
 
+// kevHTTPClient builds the KEV refresh client on the SHARED transport
+// wiring (TLS roots, keepalives, fingerprint header) instead of a bare
+// http.Client. The VMR-server CA pin is enforced ONLY when the feed is
+// same-host with the VMR server (air-gapped mirror): the pin identifies the
+// VMR server, not the public internet, and enforcing it against cisa.gov
+// would fail every refresh closed and let KEV go stale fleet-wide.
+func kevHTTPClient(cfg Config) *http.Client {
+	tr := buildTransport(cfg)
+	if feedSameHostAsServer(cfg) {
+		return &http.Client{Timeout: 60 * time.Second, Transport: tr}
+	}
+	if frt, ok := tr.(*fingerprintRoundTripper); ok {
+		if base, ok2 := frt.base.(*http.Transport); ok2 && base.TLSClientConfig != nil {
+			base.TLSClientConfig.VerifyPeerCertificate = nil
+		}
+	}
+	return &http.Client{Timeout: 60 * time.Second, Transport: tr}
+}
+
+// feedSameHostAsServer reports whether the KEV feed URL shares its host with
+// the configured VMR server (mirror setups). Pure helper for testing.
+func feedSameHostAsServer(cfg Config) bool {
+	fu, err := url.Parse(kevFeedURL)
+	if err != nil || fu.Host == "" {
+		return false
+	}
+	su, err := url.Parse(strings.TrimRight(strings.TrimSpace(cfg.ServerURL), "/"))
+	if err != nil || su.Host == "" {
+		return false
+	}
+	return strings.EqualFold(fu.Host, su.Host)
+}
+
 // refreshKEVCache downloads the catalog when the cache is older than 24h.
 // Network failure keeps the stale cache (offline installs depend on this).
 func refreshKEVCache(cfg Config) {
@@ -830,7 +1056,7 @@ func refreshKEVCache(cfg Config) {
 	if st, err := os.Stat(path); err == nil && time.Since(st.ModTime()) < 24*time.Hour {
 		return // fresh enough
 	}
-	client := &http.Client{Timeout: 60 * time.Second}
+	client := kevHTTPClient(cfg)
 	resp, err := client.Get(kevFeedURL)
 	if err != nil {
 		log.Printf("KEV catalog refresh failed (%v) - using cached set", err)
@@ -1246,9 +1472,30 @@ func precheckTargetPath(cfg Config, params map[string]interface{}) string {
 	return "/"
 }
 
-// effectiveFreeMb honors the freeDiskMb test/override param: when present and
-// >0 it wins (the real value stays in the logs). Pure helper for testing.
+// allowPrecheckParamOverride is the test/operator gate for the dispatched
+// freeDiskMb override: prod default false — task params must NEVER spoof
+// disk readings (a malicious or buggy server task could otherwise fake a
+// green precheck and push a patch onto a full disk). Honored only when this
+// var is true (unit tests) or the operator sets VMR_ALLOW_PRECHECK_OVERRIDE=1
+// (lab rigs feeding synthetic disk numbers). Never from task params in prod.
+var allowPrecheckParamOverride = false
+
+// precheckOverrideAllowed reports whether dispatched freeDiskMb overrides
+// are honored (test var or explicit operator env opt-in only).
+func precheckOverrideAllowed() bool {
+	if allowPrecheckParamOverride {
+		return true
+	}
+	return os.Getenv("VMR_ALLOW_PRECHECK_OVERRIDE") == "1"
+}
+
+// effectiveFreeMb honors the freeDiskMb test/override param ONLY behind the
+// precheckOverrideAllowed gate; in prod the real measured value always wins
+// (the real value stays in the logs either way). Pure helper for testing.
 func effectiveFreeMb(realMb int, params map[string]interface{}) int {
+	if !precheckOverrideAllowed() {
+		return realMb
+	}
 	if params != nil {
 		if v, ok := params["freeDiskMb"]; ok {
 			switch n := v.(type) {
@@ -1463,6 +1710,174 @@ func compareVersions(a, b string) int {
 	}
 }
 
+// --- Debian dialect version compare (dpkg parity) ---
+// The generic compareVersions above misorders Debian-shaped versions the
+// backend handles dialect-aware: epochs ("1:1.0" beats any epoch-0 version)
+// and tilde pre-releases ("1.0~beta1" sorts BEFORE "1.0"). Postcheck routes
+// through compareVersionsDialect (dpkg oracle when the binary exists, this
+// Go port otherwise). Documented: dpkg(1) "deb-version" + verrevcmp.
+
+// splitDebianEpoch splits an optional numeric "epoch:" prefix (missing =
+// epoch 0). A malformed epoch treats the whole string as upstream.
+func splitDebianEpoch(v string) (int, string) {
+	if i := strings.Index(v, ":"); i >= 0 {
+		ep := v[:i]
+		ok := ep != ""
+		for k := 0; k < len(ep) && ok; k++ {
+			if ep[k] < '0' || ep[k] > '9' {
+				ok = false
+			}
+		}
+		if ok {
+			n, _ := strconv.Atoi(ep)
+			return n, v[i+1:]
+		}
+		return 0, v
+	}
+	return 0, v
+}
+
+// splitDebianRevision splits the trailing "-revision" (last dash).
+func splitDebianRevision(v string) (upstream, revision string) {
+	if i := strings.LastIndex(v, "-"); i >= 0 {
+		return v[:i], v[i+1:]
+	}
+	return v, ""
+}
+
+func isDigitByte(c byte) bool { return c >= '0' && c <= '9' }
+
+func isDigitByteAt(s string, i int) bool { return i < len(s) && isDigitByte(s[i]) }
+
+// debOrderByte is dpkg order(): '~' sorts before everything (even empty),
+// ASCII letters sort as themselves, all other bytes sort after letters.
+func debOrderByte(c byte, end bool) int {
+	if end {
+		return 0
+	}
+	if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+		return int(c)
+	}
+	if c == '~' {
+		return -1
+	}
+	return int(c) + 256
+}
+
+// verrevcmp compares upstream/revision strings with dpkg semantics:
+// alternating non-digit runs (tilde-aware) and numeric runs.
+func verrevcmp(a, b string) int {
+	i, j := 0, 0
+	for i < len(a) || j < len(b) {
+		firstDiff := 0
+		for (i < len(a) && !isDigitByte(a[i])) || (j < len(b) && !isDigitByte(b[j])) {
+			ac, bc := debOrderByte(0, true), debOrderByte(0, true)
+			if i < len(a) {
+				ac = debOrderByte(a[i], false)
+			}
+			if j < len(b) {
+				bc = debOrderByte(b[j], false)
+			}
+			if ac != bc {
+				if ac < bc {
+					return -1
+				}
+				return 1
+			}
+			i++
+			j++
+		}
+		for i < len(a) && a[i] == '0' {
+			i++
+		}
+		for j < len(b) && b[j] == '0' {
+			j++
+		}
+		for isDigitByteAt(a, i) && isDigitByteAt(b, j) {
+			if firstDiff == 0 {
+				switch {
+				case a[i] < b[j]:
+					firstDiff = -1
+				case a[i] > b[j]:
+					firstDiff = 1
+				}
+			}
+			i++
+			j++
+		}
+		if isDigitByteAt(a, i) {
+			return 1
+		}
+		if isDigitByteAt(b, j) {
+			return -1
+		}
+		if firstDiff != 0 {
+			return firstDiff
+		}
+	}
+	return 0
+}
+
+// compareDebianVersions implements dpkg (epoch, upstream, revision)
+// ordering. Returns -1/0/+1.
+func compareDebianVersions(a, b string) int {
+	ea, ra := splitDebianEpoch(a)
+	eb, rb := splitDebianEpoch(b)
+	if ea != eb {
+		if ea < eb {
+			return -1
+		}
+		return 1
+	}
+	ua, ura := splitDebianRevision(ra)
+	ub, urb := splitDebianRevision(rb)
+	if c := verrevcmp(ua, ub); c != 0 {
+		return c
+	}
+	return verrevcmp(ura, urb)
+}
+
+// compareVersionsDialect routes Debian-shaped versions (epoch ':' or tilde
+// '~' on either side) to dpkg semantics and everything else to the generic
+// numeric compare. Pure helper for testing.
+func compareVersionsDialect(a, b string) int {
+	if strings.ContainsAny(a, ":~") || strings.ContainsAny(b, ":~") {
+		return compareDebianVersions(a, b)
+	}
+	return compareVersions(a, b)
+}
+
+// dpkgVersionGE shells to `dpkg --compare-versions a ge b` when dpkg exists
+// (exact Debian semantics, argv-exec so version strings cannot inject).
+// Returns (result, true) when dpkg ran; (false, false) when dpkg is absent
+// or the invocation failed (caller falls back to the Go dialect router).
+func dpkgVersionGE(a, b string) (bool, bool) {
+	dpkg, err := exec.LookPath("dpkg")
+	if err != nil {
+		return false, false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := exec.CommandContext(ctx, dpkg, "--compare-versions", a, "ge", b).Run(); err == nil {
+		return true, true
+	} else {
+		var ee *exec.ExitError
+		if errors.As(err, &ee) && ee.ExitCode() == 1 {
+			return false, true // relation false, dpkg healthy
+		}
+	}
+	return false, false
+}
+
+// postcheckVersionOK reports installed >= target: dpkg oracle when
+// available, Go dialect router otherwise.
+func postcheckVersionOK(installed, target string) bool {
+	if ok, valid := dpkgVersionGE(installed, target); valid {
+		return ok
+	}
+	return compareVersionsDialect(installed, target) >= 0
+}
+
 // installedVersion queries the ACTUAL installed version of pkg from the OS:
 // dpkg-query/dpkg -s or rpm on Linux, registry inventory on Windows.
 // Returns "" when not installed/unknown (fail-closed for callers).
@@ -1534,7 +1949,7 @@ func handlePostCheck(params map[string]interface{}) (string, int) {
 			ok = true
 		}
 	} else if targetVersion != "" && version != "" {
-		ok = compareVersions(version, targetVersion) >= 0
+		ok = postcheckVersionOK(version, targetVersion)
 	} else {
 		ok = version != ""
 	}
@@ -3167,8 +3582,8 @@ func execLinux(action, pkg, name, svc, port, script string, params map[string]in
 		// running kernel's own family packages are refused (boot integrity).
 		purge, _ := params["purge"].(bool)
 		if isKernelPinnedPkg(name) {
-			if rel := kernelRunningRelease(); rel != "" && strings.Contains(name, rel) {
-				return fmt.Sprintf("software_remove: refusing to remove %s - it belongs to the RUNNING kernel (%s)", name, rel), 1
+			if kernelPkgIsRunning(name, kernelRunningRelease()) {
+				return fmt.Sprintf("software_remove: refusing to remove %s - it belongs to the RUNNING kernel (%s)", name, kernelRunningRelease()), 1
 			}
 		}
 		_, aptErr2 := exec.LookPath("apt-get")
@@ -3290,13 +3705,69 @@ func shouldAdoptPubKey(current, advertised string) bool {
 	return current == "" && advertised != ""
 }
 
-// persistConfig writes cfg back to <dataDir>/config.json (0600).
+// persistConfig writes cfg back to <dataDir>/config.json (0600, atomic).
 func persistConfig(cfg Config) {
 	if j, err := json.MarshalIndent(cfg, "", "  "); err == nil {
-		if err := os.WriteFile(filepath.Join(cfg.DataDir, "config.json"), j, 0600); err != nil {
+		if err := writeFileAtomic(filepath.Join(cfg.DataDir, "config.json"), j, 0600); err != nil {
 			log.Printf("ERROR: cannot persist config.json: %v", err)
 		}
 	}
+}
+
+// writeFileAtomic durably writes data to path via tmp+fsync+rename with the
+// given perm: a crash mid-write leaves either the old or the new COMPLETE
+// file, never torn JSON. All agent state files (provisioned.json,
+// last-audit.json, crash markers, config.json, server-list patches) must use
+// it instead of direct os.WriteFile. Go 1.20-compatible.
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	fail := func(err error) error {
+		tmp.Close()
+		os.Remove(tmpName)
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		return fail(err)
+	}
+	if err := tmp.Sync(); err != nil {
+		return fail(err)
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	if err := os.Chmod(tmpName, perm); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	syncParentDir(dir)
+	return nil
+}
+
+// syncParentDir fsyncs dir so the rename itself is durable (best-effort;
+// Windows cannot open directories — skipped there).
+func syncParentDir(dir string) {
+	if runtime.GOOS == "windows" {
+		return
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return
+	}
+	_ = d.Sync()
+	_ = d.Close()
 }
 
 // heartbeatBackoff returns the sleep duration after consecutive heartbeat
@@ -3327,17 +3798,49 @@ func heartbeatBackoff(fails int) time.Duration {
 	return d
 }
 
+// lastInventoryHash caches sha256(same bytes the last inventory push sent)
+// from runAgent.doInventory. Heartbeats carry it so the server can tell
+// whether its stored inventory is current — without re-collecting (a full
+// collectInventory includes a trivy scan and must never run per-heartbeat).
+// Empty until the first push: the heartbeat then omits the field entirely
+// (never the old "stub" placeholder).
+var lastInventoryHashMu sync.Mutex
+var lastInventoryHash string
+
+// hashInventoryBytes hashes the exact pushed inventory bytes ("sha256:<hex>").
+// Pure helper so it is unit-testable.
+func hashInventoryBytes(b []byte) string {
+	sum := sha256.Sum256(b)
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+func setLastInventoryHash(h string) {
+	lastInventoryHashMu.Lock()
+	defer lastInventoryHashMu.Unlock()
+	lastInventoryHash = h
+}
+
+func getLastInventoryHash() string {
+	lastInventoryHashMu.Lock()
+	defer lastInventoryHashMu.Unlock()
+	return lastInventoryHash
+}
+
 // heartbeat sends the long-poll heartbeat and dispatches any pushed commands.
 // Second return is false when the backend is unreachable/unhealthy (transport
 // error or 5xx) - the caller applies reconnect backoff on consecutive failures.
 func heartbeat(cfg Config, deviceID string) (Config, bool) {
 	// Long-poll: hold up to 25s for pushed commands (sub-second dispatch) - falls back to data-only response.
 	// tryPost rotates across the server failover list on network errors.
-	hb := map[string]interface{}{"status": "online", "inventoryHash": "stub", "agentSha256": selfSha256(), "agentVersion": effectiveAgentVersion()}
+	hb := map[string]interface{}{"status": "online", "agentSha256": selfSha256(), "agentVersion": effectiveAgentVersion()}
+	if h := getLastInventoryHash(); h != "" {
+		hb["inventoryHash"] = h
+	}
 	// Disk telemetry (field-test round 3): the server schedule precheck gates
 	// on free space it could never actually measure. Report MB free on the
-	// system volume with every heartbeat; server stamps its own arrival time.
-	if mb, ok := freeMBSystem(); ok {
+	// volume hosting the agent data dir with every heartbeat; server stamps
+	// its own arrival time.
+	if mb, ok := freeMBSystemForDir(cfg.DataDir); ok {
 		hb["disk"] = map[string]interface{}{"freeMb": mb}
 	}
 	// Provision-failure alerting (v1): report the local provision streak (if
@@ -3483,11 +3986,14 @@ func markExecuted(id string) {
 }
 
 func enroll(cfg Config) (string, string, string, error) {
-	// Generate real RSA keypair + CSR (like Wazuh agent enrollment)
+	// Generate real RSA keypair + CSR (like Wazuh agent enrollment).
+	// Every failure returns a non-nil error alongside the "dev_stub"
+	// placeholder (belt-and-braces: callers check BOTH err != nil and
+	// isStubIdentity before persisting or running).
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		log.Printf("keygen fail: %v", err)
-		return "dev_stub", "", "", nil
+		return "dev_stub", "", "", fmt.Errorf("enroll: keygen failed: %w", err)
 	}
 	hostname, _ := os.Hostname()
 	template := &x509.CertificateRequest{
@@ -3500,7 +4006,7 @@ func enroll(cfg Config) (string, string, string, error) {
 	csrDER, err := x509.CreateCertificateRequest(rand.Reader, template, key)
 	if err != nil {
 		log.Printf("CSR create fail: %v", err)
-		return "dev_stub", "", "", nil
+		return "dev_stub", "", "", fmt.Errorf("enroll: CSR create failed: %w", err)
 	}
 	csrPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER})
 	// JSON body: use json.Marshal for proper escaping (PEM newlines become \n in JSON, server unescapes them)
@@ -3511,20 +4017,20 @@ func enroll(cfg Config) (string, string, string, error) {
 	bodyBytes, err := json.Marshal(body)
 	if err != nil {
 		log.Printf("json marshal: %v", err)
-		return "dev_stub", "", "", nil
+		return "dev_stub", "", "", fmt.Errorf("enroll: request marshal failed: %w", err)
 	}
 	log.Printf("enrolling with real CSR (%d bytes)...", len(csrPEM))
 
 	resp, err := tryPost(cfg, "/api/v1/enroll", bodyBytes)
 	if err != nil {
 		log.Printf("enroll fail: %v", err)
-		return "dev_stub", "", "", nil
+		return "dev_stub", "", "", fmt.Errorf("enroll: transport failed: %w", err)
 	}
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode >= 300 {
 		log.Printf("enroll HTTP %d: %s", resp.StatusCode, truncate(string(b), 200))
-		return "dev_stub", "", "", nil
+		return "dev_stub", "", "", fmt.Errorf("enroll: server refused (HTTP %d): %s", resp.StatusCode, truncate(string(b), 200))
 	}
 	var res struct {
 		DeviceId        string `json:"deviceId"`
@@ -3536,7 +4042,7 @@ func enroll(cfg Config) (string, string, string, error) {
 	_ = json.Unmarshal(b, &res)
 	if res.DeviceId == "" {
 		log.Printf("enroll: no deviceId in response")
-		return "dev_stub", "", "", nil
+		return "dev_stub", "", "", fmt.Errorf("enroll: no deviceId in response: %s", truncate(string(b), 200))
 	}
 	// Save device private key + cert + CA chain + fingerprint for mTLS (hardened)
 	keyDER := x509.MarshalPKCS1PrivateKey(key)
@@ -3556,13 +4062,14 @@ func enroll(cfg Config) (string, string, string, error) {
 			log.Printf("enroll: ERROR persisting ca.crt: %v", err)
 			persistErr = err
 		}
-		// if CaPin not set, derive pin of CA for future pin verification (hex sha256 leaf Raw)
+		// if CaPin not set, derive the LEAF SPKI pin from the first chain
+		// cert (leaf-first ordering) for future pin verification — shared
+		// derivation with the verify side (enrollPinForChainPEM), never the
+		// CA cert (a CA pin could never match the presented leaf).
 		if cfg.CaPin == "" {
-			// try parse CA PEM to compute pin of first cert
-			block, _ := pem.Decode([]byte(res.CaChain))
-			if block != nil {
-				h := sha256.Sum256(block.Bytes)
-				pin := hex.EncodeToString(h[:])
+			if pin, perr := enrollPinForChainPEM(res.CaChain); perr != nil {
+				log.Printf("enroll: cannot derive CA pin (%v) - continuing with CA-chain verification only", perr)
+			} else {
 				// persist CaPin to config.json for next boots
 				cfg.CaPin = pin
 				if j, err := json.MarshalIndent(cfg, "", "  "); err == nil {
@@ -3580,7 +4087,11 @@ func enroll(cfg Config) (string, string, string, error) {
 			persistErr = err
 		}
 	}
-	log.Printf("enrolled as %s (fingerprint %s…)", res.DeviceId, res.CertFingerprint[:16])
+	fpPrefix := res.CertFingerprint
+	if len(fpPrefix) > 16 {
+		fpPrefix = fpPrefix[:16]
+	}
+	log.Printf("enrolled as %s (fingerprint %s…)", res.DeviceId, fpPrefix)
 	if persistErr != nil {
 		return res.DeviceId, res.ServerPublicKey, res.CertFingerprint, fmt.Errorf("enroll persist failures: %w", persistErr)
 	}
@@ -4279,15 +4790,23 @@ func httpDownloadFile(dst, url string, timeout time.Duration) error {
 		return fmt.Errorf("GET %s: HTTP %d", url, resp.StatusCode)
 	}
 	tmp := dst + ".tmp"
-	out, err := os.Create(tmp)
+	// 0600 (never os.Create's 0666): staged patch/scanner binaries must not
+	// be world-readable while downloading; Sync before rename so a crash
+	// never stages a torn prefix.
+	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
 		return err
 	}
 	_, copyErr := io.Copy(out, resp.Body)
+	syncErr := out.Sync()
 	closeErr := out.Close()
 	if copyErr != nil {
 		os.Remove(tmp)
 		return copyErr
+	}
+	if syncErr != nil {
+		os.Remove(tmp)
+		return syncErr
 	}
 	if closeErr != nil {
 		os.Remove(tmp)
@@ -4324,7 +4843,10 @@ func downloadFileHashed(dst, url string, maxBytes int64) (string, error) {
 		return "", fmt.Errorf("GET %s: body %d bytes exceeds %d byte cap", url, resp.ContentLength, maxBytes)
 	}
 	tmp := dst + ".tmp"
-	out, err := os.Create(tmp)
+	// 0600 + Sync before rename (same staging contract as httpDownloadFile):
+	// MSU/scanner/agent binaries must never be world-readable mid-download
+	// and a crash must never stage a torn prefix.
+	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
 		return "", err
 	}
@@ -4332,10 +4854,15 @@ func downloadFileHashed(dst, url string, maxBytes int64) (string, error) {
 	// Cap bytes actually read from the body; +1 lets us distinguish a body of
 	// exactly maxBytes (allowed) from one that overruns the cap (rejected).
 	_, copyErr := io.Copy(out, io.TeeReader(io.LimitReader(resp.Body, maxBytes+1), hasher))
+	syncErr := out.Sync()
 	closeErr := out.Close()
 	if copyErr != nil {
 		os.Remove(tmp)
 		return "", copyErr
+	}
+	if syncErr != nil {
+		os.Remove(tmp)
+		return "", syncErr
 	}
 	if closeErr != nil {
 		os.Remove(tmp)
@@ -4512,6 +5039,7 @@ func runAgent(cfg Config, deviceID string) {
 	doInventory := func() {
 		inv := collectInventory(cfg)
 		b, _ := json.Marshal(map[string]interface{}{"os": inv["os"], "osVersion": inv["osVersion"], "osBuild": inv["osBuild"], "arch": inv["arch"], "hostname": inv["hostname"], "ipAddress": inv["ipAddress"], "collectors": inv["collectors"]})
+		setLastInventoryHash(hashInventoryBytes(b)) // heartbeats advertise this hash until the next push
 		invPath := fmt.Sprintf("/api/v1/agents/%s/inventory", deviceID)
 		resp, err := tryPostBulk(cfg, invPath, b) // full inventory: bulk timeout
 		if err != nil || resp.StatusCode >= 300 {
@@ -4607,6 +5135,7 @@ func main() {
 	svcFlag := flag.String("svc", "", "service control: install|remove|start|stop|run (Windows)")
 	serverFlag := flag.String("server", "", "VMR server URL (auto-enrolls if no config)")
 	tokenFlag := flag.String("token", "", "enrollment token (used with -server for auto-enroll)")
+	tokenEnvFlag := flag.String("tokenEnv", "", "name of env var holding the enrollment token (used with -server for auto-enroll; -token takes precedence)")
 	flag.Parse()
 
 	cfg := loadConfig(*cfgPath)
@@ -4615,8 +5144,11 @@ func main() {
 	if *serverFlag != "" {
 		cfg.ServerURL = *serverFlag
 	}
-	if *tokenFlag != "" {
-		cfg.EnrollToken = *tokenFlag
+	if tok, err := resolveEnrollToken(*tokenFlag, *tokenEnvFlag); err != nil {
+		log.Printf("ERROR: %v", err)
+		os.Exit(1)
+	} else if tok != "" {
+		cfg.EnrollToken = tok
 	}
 	_ = os.MkdirAll(cfg.DataDir, 0700)
 	_ = os.MkdirAll(queueDir(cfg), 0700)

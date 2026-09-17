@@ -31,7 +31,10 @@ func TestParseLynisReportLiveFixture(t *testing.T) {
 		"suggestion[]=AUTH-9229|Check PAM configuration, add rounds if applicable and expire passwords to encrypt with new values|-|-|",
 	}, "\n")
 
-	report, findings := parseLynisReport(dat)
+	report, findings, err := parseLynisReport(dat)
+	if err != nil {
+		t.Fatalf("live fixture must parse: %v", err)
+	}
 	if report.Tool != "lynis" || report.ToolVersion != "3.1.7" {
 		t.Fatalf("tool/version wrong: %+v", report)
 	}
@@ -74,7 +77,10 @@ func TestParseLynisReportDedupesRows(t *testing.T) {
 		"suggestion[]=AAA-1001|one again|-|-|\n" +
 		"warning[]=BBB-2002|two|-|-|\n" +
 		"warning[]=BBB-2002|two again|-|-|\n"
-	report, findings := parseLynisReport(dat)
+	report, findings, err := parseLynisReport(dat)
+	if err != nil {
+		t.Fatalf("dedupe fixture must parse: %v", err)
+	}
 	if len(findings) != 2 {
 		t.Fatalf("expected 2 deduped findings, got %d: %v", len(findings), findings)
 	}
@@ -141,12 +147,15 @@ func TestParseApotropeJSONDefensiveFixture(t *testing.T) {
 }
 
 func TestParseApotropeJSONGarbageFailsSoft(t *testing.T) {
-	report, findings, err := parseApotropeJSON("this is not json")
-	if err != nil {
-		t.Fatalf("garbage must fail soft without error: %v", err)
+	// Hardening fix: malformed JSON surfaces as an error (never a silent
+	// empty report flowing toward grade/push). The TOOL field stays set so
+	// callers can attribute the failure.
+	_, findings, err := parseApotropeJSON("this is not json")
+	if err == nil {
+		t.Fatal("garbage must return a parse error, not silent (report,nil,nil)")
 	}
-	if report.Tool != "apotrope" || len(findings) != 0 {
-		t.Fatalf("garbage must fail soft: %+v %v", report, findings)
+	if len(findings) != 0 {
+		t.Fatalf("garbage must yield no findings: %v", findings)
 	}
 }
 

@@ -15,10 +15,12 @@ export default function GlobalError({
   reset: () => void;
 }) {
   const crossRealm = /Permission denied to access property/i.test(String(error?.message || ""));
+  // Scaffold uses theme CSS vars (not hardcoded dark hex): the fatal screen
+  // follows the active theme instead of flashing dark on light-mode consoles.
   return (
     <html>
-      <body style={{ background: "#0b0f14", color: "#e6edf3", fontFamily: "ui-monospace, monospace", display: "flex", alignItems: "center", justifyContent: "center", minHeight: "100vh", margin: 0 }}>
-        <div style={{ maxWidth: 420, border: "1px solid #2a313c", borderRadius: 10, padding: 20 }}>
+      <body style={{ background: "var(--bg-app)", color: "var(--text-primary)", fontFamily: "ui-monospace, monospace", display: "flex", alignItems: "center", justifyContent: "center", minHeight: "100vh", margin: 0 }}>
+        <div style={{ maxWidth: 420, border: "1px solid var(--border-default)", borderRadius: 10, padding: 20 }}>
           <Typography type="h5" weight="semibold" style={{ margin: "0 0 8px" }}>{crossRealm ? "Stray browser event ignored" : "Fatal UI error"}</Typography>
           <Typography type="body-xs" style={{ opacity: 0.75, margin: "0 0 14px" }}>
             {crossRealm ? "Firefox cross-document event (dev overlay / picker / extension). Click Continue to recover." : String(error?.message || "Unknown error")}

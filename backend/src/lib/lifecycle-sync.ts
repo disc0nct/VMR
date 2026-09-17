@@ -310,19 +310,55 @@ export async function evaluateWindowsOs(deviceId: string) {
       closeIds = kbFpIds.filter((id: string) => !busySet.has(id));
     } catch { /* breaker import unavailable: proceed (update is status-guarded) */ }
     if (closeIds.length) {
-      const res: any = await prisma.finding.updateMany({ where: { id: { in: closeIds }, status: { in: ['open', 'triaged', 'remediation_approved', 'in_progress', 'failed'] } }, data: { status: "false_positive", dismissedReason: "[auto-msrc] fix KB installed on host (agent windows-kb inventory)" } as any });
+      // Stamp resolver evidence + index per row (not a blind updateMany):
+      // preserve priorEvidence, record the KB FP reason in evidence, and
+      // spread findingIndexFields so evidenceKind/Pkg/Kb stay in lockstep.
+      let closed = 0;
       try {
-        const { appendAudit } = await import("../modules/audit/routes.js");
-        await appendAudit({ action: "finding.batch_auto_closed_kb", targetType: "device", targetId: device.id, afterJson: { reason: "msrc-fix-kb-installed", closed: res?.count ?? closeIds.length, deferredLiveTasks: kbFpIds.length - closeIds.length } });
+        const rows: any[] = await prisma.finding.findMany({ where: { id: { in: closeIds } }, select: { id: true, evidenceJson: true } });
+        const { findingIndexFields: idxFields } = await import('./finding-index.js');
+        for (const r of rows) {
+          try {
+            let ev: any = {};
+            try { ev = typeof r.evidenceJson === 'string' ? JSON.parse(r.evidenceJson || '{}') : (r.evidenceJson || {}); } catch { ev = {}; }
+            if (!ev.priorEvidence) ev = { ...ev, priorEvidence: { ...(typeof ev === 'object' ? ev : {}) } };
+            ev = { ...ev, msrcResolved: { reason: 'fix KB installed on host (agent windows-kb inventory)', at: new Date().toISOString() } };
+            const stored = isSqlite ? JSON.stringify(ev) : ev;
+            await prisma.finding.updateMany({ where: { id: r.id, status: { in: ['open', 'triaged', 'remediation_approved', 'in_progress', 'failed'] } }, data: { status: 'false_positive', dismissedReason: '[auto-msrc] fix KB installed on host (agent windows-kb inventory)', evidenceJson: stored as any, ...idxFields(ev) } as any });
+            closed++;
+          } catch {}
+        }
+      } catch {
+        await prisma.finding.updateMany({ where: { id: { in: closeIds }, status: { in: ['open', 'triaged', 'remediation_approved', 'in_progress', 'failed'] } }, data: { status: 'false_positive', dismissedReason: '[auto-msrc] fix KB installed on host (agent windows-kb inventory)' } as any }).catch(() => {});
+      }
+      try {
+        const { appendAudit } = await import('../modules/audit/routes.js');
+        await appendAudit({ action: 'finding.batch_auto_closed_kb', targetType: 'device', targetId: device.id, afterJson: { reason: 'msrc-fix-kb-installed', closed, deferredLiveTasks: kbFpIds.length - closeIds.length } });
       } catch {}
     }
   }
   if (staleIds.length) {
-    const res: any = await prisma.finding.updateMany({ where: { id: { in: staleIds }, status: { in: ['open', 'triaged', 'remediation_approved', 'in_progress', 'failed'] } }, data: { status: "verified_fixed" } as any });
-    resolved = res?.count ?? staleIds.length;
+    // Stamp index on resolve too (heal any drift; evidence unchanged).
+    let staleClosed = 0;
     try {
-      const { appendAudit } = await import("../modules/audit/routes.js");
-      await appendAudit({ action: "finding.batch_resolved", targetType: "device", targetId: device.id, afterJson: { reason: "os-no-longer-matches", resolved } });
+      const rows: any[] = await prisma.finding.findMany({ where: { id: { in: staleIds } }, select: { id: true, evidenceJson: true } });
+      const { findingIndexFields: idxFields2 } = await import('./finding-index.js');
+      for (const r of rows) {
+        try {
+          let ev: any = {};
+          try { ev = typeof r.evidenceJson === 'string' ? JSON.parse(r.evidenceJson || '{}') : (r.evidenceJson || {}); } catch { ev = {}; }
+          await prisma.finding.updateMany({ where: { id: r.id, status: { in: ['open', 'triaged', 'remediation_approved', 'in_progress', 'failed'] } }, data: { status: 'verified_fixed', ...idxFields2(ev) } as any });
+          staleClosed++;
+        } catch {}
+      }
+      resolved = staleClosed;
+    } catch {
+      const res: any = await prisma.finding.updateMany({ where: { id: { in: staleIds }, status: { in: ['open', 'triaged', 'remediation_approved', 'in_progress', 'failed'] } }, data: { status: 'verified_fixed' } as any });
+      resolved = res?.count ?? staleIds.length;
+    }
+    try {
+      const { appendAudit } = await import('../modules/audit/routes.js');
+      await appendAudit({ action: 'finding.batch_resolved', targetType: 'device', targetId: device.id, afterJson: { reason: 'os-no-longer-matches', resolved } });
     } catch {}
   }
   return { evaluated: true, created, resolved };

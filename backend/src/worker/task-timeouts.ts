@@ -96,6 +96,10 @@ export async function sweepTimedOutTasks(now: number = Date.now()): Promise<Swee
         deviceId: t.deviceId,
         action: t.action,
         status: { in: ['failed', 'verified', 'success', 'rolled_back', 'rejected'] },
+        // Windowed count: terminal tasks OLDER than `since` (24h, above) are
+        // excluded — ancient history must neither park retries prematurely
+        // nor grant extra retries (behavioral pin: task-timeouts.test.ts).
+        updatedAt: { gte: since },
         ...(cve ? { targetCve: cve } : {}),
       },
       select: { id: true },

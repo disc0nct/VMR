@@ -1,8 +1,9 @@
 import { describe, it, expect } from 'vitest';
+import crypto from 'node:crypto';
 import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import { app } from '../../main.js';
-import { appendAudit, verifyChain } from './routes.js';
+import { appendAudit, verifyChain, verifyChainDetailed } from './routes.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { isSqliteUrl } from '../../lib/db.js';
 
@@ -37,6 +38,20 @@ describe('audit full-chain verify endpoint', () => {
     expect(res.status).toBe(200);
     expect(typeof res.body.chainValid).toBe('boolean');
     expect(res.body.valid).toBe(res.body.chainValid);
+  });
+
+  it('tolerates a pre-v2 undefined-dropped row (legacyTolerated), still catches tamper', async () => {
+    // Pure unit test (no DB): legacy append hashed WITHOUT the targetId key
+    // (undefined dropped by JSON.stringify); the row reads back with NULL.
+    const createdAt = new Date().toISOString();
+    const legacyPayload = JSON.stringify({ id: 'a_leg1', tenantId: 't_default', actorId: 'system', action: 'probe.legacy', targetType: 'test', beforeJson: null, afterJson: { i: 1 }, createdAt, prevHash: 'genesis' });
+    const hashChain = crypto.createHash('sha256').update(legacyPayload).digest('hex');
+    const row: any = { id: 'a_leg1', tenantId: 't_default', actorId: 'system', action: 'probe.legacy', targetType: 'test', targetId: null, beforeJson: null, afterJson: { i: 1 }, createdAt, prevHash: 'genesis', hashChain };
+    const v = verifyChainDetailed([row]);
+    expect(v.valid).toBe(true);
+    expect(v.legacyTolerated).toBe(1);
+    expect(verifyChain([row])).toBe(true);
+    expect(verifyChainDetailed([{ ...row, afterJson: { i: 2 } }]).valid).toBe(false);
   });
 
   // Full recompute walks the ENTIRE chain (83k+ events on a live dev DB),

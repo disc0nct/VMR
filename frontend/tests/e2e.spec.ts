@@ -7,8 +7,12 @@
  * Prereq: backend http://localhost:3001 + frontend http://localhost:3000 running (run-windows.ps1)
  */
 import { test, expect } from "@playwright/test";
+// Single source of truth for the API base (components/api.ts): no inline
+// NEXT_PUBLIC_API_URL re-derive here — the central getter also honors the
+// /runtime-config.js override and trims trailing slashes.
+import { getApiBase } from "../components/api";
 
-const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
+const API = getApiBase();
 const FRONT = process.env.PLAYWRIGHT_BASE_URL || "http://localhost:3000";
 
 test.describe("VMR smoke — login → findings → remediate → audit CHAIN VALID", () => {

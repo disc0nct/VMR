@@ -114,6 +114,7 @@ try {
   Write-Host "  2. npx prisma migrate deploy --schema=prisma/schema.sqlite.prisma"
   Write-Host "  3. Seed is SKIPPED (the restored DB already contains users and data)"
   Write-Host "  4. npx tsx scripts/chain-check.ts  (must report 0 mismatches)"
+  Write-Host "  4b. npx tsx scripts/round6-denormalize.ts --dry  (backfill preview; re-run without --dry to heal index drift)"
   Write-Host "  5. Start: .\run-windows.ps1"
   exit 0
 } catch {

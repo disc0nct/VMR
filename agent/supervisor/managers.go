@@ -201,8 +201,7 @@ func writeManagersProvisioned(cfg Config, key, sha string) {
 
 func saveManagersProvisioned(cfg Config, m map[string]string) {
 	if b, err := json.Marshal(m); err == nil {
-		_ = os.MkdirAll(filepath.Join(cfg.DataDir, "managers"), 0700)
-		_ = os.WriteFile(managersProvisionedPath(cfg), b, 0600)
+		_ = writeFileAtomic(managersProvisionedPath(cfg), b, 0600)
 	}
 }
 
@@ -325,8 +324,7 @@ func recordManagersAttempt(cfg Config) {
 	m := readManagersProvisioned(cfg)
 	m["lastAttemptUnix"] = fmt.Sprintf("%d", time.Now().Unix())
 	if b, err := json.Marshal(m); err == nil {
-		_ = os.MkdirAll(filepath.Join(cfg.DataDir, "managers"), 0700)
-		_ = os.WriteFile(managersProvisionedPath(cfg), b, 0600)
+		_ = writeFileAtomic(managersProvisionedPath(cfg), b, 0600)
 	}
 }
 

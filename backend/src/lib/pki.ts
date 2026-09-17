@@ -189,18 +189,43 @@ export function verifyPin(rawDer: Buffer, expectedPin: string): boolean {
  *  as positive integers (no leading zero byte) — normalizes both forms so the
  *  CRL lookup can't be bypassed by representation differences. */
 const CRL_PATH = path.join(CA_DIR, 'crl.json');
+// In-memory CRL cache: avoids a sync readFileSync per request (heartbeat /
+// verify-cert / gate hot path). Refreshes when the file mtime changes OR the
+// 60s TTL expires, whichever comes first. Test hook __resetCrlCacheForTests
+// clears it.
+let crlCache: { list: string[]; mtimeMs: number; at: number } | null = null;
+const CRL_TTL_MS = 60_000;
+export function __resetCrlCacheForTests(): void { crlCache = null; }
+function readCrlCached(): string[] {
+  try {
+    const st = fs.statSync(CRL_PATH);
+    const now = Date.now();
+    if (crlCache && crlCache.mtimeMs === st.mtimeMs && (now - crlCache.at) < CRL_TTL_MS) return crlCache.list;
+    const list: string[] = JSON.parse(fs.readFileSync(CRL_PATH, 'utf8'));
+    crlCache = { list: Array.isArray(list) ? list : [], mtimeMs: st.mtimeMs, at: now };
+    return crlCache.list;
+  } catch {
+    // Missing/unreadable CRL = empty (fail-open for revocation list itself;
+    // callers fail closed on identity separately). Cache the empty read
+    // briefly to avoid hot-loop stat failures.
+    if (crlCache && (Date.now() - crlCache.at) < CRL_TTL_MS) return crlCache.list;
+    crlCache = { list: [], mtimeMs: 0, at: Date.now() };
+    return [];
+  }
+}
 export function revokeDeviceCert(serial: string): void {
   const norm = (s: string) => s.replace(/^0+/, '').toLowerCase();
   let crl: string[] = [];
   try { crl = JSON.parse(fs.readFileSync(CRL_PATH, 'utf8')); } catch {}
   if (!crl.some((s) => norm(s) === norm(serial))) crl.push(serial);
   fs.writeFileSync(CRL_PATH, JSON.stringify(crl, null, 2));
+  crlCache = null; // invalidate so the next isRevoked sees the revocation
 }
 
 export function isRevoked(serial: string): boolean {
   const norm = (s: string) => s.replace(/^0+/, '').toLowerCase();
   try {
-    const crl: string[] = JSON.parse(fs.readFileSync(CRL_PATH, 'utf8'));
+    const crl = readCrlCached();
     const target = norm(serial);
     return crl.some((s) => norm(String(s)) === target);
   } catch { return false; }

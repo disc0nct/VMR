@@ -87,7 +87,16 @@ export function deriveFindingPackage(raw: any, device?: DeviceFallback): string 
   return "";
 }
 
-/** Display cell: derived identity or the em-dash placeholder. */
+/** Display cell: derived identity or the em-dash placeholder.
+ *
+ * CONTRACT (round-6, frontend-owned mirror): this function owns the ONLY
+ * sanctioned display derivation. Backend readers of finding evidence must
+ * use derivePackage() (backend/src/lib/finding-package.ts) — never restate
+ * the software > pkg > package > os > lifecycle > priorEvidence > target
+ * ||-chain inline. Inline chains drift (the 2026-09-15 prod bug rendered an
+ * EMPTY cell when trivy sent pkg:""); the single derivation cannot.
+ * Blank/unknown identity renders "—", never "".
+ */
 export function pkgCell(f: any, device?: DeviceFallback): string {
   return deriveFindingPackage(f?.evidenceJson, device) || "—";
 }
@@ -97,11 +106,17 @@ export function pkgCell(f: any, device?: DeviceFallback): string {
  * are not installable as-is (only the first entry pins), and the "None"
  * sentinel means no pinned fix is known. Mirrors backend firstFixed()
  * (backend/src/lib/finding-package.ts) — keep the two in step.
+ *
+ * Canonical name is `firstFixed` (matches the backend stream's alias);
+ * `firstFixedVersion` remains as a deprecated alias for older call sites.
  */
-export function firstFixedVersion(raw: unknown): string {
+export function firstFixed(raw: unknown): string {
   const first = String(raw ?? "").split(",")[0].trim();
   return !first || /^none$/i.test(first) ? "latest" : first;
 }
+
+/** @deprecated Use {@link firstFixed} (canonical backend-mirror name). */
+export const firstFixedVersion = firstFixed;
 
 /**
  * Package name for ACTION payloads (remediate/create-task params): REAL

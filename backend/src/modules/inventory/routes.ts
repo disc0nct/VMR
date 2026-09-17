@@ -102,6 +102,13 @@ export interface AutoRemediateContext {
   /** Evidence software vendor ('pip'/'npm'/...) when known: routes the task to
    * the manager that can actually fix it (apt cannot upgrade a pip package). */
   vendorRaw?: unknown;
+  /** Sweep-scoped policy memo (tenantId -> policy row or null). One map per
+   * sweep/ingest shares a SINGLE policy read across thousands of findings
+   * instead of re-querying per finding. Lifetime is ONE operation by
+   * construction (fresh map per sweepBacklogAutoRem tick / processInventoryJob
+   * call) — never global, so no cross-test staleness and no stale-policy
+   * window beyond the in-flight operation. Omit for a fresh read. */
+  policyCache?: Map<string, any | null>;
 }
 
 /** First catalogued fix only — local binding + re-export from lib/finding-package (single source). */
@@ -136,7 +143,18 @@ export async function maybeAutoRemediate(ctx: AutoRemediateContext): Promise<voi
       return;
     }
     // R6-4: per-tenant scoping - only THIS device's tenant may auto-remediate it.
-    const pol: any = await policyScoped('auto_remediate', (updated as any).tenantId);
+    // Sweep-scoped memo: thousands of findings share one policy read per
+    // tenant per operation (see policyCache on AutoRemediateContext).
+    const cacheKey = String((updated as any).tenantId || '');
+    let pol: any = null;
+    let polCached = false;
+    if (ctx.policyCache && cacheKey) {
+      if (ctx.policyCache.has(cacheKey)) { pol = ctx.policyCache.get(cacheKey); polCached = true; }
+    }
+    if (!polCached) {
+      pol = await policyScoped('auto_remediate', (updated as any).tenantId);
+      if (ctx.policyCache && cacheKey) ctx.policyCache.set(cacheKey, pol ?? null);
+    }
     if (!pol) return;
     const cfg: any = typeof pol.configJson === 'string' ? JSON.parse(pol.configJson) : pol.configJson;
     const threshold = cfg.riskThreshold ?? 90;
@@ -207,7 +225,13 @@ export async function maybeAutoRemediate(ctx: AutoRemediateContext): Promise<voi
         return;
       }
     }
-    if (!allowActions.includes(action)) return;
+    if (!allowActions.includes(action)) {
+      try {
+        const { appendAudit } = await import('../audit/routes.js');
+        await appendAudit({ action: 'remediation.auto_suppressed_recent', targetType: 'device', targetId: updated.id, afterJson: { cve: cveId, pkg: autoPkg, risk, window: 'allow-actions', reason: `policy allowActions [${allowActions.join(',')}] disallows ${action} — needs operator review` } });
+      } catch {}
+      return;
+    }
     // Dedup: skip if an open task already exists for this device+CVE+action.
     const dup = await prisma.remediationTask.findFirst({
       where: {
@@ -858,6 +882,9 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
   const req = { params: { id: deviceId } } as any;
   const parsed = { data: body } as any;
   const result = await withDb(async () => {
+    // One policy-memo per inventory POST: every auto-remediate trigger below
+    // shares it (thousands of findings, one policy read per tenant).
+    const autoPolicyCache = new Map<string, any | null>();
     const dev: any = await prisma.device.findUnique({ where: { id: req.params.id }, include: { agent: { select: { lastHeartbeat: true } } } });
     if (!dev) return null;
     const updated = await prisma.device.update({
@@ -1086,7 +1113,7 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
               } catch {}
               // Auto-remediation (shared trigger - GAP2 extraction): all gates
               // moved verbatim into maybeAutoRemediate above.
-              await maybeAutoRemediate({ device: updated, agentHeartbeat: dev?.agent?.lastHeartbeat ?? null, tenantId, createdFindingId: createdFinding.id, cveId: v.cveId, pkgRaw: s.name, targetVersionRaw: v.fixedVersion, risk, vendorRaw: (s as any).vendor });
+              await maybeAutoRemediate({ device: updated, agentHeartbeat: dev?.agent?.lastHeartbeat ?? null, tenantId, createdFindingId: createdFinding.id, cveId: v.cveId, pkgRaw: s.name, targetVersionRaw: v.fixedVersion, risk, vendorRaw: (s as any).vendor, policyCache: autoPolicyCache });
             }
           }
         }
@@ -1306,7 +1333,7 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
                 if (!cand.pkg) {
                   // Empty identity: let the trigger itself file the
                   // no-package-evidence suppression audit (operator visibility).
-                  await maybeAutoRemediate({ device: updated, agentHeartbeat: dev?.agent?.lastHeartbeat ?? null, tenantId, createdFindingId: frow.id, cveId: cand.cveId, pkgRaw: '', targetVersionRaw: cand.targetVersion, risk: cand.risk });
+                  await maybeAutoRemediate({ device: updated, agentHeartbeat: dev?.agent?.lastHeartbeat ?? null, tenantId, createdFindingId: frow.id, cveId: cand.cveId, pkgRaw: '', targetVersionRaw: cand.targetVersion, risk: cand.risk, policyCache: autoPolicyCache });
                   continue;
                 }
                 // E3 (round-5): trivy lockfile/ecosystem hits (node_modules,
@@ -1323,7 +1350,7 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
                   } catch {}
                   continue;
                 }
-                await maybeAutoRemediate({ device: updated, agentHeartbeat: dev?.agent?.lastHeartbeat ?? null, tenantId, createdFindingId: frow.id, cveId: cand.cveId, pkgRaw: cand.pkg, targetVersionRaw: cand.targetVersion, risk: cand.risk, vendorRaw: swRow.vendor });
+                await maybeAutoRemediate({ device: updated, agentHeartbeat: dev?.agent?.lastHeartbeat ?? null, tenantId, createdFindingId: frow.id, cveId: cand.cveId, pkgRaw: cand.pkg, targetVersionRaw: cand.targetVersion, risk: cand.risk, vendorRaw: swRow.vendor, policyCache: autoPolicyCache });
               }
             }
           } catch (e) {
@@ -1352,15 +1379,27 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
           }).catch(() => 0);
           const smallScan = seenCveIds.length < Math.max(10, openTrivyCount * 0.1) && openTrivyCount >= 50;
           if (seenCveIds.length > 0 && !smallScan) {
-            const openTrivyFindings: any[] = await prisma.finding.findMany({
-              where: {
-                deviceId: updated.id,
-                status: { in: ['open', 'triaged', 'remediation_approved', 'in_progress', 'failed'] },
-                evidenceKind: 'trivy',
-              },
-              select: { id: true, evidenceJson: true, vulnerability: { select: { cveId: true } } },
-              take: 6000,
-            });
+            // Paged (no 6000-row truncation): walk all open trivy findings.
+            const openTrivyFindings: any[] = [];
+            {
+              let skip = 0;
+              for (;;) {
+                const page: any[] = await prisma.finding.findMany({
+                  where: {
+                    deviceId: updated.id,
+                    status: { in: ['open', 'triaged', 'remediation_approved', 'in_progress', 'failed'] },
+                    evidenceKind: 'trivy',
+                  },
+                  select: { id: true, evidenceJson: true, vulnerability: { select: { cveId: true } } },
+                  take: 1000,
+                  skip,
+                  orderBy: { id: 'asc' },
+                });
+                openTrivyFindings.push(...page);
+                if (page.length < 1000) break;
+                skip += page.length;
+              }
+            }
             // Only rows whose CVE did NOT appear in this scan
             const toResolve = openTrivyFindings.filter((f: any) => !seenSet.has(f.vulnerability.cveId));
             if (toResolve.length) {
@@ -1419,15 +1458,27 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
           const isSqlite2 = isSqliteUrl();
           const trivyRan = trivySeen.size > 0 && (trivySeen.size >= Math.max(10, openTrivyCount * 0.1) || openTrivyCount < 50);
           if (swRows.length > 0 && (storedSw === 0 || swRows.length >= storedSw * 0.5)) {
-            const openCorr: any[] = await prisma.finding.findMany({
-              where: {
-                deviceId: updated.id,
-                status: { in: ['open', 'triaged', 'remediation_approved', 'in_progress', 'failed'] },
-                evidenceKind: 'correlation',
-              },
-              select: { id: true, evidenceJson: true, vulnerabilityId: true, vulnerability: { select: { cveId: true } } },
-              take: 6000,
-            });
+            // Paged (no 6000-row truncation): walk all open correlation findings.
+            const openCorr: any[] = [];
+            {
+              let skip = 0;
+              for (;;) {
+                const page: any[] = await prisma.finding.findMany({
+                  where: {
+                    deviceId: updated.id,
+                    status: { in: ['open', 'triaged', 'remediation_approved', 'in_progress', 'failed'] },
+                    evidenceKind: 'correlation',
+                  },
+                  select: { id: true, evidenceJson: true, vulnerabilityId: true, vulnerability: { select: { cveId: true } } },
+                  take: 1000,
+                  skip,
+                  orderBy: { id: 'asc' },
+                });
+                openCorr.push(...page);
+                if (page.length < 1000) break;
+                skip += page.length;
+              }
+            }
             const toResolve = openCorr.filter((f: any) => {
               if (trivyRan && !trivySeen.has(f.vulnerability.cveId)) return true; // trivy: not vulnerable
               return !matchedVulnIds.has(f.vulnerabilityId); // upstream compare: no longer matches

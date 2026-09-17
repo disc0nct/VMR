@@ -119,20 +119,26 @@ describe('F09 — vault + HSTS/CSP + rateLimit + mTLS pin', () => {
     expect(mod.userLimiter.keyPrefix).toBe('user');
     expect(mod.ipLimiter.keyPrefix).toBe('ip');
     // isRateLimited should block after 100 user requests
-    const fakeReq: any = { headers: {}, ip: '10.0.0.1', connection: {} };
-    // mock JWT sub via Authorization
-    const token = jwt.sign({ sub: 'u_test_rate' }, JWT_SECRET, { expiresIn: '1h' });
-    fakeReq.headers.authorization = `Bearer ${token}`;
+    // Post-auth contract (rateLimit getUserKey keys ONLY by verified req.user;
+    // decoding the unverified JWT here would let attackers mint arbitrary subs
+    // and shard the bucket — see middleware/rateLimit.ts). Pre-auth requests
+    // are keyed by IP alone via the ipLimiter.
+    const authedReq: any = { headers: {}, ip: '10.0.0.1', connection: {}, user: { id: 'u_test_rate', sub: 'u_test_rate' } };
     // consume 100
     for (let i = 0; i < 100; i++) {
-      const blocked = await mod.isRateLimited({ ...fakeReq, headers: { ...fakeReq.headers }, ip: `10.0.0.2-${i}` } as any);
+      const blocked = await mod.isRateLimited({ ...authedReq, headers: { ...authedReq.headers }, ip: `10.0.0.2-${i}` } as any);
       // ip different, but user same → after 100 user hits, next should be blocked
       // we check last iteration will be blocked after 100
       if (i === 99) expect(blocked).toBe(false); // 100th still ok? Actually isRateLimited consumes, so 101st should block
     }
     // 101st for same user should be blocked even with fresh IP
-    const blocked101 = await mod.isRateLimited({ headers: { authorization: `Bearer ${token}` }, ip: '10.0.0.99' } as any);
+    const blocked101 = await mod.isRateLimited({ headers: {}, ip: '10.0.0.99', user: { id: 'u_test_rate', sub: 'u_test_rate' } } as any);
     expect(blocked101).toBe(true);
+    // Pre-auth (no req.user): same token, no user bucket — proves unverified
+    // JWTs can no longer address the per-user limiter.
+    const token = jwt.sign({ sub: 'u_test_rate' }, JWT_SECRET, { expiresIn: '1h' });
+    const preAuth = await mod.isRateLimited({ headers: { authorization: `Bearer ${token}` }, ip: '10.0.0.100' } as any);
+    expect(preAuth).toBe(false);
   });
 
   it('mTLS pin verifies hex sha256 leaf Raw', async () => {

@@ -176,6 +176,10 @@ func TestPrecheckTargetPath(t *testing.T) {
 }
 
 func TestEffectiveFreeMb(t *testing.T) {
+	// Override honored ONLY behind the explicit opt-in gate (Fix 8: prod
+	// ignores dispatched freeDiskMb). Opt in here to cover the parsing.
+	allowPrecheckParamOverride = true
+	defer func() { allowPrecheckParamOverride = false }()
 	if got := effectiveFreeMb(1234, nil); got != 1234 {
 		t.Fatalf("no override must keep real value, got %d", got)
 	}

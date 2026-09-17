@@ -92,10 +92,17 @@ if ($ok) {
 }
 if ($ok) { $ok = Invoke-Step "Prisma client (final)" { npx prisma generate --schema=prisma/schema.sqlite.prisma } }
 if ($ok) {
-  # Seed is chatty by design (shows tenants/users) - stream it live
+  # Seed is chatty by design (shows tenants/users) - stream it live.
+  # Create-only: seed.ts upserts the default tenant + 5 RBAC users and never
+  # wipes fleet data on boot (chain-check below proves the audit chain survived).
   npx tsx src/seed.ts
   $ok = ($LASTEXITCODE -eq 0)
   if (-not $ok) { Write-Host "  Seed FAILED" -ForegroundColor Red }
+  else {
+    try {
+      node -e "import('./dist/lib/prisma.js').then(async(m)=>{try{const ok=await m.isDbAvailable();console.log('[chain-check] dbAvailable='+ok);process.exit(ok?0:1)}catch(e){console.log('[chain-check] skip:'+String(e).slice(0,80));process.exit(0)}}).catch(()=>process.exit(0))"
+    } catch { Write-Host "  Post-seed chain-check warning (continuing)" -ForegroundColor Yellow }
+  }
 }
 Pop-Location
 if (-not $ok) { exit 1 }

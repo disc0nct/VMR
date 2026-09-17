@@ -21,6 +21,12 @@ async function fixture(os = 'Linux') {
   let tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
   if (!tenant) tenant = await prisma.tenant.create({ data: { name: 'default' } as any });
   const dev: any = await prisma.device.create({ data: { id: 'dev_a_' + uid(), tenantId: tenant.id, hostname: 'auto-' + uid(), os, osVersion: os === 'Windows' ? '10.0.19045' : '22.04', arch: 'x64', criticality: 3, group: GROUP } as any });
+  // Precheck honesty (fix25): dispatch requires fresh agent-reported disk.
+  // Seed it so the worker reaches the window/mutex gates under test.
+  try {
+    const diskJson = JSON.stringify({ freeMb: 5000, at: new Date().toISOString() });
+    await prisma.agent.upsert({ where: { deviceId: dev.id }, update: { diskJson } as any, create: { deviceId: dev.id, version: 'test', status: 'online', lastHeartbeat: new Date(), diskJson } as any });
+  } catch {}
   return dev;
 }
 async function makeScheduledTask(dev: any, pkg: string) {
@@ -108,7 +114,8 @@ describe('auto-dispatch worker', () => {
     if (!(await isDbAvailable())) return;
     const dev = await fixture('Windows');
     try {
-      await prisma.agent.create({ data: { deviceId: dev.id, version: 'test', status: 'online', managersJson: JSON.stringify({ winget: false, choco: false, dism: false }) } as any });
+      const diskJson = JSON.stringify({ freeMb: 5000, at: new Date().toISOString() });
+      await prisma.agent.upsert({ where: { deviceId: dev.id }, update: { managersJson: JSON.stringify({ winget: false, choco: false, dism: false }), diskJson } as any, create: { deviceId: dev.id, version: 'test', status: 'online', managersJson: JSON.stringify({ winget: false, choco: false, dism: false }), diskJson } as any });
       const id = await makeScheduledTask(dev, 'autopkgc');
       const out = await autoDispatchScheduled(Date.now() + 120000);
       expect(out.failedTerminal).toBeGreaterThanOrEqual(1);

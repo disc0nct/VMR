@@ -153,12 +153,11 @@ export async function sweepBacklogAutoRem(now: number = Date.now()): Promise<Swe
   const polsByTenant = new Map<string, any>();
   let minThreshold = Number.POSITIVE_INFINITY;
   try {
-    const pols: any[] = await prisma.policy.findMany({ where: { type: 'auto_remediate', enabled: true }, orderBy: { updatedAt: 'desc' } });
-    for (const p of pols) {
-      const tid = String((p as any)?.tenantId || '');
-      if (!tid || polsByTenant.has(tid)) continue; // most-recent wins per tenant (override rule)
-      polsByTenant.set(tid, p);
-    }
+    // Per-tenant override feed (never a raw global policy.findMany here —
+    // see lib/policy.ts overridePoliciesByTenant; lock-tested).
+    const { overridePoliciesByTenant } = await import('../lib/policy.js');
+    const scoped = await overridePoliciesByTenant('auto_remediate');
+    for (const [tid, p] of scoped) polsByTenant.set(tid, p);
     if (!polsByTenant.size) return out;
     const parseCfg = (p: any) => { try { return typeof p.configJson === 'string' ? JSON.parse(p.configJson) : (p.configJson || {}); } catch { return {}; } };
     for (const p of polsByTenant.values()) {
@@ -168,7 +167,7 @@ export async function sweepBacklogAutoRem(now: number = Date.now()): Promise<Swe
   } catch { return out; }
   let rows: any[] = [];
   const whereBase: any = {
-    status: 'open',
+    status: { in: ['open', 'triaged'] },
     riskScore: { gte: Number.isFinite(minThreshold) ? minThreshold : 90 },
     evidenceKind: { in: ['correlation', 'trivy'] },
   };
@@ -186,6 +185,9 @@ export async function sweepBacklogAutoRem(now: number = Date.now()): Promise<Swe
     } catch { return out; }
   }
   sweepOffset += SWEEP_WINDOW;
+  // One policy-memo per sweep tick: every finding in this batch shares it
+  // (thousands of findings, one policy read per tenant).
+  const sweepPolicyCache = new Map<string, any | null>();
   for (const f of rows) {
     out.evaluated++;
     try {
@@ -254,7 +256,7 @@ export async function sweepBacklogAutoRem(now: number = Date.now()): Promise<Swe
         select: { id: true },
       });
       if (recent) continue;
-      await maybeAutoRemediate({ device: f.device, agentHeartbeat: f.device?.agent?.lastHeartbeat ?? null, tenantId: f.tenantId, createdFindingId: f.id, cveId, pkgRaw: pkg, targetVersionRaw: f.vulnerability?.fixedVersion, risk: Number(f.riskScore), vendorRaw: vendor });
+      await maybeAutoRemediate({ device: f.device, agentHeartbeat: f.device?.agent?.lastHeartbeat ?? null, tenantId: f.tenantId, createdFindingId: f.id, cveId, pkgRaw: pkg, targetVersionRaw: f.vulnerability?.fixedVersion, risk: Number(f.riskScore), vendorRaw: vendor, policyCache: sweepPolicyCache });
       const created: any = await prisma.remediationTask.findFirst({ where: { findingId: f.id, action: act }, select: { id: true, status: true } });
       if (created && (requireApproval ? created.status === 'pending_approval' : created.status === 'scheduled')) out.queued++;
     } catch { /* per-finding failures are covered by the trigger's own audit */ }

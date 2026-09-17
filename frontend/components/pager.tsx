@@ -12,7 +12,7 @@ type PagerProps = {
   onPageSize: (s: number) => void;
 };
 
-function pageWindow(page: number, totalPages: number): Array<number | "…"> {
+export function pageWindow(page: number, totalPages: number): Array<number | "…"> {
   if (totalPages <= 7) {
     return Array.from({ length: totalPages }, (_, i) => i + 1);
   }

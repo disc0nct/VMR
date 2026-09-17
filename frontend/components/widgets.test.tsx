@@ -82,4 +82,26 @@ describe("Task 8 — widgets F11 §22 dashboard hardening", () => {
     expect(txt).toContain("vermilion");
     expect(txt).toContain("var(--bg-surface)");
   });
+
+  // Fix #14: FindingStream empty state uses the shared EmptyState + retry.
+  it("FindingStream empty state uses EmptyState with an onRetry action", async () => {
+    const txt = widgets();
+    expect(txt).toMatch(/export function FindingStream\(\{ findings, onRemediate, onRetry/);
+    expect(txt).toMatch(/<EmptyState\b/);
+    expect(txt).toContain("onRetry");
+    // No bare plain-text empty card remains in FindingStream.
+    const start = txt.indexOf("export function FindingStream");
+    const block = txt.slice(start, txt.indexOf("export function RemediationKanban"));
+    expect(block).not.toContain("No findings yet — install an agent");
+  });
+
+  // Fix #15: chart no-data overlays are announced (role=status aria-live).
+  // Anchored on the exact overlay markup (the "No findings yet" copy also
+  // appears as an EmptyState title elsewhere — bare indexOf hits that).
+  it("chart no-data overlays carry role=status aria-live=polite", async () => {
+    const txt = widgets();
+    expect(txt).toMatch(/<div[^>]*role="status"[^>]*aria-live="polite"[^>]*><span[^>]*>No data — add a host to generate risk history<\/span><\/div>/);
+    expect(txt).toMatch(/<div[^>]*role="status"[^>]*aria-live="polite"[^>]*>No findings yet<\/div>/);
+    expect(txt).toMatch(/<div[^>]*role="status"[^>]*aria-live="polite"[^>]*>No hosts enrolled yet<\/div>/);
+  });
 });

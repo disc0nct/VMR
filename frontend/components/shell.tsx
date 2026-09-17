@@ -85,6 +85,17 @@ export function Shell({ children, active }: { children: React.ReactNode; active:
   const router = useRouter();
   const pathname = usePathname();
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  // Single-toggle breakpoint source (fix #18): the header toggle opens the
+  // drawer on mobile (<lg) and collapses the rail on desktop. Tracked via
+  // matchMedia so the label/expanded-state follow resizes, not just presses.
+  const [isMobile, setIsMobile] = useState(false);
+  useEffect(() => {
+    const mq = window.matchMedia("(max-width: 1023px)");
+    const upd = () => setIsMobile(mq.matches);
+    upd();
+    mq.addEventListener("change", upd);
+    return () => mq.removeEventListener("change", upd);
+  }, []);
   // Desktop collapse lives on <html data-sb="collapsed"> (+ pre-paint in
   // layout.tsx), NOT in React state — each page remounts <Shell>, so state
   // here would reset on every tab click (expand-then-collapse flicker).
@@ -193,6 +204,9 @@ export function Shell({ children, active }: { children: React.ReactNode; active:
                 id={item.href}
                 textValue={item.label}
                 data-slot="nav-item"
+                // aria-current (not class-only): screen readers announce the
+                // active route even though selectionMode is none (fix #16).
+                aria-current={isActive ? "page" : undefined}
                 className={`vmr-nav-row rounded-md py-[7px] text-[13px] ${isActive ? "nav-active text-[var(--text-sidebar-active)]" : "text-[var(--text-sidebar)]"}`}
               >
                 <span className="nav-item-inner flex items-center gap-2.5" title={collapsed ? item.label : undefined}>
@@ -222,6 +236,8 @@ export function Shell({ children, active }: { children: React.ReactNode; active:
                   id={item.href}
                   textValue={item.label}
                   data-slot="nav-item"
+                  // Same aria-current contract as the primary nav (fix #16).
+                  aria-current={isActive ? "page" : undefined}
                   className={`vmr-nav-row rounded-md py-[7px] text-[13px] ${isActive ? "nav-active text-[var(--text-sidebar-active)]" : "text-[var(--text-sidebar)]"}`}
                 >
                   <span className="nav-item-inner flex items-center gap-2.5" title={collapsed ? item.label : undefined}>
@@ -261,24 +277,27 @@ export function Shell({ children, active }: { children: React.ReactNode; active:
       <div className="flex-1 flex flex-col min-w-0">
         {/* TopBar */}
         <header className="h-14 shrink-0 bg-surface flex items-center gap-3 px-4 lg:px-6 z-10">
-          {/* Sidebar toggle — top-left corner of the shell, outside the
-              sidebar, on every page. Desktop: collapse/expand the rail.
-              Mobile: opens the drawer. */}
+          {/* Sidebar toggle — ONE control (fix #18, was two competing
+              buttons: a desktop collapse + a redundant lg:hidden "Menu").
+              Mobile (<lg): opens/closes the drawer. Desktop: collapses the
+              rail. Label is breakpoint-aware; aria-expanded has a single
+              target (drawer-open on mobile, rail-expanded on desktop).
+              suppressHydrationWarning: isMobile resolves post-mount (native
+              span wrapper — HeroUI Button props reject the flag). */}
+          <span suppressHydrationWarning className="inline-flex">
           <HeroButton
             isIconOnly
             variant="ghost"
             size="sm"
-            onPress={() => { if (window.innerWidth < 1024) setSidebarOpen(!sidebarOpen); else toggleCollapsed(); }}
-            aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
-            aria-expanded={!collapsed}
+            onPress={() => { if (isMobile) setSidebarOpen(!sidebarOpen); else toggleCollapsed(); }}
+            aria-label={isMobile ? (sidebarOpen ? "Close sidebar" : "Open sidebar") : (collapsed ? "Expand sidebar" : "Collapse sidebar")}
+            aria-expanded={isMobile ? sidebarOpen : !collapsed}
             className="text-text-secondary hover:text-text-primary"
           >
             <PanelLeftClose size={18} className="icon-when-expanded" />
             <PanelLeftOpen size={18} className="icon-when-collapsed" />
           </HeroButton>
-          <HeroButton isIconOnly variant="ghost" size="sm" className="lg:hidden" onPress={() => setSidebarOpen(!sidebarOpen)} aria-label="Menu" aria-expanded={sidebarOpen}>
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
-          </HeroButton>
+          </span>
           <div className="flex-1" />
           <ThemeToggle />
           <UserChip signingOut={signingOut} />

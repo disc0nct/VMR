@@ -26,6 +26,23 @@ async function pol(config: any) {
 }
 
 describe('scan_freq scheduler', () => {
+  it('sweeps EVERY same-tenant policy (multi-cron tenants keep all cadences)', async () => {
+    if (!(await isDbAvailable())) return;
+    const group = 'ft-sch-multi-' + uid();
+    const d = await dev(group, 4);
+    // A matches (crit>=1), B is NEWER but requires crit 9 (no match). A
+    // most-recent-wins collapse would sweep only B and schedule nothing.
+    const a = await pol({ group, cron: '* * * * *', timezone: 'UTC', durationHours: 1, criticality: 1 });
+    const b = await pol({ group, cron: '* * * * *', timezone: 'UTC', durationHours: 1, criticality: 9 });
+    // Force B strictly newer (same-ms updatedAt ties would make the
+    // collapse-order ambiguous and the test vacuous).
+    await prisma.policy.update({ where: { id: b.id }, data: { name: 'sched-test-newer-' + uid() } as any });
+    void a;
+    await scheduleScansByPolicy();
+    const mine: any = await prisma.scan.findMany({ where: { deviceId: d.id, policyId: { in: policyIds } } });
+    expect(mine.length).toBeGreaterThanOrEqual(1);
+  }, 20000);
+
   it('requests a scan for in-scope devices when the cron tick passed', async () => {
     if (!(await isDbAvailable())) return;
     const group = 'ft-sch-' + uid();

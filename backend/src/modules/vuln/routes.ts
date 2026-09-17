@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import jwt from 'jsonwebtoken';
 import { toErrorBody } from '../../lib/errors.js';
-import { computeRiskScore } from '../../lib/risk.js';
+import { findingRiskFor } from '../../lib/finding-risk.js';
 import { deriveFindingPackage } from '../../lib/finding-package.js';
 import { FINDING_OPERATOR_CLOSED } from '../../lib/statuses.js';
 import { currentTenantId } from '../../lib/tenant.js';
@@ -594,7 +594,9 @@ export async function triageFindingById(id: string, opts: { role: string | null;
         status: targetStatus,
         dismissedReason: ['dismissed', 'risk_accepted', 'false_positive'].includes(targetStatus) ? (dismissedReason || null) : null,
         lastSeen: new Date(),
-        evidenceJson: f.evidenceJson,
+        // Evidence unchanged here — do not rewrite evidenceJson verbatim
+        // (a verbatim rewrite without ...findingIndexFields risks index drift
+        // on sqlite/postgres duality; triage only moves status).
       } as any,
       include: { vulnerability: true, device: true },
     });
@@ -722,7 +724,11 @@ vulnRouter.post('/correlate', async (req, res) => {
     for (const s of valid) {
       for (const v of candidateVulns(index, s.name)) {
         if (!matchesVuln(v, s)) continue;
-        matches.push({ software: s, vulnerability: v, riskScore: computeRiskScore({ cvss: v.cvss, isKev: v.kev, criticality: 3 }) });
+        // Canonical risk (includes EPSS exploit-maturity term) with a neutral
+        // preview device (criticality 3, no EOL uplift) — never the raw
+        // computeRiskScore which drops EPSS and drifts from stored rows.
+        const { riskScore } = findingRiskFor(v, { criticality: 3 });
+        matches.push({ software: s, vulnerability: v, riskScore });
       }
     }
     return matches;

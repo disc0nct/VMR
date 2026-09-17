@@ -75,6 +75,18 @@ func postureGrade(score int) string {
 	}
 }
 
+// validatePostureScore is the SHARED 0-100 guard for every auditor path
+// (Lynis hardening_index, Apotrope score): the backend rejects out-of-range
+// scores (400/500) and Apotrope's own scale is unverified, so an
+// out-of-range score is rejected outright instead of being graded/pushed.
+// Callers must invoke it BEFORE grade/push.
+func validatePostureScore(tool string, score int) error {
+	if score < 0 || score > 100 {
+		return fmt.Errorf("%s score %d out of 0-100 range - ungraded, report rejected", tool, score)
+	}
+	return nil
+}
+
 // postureMetaPath tracks which mirrored artifact sha was last provisioned so
 // a version bump on the server mirror re-provisions (trivy-db-meta pattern).
 func postureProvisionedPath(cfg Config) string {
@@ -226,7 +238,7 @@ func writePostureProvisioned(cfg Config, key, sha string) {
 	}
 	m[key] = sha
 	if b, err := json.Marshal(m); err == nil {
-		_ = os.WriteFile(postureProvisionedPath(cfg), b, 0600)
+		_ = writeFileAtomic(postureProvisionedPath(cfg), b, 0600)
 	}
 }
 
@@ -260,8 +272,9 @@ func windowsBuildNumber() int {
 
 // parseLynisReport parses a lynis-report.dat (ground-truth format, live
 // Lubuntu 3.1.7): key=value header lines plus warning[]=/suggestion[]= pipe
-// rows "TESTID|description|solution|-|". Pure helper, unit-tested.
-func parseLynisReport(dat string) (report postureReport, findings []postureFinding) {
+// rows "TESTID|description|solution|-|". Rejects out-of-range
+// hardening_index values via the shared validator (never grade/push them).
+func parseLynisReport(dat string) (report postureReport, findings []postureFinding, rerr error) {
 	report.Tool = "lynis"
 	seen := map[string]bool{}
 	for _, raw := range strings.Split(dat, "\n") {
@@ -319,11 +332,14 @@ func parseLynisReport(dat string) (report postureReport, findings []postureFindi
 			}
 		}
 	}
+	if err := validatePostureScore("lynis", report.Score); err != nil {
+		return postureReport{Tool: "lynis"}, nil, err
+	}
 	report.Grade = postureGrade(report.Score)
 	report.Failed = countFindings(findings, "fail")
 	report.Warned = countFindings(findings, "warn")
 	sort.Slice(findings, func(i, j int) bool { return findings[i].CheckID < findings[j].CheckID })
-	return report, findings
+	return report, findings, nil
 }
 
 // parseLynisScreenTotal extracts "Tests performed: N" from the audit screen
@@ -363,8 +379,9 @@ func parseApotropeJSON(data string) (postureReport, []postureFinding, error) {
 	report := postureReport{Tool: "apotrope"}
 	var parsed apotropeJSON
 	if err := json.Unmarshal([]byte(data), &parsed); err != nil {
-		log.Printf("Posture tools: apotrope JSON parse failed: %v", err)
-		return report, nil, nil
+		// Surface the parse error: swallowing it as (report, nil, nil) let
+		// an empty ungraded report flow toward grade/push silently.
+		return postureReport{Tool: "apotrope"}, nil, fmt.Errorf("apotrope JSON parse failed: %w", err)
 	}
 	if parsed.Score != nil {
 		report.Score = *parsed.Score
@@ -375,8 +392,8 @@ func parseApotropeJSON(data string) (postureReport, []postureFinding, error) {
 	// then an out-of-range score is rejected outright instead of being graded
 	// F wrongly. Note the backend independently derives grade from score, so
 	// the grade carried here is advisory only.
-	if report.Score < 0 || report.Score > 100 {
-		return postureReport{Tool: "apotrope"}, nil, fmt.Errorf("apotrope score %d out of 0-100 range - ungraded, report rejected", report.Score)
+	if err := validatePostureScore("apotrope", report.Score); err != nil {
+		return postureReport{Tool: "apotrope"}, nil, err
 	}
 	report.Grade = strings.ToUpper(strings.TrimSpace(parsed.Grade))
 	if report.Grade == "" {
@@ -505,7 +522,7 @@ func writePostureLastAudit(cfg Config, tool, version, at string, queued bool) {
 	if err != nil {
 		return
 	}
-	_ = os.WriteFile(postureLastAuditPath(cfg), b, 0600)
+	_ = writeFileAtomic(postureLastAuditPath(cfg), b, 0600)
 }
 
 // readPostureLastAudit returns the persisted (tool, version, at, queued).
@@ -521,6 +538,21 @@ func readPostureLastAudit(cfg Config) (tool, version, at string, queued bool) {
 		return "", "", "", false
 	}
 	return strings.TrimSpace(rec.Tool), strings.TrimSpace(rec.Version), strings.TrimSpace(rec.At), rec.Queued
+}
+
+// posturePushShouldQueue is the posture-report retry policy (pure,
+// unit-tested): queue ONLY transport failures (err != nil / no response),
+// 5xx, and 429. Any 4xx is poison — the server parsed the report and refused
+// it, so replaying would loop a doomed payload forever; fail fast instead.
+// 2xx never queues (defensive: callers only consult this on failure).
+func posturePushShouldQueue(pushErr error, status int) bool {
+	if pushErr != nil || status == 0 {
+		return true
+	}
+	if status == 429 || status >= 500 {
+		return true
+	}
+	return false
 }
 
 // runPostureAuditAndPush provisions the platform-appropriate auditor, runs
@@ -578,12 +610,24 @@ func runPostureAuditAndPush(cfg Config, deviceID string) (string, int) {
 	}
 	path := fmt.Sprintf("/api/v1/agents/%s/posture", deviceID)
 	resp, err := tryPostBulk(cfg, path, b)
-	if err != nil || resp == nil || resp.StatusCode >= 300 {
-		status := 0
-		if resp != nil {
-			status = resp.StatusCode
-			_ = resp.Body.Close()
-		}
+	status := 0
+	if resp != nil {
+		status = resp.StatusCode
+		_ = resp.Body.Close()
+	}
+	if err == nil && status < 300 {
+		writePostureLastAudit(cfg, report.Tool, report.ToolVersion, report.AuditedAt, false)
+		return fmt.Sprintf("posture audit completed: score %d (%s), %d failed, %d warnings (%s %s) - report pushed to the platform",
+			report.Score, report.Grade, report.Failed, report.Warned, report.Tool, report.ToolVersion), 0
+	}
+	if !posturePushShouldQueue(err, status) {
+		// Fail fast on 4xx: the platform refused the report and will never
+		// accept a replay — queueing it would wedge the offline queue behind
+		// poison. Freshness is NOT recorded (nothing is stored anywhere).
+		log.Printf("posture audit: platform rejected report (status %d) - not queued (fail fast)", status)
+		return fmt.Sprintf("posture audit completed (score %d %s) but the platform rejected it (status %d) - not queued", report.Score, report.Grade, status), 1
+	}
+	{
 		// Persist last-audit ONLY when the report is safely stored. An
 		// enqueue failure (e.g. full disk) means the report exists nowhere:
 		// writing freshness then would lie to the heartbeat consumer.
@@ -597,12 +641,6 @@ func runPostureAuditAndPush(cfg Config, deviceID string) (string, int) {
 		// until the queue drains.
 		return fmt.Sprintf("posture audit completed (score %d %s) but the platform push failed (status %d) - report queued for retry", report.Score, report.Grade, status), 1
 	}
-	if resp != nil {
-		_ = resp.Body.Close()
-	}
-	writePostureLastAudit(cfg, report.Tool, report.ToolVersion, report.AuditedAt, false)
-	return fmt.Sprintf("posture audit completed: score %d (%s), %d failed, %d warnings (%s %s) - report pushed to the platform",
-		report.Score, report.Grade, report.Failed, report.Warned, report.Tool, report.ToolVersion), 0
 }
 
 func runLynisAudit(cfg Config) (postureReport, []postureFinding, error) {
@@ -622,7 +660,10 @@ func runLynisAudit(cfg Config) (postureReport, []postureFinding, error) {
 	if err != nil {
 		return postureReport{}, nil, fmt.Errorf("lynis report unreadable: %v", err)
 	}
-	report, findings := parseLynisReport(string(dat))
+	report, findings, perr := parseLynisReport(string(dat))
+	if perr != nil {
+		return postureReport{}, nil, perr
+	}
 	if report.Score == 0 && len(findings) == 0 {
 		return postureReport{}, nil, fmt.Errorf("lynis report empty/unparseable")
 	}

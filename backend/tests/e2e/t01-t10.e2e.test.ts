@@ -173,6 +173,9 @@ describe("T01-T10 E2E — PFE Gap Closure", () => {
   const WIN_HOST = `win-vuln-e2e-${Date.now().toString(36).slice(-4)}`;
 
   beforeAll(async () => {
+    // Dual DB/memory fallback masks divergence: fail fast with a clear
+    // message when the isolated test DB is unavailable (memory mode).
+    expect(await isDbAvailable(), 'E2E gate requires DB: isolated test.db unavailable (memory fallback masks divergence) — ensure backend/prisma/test.db exists via global-setup').toBe(true);
     // Seed vulnerable vulns (CVE-2099-00463 KEV 9.8, fixed 3.0.14, alias openssl)
     vuln4603 = await ensureVuln("CVE-2099-00463", {
       cvss: 9.8,

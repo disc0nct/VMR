@@ -39,6 +39,12 @@ export async function auditScope(req: any): Promise<{ where: any; tenantFiltered
 // Fallback in-memory chain when DB not available — real chain is in Prisma (sqlite file:./dev.db or postgres)
 let chain: any[] = [];
 let prevHash = 'genesis';
+// Drop counter: capArray evicts oldest rows in memory-only mode; the count is
+// surfaced via verify responses (chainScope 'fallback-truncated') so callers
+// never mistake a truncated window for a full chain.
+let fallbackDropped = 0;
+export function getAuditFallbackDropped(): number { return fallbackDropped; }
+export function __resetAuditFallbackForTests(): void { chain = []; prevHash = 'genesis'; fallbackDropped = 0; }
 
 // Canonical payload used BOTH when appending and verifying — any mismatch = tamper
 function chainPayload(e: any, prev: string): string {
@@ -50,23 +56,42 @@ function chainPayload(e: any, prev: string): string {
   });
 }
 
-// One-time migration: rehash the entire stored chain into the CURRENT canonical form.
-// Legacy rows were hashed with undefined-vs-null key inconsistencies; rehashing makes
-// the stored chain verifiable forever after. Append-only + monotonic timestamps keep
-// the chain tamper-evident; this migration is logged as an audit operation.
+// Append-only chain (v2): stored rows are NEVER rewritten. Legacy rows hashed
+// with undefined-vs-null inconsistencies stay byte-identical on disk; the
+// verifier tolerates them via the legacy payload variants (see
+// chainPayloadVariants/eventMatches — a legacy match counts toward the
+// `legacyTolerated` total surfaced by GET /verify, never silent), and the
+// one-time migration below ONLY fills rows whose hash columns are NULL/'temp'
+// (never updates an existing hash/prevHash). Chain version is tracked out-of-band in
+// PlatformSetting `audit_chain_version` (= '2' after migration); new appends
+// are v2-canonical by construction (see chainPayload). This keeps history
+// tamper-evident: a rewrite would break every downstream link.
 // One-time guard: a PlatformSetting marker row ensures history is never re-rewritten
 // on every boot — after the first successful pass the flag short-circuits.
 const LEGACY_MIGRATION_FLAG = 'audit_legacy_migration_done';
+export const AUDIT_CHAIN_VERSION = '2';
+const CHAIN_VERSION_KEY = 'audit_chain_version';
 async function migrateLegacyChain(): Promise<void> {
   try {
     const flag: any = await (prisma as any).platformSetting.findUnique({ where: { key: LEGACY_MIGRATION_FLAG } }).catch(() => null);
     if (flag) return;
   } catch {}
-  const rows: any[] = await prisma.auditEvent.findMany({ orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] });
+  let rows: any[] = [];
+  try {
+    rows = await prisma.auditEvent.findMany({ orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] });
+  } catch { return; }
   let prev = 'genesis';
-  let fixed = 0;
+  let filled = 0;
   for (const e of rows) {
-    const createdAt = e.createdAt.toISOString ? e.createdAt.toISOString() : String(e.createdAt);
+    const needsFill = e.hashChain == null || e.hashChain === 'temp' || e.prevHash == null;
+    const createdAt = e.createdAt?.toISOString ? e.createdAt.toISOString() : String(e.createdAt);
+    if (!needsFill) {
+      // Preserve original: advance the link using the STORED hash (do not
+      // recompute/compare, never update). A legacy mismatch stays as-is;
+      // verification reports it honestly instead of rewriting history.
+      prev = e.hashChain || prev;
+      continue;
+    }
     const hashEvent = {
       id: e.id, tenantId: e.tenantId, actorId: e.actorId, action: e.action,
       targetType: e.targetType, targetId: e.targetId || null,
@@ -74,30 +99,48 @@ async function migrateLegacyChain(): Promise<void> {
       createdAt, prevHash: prev,
     };
     const expected = crypto.createHash('sha256').update(chainPayload(hashEvent, prev)).digest('hex');
-    if (e.hashChain !== expected) {
-      await prisma.auditEvent.update({ where: { id: e.id }, data: { hashChain: expected, prevHash: prev } }).catch(() => {});
-      fixed++;
-    }
+    await prisma.auditEvent.update({ where: { id: e.id }, data: { hashChain: expected, prevHash: prev } }).catch(() => {});
+    filled++;
     prev = expected;
   }
-  if (fixed > 0) console.log(`[audit] migrated ${fixed} legacy chain row(s) to canonical hash format`);
+  if (filled > 0) console.log(`[audit] filled ${filled} NULL-hash chain row(s) (existing hashes preserved, append-only v${AUDIT_CHAIN_VERSION})`);
   try {
     await (prisma as any).platformSetting.upsert({
       where: { key: LEGACY_MIGRATION_FLAG },
       update: { value: 'true' },
       create: { key: LEGACY_MIGRATION_FLAG, value: 'true' },
     }).catch(() => {});
+    await (prisma as any).platformSetting.upsert({
+      where: { key: CHAIN_VERSION_KEY },
+      update: { value: AUDIT_CHAIN_VERSION },
+      create: { key: CHAIN_VERSION_KEY, value: AUDIT_CHAIN_VERSION },
+    }).catch(() => {});
   } catch {}
 }
 
-function appendMemory(event: any) {
+// In-process mutex for the memory fallback: parallel ingest batches
+// (Promise.all across devices) can otherwise interleave appendMemory's
+// read-prev/compute/push and fork prevHash during a DB outage. DB appends
+// are already serialized (appendDb queue + transaction); this closes the
+// same hole for outage-mode memory appends. FIFO chain, uncontended cost is
+// one microtask; callers already await appendAudit.
+let memQueue: Promise<void> = Promise.resolve();
+function appendMemory(event: any): Promise<any> {
+  const run = memQueue.then(() => appendMemoryInner(event));
+  memQueue = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+function appendMemoryInner(event: any) {
   const hash = crypto.createHash('sha256').update(chainPayload(event, prevHash)).digest('hex');
-  const entry = { ...event, prevHash, hashChain: hash };
+  const entry = { ...event, prevHash, hashChain: hash, chainVersion: AUDIT_CHAIN_VERSION };
   prevHash = hash;
   chain.push(entry);
   // Cap the fallback chain (oldest dropped) — memory-only mode must stay bounded
   // on long DB outages; the DB hash chain remains the authoritative record.
+  const before = chain.length;
   capArray(chain);
+  if (chain.length < before) fallbackDropped += (before - chain.length);
   return entry;
 }
 // Serialize DB appends: read-prev + insert happens inside a transaction so SQLite's
@@ -231,7 +274,6 @@ export async function getAuditChain() {
   }
   return chain;
 }
-export { verifyChain };
 
 // Run the legacy-chain migration at most once per process (and serialize concurrent callers)
 function ensureMigration(): Promise<void> {
@@ -255,7 +297,7 @@ if (process.env.NODE_ENV !== 'production' && chain.length === 0) {
 // routes (any authenticated role via the global GET guard, no extra gate).
 // Returns { chainValid, valid (alias), events, checkedAt }.
 auditRouter.get('/verify', async (req, res) => {
-  const data = await withDb(async () => {
+  const data = await withDb<any>(async () => {
     // The hash chain is append-only and links across tenants, so validity is
     // a GLOBAL structural property (a per-tenant slice cannot be verified
     // honestly). Bodies never leave this endpoint — only the verdict plus a
@@ -268,12 +310,12 @@ auditRouter.get('/verify', async (req, res) => {
       afterJson: parseJsonField(e.afterJson),
       createdAt: e.createdAt.toISOString ? e.createdAt.toISOString() : String(e.createdAt),
     }));
-    const chainValid = verifyChain(mapped);
+    const chainValid = verifyChainDetailed(mapped);
     const scoped = await prisma.auditEvent.count({ where: scope.where }).catch(() => mapped.length);
-    return { chainValid, valid: chainValid, events: scoped, checkedAt: new Date().toISOString() };
+    return { chainValid: chainValid.valid, valid: chainValid.valid, legacyTolerated: chainValid.legacyTolerated, events: scoped, checkedAt: new Date().toISOString(), chainVersion: AUDIT_CHAIN_VERSION, chainScope: 'db' };
   }, async () => {
-    const chainValid = verifyChain(chain);
-    return { chainValid, valid: chainValid, events: chain.length, checkedAt: new Date().toISOString() };
+    const chainValid = fallbackDropped > 0 ? null : verifyChain(chain);
+    return { chainValid, valid: chainValid, events: chain.length, checkedAt: new Date().toISOString(), chainVersion: AUDIT_CHAIN_VERSION, chainScope: fallbackDropped > 0 ? 'fallback-truncated' : 'fallback', fallbackDropped };
   });
   res.json(data);
 });
@@ -355,9 +397,10 @@ auditRouter.get('/', async (req, res) => {
     const total = filtered.length;
     const rawPage = filtered.slice(offset, offset + limit);
     const isFiltered = !!(action || targetType);
-    const chainValid = (isFiltered || scope.tenantFiltered) ? null : verifyChainWindow(rawPage);
+    const truncated = fallbackDropped > 0;
+    const chainValid = (isFiltered || scope.tenantFiltered || truncated) ? null : verifyChainWindow(rawPage);
     const page = rawPage.map(enrichAuditEvent);
-    return { events: page, total, limit, offset, chainValid, chainScope: isFiltered ? 'filtered' : scope.tenantFiltered ? 'tenant-filtered' : 'window', source: 'fallback' };
+    return { events: page, total, limit, offset, chainValid, chainScope: truncated ? 'fallback-truncated' : isFiltered ? 'filtered' : scope.tenantFiltered ? 'tenant-filtered' : 'window', source: 'fallback', ...(truncated ? { fallbackDropped } : {}) };
   });
   res.json(data);
 });
@@ -365,22 +408,83 @@ auditRouter.get('/', async (req, res) => {
 /**
  * Real hash-chain verification: recomputes sha256(prevHash || event-json) for every
  * event in chronological order and compares against stored hashChain.
- * Returns false on ANY mismatch (tamper detection).
+ * Version-aware: v2-canonical payload first; on mismatch, a legacy variant
+ * (explicit null-fill for scalar fields — pre-v2 appends hashed with
+ * undefined-vs-null inconsistencies) is tried before declaring tamper. Returns
+ * false ONLY when no known payload shape reproduces the stored hash (genuine
+ * content tamper or link break).
  */
-function verifyChain(events: any[]): boolean {
-  if (!events.length) return true;
+function eventMatches(e: any, prev: string): 'canonical' | 'legacy' | null {
+  const [canonical, ...alts] = chainPayloadVariants(e, prev);
+  const h = crypto.createHash('sha256').update(canonical).digest('hex');
+  if (h === e.hashChain) return 'canonical';
+  for (const alt of alts) {
+    const lh = crypto.createHash('sha256').update(alt).digest('hex');
+    if (lh === e.hashChain) return 'legacy';
+  }
+  return null;
+}
+
+// Legacy payload shapes: pre-v2 appends hashed with undefined-vs-null
+// inconsistencies (e.g. `targetId: event.targetId` with NO `|| null` —
+// JSON.stringify DROPS undefined keys, so the stored hash covers a payload
+// without the key, while the row reads back with targetId NULL). Trying the
+// alternate shapes reproduces the original bytes without rewriting history.
+// A genuine content tamper matches NO shape (content differs in all of them).
+function chainPayloadVariants(e: any, prev: string): string[] {
+  const canonical = chainPayload(e, prev);
+  const fill = (v: any) => (v ?? null);
+  const filled = JSON.stringify({
+    id: fill(e.id), tenantId: fill(e.tenantId), actorId: fill(e.actorId), action: fill(e.action),
+    targetType: fill(e.targetType), targetId: fill(e.targetId),
+    beforeJson: e.beforeJson ?? null, afterJson: e.afterJson ?? null,
+    createdAt: e.createdAt, prevHash: prev,
+  });
+  // Drop-variant: omit null/undefined scalar IDENTITY keys (legacy
+  // undefined-drop). beforeJson/afterJson stay as-is (null-included):
+  // appends have always null-filled those, only targetId-style scalars were
+  // historically unguarded — dropping a null beforeJson would reproduce a
+  // shape no writer ever produced and risk false-accepting tamper-adjacent
+  // rows, so it is deliberately NOT tried.
+  const dropped: any = {
+    id: e.id, tenantId: e.tenantId, actorId: e.actorId, action: e.action,
+    targetType: e.targetType, targetId: e.targetId,
+    beforeJson: e.beforeJson ?? null, afterJson: e.afterJson ?? null,
+    createdAt: e.createdAt, prevHash: prev,
+  };
+  for (const k of ['id', 'tenantId', 'actorId', 'action', 'targetType', 'targetId']) {
+    if (dropped[k] == null) delete dropped[k];
+  }
+  return [canonical, JSON.stringify(dropped), filled];
+}
+
+function sortedChain(events: any[]): any[] {
   // Same deterministic order as the append path: createdAt asc, id asc tie-break
-  const sorted = [...events].sort((a, b) => {
+  return [...events].sort((a, b) => {
     const d = new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
     return d !== 0 ? d : String(a.id).localeCompare(String(b.id));
   });
+}
+
+// Detailed verdict: valid + how many rows only matched the legacy shape.
+// legacyTolerated > 0 means "intact, but N pre-v2 rows" — never a rewrite,
+// never silent: the count is surfaced by GET /verify.
+export function verifyChainDetailed(events: any[]): { valid: boolean; legacyTolerated: number } {
+  if (!events.length) return { valid: true, legacyTolerated: 0 };
+  const sorted = sortedChain(events);
   let prev = 'genesis';
+  let legacyTolerated = 0;
   for (const e of sorted) {
-    const h = crypto.createHash('sha256').update(chainPayload(e, prev)).digest('hex');
-    if (h !== e.hashChain) return false;
+    const m = eventMatches(e, prev);
+    if (!m) return { valid: false, legacyTolerated };
+    if (m === 'legacy') legacyTolerated++;
     prev = e.hashChain;
   }
-  return true;
+  return { valid: true, legacyTolerated };
+}
+
+export function verifyChain(events: any[]): boolean {
+  return verifyChainDetailed(events).valid;
 }
 
 /**
@@ -402,8 +506,9 @@ function verifyChainWindow(events: any[]): boolean {
   });
   let prev: string = sorted[0].prevHash || 'genesis';
   for (const e of sorted) {
-    const h = crypto.createHash('sha256').update(chainPayload(e, prev)).digest('hex');
-    if (h !== e.hashChain) return false;
+    // Tolerant like the full-chain verifier: pre-v2 rows match the legacy
+    // shape instead of failing the window as false tamper.
+    if (!eventMatches(e, prev)) return false;
     prev = e.hashChain;
   }
   return true;

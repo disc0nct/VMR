@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Shell, PageHeader, Content } from "../components/shell";
 import { Alert, Button, Card, Chip, ScrollShadow, Skeleton, Spinner, Table, Tooltip } from "@heroui/react";
-import { EmptyState, Meter, RefreshButton, Segments, riskColor } from "../components/ui";
+import { EmptyState, Meter, RefreshButton, Segments, riskColor, Button as UiButton } from "../components/ui";
 import { RiskBurndown, KevCountdown, RemediationKanban, EvidenceDiff, SeverityMix, OsMix, EolPosture } from "../components/widgets";
 import { EnrollWizard } from "../components/enroll-wizard";
 import { humanAction, humanStatus, timeAgo, prettyOs } from "../components/format";
@@ -103,12 +103,14 @@ function DeviceStatusStrip({ devices, loading }: { devices: any[]; loading: bool
 }
 
 function ErrorState({ message, onRetry }: { message: string; onRetry: () => void }) {
+  // Shared ui Button (variant secondary = HeroUI outline): no raw HeroUI
+  // Button bypass on this page (fix #22).
   return (
     <Alert status="danger" className="flex-col items-center gap-2 py-5 text-center">
       <Alert.Indicator />
       <Alert.Content className="flex flex-col items-center text-center">
         <Alert.Description className="mono text-xs">{message}</Alert.Description>
-        <div className="pt-2"><HButton variant="outline" size="sm" onPress={onRetry}><RotateCcw size={14} className="shrink-0" />Retry</HButton></div>
+        <div className="pt-2"><UiButton variant="secondary" onPress={onRetry}><RotateCcw size={14} className="shrink-0" />Retry</UiButton></div>
       </Alert.Content>
     </Alert>
   );

@@ -835,6 +835,7 @@ export default function DevicePage() {
           <div className="mt-2 flex items-center gap-3 flex-wrap">
             {d.lifecycle?.exception ? (
               <span className="inline-flex items-center gap-2">
+                {/* color="accent": valid HeroUI v3 Chip color → brand --accent (globals.css). */}
                 <Chip color="accent" variant="soft" size="sm">{exceptionStateLabel(d.lifecycle.exception.state)}</Chip>
                 <span className="text-xs text-text-secondary">
                   An approved exception keeps this host exempt from EOL SLA rules for {d.lifecycle.exception.daysLeft} more days (until {fmtDateTime(d.lifecycle.exception.expiresAt)}).

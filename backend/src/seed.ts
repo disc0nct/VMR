@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import { prisma, isDbAvailable } from './lib/prisma.js';
+import { findingIndexFields } from './lib/finding-index.js';
 import bcrypt from 'bcryptjs';
 
 async function seed() {
@@ -17,6 +18,7 @@ async function seed() {
     update: {},
     create: { name: 'default' },
   });
+  try { const { invalidateTenantCache } = await import('./lib/tenant.js'); invalidateTenantCache(); } catch {}
   console.log(`[seed] tenant ${tenant.id} (${tenant.name})`);
 
   const users = [
@@ -165,6 +167,7 @@ async function seed() {
           status: f.status,
           riskScore: risk,
           evidenceJson: isSqlite ? JSON.stringify(f.evidence) : f.evidence,
+          ...findingIndexFields(f.evidence),
           slaDue,
         } as any,
       });

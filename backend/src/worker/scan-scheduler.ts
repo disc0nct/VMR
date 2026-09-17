@@ -78,15 +78,22 @@ export function prevCronOccurrence(cron: string, timezone: string, now: Date): D
   return null;
 }
 
-export interface ScanSchedOutcome { policies: number; requested: number; skippedInflight: number }
+export interface ScanSchedOutcome { policies: number; requested: number; skippedInflight: number; scopeNote?: string }
 
 export async function scheduleScansByPolicy(now: Date = new Date()): Promise<ScanSchedOutcome> {
-  const out: ScanSchedOutcome = { policies: 0, requested: 0, skippedInflight: 0 };
+  const out: ScanSchedOutcome = { policies: 0, requested: 0, skippedInflight: 0, scopeNote: 'scan_freq policies are per-tenant (override); platform-default scan_frequency_hours covers `default` tenant only' };
   const policyCovered = new Set<string>();
   if (!(await isDbAvailable())) return out;
   let pols: any[] = [];
   try {
-    pols = await prisma.policy.findMany({ where: { type: 'scan_freq', enabled: true } });
+    // FULL per-tenant feed (never a raw global policy.findMany here — see
+    // lib/policy.ts policiesByTenant; lock-tested). Every enabled scan_freq
+    // policy sweeps: a tenant with two crons (daily-critical + weekly-full)
+    // gets both cadences. Each policy only pulls its OWN tenant's devices
+    // (where-clause below), so the global-shaped feed cannot leak across
+    // tenants; policyCovered dedups devices swept twice.
+    const { policiesByTenant } = await import('../lib/policy.js');
+    for (const [, plist] of await policiesByTenant('scan_freq')) pols.push(...plist);
   } catch { return out; }
   for (const p of pols) {
     out.policies++;
@@ -99,12 +106,25 @@ export async function scheduleScansByPolicy(now: Date = new Date()): Promise<Sca
     const group = String(cfg.group || '*');
     let devices: any[] = [];
     try {
-      devices = await prisma.device.findMany({
-        // R6-4: a tenant's scan policy must only pull that tenant's devices.
-        where: { ...(group === '*' ? {} : { group }), criticality: { gte: minCrit }, ...(p.tenantId ? { tenantId: String(p.tenantId) } : {}) },
-        select: { id: true, hostname: true, group: true },
-        take: 500,
-      });
+      // Paged (no 500-row drop): walk all in-scope devices in stalest-first
+      // order so hosts 501+ are still scheduled.
+      const where: any = { ...(group === '*' ? {} : { group }), criticality: { gte: minCrit }, ...(p.tenantId ? { tenantId: String(p.tenantId) } : {}) };
+      let skip = 0;
+      for (;;) {
+        const page: any[] = await prisma.device.findMany({
+          // R6-4: a tenant's scan policy must only pull that tenant's devices.
+          where,
+          select: { id: true, hostname: true, group: true },
+          // Stalest-first with id tiebreak: stable pages (see epss-refresh
+          // note on periodic self-heal for offset shifts).
+          orderBy: [{ lastSeen: 'asc' }, { id: 'asc' }],
+          take: 500,
+          skip,
+        });
+        devices.push(...page);
+        if (page.length < 500) break;
+        skip += page.length;
+      }
     } catch { continue; }
     for (const d of devices) policyCovered.add(d.id);
     for (const d of devices) {
@@ -140,15 +160,26 @@ export async function scheduleScansByPolicy(now: Date = new Date()): Promise<Sca
       // out across every tenant on the platform.
       const dflt: any = await prisma.tenant.findFirst({ where: { name: 'default' }, select: { id: true } }).catch(() => null);
       if (!dflt?.id) return out;
-      const devs: any[] = await prisma.device.findMany({
-        where: { tenantId: dflt.id, ...(g === '*' || g.toLowerCase() === 'all' ? {} : { group: g }) },
-        select: { id: true, hostname: true },
-        // Deterministic stalest-first order (no ORDER BY = arbitrary 500 on
-        // pg): the least-recently-seen hosts get covered first, and the
-        // 500-row cap is a documented bound, not a silent lottery.
-        orderBy: { lastSeen: 'asc' },
-        take: 500,
-      });
+      // Paged (no 500-row drop): walk the whole default-tenant scope.
+      const devs: any[] = [];
+      {
+        const where: any = { tenantId: dflt.id, ...(g === '*' || g.toLowerCase() === 'all' ? {} : { group: g }) };
+        let skip = 0;
+        for (;;) {
+          const page: any[] = await prisma.device.findMany({
+            where,
+            select: { id: true, hostname: true },
+            // Deterministic stalest-first order (no ORDER BY = arbitrary 500 on
+            // pg): the least-recently-seen hosts get covered first.
+            orderBy: { lastSeen: 'asc' },
+            take: 500,
+            skip,
+          });
+          devs.push(...page);
+          if (page.length < 500) break;
+          skip += page.length;
+        }
+      }
       for (const d of devs) {
         if (policyCovered.has(d.id)) continue;
         try {

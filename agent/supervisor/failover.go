@@ -18,11 +18,13 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -66,18 +68,21 @@ func normBase(s string) string {
 	return strings.TrimRight(strings.TrimSpace(s), "/")
 }
 
-// effectiveServers returns the ordered, deduped candidate list:
-// explicit serverUrls first (installer-baked order), then serverUrl.
+// effectiveServers returns the ordered, deduped, VALIDATED candidate list:
+// explicit serverUrls first (installer-baked order), then serverUrl. Every
+// entry must pass validateServerURL — a rogue config line or an old file://
+// leftover must never enter the rotation pool (same bar as server-advertised
+// URLs in merge).
 func effectiveServers(cfg Config) []string {
 	seen := map[string]bool{}
 	out := []string{}
 	for _, s := range cfg.ServerURLs {
-		if s = normBase(s); s != "" && !seen[s] {
+		if s = normBase(s); s != "" && !seen[s] && validateServerURL(s) {
 			seen[s] = true
 			out = append(out, s)
 		}
 	}
-	if s := normBase(cfg.ServerURL); s != "" && !seen[s] {
+	if s := normBase(cfg.ServerURL); s != "" && !seen[s] && validateServerURL(s) {
 		seen[s] = true
 		out = append(out, s)
 	}
@@ -196,6 +201,67 @@ func (p *serverPool) snapshot() []string {
 	return out
 }
 
+// serverURLsKeyRe matches the "serverUrls" array in place. The string
+// pattern is escape-aware so IPv6 literals like http://[::1]:3001 (which
+// contain ']') never truncate the match.
+var serverURLsKeyRe = regexp.MustCompile(`"serverUrls"\s*:\s*\[(?:\s*"([^"\\]|\\.)*"\s*,?)*\s*\]`)
+
+// patchServerURLsJSON rewrites ONLY the serverUrls key of a config file,
+// preserving every other byte (key order, indentation, unknown keys) —
+// unlike a full unmarshal+re-marshal, which reorders and reformats the whole
+// file. Inserts the key when missing; errors (leaving the caller's bytes
+// untouched) when the input is not a JSON object or the key exists in an
+// unrecognized shape. Pure helper so it is unit-testable.
+func patchServerURLsJSON(raw []byte, urls []string) ([]byte, error) {
+	var v interface{}
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return nil, err
+	}
+	obj, ok := v.(map[string]interface{})
+	if !ok {
+		return nil, fmt.Errorf("config is not a JSON object")
+	}
+	frag, err := json.Marshal(urls)
+	if err != nil {
+		return nil, err
+	}
+	repl := `"serverUrls": ` + string(frag)
+	if loc := serverURLsKeyRe.FindIndex(raw); loc != nil {
+		out := make([]byte, 0, len(raw)+len(repl))
+		out = append(out, raw[:loc[0]]...)
+		out = append(out, repl...)
+		out = append(out, raw[loc[1]:]...)
+		return out, nil
+	}
+	if _, present := obj["serverUrls"]; present {
+		return nil, fmt.Errorf("serverUrls key present in unrecognized shape - refusing to rewrite")
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
+		return nil, fmt.Errorf("config is not a JSON object")
+	}
+	var out bytes.Buffer
+	if len(bytes.TrimSpace(trimmed[1:len(trimmed)-1])) == 0 {
+		out.WriteString("{")
+		out.WriteString(repl)
+		out.WriteString("}")
+	} else {
+		out.Write(trimmed[:len(trimmed)-1])
+		sep := ",\n  "
+		if bytes.HasSuffix(bytes.TrimSpace(trimmed[:len(trimmed)-1]), []byte(",")) {
+			sep = "\n  "
+		}
+		out.WriteString(sep)
+		out.WriteString(repl)
+		out.WriteString("\n}")
+	}
+	var check map[string]interface{}
+	if err := json.Unmarshal(out.Bytes(), &check); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
+}
+
 // persistServerList rewrites ONLY the serverUrls key of the config file,
 // preserving every other key byte-for-byte in structure (best-effort).
 func persistServerList() {
@@ -206,17 +272,19 @@ func persistServerList() {
 	if err != nil {
 		return
 	}
-	var m map[string]interface{}
-	if err := json.Unmarshal(raw, &m); err != nil {
+	// Validate before persisting: only clean http(s) entries are stored.
+	urls := []string{}
+	for _, s := range defaultPool.snapshot() {
+		if s = normBase(s); s != "" && validateServerURL(s) {
+			urls = append(urls, s)
+		}
+	}
+	nb, err := patchServerURLsJSON(raw, urls)
+	if err != nil {
 		log.Printf("%s: not persisting server list (config unreadable: %v)", failoverLogPrefix, err)
 		return
 	}
-	m["serverUrls"] = defaultPool.snapshot()
-	nb, err := json.MarshalIndent(m, "", "  ")
-	if err != nil {
-		return
-	}
-	if err := os.WriteFile(configFilePath, nb, 0600); err != nil {
+	if err := writeFileAtomic(configFilePath, nb, 0600); err != nil {
 		log.Printf("%s: not persisting server list (write failed: %v)", failoverLogPrefix, err)
 	}
 }

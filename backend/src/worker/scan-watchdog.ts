@@ -28,6 +28,12 @@ export async function sweepScanWatchdog(now: number = Date.now()): Promise<{ sca
   try {
     const cutoff = new Date(now - SCAN_BUDGET_MS);
     const stuck = await prisma.scan.findMany({
+      // startedAt is NOT NULL with @default(now()) on BOTH providers. A
+      // null-equality arm MUST NOT be added here: Prisma rejects null
+      // equality on NOT NULL columns at query-validation time, the throw
+      // is swallowed by the catch-all below, and the ENTIRE stuck-scan sweep
+      // silently stops failing anything (found live 2026-09-17: scansFailed
+      // was permanently 0). Plain lt filter only.
       where: { status: { in: ['requested', 'running'] }, startedAt: { lt: cutoff } },
       take: 100,
       select: { id: true, deviceId: true, status: true, startedAt: true },
@@ -49,6 +55,9 @@ export async function sweepScanWatchdog(now: number = Date.now()): Promise<{ sca
   try {
     const silentAfter = new Date(now - OFFLINE_ALERT_AFTER_MS);
     const silent = await prisma.agent.findMany({
+      // Same rule as startedAt above: lastHeartbeat is NOT NULL — no
+      // null-equality arm (it would void the whole silent-host sweep the same
+      // way). Behavioral contract is the age cutoff (test-pinned).
       where: { lastHeartbeat: { lt: silentAfter } },
       take: 200,
       select: { deviceId: true, lastHeartbeat: true },

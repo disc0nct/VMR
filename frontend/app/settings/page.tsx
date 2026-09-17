@@ -7,7 +7,7 @@ import { Card, Button, Skeleton } from "../../components/ui";
 import { PopupToast } from "../../components/toast";
 import { useAuth, authHeaders } from "../../components/auth";
 import { AlertDialog, Alert, Chip, Input, Switch, Tooltip, Button as HeroButton } from "@heroui/react";
-import { API } from "../../components/api";
+import { API, getApiBase } from "../../components/api";
 
 
 // Module-scope Toggle (hoisted out of SettingsPage so it is not re-created on
@@ -297,7 +297,7 @@ export default function SettingsPage() {
         const r = await fetch(`${API}/settings/reset`, {
           method: "POST",
           headers: { "Content-Type": "application/json", ...authHeaders() },
-          body: JSON.stringify({ scope: "fleet" }),
+          body: JSON.stringify({ scope: "fleet", confirm: "RESET" }),
         });
         if (r.status === 404) {
           setResetResult("Backend reset endpoint unavailable (update backend)");
@@ -305,7 +305,9 @@ export default function SettingsPage() {
           const j = await r.json().catch(() => ({}));
           if (!r.ok) {
             const err = typeof j.error === "string" ? j.error : JSON.stringify(j.error).slice(0, 120);
-            setResetResult(r.status === 401 || r.status === 403 ? `Failed (${r.status}) — requires SuperAdmin: ${err}` : `Failed (${r.status}): ${err}`);
+            // REAUTH_REQUIRED (stale token >5min) is a re-login prompt, not an
+            // access problem — never mislabel it as "requires SuperAdmin".
+            setResetResult(j.code === "REAUTH_REQUIRED" ? `Session too old for fleet reset — please re-login and retry: ${err}` : r.status === 401 || r.status === 403 ? `Failed (${r.status}) — requires SuperAdmin: ${err}` : `Failed (${r.status}): ${err}`);
           } else {
             const d = j.deleted || {};
             // Close on success and hint at a refresh: the fleet lists are stale now.
@@ -435,6 +437,7 @@ export default function SettingsPage() {
                     <div className="text-sm font-medium text-text-primary">Periodic scan interval</div>
                     <div className="text-xs text-text-secondary mt-1 leading-relaxed">Full filesystem trivy scan runs every 6 hours by default. Heartbeat every ~30 seconds.</div>
                   </div>
+                  {/* color="accent": valid HeroUI v3 Chip color → brand --accent (globals.css). */}
                   <Chip color="accent" variant="soft" size="sm">6h (built-in)</Chip>
                 </div>
                 <div className="flex items-start justify-between gap-4 py-2 border-t border-[var(--border-default)]">
@@ -566,6 +569,7 @@ export default function SettingsPage() {
                       <div className="text-xs text-text-secondary mt-1 leading-relaxed">{desc}</div>
                       <div className="text-xs font-mono text-text-muted mt-1">{install}</div>
                     </div>
+                    {/* color="accent": valid HeroUI v3 Chip color → brand --accent (globals.css). */}
                     <Chip color="accent" variant="soft" size="sm">auto-install</Chip>
                   </div>
                 ))}
@@ -657,7 +661,9 @@ export default function SettingsPage() {
             <Card title="Environment">
               <div className="grid grid-cols-2 gap-3 text-xs">
                 {[
-                  ["API", API],
+                  // getApiBase() (not the `API` Proxy): React cannot render a
+                  // Proxy object as a child — the lazy getter returns a string.
+                  ["API", getApiBase()],
                   ["Database", "SQLite (Windows) or Postgres (Docker)"],
                   ["Cache", "Redis optional — in-memory fallback"],
                   ["Agent binary", "Go, single file, ~10 MB"],

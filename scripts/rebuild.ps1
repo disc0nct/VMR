@@ -45,20 +45,31 @@ function Wait-Url($label, $url, $tries) {
   for ($i = 0; $i -lt $tries; $i++) {
     Start-Sleep -Seconds 5
     try {
-      $null = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 5
-      Write-Host "  $label UP ($url)" -ForegroundColor Green
-      return $true
+      # Check the /health status field (any HTTP incl. 500 used to count as UP).
+      $h = Invoke-RestMethod -Uri $url -TimeoutSec 5
+      if ($h.status -eq "ok") {
+        Write-Host "  $label UP ($url, status=ok)" -ForegroundColor Green
+        return $true
+      } else {
+        Write-Host "  $label responded but status=$($h.status) (retrying...)" -ForegroundColor Yellow
+      }
     } catch {}
   }
   return $false
 }
 
+$LogDir = Join-Path $repoRoot "logs"
+try { New-Item -ItemType Directory -Path $LogDir -Force | Out-Null } catch {}
+
 if ($Backend) {
   Write-Host "[backend] building (tsc)..."
   Push-Location (Join-Path $repoRoot "backend")
   try {
-    npx tsc -p tsconfig.json 2>&1 | Select-Object -Last 5 | ForEach-Object { Write-Host "  $_" }
-    if ($LASTEXITCODE -ne 0) { Fail "backend tsc build failed - old instance left running" }
+    $Stamp = Get-Date -Format "yyyyMMdd-HHmmss"
+    $LogFile = Join-Path $LogDir "rebuild-backend-$Stamp.log"
+    npx tsc -p tsconfig.json 2>&1 | Tee-Object -FilePath $LogFile | Select-Object -Last 5 | ForEach-Object { Write-Host "  $_" }
+    Write-Host "  full log: $LogFile" -ForegroundColor Gray
+    if ($LASTEXITCODE -ne 0) { Fail "backend tsc build failed - old instance left running (log: $LogFile)" }
   } finally { Pop-Location }
   Write-Host "  backend build OK" -ForegroundColor Green
   Stop-Side "VMR Backend" 3001 'tsx.*\s+watch'
@@ -70,8 +81,11 @@ if ($Frontend) {
   Write-Host "[frontend] building (next build)..."
   Push-Location (Join-Path $repoRoot "frontend")
   try {
-    npm run build 2>&1 | Select-Object -Last 5 | ForEach-Object { Write-Host "  $_" }
-    if ($LASTEXITCODE -ne 0) { Fail "frontend next build failed - old instance left running" }
+    $Stamp = Get-Date -Format "yyyyMMdd-HHmmss"
+    $LogFile = Join-Path $LogDir "rebuild-frontend-$Stamp.log"
+    npm run build 2>&1 | Tee-Object -FilePath $LogFile | Select-Object -Last 5 | ForEach-Object { Write-Host "  $_" }
+    Write-Host "  full log: $LogFile" -ForegroundColor Gray
+    if ($LASTEXITCODE -ne 0) { Fail "frontend next build failed - old instance left running (log: $LogFile)" }
   } finally { Pop-Location }
   Write-Host "  frontend build OK" -ForegroundColor Green
   Stop-Side "VMR Frontend" 3000 'next dev|next\\dist\\bin\\next.* dev'

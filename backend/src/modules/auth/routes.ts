@@ -211,10 +211,34 @@ function sessionCookieOptions(req: any) {
 }
 
 // --- MFA setup: returns secret + otpauth URL; must then be confirmed with a valid code ---
+function mfaTokenFrom(req: any): string | null {
+  const h = req.headers?.authorization;
+  if (typeof h === 'string' && h.startsWith('Bearer ')) return h.slice(7);
+  const ch = req.headers?.cookie;
+  if (typeof ch === 'string') {
+    for (const part of ch.split(';')) {
+      const [k, ...rest] = part.trim().split('=');
+      if (k === 'vmr_token' && rest.join('=')) { try { return decodeURIComponent(rest.join('=')); } catch { return null; } }
+    }
+  }
+  if (req.cookies?.vmr_token) return String(req.cookies.vmr_token);
+  return null;
+}
+async function mfaVerify(req: any, res: any): Promise<any | null> {
+  const token = mfaTokenFrom(req);
+  if (!token) { res.status(401).json({ error: 'Missing token', code: 'AUTH_REQUIRED' }); return null; }
+  let p: any; try { p = jwt.verify(token, getJwtSecret(), { algorithms: ['HS256'] }); } catch { res.status(401).json({ error: 'Invalid token', code: 'AUTH_REQUIRED' }); return null; }
+  try {
+    if (await isTokenRevoked(token)) { res.status(401).json({ error: 'Token revoked (logged out)', code: 'AUTH_REQUIRED' }); return null; }
+  } catch {
+    res.status(503).json({ error: 'Token revocation check unavailable — retry shortly', code: 'AUTH_REVOCATION_UNAVAILABLE' });
+    return null;
+  }
+  return p;
+}
 authRouter.post('/mfa/setup', async (req, res, next) => {
-  const h = req.headers.authorization;
-  if (!h?.startsWith('Bearer ')) return res.status(401).json({ error: 'Missing token', code: 'AUTH_REQUIRED' });
-  let p: any; try { p = jwt.verify(h.slice(7), getJwtSecret(), { algorithms: ['HS256'] }); } catch { return res.status(401).json({ error: 'Invalid token', code: 'AUTH_REQUIRED' }); }
+  const p: any = await mfaVerify(req, res);
+  if (!p) return;
   try {
     const dbOk = await isDbAvailable();
     if (!dbOk) return res.status(503).json({ error: 'MFA setup requires DB' });
@@ -225,9 +249,8 @@ authRouter.post('/mfa/setup', async (req, res, next) => {
 });
 
 authRouter.post('/mfa/enable', async (req, res, next) => {
-  const h = req.headers.authorization;
-  if (!h?.startsWith('Bearer ')) return res.status(401).json({ error: 'Missing token', code: 'AUTH_REQUIRED' });
-  let p: any; try { p = jwt.verify(h.slice(7), getJwtSecret(), { algorithms: ['HS256'] }); } catch { return res.status(401).json({ error: 'Invalid token', code: 'AUTH_REQUIRED' }); }
+  const p: any = await mfaVerify(req, res);
+  if (!p) return;
   try {
     const { code } = req.body;
     const dbOk = await isDbAvailable();
@@ -241,9 +264,8 @@ authRouter.post('/mfa/enable', async (req, res, next) => {
 });
 
 authRouter.post('/mfa/disable', async (req, res, next) => {
-  const h = req.headers.authorization;
-  if (!h?.startsWith('Bearer ')) return res.status(401).json({ error: 'Missing token', code: 'AUTH_REQUIRED' });
-  let p: any; try { p = jwt.verify(h.slice(7), getJwtSecret(), { algorithms: ['HS256'] }); } catch { return res.status(401).json({ error: 'Invalid token', code: 'AUTH_REQUIRED' }); }
+  const p: any = await mfaVerify(req, res);
+  if (!p) return;
   try {
     const { password } = req.body;
     const user: any = await findUserReal(p.email);
@@ -255,11 +277,14 @@ authRouter.post('/mfa/disable', async (req, res, next) => {
 });
 
 authRouter.get('/me', async (req, res) => {
-  const h = req.headers.authorization;
-  if (!h) return res.status(401).json({ error: 'Missing token', code: 'AUTH_REQUIRED' });
+  const token = mfaTokenFrom(req);
+  if (!token) return res.status(401).json({ error: 'Missing token', code: 'AUTH_REQUIRED' });
   try {
-    const token = h.slice(7);
-    if (await isTokenRevoked(token)) return res.status(401).json({ error: 'Token revoked (logged out)', code: 'AUTH_REQUIRED' });
+    try {
+      if (await isTokenRevoked(token)) return res.status(401).json({ error: 'Token revoked (logged out)', code: 'AUTH_REQUIRED' });
+    } catch {
+      return res.status(503).json({ error: 'Token revocation check unavailable — retry shortly', code: 'AUTH_REVOCATION_UNAVAILABLE' });
+    }
     const p: any = jwt.verify(token, getJwtSecret(), { algorithms: ['HS256'] });
     res.json({ id: p.sub, email: p.email, role: p.role, tenantId: p.tenantId });
   } catch { res.status(401).json({ error: 'Invalid token', code: 'AUTH_REQUIRED' }); }
@@ -300,14 +325,21 @@ async function enrollDevice(req: any, res: any) {
     const dbOk = await isDbAvailable();
     if (dbOk) {
       try {
-        const tenant = await prisma.tenant.findFirst({ where: { name: tenantIdRaw === 't_default' ? 'default' : tenantIdRaw } });
+        // Resolve-only (no auto-create): t_default maps to the platform
+        // `default` tenant; any other tenantId must already exist.
+        const wantName = tenantIdRaw === 't_default' ? 'default' : tenantIdRaw;
+        const tenant = await prisma.tenant.findFirst({ where: { OR: [{ id: tenantIdRaw }, { name: wantName }] } });
         if (tenant) tenantId = tenant.id;
-        else {
-          // Create tenant if not exists (for wazuh-like multi-tenant)
-          const created = await prisma.tenant.create({ data: { name: tenantIdRaw } });
-          tenantId = created.id;
+        else if (tenantIdRaw === 't_default') {
+          const dflt = await prisma.tenant.findFirst({ where: { name: 'default' } });
+          if (dflt) tenantId = dflt.id;
+          else return res.status(400).json({ error: 'Unknown tenant', code: 'UNKNOWN_TENANT' });
+        } else {
+          return res.status(400).json({ error: 'Unknown tenant: ' + String(tenantIdRaw).slice(0, 64), code: 'UNKNOWN_TENANT' });
         }
-      } catch {}
+      } catch (e: any) {
+        if (e?.status === 400 || e?.code === 'UNKNOWN_TENANT') throw e;
+      }
     }
     // Real X.509 issuance via on-prem CA (no more stub cert)
     let deviceId = 'dev_' + Math.random().toString(36).slice(2, 9);
@@ -376,7 +408,12 @@ authRouter.get('/enroll', async (req, res) => {
 authRouter.post('/', enrollIpGuard, enrollDevice);
 
 // Verify a device cert: fingerprint format + stored fingerprint match + expiry + CRL.
-authRouter.post('/verify-cert', async (req, res) => {
+// Intent: JWT-gated device-health probe (global gate enforces a valid write-role
+// JWT; anonymous callers never reach here). Kept gated because the response
+// distinguishes unknown-device vs revoked vs mismatch — an oracle for
+// fingerprint enumeration if left pre-auth. Enroll-style IP rate limit guards
+// brute-force fingerprint probing even with a stolen low-priv token.
+authRouter.post('/verify-cert', enrollIpGuard, async (req, res) => {
   const { fingerprint, deviceId } = (req.body ?? {}) as { fingerprint?: unknown; deviceId?: unknown };
   if (typeof fingerprint !== 'string' || !/^[0-9a-fA-F]{64}$/.test(fingerprint)) {
     return res.status(400).json({ valid: false, error: 'fingerprint must be 64-char hex sha256' });

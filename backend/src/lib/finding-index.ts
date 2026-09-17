@@ -36,20 +36,36 @@ export function classifyFindingEvidence(raw: unknown): EvidenceKind {
  * bare digit run inside versions/builds is never a KB. Within a kb-named
  * field, the KB may be embedded in prose ("KB5040442 installed", "see
  * KB 5040442") — match the KB-prefixed form anywhere in the value, else the
- * whole value when it is exactly a KB-ish number. */
+ * whole value when it is exactly a KB-ish number. Also unifies with the
+ * agent windows-kb inventory source: Software rows (vendor 'windows-kb',
+ * name 'KB5040442'/'5040442') surfaced in evidence as {software:{vendor,
+ * name}} or a literal `windows-kb` key are harvested the same way. */
 export function extractEvidenceKb(raw: unknown): string {
   const ev = asObject(raw);
   if (!ev || typeof ev !== 'object') return '';
   const out: string[] = [];
+  const kbFromText = (s: string): string | null => {
+    const em = String(s).match(/(?:^|[^\dA-Za-z])KB[-\s]?(\d{5,8})(?![\d])/i);
+    if (em) return em[1];
+    const m = String(s).trim().match(/^(?:KB)?(\d{5,8})$/i);
+    return m ? m[1] : null;
+  };
   const visit = (obj: any, key?: string) => {
     if (!obj || out.length) return;
-    if (typeof obj === 'string' && key && /kb/i.test(key)) {
-      const em = obj.match(/(?:^|[^\dA-Za-z])KB[-\s]?(\d{5,8})(?![\d])/i);
-      if (em) { out.push(em[1]); return; }
-      const m = obj.match(/^(?:KB)?(\d{5,8})$/i);
-      if (m) { out.push(m[1]); return; }
+    if (typeof obj === 'string' && key && (/kb/i.test(key) || key === 'windows-kb' || key === 'windowsKb')) {
+      const hit = kbFromText(obj);
+      if (hit) { out.push(hit); return; }
     }
     if (typeof obj === 'number' && key && /kb/i.test(key)) { out.push(String(obj)); return; }
+    if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+      // windows-kb software shape: {vendor:'windows-kb', name:'KB1234567'}
+      const vendor = String((obj as any).vendor || '').toLowerCase();
+      const name = String((obj as any).name || '');
+      if (vendor === 'windows-kb' && name) {
+        const hit = kbFromText(name);
+        if (hit) { out.push(hit); return; }
+      }
+    }
     if (typeof obj === 'object') for (const k of Object.keys(obj)) visit(obj[k], k);
   };
   visit(ev);

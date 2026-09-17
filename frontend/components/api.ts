@@ -12,18 +12,47 @@
 //      default silently pointed prod images at localhost).
 //   2. process.env.NEXT_PUBLIC_API_URL — build-time default.
 //   3. http://localhost:3001/api/v1 — local dev fallback.
-function resolveApiBase(): string {
-  try {
-    const rt = typeof window !== "undefined" ? String((window as any).__VMR_API_URL || "").trim() : "";
-    if (rt) return rt.replace(/\/$/, "");
-  } catch { /* ignore */ }
-  return (process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1").replace(/\/$/, "");
+function normalizeBase(v: string): string {
+  return v.replace(/\/$/, "");
 }
 
-export const API = resolveApiBase();
+export function getApiBase(): string {
+  try {
+    const rt = typeof window !== "undefined" ? String((window as any).__VMR_API_URL || "").trim() : "";
+    if (rt) return normalizeBase(rt);
+  } catch { /* ignore */ }
+  return normalizeBase(process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1");
+}
+
+// Backward-compatible `API` export: historically `export const API =
+// resolveApiBase()` froze the base at import time, losing the race with
+// layout's beforeInteractive /runtime-config.js (prod images kept pointing
+// at localhost). `API` is now a lazy Proxy — every read (`${API}/path`,
+// `.replace`, ...) re-resolves via getApiBase(), so runtime overrides set
+// AFTER import are honored without touching the ~20 call sites. New code
+// should prefer getApiBase() directly. The Proxy casts to `string` so all
+// existing types keep compiling; the single bare-JSX use (settings
+// Environment card) calls getApiBase() explicitly because React cannot
+// render a Proxy object as a child.
+export const API = new Proxy(Object.create(null) as Record<string | symbol, unknown>, {
+  get(_t, prop) {
+    const base = getApiBase();
+    if (prop === Symbol.toPrimitive) return () => base;
+    if (prop === "toString" || prop === "valueOf") return () => base;
+    const v = (base as unknown as Record<string | symbol, unknown>)[prop as string];
+    // Rebind string methods (replace, split, ...) to the CURRENT base so
+    // every access — template concat, .replace, comparisons — is lazy.
+    if (typeof v === "function") return (...args: unknown[]) => Reflect.apply(v as (...a: unknown[]) => unknown, base, args);
+    return v;
+  },
+}) as unknown as string;
 
 export function getToken(): string | null {
-  return typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
+  try {
+    return typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
+  } catch {
+    return null;
+  }
 }
 
 export function authHeaders(): Record<string, string> {
@@ -48,7 +77,7 @@ export async function fetchApi<T = any>(path: string, init?: RequestInit & { jso
     headers["Content-Type"] = "application/json";
     body = JSON.stringify(init.json);
   }
-  const res = await fetch(`${API}${path}`, { ...init, credentials: "include", headers, body });
+  const res = await fetch(`${getApiBase()}${path}`, { ...init, credentials: "include", headers, body });
   if (!res.ok) {
     let msg = `${res.status} ${res.statusText}`;
     try {

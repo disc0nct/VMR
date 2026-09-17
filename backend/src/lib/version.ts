@@ -18,12 +18,16 @@
  * multi-fix '1.26.19, 2.2.2' string-compared whole).
  */
 
-export type VersionDialect = 'debian' | 'pip' | 'npm';
+export type VersionDialect = 'debian' | 'pip' | 'npm' | 'windows';
 
 export function dialectForVendor(vendor: unknown): VersionDialect {
   const v = String(vendor || '').trim().toLowerCase();
   if (v === 'pip') return 'pip';
   if (v === 'npm') return 'npm';
+  // Windows KB / OS builds are plain numeric dotted versions (10.0.19045,
+  // KB5040442 digits) — never dpkg-compared (debian '~'/epoch semantics
+  // misorder them). Explicit numeric dialect.
+  if (v === 'windows' || v === 'windows-kb' || v.startsWith('windows')) return 'windows';
   return 'debian';
 }
 
@@ -202,11 +206,25 @@ function cmpNpm(aRaw: string, bRaw: string): number {
  * meaning - so existing 2-arg callers keep working.
  */
 export function compareVersions(a: string, b: string, dialect: VersionDialect = 'debian'): number {
-  const sa = normalizeVersionForDialect(a, dialect) || '0';
-  const sb = normalizeVersionForDialect(b, dialect) || '0';
+  const sa = normalizeVersionForDialect(a, dialect === 'windows' ? 'debian' : dialect) || '0';
+  const sb = normalizeVersionForDialect(b, dialect === 'windows' ? 'debian' : dialect) || '0';
   if (dialect === 'pip') return cmpPip(sa, sb);
   if (dialect === 'npm') return cmpNpm(sa, sb);
+  if (dialect === 'windows') return cmpWindows(sa, sb);
   return cmpDebianRaw(sa, sb);
+}
+
+function cmpWindows(aRaw: string, bRaw: string): number {
+  // Numeric dotted compare: split on non-digits, compare part-wise
+  // numerically (10.0.19045 > 10.0.17763; KB digits compare as integers).
+  const pa = String(aRaw).split(/[^0-9]+/).filter(Boolean).map((n) => parseInt(n, 10));
+  const pb = String(bRaw).split(/[^0-9]+/).filter(Boolean).map((n) => parseInt(n, 10));
+  const L = Math.max(pa.length, pb.length);
+  for (let i = 0; i < L; i++) {
+    const x = pa[i] ?? 0; const y = pb[i] ?? 0;
+    if (x !== y) return x < y ? -1 : 1;
+  }
+  return 0;
 }
 
 export function isVersionLess(a: string, b: string, dialect: VersionDialect = 'debian'): boolean {

@@ -27,6 +27,14 @@ try {
     Write-Host "WARNING: stop script not found, skipping server stop: $StopScript"
   }
 
+  # Hot-copy guard: abort if 3000/3001 still listen (WAL checkpoint races a
+  # live writer — best-effort copies corrupt the backup).
+  foreach ($p in @(3000, 3001)) {
+    $listening = $false
+    try { if (Get-NetTCPConnection -LocalPort $p -State Listen -ErrorAction SilentlyContinue) { $listening = $true } } catch {}
+    if ($listening) { throw "Refusing backup: port $p still listening after stop (hot WAL copy would be corrupt). Run .\stop-windows.ps1 and retry." }
+  }
+
   $DbFile = Join-Path $BackendDir "prisma\dev.db"
   $PkiDir = Join-Path $BackendDir "data\pki"
   $EvidenceDir = Join-Path $BackendDir "data\evidence"

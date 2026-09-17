@@ -69,6 +69,37 @@ describe('R6-4 tenant-scoped policies', () => {
     await maybeAutoRemediate(ctx); // gate B: own-tenant policy -> task created
     expect(await prisma.remediationTask.count({ where: { deviceId: dB.id } })).toBe(1);
   }, 60000);
+
+  it('policyCache memoizes per sweep: stale null within one map, fresh map re-reads', async () => {
+    if (!(await isDbAvailable())) return;
+    await prisma.platformSetting.upsert({ where: { key: 'auto_remediation_enabled' }, create: { key: 'auto_remediation_enabled', value: 'true' }, update: { value: 'true' } });
+    const tC = await prisma.tenant.create({ data: { name: 'ft-tenant-c-' + uid() } as any });
+    const arm = { riskThreshold: 50, allowActions: ['pkg_update'], requireApproval: false };
+    let dCid = '';
+    try {
+      const dC = await mkDeviceWithFinding(tC.id, 95);
+      dCid = dC.id;
+      const { maybeAutoRemediate } = await import('../modules/inventory/routes.js');
+      const vRow: any = await prisma.vulnerability.findFirst({ where: { findings: { some: { deviceId: dC.id } } } });
+      const fRow: any = await prisma.finding.findFirst({ where: { deviceId: dC.id } });
+      const dev: any = await prisma.device.findUnique({ where: { id: dC.id }, include: { agent: true } });
+      const base: any = { device: dev, agentHeartbeat: dev?.agent?.lastHeartbeat ?? new Date(), tenantId: tC.id, createdFindingId: fRow.id, cveId: vRow.cveId, pkgRaw: 'ts-openssl', targetVersionRaw: vRow.fixedVersion, risk: 95, vendorRaw: 'debian' };
+      const shared = new Map<string, any | null>();
+      await maybeAutoRemediate({ ...base, policyCache: shared }); // no C policy yet -> null cached, no task
+      expect(await prisma.remediationTask.count({ where: { deviceId: dC.id } })).toBe(0);
+      expect(shared.get(tC.id)).toBeNull();
+      await mkPolicy(tC.id, arm);
+      await maybeAutoRemediate({ ...base, policyCache: shared }); // same map -> stale null, still no task
+      expect(await prisma.remediationTask.count({ where: { deviceId: dC.id } })).toBe(0);
+      await maybeAutoRemediate({ ...base, policyCache: new Map() }); // fresh map -> re-reads, task created
+      expect(await prisma.remediationTask.count({ where: { deviceId: dC.id } })).toBe(1);
+    } finally {
+      // Tasks + tenant C are test-local (devices/findings/vulns/policies ride
+      // the file afterAll via the cleanup arrays).
+      if (dCid) await prisma.remediationTask.deleteMany({ where: { deviceId: dCid } }).catch(() => {});
+      await prisma.tenant.delete({ where: { id: tC.id } }).catch(() => {});
+    }
+  }, 60000);
 });
 
 afterAll(async () => {
@@ -77,4 +108,39 @@ afterAll(async () => {
   for (const p of cleanup.pols) await prisma.policy.delete({ where: { id: p } }).catch(() => {});
   if (tenantB) { await prisma.tenant.delete({ where: { id: tenantB } }).catch(() => {}); }
   await prisma.platformSetting.update({ where: { key: 'auto_remediation_enabled' }, data: { value: 'false' } }).catch(() => {});
+});
+
+describe('policy-scope lock: no raw global policy reads outside lib/policy.ts', () => {
+  it('no unscoped prisma.policy.findMany (type+enabled without tenantId) outside lib/policy.ts', async () => {
+    const { default: fs } = await import('node:fs');
+    const { default: path } = await import('node:path');
+    const src = path.resolve(__dirname, '..');
+    const walk = (dir: string, out: string[] = []): string[] => {
+      for (const f of fs.readdirSync(dir)) {
+        const p = path.join(dir, f);
+        const st = fs.statSync(p);
+        if (st.isDirectory()) { if (!/node_modules|dist|\.next|generated/.test(f)) walk(p, out); }
+        else if (/\.ts$/.test(f) && !/\.test\.ts$/.test(f)) out.push(p);
+      }
+      return out;
+    };
+    const offenders: string[] = [];
+    for (const file of walk(src)) {
+      const rel = path.relative(src, file).replace(/\\/g, '/');
+      if (rel === 'lib/policy.ts') continue;
+      // Allowlisted scoped readers (tenantId always in the where clause):
+      // - modules/policy/routes.ts (tenant-pinned list endpoint, R6-4)
+      // - modules/remediation/routes.ts (orchestrator routing, effTenant-scoped)
+      if (rel === 'modules/policy/routes.ts' || rel === 'modules/remediation/routes.ts') continue;
+      const t = fs.readFileSync(file, 'utf8');
+      if (/prisma\.policy\.findMany/.test(t)) offenders.push(rel);
+    }
+    expect(offenders, 'raw prisma.policy.findMany outside lib/policy.ts (use policiesScoped/overridePoliciesByTenant):\n' + offenders.join('\n')).toEqual([]);
+  });
+
+  it('synthetic violating snippet is detectable by the lock pattern', () => {
+    const snippet = `const pols = await prisma.policy.findMany({ where: { type: 'auto_remediate', enabled: true } });`;
+    expect(/prisma\.policy\.findMany/.test(snippet)).toBe(true);
+    expect(/tenantId/.test(snippet)).toBe(false);
+  });
 });

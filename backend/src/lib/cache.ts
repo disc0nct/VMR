@@ -2,6 +2,14 @@
  * Redis-optional cache layer: token blacklist + rate limiting.
  * If REDIS_URL is reachable → Redis (survives restarts, multi-instance safe).
  * Else → in-memory (single instance, dev default). Zero code changes either way.
+ *
+ * NOTE (dual-client debt, intentional): redis-shared.ts keeps its own
+ * process-wide command (+subscriber) client while this module keeps a
+ * separate one. Consolidating into one pool is TOO RISKY (different
+ * timeout/retry semantics, subscriber-mode constraints) — so both stay.
+ * When this module sits in memory mode for a prolonged period with REDIS_URL
+ * set, it warns once per outage episode (see initRedis) so operators notice
+ * the degraded multi-instance behavior.
  */
 import pino from 'pino';
 const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
@@ -69,7 +77,18 @@ export async function getCache(): Promise<CacheBackend> {
 
 function mem(): CacheBackend {
   if (!memBackend) memBackend = memoryBackend();
-  if (backendKind === 'uninitialized') backendKind = 'memory';
+  if (backendKind === 'uninitialized') {
+    backendKind = 'memory';
+    (mem as any)._since = Date.now();
+  }
+  // Prolonged memory-mode notice (no consolidation — see module note): when
+  // REDIS_URL is set but we never upgraded, nudge operators once after 5min.
+  try {
+    if (process.env.REDIS_URL && (mem as any)._since && Date.now() - (mem as any)._since > 5 * 60 * 1000 && !(mem as any)._warned) {
+      (mem as any)._warned = true;
+      console.warn('[cache] prolonged in-memory mode with REDIS_URL set — multi-instance rate-limit/blacklist not shared (pre-existing dual-client design, see module note)');
+    }
+  } catch {}
   return memBackend;
 }
 

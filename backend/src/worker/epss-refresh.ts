@@ -50,18 +50,31 @@ export async function refreshEpssScores(): Promise<{ scored: number; failed: num
   if (changedIds.length) {
     try {
       const { findingRiskFor, isDetectorVuln, RISK_RECOMPUTABLE_STATUSES } = await import('../lib/finding-risk.js');
-      const affected = await prisma.finding.findMany({
-        where: { vulnerabilityId: { in: changedIds }, status: { in: [...RISK_RECOMPUTABLE_STATUSES] } },
-        include: { vulnerability: true, device: true },
-        take: 3000,
-      });
+      // Paged (no 3000-row cap): walk all affected findings.
+      let skip = 0;
       let rc = 0;
-      for (const f of affected as any[]) {
-        if (isDetectorVuln(f.vulnerability)) continue;
-        const { riskScore, slaDue } = findingRiskFor(f.vulnerability, f.device);
-        if (f.riskScore === riskScore) continue;
-        await prisma.finding.update({ where: { id: f.id }, data: { riskScore, slaDue } }).catch(() => {});
-        rc++;
+      for (;;) {
+        const affected: any[] = await prisma.finding.findMany({
+          where: { vulnerabilityId: { in: changedIds }, status: { in: [...RISK_RECOMPUTABLE_STATUSES] } },
+          include: { vulnerability: true, device: true },
+          take: 500,
+          skip,
+          // Deterministic page order (id tiebreak): concurrent inserts can
+          // still shift offsets between pages, but this worker re-runs
+          // periodically so a skipped row is caught on the next pass —
+          // self-healing, not silent loss.
+          orderBy: { id: 'asc' },
+        });
+        if (!affected.length) break;
+        for (const f of affected as any[]) {
+          if (isDetectorVuln(f.vulnerability)) continue;
+          const { riskScore, slaDue } = findingRiskFor(f.vulnerability, f.device);
+          if (f.riskScore === riskScore) continue;
+          await prisma.finding.update({ where: { id: f.id }, data: { riskScore, slaDue } }).catch(() => {});
+          rc++;
+        }
+        if (affected.length < 500) break;
+        skip += affected.length;
       }
       if (rc) logger.info({ recomputed: rc }, 'EPSS refresh recompute applied');
     } catch (e) {

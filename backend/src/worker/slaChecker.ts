@@ -28,14 +28,30 @@ export async function checkOverdue(): Promise<{ overdue: OverdueFinding[]; count
 
   const dbOk = await isDbAvailable();
   if (dbOk) {
-    const rows = await prisma.finding.findMany({
-      where: {
-        slaDue: { lt: now },
-        status: { notIn: [...FINDING_SETTLED] },
-      },
-      include: { vulnerability: true },
-    });
-    overdue = rows.map((r) => ({ id: r.id, deviceId: r.deviceId, cveId: r.vulnerability.cveId, slaDue: r.slaDue!, riskScore: r.riskScore }));
+    // Paginated (batch 500): an unbounded findMany OOMs on large fleets and
+    // holds the SQLite lock for the whole table scan. Rows are mapped to
+    // light OverdueFinding structs PER PAGE (never accumulate full rows with
+    // vulnerability includes). Same-ms slaDue ties broken by id for stable
+    // pages; the checker re-runs periodically so an offset-shifted row is
+    // caught on the next pass.
+    const rows: OverdueFinding[] = [];
+    let skip = 0;
+    for (;;) {
+      const page: any[] = await prisma.finding.findMany({
+        where: {
+          slaDue: { lt: now },
+          status: { notIn: [...FINDING_SETTLED] },
+        },
+        include: { vulnerability: true },
+        take: 500,
+        skip,
+        orderBy: [{ slaDue: 'asc' }, { id: 'asc' }],
+      });
+      for (const r of page) rows.push({ id: r.id, deviceId: r.deviceId, cveId: r.vulnerability.cveId, slaDue: r.slaDue!, riskScore: r.riskScore });
+      if (page.length < 500) break;
+      skip += page.length;
+    }
+    overdue = rows;
   } else {
     const mod: any = await import('../modules/vuln/routes.js');
     const findings: any[] = mod.findings;

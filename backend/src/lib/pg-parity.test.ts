@@ -10,7 +10,8 @@ import path from 'node:path';
 // evidenceKb, RemediationTask.targetCve/targetPkg) - this scan fails the build
 // if anyone reintroduces a JSON-column substring filter.
 
-const FORBIDDEN = /\b(?:evidenceJson|paramsJson|resultJson|rollbackJson|configJson|beforeJson|afterJson|responseJson|managersJson|diskJson|portsJson|servicesJson|pendingRebootJson)\s*:\s*\{[^}]*\bcontains\b/g;
+const FORBIDDEN = /\b(?:evidenceJson|paramsJson|resultJson|rollbackJson|configJson|beforeJson|afterJson|responseJson|managersJson|diskJson|portsJson|servicesJson|pendingRebootJson)\s*:\s*\{[^}]*\b(contains|startsWith|endsWith)\b/g;
+const FORBIDDEN_RAW = /\$queryRaw[^;]*\b(?:evidenceJson|paramsJson|resultJson|rollbackJson|configJson|beforeJson|afterJson|responseJson|managersJson|diskJson|portsJson|servicesJson|pendingRebootJson)\b|\b(?:evidenceJson|paramsJson|resultJson|rollbackJson|configJson|beforeJson|afterJson)\b[^;]*\bLIKE\b/i;
 
 function walk(dir: string, out: string[] = []): string[] {
   for (const f of fs.readdirSync(dir)) {
@@ -23,7 +24,7 @@ function walk(dir: string, out: string[] = []): string[] {
 }
 
 describe('pg-parity: no substring filters on JSON-duality columns in production code', () => {
-  it('backend/src contains no `<jsonCol>: { contains }` Prisma filters', () => {
+  it('backend/src contains no `<jsonCol>: { contains|startsWith|endsWith }` Prisma filters', () => {
     const src = path.resolve(__dirname, '..');
     const offenders: string[] = [];
     for (const file of walk(src)) {
@@ -38,6 +39,16 @@ describe('pg-parity: no substring filters on JSON-duality columns in production 
         const ctx = t.slice(prevLineStart, m.index + m[0].length);
         if (/isSqliteUrl/.test(ctx)) continue;
         offenders.push(`${path.relative(src, file)}: ${m[0].replace(/\s+/g, ' ').slice(0, 70)}`);
+      }
+      // $queryRaw / LIKE on duality columns is never dialect-safe (per-line, not
+      // whole-file — comments that merely mention both words are not violations).
+      for (const line of t.split('\n')) {
+        if (/isSqliteUrl/.test(line)) continue;
+        if (/\$queryRaw/.test(line) && /\b(?:evidenceJson|paramsJson|resultJson|rollbackJson|configJson|beforeJson|afterJson|responseJson|managersJson|diskJson|portsJson|servicesJson|pendingRebootJson)\b/.test(line)) {
+          offenders.push(`${path.relative(src, file)}: raw SQL on duality column: ${line.trim().slice(0, 70)}`);
+        } else if (/\bLIKE\b/i.test(line) && /\b(?:evidenceJson|paramsJson|resultJson|rollbackJson|configJson|beforeJson|afterJson)\b/.test(line)) {
+          offenders.push(`${path.relative(src, file)}: LIKE on duality column: ${line.trim().slice(0, 70)}`);
+        }
       }
     }
     expect(offenders, 'reintroduced JSON-substring filters:\n' + offenders.join('\n')).toEqual([]);
@@ -75,5 +86,17 @@ describe('pg-parity: no substring filters on JSON-duality columns in production 
       }
     }
     expect(offenders, 'unguarded JSON.stringify writes to Json-on-pg columns:\n' + offenders.join('\n')).toEqual([]);
+  });
+
+  it('lock patterns catch startsWith/endsWith/queryRaw/LIKE (synthetic violating snippets)', () => {
+    const badStarts = `await prisma.finding.findMany({ where: { evidenceJson: { startsWith: '{"a"' } } })`;
+    const badEnds = `await prisma.finding.findMany({ where: { paramsJson: { endsWith: '}' } } })`;
+    const badRaw = `await prisma.$queryRaw\`SELECT * FROM Finding WHERE evidenceJson LIKE '%x%'\``;
+    expect([...badStarts.matchAll(FORBIDDEN)].length).toBeGreaterThan(0);
+    expect([...badEnds.matchAll(FORBIDDEN)].length).toBeGreaterThan(0);
+    // per-line raw detection (same rule as the scan above)
+    const lineHitsRaw = (line: string) => /\$queryRaw/.test(line) && /\bevidenceJson\b/.test(line);
+    const lineHitsLike = (line: string) => /\bLIKE\b/i.test(line) && /\bevidenceJson\b/.test(line);
+    expect(lineHitsRaw(badRaw) || lineHitsLike(badRaw)).toBe(true);
   });
 });

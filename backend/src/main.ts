@@ -102,6 +102,11 @@ app.use(cors(corsOptions));
 const INVENTORY_POST_RE = /^\/api\/v1\/(?:agents|devices)\/[^/]+\/(inventory|posture)$/;
 app.use((req: any, res, next) => {
   if (req.method === 'POST' && INVENTORY_POST_RE.test((req.originalUrl || req.url).split('?')[0])) {
+    // Per-route upload-bytes metric (log only): content-length when present.
+    try {
+      const len = Number(req.headers?.['content-length'] || 0);
+      if (Number.isFinite(len) && len > 0) logger.info({ route: 'inventory-post', bytes: len, url: (req.originalUrl || req.url).split('?')[0] }, '[upload-bytes]');
+    } catch {}
     return express.json({ limit: '25mb' })(req, res, next);
   }
   next();
@@ -112,9 +117,12 @@ app.options('*', cors(corsOptions));
 app.use(pinoHttp({ logger }));
 app.use(rateLimitMiddleware);
 
+let lastDenormalize: { findingsSeen: number; findingsUpdated: number; tasksSeen: number; tasksUpdated: number; failed: number; at: string } | null = null;
+export function getLastDenormalize() { return lastDenormalize; }
+
 app.get('/health', async (_req, res) => {
   const { cacheKind } = await import('./lib/cache.js');
-  res.json({ status: 'ok', version: '0.1.0', mode: 'on-prem', cache: cacheKind() });
+  res.json({ status: 'ok', version: '0.1.0', mode: 'on-prem', cache: cacheKind(), denormalize: lastDenormalize });
 });
 app.get('/api/v1/health', (_req, res) => res.json({ status: 'ok' }));
 
@@ -228,7 +236,9 @@ app.use('/api/v1', async (req: any, res, next) => {
         if (chk !== 'ok' && chk !== 'fallthrough') {
           return res.status(chk.status).json({ error: chk.error });
         }
-        if (chk === 'fallthrough') return res.status(401).json({ error: 'Invalid or missing client cert fingerprint' });
+        // Unknown device: uniform 404 fallthrough (do not disclose via 401
+        // whether the id exists — same as every other unknown device path).
+        if (chk === 'fallthrough') return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
         return next();
       }
       try {
@@ -245,6 +255,8 @@ app.use('/api/v1', async (req: any, res, next) => {
             const pchk = await deviceIdentityCheck(req, postureRow.deviceId);
             if (pchk === 'unavailable') return res.status(503).json({ error: 'Database unavailable — retry shortly', code: 'DB_UNAVAILABLE' });
             if (pchk !== 'ok') {
+              // AGENTS.md contract: resolvable task IDs fail closed (401);
+              // only UNKNOWN device IDs fall through to route 404.
               if (pchk === 'fallthrough') return res.status(401).json({ error: 'Invalid or missing client cert fingerprint' });
               return res.status(pchk.status).json({ error: pchk.error });
             }
@@ -253,9 +265,10 @@ app.use('/api/v1', async (req: any, res, next) => {
           const chk = await deviceIdentityCheck(req, task.deviceId);
           if (chk === 'unavailable') return res.status(503).json({ error: 'Database unavailable — retry shortly', code: 'DB_UNAVAILABLE' });
           if (chk !== 'ok') {
-            // Fail closed: a resolvable task's device must authenticate. An
-            // unknown device after task resolution is a referential anomaly —
-            // never fall through to an unauthenticated result post.
+            // AGENTS.md contract: resolvable task IDs fail closed (401) — a
+            // resolvable task with an unknown device is a referential anomaly,
+            // never an unauthenticated result post. Unknown device IDs (no
+            // resolvable task) fall through to route 404 elsewhere.
             if (chk === 'fallthrough') return res.status(401).json({ error: 'Invalid or missing client cert fingerprint' });
             return res.status(chk.status).json({ error: chk.error });
           }
@@ -270,13 +283,13 @@ app.use('/api/v1', async (req: any, res, next) => {
       }
       return next();
     }
-    // NOTE: /devices/:id/posture is deliberately NOT device-identity gated
-    // here: the devices mount serves user-JWT console reads (GET) alongside
-    // agent pushes, and the global gate below already requires a valid JWT
-    // for every write. Gating this pattern on a fingerprint would 401 the
-    // console's own posture reads; the ingestion route enforces its own
-    // tenant guard before markAlive.
-    const devMatch = url.match(/\/agents\/([^\/\?]+)\/(heartbeat|inventory|result|posture)/) || url.match(/\/devices\/([^\/\?]+)\/inventory/);
+    // Posture ingest (POST /devices/:id/posture and /agents/:id/posture) is
+    // device-identity gated EXACTLY like inventory: fingerprint pin or
+    // write-role JWT, plus the route's own deviceInTenant guard. Console
+    // READS (GET /devices/:id/posture) stay on the user-JWT path below —
+    // gating them on a device fingerprint would 401 the console and 403
+    // read-only roles (Viewer/Auditor) that may legitimately read posture.
+    const devMatch = url.match(/\/agents\/([^\/\?]+)\/(heartbeat|inventory|result|posture)/) || (req.method === 'POST' ? url.match(/\/devices\/([^\/\?]+)\/(inventory|posture)/) : url.match(/\/devices\/([^\/\?]+)\/inventory/));
     if (devMatch) {
       const deviceId = devMatch[1];
       if (deviceId && deviceId !== 'enroll' && deviceId !== 'agent' && deviceId !== 'enroll-token') {
@@ -390,6 +403,7 @@ if (process.env.NODE_ENV !== 'test') {
     try {
       const { denormalizeJsonIndexes } = await import('./lib/denormalize.js');
       const r = await denormalizeJsonIndexes();
+      lastDenormalize = { ...r, at: new Date().toISOString() };
       if (r.findingsUpdated || r.tasksUpdated || r.failed) {
         logger.info({ ...r }, '[denormalize] index columns healed');
       }

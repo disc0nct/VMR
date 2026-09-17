@@ -44,7 +44,7 @@ export default function AppError({
           </>
         )}
         <div className="flex gap-2">
-          <Button variant="primary" onClick={reset}>{crossRealm ? "Continue" : "Retry"}</Button>
+          <Button variant="primary" onPress={reset}>{crossRealm ? "Continue" : "Retry"}</Button>
         </div>
       </div>
     </div>

@@ -109,6 +109,10 @@ export default function DevicesPage() {
   const { can } = useRole();
   const canDelete = can("delete_device");
   const [devices, setDevices] = useState<any[]>([]);
+  // Server total from the /devices envelope (pre-client-filter count). The
+  // endpoint currently returns the full list + total (no server window yet);
+  // null = envelope carried no total, fall back to the loaded length.
+  const [serverTotal, setServerTotal] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [page, setPage] = useState(1);
@@ -130,8 +134,7 @@ export default function DevicesPage() {
         .filter((s) => s.top > 0),
     };
   };
-  const [colWidths] = useState<Record<string, number>>(loadColWidths);
-  const [sortDescriptor, setSortDescriptor] = useState<SortDescriptor | undefined>(undefined);
+  const [colWidths] = useState<Record<string, number>>(loadColWidths);  const [sortDescriptor, setSortDescriptor] = useState<SortDescriptor | undefined>(undefined);
   function handleSortChange(d: SortDescriptor) {
     // Third click on the same column clears back to default order.
     setSortDescriptor((prev) => (prev && prev.column === d.column && prev.direction === "descending" ? undefined : d));
@@ -201,8 +204,18 @@ export default function DevicesPage() {
     setLoadError("");
     if (manual) setRefreshing(true);
     const t = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
-    const qs = serverQ ? `?q=${encodeURIComponent(serverQ)}` : "";
-    fetch(`${API}/devices${qs}`, { headers: t ? { Authorization: `Bearer ${t}` } : {} })
+    // Server paging params (scans-page pattern): q + limit/offset. The
+    // devices endpoint currently ignores limit/offset and returns the full
+    // q-filtered list + `total` (no devices helper in components/api.ts to
+    // reuse — raw fetch like the other pages). Params are forwarded anyway
+    // so the page needs no change when the backend starts windowing; until
+    // then the slice below pages client-side. Page turns do NOT refetch
+    // (client slice needs no round trip); the effect deps stay [serverQ].
+    const params = new URLSearchParams();
+    if (serverQ) params.set("q", serverQ);
+    params.set("limit", String(pageSize));
+    params.set("offset", String((page - 1) * pageSize));
+    fetch(`${API}/devices?${params}`, { headers: t ? { Authorization: `Bearer ${t}` } : {} })
       .then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
       .then(d => {
         // Anti-flicker: refetches return the same list in a NEW array
@@ -210,6 +223,7 @@ export default function DevicesPage() {
         // keeps the table from re-rendering/flashing for no reason.
         const next = JSON.stringify(d.devices || []);
         setDevices(prev => (JSON.stringify(prev) === next ? prev : (d.devices || [])));
+        setServerTotal(typeof d.total === "number" && Number.isFinite(d.total) ? d.total : null);
         setLoading(false);
       })
       .catch(() => { setLoadError("Failed to load hosts. Check the API and retry."); setLoading(false); })
@@ -315,7 +329,7 @@ export default function DevicesPage() {
                   {osFilter && <Tooltip><Tooltip.Trigger><Button variant="ghost" size="sm" className="h-6 rounded px-2 py-0.5 bg-[var(--bg-code)] border border-[var(--border-default)] text-text-primary hover:border-vermilion" onClick={() => setOsFilter("")}>{osFilter} ✕</Button></Tooltip.Trigger><Tooltip.Content>Clear OS filter</Tooltip.Content></Tooltip>}
                   {tierFilter && <Tooltip><Tooltip.Trigger><Button variant="ghost" size="sm" className="h-6 rounded px-2 py-0.5 bg-[var(--bg-code)] border border-[var(--border-default)] text-text-primary hover:border-vermilion" onClick={() => setTierFilter("")}>{tierFilter} ✕</Button></Tooltip.Trigger><Tooltip.Content>Clear tier filter</Tooltip.Content></Tooltip>}
                   {statusFilter && <Tooltip><Tooltip.Trigger><Button variant="ghost" size="sm" className="h-6 rounded px-2 py-0.5 bg-[var(--bg-code)] border border-[var(--border-default)] text-text-primary hover:border-vermilion" onClick={() => setStatusFilter("")}>{statusFilter} ✕</Button></Tooltip.Trigger><Tooltip.Content>Clear status filter (?status=online|offline)</Tooltip.Content></Tooltip>}
-                  <span className="text-text-muted">{filtered.length} of {devices.length} hosts</span>
+                  <span className="text-text-muted">{filtered.length} of {serverTotal ?? devices.length} hosts</span>
                 </div>
               )}
             </div>

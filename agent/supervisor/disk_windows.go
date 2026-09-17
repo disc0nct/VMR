@@ -2,18 +2,27 @@
 
 package main
 
-import "golang.org/x/sys/windows"
+import (
+	"path/filepath"
 
-// freeMBSystem reports free MB on the system volume (typically C:), where
-// wusa/choco/MSI staging needs space. This is what the server-side schedule
-// precheck gates on (field-test round 3: the precheck could previously only
-// see request-injected numbers, never the host's actual disk).
-func freeMBSystem() (float64, bool) {
-	var freeAvail, total, totalFree uint64
-	path, err := windows.UTF16PtrFromString(`C:\`)
+	"golang.org/x/sys/windows"
+)
+
+// freeMBSystemForDir reports free MB on the volume hosting dir (where the
+// agent data dir lives and wusa/choco/MSI staging needs space) — the volume
+// the server-side schedule precheck actually gates on. Empty dir falls back
+// to the system volume (C:\). Replaces the old hardcoded-C:\ probe, which
+// lied on hosts with the data dir on D:\ or a mount point.
+func freeMBSystemForDir(dir string) (float64, bool) {
+	vol := filepath.VolumeName(filepath.Clean(dir))
+	if vol == "" {
+		vol = `C:`
+	}
+	path, err := windows.UTF16PtrFromString(vol + `\`)
 	if err != nil {
 		return 0, false
 	}
+	var freeAvail, total, totalFree uint64
 	if err := windows.GetDiskFreeSpaceEx(path, &freeAvail, &total, &totalFree); err != nil {
 		return 0, false
 	}

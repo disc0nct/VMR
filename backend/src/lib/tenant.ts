@@ -11,6 +11,17 @@ const CACHE_CAP = 5000;
 type CacheEntry = { id: string | null; at: number };
 const cache = new Map<string, CacheEntry>();
 
+/** Invalidate the claim→tenant cache (call after any tenant create/update/delete).
+ * Currently wired in seed.ts — the ONLY production tenant writer (no tenant
+ * CRUD API exists; enroll is resolve-only since the hardening campaign), so
+ * every other mutation site is a test fixture. Worst case without a call is a
+ * ≤60s stale read, bounded by CACHE_TTL_MS. If a tenant API is ever added,
+ * it MUST call this (grep for callers when adding one). */
+export function invalidateTenantCache(key?: string): void {
+  if (key) cache.delete(key);
+  else cache.clear();
+}
+
 /** Resolve the CURRENT request's tenant id: JWT tenantId (id or legacy name)
  *  first, then the 'default' tenant (single-tenant deployments). null = unresolved. */
 export async function currentTenantId(req: any): Promise<string | null> {

@@ -7,6 +7,7 @@ import { EvidenceDiff as EvidenceDiffShared } from "./evidence-diff";
 import { useRole } from "./rbac";
 import { authHeaders } from "./auth";
 import { Alert, Button, Card, Chip, Skeleton, Tooltip } from "@heroui/react";
+import { EmptyState } from "./ui";
 import { humanStatus } from "./format";
 import { API } from "./api";
 
@@ -66,15 +67,15 @@ export function EolPosture() {
             </div>
             <div className="mono text-xs text-text-muted mt-1">{meanDays > 0 ? `mean ${meanDays} days past EOL` : "no days-past-EOL data"} • {Math.round(coverage * 100)}% EOL exceptions active</div>
             <div className="mt-auto pt-3 grid grid-cols-3 gap-2 mono text-2xs text-text-secondary">
-              <div className="border border-[var(--border-default)] rounded bg-[var(--bg-app)] px-2 py-1.5">
-                <div className="text-[var(--danger)] font-bold">{summary?.byState?.eol ?? 0}</div>
+              <div className="border border-border-default rounded bg-bg-app px-2 py-1.5">
+                <div className="text-danger font-bold">{summary?.byState?.eol ?? 0}</div>
                 <div>end of life</div>
               </div>
-              <div className="border border-[var(--border-default)] rounded bg-[var(--bg-app)] px-2 py-1.5">
+              <div className="border border-border-default rounded bg-bg-app px-2 py-1.5">
                 <div className="text-warning font-bold">{(summary?.byState?.approaching_eol ?? 0) + (summary?.byState?.eol_grace ?? 0)}</div>
                 <div>EOL soon</div>
               </div>
-              <div className="border border-[var(--border-default)] rounded bg-[var(--bg-app)] px-2 py-1.5">
+              <div className="border border-border-default rounded bg-bg-app px-2 py-1.5">
                 <div className="text-accent font-bold">{summary?.byState?.supported ?? 0}</div>
                 <div>supported</div>
               </div>
@@ -101,7 +102,7 @@ function ErrorStateInline({ message, onRetry }: { message: string; onRetry: () =
 function EmptyStateCompact({ title, description }: { title: string; description: string }) {
   return (
     <div className="flex flex-col items-center justify-center py-8 px-4 text-center">
-      <div className="w-10 h-10 rounded-full bg-[var(--bg-code)] border border-[var(--border-default)] flex items-center justify-center mb-3">
+      <div className="w-10 h-10 rounded-full bg-[var(--bg-code)] border border-border-default flex items-center justify-center mb-3">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--text-muted)" strokeWidth="1.5"><path strokeLinecap="round" strokeLinejoin="round" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>
       </div>
       <div className="text-sm font-medium text-text-primary">{title}</div>
@@ -111,7 +112,9 @@ function EmptyStateCompact({ title, description }: { title: string; description:
 }
 
 export function KpiCard({ label, value, trend, accent, foot }: { label: string; value: string; trend: string; accent: string; foot: string }) {
-  const accentBorder = accent === "vermilion" ? "border-[var(--danger)]/50" : accent === "amber" ? "border-[var(--warning)]/40" : "border-[var(--accent)]/30";
+  // color="accent" is a first-class HeroUI v3 Chip color (verified against
+  // the v3 docs) and maps to the brand --accent token in globals.css.
+  const accentBorder = accent === "vermilion" ? "border-danger/50" : accent === "amber" ? "border-[var(--warning)]/40" : "border-[var(--accent)]/30";
   const trendColor = accent === "vermilion" ? "danger" : accent === "amber" ? "warning" : "accent";
   return (
     <Card className={accentBorder}>
@@ -173,10 +176,10 @@ export function RiskBurndown({ trends, burndown, loading }: { trends?: any; burn
               <Area type="monotone" dataKey="risk" stroke="var(--warning)" fill="url(#g)" strokeWidth={2} dot={{ r: 3, cursor: "pointer" }} activeDot={{ r: 5, cursor: "pointer" }} />
             </AreaChart>
           </ResponsiveContainer>
-          {!hasReal && <div className="absolute inset-0 flex items-center justify-center"><span className="mono text-xs bg-[var(--bg-app)]/90 border border-[var(--border-default)] rounded px-2 py-1 text-text-muted">No data — add a host to generate risk history</span></div>}
+          {!hasReal && <div className="absolute inset-0 flex items-center justify-center" role="status" aria-live="polite"><span className="mono text-xs bg-bg-app/90 border border-border-default rounded px-2 py-1 text-text-muted">No data — add a host to generate risk history</span></div>}
         </div>
         {sel && (
-          <div className="mt-2 mono text-2xs rounded border border-[var(--border-default)] bg-[var(--bg-app)] px-2 py-1.5 flex items-center justify-between gap-2 flex-wrap">
+          <div className="mt-2 mono text-2xs rounded border border-border-default bg-bg-app px-2 py-1.5 flex items-center justify-between gap-2 flex-wrap">
             <span className="text-text-primary">
               Week {sel.w}: risk avg {sel.risk ?? "—"}
               {riskDelta != null && <span className={riskDelta <= 0 ? "text-accent" : "text-danger"}> ({riskDelta > 0 ? "▲ +" : "▼ "}{riskDelta} vs {prev?.w})</span>}
@@ -230,25 +233,30 @@ export function KevCountdown({ findings, hostById, nextKev }: { findings?: any[]
   const overdue = diffMs < 0;
   return (
     <Link href="/findings?kev=true" title="Open the KEV findings queue" className="block">
-      <Card className={overdue ? "border-[var(--danger)]/50 bg-[var(--danger)]/20" : "border-[var(--danger)]/30 bg-[var(--danger)]/10"}>
+      <Card className={overdue ? "border-danger/50 bg-danger/20" : "border-danger/30 bg-danger/10"}>
         <Card.Content className="p-4">
-          <div className="text-sm font-semibold flex items-center gap-2"><span className="w-2 h-2 rounded-full bg-[var(--danger)] transition-opacity" /> KEV COUNTDOWN {overdue && <Chip color="danger" size="sm" variant="soft">OVERDUE</Chip>}</div>
+          <div className="text-sm font-semibold flex items-center gap-2"><span className="w-2 h-2 rounded-full bg-danger transition-opacity" /> KEV COUNTDOWN {overdue && <Chip color="danger" size="sm" variant="soft">OVERDUE</Chip>}</div>
           <div className="mt-2 mono text-2xl font-bold">{overdue ? '00' : String(diffH).padStart(2,'0')}<span className="text-sm text-text-secondary">h</span> {overdue ? '00' : String(diffM).padStart(2,'0')}<span className="text-sm text-text-secondary">m</span></div>
           <div className="text-xs text-text-secondary mt-1">{kev.vulnerability.cveId} • {kev.vulnerability.description?.slice(0,40)} • {kev.hostname || kev.device?.hostname || hostById?.[kev.deviceId] || kev.deviceId} • SLA {slaDue.toLocaleDateString()}</div>
-          <div className="mt-2 mono text-xs bg-[var(--bg-app)] border border-[var(--danger)]/20 rounded px-2 py-1 text-text-secondary">SLA {slaDue.toLocaleString()} {kev.riskScore ? `• risk ${kev.riskScore}` : ''} • click to open KEV queue →</div>
+          <div className="mt-2 mono text-xs bg-bg-app border border-danger/20 rounded px-2 py-1 text-text-secondary">SLA {slaDue.toLocaleString()} {kev.riskScore ? `• risk ${kev.riskScore}` : ''} • click to open KEV queue →</div>
         </Card.Content>
       </Card>
     </Link>
   );
 }
 
-export function FindingStream({ findings, onRemediate }: { findings: any[]; onRemediate?: (f: any) => void }) {
+export function FindingStream({ findings, onRemediate, onRetry }: { findings: any[]; onRemediate?: (f: any) => void; onRetry?: () => void }) {
   const { can } = useRole();
   const canRemediate = can("approve");
+  // Empty fleet uses the shared EmptyState (design-system consistent) with
+  // an optional retry action — never a bare plain-text card (fix #14).
   if (!findings.length) return (
-    <Card>
-      <Card.Content className="p-6 text-sm text-text-muted">No findings yet — install an agent on a host; it scans every 6h and findings appear here automatically.</Card.Content>
-    </Card>
+    <EmptyState
+      icon="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"
+      title="No findings yet"
+      description="Install an agent on a host; it scans every 6h and findings appear here automatically."
+      action={onRetry ? <HButton variant="secondary" size="sm" onPress={onRetry}>Retry</HButton> : undefined}
+    />
   );
   return (
     <Card>
@@ -260,7 +268,7 @@ export function FindingStream({ findings, onRemediate }: { findings: any[]; onRe
         <div className="divide-y divide-[var(--border-default)]">
           {findings.map((f:any)=>(
             <div key={f.id} className="px-4 py-3 hover:bg-[var(--bg-surface-hover)] flex gap-3">
-              <div className={`mt-1 w-1.5 h-1.5 rounded-full shrink-0 ${f.vulnerability.kev ? "bg-[var(--danger)]" : f.riskScore>=80 ? "bg-[var(--warning)]" : "bg-[var(--border-strong)]"}`} />
+              <div className={`mt-1 w-1.5 h-1.5 rounded-full shrink-0 ${f.vulnerability.kev ? "bg-danger" : f.riskScore>=80 ? "bg-[var(--warning)]" : "bg-[var(--border-strong)]"}`} />
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="mono text-xs font-semibold">{f.vulnerability.cveId}</span>
@@ -325,11 +333,11 @@ export function RemediationKanban({ tasks, hostById, loading }: { tasks: any[]; 
         <div className="grid grid-cols-2 md:grid-cols-4 gap-2 mt-3">
           {ORDER.map((k)=>{ const list = cols[k] as any[]; const extra = list.length - MAX_SHOWN;
             return (
-            <Link key={k} href={`/remediations?status=${k}`} className="rounded bg-[var(--bg-app)] border border-[var(--border-default)] p-2 block hover:border-accent/50 transition-colors" title={`Open the ${k.replace(/_/g, " ")} queue`}>
+            <Link key={k} href={`/remediations?status=${k}`} className="rounded bg-bg-app border border-border-default p-2 block hover:border-accent/50 transition-colors" title={`Open the ${k.replace(/_/g, " ")} queue`}>
               <div className="mono text-[11px] tracking-wide text-text-muted">{humanStatus(k).toUpperCase()} • {list.length} {list.length > 0 && <span className="text-accent">→</span>}</div>
               <div className="mt-1.5 space-y-1.5">
                 {list.slice(0, MAX_SHOWN).map((t:any)=>(
-                  <div key={t.id} className="mono text-xs bg-[var(--bg-surface)] border border-[var(--border-default)] rounded px-2 py-1">{t.action}<div className="text-text-muted truncate">{hostById?.[t.deviceId] || t.hostname || t.deviceId}</div></div>
+                  <div key={t.id} className="mono text-xs bg-[var(--bg-surface)] border border-border-default rounded px-2 py-1">{t.action}<div className="text-text-muted truncate">{hostById?.[t.deviceId] || t.hostname || t.deviceId}</div></div>
                 ))}
                 {!list.length && <div className="mono text-xs text-text-muted/60">—</div>}
                 {extra > 0 && <div className="mono text-2xs text-accent">+{extra} more</div>}
@@ -391,7 +399,7 @@ export function SeverityMix({ findings, total: totalProp, severity, loading }: {
         {loading ? (
           <Skeleton className="h-[140px] w-full" />
         ) : total === 0 ? (
-          <div className="mono text-xs text-text-muted mt-3 bg-[var(--bg-app)] border border-dashed border-[var(--border-default)] rounded p-3 text-center">No findings yet</div>
+          <div role="status" aria-live="polite" className="mono text-xs text-text-muted mt-3 bg-bg-app border border-dashed border-border-default rounded p-3 text-center">No findings yet</div>
         ) : (
           <div className="h-[140px] mt-3">
             <ResponsiveContainer width="100%" height="100%">
@@ -449,7 +457,7 @@ export function OsMix({ devices, loading }: { devices?: any[]; loading?: boolean
         {loading ? (
           <Skeleton className="h-[180px] w-full" />
         ) : total === 0 ? (
-          <div className="mono text-xs text-text-muted mt-3 bg-[var(--bg-app)] border border-dashed border-[var(--border-default)] rounded p-3 text-center">No hosts enrolled yet</div>
+          <div role="status" aria-live="polite" className="mono text-xs text-text-muted mt-3 bg-bg-app border border-dashed border-border-default rounded p-3 text-center">No hosts enrolled yet</div>
         ) : (
           <div className="h-[180px] mt-3">
             <ResponsiveContainer width="100%" height="100%">

@@ -1,5 +1,12 @@
 $ErrorActionPreference="Continue"
-Start-Process -FilePath "node" -ArgumentList "dist/main.js" -WorkingDirectory "C:\Users\disc0nect\Documents\VMR\backend" -WindowStyle Hidden
+# $PSScriptRoot-relative (no hardcoded user paths): repo root is the parent of backend/.
+$RepoRoot = Split-Path -Parent $PSScriptRoot
+$BackendDir = $PSScriptRoot
+# Require a fresh backend build first (a running node dist/main.js serves STALE code otherwise).
+Write-Host "Rebuilding backend via scripts/rebuild.ps1 -Backend (abort if build fails)..." -ForegroundColor Yellow
+& (Join-Path $RepoRoot "scripts\rebuild.ps1") -Backend
+if ($LASTEXITCODE -ne 0) { Write-Host "E2E ABORT: backend rebuild failed" -ForegroundColor Red; exit 1 }
+Start-Process -FilePath "node" -ArgumentList "dist/main.js" -WorkingDirectory $BackendDir -WindowStyle Hidden
 $ok=$false; foreach($i in 1..15){ Start-Sleep -Milliseconds 800; try { Invoke-RestMethod -Uri "http://localhost:3001/health" -TimeoutSec 2 | Out-Null; $ok=$true; break } catch {} }
 if(-not $ok){ Write-Host "BACKEND NEVER CAME UP" -ForegroundColor Red; exit 1 }
 $API="http://localhost:3001/api/v1"
@@ -145,9 +152,18 @@ T "14a user created: $($nu.user.email) ($($nu.user.role))" ($nu.user.role -eq "V
 $ul=Invoke-RestMethod -Uri "$API/users" -Headers $h -TimeoutSec 5
 T "14b users list total=$($ul.total)" ($ul.total -ge 6)
 # 15 vmrctl smoke
-$vt = node ../vmrctl.js status 2>&1 | Out-String
+$vt = node (Join-Path $RepoRoot "vmrctl.js") status 2>&1 | Out-String
 T "15 vmrctl status works" ($vt -match "VMR on-prem")
 
-Stop-Process -Name node -ErrorAction SilentlyContinue
+# Scoped kill by port/title (never bare Stop-Process -Name node which kills every node on the box).
+try {
+  Get-Process -Name "node" -ErrorAction SilentlyContinue | ForEach-Object {
+    try {
+      $c = Get-NetTCPConnection -OwningProcess $_.Id -ErrorAction SilentlyContinue | Where-Object { $_.LocalPort -eq 3001 }
+      if ($c) { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue }
+    } catch {}
+  }
+} catch {}
+Get-Process | Where-Object { $_.MainWindowTitle -like "VMR Backend*" } | Stop-Process -Force -ErrorAction SilentlyContinue
 Write-Host ""
 Write-Host "=== E2E RESULT: $P passed, $F failed ===" -ForegroundColor $(if($F -eq 0){"Green"}else{"Red"})

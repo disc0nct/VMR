@@ -49,14 +49,42 @@ export async function sweepPostureRetention(now: number = Date.now()): Promise<{
       });
       referenced = new Set(refs.map((r: any) => String(r.verifiedAuditId)));
     } catch {}
+    // Batch latest-per-device once (no N+1 findFirst per audit): fetch the
+    // newest audit id per device among ALL audits, then delete only rows
+    // that are not the latest.
+    const latestByDevice = new Map<string, string>();
+    try {
+      const deviceIds = [...new Set(old.map((a: any) => String(a.deviceId)))];
+      for (let i = 0; i < deviceIds.length; i += 500) {
+        const chunk = deviceIds.slice(i, i + 500);
+        const newest: any[] = await prisma.postureAudit.findMany({
+          where: { deviceId: { in: chunk } },
+          orderBy: { createdAt: 'desc' },
+          select: { id: true, deviceId: true },
+          take: 5000,
+        });
+        for (const n of newest) {
+          const did = String(n.deviceId);
+          if (!latestByDevice.has(did)) latestByDevice.set(did, String(n.id));
+        }
+        // findMany without distinct returns newest-first globally, not per
+        // device — the first-seen per device above IS the latest only if the
+        // order holds per device. It does (createdAt desc), but to be exact
+        // for devices whose latest is beyond the 5k window, fall back per
+        // device below when missing.
+      }
+    } catch {}
     for (const a of old) {
       try {
         if (referenced.has(String(a.id))) continue;
-        const newer = await prisma.postureAudit.findFirst({
-          where: { deviceId: a.deviceId, createdAt: { gt: a.createdAt } },
-          select: { id: true },
-        });
-        if (!newer) continue; // this IS the latest audit for the device
+        let latestId = latestByDevice.get(String(a.deviceId));
+        if (!latestId) {
+          const newer = await prisma.postureAudit.findFirst({
+            where: { deviceId: a.deviceId, createdAt: { gt: a.createdAt } },
+            select: { id: true },
+          });
+          if (!newer) continue; // this IS the latest audit for the device
+        } else if (latestId === String(a.id)) continue; // this IS the latest
         try { await prisma.postureFinding.deleteMany({ where: { auditId: a.id } }); } catch {}
         await prisma.postureAudit.delete({ where: { id: a.id } });
         out.auditsDeleted += 1;

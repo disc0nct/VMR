@@ -308,22 +308,30 @@ async function ingestTick(): Promise<void> {
   const pending = listPendingJobs();
   if (!pending.length) return;
   const batch = pending.slice(0, Math.max(1, ingestConcurrency - ingestActive));
-  for (const job of batch) {
+  // Parallel batch up to the pool limit (default 4, env INGEST_CONCURRENCY):
+  // jobs are independent devices; serial drain stalled fleet check-ins.
+  await Promise.all(batch.map(async (job) => {
     // Re-read: a concurrent tick may have taken it first.
     const fresh = readJobFile(job.jobId);
-    if (!fresh || fresh.status !== 'pending') continue;
-    if (fresh.nextRunAt && fresh.nextRunAt > Date.now()) continue;
+    if (!fresh || fresh.status !== 'pending') return;
+    if (fresh.nextRunAt && fresh.nextRunAt > Date.now()) return;
     ingestActive++;
     try {
       await processOneJob(fresh);
     } finally {
       ingestActive--;
     }
-  }
+  }));
+}
+
+function defaultIngestConcurrency(): number {
+  const raw = parseInt(process.env.INGEST_CONCURRENCY || '', 10);
+  if (Number.isFinite(raw) && raw >= 1 && raw <= 16) return raw;
+  return 4;
 }
 
 export function startIngestWorker(opts: { concurrency?: number; pollMs?: number } = {}): { stop: () => void } {
-  ingestConcurrency = Math.max(1, opts.concurrency ?? 1);
+  ingestConcurrency = Math.max(1, opts.concurrency ?? defaultIngestConcurrency());
   const pollMs = opts.pollMs ?? 2000;
   if (ingestTimer) return { stop: stopIngestWorker };
   replayJournal();

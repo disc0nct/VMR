@@ -80,9 +80,11 @@ export default function PosturePage() {
   const [sevFilter, setSevFilter] = useState("All");
   const [busy, setBusy] = useState("");
   const [reloadKey, setReloadKey] = useState(0);
-  // Server-driven pagination (when the API returns total/page/pageSize);
-  // null = server did not paginate, fall back to client-side slicing.
-  const [serverTotal, setServerTotal] = useState<number | null>(null);
+  // Server total from the /posture/findings envelope (single server-paged
+  // path, fix #12): the endpoint ALWAYS returns `total`, so this is a plain
+  // number (no null dual-mode). The pager reads it whenever no client filter
+  // is active; see the fetch below for why filtering keeps a wide window.
+  const [serverTotal, setServerTotal] = useState(0);
   const [remError, setRemError] = useState("");
   // Findings pagination (Findings-page design: shared Pager BELOW the card).
   const [page, setPage] = useState(1);
@@ -124,33 +126,35 @@ export default function PosturePage() {
     return () => clearTimeout(t);
   }, [page, pageSize, q, findings.length]);
 
-  // Filter-after-paginate guard: searching/filtering a 20-row server slice
-  // would only search the current page. When a filter is active, fetch the
-  // server max (page=1, pageSize=500) once and page client-side over the
-  // filtered set; otherwise use server pagination as before. effPage/effSize
-  // freeze while filtering so page turns do not refetch the same 500 rows.
+  // Single server-paged path (fix #12): the fetch always sends page/pageSize
+  // and the pager always reads the server `total` when unfiltered. The ONLY
+  // exception is an active search/severity filter: /posture/findings has no
+  // ?q filter (backend stream owns adding one), so filtering a 20-row server
+  // slice would only search the current page. While filtered we fetch the
+  // wide window (page=1, pageSize=500) once and page client-side over the
+  // filtered set — intentional and documented, not a silent second mode.
+  // (DEFERRED full removal: needs backend ?q/?status support.)
   const filterActive = q.trim() !== "" || sevFilter !== "All";
-  const effPage = filterActive ? 1 : page;
-  const effSize = filterActive ? 500 : pageSize;
+  const fetchPage = filterActive ? 1 : page;
+  const fetchSize = filterActive ? 500 : pageSize;
 
   useEffect(() => {
     const ctrl = new AbortController();
     const sig = ctrl.signal;
     setLoadError("");
     setRemError("");
-    fetch(`${API}/posture/findings?page=${effPage}&pageSize=${effSize}`, { headers: authHeaders(), signal: sig })
+    fetch(`${API}/posture/findings?page=${fetchPage}&pageSize=${fetchSize}`, { headers: authHeaders(), signal: sig })
       .then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
           .then((d) => {
             if (sig.aborted) return;
             setDevices(d.devices || []);
             setSkippedHosts(d.skippedHosts || []);
             setFindings(d.findings || []);
-            // Server pagination is optional: only trust it when the fields
-            // are present with the expected shapes.
+            // The endpoint always returns `total` (0 on the empty fallback).
             if (typeof d.total === "number" && Number.isFinite(d.total)) {
               setServerTotal(d.total);
             } else {
-              setServerTotal(null);
+              setServerTotal((d.findings || []).length);
             }
           })
       .catch((e: any) => { if (sig.aborted || e?.name === "AbortError") return; setLoadError("Failed to load posture data. Check the API and retry."); });
@@ -166,7 +170,7 @@ export default function PosturePage() {
       setReloadKey((k) => k + 1);
     }, 30000);
     return () => { ctrl.abort(); clearInterval(t); };
-  }, [reloadKey, effPage, effSize, filterActive]);
+  }, [reloadKey, fetchPage, fetchSize]);
 
   // Evidence line for a remediation row: verified -> the proving audit;
   // failed/rejected -> the reason or command output excerpt.
@@ -290,14 +294,13 @@ export default function PosturePage() {
     return true;
   }), [findings, sevFilter, q]);
 
-  // Pagination: prefer the server total when the API paginates (the fetch
-  // above already asked for this page); otherwise slice client-side as
-  // before. While filtering, force the client path over the 500-row set so
-  // search covers more than the current page. Page resets on filter changes
-  // and clamps when the set shrinks.
+  // Pagination: the server total drives the pager whenever no client filter
+  // is active (the fetch already asked for this page); while filtering, page
+  // client-side over the wide-window filtered set. Page resets on filter
+  // changes and clamps when the set shrinks.
   useEffect(() => { setPage(1); }, [q, sevFilter, pageSize]);
-  const serverPaged = serverTotal !== null && !filterActive;
-  const displayTotal = serverPaged ? (serverTotal as number) : filtered.length;
+  const serverPaged = !filterActive;
+  const displayTotal = serverPaged ? serverTotal : filtered.length;
   const totalPages = Math.max(1, Math.ceil(displayTotal / pageSize));
   const safePage = Math.min(Math.max(1, page), totalPages);
   const paged = serverPaged ? filtered : filtered.slice((safePage - 1) * pageSize, safePage * pageSize);

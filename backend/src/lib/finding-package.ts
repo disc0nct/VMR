@@ -113,3 +113,6 @@ export function firstFixed(raw: unknown): string {
   const first = String(raw ?? '').split(',')[0].trim();
   return !first || /^none$/i.test(first) ? 'latest' : first;
 }
+
+/** Alias for cross-stream parity (frontend mirror): same as firstFixed. */
+export const firstFixedVersion = firstFixed;
