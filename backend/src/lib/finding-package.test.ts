@@ -34,6 +34,12 @@ describe('deriveFindingPackage', () => {
     expect(deriveFindingPackage({ verified: true, priorEvidence: { pkg: 'curl' } })).toBe('curl');
     expect(deriveFindingPackage({ scanner: 'trivy', pkg: '', target: 'Gemfile.lock' })).toBe('Gemfile.lock');
   });
+  it('legacy bare priorEvidence.name alias still resolves (old writers stored a plain name)', () => {
+    expect(deriveFindingPackage({ verified: true, priorEvidence: { name: 'legacy-pkg' } })).toBe('legacy-pkg');
+    // Structured identity keeps precedence over the bare alias.
+    expect(deriveFindingPackage({ priorEvidence: { name: 'legacy-pkg', pkg: 'real-pkg' } })).toBe('real-pkg');
+    expect(deriveFindingPackage({ software: { name: 'top-pkg' }, priorEvidence: { name: 'legacy-pkg' } })).toBe('top-pkg');
+  });
   it('accepts string JSON evidence (sqlite) and garbage safely', () => {
     expect(deriveFindingPackage('{"software":{"name":"lodash"}}')).toBe('lodash');
     expect(deriveFindingPackage('not-json')).toBe('');
