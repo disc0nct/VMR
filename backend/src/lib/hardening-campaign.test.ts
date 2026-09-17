@@ -371,6 +371,34 @@ describe('fix31 posture-sweep batch', () => {
     expect(t).toMatch(/groupBy/);
     expect(t).not.toMatch(/latestByDevice/);
   });
+  it('prunes old non-latest audits, keeps recent latest and old sole-latest', async () => {
+    if (!(await isDbAvailable())) return;
+    const DAY = 24 * 60 * 60 * 1000;
+    let tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
+    if (!tenant) tenant = await prisma.tenant.create({ data: { name: 'default' } as any });
+    const tag = uid();
+    const d1: any = await prisma.device.create({ data: { id: 'dev_psw_' + tag, tenantId: tenant.id, hostname: 'psw-' + tag, os: 'Linux', osVersion: '22.04', arch: 'x64', criticality: 2, group: 'default' } as any });
+    const d2: any = await prisma.device.create({ data: { id: 'dev_psw2_' + tag, tenantId: tenant.id, hostname: 'psw2-' + tag, os: 'Linux', osVersion: '22.04', arch: 'x64', criticality: 2, group: 'default' } as any });
+    try {
+      const mk = (deviceId: string, daysAgo: number) =>
+        prisma.postureAudit.create({ data: { deviceId, tool: 'lynis', toolVersion: '3.1.7', score: 60, grade: 'D', createdAt: new Date(Date.now() - daysAgo * DAY) } as any });
+      const a1 = await mk(d1.id, 100);
+      const a2 = await mk(d1.id, 95);
+      const a3 = await mk(d1.id, 0);
+      const b1 = await mk(d2.id, 100);
+      const { sweepPostureRetention } = await import('../worker/posture-sweep.js');
+      const out = await sweepPostureRetention();
+      expect(out.auditsDeleted).toBeGreaterThanOrEqual(2);
+      expect(await prisma.postureAudit.findUnique({ where: { id: a1.id } })).toBeNull();
+      expect(await prisma.postureAudit.findUnique({ where: { id: a2.id } })).toBeNull();
+      expect(await prisma.postureAudit.findUnique({ where: { id: a3.id } })).toBeTruthy();
+      expect(await prisma.postureAudit.findUnique({ where: { id: b1.id } })).toBeTruthy();
+    } finally {
+      await prisma.postureFinding.deleteMany({ where: { deviceId: { in: [d1.id, d2.id] } } }).catch(() => {});
+      await prisma.postureAudit.deleteMany({ where: { deviceId: { in: [d1.id, d2.id] } } }).catch(() => {});
+      await prisma.device.deleteMany({ where: { id: { in: [d1.id, d2.id] } } }).catch(() => {});
+    }
+  }, 60000);
 });
 
 // 32. ingest concurrency

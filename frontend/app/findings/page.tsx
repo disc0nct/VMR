@@ -316,6 +316,7 @@ export default function FindingsPage() {
     } catch {}
   }
   const [selected, setSelected] = useState<any | null>(null);
+  const [descExpanded, setDescExpanded] = useState(false);
   const [triageTarget, setTriageTarget] = useState<any | null>(null);
   const [bulkBusy, setBulkBusy] = useState(false);
   const [bulkDismissOpen, setBulkDismissOpen] = useState(false);
@@ -1541,7 +1542,7 @@ export default function FindingsPage() {
                             key={f.id}
                             id={f.id}
                             className="cursor-pointer"
-                            onAction={() => setSelected(f)}
+                            onAction={() => { setSelected(f); setDescExpanded(false); }}
                           >
                             <Table.Cell className="pe-0">
                               <Checkbox
@@ -1668,7 +1669,7 @@ export default function FindingsPage() {
           <div className="text-2xs text-text-muted mono">Sorted {sortDescriptor ? `${sortDescriptor.column} ${sortDescriptor.direction === "descending" ? "desc" : "asc"}` : "KEV-first via server ORDER is_kev DESC, risk DESC, sla_due ASC"}</div>
 
         {/* Right-hand detail drawer */}
-        <Drawer.Backdrop isOpen={!!selected} onOpenChange={(open) => { if (!open) setSelected(null); }}>
+        <Drawer.Backdrop isOpen={!!selected} onOpenChange={(open) => { if (!open) { setSelected(null); setDescExpanded(false); } }}>
           <Drawer.Content placement="right">
             <Drawer.Dialog aria-label="Finding details" className="sm:max-w-md">
               <Drawer.CloseTrigger />
@@ -1682,7 +1683,26 @@ export default function FindingsPage() {
               </Drawer.Header>
               <Drawer.Body>
                 <div className="space-y-3">
-              <div className="text-xs text-text-secondary leading-relaxed">{selDesc}</div>
+                  {(() => {
+                    const desc = selDesc;
+                    const isLong = desc.length > 280; // ~3 lines at text-xs
+                    if (!isLong) return <div className="text-xs text-text-secondary leading-relaxed">{desc}</div>;
+                    return (
+                      <div className="space-y-1">
+                        <div className={`text-xs text-text-secondary leading-relaxed transition-all duration-200 ${descExpanded ? "" : "line-clamp-3 overflow-hidden"}`}>
+                          {desc}
+                        </div>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          onPress={() => setDescExpanded(!descExpanded)}
+                          className="text-accent hover:text-accent/80 font-medium text-xs px-0 py-0.5"
+                        >
+                          {descExpanded ? "Show Less" : "Read More"}
+                        </Button>
+                      </div>
+                    );
+                  })()}
               <div className="grid grid-cols-2 gap-2 mono text-xs">
                 <div className="border border-border-default rounded p-2">
                   <div className="text-2xs text-text-muted uppercase">CVSS</div>
