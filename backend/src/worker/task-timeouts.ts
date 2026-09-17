@@ -23,19 +23,46 @@ export type SweepOutcome = { timedOut: number; retried: number; parked: number }
  * chain within the last 24h) and park anything beyond that for an operator.
  *
  * Race safety (Task 2): the sweep snapshots overdue rows, then claims each
- * one with a conditional updateMany constrained to (id + snapshotted
- * updatedAt + still-active status) inside a transaction that also creates
- * the retry. An agent success committed after the snapshot fails the match
- * (count 0) and wins — the stale sweep write never overwrites it, no retry
- * is created, and no audit/breaker side effect fires for the unclaimed row.
+ * one with a conditional updateMany constrained to (id + still-active status
+ * + updatedAt no newer than the snapshot) inside a transaction that also
+ * creates the retry. An agent success committed after the snapshot fails the
+ * match (count 0) and wins — the stale sweep write never overwrites it, no
+ * retry is created, and no audit/breaker side effect fires for the unclaimed
+ * row. The recency half is `lte`, not bare equality: PG timestamptz
+ * round-trips through the driver at lower precision than it stores, so a
+ * read-side upward rounding must not look like a rival write (silent no-op),
+ * while any genuine rival write bumps updatedAt ~hours forward and still
+ * defeats the claim. Status-preserving touches (e.g. auto-dispatch wait
+ * markers) also bump updatedAt, so the predicate still protects them.
  * A module-level overlap guard collapses concurrent timer callbacks (and
  * concurrent callers) into a single running sweep.
  */
 let sweepRunning = false;
 
+// Test-only: overlap-guard toggle so the concurrent-sweep test can force two
+// sweeps to truly race the conditional claim (guard ON collapses them into
+// one execution before any claim runs). Default ON (prod behavior).
+let sweepGuardEnabled = true;
+export function __setTaskTimeoutSweepGuardForTests(on: boolean): void {
+  sweepGuardEnabled = on;
+}
+
+// Test seam (Task 2 fix-round): awaited per overdue row AFTER the snapshot
+// but BEFORE the claim transaction opens, so race tests can deterministically
+// interleave T1 (rival write) between T0 (snapshot) and T2 (claim). It MUST
+// sit outside $transaction: an interactive tx takes a SQLite write lock, so a
+// delay inside it would serialize the rival write behind the claim and the
+// T0->T1->T2 ordering would never actually happen (false-positive green).
+// Never set in prod. Reset with __setTaskTimeoutClaimHookForTests(null).
+type ClaimHook = (taskId: string) => Promise<void> | void;
+let claimHookForTests: ClaimHook | null = null;
+export function __setTaskTimeoutClaimHookForTests(fn: ClaimHook | null): void {
+  claimHookForTests = fn;
+}
+
 export async function sweepTimedOutTasks(now: number = Date.now()): Promise<SweepOutcome> {
   const out: SweepOutcome = { timedOut: 0, retried: 0, parked: 0 };
-  if (sweepRunning) return out;
+  if (sweepGuardEnabled && sweepRunning) return out;
   sweepRunning = true;
   try {
     if (!(await isDbAvailable())) return out;
@@ -91,9 +118,10 @@ export async function sweepTimedOutTasks(now: number = Date.now()): Promise<Swee
     let claimed = false;
     let createRetry = false;
     let retriesAlready = 0;
+    if (claimHookForTests) await claimHookForTests(t.id);
     await prisma.$transaction(async (tx) => {
       const res = await tx.remediationTask.updateMany({
-        where: { id: t.id, updatedAt: t.updatedAt, status: { in: ACTIVE_STATUSES } },
+        where: { id: t.id, updatedAt: { lte: t.updatedAt }, status: { in: ACTIVE_STATUSES } },
         data: { status: 'failed', resultJson: resultData, updatedAt: new Date(now) },
       });
       if (res.count !== 1) return; // someone else won the race
