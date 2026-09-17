@@ -10,8 +10,9 @@
  *
  * Precedence (first non-blank wins):
  *   software.name > pkg > package > OS label (evidence.os) > lifecycle label
- *   (EOL detectors) > priorEvidence.{software,pkg} (resolved rows) > trivy
- *   target file (lockfiles etc.) > '' (genuinely unknown).
+ *   (EOL detectors) > priorEvidence.{software,pkg} (resolved rows) > legacy
+ *   bare priorEvidence.name alias > trivy target file (lockfiles etc.) >
+ *   '' (genuinely unknown).
  */
 
 export type EvidenceLike = string | Record<string, any> | null | undefined;
@@ -101,6 +102,13 @@ export function deriveFindingPackage(raw: EvidenceLike, device?: DeviceFallback)
   if (top) return top;
   const prior = from(ev.priorEvidence);
   if (prior) return prior;
+  // Legacy alias (round-8 finding 7): very old writers stored a bare
+  // `priorEvidence.name` string instead of the structured software/pkg/
+  // package/os/lifecycle fields above. Checked AFTER the structured read so
+  // a real identity always wins; scoped to priorEvidence only (a top-level
+  // bare `name` is not a package signal and must not match).
+  const priorName = ev.priorEvidence && typeof ev.priorEvidence === 'object' ? s((ev.priorEvidence as any).name) : '';
+  if (priorName) return priorName;
   const target = s(ev.target);
   if (target && !['/', '.', '\\'].includes(target)) return target;
   return '';

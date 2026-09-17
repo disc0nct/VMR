@@ -7,6 +7,7 @@
  */
 import { prisma, isDbAvailable } from './prisma.js';
 import { isSqliteUrl } from './db.js';
+import { FINDING_OPERATOR_CLOSED } from './statuses.js';
 import { isVersionLess, compareVersions, dialectForVendor } from './version.js';
 import { deriveFindingPackage } from './finding-package.js';
 
@@ -347,10 +348,11 @@ export async function autoVerifySuccessTasks(deviceId: string): Promise<number> 
           data: { status: 'verify_failed', resultJson: (isSqliteUrl() ? JSON.stringify(merged) : merged) as any },
         });
         // The finding falls back to 'failed' (needs operator review) unless an
-        // operator already closed it (dismissed/false_positive/risk_accepted).
+        // operator already closed it — canonical set from lib/statuses.ts
+        // (plus verified_fixed: already proven, never re-failed by a park).
         if (t.findingId) {
           await prisma.finding.updateMany({
-            where: { id: t.findingId, status: { notIn: ['dismissed', 'false_positive', 'risk_accepted', 'verified_fixed'] } },
+            where: { id: t.findingId, status: { notIn: [...FINDING_OPERATOR_CLOSED, 'verified_fixed'] } },
             data: { status: 'failed' } as any,
           }).catch(() => {});
         }
@@ -381,7 +383,7 @@ export async function autoVerifySuccessTasks(deviceId: string): Promise<number> 
         // terminal decisions are never overwritten.
         const nextStatus = String(outcome.findingStatus || 'verified_fixed');
         await prisma.finding.updateMany({
-          where: { id: t.findingId, status: { notIn: ['dismissed', 'false_positive', 'risk_accepted'] } },
+          where: { id: t.findingId, status: { notIn: [...FINDING_OPERATOR_CLOSED] } },
           data: { status: nextStatus } as any,
         });
       }

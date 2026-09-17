@@ -145,6 +145,18 @@ export async function dispatch(eventOrOpts: any, data?: any, opts?: any): Promis
     matching = [];
   }
 
+  // Stored-webhook SSRF re-guard (round-8 finding 4): registration-time
+  // checks do not survive DNS changes, so re-resolve IMMEDIATELY before each
+  // dispatch fetch. Lazy import (routes owns the guard; routes imports this
+  // module, so a top-level import would cycle). Residual risk (documented):
+  // DNS TOCTOU between this check and fetch — a record rotating private
+  // inside that window is not caught; mitigation would need IP-pinned dial.
+  let isPrivate: ((raw: string) => Promise<boolean>) | null = null;
+  try {
+    const guardMod: any = await import('./routes.js');
+    if (typeof guardMod.isPrivateTarget === 'function') isPrivate = guardMod.isPrivateTarget;
+  } catch { /* guard unavailable: fail open to preserve delivery, registration+n8n guards still apply */ }
+
   // If no matching but CEF requested, we still want to emit CEF and log synthetic entry
   // Also keep behavior for generic webhooks: if no matching, return 0 delivered
   const timestamp = new Date().toISOString();
@@ -210,6 +222,23 @@ export async function dispatch(eventOrOpts: any, data?: any, opts?: any): Promis
       urlLower.includes('tactical');
 
     const started = Date.now();
+    // Dispatch-time re-guard (see above): stub URLs never reach the network
+    // so they skip the check; every REAL fetch is re-resolved first.
+    if (isPrivate && !isStubUrl) {
+      let refused = false;
+      try {
+        refused = await isPrivate(String(wh.url));
+      } catch {
+        refused = true; // guard error fails closed (isPrivateTarget itself never throws; belt-and-braces)
+      }
+      if (refused) {
+        const body = 'refused: webhook url resolves to a private/loopback/link-local target';
+        results.push({ webhookId: wh.id, status: 0, ok: false, body, error: true });
+        logger.warn({ event, webhook: wh.id }, 'webhook skipped: stored url resolves private (dispatch re-guard)');
+        pushLog({ id: wh.id + '_' + Date.now().toString(36), event, timestamp, provider: 'webhook', url: wh.url, status: 0, ok: false, latencyMs: Date.now() - started });
+        continue;
+      }
+    }
     if (isStubUrl) {
       logger.info({ event, webhook: wh.id, url: wh.url, format: isCef ? 'CEF' : 'JSON' }, 'webhook stub delivered (no network)');
       const r = { webhookId: wh.id, status: 200, ok: true, body: isCef ? cef : 'stub delivered', stub: true, ...(isCef ? { cef } : {}) };

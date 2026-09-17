@@ -53,4 +53,30 @@ describe("canonical status vocabulary (Task 5, backend)", () => {
     expect(src).toMatch(/deriveFindingPackage\(/);
     expect(src).not.toMatch(/ev\?\.software\?\.name \|\| ev\?\.priorEvidence\?\.pkg/);
   });
+
+  it("auto-verify.ts uses FINDING_OPERATOR_CLOSED, never a restated triple", async () => {
+    const src = readSrc("lib/auto-verify.ts");
+    expect(src).toMatch(/FINDING_OPERATOR_CLOSED/);
+    expect(src).not.toMatch(/\['dismissed', 'false_positive', 'risk_accepted'/);
+  });
+
+  it("remediation rollback uses FINDING_VERIFIED, never a restated verified pair", async () => {
+    const src = readSrc("modules/remediation/routes.ts");
+    expect(src).toMatch(/FINDING_VERIFIED/);
+    expect(src).not.toMatch(/\['verified_fixed', 'verified', 'in_progress'/);
+  });
+
+  it("report reappeared math uses FINDING_VERIFIED, never a restated bStatus pair", async () => {
+    const src = readSrc("modules/report/routes.ts");
+    expect(src).toMatch(/FINDING_VERIFIED/);
+    expect(src).not.toMatch(/bStatus === 'verified_fixed' \|\| bStatus === 'verified'/);
+  });
+
+  it("vuln bulk action map is validated against FINDING_STATUSES", async () => {
+    const src = readSrc("modules/vuln/routes.ts");
+    const bulkIdx = src.indexOf("vulnRouter.post('/bulk'");
+    expect(bulkIdx).toBeGreaterThan(-1);
+    const bulkBody = src.slice(bulkIdx, bulkIdx + 6000);
+    expect(bulkBody).toMatch(/FINDING_STATUSES/);
+  });
 });

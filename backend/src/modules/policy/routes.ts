@@ -4,7 +4,7 @@ import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb, parseJsonField, isSqliteUrl } from '../../lib/db.js';
 import { authRequired, requireRole } from '../../middleware/auth.js';
 import { currentTenantId } from '../../lib/tenant.js';
-import { defaultTenantId } from '../../lib/policy.js';
+import { defaultTenantId, policiesListed } from '../../lib/policy.js';
 export const policyRouter = Router();
 
 // Fallback when DB not available — real data is in Prisma (seeded)
@@ -24,7 +24,6 @@ policyRouter.get('/', async (req, res) => {
     // 'default' tenant they resolve to - previously this route only ever
     // listed the default tenant's rows regardless of caller.
     const isSuper = String((req as any).user?.role || '') === 'SuperAdmin';
-    const where: any = {};
     let tid: string | null = null;
     if (isSuper) {
       const want = String(req.query.tenantId || '').trim();
@@ -36,9 +35,10 @@ policyRouter.get('/', async (req, res) => {
     } else {
       tid = await currentTenantId(req) ?? await defaultTenantId();
     }
-    if (tid) where.tenantId = tid;
-    if (type) where.type = type;
-    const dbPols: any[] = await prisma.policy.findMany({ where, orderBy: { updatedAt: 'desc' } });
+    // Round-8 finding 5: the list read goes through the lib/policy.ts scoped
+    // helper (tenant-pinned; override/union semantics preserved by the
+    // caller-side tid resolution above) — no second raw path.
+    const dbPols: any[] = await policiesListed({ tenantId: tid, superAll: isSuper, type });
     const mapped = dbPols.map((p: any) => ({ ...p, configJson: parseJsonField(p.configJson), createdAt: p.createdAt.toISOString(), updatedAt: p.updatedAt.toISOString() }));
     return { policies: mapped, source: 'db' };
   }, async () => {

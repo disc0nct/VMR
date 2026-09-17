@@ -572,8 +572,8 @@ vulnRouter.get('/:id', async (req, res) => {
 
 const TRIAGE_ROLE_ORDER: Record<string, number> = { Viewer: 0, Auditor: 1, Analyst: 2, Operator: 3, TenantAdmin: 4, SuperAdmin: 5 };
 
-export async function triageFindingById(id: string, opts: { role: string | null; actorId: string | null; status?: string; dismissedReason?: string }) {
-  const { role, actorId, status, dismissedReason } = opts;
+export async function triageFindingById(id: string, opts: { role: string | null; actorId: string | null; status?: string; dismissedReason?: string; tenantId?: string | null }) {
+  const { role, actorId, status, dismissedReason, tenantId } = opts;
   const order = role ? (TRIAGE_ROLE_ORDER[role] ?? -1) : -1;
   const targetStatus = status || 'triaged';
   // RoleGate: Analyst+ can triage and mark false positives; Operator+ can dismiss or
@@ -596,6 +596,24 @@ export async function triageFindingById(id: string, opts: { role: string | null;
   if (!allowedStatuses.includes(targetStatus)) {
     throw { status: 400, error: 'Invalid status' };
   }
+  // Tenant guard (round-8 finding 1): triage/dismiss writes are tenant-scoped
+  // like every other finding write — a non-SuperAdmin caller moves ONLY rows
+  // in their own tenant (404, never 403: no cross-tenant existence
+  // disclosure). Checked BEFORE withDb: withDb swallows arm throws into the
+  // memory fallback, so an in-arm throw would not reliably 404. Errors fail
+  // closed (unknown owner or unresolvable caller tenant → 404).
+  if (role !== 'SuperAdmin') {
+    const owner: string | null = await withDb(async () => {
+      const f: any = await prisma.finding.findUnique({ where: { id }, select: { tenantId: true } });
+      return f ? String((f as any).tenantId || '') : null;
+    }, async () => {
+      const f = findings.find(x => x.id === id);
+      return f ? String((f as any)?.tenantId || '') : null;
+    });
+    if (!tenantId || owner === null || owner !== String(tenantId)) {
+      throw { status: 404, error: 'Not found' };
+    }
+  }
   const result = await withDb(async () => {
     const f: any = await prisma.finding.findUnique({ where: { id: id } });
     if (!f) return null;
@@ -605,7 +623,7 @@ export async function triageFindingById(id: string, opts: { role: string | null;
       where: { id: id },
       data: {
         status: targetStatus,
-        dismissedReason: ['dismissed', 'risk_accepted', 'false_positive'].includes(targetStatus) ? (dismissedReason || null) : null,
+        dismissedReason: [...FINDING_OPERATOR_CLOSED].includes(targetStatus) ? (dismissedReason || null) : null,
         lastSeen: new Date(),
         // Evidence unchanged here — do not rewrite evidenceJson verbatim
         // (a verbatim rewrite without ...findingIndexFields risks index drift
@@ -622,7 +640,7 @@ export async function triageFindingById(id: string, opts: { role: string | null;
     // CVE of the same package). Surface the siblings so the UI can offer
     // "apply to all N" (which posts back through /findings/bulk).
     let siblings: any[] = [];
-    if (['false_positive', 'dismissed', 'risk_accepted'].includes(targetStatus)) {
+    if ([...FINDING_OPERATOR_CLOSED].includes(targetStatus)) {
       try {
         const { deriveFindingPackage } = await import('../../lib/finding-package.js');
         const myPkg = deriveFindingPackage(updated.evidenceJson);
@@ -653,7 +671,7 @@ export async function triageFindingById(id: string, opts: { role: string | null;
     if (!f) return null;
     const prevStatus = f.status;
     f.status = targetStatus;
-    if (['dismissed', 'risk_accepted', 'false_positive'].includes(targetStatus)) {
+    if ([...FINDING_OPERATOR_CLOSED].includes(targetStatus)) {
       (f as any).dismissedReason = dismissedReason;
     } else {
       delete (f as any).dismissedReason;
@@ -673,20 +691,24 @@ vulnRouter.post('/bulk', async (req, res) => {
   // Optimized batch triage: ONE request for up to 100 findings (single HTTP
   // round-trip; per-row indexed updates; serial hash-chained audits).
   const { role, actorId } = getRoleFromReq(req);
+  const tenantId = await currentTenantId(req);
   const b: any = req.body ?? {};
   const ids = b.ids;
   if (!Array.isArray(ids) || ids.length === 0 || ids.length > 100 || !ids.every((x: any) => typeof x === 'string')) {
     return res.status(400).json({ error: 'ids must be a non-empty array of at most 100 finding ids' });
   }
-  const byAction: Record<string, string> = { dismiss: 'dismissed', dismissed: 'dismissed', reopen: 'open', triage: 'triaged', false_positive: 'false_positive', risk_accepted: 'risk_accepted' };
+  // Bulk action vocabulary maps onto the canonical finding statuses
+  // (lib/statuses.ts) — the membership check below keeps the two from
+  // drifting apart (round-8 finding 6).
+  const byAction: Record<string, (typeof FINDING_STATUSES)[number]> = { dismiss: 'dismissed', dismissed: 'dismissed', reopen: 'open', triage: 'triaged', false_positive: 'false_positive', risk_accepted: 'risk_accepted' };
   const targetStatus = byAction[b.action];
-  if (!targetStatus) {
+  if (!targetStatus || !(FINDING_STATUSES as readonly string[]).includes(targetStatus)) {
     return res.status(400).json({ error: 'action must be one of: dismiss, reopen, triage, false_positive, risk_accepted', code: 'VALIDATION' });
   }
   const results: any[] = [];
   for (const id of ids) {
     try {
-      const r = await triageFindingById(id, { role, actorId, status: targetStatus, dismissedReason: ['dismissed', 'risk_accepted', 'false_positive'].includes(targetStatus) ? b.reason : undefined });
+      const r = await triageFindingById(id, { role, actorId, tenantId, status: targetStatus, dismissedReason: [...FINDING_OPERATOR_CLOSED].includes(targetStatus) ? b.reason : undefined });
       results.push({ id, ok: true, status: (r as any).finding.status });
     } catch (e: any) {
       results.push({ id, ok: false, error: e?.error || 'Internal error' });
@@ -698,8 +720,9 @@ vulnRouter.post('/bulk', async (req, res) => {
 
 vulnRouter.post('/:id/triage', async (req, res) => {
   const { role, actorId } = getRoleFromReq(req);
+  const tenantId = await currentTenantId(req);
   try {
-    res.json(await triageFindingById(req.params.id, { role, actorId, status: req.body?.status, dismissedReason: req.body?.dismissedReason }));
+    res.json(await triageFindingById(req.params.id, { role, actorId, tenantId, status: req.body?.status, dismissedReason: req.body?.dismissedReason }));
   } catch (e: any) {
     const eb = toErrorBody(e);
     return res.status(eb.status).json(eb.body);
@@ -707,6 +730,11 @@ vulnRouter.post('/:id/triage', async (req, res) => {
 });
 
 vulnRouter.get('/vulns/list', async (_req, res) => {
+  // Design note (round-8 finding 9, reviewer-confirmed CORRECT): the
+  // vulnerability CATALOG is tenant-global by design — CVE rows carry no
+  // tenant column (one CVE is the same CVE for every tenant). FINDINGS are
+  // tenant-scoped (Finding.tenantId, guarded on every read/write). Do not
+  // "fix" this endpoint by adding tenant filtering to the catalog.
   const data = await withDb(async () => {
     const dbVulns = await prisma.vulnerability.findMany({ orderBy: { cvss: 'desc' } });
     return { vulnerabilities: dbVulns, source: 'db' };

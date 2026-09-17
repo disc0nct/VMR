@@ -44,10 +44,13 @@ export async function isPrivateTarget(raw: string): Promise<boolean> {
   };
   const v6Private = (ip: string): boolean => {
     const s = ip.toLowerCase();
-    if (s === '::1' || s === '::') return true;
-    if (s.startsWith('fc') || s.startsWith('fd')) return true; // unique-local
-    if (s.startsWith('fe80')) return true; // link-local (also fe90-febf forms)
-    if (s.startsWith('fe')) return true; // conservative: all fe00::/8 link-local range
+    if (s === '::1' || s === '::') return true; // loopback + unspecified
+    if (s.startsWith('fc') || s.startsWith('fd')) return true; // fc00::/7 unique-local
+    // fe80::/10 link-local only: the second hex digit is 8-b (fe80-febf).
+    // The old fe00::/8 blanket was over-broad — it also caught reserved
+    // fe00-fe7f/fec0-feff space that is not link-local.
+    const fe = /^fe([0-9a-f])/.exec(s);
+    if (fe && '89ab'.includes(fe[1])) return true;
     return false;
   };
   return addrs.every((a) => (a.family === 6 ? v6Private(a.address) : v4Private(a.address)));

@@ -175,6 +175,13 @@ async function deviceIdentityCheck(req: any, deviceId: string): Promise<'ok' | '
       }
     } catch {}
     const fpOk = !!fpHeader && !!dev.certFingerprint && fpHeader.toLowerCase() === dev.certFingerprint.toLowerCase();
+    // Round-8 finding 2: stamp the device-cert-authenticated device id for
+    // downstream route guards (remediation result/rollback bind task.deviceId
+    // to it). Stamped ONLY on fingerprint success — the JWT fallback below
+    // authenticates a USER, not a device, and must not gain device authority.
+    if (fpOk) {
+      try { (req as any).authDeviceId = deviceId; } catch {}
+    }
     if (!fpOk) {
       let jwtOk = false;
       let roleDenied = false;

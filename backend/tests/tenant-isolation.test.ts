@@ -224,3 +224,156 @@ describe("tenant isolation (H1/S1)", () => {
     expect(guardUses).toBeGreaterThanOrEqual(11);
   });
 });
+
+describe("triage tenant guard (finding 1: single + bulk)", () => {
+  it("tenant-A operator triage of a tenant-B finding → 404 and status unchanged", async () => {
+    if (!(await isDbAvailable())) return;
+    try {
+      const before: any = await prisma.finding.findUnique({ where: { id: F_B } });
+      const r = await request(app).post(`/api/v1/findings/${F_B}/triage`).set("Authorization", opA).send({ status: "triaged" });
+      expect(r.status).toBe(404);
+      const after: any = await prisma.finding.findUnique({ where: { id: F_B } });
+      expect(after?.status).toBe(before?.status);
+    } finally {
+      await prisma.finding.update({ where: { id: F_B }, data: { status: "open" } }).catch(() => {});
+    }
+  }, 30000);
+
+  it("tenant-A operator bulk triage of a tenant-B finding → ok:false and status unchanged", async () => {
+    if (!(await isDbAvailable())) return;
+    try {
+      const r = await request(app).post("/api/v1/findings/bulk").set("Authorization", opA).send({ ids: [F_B], action: "triage" });
+      expect(r.body.results?.[0]?.ok).toBe(false);
+      const after: any = await prisma.finding.findUnique({ where: { id: F_B } });
+      expect(after?.status).toBe("open");
+    } finally {
+      await prisma.finding.update({ where: { id: F_B }, data: { status: "open" } }).catch(() => {});
+    }
+  }, 30000);
+
+  it("tenant-B operator can triage their own finding (no over-blocking)", async () => {
+    if (!(await isDbAvailable())) return;
+    try {
+      const r = await request(app).post(`/api/v1/findings/${F_B}/triage`).set("Authorization", opB).send({ status: "triaged" });
+      expect(r.status).toBe(200);
+      expect(r.body.finding?.status).toBe("triaged");
+    } finally {
+      await prisma.finding.update({ where: { id: F_B }, data: { status: "open" } }).catch(() => {});
+    }
+  }, 30000);
+
+  it("SuperAdmin can triage cross-tenant (no over-blocking)", async () => {
+    if (!(await isDbAvailable())) return;
+    try {
+      const r = await request(app).post(`/api/v1/findings/${F_B}/triage`).set("Authorization", superAdmin).send({ status: "triaged" });
+      expect(r.status).toBe(200);
+    } finally {
+      await prisma.finding.update({ where: { id: F_B }, data: { status: "open" } }).catch(() => {});
+    }
+  }, 30000);
+});
+
+describe("device-cert task binding (finding 2: result/rollback)", () => {
+  const FP_A = "ca".repeat(32);
+  const FP_B = "cb".repeat(32);
+  const D_A = "dev_tiso_certa";
+  const D_B = "dev_tiso_certb";
+  const F_CA = "f_tiso_certa";
+  const F_CB = "f_tiso_certb";
+  const TK_RESULT = "t_tiso_cert_result";
+  const TK_ROLLBACK = "t_tiso_cert_rollback";
+  const TK_OWN = "t_tiso_cert_own";
+
+  async function fixtures() {
+    await prisma.remediationTask.deleteMany({ where: { id: { in: [TK_RESULT, TK_ROLLBACK, TK_OWN] } } }).catch(() => {});
+    await prisma.finding.deleteMany({ where: { id: { in: [F_CA, F_CB] } } }).catch(() => {});
+    await prisma.device.deleteMany({ where: { id: { in: [D_A, D_B] } } }).catch(() => {});
+    await prisma.device.create({ data: { id: D_A, tenantId: defaultTenantId, hostname: "tiso-certa", os: "Linux", osVersion: "22.04", arch: "x64", certFingerprint: FP_A } as any });
+    await prisma.device.create({ data: { id: D_B, tenantId: T_B, hostname: "tiso-certb", os: "Linux", osVersion: "22.04", arch: "x64", certFingerprint: FP_B } as any });
+    const vuln = await prisma.vulnerability.findUnique({ where: { cveId: CVE } });
+    await prisma.finding.create({ data: { id: F_CA, tenantId: defaultTenantId, deviceId: D_A, vulnerabilityId: vuln!.id, status: "open", riskScore: 50, evidenceJson: JSON.stringify({ software: { name: "tiso-pkg", version: "1.0" } }) } as any });
+    await prisma.finding.create({ data: { id: F_CB, tenantId: T_B, deviceId: D_B, vulnerabilityId: vuln!.id, status: "open", riskScore: 50, evidenceJson: JSON.stringify({ software: { name: "tiso-pkg", version: "1.0" } }) } as any });
+    const mk = (id: string, deviceId: string, findingId: string, extra: any = {}) =>
+      prisma.remediationTask.create({ data: { id, tenantId: T_B, deviceId, findingId, action: "pkg_update", paramsJson: JSON.stringify({ pkg: "tiso-pkg", targetVersion: "2.0" }), payloadHash: "tiso-cert", status: "pending_approval", ...extra } as any });
+    await mk(TK_RESULT, D_B, F_CB);
+    await mk(TK_ROLLBACK, D_B, F_CB, { status: "success", rollbackJson: JSON.stringify({ preState: { pkg: "tiso-pkg" } }) });
+    await mk(TK_OWN, D_B, F_CB);
+  }
+
+  async function cleanup() {
+    await prisma.remediationTask.deleteMany({ where: { id: { in: [TK_RESULT, TK_ROLLBACK, TK_OWN] } } }).catch(() => {});
+    await prisma.finding.deleteMany({ where: { id: { in: [F_CA, F_CB] } } }).catch(() => {});
+    await prisma.device.deleteMany({ where: { id: { in: [D_A, D_B] } } }).catch(() => {});
+  }
+
+  it("taskTenantAllowed denies a foreign device (unit: device-A vs device-B task)", async () => {
+    if (!(await isDbAvailable())) return;
+    const mod: any = await import("../src/modules/remediation/routes.js");
+    const taskOnB = { tenantId: T_B, deviceId: D_B };
+    expect(await mod.taskTenantAllowed(taskOnB, undefined, D_A)).toBe(false);
+    expect(await mod.taskTenantAllowed(taskOnB, undefined, D_B)).toBe(true);
+    // Worker/in-process synthetic reqs carry neither user nor device: passthrough preserved.
+    expect(await mod.taskTenantAllowed(taskOnB, undefined, undefined)).toBe(true);
+  }, 30000);
+
+  it("device-A cert cannot POST a result for a device-B task", async () => {
+    if (!(await isDbAvailable())) return;
+    await fixtures();
+    try {
+      const r = await request(app).post(`/api/v1/remediations/${TK_RESULT}/result`)
+        .set("X-VMR-Cert-Fingerprint", FP_A)
+        .send({ exitCode: 0, stdout: "cross-device forgery probe" });
+      expect([401, 404]).toContain(r.status);
+      const after: any = await prisma.remediationTask.findUnique({ where: { id: TK_RESULT } });
+      expect(after?.status).toBe("pending_approval");
+    } finally {
+      await cleanup();
+    }
+  }, 30000);
+
+  it("device-A cert cannot POST a rollback for a device-B task", async () => {
+    if (!(await isDbAvailable())) return;
+    await fixtures();
+    try {
+      const r = await request(app).post(`/api/v1/remediations/${TK_ROLLBACK}/rollback`)
+        .set("X-VMR-Cert-Fingerprint", FP_A)
+        .send({ reason: "cross-device rollback probe" });
+      expect([401, 404]).toContain(r.status);
+      const after: any = await prisma.remediationTask.findUnique({ where: { id: TK_ROLLBACK } });
+      expect(after?.status).toBe("success");
+    } finally {
+      await cleanup();
+    }
+  }, 30000);
+
+  it("device-B cert CAN post a result for its own task (no over-blocking)", async () => {
+    if (!(await isDbAvailable())) return;
+    await fixtures();
+    try {
+      const r = await request(app).post(`/api/v1/remediations/${TK_OWN}/result`)
+        .set("X-VMR-Cert-Fingerprint", FP_B)
+        .send({ exitCode: 1, stdout: "own-device result" });
+      expect(r.status).toBe(200);
+    } finally {
+      await cleanup();
+    }
+  }, 30000);
+});
+
+describe("deleteTaskById requires a user (finding 3)", () => {
+  it("delete without user throws and the row survives", async () => {
+    if (!(await isDbAvailable())) return;
+    const mod: any = await import("../src/modules/remediation/routes.js");
+    const id = "t_tiso_nouser_del";
+    try {
+      await prisma.remediationTask.deleteMany({ where: { id } }).catch(() => {});
+      await prisma.remediationTask.create({
+        data: { id, tenantId: defaultTenantId, deviceId: DEV_A, findingId: F_A, action: "pkg_update", paramsJson: JSON.stringify({ pkg: "tiso-pkg" }), payloadHash: "tiso-nouser", status: "pending_approval" } as any,
+      });
+      await expect(mod.deleteTaskById(id, "probe-actor", undefined)).rejects.toThrow();
+      expect(await prisma.remediationTask.findUnique({ where: { id } })).not.toBeNull();
+    } finally {
+      await prisma.remediationTask.deleteMany({ where: { id } }).catch(() => {});
+    }
+  }, 30000);
+});

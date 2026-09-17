@@ -57,4 +57,34 @@ describe("isPrivateTarget DNS+range guard (H3)", () => {
     // definition + webhook registration + n8n test (min).
     expect(uses).toBeGreaterThanOrEqual(3);
   });
+
+  it("v6 link-local is fe80::/10 only (fe00::/8 was over-broad)", async () => {
+    const isPrivateTarget = await guard();
+    expect(await isPrivateTarget("http://[fe80::1]/hook")).toBe(true);
+    expect(await isPrivateTarget("http://[febf::1]/hook")).toBe(true);
+    // Reserved/unassigned inside the old fe00::/8 blanket — not link-local.
+    expect(await isPrivateTarget("http://[fec0::1]/hook")).toBe(false);
+    expect(await isPrivateTarget("http://[fe00::1]/hook")).toBe(false);
+  });
+
+  it("stored-webhook dispatch re-resolves + refuses private targets before fetch", async () => {
+    const routesMod: any = await import("../src/modules/integration/routes.js");
+    const dispMod: any = await import("../src/modules/integration/dispatcher.js");
+    const uid = Math.random().toString(36).slice(2, 8);
+    const event = `ssrf.dispatch.probe.${uid}`;
+    const wh = { id: `wh_ssrf_${uid}`, url: "http://127.0.0.1:9/vmr-ssrf-probe", event, enabled: true };
+    routesMod.webhooks.push(wh);
+    try {
+      const result: any = await dispMod.dispatch(event, { probe: true });
+      // The seeded '*' demo webhook may stub-deliver the same event — assert
+      // on OUR webhook's own entry: refused before fetch, never delivered.
+      const mine = (result.results || []).find((r: any) => r.webhookId === wh.id);
+      expect(mine?.ok).toBe(false);
+      // Refusal (not a connection error): the body must say private-target.
+      expect(String(mine?.body || "")).toMatch(/private/i);
+    } finally {
+      const i = routesMod.webhooks.findIndex((w: any) => w.id === wh.id);
+      if (i >= 0) routesMod.webhooks.splice(i, 1);
+    }
+  });
 });

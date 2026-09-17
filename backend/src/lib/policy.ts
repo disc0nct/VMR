@@ -70,6 +70,37 @@ export async function policiesForTenant(tenantId?: string | null): Promise<any[]
 }
 
 /**
+ * Tenant-scoped policy LIST feed (console GET /policies): every enabled AND
+ * disabled row the caller may see, newest first. This is the tenant-pinned
+ * replacement for the old raw `policy.findMany` in policy/routes.ts, so the
+ * policy-scope lock stays green and no second raw path exists.
+ *
+ * Semantics preserved from the route it replaces:
+ *  - non-SuperAdmin: ONLY their own tenant (falling back to 'default' when
+ *    unresolvable); an unresolvable caller tenant lists unfiltered, exactly
+ *    as before (fail-open parity — the route, not this helper, owns that).
+ *  - SuperAdmin without a tenant filter (superAll): everything.
+ *  - SuperAdmin with tenantId: that tenant only.
+ *  - Optional `type` filter; NO enabled filter (the console lists disabled
+ *    policies too — unlike policiesScoped, which is the enabled-only
+ *    automation feed).
+ */
+export async function policiesListed(opts: { tenantId?: string | null; superAll?: boolean; type?: string }): Promise<any[]> {
+  const where: any = {};
+  if (opts.superAll && !opts.tenantId) {
+    // platform view: no tenant predicate
+  } else {
+    const dflt = await defaultTenantId();
+    const eff = opts.tenantId || (!opts.superAll ? dflt : null);
+    if (eff) where.tenantId = eff;
+  }
+  if (opts.type) where.type = opts.type;
+  try {
+    return await prisma.policy.findMany({ where, orderBy: { updatedAt: 'desc' } });
+  } catch { return []; }
+}
+
+/**
  * Tenant-grouped override feed (workers): most-recent enabled policy of
  * `type` per tenant, via the SAME override rule as policiesScoped. Lives here
  * (inside lib/policy.ts) so worker sweeps never issue a raw global

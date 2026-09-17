@@ -11,7 +11,7 @@ import { pickSoftwareRow, evaluateAbsenceVerification, isLifecycleDetectorFindin
 import { deriveFindingPackage } from '../../lib/finding-package.js';
 import { taskIndexFields, isKernelPinnedPkg } from '../../lib/finding-index.js';
 import { policyScoped, policiesScoped, policiesForTenant } from '../../lib/policy.js';
-import { FINDING_OPERATOR_CLOSED } from '../../lib/statuses.js';
+import { FINDING_OPERATOR_CLOSED, FINDING_VERIFIED } from '../../lib/statuses.js';
 import { runPrecheck } from './precheck.js';
 import { buildRollbackParams } from './validation.js';
 import { evaluateApproval } from './approval.js';
@@ -225,12 +225,22 @@ async function loadTask(id: string): Promise<{ task: any; where: 'db' | 'memory'
 
 // H1 tenant guard (round-7): every per-task route must prove the task belongs
 // to the caller's tenant — answers are 404 (never 403: do not disclose
-// cross-tenant existence). SuperAdmin bypasses (platform view). Requests
-// without a user identity (device-cert agent posts, in-process worker
-// synthetic reqs) already passed their own identity check at the gate —
-// there is no JWT tenant to scope, so they pass through.
-export async function taskTenantAllowed(task: { tenantId?: string } | null | undefined, user: any): Promise<boolean> {
+// cross-tenant existence). SuperAdmin bypasses (platform view).
+// Device-cert binding (round-8 finding 2): requests authenticated via device
+// certificate carry NO JWT user — the gate (main.ts deviceIdentityCheck)
+// stamps req.authDeviceId on fingerprint success. When it is present the
+// task's deviceId MUST equal it: a device may only touch its OWN tasks, and
+// that binding IS the authorization (JWT tenant scoping does not apply — the
+// device proves its tenant by holding its enrolled cert). This also fixes
+// non-default-tenant agents, whose result posts previously 404'd against the
+// JWT default-tenant fallback. Requests with NEITHER user NOR device
+// (in-process worker synthetic reqs, which passed their own identity check at
+// the gate) pass through as before.
+export async function taskTenantAllowed(task: { tenantId?: string; deviceId?: string } | null | undefined, user: any, authDeviceId?: string | null): Promise<boolean> {
   if (!task) return false;
+  if (authDeviceId) {
+    return !!task.deviceId && String(task.deviceId) === String(authDeviceId);
+  }
   if (user?.role === 'SuperAdmin') return true;
   if (!user) return true;
   const tenantId = await currentTenantId({ user } as any);
@@ -240,10 +250,11 @@ export async function taskTenantAllowed(task: { tenantId?: string } | null | und
 
 // Route-level variant: answers 404 directly (GET /:id, schedule, result,
 // rollback, retry, verify).
-export async function assertTaskInTenant(task: { tenantId?: string } | null, req: any, res: any): Promise<boolean> {
+export async function assertTaskInTenant(task: { tenantId?: string; deviceId?: string } | null, req: any, res: any): Promise<boolean> {
   if (!task) { res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' }); return false; }
   const user = (req as any)?.user ?? req;
-  if (!(await taskTenantAllowed(task, user))) {
+  const authDeviceId = (req as any)?.authDeviceId ?? null;
+  if (!(await taskTenantAllowed(task, user, authDeviceId))) {
     res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
     return false;
   }
@@ -1048,7 +1059,10 @@ remediationRouter.post('/:id/reject', async (req, res) => {
 // other live states.
 const DELETABLE_TASK_STATUSES = ['pending_approval', 'rejected', 'verified', 'failed', 'rolled_back', 'verify_failed'];
 
-export async function deleteTaskById(id: string, actor: string, user?: any) {
+export async function deleteTaskById(id: string, actor: string, user: any) {
+  // Default-deny (round-8 finding 3): the caller identity is REQUIRED — the
+  // old optional `user?` silently skipped the tenant guard when absent.
+  if (!user) throw new VmrError('AUTH_REQUIRED', 'Authentication required to delete');
   const found = await loadTask(id);
   if (!found) throw new VmrError('NOT_FOUND', 'Not found');
   const { task, where } = found;
@@ -1859,7 +1873,7 @@ remediationRouter.post('/:id/rollback', async (req, res) => {
   // A rollback returns the finding to open (verified/working states) - the fix
   // was reverted, so the vulnerability is live again (production readiness
   // 2026-09-15: before this, rollback left verified_fixed findings looking fixed).
-  await promoteLinkedFinding(task.findingId, 'open', ['verified_fixed', 'verified', 'in_progress', 'remediation_approved', 'failed']);
+  await promoteLinkedFinding(task.findingId, 'open', [...FINDING_VERIFIED, 'in_progress', 'remediation_approved', 'failed']);
   audit('remediation.rolled_back', task.id, { reason: rollbackJson.reason });
   // --- Create new inverse rollback task (real wusa/yum/snap) ---
   const inverse = buildRollbackParams({ action: task.action, paramsJson: parsedParams, rollbackJson: parsedRollback });

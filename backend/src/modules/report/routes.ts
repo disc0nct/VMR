@@ -388,7 +388,7 @@ async function computeSummaryData(period: string = '30d', limitRaw?: unknown, te
       const after = ev.afterJson;
       const bStatus = before?.status;
       const aStatus = after?.status;
-      if ((bStatus === 'verified_fixed' || bStatus === 'verified') && aStatus === 'open') {
+      if ([...FINDING_VERIFIED].includes(bStatus) && aStatus === 'open') {
         reappeared++;
       }
     }
