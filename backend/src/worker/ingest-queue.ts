@@ -303,6 +303,25 @@ let ingestTimer: any = null;
 let ingestActive = 0;
 let ingestConcurrency = 1;
 
+// Per-device in-flight claims: two pending jobs for ONE device (an agent
+// retrying a ~23MB inventory POST while the first job still processes —
+// near-certain with a 2s poll vs multi-second processing) must not run
+// processInventoryJob concurrently: the trigger dedup (findFirst open task
+// -> create) races to duplicate remediation tasks and stale-resolution sets
+// interleave. Claim check+set runs synchronously (no await between), so a
+// same-tick batch mate and a later overlapping tick both see the claim.
+// Key falls back to jobId when deviceId is empty (never stall a job).
+const ingestInFlightDevices = new Set<string>();
+export function tryClaimIngestDevice(deviceId: string): boolean {
+  const key = deviceId || '';
+  if (!key || ingestInFlightDevices.has(key)) return false;
+  ingestInFlightDevices.add(key);
+  return true;
+}
+export function releaseIngestDevice(deviceId: string): void {
+  if (deviceId) ingestInFlightDevices.delete(deviceId);
+}
+
 async function ingestTick(): Promise<void> {
   if (ingestActive >= ingestConcurrency) return;
   const pending = listPendingJobs();
@@ -310,16 +329,19 @@ async function ingestTick(): Promise<void> {
   const batch = pending.slice(0, Math.max(1, ingestConcurrency - ingestActive));
   // Parallel batch up to the pool limit (default 4, env INGEST_CONCURRENCY):
   // jobs are independent devices; serial drain stalled fleet check-ins.
+  // Same-device mates wait via the claim above (dedup stays race-free).
   await Promise.all(batch.map(async (job) => {
     // Re-read: a concurrent tick may have taken it first.
     const fresh = readJobFile(job.jobId);
     if (!fresh || fresh.status !== 'pending') return;
     if (fresh.nextRunAt && fresh.nextRunAt > Date.now()) return;
+    if (!tryClaimIngestDevice(fresh.deviceId || fresh.jobId)) return;
     ingestActive++;
     try {
       await processOneJob(fresh);
     } finally {
       ingestActive--;
+      releaseIngestDevice(fresh.deviceId || fresh.jobId);
     }
   }));
 }

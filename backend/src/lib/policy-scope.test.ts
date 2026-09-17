@@ -125,17 +125,22 @@ describe('policy-scope lock: no raw global policy reads outside lib/policy.ts', 
       return out;
     };
     const offenders: string[] = [];
+    // Tenant-pinned readers: every findMany occurrence must have tenantId
+    // within ±800 chars (the where construction). A future unscoped read in
+    // these files will not trip a file allowlist — it trips here.
+    const pinned = new Set(['modules/policy/routes.ts', 'modules/remediation/routes.ts']);
     for (const file of walk(src)) {
       const rel = path.relative(src, file).replace(/\\/g, '/');
       if (rel === 'lib/policy.ts') continue;
-      // Allowlisted scoped readers (tenantId always in the where clause):
-      // - modules/policy/routes.ts (tenant-pinned list endpoint, R6-4)
-      // - modules/remediation/routes.ts (orchestrator routing, effTenant-scoped)
-      if (rel === 'modules/policy/routes.ts' || rel === 'modules/remediation/routes.ts') continue;
       const t = fs.readFileSync(file, 'utf8');
-      if (/prisma\.policy\.findMany/.test(t)) offenders.push(rel);
+      let idx = -1;
+      while ((idx = t.indexOf('prisma.policy.findMany', idx + 1)) !== -1) {
+        if (!pinned.has(rel)) { offenders.push(`${rel} (unlisted file)`); break; }
+        const window = t.slice(Math.max(0, idx - 800), idx + 800);
+        if (!/tenantId/.test(window)) offenders.push(`${rel} (no tenantId ±800 chars of findMany)`);
+      }
     }
-    expect(offenders, 'raw prisma.policy.findMany outside lib/policy.ts (use policiesScoped/overridePoliciesByTenant):\n' + offenders.join('\n')).toEqual([]);
+    expect(offenders, 'raw/unscoped prisma.policy.findMany (use policiesScoped/overridePoliciesByTenant/policiesByTenant):\n' + offenders.join('\n')).toEqual([]);
   });
 
   it('synthetic violating snippet is detectable by the lock pattern', () => {

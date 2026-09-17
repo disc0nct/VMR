@@ -167,6 +167,12 @@ export async function sweepBacklogAutoRem(now: number = Date.now()): Promise<Swe
   } catch { return out; }
   let rows: any[] = [];
   const whereBase: any = {
+    // 'triaged' included deliberately (analyst-triaged = still actionable by
+    // policy; operator-closed dismissed/false_positive/risk_accepted are NOT
+    // swept — see Finding lifecycle in lib/statuses.ts). With
+    // requireApproval:false policies this auto-dispatches triaged findings:
+    // intended (triage is not an approval gate), change-control teams should
+    // use requireApproval:true or freeze policies to hold the line.
     status: { in: ['open', 'triaged'] },
     riskScore: { gte: Number.isFinite(minThreshold) ? minThreshold : 90 },
     evidenceKind: { in: ['correlation', 'trivy'] },

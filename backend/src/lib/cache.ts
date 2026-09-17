@@ -123,6 +123,9 @@ async function initRedis(): Promise<CacheBackend | null> {
     };
     warned = false; // healthy again — a future outage may log once more
     backendKind = 'redis';
+    // Reset the prolonged-memory notice so a LATER outage episode (after a
+    // recovery) warns again instead of staying silent for the process.
+    try { delete (mem as any)._warned; delete (mem as any)._since; } catch {}
     logger.info('[cache] Redis backend connected');
     return backend;
   } catch (e) {

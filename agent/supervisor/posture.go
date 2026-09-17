@@ -542,14 +542,17 @@ func readPostureLastAudit(cfg Config) (tool, version, at string, queued bool) {
 
 // posturePushShouldQueue is the posture-report retry policy (pure,
 // unit-tested): queue ONLY transport failures (err != nil / no response),
-// 5xx, and 429. Any 4xx is poison — the server parsed the report and refused
-// it, so replaying would loop a doomed payload forever; fail fast instead.
+// 408, 5xx, and 429. Other 4xx are poison — the server parsed the report
+// and refused it, so replaying would loop a doomed payload forever; fail
+// fast instead. 408 is queued (not fail-fasted) because the VMR backend
+// never emits it — an observed 408 comes from a proxy/LB timeout in front
+// of the server and a retry may succeed.
 // 2xx never queues (defensive: callers only consult this on failure).
 func posturePushShouldQueue(pushErr error, status int) bool {
 	if pushErr != nil || status == 0 {
 		return true
 	}
-	if status == 429 || status >= 500 {
+	if status == 429 || status == 408 || status >= 500 {
 		return true
 	}
 	return false

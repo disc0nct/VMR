@@ -15,6 +15,8 @@ import {
   getIngestJob,
   deleteIngestJob,
   readJournalEntries,
+  tryClaimIngestDevice,
+  releaseIngestDevice,
 } from './ingest-queue.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
@@ -150,4 +152,49 @@ describe('ingest queue', () => {
       else process.env.VMR_INGEST_RETRY_BASE_MS = prevBase;
     }
   }, 60000);
+
+  it('per-device claim is exclusive until released', () => {
+    const key = 'dev_claim_' + uid();
+    expect(tryClaimIngestDevice(key)).toBe(true);
+    expect(tryClaimIngestDevice(key)).toBe(false);
+    expect(tryClaimIngestDevice('')).toBe(false);
+    releaseIngestDevice(key);
+    expect(tryClaimIngestDevice(key)).toBe(true);
+    releaseIngestDevice(key);
+    releaseIngestDevice('never-claimed'); // no-throw
+  });
+
+  it('serializes same-device jobs: second waits while first processes', async () => {
+    if (!(await isDbAvailable())) return;
+    const deviceId = 'dev_ing_ser_' + uid();
+    const cve1 = 'CVE-2099-INGQS1' + uid().toUpperCase();
+    const cve2 = 'CVE-2099-INGQS2' + uid().toUpperCase();
+    await createDevice(deviceId);
+    try {
+      const j1 = await enqueueIngestJob(deviceId, trivyBody(cve1, 'ingqser1'));
+      const j2 = await enqueueIngestJob(deviceId, trivyBody(cve2, 'ingqser2'));
+      startIngestWorker({ concurrency: 2, pollMs: 30 });
+      // j1 is picked up first; while it is still in-flight, j2 must read
+      // pending (per-device claim) rather than processing concurrently.
+      // Pre-fix both go processing in the same batch.
+      let sawPending = false;
+      for (let i = 0; i < 200; i++) {
+        const s1 = getIngestJob(j1)?.status;
+        const s2 = getIngestJob(j2)?.status;
+        if (s1 === 'processing' && s2 === 'pending') { sawPending = true; break; }
+        if (s1 === undefined || s2 === undefined) break; // j1 already drained — missed the window
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(sawPending).toBe(true);
+      expect(await waitForIngestJob(j1, 30000)).toBe('done');
+      expect(await waitForIngestJob(j2, 30000)).toBe('done');
+      // No duplicate findings from interleaved processing.
+      const f1 = await prisma.finding.count({ where: { deviceId, vulnerability: { cveId: cve1 } } });
+      const f2 = await prisma.finding.count({ where: { deviceId, vulnerability: { cveId: cve2 } } });
+      expect(f1).toBe(1);
+      expect(f2).toBe(1);
+    } finally {
+      await cleanupDevice(deviceId, [cve1, cve2]);
+    }
+  }, 90000);
 });

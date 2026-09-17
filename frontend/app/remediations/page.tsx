@@ -63,10 +63,10 @@ export default function RemediationsPage() {
   // Server paging (scans-page pattern, fix #11): `tasks` is the ACTIVE tab's
   // server window (?status + limit/offset); `serverTotal` is the server's
   // pre-page tab count driving the pager. Tab COUNT badges need every
-  // status, so `countsTasks` comes from a separate status-less fetch
-  // (limit 500, rows ignored) — exact while the queue stays under 500.
+  // status, so `statusCounts` comes from the exact totals endpoint
+  // (GET /remediations/counts — no rows, exact past any queue size).
   const [serverTotal, setServerTotal] = useState(0);
-  const [countsTasks, setCountsTasks] = useState<any[]>([]);
+  const [statusCounts, setStatusCounts] = useState<Record<string, number>>({});
   const [devices, setDevices] = useState<any[]>([]);
   const [findings, setFindings] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
@@ -175,16 +175,19 @@ export default function RemediationsPage() {
       // Server-paged rows: active tab window (?status omitted for All).
       const remParams = new URLSearchParams({ limit: String(pageSize), offset: String((page - 1) * pageSize) });
       if (statusFilter !== "All") remParams.set("status", statusFilter);
-      const [t, c, d, f] = await Promise.all([
+      const [t, d, f] = await Promise.all([
         fetch(`${API}/remediations?${remParams}`, { headers: authHeaders() }).then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); }),
-        // Counts-only fetch for the status-tab badges (no ?status → every
-        // status; rows discarded, only lengths per status are used).
-        fetch(`${API}/remediations?limit=500&offset=0`, { headers: authHeaders() }).then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); }),
         fetch(`${API}/devices`, { headers: authHeaders() }).then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); }),
         fetch(`${API}/findings`, { headers: authHeaders() }).then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); }),
       ]);
       setTasks(t.tasks || []);
-      setCountsTasks(c.tasks || []);
+      // Badge counts: exact totals endpoint, fetched SEPARATELY so its
+      // failure (old backend without /counts) keeps stale badges instead of
+      // breaking the whole page load above.
+      try {
+        const rc = await fetch(`${API}/remediations/counts`, { headers: authHeaders() });
+        if (rc.ok) { const cj = await rc.json().catch(() => null); if (cj && typeof cj.counts === "object") setStatusCounts(cj.counts); }
+      } catch { /* stale badges beat a broken page */ }
       const tot = typeof t.total === "number" && Number.isFinite(t.total) ? t.total : (t.tasks || []).length;
       setServerTotal(tot);
       // Clamp a stale page (tab switch shrank the queue) like the scans page.
@@ -301,13 +304,9 @@ export default function RemediationsPage() {
   useEffect(() => {
     setPage(1);
   }, [statusFilter]);
-  // Tab badges come from the status-less counts fetch (every status), not
+  // Tab badges come from the exact totals endpoint (every status), not
   // the active tab's window — otherwise only the active tab shows a count.
-  const counts = useMemo(() => {
-    const c: Record<string, number> = {};
-    for (const t of countsTasks) c[t.status] = (c[t.status] || 0) + 1;
-    return c;
-  }, [countsTasks]);
+  const counts: Record<string, number> = statusCounts;
 
   // Esc closes the rollback modal
   useEffect(() => {

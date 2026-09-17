@@ -297,6 +297,36 @@ remediationRouter.get('/', async (req, res) => {
   res.json(data);
 });
 
+// --- Tab-badge counts (no rows): GET /remediations/counts returns exact
+// per-status totals + overall total. The queue page used to derive badges
+// from a 500-row status-less fetch (silently wrong past 500 rows, and a
+// fourth heavy fetch on every 10s poll). One aggregated groupBy instead.
+// Same request-tenant scoping as the list route. Registered before /:id.
+remediationRouter.get('/counts', async (req, res) => {
+  const data = await withDb(async () => {
+    const tenantId = await currentTenantId(req);
+    const where: any = {};
+    if (tenantId) where.tenantId = tenantId;
+    // groupBy overloads reject the narrowed tuple on this generated client;
+    // any-cast matches the file's warn-by-design any convention for payloads.
+    const rows: any[] = await (prisma.remediationTask.groupBy as any)({ by: ['status'], where, _count: { status: true } });
+    const counts: Record<string, number> = {};
+    let total = 0;
+    for (const r of rows) {
+      const n = Number((r as any)?._count?.status || 0);
+      counts[String((r as any)?.status)] = n;
+      total += n;
+    }
+    return { counts, total, source: 'db' };
+  }, async () => {
+    const tasks: any[] = (remediationRouter as any).memoryTasks || [];
+    const counts: Record<string, number> = {};
+    for (const t of tasks) counts[String((t as any)?.status)] = (counts[String((t as any)?.status)] || 0) + 1;
+    return { counts, total: tasks.length, source: 'fallback' };
+  });
+  res.json(data);
+});
+
 // --- Auto-remediation circuit breaker (Tier 1 stability) ---
 // GET  /remediations/breaker  — health introspection (any authenticated user)
 // POST /remediations/breaker/reset — audited manual resume (SuperAdmin+)

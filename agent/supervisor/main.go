@@ -1016,23 +1016,24 @@ func parseKEVFeed(body []byte) (map[string]bool, error) {
 	return set, nil
 }
 
-// kevHTTPClient builds the KEV refresh client on the SHARED transport
-// wiring (TLS roots, keepalives, fingerprint header) instead of a bare
-// http.Client. The VMR-server CA pin is enforced ONLY when the feed is
-// same-host with the VMR server (air-gapped mirror): the pin identifies the
-// VMR server, not the public internet, and enforcing it against cisa.gov
-// would fail every refresh closed and let KEV go stale fleet-wide.
+// kevHTTPClient builds the KEV refresh client. Same-host feed (air-gapped
+// mirror) rides the full shared transport wiring including the VMR-server CA
+// pin. The PUBLIC feed uses a PLAIN client — system roots, no device
+// fingerprint header, no VMR pin. Sharing buildTransport here fails closed in
+// exactly the wrong way: its private-only RootCAs pool rejects the public
+// chain (unknown-authority → KEV stale fleet-wide), and the fingerprint
+// RoundTripper would leak the device identity header to a third party.
 func kevHTTPClient(cfg Config) *http.Client {
-	tr := buildTransport(cfg)
 	if feedSameHostAsServer(cfg) {
-		return &http.Client{Timeout: 60 * time.Second, Transport: tr}
+		return &http.Client{Timeout: 60 * time.Second, Transport: buildTransport(cfg)}
 	}
-	if frt, ok := tr.(*fingerprintRoundTripper); ok {
-		if base, ok2 := frt.base.(*http.Transport); ok2 && base.TLSClientConfig != nil {
-			base.TLSClientConfig.VerifyPeerCertificate = nil
-		}
+	return &http.Client{
+		Timeout: 60 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
+			DialContext:     (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		},
 	}
-	return &http.Client{Timeout: 60 * time.Second, Transport: tr}
 }
 
 // feedSameHostAsServer reports whether the KEV feed URL shares its host with

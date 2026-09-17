@@ -195,6 +195,11 @@ const CRL_PATH = path.join(CA_DIR, 'crl.json');
 // clears it.
 let crlCache: { list: string[]; mtimeMs: number; at: number } | null = null;
 const CRL_TTL_MS = 60_000;
+// Failed-read window: a transient read failure must not extend into
+// minute-long revocation blindness (a revoked serial would verify clean).
+// Past this window the read is retried; meanwhile last-known-good keeps
+// serving (revoked stays revoked through a read outage).
+const CRL_FAIL_TTL_MS = 5_000;
 export function __resetCrlCacheForTests(): void { crlCache = null; }
 function readCrlCached(): string[] {
   try {
@@ -205,12 +210,14 @@ function readCrlCached(): string[] {
     crlCache = { list: Array.isArray(list) ? list : [], mtimeMs: st.mtimeMs, at: now };
     return crlCache.list;
   } catch {
-    // Missing/unreadable CRL = empty (fail-open for revocation list itself;
-    // callers fail closed on identity separately). Cache the empty read
-    // briefly to avoid hot-loop stat failures.
-    if (crlCache && (Date.now() - crlCache.at) < CRL_TTL_MS) return crlCache.list;
-    crlCache = { list: [], mtimeMs: 0, at: Date.now() };
-    return [];
+    // Missing/unreadable CRL: serve last-known-good (revocations survive
+    // read outages; a fresh install with no file is correctly empty).
+    // Short window only — then the read is retried instead of going blind
+    // for the full TTL. Callers fail closed on identity separately.
+    const prev = crlCache;
+    if (prev && (Date.now() - prev.at) < CRL_FAIL_TTL_MS) return prev.list;
+    crlCache = { list: prev?.list ?? [], mtimeMs: prev?.mtimeMs ?? 0, at: Date.now() };
+    return crlCache.list;
   }
 }
 export function revokeDeviceCert(serial: string): void {

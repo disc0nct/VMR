@@ -39,4 +39,11 @@ describe("remediations page server paging (fix #11)", () => {
     expect(src).toMatch(/from ["']\.\.\/\.\.\/components\/pager["']/);
     expect(src).toMatch(/<Pager\b/);
   });
+
+  it("badges use the exact totals endpoint (no 500-row cap)", () => {
+    const src = remPage();
+    expect(src).toContain("/remediations/counts");
+    expect(src).toContain("statusCounts");
+    expect(src).not.toContain("remediations?limit=500&offset=0");
+  });
 });

@@ -452,12 +452,14 @@ func TestParseApotropeJSONGarbageReturnsError(t *testing.T) {
 
 func TestPosturePushShouldQueue(t *testing.T) {
 	// Queue (retry later): transport failures and server-side/rate-limit
-	// statuses. Fail fast (never queue): 4xx poison the server will never
-	// accept — queueing them just replays a doomed report forever.
+	// statuses, plus 408 (never emitted by the backend — a proxy/LB timeout
+	// a retry may survive). Fail fast (never queue): other 4xx poison the
+	// server will never accept — queueing them just replays a doomed report
+	// forever.
 	if !posturePushShouldQueue(fmt.Errorf("dial refused"), 0) {
 		t.Fatal("transport failure must queue")
 	}
-	for _, s := range []int{429, 500, 502, 503} {
+	for _, s := range []int{408, 429, 500, 502, 503} {
 		if !posturePushShouldQueue(nil, s) {
 			t.Fatalf("status %d must queue", s)
 		}
@@ -663,22 +665,31 @@ func TestPatchServerURLsJSONRejectsGarbage(t *testing.T) {
 	}
 }
 
-// --- Fix 17: KEV refresh reuses the hardened transport wiring ---
+// --- Fix 17: KEV refresh transport split (public feed vs same-host mirror) ---
 
-func TestKEVClientReusesPinnedTransport(t *testing.T) {
-	// The KEV refresh client must share the hardened transport wiring
-	// (fingerprint header, keepalives, CA pool) instead of a bare client.
+func TestKEVClientExternalFeedIsPlain(t *testing.T) {
+	// Public feed (default cisa.gov, different host than the server): PLAIN
+	// client — system roots (RootCAs nil), NO device fingerprint header, NO
+	// VMR-server pin. Sharing buildTransport here fails closed the wrong way
+	// (private-only roots reject the public chain → stale KEV fleet-wide) and
+	// leaks X-VMR-Cert-Fingerprint to a third party.
 	cfg := Config{ServerURL: "http://localhost:3001", DataDir: t.TempDir()}
 	c := kevHTTPClient(cfg)
 	if c.Timeout != 60*time.Second {
 		t.Fatalf("KEV client timeout must stay 60s, got %v", c.Timeout)
 	}
-	frt, ok := c.Transport.(*fingerprintRoundTripper)
-	if !ok {
-		t.Fatalf("KEV client must reuse buildTransport wiring (*fingerprintRoundTripper), got %T", c.Transport)
+	if _, ok := c.Transport.(*fingerprintRoundTripper); ok {
+		t.Fatal("external KEV feed must not carry the device fingerprint header")
 	}
-	if _, ok := frt.base.(*http.Transport); !ok {
-		t.Fatalf("KEV transport base must be *http.Transport, got %T", frt.base)
+	base, ok := c.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("external KEV transport must be *http.Transport, got %T", c.Transport)
+	}
+	if base.TLSClientConfig != nil && base.TLSClientConfig.RootCAs != nil {
+		t.Fatal("external KEV feed must use system roots, not the private VMR CA pool")
+	}
+	if base.TLSClientConfig != nil && base.TLSClientConfig.VerifyPeerCertificate != nil {
+		t.Fatal("external KEV feed must not be checked against the VMR-server pin")
 	}
 }
 
@@ -688,13 +699,12 @@ func TestKEVClientExternalFeedSkipsVMRPin(t *testing.T) {
 	// refresh fails closed and KEV goes stale fleet-wide.
 	cfg := Config{ServerURL: "http://vmr-local:3001", DataDir: t.TempDir(), CaPin: strings.Repeat("a", 64)}
 	c := kevHTTPClient(cfg)
-	frt, ok := c.Transport.(*fingerprintRoundTripper)
-	if !ok {
-		t.Fatalf("KEV client must reuse buildTransport wiring, got %T", c.Transport)
+	if _, ok := c.Transport.(*fingerprintRoundTripper); ok {
+		t.Fatal("external KEV feed must not reuse the fingerprinted transport")
 	}
-	base, ok := frt.base.(*http.Transport)
+	base, ok := c.Transport.(*http.Transport)
 	if !ok {
-		t.Fatalf("KEV transport base must be *http.Transport, got %T", frt.base)
+		t.Fatalf("KEV transport base must be *http.Transport, got %T", c.Transport)
 	}
 	if base.TLSClientConfig != nil && base.TLSClientConfig.VerifyPeerCertificate != nil {
 		t.Fatal("external KEV feed must not be checked against the VMR-server pin")

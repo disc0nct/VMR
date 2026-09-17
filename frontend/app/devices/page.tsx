@@ -207,10 +207,13 @@ export default function DevicesPage() {
     // Server paging params (scans-page pattern): q + limit/offset. The
     // devices endpoint currently ignores limit/offset and returns the full
     // q-filtered list + `total` (no devices helper in components/api.ts to
-    // reuse — raw fetch like the other pages). Params are forwarded anyway
-    // so the page needs no change when the backend starts windowing; until
-    // then the slice below pages client-side. Page turns do NOT refetch
-    // (client slice needs no round trip); the effect deps stay [serverQ].
+    // reuse — raw fetch like the other pages), so the table below filters,
+    // sorts, and slices CLIENT-side and page turns do NOT refetch (effect
+    // deps stay [serverQ]).
+    // CONTRACT if the backend ever windows this endpoint: this page MUST
+    // change with it — refetch on page/pageSize AND drop the client slice
+    // (detectable: total > devices.length means rows ARE the page). Until
+    // then the params below are forwarded inertly.
     const params = new URLSearchParams();
     if (serverQ) params.set("q", serverQ);
     params.set("limit", String(pageSize));

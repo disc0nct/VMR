@@ -170,8 +170,10 @@ export async function scheduleScansByPolicy(now: Date = new Date()): Promise<Sca
             where,
             select: { id: true, hostname: true },
             // Deterministic stalest-first order (no ORDER BY = arbitrary 500 on
-            // pg): the least-recently-seen hosts get covered first.
-            orderBy: { lastSeen: 'asc' },
+            // pg): the least-recently-seen hosts get covered first. id
+            // tiebreak matches the per-policy path (same-ms lastSeen from
+            // bulk enroll/seed would page non-deterministically otherwise).
+            orderBy: [{ lastSeen: 'asc' }, { id: 'asc' }],
             take: 500,
             skip,
           });
