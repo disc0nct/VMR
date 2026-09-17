@@ -1238,16 +1238,16 @@ export default function FindingsPage() {
               </div>
             </div>
             {/* Status tabs */}
-            <div className="flex flex-col gap-1">
+            <div className="flex flex-col gap-1 min-w-0 flex-1">
               <span className="block text-2xs font-mono uppercase tracking-wide text-text-muted">Status</span>
               <Tabs
                 selectedKey={filters.status === "All" ? "All" : filters.status.toLowerCase()}
                 onSelectionChange={(k) => setFilters(s => ({ ...s, status: String(k) }))}
               >
-                <Tabs.ListContainer>
-                  <Tabs.List aria-label="Status">
+                <Tabs.ListContainer className="flex-1 min-w-0">
+                  <Tabs.List aria-label="Status" className="flex-wrap gap-1">
                       {["All", "open", "triaged", "in_progress", "dismissed", "false_positive", "risk_accepted", "verified", "failed"].map(tab => (
-                        <Tabs.Tab key={tab} id={tab} className="capitalize mono text-xs whitespace-nowrap">
+                        <Tabs.Tab key={tab} id={tab} className="capitalize mono text-xs whitespace-nowrap flex-shrink-0">
                           {humanStatus(tab)}
                           <Tabs.Indicator />
                         </Tabs.Tab>
@@ -1392,7 +1392,8 @@ export default function FindingsPage() {
                   </Tabs>
                 </div>
               </div>
-               <ScrollShadow className="max-h-[600px] min-h-[600px]">
+<ScrollShadow className="max-h-[600px] min-h-[600px]">
+                <div className="w-full overflow-x-auto">
                 <Table>
                     <Table.ResizableContainer onResizeEnd={handleResizeEnd}>
                    <Table.Content aria-label="Findings" className="min-w-[1100px]"
@@ -1480,7 +1481,7 @@ export default function FindingsPage() {
                           </>
                         )}
                       </Table.Column>
-                      <Table.Column allowsSorting id="status" defaultWidth={colWidths.status ?? "1fr"} minWidth={110}>
+                      <Table.Column allowsSorting id="status" defaultWidth={colWidths.status ?? "1fr"} minWidth={120}>
                         {({ sortDirection }: any) => (
                           <>
                             <Table.SortableColumnHeader sortDirection={sortDirection}>Status</Table.SortableColumnHeader>
@@ -1488,7 +1489,7 @@ export default function FindingsPage() {
                           </>
                         )}
                       </Table.Column>
-                      <Table.Column className="sticky right-0 z-20 bg-surface-secondary">Actions</Table.Column>
+                      <Table.Column className="sticky right-0 z-20 bg-surface-secondary flex-shrink-0" style={{ width: '140px', minWidth: '140px', maxWidth: '140px' }}>Actions</Table.Column>
                     </Table.Header>
                     <Table.Body>
                       {flatRows.map((item: any, idx: number) => {
@@ -1647,6 +1648,7 @@ export default function FindingsPage() {
                      </Table.Content>
                     </Table.ResizableContainer>
                  </Table>
+                </div>
                 </ScrollShadow>
              </>
            )}
