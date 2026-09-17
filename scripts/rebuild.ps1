@@ -41,17 +41,30 @@ function Stop-Side($title, $port, $devPattern) {
   Start-Sleep -Seconds 2
 }
 
-function Wait-Url($label, $url, $tries) {
+function Wait-Url($label, $url, $tries, [switch]$HttpOk) {
   for ($i = 0; $i -lt $tries; $i++) {
     Start-Sleep -Seconds 5
     try {
-      # Check the /health status field (any HTTP incl. 500 used to count as UP).
-      $h = Invoke-RestMethod -Uri $url -TimeoutSec 5
-      if ($h.status -eq "ok") {
-        Write-Host "  $label UP ($url, status=ok)" -ForegroundColor Green
-        return $true
+      if ($HttpOk) {
+        # HTML pages (no JSON status field): HTTP 200 IS the health signal.
+        # (A JSON .status check here reads $null forever and fails healthy
+        # boots - that false FAILED is why this switch exists.)
+        $r = Invoke-WebRequest -Uri $url -TimeoutSec 5 -UseBasicParsing
+        if ($r.StatusCode -eq 200) {
+          Write-Host "  $label UP ($url, http 200)" -ForegroundColor Green
+          return $true
+        } else {
+          Write-Host "  $label responded but http=$($r.StatusCode) (retrying...)" -ForegroundColor Yellow
+        }
       } else {
-        Write-Host "  $label responded but status=$($h.status) (retrying...)" -ForegroundColor Yellow
+        # Check the /health status field (any HTTP incl. 500 used to count as UP).
+        $h = Invoke-RestMethod -Uri $url -TimeoutSec 5
+        if ($h.status -eq "ok") {
+          Write-Host "  $label UP ($url, status=ok)" -ForegroundColor Green
+          return $true
+        } else {
+          Write-Host "  $label responded but status=$($h.status) (retrying...)" -ForegroundColor Yellow
+        }
       }
     } catch {}
   }
@@ -90,7 +103,9 @@ if ($Frontend) {
   Write-Host "  frontend build OK" -ForegroundColor Green
   Stop-Side "VMR Frontend" 3000 'next dev|next\\dist\\bin\\next.* dev'
   Start-Process -FilePath "cmd" -ArgumentList "/k title VMR Frontend && npm --prefix frontend run start" -WindowStyle Normal | Out-Null
-  if (-not (Wait-Url "frontend" "http://localhost:3000/login" 24)) { Fail "frontend did not come up - check the VMR Frontend window" }
+  # /login is HTML: health = HTTP 200 (see Wait-Url -HttpOk). 36 tries (3min)
+  # covers cold Next.js boots on slow disks.
+  if (-not (Wait-Url "frontend" "http://localhost:3000/login" 36 -HttpOk)) { Fail "frontend did not come up - check the VMR Frontend window" }
 }
 
 Write-Host "Rebuild complete." -ForegroundColor Green
