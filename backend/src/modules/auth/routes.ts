@@ -205,9 +205,13 @@ authRouter.post('/logout', async (req, res) => {
 
 // Shared login/logout cookie attributes: Secure follows the actual transport
 // (x-forwarded-proto behind TLS terminators, req.secure direct).
+// Cross-site fix: on localhost (HTTP), browsers treat it as "secure context"
+// and allow SameSite=None cookies. For production HTTPS, SameSite=Lax is fine.
 function sessionCookieOptions(req: any) {
-  const secure = (req as any).secure === true || String(req.headers?.['x-forwarded-proto'] || '').split(',')[0].trim() === 'https';
-  return { httpOnly: true, sameSite: 'lax' as const, secure, maxAge: 8 * 3600 * 1000, path: '/' };
+  const isLocalhost = String(req.headers?.host || '').startsWith('localhost:') || String(req.headers?.host || '').startsWith('127.0.0.1:') || String(req.headers?.host || '').startsWith('[::1]:');
+  const secure = isLocalhost || (req as any).secure === true || String(req.headers?.['x-forwarded-proto'] || '').split(',')[0].trim() === 'https';
+  const sameSite = isLocalhost ? 'none' as const : 'lax' as const;
+  return { httpOnly: true, sameSite, secure, maxAge: 8 * 3600 * 1000, path: '/' };
 }
 
 // --- MFA setup: returns secret + otpauth URL; must then be confirmed with a valid code ---
