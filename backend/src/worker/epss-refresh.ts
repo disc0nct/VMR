@@ -50,23 +50,21 @@ export async function refreshEpssScores(): Promise<{ scored: number; failed: num
   if (changedIds.length) {
     try {
       const { findingRiskFor, isDetectorVuln, RISK_RECOMPUTABLE_STATUSES } = await import('../lib/finding-risk.js');
-      // Paged (no 3000-row cap): walk all affected findings.
-      let skip = 0;
+      // Paged (no 3000-row cap): keyset walk id-asc (`id > lastId`, no
+      // skip/take offsets for concurrent inserts to shift). Order is
+      // cosmetic here; coverage is what matters.
+      let lastId = '';
       let rc = 0;
       for (;;) {
         const affected: any[] = await prisma.finding.findMany({
-          where: { vulnerabilityId: { in: changedIds }, status: { in: [...RISK_RECOMPUTABLE_STATUSES] } },
+          where: { vulnerabilityId: { in: changedIds }, status: { in: [...RISK_RECOMPUTABLE_STATUSES] }, ...(lastId ? { id: { gt: lastId } } : {}) },
           include: { vulnerability: true, device: true },
           take: 500,
-          skip,
-          // Deterministic page order (id tiebreak): concurrent inserts can
-          // still shift offsets between pages, but this worker re-runs
-          // periodically so a skipped row is caught on the next pass —
-          // self-healing, not silent loss.
           orderBy: { id: 'asc' },
         });
         if (!affected.length) break;
         for (const f of affected as any[]) {
+          lastId = (f as any).id;
           if (isDetectorVuln(f.vulnerability)) continue;
           const { riskScore, slaDue } = findingRiskFor(f.vulnerability, f.device);
           if (f.riskScore === riskScore) continue;
@@ -74,7 +72,6 @@ export async function refreshEpssScores(): Promise<{ scored: number; failed: num
           rc++;
         }
         if (affected.length < 500) break;
-        skip += affected.length;
       }
       if (rc) logger.info({ recomputed: rc }, 'EPSS refresh recompute applied');
     } catch (e) {

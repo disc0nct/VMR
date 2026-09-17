@@ -332,6 +332,30 @@ func TestCompareVersionsDialectEpochTilde(t *testing.T) {
 	}
 }
 
+func TestCompareVersionsWindowsBuildParity(t *testing.T) {
+	// Backend parity (backend lib/version.ts fix34 + dialectForVendor
+	// windows-kb→windows): Windows build numbers are plain dotted numerics
+	// with no epoch/tilde, so the dialect router must keep generic numeric
+	// semantics and AGREE with the backend's windows verdict — the agent's
+	// postcheck and the backend's verify must never disagree on whether a
+	// host build satisfies a KB floor (10.0.19045 vs 10.0.17763).
+	if got := compareVersionsDialect("10.0.19045", "10.0.17763"); got <= 0 {
+		t.Fatalf("10.0.19045 must beat 10.0.17763, got %d", got)
+	}
+	if got := compareVersionsDialect("10.0.17763", "10.0.19045"); got >= 0 {
+		t.Fatalf("10.0.17763 must lose to 10.0.19045, got %d", got)
+	}
+	if got := compareVersionsDialect("10.0.19045", "10.0.19045"); got != 0 {
+		t.Fatalf("equal builds must compare 0, got %d", got)
+	}
+	if !postcheckVersionOK("10.0.19045", "10.0.17763") {
+		t.Fatal("postcheck must accept a build above the KB floor")
+	}
+	if postcheckVersionOK("10.0.17763", "10.0.19045") {
+		t.Fatal("postcheck must reject a build below the KB floor")
+	}
+}
+
 func TestPostcheckVersionOKDebianCases(t *testing.T) {
 	// Through the postcheck entrypoint (dpkg oracle when present, Go
 	// dialect fallback otherwise — both must agree on these cases).

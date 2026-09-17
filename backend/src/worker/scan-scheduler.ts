@@ -106,24 +106,23 @@ export async function scheduleScansByPolicy(now: Date = new Date()): Promise<Sca
     const group = String(cfg.group || '*');
     let devices: any[] = [];
     try {
-      // Paged (no 500-row drop): walk all in-scope devices in stalest-first
-      // order so hosts 501+ are still scheduled.
+      // Paged (no 500-row drop): keyset walk id-asc (`id > lastId`, no
+      // skip/take offsets for concurrent enrolls to shift). The walk covers
+      // every in-scope device, so order is irrelevant to coverage.
       const where: any = { ...(group === '*' ? {} : { group }), criticality: { gte: minCrit }, ...(p.tenantId ? { tenantId: String(p.tenantId) } : {}) };
-      let skip = 0;
+      let lastId = '';
       for (;;) {
         const page: any[] = await prisma.device.findMany({
           // R6-4: a tenant's scan policy must only pull that tenant's devices.
-          where,
+          where: { ...where, ...(lastId ? { id: { gt: lastId } } : {}) },
           select: { id: true, hostname: true, group: true },
-          // Stalest-first with id tiebreak: stable pages (see epss-refresh
-          // note on periodic self-heal for offset shifts).
-          orderBy: [{ lastSeen: 'asc' }, { id: 'asc' }],
+          orderBy: { id: 'asc' },
           take: 500,
-          skip,
         });
+        if (!page.length) break;
         devices.push(...page);
+        lastId = page[page.length - 1].id;
         if (page.length < 500) break;
-        skip += page.length;
       }
     } catch { continue; }
     for (const d of devices) policyCovered.add(d.id);
@@ -160,26 +159,23 @@ export async function scheduleScansByPolicy(now: Date = new Date()): Promise<Sca
       // out across every tenant on the platform.
       const dflt: any = await prisma.tenant.findFirst({ where: { name: 'default' }, select: { id: true } }).catch(() => null);
       if (!dflt?.id) return out;
-      // Paged (no 500-row drop): walk the whole default-tenant scope.
+      // Paged (no 500-row drop): same id-asc keyset walk as the per-policy
+      // path above.
       const devs: any[] = [];
       {
         const where: any = { tenantId: dflt.id, ...(g === '*' || g.toLowerCase() === 'all' ? {} : { group: g }) };
-        let skip = 0;
+        let lastId = '';
         for (;;) {
           const page: any[] = await prisma.device.findMany({
-            where,
+            where: { ...where, ...(lastId ? { id: { gt: lastId } } : {}) },
             select: { id: true, hostname: true },
-            // Deterministic stalest-first order (no ORDER BY = arbitrary 500 on
-            // pg): the least-recently-seen hosts get covered first. id
-            // tiebreak matches the per-policy path (same-ms lastSeen from
-            // bulk enroll/seed would page non-deterministically otherwise).
-            orderBy: [{ lastSeen: 'asc' }, { id: 'asc' }],
+            orderBy: { id: 'asc' },
             take: 500,
-            skip,
           });
+          if (!page.length) break;
           devs.push(...page);
+          lastId = page[page.length - 1].id;
           if (page.length < 500) break;
-          skip += page.length;
         }
       }
       for (const d of devs) {

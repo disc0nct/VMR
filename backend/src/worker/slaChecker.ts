@@ -31,25 +31,30 @@ export async function checkOverdue(): Promise<{ overdue: OverdueFinding[]; count
     // Paginated (batch 500): an unbounded findMany OOMs on large fleets and
     // holds the SQLite lock for the whole table scan. Rows are mapped to
     // light OverdueFinding structs PER PAGE (never accumulate full rows with
-    // vulnerability includes). Same-ms slaDue ties broken by id for stable
-    // pages; the checker re-runs periodically so an offset-shifted row is
-    // caught on the next pass.
+    // vulnerability includes). Keyset walk (id-asc, `id > lastId`) instead of
+    // skip/take: concurrent inserts shift offsets and rows would be skipped
+    // or revisited; keyset has no offsets to shift. Order is id-asc rather
+    // than slaDue-asc (notification order is cosmetic; coverage is what
+    // matters and the walk covers everything).
     const rows: OverdueFinding[] = [];
-    let skip = 0;
+    let lastId = '';
     for (;;) {
       const page: any[] = await prisma.finding.findMany({
         where: {
           slaDue: { lt: now },
           status: { notIn: [...FINDING_SETTLED] },
+          ...(lastId ? { id: { gt: lastId } } : {}),
         },
         include: { vulnerability: true },
         take: 500,
-        skip,
-        orderBy: [{ slaDue: 'asc' }, { id: 'asc' }],
+        orderBy: { id: 'asc' },
       });
-      for (const r of page) rows.push({ id: r.id, deviceId: r.deviceId, cveId: r.vulnerability.cveId, slaDue: r.slaDue!, riskScore: r.riskScore });
+      if (!page.length) break;
+      for (const r of page) {
+        rows.push({ id: r.id, deviceId: r.deviceId, cveId: r.vulnerability.cveId, slaDue: r.slaDue!, riskScore: r.riskScore });
+        lastId = r.id;
+      }
       if (page.length < 500) break;
-      skip += page.length;
     }
     overdue = rows;
   } else {

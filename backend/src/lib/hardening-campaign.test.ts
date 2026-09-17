@@ -362,11 +362,14 @@ describe('fix29 lifecycle-sync stamps index', () => {
   });
 });
 
-// 31. posture-sweep batch
+// 31. posture-sweep exact latest-per-device (grouped max — behavior is
+// pinned in worker/posture-sweep.test.ts; this locks the mechanism).
 describe('fix31 posture-sweep batch', () => {
-  it('latest-per-device batched (no per-audit findFirst only)', () => {
+  it('latest-per-device via grouped max (no window, no per-audit fallback)', () => {
     const t = fs.readFileSync(path.resolve(__dirname, '../worker/posture-sweep.ts'), 'utf8');
-    expect(t).toMatch(/latestByDevice|Batch latest-per-device/);
+    expect(t).toMatch(/maxByDevice/);
+    expect(t).toMatch(/groupBy/);
+    expect(t).not.toMatch(/latestByDevice/);
   });
 });
 

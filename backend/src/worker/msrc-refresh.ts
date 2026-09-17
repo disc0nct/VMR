@@ -24,18 +24,19 @@ export async function refreshMsrcKbMap(opts?: { limit?: number; only?: string[] 
   if (!(await isDbAvailable())) return out;
   const limit = Math.max(1, Math.min(200, Number(opts?.limit ?? process.env.MSRC_REFRESH_BATCH ?? 20) || 20));
   // Pending = windows '*' rules whose CVE has neither an msrc row nor a none marker.
-  // Paged (no 10k silent truncation): walk all distinct star vulnerabilityIds.
+  // Paged (no 10k silent truncation): keyset walk over the distinct star
+  // vulnerabilityIds (`vulnerabilityId > last`, no skip/take offsets for
+  // concurrent patch inserts to shift).
   const starPatches: any[] = [];
   {
-    let skip = 0;
+    let last = '';
     for (;;) {
-      // Deterministic page order (same field as distinct): concurrent patch
-      // inserts can shift offsets between pages, but this worker re-runs
-      // periodically so a skipped star is caught on the next pass.
-      const page: any[] = await prisma.patch.findMany({ where: { os: 'windows', fixedVersion: '*' }, select: { vulnerabilityId: true }, take: 2000, skip, distinct: ['vulnerabilityId'], orderBy: { vulnerabilityId: 'asc' } } as any);
+      const page: any[] = await prisma.patch.findMany({ where: { os: 'windows', fixedVersion: '*', ...(last ? { vulnerabilityId: { gt: last } } : {}) }, select: { vulnerabilityId: true }, take: 2000, distinct: ['vulnerabilityId'], orderBy: { vulnerabilityId: 'asc' } } as any);
+      if (!page.length) break;
       starPatches.push(...page);
+      last = String(page[page.length - 1]?.vulnerabilityId || '');
+      if (!last) break; // empty id would re-walk the same page forever
       if (page.length < 2000) break;
-      skip += page.length;
     }
   }
   const starIds = [...new Set(starPatches.map((s) => String(s?.vulnerabilityId || '')).filter(Boolean))];

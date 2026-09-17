@@ -125,11 +125,13 @@ export default function RemediationsPage() {
 
   const [refreshing, setRefreshing] = useState(false);
 
-  // Client-side sorting over the full FILTERED set (not just the page).
-  // undefined = default order (server order). Third click on the same
-  // column clears back to default.
+  // Server-side sorting (?sort=&dir= on the rows fetch below): the server
+  // owns the order across pages. undefined = default order (newest first).
+  // Third click on the same column clears back to default. Sorting resets
+  // to page 1 (the window contents change).
   const [sortDescriptor, setSortDescriptor] = useState<SortDescriptor | undefined>(undefined);
   function handleSortChange(d: SortDescriptor) {
+    setPage(1);
     setSortDescriptor(prev => {
       if (prev && prev.column === d.column && prev.direction === "descending" && d.direction === "ascending") {
         return undefined;
@@ -172,9 +174,14 @@ export default function RemediationsPage() {
     // auto-refresh and initial mount pass through silently.
     if (manual) setRefreshing(true);
     try {
-      // Server-paged rows: active tab window (?status omitted for All).
+      // Server-paged rows: active tab window (?status omitted for All) in
+      // server order (?sort=&dir= mirror the table sort; absent = default).
       const remParams = new URLSearchParams({ limit: String(pageSize), offset: String((page - 1) * pageSize) });
       if (statusFilter !== "All") remParams.set("status", statusFilter);
+      if (sortDescriptor && typeof sortDescriptor.column === "string") {
+        remParams.set("sort", sortDescriptor.column);
+        remParams.set("dir", sortDescriptor.direction === "ascending" ? "asc" : "desc");
+      }
       const [t, d, f] = await Promise.all([
         fetch(`${API}/remediations?${remParams}`, { headers: authHeaders() }).then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); }),
         fetch(`${API}/devices`, { headers: authHeaders() }).then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); }),
@@ -204,7 +211,7 @@ export default function RemediationsPage() {
     setAutoRemLoading(false);
     setLoading(false);
     setRefreshing(false);
-  }, [statusFilter, page, pageSize]);
+  }, [statusFilter, page, pageSize, sortDescriptor]);
 
   useEffect(() => {
     load();
@@ -276,29 +283,13 @@ export default function RemediationsPage() {
   }
 
   // `tasks` is already the server's status-filtered window (?status above),
-  // so this re-filter is a no-op safety net. Client sorting applies to the
-  // loaded window only (scans-page precedent — server owns the order).
+  // so this re-filter is a no-op safety net. Ordering is server-owned too
+  // (?sort=&dir= above) — no client sort, so every page is globally ordered.
   const filtered = statusFilter === "All" ? tasks : tasks.filter(t => t.status === statusFilter);
-  const sorted = useMemo(() => {
-    if (!sortDescriptor) return filtered;
-    const dir = sortDescriptor.direction === "descending" ? -1 : 1;
-    const val = (t: any): string | number => {
-      if (sortDescriptor.column === "status") return t.status || "";
-      if (sortDescriptor.column === "action") return t.action || "";
-      if (sortDescriptor.column === "created") return t.createdAt ? new Date(t.createdAt).getTime() : 0;
-      return "";
-    };
-    return [...filtered].sort((a, b) => {
-      const av = val(a);
-      const bv = val(b);
-      if (typeof av === "number" && typeof bv === "number") return (av - bv) * dir;
-      return String(av).localeCompare(String(bv)) * dir;
-    });
-  }, [filtered, sortDescriptor]);
   const totalPages = Math.max(1, Math.ceil(serverTotal / pageSize));
   const safePage = Math.min(Math.max(1, page), totalPages);
   // Server-windowed: no client slice (the fetch above asked for this page).
-  const paged = sorted;
+  const paged = filtered;
 
   // reset to page 1 whenever the status tab changes
   useEffect(() => {

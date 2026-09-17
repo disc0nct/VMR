@@ -46,4 +46,12 @@ describe("remediations page server paging (fix #11)", () => {
     expect(src).toContain("statusCounts");
     expect(src).not.toContain("remediations?limit=500&offset=0");
   });
+
+  it("sorting is server-owned (?sort=&dir= refetch, no client window sort)", () => {
+    const src = remPage();
+    expect(src).toContain('remParams.set("sort"');
+    expect(src).toContain('remParams.set("dir"');
+    expect(src).toMatch(/\[statusFilter, page, pageSize, sortDescriptor\]/);
+    expect(src).not.toContain("Client sorting applies");
+  });
 });

@@ -270,6 +270,23 @@ remediationRouter.get('/', async (req, res) => {
   const offsetRaw = parseInt(String(req.query.offset ?? ''), 10);
   const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(limitRaw, 1), MAX_LIMIT) : DEFAULT_LIMIT;
   const offset = Number.isFinite(offsetRaw) ? Math.max(offsetRaw, 0) : 0;
+  // --- Sorting (?sort=created|updated|status|action|device&dir=asc|desc) ---
+  // Whitelisted keys only (mirrors the findings route): unknown values fall
+  // back to the default newest-first order. Effective sort+dir are echoed in
+  // the envelope so clients can render sort state honestly.
+  const SORT_KEYS: Record<string, { order: string; defaultDir: 'asc' | 'desc' }> = {
+    created: { order: 'createdAt', defaultDir: 'desc' },
+    updated: { order: 'updatedAt', defaultDir: 'desc' },
+    status: { order: 'status', defaultDir: 'asc' },
+    action: { order: 'action', defaultDir: 'asc' },
+    device: { order: 'deviceId', defaultDir: 'asc' },
+  };
+  const sortRaw = String(req.query.sort ?? '').trim();
+  const dirRaw = String(req.query.dir ?? '').trim().toLowerCase();
+  const sortDef = SORT_KEYS[sortRaw] || null;
+  const sortKey = sortDef ? sortRaw : 'created';
+  const sortDir: 'asc' | 'desc' = dirRaw === 'asc' || dirRaw === 'desc' ? dirRaw : (sortDef ? sortDef.defaultDir : 'desc');
+  const sortOrder = SORT_KEYS[sortKey].order;
   const data = await withDb(async () => {
     // Request-tenant scoping (was: hardcoded {name:'default'} — tenant-B
     // operators saw tenant-A tasks). Unresolvable tenant → no filter only
@@ -280,19 +297,25 @@ remediationRouter.get('/', async (req, res) => {
     if (tenantId) where.tenantId = tenantId;
     if (status) where.status = status;
     if (deviceId) where.deviceId = deviceId;
-    const dbTasks: any[] = await prisma.remediationTask.findMany({ where, orderBy: { createdAt: 'desc' } });
+    const dbTasks: any[] = await prisma.remediationTask.findMany({ where, orderBy: { [sortOrder]: sortDir } });
     const serialized = dbTasks.map(serializeTask);
     const filtered = errorCode ? serialized.filter((t: any) => errorCodeOf(t) === errorCode) : serialized;
     const total = filtered.length;
-    return { tasks: filtered.slice(offset, offset + limit), total, limit, offset, source: 'db' };
+    return { tasks: filtered.slice(offset, offset + limit), total, limit, offset, sort: sortKey, dir: sortDir, source: 'db' };
   }, async () => {
     let tasks: any[] = (remediationRouter as any).memoryTasks || [];
     if (status) tasks = tasks.filter(t => t.status === status);
     if (deviceId) tasks = tasks.filter(t => t.deviceId === deviceId);
     if (errorCode) tasks = tasks.filter(t => errorCodeOf(t) === errorCode);
-    tasks = [...tasks].sort((a,b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+    const dirMul = sortDir === 'asc' ? 1 : -1;
+    tasks = [...tasks].sort((a, b) => {
+      const av: any = (a as any)?.[sortOrder];
+      const bv: any = (b as any)?.[sortOrder];
+      if (sortOrder === 'createdAt' || sortOrder === 'updatedAt') return (new Date(av).getTime() - new Date(bv).getTime()) * dirMul;
+      return String(av ?? '').localeCompare(String(bv ?? '')) * dirMul;
+    });
     const total = tasks.length;
-    return { tasks: tasks.slice(offset, offset + limit), total, limit, offset, source: 'fallback' };
+    return { tasks: tasks.slice(offset, offset + limit), total, limit, offset, sort: sortKey, dir: sortDir, source: 'fallback' };
   });
   res.json(data);
 });
