@@ -21,10 +21,24 @@ export type SweepOutcome = { timedOut: number; retried: number; parked: number }
  * Fail every active task that exceeded its action budget, then auto-retry
  * transient/timeout failures up to MAX_AUTO_RETRIES (per device+CVE+action
  * chain within the last 24h) and park anything beyond that for an operator.
+ *
+ * Race safety (Task 2): the sweep snapshots overdue rows, then claims each
+ * one with a conditional updateMany constrained to (id + snapshotted
+ * updatedAt + still-active status) inside a transaction that also creates
+ * the retry. An agent success committed after the snapshot fails the match
+ * (count 0) and wins — the stale sweep write never overwrites it, no retry
+ * is created, and no audit/breaker side effect fires for the unclaimed row.
+ * A module-level overlap guard collapses concurrent timer callbacks (and
+ * concurrent callers) into a single running sweep.
  */
+let sweepRunning = false;
+
 export async function sweepTimedOutTasks(now: number = Date.now()): Promise<SweepOutcome> {
   const out: SweepOutcome = { timedOut: 0, retried: 0, parked: 0 };
-  if (!(await isDbAvailable())) return out;
+  if (sweepRunning) return out;
+  sweepRunning = true;
+  try {
+    if (!(await isDbAvailable())) return out;
 
     const active = await prisma.remediationTask.findMany({
       where: { status: { in: ACTIVE_STATUSES } },
@@ -64,11 +78,66 @@ export async function sweepTimedOutTasks(now: number = Date.now()): Promise<Swee
       reason: `No agent result within ${Math.round(budget / 60000)} min`,
       receivedAt: new Date(now).toISOString(),
     };
-    await prisma.remediationTask.update({
-      where: { id: t.id },
-      data: { status: 'failed', resultJson: (isSqliteUrl() ? JSON.stringify(resultJson) : resultJson) as any },
+    const resultData = (isSqliteUrl() ? JSON.stringify(resultJson) : resultJson) as any;
+
+    // Retry chain: same device+action (+same CVE when params carry one)
+    const params: any = parseMaybeJson(t.paramsJson);
+    const cve: string | null = typeof params?.cve === 'string' ? params.cve : null;
+
+    // Claim the row and decide the retry atomically. The update only matches
+    // while the row is exactly as snapshotted — a rival sweep or an agent
+    // result committed after the snapshot yields count 0 and we skip the row
+    // entirely (no retry, no audits, no breaker signal for it).
+    let claimed = false;
+    let createRetry = false;
+    let retriesAlready = 0;
+    await prisma.$transaction(async (tx) => {
+      const res = await tx.remediationTask.updateMany({
+        where: { id: t.id, updatedAt: t.updatedAt, status: { in: ACTIVE_STATUSES } },
+        data: { status: 'failed', resultJson: resultData, updatedAt: new Date(now) },
+      });
+      if (res.count !== 1) return; // someone else won the race
+      claimed = true;
+
+      const terminalPrior = await tx.remediationTask.findMany({
+        where: {
+          deviceId: t.deviceId,
+          action: t.action,
+          status: { in: ['failed', 'verified', 'success', 'rolled_back', 'rejected'] },
+          // Windowed count: terminal tasks OLDER than `since` (24h, above) are
+          // excluded — ancient history must neither park retries prematurely
+          // nor grant extra retries (behavioral pin: task-timeouts.test.ts).
+          updatedAt: { gte: since },
+          ...(cve ? { targetCve: cve } : {}),
+        },
+        select: { id: true },
+      });
+      retriesAlready = terminalPrior.length - 1; // excluding the one we just failed
+
+      createRetry = retriesAlready < MAX_AUTO_RETRIES;
+      if (createRetry) {
+        const payloadHash = t.payloadHash; // identical params → identical hash/signature
+        await tx.remediationTask.create({
+          data: {
+            tenantId: t.tenantId,
+            deviceId: t.deviceId,
+            findingId: t.findingId,
+            ...taskIndexFields(params),
+            action: t.action,
+            paramsJson: t.paramsJson,
+            payloadHash,
+            signature: t.signature,
+            status: 'scheduled',
+            dryRun: Boolean(t.dryRun),
+          } as any,
+        });
+      }
     });
+    if (!claimed) continue;
     out.timedOut++;
+
+    // Post-commit side effects only: audits, finding demotion, and the
+    // circuit-breaker signal fire after the claim+retry transaction commits.
     // Round-5 (A1/E1): a timed-out task must demote its promoted finding too -
     // otherwise 'in_progress' findings linger with no live work and the
     // reopenable-state machinery never sees them.
@@ -88,41 +157,9 @@ export async function sweepTimedOutTasks(now: number = Date.now()): Promise<Swee
       getRemediationBreaker().record(String(t.deviceId), String(t.action), 'timeout');
     } catch {}
 
-    // Retry chain: same device+action (+same CVE when params carry one)
-    const params: any = parseMaybeJson(t.paramsJson);
-    const cve: string | null = typeof params?.cve === 'string' ? params.cve : null;
-    const terminalPrior = await prisma.remediationTask.findMany({
-      where: {
-        deviceId: t.deviceId,
-        action: t.action,
-        status: { in: ['failed', 'verified', 'success', 'rolled_back', 'rejected'] },
-        // Windowed count: terminal tasks OLDER than `since` (24h, above) are
-        // excluded — ancient history must neither park retries prematurely
-        // nor grant extra retries (behavioral pin: task-timeouts.test.ts).
-        updatedAt: { gte: since },
-        ...(cve ? { targetCve: cve } : {}),
-      },
-      select: { id: true },
-    });
-    const retriesAlready = terminalPrior.length - 1; // excluding the one we just failed
     const classification: FailureClassification = { errorClass: 'timeout', retryable: true, detail: 'agent silent past budget' };
 
-    if (retriesAlready < MAX_AUTO_RETRIES) {
-      const payloadHash = t.payloadHash; // identical params → identical hash/signature
-      await prisma.remediationTask.create({
-        data: {
-          tenantId: t.tenantId,
-          deviceId: t.deviceId,
-          findingId: t.findingId,
-          ...taskIndexFields(params),
-          action: t.action,
-          paramsJson: t.paramsJson,
-          payloadHash,
-          signature: t.signature,
-          status: 'scheduled',
-          dryRun: Boolean(t.dryRun),
-        } as any,
-      });
+    if (createRetry) {
       out.retried++;
       try {
         const a: any = await import('../modules/audit/routes.js');
@@ -136,8 +173,12 @@ export async function sweepTimedOutTasks(now: number = Date.now()): Promise<Swee
       } catch {}
     }
   }
+  } finally { sweepRunning = false; }
   return out;
 }
+
+/** Plan-facing alias for the timeout sweep (same race-free entry point). */
+export const runTimeoutSweepOnce = sweepTimedOutTasks;
 
 function parseMaybeJson(v: any): any {
   if (v == null) return null;
