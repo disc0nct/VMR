@@ -1238,16 +1238,16 @@ export default function FindingsPage() {
               </div>
             </div>
             {/* Status tabs */}
-            <div className="flex flex-col gap-1 min-w-0 flex-1">
+            <div className="flex min-w-0 max-w-full flex-col gap-1">
               <span className="block text-2xs font-mono uppercase tracking-wide text-text-muted">Status</span>
               <Tabs
                 selectedKey={filters.status === "All" ? "All" : filters.status.toLowerCase()}
                 onSelectionChange={(k) => setFilters(s => ({ ...s, status: String(k) }))}
               >
-                <Tabs.ListContainer className="flex-1 min-w-0">
-                  <Tabs.List aria-label="Status" className="flex-wrap gap-1">
+                <Tabs.ListContainer>
+                  <Tabs.List aria-label="Status">
                       {["All", "open", "triaged", "in_progress", "dismissed", "false_positive", "risk_accepted", "verified", "failed"].map(tab => (
-                        <Tabs.Tab key={tab} id={tab} className="capitalize mono text-xs whitespace-nowrap flex-shrink-0">
+                        <Tabs.Tab key={tab} id={tab} className="capitalize mono text-xs whitespace-nowrap">
                           {humanStatus(tab)}
                           <Tabs.Indicator />
                         </Tabs.Tab>
