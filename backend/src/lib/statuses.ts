@@ -15,6 +15,10 @@
 /** Operator terminal decisions: hidden by default, never auto-reopened. */
 export const FINDING_OPERATOR_CLOSED: readonly string[] = ['dismissed', 'false_positive', 'risk_accepted'];
 
+/** Remediation-verified states (fixed and proven). Subset of SETTLED that
+ * excludes operator-closed rows — used by MTTR/burndown/verify math. */
+export const FINDING_VERIFIED: readonly string[] = ['verified_fixed', 'verified'];
+
 /** All statuses that are DONE for SLA/report math (fixed or operator-closed).
  * NOT 'rolled_back' - that is a TASK status; a rolled-back finding is set back
  * to 'open' by the rollback route, so it must keep counting as OPEN here. */

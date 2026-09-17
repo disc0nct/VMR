@@ -53,6 +53,23 @@ export async function policyScoped(type: string, tenantId?: string | null, mode:
 }
 
 /**
+ * All enabled policies of ONE tenant (override semantics, no type filter).
+ * For readers that route on configJson across types (e.g. the AWX
+ * orchestrator detector, which matches configJson.orchestrator on any
+ * policy type) — the tenant-pinned replacement for a raw global
+ * `policy.findMany`, so the pg-parity/policy-scope lock stays green and no
+ * tenant's routing/creds can govern another tenant's fleet.
+ */
+export async function policiesForTenant(tenantId?: string | null): Promise<any[]> {
+  const dflt = await defaultTenantId();
+  const eff = tenantId || dflt;
+  if (!eff) return [];
+  try {
+    return await prisma.policy.findMany({ where: { enabled: true, tenantId: eff }, orderBy: { updatedAt: 'desc' } });
+  } catch { return []; }
+}
+
+/**
  * Tenant-grouped override feed (workers): most-recent enabled policy of
  * `type` per tenant, via the SAME override rule as policiesScoped. Lives here
  * (inside lib/policy.ts) so worker sweeps never issue a raw global

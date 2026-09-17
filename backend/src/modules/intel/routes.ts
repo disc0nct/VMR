@@ -83,7 +83,22 @@ intelRouter.post('/import', upload.fields([{ name: 'bundle', maxCount: 1 }, { na
   }
   if (!bundleBytes) { try { if (bundleFile.path) fs.unlinkSync(bundleFile.path); } catch {} return res.status(400).json({ error: 'bundle unreadable' }); }
   try {
-    const result = await ingestBundle(bundleBytes, bundleFile.originalname, sig);
+    // S2: the import's risk recompute is tenant-scoped — SuperAdmin imports
+    // recompute platform-wide, every other caller recomputes only their own
+    // tenant (unresolved tenant fails closed inside recomputeFindingRisks).
+    const role = (req as any)?.user?.role;
+    let scope: { tenantId?: string | null } | undefined;
+    if (role === 'SuperAdmin') {
+      scope = undefined;
+    } else {
+      try {
+        const { currentTenantId } = await import('../../lib/tenant.js');
+        scope = { tenantId: await currentTenantId(req) };
+      } catch {
+        scope = { tenantId: null };
+      }
+    }
+    const result = await ingestBundle(bundleBytes, bundleFile.originalname, sig, scope);
     lastImportMarker = result.lastImport;
     const status = { lastImport: result.lastImport, cveCount: result.cveCount, kevCount: result.kevCount, sources: INTEL_SOURCES };
     res.json({ ok: true, imported: bundleFile.originalname, size: bundleFile.size, upserted: result.upserted, skipped: result.skipped, recomputed: result.recomputed, verified: result.verified, status, message: `Bundle ingested ${result.upserted} vulns, ${result.recomputed} findings recomputed, verified=${result.verified}` });

@@ -1,10 +1,20 @@
 import { describe, it, expect } from "vitest";
 import request from "supertest";
+import jwt from "jsonwebtoken";
 import { app } from "../../main.js";
+
+const JWT_SECRET = process.env.JWT_SECRET || "dev_only_change_me_32_chars_min";
+// H5: discovery manifests require device-or-JWT (no longer anonymous).
+function authed(role = "Operator") {
+  const token = jwt.sign({ sub: "test-routes", email: "routes@test.local", role, tenantId: "t_default" }, JWT_SECRET, { expiresIn: "1h" });
+  return `Bearer ${token}`;
+}
 
 describe("agent install + heartbeat failover contract", () => {
   it("GET /agent/server-urls lists LAN urls with a primary", async () => {
-    const r = await request(app).get("/api/v1/agent/server-urls");
+    const anon = await request(app).get("/api/v1/agent/server-urls");
+    expect(anon.status).toBe(401);
+    const r = await request(app).get("/api/v1/agent/server-urls").set("Authorization", authed());
     expect(r.status).toBe(200);
     expect(Array.isArray(r.body.urls)).toBe(true);
     expect(typeof r.body.primary).toBe("string");
@@ -14,7 +24,10 @@ describe("agent install + heartbeat failover contract", () => {
   it("install.sh bakes serverUrls failover list into config (no localhost default)", async () => {
     const r = await request(app).get("/api/v1/agent/install.sh?token=TESTTOKEN");
     expect(r.status).toBe(200);
-    expect(r.text).toContain("TESTTOKEN");
+    // H6: the token is never baked into the script — it flows via the
+    // VMR_ENROLL_TOKEN environment variable.
+    expect(r.text).not.toContain("TESTTOKEN");
+    expect(r.text).toContain("VMR_ENROLL_TOKEN");
     expect(r.text).toContain('"serverUrls":');
     // requested via localhost: must NOT bake localhost (unreachable from other machines)
     expect(r.text).not.toContain('"serverUrl":"http://localhost:');
@@ -31,6 +44,9 @@ describe("agent install + heartbeat failover contract", () => {
   it("install.ps1 bakes serverUrls failover list", async () => {
     const r = await request(app).get("/api/v1/agent/install.ps1?token=TESTTOKEN");
     expect(r.status).toBe(200);
+    // H6: no token interpolation, enroll via -tokenEnv.
+    expect(r.text).not.toContain("TESTTOKEN");
+    expect(r.text).toContain("-tokenEnv VMR_ENROLL_TOKEN");
     expect(r.text).toContain("serverUrls");
     // dataDir must be JSON-escaped or the agent rejects the config: C:\ProgramData\VMR
     // would emit an invalid \P escape and the agent falls back to defaults.
@@ -43,7 +59,9 @@ describe("agent install + heartbeat failover contract", () => {
   it("install-win7.ps1 is PowerShell 2.0 compatible (no PS3+ cmdlets/syntax) and downloads the win7 artifact", async () => {
     const r = await request(app).get("/api/v1/agent/install-win7.ps1?token=TESTTOKEN");
     expect(r.status).toBe(200);
-    expect(r.text).toContain("TESTTOKEN");
+    // H6: no token interpolation, enroll via -tokenEnv.
+    expect(r.text).not.toContain("TESTTOKEN");
+    expect(r.text).toContain("-tokenEnv VMR_ENROLL_TOKEN");
     expect(r.text).toContain("vmr-agent-windows-amd64-win7.exe");
     // PS 3.0+: Invoke-WebRequest / -Raw switch
     expect(r.text).not.toMatch(/Invoke-WebRequest/i);
@@ -81,7 +99,7 @@ describe("agent install + heartbeat failover contract", () => {
     const realCatalog = fs.existsSync(catalogPath) ? fs.readFileSync(catalogPath, "utf8") : null;
     fs.writeFileSync(catalogPath, JSON.stringify({ "4012212": { file: "x.msu" }, "9999999": { file: "y.msu" } }));
     try {
-      const r = await request(app).get("/api/v1/agent/msu-catalog");
+      const r = await request(app).get("/api/v1/agent/msu-catalog").set("Authorization", authed());
       expect(r.status).toBe(200);
       expect(r.body.kbs).toEqual(["4012212", "9999999"]);
     } finally {
@@ -154,7 +172,7 @@ describe("GET /api/v1/agent/posture/* (Lynis + Apotrope mirror)", () => {
     // Requires the operator-staged mirror (agent/dist/posture/) — skipped
     // on bare checkouts without it.
     if (!fs.existsSync(path.join(postureDir, "lynis-3.1.7.tar.gz"))) return;
-    const r = await request(app).get("/api/v1/agent/posture/manifest");
+    const r = await request(app).get("/api/v1/agent/posture/manifest").set("Authorization", authed());
     expect(r.status).toBe(200);
     expect(r.body.available).toBe(true);
     expect(r.body.lynis.version).toBe("3.1.7");
@@ -194,7 +212,7 @@ describe("GET /api/v1/agent/posture/* (Lynis + Apotrope mirror)", () => {
     const realMeta = fs.existsSync(metaPath) ? fs.readFileSync(metaPath, "utf8") : null;
     fs.writeFileSync(metaPath, JSON.stringify({ apotrope: { version: "0", exe: { file: "../trivy/trivy-db.tar.gz" } } }));
     try {
-      const r = await request(app).get("/api/v1/agent/posture/manifest");
+      const r = await request(app).get("/api/v1/agent/posture/manifest").set("Authorization", authed());
       expect(r.status).toBe(200);
       expect(r.body.apotrope).toBeNull();
     } finally {

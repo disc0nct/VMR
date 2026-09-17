@@ -296,8 +296,22 @@ authRouter.get('/me', async (req, res) => {
 
 // Enrollment: issues one-time enrollment token (for agent installer). Requires a valid
 // user JWT (operators/dashboard mint installer tokens); agents enroll via POST /enroll.
-authRouter.post('/enroll-token', authRequired, requireRole('SuperAdmin', 'TenantAdmin', 'Operator'), (req, res) => {
-  const token = jwt.sign({ scope: 'enroll', tenantId: (req.body?.tenantId || 't_default') }, getEnrollSecret(), { expiresIn: '15m' });
+// H2 tenant pinning: only SuperAdmin may mint for an arbitrary tenant —
+// everyone else is pinned to their own tenant (a TenantAdmin/Operator could
+// otherwise enroll foreign hosts into their own scope or vice versa).
+authRouter.post('/enroll-token', authRequired, requireRole('SuperAdmin', 'TenantAdmin', 'Operator'), async (req, res) => {
+  let tenantId = 't_default';
+  if ((req as any).user?.role === 'SuperAdmin') {
+    tenantId = req.body?.tenantId || 't_default';
+  } else {
+    try {
+      const { currentTenantId } = await import('../../lib/tenant.js');
+      tenantId = (await currentTenantId(req)) || 't_default';
+    } catch {
+      tenantId = 't_default';
+    }
+  }
+  const token = jwt.sign({ scope: 'enroll', tenantId }, getEnrollSecret(), { expiresIn: '15m' });
   res.json({ enrollToken: token, serverUrl: process.env.SERVER_URL || 'https://vmr.local:3001', expiresIn: '15m' });
 });
 

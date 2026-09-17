@@ -10,7 +10,8 @@ import { isVersionLess, compareVersions, dialectForVendor } from '../../lib/vers
 import { pickSoftwareRow, evaluateAbsenceVerification, isLifecycleDetectorFinding, stdoutAssertsFixedVersion } from '../../lib/auto-verify.js';
 import { deriveFindingPackage } from '../../lib/finding-package.js';
 import { taskIndexFields, isKernelPinnedPkg } from '../../lib/finding-index.js';
-import { policyScoped, policiesScoped } from '../../lib/policy.js';
+import { policyScoped, policiesScoped, policiesForTenant } from '../../lib/policy.js';
+import { FINDING_OPERATOR_CLOSED } from '../../lib/statuses.js';
 import { runPrecheck } from './precheck.js';
 import { buildRollbackParams } from './validation.js';
 import { evaluateApproval } from './approval.js';
@@ -178,10 +179,10 @@ export async function suggestFindingIds(deviceId: string, pkg: string, limit = 5
       for (const r of rows) {
         let ev: any = null;
         try { ev = typeof r.evidenceJson === 'string' ? JSON.parse(r.evidenceJson) : r.evidenceJson; } catch { ev = null; }
-        // Package name lives in several shapes: correlation rows use
-        // software.name, trivy rows use priorEvidence.pkg, older rows use
-        // top-level pkg/package. Check all (case-insensitive).
-        const name = String(ev?.software?.name || ev?.priorEvidence?.pkg || ev?.priorEvidence?.name || ev?.pkg || ev?.package || '').trim().toLowerCase();
+        // Package identity via the canonical derivation (lib/finding-package):
+        // software.name > pkg > package > OS/lifecycle labels >
+        // priorEvidence > target. Case-insensitive exact match decides.
+        const name = deriveFindingPackage(ev).toLowerCase();
         if (name && name === want) {
           out.push(String(r.id));
           if (out.length >= limit) break;
@@ -198,7 +199,8 @@ export async function suggestFindingIds(deviceId: string, pkg: string, limit = 5
       if (String((f as any).status) !== 'open') continue;
       let ev: any = (f as any).evidenceJson;
       try { ev = typeof ev === 'string' ? JSON.parse(ev) : ev; } catch { ev = null; }
-      const name = String(ev?.software?.name || ev?.priorEvidence?.pkg || ev?.priorEvidence?.name || ev?.pkg || ev?.package || '').trim().toLowerCase();
+      // Canonical package derivation (lib/finding-package), same as the DB arm.
+      const name = deriveFindingPackage(ev).toLowerCase();
       if (name && name === want) {
         out.push(String((f as any).id));
         if (out.length >= limit) break;
@@ -219,6 +221,40 @@ async function loadTask(id: string): Promise<{ task: any; where: 'db' | 'memory'
   const mem: any[] = (remediationRouter as any).memoryTasks || [];
   const t = mem.find(x => x.id === id);
   return t ? { task: t, where: 'memory' } : null;
+}
+
+// H1 tenant guard (round-7): every per-task route must prove the task belongs
+// to the caller's tenant — answers are 404 (never 403: do not disclose
+// cross-tenant existence). SuperAdmin bypasses (platform view). Requests
+// without a user identity (device-cert agent posts, in-process worker
+// synthetic reqs) already passed their own identity check at the gate —
+// there is no JWT tenant to scope, so they pass through.
+export async function taskTenantAllowed(task: { tenantId?: string } | null | undefined, user: any): Promise<boolean> {
+  if (!task) return false;
+  if (user?.role === 'SuperAdmin') return true;
+  if (!user) return true;
+  const tenantId = await currentTenantId({ user } as any);
+  if (!tenantId) return false;
+  return String((task as any).tenantId || '') === String(tenantId);
+}
+
+// Route-level variant: answers 404 directly (GET /:id, schedule, result,
+// rollback, retry, verify).
+export async function assertTaskInTenant(task: { tenantId?: string } | null, req: any, res: any): Promise<boolean> {
+  if (!task) { res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' }); return false; }
+  const user = (req as any)?.user ?? req;
+  if (!(await taskTenantAllowed(task, user))) {
+    res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
+    return false;
+  }
+  return true;
+}
+
+// Core-level variant for the shared approve/reject/delete cores (which throw
+// VmrError instead of answering res directly — covers single + bulk paths).
+export async function assertTaskTenantForUser(task: { tenantId?: string } | null, user: any): Promise<void> {
+  if (!task) throw new VmrError('NOT_FOUND', 'Not found');
+  if (!(await taskTenantAllowed(task, user))) throw new VmrError('NOT_FOUND', 'Not found');
 }
 
 async function updateTask(id: string, where: 'db'|'memory', data: any): Promise<any> {
@@ -523,7 +559,7 @@ remediationRouter.post('/bulk-create', async (req: any, res) => {
       // Tenant guard (QA pass HIGH-1, TN2 class): queueing against another
       // tenant's device must not be possible through the bulk door.
       if (callerTenant && String(f.tenantId) !== String(callerTenant)) { skipped.push({ findingId: fid, reason: 'not in your tenant' }); continue; }
-      if (['dismissed', 'false_positive', 'risk_accepted'].includes(String(f.status))) { skipped.push({ findingId: fid, reason: 'operator-closed finding' }); continue; }
+      if ([...FINDING_OPERATOR_CLOSED].includes(String(f.status))) { skipped.push({ findingId: fid, reason: 'operator-closed finding' }); continue; }
       if (!['open', 'triaged', 'in_progress', 'failed'].includes(String(f.status))) { skipped.push({ findingId: fid, reason: `status ${f.status}` }); continue; }
       let ev: any = {};
       try { ev = typeof f.evidenceJson === 'string' ? JSON.parse(f.evidenceJson || '{}') : (f.evidenceJson || {}); } catch { ev = {}; }
@@ -621,6 +657,7 @@ remediationRouter.post('/breaker/reset', async (req: any, res) => {
 remediationRouter.get('/:id', async (req, res) => {
   const found = await loadTask(req.params.id);
   if (!found) return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
+  if (!(await assertTaskInTenant(found.task, req, res))) return;
   res.json({ task: found.task, source: found.where === 'db' ? 'db' : 'fallback' });
 });
 
@@ -788,6 +825,7 @@ export async function approveTaskById(id: string, user: any, body: any, headers:
   const found = await loadTask(req.params.id);
   if (!found) throw new VmrError('NOT_FOUND', 'Not found');
   const { task, where } = found;
+  await assertTaskTenantForUser(task, user);
   if (task.status !== 'pending_approval') throw new VmrError('CONFLICT', `Cannot approve from ${task.status}`);
   // Actor extraction: the approver is ALWAYS the authenticated JWT identity.
   // Explicit body/header echoes (approverId/actorId/X-Actor-Id/X-User-Id) are
@@ -977,6 +1015,7 @@ export async function rejectTaskById(id: string, user: any, body: any) {
   const found = await loadTask(req.params.id);
   if (!found) throw new VmrError('NOT_FOUND', 'Not found');
   const { task, where } = found;
+  await assertTaskTenantForUser(task, user);
   const canReject = task.status === 'pending_approval' || (task.status === 'scheduled' && wasNeverDispatched(task));
   if (!canReject) throw new VmrError('CONFLICT', `Cannot reject from ${task.status}`);
   // Actor is always the authenticated JWT identity (same rule as approve).
@@ -1009,10 +1048,11 @@ remediationRouter.post('/:id/reject', async (req, res) => {
 // other live states.
 const DELETABLE_TASK_STATUSES = ['pending_approval', 'rejected', 'verified', 'failed', 'rolled_back', 'verify_failed'];
 
-export async function deleteTaskById(id: string, actor: string) {
+export async function deleteTaskById(id: string, actor: string, user?: any) {
   const found = await loadTask(id);
   if (!found) throw new VmrError('NOT_FOUND', 'Not found');
   const { task, where } = found;
+  await assertTaskTenantForUser(task, user);
   const deletable = DELETABLE_TASK_STATUSES.includes(task.status) || (task.status === 'scheduled' && wasNeverDispatched(task));
   if (!deletable) {
     throw new VmrError('CONFLICT', `Cannot delete ${task.status} task - only ${DELETABLE_TASK_STATUSES.join(', ')}`);
@@ -1062,7 +1102,7 @@ remediationRouter.post('/bulk', async (req, res) => {
         const r = await rejectTaskById(id, user, { reason: b.reason });
         results.push({ id, ok: true, status: (r as any).task.status });
       } else {
-        await deleteTaskById(id, actor);
+        await deleteTaskById(id, actor, user);
         results.push({ id, ok: true, deleted: true });
       }
     } catch (e: any) {
@@ -1280,6 +1320,7 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
   const found = await loadTask(req.params.id);
   if (!found) return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
   let { task, where } = found;
+  if (!(await assertTaskInTenant(task, req, res))) return;
   // State guard: terminal tasks can never be re-scheduled (live incident:
   // a failed task was re-dispatched by a stray schedule call, resurrecting
   // it and letting the timeout sweeper overwrite the agent's real result).
@@ -1471,9 +1512,9 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
           // AWX job is a cross-tenant leak, not a safety net). Unresolved
           // device tenant falls back to 'default' (= single-tenant behavior).
           const effTenant = devTenantId || await (await import('../../lib/policy.js')).defaultTenantId();
-          const allPols: any[] = effTenant
-            ? await prisma.policy.findMany({ where: { enabled: true, tenantId: effTenant } })
-            : [];
+          // Tenant-pinned read through the scoped helper (never a raw global
+          // policy.findMany): only the device tenant's own policies route.
+          const allPols: any[] = await (await import('../../lib/policy.js')).policiesForTenant(effTenant);
         orchestratorPolicies = allPols.map((p: any) => ({ id: p.id, type: p.type, enabled: p.enabled, configJson: parseJsonField(p.configJson) }));
       } catch {}
     } else {
@@ -1585,6 +1626,7 @@ remediationRouter.post('/:id/result', async (req, res) => {
     return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
   }
   const { task, where } = found;
+  if (!(await assertTaskInTenant(task, req, res))) return;
   markAlive(task.deviceId); // command result = liveness proof for the device
   const { exitCode, stdout, preHash, postHash, attestationSig } = req.body;
   // Correct preHash = sha256(JSON(preState)) — not action string (F05 fix)
@@ -1787,6 +1829,7 @@ remediationRouter.post('/:id/rollback', async (req, res) => {
   const found = await loadTask(req.params.id);
   if (!found) return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
   const { task, where } = found;
+  if (!(await assertTaskInTenant(task, req, res))) return;
   // verified tasks are also rollbackable: the remediation succeeded and was proven,
   // but a rollback (revert to preState) remains a valid compensating action post-verification
   if (!['success','failed','dispatched','executing','verified'].includes(task.status)) {
@@ -1910,6 +1953,7 @@ remediationRouter.post('/:id/retry', async (req, res) => {
   const found = await loadTask(req.params.id);
   if (!found) return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
   const { task, where } = found;
+  if (!(await assertTaskInTenant(task, req, res))) return;
   if (!['failed', 'verify_failed'].includes(String(task.status))) {
     return res.status(409).json({ error: `Only failed or verification-inconclusive tasks can be retried (status is ${task.status}) — create a fresh task instead`, code: 'CONFLICT', status: task.status });
   }
@@ -1968,6 +2012,7 @@ remediationRouter.post('/:id/verify', async (req, res) => {
   const found = await loadTask(req.params.id);
   if (!found) return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
   const { task, where } = found;
+  if (!(await assertTaskInTenant(task, req, res))) return;
   if (task.status !== 'success') return res.status(409).json({ error: `Cannot verify from ${task.status}, need success`, code: 'CONFLICT' });
 
   let verified = false;
@@ -2054,7 +2099,7 @@ remediationRouter.post('/:id/verify', async (req, res) => {
         if (evidence.kbCveMatch === true) {
       // Operator terminal decisions stay: never flip dismissed/false_positive/
       // risk_accepted rows to verified_fixed from a task verification.
-          const flip = await prisma.finding.updateMany({ where: { id: finding.id, status: { notIn: ['dismissed', 'false_positive', 'risk_accepted'] } }, data: { status: 'verified_fixed' } } as any);
+          const flip = await prisma.finding.updateMany({ where: { id: finding.id, status: { notIn: [...FINDING_OPERATOR_CLOSED] } }, data: { status: 'verified_fixed' } } as any);
           // Response mirrors reality (QA LOW-17): an operator-closed row stays
           // closed and the payload says so - no ghost verified_fixed display.
           findingRecord = flip && flip.count ? { ...finding, status: 'verified_fixed' } : { ...finding, verifiedFixedSkipped: 'operator-closed' };
@@ -2130,7 +2175,7 @@ remediationRouter.post('/:id/verify', async (req, res) => {
       evidence.method = 'agent-attestation';
     }
     if (verified) {
-      const flip = await prisma.finding.updateMany({ where: { id: finding.id, status: { notIn: ['dismissed', 'false_positive', 'risk_accepted'] } }, data: { status: 'verified_fixed' } } as any);
+      const flip = await prisma.finding.updateMany({ where: { id: finding.id, status: { notIn: [...FINDING_OPERATOR_CLOSED] } }, data: { status: 'verified_fixed' } } as any);
       findingRecord = flip && flip.count ? { ...finding, status: 'verified_fixed' } : { ...finding, verifiedFixedSkipped: 'operator-closed' };
     }
     return { verified, finding: findingRecord };

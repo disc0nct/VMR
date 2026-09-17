@@ -1,6 +1,14 @@
 import { describe, it, expect } from 'vitest';
 import request from 'supertest';
+import jwt from 'jsonwebtoken';
 import { app } from '../../main.js';
+
+const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
+// H5: mirror manifests require device-or-JWT (no longer anonymous).
+function authed(role = 'Operator') {
+  const token = jwt.sign({ sub: 'test-mirror', email: 'mirror@test.local', role, tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' });
+  return `Bearer ${token}`;
+}
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -23,7 +31,7 @@ function restore(p: string, v: string | null) {
 // manifest + sha-pinned binaries, save/restore the real mirror around fixtures.
 describe('GET /api/v1/agent/managers/* (winget + choco mirror)', () => {
   it('manifest reports unavailable with empty mirror (no crash)', async () => {
-    const r = await request(app).get('/api/v1/agent/managers/manifest');
+    const r = await request(app).get('/api/v1/agent/managers/manifest').set('Authorization', authed());
     expect(r.status).toBe(200);
     expect(typeof r.body.available).toBe('boolean');
     expect(r.body.source).toBe('server-mirror');
@@ -35,7 +43,7 @@ describe('GET /api/v1/agent/managers/* (winget + choco mirror)', () => {
     fs.writeFileSync(path.join(managersDir, 'winget-test.msixbundle'), 'WINGET-FIXTURE');
     fs.writeFileSync(managersMeta, JSON.stringify({ winget: { version: '9.9', file: 'winget-test.msixbundle' } }));
     try {
-      const r = await request(app).get('/api/v1/agent/managers/manifest');
+      const r = await request(app).get('/api/v1/agent/managers/manifest').set('Authorization', authed());
       expect(r.status).toBe(200);
       expect(r.body.available).toBe(true);
       expect(r.body.winget.version).toBe('9.9');
@@ -67,7 +75,7 @@ describe('GET /api/v1/agent/managers/* (winget + choco mirror)', () => {
     const realMeta = save(managersMeta);
     fs.writeFileSync(managersMeta, JSON.stringify({ choco: { version: '0', file: '../trivy/trivy-db.tar.gz' } }));
     try {
-      const r = await request(app).get('/api/v1/agent/managers/manifest');
+      const r = await request(app).get('/api/v1/agent/managers/manifest').set('Authorization', authed());
       expect(r.status).toBe(200);
       expect(r.body.choco).toBeNull();
     } finally {
@@ -78,7 +86,7 @@ describe('GET /api/v1/agent/managers/* (winget + choco mirror)', () => {
   // R2 choco-legacy (1.x for .NET-floor hosts): same mirror contract as
   // choco 2.x, served under kind 'choco-legacy' / meta key 'chocoLegacy'.
   it('manifest always carries a chocoLegacy key (null when unmirrored)', async () => {
-    const r = await request(app).get('/api/v1/agent/managers/manifest');
+    const r = await request(app).get('/api/v1/agent/managers/manifest').set('Authorization', authed());
     expect(r.status).toBe(200);
     expect('chocoLegacy' in r.body).toBe(true);
   });
@@ -89,7 +97,7 @@ describe('GET /api/v1/agent/managers/* (winget + choco mirror)', () => {
     fs.writeFileSync(path.join(managersDir, 'chocolatey-legacy-test.nupkg'), 'CHOCO-LEGACY-FIXTURE');
     fs.writeFileSync(managersMeta, JSON.stringify({ chocoLegacy: { version: '1.4.7', file: 'chocolatey-legacy-test.nupkg' } }));
     try {
-      const r = await request(app).get('/api/v1/agent/managers/manifest');
+      const r = await request(app).get('/api/v1/agent/managers/manifest').set('Authorization', authed());
       expect(r.status).toBe(200);
       expect(r.body.chocoLegacy.version).toBe('1.4.7');
       expect(r.body.chocoLegacy.sha256).toBe(crypto.createHash('sha256').update('CHOCO-LEGACY-FIXTURE').digest('hex'));
@@ -129,7 +137,7 @@ describe('GET /api/v1/agent/packages/* (on-demand app mirror)', () => {
     fs.writeFileSync(path.join(packagesDir, 'r8test-1.0.msi'), 'MSI-FIXTURE-BYTES');
     fs.writeFileSync(packagesMeta, JSON.stringify({ apps: { r8test: { version: '1.0', file: 'r8test-1.0.msi' } } }));
     try {
-      const m = await request(app).get('/api/v1/agent/packages/manifest');
+      const m = await request(app).get('/api/v1/agent/packages/manifest').set('Authorization', authed());
       expect(m.status).toBe(200);
       expect(m.body.apps.r8test.version).toBe('1.0');
       expect(m.body.apps.r8test.sha256).toBe(crypto.createHash('sha256').update('MSI-FIXTURE-BYTES').digest('hex'));
@@ -149,7 +157,7 @@ describe('GET /api/v1/agent/packages/* (on-demand app mirror)', () => {
     const realMeta = save(packagesMeta);
     fs.writeFileSync(packagesMeta, JSON.stringify({ apps: { evil: { version: '0', file: '../../trivy-db.tar.gz' } } }));
     try {
-      const m = await request(app).get('/api/v1/agent/packages/manifest');
+      const m = await request(app).get('/api/v1/agent/packages/manifest').set('Authorization', authed());
       expect(m.status).toBe(200);
       expect(m.body.apps.evil).toBeUndefined();
       const b = await request(app).get('/api/v1/agent/packages/evil');

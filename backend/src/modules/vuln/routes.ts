@@ -3,7 +3,7 @@ import jwt from 'jsonwebtoken';
 import { toErrorBody } from '../../lib/errors.js';
 import { findingRiskFor } from '../../lib/finding-risk.js';
 import { deriveFindingPackage } from '../../lib/finding-package.js';
-import { FINDING_OPERATOR_CLOSED } from '../../lib/statuses.js';
+import { FINDING_OPERATOR_CLOSED, FINDING_STATUSES } from '../../lib/statuses.js';
 import { currentTenantId } from '../../lib/tenant.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb, parseJsonField, isSqliteUrl } from '../../lib/db.js';
@@ -555,6 +555,18 @@ vulnRouter.get('/:id', async (req, res) => {
     return { finding: { ...f, linkedTasks }, source: 'fallback' };
   });
   if (!data) return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
+  // S1 tenant scope: direct-id finding reads are scoped exactly like the
+  // list route (SuperAdmin bypasses; unknown/unresolvable tenant reads nothing).
+  {
+    const role = (req as any)?.user?.role;
+    if (role !== 'SuperAdmin') {
+      const tenantId = await currentTenantId(req);
+      const fTenant = (data as any)?.finding?.tenantId ?? (data as any)?.finding?.device?.tenantId;
+      if (!tenantId || String(fTenant ?? '') !== String(tenantId)) {
+        return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
+      }
+    }
+  }
   res.json(data);
 });
 
@@ -579,7 +591,8 @@ export async function triageFindingById(id: string, opts: { role: string | null;
   if ((targetStatus === 'dismissed' || targetStatus === 'risk_accepted') && (!dismissedReason || String(dismissedReason).trim().length < 5)) {
     throw { status: 400, error: `dismissedReason required (min 5 chars) when ${targetStatus === 'dismissed' ? 'dismissing' : 'accepting risk'}` };
   }
-  const allowedStatuses = ['open', 'triaged', 'dismissed', 'verified', 'verified_fixed', 'remediation_approved', 'in_progress', 'failed', 'false_positive', 'risk_accepted'];
+  // Canonical finding vocabulary (lib/statuses.ts) — never restate literals here.
+  const allowedStatuses = [...FINDING_STATUSES];
   if (!allowedStatuses.includes(targetStatus)) {
     throw { status: 400, error: 'Invalid status' };
   }

@@ -140,18 +140,24 @@ describe('integration honesty: stubs labeled, never fake-connected', () => {
     try {
       const noUrl = await request(app).post('/api/v1/integrations/n8n/test').set('Authorization', op()).send({});
       expect(noUrl.status).toBe(400);
-      // Unreachable URL → deterministic offline behavior, synthetic probe path.
-      const probe = await request(app).post('/api/v1/integrations/n8n/test').set('Authorization', op()).send({ url: 'http://127.0.0.1:9/n8n-hook' });
+      // H3 SSRF guard: loopback targets are refused before any fetch.
+      const blocked = await request(app).post('/api/v1/integrations/n8n/test').set('Authorization', op()).send({ url: 'http://127.0.0.1:9/n8n-hook' });
+      expect(blocked.status).toBe(400);
+      expect(blocked.body.code).toBe('PRIVATE_TARGET');
+      // Unreachable public-benchmark URL (TEST-NET-1, never routed) →
+      // deterministic offline behavior, synthetic probe path.
+      const probe = await request(app).post('/api/v1/integrations/n8n/test').set('Authorization', op()).send({ url: 'http://192.0.2.1/n8n-hook' });
       expect(probe.status).toBe(200);
       expect(probe.body.synthetic).toBe(true);
       expect(probe.body.findingId).toBeNull();
       expect(probe.body.delivered).toBe(false);
-      const badId = await request(app).post('/api/v1/integrations/n8n/test').set('Authorization', op()).send({ url: 'http://127.0.0.1:9/n8n-hook', findingId: 'find_nope_xyz' });
+      const badId = await request(app).post('/api/v1/integrations/n8n/test').set('Authorization', op()).send({ url: 'http://192.0.2.1/n8n-hook', findingId: 'find_nope_xyz' });
       expect(badId.status).toBe(404);
     } finally {
       restoreEnv(saved);
     }
-  });
+    // Unreachable-public fetch takes the 5s abort path — above the 5s default.
+  }, 25000);
 
   it('POST /n8n/test with a real findingId uses the real finding', async () => {
     if (!(await isDbAvailable())) return;
@@ -169,7 +175,7 @@ describe('integration honesty: stubs labeled, never fake-connected', () => {
       data: { tenantId: tenant.id, deviceId: dev.id, vulnerabilityId: vuln.id, status: 'open', riskScore: 70, slaDue: new Date(Date.now() + 86400000), evidenceJson: JSON.stringify({ test: true }) } as any,
     });
     try {
-      const r = await request(app).post('/api/v1/integrations/n8n/test').set('Authorization', op()).send({ url: 'http://127.0.0.1:9/n8n-hook', findingId: finding.id });
+      const r = await request(app).post('/api/v1/integrations/n8n/test').set('Authorization', op()).send({ url: 'http://192.0.2.1/n8n-hook', findingId: finding.id });
       expect(r.status).toBe(200);
       expect(r.body.synthetic).toBe(false);
       expect(r.body.findingId).toBe(finding.id);
@@ -179,5 +185,6 @@ describe('integration honesty: stubs labeled, never fake-connected', () => {
       await prisma.device.delete({ where: { id: dev.id } }).catch(() => {});
       await prisma.vulnerability.delete({ where: { id: vuln.id } }).catch(() => {});
     }
-  });
+    // Unreachable-public fetch takes the 5s abort path — above the 5s default.
+  }, 25000);
 });

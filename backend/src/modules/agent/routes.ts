@@ -10,7 +10,7 @@ export const agentRouter = Router();
 // Windows: powershell -ExecutionPolicy Bypass -Command "iwr -Uri http://vmr:3001/api/v1/agent/install.ps1?token=XXX -OutFile install.ps1; .\install.ps1"
 // Linux:   curl -s http://vmr:3001/api/v1/agent/install.sh?token=XXX | sudo bash
 
-function windowsInstallScript(serverUrl: string, token: string, failover: string[] = []): string {
+function windowsInstallScript(serverUrl: string, failover: string[] = []): string {
   const failoverList = [serverUrl, ...failover.filter(u => u && u !== serverUrl)];
   const failoverJson = JSON.stringify(failoverList);
   return `# VMR Agent - Windows Plug & Play Install
@@ -21,7 +21,17 @@ function windowsInstallScript(serverUrl: string, token: string, failover: string
 # ANSI, and multi-byte UTF-8 punctuation corrupts string parsing there.
 $ErrorActionPreference = "Stop"
 $ServerUrl = "${serverUrl}"
-$Token = "${token}"
+# Enroll token (H6 hygiene): NEVER baked into this script and NEVER passed on
+# a command line - both persist in console transcripts, Task Scheduler
+# definitions and service configs. Export it in THIS shell before running:
+#   $env:VMR_ENROLL_TOKEN = '<enrollToken from the console: Devices > Enroll>'
+$Token = $env:VMR_ENROLL_TOKEN
+if ([string]::IsNullOrEmpty($Token)) {
+  Write-Host "ERROR: VMR_ENROLL_TOKEN is not set." -ForegroundColor Red
+  Write-Host "  Mint a token in the console (Devices > Enroll), then run:"
+  Write-Host "    " + '$env:VMR_ENROLL_TOKEN = ' + "'<paste token>'" + '; .\\install.ps1'
+  exit 1
+}
 $DataDir = "$env:ProgramData\\VMR"
 
 Write-Host ""
@@ -63,20 +73,23 @@ $ConfigJson = '{ "serverUrl": "' + $ServerUrl + '", "serverUrls": ' + $ServerFai
 Set-Content -Path "$DataDir\\config.json" -Value $ConfigJson -Encoding Ascii
 
 # 3. Install as Windows service (the agent auto-enrolls on first boot using the token).
+# H6: the token travels via the VMR_ENROLL_TOKEN environment reference
+# (-tokenEnv), NEVER as a -token value on the command line (visible in
+# process listings and persisted in service/scheduled-task definitions).
 # Guard: with ErrorActionPreference=Stop, any stderr line the agent writes (debug
 # output) becomes a TERMINATING NativeCommandError under 2>&1 - run the native
 # call with Continue restored locally, then decide on $LASTEXITCODE.
 Write-Host "[2/4] Installing service..." -ForegroundColor Yellow
 $PrevEap = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
-& "$DataDir\\vmr-agent.exe" -svc install -config "$DataDir\\config.json" -server $ServerUrl -token $Token 2>&1 | Out-Null
+& "$DataDir\\vmr-agent.exe" -svc install -config "$DataDir\\config.json" -server $ServerUrl -tokenEnv VMR_ENROLL_TOKEN 2>&1 | Out-Null
 if ($LASTEXITCODE -ne 0) {
   # Fallback: scheduled task
   Write-Host "      Service install failed, using scheduled task" -ForegroundColor Yellow
-  $action = New-ScheduledTaskAction -Execute "$DataDir\\vmr-agent.exe" -Argument "-config \`"$DataDir\\config.json\`" -server \`"$ServerUrl\`" -token \`"$Token\`""
+  $action = New-ScheduledTaskAction -Execute "$DataDir\\vmr-agent.exe" -Argument "-config \`"$DataDir\\config.json\`" -server \`"$ServerUrl\`" -tokenEnv VMR_ENROLL_TOKEN"
   $trigger = New-ScheduledTaskTrigger -AtLogon
   Register-ScheduledTask -TaskName "VMR Agent" -Action $action -Trigger $trigger -RunLevel Highest -Force | Out-Null
-  Start-Process -FilePath "$DataDir\\vmr-agent.exe" -ArgumentList "-config","$DataDir\\config.json","-server",$ServerUrl,"-token",$Token -WindowStyle Hidden
+  Start-Process -FilePath "$DataDir\\vmr-agent.exe" -ArgumentList "-config","$DataDir\\config.json","-server",$ServerUrl,"-tokenEnv","VMR_ENROLL_TOKEN" -WindowStyle Hidden
 } else {
   Write-Host "      OK (auto-start on boot)" -ForegroundColor Green
 }
@@ -104,7 +117,7 @@ Write-Host ""
 `;
 }
 
-function linuxInstallScript(serverUrl: string, token: string, failover: string[] = []): string {
+function linuxInstallScript(serverUrl: string, failover: string[] = []): string {
   const failoverList = [serverUrl, ...failover.filter(u => u && u !== serverUrl)];
   const failoverJson = JSON.stringify(failoverList);
   return `#!/bin/bash
@@ -114,7 +127,15 @@ function linuxInstallScript(serverUrl: string, token: string, failover: string[]
 # Server: ${serverUrl}
 set -e
 SERVER_URL="${serverUrl}"
-TOKEN="${token}"
+# Enroll token (H6 hygiene): NEVER baked into this script. Export before running:
+#   export VMR_ENROLL_TOKEN='<enrollToken from the console: Devices > Enroll>'
+TOKEN="\${VMR_ENROLL_TOKEN:-}"
+if [ -z "$TOKEN" ]; then
+  echo "ERROR: VMR_ENROLL_TOKEN is not set."
+  echo "  Mint a token in the console (Devices > Enroll), then run:"
+  echo "    export VMR_ENROLL_TOKEN='<paste token>'; curl -s $SERVER_URL/api/v1/agent/install.sh | sudo -E bash"
+  exit 1
+fi
 DATA_DIR="/var/lib/vmr"
 
 echo ""
@@ -268,11 +289,15 @@ function failoverExtras(primary: string): string[] {
 }
 
 agentRouter.get('/install.ps1', (req, res) => {
-  const token = (req.query.token as string) || 'REPLACE_WITH_enrollToken_from_console';
+  // H6: ?token= is accepted but never embedded — the script reads
+  // $env:VMR_ENROLL_TOKEN (see windowsInstallScript). The query param stays
+  // so old console one-liners fail loudly inside the script (with
+  // instructions) instead of 404ing here.
+  void (req.query.token as string | undefined);
   const serverUrl = resolveServerUrl(req);
   res.setHeader('Content-Type', 'text/plain; charset=utf-8');
   res.setHeader('Content-Disposition', 'attachment; filename="install.ps1"');
-  res.send(windowsInstallScript(serverUrl, token, failoverExtras(serverUrl)));
+  res.send(windowsInstallScript(serverUrl, failoverExtras(serverUrl)));
 });
 
 // Windows 7 / Server 2008 R2 variant: Go 1.20-built binary (modern Go cannot run
@@ -281,7 +306,7 @@ agentRouter.get('/install.ps1', (req, res) => {
 // operator, and the ScheduledTasks module — hence WebClient, regex JSON peek,
 // if/else, and schtasks.exe below. Kept as a SEPARATE artifact + script so the
 // modern-Windows installer is untouched.
-function windowsInstallScriptLegacy(serverUrl: string, token: string, failover: string[] = []): string {
+function windowsInstallScriptLegacy(serverUrl: string, failover: string[] = []): string {
   const failoverList = [serverUrl, ...failover.filter(u => u && u !== serverUrl)];
   const failoverJson = JSON.stringify(failoverList);
   return `# VMR Agent - Windows 7 / Server 2008 R2 Install (PowerShell 2.0 compatible)
@@ -289,7 +314,15 @@ function windowsInstallScriptLegacy(serverUrl: string, token: string, failover: 
 # Server: ${serverUrl}
 $ErrorActionPreference = "Stop"
 $ServerUrl = "${serverUrl}"
-$Token = "${token}"
+# Enroll token (H6 hygiene): NEVER baked into this script and NEVER passed on
+# a command line. Export it in THIS shell before running:
+#   $env:VMR_ENROLL_TOKEN = '<enrollToken from the console: Devices > Enroll>'
+$Token = $env:VMR_ENROLL_TOKEN
+if ([string]::IsNullOrEmpty($Token)) {
+  Write-Host "ERROR: VMR_ENROLL_TOKEN is not set. Mint a token in the console (Devices > Enroll), then run:" -ForegroundColor Red
+  Write-Host "  " + '$env:VMR_ENROLL_TOKEN = ' + "'<paste token>'" + '; .\\install-win7.ps1'
+  exit 1
+}
 $DataDir = "$env:ProgramData\\VMR"
 
 Write-Host ""
@@ -335,17 +368,19 @@ $ConfigJson = '{ "serverUrl": "' + $ServerUrl + '", "serverUrls": ' + $ServerFai
 Set-Content -Path "$DataDir\\config.json" -Value $ConfigJson -Encoding Ascii
 
 # 3. Install as Windows service (x/sys svc works on Win7). Fallback: schtasks
-# (PS2.0/Win7 has no ScheduledTasks module). Guard: with ErrorActionPreference=Stop,
+# (PS2.0/Win7 has no ScheduledTasks module). H6: the token travels via the
+# VMR_ENROLL_TOKEN environment reference (-tokenEnv), NEVER as a -token
+# value on the command line. Guard: with ErrorActionPreference=Stop,
 # PS2.0 turns every native stderr line (agent debug output) into a TERMINATING
 # error under 2>&1 - so run the native calls with Continue restored locally.
 Write-Host "[2/4] Installing service..." -ForegroundColor Yellow
 $PrevEap = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
-& "$DataDir\\vmr-agent.exe" -svc install -config "$DataDir\\config.json" -server $ServerUrl -token $Token 2>&1 | Out-Null
+& "$DataDir\\vmr-agent.exe" -svc install -config "$DataDir\\config.json" -server $ServerUrl -tokenEnv VMR_ENROLL_TOKEN 2>&1 | Out-Null
 if ($LASTEXITCODE -ne 0) {
   Write-Host "      Service install failed, using scheduled task" -ForegroundColor Yellow
-  schtasks /Create /F /SC ONLOGON /RL HIGHEST /TN "VMR Agent" /TR "$DataDir\\vmr-agent.exe -config $DataDir\\config.json -server $ServerUrl -token $Token" 2>&1 | Out-Null
-  Start-Process -FilePath "$DataDir\\vmr-agent.exe" -ArgumentList "-config","$DataDir\\config.json","-server",$ServerUrl,"-token",$Token -WindowStyle Hidden
+  schtasks /Create /F /SC ONLOGON /RL HIGHEST /TN "VMR Agent" /TR "$DataDir\\vmr-agent.exe -config $DataDir\\config.json -server $ServerUrl -tokenEnv VMR_ENROLL_TOKEN" 2>&1 | Out-Null
+  Start-Process -FilePath "$DataDir\\vmr-agent.exe" -ArgumentList "-config","$DataDir\\config.json","-server",$ServerUrl,"-tokenEnv","VMR_ENROLL_TOKEN" -WindowStyle Hidden
 } else {
   Write-Host "      OK (auto-start on boot)" -ForegroundColor Green
 }
@@ -371,19 +406,21 @@ Write-Host ""
 }
 
 agentRouter.get('/install-win7.ps1', (req, res) => {
-  const token = (req.query.token as string) || 'REPLACE_WITH_enrollToken_from_console';
+  // H6: ?token= accepted but never embedded (see /install.ps1).
+  void (req.query.token as string | undefined);
   const serverUrl = resolveServerUrl(req);
   res.setHeader('Content-Type', 'text/plain; charset=utf-8');
   res.setHeader('Content-Disposition', 'attachment; filename="install-win7.ps1"');
-  res.send(windowsInstallScriptLegacy(serverUrl, token, failoverExtras(serverUrl)));
+  res.send(windowsInstallScriptLegacy(serverUrl, failoverExtras(serverUrl)));
 });
 
 agentRouter.get('/install.sh', (req, res) => {
-  const token = (req.query.token as string) || 'REPLACE_WITH_enrollToken_from_console';
+  // H6: ?token= accepted but never embedded (see /install.ps1).
+  void (req.query.token as string | undefined);
   const serverUrl = resolveServerUrl(req);
   res.setHeader('Content-Type', 'text/plain; charset=utf-8');
   res.setHeader('Content-Disposition', 'attachment; filename="install.sh"');
-  res.send(linuxInstallScript(serverUrl, token, failoverExtras(serverUrl)));
+  res.send(linuxInstallScript(serverUrl, failoverExtras(serverUrl)));
 });
 
 // LAN-reachable server base URLs for THIS host (console enrollment wizard).

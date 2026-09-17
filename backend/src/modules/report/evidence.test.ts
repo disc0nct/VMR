@@ -4,6 +4,7 @@ import jwt from 'jsonwebtoken';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { prisma, isDbAvailable } from '../../lib/prisma.js';
 
 // Isolated EVIDENCE_ROOT (tmpdir) so the suite never touches backend/data.
 // Set BEFORE importing main.js — evidence.ts resolves EVIDENCE_ROOT at module load.
@@ -18,10 +19,34 @@ beforeAll(async () => {
   evidenceRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'vmr-evidence-test-'));
   process.env.EVIDENCE_ROOT = evidenceRoot;
   ({ app } = await import('../../main.js'));
+  // H4 ownership gate (fail-closed): the clean-ids case below writes/reads
+  // evidence for dev_evtest_ok/f_evtest_ok, so those rows must exist in the
+  // caller's (default) tenant. Traversal cases still 400 before ownership.
+  if (await isDbAvailable()) {
+    try {
+      await prisma.finding.deleteMany({ where: { id: 'f_evtest_ok' } }).catch(() => {});
+      await prisma.device.deleteMany({ where: { id: 'dev_evtest_ok' } }).catch(() => {});
+      await prisma.vulnerability.deleteMany({ where: { cveId: 'CVE-2099-07701' } }).catch(() => {});
+      const dflt = await prisma.tenant.findFirst({ where: { name: 'default' } });
+      const tenantId = dflt?.id || 't_default';
+      await prisma.device.create({ data: { id: 'dev_evtest_ok', tenantId, hostname: 'evtest-ok', os: 'Linux', osVersion: '22.04', arch: 'x64' } as any });
+      const vuln = await prisma.vulnerability.create({ data: { cveId: 'CVE-2099-07701', cvss: 5.0, kev: false, description: 'evidence-test fixture' } as any });
+      await prisma.finding.create({ data: { id: 'f_evtest_ok', tenantId, deviceId: 'dev_evtest_ok', vulnerabilityId: vuln.id, status: 'open', riskScore: 40, evidenceJson: JSON.stringify({ software: { name: 'evtest-pkg', version: '1.0' } }) } as any });
+    } catch (e) {
+      console.warn('[evidence.test] fixture seed failed', String(e).slice(0, 120));
+    }
+  }
 });
 
-afterAll(() => {
+afterAll(async () => {
   try { fs.rmSync(evidenceRoot, { recursive: true, force: true }); } catch {}
+  try {
+    if (await isDbAvailable()) {
+      await prisma.finding.deleteMany({ where: { id: 'f_evtest_ok' } }).catch(() => {});
+      await prisma.device.deleteMany({ where: { id: 'dev_evtest_ok' } }).catch(() => {});
+      await prisma.vulnerability.deleteMany({ where: { cveId: 'CVE-2099-07701' } }).catch(() => {});
+    }
+  } catch {}
 });
 
 describe('evidence path-traversal guard (Fix 2)', () => {

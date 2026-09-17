@@ -115,7 +115,40 @@ function normalizeVuln(raw: any): { cveId: string; cvss?: number; kev?: boolean;
   return { cveId, cvss, kev, description: String(description).slice(0, 2000), advisoryUrl, fixedVersion, publishedAt };
 }
 
-export async function ingestBundle(bundle: Buffer, filename: string, signatureB64?: string): Promise<IngestResult & { lastImport: string }> {
+/**
+ * Tenant-scoped risk recompute (S2). Recomputes riskScore/slaDue for
+ * automation-mutable, non-detector findings through the canonical
+ * findingRiskFor() derivation.
+ *
+ * Scope contract:
+ *   - tenantId = a tenant id  → ONLY that tenant's findings are touched.
+ *   - tenantId = null         → caller tenant unresolved → fail closed,
+ *                                recompute nothing.
+ *   - tenantId = undefined    → explicit platform-wide recompute
+ *                                (SuperAdmin import path and legacy callers).
+ */
+export async function recomputeFindingRisks(tenantId?: string | null): Promise<{ recomputed: number; scoped: string | null }> {
+  if (tenantId === null) return { recomputed: 0, scoped: null };
+  let recomputed = 0;
+  try {
+    const { findingRiskFor, isDetectorVuln, RISK_RECOMPUTABLE_STATUSES } = await import('../../lib/finding-risk.js');
+    const where: any = { status: { in: [...RISK_RECOMPUTABLE_STATUSES] } };
+    if (tenantId) where.tenantId = tenantId;
+    const findings = await prisma.finding.findMany({ where, include: { vulnerability: true, device: true } });
+    for (const f of findings) {
+      if (isDetectorVuln(f.vulnerability)) continue;
+      const { riskScore, slaDue } = findingRiskFor(f.vulnerability, f.device);
+      if (f.riskScore === riskScore && f.slaDue && Math.abs(f.slaDue.getTime() - slaDue.getTime()) < 1000) continue;
+      await prisma.finding.update({ where: { id: f.id }, data: { riskScore, slaDue } });
+      recomputed++;
+    }
+  } catch (e) {
+    logger.warn({ err: String(e).slice(0, 150) }, 'recompute failed');
+  }
+  return { recomputed, scoped: tenantId || null };
+}
+
+export async function ingestBundle(bundle: Buffer, filename: string, signatureB64?: string, opts?: { tenantId?: string | null }): Promise<IngestResult & { lastImport: string }> {
   const verified = verifyBundleSignature(bundle, signatureB64);
   if (!verified.verified) {
     // Production: NEVER accept unverified bundles. Dev: explicit env opt-in required.
@@ -157,20 +190,10 @@ export async function ingestBundle(bundle: Buffer, filename: string, signatureB6
     // derivation (round-5 C1: this writer used to pass exposure:0 and the raw
     // criticality, leaving ±1 drift vs the discovery path - SLA bucket flips).
     // Detector rows (pinned) and operator terminal decisions are excluded.
-    let recomputed = 0;
-    try {
-      const { findingRiskFor, isDetectorVuln, RISK_RECOMPUTABLE_STATUSES } = await import('../../lib/finding-risk.js');
-      const findings = await prisma.finding.findMany({ where: { status: { in: [...RISK_RECOMPUTABLE_STATUSES] } }, include: { vulnerability: true, device: true } });
-      for (const f of findings) {
-        if (isDetectorVuln(f.vulnerability)) continue;
-        const { riskScore, slaDue } = findingRiskFor(f.vulnerability, f.device);
-        if (f.riskScore === riskScore && f.slaDue && Math.abs(f.slaDue.getTime() - slaDue.getTime()) < 1000) continue;
-        await prisma.finding.update({ where: { id: f.id }, data: { riskScore, slaDue } });
-        recomputed++;
-      }
-    } catch (e) {
-      logger.warn({ err: String(e).slice(0, 150) }, 'recompute failed');
-    }
+    // S2 scoping: SuperAdmin recomputes platform-wide; any other caller
+    // recomputes ONLY their own tenant (opts.tenantId null = unresolved
+    // caller tenant → fail closed, recompute nothing).
+    const { recomputed } = await recomputeFindingRisks(opts?.tenantId);
     return { cveCount: await prisma.vulnerability.count(), kevCount: await prisma.vulnerability.count({ where: { kev: true } }), upserted, skipped, recomputed, verified: verified.verified, lastImport: new Date().toISOString() };
   } else {
     // In-memory fallback — imported via dynamic import to avoid cycle

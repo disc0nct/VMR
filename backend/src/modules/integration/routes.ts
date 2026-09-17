@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import dns from 'node:dns/promises';
 import { dispatch, createJiraTicket, dispatchLog, getDispatchLogs } from './dispatcher.js';
 import { prisma } from '../../lib/prisma.js';
 import { withDb } from '../../lib/db.js';
@@ -13,6 +14,43 @@ function invalidWebhookUrl(v: any): boolean {
   } catch {
     return true;
   }
+}
+
+// H3 SSRF guard: reject private/loopback/link-local/unspecified targets
+// BEFORE any outbound fetch. Resolves the hostname (TOCTOU-aware callers
+// re-check post-redirect) and requires at least one public address:
+// every-resolved-private (or unresolvable) counts as private (fail closed).
+export async function isPrivateTarget(raw: string): Promise<boolean> {
+  let u: URL;
+  try {
+    u = new URL(String(raw || '').trim());
+  } catch {
+    return true;
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return true;
+  let addrs: { address: string; family: number }[];
+  try {
+    addrs = await dns.lookup(u.hostname, { all: true });
+  } catch {
+    return true;
+  }
+  if (!addrs.length) return true;
+  const v4Private = (ip: string): boolean => {
+    const parts = ip.split('.').map(Number);
+    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+    const [p1, p2] = parts;
+    return p1 === 10 || (p1 === 172 && p2 >= 16 && p2 <= 31) || (p1 === 192 && p2 === 168)
+      || p1 === 127 || (p1 === 169 && p2 === 254) || p1 === 0;
+  };
+  const v6Private = (ip: string): boolean => {
+    const s = ip.toLowerCase();
+    if (s === '::1' || s === '::') return true;
+    if (s.startsWith('fc') || s.startsWith('fd')) return true; // unique-local
+    if (s.startsWith('fe80')) return true; // link-local (also fe90-febf forms)
+    if (s.startsWith('fe')) return true; // conservative: all fe00::/8 link-local range
+    return false;
+  };
+  return addrs.every((a) => (a.family === 6 ? v6Private(a.address) : v4Private(a.address)));
 }
 
 export let webhooks: any[] = [
@@ -63,10 +101,17 @@ integrationRouter.get('/', (_req, res) => {
 });
 
 integrationRouter.get('/webhooks', (_req, res) => res.json({ webhooks }));
-integrationRouter.post('/webhooks', (req, res) => {
+integrationRouter.post('/webhooks', async (req, res) => {
   const { url, event, secret } = req.body ?? {};
   if (!url || !event) return res.status(400).json({ error: 'url and event required', code: 'VALIDATION' });
   if (invalidWebhookUrl(url)) return res.status(400).json({ error: 'url must be a valid http(s) URL (max 2048 chars)', code: 'VALIDATION' });
+  // H3: registering a webhook points future dispatches (with finding data)
+  // at the URL — refuse private-range targets at registration time.
+  try {
+    if (await isPrivateTarget(url)) return res.status(400).json({ error: 'url resolves to a private/loopback/link-local target', code: 'PRIVATE_TARGET' });
+  } catch {
+    return res.status(400).json({ error: 'url host could not be resolved', code: 'VALIDATION' });
+  }
   if (typeof event !== 'string' || !event.trim()) return res.status(400).json({ error: 'event must be a non-empty string', code: 'VALIDATION' });
   if (secret !== undefined && typeof secret !== 'string') return res.status(400).json({ error: 'secret must be a string when provided', code: 'VALIDATION' });
   const wh = { id: 'wh_' + Math.random().toString(36).slice(2,6), url, event, enabled: true, secret: secret ? '***' : undefined };
@@ -307,6 +352,14 @@ integrationRouter.post('/n8n/test', async (req, res) => {
     const url = req.body?.url || process.env.N8N_WEBHOOK_URL;
     if (!url) return res.status(400).json({ error: 'url or N8N_WEBHOOK_URL env required', code: 'VALIDATION' });
     if (invalidWebhookUrl(url)) return res.status(400).json({ error: 'url must be a valid http(s) URL (max 2048 chars)', code: 'VALIDATION' });
+    // H3 SSRF: the URL is operator-supplied per call — re-resolve here,
+    // immediately before fetch (a webhook registered while public may have
+    // gone private since, and env-provided URLs skip registration checks).
+    try {
+      if (await isPrivateTarget(url)) return res.status(400).json({ error: 'url resolves to a private/loopback/link-local target', code: 'PRIVATE_TARGET' });
+    } catch {
+      return res.status(400).json({ error: 'url host could not be resolved', code: 'VALIDATION' });
+    }
     const findingId = req.body?.findingId;
     if (findingId !== undefined && (typeof findingId !== 'string' || !findingId.trim())) {
       return res.status(400).json({ error: 'findingId must be a non-empty string', code: 'VALIDATION' });

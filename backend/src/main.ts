@@ -300,6 +300,38 @@ app.use('/api/v1', async (req: any, res, next) => {
         }
       }
     }
+    // H5 anon-surface reduction: installer scripts + binary downloads stay
+    // anonymous (bootstrap needs them), but discovery manifests (LAN
+    // topology, mirror catalogs) require device identity or a user JWT —
+    // anonymous callers must not enumerate fleet mirrors/addresses.
+    const manifestMatch = url.match(/^\/api\/v1\/agent\/(server-urls|msu-catalog|trivy\/manifest|posture\/manifest|managers\/manifest|packages\/manifest)(\?|$)/);
+    if (manifestMatch) {
+      const fp = (req.headers['x-vmr-cert-fingerprint'] as string) || '';
+      let deviceOk = false;
+      if (fp) {
+        try {
+          const { isDbAvailable, prisma } = await import('./lib/prisma.js');
+          if (await isDbAvailable()) {
+            const hit: any = await prisma.device.findFirst({ where: { certFingerprint: fp }, select: { id: true } });
+            deviceOk = !!hit;
+          }
+        } catch { deviceOk = false; }
+      }
+      if (!deviceOk) {
+        // User-JWT fallback (reads: any authenticated, unrevoked role).
+        let jwtOk = false;
+        const h = req.headers.authorization as string | undefined;
+        if (h?.startsWith('Bearer ')) {
+          try {
+            const { getJwtSecret } = await import('./lib/vault.js');
+            jwt.verify(h.slice(7), getJwtSecret(), { algorithms: ['HS256'] });
+            if (!(await isTokenRevoked(h.slice(7)))) jwtOk = true;
+          } catch { jwtOk = false; }
+        }
+        if (!jwtOk) return res.status(401).json({ error: 'Authentication required', code: 'AUTH_REQUIRED' });
+      }
+      return next();
+    }
     return next();
   }
   if (authPath.test(url)) return next();            // pre-auth routes

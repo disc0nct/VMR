@@ -83,7 +83,7 @@ describe('settings on-demand package staging (POST /settings/packages/stage)', (
       expect(up.status).toBe(200);
       expect(up.body.app).toBe('r8stage');
       expect(up.body.sha256).toMatch(/^[0-9a-f]{64}$/);
-      const m = await request(app).get('/api/v1/agent/packages/manifest');
+      const m = await request(app).get('/api/v1/agent/packages/manifest').set('Authorization', bearer('Operator'));
       expect(m.body.apps.r8stage.version).toBe('1.0');
       const b = await request(app).get('/api/v1/agent/packages/r8stage');
       expect(b.status).toBe(200);

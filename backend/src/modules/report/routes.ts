@@ -1,14 +1,34 @@
 import { Router } from 'express';
 import crypto from 'node:crypto';
-import { FINDING_SETTLED } from '../../lib/statuses.js';
-import { currentTenantId } from '../../lib/tenant.js';
+import { FINDING_SETTLED, FINDING_VERIFIED } from '../../lib/statuses.js';
+import { currentTenantId, deviceInTenant } from '../../lib/tenant.js';
+import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { getEvidenceDiff, getEvidenceBundle, storeEvidence, safeEvidenceSegment } from './evidence.js';
 import { generateCompliancePdfStub } from './pdf.js';
 export const reportRouter = Router();
 
+// H4 evidence ownership: a finding's evidence may only be read/written by
+// the tenant that owns the finding's device (fail closed: unknown findings,
+// device/finding mismatches, and foreign devices all read as 404 — never
+// disclose cross-tenant existence). SuperAdmin bypasses (platform view).
+// Memory-fallback mode (DB down) has no tenant store — sibling routes serve
+// fallback data there, so evidence follows the same degraded-open rule.
+async function findingInTenant(findingId: string, deviceId: string, req: any): Promise<any | null> {
+  if (!(await isDbAvailable())) return { id: findingId, deviceId, fallback: true } as any;
+  let finding: any = null;
+  try {
+    finding = await prisma.finding.findUnique({ where: { id: findingId }, select: { id: true, deviceId: true, tenantId: true } });
+  } catch { return null; }
+  if (!finding) return null;
+  if (String(finding.deviceId) !== String(deviceId)) return null;
+  if ((req as any)?.user?.role === 'SuperAdmin') return finding;
+  const dev = await deviceInTenant(finding.deviceId, req);
+  return dev ? finding : null;
+}
+
 // ── Helpers ───────────────────────────────────────────────────────────────
 function computeMttrHours(findings: any[]): number {
-  const verified = findings.filter((f: any) => f.status === 'verified_fixed' || f.status === 'verified');
+  const verified = findings.filter((f: any) => [...FINDING_VERIFIED].includes(f.status));
   if (!verified.length) return 0;
   const total = verified.reduce((acc: number, f: any) => {
     const start = new Date(f.firstSeen).getTime();
@@ -32,7 +52,7 @@ function computeBurndown(findings: any[]): { week: string; open: number; closed:
       return d >= start && d < end;
     });
     const open = slice.filter((f: any) => !FINDING_SETTLED.includes(f.status)).length;
-    const closed = slice.filter((f: any) => ['verified_fixed', 'verified'].includes(f.status)).length;
+    const closed = slice.filter((f: any) => [...FINDING_VERIFIED].includes(f.status)).length;
     const riskAvg = slice.length ? Math.round(slice.reduce((a: number, b: any) => a + (b.riskScore || 0), 0) / slice.length) : 0;
     buckets.push({ week: label, open, closed, riskAvg });
   }
@@ -306,11 +326,11 @@ async function computeSummaryData(period: string = '30d', limitRaw?: unknown, te
   const kevCount = findings.filter((f: any) => f.vulnerability?.kev).length;
   const critical = findings.filter((f: any) => f.riskScore >= 90).length;
   const criticalOpen = findings.filter((f: any) => f.riskScore >= 90 && !FINDING_SETTLED.includes(f.status)).length;
-  const criticalFixed = findings.filter((f: any) => f.riskScore >= 90 && ['verified_fixed','verified'].includes(f.status)).length;
+  const criticalFixed = findings.filter((f: any) => f.riskScore >= 90 && [...FINDING_VERIFIED].includes(f.status)).length;
   const overdue = findings.filter((f: any) => f.slaDue && new Date(f.slaDue) < new Date() && !FINDING_SETTLED.includes(f.status));
   const overdueCount = overdue.length;
-  const fixedCount = findings.filter((f: any) => ['verified_fixed','verified'].includes(f.status)).length;
-  const fixed7d = findings.filter((f: any) => ['verified_fixed','verified'].includes(f.status) && new Date(f.lastSeen).getTime() > Date.now() - 7*86400000).length;
+  const fixedCount = findings.filter((f: any) => [...FINDING_VERIFIED].includes(f.status)).length;
+  const fixed7d = findings.filter((f: any) => [...FINDING_VERIFIED].includes(f.status) && new Date(f.lastSeen).getTime() > Date.now() - 7*86400000).length;
 
   const slaCompliance = totalFindings ? Math.round(((totalFindings - overdueCount) / totalFindings) * 100) : 100;
   const nonConformes = overdueCount;
@@ -650,6 +670,10 @@ reportRouter.get('/evidence/:deviceId/:findingId/diff', async (req, res) => {
   } catch {
     return res.status(400).json({ error: 'deviceId and findingId must match [A-Za-z0-9._-] and contain no ".."' });
   }
+  // H4: cross-tenant evidence reads answer 404 (same rule as the write path).
+  if (!(await findingInTenant(findingId, deviceId, req))) {
+    return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
+  }
   const diff = await getEvidenceDiff(deviceId, findingId);
   // 200 + null, not 404: "nothing recorded yet" is a normal state for findings
   // that were never remediated, and the console fills with 404 noise otherwise.
@@ -686,6 +710,12 @@ reportRouter.post('/evidence', async (req, res) => {
   if (preLen > EVIDENCE_JSON_CAP || postLen > EVIDENCE_JSON_CAP) {
     return res.status(413).json({ error: `preJson/postJson exceed ${EVIDENCE_JSON_CAP} bytes JSON cap` });
   }
+  // H4: verify the finding belongs to a device in the caller's tenant
+  // BEFORE writing (a forged deviceId/findingId pair must not plant
+  // evidence under another tenant's host).
+  if (!(await findingInTenant(findingId, deviceId, req))) {
+    return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
+  }
   const result = await storeEvidence({
     deviceId, findingId, taskId, preJson, postJson,
     preHash: preHash || 'sha256:pre', postHash: postHash || 'sha256:post',
@@ -697,6 +727,22 @@ reportRouter.post('/evidence', async (req, res) => {
 reportRouter.get('/evidence/bundle.zip', async (req, res, next) => {
   try {
     const deviceId = req.query.deviceId as string | undefined;
+    // H4: unscoped bundles dump every tenant's evidence — non-SuperAdmin
+    // callers must name a device they own; a foreign/unknown device is 404.
+    if (!deviceId) {
+      if ((req as any)?.user?.role !== 'SuperAdmin') {
+        return res.status(400).json({ error: 'deviceId query is required', code: 'VALIDATION' });
+      }
+    } else {
+      try { safeEvidenceSegment(deviceId); } catch {
+        return res.status(400).json({ error: 'deviceId must match [A-Za-z0-9._-] and contain no ".."' });
+      }
+      if ((req as any)?.user?.role !== 'SuperAdmin') {
+        if (!(await deviceInTenant(deviceId, req))) {
+          return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
+        }
+      }
+    }
     const buf = await getEvidenceBundle(deviceId);
     // Provide hash header for verify inline
     const hash = crypto.createHash('sha256').update(buf).digest('hex');
