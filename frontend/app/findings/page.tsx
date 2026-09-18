@@ -43,6 +43,7 @@ import {
 import type { SortDescriptor } from "@heroui/react";
 import { parseDate } from "@internationalized/date";
 import { ArrowUpCircle, Check, ChevronRight, EyeOff, FileText, Package, RotateCcw, Tag, Wrench, X } from "lucide-react";
+import { FaCheckCircle, FaExclamationTriangle, FaTimesCircle, FaHourglassHalf, FaQuestionCircle, FaShieldAlt, FaBan, FaCheck } from "react-icons/fa";
 import { fetchApi } from "../../components/api";
 import { deriveFindingPackage, derivePackageForAction, pkgCell } from "../../lib/finding-package";
 
@@ -1182,12 +1183,69 @@ export default function FindingsPage() {
               >
                 <Tabs.ListContainer>
                   <Tabs.List aria-label="Status">
-                      {["All", "open", "triaged", "in_progress", "dismissed", "false_positive", "risk_accepted", "verified", "failed"].map(tab => (
-                        <Tabs.Tab key={tab} id={tab} className="capitalize mono text-xs whitespace-nowrap">
-                          {humanStatus(tab)}
-                          <Tabs.Indicator />
-                        </Tabs.Tab>
-                      ))}
+                    <Tabs.Tab key="All" id="All" className="capitalize mono text-xs whitespace-nowrap">
+                      <span className="flex items-center gap-1">
+                        <span className="shrink-0" aria-hidden="true">□</span>
+                        {humanStatus("All")}
+                      </span>
+                      <Tabs.Indicator />
+                    </Tabs.Tab>
+                    <Tabs.Tab key="open" id="open" className="capitalize mono text-xs whitespace-nowrap">
+                      <span className="flex items-center gap-1">
+                        <FaHourglassHalf className="shrink-0 mr-1 text-base text-amber-600 dark:text-amber-400" aria-hidden="true" />
+                        {humanStatus("open")}
+                      </span>
+                      <Tabs.Indicator />
+                    </Tabs.Tab>
+                    <Tabs.Tab key="triaged" id="triaged" className="capitalize mono text-xs whitespace-nowrap">
+                      <span className="flex items-center gap-1">
+                        <FaQuestionCircle className="shrink-0 mr-1 text-base text-blue-600 dark:text-blue-400" aria-hidden="true" />
+                        {humanStatus("triaged")}
+                      </span>
+                      <Tabs.Indicator />
+                    </Tabs.Tab>
+                    <Tabs.Tab key="in_progress" id="in_progress" className="capitalize mono text-xs whitespace-nowrap">
+                      <span className="flex items-center gap-1">
+                        <FaHourglassHalf className="shrink-0 mr-1 text-base text-blue-600 dark:text-blue-400" aria-hidden="true" />
+                        {humanStatus("in_progress")}
+                      </span>
+                      <Tabs.Indicator />
+                    </Tabs.Tab>
+                    <Tabs.Tab key="dismissed" id="dismissed" className="capitalize mono text-xs whitespace-nowrap">
+                      <span className="flex items-center gap-1">
+                        <FaTimesCircle className="shrink-0 mr-1 text-base text-vermilion" aria-hidden="true" />
+                        {humanStatus("dismissed")}
+                      </span>
+                      <Tabs.Indicator />
+                    </Tabs.Tab>
+                    <Tabs.Tab key="false_positive" id="false_positive" className="capitalize mono text-xs whitespace-nowrap">
+                      <span className="flex items-center gap-1">
+                        <FaExclamationTriangle className="shrink-0 mr-1 text-base text-amber-600 dark:text-amber-400" aria-hidden="true" />
+                        {humanStatus("false_positive")}
+                      </span>
+                      <Tabs.Indicator />
+                    </Tabs.Tab>
+                    <Tabs.Tab key="risk_accepted" id="risk_accepted" className="capitalize mono text-xs whitespace-nowrap">
+                      <span className="flex items-center gap-1">
+                        <FaShieldAlt className="shrink-0 mr-1 text-base text-teal-600 dark:text-teal-400" aria-hidden="true" />
+                        {humanStatus("risk_accepted")}
+                      </span>
+                      <Tabs.Indicator />
+                    </Tabs.Tab>
+                    <Tabs.Tab key="verified" id="verified" className="capitalize mono text-xs whitespace-nowrap">
+                      <span className="flex items-center gap-1">
+                        <FaShieldAlt className="shrink-0 mr-1 text-base text-success" aria-hidden="true" />
+                        {humanStatus("verified")}
+                      </span>
+                      <Tabs.Indicator />
+                    </Tabs.Tab>
+                    <Tabs.Tab key="failed" id="failed" className="capitalize mono text-xs whitespace-nowrap">
+                      <span className="flex items-center gap-1">
+                        <FaBan className="shrink-0 mr-1 text-base text-vermilion" aria-hidden="true" />
+                        {humanStatus("failed")}
+                      </span>
+                      <Tabs.Indicator />
+                    </Tabs.Tab>
                   </Tabs.List>
                 </Tabs.ListContainer>
               </Tabs>

@@ -9,6 +9,7 @@ import { humanAuditAction, fmtDateTime, timeAgo, shortHash, shouldShowAuditWindo
 import { Button as HeroButton, Calendar, Chip, DateField, DatePicker, Label, ScrollShadow, SearchField, Skeleton, Table, Tabs, Tooltip } from "@heroui/react";
 import type { SortDescriptor } from "@heroui/react";
 import { RotateCcw } from "lucide-react";
+import { FaCheckCircle, FaUserPlus, FaSearch, FaCubes } from "react-icons/fa";
 import { parseDate } from "@internationalized/date";
 import { fetchApi } from "../../components/api";
 
@@ -289,10 +290,22 @@ export default function AuditPage() {
         <Tabs selectedKey={filter === "" ? "__all" : filter} onSelectionChange={(k) => changeFilter(String(k) === "__all" ? "" : String(k))}>
           <Tabs.ListContainer>
             <Tabs.List aria-label="Audit event filter">
-              <Tabs.Tab key="__all" id="__all" className="text-xs font-medium whitespace-nowrap">All<Tabs.Indicator /></Tabs.Tab>
-              <Tabs.Tab key="remediation.approved" id="remediation.approved" className="text-xs font-medium whitespace-nowrap">Approvals<Tabs.Indicator /></Tabs.Tab>
-              <Tabs.Tab key="device.enrolled" id="device.enrolled" className="text-xs font-medium whitespace-nowrap">Enrollment<Tabs.Indicator /></Tabs.Tab>
-              <Tabs.Tab key="finding.discovered" id="finding.discovered" className="text-xs font-medium whitespace-nowrap">Discovery<Tabs.Indicator /></Tabs.Tab>
+              <Tabs.Tab key="__all" id="__all" className="text-xs font-medium whitespace-nowrap">
+                <FaCubes className="shrink-0 mr-1 text-base" aria-hidden="true" /> All
+                <Tabs.Indicator />
+              </Tabs.Tab>
+              <Tabs.Tab key="remediation.approved" id="remediation.approved" className="text-xs font-medium whitespace-nowrap">
+                <FaCheckCircle className="shrink-0 mr-1 text-base" aria-hidden="true" /> Approvals
+                <Tabs.Indicator />
+              </Tabs.Tab>
+              <Tabs.Tab key="device.enrolled" id="device.enrolled" className="text-xs font-medium whitespace-nowrap">
+                <FaUserPlus className="shrink-0 mr-1 text-base" aria-hidden="true" /> Enrollment
+                <Tabs.Indicator />
+              </Tabs.Tab>
+              <Tabs.Tab key="finding.discovered" id="finding.discovered" className="text-xs font-medium whitespace-nowrap">
+                <FaSearch className="shrink-0 mr-1 text-base" aria-hidden="true" /> Discovery
+                <Tabs.Indicator />
+              </Tabs.Tab>
             </Tabs.List>
           </Tabs.ListContainer>
         </Tabs>
