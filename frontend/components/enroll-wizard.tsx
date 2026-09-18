@@ -1,6 +1,6 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
-import { Check, Eye, EyeOff, KeyRound } from "lucide-react";
+import { Check, Eye, EyeOff, KeyRound, Monitor, Terminal, Cpu } from "lucide-react";
 import { Chip, Form, Input, ListBox, Select, Tabs, TextField, Tooltip } from "@heroui/react";
 import { Button, CopyButton } from "./ui";
 import { useRole } from "./rbac";
@@ -217,14 +217,17 @@ export function EnrollWizard({ compact = false }: { compact?: boolean }) {
           <Tabs.ListContainer>
             <Tabs.List aria-label="Target platform">
               <Tabs.Tab id="windows">
+                <Monitor size={14} className="shrink-0 mr-1" aria-hidden="true" />
                 Windows 10 / 11 / Server 2016+
                 <Tabs.Indicator />
               </Tabs.Tab>
               <Tabs.Tab id="legacy">
+                <Cpu size={14} className="shrink-0 mr-1" aria-hidden="true" />
                 Windows 7 / Server 2008 R2
                 <Tabs.Indicator />
               </Tabs.Tab>
               <Tabs.Tab id="linux">
+                <Terminal size={14} className="shrink-0 mr-1" aria-hidden="true" />
                 Linux
                 <Tabs.Indicator />
               </Tabs.Tab>
