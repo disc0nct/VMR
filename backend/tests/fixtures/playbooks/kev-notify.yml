@@ -1,0 +1,16 @@
+---
+# Fixture: KEV-triggered notify playbook (spec L145-150 shape).
+- trigger: kev_added
+  condition: risk > 90
+  actions: [{create_ticket: jira}, {notify: slack}, {schedule_remediation: {window: prod_sat}}]
+- name: KEV Notify - VMR (fixture)
+  hosts: localhost
+  gather_facts: false
+  vars:
+    vmr_dry_run: "{{ dryRun | default(false) }}"
+  tasks:
+    - name: Notify operator channel
+      ansible.builtin.debug:
+        msg: "KEV added - ticket + remediation scheduled"
+      check_mode: "{{ vmr_dry_run | bool }}"
+      changed_when: false

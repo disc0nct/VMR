@@ -30,6 +30,7 @@ import fs from 'node:fs';
 import jwt from 'jsonwebtoken';
 import { getCspConfig } from './lib/csp.js';
 import { isRevoked } from './lib/pki.js';
+import { mtlsCaPath, mtlsServerOptions } from './lib/mtls.js';
 // Worker side-effect imports: modules that self-schedule on load.
 // (Pattern used by lifecycle/routes.ts for worker/lifecycle-feed.js.)
 import './worker/slaChecker.js';
@@ -41,6 +42,7 @@ import './worker/scan-watchdog.js';
 import './worker/epss-refresh.js';
 import './worker/msrc-refresh.js';
 import './worker/posture-sweep.js';
+import './worker/command-bus.js';
 import { startTrivyReleaseWatcher } from './worker/trivy-release.js';
 if (process.env.NODE_ENV !== 'test') startTrivyReleaseWatcher();
 
@@ -414,8 +416,22 @@ let server: any = null;
 (globalThis as any).__vmrServer = { close: (cb: any) => { try { return server?.close(cb) ?? cb?.(); } catch { try { cb?.(); } catch {} } } };
 if (process.env.NODE_ENV !== 'test') {
   if (TLS_KEY && TLS_CERT && fs.existsSync(TLS_KEY) && fs.existsSync(TLS_CERT)) {
+    // Task 6 Phase B: request (never require) client certs ONLY when
+    // MTLS_CA_PATH is set. Default off — the app-layer fingerprint+JWT gate
+    // above stays authoritative, so agent auth semantics are byte-identical
+    // with the flag unset and during client migration.
+    let mtlsExtra = {};
+    try {
+      const caPath = mtlsCaPath();
+      if (caPath && fs.existsSync(caPath)) {
+        mtlsExtra = mtlsServerOptions(fs.readFileSync(caPath, 'utf8'));
+        logger.info('[mtls] requesting client certificates (migration mode: app-layer gate authoritative)');
+      }
+    } catch (e) {
+      logger.warn({ err: String(e).slice(0, 120) }, '[mtls] client-CA unreadable — TLS without client-cert request');
+    }
     server = https.createServer(
-      { key: fs.readFileSync(TLS_KEY), cert: fs.readFileSync(TLS_CERT) },
+      { key: fs.readFileSync(TLS_KEY), cert: fs.readFileSync(TLS_CERT), ...mtlsExtra },
       app as any
     ).listen(PORT, () => logger.info(`VMR backend on https://:${PORT} (on-prem, TLS)`));
   } else {

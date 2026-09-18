@@ -1581,19 +1581,20 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
       try { const d: any = await import('../integration/dispatcher.js'); await d.dispatch('remediation.awx_dispatched', { task: withAwx, awx: awxRes }); } catch {}
       return res.json({ task: withAwx, dispatched: true, awx: awxRes, orchestrator: 'awx', playbook, limit: limitHost, window: win, precheck: { ...pre.checks, source: precheckSource, unverified: precheckSource === 'unverified-default' } });
     } catch (e: any) {
-      // fallback to agent push if AWX launch throws
+      // fallback to agent push if AWX launch throws (Task 6 Phase A: NATS-first, local fallback)
       try {
-        const { pushCommands } = await import('../../lib/realtime.js');
-        pushCommands(task.deviceId, [{ id: task.id, action: task.action, params: task.paramsJson, payloadHash: task.payloadHash, signature: task.signature }]);
+        const { publishCommand } = await import('../../worker/command-bus.js');
+        await publishCommand(task.deviceId, [{ id: task.id, action: task.action, params: task.paramsJson, payloadHash: task.payloadHash, signature: task.signature }]);
       } catch {}
       return res.json({ task: updated, dispatched: true, orchestrator: 'agent-fallback', window: win, precheck: { ...pre.checks, source: precheckSource, unverified: precheckSource === 'unverified-default' }, awxError: String(e).slice(0, 200) });
     }
   }
 
   // Agent path (default): realtime push if the agent is long-polling
+  // (Task 6 Phase A: NATS-first via publishCommand, local fallback byte-identical)
   try {
-    const { pushCommands } = await import('../../lib/realtime.js');
-    pushCommands(task.deviceId, [{ id: task.id, action: task.action, params: task.paramsJson, payloadHash: task.payloadHash, signature: task.signature }]);
+    const { publishCommand } = await import('../../worker/command-bus.js');
+    await publishCommand(task.deviceId, [{ id: task.id, action: task.action, params: task.paramsJson, payloadHash: task.payloadHash, signature: task.signature }]);
   } catch {}
   res.json({ task: updated, dispatched: true, orchestrator: 'agent', window: win, precheck: { ...pre.checks, source: precheckSource, unverified: precheckSource === 'unverified-default' } });
 }
@@ -1948,10 +1949,10 @@ remediationRouter.post('/:id/rollback', async (req, res) => {
     // Cap the fallback store (oldest dropped) — bounded memory during DB outage
     capArray((remediationRouter as any).memoryTasks);
   }
-  // Push rollback command to agent (real-time)
+  // Push rollback command to agent (real-time; Task 6 Phase A bus)
   try {
-    const { pushCommands } = await import('../../lib/realtime.js');
-    pushCommands(task.deviceId, [{ id: rollbackTask.id, action: rollbackTask.action, params: rollbackTask.paramsJson, payloadHash: rollbackTask.payloadHash, signature: rollbackTask.signature }]);
+    const { publishCommand } = await import('../../worker/command-bus.js');
+    await publishCommand(task.deviceId, [{ id: rollbackTask.id, action: rollbackTask.action, params: rollbackTask.paramsJson, payloadHash: rollbackTask.payloadHash, signature: rollbackTask.signature }]);
   } catch {}
   audit('remediation.rollback_dispatched', rollbackTask.id, { from: task.id, command: inverse.command });
   dispatch('remediation.rollback_dispatched', { task: rollbackTask, from: task.id });

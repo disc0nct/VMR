@@ -108,12 +108,13 @@ scanRouter.post('/trigger', async (req, res) => {
         await a.appendAudit({ action: 'scan.requested', targetType: 'scan', targetId: scan.id, actorId: (req as any).user?.id ?? null, afterJson: { deviceId: did, full: !!full } });
       } catch {}
       // Targeted rescan: push run_scan so agent re-collects collectInventory then doInventory posting full payload (server correlates and returns diff)
+      // (Task 6 Phase A: NATS-first via publishCommand, local fallback byte-identical)
       try {
-        const { pushCommands } = await import('../../lib/realtime.js');
+        const { publishCommand } = await import('../../worker/command-bus.js');
         const payload = { action: 'run_scan', deviceId: did, full: !!full };
         const payloadHash = hashPayloadShort(payload);
         const signature = signCommand(payloadHash);
-        const delivered = pushCommands(did, [{ id: scan.id, action: 'run_scan', params: { full: !!full }, payloadHash, signature }]);
+        const { delivered } = await publishCommand(did, [{ id: scan.id, action: 'run_scan', params: { full: !!full }, payloadHash, signature }]);
         // Delivered via long-poll: mark running NOW, else the next heartbeat's
         // collectCommands re-delivers the same scan (duplicate command storm).
         if (delivered) {

@@ -1,0 +1,121 @@
+/**
+ * Task 6 Phase D — playbooks engine: YAML `trigger:` loader + dry-run gate.
+ *
+ * Spec L145-150: playbooks YAML (`/playbooks/*.yaml`, signed) with
+ * `- trigger: kev_added / condition: risk > 90 / actions: [...]`.
+ * Repo reality: ansible/playbooks/*.yml are F06 AWX-executed remediation
+ * playbooks (no vmr trigger headers yet); the AWX bridge
+ * (integration/dispatcher.ts dispatchToAWX) is the execution path.
+ *
+ * This module is the trigger/dry-run half, deliberately dependency-free
+ * (no YAML package vendored — backend/package.json has none and the root
+ * lockfile rules forbid hand-edits):
+ *   - listPlaybooks(dir): read-only scan of *.yml/*.yaml, line-parsed for
+ *     `- trigger: <name>`, `check_mode` and dryRun vars. Never throws
+ *     (unreadable files/dirs are skipped) so scheduler sweeps stay safe.
+ *   - findByTrigger(defs, name): spec L145 trigger matching.
+ *   - assertDryRunGate(task, def): a dryRun task may only ride a playbook
+ *     with check_mode support (mirrors the F06 `check_mode: dryRun` branch
+ *     in linux_patch.yml); refusal is a 409-shaped {ok:false,error}, never
+ *     a silent full run.
+ *
+ * KEV 2-approval enforcement itself already lives in approval.ts +
+ * remediation/routes.ts approveTaskById (locked by the engine test suite);
+ * the playbook trigger layer never bypasses it — schedule still runs
+ * dispatchTaskCore gates.
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+
+export interface PlaybookDef {
+  file: string;
+  name: string | null;
+  trigger: string | null;
+  condition: string | null;
+  hasCheckMode: boolean;
+  hasDryRunVar: boolean;
+}
+
+const TRIGGER_RE = /^\s*-\s*trigger\s*:\s*([A-Za-z0-9_.-]+)\s*$/;
+const TRIGGER_INLINE_RE = /^\s*trigger\s*:\s*([A-Za-z0-9_.-]+)\s*$/;
+const CONDITION_RE = /^\s*condition\s*:\s*(.+?)\s*$/;
+const PLAY_NAME_RE = /^\s*-\s*name\s*:\s*(.+?)\s*$/;
+
+/** Line-parse one playbook file (see module note: no YAML dep by design). */
+export function parsePlaybookYaml(text: string, file: string): PlaybookDef {
+  const def: PlaybookDef = {
+    file,
+    name: null,
+    trigger: null,
+    condition: null,
+    hasCheckMode: false,
+    hasDryRunVar: false,
+  };
+  const lines = String(text || '').split('\n');
+  for (const line of lines) {
+    if (!def.trigger) {
+      const m = TRIGGER_RE.exec(line) || TRIGGER_INLINE_RE.exec(line);
+      if (m) def.trigger = m[1];
+    }
+    if (!def.condition) {
+      const m = CONDITION_RE.exec(line);
+      if (m) def.condition = m[1].slice(0, 256);
+    }
+    if (!def.name) {
+      const m = PLAY_NAME_RE.exec(line);
+      if (m) def.name = m[1].slice(0, 256);
+    }
+    if (!def.hasCheckMode && /check_mode\s*:/.test(line)) def.hasCheckMode = true;
+    if (!def.hasDryRunVar && /dry_?run/i.test(line)) def.hasDryRunVar = true;
+    if (def.trigger && def.condition && def.name && def.hasCheckMode && def.hasDryRunVar) break;
+  }
+  return def;
+}
+
+/** Read-only scan of a playbooks directory. Never throws. */
+export function listPlaybooks(dir: string): PlaybookDef[] {
+  let entries: string[] = [];
+  try {
+    entries = fs.readdirSync(dir).filter((f) => f.endsWith('.yml') || f.endsWith('.yaml')).sort();
+  } catch {
+    return [];
+  }
+  const out: PlaybookDef[] = [];
+  for (const f of entries) {
+    try {
+      const text = fs.readFileSync(path.join(dir, f), 'utf8');
+      out.push(parsePlaybookYaml(text, f));
+    } catch {
+      // Unreadable playbook: skip (scheduler must never crash on one bad file).
+    }
+  }
+  return out;
+}
+
+/** Spec L145 trigger matching (exact, case-sensitive: `kev_added`). */
+export function findByTrigger(defs: PlaybookDef[], trigger: string): PlaybookDef[] {
+  return (defs || []).filter((d) => d.trigger === trigger);
+}
+
+/** A playbook supports dry-run when it honors check_mode (F06 branch). */
+export function dryRunSupported(def: PlaybookDef | null | undefined): boolean {
+  return !!def && (def.hasCheckMode || def.hasDryRunVar);
+}
+
+export interface DryRunGate {
+  ok: boolean;
+  error?: string;
+}
+
+/**
+ * Dry-run/check-mode gate: dryRun tasks ride ONLY check_mode-capable
+ * playbooks. Non-dry-run tasks always pass (no behavior change).
+ */
+export function assertDryRunGate(task: { dryRun?: boolean } | null, def: PlaybookDef | null | undefined): DryRunGate {
+  if (!task?.dryRun) return { ok: true };
+  if (dryRunSupported(def)) return { ok: true };
+  return {
+    ok: false,
+    error: `dry-run task refused: playbook '${def?.file || 'unknown'}' has no check-mode support — refusing a silent full run (set dryRun:false for live execution or use a check_mode playbook)`,
+  };
+}

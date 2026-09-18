@@ -146,6 +146,16 @@ export function pushCommands(deviceId: string, commands: any[]): boolean {
   return delivered;
 }
 
+/**
+ * Task 6 Phase A — external-transport ingress (NATS subscriber fan-in).
+ * Resolves local long-poll waiters for commands that arrived via the broker
+ * instead of the in-process push. Additive: pushCommands behavior unchanged.
+ */
+export function deliverExternal(deviceId: string, commands: any[]): boolean {
+  if (!deviceId || !Array.isArray(commands)) return false;
+  return resolveLocal(deviceId, commands);
+}
+
 export function hasWaiter(deviceId: string): boolean {
   return !!waiters.get(deviceId)?.size;
 }

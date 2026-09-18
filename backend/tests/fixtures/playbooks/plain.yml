@@ -1,0 +1,9 @@
+---
+# Fixture: plain playbook with no trigger and no check_mode support.
+- name: Plain - VMR (fixture)
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Do the thing
+      ansible.builtin.debug:
+        msg: "no dry-run support here"
