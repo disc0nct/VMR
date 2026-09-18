@@ -31,7 +31,7 @@ import fs from 'node:fs';
 import jwt from 'jsonwebtoken';
 import { getCspConfig } from './lib/csp.js';
 import { isRevoked } from './lib/pki.js';
-import { mtlsCaPath, mtlsServerOptions } from './lib/mtls.js';
+import { mtlsCaPath, mtlsServerOptions, isClientCertRevokedAsync } from './lib/mtls.js';
 // Worker side-effect imports: modules that self-schedule on load.
 // (Pattern used by lifecycle/routes.ts for worker/lifecycle-feed.js.)
 import './worker/slaChecker.js';
@@ -151,8 +151,45 @@ const WRITE_ROLES = ['SuperAdmin', 'TenantAdmin', 'Analyst', 'Operator']; // Aud
 //   {status, error} — reject with this response
 // (Extracted so /remediations/:id/result can apply the SAME check after
 // resolving its TASK id to a device — see the gate below.)
-async function deviceIdentityCheck(req: any, deviceId: string): Promise<'ok' | 'fallthrough' | 'unavailable' | { status: number; error: string }> {
-  const fpHeader = (req.headers['x-vmr-cert-fingerprint'] as string) || '';
+// Task 4 dual-trust evidence: how a device proved its identity at the gate.
+//   'cert'        — verified TLS client cert (socket.authorized) matching the enrolled pin
+//   'fingerprint' — X-VMR-Cert-Fingerprint pin (today's dominant path)
+//   'jwt'         — write-role-JWT fallback (operators/dashboard acting for a device)
+export type DeviceAuthMethod = 'cert' | 'fingerprint' | 'jwt';
+
+/** Colon/case-blind fingerprint compare (Node gives AA:BB:.., EST stores aabb..). */
+function normDeviceFp(s: string): string {
+  return String(s || '').replace(/:/g, '').toLowerCase();
+}
+
+/**
+ * The presented TLS client certificate, or null unless one was ACTUALLY
+ * presented AND verified against the CA bundle (TLSSocket.authorized, which
+ * Node still computes under requestCert+rejectUnauthorized:false — the
+ * migration-mode handshake stays permissive, verification is just observed,
+ * not enforced, here). Reads the TLS socket ONLY: headers can never present
+ * a cert (a header-claimed cert would be a spoofing hole). Plain-HTTP sockets
+ * (dev, tests, TLS-terminating proxies without cert forwarding) have no
+ * getPeerCertificate and answer null — today's behavior exactly.
+ */
+export function getVerifiedPeerCert(req: any): { fingerprint256?: string; serialNumber?: string } | null {
+  try {
+    const sock: any = req?.socket;
+    if (!sock || typeof sock.getPeerCertificate !== 'function') return null;
+    if ((sock as any).authorized !== true) return null;
+    const cert: any = sock.getPeerCertificate(true);
+    if (!cert || typeof cert !== 'object' || Object.keys(cert).length === 0) return null;
+    return cert;
+  } catch {
+    return null;
+  }
+}
+
+export async function deviceIdentityCheck(req: any, deviceId: string): Promise<'ok' | 'fallthrough' | 'unavailable' | { status: number; error: string }> {
+    const fpHeader = (req.headers['x-vmr-cert-fingerprint'] as string) || '';
+    // Task 4 dual-trust: observe the TLS layer (null on plain HTTP — 100% of
+    // current traffic — so everything cert-related below is skipped then).
+    const peerCert = getVerifiedPeerCert(req);
   try {
     const { isDbAvailable } = await import('./lib/prisma.js');
     // Fail closed when the DB is unreachable: cert state lives in the DB, so
@@ -178,14 +215,51 @@ async function deviceIdentityCheck(req: any, deviceId: string): Promise<'ok' | '
       }
     } catch {}
     const fpOk = !!fpHeader && !!dev.certFingerprint && fpHeader.toLowerCase() === dev.certFingerprint.toLowerCase();
-    // Round-8 finding 2: stamp the device-cert-authenticated device id for
-    // downstream route guards (remediation result/rollback bind task.deviceId
-    // to it). Stamped ONLY on fingerprint success — the JWT fallback below
-    // authenticates a USER, not a device, and must not gain device authority.
-    if (fpOk) {
-      try { (req as any).authDeviceId = deviceId; } catch {}
+    // A verified cert matching the enrolled pin authenticates the DEVICE
+    // itself — cryptographically bound, strictly stronger than the bearer
+    // header pin. Cert MUST take precedence when agents present both during
+    // migration, otherwise the 7-day evidence cannot measure cert presence.
+    // A verified-but-unmatched cert (another device's, just rotated) is NOT a
+    // failure here: the request falls through to the fingerprint/JWT paths
+    // exactly as if no cert had been presented. Only a POSITIVE revocation
+    // signal denies (see DP wiring below).
+    const storedFpNorm = dev.certFingerprint ? normDeviceFp(dev.certFingerprint) : '';
+    const peerFpNorm = peerCert?.fingerprint256 ? normDeviceFp(peerCert.fingerprint256) : '';
+    const certOk = !!peerFpNorm && !!storedFpNorm && peerFpNorm === storedFpNorm;
+    // Deferred DP wiring: consult the async CRL-DP check ONLY when a verified
+    // cert was presented AND VMR_CRL_DP_URL is set (default-off: this block is
+    // unreachable otherwise). Revoked serial -> 401 in the gate's standard
+    // { error } envelope. DP outage/unset/no-serial -> existing behavior
+    // exactly: the checker degrades to stale-cache/file-CRL internally and
+    // never answers revoked on error, and the belt-and-braces catch below
+    // guarantees revocation-source health can never throw into the gate.
+    // (Denial semantics live ONLY on positive revocation; DB outage still
+    // fails closed to 503 one layer up, unchanged.)
+    const dpUrl = (process.env.VMR_CRL_DP_URL || '').trim();
+    if (peerCert && dpUrl) {
+      const serial = String((peerCert as any)?.serialNumber || '').trim();
+      if (serial) {
+        try {
+          let revoked = false;
+          try { revoked = await isClientCertRevokedAsync(serial); } catch { revoked = false; }
+          if (revoked) return { status: 401, error: 'Device certificate revoked' };
+        } catch {}
+      }
     }
-    if (!fpOk) {
+    // Round-8 finding 2: stamp the device-authenticated device id for
+    // downstream route guards (remediation result/rollback bind task.deviceId
+    // to it). Stamped on fingerprint AND cert success — both authenticate a
+    // DEVICE (cert more strongly). The JWT fallback below authenticates a
+    // USER, not a device, and must not gain device authority. authMethod rides
+    // alongside for the Task-4 audit event (cert|fingerprint|jwt).
+    if (certOk) {
+      try { (req as any).authDeviceId = deviceId; } catch {}
+      try { (req as any).authMethod = 'cert'; } catch {}
+    } else if (fpOk) {
+      try { (req as any).authDeviceId = deviceId; } catch {}
+      try { (req as any).authMethod = 'fingerprint'; } catch {}
+    }
+    if (!certOk && !fpOk) {
       let jwtOk = false;
       let roleDenied = false;
       const h = req.headers.authorization as string | undefined;
@@ -210,7 +284,26 @@ async function deviceIdentityCheck(req: any, deviceId: string): Promise<'ok' | '
         if (roleDenied) return { status: 403, error: 'Insufficient role for agent endpoints' };
         return { status: 401, error: 'Invalid or missing client cert fingerprint' };
       }
+      try { (req as any).authMethod = 'jwt'; } catch {}
     }
+    // Task 4 Step 1 (additive only): stamp HOW the device authenticated on the
+    // gate's audit path. `device.authenticated` details JSON carries the
+    // authMethod string — no schema change (appendAudit already stringifies
+    // details JSON on sqlite via isSqliteUrl; both providers append-only).
+    // Success-only (rejections keep their status codes, no rows), best-effort:
+    // an audit-write failure must never change the gate verdict, so it is
+    // swallowed here exactly like the other non-fatal gate catches.
+    try {
+      const method: DeviceAuthMethod =
+        (req as any).authMethod || (certOk ? 'cert' : fpOk ? 'fingerprint' : 'jwt');
+      const { appendAudit } = await import('./modules/audit/routes.js');
+      await appendAudit({
+        action: 'device.authenticated',
+        targetType: 'device',
+        targetId: deviceId,
+        afterJson: { authMethod: method },
+      });
+    } catch {}
     return 'ok';
   } catch {
     // DB flaked mid-check (or revocation-list read failed): fail closed, do
