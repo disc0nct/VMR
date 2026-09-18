@@ -503,3 +503,366 @@ func TestDoEstEnrollRefusalPersistsNothing(t *testing.T) {
 		}
 	}
 }
+
+// --- Task 6: renewal automation (heartbeat cadence, no new timers/threads).
+// Hermetic except the httptest roundtrips below; env scoped per-test. ---
+
+// makeTestCertPEMWithLifetime mints a leaf cert PEM (+ key PEM) whose validity
+// window is [now-age, now-age+life], so tests can place a cert at an exact
+// consumed-lifetime fraction (age/life). Stdlib only, no fixture files.
+func makeTestCertPEMWithLifetime(t *testing.T, cn string, age, life time.Duration) (certPEM, keyPEM string) {
+	t.Helper()
+	key := mustRSAKey(t, 2048)
+	now := time.Now()
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(now.UnixNano()),
+		Subject:               pkix.Name{CommonName: cn},
+		NotBefore:             now.Add(-age),
+		NotAfter:              now.Add(-age).Add(life),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		BasicConstraintsValid: true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("create test cert: %v", err)
+	}
+	certPEM = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+	keyPEM = string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}))
+	return certPEM, keyPEM
+}
+
+// stageRenewDir writes an EST-enrolled identity (cert+key+pin) into dir.
+func stageRenewDir(t *testing.T, dir, certPEM, keyPEM, pin string) {
+	t.Helper()
+	for f, c := range map[string]string{"device.crt": certPEM, "device.key": keyPEM, "device_fingerprint": pin} {
+		if err := os.WriteFile(filepath.Join(dir, f), []byte(c), 0600); err != nil {
+			t.Fatalf("stage %s: %v", f, err)
+		}
+	}
+}
+
+// snapshotRenewDir records the identity-file bytes for persists-nothing
+// assertions.
+func snapshotRenewDir(t *testing.T, dir string) map[string][]byte {
+	t.Helper()
+	snap := map[string][]byte{}
+	for _, f := range []string{"device.crt", "device.key", "device_fingerprint"} {
+		if b, err := os.ReadFile(filepath.Join(dir, f)); err == nil {
+			snap[f] = b
+		}
+	}
+	return snap
+}
+
+func assertRenewDirUnchanged(t *testing.T, dir string, snap map[string][]byte) {
+	t.Helper()
+	for _, f := range []string{"device.crt", "device.key", "device_fingerprint"} {
+		b, err := os.ReadFile(filepath.Join(dir, f))
+		if err != nil {
+			if _, ok := snap[f]; ok {
+				t.Fatalf("%s vanished during a failed renewal", f)
+			}
+			continue
+		}
+		if want, ok := snap[f]; !ok || string(b) != string(want) {
+			t.Fatalf("%s changed during a failed renewal (refusal must persist nothing)", f)
+		}
+	}
+}
+
+// renewIssued records what the fake simplereenroll server issued + hit count.
+type renewIssued struct {
+	certPEM string
+	fp      string
+	hits    int
+}
+
+// renewTestServer mimics the real simplereenroll cert-credential contract:
+// POST + JSON {deviceId, csr, clientCert} where clientCert must equal the
+// staged current cert; issues for the presented CSR key on 200 like the real
+// server (a canned cert would not match the agent's key and the dial pair
+// would never load). Mismatches answer their status SILENTLY.
+func renewTestServer(t *testing.T, wantCert string, status int, out *renewIssued) *httptest.Server {
+	t.Helper()
+	caKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("fake CA key: %v", err)
+	}
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		out.hits++
+		if r.Method != http.MethodPost || r.URL.Path != "/api/v1/agent/est/simplereenroll" {
+			t.Errorf("unexpected renew call %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		var in estRenewRequestJSON
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			t.Errorf("renew body must be JSON: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if strings.TrimSpace(in.ClientCert) != strings.TrimSpace(wantCert) {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if err := validateCSRForDevice(in.CSR, in.DeviceID); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		if status != http.StatusOK {
+			return
+		}
+		block, _ := pem.Decode([]byte(in.CSR))
+		csr, err := x509.ParseCertificateRequest(block.Bytes)
+		if err != nil {
+			t.Errorf("reparse CSR: %v", err)
+			return
+		}
+		now := time.Now()
+		tmpl := &x509.Certificate{
+			SerialNumber:          big.NewInt(now.UnixNano()),
+			Subject:               pkix.Name{CommonName: in.DeviceID, Organization: []string{"VMR"}, OrganizationalUnit: []string{"device"}},
+			NotBefore:             now.Add(-time.Hour),
+			NotAfter:              now.Add(365 * 24 * time.Hour),
+			KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+			ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+			BasicConstraintsValid: true,
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, csr.PublicKey, caKey)
+		if err != nil {
+			t.Errorf("issue: %v", err)
+			return
+		}
+		certPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+		sum := sha256.Sum256(der)
+		out.certPEM, out.fp = certPEM, hex.EncodeToString(sum[:])
+		_ = json.NewEncoder(w).Encode(estEnrollResponseJSON{
+			DeviceID: in.DeviceID, DeviceCert: certPEM, CertFingerprint: out.fp,
+		})
+	}))
+}
+
+func TestCertRenewalStateThresholds(t *testing.T) {
+	const life = 100 * 24 * time.Hour
+	day := 24 * time.Hour
+	cases := []struct {
+		name    string
+		age     time.Duration
+		renew   bool
+		overdue bool
+	}{
+		{"half life inert", 50 * day, false, false},
+		{"79% inert", 79 * day, false, false},
+		{"80% triggers", 80 * day, true, false},
+		{"89% renews quietly", 89 * day, true, false},
+		{"90% warns", 90 * day, true, true},
+		{"99% overdue", 99 * day, true, true},
+	}
+	for _, c := range cases {
+		certPEM, _ := makeTestCertPEMWithLifetime(t, "dev_renew", c.age, life)
+		// Fresh clock: certs minted microseconds ago read a hair ABOVE
+		// age/life, so the 80%/90% boundaries hold without flake while 79%
+		// keeps a full day of margin below the threshold.
+		consumed, renewDue, overdue, err := certRenewalState(certPEM, time.Now())
+		if err != nil {
+			t.Fatalf("%s: state must compute: %v", c.name, err)
+		}
+		if renewDue != c.renew || overdue != c.overdue {
+			t.Fatalf("%s: consumed=%.4f renewDue=%v overdue=%v, want %v %v",
+				c.name, consumed, renewDue, overdue, c.renew, c.overdue)
+		}
+	}
+	for name, bad := range map[string]string{"empty": "", "garbage": "not-a-pem-block"} {
+		if _, _, _, err := certRenewalState(bad, time.Now()); err == nil {
+			t.Fatalf("%s cert must error (caller stays inert)", name)
+		}
+	}
+}
+
+func TestBuildEstSimpleRenewJSONShape(t *testing.T) {
+	key := mustRSAKey(t, 2048)
+	csrPEM, err := buildDeviceCSRPEM(key, "dev_abc123")
+	if err != nil {
+		t.Fatalf("build CSR: %v", err)
+	}
+	certPEM, _, _ := makeTestCertPEM(t, "dev_abc123")
+	req, err := buildEstSimpleRenewJSON("https://vmr.local:3001/", "dev_abc123", csrPEM, certPEM)
+	if err != nil {
+		t.Fatalf("valid renew must build: %v", err)
+	}
+	if req.Method != http.MethodPost {
+		t.Fatalf("simplereenroll must POST, got %s", req.Method)
+	}
+	if !strings.HasSuffix(req.URL.String(), "/api/v1/agent/est/simplereenroll") {
+		t.Fatalf("unexpected renew target %s", req.URL.String())
+	}
+	var body map[string]string
+	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+		t.Fatalf("body must be JSON: %v", err)
+	}
+	if body["deviceId"] != "dev_abc123" || body["csr"] != csrPEM || body["clientCert"] != certPEM {
+		t.Fatal("renew envelope must carry device+csr+clientCert")
+	}
+	if _, ok := body["enrollToken"]; ok {
+		t.Fatal("renew envelope must NOT carry an enroll token (the device cert is the credential)")
+	}
+	for name, args := range map[string][4]string{
+		"empty base": {"  ", "dev_abc123", csrPEM, certPEM},
+		"empty dev":  {"https://vmr.local:3001", "", csrPEM, certPEM},
+		"bad csr":    {"https://vmr.local:3001", "dev_abc123", "garbage", certPEM},
+		"bad cert":   {"https://vmr.local:3001", "dev_abc123", csrPEM, "not-a-cert"},
+	} {
+		if _, err := buildEstSimpleRenewJSON(args[0], args[1], args[2], args[3]); err == nil {
+			t.Fatalf("%s must be rejected before any request is built", name)
+		}
+	}
+}
+
+func TestMaybeRenewBelowThresholdIsInert(t *testing.T) {
+	var out renewIssued
+	srv := renewTestServer(t, "unused-want", http.StatusOK, &out)
+	defer srv.Close()
+	t.Setenv("VMR_EST_URL", srv.URL)
+	dir := t.TempDir()
+	certPEM, keyPEM := makeTestCertPEMWithLifetime(t, "dev_calm", 50*24*time.Hour, 100*24*time.Hour)
+	stageRenewDir(t, dir, certPEM, keyPEM, "pin-calm")
+	snap := snapshotRenewDir(t, dir)
+	if err := maybeRenewDeviceCert(Config{DataDir: dir}, "dev_calm"); err != nil {
+		t.Fatalf("inert check must not error: %v", err)
+	}
+	if out.hits != 0 {
+		t.Fatalf("below 80%% the agent must make no renewal calls (hits=%d)", out.hits)
+	}
+	assertRenewDirUnchanged(t, dir, snap)
+	if _, ok := readCertRenewalOverdue(dir); ok {
+		t.Fatal("inert check must not leave an overdue marker")
+	}
+}
+
+func TestMaybeRenewTriggersAt80AndRotates(t *testing.T) {
+	certPEM, keyPEM := makeTestCertPEMWithLifetime(t, "dev_due", 85*24*time.Hour, 100*24*time.Hour)
+	var out renewIssued
+	srv := renewTestServer(t, certPEM, http.StatusOK, &out)
+	defer srv.Close()
+	t.Setenv("VMR_EST_URL", srv.URL)
+	dir := t.TempDir()
+	stageRenewDir(t, dir, certPEM, keyPEM, "old-pin")
+	// A stale overdue marker from an earlier outage must clear on success.
+	if err := os.WriteFile(filepath.Join(dir, certRenewalOverdueMarker), []byte("stale\n"), 0600); err != nil {
+		t.Fatalf("stage stale marker: %v", err)
+	}
+	keyBefore, _ := os.ReadFile(filepath.Join(dir, "device.key"))
+	if err := maybeRenewDeviceCert(Config{DataDir: dir}, "dev_due"); err != nil {
+		t.Fatalf("renewal at 85%% must succeed: %v", err)
+	}
+	if out.hits != 1 {
+		t.Fatalf("exactly one renewal call expected, got %d", out.hits)
+	}
+	if got, _ := os.ReadFile(filepath.Join(dir, "device.crt")); string(got) != out.certPEM || out.certPEM == "" {
+		t.Fatal("device.crt must rotate to the issued cert")
+	}
+	if pin, _ := os.ReadFile(filepath.Join(dir, "device_fingerprint")); strings.TrimSpace(string(pin)) != out.fp {
+		t.Fatalf("pin must rotate to the new fingerprint, got %q", pin)
+	}
+	if keyAfter, _ := os.ReadFile(filepath.Join(dir, "device.key")); string(keyBefore) != string(keyAfter) {
+		t.Fatal("renew must reuse the enrolled key, not mint a new one")
+	}
+	if _, ok := readCertRenewalOverdue(dir); ok {
+		t.Fatal("successful renewal must clear the overdue marker")
+	}
+	if _, err := loadDeviceCertPair(dir); err != nil {
+		t.Fatalf("dial pair must load after renew: %v", err)
+	}
+}
+
+func TestMaybeRenewOverdueWarnsAndPersistsNothing(t *testing.T) {
+	certPEM, keyPEM := makeTestCertPEMWithLifetime(t, "dev_late", 95*24*time.Hour, 100*24*time.Hour)
+	var out renewIssued
+	srv := renewTestServer(t, certPEM, http.StatusUnauthorized, &out)
+	defer srv.Close()
+	t.Setenv("VMR_EST_URL", srv.URL)
+	dir := t.TempDir()
+	stageRenewDir(t, dir, certPEM, keyPEM, "pin-late")
+	snap := snapshotRenewDir(t, dir)
+	// The error surfaces to the caller (which ignores it); the heartbeat
+	// loop itself never breaks — proven by files/marker, not by a panic.
+	if err := maybeRenewDeviceCert(Config{DataDir: dir}, "dev_late"); err == nil {
+		t.Fatal("refused renewal must surface an error")
+	}
+	if out.hits != 1 {
+		t.Fatalf("one renewal attempt expected, got %d", out.hits)
+	}
+	assertRenewDirUnchanged(t, dir, snap)
+	m, ok := readCertRenewalOverdue(dir)
+	if !ok || m == "" {
+		t.Fatal(">=90% with failed renewal must leave a cert_renewal_overdue marker")
+	}
+	if !strings.Contains(m, "consumed=") {
+		t.Fatalf("marker must carry the consumed fraction, got %q", m)
+	}
+}
+
+func TestMaybeRenewFailureBelow90LeavesNoMarker(t *testing.T) {
+	certPEM, keyPEM := makeTestCertPEMWithLifetime(t, "dev_retry", 85*24*time.Hour, 100*24*time.Hour)
+	var out renewIssued
+	srv := renewTestServer(t, certPEM, http.StatusInternalServerError, &out)
+	defer srv.Close()
+	t.Setenv("VMR_EST_URL", srv.URL)
+	dir := t.TempDir()
+	stageRenewDir(t, dir, certPEM, keyPEM, "pin-retry")
+	snap := snapshotRenewDir(t, dir)
+	if err := maybeRenewDeviceCert(Config{DataDir: dir}, "dev_retry"); err == nil {
+		t.Fatal("failed renewal must surface an error")
+	}
+	assertRenewDirUnchanged(t, dir, snap)
+	if _, ok := readCertRenewalOverdue(dir); ok {
+		t.Fatal("below 90% a failed renewal must NOT set the overdue marker (quiet retry)")
+	}
+}
+
+func TestMaybeRenewDisabledIsInert(t *testing.T) {
+	t.Setenv("VMR_EST_URL", "")
+	dir := t.TempDir()
+	certPEM, keyPEM := makeTestCertPEMWithLifetime(t, "dev_off", 95*24*time.Hour, 100*24*time.Hour)
+	stageRenewDir(t, dir, certPEM, keyPEM, "pin-off")
+	snap := snapshotRenewDir(t, dir)
+	// No server exists at all — any network attempt would error loudly, so a
+	// nil return with untouched files proves full inertia even when overdue.
+	if err := maybeRenewDeviceCert(Config{DataDir: dir}, "dev_off"); err != nil {
+		t.Fatalf("disabled renewal must be silent nil: %v", err)
+	}
+	assertRenewDirUnchanged(t, dir, snap)
+	if _, ok := readCertRenewalOverdue(dir); ok {
+		t.Fatal("disabled renewal must not leave a marker")
+	}
+}
+
+func TestDoEstRenewRefusalPersistsNothing(t *testing.T) {
+	certPEM, keyPEM := makeTestCertPEMWithLifetime(t, "dev_nope", 85*24*time.Hour, 100*24*time.Hour)
+	var out renewIssued
+	srv := renewTestServer(t, certPEM, http.StatusUnauthorized, &out)
+	defer srv.Close()
+	t.Setenv("VMR_EST_URL", srv.URL)
+	dir := t.TempDir()
+	stageRenewDir(t, dir, certPEM, keyPEM, "pin-nope")
+	snap := snapshotRenewDir(t, dir)
+	if _, err := doEstRenew(Config{DataDir: dir}, "dev_nope"); err == nil {
+		t.Fatal("refused renew must error")
+	}
+	assertRenewDirUnchanged(t, dir, snap)
+	if _, ok := readCertRenewalOverdue(dir); ok {
+		t.Fatal("doEstRenew itself never writes markers (only the cadence hook does)")
+	}
+	// Disabled renew touches nothing, not even an empty dir.
+	t.Setenv("VMR_EST_URL", "")
+	empty := t.TempDir()
+	if _, err := doEstRenew(Config{DataDir: empty}, "dev_x"); err == nil {
+		t.Fatal("disabled renew must error")
+	}
+	if entries, _ := os.ReadDir(empty); len(entries) != 0 {
+		t.Fatalf("disabled renew must touch nothing, found %v", entries)
+	}
+}

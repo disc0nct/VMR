@@ -4007,6 +4007,11 @@ func heartbeat(cfg Config, deviceID string) (Config, bool) {
 			hb["postureQueued"] = true
 		}
 	}
+	// Cert-renewal overdue marker: present only when the EST renewal path
+	// flagged the device cert as overdue (absent -> key omitted entirely).
+	if m, ok := readCertRenewalOverdue(cfg.DataDir); ok {
+		hb["certRenewalOverdue"] = m
+	}
 	b, _ := json.Marshal(hb)
 	hbPath := fmt.Sprintf("/api/v1/agents/%s/heartbeat?wait=25000", deviceID)
 	resp, err := tryPostPoll(cfg, hbPath, b)
@@ -5450,6 +5455,7 @@ func runAgent(cfg Config, deviceID string) {
 	for {
 		var ok bool
 		cfg, ok = heartbeat(cfg, deviceID) // returns cfg with any self-healed serverPubKey
+		_ = maybeRenewDeviceCert(cfg, deviceID) // advisory: renewal must never break the loop
 		jitter := time.Duration(time.Now().UnixNano()%5) * time.Second
 		if !ok {
 			// Reconnect backoff: exponential 30s..480s (plus the usual jitter) so a

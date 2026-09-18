@@ -30,10 +30,12 @@ import (
 	"encoding/pem"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // estSimpleEnrollPath is the RFC 7030 simpleenroll endpoint path.
@@ -389,21 +391,274 @@ func doEstEnroll(cfg Config, deviceID, enrollToken string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	// Persist key (if fresh) + cert + rotated pin. Garbage was already
+	// rejected by parseEstEnrollResponse/persistDeviceCert above, so a bad
+	// reply can never clobber a working pair. Shared by enroll (token
+	// credential) and renew (cert credential).
+	if err := persistIssuedPair(cfg.DataDir, key, reused, issued); err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(issued.CertFingerprint), nil
+}
+
+// persistIssuedPair stores a freshly issued device identity next to the
+// enrolled identity: the device key (ONLY when freshly minted — a reused
+// enrolled key is already on disk and must never be rewritten), the device
+// cert + CA chain, and the rotated fingerprint pin (the server just rebound
+// the device row to the NEW fingerprint, so follow-up dials must present it
+// — fallback header preserved, value rotated).
+func persistIssuedPair(dataDir string, key *rsa.PrivateKey, reused bool, issued estEnrollResponseJSON) error {
 	if !reused {
 		keyDER := x509.MarshalPKCS1PrivateKey(key)
 		keyPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: keyDER})
-		if err := os.WriteFile(filepath.Join(cfg.DataDir, "device.key"), keyPEM, 0600); err != nil {
-			return "", fmt.Errorf("est: persist device.key: %w", err)
+		if err := os.WriteFile(filepath.Join(dataDir, "device.key"), keyPEM, 0600); err != nil {
+			return fmt.Errorf("est: persist device.key: %w", err)
 		}
 	}
-	if err := persistDeviceCert(cfg.DataDir, issued.DeviceCert, issued.CaChain); err != nil {
+	if err := persistDeviceCert(dataDir, issued.DeviceCert, issued.CaChain); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(dataDir, "device_fingerprint"), []byte(strings.TrimSpace(issued.CertFingerprint)), 0600); err != nil {
+		return fmt.Errorf("est: persist device_fingerprint: %w", err)
+	}
+	return nil
+}
+
+// --- Task 6: renewal automation (heartbeat cadence, no new timers/threads).
+//
+// WIRING: the runAgent heartbeat loop (main.go) calls maybeRenewDeviceCert
+// once per iteration — same cadence as heartbeat/posture, same goroutine, no
+// new timers, no new threads. The error return is advisory and MUST be
+// ignored by the caller so renewal can never break the heartbeat loop.
+//
+//   - VMR_EST_URL unset → fully inert (existing enroll path unchanged).
+//   - Stored cert lifetime <80% consumed → fully inert (no calls, no logs).
+//   - >=80% consumed → simplereenroll with the CURRENT device cert as the
+//     credential (a renewing agent holds no fresh enroll-token); rotate the
+//     pair on 200 only — refusal/failure persists nothing.
+//   - >=90% consumed with renewal still failing → loud local warning (log +
+//     the cert_renewal_overdue DataDir marker, which the next posture
+//     heartbeat can carry — no new protocol fields today; see
+//     readCertRenewalOverdue for the one-line attach point).
+
+// estAgentSimpleRenewPath is the VMR server's EST renewal endpoint (Task 6:
+// cert-credential simpleenroll — same CSR validation + issuance as enroll,
+// distinct device.cert_renewed audit server-side).
+const estAgentSimpleRenewPath = "/api/v1/agent/est/simplereenroll"
+
+// Renewal thresholds over consumed cert lifetime (fraction in [0,1+]).
+const certRenewAtFraction = 0.80
+const certOverdueAtFraction = 0.90
+
+// certRenewalOverdueMarker is the DataDir state file written when the stored
+// cert is >=90% consumed and renewal has not succeeded (and removed on the
+// next successful renewal). Content is a timestamp + consumed fraction.
+const certRenewalOverdueMarker = "cert_renewal_overdue"
+
+// estRenewRequestJSON is the simplereenroll envelope: cert-credentialed CSR.
+// No enroll token — the currently enrolled device cert IS the credential.
+type estRenewRequestJSON struct {
+	DeviceID   string `json:"deviceId"`
+	CSR        string `json:"csr"`
+	ClientCert string `json:"clientCert"`
+}
+
+// buildEstSimpleRenewJSON assembles the cert-credentialed simplereenroll POST
+// against baseURL (VMR_EST_URL when set). The caller sends it with the pinned
+// client from buildTransport — fingerprintRoundTripper attaches the CURRENT
+// device pin alongside, which the server accepts on the token path and
+// ignores on the cert path.
+func buildEstSimpleRenewJSON(baseURL, deviceID, csrPEM, clientCertPEM string) (*http.Request, error) {
+	if strings.TrimSpace(baseURL) == "" {
+		return nil, fmt.Errorf("est: no server URL (set VMR_EST_URL to enable EST renew)")
+	}
+	if strings.TrimSpace(deviceID) == "" {
+		return nil, fmt.Errorf("est: device id required")
+	}
+	if err := validateCSRForDevice(csrPEM, deviceID); err != nil {
+		return nil, err
+	}
+	if block, _ := pem.Decode([]byte(clientCertPEM)); block == nil || block.Type != "CERTIFICATE" {
+		return nil, fmt.Errorf("est: clientCert credential must be a PEM certificate (renew with the currently enrolled cert)")
+	}
+	target := strings.TrimRight(strings.TrimSpace(baseURL), "/") + estAgentSimpleRenewPath
+	body, err := json.Marshal(estRenewRequestJSON{
+		DeviceID:   strings.TrimSpace(deviceID),
+		CSR:        csrPEM,
+		ClientCert: clientCertPEM,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("est: marshal renew request: %w", err)
+	}
+	req, err := http.NewRequest(http.MethodPost, target, bytes.NewReader(body))
+	if err != nil {
+		return nil, fmt.Errorf("est: build request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	return req, nil
+}
+
+// certLifetimeConsumed returns the fraction of the leaf cert's lifetime
+// consumed at now: (now-NotBefore)/(NotAfter-NotBefore). Values >1 mean the
+// cert is expired; negative means not-yet-valid (clock skew). Unparseable
+// input is an error — callers stay inert rather than guessing.
+func certLifetimeConsumed(certPEM string, now time.Time) (float64, error) {
+	block, _ := pem.Decode([]byte(certPEM))
+	if block == nil || block.Type != "CERTIFICATE" {
+		return 0, fmt.Errorf("est: no device certificate PEM to measure")
+	}
+	leaf, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return 0, fmt.Errorf("est: unparseable device certificate: %w", err)
+	}
+	life := leaf.NotAfter.Sub(leaf.NotBefore)
+	if life <= 0 {
+		return 0, fmt.Errorf("est: device certificate has non-positive lifetime")
+	}
+	return now.Sub(leaf.NotBefore).Seconds() / life.Seconds(), nil
+}
+
+// certRenewalState is the pure renewal decision over the stored cert:
+// renewDue at >=80% consumed lifetime, overdue at >=90%. Not-yet-valid
+// (negative, clock skew) clamps to fresh/inert.
+func certRenewalState(certPEM string, now time.Time) (consumed float64, renewDue, overdue bool, err error) {
+	consumed, err = certLifetimeConsumed(certPEM, now)
+	if err != nil {
+		return 0, false, false, err
+	}
+	if consumed < 0 {
+		consumed = 0
+	}
+	return consumed, consumed >= certRenewAtFraction, consumed >= certOverdueAtFraction, nil
+}
+
+// certRenewalOverduePath resolves the overdue marker file in the DataDir.
+func certRenewalOverduePath(dataDir string) string {
+	return filepath.Join(dataDir, certRenewalOverdueMarker)
+}
+
+// markCertRenewalOverdue records the overdue state (timestamp + consumed
+// fraction, 0600). Best-effort: a marker write must never fail renewal.
+func markCertRenewalOverdue(dataDir string, consumed float64) {
+	if strings.TrimSpace(dataDir) == "" {
+		return
+	}
+	_ = os.MkdirAll(dataDir, 0700)
+	_ = os.WriteFile(certRenewalOverduePath(dataDir),
+		[]byte(time.Now().UTC().Format(time.RFC3339)+" consumed="+fmt.Sprintf("%.3f", consumed)+"\n"), 0600)
+}
+
+// clearCertRenewalOverdue removes the overdue marker after a successful
+// renewal (absent file is fine).
+func clearCertRenewalOverdue(dataDir string) {
+	_ = os.Remove(certRenewalOverduePath(dataDir))
+}
+
+// readCertRenewalOverdue reports whether the overdue marker is set and its
+// content. Attach point for a future heartbeat/posture field: one line in
+// heartbeat() — `if m, ok := readCertRenewalOverdue(cfg); ok { hb["certRenewalOverdue"] = m }`
+// — with no other protocol change.
+func readCertRenewalOverdue(dataDir string) (string, bool) {
+	b, err := os.ReadFile(certRenewalOverduePath(dataDir))
+	if err != nil {
+		return "", false
+	}
+	return strings.TrimSpace(string(b)), true
+}
+
+// doEstRenew runs the renewal flow: current device cert (credential) + fresh
+// CSR (reused enrolled key when present) -> simplereenroll -> persist the new
+// pair next to the identity. Follow-up dials pick the new pair up exactly as
+// after enroll. Inert unless VMR_EST_URL is set. Refusal/failure persists
+// nothing: key/cert/pin writes happen ONLY after a parsed 200 issuance.
+func doEstRenew(cfg Config, deviceID string) (string, error) {
+	if !isEstEnabled() {
+		return "", fmt.Errorf("est: disabled (set VMR_EST_URL to enable EST renew)")
+	}
+	id := strings.TrimSpace(deviceID)
+	if id == "" {
+		return "", fmt.Errorf("est: device id required (enroll first)")
+	}
+	// The credential is the CURRENT device cert — a renewing agent holds no
+	// fresh enroll token. Missing/unreadable cert = nothing to renew with
+	// (enrollment is a separate flow); touch nothing.
+	credPEM, err := os.ReadFile(filepath.Join(cfg.DataDir, "device.crt"))
+	if err != nil || len(bytes.TrimSpace(credPEM)) == 0 {
+		return "", fmt.Errorf("est: no device cert to renew with (enroll first)")
+	}
+	if block, _ := pem.Decode(credPEM); block == nil || block.Type != "CERTIFICATE" {
+		return "", fmt.Errorf("est: stored device cert is not PEM (enroll first)")
+	}
+	key, reused, err := loadOrGenerateDeviceKey(cfg.DataDir)
+	if err != nil {
 		return "", err
 	}
-	// Rotate the fingerprint pin file alongside the cert: the server just
-	// rebound the device row to the NEW fingerprint, so follow-up dials must
-	// present it (fallback header preserved, value rotated).
-	if err := os.WriteFile(filepath.Join(cfg.DataDir, "device_fingerprint"), []byte(strings.TrimSpace(issued.CertFingerprint)), 0600); err != nil {
-		return "", fmt.Errorf("est: persist device_fingerprint: %w", err)
+	csrPEM, err := buildDeviceCSRPEM(key, id)
+	if err != nil {
+		return "", err
 	}
+	req, err := buildEstSimpleRenewJSON(estEnrollURL(), id, csrPEM, string(credPEM))
+	if err != nil {
+		return "", err
+	}
+	resp, err := httpClient(cfg).Do(req)
+	if err != nil {
+		return "", fmt.Errorf("est: simplereenroll transport failed: %w", err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("est: server refused renew (HTTP %d): %s", resp.StatusCode, truncate(string(b), 200))
+	}
+	issued, err := parseEstEnrollResponse(b)
+	if err != nil {
+		return "", err
+	}
+	if err := persistIssuedPair(cfg.DataDir, key, reused, issued); err != nil {
+		return "", err
+	}
+	clearCertRenewalOverdue(cfg.DataDir)
 	return strings.TrimSpace(issued.CertFingerprint), nil
+}
+
+// maybeRenewDeviceCert is the heartbeat-cadence renewal hook: call it once
+// per heartbeat-loop iteration. It performs NO waiting and spawns NO
+// goroutines — the loop's own cadence is the schedule. Below 80% consumed
+// lifetime (or with EST disabled / no stored cert) it is fully inert: no
+// network calls, no logs, no disk writes. At >=80% it attempts exactly one
+// renewal; at >=90% with renewal still failing it warns loud (log + overdue
+// marker). The returned error is advisory — the heartbeat loop MUST ignore
+// it so renewal can never break liveness.
+func maybeRenewDeviceCert(cfg Config, deviceID string) error {
+	if !isEstEnabled() {
+		return nil
+	}
+	if strings.TrimSpace(deviceID) == "" {
+		return nil
+	}
+	credPEM, err := os.ReadFile(filepath.Join(cfg.DataDir, "device.crt"))
+	if err != nil {
+		return nil // never EST-enrolled: enrollment is a separate flow
+	}
+	consumed, renewDue, overdue, err := certRenewalState(string(credPEM), time.Now())
+	if err != nil {
+		return nil // unreadable lifetime: stay silent, stay inert
+	}
+	if !renewDue {
+		return nil // below 80%: fully inert (no calls, no logs)
+	}
+	if _, err := doEstRenew(cfg, deviceID); err != nil {
+		// Refusal/failure persisted nothing (doEstRenew writes only after a
+		// parsed 200) — record loudly only when overdue, else one quiet line
+		// so a failing server does not spam the log every ~30s per device.
+		if overdue {
+			log.Printf("est: WARNING device certificate %.0f%% consumed and renewal failed (%v) — renew soon or the agent loses its mTLS identity; marker %s set", consumed*100, err, certRenewalOverdueMarker)
+			markCertRenewalOverdue(cfg.DataDir, consumed)
+		} else {
+			log.Printf("est: cert renewal failed (%v) — will retry on a later heartbeat", err)
+		}
+		return err
+	}
+	return nil
 }
