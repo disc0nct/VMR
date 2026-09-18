@@ -1,5 +1,6 @@
 @import "tailwindcss";
 @import "@heroui/styles"; /* HeroUI v3 trial — must stay after tailwindcss */
+@import "@fortawesome/fontawesome-free/css/all.min.css"; /* FontAwesome icons for platform badges */
 
 @custom-variant dark (&:where(.dark, .dark *));
 
