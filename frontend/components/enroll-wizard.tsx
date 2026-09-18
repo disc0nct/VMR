@@ -1,18 +1,24 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
-import { Check, KeyRound } from "lucide-react";
-import { Form, Input, Label, ListBox, Select, TextField, Tooltip } from "@heroui/react";
+import { Check, Eye, EyeOff, KeyRound } from "lucide-react";
+import { Chip, Form, Input, ListBox, Select, Tabs, TextField, Tooltip } from "@heroui/react";
 import { Button, CopyButton } from "./ui";
 import { useRole } from "./rbac";
 import { API, fetchApi } from "./api";
 
 const TOKEN_TTL_S = 15 * 60; // installer tokens are valid 15 min server-side
 
+type Platform = "windows" | "legacy" | "linux";
+
 /**
  * Shared enrollment wizard: server-address picker (LAN IPs that agents on
  * OTHER machines can actually reach — never localhost) + one-liner install
  * commands with a fresh enroll token. Used by the dashboard empty state and
  * the Devices page so it is always reachable, not just on empty fleets.
+ *
+ * Layout is a 3-step flow (address → platform → run command) with the command
+ * deck as the signature: the token renders masked until revealed, so the
+ * secret never sits on screen (or in screenshots) by default.
  */
 export function EnrollWizard({ compact = false }: { compact?: boolean }) {
   const { can, role } = useRole();
@@ -27,7 +33,8 @@ export function EnrollWizard({ compact = false }: { compact?: boolean }) {
   const [customUrl, setCustomUrl] = useState("");
   const [tokenBusy, setTokenBusy] = useState(false);
   const [tokenMsg, setTokenMsg] = useState("");
-  const [winVariant, setWinVariant] = useState<"modern" | "win7">("modern");
+  const [platform, setPlatform] = useState<Platform>("windows");
+  const [showToken, setShowToken] = useState(false);
   const [tokenAt, setTokenAt] = useState<Date | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const refreshedFor = useRef<string>("");
@@ -107,11 +114,12 @@ export function EnrollWizard({ compact = false }: { compact?: boolean }) {
   }
 
   // Token hygiene (backend H6): the installer scripts read the token from the
-  // VMR_ENROLL_TOKEN environment reference (-tokenEnv) — NEVER from a ?token=
-  // URL or command-line value. ?token= URLs are ignored by the backend (the
-  // script fails loudly with instructions), so the one-liners export the env
-  // var first. Child processes inherit it, so the nested powershell/sudo
-  // invocations below see it too (install.sh needs sudo -E to keep it).
+  // VMR_ENROLL_TOKEN environment reference (-tokenEnv) — NEVER from a token
+  // query parameter or command-line value. Token-bearing URLs are ignored by
+  // the backend (the script fails loudly with instructions), so the one-liners
+  // export the env var first. Child processes inherit it, so the nested
+  // powershell/sudo invocations below see it too (install.sh needs sudo -E
+  // to keep it).
   const winCmd = `$env:VMR_ENROLL_TOKEN='${enrollToken}'; powershell -ExecutionPolicy Bypass -Command "iwr -Uri ${serverUrl}/api/v1/agent/install.ps1 -OutFile install.ps1; .\\install.ps1"`;
   // Windows 7 / Server 2008 R2 ship PowerShell 2.0: no Invoke-WebRequest, so use
   // the .NET WebClient. Pasted directly at a PS prompt (no outer -Command), so
@@ -121,10 +129,28 @@ export function EnrollWizard({ compact = false }: { compact?: boolean }) {
   const win7Cmd = `$env:VMR_ENROLL_TOKEN='${enrollToken}'; Set-ExecutionPolicy Bypass -Scope Process -Force; (New-Object Net.WebClient).DownloadFile('${serverUrl}/api/v1/agent/install-win7.ps1', 'install-win7.ps1'); .\\install-win7.ps1`;
   const linuxCmd = `export VMR_ENROLL_TOKEN='${enrollToken}'; curl -s ${serverUrl}/api/v1/agent/install.sh | sudo -E bash`;
 
+  const fullCmd = platform === "linux" ? linuxCmd : platform === "legacy" ? win7Cmd : winCmd;
+  const deckFile = platform === "linux" ? "install.sh" : platform === "legacy" ? "install-win7.ps1" : "install.ps1";
+  // The secret renders masked until revealed — display only, copy always takes
+  // the full command. Guard the empty-token case (split('') would shred it).
+  const displayCmd = enrollToken && !showToken ? fullCmd.split(enrollToken).join("••••••••••") : fullCmd;
+
+  const tokenChip = tokenLeftS === null || !tokenAt ? null : tokenExpired ? (
+    <Chip color="danger" size="sm" variant="soft"><span className="w-1.5 h-1.5 rounded-full bg-current motion-safe:animate-pulse" />Token expired</Chip>
+  ) : tokenLeftS <= 60 ? (
+    <Chip color="warning" size="sm" variant="soft"><span className="w-1.5 h-1.5 rounded-full bg-current motion-safe:animate-pulse" />Refreshing… {fmtCountdown(tokenLeftS)}</Chip>
+  ) : (
+    <Chip color="success" size="sm" variant="soft"><span className="w-1.5 h-1.5 rounded-full bg-current" />Token live · {fmtCountdown(tokenLeftS)}</Chip>
+  );
+
   return (
-    <div className="space-y-4">
-      <div>
-        <Label className="block text-2xs font-mono uppercase tracking-[0.08em] text-text-muted mb-1.5">Server address — must be reachable from the target host (not localhost)</Label>
+    <div className="space-y-5">
+      {/* 01 — reachable server address */}
+      <section aria-label="Step 1: server address">
+        <div className="flex items-baseline gap-2 mb-1.5">
+          <span className="font-mono text-2xs text-teal-600 dark:text-teal-400">01</span>
+          <span className="block text-2xs font-mono uppercase tracking-[0.08em] text-text-muted">Server address — must be reachable from the target host (not localhost)</span>
+        </div>
         {serverUrls.length ? (
           <>
             <Select
@@ -179,49 +205,78 @@ export function EnrollWizard({ compact = false }: { compact?: boolean }) {
             {urlsFailed && <div className="text-2xs text-text-muted">Could not auto-detect server addresses — type the URL agents must reach manually.</div>}
           </div>
         )}
-      </div>
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
-        <div className="border border-[var(--border-default)] rounded p-3 space-y-2">
-          <div className="flex items-center justify-between gap-2">
-            <div className="text-xs font-semibold text-text-primary">Windows — PowerShell (Admin)</div>
-            <Select
-              value={winVariant}
-              onChange={v => setWinVariant((v == null ? "modern" : String(v)) as "modern" | "win7")}
-              className="bg-[var(--bg-input)] border border-[var(--border-default)] rounded px-2 py-1 text-2xs mono text-text-primary focus:border-accent outline-none"
-              aria-label="Windows version"
-            >
-              <Select.Trigger>
-                <Select.Value />
-                <Select.Indicator />
-              </Select.Trigger>
-              <Select.Popover>
-                <ListBox>
-                  <ListBox.Item id="modern" textValue="Windows 10 / 11 / Server 2016+">
-                    Windows 10 / 11 / Server 2016+
-                    <ListBox.ItemIndicator />
-                  </ListBox.Item>
-                  <ListBox.Item id="win7" textValue="Windows 7 / Server 2008 R2">
-                    Windows 7 / Server 2008 R2
-                    <ListBox.ItemIndicator />
-                  </ListBox.Item>
-                </ListBox>
-              </Select.Popover>
-            </Select>
-          </div>
-          <code className="block text-2xs mono bg-[var(--bg-code)] border border-[var(--border-default)] rounded p-2 break-all whitespace-pre-wrap text-text-secondary">{winVariant === "win7" ? win7Cmd : winCmd}</code>
-          <CopyButton text={winVariant === "win7" ? win7Cmd : winCmd} label="Copy Windows command" />
-          {winVariant === "win7" && (
-            <div className="text-2xs text-text-muted">
-              Windows 7 uses a separate legacy agent build (Go 1.20 — modern Go cannot run there) and PowerShell 2.0-compatible commands. The console command assumes a Windows PowerShell prompt; if you are at a plain cmd prompt, prefix with <span className="mono">powershell</span>.
+      </section>
+
+      {/* 02 — platform */}
+      <section aria-label="Step 2: platform">
+        <div className="flex items-baseline gap-2 mb-1.5">
+          <span className="font-mono text-2xs text-teal-600 dark:text-teal-400">02</span>
+          <span className="block text-2xs font-mono uppercase tracking-[0.08em] text-text-muted">Target platform</span>
+        </div>
+        <Tabs selectedKey={platform} onSelectionChange={k => setPlatform(String(k) as Platform)}>
+          <Tabs.ListContainer>
+            <Tabs.List aria-label="Target platform">
+              <Tabs.Tab id="windows">
+                Windows 10 / 11 / Server 2016+
+                <Tabs.Indicator />
+              </Tabs.Tab>
+              <Tabs.Tab id="legacy">
+                Windows 7 / Server 2008 R2
+                <Tabs.Indicator />
+              </Tabs.Tab>
+              <Tabs.Tab id="linux">
+                Linux
+                <Tabs.Indicator />
+              </Tabs.Tab>
+            </Tabs.List>
+          </Tabs.ListContainer>
+          <Tabs.Panel id="windows" className="pt-0">{null}</Tabs.Panel>
+          <Tabs.Panel id="legacy" className="pt-0">{null}</Tabs.Panel>
+          <Tabs.Panel id="linux" className="pt-0">{null}</Tabs.Panel>
+        </Tabs>
+      </section>
+
+      {/* 03 — run the command */}
+      <section aria-label="Step 3: run the install command">
+        <div className="flex items-baseline gap-2 mb-1.5">
+          <span className="font-mono text-2xs text-teal-600 dark:text-teal-400">03</span>
+          <span className="block text-2xs font-mono uppercase tracking-[0.08em] text-text-muted">
+            {platform === "linux" ? "Run on the Linux host (curl)" : "Run in an elevated PowerShell prompt"}
+          </span>
+        </div>
+        <div className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-code)] overflow-hidden">
+          <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-[var(--border-default)]">
+            <span className="font-mono text-2xs text-text-muted truncate">{deckFile}</span>
+            <div className="flex items-center gap-1 shrink-0">
+              <Tooltip>
+                <Tooltip.Trigger>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="h-auto px-1.5 py-1"
+                    onPress={() => setShowToken(v => !v)}
+                    aria-label={showToken ? "Mask enrollment token" : "Reveal enrollment token"}
+                    aria-pressed={showToken}
+                  >
+                    {showToken ? <EyeOff size={14} className="shrink-0" /> : <Eye size={14} className="shrink-0" />}
+                  </Button>
+                </Tooltip.Trigger>
+                <Tooltip.Content>{showToken ? "Mask the token (safer for screenshots)" : "Reveal the token"}</Tooltip.Content>
+              </Tooltip>
+              <CopyButton text={fullCmd} label="Copy command" />
             </div>
-          )}
+          </div>
+          <code className="block text-2xs mono p-3 break-all whitespace-pre-wrap text-text-secondary" aria-live="off">
+            {enrollToken ? displayCmd : <span className="text-text-muted">Minting enrollment token…</span>}
+          </code>
         </div>
-        <div className="border border-[var(--border-default)] rounded p-3 space-y-2">
-          <div className="text-xs font-semibold text-text-primary">Linux — curl</div>
-          <code className="block text-2xs mono bg-[var(--bg-code)] border border-[var(--border-default)] rounded p-2 break-all whitespace-pre-wrap text-text-secondary">{linuxCmd}</code>
-          <CopyButton text={linuxCmd} label="Copy Linux command" />
-        </div>
-      </div>
+        {platform === "legacy" && (
+          <div className="text-2xs text-text-muted mt-2">
+            Windows 7 uses a separate legacy agent build (Go 1.20 — modern Go cannot run there) and PowerShell 2.0-compatible commands. The console command assumes a Windows PowerShell prompt; if you are at a plain cmd prompt, prefix with <span className="mono">powershell</span>.
+          </div>
+        )}
+      </section>
+
       {!compact && (
         <div className="text-2xs text-text-muted">
           The agent is a single Go binary (~10 MB, zero dependencies). It auto-enrolls with an X.509 cert, installs as a service, scans every 6h, and auto-installs trivy + osquery for deep vulnerability detection.
@@ -231,19 +286,15 @@ export function EnrollWizard({ compact = false }: { compact?: boolean }) {
         <Tooltip>
           <Tooltip.Trigger>
             <span className="inline-flex">
-              <Button variant="primary" loading={tokenBusy} disabled={!canGenerate} onClick={() => requestToken(false)}>
-                <KeyRound size={14} className="shrink-0" />Generate new enrollment token
+              <Button variant="primary" size="sm" loading={tokenBusy} disabled={!canGenerate} onPress={() => requestToken(false)}>
+                <KeyRound size={14} className="shrink-0" />New token
               </Button>
             </span>
           </Tooltip.Trigger>
           <Tooltip.Content>{canGenerate ? "Mint a fresh 15-minute installer token" : `Requires Operator role — you are ${roleLabel}`}</Tooltip.Content>
         </Tooltip>
         {!canGenerate && <span className="text-2xs text-text-muted">Requires Operator role to mint installer tokens — you are {roleLabel}.</span>}
-        {tokenLeftS !== null && tokenAt && (
-          <span className={`text-2xs mono ${tokenExpired ? "text-vermilion" : tokenLeftS <= 60 ? "text-amber-600 dark:text-amber-400" : "text-text-muted"}`}>
-            {tokenExpired ? "token expired — generate a new one" : `token expires in ${fmtCountdown(tokenLeftS)}${tokenLeftS <= 60 ? " — refreshing…" : ""}`}
-          </span>
-        )}
+        {tokenChip}
         {tokenMsg && (
           <span className={`text-2xs mono ${tokenMsg.includes("expired") || tokenMsg.includes("Failed") || tokenMsg.includes("unreachable") ? "text-vermilion" : "text-teal-600 dark:text-teal-400"}`}>
             {tokenMsg}
