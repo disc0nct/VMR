@@ -41,7 +41,10 @@ async function getLoginLimiter(): Promise<any> {
 // --- Device enrollment guard: 10 enrollments / 5 min per IP (anti-abuse on the pre-auth CSR endpoint) ---
 const enrollMemory = new RateLimiterMemory({ points: 10, duration: 300, keyPrefix: 'enroll-ip' });
 let enrollLimiter: any = enrollMemory;
-async function getEnrollLimiter(): Promise<any> {
+// Exported for the EST simpleenroll route (modules/agent/est.ts): EST consumes
+// the same bearer enroll-token, so it shares this bucket (token brute-force
+// attempts against /enroll and /est/simpleenroll count together).
+export async function getEnrollLimiter(): Promise<any> {
   try {
     if (process.env.REDIS_URL) {
       const { getSharedRedis } = await import('../../lib/redis-shared.js');
@@ -56,6 +59,10 @@ async function getEnrollLimiter(): Promise<any> {
     }
   } catch {}
   return enrollLimiter;
+}
+/** Test-only: reset the enroll/EST IP bucket (sequential suites share one process). */
+export function __resetEnrollLimiterForTests(): void {
+  enrollLimiter = new RateLimiterMemory({ points: 10, duration: 300, keyPrefix: 'enroll-ip' });
 }
 const enrollIpGuard: any = async (req: any, res: any, next: any) => {
   try { const lim: any = await getEnrollLimiter(); await lim.consume(getIpKey(req), 1); return next(); }

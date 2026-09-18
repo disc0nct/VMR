@@ -1,0 +1,197 @@
+/**
+ * Task 2 (mTLS rollout) — EST simpleenroll endpoint.
+ * TDD RED first: POST /api/v1/agent/est/simpleenroll does not exist yet.
+ *
+ * Contract under test (plan Task 2 + implementer brief):
+ *  - valid enroll-token + bound device + strict CSR -> 200 + 1y device cert PEM
+ *  - missing token -> 401; expired/invalid token -> 401 (same token contract
+ *    as /enroll: HS256 with the enroll secret, scope=enroll)
+ *  - weak key (RSA<2048) rejected; wrong-subject CSR rejected (CN must equal
+ *    the enrolling device id); wildcards / empty subjects rejected
+ *  - no mTLS material configured (MTLS_CA_PATH unset) -> 503, never crash
+ *  - no new DB columns: the issued cert binds by REPLACING the device's
+ *    already-enrolled certFingerprint (+ agent certExpiry); the request must
+ *    carry the currently-pinned fingerprint header (existing pinning)
+ *  - issuance emits an audit event (device.cert_issued)
+ *
+ * Isolation: uses the vitest isolated test.db copy (globalSetup), never
+ * dev.db. One enroll per run (enrollIpGuard is 10/5min per IP).
+ */
+import { describe, it, expect, beforeAll, beforeEach, afterAll } from "vitest";
+import request from "supertest";
+import jwt from "jsonwebtoken";
+import forge from "node-forge";
+import crypto from "node:crypto";
+import { app } from "../src/main.js";
+import { prisma, isDbAvailable } from "../src/lib/prisma.js";
+import { __resetEnrollLimiterForTests } from "../src/modules/auth/routes.js";
+
+const ENROLL_SECRET = process.env.ENROLL_TOKEN_SECRET || "dev_enroll_secret_change_me";
+const SAVED_MTLS_CA = process.env.MTLS_CA_PATH;
+const EST = "/api/v1/agent/est/simpleenroll";
+
+function enrollJwt(expiresIn: string = "15m") {
+  return jwt.sign({ scope: "enroll", tenantId: "t_default" }, ENROLL_SECRET, { expiresIn } as any);
+}
+function expiredEnrollJwt() {
+  return jwt.sign(
+    { scope: "enroll", tenantId: "t_default", exp: Math.floor(Date.now() / 1000) - 10 },
+    ENROLL_SECRET,
+  );
+}
+
+function makeCsr(cn: string | null, bits = 2048): string {
+  const keys = forge.pki.rsa.generateKeyPair(bits);
+  const csr = forge.pki.createCertificationRequest();
+  csr.publicKey = keys.publicKey;
+  csr.setSubject(cn === null ? [] : [{ name: "commonName", value: cn }]);
+  csr.sign(keys.privateKey, forge.md.sha256.create());
+  return forge.pki.certificationRequestToPem(csr);
+}
+
+async function cleanupDevice(deviceId: string) {
+  try { await prisma.software.deleteMany({ where: { deviceId } }); } catch {}
+  try { await prisma.agent.deleteMany({ where: { deviceId } }); } catch {}
+  try { await prisma.finding.deleteMany({ where: { deviceId } }); } catch {}
+  try { await prisma.remediationTask.deleteMany({ where: { deviceId } }); } catch {}
+  try { await prisma.scan.deleteMany({ where: { deviceId } }); } catch {}
+  try { await prisma.device.delete({ where: { id: deviceId } }); } catch {}
+}
+
+let deviceId = "";
+let boundFingerprint = "";
+
+beforeAll(async () => {
+  process.env.MTLS_CA_PATH = "test-lab-bundle";
+  if (!(await isDbAvailable())) return;
+  const host = "est-test-" + Math.random().toString(36).slice(2, 8);
+  const r = await request(app).post("/api/v1/auth/enroll").send({
+    enrollToken: enrollJwt(), csr: makeCsr(host),
+    hostname: host, os: "Linux", osVersion: "22.04", arch: "x64",
+  });
+  expect(r.status).toBe(200);
+  deviceId = r.body.deviceId as string;
+  boundFingerprint = r.body.certFingerprint as string;
+  expect(deviceId).toBeTruthy();
+  expect(boundFingerprint).toBeTruthy();
+}, 60000);
+
+afterAll(async () => {
+  if (SAVED_MTLS_CA === undefined) delete process.env.MTLS_CA_PATH;
+  else process.env.MTLS_CA_PATH = SAVED_MTLS_CA;
+  if (deviceId) await cleanupDevice(deviceId);
+});
+
+// The enroll/EST IP bucket is shared per process: reset before each case so
+// assertions never depend on execution order (10/5min anti-abuse budget).
+beforeEach(() => { __resetEnrollLimiterForTests(); });
+
+function estBody(csrPem: string, opts: { token?: string; device?: string } = {}) {
+  return {
+    ...(opts.token !== undefined ? { enrollToken: opts.token } : {}),
+    deviceId: opts.device !== undefined ? opts.device : deviceId,
+    csr: csrPem,
+  };
+}
+function postEst(csrPem: string, opts: { token?: string; device?: string; fp?: string | null } = {}) {
+  let r = request(app).post(EST).send(estBody(csrPem, opts));
+  if (opts.fp !== null) r = r.set("X-VMR-Cert-Fingerprint", opts.fp ?? boundFingerprint);
+  return r;
+}
+
+describe("EST simpleenroll (RFC 7030, migration-mode)", () => {
+  it("valid token + bound device + strict CSR -> 200 with a 1y device cert PEM", async () => {
+    const csr = makeCsr(deviceId);
+    const r = await postEst(csr, { token: enrollJwt() });
+    expect(r.status).toBe(200);
+    expect(typeof r.body.deviceCert).toBe("string");
+    expect(r.body.deviceCert).toContain("BEGIN CERTIFICATE");
+    expect(typeof r.body.certFingerprint).toBe("string");
+    // Issued cert parses: CN == device id, ~1y validity, fingerprint matches.
+    const cert = new crypto.X509Certificate(r.body.deviceCert as string);
+    expect(cert.subject).toContain(deviceId);
+    const days = (new Date(cert.validTo).getTime() - Date.now()) / 86400000;
+    expect(days).toBeGreaterThan(360);
+    expect(days).toBeLessThan(370);
+    const fpHex = String(cert.fingerprint256).replace(/:/g, "").toLowerCase();
+    expect(fpHex).toBe(String(r.body.certFingerprint).toLowerCase());
+    // No-column binding: the device row now pins the NEW fingerprint.
+    const dev: any = await prisma.device.findUnique({ where: { id: deviceId } });
+    expect(String(dev.certFingerprint).toLowerCase()).toBe(String(r.body.certFingerprint).toLowerCase());
+    boundFingerprint = r.body.certFingerprint as string; // rotation: old pin is dead
+    const agent: any = await prisma.agent.findUnique({ where: { deviceId } });
+    expect(agent?.certExpiry).not.toBeNull();
+    // Issuance audit event exists.
+    const audit: any = await prisma.auditEvent.findFirst({
+      where: { action: "device.cert_issued", targetId: deviceId },
+      orderBy: { createdAt: "desc" },
+    });
+    expect(audit).not.toBeNull();
+  }, 60000);
+
+  it("missing enroll-token -> 401", async () => {
+    const r = await postEst(makeCsr(deviceId));
+    expect(r.status).toBe(401);
+  }, 30000);
+
+  it("expired enroll-token -> 401", async () => {
+    const r = await postEst(makeCsr(deviceId), { token: expiredEnrollJwt() });
+    expect(r.status).toBe(401);
+  }, 30000);
+
+  it("wrong-scope token -> 401 (same contract as /enroll)", async () => {
+    const bad = jwt.sign({ scope: "not-enroll", tenantId: "t_default" }, ENROLL_SECRET, { expiresIn: "15m" });
+    const r = await postEst(makeCsr(deviceId), { token: bad });
+    expect(r.status).toBe(401);
+  }, 30000);
+
+  it("weak key (RSA-1024) rejected", async () => {
+    const r = await postEst(makeCsr(deviceId, 1024), { token: enrollJwt() });
+    expect(r.status).toBe(400);
+  }, 30000);
+
+  it("wrong-subject CSR rejected (CN must equal the enrolling device id)", async () => {
+    const r = await postEst(makeCsr("someone-elses-device"), { token: enrollJwt() });
+    expect(r.status).toBe(400);
+  }, 30000);
+
+  it("wildcard CN rejected", async () => {
+    const r = await postEst(makeCsr("*.example.com"), { token: enrollJwt() });
+    expect(r.status).toBe(400);
+  }, 30000);
+
+  it("empty subject rejected", async () => {
+    const r = await postEst(makeCsr(null), { token: enrollJwt() });
+    expect(r.status).toBe(400);
+  }, 30000);
+
+  it("garbage CSR rejected with 400, never 500", async () => {
+    const r = await postEst("not-a-real-csr", { token: enrollJwt() });
+    expect(r.status).toBe(400);
+  }, 30000);
+
+  it("unknown device -> 404 (Task-1 gate contract)", async () => {
+    const r = await postEst(makeCsr("dev_doesnotexist"), {
+      token: enrollJwt(), device: "dev_doesnotexist", fp: "00".repeat(32),
+    });
+    expect(r.status).toBe(404);
+  }, 30000);
+
+  it("fingerprint mismatch -> 401 (binding to the enrolled pin)", async () => {
+    const r = await postEst(makeCsr(deviceId), {
+      token: enrollJwt(), fp: "ff".repeat(32),
+    });
+    expect(r.status).toBe(401);
+  }, 30000);
+
+  it("no CA configured -> 503 with a clear message, never crash", async () => {
+    delete process.env.MTLS_CA_PATH;
+    try {
+      const r = await postEst(makeCsr(deviceId), { token: enrollJwt() });
+      expect(r.status).toBe(503);
+      expect(String(r.body.error || "")).toMatch(/mTLS|MTLS_CA_PATH|not configured/i);
+    } finally {
+      process.env.MTLS_CA_PATH = "test-lab-bundle";
+    }
+  }, 30000);
+});

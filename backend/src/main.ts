@@ -18,6 +18,7 @@ import { auditRouter } from './modules/audit/routes.js';
 import { integrationRouter } from './modules/integration/routes.js';
 import { intelRouter } from './modules/intel/routes.js';
 import { agentRouter } from './modules/agent/routes.js';
+import { estRouter } from './modules/agent/est.js';
 import { postureRouter } from './modules/posture/routes.js';
 import { usersRouter } from './modules/users/routes.js';
 import { settingsRouter } from './modules/settings/routes.js';
@@ -372,6 +373,7 @@ app.use('/api/v1/audit', auditRouter);
 app.use('/api/v1/integrations', integrationRouter);
 app.use('/api/v1/intel', intelRouter);
 app.use('/api/v1/agent', agentRouter);
+app.use('/api/v1/agent/est', estRouter);
 app.use('/api/v1/posture', postureRouter);
 // Users management — SuperAdmin only
 app.use('/api/v1/users', authRequired, requireRole('SuperAdmin'), usersRouter);
