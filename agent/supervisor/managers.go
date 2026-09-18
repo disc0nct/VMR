@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -166,7 +165,7 @@ func chocoKindForHost(mirrorHasLegacy, dotnet48 bool) string {
 
 func fetchManagersManifest(cfg Config) *managersManifest {
 	mfURL := strings.TrimRight(cfg.ServerURL, "/") + "/api/v1/agent/managers/manifest"
-	client := &http.Client{Timeout: 20 * time.Second}
+	client := pinnedMirrorClient(cfg, 20*time.Second)
 	resp, err := client.Get(mfURL)
 	if err != nil {
 		log.Printf("Managers: could not reach the VMR server mirror (%v).", err)
@@ -547,7 +546,7 @@ func ensureManagersFromServer(cfg Config) string {
 		}
 		binURL := strings.TrimRight(cfg.ServerURL, "/") + "/api/v1/agent/managers/" + kindName
 		staged := filepath.Join(dir, filepath.Base(entry.File))
-		got, err := downloadFileHashed(staged, binURL, 64*1024*1024)
+		got, err := downloadFileHashedPinned(cfg, staged, binURL, 64*1024*1024)
 		if err != nil {
 			os.Remove(staged)
 			log.Printf("Managers: %s download failed (%v).", kindName, err)

@@ -12,7 +12,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -103,7 +102,7 @@ func ensurePostureFromServer(cfg Config) string {
 		kind = "apotrope"
 	}
 	mfURL := strings.TrimRight(cfg.ServerURL, "/") + "/api/v1/agent/posture/manifest"
-	client := &http.Client{Timeout: 20 * time.Second}
+	client := pinnedMirrorClient(cfg, 20*time.Second)
 	resp, err := client.Get(mfURL)
 	if err != nil {
 		log.Printf("Posture tools: could not reach the VMR server mirror (%v).", err)
@@ -160,7 +159,7 @@ func ensurePostureFromServer(cfg Config) string {
 		_ = os.RemoveAll(tmpDir)
 		_ = os.MkdirAll(tmpDir, 0700)
 		tarball := filepath.Join(tmpDir, "lynis.tar.gz")
-		got, err := downloadFileHashed(tarball, binURL, 64*1024*1024)
+		got, err := downloadFileHashedPinned(cfg, tarball, binURL, 64*1024*1024)
 		if err != nil {
 			log.Printf("Posture tools: lynis download failed (%v).", err)
 			return ""
@@ -212,7 +211,7 @@ func ensurePostureFromServer(cfg Config) string {
 	}
 	binURL := strings.TrimRight(cfg.ServerURL, "/") + "/api/v1/agent/posture/apotrope"
 	staged := filepath.Join(dir, "apotrope.exe")
-	got, err := downloadFileHashed(staged, binURL, 256*1024*1024)
+	got, err := downloadFileHashedPinned(cfg, staged, binURL, 256*1024*1024)
 	if err != nil {
 		os.Remove(staged)
 		log.Printf("Posture tools: apotrope download failed (%v).", err)
@@ -527,7 +526,9 @@ func writePostureLastAudit(cfg Config, tool, version, at string, queued bool) {
 
 // readPostureLastAudit returns the persisted (tool, version, at, queued).
 // Empty strings mean unknown (no audit yet or unreadable file); queued is
-// false for pre-upgrade records that predate the field.
+// false for pre-upgrade records that predate the field. A stored `at` in the
+// future means suspected clock skew (wrong host clock or hand-edited state)
+// and is logged here at the read site.
 func readPostureLastAudit(cfg Config) (tool, version, at string, queued bool) {
 	b, err := os.ReadFile(postureLastAuditPath(cfg))
 	if err != nil {
@@ -536,6 +537,9 @@ func readPostureLastAudit(cfg Config) (tool, version, at string, queued bool) {
 	var rec postureLastAudit
 	if err := json.Unmarshal(b, &rec); err != nil {
 		return "", "", "", false
+	}
+	if rec.At != "" && isFutureTimestamp(rec.At, time.Now()) {
+		log.Printf("suspected clock skew: stored posture audit time %q is in the future (check system clock/NTP)", rec.At)
 	}
 	return strings.TrimSpace(rec.Tool), strings.TrimSpace(rec.Version), strings.TrimSpace(rec.At), rec.Queued
 }

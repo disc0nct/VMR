@@ -10,7 +10,6 @@ package main
 import (
 	"encoding/json"
 	"fmt"
-	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -61,7 +60,7 @@ func ensurePackageFromServer(cfg Config, app, version string) (string, error) {
 		return "", fmt.Errorf("per-app package mirror is windows-only")
 	}
 	mfURL := strings.TrimRight(cfg.ServerURL, "/") + "/api/v1/agent/packages/manifest"
-	client := &http.Client{Timeout: 20 * time.Second}
+	client := pinnedMirrorClient(cfg, 20*time.Second)
 	resp, err := client.Get(mfURL)
 	if err != nil {
 		return "", fmt.Errorf("package mirror unreachable: %v", err)
@@ -88,7 +87,7 @@ func ensurePackageFromServer(cfg Config, app, version string) (string, error) {
 	_ = os.MkdirAll(dir, 0700)
 	staged := packageStagedPath(cfg, entry.File)
 	binURL := strings.TrimRight(cfg.ServerURL, "/") + "/api/v1/agent/packages/" + app
-	got, err := downloadFileHashed(staged, binURL, 100*1024*1024)
+	got, err := downloadFileHashedPinned(cfg, staged, binURL, 100*1024*1024)
 	if err != nil {
 		os.Remove(staged)
 		return "", fmt.Errorf("package download failed: %v", err)
@@ -127,6 +126,9 @@ func installMsiFromURL(msiURL string, params map[string]interface{}) (string, in
 	if !strings.HasPrefix(msiURL, "http://") && !strings.HasPrefix(msiURL, "https://") {
 		return "msi install refused: msiUrl must be http(s)", 1
 	}
+	// Plain transport (public-fallback client): msiUrl is task-carried and may
+	// be an external vendor host where the VMR pin fails closed — integrity
+	// comes from the mandatory sha256 above, not the TLS pin.
 	staged := filepath.Join(os.TempDir(), "vmr-pkg-"+sha[:16]+".msi")
 	got, err := downloadFileHashed(staged, msiURL, 150*1024*1024)
 	if err != nil {

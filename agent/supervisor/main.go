@@ -398,6 +398,9 @@ func buildTransport(cfg Config) http.RoundTripper {
 					CurrentTime: time.Now(),
 				}
 				if _, err := cert.Verify(opts); err != nil {
+					if isCertTimeError(err) {
+						log.Printf("suspected clock skew: x509 verify failed on time (%v) - host time is %s (check system clock/NTP)", err, time.Now().UTC().Format(time.RFC3339))
+					}
 					return fmt.Errorf("x509 verify failed: %w", err)
 				}
 			}
@@ -440,6 +443,18 @@ func httpClient(cfg Config) *http.Client {
 // fast instead of hanging the full long-poll timeout.
 func httpClientShort(cfg Config) *http.Client {
 	return &http.Client{Timeout: 15 * time.Second, Transport: buildTransport(cfg)}
+}
+
+// pinnedMirrorClient is the ONE constructor for server-mirror GETs (manager /
+// trivy / posture / package manifests and their sha-pinned downloads): every
+// mirror fetch goes through buildTransport(cfg) so the VMR-server CA pin,
+// private RootCAs pool, mTLS device cert, and fingerprint header stay on.
+// Public-internet fallbacks (CISA KEV feed, GitHub releases, osquery.io) must
+// NOT use this: the VMR pin fails closed on public chains and the fingerprint
+// header would leak device identity to a third party — those keep their own
+// plain clients with comments (see kevHTTPClient, httpDownloadFile).
+func pinnedMirrorClient(cfg Config, timeout time.Duration) *http.Client {
+	return &http.Client{Timeout: timeout, Transport: buildTransport(cfg)}
 }
 
 // tamperCheck is informational only: it logs a binary hash prefix for
@@ -1054,8 +1069,14 @@ func feedSameHostAsServer(cfg Config) bool {
 // Network failure keeps the stale cache (offline installs depend on this).
 func refreshKEVCache(cfg Config) {
 	path := kevCachePath(cfg)
-	if st, err := os.Stat(path); err == nil && time.Since(st.ModTime()) < 24*time.Hour {
-		return // fresh enough
+	if st, err := os.Stat(path); err == nil {
+		// Monotonic-safe freshness: a future mtime is suspected clock skew,
+		// never "fresh" (a skewed fresh verdict would pin a stale KEV DB).
+		if fresh, skewed := cacheFresh(st.ModTime(), time.Now(), 24*time.Hour); skewed {
+			log.Printf("suspected clock skew: KEV cache mtime %s is in the future (check system clock/NTP) - refreshing", st.ModTime().UTC().Format(time.RFC3339))
+		} else if fresh {
+			return // fresh enough
+		}
 	}
 	client := kevHTTPClient(cfg)
 	resp, err := client.Get(kevFeedURL)
@@ -1976,14 +1997,19 @@ func handleRollback(params map[string]interface{}) (string, int) {
 		oldVersion, _ = params["version"].(string)
 	}
 	log.Printf("rollback requested kb=%s pkg=%s oldVersion=%s", kb, pkg, oldVersion)
+	// Injection gates (mirror the patch_install / pkg_update safeShellToken
+	// gates): kb digits-only, pkg token-safe — both are interpolated into
+	// wusa/powershell/sh strings below. Reject, never sanitize-and-run.
+	cleanKB, verr := validateRollbackInput(kb, pkg)
+	if verr != nil {
+		log.Printf("rollback refused: %v", verr)
+		return fmt.Sprintf("rollback refused: %v", verr), 1
+	}
 	if runtime.GOOS == "windows" {
-		if kb != "" {
-			clean := strings.TrimPrefix(strings.ToLower(kb), "kb")
-			clean = strings.TrimPrefix(clean, ":")
-			clean = strings.TrimSpace(clean)
-			out, code := runCmd(30*time.Minute, "wusa", "/uninstall", "/kb:"+clean, "/quiet", "/norestart")
+		if cleanKB != "" {
+			out, code := runCmd(30*time.Minute, "wusa", "/uninstall", "/kb:"+cleanKB, "/quiet", "/norestart")
 			if code != 0 {
-				out2, code2 := runCmd(30*time.Minute, "powershell", "-NoProfile", "-Command", fmt.Sprintf("wusa /uninstall /kb:%s /quiet /norestart 2>&1; exit $LASTEXITCODE", clean))
+				out2, code2 := runCmd(30*time.Minute, "powershell", "-NoProfile", "-Command", fmt.Sprintf("wusa /uninstall /kb:%s /quiet /norestart 2>&1; exit $LASTEXITCODE", cleanKB))
 				return out + "\n" + out2, code2
 			}
 			return out, code
@@ -2389,6 +2415,9 @@ func isStubIdentity(deviceID string) bool {
 // from the signed task params is MANDATORY (fail closed - the agent never
 // downloads and executes a patch with no integrity check) and must match:
 // the server is the only trust anchor, same model as the agent binary itself.
+// Transport stays plain (public-fallback client): the task-carried URL may be
+// an external vendor host where the VMR pin fails closed — integrity comes
+// from the mandatory sha256, not the TLS pin.
 func downloadAndVerifyMsu(dataDir, kb, url, shaHex string) error {
 	shaHex = strings.ToLower(strings.TrimSpace(shaHex))
 	if shaHex == "" {
@@ -2524,6 +2553,85 @@ func safeShellToken(s string) error {
 		}
 	}
 	return nil
+}
+
+// isDigitsOnly reports whether s is a non-empty all-digit string. Pure helper.
+func isDigitsOnly(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// validateRollbackInput gates rollback params with the same policy as the
+// patch_install (:3173) / pkg_update (:3312) gates: kb must reduce to bare
+// digits (cleanKbId then digits-only — the value is interpolated into the
+// wusa argv AND the powershell fallback string), pkg must pass safeShellToken
+// (single-quoted into winget/powershell strings, and passed as yum/dnf/snap
+// argv). Returns the digits-only kb ("" when kb is empty). Both empty, a
+// non-numeric kb, or an unsafe pkg are all rejected. Pure helper.
+func validateRollbackInput(kb, pkg string) (string, error) {
+	clean := ""
+	if strings.TrimSpace(kb) != "" {
+		clean = cleanKbId(kb)
+		if !isDigitsOnly(clean) {
+			return "", fmt.Errorf("bad kb %q (want digits, e.g. KB4499164)", kb)
+		}
+	}
+	if strings.TrimSpace(pkg) != "" {
+		if err := safeShellToken(pkg); err != nil {
+			return "", fmt.Errorf("bad pkg: %v", err)
+		}
+	}
+	if clean == "" && strings.TrimSpace(pkg) == "" {
+		return "", fmt.Errorf("rollback requires kb or pkg")
+	}
+	return clean, nil
+}
+
+// isCertTimeError reports whether err looks like a certificate validity-window
+// failure (expired / not-yet-valid) rather than a chain/signature problem —
+// the former usually means the HOST clock is wrong, not the server cert, so
+// callers log suspected clock skew. Pure helper.
+func isCertTimeError(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, "expired") ||
+		strings.Contains(s, "not yet valid") ||
+		strings.Contains(s, "not valid yet") ||
+		strings.Contains(s, "validity")
+}
+
+// isFutureTimestamp reports whether an RFC3339 timestamp lies after now — a
+// wrong system clock or a hand-edited state file. Unparseable/empty input is
+// not skew (fail soft). Pure helper.
+func isFutureTimestamp(at string, now time.Time) bool {
+	if strings.TrimSpace(at) == "" {
+		return false
+	}
+	ts, err := time.Parse(time.RFC3339, strings.TrimSpace(at))
+	if err != nil {
+		return false
+	}
+	return ts.After(now)
+}
+
+// cacheFresh reports whether a cache file with modTime is still fresh against
+// maxAge. A future modTime means suspected clock skew: never fresh (a skewed
+// "fresh" verdict would pin a stale KEV DB fleet-wide), skewed=true so the
+// caller logs once. Pure helper.
+func cacheFresh(modTime, now time.Time, maxAge time.Duration) (fresh, skewed bool) {
+	if modTime.After(now) {
+		return false, true
+	}
+	return now.Sub(modTime) < maxAge, false
 }
 
 // --- system_reboot helpers (pure, unit-tested; ASCII-only) ---
@@ -3563,7 +3671,10 @@ func execLinux(action, pkg, name, svc, port, script string, params map[string]in
 			return fmt.Sprintf("pkg_update: no package manager found (tried apt-get, dnf, yum)\n%s", marker), code
 		}
 		if aptErr == nil {
-			return runCmd(30*time.Minute, "sh", "-c", fmt.Sprintf("DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install --only-upgrade -y %s", name))
+			// shQuote (not the bare gate-checked name): safeShellToken admits
+			// spaces (multi-word display names), which would split into extra
+			// apt argv without quoting.
+			return runCmd(30*time.Minute, "sh", "-c", fmt.Sprintf("DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install --only-upgrade -y %s", shQuote(name)))
 		}
 		if dnfErr == nil {
 			return runCmd(30*time.Minute, "dnf", "-y", "update", name)
@@ -3799,6 +3910,25 @@ func heartbeatBackoff(fails int) time.Duration {
 	return d
 }
 
+// heartbeatMaxBodyBytes caps one heartbeat response at 2MB: commands are
+// small JSON, so anything past this is a rogue/misconfigured server or a
+// resource-exhaustion attempt — truncate instead of buffering unboundedly.
+const heartbeatMaxBodyBytes = 2 << 20
+
+// heartbeatShouldBackoff reports whether a heartbeat HTTP status counts as a
+// failure for the reconnect ladder: transport errors are handled by the
+// caller, 5xx and 4xx (including early 404s — the 404x3 re-enroll exit stays
+// in noteDeviceStatus) back off. 2xx never does. Pure helper.
+func heartbeatShouldBackoff(status int) bool {
+	return status >= 400
+}
+
+// readHeartbeatBody reads one heartbeat response bounded by
+// heartbeatMaxBodyBytes. Pure-ish (reads the given body only).
+func readHeartbeatBody(r io.Reader) ([]byte, error) {
+	return io.ReadAll(io.LimitReader(r, heartbeatMaxBodyBytes))
+}
+
 // lastInventoryHash caches sha256(same bytes the last inventory push sent)
 // from runAgent.doInventory. Heartbeats carry it so the server can tell
 // whether its stored inventory is current — without re-collecting (a full
@@ -3883,7 +4013,14 @@ func heartbeat(cfg Config, deviceID string) (Config, bool) {
 	if noteDeviceStatus(cfg, hbPath, resp.StatusCode) {
 		os.Exit(1) // stale identity wiped above; supervisor restart re-enrolls
 	}
-	body, _ := io.ReadAll(resp.Body)
+	// 4xx backs off (the 404x3 re-enroll exit stays in noteDeviceStatus
+	// above): a persistently rejected heartbeat (revoked identity, poison
+	// payload shape) must ride the reconnect ladder, not hammer per-cycle.
+	if heartbeatShouldBackoff(resp.StatusCode) {
+		log.Printf("heartbeat rejected (HTTP %d) - backing off", resp.StatusCode)
+		return cfg, false
+	}
+	body, _ := readHeartbeatBody(resp.Body)
 	drainQueue(cfg, deviceID)
 	// Built-in managers (v2): a Windows host reporting no usable manager
 	// silently provisions the build-appropriate one in the background (at
@@ -4168,7 +4305,7 @@ func handleSelfUpdate(cfg Config, params map[string]interface{}) (string, int) {
 	}
 	abs := base.ResolveReference(u).String()
 	staged := filepath.Join(cfg.DataDir, "vmr-agent.update")
-	got, err := downloadFileHashed(staged, abs, 200*1024*1024)
+	got, err := downloadFileHashedPinned(cfg, staged, abs, 200*1024*1024)
 	if err != nil {
 		os.Remove(staged)
 		return fmt.Sprintf("self_update download failed: %v", err), 1
@@ -4177,28 +4314,205 @@ func handleSelfUpdate(cfg Config, params map[string]interface{}) (string, int) {
 		os.Remove(staged)
 		return fmt.Sprintf("self_update sha256 mismatch: want %s got %s", shaHex, got), 1
 	}
-	// Sanity: staged file must be of plausible binary size (>2MB).
-	if fi, serr := os.Stat(staged); serr != nil || fi.Size() < 2*1024*1024 {
+	// Sanity: staged file must be a plausible agent binary (size + magic).
+	if err := checkBinaryPlausible(staged); err != nil {
 		os.Remove(staged)
-		return "self_update staged binary implausible", 1
+		return fmt.Sprintf("self_update staged binary implausible: %v", err), 1
+	}
+	// Record the signed expectation beside the staged file: the swap path
+	// re-hashes immediately before rename/exec (TOCTOU) against THIS value,
+	// not against a re-read task param that no longer exists at swap time.
+	if err := writeFileAtomic(stagedUpdateExpectPath(cfg), []byte(strings.ToLower(shaHex)), 0600); err != nil {
+		os.Remove(staged)
+		return fmt.Sprintf("self_update: cannot record staged expectation: %v", err), 1
 	}
 	log.Printf("New agent version downloaded and verified - installing after this task completes.")
 	return "self_update staged ok", 0
 }
 
+// minAgentBinaryBytes is the plausibility floor for a staged agent binary.
+const minAgentBinaryBytes = 2 * 1024 * 1024
+
+// stagedUpdateExpectPath is the sidecar holding the signed sha256 the staged
+// update must still match at swap time.
+func stagedUpdateExpectPath(cfg Config) string {
+	return filepath.Join(cfg.DataDir, "vmr-agent.update.sha256")
+}
+
+// hashFileSHA256 streams path through SHA-256 (never buffers the whole file).
+func hashFileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// checkBinaryPlausible rejects staged files that cannot be the agent binary:
+// under the size floor, or with the wrong executable magic (MZ on Windows,
+// ELF elsewhere — the arch/executability pre-check before any rename/exec).
+// Pure-ish (reads the file only).
+func checkBinaryPlausible(path string) error {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if fi.Size() < minAgentBinaryBytes {
+		return fmt.Errorf("size %d below %d-byte floor", fi.Size(), minAgentBinaryBytes)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	var magic [4]byte
+	if _, err := io.ReadFull(f, magic[:]); err != nil {
+		return fmt.Errorf("cannot read magic: %v", err)
+	}
+	if runtime.GOOS == "windows" {
+		if magic[0] != 'M' || magic[1] != 'Z' {
+			return fmt.Errorf("not a Windows executable (missing MZ magic)")
+		}
+		return nil
+	}
+	if magic[0] != 0x7f || magic[1] != 'E' || magic[2] != 'L' || magic[3] != 'F' {
+		return fmt.Errorf("not an ELF executable (missing ELF magic)")
+	}
+	return nil
+}
+
+// verifyStagedUpdate re-hashes the staged file against the recorded signed
+// expectation immediately before the swap (TOCTOU close) and re-checks
+// plausibility. Missing expectation, hash drift, or implausibility all fail
+// closed — the swap must not run. Callers remove the staged file on error.
+func verifyStagedUpdate(cfg Config) error {
+	staged := filepath.Join(cfg.DataDir, "vmr-agent.update")
+	b, err := os.ReadFile(stagedUpdateExpectPath(cfg))
+	if err != nil || strings.TrimSpace(string(b)) == "" {
+		return fmt.Errorf("no recorded staged expectation (refusing untrusted swap)")
+	}
+	want := strings.ToLower(strings.TrimSpace(string(b)))
+	got, err := hashFileSHA256(staged)
+	if err != nil {
+		return fmt.Errorf("staged file unreadable: %v", err)
+	}
+	if got != want {
+		return fmt.Errorf("staged sha256 drift: want %s got %s (changed after download)", want, got)
+	}
+	if err := checkBinaryPlausible(staged); err != nil {
+		return fmt.Errorf("staged binary implausible: %v", err)
+	}
+	return nil
+}
+
+// maxAgentBackups bounds versioned pre-update backups on disk.
+const maxAgentBackups = 2
+
+// backupAgentBinary copies the running binary to a versioned backup
+// (<dataDir>/vmr-agent.bak-<unixnano>) and prunes older backups beyond
+// maxAgentBackups. The swap restores the newest backup when its own health
+// check fails; leftovers let an operator roll back by hand. Returns the
+// backup path. Pure-ish (filesystem only, no exec).
+func backupAgentBinary(exePath, dataDir string) (string, error) {
+	if err := os.MkdirAll(dataDir, 0700); err != nil {
+		return "", err
+	}
+	dst := filepath.Join(dataDir, fmt.Sprintf("vmr-agent.bak-%d", time.Now().UnixNano()))
+	if err := copyFilePreserve(exePath, dst); err != nil {
+		return "", err
+	}
+	baks, _ := filepath.Glob(filepath.Join(dataDir, "vmr-agent.bak-*"))
+	sort.Strings(baks)
+	for len(baks) > maxAgentBackups {
+		_ = os.Remove(baks[0])
+		baks = baks[1:]
+	}
+	return dst, nil
+}
+
+// psQuote single-quotes s for safe interpolation into a PowerShell script
+// (same doubling rule as managers.go installWingetFromServer).
+func psQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+}
+
+// buildSelfSwapScript renders the detached Windows swap helper: it waits for
+// our PID to die, RE-VERIFIES the staged hash (Get-FileHash vs the signed
+// expectation — TOCTOU close on the Windows path), renames the running exe
+// aside to the versioned backup, moves the staged binary in, verifies the
+// landed hash, and restores the backup on mismatch before restarting the
+// service. All paths are psQuote'd (single quotes doubled). Pure helper.
+func buildSelfSwapScript(staged, exe, cfgPath string, pid int, wantSHA, backup string) string {
+	return fmt.Sprintf(`# VMR agent self-update swap (auto-generated)
+$staged = %s
+$exe = %s
+$cfgPath = %s
+$want = '%s'
+$backup = %s
+$pid0 = %d
+for ($i=0; $i -lt 60; $i++) {
+  $proc = Get-Process -Id $pid0 -ErrorAction SilentlyContinue
+  if (-not $proc) { break }
+  Start-Sleep -Seconds 1
+}
+if (Test-Path $staged) {
+  $h = (Get-FileHash -Algorithm SHA256 -Path $staged).Hash.ToLower()
+  if ($h -ne $want) { Write-Host "swap aborted: staged hash drift ($h)"; exit 1 }
+  if (Test-Path $exe) { Move-Item $exe $backup -Force }
+  Move-Item $staged $exe -Force
+  $landed = (Get-FileHash -Algorithm SHA256 -Path $exe).Hash.ToLower()
+  if ($landed -ne $want) {
+    Write-Host "swap failed hash check after move - restoring backup"
+    Move-Item $backup $exe -Force
+    exit 1
+  }
+  Start-Sleep -Seconds 1
+  $svc = Get-Service -Name 'VMR Agent' -ErrorAction SilentlyContinue
+  if ($svc) { Restart-Service -Name 'VMR Agent' -Force }
+  else { Start-Process -FilePath $exe -ArgumentList @('-config', $cfgPath) -WindowStyle Hidden }
+}
+`, psQuote(staged), psQuote(exe), psQuote(cfgPath), strings.ToLower(wantSHA), psQuote(backup), pid)
+}
+
 // performStagedSwap runs right before process exit when a self_update staged
-// successfully: it spawns a detached helper that waits for this PID to die,
-// then copies the staged binary over the running one and restarts the agent.
-// Windows: the helper is a PowerShell script (rename dance + sc start);
-// Linux: a small sh helper + systemctl restart. Both are fire-and-forget.
+// successfully: it re-hashes the staged file against the signed expectation,
+// keeps a versioned backup of the running binary, swaps, health-checks, and
+// restores the backup on failure.
+// Windows: the helper is a PowerShell script (hash re-verify + rename dance +
+// restore-on-mismatch, then service restart); Linux: a synchronous verified
+// rename + systemctl restart (no detached helper — see the cgroup note below).
+// Both are fire-and-forget past the verified rename.
 func performStagedSwap(cfg Config) {
 	staged := filepath.Join(cfg.DataDir, "vmr-agent.update")
 	if _, err := os.Stat(staged); err != nil {
 		return // nothing staged
 	}
+	// TOCTOU close: re-hash immediately before rename/exec against the signed
+	// expectation recorded at stage time. Anything untrusted aborts the swap.
+	if err := verifyStagedUpdate(cfg); err != nil {
+		log.Printf("self_update swap: %v - removing staged file, aborting swap", err)
+		os.Remove(staged)
+		os.Remove(stagedUpdateExpectPath(cfg))
+		return
+	}
+	b, _ := os.ReadFile(stagedUpdateExpectPath(cfg))
+	wantSHA := strings.ToLower(strings.TrimSpace(string(b)))
 	exe, err := os.Executable()
 	if err != nil {
 		log.Printf("self_update swap: cannot resolve executable: %v", err)
+		return
+	}
+	// Versioned backup BEFORE any rename: the swap restores it when its own
+	// health check fails, and it survives on disk for an operator rollback.
+	// No backup, no swap (fail closed).
+	backup, berr := backupAgentBinary(exe, cfg.DataDir)
+	if berr != nil {
+		log.Printf("self_update swap: cannot back up running binary (%v) - aborting swap", berr)
 		return
 	}
 	pid := os.Getpid()
@@ -4209,27 +4523,10 @@ func performStagedSwap(cfg Config) {
 			cfgPath = filepath.Join(cfg.DataDir, "config.json")
 		}
 		script := filepath.Join(cfg.DataDir, "self_swap.ps1")
-		content := fmt.Sprintf(`# VMR agent self-update swap (auto-generated)
-$staged = '%s'
-$exe = '%s'
-$cfgPath = '%s'
-$pid0 = %d
-for ($i=0; $i -lt 60; $i++) {
-  $proc = Get-Process -Id $pid0 -ErrorAction SilentlyContinue
-  if (-not $proc) { break }
-  Start-Sleep -Seconds 1
-}
-if (Test-Path $staged) {
-  $old = "$exe.old"
-  if (Test-Path $old) { Remove-Item $old -Force -ErrorAction SilentlyContinue }
-  if (Test-Path $exe) { Rename-Item $exe $old -Force -ErrorAction SilentlyContinue }
-  Move-Item $staged $exe -Force
-  Start-Sleep -Seconds 1
-  $svc = Get-Service -Name 'VMR Agent' -ErrorAction SilentlyContinue
-  if ($svc) { Restart-Service -Name 'VMR Agent' -Force }
-  else { Start-Process -FilePath $exe -ArgumentList @('-config', $cfgPath) -WindowStyle Hidden }
-}
-`, staged, exe, cfgPath, pid)
+		// The helper re-verifies the hash itself (Get-FileHash vs wantSHA)
+		// and restores the versioned backup on a post-move mismatch — see
+		// buildSelfSwapScript. Paths are psQuote'd (quote doubling).
+		content := buildSelfSwapScript(staged, exe, cfgPath, pid, wantSHA, backup)
 		if err := os.WriteFile(script, []byte(content), 0600); err != nil {
 			log.Printf("self_update swap: write helper: %v", err)
 			return
@@ -4258,20 +4555,53 @@ if (Test-Path $staged) {
 			os.Remove(newPath)
 			return
 		}
+		// Health check BEFORE the rename: the copied bytes must still match
+		// the signed expectation (TOCTOU), carry a valid executable magic,
+		// and actually execute (argv "-h" makes flag.Parse print usage and
+		// exit 0 before any side effect — proving arch/executability without
+		// running the agent). Any failure restores nothing yet (exe is
+		// untouched) and aborts.
+		if h, herr := hashFileSHA256(newPath); herr != nil || h != wantSHA {
+			log.Printf("self_update swap: staged copy hash drift (want %s got %s) - aborting", wantSHA, h)
+			os.Remove(newPath)
+			return
+		}
+		if err := checkBinaryPlausible(newPath); err != nil {
+			log.Printf("self_update swap: staged copy implausible (%v) - aborting", err)
+			os.Remove(newPath)
+			return
+		}
+		if _, code := runCmd(30*time.Second, newPath, "-h"); code != 0 {
+			log.Printf("self_update swap: staged binary health check failed (exit %d) - aborting, running binary untouched", code)
+			os.Remove(newPath)
+			return
+		}
 		if err := os.Rename(newPath, exe); err != nil {
 			log.Printf("self_update swap: rename: %v", err)
 			os.Remove(newPath)
 			return
 		}
+		// Post-rename verify: the landed bytes must equal the signed
+		// expectation, else restore the versioned backup over exe at once.
+		if h, herr := hashFileSHA256(exe); herr != nil || h != wantSHA {
+			log.Printf("self_update swap: landed hash mismatch (want %s got %s) - restoring backup %s", wantSHA, h, backup)
+			if rerr := copyFilePreserve(backup, exe); rerr != nil {
+				log.Printf("self_update swap: RESTORE FAILED (%v) - operator must copy %s over %s by hand", rerr, backup, exe)
+			}
+			return
+		}
 		os.Remove(staged)
-		log.Printf("self_update swap: binary replaced, restarting vmr-agent service")
+		os.Remove(stagedUpdateExpectPath(cfg))
+		log.Printf("self_update swap: binary replaced and verified, restarting vmr-agent service (backup kept at %s)", backup)
 		c := exec.Command("systemctl", "restart", "vmr-agent")
 		if err := c.Start(); err != nil {
 			log.Printf("self_update swap: systemctl restart not started (non-systemd?): %v", err)
 		}
 		// The caller exits right after this; under systemd the restart above
 		// SIGTERMs us and the unit comes back on the new binary. Without
-		// systemd the operator restarts the agent manually.
+		// systemd the operator restarts the agent manually. Post-restart
+		// liveness is observed server-side: the next heartbeat carries the
+		// new agentSha256, otherwise the server re-pushes self_update.
 	}
 }
 
@@ -4321,7 +4651,7 @@ type trivyManifest struct {
 // (ensureTrivyDBFresh).
 func fetchTrivyManifest(cfg Config) (*trivyManifest, error) {
 	mfURL := strings.TrimRight(cfg.ServerURL, "/") + "/api/v1/agent/trivy/manifest?os=" + runtime.GOOS + "&arch=" + runtime.GOARCH
-	client := &http.Client{Timeout: 20 * time.Second}
+	client := pinnedMirrorClient(cfg, 20*time.Second)
 	resp, err := client.Get(mfURL)
 	if err != nil {
 		return nil, err
@@ -4360,7 +4690,7 @@ func ensureTrivyFromServer(cfg Config) (string, bool) {
 	binURL := strings.TrimRight(cfg.ServerURL, "/") + "/api/v1/agent/trivy/binary?os=" + runtime.GOOS + "&arch=" + runtime.GOARCH
 	// sha256 is pinned by the server manifest (hashed server-side over the
 	// exact mirrored bytes) - the same fail-closed model as MSU/self-update.
-	got, err := downloadFileHashed(staged, binURL, 300*1024*1024)
+	got, err := downloadFileHashedPinned(cfg, staged, binURL, 300*1024*1024)
 	if err != nil {
 		os.Remove(staged)
 		log.Printf("Downloading trivy from the VMR server failed (%v) - will try public download instead.", err)
@@ -4379,7 +4709,7 @@ func ensureTrivyFromServer(cfg Config) (string, bool) {
 		dbDir := filepath.Join(dataDir, ".trivy-db-seed")
 		_ = os.MkdirAll(dbDir, 0700)
 		seed := filepath.Join(dbDir, "trivy-db.tar.gz")
-		dbGot, derr := downloadFileHashed(seed, dbURL, 1024*1024*1024)
+		dbGot, derr := downloadFileHashedPinned(cfg, seed, dbURL, 1024*1024*1024)
 		if derr == nil && (mf.DB.Sha256 == "" || dbGot == strings.ToLower(mf.DB.Sha256)) {
 			log.Printf("Vulnerability database seed received (%.1f MB) - unpacking...", float64(mf.DB.SizeBytes)/1048576)
 			// Trivy's cache dir: %LocalAppData%\trivy (win) or ~/.cache/trivy (linux).
@@ -4485,7 +4815,7 @@ func ensureTrivyDBFresh(cfg Config) {
 	_ = os.MkdirAll(dbDir, 0700)
 	seed := filepath.Join(dbDir, "trivy-db.tar.gz")
 	dbURL := strings.TrimRight(cfg.ServerURL, "/") + "/api/v1/agent/trivy/db"
-	got, err := downloadFileHashed(seed, dbURL, 1024*1024*1024)
+	got, err := downloadFileHashedPinned(cfg, seed, dbURL, 1024*1024*1024)
 	if err != nil {
 		os.Remove(seed)
 		log.Printf("Vulnerability database update from the VMR server failed (%v) - keeping the current copy.", err)
@@ -4780,6 +5110,8 @@ func ensureToolsLinux(trivyFound, osqueryFound bool) {
 
 // httpDownloadFile fetches url to dst (atomic via .tmp). Pure Go: pre-1803
 // Windows builds ship neither curl.exe nor tar.exe, so shelling out fails there.
+// PUBLIC-fallback transport only (GitHub releases, osquery.io): plain client
+// with system roots — never the VMR pin (it fails closed on public chains).
 func httpDownloadFile(dst, url string, timeout time.Duration) error {
 	client := &http.Client{Timeout: timeout}
 	resp, err := client.Get(url)
@@ -4830,8 +5162,24 @@ const msuMaxDownloadBytes int64 = 2 * 1024 * 1024 * 1024
 // - never buffers the whole body in RAM). Returns the lowercase hex digest.
 // The copy is capped at maxBytes: exceeding it aborts with an error, leaving
 // the temp file removed and nothing staged.
+//
+// PUBLIC-fallback transport only (task-carried msuUrl/msiUrl values can point
+// at arbitrary signed hosts including vendor CDNs, plus loopback httptest
+// servers in unit tests): plain client with system roots. Server-mirror
+// downloads MUST use downloadFileHashedPinned (VMR pin + mTLS + fingerprint).
 func downloadFileHashed(dst, url string, maxBytes int64) (string, error) {
-	client := &http.Client{Timeout: 10 * time.Minute}
+	return downloadFileHashedWithClient(&http.Client{Timeout: 10 * time.Minute}, dst, url, maxBytes)
+}
+
+// downloadFileHashedPinned is downloadFileHashed over the pinned mirror
+// client: every server-mirror download (manager/trivy/posture/package
+// binaries, self-update) rides buildTransport(cfg). See pinnedMirrorClient.
+func downloadFileHashedPinned(cfg Config, dst, url string, maxBytes int64) (string, error) {
+	return downloadFileHashedWithClient(pinnedMirrorClient(cfg, 10*time.Minute), dst, url, maxBytes)
+}
+
+// downloadFileHashedWithClient is the shared atomic staged-download core.
+func downloadFileHashedWithClient(client *http.Client, dst, url string, maxBytes int64) (string, error) {
 	resp, err := client.Get(url)
 	if err != nil {
 		return "", err
