@@ -31,7 +31,7 @@ import fs from 'node:fs';
 import jwt from 'jsonwebtoken';
 import { getCspConfig } from './lib/csp.js';
 import { isRevoked } from './lib/pki.js';
-import { mtlsCaPath, mtlsServerOptions, isClientCertRevokedAsync } from './lib/mtls.js';
+import { mtlsCaPath, mtlsServerOptions, isClientCertRevokedAsync, mtlsEnforceDeniesDevice } from './lib/mtls.js';
 // Worker side-effect imports: modules that self-schedule on load.
 // (Pattern used by lifecycle/routes.ts for worker/lifecycle-feed.js.)
 import './worker/slaChecker.js';
@@ -197,7 +197,12 @@ export async function deviceIdentityCheck(req: any, deviceId: string): Promise<'
     // cadence + push retry queues); unauthenticated fallback writes are worse.
     if (!(await isDbAvailable())) return 'unavailable';
     const { prisma } = await import('./lib/prisma.js');
-    const dev: any = await prisma.device.findUnique({ where: { id: deviceId }, select: { certFingerprint: true, agent: { select: { certExpiry: true } } } });
+    // Task 5 enforce needs the device's tenant + host identity alongside the
+    // cert state: tenantId for the allowlist/global verdict, os/osVersion/
+    // osBuild/arch for the legacy-family exemption (numeric agentBinaryFile
+    // routing — never string-compared). Scalar selects only (no JSON-text
+    // WHEREs; pg-parity safe).
+    const dev: any = await prisma.device.findUnique({ where: { id: deviceId }, select: { certFingerprint: true, tenantId: true, os: true, osVersion: true, osBuild: true, arch: true, agent: { select: { certExpiry: true } } } });
     // Unknown IDs fall through to the route 404 (do not 401 here).
     if (!dev) return 'fallthrough';
     // CRL + expiry: revoked or expired device certs are rejected even
@@ -285,6 +290,25 @@ export async function deviceIdentityCheck(req: any, deviceId: string): Promise<'
         return { status: 401, error: 'Invalid or missing client cert fingerprint' };
       }
       try { (req as any).authMethod = 'jwt'; } catch {}
+    }
+    // Task 5 enforce (default-off: predicate false with flags unset, verdicts
+    // byte-identical). Enforced tenants MUST present a verified client cert
+    // (authMethod cert): fingerprint-only or device-path JWT-fallback auth
+    // here answers 401 — same denial class as revocation (known device, bad
+    // credential), same { error } envelope, no success audit row. Legacy
+    // build-family hosts (<10240 via numeric agentBinaryFile routing) keep
+    // fingerprint fallback unless their tenant is ALSO strict-listed (see
+    // lib/mtls.ts mtlsEnforceDeniesDevice). Human operator JWT on console
+    // paths never reaches this gate — enforce constrains device-credential
+    // auth only. Deliberately outside try/catch: a predicate throw must fail
+    // closed via the outer catch (503), never grant device authority.
+    {
+      const method: DeviceAuthMethod =
+        (req as any).authMethod || (certOk ? 'cert' : fpOk ? 'fingerprint' : 'jwt');
+      const host = { os: dev.os, osVersion: dev.osVersion, osBuild: dev.osBuild, arch: dev.arch };
+      if (mtlsEnforceDeniesDevice(host, dev.tenantId, method)) {
+        return { status: 401, error: 'mTLS client certificate required' };
+      }
     }
     // Task 4 Step 1 (additive only): stamp HOW the device authenticated on the
     // gate's audit path. `device.authenticated` details JSON carries the

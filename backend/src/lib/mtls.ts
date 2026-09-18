@@ -19,6 +19,7 @@
  *     audit on outage, offline air-gap default when unset.
  */
 import { isRevoked } from './pki.js';
+import { agentBinaryFile, type AgentHostInfo } from './agent-binary.js';
 
 /** Trimmed MTLS_CA_PATH, or null when unset/blank (default: mTLS transport off). */
 export function mtlsCaPath(): string | null {
@@ -323,4 +324,102 @@ export async function isClientCertRevokedAsync(serial: string, deps: CrlDpDeps =
   } catch {
     return false;
   }
+}
+
+// --- mTLS enforce (Task 5: per-tenant allowlist -> global) ------------------
+//
+// Default-off machinery: with MTLS_ENFORCE / MTLS_ENFORCE_TENANTS /
+// MTLS_ENFORCE_STRICT_TENANTS ALL unset, every predicate below answers false
+// and the device-identity gate verdict is byte-identical to today.
+// Rollback = unset the flags + restart (no data migration involved).
+//
+// Scope: enforce constrains DEVICE-credential auth only (the fingerprint pin
+// and the device-path JWT fallback inside deviceIdentityCheck). Human operator
+// JWT on console paths never passes through here — main.ts applies the gate
+// predicate ONLY inside deviceIdentityCheck, so console reads/writes with a
+// write-role JWT pass as today even under global enforce.
+
+/** Parse a comma-separated tenant allowlist (trimmed, blanks dropped). Entries are tenant IDs. */
+function parseTenantAllowlist(raw: string | undefined): string[] {
+  return String(raw ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+/** Tenant IDs that MUST present a verified client cert (canary-first rollout). */
+export function mtlsEnforceTenants(): string[] {
+  return parseTenantAllowlist(process.env.MTLS_ENFORCE_TENANTS);
+}
+
+/** Tenant IDs with NO legacy exemption (strict: cert-or-nothing, all families). */
+export function mtlsEnforceStrictTenants(): string[] {
+  return parseTenantAllowlist(process.env.MTLS_ENFORCE_STRICT_TENANTS);
+}
+
+/** True only when the operator flipped global enforce (MTLS_ENFORCE=true/1). */
+export function isMtlsEnforceGlobal(): boolean {
+  const v = String(process.env.MTLS_ENFORCE ?? '').trim().toLowerCase();
+  return v === 'true' || v === '1';
+}
+
+/** True when this tenant must present a verified client cert (global OR listed). */
+export function isMtlsEnforcedForTenant(tenantId: string | null | undefined): boolean {
+  if (isMtlsEnforceGlobal()) return true;
+  if (!tenantId) return false;
+  return mtlsEnforceTenants().includes(String(tenantId));
+}
+
+/** True when this tenant allows NO legacy exemption (strict list). */
+export function isMtlsStrictForTenant(tenantId: string | null | undefined): boolean {
+  if (!tenantId) return false;
+  return mtlsEnforceStrictTenants().includes(String(tenantId));
+}
+
+/**
+ * Legacy-exemption predicate. A device keeps the fingerprint fallback EVEN
+ * under enforce iff its agent build family is <10240 AND its tenant is NOT
+ * strict-listed.
+ *
+ * Family routing reuses the ONE numeric derivation `agentBinaryFile()`
+ * (build >= 10240 modern else legacy) — NEVER string-compare osBuild: UBR
+ * suffixes ("7601.24560") bricked a Win7 fleet box once (round-5 incident),
+ * so only the leading numeric run counts. Legacy = the win7 binary name.
+ * Rationale: Win7 / SChannel TLS1.2-only + cipher limits keep fingerprint
+ * fallback until certs are proven on them (plan Global Constraints).
+ * Unknown/empty host info routes modern (fail-open to the maintained binary
+ * in agentBinaryFile) and is therefore NOT exempt — enforce applies.
+ */
+export function isLegacyExemptDevice(
+  host: AgentHostInfo | null | undefined,
+  tenantId: string | null | undefined,
+): boolean {
+  if (isMtlsStrictForTenant(tenantId)) return false;
+  try {
+    return agentBinaryFile(host ?? {}) === 'vmr-agent-windows-amd64-win7.exe';
+  } catch {
+    return false;
+  }
+}
+
+/** Device-auth methods observed by the gate (mirrors main.ts DeviceAuthMethod). */
+export type MtlsDeviceAuthMethod = 'cert' | 'fingerprint' | 'jwt';
+
+/**
+ * Enforce verdict for one device authentication. True = DENY: the tenant is
+ * enforced, the presented credential is not a verified client cert, and no
+ * legacy exemption applies. The caller answers 401 (same denial class as
+ * revocation: known device, bad credential) with NO success audit row.
+ * Cert presentations are never denied here (revocation/expiry still apply
+ * one layer up in the gate).
+ */
+export function mtlsEnforceDeniesDevice(
+  host: AgentHostInfo | null | undefined,
+  tenantId: string | null | undefined,
+  authMethod: MtlsDeviceAuthMethod,
+): boolean {
+  if (authMethod === 'cert') return false;
+  if (!isMtlsEnforcedForTenant(tenantId)) return false;
+  if (isLegacyExemptDevice(host, tenantId)) return false;
+  return true;
 }
