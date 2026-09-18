@@ -13,9 +13,10 @@
  *     unset AND while clients migrate (fingerprint header = fallback).
  *   - Agent dials with its device cert from EST enroll (agent/supervisor/est.go,
  *     stdlib crypto/tls only) — server side needs no change beyond requesting.
- *   - CRL-check hook: delegates to the existing file CRL (lib/pki.ts
- *     isRevoked) today; CRL distribution-point / OCSP fetch is an explicit
- *     TODO below (egress-gated, air-gap default must stay offline-clean).
+ *   - CRL revocation: file CRL (lib/pki.ts isRevoked) on the sync hook;
+ *     CRL distribution point behind VMR_CRL_DP_URL on the async consult
+ *     (isClientCertRevokedAsync + refreshCrlDpCache), stale-cache + warning
+ *     audit on outage, offline air-gap default when unset.
  */
 import { isRevoked } from './pki.js';
 
@@ -77,12 +78,248 @@ export function mtlsServerOptions(caBundlePem: string): MtlsServerOptions {
  * mirror isRevoked, and the device-identity gate still fails closed on DB
  * outage one layer up (main.ts deviceIdentityCheck → 503).
  */
+/**
+ * CRL-check hook stub. Delegates to the existing file CRL today so revocation
+ * behavior is unchanged; the injected `check` keeps the hook unit-testable
+ * without touching backend/data/pki.
+ *
+ * Sync callers (TLS handshake path) keep this exact behavior: file CRL only,
+ * never throws, never egresses. The async CRL-DP consult below
+ * (isClientCertRevokedAsync + refreshCrlDpCache) is the distribution-point
+ * path for async gates; wire it in where an await is possible.
+ *
+ * Operator decision (Task 3, recorded): on DP outage the revocation *source*
+ * degrades loud, not dead — serve the stale DP cache and emit a warning
+ * audit event (mtls.crl_dp_stale). This overrides the
+ * mirror-everything-fail-closed posture for this ONE source. The
+ * device-identity gate still fails closed on DB outage one layer up
+ * (main.ts deviceIdentityCheck → 503); a checker outage here keeps answering
+ * not-revoked to mirror isRevoked.
+ */
 export function isClientCertRevoked(
   serial: string,
   check: (s: string) => boolean = isRevoked,
 ): boolean {
   try {
     return check(serial);
+  } catch {
+    return false;
+  }
+}
+
+// --- CRL distribution point (Task 3) -------------------------------------
+//
+// VMR_CRL_DP_URL unset (default) → today's behavior exactly: the file CRL via
+// isRevoked, offline air-gap clean, zero egress (the fetcher is never
+// invoked, even when injected). VMR_CRL_DP_URL set → consult the DP with a
+// local in-memory cache; on outage/malformed serve stale + warn.
+//
+// The fetcher and the warning sink are injected (CrlDpDeps) so tests stay
+// hermetic — no real egress in tests. Production defaults: global fetch with
+// a timeout for the DP, console.warn + a best-effort audit event for the
+// warning (never throws, never blocks revocation answers on audit/DB health).
+
+/** Trimmed VMR_CRL_DP_URL, or null when unset/blank (default: DP off). */
+export function crlDpUrl(): string | null {
+  const v = (process.env.VMR_CRL_DP_URL || '').trim();
+  return v ? v : null;
+}
+
+/** True only when the operator pointed revocation at a CRL distribution point. */
+export function isCrlDpEnabled(): boolean {
+  return crlDpUrl() !== null;
+}
+
+/** Warning audit event emitted when the DP degrades to stale/file fallback. */
+export interface CrlDpWarning {
+  action: 'mtls.crl_dp_stale';
+  detail: Record<string, unknown>;
+}
+
+export interface CrlDpDeps {
+  /** Fetch + parse the DP body as JSON. Injected in tests; default is global fetch. */
+  fetchJson?: (url: string) => Promise<unknown>;
+  /** Warning sink. Injected in tests; default warns loud (console + audit event). */
+  onWarning?: (event: CrlDpWarning) => void | Promise<void>;
+  /** File-CRL fallback (today's source of truth). Default: pki isRevoked. */
+  fileCheck?: (serial: string) => boolean;
+  /** Clock. Injected in tests; default Date.now. */
+  now?: () => number;
+  /** Fresh-cache TTL. Default 5min (also the warning cadence on outage). */
+  maxAgeMs?: number;
+  /** Quiet period after a failed fetch before the next attempt. Default 60s. */
+  retryMs?: number;
+}
+
+/** Test hook: clears the DP cache + outage backoff. */
+export function __resetCrlDpCacheForTests(): void {
+  crlDpCache = null;
+  crlDpCooldown = null;
+}
+
+const CRL_DP_CACHE_TTL_MS = 5 * 60_000;
+const CRL_DP_RETRY_MS = 60_000;
+const CRL_DP_FETCH_TIMEOUT_MS = 10_000;
+const CRL_DP_MAX_ENTRIES = 500_000;
+
+interface CrlDpCacheEntry {
+  url: string;
+  list: string[];
+  at: number;
+}
+
+let crlDpCache: CrlDpCacheEntry | null = null;
+let crlDpCooldown: { url: string; until: number } | null = null;
+
+/** Serial normalization shared with the file CRL (leading-zero / case blind). */
+function normCrlSerial(s: string): string {
+  return s.replace(/^0+/, '').toLowerCase();
+}
+
+function crlDpContains(list: string[], serial: string): boolean {
+  const target = normCrlSerial(serial);
+  return list.some((s) => normCrlSerial(String(s)) === target);
+}
+
+/**
+ * Strict DP payload parse: a JSON array of non-empty serial strings (the same
+ * shape as the file CRL, crl.json). Anything else — object, string, mixed or
+ * blank entries, absurd size — is MALFORMED and throws with code
+ * CRL_DP_MALFORMED; callers treat that as an outage (stale/file fallback),
+ * never as an empty revocation list.
+ */
+export function parseCrlDpPayload(payload: unknown): string[] {
+  const malformed = (why: string): never => {
+    throw Object.assign(new Error(`malformed CRL-DP payload: ${why}`), { code: 'CRL_DP_MALFORMED' });
+  };
+  if (!Array.isArray(payload)) malformed('top-level JSON value is not an array');
+  if ((payload as unknown[]).length > CRL_DP_MAX_ENTRIES) malformed('entry count exceeds limit');
+  for (const entry of payload as unknown[]) {
+    if (typeof entry !== 'string' || !entry.trim()) {
+      malformed('every entry must be a non-empty serial string');
+    }
+  }
+  return (payload as string[]).slice();
+}
+
+async function defaultFetchJson(url: string): Promise<unknown> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), CRL_DP_FETCH_TIMEOUT_MS);
+  try {
+    const res = await fetch(url, { signal: ctrl.signal });
+    if (!res.ok) throw new Error(`CRL-DP HTTP ${res.status}`);
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Default warning sink: loud on two channels, fatal on neither. console.warn
+ * for operators tailing logs; a best-effort mtls.crl_dp_stale audit event for
+ * the chain (dynamic import so this lib stays light — audit/routes is only
+ * loaded when a DP outage actually happens). Never throws: audit/DB health
+ * must not gate revocation answers.
+ */
+async function defaultCrlDpWarning(event: CrlDpWarning): Promise<void> {
+  try {
+    console.warn(`[mtls] ${event.action}`, JSON.stringify(event.detail).slice(0, 500));
+  } catch {}
+  try {
+    const audit = await import('../modules/audit/routes.js');
+    await (audit as any).appendAudit({
+      action: event.action,
+      targetType: 'mtls',
+      actorId: 'system',
+      afterJson: event.detail,
+    });
+  } catch {}
+}
+
+async function emitCrlDpWarning(
+  onWarning: (event: CrlDpWarning) => void | Promise<void>,
+  url: string,
+  err: unknown,
+): Promise<void> {
+  const reason = String((err as any)?.message || err).slice(0, 300);
+  try {
+    await onWarning({ action: 'mtls.crl_dp_stale', detail: { url, reason } });
+  } catch {}
+}
+
+type CrlDpLoad = { list: string[]; source: 'live' | 'stale' | 'unavailable' };
+
+async function loadCrlDpList(deps: CrlDpDeps, force: boolean): Promise<CrlDpLoad> {
+  const url = crlDpUrl()!;
+  const now = deps.now ?? Date.now;
+  const maxAgeMs = deps.maxAgeMs ?? CRL_DP_CACHE_TTL_MS;
+  const retryMs = deps.retryMs ?? CRL_DP_RETRY_MS;
+  const fetchJson = deps.fetchJson ?? defaultFetchJson;
+  const onWarning = deps.onWarning ?? defaultCrlDpWarning;
+  const t = now();
+
+  const cached = crlDpCache && crlDpCache.url === url ? crlDpCache : null;
+  if (!force && cached && t - cached.at < maxAgeMs) {
+    return { list: cached.list, source: 'live' };
+  }
+  if (!force && crlDpCooldown && crlDpCooldown.url === url && t < crlDpCooldown.until) {
+    // Outage backoff: a fetch already failed recently — serve stale (or
+    // report unavailable) without refetch/warning spam.
+    return cached ? { list: cached.list, source: 'stale' } : { list: [], source: 'unavailable' };
+  }
+  try {
+    const list = parseCrlDpPayload(await fetchJson(url));
+    crlDpCache = { url, list, at: t };
+    crlDpCooldown = null;
+    return { list, source: 'live' };
+  } catch (err) {
+    crlDpCooldown = { url, until: t + retryMs };
+    await emitCrlDpWarning(onWarning, url, err);
+    return cached ? { list: cached.list, source: 'stale' } : { list: [], source: 'unavailable' };
+  }
+}
+
+/**
+ * Force a DP refresh (bypasses TTL/backoff) and return the effective DP list:
+ * live on success, stale on outage/malformed, [] when the DP is disabled or
+ * no DP data exists at all. Never throws.
+ */
+export async function refreshCrlDpCache(deps: CrlDpDeps = {}): Promise<string[]> {
+  try {
+    if (!isCrlDpEnabled()) return [];
+    const loaded = await loadCrlDpList(deps, true);
+    return loaded.list;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Async revocation consult. DP unset → fileCheck(serial) exactly (zero
+ * egress: fetchJson is never invoked). DP set → DP list (live, else stale +
+ * warning); DP unavailable with an empty cache → fileCheck fallback. Never
+ * throws and never answers revoked on error — mirrors the sync hook, while
+ * the device-identity gate stays fail-closed on DB outage one layer up.
+ */
+export async function isClientCertRevokedAsync(serial: string, deps: CrlDpDeps = {}): Promise<boolean> {
+  try {
+    const fileCheck = deps.fileCheck ?? isRevoked;
+    if (!isCrlDpEnabled()) {
+      try {
+        return fileCheck(serial);
+      } catch {
+        return false;
+      }
+    }
+    const loaded = await loadCrlDpList(deps, false);
+    if (loaded.source === 'unavailable') {
+      try {
+        return fileCheck(serial);
+      } catch {
+        return false;
+      }
+    }
+    return crlDpContains(loaded.list, serial);
   } catch {
     return false;
   }
