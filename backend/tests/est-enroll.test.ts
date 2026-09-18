@@ -195,3 +195,72 @@ describe("EST simpleenroll (RFC 7030, migration-mode)", () => {
     }
   }, 30000);
 });
+
+describe("EST simpleenroll tenant pinning (HOLD fix)", () => {
+  // Tenant-A token must never rotate/replace certFingerprint on a tenant-B
+  // device (cross-tenant takeover + pin DoS). Guard must fire BEFORE any CSR
+  // validation / fingerprint comparison / issuance. Sibling-guard parity
+  // (remediation assertTaskInTenant): SuperAdmin bypasses, all others 403.
+  const pinDevices: string[] = [];
+  const pinTenants: string[] = [];
+  const suffix = Math.random().toString(36).slice(2, 8);
+
+  function tenantToken(tenantId: string, extra: any = {}) {
+    return jwt.sign({ scope: "enroll", tenantId, ...extra }, ENROLL_SECRET, { expiresIn: "15m" } as any);
+  }
+
+  async function makeTenantDevice(tag: string) {
+    const tenant = await prisma.tenant.create({ data: { name: `est-pin-${tag}-${suffix}` } });
+    pinTenants.push(tenant.id);
+    // Dashboard-created style: NULL pin — the enroll-token alone is the proof.
+    const dev = await prisma.device.create({
+      data: {
+        tenantId: tenant.id, hostname: `est-pin-${tag}-${suffix}`, os: "Linux",
+        osVersion: "22.04", arch: "x64", criticality: 2, group: "default",
+        certFingerprint: null,
+      },
+    });
+    pinDevices.push(dev.id);
+    return { tenant, deviceId: dev.id };
+  }
+
+  afterAll(async () => {
+    for (const id of pinDevices) await cleanupDevice(id);
+    for (const id of pinTenants) { try { await prisma.tenant.delete({ where: { id } }); } catch {} }
+  });
+
+  it("tenant-A token + tenant-B device -> 403 with no certFingerprint rotation", async () => {
+    const { deviceId: foreignId } = await makeTenantDevice("b");
+    const before: any = await prisma.device.findUnique({ where: { id: foreignId } });
+    expect(before?.certFingerprint).toBeNull();
+    // enrollJwt() is tenant-scoped to the default tenant; the device lives in
+    // a freshly-created foreign tenant -> must 403, row untouched.
+    const r = await postEst(makeCsr(foreignId), { token: enrollJwt(), device: foreignId, fp: null });
+    expect(r.status).toBe(403);
+    expect(String(r.body.code || "")).toMatch(/TENANT/i);
+    const after: any = await prisma.device.findUnique({ where: { id: foreignId } });
+    expect(after?.certFingerprint).toBeNull();
+  }, 30000);
+
+  it("cross-tenant guard fires BEFORE CSR validation (garbage CSR still 403, not 400)", async () => {
+    const { deviceId: foreignId } = await makeTenantDevice("b2");
+    const r = await postEst("not-a-real-csr", { token: enrollJwt(), device: foreignId, fp: null });
+    expect(r.status).toBe(403);
+  }, 30000);
+
+  it("SuperAdmin enroll token bypasses the guard cross-tenant (sibling parity)", async () => {
+    const { deviceId: foreignId } = await makeTenantDevice("b3");
+    const sa = tenantToken("t_default", { role: "SuperAdmin" });
+    const r = await postEst(makeCsr(foreignId), { token: sa, device: foreignId, fp: null });
+    expect(r.status).toBe(200);
+    expect(typeof r.body.deviceCert).toBe("string");
+    expect(r.body.deviceCert).toContain("BEGIN CERTIFICATE");
+  }, 60000);
+
+  it("same-tenant (non-default) token + device -> 200, unaffected", async () => {
+    const { tenant, deviceId: ownId } = await makeTenantDevice("a");
+    const r = await postEst(makeCsr(ownId), { token: tenantToken(tenant.id), device: ownId, fp: null });
+    expect(r.status).toBe(200);
+    expect(typeof r.body.deviceCert).toBe("string");
+  }, 60000);
+});

@@ -66,10 +66,13 @@ async function estIpGuard(req: any, res: any, next: any) {
 }
 
 /** Same token contract as /enroll: HS256 enroll secret, scope=enroll. */
-function verifyEnrollToken(token: string): { tenantId: string } {
+function verifyEnrollToken(token: string): { tenantId: string; role?: string } {
   const payload: any = jwt.verify(token, getEnrollSecret(), { algorithms: ['HS256'] });
   if (payload.scope !== 'enroll') throw Object.assign(new Error('Invalid enroll token scope'), { status: 401 });
-  return { tenantId: payload.tenantId || 't_default' };
+  return {
+    tenantId: payload.tenantId || 't_default',
+    ...(typeof payload.role === 'string' && payload.role ? { role: payload.role } : {}),
+  };
 }
 
 export interface ValidatedCsr {
@@ -161,8 +164,11 @@ estRouter.post('/simpleenroll', estIpGuard, async (req: any, res: any) => {
       (h.startsWith('Bearer ') ? h.slice(7) : '');
     if (!token) return res.status(401).json({ error: 'Invalid or expired enrollToken', code: 'EST_UNAUTHORIZED' });
     let tokenTenant = 't_default';
+    let tokenRole = '';
     try {
-      tokenTenant = verifyEnrollToken(token).tenantId;
+      const verified = verifyEnrollToken(token);
+      tokenTenant = verified.tenantId;
+      tokenRole = verified.role || '';
     } catch {
       return res.status(401).json({ error: 'Invalid or expired enrollToken', code: 'EST_UNAUTHORIZED' });
     }
@@ -185,6 +191,28 @@ estRouter.post('/simpleenroll', estIpGuard, async (req: any, res: any) => {
       select: { id: true, tenantId: true, certFingerprint: true },
     });
     if (!dev) return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
+    // Tenant pinning (HOLD fix): the enroll token is tenant-scoped — it may
+    // only rotate a device in its own tenant. Resolve the raw token tenant
+    // exactly like /enroll (t_default -> platform `default` tenant; any other
+    // id must already exist), then 403 on mismatch BEFORE any CSR validation
+    // / fingerprint comparison / issuance, so a tenant-A token can neither
+    // take over nor pin-DoS a tenant-B device. Sibling-guard parity
+    // (remediation assertTaskInTenant): SuperAdmin bypasses.
+    if (tokenRole !== 'SuperAdmin') {
+      let tokenTenantId = tokenTenant;
+      try {
+        const wantName = tokenTenant === 't_default' ? 'default' : tokenTenant;
+        const tenantRow = await prisma.tenant.findFirst({ where: { OR: [{ id: tokenTenant }, { name: wantName }] } });
+        if (tenantRow) tokenTenantId = tenantRow.id;
+        else if (tokenTenant === 't_default') {
+          const dflt = await prisma.tenant.findFirst({ where: { name: 'default' } });
+          if (dflt) tokenTenantId = dflt.id;
+        }
+      } catch {}
+      if (String(dev.tenantId) !== String(tokenTenantId)) {
+        return res.status(403).json({ error: 'Enroll token tenant does not match device tenant', code: 'EST_TENANT_MISMATCH' });
+      }
+    }
     let validated: ValidatedCsr;
     try {
       validated = validateEstCsr(csrInput, deviceId);
