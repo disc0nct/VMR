@@ -3,14 +3,14 @@ import { useEffect, useState, useCallback } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Shell, PageHeader, Content } from "../components/shell";
-import { Alert, Button, Card, Chip, ScrollShadow, Skeleton, Spinner, Table, Tooltip } from "@heroui/react";
-import { EmptyState, Meter, RefreshButton, Segments, riskColor, Button as UiButton } from "../components/ui";
+import { Button, Card, Chip, ScrollShadow, Skeleton, Spinner, Table, Tooltip } from "@heroui/react";
+import { EmptyState, ErrorState, Meter, RefreshButton, Segments, riskColor } from "../components/ui";
 import { RiskBurndown, KevCountdown, RemediationKanban, EvidenceDiff, SeverityMix, OsMix, EolPosture } from "../components/widgets";
 import { EnrollWizard } from "../components/enroll-wizard";
-import { humanAction, humanStatus, timeAgo, prettyOs } from "../components/format";
-import { useAuth, authHeaders } from "../components/auth";
+import { humanAction, humanStatus, statusChipColor, timeAgo, prettyOs } from "../components/format";
+import { useAuth } from "../components/auth";
 import { Check, ChevronLeft, ChevronRight, Plus, RotateCcw, Settings2, Wrench, X } from "lucide-react";
-import { API } from "../components/api";
+import { fetchApi } from "../components/api";
 import { pkgCell, derivePackageForAction } from "../lib/finding-package";
 
 // Trial toolchain note: @heroui/react 3.2.4 derives Button/Table prop types
@@ -102,20 +102,6 @@ function DeviceStatusStrip({ devices, loading }: { devices: any[]; loading: bool
   );
 }
 
-function ErrorState({ message, onRetry }: { message: string; onRetry: () => void }) {
-  // Shared ui Button (variant secondary = HeroUI outline): no raw HeroUI
-  // Button bypass on this page (fix #22).
-  return (
-    <Alert status="danger" className="flex-col items-center gap-2 py-5 text-center">
-      <Alert.Indicator />
-      <Alert.Content className="flex flex-col items-center text-center">
-        <Alert.Description className="mono text-xs">{message}</Alert.Description>
-        <div className="pt-2"><UiButton variant="secondary" onPress={onRetry}><RotateCcw size={14} className="shrink-0" />Retry</UiButton></div>
-      </Alert.Content>
-    </Alert>
-  );
-}
-
 export default function Dashboard() {
   const auth = useAuth();
   const router = useRouter();
@@ -140,33 +126,43 @@ export default function Dashboard() {
     if (auth.loaded && !auth.user) router.replace("/login?next=%2F");
   }, [auth.loaded, auth.user, router]);
 
-  const loadAll = useCallback((_manual?: boolean) => {
+  const loadAll = useCallback((signal?: AbortSignal) => {
     if (auth.loaded && !auth.user) return;
     setLoadError("");
     let done = 0;
-    const finish = () => { done++; if (done >= 5) setLoading(false); };
-    const markFail = () => setLoadError("Failed to load dashboard data. Check the API and retry.");
-    const H = authHeaders();
-    fetch(`${API}/reports/summary`, { headers: H }).then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); }).then(setSummary).catch(markFail).finally(finish);
-    fetch(`${API}/reports/trends`, { headers: H }).then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); }).then(setTrends).catch(markFail).finally(finish);
-    fetch(`${API}/findings`, { headers: H }).then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); }).then(d => setFindings(d.findings || [])).catch(markFail).finally(finish);
-    fetch(`${API}/remediations`, { headers: H }).then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); }).then(d => setTasks(d.tasks || [])).catch(markFail).finally(finish);
-    fetch(`${API}/devices`, { headers: H }).then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); }).then(d => setDevices(d.devices || [])).catch(markFail).finally(finish);
+    const finish = () => { done++; if (done >= 5 && !signal?.aborted) setLoading(false); };
+    const markFail = (e: any) => { if (signal?.aborted || e?.name === "AbortError") return; setLoadError("Failed to load dashboard data. Check the API and retry."); };
+    const opt = signal ? { signal } : undefined;
+    fetchApi("/reports/summary", opt).then(d => { if (!signal?.aborted) setSummary(d); }).catch(markFail).finally(finish);
+    fetchApi("/reports/trends", opt).then(d => { if (!signal?.aborted) setTrends(d); }).catch(markFail).finally(finish);
+    fetchApi("/findings", opt).then(d => { if (!signal?.aborted) setFindings(d.findings || []); }).catch(markFail).finally(finish);
+    fetchApi("/remediations", opt).then(d => { if (!signal?.aborted) setTasks(d.tasks || []); }).catch(markFail).finally(finish);
+    fetchApi("/devices", opt).then(d => { if (!signal?.aborted) setDevices(d.devices || []); }).catch(markFail).finally(finish);
   }, [auth.loaded, auth.user]);
 
+  // AbortController + sig.aborted (posture-page pattern): unmount aborts the
+  // five in-flight loads so none settles state on a dead component; the 30s
+  // poller reuses loadAll without a signal (each tick is fire-and-forget).
   useEffect(() => {
     if (!auth.loaded) return;
     if (!auth.user) return;
-    loadAll();
-    const iv = setInterval(loadAll, 30000);
-    return () => clearInterval(iv);
+    const ctrl = new AbortController();
+    const sig = ctrl.signal;
+    loadAll(sig);
+    const iv = setInterval(() => loadAll(), 30000);
+    return () => { ctrl.abort(); clearInterval(iv); };
   }, [auth.loaded, auth.user, loadAll]);
 
   // Fetch evidence diff for first finding once findings loaded
   useEffect(() => {
     if (findings.length && !evidence) {
       const f = findings[0];
-      fetch(`${API}/reports/evidence/${f.deviceId}/${f.id}/diff`, { headers: authHeaders() }).then(r => r.json()).then(d => setEvidence(d.evidence || null)).catch(() => { setEvidence(null); });
+      const ctrl = new AbortController();
+      const sig = ctrl.signal;
+      fetchApi(`/reports/evidence/${f.deviceId}/${f.id}/diff`, { signal: sig })
+        .then(d => { if (!sig.aborted) setEvidence(d.evidence || null); })
+        .catch((e: any) => { if (!sig.aborted && e?.name !== "AbortError") setEvidence(null); });
+      return () => ctrl.abort();
     }
   }, [findings, evidence]);
 
@@ -174,23 +170,20 @@ export default function Dashboard() {
     if (remPendingId) return;
     setRemPendingId(f.id);
     try {
-      const t = localStorage.getItem("vmr_token");
       const isKb = f.vulnerability?.fixedVersion?.startsWith("KB");
       const idemKey = (typeof crypto !== "undefined" && "randomUUID" in crypto)
         ? crypto.randomUUID()
         : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-      const res = await fetch(`${API}/remediations`, {
+      const j = await fetchApi("/remediations", {
         method: "POST",
-        headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}), "Idempotency-Key": idemKey },
-        body: JSON.stringify({
+        headers: { "Idempotency-Key": idemKey },
+        json: {
           deviceId: f.deviceId, findingId: f.id,
           action: isKb ? "patch_install" : "pkg_update",
           params: { pkg: derivePackageForAction(f.evidenceJson) || f.vulnerability?.cveId, targetVersion: f.vulnerability?.fixedVersion || "latest", cve: f.vulnerability?.cveId },
-        }),
+        },
       });
-      const j = await res.json().catch(() => ({}));
-      if (!res.ok) setRemMsg(`Failed: ${typeof j.error === "string" ? j.error : JSON.stringify(j.error || res.status).slice(0, 120)}`);
-      else { setRemMsg(`Task ${j.task?.id ?? ""} created (${(j.task?.status || "").replace(/_/g, " ")}) — approve it in the Remediations queue`); loadAll(); }
+      setRemMsg(`Task ${j.task?.id ?? ""} created (${(j.task?.status || "").replace(/_/g, " ")}) — approve it in the Remediations queue`); loadAll();
     } catch (e: any) {
       setRemMsg(`Failed: ${String(e?.message || e).slice(0, 120)}`);
     } finally {
@@ -275,7 +268,7 @@ export default function Dashboard() {
                             : f.riskScore >= 80
                               ? <Chip color="warning" size="sm" variant="soft">HIGH</Chip>
                               : <Chip color="default" size="sm" variant="soft">{f.riskScore >= 50 ? "MED" : "LOW"}</Chip>;
-                          const statusColor = (f.status === "verified" || f.status === "verified_fixed") ? "success" : f.status === "failed" ? "danger" : "default";
+                          const statusColor = statusChipColor(f.status);
                           const riskClass = f.riskScore >= 90 ? "text-danger" : f.riskScore >= 70 ? "text-warning" : "text-text-muted";
                           return (
                             <HTable.Row key={f.id}>
@@ -364,7 +357,7 @@ export default function Dashboard() {
                       <div className="mono text-text-primary truncate" title={t.action}>{humanAction(t.action || "")}</div>
                       <div className="text-2xs text-text-muted" title={t.status}>{hostById[t.deviceId] || (t.deviceId && t.deviceId.slice(-8)) || "—"} · {humanStatus(t.status || "")}{(t.createdAt || t.updatedAt) ? ` · ${timeAgo(t.updatedAt || t.createdAt)}` : ""}</div>
                     </div>
-                    <Chip color={t.status === "verified" ? "success" : t.status === "failed" ? "danger" : t.status === "verify_failed" ? "danger" : t.status === "pending_approval" ? "warning" : "default"} size="sm" variant="soft">{humanStatus(t.status || "")}</Chip>
+                    <Chip color={statusChipColor(t.status)} size="sm" variant="soft">{humanStatus(t.status || "")}</Chip>
                   </div>
                 ))}
               </div>
@@ -474,7 +467,7 @@ export default function Dashboard() {
       <PageHeader title="Dashboard" subtitle="Security posture overview — what's exposed, what's next, prove it's fixed"
         actions={
           <div className="flex items-center gap-2">
-            <RefreshButton onClick={() => loadAll(true)} />
+            <RefreshButton onClick={() => loadAll()} />
             <HButton variant="outline" size="sm" onPress={() => setCustomize(c => !c)}>{customize ? <><Check size={14} className="shrink-0" />Done</> : <><Settings2 size={14} className="shrink-0" />Customize</>}</HButton>
           </div>
         } />

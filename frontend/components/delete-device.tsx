@@ -3,7 +3,7 @@ import { useState } from "react";
 import { Check, Trash2 } from "lucide-react";
 import { AlertDialog, Tooltip } from "@heroui/react";
 import { Button } from "./ui";
-import { API, authHeaders } from "./api";
+import { fetchApi } from "./api";
 
 
 /**
@@ -35,20 +35,14 @@ export function DeleteDeviceButton({
     setBusy(true);
     setMsg("");
     try {
-      const res = await fetch(`${API}/devices/${encodeURIComponent(deviceId)}${force ? "?force=true" : ""}`, {
+      const j = await fetchApi(`/devices/${encodeURIComponent(deviceId)}${force ? "?force=true" : ""}`, {
         method: "DELETE",
-        headers: authHeaders(),
       });
-      const j = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        setMsg(j.error || `Delete failed (${res.status})`);
-      } else {
-        setDone({ status: j.status, taskId: j.taskId });
-        onDeleted?.({ status: j.status, taskId: j.taskId });
-        if (j.status === "deleted") setOpen(false);
-      }
-    } catch {
-      setMsg("Network error");
+      setDone({ status: j.status, taskId: j.taskId });
+      onDeleted?.({ status: j.status, taskId: j.taskId });
+      if (j.status === "deleted") setOpen(false);
+    } catch (e: any) {
+      setMsg(e?.status ? (e.message || `Delete failed (${e.status})`) : "Network error");
     }
     setBusy(false);
   }

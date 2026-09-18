@@ -2,31 +2,18 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, Suspense } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { Alert, Chip, Label, SearchField, Table, Tooltip } from "@heroui/react";
+import { Chip, Label, SearchField, Table, Tooltip } from "@heroui/react";
 import type { SortDescriptor } from "@heroui/react";
 import { prettyOs, parseDevicesParams } from "../../components/format";
 import { Shell, PageHeader, Content } from "../../components/shell";
-import { Card, Skeleton, EmptyState, Button, RefreshButton } from "../../components/ui";
+import { Card, Skeleton, EmptyState, Button, ErrorState, RefreshButton } from "../../components/ui";
 
 import { Pager } from "../../components/pager";
 import { EnrollWizard } from "../../components/enroll-wizard";
 import { DeleteDeviceButton } from "../../components/delete-device";
 import { useRole } from "../../components/rbac";
 import { UserPlus, X } from "lucide-react";
-import { API } from "../../components/api";
-
-
-function ErrorState({ message, onRetry }: { message: string; onRetry: () => void }) {
-  return (
-    <Alert status="danger" className="flex-col items-center gap-2 py-5 text-center">
-      <Alert.Indicator />
-      <Alert.Content className="flex flex-col items-center text-center">
-        <Alert.Description className="mono text-xs">{message}</Alert.Description>
-        <div className="pt-2"><Button variant="secondary" onClick={onRetry}>Retry</Button></div>
-      </Alert.Content>
-    </Alert>
-  );
-}
+import { fetchApi } from "../../components/api";
 
 function normalizeTier(raw: string): string {
   const v = raw.trim().toUpperCase();
@@ -203,13 +190,11 @@ export default function DevicesPage() {
   function refresh(manual = false) {
     setLoadError("");
     if (manual) setRefreshing(true);
-    const t = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
     // Server paging params (scans-page pattern): q + limit/offset. The
     // devices endpoint currently ignores limit/offset and returns the full
-    // q-filtered list + `total` (no devices helper in components/api.ts to
-    // reuse — raw fetch like the other pages), so the table below filters,
-    // sorts, and slices CLIENT-side and page turns do NOT refetch (effect
-    // deps stay [serverQ]).
+    // q-filtered list + `total`, so the table below filters, sorts, and
+    // slices CLIENT-side and page turns do NOT refetch (effect deps stay
+    // [serverQ]).
     // CONTRACT if the backend ever windows this endpoint: this page MUST
     // change with it — refetch on page/pageSize AND drop the client slice
     // (detectable: total > devices.length means rows ARE the page). Until
@@ -218,8 +203,7 @@ export default function DevicesPage() {
     if (serverQ) params.set("q", serverQ);
     params.set("limit", String(pageSize));
     params.set("offset", String((page - 1) * pageSize));
-    fetch(`${API}/devices?${params}`, { headers: t ? { Authorization: `Bearer ${t}` } : {} })
-      .then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
+    fetchApi(`/devices?${params}`)
       .then(d => {
         // Anti-flicker: refetches return the same list in a NEW array
         // (clearing the search, refresh button) - skipping identical data

@@ -1,7 +1,8 @@
 "use client";
 import { useState } from "react";
-import { Check, Copy, RefreshCw, X } from "lucide-react";
+import { Check, Copy, RefreshCw, RotateCcw, X } from "lucide-react";
 import {
+  Alert as HeroAlert,
   Button as HeroButton,
   Card as HeroCard,
   Chip,
@@ -166,6 +167,21 @@ export function Segments({ parts, label }: {
           style={{ width: `${(Math.max(0, p.value) / total) * 100}%`, backgroundColor: p.color }} />
       ))}
     </div>
+  );
+}
+
+/* ── Error State ── the ONE shared error card (HeroUI Alert + retry Button).
+    Pages must import this instead of copying the markup: HeroUI v3 compound
+    components, no Provider; retry uses onPress (RAC pointer + keyboard). */
+export function ErrorState({ message, onRetry }: { message: string; onRetry: () => void }) {
+  return (
+    <HeroAlert status="danger" className="flex-col items-center gap-2 py-5 text-center">
+      <HeroAlert.Indicator />
+      <HeroAlert.Content className="flex flex-col items-center text-center">
+        <HeroAlert.Description className="mono text-xs">{message}</HeroAlert.Description>
+        <div className="pt-2"><HeroButton variant="secondary" size="sm" onPress={onRetry}><RotateCcw size={14} className="shrink-0" />Retry</HeroButton></div>
+      </HeroAlert.Content>
+    </HeroAlert>
   );
 }
 

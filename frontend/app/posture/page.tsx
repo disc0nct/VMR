@@ -13,9 +13,8 @@ import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Button } from "../../components/ui";
 import { Pager } from "../../components/pager";
 import { fmtDateTime, timeAgo } from "../../components/format";
-import { authHeaders } from "../../components/auth";
 import { useRole } from "../../components/rbac";
-import { API } from "../../components/api";
+import { fetchApi, fetchRaw } from "../../components/api";
 
 
 const OPS = ["SuperAdmin", "TenantAdmin", "Analyst", "Operator"];
@@ -143,9 +142,8 @@ export default function PosturePage() {
     const sig = ctrl.signal;
     setLoadError("");
     setRemError("");
-    fetch(`${API}/posture/findings?page=${fetchPage}&pageSize=${fetchSize}`, { headers: authHeaders(), signal: sig })
-      .then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
-          .then((d) => {
+    fetchApi(`/posture/findings?page=${fetchPage}&pageSize=${fetchSize}`, { signal: sig })
+      .then((d) => {
             if (sig.aborted) return;
             setDevices(d.devices || []);
             setSkippedHosts(d.skippedHosts || []);
@@ -158,8 +156,7 @@ export default function PosturePage() {
             }
           })
       .catch((e: any) => { if (sig.aborted || e?.name === "AbortError") return; setLoadError("Failed to load posture data. Check the API and retry."); });
-    fetch(`${API}/posture/remediations`, { headers: authHeaders(), signal: sig })
-      .then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
+    fetchApi(`/posture/remediations`, { signal: sig })
       .then((d) => { if (sig.aborted) return; setRems(d.remediations || []); setRemError(""); })
       // Keep previous rows on failure - the card stays useful and the
       // Alert below offers a Retry.
@@ -200,9 +197,10 @@ export default function PosturePage() {
   const requestAudit = async (deviceId: string, hostname: string) => {
     setBusy(`audit:${deviceId}`);
     try {
-      const res = await fetch(`${API}/posture/devices/${deviceId}/audit-request`, {
+      // fetchRaw: conflict responses carry extra fields serverMsg() reads.
+      const res = await fetchRaw(`/posture/devices/${deviceId}/audit-request`, {
         method: "POST",
-        headers: { "Content-Type": "application/json", ...authHeaders() },
+        headers: { "Content-Type": "application/json" },
         body: "{}",
       });
       const j = await res.json().catch(() => ({}));
@@ -221,9 +219,9 @@ export default function PosturePage() {
   const proposeRemediation = async (deviceId: string, checkId: string) => {
     setBusy(`rem:${deviceId}:${checkId}`);
     try {
-      const res = await fetch(`${API}/posture/devices/${deviceId}/remediations`, {
+      const res = await fetchRaw(`/posture/devices/${deviceId}/remediations`, {
         method: "POST",
-        headers: { "Content-Type": "application/json", ...authHeaders() },
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ checkId }),
       });
       const j = await res.json().catch(() => ({}));
@@ -243,9 +241,9 @@ export default function PosturePage() {
   const approve = async (remId: string) => {
     setBusy(`appr:${remId}`);
     try {
-      const res = await fetch(`${API}/posture/remediations/${remId}/approve`, {
+      const res = await fetchRaw(`/posture/remediations/${remId}/approve`, {
         method: "POST",
-        headers: { "Content-Type": "application/json", ...authHeaders() },
+        headers: { "Content-Type": "application/json" },
         body: "{}",
       });
       const j = await res.json().catch(() => ({}));
@@ -265,9 +263,9 @@ export default function PosturePage() {
   const reject = async (remId: string) => {
     setBusy(`rej:${remId}`);
     try {
-      const res = await fetch(`${API}/posture/remediations/${remId}/reject`, {
+      const res = await fetchRaw(`/posture/remediations/${remId}/reject`, {
         method: "POST",
-        headers: { "Content-Type": "application/json", ...authHeaders() },
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ reason: "Rejected by operator from the Posture page" }),
       });
       if (!res.ok) {

@@ -1,14 +1,13 @@
 "use client";
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { RotateCcw } from "lucide-react";
 import { Shell, PageHeader, Content } from "../../components/shell";
-import { Card, Button, EmptyState, RefreshButton } from "../../components/ui";
+import { Card, EmptyState, ErrorState, RefreshButton } from "../../components/ui";
 import { Pager } from "../../components/pager";
 import { humanStatus } from "../../components/format";
-import { Alert, Chip, ScrollShadow, Skeleton, Table } from "@heroui/react";
+import { Chip, ScrollShadow, Skeleton, Table } from "@heroui/react";
 import type { SortDescriptor } from "@heroui/react";
-import { API } from "../../components/api";
+import { fetchApi } from "../../components/api";
 
 
 // Persisted column widths (localStorage, per table). Loaded once at mount,
@@ -75,14 +74,10 @@ export default function ScansPage() {
     if (manual) setRefreshing(true);
     setScansLoading(true);
     setScansError("");
-    const t = localStorage.getItem("vmr_token");
     // GET /scans -> { scans, total, limit, offset }: one server window per UI
     // page — no client-side truncation and no silent cap.
     const params = new URLSearchParams({ limit: String(targetPageSize), offset: String((targetPage - 1) * targetPageSize) });
-    fetch(`${API}/scans?${params}`, { headers: t ? { Authorization: `Bearer ${t}` } : {} }).then(r => {
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      return r.json();
-    }).then(d => {
+    fetchApi(`/scans?${params}`).then(d => {
       const list = d.scans || d.logs || [];
       const serverTotal = typeof d.total === "number" ? d.total : Array.isArray(list) ? list.length : 0;
       setScans(Array.isArray(list) ? list : []);
@@ -94,8 +89,7 @@ export default function ScansPage() {
   }
 
   function loadDevices() {
-    const t = localStorage.getItem("vmr_token");
-    fetch(`${API}/devices`, { headers: t ? { Authorization: `Bearer ${t}` } : {} }).then(r => r.json()).then(d => {
+    fetchApi("/devices").then(d => {
       const list = d.devices || [];
       const map: Record<string, string> = {};
       if (Array.isArray(list)) {
@@ -143,13 +137,7 @@ export default function ScansPage() {
           {scansLoading ? <div className="p-4 space-y-2">{[...Array(3)].map((_, i) => <Skeleton key={i} />)}</div>
           : scansError ? (
             <div className="p-4">
-              <Alert status="danger">
-                <Alert.Indicator />
-                <Alert.Content>
-                  <Alert.Description className="text-xs">{scansError}</Alert.Description>
-                  <div className="pt-1"><Button variant="secondary" onPress={() => loadScans(page, pageSize)}><RotateCcw size={14} className="shrink-0" />Retry</Button></div>
-                </Alert.Content>
-              </Alert>
+              <ErrorState message={scansError} onRetry={() => loadScans(page, pageSize)} />
             </div>
           )
           : scans.length === 0 ? <EmptyState title="No scans yet" description="Scan history appears here after agents complete their first scan cycle." />

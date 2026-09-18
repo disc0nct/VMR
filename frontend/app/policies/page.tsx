@@ -22,7 +22,7 @@ import {
   Tooltip,
 } from "@heroui/react";
 import type { SortDescriptor } from "@heroui/react";
-import { API } from "../../components/api";
+import { fetchApi } from "../../components/api";
 
 
 // Persisted column widths (localStorage, per table). Loaded once at mount,
@@ -99,11 +99,7 @@ export default function PoliciesPage() {
     setPoliciesLoading(true);
     setPoliciesError("");
     // r.ok check: a 401/500 body must not resolve as an empty policy list.
-    // Conditional-spread auth header: GET /policies is auth-gated server-side
-    // (PUBLIC_READ defaults closed) — without it every load 401s.
-    const t = localStorage.getItem("vmr_token");
-    fetch(`${API}/policies`, { headers: t ? { Authorization: `Bearer ${t}` } : {} })
-      .then(r => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); })
+    fetchApi("/policies")
       .then(d => setPolicies(d.policies || []))
       .catch(() => setPoliciesError("Failed to load policies — check the API and retry."))
       .finally(() => setPoliciesLoading(false));
@@ -152,26 +148,26 @@ export default function PoliciesPage() {
     e.preventDefault(); setMsg("");
     if (!canCreate) { setMsg("Requires Operator"); return; }
     let cfg; try { cfg = JSON.parse(config); } catch { setMsg("Invalid JSON"); return; }
+    // try/catch/finally (users-page pattern): a rejected fetch must surface
+    // as a message, never brick the form with creating stuck on.
     setCreating(true);
-    const t = localStorage.getItem("vmr_token");
-    const r = await fetch(`${API}/policies`, { method: "POST", headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) }, body: JSON.stringify({ type, name, configJson: cfg }) });
-    const j = await r.json();
-    if (r.ok) { setMsg(`Created ${j.policy.name}`); setName(""); load(); } else setMsg(`Failed: ${JSON.stringify(j.error).slice(0, 100)}`);
-    setCreating(false);
+    try {
+      const j = await fetchApi("/policies", { method: "POST", json: { type, name, configJson: cfg } });
+      setMsg(`Created ${j.policy.name}`); setName(""); load();
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message.slice(0, 100) : "Network error — cannot reach API");
+    } finally {
+      setCreating(false);
+    }
   }
   async function toggle(p: any) {
     if (!canCreate) { setMsg(`Requires Operator role to toggle policies — you are ${roleLabel}`); return; }
-    const t = localStorage.getItem("vmr_token");
-    let r: Response | null = null;
     try {
-      r = await fetch(`${API}/policies/${p.id}`, { method: "PATCH", headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) }, body: JSON.stringify({ enabled: !p.enabled }) });
-    } catch { r = null; }
-    if (!r) { setMsg("Network error — cannot reach API"); return; }
-    if (r.ok) load();
-    else {
-      let detail = "";
-      try { const j = await r.json(); detail = typeof j.error === "string" ? j.error : JSON.stringify(j.error).slice(0, 100); } catch {}
-      setMsg(`Toggle failed (${r.status})${detail ? `: ${detail}` : ""}`);
+      await fetchApi(`/policies/${p.id}`, { method: "PATCH", json: { enabled: !p.enabled } });
+      load();
+    } catch (err: any) {
+      if (err?.status) setMsg(`Toggle failed (${err.status})${err.message ? `: ${String(err.message).slice(0, 100)}` : ""}`);
+      else setMsg("Network error — cannot reach API");
     }
   }
   async function confirmDelete() {
@@ -179,19 +175,15 @@ export default function PoliciesPage() {
     if (!canDelete) { setMsg(`Requires SuperAdmin role to delete policies — you are ${roleLabel}`); setPendingDelete(null); return; }
     const { id, name } = pendingDelete;
     setDeleting(true);
-    const t = localStorage.getItem("vmr_token");
-    let r: Response | null = null;
     try {
-      r = await fetch(`${API}/policies/${id}`, { method: "DELETE", headers: t ? { Authorization: `Bearer ${t}` } : {} });
-    } catch { r = null; }
-    setDeleting(false);
-    setPendingDelete(null);
-    if (!r) { setMsg("Network error — cannot reach API"); return; }
-    if (r.ok) { setMsg(`Deleted "${name}"`); load(); }
-    else {
-      let detail = "";
-      try { const j = await r.json(); detail = typeof j.error === "string" ? j.error : JSON.stringify(j.error).slice(0, 100); } catch {}
-      setMsg(`Delete failed (${r.status})${detail ? `: ${detail}` : ""}`);
+      await fetchApi(`/policies/${id}`, { method: "DELETE" });
+      setMsg(`Deleted "${name}"`); load();
+    } catch (err: any) {
+      if (err?.status) setMsg(`Delete failed (${err.status})${err.message ? `: ${String(err.message).slice(0, 100)}` : ""}`);
+      else setMsg("Network error — cannot reach API");
+    } finally {
+      setDeleting(false);
+      setPendingDelete(null);
     }
   }
 

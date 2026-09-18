@@ -62,14 +62,52 @@ export function humanStatus(s: string): string {
   return titleCase(String(s).replace(/_/g, " "));
 }
 
+/** Chip color for ANY finding/task status — the single shared status→color
+ * map (finding + remediation lifecycles). Pages must import this instead of
+ * restating status cascades inline. Unknown statuses fall to "default", never
+ * blank. "accent" is a first-class HeroUI v3 Chip color (brand --accent). */
+export type StatusChipColor = "success" | "danger" | "warning" | "accent" | "default";
+const STATUS_CHIP_COLORS: Record<string, StatusChipColor> = {
+  verified: "success",
+  verified_fixed: "success",
+  success: "success",
+  failed: "danger",
+  verify_failed: "danger",
+  rejected: "danger",
+  pending_approval: "warning",
+  remediation_approved: "warning",
+  in_progress: "warning",
+  open: "warning",
+  triaged: "default",
+  scheduled: "accent",
+  dispatched: "accent",
+  executing: "accent",
+  dismissed: "default",
+  false_positive: "default",
+  risk_accepted: "default",
+  rolled_back: "default",
+};
+export function statusChipColor(s: string): StatusChipColor {
+  return STATUS_CHIP_COLORS[String(s)] ?? "default";
+}
+
 /** Chip color for FINDING statuses (shared by findings table, detail, device page). */
 export function findingChipColor(s: string): "success" | "danger" | "warning" | "default" {
-  switch (String(s)) {
-    case "verified": case "verified_fixed": return "success";
-    case "failed": return "danger";
-    case "remediation_approved": case "in_progress": return "warning";
-    default: return "default"; // open/triaged/dismissed/false_positive/risk_accepted
-  }
+  // Alias over the shared map: finding statuses never produce "accent"
+  // (scheduled/dispatched/executing are task-only), so the narrow contract
+  // holds. NOTE: open renders "warning" here (same as the device page) — the
+  // old findings-table-only "default" for open is retired by this collapse.
+  const c = statusChipColor(s);
+  return c === "accent" ? "default" : c;
+}
+
+/** SLA cell: "—" for missing/unparseable input, locale date otherwise. Never
+ * render `new Date(nullable)` — null becomes the 1970 epoch (a fake OVERDUE). */
+export function slaDueLabel(v: string | null | undefined): string {
+  if (v == null || v === "") return "—";
+  const d = new Date(v);
+  if (Number.isNaN(d.getTime())) return "—";
+  return d.toLocaleDateString();
 }
 
 /** "remediation.approved" → "Remediation approved" (generic: . and _ become spaces). */

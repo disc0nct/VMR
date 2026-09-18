@@ -2,12 +2,12 @@
 import { useCallback, useEffect, useMemo, useState, Suspense } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { Download, FilePlus2, RotateCcw } from "lucide-react";
-import { Alert, Chip, ListBox, Select, Skeleton, Table, Tooltip } from "@heroui/react";
+import { Download, FilePlus2 } from "lucide-react";
+import { Chip, ListBox, Select, Skeleton, Table, Tooltip } from "@heroui/react";
 import type { SortDescriptor } from "@heroui/react";
 import { Shell, PageHeader, Content } from "../../components/shell";
-import { Button, Card, EmptyState, Meter, Stat, RefreshButton } from "../../components/ui";
-import { useAuth, authHeaders } from "../../components/auth";
+import { Button, Card, EmptyState, ErrorState, Meter, Stat, RefreshButton } from "../../components/ui";
+import { useAuth } from "../../components/auth";
 import { useRole } from "../../components/rbac";
 import { timeAgo, prettyOs } from "../../components/format";
 import {
@@ -18,7 +18,7 @@ import {
   exceptionStateLabel,
   eolDateFromDaysSince,
 } from "../../components/eol-exception-modal";
-import { API } from "../../components/api";
+import { fetchApi } from "../../components/api";
 
 
 // Default inventory scope: hosts past or near end of life. ?state= can narrow
@@ -43,18 +43,6 @@ function QueryReader({ onParams }: { onParams: (p: URLSearchParams) => void }) {
   const sp = useSearchParams();
   useEffect(() => { onParams(sp); }, [sp, onParams]);
   return null;
-}
-
-function ErrorState({ message, onRetry }: { message: string; onRetry: () => void }) {
-  return (
-    <Alert status="danger" className="flex-col items-center gap-2 py-5 text-center">
-      <Alert.Indicator />
-      <Alert.Content className="flex flex-col items-center text-center">
-        <Alert.Description className="mono text-xs">{message}</Alert.Description>
-        <div className="pt-2"><Button variant="secondary" onPress={onRetry}><RotateCcw size={14} className="shrink-0" />Retry</Button></div>
-      </Alert.Content>
-    </Alert>
-  );
 }
 
 // Persisted column widths (localStorage, per table). Loaded once at mount,
@@ -151,17 +139,16 @@ export default function EolPage() {
     let done = 0;
     const finish = () => { done++; if (done >= 7) { setLoading(false); setRefreshing(false); } };
     const markFail = () => setLoadError("Failed to load lifecycle data. Check the API and retry.");
-    const H = authHeaders();
     // Exceptions 403 for Auditor/Viewer (backend: Analyst+ read) — auxiliary
     // data, so its failure clears the strip silently instead of failing the page.
-    fetch(`${API}/lifecycle/summary`, { headers: H }).then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); }).then(setSummary).catch(markFail).finally(finish);
-    fetch(`${API}/devices`, { headers: H }).then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); }).then(d => setDevices(d.devices || [])).catch(markFail).finally(finish);
-    fetch(`${API}/lifecycle/horizons?within=90`, { headers: H }).then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); }).then(d => setHorizons(s => ({ ...s, d90: Array.isArray(d) ? d : [] }))).catch(markFail).finally(finish);
-    fetch(`${API}/lifecycle/horizons?within=180`, { headers: H }).then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); }).then(d => setHorizons(s => ({ ...s, d180: Array.isArray(d) ? d : [] }))).catch(markFail).finally(finish);
-    fetch(`${API}/lifecycle/horizons?within=365`, { headers: H }).then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); }).then(d => setHorizons(s => ({ ...s, d365: Array.isArray(d) ? d : [] }))).catch(markFail).finally(finish);
-    fetch(`${API}/lifecycle/exceptions`, { headers: H }).then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); }).then(d => setExceptions(d.exceptions || [])).catch(() => setExceptions([])).finally(finish);
+    fetchApi("/lifecycle/summary").then(setSummary).catch(markFail).finally(finish);
+    fetchApi("/devices").then(d => setDevices(d.devices || [])).catch(markFail).finally(finish);
+    fetchApi("/lifecycle/horizons?within=90").then(d => setHorizons(s => ({ ...s, d90: Array.isArray(d) ? d : [] }))).catch(markFail).finally(finish);
+    fetchApi("/lifecycle/horizons?within=180").then(d => setHorizons(s => ({ ...s, d180: Array.isArray(d) ? d : [] }))).catch(markFail).finally(finish);
+    fetchApi("/lifecycle/horizons?within=365").then(d => setHorizons(s => ({ ...s, d365: Array.isArray(d) ? d : [] }))).catch(markFail).finally(finish);
+    fetchApi("/lifecycle/exceptions").then(d => setExceptions(d.exceptions || [])).catch(() => setExceptions([])).finally(finish);
     // Feed freshness is auxiliary: a 503 (DB down) clears the strip silently.
-    fetch(`${API}/lifecycle/feed`, { headers: H }).then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); }).then(setFeed).catch(() => setFeed(null)).finally(finish);
+    fetchApi("/lifecycle/feed").then(setFeed).catch(() => setFeed(null)).finally(finish);
   }, [auth.loaded, auth.user]);
 
   useEffect(() => {
@@ -241,30 +228,27 @@ export default function EolPage() {
   async function handleApprove(exc: any) {
     if (approvePendingId) return;
     setApprovePendingId(exc.id);
-    const t = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
     try {
-      const res = await fetch(`${API}/lifecycle/exceptions/${exc.id}/approve`, {
+      const j = await fetchApi(`/lifecycle/exceptions/${exc.id}/approve`, {
         method: "POST",
-        headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) },
+        json: {},
       });
-      const j = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        if (res.status === 403 && String(j.error || "").includes("quorum")) {
-          showToast("A second approver must confirm this exception — the person who recorded it cannot approve it alone.");
-        } else if (res.status === 409) {
-          showToast("Failed: this exception has expired — request a new one for the device.");
-        } else {
-          showToast(`Failed: ${typeof j.error === "string" ? j.error : JSON.stringify(j.error || res.status).slice(0, 120)}`);
-        }
-      } else {
-        const host = hostById[exc.deviceId] || exc.deviceId;
-        showToast(j.exception?.active
-          ? `Exception for ${host} approved — it is now active and covers the device.`
-          : `Exception for ${host} approved — recorded, still waiting on quorum.`);
-        loadAll();
-      }
+      const host = hostById[exc.deviceId] || exc.deviceId;
+      showToast(j.exception?.active
+        ? `Exception for ${host} approved — it is now active and covers the device.`
+        : `Exception for ${host} approved — recorded, still waiting on quorum.`);
+      loadAll();
     } catch (e: any) {
-      showToast(`Failed: ${String(e?.message || e).slice(0, 120)}`);
+      const msg = String(e?.message || "");
+      if (e?.status === 403 && msg.includes("quorum")) {
+        showToast("A second approver must confirm this exception — the person who recorded it cannot approve it alone.");
+      } else if (e?.status === 409) {
+        showToast("Failed: this exception has expired — request a new one for the device.");
+      } else if (e?.status) {
+        showToast(`Failed: ${msg.slice(0, 120)}`);
+      } else {
+        showToast(`Failed: ${String(e?.message || e).slice(0, 120)}`);
+      }
     } finally {
       setApprovePendingId(null);
     }
@@ -291,17 +275,14 @@ export default function EolPage() {
     const header = "host,os,osBuild,state,eolDate,daysPastEol,kevCount,exceptionState,exceptionExpiry,owner";
     let kevByDevice: Record<string, number> | null = null;
     try {
-      const res = await fetch(`${API}/findings`, { headers: authHeaders() });
-      if (res.ok) {
-        const j = await res.json();
-        const tally: Record<string, number> = {};
-        for (const f of j.findings || []) {
-          if (f?.vulnerability?.kev !== true) continue;
-          const id = String(f.deviceId ?? "");
-          tally[id] = (tally[id] || 0) + 1;
-        }
-        kevByDevice = tally;
+      const j = await fetchApi("/findings");
+      const tally: Record<string, number> = {};
+      for (const f of j.findings || []) {
+        if (f?.vulnerability?.kev !== true) continue;
+        const id = String(f.deviceId ?? "");
+        tally[id] = (tally[id] || 0) + 1;
       }
+      kevByDevice = tally;
     } catch {}
     const lines = sortedRows.map((d: any) => {
       const exc = activeExcByDevice[d.id];

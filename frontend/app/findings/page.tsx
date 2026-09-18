@@ -3,7 +3,7 @@ import { useEffect, useState, useCallback, useMemo, useRef, Suspense, Fragment, 
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Shell, PageHeader, Content } from "../../components/shell";
-import { EmptyState, RefreshButton } from "../../components/ui";
+import { EmptyState, ErrorState, RefreshButton } from "../../components/ui";
 import { Pager } from "../../components/pager";
 import { EvidenceDiff } from "../../components/evidence-diff";
 import { PopupToast } from "../../components/toast";
@@ -43,7 +43,7 @@ import {
 import type { SortDescriptor } from "@heroui/react";
 import { parseDate } from "@internationalized/date";
 import { ArrowUpCircle, Check, ChevronRight, EyeOff, FileText, Package, RotateCcw, Tag, Wrench, X } from "lucide-react";
-import { API } from "../../components/api";
+import { fetchApi } from "../../components/api";
 import { deriveFindingPackage, derivePackageForAction, pkgCell } from "../../lib/finding-package";
 
 
@@ -170,18 +170,6 @@ function QueryReader({ onParams }: { onParams: (p: URLSearchParams) => void }) {
   return null;
 }
 
-function ErrorState({ message, onRetry }: { message: string; onRetry: () => void }) {
-  return (
-    <Alert status="danger" className="flex-col items-center gap-2 py-5 text-center">
-      <Alert.Indicator />
-      <Alert.Content className="flex flex-col items-center text-center">
-        <Alert.Description className="mono text-xs">{message}</Alert.Description>
-        <div className="pt-2"><Button variant="secondary" size="sm" onPress={onRetry}><RotateCcw size={14} className="shrink-0" />Retry</Button></div>
-      </Alert.Content>
-    </Alert>
-  );
-}
-
 // Page-window helper lives in the shared Pager (components/pager.tsx) —
 // this page previously duplicated it line-for-line (fix #13). Re-exported
 // here so any external importer keeps working.
@@ -281,6 +269,9 @@ export default function FindingsPage() {
   const filterKeyRef = useRef("");
   const reqIdRef = useRef(0);
   const findingsRef = useRef<any[]>([]);
+  // Evidence-modal request id (adjacent linkedTasks `alive` pattern): rapid
+  // row-hopping must never paint a stale finding's evidence.
+  const evReqRef = useRef(0);
   // Server-side sorting (?sort=risk|sla|cve|status|firstSeen&dir=). Undefined
   // = the default KEV-first order. RAC cycles asc->desc->asc on repeat clicks;
   // the third click (arriving as ascending while descending is shown) clears.
@@ -338,6 +329,9 @@ export default function FindingsPage() {
   const canTriage = can("triage");
   const canRemediate = can("approve"); // Operator+ creates remediation tasks (approved in Remediations queue)
   const [remMsg, setRemMsg] = useState("");
+  // Single-flight remediate (dashboard remPendingId / remediations busyId
+  // pattern): double-clicks must not queue duplicate tasks.
+  const [remBusyId, setRemBusyId] = useState<string | null>(null);
   const [kbPrompt, setKbPrompt] = useState<any | null>(null);
   const [kbInput, setKbInput] = useState("");
   const [kbLookup, setKbLookup] = useState<{ loading: boolean; kbs: string[]; catalogued: string[]; source: string; articles?: any[]; bestKb?: string | null }>({ loading: false, kbs: [], catalogued: [], source: "" });
@@ -381,12 +375,8 @@ export default function FindingsPage() {
     setKbSelected(new Set());
     setKbShowAll(false);
     setKbInput("");
-    const t = localStorage.getItem("vmr_token");
     try {
-      const r = await fetch(`${API}/lifecycle/kb-lookup/${encodeURIComponent(cve)}?deviceId=${encodeURIComponent(kbPrompt.deviceId || "")}`, {
-        headers: t ? { Authorization: `Bearer ${t}` } : {},
-      });
-      const j = r.ok ? await r.json() : { kbs: [], catalogued: [], articles: [], source: "error" };
+      const j = await fetchApi(`/lifecycle/kb-lookup/${encodeURIComponent(cve)}?deviceId=${encodeURIComponent(kbPrompt.deviceId || "")}`);
       setKbLookup({ loading: false, kbs: j.kbs || [], catalogued: j.catalogued || [], source: j.source || "", articles: j.articles || [], bestKb: j.bestKb || null });
       // Pre-select the KB ranked best for this host (operator can add more).
       if (j.bestKb) setKbSelected(new Set([j.bestKb]));
@@ -420,11 +410,7 @@ export default function FindingsPage() {
     stopPollKb(kb);
     kbPollers.current[kb] = setInterval(async () => {
       try {
-        const t = localStorage.getItem("vmr_token");
-        const r = await fetch(`${API}/lifecycle/kb-fetch/${encodeURIComponent(kb)}`, {
-          headers: t ? { Authorization: `Bearer ${t}` } : {},
-        });
-        const j = await r.json();
+        const j = await fetchApi(`/lifecycle/kb-fetch/${encodeURIComponent(kb)}`);
         setKbFetch((m) => ({ ...m, [kb]: { status: j.status, percent: j.percent ?? null, bytes: j.bytes ?? 0, error: j.error ?? null } }));
         if (j.status === "ready" || j.status === "error") {
           stopPollKb(kb);
@@ -438,26 +424,19 @@ export default function FindingsPage() {
 
   const startKbFetch = useCallback(async (kb: string, downloadUrl?: string) => {
     const cve = kbPrompt?.vulnerability?.cveId || "";
-    const t = localStorage.getItem("vmr_token");
     const pasted = (downloadUrl || "").trim();
     if (pasted) setKbPasteUsed((m) => ({ ...m, [kb]: true }));
     setKbFetch((m) => ({ ...m, [kb]: { status: "downloading", percent: null, bytes: 0, error: null } }));
     try {
-      const r = await fetch(`${API}/lifecycle/kb-fetch/${encodeURIComponent(kb)}`, {
+      const j = await fetchApi(`/lifecycle/kb-fetch/${encodeURIComponent(kb)}`, {
         method: "POST",
-        headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) },
-        body: JSON.stringify({ cveId: cve || undefined, downloadUrl: pasted || undefined }),
+        json: { cveId: cve || undefined, downloadUrl: pasted || undefined },
       });
-      const j = await r.json().catch(() => ({}));
-      if (!r.ok && r.status !== 202) {
-        setKbFetch((m) => ({ ...m, [kb]: { status: "error", percent: null, bytes: 0, error: typeof j.error === "string" ? j.error : `Fetch failed (error ${r.status})` } }));
-        return;
-      }
       setKbFetch((m) => ({ ...m, [kb]: { status: j.status || "downloading", percent: j.percent ?? null, bytes: j.bytes ?? 0, error: j.error ?? null } }));
       if (j.status === "ready") refreshKbLookup();
       else if (j.status === "downloading" || j.status === "verifying") pollKb(kb);
-    } catch {
-      setKbFetch((m) => ({ ...m, [kb]: { status: "error", percent: null, bytes: 0, error: "Network error — couldn't reach the API (is backend on :3001?)" } }));
+    } catch (e: any) {
+      setKbFetch((m) => ({ ...m, [kb]: { status: "error", percent: null, bytes: 0, error: e?.status ? (e.message || `Fetch failed (error ${e.status})`) : "Network error — couldn't reach the API (is backend on :3001?)" } }));
     }
   }, [kbPrompt, pollKb, refreshKbLookup]);
 
@@ -466,35 +445,28 @@ export default function FindingsPage() {
       setKbUploadMsg((m) => ({ ...m, [kb]: "File exceeds the 2 GB upload cap." }));
       return;
     }
-    const t = localStorage.getItem("vmr_token");
     setKbFetch((m) => ({ ...m, [kb]: { status: "uploading", percent: null, bytes: file.size, error: null } }));
     setKbUploadMsg((m) => ({ ...m, [kb]: null }));
     try {
       const fd = new FormData();
       fd.append("msu", file);
       fd.append("kb", kb);
-      const r = await fetch(`${API}/lifecycle/msu-upload`, {
+      await fetchApi("/lifecycle/msu-upload", {
         method: "POST",
-        headers: t ? { Authorization: `Bearer ${t}` } : {},
         body: fd,
       });
-      const j = await r.json().catch(() => ({}));
-      if (r.status === 201) {
-        setKbFetch((m) => ({ ...m, [kb]: { status: "ready", percent: 100, bytes: file.size, error: null } }));
-        refreshKbLookup();
-      } else {
-        // 413/422: render the server message verbatim.
-        setKbFetch((m) => ({ ...m, [kb]: { status: "error", percent: null, bytes: 0, error: null } }));
-        setKbUploadMsg((m) => ({ ...m, [kb]: typeof j.error === "string" ? j.error : `Upload failed (error ${r.status})` }));
-      }
-    } catch {
+      setKbFetch((m) => ({ ...m, [kb]: { status: "ready", percent: 100, bytes: file.size, error: null } }));
+      refreshKbLookup();
+    } catch (e: any) {
+      // 413/422: the server message renders verbatim.
       setKbFetch((m) => ({ ...m, [kb]: { status: "error", percent: null, bytes: 0, error: null } }));
-      setKbUploadMsg((m) => ({ ...m, [kb]: "Network error — couldn't reach the API (is backend on :3001?)" }));
+      setKbUploadMsg((m) => ({ ...m, [kb]: e?.status ? (e.message || `Upload failed (error ${e.status})`) : "Network error — couldn't reach the API (is backend on :3001?)" }));
     }
   }, [refreshKbLookup]);
 
   async function handleRemediate(f: any, kbOverride?: string) {
-    const t = localStorage.getItem("vmr_token");
+    if (remBusyId) return;
+    setRemBusyId(f.id);
     const isKb = f.vulnerability?.fixedVersion?.startsWith("KB");
     const isOsFinding = !!f?.evidenceJson?.os;
     const kb = kbOverride || (isKb ? String(f.vulnerability?.fixedVersion).replace(/^KB/i, "") : "");
@@ -502,10 +474,9 @@ export default function FindingsPage() {
     const lang = (!isKb && !isOsFinding) ? pickRemediationAction(f) : null;
     const action = isKb || isOsFinding ? "patch_install" : (lang?.action || "pkg_update");
     try {
-      const res = await fetch(`${API}/remediations`, {
+      await fetchApi("/remediations", {
         method: "POST",
-        headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) },
-        body: JSON.stringify({
+        json: {
           deviceId: f.deviceId, findingId: f.id,
           action,
           params: {
@@ -515,13 +486,13 @@ export default function FindingsPage() {
             targetVersion: lang && lang.action !== "pkg_update" ? (lang.targetVersion || "latest") : (f.vulnerability?.fixedVersion || "latest"),
             cve: f.vulnerability?.cveId,
           },
-        }),
+        },
       });
-      const j = await res.json().catch(() => ({}));
-      if (!res.ok) setRemMsg(`Couldn't create the remediation task${typeof j.error === "string" ? `: ${j.error.slice(0, 80)}` : ` (error ${res.status})`}.`);
-      else setRemMsg(`Remediation task created for ${f.vulnerability?.cveId || "the finding"} — approve it in the Remediations queue.`);
-    } catch {
-      setRemMsg("Network error — couldn't reach the API (is backend on :3001?)");
+      setRemMsg(`Remediation task created for ${f.vulnerability?.cveId || "the finding"} — approve it in the Remediations queue.`);
+    } catch (e: any) {
+      setRemMsg(e?.status ? `Couldn't create the remediation task: ${String(e.message || `error ${e.status}`).slice(0, 80)}.` : "Network error — couldn't reach the API (is backend on :3001?)");
+    } finally {
+      setRemBusyId(null);
     }
     setTimeout(() => setRemMsg(""), 6000);
   }
@@ -529,25 +500,22 @@ export default function FindingsPage() {
   // Multi-KB remediation: one patch_install task per selected KB (sequential
   // in the queue). Each POST gets its own Idempotency-Key. Summarizes ok/failed.
   async function handleRemediateMulti(f: any, kbs: string[]) {
-    const t = localStorage.getItem("vmr_token");
     const ok: string[] = [];
     const failed: string[] = [];
     for (const kb of kbs) {
       try {
         const idem = (typeof crypto !== "undefined" && "randomUUID" in crypto) ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-        const res = await fetch(`${API}/remediations`, {
+        await fetchApi("/remediations", {
           method: "POST",
-          headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}), "Idempotency-Key": idem },
-          body: JSON.stringify({
+          headers: { "Idempotency-Key": idem },
+          json: {
             deviceId: f.deviceId, findingId: f.id, action: "patch_install",
             params: { kb, pkg: derivePackageForAction(f.evidenceJson) || f.vulnerability?.cveId, targetVersion: f.vulnerability?.fixedVersion || "latest", cve: f.vulnerability?.cveId },
-          }),
+          },
         });
-        const j = await res.json().catch(() => ({}));
-        if (res.ok) ok.push(`KB${kb}`);
-        else failed.push(`KB${kb}: ${typeof j.error === "string" ? j.error.slice(0, 40) : res.status}`);
-      } catch {
-        failed.push(`KB${kb}: network`);
+        ok.push(`KB${kb}`);
+      } catch (e: any) {
+        failed.push(`KB${kb}: ${e?.status ? String(e.message || e.status).slice(0, 40) : "network"}`);
       }
     }
     if (failed.length) setRemMsg(`Created ${ok.length} task${ok.length === 1 ? "" : "s"}${ok.length ? ` (${ok.join(", ")})` : ""} — ${failed.length} failed: ${failed.join("; ")}.`);
@@ -639,11 +607,8 @@ export default function FindingsPage() {
       while (!exhaustedRef.current && fetches < FILL_FETCH_CAP &&
           covered() < uiPage * pageSize) {
         const params = buildParams(FILL_LIMIT, nextOffsetRef.current);
-        const t = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
-        const res = await fetch(`${API}/findings?${params.toString()}`, { headers: t ? { Authorization: `Bearer ${t}` } : {} });
+        const j = await fetchApi(`/findings?${params.toString()}`);
         if (!alive()) return; // superseded by a newer reset/page — drop it
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const j = await res.json();
         const rows: any[] = j.findings || [];
         findingsRef.current = [...findingsRef.current, ...rows];
         if (findingsRef.current.length >= ACCUM_CAP) {
@@ -711,9 +676,7 @@ export default function FindingsPage() {
   // (QueryReader below, module-level, applies URL params incl. same-route navs.)
 
   const reloadDevices = useCallback(() => {
-    const t = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
-    fetch(`${API}/devices`, { headers: t ? { Authorization: `Bearer ${t}` } : {} })
-      .then(r => r.json())
+    fetchApi("/devices")
       .then(d => {
         const devs: any[] = d.devices || [];
         setDevices(devs);
@@ -804,15 +767,10 @@ export default function FindingsPage() {
   // (Page-1 reset + expanded-group reset on result-set change live in the
   // filterKey effect above, next to ensurePage.)
 
-  // Esc closes the detail drawer + triage modal + bulk dismiss modal
-  useEffect(() => {
-    if (!selected && !triageTarget && !bulkDismissOpen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") { setSelected(null); setTriageTarget(null); setBulkDismissOpen(false); }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [selected, triageTarget, bulkDismissOpen]);
+  // No window keydown Esc closer: the detail Drawer + triage/bulk-dismiss
+  // Modals below are HeroUI overlays with onOpenChange — RAC already
+  // dismisses on Esc. A second closer double-handles (one Esc closing three
+  // layers at once, and stealing Esc from nested popovers).
 
   // ── Evidence modal ──────────────────────────────────────────────────────
   // Per-row action: fetches THIS finding's before/after attestation payload
@@ -825,20 +783,21 @@ export default function FindingsPage() {
   const [evLoading, setEvLoading] = useState(false);
   const [evMsg, setEvMsg] = useState("");
   async function openEvidence(f: any) {
+    const myReq = ++evReqRef.current;
+    const aliveEv = () => evReqRef.current === myReq;
     setEvTarget(f); setEvData(null); setEvLoading(true); setEvMsg("");
     try {
-      const t = localStorage.getItem("vmr_token");
-      const res = await fetch(`${API}/reports/evidence/${f.deviceId}/${f.id}/diff`, { headers: t ? { Authorization: `Bearer ${t}` } : {} });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const j = await res.json();
+      const j = await fetchApi(`/reports/evidence/${f.deviceId}/${f.id}/diff`);
+      if (!aliveEv()) return; // superseded by a newer open — drop it
       const ev = j.evidence || null;
       const hasContent = ev && (ev.preJson || ev.pre || ev.postJson || ev.post || ev.prePath || ev.postPath || ev.preHash || ev.postHash);
       if (hasContent) setEvData(ev);
       else setEvMsg("No evidence recorded yet for this finding — run a remediation and verify to generate a before/after attestation.");
     } catch (e: any) {
-      setEvMsg(`Failed to load evidence: ${String(e?.message || e).slice(0, 80)}`);
+      if (!aliveEv()) return;
+      setEvMsg(e?.status ? `Failed to load evidence: ${String(e.message || `error ${e.status}`).slice(0, 80)}` : `Failed to load evidence: ${String(e?.message || e).slice(0, 80)}`);
     }
-    setEvLoading(false);
+    if (aliveEv()) setEvLoading(false);
   }
 
   // ── Linked tasks ──────────────────────────────────────────────────────
@@ -854,9 +813,7 @@ export default function FindingsPage() {
     if (Array.isArray(embedded)) { setLinkedTasks(embedded); return; }
     let alive = true;
     setLinkedLoading(true);
-    const t = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
-    fetch(`${API}/findings/${encodeURIComponent(String(selected.id))}`, { headers: t ? { Authorization: `Bearer ${t}` } : {} })
-      .then(r => (r.ok ? r.json() : null))
+    fetchApi(`/findings/${encodeURIComponent(String(selected.id))}`)
       .then(j => { if (!alive) return; const lt = j?.finding?.linkedTasks; setLinkedTasks(Array.isArray(lt) ? lt : null); })
       .catch(() => { if (alive) setLinkedTasks(null); })
       .finally(() => { if (alive) setLinkedLoading(false); });
@@ -871,26 +828,21 @@ export default function FindingsPage() {
     if (!ids.length) return;
     setBulkBusy(true);
     try {
-      const t = localStorage.getItem("vmr_token");
-      const res = await fetch(`${API}/findings/bulk`, {
+      const j = await fetchApi("/findings/bulk", {
         method: "POST",
-        headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) },
-        body: JSON.stringify({ ids, action, reason }),
+        json: { ids, action, reason },
       });
-      const j = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        setRemMsg(`Couldn't ${action === "dismiss" ? "dismiss" : "reopen"} the selected findings${typeof j.error === "string" ? `: ${j.error.slice(0, 80)}` : ` (error ${res.status})`}.`);
-      } else {
-        const errs = (j.results || []).filter((r: any) => !r.ok);
-        setRemMsg(
-          j.failed
-            ? `${j.ok} finding${j.ok === 1 ? "" : "s"} ${action === "dismiss" ? "dismissed" : "reopened"}, ${j.failed} refused${errs.length ? ` (${errs.slice(0, 2).map((r: any) => String(r.error || "no reason given")).join("; ")})` : ""}.`
-            : `${action === "dismiss" ? "Dismissed" : "Reopened"} ${j.ok} finding${j.ok === 1 ? "" : "s"}.`
-        );
-        setChecked(new Set());
-      }
+      const errs = (j.results || []).filter((r: any) => !r.ok);
+      setRemMsg(
+        j.failed
+          ? `${j.ok} finding${j.ok === 1 ? "" : "s"} ${action === "dismiss" ? "dismissed" : "reopened"}, ${j.failed} refused${errs.length ? ` (${errs.slice(0, 2).map((r: any) => String(r.error || "no reason given")).join("; ")})` : ""}.`
+          : `${action === "dismiss" ? "Dismissed" : "Reopened"} ${j.ok} finding${j.ok === 1 ? "" : "s"}.`
+      );
+      setChecked(new Set());
       void ensurePage(page, true);
-    } catch { setRemMsg("Network error — couldn't reach the API (is backend on :3001?)"); }
+    } catch (e: any) {
+      setRemMsg(e?.status ? `Couldn't ${action === "dismiss" ? "dismiss" : "reopen"} the selected findings: ${String(e.message || `error ${e.status}`).slice(0, 80)}.` : "Network error — couldn't reach the API (is backend on :3001?)");
+    }
     setBulkBusy(false);
     setTimeout(() => setRemMsg(""), 6000);
   }
@@ -910,24 +862,19 @@ export default function FindingsPage() {
     if (!ids.length) return;
     setBulkBusy(true);
     try {
-      const t = localStorage.getItem("vmr_token");
-      const res = await fetch(`${API}/remediations/bulk-create`, {
+      const j = await fetchApi("/remediations/bulk-create", {
         method: "POST",
-        headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) },
-        body: JSON.stringify({ findingIds: ids }),
+        json: { findingIds: ids },
       });
-      const j = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        setRemMsg(`Bulk remediation failed${typeof j.error === "string" ? `: ${j.error.slice(0, 80)}` : ` (error ${res.status})`}.`);
-      } else {
-        const sk = (j.skipped || []).length;
-        setRemMsg(j.created?.length
-          ? `${j.created.length} task${j.created.length === 1 ? "" : "s"} queued for approval${sk ? ` — ${sk} skipped (first reason: ${String(j.skipped[0]?.reason || "").slice(0, 60)})` : ""}.`
-          : `Nothing to queue (${sk} skipped — see remediation flows for OS-level findings).`);
-        setChecked(new Set());
-        void ensurePage(page, true);
-      }
-    } catch { setRemMsg("Network error — couldn't reach the API (is backend on :3001?)"); }
+      const sk = (j.skipped || []).length;
+      setRemMsg(j.created?.length
+        ? `${j.created.length} task${j.created.length === 1 ? "" : "s"} queued for approval${sk ? ` — ${sk} skipped (first reason: ${String(j.skipped[0]?.reason || "").slice(0, 60)})` : ""}.`
+        : `Nothing to queue (${sk} skipped — see remediation flows for OS-level findings).`);
+      setChecked(new Set());
+      void ensurePage(page, true);
+    } catch (e: any) {
+      setRemMsg(e?.status ? `Bulk remediation failed: ${String(e.message || `error ${e.status}`).slice(0, 80)}.` : "Network error — couldn't reach the API (is backend on :3001?)");
+    }
     setBulkBusy(false);
     setTimeout(() => setRemMsg(""), 8000);
   }
@@ -948,32 +895,25 @@ export default function FindingsPage() {
     }
     setTriageLoading(true);
     setTriageMsg("");
-    const t = localStorage.getItem("vmr_token");
     try {
-      const res = await fetch(`${API}/findings/${triageTarget.id}/triage`, {
+      const j = await fetchApi(`/findings/${triageTarget.id}/triage`, {
         method: "POST",
-        headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) },
-        body: JSON.stringify({ status: triageStatus, dismissedReason: triageReason }),
+        json: { status: triageStatus, dismissedReason: triageReason },
       });
-      const j = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        setTriageMsg(typeof j.error === "string" ? j.error : `Couldn't save the triage status (error ${res.status}).`);
+      const sibs = Array.isArray(j.siblings) ? j.siblings : [];
+      if (sibs.length && ["dismissed", "false_positive", "risk_accepted"].includes(triageStatus)) {
+        setTriageSiblings(sibs);
+        setTriageMsg(`Finding marked. This package has ${sibs.length} more open finding${sibs.length === 1 ? "" : "s"} on this device - apply the same decision to all?`);
+        void ensurePage(page, true);
       } else {
-        const sibs = Array.isArray(j.siblings) ? j.siblings : [];
-        if (sibs.length && ["dismissed", "false_positive", "risk_accepted"].includes(triageStatus)) {
-          setTriageSiblings(sibs);
-          setTriageMsg(`Finding marked. This package has ${sibs.length} more open finding${sibs.length === 1 ? "" : "s"} on this device - apply the same decision to all?`);
-          void ensurePage(page, true);
-        } else {
-          setTriageMsg(`Finding marked as ${triageStatus === "dismissed" ? "dismissed" : triageStatus}.`);
-          setTriageTarget(null);
-          setTriageReason("");
-          void ensurePage(page, true);
-          setTimeout(() => setTriageMsg(""), 3000);
-        }
+        setTriageMsg(`Finding marked as ${triageStatus === "dismissed" ? "dismissed" : triageStatus}.`);
+        setTriageTarget(null);
+        setTriageReason("");
+        void ensurePage(page, true);
+        setTimeout(() => setTriageMsg(""), 3000);
       }
-    } catch {
-      setTriageMsg("Network error — cannot reach API (is backend on :3001?)");
+    } catch (e: any) {
+      setTriageMsg(e?.status ? (e.message || `Couldn't save the triage status (error ${e.status}).`) : "Network error — cannot reach API (is backend on :3001?)");
     } finally {
       setTriageLoading(false);
     }
@@ -983,17 +923,13 @@ export default function FindingsPage() {
     if (!triageSiblings.length) return;
     setTriageLoading(true);
     try {
-      const t = localStorage.getItem("vmr_token");
-      const res = await fetch(`${API}/findings/bulk`, {
+      const j = await fetchApi("/findings/bulk", {
         method: "POST",
-        headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) },
-        body: JSON.stringify({ ids: triageSiblings.map((s: any) => s.id), action: triageStatus === "dismissed" ? "dismiss" : triageStatus, reason: triageReason || "inherited package-level operator decision" }),
+        json: { ids: triageSiblings.map((s: any) => s.id), action: triageStatus === "dismissed" ? "dismiss" : triageStatus, reason: triageReason || "inherited package-level operator decision" },
       });
-      const j = await res.json().catch(() => ({}));
-      if (!res.ok) setTriageMsg(typeof j.error === "string" ? j.error : `Couldn't apply the package decision (error ${res.status}).`);
-      else setTriageMsg(`Package decision applied to ${j.ok}/${triageSiblings.length} sibling finding${triageSiblings.length === 1 ? "" : "s"}.`);
-    } catch {
-      setTriageMsg("Network error — cannot reach API (is backend on :3001?)");
+      setTriageMsg(`Package decision applied to ${j.ok}/${triageSiblings.length} sibling finding${triageSiblings.length === 1 ? "" : "s"}.`);
+    } catch (e: any) {
+      setTriageMsg(e?.status ? (e.message || `Couldn't apply the package decision (error ${e.status}).`) : "Network error — cannot reach API (is backend on :3001?)");
     } finally {
       setTriageSiblings([]);
       setTriageTarget(null);
@@ -1622,13 +1558,13 @@ export default function FindingsPage() {
                                         <Tooltip.Content>No patch available — this OS is end of life; no Windows update fixes this CVE. OS replacement or compensating controls required.</Tooltip.Content>
                                       </Tooltip>
                                     )
-                                  ) : canRemediate ? (
+                                   ) : canRemediate ? (
                                    <Tooltip>
-                                    <Tooltip.Trigger><span className="inline-flex"><Button isIconOnly variant="ghost" size="sm" aria-label="Remediate" onPress={() => handleRemediate(f)}>
-                                      <Wrench size={14} />
-                                    </Button></span></Tooltip.Trigger>
-                                    <Tooltip.Content>Remediate</Tooltip.Content>
-                                  </Tooltip>
+                                     <Tooltip.Trigger><span className="inline-flex"><Button isIconOnly variant="ghost" size="sm" aria-label="Remediate" onPress={() => handleRemediate(f)} isPending={remBusyId === f.id} isDisabled={remBusyId !== null}>
+                                       <Wrench size={14} />
+                                     </Button></span></Tooltip.Trigger>
+                                     <Tooltip.Content>Remediate</Tooltip.Content>
+                                   </Tooltip>
                                  ) : (
                                    <Tooltip>
                                     <Tooltip.Trigger><span className="inline-flex" tabIndex={0}><Button isIconOnly variant="ghost" size="sm" isDisabled aria-label="Remediate"><Wrench size={14} /></Button></span></Tooltip.Trigger>
@@ -1839,7 +1775,7 @@ export default function FindingsPage() {
                       </Tooltip>
                     )
                   ) : canRemediate ? (
-                   <Button variant="secondary" size="sm" onPress={() => selected && handleRemediate(selected)}><Wrench size={14} className="shrink-0" />Remediate</Button>
+                    <Button variant="secondary" size="sm" onPress={() => selected && handleRemediate(selected)} isPending={!!selected && remBusyId === selected.id} isDisabled={remBusyId !== null}><Wrench size={14} className="shrink-0" />Remediate</Button>
                  ) : (
                    <Tooltip>
                     <Tooltip.Trigger><span className="inline-flex" tabIndex={0}><Button variant="secondary" size="sm" isDisabled><Wrench size={14} className="shrink-0" />Remediate</Button></span></Tooltip.Trigger>

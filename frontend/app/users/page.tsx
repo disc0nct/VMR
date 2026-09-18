@@ -5,7 +5,7 @@ import { useRouter } from "next/navigation";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Button, EmptyState } from "../../components/ui";
 import { PopupToast } from "../../components/toast";
-import { useAuth, authHeaders } from "../../components/auth";
+import { useAuth } from "../../components/auth";
 import {
   AlertDialog,
   Chip,
@@ -19,7 +19,7 @@ import {
   TextField,
 } from "@heroui/react";
 import type { SortDescriptor } from "@heroui/react";
-import { API } from "../../components/api";
+import { fetchApi } from "../../components/api";
 
 const ROLES = ["SuperAdmin", "TenantAdmin", "Analyst", "Operator", "Auditor", "Viewer"];
 
@@ -98,65 +98,54 @@ export default function UsersPage() {
   function load() {
     setLoading(true);
     setLoadDenied(false);
-    fetch(`${API}/users`, { headers: authHeaders() }).then(async r => {
-      const d = await r.json().catch(() => ({}));
-      if (!r.ok) {
-        if (r.status === 401 || r.status === 403) { setLoadDenied(true); setUsers([]); }
-        else setMsg(typeof d.error === "string" ? d.error : `Load failed (${r.status})`);
-      }
-      else if (d.error) { setMsg(typeof d.error === "string" ? d.error : JSON.stringify(d.error).slice(0, 120)); }
+    fetchApi("/users").then(d => {
+      if (d.error) setMsg(typeof d.error === "string" ? d.error : JSON.stringify(d.error).slice(0, 120));
       else setUsers(d.users || []);
-    }).catch(() => setMsg("Network error — cannot reach API (is backend on :3001?)")).finally(() => setLoading(false));
+    }).catch((e: any) => {
+      if (e?.status === 401 || e?.status === 403) { setLoadDenied(true); setUsers([]); }
+      else if (e?.status) setMsg(e.message || `Load failed (${e.status})`);
+      else setMsg("Network error — cannot reach API (is backend on :3001?)");
+    }).finally(() => setLoading(false));
   }
 
   async function createUser(e: React.FormEvent) {
     e.preventDefault(); setMsg("");
     try {
-      const r = await fetch(`${API}/users`, { method: "POST", headers: { "Content-Type": "application/json", ...authHeaders() }, body: JSON.stringify({ email, password, role }) });
-      const j = await r.json().catch(() => ({}));
-      if (!r.ok) setMsg(describeFailure(r, j));
-      else { setMsg(`Created ${j.user.email} (${j.user.role})`); setEmail(""); setPassword(""); load(); }
-    } catch {
-      setMsg(describeFailure(null, null));
+      const j = await fetchApi("/users", { method: "POST", json: { email, password, role } });
+      setMsg(`Created ${j.user.email} (${j.user.role})`); setEmail(""); setPassword(""); load();
+    } catch (err) {
+      setMsg(describeFailure(err));
     }
   }
-  function describeFailure(r: Response | null, body: any): string {
-    if (!r) return "Network error — cannot reach API (is backend on :3001?)";
-    if (r.status === 401 || r.status === 403) return `Permission denied (${r.status}) — requires SuperAdmin`;
-    const err = body?.error;
-    return `Failed (${r.status})${typeof err === "string" ? `: ${err}` : err ? `: ${JSON.stringify(err).slice(0, 100)}` : ""}`;
+  function describeFailure(e: any): string {
+    if (!e || e.status == null) return "Network error — cannot reach API (is backend on :3001?)";
+    if (e.status === 401 || e.status === 403) return `Permission denied (${e.status}) — requires SuperAdmin`;
+    return `Failed (${e.status})${e.message ? `: ${String(e.message).slice(0, 100)}` : ""}`;
   }
 
   async function patch(id: string, body: any) {
-    let r: Response | null = null;
-    let j: any = {};
     try {
-      r = await fetch(`${API}/users/${id}`, { method: "PATCH", headers: { "Content-Type": "application/json", ...authHeaders() }, body: JSON.stringify(body) });
-      j = await r.json().catch(() => ({}));
-    } catch { r = null; }
-    if (r && r.ok) load(); else setMsg(describeFailure(r, j));
+      await fetchApi(`/users/${id}`, { method: "PATCH", json: body });
+      load();
+    } catch (e: any) {
+      setMsg(describeFailure(e));
+    }
   }
   async function confirmPending() {
     if (!pendingAction) return;
     setActionBusy(true);
     const { kind, id, email } = pendingAction;
-    let r: Response | null = null;
-    let j: any = {};
     try {
       if (kind === "disable") {
-        r = await fetch(`${API}/users/${id}`, { method: "PATCH", headers: { "Content-Type": "application/json", ...authHeaders() }, body: JSON.stringify({ disabled: true }) });
-        j = await r.json().catch(() => ({}));
-        if (r.ok) setMsg(`Disabled ${email}`);
+        await fetchApi(`/users/${id}`, { method: "PATCH", json: { disabled: true } });
+        setMsg(`Disabled ${email}`);
       } else {
-        r = await fetch(`${API}/users/${id}`, { method: "DELETE", headers: authHeaders() });
-        j = await (r as Response).json().catch(() => ({}));
-        if ((r as Response).ok) setMsg(`Deleted ${email}`);
+        await fetchApi(`/users/${id}`, { method: "DELETE" });
+        setMsg(`Deleted ${email}`);
       }
-      if (r && !r.ok) setMsg(describeFailure(r, j));
-      if (!r) setMsg(describeFailure(null, null));
-      if (r && r.ok) load();
-    } catch {
-      setMsg(describeFailure(null, null));
+      load();
+    } catch (e: any) {
+      setMsg(describeFailure(e));
     }
     setActionBusy(false);
     setPendingAction(null);

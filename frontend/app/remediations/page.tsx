@@ -2,9 +2,9 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { Shell, PageHeader, Content } from "../../components/shell";
-import { Card, Button, EmptyState, RefreshButton } from "../../components/ui";
+import { Card, Button, EmptyState, ErrorState, RefreshButton } from "../../components/ui";
 import { PopupToast } from "../../components/toast";
-import { humanStatus } from "../../components/format";
+import { humanStatus, statusChipColor } from "../../components/format";
 import { Pager } from "../../components/pager";
 import { useRole } from "../../components/rbac";
 import {
@@ -29,26 +29,9 @@ import {
 } from "@heroui/react";
 import type { SortDescriptor } from "@heroui/react";
 import { BadgeCheck, Check, RotateCcw, Send, Trash2, Undo2, X } from "lucide-react";
-import { API, authHeaders } from "../../components/api";
+import { fetchApi, fetchRaw } from "../../components/api";
 
 const STATUSES = ["All", "pending_approval", "scheduled", "dispatched", "executing", "success", "verified", "failed", "verify_failed", "rolled_back", "rejected"] as const;
-
-const STATUS_CHIP: Record<string, "success" | "warning" | "danger" | "accent" | "default"> = {
-  pending_approval: "warning", scheduled: "accent", dispatched: "accent", executing: "accent",
-  success: "success", verified: "success", failed: "danger", verify_failed: "danger", rolled_back: "default", rejected: "danger",
-};
-
-function ErrorState({ message, onRetry }: { message: string; onRetry: () => void }) {
-  return (
-    <Alert status="danger" className="flex-col items-center gap-2 py-5 text-center">
-      <Alert.Indicator />
-      <Alert.Content className="flex flex-col items-center text-center">
-        <Alert.Description className="mono text-xs">{message}</Alert.Description>
-        <div className="pt-2"><Button variant="secondary" onClick={onRetry}>Retry</Button></div>
-      </Alert.Content>
-    </Alert>
-  );
-}
 
 export default function RemediationsPage() {
   const { can, is, role } = useRole();
@@ -84,8 +67,7 @@ export default function RemediationsPage() {
   const [digestHidden, setDigestHidden] = useState(true);
   useEffect(() => {
     let alive = true;
-    fetch(`${API}/remediations/digest`, { headers: authHeaders() })
-      .then(r => (r.ok ? r.json() : null))
+    fetchApi("/remediations/digest")
       .then(d => {
         if (!alive || !d) return;
         setDigest(d);
@@ -183,17 +165,17 @@ export default function RemediationsPage() {
         remParams.set("dir", sortDescriptor.direction === "ascending" ? "asc" : "desc");
       }
       const [t, d, f] = await Promise.all([
-        fetch(`${API}/remediations?${remParams}`, { headers: authHeaders() }).then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); }),
-        fetch(`${API}/devices`, { headers: authHeaders() }).then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); }),
-        fetch(`${API}/findings`, { headers: authHeaders() }).then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); }),
+        fetchApi(`/remediations?${remParams}`),
+        fetchApi(`/devices`),
+        fetchApi(`/findings`),
       ]);
       setTasks(t.tasks || []);
       // Badge counts: exact totals endpoint, fetched SEPARATELY so its
       // failure (old backend without /counts) keeps stale badges instead of
       // breaking the whole page load above.
       try {
-        const rc = await fetch(`${API}/remediations/counts`, { headers: authHeaders() });
-        if (rc.ok) { const cj = await rc.json().catch(() => null); if (cj && typeof cj.counts === "object") setStatusCounts(cj.counts); }
+        const cj = await fetchApi(`/remediations/counts`);
+        if (cj && typeof cj.counts === "object") setStatusCounts(cj.counts);
       } catch { /* stale badges beat a broken page */ }
       const tot = typeof t.total === "number" && Number.isFinite(t.total) ? t.total : (t.tasks || []).length;
       setServerTotal(tot);
@@ -205,8 +187,8 @@ export default function RemediationsPage() {
     } catch { setLoadError("Failed to load remediations. Check the API and retry."); }
     // Auto-remediation state (auxiliary: failure keeps the toggle silent).
     try {
-      const r = await fetch(`${API}/settings`, { headers: authHeaders() });
-      if (r.ok) { const j = await r.json(); setAutoRem(j.settings?.auto_remediation_enabled === "true"); }
+      const j = await fetchApi(`/settings`);
+      setAutoRem(j.settings?.auto_remediation_enabled === "true");
     } catch {}
     setAutoRemLoading(false);
     setLoading(false);
@@ -231,21 +213,15 @@ export default function RemediationsPage() {
     const newVal = !autoRem;
     setAutoRem(newVal);
     try {
-      const r = await fetch(`${API}/settings`, { method: "PUT", headers: { "Content-Type": "application/json", ...authHeaders() }, body: JSON.stringify({ key: "auto_remediation_enabled", value: newVal ? "true" : "false" }) });
-      if (!r) { setAutoRem(!newVal); setAutoRemMsg("Network error — cannot reach API (is backend on :3001?)"); }
-      else if (!r.ok) {
-        setAutoRem(!newVal);
-        const j = await r.json().catch(() => ({}));
-        setAutoRemMsg(r.status === 401 || r.status === 403
-          ? "You need SuperAdmin permissions to change auto-remediation."
-          : `Couldn't update auto-remediation (${r.status})${typeof j.error === "string" ? `: ${j.error.slice(0, 80)}` : ""}.`);
-      }
-      else setAutoRemMsg(newVal
+      await fetchApi(`/settings`, { method: "PUT", json: { key: "auto_remediation_enabled", value: newVal ? "true" : "false" } });
+      setAutoRemMsg(newVal
         ? "Auto-remediation is now ON — vulnerable packages will be patched automatically after each scan."
         : "Auto-remediation is now OFF — agents will no longer patch automatically.");
-    } catch {
+    } catch (e: any) {
       setAutoRem(!newVal);
-      setAutoRemMsg("Network error — cannot reach API (is backend on :3001?)");
+      setAutoRemMsg(e?.status === 401 || e?.status === 403
+        ? "You need SuperAdmin permissions to change auto-remediation."
+        : (e?.status ? `Couldn't update auto-remediation (${e.status})${e.message ? `: ${String(e.message).slice(0, 80)}` : ""}.` : "Network error — cannot reach API (is backend on :3001?)"));
     }
     setTimeout(() => setAutoRemMsg(""), 6000);
   }
@@ -299,32 +275,19 @@ export default function RemediationsPage() {
   // the active tab's window — otherwise only the active tab shows a count.
   const counts: Record<string, number> = statusCounts;
 
-  // Esc closes the rollback modal
-  useEffect(() => {
-    if (!rollbackTarget) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setRollbackTarget(null);
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [rollbackTarget]);
-
-  // Esc closes the reject modal
-  useEffect(() => {
-    if (!rejectTarget && !bulkRejectOpen && !bulkDeleteOpen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") { setRejectTarget(null); setBulkRejectOpen(false); setBulkDeleteOpen(false); }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [rejectTarget, bulkRejectOpen, bulkDeleteOpen]);
+  // No window keydown Esc closers: every overlay below is a HeroUI
+  // Modal/AlertDialog with onOpenChange — RAC already dismisses on Esc. A
+  // second closer double-handles (and would bypass isDismissable={false} on
+  // the delete confirmation).
 
   function flash(s: string) { setMsg(s); setTimeout(() => setMsg(""), 6000); }
 
   async function act(id: string, verb: string, body: object = {}) {
     setBusyId(id + verb);
     try {
-      const res = await fetch(`${API}/remediations/${id}/${verb}`, { method: "POST", headers: { "Content-Type": "application/json", ...authHeaders() }, body: JSON.stringify(body) });
+      // fetchRaw (not fetchApi): gate refusals carry fixPath alongside error —
+      // the throwing helper would discard it.
+      const res = await fetchRaw(`/remediations/${id}/${verb}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
       const j = await res.json().catch(() => ({}));
       if (!res.ok) {
         const err = typeof j.error === "string" ? j.error : JSON.stringify(j.error || res.status);
@@ -385,23 +348,22 @@ export default function RemediationsPage() {
     if (!ids.length) return;
     setBulkBusy(true);
     try {
-      const res = await fetch(`${API}/remediations/bulk`, { method: "POST", headers: { "Content-Type": "application/json", ...authHeaders() }, body: JSON.stringify({ ids, action: verb, ...body }) });
-      const j = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        const err = typeof j.error === "string" ? j.error : JSON.stringify(j.error || res.status);
-        flash(`Couldn't ${verb === "approve" ? "approve" : verb === "reject" ? "reject" : "delete"} the selected tasks${err && err !== "{}" ? `: ${err.slice(0, 90)}` : ""}.`);
-      } else {
-        const errs = (j.results || []).filter((r: any) => !r.ok);
-        const verbPast = verb === "approve" ? "approved" : verb === "reject" ? "rejected" : "deleted";
-        flash(
-          j.failed
-            ? `${j.ok} task${j.ok === 1 ? "" : "s"} ${verbPast}, ${j.failed} refused${errs.length ? ` (${errs.slice(0, 2).map((r: any) => String(r.error || "no reason given")).join("; ")})` : ""}.`
-            : `${j.ok} task${j.ok === 1 ? "" : "s"} ${verbPast}.`
-        );
-        setSelected(new Set());
-      }
+      const j = await fetchApi(`/remediations/bulk`, { method: "POST", json: { ids, action: verb, ...body } });
+      const errs = (j.results || []).filter((r: any) => !r.ok);
+      const verbPast = verb === "approve" ? "approved" : verb === "reject" ? "rejected" : "deleted";
+      flash(
+        j.failed
+          ? `${j.ok} task${j.ok === 1 ? "" : "s"} ${verbPast}, ${j.failed} refused${errs.length ? ` (${errs.slice(0, 2).map((r: any) => String(r.error || "no reason given")).join("; ")})` : ""}.`
+          : `${j.ok} task${j.ok === 1 ? "" : "s"} ${verbPast}.`
+      );
+      setSelected(new Set());
       await load();
-    } catch { flash("Network error — cannot reach API (is backend on :3001?)"); }
+    } catch (e: any) {
+      if (e?.status) {
+        const err = e.message || `error ${e.status}`;
+        flash(`Couldn't ${verb === "approve" ? "approve" : verb === "reject" ? "reject" : "delete"} the selected tasks: ${String(err).slice(0, 90)}.`);
+      } else flash("Network error — cannot reach API (is backend on :3001?)");
+    }
     setBulkBusy(false);
   }
 
@@ -675,7 +637,7 @@ export default function RemediationsPage() {
                       const taskVerified = t.status === "verified" || t.status === "verified_fixed";
                       const successPending = t.status === "success" && attested;
                       const successNoAtt = t.status === "success" && !attested;
-                      let chipColor: "success" | "warning" | "danger" | "accent" | "default" = STATUS_CHIP[t.status] || "default";
+                      let chipColor = statusChipColor(t.status);
                       let chipLabel = statusLabel;
                       let chipTip: string | null = null;
                       if (taskVerified) {

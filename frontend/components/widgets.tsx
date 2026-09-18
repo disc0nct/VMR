@@ -5,11 +5,10 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { EvidenceDiff as EvidenceDiffShared } from "./evidence-diff";
 import { useRole } from "./rbac";
-import { authHeaders } from "./auth";
-import { Alert, Button, Card, Chip, Skeleton, Tooltip } from "@heroui/react";
-import { EmptyState } from "./ui";
-import { humanStatus } from "./format";
-import { API } from "./api";
+import { Button, Card, Chip, Skeleton, Tooltip } from "@heroui/react";
+import { EmptyState, ErrorState } from "./ui";
+import { humanStatus, slaDueLabel } from "./format";
+import { fetchApi } from "./api";
 
 const HButton = Button;
 
@@ -20,16 +19,17 @@ export function EolPosture() {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
 
-  function load() {
+  function load(signal?: AbortSignal) {
     setLoading(true);
     setLoadError("");
-    fetch(`${API}/lifecycle/summary`, { headers: authHeaders() })
-      .then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
-      .then(setSummary)
-      .catch(() => setLoadError("Failed to load lifecycle summary. Check the API and retry."))
-      .finally(() => setLoading(false));
+    fetchApi("/lifecycle/summary", signal ? { signal } : undefined)
+      .then(d => { if (signal?.aborted) return; setSummary(d); })
+      .catch((e: any) => { if (signal?.aborted || e?.name === "AbortError") return; setLoadError("Failed to load lifecycle summary. Check the API and retry."); })
+      .finally(() => { if (!signal?.aborted) setLoading(false); });
   }
-  useEffect(() => { load(); }, []);
+  // AbortController + sig.aborted (posture-page pattern): unmount or a
+  // superseding load must never settle state on a dead component.
+  useEffect(() => { const c = new AbortController(); load(c.signal); return () => c.abort(); }, []);
 
   // Zero EOL hosts → EmptyState (never fake zeros); the summary still reports
   // the real fleet numbers for the sections below.
@@ -52,7 +52,7 @@ export function EolPosture() {
           </div>
         ) : loadError ? (
           <div className="mt-3" onClick={e => e.stopPropagation()}>
-            <ErrorStateInline message={loadError} onRetry={load} />
+            <ErrorState message={loadError} onRetry={() => load()} />
           </div>
         ) : pctEol <= 0 && kevOnEol <= 0 && meanDays <= 0 && !(summary?.byState?.eol > 0) ? (
           <EmptyStateCompact
@@ -84,18 +84,6 @@ export function EolPosture() {
         )}
       </Card.Content>
     </Card>
-  );
-}
-
-function ErrorStateInline({ message, onRetry }: { message: string; onRetry: () => void }) {
-  return (
-    <Alert status="danger" className="flex-col items-center gap-2 py-5 text-center">
-      <Alert.Indicator />
-      <Alert.Content className="flex flex-col items-center text-center">
-        <Alert.Description className="mono text-xs">{message}</Alert.Description>
-        <div className="pt-2"><HButton variant="secondary" size="sm" onPress={onRetry}>Retry</HButton></div>
-      </Alert.Content>
-    </Alert>
   );
 }
 
@@ -275,7 +263,13 @@ export function FindingStream({ findings, onRemediate, onRetry }: { findings: an
                   {f.vulnerability.kev && <Chip color="danger" size="sm" variant="soft">KEV</Chip>}
                   <Chip color={f.riskScore>=90 ? "danger" : f.riskScore>=70 ? "warning" : "default"} size="sm" variant="soft">risk {f.riskScore}</Chip>
                   <Chip color="default" size="sm" variant="soft">{f.status}</Chip>
-                  {(() => { const overdue = f.slaDue && new Date(f.slaDue) < new Date(); return <Chip color={overdue ? "danger" : "default"} size="sm" variant="soft">SLA {new Date(f.slaDue).toLocaleDateString()} {overdue && 'OVERDUE'}</Chip>; })()}
+                  {(() => {
+                    // Null guard: a missing slaDue renders "—", never the 1970
+                    // epoch (new Date(null)) with a fake OVERDUE flag.
+                    if (!f.slaDue) return <Chip color="default" size="sm" variant="soft">SLA {slaDueLabel(f.slaDue)}</Chip>;
+                    const overdue = new Date(f.slaDue) < new Date();
+                    return <Chip color={overdue ? "danger" : "default"} size="sm" variant="soft">SLA {slaDueLabel(f.slaDue)} {overdue && 'OVERDUE'}</Chip>;
+                  })()}
                 </div>
                 <div className="text-sm mt-1">{f.vulnerability.description}</div>
                 <div className="mono text-xs text-text-muted mt-1 truncate">{f.deviceId} • {f.evidenceJson ? JSON.stringify(f.evidenceJson).slice(0,80) : ""}</div>

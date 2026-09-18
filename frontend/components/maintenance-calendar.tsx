@@ -93,7 +93,10 @@ export function MaintenanceCalendar({ policies, blackouts: globalBlackouts }: Pr
 
   const groups = Array.from(new Set(windows.map(w=> w.group)));
 
-  // Build grid: rows=groups, cols=days 0-6; cell shows if window active that day
+  // Build grid: rows=groups, cols=days 0-6; cell shows if window active that day.
+  // The "Next 4" occurrences ride the same memo (cronNextOccurrences walks a
+  // 35-day minute grid per window — calling it in the render cell re-ran that
+  // walk on EVERY render for every row).
   const grid = useMemo(() => {
     return groups.map(g => {
       const ws = windows.filter(w=> w.group===g);
@@ -108,7 +111,8 @@ export function MaintenanceCalendar({ policies, blackouts: globalBlackouts }: Pr
           perDow[parsed.dow].push(w);
         }
       }
-      return { group: g, perDow, windows: ws };
+      const upcoming = ws.slice(0, 2).map(w => ({ w, nexts: cronNextOccurrences(w, 4) }));
+      return { group: g, perDow, windows: ws, upcoming };
     });
   }, [groups, windows]);
 
@@ -201,8 +205,7 @@ export function MaintenanceCalendar({ policies, blackouts: globalBlackouts }: Pr
                         );
                       })}
                       <Table.Cell>
-                        {row.windows.slice(0, 2).map(w => {
-                          const nexts = cronNextOccurrences(w, 4);
+                        {row.upcoming.map(({ w, nexts }) => {
                           return (
                             <div key={w.id || w.cron} className="mb-1 mono text-2xs text-text-secondary">
                               <div className="text-accent font-medium">{w.group} • {humanSchedule(w)} · {w.timezone} · {w.durationHours}h window</div>

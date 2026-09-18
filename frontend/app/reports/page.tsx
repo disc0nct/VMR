@@ -7,7 +7,7 @@ import { Download, FileText, RotateCcw, ShieldCheck } from "lucide-react";
 import { Alert, Button as HeroButton, ButtonGroup, Chip, Link, Table } from "@heroui/react";
 import type { SortDescriptor } from "@heroui/react";
 import { AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer, PieChart, Pie, Cell, BarChart, Bar, Legend } from "recharts";
-import { API } from "../../components/api";
+import { fetchApi, fetchRaw } from "../../components/api";
 
 
 // Persisted column widths (localStorage, per table). Loaded once at mount,
@@ -88,29 +88,18 @@ export default function ReportsPage() {
     setComplianceSort((prev) => (prev && prev.column === d.column && prev.direction === "descending" ? undefined : d));
   }
 
-  function authHeader(): Record<string, string> {
-    const t = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
-    return t ? { Authorization: `Bearer ${t}` } : {};
-  }
-
   function loadAll() {
     setSummaryLoading(true);
-    fetch(`${API}/reports/summary?period=${period}`, { headers: authHeader() }).then(async r => {
-      if (!r.ok) throw new Error(`summary ${r.status}`);
-      setSummary(await r.json());
-    }).catch(() => { /* summary stays null → error card + Retry below */ }).finally(() => setSummaryLoading(false));
+    fetchApi(`/reports/summary?period=${period}`).then(setSummary)
+      .catch(() => { /* summary stays null → error card + Retry below */ }).finally(() => setSummaryLoading(false));
     // Same pattern as summary: on failure the state stays null and loading
     // flips false → the card renders an error state, never an infinite skeleton.
     setComplianceLoading(true);
-    fetch(`${API}/reports/compliance?period=${period}`, { headers: authHeader() }).then(async r => {
-      if (!r.ok) throw new Error(`compliance ${r.status}`);
-      setCompliance(await r.json());
-    }).catch(() => { /* compliance stays null → error card + Retry below */ }).finally(() => setComplianceLoading(false));
+    fetchApi(`/reports/compliance?period=${period}`).then(setCompliance)
+      .catch(() => { /* compliance stays null → error card + Retry below */ }).finally(() => setComplianceLoading(false));
     setTrendsLoading(true);
-    fetch(`${API}/reports/trends?period=${period}`, { headers: authHeader() }).then(async r => {
-      if (!r.ok) throw new Error(`trends ${r.status}`);
-      setTrends(await r.json());
-    }).catch(() => { /* trends stays null → error card + Retry below */ }).finally(() => setTrendsLoading(false));
+    fetchApi(`/reports/trends?period=${period}`).then(setTrends)
+      .catch(() => { /* trends stays null → error card + Retry below */ }).finally(() => setTrendsLoading(false));
   }
 
   useEffect(loadAll, [period]);
@@ -118,7 +107,7 @@ export default function ReportsPage() {
   async function handleExportCsv() {
     setExportError("");
     try {
-      const res = await fetch(`${API}/reports/export/csv`, { headers: authHeader() });
+      const res = await fetchRaw(`/reports/export/csv`);
       // Never save an error page as .csv — check ok + content-type first.
       if (!res.ok) {
         let detail = "";
@@ -147,16 +136,10 @@ export default function ReportsPage() {
     setPdfError("");
     setPdf(null);
     try {
-      const res = await fetch(`${API}/reports/compliance/pdf`, { headers: authHeader() });
-      if (!res.ok) {
-        let detail = "";
-        try { const j = await res.json(); detail = typeof j.error === "string" ? j.error : JSON.stringify(j.error).slice(0, 100); } catch {}
-        setPdfError(`PDF generation failed (${res.status})${detail ? `: ${detail}` : ""}`);
-      } else {
-        setPdf(await res.json());
-      }
-    } catch {
-      setPdfError("PDF generation failed — cannot reach API");
+      const j = await fetchApi(`/reports/compliance/pdf`);
+      setPdf(j);
+    } catch (e: any) {
+      setPdfError(e?.status ? `PDF generation failed (${e.status})${e.message ? `: ${String(e.message).slice(0, 100)}` : ""}` : "PDF generation failed — cannot reach API");
     }
     setLoadingPdf(false);
   }
@@ -166,7 +149,7 @@ export default function ReportsPage() {
     setBundleHash("");
     setBundleError("");
     try {
-      const res = await fetch(`${API}/reports/evidence/bundle.zip`, { headers: authHeader() });
+      const res = await fetchRaw(`/reports/evidence/bundle.zip`);
       // Never save an error page as .zip — check ok before blobbing.
       if (!res.ok) {
         let detail = "";

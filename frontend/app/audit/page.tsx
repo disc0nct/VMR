@@ -4,14 +4,13 @@ import { useRouter } from "next/navigation";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Button, EmptyState } from "../../components/ui";
 import { Pager } from "../../components/pager";
-import { authHeaders } from "../../components/auth";
 import { useRole } from "../../components/rbac";
 import { humanAuditAction, fmtDateTime, timeAgo, shortHash, shouldShowAuditWindowNote } from "../../components/format";
 import { Button as HeroButton, Calendar, Chip, DateField, DatePicker, Label, ScrollShadow, SearchField, Skeleton, Table, Tabs, Tooltip } from "@heroui/react";
 import type { SortDescriptor } from "@heroui/react";
 import { RotateCcw } from "lucide-react";
 import { parseDate } from "@internationalized/date";
-import { API } from "../../components/api";
+import { fetchApi } from "../../components/api";
 
 const PAGE_SIZES = [10, 20, 50, 100];
 
@@ -161,9 +160,7 @@ export default function AuditPage() {
   async function verifyFullChain() {
     setFullVerify({ running: true });
     try {
-      const r = await fetch(`${API}/audit/verify`, { headers: authHeaders() });
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      const d = await r.json();
+      const d = await fetchApi("/audit/verify");
       setFullVerify({ running: false, checkedAt: d.checkedAt, events: d.events, valid: !!d.chainValid });
       if (typeof d.chainValid === "boolean") setChainValid(d.chainValid);
     } catch (e: any) {
@@ -191,14 +188,13 @@ export default function AuditPage() {
     setLoadError(false);
     // limit=500 = backend max: the audit list is server-paginated now; fetch the
     // largest window and keep filtering/paging client-side as before.
-    const url = filter ? `${API}/audit?${new URLSearchParams({ action: filter, limit: "500" })}` : `${API}/audit?limit=500`;
-    // authHeaders() sends Authorization only when a token exists — public GET still works anon.
+    // fetchApi always sends auth (header + cookie) — public GET still works
+    // anon server-side when PUBLIC_READ is on.
     // r.ok check: a 401/500 body must not resolve "successfully" and mask the
-    // error as "No audit events" — throw so the catch sets the error state.
+    // error as "No audit events" — fetchApi throws so the catch sets the error state.
+    const path = filter ? `/audit?${new URLSearchParams({ action: filter, limit: "500" })}` : `/audit?limit=500`;
     try {
-      const r = await fetch(url, { headers: authHeaders() });
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      const d = await r.json();
+      const d = await fetchApi(path);
       setEvents(d.events || []);
       setChainValid(typeof d.chainValid === "boolean" ? d.chainValid : null);
       setChainScope(typeof d.chainScope === "string" ? d.chainScope : null);

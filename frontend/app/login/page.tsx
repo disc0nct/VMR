@@ -96,7 +96,6 @@ function LoginInner() {
       if (!r.ok) {
         if (j.mfaRequired) { setMfaRequired(true); setMsg("Enter the 6-digit code from your authenticator app"); return; }
         setMsg(j.error === "Invalid credentials" ? "Invalid credentials — check email and password" : `Error: ${typeof j.error === "string" ? j.error : JSON.stringify(j.error)}`);
-        if (!r.status) setMsg(`Cannot reach API at ${api} — is the backend running on :3001?`);
         jiggle();
         return;
       }

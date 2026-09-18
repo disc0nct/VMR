@@ -79,7 +79,9 @@ describe("HeroUI onPress standardization (fix #5)", () => {
   it("scans page actions use onPress", () => {
     const src = readSrc("app/scans/page.tsx");
     expect(src).toContain("onPress={() => loadScans(page, pageSize, true)}");
-    expect(src).toContain("onPress={() => loadScans(page, pageSize)}");
+    // Retry rides the shared ErrorState (components/ui) whose internal retry
+    // Button is onPress — the page passes it as onRetry.
+    expect(src).toContain("onRetry={() => loadScans(page, pageSize)}");
     expect(src).not.toMatch(/<(RefreshButton|Button)[^>]*onClick/);
   });
 

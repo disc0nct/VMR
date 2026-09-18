@@ -5,17 +5,16 @@ import { useParams, useRouter } from "next/navigation";
 import { parseDate } from "@internationalized/date";
 import { Alert, Calendar, Chip, DateField, DatePicker, Input, Label, ListBox, Modal, ScrollShadow, SearchField, Select, Slider, Switch, Table, Tabs, TextField, Tooltip } from "@heroui/react";
 import { Shell, PageHeader, Content } from "../../../components/shell";
-import { Card, Button } from "../../../components/ui";
+import { Card, Button, ErrorState } from "../../../components/ui";
 import { Pager } from "../../../components/pager";
 import { EvidenceDiff } from "../../../components/evidence-diff";
 import { DeleteDeviceButton } from "../../../components/delete-device";
 import { PopupToast } from "../../../components/toast";
 import { EolExceptionModal, EolStateBadge, EOL_DATE_STATES, exceptionStateLabel, eolDateFromDaysSince } from "../../../components/eol-exception-modal";
-import { humanAction, humanStatus, pickRemediationAction, timeAgo, fmtDateTime, shortHash, prettyOs } from "../../../components/format";
-import { authHeaders } from "../../../components/auth";
+import { humanAction, humanStatus, pickRemediationAction, statusChipColor, timeAgo, fmtDateTime, shortHash, prettyOs } from "../../../components/format";
 import { useRole } from "../../../components/rbac";
 import { ArrowLeft, Camera, Check, ChevronDown, ChevronUp, FilePlus2, FileText, Power, Radar, RefreshCw, Undo2, Wrench } from "lucide-react";
-import { API } from "../../../components/api";
+import { fetchApi } from "../../../components/api";
 import { pkgCell, derivePackageForAction } from "../../../lib/finding-package";
 
 
@@ -34,18 +33,6 @@ function hasEvidenceContent(ev: any): boolean {
 // exports and the backend (frontend/lib/finding-package.ts).
 function pkgOf(f: any): string {
   return pkgCell(f, f?.device ? { os: f.device.os, osBuild: f.device.osBuild } : undefined);
-}
-
-function ErrorState({ message, onRetry }: { message: string; onRetry: () => void }) {
-  return (
-    <Alert status="danger" className="flex-col items-center gap-2 py-5 text-center">
-      <Alert.Indicator />
-      <Alert.Content className="flex flex-col items-center text-center">
-        <Alert.Description className="mono text-xs">{message}</Alert.Description>
-        <div className="pt-2"><Button variant="secondary" onClick={onRetry}>Retry</Button></div>
-      </Alert.Content>
-    </Alert>
-  );
 }
 
 export default function DevicePage() {
@@ -149,6 +136,14 @@ export default function DevicePage() {
     setTimeout(() => setMsg(""), 6000);
   }
 
+  // Single task-list refresh shared by every action below (remediate,
+  // snapshot, reboot, rollback, audit poll) — one shape, one error path.
+  function refreshTasks() {
+    fetchApi(`/remediations?deviceId=${deviceId}`)
+      .then((d) => setTasks(d.tasks || []))
+      .catch(() => { setTasksError("Failed to load remediation tasks."); });
+  }
+
   async function fetchEvidence(f: any, scroll = true) {
     setEvLoadingId(f.id);
     setEvFor(f.vulnerability?.cveId || f.id);
@@ -164,15 +159,12 @@ export default function DevicePage() {
       // Server returns 200 + { evidence: null } when nothing was recorded yet
       // (never remediated) — no 404, no legacy fallback (that route never
       // existed; the old fallback fetch was pure console noise).
-      const res = await fetch(`${API}/reports/evidence/${deviceId}/${f.id}/diff`, { headers: authHeaders() });
-      if (res.ok) {
-        const j = await res.json();
-        const ev = j.evidence || null;
-        if (ev && hasEvidenceContent(ev)) {
-          setEvidence(ev);
-          done();
-          return;
-        }
+      const j = await fetchApi(`/reports/evidence/${deviceId}/${f.id}/diff`);
+      const ev = j.evidence || null;
+      if (ev && hasEvidenceContent(ev)) {
+        setEvidence(ev);
+        done();
+        return;
       }
       setEvidence(null);
       setEvError(NO_EVIDENCE_MSG);
@@ -192,15 +184,13 @@ export default function DevicePage() {
     setFindingsError("");
     setTasksError("");
     autoEvidenceTried.current = false;
-    fetch(`${API}/devices/${deviceId}`, { headers: authHeaders(), signal: sig })
-      .then((r) => {
-        if (sig.aborted) return null;
-        if (r.status === 404) { setNotFound(true); return null; }
-        if (!r.ok) throw new Error(String(r.status));
-        return r.json();
-      })
+    fetchApi(`/devices/${deviceId}`, { signal: sig })
       .then((d) => { if (!sig.aborted && d) setData(d); })
-      .catch((e: any) => { if (sig.aborted || e?.name === "AbortError") return; setLoadError("Failed to load device. Check the API and retry."); });
+      .catch((e: any) => {
+        if (sig.aborted || e?.name === "AbortError") return;
+        if (e?.status === 404) setNotFound(true);
+        else setLoadError("Failed to load device. Check the API and retry.");
+      });
     // Server-side pagination: the device's finding queue can hold thousands of
     // rows — the unpaginated fetch used to cap at the API's 500-row default and
     // the card showed "FINDINGS (500)" while the true count was 4187. limit/
@@ -231,8 +221,7 @@ export default function DevicePage() {
       p.set("sort", dSort.column);
       p.set("dir", dSort.dir);
     }
-    fetch(`${API}/findings?${p.toString()}`, { headers: authHeaders(), signal: sig })
-      .then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
+    fetchApi(`/findings?${p.toString()}`, { signal: sig })
       .then((d) => {
         if (sig.aborted) return;
         const list = d.findings || [];
@@ -243,22 +232,19 @@ export default function DevicePage() {
         // 404 on every page load for devices without evidence). See below.
       })
       .catch((e: any) => { if (sig.aborted || e?.name === "AbortError") return; setFindingsError("Failed to load findings for this device."); });
-    fetch(`${API}/remediations?deviceId=${deviceId}`, { headers: authHeaders(), signal: sig })
-      .then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
+    fetchApi(`/remediations?deviceId=${deviceId}`, { signal: sig })
       .then((d) => { if (!sig.aborted) setTasks(d.tasks || []); })
       .catch((e: any) => { if (sig.aborted || e?.name === "AbortError") return; setTasksError("Failed to load remediation tasks."); });
     // Latest posture audit (404 = none yet - the card shows the honest
     // empty state; 401/other errors land in the same bucket).
-    fetch(`${API}/devices/${deviceId}/posture`, { headers: authHeaders(), signal: sig })
-      .then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
+    fetchApi(`/devices/${deviceId}/posture`, { signal: sig })
       .then((p) => { if (!sig.aborted) setPosture(p); })
       .catch((e: any) => { if (sig.aborted || e?.name === "AbortError") return; setPosture(null); });
     // Score history for the sparkline (optional endpoint - failure is
     // silent: the trend hides and the card is otherwise unchanged).
     // Endpoint returns newest-first, so take the newest 20 and reverse to
     // chronological (oldest -> newest left-to-right) for the plot.
-    fetch(`${API}/posture/devices/${deviceId}/history`, { headers: authHeaders(), signal: sig })
-      .then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
+    fetchApi(`/posture/devices/${deviceId}/history`, { signal: sig })
       .then((d) => {
         if (sig.aborted) return;
         const raw = Array.isArray(d?.audits) ? d.audits : Array.isArray(d?.history) ? d.history : Array.isArray(d) ? d : [];
@@ -287,24 +273,16 @@ export default function DevicePage() {
     setPostureBusy(true);
     const startedAt = posture?.createdAt ? new Date(posture.createdAt).getTime() : 0;
     try {
-      const res = await fetch(`${API}/posture/devices/${deviceId}/audit-request`, {
+      const j = await fetchApi(`/posture/devices/${deviceId}/audit-request`, {
         method: "POST",
-        headers: { "Content-Type": "application/json", ...authHeaders() },
-        body: "{}",
+        json: {},
       });
-      const j = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        setStatusMsg(`Posture audit failed: ${typeof j.error === "string" ? j.error : JSON.stringify(j.error)}`);
-        setPostureBusy(false);
-        return;
-      }
       setStatusMsg(j.duplicate ? "An audit is already in progress on this host." : "Posture audit requested - the card updates when it completes.");
       if (auditPollRef.current) clearInterval(auditPollRef.current);
       let tries = 0;
       const poll = setInterval(() => {
         tries++;
-        fetch(`${API}/devices/${deviceId}/posture`, { headers: authHeaders() })
-          .then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
+        fetchApi(`/devices/${deviceId}/posture`)
           .then((p) => {
             // Honest-skip payload (out-of-scope OS build): land it immediately -
             // there is no audit row coming, so timestamp polling would never end.
@@ -321,17 +299,15 @@ export default function DevicePage() {
               clearInterval(poll);
               if (auditPollRef.current === poll) auditPollRef.current = null;
               setPostureBusy(false);
-              fetch(`${API}/remediations?deviceId=${deviceId}`, { headers: authHeaders() })
-                .then((r) => r.json())
-                .then((d) => setTasks(d.tasks || []))
-                .catch(() => {});
+              refreshTasks();
             }
           })
           .catch(() => {});
         if (tries >= 40) { clearInterval(poll); if (auditPollRef.current === poll) auditPollRef.current = null; setPostureBusy(false); }
       }, 15000);
       auditPollRef.current = poll;
-    } catch {
+    } catch (e: any) {
+      setStatusMsg(e?.status ? `Posture audit failed: ${String(e.message || `error ${e.status}`).slice(0, 120)}` : "Posture audit failed: network error.");
       setPostureBusy(false);
     }
   };
@@ -367,32 +343,21 @@ export default function DevicePage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [findings, tasks, tasksError]);
 
-  // Esc closes the rollback modal
-  useEffect(() => {
-    if (!rollbackOpen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setRollbackOpen(false);
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [rollbackOpen]);
+  // No window keydown Esc closer: the rollback + reboot overlays below are
+  // HeroUI Modals with onOpenChange — RAC already dismisses on Esc.
 
   async function handleRescan() {
-    const t = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
     setRescanLoading(true);
     try {
-      const res = await fetch(`${API}/scans/trigger`, {
+      const j = await fetchApi("/scans/trigger", {
         method: "POST",
-        headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) },
-        body: JSON.stringify({ deviceId: deviceId, full: true }),
+        json: { deviceId: deviceId, full: true },
       });
-      const j = await res.json();
-      if (!res.ok) setStatusMsg(`Rescan failed: ${j.error || res.status}`);
-      else setStatusMsg(`Rescan triggered: ${j.message || `${j.scans?.length} scan(s)`} — agent will re-collect and correlate`);
+      setStatusMsg(`Rescan triggered: ${j.message || `${j.scans?.length} scan(s)`} — agent will re-collect and correlate`);
       // refresh through the paginated fetch (keeps server total + page correct)
       setTimeout(() => setReloadKey((k) => k + 1), 1500);
     } catch (e: any) {
-      setStatusMsg(`Rescan error: ${String(e).slice(0, 80)}`);
+      setStatusMsg(e?.status ? `Rescan failed: ${String(e.message || e.status).slice(0, 80)}` : `Rescan error: ${String(e?.message || e).slice(0, 80)}`);
     }
     setRescanLoading(false);
   }
@@ -410,16 +375,13 @@ export default function DevicePage() {
   // reports on its next heartbeat.
   async function handleRefreshInventory() {
     try {
-      const res = await fetch(`${API}/scans/trigger`, {
+      await fetchApi("/scans/trigger", {
         method: "POST",
-        headers: { "Content-Type": "application/json", ...authHeaders() },
-        body: JSON.stringify({ deviceId: deviceId }),
+        json: { deviceId: deviceId },
       });
-      const j = await res.json().catch(() => ({}));
-      if (!res.ok) setStatusMsg(`Refresh failed: ${typeof j.error === "string" ? j.error : res.status}`);
-      else setStatusMsg("Inventory refresh requested — fresh facts land on the next heartbeat");
+      setStatusMsg("Inventory refresh requested — fresh facts land on the next heartbeat");
     } catch (e: any) {
-      setStatusMsg(`Refresh error: ${String(e).slice(0, 80)}`);
+      setStatusMsg(e?.status ? `Refresh failed: ${String(e.message || e.status).slice(0, 80)}` : `Refresh error: ${String(e?.message || e).slice(0, 80)}`);
     }
   }
 
@@ -428,32 +390,23 @@ export default function DevicePage() {
       setStatusMsg("No findings to remediate");
       return;
     }
-    const t = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
     const isKb = String(f.vulnerability?.fixedVersion || "").startsWith("KB");
     const lang = !isKb ? pickRemediationAction(f) : null;
     const action = isKb ? "patch_install" : (lang?.action || "pkg_update");
     try {
-      const res = await fetch(`${API}/remediations`, {
+      const j = await fetchApi("/remediations", {
         method: "POST",
-        headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) },
-        body: JSON.stringify({
+        json: {
           deviceId: deviceId,
           findingId: f.id,
           action,
           params: { ...(lang && (lang as any).purge ? { purge: true } : {}), pkg: (lang && lang.action !== "pkg_update" ? lang.pkg : "") || derivePackageForAction(f.evidenceJson) || f.vulnerability?.cveId, targetVersion: lang && lang.action !== "pkg_update" ? (lang.targetVersion || "latest") : (f.vulnerability?.fixedVersion || "latest"), cve: f.vulnerability?.cveId },
-        }),
+        },
       });
-      const j = await res.json();
-      if (!res.ok) setStatusMsg(`Remediate failed: ${typeof j.error === "string" ? j.error : JSON.stringify(j.error).slice(0, 80)}`);
-      else {
-        setStatusMsg(`Created ${j.task.id} (${j.task.status})`);
-        fetch(`${API}/remediations?deviceId=${deviceId}`, { headers: authHeaders() })
-          .then((r) => r.json())
-          .then((d) => setTasks(d.tasks || []))
-          .catch(() => { setTasksError("Failed to load remediation tasks."); });
-      }
+      setStatusMsg(`Created ${j.task.id} (${j.task.status})`);
+      refreshTasks();
     } catch (e: any) {
-      setStatusMsg(`Remediate error: ${String(e).slice(0, 80)}`);
+      setStatusMsg(e?.status ? `Remediate failed: ${String(e.message || e.status).slice(0, 80)}` : `Remediate error: ${String(e?.message || e).slice(0, 80)}`);
     }
   }
 
@@ -466,46 +419,28 @@ export default function DevicePage() {
     }
     const reason = rollbackReason.trim() || "operator rollback";
     setRollbackOpen(false);
-    const tok = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
     try {
-      const res = await fetch(`${API}/remediations/${target.id}/rollback`, {
+      const j = await fetchApi(`/remediations/${target.id}/rollback`, {
         method: "POST",
-        headers: { "Content-Type": "application/json", ...(tok ? { Authorization: `Bearer ${tok}` } : {}) },
-        body: JSON.stringify({ reason }),
+        json: { reason },
       });
-      const j = await res.json();
-      if (!res.ok) setStatusMsg(`Rollback failed: ${j.error || res.status}`);
-      else {
-        setStatusMsg(`Rollback dispatched: ${j.rollbackTask?.id || j.task?.id}`);
-        fetch(`${API}/remediations?deviceId=${deviceId}`, { headers: authHeaders() })
-          .then((r) => r.json())
-          .then((d) => setTasks(d.tasks || []))
-          .catch(() => { setTasksError("Failed to load remediation tasks."); });
-      }
+      setStatusMsg(`Rollback dispatched: ${j.rollbackTask?.id || j.task?.id}`);
+      refreshTasks();
     } catch (e: any) {
-      setStatusMsg(`Rollback error: ${String(e).slice(0, 80)}`);
+      setStatusMsg(e?.status ? `Rollback failed: ${String(e.message || e.status).slice(0, 80)}` : `Rollback error: ${String(e?.message || e).slice(0, 80)}`);
     }
   }
 
   async function handleSnapshot() {
-    const t = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
     try {
-      const res = await fetch(`${API}/remediations`, {
+      const j = await fetchApi("/remediations", {
         method: "POST",
-        headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) },
-        body: JSON.stringify({ deviceId: deviceId, action: "snapshot_create", params: {} }),
+        json: { deviceId: deviceId, action: "snapshot_create", params: {} },
       });
-      const j = await res.json();
-      if (!res.ok) setStatusMsg(`Snapshot failed: ${typeof j.error === "string" ? j.error.slice(0, 80) : res.status}`);
-      else {
-        setStatusMsg(`Snapshot task created (${j.task.id}) — approve it in the Remediations queue.`);
-        fetch(`${API}/remediations?deviceId=${deviceId}`, { headers: authHeaders() })
-          .then((r) => r.json())
-          .then((d) => setTasks(d.tasks || []))
-          .catch(() => { setTasksError("Failed to load remediation tasks."); });
-      }
-    } catch {
-      setStatusMsg("Network error — couldn't reach the API (is backend on :3001?)");
+      setStatusMsg(`Snapshot task created (${j.task.id}) — approve it in the Remediations queue.`);
+      refreshTasks();
+    } catch (e: any) {
+      setStatusMsg(e?.status ? `Snapshot failed: ${String(e.message || e.status).slice(0, 80)}` : "Network error — couldn't reach the API (is backend on :3001?)");
     }
     setTimeout(() => setStatusMsg(""), 6000);
   }
@@ -513,22 +448,13 @@ export default function DevicePage() {
   async function confirmReboot() {
     const delay = Math.max(0, Math.min(3600, Number(rebootDelay) || 0));
     setRebootOpen(false);
-    const t = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
     try {
-      const res = await fetch(`${API}/remediations`, {
+      const j = await fetchApi("/remediations", {
         method: "POST",
-        headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) },
-        body: JSON.stringify({ deviceId: deviceId, action: "system_reboot", params: { delaySeconds: delay, message: rebootMessage.trim() || "VMR scheduled reboot" } }),
+        json: { deviceId: deviceId, action: "system_reboot", params: { delaySeconds: delay, message: rebootMessage.trim() || "VMR scheduled reboot" } },
       });
-      const j = await res.json();
-      if (!res.ok) setStatusMsg(`Reboot failed: ${typeof j.error === "string" ? j.error.slice(0, 80) : res.status}`);
-      else {
-        setStatusMsg(`Reboot task created (${j.task.id}) — approve it in the Remediations queue.`);
-        fetch(`${API}/remediations?deviceId=${deviceId}`, { headers: authHeaders() })
-          .then((r) => r.json())
-          .then((d) => setTasks(d.tasks || []))
-          .catch(() => { setTasksError("Failed to load remediation tasks."); });
-      }
+      setStatusMsg(`Reboot task created (${j.task.id}) — approve it in the Remediations queue.`);
+      refreshTasks();
     } catch {
       setStatusMsg("Network error — couldn't reach the API (is backend on :3001?)");
     }
@@ -1254,7 +1180,7 @@ export default function DevicePage() {
                           </Table.Cell>
                           <Table.Cell>
                             <Chip
-                              color={f.status === "verified_fixed" || f.status === "verified" ? "success" : f.status === "failed" ? "danger" : f.status === "dismissed" ? "default" : f.status === "open" ? "warning" : "default"}
+                              color={statusChipColor(f.status)}
                               variant="soft"
                               size="sm"
                             >
@@ -1396,7 +1322,7 @@ export default function DevicePage() {
                           </Tooltip>
                         </Table.Cell>
                         <Table.Cell>
-                          <Chip color={t.status === "verified" || t.status === "verified_fixed" ? "success" : t.status === "failed" ? "danger" : t.status === "pending_approval" ? "warning" : "default"} variant="soft" size="sm">
+                          <Chip color={statusChipColor(t.status)} variant="soft" size="sm">
                             {humanStatus(t.status)}
                           </Chip>
                           {/* Offline-wait telemetry: a scheduled task waiting on a device

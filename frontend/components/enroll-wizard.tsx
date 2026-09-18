@@ -3,9 +3,8 @@ import { useEffect, useRef, useState } from "react";
 import { Check, KeyRound } from "lucide-react";
 import { Form, Input, Label, ListBox, Select, TextField, Tooltip } from "@heroui/react";
 import { Button, CopyButton } from "./ui";
-import { authHeaders } from "./auth";
 import { useRole } from "./rbac";
-import { API } from "./api";
+import { API, fetchApi } from "./api";
 
 const TOKEN_TTL_S = 15 * 60; // installer tokens are valid 15 min server-side
 
@@ -37,18 +36,17 @@ export function EnrollWizard({ compact = false }: { compact?: boolean }) {
     if (!silent) setTokenBusy(true);
     setTokenMsg("");
     try {
-      const res = await fetch(`${API}/auth/enroll-token`, { method: "POST", headers: { "Content-Type": "application/json", ...authHeaders() }, body: JSON.stringify({ tenantId: "t_default" }) });
-      const d = await res.json().catch(() => ({}));
-      if (!res.ok || !d.enrollToken) {
-        setTokenMsg(res.status === 401 ? "Session expired — sign in again, then retry" : (d.error || `Failed (${res.status})`));
+      const d = await fetchApi("/auth/enroll-token", { method: "POST", json: { tenantId: "t_default" } });
+      if (!d.enrollToken) {
+        setTokenMsg(d.error || "Failed to mint token");
         return;
       }
       setEnrollToken(d.enrollToken);
       setTokenAt(new Date());
       refreshedFor.current = "";
       if (!silent) setTokenMsg("Token updated — valid 15 min. Copy the command below.");
-    } catch {
-      setTokenMsg("Backend unreachable (is :3001 running?)");
+    } catch (e: any) {
+      setTokenMsg(e?.status === 401 ? "Session expired — sign in again, then retry" : (e?.message || "Backend unreachable (is :3001 running?)"));
     } finally {
       setTokenBusy(false);
     }
@@ -82,7 +80,7 @@ export function EnrollWizard({ compact = false }: { compact?: boolean }) {
     // Minting installer tokens is privileged — only auto-mint for Operator+.
     if (canGenerate) requestToken(true);
     const saved = (() => { try { return localStorage.getItem("vmr-server-url") || ""; } catch { return ""; } })();
-    fetch(`${API}/agent/server-urls`).then(r => r.json()).then(d => {
+    fetchApi("/agent/server-urls").then(d => {
       const list = Array.isArray(d.urls) ? d.urls : [];
       setServerUrls(list);
       const stillValid = saved && list.some((u: any) => u.url === saved);
@@ -108,13 +106,20 @@ export function EnrollWizard({ compact = false }: { compact?: boolean }) {
     setCustomUrl("");
   }
 
-  const winCmd = `powershell -ExecutionPolicy Bypass -Command "iwr -Uri ${serverUrl}/api/v1/agent/install.ps1?token=${enrollToken} -OutFile install.ps1; .\\install.ps1"`;
+  // Token hygiene (backend H6): the installer scripts read the token from the
+  // VMR_ENROLL_TOKEN environment reference (-tokenEnv) — NEVER from a ?token=
+  // URL or command-line value. ?token= URLs are ignored by the backend (the
+  // script fails loudly with instructions), so the one-liners export the env
+  // var first. Child processes inherit it, so the nested powershell/sudo
+  // invocations below see it too (install.sh needs sudo -E to keep it).
+  const winCmd = `$env:VMR_ENROLL_TOKEN='${enrollToken}'; powershell -ExecutionPolicy Bypass -Command "iwr -Uri ${serverUrl}/api/v1/agent/install.ps1 -OutFile install.ps1; .\\install.ps1"`;
   // Windows 7 / Server 2008 R2 ship PowerShell 2.0: no Invoke-WebRequest, so use
-  // the .NET WebClient — and no $variables (an outer PS prompt would expand them
-  // before the inner -Command runs). Semicolon-separated single line: survives
-  // copy/paste paths that strip line breaks (multi-line paste broke real installs).
-  const win7Cmd = `Set-ExecutionPolicy Bypass -Scope Process -Force; (New-Object Net.WebClient).DownloadFile('${serverUrl}/api/v1/agent/install-win7.ps1?token=${enrollToken}', 'install-win7.ps1'); .\\install-win7.ps1`;
-  const linuxCmd = `curl -s ${serverUrl}/api/v1/agent/install.sh?token=${enrollToken} | sudo bash`;
+  // the .NET WebClient. Pasted directly at a PS prompt (no outer -Command), so
+  // the $env: assignment runs literally in the same shell the script reads.
+  // Semicolon-separated single line: survives copy/paste paths that strip line
+  // breaks (multi-line paste broke real installs).
+  const win7Cmd = `$env:VMR_ENROLL_TOKEN='${enrollToken}'; Set-ExecutionPolicy Bypass -Scope Process -Force; (New-Object Net.WebClient).DownloadFile('${serverUrl}/api/v1/agent/install-win7.ps1', 'install-win7.ps1'); .\\install-win7.ps1`;
+  const linuxCmd = `export VMR_ENROLL_TOKEN='${enrollToken}'; curl -s ${serverUrl}/api/v1/agent/install.sh | sudo -E bash`;
 
   return (
     <div className="space-y-4">

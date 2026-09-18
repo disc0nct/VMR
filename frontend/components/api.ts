@@ -70,6 +70,19 @@ export function notifyAuthChange() {
 // become `Error` with a best-effort server message, so pages can `catch` once.
 // credentials:include carries the backend's HttpOnly vmr_token cookie (set on
 // login) alongside the Authorization header — either credential suffices.
+// A 401 bounces to /login?next=<where-you-were> (client-side only): the
+// session is gone, so staying on a data page would only render error cards.
+// Auth flows (login page, session watchdog) must NOT use fetchApi — they read
+// 401s as data and would loop.
+function bounceToLoginOn401(status: number) {
+  if (status !== 401 || typeof window === "undefined") return;
+  try {
+    const loc = window.location;
+    if (loc.pathname.startsWith("/login")) return;
+    loc.assign(`/login?next=${encodeURIComponent(loc.pathname + loc.search)}`);
+  } catch { /* non-browser stub */ }
+}
+
 export async function fetchApi<T = any>(path: string, init?: RequestInit & { json?: any }): Promise<T> {
   const headers: Record<string, string> = { ...authHeaders(), ...(init?.headers as Record<string, string>) };
   let body = init?.body;
@@ -78,6 +91,7 @@ export async function fetchApi<T = any>(path: string, init?: RequestInit & { jso
     body = JSON.stringify(init.json);
   }
   const res = await fetch(`${getApiBase()}${path}`, { ...init, credentials: "include", headers, body });
+  bounceToLoginOn401(res.status);
   if (!res.ok) {
     let msg = `${res.status} ${res.statusText}`;
     try {
@@ -88,5 +102,16 @@ export async function fetchApi<T = any>(path: string, init?: RequestInit & { jso
     err.status = res.status;
     throw err;
   }
+  if (res.status === 204) return undefined as unknown as T;
   return res.json().catch(() => undefined as unknown as T);
+}
+
+// Raw-response sibling for non-JSON payloads (CSV export, evidence bundle
+// download): same base URL, auth headers, credentials:include and shared
+// 401 → /login bounce — callers keep their ok/content-type checks.
+export async function fetchRaw(path: string, init?: RequestInit): Promise<Response> {
+  const headers: Record<string, string> = { ...authHeaders(), ...(init?.headers as Record<string, string>) };
+  const res = await fetch(`${getApiBase()}${path}`, { ...init, credentials: "include", headers });
+  bounceToLoginOn401(res.status);
+  return res;
 }

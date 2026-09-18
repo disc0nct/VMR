@@ -6,8 +6,7 @@ import { Card, Button, Skeleton, RefreshButton } from "../../components/ui";
 import { Alert, Chip, Label, ListBox, Select, Table } from "@heroui/react";
 import type { SortDescriptor } from "@heroui/react";
 import { useRole } from "../../components/rbac";
-import { API } from "../../components/api";
-import { authHeaders } from "../../components/auth";
+import { fetchApi, fetchRaw } from "../../components/api";
 
 
 type Provider = {
@@ -94,14 +93,12 @@ export default function IntegrationsPage() {
   const fetchDispatches = useCallback(async () => {
     setDispatchLoading(true);
     try {
-      const res = await fetch(`${API}/integrations/dispatches?limit=5`, { headers: authHeaders() });
-      const j = await res.json();
+      const j = await fetchApi("/integrations/dispatches?limit=5");
       setDispatches(j.dispatches || j.logs || []);
     } catch {
       // fallback to logs endpoint
       try {
-        const res2 = await fetch(`${API}/integrations/logs?limit=5`, { headers: authHeaders() });
-        const j2 = await res2.json();
+        const j2 = await fetchApi("/integrations/logs?limit=5");
         setDispatches(j2.logs || j2.dispatches || []);
       } catch {}
     }
@@ -118,7 +115,7 @@ export default function IntegrationsPage() {
   // finding from GET /findings; when none exist the backend's labeled
   // synthetic probe is used instead (see handleDispatchAll).
   useEffect(() => {
-    fetch(`${API}/findings?status=open`, { headers: authHeaders() }).then(r => r.json()).then(d => {
+    fetchApi("/findings?status=open").then(d => {
       const list = Array.isArray(d.findings) ? d.findings.filter((f: any) => f.status === "open" || !f.status) : [];
       setOpenFindings(list.slice(0, 10));
       if (list.length && !pickedFindingId) setPickedFindingId(list[0].id);
@@ -149,21 +146,20 @@ export default function IntegrationsPage() {
     if (!canDispatch) return;
     setTestResults((s) => ({ ...s, [providerId]: { loading: true } }));
     try {
-      const res = await fetch(`${API}/integrations/${providerId}/test`, { headers: authHeaders() });
-      const j = await res.json();
+      const j = await fetchApi(`/integrations/${providerId}/test`);
       setTestResults((s) => ({ ...s, [providerId]: { loading: false, data: j } }));
       // refresh dispatches after test (test may trigger a dispatch)
       setTimeout(fetchDispatches, 600);
     } catch (e: any) {
-      setTestResults((s) => ({ ...s, [providerId]: { loading: false, error: String(e).slice(0, 120) } }));
+      setTestResults((s) => ({ ...s, [providerId]: { loading: false, error: String(e?.message || e).slice(0, 120) } }));
     }
   }
 
   async function handleExportN8n() {
     setN8nMsg("");
     try {
-      const res = await fetch(`${API}/integrations/n8n/workflow`, { headers: authHeaders() });
-      // Never download an error page as .json — check ok first.
+      // fetchRaw: workflow downloads as a blob — never save an error page as .json.
+      const res = await fetchRaw("/integrations/n8n/workflow");
       if (!res.ok) {
         let detail = "";
         try { detail = (await res.text()).slice(0, 80); } catch {}
@@ -196,22 +192,15 @@ export default function IntegrationsPage() {
       : { cve: "CVE-2024-3094", risk: 95, host: "synthetic-probe", test: true, synthetic: true };
     setDispatchMsg(picked ? `Dispatching CEF for ${payload.cve}…` : "Dispatching synthetic probe (no open findings — labeled test event)…");
     try {
-      const res = await fetch(`${API}/integrations/wazuh/dispatch`, {
+      await fetchApi("/integrations/wazuh/dispatch", {
         method: "POST",
-        headers: { "Content-Type": "application/json", ...authHeaders() },
-        body: JSON.stringify({ event: "remediation.dispatched", payload, format: "CEF" }),
+        json: { event: "remediation.dispatched", payload, format: "CEF" },
       });
-      const j = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        const err = typeof j.error === "string" ? j.error : "";
-        setDispatchMsg(`Dispatch failed (${res.status})${err ? `: ${err.slice(0, 80)}` : ""}`);
-      } else {
-        setDispatchMsg(picked ? `Dispatched CEF for ${payload.cve} to SIEM (stub if no WAZUH_URL)` : "Dispatched synthetic probe CEF to SIEM (stub if no WAZUH_URL)");
-      }
+      setDispatchMsg(picked ? `Dispatched CEF for ${payload.cve} to SIEM (stub if no WAZUH_URL)` : "Dispatched synthetic probe CEF to SIEM (stub if no WAZUH_URL)");
       fetchDispatches();
       setTimeout(() => setDispatchMsg(""), 4000);
-    } catch {
-      setDispatchMsg("Dispatch failed — cannot reach API");
+    } catch (e: any) {
+      setDispatchMsg(e?.status ? `Dispatch failed (${e.status})${e.message ? `: ${String(e.message).slice(0, 80)}` : ""}` : "Dispatch failed — cannot reach API");
     }
   }
 

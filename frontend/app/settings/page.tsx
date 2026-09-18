@@ -5,9 +5,9 @@ import Link from "next/link";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Button, Skeleton } from "../../components/ui";
 import { PopupToast } from "../../components/toast";
-import { useAuth, authHeaders } from "../../components/auth";
+import { useAuth } from "../../components/auth";
 import { AlertDialog, Alert, Chip, Input, Switch, Tooltip, Button as HeroButton } from "@heroui/react";
-import { API, getApiBase } from "../../components/api";
+import { fetchApi, fetchRaw, getApiBase } from "../../components/api";
 
 
 // Module-scope Toggle (hoisted out of SettingsPage so it is not re-created on
@@ -80,8 +80,8 @@ export default function SettingsPage() {
   function loadMirrors() {
     setMirrorsLoading(true);
     Promise.all([
-      fetch(`${API}/agent/managers/manifest`, { headers: authHeaders() }).then(r => (r.ok ? r.json() : null)).catch(() => null),
-      fetch(`${API}/agent/packages/manifest`, { headers: authHeaders() }).then(r => (r.ok ? r.json() : null)).catch(() => null),
+      fetchApi("/agent/managers/manifest").catch(() => null),
+      fetchApi("/agent/packages/manifest").catch(() => null),
     ]).then(([m, p]) => {
       setManagers(m);
       setPackages(p);
@@ -102,8 +102,7 @@ export default function SettingsPage() {
   })();
 
   function loadTrivy() {
-    fetch(`${API}/settings/trivy`, { headers: authHeaders() })
-      .then(r => (r.ok ? r.json() : Promise.reject(r.status)))
+    fetchApi("/settings/trivy")
       .then(d => setTrivy(d))
       .catch(() => setTrivy(null))
       .finally(() => setTrivyLoading(false));
@@ -113,26 +112,21 @@ export default function SettingsPage() {
     setTrivyChecking(true);
     setTrivyCheckResult("");
     try {
-      const r = await fetch(`${API}/settings/trivy/check`, { method: "POST", headers: { "Content-Type": "application/json", ...authHeaders() } });
-      const j = await r.json().catch(() => ({}));
-      if (!r.ok) {
-        setTrivyCheckResult(r.status === 403 ? "Requires SuperAdmin permissions." : `Check failed (${r.status})${typeof j.error === "string" ? `: ${j.error}` : ""}`);
-      } else {
-        const e = j.engine || {};
-        if (e.error) setTrivyCheckResult(`Engine check failed: ${e.error}`);
-        else if (e.updateAvailable) setTrivyCheckResult(`New engine version ${e.latest} available${j.engine?.autoSynced ? "" : " — enable auto-update or run scripts/sync-trivy.ps1"}.`);
-        else setTrivyCheckResult(`Engine up to date (${e.staged}) · DB ${j.db?.ok ? "re-synced" : (j.db?.skipped || j.db?.error || "current")}.`);
-        loadTrivy();
-      }
-    } catch {
-      setTrivyCheckResult("Network error — cannot reach API (is backend on :3001?)");
+      const j = await fetchApi("/settings/trivy/check", { method: "POST", json: {} });
+      const e = j.engine || {};
+      if (e.error) setTrivyCheckResult(`Engine check failed: ${e.error}`);
+      else if (e.updateAvailable) setTrivyCheckResult(`New engine version ${e.latest} available${j.engine?.autoSynced ? "" : " — enable auto-update or run scripts/sync-trivy.ps1"}.`);
+      else setTrivyCheckResult(`Engine up to date (${e.staged}) · DB ${j.db?.ok ? "re-synced" : (j.db?.skipped || j.db?.error || "current")}.`);
+      loadTrivy();
+    } catch (err: any) {
+      setTrivyCheckResult(err?.status === 403 ? "Requires SuperAdmin permissions." : (err?.status ? `Check failed (${err.status})${err.message ? `: ${err.message}` : ""}` : "Network error — cannot reach API (is backend on :3001?)"));
     }
     setTrivyChecking(false);
     setTimeout(() => setTrivyCheckResult(""), 12000);
   }
 
   function load() {
-    fetch(`${API}/settings`, { headers: authHeaders() }).then(r => r.json()).then(d => {
+    fetchApi("/settings").then(d => {
       if (d.settings) {
         setSettings(d.settings);
         setAutoRem(d.settings.auto_remediation_enabled === "true");
@@ -155,34 +149,29 @@ export default function SettingsPage() {
   async function update(key: string, value: string) {
     setMsg("");
     try {
-      const r = await fetch(`${API}/settings`, { method: "PUT", headers: { "Content-Type": "application/json", ...authHeaders() }, body: JSON.stringify({ key, value }) });
-      const j = await r.json().catch(() => ({}));
-      if (r.ok) {
-        const label = SETTING_LABELS[key] || key.replace(/_/g, " ");
-        if (key === "auto_remediation_enabled") {
-          setMsg(value === "true"
-            ? "Auto-remediation is now ON — vulnerable packages will be patched automatically after each scan."
-            : "Auto-remediation is now OFF — agents will no longer patch automatically.");
-        } else if (key === "auto_verify_remediation") {
-          setMsg(value === "true"
-            ? "Auto-verify is now ON — successful tasks are re-scanned and verified automatically."
-            : "Auto-verify is now OFF — successful tasks wait for a manual Verify click.");
-        } else {
-          setMsg(value === "true" || value === "false"
-            ? `${label} is now ${value === "true" ? "ON" : "OFF"}.`
-            : `${label} updated.`);
-        }
-        setMsgOk(true); load();
+      await fetchApi("/settings", { method: "PUT", json: { key, value } });
+      const label = SETTING_LABELS[key] || key.replace(/_/g, " ");
+      if (key === "auto_remediation_enabled") {
+        setMsg(value === "true"
+          ? "Auto-remediation is now ON — vulnerable packages will be patched automatically after each scan."
+          : "Auto-remediation is now OFF — agents will no longer patch automatically.");
+      } else if (key === "auto_verify_remediation") {
+        setMsg(value === "true"
+          ? "Auto-verify is now ON — successful tasks are re-scanned and verified automatically."
+          : "Auto-verify is now OFF — successful tasks wait for a manual Verify click.");
+      } else {
+        setMsg(value === "true" || value === "false"
+          ? `${label} is now ${value === "true" ? "ON" : "OFF"}.`
+          : `${label} updated.`);
       }
-      else {
-        const err = typeof j.error === "string" ? j.error : JSON.stringify(j.error).slice(0, 80);
-        setMsg(r.status === 401 || r.status === 403
+      setMsgOk(true); load();
+    } catch (e: any) {
+      const err = e?.status ? String(e.message || "").slice(0, 80) : "";
+      setMsg(!e || e.status == null
+        ? "Network error — cannot reach API (is backend on :3001?)"
+        : (e.status === 401 || e.status === 403
           ? "You need SuperAdmin permissions to change settings."
-          : `Couldn't save the setting (${r.status})${err ? `: ${err}` : ""}.`);
-        setMsgOk(false);
-      }
-    } catch {
-      setMsg("Network error — cannot reach API (is backend on :3001?)");
+          : `Couldn't save the setting (${e.status})${err ? `: ${err}` : ""}.`));
       setMsgOk(false);
     }
     setTimeout(() => setMsg(""), 5000);
@@ -198,11 +187,9 @@ export default function SettingsPage() {
   async function loadPreview() {
     setPreviewLoading(true); setPreviewError("");
     try {
-      const r = await fetch(`${API}/remediations/preview`, { method: "POST", headers: { "Content-Type": "application/json", ...authHeaders() } });
-      const j = await r.json().catch(() => ({}));
-      if (!r.ok) { setPreviewError(j.error || `Preview failed (${r.status})`); setPreview(null); }
-      else { setPreview(j); }
-    } catch { setPreviewError("Network error — cannot reach API (is backend on :3001?)"); }
+      const j = await fetchApi("/remediations/preview", { method: "POST", json: {} });
+      setPreview(j);
+    } catch (e: any) { setPreviewError(e?.status ? (e.message || `Preview failed (${e.status})`) : "Network error — cannot reach API (is backend on :3001?)"); }
     setPreviewLoading(false);
   }
 
@@ -218,21 +205,18 @@ export default function SettingsPage() {
     setTriggerArmed(false);
     setMsg("");
     try {
-      const r = await fetch(`${API}/scans/trigger`, { method: "POST", headers: { "Content-Type": "application/json", ...authHeaders() }, body: JSON.stringify({ confirmAll: true }) });
-      const d = await r.json().catch(() => ({}));
-      // Never report "Triggered" on a 4xx/5xx — surface the real status + error.
-      if (!r.ok) {
-        const err = typeof d.error === "string" ? d.error : d.message && typeof d.message === "string" ? d.message : JSON.stringify(d.error || d).slice(0, 100);
-        setMsg(r.status === 401 || r.status === 403
+      const d = await fetchApi("/scans/trigger", { method: "POST", json: { confirmAll: true } });
+      // Never report "Triggered" on a 4xx/5xx — fetchApi throws, so reaching
+      // here means the real success path.
+      setMsg(d.message && d.message !== "Triggered" ? d.message : "Fleet scan requested — agents pick it up on their next heartbeat.");
+      setMsgOk(true);
+    } catch (e: any) {
+      const err = e?.status ? String(e.message || "").slice(0, 100) : "";
+      setMsg(!e || e.status == null
+        ? "Network error — cannot reach API (is backend on :3001?)"
+        : (e.status === 401 || e.status === 403
           ? "You need Operator permissions or higher to trigger scans."
-          : `Couldn't start the fleet scan (${r.status})${err && err !== "{}" ? `: ${err}` : ""}.`);
-        setMsgOk(false);
-      } else {
-        setMsg(d.message && d.message !== "Triggered" ? d.message : "Fleet scan requested — agents pick it up on their next heartbeat.");
-        setMsgOk(true);
-      }
-    } catch {
-      setMsg("Network error — cannot reach API (is backend on :3001?)");
+          : `Couldn't start the fleet scan (${e.status})${err && err !== "{}" ? `: ${err}` : ""}.`));
       setMsgOk(false);
     }
     setTimeout(() => setMsg(""), 4000);
@@ -261,15 +245,14 @@ export default function SettingsPage() {
         const defaults: Record<string, string> = { auto_remediation_enabled: "false", auto_verify_remediation: "true", package_mirror_retain_server: "true" };
         let failed = "";
         for (const [k, v] of Object.entries(defaults)) {
-          const r = await fetch(`${API}/settings`, {
-            method: "PUT",
-            headers: { "Content-Type": "application/json", ...authHeaders() },
-            body: JSON.stringify({ key: k, value: v }),
-          });
-          if (!r.ok) {
-            const j = await r.json().catch(() => ({}));
-            const err = typeof j.error === "string" ? j.error : JSON.stringify(j.error).slice(0, 80);
-            failed = r.status === 401 || r.status === 403 ? `requires SuperAdmin (${r.status})` : `(${r.status}): ${err}`;
+          try {
+            await fetchApi("/settings", {
+              method: "PUT",
+              json: { key: k, value: v },
+            });
+          } catch (e: any) {
+            const err = e?.status ? String(e.message || "").slice(0, 80) : "cannot reach API";
+            failed = e?.status === 401 || e?.status === 403 ? `requires SuperAdmin (${e.status})` : e?.status ? `(${e.status}): ${err}` : err;
             break;
           }
         }
@@ -294,9 +277,11 @@ export default function SettingsPage() {
     } else if (dangerModal === "fleet") {
       setResetBusy(true);
       try {
-        const r = await fetch(`${API}/settings/reset`, {
+        // fetchRaw: the 404 branch (old backend) and j.code REAUTH_REQUIRED
+        // live beside the error — the throwing helper would discard them.
+        const r = await fetchRaw("/settings/reset", {
           method: "POST",
-          headers: { "Content-Type": "application/json", ...authHeaders() },
+          headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ scope: "fleet", confirm: "RESET" }),
         });
         if (r.status === 404) {

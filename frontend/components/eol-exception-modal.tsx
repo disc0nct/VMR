@@ -1,11 +1,11 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import Link from "next/link";
 import { Alert, Calendar, DateField, DatePicker, Input, Label, ListBox, Modal, Select, TextArea, TextField } from "@heroui/react";
 import { parseDate } from "@internationalized/date";
 import { Check } from "lucide-react";
 import { Badge, Button } from "./ui";
-import { API } from "./api";
+import { fetchApi } from "./api";
 
 
 /* ── Shared human labels + badge variants for lifecycle states ───────────────
@@ -79,41 +79,30 @@ export function EolExceptionModal({ deviceId, hostname, onClose, onDone }: {
   const expiryOk = !!expiresAt && expiresAt >= minDate && expiresAt <= maxDate;
   const canSubmit = reasonOk && ownerOk && expiryOk && !loading;
 
-  // Esc closes the modal (house pattern: findings triage + device rollback)
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
-
+  // No window keydown Esc closer: the HeroUI Modal below already dismisses
+  // on Esc via onOpenChange — a second closer double-handles (fires onClose
+  // twice and steals Esc from nested popovers like the DatePicker calendar).
   async function handleSubmit() {
     setErr("");
     setLoading(true);
-    const t = typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;
     try {
-      const res = await fetch(`${API}/lifecycle/exceptions`, {
+      const j = await fetchApi("/lifecycle/exceptions", {
         method: "POST",
-        headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) },
-        body: JSON.stringify({ deviceId, state, reason: reason.trim(), owner: owner.trim(), expiresAt: new Date(`${expiresAt}T23:59:59`).toISOString() }),
+        json: { deviceId, state, reason: reason.trim(), owner: owner.trim(), expiresAt: new Date(`${expiresAt}T23:59:59`).toISOString() },
       });
-      const j = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        const msg = typeof j.error === "string" ? j.error : "";
-        if (res.status === 403 && msg.includes("quorum")) {
-          setErr("A second approver must confirm this exception — it has been recorded as pending.");
-        } else if (res.status === 403) {
-          setErr("Requires Operator role to request an EOL exception.");
-        } else if (res.status === 409) {
-          setErr("This device already has an active exception — request a new one after it expires.");
-        } else {
-          setErr(`Failed: ${msg || JSON.stringify(j.error || res.status).slice(0, 160)}`);
-        }
-        setLoading(false);
-        return;
-      }
       onDone(j.exception || null);
     } catch (e: any) {
-      setErr(`Failed: ${String(e?.message || e).slice(0, 160)}`);
+      const status = e?.status;
+      const msg = typeof e?.message === "string" ? e.message : "";
+      if (status === 403 && msg.includes("quorum")) {
+        setErr("A second approver must confirm this exception — it has been recorded as pending.");
+      } else if (status === 403) {
+        setErr("Requires Operator role to request an EOL exception.");
+      } else if (status === 409) {
+        setErr("This device already has an active exception — request a new one after it expires.");
+      } else {
+        setErr(`Failed: ${(msg || `error ${status ?? "network"}`).slice(0, 160)}`);
+      }
       setLoading(false);
     }
   }
