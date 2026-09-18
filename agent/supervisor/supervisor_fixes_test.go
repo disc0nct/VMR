@@ -12,6 +12,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -290,6 +291,48 @@ func TestDrainQueuePreservesEndpoints(t *testing.T) {
 	}
 	if got[0] != "/api/v1/agents/d9/inventory" || got[1] != "/api/v1/remediations/t1/result" {
 		t.Fatalf("remediation result replayed to wrong endpoint: %v", got)
+	}
+	if n := queueDirSize(queueDir(cfg)); n != 0 {
+		t.Fatalf("queue must be empty after successful drain, %d bytes remain", n)
+	}
+}
+
+// Same-tick collision lock: two back-to-back enqueueTo calls can share one
+// time.Now() tick (identical UnixNano + identical sha256(time.Now())) so the
+// second WriteFile overwrites the first and its endpoint is lost
+// (TestDrainQueuePreservesEndpoints flaked ~1/4-5 this way). Rapid-fire N
+// enqueues must yield N files and N replayed posts.
+func TestEnqueueToSameTickUnique(t *testing.T) {
+	isolatePool(t)
+	hits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	cfg := Config{ServerURL: srv.URL, DataDir: dir}
+	const n = 50
+	for i := 0; i < n; i++ {
+		p := "/api/v1/agents/d9/inventory"
+		if i%2 == 1 {
+			p = "/api/v1/remediations/t1/result"
+		}
+		if err := enqueueTo(cfg, p, []byte(fmt.Sprintf(`{"i":%d}`, i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entries, err := os.ReadDir(queueDir(cfg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != n {
+		t.Fatalf("same-tick enqueues must not collide: want %d queue files, got %d", n, len(entries))
+	}
+	drainQueue(cfg, "d9")
+	if hits != n {
+		t.Fatalf("want %d replayed posts, got %d", n, hits)
 	}
 	if n := queueDirSize(queueDir(cfg)); n != 0 {
 		t.Fatalf("queue must be empty after successful drain, %d bytes remain", n)

@@ -4,6 +4,11 @@
 # Usage:
 #   ansible-playbook playbooks/application_update.yml -e "vmr_limit=WKS-012 app_name=chrome targetVersion=120.0"
 #   ansible-playbook playbooks/application_update.yml -e "vmr_limit=ubuntu-web01 app_name=chromium snap_channel=latest/stable"
+# VMR trigger header (playbooks engine line-parses `# trigger:`; see
+# backend/src/lib/playbooks.ts) — KEV-driven remediation entry point, spec
+# L145-150 (`# trigger: kev_added` / `# condition: risk > 90`).
+# trigger: kev_added
+# condition: risk > 90
 - name: Application Update – VMR (F06 extension)
   hosts: "{{ vmr_limit | default('all') }}"
   gather_facts: true

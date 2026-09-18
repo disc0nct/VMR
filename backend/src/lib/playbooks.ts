@@ -11,8 +11,15 @@
  * (no YAML package vendored — backend/package.json has none and the root
  * lockfile rules forbid hand-edits):
  *   - listPlaybooks(dir): read-only scan of *.yml/*.yaml, line-parsed for
- *     `- trigger: <name>`, `check_mode` and dryRun vars. Never throws
+ *     trigger headers, `check_mode` and dryRun vars. Never throws
  *     (unreadable files/dirs are skipped) so scheduler sweeps stay safe.
+ *     Dual trigger shape (ansible-validity): real ansible/playbooks/*.yml
+ *     carry `# trigger: <name>` YAML comments (a `- trigger:` list item is
+ *     NOT a valid Ansible play — no `hosts` — and breaks `ansible-playbook`
+ *     with an invalid-play error), while backend/tests/fixtures/playbooks/
+ *     keep the `- trigger: <name>` list-item shape (test-only, never
+ *     executed by ansible). The loader accepts BOTH; both shapes share the
+ *     same restricted trigger vocabulary (`kev_added` per spec L145-150).
  *   - findByTrigger(defs, name): spec L145 trigger matching.
  *   - assertDryRunGate(task, def): a dryRun task may only ride a playbook
  *     with check_mode support (mirrors the F06 `check_mode: dryRun` branch
@@ -38,7 +45,13 @@ export interface PlaybookDef {
 
 const TRIGGER_RE = /^\s*-\s*trigger\s*:\s*([A-Za-z0-9_.-]+)\s*$/;
 const TRIGGER_INLINE_RE = /^\s*trigger\s*:\s*([A-Za-z0-9_.-]+)\s*$/;
+// Comment-header shape for REAL playbooks (ansible-valid: pure comment, never
+// a play): `# trigger: <name>` — same restricted vocabulary as list items.
+// List-item support is kept for backend/tests/fixtures (test-only files).
+const TRIGGER_COMMENT_RE = /^\s*#\s*trigger\s*:\s*([A-Za-z0-9_.-]+)\s*$/;
 const CONDITION_RE = /^\s*condition\s*:\s*(.+?)\s*$/;
+// Comment companion for real playbooks: `# condition: <expr>` (same reason).
+const CONDITION_COMMENT_RE = /^\s*#\s*condition\s*:\s*(.+?)\s*$/;
 const PLAY_NAME_RE = /^\s*-\s*name\s*:\s*(.+?)\s*$/;
 
 /** Line-parse one playbook file (see module note: no YAML dep by design). */
@@ -54,11 +67,11 @@ export function parsePlaybookYaml(text: string, file: string): PlaybookDef {
   const lines = String(text || '').split('\n');
   for (const line of lines) {
     if (!def.trigger) {
-      const m = TRIGGER_RE.exec(line) || TRIGGER_INLINE_RE.exec(line);
+      const m = TRIGGER_RE.exec(line) || TRIGGER_INLINE_RE.exec(line) || TRIGGER_COMMENT_RE.exec(line);
       if (m) def.trigger = m[1];
     }
     if (!def.condition) {
-      const m = CONDITION_RE.exec(line);
+      const m = CONDITION_RE.exec(line) || CONDITION_COMMENT_RE.exec(line);
       if (m) def.condition = m[1].slice(0, 256);
     }
     if (!def.name) {

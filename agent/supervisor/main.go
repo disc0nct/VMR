@@ -35,6 +35,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -181,6 +182,13 @@ func enqueue(cfg Config, payload []byte) error {
 	return enqueueTo(cfg, "", payload)
 }
 
+// enqueueSeq disambiguates queued filenames within a single time.Now() tick.
+// Two back-to-back enqueueTo calls can share one tick (identical UnixNano +
+// identical sha256(time.Now().String())), so the second WriteFile would
+// overwrite the first and silently drop its endpoint. The atomic counter
+// suffix makes every name unique even within one tick (stdlib only, zero-dep).
+var enqueueSeq atomic.Uint64
+
 // enqueueTo stores payload with its POST target for replay by drainQueue.
 // Empty path means legacy/unknown target (drained as inventory).
 func enqueueTo(cfg Config, path string, payload []byte) error {
@@ -197,8 +205,9 @@ func enqueueTo(cfg Config, path string, payload []byte) error {
 	if err != nil {
 		return err
 	}
+	seq := enqueueSeq.Add(1)
 	sum := sha256.Sum256([]byte(time.Now().String()))
-	fn := filepath.Join(dir, fmt.Sprintf("%d_%s.json", time.Now().UnixNano(), hex.EncodeToString(sum[:])[:6]))
+	fn := filepath.Join(dir, fmt.Sprintf("%d_%06d_%s.json", time.Now().UnixNano(), seq%1000000, hex.EncodeToString(sum[:])[:6]))
 	return os.WriteFile(fn, env, 0600)
 }
 

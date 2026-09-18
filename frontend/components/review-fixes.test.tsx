@@ -137,7 +137,13 @@ describe("abort-safe effects (finding 4)", () => {
   it("EolPosture adopts the AbortController + sig.aborted pattern", () => {
     const src = read("widgets.tsx");
     const start = src.indexOf("export function EolPosture");
-    const block = src.slice(start, src.indexOf("function ErrorStateInline"));
+    // Structural end anchor: the next function defined in the file. (The
+    // shared ErrorState lives in ui.tsx — there is no local ErrorStateInline,
+    // so anchoring on it yields -1 and a silently mis-sliced block.)
+    const end = src.indexOf("function EmptyStateCompact");
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const block = src.slice(start, end);
     expect(block).toContain("AbortController");
     expect(block).toMatch(/sig\.aborted|signal\.aborted/);
   });

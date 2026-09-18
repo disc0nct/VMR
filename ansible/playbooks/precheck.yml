@@ -4,6 +4,9 @@
 # Usage:
 #   ansible-playbook playbooks/precheck.yml -e "vmr_limit=WKS-012 minDiskMb=500"
 #   ansible-playbook playbooks/precheck.yml -e "vmr_limit=all vmr_dry_run=true" --check
+# VMR trigger header (playbooks engine line-parses `# trigger:`; see
+# backend/src/lib/playbooks.ts) — runs as a stage of KEV-driven remediation.
+# trigger: kev_added
 - name: VMR Precheck (F05)
   hosts: "{{ vmr_limit | default('all') }}"
   gather_facts: true

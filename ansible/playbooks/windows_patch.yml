@@ -5,6 +5,11 @@
 # Usage:
 #   ansible-playbook playbooks/windows_patch.yml -e "vmr_limit=WKS-012 kb=KB5034441"
 #   ansible-playbook playbooks/windows_patch.yml -e "vmr_limit=WKS-012 dryRun=true" --check
+# VMR trigger header (playbooks engine line-parses `# trigger:`; see
+# backend/src/lib/playbooks.ts) — KEV-driven remediation entry point, spec
+# L145-150 (`# trigger: kev_added` / `# condition: risk > 90`).
+# trigger: kev_added
+# condition: risk > 90
 - name: Windows Patch – VMR (F06)
   hosts: "{{ vmr_limit | default('all') }}"
   gather_facts: true

@@ -3,6 +3,9 @@
 # Idempotent: only gathers package_facts and logs, no change.
 # Usage:
 #   ansible-playbook playbooks/postcheck.yml -e "vmr_limit=WKS-012 pkg=openssl targetVersion=3.0.14"
+# VMR trigger header (playbooks engine line-parses `# trigger:`; see
+# backend/src/lib/playbooks.ts) — runs as a stage of KEV-driven remediation.
+# trigger: kev_added
 - name: VMR Postcheck (F05)
   hosts: "{{ vmr_limit | default('all') }}"
   gather_facts: true

@@ -4,6 +4,9 @@
 # Idempotent: rescan is safe to re-run; compare is read-only.
 # Usage:
 #   ansible-playbook playbooks/validation.yml -e "vmr_limit=ubuntu-web01 vmr_api=http://localhost:3001/api/v1 vmr_token=xxx"
+# VMR trigger header (playbooks engine line-parses `# trigger:`; see
+# backend/src/lib/playbooks.ts) — runs as a stage of KEV-driven remediation.
+# trigger: kev_added
 - name: Validation – VMR rescan trigger + compare (F08)
   hosts: "{{ vmr_limit | default('all') }}"
   gather_facts: false

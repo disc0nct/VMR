@@ -29,6 +29,7 @@
     "ioredis": "^5.4.1",
     "jsonwebtoken": "^9.0.2",
     "multer": "^1.4.5-lts.1",
+    "nats": "^2.29.3",
     "node-forge": "^1.4.0",
     "pdfkit": "^0.20.2",
     "pino": "^9.3.2",

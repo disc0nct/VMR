@@ -5,6 +5,9 @@
 #   ansible-playbook playbooks/rollback.yml -e "vmr_limit=WKS-012 kb=KB5034441"
 #   ansible-playbook playbooks/rollback.yml -e "vmr_limit=ubuntu-web01 pkg=openssl targetVersion=3.0.2"
 #   ansible-playbook playbooks/rollback.yml -e "vmr_limit=ubuntu-web01 pkg=chromium"  # snap revert
+# VMR trigger header (playbooks engine line-parses `# trigger:`; see
+# backend/src/lib/playbooks.ts) — runs as a stage of KEV-driven remediation.
+# trigger: kev_added
 - name: Rollback – VMR (F09)
   hosts: "{{ vmr_limit | default('all') }}"
   become: true

@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -59,6 +60,46 @@ describe('playbooks loader (kev_added trigger)', () => {
   it('missing dir is an empty list, never a throw', async () => {
     const { listPlaybooks } = await import('../src/lib/playbooks.js');
     expect(listPlaybooks(path.join(here, 'does-not-exist'))).toEqual([]);
+  });
+
+  it('parses `# trigger:` comment headers (real playbooks) alongside list items', async () => {
+    const { parsePlaybookYaml } = await import('../src/lib/playbooks.js');
+    // Real ansible/playbooks/*.yml carry the trigger as a YAML comment so the
+    // file stays a pure list of valid Ansible plays; fixtures keep list items.
+    const viaComment = parsePlaybookYaml('# trigger: kev_added\n- name: unit\n  hosts: all\n', 'unit.yml');
+    expect(viaComment.trigger).toBe('kev_added');
+    const viaListItem = parsePlaybookYaml('- trigger: kev_added\n  condition: risk > 90\n- name: unit\n  hosts: all\n', 'unit.yml');
+    expect(viaListItem.trigger).toBe('kev_added');
+  });
+
+  it('every real ansible/playbooks file carries a kev_added trigger header', async () => {
+    const { listPlaybooks, findByTrigger } = await import('../src/lib/playbooks.js');
+    const defs = listPlaybooks(ANSIBLE_DIR);
+    expect(defs.length).toBeGreaterThanOrEqual(7);
+    // The loader's trigger vocabulary (spec L145-150) is `kev_added`: patch
+    // playbooks are KEV-remediation entry points, helpers run as stages of
+    // the same KEV-driven remediation — none may be trigger-less.
+    // Real playbooks carry the trigger ONLY as a `# trigger:` YAML comment
+    // (a `- trigger:` list item is not a valid Ansible play and breaks
+    // `ansible-playbook playbooks/<file>.yml` with an invalid-play error).
+    const kev = findByTrigger(defs, 'kev_added');
+    expect(kev.length).toBeGreaterThanOrEqual(1);
+    for (const f of ['windows_patch.yml', 'linux_patch.yml', 'application_update.yml', 'precheck.yml', 'postcheck.yml', 'validation.yml', 'rollback.yml']) {
+      const d = defs.find((d: any) => d.file === f);
+      expect(d, f).toBeDefined();
+      expect(d?.trigger, f).toBe('kev_added');
+      const raw = fs.readFileSync(path.join(ANSIBLE_DIR, f), 'utf8');
+      expect(raw, `${f} must carry the trigger via comment header`).toMatch(/^\s*#\s*trigger\s*:\s*kev_added\s*$/m);
+    }
+  });
+
+  it('no `- trigger:` list-item line remains in any real ansible/playbooks file', async () => {
+    const files = fs.readdirSync(ANSIBLE_DIR).filter((f) => f.endsWith('.yml') || f.endsWith('.yaml'));
+    expect(files.length).toBeGreaterThanOrEqual(7);
+    for (const f of files) {
+      const raw = fs.readFileSync(path.join(ANSIBLE_DIR, f), 'utf8');
+      expect(raw, `${f} must not contain a '- trigger:' list item (invalid Ansible play)`).not.toMatch(/^\s*-\s*trigger\s*:/m);
+    }
   });
 });
 
