@@ -263,4 +263,21 @@ describe("EST simpleenroll tenant pinning (HOLD fix)", () => {
     expect(r.status).toBe(200);
     expect(typeof r.body.deviceCert).toBe("string");
   }, 60000);
+
+  it("REGRESSION LOCK: non-default-tenant enroll audits to t_default (never the foreign id)", async () => {
+    const { tenant, deviceId: ownId } = await makeTenantDevice("lock");
+    const r = await postEst(makeCsr(ownId), { token: tenantToken(tenant.id), device: ownId, fp: null });
+    expect(r.status).toBe(200);
+    // API contract still returns the real device tenant.
+    expect(String(r.body.tenantId)).toBe(String(tenant.id));
+    const audit: any = await prisma.auditEvent.findFirst({
+      where: { action: "device.cert_issued", targetId: ownId },
+      orderBy: { createdAt: "desc" },
+    });
+    expect(audit).not.toBeNull();
+    expect(audit.tenantId).toBe("t_default");
+    const rawAfter: any = (audit as any).afterJson;
+    const after = typeof rawAfter === "string" ? JSON.parse(rawAfter) : rawAfter;
+    expect(String(after?.deviceTenant)).toBe(String(tenant.id));
+  }, 60000);
 });
