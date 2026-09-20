@@ -143,6 +143,20 @@ export function buildRollbackParams(task: TaskLike): RollbackTaskParams {
     };
   }
 
+  // offline_pkg_install rollback: NEVER re-install the bundle. The generic
+  // preState-restore branch below would replay the install (params carry url
+  // + sha256), turning a rollback into a second install of the same bytes.
+  // The safe inverse is removing the package via the native managers.
+  if (action === "offline_pkg_install") {
+    const pkg: string = params.pkg || params.name || preState.pkg || preState.name || "unknown";
+    return {
+      action: "software_remove",
+      params: { pkg, rollback: true },
+      command: `dpkg --remove ${pkg} || rpm -e ${pkg} || apk del ${pkg} || pacman -R ${pkg}`,
+      description: `remove offline-installed ${pkg}`,
+    };
+  }
+
   // Generic rollback for other actions: restore preState
   if (preState && Object.keys(preState).length) {
     return {

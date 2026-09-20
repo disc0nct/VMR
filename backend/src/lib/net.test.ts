@@ -1,5 +1,5 @@
-import { describe, it, expect } from "vitest";
-import { getLanUrls, resolveServerUrl, backendPort } from "./net.js";
+import { describe, it, expect, afterEach } from "vitest";
+import { getLanUrls, resolveServerUrl, backendPort, configuredPublicUrl } from "./net.js";
 import type { NetworkInterfaceInfo } from "node:os";
 
 function nic(address: string, family: string = "IPv4", internal = false, extra: any = {}): NetworkInterfaceInfo {
@@ -67,5 +67,41 @@ describe("backendPort", () => {
     process.env.PORT = "abc";
     expect(backendPort()).toBe(3001);
     if (prev === undefined) delete process.env.PORT; else process.env.PORT = prev;
+  });
+});
+
+describe("configuredPublicUrl (S10: bundle URLs prefer configured origin over Host)", () => {
+  afterEach(() => {
+    delete process.env.VMR_PUBLIC_URL;
+    delete process.env.SERVER_URL;
+  });
+  const req = (host: string, query: any = {}) => ({ protocol: "http", get: () => host, query });
+  it("unset env keeps historical behavior (Host wins when non-loopback)", () => {
+    expect(configuredPublicUrl()).toBeNull();
+    expect(resolveServerUrl(req("vmr.corp.local:3001"), 3001)).toBe("http://vmr.corp.local:3001");
+  });
+  it("VMR_PUBLIC_URL pins the origin (Host ignored, loopback fallback bypassed)", () => {
+    process.env.VMR_PUBLIC_URL = "https://vmr.example.com:3001/";
+    expect(configuredPublicUrl()).toBe("https://vmr.example.com:3001");
+    expect(resolveServerUrl(req("evil.example:3001"), 3001)).toBe("https://vmr.example.com:3001");
+    expect(resolveServerUrl(req("localhost:3001"), 3001)).toBe("https://vmr.example.com:3001");
+  });
+  it("SERVER_URL is the legacy alias; VMR_PUBLIC_URL wins over it", () => {
+    process.env.SERVER_URL = "http://10.9.9.9:3001";
+    expect(resolveServerUrl(req("vmr.corp.local:3001"), 3001)).toBe("http://10.9.9.9:3001");
+    process.env.VMR_PUBLIC_URL = "https://pinned.example:3001";
+    expect(resolveServerUrl(req("vmr.corp.local:3001"), 3001)).toBe("https://pinned.example:3001");
+  });
+  it("explicit ?serverUrl= still wins over the configured URL", () => {
+    process.env.VMR_PUBLIC_URL = "https://pinned.example:3001";
+    expect(resolveServerUrl(req("h:3001", { serverUrl: "http://10.9.9.9:3001/" }), 3001)).toBe("http://10.9.9.9:3001");
+  });
+  it("garbage configured values read as unset (never a broken origin)", () => {
+    for (const bad of ["not-a-url", "ftp://x/y", ""]) {
+      process.env.VMR_PUBLIC_URL = bad;
+      delete process.env.SERVER_URL;
+      expect(configuredPublicUrl()).toBeNull();
+    }
+    expect(resolveServerUrl(req("vmr.corp.local:3001"), 3001)).toBe("http://vmr.corp.local:3001");
   });
 });

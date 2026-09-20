@@ -84,7 +84,7 @@ var allowList = map[string]bool{
 	"self_update":     true, // agent binary self-update: server pushes {binaryUrl, sha256}; staged swap via svc reinstall
 	"system_reboot":   true, "pip_update": true, "npm_update": true, "snapshot_create": true,
 	"posture_audit": true, // read-only Lynis/Apotrope audit + report push (on-demand from the UI)
-	"offline_pkg_install": true, // offline file install: server-mirrored deb/rpm via sha-pinned URL (Track B)
+	"offline_pkg_install": true, // offline file install: server-mirrored deb/rpm/apk/arch via sha-pinned URL (Track B)
 }
 
 func loadConfig(p string) Config {
@@ -2010,7 +2010,8 @@ func postcheckVersionOK(installed, target string) bool {
 }
 
 // installedVersion queries the ACTUAL installed version of pkg from the OS:
-// dpkg-query/dpkg -s or rpm on Linux, registry inventory on Windows.
+// dpkg-query/dpkg -s, rpm, pacman -Q, or apk info on Linux, registry
+// inventory on Windows.
 // Returns "" when not installed/unknown (fail-closed for callers).
 func installedVersion(pkg string) string {
 	pkg = strings.TrimSpace(pkg)
@@ -2046,7 +2047,86 @@ func installedVersion(pkg string) string {
 			}
 		}
 	}
+	if _, err := exec.LookPath("pacman"); err == nil {
+		// pacman -Q <pkg> prints "name version" (argv, no shell).
+		if out, code := runCmd(10*time.Second, "pacman", "-Q", pkg); code == 0 {
+			if v := parsePacmanQVersion(pkg, out); v != "" {
+				return v
+			}
+		}
+	}
+	if _, err := exec.LookPath("apk"); err == nil {
+		// apk existence gate (-e exits 0 when installed) then version via
+		// -v ("name-version"); both are argv, never a shell string.
+		if _, code := runCmd(10*time.Second, "apk", "info", "-e", pkg); code == 0 {
+			if out, code := runCmd(10*time.Second, "apk", "info", "-v", pkg); code == 0 {
+				if v := parseApkInfoVVersion(pkg, out); v != "" {
+					return v
+				}
+			}
+		}
+	}
 	return ""
+}
+
+// parsePacmanQVersion extracts the version for pkg from `pacman -Q` output
+// ("name version" per line). Returns "" when pkg is absent. Pure helper.
+func parsePacmanQVersion(pkg, out string) string {
+	pkg = strings.TrimSpace(pkg)
+	if pkg == "" {
+		return ""
+	}
+	for _, line := range strings.Split(out, "\n") {
+		f := strings.Fields(strings.TrimSpace(line))
+		if len(f) < 2 {
+			continue
+		}
+		if f[0] == pkg {
+			return strings.TrimSpace(f[1])
+		}
+	}
+	return ""
+}
+
+// parseApkInfoVVersion extracts the version for pkg from `apk info -v`
+// output ("name-version" per line, e.g. "musl-1.2.5-r0" -> "1.2.5-r0").
+// The split is the first "-" followed by a digit so dashed names
+// ("foo-bar-1.2.3-r0" -> name "foo-bar") stay intact. Returns "" when pkg
+// is absent. Pure helper.
+func parseApkInfoVVersion(pkg, out string) string {
+	pkg = strings.TrimSpace(pkg)
+	if pkg == "" {
+		return ""
+	}
+	for _, raw := range strings.Split(out, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		name, ver := splitApkNameVersion(line)
+		if name == pkg && ver != "" {
+			return ver
+		}
+		// Bare existence line from `apk info -e` carries no version.
+		if line == pkg {
+			continue
+		}
+	}
+	return ""
+}
+
+// splitApkNameVersion splits an "name-version" token at the first dash
+// followed by a digit. Returns ("", "") when no such split exists.
+func splitApkNameVersion(s string) (string, string) {
+	for i := 0; i < len(s); i++ {
+		if s[i] != '-' {
+			continue
+		}
+		if i+1 < len(s) && s[i+1] >= '0' && s[i+1] <= '9' {
+			return s[:i], s[i+1:]
+		}
+	}
+	return "", ""
 }
 
 func handlePostCheck(params map[string]interface{}) (string, int) {
@@ -2418,7 +2498,7 @@ func execute(cfg Config, deviceID, action string, params map[string]interface{},
 		case "windows":
 			stdout, exitCode = execWindows(cfg.DataDir, action, pkg, kb, name, svc, regKey, regValue, regData, regType, port, dirFW, script, params)
 		default: // linux
-			stdout, exitCode = execLinux(action, pkg, name, svc, port, script, params)
+			stdout, exitCode = execLinux(cfg, action, pkg, name, svc, port, script, params)
 		}
 	}
 
@@ -2430,7 +2510,7 @@ func execute(cfg Config, deviceID, action string, params map[string]interface{},
 	// what unblocks re-dispatch after a mid-task mirror-provision without an
 	// agent restart (the running process's PATH predates the install, but
 	// resultManagerFacts reads disk truth via well-known locations).
-	if action == "pkg_update" || action == "software_remove" || action == "pip_update" || action == "npm_update" {
+	if action == "pkg_update" || action == "software_remove" || action == "pip_update" || action == "npm_update" || action == "offline_pkg_install" {
 		payload["managers"] = resultManagerFacts()
 	}
 	b, _ := json.Marshal(payload)
@@ -3367,18 +3447,19 @@ func handleNpmUpdate(pkg string, params map[string]interface{}) (string, int) {
 }
 
 // --- offline_pkg_install helpers (pure parts unit-tested; ASCII-only) ---
-// Contract: params {pkg, kind: 'deb'|'rpm', sha256: 64-hex,
+// Contract: params {pkg, kind: 'deb'|'rpm'|'apk'|'arch', sha256: 64-hex,
 // url: server absolute URL, targetVersion?}.
 // The sha256 is MANDATORY (fail closed, mirroring packages.go msiSha
 // precedent): the agent never installs downloaded bytes without an
 // integrity check. deb installs with dpkg -i then apt-get install -f;
-// rpm installs with rpm -U then a manager dep fix. Post-install evidence
-// mirrors pip_update (installed-version attestation).
+// rpm installs with rpm -U then a manager dep fix; arch installs with
+// pacman -U the staged file; apk installs with apk add the staged file.
+// Post-install evidence mirrors pip_update (installed-version attestation).
 
 const offlineMaxDownloadBytes int64 = 500 * 1024 * 1024
 
 // validateOfflinePkgParams validates the offline_pkg_install contract.
-// Returns pkg, kind (lowercased deb|rpm), sha (lowercased hex), url,
+// Returns pkg, kind (lowercased deb|rpm|apk|arch), sha (lowercased hex), url,
 // targetVersion. Pure helper so it is unit-testable.
 func validateOfflinePkgParams(params map[string]interface{}) (pkg, kind, sha, url, targetVersion string, err error) {
 	if params == nil {
@@ -3397,8 +3478,8 @@ func validateOfflinePkgParams(params map[string]interface{}) (pkg, kind, sha, ur
 	}
 	kind, _ = params["kind"].(string)
 	kind = strings.ToLower(strings.TrimSpace(kind))
-	if kind != "deb" && kind != "rpm" {
-		return "", "", "", "", "", fmt.Errorf("offline_pkg_install requires kind deb|rpm")
+	if kind != "deb" && kind != "rpm" && kind != "apk" && kind != "arch" {
+		return "", "", "", "", "", fmt.Errorf("offline_pkg_install requires kind deb|rpm|apk|arch")
 	}
 	sha, _ = params["sha256"].(string)
 	sha = strings.ToLower(strings.TrimSpace(sha))
@@ -3427,8 +3508,13 @@ func validateOfflinePkgParams(params map[string]interface{}) (pkg, kind, sha, ur
 // Pure helper so it is unit-testable.
 func offlineStagedPath(sha, kind string) string {
 	ext := ".deb"
-	if kind == "rpm" {
+	switch kind {
+	case "rpm":
 		ext = ".rpm"
+	case "apk":
+		ext = ".apk"
+	case "arch":
+		ext = ".pkg.tar.zst"
 	}
 	short := sha
 	if len(short) > 16 {
@@ -3443,17 +3529,73 @@ func offlineShaMismatchMsg(want, got string) string {
 	return fmt.Sprintf("offline_pkg_install sha256 mismatch: want %s got %s", want, got)
 }
 
-func handleOfflinePkgInstall(params map[string]interface{}) (string, int) {
+// offlineInstallCmd builds the single-shot install binary+argv for the
+// file-based kinds (arch/apk). deb/rpm keep their multi-step sequences
+// inline in handleOfflinePkgInstall. Pure helper so command shape is
+// unit-testable without shelling out. staged is a sha-derived temp path
+// (hex + fixed extension), pkg was safeShellToken-gated in
+// validateOfflinePkgParams; both travel as argv, never through a shell.
+func offlineInstallCmd(kind, staged string) (bin string, args []string) {
+	switch kind {
+	case "arch":
+		return "pacman", []string{"-U", "--noconfirm", staged}
+	case "apk":
+		return "apk", []string{"add", staged}
+	default:
+		return "", nil
+	}
+}
+
+// isServerBundleURL reports whether rawURL points at the VMR server itself
+// (primary ServerURL or any failover ServerURLs entry). Server bundles ride
+// the pinned mirror client (private CA pin via buildTransport); genuinely
+// external URLs keep the plain client. Empty config means server-owned by
+// construction (offline bundles are always server-mirrored), so it returns
+// true to stay on the pinned path. Pure helper so it is unit-testable.
+func isServerBundleURL(cfg Config, rawURL string) bool {
+	u := strings.TrimSpace(rawURL)
+	if u == "" {
+		return false
+	}
+	var candidates []string
+	if s := strings.TrimRight(strings.TrimSpace(cfg.ServerURL), "/"); s != "" {
+		candidates = append(candidates, s)
+	}
+	for _, s := range cfg.ServerURLs {
+		if s = strings.TrimRight(strings.TrimSpace(s), "/"); s != "" {
+			candidates = append(candidates, s)
+		}
+	}
+	if len(candidates) == 0 {
+		return true
+	}
+	for _, c := range candidates {
+		if strings.HasPrefix(u, c) {
+			return true
+		}
+	}
+	return false
+}
+
+func handleOfflinePkgInstall(cfg Config, params map[string]interface{}) (string, int) {
 	pkg, kind, sha, url, targetVersion, verr := validateOfflinePkgParams(params)
 	if verr != nil {
 		log.Printf("offline_pkg_install refused: %v", verr)
 		return verr.Error(), 1
 	}
 	staged := offlineStagedPath(sha, kind)
-	// Task-carried URL (server absolute URL): plain client with system roots.
-	// Integrity comes from the mandatory sha256 above, not the TLS pin
-	// (same public-fallback model as installMsiFromURL in packages.go).
-	got, derr := downloadFileHashed(staged, url, offlineMaxDownloadBytes)
+	// Bundle URL is always the VMR server itself: fetch through the pinned
+	// mirror client (private CA pin + mTLS + fingerprint via
+	// buildTransport, same as posture sync / manager mirror provisioning).
+	// Genuinely-external URLs keep the plain client with system roots;
+	// integrity still comes from the mandatory sha256 above.
+	var got string
+	var derr error
+	if isServerBundleURL(cfg, url) {
+		got, derr = downloadFileHashedPinned(cfg, staged, url, offlineMaxDownloadBytes)
+	} else {
+		got, derr = downloadFileHashed(staged, url, offlineMaxDownloadBytes)
+	}
 	if derr != nil {
 		os.Remove(staged)
 		return fmt.Sprintf("offline_pkg_install download failed: %v", derr), 1
@@ -3476,6 +3618,15 @@ func handleOfflinePkgInstall(params map[string]interface{}) (string, int) {
 		}
 		if dCode != 0 && fCode == 0 {
 			instCode = 0
+		}
+	} else if kind == "arch" || kind == "apk" {
+		// File-based kinds: staged bundle via the native manager as argv
+		// (never through a shell; pkg was safeShellToken-gated above and
+		// staged is sha-derived hex + fixed extension).
+		if bin, args := offlineInstallCmd(kind, staged); bin != "" {
+			combined, instCode = runCmd(30*time.Minute, bin, args...)
+		} else {
+			return fmt.Sprintf("offline_pkg_install: unknown kind %q", kind), 1
 		}
 	} else {
 		rOut, rCode := runCmd(30*time.Minute, "rpm", "-U", staged)
@@ -3986,7 +4137,7 @@ func execWindows(dataDir string, action, pkg, kb, name, svc, regKey, regValue, r
 	case "snapshot_create":
 		return handleSnapshotWindows()
 	case "offline_pkg_install":
-		return "offline_pkg_install not applicable on windows (deb/rpm linux only)", 1
+		return "offline_pkg_install not applicable on windows (linux only)", 1
 	case "run_scan":
 		return "scan handled by supervisor inventory cycle", 0
 	default:
@@ -3994,7 +4145,7 @@ func execWindows(dataDir string, action, pkg, kb, name, svc, regKey, regValue, r
 	}
 }
 
-func execLinux(action, pkg, name, svc, port, script string, params map[string]interface{}) (string, int) {
+func execLinux(cfg Config, action, pkg, name, svc, port, script string, params map[string]interface{}) (string, int) {
 	switch action {
 	case "patch_install":
 		// apt full-upgrade / dnf-yum update --security / zypper patch /
@@ -4096,7 +4247,7 @@ func execLinux(action, pkg, name, svc, port, script string, params map[string]in
 		}
 		return runCmd(15*time.Minute, bin2, args2...)
 	case "offline_pkg_install":
-		return handleOfflinePkgInstall(params)
+		return handleOfflinePkgInstall(cfg, params)
 	case "service_disable":
 		if svc == "" {
 			return "service_disable requires service", 1

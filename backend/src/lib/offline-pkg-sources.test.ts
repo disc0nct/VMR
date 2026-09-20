@@ -127,6 +127,8 @@ describe('offline-pkg-sources distro/arch normalization', () => {
     expect(normalizeArchForKind('arm64', 'deb')).toBe('arm64');
     expect(normalizeArchForKind('arm64', 'rpm')).toBe('aarch64');
     expect(normalizeArchForKind('x64', 'arch')).toBe('x86_64');
+    expect(normalizeArchForKind('aarch64', 'arch')).toBe('aarch64');
+    expect(normalizeArchForKind('arm64', 'arch')).toBe('aarch64');
   });
 
   it('alpine branch pinning + pruned detection', () => {
@@ -210,6 +212,25 @@ describe('resolveOfflinePkg per-distro fixtures (stubbed fetch, no live network)
     expect(r.reason).toMatch(/pruned/i);
   });
 
+  it('Arch non-x86_64 refuses explicitly without egress (ArchLinuxARM not wired)', async () => {
+    const spy = vi.fn(async () => ({ ok: false, status: 500, headers: { get: () => null }, arrayBuffer: async () => new Uint8Array() }));
+    const r = await resolveOfflinePkg(
+      { pkg: 'openssl', targetVersion: '3.0.14-1', distro: 'arch', arch: 'aarch64' },
+      { fetchImpl: spy as unknown as FetchImpl },
+    );
+    expect(r.ok).toBe(false);
+    if (r.ok !== false) return;
+    expect(r.code).toBe('PACKAGE_NOT_MIRRORED');
+    expect(r.reason).toMatch(/ArchLinuxARM/i);
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it('Arch x86_64 candidate URL carries the normalized arch suffix', () => {
+    const cands = buildOfflinePkgCandidates({ pkg: 'openssl', targetVersion: '3.0.14-1', distro: 'arch', arch: 'amd64' });
+    expect(cands.length).toBeGreaterThan(0);
+    expect(cands[0].url).toContain('-x86_64.pkg.tar.zst');
+  });
+
   it('unknown distro and invalid inputs use the existing taxonomy', async () => {
     const unk = await resolveOfflinePkg(
       { pkg: 'openssl', targetVersion: '1.0', distro: 'windows', arch: 'x64' },
@@ -230,6 +251,37 @@ describe('resolveOfflinePkg per-distro fixtures (stubbed fetch, no live network)
     );
     expect(latest.ok).toBe(false);
     if (latest.ok === false) expect(latest.reason).toMatch(/pinned/i);
+  });
+
+  it('404-then-success: a 404 first candidate falls through to the next mirror in order', async () => {
+    // The old stubFetch([], bytes) answered 200 for ANY url, so ordering was
+    // never exercised. Here the first ubuntu candidate (pool/main) 404s and
+    // the second (pool/universe) succeeds - the resolver must skip and win.
+    const bytes = 'FAKE-ubuntu-ordering-1.2.3';
+    const seen: string[] = [];
+    const fetchImpl: FetchImpl = async (url: string) => {
+      seen.push(url);
+      if (url.includes('/pool/main/')) {
+        return { ok: false, status: 404, headers: { get: () => null }, arrayBuffer: async () => new Uint8Array() };
+      }
+      const b = Buffer.from(bytes);
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: (n: string) => (n.toLowerCase() === 'content-length' ? String(b.length) : null) },
+        arrayBuffer: async () => b,
+      };
+    };
+    const r = await resolveOfflinePkg(
+      { pkg: 'openssl', targetVersion: '1.2.3', distro: 'ubuntu', arch: 'x64' },
+      { fetchImpl },
+    );
+    expect(r.ok).toBe(true);
+    if (r.ok !== true) return;
+    expect(r.sha256).toBe(shaOf(bytes));
+    expect(r.url).toContain('/pool/universe/');
+    expect(seen.length).toBeGreaterThanOrEqual(2);
+    expect(seen[0]).toContain('/pool/main/');
   });
 
   it('all-404 maps to PACKAGE_NOT_MIRRORED; size cap maps to UPSTREAM_UNAVAILABLE', async () => {

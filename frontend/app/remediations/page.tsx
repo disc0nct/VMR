@@ -364,9 +364,17 @@ export default function RemediationsPage() {
   async function createOfflineTask(t: any) {
     const b = fallbackBundles[t.id];
     if (!b) return;
+    // S8: the server resolver refuses unpinned versions (fallback-resolve
+    // 409s on missing/'latest', resolveOfflinePkg requires a pinned
+    // targetVersion). Refuse here too - never send a doomed request.
+    const pinned = typeof b.targetVersion === "string" ? b.targetVersion.trim() : "";
+    if (!pinned || pinned === "latest") {
+      flash("Cannot create the offline install task - the bundle has no pinned version (offline bundles require an exact upstream version, not 'latest'). Resolve again from a task with a pinned targetVersion.");
+      return;
+    }
     setFallbackBusyId(t.id + "create");
     try {
-      const params = { pkg: b.pkg, kind: b.kind, sha256: b.sha256, url: b.url, targetVersion: b.targetVersion || "latest" };
+      const params = { pkg: b.pkg, kind: b.kind, sha256: b.sha256, url: b.url, targetVersion: pinned };
       const body: any = { deviceId: t.deviceId, action: "offline_pkg_install", params };
       if (t.findingId) body.findingId = t.findingId;
       const j = await fetchApi(`/remediations`, { method: "POST", json: body });
@@ -922,6 +930,11 @@ export default function RemediationsPage() {
                       // result-detail expander (bundles exist before any result).
                       const bundle = fallbackBundles[t.id];
                       if (bundle) {
+                        // S8: the server refuses unpinned offline versions, so
+                        // the create button stays disabled without a pinned
+                        // targetVersion (honest tooltip + hint, no doomed POST).
+                        const pinnedVersion = typeof bundle.targetVersion === "string" ? bundle.targetVersion.trim() : "";
+                        const versionPinned = Boolean(pinnedVersion) && pinnedVersion !== "latest";
                         rows.push(
                           <Table.Row key={`${t.id}-fallback`} id={`${t.id}-fallback`}>
                             <Table.Cell colSpan={8} className="bg-[var(--bg-app)]">
@@ -935,12 +948,21 @@ export default function RemediationsPage() {
                                       <span className="block mono text-2xs break-all">URL: {String(bundle.url || "-")}</span>
                                       <span className="block mono text-2xs break-all">SHA256: {String(bundle.sha256 || "-")}</span>
                                       <span className="block mt-1">Package {String(bundle.pkg || target)} ({String(bundle.kind || "package")}) target {String(bundle.targetVersion || "latest")}{fallbackSignalOf(t) ? ` - failure signal: ${fallbackSignalOf(t)}` : ""}. Third-party bytes: dispatch needs tenant opt-in (allowThirdPartyFallback).</span>
+                                      {!versionPinned ? (
+                                        <span className="block mt-1 font-medium">Pinned version required - offline bundles need an exact upstream version, not &apos;latest&apos;. Resolve again from a task with a pinned targetVersion.</span>
+                                      ) : null}
                                     </Alert.Description>
                                   </Alert.Content>
                                 </Alert>
                                 <div className="flex gap-2 mt-2 flex-wrap items-center">
                                   <Chip color="warning" variant="soft" size="sm" className="font-mono text-2xs">{String(bundle.kind || "offline package")}</Chip>
-                                  <Button variant="primary" size="sm" loading={fallbackBusyId === t.id + "create"} onPress={() => createOfflineTask(t)}>Create offline install task</Button>
+                                  {!versionPinned ? (
+                                    <Chip color="danger" variant="soft" size="sm" className="font-mono text-2xs">needs pinned version</Chip>
+                                  ) : null}
+                                  <Tooltip>
+                                    <Tooltip.Trigger><span className="inline-flex" tabIndex={0}><Button variant="primary" size="sm" loading={fallbackBusyId === t.id + "create"} disabled={!versionPinned} onPress={() => createOfflineTask(t)}>Create offline install task</Button></span></Tooltip.Trigger>
+                                    <Tooltip.Content>{versionPinned ? "Create the offline install task (goes to pending approval)" : "Disabled - the bundle has no pinned version; offline bundles require an exact upstream version, not 'latest'"}</Tooltip.Content>
+                                  </Tooltip>
                                   <Button variant="ghost" size="sm" onPress={() => dismissFallbackBundle(t.id)}>Dismiss</Button>
                                 </div>
                               </div>

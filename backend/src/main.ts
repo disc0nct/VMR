@@ -43,6 +43,7 @@ import './worker/scan-watchdog.js';
 import './worker/epss-refresh.js';
 import './worker/msrc-refresh.js';
 import './worker/posture-sweep.js';
+import './worker/offline-bundle-gc.js';
 import './worker/command-bus.js';
 import { startTrivyReleaseWatcher } from './worker/trivy-release.js';
 if (process.env.NODE_ENV !== 'test') startTrivyReleaseWatcher();

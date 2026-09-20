@@ -6,6 +6,7 @@ describe('remediation timeout taxonomy (Tier 2)', () => {
     expect(actionTimeoutMs('pkg_update')).toBe(15 * 60 * 1000);
     expect(actionTimeoutMs('patch_install')).toBe(45 * 60 * 1000);
     expect(actionTimeoutMs('postcheck')).toBe(2 * 60 * 1000);
+    expect(actionTimeoutMs('offline_pkg_install')).toBe(45 * 60 * 1000); // bundle download + install + dep fix
     expect(actionTimeoutMs('unknown_action')).toBe(15 * 60 * 1000); // default
   });
 

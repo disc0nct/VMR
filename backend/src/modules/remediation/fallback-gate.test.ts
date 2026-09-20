@@ -27,11 +27,17 @@ const uid = () => Math.random().toString(36).slice(2, 8);
 const opFor = (tenantId: string) =>
   `Bearer ${jwt.sign({ sub: 'test-fb-op-' + uid(), email: 'fbop@test.local', role: 'Operator', tenantId }, JWT_SECRET, { expiresIn: '1h' })}`;
 
+const BUNDLE_SHA = 'a'.repeat(64);
+// Pinned test origin: schedule calls pass ?serverUrl= so the dispatch
+// same-origin bundle pin (B5) resolves deterministically under supertest.
+const BUNDLE_ORIGIN = 'http://127.0.0.1:3001';
+const QS = `?serverUrl=${encodeURIComponent(BUNDLE_ORIGIN)}`;
+
 const OFFLINE_PARAMS = {
   pkg: 'fb-probe-pkg',
   kind: 'deb',
-  sha256: 'a'.repeat(64),
-  url: 'https://example.invalid/pool/fb-probe-pkg_2.0_amd64.deb',
+  sha256: BUNDLE_SHA,
+  url: `${BUNDLE_ORIGIN}/api/v1/agent/offline-pkg/${BUNDLE_SHA}`,
   targetVersion: '2.0',
 };
 
@@ -60,9 +66,10 @@ async function mkPolicy(tenantId: string, cfg: any): Promise<any> {
   return p;
 }
 
-// Direct row create: POST /remediations cannot mint offline_pkg_install (the
-// create enum is Track C's to extend) - the gate must judge such rows however
-// they arrive (fallback-resolve endpoint, future auto paths).
+// Direct row create: POST /remediations DOES accept offline_pkg_install (the
+// create enum includes it), but these rows are normally minted from
+// fallback-resolve params — the gate must judge such rows however they
+// arrive (direct POST, fallback-resolve params, future auto paths).
 async function mkOfflineTask(tenantId: string, deviceId: string): Promise<any> {
   const params = { ...OFFLINE_PARAMS };
   const payloadHash = hashPayloadShort(params);
@@ -146,7 +153,7 @@ describe('dispatchTaskCore fallback gate (HTTP)', () => {
     const auth = opFor(t.id);
     const ap = await request(app).post(`/api/v1/remediations/${task.id}/approve`).set('Authorization', auth).send({});
     expect([200, 201]).toContain(ap.status);
-    const s = await request(app).post(`/api/v1/remediations/${task.id}/schedule`).set('Authorization', auth).send({ windowId: 'immediate', force: true });
+    const s = await request(app).post(`/api/v1/remediations/${task.id}/schedule${QS}`).set('Authorization', auth).send({ windowId: 'immediate', force: true });
     expect(s.status).toBe(403);
     expect(s.body.code).toBe('FALLBACK_BLOCKED');
     expect(String(s.body.error)).toContain('allowThirdPartyFallback');
@@ -165,7 +172,7 @@ describe('dispatchTaskCore fallback gate (HTTP)', () => {
     const auth = opFor(t.id);
     const ap = await request(app).post(`/api/v1/remediations/${task.id}/approve`).set('Authorization', auth).send({});
     expect([200, 201]).toContain(ap.status);
-    const s = await request(app).post(`/api/v1/remediations/${task.id}/schedule`).set('Authorization', auth).send({ windowId: 'immediate', force: true });
+    const s = await request(app).post(`/api/v1/remediations/${task.id}/schedule${QS}`).set('Authorization', auth).send({ windowId: 'immediate', force: true });
     expect(s.status).toBe(200);
     expect(s.body.task.status).toBe('dispatched');
   }, 30000);

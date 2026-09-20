@@ -232,11 +232,11 @@ func TestTrackBOfflineStagedPath(t *testing.T) {
 }
 
 func TestTrackBOfflineValidationPaths(t *testing.T) {
-	if out, code := handleOfflinePkgInstall(nil); code == 0 || !strings.Contains(out, "requires") {
+	if out, code := handleOfflinePkgInstall(Config{}, nil); code == 0 || !strings.Contains(out, "requires") {
 		t.Fatalf("nil params must fail, got %d %q", code, out)
 	}
 	badSha := map[string]interface{}{"pkg": "nginx", "kind": "deb", "sha256": "zzz", "url": "https://x/y"}
-	if out, code := handleOfflinePkgInstall(badSha); code == 0 || !strings.Contains(out, "sha256") {
+	if out, code := handleOfflinePkgInstall(Config{}, badSha); code == 0 || !strings.Contains(out, "sha256") {
 		t.Fatalf("bad sha must fail with sha256, got %d %q", code, out)
 	}
 }
@@ -251,7 +251,7 @@ func TestTrackBOfflineShaMismatchRefusal(t *testing.T) {
 		"sha256": strings.Repeat("d", 64),
 		"url":    srv.URL + "/nginx.deb",
 	}
-	out, code := handleOfflinePkgInstall(params)
+	out, code := handleOfflinePkgInstall(Config{ServerURL: srv.URL, DataDir: t.TempDir()}, params)
 	if code == 0 {
 		t.Fatalf("sha mismatch must fail, got %q", out)
 	}

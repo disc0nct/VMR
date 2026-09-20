@@ -31,7 +31,7 @@ export async function sweepLegacyTasks(): Promise<{ invalidPkgQuarantined: numbe
   // --- 1. Stuck invalid-pkg tasks (never deliverable) ---
   try {
     const stuck = await prisma.remediationTask.findMany({
-      where: { status: { in: ['scheduled', 'pending_approval'] }, action: { in: ['pkg_update', 'software_remove', 'pip_update', 'npm_update'] } },
+      where: { status: { in: ['scheduled', 'pending_approval'] }, action: { in: ['pkg_update', 'software_remove', 'pip_update', 'npm_update', 'offline_pkg_install'] } },
       select: { id: true, paramsJson: true, status: true },
       take: 500,
     });
@@ -56,7 +56,7 @@ export async function sweepLegacyTasks(): Promise<{ invalidPkgQuarantined: numbe
   // --- 2. False-verified tasks (verified under the old absence rules) ---
   try {
     const verified = await prisma.remediationTask.findMany({
-      where: { status: 'verified', action: { in: ['pkg_update', 'software_remove', 'pip_update', 'npm_update'] } },
+      where: { status: 'verified', action: { in: ['pkg_update', 'software_remove', 'pip_update', 'npm_update', 'offline_pkg_install'] } },
       select: { id: true, resultJson: true },
       take: 500,
     });

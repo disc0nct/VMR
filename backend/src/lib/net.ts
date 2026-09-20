@@ -72,14 +72,36 @@ export function backendPort(): number {
 }
 
 /**
+ * Configured public base URL for server-baked URLs (bundle links, install
+ * scripts). VMR_PUBLIC_URL wins, SERVER_URL is the legacy alias. Must be an
+ * absolute http(s) URL; anything else reads as unset (fail-open to the
+ * historical Host/LAN behavior, never a garbage origin).
+ */
+export function configuredPublicUrl(): string | null {
+  const raw = (process.env.VMR_PUBLIC_URL || process.env.SERVER_URL || '').trim().replace(/\/+$/, '');
+  if (!raw) return null;
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    return raw;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Resolve the server base URL to bake into agent install scripts.
- * Explicit ?serverUrl= wins. Otherwise the request Host is used — EXCEPT when
- * it is a loopback name (localhost/127.x/::1), which no other machine can
- * reach; in that case fall back to this host's primary LAN URL.
+ * Precedence: explicit ?serverUrl= > configured VMR_PUBLIC_URL/SERVER_URL >
+ * request Host (non-loopback only) > primary LAN URL. The Host header is
+ * attacker-controlled, so deployments behind NAT/reverse-proxies set
+ * VMR_PUBLIC_URL to pin bundle URLs baked into signed params; the loopback
+ * fallback (LAN primary, never localhost) is unchanged when unset.
  */
 export function resolveServerUrl(req: { protocol: string; get: (h: string) => string | undefined; query: any }, port?: number): string {
   const explicit = typeof req.query?.serverUrl === 'string' ? req.query.serverUrl.trim() : '';
   if (explicit) return explicit.replace(/\/$/, '');
+  const configured = configuredPublicUrl();
+  if (configured) return configured;
   const p = port ?? backendPort();
   const host = (req.get('host') || '').split(':')[0].toLowerCase().replace(/^\[|\]$/g, '');
   const loopback = host === '' || host === 'localhost' || host === '127.0.0.1' || host === '::1' || host.startsWith('127.');

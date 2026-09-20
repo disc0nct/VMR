@@ -243,7 +243,15 @@ export function normalizeArchForKind(raw: unknown, kind: OfflinePkgKind): string
     aarch64: 'aarch64',
   };
   if (kind === 'deb') return debMap[s] || s || 'amd64';
-  if (kind === 'arch') return 'x86_64';
+  // arch: archive.archlinux.org hosts x86_64 only. ARM Arch lives on a
+  // separate project (ArchLinuxARM, different hosts/keys) that is NOT wired
+  // as a byte source — the resolver refuses non-x86_64 explicitly rather
+  // than mis-resolving a URL that can never exist.
+  if (kind === 'arch') {
+    if (s === 'x86-64' || s === 'x64' || s === 'amd64' || s === 'x86_64' || s === '') return 'x86_64';
+    if (s === 'aarch64' || s === 'arm64') return 'aarch64';
+    return s;
+  }
   // rpm + apk share the kernel-arch vocabulary.
   return rpmMap[s] || s || 'x86_64';
 }
@@ -482,9 +490,11 @@ export function buildOfflinePkgCandidates(input: OfflinePkgInput): OfflinePkgCan
     return out;
   }
 
-  // arch linux: Arch Linux Archive snapshots.
+  // arch linux: Arch Linux Archive snapshots (x86_64 only — ARM Arch is a
+  // separate project whose mirrors are not wired; refused explicitly below).
+  const archArch = normalizeArchForKind(input.arch, 'arch');
   out.push({
-    url: `https://archive.archlinux.org/packages/${first}/${pkg}/${pkg}-${version}-x86_64.pkg.tar.zst`,
+    url: `https://archive.archlinux.org/packages/${first}/${pkg}/${pkg}-${version}-${archArch}.pkg.tar.zst`,
     origin: 'arch-archive',
   });
   return out;
@@ -599,6 +609,12 @@ export async function resolveOfflinePkg(
 
   const kind = kindForDistro(token);
   const arch = normalizeArchForKind(input?.arch, kind);
+  // Arch ARM is a separate project (ArchLinuxARM, different mirror network
+  // and signing keys) — not wired as a byte source. Refuse explicitly so a
+  // non-x86_64 Arch host never gets a mis-resolved archive URL.
+  if (kind === 'arch' && arch !== 'x86_64') {
+    return { ok: false, code: 'PACKAGE_NOT_MIRRORED', reason: `Arch ${arch} packages live on ArchLinuxARM mirrors, which are not wired as fallback sources — only x86_64 (archive.archlinux.org) is supported`, distro: token, origin: 'arch-archive' };
+  }
   const maxBytes = opts?.maxBytes ?? OFFLINE_PKG_MAX_BYTES;
   const fetchImpl = opts?.fetchImpl ?? defaultFetch();
   if (!fetchImpl) {

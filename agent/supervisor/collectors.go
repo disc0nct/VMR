@@ -377,6 +377,67 @@ func parseDpkgStatus(data string) []map[string]string {
 	return pkgs
 }
 
+// parsePacmanQ parses `pacman -Q` output ("name version" per line) into
+// vendor=arch rows. Pure helper so it is unit-testable.
+func parsePacmanQ(data string) []map[string]string {
+	var out []map[string]string
+	for _, raw := range strings.Split(data, "\n") {
+		f := strings.Fields(strings.TrimSpace(raw))
+		if len(f) < 2 {
+			continue
+		}
+		name, ver := strings.TrimSpace(f[0]), strings.TrimSpace(f[1])
+		if name == "" || ver == "" {
+			continue
+		}
+		out = append(out, map[string]string{"name": name, "version": ver, "vendor": "arch"})
+	}
+	return out
+}
+
+// pacmanPackages collects `pacman -Q` (Arch; fail-soft when absent).
+func pacmanPackages() []map[string]string {
+	if _, err := exec.LookPath("pacman"); err != nil {
+		return nil
+	}
+	out, err := exec.Command("pacman", "-Q").Output()
+	if err != nil {
+		return nil
+	}
+	return parsePacmanQ(string(out))
+}
+
+// parseApkInfoV parses `apk info -v` output ("name-version" per line,
+// e.g. "musl-1.2.5-r0") into vendor=apk rows via splitApkNameVersion
+// (first dash followed by a digit). Pure helper so it is unit-testable.
+func parseApkInfoV(data string) []map[string]string {
+	var out []map[string]string
+	for _, raw := range strings.Split(data, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		name, ver := splitApkNameVersion(line)
+		if name == "" || ver == "" {
+			continue
+		}
+		out = append(out, map[string]string{"name": name, "version": ver, "vendor": "apk"})
+	}
+	return out
+}
+
+// apkPackages collects `apk info -v` (Alpine; fail-soft when absent).
+func apkPackages() []map[string]string {
+	if _, err := exec.LookPath("apk"); err != nil {
+		return nil
+	}
+	out, err := exec.Command("apk", "info", "-v").Output()
+	if err != nil {
+		return nil
+	}
+	return parseApkInfoV(string(out))
+}
+
 func linuxPackages() []map[string]string {
 	var pkgs []map[string]string
 	// Debian/Ubuntu: parse /var/lib/dpkg/status (fast, no subprocess)
@@ -394,6 +455,11 @@ func linuxPackages() []map[string]string {
 			}
 		}
 	}
+	// Arch/Alpine additive inventory (fail-soft: absent tools yield nil).
+	// Same row shape as dpkg/rpm rows (name, version, vendor); arch is
+	// enriched by normalizeSoftwareRows. Never touches dpkg/rpm parsing.
+	pkgs = append(pkgs, pacmanPackages()...)
+	pkgs = append(pkgs, apkPackages()...)
 	// Additive language-ecosystem inventory (fail-soft: absent tools yield nil).
 	// vendor is free-form in the backend Software model, so "pip"/"npm" land
 	// today with no migration. Canonical names only (never paths) so the
@@ -1453,6 +1519,7 @@ func managerCapabilities() map[string]bool {
 		probe("rpm", "rpm")
 		probe("zypper", "zypper")
 		probe("pacman", "pacman")
+		probe("apk", "apk")
 		probe("pip", "pip3", "pip")
 		probe("npm", "npm")
 		probe("python", "python3", "python")

@@ -128,4 +128,39 @@ describe("remediations page fallback wiring (source contract)", () => {
     expect(src).toContain("<Alert status=\"warning\">");
     expect(src).toContain("<Chip color=\"warning\"");
   });
+  it("S8: refuses unpinned versions in the UI (disabled button + honest hint, no doomed POST)", () => {
+    const src = readSrc("app/remediations/page.tsx");
+    // Guard mirrors the server resolver (resolveOfflinePkg 409s on
+    // missing/'latest'): createOfflineTask returns before fetchApi, and the
+    // button is disabled without a pinned targetVersion.
+    expect(src).toContain("versionPinned");
+    expect(src).toContain("disabled={!versionPinned}");
+    expect(src).toContain("Pinned version required");
+    expect(src).toContain("not 'latest'");
+    expect(src).toContain("Cannot create the offline install task - the bundle has no pinned version");
+  });
+});
+
+describe("fetch ordering + redirects (backend-owned, documented here)", () => {
+  it("frontend helper never fetches: 404-then-success candidate ordering lives in resolveOfflinePkg", () => {
+    // The resolver tries mirror candidates in order, skipping 404s until one
+    // answers 200 (backend/src/lib/offline-pkg-sources.ts). The frontend only
+    // merges the Track C {params, bundle} shape - it must not reimplement
+    // ordering, so this file stays fetch-free by design.
+    const helper = readSrc("components/remediation-fallback.ts");
+    expect(helper).not.toContain("fetch(");
+    expect(helper).not.toContain("fallback-resolve");
+  });
+  it("redirect rejection belongs to the backend (HTTPS allowlist), not the UI", () => {
+    // NOTE: no redirect test here on purpose. Bundle bytes must come from
+    // OFFLINE_PKG_ALLOWED_HOSTS over HTTPS (isAllowedDownloadUrl); the UI
+    // never fetches bundle bytes at all, so a frontend redirect test would
+    // pin nothing. Covered by backend/src/lib/offline-pkg-sources.test.ts
+    // (allowlist test) and the download path in
+    // backend/src/modules/remediation/offline-fallback.test.ts.
+    const src = readSrc("app/remediations/page.tsx");
+    expect(src).toContain("j.params");
+    expect(src).toContain("j.bundle");
+    expect(src).not.toContain("isAllowedDownloadUrl");
+  });
 });
