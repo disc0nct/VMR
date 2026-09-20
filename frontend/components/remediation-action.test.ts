@@ -53,6 +53,34 @@ describe("pickRemediationAction kernel purge routing", () => {
   });
 });
 
+describe("pickRemediationAction vendor routing", () => {
+  it("routes correlation pip findings (vendor pip, no trivy target) to pip_update", () => {
+    const f = {
+      evidenceJson: { software: { name: "tornado", version: "6.1", vendor: "pip", arch: "x86_64" }, matchedAlias: true },
+      vulnerability: { fixedVersion: "6.5.6" },
+    };
+    const r = pickRemediationAction(f);
+    expect(r?.action).toBe("pip_update");
+    expect(r?.pkg).toBe("tornado");
+    expect(r?.targetVersion).toBe("6.5.6");
+  });
+  it("routes correlation npm findings (vendor npm, no target) to npm_update", () => {
+    const f = {
+      evidenceJson: { software: { name: "lodash", version: "4.17.20", vendor: "npm" } },
+      vulnerability: { fixedVersion: "4.17.21" },
+    };
+    const r = pickRemediationAction(f);
+    expect(r?.action).toBe("npm_update");
+    expect(r?.pkg).toBe("lodash");
+  });
+  it("trivy pip target rows still pip_update; debian vendor still pkg_update", () => {
+    const pip = { evidenceJson: { software: { name: "requests", version: "2.28.0" }, target: "usr/local/lib/python3.8/dist-packages" }, vulnerability: { fixedVersion: "2.32.0" } };
+    expect(pickRemediationAction(pip)?.action).toBe("pip_update");
+    const deb = { evidenceJson: { software: { name: "curl", version: "7.68.0", vendor: "debian" }, target: "curl_7.68.0_amd64.deb" }, vulnerability: { fixedVersion: "7.68.0-1ubuntu2.25" } };
+    expect(pickRemediationAction(deb)?.action).toBe("pkg_update");
+  });
+});
+
 // Fix #5: HeroUI v3 buttons fire onPress (RAC press semantics: pointer +
 // keyboard). Raw onClick on a HeroUI Button misses Space-key activation.
 // No jsdom in this harness — assert the source contract: the listed HeroUI

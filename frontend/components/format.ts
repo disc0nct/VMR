@@ -204,8 +204,12 @@ export function pickRemediationAction(f: any): { action: "pip_update" | "npm_upd
   if (!pkg) return null;
   if (isKernelPinnedName(pkg)) return { action: "software_remove", pkg, targetVersion: "latest", purge: true };
   const pinned = firstFixed(f?.vulnerability?.fixedVersion ?? "latest");
-  if (/python|pip|site-packages|dist-packages/i.test(target)) return { action: "pip_update", pkg, targetVersion: pinned };
-  if (/npm|node\.js|javascript/i.test(target)) return { action: "npm_update", pkg, targetVersion: pinned };
+  // Vendor routing (mirrors backend bulk-create + auto-dispatch): correlation
+  // findings carry software.vendor but no trivy target path, so target-only
+  // matching minted doomed pkg_update tasks for pip/npm packages.
+  const vendor = String((ev as any)?.software?.vendor || "").toLowerCase();
+  if (vendor === "pip" || /python|pip|site-packages|dist-packages/i.test(target)) return { action: "pip_update", pkg, targetVersion: pinned };
+  if (vendor === "npm" || /npm|node\.js|javascript/i.test(target)) return { action: "npm_update", pkg, targetVersion: pinned };
   return { action: "pkg_update", pkg, targetVersion: pinned };
 }
 

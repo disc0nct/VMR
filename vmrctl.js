@@ -38,6 +38,60 @@ async function req(method, p, body) {
 }
 const j = (o) => JSON.stringify(o, null, 2);
 
+// --- Remediation-action routing (JS mirror of frontend
+// components/format.ts pickRemediationAction + lib/finding-package.ts
+// derivePackageForAction/firstFixed + isKernelPinnedName). Keep in step:
+// trivy language-package evidence (target "Python"/site-packages, or an
+// npm target) routes to the language managers; version-pinned kernel
+// packages route to software_remove+purge (the CLI refuses those with
+// guidance — kernel removal stays a console decision); everything else
+// keeps the OS manager (pkg_update). Previously this CLI hardcoded
+// pkg_update, which minted doomed apt tasks for pip/npm findings (the
+// API INVALID_PKG gate refused them).
+function ctlFirstFixed(raw) {
+  const first = String(raw ?? '').split(',')[0].trim();
+  return !first || /^none$/i.test(first) ? 'latest' : first;
+}
+function ctlDerivePackageForAction(raw) {
+  let ev = raw;
+  if (typeof ev === 'string') { try { ev = JSON.parse(ev); } catch { return ''; } }
+  if (!ev || typeof ev !== 'object') return '';
+  const s = (v) => String(v ?? '').trim();
+  const sw = ev.software && typeof ev.software === 'object' ? s(ev.software.name) : '';
+  if (sw) return sw;
+  const rawPkg = s(ev.pkg);
+  if (rawPkg && rawPkg !== s(ev.target) && !ev.os && !ev.lifecycle) return rawPkg;
+  if (s(ev.package)) return s(ev.package);
+  const prior = ev.priorEvidence && typeof ev.priorEvidence === 'object'
+    ? s(ev.priorEvidence.software?.name) || s(ev.priorEvidence.pkg)
+    : '';
+  return prior;
+}
+function ctlIsKernelPinnedName(pkg) {
+  const s = String(pkg || '');
+  if (!s.startsWith('linux-')) return false;
+  let rest = s.slice(6);
+  const hm = /^hwe-\d+\.\d+-(.*)$/.exec(rest);
+  if (hm) rest = hm[1];
+  return ['headers-', 'image-', 'modules-extra-', 'modules-'].some(
+    (fam) => rest.startsWith(fam) && rest.length > fam.length && rest[fam.length] >= '0' && rest[fam.length] <= '9',
+  );
+}
+function ctlPickRemediationAction(f) {
+  const ev = f?.evidenceJson || {};
+  const target = String(ev.target || '');
+  const pkg = ctlDerivePackageForAction(ev);
+  if (!pkg) return null;
+  if (ctlIsKernelPinnedName(pkg)) return { action: 'software_remove', pkg, targetVersion: 'latest', purge: true };
+  const pinned = ctlFirstFixed(f?.vulnerability?.fixedVersion ?? 'latest');
+  // Vendor routing mirrors the console/backend (bulk-create + auto-dispatch):
+  // correlation findings carry software.vendor but no trivy target path.
+  const vendor = String(ev.software?.vendor || '').toLowerCase();
+  if (vendor === 'pip' || /python|pip|site-packages|dist-packages/i.test(target)) return { action: 'pip_update', pkg, targetVersion: pinned };
+  if (vendor === 'npm' || /npm|node\.js|javascript/i.test(target)) return { action: 'npm_update', pkg, targetVersion: pinned };
+  return { action: 'pkg_update', pkg, targetVersion: pinned };
+}
+
 async function main() {
   const [cmd, ...args] = process.argv.slice(2);
   switch (cmd) {
@@ -106,19 +160,26 @@ async function main() {
       const f = await req('GET', `/findings/${args[1]}`);
       const finding = f.finding;
       const isKb = (finding.vulnerability.fixedVersion || '').startsWith('KB');
-      const pkgName = finding.evidenceJson?.software?.name;
-      if (!isKb && (!pkgName || /^CVE-/i.test(pkgName) || /^EOL-/i.test(pkgName))) {
-        console.error('✗ cannot remediate: finding has no package name (evidenceJson.software.name missing). Inspect finding evidence and pass explicit pkg via API.');
+      if (isKb) {
+        const d = await req('POST', '/remediations', { deviceId: args[0], findingId: args[1], action: 'patch_install', params: { kb: finding.vulnerability.fixedVersion, cve: finding.vulnerability.cveId } });
+        console.log(`✓ task ${d.task.id} (${d.task.status}) — Ed25519 signed; approve with: node vmrctl.js approve ${d.task.id}`);
+        break;
+      }
+      // Ecosystem routing (mirror of the console Remediate button): pip/npm
+      // findings route to their language managers instead of apt/dpkg.
+      const lang = ctlPickRemediationAction(finding);
+      if (!lang) {
+        console.error('✗ cannot remediate: finding has no package name (no software/pkg identity in evidence). Inspect finding evidence and pass explicit pkg via API.');
         process.exit(1);
       }
-      // Kernel-pinned and OS-label rows mint doomed pkg_update tasks (the API
+      // Kernel-pinned and OS-label rows mint doomed tasks (the API
       // INVALID_PKG gate would refuse them): fail here with guidance instead.
-      if (!isKb && (/^linux-(headers|image|modules)-/i.test(pkgName) || /windows.+os|\(os\)/i.test(pkgName) || /\.msu$/i.test(pkgName))) {
-        console.error(`✗ cannot remediate '${pkgName}' via pkg_update (kernel-pinned/OS-label — use the console Remediate button which routes purge/KB correctly).`);
+      if (lang.action === 'software_remove' || /^linux-(headers|image|modules)-/i.test(lang.pkg) || /windows.+os|\(os\)/i.test(lang.pkg) || /\.msu$/i.test(lang.pkg)) {
+        console.error(`✗ cannot remediate '${lang.pkg}' via CLI (kernel-pinned/OS-label — use the console Remediate button which routes purge/KB correctly).`);
         process.exit(1);
       }
-      const d = await req('POST', '/remediations', { deviceId: args[0], findingId: args[1], action: isKb ? 'patch_install' : 'pkg_update', params: isKb ? { kb: finding.vulnerability.fixedVersion, cve: finding.vulnerability.cveId } : { pkg: pkgName, targetVersion: finding.vulnerability.fixedVersion || 'latest', cve: finding.vulnerability.cveId } });
-      console.log(`✓ task ${d.task.id} (${d.task.status}) — Ed25519 signed; approve with: node vmrctl.js approve ${d.task.id}`);
+      const d = await req('POST', '/remediations', { deviceId: args[0], findingId: args[1], action: lang.action, params: { pkg: lang.pkg, targetVersion: lang.targetVersion, cve: finding.vulnerability.cveId } });
+      console.log(`✓ task ${d.task.id} (${d.task.status}, ${lang.action} ${lang.pkg}) — Ed25519 signed; approve with: node vmrctl.js approve ${d.task.id}`);
       break;
     }
     case 'approve': {

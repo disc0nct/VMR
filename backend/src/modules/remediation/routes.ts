@@ -373,10 +373,16 @@ remediationRouter.get('/', async (req, res) => {
 // fourth heavy fetch on every 10s poll). One aggregated groupBy instead.
 // Same request-tenant scoping as the list route. Registered before /:id.
 remediationRouter.get('/counts', async (req, res) => {
+  // deviceId filter (was: ignored — the endpoint returned fleet-global
+  // counts even when callers passed ?deviceId, unlike the list route).
+  const deviceId = typeof req.query.deviceId === 'string' && req.query.deviceId.trim()
+    ? req.query.deviceId.trim()
+    : undefined;
   const data = await withDb(async () => {
     const tenantId = await currentTenantId(req);
     const where: any = {};
     if (tenantId) where.tenantId = tenantId;
+    if (deviceId) where.deviceId = deviceId;
     // groupBy overloads reject the narrowed tuple on this generated client;
     // any-cast matches the file's warn-by-design any convention for payloads.
     const rows: any[] = await (prisma.remediationTask.groupBy as any)({ by: ['status'], where, _count: { status: true } });
@@ -389,7 +395,8 @@ remediationRouter.get('/counts', async (req, res) => {
     }
     return { counts, total, source: 'db' };
   }, async () => {
-    const tasks: any[] = (remediationRouter as any).memoryTasks || [];
+    let tasks: any[] = (remediationRouter as any).memoryTasks || [];
+    if (deviceId) tasks = tasks.filter((t) => String((t as any)?.deviceId) === deviceId);
     const counts: Record<string, number> = {};
     for (const t of tasks) counts[String((t as any)?.status)] = (counts[String((t as any)?.status)] || 0) + 1;
     return { counts, total: tasks.length, source: 'fallback' };

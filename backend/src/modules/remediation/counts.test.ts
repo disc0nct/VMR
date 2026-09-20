@@ -47,4 +47,34 @@ describe('remediation counts endpoint', () => {
       await prisma.tenant.delete({ where: { id: otherTenant.id } }).catch(() => {});
     }
   }, 30000);
+
+  it('scopes counts by ?deviceId like the list route (was: fleet-global)', async () => {
+    if (!(await isDbAvailable())) return;
+    const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
+    const tid = tenant!.id;
+    const tag = uid();
+    const devA: any = await prisma.device.create({ data: { id: 'dev_cntA_' + tag, tenantId: tid, hostname: 'cntA-' + tag, os: 'Linux', osVersion: '22.04', arch: 'x64', criticality: 2, group: 'default' } as any });
+    const devB: any = await prisma.device.create({ data: { id: 'dev_cntB_' + tag, tenantId: tid, hostname: 'cntB-' + tag, os: 'Linux', osVersion: '22.04', arch: 'x64', criticality: 2, group: 'default' } as any });
+    try {
+      const mk = (deviceId: string, status: string) =>
+        prisma.remediationTask.create({ data: { tenantId: tid, deviceId, action: 'pkg_update', paramsJson: JSON.stringify({ pkg: 'openssl' }), payloadHash: 'ph-' + uid(), status } as any });
+      await mk(devA.id, 'pending_approval');
+      await mk(devA.id, 'failed');
+      await mk(devB.id, 'pending_approval');
+      const ra = await request(app).get(`/api/v1/remediations/counts?deviceId=${devA.id}`).set('Authorization', bearer());
+      expect(ra.status).toBe(200);
+      expect(ra.body.total).toBe(2);
+      expect(ra.body.counts?.pending_approval).toBe(1);
+      expect(ra.body.counts?.failed).toBe(1);
+      const rb = await request(app).get(`/api/v1/remediations/counts?deviceId=${devB.id}`).set('Authorization', bearer());
+      expect(rb.status).toBe(200);
+      expect(rb.body.total).toBe(1);
+      const rn = await request(app).get('/api/v1/remediations/counts?deviceId=dev_does_not_exist_' + tag).set('Authorization', bearer());
+      expect(rn.status).toBe(200);
+      expect(rn.body.total).toBe(0);
+    } finally {
+      await prisma.remediationTask.deleteMany({ where: { deviceId: { in: [devA.id, devB.id] } } }).catch(() => {});
+      await prisma.device.deleteMany({ where: { id: { in: [devA.id, devB.id] } } }).catch(() => {});
+    }
+  }, 30000);
 });
