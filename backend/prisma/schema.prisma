@@ -263,7 +263,7 @@ model RemediationTask {
   signature    String?
   approvalId   String?
   windowId     String?
-  status       String   @default("pending_approval") // pending_approval, scheduled, dispatched, executing, success, failed, rolled_back, verified
+  status       String   @default("pending_approval") // pending_approval, scheduled, dispatched, executing, success, failed, rolled_back, verified, verify_failed, rejected, cancelled
   dryRun       Boolean  @default(false)
   resultJson   Json? // {exitCode, stdout, preHash: sha256(JSON(preState)), postHash, attestationSig, precheck, verification, receivedAt}
   rollbackJson Json? // richer: {preState, postState, reason, revertedTo, compensatingAction, inverseFrom, command, snapshotAt, note}

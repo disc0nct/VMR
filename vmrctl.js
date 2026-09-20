@@ -9,8 +9,9 @@
  *   node vmrctl.js enroll-token                        # generate 15m agent enrollment token
  *   node vmrctl.js scan <deviceId>                     # request a scan (agent runs on next heartbeat)
  *   node vmrctl.js remediate <deviceId> <findingId>    # create remediation task (pending approval)
- *   node vmrctl.js approve <taskId>                    # approve
- *   node vmrctl.js dispatch <taskId>                   # schedule/immediate dispatch
+  *   node vmrctl.js approve <taskId>                    # approve
+  *   node vmrctl.js dispatch <taskId>                   # schedule/immediate dispatch
+  *   node vmrctl.js cancel <taskId> <reason>            # stop a scheduled/dispatched task (queued work never starts)
  *   node vmrctl.js fallback-resolve <taskId>           # resolve offline bundle for a failed locate/version task
  *   node vmrctl.js create-offline <taskId>            # resolve bundle + create offline_pkg_install task (pending approval)
  *   node vmrctl.js audit [n]                           # last n audit events (chain-verified)
@@ -193,6 +194,13 @@ async function main() {
     case 'dispatch': {
       const d = await req('POST', `/remediations/${args[0]}/schedule`, { windowId: 'immediate' });
       console.log(`✓ dispatched → ${d.task.status} — agent executes on next heartbeat (60s)`);
+      break;
+    }
+    case 'cancel': {
+      const reason = args.slice(1).join(' ').trim();
+      if (!args[0] || reason.length < 5) { console.error('Usage: node vmrctl.js cancel <taskId> <reason, min 5 chars>'); process.exit(1); }
+      const d = await req('POST', `/remediations/${args[0]}/cancel`, { reason });
+      console.log(`✓ cancelled → ${d.task.status} — queued work will not start; work already on the host runs out (no remote abort)`);
       break;
     }
     case 'fallback-resolve': {

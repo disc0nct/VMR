@@ -28,11 +28,11 @@ import {
   Tooltip,
 } from "@heroui/react";
 import type { SortDescriptor } from "@heroui/react";
-import { BadgeCheck, Check, RotateCcw, Send, Trash2, Undo2, X } from "lucide-react";
+import { BadgeCheck, Ban, Check, RotateCcw, Send, Trash2, Undo2, X } from "lucide-react";
 import { fetchApi, fetchRaw } from "../../components/api";
 import { isFallbackCandidate, fallbackSignalOf } from "../../components/remediation-fallback";
 
-const STATUSES = ["All", "pending_approval", "scheduled", "dispatched", "executing", "success", "verified", "failed", "verify_failed", "rolled_back", "rejected"] as const;
+const STATUSES = ["All", "pending_approval", "scheduled", "dispatched", "executing", "success", "verified", "failed", "verify_failed", "rolled_back", "rejected", "cancelled"] as const;
 
 export default function RemediationsPage() {
   const { can, is, role } = useRole();
@@ -110,6 +110,12 @@ export default function RemediationsPage() {
   const [rollbackReason, setRollbackReason] = useState("operator rollback");
   const [rejectTarget, setRejectTarget] = useState<any | null>(null);
   const [rejectReason, setRejectReason] = useState("");
+  // Cancel a live task (scheduled/dispatched/executing -> cancelled): stops
+  // queued work from starting and suppresses late results. Honest limit —
+  // work already executing on the host runs out (no remote abort); the modal
+  // says so before the operator confirms.
+  const [cancelTarget, setCancelTarget] = useState<any | null>(null);
+  const [cancelReason, setCancelReason] = useState("");
 
   const [refreshing, setRefreshing] = useState(false);
 
@@ -312,6 +318,8 @@ export default function RemediationsPage() {
         flash(`Task approved.${need}${blocks.length ? ` Warning: ${blocks.join("; ")} (${gp.managers?.reason || gp.kb?.reason || "see task"}).` : ""}`);
       } else if (verb === "reject") {
         flash("Task rejected. This is final — the finding stays open.");
+      } else if (verb === "cancel") {
+        flash("Task cancelled — queued work will not start. Work already executing on the host runs out (no remote abort); the finding is back open.");
       } else if (verb === "verify") {
         flash(j.task?.status === "verified_fixed" ? "Verified — the fix is confirmed on the host." : "Verification ran.");
       } else if (verb === "rollback") {
@@ -407,6 +415,11 @@ export default function RemediationsPage() {
     setRejectReason("");
   }
 
+  function openCancel(t: any) {
+    setCancelTarget(t);
+    setCancelReason("");
+  }
+
   // Optimized batch op: ONE request for the whole selection (single HTTP
   // round-trip; server applies per-item rules and reports each outcome).
   async function bulkAct(verb: "approve" | "reject" | "delete", body: object = {}) {
@@ -447,6 +460,15 @@ export default function RemediationsPage() {
     const id = rejectTarget.id;
     setRejectTarget(null);
     act(id, "reject", { reason });
+  }
+
+  function confirmCancel() {
+    if (!cancelTarget) return;
+    const reason = cancelReason.trim();
+    if (reason.length < 5) return; // button is disabled below 5 chars; guard here too
+    const id = cancelTarget.id;
+    setCancelTarget(null);
+    act(id, "cancel", { reason });
   }
 
   function paramsOf(t: any): any {
@@ -599,7 +621,7 @@ export default function RemediationsPage() {
                     {(statusFilter === "All" || statusFilter === "pending_approval") && (
                       <Button variant="secondary" className="button--reject" onClick={() => { setRejectReason(""); setBulkRejectOpen(true); }}><X size={14} className="shrink-0" />Reject</Button>
                     )}
-                    {(statusFilter === "All" || statusFilter === "success" || statusFilter === "verified" || statusFilter === "failed" || statusFilter === "verify_failed" || statusFilter === "rolled_back" || statusFilter === "rejected") && (
+                    {(statusFilter === "All" || statusFilter === "success" || statusFilter === "verified" || statusFilter === "failed" || statusFilter === "verify_failed" || statusFilter === "rolled_back" || statusFilter === "rejected" || statusFilter === "cancelled") && (
                       <Button variant="danger" onClick={() => setBulkDeleteOpen(true)}><Trash2 size={14} className="shrink-0" />Delete</Button>
                     )}
                   </>
@@ -801,6 +823,11 @@ export default function RemediationsPage() {
                                     <Tooltip.Trigger><span className="opacity-50" tabIndex={0}><Button variant="ghost" isIconOnly disabled aria-label="Dispatch now"><Send size={14} className="shrink-0" /></Button></span></Tooltip.Trigger>
                                     <Tooltip.Content>Requires Operator role to dispatch</Tooltip.Content>
                                   </Tooltip>
+                                ) : t.status === "dispatched" || t.status === "executing" ? (
+                                  <Tooltip>
+                                    <Tooltip.Trigger><span className="opacity-50" tabIndex={0}><Button variant="ghost" isIconOnly disabled aria-label="Cancel task"><Ban size={14} className="shrink-0" /></Button></span></Tooltip.Trigger>
+                                    <Tooltip.Content>Requires Operator role to cancel</Tooltip.Content>
+                                  </Tooltip>
                                 ) : t.status === "success" ? (
                                   <>
                                     <Tooltip>
@@ -852,12 +879,20 @@ export default function RemediationsPage() {
                                   </Tooltip>
                                 </>
                               ) : t.status === "scheduled" ? (
-                                <Tooltip>
-                                  <Tooltip.Trigger>
-                                    <Button variant="primary" isIconOnly aria-label="Dispatch now" loading={busyId === t.id + "schedule"} onClick={() => act(t.id, "schedule", { windowId: "immediate" })}><Send size={14} className="shrink-0" /></Button>
-                                  </Tooltip.Trigger>
-                                  <Tooltip.Content>Dispatch now</Tooltip.Content>
-                                </Tooltip>
+                                <>
+                                  <Tooltip>
+                                    <Tooltip.Trigger>
+                                      <Button variant="primary" isIconOnly aria-label="Dispatch now" loading={busyId === t.id + "schedule"} onClick={() => act(t.id, "schedule", { windowId: "immediate" })}><Send size={14} className="shrink-0" /></Button>
+                                    </Tooltip.Trigger>
+                                    <Tooltip.Content>Dispatch now</Tooltip.Content>
+                                  </Tooltip>
+                                  <Tooltip>
+                                    <Tooltip.Trigger>
+                                      <Button variant="ghost" isIconOnly aria-label="Cancel task" loading={busyId === t.id + "cancel"} onClick={() => openCancel(t)}><Ban size={14} className="shrink-0" /></Button>
+                                    </Tooltip.Trigger>
+                                    <Tooltip.Content>Cancel — queued work will not start</Tooltip.Content>
+                                  </Tooltip>
+                                </>
                               ) : t.status === "dispatched" || t.status === "executing" ? (
                                 silentOver60 ? (
                                   <span className="flex items-center gap-1.5">
@@ -868,9 +903,23 @@ export default function RemediationsPage() {
                                       </Tooltip.Trigger>
                                       <Tooltip.Content>Re-dispatch immediately</Tooltip.Content>
                                     </Tooltip>
+                                    <Tooltip>
+                                      <Tooltip.Trigger>
+                                        <Button variant="ghost" isIconOnly aria-label="Cancel task" loading={busyId === t.id + "cancel"} onClick={() => openCancel(t)}><Ban size={14} className="shrink-0" /></Button>
+                                      </Tooltip.Trigger>
+                                      <Tooltip.Content>Cancel — stops re-delivery; running work finishes</Tooltip.Content>
+                                    </Tooltip>
                                   </span>
                                 ) : (
-                                  <span className="mono text-2xs text-text-muted self-center">waiting for agent (≤60s)</span>
+                                  <span className="flex items-center gap-1.5">
+                                    <span className="mono text-2xs text-text-muted self-center">waiting for agent (≤60s)</span>
+                                    <Tooltip>
+                                      <Tooltip.Trigger>
+                                        <Button variant="ghost" isIconOnly aria-label="Cancel task" loading={busyId === t.id + "cancel"} onClick={() => openCancel(t)}><Ban size={14} className="shrink-0" /></Button>
+                                      </Tooltip.Trigger>
+                                      <Tooltip.Content>Cancel — queued work will not start</Tooltip.Content>
+                                    </Tooltip>
+                                  </span>
                                 )
                               ) : t.status === "success" ? (
                                 <>
@@ -1095,8 +1144,37 @@ export default function RemediationsPage() {
           </Modal.Container>
         </Modal.Backdrop>
 
-        {/* Bulk reject: one reason for the whole selection (audited per task) */}
-        <Modal.Backdrop isOpen={bulkRejectOpen} onOpenChange={setBulkRejectOpen}>
+        {/* Cancel reason modal (audited, terminal). Honest limit stated
+            up front: queued work never starts, but work already executing
+            on the host runs out — there is no remote abort. */}
+        <Modal.Backdrop isOpen={!!cancelTarget} onOpenChange={(open) => { if (!open) setCancelTarget(null); }}>
+          <Modal.Container>
+            <Modal.Dialog aria-label="Cancel reason" className="sm:max-w-md">
+              <Modal.CloseTrigger />
+              <Modal.Header>
+                <Modal.Heading>Cancel {cancelTarget?.action?.replace(/_/g, " ") || "task"}</Modal.Heading>
+              </Modal.Header>
+              <Modal.Body>
+                <TextField value={cancelReason} onChange={setCancelReason}>
+                  <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Why are you stopping this? (audited) *</Label>
+                  <TextArea
+                    rows={3}
+                    placeholder="e.g. Wrong maintenance window, superseded by CW-42"
+                    className="mono text-xs resize-none"
+                  />
+                  <div className={`text-2xs mono mt-1 ${cancelReason.trim().length >= 5 ? "text-text-muted" : "text-vermilion"}`}>{cancelReason.trim().length}/5 min characters</div>
+                </TextField>
+                <div className="text-2xs text-text-secondary mt-2">Queued work will not start. Work already executing on the host runs out — late results are kept for forensics but cannot flip this task. The finding goes back open.</div>
+              </Modal.Body>
+              <Modal.Footer>
+                <Button variant="secondary" onClick={() => setCancelTarget(null)}>Keep task</Button>
+                <Button variant="primary" loading={busyId === cancelTarget?.id + "cancel"} onClick={confirmCancel} disabled={cancelReason.trim().length < 5}><Ban size={14} className="shrink-0" />Cancel task</Button>
+              </Modal.Footer>
+            </Modal.Dialog>
+          </Modal.Container>
+        </Modal.Backdrop>
+
+        {/* Bulk reject: one reason for the whole selection (audited per task) */}        <Modal.Backdrop isOpen={bulkRejectOpen} onOpenChange={setBulkRejectOpen}>
           <Modal.Container>
             <Modal.Dialog aria-label="Bulk reject reason" className="sm:max-w-md">
               <Modal.CloseTrigger />
@@ -1144,7 +1222,7 @@ export default function RemediationsPage() {
         </AlertDialog.Backdrop>
 
         <div className="flex items-center justify-between text-2xs text-text-muted mono pt-1">
-          <span>Flow: approve → dispatch → agent executes signed command → result → verify → (rollback if needed)</span>
+          <span>Flow: approve → dispatch → agent executes signed command → result → verify → (rollback if needed). Cancel stops queued work (running work finishes — no remote abort).</span>
           <span>{paged.length} of {filtered.length} shown (page {safePage}/{totalPages}) • auto-refresh 10s</span>
         </div>
       </Content>

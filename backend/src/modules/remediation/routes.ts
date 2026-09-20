@@ -38,7 +38,7 @@ async function getDeviceGroup(deviceId: string): Promise<string> {
   return 'default';
 }
 
-export type TaskStatus = 'pending_approval'|'scheduled'|'dispatched'|'executing'|'success'|'failed'|'rolled_back'|'verified'|'verify_failed'|'rejected';
+export type TaskStatus = 'pending_approval'|'scheduled'|'dispatched'|'executing'|'success'|'failed'|'rolled_back'|'verified'|'verify_failed'|'rejected'|'cancelled';
 
 // Command-injection guard: remediation params are interpolated by the agent
 // into PowerShell -Command / sh -c. Server-side allow-lists for the params
@@ -1169,12 +1169,84 @@ remediationRouter.post('/:id/reject', async (req, res) => {
   }
 });
 
+// Cancel a live remediation task (Operator+ via the global WRITE_ROLES gate).
+// Stops a queued task from ever reaching the agent (the heartbeat pull only
+// delivers scheduled/dispatched rows) and suppresses a late agent result.
+// HONEST LIMIT (no agent abort primitive): work already executing on the host
+// runs to completion — cancel records operator intent, demotes the finding
+// back to open (never failed: this was a decision, not a host failure), and
+// a late result is kept for forensics but can no longer flip the task.
+// Allowed from scheduled/dispatched/executing only, via a conditional write
+// so cancel vs agent-result vs timeout-sweeper has exactly one winner.
+// pending_approval uses reject; terminal states use rollback/retry/verify.
+export async function cancelTaskById(id: string, user: any, body: any) {
+  const req = { params: { id }, body: body ?? {}, headers: {}, user } as any;
+  const bodyErr = validateBody(req.body, { strings: ['reason', 'actorId'] });
+  if (bodyErr) throw new VmrError('VALIDATION', bodyErr);
+  const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+  if (reason.length < 5) throw new VmrError('VALIDATION', 'reason must be at least 5 characters');
+  const found = await loadTask(req.params.id);
+  if (!found) throw new VmrError('NOT_FOUND', 'Not found');
+  const { task, where } = found;
+  await assertTaskTenantForUser(task, user);
+  // Actor is always the authenticated JWT identity (same rule as approve/reject).
+  const jwtActorRaw = user?.id || user?.sub || user?.email;
+  const jwtActor = typeof jwtActorRaw === 'string' && jwtActorRaw.trim() ? jwtActorRaw.trim() : '';
+  if (!jwtActor) throw new VmrError('AUTH_REQUIRED', 'Authentication required to cancel');
+  const CANCELLABLE = ['scheduled', 'dispatched', 'executing'];
+  const awxMarker = task.awxJobId || (parseJsonField(task.resultJson) || {})?.awxJobId;
+  const stamp = { cancelled: true, cancelledBy: jwtActor, cancelledReason: reason, cancelledAt: new Date().toISOString(), ...(awxMarker ? { awxNote: 'server-marked only: AWX-dispatched work is not recalled (no AWX job-cancel call in v1)' } : {}) };
+  let updated: any = null;
+  if (where === 'db' && await isDbAvailable()) {
+    try {
+      const curResult: any = parseJsonField(task.resultJson) || {};
+      const isSqlite = isSqliteUrl();
+      const r = await prisma.remediationTask.updateMany({
+        where: { id: task.id, status: { in: CANCELLABLE } },
+        data: { status: 'cancelled' as TaskStatus, resultJson: (isSqlite ? JSON.stringify({ ...curResult, ...stamp }) : { ...curResult, ...stamp }) as any, updatedAt: new Date() },
+      });
+      if (r.count === 1) updated = await prisma.remediationTask.findUnique({ where: { id: task.id } }).then(t => t && serializeTask(t));
+    } catch {}
+  } else {
+    const mem: any[] = (remediationRouter as any).memoryTasks || [];
+    const m = mem.find((x: any) => x.id === task.id);
+    if (m && CANCELLABLE.includes(String(m.status))) {
+      m.status = 'cancelled';
+      m.resultJson = { ...(typeof m.resultJson === 'object' && m.resultJson ? m.resultJson : {}), ...stamp };
+      m.updatedAt = new Date().toISOString();
+      updated = m;
+    }
+  }
+  if (!updated) {
+    // Lost the race: re-read for an honest answer (agent result, sweeper, or
+    // a prior cancel already moved it).
+    const now = await loadTask(req.params.id);
+    const st = now ? String((now.task as any)?.status) : 'missing';
+    throw new VmrError('CONFLICT', `Cannot cancel from ${st} — task already left the live queue; use rollback/retry/verify instead`);
+  }
+  // A cancelled stop is operator intent, not host failure: the finding goes
+  // back to the open queue (never failed), and the breaker never sees it.
+  await promoteLinkedFinding(task.findingId, 'open', ['remediation_approved', 'in_progress']);
+  await audit('remediation.cancelled', task.id, { cancelledBy: jwtActor, reason, from: task.status }, { status: task.status });
+  dispatch('remediation.cancelled', { task: updated, cancelledBy: jwtActor, reason });
+  return ({ task: updated, message: `Cancelled by ${jwtActor} — queued work will not start; work already on the host runs out (no remote abort). Create a new task if needed later` });
+}
+
+remediationRouter.post('/:id/cancel', async (req, res) => {
+  try {
+    res.json(await cancelTaskById(req.params.id, (req as any).user, req.body));
+  } catch (e: any) {
+    const eb = toErrorBody(e);
+    return res.status(eb.status).json(eb.body);
+  }
+});
+
 // Terminal states a task may be deleted from. Live items (dispatched,
 // executing) and success (awaiting verify) must go through the flow, never
 // the bin. A scheduled task that was never dispatched (see wasNeverDispatched)
 // never left the queue and is deletable; once dispatched it refuses like the
 // other live states.
-const DELETABLE_TASK_STATUSES = ['pending_approval', 'rejected', 'verified', 'failed', 'rolled_back', 'verify_failed'];
+const DELETABLE_TASK_STATUSES = ['pending_approval', 'rejected', 'verified', 'failed', 'rolled_back', 'verify_failed', 'cancelled'];
 
 export async function deleteTaskById(id: string, actor: string, user: any) {
   // Default-deny (round-8 finding 3): the caller identity is REQUIRED — the
@@ -1471,7 +1543,7 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
   // a failed task was re-dispatched by a stray schedule call, resurrecting
   // it and letting the timeout sweeper overwrite the agent's real result).
   // Retry flows create a NEW task row (auto_retry) — never reuse this one.
-  const TERMINAL_TASK_STATUSES = ['success', 'failed', 'verified', 'verified_fixed', 'rolled_back', 'rejected', 'verify_failed'];
+  const TERMINAL_TASK_STATUSES = ['success', 'failed', 'verified', 'verified_fixed', 'rolled_back', 'rejected', 'verify_failed', 'cancelled'];
   if (TERMINAL_TASK_STATUSES.includes(String(task.status))) {
     return res.status(409).json({ error: `Cannot schedule from ${task.status} — terminal tasks stay terminal; create a fresh task to retry`, code: 'CONFLICT', status: task.status });
   }
@@ -1809,6 +1881,18 @@ remediationRouter.post('/:id/result', async (req, res) => {
   const { task, where } = found;
   if (!(await assertTaskInTenant(task, req, res))) return;
   markAlive(task.deviceId); // command result = liveness proof for the device
+  // Cancelled tasks never accept late results: work already on the host ran
+  // out (no remote abort), but its outcome must not flip operator intent.
+  // Keep the agent stdout for forensics, audit the attempt, answer 409.
+  if (String((task as any)?.status) === 'cancelled') {
+    try {
+      const cur: any = parseJsonField((task as any)?.resultJson) || {};
+      const late = { exitCode: req.body?.exitCode, stdout: String(req.body?.stdout || '').slice(0, 2000), receivedAt: new Date().toISOString() };
+      await updateTask(task.id, where, { resultJson: { ...cur, lateResult: late } });
+    } catch {}
+    try { await audit('remediation.result_after_cancel', task.id, { exitCode: req.body?.exitCode }); } catch {}
+    return res.status(409).json({ error: 'Task was cancelled — late result kept for forensics only, task stays cancelled', code: 'CANCELLED' });
+  }
   const { exitCode, stdout, preHash, postHash, attestationSig } = req.body;
   // Correct preHash = sha256(JSON(preState)) — not action string (F05 fix)
   const parsedRollback: any = parseJsonField(task.rollbackJson);
