@@ -26,7 +26,10 @@ const SETTLE_MS = 30 * 1000; // don't race a manual dispatch from the same tick
 const BATCH = 20;
 
 const RETRY_CODES = new Set(['WINDOW_BLOCKED', 'BLAST_RADIUS', 'PACKAGE_OP_BUSY', 'FROZEN', 'DB_UNAVAILABLE']);
-const DOOMED_CODES = new Set(['MANAGER_MISSING', 'KB_NOT_CATALOGUED']);
+// B7: FALLBACK_BLOCKED is terminal — the tenant did not opt into third-party
+// bundles, so re-auditing the same refusal every 60s spins forever. Fail the
+// task honestly (like MANAGER_MISSING/KB_NOT_CATALOGUED) instead of retrying.
+export const DOOMED_CODES = new Set(['MANAGER_MISSING', 'KB_NOT_CATALOGUED', 'FALLBACK_BLOCKED']);
 
 export interface AutoDispatchOutcome {
   scanned: number;

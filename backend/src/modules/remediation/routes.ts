@@ -4,7 +4,9 @@ import crypto from 'node:crypto';
 import { findWindowForDevice } from '../policy/window.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb, isSqliteUrl, parseJsonField } from '../../lib/db.js';
-import { signCommand } from '../../lib/pki.js';
+import { signCommand, isRevoked } from '../../lib/pki.js';
+import { mtlsEnforceDeniesDevice } from '../../lib/mtls.js';
+import type { FetchImpl } from '../../lib/offline-pkg-sources.js';
 import { hashPayloadShort } from '../../lib/hash.js';
 import { isVersionLess, compareVersions, dialectForVendor } from '../../lib/version.js';
 import { pickSoftwareRow, evaluateAbsenceVerification, isLifecycleDetectorFinding, stdoutAssertsFixedVersion } from '../../lib/auto-verify.js';
@@ -58,7 +60,7 @@ const createSchema = z.object({
   // Aligned with shared/types.ts (22) × agent allow-list (20): includes agent-valid
   // ops that previously bypassed this endpoint (run_scan/precheck/postcheck/rollback/uninstall_agent).
   // posture_audit stays EXCLUDED by design (measurement via PostureAuditRequest, not remediation).
-  action: z.enum(['patch_install','pkg_update','software_remove','service_disable','registry_set','firewall_rule','config_hardening','script_run_sandboxed','wua_update','pip_update','npm_update','system_reboot','snapshot_create','self_update','run_scan','precheck','postcheck','rollback','uninstall_agent','reboot']),
+  action: z.enum(['patch_install','pkg_update','software_remove','service_disable','registry_set','firewall_rule','config_hardening','script_run_sandboxed','wua_update','pip_update','npm_update','offline_pkg_install','system_reboot','snapshot_create','self_update','run_scan','precheck','postcheck','rollback','uninstall_agent','reboot']),
   // NOTE: posture_audit was REMOVED from this enum - posture audits are
   // measurements, not remediations. On-demand audits flow through
   // PostureAuditRequest (posture module) instead of the remediation pipeline.
@@ -71,7 +73,7 @@ const createSchema = z.object({
   if (val.action === 'patch_install' && p.kb !== undefined && !SAFE_KB_RE.test(String(p.kb))) {
     add('kb', 'kb must be a KB number (matches /^kb?\\d+$/i, e.g. "KB5031354" or "5031354")');
   }
-  if (val.action === 'pkg_update' || val.action === 'software_remove' || val.action === 'pip_update' || val.action === 'npm_update') {
+  if (val.action === 'pkg_update' || val.action === 'software_remove' || val.action === 'pip_update' || val.action === 'npm_update' || val.action === 'offline_pkg_install') {
     for (const key of ['pkg', 'name', 'targetVersion'] as const) {
       if (p[key] !== undefined && !SAFE_PKG_RE.test(String(p[key]))) {
         add(key, `${key} must match ^[A-Za-z0-9._+-]+$`);
@@ -82,6 +84,33 @@ const createSchema = z.object({
       if (p[key] !== undefined && INVALID_PKG_RE.test(String(p[key]).trim())) {
         add(key, `${key} must be a package name, not a vulnerability/detector id (matches /^CVE-/i or /^EOL-/i) [INVALID_PKG]`);
       }
+    }
+  }
+  if (val.action === 'offline_pkg_install') {
+    // Fail-closed bundle reference (mirrors self_update binaryUrl/binarySha256):
+    // the agent only fetches server-pinned bytes, never an open URL. Kinds are
+    // deb|rpm|apk|arch (agent legs for apk/arch; the resolver already emits them).
+    if (p.kind !== undefined && p.kind !== 'deb' && p.kind !== 'rpm' && p.kind !== 'apk' && p.kind !== 'arch') {
+      add('kind', `kind must be 'deb', 'rpm', 'apk' or 'arch'`);
+    }
+    if (p.sha256 !== undefined && !/^[0-9a-fA-F]{64}$/.test(String(p.sha256).trim())) {
+      add('sha256', 'sha256 must be a 64-char hex sha256');
+    }
+    // Shape check only (no req here): url must point at this server's bundle
+    // path. Same-origin pinning against resolveServerUrl(req) happens in the
+    // create route + dispatchTaskCore (offlineBundleParamsError), which see req.
+    if (p.url !== undefined) {
+      const shapeErr = offlineBundleUrlShapeError(p.url);
+      if (shapeErr) add('url', shapeErr);
+    }
+    // S8: offline bundles require a pinned exact version — the resolver
+    // refuses 'latest'/empty, so creation must too (fail at the door, not at
+    // the mirror).
+    const tv = (p as any).targetVersion;
+    if (tv === undefined || String(tv).trim() === '') {
+      add('targetVersion', 'targetVersion is required for offline_pkg_install (pinned exact version, never "latest")');
+    } else if (String(tv).trim().toLowerCase() === 'latest') {
+      add('targetVersion', 'targetVersion must be a pinned exact version, not "latest"');
     }
   }
   if (val.action === 'system_reboot') {
@@ -105,6 +134,81 @@ function hashPayload(params: any): string {
   return hashPayloadShort(params);
 }
 
+// --- Offline-bundle URL pinning (B5) ----------------------------------------
+// offline_pkg_install params must reference a bundle THIS server pinned
+// (POST fallback-resolve -> /api/v1/agent/offline-pkg/<64-hex>), never an
+// open upstream URL. Upstream allow-listing (isAllowedDownloadUrl) applies to
+// the resolver's egress, not here: bundle URLs are same-origin server URLs
+// (typically http on the LAN), so the pin is path-shape + same-origin +
+// sha256-equality, which is strictly stronger for this field.
+export const OFFLINE_BUNDLE_PATH_RE = /^\/api\/v1\/agent\/offline-pkg\/[0-9a-fA-F]{64}$/;
+
+// Shape only (usable inside superRefine, where no req exists).
+export function offlineBundleUrlShapeError(url: unknown): string | null {
+  const s = String(url ?? '').trim();
+  if (!s) return 'url is required (server bundle URL from fallback-resolve)';
+  let u: URL;
+  try {
+    u = new URL(s);
+  } catch {
+    return 'url must be an absolute server bundle URL (/api/v1/agent/offline-pkg/<64-hex>)';
+  }
+  if (!OFFLINE_BUNDLE_PATH_RE.test(u.pathname)) {
+    return 'url must be a server bundle URL (/api/v1/agent/offline-pkg/<64-hex>)';
+  }
+  return null;
+}
+
+// Full pin: shape + same-origin (resolveServerUrl) + url-hex == params sha256.
+// Synthetic/worker reqs carry no host header — there shape + sha pin apply
+// (origin unknown), which still rejects open upstream URLs.
+export function offlineBundleParamsError(params: any, req: any): string | null {
+  if (!params || typeof params !== 'object') {
+    return 'offline_pkg_install requires bundle params {pkg, kind, sha256, url, targetVersion}';
+  }
+  const shape = offlineBundleUrlShapeError((params as any).url);
+  if (shape) return shape;
+  try {
+    const host = typeof req?.get === 'function' ? String(req.get('host') || '') : '';
+    if (host) {
+      const u = new URL(String((params as any).url).trim());
+      const origin = resolveServerUrl(req).replace(/\/$/, '').toLowerCase();
+      if (u.origin.toLowerCase() !== origin) {
+        return `url must be this server's bundle URL (origin ${origin})`;
+      }
+    }
+  } catch {
+    return 'url must be an absolute server bundle URL';
+  }
+  const sha = String((params as any).sha256 || '').trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(sha)) return 'sha256 must be a 64-char hex digest';
+  const tail = String((params as any).url).trim().split('?')[0].split('/').pop()?.toLowerCase();
+  if (tail !== sha) return 'url bundle id must match params sha256';
+  return null;
+}
+
+// B4: upstream bundle fetches must never follow redirects off the allowlist
+// (bare fetch follows 3xx silently). redirect:'manual' + any 3xx reads as
+// failure. Passed explicitly as fetchImpl because defaultFetch in
+// lib/offline-pkg-sources.ts is owned by another agent (read-only here).
+const noRedirectUpstreamFetch: FetchImpl = async (url: string, init?: Record<string, unknown>) => {
+  const merged: Record<string, unknown> = { ...(init || {}) };
+  if (!('redirect' in merged)) merged.redirect = 'manual';
+  if (!(merged as any).signal) {
+    try {
+      (merged as any).signal = AbortSignal.timeout(30000);
+    } catch {
+      /* signal unsupported — fetch proceeds without a timeout */
+    }
+  }
+  const res: any = await (globalThis as any).fetch(url, merged);
+  const status = Number(res?.status || 0);
+  if (status >= 300 && status < 400) {
+    return { ok: false, status, headers: { get: () => null }, arrayBuffer: async () => new Uint8Array() };
+  }
+  return { ok: !!res?.ok, status, headers: res?.headers, arrayBuffer: () => res.arrayBuffer() };
+};
+
 // Normalize action params to the agent's execution contract (see create
 // route). Returns a shallow copy; unknown actions pass through untouched.
 export function normalizeActionParams(action: string, params: any): any {
@@ -115,7 +219,7 @@ export function normalizeActionParams(action: string, params: any): any {
   if (action === 'firewall_rule' && typeof p.port === 'number' && Number.isFinite(p.port)) p.port = String(Math.trunc(p.port));
   // Package targets: accept `pkg` or `name` interchangeably; the agent's
   // software_remove/pip/npm paths read `name`, pkg_update reads `pkg`.
-  const pkgActions = ['pkg_update', 'software_remove', 'pip_update', 'npm_update'];
+  const pkgActions = ['pkg_update', 'software_remove', 'pip_update', 'npm_update', 'offline_pkg_install'];
   if (pkgActions.includes(action)) {
     if (!p.pkg && typeof p.name === 'string') p.pkg = p.name;
     if (!p.name && typeof p.pkg === 'string') p.name = p.pkg;
@@ -705,6 +809,12 @@ remediationRouter.post('/', async (req, res) => {
   // by the agent at execution time, surfacing as late failed tasks). The
   // agent reads strings; package actions name the target `pkg` or `name`.
   const params = normalizeActionParams(action, rawParams);
+  // B5: offline tasks may only reference a bundle THIS server pinned.
+  // Shape was checked in superRefine; pin the origin + sha here where req exists.
+  if (action === 'offline_pkg_install') {
+    const bundleErr = offlineBundleParamsError(params, req);
+    if (bundleErr) return res.status(400).json({ error: bundleErr, code: 'VALIDATION' });
+  }
   // Idempotency guard: key+hash(payload) 24h, 409 duplicate
   const idemKey = getIdempotencyKeyFromReq(req);
   if (idemKey) {
@@ -802,7 +912,7 @@ remediationRouter.post('/', async (req, res) => {
   let suggestedFindingIds: string[] = [];
   try {
     const pkgHint = String((params as any)?.pkg || (params as any)?.name || '').trim();
-    if (['pkg_update','pip_update','npm_update','software_remove'].includes(String(action)) && pkgHint) {
+    if (['pkg_update','pip_update','npm_update','software_remove','offline_pkg_install'].includes(String(action)) && pkgHint) {
       suggestedFindingIds = await suggestFindingIds(String(deviceId), pkgHint, 5);
     }
   } catch { suggestedFindingIds = []; }
@@ -825,7 +935,7 @@ export async function previewDispatchGates(task: any): Promise<{ kb: { ok: boole
         out.kb = gate.ok ? { ok: true } : { ok: false, reason: String((gate as any).reason || (gate as any).message || 'kb gate would block') };
       } catch { out.kb = null; }
     }
-    if (['pkg_update', 'pip_update', 'npm_update', 'software_remove'].includes(String((task as any)?.action || ''))) {
+    if (['pkg_update', 'pip_update', 'npm_update', 'software_remove', 'offline_pkg_install'].includes(String((task as any)?.action || ''))) {
       try {
         const gate = await checkPkgManagerCapable(task);
         out.managers = gate.ok ? { ok: true } : { ok: false, reason: String((gate as any).message || 'manager gate would block') };
@@ -1135,7 +1245,7 @@ remediationRouter.post('/bulk', async (req, res) => {
   res.json({ results, ok, failed: results.length - ok });
 });
 
-function getPlaybookForTask(task: any, extraVars?: any): string {
+export function getPlaybookForTask(task: any, extraVars?: any): string {
   const params = task.paramsJson || {};
   if (params.playbook) return String(params.playbook);
   if (extraVars?.playbook) return String(extraVars.playbook);
@@ -1145,6 +1255,11 @@ function getPlaybookForTask(task: any, extraVars?: any): string {
     return 'windows_patch.yml';
   }
   if (action === 'pkg_update') return 'linux_patch.yml';
+  // S5: explicit offline branch — offline_pkg_install params always carry pkg,
+  // so the params.pkg fallthrough below would silently claim it. Pin the
+  // mapping explicitly (native-manager install, same family as pkg_update) so
+  // AWX routing never depends on fallthrough.
+  if (action === 'offline_pkg_install') return 'linux_patch.yml';
   if (action === 'software_remove') return 'application_update.yml';
   if (['registry_set', 'firewall_rule', 'config_hardening', 'service_disable'].includes(action)) {
     // OS hint: if target pkg suggests linux, use linux_patch else windows
@@ -1255,7 +1370,7 @@ export function managerGateVerdict(os: string, action: string, have: Record<stri
   // the agent drives those exclusively through winget today (main.go), and
   // dism only services MSU packages (the patch_install/DISM fallback path).
   // Counting dism would re-admit the exact Win10-1507 false-success class.
-  const needed = action === 'pip_update' ? ['pip'] : action === 'npm_update' ? ['npm'] : windows ? ['winget', 'choco'] : ['apt', 'dpkg', 'yum', 'dnf', 'rpm', 'zypper', 'pacman'];
+  const needed = action === 'pip_update' ? ['pip'] : action === 'npm_update' ? ['npm'] : windows ? ['winget', 'choco'] : ['apt', 'dpkg', 'yum', 'dnf', 'rpm', 'zypper', 'pacman', 'apk'];
   if (!reported) return { ok: true, needed, have: {}, os };
   const present = needed.filter((m) => have?.[m] === true);
   if (present.length) return { ok: true, needed, have: have || {}, os };
@@ -1268,7 +1383,7 @@ export function managerGateVerdict(os: string, action: string, have: Record<stri
     message: `${action} needs one of [${needed.join(', ')}] on this host, but the agent reported none of them${haveList.length ? ` (reported present: ${haveList.join(', ')})` : ' (nothing reported present)'}. Refusing a dispatch that would fail with command-not-found.`,
     fixPath: windows
       ? 'Install winget (App Installer from the Microsoft Store) or Chocolatey on the host so package actions have an installer — then re-dispatch. (If the agent just provisioned a manager from the server mirror, its facts refresh on the next result/inventory — retry dispatch then.)'
-      : 'Ensure a system package manager (apt/dpkg, yum/dnf, zypper or pacman) is installed and reported by the agent — then re-dispatch.',
+      : 'Ensure a system package manager (apt/dpkg, yum/dnf, zypper, pacman or apk) is installed and reported by the agent — then re-dispatch.',
   };
 }
 
@@ -1342,6 +1457,16 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
   if (!found) return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
   let { task, where } = found;
   if (!(await assertTaskInTenant(task, req, res))) return;
+  // B5: an offline task whose params point anywhere but this server's pinned
+  // bundle must never dispatch (fail-closed before any state change). Rows
+  // minted before the creation pin (or hand-written) are refused here too.
+  if (String(task.action) === 'offline_pkg_install') {
+    const bundleErr = offlineBundleParamsError(parseJsonField(task.paramsJson), req);
+    if (bundleErr) {
+      audit('remediation.bundle_url_rejected', task.id, { reason: bundleErr, deviceId: task.deviceId });
+      return res.status(400).json({ error: bundleErr, code: 'VALIDATION' });
+    }
+  }
   // State guard: terminal tasks can never be re-scheduled (live incident:
   // a failed task was re-dispatched by a stray schedule call, resurrecting
   // it and letting the timeout sweeper overwrite the agent's real result).
@@ -1368,7 +1493,7 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
   // reported none of them would CommandNotFound its way to a false "success"
   // (live E2E: 1507 boxes have no winget). Hosts that never reported
   // capabilities (old agents) are NOT blocked — unknown means deployable.
-  if (['pkg_update', 'pip_update', 'npm_update', 'software_remove'].includes(task.action)) {
+  if (['pkg_update', 'pip_update', 'npm_update', 'software_remove', 'offline_pkg_install'].includes(task.action)) {
     try {
       const mgrGate = await checkPkgManagerCapable(task);
       if (!mgrGate.ok) {
@@ -1377,11 +1502,45 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
       }
     } catch { /* gate failure must never block a legitimate dispatch */ }
   }
+  // --- Track D: third-party fallback gate (offline_pkg_install) ---
+  // The offline bundle is third-party bytes (Track C fallback-resolve), so
+  // dispatch requires explicit per-tenant opt-in: the DEVICE tenant's own
+  // auto_remediate policy must list 'offline_pkg_install' in allowActions
+  // AND set config allowThirdPartyFallback=true (default false). This gate
+  // sits in dispatchTaskCore - the single core shared by the manual schedule
+  // route AND the auto-dispatch worker - so fallback can NEVER fire from
+  // auto-remediation without opt-in. Refusal is 403 FALLBACK_BLOCKED with an
+  // audit event; the task row is untouched. Fail-closed throughout: an
+  // unreadable policy store reads as deny, never as consent.
+  if (task.action === 'offline_pkg_install') {
+    try {
+      let gateTenant: string | null = null;
+      try {
+        if (where === 'db' && await isDbAvailable()) {
+          const dt: any = await prisma.device.findUnique({ where: { id: task.deviceId }, select: { tenantId: true } });
+          gateTenant = dt?.tenantId || (task as any)?.tenantId || null;
+        } else {
+          gateTenant = (task as any)?.tenantId || null;
+        }
+      } catch { gateTenant = (task as any)?.tenantId || null; }
+      const { checkOfflineFallbackAllowed } = await import('../../lib/policy.js');
+      const fbGate = await checkOfflineFallbackAllowed(gateTenant);
+      if (!fbGate.allowed) {
+        // Awaited (unlike the advisory KB/manager audits): a policy refusal
+        // without a trace is a hole — the 403 must never land first.
+        await audit('remediation.fallback_blocked', task.id, { action: task.action, reason: fbGate.reason, policyId: (fbGate as any)?.policyId || null });
+        return res.status(403).json({ error: `Offline-package fallback is not enabled for this tenant - ${fbGate.reason}. Opt in via the tenant auto_remediate policy (allowActions must include 'offline_pkg_install' and config allowThirdPartyFallback must be true), then re-dispatch.`, code: 'FALLBACK_BLOCKED', reason: fbGate.reason });
+      }
+    } catch {
+      await audit('remediation.fallback_blocked', task.id, { action: task.action, reason: 'gate evaluation failed' });
+      return res.status(403).json({ error: `Offline-package fallback is not enabled for this tenant - gate evaluation failed. Opt in via the tenant auto_remediate policy (allowActions must include 'offline_pkg_install' and config allowThirdPartyFallback must be true), then re-dispatch.`, code: 'FALLBACK_BLOCKED', reason: 'gate evaluation failed' });
+    }
+  }
   // --- Per-host package-operation mutex (live E2E 2026-09-14: two package
   // tasks dispatched together hit "Could not get lock /var/lib/apt/lists/
   // lock" — apt/dpkg/wusa cannot run concurrently on one host). One in-flight
   // package op per device; ignoreMutex:true overrides deliberately. ---
-  const PKG_MUTEX_ACTIONS = ['pkg_update', 'pip_update', 'npm_update', 'software_remove', 'patch_install', 'wua_update'];
+  const PKG_MUTEX_ACTIONS = ['pkg_update', 'pip_update', 'npm_update', 'software_remove', 'offline_pkg_install', 'patch_install', 'wua_update'];
   if (PKG_MUTEX_ACTIONS.includes(task.action) && req.body?.ignoreMutex !== true) {
     try {
       if (where === 'db') {
@@ -1766,6 +1925,13 @@ remediationRouter.post('/:id/result', async (req, res) => {
   // upgrade landed but broke consumers. Flag for review without changing the
   // honest exit-code verdict (verification still judges the real version).
   if (status === 'success' && ['pip_update', 'npm_update'].includes(task.action) && /\bERROR:/.test(String(stdout || ''))) {
+    resultJson.needsAttention = 'dependency-conflicts';
+  }
+  // NIT: offline bundles install via native managers (dpkg/rpm/apk/pacman) —
+  // an exit-0 install can still break consumers (dpkg "dependency problems",
+  // rpm "Failed dependencies"). Flag for review without changing the honest
+  // exit-code verdict, same contract as the pip/npm branch above.
+  if (status === 'success' && task.action === 'offline_pkg_install' && /dependency problems|failed dependencies|depends on .*not (going to be|installed)|breaks existing|\bERROR:/i.test(String(stdout || ''))) {
     resultJson.needsAttention = 'dependency-conflicts';
   }
   if (status === 'success' && resultJson.needsAttention) {
@@ -2312,4 +2478,323 @@ remediationRouter.post('/:id/verify', async (req, res) => {
   // Return both task and finding for test expectations (finding.status===verified_fixed)
   const updatedFinding = findingRecord ? { ...findingRecord, status: verified ? 'verified_fixed' : findingRecord.status } : null;
   res.json({ task: updated, verified, stale: verifyStale || undefined, evidence, finding: updatedFinding });
+});
+
+// --- Track C: server-side offline-package fallback (APPENDED — existing blocks untouched) ---
+// Contract with Track B: the agent implements `offline_pkg_install` consuming
+// params { pkg, kind, sha256, url, targetVersion }. This track produces those
+// params: POST fallback-resolve pins an upstream bundle into content-addressed
+// FS storage and returns the agent params with an absolute bundle url; GET
+// serves the pinned bytes under device-identity auth. No new DB columns —
+// bundles live on FS (backend/data/offline-pkg/<sha256>/), audit rows reuse
+// the existing appendAudit chain (sqlite duality handled there).
+export const offlinePkgRouter = Router();
+
+const OFFLINE_PKG_SHA_RE = /^[0-9a-fA-F]{64}$/;
+const OFFLINE_PKG_WRITE_ROLES = ['SuperAdmin', 'TenantAdmin', 'Analyst', 'Operator'];
+const OFFLINE_PKG_EXT: Record<string, string> = { deb: 'deb', rpm: 'rpm', apk: 'apk', arch: 'pkg.tar.zst' };
+
+// backend/src/modules/remediation/routes.ts -> 3x up = backend/ -> data/offline-pkg.
+async function offlinePkgBaseDir(): Promise<string> {
+  const pathMod: any = await import('node:path');
+  const urlMod: any = await import('node:url');
+  const here = urlMod.fileURLToPath((import.meta as any).url);
+  return pathMod.resolve(pathMod.dirname(here), '..', '..', '..', 'data', 'offline-pkg');
+}
+
+// A failed task qualifies for fallback only when its result proves a
+// locate/version failure: the manager ran but the package/version was not
+// found (apt "Unable to locate package", yum "No match", exit 127,
+// TOOL_MISSING coercion, …). Generic failures stay on the retry path.
+export function isLocateVersionFailure(resultJson: unknown): boolean {
+  let rj: any = null;
+  try {
+    rj = typeof resultJson === 'string' ? JSON.parse(resultJson as string) : resultJson;
+  } catch {
+    rj = null;
+  }
+  if (!rj || typeof rj !== 'object') return false;
+  const code = String((rj as any).errorCode || '');
+  if (code === 'TOOL_MISSING') return true;
+  if (code === 'PACKAGE_NOT_MIRRORED' || code === 'UPSTREAM_UNAVAILABLE') return true;
+  const stdout = String((rj as any).stdout || '');
+  const detail = String((rj as any).errorDetail || '');
+  const blob = `${stdout}\n${detail}`;
+  if (/(unable to locate package|package .* not found|no such package|no match for|failed to find|version .* not found|could not find .* version|command not found|not installed|404)/i.test(blob)) {
+    return true;
+  }
+  const exit = Number((rj as any).exitCode);
+  if (Number.isFinite(exit) && (exit === 127 || exit === 100) && blob.trim().length > 0) return true;
+  return false;
+}
+
+// Device-identity gate for bundle downloads (mirrors main.ts deviceIdentityCheck
+// semantics without importing main.ts — remediation/routes.ts is imported BY
+// main.ts, so a static import would be circular): fingerprint pin wins, then
+// write-role-JWT fallback; read-only JWTs get 403, anonymous gets 401, and an
+// unreachable DB fails closed to 503 (cert state lives in the DB).
+async function checkOfflinePkgDownloadAuth(req: any, res: any): Promise<{ ok: true; via: 'fingerprint' | 'jwt' } | null> {
+  const { isDbAvailable: dbOkFn, prisma: prismaClient } = await import('../../lib/prisma.js');
+  if (!(await dbOkFn())) {
+    res.status(503).json({ error: 'Database unavailable — retry shortly', code: 'DB_UNAVAILABLE' });
+    return null;
+  }
+  const fp = String(req.headers?.['x-vmr-cert-fingerprint'] || '').trim();
+  if (fp) {
+    try {
+      const hit: any = await (prismaClient as any).device.findFirst({
+        where: { certFingerprint: fp },
+        select: { id: true, certFingerprint: true, tenantId: true, os: true, osVersion: true, osBuild: true, arch: true, agent: { select: { certExpiry: true } } },
+      });
+      if (hit?.id) {
+        // S3 parity with main.ts deviceIdentityCheck (which cannot be imported
+        // here — main.ts imports this module, so a static import would cycle):
+        // expired certs, revoked certs, and mTLS-enforced tenants presenting
+        // only a fingerprint are all denied, same codes as the main gate.
+        const expiry = hit.agent?.certExpiry ? new Date(hit.agent.certExpiry) : null;
+        if (expiry && Number.isFinite(expiry.getTime()) && expiry.getTime() < Date.now()) {
+          res.status(401).json({ error: 'Device certificate expired', code: 'AUTH_REQUIRED' });
+          return null;
+        }
+        try {
+          const storedFp = hit.certFingerprint ? String(hit.certFingerprint) : '';
+          if ((storedFp && isRevoked(storedFp)) || isRevoked(hit.id)) {
+            res.status(401).json({ error: 'Device certificate revoked', code: 'AUTH_REQUIRED' });
+            return null;
+          }
+        } catch {
+          /* revocation-list read failure: fall through to the pin check below */
+        }
+        try {
+          if (mtlsEnforceDeniesDevice({ os: hit.os, osVersion: hit.osVersion, osBuild: hit.osBuild, arch: hit.arch }, hit.tenantId, 'fingerprint')) {
+            res.status(401).json({ error: 'mTLS client certificate required', code: 'AUTH_REQUIRED' });
+            return null;
+          }
+        } catch {
+          res.status(503).json({ error: 'Database unavailable — retry shortly', code: 'DB_UNAVAILABLE' });
+          return null;
+        }
+        try {
+          (req as any).authDeviceId = hit.id;
+        } catch {}
+        try {
+          (req as any).authMethod = 'fingerprint';
+        } catch {}
+        return { ok: true, via: 'fingerprint' };
+      }
+    } catch {
+      res.status(503).json({ error: 'Database unavailable — retry shortly', code: 'DB_UNAVAILABLE' });
+      return null;
+    }
+  }
+  const h = String(req.headers?.authorization || '');
+  if (h.startsWith('Bearer ')) {
+    try {
+      const { getJwtSecret } = await import('../../lib/vault.js');
+      const jwtMod: any = await import('jsonwebtoken');
+      const jwtLib: any = jwtMod.default ?? jwtMod;
+      const decoded: any = jwtLib.verify(h.slice(7), getJwtSecret(), { algorithms: ['HS256'] });
+      const role = String(decoded?.role || '');
+      if (!OFFLINE_PKG_WRITE_ROLES.includes(role)) {
+        res.status(403).json({ error: 'Insufficient role for agent endpoints', code: 'FORBIDDEN' });
+        return null;
+      }
+      const { isTokenRevoked: revokedFn } = await import('../auth/routes.js');
+      if (await revokedFn(h.slice(7))) {
+        res.status(401).json({ error: 'Invalid or missing client cert fingerprint', code: 'AUTH_REQUIRED' });
+        return null;
+      }
+      try {
+        (req as any).authMethod = 'jwt';
+      } catch {}
+      return { ok: true, via: 'jwt' };
+    } catch {
+      // fall through to 401 below
+    }
+  }
+  if (fp) {
+    res.status(401).json({ error: 'Invalid or missing client cert fingerprint', code: 'AUTH_REQUIRED' });
+    return null;
+  }
+  res.status(401).json({ error: 'Authentication required', code: 'AUTH_REQUIRED' });
+  return null;
+}
+
+// POST /remediations/:id/fallback-resolve — Operator+: pin a failed
+// locate/version task's package into a content-addressed bundle and return
+// offline_pkg_install params. Creates NO task (the operator dispatches the
+// returned params as a fresh task after review).
+remediationRouter.post('/:id/fallback-resolve', async (req: any, res) => {
+  const user = (req as any).user;
+  if (!user) {
+    const eb = toErrorBody(new VmrError('AUTH_REQUIRED', 'Unauthorized'));
+    return res.status(eb.status).json(eb.body);
+  }
+  if (bulkRoleOrder(user?.role || null) < 3) {
+    return res.status(403).json({ error: 'Forbidden: Operator+ required for fallback resolve', code: 'FORBIDDEN' });
+  }
+  const found = await loadTask(req.params.id);
+  if (!found) return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
+  const { task } = found;
+  if (!(await assertTaskInTenant(task, req, res))) return;
+  if (String(task.status) !== 'failed') {
+    return res.status(409).json({ error: `Only failed tasks can be fallback-resolved (status is ${task.status}) — create a fresh task instead`, code: 'CONFLICT', status: task.status });
+  }
+  if (!isLocateVersionFailure((task as any).resultJson)) {
+    return res.status(409).json({ error: 'Task failure does not show a locate/version failure (expected "Unable to locate package" / version-not-found stdout or TOOL_MISSING) — use retry instead', code: 'CONFLICT' });
+  }
+  const params: any = parseJsonField((task as any).paramsJson) || {};
+  const pkg = String(params.pkg || params.name || '').trim();
+  const targetVersion = String(params.targetVersion || params.version || '').trim();
+  if (!pkg) return res.status(400).json({ error: 'task has no package (params.pkg/name) to resolve', code: 'VALIDATION' });
+  if (!targetVersion || targetVersion === 'latest') {
+    return res.status(409).json({ error: 'task has no pinned targetVersion — offline bundles require an exact upstream version', code: 'PACKAGE_NOT_MIRRORED' });
+  }
+  let device: any = null;
+  try {
+    if (await isDbAvailable()) {
+      device = await prisma.device.findUnique({ where: { id: task.deviceId } });
+    }
+  } catch {
+    device = null;
+  }
+  if (!device) return res.status(503).json({ error: 'Device unavailable — cannot determine distro for fallback resolve', code: 'DB_UNAVAILABLE' });
+  const lib: any = await import('../../lib/offline-pkg-sources.js');
+  const distroToken = lib.deviceDistroFromOs((device as any).os, (device as any).osVersion);
+  if (!distroToken) {
+    return res.status(404).json({ error: `unsupported distro "${String((device as any).os || '')} ${String((device as any).osVersion || '')}".trim() || 'unknown'} — no offline mirror configured`, code: 'PACKAGE_NOT_MIRRORED' });
+  }
+  let resolved: any;
+  try {
+    resolved = await lib.resolveOfflinePkg({
+      pkg,
+      targetVersion,
+      distro: distroToken,
+      arch: String((device as any).arch || 'x64'),
+      release: String((device as any).osVersion || ''),
+    }, { fetchImpl: noRedirectUpstreamFetch });
+  } catch (e: any) {
+    const eb = toErrorBody(e);
+    return res.status(eb.status).json(eb.body);
+  }
+  if (!resolved || resolved.ok !== true) {
+    const code = String(resolved?.code || 'UPSTREAM_UNAVAILABLE');
+    const status = code === 'PACKAGE_NOT_MIRRORED' ? 404 : 502;
+    return res.status(status).json({ error: String(resolved?.reason || 'upstream unavailable'), code, reason: resolved?.reason, distro: distroToken });
+  }
+  if (!lib.isAllowedDownloadUrl(resolved.url)) {
+    return res.status(502).json({ error: 'resolver returned a non-allow-listed host — refusing (pkgs.org is discovery only)', code: 'UPSTREAM_UNAVAILABLE' });
+  }
+  // Content-addressed store: backend/data/offline-pkg/<sha256>/ (+meta.json).
+  // Download once — a second resolve for the same bytes reuses the dir.
+  const fsMod: any = await import('node:fs');
+  const pathMod: any = await import('node:path');
+  const baseDir = await offlinePkgBaseDir();
+  const sha = String(resolved.sha256).toLowerCase();
+  const dir = pathMod.join(baseDir, sha);
+  const ext = OFFLINE_PKG_EXT[String(resolved.kind)] || 'bin';
+  const fileName = `package.${ext}`;
+  const filePath = pathMod.join(dir, fileName);
+  const metaPath = pathMod.join(dir, 'meta.json');
+  try {
+    const alreadyMeta: string | null = (() => {
+      try {
+        return fsMod.existsSync(filePath) && fsMod.existsSync(metaPath) ? fsMod.readFileSync(metaPath, 'utf8') : null;
+      } catch {
+        return null;
+      }
+    })();
+    if (!alreadyMeta) {
+      const maxBytes = Number(lib.OFFLINE_PKG_MAX_BYTES || 512 * 1024 * 1024);
+      // B4+S9: never follow redirects off the allowlist (redirect:'manual' +
+      // 3xx refusal + final-URL re-validation), bounded by a 30s timeout.
+      const dl: Response = await (globalThis as any).fetch(resolved.url, { redirect: 'manual', signal: AbortSignal.timeout(30000) });
+      if (!dl || !(dl as any).ok) {
+        return res.status(502).json({ error: `upstream fetch failed for ${pkg} ${targetVersion} (${(dl as any)?.status || 'network-error'})`, code: 'UPSTREAM_UNAVAILABLE', origin: resolved.origin });
+      }
+      const dlStatus = Number((dl as any)?.status || 0);
+      if (dlStatus >= 300 && dlStatus < 400) {
+        return res.status(502).json({ error: `upstream redirect refused for ${pkg} ${targetVersion} (${dlStatus}) — mirrors must serve bytes directly`, code: 'UPSTREAM_UNAVAILABLE', origin: resolved.origin });
+      }
+      const finalUrl = String((dl as any)?.url || resolved.url);
+      if (!lib.isAllowedDownloadUrl(finalUrl)) {
+        return res.status(502).json({ error: 'upstream final URL is not allow-listed — refusing (pkgs.org is discovery only)', code: 'UPSTREAM_UNAVAILABLE' });
+      }
+      const lenRaw = (dl as any).headers?.get?.('content-length');
+      const len = lenRaw != null ? Number(lenRaw) : NaN;
+      if (Number.isFinite(len) && len > maxBytes) {
+        return res.status(502).json({ error: `upstream bundle is ${len} bytes (cap ${maxBytes})`, code: 'UPSTREAM_UNAVAILABLE', origin: resolved.origin });
+      }
+      const ab = await (dl as any).arrayBuffer();
+      const bytes = Buffer.from(ab);
+      if (!bytes.length || bytes.length > maxBytes) {
+        return res.status(502).json({ error: 'upstream bundle empty or exceeds size cap', code: 'UPSTREAM_UNAVAILABLE', origin: resolved.origin });
+      }
+      const { default: cryptoMod } = await import('node:crypto');
+      const actual = cryptoMod.createHash('sha256').update(bytes).digest('hex');
+      if (actual.toLowerCase() !== sha) {
+        return res.status(502).json({ error: 'upstream bundle hash mismatch — mirror changed mid-resolve', code: 'UPSTREAM_UNAVAILABLE', origin: resolved.origin });
+      }
+      fsMod.mkdirSync(dir, { recursive: true });
+      const tmp = `${filePath}.tmp-${Date.now()}`;
+      fsMod.writeFileSync(tmp, bytes);
+      fsMod.renameSync(tmp, filePath);
+      fsMod.writeFileSync(
+        metaPath,
+        JSON.stringify({ pkg, targetVersion, distro: distroToken, arch: resolved.arch, kind: resolved.kind, origin: resolved.origin, upstreamUrl: resolved.url, sha256: sha, size: bytes.length, storedAt: new Date().toISOString() }),
+      );
+    }
+  } catch (e: any) {
+    const eb = toErrorBody(e);
+    if (eb.status >= 500) return res.status(502).json({ error: String((e as any)?.message || 'bundle download failed').slice(0, 200), code: 'UPSTREAM_UNAVAILABLE' });
+    return res.status(eb.status).json(eb.body);
+  }
+  const bundleUrl = `${resolveServerUrl(req).replace(/\/$/, '')}/api/v1/agent/offline-pkg/${sha}`;
+  const agentParams = { pkg, kind: resolved.kind, sha256: sha, url: bundleUrl, targetVersion };
+  await audit('remediation.fallback_resolved', task.id, { url: bundleUrl, sha, origin: resolved.origin, pkg, targetVersion, kind: resolved.kind, deviceId: task.deviceId });
+  return res.json({ taskId: task.id, params: agentParams, bundle: { sha256: sha, size: resolved.size, origin: resolved.origin, url: bundleUrl, upstreamUrl: resolved.url } });
+});
+
+// GET /api/v1/agent/offline-pkg/:sha256 — stream a pinned bundle (mounted in
+// main.ts at /api/v1/agent/offline-pkg). Device-identity auth: enrolled
+// fingerprint pin or write-role JWT; read-only JWTs get 403.
+offlinePkgRouter.get('/:sha256', async (req: any, res) => {
+  const gate = await checkOfflinePkgDownloadAuth(req, res);
+  if (!gate) return;
+  const sha = String(req.params.sha256 || '').toLowerCase();
+  if (!OFFLINE_PKG_SHA_RE.test(sha)) {
+    return res.status(400).json({ error: 'sha256 must be a 64-char hex digest', code: 'VALIDATION' });
+  }
+  const pathMod: any = await import('node:path');
+  const fsMod: any = await import('node:fs');
+  const baseDir = await offlinePkgBaseDir();
+  const dir = pathMod.join(baseDir, sha);
+  const resolvedBase = pathMod.resolve(baseDir);
+  const resolvedDir = pathMod.resolve(dir);
+  if (resolvedDir !== pathMod.join(resolvedBase, sha)) {
+    return res.status(400).json({ error: 'invalid bundle id', code: 'VALIDATION' });
+  }
+  let meta: any = null;
+  try {
+    meta = JSON.parse(fsMod.readFileSync(pathMod.join(resolvedDir, 'meta.json'), 'utf8'));
+  } catch {
+    meta = null;
+  }
+  const ext = OFFLINE_PKG_EXT[String(meta?.kind)] || 'bin';
+  const filePath = pathMod.join(resolvedDir, `package.${ext}`);
+  const legacyPath = pathMod.join(resolvedDir, 'package.bin');
+  let servePath: string | null = null;
+  try {
+    if (fsMod.existsSync(filePath)) servePath = filePath;
+    else if (fsMod.existsSync(legacyPath)) servePath = legacyPath;
+  } catch {
+    servePath = null;
+  }
+  if (!servePath) {
+    return res.status(404).json({ error: `offline bundle not mirrored: ${sha}`, code: 'PACKAGE_NOT_MIRRORED', hint: 'resolve it first: POST /api/v1/remediations/:id/fallback-resolve' });
+  }
+  res.setHeader('Content-Type', 'application/octet-stream');
+  res.setHeader('X-Package-SHA256', sha);
+  res.setHeader('Content-Disposition', `attachment; filename="${sha}.${ext}"`);
+  return res.sendFile(servePath);
 });

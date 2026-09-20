@@ -30,6 +30,7 @@ import {
 import type { SortDescriptor } from "@heroui/react";
 import { BadgeCheck, Check, RotateCcw, Send, Trash2, Undo2, X } from "lucide-react";
 import { fetchApi, fetchRaw } from "../../components/api";
+import { isFallbackCandidate, fallbackSignalOf } from "../../components/remediation-fallback";
 
 const STATUSES = ["All", "pending_approval", "scheduled", "dispatched", "executing", "success", "verified", "failed", "verify_failed", "rolled_back", "rejected"] as const;
 
@@ -86,6 +87,11 @@ export default function RemediationsPage() {
   }
   const [busyId, setBusyId] = useState<string | null>(null);
   const [msg, setMsg] = useState("");
+  // Track D - offline fallback offer: resolved third-party bundle per failed
+  // task (step 1), created offline_pkg_install task goes through the normal
+  // approve flow (step 2). Kept outside `tasks` so queue reloads never drop it.
+  const [fallbackBundles, setFallbackBundles] = useState<Record<string, any>>({});
+  const [fallbackBusyId, setFallbackBusyId] = useState<string | null>(null);
   const [bulkBusy, setBulkBusy] = useState(false);
   const [bulkRejectOpen, setBulkRejectOpen] = useState(false);
   const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
@@ -326,6 +332,66 @@ export default function RemediationsPage() {
   function openRollback(t: any) {
     setRollbackTarget(t);
     setRollbackReason("operator rollback");
+  }
+
+  // Track D - offline fallback (third-party bundle) offer. Step 1 resolves
+  // the bundle via Track C fallback-resolve; step 2 (createOfflineTask)
+  // creates the offline_pkg_install task through the normal approve flow
+  // (pending_approval -> approve -> dispatch, where the policy gate re-checks
+  // tenant opt-in). 404 = the Track C endpoint is not on this server yet.
+  async function resolveFallback(t: any) {
+    setFallbackBusyId(t.id);
+    try {
+      const res = await fetchRaw(`/remediations/${t.id}/fallback-resolve`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+      const j = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (res.status === 404) flash("Fallback resolution is not available on this server yet (unknown endpoint) - Track C backend is required.");
+        else if (res.status === 403) flash(`Offline fallback is blocked by policy${j && j.reason ? `: ${String(j.reason).slice(0, 120)}` : ""} - enable allowThirdPartyFallback for this tenant to proceed.`);
+        else flash(`Could not resolve a fallback bundle${j && j.error ? `: ${String(j.error).slice(0, 120)}` : ""}.`);
+      } else {
+        // Track C shape: { taskId, params: {pkg,kind,sha256,url,targetVersion},
+        // bundle: {sha256,size,origin,url,upstreamUrl} } - merged so the review
+        // card and the create call see pkg/kind/targetVersion AND
+        // origin/url/sha256 on one object.
+        const bundle = { ...((j && j.params) || {}), ...((j && j.bundle) || {}), ...((j && j.taskId) ? { taskId: j.taskId } : {}) };
+        setFallbackBundles(prev => ({ ...prev, [t.id]: bundle }));
+        flash("Fallback bundle resolved - review origin, URL and SHA256 below, then create the offline install task.");
+      }
+    } catch { flash("Network error - cannot reach API (is backend on :3001?)"); }
+    setFallbackBusyId(null);
+  }
+
+  async function createOfflineTask(t: any) {
+    const b = fallbackBundles[t.id];
+    if (!b) return;
+    // S8: the server resolver refuses unpinned versions (fallback-resolve
+    // 409s on missing/'latest', resolveOfflinePkg requires a pinned
+    // targetVersion). Refuse here too - never send a doomed request.
+    const pinned = typeof b.targetVersion === "string" ? b.targetVersion.trim() : "";
+    if (!pinned || pinned === "latest") {
+      flash("Cannot create the offline install task - the bundle has no pinned version (offline bundles require an exact upstream version, not 'latest'). Resolve again from a task with a pinned targetVersion.");
+      return;
+    }
+    setFallbackBusyId(t.id + "create");
+    try {
+      const params = { pkg: b.pkg, kind: b.kind, sha256: b.sha256, url: b.url, targetVersion: pinned };
+      const body: any = { deviceId: t.deviceId, action: "offline_pkg_install", params };
+      if (t.findingId) body.findingId = t.findingId;
+      const j = await fetchApi(`/remediations`, { method: "POST", json: body });
+      const nid = j && j.task && j.task.id;
+      setFallbackBundles(prev => { const n = { ...prev }; delete n[t.id]; return n; });
+      flash(nid ? `Offline install task ${nid} created (pending approval) - approve it in the queue, then dispatch.` : "Offline install task created (pending approval) - approve it in the queue, then dispatch.");
+      await load();
+    } catch (e: any) {
+      if (e && (e.status === 403 || e.status === 422)) flash(`Offline install task refused by policy${e.message ? `: ${String(e.message).slice(0, 120)}` : ""} - enable allowThirdPartyFallback for this tenant.`);
+      else if (e && e.status) flash(`Could not create the offline install task (${e.status})${e.message ? `: ${String(e.message).slice(0, 100)}` : ""}.`);
+      else flash("Network error - cannot reach API (is backend on :3001?)");
+    }
+    setFallbackBusyId(null);
+  }
+
+  function dismissFallbackBundle(taskId: string) {
+    setFallbackBundles(prev => { const n = { ...prev }; delete n[taskId]; return n; });
   }
 
   function confirmRollback() {
@@ -747,10 +813,18 @@ export default function RemediationsPage() {
                                     </Tooltip>
                                   </>
                                 ) : (t.status === "verified" || t.status === "failed") ? (
-                                  <Tooltip>
-                                    <Tooltip.Trigger><span className="opacity-50" tabIndex={0}><Button variant="ghost" isIconOnly disabled aria-label="Rollback"><Undo2 size={14} className="shrink-0" /></Button></span></Tooltip.Trigger>
-                                    <Tooltip.Content>Requires Operator role to roll back</Tooltip.Content>
-                                  </Tooltip>
+                                  <>
+                                    <Tooltip>
+                                      <Tooltip.Trigger><span className="opacity-50" tabIndex={0}><Button variant="ghost" isIconOnly disabled aria-label="Rollback"><Undo2 size={14} className="shrink-0" /></Button></span></Tooltip.Trigger>
+                                      <Tooltip.Content>Requires Operator role to roll back</Tooltip.Content>
+                                    </Tooltip>
+                                    {t.status === "failed" && isFallbackCandidate(t) ? (
+                                      <Tooltip>
+                                        <Tooltip.Trigger><span className="opacity-50" tabIndex={0}><Button variant="secondary" size="sm" disabled aria-label="Resolve fallback">Resolve fallback</Button></span></Tooltip.Trigger>
+                                        <Tooltip.Content>Requires Operator role to resolve fallback</Tooltip.Content>
+                                      </Tooltip>
+                                    ) : null}
+                                  </>
                                 ) : silentOver60 ? (
                                   <Tooltip>
                                     <Tooltip.Trigger><span className="opacity-50" tabIndex={0}><Button variant="ghost" isIconOnly disabled aria-label="Retry dispatch"><Send size={14} className="shrink-0" /></Button></span></Tooltip.Trigger>
@@ -828,6 +902,14 @@ export default function RemediationsPage() {
                                     </Tooltip.Trigger>
                                     <Tooltip.Content>Retry as a fresh task (failed tasks stay terminal)</Tooltip.Content>
                                   </Tooltip>
+                                  {isFallbackCandidate(t) ? (
+                                    <Tooltip>
+                                      <Tooltip.Trigger>
+                                        <Button variant="secondary" size="sm" aria-label="Resolve fallback" loading={fallbackBusyId === t.id} onPress={() => resolveFallback(t)}>Resolve fallback</Button>
+                                      </Tooltip.Trigger>
+                                      <Tooltip.Content>Resolve an offline package bundle for this locate/version failure (third-party bytes - needs tenant opt-in)</Tooltip.Content>
+                                    </Tooltip>
+                                  ) : null}
                                   <Tooltip>
                                     <Tooltip.Trigger>
                                       <Button variant="ghost" isIconOnly aria-label="Rollback" loading={busyId === t.id + "rollback"} onClick={() => openRollback(t)}><Undo2 size={14} className="shrink-0" /></Button>
@@ -842,6 +924,52 @@ export default function RemediationsPage() {
                           </Table.Cell>
                         </Table.Row>,
                       ];
+                      // Track D - resolved fallback bundle (step 1 done): review
+                      // origin/URL/SHA, then step 2 creates the offline install
+                      // task through the normal approve flow. Independent of the
+                      // result-detail expander (bundles exist before any result).
+                      const bundle = fallbackBundles[t.id];
+                      if (bundle) {
+                        // S8: the server refuses unpinned offline versions, so
+                        // the create button stays disabled without a pinned
+                        // targetVersion (honest tooltip + hint, no doomed POST).
+                        const pinnedVersion = typeof bundle.targetVersion === "string" ? bundle.targetVersion.trim() : "";
+                        const versionPinned = Boolean(pinnedVersion) && pinnedVersion !== "latest";
+                        rows.push(
+                          <Table.Row key={`${t.id}-fallback`} id={`${t.id}-fallback`}>
+                            <Table.Cell colSpan={8} className="bg-[var(--bg-app)]">
+                              <div className="p-2">
+                                <Alert status="warning">
+                                  <Alert.Indicator />
+                                  <Alert.Content>
+                                    <Alert.Title className="text-xs font-semibold">Fallback bundle ready - review before installing</Alert.Title>
+                                    <Alert.Description className="text-xs">
+                                      <span className="block mono text-2xs">Origin: {String(bundle.origin || "unknown")}</span>
+                                      <span className="block mono text-2xs break-all">URL: {String(bundle.url || "-")}</span>
+                                      <span className="block mono text-2xs break-all">SHA256: {String(bundle.sha256 || "-")}</span>
+                                      <span className="block mt-1">Package {String(bundle.pkg || target)} ({String(bundle.kind || "package")}) target {String(bundle.targetVersion || "latest")}{fallbackSignalOf(t) ? ` - failure signal: ${fallbackSignalOf(t)}` : ""}. Third-party bytes: dispatch needs tenant opt-in (allowThirdPartyFallback).</span>
+                                      {!versionPinned ? (
+                                        <span className="block mt-1 font-medium">Pinned version required - offline bundles need an exact upstream version, not &apos;latest&apos;. Resolve again from a task with a pinned targetVersion.</span>
+                                      ) : null}
+                                    </Alert.Description>
+                                  </Alert.Content>
+                                </Alert>
+                                <div className="flex gap-2 mt-2 flex-wrap items-center">
+                                  <Chip color="warning" variant="soft" size="sm" className="font-mono text-2xs">{String(bundle.kind || "offline package")}</Chip>
+                                  {!versionPinned ? (
+                                    <Chip color="danger" variant="soft" size="sm" className="font-mono text-2xs">needs pinned version</Chip>
+                                  ) : null}
+                                  <Tooltip>
+                                    <Tooltip.Trigger><span className="inline-flex" tabIndex={0}><Button variant="primary" size="sm" loading={fallbackBusyId === t.id + "create"} disabled={!versionPinned} onPress={() => createOfflineTask(t)}>Create offline install task</Button></span></Tooltip.Trigger>
+                                    <Tooltip.Content>{versionPinned ? "Create the offline install task (goes to pending approval)" : "Disabled - the bundle has no pinned version; offline bundles require an exact upstream version, not 'latest'"}</Tooltip.Content>
+                                  </Tooltip>
+                                  <Button variant="ghost" size="sm" onPress={() => dismissFallbackBundle(t.id)}>Dismiss</Button>
+                                </div>
+                              </div>
+                            </Table.Cell>
+                          </Table.Row>
+                        );
+                      }
                       if (open && hasResult && rj) {
                         rows.push((() => {
                           const ver = humanVerification(rj.verification, t.action);

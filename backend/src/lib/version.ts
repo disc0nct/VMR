@@ -9,7 +9,23 @@
  *   letter-run at clash -> digit is GREATER; case-sensitive ASCII for letters;
  *   '~' sorts before everything incl. end-of-string; leading zeros stripped so
  *   '1.2.3' == '1.2.3-0'; trailing digit runs compared numerically '11x' > '2x').
- * - 'pip': PEP440 (epoch '!', pre-releases a/b/rc < release, post > release,
+ * - 'rpm': NEVRA ordering shared by dnf/yum/zypper (epoch ':'; version-release
+ *   split on the LAST '-'; version + release compared via rpmvercmp:
+ *   dot/underscore/plus/dash separators segment alphanumeric runs, digit runs
+ *   compare numerically with leading zeros stripped, alpha runs compare ASCII,
+ *   '~' sorts before everything incl. end-of-string (pre-release), '^' sorts
+ *   after the base (post-release snapshot); dist tags like .el9/.fc40 ride in
+ *   the release and compare run-by-run). Vendors rpm/dnf/yum/zypper route here.
+ * - 'arch': pacman vercmp. Documented semantics (Go-port or vercmp-oracle
+ *   mirroring the dpkg-oracle pattern): [epoch:]pkgver[-pkgrel]; epoch numeric,
+ *   pkgver + pkgrel each compared with rpmvercmp-equivalent alphanumeric
+ *   runs; no pkgrel sorts before any pkgrel. Implemented here as the RPM core
+ *   with the pacman epoch/pkgrel split so backend and agent agree.
+ * - 'apk': Alpine apk semantics. Upstream[_suffix[N]][-rN] where suffix rank is
+ *   _alpha < _beta < _pre < _rc < (no suffix) < _p, then -r revision numeric.
+ *   Upstream itself compares dotted-numeric with letter runs ASCII (e.g.
+ *   3.20.3 > 3.20.2; 1.2a < 1.2b). Vendors apk/alpine route here.
+ * - 'pip': PEP440 (epoch '!'; pre-releases a/b/rc < release, post > release,
  *   dev < pre, local '+...' ignored, 'v' prefix tolerated).
  * - 'npm': semver-lite ('^'/'~'/'v'/range junk stripped, '-pre' < release,
  *   '+build' ignored, dot-separated prerelease identifiers).
@@ -18,7 +34,7 @@
  * multi-fix '1.26.19, 2.2.2' string-compared whole).
  */
 
-export type VersionDialect = 'debian' | 'pip' | 'npm' | 'windows';
+export type VersionDialect = 'debian' | 'pip' | 'npm' | 'windows' | 'rpm' | 'arch' | 'apk';
 
 export function dialectForVendor(vendor: unknown): VersionDialect {
   const v = String(vendor || '').trim().toLowerCase();
@@ -28,6 +44,13 @@ export function dialectForVendor(vendor: unknown): VersionDialect {
   // KB5040442 digits) — never dpkg-compared (debian '~'/epoch semantics
   // misorder them). Explicit numeric dialect.
   if (v === 'windows' || v === 'windows-kb' || v.startsWith('windows')) return 'windows';
+  // RPM family: the agent reports rpm -qa rows as vendor 'rpm' and the
+  // remediation engine drives dnf/yum/zypper — all share NEVRA ordering.
+  if (v === 'rpm' || v === 'dnf' || v === 'yum' || v === 'zypper') return 'rpm';
+  // Pacman (Arch) and apk (Alpine) have their own tools but version shapes
+  // close to RPM; explicit dialects so callers never silently dpkg-compare.
+  if (v === 'arch' || v === 'pacman') return 'arch';
+  if (v === 'apk' || v === 'alpine') return 'apk';
   return 'debian';
 }
 
@@ -206,11 +229,15 @@ function cmpNpm(aRaw: string, bRaw: string): number {
  * meaning - so existing 2-arg callers keep working.
  */
 export function compareVersions(a: string, b: string, dialect: VersionDialect = 'debian'): number {
-  const sa = normalizeVersionForDialect(a, dialect === 'windows' ? 'debian' : dialect) || '0';
-  const sb = normalizeVersionForDialect(b, dialect === 'windows' ? 'debian' : dialect) || '0';
+  const normDialect = dialect === 'windows' ? 'debian' : dialect;
+  const sa = normalizeVersionForDialect(a, normDialect) || '0';
+  const sb = normalizeVersionForDialect(b, normDialect) || '0';
   if (dialect === 'pip') return cmpPip(sa, sb);
   if (dialect === 'npm') return cmpNpm(sa, sb);
   if (dialect === 'windows') return cmpWindows(sa, sb);
+  if (dialect === 'rpm') return cmpRpm(sa, sb);
+  if (dialect === 'arch') return cmpArch(sa, sb);
+  if (dialect === 'apk') return cmpApk(sa, sb);
   return cmpDebianRaw(sa, sb);
 }
 
@@ -224,6 +251,180 @@ function cmpWindows(aRaw: string, bRaw: string): number {
     const x = pa[i] ?? 0; const y = pb[i] ?? 0;
     if (x !== y) return x < y ? -1 : 1;
   }
+  return 0;
+}
+
+// ── RPM / NEVRA (dnf/yum/zypper) ────────────────────────────────────────────
+// NEVRA = [epoch:]version[-release]. Epoch defaults to 0. Version and release
+// each compare via rpmvercmp: '~' sorts before everything including
+// end-of-string (pre-release), '^' sorts after the base (post-release
+// snapshot), separators (., _, +, -) segment alphanumeric runs, digit runs
+// compare numerically (leading zeros stripped), alpha runs compare ASCII.
+
+function splitNevra(v: string): { epoch: number; version: string; release: string } {
+  let rest = String(v || '');
+  let epoch = 0;
+  const em = /^(\d+):/.exec(rest);
+  if (em) { epoch = parseInt(em[1], 10); rest = rest.slice(em[0].length); }
+  const dash = rest.lastIndexOf('-');
+  if (dash < 0) return { epoch, version: rest, release: '' };
+  return { epoch, version: rest.slice(0, dash), release: rest.slice(dash + 1) };
+}
+
+function rpmvercmp(aIn: string, bIn: string): number {
+  let a = aIn || '';
+  let b = bIn || '';
+  let i = 0;
+  let j = 0;
+  const isDigit = (s: string, k: number) => k < s.length && s[k] >= '0' && s[k] <= '9';
+  const isAlpha = (s: string, k: number) => k < s.length && /[A-Za-z]/.test(s[k]);
+  while (i < a.length || j < b.length) {
+    // Tilde: sorts before everything including end-of-string.
+    const aTilde = a[i] === '~';
+    const bTilde = b[j] === '~';
+    if (aTilde || bTilde) {
+      if (aTilde && bTilde) { i++; j++; continue; }
+      return aTilde ? -1 : 1;
+    }
+    // Caret: sorts after the base (end) but before any other continuation.
+    const aCaret = a[i] === '^';
+    const bCaret = b[j] === '^';
+    if (aCaret || bCaret) {
+      if (aCaret && bCaret) { i++; j++; continue; }
+      // '^' vs end-of-string: the caret side is greater (post-release).
+      // '^' vs any other char: the caret side is smaller (still pre-next).
+      const aEnd = i >= a.length || aCaret;
+      const bEnd = j >= b.length || bCaret;
+      if (aCaret && bEnd && j >= b.length) return 1;
+      if (bCaret && aEnd && i >= a.length) return -1;
+      return aCaret ? -1 : 1;
+    }
+    // Skip separators (rpm ignores runs of non-alnum except ~ ^).
+    const aSep = i < a.length && !isDigit(a, i) && !isAlpha(a, i) && a[i] !== '~' && a[i] !== '^';
+    const bSep = j < b.length && !isDigit(b, j) && !isAlpha(b, j) && b[j] !== '~' && b[j] !== '^';
+    if (aSep || bSep) {
+      if (aSep) i++;
+      if (bSep) j++;
+      continue;
+    }
+    if (i >= a.length || j >= b.length) {
+      if (i >= a.length && j >= b.length) break;
+      // One side ran out mid-segment class: end sorts before continuation
+      // (except ~ ^ handled above), so the longer side is greater.
+      return i >= a.length ? -1 : 1;
+    }
+    const da = isDigit(a, i);
+    const db = isDigit(b, j);
+    if (da && db) {
+      while (isDigit(a, i) && a[i] === '0') i++;
+      while (isDigit(b, j) && b[j] === '0') j++;
+      let ei = i; while (isDigit(a, ei)) ei++;
+      let ej = j; while (isDigit(b, ej)) ej++;
+      const na = a.slice(i, ei);
+      const nb = b.slice(j, ej);
+      if (na.length !== nb.length) return na.length < nb.length ? -1 : 1;
+      if (na !== nb) return na < nb ? -1 : 1;
+      i = ei; j = ej;
+      continue;
+    }
+    if (da !== db) {
+      // Digit run vs alpha run: digit wins in RPM (mirrors dpkg clash rule).
+      return da ? 1 : -1;
+    }
+    // Both alpha: consume the run and compare ASCII.
+    let ei = i; while (isAlpha(a, ei)) ei++;
+    let ej = j; while (isAlpha(b, ej)) ej++;
+    const sa2 = a.slice(i, ei);
+    const sb2 = b.slice(j, ej);
+    if (sa2 !== sb2) return sa2 < sb2 ? -1 : 1;
+    i = ei; j = ej;
+  }
+  return 0;
+}
+
+function cmpRpm(aRaw: string, bRaw: string): number {
+  const va = splitNevra(aRaw);
+  const vb = splitNevra(bRaw);
+  if (va.epoch !== vb.epoch) return va.epoch < vb.epoch ? -1 : 1;
+  const v = rpmvercmp(va.version, vb.version);
+  if (v !== 0) return v;
+  // Empty release sorts before any release (1.0 < 1.0-1).
+  if (!va.release && !vb.release) return 0;
+  if (!va.release) return -1;
+  if (!vb.release) return 1;
+  return rpmvercmp(va.release, vb.release);
+}
+
+// ── Arch / pacman vercmp ────────────────────────────────────────────────────
+// Pacman format [epoch:]pkgver[-pkgrel]. Epoch numeric; pkgver + pkgrel each
+// compare with the RPM core above (alphanumeric runs, ~ pre-release, ^
+// post-release). No pkgrel sorts before any pkgrel. This mirrors the
+// dpkg-oracle pattern: the Go agent ports the same core for remediation
+// gating, and this function is the backend oracle for it.
+function splitPacman(v: string): { epoch: number; pkgver: string; pkgrel: string } {
+  let rest = String(v || '');
+  let epoch = 0;
+  const em = /^(\d+):/.exec(rest);
+  if (em) { epoch = parseInt(em[1], 10); rest = rest.slice(em[0].length); }
+  const dash = rest.lastIndexOf('-');
+  if (dash < 0) return { epoch, pkgver: rest, pkgrel: '' };
+  return { epoch, pkgver: rest.slice(0, dash), pkgrel: rest.slice(dash + 1) };
+}
+
+function cmpArch(aRaw: string, bRaw: string): number {
+  const va = splitPacman(aRaw);
+  const vb = splitPacman(bRaw);
+  if (va.epoch !== vb.epoch) return va.epoch < vb.epoch ? -1 : 1;
+  const v = rpmvercmp(va.pkgver, vb.pkgver);
+  if (v !== 0) return v;
+  if (!va.pkgrel && !vb.pkgrel) return 0;
+  if (!va.pkgrel) return -1;
+  if (!vb.pkgrel) return 1;
+  return rpmvercmp(va.pkgrel, vb.pkgrel);
+}
+
+// ── APK (Alpine) ────────────────────────────────────────────────────────────
+// Format upstream[_suffix[N]][-rN]. Suffix rank: _alpha < _beta < _pre < _rc
+// < (no suffix) < _p. Upstream compares dotted-numeric with letter runs
+// ASCII; -r revision compares numerically (absent revision == r0).
+const APK_SUFFIX_RANK: Record<string, number> = { alpha: 0, beta: 1, pre: 2, rc: 3, '': 4, p: 5 };
+
+function splitApk(v: string): { upstream: string; suffix: string; suffixNum: number; revision: number } {
+  let rest = String(v || '');
+  let revision = 0;
+  const rm = /-r(\d+)$/.exec(rest);
+  if (rm) { revision = parseInt(rm[1], 10); rest = rest.slice(0, rm.index); }
+  else {
+    const dash = rest.lastIndexOf('-');
+    if (dash >= 0 && /^\d+$/.test(rest.slice(dash + 1))) {
+      revision = parseInt(rest.slice(dash + 1), 10);
+      rest = rest.slice(0, dash);
+    }
+  }
+  const sm = /_(alpha|beta|pre|rc|p)(\d*)$/.exec(rest);
+  if (sm) {
+    return { upstream: rest.slice(0, sm.index), suffix: sm[1], suffixNum: sm[2] ? parseInt(sm[2], 10) : 0, revision };
+  }
+  return { upstream: rest, suffix: '', suffixNum: 0, revision };
+}
+
+function cmpApkUpstream(a: string, b: string): number {
+  // Dotted-numeric with letter runs: reuse the RPM core (separators segment,
+  // digit runs numeric, alpha ASCII, ~ pre-release). Close enough for Alpine
+  // upstream and shares the oracle with the agent port.
+  return rpmvercmp(a, b);
+}
+
+function cmpApk(aRaw: string, bRaw: string): number {
+  const va = splitApk(aRaw);
+  const vb = splitApk(bRaw);
+  const u = cmpApkUpstream(va.upstream, vb.upstream);
+  if (u !== 0) return u;
+  const ra = APK_SUFFIX_RANK[va.suffix] ?? 4;
+  const rb = APK_SUFFIX_RANK[vb.suffix] ?? 4;
+  if (ra !== rb) return ra < rb ? -1 : 1;
+  if (va.suffixNum !== vb.suffixNum) return va.suffixNum < vb.suffixNum ? -1 : 1;
+  if (va.revision !== vb.revision) return va.revision < vb.revision ? -1 : 1;
   return 0;
 }
 

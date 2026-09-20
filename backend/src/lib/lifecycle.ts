@@ -72,27 +72,152 @@ function serverFromBuild(build: string | null, haystack: string): OsIdentity | n
 }
 
 /**
+ * Canonical OS product vocabulary (LOWERCASE, fixed — other tracks code
+ * against it verbatim for the lifecycle join, the feed sync, and fix routing).
+ * 'unknown' is the caller-recorded state when normalizeOs returns null; it
+ * never appears as a LifecycleRelease product.
+ */
+export const OS_TOKENS = [
+  'ubuntu',
+  'debian',
+  'linuxmint',
+  'rhel',
+  'centos',
+  'almalinux',
+  'rocky-linux',
+  'oracle-linux',
+  'fedora',
+  'opensuse-leap',
+  'opensuse-tumbleweed',
+  'sles',
+  'arch',
+  'alpine',
+  'windows',
+  'windows-server',
+  'unknown',
+] as const;
+
+export type OsProduct = (typeof OS_TOKENS)[number];
+
+/**
+ * Mint major -> Ubuntu base (for fix purposes). Mint keeps its own
+ * `linuxmint` token for identity (normalizeOs never collapses it to ubuntu),
+ * but vulnerability fixes ship on the Ubuntu base line, so fix correlation
+ * resolves through this table (codename wins when known).
+ */
+export const MINT_UBUNTU_BASE: Record<string, string> = {
+  '22': '24.04',
+  '21': '22.04',
+  '20': '20.04',
+  '19': '18.04',
+  '18': '16.04',
+};
+
+const MINT_CODENAME_BASE: Record<string, string> = {
+  noble: '24.04',
+  jammy: '22.04',
+  focal: '20.04',
+  bionic: '18.04',
+  xenial: '16.04',
+};
+
+/** Ubuntu base version for a Mint release (fix purposes only). '' when unknown. */
+export function ubuntuBaseForMint(mintCycleOrVersion: string, ubuntuCodename?: string): string {
+  const code = String(ubuntuCodename || '').trim().toLowerCase();
+  if (code && MINT_CODENAME_BASE[code]) return MINT_CODENAME_BASE[code];
+  let major = String(mintCycleOrVersion || '').trim();
+  const dot = major.indexOf('.');
+  if (dot >= 0) major = major.slice(0, dot);
+  return MINT_UBUNTU_BASE[major] || '';
+}
+
+/** Rolling-release products have no fixed cycle — they join as `rolling`. */
+export function isRollingOsProduct(product: string): boolean {
+  return product === 'opensuse-tumbleweed' || product === 'arch';
+}
+
+/** Structured distro detail from the agent (osId/osIdLike/osVersionId). Optional. */
+export interface DistroDetail {
+  id?: unknown;
+  idLike?: unknown;
+  versionId?: unknown;
+  ubuntuCodename?: unknown;
+}
+
+/**
  * Canonicalize agent-reported OS identity to `{product, cycle}`.
  * Returns `null` when nothing matches — the caller records `unknown`.
  *
  * The Go agent reports `os: "Linux"` for EVERY distro (agent/supervisor/
- * collectors.go:38,84) — the distro name lives only in osVersion (PRETTY_NAME:
+ * collectors.go) — the distro name lives in osVersion (PRETTY_NAME:
  * "Ubuntu 22.04.5 LTS (Jammy Jellyfish)", "Debian GNU/Linux 11 (bullseye)", …)
- * and osBuild ("22.04 kernel 5.15.0-91-generic"). Product matching therefore
- * runs over all three fields joined, longest/most-specific tokens first so a
- * combined haystack cannot cross-match (e.g. a RHEL-clone PRETTY_NAME that also
- * mentions Red Hat).
+ * and osBuild ("22.04 kernel 5.15.0-91-generic"), plus the additive
+ * osId/osIdLike/osVersionId fields (ID/ID_LIKE/VERSION_ID). Product matching
+ * therefore runs over all three fields joined, longest/most-specific tokens
+ * first so a combined haystack cannot cross-match (e.g. a RHEL-clone
+ * PRETTY_NAME that also mentions Red Hat). The optional 4th `distro` param
+ * carries the structured ID fields when the caller has them (exact ID match
+ * wins); haystack matching keeps old callers working.
+ *
+ * Mint keeps its own `linuxmint` token (never collapsed to ubuntu); use
+ * ubuntuBaseForMint() to resolve its Ubuntu base for fix purposes.
+ * Tumbleweed/Arch are rolling (`cycle: 'rolling'` — snapshot dates ignored).
  */
-export function normalizeOs(os: string, osVersion: string, osBuild?: string): OsIdentity | null {
+export function normalizeOs(os: string, osVersion: string, osBuild?: string, distro?: DistroDetail | null): OsIdentity | null {
   const name = String(os || '').toLowerCase();
   const ver = String(osVersion || '');
   const build = String(osBuild || '');
   const hay = `${name} ${ver} ${build}`.toLowerCase();
+  const did = String((distro as any)?.id ?? '').trim().toLowerCase();
+  const dlike = String((distro as any)?.idLike ?? '').trim().toLowerCase();
+  const dver = String((distro as any)?.versionId ?? '').trim();
 
   const elFamily = (product: OsIdentity['product']): OsIdentity | null => {
     const m = hay.match(/el(\d+)/i) || hay.match(/(\d+)/);
     return m ? { product, cycle: m[m.length - 1] } : null;
   };
+
+  // Mint first: ID_LIKE=ubuntu would otherwise cross-match the ubuntu branch.
+  // Own token kept; Ubuntu base resolves via ubuntuBaseForMint() for fixes.
+  if (did === 'linuxmint' || hay.includes('linuxmint') || hay.includes('linux mint') || /\bmint\b/.test(hay)) {
+    const src = dver || hay;
+    const m = src.match(/(\d+\.\d+)/) || src.match(/(\d+)/);
+    return m ? { product: 'linuxmint', cycle: m[1] } : null;
+  }
+  // openSUSE Tumbleweed before Leap: both contain 'opensuse'.
+  if (did === 'opensuse-tumbleweed' || hay.includes('tumbleweed') || hay.includes('opensuse-tumbleweed')) {
+    return { product: 'opensuse-tumbleweed', cycle: 'rolling' };
+  }
+  if (did === 'opensuse-leap' || hay.includes('opensuse-leap') || hay.includes('opensuse leap')) {
+    const src = dver || hay;
+    const m = src.match(/(\d+\.\d+)/) || src.match(/(\d+)/);
+    return m ? { product: 'opensuse-leap', cycle: m[1] } : null;
+  }
+  // SLES: 'SUSE Linux Enterprise Server 15 SP5' (ID=sles, ID_LIKE=suse).
+  if (did === 'sles' || hay.includes('sles') || hay.includes('suse linux enterprise') || hay.includes('suse enterprise')) {
+    const src = dver || hay;
+    const sp = src.match(/(\d+)\s*sp\s*(\d+)/i);
+    if (sp) return { product: 'sles', cycle: `${sp[1]}.${sp[2]}` };
+    const m = src.match(/(\d+\.\d+)/) || src.match(/(\d+)/);
+    return m ? { product: 'sles', cycle: m[1] } : null;
+  }
+  if (did === 'fedora' || hay.includes('fedora')) {
+    const src = dver || hay;
+    const m = src.match(/(\d+)/);
+    return m ? { product: 'fedora', cycle: m[1] } : null;
+  }
+  // Arch: word-boundaried ('arch linux') so 'search'/'research' never match.
+  if (did === 'arch' || /\barch linux\b/.test(hay)) {
+    return { product: 'arch', cycle: 'rolling' };
+  }
+  if (did === 'alpine' || hay.includes('alpine')) {
+    const src = dver || hay;
+    const mm = src.match(/(\d+)\.(\d+)/);
+    if (mm) return { product: 'alpine', cycle: `${mm[1]}.${mm[2]}` };
+    const m = src.match(/(\d+)/);
+    return m ? { product: 'alpine', cycle: m[1] } : null;
+  }
+  void dlike;
 
   if (hay.includes('almalinux') || hay.includes('alma')) return elFamily('almalinux');
   if (hay.includes('rocky')) return elFamily('rocky-linux');

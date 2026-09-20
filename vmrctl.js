@@ -11,6 +11,8 @@
  *   node vmrctl.js remediate <deviceId> <findingId>    # create remediation task (pending approval)
  *   node vmrctl.js approve <taskId>                    # approve
  *   node vmrctl.js dispatch <taskId>                   # schedule/immediate dispatch
+ *   node vmrctl.js fallback-resolve <taskId>           # resolve offline bundle for a failed locate/version task
+ *   node vmrctl.js create-offline <taskId>            # resolve bundle + create offline_pkg_install task (pending approval)
  *   node vmrctl.js audit [n]                           # last n audit events (chain-verified)
  *   node vmrctl.js users                               # list users (SuperAdmin)
  *   node vmrctl.js intel-import <bundle.json> [sig]    # import offline CVE bundle
@@ -191,6 +193,53 @@ async function main() {
     case 'dispatch': {
       const d = await req('POST', `/remediations/${args[0]}/schedule`, { windowId: 'immediate' });
       console.log(`✓ dispatched → ${d.task.status} — agent executes on next heartbeat (60s)`);
+      break;
+    }
+    case 'fallback-resolve': {
+      if (!args[0]) { console.error('Usage: node vmrctl.js fallback-resolve <taskId>'); process.exit(1); }
+      const d = await req('POST', `/remediations/${args[0]}/fallback-resolve`, {});
+      // Track C shape: { taskId, params: {pkg,kind,sha256,url,targetVersion},
+      // bundle: {sha256,size,origin,url,upstreamUrl} } - merged for one view.
+      const b = { ...(d.params || {}), ...(d.bundle || {}) };
+      console.log(`Fallback bundle for task ${args[0]}:`);
+      console.log(`  pkg: ${b.pkg || '-'}`);
+      console.log(`  kind: ${b.kind || '-'}`);
+      console.log(`  origin: ${b.origin || '-'}`);
+      console.log(`  url: ${b.url || '-'}`);
+      console.log(`  sha256: ${b.sha256 || '-'}`);
+      console.log(`  target version: ${b.targetVersion || '-'}`);
+      console.log(`Next steps (third-party bytes - tenant opt-in required):`);
+      console.log(`  1. Verify the origin/URL/SHA256 above before installing anything.`);
+      console.log(`  2. Create the offline install task (console Resolve fallback), then approve + dispatch.`);
+      console.log(`  3. Dispatch needs tenant opt-in: auto_remediate allowActions must include 'offline_pkg_install' and allowThirdPartyFallback must be true.`);
+      break;
+    }
+    case 'create-offline': {
+      if (!args[0]) { console.error('Usage: node vmrctl.js create-offline <taskId>'); process.exit(1); }
+      // Track C shape: { taskId, params: {pkg,kind,sha256,url,targetVersion},
+      // bundle: {sha256,size,origin,url,upstreamUrl} } - resolve first, then
+      // mint the offline_pkg_install task from the resolved params.
+      const r = await req('POST', `/remediations/${args[0]}/fallback-resolve`, {});
+      const params = r.params || {};
+      const bundle = r.bundle || {};
+      const targetVersion = String(params.targetVersion || '').trim();
+      if (!targetVersion || targetVersion === 'latest') {
+        console.error(`x cannot create offline task: resolved bundle has no pinned targetVersion (server requires an exact upstream version, not 'latest').`);
+        process.exit(1);
+      }
+      // Source task carries the device/finding linkage for the new task.
+      const t = await req('GET', `/remediations/${args[0]}`);
+      const src = t.task || {};
+      if (!src.deviceId) { console.error('x cannot create offline task: source task has no deviceId.'); process.exit(1); }
+      const body = { deviceId: src.deviceId, action: 'offline_pkg_install', params: { pkg: params.pkg, kind: params.kind, sha256: params.sha256, url: params.url, targetVersion } };
+      if (src.findingId) body.findingId = src.findingId;
+      const d = await req('POST', '/remediations', body);
+      console.log(`Fallback bundle for task ${args[0]} (origin: ${bundle.origin || '-'}, sha256: ${params.sha256 || '-'}):`);
+      console.log(`  pkg: ${params.pkg || '-'}  kind: ${params.kind || '-'}  version: ${targetVersion}`);
+      console.log(`  url: ${params.url || '-'}`);
+      console.log(`✓ offline task ${d.task.id} (${d.task.status}) — Ed25519 signed; approve with: node vmrctl.js approve ${d.task.id}`);
+      console.log(`  dispatch: node vmrctl.js dispatch ${d.task.id}`);
+      console.log(`  note: dispatch needs tenant opt-in (allowActions must include 'offline_pkg_install' and allowThirdPartyFallback must be true).`);
       break;
     }
     case 'audit': {

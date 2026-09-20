@@ -10,7 +10,7 @@ import { authRouter } from './modules/auth/routes.js';
 import { inventoryRouter } from './modules/inventory/routes.js';
 import { vulnRouter } from './modules/vuln/routes.js';
 import { lifecycleRouter } from './modules/lifecycle/routes.js';
-import { remediationRouter } from './modules/remediation/routes.js';
+import { remediationRouter, offlinePkgRouter } from './modules/remediation/routes.js';
 import { policyRouter } from './modules/policy/routes.js';
 import { scanRouter } from './modules/scan/routes.js';
 import { reportRouter } from './modules/report/routes.js';
@@ -43,6 +43,7 @@ import './worker/scan-watchdog.js';
 import './worker/epss-refresh.js';
 import './worker/msrc-refresh.js';
 import './worker/posture-sweep.js';
+import './worker/offline-bundle-gc.js';
 import './worker/command-bus.js';
 import { startTrivyReleaseWatcher } from './worker/trivy-release.js';
 if (process.env.NODE_ENV !== 'test') startTrivyReleaseWatcher();
@@ -489,6 +490,11 @@ app.use('/api/v1/reports', reportRouter);
 app.use('/api/v1/audit', auditRouter);
 app.use('/api/v1/integrations', integrationRouter);
 app.use('/api/v1/intel', intelRouter);
+// Track C: content-addressed offline package bundles (handlers live in
+// remediation/routes.ts as offlinePkgRouter; device-identity auth enforced
+// in-route like sibling agent paths). Mounted before the generic agent
+// router so bundle ids never collide with agent subpaths.
+app.use('/api/v1/agent/offline-pkg', offlinePkgRouter);
 app.use('/api/v1/agent', agentRouter);
 app.use('/api/v1/agent/est', estRouter);
 app.use('/api/v1/posture', postureRouter);

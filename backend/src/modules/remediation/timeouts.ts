@@ -19,6 +19,7 @@ export const ACTION_TIMEOUTS_MS: Record<string, number> = {
   script_run_sandboxed: 10 * 60 * 1000,
   pip_update: 15 * 60 * 1000, // PyPI downloads + builds (e.g. Django) are slow
   npm_update: 15 * 60 * 1000,
+  offline_pkg_install: 45 * 60 * 1000, // server-bundle download + dpkg/rpm install + dep fix (agent budgets up to ~45 min)
   system_reboot: 10 * 60 * 1000, // dispatch + grace period, not the reboot itself
   snapshot_create: 10 * 60 * 1000, // LVM/btrfs snapshots + dpkg-state export
   rollback: 20 * 60 * 1000,

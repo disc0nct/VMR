@@ -84,6 +84,7 @@ var allowList = map[string]bool{
 	"self_update":     true, // agent binary self-update: server pushes {binaryUrl, sha256}; staged swap via svc reinstall
 	"system_reboot":   true, "pip_update": true, "npm_update": true, "snapshot_create": true,
 	"posture_audit": true, // read-only Lynis/Apotrope audit + report push (on-demand from the UI)
+	"offline_pkg_install": true, // offline file install: server-mirrored deb/rpm/apk/arch via sha-pinned URL (Track B)
 }
 
 func loadConfig(p string) Config {
@@ -596,9 +597,9 @@ func selectWindowsPkgManager(hasWinget, hasChoco bool) string {
 }
 
 // selectLinuxPkgManager picks the Linux installer backend from probe
-// results: apt-get preferred, then dnf, then yum, "" when none exists.
-// Pure helper so it is unit-testable.
-func selectLinuxPkgManager(hasApt, hasDnf, hasYum bool) string {
+// results: apt-get preferred, then dnf, yum, zypper, pacman, apk,
+// "" when none exists. Pure helper so it is unit-testable.
+func selectLinuxPkgManager(hasApt, hasDnf, hasYum, hasZypper, hasPacman, hasApk bool) string {
 	if hasApt {
 		return "apt-get"
 	}
@@ -608,7 +609,106 @@ func selectLinuxPkgManager(hasApt, hasDnf, hasYum bool) string {
 	if hasYum {
 		return "yum"
 	}
+	if hasZypper {
+		return "zypper"
+	}
+	if hasPacman {
+		return "pacman"
+	}
+	if hasApk {
+		return "apk"
+	}
 	return ""
+}
+
+// linuxToolMissing builds the honest TOOL_MISSING response for Linux manager
+// actions when none of apt/dnf/yum/zypper/pacman/apk exists. Pure helper.
+func linuxToolMissing(action string) (string, int) {
+	marker, code := toolMissingResult("apt/dpkg/dnf/yum/zypper/pacman/apk")
+	return fmt.Sprintf("%s: no package manager found (tried apt-get, dnf, yum, zypper, pacman, apk)\n%s", action, marker), code
+}
+
+// linuxPkgUpdateCmd builds the pkg_update binary+argv for one manager.
+// Pure helper so it is unit-testable (no exec). pkg must already pass
+// safeShellToken; apt path still needs shQuote at the call site.
+func linuxPkgUpdateCmd(mgr, pkg string) (bin string, args []string) {
+	switch mgr {
+	case "apt-get":
+		return "sh", []string{"-c", fmt.Sprintf("DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install --only-upgrade -y %s", shQuote(pkg))}
+	case "dnf":
+		return "dnf", []string{"-y", "update", pkg}
+	case "yum":
+		return "yum", []string{"-y", "update", pkg}
+	case "zypper":
+		return "zypper", []string{"--non-interactive", "install", pkg}
+	case "pacman":
+		return "pacman", []string{"-S", "--noconfirm", pkg}
+	case "apk":
+		return "apk", []string{"add", pkg}
+	default:
+		return "", nil
+	}
+}
+
+// linuxPatchCmd builds the patch_install binary+argv for one manager. pkg is
+// the optional scope (pkg_update-style name): pacman scopes with -S <pkg>
+// and apk scopes with upgrade <pkg> when present, otherwise both do a full
+// system upgrade. zypper always patches the system (patch semantics match
+// the apt full-upgrade / dnf --security shape). Pure helper.
+func linuxPatchCmd(mgr, pkg string) (bin string, args []string) {
+	pkg = strings.TrimSpace(pkg)
+	switch mgr {
+	case "apt-get":
+		return "sh", []string{"-c", "DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"}
+	case "dnf":
+		return "dnf", []string{"-y", "update", "--security"}
+	case "yum":
+		return "yum", []string{"-y", "update", "--security"}
+	case "zypper":
+		return "zypper", []string{"--non-interactive", "patch"}
+	case "pacman":
+		if pkg != "" {
+			return "pacman", []string{"-S", "--noconfirm", pkg}
+		}
+		return "pacman", []string{"-Syu", "--noconfirm"}
+	case "apk":
+		if pkg != "" {
+			return "apk", []string{"upgrade", pkg}
+		}
+		return "apk", []string{"upgrade"}
+	default:
+		return "", nil
+	}
+}
+
+// linuxRemoveCmd builds the software_remove binary+argv for one manager.
+// purge:true is apt-only (dpkg purge); on any other manager it fails closed
+// with a clear message. Kernel-pinned routing stays server-side (the server
+// only sends linux-* purge tasks to apt hosts), so no kernel exception here.
+// Pure helper so it is unit-testable.
+func linuxRemoveCmd(mgr, pkg string, purge bool) (bin string, args []string, err error) {
+	if purge && mgr != "apt-get" {
+		return "", nil, fmt.Errorf("software_remove: purge:true is apt-only (dpkg purge) - refusing purge of %s on %s", pkg, mgr)
+	}
+	switch mgr {
+	case "apt-get":
+		if purge {
+			return "apt-get", []string{"purge", "-y", pkg}, nil
+		}
+		return "apt-get", []string{"remove", "-y", pkg}, nil
+	case "dnf":
+		return "dnf", []string{"-y", "remove", pkg}, nil
+	case "yum":
+		return "yum", []string{"-y", "remove", pkg}, nil
+	case "zypper":
+		return "zypper", []string{"--non-interactive", "remove", pkg}, nil
+	case "pacman":
+		return "pacman", []string{"-R", "--noconfirm", pkg}, nil
+	case "apk":
+		return "apk", []string{"del", pkg}, nil
+	default:
+		return "", nil, fmt.Errorf("software_remove: unknown manager %q", mgr)
+	}
 }
 
 // --- Trivy scan (optional; graceful when binary absent) ---
@@ -1910,7 +2010,8 @@ func postcheckVersionOK(installed, target string) bool {
 }
 
 // installedVersion queries the ACTUAL installed version of pkg from the OS:
-// dpkg-query/dpkg -s or rpm on Linux, registry inventory on Windows.
+// dpkg-query/dpkg -s, rpm, pacman -Q, or apk info on Linux, registry
+// inventory on Windows.
 // Returns "" when not installed/unknown (fail-closed for callers).
 func installedVersion(pkg string) string {
 	pkg = strings.TrimSpace(pkg)
@@ -1946,7 +2047,86 @@ func installedVersion(pkg string) string {
 			}
 		}
 	}
+	if _, err := exec.LookPath("pacman"); err == nil {
+		// pacman -Q <pkg> prints "name version" (argv, no shell).
+		if out, code := runCmd(10*time.Second, "pacman", "-Q", pkg); code == 0 {
+			if v := parsePacmanQVersion(pkg, out); v != "" {
+				return v
+			}
+		}
+	}
+	if _, err := exec.LookPath("apk"); err == nil {
+		// apk existence gate (-e exits 0 when installed) then version via
+		// -v ("name-version"); both are argv, never a shell string.
+		if _, code := runCmd(10*time.Second, "apk", "info", "-e", pkg); code == 0 {
+			if out, code := runCmd(10*time.Second, "apk", "info", "-v", pkg); code == 0 {
+				if v := parseApkInfoVVersion(pkg, out); v != "" {
+					return v
+				}
+			}
+		}
+	}
 	return ""
+}
+
+// parsePacmanQVersion extracts the version for pkg from `pacman -Q` output
+// ("name version" per line). Returns "" when pkg is absent. Pure helper.
+func parsePacmanQVersion(pkg, out string) string {
+	pkg = strings.TrimSpace(pkg)
+	if pkg == "" {
+		return ""
+	}
+	for _, line := range strings.Split(out, "\n") {
+		f := strings.Fields(strings.TrimSpace(line))
+		if len(f) < 2 {
+			continue
+		}
+		if f[0] == pkg {
+			return strings.TrimSpace(f[1])
+		}
+	}
+	return ""
+}
+
+// parseApkInfoVVersion extracts the version for pkg from `apk info -v`
+// output ("name-version" per line, e.g. "musl-1.2.5-r0" -> "1.2.5-r0").
+// The split is the first "-" followed by a digit so dashed names
+// ("foo-bar-1.2.3-r0" -> name "foo-bar") stay intact. Returns "" when pkg
+// is absent. Pure helper.
+func parseApkInfoVVersion(pkg, out string) string {
+	pkg = strings.TrimSpace(pkg)
+	if pkg == "" {
+		return ""
+	}
+	for _, raw := range strings.Split(out, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		name, ver := splitApkNameVersion(line)
+		if name == pkg && ver != "" {
+			return ver
+		}
+		// Bare existence line from `apk info -e` carries no version.
+		if line == pkg {
+			continue
+		}
+	}
+	return ""
+}
+
+// splitApkNameVersion splits an "name-version" token at the first dash
+// followed by a digit. Returns ("", "") when no such split exists.
+func splitApkNameVersion(s string) (string, string) {
+	for i := 0; i < len(s); i++ {
+		if s[i] != '-' {
+			continue
+		}
+		if i+1 < len(s) && s[i+1] >= '0' && s[i+1] <= '9' {
+			return s[:i], s[i+1:]
+		}
+	}
+	return "", ""
 }
 
 func handlePostCheck(params map[string]interface{}) (string, int) {
@@ -1992,7 +2172,9 @@ func handlePostCheck(params map[string]interface{}) (string, int) {
 }
 
 func handleRollback(params map[string]interface{}) (string, int) {
-	// Real rollback: wusa /uninstall /kb:XXXX on Windows, yum history undo / apt install pkg=oldVersion on Linux, snap revert
+	// Real rollback: wusa /uninstall /kb:XXXX on Windows; apt install
+	// pkg=oldVersion, yum/dnf downgrade, zypper install --oldpackage,
+	// pacman -U (cached archive), apk add pkg=ver, snap revert on Linux.
 	kb, _ := params["kb"].(string)
 	pkg, _ := params["pkg"].(string)
 	if pkg == "" {
@@ -2032,7 +2214,8 @@ func handleRollback(params map[string]interface{}) (string, int) {
 	// Linux rollback (pkg-targeted only - never a blind `history undo last`,
 	// which would revert an unrelated transaction)
 	if pkg != "" && oldVersion != "" {
-		// try apt downgrade, then yum/dnf pkg-targeted downgrade, then snap revert
+		// try apt downgrade, then yum/dnf pkg-targeted downgrade, then
+		// zypper/pacman/apk legs, then snap revert
 		if _, err := exec.LookPath("apt-get"); err == nil {
 			out, code := runCmd(30*time.Minute, "sh", "-c", fmt.Sprintf("DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades %s=%s", shQuote(pkg), shQuote(oldVersion)))
 			if code == 0 {
@@ -2048,6 +2231,26 @@ func handleRollback(params map[string]interface{}) (string, int) {
 		}
 		if _, err := exec.LookPath("dnf"); err == nil {
 			out, code := runCmd(30*time.Minute, "dnf", "-y", "downgrade", fmt.Sprintf("%s-%s", pkg, oldVersion))
+			if code == 0 {
+				return out, code
+			}
+		}
+		if _, err := exec.LookPath("zypper"); err == nil {
+			out, code := runCmd(30*time.Minute, "zypper", rollbackZypperArgs(pkg, oldVersion)...)
+			if code == 0 {
+				return out, code
+			}
+		}
+		if _, err := exec.LookPath("pacman"); err == nil {
+			if path := findPacmanCached(pkg, oldVersion); path != "" {
+				out, code := runCmd(30*time.Minute, "pacman", pacmanRollbackArgs(path)...)
+				if code == 0 {
+					return out, code
+				}
+			}
+		}
+		if _, err := exec.LookPath("apk"); err == nil {
+			out, code := runCmd(30*time.Minute, "apk", apkRollbackArgs(pkg, oldVersion)...)
 			if code == 0 {
 				return out, code
 			}
@@ -2068,12 +2271,64 @@ func handleRollback(params map[string]interface{}) (string, int) {
 		if _, err := exec.LookPath("dnf"); err == nil {
 			return runCmd(10*time.Minute, "dnf", "-y", "downgrade", pkg)
 		}
+		if _, err := exec.LookPath("zypper"); err == nil {
+			return runCmd(10*time.Minute, "zypper", rollbackZypperNoVerArgs(pkg)...)
+		}
+		if _, err := exec.LookPath("apk"); err == nil {
+			return runCmd(10*time.Minute, "apk", "add", pkg)
+		}
 		if _, err := exec.LookPath("snap"); err == nil {
 			return runCmd(10*time.Minute, "snap", "revert", pkg)
 		}
 		return runCmd(10*time.Minute, "sh", "-c", fmt.Sprintf("DEBIAN_FRONTEND=noninteractive apt-get install -y %s", shQuote(pkg)))
 	}
 	return "rollback requires pkg or kb param", 1
+}
+
+// --- rollback helpers for non-apt managers (pure, unit-tested; ASCII-only) ---
+
+// rollbackZypperArgs builds the versioned zypper downgrade argv:
+// zypper install --oldpackage pkg=ver. Pure helper.
+func rollbackZypperArgs(pkg, oldVersion string) []string {
+	return []string{"--non-interactive", "install", "--oldpackage", pkg + "=" + oldVersion}
+}
+
+// rollbackZypperNoVerArgs builds the unversioned zypper reinstall argv.
+// Pure helper.
+func rollbackZypperNoVerArgs(pkg string) []string {
+	return []string{"--non-interactive", "install", "--oldpackage", pkg}
+}
+
+// pacmanCachePattern returns the glob for a cached pacman archive for
+// pkg@oldVersion. Linux-style forward slashes always (the cache lives on
+// Linux hosts; filepath.Join would render backslashes under Go test on
+// Windows). Pure helper so it is unit-testable.
+func pacmanCachePattern(pkg, oldVersion string) string {
+	return "/var/cache/pacman/pkg/" + pkg + "-" + oldVersion + "-*.pkg.tar.*"
+}
+
+// findPacmanCached locates a cached pacman archive for pkg@oldVersion
+// (pacman -U needs a file path, not a name). Returns "" when none is
+// cached. Filesystem read only, no exec.
+func findPacmanCached(pkg, oldVersion string) string {
+	matches, err := filepath.Glob(pacmanCachePattern(pkg, oldVersion))
+	if err != nil || len(matches) == 0 {
+		return ""
+	}
+	sort.Strings(matches)
+	return matches[0]
+}
+
+// pacmanRollbackArgs builds the pacman downgrade argv for a cached path.
+// Pure helper.
+func pacmanRollbackArgs(path string) []string {
+	return []string{"-U", "--noconfirm", path}
+}
+
+// apkRollbackArgs builds the versioned apk downgrade argv: apk add pkg=ver.
+// Pure helper.
+func apkRollbackArgs(pkg, oldVersion string) []string {
+	return []string{"add", pkg + "=" + oldVersion}
 }
 
 // --- Agent self-uninstall (operator deleted the device in the console) ---
@@ -2243,7 +2498,7 @@ func execute(cfg Config, deviceID, action string, params map[string]interface{},
 		case "windows":
 			stdout, exitCode = execWindows(cfg.DataDir, action, pkg, kb, name, svc, regKey, regValue, regData, regType, port, dirFW, script, params)
 		default: // linux
-			stdout, exitCode = execLinux(action, pkg, name, svc, port, script, params)
+			stdout, exitCode = execLinux(cfg, action, pkg, name, svc, port, script, params)
 		}
 	}
 
@@ -2255,7 +2510,7 @@ func execute(cfg Config, deviceID, action string, params map[string]interface{},
 	// what unblocks re-dispatch after a mid-task mirror-provision without an
 	// agent restart (the running process's PATH predates the install, but
 	// resultManagerFacts reads disk truth via well-known locations).
-	if action == "pkg_update" || action == "software_remove" || action == "pip_update" || action == "npm_update" {
+	if action == "pkg_update" || action == "software_remove" || action == "pip_update" || action == "npm_update" || action == "offline_pkg_install" {
 		payload["managers"] = resultManagerFacts()
 	}
 	b, _ := json.Marshal(payload)
@@ -3191,8 +3446,238 @@ func handleNpmUpdate(pkg string, params map[string]interface{}) (string, int) {
 	return combined, 0
 }
 
+// --- offline_pkg_install helpers (pure parts unit-tested; ASCII-only) ---
+// Contract: params {pkg, kind: 'deb'|'rpm'|'apk'|'arch', sha256: 64-hex,
+// url: server absolute URL, targetVersion?}.
+// The sha256 is MANDATORY (fail closed, mirroring packages.go msiSha
+// precedent): the agent never installs downloaded bytes without an
+// integrity check. deb installs with dpkg -i then apt-get install -f;
+// rpm installs with rpm -U then a manager dep fix; arch installs with
+// pacman -U the staged file; apk installs with apk add the staged file.
+// Post-install evidence mirrors pip_update (installed-version attestation).
+
+const offlineMaxDownloadBytes int64 = 500 * 1024 * 1024
+
+// validateOfflinePkgParams validates the offline_pkg_install contract.
+// Returns pkg, kind (lowercased deb|rpm|apk|arch), sha (lowercased hex), url,
+// targetVersion. Pure helper so it is unit-testable.
+func validateOfflinePkgParams(params map[string]interface{}) (pkg, kind, sha, url, targetVersion string, err error) {
+	if params == nil {
+		return "", "", "", "", "", fmt.Errorf("offline_pkg_install requires pkg, kind, sha256, url")
+	}
+	pkg, _ = params["pkg"].(string)
+	if strings.TrimSpace(pkg) == "" {
+		pkg, _ = params["name"].(string)
+	}
+	pkg = strings.TrimSpace(pkg)
+	if pkg == "" {
+		return "", "", "", "", "", fmt.Errorf("offline_pkg_install requires pkg")
+	}
+	if verr := safeShellToken(pkg); verr != nil {
+		return "", "", "", "", "", fmt.Errorf("offline_pkg_install: pkg contains unsafe characters")
+	}
+	kind, _ = params["kind"].(string)
+	kind = strings.ToLower(strings.TrimSpace(kind))
+	if kind != "deb" && kind != "rpm" && kind != "apk" && kind != "arch" {
+		return "", "", "", "", "", fmt.Errorf("offline_pkg_install requires kind deb|rpm|apk|arch")
+	}
+	sha, _ = params["sha256"].(string)
+	sha = strings.ToLower(strings.TrimSpace(sha))
+	if !msiShaRe.MatchString(sha) {
+		return "", "", "", "", "", fmt.Errorf("offline_pkg_install refused: sha256 missing or malformed (signed task params required)")
+	}
+	url, _ = params["url"].(string)
+	url = strings.TrimSpace(url)
+	if !strings.HasPrefix(url, "http://") && !strings.HasPrefix(url, "https://") {
+		return "", "", "", "", "", fmt.Errorf("offline_pkg_install refused: url must be http(s)")
+	}
+	if s, ok := params["targetVersion"].(string); ok {
+		targetVersion = strings.TrimSpace(s)
+	} else if raw, exists := params["targetVersion"]; exists && raw != nil {
+		return "", "", "", "", "", fmt.Errorf("offline_pkg_install: targetVersion must be a string")
+	}
+	if targetVersion != "" && !strings.EqualFold(targetVersion, "latest") {
+		if verr := validateTargetVersion("offline_pkg_install", targetVersion); verr != nil {
+			return "", "", "", "", "", verr
+		}
+	}
+	return pkg, kind, sha, url, targetVersion, nil
+}
+
+// offlineStagedPath returns the temp download path for a sha-pinned file.
+// Pure helper so it is unit-testable.
+func offlineStagedPath(sha, kind string) string {
+	ext := ".deb"
+	switch kind {
+	case "rpm":
+		ext = ".rpm"
+	case "apk":
+		ext = ".apk"
+	case "arch":
+		ext = ".pkg.tar.zst"
+	}
+	short := sha
+	if len(short) > 16 {
+		short = short[:16]
+	}
+	return filepath.Join(os.TempDir(), "vmr-offline-"+short+ext)
+}
+
+// offlineShaMismatchMsg mirrors the msi sha-mismatch wording for the
+// offline path. Pure helper so it is unit-testable.
+func offlineShaMismatchMsg(want, got string) string {
+	return fmt.Sprintf("offline_pkg_install sha256 mismatch: want %s got %s", want, got)
+}
+
+// offlineInstallCmd builds the single-shot install binary+argv for the
+// file-based kinds (arch/apk). deb/rpm keep their multi-step sequences
+// inline in handleOfflinePkgInstall. Pure helper so command shape is
+// unit-testable without shelling out. staged is a sha-derived temp path
+// (hex + fixed extension), pkg was safeShellToken-gated in
+// validateOfflinePkgParams; both travel as argv, never through a shell.
+func offlineInstallCmd(kind, staged string) (bin string, args []string) {
+	switch kind {
+	case "arch":
+		return "pacman", []string{"-U", "--noconfirm", staged}
+	case "apk":
+		return "apk", []string{"add", staged}
+	default:
+		return "", nil
+	}
+}
+
+// isServerBundleURL reports whether rawURL points at the VMR server itself
+// (primary ServerURL or any failover ServerURLs entry). Server bundles ride
+// the pinned mirror client (private CA pin via buildTransport); genuinely
+// external URLs keep the plain client. Empty config means server-owned by
+// construction (offline bundles are always server-mirrored), so it returns
+// true to stay on the pinned path. Pure helper so it is unit-testable.
+func isServerBundleURL(cfg Config, rawURL string) bool {
+	u := strings.TrimSpace(rawURL)
+	if u == "" {
+		return false
+	}
+	var candidates []string
+	if s := strings.TrimRight(strings.TrimSpace(cfg.ServerURL), "/"); s != "" {
+		candidates = append(candidates, s)
+	}
+	for _, s := range cfg.ServerURLs {
+		if s = strings.TrimRight(strings.TrimSpace(s), "/"); s != "" {
+			candidates = append(candidates, s)
+		}
+	}
+	if len(candidates) == 0 {
+		return true
+	}
+	for _, c := range candidates {
+		if strings.HasPrefix(u, c) {
+			return true
+		}
+	}
+	return false
+}
+
+func handleOfflinePkgInstall(cfg Config, params map[string]interface{}) (string, int) {
+	pkg, kind, sha, url, targetVersion, verr := validateOfflinePkgParams(params)
+	if verr != nil {
+		log.Printf("offline_pkg_install refused: %v", verr)
+		return verr.Error(), 1
+	}
+	staged := offlineStagedPath(sha, kind)
+	// Bundle URL is always the VMR server itself: fetch through the pinned
+	// mirror client (private CA pin + mTLS + fingerprint via
+	// buildTransport, same as posture sync / manager mirror provisioning).
+	// Genuinely-external URLs keep the plain client with system roots;
+	// integrity still comes from the mandatory sha256 above.
+	var got string
+	var derr error
+	if isServerBundleURL(cfg, url) {
+		got, derr = downloadFileHashedPinned(cfg, staged, url, offlineMaxDownloadBytes)
+	} else {
+		got, derr = downloadFileHashed(staged, url, offlineMaxDownloadBytes)
+	}
+	if derr != nil {
+		os.Remove(staged)
+		return fmt.Sprintf("offline_pkg_install download failed: %v", derr), 1
+	}
+	if got != sha {
+		os.Remove(staged)
+		msg := offlineShaMismatchMsg(sha, got)
+		log.Printf("offline_pkg_install refused: %s", msg)
+		return msg, 1
+	}
+	var combined string
+	var instCode int
+	if kind == "deb" {
+		dOut, dCode := runCmd(30*time.Minute, "dpkg", "-i", staged)
+		fOut, fCode := runCmd(15*time.Minute, "sh", "-c", "DEBIAN_FRONTEND=noninteractive apt-get install -f -y")
+		combined = dOut + "\n--- apt-get install -f ---\n" + fOut
+		instCode = dCode
+		if fCode != 0 && dCode == 0 {
+			instCode = fCode
+		}
+		if dCode != 0 && fCode == 0 {
+			instCode = 0
+		}
+	} else if kind == "arch" || kind == "apk" {
+		// File-based kinds: staged bundle via the native manager as argv
+		// (never through a shell; pkg was safeShellToken-gated above and
+		// staged is sha-derived hex + fixed extension).
+		if bin, args := offlineInstallCmd(kind, staged); bin != "" {
+			combined, instCode = runCmd(30*time.Minute, bin, args...)
+		} else {
+			return fmt.Sprintf("offline_pkg_install: unknown kind %q", kind), 1
+		}
+	} else {
+		rOut, rCode := runCmd(30*time.Minute, "rpm", "-U", staged)
+		combined = rOut
+		instCode = rCode
+		// Dependency fix: install the same file through the available
+		// repo-aware manager so missing deps resolve (best-effort).
+		fixOut := ""
+		fixCode := 0
+		fixed := false
+		if _, err := exec.LookPath("dnf"); err == nil {
+			fixOut, fixCode = runCmd(30*time.Minute, "dnf", "-y", "install", staged)
+			fixed = true
+		} else if _, err := exec.LookPath("yum"); err == nil {
+			fixOut, fixCode = runCmd(30*time.Minute, "yum", "-y", "install", staged)
+			fixed = true
+		} else if _, err := exec.LookPath("zypper"); err == nil {
+			fixOut, fixCode = runCmd(30*time.Minute, "zypper", "--non-interactive", "install", staged)
+			fixed = true
+		}
+		if fixed {
+			combined = combined + "\n--- manager dep fix ---\n" + fixOut
+			if rCode == 0 || fixCode == 0 {
+				instCode = 0
+			} else {
+				instCode = fixCode
+			}
+		}
+	}
+	if instCode != 0 {
+		return combined + fmt.Sprintf("\noffline_pkg_install: %s install failed", pkg), instCode
+	}
+	ver := installedVersion(pkg)
+	combined = combined + fmt.Sprintf("\n--- installed version %s ---\n%s", pkg, ver)
+	if n := strings.TrimSpace(pkg); n != "" && ver != "" {
+		combined = combined + fmt.Sprintf("\nName: %s\nVersion: %s", n, ver)
+	}
+	if targetVersion != "" && !strings.EqualFold(targetVersion, "latest") && ver != "" && ver != targetVersion {
+		combined = combined + fmt.Sprintf("\nnote: installed %s differs from targetVersion %s", ver, targetVersion)
+	}
+	if ver == "" {
+		return combined + fmt.Sprintf("\noffline_pkg_install: package %s not present after install", pkg), 1
+	}
+	os.Remove(staged)
+	return combined, 0
+}
+
 // --- snapshot_create helpers (pure, unit-tested; ASCII-only) ---
-// Linux detection order: (a) btrfs root, (b) LVM root, (c) dpkg-state fallback.
+// Linux detection order: (a) btrfs root, (b) LVM root, (c) dpkg-state fallback
+// with additive rpm -qa capture (Track B: rpm hosts get an rpm set next to
+// the dpkg selections file; dpkg behavior is unchanged).
 // LVM snapshots use a fixed 2G size (-L 2G). Windows uses Checkpoint-Computer
 // (restore points must be enabled or the checkpoint fails with exit 1).
 
@@ -3231,6 +3716,18 @@ func dpkgSelectionsPath(ts int64) string {
 	return fmt.Sprintf("/var/lib/vmr/snapshot-%d.selections", ts)
 }
 
+// rpmSnapshotPath returns the additive rpm -qa capture path for the same
+// snapshot timestamp. Pure helper so it is unit-testable.
+func rpmSnapshotPath(ts int64) string {
+	return fmt.Sprintf("/var/lib/vmr/snapshot-%d.rpm", ts)
+}
+
+// rpmQaArgs returns the rpm capability probe for the snapshot fallback
+// (rpm -qa set). Pure helper so it is unit-testable.
+func rpmQaArgs() []string {
+	return []string{"-qa"}
+}
+
 func handleSnapshotLinux() (string, int) {
 	statOut, _ := runCmd(10*time.Second, "stat", "-f", "-c", "%T", "/")
 	btrfsOK := false
@@ -3264,6 +3761,13 @@ func handleSnapshotLinux() (string, int) {
 		_ = os.MkdirAll("/var/lib/vmr", 0755)
 		out, code := runCmd(60*time.Second, "sh", "-c", fmt.Sprintf("dpkg --get-selections > %s", shQuote(path)))
 		stdout := fmt.Sprintf("snapshotId=%s\nkind=dpkg-state\n%s", path, out)
+		// Additive rpm capability: capture the rpm -qa set next to the dpkg
+		// selections file (best-effort, never fails the snapshot).
+		if _, err := exec.LookPath("rpm"); err == nil {
+			rpmPath := rpmSnapshotPath(ts)
+			rOut, _ := runCmd(60*time.Second, "sh", "-c", fmt.Sprintf("rpm -qa | sort > %s", shQuote(rpmPath)))
+			stdout = stdout + fmt.Sprintf("\nrpmSnapshotId=%s\nkind=rpm-state\n%s", rpmPath, rOut)
+		}
 		return stdout, code
 	}
 }
@@ -3632,6 +4136,8 @@ func execWindows(dataDir string, action, pkg, kb, name, svc, regKey, regValue, r
 		return handleNpmUpdate(p, params)
 	case "snapshot_create":
 		return handleSnapshotWindows()
+	case "offline_pkg_install":
+		return "offline_pkg_install not applicable on windows (linux only)", 1
 	case "run_scan":
 		return "scan handled by supervisor inventory cycle", 0
 	default:
@@ -3639,26 +4145,40 @@ func execWindows(dataDir string, action, pkg, kb, name, svc, regKey, regValue, r
 	}
 }
 
-func execLinux(action, pkg, name, svc, port, script string, params map[string]interface{}) (string, int) {
+func execLinux(cfg Config, action, pkg, name, svc, port, script string, params map[string]interface{}) (string, int) {
 	switch action {
 	case "patch_install":
-		// apt full-upgrade (security) / dnf update --security. Honest when
-		// no manager exists: non-zero + TOOL_MISSING instead of a bare
-		// `yum: start error` with no marker.
+		// apt full-upgrade / dnf-yum update --security / zypper patch /
+		// pacman -Syu (scoped to pkg when given) / apk upgrade (scoped).
+		// Honest when no manager exists: non-zero + TOOL_MISSING.
 		_, aptErr := exec.LookPath("apt-get")
 		_, dnfErr := exec.LookPath("dnf")
 		_, yumErr := exec.LookPath("yum")
-		if selectLinuxPkgManager(aptErr == nil, dnfErr == nil, yumErr == nil) == "" {
-			marker, code := toolMissingResult("apt/dpkg/dnf/yum")
-			return fmt.Sprintf("patch_install: no package manager found (tried apt-get, dnf, yum)\n%s", marker), code
+		_, zypErr := exec.LookPath("zypper")
+		_, pacErr := exec.LookPath("pacman")
+		_, apkErr := exec.LookPath("apk")
+		mgr := selectLinuxPkgManager(aptErr == nil, dnfErr == nil, yumErr == nil, zypErr == nil, pacErr == nil, apkErr == nil)
+		if mgr == "" {
+			return linuxToolMissing("patch_install")
 		}
-		if aptErr == nil {
-			return runCmd(45*time.Minute, "sh", "-c", "DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold")
+		// Scoped pacman/apk upgrades take an optional pkg/name; validate it
+		// like pkg_update since it becomes argv.
+		scope := strings.TrimSpace(pkg)
+		if scope == "" {
+			scope = strings.TrimSpace(name)
 		}
-		if dnfErr == nil {
-			return runCmd(45*time.Minute, "dnf", "-y", "update", "--security")
+		if scope != "" {
+			if err := safeShellToken(scope); err != nil {
+				log.Printf("patch_install: pkg rejected: %v", err)
+				return "patch_install: pkg contains unsafe characters", 1
+			}
 		}
-		return runCmd(45*time.Minute, "yum", "-y", "update", "--security")
+		timeout := 45 * time.Minute
+		if mgr == "pacman" || mgr == "apk" {
+			timeout = 30 * time.Minute
+		}
+		bin, args := linuxPatchCmd(mgr, scope)
+		return runCmd(timeout, bin, args...)
 	case "pkg_update":
 		if name == "" {
 			name = pkg
@@ -3667,7 +4187,8 @@ func execLinux(action, pkg, name, svc, port, script string, params map[string]in
 			return "pkg_update requires pkg/name", 1
 		}
 		// name is interpolated into the `sh -c` string below (apt path) and
-		// passed as argv to dnf/yum - refuse shell metacharacters either way.
+		// passed as argv to dnf/yum/zypper/pacman/apk - refuse shell
+		// metacharacters either way.
 		if err := safeShellToken(name); err != nil {
 			log.Printf("pkg_update: name rejected: %v", err)
 			return "pkg_update: name contains unsafe characters", 1
@@ -3675,20 +4196,22 @@ func execLinux(action, pkg, name, svc, port, script string, params map[string]in
 		_, aptErr := exec.LookPath("apt-get")
 		_, dnfErr := exec.LookPath("dnf")
 		_, yumErr := exec.LookPath("yum")
-		if selectLinuxPkgManager(aptErr == nil, dnfErr == nil, yumErr == nil) == "" {
-			marker, code := toolMissingResult("apt/dpkg/dnf/yum")
-			return fmt.Sprintf("pkg_update: no package manager found (tried apt-get, dnf, yum)\n%s", marker), code
+		_, zypErr := exec.LookPath("zypper")
+		_, pacErr := exec.LookPath("pacman")
+		_, apkErr := exec.LookPath("apk")
+		mgr := selectLinuxPkgManager(aptErr == nil, dnfErr == nil, yumErr == nil, zypErr == nil, pacErr == nil, apkErr == nil)
+		if mgr == "" {
+			return linuxToolMissing("pkg_update")
 		}
-		if aptErr == nil {
-			// shQuote (not the bare gate-checked name): safeShellToken admits
-			// spaces (multi-word display names), which would split into extra
-			// apt argv without quoting.
-			return runCmd(30*time.Minute, "sh", "-c", fmt.Sprintf("DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install --only-upgrade -y %s", shQuote(name)))
+		// shQuote (not the bare gate-checked name): safeShellToken admits
+		// spaces (multi-word display names), which would split into extra
+		// apt argv without quoting.
+		bin, args := linuxPkgUpdateCmd(mgr, name)
+		timeout := 30 * time.Minute
+		if mgr == "apt-get" {
+			timeout = 30 * time.Minute
 		}
-		if dnfErr == nil {
-			return runCmd(30*time.Minute, "dnf", "-y", "update", name)
-		}
-		return runCmd(30*time.Minute, "yum", "-y", "update", name)
+		return runCmd(timeout, bin, args...)
 	case "software_remove":
 		if name == "" {
 			return "software_remove requires name", 1
@@ -3710,20 +4233,21 @@ func execLinux(action, pkg, name, svc, port, script string, params map[string]in
 		_, aptErr2 := exec.LookPath("apt-get")
 		_, dnfErr2 := exec.LookPath("dnf")
 		_, yumErr2 := exec.LookPath("yum")
-		if selectLinuxPkgManager(aptErr2 == nil, dnfErr2 == nil, yumErr2 == nil) == "" {
-			marker, code := toolMissingResult("apt/dpkg/dnf/yum")
-			return fmt.Sprintf("software_remove: no package manager found (tried apt-get, dnf, yum)\n%s", marker), code
+		_, zypErr2 := exec.LookPath("zypper")
+		_, pacErr2 := exec.LookPath("pacman")
+		_, apkErr2 := exec.LookPath("apk")
+		mgr2 := selectLinuxPkgManager(aptErr2 == nil, dnfErr2 == nil, yumErr2 == nil, zypErr2 == nil, pacErr2 == nil, apkErr2 == nil)
+		if mgr2 == "" {
+			return linuxToolMissing("software_remove")
 		}
-		if aptErr2 == nil {
-			if purge {
-				return runCmd(15*time.Minute, "apt-get", "purge", "-y", name)
-			}
-			return runCmd(15*time.Minute, "apt-get", "remove", "-y", name)
+		bin2, args2, rerr := linuxRemoveCmd(mgr2, name, purge)
+		if rerr != nil {
+			log.Printf("software_remove refused: %v", rerr)
+			return rerr.Error(), 1
 		}
-		if dnfErr2 == nil {
-			return runCmd(15*time.Minute, "dnf", "-y", "remove", name)
-		}
-		return runCmd(15*time.Minute, "yum", "-y", "remove", name)
+		return runCmd(15*time.Minute, bin2, args2...)
+	case "offline_pkg_install":
+		return handleOfflinePkgInstall(cfg, params)
 	case "service_disable":
 		if svc == "" {
 			return "service_disable requires service", 1

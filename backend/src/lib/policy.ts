@@ -141,3 +141,79 @@ export async function policiesByTenant(type: string): Promise<Map<string, any[]>
   } catch { /* fail-closed: empty feed sweeps nothing */ }
   return out;
 }
+
+/**
+ * Track D - third-party fallback (offline_pkg_install) opt-in gate.
+ *
+ * Track C resolves failed locate/version tasks into an offline bundle
+ * ({pkg, kind, sha256, url, targetVersion}) that the agent installs via the
+ * offline_pkg_install step - i.e. the fleet runs THIRD-PARTY BYTES. That
+ * must NEVER fire from auto-remediation (or any dispatch) without explicit
+ * per-tenant opt-in, which is TWO conditions on the tenant's OWN
+ * auto_remediate policy (override semantics, read ONLY through
+ * policyScoped - never a raw global policy.findMany):
+ *
+ *   1. configJson.allowActions must include 'offline_pkg_install', AND
+ *   2. configJson.allowThirdPartyFallback must be exactly true
+ *      (absent/false -> deny; the default is closed).
+ *
+ * No own policy -> deny. Either condition unmet -> deny with a reason naming
+ * the missing half, so the operator knows which knob to turn. Pure config
+ * check (isOfflineFallbackAllowedByConfig) is exported for unit tests; the
+ * tenant-scoped reader (checkOfflineFallbackAllowed) is what dispatch calls.
+ */
+export const OFFLINE_FALLBACK_ACTION = 'offline_pkg_install';
+
+export interface OfflineFallbackGate {
+  allowed: boolean;
+  reason: string;
+  policyId?: string | null;
+  allowActions?: string[];
+  allowThirdPartyFallback?: boolean;
+}
+
+function parseAutoRemediateConfig(pol: any): any {
+  try {
+    const raw = (pol as any)?.configJson;
+    if (typeof raw === 'string') return raw.trim() ? JSON.parse(raw) : {};
+    return raw && typeof raw === 'object' ? raw : {};
+  } catch { return {}; }
+}
+
+/** Pure config check: both opt-in halves required, default deny. */
+export function isOfflineFallbackAllowedByConfig(cfg: any): { allowed: boolean; reason: string } {
+  const allowActions: string[] = Array.isArray(cfg?.allowActions) ? cfg.allowActions.map(String) : [];
+  const flag = (cfg as any)?.allowThirdPartyFallback === true;
+  if (!allowActions.includes(OFFLINE_FALLBACK_ACTION)) {
+    return { allowed: false, reason: `policy allowActions lacks '${OFFLINE_FALLBACK_ACTION}'` };
+  }
+  if (!flag) {
+    return { allowed: false, reason: 'policy config allowThirdPartyFallback is not enabled' };
+  }
+  return { allowed: true, reason: 'tenant opted in (allowActions + allowThirdPartyFallback)' };
+}
+
+/**
+ * Tenant-scoped fallback gate (override mode: ONLY the given tenant's own
+ * auto_remediate policy can opt that tenant in - the 'default' tenant's
+ * opt-in never governs another tenant's fleet). Never throws: unreadable
+ * policy store reads as deny (fail-closed).
+ */
+export async function checkOfflineFallbackAllowed(tenantId?: string | null): Promise<OfflineFallbackGate> {
+  try {
+    const pol: any = await policyScoped('auto_remediate', tenantId, 'override');
+    if (!pol) {
+      return { allowed: false, reason: 'no enabled auto_remediate policy for this tenant', policyId: null };
+    }
+    const cfg = parseAutoRemediateConfig(pol);
+    const verdict = isOfflineFallbackAllowedByConfig(cfg);
+    return {
+      ...verdict,
+      policyId: (pol as any)?.id || null,
+      allowActions: Array.isArray(cfg?.allowActions) ? cfg.allowActions.map(String) : [],
+      allowThirdPartyFallback: (cfg as any)?.allowThirdPartyFallback === true,
+    };
+  } catch {
+    return { allowed: false, reason: 'policy store unreadable', policyId: null };
+  }
+}

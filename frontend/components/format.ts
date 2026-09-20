@@ -26,6 +26,7 @@ const ACTION_LABELS: Record<string, string> = {
   posture_audit: "Posture audit",
   pip_update: "Python package update",
   npm_update: "Node package update",
+  offline_pkg_install: "Offline package install",
   system_reboot: "Reboot host",
   snapshot_create: "Snapshot host",
   rollback: "Rollback",

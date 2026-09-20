@@ -37,19 +37,41 @@
  */
 import { prisma, isDbAvailable } from '../lib/prisma.js';
 
-// Exact normalizeOs product vocabulary (lib/lifecycle.ts) — the lifecycle
-// join only matches these verbatim, so the feed syncs exactly these.
+// Exact normalizeOs product vocabulary (lib/lifecycle.ts OS_TOKENS minus
+// 'unknown') — the lifecycle join only matches these verbatim, so the feed
+// syncs exactly these. Rolling products (opensuse-tumbleweed, arch) are
+// included for vocabulary completeness; their feed rows are unknown-tolerant
+// (missing slug or dateless cycles keep old rows, never throw).
 export const FEED_PRODUCTS = [
   'ubuntu',
   'debian',
+  'linuxmint',
   'rhel',
   'centos',
   'almalinux',
   'rocky-linux',
   'oracle-linux',
+  'fedora',
+  'opensuse-leap',
+  'opensuse-tumbleweed',
+  'sles',
+  'arch',
+  'alpine',
   'windows-server',
   'windows',
 ] as const;
+
+// endoflife.date slug overrides when the feed slug differs from our product
+// token. All other products fetch 1:1 under their own token.
+export const FEED_SLUG: Record<string, string> = {
+  // endoflife.date tracks Leap under the 'opensuse' product; our token keeps
+  // the '-leap' suffix so Leap vs Tumbleweed never collide in the join.
+  'opensuse-leap': 'opensuse',
+};
+
+function feedSlugFor(product: string): string {
+  return FEED_SLUG[product] ?? product;
+}
 
 const KEY_UPDATED_AT = 'lifecycle_feed_updated_at';
 const KEY_STATUS = 'lifecycle_feed_status';
@@ -189,16 +211,18 @@ async function fetchJson(url: string): Promise<{ ok: boolean; status: number; js
 }
 
 // v1 first, v0 fallback on non-200/unparseable. Returns null when the product
-// cannot be synced (caller counts it failed, keeps old rows).
+// cannot be synced (caller counts it failed, keeps old rows). Unknown-tolerant:
+// unknown slugs, network errors, and unparseable payloads all degrade to null.
 async function fetchProductCycles(product: string): Promise<any[] | null> {
+  const slug = feedSlugFor(product);
   try {
-    const v1 = await fetchJson(`https://endoflife.date/api/v1/products/${product}`);
+    const v1 = await fetchJson(`https://endoflife.date/api/v1/products/${slug}`);
     if (v1.ok) {
       const cycles = extractCycles(v1.json);
       if (cycles) return cycles;
-      console.warn(`[lifecycle-feed] v1 unparseable for ${product}, trying v0`);
+      console.warn(`[lifecycle-feed] v1 unparseable for ${product} (slug ${slug}), trying v0`);
     }
-    const v0 = await fetchJson(`https://endoflife.date/api/${product}.json`);
+    const v0 = await fetchJson(`https://endoflife.date/api/${slug}.json`);
     if (v0.ok) {
       const cycles = extractCycles(v0.json);
       if (cycles) return cycles;

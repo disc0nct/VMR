@@ -38,3 +38,28 @@ describe("rollback inverses for language package managers", () => {
     expect(r.command).toMatch(/npm install -g lodash@4\.17\.20/);
   });
 });
+
+describe("rollback for offline_pkg_install (S4: never re-install)", () => {
+  it("maps to software_remove {pkg}, not a bundle re-install", () => {
+    const r = buildRollbackParams({
+      action: "offline_pkg_install",
+      paramsJson: { pkg: "openssl", kind: "deb", sha256: "a".repeat(64), url: "http://x/api/v1/agent/offline-pkg/" + "a".repeat(64), targetVersion: "3.0.14" },
+      rollbackJson: { preState: { pkg: "openssl", version: "3.0.2" } },
+    });
+    expect(r.action).toBe("software_remove");
+    expect(r.params.pkg).toBe("openssl");
+    expect(r.params.rollback).toBe(true);
+    expect(r.command).toMatch(/dpkg --remove openssl/);
+    // The inverse must not carry bundle bytes references.
+    expect(JSON.stringify(r.params)).not.toMatch(/offline-pkg|sha256|targetVersion/);
+  });
+  it("falls back to preState/name when params lack pkg", () => {
+    const r = buildRollbackParams({
+      action: "offline_pkg_install",
+      paramsJson: { name: "libssl3" },
+      rollbackJson: { preState: {} },
+    });
+    expect(r.action).toBe("software_remove");
+    expect(r.params.pkg).toBe("libssl3");
+  });
+});
