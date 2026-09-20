@@ -2233,7 +2233,33 @@ remediationRouter.post('/:id/verify', async (req, res) => {
       verified = exit === 0 && versionMatch;
       return { verified, finding: null };
     }
-    if (!task.findingId) { evidence.method = 'no-finding'; return { verified: false, finding: null }; }
+    if (!task.findingId) {
+      // offline_pkg_install tasks are usually finding-less (proactive installs
+      // of repo-absent packages): verify via agent device-truth like
+      // self_update instead of failing with no-finding. The agent appends a
+      // "Name:"/"Version:" attestation to stdout; exit 0 plus attested
+      // version >= params targetVersion (dialect-aware) verifies.
+      if (task.action === 'offline_pkg_install') {
+        const rj = parseJsonField(task.resultJson) || {};
+        const exit = Number(rj.exitCode);
+        const params = parseJsonField(task.paramsJson) || {};
+        const target = String(params.targetVersion || '');
+        const kind = String(params.kind || '');
+        const stdout = typeof rj.stdout === 'string' ? rj.stdout : '';
+        evidence.method = 'agent-attestation+exit-code';
+        evidence.exitCode = exit;
+        const vm = stdout.match(/^Version:\s*(.+)$/m);
+        const attested = vm ? vm[1].trim() : null;
+        evidence.attestedVersion = attested;
+        evidence.targetVersion = target || null;
+        const dialect = kind === 'rpm' ? 'rpm' : kind === 'deb' ? 'debian' : dialectForVendor(kind);
+        const ok = exit === 0 && !!attested && !!target && target !== 'latest' && !isVersionLess(attested, target, dialect);
+        evidence.compare = attested && target && target !== 'latest' ? compareVersions(attested, target, dialect) : null;
+        verified = ok;
+        return { verified, finding: null };
+      }
+      evidence.method = 'no-finding'; return { verified: false, finding: null };
+    }
     const finding: any = await prisma.finding.findUnique({ where: { id: task.findingId }, include: { vulnerability: true } });
     if (!finding) { evidence.method = 'finding-missing'; return { verified: false, finding: null }; }
     findingRecord = finding;

@@ -323,4 +323,54 @@ describe('B4+S9: fallback-resolve never follows redirects, fetches are bounded',
       await cleanup(dev.id);
     }
   });
+
+  it('finding-less offline task verifies via agent attestation (not no-finding)', async () => {
+    if (!(await isDbAvailable())) return;
+    const { tenant, dev } = await mkDevice(uid());
+    const sha = shaFor('a');
+    const params = bundleParams(sha, { pkg: 'offver', targetVersion: '1.2.3' });
+    const stdout = 'Setting up offver (1.2.3) ...\n--- installed version offver ---\n1.2.3\nName: offver\nVersion: 1.2.3';
+    try {
+      const task: any = await mkOfflineTaskDirect(tenant.id, dev.id, params);
+      await prisma.remediationTask.update({
+        where: { id: task.id },
+        data: {
+          status: 'success',
+          resultJson: (isSqliteUrl() ? JSON.stringify({ exitCode: 0, stdout }) : { exitCode: 0, stdout }) as any,
+        } as any,
+      });
+      const r = await request(app).post(`/api/v1/remediations/${task.id}/verify`).set('Authorization', op()).send({});
+      expect(r.status).toBe(200);
+      const row: any = await prisma.remediationTask.findUnique({ where: { id: task.id } });
+      expect(String(row.status)).toBe('verified');
+    } finally {
+      await cleanup(dev.id);
+    }
+  });
+
+  it('finding-less offline task with older attested version stays failed', async () => {
+    if (!(await isDbAvailable())) return;
+    const { tenant, dev } = await mkDevice(uid());
+    const sha = shaFor('b');
+    const params = bundleParams(sha, { pkg: 'offver', targetVersion: '1.2.3' });
+    const stdout = 'Name: offver\nVersion: 1.0.0';
+    try {
+      const task: any = await mkOfflineTaskDirect(tenant.id, dev.id, params);
+      await prisma.remediationTask.update({
+        where: { id: task.id },
+        data: {
+          status: 'success',
+          resultJson: (isSqliteUrl() ? JSON.stringify({ exitCode: 0, stdout }) : { exitCode: 0, stdout }) as any,
+        } as any,
+      });
+      const r = await request(app).post(`/api/v1/remediations/${task.id}/verify`).set('Authorization', op()).send({});
+      expect(r.status).toBe(200);
+      const row: any = await prisma.remediationTask.findUnique({ where: { id: task.id } });
+      // Definitive non-verdict on a live-state method flips to failed (not
+      // verify_failed — that status is scanner-driven; see finalStatus rule).
+      expect(String(row.status)).toBe('failed');
+    } finally {
+      await cleanup(dev.id);
+    }
+  });
 });
