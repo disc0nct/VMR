@@ -11,6 +11,7 @@
  *   node vmrctl.js remediate <deviceId> <findingId>    # create remediation task (pending approval)
  *   node vmrctl.js approve <taskId>                    # approve
  *   node vmrctl.js dispatch <taskId>                   # schedule/immediate dispatch
+ *   node vmrctl.js fallback-resolve <taskId>           # resolve offline bundle for a failed locate/version task
  *   node vmrctl.js audit [n]                           # last n audit events (chain-verified)
  *   node vmrctl.js users                               # list users (SuperAdmin)
  *   node vmrctl.js intel-import <bundle.json> [sig]    # import offline CVE bundle
@@ -191,6 +192,25 @@ async function main() {
     case 'dispatch': {
       const d = await req('POST', `/remediations/${args[0]}/schedule`, { windowId: 'immediate' });
       console.log(`✓ dispatched → ${d.task.status} — agent executes on next heartbeat (60s)`);
+      break;
+    }
+    case 'fallback-resolve': {
+      if (!args[0]) { console.error('Usage: node vmrctl.js fallback-resolve <taskId>'); process.exit(1); }
+      const d = await req('POST', `/remediations/${args[0]}/fallback-resolve`, {});
+      // Track C shape: { taskId, params: {pkg,kind,sha256,url,targetVersion},
+      // bundle: {sha256,size,origin,url,upstreamUrl} } - merged for one view.
+      const b = { ...(d.params || {}), ...(d.bundle || {}) };
+      console.log(`Fallback bundle for task ${args[0]}:`);
+      console.log(`  pkg: ${b.pkg || '-'}`);
+      console.log(`  kind: ${b.kind || '-'}`);
+      console.log(`  origin: ${b.origin || '-'}`);
+      console.log(`  url: ${b.url || '-'}`);
+      console.log(`  sha256: ${b.sha256 || '-'}`);
+      console.log(`  target version: ${b.targetVersion || '-'}`);
+      console.log(`Next steps (third-party bytes - tenant opt-in required):`);
+      console.log(`  1. Verify the origin/URL/SHA256 above before installing anything.`);
+      console.log(`  2. Create the offline install task (console Resolve fallback), then approve + dispatch.`);
+      console.log(`  3. Dispatch needs tenant opt-in: auto_remediate allowActions must include 'offline_pkg_install' and allowThirdPartyFallback must be true.`);
       break;
     }
     case 'audit': {

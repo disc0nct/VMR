@@ -51,16 +51,25 @@ func TestSelectWindowsPkgManager(t *testing.T) {
 }
 
 func TestSelectLinuxPkgManager(t *testing.T) {
-	if got := selectLinuxPkgManager(true, true, true); got != "apt-get" {
+	if got := selectLinuxPkgManager(true, true, true, true, true, true); got != "apt-get" {
 		t.Fatalf("apt must win, got %q", got)
 	}
-	if got := selectLinuxPkgManager(false, true, true); got != "dnf" {
+	if got := selectLinuxPkgManager(false, true, true, true, true, true); got != "dnf" {
 		t.Fatalf("dnf fallback, got %q", got)
 	}
-	if got := selectLinuxPkgManager(false, false, true); got != "yum" {
-		t.Fatalf("yum last resort, got %q", got)
+	if got := selectLinuxPkgManager(false, false, true, true, true, true); got != "yum" {
+		t.Fatalf("yum third, got %q", got)
 	}
-	if got := selectLinuxPkgManager(false, false, false); got != "" {
+	if got := selectLinuxPkgManager(false, false, false, true, true, true); got != "zypper" {
+		t.Fatalf("zypper fourth, got %q", got)
+	}
+	if got := selectLinuxPkgManager(false, false, false, false, true, true); got != "pacman" {
+		t.Fatalf("pacman fifth, got %q", got)
+	}
+	if got := selectLinuxPkgManager(false, false, false, false, false, true); got != "apk" {
+		t.Fatalf("apk last resort, got %q", got)
+	}
+	if got := selectLinuxPkgManager(false, false, false, false, false, false); got != "" {
 		t.Fatalf("none must yield empty (caller returns TOOL_MISSING), got %q", got)
 	}
 }

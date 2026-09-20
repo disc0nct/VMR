@@ -374,8 +374,16 @@ func TestAptPkgUpdateQuotesName(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(b), "apt-get install --only-upgrade -y %s\", shQuote(name)") {
-		t.Fatal("apt pkg_update must interpolate shQuote(name), never the bare name")
+	s := string(b)
+	if !strings.Contains(s, "apt-get install --only-upgrade -y %s") {
+		t.Fatal("apt pkg_update must keep the --only-upgrade shape")
+	}
+	// Track B moved the apt argv into linuxPkgUpdateCmd (param is pkg there,
+	// name at the execLinux call site): assert the quoting contract, not the
+	// variable name - the upgrade line must interpolate shQuote(...), never
+	// the bare name.
+	if !strings.Contains(s, "apt-get install --only-upgrade -y %s\", shQuote(") {
+		t.Fatal("apt pkg_update must interpolate shQuote(...), never the bare name")
 	}
 }
 

@@ -42,7 +42,14 @@ func collectInventoryNative() map[string]interface{} {
 	case "linux":
 		result["os"] = "Linux"
 		result["osVersion"] = linuxOSVersion()
-		collectors["os"] = map[string]string{"os": "Linux", "version": linuxOSVersion()}
+		for k, v := range linuxDistroFields() {
+			result[k] = v
+		}
+		osDetail := map[string]string{"os": "Linux", "version": linuxOSVersion()}
+		for k, v := range linuxDistroFields() {
+			osDetail[k] = v
+		}
+		collectors["os"] = osDetail
 		collectors["software"] = linuxPackages()
 		collectors["ports"] = linuxPorts()
 		collectors["services"] = linuxServices()
@@ -92,6 +99,8 @@ func shortHostname() string {
 // version, arch. NO packages/ports/trivy. The server stamps the device row with
 // these so the console shows the real host immediately instead of a
 // "host-xxxx / Unknown 0.0.0" placeholder until the first heavy scan lands.
+// Additive distro keys (osId/osIdLike/osVersionId) ride along on Linux so the
+// enroll path sees the same identity as the inventory path.
 func basicSystemInfo() map[string]string {
 	info := map[string]string{"arch": mapArch(runtime.GOARCH)}
 	host, _ := os.Hostname()
@@ -106,6 +115,9 @@ func basicSystemInfo() map[string]string {
 	default:
 		info["os"] = "Linux"
 		info["osVersion"] = linuxOSVersion()
+		for k, v := range linuxDistroFields() {
+			info[k] = v
+		}
 	}
 	info["osBuild"] = osBuild()
 	return info
@@ -193,6 +205,143 @@ func parseOsReleaseField(data, field string) string {
 		}
 	}
 	return ""
+}
+
+// --- Distro identification (all-distro fallback, Track A) ---
+// /etc/os-release carries the distro identity the backend lifecycle join
+// needs: ID (e.g. ubuntu, fedora, opensuse-leap), ID_LIKE (e.g. ubuntu,
+// debian, "opensuse suse"), VERSION_ID (e.g. 22.04, 40, 15.6), plus
+// UBUNTU_CODENAME for Mint-to-Ubuntu-base resolution. PRETTY_NAME alone
+// (linuxOSVersion) cannot distinguish Mint from Ubuntu or Leap from
+// Tumbleweed. The inventory shape stays additive: os/osVersion/osBuild are
+// untouched, new keys osId/osIdLike/osVersionId ride alongside (unknown to
+// the current backend schema - stripped on ingest, no 400).
+
+// osReleaseIdentity is the parsed subset of /etc/os-release the agent
+// reports. All strings are trimmed, unquoted, lowercased for id/idLike.
+type osReleaseIdentity struct {
+	id             string
+	idLike         []string
+	idLikeRaw      string
+	versionID      string
+	prettyName     string
+	ubuntuCodename string
+}
+
+// parseOsReleaseIdentity parses /etc/os-release content into an
+// osReleaseIdentity. Pure helper so it is unit-testable.
+func parseOsReleaseIdentity(data string) osReleaseIdentity {
+	var out osReleaseIdentity
+	out.id = strings.ToLower(strings.TrimSpace(parseOsReleaseField(data, "ID")))
+	out.idLikeRaw = strings.ToLower(strings.TrimSpace(parseOsReleaseField(data, "ID_LIKE")))
+	for _, tok := range strings.Fields(out.idLikeRaw) {
+		tok = strings.ToLower(strings.TrimSpace(tok))
+		if tok != "" {
+			out.idLike = append(out.idLike, tok)
+		}
+	}
+	out.versionID = strings.TrimSpace(parseOsReleaseField(data, "VERSION_ID"))
+	out.prettyName = strings.TrimSpace(parseOsReleaseField(data, "PRETTY_NAME"))
+	out.ubuntuCodename = strings.ToLower(strings.TrimSpace(parseOsReleaseField(data, "UBUNTU_CODENAME")))
+	// Some distros quote values with single quotes (rare) - strip them.
+	out.id = strings.Trim(out.id, `"'`)
+	out.versionID = strings.Trim(out.versionID, `"'`)
+	out.prettyName = strings.Trim(out.prettyName, `"`)
+	out.ubuntuCodename = strings.Trim(out.ubuntuCodename, `"'`)
+	return out
+}
+
+// mintUbuntuBase maps a Mint release to its Ubuntu base for fix purposes.
+// Mint keeps its own token (linuxmint) for identity, but vulnerability fixes
+// ship on the Ubuntu base line (Mint 21.x -> Ubuntu 22.04 jammy, 22.x ->
+// 24.04 noble, 20.x -> 20.04 focal, 19.x -> 18.04 bionic, 18.x -> 16.04
+// xenial). Codename wins when present; otherwise the Mint major version maps.
+// Empty string when unknown. Pure helper so it is unit-testable.
+func mintUbuntuBase(mintVersion, ubuntuCodename string) string {
+	switch strings.ToLower(strings.TrimSpace(ubuntuCodename)) {
+	case "noble":
+		return "24.04"
+	case "jammy":
+		return "22.04"
+	case "focal":
+		return "20.04"
+	case "bionic":
+		return "18.04"
+	case "xenial":
+		return "16.04"
+	}
+	major := strings.TrimSpace(mintVersion)
+	if i := strings.Index(major, "."); i >= 0 {
+		major = major[:i]
+	}
+	switch major {
+	case "22":
+		return "24.04"
+	case "21":
+		return "22.04"
+	case "20":
+		return "20.04"
+	case "19":
+		return "18.04"
+	case "18":
+		return "16.04"
+	}
+	return ""
+}
+
+// osReleaseIsRolling reports whether the distro is a rolling release with no
+// fixed lifecycle cycle (openSUSE Tumbleweed, Arch). The backend maps these
+// to cycle "rolling". Pure helper so it is unit-testable.
+func osReleaseIsRolling(ident osReleaseIdentity) bool {
+	if ident.id == "opensuse-tumbleweed" {
+		return true
+	}
+	if ident.id == "arch" {
+		return true
+	}
+	for _, tok := range ident.idLike {
+		_ = tok
+	}
+	pretty := strings.ToLower(ident.prettyName)
+	if strings.Contains(pretty, "tumbleweed") {
+		return true
+	}
+	if strings.Contains(pretty, "arch linux") {
+		return true
+	}
+	return false
+}
+
+// linuxDistroIdentity reads /etc/os-release into an osReleaseIdentity.
+// Empty identity when the file is absent (fail-soft).
+func linuxDistroIdentity() osReleaseIdentity {
+	data, err := os.ReadFile("/etc/os-release")
+	if err != nil {
+		return osReleaseIdentity{}
+	}
+	return parseOsReleaseIdentity(string(data))
+}
+
+// linuxDistroFields converts the host identity into additive inventory
+// fields: osId (ID), osIdLike (raw ID_LIKE, lowercased), osVersionId
+// (VERSION_ID). Empty values are omitted so old backends see a smaller but
+// still valid payload. Callers merge these onto result/basicSystemInfo.
+func linuxDistroFields() map[string]string {
+	ident := linuxDistroIdentity()
+	out := map[string]string{}
+	if ident.id != "" {
+		out["osId"] = ident.id
+	}
+	if ident.idLikeRaw != "" {
+		out["osIdLike"] = ident.idLikeRaw
+	}
+	if ident.versionID != "" {
+		out["osVersionId"] = ident.versionID
+	}
+	if ident.ubuntuCodename != "" {
+		out["osUbuntuCodename"] = ident.ubuntuCodename
+	}
+	return out
 }
 
 // parseDpkgStatus parses /var/lib/dpkg/status content, returning only
