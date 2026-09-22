@@ -1,6 +1,22 @@
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, beforeEach, afterAll } from "vitest";
 import { getLanUrls, resolveServerUrl, backendPort, configuredPublicUrl } from "./net.js";
 import type { NetworkInterfaceInfo } from "node:os";
+
+// .env (SERVER_URL=http://192.168.1.130:3001) leaks into process.env when any
+// suite imports main.ts (dotenv/config) under fileParallelism:false. These
+// tests assert Host-pinning / "unset" behavior, so isolate every case from
+// the ambient env or they flake depending on suite order.
+const savedEnv = { SERVER_URL: process.env.SERVER_URL, VMR_PUBLIC_URL: process.env.VMR_PUBLIC_URL };
+beforeEach(() => {
+  delete process.env.VMR_PUBLIC_URL;
+  delete process.env.SERVER_URL;
+});
+afterAll(() => {
+  if (savedEnv.SERVER_URL !== undefined) process.env.SERVER_URL = savedEnv.SERVER_URL;
+  else delete process.env.SERVER_URL;
+  if (savedEnv.VMR_PUBLIC_URL !== undefined) process.env.VMR_PUBLIC_URL = savedEnv.VMR_PUBLIC_URL;
+  else delete process.env.VMR_PUBLIC_URL;
+});
 
 function nic(address: string, family: string = "IPv4", internal = false, extra: any = {}): NetworkInterfaceInfo {
   return { address, family: family as any, internal, netmask: "255.255.255.0", mac: "00:00:00:00:00:00", cidr: `${address}/24`, ...extra } as any;

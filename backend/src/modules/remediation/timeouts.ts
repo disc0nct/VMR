@@ -19,7 +19,11 @@ export const ACTION_TIMEOUTS_MS: Record<string, number> = {
   script_run_sandboxed: 10 * 60 * 1000,
   pip_update: 15 * 60 * 1000, // PyPI downloads + builds (e.g. Django) are slow
   npm_update: 15 * 60 * 1000,
-  offline_pkg_install: 45 * 60 * 1000, // server-bundle download + dpkg/rpm install + dep fix (agent budgets up to ~45 min)
+  // Must exceed the agent's worst-case step sum (download 10 + rpm -U 30 +
+  // dnf/yum/zypper fix 30 = 70 min), else the sweeper fails a still-working
+  // install, auto-creates a concurrent retry (apt/dnf lock contention), and
+  // the late result then resurrects the original — round-7 live finding.
+  offline_pkg_install: 75 * 60 * 1000,
   system_reboot: 10 * 60 * 1000, // dispatch + grace period, not the reboot itself
   snapshot_create: 10 * 60 * 1000, // LVM/btrfs snapshots + dpkg-state export
   rollback: 20 * 60 * 1000,

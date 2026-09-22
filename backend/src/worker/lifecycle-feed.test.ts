@@ -90,14 +90,23 @@ describe('worker/lifecycle-feed', () => {
   it('NODE_ENV guard lives in the cron block: refresh runs normally under test', async () => {    // Vitest runs with NODE_ENV=test — the module-level cron must skip there,
     // but refreshLifecycleFeed itself must NOT self-skip.
     expect(process.env.NODE_ENV).toBe('test');
+    // Lock to FEED_PRODUCTS (lifecycle.ts OS_TOKENS minus 'unknown'); expanding
+    // the feed vocabulary must update this expectation in the same commit.
     expect([...FEED_PRODUCTS]).toEqual([
       'ubuntu',
       'debian',
+      'linuxmint',
       'rhel',
       'centos',
       'almalinux',
       'rocky-linux',
       'oracle-linux',
+      'fedora',
+      'opensuse-leap',
+      'opensuse-tumbleweed',
+      'sles',
+      'arch',
+      'alpine',
       'windows-server',
       'windows',
     ]);

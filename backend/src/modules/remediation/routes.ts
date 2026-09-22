@@ -17,7 +17,7 @@ import { FINDING_OPERATOR_CLOSED, FINDING_VERIFIED } from '../../lib/statuses.js
 import { runPrecheck } from './precheck.js';
 import { buildRollbackParams } from './validation.js';
 import { evaluateApproval } from './approval.js';
-import { resolveServerUrl } from '../../lib/net.js';
+import { resolveServerUrl, configuredPublicUrl } from '../../lib/net.js';
 import { checkIdempotency, storeIdempotency, getIdempotencyKeyFromReq } from '../../lib/idempotency.js';
 import { capArray } from '../../lib/cap.js';
 import { VmrError, toErrorBody, warn } from '../../lib/errors.js';
@@ -159,9 +159,12 @@ export function offlineBundleUrlShapeError(url: unknown): string | null {
   return null;
 }
 
-// Full pin: shape + same-origin (resolveServerUrl) + url-hex == params sha256.
-// Synthetic/worker reqs carry no host header — there shape + sha pin apply
-// (origin unknown), which still rejects open upstream URLs.
+// Full pin: shape + same-origin + url-hex == params sha256.
+// Round-7 SSRF fix: the expected origin is pinned to the CONFIGURED public
+// URL only (VMR_PUBLIC_URL/SERVER_URL). query.serverUrl and the Host header
+// are attacker-controlled and must NOT widen the pin — offlineReviewFixes
+// previously asserted the ?serverUrl path, which was the bypass. Synthetic
+// worker reqs (no configured URL either) still get shape + sha pin.
 export function offlineBundleParamsError(params: any, req: any): string | null {
   if (!params || typeof params !== 'object') {
     return 'offline_pkg_install requires bundle params {pkg, kind, sha256, url, targetVersion}';
@@ -169,14 +172,18 @@ export function offlineBundleParamsError(params: any, req: any): string | null {
   const shape = offlineBundleUrlShapeError((params as any).url);
   if (shape) return shape;
   try {
-    const host = typeof req?.get === 'function' ? String(req.get('host') || '') : '';
-    if (host) {
+    const configured = configuredPublicUrl();
+    if (configured) {
       const u = new URL(String((params as any).url).trim());
-      const origin = resolveServerUrl(req).replace(/\/$/, '').toLowerCase();
+      const origin = configured.replace(/\/$/, '').toLowerCase();
       if (u.origin.toLowerCase() !== origin) {
         return `url must be this server's bundle URL (origin ${origin})`;
       }
     }
+    // No configured origin: still require an absolute http(s) URL so a
+    // relative/garbage href never reaches the agent.
+    // eslint-disable-next-line no-new
+    new URL(String((params as any).url).trim());
   } catch {
     return 'url must be an absolute server bundle URL';
   }
@@ -1181,6 +1188,12 @@ remediationRouter.post('/:id/reject', async (req, res) => {
 // pending_approval uses reject; terminal states use rollback/retry/verify.
 export async function cancelTaskById(id: string, user: any, body: any) {
   const req = { params: { id }, body: body ?? {}, headers: {}, user } as any;
+  // Operator+ (same bar as bulk/fallback-resolve): WRITE_ROLES alone would let
+  // an Analyst cancel live remediation through the API even though the console
+  // hides the button from them.
+  if (bulkRoleOrder((user as any)?.role || null) < 3) {
+    throw new VmrError('FORBIDDEN', 'Forbidden: Operator+ required to cancel');
+  }
   const bodyErr = validateBody(req.body, { strings: ['reason', 'actorId'] });
   if (bodyErr) throw new VmrError('VALIDATION', bodyErr);
   const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
@@ -1788,7 +1801,39 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
   // 'immediate' even when a policy window authorized them, so the
   // maxAutoTasks blast-radius cap counted zero and never fired).
   const effectiveWindowId = (win.windowId && win.windowId !== 'no_window_policy' && win.allowed) ? win.windowId : requestedWindow;
-  const updated = await updateTask(task.id, where, { windowId: effectiveWindowId, status: 'dispatched', rollbackJson });
+  // H1 race: unconditional update here let a concurrent cancel lose — the
+  // write below would stomp status back to 'dispatched'. CAS on non-terminal
+  // only (re-dispatch of dispatched stays allowed; terminal/cancelled do not).
+  const DISPATCH_NON_TERMINAL = ['pending_approval', 'scheduled', 'dispatched', 'executing'];
+  let updated: any = null;
+  if (where === 'db' && await isDbAvailable()) {
+    try {
+      const isSqlite = isSqliteUrl();
+      const rollbackData = rollbackJson && typeof rollbackJson === 'object' && !(rollbackJson instanceof Date)
+        ? (isSqlite ? JSON.stringify(rollbackJson) : rollbackJson)
+        : rollbackJson;
+      const r = await prisma.remediationTask.updateMany({
+        where: { id: task.id, status: { in: DISPATCH_NON_TERMINAL } },
+        data: { windowId: effectiveWindowId, status: 'dispatched', rollbackJson: rollbackData, updatedAt: new Date() },
+      });
+      if (r.count === 1) {
+        updated = await prisma.remediationTask.findUnique({ where: { id: task.id } }).then(t => t && serializeTask(t));
+      }
+    } catch { /* fall through to conflict re-read */ }
+  } else if (where === 'memory') {
+    const mem: any[] = (remediationRouter as any).memoryTasks || [];
+    const m = mem.find((x: any) => x.id === task.id);
+    if (m && DISPATCH_NON_TERMINAL.includes(String(m.status))) {
+      Object.assign(m, { windowId: effectiveWindowId, status: 'dispatched', rollbackJson, updatedAt: new Date().toISOString() });
+      updated = m;
+    }
+  }
+  if (!updated) {
+    const now = await loadTask(task.id);
+    const st = now ? String((now.task as any)?.status) : 'missing';
+    audit('remediation.dispatch_conflict', task.id, { from: st, attempted: 'dispatched' });
+    return res.status(409).json({ error: `Cannot dispatch from ${st} — task left the live queue (cancelled or terminal); create a fresh task to retry`, code: 'CONFLICT', status: st });
+  }
   // Dispatched = work is on the wire -> finding reads in_progress.
   await promoteLinkedFinding(task.findingId, 'in_progress', ['open', 'triaged', 'remediation_approved', 'failed']);
   audit('remediation.dispatched', task.id, { windowId: effectiveWindowId, group, orchestrator: useAwx ? 'awx' : 'agent' });
@@ -1892,6 +1937,21 @@ remediationRouter.post('/:id/result', async (req, res) => {
     } catch {}
     try { await audit('remediation.result_after_cancel', task.id, { exitCode: req.body?.exitCode }); } catch {}
     return res.status(409).json({ error: 'Task was cancelled — late result kept for forensics only, task stays cancelled', code: 'CANCELLED' });
+  }
+  // M1: every other terminal status is also final. A late/duplicate result
+  // (notably failed→success after a timeout sweeper, or success→failed on a
+  // re-post) must not resurrect or flip operator-visible state — same
+  // forensics-only contract as cancelled. Live statuses (scheduled/
+  // dispatched/executing/pending_approval) still accept the agent's result.
+  const RESULT_TERMINAL = ['success', 'failed', 'verified', 'verified_fixed', 'rolled_back', 'rejected', 'verify_failed'];
+  if (RESULT_TERMINAL.includes(String((task as any)?.status))) {
+    try {
+      const cur: any = parseJsonField((task as any)?.resultJson) || {};
+      const late = { exitCode: req.body?.exitCode, stdout: String(req.body?.stdout || '').slice(0, 2000), receivedAt: new Date().toISOString() };
+      await updateTask(task.id, where, { resultJson: { ...cur, lateResult: late } });
+    } catch {}
+    try { await audit('remediation.result_after_terminal', task.id, { exitCode: req.body?.exitCode, status: task.status }); } catch {}
+    return res.status(409).json({ error: `Task already ${task.status} — late result kept for forensics only, status stays ${task.status}`, code: 'CONFLICT', status: task.status });
   }
   const { exitCode, stdout, preHash, postHash, attestationSig } = req.body;
   // Correct preHash = sha256(JSON(preState)) — not action string (F05 fix)

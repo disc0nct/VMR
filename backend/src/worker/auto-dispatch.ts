@@ -117,8 +117,23 @@ export async function autoDispatchScheduled(now: number = Date.now()): Promise<A
       }
       continue;
     }
-    // Anything else (404 race, unexpected): leave for the next tick; a
-    // persistent non-matching status is visible via the digest + watchdog.
+    // Unexpected 4xx (e.g. VALIDATION on bad params) can never succeed on
+    // retry — fail it once with an audit instead of leaving a silent eternal
+    // 'scheduled' row that neither the digest nor the watchdog surfaces.
+    if (r.status >= 400 && r.status < 500) {
+      await prisma.remediationTask.update({
+        where: { id: t.id },
+        data: {
+          status: 'failed',
+          resultJson: (isSqliteUrl() ? JSON.stringify({ ...(typeof prior === 'object' ? prior : {}), errorCode: code || 'VALIDATION', errorDetail: String(r.body?.error || 'auto-dispatch refused').slice(0, 300), failedAt: new Date(now).toISOString() }) : { ...(typeof prior === 'object' ? prior : {}), errorCode: code || 'VALIDATION', errorDetail: String(r.body?.error || 'auto-dispatch refused').slice(0, 300), failedAt: new Date(now).toISOString() }) as any,
+        },
+      }).catch(() => {});
+      await appendAuditSafe({ action: 'remediation.auto_dispatch_failed', targetType: 'remediation', targetId: t.id, afterJson: { deviceId: t.deviceId, action: t.action, code, status: r.status, note: 'unexpected 4xx from dispatch core — task failed permanently (not retryable)' } });
+      out.failedTerminal++;
+      continue;
+    }
+    // Anything else (404 race, transient 5xx not in RETRY_CODES): leave for
+    // the next tick; a persistent non-matching status is visible via digest.
     out.blocked++;
   }
   return out;
@@ -313,13 +328,23 @@ export async function reconcileOrphanPromotions(): Promise<{ demoted: number }> 
 // Startup cron (test runs call autoDispatchScheduled() directly).
 let lastReconcileAt = 0;
 if (process.env.NODE_ENV !== 'test') {
+  // Overlap guard (mirrors task-timeouts.ts): a slow tick (dispatch loops +
+  // per-finding queries) must not re-enter and double-dispatch/audit the
+  // same tasks when the 60s interval fires again.
+  let running = false;
   const run = async () => {
-    try { await autoDispatchScheduled(); } catch (e) { console.warn('[auto-dispatch] sweep failed', String(e).slice(0, 200)); }
-    try { await sweepBacklogAutoRem(); } catch (e) { console.warn('[auto-dispatch] backlog sweep failed', String(e).slice(0, 200)); }
-    // Orphan reconciliation: once shortly after boot, then every 15 min.
-    if (Date.now() - lastReconcileAt > 15 * 60 * 1000) {
-      lastReconcileAt = Date.now();
-      try { await reconcileOrphanPromotions(); } catch (e) { console.warn('[auto-dispatch] reconcile failed', String(e).slice(0, 160)); }
+    if (running) return;
+    running = true;
+    try {
+      try { await autoDispatchScheduled(); } catch (e) { console.warn('[auto-dispatch] sweep failed', String(e).slice(0, 200)); }
+      try { await sweepBacklogAutoRem(); } catch (e) { console.warn('[auto-dispatch] backlog sweep failed', String(e).slice(0, 200)); }
+      // Orphan reconciliation: once shortly after boot, then every 15 min.
+      if (Date.now() - lastReconcileAt > 15 * 60 * 1000) {
+        lastReconcileAt = Date.now();
+        try { await reconcileOrphanPromotions(); } catch (e) { console.warn('[auto-dispatch] reconcile failed', String(e).slice(0, 160)); }
+      }
+    } finally {
+      running = false;
     }
   };
   setTimeout(run, 45 * 1000);

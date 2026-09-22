@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, afterAll } from 'vitest';
 import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import { app } from '../../main.js';
@@ -25,9 +25,15 @@ const uid = () => Math.random().toString(36).slice(2, 8);
 const op = () => `Bearer ${jwt.sign({ sub: 'test-off-' + uid(), email: 'off@test.local', role: 'Operator', tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' })}`;
 const sa = () => `Bearer ${jwt.sign({ sub: 'test-offsa-' + uid(), email: 'offsa@test.local', role: 'SuperAdmin', tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' })}`;
 
-// Pinned test origin: requests pass ?serverUrl= so the same-origin bundle pin
-// (B5) resolves deterministically under supertest.
+// Pinned test origin: offlineBundleParamsError pins bundle URLs to
+// configuredPublicUrl() only (Host and ?serverUrl are attacker-controlled).
+// dotenv (via main.js) may load SERVER_URL from backend/.env — override to
+// BUNDLE_ORIGIN for this file so create/schedule origin checks are hermetic.
 const BUNDLE_ORIGIN = 'http://127.0.0.1:3001';
+const _prevPublicUrl = process.env.VMR_PUBLIC_URL;
+const _prevServerUrl = process.env.SERVER_URL;
+process.env.VMR_PUBLIC_URL = BUNDLE_ORIGIN;
+process.env.SERVER_URL = BUNDLE_ORIGIN;
 const QS = `?serverUrl=${encodeURIComponent(BUNDLE_ORIGIN)}`;
 const shaFor = (ch: string) => ch.repeat(64);
 const bundleParams = (sha: string, extra: any = {}) => ({
@@ -84,6 +90,13 @@ afterEach(() => {
   } catch {}
 });
 
+afterAll(() => {
+  if (_prevPublicUrl === undefined) delete process.env.VMR_PUBLIC_URL;
+  else process.env.VMR_PUBLIC_URL = _prevPublicUrl;
+  if (_prevServerUrl === undefined) delete process.env.SERVER_URL;
+  else process.env.SERVER_URL = _prevServerUrl;
+});
+
 describe('B7: FALLBACK_BLOCKED fails honestly in auto-dispatch', () => {
   it('is a doomed code (no 60s re-audit spin)', () => {
     expect(DOOMED_CODES.has('FALLBACK_BLOCKED')).toBe(true);
@@ -105,17 +118,36 @@ describe('offline bundle URL pin helpers (B5)', () => {
     expect(offlineBundleUrlShapeError('not-a-url')).toMatch(/absolute/);
     expect(offlineBundleUrlShapeError(`${BUNDLE_ORIGIN}/api/v1/agent/offline-pkg/${shaFor('c')}`)).toBeNull();
   });
-  it('origin pin enforces same-origin when a host is present, shape-only for synthetic reqs', () => {
-    const sha = shaFor('d');
-    const params = { url: `${BUNDLE_ORIGIN}/api/v1/agent/offline-pkg/${sha}`, sha256: sha };
-    const withHost = { get: () => 'other.example:3001', query: {}, protocol: 'http' };
-    expect(offlineBundleParamsError(params, withHost)).toMatch(/this server/);
-    const pinned = { get: () => 'x', query: { serverUrl: BUNDLE_ORIGIN }, protocol: 'http' };
-    expect(offlineBundleParamsError(params, pinned)).toBeNull();
-    // Synthetic worker req (no host): shape + sha pin only.
-    expect(offlineBundleParamsError(params, { get: () => undefined, query: {}, protocol: 'http' })).toBeNull();
-    // url hex must equal params sha256.
-    expect(offlineBundleParamsError({ ...params, sha256: shaFor('e') }, pinned)).toMatch(/match params sha256/);
+  it('origin pin uses configured public URL only; Host and ?serverUrl cannot widen it', () => {
+    const prevPublic = process.env.VMR_PUBLIC_URL;
+    const prevServer = process.env.SERVER_URL;
+    try {
+      process.env.VMR_PUBLIC_URL = BUNDLE_ORIGIN;
+      delete process.env.SERVER_URL;
+      const sha = shaFor('d');
+      const params = { url: `${BUNDLE_ORIGIN}/api/v1/agent/offline-pkg/${sha}`, sha256: sha };
+      // Host header is attacker-controlled and must be ignored for the pin.
+      const withHost = { get: () => 'other.example:3001', query: {}, protocol: 'http' };
+      expect(offlineBundleParamsError(params, withHost)).toBeNull();
+      // ?serverUrl pointing elsewhere does NOT re-pin a bundle URL that
+      // already matches configured origin (the old bypass asserted the inverse).
+      const foreignQuery = { get: () => 'x', query: { serverUrl: 'http://evil.example:3001' }, protocol: 'http' };
+      expect(offlineBundleParamsError(params, foreignQuery)).toBeNull();
+      // ?serverUrl cannot authorize a foreign-origin bundle URL either.
+      const evilParams = { url: `http://evil.example:3001/api/v1/agent/offline-pkg/${sha}`, sha256: sha };
+      expect(offlineBundleParamsError(evilParams, foreignQuery)).toMatch(/this server/);
+      // url hex must equal params sha256.
+      expect(offlineBundleParamsError({ ...params, sha256: shaFor('e') }, withHost)).toMatch(/match params sha256/);
+      // No configured origin: synthetic worker path is shape + absolute + sha only.
+      delete process.env.VMR_PUBLIC_URL;
+      delete process.env.SERVER_URL;
+      expect(offlineBundleParamsError(params, { get: () => undefined, query: {}, protocol: 'http' })).toBeNull();
+    } finally {
+      if (prevPublic === undefined) delete process.env.VMR_PUBLIC_URL;
+      else process.env.VMR_PUBLIC_URL = prevPublic;
+      if (prevServer === undefined) delete process.env.SERVER_URL;
+      else process.env.SERVER_URL = prevServer;
+    }
   });
 });
 

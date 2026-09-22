@@ -3587,15 +3587,20 @@ func handleOfflinePkgInstall(cfg Config, params map[string]interface{}) (string,
 	// Bundle URL is always the VMR server itself: fetch through the pinned
 	// mirror client (private CA pin + mTLS + fingerprint via
 	// buildTransport, same as posture sync / manager mirror provisioning).
-	// Genuinely-external URLs keep the plain client with system roots;
-	// integrity still comes from the mandatory sha256 above.
+	// SSRF hardening: once ServerURL/ServerURLs are known, a non-server host
+	// is refused outright — offline bundles never leave the VMR origin
+	// (server-side offlineBundleParamsError pins the same origin at create/
+	// dispatch; this is defense-in-depth if a row predates that pin).
+	// Empty config keeps the historical pinned-path fallback (isServerBundleURL
+	// returns true with no candidates). sha256 below still verifies bytes.
+	if !isServerBundleURL(cfg, url) {
+		msg := "offline_pkg_install refused: bundle URL is not a configured VMR server origin"
+		log.Print(msg)
+		return msg, 1
+	}
 	var got string
 	var derr error
-	if isServerBundleURL(cfg, url) {
-		got, derr = downloadFileHashedPinned(cfg, staged, url, offlineMaxDownloadBytes)
-	} else {
-		got, derr = downloadFileHashed(staged, url, offlineMaxDownloadBytes)
-	}
+	got, derr = downloadFileHashedPinned(cfg, staged, url, offlineMaxDownloadBytes)
 	if derr != nil {
 		os.Remove(staged)
 		return fmt.Sprintf("offline_pkg_install download failed: %v", derr), 1
@@ -3657,6 +3662,7 @@ func handleOfflinePkgInstall(cfg Config, params map[string]interface{}) (string,
 		}
 	}
 	if instCode != 0 {
+		os.Remove(staged)
 		return combined + fmt.Sprintf("\noffline_pkg_install: %s install failed", pkg), instCode
 	}
 	ver := installedVersion(pkg)
@@ -3668,6 +3674,7 @@ func handleOfflinePkgInstall(cfg Config, params map[string]interface{}) (string,
 		combined = combined + fmt.Sprintf("\nnote: installed %s differs from targetVersion %s", ver, targetVersion)
 	}
 	if ver == "" {
+		os.Remove(staged)
 		return combined + fmt.Sprintf("\noffline_pkg_install: package %s not present after install", pkg), 1
 	}
 	os.Remove(staged)

@@ -28,9 +28,13 @@ const opFor = (tenantId: string) =>
   `Bearer ${jwt.sign({ sub: 'test-fb-op-' + uid(), email: 'fbop@test.local', role: 'Operator', tenantId }, JWT_SECRET, { expiresIn: '1h' })}`;
 
 const BUNDLE_SHA = 'a'.repeat(64);
-// Pinned test origin: schedule calls pass ?serverUrl= so the dispatch
-// same-origin bundle pin (B5) resolves deterministically under supertest.
+// Pinned test origin: offlineBundleParamsError pins to configuredPublicUrl()
+// only — override dotenv's SERVER_URL so the origin check matches under supertest.
 const BUNDLE_ORIGIN = 'http://127.0.0.1:3001';
+const _prevPublicUrl = process.env.VMR_PUBLIC_URL;
+const _prevServerUrl = process.env.SERVER_URL;
+process.env.VMR_PUBLIC_URL = BUNDLE_ORIGIN;
+process.env.SERVER_URL = BUNDLE_ORIGIN;
 const QS = `?serverUrl=${encodeURIComponent(BUNDLE_ORIGIN)}`;
 
 const OFFLINE_PARAMS = {
@@ -92,6 +96,10 @@ async function mkOfflineTask(tenantId: string, deviceId: string): Promise<any> {
 }
 
 afterAll(async () => {
+  if (_prevPublicUrl === undefined) delete process.env.VMR_PUBLIC_URL;
+  else process.env.VMR_PUBLIC_URL = _prevPublicUrl;
+  if (_prevServerUrl === undefined) delete process.env.SERVER_URL;
+  else process.env.SERVER_URL = _prevServerUrl;
   for (const id of cleanup.taskIds) await prisma.remediationTask.deleteMany({ where: { id } }).catch(() => {});
   for (const id of cleanup.policyIds) await prisma.policy.deleteMany({ where: { id } }).catch(() => {});
   for (const id of cleanup.deviceIds) {

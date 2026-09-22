@@ -118,6 +118,10 @@ describe('kernel-pinned auto routing', () => {
     const pkg = 'linux-headers-5.15.0-46-generic';
     await prisma.software.create({ data: { deviceId: d.id, name: pkg, version: '5.15.0-46.49', vendor: 'debian' } as any });
     try {
+      // Arm our own policy: test.db is copied from dev.db, which may carry an
+      // auto_remediate policy whose allowActions lacks software_remove — that
+      // would silently skip every kernel-pinned row (policy-disallow path).
+      await arm(['pkg_update', 'software_remove']);
       const fs: any[] = [];
       for (const tag of ['X', 'Y', 'Z']) fs.push(await headerFinding(d, tag, pkg));
       const token = jwt.sign({ sub: 'test-op-kp', email: 'op-kp@test.local', role: 'Operator', tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' });

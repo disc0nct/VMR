@@ -372,8 +372,15 @@ integrationRouter.post('/n8n/test', async (req, res) => {
     let probe: any;
     let usedFindingId: string | null = null;
     if (findingId) {
+      // Tenant scope (round-7): a write-role user must not exfiltrate another
+      // tenant's finding (host/CVE/risk/status) into an outbound webhook probe.
+      const { currentTenantId } = await import('../../lib/tenant.js');
+      const callerTenant = await currentTenantId(req as any);
       const found: any = await withDb(async () => {
-        return prisma.finding.findUnique({ where: { id: findingId }, include: { vulnerability: true, device: true } });
+        return prisma.finding.findFirst({
+          where: { id: findingId, ...(callerTenant ? { tenantId: callerTenant } : {}) },
+          include: { vulnerability: true, device: true },
+        });
       }, async () => {
         try {
           const mod: any = await import('../vuln/routes.js');

@@ -354,7 +354,7 @@ export default function RemediationsPage() {
       const j = await res.json().catch(() => ({}));
       if (!res.ok) {
         if (res.status === 404) flash("Fallback resolution is not available on this server yet (unknown endpoint) - Track C backend is required.");
-        else if (res.status === 403) flash(`Offline fallback is blocked by policy${j && j.reason ? `: ${String(j.reason).slice(0, 120)}` : ""} - enable allowThirdPartyFallback for this tenant to proceed.`);
+        else if (res.status === 403) flash(`Could not resolve a fallback bundle${j && (j.reason || j.error) ? `: ${String(j.reason || j.error).slice(0, 120)}` : ""} (permission or tenant policy).`);
         else flash(`Could not resolve a fallback bundle${j && j.error ? `: ${String(j.error).slice(0, 120)}` : ""}.`);
       } else {
         // Track C shape: { taskId, params: {pkg,kind,sha256,url,targetVersion},
@@ -391,7 +391,7 @@ export default function RemediationsPage() {
       flash(nid ? `Offline install task ${nid} created (pending approval) - approve it in the queue, then dispatch.` : "Offline install task created (pending approval) - approve it in the queue, then dispatch.");
       await load();
     } catch (e: any) {
-      if (e && (e.status === 403 || e.status === 422)) flash(`Offline install task refused by policy${e.message ? `: ${String(e.message).slice(0, 120)}` : ""} - enable allowThirdPartyFallback for this tenant.`);
+      if (e && (e.status === 403 || e.status === 422)) flash(`Could not create the offline install task (${e.status})${e.message ? `: ${String(e.message).slice(0, 120)}` : ""}.`);
       else if (e && e.status) flash(`Could not create the offline install task (${e.status})${e.message ? `: ${String(e.message).slice(0, 100)}` : ""}.`);
       else flash("Network error - cannot reach API (is backend on :3001?)");
     }
@@ -890,7 +890,7 @@ export default function RemediationsPage() {
                                     <Tooltip.Trigger>
                                       <Button variant="ghost" isIconOnly aria-label="Cancel task" loading={busyId === t.id + "cancel"} onClick={() => openCancel(t)}><Ban size={14} className="shrink-0" /></Button>
                                     </Tooltip.Trigger>
-                                    <Tooltip.Content>Cancel — queued work will not start</Tooltip.Content>
+                                    <Tooltip.Content>Cancel — prevents dispatch (queued work will not start)</Tooltip.Content>
                                   </Tooltip>
                                 </>
                               ) : t.status === "dispatched" || t.status === "executing" ? (
@@ -907,7 +907,7 @@ export default function RemediationsPage() {
                                       <Tooltip.Trigger>
                                         <Button variant="ghost" isIconOnly aria-label="Cancel task" loading={busyId === t.id + "cancel"} onClick={() => openCancel(t)}><Ban size={14} className="shrink-0" /></Button>
                                       </Tooltip.Trigger>
-                                      <Tooltip.Content>Cancel — stops re-delivery; running work finishes</Tooltip.Content>
+                                      <Tooltip.Content>Cancel — stops (re)delivery; work already handed to an online agent may still run (result discarded)</Tooltip.Content>
                                     </Tooltip>
                                   </span>
                                 ) : (
@@ -917,7 +917,7 @@ export default function RemediationsPage() {
                                       <Tooltip.Trigger>
                                         <Button variant="ghost" isIconOnly aria-label="Cancel task" loading={busyId === t.id + "cancel"} onClick={() => openCancel(t)}><Ban size={14} className="shrink-0" /></Button>
                                       </Tooltip.Trigger>
-                                      <Tooltip.Content>Cancel — queued work will not start</Tooltip.Content>
+                                      <Tooltip.Content>Cancel — stops (re)delivery; work already handed to an online agent may still run (result discarded)</Tooltip.Content>
                                     </Tooltip>
                                   </span>
                                 )
