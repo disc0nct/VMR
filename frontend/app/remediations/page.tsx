@@ -28,29 +28,43 @@ import {
   Tooltip,
 } from "@heroui/react";
 import type { SortDescriptor } from "@heroui/react";
-import { AlertTriangle, BadgeCheck, Ban, CalendarClock, Check, Clock, LayoutGrid, Loader, RotateCcw, Send, Trash2, Undo2, X, XCircle } from "lucide-react";
+import { BadgeCheck, Ban, Check, LayoutGrid, RotateCcw, Send, Trash2, Undo2, X } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
+import {
+  FaBan,
+  FaCalendarAlt,
+  FaCheck,
+  FaCheckCircle,
+  FaExclamationTriangle,
+  FaHourglassHalf,
+  FaPaperPlane,
+  FaSpinner,
+  FaTimes,
+  FaTimesCircle,
+  FaUndo,
+} from "react-icons/fa";
+import type { IconType } from "react-icons";
 import { fetchApi, fetchRaw } from "../../components/api";
 import { isFallbackCandidate, fallbackSignalOf } from "../../components/remediation-fallback";
 
 const STATUSES = ["All", "pending_approval", "scheduled", "dispatched", "executing", "success", "verified", "failed", "verify_failed", "rolled_back", "rejected", "cancelled"] as const;
 
-// Status-tab icons: monochrome by design (no color utilities — they inherit
-// the tab text color via currentColor). Distinct silhouette per status so the
-// queue stays scannable without color coding.
-const STATUS_ICONS: Record<string, LucideIcon> = {
+// Status-tab icons: monochrome (no color utilities — inherit tab text color).
+// Solid Font Awesome to match the Findings status row; "All" keeps the same
+// lucide LayoutGrid as Findings. Distinct silhouette per status.
+const STATUS_ICONS: Record<string, LucideIcon | IconType> = {
   All: LayoutGrid,
-  pending_approval: Clock,
-  scheduled: CalendarClock,
-  dispatched: Send,
-  executing: Loader,
-  success: Check,
-  verified: BadgeCheck,
-  failed: XCircle,
-  verify_failed: AlertTriangle,
-  rolled_back: RotateCcw,
-  rejected: X,
-  cancelled: Ban,
+  pending_approval: FaHourglassHalf,
+  scheduled: FaCalendarAlt,
+  dispatched: FaPaperPlane,
+  executing: FaSpinner,
+  success: FaCheck,
+  verified: FaCheckCircle,
+  failed: FaTimesCircle,
+  verify_failed: FaExclamationTriangle,
+  rolled_back: FaUndo,
+  rejected: FaTimes,
+  cancelled: FaBan,
 };
 
 export default function RemediationsPage() {
