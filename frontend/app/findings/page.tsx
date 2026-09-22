@@ -42,8 +42,8 @@ import {
 } from "@heroui/react";
 import type { SortDescriptor } from "@heroui/react";
 import { parseDate } from "@internationalized/date";
-import { ArrowUpCircle, BadgeCheck, Check, ChevronRight, EyeOff, FileText, LayoutGrid, Package, RotateCcw, Tag, Wrench, X } from "lucide-react";
-import { FaExclamationTriangle, FaTimesCircle, FaHourglassHalf, FaQuestionCircle, FaShieldAlt, FaBan } from "react-icons/fa";
+import { ArrowUpCircle, Check, ChevronRight, EyeOff, FileText, LayoutGrid, Package, RotateCcw, Tag, Wrench, X } from "lucide-react";
+import { FaCheckCircle, FaExclamationTriangle, FaTimesCircle, FaHourglassHalf, FaQuestionCircle, FaShieldAlt, FaBan } from "react-icons/fa";
 import { fetchApi } from "../../components/api";
 import { deriveFindingPackage, derivePackageForAction, pkgCell } from "../../lib/finding-package";
 
@@ -1234,7 +1234,7 @@ export default function FindingsPage() {
                     </Tabs.Tab>
                     <Tabs.Tab key="verified" id="verified" className="capitalize mono text-xs whitespace-nowrap">
                       <span className="flex items-center gap-1">
-                        <BadgeCheck size={12} className="shrink-0" aria-hidden="true" />
+                        <FaCheckCircle className="shrink-0 mr-1 text-base" aria-hidden="true" />
                         {humanStatus("verified")}
                       </span>
                       <Tabs.Indicator />
