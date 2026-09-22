@@ -100,15 +100,31 @@ export async function referencedBundleShas(): Promise<Set<string> | null> {
     return null;
   }
   try {
-    const rows: any[] = await prisma.remediationTask.findMany({
-      where: { action: 'offline_pkg_install', status: { in: [...NON_TERMINAL_OFFLINE_TASK_STATUSES] } },
-      select: { paramsJson: true },
-      take: 500,
-    });
+    // P0 fix: the reference set must be COMPLETE. The old take:500-capped
+    // single read silently dropped live references past 500 rows and the
+    // sweep rmSync'd bytes an agent could still fetch. Keyset-page the whole
+    // live set (same id-asc walk as slaChecker — no offsets to shift under
+    // concurrent inserts).
     const out = new Set<string>();
-    for (const r of rows) {
-      const sha = shaOfParams((r as any)?.paramsJson);
-      if (sha) out.add(sha);
+    let lastId = '';
+    for (;;) {
+      const rows: any[] = await prisma.remediationTask.findMany({
+        where: {
+          action: 'offline_pkg_install',
+          status: { in: [...NON_TERMINAL_OFFLINE_TASK_STATUSES] },
+          ...(lastId ? { id: { gt: lastId } } : {}),
+        },
+        select: { id: true, paramsJson: true },
+        orderBy: { id: 'asc' },
+        take: 500,
+      });
+      if (!rows.length) break;
+      for (const r of rows) {
+        const sha = shaOfParams((r as any)?.paramsJson);
+        if (sha) out.add(sha);
+        lastId = String((r as any)?.id || lastId);
+      }
+      if (rows.length < 500) break;
     }
     return out;
   } catch {

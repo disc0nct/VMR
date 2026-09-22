@@ -2,6 +2,7 @@ import { Router } from 'express';
 import crypto from 'node:crypto';
 import { FINDING_SETTLED, FINDING_VERIFIED } from '../../lib/statuses.js';
 import { currentTenantId, deviceInTenant } from '../../lib/tenant.js';
+import { requireRole } from '../../middleware/auth.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { getEvidenceDiff, getEvidenceBundle, storeEvidence, safeEvidenceSegment } from './evidence.js';
 import { generateCompliancePdfStub } from './pdf.js';
@@ -609,7 +610,13 @@ reportRouter.get('/compliance', async (req, res) => {
   }
 });
 
-reportRouter.get('/export/csv', async (_req, res) => {
+// Fleet CSV export: tenant-scoped + write-role gated. Previously this dumped
+// every tenant's CVE+hostname+risk rows to any authenticated role (Viewer
+// included, anonymous under VMR_PUBLIC_READ). Now: Operator+ tier only
+// (repo "Operator+" = global WRITE_ROLES), rows filtered to the caller's
+// tenant like computeSummaryData. Memory-fallback mode has no tenant store —
+// degraded-open there by design (same rule as the evidence H4 comment).
+reportRouter.get('/export/csv', requireRole('SuperAdmin', 'TenantAdmin', 'Analyst', 'Operator'), async (req, res) => {
   res.setHeader('Content-Type', 'text/csv');
   res.setHeader('Content-Disposition', 'attachment; filename="findings.csv"');
   // Package uses the canonical derivation (single source of truth) so the
@@ -619,7 +626,9 @@ reportRouter.get('/export/csv', async (_req, res) => {
   try {
     const { isDbAvailable, prisma } = await import('../../lib/prisma.js');
     if (await isDbAvailable()) {
-      const findings: any[] = await prisma.finding.findMany({ include: { vulnerability: true, device: true } });
+      const tenantId = await currentTenantId(req);
+      const tWhere: any = tenantId ? { tenantId } : {};
+      const findings: any[] = await prisma.finding.findMany({ where: tWhere, include: { vulnerability: true, device: true } });
       const header = 'id,cve,package,risk,status,device,hostname\n';
       const rows = findings.map((f: any) => `${f.id},${f.vulnerability.cveId},${cell(deriveFindingPackage(f.evidenceJson))},${f.riskScore},${f.status},${f.deviceId},${cell(f.device.hostname)}`).join('\n');
       return res.send(header + rows);

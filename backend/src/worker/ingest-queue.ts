@@ -20,6 +20,7 @@
 // drive startIngestWorker() directly with injected timing.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pino from 'pino';
@@ -63,6 +64,27 @@ function ensureDir(): void {
   fs.mkdirSync(ingestQueueDir(), { recursive: true });
 }
 
+// P0 fix: the request hot path (enqueueIngestJob, awaited before the 202
+// ack) must never block the event loop serializing+writing a ~23MB payload
+// synchronously — concurrent fleet check-ins serialized behind it. Async
+// variants below; the sync versions stay for the background worker tick and
+// the sync test-facing helpers (unchanged signatures).
+async function ensureDirAsync(): Promise<void> {
+  await fsp.mkdir(ingestQueueDir(), { recursive: true });
+}
+
+async function appendJournalAsync(entry: Record<string, any>): Promise<void> {
+  await ensureDirAsync();
+  const line = JSON.stringify({ at: new Date().toISOString(), ...entry });
+  await fsp.appendFile(journalPath(), line + '\n', 'utf8');
+}
+
+async function writeJobFileAsync(job: IngestJobRecord): Promise<void> {
+  await ensureDirAsync();
+  job.updatedAt = new Date().toISOString();
+  await fsp.writeFile(jobPath(job.jobId), JSON.stringify(job), 'utf8');
+}
+
 function jobPath(jobId: string): string {
   return path.join(ingestQueueDir(), jobId + '.json');
 }
@@ -97,7 +119,8 @@ export function newIngestJobId(): string {
 }
 
 // Enqueue one already-validated inventory payload. Fast by design:
-// filesystem writes only, no DB work. Returns the job id for the 202 ack.
+// filesystem writes only, no DB work — and fully async so the request path
+// never blocks the event loop on a ~23MB payload. Returns the job id.
 export async function enqueueIngestJob(deviceId: string, body: any): Promise<string> {
   const jobId = newIngestJobId();
   const now = new Date().toISOString();
@@ -112,8 +135,8 @@ export async function enqueueIngestJob(deviceId: string, body: any): Promise<str
     updatedAt: now,
     lastError: null,
   };
-  writeJobFile(job);
-  appendJournal({ event: 'enqueued', jobId, deviceId });
+  await writeJobFileAsync(job);
+  await appendJournalAsync({ event: 'enqueued', jobId, deviceId });
   return jobId;
 }
 
@@ -261,7 +284,7 @@ export function replayJournal(): number {
 
 async function processOneJob(job: IngestJobRecord): Promise<void> {
   job.status = 'processing';
-  writeJobFile(job);
+  await writeJobFileAsync(job);
   try {
     // Dynamic import: the inventory route dynamically imports this module for
     // enqueue, so a static import back would be a module cycle.
@@ -271,11 +294,11 @@ async function processOneJob(job: IngestJobRecord): Promise<void> {
     // accounting, never a silent success.
     if (result == null) throw new Error('device not found: ' + String(job.deviceId));
     try {
-      fs.unlinkSync(jobPath(job.jobId));
+      await fsp.unlink(jobPath(job.jobId));
     } catch {
       // Already removed, nothing to do.
     }
-    appendJournal({ event: 'done', jobId: job.jobId, deviceId: job.deviceId });
+    await appendJournalAsync({ event: 'done', jobId: job.jobId, deviceId: job.deviceId });
   } catch (err) {
     const attempts = (job.attempts || 0) + 1;
     const message = String((err as any)?.message || err).slice(0, 300);
@@ -283,8 +306,8 @@ async function processOneJob(job: IngestJobRecord): Promise<void> {
       job.attempts = attempts;
       job.status = 'dead';
       job.lastError = message;
-      writeJobFile(job);
-      appendJournal({ event: 'dead', jobId: job.jobId, deviceId: job.deviceId, attempts, error: message });
+      await writeJobFileAsync(job);
+      await appendJournalAsync({ event: 'dead', jobId: job.jobId, deviceId: job.deviceId, attempts, error: message });
       logger.warn({ jobId: job.jobId, deviceId: job.deviceId, attempts, error: message }, 'Ingest job dead-lettered');
     } else {
       const delay = Math.min(30000, retryBaseMs() * 2 ** (attempts - 1));
@@ -292,8 +315,8 @@ async function processOneJob(job: IngestJobRecord): Promise<void> {
       job.status = 'pending';
       job.nextRunAt = Date.now() + delay;
       job.lastError = message;
-      writeJobFile(job);
-      appendJournal({ event: 'failed', jobId: job.jobId, deviceId: job.deviceId, attempts, nextRunAt: job.nextRunAt, error: message });
+      await writeJobFileAsync(job);
+      await appendJournalAsync({ event: 'failed', jobId: job.jobId, deviceId: job.deviceId, attempts, nextRunAt: job.nextRunAt, error: message });
       logger.warn({ jobId: job.jobId, deviceId: job.deviceId, attempts, nextRunAt: job.nextRunAt }, 'Ingest job failed, retry scheduled');
     }
   }

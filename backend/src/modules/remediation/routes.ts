@@ -2081,7 +2081,45 @@ remediationRouter.post('/:id/result', async (req, res) => {
   if (status === 'success' && resultJson.needsAttention) {
     try { await audit('remediation.needs_attention', task.id, { reason: resultJson.needsAttention, deviceId: task.deviceId }); } catch {}
   }
-  const updated = await updateTask(task.id, where, { resultJson, status });
+  // P0 race fix: claim the row only while it is still live. The guard reads
+  // above (cancelled/terminal branches) race a concurrent cancel (or the
+  // timeout sweeper): without CAS the late result below would stomp operator
+  // intent back to success/failed. A lost claim re-reads for an honest 409
+  // with the late result kept for forensics; the winner's side effects
+  // (finding promotion, breaker feed) already ran, so this path returns.
+  const RESULT_LIVE = ['pending_approval', 'scheduled', 'dispatched', 'executing'];
+  let updated: any = null;
+  if (where === 'db' && await isDbAvailable()) {
+    try {
+      const isSqlite = isSqliteUrl();
+      const r = await prisma.remediationTask.updateMany({
+        where: { id: task.id, status: { in: RESULT_LIVE } },
+        data: { resultJson: (isSqlite ? JSON.stringify(resultJson) : resultJson) as any, status, updatedAt: new Date() },
+      });
+      if (r.count === 1) updated = await prisma.remediationTask.findUnique({ where: { id: task.id } }).then(t => t && serializeTask(t));
+    } catch { /* fall through to conflict re-read */ }
+  } else if (where === 'memory') {
+    const mem: any[] = (remediationRouter as any).memoryTasks || [];
+    const m = mem.find((x: any) => x.id === task.id);
+    if (m && RESULT_LIVE.includes(String(m.status))) {
+      Object.assign(m, { resultJson, status, updatedAt: new Date().toISOString() });
+      updated = m;
+    }
+  }
+  if (!updated) {
+    const now = await loadTask(task.id);
+    const st = now ? String((now.task as any)?.status) : 'missing';
+    try {
+      if (now) {
+        const cur: any = parseJsonField((now.task as any)?.resultJson) || {};
+        const late = { exitCode: req.body?.exitCode, stdout: String(req.body?.stdout || '').slice(0, 2000), receivedAt: new Date().toISOString() };
+        await updateTask(task.id, now.where, { resultJson: { ...cur, lateResult: late } });
+      }
+    } catch {}
+    try { await audit(st === 'cancelled' ? 'remediation.result_after_cancel' : 'remediation.result_after_terminal', task.id, { exitCode: req.body?.exitCode, status: st }); } catch {}
+    if (st === 'cancelled') return res.status(409).json({ error: 'Task was cancelled — late result kept for forensics only, task stays cancelled', code: 'CANCELLED' });
+    return res.status(409).json({ error: `Task already ${st} — late result kept for forensics only, status stays ${st}`, code: 'CONFLICT', status: st });
+  }
   // Failed execution surfaces on the finding too (no zombie in_progress):
   // 'failed' is a reopenable state, so the next scan that still sees the vuln
   // brings the finding back to open automatically (production readiness 2026-09-15).
@@ -2186,8 +2224,35 @@ remediationRouter.post('/:id/rollback', async (req, res) => {
     revertedTo: pre,
     compensatingAction: task.action === 'pkg_update' ? `downgrade ${pre.pkg || parsedParams.pkg} to previous version` : task.action === 'registry_set' ? 'registry_restore' : 'restore_snapshot',
   };
-  // Mark original as rolled_back
-  const updated = await updateTask(task.id, where, { status: 'rolled_back', rollbackJson });
+  // Mark original as rolled_back — P0 race fix: conditional claim on the same
+  // allow-list the guard checked above. Cancel covers dispatched/executing too,
+  // so a concurrent cancel winning between the guard read and this write must
+  // NOT be resurrected to rolled_back with a fresh inverse task dispatched.
+  const ROLLBACK_FROM = ['success','failed','dispatched','executing','verified'];
+  let updated: any = null;
+  if (where === 'db' && await isDbAvailable()) {
+    try {
+      const isSqlite = isSqliteUrl();
+      const r = await prisma.remediationTask.updateMany({
+        where: { id: task.id, status: { in: ROLLBACK_FROM } },
+        data: { status: 'rolled_back', rollbackJson: (isSqlite ? JSON.stringify(rollbackJson) : rollbackJson) as any, updatedAt: new Date() },
+      });
+      if (r.count === 1) updated = await prisma.remediationTask.findUnique({ where: { id: task.id } }).then(t => t && serializeTask(t));
+    } catch { /* fall through to conflict re-read */ }
+  } else if (where === 'memory') {
+    const mem: any[] = (remediationRouter as any).memoryTasks || [];
+    const m = mem.find((x: any) => x.id === task.id);
+    if (m && ROLLBACK_FROM.includes(String(m.status))) {
+      Object.assign(m, { status: 'rolled_back', rollbackJson, updatedAt: new Date().toISOString() });
+      updated = m;
+    }
+  }
+  if (!updated) {
+    const now = await loadTask(task.id);
+    const st = now ? String((now.task as any)?.status) : 'missing';
+    audit('remediation.rollback_conflict', task.id, { from: st });
+    return res.status(409).json({ error: `Cannot rollback from ${st} — task left the rollbackable set (cancelled or terminal); refresh and retry`, code: 'CONFLICT', status: st });
+  }
   // A rollback returns the finding to open (verified/working states) - the fix
   // was reverted, so the vulnerability is live again (production readiness
   // 2026-09-15: before this, rollback left verified_fixed findings looking fixed).
