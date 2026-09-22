@@ -225,7 +225,7 @@ export function EnrollWizard({ compact = false }: { compact?: boolean }) {
               </Tabs.Tab>
               <Tabs.Tab id="legacy">
                 <span className="flex items-center gap-1">
-                  <i className="fab fa-windows text-base text-amber-600 dark:text-amber-400" aria-hidden="true" />
+                  <i className="fab fa-windows text-base" aria-hidden="true" />
                   Windows 7 / Server 2008 R2
                 </span>
                 <Tabs.Indicator />

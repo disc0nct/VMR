@@ -28,11 +28,30 @@ import {
   Tooltip,
 } from "@heroui/react";
 import type { SortDescriptor } from "@heroui/react";
-import { BadgeCheck, Ban, Check, RotateCcw, Send, Trash2, Undo2, X } from "lucide-react";
+import { AlertTriangle, BadgeCheck, Ban, CalendarClock, Check, Clock, LayoutGrid, Loader, RotateCcw, Send, Trash2, Undo2, X, XCircle } from "lucide-react";
+import type { LucideIcon } from "lucide-react";
 import { fetchApi, fetchRaw } from "../../components/api";
 import { isFallbackCandidate, fallbackSignalOf } from "../../components/remediation-fallback";
 
 const STATUSES = ["All", "pending_approval", "scheduled", "dispatched", "executing", "success", "verified", "failed", "verify_failed", "rolled_back", "rejected", "cancelled"] as const;
+
+// Status-tab icons: monochrome by design (no color utilities — they inherit
+// the tab text color via currentColor). Distinct silhouette per status so the
+// queue stays scannable without color coding.
+const STATUS_ICONS: Record<string, LucideIcon> = {
+  All: LayoutGrid,
+  pending_approval: Clock,
+  scheduled: CalendarClock,
+  dispatched: Send,
+  executing: Loader,
+  success: Check,
+  verified: BadgeCheck,
+  failed: XCircle,
+  verify_failed: AlertTriangle,
+  rolled_back: RotateCcw,
+  rejected: X,
+  cancelled: Ban,
+};
 
 export default function RemediationsPage() {
   const { can, is, role } = useRole();
@@ -586,9 +605,13 @@ export default function RemediationsPage() {
                 <Tabs.List aria-label="Status filter" className="w-full">
                   {STATUSES.map(s => {
                     const n = s === "All" ? tasks.length : (counts[s] || 0);
+                    const Icon = STATUS_ICONS[s];
                     return (
                       <Tabs.Tab key={s} id={s} className="mono text-2xs whitespace-nowrap">
-                        {humanStatus(s)} {n > 0 && `(${n})`}
+                        <span className="flex items-center gap-1">
+                          {Icon ? <Icon size={12} className="shrink-0" aria-hidden="true" /> : null}
+                          <span>{humanStatus(s)} {n > 0 && `(${n})`}</span>
+                        </span>
                         <Tabs.Indicator />
                       </Tabs.Tab>
                     );
