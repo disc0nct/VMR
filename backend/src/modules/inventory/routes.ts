@@ -1695,6 +1695,50 @@ inventoryRouter.post('/:id/inventory', async (req, res) => {
   return res.status(202).json({ accepted: true, jobId });
 });
 
+// Ingest job status (E2E + console visibility into the async queue): the
+// 202 ack carries jobId, but nothing exposed whether it drained. Returns
+// status/attempts/lastError — NEVER the payload body (up to ~23MB).
+// Completed jobs have their payload file removed, so terminal states answer
+// from the journal (which the file-based lookup alone would 404).
+// Tenant-scoped via the job's device (foreign devices read as 404).
+inventoryRouter.get('/ingest/:jobId', async (req, res) => {
+  const { getIngestJob, readJournalEntries } = await import('../../worker/ingest-queue.js');
+  const id = String(req.params.jobId || '');
+  const job: any = getIngestJob(id);
+  if (!job) {
+    try {
+      const entries: any[] = readJournalEntries(id);
+      const last = entries.length ? entries[entries.length - 1] : null;
+      if (last && (last.event === 'done' || last.event === 'dead')) {
+        const first = entries[0] || {};
+        const jDeviceId = last.deviceId || first.deviceId || null;
+        // Same tenant scope as the live path (job ids are unguessable, but
+        // a foreign tenant must not probe another tenant's job history).
+        if (jDeviceId && (await isDbAvailable())) {
+          const { deviceInTenant } = await import('../../lib/tenant.js');
+          const dev = await deviceInTenant(jDeviceId, req).catch(() => null);
+          if (!dev) return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
+        }
+        return res.json({ job: {
+          jobId: id,
+          deviceId: jDeviceId,
+          status: last.event,
+          attempts: typeof last.attempts === 'number' ? last.attempts : undefined,
+          lastError: last.error || null,
+        } });
+      }
+    } catch {}
+    return res.status(404).json({ error: 'Unknown ingest job', code: 'NOT_FOUND' });
+  }
+  if (await isDbAvailable()) {
+    const { deviceInTenant } = await import('../../lib/tenant.js');
+    const dev = await deviceInTenant(job.deviceId, req).catch(() => null);
+    if (!dev) return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
+  }
+  const { body, ...meta } = job;
+  return res.json({ job: meta });
+});
+
 // --- Posture audit ingestion (Lynis on Linux/macOS, Apotrope on Windows) ---
 // The agent provisions the auditor from the server mirror, runs it READ-ONLY
 // and pushes the machine-readable report here. We ingest scores + findings;

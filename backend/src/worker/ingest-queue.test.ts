@@ -2,6 +2,9 @@
 // scans complete; 404 preserved for unknown devices; poison jobs
 // dead-letter after max attempts without stalling the worker.
 import { describe, it, expect, afterEach } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import { app } from '../main.js';
@@ -197,4 +200,57 @@ describe('ingest queue', () => {
       await cleanupDevice(deviceId, [cve1, cve2]);
     }
   }, 90000);
+
+  it('GET /devices/ingest/:jobId exposes status without the payload body', async () => {
+    if (!(await isDbAvailable())) return;
+    const deviceId = 'dev_ing_q_' + uid();
+    await createDevice(deviceId);
+    try {
+      const jobId = await enqueueIngestJob(deviceId, trivyBody('CVE-2099-INGQJ' + uid().toUpperCase(), 'ingqj' + uid()));
+      const r = await request(app).get(`/api/v1/devices/ingest/${jobId}`).set('Authorization', bearer('Analyst'));
+      expect(r.status).toBe(200);
+      expect(r.body.job.jobId).toBe(jobId);
+      expect(typeof r.body.job.status).toBe('string');
+      // The ~23MB payload body must never ride the status response.
+      expect('body' in (r.body.job || {})).toBe(false);
+      const miss = await request(app).get('/api/v1/devices/ingest/ing_nonexistent').set('Authorization', bearer('Analyst'));
+      expect(miss.status).toBe(404);
+      await deleteIngestJob(jobId);
+    } finally {
+      await cleanupDevice(deviceId, []);
+    }
+  }, 30000);
+
+  it('GET /devices/ingest/:jobId answers terminal states from the journal', async () => {
+    // Completed jobs have their payload file removed — the endpoint must
+    // still report done/dead from the journal (this is what the E2E waits
+    // on; a file-only lookup 404s and the waiter spins until timeout).
+    if (!(await isDbAvailable())) return;
+    const prevDir = process.env.VMR_INGEST_QUEUE_DIR;
+    const tmp = path.join(os.tmpdir(), 'vmr-ingest-test-' + uid());
+    fs.mkdirSync(tmp, { recursive: true });
+    process.env.VMR_INGEST_QUEUE_DIR = tmp;
+    const deviceId = 'dev_ing_q_' + uid();
+    await createDevice(deviceId);
+    try {
+      const jobId = await enqueueIngestJob(deviceId, trivyBody('CVE-2099-INGQJ2' + uid().toUpperCase(), 'ingqj2' + uid()));
+      // Simulate worker completion exactly as processOneJob leaves it: no
+      // payload file, terminal journal entry.
+      fs.rmSync(path.join(tmp, jobId + '.json'));
+      fs.appendFileSync(
+        path.join(tmp, 'journal.jsonl'),
+        JSON.stringify({ at: new Date().toISOString(), event: 'done', jobId, deviceId }) + '\n',
+      );
+      const r = await request(app).get(`/api/v1/devices/ingest/${jobId}`).set('Authorization', bearer('Analyst'));
+      expect(r.status).toBe(200);
+      expect(r.body.job.jobId).toBe(jobId);
+      expect(r.body.job.status).toBe('done');
+      expect('body' in (r.body.job || {})).toBe(false);
+    } finally {
+      if (prevDir === undefined) delete process.env.VMR_INGEST_QUEUE_DIR;
+      else process.env.VMR_INGEST_QUEUE_DIR = prevDir;
+      try { fs.rmSync(tmp, { recursive: true, force: true }); } catch {}
+      await cleanupDevice(deviceId, []);
+    }
+  }, 30000);
 });
