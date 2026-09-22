@@ -72,14 +72,31 @@ export async function refreshMsrcKbMap(opts?: { limit?: number; only?: string[] 
         for (const r of rows.values()) {
           const dup = await prisma.patch.findFirst({ where: { vulnerabilityId: vid, source: 'msrc', pkg: r.pkg, fixedVersion: r.kb } });
           if (dup) continue;
-          await prisma.patch.create({ data: { vulnerabilityId: vid, os: 'windows', pkg: r.pkg, fixedVersion: r.kb, source: 'msrc' } as any });
-          out.kbRows++;
+          try {
+            await prisma.patch.create({ data: { vulnerabilityId: vid, os: 'windows', pkg: r.pkg, fixedVersion: r.kb, source: 'msrc' } as any });
+            out.kbRows++;
+          } catch (e: any) {
+            // Overlapping tick (or multi-process) inserted the same row
+            // between our check and create: re-check — a now-present row is
+            // a benign duplicate (reads use distinct), not a failure.
+            try {
+              const again = await prisma.patch.findFirst({ where: { vulnerabilityId: vid, source: 'msrc', pkg: r.pkg, fixedVersion: r.kb } });
+              if (!again) out.failed++;
+            } catch { out.failed++; }
+          }
         }
       } else {
         const dup = await prisma.patch.findFirst({ where: { vulnerabilityId: vid, source: 'msrc-none' } });
         if (!dup) {
-          await prisma.patch.create({ data: { vulnerabilityId: vid, os: 'windows', pkg: '-', fixedVersion: 'none', source: 'msrc-none' } as any });
-          out.noneRows++;
+          try {
+            await prisma.patch.create({ data: { vulnerabilityId: vid, os: 'windows', pkg: '-', fixedVersion: 'none', source: 'msrc-none' } as any });
+            out.noneRows++;
+          } catch (e: any) {
+            try {
+              const again = await prisma.patch.findFirst({ where: { vulnerabilityId: vid, source: 'msrc-none' } });
+              if (!again) out.failed++;
+            } catch { out.failed++; }
+          }
         }
       }
     } catch { out.failed++; }

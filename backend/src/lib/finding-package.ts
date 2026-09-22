@@ -16,7 +16,6 @@
  */
 
 export type EvidenceLike = string | Record<string, any> | null | undefined;
-
 export interface DeviceFallback {
   os?: string | null;
   osBuild?: string | null;
@@ -111,6 +110,32 @@ export function deriveFindingPackage(raw: EvidenceLike, device?: DeviceFallback)
   if (priorName) return priorName;
   const target = s(ev.target);
   if (target && !['/', '.', '\\'].includes(target)) return target;
+  return '';
+}
+
+/** Narrow software-name derivation for Software-row lookups (P3 single-source
+ *  for the `||`-chains previously restated at every lookup site). Unlike
+ *  deriveFindingPackage it NEVER returns OS/EOL labels or targets: those are
+ *  not software rows, and looking them up wastes a query (same null outcome).
+ *  Real software name only, '' when the evidence names no package. */
+export function deriveSoftwareName(raw: EvidenceLike): string {
+  let ev: any = raw;
+  if (typeof ev === 'string') {
+    try { ev = JSON.parse(ev); } catch { return ''; }
+  }
+  if (!ev || typeof ev !== 'object') return '';
+  const s = (v: any) => String(v ?? '').trim();
+  const sw = ev.software && typeof ev.software === 'object' ? s(ev.software.name) : '';
+  if (sw) return sw;
+  if (s(ev.pkg)) return s(ev.pkg);
+  if (s(ev.package)) return s(ev.package);
+  if (s(ev.softwareName)) return s(ev.softwareName);
+  const pe = ev.priorEvidence && typeof ev.priorEvidence === 'object' ? ev.priorEvidence : null;
+  if (pe) {
+    const psw = pe.software && typeof pe.software === 'object' ? s(pe.software.name) : '';
+    if (psw) return psw;
+    if (s(pe.pkg)) return s(pe.pkg);
+  }
   return '';
 }
 

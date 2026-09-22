@@ -40,13 +40,17 @@ describe("isPrivateTarget DNS+range guard (H3)", () => {
     expect(await isPrivateTarget("http://192.167.0.1/hook")).toBe(false); // just outside 192.168/16
   });
 
-  it("POST /n8n/test enforces the guard before fetch", async () => {
-    const src = fs.readFileSync(path.resolve(__dirname, "../src/modules/integration/routes.ts"), "utf8");
-    const n8nIdx = src.indexOf("'/n8n/test'");
-    expect(n8nIdx).toBeGreaterThan(-1);
-    const n8nBody = src.slice(n8nIdx, n8nIdx + 8000);
-    expect(n8nBody).toMatch(/isPrivateTarget/);
-    expect(n8nBody).toMatch(/private target|private-target|PRIVATE/i);
+  it("POST /n8n/test refuses link-local targets live (400 PRIVATE_TARGET, no fetch)", async () => {
+    // Behavioral negative (P2): the old source-presence assertion passed on
+    // bypasses added elsewhere — this proves the live route refuses.
+    const request = (await import("supertest")).default;
+    const { app } = await import("../src/main.js");
+    const jwt = (await import("jsonwebtoken")).default;
+    const { testJwtSecret } = await import("./jwt-test-helper.js");
+    const token = `Bearer ${jwt.sign({ sub: "ssrf-op", email: "ssrf@test.local", role: "Operator", tenantId: "t_default" }, testJwtSecret(), { expiresIn: "1h" })}`;
+    const r = await request(app).post("/api/v1/integrations/n8n/test").set("Authorization", token).send({ url: "http://169.254.169.254/latest/meta-data" });
+    expect(r.status).toBe(400);
+    expect(r.body.code).toBe("PRIVATE_TARGET");
   });
 
   it("webhook registration enforces the guard", async () => {

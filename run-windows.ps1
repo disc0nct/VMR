@@ -41,9 +41,10 @@ if (-not (Test-Cmd node)) { Write-Host "Node not found - install Node 20+ https:
 Write-Host "[1/5] Node $(node --version)" -ForegroundColor Green
 
 Write-Host "[2/5] Installing dependencies..." -ForegroundColor Yellow
+# P3: single root install — npm workspaces cover backend+frontend from the one
+# tracked root lockfile (workspace lockfiles are gitignored; per-workspace
+# installs risk lockfile drift and triple the start time).
 npm install @NpmQuiet; if ($LASTEXITCODE -ne 0) { Write-Host "Root install FAILED" -ForegroundColor Red; exit 1 }
-npm --prefix backend install @NpmQuiet; if ($LASTEXITCODE -ne 0) { Write-Host "Backend install FAILED" -ForegroundColor Red; exit 1 }
-npm --prefix frontend install @NpmQuiet; if ($LASTEXITCODE -ne 0) { Write-Host "Frontend install FAILED" -ForegroundColor Red; exit 1 }
 Write-Host "  Dependencies ready" -ForegroundColor Green
 
 # Runs a command, shows its output ONLY on failure (keeps tips/banners out of the log)

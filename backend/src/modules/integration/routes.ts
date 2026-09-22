@@ -18,8 +18,10 @@ function invalidWebhookUrl(v: any): boolean {
 
 // H3 SSRF guard: reject private/loopback/link-local/unspecified targets
 // BEFORE any outbound fetch. Resolves the hostname (TOCTOU-aware callers
-// re-check post-redirect) and requires at least one public address:
-// every-resolved-private (or unresolvable) counts as private (fail closed).
+// re-check post-redirect) and fails closed on ANY private address: the old
+// every()-form allowed mixed-DNS hostnames (one public + one private leg)
+// through, and fetch could then take the private leg (P2 fix: some(), plus
+// redirect:'manual' at every dispatch fetch below).
 export async function isPrivateTarget(raw: string): Promise<boolean> {
   let u: URL;
   try {
@@ -53,7 +55,7 @@ export async function isPrivateTarget(raw: string): Promise<boolean> {
     if (fe && '89ab'.includes(fe[1])) return true;
     return false;
   };
-  return addrs.every((a) => (a.family === 6 ? v6Private(a.address) : v4Private(a.address)));
+  return addrs.some((a) => (a.family === 6 ? v6Private(a.address) : v4Private(a.address)));
 }
 
 export let webhooks: any[] = [
@@ -472,8 +474,12 @@ integrationRouter.post('/n8n/test', async (req, res) => {
     const sig = 'sha256=' + crypto.createHmac('sha256', secret).update(payload).digest('hex');
     let delivered = false, status = 0;
     try {
-      const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-VMR-Event': 'finding.created', 'X-VMR-Signature': sig }, body: payload, signal: AbortSignal.timeout(5000) });
-      status = r.status; delivered = r.ok;
+      // P2: redirect:'manual' + refuse 3xx — same rule as dispatch(): the
+      // n8n Location target is never re-resolved, so following it would
+      // exfiltrate the probe plus a valid HMAC.
+      const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-VMR-Event': 'finding.created', 'X-VMR-Signature': sig }, body: payload, signal: AbortSignal.timeout(5000), redirect: 'manual' });
+      if (r.status >= 300 && r.status < 400) { status = 0; delivered = false; }
+      else { status = r.status; delivered = r.ok; }
     } catch { delivered = false; }
     res.json({ delivered, status, url, findingId: usedFindingId, synthetic: !usedFindingId, dispatch: result, signatureHeader: 'X-VMR-Signature (sha256=HMAC-SHA256(secret, rawBody))', hint: delivered ? 'n8n received the event' : 'Check the n8n Webhook node is active (Test URL vs Production URL) and reachable' });
   } catch (e: any) {

@@ -80,17 +80,22 @@ export async function sweepTimedOutTasks(now: number = Date.now()): Promise<Swee
     if (idleMs <= budget) continue;
 
     // How many attempts has this device+action chain already burned in 24h?
-    // (terminal tasks incl. this soon-to-be-failed one)
+    // P3: counted over the SAME terminal set as the retry-cap query below
+    // (verify_failed included) — the old unfiltered count disagreed with
+    // retriesAlready in the audit trail. +1 for this row (not terminal yet,
+    // about to fail).
+    const TERMINAL_RETRY_STATUSES = ['failed', 'verified', 'success', 'rolled_back', 'rejected', 'verify_failed'];
     const since = new Date(now - 24 * 60 * 60 * 1000);
     const prior = await prisma.remediationTask.findMany({
       where: {
         deviceId: t.deviceId,
         action: t.action,
+        status: { in: TERMINAL_RETRY_STATUSES },
         updatedAt: { gte: since },
       },
       select: { id: true, status: true },
     });
-    const attempt = prior.length; // including this one
+    const attempt = prior.length + 1; // including this one
 
     // Preserve any agent-supplied result already on the row (live incident:
     // a resurrected task carried a real exit-127 agent result that the
@@ -131,7 +136,11 @@ export async function sweepTimedOutTasks(now: number = Date.now()): Promise<Swee
         where: {
           deviceId: t.deviceId,
           action: t.action,
-          status: { in: ['failed', 'verified', 'success', 'rolled_back', 'rejected'] },
+          // P2: verify_failed is terminal (auto-verify parks chains there) —
+          // omitting it undercounted retriesAlready and granted extra
+          // auto-retries past MAX_AUTO_RETRIES. Shared const with the
+          // pre-claim attempt count above (P3: they must never drift apart).
+          status: { in: TERMINAL_RETRY_STATUSES },
           // Windowed count: terminal tasks OLDER than `since` (24h, above) are
           // excluded — ancient history must neither park retries prematurely
           // nor grant extra retries (behavioral pin: task-timeouts.test.ts).

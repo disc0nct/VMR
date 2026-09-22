@@ -167,11 +167,12 @@ describe("GET /api/v1/agent/posture/* (Lynis + Apotrope mirror)", () => {
   const distDir = path.resolve(path.dirname(require("node:url").fileURLToPath(import.meta.url)), "../../../..", "agent", "dist");
   const postureDir = path.join(distDir, "posture");
   const metaPath = path.join(postureDir, "posture-meta.json");
+  // P2: explicit skip with reason (not a bare early return that records a
+  // vacuous pass) when the operator-staged mirror is absent on bare checkouts.
+  const itMirror = fs.existsSync(path.join(postureDir, "lynis-3.1.7.tar.gz")) ? it : it.skip;
 
-  it("manifest lists mirrored lynis + apotrope with server-computed sha256 + versions", async () => {
-    // Requires the operator-staged mirror (agent/dist/posture/) — skipped
-    // on bare checkouts without it.
-    if (!fs.existsSync(path.join(postureDir, "lynis-3.1.7.tar.gz"))) return;
+  itMirror("manifest lists mirrored lynis + apotrope with server-computed sha256 + versions", async () => {
+    // Requires the operator-staged mirror (agent/dist/posture/).
     const r = await request(app).get("/api/v1/agent/posture/manifest").set("Authorization", authed());
     expect(r.status).toBe(200);
     expect(r.body.available).toBe(true);
@@ -184,8 +185,7 @@ describe("GET /api/v1/agent/posture/* (Lynis + Apotrope mirror)", () => {
     expect(r.body.apotrope.sha256).toMatch(/^[0-9a-f]{64}$/);
   });
 
-  it("serves the lynis tarball + apotrope exe with pinned-hash headers", async () => {
-    if (!fs.existsSync(path.join(postureDir, "lynis-3.1.7.tar.gz"))) return;
+  itMirror("serves the lynis tarball + apotrope exe with pinned-hash headers", async () => {
     const rl = await request(app).get("/api/v1/agent/posture/lynis");
     expect(rl.status).toBe(200);
     expect(rl.headers["x-posture-sha256"]).toMatch(/^[0-9a-f]{64}$/);

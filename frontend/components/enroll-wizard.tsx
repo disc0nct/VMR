@@ -83,9 +83,20 @@ export function EnrollWizard({ compact = false }: { compact?: boolean }) {
     return `${String(m).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
   }
 
+  // P3: auto-mint follows role resolution — the old empty-dep effect read
+  // canGenerate once at mount (often before auth.user resolved) and never
+  // minted. Guarded to mint exactly once.
+  const autoMinted = useRef(false);
   useEffect(() => {
     // Minting installer tokens is privileged — only auto-mint for Operator+.
-    if (canGenerate) requestToken(true);
+    if (canGenerate && !autoMinted.current) {
+      autoMinted.current = true;
+      requestToken(true);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [canGenerate]);
+
+  useEffect(() => {
     const saved = (() => { try { return localStorage.getItem("vmr-server-url") || ""; } catch { return ""; } })();
     fetchApi("/agent/server-urls").then(d => {
       const list = Array.isArray(d.urls) ? d.urls : [];

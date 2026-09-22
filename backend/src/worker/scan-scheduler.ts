@@ -150,6 +150,18 @@ async function scheduleScansByPolicyInner(now: Date, out: ScanSchedOutcome): Pro
         const last: any = await prisma.scan.findFirst({ where: { deviceId: d.id, status: 'completed' }, orderBy: { finishedAt: 'desc' }, select: { finishedAt: true } });
         if (last?.finishedAt && new Date(last.finishedAt).getTime() >= anchor.getTime()) continue; // already scanned since this tick
         const scan: any = await prisma.scan.create({ data: { deviceId: d.id, policyId: p.id, status: 'requested' } as any });
+        // P2: cross-process duplicate guard — the inflight count above is
+        // non-atomic, so two schedulers can both insert. Oldest requested
+        // row wins; a loser deletes its own row and stays quiet (scan ids
+        // are cuids, so recency compares startedAt, not id).
+        try {
+          const oldest: any = await prisma.scan.findFirst({ where: { deviceId: d.id, status: { in: ['requested', 'running'] } }, orderBy: [{ startedAt: 'asc' }, { id: 'asc' }], select: { id: true } });
+          if (oldest && oldest.id !== scan.id) {
+            await prisma.scan.delete({ where: { id: scan.id } }).catch(() => {});
+            out.skippedInflight++;
+            continue;
+          }
+        } catch {}
         out.requested++;
         try {
           const { appendAudit } = await import('../modules/audit/routes.js');
@@ -202,7 +214,16 @@ async function scheduleScansByPolicyInner(now: Date, out: ScanSchedOutcome): Pro
           if (inflight > 0) { out.skippedInflight++; continue; }
           const last: any = await prisma.scan.findFirst({ where: { deviceId: d.id, status: 'completed' }, orderBy: { finishedAt: 'desc' }, select: { finishedAt: true } });
           if (last?.finishedAt && new Date(last.finishedAt).getTime() >= anchor.getTime()) continue;
-          await prisma.scan.create({ data: { deviceId: d.id, status: 'requested' } as any });
+          const created: any = await prisma.scan.create({ data: { deviceId: d.id, status: 'requested' } as any });
+          // P2: same oldest-wins duplicate guard as the per-policy path above.
+          try {
+            const oldest: any = await prisma.scan.findFirst({ where: { deviceId: d.id, status: { in: ['requested', 'running'] } }, orderBy: [{ startedAt: 'asc' }, { id: 'asc' }], select: { id: true } });
+            if (oldest && oldest.id !== created.id) {
+              await prisma.scan.delete({ where: { id: created.id } }).catch(() => {});
+              out.skippedInflight++;
+              continue;
+            }
+          } catch {}
           out.requested++;
           try {
             const { appendAudit } = await import('../modules/audit/routes.js');

@@ -178,10 +178,26 @@ export function serverPublicKeyB64(): string {
   return getOrCreateSigningKey().publicKeyB64;
 }
 
-/** Verify peer certificate pin matches expected hex sha256 of leaf Raw ( DER ) — hardened mTLS pin */
+/** Verify peer certificate pin matches expected hex sha256 of leaf Raw ( DER ) — hardened mTLS pin.
+ * P3: constant-time compare (the old toLowerCase()=== leaked prefix timing,
+ * low-exploitability at 64-hex entropy but free to close). */
 export function verifyPin(rawDer: Buffer, expectedPin: string): boolean {
   const pin = crypto.createHash('sha256').update(rawDer).digest('hex');
-  return pin.toLowerCase() === expectedPin.toLowerCase();
+  const a = Buffer.from(pin.toLowerCase(), 'utf8');
+  const b = Buffer.from(String(expectedPin || '').toLowerCase(), 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+/** Colon/case-blind fingerprint equality for device pins (Node gives
+ *  AA:BB:.., EST stores aabb..). Normalizes both sides, then compares in
+ *  constant time. Used by the device-identity gate (main.ts). */
+export function fingerprintsEqual(a: unknown, b: unknown): boolean {
+  const norm = (s: unknown) => String(s || '').replace(/:/g, '').toLowerCase();
+  const x = Buffer.from(norm(a), 'utf8');
+  const y = Buffer.from(norm(b), 'utf8');
+  if (!x.length || x.length !== y.length) return false;
+  return crypto.timingSafeEqual(x, y);
 }
 
 /** Revoke a device cert (append serial to CRL file; heartbeat/enroll can check).

@@ -81,3 +81,29 @@ describe("enroll marks host instantly online", () => {
     }
   });
 });
+
+describe("P3: enroll-token validation is body-POST only + login hardening", () => {
+  it("GET /api/v1/auth/enroll?token= is gone (no bearer token in query/logs)", async () => {
+    // Anonymous: the global gate 401s (the old route would have 200'd on a
+    // valid token with no auth at all). Authed: no route matches (404).
+    const anon = await request(app).get("/api/v1/auth/enroll?token=" + encodeURIComponent(enrollJwt()));
+    expect(anon.status).toBe(401);
+    const authed = await request(app).get("/api/v1/auth/enroll?token=" + encodeURIComponent(enrollJwt())).set("Authorization", op());
+    expect(authed.status).toBe(404);
+  });
+  it("POST /api/v1/auth/enroll/validate accepts body tokens, rejects junk", async () => {
+    const good = await request(app).post("/api/v1/auth/enroll/validate").send({ token: enrollJwt() });
+    expect(good.status).toBe(200);
+    expect(good.body.valid).toBe(true);
+    expect(good.headers['cache-control']).toMatch(/no-store/);
+    const bad = await request(app).post("/api/v1/auth/enroll/validate").send({ token: 'bogus' });
+    expect(bad.status).toBe(401);
+    const missing = await request(app).post("/api/v1/auth/enroll/validate").send({});
+    expect(missing.status).toBe(400);
+  });
+  it("unknown email on a seeded DB stays 401 (no demo fallback for deleted accounts)", async () => {
+    if (!(await isDbAvailable())) return;
+    const r = await request(app).post("/api/v1/auth/login").send({ email: `nosuch-${uid()}@test.local`, password: 'anything' });
+    expect(r.status).toBe(401);
+  });
+});

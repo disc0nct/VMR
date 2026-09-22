@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, EmptyState, ErrorState, RefreshButton } from "../../components/ui";
@@ -70,7 +70,12 @@ export default function ScansPage() {
     setSortDescriptor((prev) => (prev && prev.column === d.column && prev.direction === "descending" ? undefined : d));
   }
 
+  // P3: generation guard — page-turns fire overlapping fetches; only the
+  // latest window paints (same pattern as dashboard/remediations).
+  const scansSeq = useRef(0);
   function loadScans(targetPage = page, targetPageSize = pageSize, manual = false) {
+    const my = ++scansSeq.current;
+    const alive = () => my === scansSeq.current;
     if (manual) setRefreshing(true);
     setScansLoading(true);
     setScansError("");
@@ -78,6 +83,7 @@ export default function ScansPage() {
     // page — no client-side truncation and no silent cap.
     const params = new URLSearchParams({ limit: String(targetPageSize), offset: String((targetPage - 1) * targetPageSize) });
     fetchApi(`/scans?${params}`).then(d => {
+      if (!alive()) return;
       const list = d.scans || d.logs || [];
       const serverTotal = typeof d.total === "number" ? d.total : Array.isArray(list) ? list.length : 0;
       setScans(Array.isArray(list) ? list : []);
@@ -85,7 +91,7 @@ export default function ScansPage() {
       const totalPages = Math.max(1, Math.ceil(serverTotal / targetPageSize));
       const safeTargetPage = Math.min(Math.max(1, targetPage), totalPages);
       if (safeTargetPage !== targetPage) setPage(safeTargetPage);
-    }).catch(() => setScansError("Cannot reach API")).finally(() => { setScansLoading(false); setRefreshing(false); });
+    }).catch(() => { if (alive()) setScansError("Cannot reach API"); }).finally(() => { if (alive()) { setScansLoading(false); setRefreshing(false); } });
   }
 
   function loadDevices() {

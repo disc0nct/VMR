@@ -295,13 +295,37 @@ export async function dispatch(eventOrOpts: any, data?: any, opts?: any): Promis
       };
       if (isCef) hdrs['X-VMR-Format'] = 'CEF';
       // also include raw body hash header for CEF
+      // P2: redirects are NEVER followed — the Location target is not
+      // re-resolved, so a 3xx would exfiltrate finding data plus a valid
+      // X-VMR-Signature HMAC to an attacker host (same rule as the
+      // noRedirectUpstreamFetch wrapper in remediation).
       const res = await fetch(wh.url, {
         method: 'POST',
         headers: hdrs,
         body: payload,
         signal: controller.signal,
+        redirect: 'manual',
       });
       clearTimeout(timeout);
+      if (res.status >= 300 && res.status < 400) {
+        const body = `refused: webhook redirect to ${String(res.headers.get('location') || '').slice(0, 120)} (SSRF: redirect targets are never followed)`;
+        results.push({ webhookId: wh.id, status: 0, ok: false, body, error: true });
+        logger.warn({ event, webhook: wh.id }, 'webhook skipped: redirect refused (dispatch re-guard)');
+        pushLog({
+          id: wh.id + '_' + Date.now().toString(36),
+          event,
+          timestamp,
+          provider: 'webhook',
+          url: wh.url,
+          format: isCef ? 'CEF' : 'JSON',
+          status: 0,
+          ok: false,
+          latencyMs: Date.now() - started,
+          tenantId: eventTenant ?? undefined,
+          ...(isCef ? { cef } : {}),
+        });
+        continue;
+      }
       const text = await res.text().catch(() => '');
       logger.info({ event, webhook: wh.id, status: res.status, format: isCef ? 'CEF' : 'JSON' }, 'webhook delivered');
       results.push({ webhookId: wh.id, status: res.status, ok: res.ok, body: text.slice(0, 500), ...(isCef ? { cef } : {}) });

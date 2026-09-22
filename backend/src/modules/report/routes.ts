@@ -814,11 +814,15 @@ reportRouter.get('/compliance/pdf', async (req, res) => {
       .sort((a: any, b: any) => (b.riskScore ?? 0) - (a.riskScore ?? 0))
       .slice(0, 25);
 
-    // audit sample (hash-chained events, most recent first)
+    // audit sample (hash-chained events, most recent first) — tenant-scoped
+    // via auditScope (P2 fix): the old unscoped take-8 leaked cross-tenant
+    // action/target metadata into any caller's PDF.
     let auditSample: any[] = [];
     try {
       if (dbOk) {
-        const rows: any[] = await prisma.auditEvent.findMany({ orderBy: { createdAt: 'desc' }, take: 8 });
+        const { auditScope } = await import('../audit/routes.js');
+        const scope = await auditScope(req);
+        const rows: any[] = await prisma.auditEvent.findMany({ where: scope.where, orderBy: { createdAt: 'desc' }, take: 8 });
         auditSample = rows.map((a: any) => ({
           createdAt: a.createdAt instanceof Date ? a.createdAt.toISOString() : a.createdAt,
           action: a.action,

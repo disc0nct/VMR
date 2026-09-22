@@ -9,7 +9,23 @@ const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
 // getEpss never throws (stale-cache fallback), so one bad CVE can't stop the run.
 const BATCH = Number(process.env.EPSS_REFRESH_BATCH || 500);
 
+// P3: overlap guard. The daily interval makes overlap unlikely, but a slow
+// run (500 sequential network+write iterations) overlapping the next tick
+// would double-score rows and double-audit — same guard family as the other
+// workers.
+let epssRunning = false;
+
 export async function refreshEpssScores(): Promise<{ scored: number; failed: number }> {
+  if (epssRunning) return { scored: 0, failed: 0 };
+  epssRunning = true;
+  try {
+    return await refreshEpssScoresInner();
+  } finally {
+    epssRunning = false;
+  }
+}
+
+async function refreshEpssScoresInner(): Promise<{ scored: number; failed: number }> {
   let scored = 0, failed = 0;
   if (!(await isDbAvailable())) return { scored, failed };
   const cutoff = new Date(Date.now() - 24 * 3600 * 1000);

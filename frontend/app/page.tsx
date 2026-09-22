@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useState, useCallback, useRef } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Shell, PageHeader, Content } from "../components/shell";
@@ -126,18 +126,24 @@ export default function Dashboard() {
     if (auth.loaded && !auth.user) router.replace("/login?next=%2F");
   }, [auth.loaded, auth.user, router]);
 
+  // P2: generation guard — the 30s poller fires loadAll() without an
+  // AbortSignal, so a slow tick resolving after a newer one would paint stale
+  // state over fresh. Only the latest generation may write.
+  const loadSeq = useRef(0);
   const loadAll = useCallback((signal?: AbortSignal) => {
     if (auth.loaded && !auth.user) return;
+    const my = ++loadSeq.current;
+    const alive = () => my === loadSeq.current && !signal?.aborted;
     setLoadError("");
     let done = 0;
-    const finish = () => { done++; if (done >= 5 && !signal?.aborted) setLoading(false); };
-    const markFail = (e: any) => { if (signal?.aborted || e?.name === "AbortError") return; setLoadError("Failed to load dashboard data. Check the API and retry."); };
+    const finish = () => { done++; if (done >= 5 && alive()) setLoading(false); };
+    const markFail = (e: any) => { if (!alive() || e?.name === "AbortError") return; setLoadError("Failed to load dashboard data. Check the API and retry."); };
     const opt = signal ? { signal } : undefined;
-    fetchApi("/reports/summary", opt).then(d => { if (!signal?.aborted) setSummary(d); }).catch(markFail).finally(finish);
-    fetchApi("/reports/trends", opt).then(d => { if (!signal?.aborted) setTrends(d); }).catch(markFail).finally(finish);
-    fetchApi("/findings", opt).then(d => { if (!signal?.aborted) setFindings(d.findings || []); }).catch(markFail).finally(finish);
-    fetchApi("/remediations", opt).then(d => { if (!signal?.aborted) setTasks(d.tasks || []); }).catch(markFail).finally(finish);
-    fetchApi("/devices", opt).then(d => { if (!signal?.aborted) setDevices(d.devices || []); }).catch(markFail).finally(finish);
+    fetchApi("/reports/summary", opt).then(d => { if (alive()) setSummary(d); }).catch(markFail).finally(finish);
+    fetchApi("/reports/trends", opt).then(d => { if (alive()) setTrends(d); }).catch(markFail).finally(finish);
+    fetchApi("/findings", opt).then(d => { if (alive()) setFindings(d.findings || []); }).catch(markFail).finally(finish);
+    fetchApi("/remediations", opt).then(d => { if (alive()) setTasks(d.tasks || []); }).catch(markFail).finally(finish);
+    fetchApi("/devices", opt).then(d => { if (alive()) setDevices(d.devices || []); }).catch(markFail).finally(finish);
   }, [auth.loaded, auth.user]);
 
   // AbortController + sig.aborted (posture-page pattern): unmount aborts the

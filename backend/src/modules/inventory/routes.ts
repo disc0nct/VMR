@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { computeRiskScore, computeSlaDue } from '../../lib/risk.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb, isSqliteUrl } from '../../lib/db.js';
-import { matchesVuln, buildAliasIndex, candidateVulns, compareVersions } from '../../lib/version.js';
+import { matchesVuln, buildAliasIndex, candidateVulns, compareVersions, dialectForVendor } from '../../lib/version.js';
 import { epssToExploitScore } from '../intel/epss.js';
 // EPSS -> exploitMaturity (0-10 scale): null/unknown stays undefined so
 // scoring falls back to the KEV/hasExploit defaults (no regression).
@@ -389,11 +389,12 @@ export async function reconcileDuplicateSoftware(): Promise<{ groups: number; re
     }
     for (const [, group] of byKey) {
       if (group.length < 2) continue;
-      // Keep the highest version; ties keep the first row.
+      // Keep the highest version; ties keep the first row. Dialect-routed:
+      // the group shares one vendor, and pip/npm rows misorder under dpkg.
       let keep = group[0];
       for (const cand of group.slice(1)) {
         try {
-          if (compareVersions(String(cand.version || '0'), String(keep.version || '0')) > 0) keep = cand;
+          if (compareVersions(String(cand.version || '0'), String(keep.version || '0'), dialectForVendor((keep as any).vendor)) > 0) keep = cand;
         } catch { /* keep current on compare failure */ }
       }
       const dropIds = group.filter((r: any) => r.id !== keep.id).map((r: any) => r.id);
@@ -987,7 +988,7 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
             let keep = matches[0];
             for (const cand of matches.slice(1)) {
               try {
-                if (compareVersions(String(cand.version || '0'), String(keep.version || '0')) > 0) keep = cand;
+                if (compareVersions(String(cand.version || '0'), String(keep.version || '0'), dialectForVendor((s as any).vendor)) > 0) keep = cand;
               } catch {}
             }
             const drop = matches.filter((m: any) => m.id !== keep.id);
@@ -1010,7 +1011,7 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
           let nextVersion = (s as any).version;
           if (eco) {
             try {
-              if (compareVersions(String((s as any).version || '0'), String(existing.version || '0')) < 0) {
+              if (compareVersions(String((s as any).version || '0'), String(existing.version || '0'), dialectForVendor((s as any).vendor)) < 0) {
                 nextVersion = existing.version;
               }
             } catch {}
@@ -1544,7 +1545,7 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
               // Newest-version wins so a stale reporter never downgrades the row.
               let next = String(s.version);
               try {
-                if (compareVersions(String(s.version || '0'), String(existing.version || '0')) < 0) next = String(existing.version);
+                if (compareVersions(String(s.version || '0'), String(existing.version || '0'), dialectForVendor((s as any).vendor)) < 0) next = String(existing.version);
               } catch {}
               toUpdate.push(prisma.software.update({ where: { id: existing.id }, data: { ...(isEcosystemRow((s as any).vendor) ? { name: oqNorm.slice(0, 200) } : {}), version: next } }));
             } else if (isEcosystemRow((s as any).vendor) && String(existing.name) !== oqNorm) {
@@ -1664,7 +1665,6 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
 }
 
 inventoryRouter.post('/:id/inventory', async (req, res) => {
-  markAlive(req.params.id); // any authenticated agent contact = liveness proof
   const parsed = inventorySchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.issues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; ') });
   // Sync path (tests + opt-in VMR_SYNC_INGEST=1): run the full ingest inline.
@@ -1672,6 +1672,9 @@ inventoryRouter.post('/:id/inventory', async (req, res) => {
   if (syncIngest) {
     const result = await processInventoryJob(req.params.id, parsed.data);
     if (!result) return res.status(404).json({ error: 'Device not found' });
+    // P2: liveness only for KNOWN devices — the old top-of-handler markAlive
+    // grew the registry on every unknown id (unauthenticated memory growth).
+    markAlive(req.params.id);
     return res.json(result);
   }
   // Async path: one cheap indexed existence check (404 preserved), then
@@ -1684,6 +1687,7 @@ inventoryRouter.post('/:id/inventory', async (req, res) => {
     return devices.some((d: any) => d.id === req.params.id);
   });
   if (!exists) return res.status(404).json({ error: 'Device not found' });
+  markAlive(req.params.id); // existence-confirmed contact = liveness proof
   // Dynamic import: ingest-queue.js dynamically imports this module back to
   // run jobs, so a static import here would be a module cycle.
   const { enqueueIngestJob } = await import('../../worker/ingest-queue.js');
@@ -2030,9 +2034,6 @@ async function collectCommands(deviceId: string): Promise<{ commands: any[]; sca
 }
 
 inventoryRouter.post('/:id/heartbeat', async (req, res) => {
-  // Real-time liveness: the agent just contacted us — it is ONLINE now
-  // (registry refreshed; the sweeper flips Agent.status to active).
-  markAlive(req.params.id);
   // Socket-drop hook: the long-poll heartbeat keeps a TCP connection open up
   // to 25s. If it closes BEFORE the server responds, the agent crashed or
   // lost connectivity — flip to offline instantly (sub-second), no waiting
@@ -2040,10 +2041,14 @@ inventoryRouter.post('/:id/heartbeat', async (req, res) => {
   let closed = false;
   const onClose = () => { closed = true; markOfflineNow(req.params.id); };
   req.on('close', onClose);
-  try {
-    const result = await withDb(async () => {
-    const dev: any = await prisma.device.findUnique({ where: { id: req.params.id }, include: { agent: true } });
-    if (!dev) return null;
+    try {
+      const result = await withDb(async () => {
+      const dev: any = await prisma.device.findUnique({ where: { id: req.params.id }, include: { agent: true } });
+      if (!dev) return null;
+      // P2: liveness only for KNOWN devices (registry is capped + swept, and
+      // unknown ids must not populate it) — the old top-of-handler markAlive
+      // ran before this existence check.
+      markAlive(req.params.id);
     // Posture tool facts (heartbeat): the agent reports which auditor build
     // it last ran (postureTool/postureToolVersion) plus when
     // (postureLastAuditAt). Tool/version persist on every report; postureAt
@@ -2148,6 +2153,7 @@ inventoryRouter.post('/:id/heartbeat', async (req, res) => {
     await ensureFallbackSeeded();
     const dev = devices.find(d => d.id === req.params.id);
     if (!dev) return null;
+    markAlive(req.params.id); // fallback known-device contact = liveness proof
     dev.lastSeen = new Date().toISOString();
     try {
       const pTool = String((req.body as any)?.postureTool || '').trim().slice(0, 64);

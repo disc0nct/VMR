@@ -12,19 +12,23 @@ export type Role = "SuperAdmin" | "TenantAdmin" | "Analyst" | "Operator" | "Audi
 // import cycle is safe: both directions are only dereferenced inside event
 // handlers / hook callbacks (never at module-evaluation time).
 //
-// Rules encoded here:
+// Rules encoded here (mirror the BACKEND — it is the source of truth:
+// global WRITE_ROLES in backend/src/main.ts, policy routes for policies):
 // - TenantAdmin is a full tenant admin EXCEPT create_user (SuperAdmin-only);
 //   there is deliberately NO role-everything bypass — membership is explicit.
 // - Operator CAN triage.
+// - Analyst is write-tier backend-wide (approve/dispatch included) — the UI
+//   must not block what the API permits (P3 drift fix).
+// - Operator CAN delete_policy (backend policy/routes.ts allows it).
 // - UNKNOWN actions FAIL CLOSED (deny for every role, SuperAdmin included).
 // - Action names are stable API (findings/devices/policies pages + tests
 //   reference triage/approve/delete_device/etc. — never rename).
 const PERM_MAP: Record<string, string[]> = {
   triage: ["Analyst", "Operator", "TenantAdmin", "SuperAdmin"],
-  approve: ["Operator", "TenantAdmin", "SuperAdmin"],
-  dispatch: ["Operator", "TenantAdmin", "SuperAdmin"],
+  approve: ["Analyst", "Operator", "TenantAdmin", "SuperAdmin"],
+  dispatch: ["Analyst", "Operator", "TenantAdmin", "SuperAdmin"],
   create_policy: ["Operator", "TenantAdmin", "SuperAdmin"],
-  delete_policy: ["TenantAdmin", "SuperAdmin"],
+  delete_policy: ["Operator", "TenantAdmin", "SuperAdmin"],
   create_user: ["SuperAdmin"],
   rollback: ["Operator", "TenantAdmin", "SuperAdmin"],
   delete_device: ["Operator", "TenantAdmin", "SuperAdmin"],
@@ -65,10 +69,10 @@ export function DisabledWithReason({ action, children }: { action: string; child
   if (can(action)) return <>{children}</>;
   const needed: Record<string, string> = {
     triage: "Analyst",
-    approve: "Operator",
-    dispatch: "Operator",
+    approve: "Analyst",
+    dispatch: "Analyst",
     create_policy: "Operator",
-    delete_policy: "SuperAdmin",
+    delete_policy: "Operator",
     create_user: "SuperAdmin",
     rollback: "Operator",
     delete_device: "Operator",

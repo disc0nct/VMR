@@ -30,8 +30,9 @@ import https from 'node:https';
 import fs from 'node:fs';
 import jwt from 'jsonwebtoken';
 import { getCspConfig } from './lib/csp.js';
-import { isRevoked } from './lib/pki.js';
+import { isRevoked, fingerprintsEqual } from './lib/pki.js';
 import { mtlsCaPath, mtlsServerOptions, isClientCertRevokedAsync, mtlsEnforceDeniesDevice } from './lib/mtls.js';
+import { configuredPublicUrl } from './lib/net.js';
 // Worker side-effect imports: modules that self-schedule on load.
 // (Pattern used by lifecycle/routes.ts for worker/lifecycle-feed.js.)
 import './worker/slaChecker.js';
@@ -220,7 +221,7 @@ export async function deviceIdentityCheck(req: any, deviceId: string): Promise<'
         return { status: 401, error: 'Device certificate revoked' };
       }
     } catch {}
-    const fpOk = !!fpHeader && !!dev.certFingerprint && fpHeader.toLowerCase() === dev.certFingerprint.toLowerCase();
+    const fpOk = !!fpHeader && !!dev.certFingerprint && fingerprintsEqual(fpHeader, dev.certFingerprint);
     // A verified cert matching the enrolled pin authenticates the DEVICE
     // itself — cryptographically bound, strictly stronger than the bearer
     // header pin. Cert MUST take precedence when agents present both during
@@ -460,7 +461,16 @@ app.use('/api/v1', async (req: any, res, next) => {
         try {
           const { isDbAvailable, prisma } = await import('./lib/prisma.js');
           if (await isDbAvailable()) {
-            const hit: any = await prisma.device.findFirst({ where: { certFingerprint: fp }, select: { id: true } });
+            // P3: colon/case-blind match — a client sending AA:BB:.. must hit
+            // the stored aabb.. pin instead of 401ing spuriously.
+            const raw = String(fp);
+            const norm = normDeviceFp(raw);
+            const variants = Array.from(new Set([
+              raw, norm, norm.toUpperCase(),
+              norm.replace(/(..)(?=.)/g, '$1:'),
+              norm.toUpperCase().replace(/(..)(?=.)/g, '$1:'),
+            ]));
+            const hit: any = await prisma.device.findFirst({ where: { certFingerprint: { in: variants } }, select: { id: true } });
             deviceOk = !!hit;
           }
         } catch { deviceOk = false; }
@@ -553,6 +563,14 @@ const TLS_CERT = process.env.TLS_CERT_PATH;
 // and device identity on the wire. Same pattern as the JWT_SECRET guard above.
 if (process.env.NODE_ENV === 'production' && !(TLS_KEY && TLS_CERT && fs.existsSync(TLS_KEY) && fs.existsSync(TLS_CERT))) {
   console.error('[FATAL] Refusing to boot: NODE_ENV=production requires TLS_KEY_PATH and TLS_CERT_PATH pointing to valid key/cert files (plain HTTP is not acceptable in production)');
+  process.exit(1);
+}
+// Fail-closed bundle origin (P2): without a configured VMR_PUBLIC_URL the
+// offline-bundle origin pin is skipped and bundle URLs derive from the
+// attacker-influenced Host header — unacceptable in production (root-level
+// package installs ride those URLs). Same fail-closed family as TLS/secrets.
+if (process.env.NODE_ENV === 'production' && !configuredPublicUrl()) {
+  console.error('[FATAL] Refusing to boot: NODE_ENV=production requires VMR_PUBLIC_URL (or SERVER_URL) set to the absolute public base URL — offline bundle origins must be pinned, never Host-derived');
   process.exit(1);
 }
 // Captured from the listen() call below so SIGINT/SIGTERM can drain connections

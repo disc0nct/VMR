@@ -125,10 +125,21 @@ export async function checkOverdue(): Promise<{ overdue: OverdueFinding[]; count
 
   if (overdue.length) {
     logger.warn({ overdue: overdue.length, sample: overdue.slice(0, 2) }, 'SLA overdue findings detected');
-    // Emit audit + webhook via dynamic import to avoid cycle
+    // Emit audit + webhook via dynamic import to avoid cycle.
+    // P3: audit the full count, not just the first 10 rows — the remainder
+    // previously dispatched to the webhook with no audit trail at all.
     try {
       const auditMod: any = await import('../modules/audit/routes.js');
       if (auditMod.appendAudit) {
+        await auditMod.appendAudit({
+          action: 'sla.overdue',
+          targetType: 'system',
+          targetId: 'sla-sweep',
+          afterJson: {
+            count: overdue.length,
+            sample: overdue.slice(0, 10).map((o: any) => ({ findingId: o.id, deviceId: o.deviceId, cve: o.cveId, slaDue: o.slaDue })),
+          },
+        });
         for (const o of overdue.slice(0, 10)) {
           await auditMod.appendAudit({ action: 'sla.overdue', targetType: 'finding', targetId: o.id, beforeJson: { slaDue: o.slaDue }, afterJson: { overdue: true, cve: o.cveId } });
         }

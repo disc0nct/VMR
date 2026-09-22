@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useState, useCallback, useRef } from "react";
 import { Send, Workflow } from "lucide-react";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Button, Skeleton, RefreshButton } from "../../components/ui";
@@ -90,19 +90,24 @@ export default function IntegrationsPage() {
     setSortDescriptor((prev) => (prev && prev.column === d.column && prev.direction === "descending" ? undefined : d));
   }
 
+  // P3: generation guard — the 15s poll can overlap a slow fetch; only the
+  // latest generation paints (same pattern as dashboard/remediations).
+  const dispSeq = useRef(0);
   const fetchDispatches = useCallback(async () => {
+    const my = ++dispSeq.current;
+    const alive = () => my === dispSeq.current;
     setDispatchLoading(true);
     try {
       const j = await fetchApi("/integrations/dispatches?limit=5");
-      setDispatches(j.dispatches || j.logs || []);
+      if (alive()) setDispatches(j.dispatches || j.logs || []);
     } catch {
       // fallback to logs endpoint
       try {
         const j2 = await fetchApi("/integrations/logs?limit=5");
-        setDispatches(j2.logs || j2.dispatches || []);
+        if (alive()) setDispatches(j2.logs || j2.dispatches || []);
       } catch {}
     }
-    setDispatchLoading(false);
+    if (alive()) setDispatchLoading(false);
   }, []);
 
   useEffect(() => {

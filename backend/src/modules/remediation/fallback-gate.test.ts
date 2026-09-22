@@ -1,4 +1,4 @@
-import { describe, it, expect, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import request from "supertest";
 import jwt from "jsonwebtoken";
 import fs from "node:fs";
@@ -31,11 +31,18 @@ const BUNDLE_SHA = 'a'.repeat(64);
 // Pinned test origin: offlineBundleParamsError pins to configuredPublicUrl()
 // only — override dotenv's SERVER_URL so the origin check matches under supertest.
 const BUNDLE_ORIGIN = 'http://127.0.0.1:3001';
-const _prevPublicUrl = process.env.VMR_PUBLIC_URL;
-const _prevServerUrl = process.env.SERVER_URL;
-process.env.VMR_PUBLIC_URL = BUNDLE_ORIGIN;
-process.env.SERVER_URL = BUNDLE_ORIGIN;
 const QS = `?serverUrl=${encodeURIComponent(BUNDLE_ORIGIN)}`;
+// P2: env pins live in beforeAll (not module scope) — under
+// fileParallelism:false all files share process.env, so a module-scope pin
+// leaks into every file running after this import until afterAll.
+let _prevPublicUrl: string | undefined;
+let _prevServerUrl: string | undefined;
+beforeAll(() => {
+  _prevPublicUrl = process.env.VMR_PUBLIC_URL;
+  _prevServerUrl = process.env.SERVER_URL;
+  process.env.VMR_PUBLIC_URL = BUNDLE_ORIGIN;
+  process.env.SERVER_URL = BUNDLE_ORIGIN;
+});
 
 const OFFLINE_PARAMS = {
   pkg: 'fb-probe-pkg',

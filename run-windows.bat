@@ -24,13 +24,11 @@ for %%P in (3000 3001) do (
   )
 )
 
-echo [2/5] Installing dependencies (root + backend + frontend)...
+echo [2/5] Installing dependencies (single root install - workspaces cover backend+frontend)...
+REM P3: single root install from the one tracked lockfile (workspace lockfiles
+REM are gitignored; per-workspace installs risk lockfile drift).
 call npm install %NPM_QUIET%
 if errorlevel 1 (echo Root install FAILED && exit /b 1)
-call npm --prefix backend install %NPM_QUIET%
-if errorlevel 1 (echo Backend install FAILED && exit /b 1)
-call npm --prefix frontend install %NPM_QUIET%
-if errorlevel 1 (echo Frontend install FAILED && exit /b 1)
 echo   Dependencies ready
 
 echo [3/5] Setting up SQLite DB (docker-free, Windows native)...

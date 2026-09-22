@@ -13,10 +13,10 @@
     "dev": "docker compose up --build",
     "dev:backend": "npm --workspace backend run dev",
     "dev:frontend": "npm --workspace frontend run dev",
-    "build": "npm --workspaces run build",
-    "lint": "npm --workspaces run lint",
-    "test": "npm --workspaces run test",
-    "intel:import": "node backend/dist/cli/intel-import.js"
+    "build": "npm --workspaces run build --if-present",
+    "lint": "npm --workspaces run lint --if-present",
+    "test": "npm --workspaces run test --if-present",
+    "intel:import": "node vmrctl.js intel-import",
   },
   "engines": {
     "node": ">=20"

@@ -1,5 +1,5 @@
 "use client";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Button, EmptyState, ErrorState, RefreshButton } from "../../components/ui";
@@ -195,7 +195,17 @@ export default function RemediationsPage() {
     } catch {}
   }
 
+  // P2: generation guard — the 10s poller can overlap a slow fetch, and a
+  // stale tick resolving last would paint old rows over fresh ones. Only the
+  // latest generation writes state.
+  const loadSeq = useRef(0);
+  // P3: the /findings fetch below only builds the CVE map — pulling the whole
+  // list every 10s is wasteful. Manual refreshes and every 6th tick (60s)
+  // refresh it; the queue/devices stay on the 10s cadence.
+  const findingsTick = useRef(0);
   const load = useCallback(async (manual = false) => {
+    const my = ++loadSeq.current;
+    const alive = () => my === loadSeq.current;
     setLoadError("");
     // Manual refreshes get visible feedback (button spinner); the 10s
     // auto-refresh and initial mount pass through silently.
@@ -209,11 +219,14 @@ export default function RemediationsPage() {
         remParams.set("sort", sortDescriptor.column);
         remParams.set("dir", sortDescriptor.direction === "ascending" ? "asc" : "desc");
       }
+      const tick = ++findingsTick.current;
+      const wantFindings = manual || tick % 6 === 1;
       const [t, d, f] = await Promise.all([
         fetchApi(`/remediations?${remParams}`),
         fetchApi(`/devices`),
-        fetchApi(`/findings`),
+        wantFindings ? fetchApi(`/findings`) : Promise.resolve({ findings: null as any }),
       ]);
+      if (!alive()) return;
       setTasks(t.tasks || []);
       // Badge counts: exact totals endpoint, fetched SEPARATELY so its
       // failure (old backend without /counts) keeps stale badges instead of
@@ -228,8 +241,8 @@ export default function RemediationsPage() {
       const tp = Math.max(1, Math.ceil(tot / pageSize));
       setPage(p => Math.min(Math.max(1, p), tp));
       setDevices(d.devices || []);
-      setFindings(f.findings || []);
-    } catch { setLoadError("Failed to load remediations. Check the API and retry."); }
+      if (f.findings) setFindings(f.findings);
+    } catch { if (alive()) setLoadError("Failed to load remediations. Check the API and retry."); }
     // Auto-remediation state (auxiliary: failure keeps the toggle silent).
     try {
       const j = await fetchApi(`/settings`);
@@ -637,6 +650,13 @@ export default function RemediationsPage() {
         </Card>
 
         <Card padding="p-0">
+          {/* P2: a refresh that fails while rows are cached must say so —
+              otherwise stale data looks fresh. */}
+          {!loading && loadError && tasks.length > 0 && (
+            <div className="px-3 py-2 border-b border-[var(--border-default)] bg-warning/10 mono text-2xs text-text-secondary" role="status">
+              Refresh failed — showing cached rows: {loadError}
+            </div>
+          )}
           {loading ? (
             <div className="p-4 space-y-2">{[...Array(4)].map((_, i) => <Skeleton key={i} className="h-4 w-full" />)}</div>
           ) : (loadError && tasks.length === 0) ? (

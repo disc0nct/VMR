@@ -16,9 +16,12 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { pipeline } from 'node:stream/promises';
+import { Readable } from 'node:stream';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { prisma } from '../lib/prisma.js';
+import { compareVersions } from '../lib/version.js';
 
 const GITHUB_LATEST = 'https://api.github.com/repos/aquasecurity/trivy/releases/latest';
 const SETTING_KEY = 'trivy_update_available';
@@ -64,14 +67,12 @@ function stagedVersion(): string | null {
 }
 
 /** Numeric-segment semver compare ("0.74.0" vs "0.75.1"). -1/0/1. */
+/** Trivy engine-tag compare. Delegates to the canonical dialect-aware
+ *  compareVersions (P3: the old hand-rolled 3-segment loop dropped
+ *  prereleases, build metadata and 4th segments). Trivy tags are semver,
+ *  so the 'npm' (semver-lite) dialect applies. Export kept for callers. */
 export function compareSemver(a: string, b: string): number {
-  const pa = String(a).replace(/^v/, '').split('.').map((n) => parseInt(n, 10) || 0);
-  const pb = String(b).replace(/^v/, '').split('.').map((n) => parseInt(n, 10) || 0);
-  for (let i = 0; i < 3; i++) {
-    const d = (pa[i] || 0) - (pb[i] || 0);
-    if (d !== 0) return d < 0 ? -1 : 1;
-  }
-  return 0;
+  return compareVersions(a, b, 'npm');
 }
 
 export interface TrivyCheckResult {
@@ -223,14 +224,20 @@ const TRIVY_DIR = resolveTrivyDir();
       const url = `${base}/${t.asset}`;
       const res = await fetch(url, { signal: AbortSignal.timeout(900_000) });
       if (!res.ok || !res.body) return { ok: false, error: `${t.asset}: HTTP ${res.status}` };
-      const buf = Buffer.from(await res.arrayBuffer());
+      // P2: stream to disk — the old Buffer.from(await res.arrayBuffer())
+      // held each ~50-80MB platform asset fully in heap (x3 targets).
+      const tmp = path.join(TRIVY_DIR, `.${t.out}${t.isExe ? '.zip' : '.tar.gz'}.tmp`);
+      try {
+        await pipeline(Readable.fromWeb(res.body as any), fs.createWriteStream(tmp));
+      } catch (e: any) {
+        try { fs.rmSync(tmp, { force: true }); } catch {}
+        return { ok: false, error: `${t.asset}: download failed: ${String(e?.message || e).slice(0, 120)}` };
+      }
       if (t.isExe) {
         // zip: find trivy.exe inside (ZipInflate via trivy is overkill here —
         // delegate to the staged trivy binary? simpler: store zip and let the
         // sync script path handle extraction. For in-process: use the
         // platform unzip via child PowerShell when on Windows server).
-        const tmp = path.join(TRIVY_DIR, `.${t.out}.zip.tmp`);
-        fs.writeFileSync(tmp, buf);
         await new Promise<void>((resolve, reject) => {
           const ps = process.platform === 'win32' ? 'powershell.exe' : 'unzip';
           const args = process.platform === 'win32'
@@ -241,8 +248,6 @@ const TRIVY_DIR = resolveTrivyDir();
         fs.rmSync(tmp, { force: true });
       } else {
         // tar.gz: extract via tar (present on Windows 10+ and all Linux).
-        const tmp = path.join(TRIVY_DIR, `.${t.out}.tar.gz.tmp`);
-        fs.writeFileSync(tmp, buf);
         await new Promise<void>((resolve, reject) => {
           execFile('tar', ['-xzf', tmp, '-C', TRIVY_DIR], { timeout: 120_000 }, (err) => (err ? reject(err) : resolve()));
         });

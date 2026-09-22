@@ -70,6 +70,12 @@ async function getExcludedCves(tenantId?: string | null): Promise<Set<string>> {
 }
 
 function getRoleFromReq(req: any): { role: string | null; actorId: string | null } {
+  // P3: prefer the gate-verified req.user (revocation-checked by authRequired
+  // before any route runs). The old header-only read denied valid cookie-only
+  // sessions with spurious 403s while GET detail on the same session worked.
+  // Header re-verify retained as fallback for un-gated callers (none today).
+  const u = (req as any)?.user;
+  if (u && (u.role || u.id || u.sub)) return { role: u.role || null, actorId: u.id || u.sub || null };
   const h = req.headers.authorization as string | undefined;
   if (!h?.startsWith('Bearer ')) return { role: null, actorId: null };
   try {
@@ -351,8 +357,10 @@ vulnRouter.get('/', async (req, res) => {
       const needle = qText.toLowerCase();
       const evPkg = (ev: any): string => {
         try {
+          // P3: bare canonical derivation — the old software/pkg/package
+          // prefix restated deriveFindingPackage's own precedence head.
           const e = typeof ev === 'string' ? JSON.parse(ev) : ev;
-          return String(e?.software?.name || e?.pkg || e?.package || deriveFindingPackage(e)).toLowerCase();
+          return String(deriveFindingPackage(e)).toLowerCase();
         } catch { return ''; }
       };
       const evAliases = (v: any): string[] => String(v?.aliases || '').toLowerCase().split(/[,\s]+/).filter(Boolean);
@@ -429,7 +437,7 @@ vulnRouter.get('/', async (req, res) => {
         let evName = '';
         try {
           const ev = typeof f.evidenceJson === 'string' ? JSON.parse(f.evidenceJson) : f.evidenceJson;
-          evName = String(ev?.software?.name || ev?.pkg || ev?.package || deriveFindingPackage(ev)).toLowerCase();
+          evName = String(deriveFindingPackage(ev)).toLowerCase();
         } catch {}
         const aliases = String(f.vulnerability?.aliases || '').toLowerCase().split(/[,\s]+/).filter(Boolean);
         return evName === pkgExact || aliases.includes(pkgExact);

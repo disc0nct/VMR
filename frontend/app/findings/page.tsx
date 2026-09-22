@@ -53,7 +53,7 @@ type Filters = {
   riskMin: number;
   group: string;
   q: string;
-  status: string; // All | open | dismissed | verified | triaged
+  status: string; // All | open | triaged | in_progress | dismissed | false_positive | risk_accepted | verified | failed
 };
 
 function pkgOf(f: any): string {
@@ -1294,6 +1294,13 @@ export default function FindingsPage() {
 
         {/* Findings table */}
         <Card>
+          {/* P2: a refresh that fails while rows are cached must say so —
+              otherwise stale data looks fresh. */}
+          {!loading && fetchError && findings.length > 0 && (
+            <div className="px-3 py-2 border-b border-[var(--border-default)] bg-warning/10 mono text-2xs text-text-secondary" role="status">
+              Refresh failed — showing cached rows: {fetchError}
+            </div>
+          )}
           <Card.Content className="p-0">
           {loading ? (
             <div className="p-4 space-y-2">{[...Array(5)].map((_, i) => <Skeleton key={i} className="h-4 w-full" />)}</div>

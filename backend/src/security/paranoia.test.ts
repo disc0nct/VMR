@@ -1,21 +1,23 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import crypto from 'node:crypto';
 import jwt from 'jsonwebtoken';
+import { testJwtSecret } from '../../tests/jwt-test-helper.js';
+import { getEnrollSecret } from '../lib/vault.js';
 
-const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min_for_local';
-const ENROLL_SECRET = process.env.ENROLL_TOKEN_SECRET || 'dev_enroll_secret_change_me_local_32';
+// P2: secrets come from the app's own sources (vault helpers) — never
+// per-file defaults that can disagree with the verifier on fresh checkouts.
+const JWT_SECRET = testJwtSecret();
+const ENROLL_SECRET = getEnrollSecret();
 
 describe('paranoia — security hardening', () => {
-  it('rate limiter blocks 101st request (simulated)', async () => {
-    // Simulate token bucket 100/60s
-    let count = 0;
-    const limit = 100;
-    const consume = () => {
-      count++;
-      return count <= limit;
-    };
-    for (let i = 0; i < 100; i++) expect(consume()).toBe(true);
-    expect(consume()).toBe(false); // 101st blocked
+  it('rate limiter blocks 101st request (real limiter, fresh user)', async () => {
+    const mod: any = await import('../middleware/rateLimit.js');
+    const sub = 'u_test_paranoia_' + Math.random().toString(36).slice(2, 8);
+    for (let i = 0; i < 100; i++) {
+      const blocked = await mod.isRateLimited({ headers: {}, ip: `10.9.9.${i % 250}`, user: { id: sub, sub } } as any);
+      expect(blocked).toBe(false);
+    }
+    expect(await mod.isRateLimited({ headers: {}, ip: '10.9.9.99', user: { id: sub, sub } } as any)).toBe(true);
   });
 
   it('audit chain tamper detected (hash mismatch)', () => {
@@ -53,11 +55,32 @@ describe('paranoia — security hardening', () => {
     expect(() => jwt.verify(expired, ENROLL_SECRET, { clockTimestamp: Math.floor(Date.now() / 1000) + 10 })).toThrow();
   });
 
-  it('allow-list bypass rejected', () => {
-    const allow = new Set(['patch_install','pkg_update','software_remove','service_disable','registry_set','firewall_rule','config_hardening','script_run_sandboxed']);
-    expect(allow.has('rm -rf /')).toBe(false);
-    expect(allow.has('script_run_sandboxed')).toBe(true);
-    expect(allow.has('patch_install; curl http://evil')).toBe(false);
+  it('action allow-list is enforced by the real create route', async () => {
+    // Behavioral (not a local Set copy): the zod action enum in the
+    // remediation create route rejects hostile actions with VALIDATION.
+    const { app } = await import('../main.js');
+    const request = (await import('supertest')).default;
+    const { prisma, isDbAvailable } = await import('../lib/prisma.js');
+    expect(await isDbAvailable(), 'test.db required').toBe(true);
+    const tenant: any = await prisma.tenant.findFirst({ where: { name: 'default' } });
+    const dev: any = await prisma.device.create({
+      data: { id: 'dev_paranoia_' + Math.random().toString(36).slice(2, 8), tenantId: tenant.id, hostname: 'paranoia', os: 'Linux', osVersion: '22.04', arch: 'x64', criticality: 1, group: 'default' } as any,
+    });
+    const op = `Bearer ${jwt.sign({ sub: 'paranoia-op', email: 'paranoia@test.local', role: 'Operator', tenantId: tenant.id }, JWT_SECRET, { expiresIn: '1h' })}`;
+    try {
+      for (const evil of ['rm -rf /', 'patch_install; curl http://evil']) {
+        const r = await request(app).post('/api/v1/remediations').set('Authorization', op)
+          .send({ deviceId: dev.id, action: evil, params: {} });
+        expect(r.status).toBe(400);
+      }
+      // A real action passes validation (404 device-miss proves the enum accepted it).
+      const ok = await request(app).post('/api/v1/remediations').set('Authorization', op)
+        .send({ deviceId: 'dev_no_such', action: 'pkg_update', params: { pkg: 'x', targetVersion: '2.0' } });
+      expect(ok.status).not.toBe(400);
+    } finally {
+      try { await prisma.remediationTask.deleteMany({ where: { deviceId: dev.id } }); } catch {}
+      try { await prisma.device.delete({ where: { id: dev.id } }); } catch {}
+    }
   });
 
   it('JWT tamper rejected', () => {
@@ -66,21 +89,25 @@ describe('paranoia — security hardening', () => {
     expect(() => jwt.verify(tampered, JWT_SECRET)).toThrow();
   });
 
-  it('HMAC webhook signature valid', () => {
-    const secret = 'test_secret';
+  it('HMAC webhook signature pins algorithm + key (fixed vector)', () => {
     const payload = JSON.stringify({ event: 'finding.created', data: { cve: 'CVE-2024-38193' } });
-    const sig = 'sha256=' + crypto.createHmac('sha256', secret).update(payload).digest('hex');
-    const recomputed = 'sha256=' + crypto.createHmac('sha256', secret).update(payload).digest('hex');
-    expect(sig).toBe(recomputed);
+    // Precomputed with the documented contract (HMAC-SHA256, sha256= prefix):
+    // a change of algorithm/encoding breaks this, a tautology would not.
+    expect('sha256=' + crypto.createHmac('sha256', 'test_secret').update(payload).digest('hex'))
+      .toBe('sha256=ee7ca1997143d72dddf7c28515f0d21c6c7832c040890214846c13abaf2887c7');
+    const sig = 'sha256=' + crypto.createHmac('sha256', 'test_secret').update(payload).digest('hex');
     const bad = 'sha256=' + crypto.createHmac('sha256', 'wrong').update(payload).digest('hex');
     expect(bad).not.toBe(sig);
   });
 
-  it('CPE version compare handles fixedVersion', () => {
-    const isVulnerable = (installed: string, fixed: string) => installed < fixed; // lexicographic for demo; prod uses semver
-    expect(isVulnerable('5.4.1', '5.4.5')).toBe(true);
-    expect(isVulnerable('5.4.5', '5.4.5')).toBe(false);
-    expect(isVulnerable('5.5.0', '5.4.5')).toBe(false);
+  it('version compare is dialect-aware (not lexicographic)', async () => {
+    const { compareVersions } = await import('../lib/version.js');
+    // Lexicographic would say 1.2.3 > 1.2.10 ('3' > '1') — real compare must not.
+    expect(compareVersions('1.2.3', '1.2.10', 'debian')).toBeLessThan(0);
+    expect(compareVersions('5.4.1', '5.4.5', 'debian')).toBeLessThan(0);
+    expect(compareVersions('5.5.0', '5.4.5', 'debian')).toBeGreaterThan(0);
+    // PEP440 prerelease orders below the final (dpkg would order rc1 above).
+    expect(compareVersions('1.0rc1', '1.0', 'pip')).toBeLessThan(0);
   });
 });
 

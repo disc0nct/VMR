@@ -28,10 +28,21 @@ export const HEARTBEAT_INTERVAL_MS = 30_000;
 export const OFFLINE_AFTER_MS = Math.min(600_000, Math.max(45_000, Number(process.env.VMR_LIVENESS_MS) || 90_000));
 
 const lastSeen = new Map<string, number>();
+// P2 cap: unknown device ids used to grow this map without bound (every
+// unauthenticated id that reached markAlive added an entry that sweepLiveness
+// iterated every 15s). Cap + stale-eviction below bound it; callers only
+// mark KNOWN devices now (markAlive moved past the 404s).
+const LAST_SEEN_CAP = 50000;
 
 /** Record a live contact from a device (any authenticated agent request). */
 export function markAlive(deviceId: string): void {
-  if (deviceId) lastSeen.set(deviceId, Date.now());
+  if (!deviceId) return;
+  if (!lastSeen.has(deviceId) && lastSeen.size >= LAST_SEEN_CAP) {
+    // Evict the oldest-inserted entry (Maps iterate insertion order).
+    const oldest = lastSeen.keys().next();
+    if (!oldest.done) lastSeen.delete(oldest.value);
+  }
+  lastSeen.set(deviceId, Date.now());
 }
 
 /** Socket-drop hook: the long-poll connection closed unexpectedly.
@@ -103,7 +114,10 @@ export async function sweepLiveness(): Promise<void> {
     // In-memory registry overrides: devices seen live this process but DB stale (race) → active
     const now = Date.now();
     const liveIds: string[] = [];
-    for (const [id, ts] of lastSeen.entries()) if (now - ts < OFFLINE_AFTER_MS) liveIds.push(id);
+    for (const [id, ts] of lastSeen.entries()) {
+      if (now - ts < OFFLINE_AFTER_MS) liveIds.push(id);
+      else lastSeen.delete(id); // stale entries are useless — evict so the map cannot grow stale
+    }
     if (liveIds.length > 0 && liveIds.length < 5000) {
       await prisma.agent.updateMany({ where: { deviceId: { in: liveIds }, status: 'offline' }, data: { status: 'active' } });
     }

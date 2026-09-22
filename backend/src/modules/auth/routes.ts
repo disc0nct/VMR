@@ -146,9 +146,18 @@ async function findUserReal(email: string) {
         // Check if configJson etc are strings (sqlite) — not needed for user, but ensure we return consistent shape
         return user;
       }
-      // DB reachable but user not found: fall through to fallback only when DB has no users yet (first boot).
+      // DB reachable but user not found: fall through to fallback ONLY on a
+      // fresh (zero-user) database (first boot). P3 fix: the old code served
+      // demo users for ANY unknown email, so a disabled/deleted account kept
+      // authenticating as its demo namesake whenever the names collided.
       // If fallback disabled (prod) → fail-closed null.
       if (!isFallbackEnabled()) return null;
+      try {
+        const userCount = await prisma.user.count();
+        if (userCount > 0) return null;
+      } catch {
+        return null;
+      }
       return getFallbackUsers().find(u => u.email === email) || null;
     } catch (e) {
       // DB available but query failed — FAIL-CLOSED: never downgrade to demo users on transient outage.
@@ -174,7 +183,14 @@ authRouter.post('/login', async (req, res) => {
     return res.status(429).json({ error: 'Too many login attempts - wait 5 minutes', retryAfterSeconds: secs });
   }
   const user: any = await findUserReal(email);
-  if (!user || !(await bcrypt.compare(password, user.passwordHash))) return res.status(401).json({ error: 'Invalid credentials', code: 'AUTH_REQUIRED' });
+  // P3: constant-time login path — the old `!user || !bcrypt.compare` skipped
+  // bcrypt for unknown emails, letting attackers enumerate accounts by timing.
+  // Unknown users compare against a fixed dummy hash (never stored anywhere,
+  // so it can never authenticate) and still fail below on !user.
+  const DUMMY_HASH = '$2a$10$qslP0lELJhanOcIFjjjEwed87.Vcq4MnJbGC3lXm30qT688EI2dP6';
+  let pwOk = false;
+  try { pwOk = await bcrypt.compare(password, user?.passwordHash || DUMMY_HASH); } catch { pwOk = false; }
+  if (!user || !pwOk) return res.status(401).json({ error: 'Invalid credentials', code: 'AUTH_REQUIRED' });
   // MFA check: if enabled, a valid TOTP code is mandatory
   if (user.mfaEnabled) {
     if (!totpCode) return res.status(401).json({ error: 'MFA required', code: 'AUTH_REQUIRED', mfaRequired: true });
@@ -419,10 +435,15 @@ async function enrollDevice(req: any, res: any) {
 
 authRouter.post('/enroll', enrollIpGuard, enrollDevice);
 
-// Also support GET for browser convenience (wazuh-like)
-authRouter.get('/enroll', async (req, res) => {
-  const token = req.query.token as string;
-  if (!token) return res.status(400).json({ error: 'token query required' });
+// P3: enroll-token VALIDATION lives here (POST body), not in a GET query.
+// The old GET /enroll?token= put a bearer-equivalent token (replayable for
+// 15 min to enroll rogue devices) into access logs, proxy logs and shell
+// history. No in-repo consumer used it. Browser/proxy caching refused too.
+authRouter.post('/enroll/validate', async (req, res) => {
+  const token = (req.body as any)?.token;
+  if (typeof token !== 'string' || !token) return res.status(400).json({ error: 'token required in request body' });
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Pragma', 'no-cache');
   try {
     const payload: any = jwt.verify(token, getEnrollSecret(), { algorithms: ['HS256'] });
     res.json({ valid: true, tenantId: payload.tenantId, expiresAt: new Date(payload.exp * 1000).toISOString() });

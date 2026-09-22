@@ -27,10 +27,11 @@ services:
     command: ["redis-server", "--appendonly", "yes"]
     volumes: [redisdata:/data]
 
-  # NATS JetStream: command-bus transport (Task 6 Phase A) — NATS-first with
-  # Redis/in-process fallback. Backend publishes to `commands.{deviceId}` only
-  # when NATS_URL is set (see backend environment below); otherwise delivery is
-  # exactly the pre-existing Redis pub/sub + file-journal path. Safe to omit.
+  # NATS JetStream (RESERVED, currently unused): the backend has no NATS
+  # client wired (the `nats` npm package is absent, so the command bus always
+  # resolves false and delivery stays on the pre-existing Redis pub/sub +
+  # file-journal path). The service is kept for a future Task-6 wiring; do
+  # not treat NATS_URL as a live path today. Safe to omit.
   nats:
     profiles: ["full"]
     image: nats:2.10-alpine
@@ -56,10 +57,9 @@ services:
     environment:
       DATABASE_URL: postgres://vmr:${POSTGRES_PASSWORD:-vmr_local_only}@postgres:5432/vmr
       REDIS_URL: redis://redis:6379
-      # Task 6 Phase A: NATS command bus. Unset/empty (default) keeps the
-      # Redis/in-process delivery path byte-identical. Set to nats://nats:4222
-      # (with `--profile full`) plus the optional `nats` npm package to publish
-      # server→agent commands to `commands.{deviceId}` first.
+      # NATS command bus (RESERVED, currently unused — see the nats service
+      # note above). Unset/empty (default); setting it changes nothing until
+      # a backend NATS client is wired.
       NATS_URL: ${NATS_URL:-}
       S3_ENDPOINT: http://minio:9000
       S3_ACCESS_KEY: ${MINIO_ROOT_USER:-vmr}

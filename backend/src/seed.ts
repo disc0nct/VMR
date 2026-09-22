@@ -135,7 +135,9 @@ async function seed() {
   // Demo findings for DEMO_SEED=1 lab hosts ONLY (and only if those demo devices
   // exist). Real fleets get findings exclusively from agent scans — never seeded.
   if (wantDemo) {
-    const { computeRiskScore, computeSlaDue } = await import('./lib/risk.js');
+    // P3: demo rows go through the canonical derivation too (findingRiskFor),
+    // not raw computeRiskScore — same EPSS/exposure defaults as every writer.
+    const { findingRiskFor } = await import('./lib/finding-risk.js');
     const deviceMap = new Map<string, string>();
     const allDevices: any[] = await prisma.device.findMany({ where: { tenantId: tenant.id } });
     for (const d of allDevices) deviceMap.set(d.hostname, d.id);
@@ -157,8 +159,7 @@ async function seed() {
       const existing = await prisma.finding.findFirst({ where: { deviceId, vulnerabilityId: vuln.id } });
       if (existing) continue;
       const device: any = allDevices.find(d => d.id === deviceId);
-      const risk = computeRiskScore({ cvss: vuln.cvss, isKev: vuln.kev, criticality: device?.criticality || 3 });
-      const slaDue = computeSlaDue(risk, vuln.kev, vuln.cvss);
+      const { riskScore: risk, slaDue } = findingRiskFor(vuln, device || { criticality: 3 });
       await prisma.finding.create({
         data: {
           tenantId: tenant.id,

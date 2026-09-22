@@ -36,15 +36,28 @@ describe("fetchApi cookie + 401 contract (finding 2)", () => {
       json: async () => ({ error: "unauthorized" }),
     }) as any));
     const assign = vi.fn();
+    const dispatchEvent = vi.fn();
+    const store: Record<string, string> = { vmr_token: "stale", vmr_user: "{}" };
     (globalThis as any).window = {
       __VMR_API_URL: "",
       location: { pathname: "/findings", search: "?kev=true", assign },
+      dispatchEvent,
+    };
+    (globalThis as any).localStorage = {
+      getItem: (k: string) => store[k] ?? null,
+      setItem: (k: string, v: string) => { store[k] = v; },
+      removeItem: (k: string) => { delete store[k]; },
     };
     const api = await import("./api");
     await expect(api.fetchApi("/findings")).rejects.toThrow();
     expect(assign).toHaveBeenCalledTimes(1);
     expect(String(assign.mock.calls[0][0])).toMatch(/^\/login\?next=/);
     expect(String(assign.mock.calls[0][0])).toContain(encodeURIComponent("/findings"));
+    // P2: the dead credential is dropped and listeners fire before redirect.
+    expect(store.vmr_token).toBeUndefined();
+    expect(store.vmr_user).toBeUndefined();
+    expect(dispatchEvent).toHaveBeenCalledTimes(1);
+    delete (globalThis as any).localStorage;
   });
 
   it("no page uses bare fetch for API data (fetchApi/fetchRaw only)", () => {

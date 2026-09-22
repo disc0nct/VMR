@@ -164,7 +164,10 @@ export async function triggerAwxJob(opts: TriggerAwxJobOpts): Promise<TriggerAwx
     return { stub: true, jobId, playbook, limit, ok: true, warning: 'AWX_URL not configured — agent push path used (awx-stub)' } as any;
   }
   const awxUrl = process.env.AWX_URL.replace(/\/+$/, "");
-  const templateId = opts.templateId ?? process.env.AWX_TEMPLATE_ID ?? process.env.AWX_JOB_TEMPLATE_ID ?? "1";
+  // P3: templateId rides into the URL path — whitelist digits so ../../
+  // cannot reach unintended AWX endpoints with the server's credentials.
+  const rawTemplateId = String(opts.templateId ?? process.env.AWX_TEMPLATE_ID ?? process.env.AWX_JOB_TEMPLATE_ID ?? "1");
+  const templateId = /^\d+$/.test(rawTemplateId) ? rawTemplateId : "1";
   const token = process.env.AWX_TOKEN || process.env.AWX_API_TOKEN || "";
   const endpoint = `${awxUrl}/api/v2/job_templates/${templateId}/launch/`;
   const headers: Record<string, string> = {

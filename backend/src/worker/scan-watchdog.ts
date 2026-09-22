@@ -18,8 +18,23 @@ export const OFFLINE_ALERT_COOLDOWN_MS = 6 * 60 * 60 * 1000;
 
 const lastOfflineAlertAt = new Map<string, number>();
 
+// P2: overlap guard. A slow tick (large stuck set, slow audit/dispatch)
+// re-entered here double-failed scans with double scan.failed audits +
+// webhook dispatches (same guard family as task-timeouts/auto-dispatch).
+let watchdogRunning = false;
+
 export async function sweepScanWatchdog(now: number = Date.now()): Promise<{ scansFailed: number; offlineAlerts: number }> {
   const out = { scansFailed: 0, offlineAlerts: 0 };
+  if (watchdogRunning) return out;
+  watchdogRunning = true;
+  try {
+    return await sweepScanWatchdogInner(now, out);
+  } finally {
+    watchdogRunning = false;
+  }
+}
+
+async function sweepScanWatchdogInner(now: number, out: { scansFailed: number; offlineAlerts: number }): Promise<{ scansFailed: number; offlineAlerts: number }> {
   if (!(await isDbAvailable())) return out;
   const auditMod: any = await import('../modules/audit/routes.js').catch(() => ({}));
   const dispatcher: any = await import('../modules/integration/dispatcher.js').catch(() => ({}));
@@ -35,14 +50,20 @@ export async function sweepScanWatchdog(now: number = Date.now()): Promise<{ sca
       // silently stops failing anything (found live 2026-09-17: scansFailed
       // was permanently 0). Plain lt filter only.
       where: { status: { in: ['requested', 'running'] }, startedAt: { lt: cutoff } },
+      // P2: deterministic order (startedAt, id) — uncapped takes without
+      // orderBy page nondeterministically and can starve rows.
+      orderBy: [{ startedAt: 'asc' }, { id: 'asc' }],
       take: 100,
       select: { id: true, deviceId: true, status: true, startedAt: true },
     });
     for (const sc of stuck) {
-      await prisma.scan.update({
-        where: { id: sc.id },
+      // Conditional fail: an agent ingest completing this scan concurrently
+      // must win — never flip a completed/failed row back to failed.
+      const r = await prisma.scan.updateMany({
+        where: { id: sc.id, status: { in: ['requested', 'running'] } },
         data: { status: 'failed', finishedAt: new Date(), reportHash: null } as any,
-      });
+      }).catch(() => ({ count: 0 }));
+      if (r.count !== 1) continue;
       out.scansFailed++;
       try {
         if (auditMod.appendAudit) await auditMod.appendAudit({ action: 'scan.failed', targetType: 'scan', targetId: sc.id, afterJson: { deviceId: sc.deviceId, reason: 'agent did not return inventory within budget', startedAt: sc.startedAt } });
@@ -59,6 +80,7 @@ export async function sweepScanWatchdog(now: number = Date.now()): Promise<{ sca
       // null-equality arm (it would void the whole silent-host sweep the same
       // way). Behavioral contract is the age cutoff (test-pinned).
       where: { lastHeartbeat: { lt: silentAfter } },
+      orderBy: [{ lastHeartbeat: 'asc' }, { deviceId: 'asc' }],
       take: 200,
       select: { deviceId: true, lastHeartbeat: true },
     });

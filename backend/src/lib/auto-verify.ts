@@ -10,7 +10,7 @@ import { isSqliteUrl } from './db.js';
 import { FINDING_OPERATOR_CLOSED } from './statuses.js';
 import { isVersionLess, compareVersions, dialectForVendor } from './version.js';
 import type { VersionDialect } from './version.js';
-import { deriveFindingPackage } from './finding-package.js';
+import { deriveFindingPackage, deriveSoftwareName } from './finding-package.js';
 
 function parseJsonField(v: any): any {
   if (v == null) return null;
@@ -240,7 +240,8 @@ export async function verifyTaskSemantics(task: any): Promise<VerifyOutcome> {
   const pkgName: string = parsedParams.pkg || parsedParams.name || '';
   const evJson = parseJsonField(finding.evidenceJson) || {};
   // Canonical derivation incl. OS/EOL labels + priorEvidence (see lib/finding-package).
-  const evName: string = evJson.software?.name || evJson.pkg || evJson.package || deriveFindingPackage(evJson);
+  // Narrow software name for the row lookup below (OS labels are not rows).
+  const evName: string = deriveSoftwareName(evJson);
 
   // KB patch_install tasks MUST take the device-evidence path below — the
   // software-absence logic further down is what produced false "Verified"
@@ -284,8 +285,8 @@ export async function verifyTaskSemantics(task: any): Promise<VerifyOutcome> {
     sw = await pickSoftwareRow(task.deviceId, wanted);
   }
   // Software-row lookups only want a REAL software name; OS/EOL labels are not
-  // software rows, so use the narrow chain here and let derive cover the rest.
-  const evidenceSoftwareName: string | null = evJson.software?.name || evJson.pkg || evJson.package || evJson.softwareName || evJson.priorEvidence?.software?.name || evJson.priorEvidence?.pkg || null;
+  // software rows — the narrow canonical helper covers the lookup chain.
+  const evidenceSoftwareName: string | null = deriveSoftwareName(evJson) || null;
 
   if (!sw) {
     // Hardened: absence alone never verifies (see evaluateAbsenceVerification

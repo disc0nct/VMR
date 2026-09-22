@@ -1,7 +1,6 @@
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import { isDbAvailable, prisma } from '../../lib/prisma.js';
-import { computeRiskScore, computeSlaDue } from '../../lib/risk.js';
 import { epssToExploitScore } from './epss.js';
 // EPSS -> exploitMaturity (0-10 scale): null/unknown stays undefined so
 // scoring falls back to the KEV/hasExploit defaults (no regression).
@@ -212,16 +211,21 @@ export async function ingestBundle(bundle: Buffer, filename: string, signatureB6
       }
       upserted++;
     }
-    // recompute in-memory findings
+    // recompute in-memory findings — through the CANONICAL derivation (P3:
+    // raw computeRiskScore({criticality:3}) dropped EPSS/exposure defaults
+    // and drifted vs finding-risk.ts). Same guards as the DB path (skip
+    // pinned detectors + non-recomputable statuses); the stub device keeps
+    // the old criticality-3 default via findingRiskFor's own fallback.
     let recomputed = 0;
     const findings: any[] = vulnMod.findings;
+    const { findingRiskFor: riskFor, isDetectorVuln, RISK_RECOMPUTABLE_STATUSES } = await import('../../lib/finding-risk.js');
     for (const f of findings) {
       const vuln = vulns.find((x: any) => x.id === f.vulnerabilityId || x.cveId === f.vulnerability?.cveId) || f.vulnerability;
-      if (!vuln) continue;
-      const deviceCriticality = 3; // fallback
-      const risk = computeRiskScore({ cvss: vuln.cvss, isKev: vuln.kev, criticality: deviceCriticality });
+      if (!vuln || isDetectorVuln(vuln)) continue;
+      if (!RISK_RECOMPUTABLE_STATUSES.includes(String(f.status))) continue;
+      const { riskScore: risk, slaDue } = riskFor(vuln, (f as any).device || { criticality: 3 });
       f.riskScore = risk;
-      f.slaDue = computeSlaDue(risk, vuln.kev, vuln.cvss).toISOString();
+      f.slaDue = slaDue instanceof Date ? slaDue.toISOString() : String(slaDue);
       f.vulnerability = vuln;
       recomputed++;
     }

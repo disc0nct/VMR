@@ -23,7 +23,11 @@ export function invalidateTenantCache(key?: string): void {
 }
 
 /** Resolve the CURRENT request's tenant id: JWT tenantId (id or legacy name)
- *  first, then the 'default' tenant (single-tenant deployments). null = unresolved. */
+ *  first, then the 'default' tenant (single-tenant deployments). null = unresolved.
+ *  P3: the default fallback applies ONLY to empty claims and the legacy
+ *  't_default' sentinel — a garbage/non-existent claim resolves to null (fail
+ *  closed) instead of silently degrading to the default tenant. Strict device
+ *  paths should prefer resolveJwtTenantStrict below. */
 export async function currentTenantId(req: any): Promise<string | null> {
   const claimed = String(req?.user?.tenantId || '').trim();
   const key = claimed || '__default__';
@@ -31,11 +35,10 @@ export async function currentTenantId(req: any): Promise<string | null> {
   if (hit && Date.now() - hit.at < CACHE_TTL_MS) return hit.id;
   let id: string | null = null;
   try {
-    if (claimed) {
+    if (claimed && claimed !== 't_default') {
       const t: any = await prisma.tenant.findFirst({ where: { OR: [{ id: claimed }, { name: claimed }] }, select: { id: true } });
       id = t?.id || null;
-    }
-    if (!id) {
+    } else {
       const dflt: any = await prisma.tenant.findFirst({ where: { name: 'default' }, select: { id: true } });
       id = dflt?.id || null;
     }

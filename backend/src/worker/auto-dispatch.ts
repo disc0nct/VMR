@@ -120,14 +120,18 @@ export async function autoDispatchScheduled(now: number = Date.now()): Promise<A
     // Unexpected 4xx (e.g. VALIDATION on bad params) can never succeed on
     // retry — fail it once with an audit instead of leaving a silent eternal
     // 'scheduled' row that neither the digest nor the watchdog surfaces.
+    // P2: conditional on still-scheduled — a concurrent manual dispatch could
+    // have moved the row to dispatched/executing in between, and this blind
+    // write would stomp live work to failed (the core itself uses CAS).
     if (r.status >= 400 && r.status < 500) {
-      await prisma.remediationTask.update({
-        where: { id: t.id },
+      const failed = await prisma.remediationTask.updateMany({
+        where: { id: t.id, status: 'scheduled' },
         data: {
           status: 'failed',
           resultJson: (isSqliteUrl() ? JSON.stringify({ ...(typeof prior === 'object' ? prior : {}), errorCode: code || 'VALIDATION', errorDetail: String(r.body?.error || 'auto-dispatch refused').slice(0, 300), failedAt: new Date(now).toISOString() }) : { ...(typeof prior === 'object' ? prior : {}), errorCode: code || 'VALIDATION', errorDetail: String(r.body?.error || 'auto-dispatch refused').slice(0, 300), failedAt: new Date(now).toISOString() }) as any,
         },
-      }).catch(() => {});
+      }).catch(() => ({ count: 0 }));
+      if (failed.count !== 1) { out.blocked++; continue; } // lost the race — row moved on, leave it alone
       await appendAuditSafe({ action: 'remediation.auto_dispatch_failed', targetType: 'remediation', targetId: t.id, afterJson: { deviceId: t.deviceId, action: t.action, code, status: r.status, note: 'unexpected 4xx from dispatch core — task failed permanently (not retryable)' } });
       out.failedTerminal++;
       continue;
@@ -301,22 +305,32 @@ export async function reconcileOrphanPromotions(): Promise<{ demoted: number }> 
   const out = { demoted: 0 };
   if (!(await isDbAvailable())) return out;
   const { openTaskStatuses } = await import('../modules/remediation/breaker.js');
-  let promoted: any[] = [];
-  try {
-    promoted = await prisma.finding.findMany({
-      where: { status: { in: ['remediation_approved', 'in_progress'] } },
-      select: { id: true, deviceId: true },
-      take: 500,
-    });
-  } catch { return out; }
-  for (const f of promoted) {
+  // P2: keyset-page the whole promoted set — the old single take:500 left
+  // every orphan past row 500 promoted forever. Deletes only touch visited
+  // rows (demote), so paging while mutating is safe.
+  let lastId = '';
+  for (;;) {
+    let promoted: any[] = [];
     try {
-      const live = await prisma.remediationTask.count({ where: { findingId: f.id, status: { in: openTaskStatuses() } } });
-      if (live === 0) {
-        await prisma.finding.update({ where: { id: f.id }, data: { status: 'failed' } as any }).catch(() => {});
-        out.demoted++;
-      }
-    } catch { /* per-row failsafe */ }
+      promoted = await prisma.finding.findMany({
+        where: { status: { in: ['remediation_approved', 'in_progress'] }, ...(lastId ? { id: { gt: lastId } } : {}) },
+        select: { id: true, deviceId: true },
+        orderBy: { id: 'asc' },
+        take: 500,
+      });
+    } catch { return out; }
+    if (!promoted.length) break;
+    for (const f of promoted) {
+      try {
+        const live = await prisma.remediationTask.count({ where: { findingId: f.id, status: { in: openTaskStatuses() } } });
+        if (live === 0) {
+          await prisma.finding.update({ where: { id: f.id }, data: { status: 'failed' } as any }).catch(() => {});
+          out.demoted++;
+        }
+      } catch { /* per-row failsafe */ }
+      lastId = String((f as any)?.id || lastId);
+    }
+    if (promoted.length < 500) break;
   }
   if (out.demoted) {
     try {

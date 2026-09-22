@@ -554,6 +554,11 @@ agentRouter.get('/msu/:kb', (req, res) => {
     const known = Object.keys(catalog).map((k) => `KB${k}`);
     return res.status(404).json({ error: `KB ${kb} not in catalog`, known });
   }
+  // P3: bare-filename guard — a poisoned catalog entry must not escape MSU_DIR
+  // (same check as the posture/managers/packages siblings).
+  if (entry.file !== path.basename(entry.file)) {
+    return res.status(400).json({ error: 'Catalog entry filename invalid', code: 'VALIDATION' });
+  }
   const file = path.join(MSU_DIR, entry.file);
   if (!fs.existsSync(file)) {
     return res.status(404).json({ error: `KB ${kb} catalogued but not cached on disk: ${entry.file}` });

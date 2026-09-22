@@ -70,4 +70,9 @@ export async function ensureCommandBus(): Promise<boolean> {
 
 // Self-schedule on import (worker pattern): best-effort bootstrap only.
 // No NATS → resolves false immediately; failures never reach the event loop.
-void ensureCommandBus().catch(() => {});
+// P2: skipped under NODE_ENV=test like the other 11 workers — otherwise
+// every test process logs a NATS warn and every dispatch does a failed
+// probe (latched), masking genuine failures in logs.
+if (process.env.NODE_ENV !== 'test') {
+  void ensureCommandBus().catch(() => {});
+}

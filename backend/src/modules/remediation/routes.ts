@@ -10,7 +10,7 @@ import type { FetchImpl } from '../../lib/offline-pkg-sources.js';
 import { hashPayloadShort } from '../../lib/hash.js';
 import { isVersionLess, compareVersions, dialectForVendor } from '../../lib/version.js';
 import { pickSoftwareRow, evaluateAbsenceVerification, isLifecycleDetectorFinding, stdoutAssertsFixedVersion, dialectForAbsenceEvidence } from '../../lib/auto-verify.js';
-import { deriveFindingPackage } from '../../lib/finding-package.js';
+import { deriveFindingPackage, deriveSoftwareName } from '../../lib/finding-package.js';
 import { taskIndexFields, isKernelPinnedPkg } from '../../lib/finding-index.js';
 import { policyScoped, policiesScoped, policiesForTenant } from '../../lib/policy.js';
 import { FINDING_OPERATOR_CLOSED, FINDING_VERIFIED } from '../../lib/statuses.js';
@@ -353,6 +353,11 @@ export async function taskTenantAllowed(task: { tenantId?: string; deviceId?: st
     return !!task.deviceId && String(task.deviceId) === String(authDeviceId);
   }
   if (user?.role === 'SuperAdmin') return true;
+  // Fail-open ONLY for userless callers (worker/in-process synthetic reqs
+  // carry neither user nor device — pinned by tenant-isolation.test.ts).
+  // Unreachable via HTTP: the global gate 401s before any route runs, so all
+  // route cores always pass a verified user. Do NOT flip to default-deny
+  // without auditing every in-process caller first.
   if (!user) return true;
   const tenantId = await currentTenantId({ user } as any);
   if (!tenantId) return false;
@@ -1845,8 +1850,12 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
       const winCfg = (policies.find((p: any) => p.id === (win.windowId || '') )?.configJson) || {};
       const maxAuto = Number(winCfg.maxAutoTasks);
       if (win.allowed && win.windowId && win.windowId !== 'no_window_policy' && Number.isFinite(maxAuto) && maxAuto > 0) {
+        // P2: verify_failed consumed the window (a post-window success) but
+        // was never counted — the cap fired late and over-dispatched in
+        // window. rolled_back is a deliberate operator undo (counts); a
+        // rejected/cancelled task never executed (correctly excluded).
         const inWindowCount = await prisma.remediationTask.count({
-          where: { windowId: win.windowId, status: { in: ['dispatched', 'executing', 'success', 'verified', 'failed'] } },
+          where: { windowId: win.windowId, status: { in: ['dispatched', 'executing', 'success', 'verified', 'failed', 'verify_failed', 'rolled_back'] } },
         });
         const { blastRadiusExceeded } = await import('../policy/freeze.js');
         if (blastRadiusExceeded(inWindowCount, maxAuto)) {
@@ -2296,7 +2305,7 @@ remediationRouter.post('/:id/rollback', async (req, res) => {
   if (!(await assertTaskInTenant(task, req, res))) return;
   // verified tasks are also rollbackable: the remediation succeeded and was proven,
   // but a rollback (revert to preState) remains a valid compensating action post-verification
-  if (!['success','failed','dispatched','executing','verified'].includes(task.status)) {
+  if (!['success','failed','dispatched','executing','verified','verify_failed'].includes(task.status)) {
     return res.status(409).json({ error: `Cannot rollback from ${task.status}`, code: 'CONFLICT' });
   }
   const parsedRollback: any = parseJsonField(task.rollbackJson);
@@ -2322,7 +2331,9 @@ remediationRouter.post('/:id/rollback', async (req, res) => {
   // allow-list the guard checked above. Cancel covers dispatched/executing too,
   // so a concurrent cancel winning between the guard read and this write must
   // NOT be resurrected to rolled_back with a fresh inverse task dispatched.
-  const ROLLBACK_FROM = ['success','failed','dispatched','executing','verified'];
+  // P2: verify_failed is rollbackable (retry allows it — a success-but-
+  // unverifiable task had a retry door but no rollback door).
+  const ROLLBACK_FROM = ['success','failed','dispatched','executing','verified','verify_failed'];
   let updated: any = null;
   if (where === 'db' && await isDbAvailable()) {
     try {
@@ -2636,11 +2647,11 @@ remediationRouter.post('/:id/verify', async (req, res) => {
       // No pkg hint — try to infer from finding evidence (canonical derivation
       // incl. priorEvidence of resolved rows; lib/finding-package).
       const evJson = parseJsonField(finding.evidenceJson) || {};
-      const evName = evJson.software?.name || evJson.pkg || evJson.package || deriveFindingPackage(evJson);
+      const evName = deriveFindingPackage(evJson);
       if (evName) sw = await pickSoftwareRow(task.deviceId, evName);
     }
     const evidenceJson = parseJsonField(finding.evidenceJson) || {};
-    const evidenceSoftwareName: string | null = evidenceJson.software?.name || evidenceJson.pkg || evidenceJson.package || evidenceJson.softwareName || evidenceJson.priorEvidence?.software?.name || evidenceJson.priorEvidence?.pkg || null;
+    const evidenceSoftwareName: string | null = deriveSoftwareName(evidenceJson) || null;
 
     if (!sw) {
       // Software not found → verified_fixed only if evidenceJson.software.name removed (F08 spec)

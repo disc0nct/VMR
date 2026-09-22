@@ -79,6 +79,12 @@ function bounceToLoginOn401(status: number) {
   try {
     const loc = window.location;
     if (loc.pathname.startsWith("/login")) return;
+    // P2: drop the dead credential first — otherwise the stale Bearer keeps
+    // riding on the login page's own probes and background fetches until its
+    // /auth/me validation converges, and auth listeners never fire.
+    // Each step is independently guarded (test stubs may omit dispatchEvent).
+    try { localStorage.removeItem("vmr_token"); localStorage.removeItem("vmr_user"); } catch {}
+    try { notifyAuthChange(); } catch {}
     loc.assign(`/login?next=${encodeURIComponent(loc.pathname + loc.search)}`);
   } catch { /* non-browser stub */ }
 }

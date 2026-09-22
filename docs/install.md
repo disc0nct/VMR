@@ -138,7 +138,7 @@ npx playwright test frontend/tests/e2e.spec.ts
 npm run build
 ```
 
-Note: lancer vitest avec `--runInBand` (séquentiel) — les workers parallèles partagent `backend/prisma/dev.db` et polluent la hash-chain d'audit.
+Note: lancer vitest avec `--fileParallelism false` (vitest flag, not jest `--runInBand`) (séquentiel) — les workers parallèles partagent `backend/prisma/test.db` et polluent la hash-chain d'audit.
 
 **Matrice T01–T10 (§23) implémentée dans `backend/tests/e2e/t01-t10.e2e.test.ts` unique:**
 

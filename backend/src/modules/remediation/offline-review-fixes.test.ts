@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterEach, afterAll } from 'vitest';
 import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import { app } from '../../main.js';
@@ -30,11 +30,18 @@ const sa = () => `Bearer ${jwt.sign({ sub: 'test-offsa-' + uid(), email: 'offsa@
 // dotenv (via main.js) may load SERVER_URL from backend/.env — override to
 // BUNDLE_ORIGIN for this file so create/schedule origin checks are hermetic.
 const BUNDLE_ORIGIN = 'http://127.0.0.1:3001';
-const _prevPublicUrl = process.env.VMR_PUBLIC_URL;
-const _prevServerUrl = process.env.SERVER_URL;
-process.env.VMR_PUBLIC_URL = BUNDLE_ORIGIN;
-process.env.SERVER_URL = BUNDLE_ORIGIN;
 const QS = `?serverUrl=${encodeURIComponent(BUNDLE_ORIGIN)}`;
+// P2: env pins live in beforeAll (not module scope) — under
+// fileParallelism:false all files share process.env, so a module-scope pin
+// leaks into every file running after this import until afterAll.
+let _prevPublicUrl: string | undefined;
+let _prevServerUrl: string | undefined;
+beforeAll(() => {
+  _prevPublicUrl = process.env.VMR_PUBLIC_URL;
+  _prevServerUrl = process.env.SERVER_URL;
+  process.env.VMR_PUBLIC_URL = BUNDLE_ORIGIN;
+  process.env.SERVER_URL = BUNDLE_ORIGIN;
+});
 const shaFor = (ch: string) => ch.repeat(64);
 const bundleParams = (sha: string, extra: any = {}) => ({
   pkg: 'offpkg' + uid().toLowerCase(),

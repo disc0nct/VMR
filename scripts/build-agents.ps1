@@ -85,7 +85,10 @@ try {
   Remove-Item -Recurse -Force $win7Dir -ErrorAction SilentlyContinue
   New-Item -ItemType Directory -Path $win7Dir -Force | Out-Null
   Copy-Item (Join-Path $srcDir "*.go") $win7Dir
-  Set-Content (Join-Path $win7Dir "go.mod") "module vmr-agent`n`ngo 1.20`n`nrequire golang.org/x/sys v0.17.0"
+  # P3: explicit ASCII encoding — PS 5.1 Set-Content default encoding is
+  # host-dependent; go.mod must stay byte-deterministic (run-windows.ps1
+  # already uses -Encoding ASCII for the same reason).
+  Set-Content (Join-Path $win7Dir "go.mod") "module vmr-agent`n`ngo 1.20`n`nrequire golang.org/x/sys v0.17.0" -Encoding Ascii
   Push-Location $win7Dir
   try {
     & $win7Go mod tidy 2>&1 | Select-Object -First 3 | ForEach-Object { Write-Host "  $_" }

@@ -7,6 +7,13 @@ import { defineConfig } from "vitest/config";
 // running server uses. See tests/global-setup-isolated-db.mjs.
 // fileParallelism stays false: parallel workers fork the audit hash-chain
 // (two processes appending with the same prevHash) — sequential by design.
+// ORDERING CONTRACT (P2 doc): test.db is copied ONCE per run, not per file —
+// isolation between files rests on manual deleteMany cleanups + uid()-prefixed
+// fixtures (ttr-*, tiso-*, tev-*, dev_cancel_*, CVE-2099-*) plus reset.test.ts's
+// snapshot/restore. Files run sequentially in discovery order; a crashed file
+// (or cwd bug) can leave fixtures for later files, so keep the uid-prefix
+// discipline and never assert on table-wide counts without scoping to your
+// own fixtures.
 export default defineConfig({
   test: {
     fileParallelism: false,

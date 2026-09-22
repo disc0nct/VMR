@@ -334,6 +334,11 @@ let ingestConcurrency = 1;
 // interleave. Claim check+set runs synchronously (no await between), so a
 // same-tick batch mate and a later overlapping tick both see the claim.
 // Key falls back to jobId when deviceId is empty (never stall a job).
+// P3 note: in-process only — two backend processes can both hold claims for
+// different jobs of one device. Cross-process safety then rests on the
+// downstream idempotency (Finding @@unique(device,vuln) + P2002 fallbacks +
+// dispatch CAS), which hold; a distributed lock is the only complete fix
+// and is out of scope for the single-process on-prem deployment.
 const ingestInFlightDevices = new Set<string>();
 export function tryClaimIngestDevice(deviceId: string): boolean {
   const key = deviceId || '';
