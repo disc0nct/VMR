@@ -80,8 +80,25 @@ export function prevCronOccurrence(cron: string, timezone: string, now: Date): D
 
 export interface ScanSchedOutcome { policies: number; requested: number; skippedInflight: number; scopeNote?: string }
 
+// L3: overlap guard. The tick fires every 5 min but a large-fleet sweep
+// (per-device count + last-scan read + create + audit) can run longer —
+// without this, two overlapping ticks both observe inflight==0 and insert
+// duplicate `requested` rows per device (same pattern as task-timeouts and
+// auto-dispatch re-entrant-tick guards).
+let schedRunning = false;
+
 export async function scheduleScansByPolicy(now: Date = new Date()): Promise<ScanSchedOutcome> {
   const out: ScanSchedOutcome = { policies: 0, requested: 0, skippedInflight: 0, scopeNote: 'scan_freq policies are per-tenant (override); platform-default scan_frequency_hours covers `default` tenant only' };
+  if (schedRunning) return out; // overlapping tick: the in-flight sweep owns the queue
+  schedRunning = true;
+  try {
+    return await scheduleScansByPolicyInner(now, out);
+  } finally {
+    schedRunning = false;
+  }
+}
+
+async function scheduleScansByPolicyInner(now: Date, out: ScanSchedOutcome): Promise<ScanSchedOutcome> {
   const policyCovered = new Set<string>();
   if (!(await isDbAvailable())) return out;
   let pols: any[] = [];

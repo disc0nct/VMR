@@ -3,8 +3,11 @@ import pino from 'pino';
 
 const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
 
-// In-memory webhook store mirror (shared with routes)
-export interface Webhook { id: string; url: string; event: string; enabled: boolean; secret?: string; }
+// In-memory webhook store mirror (shared with routes). tenantId is stamped
+// at registration (S1 fix): a tenant-owned webhook fires ONLY for that
+// tenant's events; webhooks without tenantId are global (seeded demo stubs +
+// SuperAdmin-registered) and match everything (backward compatible).
+export interface Webhook { id: string; url: string; event: string; enabled: boolean; secret?: string; tenantId?: string; }
 
 let dispatchedCount = 0;
 
@@ -19,6 +22,7 @@ export interface DispatchLogEntry {
   ok: boolean;
   latencyMs: number;
   cef?: string;
+  tenantId?: string;
 }
 
 export const dispatchLog: DispatchLogEntry[] = [];
@@ -69,8 +73,14 @@ export function formatAsCEF(event: string, data: any): string {
   return `CEF:0|${vendor}|${product}|${version}|${esc(sigId)}|${esc(name)}|${severity}|${extensions}`;
 }
 
-export function getDispatchLogs(limit = 5): DispatchLogEntry[] {
-  return dispatchLog.slice(0, limit);
+export function getDispatchLogs(limit = 5, tenantId?: string | null): DispatchLogEntry[] {
+  // S1: tenant-scoped log reads. undefined = SuperAdmin/platform (all);
+  // a concrete tenant (or null/unresolved) sees untagged fleet entries plus
+  // its own — never another tenant's deliveries.
+  if (tenantId === undefined) return dispatchLog.slice(0, limit);
+  return dispatchLog
+    .filter((e) => !e.tenantId || (tenantId !== null && String(e.tenantId) === String(tenantId)))
+    .slice(0, limit);
 }
 
 /**
@@ -119,6 +129,18 @@ export async function dispatch(eventOrOpts: any, data?: any, opts?: any): Promis
   if (!format && opts?.headers?.['X-VMR-Format']) format = opts.headers['X-VMR-Format'];
   if (!format && headers?.['X-VMR-Format']) format = headers['X-VMR-Format'];
 
+  // S1: event tenancy. Derived from the payload's tenant carriers (tasks,
+  // findings, devices all carry tenantId) or an explicit opts/object tenantId.
+  // Tenant-owned webhooks below fire ONLY for their tenant's events; fleet
+  // events with no tenant reach global (unowned) webhooks only.
+  const eventTenant: string | null = (() => {
+    const t = (opts as any)?.tenantId ?? (eventOrOpts as any)?.tenantId
+      ?? (payloadData as any)?.task?.tenantId ?? (payloadData as any)?.tenantId
+      ?? (payloadData as any)?.finding?.tenantId ?? (payloadData as any)?.device?.tenantId
+      ?? (payloadData as any)?.finding?.device?.tenantId;
+    return typeof t === 'string' && t.trim() ? t.trim() : null;
+  })();
+
   const isCef = !!(format && String(format).toUpperCase() === "CEF");
   let cef: string | undefined;
   if (isCef) {
@@ -137,10 +159,12 @@ export async function dispatch(eventOrOpts: any, data?: any, opts?: any): Promis
     webhooks = mod.webhooks || [];
   } catch {}
 
-  // Matching: event exact, *, or prefix wildcard
+  // Matching: event exact, *, or prefix wildcard — PLUS tenancy (S1): a
+  // tenant-owned webhook fires only for its own tenant's events. Global
+  // (unowned) webhooks match everything, preserving seeded-demo behavior.
   let matching: Webhook[] = [];
   try {
-    matching = webhooks.filter((w) => w.enabled && (w.event === event || w.event === '*' || (typeof w.event === 'string' && w.event.endsWith('*') && event.startsWith(w.event.replace('*', ''))) || (typeof w.event === 'string' && w.event.includes('*') && event.startsWith(w.event.replace('*', '')))));
+    matching = webhooks.filter((w) => w.enabled && (w.event === event || w.event === '*' || (typeof w.event === 'string' && w.event.endsWith('*') && event.startsWith(w.event.replace('*', ''))) || (typeof w.event === 'string' && w.event.includes('*') && event.startsWith(w.event.replace('*', '')))) && (!w.tenantId || (eventTenant !== null && String(w.tenantId) === eventTenant)));
   } catch {
     matching = [];
   }
@@ -177,6 +201,7 @@ export async function dispatch(eventOrOpts: any, data?: any, opts?: any): Promis
         ok: true,
         latencyMs: 1,
         cef,
+        tenantId: eventTenant ?? undefined,
       };
       pushLog(entry);
       logger.info({ event, format: 'CEF' }, 'CEF dispatched (no webhook, synthetic siem)');
@@ -235,7 +260,7 @@ export async function dispatch(eventOrOpts: any, data?: any, opts?: any): Promis
         const body = 'refused: webhook url resolves to a private/loopback/link-local target';
         results.push({ webhookId: wh.id, status: 0, ok: false, body, error: true });
         logger.warn({ event, webhook: wh.id }, 'webhook skipped: stored url resolves private (dispatch re-guard)');
-        pushLog({ id: wh.id + '_' + Date.now().toString(36), event, timestamp, provider: 'webhook', url: wh.url, status: 0, ok: false, latencyMs: Date.now() - started });
+        pushLog({ id: wh.id + '_' + Date.now().toString(36), event, timestamp, provider: 'webhook', url: wh.url, status: 0, ok: false, latencyMs: Date.now() - started, tenantId: eventTenant ?? undefined });
         continue;
       }
     }
@@ -253,6 +278,7 @@ export async function dispatch(eventOrOpts: any, data?: any, opts?: any): Promis
         status: 200,
         ok: true,
         latencyMs: Date.now() - started,
+        tenantId: eventTenant ?? undefined,
         ...(isCef ? { cef } : {}),
       });
       // dispatchedCount incremented via pushLog
@@ -289,6 +315,7 @@ export async function dispatch(eventOrOpts: any, data?: any, opts?: any): Promis
         status: res.status,
         ok: !!res.ok,
         latencyMs: Date.now() - started,
+        tenantId: eventTenant ?? undefined,
         ...(isCef ? { cef } : {}),
       });
     } catch (e: any) {
@@ -304,6 +331,7 @@ export async function dispatch(eventOrOpts: any, data?: any, opts?: any): Promis
         status: 0,
         ok: false,
         latencyMs: Date.now() - started,
+        tenantId: eventTenant ?? undefined,
         ...(isCef ? { cef } : {}),
       });
     }

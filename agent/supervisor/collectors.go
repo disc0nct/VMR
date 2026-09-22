@@ -145,7 +145,7 @@ func osBuild() string {
 		if data, err := os.ReadFile("/etc/os-release"); err == nil {
 			vid = parseOsReleaseField(string(data), "VERSION_ID")
 		}
-		if out, err := exec.Command("uname", "-r").Output(); err == nil {
+		if out, err := runQuery("uname", "-r"); err == nil {
 			kernel = strings.TrimSpace(string(out))
 		}
 		switch {
@@ -400,7 +400,7 @@ func pacmanPackages() []map[string]string {
 	if _, err := exec.LookPath("pacman"); err != nil {
 		return nil
 	}
-	out, err := exec.Command("pacman", "-Q").Output()
+	out, err := runQuery("pacman", "-Q")
 	if err != nil {
 		return nil
 	}
@@ -431,7 +431,7 @@ func apkPackages() []map[string]string {
 	if _, err := exec.LookPath("apk"); err != nil {
 		return nil
 	}
-	out, err := exec.Command("apk", "info", "-v").Output()
+	out, err := runQuery("apk", "info", "-v")
 	if err != nil {
 		return nil
 	}
@@ -445,7 +445,7 @@ func linuxPackages() []map[string]string {
 		pkgs = append(pkgs, parseDpkgStatus(string(data))...)
 	} else {
 		// RHEL/CentOS: rpm -qa (only when dpkg status is absent)
-		out, err := exec.Command("rpm", "-qa", "--queryformat", "%{NAME}\t%{VERSION}\n").Output()
+		out, err := runQuery("rpm", "-qa", "--queryformat", "%{NAME}\t%{VERSION}\n")
 		if err == nil {
 			for _, line := range strings.Split(string(out), "\n") {
 				parts := strings.SplitN(line, "\t", 2)
@@ -472,7 +472,7 @@ func linuxPackages() []map[string]string {
 func linuxPorts() []map[string]string {
 	var ports []map[string]string
 	// ss -tulpn (most informative)
-	out, err := exec.Command("ss", "-tulpn").Output()
+	out, err := runQuery("ss", "-tulpn")
 	if err == nil {
 		for _, line := range strings.Split(string(out), "\n")[1:] {
 			line = strings.TrimSpace(line)
@@ -486,7 +486,7 @@ func linuxPorts() []map[string]string {
 		return ports
 	}
 	// netstat fallback
-	out, err = exec.Command("netstat", "-tulpn").Output()
+	out, err = runQuery("netstat", "-tulpn")
 	if err == nil {
 		for _, line := range strings.Split(string(out), "\n") {
 			line = strings.TrimSpace(line)
@@ -548,7 +548,7 @@ func enrichLinuxPortLine(raw string) map[string]string {
 
 func linuxServices() []map[string]string {
 	var svcs []map[string]string
-	out, err := exec.Command("systemctl", "list-units", "--type=service", "--state=running", "--no-pager", "--no-legend").Output()
+	out, err := runQuery("systemctl", "list-units", "--type=service", "--state=running", "--no-pager", "--no-legend")
 	if err == nil {
 		for _, line := range strings.Split(string(out), "\n") {
 			fields := strings.Fields(line)
@@ -563,7 +563,7 @@ func linuxServices() []map[string]string {
 // --- Windows ---
 
 func winOSVersion() string {
-	out, err := exec.Command("cmd", "/c", "ver").Output()
+	out, err := runQuery("cmd", "/c", "ver")
 	if err == nil {
 		return strings.TrimSpace(string(out))
 	}
@@ -593,7 +593,7 @@ func winPackages() []map[string]string {
 	}
 	seen := make(map[string]bool)
 	for _, root := range roots {
-		out, err := exec.Command("reg", "query", root, "/s", "/v", "DisplayName").Output()
+		out, err := runQuery("reg", "query", root, "/s", "/v", "DisplayName")
 		if err != nil {
 			continue
 		}
@@ -778,7 +778,7 @@ func chocoLibPackages() []map[string]string {
 
 func winPorts() []map[string]string {
 	var ports []map[string]string
-	out, err := exec.Command("netstat", "-ano").Output()
+	out, err := runQuery("netstat", "-ano")
 	if err == nil {
 		for _, line := range strings.Split(string(out), "\n") {
 			line = strings.TrimSpace(line)
@@ -813,7 +813,7 @@ func enrichWindowsPortLine(raw string) map[string]string {
 
 func winServices() []map[string]string {
 	var svcs []map[string]string
-	out, err := exec.Command("sc", "query", "state=", "all").Output()
+	out, err := runQuery("sc", "query", "state=", "all")
 	if err == nil {
 		var name, state string
 		for _, line := range strings.Split(string(out), "\n") {
@@ -1688,8 +1688,8 @@ func parseWinStoreLine(line string) (map[string]string, bool) {
 // winStoreCerts queries the Windows certificate store for subject/expiry/issuer
 // via PowerShell (real x509 NotAfter, ISO-8601). Returns nil when unavailable.
 func winStoreCerts() []map[string]string {
-	out, err := exec.Command("powershell", "-NoProfile", "-Command",
-		"Get-ChildItem Cert:\\LocalMachine\\Root,Cert:\\LocalMachine\\CA -ErrorAction SilentlyContinue | ForEach-Object { $_.Subject + '|' + $_.NotAfter.ToString('o') + '|' + $_.Issuer }").Output()
+	out, err := runQuery("powershell", "-NoProfile", "-Command",
+		"Get-ChildItem Cert:\\LocalMachine\\Root,Cert:\\LocalMachine\\CA -ErrorAction SilentlyContinue | ForEach-Object { $_.Subject + '|' + $_.NotAfter.ToString('o') + '|' + $_.Issuer }")
 	if err != nil {
 		return nil
 	}
@@ -1714,7 +1714,7 @@ func certsCollector() []map[string]string {
 	var certs []map[string]string
 	if runtime.GOOS == "windows" {
 		// real Windows cert store via certutil
-		out, err := exec.Command("certutil", "-store", "Root").Output()
+		out, err := runQuery("certutil", "-store", "Root")
 		if err == nil {
 			for _, line := range strings.Split(string(out), "\n") {
 				line = strings.TrimSpace(line)
@@ -1729,7 +1729,7 @@ func certsCollector() []map[string]string {
 			}
 		}
 		// also try MY store
-		out2, err2 := exec.Command("certutil", "-store", "CA").Output()
+		out2, err2 := runQuery("certutil", "-store", "CA")
 		if err2 == nil {
 			for _, line := range strings.Split(string(out2), "\n") {
 				line = strings.TrimSpace(line)
@@ -1790,7 +1790,7 @@ func certsCollector() []map[string]string {
 	}
 	// fallback via openssl x509 enumeration if directory empty
 	if len(certs) == 0 {
-		out, err := exec.Command("sh", "-c", "ls /etc/ssl/certs/*.pem 2>/dev/null | head -20").Output()
+		out, err := runQuery("sh", "-c", "ls /etc/ssl/certs/*.pem 2>/dev/null | head -20")
 		if err == nil {
 			for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
 				if line != "" {
@@ -1845,7 +1845,7 @@ func cisCollector() map[string]interface{} {
 	ufwStatus := "unknown"
 	if runtime.GOOS == "windows" {
 		// Windows firewall via netsh
-		out, err := exec.Command("netsh", "advfirewall", "show", "allprofiles", "state").Output()
+		out, err := runQuery("netsh", "advfirewall", "show", "allprofiles", "state")
 		if err == nil {
 			ufwStatus = string(out)
 			if strings.Contains(strings.ToLower(ufwStatus), "on") {
@@ -1853,7 +1853,7 @@ func cisCollector() map[string]interface{} {
 			}
 		}
 	} else {
-		out, err := exec.Command("ufw", "status").Output()
+		out, err := runQuery("ufw", "status")
 		if err == nil {
 			ufwStatus = strings.TrimSpace(string(out))
 			if strings.Contains(strings.ToLower(ufwStatus), "active") {
@@ -1862,14 +1862,14 @@ func cisCollector() map[string]interface{} {
 		} else {
 			// fallback: iptables or firewalld
 			if _, err2 := exec.LookPath("iptables"); err2 == nil {
-				out2, err3 := exec.Command("iptables", "-L", "-n").Output()
+				out2, err3 := runQuery("iptables", "-L", "-n")
 				if err3 == nil && len(out2) > 10 {
 					ufwEnabled = true
 					ufwStatus = "iptables rules present"
 				}
 			}
 			if _, err2 := exec.LookPath("firewall-cmd"); err2 == nil {
-				out2, _ := exec.Command("firewall-cmd", "--state").Output()
+				out2, _ := runQuery("firewall-cmd", "--state")
 				if strings.Contains(string(out2), "running") {
 					ufwEnabled = true
 					ufwStatus = "firewalld running"
@@ -1887,7 +1887,7 @@ func cisCollector() map[string]interface{} {
 	pwPolicyOk := false
 	pwDetail := "unknown"
 	if runtime.GOOS == "windows" {
-		out, err := exec.Command("net", "accounts").Output()
+		out, err := runQuery("net", "accounts")
 		if err == nil {
 			pwDetail = string(out)
 			// Check minimum password length >=14 or complexity enabled
@@ -1931,30 +1931,30 @@ func cisCollector() map[string]interface{} {
 	auditdOk := false
 	auditdStatus := "unknown"
 	if runtime.GOOS == "windows" {
-		out, err := exec.Command("sc", "query", "auditd").Output()
+		out, err := runQuery("sc", "query", "auditd")
 		if err == nil && strings.Contains(string(out), "RUNNING") {
 			auditdOk = true
 			auditdStatus = "running"
 		} else {
 			// Windows equivalent: Windows Event Log / auditing via auditpol
-			out2, err2 := exec.Command("auditpol", "/get", "/category:*").Output()
+			out2, err2 := runQuery("auditpol", "/get", "/category:*")
 			if err2 == nil && len(out2) > 10 {
 				auditdOk = true
 				auditdStatus = "auditpol enabled"
 			}
 		}
 	} else {
-		out, err := exec.Command("systemctl", "is-active", "auditd").Output()
+		out, err := runQuery("systemctl", "is-active", "auditd")
 		if err == nil && strings.TrimSpace(string(out)) == "active" {
 			auditdOk = true
 			auditdStatus = "active"
 		} else {
-			out2, err2 := exec.Command("service", "auditd", "status").Output()
+			out2, err2 := runQuery("service", "auditd", "status")
 			if err2 == nil && strings.Contains(string(out2), "running") {
 				auditdOk = true
 				auditdStatus = "running"
 			} else if _, err3 := exec.LookPath("auditctl"); err3 == nil {
-				out3, _ := exec.Command("auditctl", "-s").Output()
+				out3, _ := runQuery("auditctl", "-s")
 				if len(out3) > 10 {
 					auditdOk = true
 					tmp := strings.TrimSpace(string(out3))

@@ -300,14 +300,15 @@ export function FindingStream({ findings, onRemediate, onRetry }: { findings: an
 }
 
 export function RemediationKanban({ tasks, hostById, loading }: { tasks: any[]; hostById?: Record<string, string>; loading?: boolean }) {
-  // Full 10-status lifecycle (backend TaskStatus): pending_approval → scheduled →
+  // Full 11-status lifecycle (backend TaskStatus): pending_approval → scheduled →
   // dispatched → executing → success → verified, plus failed → rolled_back,
-  // rejected, and verify_failed (parked by auto-verify after exhausting
-  // attempts — needs operator review, never pending work). Previously
+  // rejected, verify_failed (parked by auto-verify after exhausting
+  // attempts — needs operator review, never pending work), and cancelled
+  // (operator stop — terminal, never re-queued). Previously
   // rejected|verify_failed collapsed into pending_approval and inflated the
   // Pending count. Each status now gets its own column; a status the kanban
   // doesn't know is counted visibly instead of mis-filed.
-  const ORDER = ["pending_approval", "scheduled", "dispatched", "executing", "success", "failed", "verified", "rolled_back", "rejected", "verify_failed"];
+  const ORDER = ["pending_approval", "scheduled", "dispatched", "executing", "success", "failed", "verified", "rolled_back", "rejected", "verify_failed", "cancelled"];
   const cols: Record<string, any[]> = Object.fromEntries(ORDER.map(k => [k, []]));
   const unclassified: any[] = [];
   for (const t of tasks) { if ((cols as any)[t.status]) (cols as any)[t.status].push(t); else unclassified.push(t); }

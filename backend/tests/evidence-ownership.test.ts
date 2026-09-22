@@ -43,7 +43,7 @@ function scrubEvidence() {
 }
 
 beforeAll(async () => {
-  if (!(await isDbAvailable())) return;
+  expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
   await prisma.finding.deleteMany({ where: { id: { in: [F_A, F_B] } } }).catch(() => {});
   await prisma.device.deleteMany({ where: { id: { in: [DEV_A, DEV_B] } } }).catch(() => {});
   await prisma.vulnerability.deleteMany({ where: { id: VULN } }).catch(() => {});
@@ -63,7 +63,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   scrubEvidence();
-  if (!(await isDbAvailable())) return;
+  expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
   await prisma.finding.deleteMany({ where: { id: { in: [F_A, F_B] } } }).catch(() => {});
   await prisma.device.deleteMany({ where: { id: { in: [DEV_A, DEV_B] } } }).catch(() => {});
   await prisma.vulnerability.deleteMany({ where: { id: VULN } }).catch(() => {});
@@ -72,7 +72,7 @@ afterAll(async () => {
 
 describe("evidence ownership (H4)", () => {
   it("tenant-A operator cannot write evidence for a tenant-B finding", async () => {
-    if (!(await isDbAvailable())) return;
+    expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
     const r = await request(app).post("/api/v1/reports/evidence").set("Authorization", opA).send({
       deviceId: DEV_B, findingId: F_B, preJson: { a: 1 }, postJson: { a: 2 },
     });
@@ -80,7 +80,7 @@ describe("evidence ownership (H4)", () => {
   }, 30000);
 
   it("tenant-A operator cannot write evidence mixing their device with a foreign finding", async () => {
-    if (!(await isDbAvailable())) return;
+    expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
     const r = await request(app).post("/api/v1/reports/evidence").set("Authorization", opA).send({
       deviceId: DEV_A, findingId: F_B, preJson: { a: 1 }, postJson: { a: 2 },
     });
@@ -88,19 +88,19 @@ describe("evidence ownership (H4)", () => {
   }, 30000);
 
   it("tenant-A operator cannot bundle another tenant's device evidence", async () => {
-    if (!(await isDbAvailable())) return;
+    expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
     const r = await request(app).get(`/api/v1/reports/evidence/bundle.zip?deviceId=${DEV_B}`).set("Authorization", opA);
     expect(r.status).toBe(404);
   }, 30000);
 
   it("non-SuperAdmin cannot dump the unscoped (all-tenant) evidence bundle", async () => {
-    if (!(await isDbAvailable())) return;
+    expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
     const r = await request(app).get("/api/v1/reports/evidence/bundle.zip").set("Authorization", opA);
     expect([400, 404]).toContain(r.status);
   }, 30000);
 
   it("same-tenant evidence write still works (no over-blocking)", async () => {
-    if (!(await isDbAvailable())) return;
+    expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
     const r = await request(app).post("/api/v1/reports/evidence").set("Authorization", opA).send({
       deviceId: DEV_A, findingId: F_A, preJson: { a: 1 }, postJson: { a: 2 },
     });
@@ -108,13 +108,13 @@ describe("evidence ownership (H4)", () => {
   }, 30000);
 
   it("same-tenant bundle download still works (no over-blocking)", async () => {
-    if (!(await isDbAvailable())) return;
+    expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
     const r = await request(app).get(`/api/v1/reports/evidence/bundle.zip?deviceId=${DEV_A}`).set("Authorization", opA);
     expect(r.status).toBe(200);
   }, 30000);
 
   it("SuperAdmin keeps the whole-bundle export", async () => {
-    if (!(await isDbAvailable())) return;
+    expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
     const r = await request(app).get("/api/v1/reports/evidence/bundle.zip").set("Authorization", superAdmin);
     expect(r.status).toBe(200);
   }, 30000);

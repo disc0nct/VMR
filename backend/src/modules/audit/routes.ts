@@ -144,8 +144,9 @@ function appendMemoryInner(event: any) {
   return entry;
 }
 // Serialize DB appends: read-prev + insert happens inside a transaction so SQLite's
-// write lock prevents prevHash forks even across multiple processes. (Postgres: use
-// SELECT ... FOR UPDATE / advisory lock for the same guarantee — runbook note.)
+// write lock prevents prevHash forks even across multiple processes.
+// Postgres has no whole-DB write lock, so appendDbOnce takes a
+// transaction-scoped advisory lock first (see below) for the same guarantee.
 // Bounded queue (1000 chained ops): overflow throws 429+retry-after instead of
 // unbounded promise-chain growth. Depth counts queued+running (incremented
 // synchronously per caller, decremented when that caller's turn completes),
@@ -160,6 +161,15 @@ async function appendDbOnce(event: any): Promise<any> {
   // actorId has FK to User — only real cuid user ids stored (else null)
   if (event.actorId && !String(event.actorId).startsWith('cmt')) event.actorId = null;
   return prisma.$transaction(async (tx: any) => {
+    if (!isSqliteUrl()) {
+      // W3: two backend processes on Postgres could read the same chain head
+      // and commit two rows with identical prevHash (fork). Serialize
+      // cross-process appends with a transaction-scoped advisory lock —
+      // released automatically at commit/rollback. SQLite skips this (its
+      // write lock already serializes). Touches no JSON columns (pg-parity
+      // clean); the key is a fixed literal, never user input.
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('vmr_audit_chain'))`;
+    }
     const id = event.id || ('a' + crypto.randomUUID().replace(/-/g, '').slice(0, 20));
     const prevRow: any = await tx.auditEvent.findFirst({ orderBy: [{ createdAt: 'desc' }, { id: 'desc' }] });
     const prev = prevRow?.hashChain || 'genesis';

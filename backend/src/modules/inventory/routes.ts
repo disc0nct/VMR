@@ -250,11 +250,13 @@ export async function maybeAutoRemediate(ctx: AutoRemediateContext): Promise<voi
     if (dup) return; // already queued — keep silent (audit exists from creation)
     // Verify-loop guard: terminal state for the same device+CVE+action in 24h
     // means the fix didn't stick; an operator must look (manual is unlimited).
+    // 'cancelled' is included (L2): a cancel is operator intent, and without
+    // it the next ingest immediately re-queues the task just cancelled.
     if (await prisma.remediationTask.findFirst({
       where: {
         deviceId: updated.id,
         action,
-        status: { in: ['failed', 'verified', 'success', 'rolled_back', 'rejected', 'verify_failed'] },
+        status: { in: ['failed', 'verified', 'success', 'rolled_back', 'rejected', 'verify_failed', 'cancelled'] },
         // Pkg-keyed as well as CVE-keyed (round-5 E2): apt/pip failures are
         // per-PACKAGE ("already newest version" repeats for every CVE of the
         // package) - suppressing only by CVE let 9 doomed tasks pile up.
@@ -1061,8 +1063,10 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
         // O(1)-per-package candidate lookup — scanning all 4k+ vulns per package
         // re-tokenized millions of strings and timed out agent inventory POSTs.
         const aliasIndex = buildAliasIndex(vulns);
-        const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
-        const tenantId = tenant?.id || updated.tenantId;
+        // W1: findings belong to the DEVICE's tenant (lifecycle-sync.ts:81
+        // already fixed this exact bug class). The old findFirst default
+        // stamped tenant-B findings as default-tenant rows.
+        const tenantId = updated.tenantId;
         const isSqlite = isSqliteUrl();
         for (const s of parsed.data.collectors.software) {
           for (const v of candidateVulns(aliasIndex, String(s.name || ''))) {
@@ -1130,8 +1134,8 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
     let openTrivyCount = 0;
     if (Array.isArray(trivy) && trivy.length) {
       try {
-        const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
-        const tenantId = tenant?.id || updated.tenantId;
+        // W1: same device-tenant stamp as the correlation branch above.
+        const tenantId = updated.tenantId;
         const isSqlite = isSqliteUrl();
 
         // 1. Normalize: dedupe by CVE, validate

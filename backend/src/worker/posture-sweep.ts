@@ -22,40 +22,35 @@ export async function sweepPostureRetention(now: number = Date.now()): Promise<{
   } catch { return out; }
   try {
     const cutoff = new Date(now - POSTURE_RETENTION_DAYS * 24 * 60 * 60 * 1000);
-    // Oldest-first paging with skip until a short page, so large audit
-    // tables are fully swept. Ids are collected before any delete, so the
-    // deletes below cannot shift later pages (only rows older than the cutoff
-    // qualify, and concurrent inserts land at now() — outside the window).
-    const old: any[] = [];
-    let skip = 0;
-    for (;;) {
-      const page: any[] = await prisma.postureAudit.findMany({
-        where: { createdAt: { lt: cutoff } },
-        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-        skip,
-        take: 200,
-        select: { id: true, deviceId: true, createdAt: true },
-      });
-      for (const a of page) old.push(a);
-      if (page.length < 200) break;
-      skip += page.length;
-    }
-    console.log(`[posture-sweep] retention candidates=${old.length}`);
-    if (!old.length) return out;
-    let referenced = new Set<string>();
-    try {
-      const refs = await prisma.postureRemediation.findMany({
-        where: { verifiedAuditId: { not: null } },
-        select: { verifiedAuditId: true },
-      });
-      referenced = new Set(refs.map((r: any) => String(r.verifiedAuditId)));
-    } catch {}
+    // W4: keyset-paged walk ((createdAt, id) strictly increasing) with
+    // per-page deletes. The old code accumulated the ENTIRE >90d audit table
+    // in RAM before deleting anything (OOM on large fleets); deletes here
+    // only remove rows behind the cursor while concurrent inserts land at
+    // now() — outside the window — so pages neither skip nor repeat.
     // Exact latest-per-device via ONE grouped max (no 5k newest-window that
     // can miss a device's latest, no per-device fallback N+1): an old row
     // dies only if a STRICTLY newer audit exists for its device. Ties at the
     // max and unknown maxima are kept — never delete a latest.
     // (groupBy overloads reject the narrowed tuple on this generated client;
     // any-cast matches the repo's warn-by-design convention.)
+    let referenced = new Set<string>();
+    try {
+      let lastRefId = '';
+      for (;;) {
+        const refs: any[] = await prisma.postureRemediation.findMany({
+          where: { verifiedAuditId: { not: null }, ...(lastRefId ? { id: { gt: lastRefId } } : {}) },
+          orderBy: { id: 'asc' },
+          take: 1000,
+          select: { id: true, verifiedAuditId: true },
+        });
+        if (!refs.length) break;
+        for (const r of refs) {
+          if ((r as any)?.verifiedAuditId != null) referenced.add(String((r as any).verifiedAuditId));
+          lastRefId = String((r as any)?.id || lastRefId);
+        }
+        if (refs.length < 1000) break;
+      }
+    } catch {}
     const maxByDevice = new Map<string, number>();
     try {
       const groups: any[] = await (prisma.postureAudit.groupBy as any)({ by: ['deviceId'], _max: { createdAt: true } });
@@ -64,17 +59,40 @@ export async function sweepPostureRetention(now: number = Date.now()): Promise<{
         if (Number.isFinite(t)) maxByDevice.set(String(g?.deviceId), t);
       }
     } catch {}
-    for (const a of old) {
-      try {
-        if (referenced.has(String(a.id))) continue;
-        const maxT = maxByDevice.get(String(a.deviceId));
-        const rowT = new Date(a.createdAt).getTime();
-        if (!(Number.isFinite(maxT) && Number.isFinite(rowT)) || rowT >= (maxT as number)) continue; // latest/tie/unknown — keep
-        try { await prisma.postureFinding.deleteMany({ where: { auditId: a.id } }); } catch {}
-        await prisma.postureAudit.delete({ where: { id: a.id } });
-        out.auditsDeleted += 1;
-      } catch {}
+    let scanned = 0;
+    let lastCreatedAt: Date | null = null;
+    let lastId = '';
+    for (;;) {
+      const page: any[] = await prisma.postureAudit.findMany({
+        where: {
+          createdAt: { lt: cutoff },
+          ...(lastCreatedAt
+            ? { OR: [{ createdAt: { gt: lastCreatedAt } }, { createdAt: lastCreatedAt, id: { gt: lastId } }] }
+            : {}),
+        },
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+        take: 200,
+        select: { id: true, deviceId: true, createdAt: true },
+      });
+      if (!page.length) break;
+      scanned += page.length;
+      for (const a of page) {
+        try {
+          if (referenced.has(String(a.id))) continue;
+          const maxT = maxByDevice.get(String(a.deviceId));
+          const rowT = new Date(a.createdAt).getTime();
+          if (!(Number.isFinite(maxT) && Number.isFinite(rowT)) || rowT >= (maxT as number)) continue; // latest/tie/unknown — keep
+          try { await prisma.postureFinding.deleteMany({ where: { auditId: a.id } }); } catch {}
+          await prisma.postureAudit.delete({ where: { id: a.id } });
+          out.auditsDeleted += 1;
+        } catch {}
+      }
+      const last = page[page.length - 1];
+      lastCreatedAt = new Date(last.createdAt);
+      lastId = String(last.id);
+      if (page.length < 200) break;
     }
+    console.log(`[posture-sweep] retention scanned=${scanned} deleted=${out.auditsDeleted}`);
   } catch {}
   return out;
 }

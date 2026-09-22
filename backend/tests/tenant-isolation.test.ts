@@ -60,7 +60,7 @@ async function mkTask(id: string, tenantId: string, deviceId: string, findingId:
 }
 
 beforeAll(async () => {
-  if (!(await isDbAvailable())) return;
+  expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
   // Idempotent fixture setup (RED run mutates rows; re-runs must rebuild).
   await prisma.remediationTask.deleteMany({ where: { id: { in: Object.values(T) } } }).catch(() => {});
   await prisma.finding.deleteMany({ where: { id: { in: [F_A, F_B] } } }).catch(() => {});
@@ -92,7 +92,7 @@ beforeAll(async () => {
 }, 60000);
 
 afterAll(async () => {
-  if (!(await isDbAvailable())) return;
+  expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
   await prisma.remediationTask.deleteMany({ where: { id: { in: Object.values(T) } } }).catch(() => {});
   await prisma.finding.deleteMany({ where: { id: { in: [F_A, F_B] } } }).catch(() => {});
   await prisma.device.deleteMany({ where: { id: { in: [DEV_A, DEV_B] } } }).catch(() => {});
@@ -102,56 +102,56 @@ afterAll(async () => {
 
 describe("tenant isolation (H1/S1)", () => {
   it("tenant-A operator cannot read a tenant-B remediation task", async () => {
-    if (!(await isDbAvailable())) return;
+    expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
     const r = await request(app).get(`/api/v1/remediations/${T.get}`).set("Authorization", opA);
     expect(r.status).toBe(404);
   }, 30000);
 
   it("tenant-A operator cannot approve a tenant-B task", async () => {
-    if (!(await isDbAvailable())) return;
+    expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
     const r = await request(app).post(`/api/v1/remediations/${T.approve}/approve`).set("Authorization", opA).send({ reason: "tiso approval probe" });
     expect(r.status).toBe(404);
   }, 30000);
 
   it("tenant-A operator cannot reject a tenant-B task", async () => {
-    if (!(await isDbAvailable())) return;
+    expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
     const r = await request(app).post(`/api/v1/remediations/${T.reject}/reject`).set("Authorization", opA).send({ reason: "not needed at this time" });
     expect(r.status).toBe(404);
   }, 30000);
 
   it("tenant-A operator cannot schedule a tenant-B task", async () => {
-    if (!(await isDbAvailable())) return;
+    expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
     const r = await request(app).post(`/api/v1/remediations/${T.sched}/schedule`).set("Authorization", opA).send({});
     expect(r.status).toBe(404);
   }, 30000);
 
   it("tenant-A operator JWT cannot post a result for a tenant-B task", async () => {
-    if (!(await isDbAvailable())) return;
+    expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
     const r = await request(app).post(`/api/v1/remediations/${T.result}/result`).set("Authorization", opA).send({ exitCode: 0, stdout: "tiso ok" });
     expect(r.status).toBe(404);
   }, 30000);
 
   it("tenant-A operator cannot roll back a tenant-B task", async () => {
-    if (!(await isDbAvailable())) return;
+    expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
     const r = await request(app).post(`/api/v1/remediations/${T.rollback}/rollback`).set("Authorization", opA).send({ reason: "tiso rollback probe" });
     expect(r.status).toBe(404);
   }, 30000);
 
   it("tenant-A operator cannot delete a tenant-B task via bulk", async () => {
-    if (!(await isDbAvailable())) return;
+    expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
     const r = await request(app).post("/api/v1/remediations/bulk").set("Authorization", opA).send({ action: "delete", ids: [T.del] });
     expect(r.body.results?.[0]?.ok).toBe(false);
     expect(r.body.results?.[0]?.code).toBe("NOT_FOUND");
   }, 30000);
 
   it("tenant-A operator cannot read a tenant-B finding", async () => {
-    if (!(await isDbAvailable())) return;
+    expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
     const r = await request(app).get(`/api/v1/findings/${F_B}`).set("Authorization", opA);
     expect(r.status).toBe(404);
   }, 30000);
 
   it("enroll-token minting pins non-SuperAdmin callers to their own tenant (H2)", async () => {
-    if (!(await isDbAvailable())) return;
+    expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
     const r = await request(app).post("/api/v1/auth/enroll-token").set("Authorization", opA).send({ tenantId: T_B });
     expect(r.status).toBe(200);
     const decoded: any = jwt.decode(r.body.enrollToken);
@@ -159,7 +159,7 @@ describe("tenant isolation (H1/S1)", () => {
   }, 30000);
 
   it("SuperAdmin keeps the cross-tenant enroll-token override (H2)", async () => {
-    if (!(await isDbAvailable())) return;
+    expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
     const r = await request(app).post("/api/v1/auth/enroll-token").set("Authorization", superAdmin).send({ tenantId: T_B });
     expect(r.status).toBe(200);
     const decoded: any = jwt.decode(r.body.enrollToken);
@@ -167,25 +167,25 @@ describe("tenant isolation (H1/S1)", () => {
   }, 30000);
 
   it("SuperAdmin can still read cross-tenant tasks (no over-blocking)", async () => {
-    if (!(await isDbAvailable())) return;
+    expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
     const r = await request(app).get(`/api/v1/remediations/${T.get}`).set("Authorization", superAdmin);
     expect(r.status).toBe(200);
   }, 30000);
 
   it("same-tenant operator can read their own task (no over-blocking)", async () => {
-    if (!(await isDbAvailable())) return;
+    expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
     const r = await request(app).get(`/api/v1/remediations/${T.own}`).set("Authorization", opA);
     expect(r.status).toBe(200);
   }, 30000);
 
   it("tenant-B operator can approve their own task (no over-blocking)", async () => {
-    if (!(await isDbAvailable())) return;
+    expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
     const r = await request(app).post(`/api/v1/remediations/${T.approveOwn}/approve`).set("Authorization", opB).send({ reason: "tiso own-tenant approval" });
     expect(r.status).toBe(200);
   }, 30000);
 
   it("intel risk recompute scopes to the caller tenant for non-SuperAdmin (S2)", async () => {
-    if (!(await isDbAvailable())) return;
+    expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
     const mod: any = await import("../src/modules/intel/ingestor.js");
     expect(typeof mod.recomputeFindingRisks).toBe("function");
     // Seed one stale finding per tenant; scope the recompute to tenant B.
@@ -227,7 +227,7 @@ describe("tenant isolation (H1/S1)", () => {
 
 describe("triage tenant guard (finding 1: single + bulk)", () => {
   it("tenant-A operator triage of a tenant-B finding → 404 and status unchanged", async () => {
-    if (!(await isDbAvailable())) return;
+    expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
     try {
       const before: any = await prisma.finding.findUnique({ where: { id: F_B } });
       const r = await request(app).post(`/api/v1/findings/${F_B}/triage`).set("Authorization", opA).send({ status: "triaged" });
@@ -240,7 +240,7 @@ describe("triage tenant guard (finding 1: single + bulk)", () => {
   }, 30000);
 
   it("tenant-A operator bulk triage of a tenant-B finding → ok:false and status unchanged", async () => {
-    if (!(await isDbAvailable())) return;
+    expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
     try {
       const r = await request(app).post("/api/v1/findings/bulk").set("Authorization", opA).send({ ids: [F_B], action: "triage" });
       expect(r.body.results?.[0]?.ok).toBe(false);
@@ -252,7 +252,7 @@ describe("triage tenant guard (finding 1: single + bulk)", () => {
   }, 30000);
 
   it("tenant-B operator can triage their own finding (no over-blocking)", async () => {
-    if (!(await isDbAvailable())) return;
+    expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
     try {
       const r = await request(app).post(`/api/v1/findings/${F_B}/triage`).set("Authorization", opB).send({ status: "triaged" });
       expect(r.status).toBe(200);
@@ -263,7 +263,7 @@ describe("triage tenant guard (finding 1: single + bulk)", () => {
   }, 30000);
 
   it("SuperAdmin can triage cross-tenant (no over-blocking)", async () => {
-    if (!(await isDbAvailable())) return;
+    expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
     try {
       const r = await request(app).post(`/api/v1/findings/${F_B}/triage`).set("Authorization", superAdmin).send({ status: "triaged" });
       expect(r.status).toBe(200);
@@ -307,7 +307,7 @@ describe("device-cert task binding (finding 2: result/rollback)", () => {
   }
 
   it("taskTenantAllowed denies a foreign device (unit: device-A vs device-B task)", async () => {
-    if (!(await isDbAvailable())) return;
+    expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
     const mod: any = await import("../src/modules/remediation/routes.js");
     const taskOnB = { tenantId: T_B, deviceId: D_B };
     expect(await mod.taskTenantAllowed(taskOnB, undefined, D_A)).toBe(false);
@@ -317,7 +317,7 @@ describe("device-cert task binding (finding 2: result/rollback)", () => {
   }, 30000);
 
   it("device-A cert cannot POST a result for a device-B task", async () => {
-    if (!(await isDbAvailable())) return;
+    expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
     await fixtures();
     try {
       const r = await request(app).post(`/api/v1/remediations/${TK_RESULT}/result`)
@@ -332,7 +332,7 @@ describe("device-cert task binding (finding 2: result/rollback)", () => {
   }, 30000);
 
   it("device-A cert cannot POST a rollback for a device-B task", async () => {
-    if (!(await isDbAvailable())) return;
+    expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
     await fixtures();
     try {
       const r = await request(app).post(`/api/v1/remediations/${TK_ROLLBACK}/rollback`)
@@ -347,7 +347,7 @@ describe("device-cert task binding (finding 2: result/rollback)", () => {
   }, 30000);
 
   it("device-B cert CAN post a result for its own task (no over-blocking)", async () => {
-    if (!(await isDbAvailable())) return;
+    expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
     await fixtures();
     try {
       const r = await request(app).post(`/api/v1/remediations/${TK_OWN}/result`)
@@ -362,7 +362,7 @@ describe("device-cert task binding (finding 2: result/rollback)", () => {
 
 describe("deleteTaskById requires a user (finding 3)", () => {
   it("delete without user throws and the row survives", async () => {
-    if (!(await isDbAvailable())) return;
+    expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
     const mod: any = await import("../src/modules/remediation/routes.js");
     const id = "t_tiso_nouser_del";
     try {

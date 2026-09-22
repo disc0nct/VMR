@@ -99,7 +99,10 @@ export function configuredPublicUrl(): string | null {
  */
 export function resolveServerUrl(req: { protocol: string; get: (h: string) => string | undefined; query: any }, port?: number): string {
   const explicit = typeof req.query?.serverUrl === 'string' ? req.query.serverUrl.trim() : '';
-  if (explicit) return explicit.replace(/\/$/, '');
+  // S2: explicit ?serverUrl= is anonymous reflected input baked into scripts
+  // executed as Administrator/root — honor it ONLY when it is a valid
+  // absolute http(s) URL, otherwise fall through (never reflect garbage).
+  if (explicit && !invalidServerUrl(explicit)) return explicit.replace(/\/$/, '');
   const configured = configuredPublicUrl();
   if (configured) return configured;
   const p = port ?? backendPort();
@@ -110,4 +113,42 @@ export function resolveServerUrl(req: { protocol: string; get: (h: string) => st
     return `${proto}://${host}:${p}`;
   }
   return getLanUrls(p).primary;
+}
+
+const SCRIPT_URL_MAX = 2048;
+
+/**
+ * S2: explicit ?serverUrl= shape check — absolute http(s) URL only, same
+ * contract as the webhook URL guard (invalidWebhookUrl).
+ */
+export function invalidServerUrl(v: any): boolean {
+  if (typeof v !== 'string' || !v.trim() || v.length > SCRIPT_URL_MAX) return true;
+  try {
+    const u = new URL(v.trim());
+    return u.protocol !== 'http:' && u.protocol !== 'https:';
+  } catch {
+    return true;
+  }
+}
+
+// S2 escaping for the install-script bake sites (defense in depth: the Host
+// header feeding the fallback chain is attacker-controlled too, so every
+// interpolation is escaped even though explicit values are validated above).
+// All helpers are newline-free (a %0A in a `#` comment would otherwise start
+// a live attacker line) and length-capped.
+export function scriptOneLine(s: unknown): string {
+  return String(s ?? '').replace(/[\r\n]+/g, ' ').slice(0, SCRIPT_URL_MAX);
+}
+export function escapePsDoubleQuoted(s: unknown): string {
+  return scriptOneLine(s).replace(/`/g, '``').replace(/\$/g, '`$').replace(/"/g, '`"');
+}
+export function escapePsSingleQuoted(s: unknown): string {
+  return scriptOneLine(s).replace(/'/g, "''");
+}
+export function escapeShDoubleQuoted(s: unknown): string {
+  return scriptOneLine(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\$/g, '\\$').replace(/`/g, '\\`');
+}
+export function escapeShSingleQuoted(s: unknown): string {
+  // sh has no escape inside single quotes: close, escaped quote, reopen.
+  return scriptOneLine(s).replace(/'/g, `'\\''`);
 }

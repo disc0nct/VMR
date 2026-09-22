@@ -3,7 +3,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { getLanUrls, resolveServerUrl, backendPort } from '../../lib/net.js';
+import { getLanUrls, resolveServerUrl, backendPort, invalidServerUrl, scriptOneLine, escapePsDoubleQuoted, escapePsSingleQuoted, escapeShDoubleQuoted, escapeShSingleQuoted } from '../../lib/net.js';
 
 export const agentRouter = Router();
 // Wazuh-like install scripts — served with token injection for one-liner install
@@ -11,16 +11,21 @@ export const agentRouter = Router();
 // Linux:   curl -s http://vmr:3001/api/v1/agent/install.sh?token=XXX | sudo bash
 
 function windowsInstallScript(serverUrl: string, failover: string[] = []): string {
-  const failoverList = [serverUrl, ...failover.filter(u => u && u !== serverUrl)];
+  // S2: the failover list is baked into the agent config — drop anything that
+  // is not a connectable http(s) URL so attacker bytes never ride along.
+  const failoverList = [serverUrl, ...failover.filter(u => u && u !== serverUrl)].filter(u => !invalidServerUrl(u));
   const failoverJson = JSON.stringify(failoverList);
   return `# VMR Agent - Windows Plug & Play Install
 # ONE COMMAND. No Python, no deps, no manual steps.
 # Generated: ${new Date().toISOString()}
-# Server: ${serverUrl}
+# Server: ${scriptOneLine(serverUrl)}
 # NOTE: pure ASCII (no em-dashes) - PowerShell reads downloaded .ps1 files as
 # ANSI, and multi-byte UTF-8 punctuation corrupts string parsing there.
+# S2: serverUrl is escaped for the double-quoted assignment below (explicit
+# ?serverUrl= is validated in resolveServerUrl; Host-derived fallbacks are
+# attacker-controlled too, hence defense in depth here).
 $ErrorActionPreference = "Stop"
-$ServerUrl = "${serverUrl}"
+$ServerUrl = "${escapePsDoubleQuoted(serverUrl)}"
 # Enroll token (H6 hygiene): NEVER baked into this script and NEVER passed on
 # a command line - both persist in console transcripts, Task Scheduler
 # definitions and service configs. Export it in THIS shell before running:
@@ -67,7 +72,7 @@ if (Test-Path "$DataDir\\config.json") {
   try { $OldPub = (Get-Content "$DataDir\\config.json" -Raw | ConvertFrom-Json).serverPubKey } catch {}
 }
 if ($OldPub) { Write-Host "      preserving serverPubKey from previous install" -ForegroundColor DarkGray }
-$ServerFailover = '${failoverJson}'
+$ServerFailover = '${escapePsSingleQuoted(failoverJson)}'
 $DataDirJson = $DataDir.Replace('\\', '\\\\')  # JSON-escape backslashes: C:\ProgramData\VMR would otherwise emit invalid \P escapes
 $ConfigJson = '{ "serverUrl": "' + $ServerUrl + '", "serverUrls": ' + $ServerFailover + ', "enrollToken": "' + $Token + '", "dataDir": "' + $DataDirJson + '", "serverPubKey": "' + $OldPub + '" }'
 Set-Content -Path "$DataDir\\config.json" -Value $ConfigJson -Encoding Ascii
@@ -118,15 +123,17 @@ Write-Host ""
 }
 
 function linuxInstallScript(serverUrl: string, failover: string[] = []): string {
-  const failoverList = [serverUrl, ...failover.filter(u => u && u !== serverUrl)];
+  // S2: the failover list is baked into the agent config — drop anything that
+  // is not a connectable http(s) URL so attacker bytes never ride along.
+  const failoverList = [serverUrl, ...failover.filter(u => u && u !== serverUrl)].filter(u => !invalidServerUrl(u));
   const failoverJson = JSON.stringify(failoverList);
   return `#!/bin/bash
 # VMR Agent — Linux Plug & Play Install
 # ONE COMMAND. No Python, no deps, no manual steps.
 # Generated: ${new Date().toISOString()}
-# Server: ${serverUrl}
+# Server: ${scriptOneLine(serverUrl)}
 set -e
-SERVER_URL="${serverUrl}"
+SERVER_URL="${escapeShDoubleQuoted(serverUrl)}"
 # Enroll token (H6 hygiene): NEVER baked into this script. Export before running:
 #   export VMR_ENROLL_TOKEN='<enrollToken from the console: Devices > Enroll>'
 TOKEN="\${VMR_ENROLL_TOKEN:-}"
@@ -231,7 +238,7 @@ chmod 700 "$DATA_DIR/vmr-agent"
 # device identity (device_id is not deleted), and without the key the agent
 # refuses every signed command (fail-closed) — including uninstall.
 echo "[2/4] Configuring..."
-FAILOVER_JSON='${failoverJson}'
+FAILOVER_JSON='${escapeShSingleQuoted(failoverJson)}'
 OLD_PUB=""
 if [ -f "$DATA_DIR/config.json" ]; then
   OLD_PUB=$(sed -n 's/.*"serverPubKey"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\\1/p' "$DATA_DIR/config.json" 2>/dev/null | head -1)
@@ -307,13 +314,15 @@ agentRouter.get('/install.ps1', (req, res) => {
 // if/else, and schtasks.exe below. Kept as a SEPARATE artifact + script so the
 // modern-Windows installer is untouched.
 function windowsInstallScriptLegacy(serverUrl: string, failover: string[] = []): string {
-  const failoverList = [serverUrl, ...failover.filter(u => u && u !== serverUrl)];
+  // S2: the failover list is baked into the agent config — drop anything that
+  // is not a connectable http(s) URL so attacker bytes never ride along.
+  const failoverList = [serverUrl, ...failover.filter(u => u && u !== serverUrl)].filter(u => !invalidServerUrl(u));
   const failoverJson = JSON.stringify(failoverList);
   return `# VMR Agent - Windows 7 / Server 2008 R2 Install (PowerShell 2.0 compatible)
 # Generated: ${new Date().toISOString()}
-# Server: ${serverUrl}
+# Server: ${scriptOneLine(serverUrl)}
 $ErrorActionPreference = "Stop"
-$ServerUrl = "${serverUrl}"
+$ServerUrl = "${escapePsDoubleQuoted(serverUrl)}"
 # Enroll token (H6 hygiene): NEVER baked into this script and NEVER passed on
 # a command line. Export it in THIS shell before running:
 #   $env:VMR_ENROLL_TOKEN = '<enrollToken from the console: Devices > Enroll>'
@@ -362,7 +371,7 @@ if (Test-Path "$DataDir\\config.json") {
   } catch {}
 }
 if ($OldPub) { Write-Host "      preserving serverPubKey from previous install" -ForegroundColor DarkGray }
-$ServerFailover = '${failoverJson}'
+$ServerFailover = '${escapePsSingleQuoted(failoverJson)}'
 $DataDirJson = $DataDir.Replace('\\', '\\\\')  # JSON-escape backslashes: C:\ProgramData\VMR would otherwise emit invalid \P escapes
 $ConfigJson = '{ "serverUrl": "' + $ServerUrl + '", "serverUrls": ' + $ServerFailover + ', "enrollToken": "' + $Token + '", "dataDir": "' + $DataDirJson + '", "serverPubKey": "' + $OldPub + '" }'
 Set-Content -Path "$DataDir\\config.json" -Value $ConfigJson -Encoding Ascii

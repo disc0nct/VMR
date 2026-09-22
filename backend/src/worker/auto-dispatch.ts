@@ -276,9 +276,11 @@ export async function sweepBacklogAutoRem(now: number = Date.now()): Promise<Swe
       });
       if (dup) continue;
       const recent = await prisma.remediationTask.findFirst({
-        where: { deviceId: f.deviceId, action: act, status: { in: ['failed', 'verified', 'success', 'rolled_back', 'rejected', 'verify_failed'] }, OR: [{ targetCve: cveId }, { targetPkg: pkg }], updatedAt: { gte: new Date(now - 24 * 60 * 60 * 1000) } },
+        where: { deviceId: f.deviceId, action: act, status: { in: ['failed', 'verified', 'success', 'rolled_back', 'rejected', 'verify_failed', 'cancelled'] }, OR: [{ targetCve: cveId }, { targetPkg: pkg }], updatedAt: { gte: new Date(now - 24 * 60 * 60 * 1000) } },
         select: { id: true },
       });
+      // L2: 'cancelled' in the list above — a cancelled task must not be
+      // re-queued by the next sweep (operator intent, same as 'rejected').
       if (recent) continue;
       await maybeAutoRemediate({ device: f.device, agentHeartbeat: f.device?.agent?.lastHeartbeat ?? null, tenantId: f.tenantId, createdFindingId: f.id, cveId, pkgRaw: pkg, targetVersionRaw: f.vulnerability?.fixedVersion, risk: Number(f.riskScore), vendorRaw: vendor, policyCache: sweepPolicyCache });
       const created: any = await prisma.remediationTask.findFirst({ where: { findingId: f.id, action: act }, select: { id: true, status: true } });

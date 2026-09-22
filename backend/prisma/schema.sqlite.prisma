@@ -310,6 +310,9 @@ model AuditEvent {
 
   @@index([tenantId, createdAt])
   @@index([action])
+  // W5: chain-head read (appendAudit: ORDER BY createdAt DESC, id DESC, no
+  // WHERE) runs on every audit write — without this it sorts the whole table.
+  @@index([createdAt, id])
 }
 
 model ComplianceReport {

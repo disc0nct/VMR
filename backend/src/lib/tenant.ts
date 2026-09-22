@@ -50,7 +50,12 @@ export async function currentTenantId(req: any): Promise<string | null> {
 }
 
 /** Returns the device row iff it exists AND belongs to the caller's tenant;
- *  null otherwise (callers answer 404 - do not disclose existence). */
+ *  null otherwise (callers answer 404 - do not disclose existence).
+ *  Deliberately claim-strict with NO SuperAdmin bypass: several device-facing
+ *  routes (posture, tenant-window enforcement) scope even platform callers by
+ *  claim, and their lock tests pin that contract. SuperAdmin platform-view
+ *  needs are served per-route (taskTenantAllowed, findingInTenant, and the
+ *  remediation-create guard below), never by loosening this helper. */
 export async function deviceInTenant(deviceId: string, req: any): Promise<any | null> {
   const tenantId = await currentTenantId(req);
   if (!tenantId) return null; // fail-closed: unresolvable tenant grants no access
@@ -59,4 +64,24 @@ export async function deviceInTenant(deviceId: string, req: any): Promise<any | 
     if (!d) return null;
     return String(d.tenantId) === String(tenantId) ? d : null;
   } catch { return null; }
+}
+
+/** Strict tenant-claim resolution for the device-identity gate (S3 finding).
+ *  Maps '' / legacy 't_default' to the platform default tenant (same
+ *  convention as est.ts), resolves other claims by id-or-name, and returns
+ *  null for garbage — deliberately NO silent default fallback (the gate
+ *  denies those instead of degrading tenancy to default, which previously
+ *  let any tenant's Operator JWT drive any device). */
+export async function resolveJwtTenantStrict(claim: unknown): Promise<string | null> {
+  const c = String(claim || '').trim();
+  try {
+    if (!c || c === 't_default') {
+      const dflt = await prisma.tenant.findFirst({ where: { name: 'default' }, select: { id: true } });
+      return dflt?.id || null;
+    }
+    const t = await prisma.tenant.findFirst({ where: { OR: [{ id: c }, { name: c }] }, select: { id: true } });
+    return t?.id || null;
+  } catch {
+    return null;
+  }
 }

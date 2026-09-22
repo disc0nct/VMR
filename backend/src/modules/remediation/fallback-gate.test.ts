@@ -137,7 +137,7 @@ describe('isOfflineFallbackAllowedByConfig (pure, default deny)', () => {
 
 describe('checkOfflineFallbackAllowed (tenant-scoped)', () => {
   it('denies with no own policy; allows with flag+allowAction on the OWN tenant', async () => {
-    if (!(await isDbAvailable())) return;
+    expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
     const t: any = await mkTenant();
     const denied = await checkOfflineFallbackAllowed(t.id);
     expect(denied.allowed).toBe(false);
@@ -154,7 +154,7 @@ describe('checkOfflineFallbackAllowed (tenant-scoped)', () => {
 
 describe('dispatchTaskCore fallback gate (HTTP)', () => {
   it('default-deny: 403 FALLBACK_BLOCKED + audit, task untouched', async () => {
-    if (!(await isDbAvailable())) return;
+    expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
     const t: any = await mkTenant();
     const d: any = await mkDevice(t.id);
     const task: any = await mkOfflineTask(t.id, d.id);
@@ -172,7 +172,7 @@ describe('dispatchTaskCore fallback gate (HTTP)', () => {
   }, 30000);
 
   it('opt-in: flag+allowAction dispatches through the normal flow', async () => {
-    if (!(await isDbAvailable())) return;
+    expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
     const t: any = await mkTenant();
     const d: any = await mkDevice(t.id);
     await mkPolicy(t.id, { riskThreshold: 10, requireApproval: false, allowActions: ['pkg_update', 'offline_pkg_install'], allowThirdPartyFallback: true });

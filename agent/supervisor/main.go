@@ -488,6 +488,24 @@ func runCmd(timeout time.Duration, name string, args ...string) (string, int) {
 	return runCmdFull(timeout, true, "", name, args...)
 }
 
+// collectorQueryTimeout bounds every read-only collector query (A2). A hung
+// system tool (systemctl, ss, reg, netstat) must never stall the inventory
+// goroutine forever — heartbeat runs concurrently, but inventory would never
+// land. No tool-missing coercion: inventory output legitimately contains
+// that prose (see runCmdNoCoerce).
+const collectorQueryTimeout = 60 * time.Second
+
+// runQuery executes a read-only collector command with a timeout, returning
+// raw stdout like exec.Command(...).Output(). A non-zero exit becomes an
+// error (collectors already treat err != nil as "tool absent/failed, skip").
+func runQuery(name string, args ...string) ([]byte, error) {
+	out, code := runCmdNoCoerce(collectorQueryTimeout, name, args...)
+	if code != 0 {
+		return []byte(out), fmt.Errorf("%s exited %d", name, code)
+	}
+	return []byte(out), nil
+}
+
 // runCmdNoCoerce runs a command WITHOUT the installer tool-missing
 // coercion. The coercion pattern-matches output for "command not found" /
 // "not recognized" prose - which inventory/query output legitimately
@@ -1002,7 +1020,7 @@ func kernelPkgIsRunning(name, runningRel string) bool {
 
 func kernelRunningRelease() string {
 	kernelReleaseOnce.Do(func() {
-		if out, err := exec.Command("uname", "-r").Output(); err == nil {
+		if out, err := runQuery("uname", "-r"); err == nil {
 			kernelReleaseVal = strings.TrimSpace(string(out))
 		}
 	})
@@ -3552,9 +3570,19 @@ func offlineInstallCmd(kind, staged string) (bin string, args []string) {
 // external URLs keep the plain client. Empty config means server-owned by
 // construction (offline bundles are always server-mirrored), so it returns
 // true to stay on the pinned path. Pure helper so it is unit-testable.
+//
+// A1: origin comparison is scheme + hostname (case-insensitive) + effective
+// port — NOT a string prefix. The old HasPrefix let
+// http://vmr:3001.evil.com/x pass as "server" when ServerURL was
+// http://vmr:3001. Default ports are normalized (https:443, http:80) so an
+// explicit :443 does not dodge the gate.
 func isServerBundleURL(cfg Config, rawURL string) bool {
 	u := strings.TrimSpace(rawURL)
 	if u == "" {
+		return false
+	}
+	parsed, err := url.Parse(u)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" {
 		return false
 	}
 	var candidates []string
@@ -3570,11 +3598,34 @@ func isServerBundleURL(cfg Config, rawURL string) bool {
 		return true
 	}
 	for _, c := range candidates {
-		if strings.HasPrefix(u, c) {
-			return true
+		cu, cerr := url.Parse(c)
+		if cerr != nil {
+			continue
 		}
+		if !strings.EqualFold(parsed.Scheme, cu.Scheme) {
+			continue
+		}
+		if !strings.EqualFold(parsed.Hostname(), cu.Hostname()) {
+			continue
+		}
+		if serverURLPort(parsed) != serverURLPort(cu) {
+			continue
+		}
+		return true
 	}
 	return false
+}
+
+// serverURLPort normalizes the effective port (explicit or scheme-default)
+// so http://h and http://h:80 compare equal but http://h:8080 does not.
+func serverURLPort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return "443"
+	}
+	return "80"
 }
 
 func handleOfflinePkgInstall(cfg Config, params map[string]interface{}) (string, int) {

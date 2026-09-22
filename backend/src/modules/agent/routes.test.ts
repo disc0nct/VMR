@@ -221,3 +221,62 @@ describe("GET /api/v1/agent/posture/* (Lynis + Apotrope mirror)", () => {
     }
   });
 });
+
+describe("S2: ?serverUrl= reflected script injection", () => {
+  // Install scripts run as Administrator/root: a quote/newline/$() breakout
+  // in the anonymous ?serverUrl= param would be remote code execution.
+  // Bar: attacker bytes may ride along INSIDE escaped quoted strings, but
+  // must never form a live statement. Validation rejects non-URL shapes;
+  // escaping neutralizes the rest; failover lists drop non-URLs entirely.
+  const psAssignment = (text: string) => {
+    const line = text.split("\n").find((l) => l.startsWith("$ServerUrl = "));
+    expect(line).toBeDefined();
+    return line!;
+  };
+  const shAssignment = (text: string) => {
+    const line = text.split("\n").find((l) => l.startsWith("SERVER_URL="));
+    expect(line).toBeDefined();
+    return line!;
+  };
+  it("ps1: quote-breakout cannot form a live statement", async () => {
+    const r = await request(app).get("/api/v1/agent/install.ps1?serverUrl=" + encodeURIComponent('http://h/";Write-Host S2PWNED;"'));
+    expect(r.status).toBe(200);
+    // every double-quote inside the assignment is backtick-escaped
+    expect(psAssignment(r.text)).toMatch(/^\$ServerUrl = "(`.|[^"`])*"\r?$/);
+    // no live attacker line anywhere in the script
+    expect(r.text).not.toMatch(/^Write-Host S2PWNED/m);
+  });
+  it("win7 ps1: same contract", async () => {
+    const r = await request(app).get("/api/v1/agent/install-win7.ps1?serverUrl=" + encodeURIComponent('http://h/";Write-Host S2PWNED;"'));
+    expect(r.status).toBe(200);
+    expect(psAssignment(r.text)).toMatch(/^\$ServerUrl = "(`.|[^"`])*"\r?$/);
+    expect(r.text).not.toMatch(/^Write-Host S2PWNED/m);
+  });
+  it("sh: quote-breakout cannot form a live statement", async () => {
+    const r = await request(app).get("/api/v1/agent/install.sh?serverUrl=" + encodeURIComponent('http://h/";echo S2PWNED;"'));
+    expect(r.status).toBe(200);
+    expect(shAssignment(r.text)).toMatch(/^SERVER_URL="(\\.|[^"\\])*"\r?$/);
+    expect(r.text).not.toMatch(/^echo S2PWNED/m);
+  });
+  it("newline in a # comment cannot start a live line", async () => {
+    for (const p of ["/api/v1/agent/install.ps1", "/api/v1/agent/install.sh", "/api/v1/agent/install-win7.ps1"]) {
+      const r = await request(app).get(p + "?serverUrl=" + encodeURIComponent("http://h\nS2PWNED"));
+      expect(r.status).toBe(200);
+      expect(r.text).not.toMatch(/^S2PWNED/m);
+    }
+  });
+  it("valid-but-tricky URL ($() interpolation) is escaped, not executed", async () => {
+    const evil = "http://h/$(S2PWNED)";
+    const ps = await request(app).get("/api/v1/agent/install.ps1?serverUrl=" + encodeURIComponent(evil));
+    expect(ps.status).toBe(200);
+    // the executable assignment carries no raw $() (every $ backtick-escaped)
+    const psLine = psAssignment(ps.text);
+    expect(psLine).not.toMatch(/(?<!`)\$\(/);
+    expect(psLine).toContain("`$(");
+    const sh = await request(app).get("/api/v1/agent/install.sh?serverUrl=" + encodeURIComponent(evil));
+    expect(sh.status).toBe(200);
+    const shLine = shAssignment(sh.text);
+    expect(shLine).not.toMatch(/(?<!\\)\$\(/);
+    expect(shLine).toContain("\\$(");
+  });
+});

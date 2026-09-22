@@ -58,6 +58,14 @@ function op(role = "Operator") {
   return `Bearer ${jwt.sign({ sub: "enf-op", email: "enf-op@test.local", role, tenantId: "t_default" }, JWT_SECRET, { expiresIn: "1h" })}`;
 }
 
+// S3: the device-path JWT fallback is tenant-bound — a JWT only passes the
+// gate for devices of its OWN tenant. Tests below use fresh non-default
+// tenants, so they mint matching-tenant JWTs (the legacy t_default claim
+// correctly 404s on foreign devices).
+function opFor(role: string, tenantId: string) {
+  return `Bearer ${jwt.sign({ sub: "enf-op", email: "enf-op@test.local", role, tenantId }, JWT_SECRET, { expiresIn: "1h" })}`;
+}
+
 /** Fake express req carrying a (possibly verified) TLS peer cert. No egress. */
 function fakeReq(opts: { fpHeader?: string; jwt?: string; cert?: any; authorized?: boolean } = {}) {
   const headers: Record<string, string> = {};
@@ -210,7 +218,7 @@ describe("device gate under enforce (isolated test.db)", () => {
       expect(await deviceIdentityCheck(fpOk, dev.id)).toBe("ok");
       expect(fpOk.authMethod).toBe("fingerprint");
       expect(await latestGateAudit(dev.id)).toMatchObject({ authMethod: "fingerprint" });
-      const jwtOk: any = fakeReq({ jwt: op() });
+      const jwtOk: any = fakeReq({ jwt: opFor("Operator", tenant.id) });
       expect(await deviceIdentityCheck(jwtOk, dev.id)).toBe("ok");
       expect(jwtOk.authMethod).toBe("jwt");
       expect(await deviceIdentityCheck(fakeReq({ fpHeader: "00".repeat(32) }), dev.id))
@@ -325,9 +333,9 @@ describe("device gate under enforce (isolated test.db)", () => {
     // Dashboard-created device (null pin): JWT is its only device-path credential.
     const dev = await createDevice("enf-jwtdev-" + uid(), { tenantId: tenant.id, fp: null });
     try {
-      expect(await deviceIdentityCheck(fakeReq({ jwt: op() }), dev.id)).toEqual(ENFORCE_401);
+      expect(await deviceIdentityCheck(fakeReq({ jwt: opFor("Operator", tenant.id) }), dev.id)).toEqual(ENFORCE_401);
       const r = await request(app).post(`/api/v1/agents/${dev.id}/heartbeat`)
-        .set("Authorization", op()).send({ status: "online" });
+        .set("Authorization", opFor("Operator", tenant.id)).send({ status: "online" });
       expect(r.status).toBe(401);
       expect(await latestGateAudit(dev.id)).toBeNull();
     } finally {

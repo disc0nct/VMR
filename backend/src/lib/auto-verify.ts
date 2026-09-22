@@ -9,6 +9,7 @@ import { prisma, isDbAvailable } from './prisma.js';
 import { isSqliteUrl } from './db.js';
 import { FINDING_OPERATOR_CLOSED } from './statuses.js';
 import { isVersionLess, compareVersions, dialectForVendor } from './version.js';
+import type { VersionDialect } from './version.js';
 import { deriveFindingPackage } from './finding-package.js';
 
 function parseJsonField(v: any): any {
@@ -70,22 +71,41 @@ export async function pickSoftwareRow(deviceId: string, pkgName: string): Promis
 
 // Version-like tokens in free-form agent stdout ("upgraded openssl 3.0.2 ->
 // 3.0.14", "postcheck 1.25.3"). The highest token is compared, not the
-// first, so "old -> new" upgrade lines assert the NEW version.
+// first, so "old -> new" upgrade lines assert the NEW version. PEP440-style
+// attached prerelease suffixes (1.0rc1, 1.0a1, 1.2beta) are captured whole —
+// without them the tokenizer reduced 1.0rc1 to "1.0" and every dialect
+// compared the wrong token (L4: pip then "verified" a release candidate).
 export function extractStdoutVersions(stdout: string): string[] {
   if (!stdout || typeof stdout !== 'string') return [];
-  const m = stdout.match(/\d+\.\d+(?:\.\d+)*(?:[-+][A-Za-z0-9.]+)*/g);
+  const m = stdout.match(/\d+\.\d+(?:\.\d+)*(?:[A-Za-z]+\d*|(?:[-+][A-Za-z0-9.]+)+)?/g);
   return m ? [...new Set(m)] : [];
 }
 
 // True when stdout names a version at or above the fixed (target) version.
 // 'latest'/empty targets cannot be asserted — there is nothing to compare.
-export function stdoutAssertsFixedVersion(stdout: string, fixedVersion: string | null | undefined): boolean {
+// L4: dialect-aware (was debian-default): PEP440 (pip) and npm prerelease
+// ordering differ from dpkg verrevcmp, so pip/npm stdout versions were
+// misverified. Callers pass the row/action dialect; default stays debian.
+export function stdoutAssertsFixedVersion(stdout: string, fixedVersion: string | null | undefined, dialect: VersionDialect = 'debian'): boolean {
   if (!stdout || !fixedVersion || fixedVersion === 'latest') return false;
   try {
-    return extractStdoutVersions(stdout).some((v) => compareVersions(v, String(fixedVersion)) >= 0);
+    return extractStdoutVersions(stdout).some((v) => compareVersions(v, String(fixedVersion), dialect) >= 0);
   } catch {
     return false;
   }
+}
+
+// Best-effort dialect for the stdout-assertion arm when no Software row
+// exists to read a vendor from (absence path): evidence vendor first, then
+// the task action (pip_update/npm_update are unambiguous), else debian.
+export function dialectForAbsenceEvidence(taskAction?: string, evJson?: any): VersionDialect {
+  try {
+    const v = (evJson as any)?.software?.vendor || (evJson as any)?.vendor || (evJson as any)?.priorEvidence?.software?.vendor;
+    if (v) return dialectForVendor(v);
+  } catch {}
+  if (taskAction === 'pip_update') return 'pip';
+  if (taskAction === 'npm_update') return 'npm';
+  return 'debian';
 }
 
 // Agent tool-missing signals: "winget: command not found" (bash),
@@ -160,12 +180,16 @@ export interface AbsenceEvalInput {
   // The evidence-named package still has a Software row: the vulnerable
   // package is demonstrably still present, so absence is disproven outright.
   evidenceStillPresent?: boolean;
+  // L4: version dialect for the stdout-assertion arm (pip/npm stdout
+  // versions misverify under dpkg semantics). Defaults to debian.
+  versionDialect?: VersionDialect;
 }
 
 // Central absence verdict. Returns verified + a machine-readable reason for
 // the evidence trail (evidence.absenceReason).
 export function evaluateAbsenceVerification(input: AbsenceEvalInput): { verified: boolean; reason: string } {
   const stdout = typeof input.stdout === 'string' ? input.stdout : '';
+  const dialect: VersionDialect = input.versionDialect || 'debian';
   const exit = input.exitCode;
   if (typeof exit === 'number' && Number.isFinite(exit) && exit !== 0 && exit !== 3010) {
     return { verified: false, reason: 'non-zero-exit' };
@@ -178,7 +202,7 @@ export function evaluateAbsenceVerification(input: AbsenceEvalInput): { verified
   }
   if (input.lifecycleDetector) {
     // EOL verdicts need positive evidence of remediation, never absence.
-    if (stdoutAssertsFixedVersion(stdout, input.targetVersion)) {
+    if (stdoutAssertsFixedVersion(stdout, input.targetVersion, dialect)) {
       return { verified: true, reason: 'stdout-version-asserts-fix' };
     }
     return { verified: false, reason: 'lifecycle-requires-positive-evidence' };
@@ -188,7 +212,7 @@ export function evaluateAbsenceVerification(input: AbsenceEvalInput): { verified
     return { verified: true, reason: 'software-removed-by-intent' };
   }
   // Updates: absence alone proves nothing without a version assertion.
-  if (stdoutAssertsFixedVersion(stdout, input.targetVersion)) {
+  if (stdoutAssertsFixedVersion(stdout, input.targetVersion, dialect)) {
     return { verified: true, reason: 'stdout-version-asserts-fix' };
   }
   return { verified: false, reason: 'absence-without-positive-evidence' };
@@ -283,11 +307,12 @@ export async function verifyTaskSemantics(task: any): Promise<VerifyOutcome> {
       stdout,
       exitCode: exit,
       evidenceStillPresent,
+      versionDialect: dialectForAbsenceEvidence(task.action, evJson),
     });
     verified = absence.verified;
     evidence.method = 'software-removed';
     evidence.absenceReason = absence.reason;
-    evidence.stdoutAssertsFix = stdoutAssertsFixedVersion(stdout, targetVersion);
+    evidence.stdoutAssertsFix = stdoutAssertsFixedVersion(stdout, targetVersion, dialectForAbsenceEvidence(task.action, evJson));
     evidence.evidenceSoftwareName = evidenceSoftwareName;
     evidence.searchedPkg = wanted;
     evidence.softwareMissing = true;

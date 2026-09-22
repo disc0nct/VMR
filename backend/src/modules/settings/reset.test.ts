@@ -1,6 +1,7 @@
 import { describe, it, expect, afterAll } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import { app } from '../../main.js';
@@ -26,7 +27,11 @@ const dbUrl = String(process.env.DATABASE_URL || '');
 const isolatedTestDb = /(^|[\\/])test\.db(\?.*)?$/.test(dbUrl);
 const destructive = process.env.VMR_TEST_DESTRUCTIVE === '1' || isolatedTestDb;
 const itDestructive = destructive ? it : it.skip;
-const PRISMA_DIR = 'prisma';
+// T2: anchor to THIS file's location — vitest cwd is the repo root, not
+// backend/, so a cwd-relative 'prisma' silently no-ops the snapshot while
+// the destructive wipe still executes (wiping test.db for every later file).
+// backend/src/modules/settings -> 3x up = backend/ -> prisma/.
+const PRISMA_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..', 'prisma');
 let snapDir: string | null = null;
 function snapshotTestDb() {
   if (!isolatedTestDb || !fs.existsSync(path.join(PRISMA_DIR, 'test.db'))) return;

@@ -282,6 +282,26 @@ export async function deviceIdentityCheck(req: any, deviceId: string): Promise<'
           if (!WRITE_ROLES.includes(role)) {
             roleDenied = true;
           } else if (!(await isTokenRevoked(h.slice(7)))) {
+            // S3: bind the JWT to THIS device's tenant. Previously any
+            // tenant's write-role JWT passed the gate for any device, and
+            // downstream req.user stayed unset so tenant guards degraded to
+            // the default tenant (cross-tenant drive + self-404 for
+            // non-default tenants). SuperAdmin bypasses (platform view).
+            // 404 (not 403) on mismatch: do not disclose cross-tenant
+            // existence — same convention as the route-level tenant guards.
+            if (role !== 'SuperAdmin') {
+              let jwtTenantId: string | null = null;
+              try {
+                const { resolveJwtTenantStrict } = await import('./lib/tenant.js');
+                jwtTenantId = await resolveJwtTenantStrict(decoded?.tenantId);
+              } catch { jwtTenantId = null; }
+              if (!jwtTenantId || String(jwtTenantId) !== String((dev as any)?.tenantId)) {
+                return { status: 404, error: 'Not found' };
+              }
+            }
+            // S3: populate req.user so downstream tenant guards
+            // (assertTaskInTenant/deviceInTenant) resolve the real tenant.
+            try { (req as any).user = { id: decoded.sub, email: decoded.email, role, tenantId: decoded.tenantId }; } catch {}
             jwtOk = true;
           }
         } catch {}

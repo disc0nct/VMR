@@ -240,6 +240,20 @@ func TestAllDistroIsServerBundleURL(t *testing.T) {
 	if isServerBundleURL(cfg, "") {
 		t.Fatal("empty URL must not route pinned")
 	}
+	// A1: prefix-confusion must not pass — a sibling domain sharing the
+	// string prefix is a different origin.
+	if isServerBundleURL(cfg, "https://vmr.example.com:3001.evil.com/api/v1/agent/packages/nginx.apk") {
+		t.Fatal("prefix-sibling domain must not route pinned")
+	}
+	if isServerBundleURL(cfg, "https://vmr.example.com:3002/api/v1/agent/packages/nginx.apk") {
+		t.Fatal("same host with a different port must not route pinned")
+	}
+	if isServerBundleURL(cfg, "http://vmr.example.com:3001/api/v1/agent/packages/nginx.apk") {
+		t.Fatal("same host with a different scheme must not route pinned")
+	}
+	if !isServerBundleURL(cfg, "https://VMR.EXAMPLE.COM:3001/api/v1/agent/packages/nginx.apk") {
+		t.Fatal("hostname comparison must be case-insensitive")
+	}
 }
 
 func TestAllDistroExecLinuxCfgThreading(t *testing.T) {

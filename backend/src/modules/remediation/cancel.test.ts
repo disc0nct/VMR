@@ -49,7 +49,7 @@ async function cleanup(devId: string) {
 
 describe('task cancel endpoint', () => {
   it('cancels a scheduled task (finding demoted to open, audited)', async () => {
-    if (!(await isDbAvailable())) return;
+    expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
     const { tenant, dev } = await mkDevice(uid());
     try {
       const vuln: any = await prisma.vulnerability.create({ data: { cveId: 'CVE-2099-1' + uid(), cvss: 5 } as any });
@@ -72,7 +72,7 @@ describe('task cancel endpoint', () => {
   }, 30000);
 
   it('cancels a dispatched task; refuses pending_approval (use reject) and terminal states', async () => {
-    if (!(await isDbAvailable())) return;
+    expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
     const { tenant, dev } = await mkDevice(uid());
     try {
       const t1: any = await mkTask(tenant.id, dev.id, 'dispatched');
@@ -94,7 +94,7 @@ describe('task cancel endpoint', () => {
   }, 30000);
 
   it('requires reason >= 5 chars and Operator+ role; cancelled tasks are deletable and unschedulable', async () => {
-    if (!(await isDbAvailable())) return;
+    expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
     const { tenant, dev } = await mkDevice(uid());
     try {
       const t1: any = await mkTask(tenant.id, dev.id, 'scheduled');
@@ -115,7 +115,7 @@ describe('task cancel endpoint', () => {
   }, 30000);
 
   it('late agent result on a cancelled task is kept for forensics but answered 409 (no state flip)', async () => {
-    if (!(await isDbAvailable())) return;
+    expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
     const { tenant, dev } = await mkDevice(uid());
     try {
       const t1: any = await mkTask(tenant.id, dev.id, 'dispatched');

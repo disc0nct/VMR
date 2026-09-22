@@ -63,3 +63,42 @@ jobs:
         run: GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o /tmp/vmr-agent-linux-amd64 .
       - working-directory: agent/supervisor
         run: GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o /tmp/vmr-agent-windows-amd64.exe .
+
+  # T3: the Playwright smoke (login → findings → remediate → audit CHAIN
+  # VALID) was README-documented but never ran anywhere automated. This job
+  # boots the real stack (sqlite backend + prod frontend) and runs it.
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci
+      - working-directory: backend
+        run: npx prisma generate
+      - working-directory: backend
+        run: npx prisma migrate deploy
+      - working-directory: backend
+        run: npm run build
+      - working-directory: backend
+        run: npm run seed
+      - working-directory: frontend
+        run: npx next build
+      - run: npx playwright install --with-deps chromium
+      - name: boot stack and run smoke
+        run: |
+          (cd backend && node dist/main.js > /tmp/vmr-backend.log 2>&1 & echo $! > /tmp/vmr-backend.pid)
+          (cd frontend && npx next start -p 3000 > /tmp/vmr-frontend.log 2>&1 & echo $! > /tmp/vmr-frontend.pid)
+          for i in $(seq 1 30); do curl -sf http://localhost:3001/health >/dev/null && break; sleep 2; done
+          curl -sf http://localhost:3001/health
+          for i in $(seq 1 30); do curl -sf http://localhost:3000/login >/dev/null && break; sleep 2; done
+          npx playwright test --config playwright.config.ts
+      - name: dump server logs on failure
+        if: failure()
+        run: tail -n 200 /tmp/vmr-backend.log /tmp/vmr-frontend.log
+      - name: stop stack
+        if: always()
+        run: kill $(cat /tmp/vmr-backend.pid) $(cat /tmp/vmr-frontend.pid) || true

@@ -101,7 +101,7 @@ afterEach(() => {
 
 describe("device gate authMethod audit field (Task 4, additive)", () => {
   it("fingerprint path: heartbeat 200 + audit authMethod=fingerprint", async () => {
-    if (!(await isDbAvailable())) return;
+    expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
     const dev = await createDevice("gate-fp-" + uid(), FP);
     try {
       const r = await request(app).post(`/api/v1/agents/${dev.id}/heartbeat`)
@@ -112,7 +112,7 @@ describe("device gate authMethod audit field (Task 4, additive)", () => {
   }, 30000);
 
   it("jwt path: heartbeat 200 + audit authMethod=jwt (dashboard-created, null pin)", async () => {
-    if (!(await isDbAvailable())) return;
+    expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
     const dev = await createDevice("gate-jwt-" + uid(), null);
     try {
       const r = await request(app).post(`/api/v1/agents/${dev.id}/heartbeat`)
@@ -123,7 +123,7 @@ describe("device gate authMethod audit field (Task 4, additive)", () => {
   }, 30000);
 
   it("cert path: verified client cert matching the pin -> ok + authMethod=cert (+device authority)", async () => {
-    if (!(await isDbAvailable())) return;
+    expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
     const dev = await createDevice("gate-cert-" + uid(), FP);
     try {
       const req: any = fakeReq({ cert: { fingerprint256: colonFp, serialNumber: "GATE-CLEAN-01" }, authorized: true });
@@ -136,7 +136,7 @@ describe("device gate authMethod audit field (Task 4, additive)", () => {
   }, 30000);
 
   it("cert takes precedence when both cert and header pin are present (dual-trust evidence)", async () => {
-    if (!(await isDbAvailable())) return;
+    expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
     const dev = await createDevice("gate-dual-" + uid(), FP);
     try {
       const req: any = fakeReq({ fpHeader: FP, cert: { fingerprint256: colonFp, serialNumber: "GATE-CLEAN-02" }, authorized: true });
@@ -146,7 +146,7 @@ describe("device gate authMethod audit field (Task 4, additive)", () => {
   }, 30000);
 
   it("unverified client cert is ignored: fingerprint still wins, no cert authority", async () => {
-    if (!(await isDbAvailable())) return;
+    expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
     const dev = await createDevice("gate-unver-" + uid(), FP);
     try {
       const req: any = fakeReq({ fpHeader: FP, cert: { fingerprint256: colonFp, serialNumber: "GATE-UNVER-01" }, authorized: false });
@@ -159,7 +159,7 @@ describe("device gate authMethod audit field (Task 4, additive)", () => {
   }, 30000);
 
   it("unknown device: fallthrough 404 with NO gate audit row (no phantom auth)", async () => {
-    if (!(await isDbAvailable())) return;
+    expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
     const ghost = "dev_ghost_" + uid();
     const r = await request(app).post(`/api/v1/agents/${ghost}/heartbeat`)
       .set("X-VMR-Cert-Fingerprint", FP).send({ status: "online" });
@@ -181,7 +181,7 @@ describe("getVerifiedPeerCert (TLS nowy only, never headers)", () => {
 
 describe("CRL-DP wiring in the device gate (default-off, never denial on outage)", () => {
   it("revoked serial via a live DP -> 401 Device certificate revoked (same envelope)", async () => {
-    if (!(await isDbAvailable())) return;
+    expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
     const dp = await startDpServer(["dp-revoked-01", "other-serial"]);
     const dev = await createDevice("gate-dprev-" + uid(), FP);
     try {
@@ -194,7 +194,7 @@ describe("CRL-DP wiring in the device gate (default-off, never denial on outage)
   }, 30000);
 
   it("clean serial via a live DP -> ok (DP consult passes through)", async () => {
-    if (!(await isDbAvailable())) return;
+    expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
     const dp = await startDpServer(["someone-else-revoked"]);
     const dev = await createDevice("gate-dpok-" + uid(), FP);
     try {
@@ -206,7 +206,7 @@ describe("CRL-DP wiring in the device gate (default-off, never denial on outage)
   }, 30000);
 
   it("DP outage -> existing behavior exactly (ok, never denial, never throw)", async () => {
-    if (!(await isDbAvailable())) return;
+    expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
     const dev = await createDevice("gate-dpout-" + uid(), FP);
     try {
       process.env.VMR_CRL_DP_URL = "http://127.0.0.1:9/vmr-crl.json"; // refused: outage
@@ -217,7 +217,7 @@ describe("CRL-DP wiring in the device gate (default-off, never denial on outage)
   }, 30000);
 
   it("default (no DP URL, no client cert) leaves the gate untouched: fp + jwt + 401 shapes hold", async () => {
-    if (!(await isDbAvailable())) return;
+    expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
     const dev = await createDevice("gate-dflt-" + uid(), FP);
     try {
       const fpOk: any = fakeReq({ fpHeader: FP });

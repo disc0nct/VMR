@@ -142,7 +142,7 @@ func dotnet48Present() bool {
 	if runtime.GOOS != "windows" {
 		return true
 	}
-	out, err := exec.Command("reg", "query", `HKLM\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full`, "/v", "Release").CombinedOutput()
+	out, err := runQuery("reg", "query", `HKLM\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full`, "/v", "Release")
 	if err != nil {
 		return false
 	}

@@ -49,6 +49,7 @@ const STATUS_LABELS: Record<string, string> = {
   verified_fixed: "Verified fixed",
   rolled_back: "Rolled back",
   rejected: "Rejected",
+  cancelled: "Cancelled",
   open: "Open",
   triaged: "Triaged",
   dismissed: "Dismissed",
@@ -87,6 +88,7 @@ const STATUS_CHIP_COLORS: Record<string, StatusChipColor> = {
   false_positive: "default",
   risk_accepted: "default",
   rolled_back: "default",
+  cancelled: "default",
 };
 export function statusChipColor(s: string): StatusChipColor {
   return STATUS_CHIP_COLORS[String(s)] ?? "default";

@@ -9,7 +9,7 @@ import { mtlsEnforceDeniesDevice } from '../../lib/mtls.js';
 import type { FetchImpl } from '../../lib/offline-pkg-sources.js';
 import { hashPayloadShort } from '../../lib/hash.js';
 import { isVersionLess, compareVersions, dialectForVendor } from '../../lib/version.js';
-import { pickSoftwareRow, evaluateAbsenceVerification, isLifecycleDetectorFinding, stdoutAssertsFixedVersion } from '../../lib/auto-verify.js';
+import { pickSoftwareRow, evaluateAbsenceVerification, isLifecycleDetectorFinding, stdoutAssertsFixedVersion, dialectForAbsenceEvidence } from '../../lib/auto-verify.js';
 import { deriveFindingPackage } from '../../lib/finding-package.js';
 import { taskIndexFields, isKernelPinnedPkg } from '../../lib/finding-index.js';
 import { policyScoped, policiesScoped, policiesForTenant } from '../../lib/policy.js';
@@ -623,7 +623,7 @@ remediationRouter.post('/preview', async (req: any, res) => {
         select: { id: true },
       });
       const recent = await prisma.remediationTask.findFirst({
-        where: { deviceId: f.deviceId, action: suggested, status: { in: ['failed', 'verified', 'success', 'rolled_back', 'rejected', 'verify_failed'] }, OR: [{ targetCve: f.vulnerability.cveId }, ...(entryPkg ? [{ targetPkg: entryPkg }] : [])], updatedAt: { gte: new Date(Date.now() - 24 * 60 * 60 * 1000) } },
+        where: { deviceId: f.deviceId, action: suggested, status: { in: ['failed', 'verified', 'success', 'rolled_back', 'rejected', 'verify_failed', 'cancelled'] }, OR: [{ targetCve: f.vulnerability.cveId }, ...(entryPkg ? [{ targetPkg: entryPkg }] : [])], updatedAt: { gte: new Date(Date.now() - 24 * 60 * 60 * 1000) } },
         select: { id: true },
       });
       const entry = { deviceId: f.deviceId, hostname: dev?.hostname || f.deviceId, cve: f.vulnerability.cveId, pkg: entryPkg, risk: Number(f.riskScore), action: suggested, ...(suggested === 'software_remove' ? { purge: true } : {}) };
@@ -804,11 +804,17 @@ remediationRouter.post('/', async (req, res) => {
   const { deviceId, findingId, action, params: rawParams, dryRun } = parsed.data;
   // Tenant guard (round-3 TN2): a task may only target a device of the
   // caller's tenant - scheduling is a write into that host's command queue.
+  // The guard's device row also sources the task's tenant stamp below (W2).
+  // deviceInTenant is deliberately claim-strict even for SuperAdmin (TN2
+  // lock tests pin that contract) - platform-view needs are served by
+  // taskTenantAllowed on per-task routes, not here.
+  let targetTenantId: string | null = null;
   {
     const { deviceInTenant } = await import('../../lib/tenant.js');
     if (await isDbAvailable()) {
       const devRow = await deviceInTenant(deviceId, req);
       if (!devRow) return res.status(404).json({ error: 'Device not found', code: 'NOT_FOUND' });
+      targetTenantId = String((devRow as any)?.tenantId || '') || null;
     }
   }
   // Param contract normalization (live E2E 2026-09-14: numeric `port` and
@@ -871,8 +877,17 @@ remediationRouter.post('/', async (req, res) => {
     } catch { /* mirror unavailable — legacy fallback path still applies */ }
   }
   const data = await withDb(async () => {
-    const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
-    const tenantId = tenant?.id || 't_default';
+    // W2: stamp the TARGET device's tenant, not the platform default. The
+    // old findFirst({name:'default'}) attributed tenant-B tasks to the
+    // default tenant (invisible to B, visible to default-tenant operators).
+    let tenantId = targetTenantId;
+    if (!tenantId) {
+      try {
+        const { currentTenantId } = await import('../../lib/tenant.js');
+        tenantId = await currentTenantId(req);
+      } catch {}
+    }
+    if (!tenantId) tenantId = 't_default';
     const isSqlite = isSqliteUrl();
     const task: any = await prisma.remediationTask.create({
       data: {
@@ -953,6 +968,36 @@ export async function previewDispatchGates(task: any): Promise<{ kb: { ok: boole
 }
 
 export async function approveTaskById(id: string, user: any, body: any, headers: any = {}) {  // Shared approve core: identical rules for the single route and bulk ops.
+  // L1: per-task approve mutex (single-process). The approvals array lives in
+  // a JSON column with no portable atomic compare (sqlite TEXT vs pg Json),
+  // so the whole read-modify-write-verify below is serialized per task id:
+  // concurrent approvers queue here and each sees the previous writer's
+  // state, making the union convergent (a verify-only check still loses when
+  // two writers fully serialize back-to-back). The merge loop inside heals
+  // residual cross-process interleaves; honest 409 covers the rest.
+  // No deadlock: the core never re-enters itself, the lock always releases
+  // (try/finally), and distinct tasks proceed in parallel. The check-and-set
+  // is synchronous (no await between has() and set()), so it is atomic.
+  return withApproveLock(id, () => approveTaskByIdInner(id, user, body, headers));
+}
+
+const approveLocks = new Map<string, Promise<void>>();
+async function withApproveLock<T>(id: string, fn: () => Promise<T>): Promise<T> {
+  while (approveLocks.has(id)) {
+    try { await approveLocks.get(id); } catch {}
+  }
+  let release!: () => void;
+  const mine = new Promise<void>((res) => { release = res; });
+  approveLocks.set(id, mine);
+  try {
+    return await fn();
+  } finally {
+    if (approveLocks.get(id) === mine) approveLocks.delete(id);
+    release();
+  }
+}
+
+async function approveTaskByIdInner(id: string, user: any, body: any, headers: any = {}) {
   // Throws VmrError with the same codes the single route returns.
   const req = { params: { id }, body: body ?? {}, headers, user } as any;
   const bodyErr = validateBody(req.body, { strings: ['approverId', 'actorId', 'reason'], numbers: ['riskScore', 'risk'], booleans: ['kev'], objects: ['finding', 'vulnerability', '_finding'] });
@@ -983,20 +1028,6 @@ export async function approveTaskById(id: string, user: any, body: any, headers:
     throw new VmrError('CONFLICT', 'approverId must match the authenticated user — a second human must approve with their own credentials');
   }
   const approverId = jwtActor;
-
-  // Load existing approvals from resultJson.approvals (String guard)
-  const curResult: any = parseJsonField(task.resultJson) || {};
-  let existingApprovals: string[] = Array.isArray(curResult.approvals) ? [...curResult.approvals] : [];
-  // legacy single approvalId compat
-  if (!existingApprovals.length && task.approvalId) existingApprovals = [String(task.approvalId)];
-
-  // Idempotent duplicate approver check: if already approved by this actor, return current state.
-  // This doubles as quorum protection — the same identity can never count twice toward two approvals.
-  if (existingApprovals.includes(approverId)) {
-    // still audit for traceability but not duplicate count?
-    audit('remediation.approved_duplicate', task.id, { approverId, approvals: existingApprovals }, { status: task.status });
-    return ({ task, approvals: existingApprovals, message: 'Already approved by this actor', duplicate: true, gatePreview: await previewDispatchGates(task) });
-  }
 
   // Resolve requiresTwoApprovals policy: auto_remediate.configJson.kevRequiresTwoApprovals
   // plus criticalAssetsRequireTwoApprovals (secure default ON): tier-4 assets
@@ -1070,11 +1101,74 @@ export async function approveTaskById(id: string, user: any, body: any, headers:
     // For approval.test that calls evaluateApproval pure, we still need route behavior: second approval test will pass via pure function, route not needed.
     // Ensure route doesn't crash when finding missing: default to single approval.
   }
-  // Evaluate
-  const evaluated = evaluateApproval({ approvals: existingApprovals, status: task.status, finding: findingForCheck || { vulnerability:{kev:false}, riskScore:0 }, policyConfig, approverId });
-  const newResult = { ...curResult, approvals: evaluated.approvals, lastApprover: approverId, requiresTwo: evaluated.needsTwo };
-  const newStatus = evaluated.newStatus;
-  const updated = await updateTask(task.id, where, { resultJson: newResult, status: newStatus, approvalId: evaluated.approvals[0] || approverId });
+  // L1: optimistic-merge approve (bounded). Two approvers racing the KEV /
+  // critical-asset two-human quorum could both read the same approvals array
+  // and last-write-wins, silently dropping the first approval so the quorum
+  // never reaches 2. Union is convergent: re-read, merge, rewrite, then
+  // verify our approval landed; a concurrent approver's overwrite just
+  // triggers one more merge pass. After N passes without landing, fail
+  // honestly with 409 instead of pretending the quorum advanced. The
+  // conditional write additionally refuses to overwrite a task that left
+  // pending_approval under us (reject/delete mover wins; re-read throws).
+  // Runs AFTER policy/finding resolution above (evaluateApproval needs them).
+  const APPROVE_MERGE_ATTEMPTS = 3;
+  let evaluated: any = null;
+  let existingApprovals: string[] = [];
+  let newStatus = 'pending_approval';
+  let updated: any = null;
+  for (let attempt = 0; attempt < APPROVE_MERGE_ATTEMPTS && !updated; attempt++) {
+    const fresh = await loadTask(req.params.id);
+    if (!fresh) throw new VmrError('NOT_FOUND', 'Not found');
+    if (fresh.task.status !== 'pending_approval') throw new VmrError('CONFLICT', `Cannot approve from ${fresh.task.status}`);
+    // Load existing approvals from resultJson.approvals (String guard)
+    const freshResult: any = parseJsonField(fresh.task.resultJson) || {};
+    let freshApprovals: string[] = Array.isArray(freshResult.approvals) ? [...freshResult.approvals] : [];
+    // legacy single approvalId compat
+    if (!freshApprovals.length && fresh.task.approvalId) freshApprovals = [String(fresh.task.approvalId)];
+
+    // Idempotent duplicate approver check: if already approved by this actor, return current state.
+    // This doubles as quorum protection — the same identity can never count twice toward two approvals.
+    if (freshApprovals.includes(approverId)) {
+      // still audit for traceability but not duplicate count?
+      audit('remediation.approved_duplicate', task.id, { approverId, approvals: freshApprovals }, { status: task.status });
+      return ({ task: fresh.task, approvals: freshApprovals, message: 'Already approved by this actor', duplicate: true, gatePreview: await previewDispatchGates(fresh.task) });
+    }
+
+    existingApprovals = freshApprovals;
+    evaluated = evaluateApproval({ approvals: freshApprovals, status: fresh.task.status, finding: findingForCheck || { vulnerability:{kev:false}, riskScore:0 }, policyConfig, approverId });
+    const newResult = { ...freshResult, approvals: evaluated.approvals, lastApprover: approverId, requiresTwo: evaluated.needsTwo };
+    newStatus = evaluated.newStatus;
+    if (where === 'db' && await isDbAvailable()) {
+      try {
+        const isSqlite = isSqliteUrl();
+        const r = await prisma.remediationTask.updateMany({
+          where: { id: task.id, status: 'pending_approval' },
+          data: {
+            resultJson: (isSqlite ? JSON.stringify(newResult) : newResult) as any,
+            status: newStatus,
+            approvalId: evaluated.approvals[0] || approverId,
+            updatedAt: new Date(),
+          },
+        });
+        if (r.count !== 1) continue; // state moved under us — re-read loop throws CONFLICT honestly
+      } catch { continue; }
+    } else {
+      await updateTask(task.id, where, { resultJson: newResult, status: newStatus, approvalId: evaluated.approvals[0] || approverId });
+    }
+    // Verify our approval survived (a concurrent approver may have
+    // overwritten between our write and now — the next pass re-merges).
+    const verify = await loadTask(req.params.id);
+    const verifyResult: any = parseJsonField(verify?.task?.resultJson) || {};
+    const verifyApprovals: string[] = Array.isArray(verifyResult.approvals) ? verifyResult.approvals : [];
+    if (verify && verifyApprovals.includes(approverId)) {
+      // Our approval is recorded — take the current row as truth whether it
+      // is still pending (quorum open) or already moved on (quorum met).
+      updated = verify.task;
+      newStatus = String(verify.task.status);
+    }
+  }
+  if (!updated) throw new VmrError('CONFLICT', 'Approval race: could not record approval after retries — refresh and approve again');
+  // (finding/policy resolution above feeds the merge loop below.)
   // Approval complete (status moved out of pending_approval) -> finding shows
   // remediation_approved; re-approval of a pending task leaves it untouched.
   if (String(newStatus) === 'scheduled') await promoteLinkedFinding(task.findingId, 'remediation_approved', ['open', 'triaged', 'failed']);
@@ -2569,10 +2663,11 @@ remediationRouter.post('/:id/verify', async (req, res) => {
         stdout,
         exitCode: exit,
         evidenceStillPresent,
+        versionDialect: dialectForAbsenceEvidence(task.action, evidenceJson),
       });
       verified = absence.verified;
       evidence.absenceReason = absence.reason;
-      evidence.stdoutAssertsFix = stdoutAssertsFixedVersion(stdout, targetVersion);
+      evidence.stdoutAssertsFix = stdoutAssertsFixedVersion(stdout, targetVersion, dialectForAbsenceEvidence(task.action, evidenceJson));
       // Method label is action-aware: "software-removed" only describes
       // software_remove tasks; for updates the absence case is a
       // package-absence check (the shared "software-removed" label on

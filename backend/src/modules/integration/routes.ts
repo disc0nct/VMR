@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import dns from 'node:dns/promises';
-import { dispatch, createJiraTicket, dispatchLog, getDispatchLogs } from './dispatcher.js';
+import { dispatch, createJiraTicket, getDispatchLogs } from './dispatcher.js';
 import { prisma } from '../../lib/prisma.js';
 import { withDb } from '../../lib/db.js';
 export const integrationRouter = Router();
@@ -103,7 +103,19 @@ integrationRouter.get('/', (_req, res) => {
   });
 });
 
-integrationRouter.get('/webhooks', (_req, res) => res.json({ webhooks }));
+// S1 tenant scoping: a tenant sees its own webhooks + global (unowned)
+// seeds; SuperAdmin sees all. Webhook URLs are integration endpoints —
+// never leak another tenant's targets cross-tenant.
+integrationRouter.get('/webhooks', async (req, res) => {
+  try {
+    if ((req as any)?.user?.role === 'SuperAdmin') return res.json({ webhooks });
+    const { currentTenantId } = await import('../../lib/tenant.js');
+    const tenantId = await currentTenantId(req as any).catch(() => null);
+    return res.json({ webhooks: webhooks.filter(w => !w.tenantId || (tenantId && String(w.tenantId) === String(tenantId))) });
+  } catch {
+    return res.json({ webhooks: webhooks.filter(w => !w.tenantId) });
+  }
+});
 integrationRouter.post('/webhooks', async (req, res) => {
   const { url, event, secret } = req.body ?? {};
   if (!url || !event) return res.status(400).json({ error: 'url and event required', code: 'VALIDATION' });
@@ -117,7 +129,14 @@ integrationRouter.post('/webhooks', async (req, res) => {
   }
   if (typeof event !== 'string' || !event.trim()) return res.status(400).json({ error: 'event must be a non-empty string', code: 'VALIDATION' });
   if (secret !== undefined && typeof secret !== 'string') return res.status(400).json({ error: 'secret must be a string when provided', code: 'VALIDATION' });
-  const wh = { id: 'wh_' + Math.random().toString(36).slice(2,6), url, event, enabled: true, secret: secret ? '***' : undefined };
+  // S1: stamp the caller's tenant so this webhook fires only for its own
+  // tenant's events. SuperAdmin without a tenant claim registers global.
+  let ownerTenant: string | null = null;
+  try {
+    const { currentTenantId } = await import('../../lib/tenant.js');
+    ownerTenant = await currentTenantId(req as any).catch(() => null);
+  } catch {}
+  const wh = { id: 'wh_' + Math.random().toString(36).slice(2,6), url, event, enabled: true, secret: secret ? '***' : undefined, ...(ownerTenant ? { tenantId: ownerTenant } : {}) };
   webhooks.push(wh);
   res.status(201).json({ webhook: wh });
 });
@@ -126,6 +145,19 @@ integrationRouter.post('/webhooks/:id/test', async (req, res) => {
   try {
     const wh = webhooks.find(w => w.id === req.params.id);
     if (!wh) return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
+    // S1: a tenant may only test its own webhooks (global seeds are testable
+    // by anyone — they never reach the network). Foreign webhooks read as 404.
+    if ((req as any)?.user?.role !== 'SuperAdmin' && (wh as any).tenantId) {
+      try {
+        const { currentTenantId } = await import('../../lib/tenant.js');
+        const caller = await currentTenantId(req as any).catch(() => null);
+        if (!caller || String((wh as any).tenantId) !== String(caller)) {
+          return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
+        }
+      } catch {
+        return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
+      }
+    }
     // Support CEF via header X-VMR-Format or body format
     const format = (req.headers['x-vmr-format'] as string) || req.body?.format || req.query.format as string | undefined;
     const payload = { test: true, finding: { cve: 'CVE-2024-38193', risk: 96 }, webhookId: wh.id };
@@ -199,16 +231,26 @@ integrationRouter.get('/ticketing/test', (_req, res) => {
   return res.json({ ticketing: `${which} configured`, stub: false, lastTicket, url, message: `Ticketing endpoint configured (${which}); use POST /ticketing/jira or the GLPI dispatch for a live ticket.` });
 });
 
-// --- Dispatch log — last 5 dispatches (for hub table) ---
-integrationRouter.get('/dispatches', (req, res) => {
+// --- Dispatch log — last 5 dispatches (for hub table), tenant-scoped (S1):
+// SuperAdmin sees all; a tenant sees untagged fleet entries plus its own.
+async function callerLogTenant(req: any): Promise<string | null | undefined> {
+  if ((req as any)?.user?.role === 'SuperAdmin') return undefined;
+  try {
+    const { currentTenantId } = await import('../../lib/tenant.js');
+    return await currentTenantId(req as any).catch(() => null);
+  } catch {
+    return null;
+  }
+}
+integrationRouter.get('/dispatches', async (req, res) => {
   const limit = Math.min(20, Math.max(1, parseInt(String(req.query.limit || '5'), 10) || 5));
-  const logs = getDispatchLogs(limit);
-  res.json({ dispatches: logs, total: dispatchLog.length });
+  const logs = getDispatchLogs(limit, await callerLogTenant(req));
+  res.json({ dispatches: logs, total: logs.length });
 });
-integrationRouter.get('/logs', (req, res) => {
+integrationRouter.get('/logs', async (req, res) => {
   const limit = Math.min(20, Math.max(1, parseInt(String(req.query.limit || '5'), 10) || 5));
-  const logs = getDispatchLogs(limit);
-  res.json({ logs, dispatches: logs, total: dispatchLog.length });
+  const logs = getDispatchLogs(limit, await callerLogTenant(req));
+  res.json({ logs, dispatches: logs, total: logs.length });
 });
 
 // --- Providers hub — 6 tiles metadata ---

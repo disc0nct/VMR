@@ -198,6 +198,38 @@ describe('remediation routes — approve auth/SoD + result attestation', () => {
     }
   }, 25000); // full 6-step chain on a 100k-audit DB exceeds the 5s default under load
 
+  it('L1: concurrent approvers never lose a quorum vote (optimistic merge)', async () => {
+    if (!(await isDbAvailable())) return;
+    const { tenant, dev } = await createDevice('rt-race-' + uid());
+    const { vuln, finding } = await createVulnFinding(dev.id, (tenant as any).id, 'R', { kev: true, risk: 95 });
+    const ens = await ensureKevPolicy();
+    try {
+      // Several rounds: each fires both human approvals concurrently. The
+      // merge loop must converge to [alice, bob] + scheduled every time —
+      // the old blind write dropped one vote (quorum stuck at 1/2).
+      for (let round = 0; round < 3; round++) {
+        const aliceSub = `alice-race-${uid()}`;
+        const bobSub = `bob-race-${uid()}`;
+        const c = await request(app).post('/api/v1/remediations').set('Authorization', op()).send({
+          deviceId: dev.id, findingId: finding.id, action: 'pkg_update', params: { pkg: 'openssl', targetVersion: '3.0.14' },
+        });
+        const taskId = c.body.task.id;
+        const [ra, rb] = await Promise.all([
+          request(app).post(`/api/v1/remediations/${taskId}/approve`).set('Authorization', op(aliceSub)).send({}),
+          request(app).post(`/api/v1/remediations/${taskId}/approve`).set('Authorization', op(bobSub)).send({}),
+        ]);
+        expect([ra.status, rb.status].every(s => s === 200)).toBe(true);
+        const row: any = await prisma.remediationTask.findUnique({ where: { id: taskId } });
+        const approvals: string[] = JSON.parse(String(row.resultJson)).approvals || [];
+        expect(approvals).toContain(aliceSub);
+        expect(approvals).toContain(bobSub);
+        expect(String(row.status)).toBe('scheduled');
+      }
+    } finally {
+      await cleanup({ deviceId: dev.id, vulnIds: [vuln.id] });
+    }
+  }, 60000);
+
   it('result: malformed attestationSig → 400; empty → server-signed fallback; provenance recorded', async () => {
     if (!(await isDbAvailable())) return;
     const { tenant, dev } = await createDevice('rt-att-' + uid());
