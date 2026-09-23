@@ -970,6 +970,9 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
     } catch (e) {
       console.warn('[inventory] ports/services snapshot failed', String(e).slice(0, 150));
     }
+    // Packages whose installed version changed this cycle — fed to the
+    // single-pass batch verifier before autoVerifySuccessTasks below.
+    const changedPkgs: Array<{ name: string; version: string; vendor?: string }> = [];
     if (parsed.data.collectors?.software) {
       for (const s of parsed.data.collectors.software) {
         const arch = typeof (s as any).arch === 'string' && (s as any).arch.trim() ? String((s as any).arch).slice(0, 32) : undefined;
@@ -1015,6 +1018,12 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
                 nextVersion = existing.version;
               }
             } catch {}
+          }
+          // Batch-verify feed: a real version change re-evaluates every
+          // active finding for this package in one pass (see the hook before
+          // autoVerifySuccessTasks below).
+          if (String(nextVersion ?? '') !== String((existing as any).version ?? '')) {
+            changedPkgs.push({ name: String((existing as any).name || (s as any).name || ''), version: String(nextVersion ?? ''), vendor: (s as any).vendor });
           }
           await prisma.software.update({ where: { id: existing.id }, data: { ...(eco ? { name: normName } : {}), version: nextVersion, vendor: (s as any).vendor, cpe: (s as any).cpe, ...(arch !== undefined ? { arch } : {}) } });
         } else {
@@ -1533,6 +1542,10 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
 
         const toCreate: any[] = [];
         const toUpdate: any[] = [];
+        // Version changes are only fed to the batch verifier AFTER the batch
+        // below commits — verifying against a write that later fails would
+        // flip findings on stale rows.
+        const pendingOqChanges: Array<{ name: string; version: string; vendor?: string }> = [];
         for (const s of oq.software) {
           if (!s?.name) continue;
           // Normalize pip/npm names to lowercase here too (same contract as
@@ -1547,6 +1560,9 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
               try {
                 if (compareVersions(String(s.version || '0'), String(existing.version || '0'), dialectForVendor((s as any).vendor)) < 0) next = String(existing.version);
               } catch {}
+              if (next !== String(existing.version ?? '')) {
+                pendingOqChanges.push({ name: String((existing as any).name || s.name || ''), version: next, vendor: (s as any).vendor });
+              }
               toUpdate.push(prisma.software.update({ where: { id: existing.id }, data: { ...(isEcosystemRow((s as any).vendor) ? { name: oqNorm.slice(0, 200) } : {}), version: next } }));
             } else if (isEcosystemRow((s as any).vendor) && String(existing.name) !== oqNorm) {
               toUpdate.push(prisma.software.update({ where: { id: existing.id }, data: { name: oqNorm.slice(0, 200) } }));
@@ -1558,6 +1574,7 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
         }
         // Batch
         await Promise.all(toUpdate);
+        changedPkgs.push(...pendingOqChanges);
         if (toCreate.length) await (prisma.software as any).createMany({ data: toCreate });
       } catch (e) {
         console.warn('[inventory] osquery merge failed', String(e).slice(0, 150));
@@ -1625,6 +1642,23 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
       const stale: any[] = await prisma.scan.findMany({ where: { deviceId: updated.id }, select: { id: true }, orderBy: { startedAt: 'desc' }, skip: 20 });
       if (stale.length) await prisma.scan.deleteMany({ where: { id: { in: stale.map((s: any) => s.id) } } });
     } catch {}
+    // Batch package verification (single-pass per changed package): evaluate
+    // the fresh installed version against EVERY active finding for that
+    // package and flip satisfied rows atomically — before the per-task
+    // auto-verify below, so proven rows never burn worker verification
+    // attempts and higher-threshold CVEs stay open without extra tasks.
+    try {
+      const { verifyPackageFindings } = await import('../../lib/auto-verify.js');
+      const seenPkgs = new Set<string>();
+      for (const c of changedPkgs) {
+        const key = String(c.name || '').toLowerCase();
+        if (!key || seenPkgs.has(key)) continue;
+        seenPkgs.add(key);
+        await verifyPackageFindings(updated.id, String(c.name), String(c.version), (c as any).vendor);
+      }
+    } catch (e) {
+      console.warn('[inventory] batch package-verify failed', String(e).slice(0, 150));
+    }
     // Auto-verify: fresh inventory is exactly what verification needs. Any task
     // sitting in `success` for this device is re-checked with manual-Verify
     // semantics (honored by the auto_verify_remediation toggle, default ON).

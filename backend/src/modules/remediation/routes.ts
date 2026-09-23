@@ -1390,6 +1390,31 @@ function bulkRoleOrder(role: string | null): number {
 
 // Optimized batch ops: ONE request for up to 100 tasks (single HTTP
 // round-trip; per-row indexed loads; serial hash-chained audits).
+// Bulk dispatch drives each id through the exact same dispatchTaskCore gate
+// stack as the manual button (synthetic req/res shim, same as the
+// auto-dispatch worker) — per-item verdicts distinguish dispatched from
+// retryable-busy (mutex/window/rate-limit: row stays scheduled) and refused
+// (terminal/gate: see code).
+const RETRYABLE_DISPATCH_CODES = new Set(['PACKAGE_OP_BUSY', 'WINDOW_BLOCKED', 'BLAST_RADIUS', 'FROZEN', 'DB_UNAVAILABLE']);
+async function bulkDispatchOne(id: string, user: any, body: any): Promise<{ status: number; body: any }> {
+  const coreBody: any = {};
+  if (typeof body?.windowId === 'string') coreBody.windowId = body.windowId;
+  if (typeof body?.force === 'boolean') coreBody.force = body.force;
+  const req: any = { params: { id }, body: coreBody, headers: {}, user, get: () => undefined, protocol: 'http' };
+  const res: any = {
+    statusCode: 200,
+    body: null as any,
+    status(n: number) { this.statusCode = n; return this; },
+    json(b: any) { this.body = b; return this; },
+    send(b: any) { this.body = b; return this; },
+  };
+  try {
+    await dispatchTaskCore(req, res);
+  } catch (e: any) {
+    return { status: 500, body: { error: String(e?.message || e).slice(0, 200), code: 'WORKER_CORE_THREW' } };
+  }
+  return { status: res.statusCode, body: res.body };
+}
 remediationRouter.post('/bulk', async (req, res) => {
   const user = (req as any).user;
   const role = user?.role || null;
@@ -1404,8 +1429,8 @@ remediationRouter.post('/bulk', async (req, res) => {
   if (!Array.isArray(ids) || ids.length === 0 || ids.length > 100 || !ids.every((x: any) => typeof x === 'string')) {
     return res.status(400).json({ error: 'ids must be a non-empty array of at most 100 task ids', code: 'VALIDATION' });
   }
-  if (!['approve', 'reject', 'delete'].includes(b.action)) {
-    return res.status(400).json({ error: 'action must be one of: approve, reject, delete', code: 'VALIDATION' });
+  if (!['approve', 'reject', 'delete', 'dispatch'].includes(b.action)) {
+    return res.status(400).json({ error: 'action must be one of: approve, reject, delete, dispatch', code: 'VALIDATION' });
   }
   const results: any[] = [];
   for (const id of ids) {
@@ -1416,6 +1441,18 @@ remediationRouter.post('/bulk', async (req, res) => {
       } else if (b.action === 'reject') {
         const r = await rejectTaskById(id, user, { reason: b.reason });
         results.push({ id, ok: true, status: (r as any).task.status });
+      } else if (b.action === 'dispatch') {
+        const r = await bulkDispatchOne(id, user, b);
+        if (r.status === 200 && (r.body?.task?.status === 'dispatched' || r.body?.dispatched)) {
+          results.push({ id, ok: true, status: 'dispatched' });
+        } else {
+          const code = String(r.body?.code || (r.status === 429 ? 'RATE_LIMITED' : 'DISPATCH_FAILED'));
+          const entry: any = { id, ok: false, error: String(r.body?.error || `dispatch refused (${r.status})`).slice(0, 160), code, status: r.status };
+          // Retryable-busy (row stays scheduled — next tick or retry the
+          // batch) vs refused (terminal/gate — needs operator action).
+          if (r.status === 429 || RETRYABLE_DISPATCH_CODES.has(code)) entry.busy = true;
+          results.push(entry);
+        }
       } else {
         await deleteTaskById(id, actor, user);
         results.push({ id, ok: true, deleted: true });
@@ -1426,7 +1463,8 @@ remediationRouter.post('/bulk', async (req, res) => {
     }
   }
   const ok = results.filter((r: any) => r.ok).length;
-  res.json({ results, ok, failed: results.length - ok });
+  const busy = results.filter((r: any) => !r.ok && (r as any).busy).length;
+  res.json({ results, ok, failed: results.length - ok, busy });
 });
 
 export function getPlaybookForTask(task: any, extraVars?: any): string {

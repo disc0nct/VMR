@@ -468,17 +468,21 @@ export default function RemediationsPage() {
 
   // Optimized batch op: ONE request for the whole selection (single HTTP
   // round-trip; server applies per-item rules and reports each outcome).
-  async function bulkAct(verb: "approve" | "reject" | "delete", body: object = {}) {
+  // Dispatch reports a third bucket: busy (mutex/window/rate-limit — row
+  // stays scheduled for the next tick or batch) vs refused (terminal/gate).
+  async function bulkAct(verb: "approve" | "reject" | "delete" | "dispatch", body: object = {}) {
     const ids = [...selected];
     if (!ids.length) return;
     setBulkBusy(true);
     try {
       const j = await fetchApi(`/remediations/bulk`, { method: "POST", json: { ids, action: verb, ...body } });
       const errs = (j.results || []).filter((r: any) => !r.ok);
-      const verbPast = verb === "approve" ? "approved" : verb === "reject" ? "rejected" : "deleted";
+      const verbPast = verb === "approve" ? "approved" : verb === "reject" ? "rejected" : verb === "dispatch" ? "dispatched" : "deleted";
+      const busyCount = typeof j.busy === "number" ? j.busy : (j.results || []).filter((r: any) => !r.ok && (r as any).busy).length;
+      const refused = errs.filter((r: any) => !(r as any).busy);
       flash(
         j.failed
-          ? `${j.ok} task${j.ok === 1 ? "" : "s"} ${verbPast}, ${j.failed} refused${errs.length ? ` (${errs.slice(0, 2).map((r: any) => String(r.error || "no reason given")).join("; ")})` : ""}.`
+          ? `${j.ok} task${j.ok === 1 ? "" : "s"} ${verbPast}${busyCount ? `, ${busyCount} busy (still scheduled — retry or wait for the auto-dispatch tick)` : ""}${refused.length ? `, ${refused.length} refused${refused.length ? ` (${refused.slice(0, 2).map((r: any) => String(r.error || "no reason given")).join("; ")})` : ""}` : ""}.`
           : `${j.ok} task${j.ok === 1 ? "" : "s"} ${verbPast}.`
       );
       setSelected(new Set());
@@ -486,7 +490,7 @@ export default function RemediationsPage() {
     } catch (e: any) {
       if (e?.status) {
         const err = e.message || `error ${e.status}`;
-        flash(`Couldn't ${verb === "approve" ? "approve" : verb === "reject" ? "reject" : "delete"} the selected tasks: ${String(err).slice(0, 90)}.`);
+        flash(`Couldn't ${verb === "approve" ? "approve" : verb === "reject" ? "reject" : verb === "dispatch" ? "dispatch" : "delete"} the selected tasks: ${String(err).slice(0, 90)}.`);
       } else flash("Network error — cannot reach API (is backend on :3001?)");
     }
     setBulkBusy(false);
@@ -677,6 +681,14 @@ export default function RemediationsPage() {
                     )}
                     {(statusFilter === "All" || statusFilter === "pending_approval") && (
                       <Button variant="secondary" className="button--reject" onClick={() => { setRejectReason(""); setBulkRejectOpen(true); }}><X size={14} className="shrink-0" />Reject</Button>
+                    )}
+                    {(statusFilter === "All" || statusFilter === "scheduled") && (
+                      <Tooltip>
+                        <Tooltip.Trigger>
+                          <Button variant="primary" loading={bulkBusy} onClick={() => bulkAct("dispatch")}><Send size={14} className="shrink-0" />Dispatch</Button>
+                        </Tooltip.Trigger>
+                        <Tooltip.Content>Dispatch all selected — busy rows stay scheduled for the next tick</Tooltip.Content>
+                      </Tooltip>
                     )}
                     {(statusFilter === "All" || statusFilter === "success" || statusFilter === "verified" || statusFilter === "failed" || statusFilter === "verify_failed" || statusFilter === "rolled_back" || statusFilter === "rejected" || statusFilter === "cancelled") && (
                       <Button variant="danger" onClick={() => setBulkDeleteOpen(true)}><Trash2 size={14} className="shrink-0" />Delete</Button>

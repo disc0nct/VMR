@@ -16,7 +16,7 @@
     "build": "npm --workspaces run build --if-present",
     "lint": "npm --workspaces run lint --if-present",
     "test": "npm --workspaces run test --if-present",
-    "intel:import": "node vmrctl.js intel-import",
+    "intel:import": "node vmrctl.js intel-import"
   },
   "engines": {
     "node": ">=20"

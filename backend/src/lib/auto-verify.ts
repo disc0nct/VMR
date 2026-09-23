@@ -10,6 +10,7 @@ import { isSqliteUrl } from './db.js';
 import { FINDING_OPERATOR_CLOSED } from './statuses.js';
 import { isVersionLess, compareVersions, dialectForVendor } from './version.js';
 import type { VersionDialect } from './version.js';
+import { isDetectorVuln, RISK_RECOMPUTABLE_STATUSES } from './finding-risk.js';
 import { deriveFindingPackage, deriveSoftwareName } from './finding-package.js';
 
 function parseJsonField(v: any): any {
@@ -329,6 +330,119 @@ export async function verifyTaskSemantics(task: any): Promise<VerifyOutcome> {
     evidence.method = 'agent-attestation';
   }
   return { verified, method: evidence.method, evidence, findingStatus: findingStatus ?? (verified ? 'verified_fixed' : finding.status) };
+}
+
+/**
+ * Single-pass batch verification for one package update.
+ *
+ * When a host package associated with MULTIPLE distinct CVEs is updated
+ * (libssl1.1 fixing 26 CVEs at once), the old path verified each finding via
+ * its own success task through the worker queue — N round-trips, N audits,
+ * and any package change naively resolving rows it never validated (false
+ * positives). This evaluates the newly installed version against the
+ * specific required fix version of EVERY active finding mapped to that
+ * software asset, in one pass:
+ * - exact narrow package match only (OS/EOL labels never verify by version);
+ * - non-version targets skipped (null/'latest'/KB/* — the KB, absence and
+ *   attestation paths own those);
+ * - dialect-aware compare (pip/npm prereleases order correctly);
+ * - verified_fixed IFF installed >= required — higher-threshold CVEs stay
+ *   active for further remediation, no worker tasks spawned for them;
+ * - all satisfied findings flip in ONE atomic transaction (plus their linked
+ *   success tasks, which would otherwise park as success-awaiting-verify
+ *   while their finding reads verified_fixed);
+ * - audits recorded post-commit (best-effort, like every other writer).
+ * Respects the auto_verify_remediation toggle (default ON), same as
+ * autoVerifySuccessTasks. No worker, no queue — called inline from ingest.
+ */
+export interface PackageVerifyOutcome {
+  evaluated: number;
+  verifiedFindings: string[];
+  verifiedTasks: string[];
+  skipped: number;
+}
+
+export async function verifyPackageFindings(
+  deviceId: string,
+  pkgName: string,
+  installedVersion: string,
+  vendor?: string,
+): Promise<PackageVerifyOutcome> {
+  const out: PackageVerifyOutcome = { evaluated: 0, verifiedFindings: [], verifiedTasks: [], skipped: 0 };
+  if (!(await isDbAvailable())) return out;
+  const want = String(pkgName || '').trim().toLowerCase();
+  const installed = String(installedVersion || '').trim();
+  if (!deviceId || !want || !installed) return out;
+  try {
+    const s: any = await prisma.platformSetting.findUnique({ where: { key: 'auto_verify_remediation' } });
+    if (s && s.value === 'false') return out;
+  } catch { return out; }
+  const dialect = dialectForVendor(vendor);
+  let findings: any[] = [];
+  try {
+    findings = await prisma.finding.findMany({
+      where: { deviceId, status: { in: [...RISK_RECOMPUTABLE_STATUSES] } },
+      include: { vulnerability: true },
+    });
+  } catch { return out; }
+  const hits: any[] = [];
+  for (const f of findings) {
+    const ev: any = parseJsonField(f.evidenceJson) || {};
+    const evName = String(ev?.software?.name || ev?.pkg || ev?.package || '').toLowerCase();
+    if (evName !== want) continue;
+    out.evaluated++;
+    const fixed = f.vulnerability?.fixedVersion;
+    if (typeof fixed !== 'string' || !fixed.trim() || fixed.trim() === 'latest' || /^KB/i.test(fixed.trim())) { out.skipped++; continue; }
+    if (isDetectorVuln(f.vulnerability)) { out.skipped++; continue; }
+    let cmp = -1;
+    try { cmp = compareVersions(installed, String(fixed), dialect); } catch { out.skipped++; continue; }
+    if (cmp < 0) continue; // higher-threshold CVE stays active — no partial credit
+    hits.push(f);
+  }
+  if (!hits.length) return out;
+  const hitIds = hits.map((f: any) => String(f.id));
+  let linked: any[] = [];
+  try {
+    linked = await prisma.remediationTask.findMany({
+      where: { deviceId, findingId: { in: hitIds }, status: 'success' },
+      select: { id: true, findingId: true, resultJson: true },
+    });
+  } catch { linked = []; }
+  const isSqlite = isSqliteUrl();
+  const now = new Date();
+  const evidenceFor = (f: any) => ({
+    method: 'version-compare-batch',
+    installedVersion: installed,
+    targetVersion: f.vulnerability?.fixedVersion,
+    cve: f.vulnerability?.cveId,
+    pkg: want,
+    checkedAt: now.toISOString(),
+  });
+  await prisma.$transaction(async (tx: any) => {
+    for (const f of hits) {
+      await tx.finding.update({ where: { id: f.id }, data: { status: 'verified_fixed' } });
+    }
+    for (const t of linked) {
+      const cur: any = parseJsonField((t as any).resultJson) || {};
+      const merged = { ...cur, verification: evidenceFor(hits.find((f: any) => String(f.id) === String((t as any).findingId)) || {}), verified: true };
+      await tx.remediationTask.update({
+        where: { id: t.id },
+        data: { status: 'verified', resultJson: (isSqlite ? JSON.stringify(merged) : merged) as any },
+      });
+    }
+  }, { timeout: 15000 });
+  out.verifiedFindings = hitIds;
+  out.verifiedTasks = linked.map((t: any) => String(t.id));
+  try {
+    const a: any = await import('../modules/audit/routes.js');
+    for (const f of hits) {
+      await a.appendAudit({ action: 'finding.verified', targetType: 'finding', targetId: f.id, afterJson: { cve: f.vulnerability?.cveId, method: 'version-compare-batch', installedVersion: installed, deviceId } }).catch(() => {});
+    }
+    for (const t of linked) {
+      await a.appendAudit({ action: 'remediation.auto_verified', targetType: 'remediation', targetId: t.id, afterJson: { method: 'version-compare-batch', deviceId } }).catch(() => {});
+    }
+  } catch {}
+  return out;
 }
 
 /**

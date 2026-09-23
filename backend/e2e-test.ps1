@@ -209,6 +209,17 @@ node (Join-Path $RepoRoot "vmrctl.js") login admin@vmr.local Admin123! 2>&1 | Ou
 $vt = node (Join-Path $RepoRoot "vmrctl.js") status 2>&1 | Out-String
 T "15 vmrctl status works" ($vt -match "VMR on-prem")
 
+# 16 hygiene: remove the enrolled E2E device (cascade drops its ~2.5k
+# findings/tasks/scans, cert revoked). Without this, every run permanently
+# inflates dev.db and drowns capped test pages (live: 22k junk rows broke
+# search-exactness). force=true: the fake device looks online from heartbeats.
+try {
+  $del=Invoke-RestMethod -Uri "$API/devices/$did?force=true" -Method DELETE -Headers $h -TimeoutSec 10
+  T "16 E2E device cleaned up ($($del.status), $($del.findingsRemoved) findings removed)" ($del.status -eq "deleted")
+} catch {
+  T "16 E2E device cleaned up" $false
+}
+
 # Scoped kill by port/title (never bare Stop-Process -Name node which kills every node on the box).
 try {
   Get-Process -Name "node" -ErrorAction SilentlyContinue | ForEach-Object {
