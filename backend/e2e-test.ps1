@@ -231,7 +231,7 @@ $del=$null; $delErr=''
 for ($ri=0; $ri -lt 3 -and ($del -eq $null -or $del.status -ne 'deleted'); $ri++) {
   if ($ri -gt 0) { Start-Sleep -Seconds 15 }
   try {
-    $del=Invoke-RestMethod -Uri "$API/devices/$did?force=true" -Method DELETE -Headers $h -TimeoutSec 120
+    $del=Invoke-RestMethod -Uri "$API/devices/${did}?force=true" -Method DELETE -Headers $h -TimeoutSec 120
   } catch { $delErr=$_.Exception.Message; $del=$null }
 }
 if ($delErr -ne '' -and ($del -eq $null -or $del.status -ne 'deleted')) { Write-Host "16 cleanup last error: $delErr" -ForegroundColor Yellow }
