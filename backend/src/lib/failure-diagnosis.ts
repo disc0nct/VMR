@@ -137,6 +137,22 @@ export function diagnoseTaskFailure(t: any): TaskDiagnosis | null {
     };
   }
 
+  // 4b. pip: required version not satisfiable (live Lubuntu: Werkzeug==3.1.6
+  // on Python 3.8 — pip lists versions but none match requires-python).
+  {
+    const m = /could not find a version that satisfies the requirement (\S+)/i.exec(out);
+    if (m) {
+      const req = m[1].replace(/^[`'"]|[`'";.,]+$/g, '');
+      return {
+        code: 'PIP_NO_MATCHING_VERSION',
+        cause: `pip has no build of ${req} for this host (wrong Python version, yanked release, or no PyPI reachability).`,
+        detail: pkg ? `Package: ${pkg}.` : undefined,
+        action: 'On the host: check `python3 --version` against the package requires-python, and `pip index versions <pkg>` (or try the install by hand) to see why nothing matches. Upgrade Python, pin a compatible release, or point pip at a reachable index — then re-dispatch.',
+        retryable: false,
+      };
+    }
+  }
+
   // 4. pip resolver conflicts.
   if (/resolutionimpossible|cannot install|conflicting dependencies|requires .* but .* installed|ERROR:\s*\S+.*requires/i.test(out)) {
     const m = /ERROR:\s*([^\n]{0,160})/i.exec(out);

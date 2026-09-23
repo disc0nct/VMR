@@ -38,6 +38,12 @@ describe('diagnoseTaskFailure', () => {
     expect(d?.code).toBe('APT_FAILED');
     expect(d?.action).toMatch(/apt-get update/i);
   });
+  it('pip unsatisfiable version names the requirement', () => {
+    const d = diagnoseTaskFailure(base({ action: 'pip_update', resultJson: { exitCode: 1, stdout: 'ERROR: Could not find a version that satisfies the requirement Werkzeug==3.1.6 (from versions: 0.1, 0.2)' } }));
+    expect(d?.code).toBe('PIP_NO_MATCHING_VERSION');
+    expect(d?.cause).toMatch(/Werkzeug==3\.1\.6/);
+    expect(d?.retryable).toBe(false);
+  });
   it('pip resolver conflict', () => {
     const d = diagnoseTaskFailure(base({ action: 'pip_update', resultJson: { exitCode: 1, stdout: 'ERROR: flask 2.0.1 requires Werkzeug>=3.0, but you have 2.0' } }));
     expect(d?.code).toBe('PIP_CONFLICT');
