@@ -63,6 +63,41 @@ describe('bulk-create from findings', () => {
       expect(t).toBeTruthy();
     } finally { await cleanup(); }
   }, 25000);
+
+  it('coalesces same-package findings: one task, target raised to the max fix', async () => {
+    if (!(await isDbAvailable())) return;
+    const d = await dev();
+    const tag = uid();
+    const pkg = 'coalpkg' + tag.toLowerCase();
+    const mk = async (cvePart: string, fixed: string) => {
+      const v: any = await prisma.vulnerability.create({ data: { cveId: `CVE-2099-${cvePart}${tag.toUpperCase()}`, cvss: 8.0, fixedVersion: fixed } as any });
+      const f: any = await prisma.finding.create({ data: { tenantId, deviceId: d.id, vulnerabilityId: v.id, status: 'open', riskScore: 80, evidenceJson: JSON.stringify({ software: { name: pkg, version: '1.0', vendor: 'pip' } }) } as any });
+      return { v, f };
+    };
+    try {
+      const a = await mk('COA1', '2.0');
+      const b = await mk('COA2', '3.0');
+      const r = await request(app).post('/api/v1/remediations/bulk-create').set('Authorization', op()).send({ findingIds: [a.f.id, b.f.id] });
+      expect(r.status).toBe(200);
+      // ONE task for the package (not two identical pip installs)...
+      expect(r.body.created.length).toBe(1);
+      expect(r.body.skipped.length).toBe(1);
+      expect(String(r.body.skipped[0].reason)).toMatch(/coalesced/);
+      // ...raised to the highest required fix so a single install fixes both.
+      const t: any = await prisma.remediationTask.findFirst({ where: { deviceId: d.id, action: 'pip_update' } });
+      expect(t).toBeTruthy();
+      let params: any = t.paramsJson;
+      try { params = typeof params === 'string' ? JSON.parse(params) : params; } catch {}
+      expect(String(params.targetVersion)).toBe('3.0');
+      // Same target twice more: still exactly one live task for the package.
+      const c = await mk('COA3', '2.5');
+      const r2 = await request(app).post('/api/v1/remediations/bulk-create').set('Authorization', op()).send({ findingIds: [c.f.id] });
+      expect(r2.body.created.length).toBe(0);
+      expect(String(r2.body.skipped[0].reason)).toMatch(/coalesced/);
+      const n: number = await prisma.remediationTask.count({ where: { deviceId: d.id, action: 'pip_update' } });
+      expect(n).toBe(1);
+    } finally { await cleanup(); }
+  }, 30000);
 });
 
 describe('backlog auto-remediation sweep', () => {

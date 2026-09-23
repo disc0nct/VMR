@@ -1613,6 +1613,14 @@ export default function FindingsPage() {
                         <Chip color={findingChipColor(lt.status)} variant="soft" size="sm">{humanStatus(lt.status)}</Chip>
                         <span className="text-text-secondary">{humanAction(lt.action)}</span>
                         <span className="text-text-muted">{lt.updatedAt ? new Date(lt.updatedAt).toLocaleString() : ""}</span>
+                        {/* Failure diagnosis rides the linked-task payload
+                            (same contract as the remediations detail view). */}
+                        {lt.diagnosis && (
+                          <span className="basis-full text-text-secondary">
+                            <span className="text-vermilion font-medium">Why: </span>{String(lt.diagnosis.cause)}
+                            <span className="block mt-0.5"><span className="font-medium">Do: </span>{String(lt.diagnosis.action)}</span>
+                          </span>
+                        )}
                       </div>
                     ))
                   )}

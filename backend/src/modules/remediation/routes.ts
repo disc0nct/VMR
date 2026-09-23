@@ -12,6 +12,7 @@ import { isVersionLess, compareVersions, dialectForVendor } from '../../lib/vers
 import { pickSoftwareRow, evaluateAbsenceVerification, isLifecycleDetectorFinding, stdoutAssertsFixedVersion, dialectForAbsenceEvidence } from '../../lib/auto-verify.js';
 import { deriveFindingPackage, deriveSoftwareName } from '../../lib/finding-package.js';
 import { taskIndexFields, isKernelPinnedPkg } from '../../lib/finding-index.js';
+import { diagnoseTaskFailure } from '../../lib/failure-diagnosis.js';
 import { policyScoped, policiesScoped, policiesForTenant } from '../../lib/policy.js';
 import { FINDING_OPERATOR_CLOSED, FINDING_VERIFIED } from '../../lib/statuses.js';
 import { runPrecheck } from './precheck.js';
@@ -257,7 +258,7 @@ function validateBody(body: any, spec: { strings?: string[]; numbers?: string[];
 }
 
 function serializeTask(t: any) {
-  return {
+  const out: any = {
     ...t,
     paramsJson: parseJsonField(t.paramsJson),
     resultJson: parseJsonField(t.resultJson),
@@ -265,6 +266,15 @@ function serializeTask(t: any) {
     createdAt: t.createdAt instanceof Date ? t.createdAt.toISOString() : t.createdAt,
     updatedAt: t.updatedAt instanceof Date ? t.updatedAt.toISOString() : t.updatedAt,
   };
+  // Failure diagnosis (lib/failure-diagnosis.ts): WHY it failed + WHAT to do,
+  // computed on serialize so every surface (queue, drawer, API) shows the
+  // same plain-English explanation. Null for non-failures; cheap regexes on
+  // a sliced stdout tail.
+  try {
+    const d = diagnoseTaskFailure(out);
+    if (d) out.diagnosis = d;
+  } catch {}
+  return out;
 }
 
 // Advisory finding suggestions for pkg_update-style creates: open findings on
@@ -737,8 +747,40 @@ remediationRouter.post('/bulk-create', async (req: any, res) => {
       const params = normalizeActionParams(action, { pkg, targetVersion, ...(kernelPinned ? { purge: true } : {}), ...(cve ? { cve } : {}) });
       // Kernel-pinned fan-out: ONE purge task covers every CVE finding on the
       // superseded package (7,659-row class) - dedup at package level too.
-      const openDup = await prisma.remediationTask.findFirst({ where: { status: { in: ['pending_approval', 'scheduled', 'dispatched', 'executing'] }, OR: [{ findingId: fid }, ...(kernelPinned ? [{ deviceId: f.deviceId, action, targetPkg: pkg }] : [])] }, select: { id: true } });
-      if (openDup) { skipped.push({ findingId: fid, reason: 'task already queued' }); continue; }
+      // Package-scope coalescing (fleet scale): one live task per
+      // (device, action, package) — 42 same-package CVE findings must not
+      // queue 42 identical installs. A live task whose target already covers
+      // this finding's required fix absorbs it; one with a LOWER target is
+      // upgraded (params re-signed) so a single install fixes every CVE.
+      const openDup: any = await prisma.remediationTask.findFirst({ where: { status: { in: ['pending_approval', 'scheduled', 'dispatched', 'executing'] }, OR: [{ findingId: fid }, { deviceId: f.deviceId, action, targetPkg: pkg }] }, select: { id: true, findingId: true, paramsJson: true } });
+      if (openDup && (openDup.findingId === fid || kernelPinned)) { skipped.push({ findingId: fid, reason: 'task already queued' }); continue; }
+      if (openDup && !kernelPinned) {
+        let curTarget = '';
+        try {
+          const cp: any = typeof openDup.paramsJson === 'string' ? JSON.parse(openDup.paramsJson || '{}') : (openDup.paramsJson || {});
+          curTarget = String(cp?.targetVersion || '');
+        } catch {}
+        const need = String(targetVersion || '');
+        if (curTarget && need && curTarget !== 'latest' && need !== 'latest') {
+          let cmp = 0;
+          try { cmp = compareVersions(need, curTarget, dialectForVendor(vendor)); } catch { cmp = 0; }
+          if (cmp <= 0) {
+            skipped.push({ findingId: fid, reason: `coalesced into ${openDup.id} (same package, queued target ${curTarget} covers ${need})` });
+            continue;
+          }
+          try {
+            const cp: any = typeof openDup.paramsJson === 'string' ? JSON.parse(openDup.paramsJson || '{}') : { ...((openDup.paramsJson as any) || {}) };
+            const np = { ...cp, targetVersion: need };
+            const ph = hashPayloadShort(np);
+            await prisma.remediationTask.update({
+              where: { id: openDup.id },
+              data: { paramsJson: (isSqlite ? JSON.stringify(np) : np) as any, payloadHash: ph, signature: signCommand(ph) },
+            });
+            skipped.push({ findingId: fid, reason: `coalesced into ${openDup.id} (queued target raised to ${need})` });
+            continue;
+          } catch { /* upgrade failed — fall through and create */ }
+        }
+      }
       const payloadHash = hashPayloadShort(params);
       const task: any = await prisma.remediationTask.create({
         data: {

@@ -1110,6 +1110,22 @@ export default function RemediationsPage() {
                                     </div>
                                   )}
                                   <div className={`font-medium ${ver?.ok === false || !cmdOk ? "text-vermilion" : "text-teal-600 dark:text-teal-400"}`}>{summary}</div>
+                                  {/* Failure diagnosis (server-computed WHY + WHAT TO DO):
+                                      same contract as the finding drawer's
+                                      linked-task rows. */}
+                                  {(t as any).diagnosis && (
+                                    <Alert status={(t as any).diagnosis.retryable ? "warning" : "danger"}>
+                                      <Alert.Indicator />
+                                      <Alert.Content>
+                                        <Alert.Title className="text-xs font-semibold">Why it failed: {(t as any).diagnosis.cause}</Alert.Title>
+                                        <Alert.Description className="text-xs">
+                                          {(t as any).diagnosis.detail && <span className="block">{String((t as any).diagnosis.detail)}</span>}
+                                          <span className="block mt-1"><span className="font-medium">What to do: </span>{String((t as any).diagnosis.action)}</span>
+                                          {!(t as any).diagnosis.retryable && <span className="block mt-1">Retrying the same task will fail the same way — resolve the cause first.</span>}
+                                        </Alert.Description>
+                                      </Alert.Content>
+                                    </Alert>
+                                  )}
                                   <div className="mono text-2xs">
                                     <span className="text-text-muted">Agent report: </span>
                                     <span className={cmdOk ? "text-teal-600 dark:text-teal-400" : "text-vermilion"}>

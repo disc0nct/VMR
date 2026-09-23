@@ -541,10 +541,18 @@ vulnRouter.get('/:id', async (req, res) => {
     try {
       const rows: any[] = await prisma.remediationTask.findMany({
         where: { findingId: req.params.id },
-        select: { id: true, status: true, action: true, updatedAt: true },
+        select: { id: true, status: true, action: true, updatedAt: true, resultJson: true },
         orderBy: { updatedAt: 'desc' },
       });
-      linkedTasks = rows.map((t: any) => ({ id: t.id, status: t.status, action: t.action, updatedAt: t.updatedAt instanceof Date ? t.updatedAt.toISOString() : t.updatedAt }));
+      const { diagnoseTaskFailure } = await import('../../lib/failure-diagnosis.js');
+      linkedTasks = rows.map((t: any) => {
+        const lt: any = { id: t.id, status: t.status, action: t.action, updatedAt: t.updatedAt instanceof Date ? t.updatedAt.toISOString() : t.updatedAt };
+        try {
+          const d = diagnoseTaskFailure({ ...t, resultJson: t.resultJson });
+          if (d) lt.diagnosis = d;
+        } catch {}
+        return lt;
+      });
     } catch { linkedTasks = []; }
     return { finding: { ...f, hostname: f.device?.hostname || f.deviceId, description: f.vulnerability?.description || '', firstSeen: f.firstSeen.toISOString(), lastSeen: f.lastSeen.toISOString(), slaDue: f.slaDue?.toISOString(), evidenceJson: parseJsonField(f.evidenceJson), linkedTasks }, source: 'db' };
   }, async () => {
