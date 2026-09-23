@@ -215,6 +215,18 @@ T "15 vmrctl status works" ($vt -match "VMR on-prem")
 # search-exactness). force=true: the fake device looks online from heartbeats.
 # Retry loop: the cascade write can contend with the ingest worker draining
 # the run's own 2.5k findings (live SQLITE_BUSY/timeouts observed 2026-09-23).
+# Quiesce first: poll the device findings total until stable 2x in a row, so
+# the drain (concurrency-1 worker, minutes on catalog-sized sets) is done and
+# the withDb primary is uncontended — otherwise reads fail over to the empty
+# memory store and the device answers a bogus 404.
+$lastN=-1; $stable=0
+for ($qi=0; $qi -lt 12 -and $stable -lt 2; $qi++) {
+  try {
+    $qn=Invoke-RestMethod -Uri "$API/findings?deviceId=$did&limit=1" -Headers $h -TimeoutSec 10
+    if ($qn.total -eq $lastN) { $stable++ } else { $stable=0; $lastN=$qn.total }
+  } catch { $stable=0 }
+  if ($stable -lt 2) { Start-Sleep -Seconds 30 }
+}
 $del=$null; $delErr=''
 for ($ri=0; $ri -lt 3 -and ($del -eq $null -or $del.status -ne 'deleted'); $ri++) {
   if ($ri -gt 0) { Start-Sleep -Seconds 15 }
