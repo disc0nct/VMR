@@ -213,12 +213,17 @@ T "15 vmrctl status works" ($vt -match "VMR on-prem")
 # findings/tasks/scans, cert revoked). Without this, every run permanently
 # inflates dev.db and drowns capped test pages (live: 22k junk rows broke
 # search-exactness). force=true: the fake device looks online from heartbeats.
-try {
-  $del=Invoke-RestMethod -Uri "$API/devices/$did?force=true" -Method DELETE -Headers $h -TimeoutSec 90
-  T "16 E2E device cleaned up ($($del.status), $($del.findingsRemoved) findings removed)" ($del.status -eq "deleted")
-} catch {
-  T "16 E2E device cleaned up" $false
+# Retry loop: the cascade write can contend with the ingest worker draining
+# the run's own 2.5k findings (live SQLITE_BUSY/timeouts observed 2026-09-23).
+$del=$null; $delErr=''
+for ($ri=0; $ri -lt 3 -and ($del -eq $null -or $del.status -ne 'deleted'); $ri++) {
+  if ($ri -gt 0) { Start-Sleep -Seconds 15 }
+  try {
+    $del=Invoke-RestMethod -Uri "$API/devices/$did?force=true" -Method DELETE -Headers $h -TimeoutSec 120
+  } catch { $delErr=$_.Exception.Message; $del=$null }
 }
+if ($delErr -ne '' -and ($del -eq $null -or $del.status -ne 'deleted')) { Write-Host "16 cleanup last error: $delErr" -ForegroundColor Yellow }
+T "16 E2E device cleaned up ($($del.status), $($del.findingsRemoved) findings removed)" ($del.status -eq "deleted")
 
 # Scoped kill by port/title (never bare Stop-Process -Name node which kills every node on the box).
 try {
