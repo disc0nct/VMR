@@ -1167,7 +1167,16 @@ export default function DevicePage() {
                             </div>
                           </Table.Cell>
                           <Table.Cell>
-                            <span className="text-xs text-text-secondary line-clamp-2 max-w-[380px] block">{f.vulnerability?.description ?? "—"}</span>
+                            {/* line-clamp mechanics inline: the `block`
+                                utility beats line-clamp-2's display rule in
+                                the cascade (same specificity, order wins),
+                                which silently unclamped this cell. Inline
+                                style always wins; title keeps full text. */}
+                            <span
+                              className="text-xs text-text-secondary max-w-[380px]"
+                              style={{ display: "-webkit-box", WebkitBoxOrient: "vertical", WebkitLineClamp: 2, overflow: "hidden" }}
+                              title={f.vulnerability?.description ?? undefined}
+                            >{f.vulnerability?.description ?? "—"}</span>
                           </Table.Cell>
                           <Table.Cell>
                             <span className="mono text-xs">{f.riskScore}</span>
