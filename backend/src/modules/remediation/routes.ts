@@ -428,6 +428,10 @@ function errorCodeOf(task: any): string | null {
 remediationRouter.get('/', async (req, res) => {
   const status = req.query.status as string | undefined;
   const deviceId = req.query.deviceId as string | undefined;
+  // Virtual "in progress" filter: the queue UI merges dispatched+executing
+  // into one tab (identical treatment everywhere: mutex, cancellable,
+  // active, open states, row actions). Legacy ?status=dispatched /
+  // ?status=executing keeps working as exact matches (no link rot).
   // Exact-match filter on resultJson.errorCode (e.g. TOOL_MISSING). Parsed in
   // JS so the match is exact on every provider (sqlite stores resultJson as a
   // string column, postgres as Json) and composes with status/deviceId.
@@ -468,7 +472,8 @@ remediationRouter.get('/', async (req, res) => {
     const tenantId = await currentTenantId(req);
     const where: any = {};
     if (tenantId) where.tenantId = tenantId;
-    if (status) where.status = status;
+    if (status === 'in_progress') where.status = { in: ['dispatched', 'executing'] };
+    else if (status) where.status = status;
     if (deviceId) where.deviceId = deviceId;
     const dbTasks: any[] = await prisma.remediationTask.findMany({ where, orderBy: { [sortOrder]: sortDir } });
     const serialized = dbTasks.map(serializeTask);
@@ -477,7 +482,8 @@ remediationRouter.get('/', async (req, res) => {
     return { tasks: filtered.slice(offset, offset + limit), total, limit, offset, sort: sortKey, dir: sortDir, source: 'db' };
   }, async () => {
     let tasks: any[] = (remediationRouter as any).memoryTasks || [];
-    if (status) tasks = tasks.filter(t => t.status === status);
+    if (status === 'in_progress') tasks = tasks.filter(t => ['dispatched', 'executing'].includes(t.status));
+    else if (status) tasks = tasks.filter(t => t.status === status);
     if (deviceId) tasks = tasks.filter(t => t.deviceId === deviceId);
     if (errorCode) tasks = tasks.filter(t => errorCodeOf(t) === errorCode);
     const dirMul = sortDir === 'asc' ? 1 : -1;

@@ -37,7 +37,6 @@ import {
   FaCheckCircle,
   FaExclamationTriangle,
   FaHourglassHalf,
-  FaPaperPlane,
   FaSpinner,
   FaTimes,
   FaTimesCircle,
@@ -47,7 +46,7 @@ import type { IconType } from "react-icons";
 import { fetchApi, fetchRaw } from "../../components/api";
 import { isFallbackCandidate, fallbackSignalOf } from "../../components/remediation-fallback";
 
-const STATUSES = ["All", "pending_approval", "scheduled", "dispatched", "executing", "success", "verified", "failed", "verify_failed", "rolled_back", "rejected", "cancelled"] as const;
+const STATUSES = ["All", "pending_approval", "scheduled", "in_progress", "success", "verified", "failed", "verify_failed", "rolled_back", "rejected", "cancelled"] as const;
 
 // Status-tab icons: monochrome (no color utilities — inherit tab text color).
 // Solid Font Awesome to match the Findings status row; "All" keeps the same
@@ -56,8 +55,7 @@ const STATUS_ICONS: Record<string, LucideIcon | IconType> = {
   All: LayoutGrid,
   pending_approval: FaHourglassHalf,
   scheduled: FaCalendarAlt,
-  dispatched: FaPaperPlane,
-  executing: FaSpinner,
+  in_progress: FaSpinner,
   success: FaCheck,
   verified: FaCheckCircle,
   failed: FaTimesCircle,
@@ -88,11 +86,13 @@ export default function RemediationsPage() {
   const [findings, setFindings] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [statusFilter, setStatusFilter] = useState<string>("All");
-  // Deep link from dashboard kanban columns: /remediations?status=pending_approval
+  // Deep link from dashboard kanban columns: /remediations?status=pending_approval.
+  // Legacy dispatched/executing links merge into the combined tab.
   useEffect(() => {
     try {
       const s = new URLSearchParams(window.location.search).get("status");
-      if (s && (STATUSES as readonly string[]).includes(s)) setStatusFilter(s);
+      if (s === "dispatched" || s === "executing") setStatusFilter("in_progress");
+      else if (s && (STATUSES as readonly string[]).includes(s)) setStatusFilter(s);
     } catch {}
   }, []);
   // Auto-rem daily digest (Tier 3): one rollup card per day instead of
@@ -319,7 +319,9 @@ export default function RemediationsPage() {
   // `tasks` is already the server's status-filtered window (?status above),
   // so this re-filter is a no-op safety net. Ordering is server-owned too
   // (?sort=&dir= above) — no client sort, so every page is globally ordered.
-  const filtered = statusFilter === "All" ? tasks : tasks.filter(t => t.status === statusFilter);
+  const filtered = statusFilter === "All" ? tasks : statusFilter === "in_progress"
+    ? tasks.filter(t => t.status === "dispatched" || t.status === "executing")
+    : tasks.filter(t => t.status === statusFilter);
   const totalPages = Math.max(1, Math.ceil(serverTotal / pageSize));
   const safePage = Math.min(Math.max(1, page), totalPages);
   // Server-windowed: no client slice (the fetch above asked for this page).
@@ -331,7 +333,12 @@ export default function RemediationsPage() {
   }, [statusFilter]);
   // Tab badges come from the exact totals endpoint (every status), not
   // the active tab's window — otherwise only the active tab shows a count.
-  const counts: Record<string, number> = statusCounts;
+  // "In progress" merges dispatched+executing (same virtual filter the
+  // server applies to ?status=in_progress).
+  const counts: Record<string, number> = {
+    ...statusCounts,
+    in_progress: (statusCounts.dispatched || 0) + (statusCounts.executing || 0),
+  };
 
   // No window keydown Esc closers: every overlay below is a HeroUI
   // Modal/AlertDialog with onOpenChange — RAC already dismisses on Esc. A
@@ -627,13 +634,13 @@ export default function RemediationsPage() {
             </div>
           }
         >
-          <div className="flex flex-wrap gap-1.5">
+          <div className="min-w-0 max-w-full">
             <Tabs
               selectedKey={statusFilter}
               onSelectionChange={(k) => setStatusFilter(String(k))}
             >
-              <Tabs.ListContainer className="w-full">
-                <Tabs.List aria-label="Status filter" className="w-full">
+              <Tabs.ListContainer>
+                <Tabs.List aria-label="Status filter">
                   {STATUSES.map(s => {
                     const n = s === "All" ? tasks.length : (counts[s] || 0);
                     const Icon = STATUS_ICONS[s];
@@ -701,6 +708,7 @@ export default function RemediationsPage() {
               </div>
             )}
             <ScrollShadow className="max-h-[600px]">
+            <div className="w-full overflow-x-auto">
             <Table>
               <Table.ResizableContainer onResizeEnd={handleResizeEnd}>
                   <Table.Content aria-label="Remediation tasks" className="min-w-[1100px]"
@@ -762,7 +770,7 @@ export default function RemediationsPage() {
                         </>
                       )}
                     </Table.Column>
-                    <Table.Column id="actions" minWidth={100} defaultWidth={colWidths["actions"] ?? "1fr"}>
+                      <Table.Column id="actions" minWidth={150} defaultWidth={colWidths["actions"] ?? "1fr"} className="sticky right-0 z-20 bg-surface-secondary">
                       Actions
                       <Table.ColumnResizer />
                     </Table.Column>
@@ -873,7 +881,7 @@ export default function RemediationsPage() {
                           <Table.Cell className="mono text-2xs whitespace-nowrap">{cve ? <Link href={`/findings?q=${cve}`} className="text-accent hover:underline">{cve}</Link> : <span className="text-text-muted">—</span>}</Table.Cell>
                           <Table.Cell className="mono text-2xs whitespace-nowrap">{t.deviceId ? <Link href={`/devices/${t.deviceId}`} className="text-accent hover:underline">{deviceName[t.deviceId] || String(t.deviceId).slice(-8)}</Link> : "—"}</Table.Cell>
                           <Table.Cell className="mono text-2xs text-text-muted whitespace-nowrap">{t.createdAt ? new Date(t.createdAt).toLocaleString() : "—"}</Table.Cell>
-                          <Table.Cell>
+                          <Table.Cell className="sticky right-0 bg-surface">
                             <div className="flex gap-1 flex-wrap">
                               {!canAct ? (
                                 t.status === "pending_approval" ? (
@@ -1172,6 +1180,7 @@ export default function RemediationsPage() {
                 />
               </Table.Footer>
             </Table>
+            </div>
             </ScrollShadow>
             </>
           )}
