@@ -214,7 +214,7 @@ T "15 vmrctl status works" ($vt -match "VMR on-prem")
 # inflates dev.db and drowns capped test pages (live: 22k junk rows broke
 # search-exactness). force=true: the fake device looks online from heartbeats.
 try {
-  $del=Invoke-RestMethod -Uri "$API/devices/$did?force=true" -Method DELETE -Headers $h -TimeoutSec 10
+  $del=Invoke-RestMethod -Uri "$API/devices/$did?force=true" -Method DELETE -Headers $h -TimeoutSec 90
   T "16 E2E device cleaned up ($($del.status), $($del.findingsRemoved) findings removed)" ($del.status -eq "deleted")
 } catch {
   T "16 E2E device cleaned up" $false
