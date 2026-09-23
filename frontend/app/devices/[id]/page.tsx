@@ -11,11 +11,13 @@ import { EvidenceDiff } from "../../../components/evidence-diff";
 import { DeleteDeviceButton } from "../../../components/delete-device";
 import { PopupToast } from "../../../components/toast";
 import { EolExceptionModal, EolStateBadge, EOL_DATE_STATES, exceptionStateLabel, eolDateFromDaysSince } from "../../../components/eol-exception-modal";
-import { humanAction, humanStatus, pickRemediationAction, statusChipColor, timeAgo, fmtDateTime, shortHash, prettyOs } from "../../../components/format";
+import { humanAction, humanStatus, statusChipColor, timeAgo, fmtDateTime, shortHash, prettyOs } from "../../../components/format";
 import { useRole } from "../../../components/rbac";
-import { ArrowLeft, Camera, Check, ChevronDown, ChevronUp, FilePlus2, FileText, Power, Radar, RefreshCw, Undo2, Wrench } from "lucide-react";
+import { ArrowLeft, ArrowUpCircle, Camera, Check, ChevronDown, ChevronUp, FilePlus2, FileText, Package, Power, Radar, RefreshCw, Undo2, Wrench } from "lucide-react";
 import { fetchApi } from "../../../components/api";
-import { pkgCell, derivePackageForAction } from "../../../lib/finding-package";
+import { pkgCell } from "../../../lib/finding-package";
+import { submitRemediationTask } from "../../../components/remediation-actions";
+import { RemediateKbModal } from "../../../components/remediate-kb-modal";
 
 
 const NO_EVIDENCE_MSG = "No evidence recorded yet — run a remediation and verify to generate before/after attestation";
@@ -120,6 +122,8 @@ export default function DevicePage() {
   const [reloadKey, setReloadKey] = useState(0);
   const [rescanLoading, setRescanLoading] = useState(false);
   const [remFindingId, setRemFindingId] = useState("");
+  // OS finding KB prompt — the shared modal (same as findings queue + dashboard).
+  const [kbPrompt, setKbPrompt] = useState<any | null>(null);
   const [rollbackOpen, setRollbackOpen] = useState(false);
   const [rollbackReason, setRollbackReason] = useState("operator rollback");
   const [rebootOpen, setRebootOpen] = useState(false);
@@ -390,20 +394,10 @@ export default function DevicePage() {
       setStatusMsg("No findings to remediate");
       return;
     }
-    const isKb = String(f.vulnerability?.fixedVersion || "").startsWith("KB");
-    const lang = !isKb ? pickRemediationAction(f) : null;
-    const action = isKb ? "patch_install" : (lang?.action || "pkg_update");
     try {
-      const j = await fetchApi("/remediations", {
-        method: "POST",
-        json: {
-          deviceId: deviceId,
-          findingId: f.id,
-          action,
-          params: { ...(lang && (lang as any).purge ? { purge: true } : {}), pkg: (lang && lang.action !== "pkg_update" ? lang.pkg : "") || derivePackageForAction(f.evidenceJson) || f.vulnerability?.cveId, targetVersion: lang && lang.action !== "pkg_update" ? (lang.targetVersion || "latest") : (f.vulnerability?.fixedVersion || "latest"), cve: f.vulnerability?.cveId },
-        },
-      });
-      setStatusMsg(`Created ${j.task.id} (${j.task.status})`);
+      // Single routing contract shared with dashboard + findings queue
+      // (components/remediation-actions.ts) — KB/OS/lang handling lives there.
+      setStatusMsg(await submitRemediationTask(f));
       refreshTasks();
     } catch (e: any) {
       setStatusMsg(e?.status ? `Remediate failed: ${String(e.message || e.status).slice(0, 80)}` : `Remediate error: ${String(e?.message || e).slice(0, 80)}`);
@@ -1193,12 +1187,30 @@ export default function DevicePage() {
                           <Table.Cell>
                             <div className="flex items-center gap-1">
                               {canApprove ? (
-                                <Tooltip>
-                                  <Tooltip.Trigger aria-label="Remediate"><span className="inline-flex">
-                                    <Button variant="ghost" size="sm" aria-label="Remediate" onClick={() => { setRemFindingId(f.id); handleRemediate(f); }} title="Remediate"><Wrench size={14} className="shrink-0" /></Button>
-                                  </span></Tooltip.Trigger>
-                                  <Tooltip.Content>Remediate this finding</Tooltip.Content>
-                                </Tooltip>
+                                f?.evidenceJson?.os ? (
+                                  f?.evidenceJson?.os?.fixedBuild && f?.evidenceJson?.os?.fixedBuild !== "*" ? (
+                                    <Tooltip>
+                                      <Tooltip.Trigger aria-label="Remediate KB…"><span className="inline-flex">
+                                        <Button variant="ghost" size="sm" aria-label="Remediate KB…" onClick={() => setKbPrompt(f)} title="Remediate KB…"><Package size={14} className="shrink-0" /></Button>
+                                      </span></Tooltip.Trigger>
+                                      <Tooltip.Content>Remediate KB…</Tooltip.Content>
+                                    </Tooltip>
+                                  ) : (
+                                    <Tooltip>
+                                      <Tooltip.Trigger aria-label="OS Upgrade"><span className="inline-flex" tabIndex={0}>
+                                        <Button variant="ghost" size="sm" aria-label="OS Upgrade" disabled title="OS Upgrade"><ArrowUpCircle size={14} className="shrink-0" /></Button>
+                                      </span></Tooltip.Trigger>
+                                      <Tooltip.Content>No patch available — this OS is end of life; no Windows update fixes this CVE. OS replacement or compensating controls required.</Tooltip.Content>
+                                    </Tooltip>
+                                  )
+                                ) : (
+                                  <Tooltip>
+                                    <Tooltip.Trigger aria-label="Remediate"><span className="inline-flex">
+                                      <Button variant="ghost" size="sm" aria-label="Remediate" onClick={() => { setRemFindingId(f.id); handleRemediate(f); }} title="Remediate"><Wrench size={14} className="shrink-0" /></Button>
+                                    </span></Tooltip.Trigger>
+                                    <Tooltip.Content>Remediate this finding</Tooltip.Content>
+                                  </Tooltip>
+                                )
                               ) : (
                                 <Tooltip>
                                   <Tooltip.Trigger aria-label="Remediate"><span className="inline-flex">
@@ -1443,6 +1455,12 @@ export default function DevicePage() {
           }}
         />
       )}
+      <RemediateKbModal
+        finding={kbPrompt}
+        canAct={canApprove}
+        onClose={() => setKbPrompt(null)}
+        onCreated={(message) => { setStatusMsg(message); refreshTasks(); }}
+      />
       <PopupToast message={msg} onClose={() => setMsg("")} />
     </Shell>
   );

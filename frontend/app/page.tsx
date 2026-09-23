@@ -9,9 +9,11 @@ import { RiskBurndown, KevCountdown, RemediationKanban, EvidenceDiff, SeverityMi
 import { EnrollWizard } from "../components/enroll-wizard";
 import { humanAction, humanStatus, statusChipColor, timeAgo, prettyOs } from "../components/format";
 import { useAuth } from "../components/auth";
-import { Check, ChevronLeft, ChevronRight, Plus, RotateCcw, Settings2, Wrench, X } from "lucide-react";
+import { ArrowUpCircle, Check, ChevronLeft, ChevronRight, Package, Plus, RotateCcw, Settings2, Wrench, X } from "lucide-react";
 import { fetchApi } from "../components/api";
-import { pkgCell, derivePackageForAction } from "../lib/finding-package";
+import { submitRemediationTask } from "../components/remediation-actions";
+import { RemediateKbModal } from "../components/remediate-kb-modal";
+import { pkgCell } from "../lib/finding-package";
 
 // Trial toolchain note: @heroui/react 3.2.4 derives Button/Table prop types
 // from react-aria-components via ComponentPropsWithRef; under the repo's
@@ -115,6 +117,8 @@ export default function Dashboard() {
   const [remMsg, setRemMsg] = useState("");
   const [loadError, setLoadError] = useState("");
   const [remPendingId, setRemPendingId] = useState<string | null>(null);
+  // OS finding KB prompt — the shared modal (same as the findings queue).
+  const [kbPrompt, setKbPrompt] = useState<any | null>(null);
   const [layout, setLayout] = useState<WidgetCfg>(DEFAULT_LAYOUT);
   const [customize, setCustomize] = useState(false);
 
@@ -176,20 +180,9 @@ export default function Dashboard() {
     if (remPendingId) return;
     setRemPendingId(f.id);
     try {
-      const isKb = f.vulnerability?.fixedVersion?.startsWith("KB");
-      const idemKey = (typeof crypto !== "undefined" && "randomUUID" in crypto)
-        ? crypto.randomUUID()
-        : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-      const j = await fetchApi("/remediations", {
-        method: "POST",
-        headers: { "Idempotency-Key": idemKey },
-        json: {
-          deviceId: f.deviceId, findingId: f.id,
-          action: isKb ? "patch_install" : "pkg_update",
-          params: { pkg: derivePackageForAction(f.evidenceJson) || f.vulnerability?.cveId, targetVersion: f.vulnerability?.fixedVersion || "latest", cve: f.vulnerability?.cveId },
-        },
-      });
-      setRemMsg(`Task ${j.task?.id ?? ""} created (${(j.task?.status || "").replace(/_/g, " ")}) — approve it in the Remediations queue`); loadAll();
+      // Single routing contract shared with the findings queue
+      // (components/remediation-actions.ts) — KB/OS/lang handling lives there.
+      setRemMsg(await submitRemediationTask(f)); loadAll();
     } catch (e: any) {
       setRemMsg(`Failed: ${String(e?.message || e).slice(0, 120)}`);
     } finally {
@@ -311,20 +304,73 @@ export default function Dashboard() {
                                 </Tooltip>
                               </HTable.Cell>
                               <HTable.Cell><Link href={`/devices/${f.deviceId}`} className="mono text-xs text-accent hover:underline whitespace-nowrap">{f.hostname || f.device?.hostname || hostById[f.deviceId] || (f.deviceId && f.deviceId.slice(-8)) || "—"}</Link></HTable.Cell>
-                              <HTable.Cell>{auth.can("approve") && (
-                                <Tooltip delay={0}>
-                                  <Tooltip.Trigger aria-label="Remediate"><span className="inline-flex">
-                                    <HButton isIconOnly variant="ghost" size="sm" aria-label="Remediate" onPress={() => { void handleRemediate(f); }} isPending={remPendingId === f.id} isDisabled={remPendingId !== null}>
-                                      {({ isPending }: any) => (
-                                        isPending ? <Spinner color="current" size="sm" /> : <Wrench size={14} className="shrink-0" />
-                                      )}
-                                    </HButton>
-                                  </span></Tooltip.Trigger>
-                                  <Tooltip.Content>
-                                    <p>Remediate</p>
-                                  </Tooltip.Content>
-                                </Tooltip>
-                              )}</HTable.Cell>
+                              <HTable.Cell>
+                                {/* Same row-action contract as the findings queue:
+                                    OS rows remediate via KB (or are unpatchable
+                                    EOL), package rows remediate directly. */}
+                                {f?.evidenceJson?.os ? (
+                                  f?.evidenceJson?.os?.fixedBuild && f?.evidenceJson?.os?.fixedBuild !== "*" ? (
+                                    auth.can("approve") ? (
+                                      <Tooltip delay={0}>
+                                        <Tooltip.Trigger aria-label="Remediate KB…"><span className="inline-flex">
+                                          <HButton isIconOnly variant="ghost" size="sm" aria-label="Remediate KB…" onPress={() => setKbPrompt(f)}>
+                                            <Package size={14} className="shrink-0" />
+                                          </HButton>
+                                        </span></Tooltip.Trigger>
+                                        <Tooltip.Content>
+                                          <p>Remediate KB…</p>
+                                        </Tooltip.Content>
+                                      </Tooltip>
+                                    ) : (
+                                      <Tooltip delay={0}>
+                                        <Tooltip.Trigger aria-label="Requires Operator+"><span className="inline-flex" tabIndex={0}>
+                                          <HButton isIconOnly variant="ghost" size="sm" isDisabled aria-label="OS upgrade">
+                                            <ArrowUpCircle size={14} className="shrink-0" />
+                                          </HButton>
+                                        </span></Tooltip.Trigger>
+                                        <Tooltip.Content>
+                                          <p>Requires Operator+</p>
+                                        </Tooltip.Content>
+                                      </Tooltip>
+                                    )
+                                  ) : (
+                                    <Tooltip delay={0}>
+                                      <Tooltip.Trigger aria-label="OS Upgrade"><span className="inline-flex" tabIndex={0}>
+                                        <HButton isIconOnly variant="ghost" size="sm" isDisabled aria-label="OS Upgrade">
+                                          <ArrowUpCircle size={14} className="shrink-0" />
+                                        </HButton>
+                                      </span></Tooltip.Trigger>
+                                      <Tooltip.Content>
+                                        <p>No patch available — this OS is end of life; no Windows update fixes this CVE. OS replacement or compensating controls required.</p>
+                                      </Tooltip.Content>
+                                    </Tooltip>
+                                  )
+                                ) : auth.can("approve") ? (
+                                  <Tooltip delay={0}>
+                                    <Tooltip.Trigger aria-label="Remediate"><span className="inline-flex">
+                                      <HButton isIconOnly variant="ghost" size="sm" aria-label="Remediate" onPress={() => { void handleRemediate(f); }} isPending={remPendingId === f.id} isDisabled={remPendingId !== null}>
+                                        {({ isPending }: any) => (
+                                          isPending ? <Spinner color="current" size="sm" /> : <Wrench size={14} className="shrink-0" />
+                                        )}
+                                      </HButton>
+                                    </span></Tooltip.Trigger>
+                                    <Tooltip.Content>
+                                      <p>Remediate</p>
+                                    </Tooltip.Content>
+                                  </Tooltip>
+                                ) : (
+                                  <Tooltip delay={0}>
+                                    <Tooltip.Trigger aria-label="Requires Operator+"><span className="inline-flex" tabIndex={0}>
+                                      <HButton isIconOnly variant="ghost" size="sm" isDisabled aria-label="Remediate">
+                                        <Wrench size={14} className="shrink-0" />
+                                      </HButton>
+                                    </span></Tooltip.Trigger>
+                                    <Tooltip.Content>
+                                      <p>Requires Operator+</p>
+                                    </Tooltip.Content>
+                                  </Tooltip>
+                                )}
+                              </HTable.Cell>
                             </HTable.Row>
                           );
                         })}
@@ -648,6 +694,14 @@ export default function Dashboard() {
           {remMsg}
         </div>
       )}
+      {/* Shared KB modal (components/remediate-kb-modal.tsx) — the same flow
+          the findings queue opens, so OS rows behave identically here. */}
+      <RemediateKbModal
+        finding={kbPrompt}
+        canAct={auth.can("approve")}
+        onClose={() => setKbPrompt(null)}
+        onCreated={(msg, ms) => { setRemMsg(msg); loadAll(); setTimeout(() => setRemMsg(""), ms); }}
+      />
     </Shell>
   );
 }

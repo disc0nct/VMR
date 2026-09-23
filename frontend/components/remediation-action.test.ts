@@ -1,8 +1,9 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi, afterEach } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { pickRemediationAction, isKernelPinnedName } from "./format";
+import { submitRemediationTask } from "./remediation-actions";
 
 // Round-6: version-named kernel packages (linux-headers-5.15.0-46-generic)
 // cannot be apt-upgraded - the only honest remediation is REMOVING the
@@ -90,8 +91,11 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."
 const readSrc = (rel: string) => fs.readFileSync(path.join(repoRoot, rel), "utf-8");
 
 describe("HeroUI onPress standardization (fix #5)", () => {
-  it("findings KB-modal toggles use onPress, not onClick", () => {
-    const src = readSrc("app/findings/page.tsx");
+  it("KB-modal toggles use onPress, not onClick (shared modal)", () => {
+    // The modal moved from app/findings/page.tsx to the shared
+    // components/remediate-kb-modal.tsx (dashboard opens the same one) —
+    // assert the contract at its current home.
+    const src = readSrc("components/remediate-kb-modal.tsx");
     expect(src).toContain("onPress={() => setKbShowAll");
     expect(src).toContain("onPress={() => setKbSelected(new Set())}");
     expect(src).not.toContain("onClick={() => setKbShowAll");
@@ -127,5 +131,68 @@ describe("dispatch unverified-disk notice", () => {
     const src = readSrc("app/remediations/page.tsx");
     expect(src).toContain("precheck?.unverified");
     expect(src).toMatch(/disk space is unverified/);
+  });
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  delete (globalThis as any).window;
+});
+
+// Shared submit routing (dashboard + findings consistency): the dashboard bug
+// posted OS findings as pkg_update with the CVE id as `pkg` (server 400
+// INVALID_PKG). These pin the contract at the helper both pages delegate to.
+describe("submitRemediationTask routing", () => {
+  const posted: any[] = [];
+  const stubFetch = () =>
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_u: string, init: any) => {
+        posted.push(JSON.parse(String(init?.body || "{}")));
+        return { ok: true, status: 200, json: async () => ({ task: { id: "t1" } }) } as any;
+      })
+    );
+
+  it("OS finding without a KB pick throws client-side (no doomed POST)", async () => {
+    stubFetch();
+    const f = {
+      id: "f-os",
+      deviceId: "d1",
+      vulnerability: { cveId: "CVE-2015-1635" },
+      evidenceJson: { os: { fullBuild: "7601", fixedBuild: "*" } },
+    };
+    await expect(submitRemediationTask(f)).rejects.toThrow(/Remediate KB/);
+    expect(posted.length).toBe(0);
+  });
+
+  it("OS finding with KB override posts patch_install", async () => {
+    posted.length = 0;
+    stubFetch();
+    const f = {
+      id: "f-os",
+      deviceId: "d1",
+      vulnerability: { cveId: "CVE-2015-1635" },
+      evidenceJson: { os: { fullBuild: "7601", fixedBuild: "26100" } },
+    };
+    await submitRemediationTask(f, "5034441");
+    expect(posted.length).toBe(1);
+    expect(posted[0].action).toBe("patch_install");
+    expect(posted[0].params.kb).toBe("5034441");
+  });
+
+  it("package finding posts pkg_update with the derived package", async () => {
+    posted.length = 0;
+    stubFetch();
+    const f = {
+      id: "f-pkg",
+      deviceId: "d1",
+      vulnerability: { cveId: "CVE-2024-3094", fixedVersion: "3.0.14" },
+      evidenceJson: { software: { name: "openssl", version: "3.0.2" } },
+    };
+    await submitRemediationTask(f);
+    expect(posted.length).toBe(1);
+    expect(posted[0].action).toBe("pkg_update");
+    expect(posted[0].params.pkg).toBe("openssl");
   });
 });
