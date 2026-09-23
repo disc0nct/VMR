@@ -645,7 +645,11 @@ export default function RemediationsPage() {
                     const n = s === "All" ? tasks.length : (counts[s] || 0);
                     const Icon = STATUS_ICONS[s];
                     return (
-                      <Tabs.Tab key={s} id={s} className="mono text-2xs whitespace-nowrap">
+                      // Tighten horizontal padding via inline style: the
+                      // .tabs__tab BEM rule sets px-4 unlayered, so a px-*
+                      // utility would lose the cascade. 11 tabs must fit the
+                      // card width or Cancelled scrolls out of view.
+                      <Tabs.Tab key={s} id={s} className="mono text-2xs whitespace-nowrap" style={{ paddingInline: 10 }}>
                         <span className="flex items-center gap-1">
                           {Icon ? <Icon size={12} className="shrink-0" aria-hidden="true" /> : null}
                           <span>{humanStatus(s)} {n > 0 && `(${n})`}</span>
