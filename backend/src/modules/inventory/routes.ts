@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { computeRiskScore, computeSlaDue } from '../../lib/risk.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
-import { withDb, isSqliteUrl } from '../../lib/db.js';
+import { withDb, withDbWrite, isSqliteUrl } from '../../lib/db.js';
 import { matchesVuln, buildAliasIndex, candidateVulns, compareVersions, dialectForVendor } from '../../lib/version.js';
 import { epssToExploitScore } from '../intel/epss.js';
 // EPSS -> exploitMaturity (0-10 scale): null/unknown stays undefined so
@@ -2408,7 +2408,11 @@ inventoryRouter.delete('/:id', async (req, res) => {
   const deviceId = req.params.id;
   const force = req.query.force === 'true';
   const actor = (req as any).user?.email || (req as any).user?.sub || 'operator';
-  const data = await withDb(async (): Promise<{ http: number; body: any } | null> => {
+  // withDbWrite throws (never falls back): catch here because Express 4 has no
+  // async wrapper — an escaped throw is an unhandled rejection, not a response.
+  let data: { http: number; body: any } | null;
+  try {
+    data = await withDbWrite(async (): Promise<{ http: number; body: any } | null> => {
     const dev: any = await prisma.device.findUnique({ where: { id: deviceId }, include: { agent: true } });
     if (!dev) return null;
     {
@@ -2468,7 +2472,14 @@ inventoryRouter.delete('/:id', async (req, res) => {
     if (!r.deleted) return null;
     await auditDevice('device.deleted', deviceId, { hostname: dev.hostname, actor, forced: force });
     return { http: 200, body: { status: 'deleted', deviceId, hostname: dev.hostname, forced: force, source: 'fallback' } };
-  });
+    });
+  } catch (e: any) {
+    // withDbWrite's only throw is DB_UNAVAILABLE (transient outage): 503 so
+    // callers retry. Anything unexpected is 500. Nothing escapes as an
+    // unhandled rejection and nothing falls back to a memory-store 404.
+    if (e?.code === 'DB_UNAVAILABLE') return res.status(503).json({ error: String(e?.message || 'Database temporarily unavailable - retry the request'), code: 'DB_UNAVAILABLE' });
+    return res.status(500).json({ error: 'Internal error', code: 'INTERNAL' });
+  }
   if (!data) return res.status(404).json({ error: 'Device not found' });
   res.status(data.http).json(data.body);
 });

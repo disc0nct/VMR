@@ -1,4 +1,5 @@
 import { prisma, isDbAvailable } from './prisma.js';
+import { VmrError } from './errors.js';
 
 // Helper to handle SQLite String vs Postgres Json for Json fields
 export function parseJsonField(value: any): any {
@@ -26,6 +27,22 @@ export async function withDb<T>(fn: () => Promise<T>, fallback: () => T | Promis
     }
   }
   return await fallback();
+}
+
+// Write-path twin of withDb (failover-404 fix, 2026-09-23: a DELETE whose
+// primary threw under ingest contention fell back to the EMPTY memory store
+// and answered 404 'Device not found' for a row that exists). Reads keep the
+// lenient fallback (air-gap demo mode); WRITES must never masquerade a busy
+// database as missing data. No DATABASE_URL = genuine demo mode, fallback
+// stays. DATABASE_URL set + primary throws = transient outage: 503
+// DB_UNAVAILABLE so callers retry instead of believing a lie.
+export async function withDbWrite<T>(fn: () => Promise<T>, fallback: () => T | Promise<T>): Promise<T> {
+  if (!process.env.DATABASE_URL) return await fallback();
+  try {
+    return await fn();
+  } catch (e) {
+    throw new VmrError('DB_UNAVAILABLE', 'Database temporarily unavailable - retry the request', String(e).slice(0, 200));
+  }
 }
 
 export function isSqliteUrl(): boolean {
