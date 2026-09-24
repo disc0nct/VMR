@@ -43,6 +43,37 @@ The counts describe the ledger at initialization. They are not a claim that late
 
 No confirmed findings are recorded at ledger initialization. A row is added only after the evidence contract above is satisfied and the finding has been classified under one severity.
 
+### Evidence-block contract
+
+A confirmed-findings row is incomplete without one matching evidence block. The table is the index; the block is the authoritative proof record. Every block must include every field below before the finding can enter a remediation queue.
+
+| Required field | Required content |
+| --- | --- |
+| Exact file and line | The production path and precise line or range that establishes the defect. |
+| Affected user or operational flow | The reachable user journey, API flow, worker path, agent exchange, or operational procedure affected. |
+| Reproduction or static proof | A reproducible request, timer, browser sequence, test, or direct static proof tied to the reachable path. |
+| Blast radius | The affected tenants, roles, devices, records, platforms, or operational states, including the safe boundary of impact. |
+| Root cause | The causal code, configuration, contract, or process condition that produces the behavior. |
+| Recommended fix | The smallest root-cause fix and the files or interfaces it changes. |
+| Regression test strategy | The focused failing test or the concrete reason a test is impossible, plus the command that proves the fix. |
+
+For every confirmed ID, append a block in this form:
+
+```markdown
+#### `<ID>` evidence block
+- Exact file and line: `<path>:<line-or-range>`
+- Affected user or operational flow: `<flow>`
+- Reproduction or static proof: `<steps-or-proof>`
+- Blast radius: `<scope>`
+- Root cause: `<cause>`
+- Recommended fix: `<fix>`
+- Regression test strategy: `<test-and-command-or-explicit-exception>`
+- Fix commit: `<sha-or-not-applicable-before-fix>`
+- Verification: `<targeted-and-full-gate-evidence>`
+```
+
+The `Verification` cell in the confirmed-findings table must link to the matching block. A row without that link is not a confirmed finding.
+
 ## Rejected Candidates
 
 | Candidate | Source lane | Reason for rejection | Evidence reference |
@@ -70,9 +101,9 @@ Queues are populated by the canonical triage task after lane evidence is verifie
 
 ## Verification Log
 
-Verification entries are appended when the documentation checks and subsequent campaign gates are executed.
+Verification entries are appended when the documentation checks and subsequent campaign gates are executed. The timestamps below are from the post-amend content check; the post-commit confirmation is appended to the task report. The forbidden-marker command is stored in the baseline cross-reference rather than copied literally here: this file is the command's scan target, so embedding the command in this table would make the command match its own evidence record.
 
 | Timestamp | Check | Exact command | Exit code | Test/file count | Duration | Result |
 | --- | --- | --- | ---: | --- | --- | --- |
-| 2026-09-24T20:57:01.832Z | Documentation whitespace | `git diff --check` | 0 | 0 output lines | 61 ms | Pass; no errors |
-| 2026-09-24T20:57:01.996Z | Forbidden-marker scan | `Select-String -Path docs/audits/2026-09-24-production-readiness-findings.md -Pattern '<campaign forbidden-marker pattern>'` | 0 | 0 matching lines | 2 ms | Pass; no matches |
+| 2026-09-24T21:13:45.411Z | Documentation whitespace | `git diff --check` | 0 | 0 output lines | 64 ms | Pass; no errors; Git emitted only line-ending normalization warnings. |
+| 2026-09-24T21:13:45.517Z | Forbidden-marker scan | [Exact command and rationale in the baseline cross-reference](2026-09-24-baseline.md#exact-forbidden-marker-scan-command) | 0 | 0 matching lines | 2 ms | Pass; no matches; the executable command is kept outside this scan target to avoid self-matching. |
