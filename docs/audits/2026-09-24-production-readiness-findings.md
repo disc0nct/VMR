@@ -10,6 +10,7 @@
 - **Ledger initialized:** 2026-09-24T20:55:54.623Z
 - **Pre-ledger snapshot commit:** `d5d7bdcf4d8610775c823b50cddb88cc8b753757` on `campaign/production-readiness`
 - **Task 2 backend baseline recorded:** 2026-09-24T21:29:27.3178435Z (current backend execution evidence; full-suite gate ended 2026-09-24T21:25:09.6259217Z)
+- **Task 3 frontend baseline recorded:** 2026-09-24T22:06:26.6473516Z (current frontend execution evidence; all four required frontend gates passed)
 - **Evidence contract:** Every candidate records severity, exact file and line, affected flow, reproduction or static proof, root cause, blast radius, recommended fix, and regression-test strategy before it can be confirmed.
 - **Canonical finding statuses:** `open`, `triaged`, `remediation_approved`, `in_progress`, `verified_fixed`, legacy alias `verified`, `failed`, `dismissed`, `false_positive`, and `risk_accepted`, as defined by `backend/src/lib/statuses.ts`.
 - **ID allocation:** IDs are assigned sequentially within the owning subsystem prefix. The first available ID for each prefix is shown below; IDs are never reused after a finding is rejected or merged.
@@ -35,7 +36,7 @@ The severity vocabulary is taken verbatim from the approved campaign design.
 | P2 | Significant UI/UX inconsistency, performance bottleneck, observability gap, or operational fragility. | 2 | 2 | 0 | 0 |
 | P3 | Maintainability, documentation, or cosmetic polish. | 0 | 0 | 0 | 0 |
 
-The counts describe the ledger after the Task 2 backend baseline. They are not a claim that later lanes will find no defects.
+The counts describe the ledger after the Task 2 backend and Task 3 frontend baselines. Task 3 added no confirmed FE finding; the counts are not a claim that later lanes will find no defects.
 
 ## Confirmed Findings
 
@@ -110,19 +111,64 @@ The `Verification` cell in the confirmed-findings table must link to the matchin
 - Fix commit: `not-applicable-before-fix`
 - Verification: The exact historical summaries, hydration command, current read-only hashes, current primary status, and static one-way command inspection are recorded above. The hydrated current suite passed with exit `0`, but that pass was conditional on locally copied ignored assets. Retrospective before/after proof for the ignored primary assets is unavailable, so no stronger preservation claim is made and the hermeticity finding remains open.
 
+## Task 3 Frontend Baseline
+
+Task 3 ran the four required frontend gates from `frontend/` in the approved order. The checkout was `C:\Users\disc0nect\Documents\VMR\.worktrees\production-readiness` on branch `campaign/production-readiness`. No frontend failure reproduced, so no `FE` finding was assigned and `FE-001` remains the first available frontend ID.
+
+| Gate | Exact command | Exit code | Warning/error totals | Test/file count | Wall duration | UTC start timestamp | Result |
+| --- | --- | ---: | --- | --- | ---: | --- | --- |
+| Typecheck | `npx tsc --noEmit` | 0 | 0 warnings; 0 errors | N/A (compiler) | 3,603.545 ms | 2026-09-24T22:04:06.3300160Z | Pass; no diagnostics |
+| ESLint | `npx eslint .` | 0 | 510 warnings; 0 errors; 3 fixable | N/A | 48,994.001 ms | 2026-09-24T22:04:13.2754034Z | Pass; no error-level diagnostics |
+| Unit suite | `npx vitest run` | 0 | 1 tooling warning; 0 errors | 21 files; 141 passed; 0 failed; 141 total | 10,431.526 ms | 2026-09-24T22:05:26.6104948Z | Pass; Vitest reported 9.02 s |
+| Production build | `npx next build` | 0 | 0 warnings; 0 errors | 17 app routes; 16 static; 1 dynamic; Proxy dynamic | 44,848.431 ms | 2026-09-24T22:05:41.7989206Z | Pass; compile, TypeScript, page-data collection, static generation, and route classification succeeded |
+
+ESLint's exact summary was `510 problems (0 errors, 510 warnings)` followed by `0 errors and 3 warnings potentially fixable with the --fix option.` The warning breakdown was 490 `@typescript-eslint/no-explicit-any`, 7 `react-hooks/exhaustive-deps`, 9 `@typescript-eslint/no-unused-vars`, 3 unused eslint-disable directives, and 1 `@next/next/no-page-custom-font` advisory. The configured `any` rule is warn-by-design. The remaining advisories did not demonstrate a concrete correctness or accessibility failure in this baseline and are not confirmed defects.
+
+The unit-suite warning was the Vite `configLoader: 'native'` compatibility notice for ESM syntax in the CommonJS-loaded `vitest.config.ts`; it did not prevent the suite from passing. The exact Vitest totals were `21 passed` test files and `141 passed` tests, with zero failed tests.
+
+The build route output was:
+
+```text
+Route (app)
+○ /
+○ /_not-found
+○ /audit
+○ /devices
+ƒ /devices/[id]
+○ /eol
+○ /findings
+○ /icon.png
+○ /integrations
+○ /login
+○ /policies
+○ /posture
+○ /remediations
+○ /reports
+○ /scans
+○ /settings
+○ /users
+
+ƒ Proxy (Middleware)
+
+○ (Static)   prerendered as static content
+ƒ (Dynamic)  server-rendered on demand
+```
+
+The build reported `Compiled successfully in 12.5s`, `Finished TypeScript in 7.5s`, and static-page generation `17/17` in `1072ms` using 15 workers. The only tracked changes for Task 3 are the two requested audit documents; generated `.next` output is ignored.
+
 ## Rejected Candidates
 
 | Candidate | Source lane | Reason for rejection | Evidence reference |
 | --- | --- | --- | --- |
 
-No candidates have been rejected through the Task 2 baseline. Unsupported speculation and candidates that depend on an impossible production state are recorded here rather than counted as findings.
+No candidates have been rejected through the Task 3 frontend baseline. Unsupported speculation and candidates that depend on an impossible production state are recorded here rather than counted as findings.
 
 ## Cross-Lane Duplicates
 
 | Primary ID | Duplicate report | Merge rationale | Evidence reference |
 | --- | --- | --- | --- |
 
-No cross-lane duplicates have been identified through the Task 2 baseline. Reports sharing a root cause will be merged under one stable ID while preserving all affected flows in the primary row.
+No cross-lane duplicates have been identified through the Task 3 frontend baseline. Reports sharing a root cause will be merged under one stable ID while preserving all affected flows in the primary row.
 
 ## Remediation Queues
 
@@ -159,3 +205,9 @@ Verification entries are appended when the documentation checks and subsequent c
 | 2026-09-24 21:29:15 | Historical pre-hydration full suite | `npx vitest run --fileParallelism false` | 1 | 10 failed files; 16 failed tests; 1139 passed; 33 skipped; 2 errors | 466.50 s | Missing ignored DB/fixture dependencies; see `BE-002` |
 | 2026-09-24 21:43:58 | Historical post-hydration full suite | `npx vitest run --fileParallelism false` | 1 | 1 failed file; 2 failed tests; 1184 passed; 2 skipped | 513.43 s | Two 5-second `src/modules/audit/chain.test.ts` timeouts; see `BE-001` |
 | 2026-09-24T21:45:36.6978562Z | Hydration source/destination hash proof | Read-only .NET SHA256 with `FileShare.ReadWrite` plus `git -C C:\Users\disc0nect\Documents\VMR status --short --untracked-files=all` | 0 | 5 asset pairs; current primary status clean | 462 ms | Current hashes/status and static one-way command provenance are recorded; Git cannot provide retrospective before/after proof for ignored primary assets; see `BE-002` |
+| 2026-09-24T22:04:06.3300160Z | Frontend typecheck | `npx tsc --noEmit` | 0 | N/A (compiler) | 3,603.545 ms | Pass; 0 warnings and 0 errors; no diagnostics |
+| 2026-09-24T22:04:13.2754034Z | Frontend ESLint | `npx eslint .` | 0 | N/A | 48,994.001 ms | Pass; 510 warnings and 0 errors; 3 warnings potentially fixable; see Task 3 Frontend Baseline |
+| 2026-09-24T22:05:26.6104948Z | Frontend unit suite | `npx vitest run` | 0 | 21 files; 141 passed; 0 failed; 141 total | 10,431.526 ms | Pass; 1 tooling warning and 0 errors; Vitest reported 9.02 s |
+| 2026-09-24T22:05:41.7989206Z | Frontend production build | `npx next build` | 0 | 17 app routes; 16 static; 1 dynamic; Proxy dynamic | 44,848.431 ms | Pass; 0 warnings and 0 errors; route output and build phases recorded above |
+| 2026-09-24T22:09:45.5720833Z | Task 3 documentation whitespace | `git diff --check` | 0 | 0 errors; 2 line-ending normalization warnings | 169.151 ms | Pass; no whitespace errors; only expected LF-to-CRLF warnings |
+| 2026-09-24T22:09:51.4361966Z | Task 3 forbidden-marker scan | [Exact command and rationale in the baseline cross-reference](2026-09-24-baseline.md#exact-forbidden-marker-scan-command) | 0 | 0 matching lines | 57.999 ms | Pass; no matches |
