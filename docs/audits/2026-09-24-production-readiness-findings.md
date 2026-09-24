@@ -17,7 +17,7 @@
 | Prefix | Subsystem | First available ID |
 | --- | --- | --- |
 | `FE` | Frontend | `FE-001` |
-| `BE` | Backend/API/ORM | `BE-001` |
+| `BE` | Backend/API/ORM | `BE-003` |
 | `WK` | Workers | `WK-001` |
 | `AG` | Agent | `AG-001` |
 | `OP` | Operations | `OP-001` |
@@ -42,7 +42,7 @@ The counts describe the ledger after the Task 2 backend baseline. They are not a
 | ID | Severity | Subsystem | Status | File | Flow | Root Cause | Fix Commit | Verification |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 
-| `BE-001` | P2 | Backend/API/ORM | open | `backend/src/modules/audit/chain.test.ts:25-41,57-59` | Authenticated Auditor `GET /api/v1/audit/verify` full-chain recomputation and its two default-timeout tests | Full-chain work is exercised by tests without a per-test budget even though the same file documents an 83k+ event chain; the hydrated 106k-event run timed out at the 5-second default | not-applicable-before-fix | [BE-001 evidence block](#be-001-evidence-block) |
+| `BE-001` | P2 | Backend/API/ORM | open | `backend/src/modules/audit/chain.test.ts:25-41,57-59`; `backend/src/modules/audit/routes.ts:305-325` | Authenticated Auditor `GET /api/v1/audit/verify` full-chain recomputation and its two default-timeout tests | The production endpoint loads and verifies the entire audit chain at `routes.ts:305-325`; the two tests exercise that path without a per-test budget even though the same test file documents an 83k+ event chain, and the hydrated 106k-event run timed out at the 5-second default | not-applicable-before-fix | [BE-001 evidence block](#be-001-evidence-block) |
 | `BE-002` | P2 | Backend/API/ORM | open | `backend/tests/global-setup-isolated-db.mjs:19-49`; `backend/tests/msu-fetch.integration.test.ts:40-44,66-73` | Fresh-worktree/CI backend test bootstrap and MSU integration fixture loading | Tests depend on ignored `dev.db` and signed `agent/dist/msu` assets that a clean checkout does not contain and CI does not provision | not-applicable-before-fix | [BE-002 evidence block](#be-002-evidence-block) |
 
 Both rows are evidence-backed Task 2 baseline concerns. `BE-001` is not a claim that the current full-suite gate failed; the current run passed, but the prior timeout observation and near-threshold timings remain reproducible risk. `BE-002` is a test-hermeticity/operational-fragility finding, not a production-data finding.
@@ -80,9 +80,9 @@ The `Verification` cell in the confirmed-findings table must link to the matchin
 
 #### `BE-001` evidence block
 
-- Exact file and line: `backend/src/modules/audit/chain.test.ts:25-41,57-59`
+- Exact file and line: `backend/src/modules/audit/chain.test.ts:25-41,57-59`; production implementation `backend/src/modules/audit/routes.ts:305-325`
 - Affected user or operational flow: An Auditor or any authenticated caller of `GET /api/v1/audit/verify` waits for a full audit-chain recomputation; the two tests at lines 25 and 36 also exercise that endpoint.
-- Reproduction or static proof: Static proof shows that the two endpoint tests have no per-test timeout, while the file comments at lines 57-59 explicitly describe an 83k+ event full recompute and grant 180 seconds only to the separate tamper test at line 59. In the current command `npx vitest run --fileParallelism false` (start `2026-09-24T21:20:26.7848000Z`, exit `0`, 282.841 s wall), the two default-timeout tests took 3,403 ms and 3,245 ms. A prior hydrated controller observation on the 106k-event copied chain reported 1,184 passed, 2 failed, and 2 skipped, with these two tests timing out at 5 seconds; that historical run's timestamp and duration were not supplied, so they are not invented here.
+- Reproduction or static proof: The production implementation at `backend/src/modules/audit/routes.ts:305-325` loads all audit rows and calls `verifyChainDetailed`; the test file comments at lines 57-59 document an 83k+ event full recompute and grant 180 seconds only to the separate tamper test, while the two endpoint tests have no per-test timeout. Exact post-hydration controller run: start `2026-09-24 21:43:58`, duration `513.43 s`, command `npx vitest run --fileParallelism false`, exit `1`, summary `1 failed file; 2 failed tests; 1184 passed; 2 skipped`; the two failures were the 5-second timeouts for `GET /verify returns intact chain shape { chainValid, events, checkedAt }` and `GET /verify exposes valid alias mirroring chainValid (field-UI compat)`. Exact current run: start `2026-09-24T21:20:26.7848000Z`, exit `0`, 282.841 s wall, summary `186 files; 1186 passed; 2 skipped; 0 failed`, with those tests taking 3,403 ms and 3,245 ms. The current pass proves intermittency, not absence of the defect.
 - Blast radius: Large audit histories make the verification endpoint and its regression tests latency-sensitive; the affected safe boundary is read-only audit verification and test reliability, not a demonstrated hash-integrity mutation or data loss.
 - Root cause: Full-chain recomputation is proportional to the event count, while the endpoint tests inherit Vitest's 5-second default and the production-sized fixture has no bounded performance budget.
 - Recommended fix: Measure and reduce or bound the full-chain verification cost where possible, and give any intentional large-chain test an explicit stable budget; do not mask a production latency regression by changing only the test timeout.
@@ -94,27 +94,33 @@ The `Verification` cell in the confirmed-findings table must link to the matchin
 
 - Exact file and line: `backend/tests/global-setup-isolated-db.mjs:19-49`; `backend/tests/msu-fetch.integration.test.ts:40-44,66-73,103-105`; ignore rules `.gitignore:17-18,45`
 - Affected user or operational flow: A fresh Windows worktree or CI job running `npx vitest run --fileParallelism false` must obtain the seeded SQLite baseline and genuine signed MSU bytes before backend tests can execute reliably.
-- Reproduction or static proof: At `2026-09-24T21:29:27.2238523Z`, `git check-ignore -v backend/prisma/dev.db backend/prisma/test.db agent/dist/msu/windows10.0-kb5066587-x64-ssu.msu agent/dist/msu-catalog.json` exited `0` and identified all four paths as ignored. The same capture reported `backend/prisma/dev.db EXISTS=True`, the MSU file and catalog `EXISTS=True`, and the optional posture mirror `EXISTS=False`. The global setup only copies `dev.db` when it exists and otherwise creates a schema-only database, while the MSU test directly stats and reads the ignored genuine file. The prior unhydrated controller run reported 16 fixture-dependent failures; its timestamp and duration were not supplied.
+- Reproduction or static proof: The exact pre-hydration controller run started `2026-09-24 21:29:15`, lasted `466.50 s`, used `npx vitest run --fileParallelism false`, exited `1`, and summarized `10 failed files; 16 failed tests; 1139 passed; 33 skipped; 2 errors`. The failures were caused by missing ignored `backend/prisma/dev.db` and signed `agent/dist/msu` dependencies: the global setup falls back to a schema-only DB at `backend/tests/global-setup-isolated-db.mjs:41-49`, while the MSU test directly stats/reads the ignored genuine fixture at `backend/tests/msu-fetch.integration.test.ts:40-44,70-73,103-105`. The approved hydration command recorded at `2026-09-24T20:43:44.983Z` was exactly:
+
+  ```powershell
+  Copy-Item -LiteralPath 'C:\Users\disc0nect\Documents\VMR\backend\prisma\dev.db' -Destination 'C:\Users\disc0nect\Documents\VMR\.worktrees\production-readiness\backend\prisma\dev.db' -Force; New-Item -ItemType Directory -Path 'C:\Users\disc0nect\Documents\VMR\.worktrees\production-readiness\agent\dist\msu' -Force | Out-Null; Copy-Item -LiteralPath 'C:\Users\disc0nect\Documents\VMR\agent\dist\msu-catalog.json' -Destination 'C:\Users\disc0nect\Documents\VMR\.worktrees\production-readiness\agent\dist\msu-catalog.json' -Force; Copy-Item -LiteralPath 'C:\Users\disc0nect\Documents\VMR\agent\dist\msu-urls.json' -Destination 'C:\Users\disc0nect\Documents\VMR\.worktrees\production-readiness\agent\dist\msu-urls.json' -Force; Copy-Item -LiteralPath 'C:\Users\disc0nect\Documents\VMR\agent\dist\msu\windows10.0-kb4577586-x64.msu' -Destination 'C:\Users\disc0nect\Documents\VMR\.worktrees\production-readiness\agent\dist\msu\windows10.0-kb4577586-x64.msu' -Force; Copy-Item -LiteralPath 'C:\Users\disc0nect\Documents\VMR\agent\dist\msu\windows10.0-kb5066587-x64-ssu.msu' -Destination 'C:\Users\disc0nect\Documents\VMR\.worktrees\production-readiness\agent\dist\msu\windows10.0-kb5066587-x64-ssu.msu' -Force; Write-Output 'hydrated'
+  ```
+
+  A read-only .NET SHA256 verification using `FileShare.ReadWrite` ran at `2026-09-24T21:45:36.6978562Z` for 462 ms with exit `0`. The immutable pairs matched: `msu-catalog.json` `06DCDFA54266A415705F00198CD01B2B0258DC4E35ED0AC7B83EC4A897F19E2E`, `msu-urls.json` `CA3D163BAB055381827226140568F3BEF7EAAC187CEBD76878E0B63E9E442356`, `windows10.0-kb4577586-x64.msu` `31FCC225BE3388DA4A71DD7DE31CF9A7B3AF39607A3DC79DBF5CD08D25610F84`, and `windows10.0-kb5066587-x64-ssu.msu` `4584DB0EB51A61243341D88243235646E8A664B26BBD3D4FB7F2724AFD105F0E` (same source and worktree hashes). The live ignored DB pair was 118,898,688 bytes on both sides, but the read-time hashes were source `3FE7FCA413EAF017256B2E2686C8FD2B918623ADA7F68250733737BDB0B45CCD` and worktree `AEFC74C3988BE0EF1A842573BA71FF8DDB2B13FADEED27EE0DDE9E2534AB24FB`; the source was being read live and is not claimed byte-identical at verification time. The read-only primary check `git -C C:\Users\disc0nect\Documents\VMR status --short --untracked-files=all` returned `PRIMARY_STATUS=<clean>`, and the approved hydration command contains no write operation against the primary checkout.
 - Blast radius: Clean worktrees and CI can fail before meaningful assertions or substitute an empty database for realistic seeded state; the issue affects test/review reproducibility, not the live database or production remediation state.
 - Root cause: Required database and signed fixture assets are operator-staged ignored files rather than versioned inputs or an explicit CI/bootstrap provisioning contract.
 - Recommended fix: Add deterministic, hash-checked fixture provisioning to the test bootstrap or CI, or make the tests self-seed and generate the required fixture; document the source and lifecycle of every required asset.
 - Regression test strategy: From a clean checkout with the ignored paths absent, run `npx vitest run --fileParallelism false`; add a CI assertion that fixture provisioning occurs before the suite and that no test depends on a workstation-only copy.
 - Fix commit: `not-applicable-before-fix`
-- Verification: The ignore/static proof is the 94 ms command recorded in `docs/audits/2026-09-24-baseline.md`; the hydrated current suite passed with exit `0`, but that pass was conditional on locally copied ignored assets and does not close the hermeticity finding.
+- Verification: The exact historical summaries, hydration command, read-only hashes, and clean primary status are recorded above. The hydrated current suite passed with exit `0`, but that pass was conditional on locally copied ignored assets and does not close the hermeticity finding.
 
 ## Rejected Candidates
 
 | Candidate | Source lane | Reason for rejection | Evidence reference |
 | --- | --- | --- | --- |
 
-No candidates have been rejected at ledger initialization. Unsupported speculation and candidates that depend on an impossible production state are recorded here rather than counted as findings.
+No candidates have been rejected through the Task 2 baseline. Unsupported speculation and candidates that depend on an impossible production state are recorded here rather than counted as findings.
 
 ## Cross-Lane Duplicates
 
 | Primary ID | Duplicate report | Merge rationale | Evidence reference |
 | --- | --- | --- | --- |
 
-No cross-lane duplicates have been identified at ledger initialization. Reports sharing a root cause will be merged under one stable ID while preserving all affected flows in the primary row.
+No cross-lane duplicates have been identified through the Task 2 baseline. Reports sharing a root cause will be merged under one stable ID while preserving all affected flows in the primary row.
 
 ## Remediation Queues
 
@@ -129,7 +135,7 @@ Queues are populated by the canonical triage task after lane evidence is verifie
 
 ## Verification Log
 
-Verification entries are appended when the documentation checks and subsequent campaign gates are executed. The first two rows retain the Task 1 documentation-check evidence; the Task 2 rows record the current repository, backend, schema-parity, and fixture-proof commands. The post-commit confirmation is appended to the task report. The forbidden-marker command is stored in the baseline cross-reference rather than copied literally here: this file is the command's scan target, so embedding the command in this table would make the command match its own evidence record.
+Verification entries are appended when the documentation checks and subsequent campaign gates are executed. The first two rows retain the Task 1 documentation-check evidence; the Task 2 rows record the current repository, backend, schema-parity, historical execution, and fixture-hydration proof commands. The post-commit confirmation is appended to the task report. The forbidden-marker command is stored in the baseline cross-reference rather than copied literally here: this file is the command's scan target, so embedding the command in this table would make the command match its own evidence record.
 
 | Timestamp | Check | Exact command | Exit code | Test/file count | Duration | Result |
 | --- | --- | --- | ---: | --- | --- | --- |
@@ -148,3 +154,6 @@ Verification entries are appended when the documentation checks and subsequent c
 | 2026-09-24T21:29:27.2238523Z | Ignored-asset proof | `git check-ignore -v backend/prisma/dev.db backend/prisma/test.db agent/dist/msu/windows10.0-kb5066587-x64-ssu.msu agent/dist/msu-catalog.json` | 0 | N/A | 94 ms | All requested paths are ignored; see `BE-002` |
 | 2026-09-24T21:34:41.6497665Z | Task 2 documentation whitespace | `git diff --check` | 0 | 0 output lines | 75 ms | Pass; only line-ending normalization warnings |
 | 2026-09-24T21:34:46.6874363Z | Task 2 forbidden-marker scan | [Exact command and rationale in the baseline cross-reference](2026-09-24-baseline.md#exact-forbidden-marker-scan-command) | 0 | 0 matching lines | 13 ms | Pass; no matches |
+| 2026-09-24 21:29:15 | Historical pre-hydration full suite | `npx vitest run --fileParallelism false` | 1 | 10 failed files; 16 failed tests; 1139 passed; 33 skipped; 2 errors | 466.50 s | Missing ignored DB/fixture dependencies; see `BE-002` |
+| 2026-09-24 21:43:58 | Historical post-hydration full suite | `npx vitest run --fileParallelism false` | 1 | 1 failed file; 2 failed tests; 1184 passed; 2 skipped | 513.43 s | Two 5-second `src/modules/audit/chain.test.ts` timeouts; see `BE-001` |
+| 2026-09-24T21:45:36.6978562Z | Hydration source/destination hash proof | Read-only .NET SHA256 with `FileShare.ReadWrite` plus `git -C C:\Users\disc0nect\Documents\VMR status --short --untracked-files=all` | 0 | 5 asset pairs; primary status clean | 462 ms | Immutable MSU/catalog/URL hashes match; live ignored DB hash differs at read time; see `BE-002` |
