@@ -11,6 +11,7 @@
 - **Pre-ledger snapshot commit:** `d5d7bdcf4d8610775c823b50cddb88cc8b753757` on `campaign/production-readiness`
 - **Task 2 backend baseline recorded:** 2026-09-24T21:29:27.3178435Z (current backend execution evidence; full-suite gate ended 2026-09-24T21:25:09.6259217Z)
 - **Task 3 frontend baseline recorded:** 2026-09-24T22:06:26.6473516Z (current frontend execution evidence; all four required frontend gates passed)
+- **Task 4 agent/runtime baseline recorded:** 2026-09-24T22:16:44.0358595Z (current agent, build, backend-health, frontend-availability, and Lubuntu heartbeat read evidence; all required checks passed)
 - **Evidence contract:** Every candidate records severity, exact file and line, affected flow, reproduction or static proof, root cause, blast radius, recommended fix, and regression-test strategy before it can be confirmed.
 - **Canonical finding statuses:** `open`, `triaged`, `remediation_approved`, `in_progress`, `verified_fixed`, legacy alias `verified`, `failed`, `dismissed`, `false_positive`, and `risk_accepted`, as defined by `backend/src/lib/statuses.ts`.
 - **ID allocation:** IDs are assigned sequentially within the owning subsystem prefix. The first available ID for each prefix is shown below; IDs are never reused after a finding is rejected or merged.
@@ -36,7 +37,7 @@ The severity vocabulary is taken verbatim from the approved campaign design.
 | P2 | Significant UI/UX inconsistency, performance bottleneck, observability gap, or operational fragility. | 2 | 2 | 0 | 0 |
 | P3 | Maintainability, documentation, or cosmetic polish. | 0 | 0 | 0 | 0 |
 
-The counts describe the ledger after the Task 2 backend and Task 3 frontend baselines. Task 3 added no confirmed FE finding; the counts are not a claim that later lanes will find no defects.
+The counts describe the ledger after the Task 2 backend, Task 3 frontend, and Task 4 agent/runtime baselines. Task 3 added no confirmed FE finding, and Task 4 added no confirmed AG or OP finding; the counts are not a claim that later lanes will find no defects.
 
 ## Confirmed Findings
 
@@ -156,19 +157,85 @@ Route (app)
 
 The build reported `Compiled successfully in 12.5s`, `Finished TypeScript in 7.5s`, and static-page generation `17/17` in `1072ms` using 15 workers. The only tracked changes for Task 3 are the two requested audit documents; generated `.next` output is ignored.
 
+## Task 4 Agent and Live-Runtime Baseline
+
+Task 4 ran the four required agent gates from `agent/supervisor/` and then performed only safe reads against the already-running services. The checkout was `C:\Users\disc0nect\Documents\VMR\.worktrees\production-readiness` on branch `campaign/production-readiness`. No service was started, stopped, rebuilt, or mutated. No browser-level check is claimed.
+
+| Gate or read | Exact command | Exit code | Test/file/count | Start timestamp | End timestamp | Duration | Result |
+| --- | --- | ---: | --- | --- | --- | ---: | --- |
+| Go vet | `go vet ./...` | 0 | Static check; one module package | 2026-09-24T22:14:43.8871738Z | 2026-09-24T22:14:51.4644461Z | 7,574.383 ms | Pass; no diagnostics |
+| Go tests | `go test ./... -count=1` | 0 | 1 package; `ok vmr-agent`; non-verbose runner emitted no per-test count | 2026-09-24T22:14:54.4197246Z | 2026-09-24T22:15:22.2629683Z | 27,839.959 ms | Pass; no failures |
+| Windows agent build | `go build -trimpath -o ..\dist\vmr-agent-windows-amd64.exe .` | 0 | One Windows amd64 binary; 12,596,224 bytes | 2026-09-24T22:15:29.8006485Z | 2026-09-24T22:15:32.2077194Z | 2,403.792 ms | Pass; output remains under ignored `agent/dist/` |
+| Linux agent build | `$env:GOOS='linux'`<br>`$env:GOARCH='amd64'`<br>`$env:CGO_ENABLED='0'`<br>`go build -trimpath -o ..\dist\vmr-agent-linux-amd64 .`<br>`Remove-Item Env:GOOS`<br>`Remove-Item Env:GOARCH`<br>`Remove-Item Env:CGO_ENABLED` | 0 | One Linux amd64 binary; 11,830,308 bytes | 2026-09-24T22:15:38.1695642Z | 2026-09-24T22:15:42.7736332Z | 4,601.339 ms | Pass; environment variables removed |
+| Backend health | `Invoke-RestMethod -Uri http://localhost:3001/health -TimeoutSec 5 \| ConvertTo-Json -Depth 8` | 0 | One health response | 2026-09-24T22:15:47.7542600Z | 2026-09-24T22:15:47.9248022Z | 168.111 ms | Pass; `status` was `ok` |
+| Frontend availability | `$frontend = Invoke-WebRequest -UseBasicParsing -Uri http://localhost:3000 -TimeoutSec 5`<br>`$frontend.StatusCode` | 0 | One HTTP response | 2026-09-24T22:15:51.9562518Z | 2026-09-24T22:15:52.0881341Z | 128.377 ms | Pass; HTTP status `200` |
+| Lubuntu heartbeat | Token-file-backed read-only `GET /api/v1/devices/cmu46j3fm03akvfd4ojs8ny64` | 0 | One device read | 2026-09-24T22:16:43.6493703Z | 2026-09-24T22:16:44.0358595Z | 383.994 ms | Pass; device was online |
+
+The exact Go test output was:
+
+```text
+ok  	vmr-agent	26.054s
+```
+
+The exact backend health output was:
+
+```json
+{
+    "status":  "ok",
+    "version":  "0.1.0",
+    "mode":  "on-prem",
+    "cache":  "memory",
+    "denormalize":  {
+                        "findingsSeen":  3770,
+                        "findingsUpdated":  0,
+                        "tasksSeen":  101,
+                        "tasksUpdated":  0,
+                        "failed":  0,
+                        "at":  "2026-09-24T19:15:09.595Z"
+                    }
+}
+```
+
+The frontend check returned only the status code, `200`. It did not inspect rendered application behavior.
+
+For the heartbeat read, the existing primary token file `C:\Users\disc0nect\Documents\VMR\.vmr-token` was read into memory and used as a Bearer credential. The token value was never printed or written to either audit document. The exact request shape, with the credential intentionally represented as a variable rather than a value, was:
+
+```powershell
+$tokenPath = 'C:\Users\disc0nect\Documents\VMR\.vmr-token'
+$token = [System.IO.File]::ReadAllText($tokenPath).Trim()
+$headers = @{ Authorization = "Bearer $token" }
+$response = Invoke-RestMethod -Uri 'http://localhost:3001/api/v1/devices/cmu46j3fm03akvfd4ojs8ny64' -Headers $headers -TimeoutSec 5
+$device = $response.device
+[pscustomobject]@{
+    id = $device.id
+    hostname = $device.hostname
+    lastHeartbeat = $device.lastHeartbeat
+    heartbeatAgeSeconds = $device.heartbeatAgeSeconds
+    online = $device.online
+} | ConvertTo-Json -Compress
+```
+
+Observed heartbeat evidence:
+
+```json
+{"id":"cmu46j3fm03akvfd4ojs8ny64","hostname":"user-virtualbox","lastHeartbeat":"2026-09-24T22:16:28.404Z","heartbeatAgeSeconds":15,"online":true}
+```
+
+No remediation was created or dispatched, and no device or other live record was mutated. All Task 4 gates passed, so no `AG` or `OP` finding was assigned; `AG-001` and `OP-001` remain the first available IDs for those subsystems.
+
 ## Rejected Candidates
 
 | Candidate | Source lane | Reason for rejection | Evidence reference |
 | --- | --- | --- | --- |
 
-No candidates have been rejected through the Task 3 frontend baseline. Unsupported speculation and candidates that depend on an impossible production state are recorded here rather than counted as findings.
+No candidates have been rejected through the Task 3 frontend or Task 4 agent/runtime baselines. Unsupported speculation and candidates that depend on an impossible production state are recorded here rather than counted as findings.
 
 ## Cross-Lane Duplicates
 
 | Primary ID | Duplicate report | Merge rationale | Evidence reference |
 | --- | --- | --- | --- |
 
-No cross-lane duplicates have been identified through the Task 3 frontend baseline. Reports sharing a root cause will be merged under one stable ID while preserving all affected flows in the primary row.
+No cross-lane duplicates have been identified through the Task 3 frontend or Task 4 agent/runtime baselines. Reports sharing a root cause will be merged under one stable ID while preserving all affected flows in the primary row.
 
 ## Remediation Queues
 
@@ -183,7 +250,7 @@ Queues are populated by the canonical triage task after lane evidence is verifie
 
 ## Verification Log
 
-Verification entries are appended when the documentation checks and subsequent campaign gates are executed. The first two rows retain the Task 1 documentation-check evidence; the Task 2 rows record the current repository, backend, schema-parity, historical execution, and fixture-hydration proof commands. The post-commit confirmation is appended to the task report. The forbidden-marker command is stored in the baseline cross-reference rather than copied literally here: this file is the command's scan target, so embedding the command in this table would make the command match its own evidence record.
+Verification entries are appended when the documentation checks and subsequent campaign gates are executed. The first two rows retain the Task 1 documentation-check evidence; the Task 2 rows record the current repository, backend, schema-parity, historical execution, and fixture-hydration proof commands; the Task 4 rows record agent, build, safe live-health, frontend-availability, and device-heartbeat reads. The post-commit confirmation is appended to the task report. The forbidden-marker command is stored in the baseline cross-reference rather than copied literally here: this file is the command's scan target, so embedding the command in this table would make the command match its own evidence record.
 
 | Timestamp | Check | Exact command | Exit code | Test/file count | Duration | Result |
 | --- | --- | --- | ---: | --- | --- | --- |
@@ -211,3 +278,12 @@ Verification entries are appended when the documentation checks and subsequent c
 | 2026-09-24T22:05:41.7989206Z | Frontend production build | `npx next build` | 0 | 17 app routes; 16 static; 1 dynamic; Proxy dynamic | 44,848.431 ms | Pass; 0 warnings and 0 errors; route output and build phases recorded above |
 | 2026-09-24T22:09:45.5720833Z | Task 3 documentation whitespace | `git diff --check` | 0 | 0 errors; 2 line-ending normalization warnings | 169.151 ms | Pass; no whitespace errors; only expected LF-to-CRLF warnings |
 | 2026-09-24T22:09:51.4361966Z | Task 3 forbidden-marker scan | [Exact command and rationale in the baseline cross-reference](2026-09-24-baseline.md#exact-forbidden-marker-scan-command) | 0 | 0 matching lines | 57.999 ms | Pass; no matches |
+| 2026-09-24T22:14:43.8871738Z | Go vet | `go vet ./...` | 0 | N/A (static check) | 7,574.383 ms | Pass; no diagnostics |
+| 2026-09-24T22:14:54.4197246Z | Go tests | `go test ./... -count=1` | 0 | 1 package; `ok vmr-agent`; per-test count not emitted | 27,839.959 ms | Pass; no failures |
+| 2026-09-24T22:15:29.8006485Z | Windows agent build | `go build -trimpath -o ..\dist\vmr-agent-windows-amd64.exe .` | 0 | One binary; 12,596,224 bytes | 2,403.792 ms | Pass; ignored output under `agent/dist/` |
+| 2026-09-24T22:15:38.1695642Z | Linux agent build | `$env:GOOS='linux'`; `$env:GOARCH='amd64'`; `$env:CGO_ENABLED='0'`; `go build -trimpath -o ..\dist\vmr-agent-linux-amd64 .`; remove the three environment variables | 0 | One binary; 11,830,308 bytes | 4,601.339 ms | Pass; environment cleaned |
+| 2026-09-24T22:15:47.7542600Z | Backend health | `Invoke-RestMethod -Uri http://localhost:3001/health -TimeoutSec 5 \| ConvertTo-Json -Depth 8` | 0 | One response | 168.111 ms | Pass; `status` was `ok`; exact output recorded in Task 4 section |
+| 2026-09-24T22:15:51.9562518Z | Frontend availability | `$frontend = Invoke-WebRequest -UseBasicParsing -Uri http://localhost:3000 -TimeoutSec 5`; `$frontend.StatusCode` | 0 | One HTTP response | 128.377 ms | Pass; status `200` |
+| 2026-09-24T22:16:43.6493703Z | Lubuntu heartbeat | Read existing primary token into a Bearer header and `GET /api/v1/devices/cmu46j3fm03akvfd4ojs8ny64`; select only id, hostname, lastHeartbeat, heartbeatAgeSeconds, online | 0 | One device; hostname `user-virtualbox`; age 15 seconds; online `true` | 383.994 ms | Pass; read-only; no live mutation |
+| 2026-09-24T22:20:41.7760291Z | Task 4 documentation whitespace | `git diff --check` | 0 | 0 errors; 2 line-ending normalization warnings | 186.883 ms | Pass; no whitespace errors; only expected LF-to-CRLF warnings |
+| 2026-09-24T22:20:47.6033834Z | Task 4 forbidden-marker scan | [Exact command and rationale in the baseline cross-reference](2026-09-24-baseline.md#exact-forbidden-marker-scan-command) | 0 | 0 matching lines | 67.774 ms | Pass; no matches |
