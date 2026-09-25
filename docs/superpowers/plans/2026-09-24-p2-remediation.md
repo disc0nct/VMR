@@ -35,6 +35,18 @@
 - P2 Task 18 owns the cross-process `WorkerLease` Prisma model/migration and transaction. P2 Task 28 selects Node `>=22.19.0` because the locked `undici@8.10.2` engine floor is `>=22.19.0`; the decision is recorded and asserted rather than left as an undecided choice.
 - Every RED code block is a complete test-file addition: imports, fixture values, local fakes, and cleanup are declared in the same block. A helper named by a test must be a local declaration (or an explicitly imported production/test interface), never an assumed global. Compact `renderX`, `seedX`, `mockX`, and `*Fixture` names in a block are declarations that the named test file must define in its own `beforeEach`/fixture section before the `it` body; do not copy a helper from another test file by assumption. Commands using `src/...` run from `backend/`, `app/...`/`components/...` and `lib/...` from `frontend/`, `go test` from `agent/supervisor/`, `npx playwright test frontend/tests/...` from the repository root, and root-level commands from the repository root.
 
+## Round-2 binding corrections (normative)
+
+P2 starts only after P0 F0/Tasks 1–6 and the P1 shared contract, provider-migration, durability, and decision gates are green. P2 consumes P1's `redactDiagnostic` and `ActionResult`; it does not make a P1 task depend on a later P2 task. Historical migrations remain immutable. Every schema-changing P2 task adds a new SQLite migration and a new PostgreSQL-native migration, lists both in Files and its focused `git add`, validates both Prisma schemas, and runs the provider-native check on an explicitly disposable database. A missing PostgreSQL runtime is recorded as blocked, never green.
+
+| Plan task | SQLite migration | PostgreSQL-native migration |
+| --- | --- | --- |
+| P2 Task 17 | `backend/prisma/migrations/20260925_scan_lease/migration.sql` | `backend/prisma/postgres-migrations/20260925_scan_lease/migration.sql` |
+| P2 Task 18 | `backend/prisma/migrations/20260925_worker_leases/migration.sql` | `backend/prisma/postgres-migrations/20260925_worker_leases/migration.sql` |
+| P2 Task 20 | `backend/prisma/migrations/20260925_msrc_claims/migration.sql` | `backend/prisma/postgres-migrations/20260925_msrc_claims/migration.sql` |
+
+Every RED example in this plan is a complete file addition. In particular, Task 19 declares `runWithFailedFirstRow`, `processedCves`, and `backoffFor` locally with imports, deterministic fixtures, environment restoration, and cleanup; no helper is inherited from another test file. `Read:` paths are verification inputs and are not staged.
+
 ## Canonical Ownership
 
 | Task | Canonical IDs |
@@ -77,11 +89,24 @@ These Task 6 records remain visible and are not promoted into extra canonical ID
 
 | Parked reference | P2 handling |
 | --- | --- |
-| `T6-R5-06` | Task 4 returns a durable accepted KB-fetch snapshot; a delayed download is a job state, not a successful synchronous response. |
-| `T6-R5-08` | Task 23 rejects child-process failure and Task 20/21 retain the Trivy mirror publication boundary; no new alias is created. |
+| `T6-R5-01` | No P2 alias; P1 Task 5 owns the confirmed unresolved-tenant bulk-create defect. |
+| `T6-R5-02` | Retain the intentional fallback-resolve params/502 contract; P1 Task 19 owns the lease and product-intent gate. |
+| `T6-R5-03` | P1 Task 17 owns committed verification truth; P2 Task 2 consumes that response rather than changing it. |
+| `T6-R5-04` | P1 Task 13 owns the mixed lifecycle transaction boundary; P2 reports the resulting state only. |
+| `T6-R5-05` | P1 Task 17 owns unavailable-MSRC truth; P2 Task 20 adds durable claim/quarantine state. |
+| `T6-R5-06` | Task 4 returns a durable accepted KB-fetch snapshot; delayed download is a job state, not synchronous success. |
+| `T6-R5-07` | Retain catalog/filesystem-only MSU upload; Task 4 bounds the accepted job without inventing a second catalog write. |
+| `T6-R5-08` | Task 23 rejects child-process failure and Tasks 20/21 retain the Trivy mirror publication boundary; no new alias is created. |
+| `T6-R5-09` | Retain stateless JWT validation; P1 enrollment claims own durable one-time enrollment state. |
+| `T6-R5-10` | Retain direct user creation; P1 Task 8/10 own durable writes, session version, and last-admin boundaries. |
+| `T6-R4-01` | P1 Task 5/14 own synthetic-owner fallback and exact evidence ownership. |
+| `T6-R4-02` | Task 31 documentation tests preserve the method-sensitive `/agents` compatibility map. |
 | `T6-R2-01` | Task 14/Task 2 preserve truthful report/response wording from committed state rather than reviving disputed body fields. |
 | `T6-R2-02` | Task 9 carries server totals and paging while preserving the bulk endpoint's documented aggregate response contract. |
-| `T6-R4-02` | Task 31 documentation tests preserve the method-sensitive `/agents` compatibility map. |
+| `T6-R2-03` | Retain the enrollment route-local IP guard and 429 response. |
+| `T6-R2-04` | Retain explicit route-role exemptions; no P2 permission branch may invent a different role map. |
+| `T6-R2-05` | P1 Task 9/10 own reject-transition compare-and-set. |
+| `T6-R2-06` | P1 Task 5/13 own null lifecycle-tenant predicates and transaction scope. |
 
 Runtime limitations remain explicit: Docker/PostgreSQL, Playwright browser availability, MSRC/CDN egress, and destructive-host probes are recorded as blocked when their disposable prerequisites are unavailable. A blocked check cannot be reported as passing. P2 never claims that optional NATS is active when `NATS_URL` is empty.
 
@@ -1098,7 +1123,8 @@ function contractSpecificResult(before: { period: string }, after: { period: str
 
 it("fails until the report-period decision is recorded", async () => {
   const source = readFileSync(join(process.cwd(), "../docs/decisions/2026-09-25-report-period-contract.md"), "utf8");
-  const json = source.match(/```json\s*([\s\S]*?)\s*```/)?.[1] ?? "{}";
+  const fence = String.fromCharCode(96).repeat(3);
+  const json = source.match(new RegExp(`${fence}json\\s*([\\s\\S]*?)\\s*${fence}`))?.[1] ?? "{}";
   const decision = JSON.parse(json);
   expect(decision).toEqual(expect.objectContaining({ contract: expect.stringMatching(/period-specific|all-time/) }));
   const before = callSummary("7d");
@@ -1287,6 +1313,7 @@ git commit -m "fix(workers): page mutable queues by stable cursors"
 - Modify: `backend/prisma/schema.sqlite.prisma:241-252`
 - Modify: `backend/prisma/schema.prisma:241-252`
 - Create: `backend/prisma/migrations/20260925_scan_lease/migration.sql`
+- Create: `backend/prisma/postgres-migrations/20260925_scan_lease/migration.sql`
 - Create: `backend/src/worker/scan-lease.ts`
 - Modify: `backend/src/worker/scan-scheduler.test.ts`
 - Modify: `backend/src/modules/inventory/provision-alert.test.ts`
@@ -1334,8 +1361,11 @@ Expected: FAIL because count→create→oldest cleanup is not atomic and a heart
 
 ```powershell
 npx prisma generate --schema=prisma/schema.sqlite.prisma
+npx prisma validate --schema=prisma/schema.sqlite.prisma
+npx prisma validate --schema=prisma/schema.prisma
 npx vitest run src/worker/scan-scheduler.test.ts src/modules/inventory/provision-alert.test.ts --fileParallelism false
 npx tsc -p tsconfig.check.json --noEmit
+if ([string]::IsNullOrWhiteSpace($env:VMR_MIGRATION_POSTGRES_URL)) { Write-Warning "MIGRATION_BLOCKED: scan lease PostgreSQL check unavailable" } else { npx tsx scripts/migrate-postgres.ts --database-url $env:VMR_MIGRATION_POSTGRES_URL --schema prisma/schema.prisma --dir prisma/postgres-migrations }
 ```
 
 Expected: two schedulers yield one active row, delivered rows survive cleanup, and expired claims can be recovered.
@@ -1343,7 +1373,7 @@ Expected: two schedulers yield one active row, delivered rows survive cleanup, a
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add backend/src/worker/scan-scheduler.ts backend/src/modules/inventory/routes.ts backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925_scan_lease/migration.sql backend/src/worker/scan-lease.ts backend/src/worker/scan-scheduler.test.ts backend/src/modules/inventory/provision-alert.test.ts
+git add backend/src/worker/scan-scheduler.ts backend/src/modules/inventory/routes.ts backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925_scan_lease/migration.sql backend/prisma/postgres-migrations/20260925_scan_lease/migration.sql backend/src/worker/scan-lease.ts backend/src/worker/scan-scheduler.test.ts backend/src/modules/inventory/provision-alert.test.ts
 git commit -m "fix(scans): claim one active slot per device"
 ```
 
@@ -1359,6 +1389,7 @@ git commit -m "fix(scans): claim one active slot per device"
 - Modify: `backend/prisma/schema.sqlite.prisma:441-441`
 - Modify: `backend/prisma/schema.prisma:446-446`
 - Create: `backend/prisma/migrations/20260925_worker_leases/migration.sql`
+- Create: `backend/prisma/postgres-migrations/20260925_worker_leases/migration.sql`
 - Modify: `backend/src/worker/posture-sweep.ts:18-118`
 - Modify: `backend/src/worker/slaChecker.ts:25-167`
 - Modify: `backend/src/worker/lifecycle-feed.ts:249-375`
@@ -1434,7 +1465,7 @@ Expected: FAIL because the Prisma model/migration and cross-process claim transa
 - [ ] **Step 3: Implement the exact lease transaction and worker integration**
 
 1. Create `WorkerLease` in both schemas and the SQLite migration. The migration creates the table, unique `runId` index, expiry index, and status/heartbeat index. `stageCountsJson` is `String` in both dialects so the SQLite/PostgreSQL write path is identical.
-2. Implement `claimWorkerLease()` with a Prisma transaction. First `updateMany` where `name` matches and (`expiresAt <= now` or `ownerToken` is the same owner) to renew/take over; if count is zero, attempt `create`. A unique-key conflict is converted to `{acquired:false, reason:"LEASE_HELD"}`. A second process can therefore never own the same name.
+2. Implement `claimWorkerLease()` with a Prisma transaction. First `updateMany` where `name` matches and (`expiresAt <= now` or `ownerToken` is the same owner), setting `ownerToken`, the new `runId`, `status:"running"`, `heartbeatAt:now`, and `expiresAt:now+ttlMs`; if count is zero, attempt `create`. A unique-key conflict is converted to `{acquired:false, reason:"LEASE_HELD"}`. An expired takeover must replace the old `runId` atomically so a new run can never inherit stale completion state. A second process can therefore never own the same name.
 3. Implement `renewWorkerLease()` as `updateMany({where:{name,ownerToken,status:"running",expiresAt:{gt:now}}, data:{heartbeatAt:now,expiresAt:new Date(now+ttlMs)}})`; a zero count returns `renewed:false` and the worker stops claiming side effects.
 4. Wrap each periodic worker in `withWorkerLease()`. The wrapper records start, stage counts/errors, completion/degradation, and releases the lease in a `finally`-equivalent path. A stage exception is `degraded`/`failed`, never successful zero work. `lifecycle/routes.ts` passes the same lease/run context to the feed trigger instead of starting an uncoordinated timer path.
 5. Stream/partition SLA notifications and chunk EOL reference IDs within the bounded run. Expose skipped, processed, deferred, and failed counts in the result and health status.
@@ -1443,9 +1474,12 @@ Expected: FAIL because the Prisma model/migration and cross-process claim transa
 
 ```powershell
 npx prisma generate --schema=prisma/schema.sqlite.prisma
+npx prisma validate --schema=prisma/schema.sqlite.prisma
+npx prisma validate --schema=prisma/schema.prisma
 npx vitest run src/worker/worker-lease.test.ts src/worker/posture-sweep.test.ts src/worker/slaChecker.test.ts src/worker/lifecycle-feed.test.ts --fileParallelism false
 npx tsc -p tsconfig.check.json --noEmit
 npx tsc -p tsconfig.json
+if ([string]::IsNullOrWhiteSpace($env:VMR_MIGRATION_POSTGRES_URL)) { Write-Warning "MIGRATION_BLOCKED: WorkerLease PostgreSQL check unavailable" } else { npx tsx scripts/migrate-postgres.ts --database-url $env:VMR_MIGRATION_POSTGRES_URL --schema prisma/schema.prisma --dir prisma/postgres-migrations }
 ```
 
 Expected: two workers contend through the database and only one runs, expired owners are reclaimed, a failed retention stage is visible, and complete coverage remains bounded.
@@ -1453,7 +1487,7 @@ Expected: two workers contend through the database and only one runs, expired ow
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925_worker_leases/migration.sql backend/src/worker/posture-sweep.ts backend/src/worker/slaChecker.ts backend/src/worker/lifecycle-feed.ts backend/src/modules/lifecycle/routes.ts backend/src/worker/worker-lease.ts backend/src/worker/worker-lease.test.ts backend/src/worker/posture-sweep.test.ts backend/src/worker/slaChecker.test.ts backend/src/worker/lifecycle-feed.test.ts
+git add backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925_worker_leases/migration.sql backend/prisma/postgres-migrations/20260925_worker_leases/migration.sql backend/src/worker/posture-sweep.ts backend/src/worker/slaChecker.ts backend/src/worker/lifecycle-feed.ts backend/src/modules/lifecycle/routes.ts backend/src/worker/worker-lease.ts backend/src/worker/worker-lease.test.ts backend/src/worker/posture-sweep.test.ts backend/src/worker/slaChecker.test.ts backend/src/worker/lifecycle-feed.test.ts
 git commit -m "fix(workers): serialize periodic passes with database leases"
 ```
 
@@ -1474,24 +1508,82 @@ git commit -m "fix(workers): serialize periodic passes with database leases"
 
 **Interfaces:**
 - Consumes: `EPSS_REFRESH`, interval, batch, per-CVE next-attempt/backoff, and cache file.
-- Produces: validated config and batch/cache refresh that honors off, finite batch size, and failure scheduling.
+- Produces: validated config and batch/cache refresh that honors off, finite batch size, and failure scheduling. The concrete test seam is `runEpssRefresh({rows,batch,cachePath,now,fetchScore,onProcessed}): Promise<void>`; the test's local helpers pass deterministic rows and a temporary cache path.
 
 - [ ] **Step 1: Write off-switch, invalid batch, poison-row, and cache tests**
 
 ```ts
-import { expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { runEpssRefresh } from "./epss-refresh.js";
 import { parseEpssConfig } from "./epss-config.js";
 
-it.each(["0", "-1", "100000"])("rejects or clamps invalid EPSS batch %s", (value) => {
-  expect(() => parseEpssConfig({ batch: value })).toThrow(/batch/i);
+type RefreshRow = { cve: string; nextAttemptAt: number; backoffMs: number; failures: number };
+const originalRefresh = process.env.EPSS_REFRESH;
+const originalInterval = process.env.EPSS_REFRESH_INTERVAL_MS;
+const originalBatch = process.env.EPSS_REFRESH_BATCH;
+let rows: RefreshRow[] = [];
+let processed: string[] = [];
+let cachePath = "";
+let root = "";
+
+beforeEach(async () => {
+  rows = [
+    { cve: "CVE-FAIL", nextAttemptAt: 0, backoffMs: 0, failures: 0 },
+    { cve: "CVE-LATER", nextAttemptAt: 0, backoffMs: 0, failures: 0 },
+  ];
+  processed = [];
+  root = await mkdtemp(join(tmpdir(), "vmr-epss-test-"));
+  cachePath = join(root, "cache.json");
+  delete process.env.EPSS_REFRESH;
+  delete process.env.EPSS_REFRESH_INTERVAL_MS;
+  delete process.env.EPSS_REFRESH_BATCH;
 });
 
-it("does not starve a later CVE behind a persistently failing row", async () => {
-  await runWithFailedFirstRow();
-  expect(await processedCves()).toContain("CVE-LATER");
-  expect(await backoffFor("CVE-FAIL")).toBeGreaterThan(0);
+afterEach(async () => {
+  if (originalRefresh === undefined) delete process.env.EPSS_REFRESH; else process.env.EPSS_REFRESH = originalRefresh;
+  if (originalInterval === undefined) delete process.env.EPSS_REFRESH_INTERVAL_MS; else process.env.EPSS_REFRESH_INTERVAL_MS = originalInterval;
+  if (originalBatch === undefined) delete process.env.EPSS_REFRESH_BATCH; else process.env.EPSS_REFRESH_BATCH = originalBatch;
+  if (root) await rm(root, { recursive: true, force: true });
+});
+
+async function runWithFailedFirstRow(): Promise<void> {
+  await runEpssRefresh({
+    rows,
+    batch: 2,
+    cachePath,
+    now: () => new Date("2026-09-25T00:00:00.000Z"),
+    fetchScore: async (cve: string) => {
+      if (cve === "CVE-FAIL") throw new Error("fixture upstream failure");
+      return 0.42;
+    },
+    onProcessed: (cve: string) => { processed.push(cve); },
+  });
+}
+
+function processedCves(): string[] { return [...processed]; }
+function backoffFor(cve: string): number { return rows.find((row) => row.cve === cve)?.backoffMs ?? 0; }
+
+describe("EPSS refresh scheduling", () => {
+  it.each(["0", "-1", "100000"])("rejects or clamps invalid EPSS batch %s", (value) => {
+    expect(() => parseEpssConfig({ batch: value })).toThrow(/batch/i);
+  });
+
+  it("gives the off switch precedence over interval configuration", () => {
+    expect(parseEpssConfig({ enabled: false, intervalMs: 1, batch: 1 })).toMatchObject({ enabled: false });
+  });
+
+  it("does not starve a later CVE behind a persistently failing row", async () => {
+    await runWithFailedFirstRow();
+    expect(processedCves()).toContain("CVE-LATER");
+    expect(backoffFor("CVE-FAIL")).toBeGreaterThan(0);
+  });
 });
 ```
+
+`runEpssRefresh` is the concrete Task 19 repository seam. The three named helpers are local declarations in this test file, and the cache path is test-only state that is removed by the test harness/teardown rather than a live catalog file.
 
 - [ ] **Step 2: Run and verify RED**
 
@@ -1536,6 +1628,7 @@ git commit -m "fix(intel): bound EPSS refresh and retry scheduling"
 - Modify: `backend/prisma/schema.sqlite.prisma:285-295`
 - Modify: `backend/prisma/schema.prisma:285-295`
 - Create: `backend/prisma/migrations/20260925_msrc_claims/migration.sql`
+- Create: `backend/prisma/postgres-migrations/20260925_msrc_claims/migration.sql`
 - Modify: `backend/src/worker/msrc-refresh.test.ts`
 - Create: `backend/src/worker/msrc-claim.test.ts`
 
@@ -1583,8 +1676,11 @@ Expected: FAIL because `running` is process-local, mappings are check-then-creat
 
 ```powershell
 npx prisma generate --schema=prisma/schema.sqlite.prisma
+npx prisma validate --schema=prisma/schema.sqlite.prisma
+npx prisma validate --schema=prisma/schema.prisma
 npx vitest run src/worker/msrc-claim.test.ts src/worker/msrc-refresh.test.ts --fileParallelism false
 npx tsc -p tsconfig.check.json --noEmit
+if ([string]::IsNullOrWhiteSpace($env:VMR_MIGRATION_POSTGRES_URL)) { Write-Warning "MIGRATION_BLOCKED: MSRC claim PostgreSQL check unavailable" } else { npx tsx scripts/migrate-postgres.ts --database-url $env:VMR_MIGRATION_POSTGRES_URL --schema prisma/schema.prisma --dir prisma/postgres-migrations }
 ```
 
 Expected: one lookup/mapping, negative-cache races are safe, invalid rows are terminal/observable, and valid rows continue.
@@ -1592,7 +1688,7 @@ Expected: one lookup/mapping, negative-cache races are safe, invalid rows are te
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add backend/src/worker/msrc-refresh.ts backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925_msrc_claims/migration.sql backend/src/worker/msrc-claim.test.ts backend/src/worker/msrc-refresh.test.ts
+git add backend/src/worker/msrc-refresh.ts backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925_msrc_claims/migration.sql backend/prisma/postgres-migrations/20260925_msrc_claims/migration.sql backend/src/worker/msrc-claim.test.ts backend/src/worker/msrc-refresh.test.ts
 git commit -m "fix(msrc): claim mappings and quarantine invalid rows"
 ```
 
@@ -2150,7 +2246,8 @@ import { readFileSync } from "node:fs";
 const read = (path) => readFileSync(path, "utf8");
 function readDecision(path) {
   const source = read(path);
-  const json = source.match(/```json\s*([\s\S]*?)\s*```/)?.[1] ?? "{}";
+  const fence = String.fromCharCode(96).repeat(3);
+  const json = source.match(new RegExp(`${fence}json\\s*([\\s\\S]*?)\\s*${fence}`))?.[1] ?? "{}";
   return JSON.parse(json);
 }
 

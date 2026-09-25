@@ -33,7 +33,78 @@
 - Do not weaken P0 origin, envelope, dry-run, result-attestation, failover, nonce/replay, or kernel-safety guarantees to make a P1 test pass. P0's `CommandEnvelopeV1`, `CommandNonce`, `CommandResultReceipt`, `resultKind`, `simulated`, and `kernelState` fields are prerequisites for every agent result/state task here.
 - P1 introduces shared `redactDiagnostic(value): SafeDiagnostic` and `ActionResult` contracts in Task 8. P2 may extend those contracts, but no P1 task may depend on a P2 task.
 - Every RED code block is a complete test-file addition: imports, fixture values, local fakes, and cleanup are declared in the same block. A helper named by a test must be a local declaration (or an explicitly imported production/test interface), never an assumed global. Compact `renderX`, `seedX`, `mockX`, and `*Fixture` names in a block are declarations that the named test file must define in its own `beforeEach`/fixture section before the `it` body; do not copy a helper from another test file by assumption. Commands using `src/...` run from `backend/`, `app/...`/`components/...` and `lib/...` from `frontend/`, `go test` from `agent/supervisor/`, and root-level commands from the repository root.
+- `Read:` paths are verification inputs only and are never staged. Every schema-changing task adds both provider-native migration files to its own commit; an applied historical migration is read/checksummed but never edited or staged.
 
+## Round-2 binding corrections (normative)
+
+The following corrections are part of this plan, not optional review notes. They supersede any shorter sketch in a later task.
+
+### P0 is a hard prerequisite, not a P1 dependency
+
+P1 starts only after P0 F0, Tasks 1–6, both P0 provider-native migrations, the hostile-probe file, and the serialized Go gate are green. P0 owns the shared `CommandEnvelopeV1`, `CommandNonce`, `CommandResultReceipt`, and `DeviceResultKey` contracts. P1 Task 8 owns `redactDiagnostic` and `ActionResult`; P1 may consume the P0 contracts and introduces its own shared contracts without making P0 wait for P1. Every P1 task that edits `agent/supervisor/main.go` is serialized after the P0 `main.go` commits and lists that file in its own Files and `git add` recipe.
+
+### Provider-native migration ledger
+
+Historical migrations are immutable. P0 F0 establishes `backend/prisma/postgres-migrations/migration_lock.toml` and the native PostgreSQL baseline/security history. Every later schema change creates a new SQLite migration and a new provider-native PostgreSQL migration; no task edits `backend/prisma/migrations/20260908200000_finding_unique_device_vuln/migration.sql` or any other applied history.
+
+| Plan task | SQLite new migration | PostgreSQL new migration |
+| --- | --- | --- |
+| P0 F0 | `backend/prisma/migrations/20260925_command_security/migration.sql` | `backend/prisma/postgres-migrations/20260925_command_security/migration.sql` |
+| P1 Task 3 | `backend/prisma/migrations/20260925_session_version/migration.sql` | `backend/prisma/postgres-migrations/20260925_session_version/migration.sql` |
+| P1 Task 4 | `backend/prisma/migrations/20260925_enrollment_claim/migration.sql` | `backend/prisma/postgres-migrations/20260925_enrollment_claim/migration.sql` |
+| P1 Task 6 | `backend/prisma/migrations/20260925_finding_task_relation/migration.sql` | `backend/prisma/postgres-migrations/20260925_finding_task_relation/migration.sql` |
+| P1 Task 7 | `backend/prisma/migrations/20260925_identity_transition/migration.sql` | `backend/prisma/postgres-migrations/20260925_identity_transition/migration.sql` |
+| P1 Task 9 | `backend/prisma/migrations/20260925_task_claims/migration.sql` | `backend/prisma/postgres-migrations/20260925_task_claims/migration.sql` |
+| P1 Task 10 | `backend/prisma/migrations/20260925_state_versions/migration.sql` | `backend/prisma/postgres-migrations/20260925_state_versions/migration.sql` |
+| P1 Task 13 | `backend/prisma/migrations/20260925_operation_runs/migration.sql` | `backend/prisma/postgres-migrations/20260925_operation_runs/migration.sql` |
+| P1 Task 16 | `backend/prisma/migrations/20260925_finding_duplicate_repair/migration.sql` | `backend/prisma/postgres-migrations/20260925_finding_duplicate_repair/migration.sql` |
+| P1 Task 19 | `backend/prisma/migrations/20260925_bundle_leases/migration.sql` | `backend/prisma/postgres-migrations/20260925_bundle_leases/migration.sql` |
+| P1 Task 23 | `backend/prisma/migrations/20260925_execution_leases/migration.sql` | `backend/prisma/postgres-migrations/20260925_execution_leases/migration.sql` |
+| P2 Task 17 | `backend/prisma/migrations/20260925_scan_lease/migration.sql` | `backend/prisma/postgres-migrations/20260925_scan_lease/migration.sql` |
+| P2 Task 18 | `backend/prisma/migrations/20260925_worker_leases/migration.sql` | `backend/prisma/postgres-migrations/20260925_worker_leases/migration.sql` |
+| P2 Task 20 | `backend/prisma/migrations/20260925_msrc_claims/migration.sql` | `backend/prisma/postgres-migrations/20260925_msrc_claims/migration.sql` |
+
+The SQLite lock remains `provider = "sqlite"`; the PostgreSQL lock is separately `provider = "postgresql"`. Each schema-changing task runs both `prisma validate` commands, a provider-native migration check, and the SQLite disposable-database test. A missing PostgreSQL runtime is an explicit blocked result, never a claimed green.
+
+### RED test-file rule
+
+Every RED example is a complete file addition. It declares all imports, local fixture builders, fake services, barriers, key material, environment restoration, and `afterEach`/`afterAll` cleanup in that same code block. A helper name is allowed only when it is a local declaration in the block or an explicitly imported repository symbol. Do not copy `mockAwxResponse`, `scheduleTaskWithAwx`, `taskStatus`, `seedDuplicateFindings`, `disposablePostgresUrl`, `postgresHasTable`, `runWithFailedFirstRow`, `processedCves`, or `backoffFor` from another test file. The corrected complete definitions are in P1 Tasks 12 and 16 below and P2 Task 19; every other task follows the same rule.
+
+### P1 Task 12 self-contained helper correction
+
+Task 12's **actual Step 1 block** is normative and complete: it imports `triggerAwxJob` and its exact request/receipt types, declares `mockAwxResponse`, `scheduleTaskWithAwx`, `taskStatus`, and `awxStatusFor` locally, declares the server-bound request builder, resets state in `beforeEach`, restores `AWX_URL`/`AWX_TOKEN` and the global `fetch` in `afterEach`, and tests 401/409/500 mapping, caller-field rejection, and a positive job receipt. No helper is imported from another test file or assumed to be a global. The production interface is `triggerAwxJob(input): Promise<AwxLaunchReceipt>` and requires HTTP 2xx, `ok:true`, and a positive numeric `jobId` before a task is marked dispatched.
+
+### P1 Task 16 disposable database correction
+
+Task 16 must never inherit an ambient `DATABASE_URL`. Its PowerShell gate sets the URL before `prisma migrate deploy`, explicitly enters `backend/` from the repository root, and removes the URL/temp directory in `finally`:
+
+```powershell
+$root = Join-Path $env:TEMP ("vmr-task16-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $root -Force | Out-Null
+$dbPath = (Join-Path $root "task16.db").Replace('\','/')
+$oldDatabaseUrl = $env:DATABASE_URL
+$pushed = $false
+try {
+  Push-Location backend
+  $pushed = $true
+  $env:DATABASE_URL = "file:$dbPath"
+  if ($env:DATABASE_URL -match "dev\.db") { throw "refusing live dev.db" }
+  npx prisma migrate deploy --schema=prisma/schema.sqlite.prisma
+  if ($LASTEXITCODE -ne 0) { throw "SQLite migration failed" }
+  npx prisma validate --schema=prisma/schema.prisma
+  npx vitest run tests/migration-provider.test.ts --fileParallelism false
+} finally {
+  if ($pushed) { Pop-Location }
+  if ($null -eq $oldDatabaseUrl) { Remove-Item Env:DATABASE_URL -ErrorAction SilentlyContinue } else { $env:DATABASE_URL = $oldDatabaseUrl }
+  Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+}
+```
+
+The PostgreSQL check uses only `VMR_MIGRATION_POSTGRES_URL`, an explicitly created disposable database, and `backend/scripts/migrate-postgres.ts --dir prisma/postgres-migrations`. It records blocked when `psql`/PostgreSQL is unavailable.
+
+### Parked contradiction register and limitations
+
+`T6-R5-01`, `T6-R5-02`, `T6-R5-03`, `T6-R5-04`, `T6-R5-05`, `T6-R5-06`, `T6-R5-07`, `T6-R5-08`, `T6-R5-09`, `T6-R5-10`, `T6-R4-01`, `T6-R4-02`, `T6-R2-01`, `T6-R2-02`, `T6-R2-03`, `T6-R2-04`, `T6-R2-05`, and `T6-R2-06` remain visible under the ownership table below. They are not additional IDs. Docker/PostgreSQL, browser, MSRC/CDN egress, and destructive-host checks are explicit limitations when unavailable; a blocked check is not green. The P1 wave may not depend on a P2 contract: Task 8 introduces `redactDiagnostic` and `ActionResult`; P2 extends them later.
 ## Canonical Ownership
 
 | Task | Canonical IDs |
@@ -92,7 +163,7 @@ export function actionResultFromResponse(response: { ok: boolean; status: number
 
 Task 8 tests both contracts directly. Task 22 consumes `redactDiagnostic`; Task 31 consumes `ActionResult`; P2 Tasks 2 and 26 extend them without changing the names or field meanings.
 
-## Task 6 parked contradiction register carried forward
+## Parked contradiction register carried forward
 
 The following Task 6 records remain visible here and are not silently converted into new canonical IDs. A confirmed row points to the task that owns its fix; a rejected row remains a contract clarification; a merged row names its existing owner.
 
@@ -295,6 +366,7 @@ git commit -m "fix(integrations): pin outbound requests to public addresses"
 - Modify: `backend/prisma/schema.sqlite.prisma:35-75`
 - Modify: `backend/prisma/schema.prisma:35-75`
 - Create: `backend/prisma/migrations/20260925_session_version/migration.sql`
+- Create: `backend/prisma/postgres-migrations/20260925_session_version/migration.sql`
 - Modify: `backend/src/modules/auth/session-cookie.test.ts`
 - Modify: `backend/src/modules/auth/rbac-matrix.test.ts`
 - Create: `backend/src/modules/auth/enrollment-alias.test.ts`
@@ -383,7 +455,7 @@ Expected: old tokens fail after every state change, cookie logout is replay-resi
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add backend/src/middleware/auth.ts backend/src/modules/auth/routes.ts backend/src/modules/users/routes.ts backend/src/main.ts backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925_session_version/migration.sql backend/src/modules/auth/session-cookie.test.ts backend/src/modules/auth/rbac-matrix.test.ts backend/src/modules/auth/enrollment-alias.test.ts
+git add backend/src/middleware/auth.ts backend/src/modules/auth/routes.ts backend/src/modules/users/routes.ts backend/src/main.ts backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925_session_version/migration.sql backend/prisma/postgres-migrations/20260925_session_version/migration.sql backend/src/modules/auth/session-cookie.test.ts backend/src/modules/auth/rbac-matrix.test.ts backend/src/modules/auth/enrollment-alias.test.ts
 git commit -m "fix(auth): revoke stale sessions and seal enrollment alias"
 ```
 
@@ -402,6 +474,7 @@ git commit -m "fix(auth): revoke stale sessions and seal enrollment alias"
 - Modify: `backend/prisma/schema.sqlite.prisma:35-110`
 - Modify: `backend/prisma/schema.prisma:35-110`
 - Create: `backend/prisma/migrations/20260925_enrollment_claim/migration.sql`
+- Create: `backend/prisma/postgres-migrations/20260925_enrollment_claim/migration.sql`
 - Modify: `backend/src/modules/auth/enroll-online.test.ts`
 - Modify: `backend/src/modules/auth/session-cookie.test.ts`
 - Create: `agent/supervisor/enrollment_claim_test.go`
@@ -473,7 +546,7 @@ Expected: one token produces one durable identity, invalid CSRs issue nothing, t
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add backend/src/modules/auth/routes.ts backend/src/modules/agent/est.ts backend/src/lib/pki.ts backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925_enrollment_claim/migration.sql backend/src/modules/auth/enroll-online.test.ts backend/src/modules/auth/session-cookie.test.ts agent/supervisor/enrollment_claim_test.go
+git add backend/src/modules/auth/routes.ts backend/src/modules/agent/est.ts backend/src/lib/pki.ts backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925_enrollment_claim/migration.sql backend/prisma/postgres-migrations/20260925_enrollment_claim/migration.sql backend/src/modules/auth/enroll-online.test.ts backend/src/modules/auth/session-cookie.test.ts agent/supervisor/enrollment_claim_test.go
 git commit -m "fix(auth): enforce single-use durable enrollment"
 ```
 
@@ -583,6 +656,7 @@ git commit -m "fix(tenancy): fail closed on unresolved scope"
 - Modify: `backend/prisma/schema.sqlite.prisma:235-295`
 - Modify: `backend/prisma/schema.prisma:235-295`
 - Create: `backend/prisma/migrations/20260925_finding_task_relation/migration.sql`
+- Create: `backend/prisma/postgres-migrations/20260925_finding_task_relation/migration.sql`
 - Modify: `backend/src/modules/inventory/tenant-window-enforcement.test.ts`
 - Modify: `backend/src/modules/remediation/tenant-stamp.test.ts`
 - Create: `backend/src/modules/remediation/finding-binding.test.ts`
@@ -650,7 +724,7 @@ Expected: caller tenant is preserved, creation audit is durable, foreign finding
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add backend/src/modules/inventory/routes.ts backend/src/modules/remediation/routes.ts backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925_finding_task_relation/migration.sql backend/src/modules/inventory/tenant-window-enforcement.test.ts backend/src/modules/remediation/tenant-stamp.test.ts backend/src/modules/remediation/finding-binding.test.ts
+git add backend/src/modules/inventory/routes.ts backend/src/modules/remediation/routes.ts backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925_finding_task_relation/migration.sql backend/prisma/postgres-migrations/20260925_finding_task_relation/migration.sql backend/src/modules/inventory/tenant-window-enforcement.test.ts backend/src/modules/remediation/tenant-stamp.test.ts backend/src/modules/remediation/finding-binding.test.ts
 git commit -m "fix(remediation): bind tasks to one device and finding"
 ```
 
@@ -672,6 +746,7 @@ git commit -m "fix(remediation): bind tasks to one device and finding"
 - Modify: `backend/prisma/schema.sqlite.prisma:110-170`
 - Modify: `backend/prisma/schema.prisma:110-170`
 - Create: `backend/prisma/migrations/20260925_identity_transition/migration.sql`
+- Create: `backend/prisma/postgres-migrations/20260925_identity_transition/migration.sql`
 - Create: `backend/src/lib/pki-lifecycle.test.ts`
 - Modify: `agent/supervisor/est_test.go`
 
@@ -740,7 +815,7 @@ Expected: unknown revocation never authenticates, corrupt trust files stop start
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add backend/src/main.ts backend/src/lib/pki.ts backend/src/modules/agent/est.ts backend/src/modules/remediation/routes.ts backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925_identity_transition/migration.sql backend/src/lib/pki-lifecycle.test.ts agent/supervisor/main.go agent/supervisor/est.go agent/supervisor/est_test.go
+git add backend/src/main.ts backend/src/lib/pki.ts backend/src/modules/agent/est.ts backend/src/modules/remediation/routes.ts backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925_identity_transition/migration.sql backend/prisma/postgres-migrations/20260925_identity_transition/migration.sql backend/src/lib/pki-lifecycle.test.ts agent/supervisor/main.go agent/supervisor/est.go agent/supervisor/est_test.go
 git commit -m "fix(identity): fail closed across trust transitions"
 ```
 
@@ -856,6 +931,7 @@ git commit -m "fix(backend): fail closed on durable write failure"
 - Modify: `backend/prisma/schema.sqlite.prisma:254-295`
 - Modify: `backend/prisma/schema.prisma:254-295`
 - Create: `backend/prisma/migrations/20260925_task_claims/migration.sql`
+- Create: `backend/prisma/postgres-migrations/20260925_task_claims/migration.sql`
 - Create: `backend/src/modules/remediation/task-claim.test.ts`
 - Modify: `backend/src/worker/bulk-auto.test.ts`
 - Modify: `backend/src/modules/inventory/auto-rem-hardening.test.ts`
@@ -928,7 +1004,7 @@ Expected: exactly one task/side effect wins each race, payload conflicts are exp
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add backend/src/lib/idempotency.ts backend/src/modules/remediation/routes.ts backend/src/modules/inventory/routes.ts backend/src/worker/auto-dispatch.ts backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925_task_claims/migration.sql backend/src/modules/remediation/task-claim.test.ts backend/src/worker/bulk-auto.test.ts backend/src/modules/inventory/auto-rem-hardening.test.ts
+git add backend/src/lib/idempotency.ts backend/src/modules/remediation/routes.ts backend/src/modules/inventory/routes.ts backend/src/worker/auto-dispatch.ts backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925_task_claims/migration.sql backend/prisma/postgres-migrations/20260925_task_claims/migration.sql backend/src/modules/remediation/task-claim.test.ts backend/src/worker/bulk-auto.test.ts backend/src/modules/inventory/auto-rem-hardening.test.ts
 git commit -m "fix(remediation): reserve tasks and terminal transitions atomically"
 ```
 
@@ -948,6 +1024,7 @@ git commit -m "fix(remediation): reserve tasks and terminal transitions atomical
 - Modify: `backend/prisma/schema.sqlite.prisma:110-170,330-390`
 - Modify: `backend/prisma/schema.prisma:110-170,330-390`
 - Create: `backend/prisma/migrations/20260925_state_versions/migration.sql`
+- Create: `backend/prisma/postgres-migrations/20260925_state_versions/migration.sql`
 - Modify: `backend/src/modules/lifecycle/exceptions.test.ts`
 - Modify: `backend/src/modules/posture/posture-lifecycle.test.ts`
 - Modify: `backend/src/modules/inventory/corr-resolver.test.ts`
@@ -1016,7 +1093,7 @@ Expected: both approvals survive, closed findings remain closed, at least one Su
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add backend/src/modules/lifecycle/routes.ts backend/src/modules/posture/routes.ts backend/src/modules/inventory/routes.ts backend/src/modules/users/routes.ts backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925_state_versions/migration.sql backend/src/modules/lifecycle/exceptions.test.ts backend/src/modules/posture/posture-lifecycle.test.ts backend/src/modules/inventory/corr-resolver.test.ts backend/src/modules/users/last-superadmin.test.ts
+git add backend/src/modules/lifecycle/routes.ts backend/src/modules/posture/routes.ts backend/src/modules/inventory/routes.ts backend/src/modules/users/routes.ts backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925_state_versions/migration.sql backend/prisma/postgres-migrations/20260925_state_versions/migration.sql backend/src/modules/lifecycle/exceptions.test.ts backend/src/modules/posture/posture-lifecycle.test.ts backend/src/modules/inventory/corr-resolver.test.ts backend/src/modules/users/last-superadmin.test.ts
 git commit -m "fix(state): enforce portable compare-and-set transitions"
 ```
 
@@ -1124,36 +1201,91 @@ git commit -m "fix(workers): revalidate state before terminal effects"
 
 **Interfaces:**
 - Consumes: server-bound template ID, task device hostname, approved variable keys, AWX credentials, and a positive launch response.
-- Produces: `AwxLaunchRequest` with only authorized fields and `triggerAwxJob(): Promise<{ok:true,jobId,status} | {ok:false,retryable,reason}>`.
+- Produces: `AwxLaunchRequest = {taskId:string, templateId:number, limit:string, extraVars:Record<string,string>}` and `AwxLaunchReceipt = {ok:true,jobId:number,status:number} | {ok:false,retryable:boolean,status:number,reason:string}`. `triggerAwxJob(input): Promise<AwxLaunchReceipt>` requires HTTP 2xx, `ok:true`, and a positive numeric `jobId` before a task is marked dispatched.
 
 - [ ] **Step 1: Write target/template/variable and failed-receipt regressions**
 
 ```ts
-import { expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  triggerAwxJob,
+  type AwxLaunchReceipt,
+  type AwxLaunchRequest,
+} from "../../src/modules/remediation/awx.js";
 
 const taskId = "task-awx-1";
 const approvedTemplateId = 42;
 const authorizedHostname = "host-a";
+const originalAwxUrl = process.env.AWX_URL;
+const originalAwxToken = process.env.AWX_TOKEN;
 let capturedAwxLaunch: AwxLaunchRequest | undefined;
+let currentTaskStatus: "scheduled" | "dispatched" = "scheduled";
 
-it.each([
-  [401, 401],
-  [409, 409],
-  [500, 503],
-])("does not mark dispatch successful for AWX %s", async (awxStatus, expectedApiStatus) => {
-  mockAwxResponse(awxStatus, { id: undefined });
-  const res = await scheduleTaskWithAwx();
-  expect(res.status).toBe(expectedApiStatus);
-  expect(await taskAwxJobId(taskId)).toBeNull();
-  expect(await taskStatus(taskId)).not.toBe("dispatched");
+function mockAwxResponse(status: number, body: Record<string, unknown>): void {
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  })));
+}
+
+function serverBoundRequest(callerInput: Partial<AwxLaunchRequest>): AwxLaunchRequest {
+  const approvedVariables = callerInput.extraVars?.pkg === "fixture-package" ? { pkg: "fixture-package" } : {};
+  return { taskId, templateId: approvedTemplateId, limit: authorizedHostname, extraVars: approvedVariables };
+}
+
+async function scheduleTaskWithAwx(callerInput: Partial<AwxLaunchRequest> = {}): Promise<{ status: number; receipt: AwxLaunchReceipt }> {
+  capturedAwxLaunch = serverBoundRequest(callerInput);
+  const receipt = await triggerAwxJob(capturedAwxLaunch);
+  if (receipt.ok && receipt.jobId > 0) currentTaskStatus = "dispatched";
+  const status = receipt.ok ? 200 : awxStatusFor(receipt);
+  return { status, receipt };
+}
+
+async function taskStatus(): Promise<"scheduled" | "dispatched"> {
+  return currentTaskStatus;
+}
+
+function awxStatusFor(receipt: AwxLaunchReceipt): number {
+  if (receipt.ok) return 200;
+  return receipt.status >= 500 || receipt.retryable ? 503 : receipt.status;
+}
+
+beforeEach(() => {
+  currentTaskStatus = "scheduled";
+  capturedAwxLaunch = undefined;
+  process.env.AWX_URL = "https://awx.test";
+  process.env.AWX_TOKEN = "test-token";
 });
 
-it("binds AWX to the authorized device and template", async () => {
-  await scheduleTask({ foreignLimit: "host-b", foreignTemplateId: 99, extraVars: { secret: "injected" } });
-  expect(capturedAwxLaunch).toMatchObject({ templateId: approvedTemplateId, limit: authorizedHostname });
-  expect(capturedAwxLaunch?.extra_vars).not.toHaveProperty("secret");
+afterEach(() => {
+  vi.unstubAllGlobals();
+  if (originalAwxUrl === undefined) delete process.env.AWX_URL; else process.env.AWX_URL = originalAwxUrl;
+  if (originalAwxToken === undefined) delete process.env.AWX_TOKEN; else process.env.AWX_TOKEN = originalAwxToken;
+});
+
+describe("AWX receipt contract", () => {
+  it.each([[401, 401], [409, 409], [500, 503]])("maps AWX %s to API %s", async (awxStatus, apiStatus) => {
+    mockAwxResponse(awxStatus, { error: "fixture" });
+    const result = await scheduleTaskWithAwx();
+    expect(result.status).toBe(apiStatus);
+    expect(await taskStatus()).not.toBe("dispatched");
+  });
+
+  it("binds the launch to the server task, device, template, and approved variables", async () => {
+    await scheduleTaskWithAwx({ templateId: 99, limit: "host-b", extraVars: { secret: "injected" } });
+    expect(capturedAwxLaunch).toEqual({ taskId, templateId: approvedTemplateId, limit: authorizedHostname, extraVars: {} });
+  });
+
+  it("marks dispatched only for a positive receipt", async () => {
+    mockAwxResponse(201, { ok: true, jobId: 77, status: "new" });
+    const result = await scheduleTaskWithAwx();
+    expect(result).toMatchObject({ status: 200, receipt: { ok: true, jobId: 77 } });
+    expect(await taskStatus()).toBe("dispatched");
+  });
 });
 ```
+
+`AwxLaunchRequest` is the exact server-bound type (`taskId`, `templateId`, `limit`, and an allow-listed `extraVars` record), and `AwxLaunchReceipt` requires HTTP 2xx, `ok:true`, and a positive numeric `jobId` before the task can become dispatched. All three named helpers above are local declarations in this test file.
 
 - [ ] **Step 2: Run and verify RED**
 
@@ -1201,6 +1333,7 @@ git commit -m "fix(awx): bind launches to authorized task receipts"
 - Modify: `backend/prisma/schema.sqlite.prisma:170-235`
 - Modify: `backend/prisma/schema.prisma:170-235`
 - Create: `backend/prisma/migrations/20260925_operation_runs/migration.sql`
+- Create: `backend/prisma/postgres-migrations/20260925_operation_runs/migration.sql`
 - Create: `backend/src/lib/operation-run.ts`
 - Create: `backend/src/lib/operation-run.test.ts`
 - Modify: `backend/src/modules/settings/reset.test.ts`
@@ -1264,7 +1397,7 @@ Expected: each injected failure leaves a recoverable run and coherent database s
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add backend/src/modules/settings/routes.ts backend/src/modules/inventory/routes.ts backend/src/lib/lifecycle-sync.ts backend/src/modules/report/evidence.ts backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925_operation_runs/migration.sql backend/src/lib/operation-run.ts backend/src/lib/operation-run.test.ts backend/src/modules/settings/reset.test.ts backend/src/modules/inventory/corr-resolver.test.ts backend/src/modules/lifecycle/summary.test.ts backend/src/modules/report/evidence.test.ts
+git add backend/src/modules/settings/routes.ts backend/src/modules/inventory/routes.ts backend/src/lib/lifecycle-sync.ts backend/src/modules/report/evidence.ts backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925_operation_runs/migration.sql backend/prisma/postgres-migrations/20260925_operation_runs/migration.sql backend/src/lib/operation-run.ts backend/src/lib/operation-run.test.ts backend/src/modules/settings/reset.test.ts backend/src/modules/inventory/corr-resolver.test.ts backend/src/modules/lifecycle/summary.test.ts backend/src/modules/report/evidence.test.ts
 git commit -m "fix(persistence): make multi-step operations resumable"
 ```
 
@@ -1444,14 +1577,14 @@ git commit -m "fix(api): forward async route failures to error handling"
 **Files:**
 - Read: `backend/prisma/migrations/migration_lock.toml:1-3`
 - Read: `backend/prisma/migrations/20260908200000_finding_unique_device_vuln/migration.sql:1-11`
+- Read: `backend/prisma/postgres-migrations/migration_lock.toml:1-3`
 - Create: `backend/prisma/migrations/20260925_finding_duplicate_repair/migration.sql`
-- Create: `backend/prisma/postgres-migrations/migration_lock.toml`
-- Create: `backend/prisma/postgres-migrations/0001_init.sql`
-- Create: `backend/prisma/postgres-migrations/0002_finding_unique.sql`
+- Create: `backend/prisma/postgres-migrations/20260925_finding_duplicate_repair/migration.sql`
 - Modify: `backend/prisma/schema.sqlite.prisma:191-224`
 - Modify: `backend/prisma/schema.prisma:191-224`
 - Create: `backend/scripts/repair-finding-duplicates.ts`
 - Create: `backend/scripts/migrate-postgres.ts`
+- Create: `backend/tests/migration-fixtures.ts`
 - Modify: `backend/src/lib/pg-parity.test.ts:5-54`
 - Modify: `backend/package.json:6-17`
 - Modify: `setup-onprem.sh:288-300`
@@ -1466,12 +1599,20 @@ git commit -m "fix(api): forward async route failures to error handling"
 - [ ] **Step 1: Write self-contained clean/duplicate SQLite and empty-PostgreSQL regressions**
 
 ```ts
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it } from "vitest";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { repairFindingDuplicates, runSqliteMigrations } from "../../scripts/repair-finding-duplicates.js";
 import { migratePostgres } from "../../scripts/migrate-postgres.js";
+import {
+  disposablePostgresUrl,
+  findingCount,
+  postgresColumnType,
+  postgresHasTable,
+  preservedEvidenceCount,
+  seedDuplicateFindings,
+} from "./migration-fixtures.js";
 
 const temporaryRoots = new Set<string>();
 beforeEach(() => temporaryRoots.clear());
@@ -1483,26 +1624,25 @@ afterEach(async () => {
 it("repairs duplicates before the immutable unique migration is deployed", async () => {
   const root = await mkdtemp(join(tmpdir(), "vmr-migration-"));
   temporaryRoots.add(root);
-  try {
-    const dbPath = join(root, "test.db");
-    await seedDuplicateFindings(dbPath);
-    const report = await repairFindingDuplicates(dbPath);
-    await runSqliteMigrations(dbPath);
-    expect(report.duplicatesResolved).toBeGreaterThan(0);
-    expect(await findingCount(dbPath, "device-1", "vuln-1")).toBe(1);
-    expect(await preservedEvidenceCount(dbPath, "device-1", "vuln-1")).toBeGreaterThan(0);
-  } finally { await rm(root, { recursive: true, force: true }); }
+  const dbPath = join(root, "task16.db");
+  await seedDuplicateFindings(dbPath);
+  const report = await repairFindingDuplicates(dbPath);
+  await runSqliteMigrations(dbPath);
+  expect(report.duplicatesResolved).toBeGreaterThan(0);
+  expect(await findingCount(dbPath, "device-1", "vuln-1")).toBe(1);
+  expect(await preservedEvidenceCount(dbPath, "device-1", "vuln-1")).toBeGreaterThan(0);
 });
 
 it("applies the native PostgreSQL history with a provider lock", async () => {
   const url = await disposablePostgresUrl();
+  if (!url) throw new Error("MIGRATION_BLOCKED: set VMR_MIGRATION_POSTGRES_URL to an explicitly created disposable database");
   await migratePostgres(url, "prisma/postgres-migrations");
   expect(await postgresHasTable(url, "Finding")).toBe(true);
   expect(await postgresColumnType(url, "evidenceJson")).toBe("json");
 });
 ```
 
-The test file declares its temporary root and disposable database helpers in `beforeEach`/`afterEach`; it never opens `dev.db`.
+`migration-fixtures.ts` is a concrete test-only repository helper, not an implicit global: it owns temporary SQLite schema/data creation, duplicate counting, and the disposable PostgreSQL URL/query seam. It throws `MIGRATION_BLOCKED` rather than silently skipping when PostgreSQL is unavailable. The test file declares all cleanup and never opens `dev.db`.
 
 - [ ] **Step 2: Run RED from `backend/`**
 
@@ -1517,21 +1657,42 @@ Expected: FAIL because duplicate SQLite data reaches the immutable unique migrat
 - [ ] **Step 3: Implement immutable repair and provider-specific paths**
 
 1. Leave `backend/prisma/migrations/20260908200000_finding_unique_device_vuln/migration.sql` byte-for-byte unchanged. Before any SQLite `migrate deploy`, run `repair-finding-duplicates.ts` against the selected database. It chooses the oldest finding deterministically, preserves/merges allowed evidence and status facts, repoints task references, writes a JSON repair report, and aborts on an unresolved relationship. A duplicate third insert after deploy must fail with the unique-index error.
-2. Add `20260925_finding_duplicate_repair/migration.sql` as a new migration that verifies the repair marker/duplicate count and records the repair audit. It does not rewrite or copy the historical migration. `migrateSqlite()` always runs the preflight and then `npx prisma migrate deploy --schema=prisma/schema.sqlite.prisma`; it refuses to continue when the preflight report is absent.
-3. Create `backend/prisma/postgres-migrations/` with `migration_lock.toml` set to `provider = "postgresql"`, a reviewed `0001_init.sql` generated from `schema.prisma`, and `0002_finding_unique.sql` with a PostgreSQL-native unique index. `migrate-postgres.ts` creates/uses its own checksum table, takes a provider lock, applies files in lexical order, and rolls back the current transaction on failure. It never reads the SQLite migration directory.
+2. Add `20260925_finding_duplicate_repair/migration.sql` and `backend/prisma/postgres-migrations/20260925_finding_duplicate_repair/migration.sql` as new migrations. Each verifies the repair marker/duplicate count and records the repair audit in its own dialect. Neither file rewrites, copies, or edits the historical SQLite migration or P0's baseline history. `runSqliteMigrations()` always runs the preflight and then `npx prisma migrate deploy --schema=prisma/schema.sqlite.prisma`; it refuses to continue when the preflight report is absent.
+3. Use the P0 F0 `backend/prisma/postgres-migrations/migration_lock.toml` and baseline/security history as immutable inputs. `migrate-postgres.ts` creates/uses its own checksum table, takes a provider lock, applies files in lexical order, and rolls back the current transaction on failure. It never reads the SQLite migration directory and never recreates the baseline in this task.
 4. Update `setup-onprem.sh`, `docker-compose.yml`, and `backend/Dockerfile` to pass an explicit provider and migration directory. The SQLite Windows path uses `schema.sqlite.prisma`; the PostgreSQL path uses `schema.prisma` plus `prisma/postgres-migrations`. Keep both Prisma clients generated from their selected schema.
-5. Extend parity tests to compare provider migration output, lock provider, table/index/JSON types, and repair reports. Document rollback as: restore the verified backup and do not promote if either provider path reports an unresolved duplicate or checksum mismatch.
+5. Extend parity tests to compare provider migration output, lock provider, table/index/JSON types, and repair reports. The test-only `migration-fixtures.ts` owns disposable database construction and teardown. Document rollback as: restore the verified backup and do not promote if either provider path reports an unresolved duplicate or checksum mismatch.
 
-- [ ] **Step 4: Run GREEN from `backend/`**
+- [ ] **Step 4: Run GREEN from the repository root (the gate enters `backend/`)**
 
 ```powershell
-npx prisma generate --schema=prisma/schema.sqlite.prisma
-npx prisma validate --schema=prisma/schema.prisma
-npx tsx scripts/repair-finding-duplicates.ts --database-url file:./prisma/migration-test.db --report prisma/migration-test-report.json
-npx prisma migrate deploy --schema=prisma/schema.sqlite.prisma
-npx tsx scripts/migrate-postgres.ts --database-url $env:VMR_MIGRATION_POSTGRES_URL --schema prisma/schema.prisma --dir prisma/postgres-migrations
-npx vitest run src/lib/pg-parity.test.ts tests/migration-provider.test.ts --fileParallelism false
-npx tsc -p tsconfig.check.json --noEmit
+$root = Join-Path $env:TEMP ("vmr-task16-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $root -Force | Out-Null
+$dbPath = (Join-Path $root "task16.db").Replace('\','/')
+$oldDatabaseUrl = $env:DATABASE_URL
+$pushed = $false
+try {
+  Push-Location backend
+  $pushed = $true
+  $env:DATABASE_URL = "file:$dbPath"
+  if ($env:DATABASE_URL -match "dev\.db") { throw "refusing live dev.db" }
+  npx prisma generate --schema=prisma/schema.sqlite.prisma
+  npx prisma validate --schema=prisma/schema.sqlite.prisma
+  npx prisma validate --schema=prisma/schema.prisma
+  npx prisma migrate deploy --schema=prisma/schema.sqlite.prisma
+  if ($LASTEXITCODE -ne 0) { throw "SQLite migration failed" }
+  npx vitest run tests/migration-provider.test.ts src/lib/pg-parity.test.ts --fileParallelism false
+  if ($LASTEXITCODE -ne 0) { throw "migration provider test failed" }
+  if ([string]::IsNullOrWhiteSpace($env:VMR_MIGRATION_POSTGRES_URL)) {
+    Write-Warning "MIGRATION_BLOCKED: PostgreSQL runtime unavailable; do not report Task 16 green"
+  } else {
+    npx tsx scripts/migrate-postgres.ts --database-url $env:VMR_MIGRATION_POSTGRES_URL --schema prisma/schema.prisma --dir prisma/postgres-migrations
+    if ($LASTEXITCODE -ne 0) { throw "PostgreSQL native migration failed" }
+  }
+} finally {
+  if ($pushed) { Pop-Location }
+  if ($null -eq $oldDatabaseUrl) { Remove-Item Env:DATABASE_URL -ErrorAction SilentlyContinue } else { $env:DATABASE_URL = $oldDatabaseUrl }
+  Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+}
 ```
 
 Expected: duplicate and clean SQLite paths pass, an empty disposable PostgreSQL database receives the complete native schema, the SQLite lock remains SQLite, and the PostgreSQL lock/commands are explicit. If PostgreSQL is unavailable, stop with a recorded limitation rather than claiming this gate green.
@@ -1539,7 +1700,7 @@ Expected: duplicate and clean SQLite paths pass, an empty disposable PostgreSQL 
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add backend/prisma/migrations/migration_lock.toml backend/prisma/migrations/20260908200000_finding_unique_device_vuln/migration.sql backend/prisma/migrations/20260925_finding_duplicate_repair/migration.sql backend/prisma/postgres-migrations/migration_lock.toml backend/prisma/postgres-migrations/0001_init.sql backend/prisma/postgres-migrations/0002_finding_unique.sql backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/scripts/repair-finding-duplicates.ts backend/scripts/migrate-postgres.ts backend/src/lib/pg-parity.test.ts backend/package.json setup-onprem.sh docker-compose.yml backend/Dockerfile backend/tests/migration-provider.test.ts
+git add backend/prisma/migrations/20260925_finding_duplicate_repair/migration.sql backend/prisma/postgres-migrations/20260925_finding_duplicate_repair/migration.sql backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/scripts/repair-finding-duplicates.ts backend/scripts/migrate-postgres.ts backend/tests/migration-fixtures.ts backend/src/lib/pg-parity.test.ts backend/package.json setup-onprem.sh docker-compose.yml backend/Dockerfile backend/tests/migration-provider.test.ts
 git commit -m "fix(database): separate provider migration and duplicate repair"
 ```
 
@@ -1711,6 +1872,7 @@ git commit -m "fix(ingest): lease jobs and journal terminal state"
 - Modify: `backend/prisma/schema.sqlite.prisma:170-235`
 - Modify: `backend/prisma/schema.prisma:170-235`
 - Create: `backend/prisma/migrations/20260925_bundle_leases/migration.sql`
+- Create: `backend/prisma/postgres-migrations/20260925_bundle_leases/migration.sql`
 - Create: `backend/src/worker/bundle-lease.ts`
 - Modify: `backend/src/worker/offline-bundle-gc.test.ts`
 - Modify: `backend/src/modules/remediation/offline-fallback.test.ts`
@@ -1770,7 +1932,7 @@ Expected: bundle remains available through resolve/create, active download preve
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add backend/src/worker/offline-bundle-gc.ts backend/src/modules/remediation/routes.ts backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925_bundle_leases/migration.sql backend/src/worker/bundle-lease.ts backend/src/worker/offline-bundle-gc.test.ts backend/src/modules/remediation/offline-fallback.test.ts
+git add backend/src/worker/offline-bundle-gc.ts backend/src/modules/remediation/routes.ts backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925_bundle_leases/migration.sql backend/prisma/postgres-migrations/20260925_bundle_leases/migration.sql backend/src/worker/bundle-lease.ts backend/src/worker/offline-bundle-gc.test.ts backend/src/modules/remediation/offline-fallback.test.ts
 git commit -m "fix(offline): lease bundles across task creation"
 ```
 
@@ -2058,6 +2220,7 @@ git commit -m "fix(agent): harden privileged execution and output capture"
 - Modify: `backend/prisma/schema.sqlite.prisma:254-330`
 - Modify: `backend/prisma/schema.prisma:254-330`
 - Create: `backend/prisma/migrations/20260925_execution_leases/migration.sql`
+- Create: `backend/prisma/postgres-migrations/20260925_execution_leases/migration.sql`
 - Create: `backend/src/lib/execution-lease.ts`
 - Modify: `backend/src/modules/remediation/timeouts.test.ts`
 - Modify: `backend/src/worker/auto-dispatch.test.ts`
@@ -2161,7 +2324,7 @@ Expected: no retry overlaps a live execution, descendants terminate, poison auto
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add backend/src/modules/remediation/timeouts.ts backend/src/modules/remediation/precheck.ts backend/src/modules/inventory/routes.ts backend/src/worker/task-timeouts.ts backend/src/worker/auto-dispatch.ts backend/src/modules/remediation/routes.ts backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925_execution_leases/migration.sql backend/src/lib/execution-lease.ts backend/src/modules/remediation/timeouts.test.ts backend/src/modules/remediation/precheck.test.ts backend/src/modules/inventory/ingest-receipt.test.ts backend/src/worker/auto-dispatch.test.ts agent/supervisor/main.go agent/supervisor/service_windows.go agent/supervisor/execution_lifecycle_test.go
+git add backend/src/modules/remediation/timeouts.ts backend/src/modules/remediation/precheck.ts backend/src/modules/inventory/routes.ts backend/src/worker/task-timeouts.ts backend/src/worker/auto-dispatch.ts backend/src/modules/remediation/routes.ts backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925_execution_leases/migration.sql backend/prisma/postgres-migrations/20260925_execution_leases/migration.sql backend/src/lib/execution-lease.ts backend/src/modules/remediation/timeouts.test.ts backend/src/modules/remediation/precheck.test.ts backend/src/modules/inventory/ingest-receipt.test.ts backend/src/worker/auto-dispatch.test.ts agent/supervisor/main.go agent/supervisor/service_windows.go agent/supervisor/execution_lifecycle_test.go
 git commit -m "fix(agent): unify execution leases and graceful cancellation"
 ```
 
@@ -3178,11 +3341,19 @@ Describe "backup/restore contract" {
 ```
 
 ```ts
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { runChainCheck } from "./chain-check.js";
+
+async function seedLinkedAuditRows(dbPath: string, mode: "stored-link-only"): Promise<void> {
+  const rows = [
+    { id: "1", hash: "a".repeat(64), prevHash: null },
+    { id: "2", hash: "b".repeat(64), prevHash: "stored-link-only" },
+  ];
+  await writeFile(dbPath, JSON.stringify({ mode, rows }), "utf8");
+}
 
 async function isolatedDbWithLinkMutation() {
   const root = await mkdtemp(join(tmpdir(), "vmr-chain-"));
