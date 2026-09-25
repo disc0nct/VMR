@@ -562,6 +562,8 @@ git commit -m "fix(agent): pin bootstrap origin and durable trust"
 
 **Interfaces:** `canonicalEnvelopeBytes`, `signCommandEnvelope`, `verifyCommandEnvelope`, and the single `command-store.ts` transaction API `beginCommandAttempt()`, `commitSignedEnvelope()`, `acceptCommandResult()`, and `findDeviceResultKey()`. The server signs after all artifact enrichment. The agent accepts only a verified versioned envelope.
 
+**F0-to-Task-2 handoff:** F0 persists only a canonical redacted projection bound to `nonceHash`; a ready row is explicitly non-dispatchable and contains no plaintext wire nonce. A dispatcher must use the transient in-process wire envelope, or reissue a new nonce attempt after restart. F0 validates reservation identity/timestamps and the transient wire envelope's payload/envelope hashes, but Task 2 exclusively owns normalized params/artifact enrichment, cross-language fixed-order signature serialization, Ed25519 signing/verification, and the production dispatcher/agent handoff.
+
 **Route-auth verification sequencing:** The two real-app AWX/policy RED fixtures sign the production-required `ver: 1` claim. Their final session-version verification is explicitly replayed after P1 Task 3, where the matching User/session-version fixture is seeded; this is a verification ordering gate only and does not make P0 implementation depend on P1. Before that migration, the same blocks may use the explicit test-auth seam, never a literal bearer.
 
 **Producer closure matrix (all are required):**

@@ -12,7 +12,6 @@ type CommandDb = any;
 export type CommandStoreOptions = {
   db?: CommandDb;
   now?: Date;
-  databaseUrl?: string;
 } | CommandDb;
 
 export interface BeginCommandAttemptInput {
@@ -34,6 +33,7 @@ export interface CommandReservation {
   action: string;
   nonceHash: string;
   envelopeHash: string;
+  /** Empty while reserved; ready rows contain a non-dispatchable PersistedCommandEnvelopeV1 projection. */
   envelopeJson: string;
   dryRun: boolean;
   attempt: number;
@@ -50,6 +50,24 @@ export interface CommandReservation {
   nonce: string;
 }
 
+/** Non-dispatchable persisted projection. A dispatcher must use a transient wire envelope or reissue. */
+export interface PersistedCommandEnvelopeV1 {
+  version: 1;
+  taskId: string;
+  deviceId: string;
+  tenantId: string | null;
+  action: string;
+  params: unknown;
+  dryRun: boolean;
+  issuedAt: string;
+  expiresAt: string;
+  artifacts: unknown[];
+  payloadHash: string;
+  signature: string;
+  nonceHash: string;
+  dispatchable: false;
+}
+
 export interface CommitSignedEnvelopeInput {
   taskId: string;
   deviceId: string;
@@ -58,10 +76,14 @@ export interface CommitSignedEnvelopeInput {
   nonce: string;
   claimToken: string;
   envelope: unknown;
+  /** Optional exact transient wire bytes; validated and then discarded, never persisted. */
   envelopeJson?: string;
+  /** SHA-256 of the exact transient canonical wire envelope. */
   envelopeHash: string;
+  /** Optional copy of the unsigned-body payloadHash; both copies must match. */
   payloadHash?: string;
   signature?: string;
+  /** Optional JSON evidence; canonicalized and rejected if it contains the plaintext wire nonce. */
   dryRunEvidenceJson?: string;
   now?: Date;
 }
@@ -236,9 +258,28 @@ function canonicalCommandPayloadHash(value: unknown): string {
   return createHash("sha256").update(canonicalJsonValue(source, "envelope", new Set()), "utf8").digest("hex");
 }
 
-function canonicalEnvelopeJson(envelope: Record<string, any>, signature: string): string {
+function canonicalWireEnvelopeJson(envelope: Record<string, any>, signature: string): string {
   const source = canonicalEnvelopeSource(envelope);
-  return canonicalJsonValue({ ...source, payloadHash: envelope.payloadHash, signature }, "envelope", new Set());
+  return canonicalJsonValue({ ...source, payloadHash: envelope.payloadHash, signature }, "wireEnvelope", new Set());
+}
+
+function canonicalPersistedEnvelopeJson(wireEnvelopeJson: string, nonceHash: string): string {
+  const wire = envelopeObject(wireEnvelopeJson);
+  const redacted: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(wire)) {
+    if (key !== "nonce") redacted[key] = value;
+  }
+  redacted.nonceHash = nonceHash;
+  redacted.dispatchable = false;
+  return canonicalJsonValue(redacted, "persistedEnvelope", new Set());
+}
+
+function canonicalEvidenceJson(value: string | undefined, nonce: string): string | null {
+  if (value === undefined) return null;
+  const evidence = requiredString(value, "dryRunEvidenceJson");
+  const canonical = canonicalJsonValue(parseJson(evidence), "dryRunEvidence", new Set());
+  if (canonical.includes(nonce)) fail("COMMAND_INPUT_INVALID", "dryRunEvidenceJson must not contain the plaintext wire nonce", 400);
+  return canonical;
 }
 
 function assertEnvelopeBinding(
@@ -394,8 +435,8 @@ export async function commitSignedEnvelope(input: CommitSignedEnvelopeInput, opt
   if (!String(signature).startsWith("ed25519:")) fail("COMMAND_INPUT_INVALID", "signature must be an Ed25519 command signature", 400);
   if (envelope.signature !== undefined && envelope.signature !== signature) fail("COMMAND_INPUT_INVALID", "envelope signature does not match the supplied signature", 400);
   const payloadHash = canonicalCommandPayloadHash(envelope);
-  const envelopeJson = canonicalEnvelopeJson(envelope, String(signature));
-  const canonicalHash = createHash("sha256").update(envelopeJson, "utf8").digest("hex");
+  const wireEnvelopeJson = canonicalWireEnvelopeJson(envelope, String(signature));
+  const canonicalHash = createHash("sha256").update(wireEnvelopeJson, "utf8").digest("hex");
   if (input.envelopeHash === undefined) fail("COMMAND_INPUT_INVALID", "envelopeHash is required", 400);
   if (normalizeHash(input.envelopeHash, "envelopeHash") !== canonicalHash) {
     fail("COMMAND_INPUT_INVALID", "envelopeHash does not match sha256(canonical envelope bytes)", 400);
@@ -408,21 +449,36 @@ export async function commitSignedEnvelope(input: CommitSignedEnvelopeInput, opt
   if (normalizeHash(envelope.payloadHash, "envelope.payloadHash") !== payloadHash) {
     fail("COMMAND_INPUT_INVALID", "envelope.payloadHash does not match sha256(canonical unsigned envelope bytes)", 400);
   }
-  if (input.envelopeJson !== undefined && requiredString(input.envelopeJson, "envelopeJson") !== envelopeJson) {
-    fail("COMMAND_INPUT_INVALID", "envelopeJson must equal canonical envelope bytes", 400);
+  if (input.envelopeJson !== undefined && requiredString(input.envelopeJson, "envelopeJson") !== wireEnvelopeJson) {
+    fail("COMMAND_INPUT_INVALID", "envelopeJson must equal canonical wire envelope bytes", 400);
   }
-  const persistedEnvelope = envelopeObject(envelopeJson);
-  assertEnvelopeBinding(persistedEnvelope, { taskId, deviceId, tenantId: tenantId as string | null, action, nonce });
+  const wireEnvelope = envelopeObject(wireEnvelopeJson);
+  assertEnvelopeBinding(wireEnvelope, { taskId, deviceId, tenantId: tenantId as string | null, action, nonce });
+  const nonceHash = hashCommandNonce(nonce);
+  const persistedEnvelopeJson = canonicalPersistedEnvelopeJson(wireEnvelopeJson, nonceHash);
+  if (persistedEnvelopeJson.includes(nonce)) fail("COMMAND_INPUT_INVALID", "persisted envelope must not contain the plaintext wire nonce", 400);
+  const dryRunEvidenceJson = canonicalEvidenceJson(input.dryRunEvidenceJson, nonce);
   const db = databaseFor(options);
 
   return transaction(db, async (tx) => {
     const task = await loadTask(tx, taskId);
     assertTaskIdentity(task, { deviceId, tenantId: tenantId as string | null, action, dryRun: envelope.dryRun });
     if (!["pending_approval", "scheduled"].includes(String(task.status))) fail("COMMAND_TASK_CONFLICT", "task is not in a dispatchable state");
-    const row = await tx.commandNonce.findUnique({ where: { nonceHash: hashCommandNonce(nonce) } });
+    const row = await tx.commandNonce.findUnique({ where: { nonceHash } });
     throwReservationError(row, now);
     if (!rowMatches(row, { taskId, deviceId, tenantId: task.tenantId, action })) fail("COMMAND_RESERVATION_INVALID", "command reservation identity does not match");
     if (row.claimToken !== claimToken) fail("COMMAND_RESERVATION_INVALID", "command reservation claim token does not match");
+    const envelopeIssuedAt = Date.parse(envelope.issuedAt);
+    const envelopeExpiresAt = Date.parse(envelope.expiresAt);
+    if (!Number.isFinite(envelopeIssuedAt) || !Number.isFinite(envelopeExpiresAt)) {
+      fail("COMMAND_INPUT_INVALID", "envelope timestamps must be valid ISO-8601 instants", 400);
+    }
+    if (envelopeIssuedAt !== new Date(row.issuedAt).getTime()) {
+      fail("COMMAND_RESERVATION_INVALID", "envelope issuedAt must equal reservation issuedAt");
+    }
+    if (envelopeExpiresAt > new Date(row.expiresAt).getTime()) {
+      fail("COMMAND_RESERVATION_INVALID", "envelope expiresAt must not exceed reservation expiresAt");
+    }
     if (Boolean(row.dryRun) !== Boolean(task.dryRun) || Boolean(envelope.dryRun) !== Boolean(task.dryRun)) fail("COMMAND_TASK_IDENTITY", "command dryRun does not match the task", 400);
 
     const taskClaim = await tx.remediationTask.updateMany({
@@ -439,7 +495,7 @@ export async function commitSignedEnvelope(input: CommitSignedEnvelopeInput, opt
     if (taskClaim.count !== 1) fail("COMMAND_TASK_CONFLICT", "command task could not be claimed from a dispatchable state");
     const nonceUpdate = await tx.commandNonce.updateMany({
       where: { id: row.id, nonceHash: row.nonceHash, state: "reserved", claimToken },
-      data: { state: "ready", envelopeHash, envelopeJson, envelopePersistedAt: now, lastError: null, dryRunEvidenceJson: input.dryRunEvidenceJson ?? null },
+      data: { state: "ready", envelopeHash, envelopeJson: persistedEnvelopeJson, envelopePersistedAt: now, lastError: null, dryRunEvidenceJson },
     });
     if (nonceUpdate.count !== 1) fail("COMMAND_RESERVATION_INVALID", "command reservation changed before commit");
     return tx.commandNonce.findUnique({ where: { id: row.id } });

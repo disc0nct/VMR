@@ -63,6 +63,12 @@ function canonicalSignedEnvelopeJson(envelope: Record<string, unknown>, signatur
   return canonicalJson({ ...unsignedEnvelope(envelope), payloadHash: canonicalPayloadHash(envelope), signature });
 }
 
+function canonicalRedactedEnvelopeJson(wireEnvelopeJson: string, nonceHash: string): string {
+  const redacted = JSON.parse(wireEnvelopeJson) as Record<string, unknown>;
+  delete redacted.nonce;
+  return canonicalJson({ ...redacted, nonceHash, dispatchable: false });
+}
+
 function extractModelBlock(schema: string, model: string): string {
   const marker = `model ${model} {`;
   const start = schema.indexOf(marker);
@@ -162,6 +168,8 @@ describe("P0 provider foundation", () => {
     expect(postgres).toMatch(/@@unique\(\[taskId, deviceId, action, attempt\], map: "CommandNonce_task_device_action_attempt_key"\)/);
     expect(sqlite).toMatch(/resultKeys\s+DeviceResultKey\[\]/);
     expect(postgres).toMatch(/resultKeys\s+DeviceResultKey\[\]/);
+    expect(sqlite).toMatch(/envelopeJson\s+String\s+\/\/ Canonical redacted projection/);
+    expect(postgres).toMatch(/envelopeJson\s+String\s+\/\/ Canonical redacted projection/);
     expect(sqlite).not.toMatch(/resultPrivateKey\s+String/);
     expect(postgres).not.toMatch(/resultPrivateKey\s+String/);
   });
@@ -303,12 +311,24 @@ describe("P0 provider foundation", () => {
       envelope,
       envelopeHash,
       signature,
+      dryRunEvidenceJson: JSON.stringify({ artifact: "fixture" }),
     }, { db: foundationDb!, now });
     expect(committed.state).toBe("ready");
     expect(committed.envelopeHash).toBe(envelopeHash);
-    expect(committed.envelopeJson).toBe(canonicalEnvelopeJson);
-    expect(committed.envelopeHash).toBe(sha256(committed.envelopeJson));
-    expect(JSON.parse(committed.envelopeJson).signature).toBe(signature);
+    expect(committed.envelopeHash).toBe(sha256(canonicalEnvelopeJson));
+    const redactedEnvelopeJson = canonicalRedactedEnvelopeJson(canonicalEnvelopeJson, first.nonceHash);
+    expect(committed.envelopeJson).toBe(redactedEnvelopeJson);
+    const committedRow = await foundationDb!.commandNonce.findUnique({ where: { id: first.id } });
+    expect(committedRow).not.toBeNull();
+    expect(JSON.stringify(committedRow)).not.toContain(first.nonce);
+    expect(committedRow?.nonceHash).toBe(first.nonceHash);
+    expect(committedRow?.dryRunEvidenceJson).toBe('{"artifact":"fixture"}');
+    const persistedProjection = JSON.parse(committedRow!.envelopeJson);
+    expect(persistedProjection).not.toHaveProperty("nonce");
+    expect(persistedProjection.nonceHash).toBe(committedRow?.nonceHash);
+    expect(persistedProjection.payloadHash).toBe(payloadHash);
+    expect(persistedProjection.dispatchable).toBe(false);
+    expect(persistedProjection.signature).toBe(signature);
     expect((await foundationDb!.remediationTask.findUnique({ where: { id: taskId } }))?.status).toBe("dispatched");
 
     await expect((acceptCommandResult as any)({
@@ -411,7 +431,81 @@ describe("P0 provider foundation", () => {
         envelopeJson: canonicalJson(alteredCopy),
       }, { db: foundationDb!, now })).rejects.toMatchObject({
         code: "COMMAND_INPUT_INVALID",
-        message: "envelopeJson must equal canonical envelope bytes",
+        message: "envelopeJson must equal canonical wire envelope bytes",
+      });
+      await expect(commitSignedEnvelope({
+        ...commitInput,
+        envelope: validEnvelope,
+        dryRunEvidenceJson: JSON.stringify({ debugNonce: reservation.nonce }),
+      }, { db: foundationDb!, now })).rejects.toMatchObject({
+        code: "COMMAND_INPUT_INVALID",
+        message: "dryRunEvidenceJson must not contain the plaintext wire nonce",
+      });
+
+      expect((await foundationDb!.commandNonce.findUnique({ where: { id: reservation.id } }))?.state).toBe("reserved");
+      expect((await foundationDb!.remediationTask.findUnique({ where: { id: taskId } }))?.status).toBe("scheduled");
+    } finally {
+      await foundationDb!.commandNonce.deleteMany({ where: { taskId } });
+      await foundationDb!.remediationTask.deleteMany({ where: { id: taskId } });
+      await foundationDb!.device.deleteMany({ where: { id: deviceId } });
+      await foundationDb!.tenant.deleteMany({ where: { id: tenantId } });
+    }
+  });
+
+  it("rejects envelope timestamps outside the reservation validity window", async () => {
+    await ensureFoundationDb();
+    const suffix = randomUUID().replaceAll("-", "");
+    const tenantId = `p0-window-tenant-${suffix}`;
+    const deviceId = `p0-window-device-${suffix}`;
+    const taskId = `p0-window-task-${suffix}`;
+    const now = new Date("2026-09-25T06:30:00.000Z");
+    await foundationDb!.tenant.create({ data: { id: tenantId, name: tenantId } });
+    await foundationDb!.device.create({ data: { id: deviceId, tenantId, hostname: "p0-window-host", os: "Linux", osVersion: "1", arch: "amd64" } });
+    await foundationDb!.remediationTask.create({
+      data: { id: taskId, tenantId, deviceId, action: "pkg_update", paramsJson: "{}", payloadHash: "a".repeat(64), status: "scheduled" },
+    });
+
+    try {
+      const reservation = await beginCommandAttempt({ taskId, deviceId, tenantId, action: "pkg_update", now }, { db: foundationDb! });
+      const signature = "ed25519:reservation-window";
+      const signedEnvelope = (issuedAt: Date, expiresAt: Date) => {
+        const body = {
+          version: 1 as const,
+          taskId,
+          deviceId,
+          tenantId,
+          action: "pkg_update",
+          params: {},
+          dryRun: false,
+          nonce: reservation.nonce,
+          issuedAt: issuedAt.toISOString(),
+          expiresAt: expiresAt.toISOString(),
+          artifacts: [],
+        };
+        const payloadHash = canonicalPayloadHash(body);
+        const envelope = { ...body, payloadHash };
+        return { envelope, envelopeHash: sha256(canonicalSignedEnvelopeJson(envelope, signature)) };
+      };
+      const commitInput = {
+        taskId,
+        deviceId,
+        tenantId,
+        action: "pkg_update",
+        nonce: reservation.nonce,
+        claimToken: reservation.claimToken,
+        signature,
+      };
+
+      const wrongIssued = signedEnvelope(new Date(reservation.issuedAt.getTime() + 1), reservation.expiresAt);
+      await expect(commitSignedEnvelope({ ...commitInput, ...wrongIssued }, { db: foundationDb!, now })).rejects.toMatchObject({
+        code: "COMMAND_RESERVATION_INVALID",
+        message: "envelope issuedAt must equal reservation issuedAt",
+      });
+
+      const wrongExpiry = signedEnvelope(reservation.issuedAt, new Date(reservation.expiresAt.getTime() + 1));
+      await expect(commitSignedEnvelope({ ...commitInput, ...wrongExpiry }, { db: foundationDb!, now })).rejects.toMatchObject({
+        code: "COMMAND_RESERVATION_INVALID",
+        message: "envelope expiresAt must not exceed reservation expiresAt",
       });
 
       expect((await foundationDb!.commandNonce.findUnique({ where: { id: reservation.id } }))?.state).toBe("reserved");
@@ -670,9 +764,11 @@ describe("P0 provider foundation", () => {
     await foundationDb!.tenant.deleteMany({ where: { id: tenantId } });
   });
 
-  it("keeps provider selection explicit in scripts and CI", async () => {
+  it("keeps provider selection explicit and includes scripts/typecheck artifacts in normal gates", async () => {
     const ci = await read("../.github/workflows/ci.yml");
+    const gitignore = await read("../.gitignore");
     const packageJson = JSON.parse(await read("package.json")) as { scripts?: Record<string, string> };
+    const tsconfig = JSON.parse(await read("tsconfig.check.json")) as { include?: string[] };
     expect(ci).toContain("npm run prisma:generate");
     expect(ci).toContain("npm run prisma:migrate:deploy");
     expect(ci).not.toMatch(/run: npx prisma generate\s*$/m);
@@ -680,6 +776,8 @@ describe("P0 provider foundation", () => {
     expect(packageJson.scripts?.["prisma:generate"]).toContain("--schema=prisma/schema.sqlite.prisma");
     expect(packageJson.scripts?.["prisma:migrate"]).toContain("--schema=prisma/schema.sqlite.prisma");
     expect(packageJson.scripts?.["test:sqlite"]).toContain("prisma:generate");
+    expect(tsconfig.include).toContain("scripts/**/*.ts");
+    expect(gitignore).toContain("backend/prisma/e2e.db*");
   });
 
   it("asserts baseline columns, indexes, relations, and provider types", async () => {

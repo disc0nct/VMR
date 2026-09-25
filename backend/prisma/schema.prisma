@@ -106,9 +106,9 @@ model CommandNonce {
   deviceId            String
   tenantId            String?
   action              String
-  nonceHash           String    @unique
-  envelopeHash        String
-  envelopeJson        String
+  nonceHash           String    @unique // SHA-256 binding for the transient wire nonce
+  envelopeHash        String    // SHA-256 of the transient canonical wire envelope
+  envelopeJson        String    // Canonical redacted projection: no wire nonce; ready rows are not dispatchable
   dryRun              Boolean   @default(false)
   attempt             Int       @default(1)
   state               String    @default("reserved")
@@ -118,7 +118,7 @@ model CommandNonce {
   envelopePersistedAt DateTime?
   consumedAt          DateTime?
   lastError           String?
-  dryRunEvidenceJson  String?
+  dryRunEvidenceJson  String?   // Optional redacted evidence; plaintext wire nonce is forbidden
   createdAt           DateTime  @default(now())
 
   @@index([taskId, deviceId, action])
