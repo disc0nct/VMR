@@ -2,16 +2,27 @@ import { describe, it, expect } from "vitest";
 import request from "supertest";
 import jwt from "jsonwebtoken";
 import { app } from "../../main.js";
+import { prisma, isDbAvailable } from "../../lib/prisma.js";
+import { testJwtSecret } from "../../../tests/jwt-test-helper.js";
 
-const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
+// Signed with the app's own secret source (vault getJwtSecret), never a
+// per-file default that can disagree with the verifier on a fresh checkout.
+const JWT_SECRET = testJwtSecret();
 function bearer(role: string) {
-  const token = jwt.sign({ sub: 'test-' + role.toLowerCase(), email: `${role.toLowerCase()}@test.local`, role, tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' });
+  const token = jwt.sign({ sub: 'test-' + role.toLowerCase(), email: `${role.toLowerCase()}@test.local`, role, tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' });
   return `Bearer ${token}`;
 }
 const uid = () => Math.random().toString(36).slice(2, 8);
 
 function policyBody() {
   return { type: 'scan_freq', name: 'rbac-' + uid(), configJson: { group: 'servers', cron: '0 2 * * *' } };
+}
+
+/** Seeded default tenant id, or a created one on a schema-only test DB. */
+async function tenantId(): Promise<string> {
+  const existing = await prisma.tenant.findFirst({ where: { name: 'default' } });
+  if (existing) return existing.id;
+  return (await prisma.tenant.create({ data: { name: 'default' } as any })).id;
 }
 
 describe("RBAC matrix: enroll-token + policy writes", () => {
@@ -47,5 +58,55 @@ describe("RBAC matrix: enroll-token + policy writes", () => {
     expect(e.status).toBe(401);
     const p = await request(app).post("/api/v1/policies").send(policyBody());
     expect(p.status).toBe(401);
+  });
+});
+
+// P1 Task 3 (BE-005): the role matrix is now decided by CURRENT user state, not
+// by the token's own claims. A token whose `ver` no longer matches the user's
+// sessionVersion is rejected at the session check with 401 BEFORE the RBAC
+// check ever runs — so a demoted/deleted/disabled principal cannot even be
+// evaluated for role. The role matrix below is unchanged: the write-role gate
+// still answers 403 (not 401) for a LIVE read-only session, which is the
+// distinction a client needs to tell "log in again" from "you may not write".
+describe("RBAC matrix + session revocation ordering", () => {
+  it("a stale session version -> 401 even for a write role, before any role check", async () => {
+    if (!(await isDbAvailable())) return;
+    const tid = await tenantId();
+    const email = `rbac-ver-${uid()}@test.local`;
+    const user = await prisma.user.create({
+      data: { email, passwordHash: "fixture", role: "Operator", tenantId: tid, sessionVersion: 4 } as any,
+    });
+    const body = policyBody();
+    try {
+      const stale = jwt.sign({ sub: user.id, email, role: "Operator", tenantId: tid, ver: 3 }, JWT_SECRET, { expiresIn: "1h" });
+      const res = await request(app).post("/api/v1/policies").set("Authorization", `Bearer ${stale}`).send(body);
+      expect(res.status).toBe(401);
+      // Same principal, current session version: the write-role matrix applies
+      // normally, so the 401 above is the session check and not the role gate.
+      const live = jwt.sign({ sub: user.id, email, role: "Operator", tenantId: tid, ver: 4 }, JWT_SECRET, { expiresIn: "1h" });
+      const ok = await request(app).post("/api/v1/policies").set("Authorization", `Bearer ${live}`).send(body);
+      expect(ok.status).toBe(201);
+    } finally {
+      await prisma.policy.deleteMany({ where: { name: body.name } }).catch(() => {});
+      await prisma.user.deleteMany({ where: { id: user.id } }).catch(() => {});
+    }
+  });
+
+  it("a live read-only session still gets 403 (role denial), not 401 (re-login)", async () => {
+    if (!(await isDbAvailable())) return;
+    const tid = await tenantId();
+    const email = `rbac-live-viewer-${uid()}@test.local`;
+    const user = await prisma.user.create({
+      data: { email, passwordHash: "fixture", role: "Viewer", tenantId: tid, sessionVersion: 1 } as any,
+    });
+    const body = policyBody();
+    try {
+      const live = jwt.sign({ sub: user.id, email, role: "Viewer", tenantId: tid, ver: 1 }, JWT_SECRET, { expiresIn: "1h" });
+      const res = await request(app).post("/api/v1/policies").set("Authorization", `Bearer ${live}`).send(body);
+      expect(res.status).toBe(403);
+    } finally {
+      await prisma.policy.deleteMany({ where: { name: body.name } }).catch(() => {});
+      await prisma.user.deleteMany({ where: { id: user.id } }).catch(() => {});
+    }
   });
 });

@@ -26,6 +26,14 @@ model User {
   role         String // SuperAdmin, TenantAdmin, Analyst, Operator, Auditor, Viewer
   mfaEnabled   Boolean      @default(false)
   mfaSecret    String?
+  // Session revocation (P1 Task 3 / BE-005). Every login JWT carries the
+  // sessionVersion it was minted at; authRequired reloads the user and
+  // requires a match, so a delete/disable/demote/password change kills live
+  // sessions immediately instead of at the 8h token expiry. enabled=false is
+  // the account-level switch (the DISABLED__ passwordHash prefix stays for
+  // back-compat with the login path).
+  sessionVersion Int        @default(1)
+  enabled        Boolean    @default(true)
   createdAt    DateTime     @default(now())
   auditEvents  AuditEvent[]
 

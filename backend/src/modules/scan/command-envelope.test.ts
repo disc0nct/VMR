@@ -13,11 +13,13 @@ import { waitForCommands } from "../../lib/realtime.js";
 // verify it against the pinned server key.
 
 const secret = process.env.JWT_SECRET || "dev_only_change_me_32_chars_min";
-const ids = { tenant: "p0-scan-tenant", device: "p0-scan-device", fingerprint: "b".repeat(64) };
+const ids = { tenant: "p0-scan-tenant", device: "p0-scan-device", fingerprint: "b".repeat(64), user: "p0-scan-user" };
 let scanIds: string[] = [];
 
+// P1 Task 3: a `ver`-bearing token is bound to the user's current session
+// version, so the fixture principal must exist with a matching version.
 function auth() {
-  return `Bearer ${jwt.sign({ sub: "p0-scan-user", email: "p0-scan@test.local", role: "Operator", tenantId: ids.tenant, ver: 1 }, secret, { expiresIn: "1h" })}`;
+  return `Bearer ${jwt.sign({ sub: ids.user, email: "p0-scan@test.local", role: "Operator", tenantId: ids.tenant, ver: 1 }, secret, { expiresIn: "1h" })}`;
 }
 
 function expectCanonicalSignedEnvelope(command: any): void {
@@ -43,6 +45,7 @@ function expectCanonicalSignedEnvelope(command: any): void {
 beforeEach(async () => {
   scanIds = [];
   await prisma.tenant.upsert({ where: { id: ids.tenant }, update: {}, create: { id: ids.tenant, name: ids.tenant } });
+  await prisma.user.upsert({ where: { id: ids.user }, update: { role: "Operator", enabled: true, sessionVersion: 1 }, create: { id: ids.user, email: "p0-scan@test.local", passwordHash: "fixture", role: "Operator", tenantId: ids.tenant, enabled: true, sessionVersion: 1 } });
   await prisma.device.upsert({
     where: { id: ids.device },
     update: {},
@@ -55,6 +58,7 @@ afterEach(async () => {
   for (const id of scanIds) await prisma.scan.deleteMany({ where: { id } }).catch(() => {});
   await prisma.agent.deleteMany({ where: { deviceId: ids.device } }).catch(() => {});
   await prisma.device.deleteMany({ where: { id: ids.device } }).catch(() => {});
+  await prisma.user.deleteMany({ where: { id: ids.user } }).catch(() => {});
   await prisma.tenant.deleteMany({ where: { id: ids.tenant } }).catch(() => {});
 });
 

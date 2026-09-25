@@ -15,7 +15,7 @@ import { normalizeActionParams } from "./routes.js";
  *  5. scan lifecycle auditability (requested/delivered/completed events)
  */
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
-const sa = () => `Bearer ${jwt.sign({ sub: 'test-sa', email: 'sa@test.local', role: 'SuperAdmin', tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' })}`;
+const sa = () => `Bearer ${jwt.sign({ sub: 'test-sa', email: 'sa@test.local', role: 'SuperAdmin', tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' })}`;
 const uid = () => Math.random().toString(36).slice(2, 8);
 
 async function device(os = 'Linux', osVersion = '22.04') {

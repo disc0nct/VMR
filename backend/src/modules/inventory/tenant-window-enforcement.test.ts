@@ -14,7 +14,7 @@ import { prisma, isDbAvailable } from "../../lib/prisma.js";
  *     maintenance_windows=false restores the old permissive behavior.
  */
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
-const tok = (tenantId: string) => `Bearer ${jwt.sign({ sub: 'sa-' + tenantId, email: 'sa@test.local', role: 'SuperAdmin', tenantId }, JWT_SECRET, { expiresIn: '1h' })}`;
+const tok = (tenantId: string) => `Bearer ${jwt.sign({ sub: 'test-superadmin', email: 'sa@test.local', role: 'SuperAdmin', tenantId , ver: 1 }, JWT_SECRET, { expiresIn: '1h' })}`;
 const uid = () => Math.random().toString(36).slice(2, 8);
 
 async function mkTenant(name: string) {

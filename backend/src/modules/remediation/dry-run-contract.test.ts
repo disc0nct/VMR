@@ -169,7 +169,7 @@ describe("signed dry run: AWX launch", () => {
 describe("signed dry run: producer hops preserve the value", () => {
   const JWT_SECRET = process.env.JWT_SECRET || "dev_only_change_me_32_chars_min";
   const uid = () => Math.random().toString(36).slice(2, 8);
-  const op = () => `Bearer ${jwt.sign({ sub: "p0-dryrun-user", email: "dryrun@test.local", role: "Operator", tenantId: "t_default" }, JWT_SECRET, { expiresIn: "1h" })}`;
+  const op = () => `Bearer ${jwt.sign({ sub: "p0-dryrun-user", email: "dryrun@test.local", role: "Operator", tenantId: "t_default" , ver: 1 }, JWT_SECRET, { expiresIn: "1h" })}`;
 
   async function makeDevice(tenantId: string) {
     const tag = uid();

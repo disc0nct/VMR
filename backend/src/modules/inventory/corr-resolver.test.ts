@@ -16,7 +16,7 @@ const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 const uid = () => Math.random().toString(36).slice(2, 8);
 
 async function bearer() {
-  return `Bearer ${jwt.sign({ sub: 'diag-op', email: 'diag-op@test.local', role: 'Operator', tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' })}`;
+  return `Bearer ${jwt.sign({ sub: 'diag-op', email: 'diag-op@test.local', role: 'Operator', tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' })}`;
 }
 
 describe('correlation absence resolver (trivy-optional)', () => {

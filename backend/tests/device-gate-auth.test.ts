@@ -34,7 +34,7 @@ const FP = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899";
 const colonFp = FP.toUpperCase().replace(/(..)(?=.)/g, "$1:");
 
 function op() {
-  return `Bearer ${jwt.sign({ sub: "gate-op", email: "gate-op@test.local", role: "Operator", tenantId: "t_default" }, JWT_SECRET, { expiresIn: "1h" })}`;
+  return `Bearer ${jwt.sign({ sub: "gate-op", email: "gate-op@test.local", role: "Operator", tenantId: "t_default" , ver: 1 }, JWT_SECRET, { expiresIn: "1h" })}`;
 }
 
 async function createDevice(hostname: string, certFingerprint: string | null) {

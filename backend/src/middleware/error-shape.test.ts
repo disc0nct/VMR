@@ -6,7 +6,8 @@ import { app } from '../main.js';
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 function bearer(role: string) {
   const token = jwt.sign(
-    { sub: 'test-' + role.toLowerCase(), email: `${role.toLowerCase()}@test.local`, role, tenantId: 't_default' },
+    { sub: 'test-' + role.toLowerCase(), email: `${role.toLowerCase()}@test.local`, role, tenantId: 't_default' ,
+  ver: 1, },
     JWT_SECRET,
     { expiresIn: '1h' },
   );

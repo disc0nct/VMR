@@ -14,8 +14,8 @@ const fpFor = (tag: string) => crypto.createHash('sha256').update(`offline-fallb
 const isSqlite = () => (process.env.DATABASE_URL || '').startsWith('file:');
 
 function bearer(role: string, sub?: string) {
-  const s = sub || `test-${role.toLowerCase()}-${uid()}`;
-  return `Bearer ${jwt.sign({ sub: s, email: `${s}@test.local`, role, tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' })}`;
+  const s = sub || `test-${role.toLowerCase()}`;
+  return `Bearer ${jwt.sign({ sub: s, email: `${s}@test.local`, role, tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' })}`;
 }
 const op = () => bearer('Operator');
 const viewer = () => bearer('Viewer');

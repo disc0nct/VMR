@@ -15,7 +15,7 @@ const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 const uid = () => Math.random().toString(36).slice(2, 8);
 const TAG = uid();
 const T_B = `t_stamp_b_${TAG}`;
-const opB = () => `Bearer ${jwt.sign({ sub: 'test-stamp-op', email: 'stamp-op@test.local', role: 'Operator', tenantId: T_B }, JWT_SECRET, { expiresIn: '1h' })}`;
+const opB = () => `Bearer ${jwt.sign({ sub: 'test-stamp-op', email: 'stamp-op@test.local', role: 'Operator', tenantId: T_B , ver: 1 }, JWT_SECRET, { expiresIn: '1h' })}`;
 
 function trivyBody(cve: string, pkg: string) {
   return {

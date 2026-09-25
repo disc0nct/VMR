@@ -5,10 +5,13 @@ import { app } from "../../main.js";
 import { prisma } from "../../lib/prisma.js";
 
 const secret = process.env.JWT_SECRET || "dev_only_change_me_32_chars_min";
-const ids = { tenant: "p0-awx-tenant", device: "p0-awx-device", task: "p0-awx-task", policy: "p0-awx-policy" };
+const ids = { tenant: "p0-awx-tenant", device: "p0-awx-device", task: "p0-awx-task", policy: "p0-awx-policy", user: "p0-awx-user" };
 let capturedUrl = "";
 let capturedBody: Record<string, unknown> = {};
-function auth() { return `Bearer ${jwt.sign({ sub: "p0-awx-user", email: "p0-awx@test.local", role: "Operator", tenantId: ids.tenant, ver: 1 }, secret, { expiresIn: "1h" })}`; }
+// P1 Task 3: a token carrying `ver` is bound to the user's current session
+// version, so the fixture principal must exist with a matching version (a
+// ver-bearing token for an unknown user is now a 401, by design).
+function auth() { return `Bearer ${jwt.sign({ sub: ids.user, email: "p0-awx@test.local", role: "Operator", tenantId: ids.tenant, ver: 1 }, secret, { expiresIn: "1h" })}`; }
 function mockAwx() {
   vi.stubGlobal("fetch", vi.fn(async (input: string | URL, init?: RequestInit) => {
     capturedUrl = String(input);
@@ -18,6 +21,11 @@ function mockAwx() {
 }
 beforeEach(async () => {
   await prisma.tenant.upsert({ where: { id: ids.tenant }, update: {}, create: { id: ids.tenant, name: ids.tenant } });
+  await prisma.user.upsert({
+    where: { id: ids.user },
+    update: { role: "Operator", enabled: true, sessionVersion: 1 },
+    create: { id: ids.user, email: "p0-awx@test.local", passwordHash: "fixture", role: "Operator", tenantId: ids.tenant, enabled: true, sessionVersion: 1 },
+  });
   await prisma.device.upsert({ where: { id: ids.device }, update: {}, create: { id: ids.device, tenantId: ids.tenant, hostname: "host-a", os: "Linux", osVersion: "1", arch: "amd64" } });
   await prisma.remediationTask.upsert({ where: { id: ids.task }, update: {}, create: { id: ids.task, tenantId: ids.tenant, deviceId: ids.device, action: "pkg_update", paramsJson: JSON.stringify({ pkg: "fixture-package" }), payloadHash: "p".repeat(64), status: "scheduled" } });
   await prisma.policy.upsert({ where: { id: ids.policy }, update: {}, create: { id: ids.policy, tenantId: ids.tenant, type: "auto_remediate", name: "P0 AWX", configJson: JSON.stringify({ orchestrator: "awx", templateId: 42, extraVars: { pkg: "fixture-package" } }), enabled: true } });
@@ -30,6 +38,7 @@ afterEach(async () => {
   await prisma.remediationTask.deleteMany({ where: { id: ids.task } });
   await prisma.policy.deleteMany({ where: { id: ids.policy } });
   await prisma.device.deleteMany({ where: { id: ids.device } });
+  await prisma.user.deleteMany({ where: { id: ids.user } });
   await prisma.tenant.deleteMany({ where: { id: ids.tenant } });
   delete process.env.AWX_URL; delete process.env.AWX_TOKEN;
 });

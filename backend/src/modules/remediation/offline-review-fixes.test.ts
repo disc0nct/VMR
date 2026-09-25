@@ -22,8 +22,8 @@ import { DOOMED_CODES } from '../../worker/auto-dispatch.js';
  */
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 const uid = () => Math.random().toString(36).slice(2, 8);
-const op = () => `Bearer ${jwt.sign({ sub: 'test-off-' + uid(), email: 'off@test.local', role: 'Operator', tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' })}`;
-const sa = () => `Bearer ${jwt.sign({ sub: 'test-offsa-' + uid(), email: 'offsa@test.local', role: 'SuperAdmin', tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' })}`;
+const op = () => `Bearer ${jwt.sign({ sub: 'test-off-op', email: 'off@test.local', role: 'Operator', tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' })}`;
+const sa = () => `Bearer ${jwt.sign({ sub: 'test-offsa-sa', email: 'offsa@test.local', role: 'SuperAdmin', tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' })}`;
 
 // Pinned test origin: offlineBundleParamsError pins bundle URLs to
 // configuredPublicUrl() only (Host and ?serverUrl are attacker-controlled).

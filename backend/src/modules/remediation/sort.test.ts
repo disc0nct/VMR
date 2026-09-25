@@ -10,7 +10,7 @@ import { prisma, isDbAvailable } from '../../lib/prisma.js';
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 const uid = () => Math.random().toString(36).slice(2, 8);
 function bearer() {
-  return `Bearer ${jwt.sign({ sub: 'test-sort-' + uid(), email: `sort-${uid()}@test.local`, role: 'Operator', tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' })}`;
+  return `Bearer ${jwt.sign({ sub: 'test-sort-op', email: `sort-${uid()}@test.local`, role: 'Operator', tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' })}`;
 }
 
 describe('remediation list sorting', () => {

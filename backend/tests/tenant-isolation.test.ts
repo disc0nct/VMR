@@ -19,7 +19,7 @@ import { prisma, isDbAvailable } from "../src/lib/prisma.js";
 
 const JWT_SECRET = process.env.JWT_SECRET || "dev_only_change_me_32_chars_min";
 function bearer(role: string, tenantId: string, sub: string) {
-  return `Bearer ${jwt.sign({ sub, email: `${sub}@test.local`, role, tenantId }, JWT_SECRET, { expiresIn: "1h" })}`;
+  return `Bearer ${jwt.sign({ sub, email: `${sub}@test.local`, role, tenantId , ver: 1 }, JWT_SECRET, { expiresIn: "1h" })}`;
 }
 
 const T_B = "t_tiso_b";

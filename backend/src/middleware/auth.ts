@@ -1,6 +1,7 @@
 import type { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 import { getJwtSecret } from '../lib/vault.js';
+import { resolveSessionUser } from '../lib/session.js';
 
 export interface AuthRequest extends Request {
   user?: { id: string; email: string; role: string; tenantId: string };
@@ -83,8 +84,20 @@ export async function authRequired(req: AuthRequest, res: Response, next: NextFu
     }
     return res.status(503).json({ error: 'Token revocation check unavailable — retry shortly', code: 'AUTH_REVOCATION_UNAVAILABLE' });
   }
+  // P1 Task 3 / BE-005: signature validity is not authorization. A signed
+  // token is still only as current as the user behind it, so reload the
+  // principal and require the session version / enabled flag / role / tenant to
+  // match BEFORE req.user exists. A delete, disable, demote, tenant move or
+  // password change therefore kills live sessions immediately instead of at
+  // the 8h expiry. Infra failure answers 503 (fail closed) and a stale
+  // principal answers 401, both BEFORE the RBAC check so a revoked session can
+  // never be reported as a mere role denial.
+  const session = await resolveSessionUser(payload);
+  if (!session.ok) {
+    return res.status(session.status).json({ error: session.error, code: session.code });
+  }
   try {
-    req.user = { id: payload.sub, email: payload.email, role: payload.role, tenantId: payload.tenantId };
+    req.user = session.user;
   } catch {
     return res.status(401).json({ error: 'Invalid token', code: 'AUTH_REQUIRED' });
   }

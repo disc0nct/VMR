@@ -14,8 +14,11 @@ import { dispatch } from './dispatcher.js';
  */
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 const uid = () => Math.random().toString(36).slice(2, 8);
+// P1 Task 3: a seeded principal PER ROLE (the session check compares the role
+// claim against the current row), so the subject follows `role` rather than a
+// throwaway uid that no User row backs.
 const bearer = (role: string, tenantId: string) =>
-  `Bearer ${jwt.sign({ sub: 'test-wh-' + uid(), email: `wh-${uid()}@test.local`, role, tenantId }, JWT_SECRET, { expiresIn: '1h' })}`;
+  `Bearer ${jwt.sign({ sub: `test-${role.toLowerCase()}`, email: `wh@test.local`, role, tenantId, ver: 1 }, JWT_SECRET, { expiresIn: '1h' })}`;
 
 const TAG = uid();
 const T_A = `t_wh_a_${TAG}`;
