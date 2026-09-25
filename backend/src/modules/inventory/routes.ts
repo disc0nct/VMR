@@ -1436,11 +1436,16 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
                   }).catch(() => null);
                   // Attestation evidence for the Evidence modal: pre = the scan
                   // that flagged the CVE, post = this scan that no longer sees it.
+                  // No device proof accompanies a scanner-absence resolution, so
+                  // this evidence row is recorded UNVERIFIED. The Finding row is
+                  // still closed (that decision is made above, from the scan),
+                  // but the evidence file no longer claims a signature nobody
+                  // made - which is what let an unbacked row read as verified.
                   storeEvidence({
                     deviceId: updated.id, findingId: f.id,
                     preJson: prior || { cve: f.vulnerability?.cveId }, postJson: { verified: true, method: 'scanner-absent', scanCves: seenSet.size },
                     preHash: 'sha256:flagged', postHash: 'sha256:absent-' + String(f.id).slice(-8),
-                    verified: true, // top-level attestation flag the evidence-diff endpoint requires
+                    verified: true, // requests verification; only a device proof can grant it
                     createdAt: now.toISOString(),
                   }).catch(() => null);
                   return out;
@@ -1517,12 +1522,14 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
                   data: { status: 'verified_fixed', lastSeen: now, evidenceJson: (isSqlite2 ? JSON.stringify(res) : res) as any, ...findingIndexFields(res) },
                 }).catch(() => null);
                 // Attestation evidence for the Evidence modal: pre = the flagged
-                // software snapshot, post = this cycle's verdict.
+                // software snapshot, post = this cycle's verdict. No device proof
+                // accompanies a correlation resolution, so the evidence row is
+                // recorded unverified (see the scanner-absence resolver above).
                 storeEvidence({
                   deviceId: updated.id, findingId: f.id,
                   preJson: prior?.software || { cve: f.vulnerability?.cveId }, postJson: { verified: true, method, reportedByTrivy: trivySeen.has(f.vulnerability.cveId) },
                     preHash: 'sha256:flagged', postHash: 'sha256:resolved-' + String(f.id).slice(-8),
-                    verified: true, // top-level attestation flag the evidence-diff endpoint requires
+                    verified: true, // requests verification; only a device proof can grant it
                     createdAt: now.toISOString(),
                 }).catch(() => null);
                 return out;

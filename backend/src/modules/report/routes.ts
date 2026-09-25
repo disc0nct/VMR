@@ -693,7 +693,7 @@ reportRouter.get('/evidence/:deviceId/:findingId/diff', async (req, res) => {
 const EVIDENCE_JSON_CAP = 1024 * 1024; // 1MB JSON length cap for pre/post evidence
 
 reportRouter.post('/evidence', async (req, res) => {
-  const { deviceId, findingId, taskId, preJson, postJson, preHash, postHash, attestationSig } = req.body ?? {};
+  const { deviceId, findingId, taskId, action, preJson, postJson, preHash, postHash, attestationSig, resultProof } = req.body ?? {};
   if (!deviceId || !findingId || !preJson || !postJson) return res.status(400).json({ error: 'deviceId, findingId, preJson, postJson required' });
   if (typeof deviceId !== 'string' || !deviceId.trim() || typeof findingId !== 'string' || !findingId.trim()) {
     return res.status(400).json({ error: 'deviceId and findingId must be non-empty strings' });
@@ -709,8 +709,30 @@ reportRouter.post('/evidence', async (req, res) => {
   if (typeof taskId !== 'undefined' && (typeof taskId !== 'string' || !taskId.trim())) {
     return res.status(400).json({ error: 'taskId must be a non-empty string when provided' });
   }
-  for (const [label, v] of [['preHash', preHash], ['postHash', postHash], ['attestationSig', attestationSig]] as const) {
+  // The action the evidence claims. It is compared against the device proof's
+  // action, so it must be present whenever a proof is offered.
+  if (action !== undefined && (typeof action !== 'string' || !action.trim() || action.length > 64)) {
+    return res.status(400).json({ error: 'action must be a non-empty string of at most 64 characters when provided' });
+  }
+  if (resultProof !== undefined && resultProof !== null && !String(action || '').trim()) {
+    return res.status(400).json({ error: 'action is required when a resultProof is supplied: it is what the proof is checked against' });
+  }
+  // AG-003: `attestationSig` is accepted as untrusted forensic input only - it is
+  // never a verification input. It is length-capped so the field cannot become
+  // an unbounded blob in the evidence file, and a caller string can no longer
+  // mark a row verified (report/evidence.ts requires a real device result
+  // proof). `resultProof` is the P0 device-signed proof, which IS load-bearing.
+  for (const [label, v] of [['preHash', preHash], ['postHash', postHash]] as const) {
     if (v !== undefined && (typeof v !== 'string' || !v.trim())) return res.status(400).json({ error: `${label} must be a non-empty string when provided` });
+  }
+  if (attestationSig !== undefined && (typeof attestationSig !== 'string' || !attestationSig.trim())) {
+    return res.status(400).json({ error: 'attestationSig must be a non-empty string when provided' });
+  }
+  if (attestationSig !== undefined && String(attestationSig).length > 512) {
+    return res.status(400).json({ error: 'attestationSig must be at most 512 characters' });
+  }
+  if (resultProof !== undefined && (typeof resultProof !== 'object' || resultProof === null || Array.isArray(resultProof))) {
+    return res.status(400).json({ error: 'resultProof must be an object when provided' });
   }
   let preLen = 0, postLen = 0;
   try { preLen = JSON.stringify(preJson).length; postLen = JSON.stringify(postJson).length; } catch {
@@ -725,10 +747,14 @@ reportRouter.post('/evidence', async (req, res) => {
   if (!(await findingInTenant(findingId, deviceId, req))) {
     return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
   }
+  // `verified` is deliberately NOT taken from the request body. A caller cannot
+  // assert its own verification; only a device-signed result proof (checked in
+  // storeEvidence) can produce a verified row, and only if the caller marked the
+  // record as intending verification.
   const result = await storeEvidence({
-    deviceId, findingId, taskId, preJson, postJson,
+    deviceId, findingId, taskId, action, preJson, postJson,
     preHash: preHash || 'sha256:pre', postHash: postHash || 'sha256:post',
-    attestationSig, createdAt: new Date().toISOString(),
+    attestationSig, resultProof, createdAt: new Date().toISOString(),
   });
   res.status(201).json({ evidence: result });
 });

@@ -2527,6 +2527,11 @@ remediationRouter.post('/:id/result', async (req, res) => {
   if (receipt) {
     resultJson.resultReceiptId = receipt.id || null;
     resultJson.proofVerifiedAt = receipt.verifiedAt ? new Date(receipt.verifiedAt).toISOString() : null;
+    // The VERIFIED device proof travels with the row so downstream consumers -
+    // notably the evidence bundle, which has no access to the original request -
+    // can prove the result rather than re-assert it. It is present only when a
+    // receipt exists, i.e. only when the signature was actually checked.
+    resultJson.resultProof = proofBody ?? null;
   }
 
   // Server-side tool-missing guard (belt-and-braces with the agent wrapper):
@@ -3278,12 +3283,21 @@ remediationRouter.post('/:id/verify', async (req, res) => {
     const postJson = { stdout: (parseJsonField(task.resultJson) || task.resultJson || {})?.stdout || (task as any).resultJson?.stdout, postHash: (parseJsonField(task.resultJson) || task.resultJson || {})?.postHash || (task as any).resultJson?.postHash, verification: evidence, verified };
     const preHash = (parseJsonField(task.resultJson) || task.resultJson || {})?.preHash || (task as any).resultJson?.preHash || 'sha256:unknown';
     const postHash = (parseJsonField(task.resultJson) || task.resultJson || {})?.postHash || (task as any).resultJson?.postHash || 'sha256:unknown';
-    const attestationSig = (parseJsonField(task.resultJson) || task.resultJson || {})?.attestationSig || (task as any).resultJson?.attestationSig;
+    const resultJson = (parseJsonField(task.resultJson) || task.resultJson || {}) as Record<string, any>;
+    const attestationSig = resultJson?.attestationSig || (task as any).resultJson?.attestationSig;
+    // AG-003: the evidence row's proof is the DEVICE-SIGNED result proof from
+    // the receipt-backed result, carried on resultJson. `attestationSig` is
+    // passed only as untrusted forensic input - it can no longer make the row
+    // verified, and neither can the server's own hash-pair marker.
+    const resultProof = resultJson?.resultProof ?? (task as any).resultJson?.resultProof ?? null;
     const changed = JSON.stringify(preJson) !== JSON.stringify(postJson) || preHash !== postHash;
     await ev.storeEvidence({
       deviceId: task.deviceId,
       findingId: task.findingId || 'unknown',
       taskId: task.id,
+      // The action is stated by the ROW, not read from the proof: it is the
+      // other half of the comparison that proves the proof belongs to this work.
+      action: String(task.action || ''),
       preJson,
       postJson,
       preHash,
@@ -3291,6 +3305,7 @@ remediationRouter.post('/:id/verify', async (req, res) => {
       verified,
       changed,
       attestationSig,
+      resultProof,
       createdAt: new Date().toISOString(),
     });
     if (findingRecord && verified) {
