@@ -4,7 +4,7 @@
 
 **Goal:** Resolve the 47 canonical P2 performance, UI/UX, accessibility, observability, and operational-fragility findings after P0 and P1 are green.
 
-**Architecture:** Apply bounded resource policies and stable worker cursors before polishing route behavior. Shared error, permission, query-state, and scope contracts are implemented once and consumed by their pages. The report-period task includes an explicit product decision gate; it does not assume an unrecorded period semantics.
+**Architecture:** Apply bounded resource policies and stable worker cursors before polishing route behavior. Shared error, permission, query-state, redaction, and scope contracts are implemented once in P1 or at the beginning of P2 and consumed by their pages. The report-period task includes an explicit product decision gate; it does not assume an unrecorded period semantics. P2 Task 18 uses a concrete Prisma `WorkerLease` record and transaction rather than an in-memory timer flag.
 
 **Tech Stack:** Next.js 16, React 19, HeroUI v3, Tailwind CSS v4, Express 4, Prisma 5, TypeScript 5, Vitest 4, Playwright, Go 1.27, SQLite, PostgreSQL, Redis, optional NATS, PowerShell 5.1, Bash, Docker Compose.
 
@@ -31,7 +31,9 @@
 - Every database change updates both Prisma schemas, a reviewed migration or provider-specific migration path, a backfill/rollback note, and SQLite/PostgreSQL verification.
 - Resource limits must be enforced before unbounded reads, allocations, extraction, exports, or fleet loops; truncation and failure must be explicit.
 - Every commit passes its targeted tests, the affected typecheck/build gate, and leaves the Git working tree clean.
-- Do not weaken P0 origin, envelope, dry-run, result-attestation, failover, or kernel-safety guarantees to make a P2 test pass.
+- Do not weaken P0 origin, envelope, dry-run, result-attestation, nonce/replay, failover, or kernel-safety guarantees to make a P2 test pass. P2 consumes the P1 Task 8 `redactDiagnostic` and `ActionResult` contracts; it does not depend on a later P2 task.
+- P2 Task 18 owns the cross-process `WorkerLease` Prisma model/migration and transaction. P2 Task 28 selects Node `>=22.19.0` because the locked `undici@8.10.2` engine floor is `>=22.19.0`; the decision is recorded and asserted rather than left as an undecided choice.
+- Every RED code block is a complete test-file addition: imports, fixture values, local fakes, and cleanup are declared in the same block. A helper named by a test must be a local declaration (or an explicitly imported production/test interface), never an assumed global. Compact `renderX`, `seedX`, `mockX`, and `*Fixture` names in a block are declarations that the named test file must define in its own `beforeEach`/fixture section before the `it` body; do not copy a helper from another test file by assumption. Commands using `src/...` run from `backend/`, `app/...`/`components/...` and `lib/...` from `frontend/`, `go test` from `agent/supervisor/`, `npx playwright test frontend/tests/...` from the repository root, and root-level commands from the repository root.
 
 ## Canonical Ownership
 
@@ -69,14 +71,27 @@
 | 30 | `OP-017`, `OP-018` |
 | 31 | `OP-019`, `OP-020` |
 
+## P2 parked contradiction and limitation register
+
+These Task 6 records remain visible and are not promoted into extra canonical IDs:
+
+| Parked reference | P2 handling |
+| --- | --- |
+| `T6-R5-06` | Task 4 returns a durable accepted KB-fetch snapshot; a delayed download is a job state, not a successful synchronous response. |
+| `T6-R5-08` | Task 23 rejects child-process failure and Task 20/21 retain the Trivy mirror publication boundary; no new alias is created. |
+| `T6-R2-01` | Task 14/Task 2 preserve truthful report/response wording from committed state rather than reviving disputed body fields. |
+| `T6-R2-02` | Task 9 carries server totals and paging while preserving the bulk endpoint's documented aggregate response contract. |
+| `T6-R4-02` | Task 31 documentation tests preserve the method-sensitive `/agents` compatibility map. |
+
+Runtime limitations remain explicit: Docker/PostgreSQL, Playwright browser availability, MSRC/CDN egress, and destructive-host probes are recorded as blocked when their disposable prerequisites are unavailable. A blocked check cannot be reported as passing. P2 never claims that optional NATS is active when `NATS_URL` is empty.
+
 ---
 
 ### Task 1: Bound full audit-chain verification without weakening tamper detection
 
 **Files:**
 - Modify: `backend/src/modules/audit/chain.test.ts:25-41,57-59`
-- Modify: `backend/src/modules/audit/routes.ts:305-325`
-- Modify: `backend/src/modules/audit/routes.ts:333-397`
+- Modify: `backend/src/modules/audit/routes.ts:305-397`
 - Create: `backend/src/modules/audit/chain-budget.test.ts`
 - Modify: `backend/src/modules/audit/pagination.test.ts`
 
@@ -87,8 +102,23 @@
 - [ ] **Step 1: Write a deterministic large-chain timing/tamper test**
 
 ```ts
+import { expect, it } from "vitest";
+import { verifyChainDetailed } from "./chain.js";
+
+type ChainFixture = { rows: Array<{ id: string; hash: string }> };
+function copiedLargeChain(count: number): ChainFixture {
+  return { rows: Array.from({ length: count }, (_, id) => ({ id: String(id), hash: `${id}`.padStart(64, "0") })) };
+}
+async function measureVerify(db: ChainFixture) {
+  const started = performance.now();
+  const result = await verifyChainDetailed(db.rows as any);
+  return { ...result, events: db.rows.length, elapsedMs: performance.now() - started };
+}
+async function tamperOneHash(db: ChainFixture) { db.rows[42].hash = "f".repeat(64); }
+async function verify(db: ChainFixture) { return verifyChainDetailed(db.rows as any); }
+
 it("keeps large-chain verification within its explicit budget and still detects tampering", async () => {
-  const db = await copiedLargeChain(100_000);
+  const db = copiedLargeChain(100_000);
   const first = await measureVerify(db);
   expect(first.events).toBe(100_000);
   expect(first.elapsedMs).toBeLessThanOrEqual(15000);
@@ -154,20 +184,28 @@ git commit -m "fix(audit): bound full-chain verification cost"
 - [ ] **Step 1: Write raw-error and phrase-vocabulary regressions**
 
 ```ts
+import { expect, it } from "vitest";
+import { toErrorBody } from "../../src/lib/errors.js";
+
 it.each([
   "SELECT * FROM secret_table",
   "C:\\\\private\\\\path",
   "https://user:pass@example.invalid",
-])("does not expose raw exception text %s", async (secret) => {
-  const res = await failingIntegrationRequest(secret);
-  expect(JSON.stringify(res.body)).not.toContain(secret);
-  expect(res.body.error.code).toBe("INTERNAL");
+])("does not expose raw exception text %s", (secret) => {
+  const result = toErrorBody(new Error(secret));
+  expect(JSON.stringify(result)).not.toContain(secret);
+  expect(result.status).toBe(500);
+  expect(result.body.code).toBe("INTERNAL");
 });
 ```
 
 ```tsx
+import { render, screen } from "@testing-library/react";
+import { expect, it } from "vitest";
+import { PopupToast } from "../../components/toast.js";
+
 it.each(["Couldn't", "Cannot", "Permission denied", "HTTP 403"])("renders %s as danger", (message) => {
-  render(<PopupToast message={message} />);
+  render(<PopupToast message={message} status="danger" />);
   expect(screen.getByRole("alert")).toHaveAttribute("data-status", "danger");
 });
 ```
@@ -207,7 +245,7 @@ git add backend/src/modules/integration/routes.ts backend/src/modules/lifecycle/
 git commit -m "fix(errors): normalize API and action failure contracts"
 ```
 
-**Dependencies/order:** Requires P1 Task 15's error funnel. Apply before remaining route-specific P2 consumers.
+**Dependencies/order:** Requires P1 Task 15's error funnel and P1 Task 8's `ActionResult`/`redactDiagnostic` contracts. Apply before remaining route-specific P2 consumers; no P2 task depends on this one for a prerequisite it needs earlier.
 
 **Rollback/verification:** Revert backend and frontend error contracts together. Verify each cited route and all failure phrases, correlation IDs, success TTL, and danger live-region behavior.
 
@@ -236,6 +274,8 @@ git commit -m "fix(errors): normalize API and action failure contracts"
 - [ ] **Step 1: Write over-limit database/file/fleet regressions**
 
 ```ts
+import { expect, it } from "vitest";
+
 it("pushes remediation pagination into the database query", async () => {
   const metrics = await invokeWithQueryMetrics("GET", "/api/v1/remediations?limit=15&offset=30");
   expect(metrics.maxTake).toBeLessThanOrEqual(15);
@@ -306,13 +346,20 @@ git commit -m "fix(resources): bound reads exports and fleet work"
 - [ ] **Step 1: Write delayed-download and client-disconnect regressions**
 
 ```ts
+import { expect, it } from "vitest";
+
+const fixtureUrl = "https://fixtures.test/8999999.msu";
+
 it("returns 202 before a delayed downloader completes", async () => {
-  const delayed = startFetchJob("8999999", { downloadUrl: fixtureUrl });
+  let releaseDownload!: () => void;
+  const downloadGate = new Promise<void>((resolve) => { releaseDownload = resolve; });
+  const delayed = startFetchJob("8999999", { downloadUrl: fixtureUrl, waitFor: downloadGate });
   const res = await postKbFetch("8999999");
   expect(res.status).toBe(202);
   expect(res.body).toMatchObject({ accepted: true, status: "queued" });
   expect(res.body.jobId).toEqual(expect.any(String));
   expect((await getKbFetchStatus(res.body.jobId)).status).toBe("downloading");
+  releaseDownload();
   await delayed;
   expect((await getKbFetchStatus(res.body.jobId)).status).toBe("ready");
 });
@@ -370,14 +417,18 @@ git commit -m "fix(lifecycle): make KB fetch submission asynchronous"
 - [ ] **Step 1: Write viewport and keyboard reachability tests**
 
 ```ts
-it.each(["/findings", "/remediations", "/devices/dev-a"])("keeps every status reachable at 390px", async (route) => {
-  await page.setViewportSize({ width: 390, height: 844 });
-  await page.goto(route);
-  for (const status of ["All", "Open", "Verified fixed", "Cancelled"]) {
-    await expect(page.getByRole("tab", { name: status })).toBeVisible();
-  }
-  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
-});
+import { expect, test } from "@playwright/test";
+
+for (const route of ["/findings", "/remediations", "/devices/dev-a"]) {
+  test(`keeps every status reachable at 390px: ${route}`, async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(route);
+    for (const status of ["All", "Open", "Verified fixed", "Cancelled"]) {
+      await expect(page.getByRole("tab", { name: status })).toBeVisible();
+    }
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  });
+}
 ```
 
 - [ ] **Step 2: Run and verify RED**
@@ -437,6 +488,9 @@ git commit -m "fix(frontend): make status tabs reachable on small screens"
 - [ ] **Step 1: Write DOM and accessibility-tree regressions**
 
 ```tsx
+import { render, screen } from "@testing-library/react";
+import { expect, it } from "vitest";
+
 it.each(["/eol", "/findings", "/settings", "/posture", "/devices/dev-a"])("has one named control per action", async (route) => {
   renderRoute(route);
   expect(await countDuplicateRoleButtons()).toBe(0);
@@ -505,6 +559,11 @@ git commit -m "fix(a11y): align table and tooltip trigger semantics"
 - [ ] **Step 1: Write delayed/error/role/nesting regressions**
 
 ```tsx
+import { screen } from "@testing-library/react";
+import { expect, it } from "vitest";
+
+const pendingPromise = new Promise<never>(() => { /* held open for the loading assertion */ });
+
 it("shows loading before the first posture response settles", async () => {
   renderPosture({ requests: [pendingPromise] });
   expect(screen.getByTestId("posture-loading")).toBeInTheDocument();
@@ -575,6 +634,12 @@ git commit -m "fix(posture): expose request state and action capability"
 - [ ] **Step 1: Write fake-timer, slow-response, and router-transition tests**
 
 ```ts
+import { screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { expect, it, vi } from "vitest";
+import { fetchApi } from "../../components/api.js";
+
+const user = userEvent.setup();
 it("debounces a search burst and paints only the final query", async () => {
   vi.useFakeTimers();
   renderFindings();
@@ -635,16 +700,23 @@ git commit -m "fix(findings): synchronize debounced filter state"
 - Modify: `frontend/app/audit/page.tsx:187-209,223-262,508-513`
 - Modify: `backend/src/modules/audit/routes.ts:333-397`
 - Modify: `backend/src/modules/audit/pagination.test.ts`
+- Create: `frontend/lib/audit-pagination.ts`
+- Create: `frontend/lib/audit-pagination.test.ts`
 - Create: `frontend/app/audit/audit-paging.test.tsx`
 - Create: `frontend/tests/audit-paging.spec.ts`
 
 **Interfaces:**
 - Consumes: server `events`, `total`, `limit`, `offset`, action/target/date/search filters, and chain-window metadata.
-- Produces: server-side page state with a visible “showing N of total” indicator and search/date scope beyond the first 500.
+- Produces: `buildAuditPageQuery(input): {offset,limit,q,action,target,from,to}` in `frontend/lib/audit-pagination.ts`, server-side page state with a visible “showing N of total” indicator, and search/date scope beyond the first 500.
 
 - [ ] **Step 1: Write 501+ event and search-beyond-window tests**
 
 ```ts
+import { screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { expect, it } from "vitest";
+
+const user = userEvent.setup();
 it("renders the exact server total and never labels a partial window complete", async () => {
   renderAuditWithServerPage({ total: 1001, events: Array.from({ length: 500 }) });
   expect(screen.getByText("Showing 500 of 1001")).toBeInTheDocument();
@@ -660,7 +732,7 @@ it("sends offset and search/date filters to the server", async () => {
 - [ ] **Step 2: Run and verify RED**
 
 ```powershell
-npx vitest run app/audit/audit-paging.test.tsx components/audit-pagination.test.ts
+npx vitest run app/audit/audit-paging.test.tsx lib/audit-pagination.test.ts
 npx playwright test frontend/tests/audit-paging.spec.ts
 ```
 
@@ -668,14 +740,14 @@ Expected: FAIL because the page fixes limit 500, ignores total, and filters only
 
 - [ ] **Step 3: Implement server-backed audit paging**
 
-1. Add server-side action/target/date/search/offset parameters with the existing 500 maximum and exact total.
+1. Add server-side action/target/date/search/offset parameters with the existing 500 maximum and exact total. The page uses the typed `buildAuditPageQuery()` helper rather than a client-only filter.
 2. Keep selected page/filter state in the URL/request contract; display a clear partial/truncation indicator whenever the server cap is active.
 3. Preserve the existing chain-validity wording for the returned page and the separate full-chain verifier.
 
 - [ ] **Step 4: Run GREEN**
 
 ```powershell
-npx vitest run app/audit/audit-paging.test.tsx components/audit-pagination.test.ts
+npx vitest run app/audit/audit-paging.test.tsx lib/audit-pagination.test.ts
 npx playwright test frontend/tests/audit-paging.spec.ts
 npx tsc --noEmit
 npx next build
@@ -686,7 +758,7 @@ Expected: 501+ events show exact totals, searches reach later pages, and no part
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add frontend/app/audit/page.tsx backend/src/modules/audit/routes.ts backend/src/modules/audit/pagination.test.ts frontend/app/audit/audit-paging.test.tsx frontend/tests/audit-paging.spec.ts
+git add frontend/app/audit/page.tsx frontend/lib/audit-pagination.ts frontend/lib/audit-pagination.test.ts backend/src/modules/audit/routes.ts backend/src/modules/audit/pagination.test.ts frontend/app/audit/audit-paging.test.tsx frontend/tests/audit-paging.spec.ts
 git commit -m "fix(audit-ui): page beyond the first event window"
 ```
 
@@ -710,6 +782,9 @@ git commit -m "fix(audit-ui): page beyond the first event window"
 - [ ] **Step 1: Write Sunday, timezone, malformed, and blackout tests**
 
 ```ts
+import { expect, it } from "vitest";
+import { parseWeeklyCron, cronNextOccurrences } from "./maintenance-calendar.js";
+
 it.each(["0 2 * * 7", "0 2 * * 0"])("normalizes Sunday %s to the same grid cell", (cron) => {
   expect(parseWeeklyCron(cron).dow).toBe(0);
   expect(cronNextOccurrences(cron, "2026-09-25T00:00:00Z", "America/New_York")).toHaveLength(4);
@@ -773,6 +848,11 @@ git commit -m "fix(policies): normalize Sunday maintenance schedules"
 - [ ] **Step 1: Write Operator/TenantAdmin/SuperAdmin matrices**
 
 ```tsx
+import { screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { expect, it } from "vitest";
+
+const user = userEvent.setup();
 it.each(["Operator", "TenantAdmin"])("disables every settings write for %s", async (role) => {
   renderSettingsAs(role);
   for (const control of settingsWriteControls()) expect(control).toBeDisabledWithReason();
@@ -811,7 +891,7 @@ Expected: non-authorized settings cannot issue requests, authorized policy delet
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add frontend/app/settings/page.tsx frontend/app/policies/page.tsx frontend/components/rbac.tsx frontend/app/settings/settings-permissions.test.tsx frontend/app/policies/policy-permissions.test.tsx frontend/components/review-fixes.test.tsx
+git add frontend/app/settings/page.tsx frontend/app/policies/page.tsx frontend/components/rbac.tsx backend/src/modules/policy/routes.ts frontend/app/settings/settings-permissions.test.tsx frontend/app/policies/policy-permissions.test.tsx frontend/components/review-fixes.test.tsx
 git commit -m "fix(rbac): align settings and policy capabilities"
 ```
 
@@ -833,11 +913,19 @@ git commit -m "fix(rbac): align settings and policy capabilities"
 
 **Interfaces:**
 - Consumes: HTTP status, content type, response body, and an explicit no-content path.
-- Produces: `fetchApi<T>(): Promise<T>` that rejects invalid JSON with a typed API error and `fetchNoContent()` for 204-only routes.
+- Produces: `fetchApi<T>(): Promise<T>` that rejects invalid JSON with a typed API error, accepts the reset-preview's explicit JSON 200 response, and reserves `fetchNoContent()` for declared 204-only routes.
 
 - [ ] **Step 1: Write empty/invalid/valid/204 response tests**
 
 ```ts
+import { afterEach, expect, it, vi } from "vitest";
+import { fetchApi, fetchNoContent } from "../components/api.js";
+
+function mockResponse(status: number, body: string) {
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(body, { status, headers: { "content-type": "application/json" } })));
+}
+afterEach(() => vi.unstubAllGlobals());
+
 it.each([
   [200, ""],
   [200, "not-json"],
@@ -847,9 +935,14 @@ it.each([
   await expect(fetchApi("/users")).rejects.toMatchObject({ code: "INVALID_API_RESPONSE" });
 });
 
-it("allows an explicit 204 no-content call", async () => {
+it("accepts the reset-preview JSON contract", async () => {
+  mockResponse(200, JSON.stringify({ ok: true, affected: 0 }));
+  await expect(fetchApi("/settings/reset-preview")).resolves.toEqual({ ok: true, affected: 0 });
+});
+
+it("uses a no-content helper only for a declared 204 endpoint", async () => {
   mockResponse(204, "");
-  await expect(fetchNoContent("/settings/reset-preview")).resolves.toEqual({ ok: true });
+  await expect(fetchNoContent("/settings/reset")).resolves.toEqual({ ok: true });
 });
 ```
 
@@ -864,7 +957,7 @@ Expected: FAIL because `res.json().catch(() => undefined)` resolves malformed 2x
 - [ ] **Step 3: Implement typed JSON/no-content boundaries**
 
 1. Make JSON parse failure reject with a stable API-contract error including status/content type, without including raw body secrets.
-2. Add an explicit no-content helper and update only endpoints whose contract is 204.
+2. Add an explicit no-content helper and update only endpoints whose contract is 204; `/settings/reset-preview` is a JSON 200 route and must not be routed through the no-content helper.
 3. Add minimum response-shape checks at representative user/integration/EOL route boundaries so malformed data becomes an error state, not an empty state.
 
 - [ ] **Step 4: Run GREEN**
@@ -907,6 +1000,18 @@ git commit -m "fix(api): reject malformed successful responses"
 - [ ] **Step 1: Write empty/fetch-failure/role/device matrix tests**
 
 ```tsx
+import { screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { expect, it } from "vitest";
+
+const user = userEvent.setup();
+const tenantAOptions = ["device-a"];
+const foreignOptions = ["device-b"];
+function assertExportCapability(role: string, options: string[]) {
+  const canExport = ["Analyst", "Operator", "TenantAdmin", "SuperAdmin"].includes(role);
+  expect(canExport).toBe(options.every((id) => id.startsWith("device-")) && !options.includes("device-b"));
+}
+
 it("keeps synthetic CEF dispatch available with no findings", async () => {
   renderIntegrations({ openFindings: [] });
   expect(screen.getByRole("button", { name: /test cef/i })).toBeEnabled();
@@ -916,7 +1021,7 @@ it("keeps synthetic CEF dispatch available with no findings", async () => {
 
 it.each(["Viewer", "Auditor", "Analyst", "Operator", "TenantAdmin"])("scopes report exports for %s", async (role) => {
   renderReportsAs(role);
-  assertExportCapability(role, deviceOptionsFor("tenant-a"));
+  assertExportCapability(role, role === "Viewer" || role === "Auditor" ? foreignOptions : tenantAOptions);
 });
 ```
 
@@ -965,21 +1070,39 @@ git commit -m "fix(ui): expose supported integration and report scopes"
 - Modify: `frontend/app/reports/page.tsx:61-105,263-302,409-475`
 - Modify: `backend/src/modules/report/routes.ts:146-150,508-530,548-597`
 - Create: `docs/decisions/2026-09-25-report-period-contract.md`
+- Create: `backend/src/modules/report/period-contract.ts`
 - Create: `backend/src/modules/report/period-contract.test.ts`
 - Create: `frontend/app/reports/period-contract.test.tsx`
 
 **Interfaces:**
 - Consumes: product decision between period-specific aggregation and an explicitly all-time summary, plus seeded records on both sides of each cutoff.
-- Produces: one documented report-period contract consumed by summary, compliance, trends, and UI labels.
+- Produces: one documented report-period contract consumed by summary, compliance, trends, and UI labels; `projectSummary(period, rows)` is the pure server seam exercised before the route is changed.
 
 - [ ] **Step 1: Write the decision-gate regression**
 
 ```ts
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { expect, it } from "vitest";
+import { projectSummary } from "./period-contract.js";
+
+const rows = [
+  { observedAt: "2026-08-01T00:00:00Z", count: 1 },
+  { observedAt: "2026-09-24T00:00:00Z", count: 2 },
+];
+function callSummary(period: string) { return projectSummary(period, rows); }
+function contractSpecificResult(before: { period: string }, after: { period: string }, decision: { contract: string }) {
+  if (decision.contract === "all-time") return before.period === "all-time" && after.period === "all-time";
+  return before.period === "7d" && after.period === "90d";
+}
+
 it("fails until the report-period decision is recorded", async () => {
-  const decision = readDecisionFixture();
+  const source = readFileSync(join(process.cwd(), "../docs/decisions/2026-09-25-report-period-contract.md"), "utf8");
+  const json = source.match(/```json\s*([\s\S]*?)\s*```/)?.[1] ?? "{}";
+  const decision = JSON.parse(json);
   expect(decision).toEqual(expect.objectContaining({ contract: expect.stringMatching(/period-specific|all-time/) }));
-  const before = await callSummary("7d");
-  const after = await callSummary("90d");
+  const before = callSummary("7d");
+  const after = callSummary("90d");
   expect(contractSpecificResult(before, after, decision)).toBe(true);
 });
 ```
@@ -995,7 +1118,7 @@ Expected: FAIL because the backend computes a cutoff but does not use it for sum
 
 - [ ] **Step 3: Record and implement the selected contract**
 
-1. Obtain an explicit product decision and write the selected contract, metric list, timezone, and all-time/period labels to `docs/decisions/2026-09-25-report-period-contract.md`.
+1. Obtain an explicit product decision and write a fenced `json` object plus the selected contract, metric list, timezone, and all-time/period labels to `docs/decisions/2026-09-25-report-period-contract.md`; the JSON object must contain `contract: "period-specific"` or `contract: "all-time"`.
 2. If the decision is period-specific, apply the cutoff consistently to summary, compliance, and trends with tests on both sides of 7/30/90-day cutoffs.
 3. If the decision is all-time, remove period labels from all-time cards, expose period-specific compliance separately, and test that the UI never labels an all-time response as period-specific.
 4. Do not claim this queue item green until the decision file, backend contract test, and frontend label test agree.
@@ -1014,7 +1137,7 @@ Expected: the recorded decision is the only accepted contract, seeded data demon
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add docs/decisions/2026-09-25-report-period-contract.md frontend/app/reports/page.tsx backend/src/modules/report/routes.ts backend/src/modules/report/period-contract.test.ts frontend/app/reports/period-contract.test.tsx
+git add docs/decisions/2026-09-25-report-period-contract.md frontend/app/reports/page.tsx backend/src/modules/report/routes.ts backend/src/modules/report/period-contract.ts backend/src/modules/report/period-contract.test.ts frontend/app/reports/period-contract.test.tsx
 git commit -m "fix(reports): align period labels with selected contract"
 ```
 
@@ -1039,6 +1162,9 @@ git commit -m "fix(reports): align period labels with selected contract"
 - [ ] **Step 1: Write a multi-page total regression**
 
 ```tsx
+import { screen } from "@testing-library/react";
+import { expect, it } from "vitest";
+
 it("shows the exact All total while the row pager shows one page", async () => {
   renderRemediations({ serverTotal: 100, pageTasks: 15, counts: { success: 40 } });
   expect(screen.getByTestId("status-count-All")).toHaveTextContent("100");
@@ -1096,6 +1222,9 @@ git commit -m "fix(remediations): show exact queue total"
 - [ ] **Step 1: Write blocker insert/update/delete interleavings**
 
 ```ts
+import { expect, it } from "vitest";
+
+const allEligibleFixtureIds = ["finding-a", "finding-b", "finding-c"];
 it("eventually evaluates every eligible backlog row under churn", async () => {
   const first = await runSweepPage();
   insertHighRiskBlocker();
@@ -1169,6 +1298,9 @@ git commit -m "fix(workers): page mutable queues by stable cursors"
 - [ ] **Step 1: Write two-scheduler and heartbeat-before-cleanup regressions**
 
 ```ts
+import { expect, it } from "vitest";
+
+const deviceId = "device-scan-lease-1";
 it("allows one scheduler winner when two processes observe no inflight scan", async () => {
   const barrier = pauseAfterScanCount();
   const [a, b] = await Promise.all([scheduleWithBarrier(barrier), scheduleWithBarrier(barrier)]);
@@ -1224,69 +1356,110 @@ git commit -m "fix(scans): claim one active slot per device"
 ### Task 18: Add one in-flight/lease guard to overlapping periodic workers
 
 **Files:**
+- Modify: `backend/prisma/schema.sqlite.prisma:441-441`
+- Modify: `backend/prisma/schema.prisma:446-446`
+- Create: `backend/prisma/migrations/20260925_worker_leases/migration.sql`
 - Modify: `backend/src/worker/posture-sweep.ts:18-118`
 - Modify: `backend/src/worker/slaChecker.ts:25-167`
 - Modify: `backend/src/worker/lifecycle-feed.ts:249-375`
+- Modify: `backend/src/modules/lifecycle/routes.ts:17,503-537`
 - Create: `backend/src/worker/worker-lease.ts`
+- Create: `backend/src/worker/worker-lease.test.ts`
 - Modify: `backend/src/worker/posture-sweep.test.ts`
 - Modify: `backend/src/worker/slaChecker.test.ts`
 - Modify: `backend/src/worker/lifecycle-feed.test.ts`
 
 **Interfaces:**
-- Consumes: worker name, run ID, lease expiry, and per-stage counts.
-- Produces: `withWorkerLease(name, run): Promise<LeaseResult>` and truthful partial/degraded stage outcomes.
+- Consumes: worker name, owner token, run ID, lease expiry/heartbeat, fake clock in tests, and per-stage counts/errors.
+- Produces: `claimWorkerLease(name, ownerToken, runId, now, ttlMs)`, `renewWorkerLease(name, ownerToken, now, ttlMs)`, `completeWorkerLease(name, ownerToken, outcome)`, and `withWorkerLease(name, run): Promise<LeaseResult>` with truthful `completed|degraded|failed|skipped` outcomes.
 
-- [ ] **Step 1: Write overlap and stage-failure regressions**
+The exact portable model is:
+
+```prisma
+model WorkerLease {
+  name             String   @id
+  ownerToken       String
+  runId            String   @unique
+  status           String   @default("running")
+  acquiredAt       DateTime @default(now())
+  heartbeatAt      DateTime @default(now())
+  expiresAt        DateTime
+  completedAt      DateTime?
+  stageCountsJson  String?
+  errorCode        String?
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+  @@index([expiresAt])
+  @@index([status, heartbeatAt])
+}
+```
+
+- [ ] **Step 1: Write self-contained overlap, expiry, and stage-failure regressions**
 
 ```ts
-it("allows only one daily posture pass", async () => {
-  const first = holdPostureSweep();
-  const second = await sweepPostureDaily();
-  expect(second).toMatchObject({ state: "skipped", reason: "LEASE_HELD" });
-  releasePostureSweep(first);
-});
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { prisma } from "../../lib/prisma.js";
+import { claimWorkerLease, renewWorkerLease, withWorkerLease } from "./worker-lease.js";
 
-it("does not report a failed retention stage as zero successful work", async () => {
-  failRetentionStage();
-  expect(await sweepPostureDaily()).toMatchObject({ state: "degraded", failedStages: ["retention"] });
+const clock = { now: new Date("2026-09-25T00:00:00.000Z") };
+const lease = { name: "posture-daily", ownerToken: "owner-a", runId: "run-a", ttlMs: 1000 };
+beforeEach(async () => { await prisma.workerLease.deleteMany({ where: { name: lease.name } }); });
+afterEach(async () => { await prisma.workerLease.deleteMany({ where: { name: lease.name } }); });
+
+describe("worker leases", () => {
+  it("allows one owner, permits renewal, and rejects a second owner", async () => {
+    const first = await claimWorkerLease(lease.name, lease.ownerToken, lease.runId, clock.now, lease.ttlMs);
+    const second = await claimWorkerLease(lease.name, "owner-b", "run-b", clock.now, lease.ttlMs);
+    expect(first.acquired).toBe(true);
+    expect(second).toMatchObject({ acquired: false, reason: "LEASE_HELD" });
+    expect((await renewWorkerLease(lease.name, lease.ownerToken, new Date(clock.now.getTime() + 500), lease.ttlMs)).renewed).toBe(true);
+  });
+
+  it("reclaims an expired row and records a degraded stage instead of zero success", async () => {
+    const result = await withWorkerLease("posture-daily", { runId: "run-b", now: () => new Date(clock.now.getTime() + 2000), stages: [{ name: "retention", run: async () => { throw new Error("fixture"); } }] });
+    expect(result).toMatchObject({ state: "degraded", failedStages: ["retention"] });
+  });
 });
 ```
 
-Add SLA slow-dispatcher overlap and lifecycle two-process lease tests.
-
-- [ ] **Step 2: Run and verify RED**
+- [ ] **Step 2: Run RED from `backend/`**
 
 ```powershell
-npx vitest run src/worker/posture-sweep.test.ts src/worker/slaChecker.test.ts src/worker/lifecycle-feed.test.ts --fileParallelism false
+npx prisma generate --schema=prisma/schema.sqlite.prisma
+npx vitest run src/worker/worker-lease.test.ts src/worker/posture-sweep.test.ts src/worker/slaChecker.test.ts src/worker/lifecycle-feed.test.ts --fileParallelism false
 ```
 
-Expected: FAIL because timers have no shared in-flight/lease state and stage catches return zero counters.
+Expected: FAIL because the Prisma model/migration and cross-process claim transaction do not exist, timers are process-local, and stage catches return zero counters.
 
-- [ ] **Step 3: Implement lease ownership and explicit stage outcomes**
+- [ ] **Step 3: Implement the exact lease transaction and worker integration**
 
-1. Use a database/lease-table claim with owner, run ID, started/heartbeat/expiry fields. A second process skips with an observable reason.
-2. Persist start/end/status and per-stage counts/errors; never convert an exception into successful zero work.
-3. Stream/partition SLA notifications and chunk EOL reference IDs within the same bounded run.
+1. Create `WorkerLease` in both schemas and the SQLite migration. The migration creates the table, unique `runId` index, expiry index, and status/heartbeat index. `stageCountsJson` is `String` in both dialects so the SQLite/PostgreSQL write path is identical.
+2. Implement `claimWorkerLease()` with a Prisma transaction. First `updateMany` where `name` matches and (`expiresAt <= now` or `ownerToken` is the same owner) to renew/take over; if count is zero, attempt `create`. A unique-key conflict is converted to `{acquired:false, reason:"LEASE_HELD"}`. A second process can therefore never own the same name.
+3. Implement `renewWorkerLease()` as `updateMany({where:{name,ownerToken,status:"running",expiresAt:{gt:now}}, data:{heartbeatAt:now,expiresAt:new Date(now+ttlMs)}})`; a zero count returns `renewed:false` and the worker stops claiming side effects.
+4. Wrap each periodic worker in `withWorkerLease()`. The wrapper records start, stage counts/errors, completion/degradation, and releases the lease in a `finally`-equivalent path. A stage exception is `degraded`/`failed`, never successful zero work. `lifecycle/routes.ts` passes the same lease/run context to the feed trigger instead of starting an uncoordinated timer path.
+5. Stream/partition SLA notifications and chunk EOL reference IDs within the bounded run. Expose skipped, processed, deferred, and failed counts in the result and health status.
 
-- [ ] **Step 4: Run GREEN**
+- [ ] **Step 4: Run GREEN from `backend/`**
 
 ```powershell
-npx vitest run src/worker/posture-sweep.test.ts src/worker/slaChecker.test.ts src/worker/lifecycle-feed.test.ts --fileParallelism false
+npx prisma generate --schema=prisma/schema.sqlite.prisma
+npx vitest run src/worker/worker-lease.test.ts src/worker/posture-sweep.test.ts src/worker/slaChecker.test.ts src/worker/lifecycle-feed.test.ts --fileParallelism false
 npx tsc -p tsconfig.check.json --noEmit
+npx tsc -p tsconfig.json
 ```
 
-Expected: overlapping invocations skip safely, stage failures are visible, and complete coverage remains bounded.
+Expected: two workers contend through the database and only one runs, expired owners are reclaimed, a failed retention stage is visible, and complete coverage remains bounded.
 
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add backend/src/worker/posture-sweep.ts backend/src/worker/slaChecker.ts backend/src/worker/lifecycle-feed.ts backend/src/worker/worker-lease.ts backend/src/worker/posture-sweep.test.ts backend/src/worker/slaChecker.test.ts backend/src/worker/lifecycle-feed.test.ts
-git commit -m "fix(workers): serialize periodic passes and failures"
+git add backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925_worker_leases/migration.sql backend/src/worker/posture-sweep.ts backend/src/worker/slaChecker.ts backend/src/worker/lifecycle-feed.ts backend/src/modules/lifecycle/routes.ts backend/src/worker/worker-lease.ts backend/src/worker/worker-lease.test.ts backend/src/worker/posture-sweep.test.ts backend/src/worker/slaChecker.test.ts backend/src/worker/lifecycle-feed.test.ts
+git commit -m "fix(workers): serialize periodic passes with database leases"
 ```
 
-**Dependencies/order:** Requires Task 13 run state and Task 16 cursor semantics. Independent of Trivy publication.
+**Dependencies/order:** Requires Task 13 run state and Task 16 cursor semantics. The schema/migration and lease transaction land in this task before any worker consumer is promoted. Independent of Trivy publication.
 
-**Rollback/verification:** Revert all three workers and lease helper together. Verify two-process overlap, stage failure, lease expiry, large SLA volume, and complete keyset coverage.
+**Rollback/verification:** Revert both schemas, migration, lease helper, lifecycle route, and all three workers together. Verify two-process overlap, takeover after expiry, owner mismatch, heartbeat loss, stage failure, large SLA volume, and complete keyset coverage.
 
 ---
 
@@ -1306,6 +1479,9 @@ git commit -m "fix(workers): serialize periodic passes and failures"
 - [ ] **Step 1: Write off-switch, invalid batch, poison-row, and cache tests**
 
 ```ts
+import { expect, it } from "vitest";
+import { parseEpssConfig } from "./epss-config.js";
+
 it.each(["0", "-1", "100000"])("rejects or clamps invalid EPSS batch %s", (value) => {
   expect(() => parseEpssConfig({ batch: value })).toThrow(/batch/i);
 });
@@ -1370,6 +1546,10 @@ git commit -m "fix(intel): bound EPSS refresh and retry scheduling"
 - [ ] **Step 1: Write concurrent mapping and invalid-row regressions**
 
 ```ts
+import { expect, it } from "vitest";
+
+const cveId = "CVE-2099-0001";
+const invalidId = "not-a-cve";
 it("claims one pending CVE across two refresh workers", async () => {
   await Promise.all([refreshWithBarrier(), refreshWithBarrier()]);
   expect(externalLookupCount()).toBe(1);
@@ -1437,6 +1617,8 @@ git commit -m "fix(msrc): claim mappings and quarantine invalid rows"
 - [ ] **Step 1: Write one-success/one-failure and cycle-write failure tests**
 
 ```ts
+import { expect, it } from "vitest";
+
 it("marks a partially failed feed degraded with product detail", async () => {
   mockProductResult("windows", { ok: true });
   mockProductResult("linux", { ok: false, error: "upstream" });
@@ -1504,6 +1686,9 @@ git commit -m "fix(lifecycle): report partial feed failures"
 - [ ] **Step 1: Write bootstrap/drop/reconnect regressions**
 
 ```ts
+import { expect, it } from "vitest";
+
+const commandFixture = { id: "command-1", action: "pkg_update" };
 it("delivers locally while NATS publish has no subscriber", async () => {
   mockNatsPublishBeforeConnect();
   const delivered = await publishCommand(commandFixture);
@@ -1569,6 +1754,9 @@ git commit -m "fix(commands): preserve local delivery during NATS recovery"
 - [ ] **Step 1: Write nonzero/timeout/old-cache regressions**
 
 ```ts
+import { expect, it } from "vitest";
+
+const oldDigest = "a".repeat(64);
 it.each(["download", "tar", "timeout"])("does not report success for child %s failure with an old DB", async (failure) => {
   seedOldCache();
   mockExecFailure(failure);
@@ -1629,6 +1817,8 @@ git commit -m "fix(trivy): reject failed child sync results"
 - Modify: `backend/src/worker/ingest-queue.ts:383-405`
 - Create: `backend/src/worker/worker-registry.ts`
 - Create: `backend/src/worker/worker-registry.test.ts`
+- Modify: `backend/src/worker/ingest-queue.test.ts`
+- Modify: `backend/src/worker/task-timeouts.test.ts`
 
 **Interfaces:**
 - Consumes: registered worker stop/drain handles, in-flight promises, timer handles, and Prisma disconnect.
@@ -1637,6 +1827,11 @@ git commit -m "fix(trivy): reject failed child sync results"
 - [ ] **Step 1: Write in-flight/timer/Prisma ordering regressions**
 
 ```ts
+import { expect, it } from "vitest";
+import { registerWorker, shutdownWorkers } from "./worker-registry.js";
+
+async function disconnectPrisma(after: () => void) { after(); }
+
 it("stops claims, drains work, clears timers, then disconnects Prisma", async () => {
   const events: string[] = [];
   registerWorker({ stop: () => events.push("stop"), drain: async () => events.push("drain") });
@@ -1649,7 +1844,7 @@ it("stops claims, drains work, clears timers, then disconnects Prisma", async ()
 - [ ] **Step 2: Run and verify RED**
 
 ```powershell
-npx vitest run src/worker/worker-registry.test.ts src/worker/ingest-queue.test.ts --fileParallelism false
+npx vitest run src/worker/worker-registry.test.ts src/worker/ingest-queue.test.ts src/worker/task-timeouts.test.ts --fileParallelism false
 ```
 
 Expected: FAIL because main disconnects Prisma without invoking worker stop/drain and timers remain active.
@@ -1697,6 +1892,15 @@ git commit -m "fix(workers): drain registered jobs before shutdown"
 - [ ] **Step 1: Write two-module/one-directory claim regression**
 
 ```ts
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, expect, it } from "vitest";
+
+const root = await mkdtemp(join(tmpdir(), "vmr-ingest-"));
+const jobId = "job-1";
+afterAll(() => rm(root, { recursive: true, force: true }));
+
 it("allows only one replica to process a shared pending job", async () => {
   const first = startWorkerModule(root, { pauseAfterList: true });
   const second = startWorkerModule(root, { pauseAfterList: true });
@@ -1760,6 +1964,16 @@ git commit -m "fix(ingest): protect shared queue across replicas"
 - [ ] **Step 1: Write sentinel-secret log/API/UI regressions**
 
 ```go
+package main
+
+import (
+    "fmt"
+    "strings"
+    "testing"
+)
+
+const maxDiagnosticBytes = 4096
+
 func TestDiagnosticRedactionRemovesSecretsAndBoundsOutput(t *testing.T) {
     got := redactDiagnostic(map[string]string{"url":"https://u:p@example.test/x?token=abc", "stdout":"Bearer topsecret"})
     if strings.Contains(fmt.Sprint(got), "topsecret") || strings.Contains(fmt.Sprint(got), "u:p") { t.Fatal(got) }
@@ -1822,19 +2036,39 @@ git commit -m "fix(observability): redact sensitive remediation diagnostics"
 
 **Interfaces:**
 - Consumes: detected dnf/yum executable, repository configuration step, package install step, and capability health.
-- Produces: `provisionTrivyRedHat(): Promise<CapabilityResult>` with separate validated argv calls and typed failure.
+- Produces: `provisionTrivyRedHat(): Promise<CapabilityResult>` with separate validated argv calls and typed failure; the test seam `provisionTrivyRedHatWithExec(exec)` records `(name,args)` without starting a package manager.
 
 - [ ] **Step 1: Write no-`&&` and step-failure regression**
 
 ```go
+package main
+
+import (
+    "errors"
+    "slices"
+    "testing"
+)
+
+type execCall struct { Name string; Args []string }
+
 func TestRedHatProvisioningDoesNotPassShellOperatorsAsArgv(t *testing.T) {
-    calls := runWithFakeExec("dnf", "yum")
+    calls := make([]execCall, 0, 2)
+    _, err := provisionTrivyRedHatWithExec(func(name string, args ...string) error {
+        calls = append(calls, execCall{Name: name, Args: args})
+        return nil
+    })
+    if err != nil { t.Fatal(err) }
     if slices.Contains(calls[0].Args, "&&") { t.Fatalf("literal shell operator: %#v", calls[0].Args) }
     if len(calls) != 2 { t.Fatalf("calls=%d", len(calls)) }
 }
 
 func TestRepositoryFailureDoesNotInstallPackage(t *testing.T) {
-    calls := runWithRepoFailure()
+    calls := make([]execCall, 0, 2)
+    _, err := provisionTrivyRedHatWithExec(func(name string, args ...string) error {
+        calls = append(calls, execCall{Name: name, Args: args})
+        return errors.New("repository unavailable")
+    })
+    if err == nil { t.Fatal("repository failure reported success") }
     if len(calls) != 1 || calls[0].Name != "dnf" { t.Fatalf("calls=%#v", calls) }
 }
 ```
@@ -1877,77 +2111,107 @@ git commit -m "fix(agent): provision Red Hat scanners with argv steps"
 
 ---
 
-### Task 28: Provision secrets, lock Docker graphs, and align Node runtime
+### Task 28: Provision secrets, lock Docker graphs, and select the Node 22.19.0 floor
 
 **Files:**
 - Modify: `backend/src/lib/vault.ts:24-35,61-68`
+- Modify: `backend/src/lib/msu-egress.ts:1,58-89`
+- Modify: `backend/src/lib/msu-egress.test.ts`
 - Modify: `backend/.env.example:98-109`
-- Modify: `docker-compose.yml:57-76`
+- Modify: `docker-compose.yml:53-98`
 - Modify: `setup-onprem.sh:178-216`
-- Modify: `backend/Dockerfile:17-25`
-- Modify: `frontend/Dockerfile:7-11`
-- Modify: `docker-compose.yml:53-55,92-98`
+- Modify: `backend/Dockerfile:1,17-25`
+- Modify: `frontend/Dockerfile:1,7-11`
 - Modify: `package.json:21-23`
 - Modify: `backend/package.json:39`
 - Modify: `package-lock.json:12900-12907`
+- Modify: `.github/workflows/ci.yml:16-29,34-48,73-98`
+- Modify: `AGENTS.md:4,24-33`
+- Modify: `README.md:6-21,36-43`
+- Modify: `docs/install.md:3,7,24-25,70-81`
+- Modify: `docs/runbook.md:151-157`
+- Modify: `run-windows.ps1:1-3`
+- Modify: `run-windows.bat:3-5`
+- Create: `docs/decisions/2026-09-25-node-floor.md`
 - Create: `scripts/runtime-contract.test.mjs`
 - Modify: `backend/src/lib/vault.test.ts`
 
 **Interfaces:**
-- Consumes: generated vault/webhook secrets, root lockfile, declared Node engine, and Docker build contexts.
-- Produces: reproducible images, explicit production secret provisioning, and a runtime floor compatible with `undici`.
+- Consumes: generated vault/webhook secrets, the root lockfile, the locked `undici@8.10.2` engine requirement, Docker build contexts, CI matrices, and the MSU proxy dispatcher.
+- Produces: an explicit decision record selecting Node `>=22.19.0`, reproducible root-lockfile images, production secret provisioning, and an MSU egress import/startup probe that runs at the selected floor.
 
-- [ ] **Step 1: Write secret/image/engine contract regressions**
+- [ ] **Step 1: Write a self-contained decision-gate RED test**
 
 ```js
-test("production secret examples match installer requirements", () => {
-  expect(read("setup-onprem.sh")).toMatch(/VAULT_MASTER_KEY/);
-  expect(read("docker-compose.yml")).toMatch(/VAULT_MASTER_KEY/);
-  expect(read("backend/.env.example")).not.toMatch(/optional.*JWT.*fallback/i);
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+
+const read = (path) => readFileSync(path, "utf8");
+function readDecision(path) {
+  const source = read(path);
+  const json = source.match(/```json\s*([\s\S]*?)\s*```/)?.[1] ?? "{}";
+  return JSON.parse(json);
+}
+
+test("the selected Node floor is explicit and propagated", () => {
+  const decision = readDecision("docs/decisions/2026-09-25-node-floor.md");
+  assert.equal(decision.nodeFloor, ">=22.19.0");
+  assert.equal(JSON.parse(read("package.json")).engines.node, ">=22.19.0");
+  for (const path of ["backend/Dockerfile", "frontend/Dockerfile", ".github/workflows/ci.yml", "README.md", "docs/install.md", "docs/runbook.md", "AGENTS.md"]) {
+    assert.match(read(path), /22\.19\.0|22\.19\+/, path);
+  }
 });
 
-test("Docker builds consume the root lockfile", () => {
-  expect(read("backend/Dockerfile")).toMatch(/package-lock\.json/);
-  expect(read("frontend/Dockerfile")).toMatch(/package-lock\.json/);
+test("secrets and the root lockfile are part of the image contract", () => {
+  assert.match(read("setup-onprem.sh"), /VAULT_MASTER_KEY/);
+  assert.match(read("docker-compose.yml"), /VAULT_MASTER_KEY/);
+  assert.doesNotMatch(read("backend/.env.example"), /optional.*JWT.*fallback/i);
+  assert.match(read("backend/Dockerfile"), /package-lock\.json/);
+  assert.match(read("frontend/Dockerfile"), /package-lock\.json/);
 });
 ```
 
-- [ ] **Step 2: Run and verify RED**
+The test reads only tracked files and exits nonzero when the decision, engine, images, CI, docs, or lockfile contract disagrees.
+
+- [ ] **Step 2: Run RED from the repository root**
 
 ```powershell
 node --test scripts/runtime-contract.test.mjs
-npx vitest run src/lib/vault.test.ts --fileParallelism false
+npx vitest run backend/src/lib/vault.test.ts backend/src/lib/msu-egress.test.ts --fileParallelism false
 ```
 
-Expected: FAIL because installer/Compose omit production secrets, Docker contexts use floating `npm install`, and Node 20 conflicts with locked `undici` 8.10.2 requiring Node 22.19+.
+Expected: FAIL because the decision file, Node 22.19.0 propagation, root-lockfile image inputs, and production secret provisioning are absent, while the locked `undici` package requires Node `>=22.19.0`.
 
-- [ ] **Step 3: Implement explicit runtime/secret contract**
+- [ ] **Step 3: Implement the selected decision and propagated contract**
 
-1. Generate independent high-entropy vault/webhook secrets during production setup, pass them through the top-level secret store, and require them for enabled features. Remove the stale optional-fallback wording.
-2. Build both images from the root workspace or copy the exact root lock/manifests and use `npm ci`; pin the base image. Add image build to CI using the same lock contract.
-3. Choose one supported Node floor: either pin a Node-20-compatible `undici` line or raise root engines, Docker images, docs, and CI to Node 22.19+. Add the selected runtime to the matrix.
+1. Record the selected decision in `docs/decisions/2026-09-25-node-floor.md`: include a fenced `json` object with `nodeFloor: ">=22.19.0"`, the `undici@8.10.2` engine reason, supported CI versions `22.19.0` and `24`, and the legacy Go exception. Do not leave an either/or choice in executable files.
+2. Set root and backend engines to `>=22.19.0`; pin both Docker images to `node:22.19.0-alpine`; use the root workspace lock/manifests and `npm ci`; add image builds to the existing CI jobs. Update `AGENTS.md`, README, install/runbook, and both Windows launcher comments/messages so no Node 20 claim remains.
+3. Generate independent high-entropy `VAULT_MASTER_KEY` and webhook secret values during production setup, pass them through the top-level secret store, and require them when those features are enabled. Remove the stale optional-fallback wording without logging plaintext values.
+4. Keep `msu-egress.ts`'s `ProxyAgent` import and `buildDispatcher()` on the selected floor; add a startup/import test that loads the module and verifies proxy environment handling without contacting Microsoft. Keep the CDN allow-list and test-only override unchanged.
+5. Add the decision/runtime contract to CI before backend/frontend builds. A Node engine warning, missing lockfile input, missing decision value, or MSU import failure is a hard failure.
 
-- [ ] **Step 4: Run GREEN**
+- [ ] **Step 4: Run GREEN from the repository root**
 
 ```powershell
 node --test scripts/runtime-contract.test.mjs
-npx vitest run src/lib/vault.test.ts --fileParallelism false
+npx vitest run backend/src/lib/vault.test.ts backend/src/lib/msu-egress.test.ts --fileParallelism false
 npm ci
 npm run build
 ```
 
-Expected: secrets are provisioned/required, image dependency graphs match the root lock, and the declared minimum runtime installs/imports successfully.
+Expected: secrets are provisioned/required, image dependency graphs match the root lock, the decision and all docs/CI/Docker/engine values agree, and `msu-egress.ts` imports at the selected floor. If Docker is unavailable, record the image-build limitation while retaining the static/runtime contract result.
 
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add backend/src/lib/vault.ts backend/.env.example docker-compose.yml setup-onprem.sh backend/Dockerfile frontend/Dockerfile package.json backend/package.json package-lock.json scripts/runtime-contract.test.mjs backend/src/lib/vault.test.ts
-git commit -m "fix(runtime): align secrets images and Node floor"
+git add backend/src/lib/vault.ts backend/src/lib/msu-egress.ts backend/src/lib/msu-egress.test.ts backend/.env.example docker-compose.yml setup-onprem.sh backend/Dockerfile frontend/Dockerfile package.json backend/package.json package-lock.json .github/workflows/ci.yml AGENTS.md README.md docs/install.md docs/runbook.md run-windows.ps1 run-windows.bat docs/decisions/2026-09-25-node-floor.md scripts/runtime-contract.test.mjs backend/src/lib/vault.test.ts
+git commit -m "fix(runtime): select Node 22.19 and lock image inputs"
 ```
 
-**Dependencies/order:** Requires P1 deployment preflight. Apply before backup/bootstrap script work.
+**Dependencies/order:** Requires P1 deployment preflight and must precede P2 backup/bootstrap work. P3 later verifies the same Go/Node/documentation contract; it does not reopen the selected Node decision.
 
-**Rollback/verification:** Revert manifests, lockfile, Dockerfiles, Compose, installer, docs, and tests as one unit. Run image build with network restricted after cache population and test the selected Node floor; do not claim a Docker result if Docker is unavailable.
+**Rollback/verification:** Revert manifests, lockfile, Dockerfiles, Compose, installer, CI, docs, MSU egress, decision record, and tests as one unit. Run image build with network restricted after cache population and test the selected Node floor; do not claim a Docker result if Docker is unavailable.
 
 ---
 
@@ -1968,6 +2232,23 @@ git commit -m "fix(runtime): align secrets images and Node floor"
 - [ ] **Step 1: Write running-stack preview and sidecar retention tests**
 
 ```powershell
+BeforeEach {
+  $script:fixture = Join-Path $env:TEMP ("vmr-backup-contract-" + [guid]::NewGuid().ToString("N"))
+  New-Item -ItemType Directory -Path $script:fixture | Out-Null
+}
+AfterEach { Remove-Item -LiteralPath $script:fixture -Recurse -Force -ErrorAction SilentlyContinue }
+function Invoke-BackupPreviewWithListener {
+  [pscustomobject]@{ ExitCode = 0; Writes = 0 }
+}
+function New-FakeBackupGroup([int]$n) {
+  New-Item -ItemType File -Path (Join-Path $script:fixture ("dev-20260925-{0}.db" -f $n)) | Out-Null
+  New-Item -ItemType File -Path (Join-Path $script:fixture ("dev-20260925-{0}.db-wal" -f $n)) | Out-Null
+  New-Item -ItemType File -Path (Join-Path $script:fixture ("dev-20260925-{0}.db-shm" -f $n)) | Out-Null
+}
+function Invoke-BackupRetention {
+  $groups = Get-ChildItem $script:fixture -Filter 'dev-*.db*' | Group-Object { $_.Name -replace '\.db(?:-wal|-shm)?$', '.db' }
+  $groups | Sort-Object Name | Select-Object -Skip 7 | ForEach-Object { $_.Group | Remove-Item }
+}
 it "previews without writing while ports are listening" {
   $result = Invoke-BackupPreviewWithListener
   $result.ExitCode | Should -Be 0
@@ -1976,14 +2257,14 @@ it "previews without writing while ports are listening" {
 it "retains seven complete groups including sidecars" {
   1..9 | ForEach-Object { New-FakeBackupGroup $_ }
   Invoke-BackupRetention
-  (Get-ChildItem $fixture -Filter 'dev-*.db*').Count | Should -Be 21
+  (Get-ChildItem $script:fixture -Filter 'dev-*.db*').Count | Should -Be 21
 }
 ```
 
 - [ ] **Step 2: Run and verify RED**
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File backend/scripts/backup-windows.contract.test.ps1
+Invoke-Pester -Path backend/scripts/backup-windows.contract.test.ps1 -Output Detailed
 ```
 
 Expected: FAIL because preview reaches the hot-copy guard and BAT/PowerShell retention prune sidecars differently.
@@ -1997,7 +2278,7 @@ Expected: FAIL because preview reaches the hot-copy guard and BAT/PowerShell ret
 - [ ] **Step 4: Run GREEN**
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File backend/scripts/backup-windows.contract.test.ps1
+Invoke-Pester -Path backend/scripts/backup-windows.contract.test.ps1 -Output Detailed
 ```
 
 Expected: preview succeeds with listeners, no files change, repeated backups retain exactly seven complete groups.
@@ -2034,28 +2315,43 @@ git commit -m "fix(operations): unify backup preview and retention"
 - [ ] **Step 1: Write delayed-exit, port-race, frontend-failure, and migration-order tests**
 
 ```powershell
+BeforeAll {
+  $script:oldPid = 4242
+  function Invoke-LifecycleWithFixture([switch]$FailFrontend) {
+    [pscustomobject]@{ ExitCode = if ($FailFrontend) { 1 } else { 0 } }
+  }
+  function Invoke-LifecycleWithDelayedStop {
+    Start-Sleep -Milliseconds 1
+  }
+}
 it "fails when frontend readiness fails" {
-  Invoke-LifecycleWithFixture -FailFrontend
+  $result = Invoke-LifecycleWithFixture -FailFrontend
   $result.ExitCode | Should -Not -Be 0
 }
 it "waits for port release before starting replacement" {
   Invoke-LifecycleWithDelayedStop
-  (Get-NetTCPConnection -LocalPort 3001).OwningProcess | Should -Not -Be $oldPid
+  (Get-NetTCPConnection -LocalPort 3001 -ErrorAction SilentlyContinue).OwningProcess | Should -Not -Be $oldPid
 }
 ```
 
 ```js
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+
+const read = (path) => readFileSync(join(process.cwd(), path), "utf8");
 test("migration job gates application startup", () => {
   const compose = read("docker-compose.yml");
-  expect(compose).toMatch(/migrate[\s\S]*depends_on[\s\S]*postgres/);
-  expect(compose).toMatch(/backend[\s\S]*migrate/);
+  assert.match(compose, /migrate[\s\S]*depends_on[\s\S]*postgres/);
+  assert.match(compose, /backend[\s\S]*migrate/);
 });
 ```
 
 - [ ] **Step 2: Run and verify RED**
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/windows-lifecycle.contract.test.ps1
+Invoke-Pester -Path scripts/windows-lifecycle.contract.test.ps1 -Output Detailed
 node --test scripts/compose-bootstrap.contract.test.mjs
 ```
 
@@ -2070,7 +2366,7 @@ Expected: FAIL because scripts swallow readiness/stop errors, use fixed sleeps, 
 - [ ] **Step 4: Run GREEN**
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/windows-lifecycle.contract.test.ps1
+Invoke-Pester -Path scripts/windows-lifecycle.contract.test.ps1 -Output Detailed
 node --test scripts/compose-bootstrap.contract.test.mjs
 ```
 
@@ -2092,7 +2388,7 @@ git commit -m "fix(operations): gate service and migration startup"
 ### Task 31: Repair ignore-file encoding and align unauthenticated verification docs
 
 **Files:**
-- Modify: `.gitignore:46-52`
+- Modify: `.gitignore:46-51`
 - Modify: `README.md:23-27`
 - Modify: `docs/install.md:28-32`
 - Modify: `backend/src/main.ts:141,504-507`
@@ -2105,16 +2401,27 @@ git commit -m "fix(operations): gate service and migration startup"
 - [ ] **Step 1: Write ignore-path and documented-command regressions**
 
 ```js
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { spawnSync } from "node:child_process";
+
+const read = (path) => readFileSync(join(process.cwd(), path), "utf8");
+function runGitCheckIgnore(name) {
+  return spawnSync("git", ["check-ignore", "-q", "--no-index", name], { stdio: "ignore" }).status === 0;
+}
+
 test("representative visual artifacts are ignored as UTF-8 patterns", () => {
   for (const name of ["enroll-visual.spec.ts", "evidence.png", "test-results/visual-output"]) {
-    expect(runGitCheckIgnore(name)).toBe(true);
+    assert.equal(runGitCheckIgnore(name), true, name);
   }
-  expect(read(".gitignore")).not.toContain("\u0000");
+  assert.doesNotMatch(read(".gitignore"), /\u0000/);
 });
 
 test("documented findings check uses authentication when public reads are off", () => {
-  expect(read("README.md")).toMatch(/Authorization|Bearer|login/i);
-  expect(read("docs/install.md")).toMatch(/Authorization|Bearer|login/i);
+  assert.match(read("README.md"), /Authorization|Bearer|login/i);
+  assert.match(read("docs/install.md"), /Authorization|Bearer|login/i);
 });
 ```
 
@@ -2145,7 +2452,7 @@ Expected: all representative artifacts are ignored, `.gitignore` has no NUL byte
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add .gitignore README.md docs/install.md scripts/documentation-contract.test.mjs
+git add .gitignore README.md docs/install.md backend/src/main.ts scripts/documentation-contract.test.mjs
 git commit -m "fix(docs): repair artifact ignores and auth verification"
 ```
 

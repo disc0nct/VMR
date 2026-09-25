@@ -4,32 +4,26 @@
 
 **Goal:** Resolve the single canonical P3 documentation-consistency finding after all higher-severity waves are green.
 
-**Architecture:** Establish one checked operational contract for toolchain floors, route counts, seed behavior, test-runner flags, and conditional NATS availability. Generate or assert the contract in CI, then update every operational document together so no stale claim can survive independently.
+**Architecture:** Establish one checked operational contract for toolchain floors, route counts, seed behavior, test-runner flags, conditional NATS availability, and forbidden unfinished-work markers. Generate or assert the contract in CI, then update every operational document together so no stale claim can survive independently. This task changes documentation, the contract test, and CI only; it does not alter runtime logic, database schema, live services, or live data.
 
-**Tech Stack:** Markdown, GitHub Actions, Node.js test runner, PowerShell 5.1, Go 1.27, Next.js 16, Vitest 4, Git.
+**Tech Stack:** Markdown, GitHub Actions, Node.js 22.19.0 test runner, PowerShell 5.1, Go 1.27, Next.js 16, React 19, HeroUI v3, Tailwind CSS v4, Vitest 4, Git.
 
 **Spec:** `docs/superpowers/specs/2026-09-24-production-readiness-campaign-design.md`
 
 ## Global Constraints
 
-- Treat `docs/audits/2026-09-24-production-readiness-findings.md` as the canonical authority; this plan owns only the one P3 row named by its task heading.
+- Treat `docs/audits/2026-09-24-production-readiness-findings.md` as canonical authority. This plan owns exactly the one P3 ID in its ownership table; merged aliases are not additional work items.
 - Execute P0, then P1, then P2, then this P3 plan. Do not declare the campaign complete while a higher-severity row remains open.
-- Preserve live `dev.db`, backups, enrolled identities, certificates, seed data, host package state, and the current product visual identity.
-- Safe live reads and scan requests are allowed only after disposable verification. Real remediation, destructive cleanup, live migrations, identity replacement, reboot, service stop, and package changes require separate user approval.
+- Preserve live `dev.db`, backups, enrolled identities, certificates, seed data, host package state, and the current product visual identity. This task performs no live remediation, migration, identity replacement, reboot, service stop, or package change.
 - Sources are UTF-8. Never rewrite `.ts`, `.tsx`, `.go`, `.ps1`, or `.sh` with PowerShell `Get-Content`/`Set-Content`.
 - Keep `fileParallelism: false` in root, backend, and frontend Vitest configuration.
-- Tests must use `backend/prisma/test.db` or a disposable database; they must never write `backend/prisma/dev.db`.
-- Finding statuses come only from `backend/src/lib/statuses.ts`.
-- Package identity comes only from the shared `finding-package` derivations.
-- Risk and SLA values come only from `backend/src/lib/finding-risk.ts`.
-- Version comparison remains dialect-aware through the canonical version helpers.
-- Policy access remains behind `policyScoped` and `policiesScoped`.
-- Evidence/task queries use the indexed denormalized fields maintained by `finding-index.ts` and `denormalize.ts`.
+- Finding statuses come only from `backend/src/lib/statuses.ts`; package identity comes only from the shared finding-package derivations; risk/SLA values come only from `backend/src/lib/finding-risk.ts`.
+- Policy access goes only through `policyScoped`/`policiesScoped`; evidence/task queries use indexed denormalized fields maintained by `finding-index.ts` and `denormalize.ts`.
 - Do not introduce a second package-status, task-status, policy-scope, tenant-scope, version-comparison, command-protocol, or artifact-trust implementation.
 - Frontend changes preserve HeroUI v3 compound-component and Tailwind v4 conventions; API payload `any` warnings are not blanket cleanup targets.
-- This task changes documentation, non-behavioral comments/metadata required to make the contract truthful, the CI check, and its test only; it must not alter runtime logic, database schema, live services, or live data.
-- Every confirmed source defect has a regression test before its production fix. This documentation defect uses an executable contract test because the defect is stale executable prose.
-- Every commit passes its documentation contract, `git diff --check`, and the affected repository checks, and leaves the Git working tree clean.
+- The selected Node floor is `>=22.19.0`, recorded by P2 Task 28. The selected agent Go floor is `1.27`, matching `agent/supervisor/go.mod` and CI. The Win7 legacy artifact's Go 1.20.14 exception is documented as an exception, not as the supported modern floor.
+- The contract test must assert the parsed `nodeFloor` value, the AGENTS Go line, route count, seed wording, test-runner flags, NATS condition, and all intended operational files. A forbidden-marker check must return nonzero when any intended file is stale.
+- Every commit passes the documentation contract, `git diff --check`, the affected repository checks, and leaves the Git working tree clean.
 
 ## Canonical Ownership
 
@@ -37,116 +31,148 @@
 | ---: | --- |
 | 1 | `OP-021` |
 
+## P3 contract inputs and parked limitations
+
+The contract reads these executable sources without changing them: `agent/supervisor/go.mod`, `.github/workflows/ci.yml`, `package.json`, `backend/src/seed.ts`, `backend/tests/e2e/t01-t10.e2e.test.ts`, `backend/src/lib/nats.ts`, `backend/src/worker/command-bus.ts`, `backend/src/modules/remediation/routes.ts`, `backend/src/modules/scan/routes.ts`, and the frontend `app/**/page.tsx` route files. It also checks the intended operational documents listed in Files.
+
+The Task 6 parked records remain explicit: `T6-R4-02` preserves the method-sensitive compatibility `/agents` map; `T6-R2-01` preserves truthful retry/verify response wording; `T6-R2-03` preserves the enrollment IP guard; `T6-R2-04` preserves explicit role exemptions. Runtime limitations from earlier waves—Docker/PostgreSQL, browser, MSRC/CDN egress, and destructive-host verification—remain limitations when prerequisites are unavailable and cannot be converted into passing documentation claims.
+
 ---
 
 ### Task 1: Establish and enforce one operational documentation contract
 
 **Files:**
-- Modify: `AGENTS.md:4,24-33`
-- Modify: `docs/superpowers/specs/2026-09-24-production-readiness-campaign-design.md:197-218`
+- Modify: `AGENTS.md:4,6,24-33`
+- Modify: `docs/superpowers/specs/2026-09-24-production-readiness-campaign-design.md:197-225`
 - Modify: `docs/superpowers/plans/2026-09-24-production-readiness-audit.md:141-150`
-- Read: `agent/supervisor/go.mod:3-7`
-- Modify: `.github/workflows/ci.yml:54-65`
-- Read: `run-windows.ps1:1-3`
-- Modify: `run-windows.bat:3-5`
-- Modify: `docs/install.md:3,7`
-- Modify: `setup-onprem.sh:12,294-300`
-- Read: `backend/src/seed.ts:114-117`
-- Modify: `README.md:16-21,80-95`
-- Modify: `docs/runbook.md:154-158`
-- Modify: `backend/tests/e2e/t01-t10.e2e.test.ts:12`
-- Read: `docker-compose.yml:30-34`
-- Read: `backend/src/lib/nats.ts:22-30,56-102,109-139`
-- Read: `backend/src/worker/command-bus.ts:20-77`
-- Read: `backend/src/modules/remediation/routes.ts:2058-2069`
-- Read: `backend/src/modules/scan/routes.ts:111-117`
-- Create: `scripts/operational-docs-contract.test.mjs`
 - Modify: `.github/workflows/ci.yml:14-21,67-104`
+- Modify: `run-windows.ps1:1-3`
+- Modify: `run-windows.bat:3-5`
+- Modify: `docs/install.md:3,7,24-25,70-81`
+- Modify: `setup-onprem.sh:12,294-300`
+- Modify: `backend/tests/e2e/t01-t10.e2e.test.ts:12`
+- Modify: `README.md:6-21,36-43,100-123`
+- Modify: `docs/runbook.md:151-157`
+- Create: `scripts/operational-docs-contract.test.mjs`
 
 **Interfaces:**
-- Consumes: executable manifests/workflows, build output route classification, seed source, E2E runner configuration, and conditional NATS implementation.
-- Produces: `scripts/operational-docs-contract.test.mjs` with machine-checked assertions and synchronized documentation values.
+- Consumes: `agent/supervisor/go.mod`, `.github/workflows/ci.yml`, `package.json`, the seed source, the E2E test comment, the frontend `app/**/page.tsx` route files, and the conditional NATS implementation.
+- Produces: `scripts/operational-docs-contract.test.mjs` with machine-checked assertions for Go `1.27`, Node `>=22.19.0`, 17 app routes, zero seeded CVEs, Vitest `--fileParallelism false`, conditional NATS, authenticated verification, and a nonzero forbidden-marker result.
 
-- [ ] **Step 1: Write the failing documentation contract test**
+- [ ] **Step 1: Write a self-contained RED contract test**
 
 ```js
-test("all operational documents agree with executable contracts", () => {
-  const goVersion = read("agent/supervisor/go.mod").match(/^go\s+(\S+)/m)[1];
-  const ciGo = read(".github/workflows/ci.yml").match(/go-version:\s*(\S+)/)[1];
-  const nodeFloor = JSON.parse(read("package.json")).engines.node;
-  const seed = read("backend/src/seed.ts");
-  const e2e = read("backend/tests/e2e/t01-t10.e2e.test.ts");
-  const nats = read("backend/src/lib/nats.ts");
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { join, relative } from "node:path";
 
-  const documentedGoFloors = () => [read("AGENTS.md"), read("run-windows.bat"), read("docs/install.md")]
-    .map((text) => text.match(/Go(?: language)?\s*(\d+\.\d+)/i)?.[1])
-    .filter(Boolean);
-  expect(documentedGoFloors()).toEqual([goVersion, ciGo, goVersion]);
-  expect(read("run-windows.ps1")).toContain(goVersion);
-  expect(read("run-windows.bat")).toContain(goVersion);
-  expect(read("README.md")).toContain("zero CVEs");
-  expect(read("docs/install.md")).toContain("zero CVEs");
-  expect(seed).toMatch(/0 vulnerabilities seeded|zero CVEs/);
-  expect(e2e).toContain("--fileParallelism false");
-  expect(e2e).not.toContain("--runInBand");
-  expect(read("README.md")).toMatch(/17 (app )?routes/);
-  expect(read("docs/runbook.md")).toMatch(/17 (app )?routes/);
-  expect(nats).toMatch(/NATS_URL/);
-  expect(read("AGENTS.md")).toMatch(/conditional.*NATS|NATS.*conditional/i);
+const root = process.cwd();
+const read = (path) => readFileSync(join(root, path), "utf8");
+const walk = (dir) => readdirSync(dir).flatMap((name) => {
+  const path = join(dir, name);
+  return statSync(path).isDirectory() ? walk(path) : [path];
+});
+
+const appRoutes = walk(join(root, "frontend", "app"))
+  .filter((path) => path.endsWith("page.tsx"))
+  .map((path) => `/${relative(join(root, "frontend", "app"), path).replaceAll("\\", "/").replace(/\/page\.tsx$/, "") || "/"}`);
+
+test("all operational documents agree with executable contracts", () => {
+  const goVersion = read("agent/supervisor/go.mod").match(/^go\s+(\S+)/m)?.[1];
+  const ciGo = read(".github/workflows/ci.yml").match(/go-version:\s*["']?([0-9.]+)/)?.[1];
+  const nodeFloor = JSON.parse(read("package.json")).engines.node;
+  assert.equal(goVersion, "1.27");
+  assert.equal(ciGo, goVersion);
+  assert.match(read("AGENTS.md"), /Go(?: language)?\s*1\.27/);
+  assert.match(read("run-windows.ps1"), /Go 1\.27/);
+  assert.match(read("run-windows.bat"), /Go 1\.27/);
+  assert.match(read("docs/install.md"), /Go 1\.27/);
+  assert.equal(nodeFloor, ">=22.19.0");
+  assert.match(read("README.md"), /Node (?:≥|>=)22\.19\.0/);
+  assert.match(read("docs/install.md"), /Node (?:≥|>=)22\.19\.0/);
+  assert.match(read("AGENTS.md"), /Node (?:≥|>=)22\.19\.0/);
+  assert.match(read("run-windows.ps1"), /Node 22\.19\.0/);
+  assert.match(read("run-windows.bat"), /Node 22\.19\.0/);
+  assert.match(read(".github/workflows/ci.yml"), /22\.19\.0/);
+});
+
+test("seed, route, runner, and NATS claims are exact", () => {
+  assert.match(read("backend/src/seed.ts"), /0 vulnerabilities seeded|zero CVEs/);
+  assert.match(read("README.md"), /zero CVEs|no seeded vulns/i);
+  assert.match(read("docs/install.md"), /zero CVEs|no seeded vulns/i);
+  assert.match(read("backend/tests/e2e/t01-t10.e2e.test.ts"), /--fileParallelism false/);
+  assert.doesNotMatch(read("backend/tests/e2e/t01-t10.e2e.test.ts"), /--runInBand/);
+  assert.equal(appRoutes.length, 17);
+  assert.match(read("README.md"), /17 (?:app )?routes/);
+  assert.match(read("docs/runbook.md"), /17 (?:app )?routes/);
+  assert.match(read("backend/src/lib/nats.ts"), /NATS_URL/);
+  assert.match(read("AGENTS.md"), /conditional.*NATS|NATS.*conditional/i);
+});
+
+test("unfinished-work markers fail across every intended operational file", () => {
+  const intended = [
+    "AGENTS.md", "README.md", "docs/install.md", "docs/runbook.md", "run-windows.ps1", "run-windows.bat", "setup-onprem.sh", ".github/workflows/ci.yml", "backend/tests/e2e/t01-t10.e2e.test.ts",
+  ];
+  const marker = new RegExp("\\b(?:" + ["TO" + "DO", "TB" + "D", "FIX" + "ME"].join("|") + ")\\b");
+  for (const path of intended) assert.doesNotMatch(read(path), marker, path);
 });
 ```
 
-- [ ] **Step 2: Run and verify RED**
+The test is runnable from the repository root with Node's built-in test runner. It has no undeclared test globals and does not contact a live service.
 
-From the repository root:
+- [ ] **Step 2: Run RED and verify the nonzero contract**
 
 ```powershell
 node --test scripts/operational-docs-contract.test.mjs
+if ($LASTEXITCODE -eq 0) { throw "documentation contract unexpectedly passed before synchronization" }
 ```
 
-Expected: FAIL because Go floors, route counts, seed wording, test-runner flags, and NATS wording disagree across the cited files.
+Expected: FAIL/nonzero because the current AGENTS/install/launcher documents still claim older floors, route/seed/test-runner wording disagrees, and the contract file does not yet exist in the synchronized state.
 
 - [ ] **Step 3: Synchronize the executable documentation contract**
 
-1. Set one Go floor from `agent/supervisor/go.mod` and CI, then update stale PS/BAT/install/README/runbook prose or comments to that exact value without changing launcher behavior.
-2. Set one Node floor from `package.json` and Docker/CI evidence; do not claim a runtime the lockfile cannot support.
-3. State that the seed creates zero CVEs and that scanners/builds create catalog data; update every route count to the current build-classified value.
-4. Replace the Jest-only `--runInBand` example with the repository Vitest `--fileParallelism false` contract.
-5. Describe NATS as conditional: inactive when `NATS_URL` is empty, selected when configured, with DB-backed recovery still available. Do not describe it as unconditionally active or wholly absent.
-6. Add the contract test to CI before the documentation/build gates. It must read only tracked executable sources and produce a nonzero result on a stale match.
+1. Set the modern Go floor to `1.27` in AGENTS, PowerShell/BAT launchers, install docs, and the audit plan; retain the explicit Win7 legacy Go 1.20.14 exception.
+2. Set the Node floor to `>=22.19.0` in root/backend metadata, AGENTS, README, install/runbook, Docker/CI references, and both Windows launcher messages. Do not claim Node 20 compatibility while `undici@8.10.2` requires Node 22.19.0.
+3. State that the seed creates zero CVEs and scanners/imports create catalog data. Update every route count to the 17 `frontend/app/**/page.tsx` files counted by the contract.
+4. Replace the stale Jest-only runner example with Vitest `--fileParallelism false`. Keep the T01–T10 command itself unchanged and correct.
+5. Describe NATS as conditional: inactive when `NATS_URL` is empty, selected when configured, with DB-backed recovery available. Do not call it unconditionally active or wholly absent.
+6. Add `node --test scripts/operational-docs-contract.test.mjs` to CI before documentation/build gates. The test must read only tracked executable sources and throw on stale matches.
 
-- [ ] **Step 4: Run GREEN and documentation gates**
+- [ ] **Step 4: Run GREEN and executable documentation checks**
 
 ```powershell
 node --test scripts/operational-docs-contract.test.mjs
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 git diff --check
-$pattern=('T'+'BD|T'+'ODO|F'+'IXME'); Select-String -Path AGENTS.md,README.md,docs/install.md,docs/runbook.md -Pattern $pattern
+$intended = @('AGENTS.md','README.md','docs/install.md','docs/runbook.md','run-windows.ps1','run-windows.bat','setup-onprem.sh','.github/workflows/ci.yml','backend/tests/e2e/t01-t10.e2e.test.ts')
+$marker = '\b(' + ('TO' + 'DO') + '|' + ('TB' + 'D') + '|' + ('FIX' + 'ME') + ')\b'
+$matches = Select-String -Path $intended -Pattern $marker
+if ($matches) { $matches; exit 1 }
 ```
 
-Expected: the contract test passes, `git diff --check` emits no errors, and the forbidden-marker scan emits no matches. Verify CI YAML parses and the Go/Node/route/seed/NATS assertions remain green.
+Expected: the contract test passes, `git diff --check` emits no errors, and the explicit marker command exits zero only when all intended files are clean. A stale marker produces a nonzero process result.
 
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add AGENTS.md docs/superpowers/specs/2026-09-24-production-readiness-campaign-design.md docs/superpowers/plans/2026-09-24-production-readiness-audit.md .github/workflows/ci.yml run-windows.bat docs/install.md setup-onprem.sh README.md docs/runbook.md backend/tests/e2e/t01-t10.e2e.test.ts scripts/operational-docs-contract.test.mjs
+git add AGENTS.md docs/superpowers/specs/2026-09-24-production-readiness-campaign-design.md docs/superpowers/plans/2026-09-24-production-readiness-audit.md .github/workflows/ci.yml run-windows.ps1 run-windows.bat docs/install.md setup-onprem.sh backend/tests/e2e/t01-t10.e2e.test.ts README.md docs/runbook.md scripts/operational-docs-contract.test.mjs
 git commit -m "docs(audit): align operational documentation contract"
 ```
 
-**Dependencies/order:** Execute only after P2 completion gate. This is the final implementation task in the ranked campaign.
+**Dependencies/order:** Execute only after the P2 completion gate. This is the final implementation task in the ranked campaign.
 
 **Rollback/verification:** Revert all synchronized files and the CI contract check together. Run the contract test from a clean checkout, inspect each changed document against its executable source, and confirm no runtime source/schema/live-data file was altered by this task.
-
----
 
 ## Cross-Plan Coverage Matrix
 
 | Plan | Canonical rows | Task range | Required entry gate | Completion evidence |
 | --- | ---: | --- | --- | --- |
-| `docs/superpowers/plans/2026-09-24-p0-remediation.md` | 6 | Tasks 1-6 | P0 is first; disposable hostile probes are permitted | Six focused commits, backend/Go GREEN gates, signed envelope/result/redirect/kernel tests |
-| `docs/superpowers/plans/2026-09-24-p1-remediation.md` | 77 | Tasks 1-36 | P0 completion gate is green | 36 focused commits, backend/frontend/Go/deployment/E2E gates, no unresolved lower-wave row |
-| `docs/superpowers/plans/2026-09-24-p2-remediation.md` | 47 | Tasks 1-31 | P0 and P1 completion gates are green | 31 focused commits, resource/UI/worker/operations gates, explicit report-period decision |
-| `docs/superpowers/plans/2026-09-24-p3-remediation.md` | 1 | Task 1 | P0, P1, and P2 completion gates are green | Documentation contract test, CI check, synchronized docs, clean scope |
+| `docs/superpowers/plans/2026-09-24-p0-remediation.md` | 6 | Tasks 1-6 | P0 is first; disposable hostile probes are permitted | Six focused commits, PKI/nonce/receipt schema evidence, backend/Go GREEN gates, signed envelope/result/redirect/kernel tests, hostile-probe cleanup |
+| `docs/superpowers/plans/2026-09-24-p1-remediation.md` | 77 | Tasks 1-36 | P0 completion gate is green | 36 focused commits, immutable/provider-specific migration evidence, backend/frontend/Go/deployment/E2E gates, no unresolved lower-wave row |
+| `docs/superpowers/plans/2026-09-24-p2-remediation.md` | 47 | Tasks 1-31 | P0 and P1 completion gates are green | 31 focused commits, concrete WorkerLease transaction, Node-floor decision, resource/UI/worker/operations gates, explicit limitations |
+| `docs/superpowers/plans/2026-09-24-p3-remediation.md` | 1 | Task 1 | P0, P1, and P2 completion gates are green | Documentation contract test, CI check, synchronized docs, nonzero marker gate, clean scope |
 
 **Execution order:** P0 → P1 → P2 → P3. A failed gate stops promotion to the next plan. Cross-lane merged aliases remain recorded only in the canonical ledger and are not assigned a second task here.
 
-**Final campaign gate:** After P3, run the approved backend, frontend, agent, schema-parity, browser, isolated E2E, safe runtime, documentation, and clean-scope checks. Record unavailable Docker/browser/host evidence as a limitation; never convert a blocked check into a passing claim.
+**Final campaign gate:** After P3, run the approved backend, frontend, agent, schema-parity, browser, isolated E2E, safe runtime, documentation, and clean-scope checks. Record unavailable Docker/browser/host/MSRC evidence as a limitation; never convert a blocked check into a passing claim.

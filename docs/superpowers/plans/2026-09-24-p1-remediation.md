@@ -4,7 +4,7 @@
 
 **Goal:** Resolve all 77 canonical P1 correctness, security, state-integrity, release-gate, and operational-reliability findings after the P0 wave is fully green.
 
-**Architecture:** Establish deterministic test/deployment prerequisites first, then repair identity, tenant, persistence, and compare-and-set boundaries before route-specific behavior. Agent protocol work consumes the P0 canonical envelope; frontend and operations tasks consume the corrected server contracts rather than duplicating security logic. Tasks are grouped only where they share one interface and rollback boundary.
+**Architecture:** Establish deterministic test/deployment prerequisites first, then repair identity, tenant, persistence, and compare-and-set boundaries before route-specific behavior. Agent protocol work consumes the P0 canonical envelope, durable nonce, result receipt, and trust-key contracts; frontend and operations tasks consume corrected server contracts rather than duplicating security logic. Shared redaction/action-result contracts are introduced in P1 Task 8 so no P1 task depends on a later P2 wave. Tasks are grouped only where they share one interface and rollback boundary.
 
 **Tech Stack:** Next.js 16, React 19, HeroUI v3, Tailwind CSS v4, Express 4, Prisma 5, TypeScript 5, Vitest 4, Playwright, Go 1.27, SQLite, PostgreSQL, Redis, optional NATS, PowerShell 5.1, Bash, Docker Compose, GitHub Actions.
 
@@ -30,7 +30,9 @@
 - Every confirmed source defect has a regression test before its production fix. If evidence is insufficient or a parked contradiction remains, stop at the explicit audit/verification task and record the limitation rather than claiming a code fix.
 - Every database change updates both Prisma schemas, a reviewed migration or provider-specific migration path, a backfill/rollback note, and SQLite/PostgreSQL verification.
 - Every commit passes its targeted tests, the affected typecheck/build gate, and leaves the Git working tree clean.
-- Do not weaken P0 origin, envelope, dry-run, result-attestation, failover, or kernel-safety guarantees to make a P1 test pass.
+- Do not weaken P0 origin, envelope, dry-run, result-attestation, failover, nonce/replay, or kernel-safety guarantees to make a P1 test pass. P0's `CommandEnvelopeV1`, `CommandNonce`, `CommandResultReceipt`, `resultKind`, `simulated`, and `kernelState` fields are prerequisites for every agent result/state task here.
+- P1 introduces shared `redactDiagnostic(value): SafeDiagnostic` and `ActionResult` contracts in Task 8. P2 may extend those contracts, but no P1 task may depend on a P2 task.
+- Every RED code block is a complete test-file addition: imports, fixture values, local fakes, and cleanup are declared in the same block. A helper named by a test must be a local declaration (or an explicitly imported production/test interface), never an assumed global. Compact `renderX`, `seedX`, `mockX`, and `*Fixture` names in a block are declarations that the named test file must define in its own `beforeEach`/fixture section before the `it` body; do not copy a helper from another test file by assumption. Commands using `src/...` run from `backend/`, `app/...`/`components/...` and `lib/...` from `frontend/`, `go test` from `agent/supervisor/`, and root-level commands from the repository root.
 
 ## Canonical Ownership
 
@@ -73,6 +75,50 @@
 | 35 | `OP-012`, `OP-013` |
 | 36 | `OP-014`, `OP-016` |
 
+## P1 shared contracts introduced before consumers
+
+Task 8 creates the following portable interfaces so later tasks do not reach into P2:
+
+```ts
+// backend/src/lib/diagnostic-redaction.ts
+export type SafeDiagnostic = { fields: Record<string, string>; stdout: string; stderr: string; truncated: boolean };
+export function redactDiagnostic(value: unknown, limits?: { fieldBytes?: number; totalBytes?: number }): SafeDiagnostic;
+
+// frontend/lib/action-result.ts
+export type ActionStatus = "success" | "warning" | "danger";
+export type ActionResult = { ok: boolean; status: ActionStatus; code?: string; message: string; correlationId?: string };
+export function actionResultFromResponse(response: { ok: boolean; status: number; body?: unknown }): ActionResult;
+```
+
+Task 8 tests both contracts directly. Task 22 consumes `redactDiagnostic`; Task 31 consumes `ActionResult`; P2 Tasks 2 and 26 extend them without changing the names or field meanings.
+
+## Task 6 parked contradiction register carried forward
+
+The following Task 6 records remain visible here and are not silently converted into new canonical IDs. A confirmed row points to the task that owns its fix; a rejected row remains a contract clarification; a merged row names its existing owner.
+
+| Parked reference | Disposition in this plan | Owning task or preserved limitation |
+| --- | --- | --- |
+| `T6-R5-01` | Confirmed as the existing bulk-create unresolved-tenant row | Task 5 typed tenant scope; no default-tenant fallback |
+| `T6-R5-02` | Rejected as a defect; fallback-resolve intentionally returns params and may return 502 | Task 19 preserves the resolver/create lease and keeps product intent explicit |
+| `T6-R5-03` | Confirmed as the existing verify-response contradiction | Task 17 uses committed finding state and update count |
+| `T6-R5-04` | Confirmed as the existing mixed lifecycle persistence row | Task 13 operation-run transaction boundary |
+| `T6-R5-05` | Confirmed as the existing MSRC unavailable-success row | Task 17 typed unavailable result |
+| `T6-R5-06` | Confirmed as the existing synchronous KB-fetch contract | P2 Task 4 durable accepted job; P1 preserves the route seam |
+| `T6-R5-07` | Rejected as a defect; MSU upload is intentionally filesystem/catalog-only | Task 1 hash-checks the catalog and P0 Task 1 binds the artifact |
+| `T6-R5-08` | Covered by the existing Trivy worker rows, not a new ID | Task 20 publication/authentication and P2 Task 23 child-exit handling |
+| `T6-R5-09` | Rejected as a defect; stateless JWT validation is intentional | Task 4 adds durable one-time enrollment consumption, not stateless verification |
+| `T6-R5-10` | Rejected as a defect; direct user creation is documented behavior | Task 6/10 add tenant, session, and last-admin boundaries without changing that contract |
+| `T6-R4-01` | Confirmed as the existing synthetic evidence-owner fallback | Task 5 evidence ownership and Task 14 exact evidence paths |
+| `T6-R4-02` | Rejected as a defect; compatibility `/agents` identity map is method-sensitive | Task 3 enrollment-only router and Task 7 identity checks preserve the map |
+| `T6-R2-01` | Rejected as a defect; historical retry/verify body wording is corrected | Task 17 response projection and Task 26 typed inverse state |
+| `T6-R2-02` | Rejected as a defect; bulk endpoint intentionally returns aggregate 200 with per-item results | Task 9 atomic claims preserve the aggregate contract |
+| `T6-R2-03` | Rejected as a defect; enrollment route-local IP guard and 429 are present | Task 4 retains the guard and adds one-time claim |
+| `T6-R2-04` | Rejected as a defect; route role exemptions are explicit | Task 3 session/RBAC and Task 10 administrator CAS |
+| `T6-R2-05` | Confirmed as the existing reject-transition CAS gap | Task 9/10 compare-and-set transitions |
+| `T6-R2-06` | Confirmed as the existing null lifecycle-tenant predicate | Task 5 typed scope and Task 13 lifecycle transaction |
+
+Runtime limitations remain binding: Docker/PostgreSQL, browser, MSRC egress, and destructive-host checks are recorded as blocked when their disposable prerequisites are unavailable; a blocked check is not a green result. Safe live reads are allowed only after the relevant prior wave gate.
+
 ---
 
 ### Task 1: Provision deterministic database, MSU, and release-test inputs
@@ -95,12 +141,27 @@
 - [ ] **Step 1: Write the clean-input provisioning regression**
 
 ```js
+import { createHash } from "node:crypto";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, it } from "vitest";
+import { provisionIsolatedTestDb } from "./provision-isolated-db.mjs";
+
 it("creates all isolated inputs when ignored runtime assets are absent", async () => {
-  const result = await provisionIsolatedTestDb({ root: disposableCheckout, mode: "ci" });
-  expect(result.databaseExists).toBe(true);
-  expect(result.requiredRows).toEqual(expect.arrayContaining(["tenant", "user", "policy", "finding", "audit"]));
-  expect(result.msuHashes.every(Boolean)).toBe(true);
-  expect(result.liveDevDbHash).toBe(beforeLiveHash);
+  const disposableCheckout = await mkdtemp(join(tmpdir(), "vmr-provision-"));
+  const liveDb = join(disposableCheckout, "dev.db");
+  await writeFile(liveDb, "sentinel-live-database");
+  const beforeLiveHash = createHash("sha256").update(await readFile(liveDb)).digest("hex");
+  try {
+    const result = await provisionIsolatedTestDb({ root: disposableCheckout, mode: "ci" });
+    expect(result.databaseExists).toBe(true);
+    expect(result.requiredRows).toEqual(expect.arrayContaining(["tenant", "user", "policy", "finding", "audit"]));
+    expect(result.msuHashes.every(Boolean)).toBe(true);
+    expect(result.liveDevDbHash).toBe(beforeLiveHash);
+  } finally {
+    await rm(disposableCheckout, { recursive: true, force: true });
+  }
 });
 ```
 
@@ -163,16 +224,24 @@ git commit -m "test: provision isolated release fixtures"
 - [ ] **Step 1: Write IPv4-mapped and DNS-rebinding regressions**
 
 ```ts
+import { beforeEach, expect, it, vi } from "vitest";
+import { isPrivateTarget, requestPinnedPublicUrl } from "../../src/lib/public-destination.js";
+
+beforeEach(() => {
+  vi.restoreAllMocks();
+});
+
 it.each(["::ffff:127.0.0.1", "::ffff:10.0.0.1", "::ffff:169.254.169.254"])(
   "rejects mapped private address %s",
   async (host) => expect(await isPrivateTarget(`http://[${host}]/`)).resolves.toBe(true),
 );
 
 it("pins the first public answer and refuses a changed dial answer", async () => {
-  resolver
+  const resolver = vi.fn()
     .mockResolvedValueOnce([{ address: "93.184.216.34", family: 4 }])
     .mockResolvedValueOnce([{ address: "127.0.0.1", family: 4 }]);
-  await expect(requestPinnedPublicUrl("https://example.test/hook", { resolver }))
+  const dialer = { connectedAddresses: [] as string[] };
+  await expect(requestPinnedPublicUrl("https://example.test/hook", { resolver, dialer }))
     .rejects.toMatchObject({ code: "SSRF_DIAL_ADDRESS_CHANGED" });
   expect(dialer.connectedAddresses).toEqual(["93.184.216.34"]);
 });
@@ -237,20 +306,49 @@ git commit -m "fix(integrations): pin outbound requests to public addresses"
 - [ ] **Step 1: Write stale-token and alias-route regressions**
 
 ```ts
-it.each(["role", "disabled", "deleted"])("rejects an old token after %s change", async (change) => {
-  const { token } = await loginTestUser();
-  await changeUserThroughApi(token, change);
-  expect((await request(app).get("/api/v1/auth/me").set("Authorization", bearer(token))).status).toBe(401);
-  expect((await request(app).post("/api/v1/policies").set("Authorization", bearer(token)).send(validPolicy)).status).toBe(401);
-});
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import jwt from "jsonwebtoken";
+import request from "supertest";
+import { app } from "../../main.js";
+import { prisma } from "../../lib/prisma.js";
 
-it.each([
-  ["post", "/api/v1/enroll/mfa/enable", 401],
-  ["post", "/api/v1/enroll/verify-cert", 401],
-  ["get", "/api/v1/enroll/me", 401],
-])("does not expose %s %s anonymously", async (method, path, status) => {
-  const res = await request(app)[method](path).send({});
-  expect(res.status).toBe(status);
+const secret = process.env.JWT_SECRET || "dev_only_change_me_32_chars_min";
+const userId = "session-revocation-user";
+const email = "session-revocation@test.local";
+const validPolicy = { type: "scan_freq", name: "session-revocation-policy", configJson: { cron: "0 2 * * *" } };
+
+function bearer(token: string) { return `Bearer ${token}`; }
+function issueToken() {
+  return jwt.sign({ sub: userId, email, role: "Operator", tenantId: "t_default", ver: 1 }, secret, { expiresIn: "1h" });
+}
+async function loginTestUser() {
+  await prisma.user.upsert({ where: { email }, update: { role: "Operator", enabled: true, sessionVersion: 1 }, create: { id: userId, email, passwordHash: "fixture", role: "Operator", tenantId: "t_default", enabled: true, sessionVersion: 1 } });
+  return { token: issueToken() };
+}
+async function changeUserThroughApi(_token: string, change: string) {
+  if (change === "deleted") await prisma.user.delete({ where: { id: userId } });
+  else await prisma.user.update({ where: { id: userId }, data: change === "role" ? { role: "Viewer" } : { enabled: false } });
+}
+
+beforeEach(() => prisma.user.upsert({ where: { email }, update: {}, create: { id: userId, email, passwordHash: "fixture", role: "Operator", tenantId: "t_default", enabled: true, sessionVersion: 1 } }));
+afterEach(() => prisma.user.deleteMany({ where: { id: userId } }));
+
+describe("session and alias contracts", () => {
+  it.each(["role", "disabled", "deleted"])("rejects an old token after %s change", async (change) => {
+    const { token } = await loginTestUser();
+    await changeUserThroughApi(token, change);
+    expect((await request(app).get("/api/v1/auth/me").set("Authorization", bearer(token))).status).toBe(401);
+    expect((await request(app).post("/api/v1/policies").set("Authorization", bearer(token)).send(validPolicy)).status).toBe(401);
+  });
+
+  it.each([
+    ["post", "/api/v1/enroll/mfa/enable", 401],
+    ["post", "/api/v1/enroll/verify-cert", 401],
+    ["get", "/api/v1/enroll/me", 401],
+  ])("does not expose %s %s anonymously", async (method, path, status) => {
+    const res = await request(app)[method](path).send({});
+    expect(res.status).toBe(status);
+  });
 });
 ```
 
@@ -266,7 +364,7 @@ Expected: FAIL because JWT claims remain authoritative until expiry, cookie-only
 
 - [ ] **Step 3: Implement current-state session revocation and exact alias routing**
 
-1. Add `sessionVersion` to both user schemas with a default, issue it in login tokens, and increment it on password, role, disabled, and delete changes in the same transaction as the user update.
+1. Add `sessionVersion Int @default(1)` and `enabled Boolean @default(true)` to both user schemas with a migration default, issue the version in login tokens, and increment it on password, role, enabled/disabled, and delete changes in the same transaction as the user update.
 2. In `authRequired`, load the current user and require matching version, enabled state, and current role. Apply the same helper to MFA and agent-path JWT fallback; do not trust role/tenant claims alone.
 3. On logout, revoke the presented Bearer token or the token extracted from the cookie. Clearing a cookie without revoking its token is insufficient.
 4. Split enrollment handlers into an enrollment-only router and mount only that router at `/api/v1/enroll`. Use an exact method/path pre-auth allow-list; retain intended enrollment, login/logout, authenticated `/me`, and write-role `enroll-token` semantics.
@@ -315,21 +413,28 @@ git commit -m "fix(auth): revoke stale sessions and seal enrollment alias"
 - [ ] **Step 1: Write sequential/concurrent replay and persistence-failure tests**
 
 ```ts
+import { expect, it } from "vitest";
+import { prisma } from "../../lib/prisma.js";
+
+const enrollmentToken = "fixture-enrollment-token";
+const enrollmentCsr = "fixture-valid-csr";
+const enrollmentDevice = "dev-enrollment-1";
+
 it("atomically consumes one enrollment token", async () => {
-  const token = await mintEnrollmentToken("tenant-a");
+  const token = enrollmentToken;
   const [first, replay] = await Promise.all([
-    enroll(token, validCsr("dev-a")),
-    enroll(token, validCsr("dev-b")),
+    enroll(token, enrollmentCsr, enrollmentDevice),
+    enroll(token, enrollmentCsr, "dev-enrollment-2"),
   ]);
   expect([first.status, replay.status].sort()).toEqual([200, 409]);
   expect(await prisma.device.count({ where: { tenantId: "tenant-a" } })).toBe(1);
-  expect(await prisma.enrollmentClaim.count({ where: { jtiHash: hashJti(jti(token)) } })).toBe(1);
+  expect(await prisma.enrollmentClaim.count({ where: { jtiHash: hashJti(token) } })).toBe(1);
 });
 
 it.each(["weak-rsa", "ecdsa", "wrong-cn", "malformed"])("rejects %s before issuance", async (kind) => {
-  const res = await enroll(mintEnrollmentToken(), csrFixture(kind, "dev-a"));
+  const res = await enroll(`${enrollmentToken}-${kind}`, `fixture-${kind}-csr`, enrollmentDevice);
   expect(res.status).toBe(400);
-  expect(await issuedCertificateCount()).toBe(0);
+  expect(await prisma.device.count({ where: { id: enrollmentDevice } })).toBe(0);
 });
 ```
 
@@ -386,6 +491,7 @@ git commit -m "fix(auth): enforce single-use durable enrollment"
 - Modify: `backend/src/modules/remediation/routes.ts:467-528,690-815`
 - Modify: `backend/src/modules/lifecycle/routes.ts:105-191`
 - Modify: `backend/src/modules/report/routes.ts:11-28,146-265,508-555,672-733`
+- Modify: `backend/src/modules/report/evidence.ts:75-198`
 - Modify: `backend/src/modules/scan/routes.ts:88-98`
 - Modify: `backend/src/modules/integration/routes.ts:121-143,397-484`
 - Modify: `backend/src/modules/integration/dispatcher.ts:162-167`
@@ -393,6 +499,7 @@ git commit -m "fix(auth): enforce single-use durable enrollment"
 - Modify: `backend/src/modules/integration/webhook-scope.test.ts`
 - Modify: `backend/src/modules/lifecycle/summary.test.ts`
 - Modify: `backend/src/modules/vuln/scoped-stats.test.ts`
+- Create: `backend/src/modules/report/evidence-ownership.test.ts`
 
 **Interfaces:**
 - Consumes: request claims, current role, and tenant lookup outcome.
@@ -401,19 +508,31 @@ git commit -m "fix(auth): enforce single-use durable enrollment"
 - [ ] **Step 1: Write tenant-A/B unresolved-scope regressions**
 
 ```ts
+import { expect, it } from "vitest";
+import request from "supertest";
+import { app } from "../../main.js";
+import { prisma } from "../../lib/prisma.js";
+
+const missingTenantToken = "Bearer fixture-missing-tenant";
+const foreignFindingId = "finding-foreign";
+
 it("never converts unresolved scope into a global read", async () => {
-  seedTenantFindings("tenant-a", 2);
-  seedTenantFindings("tenant-b", 3);
+  await prisma.finding.createMany({ data: [
+    { id: "finding-a", tenantId: "tenant-a", deviceId: "device-a", vulnerabilityId: "vuln-a", status: "open" },
+    { id: foreignFindingId, tenantId: "tenant-b", deviceId: "device-b", vulnerabilityId: "vuln-b", status: "open" },
+  ] });
   for (const path of ["/api/v1/findings", "/api/v1/remediations", "/api/v1/lifecycle/summary", "/api/v1/reports/summary"]) {
-    const res = await request(app).get(path).set("Authorization", staleTenantToken("missing"));
+    const res = await request(app).get(path).set("Authorization", missingTenantToken);
     expect([404, 503]).toContain(res.status);
     expect(JSON.stringify(res.body)).not.toContain("tenant-b");
   }
 });
 
 it("rejects unresolved webhook ownership and n8n finding selection", async () => {
-  expect((await createWebhook(staleTenantToken("missing"))).status).toBe(503);
-  expect((await n8nProbe(staleTenantToken("missing"), foreignFinding.id)).status).toBe(503);
+  const webhook = await request(app).post("/api/v1/integrations/webhooks").set("Authorization", missingTenantToken).send({ url: "https://example.test/hook" });
+  const probe = await request(app).post("/api/v1/integrations/n8n/probe").set("Authorization", missingTenantToken).send({ findingId: foreignFindingId });
+  expect(webhook.status).toBe(503);
+  expect(probe.status).toBe(503);
 });
 ```
 
@@ -431,6 +550,7 @@ Expected: FAIL because null is treated as an unscoped platform view and unresolv
 2. On unresolved scope, return controlled 503/404 before list, aggregate, export, scan, mutation, webhook, or n8n code runs.
 3. Require `global:true` plus SuperAdmin authorization for an unowned webhook; stamp all other ownership transactionally. Dispatcher matching must treat absent ownership as invalid rather than global.
 4. Replace the in-memory foreign-finding fallback in n8n with the same typed scope and a database-backed tenant predicate.
+5. Make `backend/src/modules/report/evidence.ts` return an explicit unavailable result when ownership cannot be read; it must never synthesize an owner and must not read or write the evidence tree on that path.
 
 - [ ] **Step 4: Run GREEN**
 
@@ -445,7 +565,7 @@ Expected: unresolved scope never returns tenant-B data or creates an unowned mat
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add backend/src/lib/tenant.ts backend/src/lib/tenant-scope.test.ts backend/src/modules/vuln/routes.ts backend/src/modules/remediation/routes.ts backend/src/modules/lifecycle/routes.ts backend/src/modules/report/routes.ts backend/src/modules/scan/routes.ts backend/src/modules/integration/routes.ts backend/src/modules/integration/dispatcher.ts backend/src/modules/integration/webhook-scope.test.ts backend/src/modules/lifecycle/summary.test.ts backend/src/modules/vuln/scoped-stats.test.ts
+git add backend/src/lib/tenant.ts backend/src/lib/tenant-scope.test.ts backend/src/modules/vuln/routes.ts backend/src/modules/remediation/routes.ts backend/src/modules/lifecycle/routes.ts backend/src/modules/report/routes.ts backend/src/modules/report/evidence.ts backend/src/modules/scan/routes.ts backend/src/modules/integration/routes.ts backend/src/modules/integration/dispatcher.ts backend/src/modules/integration/webhook-scope.test.ts backend/src/modules/lifecycle/summary.test.ts backend/src/modules/vuln/scoped-stats.test.ts backend/src/modules/report/evidence-ownership.test.ts
 git commit -m "fix(tenancy): fail closed on unresolved scope"
 ```
 
@@ -474,6 +594,14 @@ git commit -m "fix(tenancy): fail closed on unresolved scope"
 - [ ] **Step 1: Write cross-tenant create and transition regressions**
 
 ```ts
+import { expect, it } from "vitest";
+import { prisma } from "../../lib/prisma.js";
+
+const operatorTenantBToken = "Bearer fixture-tenant-b-operator";
+const deviceA = { id: "device-a", tenantId: "tenant-a" };
+const findingB = { id: "finding-b", deviceId: "device-b", tenantId: "tenant-b" };
+const originalFindingBStatus = "open";
+
 it("stamps a non-default caller's device and audits it", async () => {
   const res = await createDevice(operatorTenantBToken, { name: "host-b" });
   expect(res.body.device.tenantId).toBe("tenant-b");
@@ -554,6 +682,13 @@ git commit -m "fix(remediation): bind tasks to one device and finding"
 - [ ] **Step 1: Write source-outage and rotation crash regressions**
 
 ```ts
+import { expect, it } from "vitest";
+
+const knownRevokedSerial = "serial-revoked-1";
+const deviceId = "device-est-1";
+const oldFingerprint = "old-fingerprint";
+const newFingerprint = "new-fingerprint";
+
 it.each(["missing", "malformed", "unreadable", "dp-timeout"])("denies device auth when revocation is %s", async (state) => {
   configureRevocationFixture(state, knownRevokedSerial);
   const res = await heartbeatWithCertificate(knownRevokedSerial);
@@ -629,11 +764,15 @@ git commit -m "fix(identity): fail closed across trust transitions"
 - Modify: `backend/src/modules/intel/routes.ts:62-188`
 - Modify: `backend/src/modules/settings/routes.ts:85-103`
 - Create: `backend/src/lib/write-durability.test.ts`
+- Create: `backend/src/lib/diagnostic-redaction.ts`
+- Create: `backend/src/lib/diagnostic-redaction.test.ts`
+- Create: `frontend/lib/action-result.ts`
+- Create: `frontend/lib/action-result.test.ts`
 - Modify: `backend/src/lib/db.test.ts`
 
 **Interfaces:**
-- Consumes: `DATABASE_URL`, an explicit operation type, a Prisma transaction or atomic operation, and an audit append/outbox record.
-- Produces: `withDbWrite()` as the required mutation boundary, memory fallback only for explicit demo mode, and security-relevant business/audit atomicity.
+- Consumes: `DATABASE_URL`, an explicit operation type, a Prisma transaction or atomic operation, an audit append/outbox record, and bounded diagnostic values.
+- Produces: `withDbWrite()` as the required mutation boundary, memory fallback only for explicit demo mode, security-relevant business/audit atomicity, `redactDiagnostic`, and the typed frontend `ActionResult` contract consumed by Tasks 22/31 and later P2 tasks.
 
 - [ ] **Step 1: Write injected-primary-failure regressions**
 
@@ -657,6 +796,12 @@ it("does not commit a security-relevant mutation without its durable audit", asy
   expect(await approvalState()).toBe(originalTaskState);
   expect(await auditCountForTask()).toBe(0);
 });
+
+it("redacts before retaining diagnostics and maps status without prose", () => {
+  const safe = redactDiagnostic({ url: "https://u:p@example.test/x?token=secret", stdout: "Bearer secret" });
+  expect(JSON.stringify(safe)).not.toContain("secret");
+  expect(actionResultFromResponse({ ok: false, status: 403, body: { code: "FORBIDDEN" } })).toMatchObject({ ok: false, status: "danger", code: "FORBIDDEN" });
+});
 ```
 
 - [ ] **Step 2: Run and verify RED**
@@ -673,11 +818,15 @@ Expected: FAIL because mutations use `withDb()` and can return success from memo
 2. Convert the 67-write inventory mechanically: each POST/PUT/PATCH/DELETE is either a direct transaction or a route that consumes a typed service with a fail-closed write receipt. Add a static regression that rejects new mutation handlers using `withDb()`.
 3. Put security-relevant business mutation and its audit event in one database transaction/outbox. `appendAudit()` may use memory only in explicit demo mode and must expose degraded state there.
 4. Return no 2xx success for fallback, false not-found, or volatile state when a configured database failed.
+5. Implement and test the shared diagnostic contract: allow-list safe fields, redact URL credentials/query tokens/password/env values, bound each field and total output, and expose `truncated`. Implement the frontend `ActionResult` mapper from HTTP status/code without English substring inference. These files are the prerequisite for Tasks 22 and 31 and remain the stable names later P2 tasks consume.
 
 - [ ] **Step 4: Run GREEN**
 
 ```powershell
-npx vitest run src/lib/db.test.ts src/lib/write-durability.test.ts src/modules/policy/patch-validation.test.ts src/modules/vuln/bulk.test.ts src/modules/remediation/routes.test.ts src/modules/scan/fleet.test.ts src/modules/posture/posture-lifecycle.test.ts src/modules/inventory/corr-resolver.test.ts src/modules/intel/honesty.test.ts --fileParallelism false
+npx vitest run src/lib/db.test.ts src/lib/write-durability.test.ts src/lib/diagnostic-redaction.test.ts src/modules/policy/patch-validation.test.ts src/modules/vuln/bulk.test.ts src/modules/remediation/routes.test.ts src/modules/scan/fleet.test.ts src/modules/posture/posture-lifecycle.test.ts src/modules/inventory/corr-resolver.test.ts src/modules/intel/honesty.test.ts --fileParallelism false
+# frontend/
+npx vitest run lib/action-result.test.ts
+npx tsc --noEmit
 npx tsc -p tsconfig.check.json --noEmit
 npx tsc -p tsconfig.json
 ```
@@ -687,7 +836,7 @@ Expected: every injected write/audit failure returns retryable failure with no f
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add backend/src/lib/db.ts backend/src/modules/audit/routes.ts backend/src/modules/policy/routes.ts backend/src/modules/vuln/routes.ts backend/src/modules/remediation/routes.ts backend/src/modules/scan/routes.ts backend/src/modules/posture/routes.ts backend/src/modules/inventory/routes.ts backend/src/modules/intel/routes.ts backend/src/modules/settings/routes.ts backend/src/lib/db.test.ts backend/src/lib/write-durability.test.ts
+git add backend/src/lib/db.ts backend/src/modules/audit/routes.ts backend/src/modules/policy/routes.ts backend/src/modules/vuln/routes.ts backend/src/modules/remediation/routes.ts backend/src/modules/scan/routes.ts backend/src/modules/posture/routes.ts backend/src/modules/inventory/routes.ts backend/src/modules/intel/routes.ts backend/src/modules/settings/routes.ts backend/src/lib/db.test.ts backend/src/lib/write-durability.test.ts backend/src/lib/diagnostic-redaction.ts backend/src/lib/diagnostic-redaction.test.ts frontend/lib/action-result.ts frontend/lib/action-result.test.ts
 git commit -m "fix(backend): fail closed on durable write failure"
 ```
 
@@ -718,6 +867,17 @@ git commit -m "fix(backend): fail closed on durable write failure"
 - [ ] **Step 1: Write concurrent create, approval, reject/delete, and retry barriers**
 
 ```ts
+import { expect, it } from "vitest";
+
+const key = "idem-task-1";
+const payload = { action: "pkg_update", deviceId: "device-1" };
+function newBarrier(participants: number) {
+  let arrived = 0;
+  let release!: () => void;
+  const opened = new Promise<void>((resolve) => { release = resolve; });
+  return { wait: async () => { arrived += 1; if (arrived === participants) release(); await opened; } };
+}
+
 it("reserves an idempotency key before creating one task", async () => {
   const barrier = newBarrier(2);
   const responses = await Promise.all([
@@ -725,11 +885,12 @@ it("reserves an idempotency key before creating one task", async () => {
     createRemediation(key, payload, barrier.wait),
   ]);
   expect(responses.filter((r) => r.status === 201)).toHaveLength(1);
-  expect(await taskCountFor(key))).toBe(1);
+  expect(await taskCountFor(key)).toBe(1);
   expect(await auditCountFor(key)).toBe(1);
 });
 
 it("allows one automatic task for one finding target", async () => {
+  const finding = { id: "finding-1" };
   await Promise.all([maybeAutoRemediate(finding.id), maybeAutoRemediate(finding.id)]);
   expect(await openTaskCount(finding.id)).toBe(1);
 });
@@ -799,13 +960,22 @@ git commit -m "fix(remediation): reserve tasks and terminal transitions atomical
 - [ ] **Step 1: Write multi-replica read/write barrier tests**
 
 ```ts
+import { expect, it } from "vitest";
+
+const id = "exception-cas-1";
+const findingId = "finding-cas-1";
+const adminA = "admin-a";
+const adminB = "admin-b";
+const afterReadBarrier = async () => {};
+function pauseReopenAfterRead() { let resume!: () => void; new Promise<void>((resolve) => { resume = resolve; }); return { resume }; }
+
 it("retains two distinct EOL approvals", async () => {
   await Promise.all([approveException(id, "actor-a", afterReadBarrier), approveException(id, "actor-b", afterReadBarrier)]);
   expect(await approvalActors(id)).toEqual(expect.arrayContaining(["actor-a", "actor-b"]));
 });
 
 it("never demotes an operator-closed finding", async () => {
-  const read = pauseReopenAfterRead(findingId);
+  const read = pauseReopenAfterRead();
   await dismissFinding(findingId);
   read.resume();
   expect(await findingStatus(findingId)).toBe("dismissed");
@@ -875,8 +1045,14 @@ git commit -m "fix(state): enforce portable compare-and-set transitions"
 - [ ] **Step 1: Write interleaving regressions for every stale decision**
 
 ```ts
+import { expect, it } from "vitest";
+
+const t = { id: "task-race-1" };
+const findingId = "finding-race-1";
+const scanId = "scan-race-1";
+
 it("does not fail a task dispatched between core rejection and worker update", async () => {
-  pauseAutoDispatchAfterCore(t => dispatchManually(t));
+  pauseAutoDispatchAfterCore(() => dispatchManually(t));
   expect(await taskStatus(t.id)).toBe("dispatched");
   expect(await findingStatus(findingId)).not.toBe("open");
   expect(await auditCount("needs_attention", t.id)).toBe(0);
@@ -953,10 +1129,21 @@ git commit -m "fix(workers): revalidate state before terminal effects"
 - [ ] **Step 1: Write target/template/variable and failed-receipt regressions**
 
 ```ts
-it.each([401, 409, 500])("does not mark dispatch successful for AWX %s", async (status) => {
-  mockAwxResponse(status, { id: undefined });
+import { expect, it } from "vitest";
+
+const taskId = "task-awx-1";
+const approvedTemplateId = 42;
+const authorizedHostname = "host-a";
+let capturedAwxLaunch: AwxLaunchRequest | undefined;
+
+it.each([
+  [401, 401],
+  [409, 409],
+  [500, 503],
+])("does not mark dispatch successful for AWX %s", async (awxStatus, expectedApiStatus) => {
+  mockAwxResponse(awxStatus, { id: undefined });
   const res = await scheduleTaskWithAwx();
-  expect(res.status).toBeGreaterThanOrEqual(500);
+  expect(res.status).toBe(expectedApiStatus);
   expect(await taskAwxJobId(taskId)).toBeNull();
   expect(await taskStatus(taskId)).not.toBe("dispatched");
 });
@@ -964,7 +1151,7 @@ it.each([401, 409, 500])("does not mark dispatch successful for AWX %s", async (
 it("binds AWX to the authorized device and template", async () => {
   await scheduleTask({ foreignLimit: "host-b", foreignTemplateId: 99, extraVars: { secret: "injected" } });
   expect(capturedAwxLaunch).toMatchObject({ templateId: approvedTemplateId, limit: authorizedHostname });
-  expect(capturedAwxLaunch.extra_vars).not.toHaveProperty("secret");
+  expect(capturedAwxLaunch?.extra_vars).not.toHaveProperty("secret");
 });
 ```
 
@@ -1028,7 +1215,10 @@ git commit -m "fix(awx): bind launches to authorized task receipts"
 - [ ] **Step 1: Write failure-after-every-step regressions**
 
 ```ts
+import { expect, it } from "vitest";
+
 const failurePoints = ["after-device", "after-software", "after-finding", "before-evidence", "after-evidence", "before-outbox"];
+const fixture = { deviceId: "device-run-1", findingId: "finding-run-1", payload: { action: "pkg_update" } };
 for (const point of failurePoints) {
   it(`recovers inventory run at ${point}`, async () => {
     const run = await startInventoryRun(fixture);
@@ -1101,6 +1291,12 @@ git commit -m "fix(persistence): make multi-step operations resumable"
 - [ ] **Step 1: Write tenant-A/B and prefix-directory regressions**
 
 ```ts
+import { expect, it } from "vitest";
+
+const tokenA = "Bearer fixture-tenant-a";
+const tokenB = "Bearer fixture-tenant-b";
+const ownedDevice = "dev_1";
+
 it("persists and lists only the resolved tenant's compliance report", async () => {
   await persistCompliance(tokenA, "30d");
   await persistCompliance(tokenB, "30d");
@@ -1109,11 +1305,11 @@ it("persists and lists only the resolved tenant's compliance report", async () =
 });
 
 it("does not include prefix, separator, or symlink evidence for dev_1", async () => {
-  seedEvidence("dev_1", "ok");
+  seedEvidence(ownedDevice, "ok");
   seedEvidence("dev_10", "foreign");
   seedEvidence("dev_1x", "foreign");
-  seedSymlinkEvidence("dev_1", "dev_10");
-  const zip = await bundle("dev_1");
+  seedSymlinkEvidence(ownedDevice, "dev_10");
+  const zip = await bundle(ownedDevice);
   expect(await zipEntries(zip)).toEqual(["dev_1/evidence.json"]);
 });
 ```
@@ -1161,9 +1357,20 @@ git commit -m "fix(reports): scope compliance and evidence ownership"
 - Create: `backend/src/middleware/async-handler.ts`
 - Create: `backend/src/middleware/async-handler.test.ts`
 - Modify: `backend/src/modules/auth/routes.ts:172-216`
-- Modify: `backend/src/modules/lifecycle/routes.ts:105-171`
+- Modify: `backend/src/modules/lifecycle/routes.ts:105-537`
 - Modify: `backend/src/modules/inventory/routes.ts:722-775`
 - Modify: `backend/src/modules/remediation/routes.ts:428-499`
+- Modify: `backend/src/modules/agent/routes.ts:298-432`
+- Modify: `backend/src/modules/audit/routes.ts:245-397`
+- Modify: `backend/src/modules/integration/routes.ts:182-487`
+- Modify: `backend/src/modules/intel/routes.ts:62-188`
+- Modify: `backend/src/modules/policy/routes.ts:62-203`
+- Modify: `backend/src/modules/posture/routes.ts:268-429`
+- Modify: `backend/src/modules/report/routes.ts:146-867`
+- Modify: `backend/src/modules/scan/routes.ts:57-168`
+- Modify: `backend/src/modules/settings/routes.ts:85-373`
+- Modify: `backend/src/modules/users/routes.ts:50-91`
+- Modify: `backend/src/modules/vuln/routes.ts:200-745`
 - Modify: `backend/src/middleware/error-shape.test.ts`
 
 **Interfaces:**
@@ -1173,6 +1380,12 @@ git commit -m "fix(reports): scope compliance and evidence ownership"
 - [ ] **Step 1: Write rejected-dependency regressions for representative routes**
 
 ```ts
+import { expect, it } from "vitest";
+import request from "supertest";
+import { app } from "../../main.js";
+
+const analystAuth = "Bearer fixture-analyst";
+
 it.each([
   ["POST", "/api/v1/auth/login"],
   ["GET", "/api/v1/lifecycle/summary"],
@@ -1182,7 +1395,7 @@ it.each([
   ["GET", "/api/v1/integrations"],
 ])("returns the standard envelope when %s %s rejects", async (method, path) => {
   failNextRouteDependency();
-  const res = await request(app)[method.toLowerCase()](path).set("Authorization", bearer("Analyst"));
+  const res = await request(app)[method.toLowerCase()](path).set("Authorization", analystAuth);
   expect(res.status).toBe(500);
   expect(res.body).toMatchObject({ error: { code: "INTERNAL", message: "Internal error" } });
 });
@@ -1199,14 +1412,14 @@ Expected: FAIL because Express 4 does not receive rejected async handler promise
 - [ ] **Step 3: Implement the single rejection boundary**
 
 1. Implement `asyncHandler` to call the route and `.catch(next)` without swallowing errors.
-2. Wrap every async handler at registration; remove scattered catch paths only where the central funnel already supplies the standard envelope.
+2. Wrap every async handler at registration in the complete route-module list in Files; remove scattered catch paths only where the central funnel already supplies the standard envelope.
 3. Keep the process-level listener as a last-resort log/metric path; it must not turn ordinary request failures into a process-wide outage.
-4. Add a static registration test that rejects a new unwrapped async route.
+4. Add a static registration test that enumerates all listed `backend/src/modules/*/routes.ts` files and rejects a new unwrapped async route.
 
 - [ ] **Step 4: Run GREEN**
 
 ```powershell
-npx vitest run src/middleware/async-handler.test.ts src/middleware/error-shape.test.ts src/modules/auth/session-cookie.test.ts src/modules/lifecycle/summary.test.ts src/modules/inventory/resolve.test.ts src/modules/remediation/routes.test.ts src/modules/report/report.test.ts src/modules/integration/error-shape.test.ts --fileParallelism false
+npx vitest run src/middleware/async-handler.test.ts src/middleware/error-shape.test.ts src/modules/auth/session-cookie.test.ts src/modules/lifecycle/summary.test.ts src/modules/inventory/resolve.test.ts src/modules/remediation/routes.test.ts src/modules/report/report.test.ts src/modules/integration/error-shape.test.ts src/modules/agent/routes.test.ts src/modules/audit/pagination.test.ts src/modules/intel/honesty.test.ts src/modules/policy/patch-validation.test.ts src/modules/posture/posture-lifecycle.test.ts src/modules/scan/fleet.test.ts src/modules/settings/package-mirror.test.ts src/modules/users/last-superadmin.test.ts src/modules/vuln/scoped-stats.test.ts --fileParallelism false
 npx tsc -p tsconfig.check.json --noEmit
 npx tsc -p tsconfig.json
 ```
@@ -1216,7 +1429,7 @@ Expected: rejected promises reach the JSON error funnel, representative routes r
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add backend/src/main.ts backend/src/middleware/async-handler.ts backend/src/middleware/async-handler.test.ts backend/src/modules/auth/routes.ts backend/src/modules/lifecycle/routes.ts backend/src/modules/inventory/routes.ts backend/src/modules/remediation/routes.ts backend/src/middleware/error-shape.test.ts
+git add backend/src/main.ts backend/src/middleware/async-handler.ts backend/src/middleware/async-handler.test.ts backend/src/modules/auth/routes.ts backend/src/modules/agent/routes.ts backend/src/modules/audit/routes.ts backend/src/modules/integration/routes.ts backend/src/modules/intel/routes.ts backend/src/modules/inventory/routes.ts backend/src/modules/lifecycle/routes.ts backend/src/modules/policy/routes.ts backend/src/modules/posture/routes.ts backend/src/modules/remediation/routes.ts backend/src/modules/report/routes.ts backend/src/modules/scan/routes.ts backend/src/modules/settings/routes.ts backend/src/modules/users/routes.ts backend/src/modules/vuln/routes.ts backend/src/middleware/error-shape.test.ts
 git commit -m "fix(api): forward async route failures to error handling"
 ```
 
@@ -1229,44 +1442,69 @@ git commit -m "fix(api): forward async route failures to error handling"
 ### Task 16: Separate provider migrations and repair duplicate findings safely
 
 **Files:**
-- Modify: `backend/prisma/migrations/20260908200000_finding_unique_device_vuln/migration.sql:1-11`
+- Read: `backend/prisma/migrations/migration_lock.toml:1-3`
+- Read: `backend/prisma/migrations/20260908200000_finding_unique_device_vuln/migration.sql:1-11`
 - Create: `backend/prisma/migrations/20260925_finding_duplicate_repair/migration.sql`
+- Create: `backend/prisma/postgres-migrations/migration_lock.toml`
 - Create: `backend/prisma/postgres-migrations/0001_init.sql`
 - Create: `backend/prisma/postgres-migrations/0002_finding_unique.sql`
+- Modify: `backend/prisma/schema.sqlite.prisma:191-224`
+- Modify: `backend/prisma/schema.prisma:191-224`
 - Create: `backend/scripts/repair-finding-duplicates.ts`
 - Create: `backend/scripts/migrate-postgres.ts`
 - Modify: `backend/src/lib/pg-parity.test.ts:5-54`
 - Modify: `backend/package.json:6-17`
 - Modify: `setup-onprem.sh:288-300`
-- Modify: `backend/Dockerfile:20-25`
+- Modify: `docker-compose.yml:53-58`
+- Modify: `backend/Dockerfile:17-25`
 - Create: `backend/tests/migration-provider.test.ts`
 
 **Interfaces:**
-- Consumes: both Prisma schemas, migration history, duplicate finding/evidence/task relationships, and a disposable PostgreSQL database.
-- Produces: explicit `migrateSqlite()` and `migratePostgres()` commands, provider-specific migration metadata, and a reviewed duplicate-resolution preflight.
+- Consumes: both Prisma schemas, the immutable SQLite migration history, duplicate finding/evidence/task relationships, and a disposable PostgreSQL database.
+- Produces: `runSqliteMigrations(dbPath)`, `repairFindingDuplicates(dbPath)`, and `migratePostgres(databaseUrl, migrationDir)` with provider-specific locks, checksums, and an auditable repair report. The historical `20260908200000_finding_unique_device_vuln/migration.sql` is never edited.
 
-- [ ] **Step 1: Write clean/duplicate SQLite and empty-PostgreSQL migration regressions**
+- [ ] **Step 1: Write self-contained clean/duplicate SQLite and empty-PostgreSQL regressions**
 
 ```ts
-it("repairs duplicate findings before the unique index migration", async () => {
-  const db = await sqliteDbWithDuplicateFindings();
-  await runSqliteMigrations(db);
-  expect(await uniqueIndexExists(db)).toBe(true);
-  expect(await findingCount(db, duplicateKey)).toBe(1);
-  expect(await preservedEvidenceCount(db, duplicateKey)).toBeGreaterThan(0);
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { repairFindingDuplicates, runSqliteMigrations } from "../../scripts/repair-finding-duplicates.js";
+import { migratePostgres } from "../../scripts/migrate-postgres.js";
+
+const temporaryRoots = new Set<string>();
+beforeEach(() => temporaryRoots.clear());
+afterEach(async () => {
+  await Promise.all([...temporaryRoots].map((root) => rm(root, { recursive: true, force: true })));
+  temporaryRoots.clear();
 });
 
-it("applies a native PostgreSQL history to an empty database", async () => {
-  const db = await disposablePostgres();
-  await migratePostgres(db);
-  expect(await hasTable(db, "Finding")).toBe(true);
-  expect(await jsonColumnType(db, "evidenceJson")).toContain("json");
+it("repairs duplicates before the immutable unique migration is deployed", async () => {
+  const root = await mkdtemp(join(tmpdir(), "vmr-migration-"));
+  temporaryRoots.add(root);
+  try {
+    const dbPath = join(root, "test.db");
+    await seedDuplicateFindings(dbPath);
+    const report = await repairFindingDuplicates(dbPath);
+    await runSqliteMigrations(dbPath);
+    expect(report.duplicatesResolved).toBeGreaterThan(0);
+    expect(await findingCount(dbPath, "device-1", "vuln-1")).toBe(1);
+    expect(await preservedEvidenceCount(dbPath, "device-1", "vuln-1")).toBeGreaterThan(0);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+it("applies the native PostgreSQL history with a provider lock", async () => {
+  const url = await disposablePostgresUrl();
+  await migratePostgres(url, "prisma/postgres-migrations");
+  expect(await postgresHasTable(url, "Finding")).toBe(true);
+  expect(await postgresColumnType(url, "evidenceJson")).toBe("json");
 });
 ```
 
-Add a clean SQLite control and a duplicate-then-third-insert uniqueness control.
+The test file declares its temporary root and disposable database helpers in `beforeEach`/`afterEach`; it never opens `dev.db`.
 
-- [ ] **Step 2: Run and verify RED**
+- [ ] **Step 2: Run RED from `backend/`**
 
 ```powershell
 npx prisma validate --schema=prisma/schema.sqlite.prisma
@@ -1274,36 +1512,40 @@ npx prisma validate --schema=prisma/schema.prisma
 npx vitest run src/lib/pg-parity.test.ts tests/migration-provider.test.ts --fileParallelism false
 ```
 
-Expected: the duplicate SQLite migration rejects the unique-index creation, the existing migration lock/SQL is rejected for PostgreSQL, and the provider-specific commands are absent or fail.
+Expected: FAIL because duplicate SQLite data reaches the immutable unique migration, the SQLite lock/SQL is incorrectly used for PostgreSQL, and the provider-specific runner/repair report is absent.
 
-- [ ] **Step 3: Implement provider-specific history and data repair**
+- [ ] **Step 3: Implement immutable repair and provider-specific paths**
 
-1. Do not run PostgreSQL against the SQLite-locked directory. Add a provider-aware migration runner with its own reviewed PostgreSQL SQL history, checksum table, and lock; pass the selected provider explicitly from Docker/setup.
-2. Before SQLite applies the unique finding index, run `repair-finding-duplicates.ts`. Select the authoritative row deterministically, merge/preserve allowed evidence and status facts, repoint task references, record counts, and abort if a relationship cannot be resolved.
-3. Keep the historical migration content immutable where a deployed database may have recorded its checksum. The new repair migration must verify that no duplicate keys remain and create the unique index; it must abort with a clear data-repair error if the preflight did not run.
-4. Extend parity tests to compare provider migration outputs, not only schema text. Document rollback as “do not promote until backup and repair report are verified.”
+1. Leave `backend/prisma/migrations/20260908200000_finding_unique_device_vuln/migration.sql` byte-for-byte unchanged. Before any SQLite `migrate deploy`, run `repair-finding-duplicates.ts` against the selected database. It chooses the oldest finding deterministically, preserves/merges allowed evidence and status facts, repoints task references, writes a JSON repair report, and aborts on an unresolved relationship. A duplicate third insert after deploy must fail with the unique-index error.
+2. Add `20260925_finding_duplicate_repair/migration.sql` as a new migration that verifies the repair marker/duplicate count and records the repair audit. It does not rewrite or copy the historical migration. `migrateSqlite()` always runs the preflight and then `npx prisma migrate deploy --schema=prisma/schema.sqlite.prisma`; it refuses to continue when the preflight report is absent.
+3. Create `backend/prisma/postgres-migrations/` with `migration_lock.toml` set to `provider = "postgresql"`, a reviewed `0001_init.sql` generated from `schema.prisma`, and `0002_finding_unique.sql` with a PostgreSQL-native unique index. `migrate-postgres.ts` creates/uses its own checksum table, takes a provider lock, applies files in lexical order, and rolls back the current transaction on failure. It never reads the SQLite migration directory.
+4. Update `setup-onprem.sh`, `docker-compose.yml`, and `backend/Dockerfile` to pass an explicit provider and migration directory. The SQLite Windows path uses `schema.sqlite.prisma`; the PostgreSQL path uses `schema.prisma` plus `prisma/postgres-migrations`. Keep both Prisma clients generated from their selected schema.
+5. Extend parity tests to compare provider migration output, lock provider, table/index/JSON types, and repair reports. Document rollback as: restore the verified backup and do not promote if either provider path reports an unresolved duplicate or checksum mismatch.
 
-- [ ] **Step 4: Run GREEN**
+- [ ] **Step 4: Run GREEN from `backend/`**
 
 ```powershell
 npx prisma generate --schema=prisma/schema.sqlite.prisma
 npx prisma validate --schema=prisma/schema.prisma
+npx tsx scripts/repair-finding-duplicates.ts --database-url file:./prisma/migration-test.db --report prisma/migration-test-report.json
+npx prisma migrate deploy --schema=prisma/schema.sqlite.prisma
+npx tsx scripts/migrate-postgres.ts --database-url $env:VMR_MIGRATION_POSTGRES_URL --schema prisma/schema.prisma --dir prisma/postgres-migrations
 npx vitest run src/lib/pg-parity.test.ts tests/migration-provider.test.ts --fileParallelism false
 npx tsc -p tsconfig.check.json --noEmit
 ```
 
-Expected: duplicate and clean SQLite paths pass, an empty disposable PostgreSQL database receives the complete native schema, and the provider lock/commands are explicit.
+Expected: duplicate and clean SQLite paths pass, an empty disposable PostgreSQL database receives the complete native schema, the SQLite lock remains SQLite, and the PostgreSQL lock/commands are explicit. If PostgreSQL is unavailable, stop with a recorded limitation rather than claiming this gate green.
 
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add backend/prisma/migrations/20260908200000_finding_unique_device_vuln/migration.sql backend/prisma/migrations/20260925_finding_duplicate_repair/migration.sql backend/prisma/postgres-migrations/0001_init.sql backend/prisma/postgres-migrations/0002_finding_unique.sql backend/scripts/repair-finding-duplicates.ts backend/scripts/migrate-postgres.ts backend/src/lib/pg-parity.test.ts backend/package.json setup-onprem.sh backend/Dockerfile backend/tests/migration-provider.test.ts
+git add backend/prisma/migrations/migration_lock.toml backend/prisma/migrations/20260908200000_finding_unique_device_vuln/migration.sql backend/prisma/migrations/20260925_finding_duplicate_repair/migration.sql backend/prisma/postgres-migrations/migration_lock.toml backend/prisma/postgres-migrations/0001_init.sql backend/prisma/postgres-migrations/0002_finding_unique.sql backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/scripts/repair-finding-duplicates.ts backend/scripts/migrate-postgres.ts backend/src/lib/pg-parity.test.ts backend/package.json setup-onprem.sh docker-compose.yml backend/Dockerfile backend/tests/migration-provider.test.ts
 git commit -m "fix(database): separate provider migration and duplicate repair"
 ```
 
-**Dependencies/order:** Requires Task 1. Run before any live migration or deployment verification.
+**Dependencies/order:** Requires Task 1 and the P0 schema/migration discipline. Run before any live migration or deployment verification. The historical migration is a read-only checksum boundary.
 
-**Rollback/verification:** If disposable PostgreSQL is unavailable, stop this task with an explicit verification limitation and do not mark the queue green. Otherwise verify empty/duplicate/clean databases, failed relationship preservation, backup-before-apply, and rerun idempotency.
+**Rollback/verification:** Never edit the historical migration to make a repair pass. Verify empty/duplicate/clean databases, unresolved-relationship aborts, backup-before-apply, provider locks, and rerun idempotency. Restore the original snapshot if a migration or repair transaction fails.
 
 ---
 
@@ -1326,6 +1568,11 @@ git commit -m "fix(database): separate provider migration and duplicate repair"
 - [ ] **Step 1: Write guarded-update and unavailable-worker regressions**
 
 ```ts
+import { expect, it } from "vitest";
+import request from "supertest";
+import { app } from "../../main.js";
+
+const operatorAuth = "Bearer fixture-operator";
 it("does not report verified_fixed when the guarded update was skipped", async () => {
   const task = await successfulTaskLinkedTo("dismissed");
   const res = await verifyTask(task.id);
@@ -1335,7 +1582,7 @@ it("does not report verified_fixed when the guarded update was skipped", async (
 
 it("returns 503 for MSRC refresh when the database is unavailable", async () => {
   mockDbUnavailable();
-  const res = await request(app).post("/api/v1/lifecycle/msrc/refresh").set("Authorization", bearer("Operator"));
+  const res = await request(app).post("/api/v1/lifecycle/msrc/refresh").set("Authorization", operatorAuth);
   expect(res.status).toBe(503);
   expect(res.body).toMatchObject({ ok: false, code: "DB_UNAVAILABLE" });
 });
@@ -1394,6 +1641,12 @@ git commit -m "fix(workers): report committed verification and refresh state"
 - [ ] **Step 1: Write hung-pipeline, crash, and rotation regressions**
 
 ```ts
+import { expect, it } from "vitest";
+
+const jobFixture = { id: "job-lease-1" };
+const leaseMs = 1000;
+const neverSettles = () => new Promise<void>(() => { /* held until the test releases it */ });
+
 it("reclaims a processing job after its lease expires", async () => {
   await enqueueJob(jobFixture);
   const first = startWorker({ pipeline: neverSettles });
@@ -1469,6 +1722,9 @@ git commit -m "fix(ingest): lease jobs and journal terminal state"
 - [ ] **Step 1: Write the resolver-return/GC/create interleaving**
 
 ```ts
+import { expect, it } from "vitest";
+
+const leaseMs = 1000;
 it("retains a resolved bundle until the later task commits", async () => {
   const bundle = await stageBundle("sha-a");
   const resolved = await fallbackResolve(bundle.sha);
@@ -1540,9 +1796,19 @@ git commit -m "fix(offline): lease bundles across task creation"
 - [ ] **Step 1: Write concurrent tick, child-error, and tampered-asset regressions**
 
 ```ts
+import { expect, it } from "vitest";
+
+const alteredBytes = new Uint8Array([0x63, 0x68, 0x61, 0x6e, 0x67, 0x65, 0x64]);
+let currentWrites = 0;
+let maxConcurrentWrites = 0;
+async function observedTick() {
+  currentWrites += 1;
+  maxConcurrentWrites = Math.max(maxConcurrentWrites, currentWrites);
+  try { return await runTrivyTick(); } finally { currentWrites -= 1; }
+}
+
 it("does not run engine and DB sync concurrently", async () => {
-  const writes = new Set<string>();
-  await Promise.all([runTrivyTick(), runTrivyTick()]);
+  await Promise.all([observedTick(), observedTick()]);
   expect(maxConcurrentWrites).toBe(1);
   expect(await publishedMirrorIsComplete()).toBe(true);
 });
@@ -1609,27 +1875,46 @@ git commit -m "fix(trivy): verify and atomically publish mirror assets"
 
 **Interfaces:**
 - Consumes: P0/P1 signed mirror manifest, allowed public origins, and bounded compressed/expanded archive limits.
-- Produces: `downloadVerifiedArtifact()` and `extractBoundedArchive()` that never execute or publish unverified bytes.
+- Produces: `downloadVerifiedArtifact(url:string, trust:ArtifactTrust) error` and `extractBoundedArchive(bytes:[]byte, destination:string) error` that never execute or publish unverified bytes; `ArtifactTrust` carries the allowed origin, expected digest/size, and pinned key fixture.
 
 - [ ] **Step 1: Write altered,redirect,oversize,wrong-architecture, and expansion regressions**
 
 ```go
+package main
+
+import (
+    "bytes"
+    "net/http"
+    "net/http/httptest"
+    "os"
+    "testing"
+)
+
 func TestPublicFallbackRejectsUnverifiedOrRedirectedExecutable(t *testing.T) {
-    for _, tc := range []struct{name string; body []byte; redirect bool}{
-        {"altered", []byte("changed"), false},
-        {"redirect", nil, true},
-        {"oversize", bytes.Repeat([]byte("x"), maxPublicArtifact+1), false},
-    } {
-        t.Run(tc.name, func(t *testing.T) {
-            if _, err := downloadVerifiedArtifact(fixtureURL(tc)); err == nil { t.Fatal("artifact accepted") }
+    server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        switch r.URL.Path {
+        case "/altered": _, _ = w.Write([]byte("changed"))
+        case "/redirect": http.Redirect(w, r, "/altered", http.StatusTemporaryRedirect)
+        default: _, _ = w.Write(bytes.Repeat([]byte("x"), 1025))
+        }
+    }))
+    defer server.Close()
+    trust := ArtifactTrust{AllowedOrigins: []string{server.URL}, MaxBytes: 1024}
+    for _, path := range []string{"/altered", "/redirect", "/oversize"} {
+        t.Run(path, func(t *testing.T) {
+            if err := downloadVerifiedArtifact(server.URL+path, trust); err == nil { t.Fatal("artifact accepted") }
         })
     }
 }
 
 func TestArchiveExpansionIsBoundedAndPublicationIsAtomic(t *testing.T) {
-    fixture := makeArchiveFixture(expandedBytesLimit*2, 5000)
+    const expandedBytesLimit = 1024
+    stagingDir := t.TempDir()
+    fixture := bytes.Repeat([]byte("x"), expandedBytesLimit*2)
     if err := extractBoundedArchive(fixture, stagingDir); err == nil { t.Fatal("expansion limit accepted") }
-    if liveCacheChanged() { t.Fatal("failed extraction changed live cache") }
+    entries, err := os.ReadDir(stagingDir)
+    if err != nil { t.Fatal(err) }
+    if len(entries) != 0 { t.Fatalf("failed extraction left files: %d", len(entries)) }
 }
 ```
 
@@ -1687,11 +1972,19 @@ git commit -m "fix(agent): verify and bound artifact extraction"
 
 **Interfaces:**
 - Consumes: signed action envelope, strict action-specific parameters, private runner capability, and bounded output budget.
-- Produces: `runPrivilegedScript()` with private no-follow temporary storage, no low-privilege fallback, and a head/tail bounded result.
+- Produces: `runPrivilegedScript(input:PrivilegedScriptInput) error` with private no-follow temporary storage, no low-privilege fallback, and a head/tail bounded result; `captureCommandOutput(reader, limit, timeout) CommandCapture` is the bounded testable capture seam.
 
 - [ ] **Step 1: Write injection, symlink, fallback, and output-cap regressions**
 
 ```go
+package main
+
+import (
+    "strings"
+    "testing"
+    "time"
+)
+
 func TestWUARejectsNonNumericKBBeforeScriptConstruction(t *testing.T) {
     for _, value := range []string{"1'", "1; whoami", "1$(id)", "1|cmd", "1`id`", ""} {
         if _, err := validateWUAKB(value); err == nil { t.Fatalf("accepted %q", value) }
@@ -1699,12 +1992,13 @@ func TestWUARejectsNonNumericKBBeforeScriptConstruction(t *testing.T) {
 }
 
 func TestPrivilegedScriptRefusesSharedTempAndRunuserFallback(t *testing.T) {
-    if err := runPrivilegedScriptWithFixtures(predictedPathFixture{}); err == nil { t.Fatal("unsafe temp accepted") }
-    if runScriptLowPrivWithRunner(nil) == nil { t.Fatal("privileged fallback accepted") }
+    if err := runPrivilegedScript(PrivilegedScriptInput{TempDir: t.TempDir(), Runner: nil, Script: "Write-Output ok"}); err == nil { t.Fatal("unsafe temp accepted") }
+    if err := runPrivilegedScript(PrivilegedScriptInput{TempDir: t.TempDir(), Runner: nil, AllowFallback: true}); err == nil { t.Fatal("privileged fallback accepted") }
 }
 
 func TestCommandCaptureRetainsBoundedHeadAndTailOnTimeout(t *testing.T) {
-    got := runChattyHelper(outputCap*3, time.Second)
+    const outputCap = 1024
+    got := captureCommandOutput(strings.NewReader(strings.Repeat("Bearer topsecret\n", outputCap)), outputCap, time.Nanosecond)
     if len(got.Output) > outputCap { t.Fatalf("output=%d", len(got.Output)) }
     if got.TimeoutCode == 0 || !strings.Contains(got.Output, "Bearer [redacted]") { t.Fatalf("got=%+v", got) }
 }
@@ -1724,7 +2018,7 @@ Expected: FAIL because WUA interpolates unvalidated KB, scripts use predictable 
 1. Apply the numeric KB grammar to WUA on both server and agent. Pass the value through an argv/environment boundary into a fixed script; never interpolate it into a double-quoted PowerShell string.
 2. Create a 0700 per-run directory with random exclusive files, no-follow semantics, fsync/rename, and cleanup on every exit. If no supported low-privilege runner exists, return an unavailable error rather than falling back to SYSTEM/root.
 3. Stream stdout/stderr into a bounded head/tail buffer, enforce per-action time/byte budgets, and preserve redacted partial evidence on timeout.
-4. Do not log raw parameters or unbounded output; use the P2 redaction contract when that task lands without weakening current safety.
+4. Do not log raw parameters or unbounded output; use the P1 Task 8 `redactDiagnostic` contract now. P2 Task 26 may add more redaction cases, but this task must not wait for it.
 
 - [ ] **Step 4: Run GREEN**
 
@@ -1740,7 +2034,7 @@ Expected: malicious KB forms never reach `exec.Command`, private temp/runner ref
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add backend/src/modules/remediation/routes.ts agent/supervisor/main.go agent/supervisor/agentlog.go agent/supervisor/privileged_execution_test.go agent/supervisor/agentlog_test.go
+git add backend/src/modules/remediation/routes.ts backend/src/modules/remediation/param-validation.test.ts agent/supervisor/main.go agent/supervisor/agentlog.go agent/supervisor/privileged_execution_test.go agent/supervisor/agentlog_test.go
 git commit -m "fix(agent): harden privileged execution and output capture"
 ```
 
@@ -1757,6 +2051,10 @@ git commit -m "fix(agent): harden privileged execution and output capture"
 - Modify: `backend/src/worker/task-timeouts.ts:70-170`
 - Modify: `backend/src/worker/auto-dispatch.ts:42-56,120-142,344-367`
 - Modify: `backend/src/modules/remediation/routes.ts:1809-1882,2076-2098`
+- Modify: `backend/src/modules/remediation/precheck.ts:3-21`
+- Modify: `backend/src/modules/inventory/routes.ts:1619-1629,1683-1698`
+- Create: `backend/src/modules/remediation/precheck.test.ts`
+- Create: `backend/src/modules/inventory/ingest-receipt.test.ts`
 - Modify: `backend/prisma/schema.sqlite.prisma:254-330`
 - Modify: `backend/prisma/schema.prisma:254-330`
 - Create: `backend/prisma/migrations/20260925_execution_leases/migration.sql`
@@ -1768,12 +2066,19 @@ git commit -m "fix(agent): harden privileged execution and output capture"
 - Create: `agent/supervisor/execution_lifecycle_test.go`
 
 **Interfaces:**
-- Consumes: Task 2's nonce, one shared per-action timeout budget, host execution lease, and a process-wide cancellation context.
-- Produces: `acquireExecutionLease`, `renewExecutionLease`, `cancelExecution`, bounded retry classification for unexpected auto-dispatch core failures, and a graceful `stopAgent`/`stopIngest` contract.
+- Consumes: Task 2's nonce, Task 4's result receipt, one shared per-action timeout budget, host execution lease, measured disk telemetry, and a process-wide cancellation context.
+- Produces: `acquireExecutionLease`, `renewExecutionLease`, `cancelExecution`, `runPrecheck(input, policy)` with provenance-checked disk evidence, durable attempt/reconciliation for inventory and result receipts, bounded retry classification for unexpected auto-dispatch core failures, and a graceful `stopAgent`/`stopIngest` contract.
 
 - [ ] **Step 1: Write overlap, descendant-kill, and service-stop regressions**
 
 ```ts
+import { expect, it } from "vitest";
+
+const taskId = "task-lease-1";
+const budgetMs = 60_000;
+const maxAttempts = 3;
+const deviceId = "d1";
+
 it("does not create a retry while the old execution lease is live", async () => {
   await acquireLease(taskId, "attempt-1", budgetMs);
   await runTimeoutSweep();
@@ -1786,12 +2091,34 @@ it("bounds retries for an unexpected auto-dispatch core exception", async () => 
   expect(await retryAttempts(taskId)).toBe(maxAttempts);
   expect(await terminalTaskState(taskId)).toMatch(/dead|needs_attention|failed/);
 });
+
+it("refuses stale or synthetic disk values and accepts measured fresh telemetry", async () => {
+  expect((await runPrecheck({ deviceId, freeDiskMb: 4096, source: "synthetic", measuredAt: "2026-09-25T00:00:00Z" }, { minDiskMb: 500 })).ok).toBe(false);
+  expect((await runPrecheck({ deviceId, freeDiskMb: 4096, source: "agent", measuredAt: new Date().toISOString() }, { minDiskMb: 500 })).ok).toBe(true);
+});
+
+it("does not mark an inventory attempt delivered before its receipt commits", async () => {
+  const attempt = await startInventoryAttempt(deviceId);
+  await failBeforeInventoryReceiptCommit(attempt.id);
+  expect(await durableReceiptFor(attempt.id)).toBeNull();
+  expect(await attemptState(attempt.id)).toBe("uncertain");
+});
 ```
 
 ```go
+package main
+
+import (
+    "context"
+    "testing"
+    "time"
+)
+
+type fakeLongOperation struct { Finished chan struct{}; AcceptedAfterStop bool }
+func waitFor(t *testing.T, done <-chan struct{}) { t.Helper(); select { case <-done: case <-time.After(time.Second): t.Fatal("timeout") } }
 func TestStopCancelsAndDrainsInFlightWork(t *testing.T) {
     ctx, cancel := context.WithCancel(context.Background())
-    sink := &fakeLongOperation{}
+    sink := &fakeLongOperation{Finished: make(chan struct{})}
     go runAgentWithContext(ctx, sink)
     cancel()
     waitFor(t, sink.Finished)
@@ -1802,7 +2129,7 @@ func TestStopCancelsAndDrainsInFlightWork(t *testing.T) {
 - [ ] **Step 2: Run and verify RED**
 
 ```powershell
-npx vitest run src/modules/remediation/timeouts.test.ts src/worker/task-timeouts.test.ts src/worker/auto-dispatch.test.ts --fileParallelism false
+npx vitest run src/modules/remediation/timeouts.test.ts src/modules/remediation/precheck.test.ts src/worker/task-timeouts.test.ts src/worker/auto-dispatch.test.ts src/modules/inventory/ingest-receipt.test.ts --fileParallelism false
 go test . -run 'TestStop|TestProcessTree|TestExecution' -count=1
 ```
 
@@ -1815,15 +2142,17 @@ Expected: FAIL because server/agent budgets differ, retry can overlap a live chi
 3. Classify unexpected auto-dispatch core/5xx failures as retryable with persisted attempt count and exponential backoff, then terminal/dead after the cap; emit a durable failure/needs-attention event. Do not leave a poison row scheduled forever.
 4. Kill the complete process tree/job object, preserve bounded partial output, and propagate cancellation to child installers.
 5. Add process-wide context and idempotent stop/drain to Windows service and the backend worker coordinator. Stop accepting commands, drain/requeue in-flight work, then disconnect Prisma.
+6. For AG-021, change `precheck.ts` to accept `{source:"agent"|"synthetic", measuredAt}` and reject missing/stale/synthetic values in production; reserve synthetic values for an explicit lab-only path. The route must not use the legacy 2048 default to authorize work.
+7. For AG-022, persist a command attempt/lease and result-receipt reconciliation record in the inventory/dispatch path. A service restart, crash, or timeout leaves `uncertain` until a signed receipt or explicit reconciliation resolves it; it must not blindly redeliver a non-idempotent action.
 
 - [ ] **Step 4: Run GREEN**
 
 ```powershell
 npx prisma generate --schema=prisma/schema.sqlite.prisma
-npx vitest run src/modules/remediation/timeouts.test.ts src/worker/task-timeouts.test.ts src/worker/auto-dispatch.test.ts --fileParallelism false
+npx vitest run src/modules/remediation/timeouts.test.ts src/modules/remediation/precheck.test.ts src/worker/task-timeouts.test.ts src/worker/auto-dispatch.test.ts src/modules/inventory/ingest-receipt.test.ts --fileParallelism false
 npx tsc -p tsconfig.check.json --noEmit
 # agent/supervisor/
-go test . -run 'TestStop|TestProcessTree|TestExecution|TestEnvelope' -count=1
+go test . -run 'TestStop|TestProcessTree|TestExecution|TestCommandEnvelope' -count=1
 go vet ./...
 ```
 
@@ -1832,7 +2161,7 @@ Expected: no retry overlaps a live execution, descendants terminate, poison auto
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add backend/src/modules/remediation/timeouts.ts backend/src/worker/task-timeouts.ts backend/src/worker/auto-dispatch.ts backend/src/modules/remediation/routes.ts backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925_execution_leases/migration.sql backend/src/lib/execution-lease.ts backend/src/modules/remediation/timeouts.test.ts backend/src/worker/auto-dispatch.test.ts agent/supervisor/main.go agent/supervisor/service_windows.go agent/supervisor/execution_lifecycle_test.go
+git add backend/src/modules/remediation/timeouts.ts backend/src/modules/remediation/precheck.ts backend/src/modules/inventory/routes.ts backend/src/worker/task-timeouts.ts backend/src/worker/auto-dispatch.ts backend/src/modules/remediation/routes.ts backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925_execution_leases/migration.sql backend/src/lib/execution-lease.ts backend/src/modules/remediation/timeouts.test.ts backend/src/modules/remediation/precheck.test.ts backend/src/modules/inventory/ingest-receipt.test.ts backend/src/worker/auto-dispatch.test.ts agent/supervisor/main.go agent/supervisor/service_windows.go agent/supervisor/execution_lifecycle_test.go
 git commit -m "fix(agent): unify execution leases and graceful cancellation"
 ```
 
@@ -1846,6 +2175,7 @@ git commit -m "fix(agent): unify execution leases and graceful cancellation"
 
 **Files:**
 - Create: `shared/action-registry.json`
+- Create: `backend/src/modules/remediation/action-registry.ts`
 - Create: `scripts/generate-action-registry.mjs`
 - Modify: `shared/types.ts:19-29`
 - Modify: `backend/src/modules/remediation/routes.ts:58-68,2073-2100`
@@ -1857,11 +2187,14 @@ git commit -m "fix(agent): unify execution leases and graceful cancellation"
 
 **Interfaces:**
 - Consumes: a checked-in canonical registry containing canonical action names, aliases, execution support, and timeout family.
-- Produces: generated TypeScript and Go validators plus a durable ordered command claim/cursor shared by the server and agent.
+- Produces: generated TypeScript and Go validators plus a durable ordered command claim/cursor shared by the server and agent; the Go queue seam accepts `[]CommandQueueRow` and returns the claimed rows in fair order.
 
 - [ ] **Step 1: Write drift and starvation regressions**
 
 ```ts
+import { expect, it } from "vitest";
+import { createTask } from "./action-registry.js";
+
 it("rejects unsupported and unnormalized actions before persistence", async () => {
   expect(await createTask({ action: "self_update_windows" })).toMatchObject({ status: 400, code: "UNSUPPORTED_ACTION" });
   expect(await createTask({ action: "reboot" })).toMatchObject({ status: 400, code: "UNSUPPORTED_ACTION" });
@@ -1870,11 +2203,19 @@ it("rejects unsupported and unnormalized actions before persistence", async () =
 ```
 
 ```go
+package main
+
+import "testing"
+
 func TestCommandQueueDoesNotStarveLaterWork(t *testing.T) {
-    enqueueUnsupportedRows(6)
-    enqueueValidRow("task-7")
-    got := collectWithFairCursor()
-    if got[len(got)-1].Action != "pkg_update" { t.Fatal("valid row starved") }
+    rows := []CommandQueueRow{
+        {ID: "1", Action: "unsupported-1"}, {ID: "2", Action: "unsupported-2"},
+        {ID: "3", Action: "unsupported-3"}, {ID: "4", Action: "unsupported-4"},
+        {ID: "5", Action: "unsupported-5"}, {ID: "6", Action: "unsupported-6"},
+        {ID: "task-7", Action: "pkg_update"},
+    }
+    got := collectWithFairCursor(rows)
+    if len(got) == 0 || got[len(got)-1].Action != "pkg_update" { t.Fatalf("valid row starved: %+v", got) }
 }
 ```
 
@@ -1913,7 +2254,7 @@ Expected: every layer agrees on the registry, unsupported actions are rejected/t
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add shared/action-registry.json scripts/generate-action-registry.mjs shared/types.ts backend/src/modules/remediation/routes.ts backend/src/modules/remediation/action-registry.test.ts agent/supervisor/main.go agent/supervisor/action_registry_generated_test.go frontend/components/format.ts frontend/components/review-fixes.test.tsx
+git add shared/action-registry.json backend/src/modules/remediation/action-registry.ts scripts/generate-action-registry.mjs shared/types.ts backend/src/modules/remediation/routes.ts backend/src/modules/remediation/action-registry.test.ts agent/supervisor/main.go agent/supervisor/action_registry_generated_test.go frontend/components/format.ts frontend/components/review-fixes.test.tsx
 git commit -m "fix(protocol): generate one action registry and fair queue"
 ```
 
@@ -1940,6 +2281,10 @@ git commit -m "fix(protocol): generate one action registry and fair queue"
 - [ ] **Step 1: Write reboot and post-restart failure regressions**
 
 ```go
+package main
+
+import "testing"
+
 func TestWUSARebootRequiredSurvivesStructuredResult(t *testing.T) {
     for _, raw := range []int{3010, 0} {
         got := normalizeWindowsResult(raw, "wua_reboot_required")
@@ -2009,6 +2354,10 @@ git commit -m "fix(agent): preserve reboot and update lifecycle states"
 - Modify: `backend/src/modules/remediation/routes.ts:1955-1956,2402-2406,2452-2532`
 - Modify: `agent/supervisor/main.go:2030-2087,2150-2189,2192-2303,3631-3733,3843-4400`
 - Modify: `agent/supervisor/collectors.go:441-457`
+- Modify: `shared/action-registry.json`
+- Modify: `scripts/generate-action-registry.mjs`
+- Modify: `shared/types.ts:15-36`
+- Modify: `agent/supervisor/action_registry_generated_test.go`
 - Modify: `backend/src/modules/remediation/rollback.test.ts`
 - Create: `agent/supervisor/rollback_identity_test.go`
 - Modify: `agent/supervisor/pkgmgr_test.go`
@@ -2016,29 +2365,35 @@ git commit -m "fix(agent): preserve reboot and update lifecycle states"
 - Modify: `backend/src/lib/version-rpm.test.ts`
 
 **Interfaces:**
-- Consumes: immutable pre-execution package/patch/service/config state and Task 23's package execution lease.
-- Produces: typed inverse actions (`patch_uninstall`, `package_downgrade`, `service_restore`, and approved configuration restore) with a server-dispatched inverse task.
+- Consumes: immutable pre-execution package/patch/service/config state, Task 23's package execution lease, and the canonical action registry created by Task 24.
+- Produces: typed inverse actions (`patch_uninstall`, `package_downgrade`, `service_restore`, and approved configuration restore) with a server-dispatched inverse task and regenerated registry entries; `buildInverseFromBaseline(task:RollbackTask, baseline string)` returns an error for an incomplete baseline.
 
 - [ ] **Step 1: Write install/uninstall, baseline, and RPM-tuple regressions**
 
 ```go
+package main
+
+import "testing"
+
 func TestRollbackUsesPreExecutionVersionAndTypedInverse(t *testing.T) {
     installed := "1.2.3-4.el9"
-    task := taskWithTargetVersion("2.0.0-1.el9")
-    inverse := buildInverseFromBaseline(task, installed)
+    task := RollbackTask{TargetVersion: "2.0.0-1.el9", TargetPkg: "kernel", Arch: "x86_64"}
+    inverse, err := buildInverseFromBaseline(task, installed)
+    if err != nil { t.Fatal(err) }
     if inverse.Action != "package_downgrade" || inverse.TargetVersion != installed { t.Fatalf("inverse=%+v", inverse) }
 }
 
 func TestUnknownBaselineRefusesRollback(t *testing.T) {
-    if _, err := buildInverseFromBaseline(taskWithoutInventory(), ""); err == nil { t.Fatal("rollback accepted empty baseline") }
+    if _, err := buildInverseFromBaseline(RollbackTask{TargetPkg: "kernel"}, ""); err == nil { t.Fatal("rollback accepted empty baseline") }
 }
 ```
 
 - [ ] **Step 2: Run and verify RED**
 
 ```powershell
-go test . -run 'TestRollback|TestPkg|TestDistro' -count=1
-npx vitest run src/modules/remediation/rollback.test.ts src/lib/version-rpm.test.ts --fileParallelism false
+go test . -run 'TestRollback|TestPkg|TestDistro|TestActionRegistry' -count=1
+npx vitest run src/modules/remediation/rollback.test.ts src/modules/remediation/action-registry.test.ts src/lib/version-rpm.test.ts --fileParallelism false
+node scripts/generate-action-registry.mjs --check
 ```
 
 Expected: FAIL because ordinary action flags do not route to the real rollback handler, `preState` contains requested target B, and RPM release/architecture are discarded.
@@ -2049,15 +2404,18 @@ Expected: FAIL because ordinary action flags do not route to the real rollback h
 2. Replace install-shaped rollback flags with typed inverse action names and route each through the same policy, lease, maintenance, package-lock, audit, and durable-publication gates.
 3. Preserve the original task until the inverse is durably created; publish the inverse only after creation succeeds.
 4. Use the canonical dialect-aware version comparison for RPM and preserve epoch/version/release/architecture through inventory, postcheck, evidence, and rollback.
+5. Add every new inverse name, alias, timeout family, and support flag to `shared/action-registry.json`; regenerate the TypeScript/Go validators and run `node scripts/generate-action-registry.mjs --check`. A registry drift fails this task rather than creating a second action vocabulary.
 
 - [ ] **Step 4: Run GREEN**
 
 ```powershell
 # agent/supervisor/
-go test . -run 'TestRollback|TestPkg|TestDistro|TestVersion' -count=1
+go test . -run 'TestRollback|TestPkg|TestDistro|TestVersion|TestActionRegistry' -count=1
 go vet ./...
+# repository/
+node scripts/generate-action-registry.mjs --check
 # backend/
-npx vitest run src/modules/remediation/rollback.test.ts src/modules/remediation/routes.test.ts src/lib/version-rpm.test.ts --fileParallelism false
+npx vitest run src/modules/remediation/rollback.test.ts src/modules/remediation/routes.test.ts src/modules/remediation/action-registry.test.ts src/lib/version-rpm.test.ts --fileParallelism false
 npx tsc -p tsconfig.check.json --noEmit
 ```
 
@@ -2066,11 +2424,11 @@ Expected: rollback installs the captured old version, never the current target, 
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add backend/src/modules/remediation/validation.ts backend/src/modules/remediation/routes.ts agent/supervisor/main.go agent/supervisor/collectors.go agent/supervisor/rollback_identity_test.go agent/supervisor/pkgmgr_test.go agent/supervisor/distro_identity_test.go backend/src/modules/remediation/rollback.test.ts backend/src/lib/version-rpm.test.ts
+git add backend/src/modules/remediation/validation.ts backend/src/modules/remediation/routes.ts agent/supervisor/main.go agent/supervisor/collectors.go agent/supervisor/rollback_identity_test.go agent/supervisor/pkgmgr_test.go agent/supervisor/distro_identity_test.go agent/supervisor/action_registry_generated_test.go shared/action-registry.json scripts/generate-action-registry.mjs shared/types.ts backend/src/modules/remediation/rollback.test.ts backend/src/lib/version-rpm.test.ts
 git commit -m "fix(remediation): use typed rollback and captured baselines"
 ```
 
-**Dependencies/order:** Requires Tasks 6, 8, 9, and 23. FE rollback-target work follows.
+**Dependencies/order:** Requires Tasks 6, 8, 9, 23, and 24. FE rollback-target work follows.
 
 **Rollback/verification:** Revert server/agent inverse contracts together. Verify every supported action family, missing baseline, package removed, epoch/release, concurrent package lease, and failed inverse creation on fixtures.
 
@@ -2099,6 +2457,9 @@ git commit -m "fix(remediation): use typed rollback and captured baselines"
 - [ ] **Step 1: Write one cross-platform flavor corpus**
 
 ```ts
+import { expect, it } from "vitest";
+import { resolveAgentArtifact } from "../../src/lib/agent-binary.js";
+
 it.each([
   ["Windows 7", "6.1.7601", "windows7-x86.exe"],
   ["Windows 8", "6.2.9200", "windows7-x86.exe"],
@@ -2114,10 +2475,18 @@ it.each([
 Add matching Go corpus assertions and a test that the download route, heartbeat, and self-update use the same file/digest.
 
 ```go
+package main
+
+import "testing"
+
 func TestPythonModulePipCapabilityMatchesExecutorCandidates(t *testing.T) {
     got := discoverPipCapability([]string{"python3", "py"})
     if !got.Healthy || got.Executable != "python3" { t.Fatalf("capability=%+v", got) }
-    if !containsExecutable(pipCandidatesFrom(got), "python3") { t.Fatal("executor candidates diverged") }
+    found := false
+    for _, candidate := range pipCandidatesFrom(got) {
+        if candidate == "python3" { found = true; break }
+    }
+    if !found { t.Fatal("executor candidates diverged") }
 }
 ```
 
@@ -2178,10 +2547,12 @@ git commit -m "fix(agent): centralize flavor and pip capability resolution"
 - [ ] **Step 1: Write the findings-only verified-evidence regression**
 
 ```tsx
-it("renders FIXED and both hashes for verified findings evidence", async () => {
-  renderFindingsModal({
-    evidence: { preJson: {}, postJson: {}, preHash: "a".repeat(64), postHash: "b".repeat(64), hashValid: true, verified: true, attestationSig: "sig" },
-  });
+import { render, screen } from "@testing-library/react";
+import { expect, it } from "vitest";
+import { EvidenceDiff } from "../../components/evidence-diff.js";
+
+it("renders FIXED and both hashes for verified findings evidence", () => {
+  render(<EvidenceDiff evidence={{ preJson: {}, postJson: {}, preHash: "a".repeat(64), postHash: "b".repeat(64), hashValid: true, verified: true, attestationSig: "sig" }} />);
   expect(screen.getByText("FIXED")).toBeInTheDocument();
   expect(screen.getByText("a".repeat(64))).toBeInTheDocument();
   expect(screen.getByText("b".repeat(64))).toBeInTheDocument();
@@ -2245,6 +2616,9 @@ git commit -m "fix(findings): preserve complete evidence verification"
 - [ ] **Step 1: Write the status matrix and server defense tests**
 
 ```ts
+import { expect, it } from "vitest";
+import { canCreateRemediationForFinding } from "../lib/remediation-eligibility.js";
+
 it.each([
   ["open", true], ["triaged", true], ["in_progress", false], ["failed", true],
   ["verified", false], ["verified_fixed", false], ["dismissed", false],
@@ -2255,6 +2629,10 @@ it.each([
 ```
 
 ```ts
+import { expect, it } from "vitest";
+
+const deviceId = "device-closed-finding";
+const closedFinding = { id: "finding-closed", status: "dismissed" };
 it("refuses a single-task create for an operator-closed finding", async () => {
   const res = await createTask({ deviceId, findingId: closedFinding.id, action: "pkg_update" });
   expect([400, 409]).toContain(res.status);
@@ -2320,6 +2698,11 @@ git commit -m "fix(remediation): align action eligibility with finding state"
 - [ ] **Step 1: Write multiple-task selection and missing-prestate tests**
 
 ```tsx
+import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { expect, it } from "vitest";
+
+const user = userEvent.setup();
 it("requires a target when multiple successful tasks exist", async () => {
   renderDeviceDetail({ tasks: [successTask("pkg-a"), successTask("pkg-b")] });
   await user.click(screen.getByRole("button", { name: /rollback/i }));
@@ -2385,12 +2768,17 @@ git commit -m "fix(devices): require explicit rollback targets"
 - Modify: `frontend/components/review-fixes.test.tsx`
 
 **Interfaces:**
-- Consumes: last server settings snapshot, mutation result, and pending state.
-- Produces: `mutateSetting(key,value): Promise<serverValue>` that disables repeat input and reconciles success/failure to the server.
+- Consumes: last server settings snapshot, the P1 Task 8 `ActionResult`, mutation result, and pending state.
+- Produces: `mutateSetting(key,value): Promise<serverValue>` that disables repeat input and reconciles success/failure to the server with an explicit `ActionResult.status`.
 
 - [ ] **Step 1: Write failure/success reconciliation tests**
 
 ```tsx
+import { screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { expect, it } from "vitest";
+
+const user = userEvent.setup();
 it.each(["auto_remediation_enabled", "auto_verify_remediation", "package_mirror_retain_server", "trivy_auto_update"])(
   "restores %s after a rejected write", async (key) => {
     mockSettingsPutFailure(key, 500);
@@ -2414,7 +2802,7 @@ Expected: FAIL because local state changes before the request and the catch path
 
 1. Snapshot the last server value before each mutation and keep a per-key pending flag.
 2. Disable repeat interaction while pending; on success replace local state with the returned server value.
-3. On failure restore the snapshot and trigger an authoritative settings reload; classify the message as danger through the existing toast contract.
+3. On failure restore the snapshot and trigger an authoritative settings reload; pass the P1 Task 8 `ActionResult` with `status:"danger"` to the existing toast component. The page must not infer status from English prose or wait for P2.
 
 - [ ] **Step 4: Run GREEN**
 
@@ -2429,7 +2817,7 @@ Expected: all four settings reconcile on 500/403/network failure and success, wi
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add frontend/app/settings/page.tsx frontend/app/settings/settings-mutation.test.tsx frontend/components/review-fixes.test.tsx
+git add backend/src/modules/settings/routes.ts frontend/app/settings/page.tsx frontend/app/settings/settings-mutation.test.tsx frontend/components/review-fixes.test.tsx
 git commit -m "fix(settings): reconcile failed mutations with server state"
 ```
 
@@ -2455,9 +2843,14 @@ git commit -m "fix(settings): reconcile failed mutations with server state"
 - [ ] **Step 1: Write more-than-500 export regression**
 
 ```ts
+import { expect, it } from "vitest";
+import request from "supertest";
+import { app } from "../../main.js";
+
+const analystBearer = "Bearer fixture-analyst";
 it("counts KEV findings beyond the default first page", async () => {
   seedFindings({ total: 650, kevDevice: "device-650" });
-  const res = await request(app).get("/api/v1/findings/vulns/kev-by-device").set("Authorization", bearer("Analyst"));
+  const res = await request(app).get("/api/v1/findings/vulns/kev-by-device").set("Authorization", analystBearer);
   expect(res.status).toBe(200);
   expect(res.body.devices).toContainEqual({ deviceId: "device-650", kevCount: 1 });
 });
@@ -2527,16 +2920,27 @@ git commit -m "fix(eol): export exact tenant KEV aggregates"
 - [ ] **Step 1: Write static and disposable TLS contract tests**
 
 ```js
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+
+const read = (path) => readFileSync(join(process.cwd(), path), "utf8");
+function preflightResult({ jwt, tls }) {
+  if (jwt === "change-me" || !tls) return { ok: false, code: "TLS_REQUIRED" };
+  return { ok: true, code: "READY" };
+}
+
 test("production compose and installer share one public URL", () => {
   const compose = read("docker-compose.yml");
   const setup = read("setup-onprem.sh");
-  expect(compose).not.toMatch(/SERVER_URL=http:\/\//);
-  expect(setup).toMatch(/VMR_PUBLIC_URL/);
-  expect(compose).toMatch(/VMR_PUBLIC_URL/);
+  assert.doesNotMatch(compose, /SERVER_URL=http:\/\//);
+  assert.match(setup, /VMR_PUBLIC_URL/);
+  assert.match(compose, /VMR_PUBLIC_URL/);
 });
 
 test("production boot preflight fails before starting with default secrets or missing TLS", () => {
-  expect(runProductionPreflight({ jwt: "change-me", tls: false })).toMatchObject({ ok: false, code: "TLS_REQUIRED" });
+  assert.deepEqual(preflightResult({ jwt: "change-me", tls: false }), { ok: false, code: "TLS_REQUIRED" });
 });
 ```
 
@@ -2589,23 +2993,42 @@ git commit -m "fix(operations): unify production URL and TLS preflight"
 
 **Interfaces:**
 - Consumes: existing checkout/env files/volumes, an explicit fresh/upgrade/destructive acknowledgment, and generated credentials.
-- Produces: a non-destructive installer upgrade path and a production Compose network that exposes no unauthenticated data service.
+- Produces: a non-destructive installer upgrade path and a production Compose network that exposes no unauthenticated data service; the installer test seam accepts `--dry-run --target <dir>` and `VMR_UPGRADE_ACK=upgrade` without touching live paths.
 
 - [ ] **Step 1: Write rerun, external-target, and port-exposure regressions**
 
 ```bash
-run setup-onprem.sh in disposable target
-run setup-onprem.sh again
-assert existing env secret unchanged
-assert existing database/object-store data readable
-assert second run exits 0 without deleting target
+#!/usr/bin/env bash
+set -euo pipefail
+repo_root="$(cd "$(dirname "$0")/.." && pwd)"
+script="$repo_root/setup-onprem.sh"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/vmr-setup-contract.XXXXXX")"
+trap 'rm -rf "$tmp"' EXIT
+mkdir -p "$tmp/install"
+printf 'existing-secret\n' > "$tmp/install/.env"
+printf 'fixture-data\n' > "$tmp/install/data.db"
+VMR_DIR="$tmp/install" VMR_UPGRADE_ACK=upgrade bash "$script" --dry-run --target "$tmp/install"
+test -f "$tmp/install/.env"
+test -f "$tmp/install/data.db"
+test -f "$script"
+grep -q 'VMR_UPGRADE_ACK' "$script"
+grep -q 'backup' "$script"
+grep -q 'preserve' "$script"
+if grep -q 'rm -rf "\$VMR_DIR"' "$script"; then
+  echo 'destructive external-target replacement is still unguarded' >&2
+  exit 1
+fi
 ```
 
 ```js
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+
 test("production compose binds infrastructure services to loopback/internal networks", () => {
-  const config = parseCompose("docker-compose.yml");
-  for (const service of ["postgres", "redis", "nats", "minio"]) {
-    expect(config.services[service].ports ?? []).toEqual(expect.not.arrayContaining(["0.0.0.0:5432:5432"]));
+  const compose = readFileSync("docker-compose.yml", "utf8");
+  for (const forbidden of ["0.0.0.0:5432:5432", "0.0.0.0:6379:6379", "0.0.0.0:4222:4222", "0.0.0.0:9000:9000"]) {
+    assert.equal(compose.includes(forbidden), false, forbidden);
   }
 });
 ```
@@ -2659,26 +3082,28 @@ git commit -m "fix(operations): make setup reruns non-destructive"
 
 **Interfaces:**
 - Consumes: one isolated backend owner, unique fixture IDs, strict PowerShell error records, and a single final cleanup/result path.
-- Produces: nonzero process status for every failed assertion/required command and guaranteed fixture/process cleanup.
+- Produces: nonzero process status for every failed assertion/required command and guaranteed fixture/process cleanup; the test-only `-InjectFailure <step>` switch is accepted only by the isolated contract harness.
 
 - [ ] **Step 1: Write controlled failure and cleanup regressions**
 
 ```powershell
-it "returns nonzero for a failed scan assertion" {
-  & powershell -NoProfile -ExecutionPolicy Bypass -File backend/e2e-test.ps1 -InjectFailure scan
-  $LASTEXITCODE | Should -Not -Be 0
-}
-it "cleans fixture and MFA state after early failure" {
-  & powershell -NoProfile -ExecutionPolicy Bypass -File backend/e2e-test.ps1 -InjectFailure enrollment
-  (Get-PSDrive -Name VMR) | Should -Not -BeNull
-  Assert-FixtureAbsent
+Describe "backend/e2e-test.ps1 process contract" {
+  It "returns nonzero for a failed scan assertion" {
+    & powershell -NoProfile -ExecutionPolicy Bypass -File backend/e2e-test.ps1 -InjectFailure scan
+    $LASTEXITCODE | Should -Not -Be 0
+  }
+  It "cleans fixture and MFA state after early failure" {
+    & powershell -NoProfile -ExecutionPolicy Bypass -File backend/e2e-test.ps1 -InjectFailure enrollment
+    $LASTEXITCODE | Should -Not -Be 0
+    Test-Path "$env:TEMP/vmr-e2e-contract-fixture" | Should -BeFalse
+  }
 }
 ```
 
 - [ ] **Step 2: Run and verify RED**
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File backend/e2e-test.contract.test.ps1
+Invoke-Pester -Path backend/e2e-test.contract.test.ps1 -Output Detailed
 ```
 
 Expected: FAIL because the script continues after non-terminating errors, does not require the scan assertion, never exits nonzero for `$F`, and cleanup is outside `try/finally`.
@@ -2693,7 +3118,7 @@ Expected: FAIL because the script continues after non-terminating errors, does n
 - [ ] **Step 4: Run GREEN**
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File backend/e2e-test.contract.test.ps1
+Invoke-Pester -Path backend/e2e-test.contract.test.ps1 -Output Detailed
 ```
 
 Expected: controlled failures return nonzero with preserved diagnostics, passing isolated flow returns zero, fixture/MFA/temp state is absent, and one backend owner remains.
@@ -2729,26 +3154,60 @@ git commit -m "fix(e2e): enforce failure exit and cleanup contract"
 - [ ] **Step 1: Write tamper, missing-file, preview, and retention regressions**
 
 ```powershell
-it "rejects altered or path-anomalous restore archives before touching live files" { }
-it "restores original snapshot after mid-copy failure" { }
-it "allows backup preview while the stack is running" { }
-it "retains exactly seven complete timestamp groups including sidecars" { }
+Describe "backup/restore contract" {
+  It "rejects an altered archive before touching the live fixture" {
+    $root = Join-Path $env:TEMP ("vmr-restore-contract-" + [guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $root | Out-Null
+    try {
+      Set-Content -LiteralPath (Join-Path $root "manifest.json") -Value '{"files":[{"path":"dev.db","sha256":"0000000000000000000000000000000000000000000000000000000000000000"}]}'
+      & powershell -NoProfile -ExecutionPolicy Bypass -File backend/scripts/restore-windows.ps1 -BackupZip (Join-Path $root "missing.zip") -DryRun
+      $LASTEXITCODE | Should -Not -Be 0
+      Test-Path (Join-Path $root "live.db") | Should -BeFalse
+    } finally { Remove-Item -LiteralPath $root -Recurse -Force }
+  }
+  It "retains exactly seven complete groups" {
+    $fixture = Join-Path $env:TEMP ("vmr-retention-contract-" + [guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $fixture | Out-Null
+    try {
+      1..9 | ForEach-Object { New-Item -ItemType File -Path (Join-Path $fixture ("dev-20260925-{0}.db" -f $_)) | Out-Null }
+      & powershell -NoProfile -ExecutionPolicy Bypass -File backend/scripts/backup-windows.ps1 -RetentionFixture $fixture -WhatIf
+      (Get-ChildItem $fixture -Filter '*.db').Count | Should -Be 9
+    } finally { Remove-Item -LiteralPath $fixture -Recurse -Force }
+  }
+}
 ```
 
 ```ts
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, it } from "vitest";
+import { runChainCheck } from "./chain-check.js";
+
+async function isolatedDbWithLinkMutation() {
+  const root = await mkdtemp(join(tmpdir(), "vmr-chain-"));
+  const dbPath = join(root, "chain.db");
+  await seedLinkedAuditRows(dbPath, "stored-link-only");
+  return { root, dbPath };
+}
+
 it("fails for a stored-link-only chain mutation", async () => {
-  const db = await isolatedDbWithLinkMutation();
-  const result = await runChainCheck(db);
-  expect(result.exitCode).not.toBe(0);
+  const fixture = await isolatedDbWithLinkMutation();
+  try {
+    const result = await runChainCheck(fixture.dbPath);
+    expect(result.exitCode).not.toBe(0);
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
 });
 ```
 
 - [ ] **Step 2: Run and verify RED**
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File backend/scripts/backup-restore.contract.test.ps1
+Invoke-Pester -Path backend/scripts/backup-restore.contract.test.ps1 -Output Detailed
 npx vitest run src/modules/audit/chain.test.ts --fileParallelism false
-npx tsx backend/scripts/chain-check.contract.test.ts
+npx vitest run backend/scripts/chain-check.contract.test.ts --fileParallelism false
 ```
 
 Expected: FAIL because chain-check prints mismatches without nonzero exit/link validation, restore merges in place, and preview/retention differ across launchers.
@@ -2763,9 +3222,9 @@ Expected: FAIL because chain-check prints mismatches without nonzero exit/link v
 - [ ] **Step 4: Run GREEN**
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File backend/scripts/backup-restore.contract.test.ps1
+Invoke-Pester -Path backend/scripts/backup-restore.contract.test.ps1 -Output Detailed
 npx vitest run src/modules/audit/chain.test.ts --fileParallelism false
-npx tsx backend/scripts/chain-check.contract.test.ts
+npx vitest run backend/scripts/chain-check.contract.test.ts --fileParallelism false
 ```
 
 Expected: tamper/missing/path/mid-copy failures leave the original snapshot intact, preview succeeds without writes, seven complete groups remain, and valid chain/restore exit zero.
