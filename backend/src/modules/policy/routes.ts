@@ -193,18 +193,31 @@ policyRouter.post('/:id/trigger', authRequired, requireRole('SuperAdmin', 'Tenan
   const limit = String(configuredLimit);
   const extraVars = cfg.extraVars && typeof cfg.extraVars === 'object' && !Array.isArray(cfg.extraVars) ? cfg.extraVars : {};
   const templateId = cfg.templateId ?? process.env.AWX_TEMPLATE_ID;
+  // AG-002: the dry-run decision is POLICY-OWNED, exactly as the template,
+  // target, and variables are. `req.body.dryRun` is never read, and a
+  // `dryRun` key inside the policy's own extraVars is ordinary data - the
+  // adapter forces the signed value into the launch vars.
+  const dryRun = cfg.dryRun === true;
 
   // Dynamic import to avoid cycle; triggerAwxJob is the SAME adapter the
   // remediation and integration routes use, so there is one launch path.
   try {
     const { triggerAwxJob } = await import('../remediation/awx.js');
-    const result = await triggerAwxJob({ playbook, limit, extraVars: extraVars as any, templateId });
+    const result = await triggerAwxJob({ playbook, limit, extraVars: extraVars as any, templateId, dryRun });
+    if (result.simulated) {
+      // No job id exists for a simulation, so the response must not invent one.
+      try {
+        const a: any = await import('../audit/routes.js');
+        await a.appendAudit({ action: 'policy.playbook_dry_run', targetType: 'policy', targetId: found.id, afterJson: { playbook, limit, simulated: true, receipt: result.receipt } });
+      } catch {}
+      return res.json({ policyId: found.id, playbook, limit, ...result, jobId: null, jobIdText: '', triggered: false, simulated: true, dryRun: true, resultKind: 'dry_run' });
+    }
     // Audit hook
     try {
       const a: any = await import('../audit/routes.js');
       await a.appendAudit({ action: 'policy.playbook_triggered', targetType: 'policy', targetId: found.id, afterJson: { playbook, limit, jobId: result.jobId, stub: result.stub, receipt: result.receipt } });
     } catch {}
-    res.json({ policyId: found.id, playbook, limit, ...result, jobId: result.jobIdNumber ?? result.jobId, jobIdText: result.jobId, triggered: true });
+    res.json({ policyId: found.id, playbook, limit, ...result, jobId: result.jobIdNumber ?? result.jobId, jobIdText: result.jobId, triggered: true, simulated: false, resultKind: 'execution' });
   } catch (e: any) {
     res.status(500).json({ error: 'playbookTrigger failed', detail: String(e).slice(0, 400) });
   }
@@ -219,7 +232,7 @@ export function getOrchestratorConfig(): { enabled: boolean; orchestrator: strin
 }
 
 // Alias per spec naming
-export const playbookTrigger = async (opts: { playbook: string; limit: string; extraVars: Record<string, any>; templateId?: string | number }) => {
+export const playbookTrigger = async (opts: { playbook: string; limit: string; extraVars: Record<string, any>; templateId?: string | number; dryRun?: boolean }) => {
   const { triggerAwxJob } = await import('../remediation/awx.js');
   return triggerAwxJob(opts);
 };

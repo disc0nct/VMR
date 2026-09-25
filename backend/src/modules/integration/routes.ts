@@ -364,9 +364,13 @@ integrationRouter.post('/awx/dispatch', async (req, res) => {
     ...(taskParams && typeof taskParams === 'object' && !Array.isArray(taskParams) ? taskParams : {}),
     vmr_task_id: task.id,
     deviceId: task.deviceId,
-    dryRun: !!task.dryRun,
   };
   const playbook = String(policyConfig.playbook || policyConfig.playbookFile || '').trim();
+  // AG-002: the task row's dryRun is the value the command store proved equal
+  // to the signed envelope at commit time, and `req.body.dryRun` is never read
+  // here - a caller flag cannot launch an AWX job for a task the server signed
+  // as a dry run, nor suppress one for a task it signed as real.
+  const dryRun = !!task.dryRun;
   try {
     const { triggerAwxJob } = await import('../remediation/awx.js');
     const result = await triggerAwxJob({
@@ -374,7 +378,25 @@ integrationRouter.post('/awx/dispatch', async (req, res) => {
       limit,
       extraVars,
       templateId: policyConfig.templateId ?? process.env.AWX_TEMPLATE_ID,
+      dryRun,
     });
+    if (result.simulated) {
+      // No job id exists for a simulation: return the local result and emit no
+      // dispatched notification.
+      return res.json({
+        dispatched: false,
+        simulated: true,
+        dryRun: true,
+        resultKind: 'dry_run',
+        exitCode: 0,
+        jobId: null,
+        jobIdText: '',
+        stub: true,
+        playbook,
+        limit,
+        receipt: result.receipt,
+      });
+    }
     // Dispatch receipt: which server-resolved template/target, never the vars.
     try {
       const d: any = await import('./dispatcher.js');
@@ -382,6 +404,8 @@ integrationRouter.post('/awx/dispatch', async (req, res) => {
     } catch {}
     return res.json({
       dispatched: true,
+      simulated: false,
+      resultKind: 'execution',
       jobId: result.jobIdNumber ?? result.jobId,
       jobIdText: result.jobId,
       stub: result.stub,

@@ -20,6 +20,13 @@ async function issuePostureCommand(input: {
   deviceId: string;
   action: string;
   params: Record<string, unknown>;
+  /**
+   * AG-002: the outer SIGNED dry-run field. Posture audit requests and posture
+   * remediations are always issued as real work, so the value is stated
+   * explicitly here rather than left to a default: every producer declares it,
+   * and a `dryRun` key inside `params` is ordinary data the agent ignores.
+   */
+  dryRun?: boolean;
 }): Promise<CommandEnvelopeV1> {
   let tenantId: string | null = null;
   try {
@@ -32,7 +39,7 @@ async function issuePostureCommand(input: {
     deviceId: input.deviceId,
     tenantId,
     action: input.action,
-    dryRun: false,
+    dryRun: input.dryRun === true,
     params: input.params,
     artifacts: deriveCommandArtifacts(input.params, { keyId: serverKeyId() }),
   });

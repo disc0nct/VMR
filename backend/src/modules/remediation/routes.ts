@@ -825,7 +825,7 @@ remediationRouter.post('/bulk-create', async (req: any, res) => {
       // queue 42 identical installs. A live task whose target already covers
       // this finding's required fix absorbs it; one with a LOWER target is
       // upgraded (params re-signed) so a single install fixes every CVE.
-      const openDup: any = await prisma.remediationTask.findFirst({ where: { status: { in: ['pending_approval', 'scheduled', 'dispatched', 'executing'] }, OR: [{ findingId: fid }, { deviceId: f.deviceId, action, targetPkg: pkg }] }, select: { id: true, findingId: true, paramsJson: true } });
+      const openDup: any = await prisma.remediationTask.findFirst({ where: { status: { in: ['pending_approval', 'scheduled', 'dispatched', 'executing'] }, OR: [{ findingId: fid }, { deviceId: f.deviceId, action, targetPkg: pkg }] }, select: { id: true, findingId: true, paramsJson: true, dryRun: true } });
       if (openDup && (openDup.findingId === fid || kernelPinned)) { skipped.push({ findingId: fid, reason: 'task already queued' }); continue; }
       if (openDup && !kernelPinned) {
         let curTarget = '';
@@ -850,8 +850,10 @@ remediationRouter.post('/bulk-create', async (req: any, res) => {
             // a queue-coalesced task never ships the superseded short hash. The
             // identity comes from the open task row plus this finding's device -
             // the coalesce query only selected the fields the comparison needed.
+            // AG-002: the queued task's OWN dryRun is carried over. Coalescing
+            // must not promote a simulated task into a real one.
             const raised = await issueTaskCommand({
-              task: { id: openDup.id, deviceId: f.deviceId, tenantId: f.tenantId || tenantId, action, dryRun: false },
+              task: { id: openDup.id, deviceId: f.deviceId, tenantId: f.tenantId || tenantId, action, dryRun: !!openDup.dryRun },
               params: np,
               persistence: 'delivery',
             });
@@ -2173,9 +2175,18 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
   if (!issuedEnvelope) {
     return res.status(503).json({ error: 'Command envelope could not be issued — retry shortly', code: 'COMMAND_ENVELOPE_UNAVAILABLE' });
   }
-  // Dispatched = work is on the wire -> finding reads in_progress.
-  await promoteLinkedFinding(task.findingId, 'in_progress', ['open', 'triaged', 'remediation_approved', 'failed']);
-  audit('remediation.dispatched', task.id, { windowId: effectiveWindowId, group, orchestrator: useAwx ? 'awx' : 'agent' });
+  // AG-002: the ONE dry-run decision for this dispatch, read from the signed
+  // envelope. `task.dryRun` and any body/param flag are NOT consulted: the
+  // command store proved the envelope's outer signed field equals the task
+  // column at commit time, and the envelope is the value that was actually put
+  // on the wire.
+  const signedDryRun = issuedEnvelope.dryRun === true;
+  // Dispatched = work is on the wire -> finding reads in_progress. A signed dry
+  // run puts NOTHING in progress, so it must not claim the finding either.
+  if (!signedDryRun) {
+    await promoteLinkedFinding(task.findingId, 'in_progress', ['open', 'triaged', 'remediation_approved', 'failed']);
+  }
+  audit('remediation.dispatched', task.id, { windowId: effectiveWindowId, group, orchestrator: useAwx ? 'awx' : 'agent', dryRun: signedDryRun, simulated: signedDryRun });
 
   if (useAwx) {
     // AWX bridge: launch job template with limit+extra_vars
@@ -2189,7 +2200,7 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
       const policyVars = awxPolicyConfig.extraVars && typeof awxPolicyConfig.extraVars === 'object' && !Array.isArray(awxPolicyConfig.extraVars)
         ? awxPolicyConfig.extraVars
         : {};
-      const extraVars = { ...policyVars, ...taskParams, vmr_task_id: task.id, deviceId: task.deviceId, dryRun: !!task.dryRun };
+      const extraVars = { ...policyVars, ...taskParams, vmr_task_id: task.id, deviceId: task.deviceId, dryRun: signedDryRun };
       const playbook = getPlaybookForTask(task, awxPolicyConfig.extraVars);
       // Target host: the task's own device. No body override.
       let limitHost = task.deviceId;
@@ -2200,15 +2211,34 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
         } catch {}
       }
       const templateId = awxPolicyConfig.templateId ?? process.env.AWX_TEMPLATE_ID;
-      const awxRes = await triggerAwxJob({ playbook, limit: limitHost, extraVars, templateId });
+      const awxRes = await triggerAwxJob({ playbook, limit: limitHost, extraVars, templateId, dryRun: signedDryRun });
+      if (awxRes.simulated) {
+        // AG-002: a signed dry run records the local simulation only - no job id
+        // (none exists), no dispatched notification, and NO fallback agent
+        // command below, because "simulate through AWX" must never become "run
+        // it on the agent instead".
+        const withSim = await updateTask(task.id, where, {
+          resultJson: { simulated: true, dryRun: true, resultKind: 'dry_run', awxJobId: null, awxStub: true, awxUrl: null, playbook, limit: limitHost, dispatchedAt: new Date().toISOString(), awxReceipt: awxRes.receipt, extraVars },
+        });
+        audit('remediation.awx_dry_run', task.id, { playbook, limit: limitHost, simulated: true, receipt: awxRes.receipt });
+        return res.json({ task: withSim, dispatched: false, simulated: true, dryRun: true, resultKind: 'dry_run', exitCode: 0, orchestrator: 'awx', playbook, limit: limitHost, window: win, precheck: { ...pre.checks, source: precheckSource, unverified: precheckSource === 'unverified-default' }, awx: { ...awxRes, jobId: null } });
+      }
       // Persist AWX jobId into task resultJson for convergence (same POST /:id/result flow)
       const withAwx = await updateTask(task.id, where, {
         resultJson: { awxJobId: awxRes.jobId, awxStub: awxRes.stub, awxUrl: awxRes.url, playbook, limit: limitHost, dispatchedAt: new Date().toISOString(), awxReceipt: awxRes.receipt, extraVars },
       });
       audit('remediation.awx_dispatched', task.id, { jobId: awxRes.jobId, playbook, limit: limitHost, stub: awxRes.stub, receipt: awxRes.receipt });
       try { const d: any = await import('../integration/dispatcher.js'); await d.dispatch('remediation.awx_dispatched', { task: withAwx, awx: awxRes }); } catch {}
-      return res.json({ task: withAwx, dispatched: true, awx: awxRes, orchestrator: 'awx', playbook, limit: limitHost, window: win, precheck: { ...pre.checks, source: precheckSource, unverified: precheckSource === 'unverified-default' } });
+      return res.json({ task: withAwx, dispatched: true, simulated: false, awx: awxRes, orchestrator: 'awx', playbook, limit: limitHost, window: win, precheck: { ...pre.checks, source: precheckSource, unverified: precheckSource === 'unverified-default' } });
     } catch (e: any) {
+      // AG-002: a signed dry run NEVER falls back to an agent command. The
+      // fallback exists to keep real work moving when the orchestrator is down;
+      // using it for a simulation would launch the very work that was asked to
+      // be simulated.
+      if (signedDryRun) {
+        audit('remediation.awx_dry_run_failed', task.id, { error: String(e).slice(0, 200) });
+        return res.status(503).json({ error: 'Signed dry run could not be evaluated - nothing was launched', code: 'DRY_RUN_UNAVAILABLE', simulated: true, dryRun: true, resultKind: 'dry_run' });
+      }
       // fallback to agent push if AWX launch throws (Task 6 Phase A: NATS-first, local fallback)
       try {
         const { publishCommand } = await import('../../worker/command-bus.js');
@@ -2224,7 +2254,7 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
     const { publishCommand } = await import('../../worker/command-bus.js');
     await publishCommand(task.deviceId, [commandWireItem(issuedEnvelope)]);
   } catch {}
-  res.json({ task: updated, dispatched: true, orchestrator: 'agent', window: win, precheck: { ...pre.checks, source: precheckSource, unverified: precheckSource === 'unverified-default' } });
+  res.json({ task: updated, dispatched: true, simulated: signedDryRun, dryRun: signedDryRun, resultKind: signedDryRun ? 'dry_run' : 'execution', orchestrator: 'agent', window: win, precheck: { ...pre.checks, source: precheckSource, unverified: precheckSource === 'unverified-default' } });
 }
 
 // Thin route wrapper - all logic lives in dispatchTaskCore (shared with the
@@ -2614,6 +2644,10 @@ remediationRouter.post('/:id/rollback', async (req, res) => {
   // AG-001: the inverse command is issued through the same producer seam and
   // carries its OWN fresh nonce - the original task's signature is never
   // copied onto the compensating task.
+  // AG-002: the inverse INHERITS the source task's signed dry-run value. A
+  // rollback of a simulated task must simulate too; hardcoding false here was a
+  // way to turn "show me what undoing this would do" into "undo it".
+  const inverseDryRun = !!task.dryRun;
   let rollbackEnvelope: CommandEnvelopeV1 | null = null;
   if (where === 'db') {
     try {
@@ -2630,13 +2664,13 @@ remediationRouter.post('/:id/rollback', async (req, res) => {
           payloadHash,
           signature,
           status: 'dispatched',
-          dryRun: false,
+          dryRun: inverseDryRun,
           rollbackJson: (isSqlite ? JSON.stringify({ preState: pre, inverseFrom: task.id, command: inverse.command }) : { preState: pre, inverseFrom: task.id, command: inverse.command }) as any,
         } as any,
       });
       rollbackTask = serializeTask(created);
       try {
-        rollbackEnvelope = await issueTaskCommand({ task: created, params: newParams, action: String(inverse.action), persistence: 'delivery' });
+        rollbackEnvelope = await issueTaskCommand({ task: created, params: newParams, action: String(inverse.action), persistence: 'delivery', dryRun: inverseDryRun });
         await stampTaskSignature(created.id, rollbackEnvelope);
         rollbackTask = { ...rollbackTask, payloadHash: rollbackEnvelope.payloadHash, signature: rollbackEnvelope.signature };
       } catch (e) {
@@ -2644,8 +2678,11 @@ remediationRouter.post('/:id/rollback', async (req, res) => {
       }
       // The inverse compensating task is created ALREADY dispatched (it is
       // live work on the same finding): reflect that on the finding status so
-      // the queue shows 'in progress' for the undo, not a stale 'open'.
-      await promoteLinkedFinding(task.findingId, 'in_progress', ['open']);
+      // the queue shows 'in progress' for the undo, not a stale 'open'. A
+      // simulated inverse is not live work.
+      if (!inverseDryRun) {
+        await promoteLinkedFinding(task.findingId, 'in_progress', ['open']);
+      }
     } catch (e) {
       // fallback to memory if DB create fails
       (remediationRouter as any).memoryTasks = (remediationRouter as any).memoryTasks || [];
@@ -2659,7 +2696,7 @@ remediationRouter.post('/:id/rollback', async (req, res) => {
         payloadHash,
         signature,
         status: 'dispatched',
-        dryRun: false,
+        dryRun: inverseDryRun,
         rollbackJson: { preState: pre, inverseFrom: task.id, command: inverse.command },
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
@@ -2680,7 +2717,7 @@ remediationRouter.post('/:id/rollback', async (req, res) => {
       payloadHash,
       signature,
       status: 'dispatched',
-      dryRun: false,
+      dryRun: inverseDryRun,
       rollbackJson: { preState: pre, inverseFrom: task.id, command: inverse.command },
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
@@ -2697,7 +2734,7 @@ remediationRouter.post('/:id/rollback', async (req, res) => {
     } else {
       // Memory-fallback rows have no store: sign here so the agent still gets a
       // canonical envelope instead of the legacy short-hash shape.
-      rollbackEnvelope = await issueTaskCommand({ task: rollbackTask, params: newParams, action: String(inverse.action), persistence: 'delivery' });
+      rollbackEnvelope = await issueTaskCommand({ task: rollbackTask, params: newParams, action: String(inverse.action), persistence: 'delivery', dryRun: inverseDryRun });
       await publishCommand(task.deviceId, [commandWireItem(rollbackEnvelope)]);
     }
   } catch {}
@@ -2726,6 +2763,10 @@ remediationRouter.post('/:id/retry', async (req, res) => {
   const params: any = parseJsonField((task as any).paramsJson) || {};
   const payloadHash = hashPayloadShort(params);
   const signature = signCommand(payloadHash);
+  // AG-002: a retry INHERITS the failed attempt's signed dry-run value. A
+  // simulation that silently became real on retry is the exact failure mode
+  // this closes.
+  const retryDryRun = !!task.dryRun;
   if (where === 'db' && await isDbAvailable()) {
     const isSqlite = isSqliteUrl();
     const clone: any = await prisma.remediationTask.create({
@@ -2739,14 +2780,14 @@ remediationRouter.post('/:id/retry', async (req, res) => {
         payloadHash,
         signature,
         status: 'pending_approval',
-        dryRun: false,
+        dryRun: retryDryRun,
       } as any,
     });
     const mapped = serializeTask(clone);
     // AG-001: a retry is a NEW task with its own canonical envelope (and its own
     // nonce at dispatch). The failed attempt's signature is never carried over.
     try {
-      const retryEnvelope = await issueTaskCommand({ task: clone, params, persistence: 'delivery' });
+      const retryEnvelope = await issueTaskCommand({ task: clone, params, persistence: 'delivery', dryRun: retryDryRun });
       await stampTaskSignature(clone.id, retryEnvelope);
       mapped.payloadHash = retryEnvelope.payloadHash;
       mapped.signature = retryEnvelope.signature;
@@ -2768,7 +2809,7 @@ remediationRouter.post('/:id/retry', async (req, res) => {
     payloadHash,
     signature,
     status: 'pending_approval',
-    dryRun: false,
+    dryRun: retryDryRun,
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   };

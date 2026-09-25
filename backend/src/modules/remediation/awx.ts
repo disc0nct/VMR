@@ -147,6 +147,14 @@ export interface TriggerAwxJobOpts {
   limit: string;
   extraVars: Record<string, any>;
   templateId?: string | number;
+  /**
+   * AG-002: the SIGNED dry-run value, copied from the verified command
+   * envelope (or the task row the store proved equal to it). This is the ONLY
+   * input that decides whether a job is launched. A `dryRun` key inside
+   * `extraVars` - which is caller-influenced data, not a signed field - is
+   * overwritten below and can neither launch a job nor suppress one.
+   */
+  dryRun?: boolean;
 }
 
 /**
@@ -168,6 +176,10 @@ export interface AwxLaunchReceipt {
   /** sha256 of the extra_vars actually sent - an audit handle, not the values. */
   extraVarsHash: string;
   dispatchedAt: string;
+  /** AG-002: the signed dry-run decision this launch (or non-launch) came from. */
+  dryRun: boolean;
+  simulated: boolean;
+  resultKind: string;
 }
 
 export interface TriggerAwxJobResult {
@@ -178,8 +190,15 @@ export interface TriggerAwxJobResult {
   url?: string;
   playbook?: string;
   limit?: string;
+  templateId?: string;
   status?: number;
   ok?: boolean;
+  warning?: string;
+  /** AG-002: true when nothing was launched and the call was a simulation. */
+  dryRun?: boolean;
+  simulated?: boolean;
+  resultKind?: string;
+  exitCode?: number;
   receipt: AwxLaunchReceipt;
 }
 
@@ -217,6 +236,9 @@ function awxReceipt(input: {
   ok: boolean;
   stub: boolean;
   extraVarsHash: string;
+  dryRun: boolean;
+  simulated: boolean;
+  resultKind: string;
 }): AwxLaunchReceipt {
   return {
     version: 1,
@@ -230,6 +252,38 @@ function awxReceipt(input: {
     stub: input.stub,
     extraVarsHash: input.extraVarsHash,
     dispatchedAt: new Date().toISOString(),
+    dryRun: input.dryRun,
+    simulated: input.simulated,
+    resultKind: input.resultKind,
+  };
+}
+
+/**
+ * AG-002: the local, offline result a signed dry run returns. There is no
+ * network request, no job id (an empty string, never a fabricated
+ * `awx-stub-*`), and no fallback agent command - a simulation that quietly
+ * turned into a real agent push would be worse than no simulation at all.
+ */
+function awxDryRunResult(opts: { playbook: string; limit: string; templateId: string; extraVarsHash: string }): TriggerAwxJobResult {
+  const { playbook, limit, templateId, extraVarsHash } = opts;
+  logger.info({ playbook, limit, templateId, extraVarsHash }, "AWX dry run: no job launched");
+  return {
+    stub: true,
+    dryRun: true,
+    simulated: true,
+    resultKind: "dry_run",
+    exitCode: 0,
+    jobId: "",
+    jobIdNumber: null,
+    playbook,
+    limit,
+    templateId,
+    ok: true,
+    warning: 'Signed dry run: no AWX job was launched, no job id exists, and no agent command was issued',
+    receipt: awxReceipt({
+      templateId, playbook, limit, jobId: "", url: "awx://dry-run", status: 0, ok: true, stub: true,
+      extraVarsHash, dryRun: true, simulated: true, resultKind: "dry_run",
+    }),
   };
 }
 
@@ -241,9 +295,19 @@ function awxJobIdNumber(raw: unknown): number | null {
 export async function triggerAwxJob(opts: TriggerAwxJobOpts): Promise<TriggerAwxJobResult> {
   const playbook = opts.playbook;
   const limit = opts.limit;
-  const extraVars = opts.extraVars || {};
+  // AG-002: `dryRun` is the SIGNED decision and nothing else may set it. The
+  // copy is forced AFTER the caller-supplied vars are spread, so a `dryRun`
+  // key smuggled in through task params / policy vars / a request body is
+  // ordinary data: it can neither launch a job for a signed dry run nor put a
+  // real job into check mode.
+  const dryRun = opts.dryRun === true;
+  const extraVars: Record<string, any> = { ...(opts.extraVars || {}) };
+  extraVars.dryRun = dryRun;
   const templateId = resolveAwxTemplateId(opts.templateId);
   const extraVarsHash = awxExtraVarsHash(extraVars);
+  // The dry-run branch is FIRST: before the air-gapped stub, before the AWX URL
+  // is built, before any socket is opened, and before any job id exists.
+  if (dryRun) return awxDryRunResult({ playbook, limit, templateId, extraVarsHash });
   // Air-gapped / dev stub: no AWX_URL -> no network. Explicit stub shape so callers
   // never mistake it for a real launch: stub:true + Warning + ok:true (dev) vs ok:false (error).
   if (!process.env.AWX_URL) {
@@ -255,9 +319,14 @@ export async function triggerAwxJob(opts: TriggerAwxJobOpts): Promise<TriggerAwx
       jobIdNumber: null,
       playbook,
       limit,
+      templateId,
+      dryRun: false,
+      simulated: false,
+      resultKind: "execution",
+      exitCode: 0,
       ok: true,
       warning: 'AWX_URL not configured - agent push path used (awx-stub)',
-      receipt: awxReceipt({ templateId, playbook, limit, jobId, url: `awx://stub/${templateId}`, status: 0, ok: true, stub: true, extraVarsHash }),
+      receipt: awxReceipt({ templateId, playbook, limit, jobId, url: `awx://stub/${templateId}`, status: 0, ok: true, stub: true, extraVarsHash, dryRun: false, simulated: false, resultKind: "execution" }),
     } as any;
   }
   const awxUrl = process.env.AWX_URL.replace(/\/+$/, "");
@@ -306,7 +375,12 @@ export async function triggerAwxJob(opts: TriggerAwxJobOpts): Promise<TriggerAwx
       ok: !!res.ok,
       playbook,
       limit,
-      receipt: awxReceipt({ templateId, playbook, limit, jobId, url, status: res.status, ok: !!res.ok, stub: false, extraVarsHash }),
+      templateId,
+      dryRun: false,
+      simulated: false,
+      resultKind: "execution",
+      exitCode: 0,
+      receipt: awxReceipt({ templateId, playbook, limit, jobId, url, status: res.status, ok: !!res.ok, stub: false, extraVarsHash, dryRun: false, simulated: false, resultKind: "execution" }),
     };
   } catch (e: any) {
     logger.warn({ playbook, limit, err: String(e).slice(0, 200) }, "AWX launch failed - returning error stub (ok:false, stub:true)");
@@ -318,9 +392,14 @@ export async function triggerAwxJob(opts: TriggerAwxJobOpts): Promise<TriggerAwx
       jobIdNumber: null,
       playbook,
       limit,
+      templateId,
+      dryRun: false,
+      simulated: false,
+      resultKind: "execution",
+      exitCode: 0,
       ok: false,
       warning: 'AWX unreachable - fell back to agent push (awx-error-stub)',
-      receipt: awxReceipt({ templateId, playbook, limit, jobId, url: `awx://error/${templateId}`, status: 0, ok: false, stub: true, extraVarsHash }),
+      receipt: awxReceipt({ templateId, playbook, limit, jobId, url: `awx://error/${templateId}`, status: 0, ok: false, stub: true, extraVarsHash, dryRun: false, simulated: false, resultKind: "execution" }),
     } as any;
   }
 }

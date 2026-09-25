@@ -2082,6 +2082,15 @@ export function buildSelfUpdateCommand(input: {
   sizeBytes: number;
   sha256: string;
   keyId: string;
+  /**
+   * AG-002: the OUTER SIGNED dry-run field, not a params key. Self-update is
+   * always issued as a real command by the only caller (`maybeSelfUpdateCommand`
+   * below, after the device reported a genuinely different binary hash), so this
+   * defaults to false - but it is an explicit signed field rather than a
+   * hardcoded literal buried in the body, so a future simulate path cannot
+   * smuggle the decision through a param.
+   */
+  dryRun?: boolean;
   now?: Date;
   expiresAt?: Date;
 }): CommandEnvelopeV1 {
@@ -2104,7 +2113,8 @@ export function buildSelfUpdateCommand(input: {
     tenantId: null,
     action: 'self_update',
     params: { binaryUrl: url, binarySha256: sha256, binaryFile: String(input?.binaryFile || '') },
-    dryRun: false,
+    // AG-002: the signed field, and NOTHING in params may override it.
+    dryRun: input.dryRun === true,
     nonce: randomBytes(32).toString('base64url'),
     issuedAt: now.toISOString(),
     expiresAt: expiresAt.toISOString(),
@@ -2168,6 +2178,9 @@ async function collectCommands(deviceId: string): Promise<{ commands: any[]; sca
         deviceId,
         tenantId: t.tenantId ? String(t.tenantId) : deviceTenantId,
         action: String(t.action),
+        // AG-002: a heartbeat re-delivery re-signs the SAME task, so the signed
+        // dry-run field is carried from the row rather than defaulted. A
+        // re-delivery must never upgrade a simulation into real work.
         dryRun: !!t.dryRun,
         params,
         artifacts: deriveCommandArtifacts(params, { keyId: serverKeyId() }),
@@ -2200,6 +2213,9 @@ async function collectCommands(deviceId: string): Promise<{ commands: any[]; sca
           deviceId,
           tenantId: deviceTenantId,
           action: 'run_scan',
+          // AG-002: explicit signed field. A scan is always issued as real work;
+          // the value is stated rather than inherited so the dry-run invariant is
+          // visible at every producer.
           dryRun: false,
           params,
         });

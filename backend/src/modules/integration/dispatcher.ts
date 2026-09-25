@@ -496,10 +496,21 @@ export async function createGlpiTicket(payload: any): Promise<{ id: number | str
 // returns the adapter's launch receipt so an operator can see which template the
 // job actually went to. A caller-selected template/limit/vars never reaches AWX
 // through this path - the routes resolve those from the tenant's own policy.
-export async function dispatchToAWX(opts: { playbook: string; limit: string; extraVars: Record<string, any>; templateId?: string | number }): Promise<{ stub: boolean; jobId: string; jobIdNumber: number | null; url?: string; provider: string; receipt: any }> {
+//
+// AG-002: `opts.dryRun` is the SIGNED dry-run value, copied from the verified
+// command envelope by the caller. A dry run returns the adapter's local
+// simulation with no job id, and this dispatcher emits NO hub log entry and NO
+// `remediation.awx_dispatched` notification for it - a simulation that produced
+// a dispatched-looking audit record and a webhook would be a lie with a
+// blast radius.
+export async function dispatchToAWX(opts: { playbook: string; limit: string; extraVars: Record<string, any>; templateId?: string | number; dryRun?: boolean }): Promise<{ stub: boolean; jobId: string; jobIdNumber: number | null; url?: string; provider: string; receipt: any; dryRun: boolean; simulated: boolean; resultKind: string; exitCode: number }> {
   try {
     const { triggerAwxJob } = await import('../remediation/awx.js');
     const r = await triggerAwxJob(opts);
+    if (r.simulated) {
+      logger.info({ playbook: opts.playbook, limit: opts.limit, receipt: r.receipt }, 'AWX dry run via dispatcher - no job launched, no job id');
+      return { ...r, dryRun: true, simulated: true, resultKind: 'dry_run', exitCode: 0, provider: 'awx-dry-run' };
+    }
     const provider = r.stub ? 'awx-stub' : 'awx';
     // log via dispatchLog for hub UI parity
     pushLog({
@@ -516,10 +527,16 @@ export async function dispatchToAWX(opts: { playbook: string; limit: string; ext
     logger.info({ playbook: opts.playbook, limit: opts.limit, jobId: r.jobId, stub: r.stub, receipt: r.receipt }, 'AWX dispatch via dispatcher');
     // also emit generic dispatch for audit trail
     await dispatch('remediation.awx_dispatched', { playbook: opts.playbook, limit: opts.limit, jobId: r.jobId, stub: r.stub, provider, receipt: r.receipt }).catch(() => {});
-    return { ...r, provider };
+    return { ...r, dryRun: false, simulated: false, resultKind: 'execution', exitCode: 0, provider };
   } catch (e: any) {
     logger.warn({ err: String(e).slice(0, 200) }, 'AWX dispatcher failed');
-    return { stub: true, jobId: `awx-error-${Date.now()}`, jobIdNumber: null, provider: 'awx-error', receipt: null };
+    if (opts.dryRun === true) {
+      // A dry run must never leave this function through the failure path with a
+      // fabricated job id: no job exists, so the honest answer is the same
+      // local simulation with an empty id.
+      return { stub: true, jobId: '', jobIdNumber: null, provider: 'awx-dry-run', receipt: null, dryRun: true, simulated: true, resultKind: 'dry_run', exitCode: 0 };
+    }
+    return { stub: true, jobId: `awx-error-${Date.now()}`, jobIdNumber: null, provider: 'awx-error', receipt: null, dryRun: false, simulated: false, resultKind: 'execution', exitCode: 0 };
   }
 }
 

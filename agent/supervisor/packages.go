@@ -163,6 +163,33 @@ func verifySignedArtifact(artifacts []CommandArtifactV1, rawURL, wantSHA256 stri
 	return nil
 }
 
+// --- AG-002: the dry-run download gate -------------------------------------
+//
+// A signed dry run must not open a socket, and it must not be decided by
+// anything other than the envelope's OUTER signed field. verifySignedArtifact
+// is the AG-001 binding (the URL/digest/size/keyId must match a signed record);
+// this wrapper is the AG-002 pre-gate in front of it: a dry run is refused
+// BEFORE the artifact lookup, so a simulation can never be one refactor away
+// from downloading and running third-party bytes.
+//
+// `dryRun` is passed in from the verified envelope by `execute`, which receives
+// it from executeSignedEnvelope. A params key named "dryRun" never reaches here.
+func refuseArtifactDownloadWhenDryRun(dryRun bool, rawURL string) error {
+	if dryRun {
+		return fmt.Errorf("signed dry run: refusing to download %q", rawURL)
+	}
+	return nil
+}
+
+// verifySignedArtifactForCommand is the gate every command-driven artifact
+// download goes through: dry-run refusal first, then the AG-001 binding.
+func verifySignedArtifactForCommand(dryRun bool, artifacts []CommandArtifactV1, rawURL, wantSHA256 string, wantSize int64) error {
+	if err := refuseArtifactDownloadWhenDryRun(dryRun, rawURL); err != nil {
+		return err
+	}
+	return verifySignedArtifact(artifacts, rawURL, wantSHA256, wantSize)
+}
+
 var msiShaRe = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 
 // installMsiFromURL installs a server-mirrored app installer with msiexec

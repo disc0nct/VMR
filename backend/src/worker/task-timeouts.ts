@@ -167,6 +167,9 @@ export async function sweepTimedOutTasks(now: number = Date.now()): Promise<Swee
             payloadHash: t.payloadHash,
             signature: t.signature,
             status: 'scheduled',
+            // AG-002: the retry inherits the timed-out attempt's SIGNED dry-run
+            // value. A sweep that silently promoted a simulation to real work
+            // would be an unattended privilege escalation.
             dryRun: Boolean(t.dryRun),
           } as any,
         });
@@ -186,7 +189,10 @@ export async function sweepTimedOutTasks(now: number = Date.now()): Promise<Swee
           orderBy: { createdAt: 'desc' },
         });
         if (clone) {
-          const envelope = await issueTaskCommand({ task: clone, params, persistence: 'delivery' });
+          // AG-002: re-sign the retry with ITS OWN signed dry-run value. The
+          // clone row is the source of truth (it inherited it at create above),
+          // so the sweep can never re-sign a simulation as a real command.
+          const envelope = await issueTaskCommand({ task: clone, params, persistence: 'delivery', dryRun: Boolean(clone.dryRun) });
           await stampTaskSignature(clone.id, envelope);
         }
       } catch (e) {

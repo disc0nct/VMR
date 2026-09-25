@@ -110,7 +110,8 @@ export type CommandEnvelopeErrorCode =
   | "COMMAND_ENVELOPE_EXPIRED"
   | "COMMAND_ENVELOPE_HASH"
   | "COMMAND_ENVELOPE_SIGNATURE"
-  | "COMMAND_ENVELOPE_KEY";
+  | "COMMAND_ENVELOPE_KEY"
+  | "COMMAND_ENVELOPE_DRY_RUN";
 
 export class CommandEnvelopeError extends Error {
   readonly code: CommandEnvelopeErrorCode;
@@ -439,4 +440,120 @@ export function deriveCommandArtifacts(
     artifacts.push({ kind: pair.kind, url, sizeBytes, sha256, keyId });
   }
   return artifacts;
+}
+
+// ---------------------------------------------------------------------------
+// AG-002: the signed dry-run branch.
+//
+// `dryRun` is an OUTER SIGNED field. It is the ONLY input that selects
+// simulation, and it is read before any package manager, downloader, filesystem
+// mutator, service call, process creation, or AWX request happens. A `params`
+// key literally named "dryRun" is ordinary untrusted data: reading it anywhere
+// near this decision would let a command param both re-enable execution inside
+// a signed dry run and manufacture a simulation for a real one.
+// ---------------------------------------------------------------------------
+
+/** Hard cap on the returned plan, mirrored by the Go agent's identical cap. */
+export const MAX_SIMULATION_PLAN_STEPS = 8;
+
+/**
+ * The allow-listed plan, keyed by action. Every step is a FIXED LITERAL: no
+ * param value is echoed in, so a hostile params blob cannot smuggle text into a
+ * plan an operator reads as trusted. An action outside the table gets the
+ * generic two-step plan rather than an invented one.
+ */
+const SIMULATION_PLANS: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  patch_install: ["verify signed command envelope", "resolve signed msu artifact record", "skip installer download", "skip wusa/dism installation", "skip post-install KB probe"],
+  pkg_update: ["verify signed command envelope", "resolve package manager for this host", "skip package upgrade", "skip package manager fact refresh"],
+  pip_update: ["verify signed command envelope", "resolve pip interpreter", "skip pip upgrade"],
+  npm_update: ["verify signed command envelope", "resolve npm installation", "skip npm upgrade"],
+  software_remove: ["verify signed command envelope", "resolve package manager for this host", "skip package removal", "skip purge of cached package artifacts"],
+  service_disable: ["verify signed command envelope", "skip service stop and start-type change"],
+  registry_set: ["verify signed command envelope", "skip registry value write"],
+  firewall_rule: ["verify signed command envelope", "skip firewall rule add and reload"],
+  config_hardening: ["verify signed command envelope", "skip configuration hardening change"],
+  script_run_sandboxed: ["verify signed command envelope", "skip script write and low-privilege execution"],
+  wua_update: ["verify signed command envelope", "skip Windows Update Agent installation"],
+  offline_pkg_install: ["verify signed command envelope", "resolve signed offline bundle record", "skip bundle download and install"],
+  system_reboot: ["verify signed command envelope", "skip host reboot"],
+  snapshot_create: ["verify signed command envelope", "skip snapshot creation"],
+  uninstall_agent: ["verify signed command envelope", "skip agent uninstall and cleanup detach"],
+  self_update: ["verify signed command envelope", "resolve signed agent binary artifact record", "skip binary download and staged swap"],
+  self_update_windows: ["verify signed command envelope", "resolve signed agent binary artifact record", "skip binary download and staged swap"],
+  self_update_linux: ["verify signed command envelope", "resolve signed agent binary artifact record", "skip binary download and staged swap"],
+  rollback: ["verify signed command envelope", "skip inverse remediation"],
+  precheck: ["verify signed command envelope", "skip precheck execution"],
+  postcheck: ["verify signed command envelope", "skip postcheck execution"],
+  posture_audit: ["verify signed command envelope", "skip auditor provisioning and audit run"],
+  run_scan: ["verify signed command envelope", "skip inventory collection and scan push"],
+});
+
+const DEFAULT_SIMULATION_PLAN: readonly string[] = ["verify signed command envelope", "no host change is planned for this action family"];
+
+export interface SimulatedCommandResult {
+  resultKind: "dry_run";
+  simulated: true;
+  dryRun: true;
+  exitCode: 0;
+  action: string;
+  taskId: string;
+  deviceId: string;
+  tenantId: string | null;
+  nonce: string;
+  /** Bounded, allow-listed, action-derived. Never contains param data. */
+  plan: string[];
+}
+
+/**
+ * Read the signed dry-run decision. This is the ONLY predicate that may be
+ * consulted: it looks at the outer field and at nothing else, so a `params`
+ * key named "dryRun" can neither turn simulation on nor off.
+ */
+export function isSignedDryRun(envelope: unknown): boolean {
+  if (!envelope || typeof envelope !== "object" || Array.isArray(envelope)) return false;
+  return (envelope as Record<string, unknown>).dryRun === true;
+}
+
+function boundedSimulationPlan(action: string): string[] {
+  const steps = SIMULATION_PLANS[action] || DEFAULT_SIMULATION_PLAN;
+  return steps.slice(0, MAX_SIMULATION_PLAN_STEPS).map((step) => String(step));
+}
+
+/**
+ * The dry-run branch of an ALREADY-VERIFIED command. It returns a bounded
+ * simulation plan and NEVER calls `onCall` - that callback is the mutating
+ * seam, and invoking it here would make the signature meaningless.
+ *
+ * Fail-closed on the two ways a caller could get this wrong: an envelope whose
+ * OUTER `dryRun` is not exactly `true` is refused (so a params key cannot
+ * manufacture a simulation for a real command), and an action outside the
+ * agent allow-list is refused (so a dry run is never a way to smuggle an
+ * unlisted action past the executor's own gate).
+ */
+export function simulateEnvelope(
+  envelope: Partial<CommandEnvelopeV1> | Record<string, any>,
+  onCall?: (step: string, params: Record<string, any>) => unknown,
+): SimulatedCommandResult {
+  void onCall; // deliberately never invoked - the parameter exists so callers can prove it.
+  if (!envelope || typeof envelope !== "object" || Array.isArray(envelope)) invalid("envelope must be an object");
+  const record = envelope as Record<string, any>;
+  if (record.dryRun !== true) {
+    throw new CommandEnvelopeError("COMMAND_ENVELOPE_DRY_RUN", "envelope.dryRun is not the signed dry-run value; refusing to simulate");
+  }
+  const action = String(record.action || "");
+  if (!COMMAND_ENVELOPE_ACTIONS.has(action)) {
+    throw new CommandEnvelopeError("COMMAND_ENVELOPE_DRY_RUN", `envelope.action ${action} is not an agent action`);
+  }
+  return {
+    resultKind: "dry_run",
+    simulated: true,
+    dryRun: true,
+    exitCode: 0,
+    action,
+    taskId: String(record.taskId ?? ""),
+    deviceId: String(record.deviceId ?? ""),
+    tenantId: record.tenantId === null || record.tenantId === undefined ? null : String(record.tenantId),
+    nonce: String(record.nonce ?? ""),
+    plan: boundedSimulationPlan(action),
+  };
 }

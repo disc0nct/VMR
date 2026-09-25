@@ -124,6 +124,10 @@ scanRouter.post('/trigger', async (req, res) => {
           deviceId: did,
           tenantId: targetTenants.get(did) ?? null,
           action: 'run_scan',
+          // AG-002: the outer SIGNED dry-run field. A scan trigger is always
+          // real work, so the value is stated explicitly rather than left to a
+          // default - every producer states it, and a `dryRun` key in params is
+          // never consulted.
           dryRun: false,
           params: { full: !!full },
         });
@@ -156,6 +160,7 @@ scanRouter.post('/trigger', async (req, res) => {
           deviceId: did,
           tenantId: null,
           action: 'run_scan',
+          // AG-002: same explicit signed field as the DB path above.
           dryRun: false,
           params: { full: !!full },
         });

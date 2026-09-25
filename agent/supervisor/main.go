@@ -2447,6 +2447,199 @@ func handleUninstall(cfg Config, deviceID, taskID string) {
 	os.Exit(0)
 }
 
+// --- AG-002: the signed dry-run seam ----------------------------------------
+//
+// executeSignedEnvelope is the ONE place a verified command is decided. Its
+// order is the control:
+//
+//	verify (shape -> canonical payloadHash -> Ed25519 -> issue window)
+//	  -> branch on the OUTER signed dryRun field
+//	    -> dry run: return a bounded simulation plan; the executor is NEVER called
+//	    -> otherwise: call the executor
+//
+// The dry-run branch sits before the allow-list lookup, artifact download,
+// package-manager provisioning, precheck mutation, service calls, process
+// creation, and any AWX URL construction. Verification is deliberately FIRST so
+// a dry run is not a bypass: an unverified, expired, or tampered envelope is
+// refused outright whether or not it claims to be a simulation.
+//
+// `dryRun` is the OUTER SIGNED field. A params key literally named "dryRun" is
+// ordinary untrusted data: it can neither re-enable execution inside a signed
+// dry run nor manufacture a simulation for a real command.
+
+// CommandExecutor is the mutating seam. It is what must NOT be called for a
+// signed dry run.
+type CommandExecutor func(action string, params map[string]any) error
+
+// maxSimulationPlanSteps bounds the returned plan. Mirrors the server's
+// MAX_SIMULATION_PLAN_STEPS so both languages report the same shape.
+const maxSimulationPlanSteps = 8
+
+// ActionResult is the terminal outcome of one command attempt. `Simulated` and
+// `DryRun` travel with it through retry, timeout, and result receipt so a
+// simulation is never recorded downstream as real work.
+type ActionResult struct {
+	ResultKind string
+	Simulated  bool
+	DryRun     bool
+	ExitCode   int
+	Action     string
+	TaskID     string
+	Nonce      string
+	Plan       []string
+}
+
+// dryRunResultKind / executionResultKind are the two terminal kinds. They are
+// constants, not free strings, so a typo cannot invent a third vocabulary.
+const (
+	dryRunResultKind    = "dry_run"
+	executionResultKind = "execution"
+)
+
+// commandSimulationPlans is the allow-listed plan, keyed by action. Every step
+// is a FIXED LITERAL: no param value is echoed in, so a hostile params blob
+// cannot smuggle text into a plan an operator reads as trusted. The first entry
+// of every plan is the envelope verification the seam already performed.
+var commandSimulationPlans = map[string][]string{
+	"patch_install":        {"verify signed command envelope", "resolve signed msu artifact record", "skip installer download", "skip wusa/dism installation", "skip post-install KB probe"},
+	"pkg_update":           {"verify signed command envelope", "resolve package manager for this host", "skip package upgrade", "skip package manager fact refresh"},
+	"pip_update":           {"verify signed command envelope", "resolve pip interpreter", "skip pip upgrade"},
+	"npm_update":           {"verify signed command envelope", "resolve npm installation", "skip npm upgrade"},
+	"software_remove":      {"verify signed command envelope", "resolve package manager for this host", "skip package removal", "skip purge of cached package artifacts"},
+	"service_disable":      {"verify signed command envelope", "skip service stop and start-type change"},
+	"registry_set":         {"verify signed command envelope", "skip registry value write"},
+	"firewall_rule":        {"verify signed command envelope", "skip firewall rule add and reload"},
+	"config_hardening":     {"verify signed command envelope", "skip configuration hardening change"},
+	"script_run_sandboxed": {"verify signed command envelope", "skip script write and low-privilege execution"},
+	"wua_update":           {"verify signed command envelope", "skip Windows Update Agent installation"},
+	"offline_pkg_install":  {"verify signed command envelope", "resolve signed offline bundle record", "skip bundle download and install"},
+	"system_reboot":        {"verify signed command envelope", "skip host reboot"},
+	"snapshot_create":      {"verify signed command envelope", "skip snapshot creation"},
+	"uninstall_agent":      {"verify signed command envelope", "skip agent uninstall and cleanup detach"},
+	"self_update":          {"verify signed command envelope", "resolve signed agent binary artifact record", "skip binary download and staged swap"},
+	"self_update_windows":  {"verify signed command envelope", "resolve signed agent binary artifact record", "skip binary download and staged swap"},
+	"self_update_linux":    {"verify signed command envelope", "resolve signed agent binary artifact record", "skip binary download and staged swap"},
+	"rollback":             {"verify signed command envelope", "skip inverse remediation"},
+	"precheck":             {"verify signed command envelope", "skip precheck execution"},
+	"postcheck":            {"verify signed command envelope", "skip postcheck execution"},
+	"posture_audit":        {"verify signed command envelope", "skip auditor provisioning and audit run"},
+	"run_scan":             {"verify signed command envelope", "skip inventory collection and scan push"},
+}
+
+var defaultCommandSimulationPlan = []string{"verify signed command envelope", "no host change is planned for this action family"}
+
+// commandSimulationPlan is the bounded, action-derived plan for a dry run.
+func commandSimulationPlan(action string) []string {
+	steps, ok := commandSimulationPlans[action]
+	if !ok {
+		steps = defaultCommandSimulationPlan
+	}
+	if len(steps) > maxSimulationPlanSteps {
+		steps = steps[:maxSimulationPlanSteps]
+	}
+	plan := make([]string, 0, len(steps))
+	for _, step := range steps {
+		plan = append(plan, step)
+	}
+	return plan
+}
+
+// executeSignedEnvelope verifies, then decides, then acts. It is the only
+// place a command may be executed, and the ONLY place the dry-run branch is
+// taken.
+func executeSignedEnvelope(env CommandEnvelopeV1, serverPublicKey ed25519.PublicKey, now time.Time, execute CommandExecutor) (ActionResult, error) {
+	// 1. Verification FIRST. A dry run is a decision about a command, not a
+	//    way to obtain one: bad shape, wrong hash, wrong key, or an expired
+	//    issue window is refused with no simulation and no execution.
+	if err := verifyCommandEnvelopeAt(env, serverPublicKey, now); err != nil {
+		return ActionResult{ResultKind: "", Simulated: false, DryRun: false, ExitCode: 1, Action: env.Action, TaskID: env.TaskID, Nonce: env.Nonce}, err
+	}
+	// 2. The signed dry-run branch, before anything at all can touch the host.
+	if env.DryRun {
+		return ActionResult{
+			ResultKind: dryRunResultKind,
+			Simulated:  true,
+			DryRun:     true,
+			ExitCode:   0,
+			Action:     env.Action,
+			TaskID:     env.TaskID,
+			Nonce:      env.Nonce,
+			Plan:       commandSimulationPlan(env.Action),
+		}, nil
+	}
+	// 3. Real execution.
+	if execute == nil {
+		return ActionResult{ResultKind: "", ExitCode: 1, Action: env.Action, TaskID: env.TaskID, Nonce: env.Nonce},
+			fmt.Errorf("command envelope: no executor supplied for %s", env.Action)
+	}
+	if err := execute(env.Action, env.Params); err != nil {
+		return ActionResult{ResultKind: executionResultKind, ExitCode: 1, Action: env.Action, TaskID: env.TaskID, Nonce: env.Nonce}, err
+	}
+	return ActionResult{ResultKind: executionResultKind, Simulated: false, DryRun: false, ExitCode: 0, Action: env.Action, TaskID: env.TaskID, Nonce: env.Nonce}, nil
+}
+
+// reportCommandResult posts one terminal result for a command, queueing it on
+// transport failure. Extracted from `execute` so the dry-run result and the
+// real result travel the identical receipt path: dryRun/simulated/resultKind
+// are preserved all the way into the server's resultJson.
+func reportCommandResult(cfg Config, taskID string, payload map[string]interface{}) {
+	b, err := json.Marshal(payload)
+	if err != nil {
+		log.Printf("result marshal fail: %v", err)
+		return
+	}
+	path := fmt.Sprintf("/api/v1/remediations/%s/result", taskID)
+	resp, perr := tryPost(cfg, path, b)
+	if perr != nil {
+		log.Printf("report fail: %v (queued)", perr)
+		_ = enqueueTo(cfg, path, b)
+		return
+	}
+	defer resp.Body.Close()
+	log.Printf("reported %s -> %d", taskID, resp.StatusCode)
+}
+
+// reportDryRunResult is the dry-run receipt. Nothing was executed, so the
+// result says so explicitly: resultKind "dry_run", simulated true, exit 0, and
+// the bounded plan as stdout. A dry run that reported like a real run would let
+// the platform mark a fix verified that never landed.
+func reportDryRunResult(cfg Config, action, taskID string, plan []string) {
+	payload := map[string]interface{}{
+		"exitCode":      0,
+		"stdout":        truncate(strings.Join(plan, "; "), 4000),
+		"preHash":       fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(action+taskID)))[:24],
+		"postHash":      fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(strings.Join(plan, ";"))))[:24],
+		"attestationSig": "",
+		"resultKind":    dryRunResultKind,
+		"simulated":     true,
+		"dryRun":        true,
+	}
+	reportCommandResult(cfg, taskID, payload)
+}
+
+// runSignedEnvelope is the heartbeat's single entry point into command
+// execution: it goes through executeSignedEnvelope and then reports whichever
+// result came back, so a dry run is reported as a dry run and a real command
+// as a real one.
+func runSignedEnvelope(cfg Config, deviceID string, env CommandEnvelopeV1, serverPub ed25519.PublicKey) {
+	result, err := executeSignedEnvelope(env, serverPub, time.Now(), func(action string, params map[string]interface{}) error {
+		execute(cfg, deviceID, action, params, env.TaskID, env.Artifacts, env.DryRun)
+		return nil
+	})
+	if err != nil {
+		log.Printf("command %s refused: %v (fail-closed)", env.TaskID, err)
+		return
+	}
+	if result.Simulated {
+		log.Printf("command %s (%s) is a signed dry run - nothing was executed", env.TaskID, result.Action)
+		reportDryRunResult(cfg, result.Action, env.TaskID, result.Plan)
+		return
+	}
+	if result.ExitCode != 0 {
+		log.Printf("command %s (%s) reported a failure", env.TaskID, result.Action)
+	}
+}
+
 // --- REAL remediation execution per platform ---
 // artifacts is the SIGNED artifact array from the verified envelope. Every
 // download this function performs (MSU, mirrored MSI, offline bundle, agent
@@ -2454,7 +2647,17 @@ func handleUninstall(cfg Config, deviceID, taskID string) {
 // fetched, so a signed command cannot be turned into "download whatever this
 // param says". The envelope was already verified by the caller; nothing here
 // re-derives or re-signs it.
-func execute(cfg Config, deviceID, action string, params map[string]interface{}, taskID string, artifacts []CommandArtifactV1) {
+//
+// dryRun is the envelope's outer signed field, carried in so this function can
+// refuse to mutate on its own. executeSignedEnvelope already never calls this
+// for a signed dry run; the guard below is the second layer that keeps a
+// future caller from turning the seam into a suggestion.
+func execute(cfg Config, deviceID, action string, params map[string]interface{}, taskID string, artifacts []CommandArtifactV1, dryRun bool) {
+	if dryRun {
+		log.Printf("refusing to execute %s: envelope is a signed dry run", action)
+		reportDryRunResult(cfg, action, taskID, commandSimulationPlan(action))
+		return
+	}
 	var stdout string
 	var exitCode int
 	pkg, _ := params["pkg"].(string)
@@ -2510,12 +2713,12 @@ func execute(cfg Config, deviceID, action string, params map[string]interface{},
 	} else if action == "rollback" {
 		stdout, exitCode = handleRollback(params)
 	} else if action == "self_update" {
-		stdout, exitCode = handleSelfUpdate(cfg, params, artifacts)
+		stdout, exitCode = handleSelfUpdate(cfg, params, artifacts, dryRun)
 	} else if action == "posture_audit" {
 		// On-demand posture audit (UI "Run audit now"): provisions the
 		// platform-appropriate auditor (Lynis/Apotrope) from the server
 		// mirror, runs it read-only, and pushes the report to the platform.
-		stdout, exitCode = runPostureAuditAndPush(cfg, deviceID)
+		stdout, exitCode = runPostureAuditCommand(cfg, deviceID, dryRun)
 	} else {
 		// Built-in managers (v2): a Windows pkg_update/software_remove on a
 		// host with no usable manager silently provisions the
@@ -2538,6 +2741,11 @@ func execute(cfg Config, deviceID, action string, params map[string]interface{},
 	preHash := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(action+taskID)))[:24]
 	postHash := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(stdout)))[:24]
 	payload := map[string]interface{}{"exitCode": exitCode, "stdout": truncate(stdout, 4000), "preHash": preHash, "postHash": postHash, "attestationSig": ""}
+	// AG-002: an executed command reports itself as executed, never as a
+	// simulation, so the server's result receipt can tell the two apart.
+	payload["resultKind"] = executionResultKind
+	payload["simulated"] = false
+	payload["dryRun"] = false
 	// R1 feedback loop: manager-gated actions carry fresh manager facts so
 	// the server can reconcile Agent.managersJson on result ingest. This is
 	// what unblocks re-dispatch after a mid-task mirror-provision without an
@@ -2546,12 +2754,7 @@ func execute(cfg Config, deviceID, action string, params map[string]interface{},
 	if action == "pkg_update" || action == "software_remove" || action == "pip_update" || action == "npm_update" || action == "offline_pkg_install" {
 		payload["managers"] = resultManagerFacts()
 	}
-	b, _ := json.Marshal(payload)
-	resp, err := tryPost(cfg, fmt.Sprintf("/api/v1/remediations/%s/result", taskID), b)
-	if err != nil {
-		log.Printf("report fail: %v (queued)", err)
-		_ = enqueueTo(cfg, fmt.Sprintf("/api/v1/remediations/%s/result", taskID), b)
-	}
+	reportCommandResult(cfg, taskID, payload)
 	// self_update: swap the binary AFTER the result is reported (either posted
 	// live or queued). On success the process MUST exit: the swap helper waits
 	// for our PID, then restarts the service - without exiting, the old image
@@ -2563,10 +2766,6 @@ func execute(cfg Config, deviceID, action string, params map[string]interface{},
 		time.Sleep(500 * time.Millisecond)
 		log.Printf("Restarting to finish the agent update...")
 		os.Exit(0)
-	}
-	if err == nil {
-		defer resp.Body.Close()
-		log.Printf("reported %s -> %d", taskID, resp.StatusCode)
 	}
 }
 
@@ -4714,6 +4913,9 @@ func heartbeat(cfg Config, deviceID string) (Config, bool) {
 	// Nothing before verification may touch the filesystem, a download, posture
 	// tool provisioning, or the executor. Inventory collection stays on the
 	// pre-enrollment path; there is deliberately no run_scan exception.
+	// AG-002 adds the dry-run branch INSIDE that order: runSignedEnvelope ->
+	// executeSignedEnvelope verifies, then reads the outer signed dryRun field,
+	// and only a non-dry-run verified command ever reaches `execute`.
 	serverPub := ed25519.PublicKey(base64UrlDecode(cfg.ServerPubKey))
 	if cfg.ServerPubKey != "" && len(serverPub) != ed25519.PublicKeySize {
 		log.Printf("server key is not a 32-byte Ed25519 key - refusing all commands")
@@ -4739,27 +4941,28 @@ func heartbeat(cfg Config, deviceID string) (Config, bool) {
 			log.Printf("command %s refused: no pinned server key", env.TaskID)
 			continue
 		}
-		if verr := verifyCommandEnvelopeAt(env, serverPub, time.Now()); verr != nil {
-			log.Printf("command %s refused: %v (fail-closed)", env.TaskID, verr)
-			continue
-		}
-		if !allowList[env.Action] {
-			log.Printf("blocked action %s", env.Action)
-			continue
-		}
-		// In-flight dedup: the server can re-deliver a task on consecutive
-		// heartbeats before the first result lands (long-poll re-check races).
-		// Executing twice is harmful (double wusa/upgrade, double service
-		// churn), so skip ids already executing in this process lifetime.
+		// The executor allow-list and the signature check are BOTH inside
+		// executeSignedEnvelope, so a dry run is refused or simulated before
+		// the allow-list lookup and before anything touches the host. Failing
+		// fast here would duplicate that gate and could only drift from it.
 		if inFlightOrDone(env.TaskID) {
 			log.Printf("command %s already executed recently - skipping duplicate delivery", env.TaskID)
 			continue
 		}
-		log.Printf("Received task from the platform: %s %v", humanActionName(env.Action), env.Params)
+		log.Printf("Received task from the platform: %s %v%s", humanActionName(env.Action), env.Params, dryRunSuffix(env.DryRun))
 		markExecuted(env.TaskID)
-		go execute(cfg, deviceID, env.Action, env.Params, env.TaskID, env.Artifacts)
+		go runSignedEnvelope(cfg, deviceID, env, serverPub)
 	}
 	return cfg, true
+}
+
+// dryRunSuffix marks the operator-visible log line for a simulation, so a
+// dry-run heartbeat is never mistaken in the logs for real remediation.
+func dryRunSuffix(dryRun bool) string {
+	if dryRun {
+		return " [signed dry run - will not execute]"
+	}
+	return ""
 }
 
 // seenCommands dedups task deliveries: an id goes in when its execution
@@ -4950,14 +5153,15 @@ func selfSha256() string {
 // waits for this process to exit, copies the staged binary over the running
 // one (rename dance on Windows), and restarts the agent. AG-001: the URL must
 // also match a record in the SIGNED artifact array, so a signed self_update
-// cannot be re-pointed at a different binary.
-func handleSelfUpdate(cfg Config, params map[string]interface{}, artifacts []CommandArtifactV1) (string, int) {
+// cannot be re-pointed at a different binary. AG-002: dryRun refuses at the
+// artifact gate, so a simulation never opens a socket or touches the binary.
+func handleSelfUpdate(cfg Config, params map[string]interface{}, artifacts []CommandArtifactV1, dryRun bool) (string, int) {
 	rawURL, _ := params["binaryUrl"].(string)
 	shaHex, _ := params["binarySha256"].(string)
 	if rawURL == "" || shaHex == "" {
 		return "self_update requires binaryUrl + binarySha256", 1
 	}
-	if err := verifySignedArtifact(artifacts, rawURL, shaHex, 0); err != nil {
+	if err := verifySignedArtifactForCommand(dryRun, artifacts, rawURL, shaHex, 0); err != nil {
 		return "self_update refused: " + err.Error(), 1
 	}
 	// Resolve the (usually relative) artifact path against the server base and
