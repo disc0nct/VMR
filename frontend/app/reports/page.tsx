@@ -8,6 +8,8 @@ import { Alert, Button as HeroButton, ButtonGroup, Chip, Link, Table } from "@he
 import type { SortDescriptor } from "@heroui/react";
 import { AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer, PieChart, Pie, Cell, BarChart, Bar, Legend } from "recharts";
 import { fetchApi, fetchRaw } from "../../components/api";
+import { bundleZipRequest, canExportFindingsCsv, evidenceBundleFilename, findingsCsvFilename } from "../../lib/report-exports";
+import { useRole } from "../../components/rbac";
 
 
 // Persisted column widths (localStorage, per table). Loaded once at mount,
@@ -60,6 +62,15 @@ function matrixTotal(row: any): number {
 
 export default function ReportsPage() {
   const router = useRouter();
+  const { role, is } = useRole();
+  // Export surface, straight from the route contracts: the CSV export is
+  // Analyst+ (backend requireRole) and an evidence bundle must be scoped to a
+  // device for everyone except SuperAdmin — an unscoped bundle is every
+  // tenant's evidence and the server answers a hard 400.
+  const canExport = canExportFindingsCsv(role);
+  const bundleUnscopedAllowed = is("SuperAdmin");
+  const [bundleDevices, setBundleDevices] = useState<{ id: string; hostname: string }[]>([]);
+  const [bundleDeviceId, setBundleDeviceId] = useState("");
   const [selWeek, setSelWeek] = useState<string | null>(null);
   const [period, setPeriod] = useState<"7d" | "30d" | "90d">("30d");
   const [summary, setSummary] = useState<any>(null);
@@ -104,8 +115,27 @@ export default function ReportsPage() {
 
   useEffect(loadAll, [period]);
 
+  // Device list for the evidence-bundle selector. Auxiliary: a failure leaves
+  // the selector empty and the bundle button blocked with its reason, it never
+  // takes the page down.
+  useEffect(() => {
+    let alive = true;
+    fetchApi(`/devices?limit=200`)
+      .then((d: any) => {
+        if (!alive) return;
+        const rows = Array.isArray(d?.devices) ? d.devices : [];
+        setBundleDevices(rows.map((x: any) => ({ id: String(x.id), hostname: String(x.hostname || x.id) })));
+      })
+      .catch(() => { if (alive) setBundleDevices([]); });
+    return () => { alive = false; };
+  }, []);
+
   async function handleExportCsv() {
     setExportError("");
+    if (!canExport) {
+      setExportError("Your role cannot export findings — the CSV export is Analyst+ (read-only Auditor/Viewer accounts are refused by the API).");
+      return;
+    }
     try {
       const res = await fetchRaw(`/reports/export/csv`);
       // Never save an error page as .csv — check ok + content-type first.
@@ -121,7 +151,7 @@ export default function ReportsPage() {
       const url = URL.createObjectURL(new Blob([blob], { type: "text/csv" }));
       const a = document.createElement("a");
       a.href = url;
-      a.download = `vmr-findings-${period}.csv`;
+      a.download = findingsCsvFilename(period);
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -148,8 +178,16 @@ export default function ReportsPage() {
     setBundleLoading(true);
     setBundleHash("");
     setBundleError("");
+    // The unscoped bundle is SuperAdmin-only; sending it as anyone else is a
+    // guaranteed 400, so the console refuses before the network call.
+    const req = bundleZipRequest(role, bundleDeviceId);
+    if (req.blocked) {
+      setBundleError(req.blocked);
+      setBundleLoading(false);
+      return;
+    }
     try {
-      const res = await fetchRaw(`/reports/evidence/bundle.zip`);
+      const res = await fetchRaw(req.path);
       // Never save an error page as .zip — check ok before blobbing.
       if (!res.ok) {
         let detail = "";
@@ -173,7 +211,7 @@ export default function ReportsPage() {
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `vmr-evidence-${period}.zip`;
+      a.download = evidenceBundleFilename(period, bundleDeviceId);
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -489,10 +527,45 @@ export default function ReportsPage() {
             {/* Exports + bundle verify */}
             <Card title="Exports & bundle verify">
               <div className="flex flex-wrap gap-2">
-                <Button onClick={handleExportCsv}><Download size={14} className="shrink-0" />Export CSV</Button>
-                <Button onClick={handleBundleVerify} loading={bundleLoading}><ShieldCheck size={14} className="shrink-0" />Bundle verify — download + sha256</Button>
+                {canExport ? (
+                  <Button onClick={handleExportCsv}><Download size={14} className="shrink-0" />Export CSV</Button>
+                ) : (
+                  <span className="text-2xs mono text-text-muted self-center">CSV export needs the Analyst role — your account is read-only for exports.</span>
+                )}
                 <Button loading={loadingPdf} onClick={loadPdf}><FileText size={14} className="shrink-0" />Generate compliance PDF</Button>
               </div>
+              <div className="mt-3 flex flex-wrap items-end gap-2">
+                {/* GET /reports/evidence/bundle.zip answers 400 `deviceId query
+                    is required` for every non-SuperAdmin role: an unscoped
+                    bundle is every tenant's evidence. Scope the request. */}
+                <label className="flex flex-col gap-1">
+                  <span className="text-2xs font-mono uppercase tracking-wide text-text-muted">
+                    Evidence bundle scope {bundleUnscopedAllowed ? "(optional — blank = all tenants, SuperAdmin only)" : "(required)"}
+                  </span>
+                  <select
+                    aria-label="Evidence bundle device scope"
+                    className="mono text-xs border border-[var(--border-default)] rounded bg-[var(--bg-surface)] px-2 py-1"
+                    value={bundleDeviceId}
+                    onChange={(e) => setBundleDeviceId(e.target.value)}
+                  >
+                    <option value="">{bundleUnscopedAllowed ? "All tenants (SuperAdmin)" : "Select a device…"}</option>
+                    {bundleDevices.map((d) => (
+                      <option key={d.id} value={d.id}>{d.hostname}</option>
+                    ))}
+                  </select>
+                </label>
+                {(() => {
+                  const req = bundleZipRequest(role, bundleDeviceId);
+                  return (
+                    <Button onClick={handleBundleVerify} loading={bundleLoading} disabled={!!req.blocked} title={req.blocked || undefined}>
+                      <ShieldCheck size={14} className="shrink-0" />Bundle verify — download + sha256
+                    </Button>
+                  );
+                })()}
+              </div>
+              {bundleUnscopedAllowed ? null : (
+                <div className="mt-2 text-2xs mono text-text-muted">Pick a device — an unscoped bundle crosses tenants and is refused for your role.</div>
+              )}
               {exportError && (
                 <div className="mt-3"><Alert status="danger" className="flex-col items-center gap-2 py-4 text-center"><Alert.Indicator /><Alert.Content className="flex flex-col items-center text-center"><Alert.Description className="text-xs">{exportError}</Alert.Description></Alert.Content></Alert></div>
               )}

@@ -1,98 +1,132 @@
 import { describe, it, expect } from "vitest";
+import { roleCan } from "../../components/rbac";
+import {
+  MIN_JUSTIFICATION_CHARS,
+  isOperatorClosedStatus,
+  requiresJustification,
+  triageBlocker,
+  triageJustificationError,
+  triageRoleRefusal,
+  triageSubmitDisabled,
+} from "../../lib/findings-triage";
 
-// These helpers mirror the logic in frontend/app/findings/page.tsx and backend triage RoleGate
-function validateDismissedReason(status: string, reason: string): boolean {
-  if (status === "dismissed" || status === "risk_accepted") return reason.trim().length >= 5;
-  return true; // false_positive carries an OPTIONAL reason (Analyst convenience)
-}
+// These are the REAL gates: `app/findings/page.tsx` imports
+// triageBlocker() for its POST guard and triageSubmitDisabled() for the modal's
+// disabled state. The previous revision of this file REDEFINED the helpers
+// locally and asserted them against themselves — six green tests, zero
+// coverage of the page, and a "RoleGate" case that could not have failed. Every
+// assertion below goes through the same export the page calls.
 
-const ROLE_ORDER: Record<string, number> = { Viewer: 0, Auditor: 1, Analyst: 2, Operator: 3, TenantAdmin: 4, SuperAdmin: 5 };
-function canTriage(role: string): boolean {
-  return (ROLE_ORDER[role] ?? -1) >= 2; // Analyst+
-}
-function canDismiss(role: string): boolean {
-  return (ROLE_ORDER[role] ?? -1) >= 3; // Operator+
-}
-// Operator-terminal writes: false_positive is an ANALYST judgement call;
-// risk_accepted and dismissed demand Operator+ (acceptance of residual risk).
-function canMarkFalsePositive(role: string): boolean {
-  return canTriage(role);
-}
-function canAcceptRisk(role: string): boolean {
-  return canDismiss(role);
-}
-const OPERATOR_CLOSED = ["dismissed", "false_positive", "risk_accepted"];
-
-describe("findings triage — frontend validation (F02/F03)", () => {
-  it("dismiss requires dismissedReason min 5 chars", () => {
-    expect(validateDismissedReason("dismissed", "")).toBe(false);
-    expect(validateDismissedReason("dismissed", "no")).toBe(false);
-    expect(validateDismissedReason("dismissed", "false positive per vendor")).toBe(true);
-    expect(validateDismissedReason("triaged", "")).toBe(true);
-    // risk_accepted demands the same written justification; false_positive does not
-    expect(validateDismissedReason("risk_accepted", "")).toBe(false);
-    expect(validateDismissedReason("risk_accepted", "compensating control in place")).toBe(true);
-    expect(validateDismissedReason("false_positive", "")).toBe(true);
+describe("findings triage — written justification (the real gate)", () => {
+  it("dismiss and risk-accept demand a written reason; false_positive does not", () => {
+    expect(requiresJustification("dismissed")).toBe(true);
+    expect(requiresJustification("risk_accepted")).toBe(true);
+    expect(requiresJustification("false_positive")).toBe(false);
+    expect(requiresJustification("triaged")).toBe(false);
+    expect(requiresJustification("open")).toBe(false);
   });
 
-  it("RoleGate: Analyst can triage but only Operator can dismiss", () => {
-    expect(canTriage("Analyst")).toBe(true);
-    expect(canTriage("Viewer")).toBe(false);
-    expect(canTriage("Auditor")).toBe(false);
-    expect(canDismiss("Analyst")).toBe(false);
-    expect(canDismiss("Operator")).toBe(true);
-    expect(canDismiss("TenantAdmin")).toBe(true);
-    expect(canDismiss("SuperAdmin")).toBe(true);
+  it("a short dismissal reason is refused with the dismissal message", () => {
+    expect(triageJustificationError("dismissed", "")).toBeTruthy();
+    expect(triageJustificationError("dismissed", "no")).toBeTruthy();
+    expect(triageJustificationError("dismissed", "   a   ")).toBeTruthy();
+    expect(triageJustificationError("dismissed", "")).toMatch(/dismiss/i);
   });
 
-  it("false_positive is Analyst+; risk_accepted is Operator+ (mirrors backend triage gate)", () => {
-    expect(canMarkFalsePositive("Analyst")).toBe(true);
-    expect(canMarkFalsePositive("Viewer")).toBe(false);
-    expect(canAcceptRisk("Analyst")).toBe(false);
-    expect(canAcceptRisk("Operator")).toBe(true);
+  it("a short risk-acceptance justification is refused with the risk message", () => {
+    expect(triageJustificationError("risk_accepted", "no")).toMatch(/accept this risk/i);
   });
 
-  it("KEV-first sort: is_kev DESC, risk DESC, sla_due ASC", () => {
-    const a = { vulnerability: { kev: true }, riskScore: 80, slaDue: new Date(Date.now() + 86400000).toISOString() };
-    const b = { vulnerability: { kev: false }, riskScore: 99, slaDue: new Date().toISOString() };
-    const c = { vulnerability: { kev: true }, riskScore: 90, slaDue: new Date(Date.now() + 3600000).toISOString() };
-    const list = [b, a, c];
-    list.sort((x: any, y: any) => (Number(y.vulnerability.kev) - Number(x.vulnerability.kev)) || (y.riskScore - x.riskScore) || (new Date(x.slaDue).getTime() - new Date(y.slaDue).getTime()));
-    // KEV first, then higher risk within KEV, then earlier slaDue if risk tie
-    expect(list[0].vulnerability.kev).toBe(true);
-    expect(list[0].riskScore).toBe(90);
-    expect(list[1].riskScore).toBe(80);
-    expect(list[2].vulnerability.kev).toBe(false);
+  it("whitespace does not count toward the minimum", () => {
+    expect(triageJustificationError("dismissed", "        ")).toBeTruthy();
+    expect(triageJustificationError("dismissed", "a".repeat(MIN_JUSTIFICATION_CHARS))).toBeNull();
+    expect(triageJustificationError("risk_accepted", "compensating control in place")).toBeNull();
   });
 
-  it("SLA overdue detection is slaDue < now", () => {
-    const overdue = { slaDue: new Date(Date.now() - 1000).toISOString() };
-    const ok = { slaDue: new Date(Date.now() + 10000).toISOString() };
-    expect(new Date(overdue.slaDue).getTime() < Date.now()).toBe(true);
-    expect(new Date(ok.slaDue).getTime() < Date.now()).toBe(false);
+  it("false_positive needs no reason at all", () => {
+    expect(triageJustificationError("false_positive", "")).toBeNull();
+    expect(triageSubmitDisabled("false_positive", "")).toBe(false);
   });
 
-  it("exclusion filter: cves includes cveId when enabled unless includeDismissed", () => {
-    const excluded = new Set(["CVE-2024-3094"]);
-    const f1 = { vulnerability: { cveId: "CVE-2024-3094" }, status: "open" };
-    const f2 = { vulnerability: { cveId: "CVE-2024-38193" }, status: "open" };
-    const f3 = { vulnerability: { cveId: "CVE-2024-3094" }, status: "dismissed" };
-    function filter(list: any[], includeDismissed: boolean) {
-      let out = [...list];
-      if (!includeDismissed) {
-        out = out.filter(f => !excluded.has(f.vulnerability.cveId) && !OPERATOR_CLOSED.includes(f.status as string));
-      }
-      return out;
+  it("the submit button is disabled only while a required reason is too short", () => {
+    expect(triageSubmitDisabled("dismissed", "")).toBe(true);
+    expect(triageSubmitDisabled("dismissed", "no")).toBe(true);
+    expect(triageSubmitDisabled("dismissed", "false positive per vendor")).toBe(false);
+    expect(triageSubmitDisabled("triaged", "")).toBe(false);
+  });
+});
+
+describe("findings triage — RBAC against the real permission map", () => {
+  it("changing a status is Analyst+ and the risk-accepting statuses are Operator+", () => {
+    expect(triageRoleRefusal("Viewer", "triaged") ?? "").toMatch(/Analyst role/i);
+    expect(triageRoleRefusal("Auditor", "triaged") ?? "").toMatch(/Analyst role/i);
+    expect(triageRoleRefusal("Analyst", "triaged")).toBeNull();
+    // false_positive is an Analyst judgement call, not an Operator one.
+    expect(triageRoleRefusal("Analyst", "false_positive")).toBeNull();
+    expect(triageRoleRefusal("Analyst", "dismissed") ?? "").toMatch(/Operator role/i);
+    expect(triageRoleRefusal("Analyst", "risk_accepted") ?? "").toMatch(/Operator role/i);
+    expect(triageRoleRefusal("Operator", "dismissed")).toBeNull();
+    expect(triageRoleRefusal("TenantAdmin", "risk_accepted")).toBeNull();
+    expect(triageRoleRefusal("SuperAdmin", "dismissed")).toBeNull();
+  });
+
+  it("an unauthenticated caller is refused every triage status", () => {
+    for (const status of ["triaged", "dismissed", "false_positive", "risk_accepted", "open"]) {
+      expect(triageRoleRefusal(null, status)).toBeTruthy();
+      expect(triageRoleRefusal(undefined, status)).toBeTruthy();
     }
-    expect(filter([f1, f2], false).length).toBe(1);
-    expect(filter([f1, f2], false)[0].vulnerability.cveId).toBe("CVE-2024-38193");
-    expect(filter([f1], true).length).toBe(1);
-    expect(filter([f3], false).length).toBe(0);
-    expect(filter([f3], true).length).toBe(1);
-    // false_positive / risk_accepted behave exactly like dismissed by default
-    const ffp = { vulnerability: { cveId: "CVE-2024-9999" }, status: "false_positive" };
-    const fra = { vulnerability: { cveId: "CVE-2024-9998" }, status: "risk_accepted" };
-    expect(filter([ffp, fra], false).length).toBe(0);
-    expect(filter([ffp, fra], true).length).toBe(2);
+  });
+
+  it("the permission map agrees with the triage rules it backs", () => {
+    // The gates delegate to roleCan(); assert the map itself so a reordering
+    // of PERM_MAP cannot quietly widen triage.
+    expect(roleCan("Analyst", "triage")).toBe(true);
+    expect(roleCan("Viewer", "triage")).toBe(false);
+    expect(roleCan("Auditor", "triage")).toBe(false);
+    // Dismissal is its OWN action: the backend triage gate demands order >= 3
+    // (Operator) for dismissed/risk_accepted, while `approve` is Analyst+
+    // (backend write-tier). Gating dismissal on `approve` would promise an
+    // Operator-only action to every Analyst and then eat a server refusal.
+    expect(roleCan("Analyst", "dismiss_finding")).toBe(false);
+    expect(roleCan("Operator", "dismiss_finding")).toBe(true);
+    expect(roleCan("Auditor", "dismiss_finding")).toBe(false);
+    expect(roleCan("SuperAdmin", "dismiss_finding")).toBe(true);
+    // Fail closed on an unknown action, SuperAdmin included.
+    expect(roleCan("SuperAdmin", "not_a_real_action")).toBe(false);
+  });
+});
+
+describe("findings triage — the combined guard the page POSTs behind", () => {
+  it("refuses a short reason regardless of how senior the role is", () => {
+    expect(triageBlocker("SuperAdmin", "dismissed", "")).toMatch(/5 characters/);
+    expect(triageBlocker("Operator", "risk_accepted", "x")).toBeTruthy();
+  });
+
+  it("refuses an under-privileged role even with a perfect reason", () => {
+    expect(triageBlocker("Viewer", "triaged", "") ?? "").toMatch(/Analyst role/i);
+    expect(triageBlocker("Analyst", "risk_accepted", "compensating control") ?? "").toMatch(/Operator role/i);
+  });
+
+  it("returns null (POST allowed) only when BOTH gates pass", () => {
+    expect(triageBlocker("Operator", "dismissed", "false positive per vendor")).toBeNull();
+    expect(triageBlocker("Analyst", "false_positive", "")).toBeNull();
+    expect(triageBlocker("Auditor", "open", "")).toMatch(/Analyst role/i);
+  });
+
+  it("the justification gate is checked before the role gate", () => {
+    // A Viewer dismissing with a short reason is told about the reason first —
+    // the page shows one message, and it must be the actionable one.
+    expect(triageBlocker("Viewer", "dismissed", "")).toMatch(/5 characters/);
+  });
+});
+
+describe("findings triage — operator-closed statuses", () => {
+  it("exactly the three risk/dismissal statuses prompt the sibling sweep", () => {
+    expect(isOperatorClosedStatus("dismissed")).toBe(true);
+    expect(isOperatorClosedStatus("false_positive")).toBe(true);
+    expect(isOperatorClosedStatus("risk_accepted")).toBe(true);
+    expect(isOperatorClosedStatus("triaged")).toBe(false);
+    expect(isOperatorClosedStatus("open")).toBe(false);
+    expect(isOperatorClosedStatus("verified")).toBe(false);
   });
 });

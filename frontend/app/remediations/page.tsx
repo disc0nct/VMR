@@ -4,7 +4,7 @@ import Link from "next/link";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Button, EmptyState, ErrorState, RefreshButton } from "../../components/ui";
 import { PopupToast } from "../../components/toast";
-import { humanStatus, statusChipColor } from "../../components/format";
+import { humanStatus } from "../../components/format";
 import { Pager } from "../../components/pager";
 import { useRole } from "../../components/rbac";
 import {
@@ -45,6 +45,8 @@ import {
 import type { IconType } from "react-icons";
 import { fetchApi, fetchRaw } from "../../components/api";
 import { isFallbackCandidate, fallbackSignalOf } from "../../components/remediation-fallback";
+import { dispatchOutcome, resultStatusChip } from "../../lib/remediation-contract";
+import { ResultAttestationChip, ResultProofSummary } from "../../components/remediation-proof";
 
 const STATUSES = ["All", "pending_approval", "scheduled", "in_progress", "success", "verified", "failed", "verify_failed", "rolled_back", "rejected", "cancelled"] as const;
 
@@ -378,10 +380,11 @@ export default function RemediationsPage() {
       } else if (verb === "rollback") {
         flash("Rollback started — the task returns to the queue.");
       } else if (verb === "schedule") {
-        // Honest precheck: the server flags dispatches that rode the legacy
-        // disk default (no recent agent report) — say so, don't look verified.
-        const unverified = (j as any)?.precheck?.unverified === true;
-        flash(`Dispatch started.${unverified ? " Note: host disk space is unverified (no recent agent report) — dispatched on default; check the host if the task stalls." : ""}`);
+        // The server says what the dispatch DID: dispatched / simulated /
+        // resultKind. A signed dry run answers 200 with nothing launched and a
+        // dry run it could not evaluate answers 503 DRY_RUN_UNAVAILABLE —
+        // neither is a live dispatch and neither may say "Dispatch started".
+        flash(dispatchOutcome(j, res.status).message);
       } else {
         flash(`${verb[0].toUpperCase()}${verb.slice(1)} done.`);
       }
@@ -796,38 +799,13 @@ export default function RemediationsPage() {
                       const ts = t.updatedAt || t.createdAt ? new Date(t.updatedAt || t.createdAt).getTime() : 0;
                       const silentSecs = mounted && ts && !Number.isNaN(ts) ? Math.floor((Date.now() - ts) / 1000) : 0;
                       const silentOver60 = (t.status === "dispatched" || t.status === "executing") && silentSecs > 60;
-                      // Attestation states: verified (success + verified) vs
-                      // pending-verify (success, attested, awaiting verify) vs
-                      // unverified (success with attestation none/empty — grey,
-                      // never a success look). resultJson.attestation is one of
-                      // 'agent' | 'server' | 'none' (or absent).
-                      const att = typeof rj?.attestation === "string" ? rj.attestation : "";
-                      const attested = att === "agent" || att === "server";
-                      const taskVerified = t.status === "verified" || t.status === "verified_fixed";
-                      const successPending = t.status === "success" && attested;
-                      const successNoAtt = t.status === "success" && !attested;
-                      let chipColor = statusChipColor(t.status);
-                      let chipLabel = statusLabel;
-                      let chipTip: string | null = null;
-                      if (taskVerified) {
-                        chipColor = "success";
-                      } else if (successPending) {
-                        chipColor = "warning";
-                        chipLabel = "Pending verify";
-                        chipTip = "Command succeeded — awaiting verification";
-                      } else if (successNoAtt) {
-                        chipColor = "default";
-                        chipLabel = "Unverified";
-                        chipTip = "No attestation recorded — the result was never verified";
-                      }
-                      const statusChip = chipTip ? (
-                        <Tooltip>
-                          <Tooltip.Trigger><span className="inline-flex"><Chip color={chipColor} variant="soft" size="sm" className="font-mono text-2xs">{chipLabel}</Chip></span></Tooltip.Trigger>
-                          <Tooltip.Content>{chipTip}</Tooltip.Content>
-                        </Tooltip>
-                      ) : (
-                        <Chip color={chipColor} variant="soft" size="sm" className="font-mono text-2xs">{chipLabel}</Chip>
-                      );
+                      // Attestation states are derived in lib/remediation-contract
+                      // from the SHARED vocabulary (shared/remediation-contract.ts),
+                      // never restated here: the P0 wave changed the server's
+                      // vocabulary and a local copy silently rendered every
+                      // device-signed success as "Unverified".
+                      const chip = resultStatusChip({ status: t.status, statusLabel, resultJson: rj });
+                      const statusChip = <ResultAttestationChip chip={chip} />;
                       // Needs-attention flag (digest join or task-level reason):
                       // warning chip with the reason on hover; null when absent.
                       const attentionReason = attentionOf(t);
@@ -1161,6 +1139,11 @@ export default function RemediationsPage() {
                                   <div className="mono text-2xs text-text-muted">
                                     Before/after state fingerprints (tamper-evident): {String(rj.preHash || "—").slice(0, 20)}… → {String(rj.postHash || "—").slice(0, 20)}…
                                   </div>
+                                  {/* N03: the P0 result proof. Without this line an
+                                      auditor cannot tell a device-signed,
+                                      proof-verified receipt from an operator
+                                      post — both of which write into resultJson. */}
+                                  <ResultProofSummary resultJson={rj} />
                                 </div>
                               </Table.Cell>
                             </Table.Row>

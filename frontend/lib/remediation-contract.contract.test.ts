@@ -1,0 +1,297 @@
+import { describe, it, expect } from "vitest";
+import { renderToString } from "react-dom/server";
+import React from "react";
+
+/**
+ * ═══════════════════════════════════════════════════════════════════════════
+ *  CROSS-BOUNDARY CONTRACT TEST — AG-002 / AG-003 remediation result shapes.
+ * ═══════════════════════════════════════════════════════════════════════════
+ *
+ * This is the test that was missing when the P0 wave shipped. Every other
+ * frontend spec in this repo MOCKS the API, so 21 files went green while the
+ * console and the server disagreed on every field of every result: a
+ * device-cryptographically-verified success rendered as a grey "Unverified"
+ * chip reading "the result was never verified", and a signed DRY RUN — which
+ * by design never executes — was toasted as "Dispatch started."
+ *
+ * Verifying each side in isolation proves nothing about the boundary, so this
+ * spec drives the CONSOLE with what the SERVER actually produces:
+ *
+ *   • `shared/remediation-contract.ts`   the one vocabulary declaration
+ *   • `backend/src/lib/remediation-contract.ts`  the server's mirror — the
+ *       functions the remediation ROUTE calls, so `attestationFor(...)` and
+ *       `signedDryRunDispatchResponse(...)` are the real emissions, not a
+ *       re-typed copy of them
+ *   • `frontend/lib/remediation-contract.ts`     what the console renders
+ *   • `frontend/components/remediation-proof.tsx` the DOM it produces
+ *
+ * Every assertion below is BEHAVIOURAL: it calls a function and reads a value
+ * or a rendered string. There is not one source-substring assertion in this
+ * file, because a substring test for this bug class has already shipped in
+ * this campaign and passed vacuously.
+ */
+
+import * as shared from "../../shared/remediation-contract";
+import * as server from "../../backend/src/lib/remediation-contract";
+import {
+  ATTESTATION_DEVICE,
+  ATTESTATION_NONE,
+  ATTESTATION_OPERATOR_CLAIMED,
+  RESULT_ATTESTATIONS,
+  RESULT_PROOF_EVIDENCE_FIELDS,
+  asResultAttestation,
+  dispatchOutcome,
+  resultProofView,
+  resultStatusChip,
+} from "./remediation-contract";
+import { ResultAttestationChip, ResultProofSummary } from "../components/remediation-proof";
+
+const html = (node: React.ReactElement) => renderToString(node);
+
+/** The full truth table of how a result can arrive, in the server's own words. */
+const ARRIVALS = [
+  { deviceProven: true, deviceIdentity: true },
+  { deviceProven: true, deviceIdentity: false },
+  { deviceProven: false, deviceIdentity: true },
+  { deviceProven: false, deviceIdentity: false },
+] as const;
+
+describe("contract: the server mirror and the shared declaration agree", () => {
+  it("RESULT_ATTESTATIONS is the same closed vocabulary on both sides", () => {
+    expect([...server.RESULT_ATTESTATIONS]).toEqual([...shared.RESULT_ATTESTATIONS]);
+    expect([...RESULT_ATTESTATIONS]).toEqual([...shared.RESULT_ATTESTATIONS]);
+  });
+
+  it("the dry-run refusal code, message and status agree", () => {
+    expect(server.DRY_RUN_UNAVAILABLE_CODE).toBe(shared.DRY_RUN_UNAVAILABLE_CODE);
+    expect(server.DRY_RUN_UNAVAILABLE_ERROR).toBe(shared.DRY_RUN_UNAVAILABLE_ERROR);
+    expect(server.DRY_RUN_UNAVAILABLE_STATUS).toBe(shared.DRY_RUN_UNAVAILABLE_STATUS);
+  });
+
+  it("the dry-run response field list and the proof-evidence field list agree", () => {
+    expect([...server.SIGNED_DRY_RUN_RESPONSE_FIELDS]).toEqual([...shared.SIGNED_DRY_RUN_RESPONSE_FIELDS]);
+    expect([...server.RESULT_PROOF_EVIDENCE_FIELDS]).toEqual([...shared.RESULT_PROOF_EVIDENCE_FIELDS]);
+    expect([...server.DISPATCH_RESULT_KINDS]).toEqual([...shared.DISPATCH_RESULT_KINDS]);
+  });
+
+  it("both sides derive the SAME attestation for every arrival (truth table)", () => {
+    for (const arrival of ARRIVALS) {
+      expect(server.attestationFor(arrival)).toBe(shared.attestationFor(arrival));
+    }
+  });
+});
+
+describe("contract: the console renders what the server actually records (N01)", () => {
+  it("the server's derivation is a member of the shared vocabulary — for every arrival", () => {
+    for (const arrival of ARRIVALS) {
+      const emitted = server.attestationFor(arrival);
+      expect(RESULT_ATTESTATIONS).toContain(emitted);
+      // …and the console is able to name it back without a translation table
+      // that can fall out of date.
+      expect(asResultAttestation(emitted)).toBe(emitted);
+      expect(resultProofView({ attestation: emitted }).attestation).toBe(emitted);
+    }
+  });
+
+  it("a device-signed, proof-verified success is NEVER labelled 'Unverified'", () => {
+    // THE P0. `attestationFor({deviceProven: true, …})` is what the route
+    // writes into resultJson when it verified an Ed25519 result proof against
+    // the enrolled key and recorded a CommandResultReceipt.
+    const emitted = server.attestationFor({ deviceProven: true, deviceIdentity: true });
+    expect(emitted).toBe(ATTESTATION_DEVICE);
+    const chip = resultStatusChip({ status: "success", statusLabel: "Succeeded", resultJson: { attestation: emitted } });
+    expect(chip.label).not.toBe("Unverified");
+    expect(`${chip.label} ${chip.tip ?? ""}`).not.toMatch(/never verified/i);
+    expect(html(React.createElement(ResultAttestationChip, { chip }))).not.toMatch(/Unverified/);
+    expect(html(React.createElement(ResultAttestationChip, { chip }))).not.toMatch(/never verified/i);
+  });
+
+  it("a device-verified result and an operator-claimed one are DISTINGUISHED", () => {
+    const labels = RESULT_ATTESTATIONS.map(
+      (a) => resultStatusChip({ status: "success", statusLabel: "Succeeded", resultJson: { attestation: a } }).label,
+    );
+    // Three provenance facts, three different renderings. Collapsing them is
+    // the defect: "no proof was ever produced" and "a human typed this" are
+    // different events with different consequences.
+    expect(new Set(labels).size).toBe(RESULT_ATTESTATIONS.length);
+    // Only the unsigned/absent case may carry the "Unverified" wording.
+    const unverified = labels.filter((l) => l === "Unverified");
+    expect(unverified).toHaveLength(1);
+    expect(unverified[0]).toBe(
+      resultStatusChip({ status: "success", statusLabel: "Succeeded", resultJson: { attestation: ATTESTATION_NONE } }).label,
+    );
+  });
+
+  it("an operator-claimed success does not render as device evidence", () => {
+    const emitted = server.attestationFor({ deviceProven: false, deviceIdentity: false });
+    expect(emitted).toBe(ATTESTATION_OPERATOR_CLAIMED);
+    const chip = resultStatusChip({ status: "success", statusLabel: "Succeeded", resultJson: { attestation: emitted } });
+    const rendered = html(React.createElement(ResultAttestationChip, { chip }));
+    expect(rendered).not.toMatch(/device-signed|device signed|verified by the device/i);
+    expect(resultProofView({ attestation: emitted }).deviceSigned).toBe(false);
+  });
+
+  it("an unsigned device report is not silently upgraded to device evidence", () => {
+    const emitted = server.attestationFor({ deviceProven: false, deviceIdentity: true });
+    expect(emitted).toBe(ATTESTATION_NONE);
+    expect(resultProofView({ attestation: emitted }).deviceSigned).toBe(false);
+    const chip = resultStatusChip({ status: "success", statusLabel: "Succeeded", resultJson: { attestation: emitted } });
+    expect(`${chip.label} ${chip.tip ?? ""}`).not.toMatch(/device-signed|verified by the device/i);
+  });
+
+  it("the RETIRED 'agent'/'server' vocabulary is not accepted as device evidence", () => {
+    // The server no longer emits these (the server-signed fallback is the hole
+    // AG-003 closed). A legacy row that still carries one must read as "no
+    // recognised provenance", never as a verified device proof.
+    for (const retired of ["agent", "server", "", "DEVICE"]) {
+      expect(asResultAttestation(retired)).toBeNull();
+      expect(resultProofView({ attestation: retired }).deviceSigned).toBe(false);
+    }
+  });
+
+  it("a verified task keeps its success look regardless of provenance", () => {
+    const chip = resultStatusChip({ status: "verified_fixed", statusLabel: "Verified fixed", resultJson: null });
+    expect(chip.color).toBe("success");
+    expect(chip.label).toBe("Verified fixed");
+  });
+});
+
+describe("contract: a dispatch response is read as what it DID (N02)", () => {
+  const awxExtra = { awx: { jobId: null, stub: true, url: null }, playbook: "apt.yml", limit: "web-01" };
+
+  it("a signed dry run answers with the shape the shared contract declares", () => {
+    const body = server.signedDryRunDispatchResponse({ task: { id: "t1" }, extra: awxExtra });
+    for (const field of shared.SIGNED_DRY_RUN_RESPONSE_FIELDS) {
+      expect(body, `missing ${field}`).toHaveProperty(field);
+    }
+    // Nothing was launched: three independent flags say so, and there is no
+    // AWX job to wait for.
+    expect(body.dispatched).toBe(false);
+    expect(body.simulated).toBe(true);
+    expect(body.resultKind).toBe("dry_run");
+    expect((body.awx as any).jobId).toBeNull();
+  });
+
+  it("a signed dry run is reported as SIMULATED, never as a live dispatch", () => {
+    const body = server.signedDryRunDispatchResponse({ task: { id: "t1" }, extra: awxExtra });
+    const out = dispatchOutcome(body, 200);
+    expect(out.kind).toBe("simulated");
+    expect(out.message).toMatch(/SIMULATED/i);
+    expect(out.message).not.toMatch(/Dispatch started/i);
+  });
+
+  it("a dry run the orchestrator could not evaluate is a REFUSAL, not a success toast", () => {
+    const body = server.dryRunUnavailableResponse();
+    expect(body.code).toBe(shared.DRY_RUN_UNAVAILABLE_CODE);
+    expect(body.simulated).toBe(true); // still nothing launched
+    const out = dispatchOutcome(body, server.DRY_RUN_UNAVAILABLE_STATUS);
+    expect(out.kind).toBe("refused");
+    expect(out.message).not.toMatch(/Dispatch started/i);
+    expect(out.message).not.toMatch(/SIMULATED(?!.*nothing)/i); // it never simulated either
+    expect(out.message).toMatch(/nothing was launched/i);
+  });
+
+  it("a refusal is recognised from the code alone, whatever the status was", () => {
+    // A proxy that mangles 503 into a 200 must not turn a refusal into a
+    // success: the body says DRY_RUN_UNAVAILABLE and that is what counts.
+    const body = server.dryRunUnavailableResponse();
+    expect(dispatchOutcome(body, 200).kind).toBe("refused");
+  });
+
+  it("the agent path reports a signed dry run as simulated and a live one as dispatched", () => {
+    const dry = server.agentDispatchResponse({ task: { id: "t2" }, signedDryRun: true });
+    expect(dry.resultKind).toBe("dry_run");
+    expect(dispatchOutcome(dry, 200).kind).toBe("simulated");
+    expect(dispatchOutcome(dry, 200).message).not.toMatch(/Dispatch started/i);
+
+    const live = server.agentDispatchResponse({ task: { id: "t2" }, signedDryRun: false });
+    expect(live.resultKind).toBe("execution");
+    expect(dispatchOutcome(live, 200).kind).toBe("live");
+    expect(dispatchOutcome(live, 200).message).toMatch(/Dispatch started/);
+  });
+
+  it("a live AWX dispatch (dispatched:true, simulated:false) is a live dispatch", () => {
+    const live = { task: { id: "t3" }, dispatched: true, simulated: false, orchestrator: "awx", awx: { jobId: 42 } };
+    expect(dispatchOutcome(live, 200).kind).toBe("live");
+  });
+
+  it("the AWX agent-fallback path is still a live dispatch", () => {
+    const fallback = { task: { id: "t4" }, dispatched: true, orchestrator: "agent-fallback", awxError: "connect ECONNREFUSED" };
+    const out = dispatchOutcome(fallback, 200);
+    expect(out.kind).toBe("live");
+    expect(out.message).toMatch(/Dispatch started/);
+  });
+
+  it("a response with no dispatch flags is reported as unknown, never as 'Dispatch started'", () => {
+    expect(dispatchOutcome({}, 200).kind).toBe("unknown");
+    expect(dispatchOutcome(undefined, 200).kind).toBe("unknown");
+    expect(dispatchOutcome({}, 200).message).not.toMatch(/Dispatch started/i);
+  });
+
+  it("the live-dispatch precheck warning survives the refactor", () => {
+    const out = dispatchOutcome({ dispatched: true, simulated: false, precheck: { unverified: true } }, 200);
+    expect(out.kind).toBe("live");
+    expect(out.message).toMatch(/disk space is unverified/);
+  });
+});
+
+describe("contract: the P0 result proof is actually surfaced (N03)", () => {
+  it("the console reads every field of RESULT_PROOF_EVIDENCE_FIELDS", () => {
+    // Each of the three fields must change what the console SAYS when it
+    // changes — a field that is read nowhere is a control nobody can audit.
+    const base = { attestation: ATTESTATION_DEVICE, resultReceiptId: "rcpt_base", proofVerifiedAt: "2026-09-25T00:00:00.000Z" };
+    for (const field of RESULT_PROOF_EVIDENCE_FIELDS) {
+      const mutated = { ...base, [field]: field === "attestation" ? ATTESTATION_OPERATOR_CLAIMED : "MUTATED" };
+      const a = html(React.createElement(ResultProofSummary, { resultJson: base }));
+      const b = html(React.createElement(ResultProofSummary, { resultJson: mutated }));
+      expect(a, `${field} is not surfaced`).not.toBe("");
+      expect(b, `${field} mutation did not change the console`).not.toBe(a);
+    }
+  });
+
+  it("a verified device receipt is rendered with its receipt id and verification instant", () => {
+    const view = resultProofView({
+      attestation: server.attestationFor({ deviceProven: true, deviceIdentity: true }),
+      resultReceiptId: "rcpt_9f3c",
+      proofVerifiedAt: "2026-09-25T12:34:56.000Z",
+    });
+    expect(view.deviceSigned).toBe(true);
+    expect(view.receiptId).toBe("rcpt_9f3c");
+    const rendered = html(React.createElement(ResultProofSummary, { resultJson: { attestation: "device", resultReceiptId: "rcpt_9f3c", proofVerifiedAt: "2026-09-25T12:34:56.000Z" } }));
+    expect(rendered).toContain("rcpt_9f3c");
+    expect(rendered).toContain("2026-09-25T12:34:56.000Z");
+  });
+
+  it("an operator post is rendered as a claim, never as a verified receipt", () => {
+    const rendered = html(
+      React.createElement(ResultProofSummary, {
+        resultJson: { attestation: server.attestationFor({ deviceProven: false, deviceIdentity: false }) },
+      }),
+    );
+    expect(rendered).toMatch(/operator-claimed|Operator-claimed/i);
+    expect(rendered).not.toMatch(/verified by the server/i);
+  });
+
+  it("a result with no attestation at all says so instead of implying a proof", () => {
+    const view = resultProofView({ stdout: "upgraded", exitCode: 0 });
+    expect(view.attestation).toBeNull();
+    expect(view.deviceSigned).toBe(false);
+    expect(view.receiptId).toBeNull();
+    const rendered = html(React.createElement(ResultProofSummary, { resultJson: { stdout: "upgraded", exitCode: 0 } }));
+    expect(rendered).toMatch(/No provenance recorded/i);
+  });
+
+  it("a device-signed proof with no receipt id is reported as incomplete, not as a receipt", () => {
+    const view = resultProofView({ attestation: ATTESTATION_DEVICE });
+    expect(view.deviceSigned).toBe(true);
+    expect(view.receiptId).toBeNull();
+    expect(view.summary).toMatch(/no result receipt id/i);
+  });
+
+  it("the proof surface survives a JSON-encoded resultJson (sqlite stores a string)", () => {
+    const stored = JSON.stringify({ attestation: "device", resultReceiptId: "rcpt_str", proofVerifiedAt: "2026-09-25T00:00:00.000Z" });
+    const parsed = JSON.parse(stored);
+    expect(resultProofView(parsed).receiptId).toBe("rcpt_str");
+    expect(html(React.createElement(ResultProofSummary, { resultJson: parsed }))).toContain("rcpt_str");
+  });
+});
