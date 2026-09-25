@@ -1,12 +1,12 @@
 # VMR Production-Readiness Operations Audit
 
-**Audit lane:** read-only operations/configuration/CI auditor
+**COMPLETE — read-only operations/configuration/CI audit; Task 11 canonical triage integrated.**
 **Campaign:** VMR Production-Readiness Audit
 **Worktree:** `C:\Users\disc0nect\Documents\VMR\.worktrees\production-readiness`
 **Audit date:** 2026-09-24
 **Integration status:** Evidence document complete; source/configuration files were not changed.
 
-This is the tracked operations-lane evidence record. Candidate IDs use the requested `OP-C###` form and are proposals for the parent triage task; they are not canonical findings and have not been promoted to the `Confirmed Findings` table. The canonical findings ledger remains unchanged pending Task 11, which will allocate the next `OP-###` range. No secret values, bearer tokens, enrollment tokens, private-key contents, or live environment-file contents are reproduced here.
+This is the tracked operations-lane evidence record. Candidate IDs use the requested `OP-C###` form; Task 11 has normalized the non-merged candidates to `OP-###` and records the two cross-lane aliases in the canonical ledger. No secret values, bearer tokens, enrollment tokens, private-key contents, or live environment-file contents are reproduced here.
 
 ## 1. Scope and evidence rules
 
@@ -66,9 +66,9 @@ Docker and Docker Compose were unavailable in the audit environment. The lane th
 | Windows process and exit contracts | `run-windows.ps1:178-207`, `stop-windows.ps1:1-14`, and `scripts/rebuild.ps1:77-108` implement start/stop/rebuild; `backend/e2e-test.ps1:1,15-16,251` does not convert failed assertions to a failing process result. | The BAT launcher, README, and install/runbook describe a stronger success/cleanup contract than the scripts enforce. | See OP-C012, OP-C013, OP-C015, and OP-C017. |
 | Encoding, path quoting, and generated artifacts | The seven lane PowerShell scripts parse successfully; `.gitignore:46-52` contains the confirmed mixed-encoding/NUL defect. | Path quoting and normal UTF-8 source handling were inspected, but no reproducible PowerShell 5.1 parse or source corruption failure was found beyond OP-C019. | See OP-C019; the unsupported encoding hypotheses remain rejected/non-promoted. |
 
-## 3. Operations candidate findings (pending Task 11 triage)
+## 3. Operations candidate findings (Task 11 triage recorded below)
 
-The following 21 `OP-C###` entries are complete evidence candidates from the read-only operations lane. They are intentionally kept outside the canonical ledger's `Confirmed Findings` table until Task 11 deduplicates, reproduces, ranks, and assigns the next canonical `OP-###` IDs.
+The following 21 `OP-C###` entries are complete evidence candidates from the read-only operations lane. Task 11 maps the non-merged candidates to `OP-002`–`OP-005` and `OP-007`–`OP-021`; `OP-C001` and `OP-C006` are explicit aliases in the canonical ledger.
 
 ### OP-C001 — Production database outage falls open while health remains green
 
@@ -316,7 +316,7 @@ These rows are recorded even where no separate severity-bearing candidate was as
 | Generated agent metadata | `agent/dist/posture/posture-meta.json`, `agent/dist/trivy/trivy-meta.json` | These files are tracked inside an ignored directory intentionally as mirror metadata; binaries and other generated output remain ignored. No leak finding assigned. |
 | PowerShell syntax | all seven lane `.ps1` files | Parser checks passed on the available PowerShell runtime. No PS 5.1 syntax failure confirmed. Encoding risks were not promoted without a reproducible Unicode corruption case. |
 | Backup non-fatal pre-migration copy | `run-windows.ps1:64-80`, `docs/install.md:24` | The non-fatal behavior is explicitly documented. The stronger full-backup guard and preview defect are tracked separately (OP-C015), not double-counted. |
-| NATS conditional transport | `backend/src/lib/nats.ts:22-30,56-102,109-139`; `backend/src/worker/command-bus.ts:20-77`; `backend/src/modules/remediation/routes.ts:2058-2069`; `backend/src/modules/scan/routes.ts:111-117` | `docker-compose.yml:30-34`; `AGENTS.md:14`; `setup-onprem.sh:261-265` still describe the transport as reserved/inactive. | A conditional NATS transport exists and is selected when `NATS_URL` is nonempty; the default empty value leaves it inactive. Public service exposure remains OP-C008; no false active-delivery finding is assigned. |
+| NATS conditional transport | `backend/src/lib/nats.ts:22-30,56-102,109-139`; `backend/src/worker/command-bus.ts:20-77`; `backend/src/modules/remediation/routes.ts:2058-2069`; `backend/src/modules/scan/routes.ts:111-117`; `docker-compose.yml:30-34`; `AGENTS.md:14`; `setup-onprem.sh:261-265` still describe the transport as reserved/inactive. | A conditional NATS transport exists and is selected when `NATS_URL` is nonempty; the default empty value leaves it inactive. Public service exposure remains OP-C008; no false active-delivery finding is assigned. |
 | Live health response | safe `GET /health` on the already-running service | The response was successful, but the absent DB/readiness field is the confirmed contract gap in OP-C001; `cache=memory` alone is not treated as proof of database failure. |
 | Docker anonymous volumes | `docker-compose.yml:88-104` | Potential stale-volume behavior was not promoted because Docker was unavailable for a lifecycle proof; it remains a follow-up check, not a confirmed finding. |
 
@@ -337,21 +337,27 @@ These rows are recorded even where no separate severity-bearing candidate was as
 | BE-001 is an operations finding | BE-001 is already a backend audit-chain timeout/performance finding. This lane did not duplicate it; OP-C014 concerns verifier correctness/exit semantics. | `docs/audits/2026-09-24-production-readiness-findings.md:47-50,83-94`; `backend/src/modules/audit/chain.test.ts:25-41,57-59`. |
 | BE-002 is a new operations finding | BE-002 already owns ignored `dev.db`/MSU fixture hermeticity. OP-C006 references that root cause for CI provisioning but does not count it again. | `docs/audits/2026-09-24-production-readiness-findings.md:48-50,96-113`; `backend/tests/global-setup-isolated-db.mjs:19-49`. |
 
-## 6. Cross-lane deduplication notes for the parent
+## 6. Cross-lane deduplication notes for the parent (pre-Task 11)
 
 - **BE-001:** Preserve as the full-chain recomputation timeout/large-chain performance issue. Do not merge it solely because OP-C014 also mentions chain verification; the root causes and fixes differ. If the backend lane confirms the same `prevHash` omission in the canonical verifier, merge that portion with OP-C014 under one stable ID.
 - **BE-002:** Preserve as the ignored DB/MSU fixture/bootstrap hermeticity issue. OP-C006's missing CI provisioning is a CI consequence of that known root cause; the parent should merge the fixture portion rather than create a third finding.
 - **Backend fallback candidates:** OP-C001 overlaps the backend lane's likely memory-fallback/DB outage review. It is listed here because the operations contract also requires fail-closed production boot, seed status, and readiness semantics. The parent should choose one primary ID and preserve the health/seed blast radius.
 - **Audit-chain correctness:** OP-C014 is an operations/restore-gate candidate, but the canonical `verifyChainDetailed` implementation is backend-owned. Cross-check the backend report before final ID assignment.
 
-## 7. Final lane conclusion
+## 7. Final lane conclusion (pre-Task 11)
 
 The highest-risk candidate areas are the provider-incompatible migration history (OP-C002), fail-open database/readiness behavior (OP-C001), non-bootable documented production defaults (OP-C003), incomplete TLS wiring (OP-C004), and incomplete CI/E2E release contracts (OP-C005/OP-C006/OP-C012/OP-C013). The Windows scripts are syntactically valid and test isolation flags are intact, but their success/cleanup semantics and backup/restore gates require the listed regression strategies before production promotion.
 
-All 21 `OP-C###` candidates and all 12 rejected candidates are retained here as lane evidence. None has been promoted to the canonical findings ledger; Task 11 owns deduplication, reproduction, severity ranking, and allocation of the next canonical `OP-###` range. The auditor performed no live mutation and no source/configuration mutation. This tracked documentation integration is the only implementation work for Task 9.
+At lane completion, all 21 `OP-C###` candidates and all 12 rejected candidates were retained here as lane evidence. None had yet been promoted to the canonical findings ledger; the Task 11 addendum below records the final deduplication, reproduction, severity ranking, and allocation decisions. The auditor performed no live mutation and no source/configuration mutation. This tracked documentation integration is the only implementation work for Task 9.
 
 **Candidate count:** 21 (`OP-C001` through `OP-C021`)
 **Rejected candidate count:** 12
 **Auditor live-mutation count:** 0
 **Auditor source/configuration mutation count:** 0
-**Canonical ledger promotion:** 0; deferred to Task 11 triage
+**Canonical ledger promotion at lane completion:** 0; superseded by the Task 11 canonicalization addendum below.
+
+## Task 11 Canonicalization Addendum
+
+Task 11 now owns confirmation, stable IDs, deduplication, severity, and queue membership. The detailed `OP-C001`–`OP-C021` evidence remains in this lane document. Direct operations mappings are `OP-C002`–`OP-C005` and `OP-C007`–`OP-C021`; `OP-C001` is merged into `BE-012` for the shared configured-database fallback/readiness root cause, and `OP-C006` is merged into `BE-002` for the shared ignored-fixture/CI bootstrap boundary. `RT-C001` is merged into `OP-012` for the shared E2E false-success root cause. The canonical operations queue contains 19 open rows: 10 P1, 8 P2, and 1 P3. The allocator is `OP-022`; merged IDs are not reused.
+
+The 12 operations rejected candidates remain rejected. Docker-unavailable, browser, worker-log, E2E stderr, scan-terminal, and no-cross-tenant-live-probe limitations remain explicit in the canonical ledger and runtime report. Task 11 changed documentation only.
