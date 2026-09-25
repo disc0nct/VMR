@@ -41,10 +41,10 @@ async function runSqliteMigrations(root: string): Promise<{ db: PrismaClient; ur
   try {
     process.env.DATABASE_URL = url;
     const command = process.platform === "win32" ? "cmd.exe" : "npx";
-    const args = process.platform === "win32"
+    const migrateArgs = process.platform === "win32"
       ? ["/d", "/s", "/c", "npx prisma migrate deploy --schema=prisma/schema.sqlite.prisma"]
       : ["prisma", "migrate", "deploy", "--schema=prisma/schema.sqlite.prisma"];
-    await execFileAsync(command, args, { cwd: process.cwd(), env: { ...process.env, DATABASE_URL: url } });
+    await execFileAsync(command, migrateArgs, { cwd: process.cwd(), env: { ...process.env, DATABASE_URL: url } });
   } finally {
     if (oldDatabaseUrl === undefined) delete process.env.DATABASE_URL;
     else process.env.DATABASE_URL = oldDatabaseUrl;
@@ -107,6 +107,8 @@ describe("P0 provider foundation", () => {
       expect(sqlite).toMatch(new RegExp(`${field}\\s+String`));
       expect(postgres).toMatch(new RegExp(`${field}\\s+String`));
     }
+    expect(sqlite).toMatch(/@@unique\(\[taskId, deviceId, action, attempt\], map: "CommandNonce_task_device_action_attempt_key"\)/);
+    expect(postgres).toMatch(/@@unique\(\[taskId, deviceId, action, attempt\], map: "CommandNonce_task_device_action_attempt_key"\)/);
     expect(sqlite).toMatch(/resultKeys\s+DeviceResultKey\[\]/);
     expect(postgres).toMatch(/resultKeys\s+DeviceResultKey\[\]/);
     expect(sqlite).not.toMatch(/resultPrivateKey\s+String/);
@@ -146,6 +148,8 @@ describe("P0 provider foundation", () => {
     const names = tables.map((row) => row.name);
     expect(names).toEqual(expect.arrayContaining(["DeviceResultKey", "CommandNonce", "CommandResultReceipt"]));
     expect(names).toContain("Device");
+    const nonceIndexes = await foundationDb!.$queryRawUnsafe<Array<{ name: string }>>("PRAGMA index_list('CommandNonce')");
+    expect(nonceIndexes.map((row) => row.name)).toContain("CommandNonce_task_device_action_attempt_key");
     expect(foundationUrl).toContain("foundation.db");
     expect(foundationUrl).not.toContain("dev.db");
   });
@@ -242,7 +246,7 @@ describe("P0 provider foundation", () => {
     expect(JSON.parse(committed.envelopeJson).signature).toBe("ed25519:fixture-signature");
     expect((await foundationDb!.remediationTask.findUnique({ where: { id: taskId } }))?.status).toBe("dispatched");
 
-    const accepted = await acceptCommandResult({
+    await expect((acceptCommandResult as any)({
       taskId,
       deviceId,
       tenantId,
@@ -261,32 +265,14 @@ describe("P0 provider foundation", () => {
       postHash: "e".repeat(64),
       attestation: "device",
       signature: "ed25519:device-proof",
+      verified: true,
+      proofVerified: true,
       completedAt: new Date(now.getTime() + 1_000),
       resultJson: { stdout: "ok" },
-    }, { db: foundationDb!, now: new Date(now.getTime() + 1_000) });
-    expect(accepted.replay).toBe(false);
-    expect(accepted.receipt.nonceHash).toBe(first.nonceHash);
-    expect(accepted.receipt.verifiedAt).toBeInstanceOf(Date);
-    expect(accepted.nonce.state).toBe("consumed");
-    expect((await foundationDb!.remediationTask.findUnique({ where: { id: taskId } }))?.status).toBe("success");
-
-    const replay = await acceptCommandResult({
-      taskId,
-      deviceId,
-      tenantId,
-      action: "pkg_update",
-      nonce: first.nonce,
-      claimToken: first.claimToken,
-      resultKind: "execution",
-      simulated: false,
-      exitCode: 0,
-      attestation: "device",
-      signature: "ed25519:device-proof",
-      completedAt: new Date(now.getTime() + 2_000),
-      resultJson: { stdout: "replay" },
-    }, { db: foundationDb!, now: new Date(now.getTime() + 2_000) });
-    expect(replay.replay).toBe(true);
-    expect((await foundationDb!.commandResultReceipt.count({ where: { nonceHash: first.nonceHash } }))).toBe(1);
+    }, { db: foundationDb!, now: new Date(now.getTime() + 1_000) })).rejects.toMatchObject({ code: "COMMAND_RESULT_PROOF_PENDING" });
+    expect((await foundationDb!.commandNonce.findUnique({ where: { id: first.id } }))?.state).toBe("ready");
+    expect(await foundationDb!.commandResultReceipt.count({ where: { nonceHash: first.nonceHash } })).toBe(0);
+    expect((await foundationDb!.remediationTask.findUnique({ where: { id: taskId } }))?.status).toBe("dispatched");
 
     await expireCommandAttempt({ nonce: first.nonce }, { db: foundationDb!, now: new Date(now.getTime() + 3_000) }).catch(() => undefined);
     await foundationDb!.commandResultReceipt.deleteMany({ where: { taskId } });
@@ -387,5 +373,179 @@ describe("P0 provider foundation", () => {
     await foundationDb!.remediationTask.deleteMany({ where: { id: taskId } });
     await foundationDb!.device.deleteMany({ where: { id: deviceId } });
     await foundationDb!.tenant.deleteMany({ where: { id: tenantId } });
+  });
+
+  it("rejects task identity and dry-run mismatches before reserving or committing", async () => {
+    await ensureFoundationDb();
+    const suffix = randomUUID().replaceAll("-", "");
+    const tenantId = `p0-identity-tenant-${suffix}`;
+    const deviceId = `p0-identity-device-${suffix}`;
+    const otherDeviceId = `p0-identity-other-device-${suffix}`;
+    const taskId = `p0-identity-task-${suffix}`;
+    const now = new Date("2026-09-25T03:00:00.000Z");
+    await foundationDb!.tenant.create({ data: { id: tenantId, name: tenantId } });
+    await foundationDb!.device.create({ data: { id: deviceId, tenantId, hostname: "p0-identity-host", os: "Linux", osVersion: "1", arch: "amd64" } });
+    await foundationDb!.device.create({ data: { id: otherDeviceId, tenantId, hostname: "p0-identity-other", os: "Linux", osVersion: "1", arch: "amd64" } });
+    await foundationDb!.remediationTask.create({
+      data: { id: taskId, tenantId, deviceId, action: "pkg_update", paramsJson: "{}", payloadHash: "4".repeat(64), status: "scheduled", dryRun: false },
+    });
+
+    for (const mismatch of [
+      { deviceId: otherDeviceId },
+      { tenantId: "wrong-tenant" },
+      { action: "software_remove" },
+      { dryRun: true },
+    ]) {
+      await expect(beginCommandAttempt({ taskId, deviceId, tenantId, action: "pkg_update", now, ...mismatch }, { db: foundationDb! })).rejects.toMatchObject({ code: "COMMAND_TASK_IDENTITY" });
+    }
+    expect(await foundationDb!.commandNonce.count({ where: { taskId } })).toBe(0);
+
+    const reservation = await beginCommandAttempt({ taskId, deviceId, tenantId, action: "pkg_update", now }, { db: foundationDb! });
+    const wrongDryRunEnvelope = {
+      version: 1 as const,
+      taskId,
+      deviceId,
+      tenantId,
+      action: "pkg_update",
+      params: {},
+      dryRun: true,
+      nonce: reservation.nonce,
+      issuedAt: now.toISOString(),
+      expiresAt: new Date(now.getTime() + 300_000).toISOString(),
+      artifacts: [],
+      payloadHash: "5".repeat(64),
+    };
+    await expect(commitSignedEnvelope({
+      taskId,
+      deviceId,
+      tenantId,
+      action: "pkg_update",
+      nonce: reservation.nonce,
+      claimToken: reservation.claimToken,
+      envelope: wrongDryRunEnvelope,
+      envelopeHash: wrongDryRunEnvelope.payloadHash,
+      signature: "ed25519:identity-fixture",
+    }, { db: foundationDb!, now })).rejects.toMatchObject({ code: "COMMAND_TASK_IDENTITY" });
+    for (const mismatch of [
+      { deviceId: otherDeviceId },
+      { tenantId: "wrong-commit-tenant" },
+      { action: "software_remove" },
+    ]) {
+      const commitIdentity = { deviceId, tenantId, action: "pkg_update", ...mismatch };
+      await expect(commitSignedEnvelope({
+        taskId,
+        ...commitIdentity,
+        nonce: reservation.nonce,
+        claimToken: reservation.claimToken,
+        envelope: { ...wrongDryRunEnvelope, dryRun: false, ...commitIdentity },
+        envelopeHash: wrongDryRunEnvelope.payloadHash,
+        signature: "ed25519:identity-fixture",
+      }, { db: foundationDb!, now })).rejects.toMatchObject({ code: "COMMAND_TASK_IDENTITY" });
+    }
+    const reservedAfterMismatch = await foundationDb!.commandNonce.findUnique({ where: { id: reservation.id } });
+    expect(reservedAfterMismatch?.state).toBe("reserved");
+    expect(reservedAfterMismatch?.dryRun).toBe(false);
+    expect((await foundationDb!.remediationTask.findUnique({ where: { id: taskId } }))?.status).toBe("scheduled");
+
+    await foundationDb!.commandNonce.deleteMany({ where: { taskId } });
+    await foundationDb!.remediationTask.deleteMany({ where: { id: taskId } });
+    await foundationDb!.device.deleteMany({ where: { id: { in: [deviceId, otherDeviceId] } } });
+    await foundationDb!.tenant.deleteMany({ where: { id: tenantId } });
+  });
+
+  it("rejects an unexpired live attempt and handles concurrent allocation without duplicates", async () => {
+    await ensureFoundationDb();
+    const suffix = randomUUID().replaceAll("-", "");
+    const tenantId = `p0-concurrency-tenant-${suffix}`;
+    const deviceId = `p0-concurrency-device-${suffix}`;
+    const taskId = `p0-concurrency-task-${suffix}`;
+    const now = new Date("2026-09-25T04:00:00.000Z");
+    await foundationDb!.tenant.create({ data: { id: tenantId, name: tenantId } });
+    await foundationDb!.device.create({ data: { id: deviceId, tenantId, hostname: "p0-concurrency-host", os: "Linux", osVersion: "1", arch: "amd64" } });
+    await foundationDb!.remediationTask.create({
+      data: { id: taskId, tenantId, deviceId, action: "pkg_update", paramsJson: "{}", payloadHash: "6".repeat(64), status: "scheduled" },
+    });
+
+    const first = await beginCommandAttempt({ taskId, deviceId, tenantId, action: "pkg_update", now }, { db: foundationDb! });
+    await expect(beginCommandAttempt({ taskId, deviceId, tenantId, action: "pkg_update", now }, { db: foundationDb! })).rejects.toMatchObject({ code: "COMMAND_ATTEMPT_ACTIVE" });
+
+    const concurrentTaskId = `${taskId}-concurrent`;
+    await foundationDb!.remediationTask.create({
+      data: { id: concurrentTaskId, tenantId, deviceId, action: "pkg_update", paramsJson: "{}", payloadHash: "7".repeat(64), status: "scheduled" },
+    });
+    const outcomes = await Promise.allSettled([
+      beginCommandAttempt({ taskId: concurrentTaskId, deviceId, tenantId, action: "pkg_update", now }, { db: foundationDb! }),
+      beginCommandAttempt({ taskId: concurrentTaskId, deviceId, tenantId, action: "pkg_update", now }, { db: foundationDb! }),
+    ]);
+    expect(outcomes.filter((outcome) => outcome.status === "fulfilled")).toHaveLength(1);
+    const rejected = outcomes.find((outcome): outcome is PromiseRejectedResult => outcome.status === "rejected");
+    expect(rejected?.reason).toMatchObject({ code: "COMMAND_ATTEMPT_ACTIVE" });
+    expect(await foundationDb!.commandNonce.count({ where: { taskId: concurrentTaskId } })).toBe(1);
+    expect((await foundationDb!.commandNonce.findFirst({ where: { taskId: concurrentTaskId } }))?.attempt).toBe(1);
+
+    await foundationDb!.commandNonce.deleteMany({ where: { taskId: { in: [taskId, concurrentTaskId] } } });
+    await foundationDb!.remediationTask.deleteMany({ where: { id: { in: [taskId, concurrentTaskId] } } });
+    await foundationDb!.device.deleteMany({ where: { id: deviceId } });
+    await foundationDb!.tenant.deleteMany({ where: { id: tenantId } });
+    expect(first.attempt).toBe(1);
+  });
+
+  it("does not allow callers to inject a predictable nonce or factory", async () => {
+    await ensureFoundationDb();
+    const suffix = randomUUID().replaceAll("-", "");
+    const tenantId = `p0-nonce-tenant-${suffix}`;
+    const deviceId = `p0-nonce-device-${suffix}`;
+    const taskId = `p0-nonce-task-${suffix}`;
+    const now = new Date("2026-09-25T05:00:00.000Z");
+    await foundationDb!.tenant.create({ data: { id: tenantId, name: tenantId } });
+    await foundationDb!.device.create({ data: { id: deviceId, tenantId, hostname: "p0-nonce-host", os: "Linux", osVersion: "1", arch: "amd64" } });
+    await foundationDb!.remediationTask.create({
+      data: { id: taskId, tenantId, deviceId, action: "pkg_update", paramsJson: "{}", payloadHash: "8".repeat(64), status: "scheduled" },
+    });
+    const reservation = await (beginCommandAttempt as any)({
+      taskId,
+      deviceId,
+      tenantId,
+      action: "pkg_update",
+      now,
+      nonce: "predictable-caller-nonce",
+    }, { db: foundationDb!, nonceFactory: () => "predictable-factory-nonce" });
+    expect(reservation.nonce).not.toBe("predictable-caller-nonce");
+    expect(reservation.nonce).not.toBe("predictable-factory-nonce");
+    expect(reservation.nonceHash).toBe(hashCommandNonce(reservation.nonce));
+
+    await foundationDb!.commandNonce.deleteMany({ where: { taskId } });
+    await foundationDb!.remediationTask.deleteMany({ where: { id: taskId } });
+    await foundationDb!.device.deleteMany({ where: { id: deviceId } });
+    await foundationDb!.tenant.deleteMany({ where: { id: tenantId } });
+  });
+
+  it("keeps provider selection explicit in scripts and CI", async () => {
+    const ci = await read("../.github/workflows/ci.yml");
+    const packageJson = JSON.parse(await read("package.json")) as { scripts?: Record<string, string> };
+    expect(ci).toContain("npm run prisma:generate");
+    expect(ci).toContain("npm run prisma:migrate:deploy");
+    expect(ci).not.toMatch(/run: npx prisma generate\s*$/m);
+    expect(ci).not.toMatch(/run: npx prisma migrate deploy\s*$/m);
+    expect(packageJson.scripts?.["prisma:generate"]).toContain("--schema=prisma/schema.sqlite.prisma");
+    expect(packageJson.scripts?.["prisma:migrate"]).toContain("--schema=prisma/schema.sqlite.prisma");
+    expect(packageJson.scripts?.["test:sqlite"]).toContain("prisma:generate");
+  });
+
+  it("asserts baseline columns, indexes, relations, and provider types", async () => {
+    const baseline = await read("prisma/postgres-migrations/20260924000000_baseline/migration.sql");
+    const security = await read("prisma/postgres-migrations/20260925000000_command_security/migration.sql");
+    const sqliteSecurity = await read("prisma/migrations/20260925000000_command_security/migration.sql");
+    const sqliteAttemptUnique = await read("prisma/migrations/20260925000001_command_attempt_unique/migration.sql");
+    const postgresAttemptUnique = await read("prisma/postgres-migrations/20260925000001_command_attempt_unique/migration.sql");
+    expect(sqliteAttemptUnique).toContain("CommandNonce_task_device_action_attempt_key");
+    expect(postgresAttemptUnique).toContain("CommandNonce_task_device_action_attempt_key");
+    for (const token of ["portsJson\" JSONB", "servicesJson\" JSONB", "pendingRebootJson\" JSONB", "Device_tenantId_fkey", "Finding_deviceId_vulnerabilityId_key", "PostureRemediation_deviceId_fkey"]) {
+      expect(baseline).toContain(token);
+    }
+    for (const token of ["CommandNonce_nonceHash_key", "CommandResultReceipt_nonceHash_key", "DeviceResultKey_deviceId_fkey"]) {
+      expect(security).toContain(token);
+      expect(sqliteSecurity).toContain(token);
+    }
   });
 });

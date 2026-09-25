@@ -122,6 +122,7 @@ model CommandNonce {
   createdAt           DateTime  @default(now())
 
   @@index([taskId, deviceId, action])
+  @@unique([taskId, deviceId, action, attempt], map: "CommandNonce_task_device_action_attempt_key")
   @@index([expiresAt, consumedAt])
 }
 

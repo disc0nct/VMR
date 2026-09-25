@@ -1,9 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { readdir, readFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
 import {
+  MigrationError,
   migratePostgres,
+  migrationExitCode,
   orderedMigrationFiles,
   verifyMigrationChecksums,
 } from "../scripts/migrate-postgres.js";
@@ -14,115 +17,209 @@ function checksum(text: string): string {
   return createHash("sha256").update(text).digest("hex");
 }
 
-class FakeMigrationClient {
-  readonly events: Array<{ kind: string; sql?: string }> = [];
-  readonly history = new Map<string, string>();
-  tables: string[] = [];
+type QueryRows = Record<string, unknown>;
+
+class StatefulFakeSession {
+  readonly sessionId = "fake-session-1";
+  readonly events: Array<{ kind: string; sql?: string; sessionId: string }> = [];
+  history = new Map<string, string>();
+  objects: Array<{ schema_name: string; object_name: string; object_type: string }> = [];
   failOn = "";
+  failConnectionOn = "";
+  connectionCode = "P1001";
+  connected = false;
+  ended = false;
+  private transaction: { history: Map<string, string> } | null = null;
 
-  async $queryRawUnsafe(sql: string): Promise<unknown[]> {
-    this.events.push({ kind: "query", sql });
-    if (sql.includes("information_schema.tables")) {
-      return this.tables.map((table_name) => ({ table_name }));
-    }
-    if (sql.includes("vmr_schema_migrations")) {
-      return [...this.history.entries()].map(([name, storedChecksum]) => ({ name, checksum: storedChecksum }));
-    }
-    return [];
+  async connect(): Promise<void> {
+    this.connected = true;
+    this.events.push({ kind: "connect", sessionId: this.sessionId });
   }
 
-  async $executeRawUnsafe(sql: string): Promise<number> {
-    this.events.push({ kind: "execute", sql });
-    if (this.failOn && sql.includes(this.failOn)) throw new Error(`fake SQL failure: ${this.failOn}`);
-    return 1;
+  async end(): Promise<void> {
+    this.ended = true;
+    this.events.push({ kind: "end", sessionId: this.sessionId });
   }
 
-  async $transaction<T>(fn: (tx: FakeMigrationClient) => Promise<T>): Promise<T> {
-    this.events.push({ kind: "transaction-begin" });
-    try {
-      const result = await fn(this);
-      this.events.push({ kind: "transaction-commit" });
-      return result;
-    } catch (error) {
-      this.events.push({ kind: "transaction-rollback" });
-      throw error;
+  private record(kind: string, sql?: string): void {
+    this.events.push({ kind, sql, sessionId: this.sessionId });
+    if (!this.connected || this.ended) throw new Error("fake session used after end");
+  }
+
+  async query(sql: string, values: unknown[] = []): Promise<{ rows: QueryRows[] }> {
+    this.record("query", sql);
+    const normalized = sql.trim();
+    if (normalized === "BEGIN") {
+      this.transaction = { history: new Map(this.history) };
+      return { rows: [] };
     }
+    if (normalized === "COMMIT") {
+      if (!this.transaction) throw new Error("fake COMMIT without BEGIN");
+      this.history = new Map(this.transaction.history);
+      this.transaction = null;
+      return { rows: [] };
+    }
+    if (normalized === "ROLLBACK") {
+      this.transaction = null;
+      return { rows: [] };
+    }
+    if (this.failConnectionOn && normalized.includes(this.failConnectionOn)) {
+      throw Object.assign(new Error("fake connection terminated"), { code: this.connectionCode });
+    }
+    if (this.failOn && normalized.includes(this.failOn)) {
+      throw new Error(`fake SQL failure: ${this.failOn}`);
+    }
+    if (normalized.includes("FROM pg_namespace") || normalized.includes("FROM pg_class")) {
+      return { rows: this.objects.map((row) => ({ ...row })) };
+    }
+    if (normalized.includes("vmr_schema_migrations") && normalized.toLowerCase().startsWith("select")) {
+      const source = this.transaction?.history || this.history;
+      return { rows: [...source.entries()].map(([name, storedChecksum]) => ({ name, checksum: storedChecksum })) };
+    }
+    if (normalized.startsWith("INSERT INTO") && normalized.includes("vmr_schema_migrations")) {
+      const [name, storedChecksum] = values;
+      if (typeof name !== "string" || typeof storedChecksum !== "string") throw new Error("history insert values missing");
+      const target = this.transaction ? this.transaction.history : this.history;
+      target.set(name, storedChecksum);
+      return { rows: [] };
+    }
+    return { rows: [] };
   }
+}
 
-  async $disconnect(): Promise<void> {}
+function options(client: StatefulFakeSession) {
+  return {
+    databaseUrl: "postgresql://fixture/vmr",
+    dir: migrationRoot,
+    baseline: join(migrationRoot, "20260924000000_baseline", "migration.sql"),
+    client: client as any,
+  };
 }
 
 describe("P0 PostgreSQL migration history", () => {
-  it("sorts the baseline before the security migration", async () => {
+  it("sorts the baseline and security migration before the hardening migration", async () => {
     const names = (await orderedMigrationFiles(migrationRoot)).map((entry) => entry.name);
     expect(names.indexOf("20260924000000_baseline")).toBeLessThan(names.indexOf("20260925000000_command_security"));
     expect(names[0]).toBe("20260924000000_baseline");
-    expect(names).toEqual(expect.arrayContaining(["20260924000000_baseline", "20260925000000_command_security"]));
+    expect(names).toEqual(expect.arrayContaining([
+      "20260924000000_baseline",
+      "20260925000000_command_security",
+      "20260925000001_command_attempt_unique",
+    ]));
   });
 
-  it("rejects a changed applied checksum before executing SQL", async () => {
+  it("rejects a changed applied checksum before executing migration SQL", async () => {
     const files = await orderedMigrationFiles(migrationRoot);
     const baseline = files.find((entry) => entry.name === "20260924000000_baseline");
     expect(baseline).toBeDefined();
     const sql = await readFile(join(migrationRoot, baseline!.name, "migration.sql"), "utf8");
     expect(verifyMigrationChecksums([{ name: baseline!.name, checksum: checksum(sql) }], new Map([[baseline!.name, "0".repeat(64)]]))).toMatchObject({ ok: false, code: "MIGRATION_CHECKSUM_MISMATCH" });
-    expect((await readdir(migrationRoot)).sort()).toEqual(expect.arrayContaining(["20260924000000_baseline", "20260925000000_command_security", "migration_lock.toml"]));
   });
 
-  it("takes the advisory lock, verifies an empty baseline boundary, and commits each file separately", async () => {
-    const client = new FakeMigrationClient();
-    const result = await migratePostgres({
-      databaseUrl: "postgresql://fixture/vmr",
-      dir: migrationRoot,
-      baseline: join(migrationRoot, "20260924000000_baseline", "migration.sql"),
-      client,
-    });
-    expect(result.applied).toEqual(["20260924000000_baseline", "20260925000000_command_security"]);
-    expect(client.events.some((event) => event.sql?.includes("pg_advisory_lock"))).toBe(true);
-    expect(client.events.some((event) => event.sql?.includes("pg_advisory_unlock"))).toBe(true);
-    expect(client.events.filter((event) => event.kind === "transaction-commit")).toHaveLength(2);
-    expect(client.events.filter((event) => event.kind === "transaction-rollback")).toHaveLength(0);
-    expect(client.events.findIndex((event) => event.sql?.includes("pg_advisory_lock"))).toBeLessThan(
-      client.events.findIndex((event) => event.kind === "transaction-begin"),
-    );
+  it("rejects malformed or misspelled migration directories instead of skipping them", async () => {
+    const root = await mkdtemp(join(tmpdir(), "vmr-p0-discovery-"));
+    try {
+      await mkdir(join(root, "2026092500000_misspelled"), { recursive: true });
+      await writeFile(join(root, "2026092500000_misspelled", "migration.sql"), "SELECT 1;", "utf8");
+      await expect(orderedMigrationFiles(root)).rejects.toMatchObject({ code: "MIGRATION_DISCOVERY_INVALID" });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
-  it("rolls back only the failing file and preserves prior committed history", async () => {
-    const client = new FakeMigrationClient();
-    client.failOn = "CommandResultReceipt";
-    await expect(migratePostgres({
-      databaseUrl: "postgresql://fixture/vmr",
-      dir: migrationRoot,
-      baseline: join(migrationRoot, "20260924000000_baseline", "migration.sql"),
-      client,
-    })).rejects.toMatchObject({ code: "MIGRATION_SQL_FAILED" });
-    expect(client.events.filter((event) => event.kind === "transaction-commit")).toHaveLength(1);
-    expect(client.events.filter((event) => event.kind === "transaction-rollback")).toHaveLength(1);
-    expect(client.events.some((event) => event.kind === "transaction-begin")).toBe(true);
+  it("keeps lock, transactions, and unlock on one pinned session and commits history state", async () => {
+    const client = new StatefulFakeSession();
+    const result = await migratePostgres(options(client));
+    expect(result.applied).toEqual([
+      "20260924000000_baseline",
+      "20260925000000_command_security",
+      "20260925000001_command_attempt_unique",
+    ]);
+    expect(client.history.size).toBe(3);
+    for (const storedChecksum of client.history.values()) expect(storedChecksum).toMatch(/^[0-9a-f]{64}$/);
+    expect(new Set(client.events.map((event) => event.sessionId))).toEqual(new Set(["fake-session-1"]));
+    const lock = client.events.findIndex((event) => event.sql?.includes("pg_advisory_lock"));
+    const firstBegin = client.events.findIndex((event) => event.kind === "query" && event.sql?.trim() === "BEGIN");
+    const lastCommit = client.events.map((event) => event.kind === "query" && event.sql?.trim() === "COMMIT").lastIndexOf(true);
+    const unlock = client.events.findIndex((event) => event.sql?.includes("pg_advisory_unlock"));
+    expect(lock).toBeLessThan(firstBegin);
+    expect(lastCommit).toBeLessThan(unlock);
+    expect(client.events.filter((event) => event.sql?.trim() === "BEGIN")).toHaveLength(3);
+    expect(client.events.filter((event) => event.sql?.trim() === "COMMIT")).toHaveLength(3);
   });
 
-  it("checks an applied checksum before opening a migration transaction", async () => {
-    const client = new FakeMigrationClient();
+  it("checks an applied checksum before opening any migration transaction", async () => {
+    const client = new StatefulFakeSession();
     client.history.set("20260924000000_baseline", "0".repeat(64));
-    await expect(migratePostgres({
-      databaseUrl: "postgresql://fixture/vmr",
-      dir: migrationRoot,
-      baseline: join(migrationRoot, "20260924000000_baseline", "migration.sql"),
-      client,
-    })).rejects.toMatchObject({ code: "MIGRATION_CHECKSUM_MISMATCH" });
-    expect(client.events.some((event) => event.kind === "transaction-begin")).toBe(false);
+    await expect(migratePostgres(options(client))).rejects.toMatchObject({ code: "MIGRATION_CHECKSUM_MISMATCH" });
+    expect(client.events.some((event) => event.sql?.trim() === "BEGIN")).toBe(false);
     expect(client.events.some((event) => event.sql?.includes("CommandResultReceipt"))).toBe(false);
   });
 
-  it("refuses a non-empty database that has no matching baseline", async () => {
-    const client = new FakeMigrationClient();
-    client.tables = ["Tenant"];
-    await expect(migratePostgres({
-      databaseUrl: "postgresql://fixture/vmr",
-      dir: migrationRoot,
-      baseline: join(migrationRoot, "20260924000000_baseline", "migration.sql"),
-      client,
-    })).rejects.toMatchObject({ code: "MIGRATION_BASELINE_REQUIRED" });
-    expect(client.events.some((event) => event.kind === "transaction-begin")).toBe(false);
+  it("maps blocked failures to exit 2 and deterministic failures to exit 1", () => {
+    expect(migrationExitCode(new MigrationError("MIGRATION_BLOCKED", "blocked"))).toBe(2);
+    expect(migrationExitCode(new MigrationError("MIGRATION_SQL_FAILED", "sql"))).toBe(1);
+    expect(migrationExitCode(Object.assign(new Error("connection closed"), { code: "ECONNRESET" }))).toBe(2);
+  });
+
+  it("rolls back only the failed history row, preserves prior history, and skips it on rerun", async () => {
+    const client = new StatefulFakeSession();
+    client.failOn = "CommandResultReceipt";
+    await expect(migratePostgres(options(client))).rejects.toMatchObject({ code: "MIGRATION_SQL_FAILED" });
+    expect([...client.history.keys()]).toEqual(["20260924000000_baseline"]);
+
+    const rerunClient = new StatefulFakeSession();
+    for (const [name, storedChecksum] of client.history) rerunClient.history.set(name, storedChecksum);
+    const rerun = await migratePostgres(options(rerunClient));
+    expect(rerun.skipped).toEqual(["20260924000000_baseline"]);
+    expect(rerun.applied).toEqual([
+      "20260925000000_command_security",
+      "20260925000001_command_attempt_unique",
+    ]);
+    expect([...rerunClient.history.keys()]).toEqual([
+      "20260924000000_baseline",
+      "20260925000000_command_security",
+      "20260925000001_command_attempt_unique",
+    ]);
+  });
+
+  it.each(["P1001", "P1002", "ECONNRESET"])("classifies %s connection loss during file execution as MIGRATION_BLOCKED", async (connectionCode) => {
+    const client = new StatefulFakeSession();
+    client.connectionCode = connectionCode;
+    client.failConnectionOn = "CommandResultReceipt";
+    await expect(migratePostgres(options(client))).rejects.toMatchObject({ code: "MIGRATION_BLOCKED" });
+    expect([...client.history.keys()]).toEqual(["20260924000000_baseline"]);
+  });
+
+  it("allows only the runner-owned history table objects on an otherwise empty database", async () => {
+    const client = new StatefulFakeSession();
+    client.objects = [
+      { schema_name: "public", object_name: "vmr_schema_migrations", object_type: "r" },
+      { schema_name: "public", object_name: "vmr_schema_migrations", object_type: "TYPE" },
+      { schema_name: "public", object_name: "vmr_schema_migrations_pkey", object_type: "i" },
+    ];
+    await expect(migratePostgres(options(client))).resolves.toMatchObject({ applied: expect.arrayContaining(["20260924000000_baseline"]) });
+  });
+
+  it("refuses non-empty non-system database objects without a matching baseline", async () => {
+    const client = new StatefulFakeSession();
+    client.objects = [{ schema_name: "public", object_name: "Tenant", object_type: "r" }];
+    await expect(migratePostgres(options(client))).rejects.toMatchObject({ code: "MIGRATION_BASELINE_REQUIRED" });
+  });
+
+  it("detects a non-system schema even when it has no tables", async () => {
+    const client = new StatefulFakeSession();
+    client.objects = [{ schema_name: "shadow", object_name: "", object_type: "SCHEMA" }];
+    await expect(migratePostgres(options(client))).rejects.toMatchObject({ code: "MIGRATION_BASELINE_REQUIRED" });
+  });
+
+  it("does not silently skip an unrelated file in the migration root", async () => {
+    const root = await mkdtemp(join(tmpdir(), "vmr-p0-discovery-file-"));
+    try {
+      await writeFile(join(root, "README.txt"), "not a migration", "utf8");
+      await expect(orderedMigrationFiles(root)).rejects.toMatchObject({ code: "MIGRATION_DISCOVERY_INVALID" });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });
