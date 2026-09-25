@@ -1,0 +1,20 @@
+# Throwaway test databases (backend/tests/global-setup-isolated-db.mjs).
+#
+# The default is dev.db -> test.db. Parallel vitest runs set VMR_TEST_DB to a
+# lane-specific bare filename (e.g. test-p1-lanes.db) so two runs in one
+# checkout never share a database file. Every one of these is a disposable copy;
+# only the dev.db snapshot is real data and it is never opened for writing by a
+# test process.
+test.db
+test.db-journal
+test.db-wal
+test.db-shm
+test.db-*
+test-*.db
+test-*.db-journal
+test-*.db-wal
+test-*.db-shm
+e2e.db
+e2e.db-journal
+e2e.db-wal
+e2e.db-shm

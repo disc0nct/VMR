@@ -17,7 +17,19 @@ const here = path.dirname(fileURLToPath(import.meta.url)); // backend/tests
 const backend = path.dirname(here); // backend/
 const prismaDir = path.join(backend, "prisma");
 const src = path.join(prismaDir, "dev.db");
-const dst = path.join(prismaDir, "test.db");
+
+// The throwaway copy is named by VMR_TEST_DB (default "test.db"). Two vitest
+// runs in the same checkout would otherwise rm/copy the SAME file and
+// contaminate each other's fixtures and audit hash-chain, so a parallel run
+// sets VMR_TEST_DB=test-<lane>.db to get its own isolated database. Prisma
+// resolves a relative sqlite URL against backend/prisma/, so the bare filename
+// is all that is needed here.
+const testDbName = process.env.VMR_TEST_DB || "test.db";
+if (path.basename(testDbName) !== testDbName) {
+  throw new Error(`VMR_TEST_DB must be a bare filename, got ${JSON.stringify(testDbName)}`);
+}
+const dst = path.join(prismaDir, testDbName);
+const testDbUrl = `file:./${testDbName}`;
 
 // Apply the pending migrations to the throwaway copy only. A failure here is
 // fatal on purpose: a test.db that is silently behind the schema would fail
@@ -25,7 +37,7 @@ const dst = path.join(prismaDir, "test.db");
 function migrateThrowawayCopy() {
   execSync("npx prisma migrate deploy --schema=prisma/schema.sqlite.prisma", {
     cwd: backend,
-    env: { ...process.env, DATABASE_URL: "file:./test.db" },
+    env: { ...process.env, DATABASE_URL: testDbUrl },
     stdio: "pipe",
   });
 }
@@ -63,7 +75,7 @@ export default function setupIsolatedTestDb() {
   console.log("[isolated-db] dev.db not found — creating fresh schema-only test.db via prisma db push");
   execSync("npx prisma db push --skip-generate --schema=prisma/schema.sqlite.prisma", {
     cwd: backend,
-    env: { ...process.env, DATABASE_URL: "file:./test.db" },
+    env: { ...process.env, DATABASE_URL: testDbUrl },
     stdio: "inherit",
   });
 }

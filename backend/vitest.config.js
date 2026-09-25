@@ -23,7 +23,12 @@ export default defineConfig({
     // running server.
     setupFiles: ["./tests/setup-index-stamp.ts"],
     env: {
-      DATABASE_URL: "file:./test.db",
+      // Overridable per run: two concurrent vitest runs in one checkout must not
+      // share a database file, or they rm/copy each other's copy and contaminate
+      // fixtures and the audit hash-chain. VMR_TEST_DB is a bare filename the
+      // global setup creates; the default preserves the single-run path.
+      // See tests/global-setup-isolated-db.mjs.
+      DATABASE_URL: `file:./${process.env.VMR_TEST_DB || "test.db"}`,
     },
     exclude: [
       "frontend/tests/e2e.spec.ts",
