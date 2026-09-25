@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from 'vitest';
 import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import { app } from '../../main.js';
@@ -78,5 +78,57 @@ describe('webhook tenant scoping (S1)', () => {
       removeWebhook(wa.id);
       removeWebhook(wb.id);
     }
+  }, 30000);
+});
+
+/**
+ * BE-004 (P1 Task 2), route half: an integration operator must not be able to
+ * register or probe an IPv4-mapped IPv6 target. `::ffff:169.254.169.254` IS
+ * link-local metadata and `::ffff:10.0.0.1` IS RFC1918, but the pre-fix
+ * classifier only knew ::1 / :: / fc00::/7 / fe80::/10, so these were accepted
+ * and the later global fetch() reached them.
+ */
+describe('BE-004 mapped-address targets are refused at the route boundary', () => {
+  const originalFetch = (globalThis as any).fetch;
+  afterEach(() => {
+    (globalThis as any).fetch = originalFetch;
+  });
+
+  /** Any globalThis.fetch use here is a routing defect; make it loud, not real. */
+  function forbiddenFetch() {
+    const spy = vi.fn(async () => {
+      throw new Error('globalThis.fetch must not be used for outbound integration requests');
+    });
+    (globalThis as any).fetch = spy;
+    return spy;
+  }
+
+  it.each([
+    ['mapped cloud metadata', 'http://[::ffff:169.254.169.254]/latest/meta-data/'],
+    ['mapped loopback', 'http://[::ffff:127.0.0.1]/'],
+    ['mapped RFC1918', 'http://[::ffff:10.0.0.1]/'],
+    ['native link-local', 'http://[fe80::1]/'],
+    ['unique-local', 'http://[fd00::1]/'],
+    ['plain RFC1918 literal', 'http://10.1.2.3/'],
+  ])('registration refuses %s with 400 PRIVATE_TARGET', async (_label, url) => {
+    expect(await isDbAvailable(), 'test.db required').toBe(true);
+    const before = webhooks.length;
+    const r = await request(app).post('/api/v1/integrations/webhooks')
+      .set('Authorization', bearer('Operator', T_A))
+      .send({ url, event: 'ssrf.probe' });
+    expect(r.status).toBe(400);
+    expect(r.body.code).toBe('PRIVATE_TARGET');
+    expect(webhooks.length).toBe(before);
+  }, 30000);
+
+  it('n8n probe refuses a mapped-metadata URL and never reaches the network', async () => {
+    expect(await isDbAvailable(), 'test.db required').toBe(true);
+    const fetchSpy = forbiddenFetch();
+    const r = await request(app).post('/api/v1/integrations/n8n/test')
+      .set('Authorization', bearer('Operator', T_A))
+      .send({ url: 'http://[::ffff:169.254.169.254]/latest/meta-data/' });
+    expect(r.status).toBe(400);
+    expect(r.body.code).toBe('PRIVATE_TARGET');
+    expect(fetchSpy).not.toHaveBeenCalled();
   }, 30000);
 });
