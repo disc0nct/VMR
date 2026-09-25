@@ -18,6 +18,7 @@ import { storeEvidence } from '../report/evidence.js';
 import { signCommand, serverPublicKeyB64, serverKeyId, revokeDeviceCert } from '../../lib/pki.js';
 import { signCommandEnvelope, deriveCommandArtifacts, type CommandEnvelopeV1 } from '../../lib/command-envelope.js';
 import { issueCommandEnvelope } from '../../lib/command-store.js';
+import { warn } from '../../lib/errors.js';
 import { agentServerOrigins, configuredPublicUrl, resolveServerUrl } from '../../lib/net.js';
 import { capArray } from '../../lib/cap.js';
 import { evaluateProvisionStreak, parseProvisionBlock, provisionHealthOf } from '../../lib/provision-health.js';
@@ -2384,12 +2385,21 @@ inventoryRouter.post('/:id/heartbeat', async (req, res) => {
       }
     } catch {}
     const commands: any[] = [];
-    // Fallback: check in-memory tasks
+    // DB-unavailable fallback: AG-001 removed the legacy
+    // `{id, action, params, payloadHash, signature}` command shape entirely -
+    // the agent's decoder now rejects anything that is not a canonical signed
+    // CommandEnvelopeV1. Emitting that shape here would hand the agent a command
+    // it is built to refuse, so the fallback ships NO commands at all: a
+    // degraded database must not become a way to deliver unsigned work. The
+    // task simply stays `dispatched` and is re-signed on the next healthy
+    // heartbeat, which is the only path that can produce a real envelope.
     try {
       const remMod: any = await import('../remediation/routes.js');
       const tasks: any[] = (remMod as any).memoryTasks || [];
-      const pending = tasks.filter((t: any) => t.deviceId === req.params.id && t.status === 'dispatched').slice(0,5);
-      commands.push(...pending.map((t: any) => ({ id: t.id, action: t.action, params: t.paramsJson, payloadHash: t.payloadHash, signature: t.signature })));
+      const pending = tasks.filter((t: any) => t.deviceId === req.params.id && t.status === 'dispatched').slice(0, 5);
+      if (pending.length > 0) {
+        warn('agent heartbeat DB-unavailable command withholding', new Error(`${pending.length} dispatched task(s) withheld until a signed envelope can be issued`), 200);
+      }
     } catch {}
     return { status: 'ok', commands, serverTime: new Date().toISOString(), source: 'fallback', serverUrls: lanServerUrls(), serverPublicKey: serverPublicKeyB64() };
   });

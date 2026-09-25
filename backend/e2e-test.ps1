@@ -102,7 +102,14 @@ T "6d dispatched -> $($d.task.status)" ($d.task.status -eq "dispatched")
 # 7 heartbeat delivers SIGNED command (agent would verify + execute)
 # ($fh fingerprint header defined at step 4 - same identity a real agent presents)
 $hb=Invoke-RestMethod -Uri "$API/agents/$did/heartbeat" -Method POST -Headers $fh -ContentType "application/json" -Body '{}' -TimeoutSec 5
-$cmd=$hb.commands | Where-Object { $_.id -eq $tid }
+# AG-001: the heartbeat now returns a canonical CommandEnvelopeV1, whose
+# identity field is `taskId`. The legacy `{id, action, params, payloadHash,
+# signature}` shape is deliberately GONE - the agent's decoder rejects it as
+# "not a canonical signed envelope" - so this assertion must read taskId.
+$cmd = $hb.commands | Where-Object { $_.taskId -eq $tid }
+if ($null -eq $cmd -and $hb.commands.Count -gt 0) {
+  Write-Host "  (heartbeat returned $($hb.commands.Count) command(s); first keys: $(($hb.commands[0].PSObject.Properties.Name) -join ','))" -ForegroundColor DarkGray
+}
 T "7a heartbeat returns command" ($null -ne $cmd)
 T "7b command carries real Ed25519 signature" ($cmd.signature -match "^ed25519:")
 
