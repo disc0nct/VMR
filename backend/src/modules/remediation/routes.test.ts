@@ -3,6 +3,7 @@ import request from "supertest";
 import jwt from "jsonwebtoken";
 import { app } from "../../main.js";
 import { prisma, isDbAvailable } from "../../lib/prisma.js";
+import { msuCatalogPath } from "../../lib/msu-store.js";
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 function bearer(role: string, sub?: string) {
@@ -432,16 +433,16 @@ describe("POST /api/v1/remediations/bulk (optimized batch ops)", () => {
 
 describe("KB catalog stamping + wusa-exit verification", () => {
   const fs = require("node:fs");
-  const path = require("node:path");
-  const distDir = path.resolve(path.dirname(require("node:url").fileURLToPath(import.meta.url)), "../../../..", "agent", "dist");
-  const catalogPath = path.join(distDir, "msu-catalog.json");
+  // One resolver for the MSU catalog: under vitest it is the per-run mirror the
+  // provisioner staged (VMR_TEST_MSU_ROOT), never the live agent/dist.
+  const catalogPath = msuCatalogPath();
 
   it("stamps msuUrl+sha256 into patch_install params when the KB is catalogued", async () => {
     if (!(await isDbAvailable())) return;
     const crypto = require("node:crypto");
     const sha = crypto.createHash("sha256").update("MSU-TEST-BYTES").digest("hex");
-    // Save + restore the REAL catalog (the KB gate reads it live): a fixture
-    // write+rm here previously deleted it and broke T05's dispatch.
+    // Save + restore the surrounding catalog (the KB gate reads it live): a
+    // fixture write+rm here previously deleted it and broke T05's dispatch.
     const realCatalog = fs.existsSync(catalogPath) ? fs.readFileSync(catalogPath, "utf8") : null;
     fs.writeFileSync(catalogPath, JSON.stringify({ "7777777": { file: "KB7777777.msu", sha256: sha } }));
     const { tenant, dev } = await createDevice("rt-msu-" + uid());

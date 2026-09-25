@@ -5,18 +5,23 @@ export default defineConfig({
     // Sequential: parallel workers fork the audit hash-chain (two processes
     // appending with the same prevHash).
     fileParallelism: false,
-    // TEST-DB ISOLATION: globalSetup copies backend/prisma/dev.db -> test.db
-    // and every worker gets DATABASE_URL=file:./test.db, so suite fixtures
-    // (CVE-2099-*, test devices/tasks) never write to the live database.
-    // Relative SQLite paths resolve against backend/prisma (schema location),
-    // so this is cwd-independent. See backend/tests/global-setup-isolated-db.mjs.
+    // TEST-INPUT PROVISIONING: globalSetup runs
+    // backend/tests/provision-isolated-db.mjs, which migrates + seeds a
+    // throwaway database and stages the hash-checked MSU fixtures, so a clean
+    // checkout (no dev.db, no test.db, no agent/dist/msu) still gets every
+    // input and suite fixtures never write to the live database. Relative
+    // SQLite paths resolve against backend/prisma (schema location), so this is
+    // cwd-independent. See backend/tests/provision-isolated-db.mjs.
     globalSetup: "./backend/tests/global-setup-isolated-db.mjs",
     // NOTE: no setupFiles here by design — backend/tests/setup-index-stamp.ts
     // is a backend Prisma shim (backend/vitest.config.js loads it). Loading it
     // from the ROOT config would force backend Prisma state into frontend
     // suites; root runs are not part of CI (CI runs per-workspace configs).
     env: {
-      DATABASE_URL: "file:./test.db",
+      // Same VMR_TEST_DB lane parameterisation as backend/vitest.config.js — a
+      // root run and a backend run must not disagree about which throwaway file
+      // is in play.
+      DATABASE_URL: `file:./${process.env.VMR_TEST_DB || "test.db"}`,
     },
     exclude: [
       "frontend/tests/e2e.spec.ts",

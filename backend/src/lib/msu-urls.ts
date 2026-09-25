@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { msuUrlMapPath } from './msu-store.js';
 
 // Learned MSU download URLs: every VERIFIED ingest (MSRC-direct, operator
 // paste, scrape hit) teaches the server the direct .msu link for that KB, so
@@ -11,8 +11,8 @@ import { fileURLToPath } from 'node:url';
 // Stored beside msu-catalog.json, same atomic-write discipline. Entries are
 // re-validated (direct-file gate) at USE time and evicted on first failure,
 // so hand-edits and rotted links degrade to the normal fall-through.
-const DIST_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../agent/dist');
-const MAP_NAME = 'msu-urls.json';
+// The path comes from lib/msu-store.ts (one resolver, VMR_TEST_MSU_ROOT seam)
+// so a test's per-run mirror is written instead of the shipped dist file.
 const MAX_ENTRIES = 500;
 
 export type MsuUrlSource = 'msrc' | 'override' | 'learned' | 'scrape';
@@ -20,7 +20,7 @@ export interface MsuUrlEntry { url: string; source: MsuUrlSource; addedAt: strin
 
 export function loadMsuUrlMap(): Record<string, MsuUrlEntry> {
   try {
-    const parsed = JSON.parse(fs.readFileSync(path.join(DIST_DIR, MAP_NAME), 'utf8'));
+    const parsed = JSON.parse(fs.readFileSync(msuUrlMapPath(), 'utf8'));
     if (!parsed || typeof parsed !== 'object') return {};
     // Tolerate hand-edits: keep only well-formed entries.
     const out: Record<string, MsuUrlEntry> = {};
@@ -34,9 +34,9 @@ export function loadMsuUrlMap(): Record<string, MsuUrlEntry> {
 }
 
 export function saveMsuUrlMapAtomic(map: Record<string, MsuUrlEntry>): void {
-  const target = path.join(DIST_DIR, MAP_NAME);
+  const target = msuUrlMapPath();
   const tmp = `${target}.tmp-${process.pid}`;
-  fs.mkdirSync(DIST_DIR, { recursive: true });
+  fs.mkdirSync(path.dirname(target), { recursive: true });
   const fd = fs.openSync(tmp, 'w');
   try {
     fs.writeFileSync(fd, JSON.stringify(map, null, 2) + '\n');
