@@ -3,6 +3,13 @@ import { z } from 'zod';
 import crypto from 'node:crypto';
 import { findWindowForDevice } from '../policy/window.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
+import {
+  agentDispatchResponse,
+  attestationFor,
+  dryRunUnavailableResponse,
+  DRY_RUN_UNAVAILABLE_STATUS,
+  signedDryRunDispatchResponse,
+} from '../../lib/remediation-contract.js';
 import { withDb, isSqliteUrl, parseJsonField } from '../../lib/db.js';
 import { signCommand, isRevoked, serverKeyId } from '../../lib/pki.js';
 import { deriveCommandArtifacts, type CommandArtifactV1, type CommandEnvelopeV1 } from '../../lib/command-envelope.js';
@@ -2276,7 +2283,12 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
           resultJson: { simulated: true, dryRun: true, resultKind: 'dry_run', awxJobId: null, awxStub: true, awxUrl: null, playbook, limit: limitHost, dispatchedAt: new Date().toISOString(), awxReceipt: awxRes.receipt, extraVars },
         });
         audit('remediation.awx_dry_run', task.id, { playbook, limit: limitHost, simulated: true, receipt: awxRes.receipt });
-        return res.json({ task: withSim, dispatched: false, simulated: true, dryRun: true, resultKind: 'dry_run', exitCode: 0, orchestrator: 'awx', playbook, limit: limitHost, window: win, precheck: { ...pre.checks, source: precheckSource, unverified: precheckSource === 'unverified-default' }, awx: { ...awxRes, jobId: null } });
+        return res.json(signedDryRunDispatchResponse({
+          task: withSim,
+          exitCode: 0,
+          orchestrator: 'awx',
+          extra: { playbook, limit: limitHost, window: win, precheck: { ...pre.checks, source: precheckSource, unverified: precheckSource === 'unverified-default' }, awx: { ...awxRes, jobId: null } },
+        }));
       }
       // Persist AWX jobId into task resultJson for convergence (same POST /:id/result flow)
       const withAwx = await updateTask(task.id, where, {
@@ -2292,7 +2304,7 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
       // be simulated.
       if (signedDryRun) {
         audit('remediation.awx_dry_run_failed', task.id, { error: String(e).slice(0, 200) });
-        return res.status(503).json({ error: 'Signed dry run could not be evaluated - nothing was launched', code: 'DRY_RUN_UNAVAILABLE', simulated: true, dryRun: true, resultKind: 'dry_run' });
+        return res.status(DRY_RUN_UNAVAILABLE_STATUS).json(dryRunUnavailableResponse());
       }
       // fallback to agent push if AWX launch throws (Task 6 Phase A: NATS-first, local fallback)
       try {
@@ -2309,7 +2321,12 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
     const { publishCommand } = await import('../../worker/command-bus.js');
     await publishCommand(task.deviceId, [commandWireItem(issuedEnvelope)]);
   } catch {}
-  res.json({ task: updated, dispatched: true, simulated: signedDryRun, dryRun: signedDryRun, resultKind: signedDryRun ? 'dry_run' : 'execution', orchestrator: 'agent', window: win, precheck: { ...pre.checks, source: precheckSource, unverified: precheckSource === 'unverified-default' } });
+  res.json(agentDispatchResponse({
+    task: updated,
+    signedDryRun,
+    orchestrator: 'agent',
+    extra: { window: win, precheck: { ...pre.checks, source: precheckSource, unverified: precheckSource === 'unverified-default' } },
+  }));
 }
 
 // Thin route wrapper - all logic lives in dispatchTaskCore (shared with the
@@ -2518,7 +2535,7 @@ remediationRouter.post('/:id/result', async (req, res) => {
   // signature exists; an operator post says so; anything else certifies nothing.
   // The old server-signed fallback (signEvidencePair over the hash pair) is gone:
   // the server signing a caller's success is the exact hole AG-003 closes.
-  const attestation = deviceProven ? 'device' : (deviceIdentity ? 'none' : 'operator-claimed');
+  const attestation = attestationFor({ deviceProven, deviceIdentity });
   const finalSig = deviceProven ? String(proofBody?.signature || '') : '';
   const resultJson: any = {
     exitCode, stdout, preHash: finalPreHash, postHash: finalPostHash, attestationSig: finalSig, attestation,

@@ -176,16 +176,19 @@ describe("eol slow-response guard", () => {
 
     // Newer generation lands first, then the stale one resolves last. The
     // observable is the "Mean days past EOL" stat, which comes straight off
-    // /lifecycle/summary.
+    // /lifecycle/summary. The stat is painted through countOrDash, so the
+    // painted value is a DISPLAY STRING ("1111") and an unanswered count is
+    // "—" rather than a bare 0. The guard's discriminating power is unaffected:
+    // if the stale response were applied the painted value would be "2222".
     deferreds["/lifecycle/summary"][1]({ meanDaysPastEol: 1111 });
     deferreds["/devices"][1]({ devices: [] });
     await pump(host);
-    expect(meanDaysPastEol(host)).toBe(1111);
+    expect(meanDaysPastEol(host)).toBe("1111");
 
     slowSummary({ meanDaysPastEol: 2222 });
     slowDevices({ devices: [] });
     await pump(host);
 
-    expect(meanDaysPastEol(host)).toBe(1111);
+    expect(meanDaysPastEol(host)).toBe("1111");
   });
 });

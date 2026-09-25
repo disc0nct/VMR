@@ -9,6 +9,7 @@ import { Button, Card, EmptyState, ErrorState, Meter, Stat, RefreshButton } from
 import { useAuth } from "../../components/auth";
 import { useRole } from "../../components/rbac";
 import { timeAgo, prettyOs } from "../../components/format";
+import { countOrDash, pctOrDash, readLifecycleSummary } from "../../lib/lifecycle-summary";
 import {
   EolExceptionModal,
   EOL_STATES,
@@ -147,7 +148,19 @@ export default function EolPage() {
     const markFail = () => { if (guard.alive(gen)) setLoadError("Failed to load lifecycle data. Check the API and retry."); };
     // Exceptions 403 for Auditor/Viewer (backend: Analyst+ read) — auxiliary
     // data, so its failure clears the strip silently instead of failing the page.
-    fetchApi("/lifecycle/summary").then((d) => { if (guard.alive(gen)) setSummary(d); }).catch(markFail).finally(finish);
+    // An absent/blank summary is NOT a clean fleet: refuse it loudly instead
+    // of letting `?? 0` render "0% EOL" with no error (lib/lifecycle-summary).
+    // Every write stays behind the generation guard so a slow earlier response
+    // cannot overwrite a newer one.
+    fetchApi("/lifecycle/summary")
+      .then((d) => {
+        if (!guard.alive(gen)) return;
+        const read = readLifecycleSummary(d);
+        if (read.ok) setSummary(read.summary);
+        else { setSummary(null); markFail(); }
+      })
+      .catch(markFail)
+      .finally(finish);
     fetchApi("/devices").then(d => { if (guard.alive(gen)) setDevices(d.devices || []); }).catch(markFail).finally(finish);
     fetchApi("/lifecycle/horizons?within=90").then(d => { if (guard.alive(gen)) setHorizons(s => ({ ...s, d90: Array.isArray(d) ? d : [] })); }).catch(markFail).finally(finish);
     fetchApi("/lifecycle/horizons?within=180").then(d => { if (guard.alive(gen)) setHorizons(s => ({ ...s, d180: Array.isArray(d) ? d : [] })); }).catch(markFail).finally(finish);
@@ -310,8 +323,9 @@ export default function EolPage() {
   }
 
   const byState = summary?.byState || {};
-  const fleetPctEol = Number(summary?.fleetPctEol ?? 0);
-  const coverage = Number(summary?.exceptionCoverage ?? 0);
+  // null = the API never answered. "0%" is a claim about the fleet; "—" is not.
+  const fleetPctEol = summary ? Number(summary.fleetPctEol ?? 0) : null;
+  const coverage = summary ? Number(summary.exceptionCoverage ?? 0) : null;
 
   // Horizon bands from the three parallel window calls, de-duplicated across
   // bands so a host appears once (windows are cumulative server-side).
@@ -349,16 +363,16 @@ export default function EolPage() {
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
           {loading ? (<><Skeleton className="h-[76px]" /><Skeleton className="h-[76px]" /><Skeleton className="h-[76px]" /><Skeleton className="h-[76px]" /></>) : (
             <>
-              <Stat label="Fleet % EOL" value={`${fleetPctEol}%`} accent={fleetPctEol > 0 ? "danger" : "default"}
-                sub={`${byState.eol ?? 0} of ${devices.length} hosts past end of life`}
-                meter={<Meter pct={fleetPctEol} color="#ef4444" label={`${fleetPctEol}% of the fleet is past end of life`} />} />
-              <Stat label="Mean days past EOL" value={Number(summary?.meanDaysPastEol ?? 0)} accent={(summary?.meanDaysPastEol ?? 0) > 0 ? "warning" : "default"}
+              <Stat label="Fleet % EOL" value={pctOrDash(fleetPctEol)} accent={fleetPctEol !== null && fleetPctEol > 0 ? "danger" : "default"}
+                sub={summary ? `${byState.eol ?? 0} of ${devices.length} hosts past end of life` : "lifecycle summary unavailable — not a zero"}
+                meter={fleetPctEol === null ? undefined : <Meter pct={fleetPctEol} color="#ef4444" label={`${fleetPctEol}% of the fleet is past end of life`} />} />
+              <Stat label="Mean days past EOL" value={countOrDash(summary?.meanDaysPastEol)} accent={(summary?.meanDaysPastEol ?? 0) > 0 ? "warning" : "default"}
                 sub="average time beyond vendor support for EOL hosts" />
-              <Stat label="KEV on EOL" value={summary?.kevOnEol ?? 0} accent={(summary?.kevOnEol ?? 0) > 0 ? "danger" : "accent"}
+              <Stat label="KEV on EOL" value={countOrDash(summary?.kevOnEol)} accent={(summary?.kevOnEol ?? 0) > 0 ? "danger" : "accent"}
                 sub={(summary?.kevOnEol ?? 0) > 0 ? "open known-exploited findings on EOL hosts" : "no known-exploited findings on EOL hosts"} />
-              <Stat label="Exception coverage" value={`${Math.round(coverage * 100)}%`} accent="accent"
+              <Stat label="Exception coverage" value={pctOrDash(coverage === null ? null : Math.round(coverage * 100))} accent="accent"
                 sub="EOL hosts with an active, unexpired exception"
-                meter={<Meter pct={coverage * 100} color="#14b8a6" label={`${Math.round(coverage * 100)}% of EOL hosts covered by an active exception`} />} />
+                meter={coverage === null ? undefined : <Meter pct={coverage * 100} color="#14b8a6" label={`${Math.round(coverage * 100)}% of EOL hosts covered by an active exception`} />} />
             </>
           )}
         </div>

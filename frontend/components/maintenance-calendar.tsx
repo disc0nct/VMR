@@ -1,6 +1,7 @@
 "use client";
 import { useMemo } from "react";
 import { Card, Chip, Table } from "@heroui/react";
+import { blackoutDow, cronNextOccurrences, humanSchedule, parseCron, windowsByDow } from "../lib/maintenance-cron";
 
 type WindowPolicy = {
   id?: string;
@@ -18,61 +19,6 @@ type Props = {
 };
 
 const DAYS = ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"];
-
-function parseCronCron(cron: string): { minute:number; hour:number; dow:number} | null {
-  const p = cron.trim().split(/\s+/);
-  if (p.length!==5) return null;
-  return { minute: parseInt(p[0],10), hour: parseInt(p[1],10), dow: p[4]==='*' ? -1 : parseInt(p[4],10) };
-}
-
-function humanSchedule(w: WindowPolicy): string {
-  const parsed = parseCronCron(w.cron);
-  if (!parsed || Number.isNaN(parsed.hour) || Number.isNaN(parsed.minute) || Number.isNaN(parsed.dow)) return w.cron;
-  const hh = String(parsed.hour).padStart(2, '0');
-  const mm = String(parsed.minute).padStart(2, '0');
-  const time = `${hh}:${mm}`;
-  if (parsed.dow === -1) return `Daily at ${time}`;
-  const dow = parsed.dow === 7 ? 0 : parsed.dow;
-  const days = ["Sundays", "Mondays", "Tuesdays", "Wednesdays", "Thursdays", "Fridays", "Saturdays"];
-  const day = days[dow];
-  if (!day) return w.cron;
-  return `${day} at ${time}`;
-}
-
-function cronNextOccurrences(policy: WindowPolicy, count=4): Date[] {
-  const parsed = parseCronCron(policy.cron);
-  if (!parsed) return [];
-  const results: Date[] = [];
-  const now = new Date();
-  let cursor = new Date(now.getTime() + 60000);
-  cursor.setSeconds(0,0);
-  const max = new Date(now.getTime()+ 35*24*60*60*1000);
-  const step = 60*1000;
-  const tz = policy.timezone || 'UTC';
-  while (cursor < max && results.length < count) {
-    try {
-      const fmt = new Intl.DateTimeFormat('en-US', { timeZone: tz, weekday:'short', hour:'numeric', minute:'numeric', hour12:false, year:'numeric', month:'2-digit', day:'2-digit' });
-      const parts = fmt.formatToParts(cursor);
-      const m: Record<string,string> = {};
-      for (const p of parts) m[p.type]=p.value;
-      const wdMap: Record<string,number> = { Sun:0, Mon:1, Tue:2, Wed:3, Thu:4, Fri:5, Sat:6 };
-      const dow = wdMap[m.weekday] ?? cursor.getUTCDay();
-      const hour = parseInt(m.hour,10);
-      const minute = parseInt(m.minute,10);
-      const ymd = `${m.year}-${m.month}-${m.day}`;
-      if (parsed.dow!==-1 && dow!==parsed.dow) { cursor = new Date(cursor.getTime()+step); continue; }
-      if (hour===parsed.hour && minute===parsed.minute) {
-        if (!(policy.blackouts && policy.blackouts.includes(ymd))) {
-          results.push(new Date(cursor));
-        }
-        cursor = new Date(cursor.getTime()+step);
-        continue;
-      }
-    } catch {}
-    cursor = new Date(cursor.getTime()+step);
-  }
-  return results;
-}
 
 export function MaintenanceCalendar({ policies, blackouts: globalBlackouts }: Props) {
   // Filter maintenance_window policies
@@ -97,20 +43,13 @@ export function MaintenanceCalendar({ policies, blackouts: globalBlackouts }: Pr
   // The "Next 4" occurrences ride the same memo (cronNextOccurrences walks a
   // 35-day minute grid per window — calling it in the render cell re-ran that
   // walk on EVERY render for every row).
+  // BUCKETING lives in lib/maintenance-cron (windowsByDow): cron dow 7 is
+  // Sunday and is normalised to 0 there, so `0 2 * * 7` lands in the Sunday
+  // column instead of throwing on an unbounded perDow[7] push.
   const grid = useMemo(() => {
     return groups.map(g => {
       const ws = windows.filter(w=> w.group===g);
-      const perDow: Record<number, WindowPolicy[]> = {};
-      for (let d=0; d<7; d++) perDow[d]=[];
-      for (const w of ws) {
-        const parsed = parseCronCron(w.cron);
-        if (!parsed) continue;
-        if (parsed.dow===-1) { // daily -> fill all
-          for (let d=0; d<7; d++) perDow[d].push(w);
-        } else {
-          perDow[parsed.dow].push(w);
-        }
-      }
+      const perDow = windowsByDow(ws);
       const upcoming = ws.slice(0, 2).map(w => ({ w, nexts: cronNextOccurrences(w, 4) }));
       return { group: g, perDow, windows: ws, upcoming };
     });
@@ -161,28 +100,23 @@ export function MaintenanceCalendar({ policies, blackouts: globalBlackouts }: Pr
                         </div>
                         <div className="mono text-2xs text-text-muted mt-0.5">{row.windows.map(w => `${humanSchedule(w)} · ${w.timezone} · ${w.durationHours}h window`).join(', ')}</div>
                       </Table.Cell>
-                      {DAYS.map((_, dow) => {
-                        const ws = row.perDow[dow] || [];
+                      {DAYS.map((_, columnDow) => {
+                        const ws = row.perDow[columnDow] || [];
                         const has = ws.length > 0;
                         const upcomingDates: string[] = [];
                         for (const w of ws) {
                           for (const bd of (w.blackouts || [])) {
-                            try {
-                              const d = new Date(bd + "T12:00:00Z");
-                              const fmt = new Intl.DateTimeFormat('en-US', { timeZone: w.timezone || 'UTC', weekday: 'short' });
-                              const wd = fmt.format(d);
-                              const map: Record<string, number> = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
-                              if (map[wd] === dow) upcomingDates.push(bd);
-                            } catch {}
+                            const dow = blackoutDow(bd, w.timezone);
+                            if (dow !== null && dow === columnDow) upcomingDates.push(bd);
                           }
                         }
                         const isBlackout = upcomingDates.length > 0;
                         return (
-                          <Table.Cell key={dow}>
+                          <Table.Cell key={columnDow}>
                             {has ? (
                               <div className="space-y-1">
                                 {ws.map((w, i) => {
-                                  const parsed = parseCronCron(w.cron);
+                                  const parsed = parseCron(w.cron);
                                   return (
                                     <Chip
                                       key={i}

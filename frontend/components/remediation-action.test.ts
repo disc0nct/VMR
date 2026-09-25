@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { pickRemediationAction, isKernelPinnedName } from "./format";
 import { submitRemediationTask } from "./remediation-actions";
+import { dispatchOutcome } from "../lib/remediation-contract";
 
 // Round-6: version-named kernel packages (linux-headers-5.15.0-46-generic)
 // cannot be apt-upgraded - the only honest remediation is REMOVING the
@@ -126,11 +127,26 @@ describe("HeroUI onPress standardization (fix #5)", () => {
 
 // Unverified-disk honesty: dispatches riding the legacy disk default must say
 // so in the operator flash (server sends precheck.unverified).
+// BEHAVIOURAL: the page delegates to dispatchOutcome(), so assert what the
+// console SAYS. The previous version asserted two substrings inside
+// app/remediations/page.tsx — it passed for the wrong reason (ANY file
+// containing those strings satisfied it) and went red the moment the logic was
+// extracted to the shared contract module.
 describe("dispatch unverified-disk notice", () => {
-  it("schedule success surfaces the precheck.unverified flag", () => {
-    const src = readSrc("app/remediations/page.tsx");
-    expect(src).toContain("precheck?.unverified");
-    expect(src).toMatch(/disk space is unverified/);
+  it("a live dispatch on the legacy disk default says nothing extra", () => {
+    const out = dispatchOutcome({ task: { id: "t1" }, dispatched: true, simulated: false }, 200);
+    expect(out.kind).toBe("live");
+    expect(out.message).toMatch(/Dispatch started/);
+    expect(out.message).not.toMatch(/disk space is unverified/);
+  });
+
+  it("a live dispatch flagged precheck.unverified carries the warning", () => {
+    const out = dispatchOutcome(
+      { task: { id: "t1" }, dispatched: true, simulated: false, precheck: { diskFreeGb: 1, unverified: true } },
+      200,
+    );
+    expect(out.kind).toBe("live");
+    expect(out.message).toMatch(/disk space is unverified/);
   });
 });
 

@@ -45,6 +45,13 @@ const STATUS_LABELS: Record<string, string> = {
   executing: "Executing",
   success: "Succeeded",
   failed: "Failed",
+  // A verification that ran and found the vulnerability STILL THERE. The
+  // backend sets it (statuses.ts verify_failed) and the Remediations page has
+  // its own tab for it; without a label it rendered as Title Case
+  // "Verify Failed" among sentence-case siblings.
+  verify_failed: "Verify failed",
+  // Same gap, same symptom: the merged dispatched+executing tab.
+  in_progress: "In progress",
   verified: "Verified",
   verified_fixed: "Verified fixed",
   rolled_back: "Rolled back",

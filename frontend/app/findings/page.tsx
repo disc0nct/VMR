@@ -59,6 +59,7 @@ import {
   queryStr,
   useDraftQuery,
 } from "../../lib/filter-query";
+import { isOperatorClosedStatus, MIN_JUSTIFICATION_CHARS, triageBlocker, triageSubmitDisabled } from "../../lib/findings-triage";
 
 
 type Filters = {
@@ -172,7 +173,7 @@ function buildTree(list: any[], nameById: Record<string, string>): RowNode[] {
 export { pageWindow } from "../../components/pager";
 
 export default function FindingsPage() {
-  const { can } = useRole();
+  const { can, role } = useRole();
   const [findings, setFindings] = useState<any[]>([]);
   const [stats, setStats] = useState<any>(null);
   const [loading, setLoading] = useState(true);
@@ -755,16 +756,12 @@ export default function FindingsPage() {
 
   async function handleTriage() {
     if (!triageTarget) return;
-    if ((triageStatus === "dismissed" || triageStatus === "risk_accepted") && triageReason.trim().length < 5) {
-      setTriageMsg(triageStatus === "dismissed" ? "Please give a reason of at least 5 characters to dismiss this finding." : "Please give a justification of at least 5 characters to accept this risk.");
-      return;
-    }
-    if ((triageStatus === "dismissed" || triageStatus === "risk_accepted") && !can("approve")) {
-      setTriageMsg("Dismissing findings requires the Operator role or higher.");
-      return;
-    }
-    if (!canTriage) {
-      setTriageMsg("Changing a finding's status requires the Analyst role or higher.");
+    // One guard, one source (lib/findings-triage): the justification rule and
+    // the RBAC gate used to be inline here AND inline in the modal's disabled
+    // expression, with a spec that tested a private copy of neither.
+    const blocker = triageBlocker(role, triageStatus, triageReason);
+    if (blocker) {
+      setTriageMsg(blocker);
       return;
     }
     setTriageLoading(true);
@@ -775,7 +772,7 @@ export default function FindingsPage() {
         json: { status: triageStatus, dismissedReason: triageReason },
       });
       const sibs = Array.isArray(j.siblings) ? j.siblings : [];
-      if (sibs.length && ["dismissed", "false_positive", "risk_accepted"].includes(triageStatus)) {
+      if (sibs.length && isOperatorClosedStatus(triageStatus)) {
         setTriageSiblings(sibs);
         setTriageMsg(`Finding marked. This package has ${sibs.length} more open finding${sibs.length === 1 ? "" : "s"} on this device - apply the same decision to all?`);
         void ensurePage(page, true);
@@ -1795,7 +1792,7 @@ export default function FindingsPage() {
                       placeholder={triageStatus === "dismissed" ? "false positive per vendor - required" : "compensating control / acceptance rationale - required"}
                       className="mono text-xs"
                     />
-                    <div className="mono text-2xs text-text-muted mt-1">{triageReason.trim().length}/5 min</div>
+                    <div className="mono text-2xs text-text-muted mt-1">{triageReason.trim().length}/{MIN_JUSTIFICATION_CHARS} min</div>
                   </TextField>
                 )}
                 {triageMsg && (
@@ -1822,7 +1819,7 @@ export default function FindingsPage() {
               </Modal.Body>
               <Modal.Footer>
                 <Button variant="secondary" size="sm" onPress={() => { setTriageSiblings([]); setTriageTarget(null); }}>Cancel</Button>
-                <Button variant="primary" size="sm" isPending={triageLoading} isDisabled={["dismissed", "risk_accepted"].includes(triageStatus) && triageReason.trim().length < 5} onPress={triageSiblings.length > 0 ? applyTriageToSiblings : handleTriage}>
+                <Button variant="primary" size="sm" isPending={triageLoading} isDisabled={triageSubmitDisabled(triageStatus, triageReason)} onPress={triageSiblings.length > 0 ? applyTriageToSiblings : handleTriage}>
                   {triageLoading ? <span className="inline-flex items-center gap-1.5"><Spinner color="current" size="sm" />{triageSiblings.length > 0 ? "Applying" : "Confirm"}</span> : <><Check size={14} className="shrink-0" />{triageSiblings.length > 0 ? "Apply to siblings" : "Confirm"}</>}
                 </Button>
               </Modal.Footer>

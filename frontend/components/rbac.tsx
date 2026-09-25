@@ -33,6 +33,17 @@ const PERM_MAP: Record<string, string[]> = {
   rollback: ["Operator", "TenantAdmin", "SuperAdmin"],
   delete_device: ["Operator", "TenantAdmin", "SuperAdmin"],
   view_audit: ["Auditor", "Analyst", "Operator", "TenantAdmin", "SuperAdmin"],
+  // Mirrors backend report routes: requireRole('SuperAdmin','TenantAdmin',
+  // 'Analyst','Operator') on GET /reports/export/csv. Auditor/Viewer are
+  // read-only and 403 there, so the console must not offer the button.
+  export_reports: ["SuperAdmin", "TenantAdmin", "Analyst", "Operator"],
+  // Mirrors the backend triage RoleGate (vuln/routes.ts triageFindingById):
+  // Analyst+ may triage and mark false positives; `dismissed` and
+  // `risk_accepted` demand order >= 3 (Operator) AND a written justification.
+  // The findings page used to gate those two on `approve`, which is
+  // Analyst+ — so an Analyst was told "requires the Operator role" and then
+  // got a server refusal for a request the console said it could make.
+  dismiss_finding: ["Operator", "TenantAdmin", "SuperAdmin"],
 };
 
 /** Pure (hook-free) permission check shared by useRole() and AuthProvider. */
@@ -77,6 +88,8 @@ export function DisabledWithReason({ action, children }: { action: string; child
     rollback: "Operator",
     delete_device: "Operator",
     view_audit: "Auditor",
+    export_reports: "Analyst",
+    dismiss_finding: "Operator",
   };
   const need = needed[action] || "Operator";
   return (
