@@ -190,7 +190,25 @@ describe("verify endpoint (F08) — version >= fixedVersion", () => {
       // diff may be 404 in fallback but should be 200 after fix
       if (diffRes.status === 200) {
         expect(diffRes.body.evidence.changed).toBe(true);
-        expect(diffRes.body.evidence.verified).toBe(true);
+        // The result above was posted with a FABRICATED attestation string
+        // ("ed25519:test"). Evidence is `verified` only when the server holds a
+        // REAL device signature over the hash pair, bound to the task's action
+        // and to a nonce the platform actually issued (P0 finding I3). A
+        // caller-claimed string is forensic input only, so this row must be
+        // recorded UNVERIFIED - and must say why, so a reader never has to
+        // infer provenance from the shape of a signature.
+        //
+        // This assertion used to be `toBe(true)`, which meant the suite was
+        // pinning the vulnerability: any non-empty caller string satisfied the
+        // verified predicate, and the server would even sign the pair itself
+        // when the caller supplied nothing.
+        expect(diffRes.body.evidence.verified).toBe(false);
+        expect(diffRes.body.evidence.verifiedReason).toBeTruthy();
+        // The stored attestationSig must be the server's clearly-labelled
+        // tamper-evident marker, never the caller's string and never an
+        // ed25519-looking value - otherwise a reader (or a later predicate)
+        // could mistake it for a device signature.
+        expect(String(diffRes.body.evidence.attestationSig || "")).toMatch(/^server-attestation:v1:/);
       }
       // cleanup
       await prisma.remediationTask.delete({ where: { id: task.id } });

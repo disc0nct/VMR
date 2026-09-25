@@ -697,7 +697,16 @@ describe("T01-T10 E2E — PFE Gap Closure", () => {
     // Missing evidence is 200 + { evidence: null } (not 404); after verify it must be present
     if (diff.status === 200 && diff.body.evidence) {
       expect(diff.body.evidence.changed).toBe(true);
-      expect(diff.body.evidence.verified).toBe(true);
+      // The result was submitted with a fabricated attestation string
+      // ("ed25519:test"). Evidence counts as verified only when the server
+      // holds a REAL device signature over the hash pair, bound to the task's
+      // action and to a nonce the platform issued (P0 finding I3), so a
+      // caller-claimed string is recorded UNVERIFIED and says why. This
+      // assertion was `toBe(true)`, which pinned the vulnerability: the old
+      // code accepted any non-empty caller string, and signed the pair with the
+      // server's own key when the caller supplied none.
+      expect(diff.body.evidence.verified).toBe(false);
+      expect(diff.body.evidence.verifiedReason).toBeTruthy();
     }
   });
 
