@@ -30,9 +30,15 @@ describe("test-DB isolation (fixtures never reach dev.db)", () => {
     expect(inTest).not.toBeNull();
   });
 
-  it("is writing to test.db, NOT dev.db (DATABASE_URL sanity)", () => {
-    // Both configs set file:./test.db. Prisma resolves relative SQLite paths
-    // against the schema directory (backend/prisma), so dev.db is untouched.
-    expect(process.env.DATABASE_URL).toContain("test.db");
+  it("is writing to the throwaway test DB, NOT dev.db (DATABASE_URL sanity)", () => {
+    // Prisma resolves relative SQLite paths against the schema directory
+    // (backend/prisma), so dev.db is untouched. The throwaway name is
+    // parameterised by VMR_TEST_DB (default test.db) so parallel runs in one
+    // checkout each get their own database; the safety property is that the
+    // active URL is that throwaway and never dev.db.
+    const url = String(process.env.DATABASE_URL || "");
+    const expected = process.env.VMR_TEST_DB || "test.db";
+    expect(url).toContain(expected);
+    expect(url, "refusing to run the suite against the live dev.db").not.toContain("dev.db");
   });
 });

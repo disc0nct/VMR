@@ -28,6 +28,15 @@ const testDbName = process.env.VMR_TEST_DB || "test.db";
 if (path.basename(testDbName) !== testDbName) {
   throw new Error(`VMR_TEST_DB must be a bare filename, got ${JSON.stringify(testDbName)}`);
 }
+// dst is rm'd and then overwritten with a copy of src below. If a caller ever
+// points VMR_TEST_DB at the live snapshot, that becomes
+// `rm dev.db; copyFileSync(dev.db, dev.db)` and destroys the only real data in
+// the checkout. Refuse anything that is not a distinct throwaway name.
+if (path.resolve(prismaDir, testDbName) === path.resolve(src)) {
+  throw new Error(
+    `VMR_TEST_DB must not be the live snapshot ${JSON.stringify(testDbName)}; it is deleted and overwritten on every run`
+  );
+}
 const dst = path.join(prismaDir, testDbName);
 const testDbUrl = `file:./${testDbName}`;
 
