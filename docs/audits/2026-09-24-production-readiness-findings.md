@@ -21,12 +21,14 @@
 | `FE` | Frontend | `FE-025` |
 | `BE` | Backend/API/ORM | `BE-031` |
 | `WK` | Workers | `WK-028` |
-| `AG` | Agent | `AG-001` |
+| `AG` | Agent | `AG-031` |
 | `OP` | Operations | `OP-001` |
 
 The Task 6 backend audit lane reserves `BE-003` through `BE-030` for its 28 lane-local candidates pending Task 11 triage. No `BE-###` candidate row is promoted by this integration; the active first available backend ID is `BE-031`. The tracked evidence is in [`2026-09-24-backend.md`](2026-09-24-backend.md), and baseline `BE-001`/`BE-002` remain cross-referenced without duplication.
 
 The Task 7 worker audit lane reserves `WK-001` through `WK-027` for its 27 lane-local candidates pending Task 11 triage. No `WK-###` candidate row is promoted by this integration; the active first available worker ID is `WK-028`. The tracked evidence is in [`2026-09-24-workers.md`](2026-09-24-workers.md), and backend, operations, and agent findings remain cross-referenced without duplication.
+
+The Task 8 agent audit lane reserves `AG-001` through `AG-030` for its 30 lane-local candidates pending Task 11 triage. No `AG-###` candidate row is promoted by this integration; the active first available agent ID is `AG-031`. The tracked evidence is in [`2026-09-24-agent.md`](2026-09-24-agent.md), and backend, worker, operations, and frontend overlaps are cross-referenced without duplicating IDs.
 
 This document is the canonical cross-lane ledger. Audit-lane reports supply evidence; this ledger owns confirmation, stable IDs, deduplication, severity, and remediation-queue membership.
 
@@ -258,6 +260,7 @@ Verification entries are appended when the documentation checks and subsequent c
 
 | Timestamp | Check | Exact command | Exit code | Test/file count | Duration | Result |
 | --- | --- | --- | ---: | --- | --- | --- |
+| 2026-09-25T03:24:34.6961058Z | Task 8 agent audit integration — structural/count/bracket-aware citation/table/non-promotion checks | [Exact command and captured output in 2026-09-24-agent.md](2026-09-24-agent.md#11-final-integration-verification) | 0 | 30 candidates; 12 rejected; 24 matrix rows; 34 cited files; 272 range occurrences; 247 unique path/range pairs; 0 citation failures; 0 canonical AG rows | N/A | PASS; sequential IDs, eight evidence fields per candidate, consistent matrix columns, all cited ranges in bounds, bracket-path probe passed; reservation `AG-001`–`AG-030`; allocator `AG-031`; no candidate promotion. |
 | 2026-09-24T21:13:45.411Z | Documentation whitespace | `git diff --check` | 0 | 0 output lines | 64 ms | Pass; no errors; Git emitted only line-ending normalization warnings. |
 | 2026-09-24T21:13:45.517Z | Forbidden-marker scan | [Exact command and rationale in the baseline cross-reference](2026-09-24-baseline.md#exact-forbidden-marker-scan-command) | 0 | 0 matching lines | 2 ms | Pass; no matches; the executable command is kept outside this scan target to avoid self-matching. |
 | 2026-09-24T21:19:30.9587087Z | Repository HEAD | `git rev-parse HEAD` | 0 | N/A | 60 ms | `c92284cd3176e8182325f96b071d9c0cfae2aacd` |
