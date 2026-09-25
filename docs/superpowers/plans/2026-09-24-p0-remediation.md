@@ -729,7 +729,10 @@ Run:
 # backend/
 npx vitest run src/modules/remediation/command-envelope.test.ts src/modules/integration/command-envelope.test.ts src/modules/policy/command-envelope.test.ts src/modules/scan/command-envelope.test.ts src/modules/posture/command-envelope.test.ts src/modules/inventory/self-update-command.test.ts src/modules/remediation/awx.test.ts --fileParallelism false
 # agent/supervisor/
-go test . -run 'TestCommandEnvelope|TestPackage.*Envelope' -count=1
+# NOTE: the package-artifact tests are named TestPackageArtifact*, NOT *Envelope.
+# The original gate regex 'TestCommandEnvelope|TestPackage.*Envelope' matched
+# neither of them, so it silently skipped the artifact-binding tests entirely.
+go test . -run 'TestCommandEnvelope|TestPackageArtifact' -count=1 -v
 ```
 
 Expected RED: producers sign a short mutable hash, enrichment occurs after signing, integration/policy AWX callers bypass the helper, and the Go decoder trusts a supplied hash.
@@ -767,7 +770,7 @@ try {
 npx tsc -p tsconfig.check.json --noEmit
 npx tsc -p tsconfig.json
 # agent/supervisor/
-go test . -run 'TestCommandEnvelope|TestPackage.*Envelope' -count=1
+go test . -run 'TestCommandEnvelope|TestPackageArtifact' -count=1 -v
 go vet ./...
 ```
 
