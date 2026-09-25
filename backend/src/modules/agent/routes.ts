@@ -6,6 +6,8 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { getLanUrls, resolveServerUrl, resolveBootstrapOrigin, assertBootstrapOriginQuery, backendPort, invalidServerUrl, configuredPublicUrl, scriptOneLine, escapePsDoubleQuoted, escapePsSingleQuoted, escapeShDoubleQuoted, escapeShSingleQuoted } from '../../lib/net.js';
 import { getOrCreateSigningKey, serverKeyFingerprint, serverKeyId } from '../../lib/pki.js';
+import { registerDeviceResultKey } from '../../lib/command-store.js';
+import { verifyResultKeyChallenge, issueResultKeyChallenge } from '../../lib/result-proof.js';
 import { signArtifactManifest, verifyArtifactManifest, verifyArtifactManifestMetadata } from '../../lib/artifact-manifest.js';
 
 export const agentRouter = Router();
@@ -1098,4 +1100,108 @@ agentRouter.get('/packages/:app', async (req, res) => {
     res.on('finish', () => { try { fs.rmSync(filePath, { force: true }); } catch {} });
   }
   return res.sendFile(filePath);
+});
+
+/**
+ * AG-003: mint a result-key challenge (POST /api/v1/agent/result-key/challenge).
+ *
+ * The enroll response already hands a freshly enrolled device its challenge, so
+ * this exists for the other cases: an EST rotation, a device whose stored key
+ * was lost, or an agent that skipped the inline step. The caller must present
+ * the enrolled cert pin, and the challenge it gets back is bound to that device
+ * AND its tenant - so it is useless to anyone else, and proves nothing on its
+ * own (possession still has to be shown with the key itself).
+ */
+agentRouter.post('/result-key/challenge', async (req: any, res) => {
+  const body = (req.body && typeof req.body === 'object' ? req.body : {}) as any;
+  const deviceId = typeof body.deviceId === 'string' ? body.deviceId.trim() : '';
+  if (!deviceId) return res.status(400).json({ error: 'deviceId required', code: 'VALIDATION' });
+  const { isDbAvailable, prisma } = await import('../../lib/prisma.js');
+  if (!(await isDbAvailable())) {
+    return res.status(503).json({ error: 'Database unavailable — retry shortly', code: 'DB_UNAVAILABLE' });
+  }
+  const dev: any = await prisma.device.findUnique({ where: { id: deviceId }, select: { id: true, tenantId: true, certFingerprint: true } });
+  if (!dev) return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
+  const presented = String(req.headers['x-vmr-cert-fingerprint'] || '').trim().toLowerCase();
+  const stored = String(dev.certFingerprint || '').trim().toLowerCase();
+  if (!stored || !presented || presented !== stored) {
+    return res.status(401).json({ error: 'Invalid or missing client cert fingerprint', code: 'RESULT_KEY_UNAUTHORIZED' });
+  }
+  const { getEnrollSecret } = await import('../../lib/vault.js');
+  return res.json({
+    deviceId: dev.id,
+    challenge: issueResultKeyChallenge({ deviceId: dev.id, tenantId: String(dev.tenantId), secret: getEnrollSecret() }),
+  });
+});
+
+/**
+ * AG-003: register the device-held RESULT key (POST /api/v1/agent/result-key).
+ *
+ * A first enrollment cannot do this inline: the proof message binds the device
+ * id, and the SERVER mints that id, so the device cannot sign a proof about an
+ * identity it does not have yet. The enroll response therefore returns a
+ * short-lived, signed, device+tenant-bound challenge which the device redeems
+ * here, in one call, once it knows its own id.
+ *
+ * Two independent credentials, both required:
+ *   - the enrolled cert pin (X-VMR-Cert-Fingerprint == the device row's pin):
+ *     only the device that was just enrolled can claim this challenge;
+ *   - the challenge itself, which is bound to that device AND tenant, so a
+ *     stolen challenge is useless to anyone else.
+ *
+ * The device proves possession of the key it is registering. The server stores
+ * the public half, its fingerprint, and the proof - and returns no private key,
+ * because it never had one.
+ */
+agentRouter.post('/result-key', async (req: any, res) => {
+  const body = (req.body && typeof req.body === 'object' ? req.body : {}) as any;
+  const deviceId = typeof body.deviceId === 'string' ? body.deviceId.trim() : '';
+  const challenge = typeof body.challenge === 'string' ? body.challenge : '';
+  if (!deviceId || !challenge) {
+    return res.status(400).json({ error: 'deviceId and challenge required', code: 'VALIDATION' });
+  }
+  const { isDbAvailable, prisma } = await import('../../lib/prisma.js');
+  if (!(await isDbAvailable())) {
+    return res.status(503).json({ error: 'Database unavailable — retry shortly', code: 'DB_UNAVAILABLE' });
+  }
+  const dev: any = await prisma.device.findUnique({ where: { id: deviceId }, select: { id: true, tenantId: true, certFingerprint: true } });
+  if (!dev) return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
+  // Device identity: the presented pin must equal the enrolled pin. This route
+  // is mounted under /agent/*, which the global gate lets through pre-auth, so
+  // the check is enforced here - fail closed, no JWT fallback: a result key is
+  // a device credential, not an operator action.
+  const presented = String(req.headers['x-vmr-cert-fingerprint'] || '').trim().toLowerCase();
+  const stored = String(dev.certFingerprint || '').trim().toLowerCase();
+  if (!stored || !presented || presented !== stored) {
+    return res.status(401).json({ error: 'Invalid or missing client cert fingerprint', code: 'RESULT_KEY_UNAUTHORIZED' });
+  }
+  const { getEnrollSecret } = await import('../../lib/vault.js');
+  const bound = verifyResultKeyChallenge({ challenge, secret: getEnrollSecret() });
+  if (!bound || bound.deviceId !== dev.id || String(bound.tenantId) !== String(dev.tenantId)) {
+    return res.status(401).json({ error: 'Result-key challenge is invalid or bound to another device', code: 'RESULT_KEY_UNAUTHORIZED' });
+  }
+  try {
+    const registered = await registerDeviceResultKey({
+      deviceId: dev.id,
+      tenantId: String(dev.tenantId),
+      // The proof was signed over the challenge string the device held, which is
+      // the same token it just presented - and `verifyResultKeyChallenge` above
+      // proved that token is bound to this device and tenant. There is no second
+      // `challenge` body field to disagree with.
+      challenge,
+      resultKeyId: String(body.resultKeyId || ''),
+      resultPublicKeyB64: String(body.resultPublicKeyB64 || ''),
+      resultKeyProof: String(body.resultKeyProof || ''),
+    });
+    return res.json({ deviceId: dev.id, resultKeyId: registered.keyId, resultKeyFingerprint: registered.fingerprint });
+  } catch (e: any) {
+    const code = String(e?.code || 'RESULT_KEY_PROOF_INVALID');
+    const isProofRejection = code === 'RESULT_ENROLLMENT_PROOF_INVALID' || code === 'RESULT_ENROLLMENT_PROOF_KEY';
+    if (!isProofRejection) {
+      // Never echo an internal failure to the device: log it server-side and
+      // answer with a stable code so the agent can retry rather than parse prose.
+      console.warn('[agent] result key registration failed', code, String(e?.message || e).slice(0, 300));
+    }
+    return res.status(isProofRejection ? 400 : 503).json({ error: isProofRejection ? String(e?.message || 'result key proof rejected') : 'Result key could not be stored — retry shortly', code: isProofRejection ? 'RESULT_KEY_PROOF_INVALID' : 'DB_UNAVAILABLE' });
+  }
 });

@@ -2,11 +2,13 @@ import { Router } from 'express';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
 import { z } from 'zod';
+import { randomUUID } from 'node:crypto';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { verifyTotp, generateMfaSecret, otpauthUrl } from '../../lib/totp.js';
 import { RateLimiterMemory, RateLimiterRedis } from 'rate-limiter-flexible';
 
 import { issueDeviceCert, serverPublicKeyB64, isRevoked } from '../../lib/pki.js';
+import { enrollmentResultKeyChallenge, issueResultKeyChallenge } from '../../lib/result-proof.js';
 import { authRequired, requireRole } from '../../middleware/auth.js';
 import { getIpKey } from '../../middleware/rateLimit.js';
 import { markAlive } from '../../lib/liveness.js';
@@ -334,8 +336,12 @@ authRouter.post('/enroll-token', authRequired, requireRole('SuperAdmin', 'Tenant
       tenantId = 't_default';
     }
   }
-  const token = jwt.sign({ scope: 'enroll', tenantId }, getEnrollSecret(), { expiresIn: '15m' });
-  res.json({ enrollToken: token, serverUrl: process.env.SERVER_URL || 'https://vmr.local:3001', expiresIn: '15m' });
+  const token = jwt.sign({ scope: 'enroll', tenantId }, getEnrollSecret(), { expiresIn: '15m', jwtid: randomUUID() });
+  // AG-003: the enrollment challenge IS this token's jti. A device proves
+  // possession of its result key over it, so a captured enroll request cannot
+  // be replayed against another device/tenant, and the server never has to
+  // distribute key material to prove anything.
+  res.json({ enrollToken: token, serverUrl: process.env.SERVER_URL || 'https://vmr.local:3001', expiresIn: '15m', resultKeyChallenge: enrollmentResultKeyChallenge(jwt.decode(token)) });
 });
 
 // Device identity fields must be non-empty strings (length-capped) when provided;
@@ -353,6 +359,11 @@ function invalidOsBuildField(v: any): boolean {
 // Shared enrollment core — used by both POST /enroll (mounted at /api/v1/auth/enroll)
 // and POST / (mounted at /api/v1/enroll). Single implementation keeps the CSR
 // validation, tenant resolution, cert issuance and instant-online rules in sync.
+//
+// AG-003: the reply also carries a short-lived result-key CHALLENGE (never a
+// key). The device mints its own Ed25519 result keypair before enrolling and
+// redeems that challenge against POST /api/v1/agent/result-key once it knows the
+// device id this call mints for it.
 async function enrollDevice(req: any, res: any) {
   const { enrollToken, csr, hostname, os, osVersion, arch, ipAddress, osBuild } = req.body;
   if (!enrollToken || !csr) return res.status(400).json({ error: 'enrollToken and csr required' });
@@ -426,7 +437,15 @@ async function enrollDevice(req: any, res: any) {
         console.warn('[enroll] DB device create failed, using stub', String(e).slice(0,120));
       }
     }
-    res.json({ deviceId, deviceCert: issued.certPem, caChain: issued.caChainPem, certFingerprint: issued.fingerprintSha256, serverPublicKey: serverPublicKeyB64(), tenantId, enrolledAt: new Date().toISOString() });
+    res.json({
+      deviceId, deviceCert: issued.certPem, caChain: issued.caChainPem, certFingerprint: issued.fingerprintSha256,
+      serverPublicKey: serverPublicKeyB64(), tenantId, enrolledAt: new Date().toISOString(),
+      // AG-003: the device mints its own result key and redeems this
+      // short-lived, device+tenant-bound challenge to register the public half
+      // (POST /api/v1/agent/result-key). There is deliberately NO result key -
+      // and no result private key - in this response.
+      resultKeyChallenge: issueResultKeyChallenge({ deviceId, tenantId, secret: getEnrollSecret() }),
+    });
   } catch (e) {
     console.warn('[enroll] failed', String(e).slice(0,120));
     res.status(401).json({ error: 'Invalid or expired enrollToken' });

@@ -145,17 +145,30 @@ describe('agent gate — POST /remediations/:id/result resolves task→device id
     }
   });
 
-  it('correct X-VMR-Cert-Fingerprint header → 200 (real agent flow preserved)', async () => {
+  it('correct X-VMR-Cert-Fingerprint header → the post is authorized (AG-003: success needs a device proof)', async () => {
     if (!(await isDbAvailable())) return;
     const dev = await createDevice({ fingerprint: FINGERPRINT });
     try {
       const taskId = await createTask(dev.id);
-      const ok = await request(app).post(`/api/v1/remediations/${taskId}/result`)
+      // A correctly pinned device is authorized at the gate - but an UNSIGNED
+      // success is refused at the result gate (AG-003): the server never signs a
+      // caller's own success, so an accepted "it worked" must carry a device
+      // signature. The task must be untouched.
+      const unsigned = await request(app).post(`/api/v1/remediations/${taskId}/result`)
         .set('X-VMR-Cert-Fingerprint', FINGERPRINT)
         .send({ exitCode: 0, stdout: 'upgraded openssl to 3.0.14', attestationSig: 'ed25519:agent-sig' });
-      expect(ok.status).toBe(200);
-      expect(ok.body.task.status).toBe('success');
-      expect(ok.body.task.resultJson.attestation).toBe('agent');
+      expect([401, 409]).toContain(unsigned.status);
+      const got = await request(app).get(`/api/v1/remediations/${taskId}`).set('Authorization', op());
+      expect(got.body.task.status).not.toBe('success');
+      expect(got.body.task.resultJson?.attestation).toBeUndefined();
+      // A FAILURE needs no proof (it fixes nothing), and it is accepted - which
+      // is what proves the pin itself still authorizes a device post.
+      const failure = await request(app).post(`/api/v1/remediations/${taskId}/result`)
+        .set('X-VMR-Cert-Fingerprint', FINGERPRINT)
+        .send({ exitCode: 1, stdout: 'attempted upgrade failed' });
+      expect(failure.status).toBe(200);
+      expect(failure.body.task.status).toBe('failed');
+      expect(failure.body.task.resultJson.attestation).toBe('none');
     } finally {
       await cleanup(dev.id);
     }

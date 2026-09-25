@@ -175,6 +175,36 @@ function commandKeyFromRecord(record: any): ParsedCommandRecord {
   };
 }
 
+/**
+ * AG-003: the one Ed25519 public-half validator.
+ *
+ * Two trust directions now exist and they must agree on what a public key IS:
+ * the server's own command key (this file) and the DEVICE-held result key
+ * (lib/result-proof.ts). Both are 32-byte Ed25519 JWK `x` values in base64url,
+ * and both are fingerprinted as sha256 over the DECODED bytes - not over the
+ * base64 text, which has more than one legal encoding per key.
+ *
+ * Only the PUBLIC half ever crosses this boundary. A private key has no
+ * validator here by design: the server has no use for a device result private
+ * key and must never be a channel for one.
+ */
+export function ed25519PublicKeyBytes(value: unknown, what = 'ed25519 public key'): Buffer {
+  if (typeof value !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(value)) {
+    throw new TypeError(`${what} is not a 32-byte Ed25519 public key`);
+  }
+  const bytes = Buffer.from(value, 'base64url');
+  if (bytes.length !== 32) throw new TypeError(`${what} is not a 32-byte Ed25519 public key`);
+  return bytes;
+}
+
+/** Lowercase sha256 hex over raw public-key bytes. One derivation, both key kinds. */
+export function keyFingerprintHex(publicKeyBytes: Buffer): string {
+  if (!Buffer.isBuffer(publicKeyBytes) || publicKeyBytes.length !== 32) {
+    throw new TypeError('key fingerprint requires a 32-byte Ed25519 public key');
+  }
+  return crypto.createHash('sha256').update(publicKeyBytes).digest('hex');
+}
+
 function parseCommandRecord(paths: ReturnType<typeof trustPaths>): CommandKeyRecord {
   const raw = readTrustFile(paths.command, 'TRUST_MATERIAL_MISSING');
   let parsed: any;

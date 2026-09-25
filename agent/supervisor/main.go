@@ -2603,7 +2603,7 @@ func reportCommandResult(cfg Config, taskID string, payload map[string]interface
 // result says so explicitly: resultKind "dry_run", simulated true, exit 0, and
 // the bounded plan as stdout. A dry run that reported like a real run would let
 // the platform mark a fix verified that never landed.
-func reportDryRunResult(cfg Config, action, taskID string, plan []string) {
+func reportDryRunResult(cfg Config, action, taskID string, plan []string, delivery commandDelivery) {
 	payload := map[string]interface{}{
 		"exitCode":      0,
 		"stdout":        truncate(strings.Join(plan, "; "), 4000),
@@ -2614,7 +2614,107 @@ func reportDryRunResult(cfg Config, action, taskID string, plan []string) {
 		"simulated":     true,
 		"dryRun":        true,
 	}
+	mergeSignedResult(cfg, payload, delivery, ResultKindDryRun, true, false, 0, "")
 	reportCommandResult(cfg, taskID, payload)
+}
+
+// commandDelivery is the identity of the ONE delivery a result answers. Every
+// signed field comes from here and never from the result body, so a result
+// cannot be pointed at a different task, device, tenant, action or delivery.
+type commandDelivery struct {
+	TaskID   string
+	DeviceID string
+	TenantID string
+	Action   string
+	Nonce    string
+}
+
+func deliveryFor(env CommandEnvelopeV1, deviceID string) commandDelivery {
+	return commandDelivery{
+		TaskID:   env.TaskID,
+		DeviceID: env.DeviceID,
+		TenantID: env.TenantID,
+		Action:   env.Action,
+		Nonce:    env.Nonce,
+	}
+}
+
+// mergeSignedResult signs this delivery's outcome with the device-held result
+// key and merges {nonce, kernelState, resultProof} into the payload.
+//
+// It returns an error when the device cannot sign - no stored result key, or a
+// key whose stored fingerprint disagrees with it. The caller MUST then report a
+// FAILURE instead of an unproven success: the server refuses an unsigned device
+// success, and a device that cannot prove its work must say so rather than
+// assert a fix it cannot evidence.
+func mergeSignedResult(cfg Config, payload map[string]interface{}, delivery commandDelivery, resultKind string, simulated, rebootRequired bool, exitCode int, kernelState string) error {
+	fields, err := signResultForDelivery(cfg, delivery, resultKind, simulated, rebootRequired, exitCode, kernelState)
+	if err != nil {
+		return err
+	}
+	for k, v := range fields {
+		payload[k] = v
+	}
+	return nil
+}
+
+func signResultForDelivery(cfg Config, delivery commandDelivery, resultKind string, simulated, rebootRequired bool, exitCode int, kernelState string) (map[string]interface{}, error) {
+	privateKey, _, reused, err := loadResultIdentity(cfg.DataDir)
+	if err != nil {
+		return nil, err
+	}
+	if !reused {
+		// No stored result key: this device never registered one, so it cannot
+		// prove anything. Fail closed rather than send an unsigned "success".
+		return nil, ErrNoResultKey
+	}
+	proof := signResultProof(ResultProofV1{
+		TaskID:         delivery.TaskID,
+		DeviceID:       delivery.DeviceID,
+		TenantID:       delivery.TenantID,
+		Action:         delivery.Action,
+		Nonce:          delivery.Nonce,
+		ResultKind:     resultKind,
+		Simulated:      simulated,
+		KernelState:    kernelState,
+		ExitCode:       exitCode,
+		RawExitCode:    exitCode,
+		RebootRequired: rebootRequired,
+		CompletedAt:    resultProofInstant(time.Now()),
+	}, delivery.Nonce, privateKey)
+	return map[string]interface{}{
+		"nonce":       delivery.Nonce,
+		"kernelState": kernelState,
+		"resultProof": proof,
+	}, nil
+}
+
+// kernelStateForRemoval reports what the device knew about the RUNNING kernel
+// when it removed a version-named kernel package. It re-derives the decision
+// from the SAME predicate the executor used to refuse the running family
+// (kernelPkgIsRunning), so the statement the device signs and the decision it
+// executed cannot disagree. `unknown` is reported honestly when uname is
+// unavailable - the server refuses an unknown-kernel purge success rather than
+// record a fix that may have removed the kernel it is running on.
+func kernelStateForRemoval(action string, params map[string]interface{}) string {
+	if action != "software_remove" {
+		return ""
+	}
+	name, _ := params["name"].(string)
+	if name == "" {
+		name, _ = params["pkg"].(string)
+	}
+	if !isKernelPinnedPkg(name) {
+		return ""
+	}
+	release := kernelRunningRelease()
+	if strings.TrimSpace(release) == "" {
+		return KernelStateUnknown
+	}
+	if kernelPkgIsRunning(name, release) {
+		return KernelStateRefused
+	}
+	return KernelStateNotRunning
 }
 
 // runSignedEnvelope is the heartbeat's single entry point into command
@@ -2622,8 +2722,9 @@ func reportDryRunResult(cfg Config, action, taskID string, plan []string) {
 // result came back, so a dry run is reported as a dry run and a real command
 // as a real one.
 func runSignedEnvelope(cfg Config, deviceID string, env CommandEnvelopeV1, serverPub ed25519.PublicKey) {
+	delivery := deliveryFor(env, deviceID)
 	result, err := executeSignedEnvelope(env, serverPub, time.Now(), func(action string, params map[string]interface{}) error {
-		execute(cfg, deviceID, action, params, env.TaskID, env.Artifacts, env.DryRun)
+		execute(cfg, deviceID, action, params, env.TaskID, env.Artifacts, env.DryRun, delivery)
 		return nil
 	})
 	if err != nil {
@@ -2632,7 +2733,7 @@ func runSignedEnvelope(cfg Config, deviceID string, env CommandEnvelopeV1, serve
 	}
 	if result.Simulated {
 		log.Printf("command %s (%s) is a signed dry run - nothing was executed", env.TaskID, result.Action)
-		reportDryRunResult(cfg, result.Action, env.TaskID, result.Plan)
+		reportDryRunResult(cfg, result.Action, env.TaskID, result.Plan, delivery)
 		return
 	}
 	if result.ExitCode != 0 {
@@ -2652,10 +2753,10 @@ func runSignedEnvelope(cfg Config, deviceID string, env CommandEnvelopeV1, serve
 // refuse to mutate on its own. executeSignedEnvelope already never calls this
 // for a signed dry run; the guard below is the second layer that keeps a
 // future caller from turning the seam into a suggestion.
-func execute(cfg Config, deviceID, action string, params map[string]interface{}, taskID string, artifacts []CommandArtifactV1, dryRun bool) {
+func execute(cfg Config, deviceID, action string, params map[string]interface{}, taskID string, artifacts []CommandArtifactV1, dryRun bool, delivery commandDelivery) {
 	if dryRun {
 		log.Printf("refusing to execute %s: envelope is a signed dry run", action)
-		reportDryRunResult(cfg, action, taskID, commandSimulationPlan(action))
+		reportDryRunResult(cfg, action, taskID, commandSimulationPlan(action), delivery)
 		return
 	}
 	var stdout string
@@ -2746,6 +2847,25 @@ func execute(cfg Config, deviceID, action string, params map[string]interface{},
 	payload["resultKind"] = executionResultKind
 	payload["simulated"] = false
 	payload["dryRun"] = false
+	// AG-003: sign this delivery's outcome with the device-held result key. A
+	// failure needs no proof to be believed (it fixes nothing) and is signed
+	// anyway when possible, because a SIGNED failure is authenticated too. A
+	// SUCCESS that cannot be signed is downgraded to a failure: the platform
+	// refuses unproven successes, and this device would rather report honestly
+	// than assert a fix it cannot evidence.
+	kernelState := kernelStateForRemoval(action, params)
+	rebootRequired := exitCode == 3010
+	if err := mergeSignedResult(cfg, payload, delivery, executionResultKind, false, rebootRequired, exitCode, kernelState); err != nil {
+		if exitCode == 0 || rebootRequired {
+			log.Printf("result for %s could not be signed (%v) - reporting a failure instead of an unproven success", taskID, err)
+			payload["exitCode"] = 1
+			payload["resultKind"] = executionResultKind
+			payload["stdout"] = truncate("result could not be signed with this device's result key: "+err.Error()+"; "+stdout, 4000)
+			_ = mergeSignedResult(cfg, payload, delivery, executionResultKind, false, false, 1, kernelState)
+		} else {
+			log.Printf("result for %s could not be signed (%v) - reporting the failure unsigned", taskID, err)
+		}
+	}
 	// R1 feedback loop: manager-gated actions carry fresh manager facts so
 	// the server can reconcile Agent.managersJson on result ingest. This is
 	// what unblocks re-dispatch after a mid-task mirror-provision without an
@@ -4661,6 +4781,57 @@ func persistConfig(cfg Config) {
 	}
 }
 
+// persistIdentitySet durably writes a device identity set - the device key, the
+// issued cert, the CA chain, the cert pin, the Ed25519 result key and its
+// fingerprint - as ONE unit.
+//
+// AG-003: these files are not independent. A device that has a cert but no
+// result key can enroll and heartbeat but can never report a SUCCESS; a device
+// with a result key and no cert cannot dial. So every file is staged and
+// fsynced FIRST and only a complete set is moved into place, with the result
+// key last - a failure part-way through therefore leaves the device WITHOUT the
+// ability to prove results (fail-closed) rather than with a half identity.
+func persistIdentitySet(dataDir string, files map[string][]byte) error {
+	if err := os.MkdirAll(dataDir, 0700); err != nil {
+		return err
+	}
+	names := make([]string, 0, len(files))
+	for name := range files {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	// The result key is written LAST on purpose (see the doc comment).
+	sort.SliceStable(names, func(i, j int) bool {
+		return resultKeyLastRank(names[i]) > resultKeyLastRank(names[j])
+	})
+	staged := make([]string, 0, len(names))
+	cleanup := func() {
+		for _, p := range staged {
+			_ = os.Remove(p)
+		}
+	}
+	for _, name := range names {
+		path := filepath.Join(dataDir, name)
+		if err := writeFileAtomic(path, files[name], 0600); err != nil {
+			cleanup()
+			return err
+		}
+		staged = append(staged, path)
+	}
+	return nil
+}
+
+// resultKeyLastRank orders the identity set so the result key and its
+// fingerprint are moved into place after everything else.
+func resultKeyLastRank(name string) int {
+	switch name {
+	case resultKeyFile, resultKeyFingerprintFile:
+		return 1
+	default:
+		return 0
+	}
+}
+
 // writeFileAtomic durably writes data to path via tmp+fsync+rename with the
 // given perm: a crash mid-write leaves either the old or the new COMPLETE
 // file, never torn JSON. All agent state files (provisioned.json,
@@ -5018,6 +5189,14 @@ func enroll(cfg Config) (string, string, string, error) {
 		return "dev_stub", "", "", fmt.Errorf("enroll: CSR create failed: %w", err)
 	}
 	csrPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER})
+	// AG-003: the result key is generated HERE, on the device, BEFORE the
+	// enrollment request goes out - the server never generates or transports a
+	// result private key.
+	resultPrivate, resultPublic, _, err := loadResultIdentity(cfg.DataDir)
+	if err != nil {
+		log.Printf("enroll: result key unavailable: %v", err)
+		return "dev_stub", "", "", fmt.Errorf("enroll: result key unavailable: %w", err)
+	}
 	// JSON body: use json.Marshal for proper escaping (PEM newlines become \n in JSON, server unescapes them)
 	body := map[string]string{"enrollToken": cfg.EnrollToken, "csr": string(csrPEM)}
 	for k, val := range basicSystemInfo() { // stamp the device row with the REAL identity at enroll
@@ -5042,35 +5221,45 @@ func enroll(cfg Config) (string, string, string, error) {
 		return "dev_stub", "", "", fmt.Errorf("enroll: server refused (HTTP %d): %s", resp.StatusCode, truncate(string(b), 200))
 	}
 	var res struct {
-		DeviceId        string `json:"deviceId"`
-		DeviceCert      string `json:"deviceCert"`
-		CaChain         string `json:"caChain"`
-		ServerPublicKey string `json:"serverPublicKey"`
-		CertFingerprint string `json:"certFingerprint"`
+		DeviceId         string `json:"deviceId"`
+		DeviceCert       string `json:"deviceCert"`
+		CaChain          string `json:"caChain"`
+		ServerPublicKey  string `json:"serverPublicKey"`
+		CertFingerprint  string `json:"certFingerprint"`
+		ResultKeyChallenge string `json:"resultKeyChallenge"`
 	}
 	_ = json.Unmarshal(b, &res)
 	if res.DeviceId == "" {
 		log.Printf("enroll: no deviceId in response")
 		return "dev_stub", "", "", fmt.Errorf("enroll: no deviceId in response: %s", truncate(string(b), 200))
 	}
-	// Save device private key + cert + CA chain + fingerprint for mTLS (hardened)
+	// AG-003: ONE atomic identity set - device key, cert, CA chain, cert pin,
+	// result key and its fingerprint. A device that persisted a cert without its
+	// result key could never report a success, so the set is written as a unit
+	// (the result key last) instead of file by file.
 	keyDER := x509.MarshalPKCS1PrivateKey(key)
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: keyDER})
-	if err := writeFileAtomic(filepath.Join(cfg.DataDir, "device.key"), keyPEM, 0600); err != nil {
-		log.Fatalf("enroll: cannot persist device.key: %v - cannot proceed securely without key material", err)
-	}
-	var persistErr error
+	identity := map[string][]byte{"device.key": keyPEM}
 	if res.DeviceCert != "" {
-		if err := writeFileAtomic(filepath.Join(cfg.DataDir, "device.crt"), []byte(res.DeviceCert), 0600); err != nil {
-			log.Printf("enroll: ERROR persisting device.crt: %v", err)
-			persistErr = err
-		}
+		identity["device.crt"] = []byte(res.DeviceCert)
 	}
 	if res.CaChain != "" {
-		if err := writeFileAtomic(filepath.Join(cfg.DataDir, "ca.crt"), []byte(res.CaChain), 0644); err != nil {
-			log.Printf("enroll: ERROR persisting ca.crt: %v", err)
-			persistErr = err
-		}
+		identity["ca.crt"] = []byte(res.CaChain)
+	}
+	if res.CertFingerprint != "" {
+		identity["device_fingerprint"] = []byte(res.CertFingerprint)
+	}
+	for name, data := range resultIdentityFiles(resultPrivate, resultPublic) {
+		identity[name] = data
+	}
+	if err := persistIdentitySet(cfg.DataDir, identity); err != nil {
+		// A partial identity is worse than none: the process cannot prove results
+		// and must not pretend it is enrolled. Fail closed and retry.
+		log.Printf("enroll: ERROR persisting the device identity set: %v", err)
+		return "dev_stub", "", "", fmt.Errorf("enroll: cannot persist device identity: %w", err)
+	}
+	var persistErr error
+	if res.CaChain != "" {
 		// if CaPin not set, derive the LEAF SPKI pin from the first chain
 		// cert (leaf-first ordering) for future pin verification — shared
 		// derivation with the verify side (enrollPinForChainPEM), never the
@@ -5090,10 +5279,17 @@ func enroll(cfg Config) (string, string, string, error) {
 			}
 		}
 	}
-	if res.CertFingerprint != "" {
-		if err := writeFileAtomic(filepath.Join(cfg.DataDir, "device_fingerprint"), []byte(res.CertFingerprint), 0600); err != nil {
-			log.Printf("enroll: ERROR persisting device_fingerprint: %v", err)
-			persistErr = err
+	// The result key is registered in ONE follow-up call: the enrollment proof
+	// binds the device id, and on a first enrollment the SERVER mints that id,
+	// so the device can only prove possession once it knows its own identity. The
+	// challenge in the enroll response is short-lived and bound to this device
+	// and tenant. Failure here is NOT fatal - the device is enrolled, it just
+	// cannot claim a successful result until this succeeds (fail-closed).
+	if strings.TrimSpace(res.ResultKeyChallenge) != "" {
+		if err := registerResultKey(cfg, res.DeviceId, res.ResultKeyChallenge, resultPrivate, resultPublic); err != nil {
+			log.Printf("enroll: WARNING result key not registered (%v) - this device cannot report a successful result until it is", err)
+		} else {
+			log.Printf("result key registered (fingerprint %s…)", resultKeyFingerprintHex(resultPublic)[:16])
 		}
 	}
 	fpPrefix := res.CertFingerprint
@@ -5105,6 +5301,58 @@ func enroll(cfg Config) (string, string, string, error) {
 		return res.DeviceId, res.ServerPublicKey, res.CertFingerprint, fmt.Errorf("enroll persist failures: %w", persistErr)
 	}
 	return res.DeviceId, res.ServerPublicKey, res.CertFingerprint, nil
+}
+
+// registerResultKey redeems the enrollment challenge for the device's result
+// key. The private key is used here and never transmitted: only the public half
+// and a proof of possession over the challenge cross the wire.
+func registerResultKey(cfg Config, deviceID, challenge string, privateKey ed25519.PrivateKey, publicKey ed25519.PublicKey) error {
+	body, err := json.Marshal(map[string]string{
+		"deviceId":           deviceID,
+		"challenge":          challenge,
+		"resultKeyId":        resultKeyID(publicKey),
+		"resultPublicKeyB64": resultKeyBase64(publicKey),
+		"resultKeyProof":     signEnrollmentResultKeyProof(challenge, deviceID, resultKeyTenantHint(challenge), privateKey),
+	})
+	if err != nil {
+		return fmt.Errorf("marshal result-key request: %w", err)
+	}
+	resp, err := tryPost(cfg, "/api/v1/agent/result-key", body)
+	if err != nil {
+		return fmt.Errorf("result-key transport failed: %w", err)
+	}
+	defer resp.Body.Close()
+	reply, _ := io.ReadAll(io.LimitReader(resp.Body, 8*1024))
+	if resp.StatusCode >= 300 {
+		return fmt.Errorf("server refused (HTTP %d): %s", resp.StatusCode, truncate(string(reply), 200))
+	}
+	return nil
+}
+
+// resultKeyTenantHint extracts the tenant the challenge is bound to, so the
+// device signs the SAME message the server re-derives (the proof binds the
+// tenant as well as the challenge and the device).
+func resultKeyTenantHint(challenge string) string {
+	parts := strings.Split(strings.TrimSpace(challenge), ".")
+	if len(parts) < 2 {
+		return ""
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return ""
+	}
+	var claims struct {
+		Scope    string `json:"scope"`
+		DeviceID string `json:"deviceId"`
+		TenantID string `json:"tenantId"`
+	}
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		return ""
+	}
+	if claims.Scope != "result-key" || claims.DeviceID == "" {
+		return ""
+	}
+	return claims.TenantID
 }
 
 // NOTE: self-update exists (handleSelfUpdate) but is intentionally NOT

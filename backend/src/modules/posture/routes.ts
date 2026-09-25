@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb } from '../../lib/db.js';
 import { signCommand } from '../../lib/pki.js';
-import { issueCommandEnvelope } from '../../lib/command-store.js';
+import { issueCommandEnvelope, acceptCommandResult } from '../../lib/command-store.js';
 import { deriveCommandArtifacts, type CommandEnvelopeV1 } from '../../lib/command-envelope.js';
 import { serverKeyId } from '../../lib/pki.js';
 import { POSTURE_CATALOG, postureCatalogFor } from '../../lib/posture-catalog.js';
@@ -782,14 +782,74 @@ export async function collectPostureRemediationCommands(deviceId: string): Promi
 // Fallback result handler: /remediations/:id/result calls this when the id is
 // NOT a RemediationTask. The agent posts command results generically, so
 // posture commands (audit requests + remediations) land here.
-export async function handlePostureCommandResult(id: string, body: any): Promise<boolean> {
+//
+// AG-003: posture commands are delivered through the same command store, so
+// their results carry the same one-time, device-signed receipt as remediation
+// tasks. A posture result that CLAIMS SUCCESS (exit 0, or 3010 = applied with
+// reboot required) may only be recorded when the device signed it against a
+// delivery this store issued; a refusal changes nothing and is reported as a
+// diagnostic, never as a completed/failed posture row.
+export interface PostureCommandResultOutcome {
+  refused?: { status: number; code: string; error: string };
+}
+
+export async function handlePostureCommandResult(id: string, body: any, opts: { deviceIdentity?: boolean } = {}): Promise<boolean | PostureCommandResultOutcome> {
   if (!(await isDbAvailable())) return false;
   const exit = body?.exitCode !== undefined && body?.exitCode !== null ? Number(body.exitCode) : undefined;
   const stdout = typeof body?.stdout === 'string' ? body.stdout : '';
+  const proofBody: any = (body?.resultProof && typeof body.resultProof === 'object' && !Array.isArray(body.resultProof)) ? body.resultProof : null;
+  const deviceIdentity = opts.deviceIdentity === true;
+  const claimsSuccess = exit === 0 || exit === 3010;
+  /**
+   * The proof gate. Returns a refusal when the result must not be recorded, or
+   * `undefined` when it may proceed. A failure claim needs no proof (it fixes
+   * nothing); a success claim from a device does, and a proof that is PRESENT is
+   * always verified - a forged failure is a forgery too.
+   */
+  const gate = async (row: { id: string; deviceId: string; action: string }): Promise<PostureCommandResultOutcome | undefined> => {
+    if (!deviceIdentity && !proofBody) return undefined;
+    if (!proofBody) {
+      if (!claimsSuccess) return undefined;
+      await appendAuditSafe({ action: 'posture.result_proof_rejected', targetType: 'device', targetId: row.deviceId, afterJson: { commandId: id, code: 'RESULT_PROOF_REQUIRED', exitCode: exit } });
+      return { refused: { status: 401, code: 'RESULT_PROOF_REQUIRED', error: 'Posture result claims success without a device-signed proof' } };
+    }
+    if (typeof proofBody.nonce !== 'string' || !proofBody.nonce) {
+      await appendAuditSafe({ action: 'posture.result_proof_rejected', targetType: 'device', targetId: row.deviceId, afterJson: { commandId: id, code: 'RESULT_NONCE_REQUIRED', exitCode: exit } });
+      return { refused: { status: 400, code: 'RESULT_NONCE_REQUIRED', error: 'resultProof must name the command nonce it answers' } };
+    }
+    try {
+      const accepted = await acceptCommandResult({
+        taskId: id,
+        deviceId: row.deviceId,
+        action: row.action,
+        nonce: proofBody.nonce,
+        resultKind: String(proofBody.resultKind || 'execution'),
+        simulated: proofBody.simulated === true,
+        kernelState: proofBody.kernelState ?? null,
+        exitCode: Number(proofBody.exitCode),
+        rawExitCode: proofBody.rawExitCode ?? null,
+        rebootRequired: proofBody.rebootRequired === true,
+        proof: proofBody,
+        attestation: 'device',
+        resultJson: { exitCode: exit, stdout: stdout.slice(0, 2000) },
+      }, {});
+      if (accepted.replay) {
+        await appendAuditSafe({ action: 'posture.result_replay', targetType: 'device', targetId: row.deviceId, afterJson: { commandId: id, receiptId: accepted.receipt?.id || null, exitCode: exit } });
+        return { refused: { status: 409, code: 'RESULT_REPLAY', error: 'This command delivery already carries a result receipt' } };
+      }
+      return undefined;
+    } catch (e: any) {
+      const code = String(e?.code || 'COMMAND_RESULT_PROOF_INVALID');
+      await appendAuditSafe({ action: 'posture.result_proof_rejected', targetType: 'device', targetId: row.deviceId, afterJson: { commandId: id, code, exitCode: exit, reason: String(e?.message || e).slice(0, 200) } });
+      return { refused: { status: Number(e?.status || 401), code, error: String(e?.message || 'result proof rejected') } };
+    }
+  };
   try {
     const { markAlive } = await import('../../lib/liveness.js');
     const req: any = await prisma.postureAuditRequest.findUnique({ where: { id } });
     if (req) {
+      const refused = await gate({ id, deviceId: String(req.deviceId), action: 'posture_audit' });
+      if (refused) return refused;
       markAlive(req.deviceId); // command result = liveness proof for the device
       // Real audits push /agents/:id/posture BEFORE this result lands, so
       // req.auditId is already set. exit 0 with NO auditId is the honest-skip
@@ -805,6 +865,8 @@ export async function handlePostureCommandResult(id: string, body: any): Promise
     }
     const rem: any = await prisma.postureRemediation.findUnique({ where: { id } });
     if (rem) {
+      const refused = await gate({ id, deviceId: String(rem.deviceId), action: String(rem.action) });
+      if (refused) return refused;
       markAlive(rem.deviceId);
       // Operator reject of a dispatched remediation is best-effort
       // pre-collection: once the agent collects the command the result below

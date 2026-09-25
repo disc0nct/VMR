@@ -110,8 +110,13 @@ describe('remediation routes — approve auth/SoD + result attestation', () => {
       });
       expect(res.status).toBe(200);
       expect(res.body.task.status).toBe('success');
-      expect(res.body.task.resultJson.attestation).toBe('agent');
-      expect(res.body.task.resultJson.attestationSig).toBe('ed25519:routes-test-agent-sig');
+      // AG-003: a well-formed-but-unverifiable attestationSig is no longer
+      // provenance. This post comes from an operator JWT with no device proof,
+      // so it is recorded as operator-claimed and carries no signature at all
+      // (the server never signs a caller's success). The device-proof half of
+      // the contract lives in result-attestation.test.ts.
+      expect(res.body.task.resultJson.attestation).toBe('operator-claimed');
+      expect(String(res.body.task.resultJson.attestationSig || '')).toBe('');
 
       await setSoftware(dev.id, '3.0.14');
       const ver = await request(app).post(`/api/v1/remediations/${taskId}/verify`).set('Authorization', op()).send({});
@@ -230,7 +235,7 @@ describe('remediation routes — approve auth/SoD + result attestation', () => {
     }
   }, 60000);
 
-  it('result: malformed attestationSig → 400; empty → server-signed fallback; provenance recorded', async () => {
+  it('result: malformed attestationSig → 400; provenance is honest and the server never signs a success', async () => {
     if (!(await isDbAvailable())) return;
     const { tenant, dev } = await createDevice('rt-att-' + uid());
     const { vuln } = await createVulnFinding(dev.id, (tenant as any).id, 'S');
@@ -250,23 +255,29 @@ describe('remediation routes — approve auth/SoD + result attestation', () => {
       const bad2 = await request(app).post(`/api/v1/remediations/${await mk()}/result`).set('Authorization', op()).send({ exitCode: 0, stdout: 'x', attestationSig: 'sha256:deadbeef' });
       expect(bad2.status).toBe(400);
 
-      // Empty sig on success → server-signed fallback, provenance 'server'
+      // AG-003: the server-signed fallback is GONE. An operator-posted success is
+      // recorded as 'operator-claimed' with no signature at all - the platform
+      // never certifies a caller's own success (see result-attestation.test.ts
+      // for the device-proof half of the contract).
       const srv = await request(app).post(`/api/v1/remediations/${await mk()}/result`).set('Authorization', op()).send({ exitCode: 0, stdout: 'upgraded' });
       expect(srv.status).toBe(200);
-      expect(srv.body.task.resultJson.attestation).toBe('server');
-      expect(String(srv.body.task.resultJson.attestationSig)).toMatch(/^ed25519:/);
+      expect(srv.body.task.resultJson.attestation).toBe('operator-claimed');
+      expect(String(srv.body.task.resultJson.attestationSig || '')).toBe('');
+      expect(JSON.stringify(srv.body.task.resultJson)).not.toMatch(/"attestation":"server"/);
 
-      // Well-formed agent sig → provenance 'agent', sig preserved verbatim
+      // A well-formed but UNVERIFIABLE string is not provenance: it is kept out
+      // of the attestation field entirely rather than laundered as 'agent'.
       const ag = await request(app).post(`/api/v1/remediations/${await mk()}/result`).set('Authorization', op()).send({ exitCode: 0, stdout: 'upgraded', attestationSig: 'ed25519:agent-claim-123_ABC' });
       expect(ag.status).toBe(200);
-      expect(ag.body.task.resultJson.attestation).toBe('agent');
-      expect(ag.body.task.resultJson.attestationSig).toBe('ed25519:agent-claim-123_ABC');
+      expect(ag.body.task.resultJson.attestation).toBe('operator-claimed');
+      expect(String(ag.body.task.resultJson.attestationSig || '')).toBe('');
 
-      // Failed result with no sig → 'none'
+      // An operator-posted FAILURE is also operator-claimed: 'none' is reserved
+      // for a device report that carried no proof at all.
       const fail = await request(app).post(`/api/v1/remediations/${await mk()}/result`).set('Authorization', op()).send({ exitCode: 1, stdout: 'boom' });
       expect(fail.status).toBe(200);
       expect(fail.body.task.status).toBe('failed');
-      expect(fail.body.task.resultJson.attestation).toBe('none');
+      expect(fail.body.task.resultJson.attestation).toBe('operator-claimed');
     } finally {
       await cleanup({ deviceId: dev.id, vulnIds: [vuln.id] });
     }

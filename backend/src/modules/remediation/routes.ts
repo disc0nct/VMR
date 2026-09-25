@@ -6,7 +6,7 @@ import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb, isSqliteUrl, parseJsonField } from '../../lib/db.js';
 import { signCommand, isRevoked, serverKeyId } from '../../lib/pki.js';
 import { deriveCommandArtifacts, type CommandArtifactV1, type CommandEnvelopeV1 } from '../../lib/command-envelope.js';
-import { issueCommandEnvelope } from '../../lib/command-store.js';
+import { issueCommandEnvelope, acceptCommandResult } from '../../lib/command-store.js';
 import { mtlsEnforceDeniesDevice } from '../../lib/mtls.js';
 import type { FetchImpl } from '../../lib/offline-pkg-sources.js';
 import { hashPayloadShort } from '../../lib/hash.js';
@@ -152,6 +152,8 @@ export interface TaskCommandInput {
   dryRun?: boolean;
   persistence: 'task-attempt' | 'delivery';
   claimTask?: boolean;
+  /** See IssueCommandEnvelopeInput.recordAttempt - bookkeeping stamps pass false. */
+  recordAttempt?: boolean;
   now?: Date;
   ttlMs?: number;
 }
@@ -177,6 +179,7 @@ export async function issueTaskCommand(input: TaskCommandInput): Promise<Command
     params,
     artifacts,
     claimTask: input.claimTask,
+    recordAttempt: input.recordAttempt,
     now: input.now,
     ttlMs: input.ttlMs,
   });
@@ -856,6 +859,9 @@ remediationRouter.post('/bulk-create', async (req: any, res) => {
               task: { id: openDup.id, deviceId: f.deviceId, tenantId: f.tenantId || tenantId, action, dryRun: !!openDup.dryRun },
               params: np,
               persistence: 'delivery',
+              // Bookkeeping stamp only: this envelope never reaches a device, so
+              // it must not occupy the (task, device, action) delivery slot.
+              recordAttempt: false,
             });
             await prisma.remediationTask.update({
               where: { id: openDup.id },
@@ -885,9 +891,10 @@ remediationRouter.post('/bulk-create', async (req: any, res) => {
           dryRun: false,
         } as any,
       });
-      // AG-001: stamp the canonical envelope on the freshly queued task.
+      // AG-001: stamp the canonical envelope on the freshly queued task. This one
+      // is bookkeeping - it is NOT delivered, so it records no attempt (AG-003).
       try {
-        const queued = await issueTaskCommand({ task, params, persistence: 'delivery' });
+        const queued = await issueTaskCommand({ task, params, persistence: 'delivery', recordAttempt: false });
         await stampTaskSignature(task.id, queued);
       } catch { /* the queued row keeps its seed stamp; dispatch re-signs */ }
       created.push({ id: task.id, findingId: fid, action, pkg: String(params.pkg || ''), targetVersion, cve, status: 'pending_approval' });
@@ -1062,7 +1069,7 @@ remediationRouter.post('/', async (req, res) => {
     // array the agent will verify. The dispatch-time envelope re-signs with a
     // reserved nonce attempt; this one is the queued intent.
     try {
-      const createdEnvelope = await issueTaskCommand({ task, params, persistence: 'delivery' });
+      const createdEnvelope = await issueTaskCommand({ task, params, persistence: 'delivery', recordAttempt: false });
       await stampTaskSignature(task.id, createdEnvelope);
       payloadHash = createdEnvelope.payloadHash;
       signature = createdEnvelope.signature;
@@ -2262,12 +2269,13 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
 remediationRouter.post('/:id/schedule', async (req, res) => dispatchTaskCore(req, res));
 
 remediationRouter.post('/:id/result', async (req, res) => {
-  const bodyErr = validateBody(req.body, { strings: ['stdout', 'preHash', 'postHash', 'attestationSig'], objects: ['managers'] });
+  const bodyErr = validateBody(req.body, { strings: ['stdout', 'preHash', 'postHash', 'attestationSig', 'nonce', 'kernelState'], objects: ['managers', 'resultProof'] });
   if (bodyErr) return res.status(400).json({ error: bodyErr, code: 'VALIDATION' });
   if (typeof req.body?.exitCode !== 'number' || !Number.isFinite(req.body.exitCode)) return res.status(400).json({ error: 'exitCode must be a finite number', code: 'VALIDATION' });
-  // Attestation shape: devices hold RSA certs (not Ed25519 keys), so an agent
-  // attestation can never be cryptographically verified here — accept only a
-  // well-formed server-style sig or empty, and record provenance explicitly below.
+  // AG-003: provenance is now a DEVICE-SIGNED PROOF over the canonical result
+  // bytes, bound to one command nonce. `attestationSig` survives only as a
+  // legacy shape check: a well-formed string is not evidence, and this route no
+  // longer records one as an attestation of anything.
   const rawSig: unknown = req.body?.attestationSig;
   const sentSig = typeof rawSig === 'string' ? rawSig : '';
   if (sentSig !== '' && !/^ed25519:[A-Za-z0-9_-]+$/.test(sentSig)) {
@@ -2290,7 +2298,13 @@ remediationRouter.post('/:id/result', async (req, res) => {
     // resolve them here (posture module owns the lifecycle update).
     try {
       const pm = await import('../posture/routes.js');
-      const handled = await pm.handlePostureCommandResult(req.params.id, req.body);
+      const handled = await pm.handlePostureCommandResult(req.params.id, req.body, {
+        deviceIdentity: String((req.headers['x-vmr-cert-fingerprint'] || '')).trim() !== '',
+      });
+      if (handled && typeof handled === 'object' && (handled as any).refused) {
+        const refusal = (handled as any).refused;
+        return res.status(refusal.status).json({ error: refusal.error, code: refusal.code });
+      }
       if (handled) {
         const rj: any = req.body || {};
         return res.json({ ok: true, kind: 'posture', exitCode: rj.exitCode });
@@ -2300,17 +2314,126 @@ remediationRouter.post('/:id/result', async (req, res) => {
   }
   const { task, where } = found;
   if (!(await assertTaskInTenant(task, req, res))) return;
-  markAlive(task.deviceId); // command result = liveness proof for the device
+  const { exitCode, stdout, preHash, postHash } = req.body;
+  // Correct preHash = sha256(JSON(preState)) — not action string (F05 fix)
+  const parsedRollback: any = parseJsonField(task.rollbackJson);
+  const parsedParams: any = parseJsonField(task.paramsJson);
+  const preState = parsedRollback?.preState || parsedParams || {};
+  const correctPreHash = 'sha256:' + crypto.createHash('sha256').update(JSON.stringify(preState)).digest('hex');
+  const finalPreHash = correctPreHash;
+  const finalPostHash = postHash || ('sha256:' + crypto.createHash('sha256').update(stdout ? String(stdout) : JSON.stringify({ exitCode })).digest('hex').slice(0, 32));
+  // wusa exit 3010 = installed + reboot required — a SUCCESS for OS patching
+  // (auto-rebooting fleet hosts is not the platform's call; operators reboot).
+  const rebootRequired = exitCode === 3010;
+  const claimsSuccess = exitCode === 0 || rebootRequired;
+
+  // --- AG-003: the device-signed result gate -------------------------------
+  //
+  // This runs BEFORE every guard, every write and every status transition - and
+  // that ordering is the whole point: a refused result must leave task, finding,
+  // evidence, breaker and device state exactly as they were, including the
+  // `lateResult` forensics a cancelled/terminal task would otherwise absorb
+  // straight from an unverified caller.
+  //
+  //   device identity (cert fingerprint)  -> a fresh, command-bound,
+  //                                         device-signed proof is REQUIRED for
+  //                                         a success; a failure may be
+  //                                         reported unsigned (it fixes nothing)
+  //   write-role operator JWT             -> recorded as operator-claimed, never
+  //                                         as device evidence (the platform
+  //                                         cannot verify what a human typed)
+  //
+  // Anything that fails here is preserved as a diagnostic audit event and never
+  // relabelled as verified evidence.
+  const deviceIdentity = String((req.headers['x-vmr-cert-fingerprint'] || '')).trim() !== '';
+  const proofBody: any = (req.body?.resultProof && typeof req.body.resultProof === 'object' && !Array.isArray(req.body.resultProof)) ? req.body.resultProof : null;
+  const refuse = async (status: number, code: string, message: string, detail: any = {}) => {
+    try { await audit('remediation.result_proof_rejected', task.id, { code, deviceId: task.deviceId, action: task.action, exitCode, ...detail }); } catch {}
+    return res.status(status).json({ error: message, code, status: task.status, task: serializeTask(task) });
+  };
+  const purgeParams = (parsedParams as any)?.purge === true || (parsedParams as any)?.kernelPinned === true;
+  // The kernel-purge rule, checked BEFORE the nonce is consumed: "I purged the
+  // kernel family" with an UNKNOWN running kernel is not a fact, and the running
+  // kernel's own packages are exactly what a purge must never take. It has to
+  // precede the store call so a refused purge does not burn the device's one
+  // shot at that delivery.
+  //
+  // The state it reads is the SIGNED one whenever a proof is present - and
+  // because the store then verifies the signature over exactly those bytes, a
+  // caller that forges a proof to slip past this check is refused one line later
+  // with no state transition at all.
+  const reportedKernelState = proofBody
+    ? String(proofBody.kernelState || '')
+    : (typeof req.body?.kernelState === 'string' ? req.body.kernelState : '');
+  let receipt: any = null;
+  let deviceProven = false;
+  if (purgeParams && claimsSuccess && !['not-running', 'running'].includes(reportedKernelState)) {
+    return refuse(409, 'KERNEL_STATE_UNVERIFIED', `Refusing a kernel-purge success: the device must report kernelState (${reportedKernelState || 'missing'}) so the running kernel can be proven not to be the purged family`, { kernelState: reportedKernelState || null });
+  }
+  if (deviceIdentity || proofBody) {
+    if (!proofBody) {
+      if (claimsSuccess) {
+        return refuse(401, 'RESULT_PROOF_REQUIRED', 'Device result claims success without a device-signed proof - the server never signs a result on a caller\'s behalf', { claimsSuccess: true });
+      }
+    } else {
+      const claimedNonce = typeof proofBody.nonce === 'string' ? proofBody.nonce : '';
+      const bodyNonce = typeof req.body?.nonce === 'string' ? req.body.nonce : '';
+      if (!claimedNonce) {
+        return refuse(400, 'RESULT_NONCE_REQUIRED', 'resultProof must name the command nonce it answers');
+      }
+      if (bodyNonce && bodyNonce !== claimedNonce) {
+        return refuse(400, 'RESULT_NONCE_MISMATCH', 'body nonce does not match the signed resultProof nonce');
+      }
+      try {
+        const accepted = await acceptCommandResult({
+          taskId: String(task.id),
+          deviceId: String(task.deviceId),
+          tenantId: task.tenantId ?? null,
+          action: String(task.action),
+          nonce: claimedNonce,
+          resultKind: String(proofBody.resultKind || (req.body?.resultKind === 'dry_run' ? 'dry_run' : 'execution')),
+          simulated: proofBody.simulated === true,
+          kernelState: proofBody.kernelState ?? null,
+          exitCode: Number(exitCode),
+          rawExitCode: proofBody.rawExitCode ?? null,
+          rebootRequired: proofBody.rebootRequired === true,
+          preHash: finalPreHash,
+          postHash: finalPostHash,
+          proof: proofBody,
+          attestation: 'device',
+          resultJson: { exitCode, stdout: String(stdout || '').slice(0, 2000), preHash: finalPreHash, postHash: finalPostHash },
+        }, {});
+        receipt = accepted.receipt;
+        deviceProven = true;
+        if (accepted.replay) {
+          // One nonce, one receipt: a replay returns the ORIGINAL receipt and
+          // performs no second state transition.
+          markAlive(task.deviceId);
+          try { await audit('remediation.result_replay', task.id, { deviceId: task.deviceId, receiptId: receipt?.id || null, exitCode }); } catch {}
+          return res.status(409).json({ error: 'This command delivery already carries a result receipt', code: 'RESULT_REPLAY', receiptId: receipt?.id || null, status: task.status, task: serializeTask(task) });
+        }
+      } catch (e: any) {
+        const code = String(e?.code || 'COMMAND_RESULT_PROOF_INVALID');
+        const status = Number(e?.status || 401);
+        return refuse(status, code, String(e?.message || 'result proof rejected'));
+      }
+    }
+  }
+  markAlive(task.deviceId); // a result that got this far is a real device check-in
   // Cancelled tasks never accept late results: work already on the host ran
   // out (no remote abort), but its outcome must not flip operator intent.
   // Keep the agent stdout for forensics, audit the attempt, answer 409.
   if (String((task as any)?.status) === 'cancelled') {
-    try {
-      const cur: any = parseJsonField((task as any)?.resultJson) || {};
-      const late = { exitCode: req.body?.exitCode, stdout: String(req.body?.stdout || '').slice(0, 2000), receivedAt: new Date().toISOString() };
-      await updateTask(task.id, where, { resultJson: { ...cur, lateResult: late } });
-    } catch {}
-    try { await audit('remediation.result_after_cancel', task.id, { exitCode: req.body?.exitCode }); } catch {}
+    // Forensics from an UNPROVEN device result are still unproven: only an
+    // operator post or a verified receipt may write into the task row.
+    if (!deviceIdentity || deviceProven) {
+      try {
+        const cur: any = parseJsonField((task as any)?.resultJson) || {};
+        const late = { exitCode: req.body?.exitCode, stdout: String(req.body?.stdout || '').slice(0, 2000), receivedAt: new Date().toISOString(), attested: deviceProven };
+        await updateTask(task.id, where, { resultJson: { ...cur, lateResult: late } });
+      } catch {}
+    }
+    try { await audit('remediation.result_after_cancel', task.id, { exitCode: req.body?.exitCode, attested: deviceProven }); } catch {}
     return res.status(409).json({ error: 'Task was cancelled — late result kept for forensics only, task stays cancelled', code: 'CANCELLED' });
   }
   // M1: every other terminal status is also final. A late/duplicate result
@@ -2320,52 +2443,31 @@ remediationRouter.post('/:id/result', async (req, res) => {
   // dispatched/executing/pending_approval) still accept the agent's result.
   const RESULT_TERMINAL = ['success', 'failed', 'verified', 'verified_fixed', 'rolled_back', 'rejected', 'verify_failed'];
   if (RESULT_TERMINAL.includes(String((task as any)?.status))) {
-    try {
-      const cur: any = parseJsonField((task as any)?.resultJson) || {};
-      const late = { exitCode: req.body?.exitCode, stdout: String(req.body?.stdout || '').slice(0, 2000), receivedAt: new Date().toISOString() };
-      await updateTask(task.id, where, { resultJson: { ...cur, lateResult: late } });
-    } catch {}
-    try { await audit('remediation.result_after_terminal', task.id, { exitCode: req.body?.exitCode, status: task.status }); } catch {}
+    if (!deviceIdentity || deviceProven) {
+      try {
+        const cur: any = parseJsonField((task as any)?.resultJson) || {};
+        const late = { exitCode: req.body?.exitCode, stdout: String(req.body?.stdout || '').slice(0, 2000), receivedAt: new Date().toISOString(), attested: deviceProven };
+        await updateTask(task.id, where, { resultJson: { ...cur, lateResult: late } });
+      } catch {}
+    }
+    try { await audit('remediation.result_after_terminal', task.id, { exitCode: req.body?.exitCode, status: task.status, attested: deviceProven }); } catch {}
     return res.status(409).json({ error: `Task already ${task.status} — late result kept for forensics only, status stays ${task.status}`, code: 'CONFLICT', status: task.status });
   }
-  const { exitCode, stdout, preHash, postHash, attestationSig } = req.body;
-  // Correct preHash = sha256(JSON(preState)) — not action string (F05 fix)
-  const parsedRollback: any = parseJsonField(task.rollbackJson);
-  const parsedParams: any = parseJsonField(task.paramsJson);
-  const preState = parsedRollback?.preState || parsedParams || {};
-  const correctPreHash = 'sha256:' + crypto.createHash('sha256').update(JSON.stringify(preState)).digest('hex');
-  const finalPreHash = correctPreHash;
-  const finalPostHash = postHash || ('sha256:' + crypto.createHash('sha256').update(stdout ? String(stdout) : JSON.stringify({ exitCode })).digest('hex').slice(0, 32));
-  // Provenance for honest UI display: 'agent' = agent-supplied sig (shape-checked
-  // only, NOT cryptographically verifiable — devices hold RSA certs);
-  // 'server' = server-signed fallback over the hash pair (same Ed25519 command
-  // key, verifiable via the server pubkey); 'none' = failed result with no agent
-  // sig (nothing to certify), or server signing unavailable.
-  let attestation: string;
-  let finalSig: any;
-  if (sentSig !== '') {
-    attestation = 'agent';
-    finalSig = sentSig;
-  } else if (exitCode === 0) {
-    // Server-signed fallback (report/evidence.ts signEvidencePair): the agent
-    // reported no signature, so the server signs the hash pair itself instead
-    // of storing a bare unverifiable claim.
-    try {
-      const { signEvidencePair } = await import('../report/evidence.js');
-      finalSig = signEvidencePair(finalPreHash, finalPostHash);
-      attestation = finalSig && finalSig !== 'unsigned' ? 'server' : 'none';
-    } catch {
-      finalSig = 'unsigned';
-      attestation = 'none';
-    }
-  } else {
-    attestation = 'none';
-    finalSig = attestationSig;
+  // Provenance is now honest by construction: a receipt means a verified DEVICE
+  // signature exists; an operator post says so; anything else certifies nothing.
+  // The old server-signed fallback (signEvidencePair over the hash pair) is gone:
+  // the server signing a caller's success is the exact hole AG-003 closes.
+  const attestation = deviceProven ? 'device' : (deviceIdentity ? 'none' : 'operator-claimed');
+  const finalSig = deviceProven ? String(proofBody?.signature || '') : '';
+  const resultJson: any = {
+    exitCode, stdout, preHash: finalPreHash, postHash: finalPostHash, attestationSig: finalSig, attestation,
+    receivedAt: new Date().toISOString(),
+  };
+  if (receipt) {
+    resultJson.resultReceiptId = receipt.id || null;
+    resultJson.proofVerifiedAt = receipt.verifiedAt ? new Date(receipt.verifiedAt).toISOString() : null;
   }
-  const resultJson: any = { exitCode, stdout, preHash: finalPreHash, postHash: finalPostHash, attestationSig: finalSig, attestation, receivedAt: new Date().toISOString() };
-  // wusa exit 3010 = installed + reboot required — a SUCCESS for OS patching
-  // (auto-rebooting fleet hosts is not the platform's call; operators reboot).
-  const rebootRequired = exitCode === 3010;
+
   // Server-side tool-missing guard (belt-and-braces with the agent wrapper):
   // an exit-0 result whose stdout proves the package manager never ran
   // ("winget not recognized", "command not found", "No such file or
@@ -2547,7 +2649,23 @@ remediationRouter.post('/:id/result', async (req, res) => {
   // uninstall_agent confirmed: the agent self-uninstalled — remove the device row now
   // (Prisma cascade drops agent/software/findings/scans/tasks). A failed uninstall
   // leaves the device in place so the operator can retry or force-delete.
-  if (task.action === 'uninstall_agent' && status === 'success') {
+  //
+  // AG-003: the deletion is gated on a VERIFIED DEVICE PROOF. An unsigned result
+  // (or an operator-claimed one) must never be able to remove a device row from
+  // the platform: uninstall is irreversible, and a forged "I uninstalled myself"
+  // is exactly the claim a receipt exists to rule out. Unverified → audited, kept.
+  if (task.action === 'uninstall_agent' && status === 'success' && !deviceProven) {
+    try {
+      await audit('remediation.uninstall_not_verified', task.id, {
+        deviceId: task.deviceId,
+        exitCode,
+        attestation,
+        reason: 'uninstall result carries no verified device proof - the device row was kept',
+      });
+    } catch {}
+    return res.json({ task: updated, uninstallVerified: false });
+  }
+  if (task.action === 'uninstall_agent' && status === 'success' && deviceProven) {
     try {
       const auditMod: any = await import('../audit/routes.js');
       const auditDevice = (afterJson: any) => auditMod.appendAudit({ action: 'device.deleted', targetType: 'device', targetId: task.deviceId, afterJson }).catch(() => {});
@@ -2787,7 +2905,9 @@ remediationRouter.post('/:id/retry', async (req, res) => {
     // AG-001: a retry is a NEW task with its own canonical envelope (and its own
     // nonce at dispatch). The failed attempt's signature is never carried over.
     try {
-      const retryEnvelope = await issueTaskCommand({ task: clone, params, persistence: 'delivery', dryRun: retryDryRun });
+      // Bookkeeping stamp on a still-pending clone: it is not delivered, so it
+      // records no attempt (AG-003) - the clone's dispatch mints the real one.
+      const retryEnvelope = await issueTaskCommand({ task: clone, params, persistence: 'delivery', recordAttempt: false, dryRun: retryDryRun });
       await stampTaskSignature(clone.id, retryEnvelope);
       mapped.payloadHash = retryEnvelope.payloadHash;
       mapped.signature = retryEnvelope.signature;

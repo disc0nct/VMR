@@ -352,6 +352,12 @@ describe("P0 provider foundation", () => {
     expect(persistedProjection.signature).toBe(signature);
     expect((await foundationDb!.remediationTask.findUnique({ where: { id: taskId } }))?.status).toBe("dispatched");
 
+    // AG-003 (P0 Task 4) replaced the 501 proof-pending stub with the real
+    // gate. A result now needs a DEVICE-SIGNED proof, so the F0 fixture - which
+    // has a public key that is not a key at all and a signature that is not a
+    // signature - is refused for exactly that reason. The important part of the
+    // original assertion is unchanged and still asserted below: a refused result
+    // leaves the attempt, the receipt table and the task exactly as they were.
     await expect((acceptCommandResult as any)({
       taskId,
       deviceId,
@@ -370,12 +376,15 @@ describe("P0 provider foundation", () => {
       preHash: "d".repeat(64),
       postHash: "e".repeat(64),
       attestation: "device",
-      signature: "ed25519:device-proof",
-      verified: true,
-      proofVerified: true,
+      proof: { signature: "ed25519:device-proof" },
       completedAt: new Date(now.getTime() + 1_000),
       resultJson: { stdout: "ok" },
-    }, { db: foundationDb!, now: new Date(now.getTime() + 1_000) })).rejects.toMatchObject({ code: "COMMAND_RESULT_PROOF_PENDING" });
+    }, { db: foundationDb!, now: new Date(now.getTime() + 1_000) })).rejects.toMatchObject({ code: "COMMAND_RESULT_PROOF_INVALID" });
+    // A result with no proof at all is refused too - the server never signs one.
+    await expect((acceptCommandResult as any)({
+      taskId, deviceId, tenantId, action: "pkg_update", nonce: first.nonce,
+      resultKind: "execution", exitCode: 0,
+    }, { db: foundationDb!, now: new Date(now.getTime() + 1_000) })).rejects.toMatchObject({ code: "COMMAND_RESULT_PROOF_INVALID" });
     expect((await foundationDb!.commandNonce.findUnique({ where: { id: first.id } }))?.state).toBe("ready");
     expect(await foundationDb!.commandResultReceipt.count({ where: { nonceHash: first.nonceHash } })).toBe(0);
     expect((await foundationDb!.remediationTask.findUnique({ where: { id: taskId } }))?.status).toBe("dispatched");

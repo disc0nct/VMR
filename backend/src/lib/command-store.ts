@@ -1,5 +1,7 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { prisma as defaultPrisma } from "./prisma.js";
+import { isSqliteUrl } from "./db.js";
+import { normalizeResultProofBody, verifyEnrollmentResultKeyProof, verifyResultProof } from "./result-proof.js";
 import {
   canonicalEnvelopeText,
   signCommandEnvelope,
@@ -118,8 +120,13 @@ export interface AcceptCommandResultInput {
   stderrHash?: string | null;
   preHash?: string | null;
   postHash?: string | null;
-  attestation: string;
-  signature: string;
+  /**
+   * The device-signed result proof (lib/result-proof.ts). Required: this store
+   * never signs a result itself, so there is no path to a receipt without one.
+   */
+  proof: unknown;
+  /** Callers may override the recorded provenance; it is never derived here. */
+  attestation?: string;
   completedAt?: Date;
   receivedAt?: Date;
   resultJson?: unknown;
@@ -131,6 +138,8 @@ export interface AcceptCommandResultOutput {
   receipt: any;
   nonce: any;
   task: any;
+  /** The device's result key fingerprint, for honest provenance in resultJson. */
+  resultKeyFingerprint: string | null;
 }
 
 export type CommandStoreErrorCode =
@@ -141,7 +150,9 @@ export type CommandStoreErrorCode =
   | "COMMAND_RESERVATION_EXPIRED"
   | "COMMAND_TASK_CONFLICT"
   | "COMMAND_RESULT_INVALID"
-  | "COMMAND_RESULT_PROOF_PENDING"
+  | "COMMAND_RESULT_PROOF_INVALID"
+  | "COMMAND_RESULT_UNKNOWN_NONCE"
+  | "COMMAND_RESULT_CONSUMED"
   | "COMMAND_RESULT_REPLAY"
   | "COMMAND_RESULT_CONFLICT";
 
@@ -529,16 +540,163 @@ export async function commitSignedEnvelope(input: CommitSignedEnvelopeInput, opt
   });
 }
 
-/** Result persistence is intentionally closed until Task 4 verifies a device proof. */
+/**
+ * AG-003: accept a device result exactly once, and only with a device-signed,
+ * command-bound proof.
+ *
+ * The nonce row IS the authority, not the task's current attempt. A heartbeat
+ * re-delivery of an already-dispatched task mints a FRESH nonce and re-signs
+ * the same taskId, so "the newest attempt" would strand a legitimate result
+ * whose delivery was superseded. Resolution is therefore by sha256(nonce):
+ *
+ *   1. resolve the row by nonce hash - an unknown nonce is refused, never
+ *      inferred from the task row;
+ *   2. require it unconsumed and unexpired, with taskId/deviceId/tenantId/action
+ *      equal to what the result claims;
+ *   3. verify the Ed25519 proof over the canonical result bytes with the stored
+ *      DeviceResultKey public half for that device (active, not revoked);
+ *   4. in ONE transaction insert the unique CommandResultReceipt and set
+ *      consumedAt.
+ *
+ * A replay of the same nonce returns the ORIGINAL receipt with 409 and performs
+ * no second state transition: each nonce is consumable exactly once.
+ */
 export async function acceptCommandResult(input: AcceptCommandResultInput, options: CommandStoreOptions = {}): Promise<AcceptCommandResultOutput> {
-  requiredString(input.taskId, "taskId");
-  requiredString(input.deviceId, "deviceId");
-  requiredString(input.action, "action");
-  requiredString(input.nonce, "nonce");
-  requiredString(input.resultKind, "resultKind");
-  requiredString(input.attestation, "attestation");
-  requiredString(input.signature, "signature");
-  throw new CommandStoreError("COMMAND_RESULT_PROOF_PENDING", "cryptographic result proof verification is not available before Task 4", 501);
+  const taskId = requiredString(input.taskId, "taskId");
+  const deviceId = requiredString(input.deviceId, "deviceId");
+  const action = requiredString(input.action, "action");
+  const nonce = requiredString(input.nonce, "nonce");
+  const resultKind = requiredString(input.resultKind, "resultKind");
+  if (input.proof === undefined || input.proof === null || typeof input.proof !== "object") {
+    fail("COMMAND_RESULT_PROOF_INVALID", "a device-signed result proof is required; the server never signs a result itself", 401);
+  }
+  const exitCode = input.exitCode;
+  if (typeof exitCode !== "number" || !Number.isSafeInteger(exitCode)) fail("COMMAND_RESULT_INVALID", "exitCode must be a safe integer", 400);
+  const now = validNow(input.now || (options as any).now);
+  const db = databaseFor(options);
+  const nonceHash = hashCommandNonce(nonce);
+  const receivedAt = input.receivedAt instanceof Date && Number.isFinite(input.receivedAt.getTime())
+    ? new Date(input.receivedAt.getTime())
+    : now;
+  const resultJson = input.resultJson === undefined ? null : (isSqliteUrl() ? JSON.stringify(input.resultJson) : input.resultJson);
+
+  // Steps 1-3 read; step 4 is the only write, and it is a single transaction.
+  const attempt = await db.commandNonce.findUnique({ where: { nonceHash } });
+  if (!attempt) fail("COMMAND_RESULT_UNKNOWN_NONCE", "command nonce is unknown to the store", 409);
+  // A replay is answered with the ORIGINAL receipt, not with a bare refusal: the
+  // device learns its result was already recorded, and no second transition
+  // happens. The unique receipt row is the boundary, so it is consulted first.
+  const existingReceipt = await db.commandResultReceipt.findUnique({ where: { nonceHash } });
+  if (existingReceipt || attempt.consumedAt) {
+    if (!existingReceipt) fail("COMMAND_RESULT_CONSUMED", "command nonce already carries a result receipt", 409);
+    return {
+      replay: true,
+      receipt: existingReceipt,
+      nonce: attempt,
+      task: await db.remediationTask.findUnique({ where: { id: String(attempt.taskId) } }).catch(() => null),
+      resultKeyFingerprint: String((await findDeviceResultKey({ deviceId }, options))?.fingerprint || "") || null,
+    };
+  }
+  if (attempt.state === "expired" || new Date(attempt.expiresAt).getTime() <= now.getTime()) {
+    fail("COMMAND_RESERVATION_EXPIRED", "command nonce has expired", 409);
+  }
+  if (attempt.state !== "ready") fail("COMMAND_RESERVATION_INVALID", `command nonce is ${attempt.state}, not ready`, 409);
+  // The caller's claimed identity must be the ATTEMPT's identity. The tenant is
+  // checked separately below (it is nullable, so it is not part of rowMatches).
+  if (String(attempt.taskId) !== taskId || String(attempt.deviceId) !== deviceId || String(attempt.action) !== action) {
+    fail("COMMAND_RESULT_CONFLICT", "result identity does not match the command attempt", 409);
+  }
+  const tenantId = attempt.tenantId === undefined || attempt.tenantId === null ? null : String(attempt.tenantId);
+  if (input.tenantId !== undefined && input.tenantId !== null && String(input.tenantId) !== tenantId) {
+    fail("COMMAND_RESULT_CONFLICT", "result tenant does not match the command attempt", 409);
+  }
+  const resultKey = await findDeviceResultKey({ deviceId }, options);
+  if (!resultKey || !resultKey.publicKeyB64) {
+    fail("COMMAND_RESULT_PROOF_INVALID", "device has no enrolled result key", 401);
+  }
+  let binding: { taskId: string; deviceId: string; tenantId: string | null; action: string; nonce: string };
+  let completedAtIso: string;
+  try {
+    const body = normalizeResultProofBody(input.proof, nonce);
+    // The attempt was dry run IFF the ENVELOPE's signed dryRun said so. A
+    // simulation can therefore never be laundered into a recorded execution
+    // (or the reverse) by a device that signs freely.
+    const attemptWasDryRun = Boolean(attempt.dryRun);
+    const proofIsDryRun = body.resultKind === "dry_run" && body.simulated === true;
+    if (attemptWasDryRun !== proofIsDryRun) {
+      fail("COMMAND_RESULT_CONFLICT", `result kind ${body.resultKind}/${body.simulated ? "simulated" : "executed"} does not match the signed ${attemptWasDryRun ? "dry run" : "real command"}`, 409);
+    }
+    completedAtIso = body.completedAt;
+    // The binding is built from the ATTEMPT ROW, never from the proof: the
+    // device's claimed task/device/tenant/action are what gets compared against
+    // it, and building it from the proof would make that comparison a tautology.
+    binding = { taskId: String(attempt.taskId), deviceId: String(attempt.deviceId), tenantId, action: String(attempt.action), nonce };
+  } catch (error) {
+    if (error instanceof CommandStoreError) throw error;
+    fail("COMMAND_RESULT_PROOF_INVALID", `result proof is malformed: ${(error as any)?.message || error}`, 401);
+  }
+  if (!verifyResultProof(input.proof, binding, String(resultKey.publicKeyB64))) {
+    fail("COMMAND_RESULT_PROOF_INVALID", "result proof is not a valid device signature for this command attempt", 401);
+  }
+
+  const receiptData = {
+    nonceHash,
+    taskId: String(attempt.taskId),
+    deviceId: String(attempt.deviceId),
+    tenantId,
+    action: String(attempt.action),
+    resultKind,
+    simulated: Boolean(input.simulated),
+    kernelState: input.kernelState === undefined || input.kernelState === null ? null : String(input.kernelState),
+    exitCode,
+    rawExitCode: input.rawExitCode === undefined || input.rawExitCode === null ? null : Number(input.rawExitCode),
+    rebootRequired: Boolean(input.rebootRequired),
+    stdoutHash: input.stdoutHash ?? null,
+    stderrHash: input.stderrHash ?? null,
+    preHash: input.preHash ?? null,
+    postHash: input.postHash ?? null,
+    attestation: String(input.attestation || "device"),
+    signature: String((input.proof as any).signature || ""),
+    completedAt: new Date(completedAtIso),
+    receivedAt,
+    verifiedAt: now,
+    resultJson,
+  };
+
+  let receipt: any = null;
+  let replay = false;
+  try {
+    receipt = await transaction(db, async (tx) => {
+      const existing = await tx.commandResultReceipt.findUnique({ where: { nonceHash } });
+      if (existing) {
+        replay = true;
+        return existing;
+      }
+      const created = await tx.commandResultReceipt.create({ data: receiptData });
+      const claim = await tx.commandNonce.updateMany({
+        where: { id: attempt.id, nonceHash, consumedAt: null },
+        data: { consumedAt: now, state: "consumed" },
+      });
+      if (claim.count !== 1) {
+        // A concurrent acceptance won the nonce. The unique receipt index is
+        // the real boundary: if its insert threw we never got here, so the row
+        // we just inserted IS the single receipt and the consume CAS is a
+        // bookkeeping update on the same attempt.
+        return created;
+      }
+      return created;
+    });
+  } catch (error) {
+    if (isAllocationRace(error)) {
+      const existing = await db.commandResultReceipt.findUnique({ where: { nonceHash } });
+      if (existing) {
+        fail("COMMAND_RESULT_REPLAY", "command nonce already carries a result receipt", 409);
+      }
+    }
+    throw error;
+  }
+  const task = await db.remediationTask.findUnique({ where: { id: String(attempt.taskId) } }).catch(() => null);
+  return { replay, receipt, nonce: await db.commandNonce.findUnique({ where: { id: attempt.id } }).catch(() => attempt), task, resultKeyFingerprint: String(resultKey.fingerprint || "") || null };
 }
 
 /** Return only an active public result key; private key material has no column. */
@@ -546,6 +704,49 @@ export async function findDeviceResultKey(input: { deviceId: string; keyId?: str
   const deviceId = requiredString(input.deviceId, "deviceId");
   const db = databaseFor(options);
   return db.deviceResultKey.findFirst({ where: { deviceId, keyId: input.keyId, revokedAt: null } });
+}
+
+/**
+ * Register a device's RESULT key at enrollment.
+ *
+ * The device generated the pair locally; the server only ever sees the public
+ * half plus a proof of possession over the challenge it issued. `DeviceResultKey`
+ * has no private column, so there is no code path by which a result private key
+ * could be persisted here - and the enrollment RESPONSE never carries one either.
+ *
+ * The device's single key row is replaced in place (one row per device by
+ * schema): a re-enrollment rotates the key and stamps `rotatedAt`, and the old
+ * public half stops verifying immediately because the row is what every later
+ * proof is checked against.
+ */
+export async function registerDeviceResultKey(
+  input: {
+    deviceId: string;
+    tenantId: string | null;
+    challenge: string;
+    resultKeyId: string;
+    resultPublicKeyB64: string;
+    resultKeyProof: string;
+  },
+  options: CommandStoreOptions = {},
+): Promise<{ keyId: string; publicKeyB64: string; fingerprint: string; proofAlgorithm: string; proof: string }> {
+  const deviceId = requiredString(input.deviceId, "deviceId");
+  const challenge = requiredString(input.challenge, "challenge");
+  const verified = verifyEnrollmentResultKeyProof({
+    challenge,
+    deviceId,
+    tenantId: input.tenantId ?? null,
+    resultKeyId: input.resultKeyId,
+    resultPublicKeyB64: input.resultPublicKeyB64,
+    resultKeyProof: input.resultKeyProof,
+  });
+  const db = databaseFor(options);
+  const now = new Date();
+  return db.deviceResultKey.upsert({
+    where: { deviceId },
+    update: { ...verified, rotatedAt: now, revokedAt: null },
+    create: { deviceId, ...verified },
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -589,6 +790,20 @@ export interface IssueCommandEnvelopeInput {
   dryRunEvidenceJson?: string;
   /** Skip the task claim (used when the row is already `dispatched`). */
   claimTask?: boolean;
+  /**
+   * `delivery` only: record the attempt row (default) or not.
+   *
+   * A recorded attempt is what makes that delivery's result PROVABLE - the
+   * result path resolves the nonce the device answers with. So it must be
+   * recorded for every envelope that actually reaches a device.
+   *
+   * `false` is for the bookkeeping envelope a producer signs only to stamp a
+   * canonical payloadHash/signature on a still-pending row (create, bulk
+   * create, coalesced target raise, retry). Nobody receives those, and a
+   * phantom unexpired attempt would occupy the delivery slot and make the real
+   * dispatch of the very same task fail with COMMAND_ATTEMPT_ACTIVE.
+   */
+  recordAttempt?: boolean;
 }
 
 export interface IssuedCommandEnvelope {
@@ -634,14 +849,22 @@ export async function issueCommandEnvelope(
 
   if (input.persistence === "delivery") {
     // Fresh nonce per delivery: never reuse a value that could already have
-    // travelled to an agent.
+    // travelled to an agent. The attempt row IS recorded, even though nothing is
+    // claimed or reserved: a result may only be accepted against a nonce the
+    // store knows (AG-003), and a delivery - a heartbeat re-delivery, a scan, a
+    // posture command, a self-update - is exactly as result-bearing as a
+    // task-attempt dispatch. The projection stays non-dispatchable; only the
+    // nonce binding and its one-time receipt exist.
     const envelope = envelopeValue(() => signCommandEnvelope({
       ...body,
       nonce: freshNonce(),
       issuedAt: now.toISOString(),
       expiresAt: expiresAt.toISOString(),
     }));
-    return { envelope, receipt: null, reservation: null };
+    const attempt = input.recordAttempt === false
+      ? null
+      : await recordDeliveryAttempt({ taskId, deviceId, tenantId, action, dryRun: Boolean(input.dryRun), envelope, now, expiresAt }, options);
+    return { envelope, receipt: null, reservation: attempt };
   }
 
   const reservation = await beginCommandAttempt({
@@ -689,6 +912,61 @@ export async function issueCommandEnvelope(
     receipt = null;
   }
   return { envelope, receipt, reservation };
+}
+
+/**
+ * Record a DELIVERY attempt: one append-only row per envelope that went on the
+ * wire, with the same shape (and the same redacted, non-dispatchable
+ * projection) a reserved attempt gets. No task claim, no reservation gate: a
+ * re-delivery is a legitimate repeat, and the per-(task, device, action) attempt
+ * counter plus the unique nonce hash are what keep rows distinct.
+ */
+async function recordDeliveryAttempt(
+  input: { taskId: string; deviceId: string; tenantId: string | null; action: string; dryRun: boolean; envelope: CommandEnvelopeV1; now: Date; expiresAt: Date },
+  options: CommandStoreOptions,
+): Promise<any> {
+  const db = databaseFor(options);
+  const envelope = input.envelope as unknown as Record<string, any>;
+  const nonce = String(envelope.nonce);
+  const nonceHash = hashCommandNonce(nonce);
+  const wireEnvelopeJson = canonicalWireEnvelopeJson(envelope, String(envelope.signature), String(envelope.payloadHash));
+  const persistedEnvelopeJson = canonicalPersistedEnvelopeJson(wireEnvelopeJson, nonceHash);
+  if (persistedEnvelopeJson.includes(nonce)) fail("COMMAND_INPUT_INVALID", "persisted envelope must not contain the plaintext wire nonce", 400);
+  const envelopeHash = createHash("sha256").update(wireEnvelopeJson, "utf8").digest("hex");
+  for (let attemptNumber = 0; attemptNumber < 4; attemptNumber += 1) {
+    try {
+      return await transaction(db, async (tx) => {
+        const prior = await tx.commandNonce.aggregate({
+          where: { taskId: input.taskId, deviceId: input.deviceId, action: input.action },
+          _max: { attempt: true },
+        });
+        const row = await tx.commandNonce.create({
+          data: {
+            taskId: input.taskId,
+            deviceId: input.deviceId,
+            tenantId: input.tenantId,
+            action: input.action,
+            nonceHash,
+            envelopeHash,
+            envelopeJson: persistedEnvelopeJson,
+            dryRun: Boolean(input.dryRun),
+            attempt: Number(prior?._max?.attempt || 0) + 1,
+            state: "ready",
+            claimToken: randomUUID(),
+            issuedAt: input.now,
+            expiresAt: input.expiresAt,
+            envelopePersistedAt: input.now,
+            createdAt: input.now,
+          },
+        });
+        return { ...row, nonce };
+      });
+    } catch (error) {
+      if (!isAllocationRace(error) || attemptNumber === 3) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 5 * (attemptNumber + 1)));
+    }
+  }
+  throw new CommandStoreError("COMMAND_ATTEMPT_ACTIVE", "unable to record a delivery attempt", 409);
 }
 
 /**

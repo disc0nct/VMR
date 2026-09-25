@@ -53,6 +53,8 @@ import forge from 'node-forge';
 import { getEnrollSecret } from '../../lib/vault.js';
 import { isMtlsEnabled } from '../../lib/mtls.js';
 import { issueDeviceCert, getOrCreateCa, serverPublicKeyB64, serverKeyId, serverKeyFingerprint } from '../../lib/pki.js';
+import { registerDeviceResultKey } from '../../lib/command-store.js';
+import { enrollmentResultKeyChallenge, rotationResultKeyChallenge, verifyEnrollmentResultKeyProof } from '../../lib/result-proof.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { getIpKey } from '../../middleware/rateLimit.js';
 import { getEnrollLimiter } from '../auth/routes.js';
@@ -84,12 +86,16 @@ async function estIpGuard(req: any, res: any, next: any) {
 }
 
 /** Same token contract as /enroll: HS256 enroll secret, scope=enroll. */
-function verifyEnrollToken(token: string): { tenantId: string; role?: string } {
+function verifyEnrollToken(token: string): { tenantId: string; role?: string; challenge: string | null } {
   const payload: any = jwt.verify(token, getEnrollSecret(), { algorithms: ['HS256'] });
   if (payload.scope !== 'enroll') throw Object.assign(new Error('Invalid enroll token scope'), { status: 401 });
   return {
     tenantId: payload.tenantId || 't_default',
     ...(typeof payload.role === 'string' && payload.role ? { role: payload.role } : {}),
+    // AG-003: the token's jti is the challenge a device proves its result key
+    // against. Carried here (not re-derived later) so both EST paths read the
+    // same verified value.
+    challenge: enrollmentResultKeyChallenge(payload),
   };
 }
 
@@ -273,6 +279,64 @@ export function enrollmentTrustFields(): { serverPublicKey: string; serverKeyId:
 }
 
 /**
+ * AG-003: the shared result-key step of BOTH EST routes.
+ *
+ * A device may register (or rotate) its result key on the EST path exactly as it
+ * does on /enroll: it generated the pair locally, it sends only the public half
+ * plus a proof of possession over the challenge, and the reply echoes the public
+ * fingerprint - never a private key. A device that registers no result key still
+ * enrolls: it simply cannot claim a successful result, which is the fail-closed
+ * direction.
+ *
+ * The challenge is the credential's own value: the enroll token's `jti` for the
+ * token path, the currently-pinned cert fingerprint for the cert path. Both are
+ * values the device already holds and both rotate with the credential, so a
+ * captured request cannot be replayed later.
+ *
+ * Returns the public material to echo, or null when the device offered no key.
+ * Throws {status:400, code:'RESULT_KEY_PROOF_INVALID'} on a bad proof.
+ */
+export async function estResultKeyFields(body: any, deviceId: string, tenantId: string | null, challenge: string | null):
+  Promise<{ resultKeyId: string; resultKeyFingerprint: string } | null> {
+  const keyId = typeof body?.resultKeyId === 'string' ? body.resultKeyId : '';
+  const publicKeyB64 = typeof body?.resultPublicKeyB64 === 'string' ? body.resultPublicKeyB64 : '';
+  const proof = typeof body?.resultKeyProof === 'string' ? body.resultKeyProof : '';
+  if (!keyId && !publicKeyB64 && !proof) return null;
+  if (!challenge) {
+    throw Object.assign(new Error('Enrollment credential carries no result-key challenge - mint a fresh enroll token'), {
+      status: 400,
+      code: 'RESULT_KEY_CHALLENGE_MISSING',
+    });
+  }
+  let verified: { keyId: string; fingerprint: string };
+  try {
+    verified = verifyEnrollmentResultKeyProof({ challenge, deviceId, tenantId, resultKeyId: keyId, resultPublicKeyB64: publicKeyB64, resultKeyProof: proof });
+  } catch (e: any) {
+    throw Object.assign(new Error(String(e?.message || 'result key proof rejected')), {
+      status: 400,
+      // One stable API code for every proof failure on this path: the route's
+      // own codes, not the verifier's internal vocabulary.
+      code: 'RESULT_KEY_PROOF_INVALID',
+    });
+  }
+  // Rotating a cert REPLACES the bound public half, so the previous key stops
+  // verifying from this point on - which is the point of a rotation. A
+  // persistence failure is a 503, never a 200 for a device whose results the
+  // platform would then be unable to verify.
+  try {
+    await registerDeviceResultKey({ deviceId, tenantId, challenge, resultKeyId: keyId, resultPublicKeyB64: publicKeyB64, resultKeyProof: proof });
+  } catch (e: any) {
+    throw Object.assign(new Error('Result key could not be stored - retry shortly'), { status: 503, code: 'DB_UNAVAILABLE', cause: String(e?.message || e) });
+  }
+  return { resultKeyId: verified.keyId, resultKeyFingerprint: verified.fingerprint };
+}
+
+/** The cert-credentialed challenge: the device's own currently-pinned fingerprint. */
+export function estRotationResultKeyChallenge(certFingerprint: unknown): string | null {
+  return rotationResultKeyChallenge(certFingerprint);
+}
+
+/**
  * Shared issuance tail (both EST routes): sign the validated CSR (1y device
  * cert), rotate the device row's certFingerprint + agent certExpiry in place
  * (no new columns), and emit the issuance audit event.
@@ -360,10 +424,12 @@ estRouter.post('/simpleenroll', estIpGuard, async (req: any, res: any) => {
     if (!token) return res.status(401).json({ error: 'Invalid or expired enrollToken', code: 'EST_UNAUTHORIZED' });
     let tokenTenant = 't_default';
     let tokenRole = '';
+    let tokenChallenge: string | null = null;
     try {
       const verified = verifyEnrollToken(token);
       tokenTenant = verified.tenantId;
       tokenRole = verified.role || '';
+      tokenChallenge = verified.challenge;
     } catch {
       return res.status(401).json({ error: 'Invalid or expired enrollToken', code: 'EST_UNAUTHORIZED' });
     }
@@ -404,6 +470,12 @@ estRouter.post('/simpleenroll', estIpGuard, async (req: any, res: any) => {
       }
     }
     // Issue the 1y device cert from the operator CA (same issuer as /enroll).
+    let resultKey: { resultKeyId: string; resultKeyFingerprint: string } | null = null;
+    try {
+      resultKey = await estResultKeyFields(body, deviceId, dev.tenantId || tokenTenant, tokenChallenge);
+    } catch (e: any) {
+      return res.status(e?.status || 400).json({ error: e?.message || 'result key rejected', code: e?.code || 'RESULT_KEY_PROOF_INVALID' });
+    }
     let issued: ReturnType<typeof issueDeviceCert>;
     try {
       issued = await issueAndRotateDeviceCert({
@@ -425,6 +497,8 @@ estRouter.post('/simpleenroll', estIpGuard, async (req: any, res: any) => {
       expiresAt: issued.expiresAt.toISOString(),
       tenantId: dev.tenantId,
       ...enrollmentTrustFields(),
+      // AG-003: public half only - never a result private key.
+      ...(resultKey || {}),
     });
   } catch (e: any) {
     // Never crash on malformed input — worst case is a 400.
@@ -467,12 +541,14 @@ estRouter.post('/simplereenroll', estIpGuard, async (req: any, res: any) => {
     if (!dev) return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
     let tokenTenant = 't_default';
     let tokenRole = '';
+    let tokenChallenge: string | null = null;
     let credential: 'token' | 'cert' = 'token';
     if (token) {
       try {
         const verified = verifyEnrollToken(token);
         tokenTenant = verified.tenantId;
         tokenRole = verified.role || '';
+        tokenChallenge = verified.challenge;
       } catch {
         return res.status(401).json({ error: 'Invalid or expired enrollToken', code: 'EST_UNAUTHORIZED' });
       }
@@ -513,6 +589,16 @@ estRouter.post('/simplereenroll', estIpGuard, async (req: any, res: any) => {
         }
       }
     }
+    // AG-003: the same result-key step regular enrollment performs. The
+    // challenge is the credential's own value - the token jti on the token path,
+    // the pinned cert fingerprint on the cert path.
+    const resultKeyChallenge = tokenChallenge || (credential === 'cert' ? estRotationResultKeyChallenge(dev.certFingerprint) : null);
+    let resultKey: { resultKeyId: string; resultKeyFingerprint: string } | null = null;
+    try {
+      resultKey = await estResultKeyFields(body, deviceId, dev.tenantId || tokenTenant, resultKeyChallenge);
+    } catch (e: any) {
+      return res.status(e?.status || 400).json({ error: e?.message || 'result key rejected', code: e?.code || 'RESULT_KEY_PROOF_INVALID' });
+    }
     // Issue the fresh 1y device cert and rotate fingerprint+expiry in place.
     let issued: ReturnType<typeof issueDeviceCert>;
     try {
@@ -535,6 +621,8 @@ estRouter.post('/simplereenroll', estIpGuard, async (req: any, res: any) => {
       expiresAt: issued.expiresAt.toISOString(),
       tenantId: dev.tenantId,
       ...enrollmentTrustFields(),
+      // AG-003: public half only - never a result private key.
+      ...(resultKey || {}),
     });
   } catch (e: any) {
     // Never crash on malformed input — worst case is a 400.

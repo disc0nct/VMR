@@ -422,37 +422,100 @@ func doEstEnroll(cfg Config, deviceID, enrollToken string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	// Persist key (if fresh) + cert + rotated pin. Garbage was already
-	// rejected by parseEstEnrollResponse/persistDeviceCert above, so a bad
-	// reply can never clobber a working pair. Shared by enroll (token
-	// credential) and renew (cert credential).
-	if err := persistIssuedPair(cfg.DataDir, key, reused, issued); err != nil {
+	// Persist key (if fresh) + cert + rotated pin + result key, as ONE atomic
+	// identity set. Garbage was already rejected by
+	// parseEstEnrollResponse/persistDeviceCert above, so a bad reply can never
+	// clobber a working pair. Shared by enroll (token credential) and renew
+	// (cert credential).
+	resultPrivate, resultPublic, resultReused, resultErr := loadResultIdentity(cfg.DataDir)
+	resultFiles := map[string][]byte{}
+	if resultErr == nil && resultReused {
+		resultFiles = resultIdentityFiles(resultPrivate, resultPublic)
+	}
+	if err := persistIssuedPair(cfg.DataDir, key, reused, issued, resultFiles); err != nil {
 		return "", err
 	}
+	// EST is not a second key-distribution channel: the same proof-of-possession
+	// handshake a first enrollment uses, against a fresh device-bound challenge.
+	ensureResultKeyRegistered(cfg, id)
 	return strings.TrimSpace(issued.CertFingerprint), nil
 }
 
 // persistIssuedPair stores a freshly issued device identity next to the
 // enrolled identity: the device key (ONLY when freshly minted — a reused
 // enrolled key is already on disk and must never be rewritten), the device
-// cert + CA chain, and the rotated fingerprint pin (the server just rebound
-// the device row to the NEW fingerprint, so follow-up dials must present it
+// cert + CA chain, and the rotated fingerprint pin (the server just rebound the
+// device row to the NEW fingerprint, so follow-up dials must present it
 // — fallback header preserved, value rotated).
-func persistIssuedPair(dataDir string, key *rsa.PrivateKey, reused bool, issued estEnrollResponseJSON) error {
+//
+// AG-003: the result key and its fingerprint join the SAME atomic set. An EST
+// rotation that persisted a cert without them would leave a device that can dial
+// but can never prove a result — the fail-closed direction, but a silent one, so
+// they are written together or not at all.
+func persistIssuedPair(dataDir string, key *rsa.PrivateKey, reused bool, issued estEnrollResponseJSON, resultFiles map[string][]byte) error {
+	identity := map[string][]byte{}
 	if !reused {
 		keyDER := x509.MarshalPKCS1PrivateKey(key)
 		keyPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: keyDER})
-		if err := os.WriteFile(filepath.Join(dataDir, "device.key"), keyPEM, 0600); err != nil {
-			return fmt.Errorf("est: persist device.key: %w", err)
-		}
+		identity["device.key"] = keyPEM
 	}
-	if err := persistDeviceCert(dataDir, issued.DeviceCert, issued.CaChain); err != nil {
-		return err
+	identity["device.crt"] = []byte(issued.DeviceCert)
+	if strings.TrimSpace(issued.CaChain) != "" {
+		identity["ca.crt"] = []byte(issued.CaChain)
 	}
-	if err := os.WriteFile(filepath.Join(dataDir, "device_fingerprint"), []byte(strings.TrimSpace(issued.CertFingerprint)), 0600); err != nil {
-		return fmt.Errorf("est: persist device_fingerprint: %w", err)
+	identity["device_fingerprint"] = []byte(strings.TrimSpace(issued.CertFingerprint))
+	for name, data := range resultFiles {
+		identity[name] = data
+	}
+	if err := persistIdentitySet(dataDir, identity); err != nil {
+		return fmt.Errorf("est: persist identity set: %w", err)
 	}
 	return nil
+}
+
+// ensureResultKeyRegistered makes sure the device's result key is registered
+// with the server after an EST rotation. It fetches a fresh, device-bound
+// challenge and redeems it — the same two-step handshake a first enrollment
+// uses, so EST is not a second, weaker key-distribution path. Failure is logged
+// and ignored: the device is enrolled, it just cannot claim a successful result
+// until this succeeds.
+func ensureResultKeyRegistered(cfg Config, deviceID string) {
+	privateKey, publicKey, reused, err := loadResultIdentity(cfg.DataDir)
+	if err != nil {
+		log.Printf("est: result key unavailable: %v", err)
+		return
+	}
+	if !reused {
+		return // no stored key: nothing to register (and no private key to leak)
+	}
+	body, err := json.Marshal(map[string]string{"deviceId": deviceID})
+	if err != nil {
+		log.Printf("est: marshal challenge request: %v", err)
+		return
+	}
+	resp, err := tryPost(cfg, "/api/v1/agent/result-key/challenge", body)
+	if err != nil {
+		log.Printf("est: result-key challenge failed: %v", err)
+		return
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8*1024))
+	if resp.StatusCode >= 300 {
+		log.Printf("est: result-key challenge refused (HTTP %d): %s", resp.StatusCode, truncate(string(raw), 200))
+		return
+	}
+	var challenge struct {
+		Challenge string `json:"challenge"`
+	}
+	if err := json.Unmarshal(raw, &challenge); err != nil || strings.TrimSpace(challenge.Challenge) == "" {
+		log.Printf("est: result-key challenge unreadable: %v", err)
+		return
+	}
+	if err := registerResultKey(cfg, deviceID, challenge.Challenge, privateKey, publicKey); err != nil {
+		log.Printf("est: result key not registered: %v", err)
+		return
+	}
+	log.Printf("est: result key registered (fingerprint %s…)", resultKeyFingerprintHex(publicKey)[:16])
 }
 
 // --- Task 6: renewal automation (heartbeat cadence, no new timers/threads).
@@ -647,11 +710,23 @@ func doEstRenew(cfg Config, deviceID string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := persistIssuedPair(cfg.DataDir, key, reused, issued); err != nil {
+	if err := persistIssuedPair(cfg.DataDir, key, reused, issued, renewalResultFiles(cfg)); err != nil {
 		return "", err
 	}
+	ensureResultKeyRegistered(cfg, id)
 	clearCertRenewalOverdue(cfg.DataDir)
 	return strings.TrimSpace(issued.CertFingerprint), nil
+}
+
+// renewalResultFiles is the result-key half of a renewal's identity set. A
+// device that holds no result key renews exactly as before - it simply cannot
+// claim a successful result, which is the fail-closed direction.
+func renewalResultFiles(cfg Config) map[string][]byte {
+	privateKey, publicKey, reused, err := loadResultIdentity(cfg.DataDir)
+	if err != nil || !reused {
+		return map[string][]byte{}
+	}
+	return resultIdentityFiles(privateKey, publicKey)
 }
 
 // maybeRenewDeviceCert is the heartbeat-cadence renewal hook: call it once

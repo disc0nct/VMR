@@ -62,7 +62,7 @@ describe("DELETE /devices/:id with agent uninstall", () => {
     await cleanupDevice(dev.id);
   });
 
-  it("ONLINE device: dispatches signed uninstall_agent (202), device removed on success result", async () => {
+  it("ONLINE device: dispatches signed uninstall_agent (202); an UNPROVEN success does not remove the device", async () => {
     if (!(await isDbAvailable())) return;
     const dev = await createDevice('del-online-' + uid(), true);
     const r = await request(app).delete(`/api/v1/devices/${dev.id}`).set("Authorization", op());
@@ -77,11 +77,20 @@ describe("DELETE /devices/:id with agent uninstall", () => {
     expect((task as any).action).toBe('uninstall_agent');
     expect((task as any).status).toBe('dispatched');
     expect(String((task as any).signature)).toMatch(/^ed25519:/);
-    // agent reports success -> device row removed (cascade)
+    // AG-003: an operator-posted "I uninstalled myself" carries no device proof,
+    // so the irreversible cascade must NOT run - the device row stays and the
+    // refusal is audited. A device-signed result is the only thing that removes
+    // it (see modules/remediation/result-attestation.test.ts).
     const res = await request(app).post(`/api/v1/remediations/${r.body.taskId}/result`).set("Authorization", op()).send({
       exitCode: 0, stdout: 'agent self-uninstall on linux', preHash: 'sha256:x', postHash: 'sha256:y', attestationSig: '',
     });
     expect(res.status).toBe(200);
+    expect(res.body.uninstallVerified).toBe(false);
+    expect(await prisma.device.findUnique({ where: { id: dev.id } })).not.toBeNull();
+    expect(await prisma.auditEvent.count({ where: { action: 'remediation.uninstall_not_verified', targetId: r.body.taskId } })).toBe(1);
+    // The operator can still force the removal explicitly.
+    const f = await request(app).delete(`/api/v1/devices/${dev.id}?force=true`).set("Authorization", op());
+    expect(f.status).toBe(200);
     expect(await prisma.device.findUnique({ where: { id: dev.id } })).toBeNull();
     expect(await prisma.software.findMany({ where: { deviceId: dev.id } })).toEqual([]);
     await cleanupDevice(dev.id);
