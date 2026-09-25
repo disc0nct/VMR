@@ -1,5 +1,10 @@
 import crypto from 'node:crypto';
 import pino from 'pino';
+import {
+  PublicDestinationError,
+  requestPinnedPublicUrl,
+  type PinnedRequestInit,
+} from '../../lib/public-destination.js';
 
 const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
 
@@ -169,17 +174,10 @@ export async function dispatch(eventOrOpts: any, data?: any, opts?: any): Promis
     matching = [];
   }
 
-  // Stored-webhook SSRF re-guard (round-8 finding 4): registration-time
-  // checks do not survive DNS changes, so re-resolve IMMEDIATELY before each
-  // dispatch fetch. Lazy import (routes owns the guard; routes imports this
-  // module, so a top-level import would cycle). Residual risk (documented):
-  // DNS TOCTOU between this check and fetch — a record rotating private
-  // inside that window is not caught; mitigation would need IP-pinned dial.
-  let isPrivate: ((raw: string) => Promise<boolean>) | null = null;
-  try {
-    const guardMod: any = await import('./routes.js');
-    if (typeof guardMod.isPrivateTarget === 'function') isPrivate = guardMod.isPrivateTarget;
-  } catch { /* guard unavailable: fail open to preserve delivery, registration+n8n guards still apply */ }
+  // SSRF guard (BE-004): there is deliberately no separate "re-resolve, then
+  // fetch by name" step here any more. Registration-time checks do not survive
+  // DNS changes, so the guard is the dial itself - see the pinned request in
+  // the delivery loop below. Stub URLs never reach the network and skip it.
 
   // If no matching but CEF requested, we still want to emit CEF and log synthetic entry
   // Also keep behavior for generic webhooks: if no matching, return 0 delivered
@@ -247,23 +245,6 @@ export async function dispatch(eventOrOpts: any, data?: any, opts?: any): Promis
       urlLower.includes('tactical');
 
     const started = Date.now();
-    // Dispatch-time re-guard (see above): stub URLs never reach the network
-    // so they skip the check; every REAL fetch is re-resolved first.
-    if (isPrivate && !isStubUrl) {
-      let refused = false;
-      try {
-        refused = await isPrivate(String(wh.url));
-      } catch {
-        refused = true; // guard error fails closed (isPrivateTarget itself never throws; belt-and-braces)
-      }
-      if (refused) {
-        const body = 'refused: webhook url resolves to a private/loopback/link-local target';
-        results.push({ webhookId: wh.id, status: 0, ok: false, body, error: true });
-        logger.warn({ event, webhook: wh.id }, 'webhook skipped: stored url resolves private (dispatch re-guard)');
-        pushLog({ id: wh.id + '_' + Date.now().toString(36), event, timestamp, provider: 'webhook', url: wh.url, status: 0, ok: false, latencyMs: Date.now() - started, tenantId: eventTenant ?? undefined });
-        continue;
-      }
-    }
     if (isStubUrl) {
       logger.info({ event, webhook: wh.id, url: wh.url, format: isCef ? 'CEF' : 'JSON' }, 'webhook stub delivered (no network)');
       const r = { webhookId: wh.id, status: 200, ok: true, body: isCef ? cef : 'stub delivered', stub: true, ...(isCef ? { cef } : {}) };
@@ -294,23 +275,22 @@ export async function dispatch(eventOrOpts: any, data?: any, opts?: any): Promis
         'User-Agent': 'VMR-Integration/0.1.0',
       };
       if (isCef) hdrs['X-VMR-Format'] = 'CEF';
-      // also include raw body hash header for CEF
-      // P2: redirects are NEVER followed — the Location target is not
-      // re-resolved, so a 3xx would exfiltrate finding data plus a valid
-      // X-VMR-Signature HMAC to an attacker host (same rule as the
-      // noRedirectUpstreamFetch wrapper in remediation).
-      const res = await fetch(wh.url, {
+      // Pinned outbound delivery (BE-004). One resolve, refuse any non-public
+      // answer, connect to the pinned address with the caller's Host/SNI, and
+      // never follow a redirect - the Location target is not re-resolved, so
+      // following it would exfiltrate finding data plus a valid
+      // X-VMR-Signature HMAC to an attacker host.
+      const res = await requestPinnedPublicUrl(wh.url, {
         method: 'POST',
         headers: hdrs,
         body: payload,
         signal: controller.signal,
-        redirect: 'manual',
-      });
+      } as PinnedRequestInit);
       clearTimeout(timeout);
       if (res.status >= 300 && res.status < 400) {
         const body = `refused: webhook redirect to ${String(res.headers.get('location') || '').slice(0, 120)} (SSRF: redirect targets are never followed)`;
         results.push({ webhookId: wh.id, status: 0, ok: false, body, error: true });
-        logger.warn({ event, webhook: wh.id }, 'webhook skipped: redirect refused (dispatch re-guard)');
+        logger.warn({ event, webhook: wh.id }, 'webhook skipped: redirect refused (pinned dial never follows a Location)');
         pushLog({
           id: wh.id + '_' + Date.now().toString(36),
           event,
@@ -343,8 +323,17 @@ export async function dispatch(eventOrOpts: any, data?: any, opts?: any): Promis
         ...(isCef ? { cef } : {}),
       });
     } catch (e: any) {
-      logger.warn({ event, webhook: wh.id, err: String(e).slice(0, 150) }, 'webhook failed');
-      results.push({ webhookId: wh.id, error: String(e).slice(0, 200), ...(isCef ? { cef } : {}) });
+      // A refusal is not a delivery failure of the same kind as a timeout: say
+      // so, with the stable code, so an operator can tell "VMR would not make
+      // this request" from "the endpoint is down".
+      const refused = e instanceof PublicDestinationError;
+      logger.warn({ event, webhook: wh.id, err: String(e).slice(0, 150), code: (e as any)?.code }, 'webhook failed');
+      results.push({
+        webhookId: wh.id,
+        error: String(e).slice(0, 200),
+        ...(refused ? { status: 0, ok: false, body: `refused: ${e.message}`, code: (e as any).code } : {}),
+        ...(isCef ? { cef } : {}),
+      });
       pushLog({
         id: wh.id + '_' + Date.now().toString(36),
         event,
@@ -384,7 +373,11 @@ export async function createJiraTicket(finding: any): Promise<{ key: string; url
       const auth = Buffer.from(`${jiraEmail}:${jiraToken}`).toString('base64');
       const controller = new AbortController();
       const t = setTimeout(() => controller.abort(), 5000);
-      const resp = await fetch(`${jiraUrl}/rest/api/3/issue`, {
+      // Pinned outbound (BE-004): the configured JIRA_URL gets the same
+      // validated-public dial as a caller-registered webhook, so an operator
+      // typo cannot aim the Basic-authenticated request at loopback or
+      // metadata. Redirects are not followed.
+      const resp = await requestPinnedPublicUrl(`${jiraUrl}/rest/api/3/issue`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Basic ${auth}` },
         body: JSON.stringify({
@@ -396,7 +389,7 @@ export async function createJiraTicket(finding: any): Promise<{ key: string; url
           },
         }),
         signal: controller.signal,
-      });
+      } as PinnedRequestInit);
       clearTimeout(t);
       if (resp.ok) {
         const j: any = await resp.json();
@@ -440,12 +433,14 @@ export async function createServiceNowTicket(payload: any): Promise<{ number: st
       const controller = new AbortController();
       const t = setTimeout(() => controller.abort(), 5000);
       const endpoint = snowUrl.replace(/\/+$/, '') + '/api/now/table/incident';
-      const res = await fetch(endpoint, {
+      // Pinned outbound (BE-004): same validated-public dial as every other
+      // integration egress, carrying the configured ServiceNow credentials.
+      const res = await requestPinnedPublicUrl(endpoint, {
         method: 'POST',
         headers,
         body: JSON.stringify({ short_description: summary, description, urgency: '2', impact: '2', caller_id: 'VMR' }),
         signal: controller.signal,
-      });
+      } as PinnedRequestInit);
       clearTimeout(t);
       if (res.ok) {
         const j: any = await res.json();

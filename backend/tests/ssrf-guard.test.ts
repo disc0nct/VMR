@@ -62,13 +62,40 @@ describe("isPrivateTarget DNS+range guard (H3)", () => {
     expect(uses).toBeGreaterThanOrEqual(3);
   });
 
-  it("v6 link-local is fe80::/10 only (fe00::/8 was over-broad)", async () => {
+  it("the whole of fe00::/8 is refused (link-local, site-local and reserved alike)", async () => {
+    // The old guard only blocked fe80::/10 and deliberately let fe00-fe7f and
+    // the deprecated fec0::/10 site-local range through on the reasoning that
+    // they are "not link-local". True, and irrelevant: nothing in fe00::/8 is
+    // globally routable, so all of it is refused now (BE-004 - "reserved" is a
+    // refused range, not just the private ones).
     const isPrivateTarget = await guard();
     expect(await isPrivateTarget("http://[fe80::1]/hook")).toBe(true);
     expect(await isPrivateTarget("http://[febf::1]/hook")).toBe(true);
-    // Reserved/unassigned inside the old fe00::/8 blanket — not link-local.
-    expect(await isPrivateTarget("http://[fec0::1]/hook")).toBe(false);
-    expect(await isPrivateTarget("http://[fe00::1]/hook")).toBe(false);
+    expect(await isPrivateTarget("http://[fec0::1]/hook")).toBe(true);
+    expect(await isPrivateTarget("http://[fe00::1]/hook")).toBe(true);
+  });
+
+  it("an IPv4-mapped literal is the private address it embeds", async () => {
+    // The bypass this file could not see: the old classifier had no rule for
+    // ::ffff:a.b.c.d, so a mapped metadata/loopback/RFC1918 address read as
+    // public and the request went to it.
+    const isPrivateTarget = await guard();
+    expect(await isPrivateTarget("http://[::ffff:127.0.0.1]/hook")).toBe(true);
+    expect(await isPrivateTarget("http://[::ffff:169.254.169.254]/latest/meta-data")).toBe(true);
+    expect(await isPrivateTarget("http://[::ffff:10.0.0.1]/hook")).toBe(true);
+    expect(await isPrivateTarget("http://[::ffff:7f00:1]/hook")).toBe(true);
+  });
+
+  it("reserved/documentation ranges are refused, unroutable as they are", async () => {
+    // Also a behaviour change from the old guard, which passed these through:
+    // TEST-NET/benchmark/6to4-relay space is reserved, so a webhook must not
+    // be pointed at it either.
+    const isPrivateTarget = await guard();
+    expect(await isPrivateTarget("http://192.0.2.1/hook")).toBe(true);
+    expect(await isPrivateTarget("http://198.51.100.1/hook")).toBe(true);
+    expect(await isPrivateTarget("http://203.0.113.1/hook")).toBe(true);
+    expect(await isPrivateTarget("http://198.18.0.1/hook")).toBe(true);
+    expect(await isPrivateTarget("http://[2001:db8::1]/hook")).toBe(true);
   });
 
   it("stored-webhook dispatch re-resolves + refuses private targets before fetch", async () => {

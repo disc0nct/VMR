@@ -1,6 +1,6 @@
 import { Router } from 'express';
-import dns from 'node:dns/promises';
 import { dispatch, createJiraTicket, getDispatchLogs } from './dispatcher.js';
+import { isPrivateTarget, requestPinnedPublicUrl } from '../../lib/public-destination.js';
 import { prisma } from '../../lib/prisma.js';
 import { withDb } from '../../lib/db.js';
 export const integrationRouter = Router();
@@ -16,47 +16,23 @@ function invalidWebhookUrl(v: any): boolean {
   }
 }
 
-// H3 SSRF guard: reject private/loopback/link-local/unspecified targets
-// BEFORE any outbound fetch. Resolves the hostname (TOCTOU-aware callers
-// re-check post-redirect) and fails closed on ANY private address: the old
-// every()-form allowed mixed-DNS hostnames (one public + one private leg)
-// through, and fetch could then take the private leg (P2 fix: some(), plus
-// redirect:'manual' at every dispatch fetch below).
-export async function isPrivateTarget(raw: string): Promise<boolean> {
-  let u: URL;
-  try {
-    u = new URL(String(raw || '').trim());
-  } catch {
-    return true;
-  }
-  if (u.protocol !== 'http:' && u.protocol !== 'https:') return true;
-  let addrs: { address: string; family: number }[];
-  try {
-    addrs = await dns.lookup(u.hostname, { all: true });
-  } catch {
-    return true;
-  }
-  if (!addrs.length) return true;
-  const v4Private = (ip: string): boolean => {
-    const parts = ip.split('.').map(Number);
-    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
-    const [p1, p2] = parts;
-    return p1 === 10 || (p1 === 172 && p2 >= 16 && p2 <= 31) || (p1 === 192 && p2 === 168)
-      || p1 === 127 || (p1 === 169 && p2 === 254) || p1 === 0;
-  };
-  const v6Private = (ip: string): boolean => {
-    const s = ip.toLowerCase();
-    if (s === '::1' || s === '::') return true; // loopback + unspecified
-    if (s.startsWith('fc') || s.startsWith('fd')) return true; // fc00::/7 unique-local
-    // fe80::/10 link-local only: the second hex digit is 8-b (fe80-febf).
-    // The old fe00::/8 blanket was over-broad — it also caught reserved
-    // fe00-fe7f/fec0-feff space that is not link-local.
-    const fe = /^fe([0-9a-f])/.exec(s);
-    if (fe && '89ab'.includes(fe[1])) return true;
-    return false;
-  };
-  return addrs.some((a) => (a.family === 6 ? v6Private(a.address) : v4Private(a.address)));
-}
+// H3 SSRF guard (BE-004): reject private/loopback/link-local/unique-local/
+// reserved/metadata targets BEFORE any outbound request. The implementation is
+// lib/public-destination.ts - ONE classifier and ONE pinned dialer for every
+// integration egress. The two defects it closes in this file were:
+//
+//   - The old inline classifier knew only ::1, ::, fc00::/7 and fe80::/10, so
+//     an IPv4-mapped literal (`::ffff:169.254.169.254`, `::ffff:127.0.0.1`,
+//     `::ffff:10.0.0.1`) read as PUBLIC and a registration/probe was allowed.
+//   - It resolved once here and the later global fetch() resolved the name
+//     AGAIN, so a rebinding record reached an internal service carrying a
+//     valid HMAC. Every outbound POST below now goes through
+//     requestPinnedPublicUrl: resolve once, pin the first public answer, dial
+//     that address, and re-check the connected peer.
+//
+// Re-exported so the dispatcher's lazy import (and any other caller) keeps one
+// name for the guard instead of growing a second copy.
+export { isPrivateTarget };
 
 export let webhooks: any[] = [
   { id: 'wh_001', url: 'https://siem.local/webhook', event: 'finding.created', enabled: true, secret: '***', demo: true, note: 'Seeded demo endpoint — no real server; configure a real URL for production' },
@@ -582,10 +558,17 @@ integrationRouter.post('/n8n/test', async (req, res) => {
     const sig = 'sha256=' + crypto.createHmac('sha256', secret).update(payload).digest('hex');
     let delivered = false, status = 0;
     try {
-      // P2: redirect:'manual' + refuse 3xx — same rule as dispatch(): the
-      // n8n Location target is never re-resolved, so following it would
-      // exfiltrate the probe plus a valid HMAC.
-      const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-VMR-Event': 'finding.created', 'X-VMR-Signature': sig }, body: payload, signal: AbortSignal.timeout(5000), redirect: 'manual' });
+      // Pinned outbound: resolve once, dial the validated public address with
+      // the caller's Host/SNI, and never follow a redirect (the Location target
+      // is not re-resolved, so following it would exfiltrate the probe plus a
+      // valid HMAC). The guard above already refused private targets with a
+      // 400; this is the second line for a record that changes after it.
+      const r = await requestPinnedPublicUrl(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-VMR-Event': 'finding.created', 'X-VMR-Signature': sig },
+        body: payload,
+        signal: AbortSignal.timeout(5000),
+      });
       if (r.status >= 300 && r.status < 400) { status = 0; delivered = false; }
       else { status = r.status; delivered = r.ok; }
     } catch { delivered = false; }
