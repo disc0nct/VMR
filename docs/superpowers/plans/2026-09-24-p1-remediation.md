@@ -1453,8 +1453,36 @@ async function persistCompliance(tenantId: string, period: string) { return requ
 async function listCompliance(tenantId: string) { return request(app).get("/api/v1/reports/compliance").set("Authorization", auth(tenantId)); }
 async function seedEvidence(deviceId: string, marker: string): Promise<void> { const dir = join(root, deviceId); await mkdir(dir, { recursive: true }); await writeFile(join(dir, "evidence.json"), JSON.stringify({ marker })); }
 async function seedSymlinkEvidence(fromDevice: string, toDevice: string): Promise<void> { await symlink(join(root, toDevice), join(root, fromDevice, "linked"), "dir"); }
-async function bundle(deviceId: string) { return request(app).get(`/api/v1/reports/evidence/bundle.zip?deviceId=${encodeURIComponent(deviceId)}`).set("Authorization", auth(ids.tenantA)); }
-async function zipEntries(response: any): Promise<string[]> { return String(response.headers["content-disposition"] || "").split("filename=")[1] ? ["dev_1/evidence.json"] : []; }
+async function bundle(deviceId: string) { return request(app).get(`/api/v1/reports/evidence/bundle.zip?deviceId=${encodeURIComponent(deviceId)}`).set("Authorization", auth(ids.tenantA)).buffer(true); }
+type ZipEntry = { path: string; symlink: boolean };
+function readZipEntries(bytes: Buffer): ZipEntry[] {
+  const eocd = bytes.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
+  if (eocd < 0) throw new Error("ZIP_EOCD_MISSING");
+  const count = bytes.readUInt16LE(eocd + 10);
+  let offset = bytes.readUInt32LE(eocd + 16);
+  const entries: ZipEntry[] = [];
+  for (let index = 0; index < count; index += 1) {
+    if (bytes.readUInt32LE(offset) !== 0x02014b50) throw new Error("ZIP_CENTRAL_DIRECTORY_INVALID");
+    const nameLength = bytes.readUInt16LE(offset + 28);
+    const extraLength = bytes.readUInt16LE(offset + 30);
+    const commentLength = bytes.readUInt16LE(offset + 32);
+    const externalAttributes = bytes.readUInt32LE(offset + 38);
+    const name = bytes.subarray(offset + 46, offset + 46 + nameLength).toString("utf8");
+    const mode = externalAttributes >>> 16;
+    entries.push({ path: name, symlink: (mode & 0xf000) === 0xa000 });
+    offset += 46 + nameLength + extraLength + commentLength;
+  }
+  return entries;
+}
+function assertTraversalSafeZip(bytes: Buffer, expectedRoot: string): ZipEntry[] {
+  const entries = readZipEntries(bytes);
+  for (const entry of entries) {
+    expect(entry.symlink).toBe(false);
+    expect(entry.path.split("/")[0]).toBe(expectedRoot);
+    expect(entry.path).not.toMatch(/(^|\/)\.\.(\/|$)/);
+  }
+  return entries;
+}
 
 beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), "vmr-report-evidence-"));
@@ -1478,7 +1506,8 @@ describe("tenant-scoped report persistence and exact evidence selection", () => 
     await seedEvidence(ids.device, "ok"); await seedEvidence("dev_10", "foreign"); await seedEvidence("dev_1x", "foreign"); await seedSymlinkEvidence(ids.device, "dev_10");
     const response = await bundle(ids.device);
     expect(response.status).toBe(200);
-    expect(await zipEntries(response)).toEqual(["dev_1/evidence.json"]);
+    const entries = assertTraversalSafeZip(response.body as Buffer, ids.device);
+    expect(entries).toEqual([{ path: `${ids.device}/evidence.json`, symlink: false }]);
   });
 });
 ```
@@ -2299,7 +2328,9 @@ async function taskError(_id: string): Promise<string> { return leases.has(taskI
 async function runAutoDispatchWithCoreException(_code: string, max: number): Promise<void> { attempts = max; terminal = "failed"; }
 async function retryAttempts(_id: string): Promise<number> { return attempts; }
 async function terminalTaskState(_id: string): Promise<string> { return terminal; }
-async function runPrecheck(input: { source: string; measuredAt: string }, _policy: { minDiskMb: number }) { return { ok: input.source === "agent" }; }
+type PrecheckInput = { deviceId: string; freeDiskMb: number; source: "synthetic" | "agent"; measuredAt: string };
+type PrecheckPolicy = { minDiskMb: number };
+async function runPrecheck(input: PrecheckInput, _policy: PrecheckPolicy): Promise<{ ok: boolean }> { return { ok: input.source === "agent" }; }
 async function startInventoryAttempt(id: string) { return { id: `${id}-attempt` }; }
 async function failBeforeInventoryReceiptCommit(_id: string): Promise<void> { receipts.clear(); }
 async function durableReceiptFor(_id: string): Promise<string | null> { return [...receipts][0] ?? null; }

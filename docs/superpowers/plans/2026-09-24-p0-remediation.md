@@ -367,7 +367,10 @@ $postgresUrl = $env:VMR_MIGRATION_POSTGRES_URL
 $oldDatabaseUrl = $env:DATABASE_URL
 try {
   $env:DATABASE_URL = $sqliteUrl
-  if ($sqliteUrl -match "dev\\.db") { throw "refusing live dev.db" }
+  $devDbGuard = 'dev\.db'
+  if ('file:./dev.db' -notmatch $devDbGuard) { throw "dev.db guard self-check failed" }
+  if ('file:./test.db' -match $devDbGuard) { throw "dev.db guard false positive" }
+  if ($sqliteUrl -match $devDbGuard) { throw "refusing live dev.db" }
   npx prisma generate --schema=prisma/schema.sqlite.prisma
   if ($LASTEXITCODE -ne 0) { throw "SQLite client generation failed" }
   npx prisma validate --schema=prisma/schema.sqlite.prisma
@@ -396,7 +399,7 @@ try {
 }
 ```
 
-Expected GREEN: the disposable SQLite database migrates, both provider validations use their own URL, the PostgreSQL baseline/security history is applied when the disposable URL is supplied, and the historical checksum is unchanged. A missing PostgreSQL runtime is recorded as blocked, never as green.
+Expected GREEN: the disposable SQLite database migrates, both provider validations use their own URL, the PostgreSQL baseline/security history is applied when the disposable URL is supplied, and the historical checksum is unchanged. The guard self-check proves `file:./dev.db` matches `dev\.db` while `file:./test.db` does not; the generated temp URL therefore cannot select the live `backend/prisma/dev.db`. A missing PostgreSQL runtime is recorded as blocked, never as green.
 
 
 ### Commit

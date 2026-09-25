@@ -304,11 +304,12 @@ git commit -m "fix(errors): normalize API and action failure contracts"
 - [ ] **Step 1: Write over-limit database/file/fleet regressions**
 
 ```ts
+// owner/path: backend/src/lib/resource-budget.test.ts
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { randomUUID } from "node:crypto";
 import request from "supertest";
-import { app } from "../../main.js";
-import { prisma } from "../../lib/prisma.js";
+import { app } from "../main.js";
+import { prisma } from "./prisma.js";
 
 const auth = "Bearer fixture-resource-operator";
 const ids = { tenant: "", devices: [] as string[] };
