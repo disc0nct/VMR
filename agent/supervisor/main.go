@@ -5626,10 +5626,23 @@ func heartbeat(cfg Config, deviceID string) (Config, bool) {
 			log.Printf("command %s refused: no pinned server key", env.TaskID)
 			continue
 		}
-		// The executor allow-list and the signature check are BOTH inside
-		// executeSignedEnvelope, so a dry run is refused or simulated before
-		// the allow-list lookup and before anything touches the host. Failing
-		// fast here would duplicate that gate and could only drift from it.
+		// AG-001 SECURITY ORDER: the signature and the issue window are verified
+		// HERE, synchronously, BEFORE the dedup check and before ANY dedup state
+		// is written. The heartbeat is unauthenticated on the LAN, so an on-path
+		// attacker can read a genuine taskId and replay it inside a structurally
+		// valid envelope carrying a garbage signature. If markExecuted() ran
+		// before verification, that forged command would burn the taskId in the
+		// dedup set, and the REAL signed command would then be dropped as a
+		// "duplicate" on the next heartbeat - a silent, permanent denial of
+		// remediation that no signature check would ever catch, because the
+		// signature was never the thing being consulted.
+		//
+		// executeSignedEnvelope still re-verifies before executing; this earlier
+		// gate is what keeps unverified input from touching dedup state at all.
+		if verr := verifyCommandEnvelopeAt(env, serverPub, time.Now()); verr != nil {
+			log.Printf("command %s refused: %v (fail-closed, dedup untouched)", env.TaskID, verr)
+			continue
+		}
 		if inFlightOrDone(env.TaskID) {
 			log.Printf("command %s already executed recently - skipping duplicate delivery", env.TaskID)
 			continue
