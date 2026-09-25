@@ -1,0 +1,410 @@
+/**
+ * TEST-ONLY React host.
+ *
+ * This repo has no DOM in its vitest environment (no jsdom / happy-dom /
+ * @testing-library anywhere in the workspace, and `vitest.config.ts` runs in
+ * the default `node` environment), so the existing UI suites are either SSR
+ * smoke tests or pure-logic tests. That is not enough for a state-machine bug
+ * like per-keystroke requests, a stale slow response winning a race, or a URL
+ * transition leaving filters applied - those only exist in effects, and SSR
+ * never runs `useEffect`.
+ *
+ * So this file drives the REAL components with the REAL hook semantics
+ * (useState / useRef / useMemo / useCallback / useEffect / useLayoutEffect,
+ * dep-array re-run rules, effect cleanups) by installing a hook dispatcher
+ * into React's client-internals slot, and it hands the test the component's
+ * real (unrendered) element tree so handlers can be invoked exactly as the
+ * browser would - `props.onChange` on the page's own real controls.
+ *
+ * Deliberate limits, so nobody mistakes it for a real renderer:
+ *   - The returned element tree is NOT mounted: child components (HeroUI,
+ *     recharts) are never invoked, because there is nothing to mount them
+ *     into. The top-level page component and ONE declared "seam" component
+ *     (see `seam` below) are the only components that run.
+ *   - Context is not tracked, so a page under test must be driven with the
+ *     app's context hooks mocked (the suites mock `components/auth`).
+ *   - The DOM is a stub with just enough surface for effects that touch
+ *     `document` / `window` / `localStorage` not to throw.
+ *
+ * It is imported by tests only and by no page, so it never reaches a bundle.
+ */
+import React from "react";
+
+const internals = (React as unknown as {
+  __CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE?: { H: unknown };
+}).__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;
+
+function depsChanged(prev: unknown[] | null, next: unknown[] | undefined): boolean {
+  if (prev === null) return true;
+  if (!next) return true; // no dep array: re-run on every render, like React
+  if (prev.length !== next.length) return true;
+  return next.some((d, i) => !Object.is(d, prev[i]));
+}
+
+/* ------------------------------------------------------------------ *
+ * Minimal DOM stub
+ * ------------------------------------------------------------------ */
+
+export function installDomStub(): void {
+  const g = globalThis as Record<string, unknown>;
+  if (g.__vmrHookHostDom) return;
+  const store = new Map<string, string>();
+  const localStorage = {
+    getItem: (k: string) => (store.has(k) ? store.get(k)! : null),
+    setItem: (k: string, v: string) => { store.set(k, String(v)); },
+    removeItem: (k: string) => { store.delete(k); },
+    clear: () => store.clear(),
+    key: (i: number) => [...store.keys()][i] ?? null,
+    get length() { return store.size; },
+  };
+  const classList = { toggle: () => {}, add: () => {}, remove: () => {}, contains: () => false };
+  const element = () => ({
+    scrollTop: 0,
+    scrollHeight: 0,
+    scrollWidth: 0,
+    clientHeight: 0,
+    style: {},
+    classList,
+    dataset: {},
+    children: [] as unknown[],
+    setAttribute: () => {},
+    getAttribute: () => null,
+    appendChild: () => {},
+    removeChild: () => {},
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    focus: () => {},
+  });
+  g.__vmrHookHostDom = true;
+  g.localStorage = localStorage;
+  g.document = {
+    documentElement: { ...element(), classList },
+    body: element(),
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    getElementById: () => null,
+    createElement: element,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+  const win: Record<string, unknown> = {
+    scrollY: 0,
+    scrollTo: () => {},
+    localStorage,
+    document: g.document,
+    location: { search: "", href: "http://localhost:3000/", pathname: "/" },
+    matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+  g.window = win;
+  g.matchMedia = win.matchMedia;
+}
+
+/* ------------------------------------------------------------------ *
+ * Element-tree helpers (the page's real output, unrendered)
+ * ------------------------------------------------------------------ */
+
+type El = { type: unknown; props: Record<string, unknown> & { children?: unknown } };
+
+function isEl(node: unknown): node is El {
+  return !!node && typeof node === "object" && (node as El).props !== undefined && "type" in (node as object);
+}
+
+/** One level of children, flattened through nested arrays; empty slots dropped. */
+function flattenNodes(node: unknown): unknown[] {
+  if (Array.isArray(node)) return node.flatMap(flattenNodes);
+  if (node == null || typeof node === "boolean") return [];
+  return [node];
+}
+
+/**
+ * The immediate child nodes of `node`, across EVERY prop that holds nodes -
+ * not just `children`. The list pages put real controls in slots like
+ * `<Card actions={<Select .../>}>` and pass elements as props such as
+ * `icon={...}`, so a children-only walk would miss controls that are plainly
+ * on screen.
+ */
+function childrenOf(node: unknown): unknown[] {
+  if (!isEl(node)) return flattenNodes(node);
+  const out: unknown[] = [];
+  for (const key of Object.keys(node.props)) {
+    const value = (node.props as Record<string, unknown>)[key];
+    if (Array.isArray(value)) out.push(...flattenNodes(value));
+    else if (isEl(value)) out.push(value);
+  }
+  return out;
+}
+
+/** Depth-first walk of the real element tree, with parent links available. */
+export function walk(root: unknown, visit: (el: El, parent: El | null) => boolean | void): void {
+  const step = (node: unknown, parent: El | null) => {
+    for (const child of childrenOf(node)) {
+      if (isEl(child)) {
+        if (visit(child, parent) !== false) step(child, child);
+      }
+    }
+  };
+  step(root, null);
+}
+
+export function findNode(root: unknown, pred: (el: El) => boolean): El | null {
+  let hit: El | null = null;
+  walk(root, (el) => {
+    if (hit) return false;
+    if (pred(el)) { hit = el; return false; }
+    return undefined;
+  });
+  return hit;
+}
+
+/** All string/number descendants of a node, concatenated. */
+export function nodeText(node: unknown): string {
+  if (node == null || typeof node === "boolean") return "";
+  if (Array.isArray(node)) return node.map(nodeText).join("");
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (isEl(node)) return nodeText(node.props.children);
+  return "";
+}
+
+/** True when the tree contains the given text anywhere. */
+export function hasText(root: unknown, text: string | RegExp): boolean {
+  const re = typeof text === "string" ? new RegExp(escapeRe(text), "i") : text;
+  return re.test(nodeText(root));
+}
+
+/**
+ * The control that owns the given visible label: the nearest ancestor element
+ * carrying an event handler. Lets a test drive the page's real control
+ * (Select / Slider / SearchField) the way a click would, without depending on
+ * the surrounding markup.
+ */
+export function controlForLabel(root: unknown, label: string): El | null {
+  const parents = new Map<El, El | null>();
+  walk(root, (el, parent) => { parents.set(el, parent); return undefined; });
+  const labeled = findNode(root, (el) => nodeText(el).trim() === label);
+  if (!labeled) return null;
+  let cur: El | null = labeled;
+  while (cur) {
+    if (typeof cur.props.onChange === "function" || typeof cur.props.onSelectionChange === "function" || typeof cur.props.onValueChange === "function") return cur;
+    cur = parents.get(cur) ?? null;
+  }
+  return null;
+}
+
+function escapeRe(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/* ------------------------------------------------------------------ *
+ * Host
+ * ------------------------------------------------------------------ */
+
+type Cell = Record<string, unknown> & { __kind: string };
+type EffectCell = { __kind: "effect"; deps: unknown[] | null; ran: boolean; cleanup?: () => void; fn?: () => unknown };
+
+export type HookHostOptions = {
+  /**
+   * The one child component type that must also be executed, in its own hook
+   * instance. `QueryParamsReader` is the production URL seam: it is an element
+   * in the page's own output and is the only way the route's query set reaches
+   * the page, so a test that never runs it would not be testing URL sync at
+   * all. Everything else in the tree is left unrendered.
+   */
+  seam?: unknown;
+};
+
+/** `P` (the component's props type) is carried for call-site inference only. */
+export type HookHost<P = unknown> = {
+  /** Render + run pending effects until the tree stops changing. */
+  render(): unknown;
+  /** Run a real event handler, then settle. Returns the fresh tree. */
+  act(fn: () => void): unknown;
+  /** The component's latest real element tree. */
+  tree(): unknown;
+  /** Unmount: every effect cleanup runs (asserted by the debounce tests). */
+  unmount(): void;
+  /** How many times the component function ran. */
+  renders(): number;
+};
+
+export function createHookHost<P extends object>(
+  Component: (props: P) => unknown,
+  props: P,
+  options: HookHostOptions = {},
+): HookHost<P> {
+  installDomStub();
+  if (!internals) {
+    throw new Error(
+      "createHookHost: React's client internals slot is missing - this React build cannot host hooks in tests.",
+    );
+  }
+
+  const currentProps: P = { ...props };
+  let tree: unknown = null;
+  let dirty = false;
+  let renderCount = 0;
+  let seamEl: El | null = null;
+
+  const makeDispatcher = (cells: Cell[]) => {
+    let cursor = 0;
+    // `any` here is deliberate and local: the dispatcher fakes React's hook
+    // shapes, which have no honest static type. Nothing outside this file is
+    // untyped.
+    const cell = (init: () => any): any => {
+      const i = cursor++;
+      if (!cells[i]) cells[i] = init();
+      return cells[i];
+    };
+    const dispatcher: any = {
+      begin() { cursor = 0; },
+      useState(initial: unknown) {
+        const c = cell(() => ({
+          __kind: "state",
+          v: typeof initial === "function" ? (initial as () => unknown)() : initial,
+          set: (next: unknown) => {
+            const value = typeof next === "function" ? (next as (p: unknown) => unknown)(c.v) : next;
+            if (Object.is(value, c.v)) return;
+            c.v = value;
+            dirty = true;
+          },
+        }));
+        return [c.v, c.set];
+      },
+      useRef(initial: unknown) {
+        return cell(() => ({ __kind: "ref", current: initial }));
+      },
+      useMemo<T>(fn: () => T, deps?: unknown[]): T {
+        const c = cell(() => ({ __kind: "memo", deps: null, init: false, value: undefined }));
+        if (c.init !== true || depsChanged(c.deps, deps)) {
+          c.deps = deps ?? null;
+          c.value = fn();
+          c.init = true;
+        }
+        return c.value;
+      },
+      useCallback(fn: unknown, deps?: unknown[]) {
+        return dispatcher.useMemo(() => fn, deps);
+      },
+      useEffect(fn: () => unknown, deps?: unknown[]) {
+        const c = cell(() => ({ __kind: "effect", deps: null, ran: false, fn: undefined, cleanup: undefined }));
+        if (depsChanged(c.deps, deps)) {
+          c.deps = deps ?? null;
+          c.ran = false;
+          c.fn = fn;
+        }
+      },
+      // Context is out of scope for this host; a page under test must mock the
+      // context hooks it uses (the suites mock components/auth).
+      useContext: () => undefined,
+      useId: () => ":r0:",
+      useDebugValue: () => undefined,
+      useSyncExternalStore: (_sub: unknown, get: () => unknown) => get(),
+      useTransition: () => [false, (fn: () => void) => fn()],
+      useDeferredValue: (v: unknown) => v,
+      useImperativeHandle: () => undefined,
+      useInsertionEffect: () => undefined,
+      useEffectEvent: (fn: unknown) => fn,
+      useOptimistic: (v: unknown) => [v, () => undefined],
+      useActionState: (_fn: unknown, init: unknown) => [init, () => undefined, false],
+      use: (v: unknown) => v,
+      startTransition: (fn: () => void) => fn(),
+    };
+    // Layout effects are flushed with the same deps rules as passive effects:
+    // in the browser they only differ in WHEN they run, and this host has a
+    // single flush point.
+    dispatcher.useLayoutEffect = (fn: () => unknown, deps?: unknown[]) => dispatcher.useEffect(fn, deps);
+    return dispatcher;
+  };
+
+  const pageCells: Cell[] = [];
+  const pageDispatcher = makeDispatcher(pageCells);
+  const seamCells: Cell[] = [];
+  const seamDispatcher = makeDispatcher(seamCells);
+
+  const renderOne = (
+    dispatcher: ReturnType<typeof makeDispatcher>,
+    fn: (() => unknown) | null,
+    count: boolean,
+  ): unknown => {
+    if (!fn) return null;
+    dispatcher.begin();
+    const prev = internals!.H;
+    internals!.H = dispatcher;
+    try {
+      if (count) renderCount++;
+      return fn();
+    } finally {
+      internals!.H = prev;
+    }
+  };
+
+  const runEffects = (cells: Cell[]) => {
+    for (const c of cells) {
+      if (!c || c.__kind !== "effect") continue;
+      const e = c as EffectCell;
+      if (e.ran || !e.fn) continue;
+      e.ran = true;
+      if (typeof e.cleanup === "function") e.cleanup();
+      e.cleanup = e.fn() as (() => void) | undefined;
+    }
+  };
+
+  const runCleanups = (cells: Cell[]) => {
+    for (const c of cells) {
+      if (c && c.__kind === "effect") {
+        const e = c as EffectCell;
+        if (typeof e.cleanup === "function") e.cleanup();
+        e.cleanup = undefined;
+      }
+    }
+  };
+
+  const pass = (): unknown => {
+    tree = renderOne(pageDispatcher, () => (Component as (p: P) => unknown)(currentProps), true);
+    runEffects(pageCells);
+    if (options.seam) {
+      seamEl = findNode(tree, (el) => el.type === options.seam) as El | null;
+      renderOne(
+        seamDispatcher,
+        seamEl ? () => (seamEl!.type as (p: unknown) => unknown)(seamEl!.props) : null,
+        false,
+      );
+      runEffects(seamCells);
+    }
+    return tree;
+  };
+
+  const settle = (): unknown => {
+    let out: unknown = null;
+    for (let i = 0; i < 25; i++) {
+      out = pass();
+      if (!dirty) break;
+      dirty = false;
+      if (i === 24) {
+        throw new Error(
+          "createHookHost: the component did not settle after 25 render passes - " +
+            "an effect is writing state on every render (an unstable dep, or a " +
+            "mock returning a fresh object each call).",
+        );
+      }
+    }
+    dirty = false;
+    return out;
+  };
+
+  return {
+    render: settle,
+    act(fn: () => void) {
+      fn();
+      dirty = true;
+      return settle();
+    },
+    tree: () => tree,
+    unmount() {
+      runCleanups(pageCells);
+      runCleanups(seamCells);
+    },
+    renders: () => renderCount,
+  };
+}
