@@ -1,7 +1,6 @@
 "use client";
 import { useCallback, useEffect, useMemo, useState, Suspense } from "react";
 import Link from "next/link";
-import { useSearchParams } from "next/navigation";
 import { Download, FilePlus2 } from "lucide-react";
 import { Chip, ListBox, Select, Skeleton, Table, Tooltip } from "@heroui/react";
 import type { SortDescriptor } from "@heroui/react";
@@ -18,6 +17,12 @@ import {
   exceptionStateLabel,
   eolDateFromDaysSince,
 } from "../../components/eol-exception-modal";
+import {
+  QueryParamsReader,
+  createGenerationGuard,
+  parseQueryState,
+  queryEnum,
+} from "../../lib/filter-query";
 import { fetchApi } from "../../components/api";
 
 
@@ -36,14 +41,9 @@ const EOL_STATE_CHIP_COLOR: Record<string, "success" | "warning" | "danger" | "a
   unknown: "default",
 };
 
-// Module-level (stable identity), same shape as findings/page.tsx: applies
-// ?state= on mount AND on same-route query changes. Must live outside the page
-// component — a nested component would remount every render.
-function QueryReader({ onParams }: { onParams: (p: URLSearchParams) => void }) {
-  const sp = useSearchParams();
-  useEffect(() => { onParams(sp); }, [sp, onParams]);
-  return null;
-}
+// Module-level (stable identity) in lib/filter-query.ts: applies ?state= on
+// mount AND on same-route query changes, and the parse REPLACES the filter set
+// so a bare /eol cannot inherit the previous route's state filter.
 
 // Persisted column widths (localStorage, per table). Loaded once at mount,
 // never reset on data fetch.
@@ -128,28 +128,34 @@ export default function EolPage() {
   // ?state= deep link (nav + device cards + reports): whitelist the 6 lifecycle
   // states, anything else is ignored rather than guessing.
   const applyParams = useCallback((p: URLSearchParams) => {
-    const st = p.get("state");
-    if (st && EOL_STATES.includes(st)) setStateFilter((cur) => (cur === st ? cur : st));
+    setStateFilter(parseQueryState(p, { state: queryEnum(EOL_STATES, "") }).state);
   }, []);
+
+  // Lazy useState, not useRef: the guard is created once per page instance and
+  // must keep a stable identity across renders (it is in loadAll's deps).
+  const [guard] = useState(createGenerationGuard);
 
   const loadAll = useCallback((manual = false) => {
     if (auth.loaded && !auth.user) return;
+    // Seven independent reads land in one set of states: a slow earlier load
+    // must not repaint the page with the snapshot it started from.
+    const gen = guard.claim();
     setLoadError("");
     if (manual) setRefreshing(true);
     let done = 0;
-    const finish = () => { done++; if (done >= 7) { setLoading(false); setRefreshing(false); } };
-    const markFail = () => setLoadError("Failed to load lifecycle data. Check the API and retry.");
+    const finish = () => { done++; if (done >= 7 && guard.alive(gen)) { setLoading(false); setRefreshing(false); } };
+    const markFail = () => { if (guard.alive(gen)) setLoadError("Failed to load lifecycle data. Check the API and retry."); };
     // Exceptions 403 for Auditor/Viewer (backend: Analyst+ read) — auxiliary
     // data, so its failure clears the strip silently instead of failing the page.
-    fetchApi("/lifecycle/summary").then(setSummary).catch(markFail).finally(finish);
-    fetchApi("/devices").then(d => setDevices(d.devices || [])).catch(markFail).finally(finish);
-    fetchApi("/lifecycle/horizons?within=90").then(d => setHorizons(s => ({ ...s, d90: Array.isArray(d) ? d : [] }))).catch(markFail).finally(finish);
-    fetchApi("/lifecycle/horizons?within=180").then(d => setHorizons(s => ({ ...s, d180: Array.isArray(d) ? d : [] }))).catch(markFail).finally(finish);
-    fetchApi("/lifecycle/horizons?within=365").then(d => setHorizons(s => ({ ...s, d365: Array.isArray(d) ? d : [] }))).catch(markFail).finally(finish);
-    fetchApi("/lifecycle/exceptions").then(d => setExceptions(d.exceptions || [])).catch(() => setExceptions([])).finally(finish);
+    fetchApi("/lifecycle/summary").then((d) => { if (guard.alive(gen)) setSummary(d); }).catch(markFail).finally(finish);
+    fetchApi("/devices").then(d => { if (guard.alive(gen)) setDevices(d.devices || []); }).catch(markFail).finally(finish);
+    fetchApi("/lifecycle/horizons?within=90").then(d => { if (guard.alive(gen)) setHorizons(s => ({ ...s, d90: Array.isArray(d) ? d : [] })); }).catch(markFail).finally(finish);
+    fetchApi("/lifecycle/horizons?within=180").then(d => { if (guard.alive(gen)) setHorizons(s => ({ ...s, d180: Array.isArray(d) ? d : [] })); }).catch(markFail).finally(finish);
+    fetchApi("/lifecycle/horizons?within=365").then(d => { if (guard.alive(gen)) setHorizons(s => ({ ...s, d365: Array.isArray(d) ? d : [] })); }).catch(markFail).finally(finish);
+    fetchApi("/lifecycle/exceptions").then(d => { if (guard.alive(gen)) setExceptions(d.exceptions || []); }).catch(() => { if (guard.alive(gen)) setExceptions([]); }).finally(finish);
     // Feed freshness is auxiliary: a 503 (DB down) clears the strip silently.
-    fetchApi("/lifecycle/feed").then(setFeed).catch(() => setFeed(null)).finally(finish);
-  }, [auth.loaded, auth.user]);
+    fetchApi("/lifecycle/feed").then(d => { if (guard.alive(gen)) setFeed(d); }).catch(() => { if (guard.alive(gen)) setFeed(null); }).finally(finish);
+  }, [auth.loaded, auth.user, guard]);
 
   useEffect(() => {
     if (!auth.loaded) return;
@@ -334,7 +340,7 @@ export default function EolPage() {
           </div>
         )}
         <Suspense fallback={null}>
-          <QueryReader onParams={applyParams} />
+          <QueryParamsReader onParams={applyParams} />
         </Suspense>
 
         {loadError && !loading && <ErrorState message={loadError} onRetry={() => { setLoading(true); loadAll(); }} />}

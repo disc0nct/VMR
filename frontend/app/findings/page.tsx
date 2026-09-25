@@ -1,7 +1,6 @@
 "use client";
 import { useEffect, useState, useCallback, useMemo, useRef, Suspense, Fragment, useLayoutEffect } from "react";
 import Link from "next/link";
-import { useSearchParams } from "next/navigation";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { EmptyState, ErrorState, RefreshButton } from "../../components/ui";
 import { Pager } from "../../components/pager";
@@ -48,15 +47,34 @@ import { fetchApi } from "../../components/api";
 import { submitRemediationTask } from "../../components/remediation-actions";
 import { RemediateKbModal } from "../../components/remediate-kb-modal";
 import { deriveFindingPackage, pkgCell } from "../../lib/finding-package";
+import {
+  QueryParamsReader,
+  applyRiskWindow,
+  createGenerationGuard,
+  effectiveRiskWindow,
+  parseQueryState,
+  queryEnum,
+  queryFlag,
+  queryNum,
+  queryStr,
+  useDraftQuery,
+} from "../../lib/filter-query";
 
 
 type Filters = {
   kev: boolean;
   riskMin: number;
   group: string;
-  q: string;
   status: string; // All | open | triaged | in_progress | dismissed | false_positive | risk_accepted | verified | failed
 };
+
+/** Status tab ids the filter bar can select. The URL parser whitelists
+ *  against this list so ?status=<junk> falls back to "All" rather than
+ *  filtering the table to a value no tab can show. */
+const STATUS_TABS = [
+  "All", "open", "triaged", "in_progress", "dismissed",
+  "false_positive", "risk_accepted", "verified", "failed",
+] as const;
 
 function pkgOf(f: any): string {
   // Canonical chain (mirror of backend/src/lib/finding-package.ts): software >
@@ -143,14 +161,10 @@ function buildTree(list: any[], nameById: Record<string, string>): RowNode[] {
   return out;
 }
 
-// Module-level (stable identity): applies ?deviceId&severity&kev&status&q on
-// mount AND on same-route query changes. Must live outside the page component
-// — a nested component would remount every render and stomp user edits.
-function QueryReader({ onParams }: { onParams: (p: URLSearchParams) => void }) {
-  const sp = useSearchParams();
-  useEffect(() => { onParams(sp); }, [sp, onParams]);
-  return null;
-}
+// The route's query set is applied by the shared QueryParamsReader
+// (lib/filter-query.ts) on mount AND on same-route query changes. It lives at
+// module level in the shared module because a component defined inside the page
+// would remount every render and stomp user edits.
 
 // Page-window helper lives in the shared Pager (components/pager.tsx) —
 // this page previously duplicated it line-for-line (fix #13). Re-exported
@@ -165,7 +179,12 @@ export default function FindingsPage() {
   const [refreshing, setRefreshing] = useState(false);
   const [groups, setGroups] = useState<string[]>([]);
   const [devices, setDevices] = useState<any[]>([]);
-  const [filters, setFilters] = useState<Filters>({ kev: false, riskMin: 0, group: "", q: "", status: "All" });
+  const [filters, setFilters] = useState<Filters>({ kev: false, riskMin: 0, group: "", status: "All" });
+  // Search text is TWO values: `draft` tracks the input per keystroke and
+  // `submitted` is what a request is allowed to use. Commits are debounced
+  // (SEARCH_DEBOUNCE_MS) and carry a generation, so a burst of keystrokes
+  // produces exactly one request carrying the final text.
+  const search = useDraftQuery();
   // Search scroll lock: typing in any search bar must not move the page
   // scrollbar. The lock is captured BEFORE the state change (in onChange
   // handlers) and restored pre-paint on every search-driven render; it
@@ -249,7 +268,11 @@ export default function FindingsPage() {
   const exhaustedRef = useRef(false);
   const truncatedRef = useRef(false);
   const filterKeyRef = useRef("");
-  const reqIdRef = useRef(0);
+  // Response generation guard (lib/filter-query.ts): a slow response from a
+  // superseded generation is dropped instead of painting over newer rows.
+  // Lazy useState, not useRef: the guard is created once per page instance and
+  // must keep a stable identity across renders (it is in ensurePage's deps).
+  const [guard] = useState(createGenerationGuard);
   const findingsRef = useRef<any[]>([]);
   // Evidence-modal request id (adjacent linkedTasks `alive` pattern): rapid
   // row-hopping must never paint a stale finding's evidence.
@@ -336,32 +359,30 @@ export default function FindingsPage() {
 
   // Identity of the current result set: any change restarts accumulation
   // from server offset 0 (filter/sort/pageSize all reorder the queue).
+  // The search text enters through `search.submitted`, NOT the per-keystroke
+  // draft, so typing never changes this key.
   const filterKey = useMemo(() => JSON.stringify({
-    f: filters, d: deviceFilter, s: severityFilter, df: dateFrom, dt: dateTo,
+    f: filters, q: search.submitted, d: deviceFilter, s: severityFilter, df: dateFrom, dt: dateTo,
     ps: pageSize, sort: sortDescriptor,
-  }), [filters, deviceFilter, severityFilter, dateFrom, dateTo, pageSize, sortDescriptor]);
+  }), [filters, search.submitted, deviceFilter, severityFilter, dateFrom, dateTo, pageSize, sortDescriptor]);
+
+  // ONE effective risk/severity window for every request. The stricter lower
+  // bound wins (the severity band never overwrites the risk slider, and the
+  // slider never widens the band) and an unsatisfiable pair is reported so the
+  // page can say "this filter cannot match" instead of answering with rows
+  // that ignore one of the two filters.
+  const riskWindow = effectiveRiskWindow(filters.riskMin, severityFilter);
 
   // Query params shared by every fill fetch (server applies ALL filters +
   // sort; only limit/offset vary per fetch).
   function buildParams(limit: number, offset: number) {
     const params = new URLSearchParams();
     if (filters.kev) params.set("kev", "true");
-    if (filters.riskMin > 0) params.set("risk_min", String(filters.riskMin));
+    applyRiskWindow(params, riskWindow);
     if (filters.group) params.set("group", filters.group);
-    if (filters.q.trim()) params.set("q", filters.q.trim());
-    // device + severity + first-seen go server-side now
+    const q = search.submitted.trim();
+    if (q) params.set("q", q);
     if (deviceFilter) params.set("deviceId", deviceFilter);
-    const sevBands: Record<string, [number, number | null]> = {
-      Critical: [90, null],
-      High: [70, 89.999],
-      Medium: [40, 69.999],
-      Low: [0, 39.999],
-    };
-    if (severityFilter !== "All" && sevBands[severityFilter]) {
-      const [lo, hi] = sevBands[severityFilter];
-      params.set("risk_min", String(lo));
-      if (hi !== null) params.set("risk_max", String(hi));
-    }
     if (dateFrom) params.set("firstSeen_from", dateFrom);
     if (dateTo) params.set("firstSeen_to", dateTo);
     const stNorm = filters.status.toLowerCase();
@@ -395,8 +416,8 @@ export default function FindingsPage() {
   const FILL_FETCH_CAP = 16; // worst case (7.7k one package) exhausts in a call
   const ACCUM_CAP = 2000; // max rows held in memory per filter set (see `truncated`)
   const ensurePage = useCallback(async (uiPage: number, reset: boolean, manual = false) => {
-    const myReq = ++reqIdRef.current;
-    const alive = () => reqIdRef.current === myReq;
+    const myReq = guard.claim();
+    const alive = () => guard.alive(myReq);
     if (reset || filterKeyRef.current !== filterKey) {
       filterKeyRef.current = filterKey;
       nextOffsetRef.current = 0;
@@ -406,6 +427,21 @@ export default function FindingsPage() {
       setExhausted(false);
       setTruncated(false);
       setKbHint(null);
+    }
+    if (!riskWindow.satisfiable) {
+      // The risk floor sits above the severity ceiling: no row can match, and
+      // asking the server would answer with the severity band alone (ignoring
+      // the floor) or with an empty list that reads like a real "no findings".
+      // Issue no request; the filter bar states the contradiction instead.
+      findingsRef.current = [];
+      setFindings([]);
+      setServerTotal(0);
+      setExhausted(true);
+      setTruncated(false);
+      setLoading(false);
+      setRefreshing(false);
+      setFetchError("");
+      return;
     }
     if (manual) setRefreshing(true);
     setLoading(true);
@@ -448,43 +484,70 @@ export default function FindingsPage() {
     // NOTE: buildParams intentionally reads render-scope filter state; the
     // useCallback dep list pins it to the same filterKey identity.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [filterKey, filters, deviceFilter, severityFilter, dateFrom, dateTo, pageSize, sortDescriptor, view]);
+  }, [filterKey, filters, deviceFilter, severityFilter, dateFrom, dateTo, pageSize, sortDescriptor, view, riskWindow.min, riskWindow.max, riskWindow.satisfiable, guard]);
+
+  // The route's query set has been parsed at least once. Until then no request
+  // is issued (see the filter effect below).
+  const [urlApplied, setUrlApplied] = useState(false);
+  const pagerPrimed = useRef(false);
 
   useEffect(() => {
     // Any result-set change restarts from UI page 1 with a fresh accumulation.
     // (view is deliberately NOT a dep — switching views keeps page + cache.)
+    // Gated on urlApplied: the reader is a CHILD, so its effect commits after
+    // this one. Without the gate a deep link (/findings?status=open) fired one
+    // unfiltered request for the default filter set before the URL was ever
+    // parsed — a full-table fetch whose rows were thrown away a tick later.
+    if (!urlApplied) return;
     setPage(1);
     setExpandedGroups(new Set());
     // eslint-disable-next-line react-hooks/exhaustive-deps
     void ensurePage(1, true);
-  }, [filterKey]);
+  }, [filterKey, urlApplied]);
 
   useEffect(() => {
     // Pager navigation fills forward through the accumulation (Next clicks
     // fetch incrementally; already-loaded pages render instantly). A view
     // switch re-ensures too (flat may need more raw findings loaded).
-    // ensurePage identity changes are owned by the filter effect above.
+    // ensurePage identity changes are owned by the filter effect above, whose
+    // first run covers the initial page 1 - so this one primes on mount instead
+    // of issuing a second, identical request for the same filter set.
+    if (!urlApplied) return;
+    if (!pagerPrimed.current) { pagerPrimed.current = true; return; }
     // eslint-disable-next-line react-hooks/exhaustive-deps
     void ensurePage(page, false);
-  }, [page, view]);
+  }, [page, view, urlApplied]);
 
   // Deep link support (dashboard charts, device pages, remediations CVE links):
   // /findings?deviceId=x&severity=High&kev=true&status=open&q=CVE-... .
-  // useSearchParams under Suspense so SAME-route query changes (client-side
-  // navigation / back-forward / manual URL edit) also apply — a mount-only
-  // location.search read misses those. Wrapped in useCallback identity via refs.
+  // The shared reader reports every useSearchParams transition, and the parse
+  // below REPLACES the whole filter set: a param the URL no longer carries is
+  // reset to its default, so navigating to a bare /findings cannot leave a
+  // status/severity/device/search filter applied.
   const applyParams = useCallback((p: URLSearchParams) => {
-    const did = p.get("deviceId");
-    if (did) setDeviceFilter(did);
-    const sev = p.get("severity");
-    if (sev && ["Critical", "High", "Medium", "Low"].includes(sev)) setSeverityFilter(sev);
-    const st = p.get("status");
-    if (st) setFilters((s) => ({ ...s, status: st }));
-    const q = p.get("q");
-    if (q) setFilters((s) => ({ ...s, q }));
-    if (p.get("kev") === "true") setFilters((s) => ({ ...s, kev: true }));
-  }, []);
-  // (QueryReader below, module-level, applies URL params incl. same-route navs.)
+    const next = parseQueryState(p, {
+      kev: queryFlag(),
+      riskMin: queryNum(0, 100, 0),
+      group: queryStr(),
+      status: queryEnum(STATUS_TABS, "All"),
+      deviceId: queryStr(),
+      severity: queryEnum(["All", "Critical", "High", "Medium", "Low"], "All"),
+      q: queryStr(),
+      dateFrom: queryStr(),
+      dateTo: queryStr(),
+    });
+    setFilters({ kev: next.kev, riskMin: next.riskMin, group: next.group, status: next.status });
+    setDeviceFilter(next.deviceId);
+    setSeverityFilter(next.severity);
+    setDateFrom(next.dateFrom);
+    setDateTo(next.dateTo);
+    // A query that came from the URL applies immediately - there is no burst to
+    // debounce, and the user did not type it. `search.reset` is stable, so the
+    // reader's effect identity does not change on every render.
+    search.reset(next.q);
+    setUrlApplied(true);
+  }, [search.reset]);
+  // (QueryParamsReader below, module-level, applies URL params incl. same-route navs.)
 
   const reloadDevices = useCallback(() => {
     fetchApi("/devices")
@@ -795,8 +858,20 @@ export default function FindingsPage() {
       />
       <Content>
         <Suspense fallback={null}>
-          <QueryReader onParams={applyParams} />
+          <QueryParamsReader onParams={applyParams} />
         </Suspense>
+        {/* An unsatisfiable risk/severity pair is a filter mistake, not an
+            empty queue. Say so instead of rendering "no findings". */}
+        {!riskWindow.satisfiable && (
+          <div
+            role="status"
+            data-testid="findings-impossible-risk"
+            className="mb-3 border border-vermilion/40 rounded p-2.5 bg-vermilion/10 mono text-2xs text-vermilion"
+          >
+            Impossible filter: risk min {riskWindow.min} and severity {severityFilter} (max {Math.floor(riskWindow.max ?? 0)}) cannot both
+            match - no request was sent. Lower the risk minimum or widen the severity.
+          </div>
+        )}
         {/* Filters bar */}
         <Card>
           <Card.Header className="flex flex-row flex-wrap items-center justify-between gap-3 px-4 pt-3 pb-2">
@@ -811,8 +886,8 @@ export default function FindingsPage() {
             {/* Search CVE */}
             <div className="flex-1 min-w-[180px]">
               <SearchField
-                value={filters.q}
-                onChange={(v) => { lockScroll(); setFilters(s => ({ ...s, q: v })); }}
+                value={search.draft}
+                onChange={(v) => { lockScroll(); search.setDraft(v); }}
                 name="q"
               >
                 <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Search CVE</Label>
@@ -1078,6 +1153,13 @@ export default function FindingsPage() {
                 </Slider.Track>
               </Slider>
               <div className="flex justify-between mono text-2xs text-text-muted"><span>0</span><span>100</span></div>
+              {/* The window actually sent to the server. The severity band and
+                  the risk slider intersect here, so the analyst sees which
+                  range the request really asks for. */}
+              <div
+                data-testid="findings-effective-risk"
+                className={riskWindow.satisfiable ? "mono text-2xs text-text-muted" : "mono text-2xs text-vermilion"}
+              >{riskWindow.label}</div>
             </div>
             {/* KEV toggle — wrapper matches the Status tabs row height so the
                 switch centers on the same optical line */}
@@ -1121,13 +1203,13 @@ export default function FindingsPage() {
               {/* KB reverse-search hint: q=KBnnnn returned 0 rows but the
                   payload says whether the KB links to known CVEs — a bare
                   empty state would hide that. */}
-              {kbHint && isKbQuery(filters.q) && (
+              {kbHint && isKbQuery(search.submitted) && (
                 <div className="mb-3 border border-border-default rounded p-2.5 bg-[var(--bg-code)]">
                   <div className="mono text-xs text-text-secondary">{kbHintMessage(kbHint.kb, kbHint.cves)}</div>
                   {kbHint.cves.length > 0 && (
                     <div className="flex flex-wrap gap-1.5 mt-2">
                       {kbHint.cves.slice(0, 12).map((cve) => (
-                        <Button key={cve} variant="ghost" size="sm" className="mono text-2xs" onPress={() => setFilters(s => ({ ...s, q: cve }))}>{cve}</Button>
+                        <Button key={cve} variant="ghost" size="sm" className="mono text-2xs" onPress={() => search.reset(cve)}>{cve}</Button>
                       ))}
                     </div>
                   )}
@@ -1136,7 +1218,7 @@ export default function FindingsPage() {
               <EmptyState
                 icon="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"
                 title="No findings"
-                description={kbHint && isKbQuery(filters.q) ? "No findings match the current filters — see the KB hint above." : "No findings match current filters. Try adjusting KEV, risk, group, or search."}
+                description={kbHint && isKbQuery(search.submitted) ? "No findings match the current filters - see the KB hint above." : "No findings match current filters. Try adjusting KEV, risk, group, or search."}
               />
             </>
           ) : (

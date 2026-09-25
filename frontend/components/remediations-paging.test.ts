@@ -51,7 +51,9 @@ describe("remediations page server paging (fix #11)", () => {
     const src = remPage();
     expect(src).toContain('remParams.set("sort"');
     expect(src).toContain('remParams.set("dir"');
-    expect(src).toMatch(/\[statusFilter, page, pageSize, sortDescriptor\]/);
+    // P2 task 8 added the shared generation guard to the same dep list; the
+    // load must still re-run for each of the four paging/sort inputs.
+    expect(src).toMatch(/\[statusFilter, page, pageSize, sortDescriptor, guard\]/);
     expect(src).not.toContain("Client sorting applies");
   });
 });

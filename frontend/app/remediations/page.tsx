@@ -1,5 +1,5 @@
 "use client";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, Suspense } from "react";
 import Link from "next/link";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Button, EmptyState, ErrorState, RefreshButton } from "../../components/ui";
@@ -45,6 +45,12 @@ import {
 import type { IconType } from "react-icons";
 import { fetchApi, fetchRaw } from "../../components/api";
 import { isFallbackCandidate, fallbackSignalOf } from "../../components/remediation-fallback";
+import {
+  QueryParamsReader,
+  createGenerationGuard,
+  parseQueryState,
+  queryEnum,
+} from "../../lib/filter-query";
 
 const STATUSES = ["All", "pending_approval", "scheduled", "in_progress", "success", "verified", "failed", "verify_failed", "rolled_back", "rejected", "cancelled"] as const;
 
@@ -87,13 +93,13 @@ export default function RemediationsPage() {
   const [loading, setLoading] = useState(true);
   const [statusFilter, setStatusFilter] = useState<string>("All");
   // Deep link from dashboard kanban columns: /remediations?status=pending_approval.
-  // Legacy dispatched/executing links merge into the combined tab.
-  useEffect(() => {
-    try {
-      const s = new URLSearchParams(window.location.search).get("status");
-      if (s === "dispatched" || s === "executing") setStatusFilter("in_progress");
-      else if (s && (STATUSES as readonly string[]).includes(s)) setStatusFilter(s);
-    } catch {}
+  // Legacy dispatched/executing links merge into the combined tab. The shared
+  // reader (lib/filter-query.ts) reports mount AND same-route query changes,
+  // and the shared parse REPLACES the tab: navigating to a bare /remediations
+  // clears the status filter instead of leaving the previous route's tab on.
+  const applyParams = useCallback((p: URLSearchParams) => {
+    const raw = parseQueryState(p, { status: queryEnum(["All", "dispatched", "executing", ...STATUSES], "All") }).status;
+    setStatusFilter(raw === "dispatched" || raw === "executing" ? "in_progress" : raw);
   }, []);
   // Auto-rem daily digest (Tier 3): one rollup card per day instead of
   // per-event toasts. Acked per calendar day via localStorage.
@@ -197,15 +203,17 @@ export default function RemediationsPage() {
 
   // P2: generation guard — the 10s poller can overlap a slow fetch, and a
   // stale tick resolving last would paint old rows over fresh ones. Only the
-  // latest generation writes state.
-  const loadSeq = useRef(0);
+  // latest generation writes state. Shared with /findings and /eol
+  // (lib/filter-query.ts) so the three routes cannot drift apart. Lazy
+  // useState, not useRef: one guard per page instance, stable identity.
+  const [guard] = useState(createGenerationGuard);
   // P3: the /findings fetch below only builds the CVE map — pulling the whole
   // list every 10s is wasteful. Manual refreshes and every 6th tick (60s)
   // refresh it; the queue/devices stay on the 10s cadence.
   const findingsTick = useRef(0);
   const load = useCallback(async (manual = false) => {
-    const my = ++loadSeq.current;
-    const alive = () => my === loadSeq.current;
+    const my = guard.claim();
+    const alive = () => guard.alive(my);
     setLoadError("");
     // Manual refreshes get visible feedback (button spinner); the 10s
     // auto-refresh and initial mount pass through silently.
@@ -251,7 +259,7 @@ export default function RemediationsPage() {
     setAutoRemLoading(false);
     setLoading(false);
     setRefreshing(false);
-  }, [statusFilter, page, pageSize, sortDescriptor]);
+  }, [statusFilter, page, pageSize, sortDescriptor, guard]);
 
   useEffect(() => {
     load();
@@ -585,6 +593,9 @@ export default function RemediationsPage() {
         subtitle="Operator queue - approve, dispatch, verify, roll back. Agents execute signed commands."
       />
       <PopupToast message={autoRemMsg} />
+      <Suspense fallback={null}>
+        <QueryParamsReader onParams={applyParams} />
+      </Suspense>
       {digest && !digestHidden && (
         <div className="mx-4 lg:mx-6 mt-3">
           <Alert status={digest.breaker?.tripped || digest.needsAttention?.length > 0 ? "warning" : "success"}>
