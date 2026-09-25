@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import forge from "node-forge";
-import { loadTrustMaterial, getOrCreateCa, __setCommandKeyForTests } from "../../lib/pki.js";
+import { loadTrustMaterial, getOrCreateCa, commandKeyRecordOnDisk, __setCommandKeyForTests } from "../../lib/pki.js";
 
 const savedNodeEnv = process.env.NODE_ENV;
 const savedCaDir = process.env.VMR_CA_DIR;
@@ -124,5 +124,86 @@ describe("durable trust material", () => {
       // files it was given, and the surviving half is untouched.
       expect(fs.readdirSync(dir).sort()).toEqual([name, "commands.ed25519.json"].sort());
     }
+  });
+});
+
+describe("legacy command-key record upgrade", () => {
+  function writeLegacy(dir: string, record: unknown): void {
+    const ca = caFixture();
+    fs.writeFileSync(path.join(dir, "ca.crt"), ca.certPem, { mode: 0o644 });
+    fs.writeFileSync(path.join(dir, "ca.key"), ca.keyPem, { mode: 0o600 });
+    fs.writeFileSync(path.join(dir, "commands.ed25519.json"), JSON.stringify(record), { mode: 0o600 });
+  }
+
+  it("upgrades a pre-version production record in place, preserving the key material", () => {
+    // This is the upgrade path for a deployment that already runs with the old
+    // {publicKeyB64, privateKeyB64} file. Boot must not crash-loop, and the
+    // installed key must be preserved byte-for-byte so already-enrolled agents
+    // keep verifying.
+    const dir = disposableRoot();
+    const command = commandFixture();
+    writeLegacy(dir, { publicKeyB64: command.publicKeyB64, privateKeyB64: command.privateKeyB64 });
+    process.env.NODE_ENV = "production";
+
+    const material = loadTrustMaterial(dir);
+
+    expect(material.publicKeyB64).toBe(command.publicKeyB64);
+    expect(material.privateKeyB64).toBe(command.privateKeyB64);
+    expect(material.keyFingerprint).toBe(crypto.createHash("sha256").update(Buffer.from(command.publicKeyB64, "base64url")).digest("hex"));
+
+    const onDisk = commandKeyRecordOnDisk(dir)!;
+    expect(onDisk.version).toBe(1);
+    expect(onDisk.publicKeyB64).toBe(command.publicKeyB64);
+    expect(onDisk.privateKeyB64).toBe(command.privateKeyB64);
+    expect(onDisk.keyId).toBeTruthy();
+    expect(onDisk.keyFingerprint).toBe(material.keyFingerprint);
+    // No temporary file is left behind by the atomic rewrite.
+    expect(fs.readdirSync(dir).filter((n) => n.includes("tmp"))).toEqual([]);
+  });
+
+  it("upgrades the same way in development, so the file converges once", () => {
+    const dir = disposableRoot();
+    const command = commandFixture();
+    writeLegacy(dir, { publicKeyB64: command.publicKeyB64, privateKeyB64: command.privateKeyB64 });
+    process.env.NODE_ENV = "development";
+    loadTrustMaterial(dir);
+    expect(commandKeyRecordOnDisk(dir)!.version).toBe(1);
+  });
+
+  it("fails closed on a legacy record whose halves do not match, and never rewrites it", () => {
+    const dir = disposableRoot();
+    const a = commandFixture();
+    const b = commandFixture();
+    const legacy = { publicKeyB64: a.publicKeyB64, privateKeyB64: b.privateKeyB64 };
+    writeLegacy(dir, legacy);
+    const before = fs.readFileSync(path.join(dir, "commands.ed25519.json"), "utf8");
+    process.env.NODE_ENV = "production";
+
+    expect(() => loadTrustMaterial(dir)).toThrow(/TRUST_MATERIAL_MALFORMED/);
+    expect(fs.readFileSync(path.join(dir, "commands.ed25519.json"), "utf8")).toBe(before);
+  });
+
+  it("fails closed on a malformed legacy record, and never regenerates a key", () => {
+    for (const legacy of [
+      { publicKeyB64: "not-base64url-$$$", privateKeyB64: "also-not-a-key" },
+      { publicKeyB64: "AAAA" },
+      {},
+    ]) {
+      const dir = disposableRoot();
+      writeLegacy(dir, legacy);
+      const before = fs.readFileSync(path.join(dir, "commands.ed25519.json"), "utf8");
+      process.env.NODE_ENV = "production";
+      expect(() => loadTrustMaterial(dir)).toThrow(/TRUST_MATERIAL_MALFORMED/);
+      expect(fs.readFileSync(path.join(dir, "commands.ed25519.json"), "utf8")).toBe(before);
+    }
+  });
+
+  it("rejects an unversioned record that carries a mismatched declared fingerprint", () => {
+    const dir = disposableRoot();
+    const command = commandFixture();
+    writeLegacy(dir, { publicKeyB64: command.publicKeyB64, privateKeyB64: command.privateKeyB64, keyFingerprint: "f".repeat(64) });
+    process.env.NODE_ENV = "production";
+    expect(() => loadTrustMaterial(dir)).toThrow(/TRUST_MATERIAL_MALFORMED/);
+    expect(commandKeyRecordOnDisk(dir)!.version).toBeUndefined();
   });
 });

@@ -121,10 +121,27 @@ function decodeBase64Url(value: unknown, expectedLength: number): Buffer | null 
   }
 }
 
-function commandKeyFromRecord(record: any, allowLegacy: boolean): CommandKeyRecord {
+interface ParsedCommandRecord {
+  record: CommandKeyRecord;
+  /** True when the on-disk record carried no `version` (the pre-v1 file). */
+  legacy: boolean;
+}
+
+/**
+ * Validate a command-key record and normalize it to v1.
+ *
+ * A record with no `version` is the pre-v1 deployment file. It is accepted only
+ * when the full validation below passes: 32-byte Ed25519 halves, a real
+ * keypair round-trip, matching public/private halves, and a declared
+ * fingerprint (if any) equal to the derived one. Acceptance never means trust
+ * in weaker material — it means an already-installed key can be carried
+ * forward, so already-enrolled agents keep verifying after the upgrade.
+ */
+function commandKeyFromRecord(record: any): ParsedCommandRecord {
   const version = record?.version;
-  if (version !== 1 && !(allowLegacy && version === undefined)) {
-    throw new TrustMaterialError('TRUST_MATERIAL_MALFORMED', 'command key record must declare version 1');
+  const legacy = version === undefined;
+  if (version !== 1 && !legacy) {
+    throw new TrustMaterialError('TRUST_MATERIAL_MALFORMED', `unsupported command key record version: ${JSON.stringify(version)?.slice(0, 32)}`);
   }
   const publicKeyB64 = record?.publicKeyB64 ?? record?.x;
   const privateKeyB64 = record?.privateKeyB64 ?? record?.d;
@@ -147,15 +164,18 @@ function commandKeyFromRecord(record: any, allowLegacy: boolean): CommandKeyReco
     throw new TrustMaterialError('TRUST_MATERIAL_MALFORMED', 'command key fingerprint does not match');
   }
   return {
-    version: 1,
-    keyId: keyId || keyFingerprint.slice(0, 16),
-    publicKeyB64: String(publicKeyB64),
-    privateKeyB64: String(privateKeyB64),
-    keyFingerprint,
+    legacy,
+    record: {
+      version: 1,
+      keyId: keyId || keyFingerprint.slice(0, 16),
+      publicKeyB64: String(publicKeyB64),
+      privateKeyB64: String(privateKeyB64),
+      keyFingerprint,
+    },
   };
 }
 
-function parseCommandRecord(paths: ReturnType<typeof trustPaths>, allowLegacy: boolean): CommandKeyRecord {
+function parseCommandRecord(paths: ReturnType<typeof trustPaths>): CommandKeyRecord {
   const raw = readTrustFile(paths.command, 'TRUST_MATERIAL_MISSING');
   let parsed: any;
   try {
@@ -163,7 +183,45 @@ function parseCommandRecord(paths: ReturnType<typeof trustPaths>, allowLegacy: b
   } catch {
     throw new TrustMaterialError('TRUST_MATERIAL_MALFORMED', 'command key record is not valid JSON');
   }
-  return commandKeyFromRecord(parsed, allowLegacy);
+  const { record, legacy } = commandKeyFromRecord(parsed);
+  if (legacy) upgradeLegacyCommandRecord(paths, record);
+  return record;
+}
+
+/**
+ * One-time, forward-only v0 -> v1 upgrade of the command-key file.
+ *
+ * This is reached only after `commandKeyFromRecord` has already validated the
+ * legacy record, so the write below is a metadata upgrade and never a key
+ * change: `publicKeyB64` / `privateKeyB64` are the exact strings that were just
+ * validated, so every already-enrolled agent keeps verifying.
+ *
+ * A write failure is deliberately NOT fatal. The material on disk is valid and
+ * usable; only the `version` field is missing. Refusing to boot here would
+ * re-create exactly the upgrade crash-loop this migration exists to remove, for
+ * a purely cosmetic field, so the condition is logged loudly instead.
+ */
+function upgradeLegacyCommandRecord(paths: ReturnType<typeof trustPaths>, record: CommandKeyRecord): void {
+  try {
+    writeTrustAtomic(paths.command, JSON.stringify(record, null, 2) + '\n', 0o600);
+    logger.warn({ keyId: record.keyId, keyFingerprint: record.keyFingerprint }, '[pki] upgraded legacy command key record to version 1');
+  } catch (error: any) {
+    logger.warn({ err: String(error?.message || error), commandKey: paths.command }, '[pki] could not persist the v1 command key upgrade; continuing with the validated legacy record');
+  }
+}
+
+/**
+ * Read the command-key file exactly as stored, with no validation and no
+ * upgrade. Used by operators and tests to inspect on-disk state.
+ */
+export function commandKeyRecordOnDisk(dir: string): Record<string, unknown> | null {
+  const file = trustPaths(dir).command;
+  if (!fs.existsSync(file)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
 }
 
 /** Atomic, same-directory replacement used for every trust file write. */
@@ -212,7 +270,7 @@ export function __setTrustMaterialForTests(value: { commandKey?: Partial<Command
     caCache.clear();
     return;
   }
-  const commandKey = value.commandKey ? commandKeyFromRecord({ version: 1, keyId: value.commandKey.keyId, publicKeyB64: value.commandKey.publicKeyB64, privateKeyB64: value.commandKey.privateKeyB64, keyFingerprint: value.commandKey.keyFingerprint }, false) : undefined;
+  const commandKey = value.commandKey ? commandKeyFromRecord({ version: 1, keyId: value.commandKey.keyId, publicKeyB64: value.commandKey.publicKeyB64, privateKeyB64: value.commandKey.privateKeyB64, keyFingerprint: value.commandKey.keyFingerprint }).record : undefined;
   injectedTrust = { commandKey, caCertPem: value.caCertPem, caKeyPem: value.caKeyPem };
   caCache.clear();
 }
@@ -239,7 +297,7 @@ export function loadTrustMaterial(dir: string): TrustMaterial {
     throw new TrustMaterialError('TRUST_MATERIAL_MISSING', 'CA and command key material is required');
   }
   const ca = parseCaMaterial(paths);
-  const commandKey = parseCommandRecord(paths, !isProduction());
+  const commandKey = parseCommandRecord(paths);
   return {
     dir: paths.dir,
     caCertPem: ca.certPem,
@@ -254,9 +312,11 @@ export function loadTrustMaterial(dir: string): TrustMaterial {
 }
 
 // Production boot is fail-closed: an established trust directory is never
-// repaired or replaced as a side effect of importing the application. The
-// check lives beside the material owner so every production entry point (not
-// just enrollment) observes the same invariant.
+// regenerated or have its key material replaced as a side effect of importing
+// the application. The one permitted side effect is the forward-only v0 -> v1
+// upgrade of a pre-version command-key file, which rewrites the same validated
+// key halves. The check lives beside the material owner so every production
+// entry point (not just enrollment) observes the same invariant.
 if (isProduction()) {
   try {
     loadTrustMaterial(trustDir());
@@ -268,7 +328,7 @@ if (isProduction()) {
 function commandRecordForFile(dir: string): CommandKeyRecord | null {
   const paths = trustPaths(dir);
   if (!fs.existsSync(paths.command)) return null;
-  return parseCommandRecord(paths, !isProduction());
+  return parseCommandRecord(paths);
 }
 
 function ensureCommandRecord(dir: string): CommandKeyRecord {
@@ -310,7 +370,7 @@ function envInjectedCommandRecord(): CommandKeyRecord | null {
     keyId: process.env.VMR_TEST_COMMAND_KEY_ID || process.env.VMR_P0_PROBE_COMMAND_KEY_ID || 'injected-test-key',
     publicKeyB64,
     privateKeyB64,
-  }, false);
+  }).record;
 }
 
 function activeCommandRecord(): CommandKeyRecord {

@@ -1,13 +1,210 @@
 # VMR - Windows Native Run (PowerShell, no Docker/WSL/Linux/Python)
 # Requires: Node 20+, Go 1.27+ (only if building agent; Go 1.20.14 at
 # C:\tools\go-1.20.14 for the Win7 legacy artifact)
+#
+# TWO MODES - read before you rely on either one:
+#
+#   .\run-windows.ps1              Local DEVELOPMENT mode (default).
+#                                  Uses compiled production *builds*
+#                                  (node dist/main.js, next start) but
+#                                  NODE_ENV is NOT "production".
+#                                  A convenience/dev launcher, NOT a
+#                                  production security boundary.
+#
+#   .\run-windows.ps1 -Production  Real production mode. Sets NODE_ENV=production
+#                                  and REFUSES TO START unless every prerequisite
+#                                  below is satisfied. Use this for any host an
+#                                  adversary can reach.
+#
+#   -Production prerequisites (all enforced before any process is launched):
+#     * VMR_PUBLIC_URL is an absolute https:// URL (the pinned installer/bootstrap
+#       origin; SERVER_URL is accepted as an alias and promoted to VMR_PUBLIC_URL)
+#     * JWT_SECRET and ENROLL_TOKEN_SECRET are set, non-default, non-placeholder
+#     * TLS_KEY_PATH and TLS_CERT_PATH point to files that exist
+#     * the trust dir holds CA + command key material (the backend itself
+#       refuses to boot without it in production)
+#
+#   Settings are read from the current environment first, then backend/.env -
+#   matching dotenv semantics, where a pre-set variable is NOT overridden.
+param([switch]$Production)
+
 Set-Location $PSScriptRoot
+# Repo root, resolved once. Kept in its own variable so the configuration gate
+# below is testable in isolation (scripts/check-run-windows-contract.ps1 loads
+# these functions without a $PSScriptRoot).
+$VmrRoot = $PSScriptRoot
 Write-Host "=== VMR Windows Native Start (PowerShell) ===" -ForegroundColor Cyan
 
 # Quiet, deterministic tooling output: no audit/funding spam, no npm warnings,
 # no Prisma update banner. Behavior of the tools themselves is unchanged.
 $env:CHECKPOINT_DISABLE = "1"
 $NpmQuiet = @("--no-audit", "--no-fund", "--loglevel=error")
+
+# Secret values that must never reach a production boot. The first two are the
+# backend's own hard-coded development defaults (backend/src/main.ts); the rest
+# are the placeholders shipped in backend/.env.example, which an operator can
+# copy verbatim by accident.
+$ForbiddenProductionSecrets = @(
+  'dev_only_change_me_32_chars_min',
+  'dev_enroll_secret_change_me',
+  'change_me_to_32+_chars_random_in_production',
+  'change_me_enroll_secret_32_chars'
+)
+
+# Read backend/.env into a hashtable. Used only for configuration the launcher
+# itself must validate; the backend still loads that file itself.
+function Read-DotEnv($path) {
+  $values = @{}
+  if (-not (Test-Path -LiteralPath $path)) { return $values }
+  foreach ($line in [System.IO.File]::ReadAllLines($path)) {
+    $trimmed = $line.Trim()
+    if ($trimmed -eq '' -or $trimmed.StartsWith('#')) { continue }
+    if ($trimmed.StartsWith('export ')) { $trimmed = $trimmed.Substring(7).Trim() }
+    $eq = $trimmed.IndexOf('=')
+    if ($eq -lt 1) { continue }
+    $key = $trimmed.Substring(0, $eq).Trim()
+    $val = $trimmed.Substring($eq + 1).Trim()
+    if (($val.StartsWith('"') -and $val.EndsWith('"') -and $val.Length -ge 2) -or
+        ($val.StartsWith("'") -and $val.EndsWith("'") -and $val.Length -ge 2)) {
+      $val = $val.Substring(1, $val.Length - 2)
+    }
+    if ($key -ne '') { $values[$key] = $val }
+  }
+  return $values
+}
+
+$DotEnv = Read-DotEnv (Join-Path $VmrRoot "backend\.env")
+
+# Effective value of a setting: the live environment wins over backend/.env,
+# exactly as dotenv behaves for the backend process.
+function Get-VmrSetting($name) {
+  $fromEnv = [Environment]::GetEnvironmentVariable($name)
+  if (-not [string]::IsNullOrWhiteSpace($fromEnv)) { return $fromEnv.Trim() }
+  if ($DotEnv.ContainsKey($name)) {
+    $v = [string]$DotEnv[$name]
+    if (-not [string]::IsNullOrWhiteSpace($v)) { return $v.Trim() }
+  }
+  return ''
+}
+
+function Test-ProductionSecret($name) {
+  $value = Get-VmrSetting $name
+  if ([string]::IsNullOrWhiteSpace($value)) {
+    return "$name is not set. -Production refuses to start without it."
+  }
+  if ($ForbiddenProductionSecrets -contains $value) {
+    return "$name is still a shipped development default/placeholder. Set a unique random value (32+ chars)."
+  }
+  if ($value -match '(?i)change[_-]?me') {
+    return "$name looks like an unfilled placeholder ('$value'). Set a unique random value (32+ chars)."
+  }
+  if ($value.Length -lt 16) {
+    return "$name is only $($value.Length) characters; use at least 16 (32+ recommended)."
+  }
+  return ''
+}
+
+# Validates every production prerequisite. Returns an array of actionable
+# problems; an empty array means the deployment may start.
+function Get-ProductionProblems() {
+  $problems = @()
+
+  $publicUrl = Get-VmrSetting 'VMR_PUBLIC_URL'
+  if ([string]::IsNullOrWhiteSpace($publicUrl)) { $publicUrl = Get-VmrSetting 'SERVER_URL' }
+  if ([string]::IsNullOrWhiteSpace($publicUrl)) {
+    $problems += "VMR_PUBLIC_URL is not set. -Production needs the absolute public https URL that agents connect to, e.g. https://vmr.example.com (SERVER_URL is accepted as an alias)."
+  } else {
+    $parsed = $null
+    $isAbsolute = [System.Uri]::TryCreate($publicUrl, [System.UriKind]::Absolute, [ref]$parsed)
+    if (-not $isAbsolute -or $parsed.Scheme -ne 'https') {
+      $problems += "VMR_PUBLIC_URL must be an absolute https:// URL (got '$publicUrl'). Plain http is not acceptable in production."
+    } elseif ($parsed.AbsolutePath -ne '/' -or $parsed.Query -ne '' -or $parsed.Fragment -ne '' -or $parsed.UserInfo -ne '') {
+      # The backend normalizes this down to a bare origin, so a path/query here
+      # would be silently dropped and the "Pinned origin" line below would lie.
+      $problems += "VMR_PUBLIC_URL must be a bare origin with no path, query, fragment or credentials (got '$publicUrl')."
+    }
+  }
+
+  foreach ($secret in @('JWT_SECRET', 'ENROLL_TOKEN_SECRET')) {
+    $problem = Test-ProductionSecret $secret
+    if ($problem -ne '') { $problems += $problem }
+  }
+
+  foreach ($tls in @(
+    @{ Name = 'TLS_KEY_PATH'; Label = 'TLS private key' },
+    @{ Name = 'TLS_CERT_PATH'; Label = 'TLS certificate' }
+  )) {
+    $name = $tls['Name']
+    $label = $tls['Label']
+    $value = Get-VmrSetting $name
+    if ([string]::IsNullOrWhiteSpace($value)) {
+      $problems += "$name is not set. -Production requires a $label path; plain HTTP exposes JWTs, enroll tokens and device identity."
+    } elseif (-not (Test-Path -LiteralPath $value)) {
+      $problems += "$name points at '$value', which does not exist."
+    }
+  }
+
+  $pkiDir = Get-VmrSetting 'VMR_CA_DIR'
+  if ([string]::IsNullOrWhiteSpace($pkiDir)) { $pkiDir = Join-Path $VmrRoot "backend\data\pki" }
+  foreach ($f in @('ca.crt', 'ca.key', 'commands.ed25519.json')) {
+    if (-not (Test-Path -LiteralPath (Join-Path $pkiDir $f))) {
+      $problems += "Trust material '$f' is missing from '$pkiDir'. The backend refuses to boot in production without it."
+    }
+  }
+
+  return $problems
+}
+
+# Resolve the boot mode BEFORE anything expensive happens, so a misconfigured
+# production run fails in seconds instead of after a full install + build, and
+# long before any process is launched.
+if ($Production) {
+  $ProductionProblems = @(Get-ProductionProblems)
+  if ($ProductionProblems.Count -gt 0) {
+    Write-Host ""
+    Write-Host "REFUSING TO START: -Production requires a complete production configuration." -ForegroundColor Red
+    Write-Host ""
+    foreach ($p in $ProductionProblems) { Write-Host "  * $p" -ForegroundColor Red }
+    Write-Host ""
+    Write-Host "Fix the items above (backend\.env or your environment) and re-run - or drop -Production" -ForegroundColor Yellow
+    Write-Host "to start in local development mode, which is NOT a production security boundary." -ForegroundColor Yellow
+    Write-Host ""
+    exit 1
+  }
+  $env:NODE_ENV = "production"
+  # Promote SERVER_URL so the pinned origin is deterministic rather than
+  # dependent on which variable the operator happened to set.
+  if ([string]::IsNullOrWhiteSpace((Get-VmrSetting 'VMR_PUBLIC_URL'))) {
+    $fromServer = Get-VmrSetting 'SERVER_URL'
+    if (-not [string]::IsNullOrWhiteSpace($fromServer)) { $env:VMR_PUBLIC_URL = $fromServer }
+  }
+  # Export every validated setting so the child processes inherit exactly what
+  # was checked (dotenv would re-read backend/.env anyway, but pinning them here
+  # makes the validated values authoritative).
+  foreach ($k in @('VMR_PUBLIC_URL', 'JWT_SECRET', 'ENROLL_TOKEN_SECRET', 'TLS_KEY_PATH', 'TLS_CERT_PATH')) {
+    $v = Get-VmrSetting $k
+    if (-not [string]::IsNullOrWhiteSpace($v)) { Set-Item -Path "Env:$k" -Value $v }
+  }
+  Write-Host "Boot mode: PRODUCTION (NODE_ENV=production)" -ForegroundColor Green
+  Write-Host "  Pinned origin: $env:VMR_PUBLIC_URL" -ForegroundColor Green
+} else {
+  # Development mode: NODE_ENV is deliberately NOT production. Pin the bootstrap
+  # origin anyway, so installer origin pinning is a deterministic loopback value
+  # rather than something a caller can steer with a Host header or query string.
+  $devOrigin = Get-VmrSetting 'VMR_PUBLIC_URL'
+  if ([string]::IsNullOrWhiteSpace($devOrigin)) { $devOrigin = "http://localhost:3001" }
+  # Export it so the child processes and the banner below agree with what the
+  # launcher decided (dotenv would read backend/.env again otherwise).
+  Set-Item -Path 'Env:VMR_PUBLIC_URL' -Value $devOrigin
+  Write-Host "  VMR_PUBLIC_URL=$devOrigin (installer origin pinning is not caller-controlled)" -ForegroundColor Gray
+  Write-Host ""
+  Write-Host "!! DEVELOPMENT MODE - NOT A PRODUCTION SECURITY BOUNDARY !!" -ForegroundColor Yellow
+  Write-Host "   Compiled production builds are used, but NODE_ENV is not 'production'." -ForegroundColor Yellow
+  Write-Host "   JWT/enroll secrets may be defaults and traffic may be plain HTTP." -ForegroundColor Yellow
+  Write-Host "   Anyone who can reach this host can act against it. For a real deployment run:" -ForegroundColor Yellow
+  Write-Host "       .\run-windows.ps1 -Production" -ForegroundColor Yellow
+  Write-Host ""
+}
 
 function Test-Cmd($name) {
   try { Get-Command $name -ErrorAction Stop | Out-Null; return $true } catch { return $false }
@@ -120,8 +317,8 @@ Write-Host "  Frontend build OK" -ForegroundColor Green
 if (Test-Cmd go) {
   $AgentOk = $true
   try {
-    $AgentSrc = Join-Path $PSScriptRoot "agent\supervisor"
-    $AgentDist = Join-Path $PSScriptRoot "agent\dist"
+    $AgentSrc = Join-Path $VmrRoot "agent\supervisor"
+    $AgentDist = Join-Path $VmrRoot "agent\dist"
     Push-Location $AgentSrc
     New-Item -ItemType Directory -Path $AgentDist -Force | Out-Null
     $OldGoos = $env:GOOS
@@ -175,13 +372,20 @@ if (Test-Cmd go) {
   else { Write-Host "  Agent build skipped (Go build failed - start continues)" -ForegroundColor Gray }
 } else { Write-Host "  Agent build skipped (Go not on PATH - start continues)" -ForegroundColor Gray }
 
-Write-Host "[5/5] Starting backend and frontend (PRODUCTION builds from step 4)..." -ForegroundColor Yellow
+Write-Host "[5/5] Starting backend and frontend (compiled production builds from step 4)..." -ForegroundColor Yellow
 $backend = Start-Process -FilePath "cmd" -ArgumentList "/k title VMR Backend && npm --prefix backend run start" -WindowStyle Normal -PassThru
 Start-Sleep -Seconds 2
 $frontend = Start-Process -FilePath "cmd" -ArgumentList "/k title VMR Frontend && npm --prefix frontend run start" -WindowStyle Normal -PassThru
 
 Write-Host ""
 Write-Host "=== VMR Running on Windows (no WSL) ===" -ForegroundColor Cyan
+if ($Production) {
+  Write-Host "Mode:      PRODUCTION (NODE_ENV=production, origin pinned, TLS required)" -ForegroundColor Green
+  Write-Host "Origin:    $env:VMR_PUBLIC_URL" -ForegroundColor Green
+} else {
+  Write-Host "Mode:      DEVELOPMENT - not a production security boundary" -ForegroundColor Yellow
+  Write-Host "Origin:    $env:VMR_PUBLIC_URL" -ForegroundColor Yellow
+}
 Write-Host "Backend:  http://localhost:3001/health"
 Write-Host "Frontend: http://localhost:3000"
 Write-Host "Login:    admin@vmr.local / Admin123!  (analyst/operator/auditor/viewer)"

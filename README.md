@@ -13,7 +13,34 @@ run-windows.bat
 REM Option 2: PowerShell (recommended, shows health check)
 powershell -ExecutionPolicy Bypass -File .\run-windows.ps1
 ```
-What it does (all Windows-native):
+### Development vs production boot modes
+
+The launcher has two modes. **The default is a local development launcher and is NOT a production security boundary** — it uses compiled production *builds*, but `NODE_ENV` is not `production`, secrets may be defaults, and traffic may be plain HTTP. It prints a warning saying so on every start.
+
+| | Default (dev) | `-Production` |
+| --- | --- | --- |
+| Command | `.\run-windows.ps1` / `run-windows.bat` | `.\run-windows.ps1 -Production` |
+| `NODE_ENV` | not `production` | `production` |
+| Origin pinning | `VMR_PUBLIC_URL` defaults to `http://localhost:3001` | must be an absolute **https** bare origin (`SERVER_URL` accepted as an alias) |
+| Secrets | may be defaults | `JWT_SECRET` + `ENROLL_TOKEN_SECRET` required, non-default, non-placeholder |
+| TLS | not required | `TLS_KEY_PATH` + `TLS_CERT_PATH` must point to existing files |
+| Trust material | created on first run | `ca.crt`, `ca.key`, `commands.ed25519.json` must exist |
+| On misconfiguration | starts (with a warning) | **refuses to start** with an actionable list, before installing, building, or launching anything |
+
+Settings are read from your environment first, then `backend/.env` — matching dotenv, a pre-set variable is not overridden.
+
+```powershell
+REM Real production. Refuses to start until everything below is configured:
+REM   VMR_PUBLIC_URL        absolute https:// origin, e.g. https://vmr.example.com
+REM   JWT_SECRET            unique random value, 32+ chars
+REM   ENROLL_TOKEN_SECRET   unique random value, 32+ chars
+REM   TLS_KEY_PATH          path to an existing PEM private key
+REM   TLS_CERT_PATH         path to an existing PEM certificate
+REM   backend\data\pki      ca.crt + ca.key + commands.ed25519.json
+powershell -ExecutionPolicy Bypass -File .\run-windows.ps1 -Production
+```
+
+What it does in **both** modes (all Windows-native):
 1. `npm install` (root + backend + frontend) — no Linux
 2. SQLite at `backend/prisma/dev.db` via `prisma/schema.sqlite.prisma` (no postgres, no docker)
 3. `npx prisma migrate` + `npx tsx src/seed.ts` (default tenant + RBAC users + policies; CVE catalog is scanner-built only — no seeded vulns, no demo hosts)
