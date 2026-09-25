@@ -27,8 +27,15 @@ beforeAll(async () => {
       await prisma.finding.deleteMany({ where: { id: 'f_evtest_ok' } }).catch(() => {});
       await prisma.device.deleteMany({ where: { id: 'dev_evtest_ok' } }).catch(() => {});
       await prisma.vulnerability.deleteMany({ where: { cveId: 'CVE-2099-07701' } }).catch(() => {});
+      // A fresh checkout has no dev.db, so the throwaway test DB is schema-only
+      // and has no seeded tenant; create it rather than assuming 't_default'
+      // exists (the device FK then fails and the whole suite is skipped).
+      // Deliberately NOT deleted in afterAll: test.db is copied once per RUN,
+      // not per file, and a later suite that does
+      // `tenant.findFirst({ name: 'default' })` would otherwise fall through to
+      // a hardcoded 't_default' that does not exist and fail its device INSERT.
       const dflt = await prisma.tenant.findFirst({ where: { name: 'default' } });
-      const tenantId = dflt?.id || 't_default';
+      const tenantId = (dflt || await prisma.tenant.create({ data: { name: 'default' } as any })).id;
       await prisma.device.create({ data: { id: 'dev_evtest_ok', tenantId, hostname: 'evtest-ok', os: 'Linux', osVersion: '22.04', arch: 'x64' } as any });
       const vuln = await prisma.vulnerability.create({ data: { cveId: 'CVE-2099-07701', cvss: 5.0, kev: false, description: 'evidence-test fixture' } as any });
       await prisma.finding.create({ data: { id: 'f_evtest_ok', tenantId, deviceId: 'dev_evtest_ok', vulnerabilityId: vuln.id, status: 'open', riskScore: 40, evidenceJson: JSON.stringify({ software: { name: 'evtest-pkg', version: '1.0' } }) } as any });
@@ -82,7 +89,63 @@ describe('evidence path-traversal guard (Fix 2)', () => {
       .set('Authorization', bearer('Analyst'));
     expect(get.status).toBe(200);
     expect(get.body.evidence?.deviceId).toBe('dev_evtest_ok');
-    expect(get.body.evidence?.attestationSig).toMatch(/^ed25519:/);
+    // AG-003: this row carries NO device proof, so it is unverified and the
+    // recorded marker is the server's own - which is deliberately not an
+    // `ed25519:` signature, so it can never be mistaken for device proof.
+    // This assertion previously pinned /^ed25519:/, i.e. it pinned the exact
+    // behaviour I3 removed.
+    expect(get.body.evidence?.verified).toBe(false);
+    expect(get.body.evidence?.attestationSig).toMatch(/^server-attestation:v1:/);
+    expect(get.body.evidence?.verifiedReason).toMatch(/unverified/i);
+  });
+
+  it('a caller-supplied signature string cannot make a row verified', async () => {
+    const post = await request(app).post('/api/v1/reports/evidence')
+      .set('Authorization', bearer('Analyst'))
+      .send({
+        deviceId: 'dev_evtest_ok', findingId: 'f_evtest_ok',
+        preJson: { v: 3 }, postJson: { v: 4 },
+        attestationSig: 'ed25519:totally-made-up-signature-value',
+      });
+    expect(post.status).toBe(201);
+    const get = await request(app).get('/api/v1/reports/evidence/dev_evtest_ok/f_evtest_ok/diff')
+      .set('Authorization', bearer('Analyst'));
+    expect(get.body.evidence?.verified).toBe(false);
+    // The caller's string is kept for forensics, clearly not load-bearing.
+    expect(get.body.evidence?.claimedAttestationSig).toBe('ed25519:totally-made-up-signature-value');
+    expect(get.body.evidence?.attestationSig).toMatch(/^server-attestation:v1:/);
+  });
+
+  it('the request body cannot assert its own verification', async () => {
+    const post = await request(app).post('/api/v1/reports/evidence')
+      .set('Authorization', bearer('Analyst'))
+      .send({
+        deviceId: 'dev_evtest_ok', findingId: 'f_evtest_ok',
+        preJson: { v: 5 }, postJson: { v: 6 },
+        verified: true,
+      });
+    expect(post.status).toBe(201);
+    const get = await request(app).get('/api/v1/reports/evidence/dev_evtest_ok/f_evtest_ok/diff')
+      .set('Authorization', bearer('Analyst'));
+    expect(get.body.evidence?.verified).toBe(false);
+  });
+
+  it('rejects an over-long or non-string attestationSig', async () => {
+    const long = await request(app).post('/api/v1/reports/evidence')
+      .set('Authorization', bearer('Analyst'))
+      .send({ deviceId: 'dev_evtest_ok', findingId: 'f_evtest_ok', preJson: { v: 7 }, postJson: { v: 8 }, attestationSig: 'a'.repeat(513) });
+    expect(long.status).toBe(400);
+    const nonString = await request(app).post('/api/v1/reports/evidence')
+      .set('Authorization', bearer('Analyst'))
+      .send({ deviceId: 'dev_evtest_ok', findingId: 'f_evtest_ok', preJson: { v: 9 }, postJson: { v: 10 }, attestationSig: { a: 1 } });
+    expect(nonString.status).toBe(400);
+  });
+
+  it('rejects a resultProof that is not an object', async () => {
+    const r = await request(app).post('/api/v1/reports/evidence')
+      .set('Authorization', bearer('Analyst'))
+      .send({ deviceId: 'dev_evtest_ok', findingId: 'f_evtest_ok', preJson: { v: 11 }, postJson: { v: 12 }, resultProof: 'nope' });
+    expect(r.status).toBe(400);
   });
 
   it('unit: safeEvidenceSegment allow-list + storeEvidence rejects traversal segments', async () => {

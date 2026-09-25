@@ -5,7 +5,9 @@
   "type": "module",
   "scripts": {
     "dev": "tsx watch src/main.ts",
-    "build": "tsc -p tsconfig.json",
+    "build": "npm run build:src && npm run build:scripts",
+    "build:src": "tsc -p tsconfig.json",
+    "build:scripts": "tsc -p tsconfig.scripts.json",
     "start": "node dist/main.js",
     "lint": "tsc -p tsconfig.check.json --noEmit",
     "test": "npm run test:sqlite -- --coverage",
@@ -15,6 +17,7 @@
     "prisma:generate:postgres": "prisma generate --schema=prisma/schema.prisma",
     "prisma:migrate": "prisma migrate dev --schema=prisma/schema.sqlite.prisma",
     "prisma:migrate:deploy": "prisma migrate deploy --schema=prisma/schema.sqlite.prisma",
+    "prisma:migrate:postgres": "node dist-scripts/migrate-postgres.js --database-url \"$DATABASE_URL\" --dir prisma/postgres-migrations --baseline prisma/postgres-migrations/20260924000000_baseline/migration.sql",
     "seed": "tsx src/seed.ts",
     "seed:lifecycle": "tsx scripts/seed-lifecycle.ts",
     "intel:windows": "tsx scripts/sync-windows-cves.ts"

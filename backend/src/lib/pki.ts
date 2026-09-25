@@ -620,12 +620,42 @@ function readCrlCached(): string[] {
     return crlCache.list;
   }
 }
+/**
+ * Revoke a device cert by appending its serial to the CRL.
+ *
+ * Durability is the whole point of this function, so it writes the way every
+ * other trust file is written: `writeTrustAtomic` (same-directory temp file,
+ * fsync, rename, directory fsync) after `mkdir -p` of the trust dir.
+ *
+ * The previous version used a bare `fs.writeFileSync`. Two ways that silently
+ * de-revoked certificates:
+ *
+ *   1. the trust dir did not exist -> writeFileSync threw ENOENT, and BOTH
+ *      callers wrapped this in `try {} catch {}`. The revocation was dropped on
+ *      the floor with no error anywhere, and the device certificate stayed
+ *      valid.
+ *   2. a crash or full disk mid-write left a TORN crl.json. readCrlCached's
+ *      catch then served an EMPTY list - `crlCache = { list: prev?.list ?? [] }`
+ *      - so every previously-revoked serial silently re-validated for the whole
+ *      CRL_TTL window. A revocation list that fails open is worse than no list.
+ *
+ * The write is therefore atomic, and a failure PROPAGATES. A caller that cannot
+ * durably record a revocation must not be allowed to pretend it did.
+ */
 export function revokeDeviceCert(serial: string): void {
   const norm = (s: string) => s.replace(/^0+/, '').toLowerCase();
   let crl: string[] = [];
-  try { crl = JSON.parse(fs.readFileSync(crlPath(), 'utf8')); } catch {}
+  try {
+    const parsed = JSON.parse(fs.readFileSync(crlPath(), 'utf8'));
+    if (Array.isArray(parsed)) crl = parsed.map((entry) => String(entry));
+  } catch {
+    // A missing or unreadable CRL is a fresh/empty list, not a reason to skip
+    // the revocation being asked for.
+  }
   if (!crl.some((s) => norm(s) === norm(serial))) crl.push(serial);
-  fs.writeFileSync(crlPath(), JSON.stringify(crl, null, 2));
+  // Atomic + parent dir created + errors thrown. Never a torn list, never a
+  // silently dropped revocation.
+  writeTrustAtomic(crlPath(), JSON.stringify(crl, null, 2) + '\n', 0o644);
   crlCache = null; // invalidate so the next isRevoked sees the revocation
 }
 

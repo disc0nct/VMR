@@ -20,8 +20,21 @@ RUN npm install
 # Generate Prisma client for the postgresql datasource (schema.prisma uses postgresql)
 RUN npx prisma generate --schema=prisma/schema.prisma
 COPY tsconfig.json ./
+COPY tsconfig.scripts.json ./
 COPY src ./src
 COPY certs ./certs
 RUN npx tsc -p tsconfig.json
+# The PostgreSQL migration runner. tsconfig.json is rootDir "src", so this needs
+# its own project or the runner is absent from the image entirely - and without
+# it the database has no CommandNonce / CommandResultReceipt / DeviceResultKey
+# tables (every dispatch 500s, every device result 401s).
+COPY scripts ./scripts
+RUN npx tsc -p tsconfig.scripts.json
+# ENTRYPOINT (not a CMD chain) so the migration is ordered ahead of the server
+# for ANY command override, and so a migration failure stops the container
+# instead of starting a half-migrated database. See docker-entrypoint.sh.
+COPY docker-entrypoint.sh /usr/local/bin/vmr-entrypoint.sh
+RUN chmod +x /usr/local/bin/vmr-entrypoint.sh
 EXPOSE 3001
+ENTRYPOINT ["/usr/local/bin/vmr-entrypoint.sh"]
 CMD ["node", "dist/main.js"]

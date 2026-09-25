@@ -141,17 +141,99 @@ func jsonString(s string) (string, error) {
 	return b.String(), nil
 }
 
-// canonicalNumber renders a float64 the way JSON.stringify does: integral
-// values below 1e21 print without an exponent, everything else uses the
-// shortest round-trip form.
+// canonicalNumber renders a float64 exactly as ECMAScript Number::toString
+// (and therefore JSON.stringify) does. TypeScript is the SIGNER and Go is the
+// VERIFIER, so this function is the whole cross-language number contract: any
+// divergence produces a command the agent can never execute, and it fails
+// SILENTLY - the agent reports "payloadHash does not match the canonical bytes"
+// and the operator never learns why.
+//
+// The previous implementation was FormatInt(int64(f)) for integral values and
+// FormatFloat('g') otherwise, which was wrong in two independent ways:
+//
+//	1e20                -> -9223372036854775808  (int64 overflow: garbage)
+//	1234567890123456789 -> 1234567890123456768    (float64 widened through int)
+//	1e-6                -> 1e-06                 ('g' exponent, zero-padded)
+//	1e-7                -> 1e-07                 (JS: 1e-7)
+//
+// The algorithm, straight from ECMA-262 21.1.3.22 (Number::toString), given the
+// shortest round-tripping digits `s` (k of them) and n such that
+// s x 10^(n-k) equals the value:
+//
+//	k <= n <= 21  -> s followed by n-k zeros          ("100000000000000000000")
+//	0 <  n <= 21  -> s with a point after n digits    ("2.5")
+//	-6 < n <= 0   -> "0." + (-n zeros) + s            ("0.000001")
+//	otherwise, k == 1 -> s + "e" + sign + |n-1|       ("1e-7", "1e+21")
+//	otherwise        -> s[0] + "." + s[1:] + "e" ...   ("1.5e-7")
+//
+// The shortest-digits step is the part that cannot be hand-rolled: strconv with
+// precision -1 already applies the same round-trip rule ECMAScript specifies
+// (and the same rule Ryu/Grisu use), so 'e' format gives us both the digits and
+// the exponent. From there the switch-over logic is pure string assembly.
 func canonicalNumber(f float64) (string, error) {
 	if math.IsNaN(f) || math.IsInf(f, 0) {
 		return "", fmt.Errorf("non-finite number has no JSON representation")
 	}
-	if f == math.Trunc(f) && math.Abs(f) < 1e21 {
-		return strconv.FormatInt(int64(f), 10), nil
+	// JSON.stringify(-0) is "0". Go's exponent format renders -0 as "-0e+00",
+	// so this is checked before the digit extraction, not after.
+	if f == 0 {
+		return "0", nil
 	}
-	return strconv.FormatFloat(f, 'g', -1, 64), nil
+
+	negative := false
+	if f < 0 {
+		negative = true
+		f = -f
+	}
+
+	// Shortest round-tripping digits and the decimal exponent.
+	scientific := strconv.FormatFloat(f, 'e', -1, 64) // e.g. "1.5e-07"
+	eIndex := strings.IndexByte(scientific, 'e')
+	if eIndex < 0 {
+		return "", fmt.Errorf("number %v has no exponent form", f)
+	}
+	exponent, err := strconv.Atoi(scientific[eIndex+1:])
+	if err != nil {
+		return "", fmt.Errorf("number %v has an unreadable exponent: %w", f, err)
+	}
+	digits := strings.Replace(scientific[:eIndex], ".", "", 1)
+
+	// ECMA-262 step 8: n = e + 1, because s x 10^(n-k) is the value and
+	// s x 10^e is what 'e' format printed.
+	n := exponent + 1
+	k := len(digits)
+
+	var body string
+	switch {
+	case k <= n && n <= 21:
+		// Integral, plain decimal: pad with trailing zeros.
+		body = digits + strings.Repeat("0", n-k)
+	case 0 < n && n <= 21:
+		// Decimal point inside the digits.
+		body = digits[:n] + "." + digits[n:]
+	case -6 < n && n <= 0:
+		// Small magnitude: leading "0." plus padding zeros, never an exponent
+		// (this is the case Go's 'g' format got wrong at 1e-6).
+		body = "0." + strings.Repeat("0", -n) + digits
+	default:
+		// Exponent form. The exponent written is always n-1, and it is never
+		// zero-padded ("1e-7", not Go's "1e-07").
+		exp := n - 1
+		sign := "+"
+		if exp < 0 {
+			sign = "-"
+			exp = -exp
+		}
+		if k == 1 {
+			body = digits + "e" + sign + strconv.Itoa(exp)
+		} else {
+			body = digits[:1] + "." + digits[1:] + "e" + sign + strconv.Itoa(exp)
+		}
+	}
+	if negative {
+		return "-" + body, nil
+	}
+	return body, nil
 }
 
 // canonicalJSONValue renders a decoded JSON value in canonical form. Objects

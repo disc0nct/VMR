@@ -159,6 +159,31 @@ function manifestFor(mode: FixtureMode) {
 }
 
 /**
+ * The PERSISTED row shape, exactly as command-store writes it.
+ *
+ * This fixture used to store `JSON.stringify(envelope)` - the full WIRE form,
+ * including the plaintext nonce, with no nonceHash and no dispatchable flag.
+ * That is not the shape production writes, so it was not testing what it
+ * claimed to: the nonce-redaction invariant (a stored row must never contain
+ * the plaintext wire nonce) was untested, and a `dispatchable: false` check
+ * would have failed on this fixture rather than on a real bug. Mirroring
+ * canonicalPersistedEnvelopeJson means these probes now exercise the actual
+ * persistence contract.
+ */
+function persistedEnvelopeJson(wire: any, nonceHash: string): string {
+  const redacted: Record<string, unknown> = {};
+  // Sorted keys, nonce removed and replaced by its digest, dispatchable false -
+  // canonicalPersistedEnvelopeJson's exact projection.
+  for (const key of Object.keys(wire).sort()) {
+    if (key === "nonce") continue;
+    redacted[key] = wire[key];
+  }
+  redacted.nonceHash = nonceHash;
+  redacted.dispatchable = false;
+  return JSON.stringify(redacted);
+}
+
+/**
  * One live command: a real task row, a real ready nonce attempt, and the exact
  * signed envelope the device would have received. The nonce row is the ONLY
  * thing that makes a result acceptable, so each probe mints its own.
@@ -167,6 +192,7 @@ async function createCase(name: string, ttlMs = DELIVERY_TTL_MS): Promise<{ task
   const taskId = `p0-${name}-${randomUUID()}`;
   const nonce = `nonce-${name}-${randomUUID()}`;
   const envelope = validEnvelope(taskId, nonce);
+  const nonceHash = sha256(nonce);
   const now = new Date();
   await prisma.remediationTask.create({
     data: {
@@ -186,9 +212,12 @@ async function createCase(name: string, ttlMs = DELIVERY_TTL_MS): Promise<{ task
       deviceId: ids.device,
       tenantId: ids.tenant,
       action: "software_remove",
-      nonceHash: sha256(nonce),
-      envelopeHash: envelope.payloadHash,
-      envelopeJson: JSON.stringify(envelope),
+      nonceHash,
+      // sha256 over the WIRE bytes, which is what commitSignedEnvelope stores -
+      // not the body's payloadHash.
+      envelopeHash: sha256(JSON.stringify(envelope)),
+      // The redacted, non-dispatchable projection. No plaintext nonce.
+      envelopeJson: persistedEnvelopeJson(envelope, nonceHash),
       dryRun: false,
       attempt: 1,
       state: "ready",
@@ -422,6 +451,29 @@ describe("P0 hostile HTTP probes", () => {
     expect(res.status, `${kind} answer: ${JSON.stringify(res.body)}`).toBe(status);
     expect(String(res.body?.code || "")).toMatch(code);
     expect(await snapshot(row.taskId)).toEqual(before);
+  });
+
+  it("stores the redacted, non-dispatchable projection and never the wire nonce", async () => {
+    // The nonce-redaction invariant, asserted against the REAL row shape. This
+    // was previously untested: the fixture stored the full wire envelope
+    // including the plaintext nonce, so any redaction bug would have been
+    // invisible here.
+    for (const name of ["valid", "replay", "forged", "expired"] as const) {
+      const row = cases[name];
+      const attempt: any = await prisma.commandNonce.findFirst({ where: { taskId: row.taskId } });
+      expect(attempt, name).toBeTruthy();
+      const stored = String(attempt.envelopeJson);
+      expect(stored, `${name}: the persisted row must not contain the plaintext wire nonce`).not.toContain(row.nonce);
+      // The digest is there instead, and the row is explicitly non-dispatchable.
+      expect(stored, name).toContain(sha256(row.nonce));
+      expect(JSON.parse(stored).dispatchable, name).toBe(false);
+      // A non-dispatchable projection has no `nonce` key at all, so a
+      // re-delivery cannot replay the stored value; it must mint a fresh one.
+      expect(Object.prototype.hasOwnProperty.call(JSON.parse(stored), "nonce"), name).toBe(false);
+      // The signed body is intact, so the row remains auditable.
+      expect(JSON.parse(stored).payloadHash, name).toBe(row.envelope.payloadHash);
+      expect(JSON.parse(stored).signature, name).toBe(row.envelope.signature);
+    }
   });
 
   it("accepts exactly one device-signed result and refuses its replay", async () => {

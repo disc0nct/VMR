@@ -2874,16 +2874,55 @@ func buildUninstallScript(goos, dataDir string) string {
 		"rm -rf " + q + "\n"
 }
 
-// handleUninstall reports success FIRST (the server deletes the device row on
-// receipt), then detaches the platform cleanup script and exits. Detach-before-exit
-// is required: on Linux the cleanup stops our own systemd unit; on Windows it
-// deletes our own service - neither can run while we are still alive.
-func handleUninstall(cfg Config, deviceID, taskID string) {
-	log.Printf("uninstall_agent: device removed by operator - reporting and self-uninstalling")
+// buildUninstallResult builds the body the agent POSTs to
+// /api/v1/remediations/{taskID}/result for a signed uninstall_agent command.
+//
+// AG-003: it is a real device-signed result proof, exactly like every other
+// action's. The uninstall result used to be a bare
+// {exitCode, stdout, preHash, postHash, attestationSig: ""} with no nonce, no
+// resultProof, no resultKind and no kernelState, and the server's mandatory
+// device-proof gate refused exactly that with 401 - so `deviceProven` stayed
+// false, the irreversible device-row removal gated on it could never run, and
+// the agent uninstalled itself while the platform kept a dead device forever.
+//
+// Every signed field comes from `delivery` (the verified envelope), never from
+// the result body, so a result can never be re-pointed at another task, device,
+// tenant, action or delivery. A device that cannot sign reports a FAILURE
+// instead of an unproven success - the same rule `execute` follows. The
+// uninstall itself still proceeds: the operator asked for the device to go, and
+// refusing to comply would leave an agent the platform has no way to remove.
+func buildUninstallResult(cfg Config, deviceID, taskID string, delivery commandDelivery) (map[string]interface{}, error) {
 	stdout := fmt.Sprintf("agent self-uninstall on %s (device %s)", runtime.GOOS, deviceID)
 	preHash := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte("uninstall_agent"+taskID)))[:24]
 	postHash := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(stdout)))[:24]
-	payload := map[string]interface{}{"exitCode": 0, "stdout": stdout, "preHash": preHash, "postHash": postHash, "attestationSig": ""}
+	payload := map[string]interface{}{
+		"exitCode": 0, "stdout": stdout, "preHash": preHash, "postHash": postHash,
+		"attestationSig": "",
+		// An uninstall is real work: never a simulation, never a dry run.
+		"resultKind": executionResultKind, "simulated": false, "dryRun": false,
+	}
+	// kernelState stays "" - an uninstall is not a kernel removal, so the device
+	// claims nothing about the running kernel.
+	if err := mergeSignedResult(cfg, payload, delivery, executionResultKind, false, false, 0, ""); err != nil {
+		log.Printf("uninstall result for %s could not be signed (%v) - reporting a failure instead of an unproven success", taskID, err)
+		payload["exitCode"] = 1
+		payload["stdout"] = truncate("result could not be signed with this device's result key: "+err.Error()+"; "+stdout, 4000)
+		delete(payload, "nonce")
+		delete(payload, "kernelState")
+		delete(payload, "resultProof")
+		return payload, err
+	}
+	return payload, nil
+}
+
+// handleUninstall reports the signed result FIRST (the server deletes the device
+// row on receipt), then detaches the platform cleanup script and exits.
+// Detach-before-exit is required: on Linux the cleanup stops our own systemd
+// unit; on Windows it deletes our own service - neither can run while we are
+// still alive.
+func handleUninstall(cfg Config, deviceID, taskID string, delivery commandDelivery) {
+	log.Printf("uninstall_agent: device removed by operator - reporting and self-uninstalling")
+	payload, _ := buildUninstallResult(cfg, deviceID, taskID, delivery)
 	b, _ := json.Marshal(payload)
 	resp, err := tryPost(cfg, fmt.Sprintf("/api/v1/remediations/%s/result", taskID), b)
 	if err != nil {
@@ -3266,7 +3305,9 @@ func execute(cfg Config, deviceID, action string, params map[string]interface{},
 
 	log.Printf("executing %s on %s", action, runtime.GOOS)
 	if action == "uninstall_agent" {
-		handleUninstall(cfg, deviceID, taskID)
+		// The DELIVERY, not just the task id: the uninstall result is a signed
+		// proof and a proof has to be bound to the exact nonce it answers.
+		handleUninstall(cfg, deviceID, taskID, delivery)
 		return // handleUninstall exits the process after detaching cleanup
 	}
 	if action == "run_scan" {

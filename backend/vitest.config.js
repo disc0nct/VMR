@@ -38,6 +38,7 @@ export default defineConfig({
       "**/e2e.playwright/**",
       // never run compiled output — src/ is the source of truth (cwd-independent globs)
       "**/dist/**",
+      "**/dist-scripts/**",
       "**/.next/**",
       "**/coverage/**",
     ],
