@@ -1,16 +1,19 @@
 import { Router } from 'express';
 import path from 'node:path';
+import os from 'node:os';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { getLanUrls, resolveServerUrl, backendPort, invalidServerUrl, scriptOneLine, escapePsDoubleQuoted, escapePsSingleQuoted, escapeShDoubleQuoted, escapeShSingleQuoted } from '../../lib/net.js';
+import { getLanUrls, resolveServerUrl, resolveBootstrapOrigin, assertBootstrapOriginQuery, backendPort, invalidServerUrl, configuredPublicUrl, scriptOneLine, escapePsDoubleQuoted, escapePsSingleQuoted, escapeShDoubleQuoted, escapeShSingleQuoted } from '../../lib/net.js';
+import { getOrCreateSigningKey, serverKeyFingerprint, serverKeyId } from '../../lib/pki.js';
+import { signArtifactManifest, verifyArtifactManifest, verifyArtifactManifestMetadata } from '../../lib/artifact-manifest.js';
 
 export const agentRouter = Router();
 // Wazuh-like install scripts — served with token injection for one-liner install
 // Windows: powershell -ExecutionPolicy Bypass -Command "iwr -Uri http://vmr:3001/api/v1/agent/install.ps1?token=XXX -OutFile install.ps1; .\install.ps1"
 // Linux:   curl -s http://vmr:3001/api/v1/agent/install.sh?token=XXX | sudo bash
 
-function windowsInstallScript(serverUrl: string, failover: string[] = []): string {
+function windowsInstallScript(serverUrl: string, failover: string[] = [], manifestUrl = '', keyFingerprint = ''): string {
   // S2: the failover list is baked into the agent config — drop anything that
   // is not a connectable http(s) URL so attacker bytes never ride along.
   const failoverList = [serverUrl, ...failover.filter(u => u && u !== serverUrl)].filter(u => !invalidServerUrl(u));
@@ -19,6 +22,8 @@ function windowsInstallScript(serverUrl: string, failover: string[] = []): strin
 # ONE COMMAND. No Python, no deps, no manual steps.
 # Generated: ${new Date().toISOString()}
 # Server: ${scriptOneLine(serverUrl)}
+# Signed artifact manifest: ${scriptOneLine(manifestUrl || 'server default')}
+# Expected server key fingerprint: ${scriptOneLine(keyFingerprint || 'server default')}
 # NOTE: pure ASCII (no em-dashes) - PowerShell reads downloaded .ps1 files as
 # ANSI, and multi-byte UTF-8 punctuation corrupts string parsing there.
 # S2: serverUrl is escaped for the double-quoted assignment below (explicit
@@ -26,6 +31,7 @@ function windowsInstallScript(serverUrl: string, failover: string[] = []): strin
 # attacker-controlled too, hence defense in depth here).
 $ErrorActionPreference = "Stop"
 $ServerUrl = "${escapePsDoubleQuoted(serverUrl)}"
+$ExpectedServerKeyFingerprint = "${escapePsDoubleQuoted(keyFingerprint)}"
 # Enroll token (H6 hygiene): NEVER baked into this script and NEVER passed on
 # a command line - both persist in console transcripts, Task Scheduler
 # definitions and service configs. Export it in THIS shell before running:
@@ -74,7 +80,7 @@ if (Test-Path "$DataDir\\config.json") {
 if ($OldPub) { Write-Host "      preserving serverPubKey from previous install" -ForegroundColor DarkGray }
 $ServerFailover = '${escapePsSingleQuoted(failoverJson)}'
 $DataDirJson = $DataDir.Replace('\\', '\\\\')  # JSON-escape backslashes: C:\ProgramData\VMR would otherwise emit invalid \P escapes
-$ConfigJson = '{ "serverUrl": "' + $ServerUrl + '", "serverUrls": ' + $ServerFailover + ', "enrollToken": "' + $Token + '", "dataDir": "' + $DataDirJson + '", "serverPubKey": "' + $OldPub + '" }'
+$ConfigJson = '{ "serverUrl": "' + $ServerUrl + '", "serverUrls": ' + $ServerFailover + ', "enrollToken": "' + $Token + '", "dataDir": "' + $DataDirJson + '", "serverPubKey": "' + $OldPub + '", "serverKeyFingerprint": "' + $ExpectedServerKeyFingerprint + '" }'
 Set-Content -Path "$DataDir\\config.json" -Value $ConfigJson -Encoding Ascii
 
 # 3. Install as Windows service (the agent auto-enrolls on first boot using the token).
@@ -122,7 +128,7 @@ Write-Host ""
 `;
 }
 
-function linuxInstallScript(serverUrl: string, failover: string[] = []): string {
+function linuxInstallScript(serverUrl: string, failover: string[] = [], manifestUrl = '', keyFingerprint = ''): string {
   // S2: the failover list is baked into the agent config — drop anything that
   // is not a connectable http(s) URL so attacker bytes never ride along.
   const failoverList = [serverUrl, ...failover.filter(u => u && u !== serverUrl)].filter(u => !invalidServerUrl(u));
@@ -132,8 +138,11 @@ function linuxInstallScript(serverUrl: string, failover: string[] = []): string 
 # ONE COMMAND. No Python, no deps, no manual steps.
 # Generated: ${new Date().toISOString()}
 # Server: ${scriptOneLine(serverUrl)}
+# Signed artifact manifest: ${scriptOneLine(manifestUrl || 'server default')}
+# Expected server key fingerprint: ${scriptOneLine(keyFingerprint || 'server default')}
 set -e
 SERVER_URL="${escapeShDoubleQuoted(serverUrl)}"
+EXPECTED_SERVER_KEY_FINGERPRINT="${escapeShDoubleQuoted(keyFingerprint)}"
 # Enroll token (H6 hygiene): NEVER baked into this script. Export before running:
 #   export VMR_ENROLL_TOKEN='<enrollToken from the console: Devices > Enroll>'
 TOKEN="\${VMR_ENROLL_TOKEN:-}"
@@ -245,7 +254,7 @@ if [ -f "$DATA_DIR/config.json" ]; then
   [ -n "$OLD_PUB" ] && echo "      preserving serverPubKey from previous install"
 fi
 cat > "$DATA_DIR/config.json" <<EOF2
-{"serverUrl":"$SERVER_URL","serverUrls":$FAILOVER_JSON,"enrollToken":"$TOKEN","dataDir":"$DATA_DIR","serverPubKey":"$OLD_PUB"}
+{"serverUrl":"$SERVER_URL","serverUrls":$FAILOVER_JSON,"enrollToken":"$TOKEN","dataDir":"$DATA_DIR","serverPubKey":"$OLD_PUB","serverKeyFingerprint":"$EXPECTED_SERVER_KEY_FINGERPRINT"}
 EOF2
 
 # 4. Create systemd service (auto-start on boot, auto-restart on crash)
@@ -288,6 +297,9 @@ echo ""
 
 // Extra LAN addresses baked into install configs as the agent failover list.
 function failoverExtras(primary: string): string[] {
+  // A configured origin is an allow-list of one. Never mix Host/LAN
+  // discoveries into a production bootstrap config.
+  if (configuredPublicUrl() || process.env.NODE_ENV === 'production') return [];
   try {
     return getLanUrls(backendPort()).urls.map(u => u.url).filter(u => u && u !== primary);
   } catch {
@@ -295,17 +307,200 @@ function failoverExtras(primary: string): string[] {
   }
 }
 
-agentRouter.get('/install.ps1', (req, res) => {
-  // H6: ?token= is accepted but never embedded — the script reads
-  // $env:VMR_ENROLL_TOKEN (see windowsInstallScript). The query param stays
-  // so old console one-liners fail loudly inside the script (with
-  // instructions) instead of 404ing here.
+const MAX_MANIFEST_BYTES = 64 * 1024;
+const MAX_BOOTSTRAP_ARTIFACT_BYTES = 512 * 1024 * 1024;
+
+function artifactRootDir(): string {
+  // Test-only seam. It must never redirect a production artifact lookup to a
+  // caller-controlled directory, even if the environment variable is set.
+  const probe = process.env.VMR_P0_PROBE_ROOT?.trim();
+  if (process.env.NODE_ENV === 'test' && probe) return path.resolve(probe);
+  return DIST_DIR;
+}
+
+function artifactPath(file: string): string | null {
+  if (!DIST_FILES[file] || file !== path.basename(file)) return null;
+  const p = path.join(artifactRootDir(), file);
+  const root = path.resolve(artifactRootDir());
+  if (path.dirname(path.resolve(p)) !== root) return null;
+  return p;
+}
+
+function manifestError(res: any): void {
+  // Stable P0 response contract: never include the remote URL, attacker
+  // origin, key material, or a parser error in the body.
+  res.status(422).json({ error: 'artifact verification failed', code: 'ARTIFACT_SIGNATURE_INVALID' });
+}
+
+function installerServerUrl(req: any): string {
+  if (process.env.NODE_ENV === 'production') {
+    const origin = resolveBootstrapOrigin(req).origin;
+    assertBootstrapOriginQuery(req, origin);
+    return origin;
+  }
+  return resolveServerUrl(req);
+}
+
+function requireManifestOrigin(raw: unknown, expectedOrigin: string): URL {
+  if (typeof raw !== 'string' || !raw.trim()) throw new Error('manifest URL is required');
+  let parsed: URL;
+  try {
+    parsed = new URL(raw.trim());
+  } catch {
+    throw new Error('manifest URL is invalid');
+  }
+  if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) throw new Error('manifest URL is invalid');
+  if (parsed.origin !== expectedOrigin) throw new Error('manifest origin is not configured');
+  return parsed;
+}
+
+async function fetchPinnedManifest(parsed: URL): Promise<any> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10_000);
+  try {
+    // redirect:error is deliberate: a same-origin manifest may not bounce the
+    // privileged request to another host. The caller has already checked the
+    // exact origin before this function is reached.
+    const response = await fetch(parsed, { redirect: 'error', signal: controller.signal, headers: { accept: 'application/json' } });
+    if (!response.ok) throw new Error('manifest fetch failed');
+    const declared = Number(response.headers.get('content-length') || 0);
+    if (Number.isFinite(declared) && declared > MAX_MANIFEST_BYTES) throw new Error('manifest is too large');
+    const text = await response.text();
+    if (Buffer.byteLength(text, 'utf8') > MAX_MANIFEST_BYTES) throw new Error('manifest is too large');
+    try {
+      return JSON.parse(text);
+    } catch {
+      throw new Error('manifest is not JSON');
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function readPinnedArtifact(url: URL, limit: number): Promise<Buffer | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 30_000);
+  try {
+    const response = await fetch(url, { redirect: 'error', signal: controller.signal });
+    if (response.status === 404) {
+      try { await response.body?.cancel(); } catch {}
+      return null;
+    }
+    if (!response.ok) throw new Error('artifact fetch failed');
+    const declared = Number(response.headers.get('content-length') || 0);
+    if (Number.isFinite(declared) && declared > limit) throw new Error('artifact is too large');
+    if (!response.body) throw new Error('artifact response has no body');
+    const reader = response.body.getReader();
+    const chunks: Buffer[] = [];
+    let total = 0;
+    try {
+      for (;;) {
+        const part = await reader.read();
+        if (part.done) break;
+        const chunk = Buffer.from(part.value);
+        total += chunk.length;
+        if (total > limit) throw new Error('artifact is too large');
+        chunks.push(chunk);
+      }
+    } finally {
+      try { reader.releaseLock(); } catch {}
+    }
+    return Buffer.concat(chunks, total);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function verifyInstallerManifest(rawUrl: unknown, expectedOrigin: string): Promise<{ url: string; fingerprint: string }> {
+  const parsed = requireManifestOrigin(rawUrl, expectedOrigin);
+  const manifest = await fetchPinnedManifest(parsed);
+  let key: { publicKeyB64: string; privateKeyB64: string };
+  try {
+    key = getOrCreateSigningKey();
+  } catch {
+    throw new Error('signing trust material is unavailable');
+  }
+  const verified = verifyArtifactManifestMetadata(manifest, key.publicKeyB64);
+  if (!verified.ok || verified.manifest.origin !== expectedOrigin) throw new Error('manifest verification failed');
+  const file = verified.manifest.file;
+  if (!DIST_FILES[file]) throw new Error('manifest artifact is not allow-listed');
+
+  // When the artifact is locally staged, verify the exact bytes as well as
+  // the signed metadata. The temporary/remote path is intentionally not
+  // written into the live distribution directory.
+  const local = artifactPath(file);
+  if (local && fs.existsSync(local)) {
+    const result = verifyArtifactManifest(verified.manifest, fs.readFileSync(local), key.publicKeyB64, expectedOrigin);
+    if (!result.ok) throw new Error('artifact bytes failed verification');
+  } else {
+    // A remote manifest may describe an artifact served by the same origin.
+    // A 404 is tolerated for the probe/manifest-only contract; any other
+    // transport error is a failed trust decision.
+    const artifactUrl = new URL(`/api/v1/agent/download/${encodeURIComponent(file)}`, expectedOrigin);
+    const bytes = await readPinnedArtifact(artifactUrl, MAX_BOOTSTRAP_ARTIFACT_BYTES);
+    if (bytes) {
+      // Stage remote bytes privately, verify, and always remove the staging
+      // directory. A failed download/verification never leaves executable
+      // bytes in a cache or distribution directory.
+      const staging = fs.mkdtempSync(path.join(os.tmpdir(), 'vmr-bootstrap-'));
+      const staged = path.join(staging, file);
+      try {
+        fs.writeFileSync(staged, bytes, { mode: 0o600 });
+        const result = verifyArtifactManifest(verified.manifest, fs.readFileSync(staged), key.publicKeyB64, expectedOrigin);
+        if (!result.ok) throw new Error('artifact bytes failed verification');
+      } finally {
+        fs.rmSync(staging, { recursive: true, force: true });
+      }
+    }
+  }
+  return { url: parsed.toString(), fingerprint: verified.manifest.keyFingerprint };
+}
+
+function manifestKeyFingerprint(): string {
+  try {
+    return serverKeyFingerprint();
+  } catch {
+    return '';
+  }
+}
+
+async function sendInstaller(req: any, res: any, kind: 'windows' | 'win7' | 'linux'): Promise<void> {
   void (req.query.token as string | undefined);
-  const serverUrl = resolveServerUrl(req);
+  let serverUrl: string;
+  try {
+    serverUrl = installerServerUrl(req);
+  } catch (e: any) {
+    const status = e?.status === 400 ? 400 : 503;
+    if (status === 400) return res.status(400).json({ error: 'bootstrap origin is operator-configured', code: 'BOOTSTRAP_ORIGIN_CONFLICT' });
+    return res.status(503).json({ error: 'bootstrap origin is not configured', code: 'BOOTSTRAP_ORIGIN_UNCONFIGURED' });
+  }
+  let manifestUrl = '';
+  let keyFingerprint = manifestKeyFingerprint();
+  const rawManifest = req.query?.manifestUrl;
+  if (rawManifest !== undefined && rawManifest !== null && String(rawManifest).trim()) {
+    try {
+      const configured = configuredPublicUrl();
+      if (configured) {
+        let serverOrigin = '';
+        try { serverOrigin = new URL(serverUrl).origin; } catch { throw new Error('server origin is invalid'); }
+        if (serverOrigin !== configured) throw new Error('server origin is not configured');
+      }
+      const verified = await verifyInstallerManifest(rawManifest, resolveBootstrapOrigin(req).origin);
+      manifestUrl = verified.url;
+      keyFingerprint = verified.fingerprint;
+    } catch {
+      return manifestError(res);
+    }
+  }
+  const failover = failoverExtras(serverUrl);
   res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-  res.setHeader('Content-Disposition', 'attachment; filename="install.ps1"');
-  res.send(windowsInstallScript(serverUrl, failoverExtras(serverUrl)));
-});
+  res.setHeader('Content-Disposition', `attachment; filename="install${kind === 'windows' ? '.ps1' : kind === 'win7' ? '-win7.ps1' : '.sh'}"`);
+  if (kind === 'windows') return res.send(windowsInstallScript(serverUrl, failover, manifestUrl, keyFingerprint));
+  if (kind === 'win7') return res.send(windowsInstallScriptLegacy(serverUrl, failover, manifestUrl, keyFingerprint));
+  return res.send(linuxInstallScript(serverUrl, failover, manifestUrl, keyFingerprint));
+}
+
+agentRouter.get('/install.ps1', (req, res) => { void sendInstaller(req, res, 'windows'); });
 
 // Windows 7 / Server 2008 R2 variant: Go 1.20-built binary (modern Go cannot run
 // there) + a PowerShell 2.0-compatible script. PS2.0 (Win7 default) predates the
@@ -313,7 +508,7 @@ agentRouter.get('/install.ps1', (req, res) => {
 // operator, and the ScheduledTasks module — hence WebClient, regex JSON peek,
 // if/else, and schtasks.exe below. Kept as a SEPARATE artifact + script so the
 // modern-Windows installer is untouched.
-function windowsInstallScriptLegacy(serverUrl: string, failover: string[] = []): string {
+function windowsInstallScriptLegacy(serverUrl: string, failover: string[] = [], manifestUrl = '', keyFingerprint = ''): string {
   // S2: the failover list is baked into the agent config — drop anything that
   // is not a connectable http(s) URL so attacker bytes never ride along.
   const failoverList = [serverUrl, ...failover.filter(u => u && u !== serverUrl)].filter(u => !invalidServerUrl(u));
@@ -321,8 +516,11 @@ function windowsInstallScriptLegacy(serverUrl: string, failover: string[] = []):
   return `# VMR Agent - Windows 7 / Server 2008 R2 Install (PowerShell 2.0 compatible)
 # Generated: ${new Date().toISOString()}
 # Server: ${scriptOneLine(serverUrl)}
+# Signed artifact manifest: ${scriptOneLine(manifestUrl || 'server default')}
+# Expected server key fingerprint: ${scriptOneLine(keyFingerprint || 'server default')}
 $ErrorActionPreference = "Stop"
 $ServerUrl = "${escapePsDoubleQuoted(serverUrl)}"
+$ExpectedServerKeyFingerprint = "${escapePsDoubleQuoted(keyFingerprint)}"
 # Enroll token (H6 hygiene): NEVER baked into this script and NEVER passed on
 # a command line. Export it in THIS shell before running:
 #   $env:VMR_ENROLL_TOKEN = '<enrollToken from the console: Devices > Enroll>'
@@ -373,7 +571,7 @@ if (Test-Path "$DataDir\\config.json") {
 if ($OldPub) { Write-Host "      preserving serverPubKey from previous install" -ForegroundColor DarkGray }
 $ServerFailover = '${escapePsSingleQuoted(failoverJson)}'
 $DataDirJson = $DataDir.Replace('\\', '\\\\')  # JSON-escape backslashes: C:\ProgramData\VMR would otherwise emit invalid \P escapes
-$ConfigJson = '{ "serverUrl": "' + $ServerUrl + '", "serverUrls": ' + $ServerFailover + ', "enrollToken": "' + $Token + '", "dataDir": "' + $DataDirJson + '", "serverPubKey": "' + $OldPub + '" }'
+$ConfigJson = '{ "serverUrl": "' + $ServerUrl + '", "serverUrls": ' + $ServerFailover + ', "enrollToken": "' + $Token + '", "dataDir": "' + $DataDirJson + '", "serverPubKey": "' + $OldPub + '", "serverKeyFingerprint": "' + $ExpectedServerKeyFingerprint + '" }'
 Set-Content -Path "$DataDir\\config.json" -Value $ConfigJson -Encoding Ascii
 
 # 3. Install as Windows service (x/sys svc works on Win7). Fallback: schtasks
@@ -414,27 +612,15 @@ Write-Host ""
 `;
 }
 
-agentRouter.get('/install-win7.ps1', (req, res) => {
-  // H6: ?token= accepted but never embedded (see /install.ps1).
-  void (req.query.token as string | undefined);
-  const serverUrl = resolveServerUrl(req);
-  res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-  res.setHeader('Content-Disposition', 'attachment; filename="install-win7.ps1"');
-  res.send(windowsInstallScriptLegacy(serverUrl, failoverExtras(serverUrl)));
-});
+agentRouter.get('/install-win7.ps1', (req, res) => { void sendInstaller(req, res, 'win7'); });
 
-agentRouter.get('/install.sh', (req, res) => {
-  // H6: ?token= accepted but never embedded (see /install.ps1).
-  void (req.query.token as string | undefined);
-  const serverUrl = resolveServerUrl(req);
-  res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-  res.setHeader('Content-Disposition', 'attachment; filename="install.sh"');
-  res.send(linuxInstallScript(serverUrl, failoverExtras(serverUrl)));
-});
+agentRouter.get('/install.sh', (req, res) => { void sendInstaller(req, res, 'linux'); });
 
 // LAN-reachable server base URLs for THIS host (console enrollment wizard).
 // Agents on other machines must use one of these — never localhost.
 agentRouter.get('/server-urls', (_req, res) => {
+  const configured = configuredPublicUrl();
+  if (configured) return res.json({ urls: [configured], primary: configured, port: backendPort() });
   const { urls, primary } = getLanUrls(backendPort());
   res.json({ urls, primary, port: backendPort() });
 });
@@ -465,6 +651,41 @@ const DIST_FILES: Record<string, { file: string; type: string }> = {
   'vmr-agent-linux-arm64': { file: 'vmr-agent-linux-arm64', type: 'application/octet-stream' },
   'collect.py': { file: 'collect.py', type: 'text/x-python' },
 };
+
+// Real signed bootstrap manifest. The artifact name is an allow-list entry,
+// never a caller-supplied path. VMR_P0_PROBE_ROOT is honored only by tests so
+// a disposable fixture can exercise this route without touching agent/dist.
+agentRouter.get('/install-manifest', (req, res) => {
+  const file = typeof req.query.artifact === 'string' ? req.query.artifact.trim() : '';
+  if (!file || !DIST_FILES[file] || file !== path.basename(file)) {
+    return res.status(400).json({ error: 'artifact must be an allow-listed file', code: 'VALIDATION' });
+  }
+  const artifact = artifactPath(file);
+  if (!artifact || !fs.existsSync(artifact)) {
+    return res.status(404).json({ error: 'Artifact not built', code: 'ARTIFACT_NOT_FOUND' });
+  }
+  let origin: string;
+  try {
+    origin = resolveBootstrapOrigin(req).origin;
+  } catch (e: any) {
+    return res.status(503).json({ error: 'bootstrap origin is not configured', code: 'BOOTSTRAP_ORIGIN_UNCONFIGURED' });
+  }
+  let key: { publicKeyB64: string; privateKeyB64: string };
+  try {
+    key = getOrCreateSigningKey();
+  } catch {
+    return res.status(503).json({ error: 'bootstrap trust material is unavailable', code: 'TRUST_MATERIAL_UNAVAILABLE' });
+  }
+  const bytes = fs.readFileSync(artifact);
+  if (bytes.length > MAX_BOOTSTRAP_ARTIFACT_BYTES) return manifestError(res);
+  try {
+    const manifest = signArtifactManifest({ origin, file, sizeBytes: bytes.length, sha256: crypto.createHash('sha256').update(bytes).digest('hex'), keyId: serverKeyId() }, key.privateKeyB64);
+    return res.json(manifest);
+  } catch {
+    return manifestError(res);
+  }
+});
+
 agentRouter.get('/download/:file', (req, res) => {
   const entry = DIST_FILES[req.params.file];
   if (!entry) return res.status(404).json({ error: 'Unknown artifact', available: Object.keys(DIST_FILES) });

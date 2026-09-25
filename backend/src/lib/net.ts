@@ -73,37 +73,111 @@ export function backendPort(): number {
 
 /**
  * Configured public base URL for server-baked URLs (bundle links, install
- * scripts). VMR_PUBLIC_URL wins, SERVER_URL is the legacy alias. Must be an
- * absolute http(s) URL; anything else reads as unset (fail-open to the
- * historical Host/LAN behavior, never a garbage origin).
+ * scripts). VMR_PUBLIC_URL wins, SERVER_URL is the legacy alias. The value is
+ * normalized to an exact http(s) origin; malformed values read as unset.
  */
-export function configuredPublicUrl(): string | null {
-  const raw = (process.env.VMR_PUBLIC_URL || process.env.SERVER_URL || '').trim().replace(/\/+$/, '');
-  if (!raw) return null;
-  try {
-    const u = new URL(raw);
-    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
-    return raw;
-  } catch {
-    return null;
+
+/** Error raised when a caller tries to widen the configured bootstrap origin. */
+export class BootstrapOriginError extends Error {
+  readonly code: "BOOTSTRAP_ORIGIN_CONFLICT" | "BOOTSTRAP_ORIGIN_UNCONFIGURED";
+  readonly status: number;
+
+  constructor(code: "BOOTSTRAP_ORIGIN_CONFLICT" | "BOOTSTRAP_ORIGIN_UNCONFIGURED", message: string, status: number) {
+    super(message);
+    this.name = "BootstrapOriginError";
+    this.code = code;
+    this.status = status;
   }
 }
 
 /**
- * Resolve the server base URL to bake into agent install scripts.
- * Precedence: explicit ?serverUrl= > configured VMR_PUBLIC_URL/SERVER_URL >
- * request Host (non-loopback only) > primary LAN URL. The Host header is
- * attacker-controlled, so deployments behind NAT/reverse-proxies set
- * VMR_PUBLIC_URL to pin bundle URLs baked into signed params; the loopback
- * fallback (LAN primary, never localhost) is unchanged when unset.
+ * Normalize a configured public base URL to its exact origin.
+ *
+ * Bootstrap URLs are an authorization boundary, not a display string. Path,
+ * query, fragment, credentials, and a trailing slash therefore never become
+ * part of the value returned to an installer. `URL.origin` also normalizes
+ * default ports and the host case, so equality checks cannot be bypassed with
+ * spelling tricks such as `https://vmr.example:443` versus `https://VMR.example`.
+ */
+export function normalizePublicOrigin(value: unknown): string | null {
+  if (typeof value !== 'string' || !value.trim() || value.length > 2048) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(value.trim());
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+  if (parsed.username || parsed.password || !parsed.hostname) return null;
+  return parsed.origin;
+}
+
+export function configuredPublicUrl(): string | null {
+  const raw = (process.env.VMR_PUBLIC_URL || process.env.SERVER_URL || '').trim();
+  return normalizePublicOrigin(raw);
+}
+
+/**
+ * Resolve the one origin that bootstrap code is allowed to bake into an
+ * installer. Deliberately ignores Host, X-Forwarded-*, and every query
+ * parameter: the caller cannot change the trust anchor by adding a header or
+ * query string. A conflict is reported by the route-level guard below, so the
+ * pure resolver remains a small, deterministic normalization seam.
+ */
+export function resolveBootstrapOrigin(_req: { protocol?: string; get?: (h: string) => string | undefined; query?: any }): { origin: string; source: "configured" } {
+  const configured = configuredPublicUrl();
+  if (configured) return { origin: configured, source: "configured" };
+  // This seam is intentionally strict in every runtime. Development callers
+  // that still need the historical LAN discovery behavior use resolveServerUrl
+  // (or /server-urls) explicitly; a bootstrap trust decision never falls back
+  // to a request-controlled host.
+  throw new BootstrapOriginError(
+    "BOOTSTRAP_ORIGIN_UNCONFIGURED",
+    "bootstrap origin is not configured",
+    503,
+  );
+}
+
+/**
+ * Reject a caller-selected serverUrl in the production bootstrap path. The
+ * exact body is intentionally generic: reflecting the attacker's value would
+ * turn an error page into another injection channel.
+ */
+export function assertBootstrapOriginQuery(req: { query?: any }, origin: string): void {
+  if (process.env.NODE_ENV !== "production") return;
+  const raw = req.query?.serverUrl;
+  const values = Array.isArray(raw) ? raw : raw === undefined || raw === null ? [] : [raw];
+  for (const value of values) {
+    if (typeof value !== "string" || !value.trim()) continue;
+    const candidate = normalizePublicOrigin(value);
+    if (candidate && candidate === origin) continue;
+    throw new BootstrapOriginError(
+      "BOOTSTRAP_ORIGIN_CONFLICT",
+      "bootstrap origin is operator-configured",
+      400,
+    );
+  }
+}
+
+/**
+ * Resolve the server base URL used by non-bootstrap bundle stamping.
+ * Production is configured-origin-only as well; development retains the
+ * historical explicit-query/Host fallback so existing lab workflows keep
+ * working while the production installer path is fail-closed.
  */
 export function resolveServerUrl(req: { protocol: string; get: (h: string) => string | undefined; query: any }, port?: number): string {
-  const explicit = typeof req.query?.serverUrl === 'string' ? req.query.serverUrl.trim() : '';
-  // S2: explicit ?serverUrl= is anonymous reflected input baked into scripts
-  // executed as Administrator/root — honor it ONLY when it is a valid
-  // absolute http(s) URL, otherwise fall through (never reflect garbage).
-  if (explicit && !invalidServerUrl(explicit)) return explicit.replace(/\/$/, '');
   const configured = configuredPublicUrl();
+  if (process.env.NODE_ENV === "production") {
+    if (configured) return configured;
+    throw new BootstrapOriginError(
+      "BOOTSTRAP_ORIGIN_UNCONFIGURED",
+      "bootstrap origin is not configured",
+      503,
+    );
+  }
+  const explicit = typeof req.query?.serverUrl === 'string' ? req.query.serverUrl.trim() : '';
+  // Development-only compatibility: validate the shape before reflecting it.
+  if (explicit && !invalidServerUrl(explicit)) return explicit.replace(/\/$/, '');
   if (configured) return configured;
   const p = port ?? backendPort();
   const host = (req.get('host') || '').split(':')[0].toLowerCase().replace(/^\[|\]$/g, '');

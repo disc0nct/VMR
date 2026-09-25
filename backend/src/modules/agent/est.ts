@@ -52,7 +52,7 @@ import jwt from 'jsonwebtoken';
 import forge from 'node-forge';
 import { getEnrollSecret } from '../../lib/vault.js';
 import { isMtlsEnabled } from '../../lib/mtls.js';
-import { issueDeviceCert, getOrCreateCa } from '../../lib/pki.js';
+import { issueDeviceCert, getOrCreateCa, serverPublicKeyB64, serverKeyId, serverKeyFingerprint } from '../../lib/pki.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { getIpKey } from '../../middleware/rateLimit.js';
 import { getEnrollLimiter } from '../auth/routes.js';
@@ -255,6 +255,15 @@ export async function enforceEstTenantPin(
   return tokenTenantId;
 }
 
+/** Public command-trust metadata shared with regular enrollment. Never returns private material. */
+export function enrollmentTrustFields(): { serverPublicKey: string; serverKeyId: string; serverKeyFingerprint: string } {
+  return {
+    serverPublicKey: serverPublicKeyB64(),
+    serverKeyId: serverKeyId(),
+    serverKeyFingerprint: serverKeyFingerprint(),
+  };
+}
+
 /**
  * Shared issuance tail (both EST routes): sign the validated CSR (1y device
  * cert), rotate the device row's certFingerprint + agent certExpiry in place
@@ -407,6 +416,7 @@ estRouter.post('/simpleenroll', estIpGuard, async (req: any, res: any) => {
       certFingerprint: issued.fingerprintSha256,
       expiresAt: issued.expiresAt.toISOString(),
       tenantId: dev.tenantId,
+      ...enrollmentTrustFields(),
     });
   } catch (e: any) {
     // Never crash on malformed input — worst case is a 400.
@@ -516,6 +526,7 @@ estRouter.post('/simplereenroll', estIpGuard, async (req: any, res: any) => {
       certFingerprint: issued.fingerprintSha256,
       expiresAt: issued.expiresAt.toISOString(),
       tenantId: dev.tenantId,
+      ...enrollmentTrustFields(),
     });
   } catch (e: any) {
     // Never crash on malformed input — worst case is a 400.

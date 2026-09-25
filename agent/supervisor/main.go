@@ -64,14 +64,15 @@ func effectiveAgentVersion() string {
 }
 
 type Config struct {
-	ServerURL      string   `json:"serverUrl"`
-	ServerURLs     []string `json:"serverUrls,omitempty"` // ordered failover list (primary first); installer-baked, self-healing via heartbeat
-	EnrollToken    string   `json:"enrollToken"`
-	DataDir        string   `json:"dataDir"`
-	CaPin          string   `json:"caPin"`
-	DeviceCertPath string   `json:"deviceCertPath"`
-	DeviceKeyPath  string   `json:"deviceKeyPath"`
-	ServerPubKey   string   `json:"serverPubKey"` // base64url Ed25519 x (verify commands)
+	ServerURL            string   `json:"serverUrl"`
+	ServerURLs           []string `json:"serverUrls,omitempty"` // ordered failover list (primary first); installer-baked, self-healing via heartbeat
+	EnrollToken          string   `json:"enrollToken"`
+	DataDir              string   `json:"dataDir"`
+	CaPin                string   `json:"caPin"`
+	DeviceCertPath       string   `json:"deviceCertPath"`
+	DeviceKeyPath        string   `json:"deviceKeyPath"`
+	ServerPubKey         string   `json:"serverPubKey"`         // base64url Ed25519 x (verify commands)
+	ServerKeyFingerprint string   `json:"serverKeyFingerprint"` // operator/manifest pin for the server key
 }
 
 var allowList = map[string]bool{
@@ -83,8 +84,16 @@ var allowList = map[string]bool{
 	"uninstall_agent": true, // operator-initiated device removal: report, self-uninstall, exit
 	"self_update":     true, // agent binary self-update: server pushes {binaryUrl, sha256}; staged swap via svc reinstall
 	"system_reboot":   true, "pip_update": true, "npm_update": true, "snapshot_create": true,
-	"posture_audit": true, // read-only Lynis/Apotrope audit + report push (on-demand from the UI)
+	"posture_audit":       true, // read-only Lynis/Apotrope audit + report push (on-demand from the UI)
 	"offline_pkg_install": true, // offline file install: server-mirrored deb/rpm/apk/arch via sha-pinned URL (Track B)
+}
+
+// commandRequiresServerKey is the single unsigned-command gate. Inventory
+// collection is the only bootstrap activity that may run before a device has
+// received the server's public key; every action that can change the host —
+// including run_scan — must present a verified server signature.
+func commandRequiresServerKey(action string) bool {
+	return strings.TrimSpace(strings.ToLower(action)) != "collect_inventory"
 }
 
 func loadConfig(p string) Config {
@@ -4408,6 +4417,24 @@ func shouldAdoptPubKey(current, advertised string) bool {
 	return current == "" && advertised != ""
 }
 
+// serverKeyFingerprintMatches binds an installer/manifest-declared key
+// fingerprint to the Ed25519 public key used for command verification. An
+// absent expectation preserves the historical TOFU path for old configs; a
+// present but mismatched pin is always a refusal.
+func serverKeyFingerprintMatches(expected, publicKeyB64 string) bool {
+	expected = strings.ToLower(strings.TrimSpace(expected))
+	if expected == "" {
+		return true
+	}
+	pub := base64UrlDecode(strings.TrimSpace(publicKeyB64))
+	if len(pub) != ed25519.PublicKeySize {
+		return false
+	}
+	sum := sha256.Sum256(pub)
+	got := hex.EncodeToString(sum[:])
+	return len(got) == len(expected) && strings.EqualFold(got, expected)
+}
+
 // persistConfig writes cfg back to <dataDir>/config.json (0600, atomic).
 func persistConfig(cfg Config) {
 	if j, err := json.MarshalIndent(cfg, "", "  "); err == nil {
@@ -4653,9 +4680,17 @@ func heartbeat(cfg Config, deviceID string) (Config, bool) {
 	// device_id) has no serverPubKey - without it every signed command is refused
 	// fail-closed. Adopt the advertised key once (TOFU) and persist it.
 	if shouldAdoptPubKey(cfg.ServerPubKey, res.ServerPublicKey) {
-		cfg.ServerPubKey = res.ServerPublicKey
-		persistConfig(cfg)
-		log.Printf("Secure channel established - commands from the VMR platform are now signature-verified.")
+		if !serverKeyFingerprintMatches(cfg.ServerKeyFingerprint, res.ServerPublicKey) {
+			log.Printf("refusing advertised server key: it does not match the installer/manifest fingerprint")
+		} else {
+			cfg.ServerPubKey = res.ServerPublicKey
+			persistConfig(cfg)
+			log.Printf("Secure channel established - commands from the VMR platform are now signature-verified.")
+		}
+	}
+	if cfg.ServerPubKey != "" && !serverKeyFingerprintMatches(cfg.ServerKeyFingerprint, cfg.ServerPubKey) {
+		log.Printf("server key fingerprint mismatch - refusing all commands until the installer trust is corrected")
+		return cfg, false
 	}
 	for _, cmd := range res.Commands {
 		if !allowList[cmd.Action] {
@@ -4670,18 +4705,14 @@ func heartbeat(cfg Config, deviceID string) (Config, bool) {
 			log.Printf("command %s already executed recently - skipping duplicate delivery", cmd.ID)
 			continue
 		}
-		// REAL signature verification - fail closed
-		if cfg.ServerPubKey != "" {
-			if !verifyCommand(cmd.PayloadHash, cmd.Signature, cfg.ServerPubKey) {
-				log.Printf("command %s signature INVALID - dropping", cmd.ID)
+		// REAL signature verification - fail closed. Inventory collection is
+		// performed by the supervisor's pre-enrollment path, not as an
+		// unsigned command; there is deliberately no run_scan exception here.
+		if commandRequiresServerKey(cmd.Action) {
+			if cfg.ServerPubKey == "" || !verifyCommand(cmd.PayloadHash, cmd.Signature, cfg.ServerPubKey) {
+				log.Printf("command %s refused: missing or invalid server signature (fail-closed)", cmd.ID)
 				continue
 			}
-		} else if cmd.Action != "run_scan" {
-			// Fail closed: no server pubkey configured, so unsigned commands are
-			// refused. run_scan is harmless (inventory-only) and stays allowed
-			// for bootstrap visibility before enrollment completes.
-			log.Printf("command %s refused: no serverPubKey configured (fail-closed; only run_scan allowed unsigned)", cmd.ID)
-			continue
 		}
 		log.Printf("Received task from the platform: %s %v", humanActionName(cmd.Action), cmd.Params)
 		markExecuted(cmd.ID)
@@ -4781,18 +4812,18 @@ func enroll(cfg Config) (string, string, string, error) {
 	// Save device private key + cert + CA chain + fingerprint for mTLS (hardened)
 	keyDER := x509.MarshalPKCS1PrivateKey(key)
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: keyDER})
-	if err := os.WriteFile(filepath.Join(cfg.DataDir, "device.key"), keyPEM, 0600); err != nil {
+	if err := writeFileAtomic(filepath.Join(cfg.DataDir, "device.key"), keyPEM, 0600); err != nil {
 		log.Fatalf("enroll: cannot persist device.key: %v - cannot proceed securely without key material", err)
 	}
 	var persistErr error
 	if res.DeviceCert != "" {
-		if err := os.WriteFile(filepath.Join(cfg.DataDir, "device.crt"), []byte(res.DeviceCert), 0600); err != nil {
+		if err := writeFileAtomic(filepath.Join(cfg.DataDir, "device.crt"), []byte(res.DeviceCert), 0600); err != nil {
 			log.Printf("enroll: ERROR persisting device.crt: %v", err)
 			persistErr = err
 		}
 	}
 	if res.CaChain != "" {
-		if err := os.WriteFile(filepath.Join(cfg.DataDir, "ca.crt"), []byte(res.CaChain), 0644); err != nil {
+		if err := writeFileAtomic(filepath.Join(cfg.DataDir, "ca.crt"), []byte(res.CaChain), 0644); err != nil {
 			log.Printf("enroll: ERROR persisting ca.crt: %v", err)
 			persistErr = err
 		}
@@ -4807,7 +4838,7 @@ func enroll(cfg Config) (string, string, string, error) {
 				// persist CaPin to config.json for next boots
 				cfg.CaPin = pin
 				if j, err := json.MarshalIndent(cfg, "", "  "); err == nil {
-					if err := os.WriteFile(filepath.Join(cfg.DataDir, "config.json"), j, 0600); err != nil {
+					if err := writeFileAtomic(filepath.Join(cfg.DataDir, "config.json"), j, 0600); err != nil {
 						log.Printf("enroll: ERROR persisting config.json: %v", err)
 						persistErr = err
 					}
@@ -4816,7 +4847,7 @@ func enroll(cfg Config) (string, string, string, error) {
 		}
 	}
 	if res.CertFingerprint != "" {
-		if err := os.WriteFile(filepath.Join(cfg.DataDir, "device_fingerprint"), []byte(res.CertFingerprint), 0600); err != nil {
+		if err := writeFileAtomic(filepath.Join(cfg.DataDir, "device_fingerprint"), []byte(res.CertFingerprint), 0600); err != nil {
 			log.Printf("enroll: ERROR persisting device_fingerprint: %v", err)
 			persistErr = err
 		}
@@ -6036,7 +6067,7 @@ func runAgent(cfg Config, deviceID string) {
 	hbFails := 0
 	for {
 		var ok bool
-		cfg, ok = heartbeat(cfg, deviceID) // returns cfg with any self-healed serverPubKey
+		cfg, ok = heartbeat(cfg, deviceID)      // returns cfg with any self-healed serverPubKey
 		_ = maybeRenewDeviceCert(cfg, deviceID) // advisory: renewal must never break the loop
 		jitter := time.Duration(time.Now().UnixNano()%5) * time.Second
 		if !ok {
@@ -6148,7 +6179,7 @@ func main() {
 			if serverPub != "" {
 				cfg.ServerPubKey = serverPub
 				if j, err := json.MarshalIndent(cfg, "", "  "); err == nil {
-					if err := os.WriteFile(filepath.Join(cfg.DataDir, "config.json"), j, 0600); err != nil {
+					if err := writeFileAtomic(filepath.Join(cfg.DataDir, "config.json"), j, 0600); err != nil {
 						log.Printf("ERROR: cannot persist config.json: %v", err)
 					}
 				}

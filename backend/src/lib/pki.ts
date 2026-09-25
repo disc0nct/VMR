@@ -21,9 +21,10 @@ function defaultBackendRoot(): string {
   return process.cwd();
 }
 
-const CA_DIR = process.env.VMR_CA_DIR || path.join(defaultBackendRoot(), 'data', 'pki');
-const CA_CERT_PATH = path.join(CA_DIR, 'ca.crt');
-const CA_KEY_PATH = path.join(CA_DIR, 'ca.key');
+const DEFAULT_CA_DIR = path.join(defaultBackendRoot(), 'data', 'pki');
+const CA_CERT_FILE = 'ca.crt';
+const CA_KEY_FILE = 'ca.key';
+const COMMAND_KEY_FILE = 'commands.ed25519.json';
 
 export interface IssuedCert {
   certPem: string;
@@ -33,23 +34,325 @@ export interface IssuedCert {
   expiresAt: Date;
 }
 
-let cachedCa: { cert: forge.pki.Certificate; key: any } | null = null;
+export type TrustMaterialErrorCode =
+  | 'TRUST_MATERIAL_MISSING'
+  | 'TRUST_MATERIAL_MALFORMED'
+  | 'TRUST_MATERIAL_UNSUPPORTED';
+
+export class TrustMaterialError extends Error {
+  readonly code: TrustMaterialErrorCode;
+  constructor(code: TrustMaterialErrorCode, message: string) {
+    super(`${code}: ${message}`);
+    this.name = 'TrustMaterialError';
+    this.code = code;
+  }
+}
+
+function trustDir(): string {
+  return process.env.VMR_CA_DIR?.trim() || DEFAULT_CA_DIR;
+}
+
+function trustPaths(dir: string) {
+  const root = path.resolve(dir);
+  return {
+    dir: root,
+    caCert: path.join(root, CA_CERT_FILE),
+    caKey: path.join(root, CA_KEY_FILE),
+    command: path.join(root, COMMAND_KEY_FILE),
+  };
+}
+
+function isProduction(): boolean {
+  return process.env.NODE_ENV === 'production';
+}
+
+function readTrustFile(file: string, code: TrustMaterialErrorCode): string {
+  try {
+    return fs.readFileSync(file, 'utf8');
+  } catch {
+    throw new TrustMaterialError(code, `unable to read ${path.basename(file)}`);
+  }
+}
+
+function parseCaMaterial(paths: ReturnType<typeof trustPaths>): { cert: forge.pki.Certificate; key: any; certPem: string; keyPem: string } {
+  const certPem = readTrustFile(paths.caCert, 'TRUST_MATERIAL_MISSING');
+  const keyPem = readTrustFile(paths.caKey, 'TRUST_MATERIAL_MISSING');
+  try {
+    const cert = forge.pki.certificateFromPem(certPem);
+    const key = forge.pki.privateKeyFromPem(keyPem);
+    const certPublic: any = cert.publicKey;
+    if (!certPublic?.n || !key?.n || certPublic.n.compareTo(key.n) !== 0) {
+      throw new Error('CA certificate and private key do not match');
+    }
+    return { cert, key, certPem, keyPem };
+  } catch (e: any) {
+    throw new TrustMaterialError('TRUST_MATERIAL_MALFORMED', `invalid CA material: ${String(e?.message || e).slice(0, 120)}`);
+  }
+}
+
+export interface CommandKeyRecord {
+  version: number;
+  keyId: string;
+  publicKeyB64: string;
+  privateKeyB64: string;
+  keyFingerprint: string;
+}
+
+export interface TrustMaterial {
+  dir: string;
+  caCertPem: string;
+  caKeyPem: string;
+  ca: { cert: forge.pki.Certificate; key: any };
+  commandKey: CommandKeyRecord;
+  /** Public aliases used by the bootstrap/artifact boundary. */
+  publicKeyB64: string;
+  privateKeyB64: string;
+  keyId: string;
+  keyFingerprint: string;
+}
+
+function decodeBase64Url(value: unknown, expectedLength: number): Buffer | null {
+  if (typeof value !== 'string' || !/^[A-Za-z0-9_-]+$/.test(value)) return null;
+  try {
+    const bytes = Buffer.from(value, 'base64url');
+    return bytes.length === expectedLength ? bytes : null;
+  } catch {
+    return null;
+  }
+}
+
+function commandKeyFromRecord(record: any, allowLegacy: boolean): CommandKeyRecord {
+  const version = record?.version;
+  if (version !== 1 && !(allowLegacy && version === undefined)) {
+    throw new TrustMaterialError('TRUST_MATERIAL_MALFORMED', 'command key record must declare version 1');
+  }
+  const publicKeyB64 = record?.publicKeyB64 ?? record?.x;
+  const privateKeyB64 = record?.privateKeyB64 ?? record?.d;
+  const publicBytes = decodeBase64Url(publicKeyB64, 32);
+  const privateBytes = decodeBase64Url(privateKeyB64, 32);
+  if (!publicBytes || !privateBytes) throw new TrustMaterialError('TRUST_MATERIAL_MALFORMED', 'command key is not a 32-byte Ed25519 JWK');
+  const keyId = typeof record?.keyId === 'string' ? record.keyId.trim() : '';
+  if (keyId && !/^[A-Za-z0-9._-]{1,64}$/.test(keyId)) throw new TrustMaterialError('TRUST_MATERIAL_MALFORMED', 'command key id is invalid');
+  let derived: string;
+  try {
+    const privateKey = crypto.createPrivateKey({ key: { kty: 'OKP', crv: 'Ed25519', x: publicKeyB64, d: privateKeyB64 } as any, format: 'jwk' });
+    const jwk: any = crypto.createPublicKey(privateKey).export({ format: 'jwk' });
+    derived = jwk.x;
+  } catch {
+    throw new TrustMaterialError('TRUST_MATERIAL_MALFORMED', 'command key is not a valid Ed25519 keypair');
+  }
+  if (derived !== publicKeyB64) throw new TrustMaterialError('TRUST_MATERIAL_MALFORMED', 'command public/private halves do not match');
+  const keyFingerprint = crypto.createHash('sha256').update(publicBytes).digest('hex');
+  if (record?.keyFingerprint && String(record.keyFingerprint).toLowerCase() !== keyFingerprint) {
+    throw new TrustMaterialError('TRUST_MATERIAL_MALFORMED', 'command key fingerprint does not match');
+  }
+  return {
+    version: 1,
+    keyId: keyId || keyFingerprint.slice(0, 16),
+    publicKeyB64: String(publicKeyB64),
+    privateKeyB64: String(privateKeyB64),
+    keyFingerprint,
+  };
+}
+
+function parseCommandRecord(paths: ReturnType<typeof trustPaths>, allowLegacy: boolean): CommandKeyRecord {
+  const raw = readTrustFile(paths.command, 'TRUST_MATERIAL_MISSING');
+  let parsed: any;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new TrustMaterialError('TRUST_MATERIAL_MALFORMED', 'command key record is not valid JSON');
+  }
+  return commandKeyFromRecord(parsed, allowLegacy);
+}
+
+/** Atomic, same-directory replacement used for every trust file write. */
+function writeTrustAtomic(file: string, data: string, mode: number): void {
+  const dir = path.dirname(file);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmp = `${file}.tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(tmp, 'w', mode);
+    fs.writeFileSync(fd, data, 'utf8');
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = undefined;
+    fs.chmodSync(tmp, mode);
+    fs.renameSync(tmp, file);
+    try {
+      const dirFd = fs.openSync(dir, 'r');
+      fs.fsyncSync(dirFd);
+      fs.closeSync(dirFd);
+    } catch {}
+  } catch (e) {
+    if (fd !== undefined) { try { fs.closeSync(fd); } catch {} }
+    try { fs.rmSync(tmp, { force: true }); } catch {}
+    throw e;
+  }
+}
+
+let injectedTrust: { commandKey?: CommandKeyRecord; caCertPem?: string; caKeyPem?: string } | null = null;
+const caCache = new Map<string, { cert: forge.pki.Certificate; key: any }>();
+
+function trustOverrideIsTestable(): boolean {
+  // Both conditions matter: a production process must not inherit a Vitest
+  // marker from its environment and then reach an injection seam.
+  return process.env.NODE_ENV === 'test' && process.env.VITEST === 'true';
+}
 
 /**
- * On-prem embedded CA (like step-ca, but in-process).
- * Generates and persists a self-signed CA on first use; signs device CSRs after that.
- * CN=<hostname>, O=VMR CA. 10y CA, 1y device certs.
+ * Explicit test-only trust injection. It is deliberately not reachable from a
+ * production route: both the setter and the consumer refuse non-test runtimes.
+ */
+export function __setTrustMaterialForTests(value: { commandKey?: Partial<CommandKeyRecord>; caCertPem?: string; caKeyPem?: string } | null): void {
+  if (!trustOverrideIsTestable()) throw new Error('__setTrustMaterialForTests is test-only');
+  if (!value) {
+    injectedTrust = null;
+    caCache.clear();
+    return;
+  }
+  const commandKey = value.commandKey ? commandKeyFromRecord({ version: 1, keyId: value.commandKey.keyId, publicKeyB64: value.commandKey.publicKeyB64, privateKeyB64: value.commandKey.privateKeyB64, keyFingerprint: value.commandKey.keyFingerprint }, false) : undefined;
+  injectedTrust = { commandKey, caCertPem: value.caCertPem, caKeyPem: value.caKeyPem };
+  caCache.clear();
+}
+
+/** Convenience seam for tests that only need a command signing key. */
+export function __setCommandKeyForTests(publicKeyB64: string, privateKeyB64: string, keyId = 'test-command-key'): void {
+  __setTrustMaterialForTests({ commandKey: { version: 1, keyId, publicKeyB64, privateKeyB64 } as any });
+}
+
+export function __clearTrustMaterialForTests(): void {
+  if (!trustOverrideIsTestable()) throw new Error('__clearTrustMaterialForTests is test-only');
+  injectedTrust = null;
+  caCache.clear();
+}
+
+/**
+ * Strictly load trust material. It never creates or repairs files: callers
+ * that need bootstrap creation use the development-only ensure helpers below.
+ */
+export function loadTrustMaterial(dir: string): TrustMaterial {
+  if (typeof dir !== 'string' || !dir.trim()) throw new TrustMaterialError('TRUST_MATERIAL_MISSING', 'trust directory is required');
+  const paths = trustPaths(dir);
+  if (![paths.caCert, paths.caKey, paths.command].every((file) => fs.existsSync(file))) {
+    throw new TrustMaterialError('TRUST_MATERIAL_MISSING', 'CA and command key material is required');
+  }
+  const ca = parseCaMaterial(paths);
+  const commandKey = parseCommandRecord(paths, !isProduction());
+  return {
+    dir: paths.dir,
+    caCertPem: ca.certPem,
+    caKeyPem: ca.keyPem,
+    ca: { cert: ca.cert, key: ca.key },
+    commandKey,
+    publicKeyB64: commandKey.publicKeyB64,
+    privateKeyB64: commandKey.privateKeyB64,
+    keyId: commandKey.keyId,
+    keyFingerprint: commandKey.keyFingerprint,
+  };
+}
+
+// Production boot is fail-closed: an established trust directory is never
+// repaired or replaced as a side effect of importing the application. The
+// check lives beside the material owner so every production entry point (not
+// just enrollment) observes the same invariant.
+if (isProduction()) {
+  try {
+    loadTrustMaterial(trustDir());
+  } catch (error: any) {
+    throw new Error(`Refusing to boot: ${String(error?.message || error)}`);
+  }
+}
+
+function commandRecordForFile(dir: string): CommandKeyRecord | null {
+  const paths = trustPaths(dir);
+  if (!fs.existsSync(paths.command)) return null;
+  return parseCommandRecord(paths, !isProduction());
+}
+
+function ensureCommandRecord(dir: string): CommandKeyRecord {
+  const existing = commandRecordForFile(dir);
+  if (existing) return existing;
+  if (isProduction()) throw new TrustMaterialError('TRUST_MATERIAL_MISSING', 'command key material is required in production');
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+  const pub = publicKey.export({ format: 'jwk' }) as any;
+  const priv = privateKey.export({ format: 'jwk' }) as any;
+  const record: CommandKeyRecord = {
+    version: 1,
+    keyId: `cmd-${crypto.randomBytes(6).toString('hex')}`,
+    publicKeyB64: pub.x,
+    privateKeyB64: priv.d,
+    keyFingerprint: crypto.createHash('sha256').update(Buffer.from(pub.x, 'base64url')).digest('hex'),
+  };
+  writeTrustAtomic(trustPaths(dir).command, JSON.stringify(record, null, 2) + '\n', 0o600);
+  return record;
+}
+
+function envInjectedCommandRecord(): CommandKeyRecord | null {
+  if (!trustOverrideIsTestable()) return null;
+  const privateKeyB64 = process.env.VMR_TEST_COMMAND_PRIVATE_KEY_B64 || process.env.VMR_P0_PROBE_COMMAND_PRIVATE_KEY_B64;
+  const publicEnv = process.env.VMR_TEST_COMMAND_PUBLIC_KEY_B64 || process.env.VMR_P0_PROBE_COMMAND_PUBLIC_KEY_B64;
+  if (!privateKeyB64) return null;
+  let publicKeyB64 = publicEnv;
+  if (!publicKeyB64) {
+    try {
+      const seed = Buffer.from(privateKeyB64, 'base64url');
+      const pkcs8Prefix = Buffer.from('302e020100300506032b657004220420', 'hex');
+      const key = crypto.createPrivateKey({ key: Buffer.concat([pkcs8Prefix, seed]), format: 'der', type: 'pkcs8' });
+      publicKeyB64 = (key.export({ format: 'jwk' }) as any).x;
+    } catch {
+      return null;
+    }
+  }
+  return commandKeyFromRecord({
+    version: 1,
+    keyId: process.env.VMR_TEST_COMMAND_KEY_ID || process.env.VMR_P0_PROBE_COMMAND_KEY_ID || 'injected-test-key',
+    publicKeyB64,
+    privateKeyB64,
+  }, false);
+}
+
+function activeCommandRecord(): CommandKeyRecord {
+  if (injectedTrust?.commandKey) return injectedTrust.commandKey;
+  return envInjectedCommandRecord() || ensureCommandRecord(trustDir());
+}
+
+/**
+ * On-prem embedded CA (like step-ca, but in-process). Development may create
+ * missing material; production never regenerates a missing or malformed
+ * trust directory.
  */
 export function getOrCreateCa(): { cert: forge.pki.Certificate; key: forge.pki.PrivateKey } {
-  if (cachedCa) return cachedCa;
-  fs.mkdirSync(CA_DIR, { recursive: true });
-  if (fs.existsSync(CA_CERT_PATH) && fs.existsSync(CA_KEY_PATH)) {
-    const certPem = fs.readFileSync(CA_CERT_PATH, 'utf8');
-    const keyPem = fs.readFileSync(CA_KEY_PATH, 'utf8');
-    cachedCa = { cert: forge.pki.certificateFromPem(certPem), key: forge.pki.privateKeyFromPem(keyPem) };
-    return cachedCa;
+  if (injectedTrust?.caCertPem && injectedTrust?.caKeyPem) {
+    try {
+      const cert = forge.pki.certificateFromPem(injectedTrust.caCertPem);
+      const key = forge.pki.privateKeyFromPem(injectedTrust.caKeyPem);
+      return { cert, key };
+    } catch {
+      throw new TrustMaterialError('TRUST_MATERIAL_MALFORMED', 'injected CA material is invalid');
+    }
   }
-  logger.info('[pki] generating new on-prem CA at ' + CA_DIR);
+  const dir = trustDir();
+  const cached = caCache.get(dir);
+  if (cached) return cached;
+  const paths = trustPaths(dir);
+  const hasCert = fs.existsSync(paths.caCert);
+  const hasKey = fs.existsSync(paths.caKey);
+  // A half-present trust directory is a tampering/backup-restore accident, not
+  // a first boot: refuse it in every environment rather than silently minting
+  // a replacement half and desynchronising the pair.
+  if (hasCert || hasKey) {
+    if (!hasCert || !hasKey) {
+      throw new TrustMaterialError('TRUST_MATERIAL_MISSING', 'CA certificate and key must exist together');
+    }
+    const material = parseCaMaterial(paths);
+    const value = { cert: material.cert, key: material.key };
+    caCache.set(dir, value);
+    return value;
+  }
+  if (isProduction()) throw new TrustMaterialError('TRUST_MATERIAL_MISSING', 'CA material is required in production');
+  logger.info('[pki] generating new on-prem CA at ' + dir);
   const keys = forge.pki.rsa.generateKeyPair(2048);
   const cert = forge.pki.createCertificate();
   cert.publicKey = keys.publicKey;
@@ -67,11 +370,12 @@ export function getOrCreateCa(): { cert: forge.pki.Certificate; key: forge.pki.P
   cert.sign(keys.privateKey, forge.sha256.create());
   const certPem = forge.pki.certificateToPem(cert);
   const keyPem = forge.pki.privateKeyToPem(keys.privateKey);
-  fs.writeFileSync(CA_CERT_PATH, certPem, { mode: 0o644 });
-  fs.writeFileSync(CA_KEY_PATH, keyPem, { mode: 0o600 });
-  cachedCa = { cert, key: keys.privateKey };
+  writeTrustAtomic(paths.caKey, keyPem, 0o600);
+  writeTrustAtomic(paths.caCert, certPem, 0o644);
+  const value = { cert, key: keys.privateKey };
+  caCache.set(dir, value);
   logger.info({ serial: cert.serialNumber }, '[pki] CA created');
-  return cachedCa;
+  return value;
 }
 
 export function caCertPem(): string {
@@ -128,27 +432,17 @@ export function issueDeviceCert(csrPem: string, deviceId: string): IssuedCert {
 }
 
 // --- Ed25519 command signing (server holds keypair, agents pin pubkey) ---
-const SIGN_KEY_PATH = path.join(CA_DIR, 'commands.ed25519.json');
-
 export function getOrCreateSigningKey(): { publicKeyB64: string; privateKeyB64: string } {
-  fs.mkdirSync(CA_DIR, { recursive: true });
-  if (fs.existsSync(SIGN_KEY_PATH)) {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(SIGN_KEY_PATH, 'utf8'));
-      if (parsed && typeof parsed.publicKeyB64 === 'string' && typeof parsed.privateKeyB64 === 'string') {
-        return parsed;
-      }
-      logger.warn('[pki] signing key file malformed — regenerating Ed25519 keypair');
-    } catch {
-      logger.warn('[pki] signing key file corrupt — regenerating Ed25519 keypair');
-    }
-  }
-  const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
-  const pub = publicKey.export({ format: 'jwk' }) as any;
-  const priv = privateKey.export({ format: 'jwk' }) as any;
-  const j = { publicKeyB64: pub.x, privateKeyB64: priv.d };
-  fs.writeFileSync(SIGN_KEY_PATH, JSON.stringify(j), { mode: 0o600 });
-  return j;
+  const record = activeCommandRecord();
+  return { publicKeyB64: record.publicKeyB64, privateKeyB64: record.privateKeyB64 };
+}
+
+export function serverKeyId(): string {
+  return activeCommandRecord().keyId;
+}
+
+export function serverKeyFingerprint(): string {
+  return activeCommandRecord().keyFingerprint;
 }
 
 /** Sign command payload hash. Format: ed25519:<sig-b64url> */
@@ -204,7 +498,7 @@ export function fingerprintsEqual(a: unknown, b: unknown): boolean {
  *  Serial 0 padding: device certs are issued with serials that node-forge stores
  *  as positive integers (no leading zero byte) — normalizes both forms so the
  *  CRL lookup can't be bypassed by representation differences. */
-const CRL_PATH = path.join(CA_DIR, 'crl.json');
+const crlPath = (): string => path.join(trustDir(), 'crl.json');
 // In-memory CRL cache: avoids a sync readFileSync per request (heartbeat /
 // verify-cert / gate hot path). Refreshes when the file mtime changes OR the
 // 60s TTL expires, whichever comes first. Test hook __resetCrlCacheForTests
@@ -219,10 +513,10 @@ const CRL_FAIL_TTL_MS = 5_000;
 export function __resetCrlCacheForTests(): void { crlCache = null; }
 function readCrlCached(): string[] {
   try {
-    const st = fs.statSync(CRL_PATH);
+    const st = fs.statSync(crlPath());
     const now = Date.now();
     if (crlCache && crlCache.mtimeMs === st.mtimeMs && (now - crlCache.at) < CRL_TTL_MS) return crlCache.list;
-    const list: string[] = JSON.parse(fs.readFileSync(CRL_PATH, 'utf8'));
+    const list: string[] = JSON.parse(fs.readFileSync(crlPath(), 'utf8'));
     crlCache = { list: Array.isArray(list) ? list : [], mtimeMs: st.mtimeMs, at: now };
     return crlCache.list;
   } catch {
@@ -239,9 +533,9 @@ function readCrlCached(): string[] {
 export function revokeDeviceCert(serial: string): void {
   const norm = (s: string) => s.replace(/^0+/, '').toLowerCase();
   let crl: string[] = [];
-  try { crl = JSON.parse(fs.readFileSync(CRL_PATH, 'utf8')); } catch {}
+  try { crl = JSON.parse(fs.readFileSync(crlPath(), 'utf8')); } catch {}
   if (!crl.some((s) => norm(s) === norm(serial))) crl.push(serial);
-  fs.writeFileSync(CRL_PATH, JSON.stringify(crl, null, 2));
+  fs.writeFileSync(crlPath(), JSON.stringify(crl, null, 2));
   crlCache = null; // invalidate so the next isRevoked sees the revocation
 }
 

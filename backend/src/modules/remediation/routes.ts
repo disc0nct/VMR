@@ -18,7 +18,7 @@ import { FINDING_OPERATOR_CLOSED, FINDING_VERIFIED } from '../../lib/statuses.js
 import { runPrecheck } from './precheck.js';
 import { buildRollbackParams } from './validation.js';
 import { evaluateApproval } from './approval.js';
-import { resolveServerUrl, configuredPublicUrl } from '../../lib/net.js';
+import { resolveServerUrl, resolveBootstrapOrigin, configuredPublicUrl } from '../../lib/net.js';
 import { checkIdempotency, storeIdempotency, getIdempotencyKeyFromReq } from '../../lib/idempotency.js';
 import { capArray } from '../../lib/cap.js';
 import { VmrError, toErrorBody, warn } from '../../lib/errors.js';
@@ -893,6 +893,16 @@ remediationRouter.post('/', async (req, res) => {
   const signature = signCommand(payloadHash); // real Ed25519 — agent can verify against server pubkey
   // KB catalog stamping: a patch_install with a cached .msu gets msuUrl +
   // msuSha256 baked into the signed params, so the agent can download and
+  // Artifact URLs are handed to the agent and become part of a signed task
+  // payload, so they must be the operator-configured origin. Production never
+  // derives them from a request; development keeps LAN discovery for labs.
+  const artifactOrigin = (): string => {
+    const origin = process.env.NODE_ENV === 'production'
+      ? resolveBootstrapOrigin(req).origin
+      : (configuredPublicUrl() || resolveServerUrl(req));
+    return origin.replace(/\/$/, '');
+  };
+
   // `wusa <file> /quiet /norestart` it (bare `wusa /kb:` cannot INSTALL).
   // Fail closed: the agent REQUIRES msuSha256 on the download path, so a
   // catalog entry without a sha256 is never stamped as msuUrl — the task
@@ -904,8 +914,7 @@ remediationRouter.post('/', async (req, res) => {
       const entry = loadMsuCatalog()[kbNum];
       if (entry?.file) {
         if (entry.sha256) {
-          const origin = resolveServerUrl(req).replace(/\/$/, '');
-          params.msuUrl = `${origin}/api/v1/agent/msu/${kbNum}`;
+          params.msuUrl = `${artifactOrigin()}/api/v1/agent/msu/${kbNum}`;
           params.msuSha256 = entry.sha256;
         } else {
           params.msuSkipped = 'catalog entry missing sha256';
@@ -923,8 +932,7 @@ remediationRouter.post('/', async (req, res) => {
       const { resolveMirroredPackage } = await import('../agent/routes.js');
       const hit = resolveMirroredPackage(String(params.pkg));
       if (hit?.sha256) {
-        const origin = resolveServerUrl(req).replace(/\/$/, '');
-        params.msiUrl = `${origin}/api/v1/agent/packages/${hit.app}`;
+        params.msiUrl = `${artifactOrigin()}/api/v1/agent/packages/${hit.app}`;
         params.msiSha256 = hit.sha256;
       }
     } catch { /* mirror unavailable — legacy fallback path still applies */ }
