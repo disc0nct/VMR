@@ -18,3 +18,7 @@ e2e.db
 e2e.db-journal
 e2e.db-wal
 e2e.db-shm
+
+# Pre-migration snapshots written by scripts/rebuild.ps1 and by hand. A dev.db
+# backup is ~120 MB; it must never be staged.
+backups/

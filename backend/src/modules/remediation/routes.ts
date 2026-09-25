@@ -487,6 +487,36 @@ async function dispatch(event: string, data: any) {
   try { const d: any = await import('../integration/dispatcher.js'); await d.dispatch(event, data); } catch {}
 }
 
+/**
+ * Envelope issuance fails for two very different reasons, and an operator has to
+ * be able to tell them apart:
+ *
+ *   transient  - the database was briefly unavailable or contended; the same
+ *                request can be retried and may succeed.
+ *   permanent  - the deployment itself is wrong: the database is behind its
+ *                migration (the F0 command-security tables do not exist yet),
+ *                the server trust material is missing or malformed, or the
+ *                envelope is structurally invalid. Retrying can NEVER clear
+ *                these; they need an operator to fix the install.
+ *
+ * A permanent condition reported as a retryable 503 is how the P0 command
+ * protocol shipped with a dead dispatch path: the full unit suite was green
+ * (vitest migrates its throwaway copy) while every live dispatch failed on a
+ * dev database that had never been migrated.
+ */
+export function isPermanentEnvelopeFailure(err: unknown): boolean {
+  if (!err) return false;
+  const code = String((err as any)?.code || '');
+  const text = `${code} ${String((err as any)?.message || '')}`.toLowerCase();
+  // Schema/migration drift: the command-security tables are absent.
+  if (/no such table|undefined table|the table .* does not exist|prisma.*p1\d{3}/.test(text)) return true;
+  // Trust material absent/malformed/unsupported: pki.ts is fail-closed on these.
+  if (/trust_material|command key record|command key fingerprint|not a 32-byte|unsupported command key/.test(text)) return true;
+  // Structurally invalid envelope: the input can never be signed.
+  if (/command_input_invalid|canonical_envelope|command_envelope_/.test(text)) return true;
+  return false;
+}
+
 function errorCodeOf(task: any): string | null {
   try {
     const rj = parseJsonField(task?.resultJson);
@@ -2170,16 +2200,34 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
   }
   // Redelivery / fallback / memory rows: sign here so the agent still receives a
   // canonical envelope (the row was claimed by the block above, not by the store).
+  let envelopeFailure: unknown = null;
   if (!issuedEnvelope) {
     try {
       issuedEnvelope = await issueTaskCommand({ task: { ...task, status: updated.status }, params: parseJsonField(task.paramsJson) || {}, persistence: 'delivery' });
       await stampTaskSignature(task.id, issuedEnvelope);
       updated = { ...(updated || {}), payloadHash: issuedEnvelope.payloadHash, signature: issuedEnvelope.signature };
     } catch (e) {
+      envelopeFailure = e;
       warn('remediation dispatch delivery envelope', e, 200);
     }
   }
   if (!issuedEnvelope) {
+    // A 503 tells an operator that RETRYING may work. Some envelope failures are
+    // permanent and retrying can never clear them — a database behind its
+    // migration (CommandNonce/DeviceResultKey tables missing), missing or
+    // malformed trust material, or a structurally invalid envelope. Reporting
+    // those as "retry shortly" hides a broken deployment behind a transient
+    // error, which is exactly how this shipped undetected past a full unit
+    // suite. Classify, and fail loudly with the real cause.
+    if (isPermanentEnvelopeFailure(envelopeFailure)) {
+      const detail = String((envelopeFailure as any)?.message || envelopeFailure).split('\n')[0].slice(0, 200);
+      try { await audit('remediation.dispatch_envelope_permanent_failure', task.id, { reason: detail }); } catch {}
+      return res.status(500).json({
+        error: 'Command envelope could not be issued: the server is not correctly provisioned. This will not clear by retrying.',
+        code: 'COMMAND_ENVELOPE_PERMANENT_FAILURE',
+        detail,
+      });
+    }
     return res.status(503).json({ error: 'Command envelope could not be issued — retry shortly', code: 'COMMAND_ENVELOPE_UNAVAILABLE' });
   }
   // AG-002: the ONE dry-run decision for this dispatch, read from the signed
