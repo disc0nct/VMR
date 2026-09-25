@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import crypto from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,8 +15,10 @@ import { epssToExploitScore } from '../intel/epss.js';
 const epssMaturity = (v: any): number | undefined =>
   (v && typeof v.epss === 'number' ? epssToExploitScore(v.epss) : undefined);
 import { storeEvidence } from '../report/evidence.js';
-import { signCommand, serverPublicKeyB64, revokeDeviceCert } from '../../lib/pki.js';
-import { getLanUrls, backendPort } from '../../lib/net.js';
+import { signCommand, serverPublicKeyB64, serverKeyId, revokeDeviceCert } from '../../lib/pki.js';
+import { signCommandEnvelope, deriveCommandArtifacts, type CommandEnvelopeV1 } from '../../lib/command-envelope.js';
+import { issueCommandEnvelope } from '../../lib/command-store.js';
+import { getLanUrls, backendPort, configuredPublicUrl, resolveServerUrl } from '../../lib/net.js';
 import { capArray } from '../../lib/cap.js';
 import { evaluateProvisionStreak, parseProvisionBlock, provisionHealthOf } from '../../lib/provision-health.js';
 
@@ -2002,6 +2005,32 @@ function distBinarySha(binaryFile: string): string | null {
   distShaCache.set(binaryFile, { sha, at: Date.now() });
   return sha;
 }
+
+/** Byte length of the dist artifact, pinned into the signed artifact record. 0 = not pinned. */
+function distBinarySize(binaryFile: string): number {
+  try {
+    const distDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../agent/dist');
+    const st = fs.statSync(path.join(distDir, binaryFile));
+    return Number.isSafeInteger(st.size) && st.size >= 0 ? st.size : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Origin the self-update download URL is built from. The agent pins this
+ * origin's manifest/key at install time, so a request-controlled Host must
+ * never become the download origin (Task 1 already made bootstrap
+ * configured-origin-only; this applies the same rule to the command).
+ */
+function selfUpdateArtifactOrigin(): string {
+  const configured = configuredPublicUrl();
+  if (configured) return configured;
+  if (process.env.NODE_ENV === 'production') {
+    throw Object.assign(new Error('self_update artifact origin is not configured'), { status: 503, code: 'BOOTSTRAP_ORIGIN_UNCONFIGURED' });
+  }
+  return resolveServerUrl({ protocol: 'http', get: () => undefined, query: {} } as any);
+}
 /**
  * Pure flavor router (exported + regression-tested): which dist binary an
  * agent may be given. Round-5 incident: the legacy check compared
@@ -2037,6 +2066,52 @@ export function agentBinaryFile(device: any): string | null {
   }
   return null;
 }
+/**
+ * AG-001: the self-update command builder.
+ *
+ * Self-update is the one producer that hands an agent a URL to download and
+ * execute, so the URL, its size, and its digest are all inside the signed
+ * artifact array. A bare `params.binaryUrl` would be precisely the unsigned
+ * download path this task closes: a producer able to rewrite the URL after
+ * signing would still hand the agent a command the signature "verifies".
+ */
+export function buildSelfUpdateCommand(input: {
+  deviceId: string;
+  binaryFile: string;
+  url: string;
+  sizeBytes: number;
+  sha256: string;
+  keyId: string;
+  now?: Date;
+  expiresAt?: Date;
+}): CommandEnvelopeV1 {
+  const deviceId = String(input?.deviceId || '').trim();
+  const url = String(input?.url || '').trim();
+  const sha256 = String(input?.sha256 || '').trim().toLowerCase();
+  const keyId = String(input?.keyId || '').trim();
+  const sizeBytes = Number(input?.sizeBytes);
+  if (!deviceId) throw new Error('self_update: deviceId is required');
+  if (!/^https?:\/\//i.test(url)) throw new Error('self_update: url must be an absolute http(s) artifact URL');
+  if (!/^[0-9a-f]{64}$/.test(sha256)) throw new Error('self_update: sha256 must be a lowercase SHA-256 hex digest');
+  if (!/^[A-Za-z0-9._-]{1,64}$/.test(keyId)) throw new Error('self_update: keyId is required');
+  if (!Number.isSafeInteger(sizeBytes) || sizeBytes < 0) throw new Error('self_update: sizeBytes must be a non-negative integer');
+  const now = input.now instanceof Date ? input.now : new Date();
+  const expiresAt = input.expiresAt instanceof Date ? input.expiresAt : new Date(now.getTime() + 15 * 60 * 1000);
+  return signCommandEnvelope({
+    version: 1,
+    taskId: `selfupdate-${deviceId}-${now.getTime()}`,
+    deviceId,
+    tenantId: null,
+    action: 'self_update',
+    params: { binaryUrl: url, binarySha256: sha256, binaryFile: String(input?.binaryFile || '') },
+    dryRun: false,
+    nonce: randomBytes(32).toString('base64url'),
+    issuedAt: now.toISOString(),
+    expiresAt: expiresAt.toISOString(),
+    artifacts: [{ kind: 'agent-binary', url, sizeBytes, sha256, keyId }],
+  });
+}
+
 async function maybeSelfUpdateCommand(device: any, reportedSha: string | null): Promise<any | null> {
   if (!reportedSha) return null; // old agent: no hash reported -> nothing to do
   const binaryFile = agentBinaryFile(device);
@@ -2047,12 +2122,14 @@ async function maybeSelfUpdateCommand(device: any, reportedSha: string | null): 
   const last = lastSelfUpdateAt.get(device.id) || 0;
   if (Date.now() - last < SELF_UPDATE_COOLDOWN_MS) return null;
   lastSelfUpdateAt.set(device.id, Date.now());
-  const params = {
-    binaryUrl: `/api/v1/agent/download/${binaryFile}`,
-    binarySha256: distSha,
-  };
-  const payloadHash = 'sha256:' + crypto.createHash('sha256').update(JSON.stringify(params)).digest('hex').slice(0, 16);
-  const cmd: any = { id: `selfupdate-${device.id}-${Date.now()}`, action: 'self_update', params, payloadHash, signature: signCommand(payloadHash) };
+  const cmd: CommandEnvelopeV1 = buildSelfUpdateCommand({
+    deviceId: String(device.id),
+    binaryFile,
+    url: `${selfUpdateArtifactOrigin()}/api/v1/agent/download/${binaryFile}`,
+    sizeBytes: distBinarySize(binaryFile),
+    sha256: distSha,
+    keyId: serverKeyId(),
+  });
   await appendAuditSafe({
     action: 'agent.self_update_pushed',
     targetType: 'device',
@@ -2072,7 +2149,35 @@ async function appendAuditSafe(entry: any) {
 
 async function collectCommands(deviceId: string): Promise<{ commands: any[]; scanMarked: boolean }> {
   const pending = await prisma.remediationTask.findMany({ where: { deviceId, status: 'dispatched' }, take: 5 });
-  const commands = pending.map((t: any) => ({ id: t.id, action: t.action, params: (() => { try { return typeof t.paramsJson === 'string' ? JSON.parse(t.paramsJson) : t.paramsJson; } catch { return t.paramsJson; } })(), payloadHash: t.payloadHash, signature: t.signature }));
+  // AG-001: the persisted projection is deliberately non-dispatchable (F0), so
+  // a heartbeat re-delivery RE-SIGNS the command with a fresh single-use nonce
+  // rather than replaying the stored signature. Same body, same task id, new
+  // nonce: the agent's in-flight dedup still collapses the duplicate.
+  const commands: any[] = [];
+  let deviceTenantId: string | null = null;
+  try {
+    const dev: any = await prisma.device.findUnique({ where: { id: deviceId }, select: { tenantId: true } });
+    deviceTenantId = dev?.tenantId ? String(dev.tenantId) : null;
+  } catch { /* device unreadable: the envelope still binds the device id */ }
+  for (const t of pending) {
+    const params = (() => { try { return typeof t.paramsJson === 'string' ? JSON.parse(t.paramsJson) : (t.paramsJson || {}); } catch { return t.paramsJson || {}; } })();
+    try {
+      const issued = await issueCommandEnvelope({
+        persistence: 'delivery',
+        taskId: String(t.id),
+        deviceId,
+        tenantId: t.tenantId ? String(t.tenantId) : deviceTenantId,
+        action: String(t.action),
+        dryRun: !!t.dryRun,
+        params,
+        artifacts: deriveCommandArtifacts(params, { keyId: serverKeyId() }),
+      });
+      commands.push(issued.envelope);
+    } catch {
+      // Never hand out an unsigned command: an unissuable row is skipped, never
+      // downgraded to the legacy short-hash shape.
+    }
+  }
   let scanMarked = false;
   // Only 'requested' scans are delivered; 'running' means the agent is already
   // scanning (a full trivy pass takes minutes — re-delivering every 30s was a
@@ -2084,12 +2189,22 @@ async function collectCommands(deviceId: string): Promise<{ commands: any[]; sca
     take: 3,
   });
     for (const sc of scanReqs) {
-      // REAL Ed25519 signature over the payload hash — the old hardcoded
-      // 'ed25519:scan' placeholder was rejected by any agent holding the server
-      // pubkey (agents verify every command fail-closed).
+      // AG-001: run_scan is signed like every other action - no unsigned scan
+      // exception. The old hardcoded 'ed25519:scan' placeholder and the
+      // sha256:<16hex> short hash are both gone.
       const params = { full: true };
-      const payloadHash = 'sha256:' + crypto.createHash('sha256').update(JSON.stringify(params)).digest('hex').slice(0, 16);
-      commands.push({ id: sc.id, action: 'run_scan', params, payloadHash, signature: signCommand(payloadHash) });
+      try {
+        const issued = await issueCommandEnvelope({
+          persistence: 'delivery',
+          taskId: String(sc.id),
+          deviceId,
+          tenantId: deviceTenantId,
+          action: 'run_scan',
+          dryRun: false,
+          params,
+        });
+        commands.push(issued.envelope);
+      } catch { /* unissuable scan row stays queued for the next beat */ }
       // Do NOT rewrite startedAt here (field-test round 3): overwriting it at
       // delivery destroyed the request timestamp and made started/finished
       // identical. The row keeps its request time; delivery is audited instead.

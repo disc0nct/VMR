@@ -316,6 +316,90 @@ integrationRouter.get('/:provider/test', async (req, res) => {
   }
 });
 
+// AG-001: AWX launch boundary.
+//
+// POST /integrations/awx/dispatch forwards ONE remediation task to AWX. The
+// template, the target host, and the launch variables are resolved by the SERVER
+// (the task's own device + the tenant's own orchestrator policy); a caller-
+// supplied templateId / limit / extraVars is never read. Registered before the
+// generic `/:provider/dispatch` route so this exact path wins.
+integrationRouter.post('/awx/dispatch', async (req, res) => {
+  if (req.body?.taskId !== undefined && (typeof req.body.taskId !== 'string' || req.body.taskId.length > 128)) {
+    return res.status(400).json({ error: 'taskId must be a string (max 128 chars)', code: 'VALIDATION' });
+  }
+  const taskId = String(req.body?.taskId || '').trim();
+  if (!taskId) return res.status(400).json({ error: 'taskId is required', code: 'VALIDATION' });
+  const { isDbAvailable } = await import('../../lib/prisma.js');
+  if (!(await isDbAvailable())) {
+    return res.status(503).json({ error: 'Database unavailable - retry shortly', code: 'DB_UNAVAILABLE' });
+  }
+  const task: any = await prisma.remediationTask.findUnique({ where: { id: taskId } });
+  if (!task) return res.status(404).json({ error: 'Task not found', code: 'NOT_FOUND' });
+  // Tenant guard: a caller may only forward a task inside their own tenant.
+  const callerTenant = String((req as any).user?.tenantId || '') || null;
+  if (!(String((req as any).user?.role || '') === 'SuperAdmin') && callerTenant && task.tenantId && task.tenantId !== callerTenant) {
+    return res.status(404).json({ error: 'Task not found', code: 'NOT_FOUND' });
+  }
+  // Orchestrator template: PERMISSIVE (own tenant only) - a foreign tenant's
+  // AWX template/creds must never receive this fleet's jobs.
+  const { policiesForTenant } = await import('../../lib/policy.js');
+  const policies: any[] = await policiesForTenant(task.tenantId || callerTenant);
+  const orchestratorPolicy = policies.find((p: any) => {
+    const cfg = parseIntegrationJson(p.configJson);
+    return (typeof cfg.orchestrator === 'string' && cfg.orchestrator.toLowerCase() === 'awx') || cfg.orchestratorEnabled === true;
+  });
+  if (!orchestratorPolicy) {
+    return res.status(409).json({ error: 'No AWX orchestrator policy is configured for this tenant', code: 'AWX_NOT_CONFIGURED' });
+  }
+  const policyConfig = parseIntegrationJson(orchestratorPolicy.configJson);
+  // Target host: the TASK's own device, never a body field.
+  const device: any = await prisma.device.findUnique({ where: { id: task.deviceId } });
+  const limit = String(device?.hostname || task.deviceId);
+  const taskParams = parseIntegrationJson(task.paramsJson);
+  const policyVars = policyConfig.extraVars && typeof policyConfig.extraVars === 'object' && !Array.isArray(policyConfig.extraVars)
+    ? policyConfig.extraVars
+    : {};
+  const extraVars = {
+    ...policyVars,
+    ...(taskParams && typeof taskParams === 'object' && !Array.isArray(taskParams) ? taskParams : {}),
+    vmr_task_id: task.id,
+    deviceId: task.deviceId,
+    dryRun: !!task.dryRun,
+  };
+  const playbook = String(policyConfig.playbook || policyConfig.playbookFile || '').trim();
+  try {
+    const { triggerAwxJob } = await import('../remediation/awx.js');
+    const result = await triggerAwxJob({
+      playbook,
+      limit,
+      extraVars,
+      templateId: policyConfig.templateId ?? process.env.AWX_TEMPLATE_ID,
+    });
+    // Dispatch receipt: which server-resolved template/target, never the vars.
+    try {
+      const d: any = await import('./dispatcher.js');
+      await d.dispatch('remediation.awx_dispatched', { taskId: task.id, deviceId: task.deviceId, jobId: result.jobId, stub: result.stub, receipt: result.receipt });
+    } catch {}
+    return res.json({
+      dispatched: true,
+      jobId: result.jobIdNumber ?? result.jobId,
+      jobIdText: result.jobId,
+      stub: result.stub,
+      playbook,
+      limit,
+      receipt: result.receipt,
+    });
+  } catch (e: any) {
+    return res.status(500).json({ error: 'AWX dispatch failed', code: 'AWX_DISPATCH_FAILED', detail: String(e?.message || e).slice(0, 200) });
+  }
+});
+
+function parseIntegrationJson(value: unknown): any {
+  if (value === null || value === undefined) return {};
+  if (typeof value === 'object') return value as any;
+  try { return JSON.parse(String(value)) || {}; } catch { return {}; }
+}
+
 // Per-provider dispatch test (optional POST for hub)
 integrationRouter.post('/:provider/dispatch', async (req, res) => {
   const provider = String(req.params.provider).toLowerCase();

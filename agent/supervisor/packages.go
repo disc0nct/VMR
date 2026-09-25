@@ -108,16 +108,73 @@ func deleteStagedPackage(stagedPath string) {
 	_ = os.Remove(stagedPath)
 }
 
+// --- AG-001: signed artifact binding ---------------------------------------
+//
+// A package/MSI/MSU/agent-binary download is the one agent input that turns a
+// signed command into executed third-party bytes. Before a socket is opened the
+// URL must match a record in the SIGNED artifact array, and the digest, the
+// size, and the signing key id must all agree. An unsigned URL is refused
+// outright: a params-only download path is exactly what this closes.
+
+// signedArtifactForURL returns the signed artifact record for rawURL, or an
+// error. Matching is exact on the URL - no prefix, no normalization, no
+// traversal - so a signed path cannot be widened into a neighbouring one.
+func signedArtifactForURL(artifacts []CommandArtifactV1, rawURL string) (CommandArtifactV1, error) {
+	url := strings.TrimSpace(rawURL)
+	if url == "" {
+		return CommandArtifactV1{}, fmt.Errorf("artifact url is required")
+	}
+	if len(artifacts) == 0 {
+		return CommandArtifactV1{}, fmt.Errorf("command carries no signed artifacts; refusing to download %q", url)
+	}
+	for _, artifact := range artifacts {
+		if artifact.URL != url {
+			continue
+		}
+		if !sha256HexRe.MatchString(artifact.SHA256) {
+			return CommandArtifactV1{}, fmt.Errorf("signed artifact for %q has a malformed digest", url)
+		}
+		if !keyIDRe.MatchString(artifact.KeyID) {
+			return CommandArtifactV1{}, fmt.Errorf("signed artifact for %q is not attributable to a key", url)
+		}
+		if artifact.SizeBytes < 0 {
+			return CommandArtifactV1{}, fmt.Errorf("signed artifact for %q has a negative size", url)
+		}
+		return artifact, nil
+	}
+	return CommandArtifactV1{}, fmt.Errorf("url %q is not present in the signed artifact list", url)
+}
+
+// verifySignedArtifact binds a params-carried digest and size to the signed
+// record. The digest is mandatory: the whole point is that the bytes the agent
+// verifies are the bytes the server signed for THAT url. A size of 0 means the
+// producer pinned no length, so only the digest is compared.
+func verifySignedArtifact(artifacts []CommandArtifactV1, rawURL, wantSHA256 string, wantSize int64) error {
+	artifact, err := signedArtifactForURL(artifacts, rawURL)
+	if err != nil {
+		return err
+	}
+	if want := strings.ToLower(strings.TrimSpace(wantSHA256)); want != "" && want != artifact.SHA256 {
+		return fmt.Errorf("digest for %q does not match the signed artifact", rawURL)
+	}
+	if wantSize > 0 && artifact.SizeBytes > 0 && wantSize != artifact.SizeBytes {
+		return fmt.Errorf("size for %q does not match the signed artifact", rawURL)
+	}
+	return nil
+}
+
 var msiShaRe = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 
 // installMsiFromURL installs a server-mirrored app installer with msiexec
-// (the pkg_update equivalent of the wusa download path): the SHA-256 from
-// the signed task params is MANDATORY (fail closed — never download and
-// execute installer bytes without an integrity check) and only http(s)
-// URLs are fetched. On success the transient copy is deleted (the server
-// copy is durable iff the retention toggle is ON). Validation failures
+// (the pkg_update equivalent of the wusa download path). The SHA-256 from the
+// signed task params is MANDATORY (fail closed — never download and execute
+// installer bytes without an integrity check) and only http(s) URLs are
+// fetched. AG-001 adds the stronger requirement: the URL must match a record in
+// the SIGNED artifact array, so a signed command cannot be turned into "fetch
+// whatever this param points at". On success the transient copy is deleted (the
+// server copy is durable iff the retention toggle is ON). Validation failures
 // return before any download or exec, so they are unit-testable offline.
-func installMsiFromURL(msiURL string, params map[string]interface{}) (string, int) {
+func installMsiFromURL(msiURL string, params map[string]interface{}, artifacts ...[]CommandArtifactV1) (string, int) {
 	sha, _ := params["msiSha256"].(string)
 	sha = strings.ToLower(strings.TrimSpace(sha))
 	if !msiShaRe.MatchString(sha) {
@@ -125,6 +182,13 @@ func installMsiFromURL(msiURL string, params map[string]interface{}) (string, in
 	}
 	if !strings.HasPrefix(msiURL, "http://") && !strings.HasPrefix(msiURL, "https://") {
 		return "msi install refused: msiUrl must be http(s)", 1
+	}
+	var signed []CommandArtifactV1
+	if len(artifacts) > 0 {
+		signed = artifacts[0]
+	}
+	if err := verifySignedArtifact(signed, msiURL, sha, 0); err != nil {
+		return "msi install refused: " + err.Error(), 1
 	}
 	// Plain transport (public-fallback client): msiUrl is task-carried and may
 	// be an external vendor host where the VMR pin fails closed — integrity

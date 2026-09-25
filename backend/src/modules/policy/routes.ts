@@ -176,31 +176,35 @@ policyRouter.post('/:id/trigger', authRequired, requireRole('SuperAdmin', 'Tenan
   });
   if (!found) return res.status(404).json({ error: 'Policy not found', code: 'NOT_FOUND' });
 
-  // Resolve playbook/vars from request or policy configJson
-  const playbook = req.body.playbook || (found as any).configJson?.playbook || (found as any).configJson?.playbookFile || 'windows_patch.yml';
-  const rawLimit = req.body.limit ?? req.body.vmr_limit ?? req.body.hostname;
-  // Never allow a silent all-fleet trigger: the policies UI never calls this endpoint,
-  // so no caller relies on the old default-'all'. An explicit limit is required, or an
-  // explicit { confirmAll: true } flag when targeting the whole fleet.
-  if (rawLimit === undefined || rawLimit === null || String(rawLimit).trim() === '' || String(rawLimit) === 'all') {
-    if (req.body.confirmAll !== true) {
-      return res.status(400).json({ error: 'Refusing fleet-wide trigger: provide an explicit limit or { confirmAll: true }', code: 'VALIDATION' });
-    }
+  // AG-001: playbook, target, variables, and template are POLICY-OWNED. A
+  // body-supplied templateId/limit/extraVars is never read: this endpoint
+  // launches the orchestrator job the tenant configured, so an operator with
+  // this role cannot redirect the job at another template or another host.
+  const cfg: any = (found as any).configJson || {};
+  const playbook = String(cfg.playbook || cfg.playbookFile || 'windows_patch.yml');
+  const configuredLimit = cfg.limit ?? cfg.vmr_limit ?? cfg.hostname;
+  if (configuredLimit === undefined || configuredLimit === null || String(configuredLimit).trim() === '') {
+    return res.status(409).json({ error: 'Policy has no configured AWX target: set configJson.limit before triggering', code: 'VALIDATION' });
   }
-  const limit = rawLimit === undefined || rawLimit === null || String(rawLimit).trim() === '' ? 'all' : String(rawLimit);
-  const extraVars = req.body.extraVars || req.body.vars || (found as any).configJson?.extraVars || {};
-  const templateId = req.body.templateId || (found as any).configJson?.templateId || process.env.AWX_TEMPLATE_ID || undefined;
+  // Never allow a silent all-fleet trigger from this route.
+  if (String(configuredLimit).trim() === 'all') {
+    return res.status(400).json({ error: 'Refusing fleet-wide trigger: the policy must name an explicit limit', code: 'VALIDATION' });
+  }
+  const limit = String(configuredLimit);
+  const extraVars = cfg.extraVars && typeof cfg.extraVars === 'object' && !Array.isArray(cfg.extraVars) ? cfg.extraVars : {};
+  const templateId = cfg.templateId ?? process.env.AWX_TEMPLATE_ID;
 
-  // Dynamic import to avoid cycle; playbookTrigger is the binding point used by remediation schedule
+  // Dynamic import to avoid cycle; triggerAwxJob is the SAME adapter the
+  // remediation and integration routes use, so there is one launch path.
   try {
     const { triggerAwxJob } = await import('../remediation/awx.js');
     const result = await triggerAwxJob({ playbook, limit, extraVars: extraVars as any, templateId });
     // Audit hook
     try {
       const a: any = await import('../audit/routes.js');
-      await a.appendAudit({ action: 'policy.playbook_triggered', targetType: 'policy', targetId: found.id, afterJson: { playbook, limit, jobId: result.jobId, stub: result.stub } });
+      await a.appendAudit({ action: 'policy.playbook_triggered', targetType: 'policy', targetId: found.id, afterJson: { playbook, limit, jobId: result.jobId, stub: result.stub, receipt: result.receipt } });
     } catch {}
-    res.json({ policyId: found.id, playbook, limit, ...result, triggered: true });
+    res.json({ policyId: found.id, playbook, limit, ...result, jobId: result.jobIdNumber ?? result.jobId, jobIdText: result.jobId, triggered: true });
   } catch (e: any) {
     res.status(500).json({ error: 'playbookTrigger failed', detail: String(e).slice(0, 400) });
   }

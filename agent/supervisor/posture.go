@@ -565,6 +565,13 @@ func posturePushShouldQueue(pushErr error, status int) bool {
 // runPostureAuditAndPush provisions the platform-appropriate auditor, runs
 // it, parses the report, and pushes the result to the platform. Returns a
 // human summary line (for the posture_audit command result).
+//
+// AG-001: this function is only reachable from `execute`, which the heartbeat
+// loop calls AFTER decodeCommandEnvelope + verifyCommandEnvelopeAt have both
+// passed. That ordering is the control: the auditor provisioning download below
+// is reached only by a verified signed envelope, never by an unsigned or
+// replayed posture_audit command. The supervisor's own periodic posture sweep
+// (not command-driven) calls this too - it is local scheduling, not remote input.
 func runPostureAuditAndPush(cfg Config, deviceID string) (string, int) {
 	if !tryBeginAudit() {
 		// Exit 0 by design: a concurrent skip means there is nothing to do,

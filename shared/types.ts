@@ -34,6 +34,43 @@ export type RemediationTask = {
   createdAt: string;
   updatedAt: string;
 };
+/**
+ * AG-001 command wire contract.
+ *
+ * `CommandEnvelopeV1` is the ONLY representation of a mutating agent command.
+ * There is deliberately no unsigned form: a producer that wants an agent to
+ * change a host signs the canonical bytes of this object with the server
+ * Ed25519 command key, and the agent refuses anything it cannot verify.
+ *
+ * The canonical byte form is fixed-order at the top level (see
+ * COMMAND_ENVELOPE_V1_FIELDS) with lexicographically-sorted nested object keys,
+ * so the server and the agent hash identical bytes. `payloadHash` is
+ * sha256(canonical bytes) and `signature` is `ed25519:<base64url>` over those
+ * same bytes - neither field is part of what is signed.
+ */
+export type CommandArtifactV1 = {
+  kind: string;
+  url: string;
+  sizeBytes: number;
+  sha256: string;
+  keyId: string;
+};
+export type CommandEnvelopeV1 = {
+  version: 1;
+  taskId: string;
+  deviceId: string;
+  tenantId: string | null;
+  action: string;
+  params: Record<string, unknown>;
+  dryRun: boolean;
+  nonce: string;
+  issuedAt: string;
+  expiresAt: string;
+  artifacts: CommandArtifactV1[];
+  payloadHash: string;
+  /** `ed25519:<base64url>` over canonicalEnvelopeBytes(envelope). */
+  signature: string;
+};
 export type Policy = { id: string; type: "scan_freq" | "sla" | "auto_remediate" | "maintenance_window" | "exclusion"; name: string; configJson: any; enabled: boolean; updatedAt: string };
 export type AuditEvent = { id: string; action: string; targetType: string; targetId?: string; actorId?: string; hashChain: string; prevHash: string; createdAt: string };
 export type Summary = {

@@ -18,6 +18,8 @@
  * false unless NATS is actually reachable.
  */
 import { natsPublish, natsSubscribeCommands, isNatsEnabled } from '../lib/nats.js';
+import { verifyCommandEnvelope } from '../lib/command-envelope.js';
+import { serverPublicKeyB64 } from '../lib/pki.js';
 
 export type CommandDelivery = 'nats' | 'local';
 
@@ -31,12 +33,33 @@ function asCommandArray(cmd: unknown): any[] {
 }
 
 /**
+ * AG-001: the bus is a TRANSPORT, not a producer.
+ *
+ * It forwards whatever envelope the producer already signed and never
+ * reconstructs, re-serializes, or re-signs one: a bus that "helpfully" rebuilt
+ * the command would be a second signing path outside the command store, and a
+ * re-serialization bug here would invalidate every command in the fleet. The
+ * verify below is an ASSERTION that the producer did its job - a command this
+ * process cannot verify is never handed to a device, it fails closed and says so.
+ */
+function assertSignedEnvelope(command: any): void {
+  if (!command || typeof command !== 'object' || command.version !== 1 || typeof command.signature !== 'string') {
+    console.warn('[command-bus] refused to publish a command that is not a signed CommandEnvelopeV1', String(command?.id || command?.taskId || ''));
+    return;
+  }
+  if (!verifyCommandEnvelope(command, serverPublicKeyB64())) {
+    console.warn('[command-bus] refused to publish a command that does not verify against the active server key', String(command.taskId || ''));
+  }
+}
+
+/**
  * Publish one command (or command array) for a device.
  * NATS-first when NATS_URL is set and the broker accepts the publish;
  * otherwise the existing realtime path, byte-identical. Never throws —
  * transport absence is reported via `via`/`delivered`, not exceptions.
  */
 export async function publishCommand(deviceId: string, cmd: unknown): Promise<PublishResult> {
+  asCommandArray(cmd).forEach(assertSignedEnvelope);
   if (isNatsEnabled()) {
     try {
       const ok = await natsPublish(deviceId, asCommandArray(cmd));

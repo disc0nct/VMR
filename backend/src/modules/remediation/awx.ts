@@ -11,6 +11,13 @@ const logger = pino({ level: process.env.LOG_LEVEL || "info" });
  * - Reuses same Ed25519 key as pki.ts (data/pki/commands.ed25519.json) so that
  *   `python ansible/scripts/sign_playbooks.py` and `awx.ts signPlaybook` are compatible.
  * - Air-gapped: if AWX_URL not set, stub dispatch (no network, no Docker required for dev).
+ *
+ * AG-001: this module is the ONE AWX launch path. The remediation route, the
+ * integration route, and the policy route all call `triggerAwxJob` with values
+ * the SERVER resolved (template, target, variables). The adapter therefore has
+ * no notion of a caller-supplied template: it whitelists what it is given to
+ * digits and otherwise falls back to the operator-configured template, and it
+ * returns an explicit receipt that never echoes the extra_vars payload.
  */
 
 const CANDIDATE_KEY_PATHS = [
@@ -142,32 +149,118 @@ export interface TriggerAwxJobOpts {
   templateId?: string | number;
 }
 
+/**
+ * The explicit AWX launch receipt (AG-001). An operator needs to see WHICH
+ * server-resolved template and target a job was launched against; the receipt
+ * must never echo the extra_vars payload, which routinely carries package
+ * names, credentials, and playbook hints.
+ */
+export interface AwxLaunchReceipt {
+  version: 1;
+  templateId: string;
+  playbook: string;
+  limit: string;
+  jobId: string;
+  url: string;
+  status: number;
+  ok: boolean;
+  stub: boolean;
+  /** sha256 of the extra_vars actually sent - an audit handle, not the values. */
+  extraVarsHash: string;
+  dispatchedAt: string;
+}
+
 export interface TriggerAwxJobResult {
   stub: boolean;
   jobId: string;
+  /** The AWX job id as a number when AWX returned a numeric one (routes echo it). */
+  jobIdNumber: number | null;
   url?: string;
   playbook?: string;
   limit?: string;
   status?: number;
   ok?: boolean;
+  receipt: AwxLaunchReceipt;
+}
+
+/**
+ * Server-bound template selection. The template id rides into the URL path, so
+ * it is whitelisted to digits (a `../../` in the path would reach unintended
+ * AWX endpoints with the server's credentials). A non-numeric candidate is
+ * SKIPPED in favour of the operator-configured template rather than silently
+ * defaulting to template 1, which would launch somebody else's playbook.
+ */
+function resolveAwxTemplateId(raw: unknown): string {
+  for (const candidate of [raw, process.env.AWX_TEMPLATE_ID, process.env.AWX_JOB_TEMPLATE_ID, "1"]) {
+    const text = String(candidate ?? "").trim();
+    if (/^\d{1,12}$/.test(text)) return text;
+  }
+  return "1";
+}
+
+/** Deterministic digest of the launch variables; the values stay out of the receipt. */
+function awxExtraVarsHash(extraVars: Record<string, any>): string {
+  try {
+    return crypto.createHash("sha256").update(JSON.stringify(extraVars ?? {}), "utf8").digest("hex");
+  } catch {
+    return crypto.createHash("sha256").update("{}", "utf8").digest("hex");
+  }
+}
+
+function awxReceipt(input: {
+  templateId: string;
+  playbook: string;
+  limit: string;
+  jobId: string;
+  url: string;
+  status: number;
+  ok: boolean;
+  stub: boolean;
+  extraVarsHash: string;
+}): AwxLaunchReceipt {
+  return {
+    version: 1,
+    templateId: input.templateId,
+    playbook: input.playbook,
+    limit: input.limit,
+    jobId: input.jobId,
+    url: input.url,
+    status: input.status,
+    ok: input.ok,
+    stub: input.stub,
+    extraVarsHash: input.extraVarsHash,
+    dispatchedAt: new Date().toISOString(),
+  };
+}
+
+function awxJobIdNumber(raw: unknown): number | null {
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
 }
 
 export async function triggerAwxJob(opts: TriggerAwxJobOpts): Promise<TriggerAwxJobResult> {
   const playbook = opts.playbook;
   const limit = opts.limit;
   const extraVars = opts.extraVars || {};
+  const templateId = resolveAwxTemplateId(opts.templateId);
+  const extraVarsHash = awxExtraVarsHash(extraVars);
   // Air-gapped / dev stub: no AWX_URL -> no network. Explicit stub shape so callers
   // never mistake it for a real launch: stub:true + Warning + ok:true (dev) vs ok:false (error).
   if (!process.env.AWX_URL) {
     const jobId = `awx-stub-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    logger.info({ playbook, limit, extraVars, jobId }, "AWX stub dispatched (no AWX_URL) — set AWX_URL for real orchestration");
-    return { stub: true, jobId, playbook, limit, ok: true, warning: 'AWX_URL not configured — agent push path used (awx-stub)' } as any;
+    logger.info({ playbook, limit, templateId, extraVarsHash, jobId }, "AWX stub dispatched (no AWX_URL) - set AWX_URL for real orchestration");
+    return {
+      stub: true,
+      jobId,
+      jobIdNumber: null,
+      playbook,
+      limit,
+      ok: true,
+      warning: 'AWX_URL not configured - agent push path used (awx-stub)',
+      receipt: awxReceipt({ templateId, playbook, limit, jobId, url: `awx://stub/${templateId}`, status: 0, ok: true, stub: true, extraVarsHash }),
+    } as any;
   }
   const awxUrl = process.env.AWX_URL.replace(/\/+$/, "");
-  // P3: templateId rides into the URL path — whitelist digits so ../../
-  // cannot reach unintended AWX endpoints with the server's credentials.
-  const rawTemplateId = String(opts.templateId ?? process.env.AWX_TEMPLATE_ID ?? process.env.AWX_JOB_TEMPLATE_ID ?? "1");
-  const templateId = /^\d+$/.test(rawTemplateId) ? rawTemplateId : "1";
   const token = process.env.AWX_TOKEN || process.env.AWX_API_TOKEN || "";
   const endpoint = `${awxUrl}/api/v2/job_templates/${templateId}/launch/`;
   const headers: Record<string, string> = {
@@ -204,11 +297,31 @@ export async function triggerAwxJob(opts: TriggerAwxJobOpts): Promise<TriggerAwx
     const jobId = String(j.job ?? j.id ?? j.job_id ?? `awx-${Date.now()}`);
     const url = `${awxUrl}/#/jobs/playbook/${jobId}`;
     logger.info({ playbook, limit, jobId, status: res.status, ok: res.ok }, "AWX job launched");
-    return { stub: false, jobId, url, status: res.status, ok: !!res.ok, playbook, limit };
+    return {
+      stub: false,
+      jobId,
+      jobIdNumber: awxJobIdNumber(j.job ?? j.id ?? j.job_id),
+      url,
+      status: res.status,
+      ok: !!res.ok,
+      playbook,
+      limit,
+      receipt: awxReceipt({ templateId, playbook, limit, jobId, url, status: res.status, ok: !!res.ok, stub: false, extraVarsHash }),
+    };
   } catch (e: any) {
-    logger.warn({ playbook, limit, err: String(e).slice(0, 200) }, "AWX launch failed — returning error stub (ok:false, stub:true)");
+    logger.warn({ playbook, limit, err: String(e).slice(0, 200) }, "AWX launch failed - returning error stub (ok:false, stub:true)");
     // fail-open to stub so dev not blocked, but explicit error shape (never silent success)
-    return { stub: true, jobId: `awx-error-stub-${Date.now()}`, playbook, limit, ok: false, warning: 'AWX unreachable — fell back to agent push (awx-error-stub)' } as any;
+    const jobId = `awx-error-stub-${Date.now()}`;
+    return {
+      stub: true,
+      jobId,
+      jobIdNumber: null,
+      playbook,
+      limit,
+      ok: false,
+      warning: 'AWX unreachable - fell back to agent push (awx-error-stub)',
+      receipt: awxReceipt({ templateId, playbook, limit, jobId, url: `awx://error/${templateId}`, status: 0, ok: false, stub: true, extraVarsHash }),
+    } as any;
   }
 }
 

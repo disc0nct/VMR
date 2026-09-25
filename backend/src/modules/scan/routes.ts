@@ -97,7 +97,10 @@ scanRouter.post('/trigger', async (req, res) => {
     }
     if (missing.length) return { missing } as any;
     const created: any[] = [];
+    const targetTenants = new Map<string, string | null>();
     for (const did of targets) {
+      const dev: any = await prisma.device.findUnique({ where: { id: did }, select: { tenantId: true } });
+      targetTenants.set(did, dev?.tenantId ? String(dev.tenantId) : null);
       const scan: any = await prisma.scan.create({
         data: { deviceId: did, status: 'requested', startedAt: new Date(), reportHash: null },
       });
@@ -111,10 +114,20 @@ scanRouter.post('/trigger', async (req, res) => {
       // (Task 6 Phase A: NATS-first via publishCommand, local fallback byte-identical)
       try {
         const { publishCommand } = await import('../../worker/command-bus.js');
-        const payload = { action: 'run_scan', deviceId: did, full: !!full };
-        const payloadHash = hashPayloadShort(payload);
-        const signature = signCommand(payloadHash);
-        const { delivered } = await publishCommand(did, [{ id: scan.id, action: 'run_scan', params: { full: !!full }, payloadHash, signature }]);
+        // AG-001: run_scan is a signed mutating command like every other - there
+        // is no unsigned scan exception. A Scan row has no task to claim, so
+        // this is a delivery envelope with a fresh single-use nonce.
+        const { issueCommandEnvelope } = await import('../../lib/command-store.js');
+        const issued = await issueCommandEnvelope({
+          persistence: 'delivery',
+          taskId: scan.id,
+          deviceId: did,
+          tenantId: targetTenants.get(did) ?? null,
+          action: 'run_scan',
+          dryRun: false,
+          params: { full: !!full },
+        });
+        const { delivered } = await publishCommand(did, [issued.envelope]);
         // Delivered via long-poll: mark running NOW, else the next heartbeat's
         // collectCommands re-delivers the same scan (duplicate command storm).
         if (delivered) {
@@ -130,10 +143,26 @@ scanRouter.post('/trigger', async (req, res) => {
   }, async () => {
     const created: any[] = [];
     for (const did of targets) {
-      const payload = { action: 'run_scan', deviceId: did, full: !!full };
-      const payloadHash = hashPayloadShort(payload);
-      const signature = signCommand(payloadHash);
-      created.push({ id: 's_' + Math.random().toString(36).slice(2,6), deviceId: did, status: 'running', startedAt: new Date().toISOString(), full: !!full, payloadHash, signature, finishedAt: null as any, reportHash: null as any });
+      // AG-001: the DB-less fallback still signs a canonical envelope; the row
+      // keeps only a digest of it because there is no store to persist against.
+      const scanId = 's_' + Math.random().toString(36).slice(2,6);
+      let payloadHash = hashPayloadShort({ action: 'run_scan', deviceId: did, full: !!full });
+      let signature = signCommand(payloadHash);
+      try {
+        const { issueCommandEnvelope } = await import('../../lib/command-store.js');
+        const issued = await issueCommandEnvelope({
+          persistence: 'delivery',
+          taskId: scanId,
+          deviceId: did,
+          tenantId: null,
+          action: 'run_scan',
+          dryRun: false,
+          params: { full: !!full },
+        });
+        payloadHash = issued.envelope.payloadHash;
+        signature = issued.envelope.signature;
+      } catch { /* fallback row keeps its seed stamp */ }
+      created.push({ id: scanId, deviceId: did, status: 'running', startedAt: new Date().toISOString(), full: !!full, payloadHash, signature, finishedAt: null as any, reportHash: null as any });
     }
     scans.push(...created);
     // Cap the fallback store (oldest dropped) — bounded memory during DB outage

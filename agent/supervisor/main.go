@@ -2448,7 +2448,13 @@ func handleUninstall(cfg Config, deviceID, taskID string) {
 }
 
 // --- REAL remediation execution per platform ---
-func execute(cfg Config, deviceID, action string, params map[string]interface{}, taskID string) {
+// artifacts is the SIGNED artifact array from the verified envelope. Every
+// download this function performs (MSU, mirrored MSI, offline bundle, agent
+// binary) is matched against it first: a URL the server did not sign is never
+// fetched, so a signed command cannot be turned into "download whatever this
+// param says". The envelope was already verified by the caller; nothing here
+// re-derives or re-signs it.
+func execute(cfg Config, deviceID, action string, params map[string]interface{}, taskID string, artifacts []CommandArtifactV1) {
 	var stdout string
 	var exitCode int
 	pkg, _ := params["pkg"].(string)
@@ -2504,7 +2510,7 @@ func execute(cfg Config, deviceID, action string, params map[string]interface{},
 	} else if action == "rollback" {
 		stdout, exitCode = handleRollback(params)
 	} else if action == "self_update" {
-		stdout, exitCode = handleSelfUpdate(cfg, params)
+		stdout, exitCode = handleSelfUpdate(cfg, params, artifacts)
 	} else if action == "posture_audit" {
 		// On-demand posture audit (UI "Run audit now"): provisions the
 		// platform-appropriate auditor (Lynis/Apotrope) from the server
@@ -2523,7 +2529,7 @@ func execute(cfg Config, deviceID, action string, params map[string]interface{},
 		}
 		switch runtime.GOOS {
 		case "windows":
-			stdout, exitCode = execWindows(cfg.DataDir, action, pkg, kb, name, svc, regKey, regValue, regData, regType, port, dirFW, script, params)
+			stdout, exitCode = execWindows(cfg.DataDir, action, pkg, kb, name, svc, regKey, regValue, regData, regType, port, dirFW, script, params, artifacts)
 		default: // linux
 			stdout, exitCode = execLinux(cfg, action, pkg, name, svc, port, script, params)
 		}
@@ -3849,7 +3855,15 @@ func handleSnapshotWindows() (string, int) {
 	return fmt.Sprintf("snapshotId=%s\nkind=restore-point\n%s", id, out), 0
 }
 
-func execWindows(dataDir string, action, pkg, kb, name, svc, regKey, regValue, regData, regType, port, dirFW, script string, params map[string]interface{}) (string, int) {
+// artifacts is the SIGNED artifact array from the verified command envelope
+// (variadic so the pure per-action helpers stay callable from tests without
+// one). Each download path below matches its URL against it before a socket
+// opens; the download helpers themselves stay pure so they remain unit-testable.
+func execWindows(dataDir string, action, pkg, kb, name, svc, regKey, regValue, regData, regType, port, dirFW, script string, params map[string]interface{}, artifactSets ...[]CommandArtifactV1) (string, int) {
+	var artifacts []CommandArtifactV1
+	if len(artifactSets) > 0 {
+		artifacts = artifactSets[0]
+	}
 	switch action {
 	case "patch_install":
 		if kb == "" {
@@ -3890,6 +3904,10 @@ func execWindows(dataDir string, action, pkg, kb, name, svc, regKey, regValue, r
 			return kbPostcheck(out, code, kb, dataDir)
 		}
 		if msuURL != "" {
+			// AG-001: the MSU URL must be a signed artifact of THIS command.
+			if derr := verifySignedArtifact(artifacts, msuURL, shaHex, 0); derr != nil {
+				return fmt.Sprintf("patch_install refused: %v - KB %s not installed", derr, kb), 1
+			}
 			if derr := downloadAndVerifyMsu(dataDir, kb, msuURL, shaHex); derr != nil {
 				return fmt.Sprintf("patch_install via msuUrl failed: %v - KB %s not installed", derr, kb), 1
 			}
@@ -4006,7 +4024,7 @@ func execWindows(dataDir string, action, pkg, kb, name, svc, regKey, regValue, r
 		// with msiexec — no winget/choco needed at all. Takes precedence
 		// over the manager path; falls through to it when unstamped.
 		if msiURL, _ := params["msiUrl"].(string); msiURL != "" {
-			return installMsiFromURL(msiURL, params)
+			return installMsiFromURL(msiURL, params, artifacts)
 		}
 		// Tool-missing honesty: no silent success when neither installer
 		// exists (Win7 hosts often have neither). Non-zero + TOOL_MISSING
@@ -4656,16 +4674,15 @@ func heartbeat(cfg Config, deviceID string) (Config, bool) {
 		go ensureManagersFromServer(cfg)
 	}
 
+	// AG-001: the command list is decoded as raw JSON, not into a struct. The
+	// canonical decoder has to see the exact bytes to reject a legacy/unsigned
+	// command, a duplicate key, or an unknown field - a permissive struct decode
+	// would silently accept the old {id, action, params, payloadHash, signature}
+	// shape that this task removes.
 	var res struct {
-		Commands []struct {
-			ID          string                 `json:"id"`
-			Action      string                 `json:"action"`
-			Params      map[string]interface{} `json:"params"`
-			PayloadHash string                 `json:"payloadHash"`
-			Signature   string                 `json:"signature"`
-		} `json:"commands"`
-		ServerURLs      []string `json:"serverUrls"`
-		ServerPublicKey string   `json:"serverPublicKey"`
+		Commands        []json.RawMessage `json:"commands"`
+		ServerURLs      []string          `json:"serverUrls"`
+		ServerPublicKey string            `json:"serverPublicKey"`
 	}
 	if err := json.Unmarshal(body, &res); err != nil {
 		log.Printf("heartbeat: ignoring malformed response: %v", err)
@@ -4692,31 +4709,55 @@ func heartbeat(cfg Config, deviceID string) (Config, bool) {
 		log.Printf("server key fingerprint mismatch - refusing all commands until the installer trust is corrected")
 		return cfg, false
 	}
-	for _, cmd := range res.Commands {
-		if !allowList[cmd.Action] {
-			log.Printf("blocked action %s", cmd.Action)
+	// AG-001 verification order (this is the whole point of the task):
+	//   decode -> verify signature + issue window -> allow list -> dedup -> execute
+	// Nothing before verification may touch the filesystem, a download, posture
+	// tool provisioning, or the executor. Inventory collection stays on the
+	// pre-enrollment path; there is deliberately no run_scan exception.
+	serverPub := ed25519.PublicKey(base64UrlDecode(cfg.ServerPubKey))
+	if cfg.ServerPubKey != "" && len(serverPub) != ed25519.PublicKeySize {
+		log.Printf("server key is not a 32-byte Ed25519 key - refusing all commands")
+		return cfg, false
+	}
+	for _, rawCmd := range res.Commands {
+		env, derr := decodeCommandEnvelope(rawCmd)
+		if derr != nil {
+			log.Printf("command refused: not a canonical signed envelope: %v", derr)
+			continue
+		}
+		if env.DeviceID != deviceID {
+			log.Printf("command %s refused: addressed to device %s, not %s", env.TaskID, env.DeviceID, deviceID)
+			continue
+		}
+		if !commandRequiresServerKey(env.Action) {
+			// Only pre-enrollment inventory collection reaches here, and it is
+			// never delivered as a command.
+			log.Printf("command %s refused: action is not signature-gated", env.TaskID)
+			continue
+		}
+		if len(serverPub) == 0 {
+			log.Printf("command %s refused: no pinned server key", env.TaskID)
+			continue
+		}
+		if verr := verifyCommandEnvelopeAt(env, serverPub, time.Now()); verr != nil {
+			log.Printf("command %s refused: %v (fail-closed)", env.TaskID, verr)
+			continue
+		}
+		if !allowList[env.Action] {
+			log.Printf("blocked action %s", env.Action)
 			continue
 		}
 		// In-flight dedup: the server can re-deliver a task on consecutive
 		// heartbeats before the first result lands (long-poll re-check races).
 		// Executing twice is harmful (double wusa/upgrade, double service
 		// churn), so skip ids already executing in this process lifetime.
-		if inFlightOrDone(cmd.ID) {
-			log.Printf("command %s already executed recently - skipping duplicate delivery", cmd.ID)
+		if inFlightOrDone(env.TaskID) {
+			log.Printf("command %s already executed recently - skipping duplicate delivery", env.TaskID)
 			continue
 		}
-		// REAL signature verification - fail closed. Inventory collection is
-		// performed by the supervisor's pre-enrollment path, not as an
-		// unsigned command; there is deliberately no run_scan exception here.
-		if commandRequiresServerKey(cmd.Action) {
-			if cfg.ServerPubKey == "" || !verifyCommand(cmd.PayloadHash, cmd.Signature, cfg.ServerPubKey) {
-				log.Printf("command %s refused: missing or invalid server signature (fail-closed)", cmd.ID)
-				continue
-			}
-		}
-		log.Printf("Received task from the platform: %s %v", humanActionName(cmd.Action), cmd.Params)
-		markExecuted(cmd.ID)
-		go execute(cfg, deviceID, cmd.Action, cmd.Params, cmd.ID)
+		log.Printf("Received task from the platform: %s %v", humanActionName(env.Action), env.Params)
+		markExecuted(env.TaskID)
+		go execute(cfg, deviceID, env.Action, env.Params, env.TaskID, env.Artifacts)
 	}
 	return cfg, true
 }
@@ -4907,12 +4948,17 @@ func selfSha256() string {
 // fail-closed), and stages it as <dataDir>/vmr-agent.update. The actual
 // swap+restart happens right after the result is reported: a detached helper
 // waits for this process to exit, copies the staged binary over the running
-// one (rename dance on Windows), and restarts the agent.
-func handleSelfUpdate(cfg Config, params map[string]interface{}) (string, int) {
+// one (rename dance on Windows), and restarts the agent. AG-001: the URL must
+// also match a record in the SIGNED artifact array, so a signed self_update
+// cannot be re-pointed at a different binary.
+func handleSelfUpdate(cfg Config, params map[string]interface{}, artifacts []CommandArtifactV1) (string, int) {
 	rawURL, _ := params["binaryUrl"].(string)
 	shaHex, _ := params["binarySha256"].(string)
 	if rawURL == "" || shaHex == "" {
 		return "self_update requires binaryUrl + binarySha256", 1
+	}
+	if err := verifySignedArtifact(artifacts, rawURL, shaHex, 0); err != nil {
+		return "self_update refused: " + err.Error(), 1
 	}
 	// Resolve the (usually relative) artifact path against the server base and
 	// restrict it to this server's agent-download namespace (no SSRF pivot).

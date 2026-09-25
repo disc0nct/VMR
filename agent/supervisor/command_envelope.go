@@ -1,0 +1,637 @@
+package main
+
+// AG-001 - the agent side of the ONE canonical command envelope.
+//
+// This file is the cross-language mirror of backend/src/lib/command-envelope.ts
+// and shared/command-envelope.ts. The three MUST emit byte-identical canonical
+// bytes for the same envelope or every genuine command is refused, so the shape
+// is deliberately boring and explicit:
+//
+//   - top-level fields in the declared order
+//     version, taskId, deviceId, tenantId, action, params, dryRun, nonce,
+//     issuedAt, expiresAt, artifacts;
+//   - nested object keys sorted lexicographically, arrays dense and ordered;
+//   - numbers finite (NaN/Inf have no JSON representation);
+//   - payloadHash and signature are NOT part of the signed bytes.
+//
+// The plan's published dry-run fixture pins the agreement:
+//   canonical={"version":1,"taskId":"task-dry-1",...,"artifacts":[]}
+//   payloadHash=6b0924ff122b7a406b268478dfff6d7d6662f60d8763dd83fd588a37951af44c
+
+import (
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"math"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+)
+
+// CommandArtifactV1 is one downloadable artifact the server signed. A download
+// URL that does not match a record here is never fetched.
+type CommandArtifactV1 struct {
+	Kind      string `json:"kind"`
+	URL       string `json:"url"`
+	SizeBytes int64  `json:"sizeBytes"`
+	SHA256    string `json:"sha256"`
+	KeyID     string `json:"keyId"`
+}
+
+// CommandEnvelopeV1 is the only command representation the agent executes.
+// TenantID is empty for a JSON null tenant; an empty string is not a legal VMR
+// tenant id, so the mapping is unambiguous.
+type CommandEnvelopeV1 struct {
+	Version     int                    `json:"version"`
+	TaskID      string                 `json:"taskId"`
+	DeviceID    string                 `json:"deviceId"`
+	TenantID    string                 `json:"tenantId"`
+	Action      string                 `json:"action"`
+	Params      map[string]interface{} `json:"params"`
+	DryRun      bool                   `json:"dryRun"`
+	Nonce       string                 `json:"nonce"`
+	IssuedAt    string                 `json:"issuedAt"`
+	ExpiresAt   string                 `json:"expiresAt"`
+	Artifacts   []CommandArtifactV1    `json:"artifacts"`
+	PayloadHash string                 `json:"payloadHash"`
+	Signature   string                 `json:"signature"`
+}
+
+// commandEnvelopeVersion is the only envelope shape this build accepts.
+const commandEnvelopeVersion = 1
+
+// commandClockSkew is the tolerance applied to issuedAt when deciding whether a
+// command is inside its issue window.
+const commandClockSkew = 5 * time.Minute
+
+// commandSignedFields is the canonical top-level order. Changing it changes
+// every signature in the fleet.
+var commandSignedFields = []string{
+	"version", "taskId", "deviceId", "tenantId", "action",
+	"params", "dryRun", "nonce", "issuedAt", "expiresAt", "artifacts",
+}
+
+// commandAllowedActions mirrors the producer allow-list. A command outside it
+// never reaches the executor even with a valid signature.
+var commandAllowedActions = map[string]bool{
+	"patch_install": true, "pkg_update": true, "pip_update": true, "npm_update": true,
+	"software_remove": true, "service_disable": true, "registry_set": true,
+	"firewall_rule": true, "config_hardening": true, "script_run_sandboxed": true,
+	"run_scan": true, "wua_update": true, "precheck": true, "postcheck": true,
+	"rollback": true, "uninstall_agent": true, "self_update": true,
+	"self_update_windows": true, "self_update_linux": true, "system_reboot": true,
+	"snapshot_create": true, "posture_audit": true, "offline_pkg_install": true,
+}
+
+var sha256HexRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
+var signatureRe = regexp.MustCompile(`^ed25519:[A-Za-z0-9_-]{86}$`)
+var keyIDRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+var artifactKindRe = regexp.MustCompile(`^[a-z][a-z0-9._-]{0,63}$`)
+var bareTokenRe = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,256}$`)
+
+// ---------------------------------------------------------------------------
+// Canonical JSON
+// ---------------------------------------------------------------------------
+
+// jsonString renders a Go string exactly as JSON.stringify would: the same
+// escape set, no HTML escaping, and invalid UTF-8 replaced rather than passed
+// through (the producer's encoder already rejected such strings).
+func jsonString(s string) (string, error) {
+	if !utf8.ValidString(s) {
+		return "", fmt.Errorf("string is not valid UTF-8")
+	}
+	var b strings.Builder
+	b.WriteByte('"')
+	for _, r := range s {
+		switch r {
+		case '"':
+			b.WriteString(`\"`)
+		case '\\':
+			b.WriteString(`\\`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\t':
+			b.WriteString(`\t`)
+		case '\b':
+			b.WriteString(`\b`)
+		case '\f':
+			b.WriteString(`\f`)
+		default:
+			if r < 0x20 {
+				b.WriteString(`\u`)
+				const hexDigits = "0123456789abcdef"
+				b.WriteByte('0')
+				b.WriteByte('0')
+				b.WriteByte(hexDigits[(r>>4)&0xf])
+				b.WriteByte(hexDigits[r&0xf])
+				continue
+			}
+			b.WriteRune(r)
+		}
+	}
+	b.WriteByte('"')
+	return b.String(), nil
+}
+
+// canonicalNumber renders a float64 the way JSON.stringify does: integral
+// values below 1e21 print without an exponent, everything else uses the
+// shortest round-trip form.
+func canonicalNumber(f float64) (string, error) {
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return "", fmt.Errorf("non-finite number has no JSON representation")
+	}
+	if f == math.Trunc(f) && math.Abs(f) < 1e21 {
+		return strconv.FormatInt(int64(f), 10), nil
+	}
+	return strconv.FormatFloat(f, 'g', -1, 64), nil
+}
+
+// canonicalJSONValue renders a decoded JSON value in canonical form. Objects
+// sort by key, arrays keep their order, and anything that cannot round-trip
+// byte-for-byte is an error rather than a silently different serialization.
+func canonicalJSONValue(v interface{}) (string, error) {
+	switch t := v.(type) {
+	case nil:
+		return "null", nil
+	case bool:
+		if t {
+			return "true", nil
+		}
+		return "false", nil
+	case string:
+		return jsonString(t)
+	case float64:
+		return canonicalNumber(t)
+	case json.Number:
+		f, err := t.Float64()
+		if err != nil {
+			return "", fmt.Errorf("number is not representable: %w", err)
+		}
+		return canonicalNumber(f)
+	case []interface{}:
+		parts := make([]string, 0, len(t))
+		for i, item := range t {
+			s, err := canonicalJSONValue(item)
+			if err != nil {
+				return "", fmt.Errorf("[%d]: %w", i, err)
+			}
+			parts = append(parts, s)
+		}
+		return "[" + strings.Join(parts, ",") + "]", nil
+	case map[string]interface{}:
+		keys := make([]string, 0, len(t))
+		for k := range t {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		parts := make([]string, 0, len(keys))
+		for _, k := range keys {
+			ks, err := jsonString(k)
+			if err != nil {
+				return "", err
+			}
+			vs, err := canonicalJSONValue(t[k])
+			if err != nil {
+				return "", fmt.Errorf(".%s: %w", k, err)
+			}
+			parts = append(parts, ks+":"+vs)
+		}
+		return "{" + strings.Join(parts, ",") + "}", nil
+	default:
+		return "", fmt.Errorf("unsupported JSON value %T", v)
+	}
+}
+
+// canonicalEnvelopeBytes is the exact byte string the producer signs. It never
+// includes payloadHash or signature: those are metadata about the bytes.
+func canonicalEnvelopeBytes(env CommandEnvelopeV1) []byte {
+	var b strings.Builder
+	b.WriteString(`{"version":`)
+	b.WriteString(strconv.Itoa(env.Version))
+	b.WriteString(`,"taskId":`)
+	b.WriteString(mustJSONString(env.TaskID))
+	b.WriteString(`,"deviceId":`)
+	b.WriteString(mustJSONString(env.DeviceID))
+	b.WriteString(`,"tenantId":`)
+	if env.TenantID == "" {
+		b.WriteString("null")
+	} else {
+		b.WriteString(mustJSONString(env.TenantID))
+	}
+	b.WriteString(`,"action":`)
+	b.WriteString(mustJSONString(env.Action))
+	b.WriteString(`,"params":`)
+	// A Go-constructed envelope may leave Params unset; the canonical form then
+	// emits the empty object, which is what the producer sent for an empty
+	// params body. A null params value is not a valid wire value (the decoder
+	// requires the key), so this can never disagree with the server.
+	if env.Params == nil {
+		b.WriteString("{}")
+	} else {
+		b.WriteString(mustCanonical(env.Params))
+	}
+	b.WriteString(`,"dryRun":`)
+	b.WriteString(strconv.FormatBool(env.DryRun))
+	b.WriteString(`,"nonce":`)
+	b.WriteString(mustJSONString(env.Nonce))
+	b.WriteString(`,"issuedAt":`)
+	b.WriteString(mustJSONString(env.IssuedAt))
+	b.WriteString(`,"expiresAt":`)
+	b.WriteString(mustJSONString(env.ExpiresAt))
+	b.WriteString(`,"artifacts":`)
+	b.WriteString(canonicalArtifacts(env.Artifacts))
+	b.WriteString("}")
+	return []byte(b.String())
+}
+
+func canonicalArtifacts(artifacts []CommandArtifactV1) string {
+	if artifacts == nil {
+		return "[]"
+	}
+	parts := make([]string, 0, len(artifacts))
+	for _, a := range artifacts {
+		parts = append(parts, "{"+
+			`"keyId":`+mustJSONString(a.KeyID)+","+
+			`"kind":`+mustJSONString(a.Kind)+","+
+			`"sha256":`+mustJSONString(a.SHA256)+","+
+			`"sizeBytes":`+strconv.FormatInt(a.SizeBytes, 10)+","+
+			`"url":`+mustJSONString(a.URL)+
+			"}")
+	}
+	return "[" + strings.Join(parts, ",") + "]"
+}
+
+// canonicalWireEnvelopeBytes is what travels on the wire: the signed body plus
+// the two non-self-referential metadata fields appended in a fixed order.
+func canonicalWireEnvelopeBytes(env CommandEnvelopeV1) []byte {
+	signed := string(canonicalEnvelopeBytes(env))
+	return []byte(signed[:len(signed)-1] +
+		`,"payloadHash":` + mustJSONString(env.PayloadHash) +
+		`,"signature":` + mustJSONString(env.Signature) + "}")
+}
+
+func mustJSONString(s string) string {
+	out, err := jsonString(s)
+	if err != nil {
+		return `""`
+	}
+	return out
+}
+
+func mustCanonical(v interface{}) string {
+	out, err := canonicalJSONValue(v)
+	if err != nil {
+		return "null"
+	}
+	return out
+}
+
+// ---------------------------------------------------------------------------
+// Strict wire decoding
+// ---------------------------------------------------------------------------
+
+// decodeCommandEnvelope decodes the wire form and refuses anything that is not
+// exactly CommandEnvelopeV1: a legacy {id, action, params, payloadHash,
+// signature} command, a duplicate key, an unknown field, or a wrong version.
+// A mutating command therefore cannot arrive in an unsigned shape at all.
+func decodeCommandEnvelope(raw []byte) (CommandEnvelopeV1, error) {
+	var env CommandEnvelopeV1
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil {
+		return env, fmt.Errorf("command envelope: unreadable: %w", err)
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return env, fmt.Errorf("command envelope: not an object")
+	}
+	seen := map[string]bool{}
+	allowed := map[string]bool{
+		"version": true, "taskId": true, "deviceId": true, "tenantId": true,
+		"action": true, "params": true, "dryRun": true, "nonce": true,
+		"issuedAt": true, "expiresAt": true, "artifacts": true,
+		"payloadHash": true, "signature": true,
+	}
+	var params map[string]interface{}
+	var artifacts []CommandArtifactV1
+	version := 0
+	var tenantID *string
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return env, fmt.Errorf("command envelope: unreadable key: %w", err)
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return env, fmt.Errorf("command envelope: non-string key")
+		}
+		if seen[key] {
+			return env, fmt.Errorf("command envelope: duplicate key %q", key)
+		}
+		seen[key] = true
+		if !allowed[key] {
+			return env, fmt.Errorf("command envelope: unsupported field %q", key)
+		}
+		switch key {
+		case "version":
+			if err := dec.Decode(&version); err != nil {
+				return env, err
+			}
+		case "taskId":
+			if err := dec.Decode(&env.TaskID); err != nil {
+				return env, err
+			}
+		case "deviceId":
+			if err := dec.Decode(&env.DeviceID); err != nil {
+				return env, err
+			}
+		case "tenantId":
+			if err := dec.Decode(&tenantID); err != nil {
+				return env, err
+			}
+		case "action":
+			if err := dec.Decode(&env.Action); err != nil {
+				return env, err
+			}
+		case "params":
+			if err := dec.Decode(&params); err != nil {
+				return env, err
+			}
+		case "dryRun":
+			if err := dec.Decode(&env.DryRun); err != nil {
+				return env, err
+			}
+		case "nonce":
+			if err := dec.Decode(&env.Nonce); err != nil {
+				return env, err
+			}
+		case "issuedAt":
+			if err := dec.Decode(&env.IssuedAt); err != nil {
+				return env, err
+			}
+		case "expiresAt":
+			if err := dec.Decode(&env.ExpiresAt); err != nil {
+				return env, err
+			}
+		case "artifacts":
+			if err := decodeArtifacts(dec, &artifacts); err != nil {
+				return env, err
+			}
+		case "payloadHash":
+			if err := dec.Decode(&env.PayloadHash); err != nil {
+				return env, err
+			}
+		case "signature":
+			if err := dec.Decode(&env.Signature); err != nil {
+				return env, err
+			}
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return env, fmt.Errorf("command envelope: unterminated object: %w", err)
+	}
+	for _, field := range commandSignedFields {
+		if !seen[field] {
+			return env, fmt.Errorf("command envelope: missing field %q", field)
+		}
+	}
+	env.Version = version
+	env.Params = params
+	env.Artifacts = artifacts
+	if tenantID != nil {
+		env.TenantID = *tenantID
+	}
+	// Version and action are wire-shape gates, not just signature inputs: an
+	// unknown version or an action outside the allow-list is refused here,
+	// BEFORE any allow-list lookup, package download, posture-tool
+	// provisioning, or executor dispatch.
+	if version != commandEnvelopeVersion {
+		return env, fmt.Errorf("command envelope: unsupported version %d", version)
+	}
+	if !commandAllowedActions[strings.ToLower(strings.TrimSpace(env.Action))] {
+		return env, fmt.Errorf("command envelope: action %q is not allowed", env.Action)
+	}
+	return env, nil
+}
+
+// decodeArtifacts reads the artifact array strictly: an unknown sub-field, a
+// duplicate sub-key, or a missing one is refused, so the canonical re-render
+// below cannot silently drop what the producer signed.
+func decodeArtifacts(dec *json.Decoder, out *[]CommandArtifactV1) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '[' {
+		return fmt.Errorf("command envelope: artifacts is not an array")
+	}
+	for dec.More() {
+		start, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		if delim, ok := start.(json.Delim); !ok || delim != '{' {
+			return fmt.Errorf("command envelope: artifact is not an object")
+		}
+		seen := map[string]bool{}
+		var artifact CommandArtifactV1
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			key, ok := keyTok.(string)
+			if !ok {
+				return fmt.Errorf("command envelope: artifact key is not a string")
+			}
+			if seen[key] {
+				return fmt.Errorf("command envelope: duplicate artifact key %q", key)
+			}
+			seen[key] = true
+			switch key {
+			case "kind":
+				if err := dec.Decode(&artifact.Kind); err != nil {
+					return err
+				}
+			case "url":
+				if err := dec.Decode(&artifact.URL); err != nil {
+					return err
+				}
+			case "sizeBytes":
+				if err := dec.Decode(&artifact.SizeBytes); err != nil {
+					return err
+				}
+			case "sha256":
+				if err := dec.Decode(&artifact.SHA256); err != nil {
+					return err
+				}
+			case "keyId":
+				if err := dec.Decode(&artifact.KeyID); err != nil {
+					return err
+				}
+			default:
+				return fmt.Errorf("command envelope: unsupported artifact field %q", key)
+			}
+		}
+		if _, err := dec.Token(); err != nil {
+			return err
+		}
+		for _, required := range []string{"kind", "url", "sizeBytes", "sha256", "keyId"} {
+			if !seen[required] {
+				return fmt.Errorf("command envelope: artifact missing field %q", required)
+			}
+		}
+		*out = append(*out, artifact)
+	}
+	if _, err := dec.Token(); err != nil {
+		return err
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Verification
+// ---------------------------------------------------------------------------
+
+// parseCommandInstant parses the RFC3339 instant the server stamped.
+func parseCommandInstant(value string) (time.Time, error) {
+	if strings.TrimSpace(value) == "" {
+		return time.Time{}, fmt.Errorf("command envelope: empty timestamp")
+	}
+	t, err := time.Parse(time.RFC3339Nano, value)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("command envelope: bad timestamp %q", value)
+	}
+	return t.UTC(), nil
+}
+
+// validateCommandEnvelopeShape refuses an envelope whose fields cannot be
+// executed, independent of the signature.
+func validateCommandEnvelopeShape(env CommandEnvelopeV1) error {
+	if env.Version != commandEnvelopeVersion {
+		return fmt.Errorf("command envelope: unsupported version %d", env.Version)
+	}
+	if !bareTokenRe.MatchString(env.TaskID) {
+		return fmt.Errorf("command envelope: invalid taskId")
+	}
+	if !bareTokenRe.MatchString(env.DeviceID) {
+		return fmt.Errorf("command envelope: invalid deviceId")
+	}
+	if env.TenantID != "" && !bareTokenRe.MatchString(env.TenantID) {
+		return fmt.Errorf("command envelope: invalid tenantId")
+	}
+	if !commandAllowedActions[strings.ToLower(strings.TrimSpace(env.Action))] {
+		return fmt.Errorf("command envelope: action %q is not allowed", env.Action)
+	}
+	if !bareTokenRe.MatchString(env.Nonce) {
+		return fmt.Errorf("command envelope: invalid nonce")
+	}
+	if env.Params == nil {
+		// Allowed: a Go-constructed envelope with no params canonicalizes to {}.
+		return nil
+	}
+	if len(env.Artifacts) > 32 {
+		return fmt.Errorf("command envelope: too many artifacts")
+	}
+	issuedAt, err := parseCommandInstant(env.IssuedAt)
+	if err != nil {
+		return err
+	}
+	expiresAt, err := parseCommandInstant(env.ExpiresAt)
+	if err != nil {
+		return err
+	}
+	if !expiresAt.After(issuedAt) {
+		return fmt.Errorf("command envelope: expiresAt must be after issuedAt")
+	}
+	for i, a := range env.Artifacts {
+		if !artifactKindRe.MatchString(a.Kind) {
+			return fmt.Errorf("command envelope: artifact %d has an invalid kind", i)
+		}
+		if !strings.HasPrefix(a.URL, "http://") && !strings.HasPrefix(a.URL, "https://") {
+			return fmt.Errorf("command envelope: artifact %d url must be http(s)", i)
+		}
+		if len(a.URL) > 2048 {
+			return fmt.Errorf("command envelope: artifact %d url is too long", i)
+		}
+		if a.SizeBytes < 0 {
+			return fmt.Errorf("command envelope: artifact %d sizeBytes must be non-negative", i)
+		}
+		if !sha256HexRe.MatchString(a.SHA256) {
+			return fmt.Errorf("command envelope: artifact %d sha256 is malformed", i)
+		}
+		// An EMPTY keyId is accepted here (the producer may not attribute the
+		// record) but a malformed non-empty one is not. The DOWNLOAD gate in
+		// packages.go is stricter: it requires a real key id, so an unattributed
+		// artifact can never be fetched.
+		if a.KeyID != "" && !keyIDRe.MatchString(a.KeyID) {
+			return fmt.Errorf("command envelope: artifact %d keyId is invalid", i)
+		}
+	}
+	if !sha256HexRe.MatchString(env.PayloadHash) {
+		return fmt.Errorf("command envelope: payloadHash is malformed")
+	}
+	if !signatureRe.MatchString(env.Signature) {
+		return fmt.Errorf("command envelope: signature is malformed")
+	}
+	return nil
+}
+
+// verifyCommandEnvelope recomputes the canonical bytes, compares the payload
+// hash, and verifies the Ed25519 signature. It does NOT look at the wall clock:
+// a persisted envelope stays auditable forever. Execution-time freshness is
+// verifyCommandEnvelopeAt.
+func verifyCommandEnvelope(env CommandEnvelopeV1, serverPublicKey ed25519.PublicKey) error {
+	return verifyCommandEnvelopeAt(env, serverPublicKey, time.Time{})
+}
+
+// verifyCommandEnvelopeAt is the acceptance gate: shape, canonical payload
+// hash, signature, and - when now is set - the issue window. Callers must run
+// this BEFORE an allow-list lookup, a package download, posture-tool
+// provisioning, or executor dispatch.
+func verifyCommandEnvelopeAt(env CommandEnvelopeV1, serverPublicKey ed25519.PublicKey, now time.Time) error {
+	if err := validateCommandEnvelopeShape(env); err != nil {
+		return err
+	}
+	body := canonicalEnvelopeBytes(env)
+	sum := sha256.Sum256(body)
+	if hex.EncodeToString(sum[:]) != env.PayloadHash {
+		return fmt.Errorf("command envelope: payloadHash does not match the canonical bytes")
+	}
+	if len(serverPublicKey) != ed25519.PublicKeySize {
+		return fmt.Errorf("command envelope: server public key is not a 32-byte Ed25519 key")
+	}
+	sig, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(env.Signature, "ed25519:"))
+	if err != nil || len(sig) != ed25519.SignatureSize {
+		return fmt.Errorf("command envelope: signature is not a 64-byte Ed25519 signature")
+	}
+	if !ed25519.Verify(serverPublicKey, body, sig) {
+		return fmt.Errorf("command envelope: Ed25519 signature is invalid")
+	}
+	if !now.IsZero() {
+		issuedAt, err := parseCommandInstant(env.IssuedAt)
+		if err != nil {
+			return err
+		}
+		expiresAt, err := parseCommandInstant(env.ExpiresAt)
+		if err != nil {
+			return err
+		}
+		now = now.UTC()
+		if issuedAt.After(now.Add(commandClockSkew)) {
+			return fmt.Errorf("command envelope: not yet issued")
+		}
+		if !expiresAt.After(now) {
+			return fmt.Errorf("command envelope: expired")
+		}
+	}
+	return nil
+}

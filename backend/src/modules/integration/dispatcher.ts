@@ -487,9 +487,16 @@ export async function createGlpiTicket(payload: any): Promise<{ id: number | str
   return { id, url, real: false, stub: true };
 }
 
-// AWX — bridge: forward remediation events to AWX when AWX_URL set, else stub (air-gapped)
+// AWX - bridge: forward remediation events to AWX when AWX_URL set, else stub (air-gapped)
 // This keeps Windows sqlite fallback and no mandatory Docker for dev.
-export async function dispatchToAWX(opts: { playbook: string; limit: string; extraVars: Record<string, any>; templateId?: string | number }): Promise<{ stub: boolean; jobId: string; url?: string; provider: string }> {
+//
+// AG-001: the template, the target, and the variables a caller passes here must
+// already be SERVER-resolved. This is a transport, not an authorization surface:
+// it forwards exactly what the (already server-bound) caller decided, and it
+// returns the adapter's launch receipt so an operator can see which template the
+// job actually went to. A caller-selected template/limit/vars never reaches AWX
+// through this path - the routes resolve those from the tenant's own policy.
+export async function dispatchToAWX(opts: { playbook: string; limit: string; extraVars: Record<string, any>; templateId?: string | number }): Promise<{ stub: boolean; jobId: string; jobIdNumber: number | null; url?: string; provider: string; receipt: any }> {
   try {
     const { triggerAwxJob } = await import('../remediation/awx.js');
     const r = await triggerAwxJob(opts);
@@ -506,13 +513,13 @@ export async function dispatchToAWX(opts: { playbook: string; limit: string; ext
       ok: (r as any).ok ?? true,
       latencyMs: 1,
     });
-    logger.info({ playbook: opts.playbook, limit: opts.limit, jobId: r.jobId, stub: r.stub }, 'AWX dispatch via dispatcher');
+    logger.info({ playbook: opts.playbook, limit: opts.limit, jobId: r.jobId, stub: r.stub, receipt: r.receipt }, 'AWX dispatch via dispatcher');
     // also emit generic dispatch for audit trail
-    await dispatch('remediation.awx_dispatched', { playbook: opts.playbook, limit: opts.limit, jobId: r.jobId, stub: r.stub, provider }).catch(() => {});
+    await dispatch('remediation.awx_dispatched', { playbook: opts.playbook, limit: opts.limit, jobId: r.jobId, stub: r.stub, provider, receipt: r.receipt }).catch(() => {});
     return { ...r, provider };
   } catch (e: any) {
     logger.warn({ err: String(e).slice(0, 200) }, 'AWX dispatcher failed');
-    return { stub: true, jobId: `awx-error-${Date.now()}`, provider: 'awx-error' };
+    return { stub: true, jobId: `awx-error-${Date.now()}`, jobIdNumber: null, provider: 'awx-error', receipt: null };
   }
 }
 

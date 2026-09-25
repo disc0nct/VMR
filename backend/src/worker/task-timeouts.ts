@@ -153,7 +153,9 @@ export async function sweepTimedOutTasks(now: number = Date.now()): Promise<Swee
 
       createRetry = retriesAlready < MAX_AUTO_RETRIES;
       if (createRetry) {
-        const payloadHash = t.payloadHash; // identical params → identical hash/signature
+        // AG-001: the retry row is seeded with the previous stamp, then RE-SIGNED
+        // as its own canonical envelope below. A retry is a new attempt, so it
+        // must never inherit the timed-out attempt's signature.
         await tx.remediationTask.create({
           data: {
             tenantId: t.tenantId,
@@ -162,7 +164,7 @@ export async function sweepTimedOutTasks(now: number = Date.now()): Promise<Swee
             ...taskIndexFields(params),
             action: t.action,
             paramsJson: t.paramsJson,
-            payloadHash,
+            payloadHash: t.payloadHash,
             signature: t.signature,
             status: 'scheduled',
             dryRun: Boolean(t.dryRun),
@@ -172,6 +174,25 @@ export async function sweepTimedOutTasks(now: number = Date.now()): Promise<Swee
     });
     if (!claimed) continue;
     out.timedOut++;
+
+    // AG-001: the retry row gets its OWN canonical envelope (fresh nonce at its
+    // dispatch, and a stamp that is already canonical here). Never the failed
+    // attempt's signature.
+    if (createRetry) {
+      try {
+        const { issueTaskCommand, stampTaskSignature } = await import('../modules/remediation/routes.js');
+        const clone: any = await prisma.remediationTask.findFirst({
+          where: { deviceId: t.deviceId, action: t.action, status: 'scheduled', findingId: t.findingId ?? null },
+          orderBy: { createdAt: 'desc' },
+        });
+        if (clone) {
+          const envelope = await issueTaskCommand({ task: clone, params, persistence: 'delivery' });
+          await stampTaskSignature(clone.id, envelope);
+        }
+      } catch (e) {
+        console.warn('[task-timeouts] retry envelope re-sign failed', String((e as any)?.message || e).slice(0, 200));
+      }
+    }
 
     // Post-commit side effects only: audits, finding demotion, and the
     // circuit-breaker signal fire after the claim+retry transaction commits.

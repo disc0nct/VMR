@@ -39,6 +39,11 @@ export interface AutoDispatchOutcome {
 }
 
 /** Synthetic req/res pair: dispatchTaskCore keeps the express shape verbatim. */
+// AG-001: auto-dispatch deliberately has NO envelope code of its own. It calls
+// the same dispatchTaskCore the manual schedule route calls, which issues the
+// one canonical signed envelope through lib/command-store.ts (beginCommandAttempt
+// -> enrich -> signCommandEnvelope -> commitSignedEnvelope). A worker that
+// signed its own command would be a second producer outside that sequence.
 async function coreDispatch(taskId: string): Promise<{ status: number; body: any }> {
   const req: any = { params: { id: taskId }, body: {}, headers: {}, user: undefined, get: () => undefined };
   const res: any = {

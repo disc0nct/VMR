@@ -116,23 +116,30 @@ describe("DELETE /devices/:id with agent uninstall", () => {
     await cleanupDevice(dev.id);
   });
 
-  it("run_scan commands carry verifiable Ed25519 signatures and are not re-delivered", async () => {
+  it("run_scan commands are canonical signed envelopes and are not re-delivered", async () => {
     if (!(await isDbAvailable())) return;
     const dev = await createDevice('scan-sig-' + uid(), true);
     const trig = await request(app).post("/api/v1/scans/trigger").set("Authorization", op()).send({ deviceId: dev.id });
     expect(trig.status).toBe(201);
     const scanId = trig.body.scans[0].id;
-    const { verifyCommandSig } = await import("../../lib/pki.js");
+    // AG-001: the command is a full CommandEnvelopeV1 (taskId, not the legacy
+    // `id` alias) signed over the canonical bytes, so the agent verifies the
+    // WHOLE command instead of a short mutable hash.
+    const { verifyCommandEnvelope } = await import("../../lib/command-envelope.js");
+    const { serverPublicKeyB64 } = await import("../../lib/pki.js");
     const hb = await request(app).post(`/api/v1/agents/${dev.id}/heartbeat`).set("Authorization", op()).send({ status: "online" });
-    const cmd = (hb.body.commands || []).find((c: any) => c.id === scanId);
+    const cmd = (hb.body.commands || []).find((c: any) => c.taskId === scanId);
     expect(cmd).toBeTruthy();
-    expect(cmd.action).toBe("run_scan");
+    expect(cmd).toMatchObject({ version: 1, action: "run_scan", deviceId: dev.id, dryRun: false });
     expect(String(cmd.signature).startsWith("ed25519:")).toBe(true);
     // the old hardcoded 'ed25519:scan' placeholder failed exactly this check
-    expect(verifyCommandSig(cmd.payloadHash, cmd.signature)).toBe(true);
+    expect(verifyCommandEnvelope(cmd, serverPublicKeyB64())).toBe(true);
+    const mutated = structuredClone(cmd);
+    mutated.params = { full: !mutated.params.full };
+    expect(verifyCommandEnvelope(mutated, serverPublicKeyB64())).toBe(false);
     // second heartbeat: scan is 'running' now -> must NOT be re-delivered
     const hb2 = await request(app).post(`/api/v1/agents/${dev.id}/heartbeat`).set("Authorization", op()).send({ status: "online" });
-    expect((hb2.body.commands || []).find((c: any) => c.id === scanId)).toBeUndefined();
+    expect((hb2.body.commands || []).find((c: any) => c.taskId === scanId)).toBeUndefined();
     await cleanupDevice(dev.id);
   });
 

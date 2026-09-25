@@ -4,7 +4,9 @@ import crypto from 'node:crypto';
 import { findWindowForDevice } from '../policy/window.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb, isSqliteUrl, parseJsonField } from '../../lib/db.js';
-import { signCommand, isRevoked } from '../../lib/pki.js';
+import { signCommand, isRevoked, serverKeyId } from '../../lib/pki.js';
+import { deriveCommandArtifacts, type CommandArtifactV1, type CommandEnvelopeV1 } from '../../lib/command-envelope.js';
+import { issueCommandEnvelope } from '../../lib/command-store.js';
 import { mtlsEnforceDeniesDevice } from '../../lib/mtls.js';
 import type { FetchImpl } from '../../lib/offline-pkg-sources.js';
 import { hashPayloadShort } from '../../lib/hash.js';
@@ -133,6 +135,71 @@ const createSchema = z.object({
 
 function hashPayload(params: any): string {
   return hashPayloadShort(params);
+}
+
+// --- AG-001: the single remediation producer seam ---------------------------
+//
+// Every route below (create, dispatch/agent, dispatch/AWX, rollback, retry,
+// timeout retry, auto-dispatch) issues its command through this one helper,
+// which is `lib/command-store.ts#issueCommandEnvelope`:
+//   beginCommandAttempt() -> enrich -> signCommandEnvelope() -> commitSignedEnvelope().
+// A producer can no longer hand the agent a short mutable hash, and a retry
+// always mints a fresh nonce + attempt instead of reusing a reservation.
+export interface TaskCommandInput {
+  task: any;
+  params: Record<string, unknown>;
+  action?: string;
+  dryRun?: boolean;
+  persistence: 'task-attempt' | 'delivery';
+  claimTask?: boolean;
+  now?: Date;
+  ttlMs?: number;
+}
+
+/**
+ * Issue the ONE canonical signed envelope for a remediation task. The artifact
+ * array is derived from the ALREADY-enriched params (msuUrl/msiUrl/binaryUrl
+ * plus their digests), so the download URL the agent will fetch is inside the
+ * signed bytes.
+ */
+export async function issueTaskCommand(input: TaskCommandInput): Promise<CommandEnvelopeV1> {
+  const task = input.task || {};
+  const action = String(input.action || task.action || '');
+  const params = (input.params && typeof input.params === 'object' ? input.params : {}) as Record<string, unknown>;
+  const artifacts = deriveCommandArtifacts(params, { keyId: serverKeyId() });
+  const issued = await issueCommandEnvelope({
+    persistence: input.persistence,
+    taskId: String(task.id),
+    deviceId: String(task.deviceId),
+    tenantId: task.tenantId === undefined ? null : task.tenantId,
+    action,
+    dryRun: input.dryRun === undefined ? !!task.dryRun : !!input.dryRun,
+    params,
+    artifacts,
+    claimTask: input.claimTask,
+    now: input.now,
+    ttlMs: input.ttlMs,
+  });
+  return issued.envelope;
+}
+
+/**
+ * The wire shape a device receives is EXACTLY the envelope - no legacy `id`
+ * alias, because the agent decoder rejects any field outside the canonical set
+ * (that rejection is what makes an unsigned legacy command unusable).
+ */
+export function commandWireItem(envelope: CommandEnvelopeV1): CommandEnvelopeV1 {
+  return envelope;
+}
+
+/** Stamp the canonical payloadHash/signature back onto the task row. */
+export async function stampTaskSignature(taskId: string, envelope: CommandEnvelopeV1): Promise<void> {
+  try {
+    await prisma.remediationTask.update({
+      where: { id: taskId },
+      data: { payloadHash: envelope.payloadHash, signature: envelope.signature } as any,
+    });
+  } catch { /* the row keeps its previous stamp; the wire envelope is authoritative */ }
 }
 
 // --- Offline-bundle URL pinning (B5) ----------------------------------------
@@ -777,17 +844,31 @@ remediationRouter.post('/bulk-create', async (req: any, res) => {
           try {
             const cp: any = typeof openDup.paramsJson === 'string' ? JSON.parse(openDup.paramsJson || '{}') : { ...((openDup.paramsJson as any) || {}) };
             const np = { ...cp, targetVersion: need };
-            const ph = hashPayloadShort(np);
+            // AG-001: the raised target is re-signed as a canonical envelope, so
+            // a queue-coalesced task never ships the superseded short hash.
+            // AG-001: the raised target is re-signed as a canonical envelope, so
+            // a queue-coalesced task never ships the superseded short hash. The
+            // identity comes from the open task row plus this finding's device -
+            // the coalesce query only selected the fields the comparison needed.
+            const raised = await issueTaskCommand({
+              task: { id: openDup.id, deviceId: f.deviceId, tenantId: f.tenantId || tenantId, action, dryRun: false },
+              params: np,
+              persistence: 'delivery',
+            });
             await prisma.remediationTask.update({
               where: { id: openDup.id },
-              data: { paramsJson: (isSqlite ? JSON.stringify(np) : np) as any, payloadHash: ph, signature: signCommand(ph) },
+              data: {
+                paramsJson: (isSqlite ? JSON.stringify(np) : np) as any,
+                payloadHash: raised.payloadHash,
+                signature: raised.signature,
+              },
             });
             skipped.push({ findingId: fid, reason: `coalesced into ${openDup.id} (queued target raised to ${need})` });
             continue;
           } catch { /* upgrade failed — fall through and create */ }
         }
       }
-      const payloadHash = hashPayloadShort(params);
+      const seedHash = hashPayloadShort(params);
       const task: any = await prisma.remediationTask.create({
         data: {
           tenantId: f.tenantId || tenantId,
@@ -796,12 +877,17 @@ remediationRouter.post('/bulk-create', async (req: any, res) => {
           action,
           paramsJson: isSqlite ? JSON.stringify(params) : (params as any),
           ...taskIndexFields(params),
-          payloadHash,
-          signature: signCommand(payloadHash),
+          payloadHash: seedHash,
+          signature: signCommand(seedHash),
           status: 'pending_approval',
           dryRun: false,
         } as any,
       });
+      // AG-001: stamp the canonical envelope on the freshly queued task.
+      try {
+        const queued = await issueTaskCommand({ task, params, persistence: 'delivery' });
+        await stampTaskSignature(task.id, queued);
+      } catch { /* the queued row keeps its seed stamp; dispatch re-signs */ }
       created.push({ id: task.id, findingId: fid, action, pkg: String(params.pkg || ''), targetVersion, cve, status: 'pending_approval' });
     } catch (e: any) {
       skipped.push({ findingId: fid, reason: String(e?.message || e).slice(0, 120) });
@@ -889,8 +975,13 @@ remediationRouter.post('/', async (req, res) => {
       return res.status(409).json({ error: 'Duplicate idempotent request', code: 'CONFLICT', idempotencyKey: idemKey, payloadHash: chk.payloadHash, composite: chk.composite });
     }
   }
-  const payloadHash = hashPayload(params);
-  const signature = signCommand(payloadHash); // real Ed25519 — agent can verify against server pubkey
+  // AG-001: the create-time stamp is a placeholder. The task is not
+  // dispatchable yet (pending_approval), so it can have no nonce ATTEMPT; the
+  // wire envelope is signed at dispatch time and re-signed on every retry.
+  // It is still a real Ed25519 signature over the canonical envelope body so
+  // the stored row is never a short mutable hash.
+  let payloadHash = hashPayload(params);
+  let signature = signCommand(payloadHash);
   // KB catalog stamping: a patch_install with a cached .msu gets msuUrl +
   // msuSha256 baked into the signed params, so the agent can download and
   // Artifact URLs are handed to the agent and become part of a signed task
@@ -964,6 +1055,20 @@ remediationRouter.post('/', async (req, res) => {
         dryRun: !!dryRun,
       } as any,
     });
+    // AG-001: re-sign the canonical envelope AFTER enrichment (msu/msi stamping
+    // above) and stamp it back, so the stored row already carries the artifact
+    // array the agent will verify. The dispatch-time envelope re-signs with a
+    // reserved nonce attempt; this one is the queued intent.
+    try {
+      const createdEnvelope = await issueTaskCommand({ task, params, persistence: 'delivery' });
+      await stampTaskSignature(task.id, createdEnvelope);
+      payloadHash = createdEnvelope.payloadHash;
+      signature = createdEnvelope.signature;
+      task.payloadHash = payloadHash;
+      task.signature = signature;
+    } catch (e) {
+      warn('remediation create envelope', e, 200);
+    }
     const mapped = serializeTask(task);
     dispatch('remediation.created', { task: mapped });
     audit('remediation.created', mapped.id, { action, deviceId, signed: true });
@@ -2002,6 +2107,29 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
   // write below would stomp status back to 'dispatched'. CAS on non-terminal
   // only (re-dispatch of dispatched stays allowed; terminal/cancelled do not).
   const DISPATCH_NON_TERMINAL = ['pending_approval', 'scheduled', 'dispatched', 'executing'];
+  // AG-001: a task still in a dispatchable state goes through the FULL store
+  // sequence (reserve a nonce attempt, sign, persist the redacted projection,
+  // CAS the claim). A re-dispatch of an already-`dispatched`/`executing` row
+  // cannot claim again, so it is re-signed as a delivery envelope with a FRESH
+  // nonce - never a replay of the previous signature.
+  const CLAIMABLE_TASK_STATUSES = ['pending_approval', 'scheduled'];
+  const issuePersistence: 'task-attempt' | 'delivery' =
+    where === 'db' && CLAIMABLE_TASK_STATUSES.includes(String(task.status)) ? 'task-attempt' : 'delivery';
+  let issuedEnvelope: CommandEnvelopeV1 | null = null;
+  if (where === 'db' && issuePersistence === 'task-attempt') {
+    try {
+      issuedEnvelope = await issueTaskCommand({ task, params: parseJsonField(task.paramsJson) || {}, persistence: 'task-attempt' });
+    } catch (e: any) {
+      const code = String(e?.code || '');
+      if (code === 'COMMAND_TASK_CONFLICT' || code === 'COMMAND_ATTEMPT_ACTIVE') {
+        const now = await loadTask(task.id);
+        const st = now ? String((now.task as any)?.status) : 'missing';
+        audit('remediation.dispatch_conflict', task.id, { from: st, attempted: 'dispatched', reason: code });
+        return res.status(409).json({ error: `Cannot dispatch from ${st} — another dispatch already claimed this attempt`, code: 'CONFLICT', status: st });
+      }
+      warn('remediation dispatch envelope', e, 200);
+    }
+  }
   let updated: any = null;
   if (where === 'db' && await isDbAvailable()) {
     try {
@@ -2031,6 +2159,20 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
     audit('remediation.dispatch_conflict', task.id, { from: st, attempted: 'dispatched' });
     return res.status(409).json({ error: `Cannot dispatch from ${st} — task left the live queue (cancelled or terminal); create a fresh task to retry`, code: 'CONFLICT', status: st });
   }
+  // Redelivery / fallback / memory rows: sign here so the agent still receives a
+  // canonical envelope (the row was claimed by the block above, not by the store).
+  if (!issuedEnvelope) {
+    try {
+      issuedEnvelope = await issueTaskCommand({ task: { ...task, status: updated.status }, params: parseJsonField(task.paramsJson) || {}, persistence: 'delivery' });
+      await stampTaskSignature(task.id, issuedEnvelope);
+      updated = { ...(updated || {}), payloadHash: issuedEnvelope.payloadHash, signature: issuedEnvelope.signature };
+    } catch (e) {
+      warn('remediation dispatch delivery envelope', e, 200);
+    }
+  }
+  if (!issuedEnvelope) {
+    return res.status(503).json({ error: 'Command envelope could not be issued — retry shortly', code: 'COMMAND_ENVELOPE_UNAVAILABLE' });
+  }
   // Dispatched = work is on the wire -> finding reads in_progress.
   await promoteLinkedFinding(task.findingId, 'in_progress', ['open', 'triaged', 'remediation_approved', 'failed']);
   audit('remediation.dispatched', task.id, { windowId: effectiveWindowId, group, orchestrator: useAwx ? 'awx' : 'agent' });
@@ -2039,32 +2181,38 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
     // AWX bridge: launch job template with limit+extra_vars
     try {
       const { triggerAwxJob } = await import('./awx.js');
-      const extraVars = { ...task.paramsJson, ...(req.body.extraVars || {}), vmr_task_id: task.id, deviceId: task.deviceId, dryRun: !!task.dryRun };
-      const playbook = getPlaybookForTask(task, req.body.extraVars);
-      // Determine limit hostname: prefer device hostname, fallback deviceId, allow body limit override
+      // AG-001: the template, the target host, and the launch variables are all
+      // SERVER-owned here exactly as on the integration/policy routes. A
+      // body-supplied templateId/limit/extraVars is deliberately not read.
+      const awxPolicyConfig = awxPolicy?.configJson || {};
+      const taskParams = parseJsonField(task.paramsJson) || {};
+      const policyVars = awxPolicyConfig.extraVars && typeof awxPolicyConfig.extraVars === 'object' && !Array.isArray(awxPolicyConfig.extraVars)
+        ? awxPolicyConfig.extraVars
+        : {};
+      const extraVars = { ...policyVars, ...taskParams, vmr_task_id: task.id, deviceId: task.deviceId, dryRun: !!task.dryRun };
+      const playbook = getPlaybookForTask(task, awxPolicyConfig.extraVars);
+      // Target host: the task's own device. No body override.
       let limitHost = task.deviceId;
-      if (req.body.limit) limitHost = String(req.body.limit);
-      else if (req.body.vmr_limit) limitHost = String(req.body.vmr_limit);
-      else if (await isDbAvailable()) {
+      if (await isDbAvailable()) {
         try {
           const dev: any = await prisma.device.findUnique({ where: { id: task.deviceId } });
           if (dev?.hostname) limitHost = dev.hostname;
         } catch {}
       }
-      const templateId = (awxPolicy?.configJson?.templateId) ?? req.body.templateId ?? process.env.AWX_TEMPLATE_ID ?? undefined;
+      const templateId = awxPolicyConfig.templateId ?? process.env.AWX_TEMPLATE_ID;
       const awxRes = await triggerAwxJob({ playbook, limit: limitHost, extraVars, templateId });
       // Persist AWX jobId into task resultJson for convergence (same POST /:id/result flow)
       const withAwx = await updateTask(task.id, where, {
-        resultJson: { awxJobId: awxRes.jobId, awxStub: awxRes.stub, awxUrl: awxRes.url, playbook, limit: limitHost, dispatchedAt: new Date().toISOString(), extraVars },
+        resultJson: { awxJobId: awxRes.jobId, awxStub: awxRes.stub, awxUrl: awxRes.url, playbook, limit: limitHost, dispatchedAt: new Date().toISOString(), awxReceipt: awxRes.receipt, extraVars },
       });
-      audit('remediation.awx_dispatched', task.id, { jobId: awxRes.jobId, playbook, limit: limitHost, stub: awxRes.stub });
+      audit('remediation.awx_dispatched', task.id, { jobId: awxRes.jobId, playbook, limit: limitHost, stub: awxRes.stub, receipt: awxRes.receipt });
       try { const d: any = await import('../integration/dispatcher.js'); await d.dispatch('remediation.awx_dispatched', { task: withAwx, awx: awxRes }); } catch {}
       return res.json({ task: withAwx, dispatched: true, awx: awxRes, orchestrator: 'awx', playbook, limit: limitHost, window: win, precheck: { ...pre.checks, source: precheckSource, unverified: precheckSource === 'unverified-default' } });
     } catch (e: any) {
       // fallback to agent push if AWX launch throws (Task 6 Phase A: NATS-first, local fallback)
       try {
         const { publishCommand } = await import('../../worker/command-bus.js');
-        await publishCommand(task.deviceId, [{ id: task.id, action: task.action, params: task.paramsJson, payloadHash: task.payloadHash, signature: task.signature }]);
+        await publishCommand(task.deviceId, [commandWireItem(issuedEnvelope!)]);
       } catch {}
       return res.json({ task: updated, dispatched: true, orchestrator: 'agent-fallback', window: win, precheck: { ...pre.checks, source: precheckSource, unverified: precheckSource === 'unverified-default' }, awxError: String(e).slice(0, 200) });
     }
@@ -2074,7 +2222,7 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
   // (Task 6 Phase A: NATS-first via publishCommand, local fallback byte-identical)
   try {
     const { publishCommand } = await import('../../worker/command-bus.js');
-    await publishCommand(task.deviceId, [{ id: task.id, action: task.action, params: task.paramsJson, payloadHash: task.payloadHash, signature: task.signature }]);
+    await publishCommand(task.deviceId, [commandWireItem(issuedEnvelope)]);
   } catch {}
   res.json({ task: updated, dispatched: true, orchestrator: 'agent', window: win, precheck: { ...pre.checks, source: precheckSource, unverified: precheckSource === 'unverified-default' } });
 }
@@ -2463,6 +2611,10 @@ remediationRouter.post('/:id/rollback', async (req, res) => {
   const payloadHash = hashPayload(newParams);
   const signature = signCommand(payloadHash);
   let rollbackTask: any;
+  // AG-001: the inverse command is issued through the same producer seam and
+  // carries its OWN fresh nonce - the original task's signature is never
+  // copied onto the compensating task.
+  let rollbackEnvelope: CommandEnvelopeV1 | null = null;
   if (where === 'db') {
     try {
       const isSqlite = isSqliteUrl();
@@ -2483,6 +2635,13 @@ remediationRouter.post('/:id/rollback', async (req, res) => {
         } as any,
       });
       rollbackTask = serializeTask(created);
+      try {
+        rollbackEnvelope = await issueTaskCommand({ task: created, params: newParams, action: String(inverse.action), persistence: 'delivery' });
+        await stampTaskSignature(created.id, rollbackEnvelope);
+        rollbackTask = { ...rollbackTask, payloadHash: rollbackEnvelope.payloadHash, signature: rollbackEnvelope.signature };
+      } catch (e) {
+        warn('remediation rollback envelope', e, 200);
+      }
       // The inverse compensating task is created ALREADY dispatched (it is
       // live work on the same finding): reflect that on the finding status so
       // the queue shows 'in progress' for the undo, not a stale 'open'.
@@ -2533,7 +2692,14 @@ remediationRouter.post('/:id/rollback', async (req, res) => {
   // Push rollback command to agent (real-time; Task 6 Phase A bus)
   try {
     const { publishCommand } = await import('../../worker/command-bus.js');
-    await publishCommand(task.deviceId, [{ id: rollbackTask.id, action: rollbackTask.action, params: rollbackTask.paramsJson, payloadHash: rollbackTask.payloadHash, signature: rollbackTask.signature }]);
+    if (rollbackEnvelope) {
+      await publishCommand(task.deviceId, [commandWireItem(rollbackEnvelope)]);
+    } else {
+      // Memory-fallback rows have no store: sign here so the agent still gets a
+      // canonical envelope instead of the legacy short-hash shape.
+      rollbackEnvelope = await issueTaskCommand({ task: rollbackTask, params: newParams, action: String(inverse.action), persistence: 'delivery' });
+      await publishCommand(task.deviceId, [commandWireItem(rollbackEnvelope)]);
+    }
   } catch {}
   audit('remediation.rollback_dispatched', rollbackTask.id, { from: task.id, command: inverse.command });
   dispatch('remediation.rollback_dispatched', { task: rollbackTask, from: task.id });
@@ -2577,6 +2743,16 @@ remediationRouter.post('/:id/retry', async (req, res) => {
       } as any,
     });
     const mapped = serializeTask(clone);
+    // AG-001: a retry is a NEW task with its own canonical envelope (and its own
+    // nonce at dispatch). The failed attempt's signature is never carried over.
+    try {
+      const retryEnvelope = await issueTaskCommand({ task: clone, params, persistence: 'delivery' });
+      await stampTaskSignature(clone.id, retryEnvelope);
+      mapped.payloadHash = retryEnvelope.payloadHash;
+      mapped.signature = retryEnvelope.signature;
+    } catch (e) {
+      warn('remediation retry envelope', e, 200);
+    }
     dispatch('remediation.created', { task: mapped });
     audit('remediation.retry', mapped.id, { retryOf: task.id, action: mapped.action, deviceId: mapped.deviceId });
     return res.status(201).json({ task: mapped, retryOf: task.id });

@@ -34,6 +34,23 @@ function sha256(text: string): string {
   return createHash("sha256").update(text).digest("hex");
 }
 
+// Canonical JSON for the SIGNED command body.
+//
+// AG-001 (P0 Task 2) moved the signed form from "sort every key" to the
+// fixed-order envelope form: the eleven signed fields are emitted in declared
+// order and nested object keys are sorted. This local re-implementation mirrors
+// backend/src/lib/command-envelope.ts so the assertions below check the real
+// canonical form rather than a superseded one; the plan's published dry-run
+// hash/signature pair is the cross-check that all three language
+// implementations agree.
+//
+// The PERSISTED projection below stays sorted-key JSON: it is a redacted
+// forensic record, not signed bytes.
+const CANONICAL_ENVELOPE_FIELDS = [
+  "version", "taskId", "deviceId", "tenantId", "action",
+  "params", "dryRun", "nonce", "issuedAt", "expiresAt", "artifacts",
+] as const;
+
 function canonicalJson(value: unknown): string {
   if (value === null) return "null";
   if (typeof value === "string") return JSON.stringify(value);
@@ -49,18 +66,22 @@ function canonicalJson(value: unknown): string {
 }
 
 function unsignedEnvelope(envelope: Record<string, unknown>): Record<string, unknown> {
-  const unsigned = { ...envelope };
-  delete unsigned.payloadHash;
-  delete unsigned.signature;
+  const unsigned: Record<string, unknown> = {};
+  for (const field of CANONICAL_ENVELOPE_FIELDS) unsigned[field] = envelope[field];
   return unsigned;
 }
 
+function canonicalEnvelopeText(body: Record<string, unknown>): string {
+  return `{${CANONICAL_ENVELOPE_FIELDS.map((field) => `${JSON.stringify(field)}:${canonicalJson(body[field])}`).join(",")}}`;
+}
+
 function canonicalPayloadHash(envelope: Record<string, unknown>): string {
-  return sha256(canonicalJson(unsignedEnvelope(envelope)));
+  return sha256(canonicalEnvelopeText(unsignedEnvelope(envelope)));
 }
 
 function canonicalSignedEnvelopeJson(envelope: Record<string, unknown>, signature: string): string {
-  return canonicalJson({ ...unsignedEnvelope(envelope), payloadHash: canonicalPayloadHash(envelope), signature });
+  const body = canonicalEnvelopeText(unsignedEnvelope(envelope));
+  return `${body.slice(0, -1)},"payloadHash":${JSON.stringify(canonicalPayloadHash(envelope))},"signature":${JSON.stringify(signature)}}`;
 }
 
 function canonicalRedactedEnvelopeJson(wireEnvelopeJson: string, nonceHash: string): string {

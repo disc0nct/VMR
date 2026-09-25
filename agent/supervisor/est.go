@@ -231,8 +231,10 @@ type estEnrollResponseJSON struct {
 
 // buildEstSimpleEnrollJSON assembles the token-authenticated simpleenroll POST
 // against baseURL (VMR_EST_URL when set). The caller sends it with the pinned
-// client from buildTransport — fingerprintRoundTripper attaches the CURRENT
-// device pin, which the server requires to match the enrolled binding.
+// client from buildTransport (httpClient) - the SAME pinned transport every
+// other server call uses, so EST cannot become a second, unpinned egress path,
+// and fingerprintRoundTripper attaches the CURRENT device pin, which the
+// server requires to match the enrolled binding.
 func buildEstSimpleEnrollJSON(baseURL, enrollToken, deviceID, csrPEM string) (*http.Request, error) {
 	if strings.TrimSpace(baseURL) == "" {
 		return nil, fmt.Errorf("est: no server URL (set VMR_EST_URL to enable EST enroll)")
@@ -264,12 +266,41 @@ func buildEstSimpleEnrollJSON(baseURL, enrollToken, deviceID, csrPEM string) (*h
 	return req, nil
 }
 
+// estReplyCarriesPrivateMaterial reports whether an enrollment reply contains
+// any field that looks like DEVICE-HELD private key material.
+//
+// AG-001: the server never issues a device result private key. Result proofs
+// (Task 4) are signed with a key the DEVICE generates and keeps; the server only
+// ever receives the public half. EST is therefore not an alternate key-distribution
+// channel: a reply that carries something resembling private material is a
+// server-contract violation, and the agent refuses the whole reply rather than
+// persisting a value it should never have received.
+func estReplyCarriesPrivateMaterial(body []byte) bool {
+	var probe map[string]interface{}
+	if err := json.Unmarshal(body, &probe); err != nil {
+		// Unparseable replies are rejected by the caller anyway; do not mask that
+		// with a guess here.
+		return false
+	}
+	for key := range probe {
+		lower := strings.ToLower(key)
+		if strings.Contains(lower, "privatekey") || strings.Contains(lower, "private_key") || strings.Contains(lower, "secret") {
+			return true
+		}
+	}
+	return false
+}
+
 // parseEstEnrollResponse decodes the issuance reply; a missing cert or pin is
-// an error (never persist a half-reply).
+// an error (never persist a half-reply), and so is any hint of private key
+// material in the reply.
 func parseEstEnrollResponse(body []byte) (estEnrollResponseJSON, error) {
 	var res estEnrollResponseJSON
 	if err := json.Unmarshal(body, &res); err != nil {
 		return res, fmt.Errorf("est: bad enroll reply: %w", err)
+	}
+	if estReplyCarriesPrivateMaterial(body) {
+		return res, fmt.Errorf("est: enroll reply carries private key material; refusing it")
 	}
 	if strings.TrimSpace(res.DeviceCert) == "" {
 		return res, fmt.Errorf("est: enroll reply carries no device cert")
@@ -465,9 +496,10 @@ type estRenewRequestJSON struct {
 
 // buildEstSimpleRenewJSON assembles the cert-credentialed simplereenroll POST
 // against baseURL (VMR_EST_URL when set). The caller sends it with the pinned
-// client from buildTransport — fingerprintRoundTripper attaches the CURRENT
-// device pin alongside, which the server accepts on the token path and
-// ignores on the cert path.
+// client from buildTransport (httpClient) - the same pinned transport as
+// simpleenroll - and fingerprintRoundTripper attaches the CURRENT device pin
+// alongside, which the server accepts on the token path and ignores on the
+// cert path.
 func buildEstSimpleRenewJSON(baseURL, deviceID, csrPEM, clientCertPEM string) (*http.Request, error) {
 	if strings.TrimSpace(baseURL) == "" {
 		return nil, fmt.Errorf("est: no server URL (set VMR_EST_URL to enable EST renew)")

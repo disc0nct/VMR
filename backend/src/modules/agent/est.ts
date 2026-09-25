@@ -255,7 +255,15 @@ export async function enforceEstTenantPin(
   return tokenTenantId;
 }
 
-/** Public command-trust metadata shared with regular enrollment. Never returns private material. */
+/**
+ * Public command-trust metadata shared with regular enrollment.
+ *
+ * AG-001: EST is an enrollment/proof channel, never a command-signing channel.
+ * These are the ONLY trust fields an enrolling device receives - the server
+ * public key and its identity. A device result private key is never generated,
+ * transported, or returned here: the DEVICE generates and keeps that key (the
+ * server only ever sees the public half), so there is no field to leak.
+ */
 export function enrollmentTrustFields(): { serverPublicKey: string; serverKeyId: string; serverKeyFingerprint: string } {
   return {
     serverPublicKey: serverPublicKeyB64(),

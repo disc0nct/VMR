@@ -3,8 +3,41 @@ import { z } from 'zod';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb } from '../../lib/db.js';
 import { signCommand } from '../../lib/pki.js';
+import { issueCommandEnvelope } from '../../lib/command-store.js';
+import { deriveCommandArtifacts, type CommandEnvelopeV1 } from '../../lib/command-envelope.js';
+import { serverKeyId } from '../../lib/pki.js';
 import { POSTURE_CATALOG, postureCatalogFor } from '../../lib/posture-catalog.js';
 import { hashPayloadShort } from '../../lib/hash.js';
+
+/**
+ * AG-001: the posture producer seam. Posture has its own lifecycle
+ * (PostureAuditRequest / PostureRemediation), not RemediationTask rows, so there
+ * is nothing to claim in the command store - but the wire shape is identical:
+ * one canonical signed envelope with a fresh single-use nonce per delivery.
+ */
+async function issuePostureCommand(input: {
+  taskId: string;
+  deviceId: string;
+  action: string;
+  params: Record<string, unknown>;
+}): Promise<CommandEnvelopeV1> {
+  let tenantId: string | null = null;
+  try {
+    const dev: any = await prisma.device.findUnique({ where: { id: input.deviceId }, select: { tenantId: true } });
+    tenantId = dev?.tenantId ? String(dev.tenantId) : null;
+  } catch { /* device unreadable: the envelope still binds the device id */ }
+  const issued = await issueCommandEnvelope({
+    persistence: 'delivery',
+    taskId: input.taskId,
+    deviceId: input.deviceId,
+    tenantId,
+    action: input.action,
+    dryRun: false,
+    params: input.params,
+    artifacts: deriveCommandArtifacts(input.params, { keyId: serverKeyId() }),
+  });
+  return issued.envelope;
+}
 
 /**
  * POSTURE WORKFLOW (own remediation domain - deliberately separate from the
@@ -178,9 +211,16 @@ export async function collectPostureCommands(deviceId: string): Promise<{ comman
       take: 2,
     });
     for (const r of reqs) {
-      const params = {};
-      const payloadHash = hashPayloadShort(params);
-      commands.push({ id: r.id, action: 'posture_audit', params, payloadHash, signature: signCommand(payloadHash) });
+      // AG-001: a requested posture audit is a signed command. The audit is
+      // read-only, but it PROVISIONS an auditor binary and runs it, so it gets
+      // the same canonical envelope as every other action.
+      const envelope = await issuePostureCommand({
+        taskId: r.id,
+        deviceId,
+        action: 'posture_audit',
+        params: {},
+      });
+      commands.push(envelope);
       await prisma.postureAuditRequest.update({ where: { id: r.id }, data: { status: 'running' } });
       marked = true;
     }
@@ -715,8 +755,15 @@ export async function collectPostureRemediationCommands(deviceId: string): Promi
     for (const rem of rems) {
       let params: any = {};
       try { params = typeof rem.paramsJson === 'string' ? JSON.parse(rem.paramsJson) : rem.paramsJson; } catch {}
-      const payloadHash = hashPayloadShort(params);
-      commands.push({ id: rem.id, action: rem.action, params, payloadHash, signature: signCommand(payloadHash) });
+      // AG-001: the remediation is signed as a canonical envelope; `rem.action`
+      // is server-owned config, not caller input.
+      const envelope = await issuePostureCommand({
+        taskId: rem.id,
+        deviceId,
+        action: String(rem.action),
+        params,
+      });
+      commands.push(envelope);
       await prisma.postureRemediation.update({ where: { id: rem.id }, data: { status: 'dispatched' } });
       await appendAuditSafe({ action: 'posture.remediation_dispatched', targetType: 'device', targetId: rem.deviceId, afterJson: { remediationId: rem.id, checkId: rem.checkId, action: rem.action } });
       marked = true;

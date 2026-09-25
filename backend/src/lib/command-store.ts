@@ -1,10 +1,23 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { prisma as defaultPrisma } from "./prisma.js";
+import {
+  canonicalEnvelopeText,
+  signCommandEnvelope,
+  CommandEnvelopeError,
+  type CommandArtifactV1,
+  type CommandEnvelopeV1,
+} from "./command-envelope.js";
 
 /**
  * The command store is the only persistence owner for command attempts and
  * result receipts. Callers receive a wire nonce transiently from
  * beginCommandAttempt(), while the database only ever receives its digest.
+ *
+ * AG-001: the signed bytes come from lib/command-envelope.ts (the fixed-order
+ * canonical form shared with the Go agent). This module owns persistence only:
+ * it re-derives those bytes to prove the caller's envelope really is the
+ * canonical one, and it signs through the same single helper every producer
+ * uses (issueCommandEnvelope) rather than signing anything ad hoc.
  */
 
 type CommandDb = any;
@@ -204,6 +217,16 @@ const CANONICAL_ENVELOPE_FIELDS = [
   "artifacts",
 ] as const;
 
+/** Translate the envelope module's typed errors into the store's 400 codes. */
+function envelopeValue<T>(fn: () => T): T {
+  try {
+    return fn();
+  } catch (error) {
+    if (error instanceof CommandEnvelopeError) fail("COMMAND_INPUT_INVALID", error.message, 400);
+    throw error;
+  }
+}
+
 function canonicalJsonValue(value: unknown, path: string, ancestors: Set<object>): string {
   if (value === null) return "null";
   if (typeof value === "string") return JSON.stringify(value);
@@ -234,6 +257,11 @@ function canonicalJsonValue(value: unknown, path: string, ancestors: Set<object>
   }
 }
 
+/**
+ * The signed bytes are the ONE canonical form owned by lib/command-envelope.ts
+ * (fixed declared order, sorted nested keys). The store re-derives them with the
+ * same helper rather than keeping a second serializer that could drift.
+ */
 function canonicalEnvelopeSource(envelope: Record<string, any>): Record<string, unknown> {
   const allowed = new Set<string>([...CANONICAL_ENVELOPE_FIELDS, "payloadHash", "signature"]);
   const unknown = Object.keys(envelope).filter((key) => !allowed.has(key));
@@ -241,11 +269,6 @@ function canonicalEnvelopeSource(envelope: Record<string, any>): Record<string, 
   for (const field of CANONICAL_ENVELOPE_FIELDS) {
     if (!Object.prototype.hasOwnProperty.call(envelope, field)) fail("COMMAND_INPUT_INVALID", `envelope.${field} is required`, 400);
   }
-  if (envelope.version !== 1) fail("COMMAND_INPUT_INVALID", "envelope.version must be 1", 400);
-  if (typeof envelope.issuedAt !== "string" || typeof envelope.expiresAt !== "string") {
-    fail("COMMAND_INPUT_INVALID", "envelope timestamps must be strings", 400);
-  }
-  if (!Array.isArray(envelope.artifacts)) fail("COMMAND_INPUT_INVALID", "envelope.artifacts must be an array", 400);
   const source: Record<string, unknown> = {};
   for (const field of CANONICAL_ENVELOPE_FIELDS) source[field] = envelope[field];
   return source;
@@ -254,13 +277,17 @@ function canonicalEnvelopeSource(envelope: Record<string, any>): Record<string, 
 /** Hash the canonical unsigned command body; payloadHash/signature are non-self-referential metadata. */
 function canonicalCommandPayloadHash(value: unknown): string {
   const envelope = envelopeObject(value);
-  const source = canonicalEnvelopeSource(envelope);
-  return createHash("sha256").update(canonicalJsonValue(source, "envelope", new Set()), "utf8").digest("hex");
+  const text = envelopeValue(() => canonicalEnvelopeText(canonicalEnvelopeSource(envelope)));
+  return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
-function canonicalWireEnvelopeJson(envelope: Record<string, any>, signature: string): string {
-  const source = canonicalEnvelopeSource(envelope);
-  return canonicalJsonValue({ ...source, payloadHash: envelope.payloadHash, signature }, "wireEnvelope", new Set());
+/**
+ * The wire form appends the two non-self-referential metadata fields AFTER the
+ * signed body, in the one order the agent re-derives.
+ */
+function canonicalWireEnvelopeJson(envelope: Record<string, any>, signature: string, payloadHash: string): string {
+  const signed = envelopeValue(() => canonicalEnvelopeText(canonicalEnvelopeSource(envelope)));
+  return `${signed.slice(0, -1)},"payloadHash":${JSON.stringify(payloadHash)},"signature":${JSON.stringify(signature)}}`;
 }
 
 function canonicalPersistedEnvelopeJson(wireEnvelopeJson: string, nonceHash: string): string {
@@ -435,7 +462,7 @@ export async function commitSignedEnvelope(input: CommitSignedEnvelopeInput, opt
   if (!String(signature).startsWith("ed25519:")) fail("COMMAND_INPUT_INVALID", "signature must be an Ed25519 command signature", 400);
   if (envelope.signature !== undefined && envelope.signature !== signature) fail("COMMAND_INPUT_INVALID", "envelope signature does not match the supplied signature", 400);
   const payloadHash = canonicalCommandPayloadHash(envelope);
-  const wireEnvelopeJson = canonicalWireEnvelopeJson(envelope, String(signature));
+  const wireEnvelopeJson = canonicalWireEnvelopeJson(envelope, String(signature), payloadHash);
   const canonicalHash = createHash("sha256").update(wireEnvelopeJson, "utf8").digest("hex");
   if (input.envelopeHash === undefined) fail("COMMAND_INPUT_INVALID", "envelopeHash is required", 400);
   if (normalizeHash(input.envelopeHash, "envelopeHash") !== canonicalHash) {
@@ -519,4 +546,175 @@ export async function findDeviceResultKey(input: { deviceId: string; keyId?: str
   const deviceId = requiredString(input.deviceId, "deviceId");
   const db = databaseFor(options);
   return db.deviceResultKey.findFirst({ where: { deviceId, keyId: input.keyId, revokedAt: null } });
+}
+
+// ---------------------------------------------------------------------------
+// AG-001: the single producer sequence.
+//
+//   beginCommandAttempt() -> enrich -> signCommandEnvelope() -> commitSignedEnvelope()
+//
+// Every producer in the closure matrix (remediation dispatch/rollback, timeout
+// retry, auto-dispatch, AWX, scan, posture, self-update) calls this and nothing
+// else. There is no second way to put a signed command on the wire, so a new
+// producer cannot accidentally ship the old short-hash shape.
+// ---------------------------------------------------------------------------
+
+export type CommandPersistence = "task-attempt" | "delivery";
+
+export interface IssueCommandEnvelopeInput {
+  /**
+   * "task-attempt" (the default) is for RemediationTask-backed commands: it
+   * reserves a nonce attempt, persists the redacted projection, and CASes the
+   * task into `dispatched`. It is the ONLY mode that may claim a task.
+   *
+   * "delivery" is for producers with no task row to claim - a Scan row, a
+   * PostureAuditRequest/PostureRemediation row, an agent self-update - and for
+   * re-delivery of an already-dispatched task over the heartbeat long-poll. The
+   * persisted projection is deliberately non-dispatchable (F0), so a redelivery
+   * MUST mint a fresh single-use nonce; the signature is re-derived rather than
+   * replayed, and nothing is claimed or reserved.
+   */
+  persistence: CommandPersistence;
+  taskId: string;
+  deviceId: string;
+  tenantId?: string | null;
+  action: string;
+  dryRun: boolean;
+  params: unknown;
+  /** Fully enriched artifact records. Signing happens AFTER this is final. */
+  artifacts?: CommandArtifactV1[];
+  now?: Date;
+  ttlMs?: number;
+  expiresAt?: Date;
+  dryRunEvidenceJson?: string;
+  /** Skip the task claim (used when the row is already `dispatched`). */
+  claimTask?: boolean;
+}
+
+export interface IssuedCommandEnvelope {
+  /** Transient wire envelope, including the plaintext nonce. Never persisted. */
+  envelope: CommandEnvelopeV1;
+  /** Non-dispatchable persisted projection, or null for a delivery envelope. */
+  receipt: PersistedCommandEnvelopeV1 | null;
+  reservation: CommandReservation | null;
+}
+
+const DEFAULT_COMMAND_TTL_MS = 300_000;
+
+/**
+ * Mint, enrich, sign, and (for task-backed commands) persist ONE command
+ * envelope. Enrichment is the caller's job and must already be complete: the
+ * signature covers the artifact array, so signing before enrichment would leave
+ * a download URL outside the signed bytes.
+ */
+export async function issueCommandEnvelope(
+  input: IssueCommandEnvelopeInput,
+  options: CommandStoreOptions = {},
+): Promise<IssuedCommandEnvelope> {
+  const taskId = requiredString(input.taskId, "taskId");
+  const deviceId = requiredString(input.deviceId, "deviceId");
+  const action = requiredString(input.action, "action");
+  const now = validNow(input.now || (options as any).now);
+  const ttlMs = input.ttlMs ?? DEFAULT_COMMAND_TTL_MS;
+  const expiresAt = input.expiresAt ? new Date(input.expiresAt) : new Date(now.getTime() + ttlMs);
+  if (!Number.isFinite(expiresAt.getTime()) || expiresAt.getTime() <= now.getTime()) fail("COMMAND_INPUT_INVALID", "expiresAt must be after now", 400);
+  const artifacts = Array.isArray(input.artifacts) ? input.artifacts : [];
+  const tenantId = input.tenantId === undefined ? null : input.tenantId;
+  if (tenantId !== null && typeof tenantId !== "string") fail("COMMAND_INPUT_INVALID", "tenantId must be a string or null", 400);
+  const body = {
+    version: 1 as const,
+    taskId,
+    deviceId,
+    tenantId,
+    action,
+    params: (input.params === undefined || input.params === null) ? {} : input.params,
+    dryRun: Boolean(input.dryRun),
+    artifacts,
+  };
+
+  if (input.persistence === "delivery") {
+    // Fresh nonce per delivery: never reuse a value that could already have
+    // travelled to an agent.
+    const envelope = envelopeValue(() => signCommandEnvelope({
+      ...body,
+      nonce: freshNonce(),
+      issuedAt: now.toISOString(),
+      expiresAt: expiresAt.toISOString(),
+    }));
+    return { envelope, receipt: null, reservation: null };
+  }
+
+  const reservation = await beginCommandAttempt({
+    taskId,
+    deviceId,
+    tenantId,
+    action,
+    dryRun: Boolean(input.dryRun),
+    now,
+    expiresAt,
+  }, options);
+  let envelope: CommandEnvelopeV1;
+  try {
+    envelope = envelopeValue(() => signCommandEnvelope({
+      ...body,
+      nonce: reservation.nonce,
+      issuedAt: new Date(reservation.issuedAt).toISOString(),
+      expiresAt: new Date(reservation.expiresAt).toISOString(),
+    }));
+  } catch (error) {
+    // A reservation that never reached signing must not sit reserved until it
+    // expires: burn it now so the next attempt gets a fresh nonce + attempt.
+    await expireCommandAttempt({ nonce: reservation.nonce, now: new Date(now.getTime() + 1) }, options).catch(() => {});
+    throw error;
+  }
+  const wireEnvelopeJson = canonicalWireEnvelopeJson(envelope as unknown as Record<string, any>, envelope.signature, envelope.payloadHash);
+  const committed = input.claimTask === false
+    ? await commitSignedEnvelopeClaimless({ reservation, envelope, envelopeHash: createHash("sha256").update(wireEnvelopeJson, "utf8").digest("hex") }, options)
+    : await commitSignedEnvelope({
+      taskId,
+      deviceId,
+      tenantId,
+      action,
+      nonce: reservation.nonce,
+      claimToken: reservation.claimToken,
+      envelope,
+      envelopeHash: createHash("sha256").update(wireEnvelopeJson, "utf8").digest("hex"),
+      dryRunEvidenceJson: input.dryRunEvidenceJson,
+      now,
+    }, options);
+  let receipt: PersistedCommandEnvelopeV1 | null = null;
+  try {
+    receipt = committed?.envelopeJson ? (JSON.parse(committed.envelopeJson) as PersistedCommandEnvelopeV1) : null;
+  } catch {
+    receipt = null;
+  }
+  return { envelope, receipt, reservation };
+}
+
+/**
+ * Same sequence with the task claim omitted: the row is already `dispatched`
+ * (a re-dispatch or a redelivery), so claiming it again would fail the CAS. The
+ * reservation is still reserved-then-persisted, so the redacted projection and
+ * the attempt counter stay authoritative.
+ */
+async function commitSignedEnvelopeClaimless(
+  input: { reservation: CommandReservation; envelope: CommandEnvelopeV1; envelopeHash: string },
+  options: CommandStoreOptions,
+): Promise<any> {
+  const db = databaseFor(options);
+  const nonceHash = input.reservation.nonceHash;
+  const payloadHash = input.envelope.payloadHash;
+  const wireEnvelopeJson = canonicalWireEnvelopeJson(input.envelope as unknown as Record<string, any>, input.envelope.signature, payloadHash);
+  const persistedEnvelopeJson = canonicalPersistedEnvelopeJson(wireEnvelopeJson, nonceHash);
+  if (persistedEnvelopeJson.includes(input.reservation.nonce)) fail("COMMAND_INPUT_INVALID", "persisted envelope must not contain the plaintext wire nonce", 400);
+  return transaction(db, async (tx) => {
+    const row = await tx.commandNonce.findUnique({ where: { nonceHash } });
+    if (!row) fail("COMMAND_RESERVATION_INVALID", "command nonce reservation was not found");
+    const result = await tx.commandNonce.updateMany({
+      where: { id: row.id, nonceHash: row.nonceHash, state: "reserved", claimToken: input.reservation.claimToken },
+      data: { state: "ready", envelopeHash: input.envelopeHash, envelopeJson: persistedEnvelopeJson, envelopePersistedAt: new Date(), lastError: null },
+    });
+    if (result.count !== 1) fail("COMMAND_RESERVATION_INVALID", "command reservation changed before commit");
+    return tx.commandNonce.findUnique({ where: { id: row.id } });
+  });
 }
