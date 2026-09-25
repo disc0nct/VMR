@@ -1,19 +1,24 @@
 import { defineConfig } from "vitest/config";
 
 // Backend test config — same contract as the repo-root config, plus
-// TEST-DB ISOLATION: globalSetup copies backend/prisma/dev.db -> test.db and
-// DATABASE_URL points every worker at the copy, so suite fixtures
+// TEST-INPUT PROVISIONING: globalSetup runs tests/provision-isolated-db.mjs,
+// which migrates + seeds a throwaway database and stages the hash-checked MSU
+// fixtures, then points DATABASE_URL (here) and the VMR_TEST_MSU_ROOT test-only
+// store seam (exported by the setup) at those throwaway inputs. A clean checkout
+// with no dev.db, no test.db and no agent/dist/msu provisions every input it
+// needs; dev.db is only ever hashed, never written. Suite fixtures
 // (CVE-2099-*, test devices/tasks) can never pollute the live database the
 // running server uses. See tests/global-setup-isolated-db.mjs.
 // fileParallelism stays false: parallel workers fork the audit hash-chain
 // (two processes appending with the same prevHash) — sequential by design.
-// ORDERING CONTRACT (P2 doc): test.db is copied ONCE per run, not per file —
-// isolation between files rests on manual deleteMany cleanups + uid()-prefixed
-// fixtures (ttr-*, tiso-*, tev-*, dev_cancel_*, CVE-2099-*) plus reset.test.ts's
-// snapshot/restore. Files run sequentially in discovery order; a crashed file
-// (or cwd bug) can leave fixtures for later files, so keep the uid-prefix
-// discipline and never assert on table-wide counts without scoping to your
-// own fixtures.
+// ORDERING CONTRACT (P2 doc): the throwaway database is provisioned ONCE per
+// run, not per file — isolation between files rests on manual deleteMany
+// cleanups + uid()-prefixed fixtures (ttr-*, tiso-*, tev-*, dev_cancel_*,
+// CVE-2099-*) plus reset.test.ts's snapshot/restore. Files run sequentially in
+// discovery order; a crashed file (or cwd bug) can leave fixtures for later
+// files, so keep the uid-prefix discipline and never assert on table-wide
+// counts without scoping to your own fixtures. The provisioned rows carry
+// reserved ids (cmt_testseed_*) — never delete or assert on them.
 export default defineConfig({
   test: {
     fileParallelism: false,
@@ -26,8 +31,8 @@ export default defineConfig({
       // Overridable per run: two concurrent vitest runs in one checkout must not
       // share a database file, or they rm/copy each other's copy and contaminate
       // fixtures and the audit hash-chain. VMR_TEST_DB is a bare filename the
-      // global setup creates; the default preserves the single-run path.
-      // See tests/global-setup-isolated-db.mjs.
+      // the provisioner creates; the default preserves the single-run path.
+      // See tests/provision-isolated-db.mjs.
       DATABASE_URL: `file:./${process.env.VMR_TEST_DB || "test.db"}`,
     },
     exclude: [

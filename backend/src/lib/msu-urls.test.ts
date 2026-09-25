@@ -1,10 +1,13 @@
 import { describe, it, expect } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { msuUrlMapPath } from './msu-store.js';
 
-// backend/src/lib/msu-urls.test.ts -> ../../../agent/dist == <repo>/agent/dist
-const MAP_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../agent/dist/msu-urls.json');
+// The map lives beside msu-catalog.json in the MSU store root. Under vitest
+// that root is the per-run mirror published by the provisioner
+// (VMR_TEST_MSU_ROOT), so this suite never creates or edits a developer's
+// live agent/dist/msu-urls.json.
+const MAP_PATH = msuUrlMapPath();
 
 describe('learned MSU url map', () => {
   it('round-trips records atomically with no .tmp left behind', async () => {

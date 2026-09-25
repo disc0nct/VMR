@@ -4,13 +4,16 @@ import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { isAllowedMsuUrl, isDirectMsuFileUrl, buildDispatcher, scrapeCatalogCdnUrl } from './msu-egress.js';
+import { msuDir as storeMsuDir } from './msu-store.js';
 import { loadMsuCatalog, saveMsuCatalogAtomic } from '../modules/agent/routes.js';
 import { loadMsuUrlMap, recordMsuUrl, forgetMsuUrl, MsuUrlSource } from './msu-urls.js';
 
-// backend/src/lib/msu-fetch.ts -> ../../../agent/dist == <repo>/agent/dist
-// (dev: backend/src/lib -> backend root is ../..; repo root is one more up).
-const DIST_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../agent/dist');
-const MSU_DIR = path.join(DIST_DIR, 'msu');
+// The .msu store root is resolved per call (lib/msu-store.ts) so the
+// VMR_TEST_MSU_ROOT test seam can point a suite at its own mirror without any
+// module-level caching of the production agent/dist path.
+function msuDir(): string {
+  return storeMsuDir();
+}
 
 export const MAX_CONCURRENT_FETCHES = 2;
 export const FETCH_TIMEOUT_MS = 30 * 60_000;
@@ -44,10 +47,10 @@ export function getFetchStatus(kb: string): FetchJobSnapshot {
 
 function diskFreeBytes(): number {
   try {
-    fs.mkdirSync(MSU_DIR, { recursive: true });
+    fs.mkdirSync(msuDir(), { recursive: true });
     // Real free-space via statfs (Node 19+). Falls back to reservation ledger only.
     try {
-      const st: any = (fs as any).statfsSync ? (fs as any).statfsSync(MSU_DIR) : null;
+      const st: any = (fs as any).statfsSync ? (fs as any).statfsSync(msuDir()) : null;
       if (st && typeof st.bavail === 'number' && typeof st.bsize === 'number') {
         const free = Number(st.bavail) * Number(st.bsize);
         if (Number.isFinite(free) && free > 0) return free;
@@ -66,7 +69,7 @@ function diskFreeBytes(): number {
 }
 
 export function getDiskStats(): { free: number; reserved: number; msuDir: string } {
-  return { free: diskFreeBytes(), reserved: reservedBytes, msuDir: MSU_DIR };
+  return { free: diskFreeBytes(), reserved: reservedBytes, msuDir: msuDir() };
 }
 
 export function sanitizeMsuFilename(kb: string, hint?: string): string {
@@ -197,8 +200,8 @@ export async function ingestMsu(opts: {
   const stem = opts.filename
     ?? path.basename(opts.tmpFile).replace(/\.\d+\.part$/, '').replace(/\.part$/, '');
   const finalName = sanitizeMsuFilename(digits, stem);
-  fs.mkdirSync(MSU_DIR, { recursive: true });
-  fs.renameSync(opts.tmpFile, path.join(MSU_DIR, finalName));
+  fs.mkdirSync(msuDir(), { recursive: true });
+  fs.renameSync(opts.tmpFile, path.join(msuDir(), finalName));
   const catalog = loadMsuCatalog();
   catalog[digits] = { file: finalName, sha256: opts.sha256 };
   saveMsuCatalogAtomic(catalog);
@@ -268,8 +271,8 @@ async function runFetch(job: Job, opts: StartFetchOpts): Promise<FetchJobSnapsho
     const attempt = async (u: string, s: MsuUrlSource): Promise<FetchJobSnapshot> => {
       job.status = 'downloading';
       const finalName = sanitizeMsuFilename(job.kb);
-      const destPart = path.join(MSU_DIR, `${finalName}.${Date.now()}.part`);
-      fs.mkdirSync(MSU_DIR, { recursive: true });
+      const destPart = path.join(msuDir(), `${finalName}.${Date.now()}.part`);
+      fs.mkdirSync(msuDir(), { recursive: true });
       const sha256 = await streamToFileWithHash(u, destPart, job.controller.signal, (bytes, total) => {
         job.bytes = bytes; job.totalBytes = total;
         job.percent = total ? Math.floor((bytes / total) * 100) : null;
@@ -301,9 +304,9 @@ async function runFetch(job: Job, opts: StartFetchOpts): Promise<FetchJobSnapsho
 export function sweepMsuTempFiles(): string[] {
   const removed: string[] = [];
   try {
-    fs.mkdirSync(MSU_DIR, { recursive: true });
-    for (const f of fs.readdirSync(MSU_DIR)) {
-      if (f.endsWith('.part')) { try { fs.unlinkSync(path.join(MSU_DIR, f)); removed.push(f); } catch { /* keep going */ } }
+    fs.mkdirSync(msuDir(), { recursive: true });
+    for (const f of fs.readdirSync(msuDir())) {
+      if (f.endsWith('.part')) { try { fs.unlinkSync(path.join(msuDir(), f)); removed.push(f); } catch { /* keep going */ } }
     }
   } catch { /* MSU dir unreadable — GET /msu/:kb already degrades; don't crash boot */ }
   return removed;

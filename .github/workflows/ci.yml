@@ -21,12 +21,43 @@ jobs:
       - run: npm ci
       # Fresh checkouts have no generated Prisma client — tsc needs its types.
       - working-directory: backend
-        run: npm run prisma:generate
+        run: npm run prisma:generate:sqlite
       - working-directory: backend
         run: npx tsc -p tsconfig.check.json --noEmit
+      # P1 T1: provision every isolated test input from the clean checkout —
+      # SQLite migration history into a throwaway test.db, the required rows
+      # (tenant/user/policy/finding/audit + the tracked lifecycle snapshot) and
+      # the hash-checked MSU fixtures. There is no dev.db in a checkout, so this
+      # is the ONLY way the suite gets a database. Idempotent: the vitest
+      # globalSetup runs the same entry point, so this step is a fail-fast
+      # preflight rather than a second source of truth.
+      - working-directory: backend
+        run: npm run test:provision -- --ci
       - working-directory: backend
         run: npm run test:sqlite -- --fileParallelism false
         # (DATABASE_URL is pinned to the isolated file:./test.db by backend/vitest.config.js)
+
+  # The 10/10 T01-T10 gate gets its own job: it is the release-blocking
+  # scenario set, and it needs the same provisioned inputs (its T05 writes a
+  # catalogued MSU into the per-run mirror, never a developer's agent/dist).
+  t01-t10:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci
+      - working-directory: backend
+        run: npm run prisma:generate:sqlite
+      - working-directory: backend
+        run: npx tsc -p tsconfig.check.json --noEmit
+      - working-directory: backend
+        run: npm run test:provision -- --ci
+      - working-directory: backend
+        run: npx vitest run tests/e2e/t01-t10.e2e.test.ts --fileParallelism false --reporter=verbose
 
   frontend:
     runs-on: ubuntu-latest
@@ -67,6 +98,14 @@ jobs:
   # T3: the Playwright smoke (login → findings → remediate → audit CHAIN
   # VALID) was README-documented but never ran anywhere automated. This job
   # boots the real stack (sqlite backend + prod frontend) and runs it.
+  # The stack runs the REAL server against e2e.db with the operator seed
+  # (src/seed.ts), NOT the test-only seed. P1 T1: the same provisioning entry
+  # point runs first as a fail-fast preflight — it proves a clean checkout can
+  # provision every test input (migration history, required rows, hash-checked
+  # MSU fixtures) before we spend minutes building the stack. The booted server
+  # is deliberately NOT redirected at the mirror: VMR_TEST_MSU_ROOT is honored
+  # only under NODE_ENV=test (src/lib/msu-store.ts), so a production boot keeps
+  # using agent/dist and cannot be steered by an environment variable.
   e2e:
     runs-on: ubuntu-latest
     env:
@@ -80,9 +119,11 @@ jobs:
           cache-dependency-path: package-lock.json
       - run: npm ci
       - working-directory: backend
-        run: npm run prisma:generate
+        run: npm run prisma:generate:sqlite
       - working-directory: backend
-        run: npm run prisma:migrate:deploy
+        run: npm run prisma:migrate:deploy:sqlite
+      - working-directory: backend
+        run: npm run test:provision -- --ci
       - working-directory: backend
         run: npm run build
       - working-directory: backend

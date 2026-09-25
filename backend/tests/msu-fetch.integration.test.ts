@@ -6,11 +6,17 @@
  * the vitest-guarded __setAllowlistForTests hatch (restored afterAll) and
  * proves the guard throws outside vitest.
  *
- * Served bytes are GENUINE Microsoft-signed MSU bytes (the shipped
- * KB5066587 SSU fixture), so the happy path exercises the real
- * osslsigncode verify + SHA256 pinning + atomic catalog write. Environments
- * without the verifier binary skip the happy path with a logged reason; the
- * bit-flip negative runs everywhere (it rejects with or without the binary).
+ * Served bytes are GENUINE Microsoft-signed MSU bytes (the tracked KB5066587
+ * SSU fixture, hash-pinned in tests/fixtures/msu/manifest.json), so the happy
+ * path exercises the real osslsigncode verify + SHA256 pinning + atomic catalog
+ * write. Those bytes come from a PER-RUN MIRROR staged by
+ * tests/provision-isolated-db.mjs and published through the VMR_TEST_MSU_ROOT
+ * test-only seam (src/lib/msu-store.ts) — this suite never reads or mutates
+ * agent/dist/msu or the shipped msu-catalog.json, so a developer's live MSU
+ * cache can neither be required nor corrupted by running the tests.
+ * Environments without the verifier binary skip the happy path with a logged
+ * reason; the bit-flip negative runs everywhere (it rejects with or without the
+ * binary).
  *
  * Run: npx vitest run backend/tests/msu-fetch.integration.test.ts
  */
@@ -22,14 +28,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
-import { app } from '../src/main.js';
-import { __setAllowlistForTests } from '../src/lib/msu-egress.js';
-import { startFetchJob } from '../src/lib/msu-fetch.js';
-import { loadMsuCatalog, saveMsuCatalogAtomic } from '../src/modules/agent/routes.js';
-import { loadMsuUrlMap, recordMsuUrl, forgetMsuUrl } from '../src/lib/msu-urls.js';
-import { MSU_UPLOAD_LIMIT_BYTES } from '../src/modules/lifecycle/routes.js';
-import { prisma } from '../src/lib/prisma.js';
+import { stageMsuFixtures, readMsuManifest } from './provision-isolated-db.mjs';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 function bearer(role: string) {
@@ -37,12 +36,39 @@ function bearer(role: string) {
   return `Bearer ${token}`;
 }
 
-const HERE = path.dirname(fileURLToPath(import.meta.url)); // backend/tests
-const AGENT_DIST = path.resolve(HERE, '../../agent/dist');
-const MSU_DIR = path.join(AGENT_DIST, 'msu');
-const GENUINE_MSU = path.join(MSU_DIR, 'windows10.0-kb5066587-x64-ssu.msu');
-const GENUINE_SHA256 = '4584db0eb51a61243341d88243235646e8a664b26bbd3d4fb7f2724afd105f0e'; // shipped catalog pin
-const KB_HAPPY = '8999999'; // guaranteed absent from the shipped catalog
+// --- MSU store mirror ---------------------------------------------------------
+// The global setup normally staged the mirror already (and exported the seam);
+// stage one here when this file is run without it so a SINGLE-FILE run is
+// self-sufficient. Either way the app below reads the mirror, never agent/dist.
+const MANIFEST = readMsuManifest();
+const KB_FIXTURE = MANIFEST.files.find((f: any) => f.kb === '5066587')!;
+if (!process.env.VMR_TEST_MSU_ROOT) {
+  const staged = stageMsuFixtures({ log: (m) => console.log(m) });
+  process.env.VMR_TEST_MSU_ROOT = staged.dir;
+}
+const MSU_STORE = path.resolve(process.env.VMR_TEST_MSU_ROOT!);
+const MSU_DIR = path.join(MSU_STORE, 'msu');
+const CATALOG_PATH = path.join(MSU_STORE, 'msu-catalog.json');
+const GENUINE_MSU = path.join(MSU_DIR, KB_FIXTURE.name);
+const GENUINE_SHA256 = KB_FIXTURE.sha256; // manifest pin == the ingest-time pin
+if (!fs.existsSync(GENUINE_MSU)) {
+  throw new Error(`MSU fixture ${GENUINE_MSU} is missing — the provisioner must stage it before this suite runs`);
+}
+if (!fs.existsSync(CATALOG_PATH)) {
+  throw new Error(`MSU catalog ${CATALOG_PATH} is missing — the provisioner must stage it before this suite runs`);
+}
+
+// src/main.js and the msu libs resolve the store at call time, so importing
+// them AFTER the seam is set is what keeps the mirror in play.
+const { app } = await import('../src/main.js');
+const { __setAllowlistForTests } = await import('../src/lib/msu-egress.js');
+const { startFetchJob } = await import('../src/lib/msu-fetch.js');
+const { loadMsuCatalog, saveMsuCatalogAtomic } = await import('../src/modules/agent/routes.js');
+const { loadMsuUrlMap, recordMsuUrl, forgetMsuUrl } = await import('../src/lib/msu-urls.js');
+const { MSU_UPLOAD_LIMIT_BYTES } = await import('../src/modules/lifecycle/routes.js');
+const { prisma } = await import('../src/lib/prisma.js');
+
+const KB_HAPPY = '8999999'; // guaranteed absent from the provisioned mirror catalog
 const KB_EVIL = '8999998';
 const KB_CORRUPT = '8999001';
 const KB_AIRGAP = '8999997';
@@ -251,7 +277,7 @@ describe('air-gap upload (genuine signed bytes)', () => {
       const res = await request(app).post('/api/v1/lifecycle/msu-upload')
         .set('Authorization', bearer('Operator'))
         .field('kb', KB_AIRGAP)
-        .attach('msu', GENUINE_MSU, { filename: 'windows10.0-kb5066587-x64-ssu.msu' });
+        .attach('msu', GENUINE_MSU, { filename: KB_FIXTURE.name });
       expect(res.status).toBe(201);
       expect(res.body.sha256).toBe(GENUINE_SHA256);
       expect(loadMsuCatalog()[KB_AIRGAP]).toEqual({ file: res.body.file, sha256: GENUINE_SHA256 });

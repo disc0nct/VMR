@@ -505,18 +505,22 @@ describe("T01-T10 E2E — PFE Gap Closure", () => {
 
   it("T05 Patch Windows — patch_install + reboot flag (KB marked success)", { timeout: 90000 }, async () => {
     // KB gate contract: patch_install only schedules for KBs with a cached,
-    // hashed MSU in agent/dist/msu-catalog.json (uncatalogued KBs are refused
-    // 409 KB_NOT_CATALOGUED). Seed the catalog entry for this test's KB
-    // (save/restore the real catalog) so the dispatch is deterministic no
-    // matter which suites ran before.
+    // hashed MSU in the MSU catalog (uncatalogued KBs are refused 409
+    // KB_NOT_CATALOGUED). Seed the catalog entry for this test's KB
+    // (save/restore the surrounding catalog) so the dispatch is deterministic
+    // no matter which suites ran before.
+    //
+    // The store root comes from src/lib/msu-store.ts — ONE resolver for
+    // msu/ + msu-catalog.json — so under vitest this writes the per-run mirror
+    // published by tests/provision-isolated-db.mjs (VMR_TEST_MSU_ROOT) instead
+    // of the developer's live agent/dist. A suite must never mutate the live
+    // MSU cache or the shipped catalog.
     const fs = require("node:fs");
     const path = require("node:path");
     const crypto = require("node:crypto");
-    // NOTE: tests/e2e is 3 levels below the repo root (backend/tests/e2e ->
-    // root is 3x up), unlike backend/src/modules/agent which is 4 deep.
-    const distDir = path.resolve(path.dirname(require("node:url").fileURLToPath(import.meta.url)), "../../..", "agent", "dist");
-    const catalogPath = path.join(distDir, "msu-catalog.json");
-    const msuDir = path.join(distDir, "msu");
+    const { msuCatalogPath, msuDir: storeMsuDir } = await import("../../src/lib/msu-store.js");
+    const catalogPath = msuCatalogPath();
+    const msuDir = storeMsuDir();
     const realCatalog = fs.existsSync(catalogPath) ? fs.readFileSync(catalogPath, "utf8") : null;
     fs.mkdirSync(msuDir, { recursive: true });
     fs.writeFileSync(path.join(msuDir, "KB4577586-fixture.msu"), "MSU-T05-FIXTURE-BYTES");

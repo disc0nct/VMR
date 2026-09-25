@@ -2,6 +2,7 @@ import { describe, it, expect, afterEach } from "vitest";
 import request from "supertest";
 import jwt from "jsonwebtoken";
 import { app } from "../../main.js";
+import { msuDir as storeMsuDir, msuCatalogPath } from "../../lib/msu-store.js";
 
 const JWT_SECRET = process.env.JWT_SECRET || "dev_only_change_me_32_chars_min";
 // H5: discovery manifests require device-or-JWT (no longer anonymous).
@@ -91,10 +92,8 @@ describe("agent install + heartbeat failover contract", () => {
 
   it("msu-catalog lists known KB numbers (no file data)", async () => {
     const fs = require("node:fs");
-    const path = require("node:path");
-    const distDir = path.resolve(path.dirname(require("node:url").fileURLToPath(import.meta.url)), "../../../..", "agent", "dist");
-    const catalogPath = path.join(distDir, "msu-catalog.json");
-    // Save + restore the REAL catalog (the KB gate reads it live): a
+    const catalogPath = msuCatalogPath();
+    // Save + restore the surrounding catalog (the KB gate reads it live): a
     // previous fixture write+rm here deleted it and broke T05's dispatch.
     const realCatalog = fs.existsSync(catalogPath) ? fs.readFileSync(catalogPath, "utf8") : null;
     fs.writeFileSync(catalogPath, JSON.stringify({ "4012212": { file: "x.msu" }, "9999999": { file: "y.msu" } }));
@@ -112,11 +111,11 @@ describe("agent install + heartbeat failover contract", () => {
 describe("GET /api/v1/agent/msu/:kb (KB catalog)", () => {
   const fs = require("node:fs");
   const path = require("node:path");
-  // Anchor to THIS file's location (vitest cwd is the repo root, not backend/):
-  // backend/src/modules/agent -> 4x up = repo root -> agent/dist.
-  const distDir = path.resolve(path.dirname(require("node:url").fileURLToPath(import.meta.url)), "../../../..", "agent", "dist");
-  const msuDir = path.join(distDir, "msu");
-  const catalogPath = path.join(distDir, "msu-catalog.json");
+  // One resolver for the MSU store (msu/ + msu-catalog.json). Under vitest it
+  // is the per-run mirror the provisioner staged (VMR_TEST_MSU_ROOT), so these
+  // fixtures never touch a developer's live agent/dist.
+  const msuDir = storeMsuDir();
+  const catalogPath = msuCatalogPath();
   const msuPath = path.join(msuDir, "test-kb-fixture.msu");
 
   it("404s with the known-KB list when the KB is not cached", async () => {

@@ -9,6 +9,7 @@ import { getOrCreateSigningKey, serverKeyFingerprint, serverKeyId } from '../../
 import { registerDeviceResultKey } from '../../lib/command-store.js';
 import { verifyResultKeyChallenge, issueResultKeyChallenge } from '../../lib/result-proof.js';
 import { signArtifactManifest, verifyArtifactManifest, verifyArtifactManifestMetadata } from '../../lib/artifact-manifest.js';
+import { msuDir as storeMsuDir, msuCatalogPath as storeMsuCatalogPath } from '../../lib/msu-store.js';
 
 export const agentRouter = Router();
 // Wazuh-like install scripts — served with token injection for one-liner install
@@ -734,7 +735,7 @@ export interface MsuCatalogEntry {
 
 export function loadMsuCatalog(): Record<string, MsuCatalogEntry> {
   try {
-    const raw = fs.readFileSync(path.join(DIST_DIR, 'msu-catalog.json'), 'utf8');
+    const raw = fs.readFileSync(storeMsuCatalogPath(), 'utf8');
     const parsed = JSON.parse(raw);
     return parsed && typeof parsed === 'object' ? parsed : {};
   } catch {
@@ -745,7 +746,7 @@ export function loadMsuCatalog(): Record<string, MsuCatalogEntry> {
 // Atomic catalog write: tmp + fsync + rename. Readers (loadMsuCatalog,
 // GET /msu/:kb) see the old or the new file — never a torn write.
 export function saveMsuCatalogAtomic(catalog: Record<string, MsuCatalogEntry>): void {
-  const target = path.join(DIST_DIR, 'msu-catalog.json');
+  const target = storeMsuCatalogPath();
   const tmp = `${target}.tmp-${process.pid}`;
   const fd = fs.openSync(tmp, 'w');
   try {
@@ -768,14 +769,12 @@ export function msuSizeForKb(kb: string): { sizeBytes: number | null } {
   const entry = loadMsuCatalog()[kbNum];
   if (!entry?.file) return { sizeBytes: null };
   try {
-    const st = fs.statSync(path.join(MSU_DIR, entry.file));
+    const st = fs.statSync(path.join(storeMsuDir(), entry.file));
     return { sizeBytes: Number.isFinite(st.size) ? st.size : null };
   } catch {
     return { sizeBytes: null };
   }
 }
-
-const MSU_DIR = path.join(DIST_DIR, 'msu');
 
 agentRouter.get('/msu/:kb', (req, res) => {
   const kb = String(req.params.kb || '').replace(/^kb/i, '').replace(/\D/g, '');
@@ -786,12 +785,12 @@ agentRouter.get('/msu/:kb', (req, res) => {
     const known = Object.keys(catalog).map((k) => `KB${k}`);
     return res.status(404).json({ error: `KB ${kb} not in catalog`, known });
   }
-  // P3: bare-filename guard — a poisoned catalog entry must not escape MSU_DIR
-  // (same check as the posture/managers/packages siblings).
+  // P3: bare-filename guard — a poisoned catalog entry must not escape the
+  // MSU store root (same check as the posture/managers/packages siblings).
   if (entry.file !== path.basename(entry.file)) {
     return res.status(400).json({ error: 'Catalog entry filename invalid', code: 'VALIDATION' });
   }
-  const file = path.join(MSU_DIR, entry.file);
+  const file = path.join(storeMsuDir(), entry.file);
   if (!fs.existsSync(file)) {
     return res.status(404).json({ error: `KB ${kb} catalogued but not cached on disk: ${entry.file}` });
   }
