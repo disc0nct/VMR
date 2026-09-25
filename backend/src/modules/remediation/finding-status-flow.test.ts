@@ -14,7 +14,7 @@ import { FINDING_REOPENABLE_STATUSES } from "../inventory/routes.js";
  *    hidden by default, never reopened by scans, excluded from SLA/report math.
  */
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
-const tok = (role: string) => `Bearer ${jwt.sign({ sub: `test-${role.toLowerCase()}`, email: `${role.toLowerCase()}@s.local`, role, tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' })}`;
+const tok = (role: string) => `Bearer ${jwt.sign({ sub: `test-${role.toLowerCase()}`, email: `${role.toLowerCase()}@s.local`, role, tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' })}`;
 const sa = () => tok('SuperAdmin');
 const analyst = () => tok('Analyst');
 const operator = () => tok('Operator');

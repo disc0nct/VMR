@@ -6,7 +6,7 @@ import { app } from '../../main.js';
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 // H5: mirror manifests require device-or-JWT (no longer anonymous).
 function authed(role = 'Operator') {
-  const token = jwt.sign({ sub: 'test-mirror', email: 'mirror@test.local', role, tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' });
+  const token = jwt.sign({ sub: 'test-mirror', email: 'mirror@test.local', role, tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' });
   return `Bearer ${token}`;
 }
 

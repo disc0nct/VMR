@@ -7,7 +7,7 @@ import { prisma, isDbAvailable } from "../../lib/prisma.js";
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 const ENROLL_SECRET = process.env.ENROLL_TOKEN_SECRET || 'dev_enroll_secret_change_me';
-const op = () => `Bearer ${jwt.sign({ sub: 'test-operator', email: 'operator@test.local', role: 'Operator', tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' })}`;
+const op = () => `Bearer ${jwt.sign({ sub: 'test-operator', email: 'operator@test.local', role: 'Operator', tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' })}`;
 const uid = () => Math.random().toString(36).slice(2, 8);
 
 // Real self-signed CSR via node-forge (same shape the Go agent posts).

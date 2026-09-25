@@ -11,7 +11,7 @@ import { prisma, isDbAvailable } from "../../lib/prisma.js";
  * with task-derived 3010 evidence — on BOTH device list and detail payloads.
  */
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
-const bearer = (role = 'SuperAdmin') => `Bearer ${jwt.sign({ sub: 'prb-test', email: 'prb@test.local', role, tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' })}`;
+const bearer = (role = 'SuperAdmin') => `Bearer ${jwt.sign({ sub: 'prb-test', email: 'prb@test.local', role, tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' })}`;
 const uid = () => Math.random().toString(36).slice(2, 8);
 
 let created: string[] = [];

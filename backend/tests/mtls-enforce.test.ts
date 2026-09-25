@@ -55,7 +55,7 @@ const MODERN = { os: "Windows", osVersion: "Microsoft Windows [Version 10.0.1904
 const LEGACY = { os: "Windows", osVersion: "Microsoft Windows [Version 6.1.7601]", osBuild: "7601.24560", arch: "x64" };
 
 function op(role = "Operator") {
-  return `Bearer ${jwt.sign({ sub: "enf-op", email: "enf-op@test.local", role, tenantId: "t_default" }, JWT_SECRET, { expiresIn: "1h" })}`;
+  return `Bearer ${jwt.sign({ sub: "enf-op", email: "enf-op@test.local", role, tenantId: "t_default" , ver: 1 }, JWT_SECRET, { expiresIn: "1h" })}`;
 }
 
 // S3: the device-path JWT fallback is tenant-bound — a JWT only passes the
@@ -63,7 +63,7 @@ function op(role = "Operator") {
 // tenants, so they mint matching-tenant JWTs (the legacy t_default claim
 // correctly 404s on foreign devices).
 function opFor(role: string, tenantId: string) {
-  return `Bearer ${jwt.sign({ sub: "enf-op", email: "enf-op@test.local", role, tenantId }, JWT_SECRET, { expiresIn: "1h" })}`;
+  return `Bearer ${jwt.sign({ sub: "enf-op", email: "enf-op@test.local", role, tenantId , ver: 1 }, JWT_SECRET, { expiresIn: "1h" })}`;
 }
 
 /** Fake express req carrying a (possibly verified) TLS peer cert. No egress. */

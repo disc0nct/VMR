@@ -36,7 +36,7 @@ describe('revocation memory map eviction (security fix)', () => {
 
   it('logout still revokes end-to-end (eviction never breaks isTokenRevoked)', async () => {
     // POST /logout passes the main write-chain gate, so use a write-capable role
-    const token = jwt.sign({ sub: 'test-evict', email: 'evict@test.local', role: 'Operator', tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' });
+    const token = jwt.sign({ sub: 'test-evict', email: 'evict@test.local', role: 'Operator', tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' });
     const lo = await request(app).post('/api/v1/auth/logout').set('Authorization', `Bearer ${token}`);
     expect(lo.status).toBe(200);
     expect(await isTokenRevoked(token)).toBe(true);

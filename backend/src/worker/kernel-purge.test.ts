@@ -124,7 +124,7 @@ describe('kernel-pinned auto routing', () => {
       await arm(['pkg_update', 'software_remove']);
       const fs: any[] = [];
       for (const tag of ['X', 'Y', 'Z']) fs.push(await headerFinding(d, tag, pkg));
-      const token = jwt.sign({ sub: 'test-op-kp', email: 'op-kp@test.local', role: 'Operator', tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' });
+      const token = jwt.sign({ sub: 'test-op-kp', email: 'op-kp@test.local', role: 'Operator', tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' });
       const res = await request(app).post('/api/v1/remediations/bulk-create').set('Authorization', `Bearer ${token}`).send({ findingIds: fs.map((f: any) => f.id) });
       expect(res.status).toBe(200);
       expect(res.body.created?.length).toBe(1);

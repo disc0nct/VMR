@@ -9,8 +9,12 @@ import { prisma, isDbAvailable } from './prisma.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 const uid = () => Math.random().toString(36).slice(2, 8);
+// P1 Task 3: the subject is the SEEDED `test-<role>` principal (setup-test-
+// identities.ts). A uid-suffixed subject has no User row, and authRequired now
+// reloads the subject to compare its session version, so it would be refused
+// with 401 before the route under test ever ran.
 function bearer(role: string, tenantId = 't_default', extra: any = {}) {
-  return `Bearer ${jwt.sign({ sub: 'test-' + role.toLowerCase() + '-' + uid(), email: `${role.toLowerCase()}@test.local`, role, tenantId, ...extra }, JWT_SECRET, { expiresIn: '1h' })}`;
+  return `Bearer ${jwt.sign({ sub: 'test-' + role.toLowerCase(), email: `${role.toLowerCase()}@test.local`, role, tenantId, ...extra, ver: 1 }, JWT_SECRET, { expiresIn: '1h' })}`;
 }
 function src(rel: string): string {
   return fs.readFileSync(path.resolve(__dirname, rel), 'utf8');
@@ -85,10 +89,12 @@ describe('fix1 auth fail-closed revocation', () => {
   });
   // Post-auth per-user bucket lives inside authRequired (the global limiter
   // runs pre-auth where req.user never exists). 101 rapid reads as one user
-  // → the 101st is 429; a random sub per file keeps buckets isolated.
+  // → the 101st is 429. P1 Task 3: the subject is the seeded `test-bucket-op`
+  // principal — dedicated to this test, so its bucket stays isolated while the
+  // User row exists for the session-version check.
   it('authRequired enforces the per-user bucket (101st request → 429)', async () => {
-    const sub = 'test-bucket-' + uid();
-    const tok = `Bearer ${jwt.sign({ sub, email: `${sub}@test.local`, role: 'Viewer', tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' })}`;
+    const sub = 'test-bucket-op';
+    const tok = `Bearer ${jwt.sign({ sub, email: `${sub}@test.local`, role: 'Viewer', tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' })}`;
     let last = 0;
     for (let i = 0; i < 101; i++) {
       const r = await request(app).get('/api/v1/settings').set('Authorization', tok);
@@ -183,7 +189,7 @@ describe('fix9 settings reset guards', () => {
     const noConfirm = await request(app).post('/api/v1/settings/reset').set('Authorization', admin).send({ scope: 'fleet' });
     expect(noConfirm.status).toBe(400);
     // stale token (iat 10min ago)
-    const stale = `Bearer ${jwt.sign({ sub: 'x', email: 'a@b.c', role: 'SuperAdmin', tenantId: 't_default', iat: Math.floor(Date.now() / 1000) - 600 }, JWT_SECRET, { expiresIn: '1h' })}`;
+    const stale = `Bearer ${jwt.sign({ sub: 'p0-stale-op', email: 'a@b.c', role: 'SuperAdmin', tenantId: 't_default', iat: Math.floor(Date.now() / 1000) - 600 , ver: 1 }, JWT_SECRET, { expiresIn: '1h' })}`;
     const staleRes = await request(app).post('/api/v1/settings/reset').set('Authorization', stale).send({ scope: 'fleet', confirm: 'RESET' });
     expect(staleRes.status).toBe(401);
     expect(staleRes.body.code).toMatch(/REAUTH_REQUIRED|AUTH_REQUIRED/);

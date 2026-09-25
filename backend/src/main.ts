@@ -6,7 +6,7 @@ import helmet from 'helmet';
 import pino from 'pino';
 import * as pinoHttpMod from 'pino-http';
 const pinoHttp: any = (pinoHttpMod as any).default ?? pinoHttpMod;
-import { authRouter } from './modules/auth/routes.js';
+import { authRouter, enrollRouter } from './modules/auth/routes.js';
 import { inventoryRouter } from './modules/inventory/routes.js';
 import { vulnRouter } from './modules/vuln/routes.js';
 import { lifecycleRouter } from './modules/lifecycle/routes.js';
@@ -135,9 +135,27 @@ app.get('/api/v1/health', (_req, res) => res.json({ status: 'ok' }));
 // Agent-facing paths (device identity via enroll token / device id, no user JWT):
 // agents/<id>/(heartbeat|inventory|result) — result is the agent's command-report endpoint
 // and remediations/<id>/result is its alias (agent posts there per shared protocol)
-const agentPath = /^\/api\/v1\/(agents\/[^/]+\/(heartbeat|inventory|result|posture)|remediations\/[^/]+\/result($|\?)|enroll($|\/)|agent\/)/;
-// Auth routes (login, enroll-token) are pre-auth by design:
-const authPath = /^\/api\/v1\/auth\/(login|enroll-token|enroll($|\/))/;
+// P1 Task 3 / BE-006: `/api/v1/enroll*` is NOT an agent path. It is the
+// enrollment alias (device identity comes from the enroll-token in the body,
+// not from this gate), and classifying the whole prefix as a device path is
+// exactly what let the alias bypass user auth. Only the exact enrollment
+// routes below are pre-auth.
+const agentPath = /^\/api\/v1\/(agents\/[^/]+\/(heartbeat|inventory|result|posture)|remediations\/[^/]+\/result($|\?)|agent\/)/;
+// Auth routes that are pre-auth BY DESIGN (login, logout, enrollment). This is
+// an EXACT method+path allow-list, not a prefix regex: every other
+// /api/v1/auth/* path (MFA setup/enable/disable, /me, enroll-token) must fall
+// through to the normal authRequired + write-role chain, so no alias can ever
+// become a second, weaker front door for a route that already has stricter
+// rules on its canonical path.
+const PRE_AUTH_ROUTES: Record<string, true> = {
+  'POST /api/v1/auth/login': true,
+  'POST /api/v1/auth/logout': true,
+  'POST /api/v1/auth/enroll': true,
+  'POST /api/v1/auth/enroll/validate': true,
+  'POST /api/v1/enroll': true,
+  'POST /api/v1/enroll/enroll': true,
+  'POST /api/v1/enroll/enroll/validate': true,
+};
 const PUBLIC_READ = process.env.VMR_PUBLIC_READ === 'true'; // opt-in: GETs require auth unless explicitly enabled
 const WRITE_ROLES = ['SuperAdmin', 'TenantAdmin', 'Analyst', 'Operator']; // Auditor/Viewer = read-only (least privilege)
 // Lazy secret: never capture at import (rotation/test-env safe, prod length-checked via vault helper).
@@ -283,6 +301,15 @@ export async function deviceIdentityCheck(req: any, deviceId: string): Promise<'
           if (!WRITE_ROLES.includes(role)) {
             roleDenied = true;
           } else if (!(await isTokenRevoked(h.slice(7)))) {
+            // P1 Task 3 / BE-005: the agent-path JWT fallback gets the SAME
+            // current-state check as authRequired. Signature + blacklist alone
+            // let a token minted before a delete/disable/demote keep driving
+            // inventory, heartbeat and result posts for a device. 401 on a
+            // stale session (fail closed), 503 when the session state cannot be
+            // read at all.
+            const { resolveSessionUser } = await import('./lib/session.js');
+            const session = await resolveSessionUser(decoded);
+            if (!session.ok) return { status: session.status as 401, error: session.error };
             // S3: bind the JWT to THIS device's tenant. Previously any
             // tenant's write-role JWT passed the gate for any device, and
             // downstream req.user stayed unset so tenant guards degraded to
@@ -290,11 +317,11 @@ export async function deviceIdentityCheck(req: any, deviceId: string): Promise<'
             // non-default tenants). SuperAdmin bypasses (platform view).
             // 404 (not 403) on mismatch: do not disclose cross-tenant
             // existence — same convention as the route-level tenant guards.
-            if (role !== 'SuperAdmin') {
+            if (session.user.role !== 'SuperAdmin') {
               let jwtTenantId: string | null = null;
               try {
                 const { resolveJwtTenantStrict } = await import('./lib/tenant.js');
-                jwtTenantId = await resolveJwtTenantStrict(decoded?.tenantId);
+                jwtTenantId = await resolveJwtTenantStrict(session.user.tenantId);
               } catch { jwtTenantId = null; }
               if (!jwtTenantId || String(jwtTenantId) !== String((dev as any)?.tenantId)) {
                 return { status: 404, error: 'Not found' };
@@ -302,7 +329,7 @@ export async function deviceIdentityCheck(req: any, deviceId: string): Promise<'
             }
             // S3: populate req.user so downstream tenant guards
             // (assertTaskInTenant/deviceInTenant) resolve the real tenant.
-            try { (req as any).user = { id: decoded.sub, email: decoded.email, role, tenantId: decoded.tenantId }; } catch {}
+            try { (req as any).user = session.user; } catch {}
             jwtOk = true;
           }
         } catch {}
@@ -482,8 +509,11 @@ app.use('/api/v1', async (req: any, res, next) => {
         if (h?.startsWith('Bearer ')) {
           try {
             const { getJwtSecret } = await import('./lib/vault.js');
-            jwt.verify(h.slice(7), getJwtSecret(), { algorithms: ['HS256'] });
-            if (!(await isTokenRevoked(h.slice(7)))) jwtOk = true;
+            const decoded: any = jwt.verify(h.slice(7), getJwtSecret(), { algorithms: ['HS256'] });
+            // P1 Task 3 / BE-005: same current-state check as everywhere else,
+            // so a stale session cannot enumerate fleet mirror/LAN manifests.
+            const { resolveSessionUser } = await import('./lib/session.js');
+            if (!(await isTokenRevoked(h.slice(7))) && (await resolveSessionUser(decoded)).ok) jwtOk = true;
           } catch { jwtOk = false; }
         }
         if (!jwtOk) return res.status(401).json({ error: 'Authentication required', code: 'AUTH_REQUIRED' });
@@ -492,7 +522,7 @@ app.use('/api/v1', async (req: any, res, next) => {
     }
     return next();
   }
-  if (authPath.test(url)) return next();            // pre-auth routes
+  if (PRE_AUTH_ROUTES[`${req.method} ${url.split('?')[0]}`]) return next(); // pre-auth routes (exact method+path)
   // POST /auth/logout is intentionally unauthenticated at the gate: it revokes
   // the Bearer token when one is presented AND always clears the HttpOnly
   // session cookie. Gating it behind the write-role check 403'd read-only
@@ -535,7 +565,11 @@ app.use('/api/v1/settings', settingsRouter);
 
 // agent compatibility (legacy)
 app.use('/api/v1/agents', inventoryRouter);
-app.use('/api/v1/enroll', authRouter);
+// Enrollment alias: the ENROLLMENT-ONLY router (P1 Task 3 / BE-006), not the
+// whole authRouter. `POST /api/v1/enroll` is the agent one-liner; MFA, /me,
+// login, logout, enroll-token and verify-cert are deliberately NOT served here
+// — they keep their canonical, properly gated paths under /api/v1/auth.
+app.use('/api/v1/enroll', enrollRouter);
 
 // API catch-all: unmatched /api/v1 paths answer the JSON envelope (round-5
 // A6.2: they used to fall through to Express' HTML 404, breaking clients that

@@ -21,7 +21,7 @@ export default defineConfig({
     // Test-only Prisma middleware emulating the writers' index stamping for
     // direct-DB seeds (tests/setup-index-stamp.ts). Never loaded by the
     // running server.
-    setupFiles: ["./tests/setup-index-stamp.ts"],
+    setupFiles: ["./tests/setup-index-stamp.ts", "./tests/setup-test-identities.ts"],
     env: {
       // Overridable per run: two concurrent vitest runs in one checkout must not
       // share a database file, or they rm/copy each other's copy and contaminate

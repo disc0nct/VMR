@@ -68,11 +68,24 @@ usersRouter.patch('/:id', async (req, res, next) => {
     if (parsed.data.disabled === false && String(existing.passwordHash).startsWith('DISABLED__')) {
       data.passwordHash = String(existing.passwordHash).slice('DISABLED__'.length);
     }
+    // P1 Task 3 / BE-005: the account switch authRequired reads. Kept in the
+    // SAME update as the passwordHash prefix so the two can never disagree.
+    if (parsed.data.disabled !== undefined) data.enabled = parsed.data.disabled !== true;
+    // P1 Task 3 / BE-005: every identity change revokes live sessions. The
+    // bump rides the same atomic update as the role/password/enabled write, so
+    // there is no window where the new state is visible but the old token still
+    // verifies. A no-op PATCH (same role, no password/disabled) does not bump,
+    // so the UI's "save" cannot silently log the operator out.
+    const identityChanged =
+      (!!parsed.data.role && parsed.data.role !== existing.role) ||
+      !!parsed.data.password ||
+      (parsed.data.disabled !== undefined && parsed.data.disabled !== (existing.enabled === false));
+    if (identityChanged) data.sessionVersion = (existing.sessionVersion ?? 1) + 1;
     const user = await prisma.user.update({
       where: { id: req.params.id }, data,
       select: { id: true, email: true, role: true, mfaEnabled: true, createdAt: true },
     });
-    try { const a: any = await import('../audit/routes.js'); await a.appendAudit({ action: 'user.updated', targetType: 'user', targetId: user.id, afterJson: parsed.data }); } catch {}
+    try { const a: any = await import('../audit/routes.js'); await a.appendAudit({ action: 'user.updated', targetType: 'user', targetId: user.id, afterJson: { ...parsed.data, sessionsRevoked: !!identityChanged } }); } catch {}
     res.json({ user });
   } catch (e) { next(e); }
 });
@@ -86,8 +99,12 @@ usersRouter.delete('/:id', async (req, res, next) => {
     const supers = await prisma.user.count({ where: { role: 'SuperAdmin' } });
     if (existing.role === 'SuperAdmin' && supers <= 1) return res.status(409).json({ error: 'Cannot delete the last SuperAdmin' });
     await prisma.auditEvent.updateMany({ where: { actorId: existing.id }, data: {} }); // keep FK happy (nullable)
+    // P1 Task 3 / BE-005: the delete IS the revocation. Every live token for
+    // this subject carried the old sessionVersion against a row that no longer
+    // exists, so resolveSessionUser answers 401 from the next request on —
+    // no separate blacklist entry is needed or wanted here.
     await prisma.user.delete({ where: { id: req.params.id } });
-    try { const a: any = await import('../audit/routes.js'); await a.appendAudit({ action: 'user.deleted', targetType: 'user', targetId: existing.id, beforeJson: { email: existing.email, role: existing.role } }); } catch {}
+    try { const a: any = await import('../audit/routes.js'); await a.appendAudit({ action: 'user.deleted', targetType: 'user', targetId: existing.id, beforeJson: { email: existing.email, role: existing.role, sessionsRevoked: true } }); } catch {}
     res.json({ ok: true });
   } catch (e) { next(e); }
 });

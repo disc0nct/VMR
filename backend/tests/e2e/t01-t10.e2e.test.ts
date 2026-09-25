@@ -19,19 +19,21 @@ import crypto from "node:crypto";
 import { app } from "../../src/main.js";
 import { prisma, isDbAvailable } from "../../src/lib/prisma.js";
 import { computeRiskScore, computeSlaDue } from "../../src/lib/risk.js";
+import { ensureTestUsers } from "../jwt-test-helper.js";
 
 const JWT_SECRET = process.env.JWT_SECRET || "dev_only_change_me_32_chars_min";
 function bearer(role: string, subSuffix?: string) {
   const sub = subSuffix ? `test-${role.toLowerCase()}-${subSuffix}` : `test-${role.toLowerCase()}`;
   const token = jwt.sign(
-    { sub, email: `${sub}@test.local`, role, tenantId: "t_default" },
+    { sub, email: `${sub}@test.local`, role, tenantId: "t_default" ,
+  ver: 1, },
     JWT_SECRET,
     { expiresIn: "1h" }
   );
   return `Bearer ${token}`;
 }
 function bearerWithSub(role: string, sub: string) {
-  const token = jwt.sign({ sub, email: `${sub}@test.local`, role, tenantId: "t_default" }, JWT_SECRET, {
+  const token = jwt.sign({ sub, email: `${sub}@test.local`, role, tenantId: "t_default" , ver: 1 }, JWT_SECRET, {
     expiresIn: "1h",
   });
   return `Bearer ${token}`;
@@ -176,6 +178,15 @@ describe("T01-T10 E2E — PFE Gap Closure", () => {
     // Dual DB/memory fallback masks divergence: fail fast with a clear
     // message when the isolated test DB is unavailable (memory mode).
     expect(await isDbAvailable(), 'E2E gate requires DB: isolated test.db unavailable (memory fallback masks divergence) — ensure backend/prisma/test.db exists via global-setup').toBe(true);
+    // P1 Task 3: the second-approver principals this suite mints must exist as
+    // User rows — authRequired reloads the subject and compares its session
+    // version, so a token for a subject that only lives in the token is refused.
+    await ensureTestUsers([
+      ['bob-t04', 'Operator'], ['bob-t04b', 'Operator'], ['alice-t04', 'SuperAdmin'],
+      ['bob-win', 'Operator'], ['bob-win2', 'Operator'], ['t06-bob', 'Operator'],
+      ['t08-bob', 'Operator'], ['t08-bob2', 'Operator'], ['alice-kev', 'Operator'],
+      ['bob-kev', 'Operator'], ['rb-bob', 'Operator'],
+    ]);
     // Seed vulnerable vulns (CVE-2099-00463 KEV 9.8, fixed 3.0.14, alias openssl)
     vuln4603 = await ensureVuln("CVE-2099-00463", {
       cvss: 9.8,

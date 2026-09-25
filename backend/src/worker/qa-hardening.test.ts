@@ -37,7 +37,7 @@ describe('agentBinaryFile flavor router (round-5 Win7 bricking incident)', () =>
 // backlog sweep, double-dispatch guard in the core, dow-list parsing, and
 // evidence-package validation on auto paths.
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
-const tok = (role: string, tenantId: string) => `Bearer ${jwt.sign({ sub: `qa-${role.toLowerCase()}`, email: `${role.toLowerCase()}@${tenantId}.local`, role, tenantId }, JWT_SECRET, { expiresIn: '1h' })}`;
+const tok = (role: string, tenantId: string) => `Bearer ${jwt.sign({ sub: `qa-${role.toLowerCase()}`, email: `${role.toLowerCase()}@${tenantId}.local`, role, tenantId , ver: 1 }, JWT_SECRET, { expiresIn: '1h' })}`;
 const sa = () => tok('SuperAdmin', 't_default');
 const uid = () => Math.random().toString(36).slice(2, 8);
 let tenantA = '';

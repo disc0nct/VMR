@@ -6,7 +6,7 @@ import { app } from "../../main.js";
 const JWT_SECRET = process.env.JWT_SECRET || "dev_only_change_me_32_chars_min";
 // H5: discovery manifests require device-or-JWT (no longer anonymous).
 function authed(role = "Operator") {
-  const token = jwt.sign({ sub: "test-routes", email: "routes@test.local", role, tenantId: "t_default" }, JWT_SECRET, { expiresIn: "1h" });
+  const token = jwt.sign({ sub: "test-routes", email: "routes@test.local", role, tenantId: "t_default" , ver: 1 }, JWT_SECRET, { expiresIn: "1h" });
   return `Bearer ${token}`;
 }
 
@@ -317,7 +317,16 @@ describe("AG-007: server origins handed to agents stay pinned", () => {
     const savedSecret = process.env.JWT_SECRET;
     process.env.JWT_SECRET = "ag007_production_probe_secret_0123456789abcdef";
     try {
-      const token = jwt.sign({ sub: "ag007", email: "ag007@test.local", role: "Operator", tenantId: "t_default" }, process.env.JWT_SECRET, { expiresIn: "1h" });
+      // P1 Task 3: the subject must be a real User — the manifest gate applies
+      // the same current-state session check as every other authenticated path.
+      const { prisma } = await import("../../lib/prisma.js");
+      const tenant = await prisma.tenant.findFirst({ where: { name: "default" } });
+      await prisma.user.upsert({
+        where: { id: "ag007" },
+        update: { role: "Operator", enabled: true, sessionVersion: 1 },
+        create: { id: "ag007", email: "ag007@test.local", passwordHash: "fixture", role: "Operator", tenantId: tenant?.id || "t_default", enabled: true, sessionVersion: 1 },
+      });
+      const token = jwt.sign({ sub: "ag007", email: "ag007@test.local", role: "Operator", tenantId: "t_default", ver: 1 }, process.env.JWT_SECRET, { expiresIn: "1h" });
       const r = await request(app).get("/api/v1/agent/server-urls").set("Authorization", `Bearer ${token}`);
       expect(r.status).toBe(503);
       expect(r.body.code).toBe("BOOTSTRAP_ORIGIN_UNCONFIGURED");

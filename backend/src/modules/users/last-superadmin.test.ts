@@ -8,10 +8,14 @@ const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 
 function bearer(role: string, sub?: string) {
   const s = sub || ('test-' + role.toLowerCase());
-  const token = jwt.sign({ sub: s, email: `${s}@test.local`, role, tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' });
+  const token = jwt.sign({ sub: s, email: `${s}@test.local`, role, tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' });
   return `Bearer ${token}`;
 }
 const admin = () => bearer('SuperAdmin', 'test-superadmin-users');
+// P1 Task 3: a token for a SPECIFIC existing user (the self-demotion case
+// below). The row must exist with a matching sessionVersion, so this is only
+// ever used with an id returned by ensureSuper().
+const adminAs = (id: string) => `Bearer ${jwt.sign({ sub: id, email: `${id}@test.local`, role: 'SuperAdmin', tenantId: 't_default', ver: 1 }, JWT_SECRET, { expiresIn: '1h' })}`;
 
 // The last-SuperAdmin guard is relative to the DB count, so the test mints its
 // own canary SuperAdmin pair. The seeded admin@vmr.local (dev.db) is untouched:
@@ -67,7 +71,14 @@ describe('users PATCH — last-SuperAdmin demotion guard', () => {
       }
       const remaining = await prisma.user.count({ where: { role: 'SuperAdmin' } });
       expect(remaining).toBe(1);
-      const r = await request(app).patch(`/api/v1/users/${idA}`).set('Authorization', admin()).send({ role: 'Viewer' });
+      // P1 Task 3: the caller must be SUPER_A itself. Parking every other
+      // SuperAdmin leaves exactly one, and the only principal still holding the
+      // SuperAdmin role is the target — so the last-admin demotion is a
+      // SELF-demotion. (A second live SuperAdmin would make the count 2 and the
+      // guard would correctly allow the demotion; and because authRequired now
+      // revalidates the caller's CURRENT role, a parked caller's own token is
+      // correctly rejected as a stale session instead of silently authorized.)
+      const r = await request(app).patch(`/api/v1/users/${idA}`).set('Authorization', adminAs(idA)).send({ role: 'Viewer' });
       expect(r.status).toBe(409);
       expect(r.body.error).toBe('Cannot demote the last SuperAdmin');
       const after = await prisma.user.findUnique({ where: { id: idA } });

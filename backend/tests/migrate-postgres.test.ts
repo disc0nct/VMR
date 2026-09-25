@@ -169,13 +169,14 @@ describe("P0 PostgreSQL migration history", () => {
 
   it("keeps lock, transactions, and unlock on one pinned session and commits history state", async () => {
     const client = new StatefulFakeSession();
+    // Every file in the provider migration root is applied exactly once, in
+    // lexical order. Derived from the directory rather than a hardcoded list so
+    // each new forward-only migration is additive instead of breaking this
+    // assertion; the baseline/security pins stay in the ordering test above.
+    const expected = (await orderedMigrationFiles(migrationRoot)).map((entry) => entry.name);
     const result = await migratePostgres(options(client));
-    expect(result.applied).toEqual([
-      "20260924000000_baseline",
-      "20260925000000_command_security",
-      "20260925000001_command_attempt_unique",
-    ]);
-    expect(client.history.size).toBe(3);
+    expect(result.applied).toEqual(expected);
+    expect(client.history.size).toBe(expected.length);
     for (const storedChecksum of client.history.values()) expect(storedChecksum).toMatch(/^[0-9a-f]{64}$/);
     expect(new Set(client.events.map((event) => event.sessionId))).toEqual(new Set(["fake-session-1"]));
     const lock = client.events.findIndex((event) => event.sql?.includes("pg_advisory_lock"));
@@ -184,8 +185,8 @@ describe("P0 PostgreSQL migration history", () => {
     const unlock = client.events.findIndex((event) => event.sql?.includes("pg_advisory_unlock"));
     expect(lock).toBeLessThan(firstBegin);
     expect(lastCommit).toBeLessThan(unlock);
-    expect(client.events.filter((event) => event.sql?.trim() === "BEGIN")).toHaveLength(3);
-    expect(client.events.filter((event) => event.sql?.trim() === "COMMIT")).toHaveLength(3);
+    expect(client.events.filter((event) => event.sql?.trim() === "BEGIN")).toHaveLength(expected.length);
+    expect(client.events.filter((event) => event.sql?.trim() === "COMMIT")).toHaveLength(expected.length);
   });
 
   it("checks an applied checksum before opening any migration transaction", async () => {
@@ -203,6 +204,8 @@ describe("P0 PostgreSQL migration history", () => {
   });
 
   it("rolls back only the failed history row, preserves prior history, and skips it on rerun", async () => {
+    const all = (await orderedMigrationFiles(migrationRoot)).map((entry) => entry.name);
+    const afterFailure = all.filter((name) => name !== "20260924000000_baseline");
     const client = new StatefulFakeSession();
     client.failOn = "CommandResultReceipt";
     await expect(migratePostgres(options(client))).rejects.toMatchObject({ code: "MIGRATION_SQL_FAILED" });
@@ -212,15 +215,8 @@ describe("P0 PostgreSQL migration history", () => {
     for (const [name, storedChecksum] of client.history) rerunClient.history.set(name, storedChecksum);
     const rerun = await migratePostgres(options(rerunClient));
     expect(rerun.skipped).toEqual(["20260924000000_baseline"]);
-    expect(rerun.applied).toEqual([
-      "20260925000000_command_security",
-      "20260925000001_command_attempt_unique",
-    ]);
-    expect([...rerunClient.history.keys()]).toEqual([
-      "20260924000000_baseline",
-      "20260925000000_command_security",
-      "20260925000001_command_attempt_unique",
-    ]);
+    expect(rerun.applied).toEqual(afterFailure);
+    expect([...rerunClient.history.keys()]).toEqual(all);
   });
 
   it.each(POSTGRES_CONNECTION_FAILURE_CODES)("classifies %s connection loss during file execution as MIGRATION_BLOCKED", async (connectionCode) => {

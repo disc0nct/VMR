@@ -3,11 +3,12 @@ import request from "supertest";
 import jwt from "jsonwebtoken";
 import { app } from "../../main.js";
 import { prisma, isDbAvailable } from "../../lib/prisma.js";
+import { ensureTestUser } from '../../../tests/jwt-test-helper.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 function bearer(role: string, sub?: string) {
   const s = sub || ('test-' + role.toLowerCase());
-  const token = jwt.sign({ sub: s, email: `${s}@test.local`, role, tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' });
+  const token = jwt.sign({ sub: s, email: `${s}@test.local`, role, tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' });
   return `Bearer ${token}`;
 }
 const op = (sub?: string) => bearer('Operator', sub);
@@ -149,7 +150,7 @@ describe('remediation routes — approve auth/SoD + result attestation', () => {
       expect(viewer.status).toBe(403);
 
       // Spoofed identity: JWT says alice, body claims mallory → 409, no approval recorded
-      const aliceSub = 'alice-spoof-' + uid();
+      const aliceSub = await ensureTestUser('alice-spoof-' + uid(), 'Operator');
       const spoof = await request(app).post(`/api/v1/remediations/${taskId}/approve`).set('Authorization', op(aliceSub)).send({ approverId: 'mallory' });
       expect(spoof.status).toBe(409);
 
@@ -173,8 +174,8 @@ describe('remediation routes — approve auth/SoD + result attestation', () => {
     const { tenant, dev } = await createDevice('rt-kev-' + uid());
     const { vuln, finding } = await createVulnFinding(dev.id, (tenant as any).id, 'K', { kev: true, risk: 95 });
     const ens = await ensureKevPolicy();
-    const aliceSub = 'alice-rt-' + uid();
-    const bobSub = 'bob-rt-' + uid();
+    const aliceSub = await ensureTestUser('alice-rt-' + uid(), 'Operator');
+    const bobSub = await ensureTestUser('bob-rt-' + uid(), 'Operator');
     try {
       const c = await request(app).post('/api/v1/remediations').set('Authorization', op()).send({
         deviceId: dev.id, findingId: finding.id, action: 'pkg_update', params: { pkg: 'openssl', targetVersion: '3.0.14' },
@@ -213,8 +214,11 @@ describe('remediation routes — approve auth/SoD + result attestation', () => {
       // merge loop must converge to [alice, bob] + scheduled every time —
       // the old blind write dropped one vote (quorum stuck at 1/2).
       for (let round = 0; round < 3; round++) {
-        const aliceSub = `alice-race-${uid()}`;
-        const bobSub = `bob-race-${uid()}`;
+        // P1 Task 3: the concurrent approvers must be real Users (authRequired
+        // reloads the subject to compare its session version before the
+        // approval is recorded under that sub).
+        const aliceSub = await ensureTestUser(`alice-race-${uid()}`, 'Operator');
+        const bobSub = await ensureTestUser(`bob-race-${uid()}`, 'Operator');
         const c = await request(app).post('/api/v1/remediations').set('Authorization', op()).send({
           deviceId: dev.id, findingId: finding.id, action: 'pkg_update', params: { pkg: 'openssl', targetVersion: '3.0.14' },
         });

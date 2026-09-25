@@ -15,8 +15,10 @@ const uid = () => Math.random().toString(36).slice(2, 8);
 const TAG = uid();
 const T_B = `t_s3_b_${TAG}`;
 
+// P1 Task 3: one seeded principal PER ROLE (the session check compares the
+// token's role claim against the current row), so the subject follows `role`.
 const tok = (role: string, tenantId: string) =>
-  `Bearer ${jwt.sign({ sub: "s3-" + uid(), email: `s3-${uid()}@test.local`, role, tenantId }, JWT_SECRET, { expiresIn: "1h" })}`;
+  `Bearer ${jwt.sign({ sub: `test-${role.toLowerCase()}`, email: `s3-${uid()}@test.local`, role, tenantId, ver: 1 }, JWT_SECRET, { expiresIn: "1h" })}`;
 
 async function mkDeviceIn(tenantId: string) {
   const dev: any = await prisma.device.create({

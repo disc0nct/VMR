@@ -10,6 +10,8 @@ import { RateLimiterMemory, RateLimiterRedis } from 'rate-limiter-flexible';
 import { issueDeviceCert, serverPublicKeyB64, isRevoked } from '../../lib/pki.js';
 import { enrollmentResultKeyChallenge, issueResultKeyChallenge } from '../../lib/result-proof.js';
 import { authRequired, requireRole } from '../../middleware/auth.js';
+import { resolveSessionUser } from '../../lib/session.js';
+import { isDemoFallbackEnabled, demoUsers } from '../../lib/demo-users.js';
 import { getIpKey } from '../../middleware/rateLimit.js';
 import { markAlive } from '../../lib/liveness.js';
 import { getJwtSecret, getEnrollSecret } from '../../lib/vault.js';
@@ -120,22 +122,12 @@ export async function isTokenRevoked(token: string): Promise<boolean> {
 // PRODUCTION GUARD: known-password fallback accounts must never authenticate in
 // production — a DB outage there is a fail-closed event, not a downgrade to demo users.
 function isFallbackEnabled(): boolean {
-  return process.env.NODE_ENV !== 'production' && process.env.VMR_ALLOW_DEMO_USERS !== 'false';
+  return isDemoFallbackEnabled();
 }
 let _fallbackCache: any[] | null = null;
 function getFallbackUsers(): any[] {
   if (!isFallbackEnabled()) return [];
-  if (_fallbackCache) return _fallbackCache;
-  // Lazily computed once to avoid blocking import; sync hash is startup-only (~5x100ms).
-  // Async variant would require top-level await; this keeps boot simple and test-safe.
-  _fallbackCache = [
-    { id: 'u_admin', email: 'admin@vmr.local', passwordHash: bcrypt.hashSync('Admin123!', 10), role: 'SuperAdmin', tenantId: 't_default' },
-    { id: 'u_analyst', email: 'analyst@vmr.local', passwordHash: bcrypt.hashSync('Analyst123!', 10), role: 'Analyst', tenantId: 't_default' },
-    { id: 'u_operator', email: 'operator@vmr.local', passwordHash: bcrypt.hashSync('Operator123!', 10), role: 'Operator', tenantId: 't_default' },
-    { id: 'u_auditor', email: 'auditor@vmr.local', passwordHash: bcrypt.hashSync('Auditor123!', 10), role: 'Auditor', tenantId: 't_default' },
-    { id: 'u_viewer', email: 'viewer@vmr.local', passwordHash: bcrypt.hashSync('Viewer123!', 10), role: 'Viewer', tenantId: 't_default' },
-  ];
-  return _fallbackCache;
+  return demoUsers();
 }
 
 async function findUserReal(email: string) {
@@ -200,7 +192,11 @@ authRouter.post('/login', async (req, res) => {
       return res.status(401).json({ error: 'Invalid MFA code', code: 'AUTH_REQUIRED', mfaRequired: true });
     }
   }
-  const token = jwt.sign({ sub: user.id, email: user.email, role: user.role, tenantId: user.tenantId }, getJwtSecret(), { expiresIn: '8h' });
+  // P1 Task 3 / BE-005: `ver` binds the token to the user's current session
+  // version. Every authenticated surface reloads the user and requires a
+  // match, so a password/role/enable change (or a delete) revokes this token
+  // immediately rather than leaving it authoritative for the full 8h.
+  const token = jwt.sign({ sub: user.id, email: user.email, role: user.role, tenantId: user.tenantId, ver: Number(user.sessionVersion ?? 1) }, getJwtSecret(), { expiresIn: '8h' });
   // HttpOnly session cookie (the Next.js proxy gate reads it server-side):
   // XSS can no longer steal the session via document.cookie/localStorage
   // alone. Secure only behind TLS (localhost dev stays http). The JSON body
@@ -218,8 +214,13 @@ authRouter.post('/login', async (req, res) => {
 });
 
 authRouter.post('/logout', async (req, res) => {
-  const h = req.headers.authorization;
-  if (h?.startsWith('Bearer ')) await revokeToken(h.slice(7));
+  // P1 Task 3 / BE-005: revoking only a presented Bearer left a cookie-only
+  // session's token live for the rest of its 8h lifetime — clearing the
+  // browser cookie is not revocation. Revoke whichever credential the caller
+  // actually presented (header first, then the session cookie), exactly the
+  // precedence tokenFromRequest uses to authenticate.
+  const presented = mfaTokenFrom(req);
+  if (presented) await revokeToken(presented);
   // Mirror the login cookie attributes (Secure included): a bare
   // clearCookie({path}) can leave the Secure/HttpOnly cookie retained.
   // maxAge is omitted (express deprecates it on clearCookie; expiry in the
@@ -263,6 +264,11 @@ async function mfaVerify(req: any, res: any): Promise<any | null> {
     res.status(503).json({ error: 'Token revocation check unavailable — retry shortly', code: 'AUTH_REVOCATION_UNAVAILABLE' });
     return null;
   }
+  // P1 Task 3 / BE-005: the same current-state check authRequired applies. MFA
+  // setup/enable/disable are identity mutations, so a token minted before a
+  // demote/disable/delete must not be able to change MFA state either.
+  const session = await resolveSessionUser(p);
+  if (!session.ok) { res.status(session.status).json({ error: session.error, code: session.code }); return null; }
   return p;
 }
 authRouter.post('/mfa/setup', async (req, res, next) => {
@@ -315,7 +321,11 @@ authRouter.get('/me', async (req, res) => {
       return res.status(503).json({ error: 'Token revocation check unavailable — retry shortly', code: 'AUTH_REVOCATION_UNAVAILABLE' });
     }
     const p: any = jwt.verify(token, getJwtSecret(), { algorithms: ['HS256'] });
-    res.json({ id: p.sub, email: p.email, role: p.role, tenantId: p.tenantId });
+    // Same current-state check as authRequired, and the response is rendered
+    // from the CURRENT user row so a demotion is visible immediately.
+    const session = await resolveSessionUser(p);
+    if (!session.ok) return res.status(session.status).json({ error: session.error, code: session.code });
+    res.json({ id: session.user.id, email: session.user.email, role: session.user.role, tenantId: session.user.tenantId });
   } catch { res.status(401).json({ error: 'Invalid token', code: 'AUTH_REQUIRED' }); }
 });
 
@@ -458,7 +468,7 @@ authRouter.post('/enroll', enrollIpGuard, enrollDevice);
 // The old GET /enroll?token= put a bearer-equivalent token (replayable for
 // 15 min to enroll rogue devices) into access logs, proxy logs and shell
 // history. No in-repo consumer used it. Browser/proxy caching refused too.
-authRouter.post('/enroll/validate', async (req, res) => {
+const enrollValidate = async (req: any, res: any) => {
   const token = (req.body as any)?.token;
   if (typeof token !== 'string' || !token) return res.status(400).json({ error: 'token required in request body' });
   res.setHeader('Cache-Control', 'no-store');
@@ -467,10 +477,26 @@ authRouter.post('/enroll/validate', async (req, res) => {
     const payload: any = jwt.verify(token, getEnrollSecret(), { algorithms: ['HS256'] });
     res.json({ valid: true, tenantId: payload.tenantId, expiresAt: new Date(payload.exp * 1000).toISOString() });
   } catch { res.status(401).json({ valid: false, error: 'Invalid or expired' }); }
-});
+};
+authRouter.post('/enroll/validate', enrollValidate);
 
-// Support POST /api/v1/enroll directly (when mounted at /api/v1/enroll) — wazuh-like one-liner
-authRouter.post('/', enrollIpGuard, enrollDevice);
+// P1 Task 3 / BE-006 — enrollment-only alias router.
+//
+// `/api/v1/enroll` used to mount the ENTIRE authRouter behind a device
+// `agentPath` classification, so the alias served login, logout, /me,
+// enroll-token, verify-cert and all three MFA mutations with NO user auth (and
+// with read-only tokens accepted for the MFA writes). This router carries the
+// three enrollment endpoints and NOTHING else: the same handler functions as
+// the /api/v1/auth mount, so CSR validation, tenant resolution, cert issuance,
+// result-key challenges and the enroll IP limiter cannot drift apart.
+//
+// The relative paths match the /api/v1/auth mount on purpose — the agent
+// enrolls against POST /api/v1/enroll, and POST /api/v1/enroll/enroll plus
+// /api/v1/enroll/enroll/validate stay byte-compatible with the old alias.
+export const enrollRouter = Router();
+enrollRouter.post('/', enrollIpGuard, enrollDevice);
+enrollRouter.post('/enroll', enrollIpGuard, enrollDevice);
+enrollRouter.post('/enroll/validate', enrollValidate);
 
 // Verify a device cert: fingerprint format + stored fingerprint match + expiry + CRL.
 // Intent: JWT-gated device-health probe (global gate enforces a valid write-role

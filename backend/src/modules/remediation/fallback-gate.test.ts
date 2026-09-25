@@ -25,7 +25,7 @@ import { isOfflineFallbackAllowedByConfig, checkOfflineFallbackAllowed } from ".
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 const uid = () => Math.random().toString(36).slice(2, 8);
 const opFor = (tenantId: string) =>
-  `Bearer ${jwt.sign({ sub: 'test-fb-op-' + uid(), email: 'fbop@test.local', role: 'Operator', tenantId }, JWT_SECRET, { expiresIn: '1h' })}`;
+  `Bearer ${jwt.sign({ sub: 'test-fb-op', email: 'fbop@test.local', role: 'Operator', tenantId , ver: 1 }, JWT_SECRET, { expiresIn: '1h' })}`;
 
 const BUNDLE_SHA = 'a'.repeat(64);
 // Pinned test origin: offlineBundleParamsError pins to configuredPublicUrl()

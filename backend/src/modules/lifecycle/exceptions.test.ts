@@ -8,7 +8,7 @@ import { checkOverdue } from '../../worker/slaChecker.js';
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 
 function bearer(role: string) {
-  const token = jwt.sign({ sub: 'test-' + role.toLowerCase(), email: `${role.toLowerCase()}@test.local`, role, tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' });
+  const token = jwt.sign({ sub: 'test-' + role.toLowerCase(), email: `${role.toLowerCase()}@test.local`, role, tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' });
   return `Bearer ${token}`;
 }
 // Quorum identities: bearer('Operator') -> sub 'test-operator', bearer('TenantAdmin') ->
@@ -259,8 +259,8 @@ describe('EOL exceptions — quorum & lifecycle', () => {
     await ensureForeignDevice();
 
     // Creator + approver in the foreign tenant
-    const foreignOperator = jwt.sign({ sub: 'test-foreign-operator', email: 'foreign-operator@test.local', role: 'Operator', tenantId: 'tenant_eol_exc_t6_foreign' }, JWT_SECRET, { expiresIn: '1h' });
-    const foreignTenantAdmin = jwt.sign({ sub: 'test-foreign-tenantadmin', email: 'foreign-tenantadmin@test.local', role: 'TenantAdmin', tenantId: 'tenant_eol_exc_t6_foreign' }, JWT_SECRET, { expiresIn: '1h' });
+    const foreignOperator = jwt.sign({ sub: 'test-foreign-operator', email: 'foreign-operator@test.local', role: 'Operator', tenantId: 'tenant_eol_exc_t6_foreign' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' });
+    const foreignTenantAdmin = jwt.sign({ sub: 'test-foreign-tenantadmin', email: 'foreign-tenantadmin@test.local', role: 'TenantAdmin', tenantId: 'tenant_eol_exc_t6_foreign' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' });
     // The routes resolve the request tenant via currentTenantId (JWT claim,
     // default-tenant fallback), so the foreign fixture tenant is minted with
     // its own name for the create/approve calls.
