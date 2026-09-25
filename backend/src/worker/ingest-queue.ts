@@ -293,12 +293,17 @@ async function processOneJob(job: IngestJobRecord): Promise<void> {
     // Null = unknown device (deleted mid-flight): a failure for retry/dead
     // accounting, never a silent success.
     if (result == null) throw new Error('device not found: ' + String(job.deviceId));
+    // Journal BEFORE mutating the record. The journal is what replay recovery
+    // trusts (see the terminal-event scan in recoverIngestState), so publishing
+    // the state first leaves a window where the record says 'dead' and the
+    // durable trail has no 'dead' event at all. A crash there loses the
+    // dead-letter permanently and the job can never be accounted for.
+    await appendJournalAsync({ event: 'done', jobId: job.jobId, deviceId: job.deviceId });
     try {
       await fsp.unlink(jobPath(job.jobId));
     } catch {
       // Already removed, nothing to do.
     }
-    await appendJournalAsync({ event: 'done', jobId: job.jobId, deviceId: job.deviceId });
   } catch (err) {
     const attempts = (job.attempts || 0) + 1;
     const message = String((err as any)?.message || err).slice(0, 300);
@@ -306,8 +311,9 @@ async function processOneJob(job: IngestJobRecord): Promise<void> {
       job.attempts = attempts;
       job.status = 'dead';
       job.lastError = message;
-      await writeJobFileAsync(job);
+      // Journal first, then publish the state (see above).
       await appendJournalAsync({ event: 'dead', jobId: job.jobId, deviceId: job.deviceId, attempts, error: message });
+      await writeJobFileAsync(job);
       logger.warn({ jobId: job.jobId, deviceId: job.deviceId, attempts, error: message }, 'Ingest job dead-lettered');
     } else {
       const delay = Math.min(30000, retryBaseMs() * 2 ** (attempts - 1));
@@ -315,8 +321,9 @@ async function processOneJob(job: IngestJobRecord): Promise<void> {
       job.status = 'pending';
       job.nextRunAt = Date.now() + delay;
       job.lastError = message;
-      await writeJobFileAsync(job);
+      // Journal first, then publish the state (see above).
       await appendJournalAsync({ event: 'failed', jobId: job.jobId, deviceId: job.deviceId, attempts, nextRunAt: job.nextRunAt, error: message });
+      await writeJobFileAsync(job);
       logger.warn({ jobId: job.jobId, deviceId: job.deviceId, attempts, nextRunAt: job.nextRunAt }, 'Ingest job failed, retry scheduled');
     }
   }
@@ -413,12 +420,31 @@ export function isIngestWorkerRunning(): boolean {
 // their payload file (file gone = done); dead jobs keep status dead.
 export async function waitForIngestJob(jobId: string, timeoutMs = 30000, pollStepMs = 50): Promise<'done' | 'dead'> {
   const start = Date.now();
+  let observed = false;
   for (;;) {
     const job = readJobFile(jobId);
-    if (!job) return 'done';
-    if (job.status === 'dead') return 'dead';
-    if (job.status === 'done') return 'done';
-    if (Date.now() - start > timeoutMs) throw new Error('timed out waiting for ingest job ' + jobId);
+    if (job) {
+      observed = true;
+      if (job.status === 'dead') return 'dead';
+      if (job.status === 'done') return 'done';
+    } else if (observed && !fs.existsSync(jobPath(jobId))) {
+      // The record was readable and has since been REMOVED. Completion deletes
+      // the payload file (see finalizeIngestJob), so absence *after* observation
+      // is a genuine completion signal and must keep working.
+      return 'done';
+    }
+    // Otherwise the record is absent-or-unreadable and was NEVER observed as
+    // terminal. readJobFile returns null both for "not written yet" and for a
+    // transient partial read (writeJobFileAsync truncates before writing), and
+    // collapsing those to 'done' reported a still-pending job as finished. That
+    // is what made "dead-letters a poison job after max attempts" fail
+    // intermittently with `expected 'done' to be 'dead'`: the first poll landed
+    // before the record existed. Only an OBSERVED record's own status, or its
+    // observed-then-deleted absence, may decide the outcome. Everything else
+    // keeps polling and then throws rather than inventing a result.
+    if (Date.now() - start > timeoutMs) {
+      throw new Error('timed out waiting for ingest job ' + jobId + (observed ? '' : ' (record never became readable)'));
+    }
     await new Promise((r) => setTimeout(r, pollStepMs));
   }
 }
