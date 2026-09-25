@@ -2056,7 +2056,7 @@ Historical Task 6 `PASS` rows and earlier allocator values are superseded for cu
 
 ### Task 11 verification
 
-The current Task 11 validation, including this documentation-only review fix, was run from the worktree root against the seven permitted audit documents. The current fix changes four of those seven documents; the results below are the exact captured results, and line-ending normalization warnings from Git are not whitespace errors.
+The current Task 11 validation, including this documentation-only review fix, was run from the worktree root against the seven permitted audit documents. The final synchronization commit changes three of those seven documents (canonical ledger, frontend, and workers); the results below are the exact captured results, and line-ending normalization warnings from Git are not whitespace errors.
 
 | Check | Command | Exact result |
 | --- | --- | --- |
