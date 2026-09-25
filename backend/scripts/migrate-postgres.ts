@@ -157,7 +157,9 @@ export async function orderedMigrationFiles(dir: string): Promise<MigrationFile[
     } catch (error) {
       throw discoveryError(`unable to read ${path}`);
     }
-    if (!sql.trim()) throw discoveryError(`migration ${entry.name} is empty`);
+    if (splitSqlStatements(sql).length === 0) {
+      throw discoveryError(`migration ${entry.name} contains no executable SQL statements`);
+    }
     files.push({ name: entry.name, path, sql, checksum: sha256(sql) });
   }
   return files;
@@ -231,7 +233,84 @@ function isHistoryObject(row: { schema_name: string; object_name: string; object
 }
 
 function stripSqlComments(sql: string): string {
-  return sql.split(/\r?\n/).filter((line) => !/^\s*--/.test(line)).join("\n").trim();
+  let output = "";
+  let quote: "'" | '"' | null = null;
+  let lineComment = false;
+  let blockComment = false;
+  let dollarTag: string | null = null;
+
+  for (let index = 0; index < sql.length; index += 1) {
+    const char = sql[index];
+    const next = sql[index + 1];
+    if (lineComment) {
+      if (char === "\n") {
+        lineComment = false;
+        output += char;
+      }
+      continue;
+    }
+    if (blockComment) {
+      if (char === "*" && next === "/") {
+        blockComment = false;
+        index += 1;
+      } else if (char === "\n") {
+        output += char;
+      }
+      continue;
+    }
+    if (dollarTag) {
+      if (sql.startsWith(dollarTag, index)) {
+        output += dollarTag;
+        index += dollarTag.length - 1;
+        dollarTag = null;
+      } else {
+        output += char;
+      }
+      continue;
+    }
+    if (quote) {
+      output += char;
+      if (char === "\\" && quote === "'" && next !== undefined) {
+        output += next;
+        index += 1;
+      } else if (char === quote) {
+        if (next === quote) {
+          output += next;
+          index += 1;
+        } else {
+          quote = null;
+        }
+      }
+      continue;
+    }
+    if (char === "-" && next === "-") {
+      lineComment = true;
+      index += 1;
+      continue;
+    }
+    if (char === "/" && next === "*") {
+      blockComment = true;
+      output += " ";
+      index += 1;
+      continue;
+    }
+    if (char === "'" || char === '"') {
+      quote = char;
+      output += char;
+      continue;
+    }
+    if (char === "$") {
+      const match = sql.slice(index).match(/^\$[A-Za-z_][A-Za-z0-9_]*\$|^\$\$/);
+      if (match) {
+        dollarTag = match[0];
+        output += dollarTag;
+        index += dollarTag.length - 1;
+        continue;
+      }
+    }
+    output += char;
+  }
+  return output.trim();
 }
 
 export function splitSqlStatements(sql: string): string[] {
@@ -294,20 +373,45 @@ export function splitSqlStatements(sql: string): string[] {
       }
     }
     if (char === ";") {
-      const statement = stripSqlComments(sql.slice(start, index));
-      if (statement) statements.push(statement);
+      const statement = sql.slice(start, index).trim();
+      if (statement && stripSqlComments(statement)) statements.push(statement);
       start = index + 1;
     }
   }
-  const tail = stripSqlComments(sql.slice(start));
-  if (tail) statements.push(tail);
+  const tail = sql.slice(start).trim();
+  if (tail && stripSqlComments(tail)) statements.push(tail);
   return statements;
 }
 
+const POSTGRES_CONNECTION_ERROR_CODES = new Set([
+  "P1000",
+  "P1001",
+  "P1002",
+  "ECONNREFUSED",
+  "ECONNRESET",
+  "ECONNABORTED",
+  "EHOSTUNREACH",
+  "EHOSTDOWN",
+  "ENETUNREACH",
+  "ENETDOWN",
+  "ENETRESET",
+  "EADDRNOTAVAIL",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EAI_FAIL",
+  "ETIMEDOUT",
+  "EPIPE",
+  "EPROTO",
+  "57014",
+  "57P01",
+]);
+
 function isConnectionFailure(error: unknown): boolean {
   const candidate = error as { code?: unknown; message?: unknown; name?: unknown } | undefined;
-  const text = `${String(candidate?.code || "")} ${String(candidate?.message || "")} ${String(candidate?.name || "")}`.toLowerCase();
-  return /p1001|p1002|p1000|econnrefused|econnreset|etimedout|epipe|connection terminated|connection closed|terminating connection|connection timeout|query timeout|0800[0-9]|080[0-9]{2}|57p01/.test(text);
+  const code = String(candidate?.code || "").trim().toUpperCase();
+  if (POSTGRES_CONNECTION_ERROR_CODES.has(code) || /^08\d{3}$/.test(code)) return true;
+  const text = `${code} ${String(candidate?.message || "")} ${String(candidate?.name || "")}`.toLowerCase();
+  return /p100[0-2]|econnrefused|econnreset|econnaborted|ehostunreach|ehostdown|enetunreach|enetdown|enetreset|eaddrnotavail|enotfound|eai_again|eai_fail|etimedout|epipe|eproto|57014|57p01|connection terminated|connection closed|terminating connection|connection timeout|query timeout/.test(text);
 }
 
 function migrationCodeForError(error: unknown): MigrationErrorCode {

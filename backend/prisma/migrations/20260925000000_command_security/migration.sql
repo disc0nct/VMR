@@ -84,4 +84,3 @@ CREATE INDEX "CommandResultReceipt_taskId_deviceId_receivedAt_idx" ON "CommandRe
 
 -- CreateIndex
 CREATE INDEX "CommandResultReceipt_resultKind_receivedAt_idx" ON "CommandResultReceipt"("resultKind", "receivedAt");
-

@@ -34,6 +34,57 @@ function sha256(text: string): string {
   return createHash("sha256").update(text).digest("hex");
 }
 
+function canonicalJson(value: unknown): string {
+  if (value === null) return "null";
+  if (typeof value === "string") return JSON.stringify(value);
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) throw new Error("canonical JSON rejects non-finite numbers");
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (!value || typeof value !== "object") throw new Error(`canonical JSON rejects ${typeof value}`);
+  const object = value as Record<string, unknown>;
+  return `{${Object.keys(object).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson(object[key])}`).join(",")}}`;
+}
+
+function unsignedEnvelope(envelope: Record<string, unknown>): Record<string, unknown> {
+  const unsigned = { ...envelope };
+  delete unsigned.payloadHash;
+  delete unsigned.signature;
+  return unsigned;
+}
+
+function canonicalPayloadHash(envelope: Record<string, unknown>): string {
+  return sha256(canonicalJson(unsignedEnvelope(envelope)));
+}
+
+function canonicalSignedEnvelopeJson(envelope: Record<string, unknown>, signature: string): string {
+  return canonicalJson({ ...unsignedEnvelope(envelope), payloadHash: canonicalPayloadHash(envelope), signature });
+}
+
+function extractModelBlock(schema: string, model: string): string {
+  const marker = `model ${model} {`;
+  const start = schema.indexOf(marker);
+  if (start < 0) throw new Error(`missing Prisma model ${model}`);
+  const open = schema.indexOf("{", start);
+  let depth = 0;
+  for (let index = open; index < schema.length; index += 1) {
+    if (schema[index] === "{") depth += 1;
+    if (schema[index] === "}") depth -= 1;
+    if (depth === 0) return schema.slice(start, index + 1);
+  }
+  throw new Error(`unterminated Prisma model ${model}`);
+}
+
+function normalizePrismaContract(schema: string, model: string): string {
+  return extractModelBlock(schema, model)
+    .replace(/\/\/.*$/gm, "")
+    .replace(/\s+/g, " ")
+    .replace(/\s*([{}()[\],])\s*/g, "$1")
+    .trim();
+}
+
 async function runSqliteMigrations(root: string): Promise<{ db: PrismaClient; url: string }> {
   const dbPath = join(root, "foundation.db").replaceAll("\\", "/");
   const url = `file:${dbPath}`;
@@ -113,6 +164,14 @@ describe("P0 provider foundation", () => {
     expect(postgres).toMatch(/resultKeys\s+DeviceResultKey\[\]/);
     expect(sqlite).not.toMatch(/resultPrivateKey\s+String/);
     expect(postgres).not.toMatch(/resultPrivateKey\s+String/);
+  });
+
+  it("matches normalized F0 model, field, relation, default, and index contracts across providers", async () => {
+    const sqlite = await read("prisma/schema.sqlite.prisma");
+    const postgres = await read("prisma/schema.prisma");
+    for (const model of ["DeviceResultKey", "CommandNonce", "CommandResultReceipt"]) {
+      expect(normalizePrismaContract(postgres, model)).toBe(normalizePrismaContract(sqlite, model));
+    }
   });
 
   it("has an ordered PostgreSQL baseline before the security migration and preserves history", async () => {
@@ -216,7 +275,7 @@ describe("P0 provider foundation", () => {
     expect(persistedFirst?.nonceHash).toBe(first.nonceHash);
     expect(JSON.stringify(persistedFirst)).not.toContain(first.nonce);
 
-    const envelope = {
+    const envelopeBody = {
       version: 1 as const,
       taskId,
       deviceId,
@@ -228,8 +287,12 @@ describe("P0 provider foundation", () => {
       issuedAt: now.toISOString(),
       expiresAt: new Date(now.getTime() + 300_000).toISOString(),
       artifacts: [],
-      payloadHash: "a".repeat(64),
     };
+    const payloadHash = canonicalPayloadHash(envelopeBody);
+    const envelope = { ...envelopeBody, payloadHash };
+    const signature = "ed25519:fixture-signature";
+    const canonicalEnvelopeJson = canonicalSignedEnvelopeJson(envelope, signature);
+    const envelopeHash = sha256(canonicalEnvelopeJson);
     const committed = await commitSignedEnvelope({
       taskId,
       deviceId,
@@ -238,12 +301,14 @@ describe("P0 provider foundation", () => {
       nonce: first.nonce,
       claimToken: first.claimToken,
       envelope,
-      envelopeHash: envelope.payloadHash,
-      signature: "ed25519:fixture-signature",
+      envelopeHash,
+      signature,
     }, { db: foundationDb!, now });
     expect(committed.state).toBe("ready");
-    expect(committed.envelopeHash).toBe(envelope.payloadHash);
-    expect(JSON.parse(committed.envelopeJson).signature).toBe("ed25519:fixture-signature");
+    expect(committed.envelopeHash).toBe(envelopeHash);
+    expect(committed.envelopeJson).toBe(canonicalEnvelopeJson);
+    expect(committed.envelopeHash).toBe(sha256(committed.envelopeJson));
+    expect(JSON.parse(committed.envelopeJson).signature).toBe(signature);
     expect((await foundationDb!.remediationTask.findUnique({ where: { id: taskId } }))?.status).toBe("dispatched");
 
     await expect((acceptCommandResult as any)({
@@ -283,6 +348,82 @@ describe("P0 provider foundation", () => {
     await foundationDb!.tenant.deleteMany({ where: { id: tenantId } });
   });
 
+  it("rejects altered envelope fields and mismatched persisted copies before task claim", async () => {
+    await ensureFoundationDb();
+    const suffix = randomUUID().replaceAll("-", "");
+    const tenantId = `p0-canonical-tenant-${suffix}`;
+    const deviceId = `p0-canonical-device-${suffix}`;
+    const taskId = `p0-canonical-task-${suffix}`;
+    const now = new Date("2026-09-25T06:00:00.000Z");
+    await foundationDb!.tenant.create({ data: { id: tenantId, name: tenantId } });
+    await foundationDb!.device.create({ data: { id: deviceId, tenantId, hostname: "p0-canonical-host", os: "Linux", osVersion: "1", arch: "amd64" } });
+    await foundationDb!.remediationTask.create({
+      data: { id: taskId, tenantId, deviceId, action: "pkg_update", paramsJson: "{}", payloadHash: "9".repeat(64), status: "scheduled" },
+    });
+
+    try {
+      const reservation = await beginCommandAttempt({ taskId, deviceId, tenantId, action: "pkg_update", now }, { db: foundationDb! });
+      const signature = "ed25519:canonical-fixture";
+      const envelope: Record<string, unknown> = {
+        version: 1,
+        taskId,
+        deviceId,
+        tenantId,
+        action: "pkg_update",
+        params: { pkg: "trusted-package" },
+        dryRun: false,
+        nonce: reservation.nonce,
+        issuedAt: now.toISOString(),
+        expiresAt: new Date(now.getTime() + 300_000).toISOString(),
+        artifacts: [{ kind: "package", sha256: "a".repeat(64) }],
+        payloadHash: "9".repeat(64),
+      };
+      const payloadHash = canonicalPayloadHash(envelope);
+      const validEnvelope: Record<string, unknown> = { ...envelope, payloadHash };
+      const canonicalEnvelopeJson = canonicalSignedEnvelopeJson(validEnvelope, signature);
+      const envelopeHash = sha256(canonicalEnvelopeJson);
+      const commitInput = {
+        taskId,
+        deviceId,
+        tenantId,
+        action: "pkg_update",
+        nonce: reservation.nonce,
+        claimToken: reservation.claimToken,
+        envelopeHash,
+        signature,
+      };
+
+      const mutatedEnvelope = structuredClone(validEnvelope);
+      (mutatedEnvelope.params as { pkg: string }).pkg = "attacker-package";
+      await expect(commitSignedEnvelope({
+        ...commitInput,
+        envelope: mutatedEnvelope,
+      }, { db: foundationDb!, now })).rejects.toMatchObject({
+        code: "COMMAND_INPUT_INVALID",
+        message: "envelopeHash does not match sha256(canonical envelope bytes)",
+      });
+
+      const alteredCopy = JSON.parse(canonicalEnvelopeJson);
+      alteredCopy.params.pkg = "attacker-package";
+      await expect(commitSignedEnvelope({
+        ...commitInput,
+        envelope: validEnvelope,
+        envelopeJson: canonicalJson(alteredCopy),
+      }, { db: foundationDb!, now })).rejects.toMatchObject({
+        code: "COMMAND_INPUT_INVALID",
+        message: "envelopeJson must equal canonical envelope bytes",
+      });
+
+      expect((await foundationDb!.commandNonce.findUnique({ where: { id: reservation.id } }))?.state).toBe("reserved");
+      expect((await foundationDb!.remediationTask.findUnique({ where: { id: taskId } }))?.status).toBe("scheduled");
+    } finally {
+      await foundationDb!.commandNonce.deleteMany({ where: { taskId } });
+      await foundationDb!.remediationTask.deleteMany({ where: { id: taskId } });
+      await foundationDb!.device.deleteMany({ where: { id: deviceId } });
+      await foundationDb!.tenant.deleteMany({ where: { id: tenantId } });
+    }
+  });
+
   it("rolls back a failed signed-envelope commit without claiming the task", async () => {
     await ensureFoundationDb();
     const suffix = randomUUID().replaceAll("-", "");
@@ -306,7 +447,7 @@ describe("P0 provider foundation", () => {
     });
     const now = new Date("2026-09-25T02:00:00.000Z");
     const reservation = await beginCommandAttempt({ taskId, deviceId, tenantId, action: "pkg_update", now }, { db: foundationDb! });
-    const envelope = {
+    const envelopeBody = {
       version: 1 as const,
       taskId,
       deviceId,
@@ -318,9 +459,11 @@ describe("P0 provider foundation", () => {
       issuedAt: now.toISOString(),
       expiresAt: new Date(now.getTime() + 300_000).toISOString(),
       artifacts: [],
-      payloadHash: "3".repeat(64),
-      signature: "ed25519:rollback-fixture",
     };
+    const payloadHash = canonicalPayloadHash(envelopeBody);
+    const signature = "ed25519:rollback-fixture";
+    const envelope = { ...envelopeBody, payloadHash, signature };
+    const envelopeHash = sha256(canonicalSignedEnvelopeJson(envelope, signature));
     await expect(commitSignedEnvelope({
       taskId,
       deviceId,
@@ -329,7 +472,7 @@ describe("P0 provider foundation", () => {
       nonce: reservation.nonce,
       claimToken: "wrong-claim-token",
       envelope,
-      envelopeHash: envelope.payloadHash,
+      envelopeHash,
     }, { db: foundationDb!, now })).rejects.toMatchObject({ code: "COMMAND_RESERVATION_INVALID" });
     expect((await foundationDb!.remediationTask.findUnique({ where: { id: taskId } }))?.status).toBe("scheduled");
     expect((await foundationDb!.commandNonce.findUnique({ where: { id: reservation.id } }))?.state).toBe("reserved");
@@ -401,7 +544,8 @@ describe("P0 provider foundation", () => {
     expect(await foundationDb!.commandNonce.count({ where: { taskId } })).toBe(0);
 
     const reservation = await beginCommandAttempt({ taskId, deviceId, tenantId, action: "pkg_update", now }, { db: foundationDb! });
-    const wrongDryRunEnvelope = {
+    const identitySignature = "ed25519:identity-fixture";
+    const wrongDryRunBody = {
       version: 1 as const,
       taskId,
       deviceId,
@@ -413,8 +557,10 @@ describe("P0 provider foundation", () => {
       issuedAt: now.toISOString(),
       expiresAt: new Date(now.getTime() + 300_000).toISOString(),
       artifacts: [],
-      payloadHash: "5".repeat(64),
     };
+    const wrongDryRunPayloadHash = canonicalPayloadHash(wrongDryRunBody);
+    const wrongDryRunEnvelope = { ...wrongDryRunBody, payloadHash: wrongDryRunPayloadHash };
+    const wrongDryRunEnvelopeHash = sha256(canonicalSignedEnvelopeJson(wrongDryRunEnvelope, identitySignature));
     await expect(commitSignedEnvelope({
       taskId,
       deviceId,
@@ -423,8 +569,8 @@ describe("P0 provider foundation", () => {
       nonce: reservation.nonce,
       claimToken: reservation.claimToken,
       envelope: wrongDryRunEnvelope,
-      envelopeHash: wrongDryRunEnvelope.payloadHash,
-      signature: "ed25519:identity-fixture",
+      envelopeHash: wrongDryRunEnvelopeHash,
+      signature: identitySignature,
     }, { db: foundationDb!, now })).rejects.toMatchObject({ code: "COMMAND_TASK_IDENTITY" });
     for (const mismatch of [
       { deviceId: otherDeviceId },
@@ -432,14 +578,18 @@ describe("P0 provider foundation", () => {
       { action: "software_remove" },
     ]) {
       const commitIdentity = { deviceId, tenantId, action: "pkg_update", ...mismatch };
+      const mismatchBody = { ...wrongDryRunBody, dryRun: false, ...commitIdentity };
+      const mismatchPayloadHash = canonicalPayloadHash(mismatchBody);
+      const mismatchEnvelope = { ...mismatchBody, payloadHash: mismatchPayloadHash };
+      const mismatchEnvelopeHash = sha256(canonicalSignedEnvelopeJson(mismatchEnvelope, identitySignature));
       await expect(commitSignedEnvelope({
         taskId,
         ...commitIdentity,
         nonce: reservation.nonce,
         claimToken: reservation.claimToken,
-        envelope: { ...wrongDryRunEnvelope, dryRun: false, ...commitIdentity },
-        envelopeHash: wrongDryRunEnvelope.payloadHash,
-        signature: "ed25519:identity-fixture",
+        envelope: mismatchEnvelope,
+        envelopeHash: mismatchEnvelopeHash,
+        signature: identitySignature,
       }, { db: foundationDb!, now })).rejects.toMatchObject({ code: "COMMAND_TASK_IDENTITY" });
     }
     const reservedAfterMismatch = await foundationDb!.commandNonce.findUnique({ where: { id: reservation.id } });

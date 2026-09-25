@@ -92,4 +92,3 @@ CREATE INDEX "CommandResultReceipt_resultKind_receivedAt_idx" ON "CommandResultR
 
 -- AddForeignKey
 ALTER TABLE "DeviceResultKey" ADD CONSTRAINT "DeviceResultKey_deviceId_fkey" FOREIGN KEY ("deviceId") REFERENCES "Device"("id") ON DELETE CASCADE ON UPDATE CASCADE;
-

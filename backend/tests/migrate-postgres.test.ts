@@ -19,6 +19,18 @@ function checksum(text: string): string {
 
 type QueryRows = Record<string, unknown>;
 
+const POSTGRES_CONNECTION_FAILURE_CODES = [
+  "P1001",
+  "P1002",
+  "ECONNRESET",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "ECONNABORTED",
+  "57014",
+] as const;
+
 class StatefulFakeSession {
   readonly sessionId = "fake-session-1";
   readonly events: Array<{ kind: string; sql?: string; sessionId: string }> = [];
@@ -27,13 +39,16 @@ class StatefulFakeSession {
   failOn = "";
   failConnectionOn = "";
   connectionCode = "P1001";
+  connectionMessage = "fake database failure";
+  connectFailureCode = "";
   connected = false;
   ended = false;
   private transaction: { history: Map<string, string> } | null = null;
 
   async connect(): Promise<void> {
-    this.connected = true;
     this.events.push({ kind: "connect", sessionId: this.sessionId });
+    if (this.connectFailureCode) throw Object.assign(new Error(this.connectionMessage), { code: this.connectFailureCode });
+    this.connected = true;
   }
 
   async end(): Promise<void> {
@@ -64,7 +79,7 @@ class StatefulFakeSession {
       return { rows: [] };
     }
     if (this.failConnectionOn && normalized.includes(this.failConnectionOn)) {
-      throw Object.assign(new Error("fake connection terminated"), { code: this.connectionCode });
+      throw Object.assign(new Error(this.connectionMessage), { code: this.connectionCode });
     }
     if (this.failOn && normalized.includes(this.failOn)) {
       throw new Error(`fake SQL failure: ${this.failOn}`);
@@ -127,6 +142,31 @@ describe("P0 PostgreSQL migration history", () => {
     }
   });
 
+  it.each([
+    ["comment-only", "-- no executable statement\n/* still no statement */\n"],
+    ["semicolon-only", ";;\n; \n"],
+  ])("rejects a %s migration before connecting or inserting history", async (_label, sql) => {
+    const root = await mkdtemp(join(tmpdir(), "vmr-p0-noop-migration-"));
+    const migrationName = "20260924000000_baseline";
+    const migrationDir = join(root, migrationName);
+    try {
+      await mkdir(migrationDir, { recursive: true });
+      await writeFile(join(migrationDir, "migration.sql"), sql, "utf8");
+      const client = new StatefulFakeSession();
+      await expect(migratePostgres({
+        databaseUrl: "postgresql://fixture/vmr",
+        dir: root,
+        baseline: join(migrationDir, "migration.sql"),
+        client: client as any,
+      })).rejects.toMatchObject({ code: "MIGRATION_DISCOVERY_INVALID" });
+      expect(client.connected).toBe(false);
+      expect(client.history.size).toBe(0);
+      expect(client.events.some((event) => event.sql?.includes("INSERT INTO \"vmr_schema_migrations\""))).toBe(false);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("keeps lock, transactions, and unlock on one pinned session and commits history state", async () => {
     const client = new StatefulFakeSession();
     const result = await migratePostgres(options(client));
@@ -183,12 +223,20 @@ describe("P0 PostgreSQL migration history", () => {
     ]);
   });
 
-  it.each(["P1001", "P1002", "ECONNRESET"])("classifies %s connection loss during file execution as MIGRATION_BLOCKED", async (connectionCode) => {
+  it.each(POSTGRES_CONNECTION_FAILURE_CODES)("classifies %s connection loss during file execution as MIGRATION_BLOCKED", async (connectionCode) => {
     const client = new StatefulFakeSession();
     client.connectionCode = connectionCode;
     client.failConnectionOn = "CommandResultReceipt";
     await expect(migratePostgres(options(client))).rejects.toMatchObject({ code: "MIGRATION_BLOCKED" });
     expect([...client.history.keys()]).toEqual(["20260924000000_baseline"]);
+  });
+
+  it.each(POSTGRES_CONNECTION_FAILURE_CODES)("classifies %s connection-establishment failure as MIGRATION_BLOCKED", async (connectionCode) => {
+    const client = new StatefulFakeSession();
+    client.connectFailureCode = connectionCode;
+    await expect(migratePostgres(options(client))).rejects.toMatchObject({ code: "MIGRATION_BLOCKED" });
+    expect(client.history.size).toBe(0);
+    expect(client.ended).toBe(true);
   });
 
   it("allows only the runner-owned history table objects on an otherwise empty database", async () => {

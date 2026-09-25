@@ -59,7 +59,7 @@ export interface CommitSignedEnvelopeInput {
   claimToken: string;
   envelope: unknown;
   envelopeJson?: string;
-  envelopeHash?: string;
+  envelopeHash: string;
   payloadHash?: string;
   signature?: string;
   dryRunEvidenceJson?: string;
@@ -168,6 +168,79 @@ function envelopeObject(value: unknown): Record<string, any> {
   return parsed as Record<string, any>;
 }
 
+const CANONICAL_ENVELOPE_FIELDS = [
+  "version",
+  "taskId",
+  "deviceId",
+  "tenantId",
+  "action",
+  "params",
+  "dryRun",
+  "nonce",
+  "issuedAt",
+  "expiresAt",
+  "artifacts",
+] as const;
+
+function canonicalJsonValue(value: unknown, path: string, ancestors: Set<object>): string {
+  if (value === null) return "null";
+  if (typeof value === "string") return JSON.stringify(value);
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) fail("COMMAND_INPUT_INVALID", `${path} must be a finite number`, 400);
+    return JSON.stringify(value);
+  }
+  if (typeof value !== "object") fail("COMMAND_INPUT_INVALID", `${path} is not JSON-serializable`, 400);
+  if (ancestors.has(value)) fail("COMMAND_INPUT_INVALID", `${path} contains a cycle`, 400);
+  ancestors.add(value);
+  try {
+    if (Array.isArray(value)) {
+      if (Object.getOwnPropertySymbols(value).length > 0 || Object.keys(value).length !== value.length) {
+        fail("COMMAND_INPUT_INVALID", `${path} must be a dense JSON array`, 400);
+      }
+      return `[${value.map((entry, index) => canonicalJsonValue(entry, `${path}[${index}]`, ancestors)).join(",")}]`;
+    }
+    const prototype = Object.getPrototypeOf(value);
+    if ((prototype !== Object.prototype && prototype !== null) || Object.getOwnPropertySymbols(value).length > 0) {
+      fail("COMMAND_INPUT_INVALID", `${path} must be a plain JSON object`, 400);
+    }
+    const object = value as Record<string, unknown>;
+    const keys = Object.keys(object).sort();
+    return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalJsonValue(object[key], `${path}.${key}`, ancestors)}`).join(",")}}`;
+  } finally {
+    ancestors.delete(value);
+  }
+}
+
+function canonicalEnvelopeSource(envelope: Record<string, any>): Record<string, unknown> {
+  const allowed = new Set<string>([...CANONICAL_ENVELOPE_FIELDS, "payloadHash", "signature"]);
+  const unknown = Object.keys(envelope).filter((key) => !allowed.has(key));
+  if (unknown.length > 0) fail("COMMAND_INPUT_INVALID", `envelope contains unsupported fields: ${unknown.sort().join(",")}`, 400);
+  for (const field of CANONICAL_ENVELOPE_FIELDS) {
+    if (!Object.prototype.hasOwnProperty.call(envelope, field)) fail("COMMAND_INPUT_INVALID", `envelope.${field} is required`, 400);
+  }
+  if (envelope.version !== 1) fail("COMMAND_INPUT_INVALID", "envelope.version must be 1", 400);
+  if (typeof envelope.issuedAt !== "string" || typeof envelope.expiresAt !== "string") {
+    fail("COMMAND_INPUT_INVALID", "envelope timestamps must be strings", 400);
+  }
+  if (!Array.isArray(envelope.artifacts)) fail("COMMAND_INPUT_INVALID", "envelope.artifacts must be an array", 400);
+  const source: Record<string, unknown> = {};
+  for (const field of CANONICAL_ENVELOPE_FIELDS) source[field] = envelope[field];
+  return source;
+}
+
+/** Hash the canonical unsigned command body; payloadHash/signature are non-self-referential metadata. */
+function canonicalCommandPayloadHash(value: unknown): string {
+  const envelope = envelopeObject(value);
+  const source = canonicalEnvelopeSource(envelope);
+  return createHash("sha256").update(canonicalJsonValue(source, "envelope", new Set()), "utf8").digest("hex");
+}
+
+function canonicalEnvelopeJson(envelope: Record<string, any>, signature: string): string {
+  const source = canonicalEnvelopeSource(envelope);
+  return canonicalJsonValue({ ...source, payloadHash: envelope.payloadHash, signature }, "envelope", new Set());
+}
+
 function assertEnvelopeBinding(
   envelope: Record<string, any>,
   input: { taskId: string; deviceId: string; tenantId: string | null; action: string; nonce: string },
@@ -182,7 +255,7 @@ function assertEnvelopeBinding(
 }
 
 function normalizeHash(value: unknown, name: string): string {
-  const hash = requiredString(value, name).toLowerCase();
+  const hash = requiredString(value, name);
   if (!/^[0-9a-f]{64}$/.test(hash)) fail("COMMAND_INPUT_INVALID", `${name} must be a lowercase SHA-256 hex digest`, 400);
   return hash;
 }
@@ -319,12 +392,26 @@ export async function commitSignedEnvelope(input: CommitSignedEnvelopeInput, opt
   const signature = input.signature || envelope.signature;
   requiredString(signature, "signature");
   if (!String(signature).startsWith("ed25519:")) fail("COMMAND_INPUT_INVALID", "signature must be an Ed25519 command signature", 400);
-  const envelopeHash = normalizeHash(input.envelopeHash || input.payloadHash || envelope.payloadHash, "envelopeHash");
-  if (envelope.payloadHash !== undefined && normalizeHash(envelope.payloadHash, "envelope.payloadHash") !== envelopeHash) fail("COMMAND_INPUT_INVALID", "envelope payloadHash does not match envelopeHash", 400);
   if (envelope.signature !== undefined && envelope.signature !== signature) fail("COMMAND_INPUT_INVALID", "envelope signature does not match the supplied signature", 400);
-  const envelopeJson = input.envelopeJson === undefined ? JSON.stringify({ ...envelope, signature }) : requiredString(input.envelopeJson, "envelopeJson");
+  const payloadHash = canonicalCommandPayloadHash(envelope);
+  const envelopeJson = canonicalEnvelopeJson(envelope, String(signature));
+  const canonicalHash = createHash("sha256").update(envelopeJson, "utf8").digest("hex");
+  if (input.envelopeHash === undefined) fail("COMMAND_INPUT_INVALID", "envelopeHash is required", 400);
+  if (normalizeHash(input.envelopeHash, "envelopeHash") !== canonicalHash) {
+    fail("COMMAND_INPUT_INVALID", "envelopeHash does not match sha256(canonical envelope bytes)", 400);
+  }
+  if (input.payloadHash !== undefined && normalizeHash(input.payloadHash, "payloadHash") !== payloadHash) {
+    fail("COMMAND_INPUT_INVALID", "payloadHash does not match sha256(canonical unsigned envelope bytes)", 400);
+  }
+  const envelopeHash = canonicalHash;
+  if (envelope.payloadHash === undefined) fail("COMMAND_INPUT_INVALID", "envelope.payloadHash is required", 400);
+  if (normalizeHash(envelope.payloadHash, "envelope.payloadHash") !== payloadHash) {
+    fail("COMMAND_INPUT_INVALID", "envelope.payloadHash does not match sha256(canonical unsigned envelope bytes)", 400);
+  }
+  if (input.envelopeJson !== undefined && requiredString(input.envelopeJson, "envelopeJson") !== envelopeJson) {
+    fail("COMMAND_INPUT_INVALID", "envelopeJson must equal canonical envelope bytes", 400);
+  }
   const persistedEnvelope = envelopeObject(envelopeJson);
-  if (persistedEnvelope.signature !== signature) fail("COMMAND_INPUT_INVALID", "persisted envelope signature does not match the supplied signature", 400);
   assertEnvelopeBinding(persistedEnvelope, { taskId, deviceId, tenantId: tenantId as string | null, action, nonce });
   const db = databaseFor(options);
 

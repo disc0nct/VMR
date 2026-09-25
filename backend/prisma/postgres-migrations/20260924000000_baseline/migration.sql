@@ -534,4 +534,3 @@ ALTER TABLE "PostureAuditRequest" ADD CONSTRAINT "PostureAuditRequest_deviceId_f
 
 -- AddForeignKey
 ALTER TABLE "PostureRemediation" ADD CONSTRAINT "PostureRemediation_deviceId_fkey" FOREIGN KEY ("deviceId") REFERENCES "Device"("id") ON DELETE CASCADE ON UPDATE CASCADE;
-
