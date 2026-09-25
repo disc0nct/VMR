@@ -61,6 +61,7 @@ model Device {
   scans                Scan[]
   agent                Agent?
   remediationTasks     RemediationTask[]
+  resultKeys           DeviceResultKey[]
   // Latest posture audit snapshot (denormalized for list views; full
   // history lives in PostureAudit/PostureFinding).
   postureScore         Int? // 0-100, higher = more hardened
@@ -78,6 +79,80 @@ model Device {
 
   @@index([tenantId, lastSeen])
   @@index([tenantId, group])
+}
+
+// Device-held result identity. Only the public key and enrollment proof are
+// persisted; the device private key never crosses the server trust boundary.
+model DeviceResultKey {
+  deviceId       String    @id
+  device         Device    @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  keyId          String
+  publicKeyB64   String
+  fingerprint    String    @unique
+  proofAlgorithm String    @default("Ed25519")
+  proof          String
+  createdAt      DateTime  @default(now())
+  rotatedAt      DateTime?
+  revokedAt      DateTime?
+
+  @@index([deviceId, revokedAt])
+}
+
+// One append-only row per command delivery attempt. The wire nonce is never
+// persisted; nonceHash is its lowercase SHA-256 digest.
+model CommandNonce {
+  id                  String    @id @default(cuid())
+  taskId              String
+  deviceId            String
+  tenantId            String?
+  action              String
+  nonceHash           String    @unique
+  envelopeHash        String
+  envelopeJson        String
+  dryRun              Boolean   @default(false)
+  attempt             Int       @default(1)
+  state               String    @default("reserved")
+  claimToken          String
+  issuedAt            DateTime  @default(now())
+  expiresAt           DateTime
+  envelopePersistedAt DateTime?
+  consumedAt          DateTime?
+  lastError           String?
+  dryRunEvidenceJson  String?
+  createdAt           DateTime  @default(now())
+
+  @@index([taskId, deviceId, action])
+  @@index([expiresAt, consumedAt])
+}
+
+// A device-attested result is one-shot per command nonce. The unique hash is
+// the replay boundary; the row is never treated as an unsigned success claim.
+model CommandResultReceipt {
+  id             String   @id @default(cuid())
+  nonceHash      String   @unique
+  taskId         String
+  deviceId       String
+  tenantId       String?
+  action         String
+  resultKind     String
+  simulated      Boolean  @default(false)
+  kernelState    String?
+  exitCode       Int
+  rawExitCode    Int?
+  rebootRequired Boolean  @default(false)
+  stdoutHash     String?
+  stderrHash     String?
+  preHash        String?
+  postHash       String?
+  attestation    String
+  signature      String
+  completedAt    DateTime
+  receivedAt     DateTime @default(now())
+  verifiedAt     DateTime?
+  resultJson     String?
+
+  @@index([taskId, deviceId, receivedAt])
+  @@index([resultKind, receivedAt])
 }
 
 // PostureAudit: one configuration-posture audit run (Lynis on Linux/macOS,
