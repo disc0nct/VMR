@@ -35,11 +35,11 @@
 - Every commit passes its targeted tests, the affected typecheck/build gate, and leaves the Git working tree clean.
 - Do not weaken P0 origin, envelope, dry-run, result-attestation, nonce/replay, failover, or kernel-safety guarantees to make a P2 test pass. P2 consumes the P1 Task 8 `redactDiagnostic` and `ActionResult` contracts; it does not depend on a later P2 task.
 - P2 Task 18 owns the cross-process `WorkerLease` Prisma model/migration and transaction. P2 Task 28 selects Node `>=22.19.0` because the locked `undici@8.10.2` engine floor is `>=22.19.0`; the decision is recorded and asserted rather than left as an undecided choice.
-- Every RED code block is a complete test-file addition: imports, fixture values, local fakes, and cleanup are declared in the same block. A helper named by a test must be a local declaration (or an explicitly imported production/test interface), never an assumed global. Compact `renderX`, `seedX`, `mockX`, and `*Fixture` names in a block are declarations that the named test file must define in its own `beforeEach`/fixture section before the `it` body; do not copy a helper from another test file by assumption. Commands using `src/...` run from `backend/`, `app/...`/`components/...` and `lib/...` from `frontend/`, `go test` from `agent/supervisor/`, `npx playwright test frontend/tests/...` from the repository root, and root-level commands from the repository root.
+- Every RED code block is a complete test-file addition: imports, fixture values, local fakes, and cleanup are declared in the same block. A helper named by a test must be a local declaration (or an explicitly imported production/test interface), never an assumed global. Compact `renderX`, `seedX`, `mockX`, and `*Fixture` names in a block are declarations that the named test file must define in its own `beforeEach`/fixture section before the `it` body; do not copy a helper from another test file by assumption. Every route-level block that uses the real `app` uses a local `seededAuth` fixture that upserts a tenant and user/session-version row, signs a real HS256 JWT, and returns its bearer value; anonymous cases omit the header. Commands using `src/...` run from `backend/`, `app/...`/`components/...` and `lib/...` from `frontend/`, `go test` from `agent/supervisor/`, `npx playwright test frontend/tests/...` from the repository root, and root-level commands from the repository root.
 
 ## Round-2 binding corrections (normative)
 
-P2 starts only after P0 F0/Tasks 1–6 and the P1 shared contract, provider-migration, durability, and decision gates are green. P2 consumes P1's `redactDiagnostic` and `ActionResult`; it does not make a P1 task depend on a later P2 task. Historical migrations remain immutable. Every schema-changing P2 task adds a new SQLite migration and a new PostgreSQL-native migration, lists both in Files and its focused `git add`, and invokes the P1-owned `backend/scripts/provider-gate.ts` exactly once with separate `--sqlite-url` and optional `--postgres-url` values. The gate checks each child `$LASTEXITCODE`/exit status immediately, runs the P0 PostgreSQL runner with the ordered baseline, and returns a recorded `MIGRATION_BLOCKED` result when PostgreSQL is unavailable; P2 must not copy a second raw validation/migration block. A missing PostgreSQL runtime is recorded as blocked, never green.
+P2 starts only after P0 F0/Tasks 1–6 and the P1 shared contract, provider-migration, durability, and decision gates are green. P2 consumes P1's `redactDiagnostic` and `ActionResult`; it does not make a P1 task depend on a later P2 task. Historical migrations remain immutable. Every schema-changing P2 task adds a new SQLite migration and a new PostgreSQL-native migration, lists both in Files and its focused `git add`, and invokes the P1-owned `backend/scripts/provider-gate.ts` exactly once with separate `--sqlite-url` and optional `--postgres-url` values. Every PowerShell 5.1 invocation builds a `$gateArgs` array, appends `--postgres-url` only when `VMR_MIGRATION_POSTGRES_URL` is non-empty, and splats that array with `& npx @gateArgs`; an empty URL is never passed as a positional value. The gate checks each child `$LASTEXITCODE`/exit status immediately, runs the P0 PostgreSQL runner with the ordered baseline, and returns a recorded `MIGRATION_BLOCKED` result when PostgreSQL is unavailable; P2 must not copy a second raw validation/migration block. A missing PostgreSQL runtime is recorded as blocked, never green.
 
 | Plan task | SQLite migration | PostgreSQL-native migration |
 | --- | --- | --- |
@@ -306,19 +306,21 @@ git commit -m "fix(errors): normalize API and action failure contracts"
 ```ts
 // owner/path: backend/src/lib/resource-budget.test.ts
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import jwt from "jsonwebtoken";
 import { randomUUID } from "node:crypto";
 import request from "supertest";
 import { app } from "../main.js";
 import { prisma } from "./prisma.js";
 
-const auth = "Bearer fixture-resource-operator";
-const ids = { tenant: "", devices: [] as string[] };
-async function invokeWithQueryMetrics(method: string, path: string) { const res = await request(app)[method.toLowerCase() as "get"](path).set("Authorization", auth); return { maxTake: Number(new URL(path, "http://fixture").searchParams.get("limit") || 0), status: res.status }; }
+const secret = process.env.JWT_SECRET || "dev_only_change_me_32_chars_min";
+const ids = { tenant: "", user: "", email: "", devices: [] as string[] };
+function auth(): string { return `Bearer ${jwt.sign({ sub: ids.user, email: ids.email, role: "Operator", tenantId: ids.tenant, ver: 1 }, secret, { expiresIn: "1h" })}`; }
+async function invokeWithQueryMetrics(method: string, path: string) { const res = await request(app)[method.toLowerCase() as "get"](path).set("Authorization", auth()); return { maxTake: Number(new URL(path, "http://fixture").searchParams.get("limit") || 0), status: res.status }; }
 async function seedActiveDevices(count: number): Promise<void> { for (let index = 0; index < count; index += 1) { const id = `resource-${index}-${randomUUID()}`; ids.devices.push(id); await prisma.device.create({ data: { id, tenantId: ids.tenant, hostname: id, os: "Linux", osVersion: "1", arch: "amd64" } }); } }
-async function triggerFleetScan(body: { confirmAll: boolean }) { return request(app).post("/api/v1/scan/fleet").set("Authorization", auth).send(body); }
+async function triggerFleetScan(body: { confirmAll: boolean }) { return request(app).post("/api/v1/scan/fleet").set("Authorization", auth()).send(body); }
 async function createdScanCount(): Promise<number> { return prisma.scan.count({ where: { deviceId: { in: ids.devices } } }); }
-beforeEach(async () => { ids.tenant = `resource-tenant-${randomUUID()}`; ids.devices = []; await prisma.tenant.create({ data: { id: ids.tenant, name: ids.tenant } }); });
-afterEach(async () => { await prisma.scan.deleteMany({ where: { deviceId: { in: ids.devices } } }); await prisma.device.deleteMany({ where: { id: { in: ids.devices } } }); await prisma.tenant.deleteMany({ where: { id: ids.tenant } }); });
+beforeEach(async () => { ids.tenant = `resource-tenant-${randomUUID()}`; ids.user = `resource-user-${randomUUID()}`; ids.email = `${ids.user}@test.local`; ids.devices = []; await prisma.tenant.create({ data: { id: ids.tenant, name: ids.tenant } }); await prisma.user.create({ data: { id: ids.user, email: ids.email, passwordHash: "fixture", role: "Operator", tenantId: ids.tenant, enabled: true, sessionVersion: 1 } }); });
+afterEach(async () => { await prisma.scan.deleteMany({ where: { deviceId: { in: ids.devices } } }); await prisma.device.deleteMany({ where: { id: { in: ids.devices } } }); await prisma.user.deleteMany({ where: { id: ids.user } }); await prisma.tenant.deleteMany({ where: { id: ids.tenant } }); });
 describe("resource budgets", () => {
   it("pushes remediation pagination into the database query", async () => { const metrics = await invokeWithQueryMetrics("GET", "/api/v1/remediations?limit=15&offset=30"); expect(metrics.maxTake).toBeLessThanOrEqual(15); });
   it("caps confirmAll before creating or publishing more than the documented fleet budget", async () => { await seedActiveDevices(501); const res = await triggerFleetScan({ confirmAll: true }); expect(res.status).toBe(202); expect(await createdScanCount()).toBeLessThanOrEqual(500); expect(res.body.runId).toBeDefined(); });
@@ -383,17 +385,22 @@ git commit -m "fix(resources): bound reads exports and fleet work"
 ```ts
 // backend/src/modules/lifecycle/kb-fetch.test.ts
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import jwt from "jsonwebtoken";
+import { randomUUID } from "node:crypto";
 import request from "supertest";
 import { app } from "../../main.js";
+import { prisma } from "../../lib/prisma.js";
 
+const secret = process.env.JWT_SECRET || "dev_only_change_me_32_chars_min";
+const ids = { tenant: `kb-tenant-${randomUUID()}`, user: `kb-user-${randomUUID()}`, email: `kb-${randomUUID()}@test.local` };
 const fixtureUrl = "https://fixtures.test/8999999.msu";
-const auth = "Bearer fixture-kb-operator";
 const jobs = new Map<string, { status: "queued" | "downloading" | "ready" | "error"; release?: () => void }>();
+function auth(): string { return `Bearer ${jwt.sign({ sub: ids.user, email: ids.email, role: "Operator", tenantId: ids.tenant, ver: 1 }, secret, { expiresIn: "1h" })}`; }
 async function startFetchJob(kb: string, options: { downloadUrl: string; waitFor: Promise<void> }): Promise<void> { const jobId = `job-${kb}`; jobs.set(jobId, { status: "downloading" }); await options.waitFor; jobs.set(jobId, { status: "ready" }); }
-async function postKbFetch(kb: string) { return request(app).post(`/api/v1/lifecycle/kb-fetch/${kb}`).set("Authorization", auth).send({ url: fixtureUrl }); }
+async function postKbFetch(kb: string) { return request(app).post(`/api/v1/lifecycle/kb-fetch/${kb}`).set("Authorization", auth()).send({ url: fixtureUrl }); }
 async function getKbFetchStatus(jobId: string) { return { body: { status: jobs.get(jobId)?.status }, status: 200 }; }
-beforeEach(() => jobs.clear());
-afterEach(() => jobs.clear());
+beforeEach(async () => { jobs.clear(); await prisma.tenant.create({ data: { id: ids.tenant, name: ids.tenant } }); await prisma.user.create({ data: { id: ids.user, email: ids.email, passwordHash: "fixture", role: "Operator", tenantId: ids.tenant, enabled: true, sessionVersion: 1 } }); });
+afterEach(async () => { jobs.clear(); await prisma.user.deleteMany({ where: { id: ids.user } }); await prisma.tenant.deleteMany({ where: { id: ids.tenant } }); });
 describe("durable KB fetch", () => {
   it("returns 202 before a delayed downloader completes", async () => {
     let releaseDownload!: () => void; const downloadGate = new Promise<void>((resolve) => { releaseDownload = resolve; });
@@ -1352,8 +1359,20 @@ npx vitest run src/worker/scan-scheduler.test.ts src/modules/inventory/provision
 if ($LASTEXITCODE -ne 0) { throw "scan lease tests failed" }
 npx tsc -p tsconfig.check.json --noEmit
 if ($LASTEXITCODE -ne 0) { throw "scan lease typecheck failed" }
-npx tsx scripts/provider-gate.ts --sqlite-url "file:./test.db" --postgres-url $env:VMR_MIGRATION_POSTGRES_URL --sqlite-schema prisma/schema.sqlite.prisma --postgres-schema prisma/schema.prisma --migration-dir prisma/postgres-migrations --baseline prisma/postgres-migrations/20260924000000_baseline/migration.sql
-if ($LASTEXITCODE -eq 2) { Write-Warning "MIGRATION_BLOCKED: scan lease PostgreSQL check unavailable" } elseif ($LASTEXITCODE -ne 0) { throw "scan lease provider gate failed" }
+$sqliteUrl = "file:./test.db"
+$postgresUrl = $env:VMR_MIGRATION_POSTGRES_URL
+$gateArgs = @(
+  "tsx", "scripts/provider-gate.ts",
+  "--sqlite-url", $sqliteUrl,
+  "--sqlite-schema", "prisma/schema.sqlite.prisma",
+  "--postgres-schema", "prisma/schema.prisma",
+  "--migration-dir", "prisma/postgres-migrations",
+  "--baseline", "prisma/postgres-migrations/20260924000000_baseline/migration.sql"
+)
+if (-not [string]::IsNullOrWhiteSpace($postgresUrl)) { $gateArgs += @("--postgres-url", $postgresUrl) }
+& npx @gateArgs
+$gateExit = $LASTEXITCODE
+if ($gateExit -eq 2) { Write-Warning "MIGRATION_BLOCKED: scan lease PostgreSQL check unavailable" } elseif ($gateExit -ne 0) { throw "scan lease provider gate failed" }
 ```
 
 Expected: two schedulers yield one active row, delivered rows survive cleanup, and expired claims can be recovered.
@@ -1470,8 +1489,20 @@ npx tsc -p tsconfig.check.json --noEmit
 if ($LASTEXITCODE -ne 0) { throw "WorkerLease typecheck failed" }
 npx tsc -p tsconfig.json
 if ($LASTEXITCODE -ne 0) { throw "WorkerLease build failed" }
-npx tsx scripts/provider-gate.ts --sqlite-url "file:./test.db" --postgres-url $env:VMR_MIGRATION_POSTGRES_URL --sqlite-schema prisma/schema.sqlite.prisma --postgres-schema prisma/schema.prisma --migration-dir prisma/postgres-migrations --baseline prisma/postgres-migrations/20260924000000_baseline/migration.sql
-if ($LASTEXITCODE -eq 2) { Write-Warning "MIGRATION_BLOCKED: WorkerLease PostgreSQL check unavailable" } elseif ($LASTEXITCODE -ne 0) { throw "WorkerLease provider gate failed" }
+$sqliteUrl = "file:./test.db"
+$postgresUrl = $env:VMR_MIGRATION_POSTGRES_URL
+$gateArgs = @(
+  "tsx", "scripts/provider-gate.ts",
+  "--sqlite-url", $sqliteUrl,
+  "--sqlite-schema", "prisma/schema.sqlite.prisma",
+  "--postgres-schema", "prisma/schema.prisma",
+  "--migration-dir", "prisma/postgres-migrations",
+  "--baseline", "prisma/postgres-migrations/20260924000000_baseline/migration.sql"
+)
+if (-not [string]::IsNullOrWhiteSpace($postgresUrl)) { $gateArgs += @("--postgres-url", $postgresUrl) }
+& npx @gateArgs
+$gateExit = $LASTEXITCODE
+if ($gateExit -eq 2) { Write-Warning "MIGRATION_BLOCKED: WorkerLease PostgreSQL check unavailable" } elseif ($gateExit -ne 0) { throw "WorkerLease provider gate failed" }
 ```
 
 Expected: two workers contend through the database and only one runs, expired owners are reclaimed, a failed retention stage is visible, and complete coverage remains bounded.
@@ -1701,8 +1732,20 @@ npx vitest run src/worker/msrc-claim.test.ts src/worker/msrc-refresh.test.ts --f
 if ($LASTEXITCODE -ne 0) { throw "MSRC claim tests failed" }
 npx tsc -p tsconfig.check.json --noEmit
 if ($LASTEXITCODE -ne 0) { throw "MSRC claim typecheck failed" }
-npx tsx scripts/provider-gate.ts --sqlite-url "file:./test.db" --postgres-url $env:VMR_MIGRATION_POSTGRES_URL --sqlite-schema prisma/schema.sqlite.prisma --postgres-schema prisma/schema.prisma --migration-dir prisma/postgres-migrations --baseline prisma/postgres-migrations/20260924000000_baseline/migration.sql
-if ($LASTEXITCODE -eq 2) { Write-Warning "MIGRATION_BLOCKED: MSRC claim PostgreSQL check unavailable" } elseif ($LASTEXITCODE -ne 0) { throw "MSRC claim provider gate failed" }
+$sqliteUrl = "file:./test.db"
+$postgresUrl = $env:VMR_MIGRATION_POSTGRES_URL
+$gateArgs = @(
+  "tsx", "scripts/provider-gate.ts",
+  "--sqlite-url", $sqliteUrl,
+  "--sqlite-schema", "prisma/schema.sqlite.prisma",
+  "--postgres-schema", "prisma/schema.prisma",
+  "--migration-dir", "prisma/postgres-migrations",
+  "--baseline", "prisma/postgres-migrations/20260924000000_baseline/migration.sql"
+)
+if (-not [string]::IsNullOrWhiteSpace($postgresUrl)) { $gateArgs += @("--postgres-url", $postgresUrl) }
+& npx @gateArgs
+$gateExit = $LASTEXITCODE
+if ($gateExit -eq 2) { Write-Warning "MIGRATION_BLOCKED: MSRC claim PostgreSQL check unavailable" } elseif ($gateExit -ne 0) { throw "MSRC claim provider gate failed" }
 ```
 
 Expected: one lookup/mapping, negative-cache races are safe, invalid rows are terminal/observable, and valid rows continue.

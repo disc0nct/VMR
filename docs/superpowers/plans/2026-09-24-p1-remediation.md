@@ -34,7 +34,7 @@
 - Every commit passes its targeted tests, the affected typecheck/build gate, and leaves the Git working tree clean.
 - Do not weaken P0 origin, envelope, dry-run, result-attestation, failover, nonce/replay, or kernel-safety guarantees to make a P1 test pass. P0's `CommandEnvelopeV1`, `CommandNonce`, `CommandResultReceipt`, `resultKind`, `simulated`, and `kernelState` fields are prerequisites for every agent result/state task here.
 - P1 introduces shared `redactDiagnostic(value): SafeDiagnostic` and `ActionResult` contracts in Task 8. P2 may extend those contracts, but no P1 task may depend on a P2 task.
-- Every RED code block is a complete test-file addition: imports, fixture values, local fakes, and cleanup are declared in the same block. A helper named by a test must be a local declaration (or an explicitly imported production/test interface), never an assumed global. Compact `renderX`, `seedX`, `mockX`, and `*Fixture` names in a block are declarations that the named test file must define in its own `beforeEach`/fixture section before the `it` body; do not copy a helper from another test file by assumption. Commands using `src/...` run from `backend/`, `app/...`/`components/...` and `lib/...` from `frontend/`, `go test` from `agent/supervisor/`, and root-level commands from the repository root.
+- Every RED code block is a complete test-file addition: imports, fixture values, local fakes, and cleanup are declared in the same block. A helper named by a test must be a local declaration (or an explicitly imported production/test interface), never an assumed global. Compact `renderX`, `seedX`, `mockX`, and `*Fixture` names in a block are declarations that the named test file must define in its own `beforeEach`/fixture section before the `it` body; do not copy a helper from another test file by assumption. Every route-level block that uses the real `app` uses a local `seededAuth` fixture that upserts a tenant and user/session-version row, signs a real HS256 JWT, and returns its bearer value; anonymous 401 cases omit the header. Commands using `src/...` run from `backend/`, `app/...`/`components/...` and `lib/...` from `frontend/`, `go test` from `agent/supervisor/`, and root-level commands from the repository root.
 - `Read:` paths are verification inputs only and are never staged. Every schema-changing task adds both provider-native migration files to its own commit; an applied historical migration is read/checksummed but never edited or staged.
 
 ## Round-2 binding corrections (normative)
@@ -78,7 +78,7 @@ Task 12's **actual Step 1 block** is normative and complete: it imports the real
 
 ### P1 Task 16 provider/disposable database correction
 
-Task 16 never inherits an ambient `DATABASE_URL`. It enters `backend/` explicitly, uses a newly created SQLite file for SQLite commands, and passes a separate `VMR_MIGRATION_POSTGRES_URL` to the P1-owned provider gate. The gate checks each child exit code immediately and restores the URL/temp directory in `finally`:
+Task 16 never inherits an ambient `DATABASE_URL`. It enters `backend/` explicitly, uses a newly created SQLite file for SQLite commands, and passes a separate `VMR_MIGRATION_POSTGRES_URL` to the P1-owned provider gate. The PowerShell 5.1 gate invocation builds a `$gateArgs` array, appends `--postgres-url` only when the URL is non-empty, and splats it with `& npx @gateArgs`; the gate checks each child exit code immediately and restores the URL/temp directory in `finally`:
 
 ```powershell
 $root = Join-Path $env:TEMP ("vmr-task16-" + [guid]::NewGuid().ToString("N"))
@@ -91,9 +91,19 @@ try {
   Push-Location backend
   $pushed = $true
   $env:DATABASE_URL = $sqliteUrl
-  if ($sqliteUrl -match "dev\.db") { throw "refusing live dev.db" }
-  npx tsx scripts/provider-gate.ts --sqlite-url $sqliteUrl --postgres-url $postgresUrl --sqlite-schema prisma/schema.sqlite.prisma --postgres-schema prisma/schema.prisma --migration-dir prisma/postgres-migrations --baseline prisma/postgres-migrations/20260924000000_baseline/migration.sql
-  if ($LASTEXITCODE -eq 2) { Write-Warning "MIGRATION_BLOCKED: PostgreSQL runtime unavailable" } elseif ($LASTEXITCODE -ne 0) { throw "provider gate failed" }
+  if ($sqliteUrl -match 'dev\.db') { throw "refusing live dev.db" }
+  $gateArgs = @(
+    "tsx", "scripts/provider-gate.ts",
+    "--sqlite-url", $sqliteUrl,
+    "--sqlite-schema", "prisma/schema.sqlite.prisma",
+    "--postgres-schema", "prisma/schema.prisma",
+    "--migration-dir", "prisma/postgres-migrations",
+    "--baseline", "prisma/postgres-migrations/20260924000000_baseline/migration.sql"
+  )
+  if (-not [string]::IsNullOrWhiteSpace($postgresUrl)) { $gateArgs += @("--postgres-url", $postgresUrl) }
+  & npx @gateArgs
+  $gateExit = $LASTEXITCODE
+  if ($gateExit -eq 2) { Write-Warning "MIGRATION_BLOCKED: PostgreSQL runtime unavailable" } elseif ($gateExit -ne 0) { throw "provider gate failed" }
   npx vitest run tests/migration-provider.test.ts src/lib/pg-parity.test.ts --fileParallelism false
   if ($LASTEXITCODE -ne 0) { throw "migration provider tests failed" }
 } finally {
@@ -391,15 +401,17 @@ import { prisma } from "../../lib/prisma.js";
 
 const secret = process.env.JWT_SECRET || "dev_only_change_me_32_chars_min";
 const userId = "session-revocation-user";
+const tenantId = "tenant-session-revocation";
 const email = "session-revocation@test.local";
 const validPolicy = { type: "scan_freq", name: "session-revocation-policy", configJson: { cron: "0 2 * * *" } };
 
 function bearer(token: string) { return `Bearer ${token}`; }
 function issueToken() {
-  return jwt.sign({ sub: userId, email, role: "Operator", tenantId: "t_default", ver: 1 }, secret, { expiresIn: "1h" });
+  return jwt.sign({ sub: userId, email, role: "Operator", tenantId, ver: 1 }, secret, { expiresIn: "1h" });
 }
 async function loginTestUser() {
-  await prisma.user.upsert({ where: { email }, update: { role: "Operator", enabled: true, sessionVersion: 1 }, create: { id: userId, email, passwordHash: "fixture", role: "Operator", tenantId: "t_default", enabled: true, sessionVersion: 1 } });
+  await prisma.tenant.upsert({ where: { id: tenantId }, update: {}, create: { id: tenantId, name: tenantId } });
+  await prisma.user.upsert({ where: { email }, update: { role: "Operator", enabled: true, sessionVersion: 1 }, create: { id: userId, email, passwordHash: "fixture", role: "Operator", tenantId, enabled: true, sessionVersion: 1 } });
   return { token: issueToken() };
 }
 async function changeUserThroughApi(_token: string, change: string) {
@@ -407,8 +419,8 @@ async function changeUserThroughApi(_token: string, change: string) {
   else await prisma.user.update({ where: { id: userId }, data: change === "role" ? { role: "Viewer" } : { enabled: false } });
 }
 
-beforeEach(() => prisma.user.upsert({ where: { email }, update: {}, create: { id: userId, email, passwordHash: "fixture", role: "Operator", tenantId: "t_default", enabled: true, sessionVersion: 1 } }));
-afterEach(() => prisma.user.deleteMany({ where: { id: userId } }));
+beforeEach(async () => { await prisma.tenant.upsert({ where: { id: tenantId }, update: {}, create: { id: tenantId, name: tenantId } }); await prisma.user.upsert({ where: { email }, update: {}, create: { id: userId, email, passwordHash: "fixture", role: "Operator", tenantId, enabled: true, sessionVersion: 1 } }); });
+afterEach(async () => { await prisma.user.deleteMany({ where: { id: userId } }); await prisma.tenant.deleteMany({ where: { id: tenantId } }); });
 
 describe("session and alias contracts", () => {
   it.each(["role", "disabled", "deleted"])("rejects an old token after %s change", async (change) => {
@@ -494,23 +506,37 @@ git commit -m "fix(auth): revoke stale sessions and seal enrollment alias"
 ```ts
 // backend/src/modules/auth/enroll-online.test.ts
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { createHash } from "node:crypto";
+import jwt from "jsonwebtoken";
+import forge from "node-forge";
+import { createHash, randomUUID } from "node:crypto";
 import request from "supertest";
 import { app } from "../../main.js";
 import { prisma } from "../../lib/prisma.js";
 
-const enrollmentCsr = "fixture-valid-csr";
 const enrollmentDevice = "dev-enrollment-1";
-const secret = process.env.ENROLL_SECRET || "dev_enroll_secret_change_me_32_chars";
+const secret = process.env.ENROLL_TOKEN_SECRET || "dev_enroll_secret_change_me_32_chars";
 const ids = { tenant: "tenant-enrollment-test", device: enrollmentDevice };
+function makeCsr(commonName: string): string {
+  const keys = forge.pki.rsa.generateKeyPair(2048);
+  const csr = forge.pki.createCertificationRequest();
+  csr.publicKey = keys.publicKey;
+  csr.setSubject([{ name: "commonName", value: commonName }]);
+  csr.sign(keys.privateKey, forge.md.sha256.create());
+  return forge.pki.certificationRequestToPem(csr);
+}
 function hashJti(token: string): string { return createHash("sha256").update(token).digest("hex"); }
-function enrollmentToken(suffix = ""): string { return `${suffix}fixture-enrollment-token`; }
-async function enroll(token: string, csr: string, deviceId: string) { return request(app).post("/api/v1/auth/enroll").set("Authorization", `Bearer ${token}`).send({ csr, deviceId, tenantId: ids.tenant }); }
+// Signed enrollment-token test-auth seam; the tenant fixture is persisted below.
+function enrollmentToken(suffix = "primary"): string {
+  return jwt.sign({ scope: "enroll", tenantId: ids.tenant, jti: `enroll-${suffix}-${randomUUID()}` }, secret, { expiresIn: "15m" } as any);
+}
+async function enroll(token: string, deviceId: string, csr = makeCsr(deviceId)) {
+  return request(app).post("/api/v1/auth/enroll").send({ enrollToken: token, csr, deviceId, tenantId: ids.tenant, hostname: deviceId, os: "Linux", osVersion: "1", arch: "amd64" });
+}
 beforeEach(async () => { await prisma.tenant.upsert({ where: { id: ids.tenant }, update: {}, create: { id: ids.tenant, name: ids.tenant } }); });
 afterEach(async () => { await prisma.enrollmentClaim.deleteMany({ where: { tenantId: ids.tenant } }); await prisma.device.deleteMany({ where: { tenantId: ids.tenant } }); await prisma.tenant.deleteMany({ where: { id: ids.tenant } }); });
 describe("strict one-time enrollment", () => {
-  it("atomically consumes one enrollment token", async () => { const token = enrollmentToken(); const [first, replay] = await Promise.all([enroll(token, enrollmentCsr, enrollmentDevice), enroll(token, enrollmentCsr, "dev-enrollment-2")]); expect([first.status, replay.status].sort()).toEqual([200, 409]); expect(await prisma.device.count({ where: { tenantId: ids.tenant } })).toBe(1); expect(await prisma.enrollmentClaim.count({ where: { jtiHash: hashJti(token) } })).toBe(1); });
-  it.each(["weak-rsa", "ecdsa", "wrong-cn", "malformed"])("rejects %s before issuance", async (kind) => { const res = await enroll(enrollmentToken(kind), `fixture-${kind}-csr`, enrollmentDevice); expect(res.status).toBe(400); expect(await prisma.device.count({ where: { id: enrollmentDevice } })).toBe(0); });
+  it("atomically consumes one signed enrollment token", async () => { const token = enrollmentToken("replay"); const [first, replay] = await Promise.all([enroll(token, enrollmentDevice), enroll(token, "dev-enrollment-2")]); expect([first.status, replay.status].sort()).toEqual([200, 409]); expect(await prisma.device.count({ where: { tenantId: ids.tenant } })).toBe(1); expect(await prisma.enrollmentClaim.count({ where: { jtiHash: hashJti(token) } })).toBe(1); });
+  it.each(["weak-rsa", "ecdsa", "wrong-cn", "malformed"])("rejects %s before issuance", async (kind) => { const res = await enroll(enrollmentToken(kind), enrollmentDevice, `fixture-${kind}-csr`); expect(res.status).toBe(400); expect(await prisma.device.count({ where: { id: enrollmentDevice } })).toBe(0); });
 });
 ```
 
@@ -585,20 +611,33 @@ git commit -m "fix(auth): enforce single-use durable enrollment"
 - [ ] **Step 1: Write tenant-A/B unresolved-scope regressions**
 
 ```ts
+// backend/src/lib/tenant-scope.test.ts
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import jwt from "jsonwebtoken";
 import { randomUUID } from "node:crypto";
 import request from "supertest";
-import { app } from "../../main.js";
-import { prisma } from "../../lib/prisma.js";
+import { app } from "../main.js";
+import { prisma } from "./prisma.js";
 
-const missingTenantToken = "Bearer fixture-missing-tenant";
+const secret = process.env.JWT_SECRET || "dev_only_change_me_32_chars_min";
 const foreignFindingId = "finding-foreign";
-let ids: { tenantA: string; tenantB: string; deviceA: string; deviceB: string; vulnA: string; vulnB: string };
-beforeEach(async () => { ids = { tenantA: `tenant-a-${randomUUID()}`, tenantB: `tenant-b-${randomUUID()}`, deviceA: `device-a-${randomUUID()}`, deviceB: `device-b-${randomUUID()}`, vulnA: `vuln-a-${randomUUID()}`, vulnB: `vuln-b-${randomUUID()}` }; await prisma.tenant.createMany({ data: [{ id: ids.tenantA, name: ids.tenantA }, { id: ids.tenantB, name: ids.tenantB }] }); await prisma.device.createMany({ data: [{ id: ids.deviceA, tenantId: ids.tenantA, hostname: "a", os: "Linux", osVersion: "1", arch: "amd64" }, { id: ids.deviceB, tenantId: ids.tenantB, hostname: "b", os: "Linux", osVersion: "1", arch: "amd64" }] }); await prisma.vulnerability.createMany({ data: [{ id: ids.vulnA, cveId: "CVE-2099-0001" }, { id: ids.vulnB, cveId: "CVE-2099-0002" }] }); await prisma.finding.create({ data: { id: foreignFindingId, tenantId: ids.tenantB, deviceId: ids.deviceB, vulnerabilityId: ids.vulnB, status: "open" } }); });
-afterEach(async () => { await prisma.finding.deleteMany({ where: { id: foreignFindingId } }); await prisma.vulnerability.deleteMany({ where: { id: { in: [ids.vulnA, ids.vulnB] } } }); await prisma.device.deleteMany({ where: { id: { in: [ids.deviceA, ids.deviceB] } } }); await prisma.tenant.deleteMany({ where: { id: { in: [ids.tenantA, ids.tenantB] } } }); });
+let ids: { tenantA: string; tenantB: string; userId: string; userEmail: string; deviceA: string; deviceB: string; vulnA: string; vulnB: string };
+function unresolvedScopeToken(): string {
+  // The user/session fixture is valid; only the tenant claim is deliberately unresolvable.
+  return `Bearer ${jwt.sign({ sub: ids.userId, email: ids.userEmail, role: "Operator", tenantId: "tenant-does-not-exist", ver: 1 }, secret, { expiresIn: "1h" })}`;
+}
+beforeEach(async () => {
+  ids = { tenantA: `tenant-a-${randomUUID()}`, tenantB: `tenant-b-${randomUUID()}`, userId: `user-a-${randomUUID()}`, userEmail: `user-a-${randomUUID()}@test.local`, deviceA: `device-a-${randomUUID()}`, deviceB: `device-b-${randomUUID()}`, vulnA: `vuln-a-${randomUUID()}`, vulnB: `vuln-b-${randomUUID()}` };
+  await prisma.tenant.createMany({ data: [{ id: ids.tenantA, name: ids.tenantA }, { id: ids.tenantB, name: ids.tenantB }] });
+  await prisma.user.create({ data: { id: ids.userId, email: ids.userEmail, passwordHash: "fixture", role: "Operator", tenantId: ids.tenantA, enabled: true, sessionVersion: 1 } });
+  await prisma.device.createMany({ data: [{ id: ids.deviceA, tenantId: ids.tenantA, hostname: "a", os: "Linux", osVersion: "1", arch: "amd64" }, { id: ids.deviceB, tenantId: ids.tenantB, hostname: "b", os: "Linux", osVersion: "1", arch: "amd64" }] });
+  await prisma.vulnerability.createMany({ data: [{ id: ids.vulnA, cveId: "CVE-2099-0001" }, { id: ids.vulnB, cveId: "CVE-2099-0002" }] });
+  await prisma.finding.create({ data: { id: foreignFindingId, tenantId: ids.tenantB, deviceId: ids.deviceB, vulnerabilityId: ids.vulnB, status: "open" } });
+});
+afterEach(async () => { await prisma.finding.deleteMany({ where: { id: foreignFindingId } }); await prisma.vulnerability.deleteMany({ where: { id: { in: [ids.vulnA, ids.vulnB] } } }); await prisma.device.deleteMany({ where: { id: { in: [ids.deviceA, ids.deviceB] } } }); await prisma.user.deleteMany({ where: { id: ids.userId } }); await prisma.tenant.deleteMany({ where: { id: { in: [ids.tenantA, ids.tenantB] } } }); });
 describe("typed tenant scope", () => {
-  it("never converts unresolved scope into a global read", async () => { for (const path of ["/api/v1/findings", "/api/v1/remediations", "/api/v1/lifecycle/summary", "/api/v1/reports/summary"]) { const res = await request(app).get(path).set("Authorization", missingTenantToken); expect([404, 503]).toContain(res.status); expect(JSON.stringify(res.body)).not.toContain(ids.tenantB); } });
-  it("rejects unresolved webhook ownership and n8n finding selection", async () => { const webhook = await request(app).post("/api/v1/integrations/webhooks").set("Authorization", missingTenantToken).send({ url: "https://example.test/hook" }); const probe = await request(app).post("/api/v1/integrations/n8n/probe").set("Authorization", missingTenantToken).send({ findingId: foreignFindingId }); expect(webhook.status).toBe(503); expect(probe.status).toBe(503); });
+  it("never converts unresolved scope into a global read", async () => { for (const path of ["/api/v1/findings", "/api/v1/remediations", "/api/v1/lifecycle/summary", "/api/v1/reports/summary"]) { const res = await request(app).get(path).set("Authorization", unresolvedScopeToken()); expect([404, 503]).toContain(res.status); expect(JSON.stringify(res.body)).not.toContain(ids.tenantB); } });
+  it("rejects unresolved webhook ownership and n8n finding selection", async () => { const token = unresolvedScopeToken(); const webhook = await request(app).post("/api/v1/integrations/webhooks").set("Authorization", token).send({ url: "https://example.test/hook" }); const probe = await request(app).post("/api/v1/integrations/n8n/probe").set("Authorization", token).send({ findingId: foreignFindingId }); expect(webhook.status).toBe(503); expect(probe.status).toBe(503); });
 });
 ```
 
@@ -662,22 +701,25 @@ git commit -m "fix(tenancy): fail closed on unresolved scope"
 
 ```ts
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import jwt from "jsonwebtoken";
 import { randomUUID } from "node:crypto";
 import request from "supertest";
 import { app } from "../../main.js";
 import { prisma } from "../../lib/prisma.js";
 
-const operatorTenantBToken = "Bearer fixture-tenant-b-operator";
-let ids: { tenantA: string; tenantB: string; deviceA: string; deviceB: string; vulnB: string; findingB: string };
-beforeEach(async () => { ids = { tenantA: `tenant-a-${randomUUID()}`, tenantB: `tenant-b-${randomUUID()}`, deviceA: `device-a-${randomUUID()}`, deviceB: `device-b-${randomUUID()}`, vulnB: `vuln-b-${randomUUID()}`, findingB: `finding-b-${randomUUID()}` }; await prisma.tenant.createMany({ data: [{ id: ids.tenantA, name: ids.tenantA }, { id: ids.tenantB, name: ids.tenantB }] }); await prisma.device.createMany({ data: [{ id: ids.deviceA, tenantId: ids.tenantA, hostname: "a", os: "Linux", osVersion: "1", arch: "amd64" }, { id: ids.deviceB, tenantId: ids.tenantB, hostname: "b", os: "Linux", osVersion: "1", arch: "amd64" }] }); await prisma.vulnerability.create({ data: { id: ids.vulnB, cveId: "CVE-2099-0002" } }); await prisma.finding.create({ data: { id: ids.findingB, tenantId: ids.tenantB, deviceId: ids.deviceB, vulnerabilityId: ids.vulnB, status: "open" } }); });
-afterEach(async () => { await prisma.remediationTask.deleteMany({ where: { deviceId: { in: [ids.deviceA, ids.deviceB] } } }); await prisma.finding.deleteMany({ where: { id: ids.findingB } }); await prisma.vulnerability.deleteMany({ where: { id: ids.vulnB } }); await prisma.device.deleteMany({ where: { id: { in: [ids.deviceA, ids.deviceB] } } }); await prisma.tenant.deleteMany({ where: { id: { in: [ids.tenantA, ids.tenantB] } } }); });
+const secret = process.env.JWT_SECRET || "dev_only_change_me_32_chars_min";
+let ids: { tenantA: string; tenantB: string; userA: string; userB: string; deviceA: string; deviceB: string; vulnB: string; findingB: string };
+function authFor(userId: string, email: string, tenantId: string): string { return `Bearer ${jwt.sign({ sub: userId, email, role: "Operator", tenantId, ver: 1 }, secret, { expiresIn: "1h" })}`; }
+function operatorTenantBToken(): string { return authFor(ids.userB, `${ids.userB}@test.local`, ids.tenantB); }
+beforeEach(async () => { ids = { tenantA: `tenant-a-${randomUUID()}`, tenantB: `tenant-b-${randomUUID()}`, userA: `user-a-${randomUUID()}`, userB: `user-b-${randomUUID()}`, deviceA: `device-a-${randomUUID()}`, deviceB: `device-b-${randomUUID()}`, vulnB: `vuln-b-${randomUUID()}`, findingB: `finding-b-${randomUUID()}` }; await prisma.tenant.createMany({ data: [{ id: ids.tenantA, name: ids.tenantA }, { id: ids.tenantB, name: ids.tenantB }] }); await prisma.user.createMany({ data: [{ id: ids.userA, email: `${ids.userA}@test.local`, passwordHash: "fixture", role: "Operator", tenantId: ids.tenantA, enabled: true, sessionVersion: 1 }, { id: ids.userB, email: `${ids.userB}@test.local`, passwordHash: "fixture", role: "Operator", tenantId: ids.tenantB, enabled: true, sessionVersion: 1 }] }); await prisma.device.createMany({ data: [{ id: ids.deviceA, tenantId: ids.tenantA, hostname: "a", os: "Linux", osVersion: "1", arch: "amd64" }, { id: ids.deviceB, tenantId: ids.tenantB, hostname: "b", os: "Linux", osVersion: "1", arch: "amd64" }] }); await prisma.vulnerability.create({ data: { id: ids.vulnB, cveId: "CVE-2099-0002" } }); await prisma.finding.create({ data: { id: ids.findingB, tenantId: ids.tenantB, deviceId: ids.deviceB, vulnerabilityId: ids.vulnB, status: "open" } }); });
+afterEach(async () => { await prisma.remediationTask.deleteMany({ where: { deviceId: { in: [ids.deviceA, ids.deviceB] } } }); await prisma.finding.deleteMany({ where: { id: ids.findingB } }); await prisma.vulnerability.deleteMany({ where: { id: ids.vulnB } }); await prisma.device.deleteMany({ where: { id: { in: [ids.deviceA, ids.deviceB] } } }); await prisma.user.deleteMany({ where: { id: { in: [ids.userA, ids.userB] } } }); await prisma.tenant.deleteMany({ where: { id: { in: [ids.tenantA, ids.tenantB] } } }); });
 async function createDevice(token: string, body: { name: string }) { return request(app).post("/api/v1/devices").set("Authorization", token).send(body); }
-async function createRemediation(device: { id: string }, body: { findingId: string; action: string }) { return request(app).post("/api/v1/remediations").set("Authorization", operatorTenantBToken).send({ ...body, deviceId: device.id }); }
+async function createRemediation(device: { id: string }, body: { findingId: string; action: string }) { return request(app).post("/api/v1/remediations").set("Authorization", operatorTenantBToken()).send({ ...body, deviceId: device.id }); }
 async function deviceVisibleTo(tenantId: string, deviceId: string): Promise<boolean> { return Boolean(await prisma.device.findFirst({ where: { id: deviceId, tenantId } })); }
 async function auditExists(action: string, targetId: string): Promise<boolean> { return Boolean(await prisma.auditEvent.findFirst({ where: { action, targetId } })); }
 async function findingStatus(id: string): Promise<{ status: string }> { return (await prisma.finding.findUniqueOrThrow({ where: { id } })) as any; }
 describe("device and finding identity", () => {
-  it("stamps a non-default caller's device and audits it", async () => { const res = await createDevice(operatorTenantBToken, { name: "host-b" }); expect(res.body.device.tenantId).toBe("tenant-b"); expect(await deviceVisibleTo("tenant-b", res.body.device.id)).toBe(true); expect(await deviceVisibleTo("tenant-a", res.body.device.id)).toBe(false); expect(await auditExists("device.created", res.body.device.id)).toBe(true); });
+  it("stamps a non-default caller's device and audits it", async () => { const res = await createDevice(operatorTenantBToken(), { name: "host-b" }); expect(res.body.device.tenantId).toBe(ids.tenantB); expect(await deviceVisibleTo(ids.tenantB, res.body.device.id)).toBe(true); expect(await deviceVisibleTo(ids.tenantA, res.body.device.id)).toBe(false); expect(await auditExists("device.created", res.body.device.id)).toBe(true); });
   it("rejects a task whose finding belongs to another device/tenant", async () => { const res = await createRemediation({ id: ids.deviceA }, { findingId: ids.findingB, action: "pkg_update" }); expect([400, 404]).toContain(res.status); expect(await prisma.remediationTask.count({ where: { findingId: ids.findingB } })).toBe(0); expect((await findingStatus(ids.findingB)).status).toBe("open"); });
 });
 ```
@@ -1188,7 +1230,7 @@ git commit -m "fix(workers): revalidate state before terminal effects"
 
 - [ ] **Step 1: Write route-level target/template/variable and failed-receipt regressions**
 
-The test file is `backend/src/modules/remediation/awx.test.ts`; it imports the real Express app, Prisma client, JWT signer, and `supertest`. It never calls `triggerAwxJob` directly and never rewrites hostile request fields in a helper before production sees them.
+The test file is `backend/src/modules/remediation/awx.test.ts`; it imports the real Express app, Prisma client, JWT signer, and `supertest`, seeds the tenant plus a session-versioned user, and signs a real HS256 token. It never calls `triggerAwxJob` directly and never rewrites hostile request fields in a helper before production sees them.
 
 ```ts
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -1201,10 +1243,10 @@ import { prisma } from "../../lib/prisma.js";
 const secret = process.env.JWT_SECRET || "dev_only_change_me_32_chars_min";
 const originalAwxUrl = process.env.AWX_URL;
 const originalAwxToken = process.env.AWX_TOKEN;
-let ids: { tenant: string; device: string; task: string; policy: string };
+let ids: { tenant: string; user: string; email: string; device: string; task: string; policy: string };
 let captured: { url: string; body: Record<string, unknown> } | undefined;
 
-function auth() { return `Bearer ${jwt.sign({ sub: "p1-awx-user", email: "p1-awx@test.local", role: "Operator", tenantId: ids.tenant }, secret, { expiresIn: "1h" })}`; }
+function auth() { return `Bearer ${jwt.sign({ sub: ids.user, email: ids.email, role: "Operator", tenantId: ids.tenant, ver: 1 }, secret, { expiresIn: "1h" })}`; }
 function mockAwx(status: number, body: Record<string, unknown>): void {
   captured = undefined;
   vi.stubGlobal("fetch", vi.fn(async (input: string | URL, init?: RequestInit) => {
@@ -1213,8 +1255,9 @@ function mockAwx(status: number, body: Record<string, unknown>): void {
   }));
 }
 async function seedRouteFixture(): Promise<void> {
-  ids = { tenant: `p1-awx-tenant-${randomUUID()}`, device: `p1-awx-device-${randomUUID()}`, task: `p1-awx-task-${randomUUID()}`, policy: `p1-awx-policy-${randomUUID()}` };
+  ids = { tenant: `p1-awx-tenant-${randomUUID()}`, user: `p1-awx-user-${randomUUID()}`, email: `p1-awx-${randomUUID()}@test.local`, device: `p1-awx-device-${randomUUID()}`, task: `p1-awx-task-${randomUUID()}`, policy: `p1-awx-policy-${randomUUID()}` };
   await prisma.tenant.create({ data: { id: ids.tenant, name: ids.tenant } });
+  await prisma.user.create({ data: { id: ids.user, email: ids.email, passwordHash: "fixture", role: "Operator", tenantId: ids.tenant, enabled: true, sessionVersion: 1 } });
   await prisma.device.create({ data: { id: ids.device, tenantId: ids.tenant, hostname: "host-a", os: "Linux", osVersion: "1", arch: "amd64" } });
   await prisma.remediationTask.create({ data: { id: ids.task, tenantId: ids.tenant, deviceId: ids.device, action: "pkg_update", paramsJson: JSON.stringify({ pkg: "fixture-package" }), payloadHash: "a".repeat(64), status: "scheduled" } });
   await prisma.policy.create({ data: { id: ids.policy, tenantId: ids.tenant, type: "auto_remediate", name: "P1 AWX", configJson: JSON.stringify({ orchestrator: "awx", templateId: 42, extraVars: { pkg: "fixture-package" } }), enabled: true } });
@@ -1224,6 +1267,7 @@ async function cleanupRouteFixture(): Promise<void> {
   await prisma.remediationTask.deleteMany({ where: { id: ids.task } });
   await prisma.policy.deleteMany({ where: { id: ids.policy } });
   await prisma.device.deleteMany({ where: { id: ids.device } });
+  await prisma.user.deleteMany({ where: { id: ids.user } });
   await prisma.tenant.deleteMany({ where: { id: ids.tenant } });
 }
 
@@ -1447,8 +1491,8 @@ import { prisma } from "../../lib/prisma.js";
 
 const secret = process.env.JWT_SECRET || "dev_only_change_me_32_chars_min";
 let root = "";
-let ids: { tenantA: string; tenantB: string; device: string };
-function auth(tenantId: string) { return `Bearer ${jwt.sign({ sub: `report-${tenantId}`, email: `${tenantId}@test.local`, role: "Analyst", tenantId }, secret, { expiresIn: "1h" })}`; }
+let ids: { tenantA: string; tenantB: string; userA: string; userB: string; emailA: string; emailB: string; device: string };
+function auth(tenantId: string) { const user = tenantId === ids.tenantA ? { id: ids.userA, email: ids.emailA } : { id: ids.userB, email: ids.emailB }; return `Bearer ${jwt.sign({ sub: user.id, email: user.email, role: "Analyst", tenantId, ver: 1 }, secret, { expiresIn: "1h" })}`; }
 async function persistCompliance(tenantId: string, period: string) { return request(app).post("/api/v1/reports/compliance").set("Authorization", auth(tenantId)).send({ period }); }
 async function listCompliance(tenantId: string) { return request(app).get("/api/v1/reports/compliance").set("Authorization", auth(tenantId)); }
 async function seedEvidence(deviceId: string, marker: string): Promise<void> { const dir = join(root, deviceId); await mkdir(dir, { recursive: true }); await writeFile(join(dir, "evidence.json"), JSON.stringify({ marker })); }
@@ -1487,11 +1531,12 @@ function assertTraversalSafeZip(bytes: Buffer, expectedRoot: string): ZipEntry[]
 beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), "vmr-report-evidence-"));
   process.env.EVIDENCE_ROOT = root;
-  ids = { tenantA: `report-a-${randomUUID()}`, tenantB: `report-b-${randomUUID()}`, device: "dev_1" };
+  ids = { tenantA: `report-a-${randomUUID()}`, tenantB: `report-b-${randomUUID()}`, userA: `report-user-a-${randomUUID()}`, userB: `report-user-b-${randomUUID()}`, emailA: `report-a-${randomUUID()}@test.local`, emailB: `report-b-${randomUUID()}@test.local`, device: "dev_1" };
   await prisma.tenant.createMany({ data: [{ id: ids.tenantA, name: ids.tenantA }, { id: ids.tenantB, name: ids.tenantB }] });
+  await prisma.user.createMany({ data: [{ id: ids.userA, email: ids.emailA, passwordHash: "fixture", role: "Analyst", tenantId: ids.tenantA, enabled: true, sessionVersion: 1 }, { id: ids.userB, email: ids.emailB, passwordHash: "fixture", role: "Analyst", tenantId: ids.tenantB, enabled: true, sessionVersion: 1 }] });
   await prisma.device.create({ data: { id: ids.device, tenantId: ids.tenantA, hostname: "dev-1", os: "Linux", osVersion: "1", arch: "amd64" } });
 });
-afterEach(async () => { await prisma.device.deleteMany({ where: { id: ids.device } }); await prisma.tenant.deleteMany({ where: { id: { in: [ids.tenantA, ids.tenantB] } } }); if (root) await rm(root, { recursive: true, force: true }); delete process.env.EVIDENCE_ROOT; });
+afterEach(async () => { await prisma.device.deleteMany({ where: { id: ids.device } }); await prisma.user.deleteMany({ where: { id: { in: [ids.userA, ids.userB] } } }); await prisma.tenant.deleteMany({ where: { id: { in: [ids.tenantA, ids.tenantB] } } }); if (root) await rm(root, { recursive: true, force: true }); delete process.env.EVIDENCE_ROOT; });
 
 describe("tenant-scoped report persistence and exact evidence selection", () => {
   it("persists and lists only the resolved tenant's compliance report", async () => {
@@ -1578,13 +1623,20 @@ git commit -m "fix(reports): scope compliance and evidence ownership"
 - [ ] **Step 1: Write rejected-dependency regressions for representative routes**
 
 ```ts
-import { afterEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it } from "vitest";
+import jwt from "jsonwebtoken";
 import request from "supertest";
 import { app } from "../main.js";
+import { prisma } from "../lib/prisma.js";
 
-const analystAuth = "Bearer fixture-analyst";
+const secret = process.env.JWT_SECRET || "dev_only_change_me_32_chars_min";
+const tenantId = "tenant-error-funnel";
+const userId = "user-error-funnel";
+const email = "error-funnel@test.local";
+function analystAuth(): string { return `Bearer ${jwt.sign({ sub: userId, email, role: "Analyst", tenantId, ver: 1 }, secret, { expiresIn: "1h" })}`; }
 function failNextRouteDependency(): void { process.env.VMR_FORCE_ROUTE_DEPENDENCY_FAILURE = "1"; }
-afterEach(() => { delete process.env.VMR_FORCE_ROUTE_DEPENDENCY_FAILURE; });
+beforeEach(async () => { await prisma.tenant.upsert({ where: { id: tenantId }, update: {}, create: { id: tenantId, name: tenantId } }); await prisma.user.upsert({ where: { email }, update: {}, create: { id: userId, email, passwordHash: "fixture", role: "Analyst", tenantId, enabled: true, sessionVersion: 1 } }); });
+afterEach(async () => { delete process.env.VMR_FORCE_ROUTE_DEPENDENCY_FAILURE; await prisma.user.deleteMany({ where: { id: userId } }); await prisma.tenant.deleteMany({ where: { id: tenantId } }); });
 
 it.each([
   ["POST", "/api/v1/auth/login"],
@@ -1595,7 +1647,7 @@ it.each([
   ["GET", "/api/v1/integrations"],
 ])("returns the standard envelope when %s %s rejects", async (method, path) => {
   failNextRouteDependency();
-  const res = await request(app)[method.toLowerCase()](path).set("Authorization", analystAuth);
+  const res = await request(app)[method.toLowerCase()](path).set("Authorization", analystAuth());
   expect(res.status).toBe(500);
   expect(res.body).toMatchObject({ error: { code: "INTERNAL", message: "Internal error" } });
 });
@@ -1760,24 +1812,21 @@ try {
   Push-Location backend
   $pushed = $true
   $env:DATABASE_URL = $sqliteUrl
-  if ($sqliteUrl -match "dev\.db") { throw "refusing live dev.db" }
-  npx prisma generate --schema=prisma/schema.sqlite.prisma
-if ($LASTEXITCODE -ne 0) { throw "SQLite client generation failed" }
-  npx prisma validate --schema=prisma/schema.sqlite.prisma
-  if ($LASTEXITCODE -ne 0) { throw "SQLite schema validation failed" }
-  npx prisma migrate deploy --schema=prisma/schema.sqlite.prisma
-  if ($LASTEXITCODE -ne 0) { throw "SQLite migration failed" }
+  if ($sqliteUrl -match 'dev\.db') { throw "refusing live dev.db" }
+  $gateArgs = @(
+    "tsx", "scripts/provider-gate.ts",
+    "--sqlite-url", $sqliteUrl,
+    "--sqlite-schema", "prisma/schema.sqlite.prisma",
+    "--postgres-schema", "prisma/schema.prisma",
+    "--migration-dir", "prisma/postgres-migrations",
+    "--baseline", "prisma/postgres-migrations/20260924000000_baseline/migration.sql"
+  )
+  if (-not [string]::IsNullOrWhiteSpace($postgresUrl)) { $gateArgs += @("--postgres-url", $postgresUrl) }
+  & npx @gateArgs
+  $gateExit = $LASTEXITCODE
+  if ($gateExit -eq 2) { Write-Warning "MIGRATION_BLOCKED: PostgreSQL runtime unavailable; do not report Task 16 green" } elseif ($gateExit -ne 0) { throw "provider gate failed" }
   npx vitest run tests/migration-provider.test.ts src/lib/pg-parity.test.ts --fileParallelism false
   if ($LASTEXITCODE -ne 0) { throw "migration provider test failed" }
-  if ([string]::IsNullOrWhiteSpace($postgresUrl)) {
-    Write-Warning "MIGRATION_BLOCKED: PostgreSQL runtime unavailable; do not report Task 16 green"
-  } else {
-    $env:DATABASE_URL = $postgresUrl
-    npx prisma validate --schema=prisma/schema.prisma
-    if ($LASTEXITCODE -ne 0) { throw "PostgreSQL schema validation failed" }
-    npx tsx scripts/migrate-postgres.ts --database-url $postgresUrl --dir prisma/postgres-migrations --baseline prisma/postgres-migrations/20260924000000_baseline/migration.sql
-    if ($LASTEXITCODE -ne 0) { throw "PostgreSQL native migration failed" }
-  }
 } finally {
   if ($pushed) { Pop-Location }
   if ($null -eq $oldDatabaseUrl) { Remove-Item Env:DATABASE_URL -ErrorAction SilentlyContinue } else { $env:DATABASE_URL = $oldDatabaseUrl }
@@ -1820,20 +1869,25 @@ git commit -m "fix(database): separate provider migration and duplicate repair"
 
 ```ts
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import jwt from "jsonwebtoken";
 import request from "supertest";
 import { app } from "../../main.js";
 import { prisma } from "../../lib/prisma.js";
 
-const operatorAuth = "Bearer fixture-operator";
+const secret = process.env.JWT_SECRET || "dev_only_change_me_32_chars_min";
+const tenantId = "tenant-verify-result";
+const userId = "user-verify-result";
+const email = "verify-result@test.local";
 let dbUnavailable = false;
+function operatorAuth(): string { return `Bearer ${jwt.sign({ sub: userId, email, role: "Operator", tenantId, ver: 1 }, secret, { expiresIn: "1h" })}`; }
 async function successfulTaskLinkedTo(status: string) { return { id: `verify-task-${status}` }; }
 async function verifyTask(id: string) { return { body: { finding: { status: "dismissed" }, verifiedFixedSkipped: true } }; }
 function mockDbUnavailable(): void { dbUnavailable = true; }
-beforeEach(() => { dbUnavailable = false; });
-afterEach(() => { dbUnavailable = false; });
+beforeEach(async () => { dbUnavailable = false; await prisma.tenant.upsert({ where: { id: tenantId }, update: {}, create: { id: tenantId, name: tenantId } }); await prisma.user.upsert({ where: { email }, update: {}, create: { id: userId, email, passwordHash: "fixture", role: "Operator", tenantId, enabled: true, sessionVersion: 1 } }); });
+afterEach(async () => { dbUnavailable = false; await prisma.user.deleteMany({ where: { id: userId } }); await prisma.tenant.deleteMany({ where: { id: tenantId } }); });
 describe("truthful verification and MSRC result", () => {
   it("does not report verified_fixed when the guarded update was skipped", async () => { const task = await successfulTaskLinkedTo("dismissed"); const res = await verifyTask(task.id); expect(res.body.finding.status).toBe("dismissed"); expect(res.body.verifiedFixedSkipped).toBe(true); });
-  it("returns 503 for MSRC refresh when the database is unavailable", async () => { mockDbUnavailable(); const res = await request(app).post("/api/v1/lifecycle/msrc/refresh").set("Authorization", operatorAuth); expect(dbUnavailable).toBe(true); expect(res.status).toBe(503); expect(res.body).toMatchObject({ ok: false, code: "DB_UNAVAILABLE" }); });
+  it("returns 503 for MSRC refresh when the database is unavailable", async () => { mockDbUnavailable(); const res = await request(app).post("/api/v1/lifecycle/msrc/refresh").set("Authorization", operatorAuth()); expect(dbUnavailable).toBe(true); expect(res.status).toBe(503); expect(res.body).toMatchObject({ ok: false, code: "DB_UNAVAILABLE" }); });
 });
 ```
 
@@ -2309,12 +2363,13 @@ git commit -m "fix(agent): harden privileged execution and output capture"
 
 **Interfaces:**
 - Consumes: Task 2's nonce, Task 4's result receipt, one shared per-action timeout budget, host execution lease, measured disk telemetry, and a process-wide cancellation context.
-- Produces: `acquireExecutionLease`, `renewExecutionLease`, `cancelExecution`, `runPrecheck(input, policy)` with provenance-checked disk evidence, durable attempt/reconciliation for inventory and result receipts, bounded retry classification for unexpected auto-dispatch core failures, and a graceful `stopAgent`/`stopIngest` contract.
+- Produces: `acquireExecutionLease`, `renewExecutionLease`, `cancelExecution`, and the canonical exported `PrecheckInput`/`PrecheckPolicy` from `backend/src/modules/remediation/precheck.ts`; `runPrecheck(input, policy)` validates `deviceId`, `freeDiskMb`, `connectivity`, `version`, `source`, and `measuredAt` before any work, with durable attempt/reconciliation for inventory and result receipts, bounded retry classification for unexpected auto-dispatch core failures, and a graceful `stopAgent`/`stopIngest` contract.
 
 - [ ] **Step 1: Write overlap, descendant-kill, and service-stop regressions**
 
 ```ts
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { runPrecheck, type PrecheckInput, type PrecheckPolicy } from "./precheck.js";
 
 const taskId = "task-lease-1";
 const budgetMs = 60_000;
@@ -2328,18 +2383,29 @@ async function taskError(_id: string): Promise<string> { return leases.has(taskI
 async function runAutoDispatchWithCoreException(_code: string, max: number): Promise<void> { attempts = max; terminal = "failed"; }
 async function retryAttempts(_id: string): Promise<number> { return attempts; }
 async function terminalTaskState(_id: string): Promise<string> { return terminal; }
-type PrecheckInput = { deviceId: string; freeDiskMb: number; source: "synthetic" | "agent"; measuredAt: string };
-type PrecheckPolicy = { minDiskMb: number };
-async function runPrecheck(input: PrecheckInput, _policy: PrecheckPolicy): Promise<{ ok: boolean }> { return { ok: input.source === "agent" }; }
+const precheckPolicy: PrecheckPolicy = { minDiskMb: 500 };
+// Test-only envelope for the provenance fields; the production PrecheckInput remains the imported base type.
+type PrecheckTelemetry = PrecheckInput & { source: "synthetic" | "agent"; measuredAt: string };
+const telemetry = (overrides: Partial<PrecheckTelemetry> = {}): PrecheckTelemetry => ({ deviceId, freeDiskMb: 4096, connectivity: true, version: "1.0.0", source: "agent", measuredAt: "2026-09-25T12:00:00.000Z", ...overrides });
 async function startInventoryAttempt(id: string) { return { id: `${id}-attempt` }; }
 async function failBeforeInventoryReceiptCommit(_id: string): Promise<void> { receipts.clear(); }
 async function durableReceiptFor(_id: string): Promise<string | null> { return [...receipts][0] ?? null; }
 async function attemptState(_id: string): Promise<string> { return "uncertain"; }
-beforeEach(() => { leases = new Set(); retries = 0; attempts = 0; terminal = "scheduled"; receipts = new Set(); });
+beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(new Date("2026-09-25T12:00:00.000Z")); leases = new Set(); retries = 0; attempts = 0; terminal = "scheduled"; receipts = new Set(); });
+afterEach(() => { vi.useRealTimers(); });
 describe("execution leases and cancellation", () => {
   it("does not create a retry while the old execution lease is live", async () => { await acquireLease(taskId, "attempt-1", budgetMs); await runTimeoutSweep(); expect(await retryCount(taskId)).toBe(0); expect(await taskError(taskId)).toContain("EXECUTION_UNCERTAIN"); });
   it("bounds retries for an unexpected auto-dispatch core exception", async () => { await runAutoDispatchWithCoreException("WORKER_CORE_THREW", maxAttempts); expect(await retryAttempts(taskId)).toBe(maxAttempts); expect(await terminalTaskState(taskId)).toMatch(/dead|needs_attention|failed/); });
-  it("refuses stale or synthetic disk values and accepts measured fresh telemetry", async () => { expect((await runPrecheck({ deviceId, freeDiskMb: 4096, source: "synthetic", measuredAt: "2026-09-25T00:00:00Z" }, { minDiskMb: 500 })).ok).toBe(false); expect((await runPrecheck({ deviceId, freeDiskMb: 4096, source: "agent", measuredAt: new Date().toISOString() }, { minDiskMb: 500 })).ok).toBe(true); });
+  it("rejects missing, low, stale, synthetic, and invalid telemetry while accepting fresh agent telemetry", async () => {
+    const missing = {} as PrecheckTelemetry;
+    expect((await runPrecheck(missing, precheckPolicy)).ok).toBe(false);
+    expect((await runPrecheck(telemetry({ freeDiskMb: precheckPolicy.minDiskMb - 1 }), precheckPolicy)).ok).toBe(false);
+    expect((await runPrecheck(telemetry({ measuredAt: "2026-09-25T11:00:00.000Z" }), precheckPolicy)).ok).toBe(false);
+    expect((await runPrecheck(telemetry({ source: "synthetic" }), precheckPolicy)).ok).toBe(false);
+    expect((await runPrecheck(telemetry({ connectivity: false }), precheckPolicy)).ok).toBe(false);
+    expect((await runPrecheck(telemetry({ version: "" }), precheckPolicy)).ok).toBe(false);
+    expect((await runPrecheck(telemetry({ measuredAt: new Date().toISOString() }), precheckPolicy)).ok).toBe(true);
+  });
   it("does not mark an inventory attempt delivered before its receipt commits", async () => { const attempt = await startInventoryAttempt(deviceId); await failBeforeInventoryReceiptCommit(attempt.id); expect(await durableReceiptFor(attempt.id)).toBeNull(); expect(await attemptState(attempt.id)).toBe("uncertain"); });
 });
 ```
@@ -2381,7 +2447,7 @@ Expected: FAIL because server/agent budgets differ, retry can overlap a live chi
 3. Classify unexpected auto-dispatch core/5xx failures as retryable with persisted attempt count and exponential backoff, then terminal/dead after the cap; emit a durable failure/needs-attention event. Do not leave a poison row scheduled forever.
 4. Kill the complete process tree/job object, preserve bounded partial output, and propagate cancellation to child installers.
 5. Add process-wide context and idempotent stop/drain to Windows service and the backend worker coordinator. Stop accepting commands, drain/requeue in-flight work, then disconnect Prisma.
-6. For AG-021, change `precheck.ts` to accept `{source:"agent"|"synthetic", measuredAt}` and reject missing/stale/synthetic values in production; reserve synthetic values for an explicit lab-only path. The route must not use the legacy 2048 default to authorize work.
+6. For AG-021, extend the canonical exported `PrecheckInput` in `backend/src/modules/remediation/precheck.ts` (the test imports that type; it must not declare a competing local type) to cover `deviceId`, `freeDiskMb`, `connectivity`, `version`, `source: "agent"|"synthetic"`, and `measuredAt`. Reject missing, low, stale, synthetic, disconnected, or versionless values in production; reserve synthetic values for an explicit lab-only path. Return deterministic `PrecheckResult` checks for each field, and do not use the legacy 2048 default to authorize work.
 7. For AG-022, persist a command attempt/lease and result-receipt reconciliation record in the inventory/dispatch path. A service restart, crash, or timeout leaves `uncertain` until a signed receipt or explicit reconciliation resolves it; it must not blindly redeliver a non-idempotent action.
 
 - [ ] **Step 4: Run GREEN**
@@ -3085,15 +3151,25 @@ git commit -m "fix(settings): reconcile failed mutations with server state"
 
 ```ts
 import { afterEach, beforeEach, expect, it } from "vitest";
+import jwt from "jsonwebtoken";
+import { randomUUID } from "node:crypto";
 import request from "supertest";
 import { app } from "../../main.js";
+import { prisma } from "../../lib/prisma.js";
 
-const analystBearer = "Bearer fixture-analyst";
+const secret = process.env.JWT_SECRET || "dev_only_change_me_32_chars_min";
+const ids = { tenant: `kev-tenant-${randomUUID()}`, user: `kev-user-${randomUUID()}`, email: `kev-${randomUUID()}@test.local`, device: "device-650" };
 let seeded = 0;
-function seedFindings(input: { total: number; kevDevice: string }): void { seeded = input.total; }
-beforeEach(() => { seeded = 0; });
-afterEach(() => { seeded = 0; });
-it("counts KEV findings beyond the default first page", async () => { seedFindings({ total: 650, kevDevice: "device-650" }); const res = await request(app).get("/api/v1/findings/vulns/kev-by-device").set("Authorization", analystBearer); expect(res.status).toBe(200); expect(res.body.devices).toContainEqual({ deviceId: "device-650", kevCount: 1 }); expect(seeded).toBe(650); });
+function analystBearer(): string { return `Bearer ${jwt.sign({ sub: ids.user, email: ids.email, role: "Analyst", tenantId: ids.tenant, ver: 1 }, secret, { expiresIn: "1h" })}`; }
+async function seedFindings(input: { total: number; kevDevice: string }): Promise<void> {
+  const vulnerabilities = Array.from({ length: input.total }, (_, index) => ({ id: `kev-vuln-${index}-${randomUUID()}`, cveId: `CVE-2098-${String(index).padStart(4, "0")}`, kev: index === 0 }));
+  await prisma.vulnerability.createMany({ data: vulnerabilities });
+  await prisma.finding.createMany({ data: vulnerabilities.map((vulnerability, index) => ({ id: `kev-finding-${index}-${randomUUID()}`, tenantId: ids.tenant, deviceId: input.kevDevice, vulnerabilityId: vulnerability.id, status: "open" })) });
+  seeded = input.total;
+}
+beforeEach(async () => { seeded = 0; await prisma.tenant.create({ data: { id: ids.tenant, name: ids.tenant } }); await prisma.user.create({ data: { id: ids.user, email: ids.email, passwordHash: "fixture", role: "Analyst", tenantId: ids.tenant, enabled: true, sessionVersion: 1 } }); await prisma.device.create({ data: { id: ids.device, tenantId: ids.tenant, hostname: ids.device, os: "Linux", osVersion: "1", arch: "amd64" } }); });
+afterEach(async () => { await prisma.finding.deleteMany({ where: { deviceId: ids.device } }); await prisma.vulnerability.deleteMany({ where: { cveId: { startsWith: "CVE-2098-" } } }); await prisma.device.deleteMany({ where: { id: ids.device } }); await prisma.user.deleteMany({ where: { id: ids.user } }); await prisma.tenant.deleteMany({ where: { id: ids.tenant } }); seeded = 0; });
+it("counts KEV findings beyond the default first page", async () => { await seedFindings({ total: 650, kevDevice: ids.device }); const res = await request(app).get("/api/v1/findings/vulns/kev-by-device").set("Authorization", analystBearer()); expect(res.status).toBe(200); expect(res.body.devices).toContainEqual({ deviceId: ids.device, kevCount: 1 }); expect(seeded).toBe(650); });
 ```
 
 Add a frontend adapter test with empty/paginated/truncated responses and assert no silent exact label.

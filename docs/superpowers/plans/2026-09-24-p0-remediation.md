@@ -919,7 +919,7 @@ git commit -m "fix(agent): enforce signed dry-run execution"
 ```ts
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createHash, createPrivateKey, createPublicKey, sign } from "node:crypto";
-import { prisma } from "../src/lib/prisma.js";
+import { prisma } from "./prisma.js";
 
 const devicePublic = "K01Rn8LpGh_K-UtZVprfpZG4yKp-YI_ZGTCSFYxmJ9g";
 const devicePrivate = "G9M5NzlJr91_7o3I7MalaZQVY-8KB_dUI2wl3N4ZTao";
