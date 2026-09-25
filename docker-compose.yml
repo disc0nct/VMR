@@ -85,9 +85,15 @@ services:
       redis: { condition: service_started, required: false }
       nats: { condition: service_started, required: false }
       minio: { condition: service_started, required: false }
-    # /app/dist anonymous volume keeps the image-built output visible even though
-    # ./backend is bind-mounted over /app (fresh clones have no local dist/).
-    volumes: [./backend:/app, /app/node_modules, /app/dist, ./tls:/tls:ro]
+    # /app/dist and /app/dist-scripts anonymous volumes keep the image-built
+    # output visible even though ./backend is bind-mounted over /app (fresh
+    # clones have no local dist/ or dist-scripts/). dist-scripts holds the
+    # PostgreSQL migration runner that ENTRYPOINT /usr/local/bin/vmr-entrypoint.sh
+    # executes BEFORE `node dist/main.js`; without the volume the bind mount
+    # hides it and the container dies on MODULE_NOT_FOUND instead of migrating.
+    # The entrypoint is deliberately not overridden here: an `entrypoint:` key
+    # would remove the migration step entirely.
+    volumes: [./backend:/app, /app/node_modules, /app/dist, /app/dist-scripts, ./tls:/tls:ro]
 
   frontend:
     build:

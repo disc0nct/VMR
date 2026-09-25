@@ -1,0 +1,32 @@
+{
+  // The build project for the OPERATIONAL scripts that must ship in the built
+  // artifact. backend/tsconfig.json is rootDir "src", so nothing under
+  // scripts/ was ever emitted into dist/ - which is how
+  // scripts/migrate-postgres.ts ended up referenced by nothing at all and the
+  // PostgreSQL deployment shipped with no CommandNonce / CommandResultReceipt /
+  // DeviceResultKey tables (every dispatch 500s, every device result 401s).
+  //
+  // Separate project, separate outDir: `npm run build` must still emit ONLY
+  // src into dist/ (dist/main.js is the container entrypoint and shipping
+  // unrelated scripts there would change what it loads), while the migration
+  // runner lands in dist-scripts/ and is executed by docker-entrypoint.sh
+  // before the server starts. Fail-closed: a non-zero migration exit stops the
+  // container rather than starting a half-migrated database.
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "esModuleInterop": true,
+    "allowSyntheticDefaultImports": true,
+    "strict": true,
+    "outDir": "dist-scripts",
+    "rootDir": "scripts",
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    "declaration": false,
+    "sourceMap": false,
+    "resolveJsonModule": true
+  },
+  "include": ["scripts/migrate-postgres.ts"],
+  "exclude": ["node_modules", "dist", "dist-scripts"]
+}
