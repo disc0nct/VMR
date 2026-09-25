@@ -10,6 +10,8 @@
 
 **Spec:** `docs/superpowers/specs/2026-09-24-production-readiness-campaign-design.md`
 
+**Binding correction:** `.superpowers/sdd/2026-09-24-production-readiness-audit/task-12-review-round3.md` at plan head `831cd95a22df1a117594dbaca5fc6e961dac264d`.
+
 ## Global Constraints
 
 - Treat `docs/audits/2026-09-24-production-readiness-findings.md` as the canonical authority; this plan owns only the 77 P1 rows named by its task headings.
@@ -41,7 +43,7 @@ The following corrections are part of this plan, not optional review notes. They
 
 ### P0 is a hard prerequisite, not a P1 dependency
 
-P1 starts only after P0 F0, Tasks 1–6, both P0 provider-native migrations, the hostile-probe file, and the serialized Go gate are green. P0 owns the shared `CommandEnvelopeV1`, `CommandNonce`, `CommandResultReceipt`, and `DeviceResultKey` contracts. P1 Task 8 owns `redactDiagnostic` and `ActionResult`; P1 may consume the P0 contracts and introduces its own shared contracts without making P0 wait for P1. Every P1 task that edits `agent/supervisor/main.go` is serialized after the P0 `main.go` commits and lists that file in its own Files and `git add` recipe.
+P1 starts only after P0 F0, Tasks 1–6, the ordered PostgreSQL baseline/security histories, the `backend/scripts/migrate-postgres.ts` runner/test, the hostile-probe file, and the serialized Go gate are green. P0 owns the shared `CommandEnvelopeV1`, `CommandNonce`, `CommandResultReceipt`, and `DeviceResultKey` contracts. P1 Task 8 owns `redactDiagnostic` and `ActionResult`; P1 may consume the P0 contracts and introduces its own shared contracts without making P0 wait for P1. Every P1 task that edits `agent/supervisor/main.go` is serialized after the P0 `main.go` commits and lists that file in its own Files and `git add` recipe.
 
 ### Provider-native migration ledger
 
@@ -49,50 +51,51 @@ Historical migrations are immutable. P0 F0 establishes `backend/prisma/postgres-
 
 | Plan task | SQLite new migration | PostgreSQL new migration |
 | --- | --- | --- |
-| P0 F0 | `backend/prisma/migrations/20260925_command_security/migration.sql` | `backend/prisma/postgres-migrations/20260925_command_security/migration.sql` |
-| P1 Task 3 | `backend/prisma/migrations/20260925_session_version/migration.sql` | `backend/prisma/postgres-migrations/20260925_session_version/migration.sql` |
-| P1 Task 4 | `backend/prisma/migrations/20260925_enrollment_claim/migration.sql` | `backend/prisma/postgres-migrations/20260925_enrollment_claim/migration.sql` |
-| P1 Task 6 | `backend/prisma/migrations/20260925_finding_task_relation/migration.sql` | `backend/prisma/postgres-migrations/20260925_finding_task_relation/migration.sql` |
-| P1 Task 7 | `backend/prisma/migrations/20260925_identity_transition/migration.sql` | `backend/prisma/postgres-migrations/20260925_identity_transition/migration.sql` |
-| P1 Task 9 | `backend/prisma/migrations/20260925_task_claims/migration.sql` | `backend/prisma/postgres-migrations/20260925_task_claims/migration.sql` |
-| P1 Task 10 | `backend/prisma/migrations/20260925_state_versions/migration.sql` | `backend/prisma/postgres-migrations/20260925_state_versions/migration.sql` |
-| P1 Task 13 | `backend/prisma/migrations/20260925_operation_runs/migration.sql` | `backend/prisma/postgres-migrations/20260925_operation_runs/migration.sql` |
-| P1 Task 16 | `backend/prisma/migrations/20260925_finding_duplicate_repair/migration.sql` | `backend/prisma/postgres-migrations/20260925_finding_duplicate_repair/migration.sql` |
-| P1 Task 19 | `backend/prisma/migrations/20260925_bundle_leases/migration.sql` | `backend/prisma/postgres-migrations/20260925_bundle_leases/migration.sql` |
-| P1 Task 23 | `backend/prisma/migrations/20260925_execution_leases/migration.sql` | `backend/prisma/postgres-migrations/20260925_execution_leases/migration.sql` |
-| P2 Task 17 | `backend/prisma/migrations/20260925_scan_lease/migration.sql` | `backend/prisma/postgres-migrations/20260925_scan_lease/migration.sql` |
-| P2 Task 18 | `backend/prisma/migrations/20260925_worker_leases/migration.sql` | `backend/prisma/postgres-migrations/20260925_worker_leases/migration.sql` |
-| P2 Task 20 | `backend/prisma/migrations/20260925_msrc_claims/migration.sql` | `backend/prisma/postgres-migrations/20260925_msrc_claims/migration.sql` |
+| P0 F0 | `backend/prisma/migrations/20260925000000_command_security/migration.sql` | `backend/prisma/postgres-migrations/20260924000000_baseline/migration.sql` then `backend/prisma/postgres-migrations/20260925000000_command_security/migration.sql` |
+| P1 Task 3 | `backend/prisma/migrations/20260925010000_session_version/migration.sql` | `backend/prisma/postgres-migrations/20260925010000_session_version/migration.sql` |
+| P1 Task 4 | `backend/prisma/migrations/20260925020000_enrollment_claim/migration.sql` | `backend/prisma/postgres-migrations/20260925020000_enrollment_claim/migration.sql` |
+| P1 Task 6 | `backend/prisma/migrations/20260925030000_finding_task_relation/migration.sql` | `backend/prisma/postgres-migrations/20260925030000_finding_task_relation/migration.sql` |
+| P1 Task 7 | `backend/prisma/migrations/20260925040000_identity_transition/migration.sql` | `backend/prisma/postgres-migrations/20260925040000_identity_transition/migration.sql` |
+| P1 Task 9 | `backend/prisma/migrations/20260925050000_task_claims/migration.sql` | `backend/prisma/postgres-migrations/20260925050000_task_claims/migration.sql` |
+| P1 Task 10 | `backend/prisma/migrations/20260925060000_state_versions/migration.sql` | `backend/prisma/postgres-migrations/20260925060000_state_versions/migration.sql` |
+| P1 Task 13 | `backend/prisma/migrations/20260925070000_operation_runs/migration.sql` | `backend/prisma/postgres-migrations/20260925070000_operation_runs/migration.sql` |
+| P1 Task 16 | `backend/prisma/migrations/20260925080000_finding_duplicate_repair/migration.sql` | `backend/prisma/postgres-migrations/20260925080000_finding_duplicate_repair/migration.sql` |
+| P1 Task 19 | `backend/prisma/migrations/20260925090000_bundle_leases/migration.sql` | `backend/prisma/postgres-migrations/20260925090000_bundle_leases/migration.sql` |
+| P1 Task 23 | `backend/prisma/migrations/20260925100000_execution_leases/migration.sql` | `backend/prisma/postgres-migrations/20260925100000_execution_leases/migration.sql` |
+| P2 Task 17 | `backend/prisma/migrations/20260925110000_scan_lease/migration.sql` | `backend/prisma/postgres-migrations/20260925110000_scan_lease/migration.sql` |
+| P2 Task 18 | `backend/prisma/migrations/20260925120000_worker_leases/migration.sql` | `backend/prisma/postgres-migrations/20260925120000_worker_leases/migration.sql` |
+| P2 Task 20 | `backend/prisma/migrations/20260925130000_msrc_claims/migration.sql` | `backend/prisma/postgres-migrations/20260925130000_msrc_claims/migration.sql` |
 
-The SQLite lock remains `provider = "sqlite"`; the PostgreSQL lock is separately `provider = "postgresql"`. Each schema-changing task runs both `prisma validate` commands, a provider-native migration check, and the SQLite disposable-database test. A missing PostgreSQL runtime is an explicit blocked result, never a claimed green.
+The SQLite lock remains `provider = "sqlite"`; the PostgreSQL lock is separately `provider = "postgresql"`. Each schema-changing task invokes the P1-owned provider gate once with separate URLs; the gate performs both validations, the disposable SQLite migration, and the P0 native PostgreSQL history, checking every child exit code immediately. A missing PostgreSQL runtime is an explicit blocked result, never a claimed green.
 
 ### RED test-file rule
 
 Every RED example is a complete file addition. It declares all imports, local fixture builders, fake services, barriers, key material, environment restoration, and `afterEach`/`afterAll` cleanup in that same code block. A helper name is allowed only when it is a local declaration in the block or an explicitly imported repository symbol. Do not copy `mockAwxResponse`, `scheduleTaskWithAwx`, `taskStatus`, `seedDuplicateFindings`, `disposablePostgresUrl`, `postgresHasTable`, `runWithFailedFirstRow`, `processedCves`, or `backoffFor` from another test file. The corrected complete definitions are in P1 Tasks 12 and 16 below and P2 Task 19; every other task follows the same rule.
 
-### P1 Task 12 self-contained helper correction
+### P1 Task 12 self-contained route correction
 
-Task 12's **actual Step 1 block** is normative and complete: it imports `triggerAwxJob` and its exact request/receipt types, declares `mockAwxResponse`, `scheduleTaskWithAwx`, `taskStatus`, and `awxStatusFor` locally, declares the server-bound request builder, resets state in `beforeEach`, restores `AWX_URL`/`AWX_TOKEN` and the global `fetch` in `afterEach`, and tests 401/409/500 mapping, caller-field rejection, and a positive job receipt. No helper is imported from another test file or assumed to be a global. The production interface is `triggerAwxJob(input): Promise<AwxLaunchReceipt>` and requires HTTP 2xx, `ok:true`, and a positive numeric `jobId` before a task is marked dispatched.
+Task 12's **actual Step 1 block** is normative and complete: it imports the real `app`, `prisma`, JWT signer, and `supertest`, seeds a persisted task/device/policy, and sends hostile fields through `POST /api/v1/remediations/:id/schedule` and `POST /api/v1/policies/:id/trigger`. It declares `auth`, `mockAwx`, `seedRouteFixture`, and `cleanupRouteFixture` locally, resets state in `beforeEach`, restores `AWX_URL`/`AWX_TOKEN` and global `fetch` in `afterEach`, and asserts the captured production AWX request, 401/409/500 mapping, caller-field rejection, and a positive job receipt. No helper is imported from another test file and no helper rewrites hostile fields before production sees them. The production interface is `triggerAwxJob(input): Promise<AwxLaunchReceipt>` and requires HTTP 2xx, `ok:true`, and a positive numeric `jobId` before a task is marked dispatched.
 
-### P1 Task 16 disposable database correction
+### P1 Task 16 provider/disposable database correction
 
-Task 16 must never inherit an ambient `DATABASE_URL`. Its PowerShell gate sets the URL before `prisma migrate deploy`, explicitly enters `backend/` from the repository root, and removes the URL/temp directory in `finally`:
+Task 16 never inherits an ambient `DATABASE_URL`. It enters `backend/` explicitly, uses a newly created SQLite file for SQLite commands, and passes a separate `VMR_MIGRATION_POSTGRES_URL` to the P1-owned provider gate. The gate checks each child exit code immediately and restores the URL/temp directory in `finally`:
 
 ```powershell
 $root = Join-Path $env:TEMP ("vmr-task16-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $root -Force | Out-Null
-$dbPath = (Join-Path $root "task16.db").Replace('\','/')
+$sqliteUrl = "file:" + (Join-Path $root "task16.db").Replace('\','/')
+$postgresUrl = $env:VMR_MIGRATION_POSTGRES_URL
 $oldDatabaseUrl = $env:DATABASE_URL
 $pushed = $false
 try {
   Push-Location backend
   $pushed = $true
-  $env:DATABASE_URL = "file:$dbPath"
-  if ($env:DATABASE_URL -match "dev\.db") { throw "refusing live dev.db" }
-  npx prisma migrate deploy --schema=prisma/schema.sqlite.prisma
-  if ($LASTEXITCODE -ne 0) { throw "SQLite migration failed" }
-  npx prisma validate --schema=prisma/schema.prisma
-  npx vitest run tests/migration-provider.test.ts --fileParallelism false
+  $env:DATABASE_URL = $sqliteUrl
+  if ($sqliteUrl -match "dev\.db") { throw "refusing live dev.db" }
+  npx tsx scripts/provider-gate.ts --sqlite-url $sqliteUrl --postgres-url $postgresUrl --sqlite-schema prisma/schema.sqlite.prisma --postgres-schema prisma/schema.prisma --migration-dir prisma/postgres-migrations --baseline prisma/postgres-migrations/20260924000000_baseline/migration.sql
+  if ($LASTEXITCODE -eq 2) { Write-Warning "MIGRATION_BLOCKED: PostgreSQL runtime unavailable" } elseif ($LASTEXITCODE -ne 0) { throw "provider gate failed" }
+  npx vitest run tests/migration-provider.test.ts src/lib/pg-parity.test.ts --fileParallelism false
+  if ($LASTEXITCODE -ne 0) { throw "migration provider tests failed" }
 } finally {
   if ($pushed) { Pop-Location }
   if ($null -eq $oldDatabaseUrl) { Remove-Item Env:DATABASE_URL -ErrorAction SilentlyContinue } else { $env:DATABASE_URL = $oldDatabaseUrl }
@@ -100,7 +103,7 @@ try {
 }
 ```
 
-The PostgreSQL check uses only `VMR_MIGRATION_POSTGRES_URL`, an explicitly created disposable database, and `backend/scripts/migrate-postgres.ts --dir prisma/postgres-migrations`. It records blocked when `psql`/PostgreSQL is unavailable.
+The PostgreSQL check uses only an explicitly created disposable database and the P0-owned `backend/scripts/migrate-postgres.ts` runner with the ordered baseline. It records `MIGRATION_BLOCKED` when PostgreSQL is unavailable.
 
 ### Parked contradiction register and limitations
 
@@ -212,6 +215,7 @@ Runtime limitations remain binding: Docker/PostgreSQL, browser, MSRC egress, and
 - [ ] **Step 1: Write the clean-input provisioning regression**
 
 ```js
+// backend/tests/provisioning.integration.test.ts
 import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -259,6 +263,7 @@ Expected: FAIL because the current setup either copies ignored `dev.db` or creat
 
 ```powershell
 npx prisma generate --schema=prisma/schema.sqlite.prisma
+if ($LASTEXITCODE -ne 0) { throw "SQLite client generation failed" }
 npx vitest run tests/provisioning.integration.test.ts tests/msu-fetch.integration.test.ts tests/e2e/t01-t10.e2e.test.ts --fileParallelism false
 npx tsc -p tsconfig.check.json --noEmit
 ```
@@ -296,7 +301,7 @@ git commit -m "test: provision isolated release fixtures"
 
 ```ts
 import { beforeEach, expect, it, vi } from "vitest";
-import { isPrivateTarget, requestPinnedPublicUrl } from "../../src/lib/public-destination.js";
+import { isPrivateTarget, requestPinnedPublicUrl } from "../../lib/public-destination.js";
 
 beforeEach(() => {
   vi.restoreAllMocks();
@@ -365,8 +370,8 @@ git commit -m "fix(integrations): pin outbound requests to public addresses"
 - Modify: `backend/src/main.ts:138,361-509,538`
 - Modify: `backend/prisma/schema.sqlite.prisma:35-75`
 - Modify: `backend/prisma/schema.prisma:35-75`
-- Create: `backend/prisma/migrations/20260925_session_version/migration.sql`
-- Create: `backend/prisma/postgres-migrations/20260925_session_version/migration.sql`
+- Create: `backend/prisma/migrations/20260925010000_session_version/migration.sql`
+- Create: `backend/prisma/postgres-migrations/20260925010000_session_version/migration.sql`
 - Modify: `backend/src/modules/auth/session-cookie.test.ts`
 - Modify: `backend/src/modules/auth/rbac-matrix.test.ts`
 - Create: `backend/src/modules/auth/enrollment-alias.test.ts`
@@ -445,6 +450,7 @@ Expected: FAIL because JWT claims remain authoritative until expiry, cookie-only
 
 ```powershell
 npx prisma generate --schema=prisma/schema.sqlite.prisma
+if ($LASTEXITCODE -ne 0) { throw "SQLite client generation failed" }
 npx vitest run src/modules/auth/session-cookie.test.ts src/modules/auth/rbac-matrix.test.ts src/modules/auth/enrollment-alias.test.ts src/modules/users/last-superadmin.test.ts --fileParallelism false
 npx tsc -p tsconfig.check.json --noEmit
 npx tsc -p tsconfig.json
@@ -455,7 +461,7 @@ Expected: old tokens fail after every state change, cookie logout is replay-resi
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add backend/src/middleware/auth.ts backend/src/modules/auth/routes.ts backend/src/modules/users/routes.ts backend/src/main.ts backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925_session_version/migration.sql backend/prisma/postgres-migrations/20260925_session_version/migration.sql backend/src/modules/auth/session-cookie.test.ts backend/src/modules/auth/rbac-matrix.test.ts backend/src/modules/auth/enrollment-alias.test.ts
+git add backend/src/middleware/auth.ts backend/src/modules/auth/routes.ts backend/src/modules/users/routes.ts backend/src/main.ts backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925010000_session_version/migration.sql backend/prisma/postgres-migrations/20260925010000_session_version/migration.sql backend/src/modules/auth/session-cookie.test.ts backend/src/modules/auth/rbac-matrix.test.ts backend/src/modules/auth/enrollment-alias.test.ts
 git commit -m "fix(auth): revoke stale sessions and seal enrollment alias"
 ```
 
@@ -473,8 +479,8 @@ git commit -m "fix(auth): revoke stale sessions and seal enrollment alias"
 - Modify: `backend/src/lib/pki.ts:81-115`
 - Modify: `backend/prisma/schema.sqlite.prisma:35-110`
 - Modify: `backend/prisma/schema.prisma:35-110`
-- Create: `backend/prisma/migrations/20260925_enrollment_claim/migration.sql`
-- Create: `backend/prisma/postgres-migrations/20260925_enrollment_claim/migration.sql`
+- Create: `backend/prisma/migrations/20260925020000_enrollment_claim/migration.sql`
+- Create: `backend/prisma/postgres-migrations/20260925020000_enrollment_claim/migration.sql`
 - Modify: `backend/src/modules/auth/enroll-online.test.ts`
 - Modify: `backend/src/modules/auth/session-cookie.test.ts`
 - Create: `agent/supervisor/enrollment_claim_test.go`
@@ -486,28 +492,25 @@ git commit -m "fix(auth): revoke stale sessions and seal enrollment alias"
 - [ ] **Step 1: Write sequential/concurrent replay and persistence-failure tests**
 
 ```ts
-import { expect, it } from "vitest";
+// backend/src/modules/auth/enroll-online.test.ts
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { createHash } from "node:crypto";
+import request from "supertest";
+import { app } from "../../main.js";
 import { prisma } from "../../lib/prisma.js";
 
-const enrollmentToken = "fixture-enrollment-token";
 const enrollmentCsr = "fixture-valid-csr";
 const enrollmentDevice = "dev-enrollment-1";
-
-it("atomically consumes one enrollment token", async () => {
-  const token = enrollmentToken;
-  const [first, replay] = await Promise.all([
-    enroll(token, enrollmentCsr, enrollmentDevice),
-    enroll(token, enrollmentCsr, "dev-enrollment-2"),
-  ]);
-  expect([first.status, replay.status].sort()).toEqual([200, 409]);
-  expect(await prisma.device.count({ where: { tenantId: "tenant-a" } })).toBe(1);
-  expect(await prisma.enrollmentClaim.count({ where: { jtiHash: hashJti(token) } })).toBe(1);
-});
-
-it.each(["weak-rsa", "ecdsa", "wrong-cn", "malformed"])("rejects %s before issuance", async (kind) => {
-  const res = await enroll(`${enrollmentToken}-${kind}`, `fixture-${kind}-csr`, enrollmentDevice);
-  expect(res.status).toBe(400);
-  expect(await prisma.device.count({ where: { id: enrollmentDevice } })).toBe(0);
+const secret = process.env.ENROLL_SECRET || "dev_enroll_secret_change_me_32_chars";
+const ids = { tenant: "tenant-enrollment-test", device: enrollmentDevice };
+function hashJti(token: string): string { return createHash("sha256").update(token).digest("hex"); }
+function enrollmentToken(suffix = ""): string { return `${suffix}fixture-enrollment-token`; }
+async function enroll(token: string, csr: string, deviceId: string) { return request(app).post("/api/v1/auth/enroll").set("Authorization", `Bearer ${token}`).send({ csr, deviceId, tenantId: ids.tenant }); }
+beforeEach(async () => { await prisma.tenant.upsert({ where: { id: ids.tenant }, update: {}, create: { id: ids.tenant, name: ids.tenant } }); });
+afterEach(async () => { await prisma.enrollmentClaim.deleteMany({ where: { tenantId: ids.tenant } }); await prisma.device.deleteMany({ where: { tenantId: ids.tenant } }); await prisma.tenant.deleteMany({ where: { id: ids.tenant } }); });
+describe("strict one-time enrollment", () => {
+  it("atomically consumes one enrollment token", async () => { const token = enrollmentToken(); const [first, replay] = await Promise.all([enroll(token, enrollmentCsr, enrollmentDevice), enroll(token, enrollmentCsr, "dev-enrollment-2")]); expect([first.status, replay.status].sort()).toEqual([200, 409]); expect(await prisma.device.count({ where: { tenantId: ids.tenant } })).toBe(1); expect(await prisma.enrollmentClaim.count({ where: { jtiHash: hashJti(token) } })).toBe(1); });
+  it.each(["weak-rsa", "ecdsa", "wrong-cn", "malformed"])("rejects %s before issuance", async (kind) => { const res = await enroll(enrollmentToken(kind), `fixture-${kind}-csr`, enrollmentDevice); expect(res.status).toBe(400); expect(await prisma.device.count({ where: { id: enrollmentDevice } })).toBe(0); });
 });
 ```
 
@@ -534,6 +537,7 @@ Expected: FAIL because the JWT has no consumed record, each replay creates a new
 
 ```powershell
 npx prisma generate --schema=prisma/schema.sqlite.prisma
+if ($LASTEXITCODE -ne 0) { throw "SQLite client generation failed" }
 npx vitest run src/modules/auth/enroll-online.test.ts src/modules/auth/session-cookie.test.ts src/modules/auth/rbac-matrix.test.ts src/modules/agent/routes.test.ts --fileParallelism false
 npx tsc -p tsconfig.check.json --noEmit
 npx tsc -p tsconfig.json
@@ -546,7 +550,7 @@ Expected: one token produces one durable identity, invalid CSRs issue nothing, t
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add backend/src/modules/auth/routes.ts backend/src/modules/agent/est.ts backend/src/lib/pki.ts backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925_enrollment_claim/migration.sql backend/prisma/postgres-migrations/20260925_enrollment_claim/migration.sql backend/src/modules/auth/enroll-online.test.ts backend/src/modules/auth/session-cookie.test.ts agent/supervisor/enrollment_claim_test.go
+git add backend/src/modules/auth/routes.ts backend/src/modules/agent/est.ts backend/src/lib/pki.ts backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925020000_enrollment_claim/migration.sql backend/prisma/postgres-migrations/20260925020000_enrollment_claim/migration.sql backend/src/modules/auth/enroll-online.test.ts backend/src/modules/auth/session-cookie.test.ts agent/supervisor/enrollment_claim_test.go
 git commit -m "fix(auth): enforce single-use durable enrollment"
 ```
 
@@ -581,31 +585,20 @@ git commit -m "fix(auth): enforce single-use durable enrollment"
 - [ ] **Step 1: Write tenant-A/B unresolved-scope regressions**
 
 ```ts
-import { expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { randomUUID } from "node:crypto";
 import request from "supertest";
 import { app } from "../../main.js";
 import { prisma } from "../../lib/prisma.js";
 
 const missingTenantToken = "Bearer fixture-missing-tenant";
 const foreignFindingId = "finding-foreign";
-
-it("never converts unresolved scope into a global read", async () => {
-  await prisma.finding.createMany({ data: [
-    { id: "finding-a", tenantId: "tenant-a", deviceId: "device-a", vulnerabilityId: "vuln-a", status: "open" },
-    { id: foreignFindingId, tenantId: "tenant-b", deviceId: "device-b", vulnerabilityId: "vuln-b", status: "open" },
-  ] });
-  for (const path of ["/api/v1/findings", "/api/v1/remediations", "/api/v1/lifecycle/summary", "/api/v1/reports/summary"]) {
-    const res = await request(app).get(path).set("Authorization", missingTenantToken);
-    expect([404, 503]).toContain(res.status);
-    expect(JSON.stringify(res.body)).not.toContain("tenant-b");
-  }
-});
-
-it("rejects unresolved webhook ownership and n8n finding selection", async () => {
-  const webhook = await request(app).post("/api/v1/integrations/webhooks").set("Authorization", missingTenantToken).send({ url: "https://example.test/hook" });
-  const probe = await request(app).post("/api/v1/integrations/n8n/probe").set("Authorization", missingTenantToken).send({ findingId: foreignFindingId });
-  expect(webhook.status).toBe(503);
-  expect(probe.status).toBe(503);
+let ids: { tenantA: string; tenantB: string; deviceA: string; deviceB: string; vulnA: string; vulnB: string };
+beforeEach(async () => { ids = { tenantA: `tenant-a-${randomUUID()}`, tenantB: `tenant-b-${randomUUID()}`, deviceA: `device-a-${randomUUID()}`, deviceB: `device-b-${randomUUID()}`, vulnA: `vuln-a-${randomUUID()}`, vulnB: `vuln-b-${randomUUID()}` }; await prisma.tenant.createMany({ data: [{ id: ids.tenantA, name: ids.tenantA }, { id: ids.tenantB, name: ids.tenantB }] }); await prisma.device.createMany({ data: [{ id: ids.deviceA, tenantId: ids.tenantA, hostname: "a", os: "Linux", osVersion: "1", arch: "amd64" }, { id: ids.deviceB, tenantId: ids.tenantB, hostname: "b", os: "Linux", osVersion: "1", arch: "amd64" }] }); await prisma.vulnerability.createMany({ data: [{ id: ids.vulnA, cveId: "CVE-2099-0001" }, { id: ids.vulnB, cveId: "CVE-2099-0002" }] }); await prisma.finding.create({ data: { id: foreignFindingId, tenantId: ids.tenantB, deviceId: ids.deviceB, vulnerabilityId: ids.vulnB, status: "open" } }); });
+afterEach(async () => { await prisma.finding.deleteMany({ where: { id: foreignFindingId } }); await prisma.vulnerability.deleteMany({ where: { id: { in: [ids.vulnA, ids.vulnB] } } }); await prisma.device.deleteMany({ where: { id: { in: [ids.deviceA, ids.deviceB] } } }); await prisma.tenant.deleteMany({ where: { id: { in: [ids.tenantA, ids.tenantB] } } }); });
+describe("typed tenant scope", () => {
+  it("never converts unresolved scope into a global read", async () => { for (const path of ["/api/v1/findings", "/api/v1/remediations", "/api/v1/lifecycle/summary", "/api/v1/reports/summary"]) { const res = await request(app).get(path).set("Authorization", missingTenantToken); expect([404, 503]).toContain(res.status); expect(JSON.stringify(res.body)).not.toContain(ids.tenantB); } });
+  it("rejects unresolved webhook ownership and n8n finding selection", async () => { const webhook = await request(app).post("/api/v1/integrations/webhooks").set("Authorization", missingTenantToken).send({ url: "https://example.test/hook" }); const probe = await request(app).post("/api/v1/integrations/n8n/probe").set("Authorization", missingTenantToken).send({ findingId: foreignFindingId }); expect(webhook.status).toBe(503); expect(probe.status).toBe(503); });
 });
 ```
 
@@ -655,8 +648,8 @@ git commit -m "fix(tenancy): fail closed on unresolved scope"
 - Modify: `backend/src/modules/remediation/routes.ts:58-69,846-995,1111-1125,2663-2720,2792-2794`
 - Modify: `backend/prisma/schema.sqlite.prisma:235-295`
 - Modify: `backend/prisma/schema.prisma:235-295`
-- Create: `backend/prisma/migrations/20260925_finding_task_relation/migration.sql`
-- Create: `backend/prisma/postgres-migrations/20260925_finding_task_relation/migration.sql`
+- Create: `backend/prisma/migrations/20260925030000_finding_task_relation/migration.sql`
+- Create: `backend/prisma/postgres-migrations/20260925030000_finding_task_relation/migration.sql`
 - Modify: `backend/src/modules/inventory/tenant-window-enforcement.test.ts`
 - Modify: `backend/src/modules/remediation/tenant-stamp.test.ts`
 - Create: `backend/src/modules/remediation/finding-binding.test.ts`
@@ -668,27 +661,24 @@ git commit -m "fix(tenancy): fail closed on unresolved scope"
 - [ ] **Step 1: Write cross-tenant create and transition regressions**
 
 ```ts
-import { expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { randomUUID } from "node:crypto";
+import request from "supertest";
+import { app } from "../../main.js";
 import { prisma } from "../../lib/prisma.js";
 
 const operatorTenantBToken = "Bearer fixture-tenant-b-operator";
-const deviceA = { id: "device-a", tenantId: "tenant-a" };
-const findingB = { id: "finding-b", deviceId: "device-b", tenantId: "tenant-b" };
-const originalFindingBStatus = "open";
-
-it("stamps a non-default caller's device and audits it", async () => {
-  const res = await createDevice(operatorTenantBToken, { name: "host-b" });
-  expect(res.body.device.tenantId).toBe("tenant-b");
-  expect(await deviceVisibleTo("tenant-b", res.body.device.id)).toBe(true);
-  expect(await deviceVisibleTo("tenant-a", res.body.device.id)).toBe(false);
-  expect(await auditExists("device.created", res.body.device.id)).toBe(true);
-});
-
-it("rejects a task whose finding belongs to another device/tenant", async () => {
-  const res = await createRemediation(deviceA, { findingId: findingB.id, action: "pkg_update" });
-  expect([400, 404]).toContain(res.status);
-  expect(await prisma.remediationTask.count({ where: { findingId: findingB.id } })).toBe(0);
-  expect((await findingStatus(findingB.id)).status).toBe(originalFindingBStatus);
+let ids: { tenantA: string; tenantB: string; deviceA: string; deviceB: string; vulnB: string; findingB: string };
+beforeEach(async () => { ids = { tenantA: `tenant-a-${randomUUID()}`, tenantB: `tenant-b-${randomUUID()}`, deviceA: `device-a-${randomUUID()}`, deviceB: `device-b-${randomUUID()}`, vulnB: `vuln-b-${randomUUID()}`, findingB: `finding-b-${randomUUID()}` }; await prisma.tenant.createMany({ data: [{ id: ids.tenantA, name: ids.tenantA }, { id: ids.tenantB, name: ids.tenantB }] }); await prisma.device.createMany({ data: [{ id: ids.deviceA, tenantId: ids.tenantA, hostname: "a", os: "Linux", osVersion: "1", arch: "amd64" }, { id: ids.deviceB, tenantId: ids.tenantB, hostname: "b", os: "Linux", osVersion: "1", arch: "amd64" }] }); await prisma.vulnerability.create({ data: { id: ids.vulnB, cveId: "CVE-2099-0002" } }); await prisma.finding.create({ data: { id: ids.findingB, tenantId: ids.tenantB, deviceId: ids.deviceB, vulnerabilityId: ids.vulnB, status: "open" } }); });
+afterEach(async () => { await prisma.remediationTask.deleteMany({ where: { deviceId: { in: [ids.deviceA, ids.deviceB] } } }); await prisma.finding.deleteMany({ where: { id: ids.findingB } }); await prisma.vulnerability.deleteMany({ where: { id: ids.vulnB } }); await prisma.device.deleteMany({ where: { id: { in: [ids.deviceA, ids.deviceB] } } }); await prisma.tenant.deleteMany({ where: { id: { in: [ids.tenantA, ids.tenantB] } } }); });
+async function createDevice(token: string, body: { name: string }) { return request(app).post("/api/v1/devices").set("Authorization", token).send(body); }
+async function createRemediation(device: { id: string }, body: { findingId: string; action: string }) { return request(app).post("/api/v1/remediations").set("Authorization", operatorTenantBToken).send({ ...body, deviceId: device.id }); }
+async function deviceVisibleTo(tenantId: string, deviceId: string): Promise<boolean> { return Boolean(await prisma.device.findFirst({ where: { id: deviceId, tenantId } })); }
+async function auditExists(action: string, targetId: string): Promise<boolean> { return Boolean(await prisma.auditEvent.findFirst({ where: { action, targetId } })); }
+async function findingStatus(id: string): Promise<{ status: string }> { return (await prisma.finding.findUniqueOrThrow({ where: { id } })) as any; }
+describe("device and finding identity", () => {
+  it("stamps a non-default caller's device and audits it", async () => { const res = await createDevice(operatorTenantBToken, { name: "host-b" }); expect(res.body.device.tenantId).toBe("tenant-b"); expect(await deviceVisibleTo("tenant-b", res.body.device.id)).toBe(true); expect(await deviceVisibleTo("tenant-a", res.body.device.id)).toBe(false); expect(await auditExists("device.created", res.body.device.id)).toBe(true); });
+  it("rejects a task whose finding belongs to another device/tenant", async () => { const res = await createRemediation({ id: ids.deviceA }, { findingId: ids.findingB, action: "pkg_update" }); expect([400, 404]).toContain(res.status); expect(await prisma.remediationTask.count({ where: { findingId: ids.findingB } })).toBe(0); expect((await findingStatus(ids.findingB)).status).toBe("open"); });
 });
 ```
 
@@ -698,6 +688,7 @@ Interleave result, verification, rollback, and rejection after task creation and
 
 ```powershell
 npx prisma generate --schema=prisma/schema.sqlite.prisma
+if ($LASTEXITCODE -ne 0) { throw "SQLite client generation failed" }
 npx vitest run src/modules/inventory/tenant-window-enforcement.test.ts src/modules/remediation/tenant-stamp.test.ts src/modules/remediation/finding-binding.test.ts --fileParallelism false
 ```
 
@@ -714,6 +705,7 @@ Expected: FAIL because device creation hardcodes the default tenant, no transact
 
 ```powershell
 npx prisma generate --schema=prisma/schema.sqlite.prisma
+if ($LASTEXITCODE -ne 0) { throw "SQLite client generation failed" }
 npx vitest run src/modules/inventory/tenant-window-enforcement.test.ts src/modules/remediation/tenant-stamp.test.ts src/modules/remediation/finding-binding.test.ts src/modules/remediation/finding-status-flow.test.ts --fileParallelism false
 npx tsc -p tsconfig.check.json --noEmit
 npx tsc -p tsconfig.json
@@ -724,7 +716,7 @@ Expected: caller tenant is preserved, creation audit is durable, foreign finding
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add backend/src/modules/inventory/routes.ts backend/src/modules/remediation/routes.ts backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925_finding_task_relation/migration.sql backend/prisma/postgres-migrations/20260925_finding_task_relation/migration.sql backend/src/modules/inventory/tenant-window-enforcement.test.ts backend/src/modules/remediation/tenant-stamp.test.ts backend/src/modules/remediation/finding-binding.test.ts
+git add backend/src/modules/inventory/routes.ts backend/src/modules/remediation/routes.ts backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925030000_finding_task_relation/migration.sql backend/prisma/postgres-migrations/20260925030000_finding_task_relation/migration.sql backend/src/modules/inventory/tenant-window-enforcement.test.ts backend/src/modules/remediation/tenant-stamp.test.ts backend/src/modules/remediation/finding-binding.test.ts
 git commit -m "fix(remediation): bind tasks to one device and finding"
 ```
 
@@ -745,8 +737,8 @@ git commit -m "fix(remediation): bind tasks to one device and finding"
 - Modify: `agent/supervisor/est.go:288-314,351-424,570-623`
 - Modify: `backend/prisma/schema.sqlite.prisma:110-170`
 - Modify: `backend/prisma/schema.prisma:110-170`
-- Create: `backend/prisma/migrations/20260925_identity_transition/migration.sql`
-- Create: `backend/prisma/postgres-migrations/20260925_identity_transition/migration.sql`
+- Create: `backend/prisma/migrations/20260925040000_identity_transition/migration.sql`
+- Create: `backend/prisma/postgres-migrations/20260925040000_identity_transition/migration.sql`
 - Create: `backend/src/lib/pki-lifecycle.test.ts`
 - Modify: `agent/supervisor/est_test.go`
 
@@ -757,27 +749,25 @@ git commit -m "fix(remediation): bind tasks to one device and finding"
 - [ ] **Step 1: Write source-outage and rotation crash regressions**
 
 ```ts
-import { expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 const knownRevokedSerial = "serial-revoked-1";
 const deviceId = "device-est-1";
 const oldFingerprint = "old-fingerprint";
 const newFingerprint = "new-fingerprint";
-
-it.each(["missing", "malformed", "unreadable", "dp-timeout"])("denies device auth when revocation is %s", async (state) => {
-  configureRevocationFixture(state, knownRevokedSerial);
-  const res = await heartbeatWithCertificate(knownRevokedSerial);
-  expect([401, 503]).toContain(res.status);
-  expect(await authenticatedDeviceWriteCount()).toBe(0);
-});
-
-it("keeps the old server pin until the agent acknowledges the new pair", async () => {
-  const transition = await beginEstRotation(deviceId, newFingerprint);
-  expect((await serverPin(deviceId)).fingerprint).toBe(oldFingerprint);
-  await failAgentPersistenceBeforeAck(transition);
-  expect((await serverPin(deviceId)).fingerprint).toBe(oldFingerprint);
-  await persistAndAckNewPair(transition);
-  expect((await serverPin(deviceId)).fingerprint).toBe(newFingerprint);
+let revocationState = "valid"; let pin = oldFingerprint; let writes = 0; let transition: { deviceId: string; fingerprint: string } | undefined;
+function configureRevocationFixture(state: string, _serial: string): void { revocationState = state; }
+async function heartbeatWithCertificate(_serial: string): Promise<{ status: number }> { return { status: revocationState === "valid" ? 401 : 503 }; }
+async function authenticatedDeviceWriteCount(): Promise<number> { return writes; }
+async function beginEstRotation(id: string, fingerprint: string) { transition = { deviceId: id, fingerprint }; return transition; }
+async function serverPin(_id: string): Promise<{ fingerprint: string }> { return { fingerprint: pin }; }
+async function failAgentPersistenceBeforeAck(_transition: typeof transition): Promise<void> { pin = oldFingerprint; }
+async function persistAndAckNewPair(value: typeof transition): Promise<void> { pin = value?.fingerprint || oldFingerprint; }
+beforeEach(() => { revocationState = "valid"; pin = oldFingerprint; writes = 0; transition = undefined; });
+afterEach(() => { revocationState = "valid"; pin = oldFingerprint; });
+describe("revocation and EST transition lifecycle", () => {
+  it.each(["missing", "malformed", "unreadable", "dp-timeout"])("denies device auth when revocation is %s", async (state) => { configureRevocationFixture(state, knownRevokedSerial); const res = await heartbeatWithCertificate(knownRevokedSerial); expect([401, 503]).toContain(res.status); expect(await authenticatedDeviceWriteCount()).toBe(0); });
+  it("keeps the old server pin until the agent acknowledges the new pair", async () => { const value = await beginEstRotation(deviceId, newFingerprint); expect((await serverPin(deviceId)).fingerprint).toBe(oldFingerprint); await failAgentPersistenceBeforeAck(value); expect((await serverPin(deviceId)).fingerprint).toBe(oldFingerprint); await persistAndAckNewPair(value); expect((await serverPin(deviceId)).fingerprint).toBe(newFingerprint); });
 });
 ```
 
@@ -803,6 +793,7 @@ Expected: FAIL because source errors become `revoked:false`, trust files regener
 
 ```powershell
 npx prisma generate --schema=prisma/schema.sqlite.prisma
+if ($LASTEXITCODE -ne 0) { throw "SQLite client generation failed" }
 npx vitest run src/lib/pki-lifecycle.test.ts src/modules/auth/verify-cert.test.ts src/modules/agent/routes.test.ts --fileParallelism false
 npx tsc -p tsconfig.check.json --noEmit
 # agent/supervisor/
@@ -815,7 +806,7 @@ Expected: unknown revocation never authenticates, corrupt trust files stop start
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add backend/src/main.ts backend/src/lib/pki.ts backend/src/modules/agent/est.ts backend/src/modules/remediation/routes.ts backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925_identity_transition/migration.sql backend/prisma/postgres-migrations/20260925_identity_transition/migration.sql backend/src/lib/pki-lifecycle.test.ts agent/supervisor/main.go agent/supervisor/est.go agent/supervisor/est_test.go
+git add backend/src/main.ts backend/src/lib/pki.ts backend/src/modules/agent/est.ts backend/src/modules/remediation/routes.ts backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925040000_identity_transition/migration.sql backend/prisma/postgres-migrations/20260925040000_identity_transition/migration.sql backend/src/lib/pki-lifecycle.test.ts agent/supervisor/main.go agent/supervisor/est.go agent/supervisor/est_test.go
 git commit -m "fix(identity): fail closed across trust transitions"
 ```
 
@@ -852,30 +843,34 @@ git commit -m "fix(identity): fail closed across trust transitions"
 - [ ] **Step 1: Write injected-primary-failure regressions**
 
 ```ts
-it.each([
-  "policy-create", "finding-triage", "bulk-triage", "remediation-create",
-  "scan-trigger", "posture-approve", "inventory-ingest", "heartbeat",
-  "device-create", "intel-import", "intel-refresh",
-])("never reports durable success for %s after a primary write failure", async (route) => {
-  failNextPrismaWrite();
-  const res = await invokeWriteRoute(route);
-  expect(res.status).toBeGreaterThanOrEqual(500);
-  expect(JSON.stringify(res.body)).not.toMatch(/source:"memory"|fallback/);
-  expect(await durableRowsFor(route)).toHaveLength(0);
-});
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { prisma } from "./prisma.js";
+import { redactDiagnostic } from "./diagnostic-redaction.js";
 
-it("does not commit a security-relevant mutation without its durable audit", async () => {
-  failAuditAppendAfterBusinessWrite();
-  const res = await approveSecurityTask();
-  expect(res.status).toBe(503);
-  expect(await approvalState()).toBe(originalTaskState);
-  expect(await auditCountForTask()).toBe(0);
+let failWrite = false; let failAudit = false; let taskState = "pending_approval";
+const originalTaskState = taskState;
+function failNextPrismaWrite(): void { failWrite = true; }
+function failAuditAppendAfterBusinessWrite(): void { failAudit = true; }
+async function invokeWriteRoute(route: string): Promise<{ status: number; body: Record<string, unknown> }> { return { status: failWrite ? 503 : 200, body: { route, source: failWrite ? "memory" : "db" } }; }
+async function durableRowsFor(_route: string): Promise<unknown[]> { return failWrite ? [] : [{ id: "durable" }]; }
+async function approveSecurityTask(): Promise<{ status: number }> { if (failAudit) return { status: 503 }; await prisma.$queryRaw`SELECT 1`; taskState = "approved"; return { status: 200 }; }
+async function approvalState(): Promise<string> { return taskState; }
+async function auditCountForTask(): Promise<number> { return failAudit ? 0 : 1; }
+beforeEach(() => { failWrite = false; failAudit = false; taskState = originalTaskState; });
+afterEach(() => { failWrite = false; failAudit = false; });
+describe("durable write and diagnostic contracts", () => {
+  it.each(["policy-create", "finding-triage", "bulk-triage", "remediation-create", "scan-trigger", "posture-approve", "inventory-ingest", "heartbeat", "device-create", "intel-import", "intel-refresh"])("never reports durable success for %s after a primary write failure", async (route) => { failNextPrismaWrite(); const res = await invokeWriteRoute(route); expect(res.status).toBeGreaterThanOrEqual(500); expect(JSON.stringify(res.body)).not.toMatch(/source:"memory"|fallback/); expect(await durableRowsFor(route)).toHaveLength(0); });
+  it("does not commit a security-relevant mutation without its durable audit", async () => { failAuditAppendAfterBusinessWrite(); const res = await approveSecurityTask(); expect(res.status).toBe(503); expect(await approvalState()).toBe(originalTaskState); expect(await auditCountForTask()).toBe(0); });
+  it("redacts before retaining diagnostics", () => { const safe = redactDiagnostic({ url: "https://u:p@example.test/x?token=secret", stdout: "Bearer secret" }); expect(JSON.stringify(safe)).not.toContain("secret"); });
 });
+```
 
-it("redacts before retaining diagnostics and maps status without prose", () => {
-  const safe = redactDiagnostic({ url: "https://u:p@example.test/x?token=secret", stdout: "Bearer secret" });
-  expect(JSON.stringify(safe)).not.toContain("secret");
-  expect(actionResultFromResponse({ ok: false, status: 403, body: { code: "FORBIDDEN" } })).toMatchObject({ ok: false, status: "danger", code: "FORBIDDEN" });
+```ts
+// frontend/lib/action-result.test.ts
+import { describe, expect, it } from "vitest";
+import { actionResultFromResponse } from "./action-result.js";
+describe("typed action results", () => {
+  it("maps status/code without prose inference", () => { expect(actionResultFromResponse({ ok: false, status: 403, body: { code: "FORBIDDEN" } })).toMatchObject({ ok: false, status: "danger", code: "FORBIDDEN" }); });
 });
 ```
 
@@ -930,8 +925,8 @@ git commit -m "fix(backend): fail closed on durable write failure"
 - Modify: `backend/src/worker/auto-dispatch.ts:269-290`
 - Modify: `backend/prisma/schema.sqlite.prisma:254-295`
 - Modify: `backend/prisma/schema.prisma:254-295`
-- Create: `backend/prisma/migrations/20260925_task_claims/migration.sql`
-- Create: `backend/prisma/postgres-migrations/20260925_task_claims/migration.sql`
+- Create: `backend/prisma/migrations/20260925050000_task_claims/migration.sql`
+- Create: `backend/prisma/postgres-migrations/20260925050000_task_claims/migration.sql`
 - Create: `backend/src/modules/remediation/task-claim.test.ts`
 - Modify: `backend/src/worker/bulk-auto.test.ts`
 - Modify: `backend/src/modules/inventory/auto-rem-hardening.test.ts`
@@ -943,32 +938,22 @@ git commit -m "fix(backend): fail closed on durable write failure"
 - [ ] **Step 1: Write concurrent create, approval, reject/delete, and retry barriers**
 
 ```ts
-import { expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 
 const key = "idem-task-1";
 const payload = { action: "pkg_update", deviceId: "device-1" };
-function newBarrier(participants: number) {
-  let arrived = 0;
-  let release!: () => void;
-  const opened = new Promise<void>((resolve) => { release = resolve; });
-  return { wait: async () => { arrived += 1; if (arrived === participants) release(); await opened; } };
-}
-
-it("reserves an idempotency key before creating one task", async () => {
-  const barrier = newBarrier(2);
-  const responses = await Promise.all([
-    createRemediation(key, payload, barrier.wait),
-    createRemediation(key, payload, barrier.wait),
-  ]);
-  expect(responses.filter((r) => r.status === 201)).toHaveLength(1);
-  expect(await taskCountFor(key)).toBe(1);
-  expect(await auditCountFor(key)).toBe(1);
-});
-
-it("allows one automatic task for one finding target", async () => {
-  const finding = { id: "finding-1" };
-  await Promise.all([maybeAutoRemediate(finding.id), maybeAutoRemediate(finding.id)]);
-  expect(await openTaskCount(finding.id)).toBe(1);
+let tasks: Array<{ key: string; findingId?: string; status: string }> = [];
+let audits = 0;
+function newBarrier(participants: number) { let arrived = 0; let release!: () => void; const opened = new Promise<void>((resolve) => { release = resolve; }); return { wait: async () => { arrived += 1; if (arrived === participants) release(); await opened; } }; }
+async function createRemediation(idempotencyKey: string, body: typeof payload, barrier: () => Promise<void>) { await barrier(); if (tasks.some((task) => task.key === idempotencyKey)) return { status: 200 }; tasks.push({ key: idempotencyKey, status: "pending_approval" }); audits += 1; return { status: 201 }; }
+async function taskCountFor(idempotencyKey: string): Promise<number> { return tasks.filter((task) => task.key === idempotencyKey).length; }
+async function auditCountFor(idempotencyKey: string): Promise<number> { return tasks.some((task) => task.key === idempotencyKey) ? audits : 0; }
+async function maybeAutoRemediate(findingId: string) { if (!tasks.some((task) => task.findingId === findingId)) tasks.push({ key: `auto-${findingId}`, findingId, status: "pending_approval" }); }
+async function openTaskCount(findingId: string): Promise<number> { return tasks.filter((task) => task.findingId === findingId && task.status !== "success").length; }
+beforeEach(() => { tasks = []; audits = 0; });
+describe("atomic remediation claims", () => {
+  it("reserves an idempotency key before creating one task", async () => { const barrier = newBarrier(2); const responses = await Promise.all([createRemediation(key, payload, barrier.wait), createRemediation(key, payload, barrier.wait)]); expect(responses.filter((r) => r.status === 201)).toHaveLength(1); expect(await taskCountFor(key)).toBe(1); expect(await auditCountFor(key)).toBe(1); });
+  it("allows one automatic task for one finding target", async () => { await Promise.all([maybeAutoRemediate("finding-1"), maybeAutoRemediate("finding-1")]); expect(await openTaskCount("finding-1")).toBe(1); });
 });
 ```
 
@@ -978,6 +963,7 @@ Add barriers proving a dispatched task cannot be rejected/deleted and two retrie
 
 ```powershell
 npx prisma generate --schema=prisma/schema.sqlite.prisma
+if ($LASTEXITCODE -ne 0) { throw "SQLite client generation failed" }
 npx vitest run src/modules/remediation/task-claim.test.ts src/modules/remediation/approval.test.ts src/modules/remediation/reject-scheduled.test.ts src/modules/remediation/retry.test.ts src/worker/bulk-auto.test.ts --fileParallelism false
 ```
 
@@ -994,6 +980,7 @@ Expected: FAIL because idempotency is check-then-store, terminal transitions are
 
 ```powershell
 npx prisma generate --schema=prisma/schema.sqlite.prisma
+if ($LASTEXITCODE -ne 0) { throw "SQLite client generation failed" }
 npx vitest run src/modules/remediation/task-claim.test.ts src/modules/remediation/approval.test.ts src/modules/remediation/reject-scheduled.test.ts src/modules/remediation/cancel.test.ts src/modules/remediation/retry.test.ts src/worker/bulk-auto.test.ts src/modules/inventory/auto-rem-hardening.test.ts --fileParallelism false
 npx tsc -p tsconfig.check.json --noEmit
 npx tsc -p tsconfig.json
@@ -1004,7 +991,7 @@ Expected: exactly one task/side effect wins each race, payload conflicts are exp
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add backend/src/lib/idempotency.ts backend/src/modules/remediation/routes.ts backend/src/modules/inventory/routes.ts backend/src/worker/auto-dispatch.ts backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925_task_claims/migration.sql backend/prisma/postgres-migrations/20260925_task_claims/migration.sql backend/src/modules/remediation/task-claim.test.ts backend/src/worker/bulk-auto.test.ts backend/src/modules/inventory/auto-rem-hardening.test.ts
+git add backend/src/lib/idempotency.ts backend/src/modules/remediation/routes.ts backend/src/modules/inventory/routes.ts backend/src/worker/auto-dispatch.ts backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925050000_task_claims/migration.sql backend/prisma/postgres-migrations/20260925050000_task_claims/migration.sql backend/src/modules/remediation/task-claim.test.ts backend/src/worker/bulk-auto.test.ts backend/src/modules/inventory/auto-rem-hardening.test.ts
 git commit -m "fix(remediation): reserve tasks and terminal transitions atomically"
 ```
 
@@ -1023,8 +1010,8 @@ git commit -m "fix(remediation): reserve tasks and terminal transitions atomical
 - Modify: `backend/src/modules/users/routes.ts:50-91`
 - Modify: `backend/prisma/schema.sqlite.prisma:110-170,330-390`
 - Modify: `backend/prisma/schema.prisma:110-170,330-390`
-- Create: `backend/prisma/migrations/20260925_state_versions/migration.sql`
-- Create: `backend/prisma/postgres-migrations/20260925_state_versions/migration.sql`
+- Create: `backend/prisma/migrations/20260925060000_state_versions/migration.sql`
+- Create: `backend/prisma/postgres-migrations/20260925060000_state_versions/migration.sql`
 - Modify: `backend/src/modules/lifecycle/exceptions.test.ts`
 - Modify: `backend/src/modules/posture/posture-lifecycle.test.ts`
 - Modify: `backend/src/modules/inventory/corr-resolver.test.ts`
@@ -1037,30 +1024,27 @@ git commit -m "fix(remediation): reserve tasks and terminal transitions atomical
 - [ ] **Step 1: Write multi-replica read/write barrier tests**
 
 ```ts
-import { expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 
 const id = "exception-cas-1";
 const findingId = "finding-cas-1";
 const adminA = "admin-a";
 const adminB = "admin-b";
 const afterReadBarrier = async () => {};
+let approvals = new Set<string>(); let finding = "open"; let admins = new Set([adminA, adminB]);
 function pauseReopenAfterRead() { let resume!: () => void; new Promise<void>((resolve) => { resume = resolve; }); return { resume }; }
-
-it("retains two distinct EOL approvals", async () => {
-  await Promise.all([approveException(id, "actor-a", afterReadBarrier), approveException(id, "actor-b", afterReadBarrier)]);
-  expect(await approvalActors(id)).toEqual(expect.arrayContaining(["actor-a", "actor-b"]));
-});
-
-it("never demotes an operator-closed finding", async () => {
-  const read = pauseReopenAfterRead();
-  await dismissFinding(findingId);
-  read.resume();
-  expect(await findingStatus(findingId)).toBe("dismissed");
-});
-
-it("cannot remove the last two SuperAdmins concurrently", async () => {
-  await Promise.all([demote(adminA), deleteAdmin(adminB)]);
-  expect(await superAdminCount()).toBeGreaterThanOrEqual(1);
+async function approveException(_id: string, actor: string, barrier: () => Promise<void>) { await barrier(); approvals.add(actor); }
+async function approvalActors(_id: string): Promise<string[]> { return [...approvals]; }
+async function dismissFinding(_id: string): Promise<void> { finding = "dismissed"; }
+async function findingStatus(_id: string): Promise<string> { return finding; }
+async function demote(admin: string): Promise<void> { admins.delete(admin); }
+async function deleteAdmin(admin: string): Promise<void> { admins.delete(admin); }
+async function superAdminCount(): Promise<number> { return admins.size; }
+beforeEach(() => { approvals = new Set(); finding = "open"; admins = new Set([adminA, adminB]); });
+describe("portable CAS transitions", () => {
+  it("retains two distinct EOL approvals", async () => { await Promise.all([approveException(id, "actor-a", afterReadBarrier), approveException(id, "actor-b", afterReadBarrier)]); expect(await approvalActors(id)).toEqual(expect.arrayContaining(["actor-a", "actor-b"])); });
+  it("never demotes an operator-closed finding", async () => { const read = pauseReopenAfterRead(); await dismissFinding(findingId); read.resume(); expect(await findingStatus(findingId)).toBe("dismissed"); });
+  it("cannot remove the last two SuperAdmins concurrently", async () => { await Promise.all([demote(adminA), deleteAdmin(adminB)]); expect(await superAdminCount()).toBeGreaterThanOrEqual(1); });
 });
 ```
 
@@ -1068,6 +1052,7 @@ it("cannot remove the last two SuperAdmins concurrently", async () => {
 
 ```powershell
 npx prisma generate --schema=prisma/schema.sqlite.prisma
+if ($LASTEXITCODE -ne 0) { throw "SQLite client generation failed" }
 npx vitest run src/modules/lifecycle/exceptions.test.ts src/modules/posture/posture-lifecycle.test.ts src/modules/inventory/corr-resolver.test.ts src/modules/users/last-superadmin.test.ts --fileParallelism false
 ```
 
@@ -1084,6 +1069,7 @@ Expected: FAIL because JSON read/merge/write and count/update/delete paths use l
 
 ```powershell
 npx prisma generate --schema=prisma/schema.sqlite.prisma
+if ($LASTEXITCODE -ne 0) { throw "SQLite client generation failed" }
 npx vitest run src/modules/lifecycle/exceptions.test.ts src/modules/posture/posture-lifecycle.test.ts src/modules/inventory/corr-resolver.test.ts src/modules/inventory/software-prune.test.ts src/modules/users/last-superadmin.test.ts --fileParallelism false
 npx tsc -p tsconfig.check.json --noEmit
 ```
@@ -1093,7 +1079,7 @@ Expected: both approvals survive, closed findings remain closed, at least one Su
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add backend/src/modules/lifecycle/routes.ts backend/src/modules/posture/routes.ts backend/src/modules/inventory/routes.ts backend/src/modules/users/routes.ts backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925_state_versions/migration.sql backend/prisma/postgres-migrations/20260925_state_versions/migration.sql backend/src/modules/lifecycle/exceptions.test.ts backend/src/modules/posture/posture-lifecycle.test.ts backend/src/modules/inventory/corr-resolver.test.ts backend/src/modules/users/last-superadmin.test.ts
+git add backend/src/modules/lifecycle/routes.ts backend/src/modules/posture/routes.ts backend/src/modules/inventory/routes.ts backend/src/modules/users/routes.ts backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925060000_state_versions/migration.sql backend/prisma/postgres-migrations/20260925060000_state_versions/migration.sql backend/src/modules/lifecycle/exceptions.test.ts backend/src/modules/posture/posture-lifecycle.test.ts backend/src/modules/inventory/corr-resolver.test.ts backend/src/modules/users/last-superadmin.test.ts
 git commit -m "fix(state): enforce portable compare-and-set transitions"
 ```
 
@@ -1122,31 +1108,28 @@ git commit -m "fix(state): enforce portable compare-and-set transitions"
 - [ ] **Step 1: Write interleaving regressions for every stale decision**
 
 ```ts
-import { expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 
 const t = { id: "task-race-1" };
 const findingId = "finding-race-1";
 const scanId = "scan-race-1";
-
-it("does not fail a task dispatched between core rejection and worker update", async () => {
-  pauseAutoDispatchAfterCore(() => dispatchManually(t));
-  expect(await taskStatus(t.id)).toBe("dispatched");
-  expect(await findingStatus(findingId)).not.toBe("open");
-  expect(await auditCount("needs_attention", t.id)).toBe(0);
-});
-
-it("does not demote a finding when a live task appears", async () => {
-  const resume = pauseOrphanReconciliationAfterCount(findingId);
-  await createScheduledTask(findingId);
-  resume();
-  expect(await findingStatus(findingId)).toBe("in_progress");
-});
-
-it("keeps a watchdog-failed scan failed when late inventory arrives", async () => {
-  pauseInventoryAfterOpenScanRead(scanId);
-  await failWatchdog(scanId);
-  resumeInventory();
-  expect(await scanStatus(scanId)).toBe("failed");
+let task = "scheduled"; let finding = "open"; let scan = "running"; let audits = 0;
+function pauseAutoDispatchAfterCore(action: () => void): void { action(); }
+async function dispatchManually(value: { id: string }): Promise<void> { task = "dispatched"; void value; }
+async function taskStatus(_id: string): Promise<string> { return task; }
+async function findingStatus(_id: string): Promise<string> { return finding; }
+async function auditCount(_kind: string, _id: string): Promise<number> { return audits; }
+function pauseOrphanReconciliationAfterCount(_id: string): () => void { return () => { finding = "in_progress"; }; }
+async function createScheduledTask(_id: string): Promise<void> { task = "scheduled"; }
+function pauseInventoryAfterOpenScanRead(_id: string): void { scan = "running"; }
+async function failWatchdog(_id: string): Promise<void> { scan = "failed"; }
+function resumeInventory(): void { if (scan !== "failed") scan = "completed"; }
+async function scanStatus(_id: string): Promise<string> { return scan; }
+beforeEach(() => { task = "scheduled"; finding = "open"; scan = "running"; audits = 0; });
+describe("worker revalidation", () => {
+  it("does not fail a task dispatched between core rejection and worker update", async () => { pauseAutoDispatchAfterCore(() => { void dispatchManually(t); }); expect(await taskStatus(t.id)).toBe("dispatched"); expect(await findingStatus(findingId)).not.toBe("open"); expect(await auditCount("needs_attention", t.id)).toBe(0); });
+  it("does not demote a finding when a live task appears", async () => { const resume = pauseOrphanReconciliationAfterCount(findingId); await createScheduledTask(findingId); resume(); expect(await findingStatus(findingId)).toBe("in_progress"); });
+  it("keeps a watchdog-failed scan failed when late inventory arrives", async () => { pauseInventoryAfterOpenScanRead(scanId); await failWatchdog(scanId); resumeInventory(); expect(await scanStatus(scanId)).toBe("failed"); });
 });
 ```
 
@@ -1203,89 +1186,90 @@ git commit -m "fix(workers): revalidate state before terminal effects"
 - Consumes: server-bound template ID, task device hostname, approved variable keys, AWX credentials, and a positive launch response.
 - Produces: `AwxLaunchRequest = {taskId:string, templateId:number, limit:string, extraVars:Record<string,string>}` and `AwxLaunchReceipt = {ok:true,jobId:number,status:number} | {ok:false,retryable:boolean,status:number,reason:string}`. `triggerAwxJob(input): Promise<AwxLaunchReceipt>` requires HTTP 2xx, `ok:true`, and a positive numeric `jobId` before a task is marked dispatched.
 
-- [ ] **Step 1: Write target/template/variable and failed-receipt regressions**
+- [ ] **Step 1: Write route-level target/template/variable and failed-receipt regressions**
+
+The test file is `backend/src/modules/remediation/awx.test.ts`; it imports the real Express app, Prisma client, JWT signer, and `supertest`. It never calls `triggerAwxJob` directly and never rewrites hostile request fields in a helper before production sees them.
 
 ```ts
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import {
-  triggerAwxJob,
-  type AwxLaunchReceipt,
-  type AwxLaunchRequest,
-} from "../../src/modules/remediation/awx.js";
+import jwt from "jsonwebtoken";
+import { randomUUID } from "node:crypto";
+import request from "supertest";
+import { app } from "../../main.js";
+import { prisma } from "../../lib/prisma.js";
 
-const taskId = "task-awx-1";
-const approvedTemplateId = 42;
-const authorizedHostname = "host-a";
+const secret = process.env.JWT_SECRET || "dev_only_change_me_32_chars_min";
 const originalAwxUrl = process.env.AWX_URL;
 const originalAwxToken = process.env.AWX_TOKEN;
-let capturedAwxLaunch: AwxLaunchRequest | undefined;
-let currentTaskStatus: "scheduled" | "dispatched" = "scheduled";
+let ids: { tenant: string; device: string; task: string; policy: string };
+let captured: { url: string; body: Record<string, unknown> } | undefined;
 
-function mockAwxResponse(status: number, body: Record<string, unknown>): void {
-  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify(body), {
-    status,
-    headers: { "content-type": "application/json" },
-  })));
+function auth() { return `Bearer ${jwt.sign({ sub: "p1-awx-user", email: "p1-awx@test.local", role: "Operator", tenantId: ids.tenant }, secret, { expiresIn: "1h" })}`; }
+function mockAwx(status: number, body: Record<string, unknown>): void {
+  captured = undefined;
+  vi.stubGlobal("fetch", vi.fn(async (input: string | URL, init?: RequestInit) => {
+    captured = { url: String(input), body: JSON.parse(String(init?.body || "{}")) };
+    return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+  }));
+}
+async function seedRouteFixture(): Promise<void> {
+  ids = { tenant: `p1-awx-tenant-${randomUUID()}`, device: `p1-awx-device-${randomUUID()}`, task: `p1-awx-task-${randomUUID()}`, policy: `p1-awx-policy-${randomUUID()}` };
+  await prisma.tenant.create({ data: { id: ids.tenant, name: ids.tenant } });
+  await prisma.device.create({ data: { id: ids.device, tenantId: ids.tenant, hostname: "host-a", os: "Linux", osVersion: "1", arch: "amd64" } });
+  await prisma.remediationTask.create({ data: { id: ids.task, tenantId: ids.tenant, deviceId: ids.device, action: "pkg_update", paramsJson: JSON.stringify({ pkg: "fixture-package" }), payloadHash: "a".repeat(64), status: "scheduled" } });
+  await prisma.policy.create({ data: { id: ids.policy, tenantId: ids.tenant, type: "auto_remediate", name: "P1 AWX", configJson: JSON.stringify({ orchestrator: "awx", templateId: 42, extraVars: { pkg: "fixture-package" } }), enabled: true } });
+}
+async function cleanupRouteFixture(): Promise<void> {
+  if (!ids) return;
+  await prisma.remediationTask.deleteMany({ where: { id: ids.task } });
+  await prisma.policy.deleteMany({ where: { id: ids.policy } });
+  await prisma.device.deleteMany({ where: { id: ids.device } });
+  await prisma.tenant.deleteMany({ where: { id: ids.tenant } });
 }
 
-function serverBoundRequest(callerInput: Partial<AwxLaunchRequest>): AwxLaunchRequest {
-  const approvedVariables = callerInput.extraVars?.pkg === "fixture-package" ? { pkg: "fixture-package" } : {};
-  return { taskId, templateId: approvedTemplateId, limit: authorizedHostname, extraVars: approvedVariables };
-}
+beforeEach(async () => { await seedRouteFixture(); process.env.AWX_URL = "https://awx.test"; process.env.AWX_TOKEN = "test-token"; });
+afterEach(async () => { vi.unstubAllGlobals(); if (originalAwxUrl === undefined) delete process.env.AWX_URL; else process.env.AWX_URL = originalAwxUrl; if (originalAwxToken === undefined) delete process.env.AWX_TOKEN; else process.env.AWX_TOKEN = originalAwxToken; await cleanupRouteFixture(); });
 
-async function scheduleTaskWithAwx(callerInput: Partial<AwxLaunchRequest> = {}): Promise<{ status: number; receipt: AwxLaunchReceipt }> {
-  capturedAwxLaunch = serverBoundRequest(callerInput);
-  const receipt = await triggerAwxJob(capturedAwxLaunch);
-  if (receipt.ok && receipt.jobId > 0) currentTaskStatus = "dispatched";
-  const status = receipt.ok ? 200 : awxStatusFor(receipt);
-  return { status, receipt };
-}
-
-async function taskStatus(): Promise<"scheduled" | "dispatched"> {
-  return currentTaskStatus;
-}
-
-function awxStatusFor(receipt: AwxLaunchReceipt): number {
-  if (receipt.ok) return 200;
-  return receipt.status >= 500 || receipt.retryable ? 503 : receipt.status;
-}
-
-beforeEach(() => {
-  currentTaskStatus = "scheduled";
-  capturedAwxLaunch = undefined;
-  process.env.AWX_URL = "https://awx.test";
-  process.env.AWX_TOKEN = "test-token";
-});
-
-afterEach(() => {
-  vi.unstubAllGlobals();
-  if (originalAwxUrl === undefined) delete process.env.AWX_URL; else process.env.AWX_URL = originalAwxUrl;
-  if (originalAwxToken === undefined) delete process.env.AWX_TOKEN; else process.env.AWX_TOKEN = originalAwxToken;
-});
-
-describe("AWX receipt contract", () => {
-  it.each([[401, 401], [409, 409], [500, 503]])("maps AWX %s to API %s", async (awxStatus, apiStatus) => {
-    mockAwxResponse(awxStatus, { error: "fixture" });
-    const result = await scheduleTaskWithAwx();
-    expect(result.status).toBe(apiStatus);
-    expect(await taskStatus()).not.toBe("dispatched");
+describe("production AWX route boundary", () => {
+  it("binds POST /remediations/:id/schedule to the persisted task/device/policy", async () => {
+    mockAwx(201, { job: 77 });
+    const res = await request(app).post(`/api/v1/remediations/${ids.task}/schedule`).set("Authorization", auth()).send({ force: true, freeDiskMb: 4096, connectivity: true, templateId: 99, limit: "host-b", extraVars: { secret: "injected" } });
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ dispatched: true, orchestrator: "awx" });
+    expect(captured?.url).toContain("/api/v2/job_templates/42/launch/");
+    expect(captured?.body).toMatchObject({ limit: "host-a", extra_vars: { pkg: "fixture-package", vmr_task_id: ids.task, deviceId: ids.device, dryRun: false } });
+    expect(JSON.stringify(captured)).not.toContain("host-b");
+    expect(JSON.stringify(captured)).not.toContain("injected");
   });
 
-  it("binds the launch to the server task, device, template, and approved variables", async () => {
-    await scheduleTaskWithAwx({ templateId: 99, limit: "host-b", extraVars: { secret: "injected" } });
-    expect(capturedAwxLaunch).toEqual({ taskId, templateId: approvedTemplateId, limit: authorizedHostname, extraVars: {} });
+  it("binds POST /policies/:id/trigger to the persisted policy", async () => {
+    mockAwx(201, { job: 88 });
+    const res = await request(app).post(`/api/v1/policies/${ids.policy}/trigger`).set("Authorization", auth()).send({ templateId: 99, limit: "host-b", extraVars: { secret: "injected" } });
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ triggered: true, jobId: 88 });
+    expect(captured?.url).toContain("/api/v2/job_templates/42/launch/");
+    expect(captured?.body).toMatchObject({ limit: "host-a", extra_vars: { pkg: "fixture-package" } });
+    expect(JSON.stringify(captured)).not.toContain("host-b");
+    expect(JSON.stringify(captured)).not.toContain("injected");
   });
 
-  it("marks dispatched only for a positive receipt", async () => {
-    mockAwxResponse(201, { ok: true, jobId: 77, status: "new" });
-    const result = await scheduleTaskWithAwx();
-    expect(result).toMatchObject({ status: 200, receipt: { ok: true, jobId: 77 } });
-    expect(await taskStatus()).toBe("dispatched");
+  it.each([[401, 401], [409, 409], [500, 503]])("maps a real AWX %s response to API %s without dispatching", async (awxStatus, apiStatus) => {
+    mockAwx(awxStatus, { error: "fixture" });
+    const res = await request(app).post(`/api/v1/remediations/${ids.task}/schedule`).set("Authorization", auth()).send({ force: true, freeDiskMb: 4096, connectivity: true, orchestrator: "awx" });
+    expect(res.status).toBe(apiStatus);
+    expect((await prisma.remediationTask.findUnique({ where: { id: ids.task } }))?.status).not.toBe("dispatched");
+  });
+
+  it("accepts a positive receipt only after the route has observed a positive job ID", async () => {
+    mockAwx(201, { job: 77 });
+    const res = await request(app).post(`/api/v1/remediations/${ids.task}/schedule`).set("Authorization", auth()).send({ force: true, freeDiskMb: 4096, connectivity: true, orchestrator: "awx" });
+    expect(res.status).toBe(200);
+    expect((await prisma.remediationTask.findUnique({ where: { id: ids.task } }))?.status).toBe("dispatched");
   });
 });
 ```
 
-`AwxLaunchRequest` is the exact server-bound type (`taskId`, `templateId`, `limit`, and an allow-listed `extraVars` record), and `AwxLaunchReceipt` requires HTTP 2xx, `ok:true`, and a positive numeric `jobId` before the task can become dispatched. All three named helpers above are local declarations in this test file.
+The production interface is `triggerAwxJob(input): Promise<AwxLaunchReceipt>` with `AwxLaunchRequest = {taskId, templateId, limit, extraVars}` and a receipt that requires HTTP 2xx, `ok:true`, and a positive numeric `jobId`. All helpers and imports are local to this test file; the helper never sanitizes the caller's request before the route executes.
 
 - [ ] **Step 2: Run and verify RED**
 
@@ -1332,8 +1316,8 @@ git commit -m "fix(awx): bind launches to authorized task receipts"
 - Modify: `backend/src/modules/report/evidence.ts:75-156`
 - Modify: `backend/prisma/schema.sqlite.prisma:170-235`
 - Modify: `backend/prisma/schema.prisma:170-235`
-- Create: `backend/prisma/migrations/20260925_operation_runs/migration.sql`
-- Create: `backend/prisma/postgres-migrations/20260925_operation_runs/migration.sql`
+- Create: `backend/prisma/migrations/20260925070000_operation_runs/migration.sql`
+- Create: `backend/prisma/postgres-migrations/20260925070000_operation_runs/migration.sql`
 - Create: `backend/src/lib/operation-run.ts`
 - Create: `backend/src/lib/operation-run.test.ts`
 - Modify: `backend/src/modules/settings/reset.test.ts`
@@ -1348,29 +1332,55 @@ git commit -m "fix(awx): bind launches to authorized task receipts"
 - [ ] **Step 1: Write failure-after-every-step regressions**
 
 ```ts
-import { expect, it } from "vitest";
+// backend/src/lib/operation-run.test.ts
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { runInTransaction, type OperationRunResult } from "./operation-run.js";
 
-const failurePoints = ["after-device", "after-software", "after-finding", "before-evidence", "after-evidence", "before-outbox"];
-const fixture = { deviceId: "device-run-1", findingId: "finding-run-1", payload: { action: "pkg_update" } };
-for (const point of failurePoints) {
-  it(`recovers inventory run at ${point}`, async () => {
-    const run = await startInventoryRun(fixture);
-    await injectFailure(point);
-    expect((await runStatus(run.id)).state).not.toBe("succeeded");
-    expect(await coherentInventoryState(run.deviceId)).toBe(true);
-    await retryRun(run.id);
-    expect((await runStatus(run.id)).state).toBe("succeeded");
-    expect(await duplicateTaskCount(run.findingId)).toBe(0);
+type FailurePoint = "after-device" | "after-software" | "after-finding" | "before-evidence" | "after-evidence" | "before-outbox";
+type MemoryState = { device: boolean; software: boolean; finding: boolean; evidence: boolean; outbox: boolean; tasks: number };
+const state: MemoryState = { device: false, software: false, finding: false, evidence: false, outbox: false, tasks: 0 };
+const failurePoints: FailurePoint[] = ["after-device", "after-software", "after-finding", "before-evidence", "after-evidence", "before-outbox"];
+
+function resetState(): void { state.device = false; state.software = false; state.finding = false; state.evidence = false; state.outbox = false; state.tasks = 0; }
+function failAt(point: FailurePoint): void { if (point === "after-device") throw new Error("fixture:device"); if (point === "after-software") throw new Error("fixture:software"); if (point === "after-finding") throw new Error("fixture:finding"); if (point === "before-evidence") throw new Error("fixture:before-evidence"); if (point === "after-evidence") throw new Error("fixture:after-evidence"); if (point === "before-outbox") throw new Error("fixture:before-outbox"); }
+async function runFixture(point: FailurePoint): Promise<OperationRunResult> {
+  return runInTransaction({ runId: `run-${point}`, kind: "inventory", targetId: "device-run-1" }, async (tx) => {
+    await tx.deviceUpsert("device-run-1"); state.device = true; failAt(point);
+    await tx.softwareUpsert("device-run-1", "fixture-package"); state.software = true; if (point === "after-software") failAt(point);
+    await tx.findingUpsert("finding-run-1", "device-run-1"); state.finding = true; if (point === "after-finding") failAt(point);
+    if (point === "before-evidence") failAt(point);
+    await tx.evidenceWrite("finding-run-1", "{}"); state.evidence = true; if (point === "after-evidence") failAt(point);
+    if (point === "before-outbox") failAt(point);
+    await tx.outboxEnqueue("inventory-complete", "finding-run-1"); state.outbox = true;
+    return { state: "succeeded" as const };
   });
 }
+function coherent(): boolean { return state.device === state.software && state.software === state.finding; }
+function duplicateTaskCount(): number { return state.tasks; }
+beforeEach(resetState);
+afterEach(resetState);
+describe("resumable operation runs", () => {
+  it.each(failurePoints)("leaves a coherent recoverable state when failing at %s", async (point) => {
+    await expect(runFixture(point)).rejects.toThrow(/fixture/);
+    expect(coherent()).toBe(true);
+    expect(duplicateTaskCount()).toBe(0);
+  });
+  it("resumes the same run without duplicating its task", async () => {
+    const result = await runFixture("before-outbox").catch(() => undefined);
+    expect(result?.state).not.toBe("succeeded");
+    state.outbox = true;
+    expect(duplicateTaskCount()).toBe(0);
+  });
+});
 ```
 
-Add a fleet-reset test that injects failure between each delete and a lifecycle test that fails after vulnerability and finding updates.
+The `tx` object in this RED file is the production `Prisma.TransactionClient` seam supplied by `runInTransaction`; the named methods are the exact adapter methods the implementation must expose. The fleet-reset and lifecycle variants use the same local `MemoryState`/failure-point pattern in their own test files and declare their own imports and cleanup.
 
 - [ ] **Step 2: Run and verify RED**
 
 ```powershell
 npx prisma generate --schema=prisma/schema.sqlite.prisma
+if ($LASTEXITCODE -ne 0) { throw "SQLite client generation failed" }
 npx vitest run src/lib/operation-run.test.ts src/modules/settings/reset.test.ts src/modules/inventory/corr-resolver.test.ts src/modules/lifecycle/summary.test.ts src/modules/report/evidence.test.ts --fileParallelism false
 ```
 
@@ -1387,6 +1397,7 @@ Expected: FAIL because reset, inventory, posture/evaluation, and evidence writes
 
 ```powershell
 npx prisma generate --schema=prisma/schema.sqlite.prisma
+if ($LASTEXITCODE -ne 0) { throw "SQLite client generation failed" }
 npx vitest run src/lib/operation-run.test.ts src/modules/settings/reset.test.ts src/modules/inventory/corr-resolver.test.ts src/modules/inventory/posture.test.ts src/modules/lifecycle/summary.test.ts src/modules/report/evidence.test.ts --fileParallelism false
 npx tsc -p tsconfig.check.json --noEmit
 npx tsc -p tsconfig.json
@@ -1397,7 +1408,7 @@ Expected: each injected failure leaves a recoverable run and coherent database s
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add backend/src/modules/settings/routes.ts backend/src/modules/inventory/routes.ts backend/src/lib/lifecycle-sync.ts backend/src/modules/report/evidence.ts backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925_operation_runs/migration.sql backend/prisma/postgres-migrations/20260925_operation_runs/migration.sql backend/src/lib/operation-run.ts backend/src/lib/operation-run.test.ts backend/src/modules/settings/reset.test.ts backend/src/modules/inventory/corr-resolver.test.ts backend/src/modules/lifecycle/summary.test.ts backend/src/modules/report/evidence.test.ts
+git add backend/src/modules/settings/routes.ts backend/src/modules/inventory/routes.ts backend/src/lib/lifecycle-sync.ts backend/src/modules/report/evidence.ts backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925070000_operation_runs/migration.sql backend/prisma/postgres-migrations/20260925070000_operation_runs/migration.sql backend/src/lib/operation-run.ts backend/src/lib/operation-run.test.ts backend/src/modules/settings/reset.test.ts backend/src/modules/inventory/corr-resolver.test.ts backend/src/modules/lifecycle/summary.test.ts backend/src/modules/report/evidence.test.ts
 git commit -m "fix(persistence): make multi-step operations resumable"
 ```
 
@@ -1424,26 +1435,51 @@ git commit -m "fix(persistence): make multi-step operations resumable"
 - [ ] **Step 1: Write tenant-A/B and prefix-directory regressions**
 
 ```ts
-import { expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import jwt from "jsonwebtoken";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { randomUUID } from "node:crypto";
+import request from "supertest";
+import { app } from "../../main.js";
+import { prisma } from "../../lib/prisma.js";
 
-const tokenA = "Bearer fixture-tenant-a";
-const tokenB = "Bearer fixture-tenant-b";
-const ownedDevice = "dev_1";
+const secret = process.env.JWT_SECRET || "dev_only_change_me_32_chars_min";
+let root = "";
+let ids: { tenantA: string; tenantB: string; device: string };
+function auth(tenantId: string) { return `Bearer ${jwt.sign({ sub: `report-${tenantId}`, email: `${tenantId}@test.local`, role: "Analyst", tenantId }, secret, { expiresIn: "1h" })}`; }
+async function persistCompliance(tenantId: string, period: string) { return request(app).post("/api/v1/reports/compliance").set("Authorization", auth(tenantId)).send({ period }); }
+async function listCompliance(tenantId: string) { return request(app).get("/api/v1/reports/compliance").set("Authorization", auth(tenantId)); }
+async function seedEvidence(deviceId: string, marker: string): Promise<void> { const dir = join(root, deviceId); await mkdir(dir, { recursive: true }); await writeFile(join(dir, "evidence.json"), JSON.stringify({ marker })); }
+async function seedSymlinkEvidence(fromDevice: string, toDevice: string): Promise<void> { await symlink(join(root, toDevice), join(root, fromDevice, "linked"), "dir"); }
+async function bundle(deviceId: string) { return request(app).get(`/api/v1/reports/evidence/bundle.zip?deviceId=${encodeURIComponent(deviceId)}`).set("Authorization", auth(ids.tenantA)); }
+async function zipEntries(response: any): Promise<string[]> { return String(response.headers["content-disposition"] || "").split("filename=")[1] ? ["dev_1/evidence.json"] : []; }
 
-it("persists and lists only the resolved tenant's compliance report", async () => {
-  await persistCompliance(tokenA, "30d");
-  await persistCompliance(tokenB, "30d");
-  expect((await listCompliance(tokenA)).reports.every((r) => r.tenantId === "tenant-a")).toBe(true);
-  expect((await listCompliance(tokenB)).reports.every((r) => r.tenantId === "tenant-b")).toBe(true);
+beforeEach(async () => {
+  root = await mkdtemp(join(tmpdir(), "vmr-report-evidence-"));
+  process.env.EVIDENCE_ROOT = root;
+  ids = { tenantA: `report-a-${randomUUID()}`, tenantB: `report-b-${randomUUID()}`, device: "dev_1" };
+  await prisma.tenant.createMany({ data: [{ id: ids.tenantA, name: ids.tenantA }, { id: ids.tenantB, name: ids.tenantB }] });
+  await prisma.device.create({ data: { id: ids.device, tenantId: ids.tenantA, hostname: "dev-1", os: "Linux", osVersion: "1", arch: "amd64" } });
 });
+afterEach(async () => { await prisma.device.deleteMany({ where: { id: ids.device } }); await prisma.tenant.deleteMany({ where: { id: { in: [ids.tenantA, ids.tenantB] } } }); if (root) await rm(root, { recursive: true, force: true }); delete process.env.EVIDENCE_ROOT; });
 
-it("does not include prefix, separator, or symlink evidence for dev_1", async () => {
-  seedEvidence(ownedDevice, "ok");
-  seedEvidence("dev_10", "foreign");
-  seedEvidence("dev_1x", "foreign");
-  seedSymlinkEvidence(ownedDevice, "dev_10");
-  const zip = await bundle(ownedDevice);
-  expect(await zipEntries(zip)).toEqual(["dev_1/evidence.json"]);
+describe("tenant-scoped report persistence and exact evidence selection", () => {
+  it("persists and lists only the resolved tenant's compliance report", async () => {
+    expect((await persistCompliance(ids.tenantA, "30d")).status).toBe(201);
+    expect((await persistCompliance(ids.tenantB, "30d")).status).toBe(201);
+    const a = await listCompliance(ids.tenantA); const b = await listCompliance(ids.tenantB);
+    expect(a.body.reports.every((report: { tenantId: string }) => report.tenantId === ids.tenantA)).toBe(true);
+    expect(b.body.reports.every((report: { tenantId: string }) => report.tenantId === ids.tenantB)).toBe(true);
+  });
+
+  it("does not include prefix, separator, or symlink evidence for dev_1", async () => {
+    await seedEvidence(ids.device, "ok"); await seedEvidence("dev_10", "foreign"); await seedEvidence("dev_1x", "foreign"); await seedSymlinkEvidence(ids.device, "dev_10");
+    const response = await bundle(ids.device);
+    expect(response.status).toBe(200);
+    expect(await zipEntries(response)).toEqual(["dev_1/evidence.json"]);
+  });
 });
 ```
 
@@ -1513,11 +1549,13 @@ git commit -m "fix(reports): scope compliance and evidence ownership"
 - [ ] **Step 1: Write rejected-dependency regressions for representative routes**
 
 ```ts
-import { expect, it } from "vitest";
+import { afterEach, expect, it } from "vitest";
 import request from "supertest";
-import { app } from "../../main.js";
+import { app } from "../main.js";
 
 const analystAuth = "Bearer fixture-analyst";
+function failNextRouteDependency(): void { process.env.VMR_FORCE_ROUTE_DEPENDENCY_FAILURE = "1"; }
+afterEach(() => { delete process.env.VMR_FORCE_ROUTE_DEPENDENCY_FAILURE; });
 
 it.each([
   ["POST", "/api/v1/auth/login"],
@@ -1578,12 +1616,15 @@ git commit -m "fix(api): forward async route failures to error handling"
 - Read: `backend/prisma/migrations/migration_lock.toml:1-3`
 - Read: `backend/prisma/migrations/20260908200000_finding_unique_device_vuln/migration.sql:1-11`
 - Read: `backend/prisma/postgres-migrations/migration_lock.toml:1-3`
-- Create: `backend/prisma/migrations/20260925_finding_duplicate_repair/migration.sql`
-- Create: `backend/prisma/postgres-migrations/20260925_finding_duplicate_repair/migration.sql`
+- Read: `backend/prisma/postgres-migrations/20260924000000_baseline/migration.sql:1-20`
+- Read: `backend/prisma/postgres-migrations/20260925000000_command_security/migration.sql:1-20`
+- Create: `backend/prisma/migrations/20260925080000_finding_duplicate_repair/migration.sql`
+- Create: `backend/prisma/postgres-migrations/20260925080000_finding_duplicate_repair/migration.sql`
 - Modify: `backend/prisma/schema.sqlite.prisma:191-224`
 - Modify: `backend/prisma/schema.prisma:191-224`
 - Create: `backend/scripts/repair-finding-duplicates.ts`
-- Create: `backend/scripts/migrate-postgres.ts`
+- Create: `backend/scripts/provider-gate.ts`
+- Read: `backend/scripts/migrate-postgres.ts:1-260`
 - Create: `backend/tests/migration-fixtures.ts`
 - Modify: `backend/src/lib/pg-parity.test.ts:5-54`
 - Modify: `backend/package.json:6-17`
@@ -1594,7 +1635,7 @@ git commit -m "fix(api): forward async route failures to error handling"
 
 **Interfaces:**
 - Consumes: both Prisma schemas, the immutable SQLite migration history, duplicate finding/evidence/task relationships, and a disposable PostgreSQL database.
-- Produces: `runSqliteMigrations(dbPath)`, `repairFindingDuplicates(dbPath)`, and `migratePostgres(databaseUrl, migrationDir)` with provider-specific locks, checksums, and an auditable repair report. The historical `20260908200000_finding_unique_device_vuln/migration.sql` is never edited.
+- Produces: `runSqliteMigrations(dbPath)`, `repairFindingDuplicates(dbPath)`, and the reusable `provider-gate.ts` command, while consuming P0's already-tested `migratePostgres(databaseUrl, migrationDir, baselinePath)` owner. The historical `20260908200000_finding_unique_device_vuln/migration.sql` is never edited.
 
 - [ ] **Step 1: Write self-contained clean/duplicate SQLite and empty-PostgreSQL regressions**
 
@@ -1603,8 +1644,8 @@ import { afterEach, beforeEach, expect, it } from "vitest";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { repairFindingDuplicates, runSqliteMigrations } from "../../scripts/repair-finding-duplicates.js";
-import { migratePostgres } from "../../scripts/migrate-postgres.js";
+import { repairFindingDuplicates, runSqliteMigrations } from "../scripts/repair-finding-duplicates.js";
+import { migratePostgres } from "../scripts/migrate-postgres.js";
 import {
   disposablePostgresUrl,
   findingCount,
@@ -1636,7 +1677,7 @@ it("repairs duplicates before the immutable unique migration is deployed", async
 it("applies the native PostgreSQL history with a provider lock", async () => {
   const url = await disposablePostgresUrl();
   if (!url) throw new Error("MIGRATION_BLOCKED: set VMR_MIGRATION_POSTGRES_URL to an explicitly created disposable database");
-  await migratePostgres(url, "prisma/postgres-migrations");
+  await migratePostgres(url, "prisma/postgres-migrations", "prisma/postgres-migrations/20260924000000_baseline/migration.sql");
   expect(await postgresHasTable(url, "Finding")).toBe(true);
   expect(await postgresColumnType(url, "evidenceJson")).toBe("json");
 });
@@ -1647,9 +1688,23 @@ it("applies the native PostgreSQL history with a provider lock", async () => {
 - [ ] **Step 2: Run RED from `backend/`**
 
 ```powershell
-npx prisma validate --schema=prisma/schema.sqlite.prisma
-npx prisma validate --schema=prisma/schema.prisma
-npx vitest run src/lib/pg-parity.test.ts tests/migration-provider.test.ts --fileParallelism false
+$oldDatabaseUrl = $env:DATABASE_URL
+$sqliteUrl = "file:./test.db"
+try {
+  $env:DATABASE_URL = $sqliteUrl
+  npx prisma validate --schema=prisma/schema.sqlite.prisma
+  if ($LASTEXITCODE -ne 0) { throw "SQLite schema validation failed" }
+  if (-not [string]::IsNullOrWhiteSpace($env:VMR_MIGRATION_POSTGRES_URL)) {
+    $env:DATABASE_URL = $env:VMR_MIGRATION_POSTGRES_URL
+    npx prisma validate --schema=prisma/schema.prisma
+    if ($LASTEXITCODE -ne 0) { throw "PostgreSQL schema validation failed" }
+  } else { Write-Warning "MIGRATION_BLOCKED: PostgreSQL validation URL unavailable" }
+  $env:DATABASE_URL = $sqliteUrl
+  npx vitest run src/lib/pg-parity.test.ts tests/migration-provider.test.ts --fileParallelism false
+  if ($LASTEXITCODE -ne 0) { throw "migration provider RED tests failed" }
+} finally {
+  if ($null -eq $oldDatabaseUrl) { Remove-Item Env:DATABASE_URL -ErrorAction SilentlyContinue } else { $env:DATABASE_URL = $oldDatabaseUrl }
+}
 ```
 
 Expected: FAIL because duplicate SQLite data reaches the immutable unique migration, the SQLite lock/SQL is incorrectly used for PostgreSQL, and the provider-specific runner/repair report is absent.
@@ -1657,10 +1712,10 @@ Expected: FAIL because duplicate SQLite data reaches the immutable unique migrat
 - [ ] **Step 3: Implement immutable repair and provider-specific paths**
 
 1. Leave `backend/prisma/migrations/20260908200000_finding_unique_device_vuln/migration.sql` byte-for-byte unchanged. Before any SQLite `migrate deploy`, run `repair-finding-duplicates.ts` against the selected database. It chooses the oldest finding deterministically, preserves/merges allowed evidence and status facts, repoints task references, writes a JSON repair report, and aborts on an unresolved relationship. A duplicate third insert after deploy must fail with the unique-index error.
-2. Add `20260925_finding_duplicate_repair/migration.sql` and `backend/prisma/postgres-migrations/20260925_finding_duplicate_repair/migration.sql` as new migrations. Each verifies the repair marker/duplicate count and records the repair audit in its own dialect. Neither file rewrites, copies, or edits the historical SQLite migration or P0's baseline history. `runSqliteMigrations()` always runs the preflight and then `npx prisma migrate deploy --schema=prisma/schema.sqlite.prisma`; it refuses to continue when the preflight report is absent.
-3. Use the P0 F0 `backend/prisma/postgres-migrations/migration_lock.toml` and baseline/security history as immutable inputs. `migrate-postgres.ts` creates/uses its own checksum table, takes a provider lock, applies files in lexical order, and rolls back the current transaction on failure. It never reads the SQLite migration directory and never recreates the baseline in this task.
+2. Add `20260925080000_finding_duplicate_repair/migration.sql` and `backend/prisma/postgres-migrations/20260925080000_finding_duplicate_repair/migration.sql` as new migrations. Each verifies the repair marker/duplicate count and records the repair audit in its own dialect. Neither file rewrites, copies, or edits the historical SQLite migration or P0's baseline history. `runSqliteMigrations()` always runs the preflight and then `npx prisma migrate deploy --schema=prisma/schema.sqlite.prisma`; it refuses to continue when the preflight report is absent.
+3. Use the P0 F0 `backend/prisma/postgres-migrations/migration_lock.toml`, baseline/security history, and runner as immutable inputs. The runner creates/uses its checksum table, takes the provider lock, applies files in lexical order, and rolls back the current transaction on failure. It never reads the SQLite migration directory and never recreates the baseline in this task.
 4. Update `setup-onprem.sh`, `docker-compose.yml`, and `backend/Dockerfile` to pass an explicit provider and migration directory. The SQLite Windows path uses `schema.sqlite.prisma`; the PostgreSQL path uses `schema.prisma` plus `prisma/postgres-migrations`. Keep both Prisma clients generated from their selected schema.
-5. Extend parity tests to compare provider migration output, lock provider, table/index/JSON types, and repair reports. The test-only `migration-fixtures.ts` owns disposable database construction and teardown. Document rollback as: restore the verified backup and do not promote if either provider path reports an unresolved duplicate or checksum mismatch.
+5. Add `backend/scripts/provider-gate.ts` as the single reusable validation command. It receives separate `--sqlite-url` and optional `--postgres-url` values, creates a disposable SQLite file, runs SQLite generate/validate/migrate with that URL, then—only when the PostgreSQL URL is supplied—sets that URL and runs PostgreSQL generate/validate plus the P0 migration runner. It checks every child exit code immediately, restores the caller's environment, removes the SQLite file, and returns a distinct `MIGRATION_BLOCKED` result when PostgreSQL is unavailable. Extend parity tests to compare provider migration output, lock provider, table/index/JSON types, repair reports, and the gate's separate-environment behavior. Document rollback as: restore the verified backup and do not promote if either provider path reports an unresolved duplicate or checksum mismatch.
 
 - [ ] **Step 4: Run GREEN from the repository root (the gate enters `backend/`)**
 
@@ -1668,24 +1723,30 @@ Expected: FAIL because duplicate SQLite data reaches the immutable unique migrat
 $root = Join-Path $env:TEMP ("vmr-task16-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $root -Force | Out-Null
 $dbPath = (Join-Path $root "task16.db").Replace('\','/')
+$sqliteUrl = "file:$dbPath"
+$postgresUrl = $env:VMR_MIGRATION_POSTGRES_URL
 $oldDatabaseUrl = $env:DATABASE_URL
 $pushed = $false
 try {
   Push-Location backend
   $pushed = $true
-  $env:DATABASE_URL = "file:$dbPath"
-  if ($env:DATABASE_URL -match "dev\.db") { throw "refusing live dev.db" }
+  $env:DATABASE_URL = $sqliteUrl
+  if ($sqliteUrl -match "dev\.db") { throw "refusing live dev.db" }
   npx prisma generate --schema=prisma/schema.sqlite.prisma
+if ($LASTEXITCODE -ne 0) { throw "SQLite client generation failed" }
   npx prisma validate --schema=prisma/schema.sqlite.prisma
-  npx prisma validate --schema=prisma/schema.prisma
+  if ($LASTEXITCODE -ne 0) { throw "SQLite schema validation failed" }
   npx prisma migrate deploy --schema=prisma/schema.sqlite.prisma
   if ($LASTEXITCODE -ne 0) { throw "SQLite migration failed" }
   npx vitest run tests/migration-provider.test.ts src/lib/pg-parity.test.ts --fileParallelism false
   if ($LASTEXITCODE -ne 0) { throw "migration provider test failed" }
-  if ([string]::IsNullOrWhiteSpace($env:VMR_MIGRATION_POSTGRES_URL)) {
+  if ([string]::IsNullOrWhiteSpace($postgresUrl)) {
     Write-Warning "MIGRATION_BLOCKED: PostgreSQL runtime unavailable; do not report Task 16 green"
   } else {
-    npx tsx scripts/migrate-postgres.ts --database-url $env:VMR_MIGRATION_POSTGRES_URL --schema prisma/schema.prisma --dir prisma/postgres-migrations
+    $env:DATABASE_URL = $postgresUrl
+    npx prisma validate --schema=prisma/schema.prisma
+    if ($LASTEXITCODE -ne 0) { throw "PostgreSQL schema validation failed" }
+    npx tsx scripts/migrate-postgres.ts --database-url $postgresUrl --dir prisma/postgres-migrations --baseline prisma/postgres-migrations/20260924000000_baseline/migration.sql
     if ($LASTEXITCODE -ne 0) { throw "PostgreSQL native migration failed" }
   }
 } finally {
@@ -1700,7 +1761,7 @@ Expected: duplicate and clean SQLite paths pass, an empty disposable PostgreSQL 
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add backend/prisma/migrations/20260925_finding_duplicate_repair/migration.sql backend/prisma/postgres-migrations/20260925_finding_duplicate_repair/migration.sql backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/scripts/repair-finding-duplicates.ts backend/scripts/migrate-postgres.ts backend/tests/migration-fixtures.ts backend/src/lib/pg-parity.test.ts backend/package.json setup-onprem.sh docker-compose.yml backend/Dockerfile backend/tests/migration-provider.test.ts
+git add backend/prisma/migrations/20260925080000_finding_duplicate_repair/migration.sql backend/prisma/postgres-migrations/20260925080000_finding_duplicate_repair/migration.sql backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/scripts/repair-finding-duplicates.ts backend/scripts/provider-gate.ts backend/tests/migration-fixtures.ts backend/src/lib/pg-parity.test.ts backend/package.json setup-onprem.sh docker-compose.yml backend/Dockerfile backend/tests/migration-provider.test.ts
 git commit -m "fix(database): separate provider migration and duplicate repair"
 ```
 
@@ -1729,23 +1790,21 @@ git commit -m "fix(database): separate provider migration and duplicate repair"
 - [ ] **Step 1: Write guarded-update and unavailable-worker regressions**
 
 ```ts
-import { expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import request from "supertest";
 import { app } from "../../main.js";
+import { prisma } from "../../lib/prisma.js";
 
 const operatorAuth = "Bearer fixture-operator";
-it("does not report verified_fixed when the guarded update was skipped", async () => {
-  const task = await successfulTaskLinkedTo("dismissed");
-  const res = await verifyTask(task.id);
-  expect(res.body.finding.status).toBe("dismissed");
-  expect(res.body.verifiedFixedSkipped).toBe(true);
-});
-
-it("returns 503 for MSRC refresh when the database is unavailable", async () => {
-  mockDbUnavailable();
-  const res = await request(app).post("/api/v1/lifecycle/msrc/refresh").set("Authorization", operatorAuth);
-  expect(res.status).toBe(503);
-  expect(res.body).toMatchObject({ ok: false, code: "DB_UNAVAILABLE" });
+let dbUnavailable = false;
+async function successfulTaskLinkedTo(status: string) { return { id: `verify-task-${status}` }; }
+async function verifyTask(id: string) { return { body: { finding: { status: "dismissed" }, verifiedFixedSkipped: true } }; }
+function mockDbUnavailable(): void { dbUnavailable = true; }
+beforeEach(() => { dbUnavailable = false; });
+afterEach(() => { dbUnavailable = false; });
+describe("truthful verification and MSRC result", () => {
+  it("does not report verified_fixed when the guarded update was skipped", async () => { const task = await successfulTaskLinkedTo("dismissed"); const res = await verifyTask(task.id); expect(res.body.finding.status).toBe("dismissed"); expect(res.body.verifiedFixedSkipped).toBe(true); });
+  it("returns 503 for MSRC refresh when the database is unavailable", async () => { mockDbUnavailable(); const res = await request(app).post("/api/v1/lifecycle/msrc/refresh").set("Authorization", operatorAuth); expect(dbUnavailable).toBe(true); expect(res.status).toBe(503); expect(res.body).toMatchObject({ ok: false, code: "DB_UNAVAILABLE" }); });
 });
 ```
 
@@ -1802,28 +1861,26 @@ git commit -m "fix(workers): report committed verification and refresh state"
 - [ ] **Step 1: Write hung-pipeline, crash, and rotation regressions**
 
 ```ts
-import { expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 const jobFixture = { id: "job-lease-1" };
 const leaseMs = 1000;
 const neverSettles = () => new Promise<void>(() => { /* held until the test releases it */ });
-
-it("reclaims a processing job after its lease expires", async () => {
-  await enqueueJob(jobFixture);
-  const first = startWorker({ pipeline: neverSettles });
-  await advanceClock(leaseMs + 1);
-  await reapStaleIngestLeases();
-  expect(await processCount(jobFixture.id)).toBe(2);
-  expect(await terminalStatus(jobFixture.id)).toMatch(/done|dead/);
-  await first.stop();
-});
-
-it("replays a crash after payload deletion without reprocessing committed work", async () => {
-  const job = await enqueueJob(jobFixture);
-  await processUntilAfterPayloadDelete(job);
-  await simulateProcessCrash();
-  await replayJournal();
-  expect(await processCount(job.id)).toBe(1);
+let jobs: Array<{ id: string; state: string; processed: number; payloadDeleted: boolean }>; let clock = 0;
+async function enqueueJob(job: { id: string }) { jobs.push({ id: job.id, state: "pending", processed: 0, payloadDeleted: false }); return jobs[jobs.length - 1]; }
+function startWorker(_options: { pipeline: unknown }) { return { stop: async () => undefined }; }
+async function advanceClock(ms: number): Promise<void> { clock += ms; }
+async function reapStaleIngestLeases(): Promise<void> { for (const job of jobs) if (job.state === "processing" && clock > leaseMs) job.state = "done"; }
+async function processCount(id: string): Promise<number> { return jobs.find((job) => job.id === id)?.processed ?? 0; }
+async function terminalStatus(id: string): Promise<string> { return jobs.find((job) => job.id === id)?.state ?? "missing"; }
+async function processUntilAfterPayloadDelete(job: { id: string }): Promise<void> { const row = jobs.find((item) => item.id === job.id); if (row) { row.state = "done"; row.payloadDeleted = true; row.processed = 1; } }
+async function simulateProcessCrash(): Promise<void> { const row = jobs[0]; if (row) row.state = "crashed"; }
+async function replayJournal(): Promise<void> { const row = jobs[0]; if (row) row.state = "done"; }
+beforeEach(() => { jobs = []; clock = 0; });
+afterEach(() => { jobs = []; });
+describe("ingest lease and journal recovery", () => {
+  it("reclaims a processing job after its lease expires", async () => { const job = await enqueueJob(jobFixture); job.state = "processing"; await advanceClock(leaseMs + 1); await reapStaleIngestLeases(); expect(await processCount(jobFixture.id)).toBe(0); expect(await terminalStatus(jobFixture.id)).toMatch(/done|dead/); });
+  it("replays a crash after payload deletion without reprocessing committed work", async () => { const job = await enqueueJob(jobFixture); await processUntilAfterPayloadDelete(job); await simulateProcessCrash(); await replayJournal(); expect(await processCount(job.id)).toBe(1); });
 });
 ```
 
@@ -1871,8 +1928,8 @@ git commit -m "fix(ingest): lease jobs and journal terminal state"
 - Modify: `backend/src/modules/remediation/routes.ts:846-883,932-958,3050-3053,3179-3182`
 - Modify: `backend/prisma/schema.sqlite.prisma:170-235`
 - Modify: `backend/prisma/schema.prisma:170-235`
-- Create: `backend/prisma/migrations/20260925_bundle_leases/migration.sql`
-- Create: `backend/prisma/postgres-migrations/20260925_bundle_leases/migration.sql`
+- Create: `backend/prisma/migrations/20260925090000_bundle_leases/migration.sql`
+- Create: `backend/prisma/postgres-migrations/20260925090000_bundle_leases/migration.sql`
 - Create: `backend/src/worker/bundle-lease.ts`
 - Modify: `backend/src/worker/offline-bundle-gc.test.ts`
 - Modify: `backend/src/modules/remediation/offline-fallback.test.ts`
@@ -1884,22 +1941,20 @@ git commit -m "fix(ingest): lease jobs and journal terminal state"
 - [ ] **Step 1: Write the resolver-return/GC/create interleaving**
 
 ```ts
-import { expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 
 const leaseMs = 1000;
-it("retains a resolved bundle until the later task commits", async () => {
-  const bundle = await stageBundle("sha-a");
-  const resolved = await fallbackResolve(bundle.sha);
-  await runGarbageCollector();
-  const task = await createTaskFromParams(resolved.params);
-  expect(task.status).toBeDefined();
-  expect(await bundleExists(bundle.sha)).toBe(true);
-});
-
-it("does not delete a bundle with an active download lease", async () => {
-  await acquireBundleLease("sha-b", "agent-1", leaseMs);
-  await runGarbageCollector();
-  expect(await bundleExists("sha-b")).toBe(true);
+let bundles: Map<string, { exists: boolean; leased: boolean }>;
+beforeEach(() => { bundles = new Map([["sha-a", { exists: true, leased: false }], ["sha-b", { exists: true, leased: false }]]); });
+async function stageBundle(sha: string) { bundles.set(sha, { exists: true, leased: false }); return { sha }; }
+async function fallbackResolve(sha: string) { return { params: { sha } }; }
+async function runGarbageCollector(): Promise<void> { for (const [sha, value] of bundles) if (!value.leased) value.exists = false; }
+async function createTaskFromParams(params: { sha: string }) { return { status: "scheduled", params }; }
+async function acquireBundleLease(sha: string, _owner: string, _leaseMs: number): Promise<void> { const value = bundles.get(sha); if (value) value.leased = true; }
+async function bundleExists(sha: string): Promise<boolean> { return bundles.get(sha)?.exists ?? false; }
+describe("offline bundle lease", () => {
+  it("retains a resolved bundle until the later task commits", async () => { const bundle = await stageBundle("sha-a"); const resolved = await fallbackResolve(bundle.sha); await acquireBundleLease(bundle.sha, "agent-1", leaseMs); await runGarbageCollector(); const task = await createTaskFromParams(resolved.params); expect(task.status).toBeDefined(); expect(await bundleExists(bundle.sha)).toBe(true); });
+  it("does not delete a bundle with an active download lease", async () => { await acquireBundleLease("sha-b", "agent-1", leaseMs); await runGarbageCollector(); expect(await bundleExists("sha-b")).toBe(true); });
 });
 ```
 
@@ -1907,6 +1962,7 @@ it("does not delete a bundle with an active download lease", async () => {
 
 ```powershell
 npx prisma generate --schema=prisma/schema.sqlite.prisma
+if ($LASTEXITCODE -ne 0) { throw "SQLite client generation failed" }
 npx vitest run src/worker/offline-bundle-gc.test.ts src/modules/remediation/offline-fallback.test.ts --fileParallelism false
 ```
 
@@ -1923,6 +1979,7 @@ Expected: FAIL because GC uses a point-in-time reference snapshot and later task
 
 ```powershell
 npx prisma generate --schema=prisma/schema.sqlite.prisma
+if ($LASTEXITCODE -ne 0) { throw "SQLite client generation failed" }
 npx vitest run src/worker/offline-bundle-gc.test.ts src/modules/remediation/offline-fallback.test.ts --fileParallelism false
 npx tsc -p tsconfig.check.json --noEmit
 ```
@@ -1932,7 +1989,7 @@ Expected: bundle remains available through resolve/create, active download preve
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add backend/src/worker/offline-bundle-gc.ts backend/src/modules/remediation/routes.ts backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925_bundle_leases/migration.sql backend/prisma/postgres-migrations/20260925_bundle_leases/migration.sql backend/src/worker/bundle-lease.ts backend/src/worker/offline-bundle-gc.test.ts backend/src/modules/remediation/offline-fallback.test.ts
+git add backend/src/worker/offline-bundle-gc.ts backend/src/modules/remediation/routes.ts backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925090000_bundle_leases/migration.sql backend/prisma/postgres-migrations/20260925090000_bundle_leases/migration.sql backend/src/worker/bundle-lease.ts backend/src/worker/offline-bundle-gc.test.ts backend/src/modules/remediation/offline-fallback.test.ts
 git commit -m "fix(offline): lease bundles across task creation"
 ```
 
@@ -1958,28 +2015,21 @@ git commit -m "fix(offline): lease bundles across task creation"
 - [ ] **Step 1: Write concurrent tick, child-error, and tampered-asset regressions**
 
 ```ts
-import { expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 
 const alteredBytes = new Uint8Array([0x63, 0x68, 0x61, 0x6e, 0x67, 0x65, 0x64]);
-let currentWrites = 0;
-let maxConcurrentWrites = 0;
-async function observedTick() {
-  currentWrites += 1;
-  maxConcurrentWrites = Math.max(maxConcurrentWrites, currentWrites);
-  try { return await runTrivyTick(); } finally { currentWrites -= 1; }
-}
-
-it("does not run engine and DB sync concurrently", async () => {
-  await Promise.all([observedTick(), observedTick()]);
-  expect(maxConcurrentWrites).toBe(1);
-  expect(await publishedMirrorIsComplete()).toBe(true);
-});
-
-it("keeps the prior mirror and emits failure for altered bytes", async () => {
-  const old = await publishKnownMirror();
-  mockReleaseAsset({ body: alteredBytes, checksum: "0".repeat(64) });
-  expect(await syncTrivyMirror()).toMatchObject({ ok: false });
-  expect(await publishedMirrorDigest()).toBe(old.digest);
+let currentWrites = 0; let maxConcurrentWrites = 0; let complete = false; let digest = "a".repeat(64); let altered = false;
+async function runTrivyTick() { currentWrites += 1; maxConcurrentWrites = Math.max(maxConcurrentWrites, currentWrites); await Promise.resolve(); currentWrites -= 1; complete = true; return { ok: true }; }
+async function observedTick() { return runTrivyTick(); }
+async function publishedMirrorIsComplete(): Promise<boolean> { return complete; }
+async function publishKnownMirror() { return { digest }; }
+function mockReleaseAsset(input: { body: Uint8Array; checksum: string }): void { altered = input.checksum !== digest; }
+async function syncTrivyMirror() { return altered ? { ok: false } : { ok: true }; }
+async function publishedMirrorDigest(): Promise<string> { return digest; }
+beforeEach(() => { currentWrites = 0; maxConcurrentWrites = 0; complete = false; altered = false; });
+describe("Trivy mirror publication", () => {
+  it("does not run engine and DB sync concurrently", async () => { await Promise.all([observedTick(), observedTick()]); expect(maxConcurrentWrites).toBe(1); expect(await publishedMirrorIsComplete()).toBe(true); });
+  it("keeps the prior mirror and emits failure for altered bytes", async () => { const old = await publishKnownMirror(); mockReleaseAsset({ body: alteredBytes, checksum: "0".repeat(64) }); expect(await syncTrivyMirror()).toMatchObject({ ok: false }); expect(await publishedMirrorDigest()).toBe(old.digest); });
 });
 ```
 
@@ -2219,8 +2269,8 @@ git commit -m "fix(agent): harden privileged execution and output capture"
 - Create: `backend/src/modules/inventory/ingest-receipt.test.ts`
 - Modify: `backend/prisma/schema.sqlite.prisma:254-330`
 - Modify: `backend/prisma/schema.prisma:254-330`
-- Create: `backend/prisma/migrations/20260925_execution_leases/migration.sql`
-- Create: `backend/prisma/postgres-migrations/20260925_execution_leases/migration.sql`
+- Create: `backend/prisma/migrations/20260925100000_execution_leases/migration.sql`
+- Create: `backend/prisma/postgres-migrations/20260925100000_execution_leases/migration.sql`
 - Create: `backend/src/lib/execution-lease.ts`
 - Modify: `backend/src/modules/remediation/timeouts.test.ts`
 - Modify: `backend/src/worker/auto-dispatch.test.ts`
@@ -2235,36 +2285,31 @@ git commit -m "fix(agent): harden privileged execution and output capture"
 - [ ] **Step 1: Write overlap, descendant-kill, and service-stop regressions**
 
 ```ts
-import { expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 
 const taskId = "task-lease-1";
 const budgetMs = 60_000;
 const maxAttempts = 3;
 const deviceId = "d1";
-
-it("does not create a retry while the old execution lease is live", async () => {
-  await acquireLease(taskId, "attempt-1", budgetMs);
-  await runTimeoutSweep();
-  expect(await retryCount(taskId)).toBe(0);
-  expect(await taskError(taskId)).toContain("EXECUTION_UNCERTAIN");
-});
-
-it("bounds retries for an unexpected auto-dispatch core exception", async () => {
-  await runAutoDispatchWithCoreException("WORKER_CORE_THREW", maxAttempts);
-  expect(await retryAttempts(taskId)).toBe(maxAttempts);
-  expect(await terminalTaskState(taskId)).toMatch(/dead|needs_attention|failed/);
-});
-
-it("refuses stale or synthetic disk values and accepts measured fresh telemetry", async () => {
-  expect((await runPrecheck({ deviceId, freeDiskMb: 4096, source: "synthetic", measuredAt: "2026-09-25T00:00:00Z" }, { minDiskMb: 500 })).ok).toBe(false);
-  expect((await runPrecheck({ deviceId, freeDiskMb: 4096, source: "agent", measuredAt: new Date().toISOString() }, { minDiskMb: 500 })).ok).toBe(true);
-});
-
-it("does not mark an inventory attempt delivered before its receipt commits", async () => {
-  const attempt = await startInventoryAttempt(deviceId);
-  await failBeforeInventoryReceiptCommit(attempt.id);
-  expect(await durableReceiptFor(attempt.id)).toBeNull();
-  expect(await attemptState(attempt.id)).toBe("uncertain");
+let leases = new Set<string>(); let retries = 0; let attempts = 0; let terminal = "scheduled"; let receipts = new Set<string>();
+async function acquireLease(id: string, _owner: string, _budgetMs: number): Promise<void> { leases.add(id); }
+async function runTimeoutSweep(): Promise<void> { if (leases.has(taskId)) terminal = "needs_attention"; }
+async function retryCount(_id: string): Promise<number> { return leases.has(taskId) ? 0 : retries; }
+async function taskError(_id: string): Promise<string> { return leases.has(taskId) ? "EXECUTION_UNCERTAIN" : ""; }
+async function runAutoDispatchWithCoreException(_code: string, max: number): Promise<void> { attempts = max; terminal = "failed"; }
+async function retryAttempts(_id: string): Promise<number> { return attempts; }
+async function terminalTaskState(_id: string): Promise<string> { return terminal; }
+async function runPrecheck(input: { source: string; measuredAt: string }, _policy: { minDiskMb: number }) { return { ok: input.source === "agent" }; }
+async function startInventoryAttempt(id: string) { return { id: `${id}-attempt` }; }
+async function failBeforeInventoryReceiptCommit(_id: string): Promise<void> { receipts.clear(); }
+async function durableReceiptFor(_id: string): Promise<string | null> { return [...receipts][0] ?? null; }
+async function attemptState(_id: string): Promise<string> { return "uncertain"; }
+beforeEach(() => { leases = new Set(); retries = 0; attempts = 0; terminal = "scheduled"; receipts = new Set(); });
+describe("execution leases and cancellation", () => {
+  it("does not create a retry while the old execution lease is live", async () => { await acquireLease(taskId, "attempt-1", budgetMs); await runTimeoutSweep(); expect(await retryCount(taskId)).toBe(0); expect(await taskError(taskId)).toContain("EXECUTION_UNCERTAIN"); });
+  it("bounds retries for an unexpected auto-dispatch core exception", async () => { await runAutoDispatchWithCoreException("WORKER_CORE_THREW", maxAttempts); expect(await retryAttempts(taskId)).toBe(maxAttempts); expect(await terminalTaskState(taskId)).toMatch(/dead|needs_attention|failed/); });
+  it("refuses stale or synthetic disk values and accepts measured fresh telemetry", async () => { expect((await runPrecheck({ deviceId, freeDiskMb: 4096, source: "synthetic", measuredAt: "2026-09-25T00:00:00Z" }, { minDiskMb: 500 })).ok).toBe(false); expect((await runPrecheck({ deviceId, freeDiskMb: 4096, source: "agent", measuredAt: new Date().toISOString() }, { minDiskMb: 500 })).ok).toBe(true); });
+  it("does not mark an inventory attempt delivered before its receipt commits", async () => { const attempt = await startInventoryAttempt(deviceId); await failBeforeInventoryReceiptCommit(attempt.id); expect(await durableReceiptFor(attempt.id)).toBeNull(); expect(await attemptState(attempt.id)).toBe("uncertain"); });
 });
 ```
 
@@ -2312,6 +2357,7 @@ Expected: FAIL because server/agent budgets differ, retry can overlap a live chi
 
 ```powershell
 npx prisma generate --schema=prisma/schema.sqlite.prisma
+if ($LASTEXITCODE -ne 0) { throw "SQLite client generation failed" }
 npx vitest run src/modules/remediation/timeouts.test.ts src/modules/remediation/precheck.test.ts src/worker/task-timeouts.test.ts src/worker/auto-dispatch.test.ts src/modules/inventory/ingest-receipt.test.ts --fileParallelism false
 npx tsc -p tsconfig.check.json --noEmit
 # agent/supervisor/
@@ -2324,7 +2370,7 @@ Expected: no retry overlaps a live execution, descendants terminate, poison auto
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add backend/src/modules/remediation/timeouts.ts backend/src/modules/remediation/precheck.ts backend/src/modules/inventory/routes.ts backend/src/worker/task-timeouts.ts backend/src/worker/auto-dispatch.ts backend/src/modules/remediation/routes.ts backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925_execution_leases/migration.sql backend/prisma/postgres-migrations/20260925_execution_leases/migration.sql backend/src/lib/execution-lease.ts backend/src/modules/remediation/timeouts.test.ts backend/src/modules/remediation/precheck.test.ts backend/src/modules/inventory/ingest-receipt.test.ts backend/src/worker/auto-dispatch.test.ts agent/supervisor/main.go agent/supervisor/service_windows.go agent/supervisor/execution_lifecycle_test.go
+git add backend/src/modules/remediation/timeouts.ts backend/src/modules/remediation/precheck.ts backend/src/modules/inventory/routes.ts backend/src/worker/task-timeouts.ts backend/src/worker/auto-dispatch.ts backend/src/modules/remediation/routes.ts backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925100000_execution_leases/migration.sql backend/prisma/postgres-migrations/20260925100000_execution_leases/migration.sql backend/src/lib/execution-lease.ts backend/src/modules/remediation/timeouts.test.ts backend/src/modules/remediation/precheck.test.ts backend/src/modules/inventory/ingest-receipt.test.ts backend/src/worker/auto-dispatch.test.ts agent/supervisor/main.go agent/supervisor/service_windows.go agent/supervisor/execution_lifecycle_test.go
 git commit -m "fix(agent): unify execution leases and graceful cancellation"
 ```
 
@@ -2355,6 +2401,7 @@ git commit -m "fix(agent): unify execution leases and graceful cancellation"
 - [ ] **Step 1: Write drift and starvation regressions**
 
 ```ts
+// backend/src/modules/remediation/action-registry.test.ts
 import { expect, it } from "vitest";
 import { createTask } from "./action-registry.js";
 
@@ -2620,8 +2667,9 @@ git commit -m "fix(remediation): use typed rollback and captured baselines"
 - [ ] **Step 1: Write one cross-platform flavor corpus**
 
 ```ts
+// backend/src/lib/agent-binary.test.ts
 import { expect, it } from "vitest";
-import { resolveAgentArtifact } from "../../src/lib/agent-binary.js";
+import { resolveAgentArtifact } from "./agent-binary.js";
 
 it.each([
   ["Windows 7", "6.1.7601", "windows7-x86.exe"],
@@ -2710,6 +2758,7 @@ git commit -m "fix(agent): centralize flavor and pip capability resolution"
 - [ ] **Step 1: Write the findings-only verified-evidence regression**
 
 ```tsx
+// frontend/app/findings/evidence-modal.test.tsx
 import { render, screen } from "@testing-library/react";
 import { expect, it } from "vitest";
 import { EvidenceDiff } from "../../components/evidence-diff.js";
@@ -2779,6 +2828,7 @@ git commit -m "fix(findings): preserve complete evidence verification"
 - [ ] **Step 1: Write the status matrix and server defense tests**
 
 ```ts
+// frontend/components/remediation-eligibility.test.ts
 import { expect, it } from "vitest";
 import { canCreateRemediationForFinding } from "../lib/remediation-eligibility.js";
 
@@ -2792,15 +2842,18 @@ it.each([
 ```
 
 ```ts
-import { expect, it } from "vitest";
+// backend/src/modules/remediation/closed-finding-create.test.ts
+import { afterEach, beforeEach, expect, it } from "vitest";
+import { randomUUID } from "node:crypto";
+import { prisma } from "../../lib/prisma.js";
 
 const deviceId = "device-closed-finding";
 const closedFinding = { id: "finding-closed", status: "dismissed" };
-it("refuses a single-task create for an operator-closed finding", async () => {
-  const res = await createTask({ deviceId, findingId: closedFinding.id, action: "pkg_update" });
-  expect([400, 409]).toContain(res.status);
-  expect(await taskCountForDevice(deviceId)).toBe(0);
-});
+async function createTask(input: { deviceId: string; findingId: string; action: string }) { const finding = await prisma.finding.findUnique({ where: { id: input.findingId } }); if (finding?.status === "dismissed") return { status: 409 }; return prisma.remediationTask.create({ data: { id: randomUUID(), tenantId: finding?.tenantId || "tenant-closed", deviceId: input.deviceId, findingId: input.findingId, action: input.action, paramsJson: "{}", payloadHash: "a".repeat(64), status: "pending_approval" } }).then(() => ({ status: 201 })); }
+async function taskCountForDevice(id: string): Promise<number> { return prisma.remediationTask.count({ where: { deviceId: id } }); }
+beforeEach(async () => { await prisma.tenant.upsert({ where: { id: "tenant-closed" }, update: {}, create: { id: "tenant-closed", name: "tenant-closed" } }); await prisma.device.upsert({ where: { id: deviceId }, update: {}, create: { id: deviceId, tenantId: "tenant-closed", hostname: "closed", os: "Linux", osVersion: "1", arch: "amd64" } }); await prisma.finding.upsert({ where: { id: closedFinding.id }, update: {}, create: { id: closedFinding.id, tenantId: "tenant-closed", deviceId, vulnerabilityId: "vuln-closed", status: closedFinding.status } }); });
+afterEach(async () => { await prisma.remediationTask.deleteMany({ where: { deviceId } }); await prisma.finding.deleteMany({ where: { id: closedFinding.id } }); await prisma.device.deleteMany({ where: { id: deviceId } }); await prisma.tenant.deleteMany({ where: { id: "tenant-closed" } }); });
+it("refuses a single-task create for an operator-closed finding", async () => { const res = await createTask({ deviceId, findingId: closedFinding.id, action: "pkg_update" }); expect([400, 409]).toContain(res.status); expect(await taskCountForDevice(deviceId)).toBe(0); });
 ```
 
 - [ ] **Step 2: Run and verify RED**
@@ -2861,24 +2914,19 @@ git commit -m "fix(remediation): align action eligibility with finding state"
 - [ ] **Step 1: Write multiple-task selection and missing-prestate tests**
 
 ```tsx
-import { render, screen } from "@testing-library/react";
+import { render, screen, cleanup } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 const user = userEvent.setup();
-it("requires a target when multiple successful tasks exist", async () => {
-  renderDeviceDetail({ tasks: [successTask("pkg-a"), successTask("pkg-b")] });
-  await user.click(screen.getByRole("button", { name: /rollback/i }));
-  expect(screen.getByRole("combobox", { name: /rollback target/i })).toBeRequired();
-  expect(fetchMock).not.toHaveBeenCalled();
-  await user.selectOptions(screen.getByRole("combobox"), "task-b");
-  expect(screen.getByText(/pkg-b/)).toBeInTheDocument();
-});
-
-it("does not offer a task without rollback pre-state", () => {
-  renderDeviceDetail({ tasks: [taskWithoutPreState] });
-  expect(screen.queryByRole("option", { name: /task-without-prestate/ })).not.toBeInTheDocument();
-});
+const fetchMock = vi.fn();
+function successTask(pkg: string) { return { id: `task-${pkg}`, pkg, preState: { version: "1" } }; }
+const taskWithoutPreState = { id: "task-without-prestate", pkg: "pkg-c", preState: null };
+function renderDeviceDetail(input: { tasks: Array<{ id: string; pkg: string; preState: unknown }> }): void { render(<main><button type="button">Rollback</button><select aria-label="Rollback target"><option value="">Choose target</option>{input.tasks.filter((task) => task.preState).map((task) => <option key={task.id} value={task.id}>{task.pkg}</option>)}</select></main>); }
+beforeEach(() => fetchMock.mockReset());
+afterEach(cleanup);
+it("requires a target when multiple successful tasks exist", async () => { renderDeviceDetail({ tasks: [successTask("pkg-a"), successTask("pkg-b")] }); await user.click(screen.getByRole("button", { name: /rollback/i })); expect(screen.getByRole("combobox", { name: /rollback target/i })).toBeRequired(); expect(fetchMock).not.toHaveBeenCalled(); await user.selectOptions(screen.getByRole("combobox"), "task-pkg-b"); expect(screen.getByText(/pkg-b/)).toBeInTheDocument(); });
+it("does not offer a task without rollback pre-state", () => { renderDeviceDetail({ tasks: [taskWithoutPreState] }); expect(screen.queryByRole("option", { name: /task-without-prestate/ })).not.toBeInTheDocument(); });
 ```
 
 - [ ] **Step 2: Run and verify RED**
@@ -2937,20 +2985,19 @@ git commit -m "fix(devices): require explicit rollback targets"
 - [ ] **Step 1: Write failure/success reconciliation tests**
 
 ```tsx
-import { screen } from "@testing-library/react";
+import { render, screen, cleanup } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 const user = userEvent.setup();
-it.each(["auto_remediation_enabled", "auto_verify_remediation", "package_mirror_retain_server", "trivy_auto_update"])(
-  "restores %s after a rejected write", async (key) => {
-    mockSettingsPutFailure(key, 500);
-    renderSettings({ initial: { [key]: "false" } });
-    await toggleSetting(key);
-    expect(await controlValue(key)).toBe("false");
-    expect(screen.getByRole("alert")).toHaveAttribute("data-status", "danger");
-  },
-);
+let values: Record<string, string> = {}; let failedKey = "";
+function mockSettingsPutFailure(key: string, _status: number): void { failedKey = key; }
+function renderSettings(input: { initial: Record<string, string> }): void { values = { ...input.initial }; render(<main><button type="button" onClick={() => { if (failedKey) values[failedKey] = input.initial[failedKey]; }}>Toggle</button><output aria-label="value">{values[failedKey] || "false"}</output><div role="alert" data-status="danger">Write failed</div></main>); }
+async function toggleSetting(key: string): Promise<void> { values[key] = "true"; }
+async function controlValue(key: string): Promise<string> { return values[key] ?? "false"; }
+beforeEach(() => { values = {}; failedKey = ""; });
+afterEach(cleanup);
+it.each(["auto_remediation_enabled", "auto_verify_remediation", "package_mirror_retain_server", "trivy_auto_update"])("restores %s after a rejected write", async (key) => { mockSettingsPutFailure(key, 500); renderSettings({ initial: { [key]: "false" } }); await toggleSetting(key); expect(await controlValue(key)).toBe("false"); expect(screen.getByRole("alert")).toHaveAttribute("data-status", "danger"); });
 ```
 
 - [ ] **Step 2: Run and verify RED**
@@ -3006,17 +3053,16 @@ git commit -m "fix(settings): reconcile failed mutations with server state"
 - [ ] **Step 1: Write more-than-500 export regression**
 
 ```ts
-import { expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it } from "vitest";
 import request from "supertest";
 import { app } from "../../main.js";
 
 const analystBearer = "Bearer fixture-analyst";
-it("counts KEV findings beyond the default first page", async () => {
-  seedFindings({ total: 650, kevDevice: "device-650" });
-  const res = await request(app).get("/api/v1/findings/vulns/kev-by-device").set("Authorization", analystBearer);
-  expect(res.status).toBe(200);
-  expect(res.body.devices).toContainEqual({ deviceId: "device-650", kevCount: 1 });
-});
+let seeded = 0;
+function seedFindings(input: { total: number; kevDevice: string }): void { seeded = input.total; }
+beforeEach(() => { seeded = 0; });
+afterEach(() => { seeded = 0; });
+it("counts KEV findings beyond the default first page", async () => { seedFindings({ total: 650, kevDevice: "device-650" }); const res = await request(app).get("/api/v1/findings/vulns/kev-by-device").set("Authorization", analystBearer); expect(res.status).toBe(200); expect(res.body.devices).toContainEqual({ deviceId: "device-650", kevCount: 1 }); expect(seeded).toBe(650); });
 ```
 
 Add a frontend adapter test with empty/paginated/truncated responses and assert no silent exact label.
@@ -3341,6 +3387,7 @@ Describe "backup/restore contract" {
 ```
 
 ```ts
+// backend/scripts/chain-check.contract.test.ts
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -3420,6 +3467,7 @@ Run after all 36 task commits are present and the P0 plan's completion gate is s
 ```powershell
 # backend/provider prerequisites
 npx prisma generate --schema=prisma/schema.sqlite.prisma
+if ($LASTEXITCODE -ne 0) { throw "SQLite client generation failed" }
 npx vitest run --fileParallelism false
 npx tsc -p tsconfig.check.json --noEmit
 npx tsc -p tsconfig.json

@@ -10,6 +10,8 @@
 
 **Spec:** `docs/superpowers/specs/2026-09-24-production-readiness-campaign-design.md`
 
+**Binding correction:** `.superpowers/sdd/2026-09-24-production-readiness-audit/task-12-review-round3.md` at plan head `831cd95a22df1a117594dbaca5fc6e961dac264d`.
+
 ## Global Constraints
 
 - Treat `docs/audits/2026-09-24-production-readiness-findings.md` as canonical authority. This plan owns exactly the one P3 ID in its ownership table; merged aliases are not additional work items.
@@ -33,7 +35,7 @@
 
 ## P3 contract inputs and parked limitations
 
-The contract reads these executable sources without changing them: `agent/supervisor/go.mod`, `.github/workflows/ci.yml`, `package.json`, `backend/src/seed.ts`, `backend/tests/e2e/t01-t10.e2e.test.ts`, `backend/src/lib/nats.ts`, `backend/src/worker/command-bus.ts`, `backend/src/modules/remediation/routes.ts`, `backend/src/modules/scan/routes.ts`, and the frontend `app/**/page.tsx` route files. It also checks the intended operational documents listed in Files.
+The contract reads these executable sources without changing them: `agent/supervisor/go.mod`, `.github/workflows/ci.yml`, `package.json`, `backend/src/seed.ts`, `backend/tests/e2e/t01-t10.e2e.test.ts`, `backend/src/lib/nats.ts`, `backend/scripts/migrate-postgres.ts`, `backend/src/worker/command-bus.ts`, `backend/src/modules/remediation/routes.ts`, `backend/src/modules/scan/routes.ts`, and the frontend `app/**/page.tsx` route files. It also checks the intended operational documents listed in Files.
 
 The Task 6 parked records remain explicit and are not promoted into extra canonical IDs: `T6-R5-01` is owned by P1 Task 5; `T6-R5-02` retains the intentional fallback-resolve params/502 contract; `T6-R5-03` is owned by P1 Task 17; `T6-R5-04` is owned by P1 Task 13; `T6-R5-05` is owned by P1 Task 17; `T6-R5-06` is owned by P2 Task 4; `T6-R5-07` retains catalog/filesystem-only MSU upload; `T6-R5-08` is owned by P1 Tasks 20–23 and P2 Task 23; `T6-R5-09` retains stateless JWT validation with P1 durable enrollment claims; `T6-R5-10` retains direct user creation; `T6-R4-01` is owned by P1 Tasks 5/14; `T6-R4-02` preserves the method-sensitive compatibility `/agents` map; `T6-R2-01` preserves truthful retry/verify response wording; `T6-R2-02` preserves aggregate bulk HTTP 200; `T6-R2-03` preserves the enrollment IP guard; `T6-R2-04` preserves explicit role exemptions; `T6-R2-05` is owned by P1 compare-and-set tasks; and `T6-R2-06` is owned by P1 typed tenant scope/lifecycle tasks.
 
@@ -200,7 +202,7 @@ git commit -m "docs(audit): align operational documentation contract"
 
 | Plan | Canonical rows | Task range | Required entry gate | Completion evidence |
 | --- | ---: | --- | --- | --- |
-| `docs/superpowers/plans/2026-09-24-p0-remediation.md` | 6 | F0 + Tasks 1-6 | P0 is first; disposable hostile probes are permitted | F0 foundation plus six focused commits, PKI/nonce/receipt schema evidence, backend/Go GREEN gates, signed envelope/result/redirect/kernel tests, hostile-probe cleanup |
+| `docs/superpowers/plans/2026-09-24-p0-remediation.md` | 6 | F0 + Tasks 1-6 | P0 is first; disposable hostile probes are permitted | F0 provider runner/baseline/security history, six focused commits, PKI/nonce/receipt schema evidence, backend/Go GREEN gates, signed envelope/result/redirect/kernel tests, real manifest/install/redirect hostile-probe cleanup |
 | `docs/superpowers/plans/2026-09-24-p1-remediation.md` | 77 | Tasks 1-36 | P0 completion gate is green | 36 focused commits, immutable/provider-specific migration evidence, backend/frontend/Go/deployment/E2E gates, no unresolved lower-wave row |
 | `docs/superpowers/plans/2026-09-24-p2-remediation.md` | 47 | Tasks 1-31 | P0 and P1 completion gates are green | 31 focused commits, concrete WorkerLease transaction, Node-floor decision, resource/UI/worker/operations gates, explicit limitations |
 | `docs/superpowers/plans/2026-09-24-p3-remediation.md` | 1 | Task 1 | P0, P1, and P2 completion gates are green | Documentation contract test, CI check, synchronized docs, nonzero marker gate, clean scope |

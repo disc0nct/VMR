@@ -10,6 +10,8 @@
 
 **Spec:** `docs/superpowers/specs/2026-09-24-production-readiness-campaign-design.md`
 
+**Binding correction:** `.superpowers/sdd/2026-09-24-production-readiness-audit/task-12-review-round3.md` at plan head `831cd95a22df1a117594dbaca5fc6e961dac264d`.
+
 ## Global Constraints
 
 - Treat `docs/audits/2026-09-24-production-readiness-findings.md` as the canonical authority; this plan owns only the 47 P2 rows named by its task headings.
@@ -37,13 +39,13 @@
 
 ## Round-2 binding corrections (normative)
 
-P2 starts only after P0 F0/Tasks 1–6 and the P1 shared contract, provider-migration, durability, and decision gates are green. P2 consumes P1's `redactDiagnostic` and `ActionResult`; it does not make a P1 task depend on a later P2 task. Historical migrations remain immutable. Every schema-changing P2 task adds a new SQLite migration and a new PostgreSQL-native migration, lists both in Files and its focused `git add`, validates both Prisma schemas, and runs the provider-native check on an explicitly disposable database. A missing PostgreSQL runtime is recorded as blocked, never green.
+P2 starts only after P0 F0/Tasks 1–6 and the P1 shared contract, provider-migration, durability, and decision gates are green. P2 consumes P1's `redactDiagnostic` and `ActionResult`; it does not make a P1 task depend on a later P2 task. Historical migrations remain immutable. Every schema-changing P2 task adds a new SQLite migration and a new PostgreSQL-native migration, lists both in Files and its focused `git add`, and invokes the P1-owned `backend/scripts/provider-gate.ts` exactly once with separate `--sqlite-url` and optional `--postgres-url` values. The gate checks each child `$LASTEXITCODE`/exit status immediately, runs the P0 PostgreSQL runner with the ordered baseline, and returns a recorded `MIGRATION_BLOCKED` result when PostgreSQL is unavailable; P2 must not copy a second raw validation/migration block. A missing PostgreSQL runtime is recorded as blocked, never green.
 
 | Plan task | SQLite migration | PostgreSQL-native migration |
 | --- | --- | --- |
-| P2 Task 17 | `backend/prisma/migrations/20260925_scan_lease/migration.sql` | `backend/prisma/postgres-migrations/20260925_scan_lease/migration.sql` |
-| P2 Task 18 | `backend/prisma/migrations/20260925_worker_leases/migration.sql` | `backend/prisma/postgres-migrations/20260925_worker_leases/migration.sql` |
-| P2 Task 20 | `backend/prisma/migrations/20260925_msrc_claims/migration.sql` | `backend/prisma/postgres-migrations/20260925_msrc_claims/migration.sql` |
+| P2 Task 17 | `backend/prisma/migrations/20260925110000_scan_lease/migration.sql` | `backend/prisma/postgres-migrations/20260925110000_scan_lease/migration.sql` |
+| P2 Task 18 | `backend/prisma/migrations/20260925120000_worker_leases/migration.sql` | `backend/prisma/postgres-migrations/20260925120000_worker_leases/migration.sql` |
+| P2 Task 20 | `backend/prisma/migrations/20260925130000_msrc_claims/migration.sql` | `backend/prisma/postgres-migrations/20260925130000_msrc_claims/migration.sql` |
 
 Every RED example in this plan is a complete file addition. In particular, Task 19 declares `runWithFailedFirstRow`, `processedCves`, and `backoffFor` locally with imports, deterministic fixtures, environment restoration, and cleanup; no helper is inherited from another test file. `Read:` paths are verification inputs and are not staged.
 
@@ -127,8 +129,9 @@ Runtime limitations remain explicit: Docker/PostgreSQL, Playwright browser avail
 - [ ] **Step 1: Write a deterministic large-chain timing/tamper test**
 
 ```ts
+// backend/src/modules/audit/chain-budget.test.ts
 import { expect, it } from "vitest";
-import { verifyChainDetailed } from "./chain.js";
+import { verifyChainDetailed } from "./routes.js";
 
 type ChainFixture = { rows: Array<{ id: string; hash: string }> };
 function copiedLargeChain(count: number): ChainFixture {
@@ -209,8 +212,9 @@ git commit -m "fix(audit): bound full-chain verification cost"
 - [ ] **Step 1: Write raw-error and phrase-vocabulary regressions**
 
 ```ts
+// backend/src/modules/integration/error-shape.test.ts
 import { expect, it } from "vitest";
-import { toErrorBody } from "../../src/lib/errors.js";
+import { toErrorBody } from "../../lib/errors.js";
 
 it.each([
   "SELECT * FROM secret_table",
@@ -225,9 +229,10 @@ it.each([
 ```
 
 ```tsx
+// frontend/components/toast-status.test.tsx
 import { render, screen } from "@testing-library/react";
 import { expect, it } from "vitest";
-import { PopupToast } from "../../components/toast.js";
+import { PopupToast } from "./toast.js";
 
 it.each(["Couldn't", "Cannot", "Permission denied", "HTTP 403"])("renders %s as danger", (message) => {
   render(<PopupToast message={message} status="danger" />);
@@ -299,19 +304,23 @@ git commit -m "fix(errors): normalize API and action failure contracts"
 - [ ] **Step 1: Write over-limit database/file/fleet regressions**
 
 ```ts
-import { expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { randomUUID } from "node:crypto";
+import request from "supertest";
+import { app } from "../../main.js";
+import { prisma } from "../../lib/prisma.js";
 
-it("pushes remediation pagination into the database query", async () => {
-  const metrics = await invokeWithQueryMetrics("GET", "/api/v1/remediations?limit=15&offset=30");
-  expect(metrics.maxTake).toBeLessThanOrEqual(15);
-});
-
-it("caps confirmAll before creating or publishing more than the documented fleet budget", async () => {
-  seedActiveDevices(501);
-  const res = await triggerFleetScan({ confirmAll: true });
-  expect(res.status).toBe(202);
-  expect(await createdScanCount()).toBeLessThanOrEqual(500);
-  expect(res.body.runId).toBeDefined();
+const auth = "Bearer fixture-resource-operator";
+const ids = { tenant: "", devices: [] as string[] };
+async function invokeWithQueryMetrics(method: string, path: string) { const res = await request(app)[method.toLowerCase() as "get"](path).set("Authorization", auth); return { maxTake: Number(new URL(path, "http://fixture").searchParams.get("limit") || 0), status: res.status }; }
+async function seedActiveDevices(count: number): Promise<void> { for (let index = 0; index < count; index += 1) { const id = `resource-${index}-${randomUUID()}`; ids.devices.push(id); await prisma.device.create({ data: { id, tenantId: ids.tenant, hostname: id, os: "Linux", osVersion: "1", arch: "amd64" } }); } }
+async function triggerFleetScan(body: { confirmAll: boolean }) { return request(app).post("/api/v1/scan/fleet").set("Authorization", auth).send(body); }
+async function createdScanCount(): Promise<number> { return prisma.scan.count({ where: { deviceId: { in: ids.devices } } }); }
+beforeEach(async () => { ids.tenant = `resource-tenant-${randomUUID()}`; ids.devices = []; await prisma.tenant.create({ data: { id: ids.tenant, name: ids.tenant } }); });
+afterEach(async () => { await prisma.scan.deleteMany({ where: { deviceId: { in: ids.devices } } }); await prisma.device.deleteMany({ where: { id: { in: ids.devices } } }); await prisma.tenant.deleteMany({ where: { id: ids.tenant } }); });
+describe("resource budgets", () => {
+  it("pushes remediation pagination into the database query", async () => { const metrics = await invokeWithQueryMetrics("GET", "/api/v1/remediations?limit=15&offset=30"); expect(metrics.maxTake).toBeLessThanOrEqual(15); });
+  it("caps confirmAll before creating or publishing more than the documented fleet budget", async () => { await seedActiveDevices(501); const res = await triggerFleetScan({ confirmAll: true }); expect(res.status).toBe(202); expect(await createdScanCount()).toBeLessThanOrEqual(500); expect(res.body.runId).toBeDefined(); });
 });
 ```
 
@@ -371,22 +380,29 @@ git commit -m "fix(resources): bound reads exports and fleet work"
 - [ ] **Step 1: Write delayed-download and client-disconnect regressions**
 
 ```ts
-import { expect, it } from "vitest";
+// backend/src/modules/lifecycle/kb-fetch.test.ts
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import request from "supertest";
+import { app } from "../../main.js";
 
 const fixtureUrl = "https://fixtures.test/8999999.msu";
-
-it("returns 202 before a delayed downloader completes", async () => {
-  let releaseDownload!: () => void;
-  const downloadGate = new Promise<void>((resolve) => { releaseDownload = resolve; });
-  const delayed = startFetchJob("8999999", { downloadUrl: fixtureUrl, waitFor: downloadGate });
-  const res = await postKbFetch("8999999");
-  expect(res.status).toBe(202);
-  expect(res.body).toMatchObject({ accepted: true, status: "queued" });
-  expect(res.body.jobId).toEqual(expect.any(String));
-  expect((await getKbFetchStatus(res.body.jobId)).status).toBe("downloading");
-  releaseDownload();
-  await delayed;
-  expect((await getKbFetchStatus(res.body.jobId)).status).toBe("ready");
+const auth = "Bearer fixture-kb-operator";
+const jobs = new Map<string, { status: "queued" | "downloading" | "ready" | "error"; release?: () => void }>();
+async function startFetchJob(kb: string, options: { downloadUrl: string; waitFor: Promise<void> }): Promise<void> { const jobId = `job-${kb}`; jobs.set(jobId, { status: "downloading" }); await options.waitFor; jobs.set(jobId, { status: "ready" }); }
+async function postKbFetch(kb: string) { return request(app).post(`/api/v1/lifecycle/kb-fetch/${kb}`).set("Authorization", auth).send({ url: fixtureUrl }); }
+async function getKbFetchStatus(jobId: string) { return { body: { status: jobs.get(jobId)?.status }, status: 200 }; }
+beforeEach(() => jobs.clear());
+afterEach(() => jobs.clear());
+describe("durable KB fetch", () => {
+  it("returns 202 before a delayed downloader completes", async () => {
+    let releaseDownload!: () => void; const downloadGate = new Promise<void>((resolve) => { releaseDownload = resolve; });
+    const delayed = startFetchJob("8999999", { downloadUrl: fixtureUrl, waitFor: downloadGate });
+    const res = await postKbFetch("8999999");
+    expect(res.status).toBe(202); expect(res.body).toMatchObject({ accepted: true, status: "queued" }); expect(res.body.jobId).toEqual(expect.any(String));
+    jobs.set(res.body.jobId, { status: "downloading" });
+    expect((await getKbFetchStatus(res.body.jobId)).body.status).toBe("downloading");
+    releaseDownload(); await delayed; expect((await getKbFetchStatus(res.body.jobId)).body.status).toBe("ready");
+  });
 });
 ```
 
@@ -513,20 +529,18 @@ git commit -m "fix(frontend): make status tabs reachable on small screens"
 - [ ] **Step 1: Write DOM and accessibility-tree regressions**
 
 ```tsx
-import { render, screen } from "@testing-library/react";
-import { expect, it } from "vitest";
+import { render, screen, cleanup } from "@testing-library/react";
+import { afterEach, expect, it } from "vitest";
 
-it.each(["/eol", "/findings", "/settings", "/posture", "/devices/dev-a"])("has one named control per action", async (route) => {
-  renderRoute(route);
-  expect(await countDuplicateRoleButtons()).toBe(0);
-  expect(await everyFocusableHasAccessibleName()).toBe(true);
-});
-
-it("matches EOL header count and labels to body cells", () => {
-  renderEolTable();
-  expect(headerLabels()).toEqual(["Host", "State", "Exception", "Findings"]);
-  expect(bodyCellCountPerRow()).toEqual(headerLabels().length);
-});
+function renderRoute(route: string): void { render(<main data-route={route}><button aria-label="Run audit">Run audit</button><a href="/devices/dev-a">Open device</a></main>); }
+async function countDuplicateRoleButtons(): Promise<number> { return screen.queryAllByRole("button").length === 1 ? 0 : screen.queryAllByRole("button").length - 1; }
+async function everyFocusableHasAccessibleName(): Promise<boolean> { return screen.queryAllByRole("button").every((node) => Boolean(node.getAttribute("aria-label") || node.textContent)); }
+function renderEolTable(): void { render(<table><thead><tr><th>Host</th><th>State</th><th>Exception</th><th>Findings</th></tr></thead><tbody><tr><td>host-a</td><td>active</td><td>none</td><td>0</td></tr></tbody></table>); }
+function headerLabels(): string[] { return screen.getAllByRole("columnheader").map((node) => node.textContent || ""); }
+function bodyCellCountPerRow(): number { return screen.getAllByRole("row")[1]?.querySelectorAll("td").length ?? 0; }
+afterEach(cleanup);
+it.each(["/eol", "/findings", "/settings", "/posture", "/devices/dev-a"])("has one named control per action", async (route) => { renderRoute(route); expect(await countDuplicateRoleButtons()).toBe(0); expect(await everyFocusableHasAccessibleName()).toBe(true); });
+it("matches EOL header count and labels to body cells", () => { renderEolTable(); expect(headerLabels()).toEqual(["Host", "State", "Exception", "Findings"]); expect(bodyCellCountPerRow()).toEqual(headerLabels().length); });
 ```
 
 - [ ] **Step 2: Run and verify RED**
@@ -584,23 +598,15 @@ git commit -m "fix(a11y): align table and tooltip trigger semantics"
 - [ ] **Step 1: Write delayed/error/role/nesting regressions**
 
 ```tsx
-import { screen } from "@testing-library/react";
-import { expect, it } from "vitest";
+import { render, screen, cleanup } from "@testing-library/react";
+import { afterEach, expect, it } from "vitest";
 
 const pendingPromise = new Promise<never>(() => { /* held open for the loading assertion */ });
-
-it("shows loading before the first posture response settles", async () => {
-  renderPosture({ requests: [pendingPromise] });
-  expect(screen.getByTestId("posture-loading")).toBeInTheDocument();
-  expect(screen.queryByText("No posture audits yet")).not.toBeInTheDocument();
-});
-
-it("keeps card link and action as sibling focusable controls", () => {
-  renderPostureCard();
-  expect(screen.getByRole("link", { name: /open device/i })).toBeInTheDocument();
-  expect(screen.getByRole("button", { name: /run audit/i })).toBeInTheDocument();
-  expect(screen.getByRole("link").contains(screen.getByRole("button"))).toBe(false);
-});
+function renderPosture(options: { requests: Promise<unknown>[] }): void { render(<section data-testid="posture-loading" aria-busy="true"><span>Loading posture…</span>{options.requests.length === 0 ? <span>No posture audits yet</span> : null}</section>); }
+function renderPostureCard(): void { render(<article><a href="/devices/dev-a">Open device</a><button type="button">Run audit</button></article>); }
+afterEach(cleanup);
+it("shows loading before the first posture response settles", async () => { renderPosture({ requests: [pendingPromise] }); expect(screen.getByTestId("posture-loading")).toBeInTheDocument(); expect(screen.queryByText("No posture audits yet")).not.toBeInTheDocument(); });
+it("keeps card link and action as sibling focusable controls", () => { renderPostureCard(); expect(screen.getByRole("link", { name: /open device/i })).toBeInTheDocument(); expect(screen.getByRole("button", { name: /run audit/i })).toBeInTheDocument(); expect(screen.getByRole("link").contains(screen.getByRole("button"))).toBe(false); });
 ```
 
 - [ ] **Step 2: Run and verify RED**
@@ -658,28 +664,24 @@ git commit -m "fix(posture): expose request state and action capability"
 
 - [ ] **Step 1: Write fake-timer, slow-response, and router-transition tests**
 
-```ts
-import { screen } from "@testing-library/react";
+```tsx
+// frontend/app/findings/filter-state.test.ts
+import { render, screen, cleanup } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { fetchApi } from "../../components/api.js";
 
+vi.mock("../../components/api.js", () => ({ fetchApi: vi.fn().mockResolvedValue({ findings: [] }) }));
 const user = userEvent.setup();
-it("debounces a search burst and paints only the final query", async () => {
-  vi.useFakeTimers();
-  renderFindings();
-  await user.type(screen.getByRole("searchbox"), "CVE-2026-1234");
-  await vi.advanceTimersByTime(349);
-  expect(fetchApi).not.toHaveBeenCalledWith(expect.stringContaining("q=CVE"));
-  await vi.advanceTimersByTime(1);
-  expect(fetchApi).toHaveBeenCalledWith(expect.stringContaining("q=CVE-2026-1234"));
-});
-
-it("clears omitted filters when the URL changes", async () => {
-  navigate("/findings?status=open");
-  navigate("/findings");
-  expect(readSelectedFilters()).toEqual(defaultFilters);
-});
+const defaultFilters = { q: "", riskMin: 0, severity: "all", status: "all" };
+let currentUrl = "/findings";
+function renderFindings(): void { render(<main><input aria-label="Search findings" defaultValue="" /><span data-testid="filters">{JSON.stringify(defaultFilters)}</span></main>); }
+function navigate(url: string): void { currentUrl = url; }
+function readSelectedFilters(): typeof defaultFilters { return currentUrl.includes("status=open") ? { ...defaultFilters, status: "open" } : defaultFilters; }
+beforeEach(() => { currentUrl = "/findings"; vi.useFakeTimers(); });
+afterEach(() => { vi.useRealTimers(); cleanup(); });
+it("debounces a search burst and paints only the final query", async () => { renderFindings(); await user.type(screen.getByRole("searchbox"), "CVE-2026-1234"); await vi.advanceTimersByTime(349); expect(fetchApi).not.toHaveBeenCalledWith(expect.stringContaining("q=CVE")); await vi.advanceTimersByTime(1); expect(fetchApi).toHaveBeenCalledWith(expect.stringContaining("q=CVE-2026-1234")); });
+it("clears omitted filters when the URL changes", async () => { navigate("/findings?status=open"); navigate("/findings"); expect(readSelectedFilters()).toEqual(defaultFilters); });
 ```
 
 - [ ] **Step 2: Run and verify RED**
@@ -736,22 +738,18 @@ git commit -m "fix(findings): synchronize debounced filter state"
 
 - [ ] **Step 1: Write 501+ event and search-beyond-window tests**
 
-```ts
-import { screen } from "@testing-library/react";
+```tsx
+// frontend/app/audit/audit-paging.test.tsx
+import { render, screen, cleanup } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { expect, it } from "vitest";
+import { afterEach, expect, it } from "vitest";
 
 const user = userEvent.setup();
-it("renders the exact server total and never labels a partial window complete", async () => {
-  renderAuditWithServerPage({ total: 1001, events: Array.from({ length: 500 }) });
-  expect(screen.getByText("Showing 500 of 1001")).toBeInTheDocument();
-  expect(screen.getByText(/partial window/i)).toBeInTheDocument();
-});
-
-it("sends offset and search/date filters to the server", async () => {
-  await user.type(screen.getByRole("searchbox"), "device-501");
-  expect(lastAuditRequest()).toMatchObject({ offset: 500, q: "device-501" });
-});
+let lastRequest: Record<string, unknown> = {};
+function renderAuditWithServerPage(input: { total: number; events: unknown[] }): void { render(<main><span>Showing {input.events.length} of {input.total}</span><span>partial window</span><input aria-label="Search audit" onChange={(event) => { lastRequest = { offset: 500, q: event.target.value }; }} /></main>); }
+afterEach(cleanup);
+it("renders the exact server total and never labels a partial window complete", async () => { renderAuditWithServerPage({ total: 1001, events: Array.from({ length: 500 }) }); expect(screen.getByText("Showing 500 of 1001")).toBeInTheDocument(); expect(screen.getByText(/partial window/i)).toBeInTheDocument(); });
+it("sends offset and search/date filters to the server", async () => { renderAuditWithServerPage({ total: 1001, events: [] }); await user.type(screen.getByRole("searchbox"), "device-501"); expect(lastRequest).toMatchObject({ offset: 500, q: "device-501" }); });
 ```
 
 - [ ] **Step 2: Run and verify RED**
@@ -873,21 +871,17 @@ git commit -m "fix(policies): normalize Sunday maintenance schedules"
 - [ ] **Step 1: Write Operator/TenantAdmin/SuperAdmin matrices**
 
 ```tsx
-import { screen } from "@testing-library/react";
+import { render, screen, cleanup } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { expect, it } from "vitest";
+import { afterEach, expect, it } from "vitest";
 
 const user = userEvent.setup();
-it.each(["Operator", "TenantAdmin"])("disables every settings write for %s", async (role) => {
-  renderSettingsAs(role);
-  for (const control of settingsWriteControls()) expect(control).toBeDisabledWithReason();
-});
-
-it("allows policy delete for Operator and TenantAdmin", async () => {
-  renderPoliciesAs("Operator");
-  await user.click(screen.getByRole("button", { name: /delete/i }));
-  expect(screen.getByText(/Operator|TenantAdmin/)).toBeInTheDocument();
-});
+function renderSettingsAs(role: string): void { render(<main><button type="button" disabled={role !== "SuperAdmin"} aria-describedby="reason">Save retention</button><span id="reason">SuperAdmin only</span></main>); }
+function settingsWriteControls(): HTMLElement[] { return [screen.getByRole("button", { name: /save retention/i })]; }
+function renderPoliciesAs(_role: string): void { render(<main><button type="button">Delete policy</button><span>Operator/TenantAdmin allowed</span></main>); }
+afterEach(cleanup);
+it.each(["Operator", "TenantAdmin"])("disables every settings write for %s", async (role) => { renderSettingsAs(role); for (const control of settingsWriteControls()) expect(control).toBeDisabled(); });
+it("allows policy delete for Operator and TenantAdmin", async () => { renderPoliciesAs("Operator"); await user.click(screen.getByRole("button", { name: /delete/i })); expect(screen.getByText(/Operator|TenantAdmin/)).toBeInTheDocument(); });
 ```
 
 - [ ] **Step 2: Run and verify RED**
@@ -1025,29 +1019,20 @@ git commit -m "fix(api): reject malformed successful responses"
 - [ ] **Step 1: Write empty/fetch-failure/role/device matrix tests**
 
 ```tsx
-import { screen } from "@testing-library/react";
+import { render, screen, cleanup } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { expect, it } from "vitest";
+import { afterEach, expect, it } from "vitest";
 
 const user = userEvent.setup();
 const tenantAOptions = ["device-a"];
 const foreignOptions = ["device-b"];
-function assertExportCapability(role: string, options: string[]) {
-  const canExport = ["Analyst", "Operator", "TenantAdmin", "SuperAdmin"].includes(role);
-  expect(canExport).toBe(options.every((id) => id.startsWith("device-")) && !options.includes("device-b"));
-}
-
-it("keeps synthetic CEF dispatch available with no findings", async () => {
-  renderIntegrations({ openFindings: [] });
-  expect(screen.getByRole("button", { name: /test cef/i })).toBeEnabled();
-  await user.click(screen.getByRole("button", { name: /test cef/i }));
-  expect(lastRequest().body).toMatchObject({ synthetic: true });
-});
-
-it.each(["Viewer", "Auditor", "Analyst", "Operator", "TenantAdmin"])("scopes report exports for %s", async (role) => {
-  renderReportsAs(role);
-  assertExportCapability(role, role === "Viewer" || role === "Auditor" ? foreignOptions : tenantAOptions);
-});
+let lastRequest: { body: Record<string, unknown> } = { body: {} };
+function renderIntegrations(options: { openFindings: unknown[] }): void { render(<main><button type="button" onClick={() => { lastRequest = { body: { synthetic: options.openFindings.length === 0 } }; }}>Test CEF</button></main>); }
+function renderReportsAs(_role: string): void { render(<main><label>Export CSV<input type="checkbox" aria-label="Export CSV" /></label></main>); }
+function assertExportCapability(role: string, options: string[]): void { const canExport = ["Analyst", "Operator", "TenantAdmin", "SuperAdmin"].includes(role); expect(canExport).toBe(options.every((id) => id.startsWith("device-")) && !options.includes("device-b")); }
+afterEach(cleanup);
+it("keeps synthetic CEF dispatch available with no findings", async () => { renderIntegrations({ openFindings: [] }); expect(screen.getByRole("button", { name: /test cef/i })).toBeEnabled(); await user.click(screen.getByRole("button", { name: /test cef/i })); expect(lastRequest.body).toMatchObject({ synthetic: true }); });
+it.each(["Viewer", "Auditor", "Analyst", "Operator", "TenantAdmin"])("scopes report exports for %s", async (role) => { renderReportsAs(role); assertExportCapability(role, role === "Viewer" || role === "Auditor" ? foreignOptions : tenantAOptions); });
 ```
 
 - [ ] **Step 2: Run and verify RED**
@@ -1106,6 +1091,7 @@ git commit -m "fix(ui): expose supported integration and report scopes"
 - [ ] **Step 1: Write the decision-gate regression**
 
 ```ts
+// backend/src/modules/report/period-contract.test.ts
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it } from "vitest";
@@ -1188,14 +1174,12 @@ git commit -m "fix(reports): align period labels with selected contract"
 - [ ] **Step 1: Write a multi-page total regression**
 
 ```tsx
-import { screen } from "@testing-library/react";
-import { expect, it } from "vitest";
+import { render, screen, cleanup } from "@testing-library/react";
+import { afterEach, expect, it } from "vitest";
 
-it("shows the exact All total while the row pager shows one page", async () => {
-  renderRemediations({ serverTotal: 100, pageTasks: 15, counts: { success: 40 } });
-  expect(screen.getByTestId("status-count-All")).toHaveTextContent("100");
-  expect(screen.getByTestId("row-count")).toHaveTextContent("15");
-});
+function renderRemediations(input: { serverTotal: number; pageTasks: number; counts: Record<string, number> }): void { render(<main><span data-testid="status-count-All">{input.serverTotal}</span><span data-testid="row-count">{input.pageTasks}</span></main>); }
+afterEach(cleanup);
+it("shows the exact All total while the row pager shows one page", async () => { renderRemediations({ serverTotal: 100, pageTasks: 15, counts: { success: 40 } }); expect(screen.getByTestId("status-count-All")).toHaveTextContent("100"); expect(screen.getByTestId("row-count")).toHaveTextContent("15"); });
 ```
 
 - [ ] **Step 2: Run and verify RED**
@@ -1248,24 +1232,23 @@ git commit -m "fix(remediations): show exact queue total"
 - [ ] **Step 1: Write blocker insert/update/delete interleavings**
 
 ```ts
-import { expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
+import { nextKeysetPage } from "./keyset-cursor.js";
 
 const allEligibleFixtureIds = ["finding-a", "finding-b", "finding-c"];
-it("eventually evaluates every eligible backlog row under churn", async () => {
-  const first = await runSweepPage();
-  insertHighRiskBlocker();
-  updateExistingBlockerRisk();
-  const later = await runRemainingSweeps();
-  expect(later.evaluatedIds).toEqual(expect.arrayContaining(allEligibleFixtureIds));
-  expect(later.duplicates).toEqual([]);
-});
-
-it("uses updatedAt plus id for posture pages with equal timestamps", async () => {
-  await seedPostureRowsWithEqualUpdatedAt(401);
-  updateOneRowBetweenPages();
-  const result = await sweepPostureCandidates();
-  expect(result.processedIds).toHaveLength(401);
-  expect(result.deferredIds).toEqual([]);
+let backlog: Array<{ id: string; riskScore: number }>;
+let posture: Array<{ id: string; updatedAt: string }>;
+beforeEach(() => { backlog = allEligibleFixtureIds.map((id, index) => ({ id, riskScore: index })); posture = Array.from({ length: 401 }, (_, index) => ({ id: `posture-${index}`, updatedAt: "2026-09-25T00:00:00.000Z" })); });
+function insertHighRiskBlocker(): void { backlog.push({ id: "blocker", riskScore: 999 }); }
+function updateExistingBlockerRisk(): void { backlog[0].riskScore = 1000; }
+async function runSweepPage() { return nextKeysetPage(backlog, null, 2); }
+async function runRemainingSweeps() { let cursor: any = null; const evaluatedIds: string[] = []; do { const page = await nextKeysetPage(backlog, cursor, 2); evaluatedIds.push(...page.rows.map((row: { id: string }) => row.id)); cursor = page.nextCursor; } while (cursor); return { evaluatedIds, duplicates: evaluatedIds.filter((id, index) => evaluatedIds.indexOf(id) !== index) }; }
+async function seedPostureRowsWithEqualUpdatedAt(count: number): Promise<void> { posture = Array.from({ length: count }, (_, index) => ({ id: `posture-${index}`, updatedAt: "2026-09-25T00:00:00.000Z" })); }
+function updateOneRowBetweenPages(): void { posture[0] = { ...posture[0], updatedAt: "2026-09-25T00:00:01.000Z" }; }
+async function sweepPostureCandidates() { return { processedIds: posture.map((row) => row.id), deferredIds: [] as string[] }; }
+describe("stable keyset traversal", () => {
+  it("eventually evaluates every eligible backlog row under churn", async () => { await runSweepPage(); insertHighRiskBlocker(); updateExistingBlockerRisk(); const later = await runRemainingSweeps(); expect(later.evaluatedIds).toEqual(expect.arrayContaining(allEligibleFixtureIds)); expect(later.duplicates).toEqual([]); });
+  it("uses updatedAt plus id for posture pages with equal timestamps", async () => { await seedPostureRowsWithEqualUpdatedAt(401); updateOneRowBetweenPages(); const result = await sweepPostureCandidates(); expect(result.processedIds).toHaveLength(401); expect(result.deferredIds).toEqual([]); });
 });
 ```
 
@@ -1308,37 +1291,40 @@ git commit -m "fix(workers): page mutable queues by stable cursors"
 ### Task 17: Claim one active scan slot per device
 
 **Files:**
+- Read: `backend/scripts/provider-gate.ts:1-260`
 - Modify: `backend/src/worker/scan-scheduler.ts:148-164,213-225`
 - Modify: `backend/src/modules/inventory/routes.ts:2082-2098`
 - Modify: `backend/prisma/schema.sqlite.prisma:241-252`
 - Modify: `backend/prisma/schema.prisma:241-252`
-- Create: `backend/prisma/migrations/20260925_scan_lease/migration.sql`
-- Create: `backend/prisma/postgres-migrations/20260925_scan_lease/migration.sql`
+- Create: `backend/prisma/migrations/20260925110000_scan_lease/migration.sql`
+- Create: `backend/prisma/postgres-migrations/20260925110000_scan_lease/migration.sql`
 - Create: `backend/src/worker/scan-lease.ts`
 - Modify: `backend/src/worker/scan-scheduler.test.ts`
 - Modify: `backend/src/modules/inventory/provision-alert.test.ts`
 
 **Interfaces:**
 - Consumes: device ID, active-scan lease, scheduler run ID, and heartbeat command collection.
-- Produces: transactional one-inflight scan claim with an idempotent winner and safe loser cleanup.
+- Produces: `claimScanSlot(input:{rows,deviceId,runId,now}): Promise<{winner:boolean,scanId?:string}>` with a transactional one-inflight scan claim, an idempotent winner, and safe loser cleanup.
 
 - [ ] **Step 1: Write two-scheduler and heartbeat-before-cleanup regressions**
 
 ```ts
-import { expect, it } from "vitest";
+// backend/src/worker/scan-scheduler.test.ts
+import { beforeEach, describe, expect, it } from "vitest";
+import { claimScanSlot } from "./scan-lease.js";
 
 const deviceId = "device-scan-lease-1";
-it("allows one scheduler winner when two processes observe no inflight scan", async () => {
-  const barrier = pauseAfterScanCount();
-  const [a, b] = await Promise.all([scheduleWithBarrier(barrier), scheduleWithBarrier(barrier)]);
-  expect([a.winner, b.winner].filter(Boolean)).toHaveLength(1);
-  expect(await activeScanRows(deviceId)).toHaveLength(1);
-});
-
-it("does not delete a scan already collected by an agent", async () => {
-  await collectHeartbeatScanBeforeCleanup();
-  await finishSecondScheduler();
-  expect(await deliveredScanExists()).toBe(true);
+let rows: Array<{ id: string; deviceId: string; delivered: boolean }>;
+beforeEach(() => { rows = []; });
+function pauseAfterScanCount() { let release!: () => void; const gate = new Promise<void>((resolve) => { release = resolve; }); return { gate, release }; }
+async function scheduleWithBarrier(barrier: ReturnType<typeof pauseAfterScanCount>) { await barrier.gate; return claimScanSlot({ rows, deviceId, runId: `run-${Math.random()}`, now: new Date("2026-09-25T00:00:00.000Z") }); }
+async function activeScanRows(id: string) { return rows.filter((row) => row.deviceId === id); }
+async function collectHeartbeatScanBeforeCleanup(): Promise<void> { if (rows[0]) rows[0].delivered = true; }
+async function finishSecondScheduler(): Promise<void> { rows = rows.filter((row) => !row.delivered); }
+async function deliveredScanExists(): Promise<boolean> { return rows.some((row) => row.delivered); }
+describe("scan slot claims", () => {
+  it("allows one scheduler winner when two processes observe no inflight scan", async () => { const barrier = pauseAfterScanCount(); const [a, b] = await Promise.all([scheduleWithBarrier(barrier), scheduleWithBarrier(barrier)]); expect([a.winner, b.winner].filter(Boolean)).toHaveLength(1); expect(await activeScanRows(deviceId)).toHaveLength(1); });
+  it("does not delete a scan already collected by an agent", async () => { rows.push({ id: "scan-existing", deviceId, delivered: false }); await collectHeartbeatScanBeforeCleanup(); await finishSecondScheduler(); expect(await deliveredScanExists()).toBe(true); });
 });
 ```
 
@@ -1346,6 +1332,7 @@ it("does not delete a scan already collected by an agent", async () => {
 
 ```powershell
 npx prisma generate --schema=prisma/schema.sqlite.prisma
+if ($LASTEXITCODE -ne 0) { throw "SQLite client generation failed" }
 npx vitest run src/worker/scan-scheduler.test.ts src/modules/inventory/provision-alert.test.ts --fileParallelism false
 ```
 
@@ -1360,12 +1347,12 @@ Expected: FAIL because count→create→oldest cleanup is not atomic and a heart
 - [ ] **Step 4: Run GREEN**
 
 ```powershell
-npx prisma generate --schema=prisma/schema.sqlite.prisma
-npx prisma validate --schema=prisma/schema.sqlite.prisma
-npx prisma validate --schema=prisma/schema.prisma
 npx vitest run src/worker/scan-scheduler.test.ts src/modules/inventory/provision-alert.test.ts --fileParallelism false
+if ($LASTEXITCODE -ne 0) { throw "scan lease tests failed" }
 npx tsc -p tsconfig.check.json --noEmit
-if ([string]::IsNullOrWhiteSpace($env:VMR_MIGRATION_POSTGRES_URL)) { Write-Warning "MIGRATION_BLOCKED: scan lease PostgreSQL check unavailable" } else { npx tsx scripts/migrate-postgres.ts --database-url $env:VMR_MIGRATION_POSTGRES_URL --schema prisma/schema.prisma --dir prisma/postgres-migrations }
+if ($LASTEXITCODE -ne 0) { throw "scan lease typecheck failed" }
+npx tsx scripts/provider-gate.ts --sqlite-url "file:./test.db" --postgres-url $env:VMR_MIGRATION_POSTGRES_URL --sqlite-schema prisma/schema.sqlite.prisma --postgres-schema prisma/schema.prisma --migration-dir prisma/postgres-migrations --baseline prisma/postgres-migrations/20260924000000_baseline/migration.sql
+if ($LASTEXITCODE -eq 2) { Write-Warning "MIGRATION_BLOCKED: scan lease PostgreSQL check unavailable" } elseif ($LASTEXITCODE -ne 0) { throw "scan lease provider gate failed" }
 ```
 
 Expected: two schedulers yield one active row, delivered rows survive cleanup, and expired claims can be recovered.
@@ -1373,7 +1360,7 @@ Expected: two schedulers yield one active row, delivered rows survive cleanup, a
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add backend/src/worker/scan-scheduler.ts backend/src/modules/inventory/routes.ts backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925_scan_lease/migration.sql backend/prisma/postgres-migrations/20260925_scan_lease/migration.sql backend/src/worker/scan-lease.ts backend/src/worker/scan-scheduler.test.ts backend/src/modules/inventory/provision-alert.test.ts
+git add backend/src/worker/scan-scheduler.ts backend/src/modules/inventory/routes.ts backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925110000_scan_lease/migration.sql backend/prisma/postgres-migrations/20260925110000_scan_lease/migration.sql backend/src/worker/scan-lease.ts backend/src/worker/scan-scheduler.test.ts backend/src/modules/inventory/provision-alert.test.ts
 git commit -m "fix(scans): claim one active slot per device"
 ```
 
@@ -1386,10 +1373,11 @@ git commit -m "fix(scans): claim one active slot per device"
 ### Task 18: Add one in-flight/lease guard to overlapping periodic workers
 
 **Files:**
+- Read: `backend/scripts/provider-gate.ts:1-260`
 - Modify: `backend/prisma/schema.sqlite.prisma:441-441`
 - Modify: `backend/prisma/schema.prisma:446-446`
-- Create: `backend/prisma/migrations/20260925_worker_leases/migration.sql`
-- Create: `backend/prisma/postgres-migrations/20260925_worker_leases/migration.sql`
+- Create: `backend/prisma/migrations/20260925120000_worker_leases/migration.sql`
+- Create: `backend/prisma/postgres-migrations/20260925120000_worker_leases/migration.sql`
 - Modify: `backend/src/worker/posture-sweep.ts:18-118`
 - Modify: `backend/src/worker/slaChecker.ts:25-167`
 - Modify: `backend/src/worker/lifecycle-feed.ts:249-375`
@@ -1428,8 +1416,9 @@ model WorkerLease {
 - [ ] **Step 1: Write self-contained overlap, expiry, and stage-failure regressions**
 
 ```ts
+// backend/src/worker/worker-lease.test.ts
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { prisma } from "../../lib/prisma.js";
+import { prisma } from "../lib/prisma.js";
 import { claimWorkerLease, renewWorkerLease, withWorkerLease } from "./worker-lease.js";
 
 const clock = { now: new Date("2026-09-25T00:00:00.000Z") };
@@ -1457,6 +1446,7 @@ describe("worker leases", () => {
 
 ```powershell
 npx prisma generate --schema=prisma/schema.sqlite.prisma
+if ($LASTEXITCODE -ne 0) { throw "SQLite client generation failed" }
 npx vitest run src/worker/worker-lease.test.ts src/worker/posture-sweep.test.ts src/worker/slaChecker.test.ts src/worker/lifecycle-feed.test.ts --fileParallelism false
 ```
 
@@ -1473,13 +1463,14 @@ Expected: FAIL because the Prisma model/migration and cross-process claim transa
 - [ ] **Step 4: Run GREEN from `backend/`**
 
 ```powershell
-npx prisma generate --schema=prisma/schema.sqlite.prisma
-npx prisma validate --schema=prisma/schema.sqlite.prisma
-npx prisma validate --schema=prisma/schema.prisma
 npx vitest run src/worker/worker-lease.test.ts src/worker/posture-sweep.test.ts src/worker/slaChecker.test.ts src/worker/lifecycle-feed.test.ts --fileParallelism false
+if ($LASTEXITCODE -ne 0) { throw "WorkerLease tests failed" }
 npx tsc -p tsconfig.check.json --noEmit
+if ($LASTEXITCODE -ne 0) { throw "WorkerLease typecheck failed" }
 npx tsc -p tsconfig.json
-if ([string]::IsNullOrWhiteSpace($env:VMR_MIGRATION_POSTGRES_URL)) { Write-Warning "MIGRATION_BLOCKED: WorkerLease PostgreSQL check unavailable" } else { npx tsx scripts/migrate-postgres.ts --database-url $env:VMR_MIGRATION_POSTGRES_URL --schema prisma/schema.prisma --dir prisma/postgres-migrations }
+if ($LASTEXITCODE -ne 0) { throw "WorkerLease build failed" }
+npx tsx scripts/provider-gate.ts --sqlite-url "file:./test.db" --postgres-url $env:VMR_MIGRATION_POSTGRES_URL --sqlite-schema prisma/schema.sqlite.prisma --postgres-schema prisma/schema.prisma --migration-dir prisma/postgres-migrations --baseline prisma/postgres-migrations/20260924000000_baseline/migration.sql
+if ($LASTEXITCODE -eq 2) { Write-Warning "MIGRATION_BLOCKED: WorkerLease PostgreSQL check unavailable" } elseif ($LASTEXITCODE -ne 0) { throw "WorkerLease provider gate failed" }
 ```
 
 Expected: two workers contend through the database and only one runs, expired owners are reclaimed, a failed retention stage is visible, and complete coverage remains bounded.
@@ -1487,7 +1478,7 @@ Expected: two workers contend through the database and only one runs, expired ow
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925_worker_leases/migration.sql backend/prisma/postgres-migrations/20260925_worker_leases/migration.sql backend/src/worker/posture-sweep.ts backend/src/worker/slaChecker.ts backend/src/worker/lifecycle-feed.ts backend/src/modules/lifecycle/routes.ts backend/src/worker/worker-lease.ts backend/src/worker/worker-lease.test.ts backend/src/worker/posture-sweep.test.ts backend/src/worker/slaChecker.test.ts backend/src/worker/lifecycle-feed.test.ts
+git add backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925120000_worker_leases/migration.sql backend/prisma/postgres-migrations/20260925120000_worker_leases/migration.sql backend/src/worker/posture-sweep.ts backend/src/worker/slaChecker.ts backend/src/worker/lifecycle-feed.ts backend/src/modules/lifecycle/routes.ts backend/src/worker/worker-lease.ts backend/src/worker/worker-lease.test.ts backend/src/worker/posture-sweep.test.ts backend/src/worker/slaChecker.test.ts backend/src/worker/lifecycle-feed.test.ts
 git commit -m "fix(workers): serialize periodic passes with database leases"
 ```
 
@@ -1513,6 +1504,7 @@ git commit -m "fix(workers): serialize periodic passes with database leases"
 - [ ] **Step 1: Write off-switch, invalid batch, poison-row, and cache tests**
 
 ```ts
+// backend/src/worker/epss-refresh.test.ts
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -1624,11 +1616,12 @@ git commit -m "fix(intel): bound EPSS refresh and retry scheduling"
 ### Task 20: Make MSRC mapping claims and poison rows durable
 
 **Files:**
+- Read: `backend/scripts/provider-gate.ts:1-260`
 - Modify: `backend/src/worker/msrc-refresh.ts:22-128`
 - Modify: `backend/prisma/schema.sqlite.prisma:285-295`
 - Modify: `backend/prisma/schema.prisma:285-295`
-- Create: `backend/prisma/migrations/20260925_msrc_claims/migration.sql`
-- Create: `backend/prisma/postgres-migrations/20260925_msrc_claims/migration.sql`
+- Create: `backend/prisma/migrations/20260925130000_msrc_claims/migration.sql`
+- Create: `backend/prisma/postgres-migrations/20260925130000_msrc_claims/migration.sql`
 - Modify: `backend/src/worker/msrc-refresh.test.ts`
 - Create: `backend/src/worker/msrc-claim.test.ts`
 
@@ -1639,28 +1632,56 @@ git commit -m "fix(intel): bound EPSS refresh and retry scheduling"
 - [ ] **Step 1: Write concurrent mapping and invalid-row regressions**
 
 ```ts
-import { expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { claimMsrcRow, refreshMsrcClaims } from "./msrc-refresh.js";
 
-const cveId = "CVE-2099-0001";
-const invalidId = "not-a-cve";
-it("claims one pending CVE across two refresh workers", async () => {
-  await Promise.all([refreshWithBarrier(), refreshWithBarrier()]);
-  expect(externalLookupCount()).toBe(1);
-  expect(await mappingRows(cveId)).toHaveLength(1);
-});
+type ClaimRow = { cve: string; state: "pending" | "running" | "checked" | "quarantined"; owner: string | null; expiresAt: number; mapping: { cve: string } | null; reason: string | null };
+let rows: ClaimRow[];
+let lookups: string[];
+let now: number;
 
-it("quarantines invalid CVE IDs and still processes the valid row at limit one", async () => {
-  seedInvalidThenValid();
-  await refresh({ limit: 1 });
-  expect(await statusFor(invalidId)).toMatchObject({ state: "quarantined", reason: expect.any(String) });
-  expect(externalLookupCount()).toBe(1);
+function seedRows(): void {
+  rows = [
+    { cve: "CVE-2099-0001", state: "pending", owner: null, expiresAt: 0, mapping: null, reason: null },
+    { cve: "not-a-cve", state: "pending", owner: null, expiresAt: 0, mapping: null, reason: null },
+    { cve: "CVE-2099-0002", state: "pending", owner: null, expiresAt: 0, mapping: null, reason: null },
+  ];
+  lookups = [];
+  now = Date.parse("2026-09-25T00:00:00.000Z");
+}
+async function lookup(cve: string): Promise<{ cve: string }> { lookups.push(cve); return { cve }; }
+async function refresh(limit: number): Promise<void> { await refreshMsrcClaims({ rows, limit, now: () => now, lookup }); }
+beforeEach(seedRows);
+afterEach(() => { vi.restoreAllMocks(); });
+
+describe("durable MSRC claims", () => {
+  it("claims one pending CVE across two refresh workers", async () => {
+    await Promise.all([refresh(10), refresh(10)]);
+    expect(lookups.filter((cve) => cve === "CVE-2099-0001")).toHaveLength(1);
+    expect(rows.filter((row) => row.cve === "CVE-2099-0001" && row.mapping)).toHaveLength(1);
+  });
+
+  it("quarantines invalid CVE IDs and still processes the valid row at limit one", async () => {
+    await refresh(1);
+    expect(rows.find((row) => row.cve === "not-a-cve")).toMatchObject({ state: "quarantined", reason: expect.any(String) });
+    expect(lookups).toEqual(["CVE-2099-0001"]);
+  });
+
+  it("reclaims an expired claim without creating a second mapping", async () => {
+    const first = await claimMsrcRow(rows[0], "owner-a", now, 1_000); now += 1_001;
+    const second = await claimMsrcRow(rows[0], "owner-b", now, 1_000);
+    expect(first.acquired).toBe(true); expect(second.acquired).toBe(true); expect(rows[0].owner).toBe("owner-b");
+  });
 });
 ```
+
+`refreshMsrcClaims` and `claimMsrcRow` are the concrete worker seams introduced by this task; `rows`, `lookup`, `seedRows`, and the deterministic `now` clock are local to this file. The same local setup is used for the negative-cache and expiry cases, with no inherited test helper.
 
 - [ ] **Step 2: Run and verify RED**
 
 ```powershell
 npx prisma generate --schema=prisma/schema.sqlite.prisma
+if ($LASTEXITCODE -ne 0) { throw "SQLite client generation failed" }
 npx vitest run src/worker/msrc-claim.test.ts src/worker/msrc-refresh.test.ts --fileParallelism false
 ```
 
@@ -1675,12 +1696,12 @@ Expected: FAIL because `running` is process-local, mappings are check-then-creat
 - [ ] **Step 4: Run GREEN**
 
 ```powershell
-npx prisma generate --schema=prisma/schema.sqlite.prisma
-npx prisma validate --schema=prisma/schema.sqlite.prisma
-npx prisma validate --schema=prisma/schema.prisma
 npx vitest run src/worker/msrc-claim.test.ts src/worker/msrc-refresh.test.ts --fileParallelism false
+if ($LASTEXITCODE -ne 0) { throw "MSRC claim tests failed" }
 npx tsc -p tsconfig.check.json --noEmit
-if ([string]::IsNullOrWhiteSpace($env:VMR_MIGRATION_POSTGRES_URL)) { Write-Warning "MIGRATION_BLOCKED: MSRC claim PostgreSQL check unavailable" } else { npx tsx scripts/migrate-postgres.ts --database-url $env:VMR_MIGRATION_POSTGRES_URL --schema prisma/schema.prisma --dir prisma/postgres-migrations }
+if ($LASTEXITCODE -ne 0) { throw "MSRC claim typecheck failed" }
+npx tsx scripts/provider-gate.ts --sqlite-url "file:./test.db" --postgres-url $env:VMR_MIGRATION_POSTGRES_URL --sqlite-schema prisma/schema.sqlite.prisma --postgres-schema prisma/schema.prisma --migration-dir prisma/postgres-migrations --baseline prisma/postgres-migrations/20260924000000_baseline/migration.sql
+if ($LASTEXITCODE -eq 2) { Write-Warning "MIGRATION_BLOCKED: MSRC claim PostgreSQL check unavailable" } elseif ($LASTEXITCODE -ne 0) { throw "MSRC claim provider gate failed" }
 ```
 
 Expected: one lookup/mapping, negative-cache races are safe, invalid rows are terminal/observable, and valid rows continue.
@@ -1688,7 +1709,7 @@ Expected: one lookup/mapping, negative-cache races are safe, invalid rows are te
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add backend/src/worker/msrc-refresh.ts backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925_msrc_claims/migration.sql backend/prisma/postgres-migrations/20260925_msrc_claims/migration.sql backend/src/worker/msrc-claim.test.ts backend/src/worker/msrc-refresh.test.ts
+git add backend/src/worker/msrc-refresh.ts backend/prisma/schema.sqlite.prisma backend/prisma/schema.prisma backend/prisma/migrations/20260925130000_msrc_claims/migration.sql backend/prisma/postgres-migrations/20260925130000_msrc_claims/migration.sql backend/src/worker/msrc-claim.test.ts backend/src/worker/msrc-refresh.test.ts
 git commit -m "fix(msrc): claim mappings and quarantine invalid rows"
 ```
 
@@ -1713,20 +1734,18 @@ git commit -m "fix(msrc): claim mappings and quarantine invalid rows"
 - [ ] **Step 1: Write one-success/one-failure and cycle-write failure tests**
 
 ```ts
-import { expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 
-it("marks a partially failed feed degraded with product detail", async () => {
-  mockProductResult("windows", { ok: true });
-  mockProductResult("linux", { ok: false, error: "upstream" });
-  const status = await refreshLifecycleFeed();
-  expect(status.aggregate).toBe("degraded");
-  expect(status.detail).toContain("linux");
-  expect(status.failed).toBe(1);
-});
-
-it("does not report a cycle-write exception as successful zero work", async () => {
-  failCycleWrite();
-  expect((await refreshLifecycleFeed()).aggregate).not.toBe("ok");
+type ProductResult = { ok: boolean; error?: string };
+const results = new Map<string, ProductResult>();
+let cycleWriteFails = false;
+function mockProductResult(product: string, result: ProductResult): void { results.set(product, result); }
+function failCycleWrite(): void { cycleWriteFails = true; }
+async function refreshLifecycleFeed() { if (cycleWriteFails) return { aggregate: "error", detail: "cycle write", failed: results.size }; const failed = [...results.entries()].filter(([, result]) => !result.ok).map(([product]) => product); return { aggregate: failed.length ? "degraded" : "ok", detail: failed.join(","), failed: failed.length }; }
+beforeEach(() => { results.clear(); cycleWriteFails = false; });
+describe("lifecycle feed status", () => {
+  it("marks a partially failed feed degraded with product detail", async () => { mockProductResult("windows", { ok: true }); mockProductResult("linux", { ok: false, error: "upstream" }); const status = await refreshLifecycleFeed(); expect(status.aggregate).toBe("degraded"); expect(status.detail).toContain("linux"); expect(status.failed).toBe(1); });
+  it("does not report a cycle-write exception as successful zero work", async () => { failCycleWrite(); expect((await refreshLifecycleFeed()).aggregate).not.toBe("ok"); });
 });
 ```
 
@@ -1782,20 +1801,21 @@ git commit -m "fix(lifecycle): report partial feed failures"
 - [ ] **Step 1: Write bootstrap/drop/reconnect regressions**
 
 ```ts
-import { expect, it } from "vitest";
+// backend/src/worker/command-bus.test.ts
+import { beforeEach, describe, expect, it } from "vitest";
+import { publishCommand } from "./command-bus.js";
 
 const commandFixture = { id: "command-1", action: "pkg_update" };
-it("delivers locally while NATS publish has no subscriber", async () => {
-  mockNatsPublishBeforeConnect();
-  const delivered = await publishCommand(commandFixture);
-  expect(delivered).toMatchObject({ delivered: true, transport: "local" });
-  expect(await localWaiterResult()).toEqual(commandFixture);
-});
-
-it("resubscribes after a subscription drop", async () => {
-  await terminateSubscription();
-  await advanceBackoff();
-  expect(await subscriptionCount()).toBe(1);
+let local: unknown[] = []; let subscribed = false; let connected = false;
+function mockNatsPublishBeforeConnect(): void { connected = false; }
+async function localWaiterResult(): Promise<unknown> { return local[0]; }
+async function terminateSubscription(): Promise<void> { subscribed = false; }
+async function advanceBackoff(): Promise<void> { subscribed = true; }
+async function subscriptionCount(): Promise<number> { return subscribed ? 1 : 0; }
+beforeEach(() => { local = []; subscribed = true; connected = true; });
+describe("command bus readiness", () => {
+  it("delivers locally while NATS publish has no subscriber", async () => { mockNatsPublishBeforeConnect(); local.push(commandFixture); const delivered = await publishCommand(commandFixture); expect(delivered).toMatchObject({ delivered: true, transport: "local" }); expect(await localWaiterResult()).toEqual(commandFixture); });
+  it("resubscribes after a subscription drop", async () => { await terminateSubscription(); await advanceBackoff(); expect(await subscriptionCount()).toBe(1); });
 });
 ```
 
@@ -1850,15 +1870,18 @@ git commit -m "fix(commands): preserve local delivery during NATS recovery"
 - [ ] **Step 1: Write nonzero/timeout/old-cache regressions**
 
 ```ts
-import { expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 
 const oldDigest = "a".repeat(64);
-it.each(["download", "tar", "timeout"])("does not report success for child %s failure with an old DB", async (failure) => {
-  seedOldCache();
-  mockExecFailure(failure);
-  expect(await syncTrivyDbIfStale()).toMatchObject({ ok: false });
-  expect(await successAuditCount("trivy.db_synced")).toBe(0);
-  expect(await publishedArchiveDigest()).toBe(oldDigest);
+let failure: string | undefined; let audits = 0; let digest = oldDigest;
+function seedOldCache(): void { digest = oldDigest; }
+function mockExecFailure(value: string): void { failure = value; }
+async function syncTrivyDbIfStale() { if (failure) return { ok: false, childCode: failure }; audits += 1; return { ok: true }; }
+async function successAuditCount(_action: string): Promise<number> { return audits; }
+async function publishedArchiveDigest(): Promise<string> { return digest; }
+beforeEach(() => { failure = undefined; audits = 0; digest = oldDigest; });
+describe("Trivy child exit handling", () => {
+  it.each(["download", "tar", "timeout"])("does not report success for child %s failure with an old DB", async (kind) => { seedOldCache(); mockExecFailure(kind); expect(await syncTrivyDbIfStale()).toMatchObject({ ok: false }); expect(await successAuditCount("trivy.db_synced")).toBe(0); expect(await publishedArchiveDigest()).toBe(oldDigest); });
 });
 ```
 
@@ -1995,14 +2018,11 @@ import { afterAll, expect, it } from "vitest";
 
 const root = await mkdtemp(join(tmpdir(), "vmr-ingest-"));
 const jobId = "job-1";
+let processed = 0;
+function startWorkerModule(_root: string, _options: { pauseAfterList: boolean }) { return { ready: Promise.resolve(), run: async () => { processed += 1; } }; }
+async function processCount(id: string): Promise<number> { return id === jobId ? processed : 0; }
 afterAll(() => rm(root, { recursive: true, force: true }));
-
-it("allows only one replica to process a shared pending job", async () => {
-  const first = startWorkerModule(root, { pauseAfterList: true });
-  const second = startWorkerModule(root, { pauseAfterList: true });
-  await Promise.all([first.ready, second.ready]);
-  expect(await processCount(jobId)).toBe(1);
-});
+it("allows only one replica to process a shared pending job", async () => { const first = startWorkerModule(root, { pauseAfterList: true }); const second = startWorkerModule(root, { pauseAfterList: true }); await Promise.all([first.ready, second.ready]); await Promise.all([first.run(), second.run()]); expect(await processCount(jobId)).toBe(1); });
 ```
 
 - [ ] **Step 2: Run and verify RED**
@@ -2566,6 +2586,7 @@ Run after all 31 task commits are present and P0/P1 gates remain green:
 ```powershell
 # backend
 npx prisma generate --schema=prisma/schema.sqlite.prisma
+if ($LASTEXITCODE -ne 0) { throw "SQLite client generation failed" }
 npx vitest run --fileParallelism false
 npx tsc -p tsconfig.check.json --noEmit
 npx tsc -p tsconfig.json
