@@ -4,7 +4,7 @@ import os from 'node:os';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { getLanUrls, resolveServerUrl, resolveBootstrapOrigin, assertBootstrapOriginQuery, backendPort, invalidServerUrl, configuredPublicUrl, scriptOneLine, escapePsDoubleQuoted, escapePsSingleQuoted, escapeShDoubleQuoted, escapeShSingleQuoted } from '../../lib/net.js';
+import { getLanUrls, agentServerOrigins, resolveServerUrl, resolveBootstrapOrigin, assertBootstrapOriginQuery, backendPort, invalidServerUrl, configuredPublicUrl, scriptOneLine, escapePsDoubleQuoted, escapePsSingleQuoted, escapeShDoubleQuoted, escapeShSingleQuoted } from '../../lib/net.js';
 import { getOrCreateSigningKey, serverKeyFingerprint, serverKeyId } from '../../lib/pki.js';
 import { registerDeviceResultKey } from '../../lib/command-store.js';
 import { verifyResultKeyChallenge, issueResultKeyChallenge } from '../../lib/result-proof.js';
@@ -299,11 +299,16 @@ echo ""
 
 // Extra LAN addresses baked into install configs as the agent failover list.
 function failoverExtras(primary: string): string[] {
-  // A configured origin is an allow-list of one. Never mix Host/LAN
-  // discoveries into a production bootstrap config.
+  // AG-007: a configured origin is an allow-list of one. Never mix Host/LAN
+  // discoveries into a production bootstrap config, and never bake a
+  // candidate whose scheme the primary does not use (a TLS primary must not
+  // gain a plaintext LAN fallback).
   if (configuredPublicUrl() || process.env.NODE_ENV === 'production') return [];
   try {
-    return getLanUrls(backendPort()).urls.map(u => u.url).filter(u => u && u !== primary);
+    const primaryScheme = new URL(primary).protocol.replace(':', '');
+    return getLanUrls(backendPort()).urls
+      .map(u => u.url)
+      .filter(u => u && u !== primary && new URL(u).protocol.replace(':', '') === primaryScheme);
   } catch {
     return [];
   }
@@ -618,13 +623,17 @@ agentRouter.get('/install-win7.ps1', (req, res) => { void sendInstaller(req, res
 
 agentRouter.get('/install.sh', (req, res) => { void sendInstaller(req, res, 'linux'); });
 
-// LAN-reachable server base URLs for THIS host (console enrollment wizard).
-// Agents on other machines must use one of these — never localhost.
+// Server base URLs for THIS host (console enrollment wizard). Agents on other
+// machines must use one of these — never localhost.
 agentRouter.get('/server-urls', (_req, res) => {
-  const configured = configuredPublicUrl();
-  if (configured) return res.json({ urls: [configured], primary: configured, port: backendPort() });
-  const { urls, primary } = getLanUrls(backendPort());
-  res.json({ urls, primary, port: backendPort() });
+  // AG-007: the same pinned seam the heartbeat advertises. In production an
+  // unconfigured origin fails closed instead of listing plaintext LAN
+  // addresses an agent would then persist as its failover pool.
+  const urls = agentServerOrigins();
+  if (urls.length === 0) {
+    return res.status(503).json({ error: 'server origin is not configured', code: 'BOOTSTRAP_ORIGIN_UNCONFIGURED', urls: [], primary: '', port: backendPort() });
+  }
+  return res.json({ urls, primary: urls[0], port: backendPort() });
 });
 
 // Serve collector.py directly (for install scripts to download) — Windows native, no WSL

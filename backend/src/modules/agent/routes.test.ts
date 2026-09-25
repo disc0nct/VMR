@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, afterEach } from "vitest";
 import request from "supertest";
 import jwt from "jsonwebtoken";
 import { app } from "../../main.js";
@@ -278,5 +278,77 @@ describe("S2: ?serverUrl= reflected script injection", () => {
     const shLine = shAssignment(sh.text);
     expect(shLine).not.toMatch(/(?<!\\)\$\(/);
     expect(shLine).toContain("\\$(");
+  });
+});
+
+// AG-007: the origin list the server hands an agent is an authorization
+// boundary, not a convenience. A configured https origin must be the ONLY
+// thing an agent is told about (never an http LAN fallback discovered on the
+// server host), and a production deployment with no configured origin must
+// fail closed instead of advertising plaintext addresses.
+describe("AG-007: server origins handed to agents stay pinned", () => {
+  const savedPublic = process.env.VMR_PUBLIC_URL;
+  const savedServer = process.env.SERVER_URL;
+  const savedNodeEnv = process.env.NODE_ENV;
+  const savedJwt = process.env.JWT_SECRET;
+  afterEach(() => {
+    if (savedPublic === undefined) delete process.env.VMR_PUBLIC_URL; else process.env.VMR_PUBLIC_URL = savedPublic;
+    if (savedServer === undefined) delete process.env.SERVER_URL; else process.env.SERVER_URL = savedServer;
+    if (savedNodeEnv === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = savedNodeEnv;
+    if (savedJwt === undefined) delete process.env.JWT_SECRET; else process.env.JWT_SECRET = savedJwt;
+  });
+
+  it("/server-urls answers with the configured origin only, never a LAN http fallback", async () => {
+    process.env.VMR_PUBLIC_URL = "https://vmr.example.com:8443";
+    process.env.SERVER_URL = "http://192.168.1.130:3001";
+    const r = await request(app).get("/api/v1/agent/server-urls").set("Authorization", authed());
+    expect(r.status).toBe(200);
+    expect(r.body.urls).toEqual(["https://vmr.example.com:8443"]);
+    expect(r.body.primary).toBe("https://vmr.example.com:8443");
+    expect(JSON.stringify(r.body)).not.toContain("http://");
+  });
+
+  it("/server-urls fails closed in production with no configured origin", async () => {
+    delete process.env.VMR_PUBLIC_URL;
+    delete process.env.SERVER_URL;
+    process.env.NODE_ENV = "production";
+    // Production refuses a placeholder JWT secret (lib/vault.ts), so this case
+    // must present a real one or the manifest gate 401s before the route runs.
+    const savedSecret = process.env.JWT_SECRET;
+    process.env.JWT_SECRET = "ag007_production_probe_secret_0123456789abcdef";
+    try {
+      const token = jwt.sign({ sub: "ag007", email: "ag007@test.local", role: "Operator", tenantId: "t_default" }, process.env.JWT_SECRET, { expiresIn: "1h" });
+      const r = await request(app).get("/api/v1/agent/server-urls").set("Authorization", `Bearer ${token}`);
+      expect(r.status).toBe(503);
+      expect(r.body.code).toBe("BOOTSTRAP_ORIGIN_UNCONFIGURED");
+      expect(r.body.urls ?? []).toEqual([]);
+    } finally {
+      if (savedSecret === undefined) delete process.env.JWT_SECRET; else process.env.JWT_SECRET = savedSecret;
+    }
+  });
+
+  it("the heartbeat advertises pinned origins only (an agent can never be steered by the response)", async () => {
+    const { prisma, isDbAvailable } = await import("../../lib/prisma.js");
+    if (!(await isDbAvailable())) throw new Error("DB unavailable: AG-007 heartbeat pin cannot be vacuously skipped");
+    const uid = () => Math.random().toString(36).slice(2, 10);
+    process.env.VMR_PUBLIC_URL = "https://vmr.example.com:8443";
+    delete process.env.SERVER_URL;
+    let tenant = await prisma.tenant.findFirst({ where: { name: "default" } });
+    if (!tenant) tenant = await prisma.tenant.create({ data: { name: "default" } as any });
+    const dev: any = await prisma.device.create({
+      data: { id: "ag007_" + uid(), tenantId: tenant.id, hostname: "ag007-" + uid(), os: "Linux", osVersion: "22.04", arch: "x64", criticality: 2, group: "servers" } as any,
+    });
+    await prisma.agent.create({ data: { deviceId: dev.id, version: "0.1.0", status: "active", lastHeartbeat: new Date() } as any });
+    try {
+      const hb = await request(app).post(`/api/v1/agents/${dev.id}/heartbeat`).set("Authorization", authed()).send({ status: "online" });
+      expect(hb.status).toBe(200);
+      // The agent merges this list into its failover pool. It must therefore be
+      // exactly the operator-configured origin - an http LAN address here is the
+      // downgrade this finding closes.
+      expect(hb.body.serverUrls).toEqual(["https://vmr.example.com:8443"]);
+    } finally {
+      try { await prisma.agent.deleteMany({ where: { deviceId: dev.id } }); } catch {}
+      try { await prisma.device.delete({ where: { id: dev.id } }); } catch {}
+    }
   });
 });

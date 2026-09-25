@@ -18,14 +18,18 @@ import { storeEvidence } from '../report/evidence.js';
 import { signCommand, serverPublicKeyB64, serverKeyId, revokeDeviceCert } from '../../lib/pki.js';
 import { signCommandEnvelope, deriveCommandArtifacts, type CommandEnvelopeV1 } from '../../lib/command-envelope.js';
 import { issueCommandEnvelope } from '../../lib/command-store.js';
-import { getLanUrls, backendPort, configuredPublicUrl, resolveServerUrl } from '../../lib/net.js';
+import { agentServerOrigins, configuredPublicUrl, resolveServerUrl } from '../../lib/net.js';
 import { capArray } from '../../lib/cap.js';
 import { evaluateProvisionStreak, parseProvisionBlock, provisionHealthOf } from '../../lib/provision-health.js';
 
-// Advertised server addresses for agent failover (same source as /agent/server-urls).
+// Advertised server addresses for agent failover (the same pinned seam as
+// /agent/server-urls - AG-007). The agent MERGES this list into its rotation
+// pool, so it is an origin decision the server makes on the agent's behalf:
+// it must be the operator-configured origin, never a mix of that origin with
+// plaintext LAN addresses discovered on this host.
 function lanServerUrls(): string[] {
   try {
-    return getLanUrls(backendPort()).urls.map(u => u.url);
+    return agentServerOrigins();
   } catch {
     return [];
   }

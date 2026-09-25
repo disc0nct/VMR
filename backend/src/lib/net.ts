@@ -72,6 +72,72 @@ export function backendPort(): number {
 }
 
 /**
+ * The server origins an agent may be told about (AG-007). This is ONE seam for
+ * every place that hands an origin to a fleet: the heartbeat `serverUrls`
+ * advertisement, `GET /agent/server-urls`, and the installer failover list.
+ *
+ * The list is pinned, never discovered-plus-pinned: a configured origin is an
+ * allow-list of ONE. Mixing a discovered `http://192.168.x.x:3001` LAN address
+ * into a TLS deployment is the downgrade this closes — and because the agent
+ * merges the advertised list into its rotation pool, anything advertised here
+ * is effectively an origin decision made by the server on the agent's behalf.
+ * Production with no configured origin answers empty (fail closed) rather than
+ * handing out plaintext addresses.
+ *
+ * `ifaces` is a test seam, mirroring getLanUrls.
+ */
+export function agentServerOrigins(port?: number, ifaces?: NodeJS.Dict<os.NetworkInterfaceInfo[]>): string[] {
+  const configured = configuredPublicUrl();
+  if (configured) return [configured];
+  if (process.env.NODE_ENV === 'production') return [];
+  const { urls, primary } = getLanUrls(port ?? backendPort(), ifaces);
+  // Dev/lab only: a loopback-only host still answers with the loopback
+  // fallback so the console enrollment wizard keeps working.
+  return urls.length > 0 ? urls.map(u => u.url) : [primary];
+}
+
+/** scheme://host:effectivePort for an absolute http(s) URL, else null. */
+function originKey(u: URL): string | null {
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+  if (u.username || u.password || !u.hostname) return null;
+  const scheme = u.protocol.replace(':', '');
+  const port = u.port || (scheme === 'https' ? '443' : '80');
+  return `${scheme}://${u.hostname.toLowerCase()}:${port}`;
+}
+
+/**
+ * Exact-origin admission test (AG-007) — the server-side twin of
+ * `isAllowedServerOrigin` in agent/supervisor/failover.go. A candidate is
+ * allowed only when its EXACT origin (scheme + host + effective port) appears
+ * in `configured`, and an https primary never admits an http candidate.
+ * Default ports are normalized, so `https://vmr.example:443` and
+ * `https://vmr.example` compare equal while `https://vmr.example:8443` and
+ * `https://vmr.example.evil` never do. The two implementations must state the
+ * same rule; neither may be restated at a call site.
+ */
+export function isAllowedServerOrigin(candidate: unknown, configured: readonly string[], primaryScheme: string): boolean {
+  if (typeof candidate !== 'string' || !candidate.trim()) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate.trim());
+  } catch {
+    return false;
+  }
+  const key = originKey(parsed);
+  if (!key) return false;
+  const primary = String(primaryScheme || '').replace(':', '').toLowerCase();
+  if (primary === 'https' && !key.startsWith('https://')) return false;
+  return configured.some(entry => {
+    if (typeof entry !== 'string' || !entry.trim()) return false;
+    try {
+      return originKey(new URL(entry.trim())) === key;
+    } catch {
+      return false;
+    }
+  });
+}
+
+/**
  * Configured public base URL for server-baked URLs (bundle links, install
  * scripts). VMR_PUBLIC_URL wins, SERVER_URL is the legacy alias. The value is
  * normalized to an exact http(s) origin; malformed values read as unset.

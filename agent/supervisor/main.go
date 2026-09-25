@@ -315,6 +315,86 @@ func (f *fingerprintRoundTripper) RoundTrip(req *http.Request) (*http.Response, 
 	return f.base.RoundTrip(req)
 }
 
+// --- Production HTTP client factory (AG-007) ---
+//
+// newAgentHTTPClient is THE constructor for every privileged VMR-server call
+// (heartbeat, result, inventory, posture, package, self-update, EST, and the
+// failover rotation attempts). It pairs the pinned transport with a redirect
+// gate, so a privileged request can only ever reach the operator-configured
+// origin it was addressed to.
+//
+// The gate matters because the transport itself is origin-agnostic: the
+// fingerprint RoundTripper re-injects X-VMR-Cert-Fingerprint on EVERY hop, and
+// net/http only strips Authorization/Cookie on a cross-host redirect (it
+// replays the body for 307/308 and downgrades POST to GET for 301/302). A
+// followed redirect is therefore a silent device-identity + privileged-body
+// leak. Redirects are refused by default; the only shape that is followed is
+// an EXACT same-origin redirect to an allow-listed origin, re-checked through
+// isAllowedServerOrigin so the check cannot be skipped by a later hop.
+
+const maxAgentRedirects = 3
+
+// sameOrigin is exact scheme + hostname (case-insensitive) + effective port.
+// Never a string prefix: https://vmr:8443.evil.com is NOT https://vmr:8443.
+func sameOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if !strings.EqualFold(a.Scheme, b.Scheme) || !strings.EqualFold(a.Hostname(), b.Hostname()) {
+		return false
+	}
+	return serverURLPort(a) == serverURLPort(b)
+}
+
+// originOf renders scheme://host:port for log lines and allow-list checks.
+func originOf(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Hostname()) + ":" + serverURLPort(u)
+}
+
+// pinnedRedirectPolicy is the production redirect gate. A redirect is followed
+// only when it stays on the EXACT origin of the request that produced it AND
+// that origin is on the operator/enrollment allow-list; everything else is a
+// transport error, so the caller does not treat a bounce as a delivered
+// result. The request scheme of the hop being redirected is the primary
+// scheme, so a hop can never be downgraded to plaintext either.
+func pinnedRedirectPolicy(cfg Config) func(req *http.Request, via []*http.Request) error {
+	return func(req *http.Request, via []*http.Request) error {
+		if len(via) == 0 {
+			return nil
+		}
+		if len(via) >= maxAgentRedirects {
+			return fmt.Errorf("refusing redirect chain longer than %d hops", maxAgentRedirects)
+		}
+		prev := via[len(via)-1].URL
+		if !sameOrigin(req.URL, prev) {
+			return fmt.Errorf("refusing cross-origin redirect %s -> %s", originOf(prev), originOf(req.URL))
+		}
+		if !isAllowedServerOrigin(originOf(req.URL), operatorServerURLs(cfg), strings.ToLower(prev.Scheme)) {
+			return fmt.Errorf("refusing redirect to unconfigured server origin %s", originOf(req.URL))
+		}
+		return nil
+	}
+}
+
+// newAgentHTTPClient is the production client for the VMR server (120s
+// long-poll budget). Every privileged path builds its client HERE.
+func newAgentHTTPClient(cfg Config) *http.Client {
+	return newAgentHTTPClientTimeout(cfg, 120*time.Second)
+}
+
+// newAgentHTTPClientTimeout is newAgentHTTPClient with an explicit per-attempt
+// budget (failover first attempt, mirror fetches, short rotation attempts).
+func newAgentHTTPClientTimeout(cfg Config, timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout:       timeout,
+		Transport:     buildTransport(cfg),
+		CheckRedirect: pinnedRedirectPolicy(cfg),
+	}
+}
+
 // --- TLS with CA pin (mTLS) - hardened, no InsecureSkipVerify ---
 // buildTransport holds the shared TLS + fingerprint wiring; httpClient (long
 // timeout, for heartbeat long-poll) and httpClientShort (failover rotation)
@@ -454,26 +534,31 @@ func buildTransport(cfg Config) http.RoundTripper {
 	return &fingerprintRoundTripper{base: tr, cfg: cfg}
 }
 
+// httpClient is the long-timeout production client (heartbeat long-poll, EST).
+// It delegates to the factory so the redirect gate is never bypassed.
 func httpClient(cfg Config) *http.Client {
-	return &http.Client{Timeout: 120 * time.Second, Transport: buildTransport(cfg)}
+	return newAgentHTTPClient(cfg)
 }
 
 // httpClientShort bounds failover rotation attempts so a blackhole IP fails
 // fast instead of hanging the full long-poll timeout.
 func httpClientShort(cfg Config) *http.Client {
-	return &http.Client{Timeout: 15 * time.Second, Transport: buildTransport(cfg)}
+	return newAgentHTTPClientTimeout(cfg, 15*time.Second)
 }
 
 // pinnedMirrorClient is the ONE constructor for server-mirror GETs (manager /
 // trivy / posture / package manifests and their sha-pinned downloads): every
 // mirror fetch goes through buildTransport(cfg) so the VMR-server CA pin,
-// private RootCAs pool, mTLS device cert, and fingerprint header stay on.
+// private RootCAs pool, mTLS device cert, and fingerprint header stay on — and
+// through the production factory so the redirect gate applies here too.
 // Public-internet fallbacks (CISA KEV feed, GitHub releases, osquery.io) must
 // NOT use this: the VMR pin fails closed on public chains and the fingerprint
 // header would leak device identity to a third party — those keep their own
-// plain clients with comments (see kevHTTPClient, httpDownloadFile).
+// plain clients with comments (see kevHTTPClient, httpDownloadFile). They are
+// unauthenticated and hash-pinned, which is why they may still follow a
+// cross-origin CDN redirect.
 func pinnedMirrorClient(cfg Config, timeout time.Duration) *http.Client {
-	return &http.Client{Timeout: timeout, Transport: buildTransport(cfg)}
+	return newAgentHTTPClientTimeout(cfg, timeout)
 }
 
 // tamperCheck is informational only: it logs a binary hash prefix for
@@ -1169,14 +1254,17 @@ func parseKEVFeed(body []byte) (map[string]bool, error) {
 
 // kevHTTPClient builds the KEV refresh client. Same-host feed (air-gapped
 // mirror) rides the full shared transport wiring including the VMR-server CA
-// pin. The PUBLIC feed uses a PLAIN client — system roots, no device
-// fingerprint header, no VMR pin. Sharing buildTransport here fails closed in
-// exactly the wrong way: its private-only RootCAs pool rejects the public
-// chain (unknown-authority → KEV stale fleet-wide), and the fingerprint
+// pin and the production redirect gate (the pin alone is origin-agnostic, and
+// the fingerprint header rides every hop). The PUBLIC feed uses a PLAIN
+// client — system roots, no device fingerprint header, no VMR pin, and
+// redirects left alone because a public CDN legitimately bounces to another
+// host. Sharing buildTransport in that case fails closed in exactly the wrong
+// way: its private-only RootCAs pool rejects the public chain
+// (unknown-authority → KEV stale fleet-wide), and the fingerprint
 // RoundTripper would leak the device identity header to a third party.
 func kevHTTPClient(cfg Config) *http.Client {
 	if feedSameHostAsServer(cfg) {
-		return &http.Client{Timeout: 60 * time.Second, Transport: buildTransport(cfg)}
+		return newAgentHTTPClientTimeout(cfg, 60*time.Second)
 	}
 	return &http.Client{
 		Timeout: 60 * time.Second,
@@ -5057,10 +5145,13 @@ func heartbeat(cfg Config, deviceID string) (Config, bool) {
 	if err := json.Unmarshal(body, &res); err != nil {
 		log.Printf("heartbeat: ignoring malformed response: %v", err)
 	}
-	// Self-healing: adopt server-advertised addresses (covers server renumbering).
+	// AG-007: the platform may ADVERTISE addresses, but it can never ADD one.
+	// merge only honors an advertised entry whose exact origin the operator
+	// already configured, so a rogue or MITM'd heartbeat cannot steer the
+	// agent's report stream. Refused entries are logged inside merge.
 	if len(res.ServerURLs) > 0 {
 		if defaultPool.merge(res.ServerURLs) {
-			log.Printf("Server list updated from the VMR platform (%d address(es) known).", len(res.ServerURLs))
+			log.Printf("Server list reconciled with the VMR platform (%d advertised address(es)).", len(res.ServerURLs))
 		}
 	}
 	// Self-healing: a reinstalled config.json (installer rewrote it while keeping
