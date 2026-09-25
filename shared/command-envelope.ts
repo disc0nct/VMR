@@ -19,6 +19,44 @@
  *   - arrays keep their order and must be dense;
  *   - numbers must be finite (NaN/Infinity have no JSON representation);
  *   - `payloadHash` and `signature` are NOT part of the signed bytes.
+ *
+ * NUMBERS ARE A CROSS-LANGUAGE CONTRACT, NOT A DETAIL.
+ *
+ * TypeScript is the SIGNER and Go is the VERIFIER, so a number that renders
+ * differently in the two languages produces a command the agent can NEVER
+ * execute. The failure is silent and per-command: the agent reports "payloadHash
+ * does not match the canonical bytes" and the operator is never told why.
+ *
+ * The one legal rendering is ECMAScript Number::toString, i.e. exactly what
+ * JSON.stringify emits. All three implementations must produce it byte for
+ * byte. The rules a hand-rolled formatter gets wrong:
+ *
+ *   - PLAIN DECIMAL, NOT AN EXPONENT, down to 1e-6: 1e-6 renders "0.000001",
+ *     never "1e-06". Below 1e-6 the exponent form takes over: 1e-7 -> "1e-7".
+ *   - Plain decimal also extends UP to 1e21: 1e20 -> "100000000000000000000",
+ *     and only 1e21 itself -> "1e+21".
+ *   - The exponent is never zero-padded: "1e-7", not Go's "1e-07". A positive
+ *     exponent always carries a '+': "1e+21".
+ *   - -0 renders "0", not "-0".
+ *   - Digits are the SHORTEST string that round-trips to the same float64
+ *     (1e20 renders 100000000000000000000, not 100000000000000000001).
+ *
+ * The Go side (agent/supervisor/command_envelope.go, canonicalNumber)
+ * implements ECMA-262 Number::toString directly, taking the shortest digits and
+ * exponent from strconv's round-trip 'e' format. It must NOT use
+ * strconv.FormatInt(int64(f), 10) for integral values: that OVERFLOWS int64
+ * above ~9.2e18 and rendered 1e20 as -9223372036854775808. It must not use
+ * FormatFloat(f, 'g', -1, 64) either: Go's 'g' exponent form disagrees with
+ * ECMAScript's switch-over points and zero-pads the exponent.
+ *
+ * REFUSAL RULE. A number whose canonical text does not round-trip identically in
+ * BOTH languages must never be signed, because the server would then be signing
+ * a command the agent must reject. Producers therefore refuse every number they
+ * cannot render as a finite JSON number (NaN, +/-Infinity) and, in the absence
+ * of a live Go process, rely on the agreed vector below being pinned by BOTH
+ * suites: backend/src/lib/command-envelope-number.test.ts and
+ * agent/supervisor/command_envelope_number_test.go. A rendering change on one
+ * side that is not made on the other fails one of those two suites.
  */
 
 /** The signed field set, in the exact order the canonical bytes emit them. */
