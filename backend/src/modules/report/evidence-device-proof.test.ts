@@ -79,7 +79,6 @@ let serverHashPairAttestation: (preHash: string, postHash: string) => string;
 let deviceId = "";
 let tenantId = "";
 let registeredFingerprint = "";
-let createdTenant = false;
 
 beforeAll(async () => {
   evidenceRoot = mkdtempSync(join(tmpdir(), "vmr-evidence-proof-"));
@@ -98,7 +97,6 @@ beforeAll(async () => {
   const existing: any = await prisma.tenant.findFirst({ where: { name: "default" } });
   const tenant: any = existing || await prisma.tenant.create({ data: { name: "default" } as any });
   tenantId = String(tenant.id);
-  createdTenant = !existing;
   deviceId = `dev_evproof_${uid()}`;
   await prisma.device.create({ data: { id: deviceId, tenantId, hostname: "evproof", os: "Linux", osVersion: "22.04", arch: "x64" } as any });
   // The REAL enrollment path, so the result key the verifier trusts is one the
@@ -125,7 +123,11 @@ afterAll(async () => {
     }
     await prisma.deviceResultKey.deleteMany({ where: { deviceId } }).catch(() => {});
     await prisma.device.deleteMany({ where: { id: deviceId } }).catch(() => {});
-    if (createdTenant && tenantId) await prisma.tenant.deleteMany({ where: { id: tenantId } }).catch(() => {});
+    // The `default` tenant is deliberately NOT deleted, even when this file
+    // created it. test.db is copied once per RUN, not per file, so a later suite
+    // that does `tenant.findFirst({ name: 'default' })` would fall through to a
+    // hardcoded `t_default` that does not exist and fail its device INSERT on
+    // the tenant FK. Creating the tenant is safe; removing it is not.
   }
   try { rmSync(evidenceRoot, { recursive: true, force: true }); } catch {}
 });
