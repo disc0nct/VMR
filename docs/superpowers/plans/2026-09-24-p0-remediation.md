@@ -562,6 +562,8 @@ git commit -m "fix(agent): pin bootstrap origin and durable trust"
 
 **Interfaces:** `canonicalEnvelopeBytes`, `signCommandEnvelope`, `verifyCommandEnvelope`, and the single `command-store.ts` transaction API `beginCommandAttempt()`, `commitSignedEnvelope()`, `acceptCommandResult()`, and `findDeviceResultKey()`. The server signs after all artifact enrichment. The agent accepts only a verified versioned envelope.
 
+**Route-auth verification sequencing:** The two real-app AWX/policy RED fixtures sign the production-required `ver: 1` claim. Their final session-version verification is explicitly replayed after P1 Task 3, where the matching User/session-version fixture is seeded; this is a verification ordering gate only and does not make P0 implementation depend on P1. Before that migration, the same blocks may use the explicit test-auth seam, never a literal bearer.
+
 **Producer closure matrix (all are required):**
 
 | Producer/caller | File and range | Required behavior |
@@ -615,7 +617,7 @@ const secret = process.env.JWT_SECRET || "dev_only_change_me_32_chars_min";
 const ids = { tenant: "p0-awx-tenant", device: "p0-awx-device", task: "p0-awx-task", policy: "p0-awx-policy" };
 let capturedUrl = "";
 let capturedBody: Record<string, unknown> = {};
-function auth() { return `Bearer ${jwt.sign({ sub: "p0-awx-user", email: "p0-awx@test.local", role: "Operator", tenantId: ids.tenant }, secret, { expiresIn: "1h" })}`; }
+function auth() { return `Bearer ${jwt.sign({ sub: "p0-awx-user", email: "p0-awx@test.local", role: "Operator", tenantId: ids.tenant, ver: 1 }, secret, { expiresIn: "1h" })}`; }
 function mockAwx() {
   vi.stubGlobal("fetch", vi.fn(async (input: string | URL, init?: RequestInit) => {
     capturedUrl = String(input);
@@ -664,7 +666,7 @@ import { prisma } from "../../lib/prisma.js";
 const secret = process.env.JWT_SECRET || "dev_only_change_me_32_chars_min";
 const ids = { tenant: "p0-policy-tenant", policy: "p0-policy-trigger" };
 let captured: { url: string; body: Record<string, unknown> } | undefined;
-function auth() { return `Bearer ${jwt.sign({ sub: "p0-policy-user", email: "p0-policy@test.local", role: "Operator", tenantId: ids.tenant }, secret, { expiresIn: "1h" })}`; }
+function auth() { return `Bearer ${jwt.sign({ sub: "p0-policy-user", email: "p0-policy@test.local", role: "Operator", tenantId: ids.tenant, ver: 1 }, secret, { expiresIn: "1h" })}`; }
 beforeEach(async () => {
   await prisma.tenant.upsert({ where: { id: ids.tenant }, update: {}, create: { id: ids.tenant, name: ids.tenant } });
   await prisma.policy.upsert({ where: { id: ids.policy }, update: {}, create: { id: ids.policy, tenantId: ids.tenant, type: "auto_remediate", name: "P0 policy trigger", configJson: JSON.stringify({ orchestrator: "awx", templateId: 42, limit: "host-a", extraVars: { pkg: "fixture-package" } }), enabled: true } });
@@ -917,6 +919,7 @@ git commit -m "fix(agent): enforce signed dry-run execution"
 ### RED — complete enrollment and proof tests
 
 ```ts
+// backend/src/lib/result-proof.test.ts
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createHash, createPrivateKey, createPublicKey, sign } from "node:crypto";
 import { prisma } from "./prisma.js";

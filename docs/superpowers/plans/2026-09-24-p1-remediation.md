@@ -486,6 +486,7 @@ git commit -m "fix(auth): revoke stale sessions and seal enrollment alias"
 ### Task 4: Make enrollment single-use, strict, and durably acknowledged
 
 **Files:**
+- Read: `backend/src/lib/vault.ts:52-59`
 - Modify: `backend/src/modules/auth/routes.ts:41-75,293-303,320-429`
 - Modify: `backend/src/modules/agent/est.ts:102-166,258-316`
 - Modify: `backend/src/lib/pki.ts:81-115`
@@ -512,9 +513,10 @@ import { createHash, randomUUID } from "node:crypto";
 import request from "supertest";
 import { app } from "../../main.js";
 import { prisma } from "../../lib/prisma.js";
+import { getEnrollSecret } from "../../lib/vault.js";
 
 const enrollmentDevice = "dev-enrollment-1";
-const secret = process.env.ENROLL_TOKEN_SECRET || "dev_enroll_secret_change_me_32_chars";
+const secret = getEnrollSecret();
 const ids = { tenant: "tenant-enrollment-test", device: enrollmentDevice };
 function makeCsr(commonName: string): string {
   const keys = forge.pki.rsa.generateKeyPair(2048);
