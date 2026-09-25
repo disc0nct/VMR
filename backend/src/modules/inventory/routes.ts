@@ -2568,21 +2568,59 @@ inventoryRouter.delete('/:id', async (req, res) => {
     const findingsRemoved = await prisma.finding.count({ where: { deviceId } });
     const online = isAgentOnline(dev.agent?.lastHeartbeat);
     if (!force && online) {
+      // AG-001: the uninstall command goes out through the ONE canonical
+      // producer (issueCommandEnvelope -> command-store), exactly like every
+      // other command. The removed legacy shape `{id, action, params,
+      // payloadHash, signature}` with a 16-hex short hash is REFUSED by the Go
+      // agent's decoder ("unsupported field \"id\""), so emitting it made the
+      // whole feature dead: the route answered 202 uninstall_pending, the
+      // agent silently dropped the command, and no device was ever removed.
+      //
+      // `persistence: 'task-attempt'` is what makes the removal REACHABLE: it
+      // reserves a single-use nonce, records a ready attempt row, and CASes
+      // the task to `dispatched`. Without that recorded nonce the device's
+      // result is refused by acceptCommandResult (COMMAND_RESULT_UNKNOWN_NONCE)
+      // and the deviceProven-gated cascade in the result route can never run.
       const params = { reason: `device ${dev.hostname} deleted by ${actor}` };
-      const payloadHash = 'sha256:' + crypto.createHash('sha256').update(JSON.stringify(params)).digest('hex').slice(0, 16);
-      const signature = signCommand(payloadHash); // real Ed25519 — agent verifies before uninstalling
       const task: any = await prisma.remediationTask.create({
         data: {
           tenantId: dev.tenantId,
           deviceId,
           action: 'uninstall_agent',
           paramsJson: (isSqliteUrl() ? JSON.stringify(params) : params) as any,
-          payloadHash,
-          signature,
-          status: 'dispatched',
+          // Provisionally populated; the canonical envelope's own hash/signature
+          // overwrite both below. They are required NOT NULL by the row.
+          payloadHash: 'pending',
+          signature: 'pending',
+          status: 'pending_approval',
         } as any,
       });
-      pushCommands(deviceId, [{ id: task.id, action: 'uninstall_agent', params, payloadHash, signature }]);
+      let issued: Awaited<ReturnType<typeof issueCommandEnvelope>>;
+      try {
+        issued = await issueCommandEnvelope({
+          persistence: 'task-attempt',
+          taskId: String(task.id),
+          deviceId,
+          tenantId: dev.tenantId ? String(dev.tenantId) : null,
+          action: 'uninstall_agent',
+          dryRun: false,
+          params,
+          artifacts: [],
+        });
+      } catch (e: any) {
+        // No envelope, no promise: never leave a task claiming to be dispatched
+        // that no agent can ever be handed. Roll the row back and say so.
+        try { await prisma.remediationTask.delete({ where: { id: task.id } }); } catch {}
+        await auditDevice('device.uninstall_dispatch_failed', deviceId, { hostname: dev.hostname, taskId: task.id, actor, error: String((e as any)?.message || e).slice(0, 200) });
+        return { http: 503, body: { error: 'Could not issue a signed uninstall command; the device was NOT removed - retry the request', code: 'UNINSTALL_DISPATCH_FAILED', deviceId } };
+      }
+      // Stamp the real canonical hash/signature onto the row the audit trail,
+      // the console, and the result route read.
+      await prisma.remediationTask.update({
+        where: { id: task.id },
+        data: { payloadHash: issued.envelope.payloadHash, signature: issued.envelope.signature } as any,
+      });
+      pushCommands(deviceId, [issued.envelope]);
       await auditDevice('device.uninstall_dispatched', deviceId, { hostname: dev.hostname, taskId: task.id, actor, findingsPending: findingsRemoved });
       return { http: 202, body: { status: 'uninstall_pending', deviceId, hostname: dev.hostname, taskId: task.id, findingsPending: findingsRemoved, source: 'db' } };
     }
@@ -2603,14 +2641,39 @@ inventoryRouter.delete('/:id', async (req, res) => {
         const remMod: any = await import('../remediation/routes.js');
         (remMod.remediationRouter as any).memoryTasks = (remMod.remediationRouter as any).memoryTasks || [];
         const params = { reason: `device ${dev.hostname} deleted by ${actor}` };
-        const payloadHash = 'sha256:' + crypto.createHash('sha256').update(JSON.stringify(params)).digest('hex').slice(0, 16);
-        const task = { id: 't_' + Math.random().toString(36).slice(2, 8), tenantId: 't_default', deviceId, action: 'uninstall_agent', paramsJson: params, payloadHash, signature: signCommand(payloadHash), status: 'dispatched', createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
+        // AG-001: the fallback cannot record a command-store attempt (the store
+        // is the database), but it CAN still mint a genuinely signed canonical
+        // envelope - the legacy `{id, ...}` short-hash shape it used to push is
+        // refused outright by the agent's decoder, so a degraded database used
+        // to turn an operator's delete into a silently dropped command. A real
+        // envelope at least reaches the agent.
+        //
+        // What the fallback CANNOT do is prove the device's answer: without the
+        // recorded nonce row `acceptCommandResult` refuses the result
+        // (COMMAND_RESULT_UNKNOWN_NONCE) and the deviceProven-gated cascade is
+        // unreachable, so the row is removed on the next healthy pass or an
+        // explicit force delete, never on an unproven claim. The response says
+        // exactly that instead of implying a verified removal is in flight.
+        const envelope = signCommandEnvelope({
+          version: 1 as const,
+          taskId: 't_' + Math.random().toString(36).slice(2, 10),
+          deviceId,
+          tenantId: 't_default',
+          action: 'uninstall_agent',
+          params,
+          dryRun: false,
+          nonce: crypto.randomBytes(32).toString('base64url'),
+          issuedAt: new Date().toISOString(),
+          expiresAt: new Date(Date.now() + 300_000).toISOString(),
+          artifacts: [],
+        });
+        const task = { id: envelope.taskId, tenantId: 't_default', deviceId, action: 'uninstall_agent', paramsJson: params, payloadHash: envelope.payloadHash, signature: envelope.signature, status: 'dispatched', createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
         (remMod.remediationRouter as any).memoryTasks.push(task);
         // Cap the shared fallback store (oldest dropped) — bounded memory during DB outage
         capArray((remMod.remediationRouter as any).memoryTasks);
-        pushCommands(deviceId, [{ id: task.id, action: 'uninstall_agent', params, payloadHash, signature: task.signature }]);
-        await auditDevice('device.uninstall_dispatched', deviceId, { hostname: dev.hostname, taskId: task.id, actor });
-        return { http: 202, body: { status: 'uninstall_pending', deviceId, hostname: dev.hostname, taskId: task.id, source: 'fallback' } };
+        pushCommands(deviceId, [envelope]);
+        await auditDevice('device.uninstall_dispatched', deviceId, { hostname: dev.hostname, taskId: task.id, actor, verifiedRemoval: false, reason: 'database-unavailable' });
+        return { http: 202, body: { status: 'uninstall_pending', deviceId, hostname: dev.hostname, taskId: task.id, source: 'fallback', removalProof: 'unavailable-while-database-is-down' } };
       } catch {}
     }
     const r = await deleteFallbackDevice(deviceId);
