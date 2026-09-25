@@ -1008,11 +1008,6 @@ func isKernelPinnedPkg(name string) bool {
 
 var hweSplitRe = regexp.MustCompile(`^hwe-\d+\.\d+-(.*)$`)
 
-// kernelRunningRelease returns `uname -r` (e.g. 5.15.0-139-generic) once,
-// cached; "" when undetectable (then the caller must NOT refuse).
-var kernelReleaseOnce sync.Once
-var kernelReleaseVal string
-
 // kernelPkgRelease extracts the version-release core + flavor from a
 // version-named kernel package: "linux-image-5.15.0-139-generic" goes to
 // ("5.15.0-139", "generic"); the HWE split shape
@@ -1112,13 +1107,422 @@ func kernelPkgIsRunning(name, runningRel string) bool {
 	return false
 }
 
-func kernelRunningRelease() string {
-	kernelReleaseOnce.Do(func() {
-		if out, err := runQuery("uname", "-r"); err == nil {
-			kernelReleaseVal = strings.TrimSpace(string(out))
+// --- AG-030: the running-kernel state is a security input -------------------
+//
+// Purging a version-named kernel family (linux-image-*, linux-modules-*,
+// linux-headers-*) is the one software_remove that can take a host down: remove
+// the image, modules or initramfs the kernel is running from and the box does
+// not come back. The running-kernel state is therefore resolved ONCE, by TWO
+// independent signals, into a CLOSED vocabulary:
+//
+//	kernelRunning    the running release is CONFIRMED (both signals agree)
+//	kernelNotRunning the target family is proven to be a different, superseded one
+//	kernelUnknown    nothing was proven
+//
+// `unknown` is not a degraded "not running". It is what a failed probe, a
+// timed-out probe, empty output, an unparsable release, and two signals that
+// DISAGREE all resolve to, because the pre-AG-030 code treated every one of
+// those as "not the running kernel" and purged anyway. A container-style
+// `uname -r` with no flavor is unknown too: it cannot be compared against a
+// family name, so it proves nothing.
+//
+// The values below are the reportable vocabulary shared with the signed result
+// (result_proof.go) and with the server's result gate. They are aliased, not
+// re-spelled: one vocabulary, one set of wire strings.
+const (
+	kernelRunning    = KernelStateRunning    // "running"
+	kernelNotRunning = KernelStateNotRunning // "not-running"
+	kernelUnknown    = KernelStateUnknown    // "unknown"
+)
+
+// Bounded provenance. Source names the signal that decided the state; ErrorClass
+// is a fixed vocabulary, never a raw error string - a refusal message must be
+// loggable, comparable and free of unbounded host output.
+const (
+	kernelSourceUname = "uname"
+	kernelSourceBoot  = "boot"
+	kernelSourceBoth  = "uname+boot"
+
+	kernelErrNone        = ""
+	kernelErrProbeFailed = "probe_failed"
+	kernelErrTimeout     = "timeout"
+	kernelErrEmpty       = "empty_output"
+	kernelErrDisagree    = "disagreement"
+	kernelErrUnparsable  = "unparsable"
+	kernelErrUnsupported = "unsupported_platform"
+)
+
+// maxKernelReleaseLen bounds any release string this agent will compare, log or
+// sign. `uname -r` is at most a few dozen characters; anything longer is a
+// misdirected probe, not a release.
+const maxKernelReleaseLen = 128
+
+// KernelProbe answers "which kernel release is running?" from one source. A nil
+// probe, an error, or a non-release answer is never a negative finding - it is
+// an unproven one.
+type KernelProbe func() (release string, err error)
+
+// KernelState is the resolved running-kernel state plus its provenance. It
+// carries no package information: the family decision belongs to
+// purgeKernelWithState, so the state the device SIGNS and the decision it
+// EXECUTES are derived from the same value and cannot disagree.
+type KernelState struct {
+	State      string // kernelRunning | kernelNotRunning | kernelUnknown
+	Release    string // the confirmed release, "" unless State == kernelRunning
+	Source     string // kernelSourceUname | kernelSourceBoot | kernelSourceBoth
+	ErrorClass string // "" or one of the bounded kernelErr* values
+}
+
+// unknownKernelState builds a bounded refusal state.
+func unknownKernelState(source, errorClass string) KernelState {
+	return KernelState{State: kernelUnknown, Release: "", Source: source, ErrorClass: errorClass}
+}
+
+// normalizeKernelRelease reduces probe output to a comparable release token:
+// the first whitespace-delimited token, length-bounded, and only when it has a
+// release shape (leading version digit, then digits/letters/.-_+~). Shell prose
+// and error text ("uname: not found") therefore normalize to "" - an empty
+// probe result, not a release.
+func normalizeKernelRelease(raw string) string {
+	fields := strings.Fields(raw)
+	if len(fields) == 0 {
+		return ""
+	}
+	rel := fields[0]
+	if len(rel) == 0 || len(rel) > maxKernelReleaseLen || !isKernelReleaseShape(rel) {
+		return ""
+	}
+	return rel
+}
+
+// isKernelReleaseShape keeps a release comparable: it must start with a version
+// digit and carry no path, shell or separator characters.
+func isKernelReleaseShape(rel string) bool {
+	if rel == "" || rel[0] < '0' || rel[0] > '9' {
+		return false
+	}
+	for i := 0; i < len(rel); i++ {
+		c := rel[i]
+		switch {
+		case c >= '0' && c <= '9', c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z':
+		case c == '.' || c == '-' || c == '_' || c == '+' || c == '~':
+		default:
+			return false
 		}
-	})
-	return kernelReleaseVal
+	}
+	return true
+}
+
+// kernelProbeErrorClass classifies a probe failure into the bounded vocabulary.
+// A deadline is its own class because "uname hung" and "uname is denied" are
+// different operator problems, and neither is a negative finding.
+func kernelProbeErrorClass(err error) string {
+	if err == nil {
+		return kernelErrNone
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
+		return kernelErrTimeout
+	}
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "timed out") || strings.Contains(msg, "deadline exceeded") {
+		return kernelErrTimeout
+	}
+	return kernelErrProbeFailed
+}
+
+// runKernelProbe normalizes one probe's answer. A nil probe is a failed probe,
+// not a panic and not a pass. "Said nothing" and "said something that is not a
+// release" are different classes: the first is an empty probe, the second is a
+// probe answering with prose (an error string, a shell message) and is
+// unparsable.
+func runKernelProbe(probe KernelProbe) (release string, errorClass string, failed bool) {
+	if probe == nil {
+		return "", kernelErrProbeFailed, true
+	}
+	raw, err := probe()
+	if err != nil {
+		return "", kernelProbeErrorClass(err), true
+	}
+	if strings.TrimSpace(raw) == "" {
+		return "", kernelErrEmpty, true
+	}
+	release = normalizeKernelRelease(raw)
+	if release == "" {
+		return "", kernelErrUnparsable, true
+	}
+	if core, _ := splitKernelRelease(release); core == "" {
+		return "", kernelErrUnparsable, true
+	}
+	return release, kernelErrNone, false
+}
+
+// kernelStateFromProbes resolves the running kernel from TWO independent
+// signals and returns only running / not-running / unknown.
+//
+// The two signals must both succeed, both answer a real release, and AGREE.
+// Every other outcome - a failed probe, a timeout, empty output, unparsable
+// output, or a disagreement between the two - is unknown, carrying the bounded
+// source and error class that produced it. This is the AG-030 fix: the old
+// single-probe answer collapsed all of those into "not running".
+//
+// kernelRunning means "this release is the running kernel, confirmed by two
+// signals". Whether a given package is that kernel is the purge seam's
+// decision (purgeKernelWithState), not this function's.
+func kernelStateFromProbes(unameProbe, bootProbe KernelProbe) KernelState {
+	unameRel, unameClass, unameFailed := runKernelProbe(unameProbe)
+	if unameFailed {
+		return unknownKernelState(kernelSourceUname, unameClass)
+	}
+	bootRel, bootClass, bootFailed := runKernelProbe(bootProbe)
+	if bootFailed {
+		return unknownKernelState(kernelSourceBoot, bootClass)
+	}
+	if unameRel != bootRel {
+		return unknownKernelState(kernelSourceBoth, kernelErrDisagree)
+	}
+	return KernelState{State: kernelRunning, Release: unameRel, Source: kernelSourceBoth, ErrorClass: kernelErrNone}
+}
+
+// kernelProbeVersionRe pulls the release token out of /proc/version, whose first
+// line is "Linux version <release> (builder ...) (compiler) #n SMP ...".
+var kernelProbeVersionRe = regexp.MustCompile(`^Linux version (\S+)`)
+
+// kernelReleaseFromProcVersion reads the release the running kernel recorded
+// for itself. It is a different file and a different mechanism than the uname
+// syscall, which is the point: two probes can only corroborate each other if
+// they are genuinely independent.
+//
+// Readable text that names no release answers ("", nil): the READ succeeded and
+// this host simply published nothing usable. Only an unreadable file is an
+// error, and bootKernelRelease turns the empty answer into a refusal.
+func kernelReleaseFromProcVersion(read func(string) ([]byte, error)) (string, error) {
+	raw, err := read("/proc/version")
+	if err != nil {
+		return "", fmt.Errorf("proc version unreadable: %v", err)
+	}
+	m := kernelProbeVersionRe.FindSubmatch(bytes.TrimSpace(raw))
+	if m == nil {
+		return "", nil
+	}
+	return normalizeKernelRelease(string(m[1])), nil
+}
+
+// linuxBootArtifactPaths are the on-disk boot-chain artifacts that must exist
+// for a release to be a real, bootable kernel on THIS host. A release string
+// that no boot artifact backs is not corroborated, and an uncorroborated
+// release is unknown - not "not running".
+func linuxBootArtifactPaths(release string) []string {
+	return []string{
+		filepath.Join("/lib/modules", release),
+		filepath.Join("/boot", "vmlinuz-"+release),
+		filepath.Join("/boot", "initramfs-"+release+".img"),
+		filepath.Join("/boot", "initrd-"+release+".img"),
+	}
+}
+
+// bootKernelRelease is the INDEPENDENT second signal: the release the kernel
+// recorded in /proc/version, corroborated by a boot-chain artifact for that
+// exact release.
+func bootKernelRelease(readProcVersion func(string) ([]byte, error), artifactExists func(string) bool) (string, error) {
+	rel, err := kernelReleaseFromProcVersion(readProcVersion)
+	if err != nil {
+		return "", err
+	}
+	if rel == "" {
+		return "", fmt.Errorf("boot metadata names no running release")
+	}
+	for _, path := range linuxBootArtifactPaths(rel) {
+		if artifactExists(path) {
+			return rel, nil
+		}
+	}
+	return "", fmt.Errorf("no boot artifact for the running release")
+}
+
+// Indirection for the production boot signal. Tests substitute both so the
+// probe is exercised on a non-Linux host; production never reassigns them.
+var (
+	linuxProcVersionReader = func(path string) ([]byte, error) { return os.ReadFile(path) }
+	linuxArtifactExists    = func(path string) bool { _, err := os.Stat(path); return err == nil }
+)
+
+// unameKernelProbe is the primary signal: `uname -r`, bounded by the shared
+// collector timeout so a hung call cannot stall a command.
+func unameKernelProbe() KernelProbe {
+	return func() (string, error) {
+		out, err := runQuery("uname", "-r")
+		if err != nil {
+			return "", err
+		}
+		return string(out), nil
+	}
+}
+
+// bootKernelProbe is the independent corroboration required alongside uname.
+func bootKernelProbe() KernelProbe {
+	return func() (string, error) {
+		return bootKernelRelease(linuxProcVersionReader, linuxArtifactExists)
+	}
+}
+
+// detectRunningKernel is the production resolver. There is no Linux running
+// kernel on a Windows host, so it reports unknown rather than pretending the
+// question does not apply.
+func detectRunningKernel() KernelState {
+	if runtime.GOOS != "linux" {
+		return unknownKernelState(kernelSourceUname, kernelErrUnsupported)
+	}
+	return kernelStateFromProbes(unameKernelProbe(), bootKernelProbe())
+}
+
+// kernelStateResolver is the single production source of the running-kernel
+// state. Tests override it through overrideKernelStateForTest.
+var kernelStateResolver = detectRunningKernel
+
+var (
+	kernelStateMu    sync.Mutex
+	kernelStateVal   KernelState
+	kernelStateKnown bool
+)
+
+// currentKernelState resolves the running-kernel state once per process. The
+// running kernel cannot change without a reboot, and a reboot restarts the
+// agent, so caching cannot make a fresh state look stale.
+func currentKernelState() KernelState {
+	kernelStateMu.Lock()
+	defer kernelStateMu.Unlock()
+	if !kernelStateKnown {
+		kernelStateVal = kernelStateResolver()
+		kernelStateKnown = true
+	}
+	return kernelStateVal
+}
+
+// overrideKernelStateForTest forces the resolved state for the duration of a
+// test and returns the restore function. Test-only: no production path calls it.
+func overrideKernelStateForTest(state KernelState) func() {
+	kernelStateMu.Lock()
+	defer kernelStateMu.Unlock()
+	prevVal, prevKnown := kernelStateVal, kernelStateKnown
+	kernelStateVal, kernelStateKnown = state, true
+	return func() {
+		kernelStateMu.Lock()
+		defer kernelStateMu.Unlock()
+		kernelStateVal, kernelStateKnown = prevVal, prevKnown
+	}
+}
+
+// proveSupersededFamily is the positive proof a kernel purge requires: the
+// confirmed running release names a DIFFERENT family than the target package,
+// and both sides are shaped well enough to compare. An unparsable package
+// name, an empty release, or a release with no flavor proves nothing, and the
+// pre-AG-030 comparator answered all three with "not running".
+func proveSupersededFamily(state KernelState, packageName string) error {
+	if !isKernelPinnedPkg(packageName) {
+		return fmt.Errorf("%s is not a version-named kernel family package - this gate authorizes kernel purges only", packageName)
+	}
+	release := strings.TrimSpace(state.Release)
+	relCore, relFlavor := splitKernelRelease(normalizeKernelRelease(release))
+	if relCore == "" {
+		return fmt.Errorf("running kernel release is unproven (source=%s class=%s)", state.Source, state.ErrorClass)
+	}
+	if relFlavor == "" {
+		return fmt.Errorf("running kernel release %s names no kernel family, so the target family cannot be proven different", release)
+	}
+	pkgCore, _ := kernelPkgRelease(packageName)
+	if pkgCore == "" {
+		return fmt.Errorf("%s does not parse as a version-named kernel family", packageName)
+	}
+	if kernelPkgIsRunning(packageName, release) {
+		// Same version core AND a compatible flavor - the image, modules and
+		// headers of the kernel this host booted from. A different flavor
+		// (generic vs lowlatency) is a different kernel build, and a
+		// different core is a different kernel entirely: both superseded.
+		return fmt.Errorf("%s belongs to the RUNNING kernel family (%s)", packageName, release)
+	}
+	return nil
+}
+
+// kernelPurgeAuthorized is the AUTHORIZATION half of purgeKernelWithState: the
+// question "may this kernel family be removed at all?", asked with no mutator
+// in hand. The executable path asks it before it even looks for a package
+// manager, and purgeKernelWithState asks it again immediately before the
+// removal, so the two answers cannot come from different logic.
+func kernelPurgeAuthorized(state KernelState, packageName string) error {
+	pkg := strings.TrimSpace(packageName)
+	switch state.State {
+	case kernelUnknown:
+		return fmt.Errorf("refusing to purge %s: running kernel state is unknown (source=%s class=%s)", pkg, state.Source, state.ErrorClass)
+	case kernelRunning, kernelNotRunning:
+	default:
+		return fmt.Errorf("refusing to purge %s: running kernel state %q is outside the known vocabulary (source=%s class=%s)", pkg, state.State, state.Source, state.ErrorClass)
+	}
+	if err := proveSupersededFamily(state, pkg); err != nil {
+		return fmt.Errorf("refusing to purge %s: %v", pkg, err)
+	}
+	return nil
+}
+
+// purgeKernelWithState is the ONLY gate a kernel-family removal passes through,
+// and it decides BEFORE the mutator is called - never after, never in parallel.
+//
+// Order is load-bearing:
+//  1. unknown (or an unrecognized state) is refused with its source/class;
+//  2. the running family is refused;
+//  3. only a family PROVEN to be a different, superseded one reaches remove().
+//
+// `remove` is therefore never called for a wrong state, not even once. A
+// mutator error is returned verbatim so the caller reports the real exit code.
+func purgeKernelWithState(state KernelState, packageName string, remove func(string) error) error {
+	pkg := strings.TrimSpace(packageName)
+	if err := kernelPurgeAuthorized(state, pkg); err != nil {
+		return err
+	}
+	if remove == nil {
+		return fmt.Errorf("refusing to purge %s: no removal mutator", pkg)
+	}
+	return remove(pkg)
+}
+
+// kernelClaimForPurge is the statement the device SIGNS for a kernel-purge
+// result. It is derived from the same value the mutator gate is, so the signed
+// claim and the executed decision cannot disagree:
+//
+//	""             not a kernel-family removal - nothing is claimed
+//	"unknown"      nothing was proven (the server refuses this success)
+//	"refused"      the target family is the running one
+//	"not-running"  the target family is a proven superseded kernel
+func kernelClaimForPurge(state KernelState, packageName string) string {
+	pkg := strings.TrimSpace(packageName)
+	if !isKernelPinnedPkg(pkg) {
+		return ""
+	}
+	// Anything that is not one of the two PROVEN states - unknown, or a value
+	// outside the vocabulary - is claimed as unknown. The device never signs a
+	// stronger statement than the evidence supports.
+	if state.State != kernelRunning && state.State != kernelNotRunning {
+		return KernelStateUnknown
+	}
+	if err := proveSupersededFamily(state, pkg); err != nil {
+		return KernelStateRefused
+	}
+	return KernelStateNotRunning
+}
+
+// kernelPurgeMutator is the single call that runs a kernel-family removal. It
+// exists as one named var so the executable path can be exercised without a
+// package manager (TestExecLinuxRefusesKernelPurgeBeforeAnyMutator) and so
+// there is exactly one place a kernel purge can execute.
+var kernelPurgeMutator = func(bin string, args ...string) (string, int) {
+	return runCmd(15*time.Minute, bin, args...)
+}
+
+// overrideKernelPurgeMutator replaces the mutator for a test and returns the
+// restore function. Test-only: no production path calls it.
+func overrideKernelPurgeMutator(mutator func(string, ...string) (string, int)) func() {
+	prev := kernelPurgeMutator
+	kernelPurgeMutator = mutator
+	return func() { kernelPurgeMutator = prev }
 }
 
 // scannerSelfBinaries are the tools the agent itself installs/updates; a
@@ -2778,12 +3182,15 @@ func signResultForDelivery(cfg Config, delivery commandDelivery, resultKind stri
 }
 
 // kernelStateForRemoval reports what the device knew about the RUNNING kernel
-// when it removed a version-named kernel package. It re-derives the decision
-// from the SAME predicate the executor used to refuse the running family
-// (kernelPkgIsRunning), so the statement the device signs and the decision it
-// executed cannot disagree. `unknown` is reported honestly when uname is
-// unavailable - the server refuses an unknown-kernel purge success rather than
-// record a fix that may have removed the kernel it is running on.
+// when it removed a version-named kernel package. It is the SIGNED claim, and
+// it is derived from the same resolved state the purge gate decided on
+// (purgeKernelWithState), so the statement the device signs and the decision it
+// executed cannot disagree.
+//
+// `unknown` is reported honestly whenever the state was not proven - and it is
+// what the server then refuses, rather than recording a fix that may have
+// removed the kernel the host is running on. A non-kernel removal claims
+// nothing ("").
 func kernelStateForRemoval(action string, params map[string]interface{}) string {
 	if action != "software_remove" {
 		return ""
@@ -2792,17 +3199,7 @@ func kernelStateForRemoval(action string, params map[string]interface{}) string 
 	if name == "" {
 		name, _ = params["pkg"].(string)
 	}
-	if !isKernelPinnedPkg(name) {
-		return ""
-	}
-	release := kernelRunningRelease()
-	if strings.TrimSpace(release) == "" {
-		return KernelStateUnknown
-	}
-	if kernelPkgIsRunning(name, release) {
-		return KernelStateRefused
-	}
-	return KernelStateNotRunning
+	return kernelClaimForPurge(currentKernelState(), name)
 }
 
 // runSignedEnvelope is the heartbeat's single entry point into command
@@ -4440,6 +4837,15 @@ func execWindows(dataDir string, action, pkg, kb, name, svc, regKey, regValue, r
 		_, chErr := exec.LookPath("choco")
 		mgr := selectWindowsPkgManager(wgErr == nil, chErr == nil)
 		if action == "software_remove" {
+			// AG-030: the same fail-closed rule on the Windows path. There is no
+			// Linux running kernel here, so the running-kernel state is
+			// `unknown` by construction - and a kernel-family package must never
+			// reach a package manager or msiexec under an unproven state, on
+			// any platform. Refused before the removal chain starts.
+			if isKernelPinnedPkg(name) {
+				log.Printf("software_remove refused: kernel-family package %s on windows - no running kernel can be proven", name)
+				return "software_remove: refusing to remove a Linux kernel-family package on a Windows host (no running kernel to prove)", 1
+			}
 			// Removal honesty chain (field-test round 3): managers only uninstall
 			// what THEY installed. Mirror-staged/MSI apps live in the Add/Remove
 			// Programs registry instead - try the manager (when present), then the
@@ -4714,12 +5120,24 @@ func execLinux(cfg Config, action, pkg, name, svc, port, script string, params m
 		}
 		// Kernel-pinned packages (linux-headers-5.15.0-46-generic etc.) are the
 		// superseded-removal remediation class: apt cannot "upgrade" a version-
-		// named package, so the server routes them here with purge:true. The
-		// running kernel's own family packages are refused (boot integrity).
+		// named package, so the server routes them here with purge:true.
+		//
+		// AG-030: a kernel-family removal is the ONE removal that can make the
+		// host unbootable, so it is gated by purgeKernelWithState BEFORE a
+		// package manager is even located. An UNKNOWN running-kernel state
+		// (probe failed, timed out, empty, or two signals disagreeing) and the
+		// running family itself are both refused here, and a refusal happens
+		// before any manager runs. Only a family proven to be superseded reaches
+		// the single kernelPurgeMutator call at the bottom of this case.
 		purge, _ := params["purge"].(bool)
-		if isKernelPinnedPkg(name) {
-			if kernelPkgIsRunning(name, kernelRunningRelease()) {
-				return fmt.Sprintf("software_remove: refusing to remove %s - it belongs to the RUNNING kernel (%s)", name, kernelRunningRelease()), 1
+		kernelPinned := isKernelPinnedPkg(name)
+		if kernelPinned {
+			// The authorization question, asked with no mutator in hand and
+			// BEFORE a package manager is located. The removal itself happens
+			// once, below, through the single kernelPurgeMutator call.
+			if err := kernelPurgeAuthorized(currentKernelState(), name); err != nil {
+				log.Printf("software_remove refused: %v", err)
+				return err.Error(), 1
 			}
 		}
 		_, aptErr2 := exec.LookPath("apt-get")
@@ -4736,6 +5154,11 @@ func execLinux(cfg Config, action, pkg, name, svc, port, script string, params m
 		if rerr != nil {
 			log.Printf("software_remove refused: %v", rerr)
 			return rerr.Error(), 1
+		}
+		if kernelPinned {
+			// The gate above already proved the family superseded; this is the
+			// one and only place a kernel purge executes.
+			return kernelPurgeMutator(bin2, args2...)
 		}
 		return runCmd(15*time.Minute, bin2, args2...)
 	case "offline_pkg_install":

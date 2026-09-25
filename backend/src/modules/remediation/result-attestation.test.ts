@@ -378,21 +378,55 @@ describe("AG-003 device-signed result receipts", () => {
     if (!(await isDbAvailable())) return;
     const d = await dispatchTask({ action: "software_remove", params: { name: "linux-headers-5.15.0-46-generic", purge: true } });
     const before = await snapshot(d.taskId, d.fixture.dev.id, d.findingId);
+    // (a) No kernelState at all: the device asserted nothing about the kernel it
+    // claimed to have purged.
     const missing = signedBody(d.fixture, d.envelope, { kernelState: null }).body;
     const r = await post(d.fixture.dev, d.taskId, missing);
     expect(r.status).toBe(409);
     expect(r.body.code).toBe("KERNEL_STATE_UNVERIFIED");
     expect(await snapshot(d.taskId, d.fixture.dev.id, d.findingId)).toEqual(before);
 
+    // (b) AG-030: "unknown" is its OWN refusal, with the stable 422 contract.
+    // "I purged the kernel family" with an unproven running kernel is not a fact,
+    // and the exact body is part of the hostile-probe contract.
     const unknown = signedBody(d.fixture, d.envelope, { kernelState: "unknown" }).body;
-    expect((await post(d.fixture.dev, d.taskId, unknown)).status).toBe(409);
+    const u = await post(d.fixture.dev, d.taskId, unknown);
+    expect(u.status).toBe(422);
+    expect(u.body).toEqual({ error: "kernel state is unknown; purge refused", code: "KERNEL_STATE_UNKNOWN" });
     expect(await snapshot(d.taskId, d.fixture.dev.id, d.findingId)).toEqual(before);
 
-    // A signed purge that states the kernel is not the purged family is accepted.
+    // (c) "running" CONTRADICTS a purge success: it says the purged family is
+    // the running one. Only "not-running" is a proof, so "running" is refused
+    // exactly like a missing statement.
+    const running = signedBody(d.fixture, d.envelope, { kernelState: "running" }).body;
+    const rr = await post(d.fixture.dev, d.taskId, running);
+    expect(rr.status).toBe(409);
+    expect(rr.body.code).toBe("KERNEL_STATE_UNVERIFIED");
+    expect(await snapshot(d.taskId, d.fixture.dev.id, d.findingId)).toEqual(before);
+
+    // (d) An UNSIGNED top-level kernelState decides nothing. The only statement
+    // that counts is the one inside the device signature, so a forged unsigned
+    // field cannot upgrade an unknown or a missing claim.
+    const laundered = signedBody(d.fixture, d.envelope, { kernelState: "unknown" }).body;
+    laundered.kernelState = "not-running";
+    const l = await post(d.fixture.dev, d.taskId, laundered);
+    expect(l.status).toBe(422);
+    expect(l.body.code).toBe("KERNEL_STATE_UNKNOWN");
+    const launderedMissing = signedBody(d.fixture, d.envelope, { kernelState: null }).body;
+    launderedMissing.kernelState = "not-running";
+    const lm = await post(d.fixture.dev, d.taskId, launderedMissing);
+    expect(lm.status).toBe(409);
+    expect(lm.body.code).toBe("KERNEL_STATE_UNVERIFIED");
+    expect(await snapshot(d.taskId, d.fixture.dev.id, d.findingId)).toEqual(before);
+
+    // A signed purge that states the kernel is not the purged family is accepted,
+    // and the signed state is what the receipt records.
     const proven = signedBody(d.fixture, d.envelope, { kernelState: "not-running" }).body;
     const ok = await post(d.fixture.dev, d.taskId, proven);
     expect(ok.status).toBe(200);
     expect(ok.body.task.status).toBe("success");
+    const receipt: any = await prisma.commandResultReceipt.findFirst({ where: { taskId: d.taskId } });
+    expect(receipt?.kernelState).toBe("not-running");
   }, 120000);
 
   it("does not delete a device on an unverified uninstall result", async () => {

@@ -2352,23 +2352,36 @@ remediationRouter.post('/:id/result', async (req, res) => {
     return res.status(status).json({ error: message, code, status: task.status, task: serializeTask(task) });
   };
   const purgeParams = (parsedParams as any)?.purge === true || (parsedParams as any)?.kernelPinned === true;
-  // The kernel-purge rule, checked BEFORE the nonce is consumed: "I purged the
-  // kernel family" with an UNKNOWN running kernel is not a fact, and the running
-  // kernel's own packages are exactly what a purge must never take. It has to
-  // precede the store call so a refused purge does not burn the device's one
-  // shot at that delivery.
+  // AG-030: the kernel-purge rule, checked BEFORE the nonce is consumed. "I
+  // purged the kernel family" is only a fact when the device SIGNED that the
+  // purged family is not the kernel it is running. It has to precede the store
+  // call so a refused purge does not burn the device's one shot at that
+  // delivery.
   //
-  // The state it reads is the SIGNED one whenever a proof is present - and
-  // because the store then verifies the signature over exactly those bytes, a
-  // caller that forges a proof to slip past this check is refused one line later
-  // with no state transition at all.
-  const reportedKernelState = proofBody
-    ? String(proofBody.kernelState || '')
-    : (typeof req.body?.kernelState === 'string' ? req.body.kernelState : '');
+  // Two properties this block now guarantees:
+  //
+  //  1. The state it reads is the SIGNED one and nothing else. An unsigned
+  //     top-level `kernelState` in the body is never consulted - it is a caller
+  //     field an attacker can type, and reading it is what let a forged
+  //     "not-running" upgrade a claim the device never proved. The store then
+  //     verifies the signature over exactly the bytes this check read, so a
+  //     proof forged to slip past is refused one line later with no transition.
+  //  2. `not-running` is the ONLY state that can back a purge success. `unknown`
+  //     is unproven and gets its own stable 422; `running` (the purged family IS
+  //     the running one) and a missing or unrecognized state are unverified
+  //     claims. Accepting `running` is what let a purge success be recorded as a
+  //     fix while contradicting itself.
+  const signedKernelState = proofBody && typeof proofBody.kernelState === 'string' ? proofBody.kernelState : '';
   let receipt: any = null;
   let deviceProven = false;
-  if (purgeParams && claimsSuccess && !['not-running', 'running'].includes(reportedKernelState)) {
-    return refuse(409, 'KERNEL_STATE_UNVERIFIED', `Refusing a kernel-purge success: the device must report kernelState (${reportedKernelState || 'missing'}) so the running kernel can be proven not to be the purged family`, { kernelState: reportedKernelState || null });
+  if (purgeParams && claimsSuccess) {
+    if (signedKernelState === 'unknown') {
+      try { await audit('remediation.result_proof_rejected', task.id, { code: 'KERNEL_STATE_UNKNOWN', deviceId: task.deviceId, action: task.action, exitCode, kernelState: 'unknown' }); } catch {}
+      return res.status(422).json({ error: 'kernel state is unknown; purge refused', code: 'KERNEL_STATE_UNKNOWN' });
+    }
+    if (signedKernelState !== 'not-running') {
+      return refuse(409, 'KERNEL_STATE_UNVERIFIED', `Refusing a kernel-purge success: the device must sign kernelState:"not-running" to prove the running kernel is not the purged family (got ${signedKernelState || 'nothing signed'})`, { kernelState: signedKernelState || null });
+    }
   }
   if (deviceIdentity || proofBody) {
     if (!proofBody) {
