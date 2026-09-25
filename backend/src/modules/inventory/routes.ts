@@ -2634,10 +2634,29 @@ inventoryRouter.delete('/:id', async (req, res) => {
     await prisma.device.delete({ where: { id: deviceId } }); // cascades agent/software/findings/scans/tasks
     // Revoke the device certificate so a returning agent with the old identity
     // cannot re-authenticate (fingerprint + serial land on the CRL).
-    if (dev.certFingerprint) { try { revokeDeviceCert(dev.certFingerprint); } catch {} }
-    if (dev.agent?.certSerial) { try { revokeDeviceCert(dev.agent.certSerial); } catch {} }
-    await auditDevice('device.deleted', deviceId, { hostname: dev.hostname, actor, forced: force, wasOnline: online, findingsRemoved });
-    return { http: 200, body: { status: 'deleted', deviceId, hostname: dev.hostname, forced: force, findingsRemoved, source: 'db' } };
+    // A revocation that cannot be durably written is a revocation that did not
+    // happen: the row is already gone, so a returning agent holding the old
+    // certificate would keep authenticating for the CRL_TTL window. Report it
+    // instead of swallowing it - the delete itself still stands, and the
+    // operator is told the certificate is still live.
+    const revocationErrors: string[] = [];
+    for (const serial of [dev.certFingerprint, dev.agent?.certSerial].filter((s): s is string => !!s)) {
+      try { revokeDeviceCert(serial); } catch (e: any) { revocationErrors.push(String((e as any)?.message || e).slice(0, 120)); }
+    }
+    await auditDevice('device.deleted', deviceId, { hostname: dev.hostname, actor, forced: force, wasOnline: online, findingsRemoved, revocationErrors });
+    if (revocationErrors.length > 0) {
+      return {
+        http: 200,
+        body: {
+          status: 'deleted', deviceId, hostname: dev.hostname, forced: force, findingsRemoved, source: 'db',
+          // The row is gone, but the certificate was NOT durably revoked: an
+          // agent presenting it must be treated as compromised.
+          certificateRevoked: false,
+          revocationError: 'the device certificate revocation could not be written durably; treat that certificate as still valid until the CRL is repaired',
+        },
+      };
+    }
+    return { http: 200, body: { status: 'deleted', deviceId, hostname: dev.hostname, forced: force, findingsRemoved, source: 'db', certificateRevoked: true } };
   }, async (): Promise<{ http: number; body: any } | null> => {
     await ensureFallbackSeeded();
     const dev = devices.find(d => d.id === deviceId);
