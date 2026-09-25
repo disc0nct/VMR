@@ -230,7 +230,7 @@ Every lane candidate is explicitly mapped. `merged` means the lane report shares
 | `BE-C026` | `BE-028` | confirmed |
 | `BE-C027` | `BE-029` | confirmed |
 | `BE-C028` | `BE-030` | confirmed |
-| `WK-C001` | `BE-012 (merged)` | confirmed |
+| `WK-C001` | `BE-012` | merged |
 | `WK-C002` | `WK-002` | confirmed |
 | `WK-C003` | `WK-003` | confirmed |
 | `WK-C004` | `WK-004` | confirmed |
@@ -262,9 +262,9 @@ Every lane candidate is explicitly mapped. `merged` means the lane report shares
 | `AG-C003` | `AG-003` | confirmed |
 | `AG-C004` | `AG-004` | confirmed |
 | `AG-C005` | `AG-005` | confirmed |
-| `AG-C006` | `BE-009 (merged)` | confirmed |
+| `AG-C006` | `BE-009` | merged |
 | `AG-C007` | `AG-007` | confirmed |
-| `AG-C008` | `BE-003 (merged)` | confirmed |
+| `AG-C008` | `BE-003` | merged |
 | `AG-C009` | `AG-009` | confirmed |
 | `AG-C010` | `AG-010` | confirmed |
 | `AG-C011` | `AG-011` | confirmed |
@@ -287,12 +287,12 @@ Every lane candidate is explicitly mapped. `merged` means the lane report shares
 | `AG-C028` | `AG-028` | confirmed |
 | `AG-C029` | `AG-029` | confirmed |
 | `AG-C030` | `AG-030` | confirmed |
-| `OP-C001` | `BE-012 (merged)` | confirmed |
+| `OP-C001` | `BE-012` | merged |
 | `OP-C002` | `OP-002` | confirmed |
 | `OP-C003` | `OP-003` | confirmed |
 | `OP-C004` | `OP-004` | confirmed |
 | `OP-C005` | `OP-005` | confirmed |
-| `OP-C006` | `BE-002 (merged)` | confirmed |
+| `OP-C006` | `BE-002` | merged |
 | `OP-C007` | `OP-007` | confirmed |
 | `OP-C008` | `OP-008` | confirmed |
 | `OP-C009` | `OP-009` | confirmed |
@@ -308,7 +308,7 @@ Every lane candidate is explicitly mapped. `merged` means the lane report shares
 | `OP-C019` | `OP-019` | confirmed |
 | `OP-C020` | `OP-020` | confirmed |
 | `OP-C021` | `OP-021` | confirmed |
-| `RT-C001` | `OP-012 (merged)` | confirmed |
+| `RT-C001` | `OP-012` | merged |
 
 ## Cross-Lane Duplicates
 
@@ -1968,8 +1968,8 @@ The following records are intentionally not in remediation queues. They are not 
 | `OP-R008` | Backup pre-migration copy is itself a confirmed data-loss defect | The launcher explicitly documents the copy as non-fatal; the confirmed issues are the broken `-WhatIf` path, divergent retention, and in-place restore semantics. | `run-windows.ps1:64-80`; `docs/install.md:24`; OP-C015/OP-C016. |
 | `OP-R009` | Anonymous Docker volumes definitely serve stale builds | The volume declarations create a credible risk, but Docker was unavailable and no container lifecycle proof was performed. | `docker-compose.yml:88-104`; follow-up only. |
 | `OP-R010` | `cache=memory` in `/health` proves the database is down | The cache field describes Redis/token/rate-limit cache, not the Prisma database. The confirmed issue is that health has no DB/readiness field, not that the current service is database-down. | `backend/src/main.ts:128-131`; `backend/src/lib/cache.ts:1-12,142-144`. |
-| `OP-R011` | BE-001 is an operations finding | BE-001 is already a backend audit-chain timeout/performance finding. This lane did not duplicate it; OP-C014 concerns verifier correctness/exit semantics. | `docs/audits/2026-09-24-production-readiness-findings.md:47-50,83-94`; `backend/src/modules/audit/chain.test.ts:25-41,57-59`. |
-| `OP-R012` | BE-002 is a new operations finding | BE-002 already owns ignored `dev.db`/MSU fixture hermeticity. OP-C006 references that root cause for CI provisioning but does not count it again. | `docs/audits/2026-09-24-production-readiness-findings.md:48-50,96-113`; `backend/tests/global-setup-isolated-db.mjs:19-49`. |
+| `OP-R011` | BE-001 is an operations finding | BE-001 is already a backend audit-chain timeout/performance finding. This lane did not duplicate it; OP-C014 concerns verifier correctness/exit semantics. | [BE-001 evidence block](#be-001-evidence-block); `backend/src/modules/audit/chain.test.ts:25-41,57-59`. |
+| `OP-R012` | BE-002 is a new operations finding | BE-002 already owns ignored `dev.db`/MSU fixture hermeticity. OP-C006 references that root cause for CI provisioning but does not count it again. | [BE-002 evidence block](#be-002-evidence-block); `backend/tests/global-setup-isolated-db.mjs:19-49`. |
 
 Lane-rejected count: **58** (frontend 10, backend 12, workers 12, agent 12, operations 12).
 
@@ -2039,9 +2039,9 @@ Every queue member is a confirmed canonical row with an evidence block. Deferred
 
 This is an ordered input list for the later remediation-plan task, not an implementation plan and not authorization to change source.
 
-1. **P0 containment and identity boundary:** `BE-003`, `AG-001`, `AG-002`, `AG-003`, `AG-007`, `AG-030`; establish signed/allow-listed origin and command/artifact identity before any fleet rollout. Verification prerequisites include disposable hostile probes and explicit authorization boundaries.
+1. **P0 containment and identity boundary:** `BE-003`, `AG-001`, `AG-002`, `AG-003`, `AG-007`, `AG-030`; establish signed/allow-listed origin and command/artifact identity before any fleet rollout. `AG-001` is a P0/cross-cutting command-contract dependency, not a P1 queue member. Verification prerequisites include disposable hostile probes and explicit authorization boundaries.
 2. **P1 security and tenant foundations:** `BE-002`, `BE-004`, `BE-005`, `BE-006`, `BE-007`, `BE-008`, `BE-009`, `BE-010`, `BE-011`, `BE-012`, `BE-031`, `BE-033`, `AG-004`, `AG-005`, `AG-009`, `AG-010`, `AG-011`, `AG-012`, `AG-015`, `AG-025`, `OP-002`, `OP-003`, `OP-004`, `OP-007`, `OP-008`; preserve tenant, identity, persistence, and deployment preconditions before state-changing remediation.
-3. **P1 remediation/state correctness:** `BE-012`, `BE-013`, `BE-014`, `BE-015`, `BE-016`, `BE-017`, `BE-018`, `BE-019`, `BE-020`, `BE-021`, `BE-022`, `BE-024`, `BE-027`, `BE-028`, `BE-029`, `BE-030`, `BE-032`, `WK-002`–`WK-008`, `WK-011`–`WK-013`, `WK-023`, `WK-025`, `AG-001` (if command-contract sequencing requires it), `AG-014`, `AG-016`–`AG-023`, `AG-027`–`AG-029`, `OP-005`, `OP-012`, `OP-013`, `OP-014`, `OP-016`; sequence durable claims/CAS, truthful failure responses, timeout/lease handling, and atomic publication before UI polish. Merged `OP-C001`/`OP-C006` evidence is carried by `BE-012`/`BE-002`.
+3. **P1 remediation/state correctness:** `BE-012`, `BE-013`, `BE-014`, `BE-015`, `BE-016`, `BE-017`, `BE-018`, `BE-019`, `BE-020`, `BE-021`, `BE-022`, `BE-024`, `BE-027`, `BE-028`, `BE-029`, `BE-030`, `BE-032`, `WK-002`–`WK-008`, `WK-011`–`WK-013`, `WK-023`, `WK-025`, `AG-014`, `AG-016`–`AG-023`, `AG-027`–`AG-029`, `OP-005`, `OP-012`, `OP-013`, `OP-014`, `OP-016`; sequence durable claims/CAS, truthful failure responses, timeout/lease handling, and atomic publication before UI polish. Merged `OP-C001`/`OP-C006` evidence is carried by `BE-012`/`BE-002`.
 4. **P2 reliability and consistency:** `BE-001`, `BE-025`, `BE-026`, `BE-034`, `FE-006`–`FE-024`, `WK-009`, `WK-010`, `WK-014`–`WK-022`, `WK-024`, `WK-026`, `WK-027`, `AG-024`, `AG-026`, `OP-009`–`OP-011`, `OP-015`, `OP-017`–`OP-020`; use focused resource, accessibility, UI contract, and operational tests.
 5. **P3 documentation:** `OP-021`; update toolchain, route-count, seed, command, and conditional-NATS contracts together with a consistency check.
 6. **Final gate inputs:** clean ignored-fixture provisioning, configured Playwright browser availability, honest E2E stderr accounting, two-tenant live isolation, worker log capture, and Docker lifecycle evidence must be obtained before claiming the campaign complete.
@@ -2056,21 +2056,22 @@ Historical Task 6 `PASS` rows and earlier allocator values are superseded for cu
 
 ### Task 11 verification
 
-The final pre-commit Task 11 validation was run from the worktree root against the seven changed audit documents. The results below are the exact captured results used for the documentation-only commit; line-ending normalization warnings from Git are not whitespace errors.
+The current Task 11 validation, including this documentation-only review fix, was run from the worktree root against the seven permitted audit documents. The current fix changes four of those seven documents; the results below are the exact captured results, and line-ending normalization warnings from Git are not whitespace errors.
 
 | Check | Command | Exact result |
 | --- | --- | --- |
-| Structure, queues, dispositions, citations | `python C:\Users\disc0nect\AppData\Local\Temp\opencode\task11_check.py` | `STRUCTURE=PASS ROWS=131 BLOCKS=131 QUEUES=131 DISPOSITIONS=131 REJECTED=58`; `CITATIONS=PASS FILES=145 RANGES=3122 BRACKET_PATH=PASS` |
+| Structure, queues, dispositions, citations | `python C:\Users\disc0nect\AppData\Local\Temp\opencode\task11_check.py` | `STRUCTURE=PASS ROWS=131 BLOCKS=131 QUEUES=131 DISPOSITIONS=131 REJECTED=58`; `CITATIONS=PASS FILES=144 RANGES=3114 BRACKET_PATH=PASS` |
 | Markdown table shape | `python C:\Users\disc0nect\AppData\Local\Temp\opencode\task11_table_check.py` | `TABLE_CHECK=PASS` (9/6/13/5/4/3/6 tables in ledger/frontend/backend/workers/agent/operations/runtime) |
-| Candidate and ID-reference consistency | `python C:\Users\disc0nect\AppData\Local\Temp\opencode\task11_id_check.py` | `ID_REFERENCES=PASS CANDIDATES=131 CANONICAL=131 BE_OFFSET=+2 MERGES=6 TASK6_REFERENCES=8` |
+| Candidate and ID-reference consistency | `python C:\Users\disc0nect\AppData\Local\Temp\opencode\task11_id_check.py` | `ID_REFERENCES=PASS CANDIDATES=131 CANONICAL=131 BE_OFFSET=+2 MERGES=6 MERGED_DISPOSITIONS=6 TASK6_REFERENCES=8` |
 | Placeholder-marker scan | PowerShell `Select-String` over the seven changed documents | `FORBIDDEN_MARKERS=PASS` |
 | Whitespace | `git diff --check` | `DIFF_CHECK=PASS`; no whitespace errors, with only expected LF/CRLF normalization warnings |
-| Tracked scope | `git diff --name-only` compared with the seven required audit paths | `SCOPE=PASS FILES=7` |
+| Tracked scope | `git diff --name-only` compared with the seven permitted audit paths | `ALLOWED_SCOPE=PASS CHANGED=4 ALLOWED=7` |
+| Review-fix semantics | `python C:\Users\disc0nect\AppData\Local\Temp\opencode\task11_fix_check.py` | `FIX_SEMANTICS=PASS MERGED_DISPOSITIONS=6 CONFIRMED_DISPOSITIONS=125 STABLE_LINKS=4 AG001_P0_ONLY=1` |
 | Workspace regression check | `npm test` from the repository root | `EXIT 1`; backend: 185 files passed, 1 failed (186 total); 1,185 tests passed, 1 failed, 2 skipped (1,188 total); frontend: 20 files passed, 1 failed (21 total); 140 tests passed, 1 failed (141 total). Backend failure: `src/worker/ingest-queue.test.ts` poison-job dead-letter assertion; frontend failure: `components/findings-pager.test.ts` default 5-second timeout. |
 | Backend focused control | `npx vitest run src/worker/ingest-queue.test.ts --fileParallelism false` from `backend/` | `EXIT 1`; 6 passed, 1 failed; the same poison-job assertion received `done` instead of `dead`. |
 | Frontend extended-timeout control | `npx vitest run components/findings-pager.test.ts --testTimeout=15000 --fileParallelism false` from `frontend/` | `EXIT 0`; 1 file and 2 tests passed. |
 
-The root workspace command was not green. These fresh test observations are recorded as verification concerns, not as a source change or a claim that Task 11 altered runtime behavior; Task 11 changed documentation only. Historical Task 1–10 execution results and the runtime limitations remain recorded above and in the lane reports. The final commit hash and post-commit checks are recorded in `.superpowers/sdd/2026-09-24-production-readiness-audit/task-11-report.md`.
+The root workspace command was not green. These fresh test observations are recorded as verification concerns, not as a source change or a claim that Task 11 altered runtime behavior. The review fix changes only the canonical ledger and the frontend, workers, and operations audit documents; no source or test file was modified. Historical Task 1–10 execution results and the runtime limitations remain recorded above and in the lane reports. The final commit hash and post-commit checks are recorded in `.superpowers/sdd/2026-09-24-production-readiness-audit/task-11-report.md`.
 
 ## Report Handoff
 
