@@ -93,12 +93,20 @@ describe("FE-029 — a Sunday window does not take the Policies page down", () =
  * ================================================================== */
 
 describe("FE-030 — the export controls the routes can actually serve", () => {
+  // The shape `/reports/summary` actually sends: it declares a `burndown`
+  // list, and since P2 Task 14 it also declares the WINDOW it computed over
+  // (report period contract). Both are load-bearing here — the page refuses a
+  // body with no `burndown`, and refuses to name a period the `window` does
+  // not confirm — so a fake without them is a fake of a route that no longer
+  // exists.
   const SUMMARY = {
     findings: { total: 1, totalUncapped: 1, totalCapped: false },
     devices: { total: 1, totalUncapped: 1, totalCapped: false },
     remediation: {},
     compliance: {},
     distribution: { os: {} },
+    burndown: [],
+    window: { period: "30d", days: 30, from: "2026-08-27T00:00:00.000Z", to: "2026-09-26T00:00:00.000Z", bound: "from<=observedAt<to", timezone: "UTC", label: "30d · 2026-08-27T00:00:00.000Z → 2026-09-26T00:00:00.000Z (UTC, [from<=observedAt<to])" },
     source: "db",
   };
 
@@ -229,11 +237,16 @@ describe("FE-022 — the 7d/30d/90d control is not a decoration", () => {
       const p = String(path);
       if (p.startsWith("/reports/summary")) {
         log.push(p);
+        const period = /period=([^&]+)/.exec(p)?.[1] ?? "30d";
         return {
           findings: { total: 7, totalUncapped: 7, totalCapped: false, criticalOpen: p.includes("7d") ? 7 : 1 },
           devices: { total: 2, totalUncapped: 2, totalCapped: false },
           remediation: {}, compliance: {},
-          distribution: { os: {} }, source: "db",
+          distribution: { os: {} }, burndown: [],
+          // The server states the period it computed over; the page labels
+          // itself from this, not from what it asked for.
+          window: { period, days: Number(period.replace("d", "")), from: `from-${period}`, to: "2026-09-26T00:00:00.000Z", bound: "from<=observedAt<to", timezone: "UTC", label: `${period} · from-${period} → 2026-09-26T00:00:00.000Z (UTC, [from<=observedAt<to])` },
+          source: "db",
         };
       }
       if (p.startsWith("/reports/compliance")) return { reports: [] };

@@ -6,6 +6,15 @@ import { requireRole } from '../../middleware/auth.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { getEvidenceDiff, getEvidenceBundle, storeEvidence, safeEvidenceSegment } from './evidence.js';
 import { generateCompliancePdfStub } from './pdf.js';
+import {
+  DEFAULT_REPORT_PERIOD,
+  parseReportPeriod,
+  periodWindow,
+  projectSummary,
+  windowPredicate,
+  type PeriodWindow,
+  type ReportPeriod,
+} from './period-contract.js';
 import { asyncHandler } from '../../middleware/async-handler.js';
 export const reportRouter = Router();
 
@@ -72,6 +81,34 @@ function answerOwnership(ownership: EvidenceOwnership, res: any): boolean {
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────
+
+/**
+ * P2 Task 14 / FE-022 — ONE period resolution for every report door.
+ *
+ * The route used to coerce: `period === '7d' ? 7 : period === '90d' ? 90 : 30`,
+ * so `?period=all` was answered with 30-day numbers, `?period=banana` was
+ * answered with 30-day numbers, and `POST /compliance/persist {"period":
+ * "banana"}` PERSISTED the string "banana" next to 30-day metrics. The window
+ * is built once, at the door, and that same object is what the metrics, the
+ * response and the persisted row are labelled with — so a period label and the
+ * numbers under it cannot come from different places.
+ *
+ * The full contract (legal periods, boundaries, stock vs flow, zero vs
+ * unknown) is `docs/decisions/2026-09-25-report-period-contract.md`.
+ */
+type ResolvedPeriod = { ok: true; period: ReportPeriod; window: PeriodWindow } | { ok: false; error: string; accepted: readonly string[] };
+
+function resolveReportPeriod(raw: unknown): ResolvedPeriod {
+  const parsed = parseReportPeriod(raw);
+  if (!parsed.ok) return { ok: false, error: parsed.error, accepted: parsed.accepted };
+  return { ok: true, period: parsed.period, window: periodWindow(parsed.period) };
+}
+
+/** 400 for a period the contract does not define, naming the ones it does. */
+function invalidPeriodResponse(rejection: { error: string; accepted: readonly string[] }, res: any) {
+  return res.status(400).json({ error: rejection.error, code: 'INVALID_PERIOD', accepted: rejection.accepted });
+}
+
 function computeMttrHours(findings: any[]): number {
   const verified = findings.filter((f: any) => [...FINDING_VERIFIED].includes(f.status));
   if (!verified.length) return 0;
@@ -203,13 +240,23 @@ const REPORT_CAP_MAX = 5000;
  * actually did rely on that default (the compliance snapshotter) is now the
  * thing being fixed. Every call site is an explicit decision.
  */
-async function computeSummaryData(period: string = '30d', limitRaw: unknown, scope: TenantScope) {
+/**
+ * P2 Task 14: the WINDOW is an argument, not a guess made inside. This used to
+ * recompute `days` from the raw period string here and never use the result,
+ * which is why every period returned the same all-time numbers under a
+ * different label. Callers resolve the window once (`resolveReportPeriod`) and
+ * hand the same object to the metrics, the response and any persisted row.
+ */
+async function computeSummaryData(window: PeriodWindow, limitRaw: unknown, scope: TenantScope) {
   const tenantId = scope.kind === 'tenant' ? scope.tenantId : null;
   const scopedOut = scope.kind === 'unresolved';
+  // ONE tenant predicate for every read below (it was spelled out four times,
+  // and a fourth spelling is a fourth chance to serve the platform's data to a
+  // tenant). `platform` is the only scope with no predicate — an explicit
+  // SuperAdmin decision, not the residue of a failed lookup.
+  const tenantWhere: any = tenantId ? { tenantId } : {};
   const parsedCap = parseInt(String(limitRaw ?? ''), 10);
   const cap = Number.isFinite(parsedCap) ? Math.min(Math.max(parsedCap, 1), REPORT_CAP_MAX) : REPORT_CAP_DEFAULT;
-  const days = period === '7d' ? 7 : period === '90d' ? 90 : 30;
-  const cutoff = new Date(Date.now() - days * 86400000);
   const { isDbAvailable, prisma } = await import('../../lib/prisma.js');
   const { parseJsonField } = await import('../../lib/db.js');
   const dbOk = await isDbAvailable();
@@ -231,7 +278,7 @@ async function computeSummaryData(period: string = '30d', limitRaw: unknown, sco
       // it), so tenant-B operators received fleet-wide findings/devices/tasks
       // and cross-tenant counts. `platform` is the only scope with no predicate
       // — and it is a stated decision, not the residue of a failed lookup.
-      const tWhere: any = tenantId ? { tenantId } : {};
+      const tWhere: any = tenantWhere;
       // Audit rows are stamped literal 't_default' by appendAudit (see
       // auditScope in modules/audit/routes.ts): map legacy platform rows into
       // the default tenant's scope or auditEvents would be empty for everyone.
@@ -312,11 +359,45 @@ async function computeSummaryData(period: string = '30d', limitRaw: unknown, sco
   // Same thresholds as the client buckets (r>=90/70/40) and the summary
   // critical/overdue definitions; memory fallback counts its own store.
   const FLEET_CLOSED: string[] = [...FINDING_SETTLED];
+
+  // P2 Task 14 — the FLOWS. This is the whole point of the period contract:
+  // the four numbers below are the only ones a period is allowed to move, and
+  // they are counted with `count()` + the contract's own half-open predicate so
+  // they stay exact however hard `?limit` caps the loaded slice. A count that
+  // could not be read is `null` (UNKNOWN), never 0 — a failure that reads as a
+  // quiet window is the same lie as a failure that reads as a zero fleet.
+  const range = windowPredicate(window);
+  const inWindow = range.gte ? { gte: range.gte, lt: range.lt } : { lt: range.lt };
+  let introduced: number | null = null;
+  let active: number | null = null;
+  let fixedInWindow: number | null = null;
+  let createdInWindow: number | null = null;
+  if (dbOk && !scopedOut) {
+    try {
+      [introduced, active, fixedInWindow, createdInWindow] = await Promise.all([
+        prisma.finding.count({ where: { ...tenantWhere, firstSeen: inWindow } }),
+        prisma.finding.count({ where: { ...tenantWhere, lastSeen: inWindow } }),
+        prisma.finding.count({ where: { ...tenantWhere, lastSeen: inWindow, status: { in: [...FINDING_VERIFIED] } } }),
+        prisma.remediationTask.count({ where: { ...tenantWhere, createdAt: inWindow } }),
+      ]);
+    } catch (e) {
+      console.warn('[report/summary] window counts failed', String(e).slice(0, 120));
+    }
+  } else if (!scopedOut) {
+    // The in-memory population is whole, so the pure seam answers it directly
+    // with the same window object — no second implementation of the rule.
+    const projected = projectSummary(window.period, findings, { tasks, nowMs: Date.parse(window.to) });
+    introduced = projected.findings.introduced;
+    active = projected.findings.active;
+    fixedInWindow = projected.findings.fixedInWindow;
+    createdInWindow = projected.remediation.createdInWindow;
+  }
+
   let fleet: any = null;
   if (dbOk && !scopedOut) {
     try {
       const now = new Date();
-      const tWhere: any = tenantId ? { tenantId } : {};
+      const tWhere: any = tenantWhere;
       const [fTotal, fKev, fCrit, fHigh, fMed, fLow, fOverdue, nextKev] = await Promise.all([
         prisma.finding.count({ where: tWhere }),
         prisma.finding.count({ where: { ...tWhere, vulnerability: { kev: true } } }),
@@ -375,7 +456,7 @@ async function computeSummaryData(period: string = '30d', limitRaw: unknown, sco
   // field untouched and add an explicit `totalCapped` flag plus the uncapped
   // population (`totalUncapped`) wherever the cap applies.
   if (findingsUncapped === null) findingsUncapped = fleet?.total ?? totalFindings;
-  const uncappedWhere: any = tenantId ? { tenantId } : {};
+  const uncappedWhere: any = tenantWhere;
   if (devicesUncapped === null) {
     if (dbOk) {
       try { devicesUncapped = await prisma.device.count({ where: uncappedWhere }); } catch { devicesUncapped = devices.length; }
@@ -491,12 +572,16 @@ async function computeSummaryData(period: string = '30d', limitRaw: unknown, sco
     tasks,
     auditEvents,
     source,
+    // The window the numbers below were projected onto, echoed so the console
+    // can label the response with what the SERVER decided rather than with
+    // what it asked for.
+    window,
     metrics: {
       riskScore: avgRisk,
       trend,
       burndown,
       devices: { total: deviceCount, online, offline, coverage, totalCapped: (devicesUncapped as number) > deviceCount, totalUncapped: devicesUncapped },
-      findings: { total: totalFindings, critical, kev: kevCount, overdue: overdueCount, fixed7d, criticalOpen, criticalFixed, reappeared, nonConformes, fleet, totalCapped: (findingsUncapped as number) > totalFindings, totalUncapped: findingsUncapped },
+      findings: { total: totalFindings, critical, kev: kevCount, overdue: overdueCount, fixed7d, criticalOpen, criticalFixed, reappeared, nonConformes, fleet, totalCapped: (findingsUncapped as number) > totalFindings, totalUncapped: findingsUncapped, introduced, active, fixedInWindow },
       remediation: {
         pendingApproval,
         scheduled,
@@ -512,6 +597,7 @@ async function computeSummaryData(period: string = '30d', limitRaw: unknown, sco
         autoRate,
         validationRate: validationRateAlt,
         validationRateRaw: validationRate,
+        createdInWindow,
       },
       compliance: {
         cisScore,
@@ -575,7 +661,7 @@ const ROLLUP_SCOPE: TenantScope = { kind: 'platform', tenantId: null, reason: 's
 const SNAPSHOT_MAX_TENANTS = 200;
 
 export async function persistComplianceSnapshot(
-  period: string = '30d',
+  period: ReportPeriod = DEFAULT_REPORT_PERIOD,
   scope: TenantScope = ROLLUP_SCOPE,
 ): Promise<ComplianceSnapshotOutcome> {
   let db: typeof import('../../lib/prisma.js');
@@ -613,10 +699,14 @@ export async function persistComplianceSnapshot(
 
   const reports: any[] = [];
   const failures: string[] = [];
+  // One window for the whole fan-out, so every row in this run describes the
+  // same instant — a per-tenant `Date.now()` would give each row its own
+  // boundaries and the history would no longer be comparable row to row.
+  const window = periodWindow(period);
   for (const target of targets) {
     try {
       // Computed WITH the same tenant predicate the row is stamped with.
-      const { metrics } = await computeSummaryData(period, undefined, target);
+      const { metrics } = await computeSummaryData(window, undefined, target);
       reports.push(await db.prisma.complianceReport.create({
         data: {
           tenantId: target.tenantId,
@@ -625,8 +715,11 @@ export async function persistComplianceSnapshot(
           slaCompliance: metrics.compliance.slaCompliance,
           totalDevices: metrics.devices.total,
           totalFindings: metrics.findings.fleet?.total ?? metrics.findings.total,
-          fixedCount: metrics.findings.fixed7d || metrics.findings.criticalFixed || 0,
-          generatedAt: new Date(),
+          // The period's own fix count. This was `fixed7d` — a hardcoded
+          // 7-day number written under a 30d or 90d label, so a 30-day row and
+          // a 7-day row of one fleet could hold the same figure.
+          fixedCount: metrics.findings.fixedInWindow ?? metrics.findings.criticalFixed ?? 0,
+          generatedAt: new Date(window.to),
         } as any,
       }));
     } catch (e) {
@@ -658,13 +751,17 @@ if (process.env.NODE_ENV !== 'test') {
 }
 
 reportRouter.get('/summary', asyncHandler(async (req, res) => {
-  const period = (req.query.period as string) || '30d';
+  // P2 Task 14: the period is resolved, not coerced, and it is resolved BEFORE
+  // anything is computed so a refused period never costs a query.
+  const requested = resolveReportPeriod(req.query.period);
+  if (!requested.ok) return invalidPeriodResponse(requested, res);
+  const { period, window } = requested;
   // P1 Task 5: typed scope, resolved before the aggregate. A caller whose
   // tenant cannot be identified used to receive the platform's KPIs.
   const scope = await resolveTenantScope(req, { allowPlatform: true });
   if (scope.kind === 'unresolved') return unresolvedScopeResponse(scope, res);
   try {
-    const { metrics, source } = await computeSummaryData(period, req.query.limit, scope);
+    const { metrics, source } = await computeSummaryData(window, req.query.limit, scope);
     // Burndown for frontend RiskBurndown
     return res.json({
       riskScore: metrics.riskScore,
@@ -682,27 +779,34 @@ reportRouter.get('/summary', asyncHandler(async (req, res) => {
       mttrHours: metrics.mttrHours,
       source,
       period,
-      generatedAt: new Date().toISOString(),
+      // The server's own statement of what it computed: period, length, both
+      // boundary instants, the bound rule, the timezone, and the label the
+      // console prints. `generatedAt` IS `window.to`, so a caller can prove the
+      // window ends where the response says it does.
+      window,
+      generatedAt: window.to,
     });
   } catch (e) {
+    // P2 Task 14: this used to answer 200 with `slaCompliance: 100`,
+    // `conformite: 50` and every count 0 — a fabricated clean fleet, carrying
+    // the selected period on its face, for a computation that had failed. A
+    // failed aggregation is UNKNOWN; it is answered as such.
     console.warn('[report/summary] failed', String(e).slice(0,120));
-    res.json({
-      riskScore: 0,
-      trend: [],
-      burndown: computeBurndown([]),
-      devices: { total: 0, online: 0, offline: 0, coverage: 0, totalCapped: false, totalUncapped: 0 },
-      findings: { total: 0, critical: 0, kev: 0, overdue: 0, fixed7d: 0, criticalOpen: 0, criticalFixed: 0, reappeared: 0, nonConformes: 0, totalCapped: false, totalUncapped: 0 },
-      remediation: { pendingApproval: 0, scheduled: 0, dispatched: 0, success: 0, failed: 0, total: 0, totalCapped: false, totalUncapped: 0, mttrHours: 0, detectionToCorrectionHours: 0, playbookSuccessRate: 0, autoRate: 0, validationRate: 0 },
-      compliance: { cisScore: 0, slaCompliance: 100, conformite: 50, nonConformes: 0 },
-      distribution: { os: { Windows: 0, Linux: 0, other: 0 }, criticality: { '1':0,'2':0,'3':0,'4':0 } },
-      osSeverityMatrix: computeOsSeverityMatrix([]),
-      source: 'error',
+    res.status(503).json({
+      error: 'The report summary could not be computed',
+      code: 'REPORT_COMPUTATION_UNAVAILABLE',
+      reason: String(e).slice(0, 200),
+      period,
+      window,
     });
   }
 }));
 
 reportRouter.get('/compliance', asyncHandler(async (req, res) => {
-  const period = (req.query.period as string) || '30d';
+  // P2 Task 14: resolved, not coerced (see /summary).
+  const requested = resolveReportPeriod(req.query.period);
+  if (!requested.ok) return invalidPeriodResponse(requested, res);
+  const { period, window } = requested;
   // P1 Task 5: same typed gate as /summary.
   const scope = await resolveTenantScope(req, { allowPlatform: true });
   if (scope.kind === 'unresolved') return unresolvedScopeResponse(scope, res);
@@ -710,7 +814,7 @@ reportRouter.get('/compliance', asyncHandler(async (req, res) => {
     const { isDbAvailable, prisma } = await import('../../lib/prisma.js');
     const { parseJsonField } = await import('../../lib/db.js');
     const dbOk = await isDbAvailable();
-    const { metrics, source } = await computeSummaryData(period, req.query.limit, scope);
+    const { metrics, source } = await computeSummaryData(window, req.query.limit, scope);
     let reports: any[] = [];
     let reportsWithHash: any[] = [];
     if (dbOk) {
@@ -739,14 +843,19 @@ reportRouter.get('/compliance', asyncHandler(async (req, res) => {
       const synth = {
         id: 'live-' + period,
         period,
+        // P2 Task 14: this row stands in for a persisted snapshot, so it
+        // carries the window it was computed over. A period chip with no
+        // window is the FE-022 label: it claims a period the numbers were not
+        // projected onto.
+        window,
         tenantId: scope.kind === 'tenant' ? scope.tenantId : null,
         scope: scope.kind === 'tenant' ? 'tenant' : 'platform',
         cisScore: metrics.compliance.cisScore,
         slaCompliance: metrics.compliance.slaCompliance,
         totalDevices: metrics.devices.total,
         totalFindings: metrics.findings.total,
-        fixedCount: metrics.findings.fixed7d,
-        generatedAt: new Date().toISOString(),
+        fixedCount: metrics.findings.fixedInWindow,
+        generatedAt: window.to,
         hash: crypto.createHash('sha256').update(JSON.stringify(metrics)).digest('hex').slice(0,16),
         live: true,
       };
@@ -754,12 +863,14 @@ reportRouter.get('/compliance', asyncHandler(async (req, res) => {
     }
     return res.json({
       period,
-      generatedAt: new Date().toISOString(),
+      window,
+      generatedAt: window.to,
       cis: { score: metrics.compliance.cisScore, benchmarks: [{ id: 'CIS-Win10-L1', passed: Math.round(52* metrics.compliance.cisScore/100), total: 52 }, { id: 'CIS-Ubuntu-L1', passed: Math.round(45* metrics.compliance.cisScore/100), total: 45 }] },
       sla: { compliance: metrics.compliance.slaCompliance, overdue: metrics.findings.overdue, onTrack: metrics.findings.total - metrics.findings.overdue, nonConformes: metrics.compliance.nonConformes },
       devices: metrics.devices.total,
       findings: metrics.findings.total,
-      fixed: metrics.findings.fixed7d,
+      // The period's own fix count, not the hardcoded 7-day one.
+      fixed: metrics.findings.fixedInWindow,
       reports: reportsWithHash,
       distribution: metrics.distribution,
       burndown: metrics.burndown,
@@ -767,16 +878,17 @@ reportRouter.get('/compliance', asyncHandler(async (req, res) => {
       source,
     });
   } catch (e) {
+    // P2 Task 14: a failed aggregation is UNKNOWN. This used to answer 200
+    // with `sla.compliance: 100` and zero reports, captioned with the selected
+    // period — a fabricated clean compliance record for a computation that had
+    // failed, and indistinguishable from a tenant that really has no history.
     console.warn('[report/compliance] failed', String(e).slice(0,120));
-    res.json({
-      period, generatedAt: new Date().toISOString(),
-      cis: { score: 0, benchmarks: [{ id: 'CIS-Win10-L1', passed: 0, total: 52 }, { id: 'CIS-Ubuntu-L1', passed: 0, total: 45 }] },
-      sla: { compliance: 100, overdue: [], onTrack: 0, nonConformes: 0 },
-      devices: 0, findings: 0, fixed: 0,
-      reports: [],
-      distribution: { os: { Windows:0, Linux:0, other:0 }, criticality:{'1':0,'2':0,'3':0,'4':0} },
-      evidenceBundleUrl: '/api/v1/reports/evidence/bundle.zip',
-      source: 'error',
+    res.status(503).json({
+      error: 'The compliance report could not be computed',
+      code: 'REPORT_COMPUTATION_UNAVAILABLE',
+      reason: String(e).slice(0, 200),
+      period,
+      window,
     });
   }
 }));
@@ -819,12 +931,15 @@ reportRouter.get('/export/csv', requireRole('SuperAdmin', 'TenantAdmin', 'Analys
 }));
 
 reportRouter.get('/trends', asyncHandler(async (req, res) => {
-  const period = (req.query.period as string) || '30d';
+  // P2 Task 14: resolved, not coerced (see /summary).
+  const requested = resolveReportPeriod(req.query.period);
+  if (!requested.ok) return invalidPeriodResponse(requested, res);
+  const { period, window } = requested;
   // P1 Task 5: same typed gate as /summary.
   const scope = await resolveTenantScope(req, { allowPlatform: true });
   if (scope.kind === 'unresolved') return unresolvedScopeResponse(scope, res);
   try {
-    const { metrics, source } = await computeSummaryData(period, req.query.limit, scope);
+    const { metrics, source } = await computeSummaryData(window, req.query.limit, scope);
     const burndown = metrics.burndown;
     const weeks = burndown.map(b => b.week);
     const risk = burndown.map(b => b.riskAvg);
@@ -837,12 +952,20 @@ reportRouter.get('/trends', asyncHandler(async (req, res) => {
       remediated,
       burndown,
       period,
+      window,
       source,
       empty: metrics.findings.total === 0,
     });
   } catch (e) {
+    // P2 Task 14: unknown, not `empty: true` for a computation that failed.
     console.warn('[report/trends] failed', String(e).slice(0,120));
-    res.json({ weeks: [], risk: [], findings: [], remediated: [], burndown: computeBurndown([]), source: 'error', empty: true });
+    res.status(503).json({
+      error: 'The trend series could not be computed',
+      code: 'REPORT_COMPUTATION_UNAVAILABLE',
+      reason: String(e).slice(0, 200),
+      period,
+      window,
+    });
   }
 }));
 
@@ -993,7 +1116,13 @@ reportRouter.get('/evidence/bundle.zip', asyncHandler(async (req, res, next) => 
 // Persist a compliance snapshot. Tenant-keyed (P1 Task 14): the row is written
 // for a RESOLVED tenant and its metrics are computed with that same predicate.
 reportRouter.post('/compliance/persist', asyncHandler(async (req, res) => {
-  const period = (req.body?.period as string) || (req.query.period as string) || '30d';
+  // P2 Task 14: the period is validated BEFORE the row exists. This used to
+  // persist whatever the caller spelled — `{"period":"banana"}` wrote a
+  // compliance row labelled "banana" holding 30-day metrics, and that row then
+  // sat in the tenant's own history table.
+  const requested = resolveReportPeriod(req.body?.period ?? req.query.period);
+  if (!requested.ok) return invalidPeriodResponse(requested, res);
+  const { period } = requested;
   // Resolved BEFORE anything is computed or stored. `allowPlatform` keeps the
   // SuperAdmin explicit all-tenant view — which fans out into one report per
   // tenant rather than merging every fleet into one row that belongs to
@@ -1028,7 +1157,12 @@ reportRouter.post('/compliance/persist', asyncHandler(async (req, res) => {
 // (computeSummaryData), enriched sections: severity/status breakdown, KEV
 // table, remediation pipeline, burndown, audit sample, attestation.
 reportRouter.get('/compliance/pdf', asyncHandler(async (req, res) => {
-  const period = (req.query.period as string) || '30d';
+  // P2 Task 14: resolved, not coerced (see /summary). The document is stamped
+  // with this period on its cover, so an unvalidated one would print a period
+  // the metrics inside it were never projected onto.
+  const requested = resolveReportPeriod(req.query.period);
+  if (!requested.ok) return invalidPeriodResponse(requested, res);
+  const { period, window } = requested;
   // P1 Task 5: same typed gate — the PDF carries the KEV table, hostnames and
   // an audit sample, so it is the richest export in the module.
   const scope = await resolveTenantScope(req, { allowPlatform: true });
@@ -1037,7 +1171,7 @@ reportRouter.get('/compliance/pdf', asyncHandler(async (req, res) => {
     const { isDbAvailable, prisma } = await import('../../lib/prisma.js');
     const { parseJsonField } = await import('../../lib/db.js');
     const dbOk = await isDbAvailable();
-    const { metrics, source, findings: allFindings } = await computeSummaryData(period, req.query.limit, scope);
+    const { metrics, source, findings: allFindings } = await computeSummaryData(window, req.query.limit, scope);
     const findings: any[] = (allFindings as any[]) || [];
 
     // severity bands + status counts + KEV rows come from the same findings
@@ -1102,8 +1236,9 @@ reportRouter.get('/compliance/pdf', asyncHandler(async (req, res) => {
       slaCompliance: metrics.compliance.slaCompliance,
       totalDevices: metrics.devices.total,
       totalFindings: metrics.findings.total,
-      fixedCount: metrics.findings.fixed7d,
-      generatedAt: new Date().toISOString(),
+      // The period's own fix count, matching the period printed on the cover.
+      fixedCount: metrics.findings.fixedInWindow,
+      generatedAt: window.to,
       findings: topFindings,
       auditSample,
       mttrHours: metrics.remediation.mttrHours,
