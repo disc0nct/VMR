@@ -120,7 +120,8 @@ scanRouter.post('/trigger', asyncHandler(async (req, res) => {
         await a.appendAudit({ action: 'scan.requested', targetType: 'scan', targetId: scan.id, actorId: (req as any).user?.id ?? null, afterJson: { deviceId: did, full: !!full } });
       } catch {}
       // Targeted rescan: push run_scan so agent re-collects collectInventory then doInventory posting full payload (server correlates and returns diff)
-      // (Task 6 Phase A: NATS-first via publishCommand, local fallback byte-identical)
+      // (P2 Task 22: publishCommand is local-first with an additive NATS fan-out;
+      // `delivered` is the long-poll hand-off, never the transport's opinion.)
       try {
         const { publishCommand } = await import('../../worker/command-bus.js');
         // AG-001: run_scan is a signed mutating command like every other - there
@@ -140,10 +141,19 @@ scanRouter.post('/trigger', asyncHandler(async (req, res) => {
           dryRun: false,
           params: { full: !!full },
         });
-        const { delivered } = await publishCommand(did, [issued.envelope]);
+        const published = await publishCommand(did, [issued.envelope]);
         // Delivered via long-poll: mark running NOW, else the next heartbeat's
         // collectCommands re-delivers the same scan (duplicate command storm).
-        if (delivered) {
+        //
+        // P2 Task 22: this gate is only sound because `delivered` now means a
+        // local long-poll waiter actually took the command. It used to be
+        // satisfiable by a NATS buffer write, and the consequences here are
+        // durable, not cosmetic: `running` suppresses the `requested`
+        // re-delivery in collectCommands for 30 minutes, and `scan.delivered`
+        // is a hashed audit row. So a false positive here does not merely log a
+        // wrong word - it suppresses the recovery path that would have run the
+        // scan, for half an hour, with the audit trail asserting it was sent.
+        if (published.delivered) {
           await prisma.scan.update({ where: { id: scan.id }, data: { status: 'running' } });
           try {
             const a: any = await import('../audit/routes.js');
