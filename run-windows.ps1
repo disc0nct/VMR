@@ -395,7 +395,16 @@ if ($Production) {
 }
 Write-Host "Backend:  http://localhost:3001/health"
 Write-Host "Frontend: http://localhost:3000"
-Write-Host "Login:    admin@vmr.local / Admin123!  (analyst/operator/auditor/viewer)"
+# P1 Task 34: a production seed no longer mints a published password — it prints
+# a unique one per account, once, in the seed output above. Printing
+# "Admin123!" here in a production boot would be both wrong and an advertisement.
+if ($Production) {
+  Write-Host "Login:    admin@vmr.local / <the one-time password printed by the seed above>" -ForegroundColor Green
+  Write-Host "          change it at first login; the seed is create-only and never resets it" -ForegroundColor Green
+} else {
+  Write-Host "Login:    admin@vmr.local / Admin123!  (analyst/operator/auditor/viewer)" -ForegroundColor Yellow
+  Write-Host "          DEVELOPMENT logins only - not a production security boundary" -ForegroundColor Yellow
+}
 Write-Host ""
 # Production boot is fast (node dist/main.js ~2-6s); poll anyway for determinism.
 Write-Host "Waiting for backend to be ready..." -ForegroundColor Gray
