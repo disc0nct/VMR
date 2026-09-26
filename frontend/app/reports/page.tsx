@@ -7,9 +7,47 @@ import { Download, FileText, RotateCcw, ShieldCheck } from "lucide-react";
 import { Alert, Button as HeroButton, ButtonGroup, Chip, Link, Table } from "@heroui/react";
 import type { SortDescriptor } from "@heroui/react";
 import { AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer, PieChart, Pie, Cell, BarChart, Bar, Legend } from "recharts";
-import { fetchApi, fetchRaw } from "../../components/api";
+import { fetchApi, fetchRaw, requireArrayField } from "../../components/api";
 import { bundleZipRequest, canExportFindingsCsv, evidenceBundleFilename, findingsCsvFilename } from "../../lib/report-exports";
 import { useRole } from "../../components/rbac";
+
+/**
+ * P2 Task 14 / FE-022 — the report-period contract, client half.
+ *
+ * The SERVER owns the period. This page used to caption every card from its
+ * own `period` state, so it printed "Period 7d" over whatever the response
+ * happened to contain — including a response for a different window, and
+ * including no response at all. The contract
+ * (`docs/decisions/2026-09-25-report-period-contract.md`) says the label comes
+ * from the response's own `window` block, and the page may only name a period
+ * that block confirms.
+ */
+type PeriodWindow = {
+  period?: string;
+  days?: number | null;
+  from?: string | null;
+  to?: string;
+  bound?: string;
+  timezone?: string;
+  label?: string;
+};
+
+/** The window block of a response, or null when it carries none. */
+function windowOf(body: any): PeriodWindow | null {
+  const w = body?.window as PeriodWindow | undefined;
+  return w && typeof w === "object" && typeof w.period === "string" && typeof w.label === "string" ? w : null;
+}
+
+/** The period caption for ONE card, or the reason there is not one. */
+function periodCaption(answeredFor: string | null, requested: string, loaded: boolean): string {
+  if (!loaded) return `No period — this read failed, so nothing on it is scoped to a ${requested} window`;
+  if (answeredFor === null) return `Period unconfirmed — the response carried no window, so these numbers are not scoped to ${requested}`;
+  if (answeredFor !== requested) return `Period unconfirmed — asked for ${requested}, the server answered ${answeredFor}`;
+  return `Period ${answeredFor}`;
+}
+
+/** Whole-population exports take no `?period=`, so they are named for what they are. */
+const EXPORT_SCOPE = "all";
 
 
 // Persisted column widths (localStorage, per table). Loaded once at mount,
@@ -72,7 +110,7 @@ export default function ReportsPage() {
   const [bundleDevices, setBundleDevices] = useState<{ id: string; hostname: string }[]>([]);
   const [bundleDeviceId, setBundleDeviceId] = useState("");
   const [selWeek, setSelWeek] = useState<string | null>(null);
-  const [period, setPeriod] = useState<"7d" | "30d" | "90d">("30d");
+  const [period, setPeriod] = useState<"7d" | "30d" | "90d" | "all">("30d");
   const [summary, setSummary] = useState<any>(null);
   const [compliance, setCompliance] = useState<any>(null);
   const [trends, setTrends] = useState<any>(null);
@@ -101,16 +139,28 @@ export default function ReportsPage() {
 
   function loadAll() {
     setSummaryLoading(true);
-    fetchApi(`/reports/summary?period=${period}`).then(setSummary)
-      .catch(() => { /* summary stays null → error card + Retry below */ }).finally(() => setSummaryLoading(false));
-    // Same pattern as summary: on failure the state stays null and loading
-    // flips false → the card renders an error state, never an infinite skeleton.
+    // P2 Task 14: a 2xx whose body is not the contract is an ERROR, not an
+    // empty report. `burndown` is a list this route always sends, so a body
+    // without one is a broken/misrouted read — `d.burndown || []` turned that
+    // into an empty page, and the page then captioned it with a period.
+    fetchApi(`/reports/summary?period=${period}`)
+      .then((d: any) => { requireArrayField(d, "burndown", `/reports/summary?period=${period}`); setSummary(d); })
+      .catch(() => { setSummary(null); })
+      .finally(() => setSummaryLoading(false));
     setComplianceLoading(true);
-    fetchApi(`/reports/compliance?period=${period}`).then(setCompliance)
-      .catch(() => { /* compliance stays null → error card + Retry below */ }).finally(() => setComplianceLoading(false));
+    // Same pattern as summary: on failure the state stays null and loading
+    // flips false → the card renders an error state, never an infinite
+    // skeleton. `reports` is the list the compliance table renders, so its
+    // absence is a failed read and NOT "this tenant has no history".
+    fetchApi(`/reports/compliance?period=${period}`)
+      .then((d: any) => { requireArrayField(d, "reports", `/reports/compliance?period=${period}`); setCompliance(d); })
+      .catch(() => { setCompliance(null); })
+      .finally(() => setComplianceLoading(false));
     setTrendsLoading(true);
-    fetchApi(`/reports/trends?period=${period}`).then(setTrends)
-      .catch(() => { /* trends stays null → error card + Retry below */ }).finally(() => setTrendsLoading(false));
+    fetchApi(`/reports/trends?period=${period}`)
+      .then((d: any) => { requireArrayField(d, "burndown", `/reports/trends?period=${period}`); setTrends(d); })
+      .catch(() => { setTrends(null); })
+      .finally(() => setTrendsLoading(false));
   }
 
   useEffect(loadAll, [period]);
@@ -151,7 +201,10 @@ export default function ReportsPage() {
       const url = URL.createObjectURL(new Blob([blob], { type: "text/csv" }));
       const a = document.createElement("a");
       a.href = url;
-      a.download = findingsCsvFilename(period);
+      // `GET /reports/export/csv` takes no `?period=` — it is every finding
+      // the caller may see. The filename used to carry the selected period
+      // anyway, so a 7d operator received `…-7d.csv` holding all-time rows.
+      a.download = findingsCsvFilename(EXPORT_SCOPE);
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -166,7 +219,10 @@ export default function ReportsPage() {
     setPdfError("");
     setPdf(null);
     try {
-      const j = await fetchApi(`/reports/compliance/pdf`);
+      // P2 Task 14: the PDF is stamped with its period on the cover, and the
+      // server defaults an unstated period to 30d. Asking for it with no
+      // period handed a 90d operator a document labelled 30d.
+      const j = await fetchApi(`/reports/compliance/pdf?period=${period}`);
       setPdf(j);
     } catch (e: any) {
       setPdfError(e?.status ? `PDF generation failed (${e.status})${e.message ? `: ${String(e.message).slice(0, 100)}` : ""}` : "PDF generation failed — cannot reach API");
@@ -211,7 +267,9 @@ export default function ReportsPage() {
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = evidenceBundleFilename(period, bundleDeviceId);
+      // The bundle is one device's whole evidence tree, so its scope is the
+      // device — not the report period.
+      a.download = evidenceBundleFilename(EXPORT_SCOPE, bundleDeviceId);
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -228,6 +286,22 @@ export default function ReportsPage() {
   }
 
   const burndownData = trends?.burndown || summary?.burndown || compliance?.burndown || [];
+  // P2 Task 14: the caption and the window both come from the response, and
+  // each card is captioned from the read IT is built from — a card that failed
+  // to load has no period to claim, whatever its neighbours managed to read.
+  const summaryWindow = windowOf(summary);
+  const complianceWindow = windowOf(compliance);
+  const kpiCaption = periodCaption(summaryWindow?.period ?? null, period, summary != null);
+  const complianceCaption = periodCaption(complianceWindow?.period ?? null, period, compliance != null);
+  // Flows are the numbers the period is allowed to move; a `null` there is the
+  // server saying it could not count them, and it renders as "—", not as 0.
+  const flow = {
+    introduced: summary?.findings?.introduced,
+    active: summary?.findings?.active,
+    fixed: summary?.findings?.fixedInWindow,
+    tasks: summary?.remediation?.createdInWindow,
+  };
+  const flowReadable = flow.introduced != null || flow.active != null || flow.fixed != null || flow.tasks != null;
   const osData = summary?.distribution?.os ? [
     { name: "Windows", value: summary.distribution.os.Windows || 0 },
     { name: "Linux", value: summary.distribution.os.Linux || 0 },
@@ -303,8 +377,8 @@ export default function ReportsPage() {
       <PageHeader title="Reports & Compliance" subtitle="Executive summaries, CIS benchmarks, SLA compliance, exports" />
       <Content>
         {/* 10 KPIs §10 */}
-        <Card title="KPIs — 10 compliance metrics" subtitle={`Period ${period} • source: ${summary?.source || "—"}`}
-          actions={<ButtonGroup className="mono text-xs"><HeroButton variant={period==="7d" ? "primary" : "outline"} size="sm" onPress={() => setPeriod("7d")}>7d</HeroButton><HeroButton variant={period==="30d" ? "primary" : "outline"} size="sm" onPress={() => setPeriod("30d")}>30d</HeroButton><HeroButton variant={period==="90d" ? "primary" : "outline"} size="sm" onPress={() => setPeriod("90d")}>90d</HeroButton></ButtonGroup>}>
+        <Card title="KPIs — 10 compliance metrics" subtitle={`${kpiCaption}${summaryWindow && summaryWindow.period === period ? ` • window ${summaryWindow.label}` : ""} • source: ${summary?.source || "—"}`}
+          actions={<ButtonGroup className="mono text-xs"><HeroButton variant={period==="7d" ? "primary" : "outline"} size="sm" onPress={() => setPeriod("7d")}>7d</HeroButton><HeroButton variant={period==="30d" ? "primary" : "outline"} size="sm" onPress={() => setPeriod("30d")}>30d</HeroButton><HeroButton variant={period==="90d" ? "primary" : "outline"} size="sm" onPress={() => setPeriod("90d")}>90d</HeroButton><HeroButton variant={period==="all" ? "primary" : "outline"} size="sm" onPress={() => setPeriod("all")}>All</HeroButton></ButtonGroup>}>
           {summary ? (
             <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
               {kpiCards.map(([label, value, cls]) => (
@@ -316,11 +390,18 @@ export default function ReportsPage() {
             </div>
           ) : summaryLoading ? <Skeleton className="h-24" />
           : <EmptyState title="Could not load report summary" description="The summary request failed — KPIs are unavailable, not zero." action={<Button variant="primary" onClick={loadAll}><RotateCcw size={14} className="shrink-0" />Retry</Button>} />}
+          {flowReadable && (
+            <div className="mt-3 mono text-2xs text-text-muted">
+              In the selected window: {kpi(flow.introduced)} introduced • {kpi(flow.active)} active • {kpi(flow.fixed)} fixed • {kpi(flow.tasks)} tasks created
+              {/* The stocks above are period-invariant by contract: a shorter window must never read as a smaller fleet. */}
+              <span className="block text-text-muted">The 10 KPIs above are all-time counts, as of the window&apos;s upper bound — not period totals.</span>
+            </div>
+          )}
           {summary && <div className="mt-3 mono text-2xs text-text-muted">Risk {summary.riskScore} • SLA {summary?.compliance?.slaCompliance ?? "—"}% • CIS {summary?.compliance?.cisScore ?? "—"} • {devicesLabel} hosts • {findingsLabel} findings{findingsCapped ? " (capped sample — matrix sums to the capped slice)" : ""} • MTTR {summary?.remediation?.mttrHours ?? "—"}h • auto {summary?.remediation?.autoRate ?? "—"}% • playbooks {summary?.remediation?.playbookSuccessRate ?? "—"}% • reappeared {summary?.findings?.reappeared ?? 0}</div>}
         </Card>
 
         {/* Burndown full-width */}
-        <Card title="Risk Burndown — 4 weeks" subtitle={`Burndown [{week, open, closed, riskAvg}] • period ${period} • full-width`}>
+        <Card title="Risk Burndown — 4 weeks" subtitle="Burndown [week, open, closed, riskAvg] • its own fixed 4-week window (not the selected period) • full-width">
           {burndownData.length ? (
             <div className="h-[220px] mt-2">
               <ResponsiveContainer width="100%" height="100%">
@@ -447,7 +528,11 @@ export default function ReportsPage() {
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
           <div className="lg:col-span-2 space-y-4">
             {/* Compliance table per-report hash */}
-            <Card title="Compliance — reports" subtitle={`Period ${period} • ${compliance?.reports?.length || 0} reports • hash per-report`}>
+            {/* The count is only stated when the read produced a list. On a
+                failed read the old caption read "Period 30d • 0 reports",
+                which is the FE-014/FE-023 lie in a new place: a window of
+                zero presented as a population of zero. */}
+            <Card title="Compliance — reports" subtitle={compliance ? `${complianceCaption} • ${complianceRows.length} reports • hash per-report` : `${complianceCaption} • report count unavailable`}>
               {compliance ? (
                 <div className="overflow-auto">
                   <Table>
@@ -580,6 +665,7 @@ export default function ReportsPage() {
                 <div className="mt-3"><Alert status="success"><Alert.Indicator /><Alert.Content><Alert.Description className="text-xs mono flex items-center justify-between gap-2"><span>{pdf.filename} — sha256 {pdf.hash}</span><span className="flex items-center gap-3"><CopyButton text={pdf.hash || ""} label="Copy hash" /><Link href={`data:application/pdf;base64,${pdf.pdf}`} download={pdf.filename} className="underline hover:no-underline font-medium">Download</Link></span></Alert.Description></Alert.Content></Alert></div>
               )}
               <div className="mt-3 mono text-2xs text-text-muted">Bundle verify downloads <code>bundle.zip</code> and shows <code>sha256(bundle)</code> inline — hash from header <code>X-Bundle-SHA256</code> or client <code>crypto.subtle.digest</code>.</div>
+              <div className="mt-1 mono text-2xs text-text-muted">The CSV and the evidence bundle are all-time exports — neither route takes a period, so the period filter does not apply to them and their filenames say <code>all</code>.</div>
             </Card>
           </div>
 
