@@ -3514,9 +3514,16 @@ remediationRouter.post('/:id/verify', async (req, res) => {
   // ComplianceReport persistence on each verify (Task 8 F11 §22) + nightly cron in report/routes.ts
   try {
     const { persistComplianceSnapshot } = await import('../report/routes.js');
+    // P1 Task 14 made this scope-AWARE, and the default stayed ROLLUP_SCOPE for
+    // the scheduled platform-wide run. Calling it with no scope from a verify
+    // therefore fanned out ONE report per tenant on EVERY remediation verify:
+    // harmless at N=1 on single-tenant on-prem, but 50 tenants x 5 rollup
+    // queries per verify on a real install. A verify belongs to exactly one
+    // tenant - the task's own - so say so.
+    const snapshotScope = { kind: 'tenant' as const, tenantId: task.tenantId, reason: 'remediation verify' };
     // Persist 30d snapshot on every verify (best-effort, no await blocking response if DB down)
-    persistComplianceSnapshot('30d').catch(()=>{});
-    if (verified) persistComplianceSnapshot('7d').catch(()=>{});
+    persistComplianceSnapshot('30d', snapshotScope).catch(()=>{});
+    if (verified) persistComplianceSnapshot('7d', snapshotScope).catch(()=>{});
   } catch {}
   // Return both task and finding for test expectations (finding.status===verified_fixed)
   const updatedFinding = findingRecord ? { ...findingRecord, status: verified ? 'verified_fixed' : findingRecord.status } : null;
