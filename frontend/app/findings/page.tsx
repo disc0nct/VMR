@@ -46,7 +46,7 @@ import { parseDate } from "@internationalized/date";
 import { ArrowUpCircle, Check, ChevronRight, EyeOff, FileText, LayoutGrid, Package, RotateCcw, Tag, Wrench, X } from "lucide-react";
 import { FaCheckCircle, FaExclamationTriangle, FaTimesCircle, FaHourglassHalf, FaQuestionCircle, FaShieldAlt, FaBan } from "react-icons/fa";
 import type { IconType } from "react-icons";
-import { fetchApi } from "../../components/api";
+import { fetchApi, requireArrayField } from "../../components/api";
 import { submitRemediationTask } from "../../components/remediation-actions";
 import { RemediateKbModal } from "../../components/remediate-kb-modal";
 import { deriveFindingPackage, pkgCell } from "../../lib/finding-package";
@@ -103,6 +103,26 @@ const STATUS_TAB_ICONS: Record<string, IconType> = {
   false_positive: FaExclamationTriangle,
   risk_accepted: FaShieldAlt,
 };
+
+/**
+ * The columns the findings TABLE can draw a sort on - and therefore the only
+ * `?sort=` values the URL parser honours.
+ *
+ * The SERVER whitelist is wider (`risk|sla|cve|status|firstSeen`) and
+ * `buildParams` still forwards all of it, so a hand-written link may legitimately
+ * ask for `firstSeen`. The console will not CLAIM an order it cannot show: a
+ * `?sort=` with no matching column would leave the footer announcing a sort with
+ * no header highlighted, which is the FE-022 shape wearing a label. So the URL is
+ * parsed against the four the header actually renders, and a request for any other
+ * key stays a plain default-order request.
+ */
+const SORTABLE_COLUMNS: readonly string[] = ["cve", "risk", "sla", "status"];
+
+/** Identity compare for two RAC sort descriptors (both may be undefined). */
+function sameSortDescriptor(a: SortDescriptor | undefined, b: SortDescriptor | undefined): boolean {
+  if (!a || !b) return a === b;
+  return a.column === b.column && a.direction === b.direction;
+}
 
 function pkgOf(f: any): string {
   // Canonical chain (mirror of backend/src/lib/finding-package.ts): software >
@@ -282,7 +302,23 @@ export default function FindingsPage() {
   }
   // True filtered count from the server (pre-pagination). Replaces the old
   // `findings.length` pager math, which was capped at the API's 500-row slice.
-  const [serverTotal, setServerTotal] = useState(0);
+  // `null` = UNKNOWN: the last read either failed or did not carry a `total`, so
+  // no count is being claimed. It is deliberately not 0 - a false zero is
+  // indistinguishable from a clean queue, and the previous filter's number
+  // printed beside the new filter's rows is the FE-022 shape in a number.
+  const [serverTotal, setServerTotal] = useState<number | null>(0);
+  // Internal page math needs a number; nothing PAINTS this one. It is only ever
+  // read when rows are on screen, which means a read succeeded and the count is
+  // known.
+  const knownTotal = serverTotal ?? 0;
+  // The SAME four numbers as `stats`, computed over the ACTIVE filters
+  // (`scopedStats` on GET /findings). Two KINDS, never mixed in one run of
+  // text: `stats` is a STOCK over every finding on record and does not move
+  // when a filter narrows the table; `scopedStats` is a FLOW and is the only
+  // one that may answer "how many of THESE". null = the server did not send it
+  // (an older backend), in which case the page says nothing rather than
+  // recomputing a number it cannot stand behind — see the header below.
+  const [scopedStats, setScopedStats] = useState<{ total: number; kevCount: number; critical: number; overdue: number } | null>(null);
   // True once the server has no more rows for the current filters — only
   // then is the collapsed-row total (and page count) exact.
   const [exhausted, setExhausted] = useState(false);
@@ -312,6 +348,9 @@ export default function FindingsPage() {
   // Server-side sorting (?sort=risk|sla|cve|status|firstSeen&dir=). Undefined
   // = the default KEV-first order. RAC cycles asc->desc->asc on repeat clicks;
   // the third click (arriving as ascending while descending is shown) clears.
+  // The order is part of the ROUTE's query set (buildParams sends it, the
+  // footer states it), so `applyParams` reads it back and resets it when the URL
+  // omits it - see SORTABLE_COLUMNS and the applySortFromUrl block.
   const [sortDescriptor, setSortDescriptor] = useState<SortDescriptor | undefined>(undefined);
   const [prevSort, setPrevSort] = useState<{ column: string; direction: string } | null>(null);
   function handleSortChange(d: SortDescriptor) {
@@ -445,7 +484,10 @@ export default function FindingsPage() {
   const ensurePage = useCallback(async (uiPage: number, reset: boolean, manual = false) => {
     const myReq = guard.claim();
     const alive = () => guard.alive(myReq);
-    if (reset || filterKeyRef.current !== filterKey) {
+    // A genuine RESULT-SET change (not a manual refresh, not a page click) is
+    // the case where what is on screen stops being an answer to the request.
+    const filterChanged = filterKeyRef.current !== filterKey;
+    if (reset || filterChanged) {
       filterKeyRef.current = filterKey;
       nextOffsetRef.current = 0;
       exhaustedRef.current = false;
@@ -454,6 +496,19 @@ export default function FindingsPage() {
       setExhausted(false);
       setTruncated(false);
       setKbHint(null);
+      // The scoped numbers describe the PREVIOUS filter set until the new
+      // response lands; clearing them stops the header from answering
+      // "how many of these" with the last filter's count.
+      setScopedStats(null);
+      if (filterChanged) {
+        // The rows on screen answer the PREVIOUS filter set. Keeping them makes
+        // the failure banner ("Refresh failed - showing cached rows") describe a
+        // queue that was never this request's answer - a control that changed
+        // the request and left the derived state lying. A manual refresh keeps
+        // its rows on purpose: there the cache IS the answer to this request.
+        setFindings([]);
+        setServerTotal(null);
+      }
     }
     if (!riskWindow.satisfiable) {
       // The risk floor sits above the severity ceiling: no row can match, and
@@ -462,7 +517,10 @@ export default function FindingsPage() {
       // Issue no request; the filter bar states the contradiction instead.
       findingsRef.current = [];
       setFindings([]);
+      // An unsatisfiable filter is a real zero, not an unknown: no row can match
+      // it, and the page says so in the filter bar.
       setServerTotal(0);
+      setScopedStats(null);
       setExhausted(true);
       setTruncated(false);
       setLoading(false);
@@ -481,9 +539,21 @@ export default function FindingsPage() {
       while (!exhaustedRef.current && fetches < FILL_FETCH_CAP &&
           covered() < uiPage * pageSize) {
         const params = buildParams(FILL_LIMIT, nextOffsetRef.current);
-        const j = await fetchApi(`/findings?${params.toString()}`);
+        const path = `/findings?${params.toString()}`;
+        const j = await fetchApi(path);
         if (!alive()) return; // superseded by a newer reset/page — drop it
-        const rows: any[] = j.findings || [];
+        // A MISSING `findings` list is a FAILED READ, not an empty queue. The
+        // old `j.findings || []` answered "No findings" — a clean, healthy
+        // fleet — for a body the transport never really delivered, which is the
+        // one thing an empty queue is not allowed to mean.
+        const rows: any[] = requireArrayField(j, "findings", path);
+        // `total` drives the pager AND the footer's "N findings" line. A missing
+        // one is UNKNOWN, not zero and not "the previous filter's value":
+        // leaving the old number in place printed one filter's count beside
+        // another filter's rows.
+        if (typeof j.total !== "number" || !Number.isFinite(j.total) || j.total < 0) {
+          throw new Error(`${path} did not carry a numeric total`);
+        }
         findingsRef.current = [...findingsRef.current, ...rows];
         if (findingsRef.current.length >= ACCUM_CAP) {
           findingsRef.current = findingsRef.current.slice(0, ACCUM_CAP);
@@ -491,8 +561,9 @@ export default function FindingsPage() {
           exhaustedRef.current = true; // stop paging: further rows are dropped, not shown
         }
         nextOffsetRef.current += rows.length;
-        if (typeof j.total === "number") setServerTotal(j.total);
+        setServerTotal(j.total);
         if (j.stats) setStats(j.stats);
+        if (j.scopedStats) setScopedStats(j.scopedStats);
         // KB reverse-search hint rides every slice identically — keep the latest.
         if (j.kbHint && typeof j.kbHint.kb === "string") {
           setKbHint({ kb: j.kbHint.kb, cves: Array.isArray(j.kbHint.cves) ? j.kbHint.cves.map((c: any) => String(c)) : [] });
@@ -567,12 +638,35 @@ export default function FindingsPage() {
       q: queryStr(),
       dateFrom: queryStr(),
       dateTo: queryStr(),
+      // `sort`/`dir` are part of the route's OWN request query set, so a
+      // COMPLETE parser reads them back - and, like every other key, RESETS
+      // them when the URL omits them. Before this, a column-header click
+      // survived every later navigation: the URL said nothing about the order
+      // while the footer kept announcing one, and a bookmarked
+      // `?sort=sla&dir=asc` was silently dropped on arrival. That is FE-022 in a
+      // label: a control the operator can set by URL that the page ignores.
+      sort: queryEnum<string>(SORTABLE_COLUMNS, ""),
+      dir: queryEnum(["asc", "desc"], "asc"),
     });
     setFilters({ kev: next.kev, riskMin: next.riskMin, group: next.group, status: next.status });
     setDeviceFilter(next.deviceId);
     setSeverityFilter(next.severity);
     setDateFrom(next.dateFrom);
     setDateTo(next.dateTo);
+    // The URL is the order's source of truth, and the order is one of the
+    // things this page shows. Functional updates so an unchanged sort keeps its
+    // identity (a fresh descriptor object on every reader pass would re-render
+    // the table for nothing).
+    const nextSort: SortDescriptor | undefined = next.sort
+      ? { column: next.sort, direction: next.dir === "asc" ? "ascending" : "descending" }
+      : undefined;
+    setSortDescriptor((prev) => (sameSortDescriptor(prev, nextSort) ? prev : nextSort));
+    setPrevSort((prev) => {
+      const nextPrev = nextSort ? { column: String(nextSort.column), direction: String(nextSort.direction) } : null;
+      if (prev === null && nextPrev === null) return prev;
+      if (prev && nextPrev && prev.column === nextPrev.column && prev.direction === nextPrev.direction) return prev;
+      return nextPrev;
+    });
     // A query that came from the URL applies immediately - there is no burst to
     // debounce, and the user did not type it. `search.reset` is stable, so the
     // reader's effect identity does not change on every render.
@@ -584,7 +678,12 @@ export default function FindingsPage() {
   const reloadDevices = useCallback(() => {
     fetchApi("/devices")
       .then(d => {
-        const devs: any[] = d.devices || [];
+        // The device dropdown and the group list ARE filter controls. A body
+        // without `devices` used to leave both silently empty, so "All devices"
+        // offered no options and the operator had no way to tell a broken read
+        // from a fleet with one device. A missing key is a failure, not an
+        // empty fleet; the catch below turns it into the page's error state.
+        const devs: any[] = requireArrayField(d, "devices", "/devices");
         setDevices(devs);
         const gs = [...new Set(devs.map((x: any) => x.group).filter(Boolean))] as string[];
         setGroups(gs);
@@ -615,10 +714,12 @@ export default function FindingsPage() {
   // UI pages are windows over DISPLAYED rows: collapsed rows in grouped view
   // (a group = one row), raw findings in flat view. serverTotal counts
   // FINDINGS, so in grouped view it is only an upper bound until exhausted —
-  // then the pager clamps to the exact rows.
-  const serverPages = Math.max(1, Math.ceil(serverTotal / pageSize));
+  // then the pager clamps to the exact rows. `knownTotal` is `serverTotal` with
+  // its unknown case resolved to 0: it only sizes the page window, and the
+  // window is only reachable once a read landed rows (and a count).
+  const serverPages = Math.max(1, Math.ceil(knownTotal / pageSize));
   const groupedTotalPages = exhausted ? Math.max(1, Math.ceil(tree.length / pageSize)) : serverPages;
-  const flatLoadedTotal = exhausted ? findings.length : serverTotal;
+  const flatLoadedTotal = exhausted ? findings.length : knownTotal;
   const flatTotalPages = Math.max(1, Math.ceil(flatLoadedTotal / pageSize));
   const totalPages = view === "flat" ? flatTotalPages : groupedTotalPages;
   const safePage = Math.min(Math.max(1, page), totalPages);
@@ -633,7 +734,7 @@ export default function FindingsPage() {
   const rowStart = dataLen === 0 ? 0 : sliceStart + 1;
   const rowEnd = sliceStart + shownCount;
   // Exact total for the pager once fully loaded (else findings approx).
-  const pagerTotal = view === "flat" ? flatLoadedTotal : (exhausted ? tree.length : serverTotal);
+  const pagerTotal = view === "flat" ? flatLoadedTotal : (exhausted ? tree.length : knownTotal);
   // Member findings of the DISPLAYED rows (drives the selection bridge).
   const displayedFindings = view === "flat"
     ? flatPageFindings
@@ -846,7 +947,34 @@ export default function FindingsPage() {
     }
   }
 
-  const overdueCount = findings.filter((f: any) => f.slaDue && new Date(f.slaDue) < new Date()).length;
+  // The header carries numbers in TWO KINDS, and it must never print them as
+  // one:
+  //   - `stats` is a STOCK: the server's count over every finding on record.
+  //     Scoping a stock to a shorter window would UNDERSTATE the risk an operator
+  //     is accountable for, so it does not move when a filter narrows the table.
+  //   - `scopedStats` is a FLOW: the same four numbers over the ACTIVE filters.
+  //     It is the only one of the two that may answer "how many of THESE", and it
+  //     appears only while something is actually filtered.
+  //
+  // The trailing "N overdue now" this replaces was neither. It was recomputed on
+  // the client from whatever rows the fill loop happened to hold - a filtered,
+  // paged and ACCUM_CAP-capped window - and printed inside the same run of text
+  // as the global totals, so it read as a fleet number. Select a settled status
+  // and the clause vanished entirely, which an operator cannot tell from a fleet
+  // with nothing overdue. That is FE-022's defect in stock form: a number that
+  // moves with a control while the numbers beside it do not.
+  const isScoped = !!(
+    filters.kev || filters.riskMin > 0 || filters.group ||
+    filters.status !== FINDING_STATUS_ALL || deviceFilter ||
+    severityFilter !== "All" || dateFrom || dateTo ||
+    search.submitted.trim() || sortDescriptor
+  );
+  const statsLine = stats
+    ? `${stats.total} total · ${stats.kevCount} KEV · ${stats.critical} critical · ${stats.overdue} overdue`
+    : "loading";
+  const scopedLine = isScoped && scopedStats
+    ? ` · matching these filters: ${scopedStats.total} finding${scopedStats.total === 1 ? "" : "s"} · ${scopedStats.kevCount} KEV · ${scopedStats.critical} critical · ${scopedStats.overdue} overdue`
+    : "";
 
   const selSlaDue = selected?.slaDue ? new Date(selected.slaDue) : null;
   const selOverdue = selSlaDue ? selSlaDue.getTime() < Date.now() : false;
@@ -887,7 +1015,7 @@ export default function FindingsPage() {
     <Shell active="/findings">
       <PageHeader
         title="Findings"
-        subtitle={`Global queue — ${stats ? `${stats.total} total · ${stats.kevCount} KEV · ${stats.critical} critical · ${stats.overdue} overdue` : "loading"} ${overdueCount ? `· ${overdueCount} overdue now` : ""}`}
+        subtitle={`Global queue — ${statsLine}${scopedLine}`}
       />
       <Content>
         <Suspense fallback={null}>
@@ -1875,7 +2003,7 @@ export default function FindingsPage() {
 
         {/* Footer */}
         <div className="flex items-center justify-between text-2xs text-text-muted mono">
-          <span>{view === "flat" ? `Findings ${rowStart}–${rowEnd}` : `Rows ${rowStart}–${rowEnd}`} of {pagerTotal.toLocaleString()} · {serverTotal.toLocaleString()} findings (page {safePage}/{totalPages}){exhausted ? "" : " · more load as you page"}{truncated ? ` · showing first ${ACCUM_CAP.toLocaleString()} — refine filters to see the rest` : ""}</span>
+          <span>{view === "flat" ? `Findings ${rowStart}–${rowEnd}` : `Rows ${rowStart}–${rowEnd}`} of {pagerTotal.toLocaleString()} · {serverTotal === null ? "count unavailable — the last read did not report one" : `${serverTotal.toLocaleString()} findings`} (page {safePage}/{totalPages}){exhausted ? "" : " · more load as you page"}{truncated ? ` · showing first ${ACCUM_CAP.toLocaleString()} — refine filters to see the rest` : ""}</span>
         </div>
 
         {/* Evidence modal — per-finding before/after attestation payload */}

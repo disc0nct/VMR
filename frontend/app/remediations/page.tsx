@@ -43,7 +43,7 @@ import {
   FaUndo,
 } from "react-icons/fa";
 import type { IconType } from "react-icons";
-import { fetchApi, fetchRaw } from "../../components/api";
+import { fetchApi, fetchRaw, requireArrayField } from "../../components/api";
 import { isFallbackCandidate, fallbackSignalOf } from "../../components/remediation-fallback";
 import {
   QueryParamsReader,
@@ -73,6 +73,25 @@ import { ResultAttestationChip, ResultProofSummary } from "../../components/reme
  * rather than another copy. Recorded as a concern, not fixed here.
  */
 const STATUSES = ["All", "pending_approval", "scheduled", "in_progress", "success", "verified", "failed", "verify_failed", "rolled_back", "rejected", "cancelled"] as const;
+
+/**
+ * The columns the queue TABLE can draw a sort on - and therefore the only
+ * `?sort=` values the URL parser honours.
+ *
+ * The server whitelist is wider (`created|updated|status|action|device`) and the
+ * rows fetch below forwards whatever the descriptor holds, so a hand-written
+ * link may ask for `updated` or `device`. The console will not CLAIM an order it
+ * cannot show: a `?sort=` with no matching column would light up no header while
+ * the queue silently changed order. So the URL is parsed against the three the
+ * header actually renders, and any other key is a plain default-order request.
+ */
+const SORTABLE_COLUMNS: readonly string[] = ["status", "action", "created"];
+
+/** Identity compare for two RAC sort descriptors (both may be undefined). */
+function sameSortDescriptor(a: SortDescriptor | undefined, b: SortDescriptor | undefined): boolean {
+  if (!a || !b) return a === b;
+  return a.column === b.column && a.direction === b.direction;
+}
 
 // Status-tab icons: monochrome (no color utilities — inherit tab text color).
 // Solid Font Awesome to match the Findings status row; "All" keeps the same
@@ -124,9 +143,21 @@ export default function RemediationsPage() {
   // reader (lib/filter-query.ts) reports mount AND same-route query changes,
   // and the shared parse REPLACES the tab: navigating to a bare /remediations
   // clears the status filter instead of leaving the previous route's tab on.
+  // `sort`/`dir` belong in the same set - the queue order is SERVER-owned
+  // (?sort=&dir= on the rows fetch), so it is query state, and a parser that
+  // left it out was exactly the FE-022 shape: a visible order the URL could not
+  // set and could not clear.
   const applyParams = useCallback((p: URLSearchParams) => {
-    const raw = parseQueryState(p, { status: queryEnum(["All", "dispatched", "executing", ...STATUSES], "All") }).status;
-    setStatusFilter(raw === "dispatched" || raw === "executing" ? "in_progress" : raw);
+    const next = parseQueryState(p, {
+      status: queryEnum(["All", "dispatched", "executing", ...STATUSES], "All"),
+      sort: queryEnum<string>(SORTABLE_COLUMNS, ""),
+      dir: queryEnum(["asc", "desc"], "asc"),
+    });
+    setStatusFilter(next.status === "dispatched" || next.status === "executing" ? "in_progress" : next.status);
+    const nextSort: SortDescriptor | undefined = next.sort
+      ? { column: next.sort, direction: next.dir === "asc" ? "ascending" : "descending" }
+      : undefined;
+    setSortDescriptor((prev) => (sameSortDescriptor(prev, nextSort) ? prev : nextSort));
   }, []);
   // Auto-rem daily digest (Tier 3): one rollup card per day instead of
   // per-event toasts. Acked per calendar day via localStorage.
@@ -238,10 +269,21 @@ export default function RemediationsPage() {
   // list every 10s is wasteful. Manual refreshes and every 6th tick (60s)
   // refresh it; the queue/devices stay on the 10s cadence.
   const findingsTick = useRef(0);
+  // A status-tab change is a different QUEUE, not a refresh of this one. The
+  // previous tab's rows are cleared for the same reason the findings page
+  // clears its accumulation on a filter change: a read that fails after the tab
+  // moved would otherwise keep the old tab's tasks on screen under a "showing
+  // cached rows" banner, which reads as this tab's answer.
+  const statusFilterRef = useRef(statusFilter);
   const load = useCallback(async (manual = false) => {
     const my = guard.claim();
     const alive = () => guard.alive(my);
     setLoadError("");
+    if (statusFilterRef.current !== statusFilter) {
+      statusFilterRef.current = statusFilter;
+      setTasks([]);
+      setServerTotal(0);
+    }
     // Manual refreshes get visible feedback (button spinner); the 10s
     // auto-refresh and initial mount pass through silently.
     if (manual) setRefreshing(true);
@@ -254,15 +296,27 @@ export default function RemediationsPage() {
         remParams.set("sort", sortDescriptor.column);
         remParams.set("dir", sortDescriptor.direction === "ascending" ? "asc" : "desc");
       }
+      const rowsPath = `/remediations?${remParams}`;
       const tick = ++findingsTick.current;
       const wantFindings = manual || tick % 6 === 1;
       const [t, d, f] = await Promise.all([
-        fetchApi(`/remediations?${remParams}`),
+        fetchApi(rowsPath),
         fetchApi(`/devices`),
         wantFindings ? fetchApi(`/findings`) : Promise.resolve({ findings: null as any }),
       ]);
       if (!alive()) return;
-      setTasks(t.tasks || []);
+      // A MISSING task list is a FAILED READ, not an empty queue: `t.tasks || []`
+      // rendered "No remediation tasks yet" - a clean, healthy platform - for a
+      // body the transport never really delivered.
+      const rows = requireArrayField(t, "tasks", rowsPath);
+      // `total` drives the pager. A missing one is UNKNOWN, and the old
+      // `(t.tasks || []).length` fallback answered it with the PAGE WINDOW, so
+      // an 812-task queue paged as "Showing 1-15 of 15" - the FE-023 shape
+      // ("All" badging the page window) moved onto the pager.
+      if (typeof t.total !== "number" || !Number.isFinite(t.total) || t.total < 0) {
+        throw new Error(`${rowsPath} did not carry a numeric total`);
+      }
+      setTasks(rows);
       // Badge counts: exact totals endpoint, fetched SEPARATELY so its
       // failure (old backend without /counts) keeps stale badges instead of
       // breaking the whole page load above.
@@ -274,11 +328,13 @@ export default function RemediationsPage() {
         // sum of the per-status counts rather than to the page window.
         if (cj && typeof cj.total === "number" && Number.isFinite(cj.total)) setCountsTotal(cj.total);
       } catch { /* stale badges beat a broken page */ }
-      const tot = typeof t.total === "number" && Number.isFinite(t.total) ? t.total : (t.tasks || []).length;
-      setServerTotal(tot);
+      setServerTotal(t.total);
       // Clamp a stale page (tab switch shrank the queue) like the scans page.
-      const tp = Math.max(1, Math.ceil(tot / pageSize));
+      const tp = Math.max(1, Math.ceil(t.total / pageSize));
       setPage(p => Math.min(Math.max(1, p), tp));
+      // `d.devices` is a display-only join here (it maps deviceId -> hostname for
+      // the table), so an unreadable body falls back to raw ids rather than
+      // failing the queue: on THIS page a hostname is a nicety, not a claim.
       setDevices(d.devices || []);
       if (f.findings) setFindings(f.findings);
     } catch { if (alive()) setLoadError("Failed to load remediations. Check the API and retry."); }
