@@ -439,8 +439,8 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Regression test strategy: Add a request test for each installer flavor with a valid foreign `serverUrl`; assert the response omits the foreign origin, returns a safe configured origin or a controlled validation error, and never emits an executable URL for the foreign host. Add a positive test for the configured production origin and a signature/hash mismatch case. Re-run `backend/src/modules/agent/routes.test.ts` plus the new focused test.
 - Merged lane evidence: AG-C008 (Anonymous bootstrap artifacts have no integrity anchor, and hashless MSU catalog entries pass the install gate): `backend/src/modules/agent/routes.ts:298-307,417-432,468-479,489-569`; `backend/src/modules/remediation/routes.ts:900-914,1563-1619`; `agent/supervisor/main.go:3843-3905`. Flow: An operator runs an anonymous installer as Administrator/root, or stages a catalogued MSU whose metadata omits a digest and schedules a Windows patch. Proof: Installer and binary routes are reachable without authentication at `backend/src/modules/agent/routes.ts:298-307,417-432,468-479`; generated scripts check minimum size rather than a signed manifest at `backend/src/modules/agent/routes.ts:52-65,155-233`. The MSU loader accepts entries without SHA-256 and `/msu/:kb` serves them at `backend/src/modules/agent/routes.ts:489-569`. Remediation stamps a URL only when a hash exists at `backend/src/modules/remediation/routes.ts:900-914`, while `checkKbInstallable()` treats any catalog entry with a file as installable at `:1563-1619`. The agent then falls through to a legacy WUSA/PSWindowsUpdate path whose own server comment says bare `wusa /kb:` cannot install at `agent/supervisor/main.go:3890-3905`. Root cause: Bootstrap and mirror endpoints treat transport/file presence as authenticity, while the catalog schema and dispatch gate do not enforce the stated digest invariant. Blast radius: A compromised or misconfigured artifact endpoint can cause arbitrary agent code execution as installer privilege. A hashless catalog entry can pass approval/dispatch and then issue an uninstall/failure path instead of the intended patch. Fix: Serve and verify a signed manifest containing size and digest, reject catalog entries without a valid digest, bind dispatch to the same digest/URL, and remove the non-installing legacy fallback. Regression: The server should refuse altered/oversized installer bytes and hashless MSU entries, and accept only a valid signed artifact. The Go agent should reject a mismatched manifest/digest and prove the staged executable is not run on mismatch; run installer, mirror, and patch-path tests.
 - Lane source links: [2026-09-24-backend.md](2026-09-24-backend.md); [2026-09-24-agent.md](2026-09-24-agent.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
+- Fix commit: `ba8195e` (see the queue index row for the full rationale and the revert-proof).
+- Verification: RESOLVED. The evidence above is the point-in-time record of the defect as found and is retained deliberately as the proof that it was real; it is not rewritten. The current state is the Status column of the queue index, which is authoritative. The fix landed in `ba8195e`; the row's Verification cell records the revert-proof.
 
 #### `BE-004` evidence block
 - Exact file and line: `backend/src/modules/integration/routes.ts:19-59,397-483`; `backend/src/modules/integration/dispatcher.ts:172-182,249-307`.
@@ -825,8 +825,8 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Recommended fix: Change the `/findings` modal caller to pass `evidence={evData}` (or all of `preHash`, `postHash`, `hashValid`, and `verified`) and make missing verification explicit rather than defaulting silently to false. Keep the already-correct dashboard and device-detail callers unchanged.
 - Regression test strategy: Add a findings-page/modal regression with an `evidence={{preHash, postHash, verified:true, ...}}` fixture that asserts the rendered verdict is `FIXED`, both hashes are present, and the attestation remains visible. Retain the existing shared-component fixture coverage; the regression scope for this finding is the findings modal, not dashboard or device-detail evidence.
 - Lane source links: [2026-09-24-frontend.md](2026-09-24-frontend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
+- Fix commit: `368e814` (see the queue index row for the full rationale and the revert-proof).
+- Verification: RESOLVED. The evidence above is the point-in-time record of the defect as found and is retained deliberately as the proof that it was real; it is not rewritten. The current state is the Status column of the queue index, which is authoritative. The fix landed in `368e814`; the row's Verification cell records the revert-proof.
 
 #### `FE-002` evidence block
 - Exact file and line: `frontend/app/page.tsx:311-372`; `frontend/app/findings/page.tsx:322-334, 1415-1448, 1660-1666`; `frontend/app/devices/[id]/page.tsx:369-374, 565-577, 1196-1238`; backend status contract `backend/src/lib/statuses.ts:15-28` and create route `backend/src/modules/remediation/routes.ts:846-994`.
@@ -837,8 +837,8 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Recommended fix: Define one shared `canCreateRemediationForFinding` predicate using the canonical status vocabulary and live task state. Hide or disable the action with an explicit reason for settled/operator-closed rows, and add a defense-in-depth status/ownership check to the single-task backend create route.
 - Regression test strategy: Table-driven UI tests for `open`, `triaged`, `in_progress`, `failed`, `verified`, `verified_fixed`, `dismissed`, `false_positive`, and `risk_accepted`; assert only actionable states render/enable Remediate. Add a backend/API regression proving a single-task create for a closed finding is refused.
 - Lane source links: [2026-09-24-frontend.md](2026-09-24-frontend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
+- Fix commit: `368e814` (see the queue index row for the full rationale and the revert-proof).
+- Verification: RESOLVED. The evidence above is the point-in-time record of the defect as found and is retained deliberately as the proof that it was real; it is not rewritten. The current state is the Status column of the queue index, which is authoritative. The fix landed in `368e814`; the row's Verification cell records the revert-proof.
 
 #### `FE-003` evidence block
 - Exact file and line: `frontend/app/devices/[id]/page.tsx:407-425, 578-590, 1385-1410`; backend rollback pre-state guard `backend/src/modules/remediation/routes.ts:2385-2407`.
@@ -849,8 +849,8 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Recommended fix: Require an explicit task selection when more than one rollbackable task exists; show action, package/CVE, status, and task ID in the confirmation. Default only when exactly one target is eligible, and pass/display the selected ID in the request/audit feedback.
 - Regression test strategy: Render a device with two success tasks and two non-success tasks; assert no default target is used, selection is required, and the chosen ID is sent. Add a negative test for a task without a rollback pre-state.
 - Lane source links: [2026-09-24-frontend.md](2026-09-24-frontend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
+- Fix commit: `031f6df` (see the queue index row for the full rationale and the revert-proof).
+- Verification: RESOLVED. The evidence above is the point-in-time record of the defect as found and is retained deliberately as the proof that it was real; it is not rewritten. The current state is the Status column of the queue index, which is authoritative. The fix landed in `031f6df`; the row's Verification cell records the revert-proof.
 
 #### `FE-004` evidence block
 - Exact file and line: `frontend/app/settings/page.tsx:149-177, 350-356, 527-536, 569-572`; backend write contract `backend/src/modules/settings/routes.ts:85-103`.
@@ -861,8 +861,8 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Recommended fix: Keep the last server value, snapshot it before mutation, disable repeat presses while pending, and restore the snapshot plus authoritative reload on failure. Use a typed mutation result rather than a fire-and-forget helper.
 - Regression test strategy: Mock each settings PUT to return 500/403/network failure and assert the chip/switch returns to the prior value, the error is danger-styled, and a subsequent reload uses server truth. Add a success test that reconciles to the server response.
 - Lane source links: [2026-09-24-frontend.md](2026-09-24-frontend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
+- Fix commit: `031f6df` (see the queue index row for the full rationale and the revert-proof).
+- Verification: RESOLVED. The evidence above is the point-in-time record of the defect as found and is retained deliberately as the proof that it was real; it is not rewritten. The current state is the Status column of the queue index, which is authoritative. The fix landed in `031f6df`; the row's Verification cell records the revert-proof.
 
 #### `FE-005` evidence block
 - Exact file and line: `frontend/app/eol/page.tsx:268-304`; backend default page contract `backend/src/modules/vuln/routes.ts:200-216`.
@@ -981,8 +981,8 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Recommended fix: Implement server-side action/target/date/search paging, preserve `total`, send offsets, and visibly state “showing 500 of N” when any client-side fallback remains. Keep window-scoped chain wording aligned with the returned page.
 - Regression test strategy: Mock 501+ events with a server `total`; assert the UI shows the true total or a truncation notice, searches beyond row 500 through the server, and never labels a partial window as complete.
 - Lane source links: [2026-09-24-frontend.md](2026-09-24-frontend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-lane-static` or the lane's existing focused-test/observation basis is recorded in the proof text; no fix is claimed.
+- Fix commit: `031f6df` (see the queue index row for the full rationale and the revert-proof).
+- Verification: RESOLVED. The `verified-lane-static` / focused-test basis recorded above is the point-in-time proof that the defect was real, and it is retained deliberately; it is not rewritten. The current state is the Status column of the queue index, which is authoritative. The fix landed in `031f6df`; the row's Verification cell records the revert-proof.
 
 #### `FE-015` evidence block
 - Exact file and line: `frontend/components/maintenance-calendar.tsx:22-39, 42-74, 100-116, 164-205`.
@@ -1017,8 +1017,8 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Recommended fix: Remove the stale SuperAdmin-only branch, rely on `canDelete`, and make the confirmation copy reflect the API’s Operator+ contract. Add a tenant-scope regression for non-SuperAdmin deletion.
 - Regression test strategy: Role-matrix test for create/toggle/delete actions and confirmation text; mock a successful Operator delete and assert the row refreshes. Assert Viewer/Auditor remain blocked.
 - Lane source links: [2026-09-24-frontend.md](2026-09-24-frontend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-lane-static` or the lane's existing focused-test/observation basis is recorded in the proof text; no fix is claimed.
+- Fix commit: `031f6df` (see the queue index row for the full rationale and the revert-proof).
+- Verification: RESOLVED. The `verified-lane-static` / focused-test basis recorded above is the point-in-time proof that the defect was real, and it is retained deliberately; it is not rewritten. The current state is the Status column of the queue index, which is authoritative. The fix landed in `031f6df`; the row's Verification cell records the revert-proof.
 
 #### `FE-018` evidence block
 - Exact file and line: `frontend/components/toast.tsx:24-45`; example callers `frontend/app/users/page.tsx:120-124, 289`, `frontend/app/findings/page.tsx:322-334, 727-743`, and `frontend/app/remediations/page.tsx:403-449`.
@@ -1029,8 +1029,8 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Recommended fix: Require an explicit status for action results, or centralize a typed `toastFromError` adapter and test the complete error vocabulary. Do not treat arbitrary prose as a security-relevant status signal.
 - Regression test strategy: Unit-test `PopupToast` with `Couldn’t`, `Cannot`, `Permission denied`, HTTP status text, and positive messages. Assert danger styling, assertive live behavior, and the longer TTL for all failure cases.
 - Lane source links: [2026-09-24-frontend.md](2026-09-24-frontend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-lane-static` or the lane's existing focused-test/observation basis is recorded in the proof text; no fix is claimed.
+- Fix commit: `031f6df` (see the queue index row for the full rationale and the revert-proof).
+- Verification: RESOLVED. The `verified-lane-static` / focused-test basis recorded above is the point-in-time proof that the defect was real, and it is retained deliberately; it is not rewritten. The current state is the Status column of the queue index, which is authoritative. The fix landed in `031f6df`; the row's Verification cell records the revert-proof.
 
 #### `FE-019` evidence block
 - Exact file and line: `frontend/components/api.ts:92-112`; representative callers `frontend/app/users/page.tsx:98-108`, `frontend/app/integrations/page.tsx:119-129`, and `frontend/app/eol/page.tsx:142-151`.
@@ -1053,8 +1053,8 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Recommended fix: Always render the CEF test control; show a picker only when findings exist and otherwise show the explicit synthetic-probe option. Add a loading/error state independent of the optional picker.
 - Regression test strategy: Render with `openFindings=[]`, a fetch failure, and a populated list. Assert the synthetic dispatch button remains available and sends the labeled `synthetic:true` payload only in the empty case.
 - Lane source links: [2026-09-24-frontend.md](2026-09-24-frontend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-lane-static` or the lane's existing focused-test/observation basis is recorded in the proof text; no fix is claimed.
+- Fix commit: `031f6df` (see the queue index row for the full rationale and the revert-proof).
+- Verification: RESOLVED. The `verified-lane-static` / focused-test basis recorded above is the point-in-time proof that the defect was real, and it is retained deliberately; it is not rewritten. The current state is the Status column of the queue index, which is authoritative. The fix landed in `031f6df`; the row's Verification cell records the revert-proof.
 
 #### `FE-021` evidence block
 - Exact file and line: `frontend/app/reports/page.tsx:107-185, 489-510`; backend `backend/src/modules/report/routes.ts:613-645, 736-763`.
@@ -1077,8 +1077,8 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Recommended fix: Either implement period-consistent filtering/aggregation across summary, compliance, and trends, or relabel the controls as all-time and expose period-specific metrics separately. Add a contract test that compares seeded before/after-cutoff data.
 - Regression test strategy: Seed findings/tasks on both sides of each cutoff, call 7d/30d/90d endpoints, and assert every period-labelled metric changes as documented. Add a frontend test that does not allow a period label without a period-specific response contract.
 - Lane source links: [2026-09-24-frontend.md](2026-09-24-frontend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-lane-static` or the lane's existing focused-test/observation basis is recorded in the proof text; no fix is claimed.
+- Fix commit: `031f6df` (see the queue index row for the full rationale and the revert-proof).
+- Verification: RESOLVED. The `verified-lane-static` / focused-test basis recorded above is the point-in-time proof that the defect was real, and it is retained deliberately; it is not rewritten. The current state is the Status column of the queue index, which is authoritative. The fix landed in `031f6df`; the row's Verification cell records the revert-proof.
 
 #### `FE-023` evidence block
 - Exact file and line: `frontend/app/remediations/page.tsx:206-254, 319-345, 638-660`.
@@ -1089,8 +1089,8 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Recommended fix: Use `serverTotal` for All (or add an exact All count to `/remediations/counts`) and keep the count independent of the current page.
 - Regression test strategy: Mock more than one page of tasks and assert the All badge remains the exact server total while the row pager still shows the page window.
 - Lane source links: [2026-09-24-frontend.md](2026-09-24-frontend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-lane-static` or the lane's existing focused-test/observation basis is recorded in the proof text; no fix is claimed.
+- Fix commit: `031f6df` (see the queue index row for the full rationale and the revert-proof).
+- Verification: RESOLVED. The `verified-lane-static` / focused-test basis recorded above is the point-in-time proof that the defect was real, and it is retained deliberately; it is not rewritten. The current state is the Status column of the queue index, which is authoritative. The fix landed in `031f6df`; the row's Verification cell records the revert-proof.
 
 #### `FE-024` evidence block
 - Exact file and line: `frontend/app/devices/[id]/page.tsx:786-799`; contrast with `frontend/app/posture/page.tsx:344-366`; backend posture route `backend/src/modules/posture/routes.ts:123-153` and global write gate `backend/src/main.ts:505-509`.
@@ -1101,8 +1101,8 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Recommended fix: Use the same `canAct` predicate as Posture, render a disabled/reason state for read-only roles, and add an explicit backend role requirement/documentation if the audit request is intended to be Operator+.
 - Regression test strategy: Render device detail as Viewer, Auditor, Analyst, and Operator; assert the control is absent/disabled with a reason for read-only roles and enabled only for the intended write tier. Mock the 403 path to verify no repeated request is generated by a disabled control.
 - Lane source links: [2026-09-24-frontend.md](2026-09-24-frontend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-lane-static` or the lane's existing focused-test/observation basis is recorded in the proof text; no fix is claimed.
+- Fix commit: `031f6df` (see the queue index row for the full rationale and the revert-proof).
+- Verification: RESOLVED. The `verified-lane-static` / focused-test basis recorded above is the point-in-time proof that the defect was real, and it is retained deliberately; it is not rewritten. The current state is the Status column of the queue index, which is authoritative. The fix landed in `031f6df`; the row's Verification cell records the revert-proof.
 
 #### `WK-002` evidence block
 - Exact file and line: `backend/src/worker/ingest-queue.ts:223-240,285-287,353-374,400-405`; `backend/src/worker/ingest-queue.ts:243-265`.
@@ -1425,8 +1425,8 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Recommended fix: Define a versioned canonical envelope containing task ID, device ID, tenant, action, normalized params, dry-run, nonce, issued/expiry timestamps, and artifact references; sign exact bytes after enrichment; have the agent recompute and compare before allow-list/execute; bind results to the same nonce.
 - Regression test strategy: Go should sign an envelope and reject independent mutation of action, device, task ID, dry-run, URL, and digest. The server should prove post-sign parameter enrichment cannot reach execution and that MSU/MSI bytes are accepted only when the signed envelope and hash both match; run the Go suite plus focused server route tests.
 - Lane source links: [2026-09-24-agent.md](2026-09-24-agent.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
+- Fix commit: `7f1e4ad` (see the queue index row for the full rationale and the revert-proof).
+- Verification: RESOLVED. The evidence above is the point-in-time record of the defect as found and is retained deliberately as the proof that it was real; it is not rewritten. The current state is the Status column of the queue index, which is authoritative. The fix landed in `7f1e4ad`; the row's Verification cell records the revert-proof.
 
 #### `AG-002` evidence block
 - Exact file and line: `backend/src/modules/remediation/routes.ts:58-69,932-956,2030-2035,2065-2069`; `agent/supervisor/main.go:2442-2556`.
@@ -1437,8 +1437,8 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Recommended fix: Include a signed `dryRun` field in the canonical envelope, branch before any provisioning or mutation, return a distinct simulated result, and make every adapter derive behavior from the signed field.
 - Regression test strategy: Go should use a fake executor seam for one dry-run per mutating family and assert no external command, download, service call, or file mutation occurs. The server should prove a malicious parameter named `dryRun:false` cannot override the signed envelope and that retry/rollback preserve the simulated result.
 - Lane source links: [2026-09-24-agent.md](2026-09-24-agent.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
+- Fix commit: `8028054` (see the queue index row for the full rationale and the revert-proof).
+- Verification: RESOLVED. The evidence above is the point-in-time record of the defect as found and is retained deliberately as the proof that it was real; it is not rewritten. The current state is the Status column of the queue index, which is authoritative. The fix landed in `8028054`; the row's Verification cell records the revert-proof.
 
 #### `AG-003` evidence block
 - Exact file and line: `backend/src/main.ts:361-433`; `backend/src/modules/remediation/routes.ts:2078-2088,2115-2179,2361-2377`; `agent/supervisor/main.go:2523-2539`.
@@ -1449,8 +1449,8 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Recommended fix: Require a device-held result-signing key or cryptographically bound certificate proof bound to a server-issued command nonce, task, device, and action; verify it before terminal transition; never sign caller-supplied success as device-attested; retain an `unverified` state.
 - Regression test strategy: Go should produce valid, wrong-key, wrong-task, replayed, and unsigned result proofs. The server should reject a syntactically valid unsigned/forged success from a valid test identity, refuse uninstall deletion, and accept only a valid signed result.
 - Lane source links: [2026-09-24-agent.md](2026-09-24-agent.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
+- Fix commit: `7f9aecb` (see the queue index row for the full rationale and the revert-proof).
+- Verification: RESOLVED. The evidence above is the point-in-time record of the defect as found and is retained deliberately as the proof that it was real; it is not rewritten. The current state is the Status column of the queue index, which is authoritative. The fix landed in `7f9aecb`; the row's Verification cell records the revert-proof.
 
 #### `AG-004` evidence block
 - Exact file and line: `backend/src/modules/auth/routes.ts:41-75,320-338,353-429,438-450`.
@@ -1485,8 +1485,8 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Recommended fix: Disable redirects by default or allow only exact same-origin redirects; strip identity headers and never reuse a body across origins; accept only operator-configured certificate-pinned HTTPS origins; never advertise HTTP in a TLS pool; authorize server-list updates.
 - Regression test strategy: Go should use a loopback redirect and fake second origin and assert no fingerprint/body leaves the configured origin, including 301/302/307/308 and TLS-to-HTTP cases. The server should assert a TLS deployment never advertises HTTP and that a malicious server list is not persisted.
 - Lane source links: [2026-09-24-agent.md](2026-09-24-agent.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
+- Fix commit: `33cf0a4` (see the queue index row for the full rationale and the revert-proof).
+- Verification: RESOLVED. The evidence above is the point-in-time record of the defect as found and is retained deliberately as the proof that it was real; it is not rewritten. The current state is the Status column of the queue index, which is authoritative. The fix landed in `33cf0a4`; the row's Verification cell records the revert-proof.
 
 #### `AG-009` evidence block
 - Exact file and line: `agent/supervisor/main.go:5574-5617,5622-5655,5711-5748,5871-5958,796-815`; `agent/supervisor/packages.go:120-142`.
@@ -1749,8 +1749,8 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Recommended fix: Return `running`, `not-running`, or `unknown`; refuse purge/kernel-family mutation when unknown; require a second independent kernel identity source and operator/recovery checks.
 - Regression test strategy: Go should inject `uname` failure, empty output, timeout, and a normal release and assert unknown never reaches remove, running packages are refused, and superseded packages can be removed. The server should carry the tri-state evidence and block unsafe purge tasks when the agent reports unknown.
 - Lane source links: [2026-09-24-agent.md](2026-09-24-agent.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
+- Fix commit: `a4deed7` (see the queue index row for the full rationale and the revert-proof).
+- Verification: RESOLVED. The evidence above is the point-in-time record of the defect as found and is retained deliberately as the proof that it was real; it is not rewritten. The current state is the Status column of the queue index, which is authoritative. The fix landed in `a4deed7`; the row's Verification cell records the revert-proof.
 
 #### `OP-002` evidence block
 - Exact file and line: `backend/prisma/migrations/migration_lock.toml:1-3`; `backend/prisma/schema.sqlite.prisma:5-8`; `backend/prisma/schema.prisma:5-8`; `backend/prisma/migrations/20260902000350_init/migration.sql:1-35`; `backend/prisma/migrations/20260828190810_init/migration.sql:1-248`; `setup-onprem.sh:288-300`; `backend/Dockerfile:20-25`; `docker-compose.yml:53-58`; `docs/install.md:70-74`.
