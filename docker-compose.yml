@@ -51,16 +51,68 @@
 # console container itself speaks plain HTTP on the compose network; a production
 # deployment must publish it over TLS, so the production profile includes it and
 # VMR_CONSOLE_URL is the https origin it serves.
+#
+# --- WHAT THIS STACK PUBLISHES (P1 Task 34) ----------------------------------
+# Only three services are meant to be reachable from off-host, because only
+# three are an operator's or an agent's access path:
+#
+#   frontend    :3000  the console (dev) / behind console-tls (production)
+#   backend     :3001  the API + agent install endpoints
+#   console-tls   :443  the console over TLS (profile tls)
+#
+# Everything else is INFRASTRUCTURE and is bound to 127.0.0.1 or not published
+# at all. The backend, the migration runner and the evidence client all reach it
+# over the private compose network by service name, so a host publication bought
+# nothing and cost a listening unauthenticated port on every interface:
+#
+#   postgres :5432   loopback only   (psql on the box; never from the LAN)
+#   redis    :6379   loopback only   (and requirepass, below)
+#   minio    :9001   loopback only   (operator console; the S3 API :9000 is NOT
+#                                   published — the backend uses http://minio:9000
+#                                   and setup-onprem.sh joins the container's own
+#                                   network namespace for the bucket bootstrap)
+#   nats     :4222   NOT published   (reserved/unwired: the backend has no NATS
+#                 :8222               client, so nothing consumes either port)
+#   awx      :8052   loopback only   (lab profile; VMR_AWX_HOST_PORT/loopback only)
+#
+# A remote operator who genuinely needs one of these reaches it over an SSH
+# tunnel from the server itself, or publishes it deliberately in their own
+# override file. There is no first-class need for them to be on the LAN.
+#
+# --- WHAT THIS STACK ACCEPTS (P1 Task 34) -------------------------------------
+# There are NO default credentials anywhere in this file. A password that ships
+# in a public repository is not a password: with an empty value the postgres and
+# minio entrypoints refuse to initialise, so an unconfigured deployment fails
+# loudly instead of running on a credential everyone knows. setup-onprem.sh
+# generates every value below into .env (chmod 600); a by-hand development run
+# generates one itself:
+#   printf 'POSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 24)" > .env
+# Note `${VAR:?}` is deliberately NOT used: Compose interpolates the whole file,
+# so a required variable would also refuse `docker compose up` for services
+# outside the active profile.
+#
+#   POSTGRES_PASSWORD     database password (loopback-published postgres)
+#   MINIO_ROOT_USER/PASSWORD  object-store credentials for the evidence bucket
+#   REDIS_PASSWORD        when set, redis is started with requirepass and the
+#                         backend presents the same password; when unset the
+#                         cache stays open on loopback only
+#
+# The backend additionally refuses a production deployment whose JWT/ENROLL/
+# VAULT/WEBHOOK secrets are missing, short, placeholders or shipped defaults
+# (backend/src/lib/deploy-contract.ts).
 services:
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
     environment:
       POSTGRES_USER: vmr
-      # Development-only default. A production install generates this in .env.
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-vmr_local_only}
+      # No default: an unset value makes the postgres entrypoint refuse to
+      # initialise rather than accept a password from this file.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
       POSTGRES_DB: vmr
-    ports: ["5432:5432"]
+    # Loopback only. The API and the migration runner use postgres:5432 on the
+    # compose network; only an operator on the box needs the host port.
+    ports: ["127.0.0.1:${VMR_PG_HOST_PORT:-5432}:5432"]
     volumes: [pgdata:/var/lib/postgresql/data]
     healthcheck: { test: ["CMD-SHELL", "pg_isready -U vmr"], interval: 5s, retries: 10 }
 
@@ -68,8 +120,22 @@ services:
     profiles: ["full"]
     image: redis:7-alpine
     restart: unless-stopped
-    ports: ["6379:6379"]
-    command: ["redis-server", "--appendonly", "yes"]
+    # Loopback only (revocations/rate-limits live here; an open cache is not a
+    # public service). ${REDIS_PASSWORD:+...} is a Compose `:+` conditional:
+    # requirepass appears only when a password was actually generated, so the
+    # unset case is "no authentication on loopback", never a default password.
+    # $$ escapes the $ so the container's own shell performs the expansion and
+    # the value never lands in the rendered command.
+    ports: ["127.0.0.1:${VMR_REDIS_HOST_PORT:-6379}:6379"]
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+    command: ["sh", "-c", "exec redis-server --appendonly yes $${REDIS_PASSWORD:+--requirepass \"$$REDIS_PASSWORD\"}"]
+    # Proves at runtime that the password the backend is given is the password
+    # the cache demands (a mismatch is unhealthy instead of silent).
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli $${REDIS_PASSWORD:+-a \"$$REDIS_PASSWORD\"} ping | grep -q PONG"]
+      interval: 10s
+      retries: 5
     volumes: [redisdata:/data]
 
   # NATS JetStream (RESERVED, currently unused): the backend has no NATS
@@ -77,23 +143,32 @@ services:
   # resolves false and delivery stays on the pre-existing Redis pub/sub +
   # file-journal path). The service is kept for a future Task-6 wiring; do
   # not treat NATS_URL as a live path today. Safe to omit.
+  # P1 Task 34: neither the client port nor the monitoring port is published.
+  # Nothing on the host consumes them, and an unauthenticated message broker on
+  # every interface is not something an unused service should cost. When the
+  # backend actually gains a NATS client, publish it deliberately — with
+  # authentication — from an override file.
   nats:
     profiles: ["full"]
     image: nats:2.10-alpine
     restart: unless-stopped
     command: ["-js", "-m", "8222"]
-    ports: ["4222:4222", "8222:8222"]
 
   minio:
     profiles: ["full"]
     image: minio/minio:RELEASE.2024-06-13T22-53-53Z
     restart: unless-stopped
     command: server /data --console-address ":9001"
-    ports: ["9000:9000", "9001:9001"]
+    # Only the human console is published, and only on loopback. The S3 API
+    # (:9000) is reached over the compose network (S3_ENDPOINT) and by the
+    # installer's `mc` bootstrap, which joins this container's network namespace
+    # — so the API publication was never used. Override `ports` to reach either
+    # one from another host.
+    ports: ["127.0.0.1:${VMR_MINIO_CONSOLE_PORT:-9001}:9001"]
     environment:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-vmr}
-      # Development-only default. A production install generates this in .env.
-      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-vmrminio123}
+      # No default: an unset value makes minio refuse to start.
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-}
     volumes: [miniodata:/data]
 
   backend:
@@ -101,15 +176,17 @@ services:
     restart: unless-stopped
     ports: ["3001:3001"]  # same PORT serves HTTPS instead of HTTP when TLS_CERT_PATH/TLS_KEY_PATH are set
     environment:
-      DATABASE_URL: postgres://vmr:${POSTGRES_PASSWORD:-vmr_local_only}@postgres:5432/vmr
-      REDIS_URL: redis://redis:6379
+      DATABASE_URL: postgres://vmr:${POSTGRES_PASSWORD:-}@postgres:5432/vmr
+      # The same REDIS_PASSWORD the cache requires (empty password => no AUTH is
+      # sent, which matches a cache started without requirepass).
+      REDIS_URL: redis://:${REDIS_PASSWORD:-}@redis:6379
       # NATS command bus (RESERVED, currently unused — see the nats service
       # note above). Unset/empty (default); setting it changes nothing until
       # a backend NATS client is wired.
       NATS_URL: ${NATS_URL:-}
       S3_ENDPOINT: http://minio:9000
       S3_ACCESS_KEY: ${MINIO_ROOT_USER:-vmr}
-      S3_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-vmrminio123}
+      S3_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-}
       S3_BUCKET: vmr-evidence
       # --- deployment mode: ONE switch, mapped straight to NODE_ENV -----------
       NODE_ENV: ${VMR_DEPLOY_MODE:-development}
@@ -202,6 +279,10 @@ services:
   #      docker compose --profile awx --profile lab-full up  (full lab + AWX)
   # Env: AWX_URL=http://awx:8052 AWX_TOKEN=<awx-oauth-token> AWX_TEMPLATE_ID=9
   # Air-gapped: if AWX_URL not set, backend falls back to agent pushCommands stub — no Docker required.
+  # P1 Task 34: the lab UI is published on LOOPBACK only. It is a lab tool, not
+  # part of the production install, and it is not in the production profile set;
+  # the lab credentials below are lab credentials. Reach it from another host
+  # with an SSH tunnel, or publish it yourself in an override file.
   awx-db:
     image: postgres:16-alpine
     profiles: ["awx"]
@@ -236,7 +317,7 @@ services:
       AWX_ADMIN_USER: ${AWX_ADMIN_USER:-admin}
       AWX_ADMIN_PASSWORD: ${AWX_ADMIN_PASSWORD:-vmr_awx_lab}
       AWX_SECRET_KEY: ${AWX_SECRET_KEY:-awx_secret_key_change_me_32_chars}
-    ports: ["8052:8052"]
+    ports: ["127.0.0.1:${VMR_AWX_HOST_PORT:-8052}:8052"]
     depends_on:
       awx-db: { condition: service_healthy }
       awx-redis: { condition: service_started }
