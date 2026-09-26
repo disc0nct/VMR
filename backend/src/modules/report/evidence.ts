@@ -373,11 +373,22 @@ export async function storeEvidence(rec: EvidenceRecord): Promise<StoreEvidenceR
       }
       const { S3Client, PutObjectCommand }: any = await import('@aws-sdk/client-s3').catch(() => ({ S3Client: null }));
       if (S3Client) {
-        const client = new S3Client({ endpoint: S3_ENDPOINT, region: 'us-east-1', credentials: { accessKeyId: process.env.S3_ACCESS_KEY || 'vmr', secretAccessKey: process.env.S3_SECRET_KEY || 'vmrminio123' }, forcePathStyle: true });
-        await client.send(new PutObjectCommand({ Bucket: S3_BUCKET, Key: `${rec.deviceId}/${rec.findingId}/pre.json`, Body: JSON.stringify(rec.preJson), ContentType: 'application/json' }));
-        await client.send(new PutObjectCommand({ Bucket: S3_BUCKET, Key: `${rec.deviceId}/${rec.findingId}/post.json`, Body: JSON.stringify(rec.postJson), ContentType: 'application/json' }));
-        await client.send(new PutObjectCommand({ Bucket: S3_BUCKET, Key: `${rec.deviceId}/${rec.findingId}/diff.json`, Body: JSON.stringify(diff), ContentType: 'application/json' }));
-        logger.info(`evidence uploaded to s3 ${rec.deviceId}/${rec.findingId} (pre/post/diff)`);
+        // No default credential, ever - see resolveS3Credentials. An absent or
+        // half-configured pair is a configuration error, so say which variables
+        // are missing and keep the local copy written above.
+        const creds = resolveS3Credentials();
+        if (!creds) {
+          logger.warn(
+            { endpoint: S3_ENDPOINT },
+            'S3 is configured but S3_ACCESS_KEY / S3_SECRET_KEY are not both set - evidence stays on local disk. Set both to enable remote evidence storage.',
+          );
+        } else {
+          const client = new S3Client({ endpoint: S3_ENDPOINT, region: 'us-east-1', credentials: creds, forcePathStyle: true });
+          await client.send(new PutObjectCommand({ Bucket: S3_BUCKET, Key: `${rec.deviceId}/${rec.findingId}/pre.json`, Body: JSON.stringify(rec.preJson), ContentType: 'application/json' }));
+          await client.send(new PutObjectCommand({ Bucket: S3_BUCKET, Key: `${rec.deviceId}/${rec.findingId}/post.json`, Body: JSON.stringify(rec.postJson), ContentType: 'application/json' }));
+          await client.send(new PutObjectCommand({ Bucket: S3_BUCKET, Key: `${rec.deviceId}/${rec.findingId}/diff.json`, Body: JSON.stringify(diff), ContentType: 'application/json' }));
+          logger.info(`evidence uploaded to s3 ${rec.deviceId}/${rec.findingId} (pre/post/diff)`);
+        }
       }
     } catch (e) {
       logger.warn({ err: String(e).slice(0, 150) }, 's3 upload failed, local only');
@@ -386,6 +397,34 @@ export async function storeEvidence(rec: EvidenceRecord): Promise<StoreEvidenceR
 
   logger.info({ deviceId: rec.deviceId, findingId: rec.findingId, preHash: diff.preHash, postHash: diff.postHash }, 'evidence stored');
   return { stored: true, prePath, postPath, attestation: diff.attestationSig };
+}
+
+/**
+ * Resolve the S3 credentials, or `null` when they are not configured.
+ *
+ * There is deliberately NO default. This decision used to be inlined at the call
+ * site as
+ *   `accessKeyId:   process.env.S3_ACCESS_KEY  || 'vmr'`
+ *   `secretAccessKey: process.env.S3_SECRET_KEY || 'vmrminio123'`
+ * which are values printed in this repository. Two bad outcomes and no good one:
+ * against a store still carrying that published default it uploaded evidence
+ * with a publicly-known credential, and against a correctly-configured store it
+ * failed 401 and degraded to local-only storage behind a debug line. P1 Task 34
+ * removed those credentials from compose, which turned the second case from
+ * "works by accident" into "silently broken".
+ *
+ * An absent credential is a CONFIGURATION ERROR. Returning null makes that rule
+ * explicit and testable, and the caller keeps the local copy it already wrote.
+ * Half-configured counts as absent: signing with an empty half yields a
+ * confusing 401 rather than an honest "S3 is not configured".
+ */
+export function resolveS3Credentials(
+  env: { S3_ACCESS_KEY?: string; S3_SECRET_KEY?: string } = process.env,
+): { accessKeyId: string; secretAccessKey: string } | null {
+  const accessKeyId = (env.S3_ACCESS_KEY ?? '').trim();
+  const secretAccessKey = (env.S3_SECRET_KEY ?? '').trim();
+  if (!accessKeyId || !secretAccessKey) return null;
+  return { accessKeyId, secretAccessKey };
 }
 
 export async function getEvidenceDiff(deviceId: string, findingId: string): Promise<any | null> {
