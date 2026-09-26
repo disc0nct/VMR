@@ -24,7 +24,7 @@ import {
   parseQueryState,
   queryEnum,
 } from "../../lib/filter-query";
-import { fetchApi, isApiContractError, requireArrayBody, requireArrayField } from "../../components/api";
+import { describeApiFailure, fetchApi, isApiContractError, requireArrayBody, requireArrayField } from "../../components/api";
 
 
 // Default inventory scope: hosts past or near end of life. ?state= can narrow
@@ -483,32 +483,87 @@ export default function EolPage() {
     loadAll();
   }
 
-  // The audit artifact: what the table shows is exactly what gets exported.
-  // KEV tallies come from a lazy findings fetch at export time (the dashboard
-  // fetches /findings wholesale too — rows carry vulnerability.kev and
-  // deviceId, per vuln/routes.ts GET / include). If the fetch fails the cell
-  // is an honest empty string, never a fabricated 0.
+  /* ------------------------------------------------------------------ *
+   * The audit artifact: what the table shows is exactly what gets exported.
+   *
+   * The KEV column comes from a SERVER-SIDE AGGREGATE
+   * (GET /findings/vulns/kev-by-device), not from a page of findings. It used
+   * to be tallied from `GET /findings`, which is paginated at 500 rows: a host
+   * carrying 601 known-exploited findings was exported as carrying the handful
+   * in the page, with nothing marking the file short. `j.findings || []` was
+   * the second half — a body with no `findings` key counted as a clean fleet.
+   *
+   * Three states, and the difference between the last two is the whole point:
+   *
+   *   exact        a count. A host ABSENT from an exact aggregate is a real 0
+   *                (the aggregate is complete; it says this host has none).
+   *   truncated    the server marked its own list as not the whole picture
+   *                (`exact: false` + a `truncation` reason). Never exported as
+   *                a count, because a capped list may be missing hosts
+   *                entirely and would under-report them as 0.
+   *   unavailable  the read failed, or the body was not the contract. Never a
+   *                number, and never blank: an operator who cannot tell an
+   *                empty cell from a missing one has been handed a guess.
+   * ------------------------------------------------------------------ */
+  type KevColumn =
+    | { kind: "exact"; byDevice: Record<string, number> }
+    | { kind: "truncated"; reason: string }
+    | { kind: "unavailable"; reason: string };
+
+  const KEV_UNAVAILABLE_CELL = "unavailable";
+  const KEV_TRUNCATED_CELL = "partial";
+
+  async function readKevColumn(): Promise<KevColumn> {
+    const path = "/findings/vulns/kev-by-device";
+    let body: any;
+    try {
+      body = await fetchApi(path);
+    } catch (e: any) {
+      return { kind: "unavailable", reason: describeApiFailure(e, "The per-host KEV aggregate could not be read.") };
+    }
+    // The console's established contract read: a MISSING `devices` key is a
+    // failure, an explicit `[]` is a real answer. `requireArrayField` is what
+    // turns `{}` from a broken transport into an error state instead of a
+    // healthy empty list.
+    let rows: any[];
+    try {
+      rows = requireArrayField(body, "devices", path);
+    } catch (e: any) {
+      return { kind: "unavailable", reason: describeApiFailure(e) };
+    }
+    if (body?.exact !== true) {
+      const reason = typeof body?.truncation?.reason === "string" ? body.truncation.reason : "the server did not state that this list is complete";
+      return { kind: "truncated", reason };
+    }
+    const byDevice: Record<string, number> = {};
+    for (const r of rows) {
+      const id = typeof r?.deviceId === "string" ? r.deviceId : "";
+      const n = Number(r?.kevCount);
+      if (!id || !Number.isFinite(n)) {
+        return { kind: "unavailable", reason: "the aggregate carried a row with no device id or no count" };
+      }
+      byDevice[id] = n;
+    }
+    return { kind: "exact", byDevice };
+  }
+
   async function exportCsv() {
     const esc = (v: any) => { const s = v == null ? "" : String(v); return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
     const header = "host,os,osBuild,state,eolDate,daysPastEol,kevCount,exceptionState,exceptionExpiry,owner";
-    let kevByDevice: Record<string, number> | null = null;
-    try {
-      const j = await fetchApi("/findings");
-      const tally: Record<string, number> = {};
-      for (const f of j.findings || []) {
-        if (f?.vulnerability?.kev !== true) continue;
-        const id = String(f.deviceId ?? "");
-        tally[id] = (tally[id] || 0) + 1;
-      }
-      kevByDevice = tally;
-    } catch {}
+    const kev = await readKevColumn();
+    const kevCell = (deviceId: string): string | number => {
+      if (kev.kind === "unavailable") return KEV_UNAVAILABLE_CELL;
+      if (kev.kind === "truncated") return KEV_TRUNCATED_CELL;
+      // Absent from an EXACT aggregate = a real zero, which is a different
+      // statement from the two above and the only one that may be a number.
+      return kev.byDevice[deviceId] ?? 0;
+    };
     const lines = sortedRows.map((d: any) => {
       const exc = activeExcByDevice[d.id];
-      const kevCount = kevByDevice ? (kevByDevice[d.id] || 0) : "";
       return [
         d.hostname, d.os, d.lifecycle?.osBuild ?? "", d.lifecycle?.state ?? "unknown",
         eolDateCell(d) ?? "", d.lifecycle?.daysSinceEol ?? "",
-        kevCount,
+        kevCell(d.id),
         exc ? exc.state : "", exc ? exc.expiresAt : "", exc?.owner ?? "",
       ].map(esc).join(",");
     });
@@ -516,9 +571,22 @@ export default function EolPage() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `eol-inventory-${new Date().toISOString().slice(0, 10)}.csv`;
+    // The export is ALL-TIME: it is every row in the table, and a KEV count is
+    // a stock (docs/decisions/2026-09-25-report-period-contract.md), so it
+    // describes the fleet now and is never scoped to a window. The `all` in the
+    // name says so, matching the convention `GET /reports/export/csv` uses —
+    // and this page has no period control, so there is no period to put here.
+    a.download = `eol-inventory-all-${new Date().toISOString().slice(0, 10)}.csv`;
     a.click();
     URL.revokeObjectURL(url);
+    // The file says so in its own cells, and the operator is told here too:
+    // a downloaded file is the one artifact that leaves the console, and a
+    // column of words is not a warning anyone asked for.
+    if (kev.kind === "truncated") {
+      showToast(`Export written with kevCount "${KEV_TRUNCATED_CELL}" for every row — ${kev.reason}. Those cells are not exact counts.`);
+    } else if (kev.kind === "unavailable") {
+      showToast(`Export written with kevCount "${KEV_UNAVAILABLE_CELL}" for every row — ${kev.reason}. Those cells are unknown, not zero.`);
+    }
   }
 
   const byState = summary?.byState || {};
@@ -579,8 +647,22 @@ export default function EolPage() {
                 meter={fleetPctEol === null ? undefined : <Meter pct={fleetPctEol} color="#ef4444" label={`${fleetPctEol}% of the fleet is past end of life`} />} />
               <Stat label="Mean days past EOL" value={countOrDash(summary?.meanDaysPastEol)} accent={(summary?.meanDaysPastEol ?? 0) > 0 ? "warning" : "default"}
                 sub="average time beyond vendor support for EOL hosts" />
-              <Stat label="KEV on EOL" value={countOrDash(summary?.kevOnEol)} accent={(summary?.kevOnEol ?? 0) > 0 ? "danger" : "accent"}
-                sub={(summary?.kevOnEol ?? 0) > 0 ? "open known-exploited findings on EOL hosts" : "no known-exploited findings on EOL hosts"} />
+              {/* The caption used to read
+                  `(summary?.kevOnEol ?? 0) > 0 ? … : "no known-exploited
+                  findings on EOL hosts"`, so an ABSENT summary rendered a
+                  clean all-clear in teal on the one tile whose number says a
+                  host is being actively exploited — a false zero in a
+                  "danger" font's absence. The value was already honest
+                  (`countOrDash` prints "—"); the caption was not. It now uses
+                  the same wording as the Fleet % EOL tile beside it, and a
+                  readable zero still reads as a real zero — an unreadable
+                  summary is a different state and must not borrow the
+                  healthy one. */}
+              <Stat label="KEV on EOL" value={countOrDash(summary?.kevOnEol)}
+                accent={!summary ? "default" : (summary?.kevOnEol ?? 0) > 0 ? "danger" : "accent"}
+                sub={!summary ? "lifecycle summary unavailable — not a zero"
+                  : (summary?.kevOnEol ?? 0) > 0 ? "open known-exploited findings on EOL hosts"
+                    : "no known-exploited findings on EOL hosts"} />
               <Stat label="Exception coverage" value={pctOrDash(coverage === null ? null : Math.round(coverage * 100))} accent="accent"
                 sub="EOL hosts with an active, unexpired exception"
                 meter={coverage === null ? undefined : <Meter pct={coverage * 100} color="#14b8a6" label={`${Math.round(coverage * 100)}% of EOL hosts covered by an active exception`} />} />
@@ -801,10 +883,19 @@ export default function EolPage() {
           </div>
         </div>
 
-        {/* Footer */}
+        {/* Footer. The export caption lives here rather than in a tooltip: a
+            downloaded file is the artifact that leaves the console, so the
+            scope of its numbers is stated on the page, not hidden behind a
+            hover. Both numbers in the file are all-time — a KEV count is a
+            stock, and a lifecycle date is a vendor fact, not a window. */}
         <div className="flex items-center justify-between text-2xs text-text-muted mono">
           <span>Computed from vendor release EOL dates by the ingest lifecycle detector</span>
           <span>{summary?.generatedAt ? `summary generated ${timeAgo(summary.generatedAt)}` : ""}</span>
+        </div>
+        <div className="text-2xs text-text-muted mono">
+          The CSV holds every row in the table above. Its kevCount is an all-time per-host total from
+          the server aggregate, never a period total; if that total could not be read, those cells read
+          &quot;unavailable&quot; rather than 0.
         </div>
 
         {/* Exception request modal (shared with the device detail page) */}
