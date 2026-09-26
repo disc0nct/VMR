@@ -4,6 +4,15 @@ import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb, parseJsonField, isSqliteUrl } from '../../lib/db.js';
 import { capArray } from '../../lib/cap.js';
 import { requireRole } from '../../middleware/auth.js';
+// THE canonical chain payload + verifier lives in lib/audit-chain.ts so the
+// operator gate (scripts/chain-check.ts) verifies with the SAME code as this
+// route instead of a weaker local copy. Re-exported here because the append
+// path below, the report module and the suites all import them from the route.
+import {
+  AUDIT_CHAIN_VERSION, CHAIN_GENESIS, chainPayload, eventMatches,
+  sortedChain, verifyChainReport, verifyChainDetailed, verifyChain, verifyChainWindow,
+} from '../../lib/audit-chain.js';
+export { AUDIT_CHAIN_VERSION, verifyChainDetailed, verifyChain } from '../../lib/audit-chain.js';
 export const auditRouter = Router();
 
 // Tenant scope for audit reads. Data reality: appendAudit stamps the LITERAL
@@ -38,23 +47,13 @@ export async function auditScope(req: any): Promise<{ where: any; tenantFiltered
 
 // Fallback in-memory chain when DB not available — real chain is in Prisma (sqlite file:./dev.db or postgres)
 let chain: any[] = [];
-let prevHash = 'genesis';
+let prevHash = CHAIN_GENESIS;
 // Drop counter: capArray evicts oldest rows in memory-only mode; the count is
 // surfaced via verify responses (chainScope 'fallback-truncated') so callers
 // never mistake a truncated window for a full chain.
 let fallbackDropped = 0;
 export function getAuditFallbackDropped(): number { return fallbackDropped; }
-export function __resetAuditFallbackForTests(): void { chain = []; prevHash = 'genesis'; fallbackDropped = 0; }
-
-// Canonical payload used BOTH when appending and verifying — any mismatch = tamper
-function chainPayload(e: any, prev: string): string {
-  return JSON.stringify({
-    id: e.id, tenantId: e.tenantId, actorId: e.actorId, action: e.action,
-    targetType: e.targetType, targetId: e.targetId,
-    beforeJson: e.beforeJson ?? null, afterJson: e.afterJson ?? null,
-    createdAt: e.createdAt, prevHash: prev,
-  });
-}
+export function __resetAuditFallbackForTests(): void { chain = []; prevHash = CHAIN_GENESIS; fallbackDropped = 0; }
 
 // Append-only chain (v2): stored rows are NEVER rewritten. Legacy rows hashed
 // with undefined-vs-null inconsistencies stay byte-identical on disk; the
@@ -69,7 +68,6 @@ function chainPayload(e: any, prev: string): string {
 // One-time guard: a PlatformSetting marker row ensures history is never re-rewritten
 // on every boot — after the first successful pass the flag short-circuits.
 const LEGACY_MIGRATION_FLAG = 'audit_legacy_migration_done';
-export const AUDIT_CHAIN_VERSION = '2';
 const CHAIN_VERSION_KEY = 'audit_chain_version';
 async function migrateLegacyChain(): Promise<void> {
   try {
@@ -80,7 +78,7 @@ async function migrateLegacyChain(): Promise<void> {
   try {
     rows = await prisma.auditEvent.findMany({ orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] });
   } catch { return; }
-  let prev = 'genesis';
+  let prev = CHAIN_GENESIS;
   let filled = 0;
   for (const e of rows) {
     const needsFill = e.hashChain == null || e.hashChain === 'temp' || e.prevHash == null;
@@ -172,7 +170,7 @@ async function appendDbOnce(event: any): Promise<any> {
     }
     const id = event.id || ('a' + crypto.randomUUID().replace(/-/g, '').slice(0, 20));
     const prevRow: any = await tx.auditEvent.findFirst({ orderBy: [{ createdAt: 'desc' }, { id: 'desc' }] });
-    const prev = prevRow?.hashChain || 'genesis';
+    const prev = prevRow?.hashChain || CHAIN_GENESIS;
     // Ensure strictly-increasing createdAt so verifyChain's createdAt ordering is unambiguous
     let createdAt = new Date();
     if (prevRow && new Date(createdAt).getTime() <= new Date(prevRow.createdAt).getTime()) {
@@ -320,9 +318,9 @@ auditRouter.get('/verify', async (req, res) => {
       afterJson: parseJsonField(e.afterJson),
       createdAt: e.createdAt.toISOString ? e.createdAt.toISOString() : String(e.createdAt),
     }));
-    const chainValid = verifyChainDetailed(mapped);
+    const chainReport = verifyChainReport(mapped);
     const scoped = await prisma.auditEvent.count({ where: scope.where }).catch(() => mapped.length);
-    return { chainValid: chainValid.valid, valid: chainValid.valid, legacyTolerated: chainValid.legacyTolerated, events: scoped, checkedAt: new Date().toISOString(), chainVersion: AUDIT_CHAIN_VERSION, chainScope: 'db' };
+    return { chainValid: chainReport.valid, valid: chainReport.valid, legacyTolerated: chainReport.legacyTolerated, events: scoped, checkedAt: new Date().toISOString(), chainVersion: AUDIT_CHAIN_VERSION, chainScope: 'db' };
   }, async () => {
     const chainValid = fallbackDropped > 0 ? null : verifyChain(chain);
     return { chainValid, valid: chainValid, events: chain.length, checkedAt: new Date().toISOString(), chainVersion: AUDIT_CHAIN_VERSION, chainScope: fallbackDropped > 0 ? 'fallback-truncated' : 'fallback', fallbackDropped };
@@ -337,7 +335,7 @@ auditRouter.get('/', async (req, res) => {
   // ?limit (default 100, max 500) + ?offset page the findMany so both the
   // payload AND the per-request hash recomputation stay bounded. `chainValid`
   // is a WINDOWED check over the returned page only (see verifyChainWindow) —
-  // not a full-chain check; full-chain verification is scripts/chain-check3.ts
+  // not a full-chain check; full-chain verification is scripts/chain-check.ts
   // / a future dedicated endpoint (documented follow-up). `total` is the
   // filtered count BEFORE pagination.
   const DEFAULT_LIMIT = 100;
@@ -415,114 +413,11 @@ auditRouter.get('/', async (req, res) => {
   res.json(data);
 });
 
-/**
- * Real hash-chain verification: recomputes sha256(prevHash || event-json) for every
- * event in chronological order and compares against stored hashChain.
- * Version-aware: v2-canonical payload first; on mismatch, a legacy variant
- * (explicit null-fill for scalar fields — pre-v2 appends hashed with
- * undefined-vs-null inconsistencies) is tried before declaring tamper. Returns
- * false ONLY when no known payload shape reproduces the stored hash (genuine
- * content tamper or link break).
- */
-function eventMatches(e: any, prev: string): 'canonical' | 'legacy' | null {
-  const [canonical, ...alts] = chainPayloadVariants(e, prev);
-  const h = crypto.createHash('sha256').update(canonical).digest('hex');
-  if (h === e.hashChain) return 'canonical';
-  for (const alt of alts) {
-    const lh = crypto.createHash('sha256').update(alt).digest('hex');
-    if (lh === e.hashChain) return 'legacy';
-  }
-  return null;
-}
-
-// Legacy payload shapes: pre-v2 appends hashed with undefined-vs-null
-// inconsistencies (e.g. `targetId: event.targetId` with NO `|| null` —
-// JSON.stringify DROPS undefined keys, so the stored hash covers a payload
-// without the key, while the row reads back with targetId NULL). Trying the
-// alternate shapes reproduces the original bytes without rewriting history.
-// A genuine content tamper matches NO shape (content differs in all of them).
-function chainPayloadVariants(e: any, prev: string): string[] {
-  const canonical = chainPayload(e, prev);
-  const fill = (v: any) => (v ?? null);
-  const filled = JSON.stringify({
-    id: fill(e.id), tenantId: fill(e.tenantId), actorId: fill(e.actorId), action: fill(e.action),
-    targetType: fill(e.targetType), targetId: fill(e.targetId),
-    beforeJson: e.beforeJson ?? null, afterJson: e.afterJson ?? null,
-    createdAt: e.createdAt, prevHash: prev,
-  });
-  // Drop-variant: omit null/undefined scalar IDENTITY keys (legacy
-  // undefined-drop). beforeJson/afterJson stay as-is (null-included):
-  // appends have always null-filled those, only targetId-style scalars were
-  // historically unguarded — dropping a null beforeJson would reproduce a
-  // shape no writer ever produced and risk false-accepting tamper-adjacent
-  // rows, so it is deliberately NOT tried.
-  const dropped: any = {
-    id: e.id, tenantId: e.tenantId, actorId: e.actorId, action: e.action,
-    targetType: e.targetType, targetId: e.targetId,
-    beforeJson: e.beforeJson ?? null, afterJson: e.afterJson ?? null,
-    createdAt: e.createdAt, prevHash: prev,
-  };
-  for (const k of ['id', 'tenantId', 'actorId', 'action', 'targetType', 'targetId']) {
-    if (dropped[k] == null) delete dropped[k];
-  }
-  return [canonical, JSON.stringify(dropped), filled];
-}
-
-function sortedChain(events: any[]): any[] {
-  // Same deterministic order as the append path: createdAt asc, id asc tie-break
-  return [...events].sort((a, b) => {
-    const d = new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
-    return d !== 0 ? d : String(a.id).localeCompare(String(b.id));
-  });
-}
-
-// Detailed verdict: valid + how many rows only matched the legacy shape.
-// legacyTolerated > 0 means "intact, but N pre-v2 rows" — never a rewrite,
-// never silent: the count is surfaced by GET /verify.
-export function verifyChainDetailed(events: any[]): { valid: boolean; legacyTolerated: number } {
-  if (!events.length) return { valid: true, legacyTolerated: 0 };
-  const sorted = sortedChain(events);
-  let prev = 'genesis';
-  let legacyTolerated = 0;
-  for (const e of sorted) {
-    const m = eventMatches(e, prev);
-    if (!m) return { valid: false, legacyTolerated };
-    if (m === 'legacy') legacyTolerated++;
-    prev = e.hashChain;
-  }
-  return { valid: true, legacyTolerated };
-}
-
-export function verifyChain(events: any[]): boolean {
-  return verifyChainDetailed(events).valid;
-}
-
-/**
- * WINDOWED chain verification for paginated pages (audit fix 2b): recomputes
- * sha256 over ONLY the returned page in chronological order, anchoring at the
- * page's OLDEST event's stored prevHash (the link back to the preceding global
- * event is trusted, not recomputed — that row is outside the window).
- * Detects tampering within the window and any break in the sealed links
- * between page rows. This is NOT a full-chain check: tampering of events
- * before/after the page window is out of scope here. Full-chain verification
- * exists as a script (scripts/chain-check3.ts); a dedicated full-chain API
- * endpoint is a documented follow-up.
- */
-function verifyChainWindow(events: any[]): boolean {
-  if (!events.length) return true;
-  const sorted = [...events].sort((a, b) => {
-    const d = new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
-    return d !== 0 ? d : String(a.id).localeCompare(String(b.id));
-  });
-  let prev: string = sorted[0].prevHash || 'genesis';
-  for (const e of sorted) {
-    // Tolerant like the full-chain verifier: pre-v2 rows match the legacy
-    // shape instead of failing the window as false tamper.
-    if (!eventMatches(e, prev)) return false;
-    prev = e.hashChain;
-  }
-  return true;
-}
+// The verifier itself — chainPayload / eventMatches / chainPayloadVariants /
+// sortedChain / verifyChainDetailed / verifyChain / verifyChainWindow — now
+// lives in src/lib/audit-chain.ts and is re-exported above, so this route and
+// the operator gate (scripts/chain-check.ts) can never drift apart. The
+// pre-v2 legacy payload shapes it still tolerates are documented there.
 
 // Direct appends are SuperAdmin-only AND gated behind ALLOW_AUDIT_WRITE (default off):
 // no frontend UI calls POST /api/v1/audit (audit page only GETs; server code uses
