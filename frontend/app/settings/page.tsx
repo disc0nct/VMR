@@ -146,7 +146,7 @@ export default function SettingsPage() {
     maintenance_windows: "Maintenance windows",
   };
 
-  async function update(key: string, value: string) {
+  async function update(key: string, value: string): Promise<boolean> {
     setMsg("");
     try {
       await fetchApi("/settings", { method: "PUT", json: { key, value } });
@@ -165,6 +165,7 @@ export default function SettingsPage() {
           : `${label} updated.`);
       }
       setMsgOk(true); load();
+      return true;
     } catch (e: any) {
       const err = e?.status ? String(e.message || "").slice(0, 80) : "";
       setMsg(!e || e.status == null
@@ -173,8 +174,33 @@ export default function SettingsPage() {
           ? "You need SuperAdmin permissions to change settings."
           : `Couldn't save the setting (${e.status})${err ? `: ${err}` : ""}.`));
       setMsgOk(false);
+      // The switch the operator just flipped is NOT in this state any more.
+      // `load()` only runs on the success path, so without an explicit revert
+      // the UI keeps claiming the new value until something else reloads the
+      // page - an operator turning auto-remediation OFF on a 403 would keep
+      // reading "OFF" while the server still patches the fleet.
+      return false;
+    } finally {
+      setTimeout(() => setMsg(""), 5000);
     }
-    setTimeout(() => setMsg(""), 5000);
+  }
+
+  /**
+   * Optimistic toggle with a revert-on-failure contract, shared by every
+   * switch on this page. The old shape was `setX(v); update(key, ...)` in each
+   * of four places, and the catch in `update` only set a message - the state
+   * diverged silently. One helper, one contract, and the busy key doubles as
+   * the disabled reason so a double click cannot fire two PUTs.
+   */
+  const [savingKey, setSavingKey] = useState<string | null>(null);
+  async function toggleSetting(key: string, current: boolean, apply: (v: boolean) => void) {
+    if (!canManageSettings || savingKey) return;
+    const next = !current;
+    apply(next);
+    setSavingKey(key);
+    const ok = await update(key, next ? "true" : "false");
+    if (!ok) apply(current);
+    setSavingKey((k) => (k === key ? null : k));
   }
 
   const [triggerArmed, setTriggerArmed] = useState(false);
@@ -349,11 +375,11 @@ export default function SettingsPage() {
             {/* Auto-remediation */}
             <Card title="Remediation" subtitle="Controls automatic patching behavior">
               <Toggle k="auto_remediation_enabled" label="Auto-remediation" desc="When ON: every open finding above the policy risk threshold (new discoveries AND the existing backlog) gets a pkg_update task, auto-dispatched through maintenance-window/mutex/precheck gates, re-scanned and auto-verified. Requires an auto_remediate policy (riskThreshold, allowActions, requireApproval)."
-                on={autoRem} onToggle={() => { const v = !autoRem; setAutoRem(v); update("auto_remediation_enabled", v ? "true" : "false"); }}
-                disabled={!canManageSettings} reason={canManageSettings ? undefined : `Requires SuperAdmin — you are ${roleLabel}.`} />
+                on={autoRem} onToggle={() => toggleSetting("auto_remediation_enabled", autoRem, setAutoRem)}
+                disabled={!canManageSettings || !!savingKey} reason={canManageSettings ? undefined : `Requires SuperAdmin — you are ${roleLabel}.`} />
               <Toggle k="auto_verify_remediation" label="Auto-verify after remediation" desc="When ON, a fresh scan is requested when a task succeeds, and the task is verified automatically once that inventory confirms the fix — no manual Verify click. OFF returns to the old flow: success waits for a manual Verify against whatever inventory exists."
-                on={autoVerify} onToggle={() => { const v = !autoVerify; setAutoVerify(v); update("auto_verify_remediation", v ? "true" : "false"); }}
-                disabled={!canManageSettings} reason={canManageSettings ? undefined : `Requires SuperAdmin — you are ${roleLabel}.`} />
+                on={autoVerify} onToggle={() => toggleSetting("auto_verify_remediation", autoVerify, setAutoVerify)}
+                disabled={!canManageSettings || !!savingKey} reason={canManageSettings ? undefined : `Requires SuperAdmin — you are ${roleLabel}.`} />
               {/* Dry-run preview: what would auto-remediation do right now? */}
               <div className="pt-2 flex items-center gap-2 flex-wrap">
                 <Button variant="secondary" size="sm" loading={previewLoading} onClick={loadPreview}>Preview what would be created</Button>
@@ -431,13 +457,21 @@ export default function SettingsPage() {
                     <div className="text-xs text-text-secondary mt-1 leading-relaxed">Additionally requests scans from the server (honored by every online agent) for devices no scan_freq policy covers. Policy crons (Policies page) always win.</div>
                     <div className="flex items-center gap-2 mt-2">
                       <span className="text-2xs font-mono uppercase tracking-wide text-text-muted">group</span>
+                      {/* `default_scan_group` is written by the same
+                          PUT /settings route as the toggles, which is
+                          requireRole('SuperAdmin') — it was the one control on
+                          this card left ungated, so a TenantAdmin typed a
+                          group and ate a 403. */}
                       <Input
                         defaultValue={settings.default_scan_group || "*"}
                         aria-label="Default scan scheduler group ('*' for all)"
                         className="max-w-40 mono text-xs"
                         placeholder="*"
-                        onBlur={(e) => { const v = String((e.target as HTMLInputElement).value || "*").trim() || "*"; if (v !== (settings.default_scan_group || "")) update("default_scan_group", v); }}
+                        disabled={!canManageSettings || !!savingKey}
+                        title={canManageSettings ? undefined : `Requires SuperAdmin — you are ${roleLabel}.`}
+                        onBlur={(e) => { if (!canManageSettings) return; const v = String((e.target as HTMLInputElement).value || "*").trim() || "*"; if (v !== (settings.default_scan_group || "")) update("default_scan_group", v); }}
                       />
+                      {!canManageSettings && <span className="text-2xs text-text-muted">Requires SuperAdmin — you are {roleLabel}.</span>}
                     </div>
                   </div>
                   <div className="flex gap-1 shrink-0">
@@ -527,13 +561,13 @@ export default function SettingsPage() {
                 <Toggle k="trivy_auto_update_engine" label="Auto-update engine binary"
                   desc="When a new Trivy release is detected upstream, the server mirror fetches and stages the new build automatically. Agents provision the new engine at their next install/scan cycle."
                   on={trivy?.autoUpdateEngine ?? true}
-                  onToggle={() => { const v = !(trivy?.autoUpdateEngine ?? true); setTrivy((t: any) => ({ ...t, autoUpdateEngine: v })); update("trivy_auto_update_engine", v ? "true" : "false"); }}
-                  disabled={!canManageSettings} reason={canManageSettings ? undefined : `Requires SuperAdmin — you are ${roleLabel}`} />
+                  onToggle={() => toggleSetting("trivy_auto_update_engine", trivy?.autoUpdateEngine ?? true, (v) => setTrivy((t: any) => ({ ...t, autoUpdateEngine: v })))}
+                  disabled={!canManageSettings || !!savingKey} reason={canManageSettings ? undefined : `Requires SuperAdmin — you are ${roleLabel}`} />
                 <Toggle k="trivy_auto_update_db" label="Auto-update database (trivy-db)"
                   desc="Keeps the mirrored vulnerability DB fresh — the seed re-syncs on a daily schedule (and whenever a check finds it older than 24h). Agents seed their local cache from this mirror."
                   on={trivy?.autoUpdateDb ?? true}
-                  onToggle={() => { const v = !(trivy?.autoUpdateDb ?? true); setTrivy((t: any) => ({ ...t, autoUpdateDb: v })); update("trivy_auto_update_db", v ? "true" : "false"); }}
-                  disabled={!canManageSettings} reason={canManageSettings ? undefined : `Requires SuperAdmin — you are ${roleLabel}`} />
+                  onToggle={() => toggleSetting("trivy_auto_update_db", trivy?.autoUpdateDb ?? true, (v) => setTrivy((t: any) => ({ ...t, autoUpdateDb: v })))}
+                  disabled={!canManageSettings || !!savingKey} reason={canManageSettings ? undefined : `Requires SuperAdmin — you are ${roleLabel}`} />
               </div>
             </Card>
 
@@ -568,8 +602,8 @@ export default function SettingsPage() {
             <Card title="Package mirror" subtitle="Built-in winget/choco/choco-legacy + staged app installers">
               <Toggle k="package_mirror_retain_server" label="Keep packages on server"
                 desc="When ON, staged app installers stay on this server's disk after serving, so air-gapped hosts can always provision from the mirror. When OFF, the server is a pass-through cache: it fetches the installer upstream on demand, streams it to the agent, and deletes it right after serving (saves disk, needs internet)."
-                on={retainPkgs} onToggle={() => { const v = !retainPkgs; setRetainPkgs(v); update("package_mirror_retain_server", v ? "true" : "false"); }}
-                disabled={!canManageSettings} reason={canManageSettings ? undefined : `Requires SuperAdmin — you are ${roleLabel}.`} />
+                on={retainPkgs} onToggle={() => toggleSetting("package_mirror_retain_server", retainPkgs, setRetainPkgs)}
+                disabled={!canManageSettings || !!savingKey} reason={canManageSettings ? undefined : `Requires SuperAdmin — you are ${roleLabel}.`} />
               <div className="pt-3 mt-1 border-t border-[var(--border-default)] space-y-3">
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <span className="text-2xs font-mono uppercase tracking-wide text-text-muted">Mirrored managers</span>
