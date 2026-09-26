@@ -1,0 +1,97 @@
+/**
+ * Ratchet on the silent-skip guard.
+ *
+ * `if (!(await isDbAvailable())) return;` makes a test report success without
+ * asserting anything. There are currently BASELINE of them; this test fails if
+ * the number RISES, and passes if it falls. That makes the debt visible and
+ * non-growing without pretending it has been paid.
+ *
+ * Deliberately a count and not a per-file list: a per-file list rots the moment
+ * a file is renamed or a lane legitimately deletes a test, and a ratchet that
+ * cries wolf gets disabled. The count moves only when a real edit moves it.
+ *
+ * The count is a fingerprint, not a tripwire for style. When you remove guards,
+ * lower BASELINE in the same commit and say in the message which file you
+ * migrated. When you ADD a guard, this test fails - which is the point.
+ */
+import { describe, it, expect } from "vitest";
+import fs from "node:fs";
+import path from "node:path";
+
+/**
+ * Counted 2026-09-26 by this detector across backend/src and backend/tests. An
+ * earlier ad-hoc scan said 373; the difference is the `return;` variant and
+ * lines carrying a trailing comment, which the line-by-line union catches. The
+ * detector's own number is the baseline, because a baseline that disagrees with
+ * the thing enforcing it is worse than no baseline.
+ */
+const BASELINE = 376;
+
+const ROOT = path.resolve(import.meta.dirname, "..");
+
+const SILENT_SKIP = /if\s*\(\s*!\s*(?:\(\s*)?\s*(?:await\s+)?isDbAvailable\s*\(\s*\)\s*(?:\))?\s*\)\s*return\b/g;
+
+/** The same shape with a bare `return` and no semicolon, and the throwless variants. */
+const ALSO_SILENT = /if\s*\(\s*!\s*(?:\(\s*)?\s*(?:await\s+)?isDbAvailable\s*\(\s*\)\s*(?:\))?\s*\)\s*(?:return|return;)\s*$/gm;
+
+function walk(dir: string, out: string[] = []): string[] {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name === "node_modules" || entry.name === "dist") continue;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) walk(full, out);
+    else if (/\.test\.tsx?$/.test(entry.name)) out.push(full);
+  }
+  return out;
+}
+
+function countGuards(): { total: number; files: number; worst: Array<[string, number]> } {
+  const files = [...walk(path.join(ROOT, "src")), ...walk(path.join(ROOT, "tests"))];
+  let total = 0;
+  const perFile: Array<[string, number]> = [];
+  for (const f of files) {
+    const src = fs.readFileSync(f, "utf8");
+    SILENT_SKIP.lastIndex = 0;
+    ALSO_SILENT.lastIndex = 0;
+    // The two patterns overlap on the same construct, so count the union per
+    // file by scanning line by line rather than summing two regex passes.
+    const n = src
+      .split(/\r?\n/)
+      .filter((line) => SILENT_SKIP.test(line) || ALSO_SILENT.test(line)).length;
+    SILENT_SKIP.lastIndex = 0;
+    ALSO_SILENT.lastIndex = 0;
+    if (n > 0) {
+      total += n;
+      perFile.push([path.relative(ROOT, f).replace(/\\/g, "/"), n]);
+    }
+  }
+  perFile.sort((a, b) => b[1] - a[1]);
+  return { total, files: perFile.length, worst: perFile.slice(0, 8) };
+}
+
+describe("silent-skip guard ratchet", () => {
+  const { total, files, worst } = countGuards();
+
+  it("has not grown", () => {
+    expect(
+      total,
+      `silent-skip guards rose from ${BASELINE} to ${total} across ${files} files.\n` +
+        `A new \`if (!(await isDbAvailable())) return;\` makes a test report success ` +
+        `without asserting anything. Use requireDb() from tests/require-db.ts, which ` +
+        `throws on a missing DATABASE_URL and retries a contended probe instead of ` +
+        `skipping.\n` +
+        `If you legitimately removed guards, lower BASELINE (currently ${BASELINE}) in ` +
+        `the same commit and name the files you migrated. Worst offenders now:\n` +
+        worst.map(([f, n]) => `    ${n}  ${f}`).join("\n")
+    ).toBeLessThanOrEqual(BASELINE);
+  });
+
+  it("actually counts something, so it cannot pass by finding nothing", () => {
+    // A regex that silently matches nothing would make this ratchet permanently
+    // green, which is the failure mode it exists to prevent. Prove the detector
+    // works on a known input.
+    const known = "if (!(await isDbAvailable())) return;";
+    SILENT_SKIP.lastIndex = 0;
+    expect(SILENT_SKIP.test(known)).toBe(true);
+    expect(total).toBeGreaterThan(0);
+  });
+});
