@@ -72,7 +72,12 @@ export async function isMaintenanceWindowsEnforced(): Promise<boolean> {
 settingsRouter.use('/', asyncHandler(authRequired));
 
 settingsRouter.get('/', asyncHandler(async (_req: any, res) => {
-  if (!(await isDbAvailable())) return res.status(503).json({ error: 'Settings require DB' });
+  // P1 Task 31: the code travels WITH the refusal. `PUT /settings` below has
+  // always sent `code: 'DB_UNAVAILABLE'`; the read did not, so the console could
+  // only tell a database outage from a proxy's 503 by inferring from the status —
+  // and a console that cannot name the outage renders a complete settings page
+  // out of the hardcoded defaults it was left holding.
+  if (!(await isDbAvailable())) return res.status(503).json({ error: 'Settings require DB', code: 'DB_UNAVAILABLE' });
   const rows = await prisma.platformSetting.findMany();
   const map: Record<string, string> = {};
   for (const r of rows) map[r.key] = r.value;
@@ -105,13 +110,18 @@ settingsRouter.put('/', requireRole('SuperAdmin'), asyncHandler(async (req: any,
   // when the durable append had failed — so the change was applied and
   // unattributable. There is no demo mode for settings: the GET already refuses
   // without a database, so the fallback is the same refusal.
-  await withDurableWrite(
+  //
+  // P1 Task 31: the answer is the STORED ROW, not an echo of the request. The
+  // console now takes local state from this value rather than from what the
+  // operator typed, so a caller that gets back something else is told what the
+  // server is actually running instead of believing its own request.
+  const stored = await withDurableWrite(
     async (tx: any) => tx.platformSetting.upsert({ where: { key }, update: { value }, create: { key, value } }),
-    () => ({ action: 'setting.updated', targetType: 'setting', targetId: key, afterJson: { key, value } }),
+    (tx: any, row: any) => ({ action: 'setting.updated', targetType: 'setting', targetId: key, afterJson: { key, value: row?.value ?? value } }),
     async () => { throw new VmrError('DB_UNAVAILABLE', 'Settings require DB'); },
     { op: 'settings:update' },
   );
-  res.json({ ok: true, key, value });
+  res.json({ ok: true, key: stored?.key ?? key, value: stored?.value ?? value });
 }));
 
 settingsRouter.get('/auto-remediation', asyncHandler(async (_req: any, res) => {
@@ -155,7 +165,11 @@ function trivyStatusPayload() {
 }
 
 settingsRouter.get('/trivy', asyncHandler(async (_req: any, res) => {
-  if (!(await isDbAvailable())) return res.status(503).json({ error: 'Settings require DB' });
+  // Same typed refusal as the read above and the write below (P1 Task 31): the
+  // console must be able to NAME the outage rather than infer it from a 503, and
+  // this read is the only thing standing between "the server said nothing" and
+  // two auto-update switches drawn as ON.
+  if (!(await isDbAvailable())) return res.status(503).json({ error: 'Settings require DB', code: 'DB_UNAVAILABLE' });
   const rows = await prisma.platformSetting.findMany({ where: { key: { in: ['trivy_update_available', 'trivy_last_checked', 'trivy_auto_update_engine', 'trivy_auto_update_db'] } } });
   const map: Record<string, string> = {};
   for (const r of rows) map[r.key] = r.value;

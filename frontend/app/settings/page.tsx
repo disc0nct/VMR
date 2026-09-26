@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Check, Radar, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
 import Link from "next/link";
 import { Shell, PageHeader, Content } from "../../components/shell";
@@ -8,12 +8,113 @@ import { PopupToast } from "../../components/toast";
 import { useAuth } from "../../components/auth";
 import { AlertDialog, Alert, Chip, Input, Switch, Tooltip, Button as HeroButton } from "@heroui/react";
 import { fetchApi, fetchRaw, getApiBase } from "../../components/api";
+import { actionResultFromError, actionResultFromResponse, type ActionResult } from "../../lib/action-result";
+import { API_CONTRACT_ERROR_CODE } from "../../components/api";
 
+/**
+ * The one report channel for a settings mutation.
+ *
+ * `ActionResult` is the typed contract (P1 Task 8's vocabulary, consumed here as
+ * this task's plan requires): the STATUS is decided by the server's code and the
+ * HTTP status, never by searching an English sentence. The page used to pass
+ * `ok={msgOk}` and let `PopupToast` infer the rest from the message text, which
+ * is how "Couldn't save the setting (503): Settings require DB" — a database
+ * outage on a platform-wide auto-remediation write — was rendered as a green
+ * checkmark: none of /fail|error|requires|network|invalid|refused|expired/
+ * appear in it.
+ */
+/** Human-readable names for settings keys — the popup toast shows these,
+ *  never the raw snake_case key. */
+const SETTING_LABELS: Record<string, string> = {
+  auto_remediation_enabled: "Auto-remediation",
+  auto_verify_remediation: "Auto-verify after remediation",
+  package_mirror_retain_server: "Keep packages on server",
+  trivy_auto_update_engine: "Auto-update engine binary",
+  trivy_auto_update_db: "Auto-update database (trivy-db)",
+  maintenance_windows: "Maintenance windows",
+  kev_two_approvals: "KEV requires two approvals",
+  default_scan_group: "Default scan group",
+  scan_frequency_hours: "Scan frequency",
+};
+
+function labelFor(key: string): string {
+  return SETTING_LABELS[key] || key.replace(/_/g, " ");
+}
+
+/**
+ * The settings MAP, or null when the body is not one.
+ *
+ * The map-shaped sibling of `requireArrayField` (`components/api.ts`): a MISSING
+ * `settings` key is a failure, not an empty configuration, and a value that is
+ * not a string is not a setting. The old page read `d.settings` in an `if` with
+ * no else, so every one of those bodies left the switches showing their
+ * hardcoded literals as though they had been read.
+ */
+export function readSettingsMap(body: unknown): Record<string, string> | null {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return null;
+  const raw = (body as Record<string, unknown>).settings;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof v !== "string") return null;
+    out[k] = v;
+  }
+  return out;
+}
+
+function settingFailure(e: unknown, key: string, roleLabel: string): ActionResult {
+  const label = labelFor(key);
+  const err = (e ?? {}) as { status?: unknown; code?: unknown; message?: unknown };
+  const body: Record<string, unknown> = {};
+  if (typeof err.code === "string" && err.code.trim()) body.code = err.code.trim();
+  if (typeof err.message === "string" && err.message.trim()) body.error = err.message;
+  const httpStatus = typeof err.status === "number" ? err.status : null;
+
+  if (httpStatus === null) {
+    // No HTTP status at all: the request never got an answer.
+    if (typeof body.code === "string" && body.code === API_CONTRACT_ERROR_CODE) {
+      return { ok: false, status: "danger", code: body.code, message: `${label}: ${String(body.error ?? "")}` };
+    }
+    return { ok: false, status: "danger", code: "NETWORK", message: `${label}: Network error — cannot reach API (is backend on :3001?)` };
+  }
+  const r = actionResultFromResponse({ ok: false, status: httpStatus, body });
+  // A 401/403 is a PERMISSION answer. Say that in the operator's words, keyed on
+  // the code the server sent — not on the words of whatever message it chose.
+  if (r.code === "FORBIDDEN" || r.code === "AUTH_REQUIRED") {
+    return { ...r, message: `${label} needs SuperAdmin permissions — you are signed in as ${roleLabel}.` };
+  }
+  // Anything else: lead with the STATUS and the CODE, because the server's own
+  // sentence rarely says what happened. "Auto-remediation: Settings require DB"
+  // leaves an operator unable to tell a refused write from a lost one and unable
+  // to tell whether to retry — the code is `DB_UNAVAILABLE` and it is retryable.
+  const code = r.code ? ` ${r.code}` : "";
+  return { ...r, message: `${label} was NOT saved (${httpStatus}${code}): ${r.message}` };
+}
+
+function settingSuccessMessage(key: string, serverValue: string): string {
+  const label = labelFor(key);
+  if (key === "auto_remediation_enabled") {
+    return serverValue === "true"
+      ? "Auto-remediation is now ON — vulnerable packages will be patched automatically after each scan."
+      : "Auto-remediation is now OFF — agents will no longer patch automatically.";
+  }
+  if (key === "auto_verify_remediation") {
+    return serverValue === "true"
+      ? "Auto-verify is now ON — successful tasks are re-scanned and verified automatically."
+      : "Auto-verify is now OFF — successful tasks wait for a manual Verify click.";
+  }
+  if (serverValue === "true" || serverValue === "false") {
+    return `${label} is now ${serverValue === "true" ? "ON" : "OFF"}.`;
+  }
+  return `${label} is now ${serverValue}.`;
+}
 
 // Module-scope Toggle (hoisted out of SettingsPage so it is not re-created on
-// every render). `k` is the platform-setting key — kept for readability and
-// the static layout tests, not used in the render body.
-function Toggle({ k, label, desc, on, onToggle, disabled, reason }: { k: string; label: string; desc: string; on: boolean; onToggle: () => void; disabled?: boolean; reason?: string }) {
+// every render). `k` is the platform-setting key — kept for readability, not
+// used in the render body. `on === null` is the third state: UNKNOWN, meaning
+// the server never answered, which must not be drawn as a value.
+function Toggle({ k, label, desc, on, onToggle, disabled, reason }: { k: string; label: string; desc: string; on: boolean | null; onToggle: () => void; disabled?: boolean; reason?: string }) {
+  const unknown = on === null;
   return (
     <div className="flex items-start justify-between gap-4 py-3 border-b border-[var(--border-default)] last:border-0">
       <div className="flex-1 min-w-0">
@@ -22,11 +123,11 @@ function Toggle({ k, label, desc, on, onToggle, disabled, reason }: { k: string;
         {disabled && reason && <div className="text-xs text-text-muted mt-1">{reason}</div>}
       </div>
       <div className="flex items-center gap-2 shrink-0 pt-0.5">
-        <Chip color={on ? "success" : "default"} variant="soft" size="sm">{on ? "ON" : "OFF"}</Chip>
+        <Chip color={unknown ? "warning" : on ? "success" : "default"} variant="soft" size="sm">{unknown ? "unknown" : on ? "ON" : "OFF"}</Chip>
         <Tooltip>
           <Tooltip.Trigger>
             <span>
-              <Switch isSelected={on} onChange={() => onToggle()} isDisabled={disabled} aria-label={label} size="sm">
+              <Switch isSelected={on === true} onChange={() => onToggle()} isDisabled={disabled || unknown} aria-label={label} size="sm">
                 <Switch.Content>
                   <Switch.Control>
                     <Switch.Thumb />
@@ -46,14 +147,24 @@ export default function SettingsPage() {
   const auth = useAuth();
   const [settings, setSettings] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
-  const [msg, setMsg] = useState("");
+  /**
+   * Did the server actually answer `GET /settings`?
+   *
+   * "unknown" is a THIRD state and it is the whole point of this task. The page
+   * used to keep `settings` at `{}` and the three switches at their hardcoded
+   * literals when the read failed, so a 503 rendered a complete, healthy
+   * settings page — "Maintenance windows ON", "Auto-remediation OFF" — for a
+   * server that had said nothing at all. An unanswered question is not an
+   * answer, and it must not be drawn as one.
+   */
+  const [readState, setReadState] = useState<"loading" | "ok" | "failed">("loading");
+  const [notice, setNotice] = useState<ActionResult | null>(null);
   const [autoRem, setAutoRem] = useState(false);
   const [autoVerify, setAutoVerify] = useState(true);
   // Package-mirror retention (v2): ON (default) keeps staged app MSIs on
   // server disk for air-gapped serving; OFF makes the server a pass-through
   // cache (fetch upstream, stream to agent, delete after serving).
   const [retainPkgs, setRetainPkgs] = useState(true);
-  const [msgOk, setMsgOk] = useState(false);
   const [dangerModal, setDangerModal] = useState<null | "layout" | "settings" | "fleet">(null);
   const [resetConfirm, setResetConfirm] = useState("");
   const [resetResult, setResetResult] = useState("");
@@ -63,12 +174,17 @@ export default function SettingsPage() {
   // reset is NOT Operator-allowed server-side, so it isn't here either.
   const canManageSettings = auth.isSuperAdmin;
   const roleLabel = auth.user?.role || "not signed in";
+  const known = readState === "ok";
 
   useEffect(() => { auth.load(); load(); loadTrivy(); loadMirrors(); }, []);
 
   // --- Trivy engine & DB lifecycle ---
   const [trivy, setTrivy] = useState<any | null>(null);
   const [trivyLoading, setTrivyLoading] = useState(true);
+  // Same third state for the trivy read: `trivy?.autoUpdateEngine ?? true` turned
+  // "the server said nothing" into a confident ON, and a press from there would
+  // have sent `"false"` for a setting the operator never read.
+  const [trivyRead, setTrivyRead] = useState<"loading" | "ok" | "failed">("loading");
   const [trivyChecking, setTrivyChecking] = useState(false);
   const [trivyCheckResult, setTrivyCheckResult] = useState("");
 
@@ -76,6 +192,25 @@ export default function SettingsPage() {
   const [managers, setManagers] = useState<any | null>(null);
   const [packages, setPackages] = useState<any | null>(null);
   const [mirrorsLoading, setMirrorsLoading] = useState(true);
+  /**
+   * The scan-group field's in-progress text.
+   *
+   * It was an uncontrolled `Input` with `defaultValue` and an `onBlur` that read
+   * `e.target.value`, so a REFUSED write left the typed group sitting in the
+   * field with nothing to undo it — the console went on scheduling the whole
+   * fleet's scans into a group the server had never accepted. Controlled, so the
+   * write contract can put the server's value back.
+   */
+  const [groupDraft, setGroupDraft] = useState<string | null>(null);
+
+  // --- The one report channel ---
+  const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => { if (noticeTimer.current) clearTimeout(noticeTimer.current); }, []);
+  function report(r: ActionResult) {
+    if (noticeTimer.current) clearTimeout(noticeTimer.current);
+    setNotice(r);
+    noticeTimer.current = setTimeout(() => setNotice(null), r.status === "danger" ? 10000 : 5000);
+  }
 
   function loadMirrors() {
     setMirrorsLoading(true);
@@ -102,9 +237,21 @@ export default function SettingsPage() {
   })();
 
   function loadTrivy() {
-    fetchApi("/settings/trivy")
-      .then(d => setTrivy(d))
-      .catch(() => setTrivy(null))
+    setTrivyLoading(true);
+    return fetchApi("/settings/trivy")
+      .then(d => {
+        // The two toggles this read drives MUST be booleans in the body. A 200
+        // that is missing them is not a reading of "off" — it is no reading at
+        // all, and drawing it as OFF would be the same lie as drawing it as ON.
+        if (!d || typeof d.autoUpdateEngine !== "boolean" || typeof d.autoUpdateDb !== "boolean") {
+          const e: any = new Error("The trivy read did not carry autoUpdateEngine/autoUpdateDb booleans.");
+          e.code = API_CONTRACT_ERROR_CODE;
+          throw e;
+        }
+        setTrivy(d);
+        setTrivyRead("ok");
+      })
+      .catch(() => { setTrivy(null); setTrivyRead("failed"); })
       .finally(() => setTrivyLoading(false));
   }
 
@@ -125,82 +272,182 @@ export default function SettingsPage() {
     setTimeout(() => setTrivyCheckResult(""), 12000);
   }
 
-  function load() {
-    fetchApi("/settings").then(d => {
-      if (d.settings) {
-        setSettings(d.settings);
-        setAutoRem(d.settings.auto_remediation_enabled === "true");
-        setAutoVerify(d.settings.auto_verify_remediation !== "false"); // default ON
-        setRetainPkgs(d.settings.package_mirror_retain_server !== "false"); // default ON
-      }
-      setLoading(false);
-    }).catch(() => { setLoading(false); setMsg("Cannot reach API — is backend on :3001?"); });
-  }
-
-  // Human-readable names for settings keys — the popup toast shows these,
-  // never the raw snake_case key.
-  const SETTING_LABELS: Record<string, string> = {
-    auto_remediation_enabled: "Auto-remediation",
-    auto_verify_remediation: "Auto-verify after remediation",
-    package_mirror_retain_server: "Keep packages on server",
-    maintenance_windows: "Maintenance windows",
-  };
-
-  async function update(key: string, value: string): Promise<boolean> {
-    setMsg("");
+  /**
+   * The authoritative settings read, SEQUENCED.
+   *
+   * Two things were wrong with the old `if (d.settings) { ... }`:
+   *  1. It had no failure branch. `settings` stayed `{}` and every switch stayed
+   *     at its hardcoded literal, so a 503 (a database outage — `GET /settings`
+   *     refuses without one) rendered a complete, healthy settings page.
+   *  2. It was unsequenced, and it ran after EVERY write. Two overlapping writes
+   *     whose reloads resolved out of order let the older snapshot land last and
+   *     silently un-apply a change the server had committed. `readSeq` drops a
+   *     read that a newer one has already superseded.
+   */
+  const readSeq = useRef(0);
+  async function load(): Promise<void> {
+    const seq = ++readSeq.current;
     try {
-      await fetchApi("/settings", { method: "PUT", json: { key, value } });
-      const label = SETTING_LABELS[key] || key.replace(/_/g, " ");
-      if (key === "auto_remediation_enabled") {
-        setMsg(value === "true"
-          ? "Auto-remediation is now ON — vulnerable packages will be patched automatically after each scan."
-          : "Auto-remediation is now OFF — agents will no longer patch automatically.");
-      } else if (key === "auto_verify_remediation") {
-        setMsg(value === "true"
-          ? "Auto-verify is now ON — successful tasks are re-scanned and verified automatically."
-          : "Auto-verify is now OFF — successful tasks wait for a manual Verify click.");
-      } else {
-        setMsg(value === "true" || value === "false"
-          ? `${label} is now ${value === "true" ? "ON" : "OFF"}.`
-          : `${label} updated.`);
+      const d = await fetchApi("/settings");
+      // A settings MAP. A body that is not one is a failed read, not a set of
+      // defaults — the sibling of `requireArrayField` for a map, and the
+      // difference between "no auto-remediation row" and "the server said
+      // nothing".
+      const map = readSettingsMap(d);
+      if (map === null) {
+        const e: any = new Error("The response did not carry a settings map of string values.");
+        e.code = API_CONTRACT_ERROR_CODE;
+        throw e;
       }
-      setMsgOk(true); load();
-      return true;
+      if (seq !== readSeq.current) return; // a newer read already answered
+      setSettings(map);
+      setAutoRem(map.auto_remediation_enabled === "true");
+      setAutoVerify(map.auto_verify_remediation !== "false"); // default ON
+      setRetainPkgs(map.package_mirror_retain_server !== "false"); // default ON
+      setReadState("ok");
+      setLoading(false);
     } catch (e: any) {
-      const err = e?.status ? String(e.message || "").slice(0, 80) : "";
-      setMsg(!e || e.status == null
-        ? "Network error — cannot reach API (is backend on :3001?)"
-        : (e.status === 401 || e.status === 403
-          ? "You need SuperAdmin permissions to change settings."
-          : `Couldn't save the setting (${e.status})${err ? `: ${err}` : ""}.`));
-      setMsgOk(false);
-      // The switch the operator just flipped is NOT in this state any more.
-      // `load()` only runs on the success path, so without an explicit revert
-      // the UI keeps claiming the new value until something else reloads the
-      // page - an operator turning auto-remediation OFF on a 403 would keep
-      // reading "OFF" while the server still patches the fleet.
-      return false;
-    } finally {
-      setTimeout(() => setMsg(""), 5000);
+      if (seq !== readSeq.current) return;
+      setReadState("failed");
+      setLoading(false);
+      // Name the outage. The old text — "Cannot reach API — is backend on :3001?"
+      // — was a guess the page made about every failure, including a 503 that
+      // came from a perfectly reachable server.
+      const status = typeof e?.status === "number" ? e.status : null;
+      report({
+        ok: false,
+        status: "danger",
+        code: e?.code || (status && status >= 500 ? "DB_UNAVAILABLE" : "INTERNAL"),
+        message: status
+          ? `Settings could not be read (${status}${e?.code ? ` ${e.code}` : ""}): ${String(e?.message || "").slice(0, 120)} — the switches below are UNKNOWN, not set.`
+          : `Settings could not be read: ${String(e?.message || "network error").slice(0, 120)} — the switches below are UNKNOWN, not set.`,
+      });
     }
   }
 
-  /**
-   * Optimistic toggle with a revert-on-failure contract, shared by every
-   * switch on this page. The old shape was `setX(v); update(key, ...)` in each
-   * of four places, and the catch in `update` only set a message - the state
-   * diverged silently. One helper, one contract, and the busy key doubles as
-   * the disabled reason so a double click cannot fire two PUTs.
-   */
   const [savingKey, setSavingKey] = useState<string | null>(null);
-  async function toggleSetting(key: string, current: boolean, apply: (v: boolean) => void) {
-    if (!canManageSettings || savingKey) return;
+  const busyRef = useRef(false);
+
+  type SettingWriter = { apply: (v: string) => void; snapshot: () => string };
+  type MutationOutcome = { applied: boolean; serverValue: string | null; result: ActionResult };
+
+  /**
+   * THE settings-write contract. Every switch, the scan-group field and the
+   * frequency buttons go through this one function, so "disables repeat input",
+   * "reports an explicit status" and "reconciles to the server" cannot hold for
+   * one control and not the next.
+   *
+   * The old shape was `setX(v); update(key, ...)` in four places plus a raw
+   * `update(...)` in three more, so `maintenance_windows` (the control that
+   * decides whether patches may land outside a window) had no pending guard and
+   * no `disabled` prop at all.
+   */
+  async function mutateSetting(
+    key: string,
+    value: string,
+    writer: SettingWriter,
+    opts: { announce?: boolean; holdLock?: boolean } = {},
+  ): Promise<MutationOutcome> {
+    const announce = opts.announce !== false;
+    if (!canManageSettings) {
+      const result: ActionResult = { ok: false, status: "danger", code: "FORBIDDEN", message: `${labelFor(key)} needs SuperAdmin permissions — you are signed in as ${roleLabel}.` };
+      if (announce) report(result);
+      return { applied: false, serverValue: null, result };
+    }
+    if (busyRef.current && !opts.holdLock) {
+      // The guard a ref gives us: `savingKey` is state, so two presses inside one
+      // act() would both read it as null and both fire a PUT. `holdLock` is the
+      // multi-key reset loop, which took the lock for its whole duration.
+      const result: ActionResult = { ok: false, status: "warning", code: "CONFLICT", message: "Another settings change is still saving — wait for it to finish." };
+      if (announce) report(result);
+      return { applied: false, serverValue: null, result };
+    }
+
+    const snapshot = writer.snapshot();
+    // `holdLock` is for the multi-key reset loop, which owns the lock for its
+    // whole duration; this call must neither take it a second time nor release it.
+    if (!opts.holdLock) { busyRef.current = true; setSavingKey(key); }
+    let result: ActionResult;
+    let serverValue: string | null = null;
+    try {
+      const body: any = await fetchApi("/settings", { method: "PUT", json: { key, value } });
+      // The STORED value, not the value that was asked for. A 2xx that does not
+      // carry one is not a confirmation, and reporting it as applied is how a
+      // console ends up claiming the fleet is auto-patching when the server
+      // stored something else.
+      serverValue = typeof body?.value === "string" ? body.value : null;
+      if (serverValue === null) {
+        result = {
+          ok: false,
+          status: "danger",
+          code: API_CONTRACT_ERROR_CODE,
+          message: `${labelFor(key)}: the server accepted the request but did not report the stored value, so the change cannot be confirmed.`,
+        };
+        serverValue = null;
+      } else {
+        result = { ok: true, status: "success", message: settingSuccessMessage(key, serverValue) };
+      }
+    } catch (e) {
+      result = settingFailure(e, key, roleLabel);
+      serverValue = null;
+    } finally {
+      if (!opts.holdLock) {
+        busyRef.current = false;
+        setSavingKey(null);
+      }
+    }
+
+    // Reconcile in BOTH directions: the value in force is the server's, and the
+    // server is re-read so a snapshot taken before the write cannot survive it.
+    writer.apply(result.ok && serverValue !== null ? serverValue : snapshot);
+    if (announce) report(result);
+    await load();
+    return { applied: result.ok, serverValue, result };
+  }
+
+  /**
+   * Optimistic toggle over `mutateSetting`. The optimistic apply is what the
+   * operator pressed; the snapshot is what the page last READ from the server,
+   * so a refused write puts the switch back where the server still is (FE-004)
+   * and an accepted one puts it where the server actually stored (P1 Task 31).
+   */
+  async function toggleSetting(key: string, current: boolean | null, apply: (v: string) => void) {
+    if (current === null) return; // unknown: nothing to toggle away from
     const next = !current;
-    apply(next);
-    setSavingKey(key);
-    const ok = await update(key, next ? "true" : "false");
-    if (!ok) apply(current);
-    setSavingKey((k) => (k === key ? null : k));
+    apply(next ? "true" : "false");
+    await mutateSetting(key, next ? "true" : "false", {
+      apply: (v) => apply(v),
+      snapshot: () => (current ? "true" : "false"),
+    });
+  }
+
+  const readOnlyReason = known ? undefined : "Unknown — the server did not answer. Reload to read the current values.";
+
+  /**
+   * The one reader/writer pair per setting key: `snapshot()` is the last value
+   * this page READ from the server, `apply(v)` puts a server value on screen.
+   * Every call site — the four switches, the two approval switches, the group
+   * field, the frequency buttons and the reset loop — resolves its pair here, so
+   * there is no control left that rolls its own optimistic state.
+   */
+  function writerFor(key: string): SettingWriter {
+    const patch = (v: string) => setSettings((s) => ({ ...s, [key]: v }));
+    switch (key) {
+      case "auto_remediation_enabled":
+        return { apply: (v) => setAutoRem(v === "true"), snapshot: () => (autoRem ? "true" : "false") };
+      case "auto_verify_remediation":
+        return { apply: (v) => setAutoVerify(v === "true"), snapshot: () => (autoVerify ? "true" : "false") };
+      case "package_mirror_retain_server":
+        return { apply: (v) => setRetainPkgs(v === "true"), snapshot: () => (retainPkgs ? "true" : "false") };
+      case "trivy_auto_update_engine":
+        return { apply: (v) => setTrivy((t: any) => ({ ...t, autoUpdateEngine: v === "true" })), snapshot: () => (trivy?.autoUpdateEngine ? "true" : "false") };
+      case "trivy_auto_update_db":
+        return { apply: (v) => setTrivy((t: any) => ({ ...t, autoUpdateDb: v === "true" })), snapshot: () => (trivy?.autoUpdateDb ? "true" : "false") };
+      case "default_scan_group":
+        return { apply: (v) => { patch(v); setGroupDraft(v); }, snapshot: () => settings.default_scan_group ?? "*" };
+      default:
+        return { apply: patch, snapshot: () => settings[key] ?? "" };
+    }
   }
 
   const [triggerArmed, setTriggerArmed] = useState(false);
@@ -223,29 +470,20 @@ export default function SettingsPage() {
     // Two-step confirm: a fleet-wide scan hits every online agent.
     if (!triggerArmed) {
       setTriggerArmed(true);
-      setMsg("Click again to confirm a scan of the whole fleet");
-      setMsgOk(true);
-      setTimeout(() => { setTriggerArmed(false); setMsg(""); }, 6000);
+      report({ ok: true, status: "success", message: "Click again to confirm a scan of the whole fleet" });
+      setTimeout(() => { setTriggerArmed(false); setNotice(null); }, 6000);
       return;
     }
     setTriggerArmed(false);
-    setMsg("");
     try {
       const d = await fetchApi("/scans/trigger", { method: "POST", json: { confirmAll: true } });
       // Never report "Triggered" on a 4xx/5xx — fetchApi throws, so reaching
       // here means the real success path.
-      setMsg(d.message && d.message !== "Triggered" ? d.message : "Fleet scan requested — agents pick it up on their next heartbeat.");
-      setMsgOk(true);
+      report({ ok: true, status: "success", message: d.message && d.message !== "Triggered" ? d.message : "Fleet scan requested — agents pick it up on their next heartbeat." });
     } catch (e: any) {
-      const err = e?.status ? String(e.message || "").slice(0, 100) : "";
-      setMsg(!e || e.status == null
-        ? "Network error — cannot reach API (is backend on :3001?)"
-        : (e.status === 401 || e.status === 403
-          ? "You need Operator permissions or higher to trigger scans."
-          : `Couldn't start the fleet scan (${e.status})${err && err !== "{}" ? `: ${err}` : ""}.`));
-      setMsgOk(false);
+      const r = actionResultFromError(e, typeof e?.code === "string" ? e.code : "INTERNAL");
+      report({ ...r, message: e?.status === 401 || e?.status === 403 ? "You need Operator permissions or higher to trigger scans." : `${r.message}` });
     }
-    setTimeout(() => setMsg(""), 4000);
   }
 
   function openDanger(kind: "layout" | "settings" | "fleet") {
@@ -257,49 +495,49 @@ export default function SettingsPage() {
   async function confirmDanger() {
     if (dangerModal === "layout") {
       try { localStorage.removeItem("vmr-dash-layout"); } catch {}
-      setMsg("Dashboard layout reset to defaults");
-      setMsgOk(true);
+      report({ ok: true, status: "success", message: "Dashboard layout reset to defaults" });
       setDangerModal(null);
-      setTimeout(() => setMsg(""), 3000);
     } else if (dangerModal === "settings") {
       setResetBusy(true);
+      // Known settings keys used by this page — reset exactly those.
+      // Honest scope: auto-remediation OFF, auto-verify ON, package-mirror
+      // retention ON. Other keys (scan_frequency_hours, default_scan_group,
+      // max_findings_per_scan) are left untouched.
+      //
+      // Every key goes through `mutateSetting`, so each one reconciles to the
+      // server as it lands. The old loop called `load()` only on the
+      // all-three-succeeded branch, so a 503 on the THIRD key left the page
+      // showing the pre-reset values while the server had already applied the
+      // first two — auto-remediation still reading ON with auto-patching off.
+      const defaults: Array<[string, string]> = [
+        ["auto_remediation_enabled", "false"],
+        ["auto_verify_remediation", "true"],
+        ["package_mirror_retain_server", "true"],
+      ];
+      const applied: string[] = [];
+      let failure: ActionResult | null = null;
+      busyRef.current = true;
+      setSavingKey("settings:reset");
       try {
-        // Known settings keys used by this page — reset exactly those.
-        // Honest scope: auto-remediation OFF, auto-verify ON, package-mirror
-        // retention ON. Other keys (scan_frequency_hours, default_scan_group,
-        // max_findings_per_scan) are left untouched.
-        const defaults: Record<string, string> = { auto_remediation_enabled: "false", auto_verify_remediation: "true", package_mirror_retain_server: "true" };
-        let failed = "";
-        for (const [k, v] of Object.entries(defaults)) {
-          try {
-            await fetchApi("/settings", {
-              method: "PUT",
-              json: { key: k, value: v },
-            });
-          } catch (e: any) {
-            const err = e?.status ? String(e.message || "").slice(0, 80) : "cannot reach API";
-            failed = e?.status === 401 || e?.status === 403 ? `requires SuperAdmin (${e.status})` : e?.status ? `(${e.status}): ${err}` : err;
-            break;
-          }
+        for (const [k, v] of defaults) {
+          const out = await mutateSetting(k, v, writerFor(k), { announce: false, holdLock: true });
+          if (out.applied) applied.push(k);
+          else { failure = out.result; break; }
         }
-        if (failed) {
-          setMsg(`Couldn't reset settings${failed.startsWith("requires SuperAdmin") ? " — you need SuperAdmin permissions" : ` — ${failed}`}.`);
-          setMsgOk(false);
-        } else {
-          setAutoRem(false);
-          setAutoVerify(true);
-          setRetainPkgs(true);
-          load();
-          setMsg("Settings were reset to defaults — auto-remediation OFF, auto-verify ON, package retention ON.");
-          setMsgOk(true);
-        }
-      } catch {
-        setMsg("Couldn't reset settings — cannot reach API (is backend on :3001?)");
-        setMsgOk(false);
+      } finally {
+        busyRef.current = false;
+        setSavingKey(null);
       }
       setResetBusy(false);
       setDangerModal(null);
-      setTimeout(() => setMsg(""), 3000);
+      if (failure) {
+        report({
+          ...failure,
+          message: `Settings were only PARTIALLY reset — ${applied.length} of ${defaults.length} applied (${applied.map(labelFor).join(", ") || "none"}). ${failure.message} The switches above now show the server's values, not the pre-reset ones.`,
+        });
+      } else {
+        report({ ok: true, status: "success", message: "Settings were reset to defaults — auto-remediation OFF, auto-verify ON, package retention ON." });
+      }
     } else if (dangerModal === "fleet") {
       setResetBusy(true);
       try {
@@ -325,9 +563,7 @@ export default function SettingsPage() {
             setDangerModal(null);
             setResetConfirm("");
             setResetResult("");
-            setMsg(`All fleet data was deleted — devices: ${d.devices ?? "0"}, findings: ${d.findings ?? "0"}, tasks: ${d.tasks ?? "0"}, scans: ${d.scans ?? "0"}. Refresh the Devices and Findings pages to see the empty fleet.`);
-            setMsgOk(true);
-            setTimeout(() => setMsg(""), 6000);
+            report({ ok: true, status: "success", message: `All fleet data was deleted — devices: ${d.devices ?? "0"}, findings: ${d.findings ?? "0"}, tasks: ${d.tasks ?? "0"}, scans: ${d.scans ?? "0"}. Refresh the Devices and Findings pages to see the empty fleet.` });
           }
         }
       } catch (e: any) {
@@ -358,7 +594,9 @@ export default function SettingsPage() {
   return (
     <Shell active="/settings">
       <PageHeader title="Settings" subtitle="Platform configuration — global switches, scan behavior, integrations" />
-      <PopupToast message={msg} ok={msgOk} onClose={() => setMsg("")} />
+      {/* `status` is always explicit, never left to PopupToast's text matching:
+          the whole defect this suite exists for was a 503 rendered green. */}
+      <PopupToast message={notice?.message ?? null} status={notice?.status} onClose={() => setNotice(null)} />
       <Content>
         {loading ? <div className="space-y-4"><Skeleton className="h-20" /><Skeleton className="h-20" /><Skeleton className="h-20" /></div> : (
           <div className="space-y-5 max-w-3xl">
@@ -370,16 +608,29 @@ export default function SettingsPage() {
                 </HeroButton>
               ))}
             </div>
+            {/* A read that never answered is a first-class state, not a page of
+                defaults. Without this the whole console below renders as if it
+                had been read from a server that told it nothing. */}
+            {readState === "failed" && (
+              <Alert status="danger">
+                <Alert.Indicator />
+                <Alert.Content>
+                  <Alert.Description className="text-xs">
+                    The server did not answer the settings read, so every switch below is UNKNOWN and disabled — not set. No setting is claimed until it has been read; retry or check the API on :3001.
+                  </Alert.Description>
+                </Alert.Content>
+              </Alert>
+            )}
             {/* Automation */}
             <div id="automation" className="scroll-mt-4 space-y-5">
             {/* Auto-remediation */}
             <Card title="Remediation" subtitle="Controls automatic patching behavior">
               <Toggle k="auto_remediation_enabled" label="Auto-remediation" desc="When ON: every open finding above the policy risk threshold (new discoveries AND the existing backlog) gets a pkg_update task, auto-dispatched through maintenance-window/mutex/precheck gates, re-scanned and auto-verified. Requires an auto_remediate policy (riskThreshold, allowActions, requireApproval)."
-                on={autoRem} onToggle={() => toggleSetting("auto_remediation_enabled", autoRem, setAutoRem)}
-                disabled={!canManageSettings || !!savingKey} reason={canManageSettings ? undefined : `Requires SuperAdmin — you are ${roleLabel}.`} />
+                on={known ? autoRem : null} onToggle={() => toggleSetting("auto_remediation_enabled", known ? autoRem : null, (v) => setAutoRem(v === "true"))}
+                disabled={!known || !canManageSettings || !!savingKey} reason={!canManageSettings ? `Requires SuperAdmin — you are ${roleLabel}.` : readOnlyReason} />
               <Toggle k="auto_verify_remediation" label="Auto-verify after remediation" desc="When ON, a fresh scan is requested when a task succeeds, and the task is verified automatically once that inventory confirms the fix — no manual Verify click. OFF returns to the old flow: success waits for a manual Verify against whatever inventory exists."
-                on={autoVerify} onToggle={() => toggleSetting("auto_verify_remediation", autoVerify, setAutoVerify)}
-                disabled={!canManageSettings || !!savingKey} reason={canManageSettings ? undefined : `Requires SuperAdmin — you are ${roleLabel}.`} />
+                on={known ? autoVerify : null} onToggle={() => toggleSetting("auto_verify_remediation", known ? autoVerify : null, (v) => setAutoVerify(v === "true"))}
+                disabled={!known || !canManageSettings || !!savingKey} reason={!canManageSettings ? `Requires SuperAdmin — you are ${roleLabel}.` : readOnlyReason} />
               {/* Dry-run preview: what would auto-remediation do right now? */}
               <div className="pt-2 flex items-center gap-2 flex-wrap">
                 <Button variant="secondary" size="sm" loading={previewLoading} onClick={loadPreview}>Preview what would be created</Button>
@@ -424,13 +675,14 @@ export default function SettingsPage() {
               <div className="space-y-1">
                 <Toggle k="kev_two_approvals" label="KEV requires two approvals"
                   desc="When ON, exploited vulnerabilities (KEV) need a second, different approver before dispatch — a second pair of eyes on the riskiest changes. When unset, the auto-remediate policy decides."
-                  on={settings.kev_two_approvals === "true"}
-                  onToggle={() => update("kev_two_approvals", settings.kev_two_approvals === "true" ? "false" : "true")}
-                  disabled={!canManageSettings} reason={canManageSettings ? undefined : `Requires SuperAdmin — you are ${roleLabel}.`} />
+                  on={known ? settings.kev_two_approvals === "true" : null}
+                  onToggle={() => toggleSetting("kev_two_approvals", known ? settings.kev_two_approvals === "true" : null, (v) => setSettings((s) => ({ ...s, kev_two_approvals: v })))}
+                  disabled={!known || !canManageSettings || !!savingKey} reason={!canManageSettings ? `Requires SuperAdmin — you are ${roleLabel}.` : readOnlyReason} />
                 <Toggle k="maintenance_windows" label="Maintenance windows"
                   desc="Tasks only run inside the scheduled window for each device group (with holiday blackouts), so patches never land mid-business-day. Scheduling with force:true remains the explicit break-glass override."
-                  on={settings.maintenance_windows !== "false"}
-                  onToggle={() => update("maintenance_windows", settings.maintenance_windows === "false" ? "true" : "false")} />
+                  on={known ? settings.maintenance_windows !== "false" : null}
+                  onToggle={() => toggleSetting("maintenance_windows", known ? settings.maintenance_windows !== "false" : null, (v) => setSettings((s) => ({ ...s, maintenance_windows: v })))}
+                  disabled={!known || !canManageSettings || !!savingKey} reason={!canManageSettings ? `Requires SuperAdmin — you are ${roleLabel}.` : readOnlyReason} />
               </div>
               <div className="pt-2 text-xs text-text-secondary leading-relaxed">
                 See <Link href="/policies" className="text-accent underline">Policies</Link> to change these.
@@ -461,22 +713,33 @@ export default function SettingsPage() {
                           PUT /settings route as the toggles, which is
                           requireRole('SuperAdmin') — it was the one control on
                           this card left ungated, so a TenantAdmin typed a
-                          group and ate a 403. */}
+                          group and ate a 403.
+                          CONTROLLED, not `defaultValue`: an uncontrolled field
+                          cannot be put back when the write is refused, so a 503
+                          left the rejected group sitting in the box and the
+                          console went on scheduling the fleet's scans into it. */}
                       <Input
-                        defaultValue={settings.default_scan_group || "*"}
+                        value={known ? (groupDraft ?? settings.default_scan_group ?? "*") : ""}
                         aria-label="Default scan scheduler group ('*' for all)"
                         className="max-w-40 mono text-xs"
                         placeholder="*"
-                        disabled={!canManageSettings || !!savingKey}
-                        title={canManageSettings ? undefined : `Requires SuperAdmin — you are ${roleLabel}.`}
-                        onBlur={(e) => { if (!canManageSettings) return; const v = String((e.target as HTMLInputElement).value || "*").trim() || "*"; if (v !== (settings.default_scan_group || "")) update("default_scan_group", v); }}
+                        disabled={!known || !canManageSettings || !!savingKey}
+                        title={!canManageSettings ? `Requires SuperAdmin — you are ${roleLabel}.` : readOnlyReason}
+                        onChange={(e) => setGroupDraft(String((e.target as HTMLInputElement).value || ""))}
+                        onBlur={(e) => {
+                          if (!canManageSettings || !known) return;
+                          const v = String((e.target as HTMLInputElement).value || "*").trim() || "*";
+                          if (v === (settings.default_scan_group || "")) { setGroupDraft(null); return; }
+                          mutateSetting("default_scan_group", v, writerFor("default_scan_group"));
+                        }}
                       />
                       {!canManageSettings && <span className="text-2xs text-text-muted">Requires SuperAdmin — you are {roleLabel}.</span>}
+                      {!known && canManageSettings && <span className="text-2xs text-text-muted">{readOnlyReason}</span>}
                     </div>
                   </div>
                   <div className="flex gap-1 shrink-0">
                     {[["Off", "0"], ["Daily", "24"], ["Weekly", "168"]].map(([label, v]) => (
-                      <HeroButton key={v} size="sm" variant={(settings.scan_frequency_hours || "0") === v ? "primary" : "secondary"} onPress={() => update("scan_frequency_hours", v)}>{label}</HeroButton>
+                      <HeroButton key={v} size="sm" variant={known && (settings.scan_frequency_hours || "0") === v ? "primary" : "secondary"} isDisabled={!known || !canManageSettings || !!savingKey} onPress={() => mutateSetting("scan_frequency_hours", v, writerFor("scan_frequency_hours"))}>{label}</HeroButton>
                     ))}
                   </div>
                 </div>
@@ -560,14 +823,14 @@ export default function SettingsPage() {
                 {/* Granular auto-update toggles */}
                 <Toggle k="trivy_auto_update_engine" label="Auto-update engine binary"
                   desc="When a new Trivy release is detected upstream, the server mirror fetches and stages the new build automatically. Agents provision the new engine at their next install/scan cycle."
-                  on={trivy?.autoUpdateEngine ?? true}
-                  onToggle={() => toggleSetting("trivy_auto_update_engine", trivy?.autoUpdateEngine ?? true, (v) => setTrivy((t: any) => ({ ...t, autoUpdateEngine: v })))}
-                  disabled={!canManageSettings || !!savingKey} reason={canManageSettings ? undefined : `Requires SuperAdmin — you are ${roleLabel}`} />
+                  on={trivyRead === "ok" ? trivy?.autoUpdateEngine === true : null}
+                  onToggle={() => toggleSetting("trivy_auto_update_engine", trivyRead === "ok" ? trivy?.autoUpdateEngine === true : null, (v) => setTrivy((t: any) => ({ ...t, autoUpdateEngine: v === "true" })))}
+                  disabled={trivyRead !== "ok" || !canManageSettings || !!savingKey} reason={!canManageSettings ? `Requires SuperAdmin — you are ${roleLabel}` : trivyRead === "ok" ? undefined : "Unknown — the server did not answer the trivy read."} />
                 <Toggle k="trivy_auto_update_db" label="Auto-update database (trivy-db)"
                   desc="Keeps the mirrored vulnerability DB fresh — the seed re-syncs on a daily schedule (and whenever a check finds it older than 24h). Agents seed their local cache from this mirror."
-                  on={trivy?.autoUpdateDb ?? true}
-                  onToggle={() => toggleSetting("trivy_auto_update_db", trivy?.autoUpdateDb ?? true, (v) => setTrivy((t: any) => ({ ...t, autoUpdateDb: v })))}
-                  disabled={!canManageSettings || !!savingKey} reason={canManageSettings ? undefined : `Requires SuperAdmin — you are ${roleLabel}`} />
+                  on={trivyRead === "ok" ? trivy?.autoUpdateDb === true : null}
+                  onToggle={() => toggleSetting("trivy_auto_update_db", trivyRead === "ok" ? trivy?.autoUpdateDb === true : null, (v) => setTrivy((t: any) => ({ ...t, autoUpdateDb: v === "true" })))}
+                  disabled={trivyRead !== "ok" || !canManageSettings || !!savingKey} reason={!canManageSettings ? `Requires SuperAdmin — you are ${roleLabel}` : trivyRead === "ok" ? undefined : "Unknown — the server did not answer the trivy read."} />
               </div>
             </Card>
 
@@ -602,8 +865,8 @@ export default function SettingsPage() {
             <Card title="Package mirror" subtitle="Built-in winget/choco/choco-legacy + staged app installers">
               <Toggle k="package_mirror_retain_server" label="Keep packages on server"
                 desc="When ON, staged app installers stay on this server's disk after serving, so air-gapped hosts can always provision from the mirror. When OFF, the server is a pass-through cache: it fetches the installer upstream on demand, streams it to the agent, and deletes it right after serving (saves disk, needs internet)."
-                on={retainPkgs} onToggle={() => toggleSetting("package_mirror_retain_server", retainPkgs, setRetainPkgs)}
-                disabled={!canManageSettings || !!savingKey} reason={canManageSettings ? undefined : `Requires SuperAdmin — you are ${roleLabel}.`} />
+                on={known ? retainPkgs : null} onToggle={() => toggleSetting("package_mirror_retain_server", known ? retainPkgs : null, (v) => setRetainPkgs(v === "true"))}
+                disabled={!known || !canManageSettings || !!savingKey} reason={!canManageSettings ? `Requires SuperAdmin — you are ${roleLabel}.` : readOnlyReason} />
               <div className="pt-3 mt-1 border-t border-[var(--border-default)] space-y-3">
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <span className="text-2xs font-mono uppercase tracking-wide text-text-muted">Mirrored managers</span>
