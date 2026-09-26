@@ -52,7 +52,13 @@ beforeAll(async () => {
       console.warn('[evidence.test] fixture seed failed', String(e).slice(0, 120));
     }
   }
-});
+  // The dynamic `import('../../main.js')` above pulls in the whole application,
+  // and on a COLD first run of this directory that alone can exceed vitest's 10s
+  // default hook timeout - which is reported as a hook-timeout failure, not as
+  // the thing that actually went wrong. It reproduced once before any change in
+  // this area and passed standalone and in the full run, i.e. a load-dependent
+  // flake rather than a real fault. Budget for a cold import instead.
+}, 120_000);
 
 afterAll(async () => {
   try { fs.rmSync(evidenceRoot, { recursive: true, force: true }); } catch {}
