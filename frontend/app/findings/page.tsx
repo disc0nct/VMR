@@ -5,6 +5,8 @@ import { Shell, PageHeader, Content } from "../../components/shell";
 import { EmptyState, ErrorState, RefreshButton } from "../../components/ui";
 import { Pager } from "../../components/pager";
 import { EvidenceDiff } from "../../components/evidence-diff";
+import { FindingEvidenceModal } from "../../components/finding-evidence-modal";
+import { hasEvidenceRecord } from "../../lib/evidence-view";
 import { PopupToast } from "../../components/toast";
 import { humanAction, humanStatus, isKbQuery, kbHintMessage, formatDeviceLifecycle, shouldShowVerifiedOpenNote, findingChipColor } from "../../components/format";
 import { useRole } from "../../components/rbac";
@@ -665,8 +667,13 @@ export default function FindingsPage() {
       const j = await fetchApi(`/reports/evidence/${f.deviceId}/${f.id}/diff`);
       if (!aliveEv()) return; // superseded by a newer open — drop it
       const ev = j.evidence || null;
-      const hasContent = ev && (ev.preJson || ev.pre || ev.postJson || ev.post || ev.prePath || ev.postPath || ev.preHash || ev.postHash);
-      if (hasContent) setEvData(ev);
+      // FE-001: "is there a record" is the shared predicate, not an inline
+      // content-only expression. The old expression counted only pre/post
+      // content, so a stored record that carried a VERDICT and provenance
+      // but no comparable payload was reported as "no evidence recorded
+      // yet" — telling the operator to re-run a remediation that had
+      // already run and already verified.
+      if (hasEvidenceRecord(ev)) setEvData(ev);
       else setEvMsg("No evidence recorded yet for this finding — run a remediation and verify to generate a before/after attestation.");
     } catch (e: any) {
       if (!aliveEv()) return;
@@ -1865,95 +1872,14 @@ export default function FindingsPage() {
         </div>
 
         {/* Evidence modal — per-finding before/after attestation payload */}
-        <Modal.Backdrop isOpen={!!evTarget} onOpenChange={(open) => { if (!open) setEvTarget(null); }}>
-          <Modal.Container>
-            <Modal.Dialog aria-label="Finding evidence" className="sm:max-w-2xl">
-              <Modal.CloseTrigger />
-              <Modal.Header>
-                <div>
-                  <div className="font-semibold">Evidence — {evTarget?.vulnerability?.cveId ?? ""}</div>
-                  <div className="text-xs text-text-muted">{deviceNameById[evTarget?.deviceId] || evTarget?.hostname || ""} · {humanStatus(evTarget?.status)}</div>
-                </div>
-              </Modal.Header>
-              <Modal.Body>
-                {evLoading && <div className="p-4 space-y-2">{[...Array(4)].map((_, i) => <Skeleton key={i} className="h-4 w-full" />)}</div>}
-                {!evLoading && evMsg && <div className="mono text-xs text-text-muted">{evMsg}</div>}
-                {/* Detection evidence: WHY this finding exists (build vs fix,
-                    EOL, KEV due, aliases) — proves the finding is real even
-                    when no remediation attestation has been recorded yet. */}
-                {!evLoading && (() => {
-                  const v = evTarget?.vulnerability || {};
-                  const ev = (() => { try { return typeof evTarget?.evidenceJson === "string" ? JSON.parse(evTarget.evidenceJson) : (evTarget?.evidenceJson || {}); } catch { return {}; } })();
-                  const swName = ev?.software?.name || ev?.priorEvidence?.pkg || ev?.priorEvidence?.name || ev?.pkg || ev?.package || null;
-                  // Installed/fixed span the trivy shape ({pkg,installed,fixed}),
-                  // the alias-correlation shape ({software:{name,version,installed,
-                  // fixed},fixedVersion}) and the generic {version,fixedVersion} rows.
-                  const swInstalled = ev?.software?.installed || ev?.software?.version || ev?.installed || ev?.version || null;
-                  const swFixed = ev?.software?.fixed || ev?.software?.fixedVersion || ev?.fixed || ev?.fixedVersion || v?.fixedVersion || null;
-                  const osCpe = ev?.os?.cpe || null;
-                  const fullBuild = ev?.os?.fullBuild || null;
-                  const fixedBuild = ev?.os?.fixedBuild || null;
-                  // EOL lifecycle notes from the detector ({lifecycle:{state,
-                  // eolDate,daysSinceEol}} — lifecycle-sync.ts detectEol).
-                  // Parity with the drawer OS-evidence lifecycle row: device
-                  // relation first (lifecycleState/daysSinceEol ride the
-                  // findings payload), detector evidenceJson.lifecycle fallback.
-                  const lc = ev?.lifecycle && typeof ev.lifecycle === "object" ? ev.lifecycle : null;
-                  const lifecycleText = formatDeviceLifecycle({
-                    state: (evTarget as any)?.device?.lifecycleState ?? lc?.state,
-                    daysSinceEol: (evTarget as any)?.device?.daysSinceEol ?? lc?.daysSinceEol,
-                    eolDate: lc?.eolDate,
-                  });
-                  const kevDue = v?.kevDueDate || null;
-                  const matchedAlias = ev?.matchedAlias === true;
-                  const scannerSev = ev?.trivy?.severity || ev?.severity || null;
-                  // Scanner method: open trivy rows carry {scanner:'trivy',...};
-                  // scanner-resolved rows carry {method:'scanner-absent',
-                  // priorEvidence} (inventory routes scanner-absence resolver).
-                  const scanner = typeof ev?.scanner === "string" ? ev.scanner : null;
-                  const scanMethod = typeof ev?.method === "string" ? ev.method : null;
-                  const prior = ev?.priorEvidence && typeof ev.priorEvidence === "object" ? ev.priorEvidence : null;
-                  const priorPkg = prior ? (prior?.software?.name || prior?.pkg || prior?.package || null) : null;
-                  const priorVer = prior ? (prior?.software?.version || prior?.installed || prior?.version || null) : null;
-                  const rows: Array<[string, React.ReactNode]> = [];
-                  if (osCpe) rows.push(["OS", <span key="os" className="mono text-xs font-medium text-text-primary">{osCpe}</span>]);
-                  if (fullBuild) rows.push(["Installed build", <span key="fb" className="mono text-xs">{fullBuild}</span>]);
-                  if (fixedBuild) rows.push(["Fixed in", <span key="fx" className="mono text-xs">{fixedBuild && fixedBuild !== "*" ? fixedBuild : "no patch published (end of life)"}</span>]);
-                  if (swName) rows.push(["Package", <span key="pkg" className="mono text-xs">{swName}</span>]);
-                  if (swInstalled) rows.push(["Installed", <span key="ins" className="mono text-xs">{String(swInstalled)}</span>]);
-                  if (swFixed) rows.push(["Fixed", <span key="fix" className="mono text-xs">{String(swFixed)}</span>]);
-                  if (lifecycleText && lifecycleText !== "unknown") rows.push(["Lifecycle", <span key="eol" className="mono text-xs text-text-primary">{lifecycleText}</span>]);
-                  if (kevDue) rows.push(["KEV due", <span key="kev" className="mono text-xs text-danger">{new Date(kevDue).toLocaleDateString()}</span>]);
-                  if (scanner || scanMethod) rows.push(["Scanner", <span key="scan" className="mono text-xs">{[scanner, scanMethod].filter(Boolean).join(" · ")}{priorPkg ? ` (prior: ${priorPkg}${priorVer ? ` ${priorVer}` : ""})` : ""}</span>]);
-                  if (scannerSev) rows.push(["Scanner severity", <span key="ssev" className="mono text-xs">{String(scannerSev)} (scanner scale — platform risk above may differ)</span>]);
-                  if (matchedAlias) rows.push(["Match", <span key="wm" className="mono text-xs text-warning">weak match — confirm before remediating</span>]);
-                  if (!rows.length) return null;
-                  return (
-                    <div className="mb-3 border border-border-default rounded p-2.5 space-y-1">
-                      <div className="text-2xs font-mono uppercase tracking-wide text-text-muted">Detection evidence</div>
-                      {rows.map(([k, val]) => (
-                        <div key={k} className="flex items-center justify-between gap-3 text-xs">
-                          <span className="text-text-muted">{k}</span>
-                          {val}
-                        </div>
-                      ))}
-                    </div>
-                  );
-                })()}
-                {!evLoading && evData && (
-                  <EvidenceDiff
-                    preJson={evData?.preJson || evData?.pre}
-                    postJson={evData?.postJson || evData?.post}
-                    attestationSig={evData?.attestationSig || evData?.attestation}
-                  />
-                )}
-              </Modal.Body>
-              <Modal.Footer>
-                <Button variant="secondary" size="sm" onPress={() => setEvTarget(null)}>Close</Button>
-              </Modal.Footer>
-            </Modal.Dialog>
-          </Modal.Container>
-        </Modal.Backdrop>
+        <FindingEvidenceModal
+          target={evTarget}
+          data={evData}
+          loading={evLoading}
+          message={evMsg}
+          deviceLabel={evTarget ? deviceNameById[evTarget.deviceId] || "" : ""}
+          onClose={() => setEvTarget(null)}
+        />
 
         {/* Row-action toast (drawer has its own inline message) */}
         <PopupToast message={remMsg} onClose={() => setRemMsg("")} />

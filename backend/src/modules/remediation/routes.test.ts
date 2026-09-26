@@ -208,8 +208,8 @@ describe('remediation routes — approve auth/SoD + result attestation', () => {
   it('L1: concurrent approvers never lose a quorum vote (optimistic merge)', async () => {
     if (!(await isDbAvailable())) return;
     const { tenant, dev } = await createDevice('rt-race-' + uid());
-    const { vuln, finding } = await createVulnFinding(dev.id, (tenant as any).id, 'R', { kev: true, risk: 95 });
-    const ens = await ensureKevPolicy();
+    const vulnIds: string[] = [];
+    await ensureKevPolicy();
     try {
       // Several rounds: each fires both human approvals concurrently. The
       // merge loop must converge to [alice, bob] + scheduled every time —
@@ -220,9 +220,19 @@ describe('remediation routes — approve auth/SoD + result attestation', () => {
         // approval is recorded under that sub).
         const aliceSub = await ensureTestUser(`alice-race-${uid()}`, 'Operator');
         const bobSub = await ensureTestUser(`bob-race-${uid()}`, 'Operator');
+        // A FRESH finding per round. This loop used to queue a second task
+        // for the same finding while the first was still `scheduled`, which
+        // FE-002 now refuses (two open tasks for one finding = two patch
+        // attempts on the host). The behaviour under test is the approval
+        // merge, not the ability to re-queue an open finding, so the fixture
+        // gives each round its own finding and the assertions below are
+        // unchanged.
+        const { vuln, finding } = await createVulnFinding(dev.id, (tenant as any).id, 'R', { kev: true, risk: 95 });
+        vulnIds.push(vuln.id);
         const c = await request(app).post('/api/v1/remediations').set('Authorization', op()).send({
           deviceId: dev.id, findingId: finding.id, action: 'pkg_update', params: { pkg: 'openssl', targetVersion: '3.0.14' },
         });
+        expect(c.status).toBe(201);
         const taskId = c.body.task.id;
         const [ra, rb] = await Promise.all([
           request(app).post(`/api/v1/remediations/${taskId}/approve`).set('Authorization', op(aliceSub)).send({}),
@@ -236,7 +246,7 @@ describe('remediation routes — approve auth/SoD + result attestation', () => {
         expect(String(row.status)).toBe('scheduled');
       }
     } finally {
-      await cleanup({ deviceId: dev.id, vulnIds: [vuln.id] });
+      await cleanup({ deviceId: dev.id, vulnIds });
     }
   }, 60000);
 

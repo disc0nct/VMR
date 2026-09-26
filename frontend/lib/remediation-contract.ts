@@ -149,6 +149,70 @@ export function resultProofView(resultJson: any): ResultProofView {
   return { attestation, deviceSigned, receiptId, verifiedAt, summary };
 }
 
+/* ── N04: a REFUSED remediation create (FE-002) ───────────────────────────── */
+
+/**
+ * What the server says when it refuses to queue a second task for a finding.
+ *
+ * The codes are NOT restated here: they are the two the backend registers in
+ * `backend/src/lib/errors.ts` and emits from
+ * `backend/src/lib/remediation-dedupe.ts`. This is the console's half of that
+ * contract, for the same reason the rest of this file exists - the P0 wave
+ * changed a server vocabulary and the console kept its own copy, so a
+ * device-signed success rendered as "Unverified" while 21 mocked specs went
+ * green. A frontend suite mocks the API, so nothing but a shared
+ * declaration pins these two sides together.
+ */
+export const CREATE_REFUSAL_DUPLICATE = "DUPLICATE_OPEN_TASK" as const;
+export const CREATE_REFUSAL_NOT_REMEDIABLE = "FINDING_NOT_REMEDIABLE" as const;
+export const CREATE_REFUSAL_CODES = [CREATE_REFUSAL_DUPLICATE, CREATE_REFUSAL_NOT_REMEDIABLE] as const;
+
+export type CreateRefusalKind = "duplicate" | "not-remediable" | "other";
+
+export type CreateRefusal = {
+  kind: CreateRefusalKind;
+  /** The server's own sentence, when it sent one. Never invented here. */
+  message: string;
+  /** The open task the server named, when it named one. */
+  existingTaskId: string | null;
+  existingTaskStatus: string | null;
+  findingStatus: string | null;
+};
+
+/**
+ * Classify a refused `POST /remediations`.
+ *
+ * A refusal is a refusal whatever status a proxy turned it into, and the
+ * message the operator reads must NAME the thing to go and look at (the open
+ * task, the terminal decision) rather than "request failed". The server's
+ * `error` string already says it; this only decides how the console presents
+ * it and pulls out the identifiers for any follow-up action.
+ */
+export function createRefusal(body: unknown, status: number): CreateRefusal {
+  const b = (body && typeof body === "object" ? body : {}) as Record<string, any>;
+  const code = String(b?.code || "");
+  const details = (b?.details && typeof b.details === "object" ? b.details : {}) as Record<string, any>;
+  const existing = (details?.existingTask && typeof details.existingTask === "object" ? details.existingTask : {}) as Record<string, any>;
+  const kind: CreateRefusalKind =
+    code === CREATE_REFUSAL_DUPLICATE ? "duplicate"
+      : code === CREATE_REFUSAL_NOT_REMEDIABLE ? "not-remediable"
+        : "other";
+  const fallback =
+    kind === "duplicate"
+      ? "This finding already has a remediation task open. Approve or cancel that task instead of queueing a second one - two open tasks mean two patch attempts on the host."
+      : kind === "not-remediable"
+        ? "This finding is closed, so no remediation task will be queued for it. Reopen it first if it still needs work."
+        : `The server refused to create the task${status ? ` (${status})` : ""}. Nothing was queued.`;
+  return {
+    kind,
+    // Prefer the server's own words - they name the task id and the state.
+    message: typeof b?.error === "string" && b.error.trim() ? b.error : fallback,
+    existingTaskId: typeof existing?.id === "string" && existing.id.trim() ? existing.id : null,
+    existingTaskStatus: typeof existing?.status === "string" && existing.status.trim() ? existing.status : null,
+    findingStatus: typeof details?.findingStatus === "string" && details.findingStatus.trim() ? details.findingStatus : null,
+  };
+}
+
 /* ── N02: what a dispatch actually did ───────────────────────────────────── */
 
 export type DispatchOutcomeKind = "live" | "simulated" | "refused" | "unknown";

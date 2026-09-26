@@ -17,6 +17,8 @@ export type ErrorCode =
   | 'FORBIDDEN'
   | 'NOT_FOUND'
   | 'CONFLICT'
+  | 'DUPLICATE_OPEN_TASK'
+  | 'FINDING_NOT_REMEDIABLE'
   | 'RATE_LIMITED'
   | 'DEVICE_OFFLINE'
   | 'PRECHECK_FAILED'
@@ -41,6 +43,12 @@ export class VmrError extends Error {
     FORBIDDEN: 403,
     NOT_FOUND: 404,
     CONFLICT: 409,
+    // FE-002: a second task for a finding that already has one queued or
+    // running, and a terminal finding (operator-closed / already verified).
+    // Both are 409s with a stable code so the console can name the open task
+    // instead of rendering a generic failure.
+    DUPLICATE_OPEN_TASK: 409,
+    FINDING_NOT_REMEDIABLE: 409,
     RATE_LIMITED: 429,
     DEVICE_OFFLINE: 422,
     PRECHECK_FAILED: 422,

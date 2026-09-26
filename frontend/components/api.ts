@@ -100,12 +100,23 @@ export async function fetchApi<T = any>(path: string, init?: RequestInit & { jso
   bounceToLoginOn401(res.status);
   if (!res.ok) {
     let msg = `${res.status} ${res.statusText}`;
+    // The server's machine-readable fields ride along on the error. Purely
+    // additive: `message`/`status` are unchanged, but a caller can now tell
+    // a REFUSAL (a duplicate task, a terminal finding) from a failure without
+    // re-fetching. Dropping them is what made every refusal look like a
+    // generic "409 Conflict" in the console.
+    let code: string | undefined;
+    let details: unknown;
     try {
       const j = await res.json();
       if (j?.error) msg = typeof j.error === "string" ? j.error : JSON.stringify(j.error);
+      if (typeof j?.code === "string" && j.code.trim()) code = j.code.trim();
+      if (j?.details !== undefined && j?.details !== null) details = j.details;
     } catch { /* non-JSON error body */ }
-    const err = new Error(msg) as Error & { status?: number };
+    const err = new Error(msg) as Error & { status?: number; code?: string; details?: unknown };
     err.status = res.status;
+    if (code) err.code = code;
+    if (details !== undefined) err.details = details;
     throw err;
   }
   if (res.status === 204) return undefined as unknown as T;

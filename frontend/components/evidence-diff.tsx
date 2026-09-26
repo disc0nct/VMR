@@ -1,6 +1,7 @@
 "use client";
 import { Accordion, ScrollShadow, Tooltip } from "@heroui/react";
 import { humanAction, timeAgo, shortHash, fmtDateTime } from "./format";
+import { verdictForFlag, type EvidenceVerdict } from "../lib/evidence-view";
 
 export interface EvidenceDiffProps {
   prePath?: string;
@@ -69,9 +70,51 @@ export function EvidenceDiff(props: EvidenceDiffProps) {
 
   const hasEvidence = !!(prePath || postPath || preJson || postJson);
   const changed = preJson && postJson ? JSON.stringify(preJson) !== JSON.stringify(postJson) : prePath !== postPath;
-  const valid = hashValid ?? false;
+  // FE-001: `hashValid` has THREE states, not two. `undefined` means the
+  // record carries no verification result at all, and the old
+  // `hashValid ?? false` collapsed that into `false` — so every caller that
+  // did not pass the prop (the whole Findings queue evidence modal did)
+  // rendered a hardcoded vermilion "NOT FIXED" over records the server had
+  // marked verified. "We have no verdict" is not "the host is vulnerable".
+  // The mapping is `verdictForFlag`, derived once in lib/evidence-view.ts
+  // and shared with the record→props mapping: two places each holding their
+  // own copy of a rule is how the attestation vocabulary drifted.
+  const recorded = verdictForFlag(hashValid);
+  // Provisional until the payload is inspected below.
+  let verdict: EvidenceVerdict = recorded;
 
   if (!hasEvidence) {
+    // FE-001, second half. A record that carries a VERDICT but no
+    // comparable payload is not "no evidence yet". The old early return
+    // said "No evidence yet — run a remediation" for it, which on a
+    // `verified_fixed` row tells the operator to re-run a remediation
+    // that has already run and already verified. Say what is actually
+    // known, and say what is missing.
+    if (recorded !== "unknown") {
+      const known = recorded === "fixed";
+      return (
+        <div className={`border rounded-lg p-4 ${known ? "border-accent/30 bg-accent/5" : "border-vermilion/30 bg-vermilion/5"}`}>
+          <div className="flex items-center justify-between gap-2">
+            <div className="text-sm font-semibold">Evidence diff — verification{props.taskId ? <span className="mono text-2xs font-normal text-text-muted"> · task {String(props.taskId).slice(-8)}</span> : null}</div>
+            {known ? (
+              <span className="mono text-xs px-2 py-0.5 rounded font-bold bg-accent text-white">FIXED</span>
+            ) : (
+              <span className="mono text-xs px-2 py-0.5 rounded font-bold bg-vermilion text-white">NOT FIXED</span>
+            )}
+          </div>
+          <div className={`mt-3 text-xs rounded px-3 py-2 border ${known ? "bg-accent/10 border-accent/30 text-text-primary" : "bg-vermilion/10 border-vermilion/30 text-text-primary"}`}>
+            {known ? (
+              <span><span className="font-semibold">Fix verified</span> — the verify route recorded this finding as fixed{props.hostname ? <> on <span className="mono">{String(props.hostname)}</span></> : null}.</span>
+            ) : (
+              <span><span className="font-semibold">Not fixed yet</span> — the verify route recorded this finding as NOT fixed{props.hostname ? <> on <span className="mono">{String(props.hostname)}</span></> : null}.</span>
+            )}
+          </div>
+          <div className="mt-3 mono text-xs text-text-muted border border-dashed border-[var(--border-default)] rounded p-3 text-center">
+            This record carries no before/after hash pair, so there is nothing to compare here. The verdict above is what the server stored.
+          </div>
+        </div>
+      );
+    }
     return (
       <div className="border border-[var(--border-default)] rounded-lg bg-surface p-4">
         <div className="text-sm font-semibold">Evidence diff — verification</div>
@@ -103,7 +146,21 @@ export function EvidenceDiff(props: EvidenceDiffProps) {
   const explicitFixed = verifiedFlag === true || verificationRaw === true || ["ok", "verified", "fixed", "success", "passed", "true"].includes(vNorm);
   const explicitOpen = verifiedFlag === false || verificationRaw === false || ["failed", "open", "vulnerable", "unfixed", "false"].includes(vNorm);
   const versionChanged = verBefore != null && verAfter != null && String(verBefore) !== String(verAfter);
-  const isFixed = explicitFixed || (!explicitOpen && valid !== false && (valid || versionChanged));
+  // Resolve the verdict ONCE. A recorded boolean always wins — `false` is
+  // the verify route saying the host still runs the vulnerable version, and
+  // an `ok`-shaped `post.verification` must not talk it back into "fixed".
+  // Only a record that carries NO boolean may be classified by its own
+  // payload, and a version difference alone never is: before 5.15.0-46 ->
+  // after 5.15.0-53 can equally mean "the target was required but never
+  // installed". What is left is `unknown` — and unknown renders as unknown.
+  if (recorded === "unknown") {
+    if (explicitFixed) verdict = "fixed";
+    else if (explicitOpen) verdict = "not-fixed";
+  }
+  // A recorded version difference is NOT a verdict (see above), but it is
+  // worth saying out loud on an unverified row: the machine changed and
+  // nobody has proved what it changed to.
+  const unverifiedButMoved = verdict === "unknown" && versionChanged;
 
   // Humanize the attestation signature (agents don't hold signing keys — the
   // server signs evidence pairs with its Ed25519 command key).
@@ -118,21 +175,33 @@ export function EvidenceDiff(props: EvidenceDiffProps) {
           ? `Attestation: ${shortHash(sigStr, 24)}`
           : "No attestation signature";
 
+  // One skin for all three states so the badge, the banner and the hash
+  // tiles can never drift apart. "unknown" is deliberately NEUTRAL: it is
+  // not an accent (nothing verified) and not vermilion (nothing failed).
+  const skin =
+    verdict === "fixed" ? "border-accent/30 bg-accent/5"
+      : verdict === "not-fixed" ? "border-vermilion/30 bg-vermilion/5"
+        : "border-[var(--border-default)] bg-bg-app";
+
   return (
-    <div className={`border rounded-lg p-4 ${valid ? "border-accent/30 bg-accent/5" : "border-vermilion/30 bg-vermilion/5"}`}>
+    <div className={`border rounded-lg p-4 ${skin}`}>
       <div className="flex items-center justify-between gap-2">
         <div className="text-sm font-semibold">Evidence diff — verification{props.taskId ? <span className="mono text-2xs font-normal text-text-muted"> · task {String(props.taskId).slice(-8)}</span> : null}</div>
-        {valid ? (
+        {verdict === "fixed" ? (
           <span className="mono text-xs px-2 py-0.5 rounded font-bold bg-accent text-white">FIXED</span>
+        ) : verdict === "unknown" ? (
+          <span className="mono text-xs px-2 py-0.5 rounded font-bold border border-[var(--border-default)] text-text-secondary">NO VERDICT RECORDED</span>
         ) : (
           <span className="mono text-xs px-2 py-0.5 rounded font-bold bg-vermilion text-white">NOT FIXED</span>
         )}
       </div>
 
       {/* Plain-words verdict banner */}
-      <div className={`mt-3 text-xs rounded px-3 py-2 border ${isFixed ? "bg-accent/10 border-accent/30 text-text-primary" : "bg-vermilion/10 border-vermilion/30 text-text-primary"}`}>
-        {isFixed ? (
+      <div className={`mt-3 text-xs rounded px-3 py-2 border ${verdict === "fixed" ? "bg-accent/10 border-accent/30 text-text-primary" : verdict === "unknown" ? "bg-bg-app border-[var(--border-default)] text-text-secondary" : "bg-vermilion/10 border-vermilion/30 text-text-primary"}`}>
+        {verdict === "fixed" ? (
           <span><span className="font-semibold">Fix verified</span> — the vulnerability is gone.</span>
+        ) : verdict === "unknown" ? (
+          <span><span className="font-semibold">No verification result recorded</span> — this diff shows what changed on {host ? <span className="mono">{String(host)}</span> : "the host"}, not that the fix was checked. Run the verify step before treating this finding as fixed.</span>
         ) : (
           <span><span className="font-semibold">Not fixed yet</span> — {host ? <span className="mono">{String(host)}</span> : "this host"} still runs the vulnerable version.</span>
         )}
@@ -161,7 +230,7 @@ export function EvidenceDiff(props: EvidenceDiffProps) {
               </Tooltip>
             </dd>
           </div>
-          <div className="flex gap-2"><dt className="text-text-muted w-20 shrink-0">State</dt><dd className="mono text-text-secondary">{changed ? "changed" : "unchanged"}</dd></div>
+          <div className="flex gap-2"><dt className="text-text-muted w-20 shrink-0">State</dt><dd className="mono text-text-secondary">{changed ? "changed" : "unchanged"}{unverifiedButMoved ? " (version moved, unverified)" : ""}</dd></div>
         </dl>
       </div>
 
@@ -174,8 +243,8 @@ export function EvidenceDiff(props: EvidenceDiffProps) {
             <Tooltip.Content>{prePath ? String(prePath) : "—"}</Tooltip.Content>
           </Tooltip>
         </div>
-        <div className={`rounded bg-bg-app border p-2 ${valid ? "border-accent/30" : "border-vermilion/30"}`}>
-          <div className={`text-2xs ${valid ? "text-accent" : "text-vermilion"}`}>AFTER</div>
+        <div className={`rounded bg-bg-app border p-2 ${verdict === "fixed" ? "border-accent/30" : verdict === "not-fixed" ? "border-vermilion/30" : "border-[var(--border-default)]"}`}>
+          <div className={`text-2xs ${verdict === "fixed" ? "text-accent" : verdict === "not-fixed" ? "text-vermilion" : "text-text-muted"}`}>AFTER</div>
           <Tooltip>
             <Tooltip.Trigger><span className="mt-1 break-all text-text-primary block">{postPath ? shortHash(String(postPath)) : "—"}</span></Tooltip.Trigger>
             <Tooltip.Content>{postPath ? String(postPath) : "—"}</Tooltip.Content>

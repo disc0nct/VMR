@@ -24,6 +24,13 @@ import { taskIndexFields, isKernelPinnedPkg } from '../../lib/finding-index.js';
 import { diagnoseTaskFailure } from '../../lib/failure-diagnosis.js';
 import { policyScoped, policiesScoped, policiesForTenant } from '../../lib/policy.js';
 import { FINDING_OPERATOR_CLOSED, FINDING_VERIFIED } from '../../lib/statuses.js';
+import {
+  createTaskGuarded,
+  duplicateTaskRefusal,
+  OPEN_TASK_STATUSES,
+  DUPLICATE_OPEN_TASK_CODE,
+  type DuplicateRefusal,
+} from '../../lib/remediation-dedupe.js';
 import { runPrecheck } from './precheck.js';
 import { buildRollbackParams } from './validation.js';
 import { evaluateApproval } from './approval.js';
@@ -812,7 +819,7 @@ remediationRouter.post('/preview', async (req: any, res) => {
       const suggested = kernelPinned && policy.allowActions.includes('software_remove') ? 'software_remove' : 'pkg_update';
       if (!policy.allowActions.includes(suggested)) continue; // same gate the trigger applies
       const open = await prisma.remediationTask.findFirst({
-        where: { deviceId: f.deviceId, action: suggested, status: { in: ['pending_approval', 'scheduled', 'dispatched', 'executing'] }, OR: [{ targetCve: f.vulnerability.cveId }, ...(entryPkg ? [{ targetPkg: entryPkg }] : [])] },
+        where: { deviceId: f.deviceId, action: suggested, status: { in: [...OPEN_TASK_STATUSES] }, OR: [{ targetCve: f.vulnerability.cveId }, ...(entryPkg ? [{ targetPkg: entryPkg }] : [])] },
         select: { id: true },
       });
       const recent = await prisma.remediationTask.findFirst({
@@ -934,7 +941,7 @@ remediationRouter.post('/bulk-create', async (req: any, res) => {
       // queue 42 identical installs. A live task whose target already covers
       // this finding's required fix absorbs it; one with a LOWER target is
       // upgraded (params re-signed) so a single install fixes every CVE.
-      const openDup: any = await prisma.remediationTask.findFirst({ where: { status: { in: ['pending_approval', 'scheduled', 'dispatched', 'executing'] }, OR: [{ findingId: fid }, { deviceId: f.deviceId, action, targetPkg: pkg }] }, select: { id: true, findingId: true, paramsJson: true, dryRun: true } });
+      const openDup: any = await prisma.remediationTask.findFirst({ where: { status: { in: [...OPEN_TASK_STATUSES] }, OR: [{ findingId: fid }, { deviceId: f.deviceId, action, targetPkg: pkg }] }, select: { id: true, findingId: true, paramsJson: true, dryRun: true } });
       if (openDup && (openDup.findingId === fid || kernelPinned)) { skipped.push({ findingId: fid, reason: 'task already queued' }); continue; }
       if (openDup && !kernelPinned) {
         let curTarget = '';
@@ -1044,6 +1051,23 @@ remediationRouter.get('/:id', async (req, res) => {
   res.json({ task: found.task, source: found.where === 'db' ? 'db' : 'fallback' });
 });
 
+/**
+ * The FE-002 refusal for the in-memory (DB-down) store. Same code and same
+ * shape as the DB-backed guard, so a caller cannot tell which door stopped
+ * it - the client contract is one contract.
+ */
+function memoryDuplicateRefusal(findingId: string, openMem: any): DuplicateRefusal {
+  const existingTask = { id: String(openMem.id), status: String(openMem.status), action: String(openMem.action || '') };
+  return {
+    status: 409,
+    body: {
+      error: `A remediation task for this finding is already ${existingTask.status} (${existingTask.id}) - approve or cancel it instead of queueing a second one, or two patch attempts will run against the host.`,
+      code: DUPLICATE_OPEN_TASK_CODE,
+      details: { findingId, existingTask },
+    },
+  };
+}
+
 remediationRouter.post('/', async (req, res) => {
   const parsed = createSchema.safeParse(req.body);
   if (!parsed.success) {
@@ -1143,6 +1167,24 @@ remediationRouter.post('/', async (req, res) => {
       }
     } catch { /* mirror unavailable — legacy fallback path still applies */ }
   }
+  // FE-002 fast path: refuse a second task for a finding that already has
+  // one open, or a terminal finding, BEFORE any of the work below (KB/mirror
+  // stamping, signing, the insert). The authoritative re-check runs inside
+  // the transaction at the insert, so a genuinely simultaneous pair cannot
+  // both slip through on the strength of this read.
+  if (await isDbAvailable()) {
+    const refusal = await duplicateTaskRefusal(prisma, findingId);
+    if (refusal) return res.status(refusal.status).json(refusal.body);
+  }
+  // A refusal, surfaced as a value rather than an exception: this block runs
+  // inside `withDb`, which converts ANY throw into a fallback create. An
+  // exception-thrown refusal here would be swallowed and the request would
+  // fall through to the in-memory store, creating the very duplicate task
+  // the guard exists to prevent.
+  // A holder, not a bare `let`: the assignment happens inside the withDb
+  // callbacks, and control-flow narrowing would otherwise decide the
+  // variable is provably still `null` at the read below.
+  const outcomeState: { refused: DuplicateRefusal | null } = { refused: null };
   const data = await withDb(async () => {
     // W2: stamp the TARGET device's tenant, not the platform default. The
     // old findFirst({name:'default'}) attributed tenant-B tasks to the
@@ -1156,20 +1198,28 @@ remediationRouter.post('/', async (req, res) => {
     }
     if (!tenantId) tenantId = 't_default';
     const isSqlite = isSqliteUrl();
-    const task: any = await prisma.remediationTask.create({
-      data: {
-        tenantId,
-        deviceId,
-        findingId,
-        action,
-        paramsJson: (isSqlite ? JSON.stringify(params) : params) as any,
-        ...taskIndexFields(params),
-        payloadHash,
-        signature,
-        status: 'pending_approval',
-        dryRun: !!dryRun,
-      } as any,
-    });
+    // FE-002: the guard and the insert are ONE call, in ONE transaction.
+    // Read-then-write outside a transaction is exactly how two tabs both saw
+    // "no open task"; and the answer is a discriminated union, so a refusal
+    // can never be mistaken for a created task.
+    const outcome = await createTaskGuarded(prisma, findingId, (tx) =>
+      tx.remediationTask.create({
+        data: {
+          tenantId,
+          deviceId,
+          findingId,
+          action,
+          paramsJson: (isSqlite ? JSON.stringify(params) : params) as any,
+          ...taskIndexFields(params),
+          payloadHash,
+          signature,
+          status: 'pending_approval',
+          dryRun: !!dryRun,
+        } as any,
+      })
+    );
+    if ('refusal' in outcome) { outcomeState.refused = outcome.refusal; return { task: null, source: 'refused' as const }; }
+    const task: any = outcome.created;
     // AG-001: re-sign the canonical envelope AFTER enrichment (msu/msi stamping
     // above) and stamp it back, so the stored row already carries the artifact
     // array the agent will verify. The dispatch-time envelope re-signs with a
@@ -1191,6 +1241,19 @@ remediationRouter.post('/', async (req, res) => {
     return { task: mapped, source: 'db' };
   }, async () => {
     (remediationRouter as any).memoryTasks = (remediationRouter as any).memoryTasks || [];
+    // FE-002: the same refusal, against the in-memory store. A DB outage is
+    // not a licence to queue a second patch attempt for a finding that
+    // already has one open in this process. Recorded as a value, never a
+    // response: this branch RETURNS to the route, which sends the answer.
+    if (findingId) {
+      const openMem = ((remediationRouter as any).memoryTasks as any[]).find(
+        (t) => t?.findingId === findingId && OPEN_TASK_STATUSES.includes(String(t?.status)),
+      );
+      if (openMem) {
+        outcomeState.refused = memoryDuplicateRefusal(String(findingId), openMem);
+        return { task: null, source: 'refused' as const };
+      }
+    }
     const task = {
       id: 't_' + Math.random().toString(36).slice(2,8),
       tenantId: 't_default',
@@ -1211,6 +1274,10 @@ remediationRouter.post('/', async (req, res) => {
     if (idemKey) await storeIdempotency(idemKey, req.body, { task, source: 'fallback' });
     return { task, source: 'fallback' };
   });
+  // A refusal wins over everything: nothing was created, so there is no task
+  // to serialize, no envelope to stamp and no 201 to answer. Silence here is
+  // what made two patch attempts look like one success.
+  if (outcomeState.refused) return res.status(outcomeState.refused.status).json(outcomeState.refused.body);
   // Advisory finding suggestions (purely informational, never blocks creation).
   let suggestedFindingIds: string[] = [];
   try {
@@ -2221,7 +2288,7 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
   // H1 race: unconditional update here let a concurrent cancel lose — the
   // write below would stomp status back to 'dispatched'. CAS on non-terminal
   // only (re-dispatch of dispatched stays allowed; terminal/cancelled do not).
-  const DISPATCH_NON_TERMINAL = ['pending_approval', 'scheduled', 'dispatched', 'executing'];
+  const DISPATCH_NON_TERMINAL = [...OPEN_TASK_STATUSES];
   // AG-001: a task still in a dispatchable state goes through the FULL store
   // sequence (reserve a nonce attempt, sign, persist the redacted projection,
   // CAS the claim). A re-dispatch of an already-`dispatched`/`executing` row
@@ -2716,7 +2783,7 @@ remediationRouter.post('/:id/result', async (req, res) => {
   // intent back to success/failed. A lost claim re-reads for an honest 409
   // with the late result kept for forensics; the winner's side effects
   // (finding promotion, breaker feed) already ran, so this path returns.
-  const RESULT_LIVE = ['pending_approval', 'scheduled', 'dispatched', 'executing'];
+  const RESULT_LIVE = [...OPEN_TASK_STATUSES];
   let updated: any = null;
   if (where === 'db' && await isDbAvailable()) {
     try {
