@@ -29,7 +29,33 @@ import (
 const (
 	maxLogBytes  = 5 * 1024 * 1024 // 5MB per file; .old + current = 10MB cap
 	logFlushNote = "vmr-agent.log (Get-Content -Wait -Tail 50 for realtime)"
+
+	// maxLogRecordBytes bounds ONE log record. Rotation bounds the FILE, not
+	// the record: a single log.Printf of a multi-megabyte command output (or a
+	// multi-megabyte untrusted param) writes all of it before rotation is ever
+	// consulted, and the tail of such a payload is the part most likely to hold
+	// a secret. Records keep their head and a marker instead.
+	maxLogRecordBytes = 8 * 1024
 )
+
+// boundedLogWriter caps a single log record at maxLogRecordBytes. It reports
+// the FULL length back to log.Logger (which ignores it) so no caller can
+// mistake a deliberately shortened record for a failed write.
+type boundedLogWriter struct {
+	w   io.Writer
+	max int
+}
+
+func (b boundedLogWriter) Write(p []byte) (int, error) {
+	if len(p) <= b.max {
+		return b.w.Write(p)
+	}
+	if _, err := b.w.Write(p[:b.max]); err != nil {
+		return len(p), err
+	}
+	_, err := io.WriteString(b.w, fmt.Sprintf("\n[vmr] log record truncated at %d bytes (%d dropped)\n", b.max, len(p)-b.max))
+	return len(p), err
+}
 
 // agentLogGuard serializes (re)configuration of the process-wide logger.
 // log.SetOutput swaps the destination for ALL future log calls; without a
@@ -66,6 +92,15 @@ func openLogFileLocked(dataDir string, toStderr bool) error {
 		_ = agentLogState.file.Close()
 		agentLogState.file = nil
 	}
+	// No-follow: an existing entry at the log path must be a regular file we
+	// own. os.OpenFile(O_CREATE|O_WRONLY|O_APPEND) FOLLOWS a symlink, so a
+	// planted link would aim the agent's log - and every log line it ever
+	// writes - at an arbitrary file.
+	if fi, lerr := os.Lstat(p); lerr == nil && !fi.Mode().IsRegular() {
+		return fmt.Errorf("refusing to log to %s: not a regular file (mode %s)", p, fi.Mode().String())
+	} else if lerr != nil && !os.IsNotExist(lerr) {
+		return fmt.Errorf("refusing to log to %s: %w", p, lerr)
+	}
 	f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 	if err != nil {
 		return err
@@ -75,9 +110,11 @@ func openLogFileLocked(dataDir string, toStderr bool) error {
 		_ = f.Close()
 		return err
 	}
-	var w io.Writer = f
+	var w io.Writer = boundedLogWriter{w: f, max: maxLogRecordBytes}
 	if toStderr {
-		w = io.MultiWriter(f, os.Stderr)
+		// stderr keeps the console view; it is bounded through the same
+		// writer so a huge record cannot be mirrored unbounded either.
+		w = io.MultiWriter(w, boundedLogWriter{w: os.Stderr, max: maxLogRecordBytes})
 	}
 	log.SetOutput(w)
 	// Local system time (LstdFlags default): journald, Event Viewer and the
@@ -131,7 +168,9 @@ func rotateLogFileIfDue() error {
 		// Reopen the original so logging continues even if rename failed.
 		if f, ferr := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600); ferr == nil {
 			agentLogState.file = f
-			log.SetOutput(f)
+			// The reopened file must keep the property the first open
+			// established: bounded records.
+			log.SetOutput(boundedLogWriter{w: f, max: maxLogRecordBytes})
 		}
 		return fmt.Errorf("rotate: %w", err)
 	}
@@ -139,7 +178,7 @@ func rotateLogFileIfDue() error {
 	if err != nil {
 		return fmt.Errorf("reopen after rotation: %w", err)
 	}
-	log.SetOutput(f)
+	log.SetOutput(boundedLogWriter{w: f, max: maxLogRecordBytes})
 	agentLogState.file = f
 	agentLogState.size = 0
 	log.Printf("log rotated (%s archived as %s)", p, old)
