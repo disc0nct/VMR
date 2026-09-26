@@ -12,6 +12,7 @@ import {
   AUDIT_CHAIN_VERSION, CHAIN_GENESIS, chainPayload, eventMatches,
   sortedChain, verifyChainReport, verifyChainDetailed, verifyChain, verifyChainWindow,
 } from '../../lib/audit-chain.js';
+import { asyncHandler } from '../../middleware/async-handler.js';
 export { AUDIT_CHAIN_VERSION, verifyChainDetailed, verifyChain } from '../../lib/audit-chain.js';
 export const auditRouter = Router();
 
@@ -331,7 +332,7 @@ if (process.env.NODE_ENV !== 'production' && chain.length === 0) {
 // (not the windowed check). Read-only; same RBAC as the other audit GET
 // routes (any authenticated role via the global GET guard, no extra gate).
 // Returns { chainValid, valid (alias), events, checkedAt }.
-auditRouter.get('/verify', async (req, res) => {
+auditRouter.get('/verify', asyncHandler(async (req, res) => {
   const data = await withDb<any>(async () => {
     // The hash chain is append-only and links across tenants, so validity is
     // a GLOBAL structural property (a per-tenant slice cannot be verified
@@ -353,9 +354,9 @@ auditRouter.get('/verify', async (req, res) => {
     return { chainValid, valid: chainValid, events: chain.length, checkedAt: new Date().toISOString(), chainVersion: AUDIT_CHAIN_VERSION, chainScope: fallbackDropped > 0 ? 'fallback-truncated' : 'fallback', fallbackDropped };
   });
   res.json(data);
-});
+}));
 
-auditRouter.get('/', async (req, res) => {
+auditRouter.get('/', asyncHandler(async (req, res) => {
   const action = req.query.action as string | undefined;
   const targetType = req.query.targetType as string | undefined;
   // --- Pagination (audit fix 2b: append-only table + full-chain SHA-256 per request) ---
@@ -438,7 +439,7 @@ auditRouter.get('/', async (req, res) => {
     return { events: page, total, limit, offset, chainValid, chainScope: truncated ? 'fallback-truncated' : isFiltered ? 'filtered' : scope.tenantFiltered ? 'tenant-filtered' : 'window', source: 'fallback', ...(truncated ? { fallbackDropped } : {}) };
   });
   res.json(data);
-});
+}));
 
 // The verifier itself — chainPayload / eventMatches / chainPayloadVariants /
 // sortedChain / verifyChainDetailed / verifyChain / verifyChainWindow — now
@@ -449,10 +450,10 @@ auditRouter.get('/', async (req, res) => {
 // Direct appends are SuperAdmin-only AND gated behind ALLOW_AUDIT_WRITE (default off):
 // no frontend UI calls POST /api/v1/audit (audit page only GETs; server code uses
 // appendAudit via import). Grep-verified 2026-09-03: only backend e2e GETs matched.
-auditRouter.post('/', requireRole('SuperAdmin'), async (req, res) => {
+auditRouter.post('/', requireRole('SuperAdmin'), asyncHandler(async (req, res) => {
   if (process.env.ALLOW_AUDIT_WRITE !== 'true') return res.status(403).json({ error: 'Audit writes disabled (set ALLOW_AUDIT_WRITE=true to enable)' });
   const { actorId, action, targetType, targetId, beforeJson, afterJson } = req.body;
   if (!action || !targetType) return res.status(400).json({ error: 'action and targetType required' });
   const entry = await appendAudit({ actorId, action, targetType, targetId, beforeJson, afterJson });
   res.status(201).json({ event: entry });
-});
+}));

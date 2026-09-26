@@ -4,6 +4,7 @@ import { isPrivateTarget, requestPinnedPublicUrl } from '../../lib/public-destin
 import { prisma } from '../../lib/prisma.js';
 import { withDb } from '../../lib/db.js';
 import { resolveTenantScope, unresolvedScopeResponse } from '../../lib/tenant.js';
+import { asyncHandler } from '../../middleware/async-handler.js';
 export const integrationRouter = Router();
 
 // URL guard: must parse via new URL() with http:/https: protocol + 2048 length cap
@@ -94,7 +95,7 @@ integrationRouter.get('/', (_req, res) => {
 // P1 Task 5: a caller whose tenant does not resolve is answered 503 rather
 // than handed the global seeds. "I could not tell which tenant you are" is
 // not "here is every tenant's integration endpoint".
-integrationRouter.get('/webhooks', async (req, res) => {
+integrationRouter.get('/webhooks', asyncHandler(async (req, res) => {
   try {
     if ((req as any)?.user?.role === 'SuperAdmin') return res.json({ webhooks });
     const scope = await resolveTenantScope(req);
@@ -104,8 +105,8 @@ integrationRouter.get('/webhooks', async (req, res) => {
   } catch {
     return res.status(503).json({ error: 'Tenant scope could not be resolved for this request', code: 'TENANT_SCOPE_UNRESOLVED' });
   }
-});
-integrationRouter.post('/webhooks', async (req, res) => {
+}));
+integrationRouter.post('/webhooks', asyncHandler(async (req, res) => {
   const { url, event, secret, global } = req.body ?? {};
   if (url === undefined || event === undefined) return res.status(400).json({ error: 'url and event required', code: 'VALIDATION' });
   if (global !== undefined && typeof global !== 'boolean') return res.status(400).json({ error: 'global must be a boolean when provided', code: 'VALIDATION' });
@@ -152,9 +153,9 @@ integrationRouter.post('/webhooks', async (req, res) => {
   };
   webhooks.push(wh);
   res.status(201).json({ webhook: wh });
-});
+}));
 
-integrationRouter.post('/webhooks/:id/test', async (req, res) => {
+integrationRouter.post('/webhooks/:id/test', asyncHandler(async (req, res) => {
   try {
     // P1 Task 5: typed scope BEFORE the outbound dispatch. A global seed is
     // testable by any authenticated caller, but only a caller the platform can
@@ -195,9 +196,9 @@ integrationRouter.post('/webhooks/:id/test', async (req, res) => {
     // Adapter/network throw must not become an unhandled rejection (process crash)
     return res.status(500).json({ error: String(e).slice(0, 150) });
   }
-});
+}));
 
-integrationRouter.post('/ticketing/jira', async (req, res) => {
+integrationRouter.post('/ticketing/jira', asyncHandler(async (req, res) => {
   try {
     const { findingId, cve } = req.body ?? {};
     if (!findingId && !cve) return res.status(400).json({ error: 'findingId or cve required', code: 'VALIDATION' });
@@ -213,9 +214,9 @@ integrationRouter.post('/ticketing/jira', async (req, res) => {
     // Adapter throw (JIRA unreachable etc.) must not become an unhandled rejection
     return res.status(500).json({ error: String(e).slice(0, 150) });
   }
-});
+}));
 
-integrationRouter.get('/siem/test', async (_req, res) => {
+integrationRouter.get('/siem/test', asyncHandler(async (_req, res) => {
   const url = (process.env.WAZUH_URL || process.env.SIEM_URL || '').trim();
   const lastEvent = new Date().toISOString();
   if (!url) {
@@ -232,7 +233,7 @@ integrationRouter.get('/siem/test', async (_req, res) => {
   } catch (e: any) {
     return res.json({ siem: 'error', stub: false, lastEvent, error: String(e).slice(0, 120) });
   }
-});
+}));
 integrationRouter.get('/ticketing/test', (_req, res) => {
   const jiraUrl = (process.env.JIRA_URL || '').trim();
   const glpiUrl = (process.env.GLPI_URL || '').trim();
@@ -260,20 +261,20 @@ async function callerLogTenant(req: any, res: any): Promise<string | null | unde
   }
   return scope.kind === 'tenant' ? scope.tenantId : null;
 }
-integrationRouter.get('/dispatches', async (req, res) => {
+integrationRouter.get('/dispatches', asyncHandler(async (req, res) => {
   const limit = Math.min(20, Math.max(1, parseInt(String(req.query.limit || '5'), 10) || 5));
   const tenant = await callerLogTenant(req, res);
   if (res.headersSent) return;
   const logs = getDispatchLogs(limit, tenant);
   res.json({ dispatches: logs, total: logs.length });
-});
-integrationRouter.get('/logs', async (req, res) => {
+}));
+integrationRouter.get('/logs', asyncHandler(async (req, res) => {
   const limit = Math.min(20, Math.max(1, parseInt(String(req.query.limit || '5'), 10) || 5));
   const tenant = await callerLogTenant(req, res);
   if (res.headersSent) return;
   const logs = getDispatchLogs(limit, tenant);
   res.json({ logs, dispatches: logs, total: logs.length });
-});
+}));
 
 // --- Providers hub — 6 tiles metadata ---
 integrationRouter.get('/providers', (_req, res) => {
@@ -282,7 +283,7 @@ integrationRouter.get('/providers', (_req, res) => {
 });
 
 // --- Per-provider testConnection — hub Test button calls GET /api/v1/integrations/:provider/test ---
-integrationRouter.get('/:provider/test', async (req, res) => {
+integrationRouter.get('/:provider/test', asyncHandler(async (req, res) => {
   const provider = String(req.params.provider).toLowerCase();
   const start = Date.now();
   try {
@@ -334,7 +335,7 @@ integrationRouter.get('/:provider/test', async (req, res) => {
   } catch (e: any) {
     return res.json({ provider, ok: false, latency: Date.now() - start, stub: false, error: String(e).slice(0, 120) });
   }
-});
+}));
 
 // AG-001: AWX launch boundary.
 //
@@ -343,7 +344,7 @@ integrationRouter.get('/:provider/test', async (req, res) => {
 // (the task's own device + the tenant's own orchestrator policy); a caller-
 // supplied templateId / limit / extraVars is never read. Registered before the
 // generic `/:provider/dispatch` route so this exact path wins.
-integrationRouter.post('/awx/dispatch', async (req, res) => {
+integrationRouter.post('/awx/dispatch', asyncHandler(async (req, res) => {
   if (req.body?.taskId !== undefined && (typeof req.body.taskId !== 'string' || req.body.taskId.length > 128)) {
     return res.status(400).json({ error: 'taskId must be a string (max 128 chars)', code: 'VALIDATION' });
   }
@@ -436,7 +437,7 @@ integrationRouter.post('/awx/dispatch', async (req, res) => {
   } catch (e: any) {
     return res.status(500).json({ error: 'AWX dispatch failed', code: 'AWX_DISPATCH_FAILED', detail: String(e?.message || e).slice(0, 200) });
   }
-});
+}));
 
 function parseIntegrationJson(value: unknown): any {
   if (value === null || value === undefined) return {};
@@ -445,7 +446,7 @@ function parseIntegrationJson(value: unknown): any {
 }
 
 // Per-provider dispatch test (optional POST for hub)
-integrationRouter.post('/:provider/dispatch', async (req, res) => {
+integrationRouter.post('/:provider/dispatch', asyncHandler(async (req, res) => {
   const provider = String(req.params.provider).toLowerCase();
   const event = req.body?.event || 'finding.created';
   if (typeof event !== 'string' || !event.trim() || event.length > 256) {
@@ -499,7 +500,7 @@ integrationRouter.post('/:provider/dispatch', async (req, res) => {
   } catch (e: any) {
     return res.status(500).json({ provider, error: String(e).slice(0, 150) });
   }
-});
+}));
 
 // --- n8n integration: paste your n8n Webhook node URL as a webhook; this endpoint generates a ready-to-import workflow ---
 integrationRouter.get('/n8n/workflow', (_req, res) => {
@@ -522,7 +523,7 @@ integrationRouter.get('/n8n/workflow', (_req, res) => {
   res.json(workflow);
 });
 
-integrationRouter.post('/n8n/test', async (req, res) => {
+integrationRouter.post('/n8n/test', asyncHandler(async (req, res) => {
   try {
     const findingId = req.body?.findingId;
     if (findingId !== undefined && (typeof findingId !== 'string' || !findingId.trim())) {
@@ -623,4 +624,4 @@ integrationRouter.post('/n8n/test', async (req, res) => {
     // Adapter/network throw must not become an unhandled rejection (process crash)
     return res.status(500).json({ error: String(e).slice(0, 150) });
   }
-});
+}));

@@ -8,6 +8,7 @@ const upload = multer({ storage: multer.diskStorage({ destination: (_req, _file,
 import { ingestBundle } from './ingestor.js';
 import { prisma } from '../../lib/prisma.js';
 import { withDb } from '../../lib/db.js';
+import { asyncHandler } from '../../middleware/async-handler.js';
 export const intelRouter = Router();
 
 const INTEL_SOURCES = ['NVD 2.0', 'CISA KEV', 'MSRC', 'RHSA', 'Ubuntu OVAL'];
@@ -57,9 +58,9 @@ async function currentStatus() {
   });
 }
 
-intelRouter.get('/status', async (_req, res) => res.json(await currentStatus()));
+intelRouter.get('/status', asyncHandler(async (_req, res) => res.json(await currentStatus())));
 
-intelRouter.post('/import', upload.fields([{ name: 'bundle', maxCount: 1 }, { name: 'signature', maxCount: 1 }]), async (req: any, res) => {
+intelRouter.post('/import', upload.fields([{ name: 'bundle', maxCount: 1 }, { name: 'signature', maxCount: 1 }]), asyncHandler(async (req: any, res) => {
   const bundleFile = req.files?.bundle?.[0] || req.file;
   if (!bundleFile) return res.status(400).json({ error: 'bundle file required (field: bundle)' });
   // signature can be field or file (disk or memory)
@@ -110,7 +111,7 @@ intelRouter.post('/import', upload.fields([{ name: 'bundle', maxCount: 1 }, { na
     try { if (bundleFile.path) fs.unlinkSync(bundleFile.path); } catch {}
     try { const sf = req.files?.signature?.[0]; if (sf?.path) fs.unlinkSync(sf.path); } catch {}
   }
-});
+}));
 
 // Refresh from the live CISA KEV feed (60s timeout, offline-safe: any failure
 // keeps existing data and returns { refreshed: false, reason }).
@@ -188,16 +189,16 @@ async function refreshKevFeed(): Promise<{ refreshed: boolean; reason?: string; 
   return { refreshed: true, upserted };
 }
 
-intelRouter.post('/refresh', async (_req, res) => {
+intelRouter.post('/refresh', asyncHandler(async (_req, res) => {
   const outcome = await refreshKevFeed();
   if (!outcome.refreshed) {
     return res.json({ ok: true, refreshed: false, reason: outcome.reason, status: await currentStatus() });
   }
   lastImportMarker = new Date().toISOString();
   res.json({ ok: true, refreshed: true, upserted: outcome.upserted, status: await currentStatus(), message: `CISA KEV refresh applied (${outcome.upserted} entries)` });
-});
+}));
 
-intelRouter.get('/kev', async (req, res) => {
+intelRouter.get('/kev', asyncHandler(async (req, res) => {
   const limit = Math.min(500, Math.max(1, parseInt(String(req.query.limit || '100'), 10) || 100));
   const offset = Math.max(0, parseInt(String(req.query.offset || '0'), 10) || 0);
   const data = await withDb(async () => {
@@ -216,4 +217,4 @@ intelRouter.get('/kev', async (req, res) => {
     }
   });
   res.json(data);
-});
+}));

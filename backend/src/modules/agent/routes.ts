@@ -10,6 +10,7 @@ import { registerDeviceResultKey } from '../../lib/command-store.js';
 import { verifyResultKeyChallenge, issueResultKeyChallenge } from '../../lib/result-proof.js';
 import { signArtifactManifest, verifyArtifactManifest, verifyArtifactManifestMetadata } from '../../lib/artifact-manifest.js';
 import { msuDir as storeMsuDir, msuCatalogPath as storeMsuCatalogPath } from '../../lib/msu-store.js';
+import { asyncHandler } from '../../middleware/async-handler.js';
 
 export const agentRouter = Router();
 // Wazuh-like install scripts — served with token injection for one-liner install
@@ -1070,7 +1071,7 @@ export function packageArtifact(app: string): { file: string; sizeBytes: number;
 }
 
 // GET /agent/packages/manifest — which apps are staged (and digests)?
-agentRouter.get('/packages/manifest', async (_req, res) => {
+agentRouter.get('/packages/manifest', asyncHandler(async (_req, res) => {
   const meta = packagesMeta();
   const apps: Record<string, any> = {};
   const staged = meta?.apps && typeof meta.apps === 'object' ? meta.apps : {};
@@ -1084,10 +1085,10 @@ agentRouter.get('/packages/manifest', async (_req, res) => {
     retained = await isPackageMirrorRetained();
   } catch {}
   res.json({ available: Object.keys(apps).length > 0, apps, retained, source: 'server-mirror' });
-});
+}));
 
 // GET /agent/packages/:app — stream a staged installer (sha-pinned).
-agentRouter.get('/packages/:app', async (req, res) => {
+agentRouter.get('/packages/:app', asyncHandler(async (req, res) => {
   const app = String(req.params.app || '').toLowerCase();
   if (!APP_ID_RE.test(app)) return res.status(400).json({ error: 'invalid app id (use [a-z0-9._-], max 64 chars)', code: 'VALIDATION' });
   const artifact = packageArtifact(app);
@@ -1108,7 +1109,7 @@ agentRouter.get('/packages/:app', async (req, res) => {
     res.on('finish', () => { try { fs.rmSync(filePath, { force: true }); } catch {} });
   }
   return res.sendFile(filePath);
-});
+}));
 
 /**
  * AG-003: mint a result-key challenge (POST /api/v1/agent/result-key/challenge).
@@ -1120,7 +1121,7 @@ agentRouter.get('/packages/:app', async (req, res) => {
  * AND its tenant - so it is useless to anyone else, and proves nothing on its
  * own (possession still has to be shown with the key itself).
  */
-agentRouter.post('/result-key/challenge', async (req: any, res) => {
+agentRouter.post('/result-key/challenge', asyncHandler(async (req: any, res) => {
   const body = (req.body && typeof req.body === 'object' ? req.body : {}) as any;
   const deviceId = typeof body.deviceId === 'string' ? body.deviceId.trim() : '';
   if (!deviceId) return res.status(400).json({ error: 'deviceId required', code: 'VALIDATION' });
@@ -1140,7 +1141,7 @@ agentRouter.post('/result-key/challenge', async (req: any, res) => {
     deviceId: dev.id,
     challenge: issueResultKeyChallenge({ deviceId: dev.id, tenantId: String(dev.tenantId), secret: getEnrollSecret() }),
   });
-});
+}));
 
 /**
  * AG-003: register the device-held RESULT key (POST /api/v1/agent/result-key).
@@ -1161,7 +1162,7 @@ agentRouter.post('/result-key/challenge', async (req: any, res) => {
  * the public half, its fingerprint, and the proof - and returns no private key,
  * because it never had one.
  */
-agentRouter.post('/result-key', async (req: any, res) => {
+agentRouter.post('/result-key', asyncHandler(async (req: any, res) => {
   const body = (req.body && typeof req.body === 'object' ? req.body : {}) as any;
   const deviceId = typeof body.deviceId === 'string' ? body.deviceId.trim() : '';
   const challenge = typeof body.challenge === 'string' ? body.challenge : '';
@@ -1212,4 +1213,4 @@ agentRouter.post('/result-key', async (req: any, res) => {
     }
     return res.status(isProofRejection ? 400 : 503).json({ error: isProofRejection ? String(e?.message || 'result key proof rejected') : 'Result key could not be stored — retry shortly', code: isProofRejection ? 'RESULT_KEY_PROOF_INVALID' : 'DB_UNAVAILABLE' });
   }
-});
+}));

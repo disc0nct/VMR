@@ -24,6 +24,7 @@ import { usersRouter } from './modules/users/routes.js';
 import { settingsRouter } from './modules/settings/routes.js';
 import { rateLimitMiddleware } from './middleware/rateLimit.js';
 import { errorHandler } from './middleware/errorHandler.js';
+import { asyncHandler } from './middleware/async-handler.js';
 import { authRequired, requireRole } from './middleware/auth.js';
 import { isTokenRevoked } from './modules/auth/routes.js';
 import https from 'node:https';
@@ -55,19 +56,29 @@ import './worker/command-bus.js';
 import { startTrivyReleaseWatcher } from './worker/trivy-release.js';
 if (process.env.NODE_ENV !== 'test') startTrivyReleaseWatcher();
 
-// Express 4 + async handlers with no asyncHandler wrapper means any missed
-// try/catch rejects a promise the router never sees. Count + graceful shutdown:
-// drain long-polls, close server, then exit (non-zero) so orchestrators restart
-// cleanly instead of limping with corrupted in-memory state.
+// Express 4 + async handlers: every async handler is registered through
+// `asyncHandler` (middleware/async-handler.ts), which forwards a rejected
+// promise to `next(error)` so it reaches the ONE error funnel below instead of
+// becoming a process-level unhandledRejection. This listener is the LAST-RESORT
+// path for rejections from code that is not a route handler (worker timers,
+// fire-and-forget helpers); it logs and counts, and it must never turn an
+// ordinary request failure into a process-wide outage. The only crash-fast
+// case left is an explicit boot/trust-material invariant refusal, which is a
+// named message from the fail-closed paths (lib/pki.ts, lib/deploy-contract.ts)
+// and not a heuristic over arbitrary error text.
 let unhandledCount = 0;
 process.on('unhandledRejection', (reason) => {
   unhandledCount++;
   console.error(`[FATAL] unhandled rejection #${unhandledCount}:`, reason);
-  // Auth/crypto invariant failures must crash fast; others drain gracefully.
   const msg = String((reason as any)?.message || reason || '');
-  const isCritical = /JWT|vault|pki|Ed25519|CRL|sign/i.test(msg);
-  if (isCritical || unhandledCount >= 5) {
-    console.error('[FATAL] critical unhandled rejection — shutting down for restart');
+  // Named, fail-closed boot refusals only. The previous heuristic matched
+  // /JWT|vault|pki|Ed25519|CRL|sign/i against ANY rejection message and exited
+  // the process after 5 of them, so a routine dependency blip (a Prisma or
+  // Redis message that happens to contain one of those words) could take the
+  // whole backend down. A genuine trust-material refusal announces itself.
+  const isBootInvariant = /Refusing to boot|TRUST_MATERIAL_MISSING|TRUST_MATERIAL_MALFORMED/i.test(msg);
+  if (isBootInvariant) {
+    console.error('[FATAL] boot/trust invariant violation — shutting down for restart');
     try { (globalThis as any).__vmrServer?.close?.(() => process.exit(1)); } catch {}
     setTimeout(() => process.exit(1), 3000).unref?.();
   }
@@ -164,19 +175,24 @@ app.use(express.json({ limit: '1mb' }));
 // Handle preflight quickly
 app.options('*', cors(corsOptions));
 app.use(pinoHttp({ logger }));
-app.use(rateLimitMiddleware);
+app.use(asyncHandler(rateLimitMiddleware));
 
 let lastDenormalize: { findingsSeen: number; findingsUpdated: number; tasksSeen: number; tasksUpdated: number; failed: number; at: string } | null = null;
 export function getLastDenormalize() { return lastDenormalize; }
 
-app.get('/health', async (_req, res) => {
+// P1 Task 15 / BE-024: an async route registered directly on Express 4 loses
+// its rejection — Express ignores the returned promise, the response is never
+// written, and the request hangs until the client times out. Registered through
+// `asyncHandler` so a rejected `/health` probe answers the JSON error funnel
+// (a load balancer must be able to see a failure, not a black hole).
+app.get('/health', asyncHandler(async (_req, res) => {
   const { cacheKind } = await import('./lib/cache.js');
   // `deploy` is the preflighted deployment contract (P1 Task 33): the mode, the
   // public origin the fleet and the console were told to use, and whether the
   // configured certificate actually covers them. An operator comparing this
   // with their console URL sees a mismatch here, not as a login failure.
   res.json({ status: 'ok', version: '0.1.0', mode: 'on-prem', cache: cacheKind(), denormalize: lastDenormalize, deploy: deploymentHealth(deployment) });
-});
+}));
 app.get('/api/v1/health', (_req, res) => res.json({ status: 'ok' }));
 
 // --- AUTH GUARD: all writes require JWT + RBAC; agent endpoints use device identity; GETs public unless VMR_PUBLIC_READ=false ---
@@ -433,7 +449,11 @@ export async function deviceIdentityCheck(req: any, deviceId: string): Promise<'
   }
 }
 
-app.use('/api/v1', async (req: any, res, next) => {
+// P1 Task 15 / BE-024: the global API gate is an ASYNC middleware (device
+// identity checks, session resolution, agent-path JWT fallback). Unwrapped, a
+// rejection here never reaches `errorHandler`: EVERY authenticated request
+// would hang and every rejection would count toward the process-level policy.
+app.use('/api/v1', asyncHandler(async (req: any, res, next) => {
   if (req.path === '/health') return next();
   const url = req.originalUrl || req.url;
   if (agentPath.test(url)) {
@@ -580,12 +600,15 @@ app.use('/api/v1', async (req: any, res, next) => {
   // cannot log the victim out.
   if (req.path === '/auth/logout') return next();
   if (PUBLIC_READ && req.method === 'GET') return next();
-  // Chain: verify JWT first (populates req.user), then blacklist check, then RBAC role check
-  return authRequired(req as any, res, async () => {
+  // Chain: verify JWT first (populates req.user), then blacklist check, then RBAC role check.
+  // `authRequired` is async: invoked as a bare call its rejected promise would
+  // belong to nobody (the outer async gate already returned), so the SAME
+  // boundary that wraps the gate wraps the inner call.
+  return asyncHandler(authRequired)(req as any, res, async () => {
     if (req.method === 'GET') return next(); // reads: any authenticated role (Viewer/Auditor included); router-level RBAC still applies
     requireRole(...WRITE_ROLES)(req, res, next);
   });
-});
+}));
 
 app.use('/api/v1/auth', authRouter);
 app.use('/api/v1/devices', inventoryRouter);
@@ -607,7 +630,7 @@ app.use('/api/v1/agent', agentRouter);
 app.use('/api/v1/agent/est', estRouter);
 app.use('/api/v1/posture', postureRouter);
 // Users management — SuperAdmin only
-app.use('/api/v1/users', authRequired, requireRole('SuperAdmin'), usersRouter);
+app.use('/api/v1/users', asyncHandler(authRequired), requireRole('SuperAdmin'), usersRouter);
 // Platform settings — all authenticated users can read, SuperAdmin only for writes
 app.use('/api/v1/settings', settingsRouter);
 

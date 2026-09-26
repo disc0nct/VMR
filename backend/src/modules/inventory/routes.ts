@@ -50,6 +50,7 @@ import { findingIndexFields, taskIndexFields, isKernelPinnedPkg } from '../../li
 import { policyScoped, policiesScoped } from '../../lib/policy.js';
 import { findingRiskFor } from '../../lib/finding-risk.js';
 import { postureGradeFor } from '../../lib/posture-grade.js';
+import { asyncHandler } from '../../middleware/async-handler.js';
 
 // Finding states a fresh ingest may REOPEN onto the same row when the
 // vulnerability is seen again. Dismissed stays dismissed (operator decision);
@@ -727,7 +728,7 @@ async function ensureFallbackSeeded() {
   );
 }
 
-inventoryRouter.get('/', async (req, res) => {
+inventoryRouter.get('/', asyncHandler(async (req, res) => {
   const group = req.query.group as string | undefined;
   const data = await withDb(async () => {
     const where: any = {};
@@ -781,9 +782,9 @@ inventoryRouter.get('/', async (req, res) => {
     return { devices: withLifecycle, total: filtered.length, source: 'fallback' };
   });
   res.json(data);
-});
+}));
 
-inventoryRouter.get('/:id', async (req, res) => {
+inventoryRouter.get('/:id', asyncHandler(async (req, res) => {
   // Tenant guard (round-3 TN2): console device reads are tenant-scoped;
   // foreign-tenant ids answer 404 like unknown ones. Memory mode skips it.
   {
@@ -832,7 +833,7 @@ inventoryRouter.get('/:id', async (req, res) => {
   });
   if (!data) return res.status(404).json({ error: 'Device not found', code: 'NOT_FOUND' });
   res.json(data);
-});
+}));
 
 const inventorySchema = z.object({
   hostname: z.string().optional(),
@@ -1713,7 +1714,7 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
   return result;
 }
 
-inventoryRouter.post('/:id/inventory', async (req, res) => {
+inventoryRouter.post('/:id/inventory', asyncHandler(async (req, res) => {
   const parsed = inventorySchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.issues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; ') });
   // Sync path (tests + opt-in VMR_SYNC_INGEST=1): run the full ingest inline.
@@ -1742,7 +1743,7 @@ inventoryRouter.post('/:id/inventory', async (req, res) => {
   const { enqueueIngestJob } = await import('../../worker/ingest-queue.js');
   const jobId = await enqueueIngestJob(req.params.id, parsed.data);
   return res.status(202).json({ accepted: true, jobId });
-});
+}));
 
 // Ingest job status (E2E + console visibility into the async queue): the
 // 202 ack carries jobId, but nothing exposed whether it drained. Returns
@@ -1750,7 +1751,7 @@ inventoryRouter.post('/:id/inventory', async (req, res) => {
 // Completed jobs have their payload file removed, so terminal states answer
 // from the journal (which the file-based lookup alone would 404).
 // Tenant-scoped via the job's device (foreign devices read as 404).
-inventoryRouter.get('/ingest/:jobId', async (req, res) => {
+inventoryRouter.get('/ingest/:jobId', asyncHandler(async (req, res) => {
   const { getIngestJob, readJournalEntries } = await import('../../worker/ingest-queue.js');
   const id = String(req.params.jobId || '');
   const job: any = getIngestJob(id);
@@ -1786,7 +1787,7 @@ inventoryRouter.get('/ingest/:jobId', async (req, res) => {
   }
   const { body, ...meta } = job;
   return res.json({ job: meta });
-});
+}));
 
 // --- Posture audit ingestion (Lynis on Linux/macOS, Apotrope on Windows) ---
 // The agent provisions the auditor from the server mirror, runs it READ-ONLY
@@ -1823,7 +1824,7 @@ export async function postureAutoAuditEnabled(): Promise<boolean> {
   } catch { return true; }
 }
 
-inventoryRouter.post('/:id/posture', async (req, res) => {
+inventoryRouter.post('/:id/posture', asyncHandler(async (req, res) => {
   const parsed = postureSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.issues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; ') });
   // Tenant guard runs BEFORE markAlive (mirrors GET /:id/posture):
@@ -1938,13 +1939,13 @@ inventoryRouter.post('/:id/posture', async (req, res) => {
   });
   if (result === null) return res.status(404).json({ error: 'Device not found' });
   return res.json({ ok: true, ...result });
-});
+}));
 
 // GET latest posture audit for a device (device-detail Posture card).
 // Mounted at both /devices/:id/posture (UI, JWT-authenticated) and
 // /agents/:id/posture (agent-scope). Latest audit only - findings belong to
 // their audit and full history is retained per audit.
-inventoryRouter.get('/:id/posture', async (req, res) => {
+inventoryRouter.get('/:id/posture', asyncHandler(async (req, res) => {
   {
     let scoped: any = null;
     try {
@@ -1992,7 +1993,7 @@ inventoryRouter.get('/:id/posture', async (req, res) => {
   });
   if (!result) return res.status(404).json({ error: 'No posture audit for this device' });
   return res.json(result);
-});
+}));
 
 // Build agent commands: dispatched remediations + requested scans
 // + agent self-update when the reporting binary hash differs from the dist
@@ -2254,7 +2255,7 @@ async function collectCommands(deviceId: string): Promise<{ commands: any[]; sca
     return { commands, scanMarked };
 }
 
-inventoryRouter.post('/:id/heartbeat', async (req, res) => {
+inventoryRouter.post('/:id/heartbeat', asyncHandler(async (req, res) => {
   // Socket-drop hook: the long-poll heartbeat keeps a TCP connection open up
   // to 25s. If it closes BEFORE the server responds, the agent crashed or
   // lost connectivity — flip to offline instantly (sub-second), no waiting
@@ -2420,7 +2421,7 @@ inventoryRouter.post('/:id/heartbeat', async (req, res) => {
     req.removeListener('close', onClose);
     throw e;
   }
-});
+}));
 
 const createDeviceSchema = z.object({
   hostname: z.string().optional(),
@@ -2500,7 +2501,7 @@ async function resolveCreateDeviceTenant(
   return { kind: 'ok', tenantId: String(target.id) };
 }
 
-inventoryRouter.post('/', async (req, res) => {
+inventoryRouter.post('/', asyncHandler(async (req, res) => {
   const parsed = createDeviceSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.issues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; ') });
   // P1 Task 6: the caller's scope is resolved BEFORE any write, and a
@@ -2578,7 +2579,7 @@ inventoryRouter.post('/', async (req, res) => {
     return { device: dev, source: 'fallback' };
   });
   res.status(201).json(data);
-});
+}));
 
 // PUT /devices/:id — rename/group/criticality update (zod-validated, audited via device.updated).
 const updateDeviceSchema = z.object({
@@ -2590,7 +2591,7 @@ const updateDeviceSchema = z.object({
   criticality: z.number().int().min(1).max(4).optional(),
 }).strict();
 
-inventoryRouter.put('/:id', async (req, res) => {
+inventoryRouter.put('/:id', asyncHandler(async (req, res) => {
   const parsed = updateDeviceSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.issues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; ') });
   if (Object.keys(parsed.data).length === 0) return res.status(400).json({ error: 'no updatable fields provided (hostname, os, osVersion, arch, group, criticality)' });
@@ -2620,7 +2621,7 @@ inventoryRouter.put('/:id', async (req, res) => {
   });
   if (!result) return res.status(404).json({ error: 'Device not found' });
   res.json(result);
-});
+}));
 
 // Online = real-time liveness (fresh beat within 90s; DB lastHeartbeat
 // fallback when the registry is cold). Same threshold as GET /devices.
@@ -2657,12 +2658,13 @@ async function auditDevice(action: string, targetId: string, afterJson?: any) {
 // - ?force=true: delete immediately even when the agent looks online (dead agent that
 //   never confirms; a returning agent re-enrolls as a new device).
 // Auth: main.ts write-chain (JWT + SuperAdmin/Analyst/Operator).
-inventoryRouter.delete('/:id', async (req, res) => {
+inventoryRouter.delete('/:id', asyncHandler(async (req, res) => {
   const deviceId = req.params.id;
   const force = req.query.force === 'true';
   const actor = (req as any).user?.email || (req as any).user?.sub || 'operator';
-  // withDbWrite throws (never falls back): catch here because Express 4 has no
-  // async wrapper — an escaped throw is an unhandled rejection, not a response.
+  // withDbWrite throws (never falls back). This local catch maps that throw to a
+  // typed response; the async boundary registered below is the backstop for
+  // anything a future edit leaves uncaught here.
   let data: { http: number; body: any } | null;
   try {
     data = await withDbWrite(async (): Promise<{ http: number; body: any } | null> => {
@@ -2817,4 +2819,4 @@ inventoryRouter.delete('/:id', async (req, res) => {
   }
   if (!data) return res.status(404).json({ error: 'Device not found' });
   res.status(data.http).json(data.body);
-});
+}));
