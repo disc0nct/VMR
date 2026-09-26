@@ -112,7 +112,19 @@ describe('evidence path-traversal guard (Fix 2)', () => {
     expect(get.body.evidence?.verified).toBe(false);
     expect(get.body.evidence?.attestationSig).toMatch(/^server-attestation:v1:/);
     expect(get.body.evidence?.verifiedReason).toMatch(/unverified/i);
-  });
+  // EXPLICIT TIMEOUT, DECLARED, NOT DISCOVERED BY A FLAKE. Measured at 3 021 ms
+  // against vitest's 5 000 ms per-test default - a 40% margin - with FIVE TEST
+  // LANES RUNNING. The individual HTTP calls in here are 2-7 ms each, so the cost
+  // is the bundle's own file writes and hashing, not the request path. The same
+  // class of load-dependence the e2e gate had (see OP-023), one layer down: a
+  // timeout is reported as a test FAILURE when nothing is wrong, which is how a
+  // green suite starts costing an engineer's afternoon.
+  //
+  // The budget is generous on purpose. It is not there to catch a slow test - it
+  // is there so that a test doing real I/O fails on its own terms with its own
+  // name in the output, rather than being killed by a default that has nothing to
+  // do with what this test is doing.
+  }, 30_000);
 
   it('a caller-supplied signature string cannot make a row verified', async () => {
     const post = await request(app).post('/api/v1/reports/evidence')
@@ -198,7 +210,11 @@ describe('evidence bundle validates its own device segment (P1 Task 14)', () => 
     for (const bad of ['../..', 'a/b', 'a\\b', '', 'CVE-2024; rm -rf /']) {
       await expect(getEvidenceBundle(bad), `deviceId ${JSON.stringify(bad)}`).rejects.toThrow();
     }
-  });
+  // 4 325 ms measured against a 5 000 ms default - a 15% margin, and the
+  // THINNEST in the suite, with five lanes running. Five sequential real
+  // filesystem rejections at ~870 ms each. See the sibling test above for why
+  // the budget is declared rather than left to the default.
+  }, 30_000);
 
   it('exposes its caps so a caller can tell a capped bundle from a complete one', async () => {
     const { EVIDENCE_BUNDLE_CAPS } = await import('./evidence.js');
