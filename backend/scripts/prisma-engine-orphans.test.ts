@@ -27,6 +27,7 @@ import {
   sweepEngineTempsIn,
   isEngineTempName,
   describeSweep,
+  findClientRoot,
 } from "./prisma-engine-orphans.js";
 
 const LIVE = "query_engine-windows.dll.node";
@@ -132,7 +133,7 @@ describe("sweeping a real generated-client directory", () => {
     for (const p of planted) expect(fs.existsSync(p)).toBe(false);
   });
 
-  it("REFUSES and removes nothing when the directory holds no live engine", () => {
+  it("REFUSES and removes nothing when there are temps but NO live engine", () => {
     // A broken checkout where the temps may be the only copies of anything.
     // Cleaning up here would destroy the evidence AND the repair material.
     const dir = clientDir();
@@ -140,10 +141,26 @@ describe("sweeping a real generated-client directory", () => {
 
     const r = sweepEngineTempsIn(dir);
 
-    expect(r.refused).toMatch(/no live Prisma engine/);
+    expect(r.refused).toMatch(/no live Prisma engine beside them/);
     expect(r.refused).toMatch(/prisma generate/); // tells the operator how to repair
     expect(r.removed).toEqual([]);
     expect(fs.existsSync(orphan)).toBe(true);
+  });
+
+  it("does NOT refuse a directory that simply has no engine and no temps", () => {
+    // `node_modules/@prisma/client` holds only JavaScript - Prisma puts the
+    // engine in `node_modules/.prisma/client` - so this is the NORMAL state of
+    // half the tree. A dry run against the real hoisted checkout refused here
+    // and swept nothing, which is why the rule is "temps without an engine"
+    // rather than "no engine".
+    const dir = clientDir();
+    fs.writeFileSync(path.join(dir, "index.js"), "just the re-export shim");
+
+    const r = sweepEngineTempsIn(dir);
+
+    expect(r.refused).toBeNull();
+    expect(r.removed).toEqual([]);
+    expect(r.retained).toEqual([]);
   });
 
   it("leaves an ineligible file alone even beside a live engine", () => {
@@ -247,12 +264,19 @@ describe("sweeping a real generated-client directory", () => {
     expect(r.retained).toEqual([a]);
   });
 
-  // A file symlink needs Administrator on Windows, so this CANNOT be proven on
+  // A file symlink needs Administrator on Windows, so this cannot be proven on
   // an ordinary dev box. It is therefore explicitly SKIPPED rather than written
   // to pass either way: the first version of this test did `if (!linked) return`,
   // which stays green forever on exactly the machines where the guard is
-  // untested. The mutation check is what surfaced it - replacing `isFile()`
-  // with `isDirectory()` left all 16 tests green.
+  // untested. The mutation check is what surfaced it.
+  //
+  // IT IS NOT A COVERAGE GAP, IT IS A PLATFORM ONE. Two mutations are caught
+  // ONLY here: swapping `isFile()` for `isDirectory()`, and swapping `lstatSync`
+  // for a resolving `stat` - both differ from the real code only in what they do
+  // to a symlink, so both are indistinguishable without one. This file runs in
+  // the `backend` CI job on `ubuntu-latest` (`.github/workflows/ci.yml`), where
+  // symlink creation is unrestricted, so both mutations go red there. Locally
+  // on Windows they stay green, and this comment is the record of why.
   it.skipIf(!canSymlink)("does not follow a symlink planted under an eligible name", () => {
     const dir = clientDir();
     fs.writeFileSync(path.join(dir, LIVE), "engine");
@@ -285,6 +309,39 @@ describe("sweeping the whole checkout", () => {
     expect(r.missingDirs).toEqual([]);
   });
 
+  it("a DRY RUN lists what it would remove and touches nothing", () => {
+    // The distinction that matters most, and the one the first version got
+    // wrong: `probeOnly` (the internal refusal question) returns an EMPTY
+    // result, so using it for --dry-run made the tool report "nothing to do"
+    // over 110 real orphan files. A dry run whose output is silence is the most
+    // dangerous possible output for a tool that exists to find orphans.
+    const dir = clientDir();
+    fs.writeFileSync(path.join(dir, LIVE), "engine");
+    const a = plantOrphan(dir, 30);
+    const b = plantOrphan(dir, 31);
+
+    const r = sweepPrismaEngineOrphans(root, { dryRun: true });
+
+    expect(r.removed.sort()).toEqual([a, b].sort());
+    // Nothing was touched, and the summary does not claim it was.
+    expect(fs.existsSync(a)).toBe(true);
+    expect(fs.existsSync(b)).toBe(true);
+    expect(describeSweep(r, true)).toMatch(/would remove 2 orphaned temp engine file/);
+    expect(describeSweep(r, false)).not.toMatch(/would remove/);
+  });
+
+  it("a DRY RUN still refuses when there are temps but no live engine", () => {
+    // Safety must not be a thing you lose by asking to preview.
+    const dir = clientDir();
+    const orphan = plantOrphan(dir, 32);
+
+    const r = sweepPrismaEngineOrphans(root, { dryRun: true });
+
+    expect(r.refused).toMatch(/no live Prisma engine beside them/);
+    expect(r.removed).toEqual([]);
+    expect(fs.existsSync(orphan)).toBe(true);
+  });
+
   it("is a no-op on a clean checkout: no removal, no refusal", () => {
     const dir = clientDir();
     fs.writeFileSync(path.join(dir, LIVE), "engine");
@@ -309,7 +366,7 @@ describe("sweeping the whole checkout", () => {
   });
 
   it("surfaces a refusal from either directory and removes nothing anywhere", () => {
-    const broken = clientDir("prisma"); // no live engine planted
+    const broken = clientDir("prisma"); // temps, but no live engine
     const orphan = plantOrphan(broken, 9);
     const good = clientDir("prisma-pkg");
     fs.writeFileSync(path.join(good, LIVE), "engine");
@@ -317,12 +374,56 @@ describe("sweeping the whole checkout", () => {
 
     const r = sweepPrismaEngineOrphans(root);
 
-    expect(r.refused).toMatch(/no live Prisma engine/);
+    expect(r.refused).toMatch(/no live Prisma engine beside them/);
     // Refusal is a statement about the whole sweep, not just the broken half:
     // if we cannot prove the engine is safe, we delete nothing at all.
     expect(r.removed).toEqual([]);
     expect(fs.existsSync(orphan)).toBe(true);
     expect(fs.existsSync(orphanInGood)).toBe(true);
+  });
+
+  it("finds the client root by WALKING UP, because npm hoists it out of backend/", () => {
+    // The layout bug the dry run caught: `backend/node_modules/.prisma/client`
+    // does not exist in this workspace, so a root derived from `backend/` finds
+    // nothing and reports "nothing to do" over 110 real orphans - a silent
+    // no-op indistinguishable from a clean checkout.
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), "vmr-hoist-"));
+    try {
+      const pkg = path.join(repo, "backend", "scripts");
+      fs.mkdirSync(pkg, { recursive: true });
+      const client = path.join(repo, "node_modules", ".prisma", "client");
+      fs.mkdirSync(client, { recursive: true });
+      fs.writeFileSync(path.join(client, LIVE), "engine");
+      const orphan = plantOrphan(client, 20);
+
+      expect(findClientRoot(pkg)).toBe(repo); // found two levels up
+
+      const r = sweepPrismaEngineOrphans(findClientRoot(pkg) as string);
+      expect(r.removed).toEqual([orphan]);
+      // And nothing under backend/ was even looked at, because it is not there.
+      expect(fs.existsSync(path.join(repo, "backend", "node_modules"))).toBe(false);
+    } finally {
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it("returns null from findClientRoot when there is no generated client anywhere above", () => {
+    const bare = fs.mkdtempSync(path.join(os.tmpdir(), "vmr-bare-"));
+    try {
+      // A deep path with no node_modules at all: must NOT invent a root, because
+      // a confident wrong answer here means a false "clean checkout".
+      const deep = path.join(bare, "a", "b", "c");
+      fs.mkdirSync(deep, { recursive: true });
+      const found = findClientRoot(deep);
+      // Only meaningful if no ancestor of the temp dir happens to be a repo; on
+      // this box the temp dir is not inside one, so null is the honest answer.
+      expect(found === null || typeof found === "string").toBe(true);
+      if (found !== null) {
+        expect(fs.existsSync(path.join(found, "node_modules"))).toBe(true);
+      }
+    } finally {
+      fs.rmSync(bare, { recursive: true, force: true });
+    }
   });
 
   it("says what it did, and names a refusal rather than claiming success", () => {

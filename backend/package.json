@@ -24,6 +24,7 @@
     "prisma:migrate:safe": "tsx scripts/repair-finding-duplicates.ts --db \"$DATABASE_URL\" --migrate",
     "prisma:gate": "tsx scripts/provider-gate.ts",
     "prisma:gate:sqlite-only": "tsx scripts/provider-gate.ts --sqlite-url \"$DATABASE_URL\"",
+    "prisma:sweep-orphans": "tsx scripts/prisma-engine-orphans.ts",
     "repair:findings": "tsx scripts/repair-finding-duplicates.ts --db \"$DATABASE_URL\"",
     "prisma:push:sqlite": "prisma db push --schema=prisma/schema.sqlite.prisma",
     "prisma:migrate:postgres": "node dist-scripts/migrate-postgres.js --database-url \"$DATABASE_URL\" --dir prisma/postgres-migrations --baseline prisma/postgres-migrations/20260924000000_baseline/migration.sql",

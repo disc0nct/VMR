@@ -49,8 +49,9 @@
  *   5. No symlink is ever followed. A directory entry that is a link is skipped
  *      by name, before any stat of the target.
  */
-import { readdirSync, unlinkSync, lstatSync } from "node:fs";
-import { join } from "node:path";
+import { readdirSync, unlinkSync, lstatSync, existsSync } from "node:fs";
+import { join, resolve, dirname } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 /**
  * The engine binaries Prisma materialises into the generated client. These are
@@ -117,8 +118,23 @@ function liveEnginesPresent(dir: string): boolean {
  * holds no live engine, so a broken checkout is never "cleaned up".
  */
 export interface SweepOptions {
-  /** Report what would happen without removing anything. */
+  /**
+   * Internal: answer only "would this directory refuse?", and report nothing.
+   * Used by the first pass of the whole-checkout sweep, which must decide
+   * whether ANY removal is safe before it removes anything. It deliberately
+   * returns an EMPTY result - it is a question, not an answer.
+   */
   probeOnly?: boolean;
+  /**
+   * Report what WOULD be removed, in `removed`, without touching the disk.
+   *
+   * Distinct from `probeOnly`, and the distinction matters: a dry run that
+   * returns nothing reads as "nothing to do", which is the most dangerous
+   * possible output for a tool whose entire job is finding orphans. The first
+   * version conflated the two and cheerfully reported a clean checkout over 110
+   * real orphan files.
+   */
+  dryRun?: boolean;
   /**
    * The removal step, injectable so the "a removal failed" PATH is provable on
    * every platform.
@@ -150,11 +166,17 @@ export function sweepEngineTempsIn(dir: string, options: SweepOptions = {}): Orp
     return result;
   }
 
-  if (!liveEnginesPresent(dir)) {
+  // The danger is TEMPS WITHOUT AN ENGINE, not a directory without an engine.
+  // `node_modules/@prisma/client` legitimately holds only JavaScript - Prisma
+  // puts the engine in `node_modules/.prisma/client` - so "no engine here" is
+  // the normal state of half the tree and must not block the sweep. Refuse only
+  // when there is something to delete AND deleting it cannot be shown to be safe.
+  const eligible = entries.filter((e) => isEngineTempName(e.name));
+  if (eligible.length > 0 && !liveEnginesPresent(dir)) {
     result.refused =
-      "no live Prisma engine in " + dir +
-      ", so the .tmp files may be the only copies of anything; not removing them. " +
-      "Repair with: npx prisma generate --schema=prisma/schema.sqlite.prisma";
+      eligible.length + " orphaned temp engine file(s) in " + dir +
+      " but no live Prisma engine beside them, so they may be the only copies of anything; " +
+      "not removing them. Repair with: npx prisma generate --schema=prisma/schema.sqlite.prisma";
     return result;
   }
 
@@ -177,6 +199,12 @@ export function sweepEngineTempsIn(dir: string, options: SweepOptions = {}): Orp
       continue;
     }
     try {
+      if (options.dryRun) {
+        // Reported as a removal, because that is what a dry run is FOR: the
+        // caller has to be able to see the list. Silence here is the bug.
+        result.removed.push(full);
+        continue;
+      }
       (options.remove ?? unlinkSync)(full);
       result.removed.push(full);
     } catch {
@@ -189,7 +217,31 @@ export function sweepEngineTempsIn(dir: string, options: SweepOptions = {}): Orp
 }
 
 /**
- * Sweep every generated-client directory this checkout has, and report the
+ * The directory that CONTAINS `node_modules`, found by walking up from a start
+ * directory.
+ *
+ * THIS IS NOT COSMETIC. This repo is an npm WORKSPACE, so npm hoists
+ * `node_modules/.prisma/client` to the REPOSITORY ROOT, not to `backend/`. A
+ * sweep that resolved relative to `backend/` therefore found nothing at all and
+ * reported "nothing to do" over 110 real orphans - a silent no-op that reads
+ * exactly like a clean checkout. The dry run is what caught it. So the root is
+ * DISCOVERED, never assumed, and a caller that guesses wrong gets a missing
+ * directory rather than a confident false all-clear.
+ */
+export function findClientRoot(startDir: string): string | null {
+  let dir = resolve(startDir);
+  for (;;) {
+    for (const rel of CLIENT_DIRS) {
+      if (existsSync(join(dir, rel))) return dir;
+    }
+    const parent = dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+  }
+}
+
+/**
+ * Sweep every generated-client directory under `rootDir`, and report the
  * aggregate. Safe to call when nothing is wrong: with no orphans it removes
  * nothing, refuses nothing, and reports both directories as present.
  *
@@ -202,8 +254,8 @@ export function sweepEngineTempsIn(dir: string, options: SweepOptions = {}): Orp
  * broken half. (A test caught this: the single-pass version swept directory A
  * and then reported directory B's refusal.)
  */
-export function sweepPrismaEngineOrphans(backendDir: string): OrphanSweepResult {
-  const dirs = CLIENT_DIRS.map((rel) => join(backendDir, rel));
+export function sweepPrismaEngineOrphans(rootDir: string, options: SweepOptions = {}): OrphanSweepResult {
+  const dirs = CLIENT_DIRS.map((rel) => join(rootDir, rel));
 
   // Pass 1 - may refuse, and refuses for the whole sweep.
   const refusals: string[] = [];
@@ -218,7 +270,7 @@ export function sweepPrismaEngineOrphans(backendDir: string): OrphanSweepResult 
   // Pass 2 - every directory proved safe, so the sweep may act.
   const aggregate: OrphanSweepResult = { removed: [], retained: [], missingDirs: [], refused: null };
   for (const dir of dirs) {
-    const one = sweepEngineTempsIn(dir);
+    const one = sweepEngineTempsIn(dir, options);
     aggregate.removed.push(...one.removed);
     aggregate.retained.push(...one.retained);
     aggregate.missingDirs.push(...one.missingDirs);
@@ -226,13 +278,63 @@ export function sweepPrismaEngineOrphans(backendDir: string): OrphanSweepResult 
   return aggregate;
 }
 
-/** One line, fit to be logged. */
-export function describeSweep(r: OrphanSweepResult): string {
+/** One line, fit to be logged. The verb follows what actually happened. */
+export function describeSweep(r: OrphanSweepResult, dryRun = false): string {
   if (r.refused) return "prisma engine orphan sweep REFUSED: " + r.refused;
   if (r.removed.length === 0 && r.retained.length === 0) return "prisma engine orphan sweep: nothing to do";
   return (
-    "prisma engine orphan sweep: removed " + r.removed.length +
+    "prisma engine orphan sweep: " + (dryRun ? "would remove " : "removed ") + r.removed.length +
     " orphaned temp engine file(s)" +
-    (r.retained.length ? ", retained " + r.retained.length + " still held by a live process" : "")
+    (r.retained.length ? ", retained " + r.retained.length + " (held by a live process, or not a plain file)" : "")
   );
+}
+
+/**
+ * CLI. An operator command, NOT something wired into the provider gate: the
+ * gate's steps are check outcomes, and its own `tests/migration-provider.test.ts`
+ * calls it without a `backendDir`, so a cleanup inside it would make a TEST
+ * delete files out of the real checkout. That is the hazard `agent-dist-guard`
+ * exists to prevent, pointed at a different tree.
+ *
+ * Exit 0 when the sweep ran (including when it had nothing to do, and including
+ * when files were retained), and 1 only on a REFUSAL - because a refusal is the
+ * one outcome an operator must not be able to scroll past.
+ */
+function runSweepCli(): number {
+  const dryRun = process.argv.slice(2).includes("--dry-run");
+  const backendDir = resolve(fileURLToPath(import.meta.url), "../..");
+  // DISCOVER the client root rather than assuming `backend/`: this is an npm
+  // workspace and npm hoists the generated client to the repository root.
+  const root = findClientRoot(backendDir);
+  if (!root) {
+    process.stderr.write(
+      "no node_modules/.prisma/client found at or above " + backendDir + ".\n" +
+      "Run `npx prisma generate --schema=prisma/schema.sqlite.prisma` first; there is nothing to sweep.\n"
+    );
+    return 1;
+  }
+  const before = sweepPrismaEngineOrphans(root, dryRun ? { dryRun: true } : {});
+  process.stdout.write("client root: " + root + "\n");
+  process.stdout.write(describeSweep(before, dryRun) + (dryRun ? "  [DRY RUN - nothing was removed]" : "") + "\n");
+  if (before.refused) {
+    process.stderr.write("nothing was removed; see the message above\n");
+    return 1;
+  }
+  for (const p of before.removed) process.stdout.write("  " + (dryRun ? "would remove " : "removed ") + p + "\n");
+  for (const p of before.retained) process.stdout.write("  retained " + p + "\n");
+  if (dryRun && before.removed.length > 0) {
+    process.stdout.write("re-run without --dry-run to remove them\n");
+  }
+  return 0;
+}
+
+/** The same guard shape scripts/provider-gate.ts uses - not a second mechanism. */
+function isMainModule(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  return resolve(entry) === fileURLToPath(import.meta.url) || pathToFileURL(resolve(entry)).href === import.meta.url;
+}
+
+if (isMainModule()) {
+  process.exitCode = runSweepCli();
 }
