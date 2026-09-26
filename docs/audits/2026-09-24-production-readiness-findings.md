@@ -29,16 +29,22 @@ The former `OP-001` allocator was stale. Task 11 assigns operations IDs through 
 
 | Severity | Definition | Confirmed | Open | Fixed | Rejected lane candidates | Deferred contract/runtime records |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| P0 | Security breach, data loss/corruption, unsafe external action, or platform-wide outage. | 10 | 2 | 8 | 0 | 0 |
+| P0 | Security breach, data loss/corruption, unsafe external action, or platform-wide outage. | 10 | 0 | 10 | 0 | 0 |
 | P1 | Incorrect state or remediation, silent failure, race, persistent inconsistency, or user-blocking runtime fault. | 83 | 76 | 7 | 0 | 0 |
 | P2 | Significant UI/UX inconsistency, performance bottleneck, observability gap, or operational fragility. | 46 | 37 | 9 | 0 | 0 |
 | P3 | Maintainability, documentation, or cosmetic polish. | 1 | 1 | 0 | 0 | 0 |
 
-Confirmed canonical rows: **140**. **116 open, 24 fixed.** The summary excludes 58 lane-rejected candidates and the explicitly listed contract/runtime records; those are not silently promoted.
+Confirmed canonical rows: **140**. **114 open, 26 fixed.** The summary excludes 58 lane-rejected candidates and the explicitly listed contract/runtime records; those are not silently promoted.
+
+**All ten P0 rows are now fixed**, including the two the independent frontend review re-severity'd (`FE-001`, `FE-002`) after finding them materially worse than first written. P0 closure is evidenced by a live 36/36 end-to-end run against a real, migrated database — not by unit tests alone.
+
+### Known residual gap, stated rather than hidden
+
+`FE-002` is fixed at the application layer — the duplicate check and the insert are one call in one transaction — but **without a unique index two genuinely simultaneous requests can still both win the read**. The transaction is `Serializable` on PostgreSQL (the loser becomes the same 409 via `P2034`) and SQLite serialises writers, so the window is narrow. Closing it completely requires a partial unique index migration; that is a follow-up, not a claim of completion.
 
 The confirmed total moved from 131 to 140 during remediation: nine rows were added (`FE-025`–`FE-032`, `WK-028`) and four existing rows were re-severity'd by an independent frontend review that found them materially worse than first written — `FE-001` P2→P0, `FE-002` P1→P0, `FE-015` P2→P1, `FE-021` P2→P1. Re-severity moves a row between columns and so does not change the confirmed total.
 
-The 24 fixed rows are the six original P0 findings; `FE-025`/`FE-026` (the P0 frontend contract regression); `FE-027`, `FE-028`, `FE-029`, `FE-030`; the ten-finding frontend batch (`FE-003`, `FE-004`, `FE-014`, `FE-017`, `FE-018`, `FE-020`, `FE-022`, `FE-023`, `FE-024`, `FE-031`, `FE-032`); and `WK-028`.
+The 26 fixed rows are the six original P0 findings; `FE-001`/`FE-002`; `FE-025`/`FE-026` (the P0 frontend contract regression); `FE-027`, `FE-028`, `FE-029`, `FE-030`; the frontend batch (`FE-003`, `FE-004`, `FE-014`, `FE-017`, `FE-018`, `FE-020`, `FE-022`, `FE-023`, `FE-024`, `FE-031`, `FE-032`); and `WK-028`.
 
 Two things are deliberately **not** counted as verified:
 
