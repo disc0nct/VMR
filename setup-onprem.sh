@@ -712,7 +712,8 @@ if [ "$DRY_RUN" -eq 1 ]; then
   else
     info "[dry-run] would run: $DC --profile full up -d --build"
   fi
-  info "[dry-run] would then wait for Postgres, run 'prisma generate' + 'prisma migrate deploy', seed, create the MinIO evidence bucket and health-check the public origin."
+  info "[dry-run] would start the infrastructure, run the one-shot 'migrate' service to completion, and only then start the application (API, console, TLS terminator)."
+  info "[dry-run] it would then seed, create the MinIO evidence bucket, and health-check the public origin before reporting the install ready."
   ok "[dry-run] no container was created, no image was built, nothing was migrated or seeded"
   cat <<EOF
 
@@ -736,9 +737,27 @@ EOF
 fi
 
 info "Building & starting stack (this can take a few minutes on first run)…"
+# P2 Task 30: the app is NOT started together with everything else. A one-shot
+# `migrate` service applies the PostgreSQL migrations and EXITS, and the
+# application services are not started until it has exited 0. A single
+# `up -d` for the whole stack meant the API was published, its port bound and
+# its health endpoint answering while the schema was still being created -
+# during that window every command dispatch 500s and every device result 401s,
+# and the installer's own migrate step then ran against a database the app was
+# already serving from.
 if [ "$DEPLOY_MODE" = "production" ]; then
+  $DC --profile full up -d --build postgres redis nats minio
+  info "Applying PostgreSQL migrations (one-shot migrate service)…"
+  $DC --profile full up --build migrate
+  ok "Migrations applied"
+  info "Starting the application (API, console, TLS terminator)…"
   $DC --profile full --profile tls up -d --build
 else
+  $DC --profile full up -d --build postgres redis nats minio
+  info "Applying PostgreSQL migrations (one-shot migrate service)…"
+  $DC --profile full up --build migrate
+  ok "Migrations applied"
+  info "Starting the application (API, console)…"
   $DC --profile full up -d --build
 fi
 ok "Stack started"
@@ -762,11 +781,19 @@ for i in $(seq 1 60); do
   sleep 2
 done
 
-# ---------- 7. prisma migrate + generate + seed ----------
-info "Running Prisma migrate (deploy)…"
-$DC exec -T backend npx prisma generate
-$DC exec -T backend npx prisma migrate deploy
-ok "Database migrated"
+# ---------- 7. seed (the schema was already migrated, before the app started) ----------
+# P2 Task 30: the migration used to run HERE, from inside the already-running
+# backend container, with `prisma migrate deploy` against a PostgreSQL
+# database - and the migration history in this repository is the SQLite one
+# (backend/prisma/migration_lock.toml pins provider sqlite), so this was never
+# the thing that created the PostgreSQL schema. The backend image's ENTRYPOINT
+# (the same code path the `migrate` one-shot service runs, before the API was
+# allowed to start) is, and its EXIT STATUS is the gate: `set -e` aborts this
+# installer if the migrate service did not exit 0, and the application services
+# are not started until it does. `prisma generate` is likewise already done in
+# the image build, so both commands are gone rather than left to run a second
+# time against a live database.
+ok "Database migrated (by the migrate service, before the application started)"
 
 info "Seeding users + CVE reference data (no fake hosts)…"
 # P1 Task 34: in production the seed refuses to mint a password anyone can read in
@@ -811,6 +838,16 @@ wait_url() {
   warn "$name did not respond at $url — check: $DC logs $(echo "$name" | tr 'A-Z' 'a-z')"
   return 1
 }
+# P2 Task 30: the health checks used to be two bare calls whose return value
+# nothing looked at. `set -e` happened to abort the script on a failure, so the
+# READY banner was not printed - but the operator got one line of `warn` and an
+# exit code, with no statement of WHAT was verified, and the summary block below
+# was still reachable from any path that reached it. The verdict is now explicit
+# and collected: both endpoints must pass or the install REFUSES to call itself
+# ready.
+HEALTH_FAILED=""
+note_health_failure() { HEALTH_FAILED="${HEALTH_FAILED}  - $1
+"; }
 # Pin the public host:port to loopback so the check exercises THIS server's
 # certificate even when the LAN DNS name does not resolve yet. An IP host needs
 # no pinning.
@@ -825,12 +862,21 @@ if [ "$TLS_ENABLED" -eq 1 ] && [ "$TLS_PROVISIONED" -eq 1 ]; then
     PINNED="--resolve=${API_HOSTPORT}:127.0.0.1"
   fi
   info "Waiting for the API over HTTPS (certificate validated against ./tls/vmr.crt)…"
-  wait_url "$API_URL" "Backend" --cacert "$TLS_CRT" $PINNED
-  wait_url "$CONSOLE_URL" "Console" --cacert "$TLS_CRT"
+  wait_url "$API_URL" "Backend" --cacert "$TLS_CRT" $PINNED || note_health_failure "the API never answered $API_URL over HTTPS with a valid certificate"
+  wait_url "$CONSOLE_URL" "Console" --cacert "$TLS_CRT" || note_health_failure "the console never answered $CONSOLE_URL over HTTPS with a valid certificate"
 else
-  wait_url "${VMR_PUBLIC_URL}/health" "Backend"
-  wait_url "${VMR_CONSOLE_URL}/"        "Console"
+  wait_url "${VMR_PUBLIC_URL}/health" "Backend" || note_health_failure "the API never answered ${VMR_PUBLIC_URL}/health"
+  wait_url "${VMR_CONSOLE_URL}/"        "Console" || note_health_failure "the console never answered ${VMR_CONSOLE_URL}/"
 fi
+
+# Every endpoint above is a hard gate. `err` exits nonzero, so a deployment that
+# cannot serve its own public origin never reaches the READY summary below.
+if [ -n "$HEALTH_FAILED" ]; then
+  printf "${c_red}[x]${c_reset} HEALTH CHECKS FAILED — this install is NOT ready:\n"
+  printf '%s' "$HEALTH_FAILED"
+  err "the stack is running but not serving. Diagnostics: $DC ps  |  $DC logs --tail=100 backend frontend  |  $DC logs migrate"
+fi
+ok "Health checks passed: the API and the console both serve their public origin"
 
 # ---------- 10. optional firewall ----------
 if [ "$FIREWALL" -eq 1 ]; then

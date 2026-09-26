@@ -79,6 +79,16 @@
 # tunnel from the server itself, or publishes it deliberately in their own
 # override file. There is no first-class need for them to be on the LAN.
 #
+# --- BOOT ORDER (P2 Task 30) -------------------------------------------------
+#   postgres(healthy) -> migrate(exit 0) -> backend(healthy) -> frontend(healthy)
+#                                                     -> console-tls
+# `migrate` is a one-shot service, not a container that stays up: it applies the
+# PostgreSQL migrations and exits, and the API is not started until it has. Every
+# edge after it is a HEALTH edge, not a "started" edge, because "started" is
+# true while the service is still failing to bind or still running its boot
+# self-heal. Nothing in this graph points backwards (migrate never depends on
+# the application), so there is no circular readiness wait.
+#
 # --- WHAT THIS STACK ACCEPTS (P1 Task 34) -------------------------------------
 # There are NO default credentials anywhere in this file. A password that ships
 # in a public repository is not a password: with an empty value the postgres and
@@ -171,6 +181,37 @@ services:
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-}
     volumes: [miniodata:/data]
 
+  # --- ONE-SHOT MIGRATION PHASE (P2 Task 30) --------------------------------
+  # The application must never be reachable against an unmigrated database, and
+  # "up" must not mean "up and then crashing because CommandNonce does not
+  # exist". Compose expresses that as a job: this service applies the PostgreSQL
+  # migrations and EXITS. backend/frontend do not start until it has exited 0.
+  #
+  # It is the SAME image and therefore the SAME migration code path the backend
+  # container would run (the image ENTRYPOINT applies the migrations and then
+  # execs the command, so `true` is the "migration is all I needed" command).
+  # Nothing is duplicated: there is one runner, one migration directory, one
+  # baseline, and the runner's own advisory lock + applied-history table make a
+  # second execution a no-op, which is why the backend keeps its entrypoint
+  # migration as well (belt and braces for a container started on its own).
+  #
+  # restart: "no" is load-bearing. A failed migration must stop the stack, not
+  # be retried into a loop that looks like progress.
+  migrate:
+    build: { context: ./backend, dockerfile: Dockerfile }
+    restart: "no"
+    environment:
+      DATABASE_URL: postgres://vmr:${POSTGRES_PASSWORD:-}@postgres:5432/vmr
+      NODE_ENV: ${VMR_DEPLOY_MODE:-development}
+      VMR_PG_MIGRATIONS_DIR: /app/prisma/postgres-migrations
+      VMR_PG_MIGRATION_RUNNER: /app/dist-scripts/migrate-postgres.js
+      VMR_PG_BASELINE: /app/prisma/postgres-migrations/20260924000000_baseline/migration.sql
+    # The entrypoint runs the migration, then execs this. Exit 0 == migrated.
+    command: ["true"]
+    depends_on:
+      postgres: { condition: service_healthy }
+    volumes: [./backend:/app, /app/node_modules, /app/dist-scripts]
+
   backend:
     build: { context: ./backend, dockerfile: Dockerfile }
     restart: unless-stopped
@@ -223,6 +264,10 @@ services:
     # `required: false` needs Compose >= 2.20.
     depends_on:
       postgres: { condition: service_healthy }
+      # The migration JOB must have completed successfully. `service_started` here
+      # was the whole defect: the API was published and its port bound while the
+      # schema was still being created.
+      migrate: { condition: service_completed_successfully }
       redis: { condition: service_started, required: false }
       nats: { condition: service_started, required: false }
       minio: { condition: service_started, required: false }
@@ -235,6 +280,27 @@ services:
     # The entrypoint is deliberately not overridden here: an `entrypoint:` key
     # would remove the migration step entirely.
     volumes: [./backend:/app, /app/node_modules, /app/dist, /app/dist-scripts, ./tls:/tls:ro]
+    # P2 Task 30: a health signal the REST of the stack can gate on. Without it
+    # `service_started` is the strongest condition available, and "started" is
+    # true while the server is still binding, still running its boot self-heal
+    # and still failing.
+    #
+    # The scheme follows TLS_CERT_PATH, because this container serves HTTPS on
+    # :3001 whenever it is set - a hard-coded http:// probe reports a perfectly
+    # healthy TLS deployment as unhealthy forever. Certificate verification is
+    # relaxed ONLY for this loopback in-container probe; the operator-facing,
+    # certificate-VALIDATING check is setup-onprem.sh section 9 (curl --cacert).
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "const p=process.env.TLS_CERT_PATH?'https':'http';process.env.NODE_TLS_REJECT_UNAUTHORIZED='0';fetch(p+'://127.0.0.1:3001/health',{signal:AbortSignal.timeout(5000)}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: 10s
+      timeout: 6s
+      retries: 12
+      # Covers the boot self-heal (denormalize) before the first verdict.
+      start_period: 40s
 
   frontend:
     build:
@@ -248,8 +314,26 @@ services:
     ports: ["3000:3000"]
     environment:
       NEXT_PUBLIC_API_URL: ${VMR_PUBLIC_API_URL:-http://localhost:3001/api/v1}
-    depends_on: [backend]
+    # `service_started` used to mean "the API container was created", so the
+    # console came up pointing at an API that was not listening yet (and, before
+    # the migration job existed, at a schema that did not exist). Gate on the
+    # API's own health signal instead. Acyclic: migrate -> postgres,
+    # backend -> migrate, frontend -> backend, console-tls -> frontend.
+    depends_on:
+      backend: { condition: service_healthy }
     volumes: [./frontend:/app, /app/node_modules, /app/.next]
+    # /login is the console's unauthenticated surface: it is what an operator
+    # hits first and it needs no session, so it is the honest readiness probe.
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3000/login',{signal:AbortSignal.timeout(5000)}).then(r=>process.exit(r.status===200?0:1)).catch(()=>process.exit(1))"
+      interval: 10s
+      timeout: 6s
+      retries: 12
+      start_period: 30s
 
   # Console TLS terminator (profile "tls" — required by a production deployment).
   # The console container speaks plain HTTP on the compose network; browsers must
@@ -272,7 +356,11 @@ services:
       # envsubst template: the nginx image substitutes the VMR_* variables above.
       # No bare $nginx_variable is used, so envsubst cannot eat one.
       - ./deploy/nginx-console.conf.template:/etc/nginx/templates/console.conf.template:ro
-    depends_on: [frontend]
+    # The TLS terminator must not accept traffic for a console that is not
+    # serving yet - a browser pointed at :443 during a cold boot got a 502 and
+    # no explanation.
+    depends_on:
+      frontend: { condition: service_healthy }
 
   # --- AWX orchestration (F06) — optional, profile isolated so Windows sqlite dev never requires Docker ---
   # Run: docker compose --profile awx up           (AWX only)

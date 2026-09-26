@@ -35,8 +35,11 @@ export default defineConfig({
       "**/.next/**",
       "**/coverage/**",
       // node:test suites (scripts/*.test.mjs) are run with `node --test`, not
-      // vitest — they are executable gates, not vitest files.
-      "scripts/**",
+      // vitest — they are executable gates, not vitest files. The
+      // `*.contract.test.mjs` family is the exception: those ARE vitest suites
+      // (P2 Task 30's compose-bootstrap gate is one), so they are left out of
+      // the exclusion and collected like any other test file.
+      "scripts/!(*.contract).test.mjs",
     ],
     include: ["**/*.{test,spec}.?(c|m)[jt]s?(x)"],
   },
