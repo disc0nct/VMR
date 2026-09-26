@@ -22,6 +22,12 @@
  *      A suite that only walked today's four statuses would not notice the
  *      positive-condition form being reintroduced.
  *   5. a KB nobody has asked to fetch runs no poller at all.
+ *   6. the AFFORDANCE follows the same rule as the poller (added by the lane
+ *      that found the dead row). Watching a status correctly while rendering
+ *      nothing for it is the same silent failure one step further out, so
+ *      "busy" is a negative test against the same ONE `isTerminalKbFetch` - and
+ *      the server's own `idle` (no job, nothing cached) is explicitly NOT work
+ *      in progress, so a KB it reports idle is never locked up.
  *
  * Every case is driven through the test-only hook host (lib/hook-host.ts), so
  * these are the REAL component, the REAL `setInterval` the operator's browser
@@ -37,7 +43,11 @@
  * clock, that a poller IS live: either a fetch is observed firing, or the
  * assertion is bracketed either side of the interval boundary (999 ms: nothing,
  * 1000 ms: a request), or a second press on the same control demonstrably
- * starts one.
+ * starts one. The two affordance cases (6) are guarded from the other end: the
+ * SAME section is proved live before the state changes, every control claimed
+ * absent was armed and seen first, and the row is then repainted into a real
+ * terminal state - so "the row has no controls" cannot be satisfied by a row
+ * that was never there.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { allText, createHookHost, findNode, installDomStub, nodeText, treeHasText, walk } from "../lib/hook-host";
@@ -93,6 +103,15 @@ const job = (over: Record<string, unknown> = {}) => ({
   finishedAt: null,
   ...over,
 });
+
+/**
+ * The server's answer for a KB with no job and nothing in the catalog: the
+ * literal body `getFetchStatus` builds (backend/src/lib/msu-fetch.ts) and the
+ * documented last case of GET /lifecycle/kb-fetch/:kb. Deliberately NOT a
+ * `job()` projection - `MsuJobStatus` has no `idle` (lib/msu-job.ts says so in
+ * as many words), so this body is spelled out rather than borrowed.
+ */
+const idleFetch = () => ({ kb: KB, status: "idle", percent: null, bytes: 0, totalBytes: null, error: null });
 
 /** The KB lookup the modal auto-runs on open, and again on every `ready`. */
 const lookupBody = (catalogued: string[]) => ({
@@ -198,6 +217,14 @@ const hasButton = (host: any, label: string): boolean =>
 /** The MSU progress bar the modal renders for a busy fetch, by its own label. */
 const progressBar = (host: any, status: string): any =>
   findNode(host.tree(), (e) => e.props["aria-label"] === `MSU ${status} KB${KB}`);
+
+/** The air-gap drop zone the modal renders for a busy fetch, by its own label. */
+const dropZone = (host: any): any =>
+  findNode(host.tree(), (e) => e.props["aria-label"] === `Drop the KB${KB} .msu file here, or activate to browse`);
+
+/** The paste-a-link field, by its own label. */
+const pasteField = (host: any): any =>
+  findNode(host.tree(), (e) => e.props["aria-label"] === `Direct .msu link for KB${KB}`);
 
 /**
  * The KB's own fetch row, as evidence the surface under test really is on
@@ -586,5 +613,121 @@ describe("KB fetch: no status means no poller of its own", () => {
     const polls = pollCount();
     for (let i = 0; i < 3; i++) await tick(host);
     expect(pollCount()).toBe(polls);
+  });
+});
+
+describe("KB fetch: the busy affordance is the same derivation as the poller", () => {
+  it("presents an unknown status as live work instead of a dead row", async () => {
+    // The affordance half of the property the poll continuation already has.
+    // The poller had become a negative test (`!isTerminalKbFetch`) while `busy`
+    // stayed an allow-list of today's four states, so the two could disagree:
+    // the console kept watching a transfer it had nothing to show for. The
+    // symptom is a row with a bare KB number on it - no bar, no Fetch, no
+    // upload, no drop zone - and not one error anywhere.
+    //
+    // `retrying` is a state no backend emits (nothing in JOB_STATUSES writes
+    // it), which is exactly why it is the interesting input: it separates a
+    // fail-safe busy test from an allow-list that has to be re-extended every
+    // time the vocabulary grows.
+    postAnswer = { accepted: true, ...job({ status: "queued" }) };
+    pollScript = [
+      job({ status: "retrying", percent: null, bytes: 0 }),
+      job({ status: "retrying", percent: null, bytes: 0 }),
+      job({ status: "ready", percent: 100, bytes: 10485760 }),
+    ];
+
+    const host = mount();
+    await pump(host);
+    // POSITIVE CONTROL, before anything changes: the fetch section itself is
+    // on screen, asking for a fetch. "The row has no controls below" can only
+    // ever mean a decision, never a missing section.
+    assertRowIsRendered(host);
+
+    // Arm every control the busy state is about to withdraw, and see each one
+    // first - so each "gone" below is a decision, not a control that was never
+    // rendered in the first place.
+    host.act(() => buttonByLabel(host, "Upload MSU instead").props.onPress());
+    expect(dropZone(host), "the drop zone is not renderable before the press").not.toBeNull();
+    host.act(() => buttonByLabel(host, "paste direct link").props.onPress());
+    const field = pasteField(host);
+    expect(field, "the direct-link field is not in the rendered tree").not.toBeNull();
+    host.act(() => (field!.props.onChange as (v: string) => void)("https://download.windowsupdate.com/d/msu.msu"));
+    expect(buttonByLabel(host, "Fetch link").props.isDisabled).toBe(false);
+
+    pressFetch(host);
+    await pump(host);
+    expect(pollCount()).toBe(0);
+    await tick(host);
+    expect(pollCount()).toBe(1);
+
+    // THE CLAIM: a state the console has no prose for is still work in
+    // progress, so it renders as work - the same derivation the poller runs.
+    expect(progressBar(host, "retrying"), "no progress bar for an unknown status").not.toBeNull();
+    // Honest about it: the server's own name, and no invented claim that bytes
+    // are moving when it never said so (the `downloading` prose is a claim
+    // about a download; an unknown state is not one).
+    expect(text(host)).toContain("Working");
+    expect(text(host)).toContain("retrying");
+    expect(text(host)).not.toMatch(/Downloading from Microsoft Catalog/);
+    expect(text(host)).not.toMatch(/Ready for dispatch/);
+    expect(text(host)).not.toMatch(/Queued .* waiting for a download slot/);
+
+    // ...and nothing is left for the operator to press on a dead row: no
+    // second route to a transfer that is genuinely running.
+    expect(hasButton(host, "Fetch from Microsoft")).toBe(false);
+    expect(hasButton(host, "Fetch link")).toBe(false);
+    expect(pasteField(host), "the direct-link field is still offered mid-transfer").toBeNull();
+    expect(hasButton(host, "Upload MSU instead")).toBe(false);
+    expect(hasButton(host, "hide upload")).toBe(false);
+    expect(hasButton(host, "paste direct link")).toBe(false);
+    expect(hasButton(host, "hide link")).toBe(false);
+    expect(dropZone(host), "the air-gap drop zone is still offered mid-transfer").toBeNull();
+
+    // A second identical answer changes nothing: the affordance does not
+    // flicker away, and the poller is still watching the same state.
+    await tick(host);
+    expect(pollCount()).toBe(2);
+    expect(progressBar(host, "retrying")).not.toBeNull();
+
+    // REPAINT CONTROL: the same row, still being asserted against, reaches a
+    // real terminal state. So everything above was read off a live row.
+    await tick(host);
+    expect(pollCount()).toBe(3);
+    expect(text(host)).toMatch(/Ready for dispatch/);
+    expect(progressBar(host, "retrying")).toBeNull();
+  });
+
+  it("treats the server's `idle` answer as no work at all, so the KB is not locked", async () => {
+    // `idle` is a real answer from the poll route, not a hypothetical: it is
+    // `getFetchStatus`'s own body for a KB with no job and nothing in the
+    // catalog, and the documented last case of GET /lifecycle/kb-fetch/:kb. It
+    // is NOT a job state (lib/msu-job.ts says so in as many words) and it is
+    // not outstanding work, so the negative busy test has to name it: read as
+    // busy, a KB the server reports idle would wear a live-transfer bar and
+    // offer the operator nothing at all - the one state where the console must
+    // hand the controls BACK.
+    postAnswer = { accepted: true, ...job({ status: "queued" }) };
+    pollScript = [idleFetch()];
+
+    const host = mount();
+    await pump(host);
+    assertRowIsRendered(host);
+    pressFetch(host);
+    await pump(host);
+    await tick(host);
+    expect(pollCount()).toBe(1); // the `idle` answer really landed
+
+    // Not work in progress, and nothing invented about it.
+    expect(progressBar(host, "idle"), "an `idle` KB is presented as a live transfer").toBeNull();
+    expect(text(host)).not.toContain("Working");
+    expect(text(host)).not.toMatch(/Downloading from Microsoft Catalog/);
+    expect(text(host)).not.toMatch(/Queued .* waiting for a download slot/);
+
+    // ...and not locked: the row is back to offering what it offers for a KB
+    // nobody has started, which is what `assertRowIsRendered` proved on the
+    // very same host before the press.
+    expect(hasButton(host, "Fetch from Microsoft")).toBe(true);
+    expect(hasButton(host, "Upload MSU instead")).toBe(true);
+    expect(hasButton(host, "paste direct link")).toBe(true);
   });
 });

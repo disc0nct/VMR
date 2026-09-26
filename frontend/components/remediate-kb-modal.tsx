@@ -81,7 +81,8 @@ export function RemediateKbModal({
   const kbHiddenCount = kbLookup.kbs.length - kbVisibleKbs.length;
   // MSU auto-fetch state (per-KB job snapshot, upload toggle + messages,
   // poller handles). Beside kbLookup: the modal owns the whole flow.
-  const [kbFetch, setKbFetch] = useState<Record<string, { status: string; percent: number | null; bytes: number; error: string | null }>>({});
+  type KbFetchState = { status: string; percent: number | null; bytes: number; error: string | null };
+  const [kbFetch, setKbFetch] = useState<Record<string, KbFetchState>>({});
   const [kbShowUpload, setKbShowUpload] = useState<Record<string, boolean>>({});
   const [kbUploadMsg, setKbUploadMsg] = useState<Record<string, string | null>>({});
   const [kbDragOver, setKbDragOver] = useState<Record<string, boolean>>({});
@@ -141,9 +142,31 @@ export function RemediateKbModal({
   // durable, and the transfer runs in the background). Polling only on
   // downloading/verifying would leave a queued acceptance on screen forever
   // with no poller, so the console silently stopped tracking its own fetch.
-  const KB_FETCH_BUSY = ["queued", "downloading", "verifying", "uploading"] as const;
-  const isBusyKbFetch = (status: string | undefined): boolean => !!status && (KB_FETCH_BUSY as readonly string[]).includes(status);
+  //
+  // `isTerminalKbFetch` is the ONE definition of settled, and both the poller
+  // and every affordance below are NEGATIVE tests against it, so they cannot
+  // disagree: anything the poller still watches is, by construction, a state
+  // the row presents as work in progress.
   const isTerminalKbFetch = (status: string | undefined): boolean => status === "ready" || status === "error";
+  // "A transfer is genuinely running" - the one derivation the whole row asks.
+  // Deliberately NOT an allow-list of today's states: an allow-list here left
+  // any state the server invents tomorrow (`retrying`, `queued-2`) polling
+  // CORRECTLY and rendering a DEAD ROW - no bar, no Fetch, no upload, no drop
+  // zone - while a transfer really ran. The single exclusion is the server's
+  // own `idle`, which is its answer for a KB with no job and nothing in the
+  // catalog (lib/msu-fetch.ts getFetchStatus, the poll route's last case), so
+  // it means exactly what no fetch state at all means. Absent state is not
+  // busy either: the operator has not started anything.
+  const isBusyKbFetch = (st?: KbFetchState): boolean => !!st && st.status !== "idle" && !isTerminalKbFetch(st.status);
+  // "The operator may act on this KB": start a transfer, paste a link, drop a
+  // file. The complement of busy minus `ready` (nothing left to fetch), so the
+  // upload/paste/drop affordances can never be offered beside a live bar - and
+  // none of them has to re-ask what busy means.
+  const canStartKbFetch = (st?: KbFetchState): boolean => !isBusyKbFetch(st) && st?.status !== "ready";
+  // The one-click Fetch is offered only while no transfer has ever been
+  // recorded for this KB; a failed one renders the server's own message and
+  // the air-gap ways out instead.
+  const isUnstartedKbFetch = (st?: KbFetchState): boolean => st == null || st.status === "idle";
   const stopPollKb = useCallback((kb: string) => {
     const t = kbPollers.current[kb];
     if (t) { clearInterval(t); delete kbPollers.current[kb]; }
@@ -337,12 +360,14 @@ export function RemediateKbModal({
                         {canAct && notCached.map((kb) => {
                           const st = kbFetch[kb];
                           const showUpload = kbShowUpload[kb] || st?.status === "error";
-                          const busy = isBusyKbFetch(st?.status);
+                          // The two questions the row asks, asked once each.
+                          const busy = isBusyKbFetch(st);
+                          const offerable = canStartKbFetch(st);
                           return (
                             <div key={kb} className="mt-2 flex flex-col gap-1.5 border-t border-border-default pt-2">
                               <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                                 <span className="mono font-medium">KB{kb}</span>
-                                {(!st || st.status === "idle") && (
+                                {isUnstartedKbFetch(st) && (
                                   <Button variant="secondary" size="sm" type="button" onPress={() => startKbFetch(kb)}>Fetch from Microsoft</Button>
                                 )}
                                 {st?.status === "ready" && (
@@ -354,7 +379,7 @@ export function RemediateKbModal({
                                 {st?.status === "error" && st.error && (
                                   <span>{st.error}</span>
                                 )}
-                                {(!st || st.status === "idle" || st.status === "error") && (
+                                {offerable && (
                                   <>
                                     <Button variant="ghost" size="sm" className="h-auto px-1 underline" type="button" onPress={() => setKbShowUpload((m) => ({ ...m, [kb]: !m[kb] }))}>
                                       {showUpload ? "hide upload" : "Upload MSU instead"}
@@ -375,9 +400,13 @@ export function RemediateKbModal({
                                         ? "Uploading…"
                                         : st.status === "queued"
                                           ? "Queued — waiting for a download slot…"
-                                          : st.percent != null
-                                            ? `Downloading from Microsoft Catalog… (${st.percent}%)`
-                                            : "Downloading from Microsoft Catalog…"}
+                                          : st.status === "downloading"
+                                            ? `Downloading from Microsoft Catalog…${st.percent != null ? ` (${st.percent}%)` : ""}`
+                                            // A state the console has no prose for
+                                            // is reported as ITSELF - the server's
+                                            // own name, never a claim about a
+                                            // download that may not be happening.
+                                            : `Working — the server reports this fetch as “${st.status}”`}
                                     {st.bytes > 0 && <span>({(st.bytes / 1048576).toFixed(1)} MB)</span>}
                                   </span>
                                   <ProgressBar
@@ -393,7 +422,7 @@ export function RemediateKbModal({
                                   </ProgressBar>
                                 </div>
                               )}
-                            {kbShowPaste[kb] && (!st || st.status === "idle" || st.status === "error") && (
+                            {kbShowPaste[kb] && offerable && (
                               <div className="flex flex-col gap-1">
                                 <span>
                                   <HeroUILink href={`https://www.catalog.update.microsoft.com/Search.aspx?q=KB${kb}`} target="_blank" rel="noreferrer" className="underline">
@@ -411,7 +440,7 @@ export function RemediateKbModal({
                                     size="sm"
                                     className="h-auto px-2 py-0.5"
                                     type="button"
-                                    isDisabled={!(kbPasteUrl[kb] || "").trim() || isBusyKbFetch(st?.status)}
+                                    isDisabled={!(kbPasteUrl[kb] || "").trim() || busy}
                                     onPress={() => startKbFetch(kb, kbPasteUrl[kb])}
                                   >
                                     Fetch link
@@ -419,7 +448,7 @@ export function RemediateKbModal({
                                 </span>
                               </div>
                             )}
-                            {showUpload && (!st || st.status === "idle" || st.status === "error") && (
+                            {showUpload && offerable && (
                               <div className="normal-case">
                                 <div
                                   role="button"
