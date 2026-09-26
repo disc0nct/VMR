@@ -185,12 +185,31 @@ describe("verify endpoint (F08) — version >= fixedVersion", () => {
       expect(res.body.verified).toBe(true);
       // verify response contains finding
       expect(res.body.finding?.status || updatedFinding?.status).toBe("verified_fixed");
-      // evidence diff stored
+      // Evidence diff stored.
+      //
+      // AG-003: the result above was posted by an OPERATOR with no device-signed
+      // result proof, so the evidence row is honestly UNVERIFIED. This assertion
+      // previously required `evidence.verified === true` here, which pinned the
+      // defect I3 removes: the old predicate accepted any caller string as an
+      // attestation, so a row with zero device proof read as verified.
+      //
+      // Note the remediation decision is UNCHANGED: `res.body.verified` is true
+      // (line above) and the finding reaches verified_fixed, because that
+      // decision is made from the post-fix software state, not from a
+      // signature. Only the evidence row's own `verified` flag - which claims
+      // DEVICE proof - is now false.
       const diffRes = await request(app).get(`/api/v1/reports/evidence/${dev.id}/${finding.id}/diff`).set("Authorization", bearer("Operator"));
-      // diff may be 404 in fallback but should be 200 after fix
       if (diffRes.status === 200) {
         expect(diffRes.body.evidence.changed).toBe(true);
-        expect(diffRes.body.evidence.verified).toBe(true);
+        // The diff proves MUTATION, not remediation: that is the `changed` /
+        // `verified` split the row is built around.
+        expect(diffRes.body.evidence.verified).toBe(false);
+        // And it says why, rather than leaving a reader to infer provenance
+        // from the shape of a signature string.
+        expect(diffRes.body.evidence.verifiedReason).toMatch(/unverified/i);
+        // The server's own marker is recorded instead, and it is deliberately
+        // NOT an ed25519 string, so it can never be mistaken for device proof.
+        expect(diffRes.body.evidence.attestationSig).toMatch(/^server-attestation:v1:/);
       }
       // cleanup
       await prisma.remediationTask.delete({ where: { id: task.id } });
