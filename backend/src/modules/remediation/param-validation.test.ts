@@ -1,15 +1,14 @@
 import { describe, it, expect } from "vitest";
 import request from "supertest";
-import jwt from "jsonwebtoken";
 import { app } from "../../main.js";
 import { prisma, isDbAvailable } from "../../lib/prisma.js";
+import { testBearer } from "../../../tests/jwt-test-helper.js";
 
-const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
-function bearer(role: string) {
-  const token = jwt.sign({ sub: 'test-' + role.toLowerCase(), email: `${role.toLowerCase()}@test.local`, role, tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' });
-  return `Bearer ${token}`;
-}
-const op = bearer('Operator');
+// P1 Task 3 / BE-005: the principal behind a token is reloaded from the User
+// row, so a test token must name a row that exists. `test-operator` is in the
+// standard identity catalogue (tests/setup-test-identities.ts) and
+// testBearer signs with the app's own secret source.
+const op = testBearer('Operator');
 const uid = () => Math.random().toString(36).slice(2, 8);
 
 async function cleanup(deviceId: string) {
@@ -156,6 +155,133 @@ describe("create schema — pip/npm/reboot/snapshot actions", () => {
     try {
       const r = await request(app).post("/api/v1/remediations").set("Authorization", op).send({
         deviceId: dev.id, action: "snapshot_create", params: {},
+      });
+      expect(r.status).toBe(201);
+    } finally {
+      await cleanup(dev.id);
+    }
+  });
+});
+
+/**
+ * P1 Task 22 (AG-C022). The agent's WUA install path hands its KB filter to
+ * PowerShell, so the numeric grammar has to hold for EVERY action that names a
+ * KB - not just patch_install, which was the only one the create schema
+ * checked. A wua_update or rollback task carrying `5031354"; calc; #` is a task
+ * the device can only refuse, so it must never be created in the first place.
+ */
+describe("create schema — the numeric KB grammar covers every KB-bearing action", () => {
+  const malicious = [
+    '5031354"; Start-Process calc; #',
+    "5031354'; whoami",
+    "KB5031354 && whoami",
+    "5031354 | tee",
+    "$(id)",
+    "`id`",
+    "5031354\nwhoami",
+    "../../etc/passwd",
+  ];
+
+  for (const action of ["patch_install", "wua_update", "rollback"] as const) {
+    it(`refuses a non-numeric kb for ${action} (400, nothing stored)`, async () => {
+      if (!(await isDbAvailable())) return;
+      const dev = await createDevice();
+      try {
+        for (const kb of malicious) {
+          const r = await request(app).post("/api/v1/remediations").set("Authorization", op).send({
+            deviceId: dev.id, action, params: { kb },
+          });
+          expect(r.status, `kb ${JSON.stringify(kb)} on ${action}`).toBe(400);
+          expect(String(r.body.error ?? r.body.details ?? "")).toMatch(/kb/i);
+        }
+        expect(await prisma.remediationTask.count({ where: { deviceId: dev.id } })).toBe(0);
+      } finally {
+        await cleanup(dev.id);
+      }
+    });
+  }
+
+  it("still accepts every legitimate KB spelling, and no kb at all", async () => {
+    if (!(await isDbAvailable())) return;
+    const dev = await createDevice();
+    try {
+      const cases: Array<[string, Record<string, unknown>]> = [
+        ["patch_install", { kb: "KB5031354" }],
+        ["patch_install", { kb: "kb5031354" }],
+        ["patch_install", { kb: "5031354" }],
+        ["wua_update", { kb: "KB5031354" }],
+        ["wua_update", { kb: "5031354", allowUpgrades: true }],
+        ["wua_update", {}],
+        ["rollback", { kb: "5031354" }],
+      ];
+      for (const [action, params] of cases) {
+        const r = await request(app).post("/api/v1/remediations").set("Authorization", op).send({ deviceId: dev.id, action, params });
+        expect(r.status, `${action} ${JSON.stringify(params)}`).toBe(201);
+      }
+    } finally {
+      await cleanup(dev.id);
+    }
+  });
+
+  it("the refusal never echoes the rejected kb back as evidence", async () => {
+    if (!(await isDbAvailable())) return;
+    const dev = await createDevice();
+    try {
+      const payload = '5031354"; calc; #https://attacker.test/x';
+      const r = await request(app).post("/api/v1/remediations").set("Authorization", op).send({
+        deviceId: dev.id, action: "wua_update", params: { kb: payload },
+      });
+      expect(r.status).toBe(400);
+      expect(JSON.stringify(r.body)).not.toContain("attacker.test");
+      expect(JSON.stringify(r.body)).not.toContain("Start-Process");
+    } finally {
+      await cleanup(dev.id);
+    }
+  });
+});
+
+/**
+ * The signed-script actions. The agent refuses a script over 64KB before it
+ * writes anything to disk; the create schema refuses it before the task exists
+ * (and before a 1MB payload is stored, signed and dispatched).
+ */
+describe("create schema — signed script payloads are size-capped at the door", () => {
+  for (const action of ["script_run_sandboxed", "config_hardening"] as const) {
+    it(`refuses an oversized script for ${action}`, async () => {
+      if (!(await isDbAvailable())) return;
+      const dev = await createDevice();
+      try {
+        const r = await request(app).post("/api/v1/remediations").set("Authorization", op).send({
+          deviceId: dev.id, action, params: { script: "x".repeat(64 * 1024 + 1) },
+        });
+        expect(r.status).toBe(400);
+        expect(String(r.body.error ?? "")).toMatch(/script/i);
+        expect(await prisma.remediationTask.count({ where: { deviceId: dev.id } })).toBe(0);
+      } finally {
+        await cleanup(dev.id);
+      }
+    });
+
+    it(`accepts a script at the cap for ${action}`, async () => {
+      if (!(await isDbAvailable())) return;
+      const dev = await createDevice();
+      try {
+        const r = await request(app).post("/api/v1/remediations").set("Authorization", op).send({
+          deviceId: dev.id, action, params: { script: "x".repeat(64 * 1024) },
+        });
+        expect(r.status).toBe(201);
+      } finally {
+        await cleanup(dev.id);
+      }
+    });
+  }
+
+  it("leaves registry_set permissive (only the interpolated params are bounded)", async () => {
+    if (!(await isDbAvailable())) return;
+    const dev = await createDevice();
+    try {
+      const r = await request(app).post("/api/v1/remediations").set("Authorization", op).send({
+        deviceId: dev.id, action: "registry_set", params: { path: "HKLM\\SOFTWARE\\X", value: "y".repeat(200 * 1024) },
       });
       expect(r.status).toBe(201);
     } finally {

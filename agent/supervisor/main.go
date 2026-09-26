@@ -582,6 +582,17 @@ func runCmd(timeout time.Duration, name string, args ...string) (string, int) {
 	return runCmdFull(timeout, true, "", name, args...)
 }
 
+// runCmdEnv is runCmd with an explicit ENVIRONMENT boundary for values that
+// must never be interpolated into a command line or a script string. The
+// caller hands the child process a `NAME=value` pair; the child reads it back
+// with `$env:NAME` (PowerShell) or `"$NAME"` (sh). No quoting rule, no
+// metacharacter, and no future edit to a format string can turn the value into
+// code — which is exactly what a `fmt.Sprintf("... %s ...", kb)` inside a
+// PowerShell script guarantees it can.
+func runCmdEnv(timeout time.Duration, env []string, name string, args ...string) (string, int) {
+	return runCmdFullEnv(timeout, true, "", env, name, args...)
+}
+
 // collectorQueryTimeout bounds every read-only collector query (A2). A hung
 // system tool (systemctl, ss, reg, netstat) must never stall the inventory
 // goroutine forever — heartbeat runs concurrently, but inventory would never
@@ -621,13 +632,38 @@ func runCmdInDir(dir string, timeout time.Duration, name string, args ...string)
 }
 
 func runCmdFull(timeout time.Duration, coerceInstallerToolMissing bool, dir, name string, args ...string) (string, int) {
+	return runCmdFullEnv(timeout, coerceInstallerToolMissing, dir, nil, name, args...)
+}
+
+// runCmdFullEnv is runCmdFull plus the environment boundary (see runCmdEnv).
+func runCmdFullEnv(timeout time.Duration, coerceInstallerToolMissing bool, dir string, env []string, name string, args ...string) (string, int) {
 	cmd := exec.Command(name, args...)
 	if dir != "" {
 		cmd.Dir = dir
 	}
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &out
+	if len(env) > 0 {
+		cmd.Env = append(os.Environ(), env...)
+	}
+	// AG-C022 bounded capture: stdout+stderr stream into a head/tail buffer
+	// with a hard per-command byte budget. The old bytes.Buffer grew without
+	// any limit, so one runaway child (a package manager in a loop, a tool
+	// printing a core dump) could exhaust agent memory on a host that has
+	// none to spare - and the timeout path threw even the bounded part away.
+	limit := maxCollectorOutputBytes
+	var out *headTailBuffer
+	if coerceInstallerToolMissing {
+		// Remediation evidence only: the result payload is truncated to 4000
+		// bytes before it leaves the device, so nothing downstream ever needs
+		// more than this - and this is the path whose output is persisted,
+		// signed and shown to an operator, so it is redacted line by line on
+		// the way in.
+		limit = maxRemediationOutputBytes
+		out = newRedactingHeadTailBuffer(limit)
+	} else {
+		out = newHeadTailBuffer(limit)
+	}
+	cmd.Stdout = out
+	cmd.Stderr = out
 	if err := cmd.Start(); err != nil {
 		return "start error: " + err.Error(), 1
 	}
@@ -640,7 +676,7 @@ func runCmdFull(timeout time.Duration, coerceInstallerToolMissing bool, dir, nam
 		// before any pattern-matching, markers, JSON, or server POSTs — so a
 		// legacy-codepage console (Windows) can never inject mojibake into
 		// evidence, findings, or logs. See decode.go.
-		decoded := decodeConsoleOutput(out.Bytes())
+		decoded := evidenceText(out.String(), coerceInstallerToolMissing)
 		if !coerceInstallerToolMissing {
 			return decoded, code
 		}
@@ -667,8 +703,369 @@ func runCmdFull(timeout time.Duration, coerceInstallerToolMissing bool, dir, nam
 		// audit mutex (concurrent audits skip), so timed-out auditors
 		// cannot pile up. No process-group changes: cross-platform risk.
 		_ = cmd.Process.Kill()
-		return "timeout after " + timeout.String(), 124
+		// Partial evidence is KEPT (bounded + redacted): a timeout that
+		// reports only "timeout after 15m0s" throws away the very lines an
+		// operator needs to tell a hung installer from a hung network mount.
+		// Exit code is unchanged at 124 so every existing caller contract
+		// (server-side timeout classification included) still holds.
+		return timeoutEvidence(out.String(), timeout, coerceInstallerToolMissing), 124
 	}
+}
+
+// timeoutEvidence renders the bounded, redacted partial output of a command
+// that hit its time budget. The marker line is appended so a reader can tell
+// the evidence is incomplete.
+func timeoutEvidence(captured string, timeout time.Duration, redact bool) string {
+	msg := "timeout after " + timeout.String()
+	if strings.TrimSpace(captured) == "" {
+		return msg
+	}
+	return msg + " (partial output follows)\n" + evidenceText(captured, redact)
+}
+
+// evidenceText runs the encoding choke point and, for remediation evidence
+// only, the diagnostic redaction. Collector output is deliberately NOT
+// redacted: it is machine-parsed (trivy JSON, dpkg tables) and rewriting it
+// would corrupt the parse; it is bounded instead, and it is not persisted as
+// operator-facing evidence.
+func evidenceText(captured string, redact bool) string {
+	decoded := decodeConsoleOutput([]byte(captured))
+	if !redact {
+		return decoded
+	}
+	return redactDiagnosticText(decoded)
+}
+
+// --- AG-C022: bounded, redacted command evidence --------------------------
+//
+// Every child process this agent starts produces output that ends up in a log
+// line, a result payload, an evidence bundle and (through those) the UI. Two
+// properties are therefore load-bearing and are enforced in ONE place:
+//
+//  1. A hard byte budget. Output is streamed into a head/tail window, so the
+//     agent's memory use is a function of the budget and not of how chatty (or
+//     how broken) the child is. The head is kept because it carries the
+//     command's opening diagnosis; the tail is kept because it carries the
+//     result. The middle is the only thing dropped, and the drop is marked so
+//     nobody reads a truncated result as a complete one.
+//  2. Redaction before the text is ever persisted. Mirrors the server-side
+//     `redactDiagnostic` contract (P1 Task 8): URL credentials and query
+//     tokens, Authorization values, secret-like key=value pairs, and PEM
+//     private-key blocks never leave this process in the clear.
+
+const (
+	// maxRemediationOutputBytes is the per-command budget for a REMEDIATION
+	// command's stdout+stderr. The result payload is truncated to 4000 bytes
+	// before it is signed and posted, so a megabyte of head/tail evidence is
+	// already far more than any consumer can use.
+	maxRemediationOutputBytes = 1 << 20
+	// maxCollectorOutputBytes is the per-command budget for a COLLECTOR query.
+	// It is far larger on purpose: collector output is parsed, not read - a
+	// real `trivy rootfs --format json` scan of a full Windows image is ~23MB
+	// and is JSON-decoded as-is (see runTrivy). It is still a hard bound where
+	// the old capture had none at all.
+	maxCollectorOutputBytes = 64 << 20
+	// outputTruncationMarker is inserted between head and tail when the middle
+	// was dropped, so a truncated result can never be mistaken for a complete
+	// one.
+	outputTruncationMarker = "\n[vmr] ... output truncated by the agent's capture budget ...\n"
+	// minCaptureLimit is the floor for a capture budget: below this the
+	// head/tail split has nothing useful to keep.
+	minCaptureLimit = 64
+)
+
+// headTailBuffer is an io.Writer that keeps the first ~75% and the last ~25%
+// of everything written to it and counts what it dropped. It is safe for
+// concurrent use: exec copies stdout and stderr from two goroutines, and the
+// timeout path reads the buffer while the reader goroutine may still be
+// blocked in a child read.
+//
+// The tail is a RING (offset + length, not a slice shift): with a 16MB tail on
+// the collector budget, shifting on every 32KB write would be quadratic in the
+// output size, which is the very thing this buffer exists to bound.
+//
+// redact=true changes WHERE redaction happens, and that placement is the whole
+// point: redaction is applied to each LINE as that line completes, so the
+// stored bytes are already scrubbed. Redacting the assembled head+tail instead
+// would leave a hole exactly at the seam - the ring cuts mid-line, so
+// "Bearer topsecret" would be stored as a head fragment "…Bearer topsec" plus a
+// tail fragment "ret-filler", neither of which any whole-string pattern can
+// recognise. Carrying the partial line across writes closes the same hole at a
+// 32KB write boundary.
+type headTailBuffer struct {
+	mu      sync.Mutex
+	headMax int
+	tailMax int
+	head    []byte
+	tail    []byte
+	tailOff int // ring write head
+	tailLen int
+	dropped int64
+	redact  bool
+	partial []byte // carried incomplete line
+}
+
+func newHeadTailBuffer(limit int) *headTailBuffer {
+	if limit < minCaptureLimit {
+		limit = minCaptureLimit
+	}
+	headMax := limit * 3 / 4
+	tailMax := limit - headMax
+	return &headTailBuffer{headMax: headMax, tailMax: tailMax, head: make([]byte, 0, headMax), tail: make([]byte, tailMax)}
+}
+
+// newRedactingHeadTailBuffer captures with per-line redaction applied on the
+// way in. Remediation EVIDENCE uses this; collector output does not (it is
+// machine-parsed - trivy JSON, dpkg tables - and rewriting it would corrupt
+// the parse, so it is bounded and left intact).
+func newRedactingHeadTailBuffer(limit int) *headTailBuffer {
+	b := newHeadTailBuffer(limit)
+	b.redact = true
+	return b
+}
+
+// maxRedactLineBytes bounds the carried partial line, so a child that emits
+// megabytes without a newline still cannot grow the buffer without limit. A
+// line this long is far past any credential shape.
+const maxRedactLineBytes = 64 * 1024
+
+// Write never fails and never reports a short write: exec treats an
+// io.ErrShortWrite from Stdout as a copy error, and dropping the child's output
+// is not this buffer's decision to make.
+func (b *headTailBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	written := len(p)
+	if b.redact {
+		b.writeRedacted(p)
+		return written, nil
+	}
+	b.writeRaw(p)
+	return written, nil
+}
+
+// writeRedacted buffers up to the next newline, redacts the completed line,
+// and pushes the scrubbed bytes into the bounded window. Caller holds b.mu.
+func (b *headTailBuffer) writeRedacted(p []byte) {
+	if len(b.partial) > 0 {
+		p = append(b.partial, p...)
+		b.partial = nil
+	}
+	for {
+		i := bytes.IndexByte(p, '\n')
+		if i < 0 {
+			if len(p) > 0 {
+				b.partial = append(b.partial, p...)
+				if len(b.partial) >= maxRedactLineBytes {
+					b.flushPartial()
+				}
+			}
+			return
+		}
+		b.writeRaw([]byte(redactDiagnosticText(string(p[:i+1]))))
+		p = p[i+1:]
+	}
+}
+
+// flushPartial scrubs and emits a carried line that never terminated (or grew
+// past the carry bound). Caller holds b.mu.
+func (b *headTailBuffer) flushPartial() {
+	if len(b.partial) == 0 {
+		return
+	}
+	b.writeRaw([]byte(redactDiagnosticText(string(b.partial))))
+	b.partial = nil
+}
+
+// writeRaw pushes already-scrubbed bytes into the head/tail window. Caller
+// holds b.mu.
+func (b *headTailBuffer) writeRaw(p []byte) {
+	if room := b.headMax - len(b.head); room > 0 {
+		n := len(p)
+		if n > room {
+			n = room
+		}
+		b.head = append(b.head, p[:n]...)
+		p = p[n:]
+	}
+	for len(p) > 0 {
+		b.pushTail(p)
+		p = p[len(p):]
+	}
+}
+
+// pushTail appends as much of p as the ring can hold, dropping the OLDEST bytes
+// when it is full. Caller holds b.mu.
+func (b *headTailBuffer) pushTail(p []byte) {
+	n := len(p)
+	if n >= b.tailMax {
+		// The chunk alone fills the ring: only its last tailMax bytes matter.
+		copy(b.tail, p[n-b.tailMax:])
+		b.tailOff = 0
+		b.tailLen = b.tailMax
+		b.dropped += int64(n - b.tailMax)
+		return
+	}
+	if b.tailLen+n > b.tailMax {
+		need := b.tailLen + n - b.tailMax
+		b.tailOff = (b.tailOff + need) % b.tailMax
+		b.tailLen -= need
+		b.dropped += int64(need)
+	}
+	idx := (b.tailOff + b.tailLen) % b.tailMax
+	for i := 0; i < n; i++ {
+		b.tail[idx] = p[i]
+		idx++
+		if idx == b.tailMax {
+			idx = 0
+		}
+	}
+	b.tailLen += n
+}
+
+// tailBytes renders the ring in order (oldest kept byte first). Caller holds
+// b.mu.
+func (b *headTailBuffer) tailBytes() []byte {
+	out := make([]byte, 0, b.tailLen)
+	for i := 0; i < b.tailLen; i++ {
+		out = append(out, b.tail[(b.tailOff+i)%b.tailMax])
+	}
+	return out
+}
+
+// String renders head + (truncation marker) + tail.
+func (b *headTailBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	// A carried partial line is emitted (scrubbed) rather than silently lost,
+	// so a child whose last line had no trailing newline is still evidenced.
+	if b.redact {
+		b.flushPartial()
+	}
+	if b.dropped == 0 {
+		return string(b.head) + string(b.tailBytes())
+	}
+	return string(b.head) + outputTruncationMarker + string(b.tailBytes())
+}
+
+// Truncated reports whether anything was dropped.
+func (b *headTailBuffer) Truncated() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.dropped > 0
+}
+
+// DroppedBytes reports how many bytes the buffer refused to keep.
+func (b *headTailBuffer) DroppedBytes() int64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.dropped
+}
+
+// CommandCapture is the bounded result of one capture: the text (already
+// redacted), whether the budget dropped anything, and whether the read hit its
+// deadline.
+type CommandCapture struct {
+	Output      string
+	Truncated   bool
+	TimedOut    bool
+	TimeoutCode int
+	DroppedByte int64
+}
+
+// captureTimeoutCode is the exit code a timed-out command reports. It is the
+// same 124 runCmdFull has always returned, so a capture is indistinguishable
+// from a command run at the call site.
+const captureTimeoutCode = 124
+
+// captureCommandOutput streams r into a bounded head/tail buffer with a
+// deadline, and returns REDACTED, bounded text.
+//
+// A timeout is not a discard: whatever arrived before the deadline is
+// returned, because a partial diagnosis of a hung remediation is worth more
+// than the string "timeout after 15m0s". The deadline is enforced on the
+// blocked read too (not only between reads), so a child that emits one line
+// and then hangs forever still returns.
+func captureCommandOutput(r io.Reader, limit int, timeout time.Duration) CommandCapture {
+	buf := newRedactingHeadTailBuffer(limit)
+	stop := make(chan struct{})
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		chunk := make([]byte, 32*1024)
+		for {
+			n, err := r.Read(chunk)
+			if n > 0 {
+				_, _ = buf.Write(chunk[:n])
+			}
+			if err != nil {
+				return
+			}
+			select {
+			case <-stop:
+				return
+			default:
+			}
+		}
+	}()
+	timedOut := false
+	if timeout > 0 {
+		timer := time.NewTimer(timeout)
+		select {
+		case <-finished:
+			timer.Stop()
+		case <-timer.C:
+			timedOut = true
+			close(stop)
+		}
+	} else {
+		<-finished
+	}
+	cap := CommandCapture{
+		Output:     redactDiagnosticText(decodeConsoleOutput([]byte(buf.String()))),
+		Truncated:  buf.Truncated(),
+		DroppedByte: buf.DroppedBytes(),
+	}
+	if timedOut {
+		cap.TimedOut = true
+		cap.TimeoutCode = captureTimeoutCode
+	}
+	return cap
+}
+
+// Diagnostic redaction (agent side). Mirrors the server contract introduced in
+// P1 Task 8 (`redactDiagnostic`): same intent, same `[redacted]` marker, so a
+// value the device already scrubbed is not re-scrubbed into something else
+// downstream, and a value the device missed is still caught server-side.
+var (
+	// scheme://user:password@host
+	reURLCredentials = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.\-]*://)[^/\s:@]+:[^/\s@]*@`)
+	// ?token=... / &api_key=... / &sig=... (query strings only, never a path)
+	reURLQuerySecret = regexp.MustCompile(`(?i)([?&](?:access[_-]?token|token|api[_-]?key|password|passwd|secret|sig|signature|session)=)[^&\s#"'<>]+`)
+	// Authorization: Bearer <token> / Basic <blob>
+	reAuthSchemeValue = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{6,}`)
+	// token=... / password: ... / api-key = ... (4+ value chars, so a field name
+	// that merely reads "password" with no value is left alone)
+	reSecretAssignment = regexp.MustCompile(`(?i)\b(access[_-]?token|refresh[_-]?token|token|password|passwd|pwd|secret|api[_-]?key|apikey|access[_-]?key|private[_-]?key|client[_-]?secret)\b([ \t]*[=:][ \t]*)("[^"]*"|'[^']*'|[^\s&,;]+)`)
+	// A private key in a log/result is never acceptable, whatever key.
+	rePEMPrivateKey = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+)
+
+// redactDiagnosticText removes credential-shaped substrings from text that is
+// about to be logged, signed into a result payload, or stored as evidence.
+// It is deliberately conservative about what counts as a secret: a version
+// string, a port, a file path and a KB number must survive untouched, because
+// the server parses exactly those out of the same stdout.
+func redactDiagnosticText(s string) string {
+	if s == "" {
+		return s
+	}
+	s = rePEMPrivateKey.ReplaceAllString(s, "[redacted: private key]")
+	s = reURLCredentials.ReplaceAllString(s, "${1}[redacted]@")
+	s = reURLQuerySecret.ReplaceAllString(s, "${1}[redacted]")
+	s = reAuthSchemeValue.ReplaceAllString(s, "${1} [redacted]")
+	s = reSecretAssignment.ReplaceAllString(s, "${1}${2}[redacted]")
+	return s
 }
 
 // toolMissingInOutput mirrors the server contract
@@ -2706,7 +3103,6 @@ func handleRollback(params map[string]interface{}) (string, int) {
 	if oldVersion == "" {
 		oldVersion, _ = params["version"].(string)
 	}
-	log.Printf("rollback requested kb=%s pkg=%s oldVersion=%s", kb, pkg, oldVersion)
 	// Injection gates (mirror the patch_install / pkg_update safeShellToken
 	// gates): kb digits-only, pkg token-safe — both are interpolated into
 	// wusa/powershell/sh strings below. Reject, never sanitize-and-run.
@@ -2715,6 +3111,10 @@ func handleRollback(params map[string]interface{}) (string, int) {
 		log.Printf("rollback refused: %v", verr)
 		return fmt.Sprintf("rollback refused: %v", verr), 1
 	}
+	// Log AFTER validation and only the values that survived it: an operator's
+	// raw param is untrusted input, and this line ends up in vmr-agent.log on
+	// every host. The package name is bounded, the version only counted.
+	log.Printf("rollback requested kb=%s pkg=%s oldVersion_len=%d", cleanKB, truncate(pkg, 64), len(oldVersion))
 	if runtime.GOOS == "windows" {
 		if cleanKB != "" {
 			out, code := runCmd(30*time.Minute, "wusa", "/uninstall", "/kb:"+cleanKB, "/quiet", "/norestart")
@@ -2933,19 +3333,30 @@ func handleUninstall(cfg Config, deviceID, taskID string, delivery commandDelive
 		log.Printf("uninstall reported -> %d", resp.StatusCode)
 	}
 	script := buildUninstallScript(runtime.GOOS, cfg.DataDir)
+	// Private staging for the DETACHED cleanup script. The old build wrote it
+	// to a PREDICTABLE shared-temp name (`/tmp/vmr-uninstall-<nanos>.sh`) with
+	// os.WriteFile, i.e. O_CREATE|O_TRUNC FOLLOWING SYMLINKS, as root: a local
+	// user who could guess the name could redirect the write anywhere. The
+	// private directory is deliberately NOT cleaned up here - the script has
+	// to outlive this process, which exits immediately after detaching.
+	dir, derr := privateRunDir("", false)
+	if derr != nil {
+		log.Printf("uninstall: private cleanup dir fail: %v", derr)
+		os.Exit(0)
+	}
 	if runtime.GOOS == "windows" {
-		bat := filepath.Join(os.TempDir(), fmt.Sprintf("vmr-uninstall-%d.bat", time.Now().UnixNano()))
-		if err := os.WriteFile(bat, []byte(script), 0600); err != nil {
-			log.Printf("uninstall: write cleanup script fail: %v", err)
+		bat, ferr := createPrivateScriptFile(dir, "uninstall.bat", script, false)
+		if ferr != nil {
+			log.Printf("uninstall: write cleanup script fail: %v", ferr)
 			os.Exit(0)
 		}
 		// start (no /WAIT) detaches: the new cmd.exe outlives this process
 		c := exec.Command("cmd", "/C", "start", "", "/MIN", bat)
 		_ = c.Start()
 	} else {
-		tmp := fmt.Sprintf("/tmp/vmr-uninstall-%d.sh", time.Now().UnixNano())
-		if err := os.WriteFile(tmp, []byte(script), 0700); err != nil {
-			log.Printf("uninstall: write cleanup script fail: %v", err)
+		tmp, ferr := createPrivateScriptFile(dir, "uninstall.sh", script, false)
+		if ferr != nil {
+			log.Printf("uninstall: write cleanup script fail: %v", ferr)
 			os.Exit(0)
 		}
 		var c *exec.Cmd
@@ -3505,18 +3916,10 @@ func selectLowPrivRunner(isRoot bool, hasRunuser, hasSetpriv, hasSu bool) string
 }
 
 // lowPrivArgs builds the argv that runs tmpFile as user `nobody` via method.
-// Pure helper so it is unit-testable.
+// Pure helper so it is unit-testable; the shape lives in lowPrivRunnerPrefix /
+// lowPrivRunnerArg so runPrivilegedScript can share it.
 func lowPrivArgs(method, tmpFile string) []string {
-	switch method {
-	case "runuser":
-		return []string{"runuser", "-u", "nobody", "--", "sh", tmpFile}
-	case "setpriv":
-		return []string{"setpriv", "--reuid=nobody", "--regid=nogroup", "--clear-groups", "sh", tmpFile}
-	case "su":
-		return []string{"su", "nobody", "-s", "/bin/sh", "-c", "sh " + shQuote(tmpFile)}
-	default:
-		return []string{"sh", tmpFile}
-	}
+	return lowPrivRunnerArg(method, tmpFile)
 }
 
 // lowPrivRunner detects the available privilege-drop backend on this host.
@@ -3527,22 +3930,267 @@ func lowPrivRunner() string {
 	return selectLowPrivRunner(os.Geteuid() == 0, runuserErr == nil, setprivErr == nil, suErr == nil)
 }
 
-// runScriptLowPriv executes a script file with a 15m timeout, dropping to the
-// `nobody` user when running as root and a backend exists. Falls back to the
-// current user with a log line when no backend is available.
-//
-// RESIDUAL RISK (documented): scripts still execute code on the host with at
-// least the agent's privileges. The size cap, timeout, and nobody-fallback
-// raise the bar but do not sandbox syscalls, filesystem, or network access -
-// treat script_run_sandboxed as privileged code execution gated by Ed25519
-// command signatures, not as an isolated sandbox.
-func runScriptLowPriv(tmpFile string) (string, int) {
-	if method := lowPrivRunner(); method != "" {
-		args := lowPrivArgs(method, tmpFile)
-		return runCmd(15*time.Minute, args[0], args[1:]...)
+// lowPrivRunnerPrefix returns the argv PREFIX that runs a script as `nobody`
+// via method, with the script path left to be appended. Pure helper so it is
+// unit-testable, and so runPrivilegedScript can hand a complete argv to
+// exec.Command without a shell.
+func lowPrivRunnerPrefix(method string) []string {
+	switch method {
+	case "runuser":
+		return []string{"runuser", "-u", "nobody", "--", "sh"}
+	case "setpriv":
+		return []string{"setpriv", "--reuid=nobody", "--regid=nogroup", "--clear-groups", "sh"}
+	case "su":
+		return []string{"su", "nobody", "-s", "/bin/sh", "-c"}
+	default:
+		return nil
 	}
-	log.Printf("script_run_sandboxed: no low-privilege backend (runuser/setpriv/su) - running as current user")
-	return runCmd(15*time.Minute, "sh", tmpFile)
+}
+
+// lowPrivRunnerArg completes the prefix with the script path: runuser and
+// setpriv take the path as a plain argv element, su takes a shell string
+// (quoted). Pure helper so it is unit-testable; lowPrivArgs delegates to it.
+func lowPrivRunnerArg(method, path string) []string {
+	switch method {
+	case "runuser", "setpriv":
+		return append(lowPrivRunnerPrefix(method), path)
+	case "su":
+		return append(lowPrivRunnerPrefix(method), "sh "+shQuote(path))
+	default:
+		return []string{"sh", path}
+	}
+}
+
+// ScriptIdentityMode declares WHICH identity a signed script is allowed to
+// run as. The zero value is the strictest one, so a caller that forgets to
+// think about it gets a refusal instead of root.
+type ScriptIdentityMode int
+
+const (
+	// IdentityLowPriv: a real privilege-drop backend must be supplied in
+	// Runner. With none available the script is REFUSED - the agent must not
+	// silently execute a signed script with its own root identity.
+	IdentityLowPriv ScriptIdentityMode = iota
+	// IdentityAgent: the caller has DECIDED the agent's own identity is the
+	// only one available. Windows service processes have no privilege-drop
+	// backend at all, and some actions (config_hardening) exist precisely to
+	// change system state the drop target cannot reach. The decision is a
+	// named, greppable statement at the call site - never an implicit `else`.
+	IdentityAgent
+	// IdentityUnprivilegedAgent: the agent's own identity is ALREADY
+	// unprivileged (a non-root agent), so running as the agent is not an
+	// escalation and no drop backend is required.
+	IdentityUnprivilegedAgent
+)
+
+// PrivilegedScriptInput describes ONE execution of a signed script.
+type PrivilegedScriptInput struct {
+	// TempBase is the parent of the private per-run directory (os.TempDir()
+	// when empty). Only the parent is shared; the per-run directory is
+	// random, private, and created fresh for every execution.
+	TempBase string
+	// Runner is the argv PREFIX that executes the script; the private script
+	// path is APPENDED to it. Never a shell string.
+	Runner []string
+	// Script is the body. It must satisfy scriptSizeOK.
+	Script string
+	// FileName is the script's name inside the private directory. A bare file
+	// name only - anything path-like is refused.
+	FileName string
+	// Env is the environment boundary handed to the child (see runCmdEnv).
+	Env []string
+	// Timeout is the execution budget; scriptRunTimeout when zero.
+	Timeout time.Duration
+	// KeepTemp leaves the private directory in place for a DETACHED helper
+	// that has to outlive this process (self-uninstall). Everything else
+	// cleans up on every exit path.
+	KeepTemp bool
+	// IdentityMode says which identity the script may run as.
+	IdentityMode ScriptIdentityMode
+}
+
+const (
+	// scriptRunTimeout is the execution budget for a signed script
+	// (unchanged from the previous hardcoded 15m).
+	scriptRunTimeout = 15 * time.Minute
+	// privDirPrefix / privScriptName are the private-staging names. The
+	// directory name also carries os.MkdirTemp's random suffix, so it cannot
+	// be predicted or pre-created by another local user.
+	privDirPrefix  = "vmr-priv-"
+	privScriptName = "script.sh"
+	privScriptPS1  = "script.ps1"
+	refusalNoRunner = "privileged script refused: no low-privilege runner on this host - refusing to execute a signed script as the agent's own identity (install runuser/setpriv/su, or run the action on a host where the agent is not root)"
+)
+
+// privateRunDir creates the per-run directory for one script execution.
+// traversable=true (a real privilege-drop backend runs the script as a
+// DIFFERENT uid, which must be able to path into the directory) makes it 0755:
+// traversable and readable, never writable or listable by anyone else.
+// traversable=false keeps it 0700 for a script the agent's own identity runs.
+func privateRunDir(base string, traversable bool) (string, error) {
+	if base == "" {
+		base = os.TempDir()
+	}
+	// Random name + O_EXCL-style create: nothing else on the host can guess
+	// the path, and a name that already exists is an error, never a reuse.
+	dir, err := os.MkdirTemp(base, privDirPrefix)
+	if err != nil {
+		return "", fmt.Errorf("private script dir: %w", err)
+	}
+	mode := os.FileMode(0700)
+	if traversable {
+		mode = 0755
+	}
+	if err := os.Chmod(dir, mode); err != nil {
+		_ = os.RemoveAll(dir)
+		return "", fmt.Errorf("private script dir mode: %w", err)
+	}
+	return dir, nil
+}
+
+// createPrivateScriptFile writes body to dir/name with NO-FOLLOW, EXCLUSIVE
+// semantics and returns the path.
+//
+// O_EXCL is the whole point: the create FAILS when anything already exists at
+// the path, a symlink included. The previous os.WriteFile
+// (O_CREATE|O_WRONLY|O_TRUNC) FOLLOWS a symlink, so a local user who could
+// guess or plant a name in the shared temp directory could have a root agent
+// write its script (or anything else) through that link.
+func createPrivateScriptFile(dir, name, body string, runnerIsOtherUID bool) (string, error) {
+	path := filepath.Join(dir, name)
+	mode := os.FileMode(0600)
+	if runnerIsOtherUID {
+		// 0644 inside a 0755 private dir: the drop target can read it (a
+		// root-owned 0600 file is unreadable for `nobody` - proven live), and
+		// nobody else can write or replace it.
+		mode = 0644
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+	if err != nil {
+		return "", fmt.Errorf("create private script: %w", err)
+	}
+	fail := func(e error) (string, error) {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return "", fmt.Errorf("write private script: %w", e)
+	}
+	if _, err := io.WriteString(f, body); err != nil {
+		return fail(err)
+	}
+	if err := f.Sync(); err != nil {
+		return fail(err)
+	}
+	if err := f.Close(); err != nil {
+		return fail(err)
+	}
+	// No-follow close: the path must still be the regular file just created
+	// (a swap between create and use would have to be a hard link, which
+	// still resolves to our own bytes) and must sit inside the private dir.
+	fi, err := os.Lstat(path)
+	if err != nil {
+		_ = os.Remove(path)
+		return "", fmt.Errorf("private script vanished after create: %w", err)
+	}
+	if !fi.Mode().IsRegular() {
+		_ = os.Remove(path)
+		return "", fmt.Errorf("private script is not a regular file (mode %s)", fi.Mode().String())
+	}
+	if filepath.Dir(filepath.Clean(path)) != filepath.Clean(dir) {
+		_ = os.Remove(path)
+		return "", fmt.Errorf("private script escaped its private directory")
+	}
+	return path, nil
+}
+
+// runPrivilegedScript is the ONE way this agent executes a signed script.
+//
+// It is built on three refusals rather than three best-efforts:
+//
+//	private storage - a fresh random 0700 (or 0755, when a different uid has
+//	  to read it) directory per execution, an O_EXCL file inside it, an
+//	  fsync before execution, and removal on EVERY exit path. No predictable
+//	  name, no shared-temp file, no symlink to follow.
+//	no low-privilege fallback - with no runuser/setpriv/su backend the script
+//	  is refused (refusalNoRunner) instead of running as root. The previous
+//	  build logged a line and ran `sh` anyway, i.e. a "sandboxed" action that
+//	  silently executed as SYSTEM.
+//	bounded evidence - the child's output is captured through the bounded,
+//	  redacted path (see runCmdFullEnv), and a timeout keeps the redacted
+//	  partial evidence instead of discarding it.
+//
+// Returns the captured evidence, the child's exit code, and an error ONLY for
+// a refusal or a staging failure. A non-zero exit is evidence, not an error.
+func runPrivilegedScript(in PrivilegedScriptInput) (string, int, error) {
+	runnerIsOtherUID := false
+	switch in.IdentityMode {
+	case IdentityLowPriv:
+		if len(in.Runner) == 0 {
+			return "", 1, errors.New(refusalNoRunner)
+		}
+		runnerIsOtherUID = true
+	case IdentityAgent:
+		if len(in.Runner) == 0 {
+			return "", 1, errors.New("privileged script refused: IdentityAgent still needs the interpreter argv that executes the script")
+		}
+	case IdentityUnprivilegedAgent:
+		if len(in.Runner) == 0 {
+			in.Runner = []string{"sh"}
+		}
+	default:
+		return "", 1, fmt.Errorf("privileged script refused: unknown identity mode %d", int(in.IdentityMode))
+	}
+	if in.Script == "" {
+		return "", 1, errors.New("privileged script refused: empty script")
+	}
+	// Size cap before anything touches the disk (RCE-as-root guard).
+	if !scriptSizeOK(in.Script) {
+		return "", 1, fmt.Errorf("privileged script rejected: %d bytes exceeds the %d-byte cap", len(in.Script), maxScriptBytes)
+	}
+	name := in.FileName
+	if name == "" {
+		name = privScriptName
+	}
+	if name != filepath.Base(name) || name == "." || name == ".." {
+		return "", 1, fmt.Errorf("privileged script refused: file name %q must be a plain name inside the private directory", in.FileName)
+	}
+	dir, err := privateRunDir(in.TempBase, runnerIsOtherUID)
+	if err != nil {
+		return "", 1, err
+	}
+	if !in.KeepTemp {
+		defer os.RemoveAll(dir)
+	}
+	path, err := createPrivateScriptFile(dir, name, in.Script, runnerIsOtherUID)
+	if err != nil {
+		return "", 1, err
+	}
+	timeout := in.Timeout
+	if timeout <= 0 {
+		timeout = scriptRunTimeout
+	}
+	argv := make([]string, 0, len(in.Runner)+1)
+	argv = append(argv, in.Runner...)
+	argv = append(argv, path)
+	out, code := runCmdFullEnv(timeout, true, "", in.Env, argv[0], argv[1:]...)
+	return out, code, nil
+}
+
+// isUnprivilegedAgentIdentity reports whether the agent's own identity is
+// already unprivileged on this host, so running a signed script as the agent
+// is not a privilege escalation. Never true on Windows: the service account is
+// the agent's identity there and the Windows call sites state their mode
+// explicitly.
+func isUnprivilegedAgentIdentity() bool {
+	return runtime.GOOS != "windows" && os.Geteuid() != 0
+}
+
+// identityModeForThisHost is the mode the Linux script_run_sandboxed path
+// uses: an unprivileged agent needs no drop backend, a root one does.
+func identityModeForThisHost() ScriptIdentityMode {
+	if isUnprivilegedAgentIdentity() {
+		return IdentityUnprivilegedAgent
+	}
+	return IdentityLowPriv
 }
 
 // isStubIdentity reports a failed-enrollment placeholder identity ("dev_stub"
@@ -3679,19 +4327,119 @@ func cleanKbId(kb string) string {
 	return strings.TrimSpace(k)
 }
 
+// wuaKBEnvVar is the environment boundary the Windows-Update-Agent script
+// reads its KB filter from. The value NEVER appears in the script text: it
+// travels in the child process's environment and is read back with
+// `$env.VMR_WUA_KB`. See runCmdEnv.
+const wuaKBEnvVar = "VMR_WUA_KB"
+
+// defenderSignatureKB is the Microsoft Defender signature KB. It is not
+// installable through the generic WUA COM installer (WU_E_MSP_UNEXPECTED), so a
+// request for it falls back to the owner path, Update-MpSignature.
+const defenderSignatureKB = "2267602"
+
+// validateWUAKB is the numeric KB grammar for every WUA code path, and it runs
+// BEFORE any script is constructed.
+//
+// Why a second grammar when safeShellToken already exists: safeShellToken
+// accepts letters, dots, dashes and spaces, which is right for a package NAME
+// and wrong for a KB article. The WUA install path feeds the KB to PowerShell,
+// so the only value that may appear is `KB`/`kb:` followed by digits. An empty
+// value is legitimate and means "no KB filter" (install everything the searcher
+// reports as applicable).
+//
+// Reject, never sanitize-and-run: there is no "safe" repair of a KB that
+// contains a quote or a semicolon, and a repaired value would be evidence the
+// operator never asked for. The refusal never echoes the value either: it is
+// untrusted input, and this message reaches vmr-agent.log AND the result
+// payload the platform stores as evidence.
+func validateWUAKB(value string) (string, error) {
+	raw := strings.TrimSpace(value)
+	if raw == "" {
+		return "", nil
+	}
+	clean := cleanKbId(raw)
+	if !isDigitsOnly(clean) {
+		return "", fmt.Errorf("kb is not a KB number (%d-character value; want KB5031354 or 5031354)", len(raw))
+	}
+	return clean, nil
+}
+
+// wuaUpdateScript renders the WUA COM install script. It takes NO caller value
+// as an interpolated string: the KB filter is read from the environment
+// boundary and the upgrade filter is a compile-time constant chosen by a
+// boolean. There is therefore no string in this function that a signed
+// parameter can reach. Pure helper so it is unit-testable.
+func wuaUpdateScript(allowUpgrades bool) string {
+	// NOTE: the WUA search criteria language has no KB filter operator
+	// (KBArticleIDs contains -> WU_E_INVALIDCRITERIA 0x80240032), so the
+	// KB match is applied client-side in the PowerShell loop below.
+	search := "IsInstalled=0 and IsHidden=0"
+	upgradeFilter := "-and -not ($u.BrowseOnly)"
+	if allowUpgrades {
+		upgradeFilter = ""
+	}
+	return fmt.Sprintf("$ErrorActionPreference = 'Stop'\n"+
+		"$session = New-Object -ComObject Microsoft.Update.Session\n"+
+		"$searcher = $session.CreateUpdateSearcher()\n"+
+		"$res = $searcher.Search(\"%s\")\n"+
+		"Write-Host (\"found: \" + $res.Updates.Count)\n"+
+		"$coll = New-Object -ComObject Microsoft.Update.UpdateColl\n"+
+		"$kbFilter = $env:%s\n"+
+		"for ($i=0; $i -lt $res.Updates.Count; $i++) {\n"+
+		"  $u = $res.Updates.Item($i)\n"+
+		"  $isUpgrade = ($u.Categories | Where-Object { $_.Name -eq 'Upgrades' }) -ne $null\n"+
+		"  if ($isUpgrade %s) { Write-Host (\"skipped (feature upgrade): \" + $u.Title); continue }\n"+
+		"  if ($kbFilter) {\n"+
+		"    $kbHit = $false\n"+
+		"    foreach ($kb in $u.KBArticleIDs) { if ($kb -eq $kbFilter) { $kbHit = $true } }\n"+
+		"    if (-not $kbHit) { Write-Host (\"skipped (KB mismatch): \" + $u.Title); continue }\n"+
+		"  }\n"+
+		"  if (-not $u.EulaAccepted) { $u.AcceptEula() | Out-Null }\n"+
+		"  $coll.Add($u) | Out-Null\n"+
+		"  Write-Host (\"queued: \" + $u.Title)\n"+
+		"}\n"+
+		"Write-Host (\"queued count: \" + $coll.Count)\n"+
+		"if ($coll.Count -eq 0) { Write-Host 'wua_no_applicable'; exit 7 }\n"+
+		"$installer = $session.CreateUpdateInstaller()\n"+
+		"$installer.Updates = $coll\n"+
+		"$res2 = $installer.Install()\n"+
+		"Write-Host (\"wua_result: \" + $res2.ResultCode + \" rebootRequired: \" + $res2.RebootRequired)\n"+
+		"for ($i=0; $i -lt $coll.Count; $i++) {\n"+
+		"  $r3 = $res2.GetUpdateResult($i)\n"+
+		"  Write-Host (\"item[$i]: rc=\" + $r3.ResultCode + \" hresult=0x\" + ('{0:X8}' -f $r3.HResult) + \" title=\" + $coll.Item($i).Title)\n"+
+		"}\n"+
+		"if ($res2.RebootRequired) { Write-Host 'wua_reboot_required' }\n"+
+		"if ($res2.ResultCode -ne 2 -and $res2.ResultCode -ne 3) { exit 1 }\n"+
+		"Write-Host 'wua_install_ok'\n", search, wuaKBEnvVar, upgradeFilter)
+}
+
+// wuaUpdateInvocation pairs the script with the environment that carries its
+// KB filter. Pure helper: this is the whole crossing point between a signed
+// parameter and the PowerShell process, and it is a map entry, not a
+// formatted string. kbFilter must already have passed validateWUAKB.
+func wuaUpdateInvocation(kbFilter string, allowUpgrades bool) (string, []string) {
+	return wuaUpdateScript(allowUpgrades), []string{wuaKBEnvVar + "=" + kbFilter}
+}
+
 // safeShellToken rejects strings containing shell/PS metacharacters that
 // could enable injection when interpolated into -Command or sh -c strings.
 // Allows alphanumerics, dots, hyphens, underscores, plus signs, and spaces
 // (for multi-word names like "Google Chrome").
+//
+// The error names the offending CHARACTER and the length of the value, never
+// the value itself: every caller logs this error, and the value is untrusted
+// operator input that has no business being copied into vmr-agent.log (a
+// payload is exactly what an attacker would like echoed back).
 func safeShellToken(s string) error {
 	if s == "" {
 		return fmt.Errorf("empty")
 	}
-	for _, c := range s {
+	for i, c := range s {
 		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
 			c == '.' || c == '-' || c == '_' || c == '+' || c == ' '
 		if !ok {
-			return fmt.Errorf("unsafe character %q in %q", c, s)
+			return fmt.Errorf("unsafe character %q at position %d of a %d-character value", c, i, len(s))
 		}
 	}
 	return nil
@@ -3711,19 +4459,19 @@ func isDigitsOnly(s string) bool {
 }
 
 // validateRollbackInput gates rollback params with the same policy as the
-// patch_install (:3173) / pkg_update (:3312) gates: kb must reduce to bare
-// digits (cleanKbId then digits-only — the value is interpolated into the
-// wusa argv AND the powershell fallback string), pkg must pass safeShellToken
-// (single-quoted into winget/powershell strings, and passed as yum/dnf/snap
-// argv). Returns the digits-only kb ("" when kb is empty). Both empty, a
-// non-numeric kb, or an unsafe pkg are all rejected. Pure helper.
+// patch_install / pkg_update gates: kb must reduce to bare digits (the value is
+// interpolated into the wusa argv AND the powershell fallback string), pkg must
+// pass safeShellToken (single-quoted into winget/powershell strings, and passed
+// as yum/dnf/snap argv). Returns the digits-only kb ("" when kb is empty). Both
+// empty, a non-numeric kb, or an unsafe pkg are all rejected. Pure helper.
+//
+// The KB leg is validateWUAKB: ONE numeric KB grammar for every WUA path, so
+// rollback cannot drift from wua_update/patch_install. Neither error echoes the
+// rejected value - both strings are untrusted and both are logged.
 func validateRollbackInput(kb, pkg string) (string, error) {
-	clean := ""
-	if strings.TrimSpace(kb) != "" {
-		clean = cleanKbId(kb)
-		if !isDigitsOnly(clean) {
-			return "", fmt.Errorf("bad kb %q (want digits, e.g. KB4499164)", kb)
-		}
+	clean, err := validateWUAKB(kb)
+	if err != nil {
+		return "", err
 	}
 	if strings.TrimSpace(pkg) != "" {
 		if err := safeShellToken(pkg); err != nil {
@@ -4783,57 +5531,30 @@ func execWindows(dataDir string, action, pkg, kb, name, svc, regKey, regValue, r
 		// Feature upgrades (e.g. "Feature update to Windows 10 20H2") are
 		// EXCLUDED unless params.allowUpgrades=true: they need the full setup
 		// container and fail inside the simple COM installer.
+		// Parameter grammar FIRST, platform second: a KB that cannot be a KB
+		// number is refused on every host, and it is refused before a single
+		// line of PowerShell is built. The agent runs as SYSTEM here, so this
+		// is the boundary that matters even if a legacy server sent it.
+		// The signed params are the source of truth; the positional `kb` is the
+		// same value for every caller and is only a fallback.
+		kbParam := kb
+		if v, ok := params["kb"].(string); ok {
+			kbParam = v
+		}
+		kbFilter, kbErr := validateWUAKB(kbParam)
+		if kbErr != nil {
+			log.Printf("wua_update refused: %v", kbErr)
+			return fmt.Sprintf("wua_update refused: %v", kbErr), 1
+		}
 		if runtime.GOOS != "windows" {
 			return "wua_update requires windows", 1
 		}
-		targetKB, _ := params["kb"].(string)
 		allowUpgrades, _ := params["allowUpgrades"].(bool)
-		// NOTE: the WUA search criteria language has no KB filter operator
-		// (KBArticleIDs contains -> WU_E_INVALIDCRITERIA 0x80240032), so the
-		// KB match is applied client-side in the PowerShell loop below.
-		search := "IsInstalled=0 and IsHidden=0"
-		kbFilter := ""
-		if t := cleanKbId(targetKB); t != "" {
-			kbFilter = t
-		}
-		upgradeFilter := "-and -not ($u.BrowseOnly)"
-		if allowUpgrades {
-			upgradeFilter = ""
-		}
-		ps := fmt.Sprintf("$ErrorActionPreference = 'Stop'\n"+
-			"$session = New-Object -ComObject Microsoft.Update.Session\n"+
-			"$searcher = $session.CreateUpdateSearcher()\n"+
-			"$res = $searcher.Search(\"%s\")\n"+
-			"Write-Host (\"found: \" + $res.Updates.Count)\n"+
-			"$coll = New-Object -ComObject Microsoft.Update.UpdateColl\n"+
-			"$kbFilter = \"%s\"\n"+
-			"for ($i=0; $i -lt $res.Updates.Count; $i++) {\n"+
-			"  $u = $res.Updates.Item($i)\n"+
-			"  $isUpgrade = ($u.Categories | Where-Object { $_.Name -eq 'Upgrades' }) -ne $null\n"+
-			"  if ($isUpgrade %s) { Write-Host (\"skipped (feature upgrade): \" + $u.Title); continue }\n"+
-			"  if ($kbFilter) {\n"+
-			"    $kbHit = $false\n"+
-			"    foreach ($kb in $u.KBArticleIDs) { if ($kb -eq $kbFilter) { $kbHit = $true } }\n"+
-			"    if (-not $kbHit) { Write-Host (\"skipped (KB mismatch): \" + $u.Title); continue }\n"+
-			"  }\n"+
-			"  if (-not $u.EulaAccepted) { $u.AcceptEula() | Out-Null }\n"+
-			"  $coll.Add($u) | Out-Null\n"+
-			"  Write-Host (\"queued: \" + $u.Title)\n"+
-			"}\n"+
-			"Write-Host (\"queued count: \" + $coll.Count)\n"+
-			"if ($coll.Count -eq 0) { Write-Host 'wua_no_applicable'; exit 7 }\n"+
-			"$installer = $session.CreateUpdateInstaller()\n"+
-			"$installer.Updates = $coll\n"+
-			"$res2 = $installer.Install()\n"+
-			"Write-Host (\"wua_result: \" + $res2.ResultCode + \" rebootRequired: \" + $res2.RebootRequired)\n"+
-			"for ($i=0; $i -lt $coll.Count; $i++) {\n"+
-			"  $r3 = $res2.GetUpdateResult($i)\n"+
-			"  Write-Host (\"item[$i]: rc=\" + $r3.ResultCode + \" hresult=0x\" + ('{0:X8}' -f $r3.HResult) + \" title=\" + $coll.Item($i).Title)\n"+
-			"}\n"+
-			"if ($res2.RebootRequired) { Write-Host 'wua_reboot_required' }\n"+
-			"if ($res2.ResultCode -ne 2 -and $res2.ResultCode -ne 3) { exit 1 }\n"+
-			"Write-Host 'wua_install_ok'\n", search, kbFilter, upgradeFilter)
-		std, code := runCmd(45*time.Minute, "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps)
+		// The KB filter crosses into PowerShell through the ENVIRONMENT, never
+		// through a double-quoted script string: no quoting rule and no future
+		// edit to the script template can turn it into code.
+		ps, env := wuaUpdateInvocation(kbFilter, allowUpgrades)
+		std, code := runCmdEnv(45*time.Minute, env, "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps)
 		// Defender signature updates (KB2267602 family) are NOT installable
 		// through the generic WUA COM installer - Microsoft Defender manages
 		// its own signatures (WU_E_MSP_UNEXPECTED 0x80246013, proven live).
@@ -4841,8 +5562,7 @@ func execWindows(dataDir string, action, pkg, kb, name, svc, regKey, regValue, r
 		// sig family (or no KB given and WUA had nothing applicable), fall
 		// back to it before reporting failure.
 		if code != 0 {
-			isSigKb := cleanKbId(targetKB) == "2267602"
-			if isSigKb {
+			if kbFilter == defenderSignatureKB {
 				log.Printf("wua_update: WUA refused Defender sig (KB2267602) - falling back to Update-MpSignature")
 				sigOut, sigCode := runCmd(30*time.Minute, "powershell", "-NoProfile", "-Command",
 					"try { Update-MpSignature -UpdateSource MicrosoftUpdateServer -ErrorAction Stop; Write-Host 'sig_update_ok' } catch { Write-Host ('sig_update_failed: ' + $_.Exception.Message); exit 1 }\n"+
@@ -5047,18 +5767,26 @@ func execWindows(dataDir string, action, pkg, kb, name, svc, regKey, regValue, r
 		if script == "" {
 			return "script_run_sandboxed requires script param", 1
 		}
-		// Size cap (RCE-as-SYSTEM guard); see runScriptLowPriv residual-risk note.
-		// No low-privilege backend exists for service processes on Windows, so
-		// this runs as the service account - gated by Ed25519 signatures only.
-		if !scriptSizeOK(script) {
-			return fmt.Sprintf("script_run_sandboxed rejected: script %d bytes exceeds %d-byte cap", len(script), maxScriptBytes), 1
+		// Private staging, size cap and bounded evidence are all enforced
+		// inside runPrivilegedScript, so this call site cannot forget one.
+		//
+		// Windows has no privilege-drop backend for a service process, so the
+		// script runs as the service account. That is a DECISION (stated, not
+		// defaulted): the action remains privileged code execution gated by
+		// the Ed25519 command signature, and the size cap plus private
+		// no-follow staging are its bounds. It is not a sandbox.
+		out, code, err := runPrivilegedScript(PrivilegedScriptInput{
+			Runner:       []string{"powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"},
+			Script:       script,
+			FileName:     privScriptPS1,
+			Timeout:      scriptRunTimeout,
+			IdentityMode: IdentityAgent,
+		})
+		if err != nil {
+			log.Printf("script_run_sandboxed refused: %v", err)
+			return "script_run_sandboxed refused: " + err.Error(), 1
 		}
-		tmp := filepath.Join(os.TempDir(), fmt.Sprintf("vmr-script-%d.ps1", time.Now().UnixNano()))
-		if err := os.WriteFile(tmp, []byte(script), 0600); err != nil {
-			return "write script fail: " + err.Error(), 1
-		}
-		defer os.Remove(tmp)
-		return runCmd(15*time.Minute, "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", tmp)
+		return out, code
 	case "system_reboot":
 		return handleSystemReboot("windows", params)
 	case "pip_update":
@@ -5247,34 +5975,45 @@ func execLinux(cfg Config, action, pkg, name, svc, port, script string, params m
 		return runCmd(5*time.Minute, "iptables", "-D", "INPUT", "-p", "tcp", "--dport", port, "-j", "DROP")
 	case "config_hardening":
 		if script != "" {
-			tmp := fmt.Sprintf("/tmp/vmr-script-%d.sh", time.Now().UnixNano())
-			if err := os.WriteFile(tmp, []byte(script), 0700); err != nil {
-				return "write script fail", 1
+			// IdentityAgent ON PURPOSE: this action exists to change system
+			// state the drop target cannot reach (see lib/posture-catalog.ts,
+			// which uses it for /etc edits and service enablement). What it
+			// does NOT get is a shared predictable temp file, a symlink, an
+			// uncapped script, or unbounded output.
+			out, code, err := runPrivilegedScript(PrivilegedScriptInput{
+				Runner:       []string{"sh"},
+				Script:       script,
+				Timeout:      scriptRunTimeout,
+				IdentityMode: IdentityAgent,
+			})
+			if err != nil {
+				log.Printf("config_hardening refused: %v", err)
+				return "config_hardening refused: " + err.Error(), 1
 			}
-			defer os.Remove(tmp)
-			return runCmd(15*time.Minute, "sh", tmp)
+			return out, code
 		}
 		return "config_hardening requires script param on linux", 1
 	case "script_run_sandboxed":
 		if script == "" {
 			return "script_run_sandboxed requires script", 1
 		}
-		// Size cap + low-privilege execution; see runScriptLowPriv for the
-		// documented residual risk. API unchanged (same action/params/timeout).
-		if !scriptSizeOK(script) {
-			return fmt.Sprintf("script_run_sandboxed rejected: script %d bytes exceeds %d-byte cap", len(script), maxScriptBytes), 1
+		// A root agent MUST have a real privilege-drop backend. There is no
+		// fallback: the previous build logged "no low-privilege backend" and
+		// ran the script as root anyway, which is the opposite of what
+		// "sandboxed" claims. A non-root agent's own identity is already
+		// unprivileged, so it needs no backend (IdentityUnprivilegedAgent).
+		method := lowPrivRunner()
+		out, code, err := runPrivilegedScript(PrivilegedScriptInput{
+			Runner:       lowPrivRunnerPrefix(method),
+			Script:       script,
+			Timeout:      scriptRunTimeout,
+			IdentityMode: identityModeForThisHost(),
+		})
+		if err != nil {
+			log.Printf("script_run_sandboxed refused: %v", err)
+			return "script_run_sandboxed refused: " + err.Error(), 1
 		}
-		tmp := fmt.Sprintf("/tmp/vmr-script-%d.sh", time.Now().UnixNano())
-		// 0644 (not 0700): the file is executed via runuser/setpriv/su as
-		// `nobody`, which cannot read a root-owned 0700 file - the script
-		// failed with "Can't open /tmp/vmr-script-*.sh" (proven live). The
-		// low-priv runner still constrains WHAT the script can do; world-read
-		// on a per-run random temp file is acceptable.
-		if err := os.WriteFile(tmp, []byte(script), 0644); err != nil {
-			return "write script fail", 1
-		}
-		defer os.Remove(tmp)
-		return runScriptLowPriv(tmp)
+		return out, code
 	case "system_reboot":
 		return handleSystemReboot("linux", params)
 	case "pip_update":

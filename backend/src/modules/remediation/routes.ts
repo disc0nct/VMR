@@ -52,12 +52,57 @@ export type TaskStatus = 'pending_approval'|'scheduled'|'dispatched'|'executing'
 
 // Command-injection guard: remediation params are interpolated by the agent
 // into PowerShell -Command / sh -c. Server-side allow-lists for the params
-// that end up in shell command lines (the agent is NOT changed):
-//   patch_install.kb → bare KB number, optional kb/KB prefix
+// that end up in shell command lines (the agent refuses them again, and must,
+// but a task that can never execute should not be created or dispatched at all):
+//   patch_install.kb / wua_update.kb / rollback.kb → bare KB number, optional
+//     kb/KB prefix. The agent's WUA path passes the value to PowerShell through
+//     an ENVIRONMENT boundary, but the value still has to reduce to digits
+//     before it gets there.
 //   pkg / name / targetVersion → package-name characters only
+//   script_run_sandboxed.script / config_hardening.script → bounded size, the
+//     same 64KB cap the agent enforces before it writes the file to disk.
 // Everything else stays permissive this round (agent treats those as data).
 export const SAFE_PKG_RE = /^[A-Za-z0-9._+-]+$/;
-const SAFE_KB_RE = /^(kb)?\d+$/i;
+export const SAFE_KB_RE = /^(kb)?\d+$/i;
+
+/** Actions whose params carry a KB article the agent turns into a wusa/WUA call. */
+export const KB_PARAM_ACTIONS: ReadonlySet<string> = new Set(['patch_install', 'wua_update', 'rollback']);
+
+/**
+ * The single numeric-KB grammar, shared by every action that names a KB.
+ * Returns null when the value is acceptable, or the message to reject with.
+ * The rejected value is never echoed: this message is stored as evidence and
+ * shown in the console.
+ */
+export function kbParamError(kb: unknown): string | null {
+  if (kb === undefined || kb === null) return null;
+  const s = String(kb).trim();
+  if (s === '') return null;
+  if (!SAFE_KB_RE.test(s)) {
+    return 'kb must be a KB number (matches /^kb?\\d+$/i, e.g. "KB5031354" or "5031354")';
+  }
+  return null;
+}
+
+/**
+ * Actions whose `script` param is written to disk and executed by the agent.
+ * The cap mirrors the agent's own maxScriptBytes, so a task that passes here is
+ * a task the device will actually run (and a 1MB body-limit script is refused
+ * at the door instead of becoming a guaranteed failure on the host).
+ */
+export const SCRIPT_PARAM_ACTIONS: ReadonlySet<string> = new Set(['script_run_sandboxed', 'config_hardening']);
+export const MAX_SCRIPT_BYTES = 64 * 1024;
+
+export function scriptParamError(script: unknown): string | null {
+  if (script === undefined || script === null) return null;
+  if (typeof script !== 'string') return 'script must be a string';
+  const bytes = Buffer.byteLength(script, 'utf8');
+  if (bytes > MAX_SCRIPT_BYTES) {
+    return `script must be at most ${MAX_SCRIPT_BYTES} bytes (got ${bytes})`;
+  }
+  return null;
+}
+
 // Detector/vulnerability ids are never installable package names: the live
 // E2E caught remediation tasks created with pkg=CVE-… / EOL-… (usually a
 // cveId wired into the pkg field by automation). Such tasks can never
@@ -80,8 +125,13 @@ const createSchema = z.object({
   const p = val.params;
   if (!p || typeof p !== 'object' || Array.isArray(p)) return; // z.record already rejects non-objects
   const add = (key: string, msg: string) => ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['params', key], message: msg });
-  if (val.action === 'patch_install' && p.kb !== undefined && !SAFE_KB_RE.test(String(p.kb))) {
-    add('kb', 'kb must be a KB number (matches /^kb?\\d+$/i, e.g. "KB5031354" or "5031354")');
+  if (KB_PARAM_ACTIONS.has(val.action)) {
+    const kbErr = kbParamError(p.kb);
+    if (kbErr) add('kb', kbErr);
+  }
+  if (SCRIPT_PARAM_ACTIONS.has(val.action)) {
+    const scriptErr = scriptParamError(p.script);
+    if (scriptErr) add('script', scriptErr);
   }
   if (val.action === 'pkg_update' || val.action === 'software_remove' || val.action === 'pip_update' || val.action === 'npm_update' || val.action === 'offline_pkg_install') {
     for (const key of ['pkg', 'name', 'targetVersion'] as const) {
