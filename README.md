@@ -226,6 +226,37 @@ npx vitest run --reporter=verbose
 npx playwright test frontend/tests/e2e.spec.ts
 ```
 
+### Live E2E smoke (Windows) — `backend/e2e-test.ps1`
+
+A separate **live-server** smoke (it boots `node dist/main.js`, enrolls a device, drives a real
+remediation, then deletes the device). It is not part of vitest.
+
+```powershell
+.\stop-windows.ps1                                   # :3001 must be free
+powershell -NoProfile -ExecutionPolicy Bypass -File backend\e2e-test.ps1
+```
+
+- **Trust the exit code, not the printed line.** `0` = every declared step ran and passed,
+  `1` = a step, an assertion or an error record failed, `2` = aborted before it could judge
+  (migration drift, failed build, `:3001` already owned, refused test-only switch). The
+  machine-readable line is `E2E_EXIT_STATUS: pass=.. fail=.. errors=.. missing=.. exit=..`.
+- An errored step is a **counted** failure, an unclaimed error record is a **counted** error, and
+  a declared step that never ran is reported as missing — a run can no longer print
+  "36 passed, 0 failed" over a failure, and `errors`/`missing` are in the result even when
+  `fail` is 0.
+- Preflight: it refuses to run against a database that is behind the migration history
+  (that failure otherwise shows up as a misleading `401 Invalid credentials`), and it never
+  migrates.
+- One owner: the smoke builds with `scripts\rebuild.ps1 -BuildOnly` (build only, starts
+  nothing) and then starts, tests and stops exactly one backend process.
+
+Its contract is tested behaviourally by `backend\e2e-test.contract.test.ps1` (Pester, ~12 min,
+needs the ports free):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -Command "Invoke-Pester -Script backend\e2e-test.contract.test.ps1 -EnableExit"
+```
+
 Screenshots dans `docs/rapport-pfe/rapport.md` (`screenshots/*.jpg` ; les captures before/after T01 n'ont volontairement pas été prises — voir §23).
 
 ## Docs
