@@ -236,7 +236,27 @@ const server = http.createServer((req, res) => {
       log({ event: "hang", method: req.method, path: p });
       return;
     }
-    log({ event: "request", method: req.method, path: p, query: u.search || "", body: raw.slice(0, 600), fingerprint: req.headers["x-vmr-cert-fingerprint"] || null });
+    // The ledger records the body TRUNCATED to 600 chars, and an /enroll payload
+    // carries a ~960-char CSR - so `hostname` sits PAST the cut, and an assertion
+    // that regexes `body` for it is reading a string that structurally cannot
+    // contain it. It could only ever have passed when PowerShell's unordered
+    // hashtable happened to serialise hostname before the CSR. Record the short
+    // scalar fields separately, at parse time, so an identity assertion depends on
+    // neither serialisation order nor the truncation. `body` is unchanged.
+    let ids = null;
+    try {
+      const parsed = raw ? JSON.parse(raw) : null;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        ids = {};
+        for (const k of Object.keys(parsed)) {
+          const v = parsed[k];
+          if (typeof v === "string") ids[k] = v.length <= 80 ? v : '[string ' + v.length + ']';
+          else if (typeof v === "number" || typeof v === "boolean") ids[k] = v;
+          else ids[k] = '[' + (Array.isArray(v) ? 'array' : typeof v) + ']';
+        }
+      }
+    } catch (e) { ids = null; }
+    log({ event: "request", method: req.method, path: p, query: u.search || "", body: raw.slice(0, 600), ids, fingerprint: req.headers["x-vmr-cert-fingerprint"] || null });
     if (failSet.has(p)) return sendJson(res, 500, { error: "stub injected 500 for " + p });
     // SAFETY: this stub binds the real :3001, so a REAL agent on the machine
     // (the fleet does poll localhost:3001) can reach it. It must never be served
@@ -854,11 +874,16 @@ Describe 'every run uses its own fixture identity' {
       $announced = [regex]::Match($r.Out, 'fixture (E2E-HOST-[0-9a-f]+)').Groups[1].Value
       $csrCn = [regex]::Match($r.Out, 'CN=(E2E-HOST-[0-9a-f]+)').Groups[1].Value
       $csrCn | Should Be $announced
-      # What the server was actually asked to enroll carries the same identity.
+      # What the server was ACTUALLY asked to enroll carries the same identity.
+      # Read the ledger's parsed `ids`, NOT the truncated `body`: the enroll
+      # payload's CSR is ~960 chars and `body` is cut at 600, so regexing `body`
+      # for `hostname` reads a string that cannot hold it. See the stub logger.
       $row = Read-StubLedger $root | Where-Object { $_.event -eq 'request' -and $_.path -eq '/api/v1/enroll' } | Select-Object -First 1
       $row | Should Not BeNullOrEmpty
-      # ConvertTo-Json writes "key": "value", so the pattern allows the space.
-      [regex]::Match([string]$row.body, '"hostname":\s*"(E2E-HOST-[0-9a-f]+)"').Groups[1].Value | Should Be $announced
+      # And the CSR really is in that request - otherwise `ids` could be empty for
+      # a reason unrelated to ordering, which is the mistake this assertion made.
+      ([string]$row.ids.csr) | Should Match '^\[string \d+\]$'
+      [string]$row.ids.hostname | Should Be $announced
     } finally { Remove-Scratch }
   }
 }
