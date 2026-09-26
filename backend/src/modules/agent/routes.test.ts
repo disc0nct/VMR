@@ -1,8 +1,29 @@
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, beforeAll, afterAll, beforeEach } from "vitest";
 import request from "supertest";
 import jwt from "jsonwebtoken";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { app } from "../../main.js";
 import { msuDir as storeMsuDir, msuCatalogPath } from "../../lib/msu-store.js";
+import { AGENT_MIRROR_TEST_ROOT_ENV, postureDir } from "../../lib/agent-mirror.js";
+
+// Every mirror fixture in this file lands in a PER-RUN MIRROR, never in the
+// operator's agent/dist. The posture block used to write posture-meta.json into
+// the real mirror; it now stages through the one seam (lib/agent-mirror.ts), and
+// the mirror tools are fixtures rather than something the developer has to have
+// staged for the assertions to run at all.
+let mirrorRoot = "";
+const previousSeam = process.env[AGENT_MIRROR_TEST_ROOT_ENV];
+beforeAll(() => {
+  mirrorRoot = fs.mkdtempSync(path.join(os.tmpdir(), "vmr-routes-mirror-"));
+  process.env[AGENT_MIRROR_TEST_ROOT_ENV] = mirrorRoot;
+});
+afterAll(() => {
+  if (previousSeam === undefined) delete process.env[AGENT_MIRROR_TEST_ROOT_ENV];
+  else process.env[AGENT_MIRROR_TEST_ROOT_ENV] = previousSeam;
+  try { fs.rmSync(mirrorRoot, { recursive: true, force: true }); } catch { /* temp will do */ }
+});
 
 const JWT_SECRET = process.env.JWT_SECRET || "dev_only_change_me_32_chars_min";
 // H5: discovery manifests require device-or-JWT (no longer anonymous).
@@ -109,8 +130,6 @@ describe("agent install + heartbeat failover contract", () => {
 });
 
 describe("GET /api/v1/agent/msu/:kb (KB catalog)", () => {
-  const fs = require("node:fs");
-  const path = require("node:path");
   // One resolver for the MSU store (msu/ + msu-catalog.json). Under vitest it
   // is the per-run mirror the provisioner staged (VMR_TEST_MSU_ROOT), so these
   // fixtures never touch a developer's live agent/dist.
@@ -161,63 +180,73 @@ describe("GET /api/v1/agent/msu/:kb (KB catalog)", () => {
 });
 
 describe("GET /api/v1/agent/posture/* (Lynis + Apotrope mirror)", () => {
-  const fs = require("node:fs");
-  const path = require("node:path");
-  const distDir = path.resolve(path.dirname(require("node:url").fileURLToPath(import.meta.url)), "../../../..", "agent", "dist");
-  const postureDir = path.join(distDir, "posture");
-  const metaPath = path.join(postureDir, "posture-meta.json");
-  // P2: explicit skip with reason (not a bare early return that records a
-  // vacuous pass) when the operator-staged mirror is absent on bare checkouts.
-  const itMirror = fs.existsSync(path.join(postureDir, "lynis-3.1.7.tar.gz")) ? it : it.skip;
+  // Resolved PER CALL, never at describe-collection time: a module-scope
+  // `const metaPath = path.join(postureDir(), ...)` is evaluated before the
+  // file's beforeAll publishes the seam, so it names the operator's real
+  // mirror and every "fixture" write lands in agent/dist. (That is how this
+  // block overwrote a developer's posture-meta.json once already.)
+  const metaPath = () => path.join(postureDir(), "posture-meta.json");
+  const LYNIS = "LYNIS-TARBALL-FIXTURE-BYTES";
+  const APOTROPE = "APOTROPE-EXE-FIXTURE-BYTES";
+  const sha256 = (b: string) => require("node:crypto").createHash("sha256").update(b).digest("hex");
 
-  itMirror("manifest lists mirrored lynis + apotrope with server-computed sha256 + versions", async () => {
-    // Requires the operator-staged mirror (agent/dist/posture/).
+  beforeEach(() => {
+    fs.mkdirSync(postureDir(), { recursive: true });
+    fs.writeFileSync(path.join(postureDir(), "lynis-3.1.7.tar.gz"), LYNIS);
+    fs.writeFileSync(path.join(postureDir(), "apotrope.exe"), APOTROPE);
+    fs.writeFileSync(metaPath(), JSON.stringify({
+      lynis: { version: "3.1.7", tarball: { file: "lynis-3.1.7.tar.gz" } },
+      apotrope: { version: "0.2.0", exe: { file: "apotrope.exe" } },
+    }));
+  });
+
+  it("manifest lists mirrored lynis + apotrope with server-computed sha256 + versions", async () => {
     const r = await request(app).get("/api/v1/agent/posture/manifest").set("Authorization", authed());
     expect(r.status).toBe(200);
     expect(r.body.available).toBe(true);
+    expect(r.body.source).toBe("server-mirror");
     expect(r.body.lynis.version).toBe("3.1.7");
     expect(r.body.lynis.file).toBe("lynis-3.1.7.tar.gz");
-    expect(r.body.lynis.sha256).toMatch(/^[0-9a-f]{64}$/);
-    expect(r.body.lynis.sizeBytes).toBeGreaterThan(0);
+    // Server-computed over the mirrored bytes, never trusted from the meta.
+    expect(r.body.lynis.sha256).toBe(sha256(LYNIS));
+    expect(r.body.lynis.sizeBytes).toBe(LYNIS.length);
     expect(r.body.apotrope.version).toBe("0.2.0");
     expect(r.body.apotrope.file).toBe("apotrope.exe");
-    expect(r.body.apotrope.sha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(r.body.apotrope.sha256).toBe(sha256(APOTROPE));
+    expect(r.body.apotrope.sizeBytes).toBe(APOTROPE.length);
   });
 
-  itMirror("serves the lynis tarball + apotrope exe with pinned-hash headers", async () => {
+  it("serves the lynis tarball + apotrope exe with pinned-hash headers", async () => {
     const rl = await request(app).get("/api/v1/agent/posture/lynis");
     expect(rl.status).toBe(200);
-    expect(rl.headers["x-posture-sha256"]).toMatch(/^[0-9a-f]{64}$/);
+    expect(rl.headers["x-posture-sha256"]).toBe(sha256(LYNIS));
+    expect(Buffer.from(rl.body).toString()).toBe(LYNIS);
     const ra = await request(app).get("/api/v1/agent/posture/apotrope");
     expect(ra.status).toBe(200);
-    expect(ra.headers["x-posture-sha256"]).toMatch(/^[0-9a-f]{64}$/);
+    expect(ra.headers["x-posture-sha256"]).toBe(sha256(APOTROPE));
+    expect(Buffer.from(ra.body).toString()).toBe(APOTROPE);
   });
 
-  it("404s with the staging hint when nothing is mirrored", async () => {
-    const realMeta = fs.existsSync(metaPath) ? fs.readFileSync(metaPath, "utf8") : null;
-    fs.writeFileSync(metaPath, JSON.stringify({ lynis: { version: "9", tarball: { file: "no-such-file.tar.gz" } } }));
-    try {
-      const r = await request(app).get("/api/v1/agent/posture/lynis");
-      expect(r.status).toBe(404);
-      expect(r.body.error).toContain("not mirrored");
-      expect(r.body.hint).toContain("sync-posture");
-    } finally {
-      if (realMeta !== null) fs.writeFileSync(metaPath, realMeta);
-      else fs.rmSync(metaPath, { force: true });
-    }
+  it("404s with the staging hint when the meta names a file the mirror lacks", async () => {
+    fs.writeFileSync(metaPath(), JSON.stringify({ lynis: { version: "9", tarball: { file: "no-such-file.tar.gz" } } }));
+    const r = await request(app).get("/api/v1/agent/posture/lynis");
+    expect(r.status).toBe(404);
+    expect(r.body.error).toContain("not mirrored");
+    expect(r.body.hint).toContain("sync-posture");
+  });
+
+  it("404s with the staging hint when nothing is mirrored at all", async () => {
+    fs.rmSync(metaPath(), { force: true });
+    const r = await request(app).get("/api/v1/agent/posture/lynis");
+    expect(r.status).toBe(404);
+    expect(r.body.hint).toContain("sync-posture");
   });
 
   it("path-traversal guard: meta entries cannot escape the posture dir", async () => {
-    const realMeta = fs.existsSync(metaPath) ? fs.readFileSync(metaPath, "utf8") : null;
-    fs.writeFileSync(metaPath, JSON.stringify({ apotrope: { version: "0", exe: { file: "../trivy/trivy-db.tar.gz" } } }));
-    try {
-      const r = await request(app).get("/api/v1/agent/posture/manifest").set("Authorization", authed());
-      expect(r.status).toBe(200);
-      expect(r.body.apotrope).toBeNull();
-    } finally {
-      if (realMeta !== null) fs.writeFileSync(metaPath, realMeta);
-      else fs.rmSync(metaPath, { force: true });
-    }
+    fs.writeFileSync(metaPath(), JSON.stringify({ apotrope: { version: "0", exe: { file: "../trivy/trivy-db.tar.gz" } } }));
+    const r = await request(app).get("/api/v1/agent/posture/manifest").set("Authorization", authed());
+    expect(r.status).toBe(200);
+    expect(r.body.apotrope).toBeNull();
   });
 });
 

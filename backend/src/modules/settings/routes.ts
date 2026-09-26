@@ -5,11 +5,11 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import multer from 'multer';
-import { fileURLToPath } from 'node:url';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb } from '../../lib/db.js';
 import { authRequired, requireRole } from '../../middleware/auth.js';
 import { asyncHandler } from '../../middleware/async-handler.js';
+import { packagesDir as mirrorPackagesDir, trivyDir as mirrorTrivyDir } from '../../lib/agent-mirror.js';
 
 export const settingsRouter = Router();
 
@@ -115,41 +115,28 @@ settingsRouter.get('/auto-remediation', asyncHandler(async (_req: any, res) => {
 // PUT  /settings  (key: trivy_auto_update_engine|trivy_auto_update_db)
 // POST /settings/trivy/check     — unified "Check for Updates" (SuperAdmin)
 
-// Resolve the trivy mirror robustly: built dist lives at dist/modules/settings,
-// dev runs from src/modules/settings — try both relative depths, then the
-// process working directory (backend started via run-windows.ps1 / npm start
-// from backend/). First candidate containing trivy-meta.json wins.
-function resolveTrivyDir(): string {
-  const here = path.dirname(fileURLToPath(import.meta.url));
-  const candidates = [
-    path.resolve(here, '../../../../agent/dist/trivy'),
-    path.resolve(here, '../../../agent/dist/trivy'),
-    path.resolve(process.cwd(), '../agent/dist/trivy'),
-    path.resolve(process.cwd(), 'agent/dist/trivy'),
-  ];
-  for (const c of candidates) {
-    try { if (fs.existsSync(path.join(c, 'trivy-meta.json'))) return c; } catch {}
-  }
-  return candidates[0];
-}
-const TRIVY_DIR = resolveTrivyDir();
-
+// The mirror directories are owned by lib/agent-mirror.ts. This module used to
+// carry its own `resolveTrivyDir` probe (a verbatim copy of the one in
+// worker/trivy-release.ts, same four candidates) and a third variant
+// (`packagesDir`, probing for an existing directory), so the settings page
+// could report on a different trivy mirror than the one the worker publishes
+// into and the one /agent/trivy serves. Resolved per call, never a constant.
 function trivyStatusPayload() {
   let stagedVersion: string | null = null;
   try {
-    const meta = JSON.parse(fs.readFileSync(path.join(TRIVY_DIR, 'trivy-meta.json'), 'utf8'));
+    const meta = JSON.parse(fs.readFileSync(path.join(mirrorTrivyDir(), 'trivy-meta.json'), 'utf8'));
     stagedVersion = String(meta.version || '') || null;
   } catch {}
   let dbSeed: { sizeBytes: number; modifiedAt: string } | null = null;
   try {
-    const st = fs.statSync(path.join(TRIVY_DIR, 'trivy-db.tar.gz'));
+    const st = fs.statSync(path.join(mirrorTrivyDir(), 'trivy-db.tar.gz'));
     dbSeed = { sizeBytes: st.size, modifiedAt: st.mtime.toISOString() };
   } catch {}
   const binaryFiles = ['trivy-windows-amd64.exe', 'trivy-linux-amd64', 'trivy-linux-arm64'];
   const binaries: Record<string, { sizeBytes: number; sha256: string }> = {};
   for (const f of binaryFiles) {
     try {
-      const p = path.join(TRIVY_DIR, f);
+      const p = path.join(mirrorTrivyDir(), f);
       const st = fs.statSync(p);
       binaries[f] = { sizeBytes: st.size, sha256: crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex') };
     } catch {}
@@ -231,22 +218,10 @@ settingsRouter.get('/reset-preview', asyncHandler(async (_req: any, res: any, ne
 const stageUpload = multer({ storage: multer.diskStorage({ destination: (_req, _file, cb) => { const d = path.join(os.tmpdir(), 'vmr-stage'); try { fs.mkdirSync(d, { recursive: true }); } catch {} cb(null, d); }, filename: (_req, file, cb) => cb(null, `stage-${Date.now()}-${Math.random().toString(36).slice(2,8)}-${file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0,60)}`) }), limits: { fileSize: 150 * 1024 * 1024, files: 1 } });
 const STAGE_APP_RE = /^[a-z0-9._-]{1,64}$/;
 
-function packagesDir(): string {
-  const here = path.dirname(fileURLToPath(import.meta.url));
-  const candidates = [
-    path.resolve(here, '../../../../agent/dist/packages'),
-    path.resolve(here, '../../../agent/dist/packages'),
-    path.resolve(process.cwd(), '../agent/dist/packages'),
-    path.resolve(process.cwd(), 'agent/dist/packages'),
-  ];
-  for (const c of candidates) {
-    try {
-      const st = fs.statSync(c);
-      if (st.isDirectory()) return c;
-    } catch {}
-  }
-  return candidates[0];
-}
+// The staging target is the ONE packages dir (lib/agent-mirror.ts) — the same
+// one /agent/packages serves from and the same one a suite can redirect. The
+// old local `packagesDir()` probe answered with whichever of four candidates
+// happened to be an existing directory, so staging and serving could disagree.
 
 settingsRouter.post('/packages/stage', requireRole('SuperAdmin'), stageUpload.single('installer'), asyncHandler(async (req: any, res) => {
   const app = String(req.body?.app || '').toLowerCase();
@@ -266,7 +241,7 @@ settingsRouter.post('/packages/stage', requireRole('SuperAdmin'), stageUpload.si
     try { if (file?.path) fs.unlinkSync(file.path); } catch {}
     return res.status(400).json({ error: 'installer must be .msi/.exe/.msix/.msixbundle/.nupkg/.zip', code: 'VALIDATION' });
   }
-  const dir = packagesDir();
+  const dir = mirrorPackagesDir();
   fs.mkdirSync(dir, { recursive: true });
   const fileName = `${app}-${version}${origExt}`;
   // Belt-and-braces: constructed name can never escape (app/version charsets).

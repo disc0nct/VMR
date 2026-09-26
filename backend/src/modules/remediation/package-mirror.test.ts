@@ -1,18 +1,35 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import request from 'supertest';
 import jwt from 'jsonwebtoken';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import crypto from 'node:crypto';
 import { app } from '../../main.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
+import { AGENT_MIRROR_TEST_ROOT_ENV, packagesDir } from '../../lib/agent-mirror.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 const op = () => `Bearer ${jwt.sign({ sub: 'test-operator', email: 'operator@test.local', role: 'Operator', tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' })}`;
 const uid = () => Math.random().toString(36).slice(2, 8);
-const fs = require('node:fs');
-const path = require('node:path');
-const crypto = require('node:crypto');
-const distDir = path.resolve(path.dirname(require('node:url').fileURLToPath(import.meta.url)), '../../../..', 'agent', 'dist');
-const packagesDir = path.join(distDir, 'packages');
-const metaPath = path.join(packagesDir, 'packages-meta.json');
+
+// The staged app is a FIXTURE in a per-run mirror, not a file written into the
+// operator's agent/dist/packages (where it was one file's staged package
+// becoming another file's input). The stamping under test reads the same
+// resolver the serve path does, so the contract is unchanged.
+let mirrorRoot = '';
+const previousSeam = process.env[AGENT_MIRROR_TEST_ROOT_ENV];
+beforeAll(() => {
+  mirrorRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'vmr-remediation-mirror-'));
+  process.env[AGENT_MIRROR_TEST_ROOT_ENV] = mirrorRoot;
+});
+afterAll(() => {
+  if (previousSeam === undefined) delete process.env[AGENT_MIRROR_TEST_ROOT_ENV];
+  else process.env[AGENT_MIRROR_TEST_ROOT_ENV] = previousSeam;
+  try { fs.rmSync(mirrorRoot, { recursive: true, force: true }); } catch { /* temp will do */ }
+});
+
+function metaPath() { return path.join(packagesDir(), 'packages-meta.json'); }
 
 async function ensureDevice(tag: string) {
   let tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
@@ -40,11 +57,11 @@ async function cleanupTasks(ids: string[], deviceId?: string) {
 describe('pkg_update mirrored-package stamping', () => {
   it('stamps msiUrl + msiSha256 for a staged app', { timeout: 60000 }, async () => {
     if (!(await isDbAvailable())) return;
-    fs.mkdirSync(packagesDir, { recursive: true });
-    const realMeta = fs.existsSync(metaPath) ? fs.readFileSync(metaPath, 'utf8') : null;
+    fs.mkdirSync(packagesDir(), { recursive: true });
+    const realMeta = fs.existsSync(metaPath()) ? fs.readFileSync(metaPath(), 'utf8') : null;
     const bytes = 'R8-MIRROR-MSI';
-    fs.writeFileSync(path.join(packagesDir, 'r8mirrorpkg-1.0.msi'), bytes);
-    fs.writeFileSync(metaPath, JSON.stringify({ apps: { r8mirrorpkg: { version: '1.0', file: 'r8mirrorpkg-1.0.msi' } } }));
+    fs.writeFileSync(path.join(packagesDir(), 'r8mirrorpkg-1.0.msi'), bytes);
+    fs.writeFileSync(metaPath(), JSON.stringify({ apps: { r8mirrorpkg: { version: '1.0', file: 'r8mirrorpkg-1.0.msi' } } }));
     const deviceId = await ensureDevice('stamp');
     const ids: string[] = [];
     try {
@@ -58,9 +75,9 @@ describe('pkg_update mirrored-package stamping', () => {
       expect(params.msiSha256).toBe(crypto.createHash('sha256').update(bytes).digest('hex'));
     } finally {
       await cleanupTasks(ids, deviceId);
-      fs.rmSync(path.join(packagesDir, 'r8mirrorpkg-1.0.msi'), { force: true });
-      if (realMeta !== null) fs.writeFileSync(metaPath, realMeta);
-      else fs.rmSync(metaPath, { force: true });
+      fs.rmSync(path.join(packagesDir(), 'r8mirrorpkg-1.0.msi'), { force: true });
+      if (realMeta !== null) fs.writeFileSync(metaPath(), realMeta);
+      else fs.rmSync(metaPath(), { force: true });
     }
   });
 
