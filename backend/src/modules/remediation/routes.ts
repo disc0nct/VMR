@@ -2540,26 +2540,36 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
         audit('remediation.awx_dry_run_failed', task.id, { error: String(e).slice(0, 200) });
         return res.status(DRY_RUN_UNAVAILABLE_STATUS).json(dryRunUnavailableResponse());
       }
-      // fallback to agent push if AWX launch throws (Task 6 Phase A: NATS-first, local fallback)
+      // fallback to agent push if AWX launch throws (P2 Task 22: local-first bus)
+      let fallbackDelivery: { delivered: boolean; outcome: string } | null = null;
       try {
         const { publishCommand } = await import('../../worker/command-bus.js');
-        await publishCommand(task.deviceId, [commandWireItem(issuedEnvelope!)]);
+        const published = await publishCommand(task.deviceId, [commandWireItem(issuedEnvelope!)]);
+        fallbackDelivery = { delivered: published.delivered, outcome: published.outcome };
       } catch {}
-      return res.json({ task: updated, dispatched: true, orchestrator: 'agent-fallback', window: win, precheck: { ...pre.checks, source: precheckSource, unverified: precheckSource === 'unverified-default' }, awxError: String(e).slice(0, 200) });
+      return res.json({ task: updated, dispatched: true, orchestrator: 'agent-fallback', window: win, precheck: { ...pre.checks, source: precheckSource, unverified: precheckSource === 'unverified-default' }, awxError: String(e).slice(0, 200), ...(fallbackDelivery ? { commandDelivery: fallbackDelivery } : {}) });
     }
   }
 
   // Agent path (default): realtime push if the agent is long-polling
-  // (Task 6 Phase A: NATS-first via publishCommand, local fallback byte-identical)
+  // (P2 Task 22: local-first bus; `delivered` is the long-poll hand-off)
+  //
+  // The delivery verdict is reported in the body instead of being discarded.
+  // The task row is already durably `dispatched`, so `delivered:false` means
+  // the command is QUEUED and collectCommands re-delivers it on the agent's
+  // next heartbeat - a normal state, but one the console previously had no way
+  // to see, so `dispatched:true` read as "the agent has it".
+  let commandDelivery: { delivered: boolean; outcome: string } | null = null;
   try {
     const { publishCommand } = await import('../../worker/command-bus.js');
-    await publishCommand(task.deviceId, [commandWireItem(issuedEnvelope)]);
+    const published = await publishCommand(task.deviceId, [commandWireItem(issuedEnvelope)]);
+    commandDelivery = { delivered: published.delivered, outcome: published.outcome };
   } catch {}
   res.json(agentDispatchResponse({
     task: updated,
     signedDryRun,
     orchestrator: 'agent',
-    extra: { window: win, precheck: { ...pre.checks, source: precheckSource, unverified: precheckSource === 'unverified-default' } },
+    extra: { window: win, precheck: { ...pre.checks, source: precheckSource, unverified: precheckSource === 'unverified-default' }, ...(commandDelivery ? { commandDelivery } : {}) },
   }));
 }
 
@@ -3167,21 +3177,24 @@ remediationRouter.post('/:id/rollback', asyncHandler(async (req, res) => {
     // Cap the fallback store (oldest dropped) — bounded memory during DB outage
     capArray((remediationRouter as any).memoryTasks);
   }
-  // Push rollback command to agent (real-time; Task 6 Phase A bus)
+  // Push rollback command to agent (real-time; P2 Task 22 local-first bus)
+  let rollbackDelivery: { delivered: boolean; outcome: string } | null = null;
   try {
     const { publishCommand } = await import('../../worker/command-bus.js');
     if (rollbackEnvelope) {
-      await publishCommand(task.deviceId, [commandWireItem(rollbackEnvelope)]);
+      const published = await publishCommand(task.deviceId, [commandWireItem(rollbackEnvelope)]);
+      rollbackDelivery = { delivered: published.delivered, outcome: published.outcome };
     } else {
       // Memory-fallback rows have no store: sign here so the agent still gets a
       // canonical envelope instead of the legacy short-hash shape.
       rollbackEnvelope = await issueTaskCommand({ task: rollbackTask, params: newParams, action: String(inverse.action), persistence: 'delivery', dryRun: inverseDryRun });
-      await publishCommand(task.deviceId, [commandWireItem(rollbackEnvelope)]);
+      const published = await publishCommand(task.deviceId, [commandWireItem(rollbackEnvelope)]);
+      rollbackDelivery = { delivered: published.delivered, outcome: published.outcome };
     }
   } catch {}
-  audit('remediation.rollback_dispatched', rollbackTask.id, { from: task.id, command: inverse.command });
+  audit('remediation.rollback_dispatched', rollbackTask.id, { from: task.id, command: inverse.command, delivery: rollbackDelivery ? rollbackDelivery.outcome : 'publish-failed' });
   dispatch('remediation.rollback_dispatched', { task: rollbackTask, from: task.id });
-  res.json({ task: updated, rollbackTask, inverse });
+  res.json({ task: updated, rollbackTask, inverse, ...(rollbackDelivery ? { commandDelivery: rollbackDelivery } : {}) });
 }));
 
 // F3 task-level retry: a terminal `failed` task with a retryable outcome

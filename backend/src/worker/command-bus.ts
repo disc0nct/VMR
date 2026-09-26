@@ -1,31 +1,59 @@
 /**
- * Task 6 Phase A — command bus: NATS-first, Redis/in-process fallback.
+ * Command bus: LOCAL-FIRST delivery with an additive NATS fan-out.
  *
- * Plan Step 1 contract:
- *   publishCommand(deviceId, cmd):
- *     NATS_URL set → natsPublish(`commands.${deviceId}`, cmd)
- *     else existing pushCommands path, byte-identical.
+ * P2 Task 22 replaced a NATS-first contract that could not distinguish "sent" from
+ * "delivered". The order here is not a preference, it is the safety property:
+ * the agent long-polls `heartbeat?wait=25000` against THIS process, so
+ * `pushCommands` is the delivery and the broker is only a second hop that lets
+ * ANOTHER instance's waiter wake. Publishing first meant a down broker silently
+ * skipped the local push while the caller was told `delivered:true`.
  *
- * Fallback parity: the local path normalizes to the SAME command array the
- * direct pushCommands call sites passed before (dispatchTaskCore, scan
- * trigger, rollback), so agent long-poll delivery is unchanged when NATS is
- * off (the default). NATS configured-but-unreachable also degrades here —
- * delivery is never lost to a broker outage, only to the pre-existing
- * no-waiter case (pushCommands returns false, as before).
+ * Local parity: the local path normalizes to the SAME command array the direct
+ * pushCommands call sites passed before (dispatchTaskCore, scan trigger,
+ * rollback), so agent long-poll delivery is unchanged when NATS is off - the
+ * default. `delivered` keeps the exact meaning pushCommands has always had: a
+ * local long-poll waiter was handed the command. When nothing is waiting, the
+ * command stays queued in the DB and `collectCommands` re-delivers it on the
+ * agent's next heartbeat, which is why `delivered:false` is a queue state and
+ * not a loss.
  *
  * Bootstrap: main.ts imports this module for its side effect (mirroring the
- * other worker/* self-schedulers) and calls ensureCommandBus() — a no-op
+ * other worker/* self-schedulers) and calls ensureCommandBus() - a no-op
  * false unless NATS is actually reachable.
  */
-import { natsPublish, natsSubscribeCommands, isNatsEnabled } from '../lib/nats.js';
+import { natsPublish, natsSubscribeCommands, isNatsEnabled, natsFanInSubscribed, natsFanInDrops, resubscribeDelayMs } from '../lib/nats.js';
 import { verifyCommandEnvelope } from '../lib/command-envelope.js';
 import { serverPublicKeyB64 } from '../lib/pki.js';
 
 export type CommandDelivery = 'nats' | 'local';
 
+/**
+ * How the command left this process, stated as the thing that actually happened.
+ *
+ * `delivered` is deliberately NOT implied by the transport. A long-poll resolve
+ * is a hand-off, and a hand-off is the only evidence this module can ever have:
+ * there is no device acknowledgement on this path, so anything that reported a
+ * delivery without one was reporting a transport's opinion.
+ */
+export type CommandOutcome =
+  /** A local long-poll waiter took the command. */
+  | 'local-delivered'
+  /** No local waiter; the command stays queued and the next heartbeat collects it. */
+  | 'local-queued'
+  /** NATS could not carry it (off, down, or unconfirmed) and no local waiter took it. */
+  | 'nats-unavailable-local-queued'
+  /** NATS acked the publish and a local waiter took it. */
+  | 'nats-acked-local-delivered';
+
 export interface PublishResult {
+  /** Which transport carried it. `nats` requires a broker round trip, not a buffer write. */
   via: CommandDelivery;
   delivered: boolean;
+  outcome: CommandOutcome;
+  /** True only when this process holds a live `commands.*` fan-in subscription. */
+  fanInSubscribed: boolean;
+  /** Fan-in drops observed by this process (a broker restart leaves the bus blind without a resubscribe). */
+  fanInDrops: number;
 }
 
 function asCommandArray(cmd: unknown): any[] {
@@ -54,23 +82,51 @@ function assertSignedEnvelope(command: any): void {
 
 /**
  * Publish one command (or command array) for a device.
- * NATS-first when NATS_URL is set and the broker accepts the publish;
- * otherwise the existing realtime path, byte-identical. Never throws —
- * transport absence is reported via `via`/`delivered`, not exceptions.
+ *
+ * THE LOCAL PUSH IS MANDATORY AND FIRST. It is the only path a device actually
+ * consumes: the agent long-polls `heartbeat?wait=25000` on THIS process, and
+ * `pushCommands` is what resolves that waiter. The broker fan-out is additive
+ * (it serves OTHER instances' waiters); it is not a substitute.
+ *
+ * Measured defect this replaces (P2 Task 22): the old body returned
+ * `{via:'nats', delivered:true}` as soon as `natsPublish` resolved truthy, and
+ * `natsPublish` resolved true whenever `nc.publish()` did not throw - a pure
+ * buffer write. So with NATS_URL set the local push was SKIPPED entirely, the
+ * device was never woken, and the result still said `delivered:true`. Worse,
+ * `scan/routes.ts` gates `status:'running'` and a `scan.delivered` audit on that
+ * flag, and `collectCommands` suppresses re-delivery of a `running` scan for 30
+ * minutes - so the platform durably recorded a delivery that never happened and
+ * suppressed the recovery path that would have actually run the scan.
+ *
+ * Never throws. Transport absence is reported via `via`/`delivered`/`outcome`.
  */
 export async function publishCommand(deviceId: string, cmd: unknown): Promise<PublishResult> {
-  asCommandArray(cmd).forEach(assertSignedEnvelope);
-  if (isNatsEnabled()) {
-    try {
-      const ok = await natsPublish(deviceId, asCommandArray(cmd));
-      if (ok) return { via: 'nats', delivered: true };
-    } catch {
-      // Fall through to the local path below (broker flaked mid-publish).
-    }
-  }
+  const commands = asCommandArray(cmd);
+  commands.forEach(assertSignedEnvelope);
   const { pushCommands } = await import('../lib/realtime.js');
-  const delivered = pushCommands(deviceId, asCommandArray(cmd));
-  return { via: 'local', delivered };
+  // Unconditional, before any transport work: the local waiter is the device.
+  const delivered = pushCommands(deviceId, commands);
+  const fanIn = natsFanInSubscribed();
+  const base = { delivered, fanInSubscribed: fanIn, fanInDrops: natsFanInDrops() };
+  if (!isNatsEnabled()) {
+    return { ...base, via: 'local', outcome: delivered ? 'local-delivered' : 'local-queued' };
+  }
+  // Additive fan-out for other instances. Its verdict can never set `delivered`:
+  // a broker ack is a broker ack, not a device hand-off.
+  let acked = false;
+  try {
+    acked = await natsPublish(deviceId, commands);
+  } catch {
+    acked = false;
+  }
+  if (delivered) {
+    return { ...base, via: acked ? 'nats' : 'local', outcome: acked ? 'nats-acked-local-delivered' : 'local-delivered' };
+  }
+  return {
+    ...base,
+    via: 'local',
+    outcome: acked ? 'local-queued' : 'nats-unavailable-local-queued',
+  };
 }
 
 /**
@@ -78,9 +134,13 @@ export async function publishCommand(deviceId: string, cmd: unknown): Promise<Pu
  * fleets deliver broker-queued commands to local long-poll waiters.
  * Resolves true when subscribed, false when NATS is off/unreachable.
  * Never throws; never blocks startup (fire-and-forget from main.ts).
+ *
+ * Idempotent: a live subscription is left alone, so the resubscribe loop below
+ * can call this after a drop without stacking duplicate subscriptions.
  */
 export async function ensureCommandBus(): Promise<boolean> {
   if (!isNatsEnabled()) return false;
+  if (natsFanInSubscribed()) return true;
   try {
     const { deliverExternal } = await import('../lib/realtime.js');
     return await natsSubscribeCommands((deviceId, commands) => {
@@ -91,6 +151,35 @@ export async function ensureCommandBus(): Promise<boolean> {
   }
 }
 
+/**
+ * Re-arm the fan-in subscription with BOUNDED backoff.
+ *
+ * The old fan-in ended silently when the broker went away and nothing re-armed
+ * it, so one broker restart left the process permanently blind while publishes
+ * kept reporting success. The delay grows 1s, 2s, 4s ... to a 60s ceiling so a
+ * broker that is down is polled without a hot loop, and the timer is unref'd so
+ * a pending resubscribe never holds the process open.
+ */
+export function startCommandBusResubscribe(): void {
+  if (process.env.NODE_ENV === 'test' && !process.env.VITEST_BUS_RESUBSCRIBE) return;
+  let attempt = 0;
+  const tick = () => {
+    attempt += 1;
+    void ensureCommandBus()
+      .then((ok) => {
+        if (ok || !isNatsEnabled()) return;
+        const t = setTimeout(tick, resubscribeDelayMs(attempt));
+        (t as any)?.unref?.();
+      })
+      .catch(() => {
+        const t = setTimeout(tick, resubscribeDelayMs(attempt));
+        (t as any)?.unref?.();
+      });
+  };
+  const t = setTimeout(tick, resubscribeDelayMs(attempt));
+  (t as any)?.unref?.();
+}
+
 // Self-schedule on import (worker pattern): best-effort bootstrap only.
 // No NATS → resolves false immediately; failures never reach the event loop.
 // P2: skipped under NODE_ENV=test like the other 11 workers — otherwise
@@ -98,4 +187,8 @@ export async function ensureCommandBus(): Promise<boolean> {
 // probe (latched), masking genuine failures in logs.
 if (process.env.NODE_ENV !== 'test') {
   void ensureCommandBus().catch(() => {});
+  // Keep the fan-in armed across a broker restart (P2 Task 22). Started
+  // unconditionally rather than only after a successful first subscribe, so an
+  // instance that booted while the broker was down still converges.
+  startCommandBusResubscribe();
 }
