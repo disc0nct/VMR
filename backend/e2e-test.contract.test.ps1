@@ -97,7 +97,15 @@ function Remove-Scratch {
   foreach ($strayPid in @(Get-StrayStub)) {
     try { Stop-Process -Id $strayPid -Force -ErrorAction SilentlyContinue } catch {}
   }
-  for ($i = 0; $i -lt 20; $i++) { if (@(Get-StrayStub).Count -eq 0) { break }; Start-Sleep -Milliseconds 250 }
+  # Wait for the port to ACTUALLY come free, on a DEADLINE over that postcondition
+  # rather than a fixed number of iterations. Get-StrayStub is a full TCP-table
+  # enumeration: measured at ~15 ms quiet and 2 300 ms with five test lanes
+  # running, so `20 x 250 ms` was not a 5 s wait at all - it was 47 s loaded and
+  # 0.3 s quiet, a budget that changed with the machine. Measured release after a
+  # kill on this box is 640-1140 ms (30 cycles), so 15 s is a >13x margin and the
+  # postcondition is still what is being waited for.
+  $releaseDeadline = (Get-Date).AddSeconds(15)
+  while ((Get-Date) -lt $releaseDeadline -and @(Get-StrayStub).Count -gt 0) { Start-Sleep -Milliseconds 250 }
   if ($script:Link -and (Test-Path -LiteralPath $script:Link)) {
     # Non-recursive delete of a reparse point removes the LINK, not its target.
     try { [System.IO.Directory]::Delete($script:Link, $false) } catch { Remove-Item -LiteralPath $script:Link -Force -ErrorAction SilentlyContinue }
@@ -208,6 +216,7 @@ const SIG = "ed25519:" + "b".repeat(32);
 const TASK_ID = "task-stub-0001";
 const SCAN_ID = "scan-stub-0001";
 const state = { mfaEnabled: false, deviceId: null, userCreated: false };
+let quiesceReads = 0;
 const hangSet = new Set(ctl.hangPaths || []);
 const failSet = new Set(ctl.failPaths || []);
 
@@ -277,6 +286,19 @@ const server = http.createServer((req, res) => {
 
 function route(res, req, p, u, raw) {
   if (p === "/health") return sendJson(res, 200, { status: "ok", service: "e2e-contract-stub" });
+  // Counted injection: make the FIRST N quiesce reads fail, then behave. The
+  // cleanup quiesce poll is the only caller that asks for limit=1, so this
+  // reaches that poll and nothing in the declared flow. It exists to pin the
+  // difference between "the read failed" and "the drain is still running" - two
+  // things the old poll could not tell apart, and telling them apart wrongly is
+  // what made a busy machine cost this run minutes.
+  if (ctl.quiesceFailFirst && /\/findings$/.test(p) && /limit=1/.test(u.search || "")) {
+    quiesceReads++;
+    if (quiesceReads <= ctl.quiesceFailFirst) {
+      log({ event: "quiesce-injected-failure", n: quiesceReads });
+      return sendJson(res, 500, { error: "stub injected quiesce read failure " + quiesceReads });
+    }
+  }
   let body = {};
   try { body = raw ? JSON.parse(raw) : {}; } catch (e) { body = {}; }
   const auth = String(req.headers.authorization || "");
@@ -511,6 +533,45 @@ function Invoke-E2E($Root, [string[]]$Arguments, [switch]$ArmGate) {
   }
 }
 
+<#
+  A failed exit-code assertion has to CARRY THE RUN'S OWN EVIDENCE.
+
+  The smoke prints why it went red - every "FAIL step ... errored", the
+  "E2E FAILURES" list, "E2E NOT RUN", the abort reason and the machine-readable
+  E2E_EXIT_STATUS line - and all of it is on the captured output. Asserting the
+  code on its own threw that away. A red run reported exactly
+  "Expected 0, but got 1." and nothing else, which is a report with no diagnosis
+  in it: the next person has to re-run the whole 18-test suite by hand to find
+  out which of the 16 steps failed and why. That is precisely the situation this
+  suite exists to prevent, reproduced in its own harness.
+
+  So the value under test is "<actual code> expected <code> plus the run's own
+  report", and it is compared against the SAME report built for the expected
+  code. The evidence is therefore identical on both sides and CANCELS OUT of the
+  comparison - only the two codes can make the two values differ - while being
+  present in the Pester message, where it is worth something. This is not a
+  weakened check: swap the codes and the assertion fails exactly as before.
+
+  It is also plain Pester 3.4-compatible string comparison - no `Should -Be`, no
+  `-Because` - because the Windows image ships 3.4 and the suite must run there.
+#>
+function Get-ExitCodeWithEvidence($Actual, $Expected, $Result, [int]$Tail = 25) {
+  $evidence = ''
+  if ($null -ne $Result) {
+    $lines = @($Result.Out -split "`r?`n" | Where-Object { $_.Trim() -ne '' })
+    # The verdict block is at the very END of the output, so the tail always has
+    # the RESULT/DETAIL/ABORTED/FAILURES/NOT RUN/EXIT_STATUS lines. The FAIL lines
+    # themselves are printed as they happen, so they sit earlier and never reappear
+    # in the tail - they are pulled out separately.
+    $marks = @($lines | Where-Object { $_ -match '^(FAIL |E2E ABORT|E2E ERROR|E2E INJECTED)' })
+    $body = @(($marks + @($lines | Select-Object -Last $Tail)) | Select-Object -Unique)
+    $evidence = ($body -join [Environment]::NewLine)
+    if ($evidence.Length -gt 4000) { $evidence = $evidence.Substring($evidence.Length - 4000) }
+  }
+  return ('exit=' + $Actual + ' expected exit=' + $Expected + [Environment]::NewLine +
+          '--- what the run reported ---' + [Environment]::NewLine + $evidence)
+}
+
 # The script's own machine-readable verdict. A release job reads this line, so
 # the contract is about what it says, not about how the source is worded.
 function Get-E2EStatus($Out) {
@@ -527,6 +588,28 @@ function Get-ResultLine($Out) {
   $m = [regex]::Match($Out, '=== E2E RESULT: (\d+) passed, (\d+) failed ===')
   if (-not $m.Success) { return $null }
   return [pscustomobject]@{ Pass = [int]$m.Groups[1].Value; Fail = [int]$m.Groups[2].Value }
+}
+
+<#
+  The run's own machine-readable CLEANUP line: what the cleanup cost, and whether
+  it proved the quiesce precondition before deleting the device.
+
+  This is the fact the old cleanup could not state. It decided "who owns port
+  3001?" by running a full TCP-table query once per node process on the machine -
+  measured at 4 113 ms per query with five test lanes running against ~15 ms
+  quiet, 197.7 s for the sweep against 0.1 s - so the cleanup's cost was a
+  function of the box, and nothing in the report said so. And when the quiesce
+  poll ran out of iterations it deleted the device anyway and reported success,
+  having proved nothing at all. Both are now numbers in the run's own output.
+#>
+function Get-E2ECleanup($Out) {
+  $m = [regex]::Match($Out, 'E2E_CLEANUP: (.+)')
+  if (-not $m.Success) { return $null }
+  $fields = @{}
+  foreach ($kv in ($m.Groups[1].Value -split '\s+')) {
+    if ($kv -match '^(\w+)=(\S+)$') { $fields[$Matches[1]] = $Matches[2] }
+  }
+  return $fields
 }
 
 function Invoke-FakeRebuild($Root, [switch]$BuildOnly, [switch]$Broken) {
@@ -716,8 +799,10 @@ Describe 'the gate owns exactly one backend process' {
       $r = Invoke-E2E $root @() -ArmGate
       $status = Get-E2EStatus $r.Out
       $status | Should Not BeNullOrEmpty
-      # A green run is the ONLY thing that may report success.
-      $r.Code | Should Be 0
+      # A green run is the ONLY thing that may report success. The expected value
+      # carries the run's own reporting, so a red run says WHICH step failed
+      # instead of only "Expected 0, but got 1."
+      (Get-ExitCodeWithEvidence $r.Code 0 $r) | Should Be (Get-ExitCodeWithEvidence 0 0 $r)
       $status.exit | Should Be '0'
       $status.fail | Should Be '0'
       $status.errors | Should Be '0'
@@ -759,7 +844,7 @@ Describe 'the gate owns exactly one backend process' {
       $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 3001)
       $listener.Start()
       $r = Invoke-E2E $root @() -ArmGate
-      $r.Code | Should Be 2
+      (Get-ExitCodeWithEvidence $r.Code 2 $r) | Should Be (Get-ExitCodeWithEvidence 2 2 $r)
       $r.Out | Should Match 'already owned by another process'
       $r.Out | Should Match 'E2E ABORT'
       # The old flow started a second process here and then tested the first.
@@ -791,7 +876,7 @@ Describe 'the gate owns exactly one backend process' {
       $root = New-FakeRoot 'drift'
       Set-StubControl $root @{ driftExit = $true; missingMigration = '20260925020000_enrollment_claim' }
       $r = Invoke-E2E $root @() -ArmGate
-      $r.Code | Should Be 2
+      (Get-ExitCodeWithEvidence $r.Code 2 $r) | Should Be (Get-ExitCodeWithEvidence 2 2 $r)
       $r.Out | Should Match 'not at the current migration'
       $r.Out | Should Match '20260925020000_enrollment_claim'
       # The operator guidance the smoke adds around the gate's own report. (That
@@ -819,7 +904,7 @@ Describe 'the test-only injection switches cannot be used to fake a green run' {
       $root = New-FakeRoot 'gate-refused'
       $r = Invoke-E2E $root @('-InjectFailure', 'scan')
       $r.Code | Should Not Be 0
-      $r.Code | Should Be 2
+      (Get-ExitCodeWithEvidence $r.Code 2 $r) | Should Be (Get-ExitCodeWithEvidence 2 2 $r)
       $r.Out | Should Match 'are test-only'
       $r.Out | Should Match 'never make one pass'
       (Get-BootCount $root) | Should Be 0
@@ -834,7 +919,7 @@ Describe 'the test-only injection switches cannot be used to fake a green run' {
     try {
       $root = New-FakeRoot 'gate-unknown-step'
       $r = Invoke-E2E $root @('-InjectFailure', 'not-a-step') -ArmGate
-      $r.Code | Should Be 2
+      (Get-ExitCodeWithEvidence $r.Code 2 $r) | Should Be (Get-ExitCodeWithEvidence 2 2 $r)
       $r.Out | Should Match 'is not a declared step'
       (Get-BootCount $root) | Should Be 0
     } finally { Remove-Scratch }
@@ -905,7 +990,7 @@ Describe 'the suite exercises the shipped script and touches nothing real' {
       $logsBefore = Test-Path -LiteralPath $liveLogs
 
       $r = Invoke-E2E $root @() -ArmGate
-      $r.Code | Should Be 0
+      (Get-ExitCodeWithEvidence $r.Code 0 $r) | Should Be (Get-ExitCodeWithEvidence 0 0 $r)
       (Get-E2EStatus $r.Out).exit | Should Be '0'
 
       $prismaAfter = Get-FileHash -LiteralPath (Join-Path $livePrisma 'dev.db') -Algorithm SHA256 -ErrorAction SilentlyContinue
@@ -920,6 +1005,79 @@ Describe 'the suite exercises the shipped script and touches nothing real' {
       (Test-Path -LiteralPath (Join-Path $RepoRoot 'backend\drift-probe.txt')) | Should Be $false
       (Test-Path -LiteralPath (Join-Path $RepoRoot 'drift-probe.txt')) | Should Be $false
       (Test-Path -LiteralPath (Join-Path $RepoRoot 'backend\stub-ledger.jsonl')) | Should Be $false
+    } finally { Remove-Scratch }
+  }
+}
+
+Describe 'the cleanup asks for facts instead of guessing at them' {
+  It 'stops the backend without probing every node process on the machine' {
+    New-Scratch | Out-Null
+    $decoys = @()
+    try {
+      $root = New-FakeRoot 'port-sweep-cost'
+      # Real node processes that hold NO port: exactly the population the old
+      # cleanup walked, one full TCP-table query each, to find the one process
+      # that mattered. On a quiet box that is invisible; with five test lanes
+      # running, each query measured 4 113 ms, so the sweep was 197.7 s of a run
+      # whose real work is 110 s. The dependence is on the MACHINE, and it is
+      # now a number the run reports about itself.
+      $decoyScript = Join-Path $script:Scratch 'decoy.js'
+      Write-AsciiFile $decoyScript "setTimeout(function () {}, 900000);`r`n" | Out-Null
+      for ($i = 0; $i -lt 24; $i++) {
+        $decoys += Start-Process -FilePath 'node' -ArgumentList $decoyScript -WindowStyle Hidden -PassThru
+      }
+      # The decoys are really there, or the assertion below proves nothing.
+      @(Get-Process -Id $decoys.Id -ErrorAction SilentlyContinue).Count | Should Be 24
+
+      $r = Invoke-E2E $root @() -ArmGate
+      (Get-ExitCodeWithEvidence $r.Code 0 $r) | Should Be (Get-ExitCodeWithEvidence 0 0 $r)
+
+      $cleanup = Get-E2ECleanup $r.Out
+      $cleanup | Should Not BeNullOrEmpty
+      # Measured on this box with the 24 decoys running: portQueries=3 (the
+      # backstop, the release wait, and its final check) against 43+ for a sweep
+      # that probes per node process. The bound is 6 rather than 3 so a legitimate
+      # extra port check does not break this, while 24 decoys still cannot hide.
+      [int]$cleanup.portQueries | Should BeLessThan 6
+      # ... and the cleanup still reported on the precondition it had to establish.
+      [int]$cleanup.quiesceReads | Should Be 3
+      $cleanup.quiesceConverged | Should Be 'True'
+      # Single ownership still proved: the port is free and this run's stub is gone.
+      (Get-BootCount $root) | Should Be 1
+      (Get-StrayStub).Count | Should Be 0
+      # The decoys were never this run's business, and none of them was touched.
+      @(Get-Process -Id $decoys.Id -ErrorAction SilentlyContinue).Count | Should Be 24
+    } finally {
+      foreach ($d in $decoys) { try { Stop-Process -Id $d.Id -Force -ErrorAction SilentlyContinue } catch {} }
+      Remove-Scratch
+    }
+  }
+
+  It 'does not mistake a failed quiesce read for a drain that is still running' {
+    New-Scratch | Out-Null
+    try {
+      $root = New-FakeRoot 'quiesce-read-failure'
+      # The quiesce poll is the only caller that asks for limit=1, so this fails
+      # the first two polls of the cleanup and nothing in the declared flow.
+      # A transient read failure is what a busy machine produces, and the old
+      # poll counted it as "not stable yet": it reset the two-strikes counter, so
+      # one bad moment restarted convergence, at 10s of timeout plus 30s of sleep
+      # apiece, twelve times over, before deleting the device regardless.
+      Set-StubControl $root @{ quiesceFailFirst = 2 }
+      $r = Invoke-E2E $root @() -ArmGate
+      (Get-ExitCodeWithEvidence $r.Code 0 $r) | Should Be (Get-ExitCodeWithEvidence 0 0 $r)
+
+      $cleanup = Get-E2ECleanup $r.Out
+      $cleanup | Should Not BeNullOrEmpty
+      [int]$cleanup.quiesceFailedReads | Should Be 2
+      # THREE successful observations, not five. A read that failed is not a
+      # sample of the findings total: it can neither advance convergence nor
+      # reset it. Counting it either way is the defect.
+      [int]$cleanup.quiesceReads | Should Be 3
+      $cleanup.quiesceConverged | Should Be 'True'
+      # The device really was deleted, and the drain really was waited out.
+      (Get-CallCount $root 'DELETE' '/devices/dev-stub-0001$') | Should Be 1
+      $r.Out | Should Match '16 E2E device cleaned up'
     } finally { Remove-Scratch }
   }
 }
