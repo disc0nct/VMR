@@ -13,10 +13,18 @@
  *   - a Viewer is offered no audit-request control (it used to be handed an
  *     enabled button and a 403);
  *   - a double click issues ONE task, not two (each call minted a fresh
- *     Idempotency-Key and the server does not dedupe).
+ *     Idempotency-Key and the server does not dedupe);
+ *   - FE-C006: the status tab strip has a horizontal-scroll region, so the
+ *     last statuses are reachable on a narrow window instead of being clipped
+ *     off the card;
+ *   - FE-C010: no tooltip trigger wraps a real control, and no extra focusable
+ *     wrapper is added around one.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createHookHost, findNode, installDomStub, nodeText, treeHasText } from "../../../lib/hook-host";
+import Link from "next/link";
+import { Tooltip, Tabs } from "@heroui/react";
+import { createHookHost, findNode, installDomStub, nodeText, treeHasText, walk } from "../../../lib/hook-host";
+import { Button } from "../../../components/ui";
 
 const nav = vi.hoisted(() => ({ id: "dev-1" }));
 vi.mock("next/navigation", () => ({
@@ -372,5 +380,168 @@ describe("FE-031 — Remediate / Snapshot / Reboot are single-flight", () => {
     expect(remediateMock.submit).toHaveBeenCalledTimes(1);
     gate[0]();
     await pump(host);
+  });
+});
+
+/* ────────────────────────────────────────────────────────────────────────
+ * Structure, not behaviour: the two composition contracts the browser audit
+ * (FE-C006, FE-C010) found on this page. Both are read off the page's REAL
+ * element tree, so a regression cannot hide behind a matching string.
+ * ──────────────────────────────────────────────────────────────────────── */
+
+/** ancestor chain, inclusive of `from`'s own parent upward. */
+function parentsOf(tree: unknown, from: any): any[] {
+  const parents = new Map<any, any>();
+  walk(tree, (el, parent) => { parents.set(el, parent); return undefined; });
+  const out: any[] = [];
+  for (let cur = parents.get(from) ?? null; cur; cur = parents.get(cur) ?? null) out.push(cur);
+  return out;
+}
+
+/**
+ * An element that takes keyboard focus on its own.
+ *
+ * `Tooltip.Trigger` counts because HeroUI ADDS `role="button"` + a tabIndex to
+ * it at render time (@heroui/react tooltip.js) - the page never writes those
+ * props, so a props-only scan would miss it and pass for the wrong reason.
+ * `role="button"`/`role="link"` are listed for the same reason: they can be
+ * authored directly.
+ */
+const isFocusable = (el: any): boolean =>
+  el.type === Tooltip.Trigger
+  || typeof el.props.tabIndex === "number"
+  || el.props.role === "button"
+  || el.props.role === "link";
+
+/** A real control: the things an operator activates. */
+const isControl = (el: any): boolean => el.type === Button || el.type === Link;
+
+describe("FE-C006 — the status tab strip is reachable on a narrow window", () => {
+  it("every status tab sits inside a horizontally scrollable region", async () => {
+    const host = mount();
+    await pump(host);
+
+    const list = findNode(host.tree(), (e) => e.type === Tabs.List && e.props["aria-label"] === "Status");
+    expect(list, "device page: no Status tab list").toBeTruthy();
+
+    const tabs: any[] = [];
+    walk(list, (el) => { if (el.type === Tabs.Tab) tabs.push(el); return undefined; });
+    expect(tabs.length, "the status strip rendered no tabs at all").toBeGreaterThan(0);
+
+    // A `whitespace-nowrap` tab cannot shrink, so a strip with no overflow
+    // region silently pushes its tail (Failed) off the card. The scroll
+    // container has to be an ANCESTOR of the list, not a sibling.
+    const scrollable = parentsOf(host.tree(), list)
+      .some((a) => typeof a.props.className === "string" && /\boverflow-x-(auto|scroll)\b/.test(a.props.className));
+    expect(scrollable, "the status tab strip has no horizontal-scroll region").toBe(true);
+  });
+
+  it("the scroll region is on the filter column, so it can actually shrink", async () => {
+    const host = mount();
+    await pump(host);
+    const list = findNode(host.tree(), (e) => e.type === Tabs.List && e.props["aria-label"] === "Status");
+    const chain = parentsOf(host.tree(), list);
+    // A min-width:0/flex-1 ancestor is what lets the column give up space
+    // instead of pushing the whole filter bar off the card.
+    expect(chain.some((a) => typeof a.props.className === "string" && /min-w-0/.test(a.props.className))).toBe(true);
+  });
+});
+
+describe("FE-C010 — one focusable control per action, no nesting", () => {
+  // Row actions only render for findings the page actually received, and the
+  // read-only variants only render for a role without `approve` — so the
+  // composition has to be probed with BOTH, or the check passes vacuously.
+  const ROW = { id: "f1", status: "open", riskScore: 95, vulnerability: { cveId: "CVE-2026-0001" } };
+  const OS_EOL_ROW = { ...ROW, id: "f2", evidenceJson: { os: { fixedBuild: "*" } } };
+
+  async function mountRich(role: string, findings: any[] = [ROW, OS_EOL_ROW]): Promise<any> {
+    USER.current = { email: `${role.toLowerCase()}@vmr.local`, role };
+    api.mockImplementation(async (path: string) => {
+      const p = String(path);
+      if (p.startsWith("/remediations?")) return { tasks: [], total: 0 };
+      if (p.startsWith("/findings?")) return { findings, total: findings.length };
+      if (p.startsWith("/devices/dev-1/posture")) return null;
+      if (p.startsWith("/posture/devices/")) return { audits: [] };
+      if (p === "/devices/dev-1") return { id: "dev-1", hostname: "HOST-1", os: "Windows", osBuild: "10.0.19045" };
+      return {};
+    });
+    const host = mount();
+    await pump(host);
+    return host;
+  }
+
+  const nestingOffenders = (host: any, only: "tooltip" | "focusable"): { scanned: number; controls: number; offenders: string[] } => {
+    const offenders: string[] = [];
+    let scanned = 0;
+    let controls = 0;
+    walk(host.tree(), (el) => {
+      if (isControl(el)) controls++;
+      if (only === "tooltip" ? el.type !== Tooltip.Trigger : !isFocusable(el)) return undefined;
+      scanned++;
+      // HeroUI's Tooltip.Trigger renders role="button" + tabIndex itself, so a
+      // Button inside it is a button inside a button: duplicate role=button
+      // nodes, an ambiguous accessible name, and a doubled focus stop.
+      walk(el, (inner) => {
+        if (inner === el) return undefined;
+        if (isControl(inner)) {
+          offenders.push(`${nodeText(el).trim() || "<unnamed wrapper>"} > ${nodeText(inner).trim() || "<unnamed control>"}`);
+        }
+        return undefined;
+      });
+      return undefined;
+    });
+    return { scanned, controls, offenders };
+  };
+
+  it("a write role: no tooltip trigger wraps a row control", async () => {
+    const host = await mountRich("Operator");
+    const { scanned, controls, offenders } = nestingOffenders(host, "tooltip");
+    // Scanned-NOT-ZERO is part of the assertion: "no trigger wraps a button"
+    // is trivially true if the page stops rendering tooltip triggers at all.
+    expect(controls, "the page rendered no controls to check").toBeGreaterThan(0);
+    expect(scanned, "the page rendered no tooltip triggers to check").toBeGreaterThan(0);
+    expect(offenders).toEqual([]);
+  });
+
+  it("a read-only role: no tooltip trigger wraps the disabled control either", async () => {
+    // This is the branch that produced the extra focusable: HeroUI's trigger
+    // (role=button) + an <span tabIndex=0> + a <button> = three nested
+    // interactive/focusable nodes for ONE action.
+    const host = await mountRich("Viewer");
+    const { scanned, controls, offenders } = nestingOffenders(host, "tooltip");
+    expect(controls, "the read-only page rendered no controls to check").toBeGreaterThan(0);
+    expect(scanned, "the read-only page rendered no tooltip triggers to check").toBeGreaterThan(0);
+    expect(offenders).toEqual([]);
+  });
+
+  it("no focusable wrapper sits around another control", async () => {
+    for (const role of ["Operator", "Viewer"]) {
+      const host = await mountRich(role);
+      const { scanned, controls, offenders } = nestingOffenders(host, "focusable");
+      // Every focusable wrapper on this page must be the control itself, so a
+      // healthy page has ZERO of them; non-vacuity comes from asserting the
+      // page still renders controls AND at least one focusable node of its own
+      // (the stale-inventory trigger), not from a non-zero offender scan.
+      expect(controls, `role ${role}: no controls to check`).toBeGreaterThan(0);
+      expect(scanned, `role ${role}: nothing focusable at all on the page`).toBeGreaterThan(0);
+      expect(offenders, `role ${role}`).toEqual([]);
+    }
+  });
+
+  it("every tooltip trigger carries a stable accessible name", async () => {
+    const host = await mountRich("Viewer");
+    await pump(host);
+
+    const unnamed: string[] = [];
+    let total = 0;
+    walk(host.tree(), (el) => {
+      if (el.type !== Tooltip.Trigger) return undefined;
+      total++;
+      const name = String(el.props["aria-label"] ?? "").trim();
+      if (!name) unnamed.push(nodeText(el).trim() || "<empty trigger>");
+      return undefined;
+    });
+    expect(total, "the page rendered no tooltip triggers to name").toBeGreaterThan(0);
+    expect(unnamed).toEqual([]);
   });
 });

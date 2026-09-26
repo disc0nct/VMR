@@ -14,7 +14,7 @@ import { PopupToast } from "../../../components/toast";
 import { EolExceptionModal, EolStateBadge, EOL_DATE_STATES, exceptionStateLabel, eolDateFromDaysSince } from "../../../components/eol-exception-modal";
 import { humanAction, humanStatus, statusChipColor, timeAgo, fmtDateTime, shortHash, prettyOs } from "../../../components/format";
 import { useRole } from "../../../components/rbac";
-import { ArrowLeft, ArrowUpCircle, Camera, Check, ChevronDown, ChevronUp, FilePlus2, FileText, Package, Power, Radar, RefreshCw, Undo2, Wrench } from "lucide-react";
+import { ArrowLeft, ArrowUpCircle, Camera, Check, ChevronDown, ChevronUp, CircleHelp, FilePlus2, FileText, Package, Power, Radar, RefreshCw, Undo2, Wrench } from "lucide-react";
 import { fetchApi } from "../../../components/api";
 import { pkgCell } from "../../../lib/finding-package";
 import { submitRemediationTask } from "../../../components/remediation-actions";
@@ -37,6 +37,46 @@ function hasEvidenceContent(ev: any): boolean {
 // exports and the backend (frontend/lib/finding-package.ts).
 function pkgOf(f: any): string {
   return pkgCell(f, f?.device ? { os: f.device.os, osBuild: f.device.osBuild } : undefined);
+}
+
+/* FE-C010 — one focusable control per action, nothing nested.
+   HeroUI v3's `Tooltip.Trigger` renders its own `div role="button"` with a
+   tabIndex (see @heroui/react tooltip.js: `role: "button"` + useFocusable),
+   and its documented contract is a NON-interactive trigger: for an interactive
+   one you put the control straight under <Tooltip>. This page used to do the
+   opposite everywhere - `Tooltip.Trigger > span > Button` - so every disabled
+   action was a role=button div containing a <button>, and the OS-upgrade cell
+   added a third node with its own tabIndex=0 on top. That is a button inside a
+   button: duplicate role=button nodes in the a11y tree, an unnamed outer
+   wrapper, a focus ring drawn on an element the operator never activated, and
+   a doubled Tab stop per action.
+
+   So: a real disabled Button (honest semantics - it IS disabled, and the
+   explanation is not faked onto it), plus ONE separately named focusable
+   control that says why.
+
+   A plain render HELPER, not a component (the sevChip/remChip idiom already in
+   app/posture/page.tsx), so the result is part of the page's own output
+   instead of hiding behind a component boundary. */
+function unavailableAction({ label, reason, icon, variant = "secondary", iconOnly = false }: {
+  label: string; reason: string; icon?: React.ReactNode; variant?: "primary" | "secondary" | "danger" | "ghost";
+  /** Dense table rows stay icon-only: the name lives on the aria-label. */
+  iconOnly?: boolean;
+}) {
+  return (
+    <span className="inline-flex items-center gap-1.5">
+      <Button variant={variant} size={iconOnly ? "sm" : undefined} disabled title={reason} aria-label={iconOnly ? label : undefined}>
+        {icon}
+        {iconOnly ? null : label}
+      </Button>
+      <Tooltip>
+        <Tooltip.Trigger aria-label={`Why ${label} is unavailable`} className="inline-flex items-center">
+          <CircleHelp size={14} aria-hidden="true" />
+        </Tooltip.Trigger>
+        <Tooltip.Content>{reason}</Tooltip.Content>
+      </Tooltip>
+    </span>
+  );
 }
 
 export default function DevicePage() {
@@ -561,14 +601,7 @@ export default function DevicePage() {
                 <Radar size={14} className="shrink-0" />Rescan now
               </Button>
             ) : (
-              <Tooltip>
-                <Tooltip.Trigger>
-                  <span className="inline-flex">
-                    <Button variant="secondary" disabled><Radar size={14} className="shrink-0" />Rescan now</Button>
-                  </span>
-                </Tooltip.Trigger>
-                <Tooltip.Content>Requires Operator+</Tooltip.Content>
-              </Tooltip>
+              unavailableAction({ label: "Rescan now", reason: "Requires Operator+", icon: <Radar size={14} className="shrink-0" /> })
             )}
             {canApprove && remList.length > 0 && (
               <Select
@@ -598,70 +631,35 @@ export default function DevicePage() {
                 <Wrench size={14} className="shrink-0" />Remediate
               </Button>
             ) : (
-              <Tooltip>
-                <Tooltip.Trigger>
-                  <span className="inline-flex">
-                    <Button variant="primary" disabled><Wrench size={14} className="shrink-0" />Remediate</Button>
-                  </span>
-                </Tooltip.Trigger>
-                <Tooltip.Content>Requires Operator+</Tooltip.Content>
-              </Tooltip>
+              unavailableAction({ label: "Remediate", reason: "Requires Operator+", variant: "primary", icon: <Wrench size={14} className="shrink-0" /> })
             )}
             {canApprove ? (
               <Button variant="ghost" onClick={() => { setRollbackTaskId(""); setRollbackOpen(true); }} disabled={!rollback.options.length || !!actionBusy}>
                 <Undo2 size={14} className="shrink-0" />Rollback
               </Button>
             ) : (
-              <Tooltip>
-                <Tooltip.Trigger>
-                  <span className="inline-flex">
-                    <Button variant="ghost" disabled><Undo2 size={14} className="shrink-0" />Rollback</Button>
-                  </span>
-                </Tooltip.Trigger>
-                <Tooltip.Content>Requires Operator+</Tooltip.Content>
-              </Tooltip>
+              unavailableAction({ label: "Rollback", reason: "Requires Operator+", variant: "ghost", icon: <Undo2 size={14} className="shrink-0" /> })
             )}
             {canApprove ? (
               <Button variant="ghost" onClick={handleRefreshInventory}>
                 <RefreshCw size={14} className="shrink-0" />Refresh
               </Button>
             ) : (
-              <Tooltip>
-                <Tooltip.Trigger>
-                  <span className="inline-flex">
-                    <Button variant="ghost" disabled><RefreshCw size={14} className="shrink-0" />Refresh</Button>
-                  </span>
-                </Tooltip.Trigger>
-                <Tooltip.Content>Requires Operator+</Tooltip.Content>
-              </Tooltip>
+              unavailableAction({ label: "Refresh", reason: "Requires Operator+", variant: "ghost", icon: <RefreshCw size={14} className="shrink-0" /> })
             )}
             {canApprove ? (
               <Button variant="secondary" onClick={handleSnapshot} disabled={!!actionBusy}>
                 <Camera size={14} className="shrink-0" />Snapshot
               </Button>
             ) : (
-              <Tooltip>
-                <Tooltip.Trigger>
-                  <span className="inline-flex">
-                    <Button variant="secondary" disabled><Camera size={14} className="shrink-0" />Snapshot</Button>
-                  </span>
-                </Tooltip.Trigger>
-                <Tooltip.Content>Requires Operator+</Tooltip.Content>
-              </Tooltip>
+              unavailableAction({ label: "Snapshot", reason: "Requires Operator+", icon: <Camera size={14} className="shrink-0" /> })
             )}
             {canApprove ? (
               <Button variant="ghost" onClick={() => setRebootOpen(true)} disabled={!!actionBusy}>
                 <Power size={14} className="shrink-0" />Reboot
               </Button>
             ) : (
-              <Tooltip>
-                <Tooltip.Trigger>
-                  <span className="inline-flex">
-                    <Button variant="ghost" disabled><Power size={14} className="shrink-0" />Reboot</Button>
-                  </span>
-                </Tooltip.Trigger>
-                <Tooltip.Content>Requires Operator+</Tooltip.Content>
-              </Tooltip>
+              unavailableAction({ label: "Reboot", reason: "Requires Operator+", variant: "ghost", icon: <Power size={14} className="shrink-0" /> })
             )}
           </div>
         }
@@ -724,8 +722,11 @@ export default function DevicePage() {
               <Chip color="default" variant="soft" size="sm">{d.group || "default"}</Chip>
               <Chip color={online ? "success" : "danger"} variant="soft" size="sm">{onlineLabel}</Chip>
               {isStaleInventory && (
+                // The Chip is not interactive, so Tooltip.Trigger IS the right
+                // contract here (HeroUI's non-interactive trigger) - it just
+                // needed a stable accessible name, which it never had.
                 <Tooltip>
-                  <Tooltip.Trigger>
+                  <Tooltip.Trigger aria-label={`Inventory is stale - ${staleMsg}`}>
                     <span className="inline-flex"><Chip color="warning" variant="soft" size="sm">{staleMsg}</Chip></span>
                   </Tooltip.Trigger>
                   <Tooltip.Content>Inventory is older than 120s (heartbeat) or 5 min (last seen) - use Rescan now</Tooltip.Content>
@@ -801,14 +802,7 @@ export default function DevicePage() {
             {canApprove ? (
               <Button variant="secondary" onClick={() => setExcModalOpen(true)}><FilePlus2 size={14} className="shrink-0" />Request exception</Button>
             ) : (
-              <Tooltip>
-                <Tooltip.Trigger>
-                  <span className="inline-flex">
-                    <Button variant="secondary" disabled><FilePlus2 size={14} className="shrink-0" />Request exception</Button>
-                  </span>
-                </Tooltip.Trigger>
-                <Tooltip.Content>Requires Operator+ to request an EOL exception</Tooltip.Content>
-              </Tooltip>
+              unavailableAction({ label: "Request exception", reason: "Requires Operator+ to request an EOL exception", icon: <FilePlus2 size={14} className="shrink-0" /> })
             )}
             {/* Link moved to the card corner (actions) — see above. */}
           </div>
@@ -833,14 +827,7 @@ export default function DevicePage() {
                   <Radar size={14} className="shrink-0" />{postureBusy ? "Requested..." : "Run audit now"}
                 </Button>
               ) : (
-                <Tooltip>
-                  <Tooltip.Trigger>
-                    <span className="inline-flex">
-                      <Button variant="secondary" disabled><Radar size={14} className="shrink-0" />Run audit now</Button>
-                    </span>
-                  </Tooltip.Trigger>
-                  <Tooltip.Content>Requires Operator+ to request a posture audit</Tooltip.Content>
-                </Tooltip>
+                unavailableAction({ label: "Run audit now", reason: "Requires Operator+ to request a posture audit", icon: <Radar size={14} className="shrink-0" /> })
               )}
             </div>
           }
@@ -1085,23 +1072,31 @@ export default function DevicePage() {
                   </DatePicker>
                 </div>
               </div>
-              <div className="flex flex-col gap-1">
+              {/* FE-C006: six `whitespace-nowrap` tabs cannot shrink, so without an
+                  overflow region the tail (Failed) is silently clipped off the card
+                  at tablet/mobile widths. `min-w-0` on the column plus an
+                  `overflow-x-auto` region keeps every status reachable - focusing a
+                  tab scrolls it into view - instead of pushing the whole filter bar
+                  past the card edge. */}
+              <div className="flex min-w-0 max-w-full flex-col gap-1">
                 <span className="block text-2xs font-mono uppercase tracking-wide text-text-muted">Status</span>
-                <Tabs
-                  selectedKey={dStatus === "All" ? "All" : dStatus.toLowerCase()}
-                  onSelectionChange={(k) => setDStatus(String(k))}
-                >
-                  <Tabs.ListContainer>
-                    <Tabs.List aria-label="Status">
-                      {["All", "open", "triaged", "dismissed", "verified", "failed"].map(tab => (
-                        <Tabs.Tab key={tab} id={tab} className="capitalize mono text-xs whitespace-nowrap">
-                          {humanStatus(tab)}
-                          <Tabs.Indicator />
-                        </Tabs.Tab>
-                      ))}
-                    </Tabs.List>
-                  </Tabs.ListContainer>
-                </Tabs>
+                <div className="min-w-0 max-w-full overflow-x-auto">
+                  <Tabs
+                    selectedKey={dStatus === "All" ? "All" : dStatus.toLowerCase()}
+                    onSelectionChange={(k) => setDStatus(String(k))}
+                  >
+                    <Tabs.ListContainer>
+                      <Tabs.List aria-label="Status">
+                        {["All", "open", "triaged", "dismissed", "verified", "failed"].map(tab => (
+                          <Tabs.Tab key={tab} id={tab} className="capitalize mono text-xs whitespace-nowrap">
+                            {humanStatus(tab)}
+                            <Tabs.Indicator />
+                          </Tabs.Tab>
+                        ))}
+                      </Tabs.List>
+                    </Tabs.ListContainer>
+                  </Tabs>
+                </div>
               </div>
               <div className="ml-auto min-w-[160px]">
                 <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Risk min: {dRiskMin}</Label>
@@ -1241,44 +1236,40 @@ export default function DevicePage() {
                             <span className="mono text-xs">{f.slaDue ? new Date(f.slaDue).toLocaleDateString() : "—"}</span>
                           </Table.Cell>
                           <Table.Cell>
+                            {/* FE-C010: the enabled row actions put the real Button
+                                straight under <Tooltip> (HeroUI's documented contract
+                                for an interactive trigger) instead of nesting it in a
+                                role="button" Tooltip.Trigger. The unavailable one keeps
+                                a genuine disabled Button and adds exactly ONE named
+                                focusable control that explains it. */}
                             <div className="flex items-center gap-1">
                               {canApprove ? (
                                 f?.evidenceJson?.os ? (
                                   f?.evidenceJson?.os?.fixedBuild && f?.evidenceJson?.os?.fixedBuild !== "*" ? (
                                     <Tooltip>
-                                      <Tooltip.Trigger aria-label="Remediate KB…"><span className="inline-flex">
-                                        <Button variant="ghost" size="sm" aria-label="Remediate KB…" onClick={() => setKbPrompt(f)} title="Remediate KB…"><Package size={14} className="shrink-0" /></Button>
-                                      </span></Tooltip.Trigger>
+                                      <Button variant="ghost" size="sm" aria-label="Remediate KB…" onClick={() => setKbPrompt(f)} title="Remediate KB…"><Package size={14} className="shrink-0" /></Button>
                                       <Tooltip.Content>Remediate KB…</Tooltip.Content>
                                     </Tooltip>
                                   ) : (
-                                    <Tooltip>
-                                      <Tooltip.Trigger aria-label="OS Upgrade"><span className="inline-flex" tabIndex={0}>
-                                        <Button variant="ghost" size="sm" aria-label="OS Upgrade" disabled title="OS Upgrade"><ArrowUpCircle size={14} className="shrink-0" /></Button>
-                                      </span></Tooltip.Trigger>
-                                      <Tooltip.Content>No patch available — this OS is end of life; no Windows update fixes this CVE. OS replacement or compensating controls required.</Tooltip.Content>
-                                    </Tooltip>
+                                    unavailableAction({
+                                      label: "OS Upgrade",
+                                      reason: "No patch available - this OS is end of life; no Windows update fixes this CVE. OS replacement or compensating controls required.",
+                                      variant: "ghost",
+                                      iconOnly: true,
+                                      icon: <ArrowUpCircle size={14} className="shrink-0" />,
+                                    })
                                   )
                                 ) : (
                                   <Tooltip>
-                                    <Tooltip.Trigger aria-label="Remediate"><span className="inline-flex">
-                                      <Button variant="ghost" size="sm" aria-label="Remediate" onClick={() => { setRemFindingId(f.id); handleRemediate(f); }} title="Remediate"><Wrench size={14} className="shrink-0" /></Button>
-                                    </span></Tooltip.Trigger>
+                                    <Button variant="ghost" size="sm" aria-label="Remediate" onClick={() => { setRemFindingId(f.id); handleRemediate(f); }} title="Remediate"><Wrench size={14} className="shrink-0" /></Button>
                                     <Tooltip.Content>Remediate this finding</Tooltip.Content>
                                   </Tooltip>
                                 )
                               ) : (
-                                <Tooltip>
-                                  <Tooltip.Trigger aria-label="Remediate"><span className="inline-flex">
-                                    <Button variant="ghost" size="sm" aria-label="Remediate" disabled title="Remediate"><Wrench size={14} className="shrink-0" /></Button>
-                                  </span></Tooltip.Trigger>
-                                  <Tooltip.Content>Requires Operator+</Tooltip.Content>
-                                </Tooltip>
+                                unavailableAction({ label: "Remediate", reason: "Requires Operator+", variant: "ghost", iconOnly: true, icon: <Wrench size={14} className="shrink-0" /> })
                               )}
                               <Tooltip>
-                                <Tooltip.Trigger aria-label="Evidence"><span className="inline-flex">
-                                  <Button variant="ghost" size="sm" aria-label="Evidence" onClick={() => fetchEvidence(f)} loading={evLoadingId === f.id} className="text-accent" title="Evidence"><FileText size={14} className="shrink-0" /></Button>
-                                </span></Tooltip.Trigger>
+                                <Button variant="ghost" size="sm" aria-label="Evidence" onClick={() => fetchEvidence(f)} loading={evLoadingId === f.id} className="text-accent" title="Evidence"><FileText size={14} className="shrink-0" /></Button>
                                 <Tooltip.Content>Evidence</Tooltip.Content>
                               </Tooltip>
                             </div>
@@ -1385,7 +1376,7 @@ export default function DevicePage() {
                         <Table.Cell><span className="mono text-2xs">{t.id.slice(-10)}</span></Table.Cell>
                         <Table.Cell>
                           <Tooltip>
-                            <Tooltip.Trigger><span>{humanAction(t.action)}</span></Tooltip.Trigger>
+                            <Tooltip.Trigger aria-label={`${humanAction(t.action)} (raw action: ${t.action})`}><span>{humanAction(t.action)}</span></Tooltip.Trigger>
                             <Tooltip.Content>{t.action}</Tooltip.Content>
                           </Tooltip>
                         </Table.Cell>
@@ -1397,7 +1388,7 @@ export default function DevicePage() {
                               that has been offline since before it was scheduled. */}
                           {t.status === "scheduled" && !d?.online && d?.lastHeartbeat && t.createdAt && new Date(d.lastHeartbeat).getTime() < new Date(t.createdAt).getTime() && (
                             <Tooltip>
-                              <Tooltip.Trigger><span className="ml-1 text-2xs text-text-muted underline decoration-dotted">delivery pending</span></Tooltip.Trigger>
+                              <Tooltip.Trigger aria-label="Delivery pending - agent offline"><span className="ml-1 text-2xs text-text-muted underline decoration-dotted">delivery pending</span></Tooltip.Trigger>
                               <Tooltip.Content>Agent offline since {new Date(d.lastHeartbeat).toLocaleString()} — the task dispatches when the agent checks in</Tooltip.Content>
                             </Tooltip>
                           )}
