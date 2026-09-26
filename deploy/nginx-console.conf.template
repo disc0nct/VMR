@@ -1,0 +1,38 @@
+# Console TLS terminator for a production VMR deployment (compose profile "tls").
+#
+# The console container (Next.js) speaks plain HTTP on the compose network — it
+# has no TLS listener. A production deployment must not point browsers at it: an
+# http console exposes its session to the network, and a browser refuses the
+# self-signed API certificate unless the CA is trusted anyway. This terminator
+# publishes the SAME ./tls certificate that the backend serves, and proxies to
+# the console, so VMR_CONSOLE_URL is one https origin that covers both.
+#
+# The official nginx image runs envsubst over /etc/nginx/templates/*.template,
+# substituting ONLY variables that exist in the container environment
+# (VMR_CONSOLE_UPSTREAM, VMR_CONSOLE_LISTEN_PORT, VMR_TLS_CERT, VMR_TLS_KEY —
+# see docker-compose.yml). The nginx runtime variables used below ($host,
+# $http_upgrade) have no matching environment variable, so envsubst leaves them
+# alone; do not introduce a container env var named `host` or `http_upgrade`.
+server {
+    listen              ${VMR_CONSOLE_LISTEN_PORT} ssl;
+    server_name         _;
+
+    ssl_certificate     ${VMR_TLS_CERT};
+    ssl_certificate_key ${VMR_TLS_KEY};
+    ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_session_cache   shared:vmr_console:1m;
+    ssl_session_timeout 10m;
+
+    # The console is a static/SSR Next app: large uploads are not expected here
+    # (agents post inventory to the API, not to the console).
+    client_max_body_size 4m;
+
+    location / {
+        proxy_pass         http://${VMR_CONSOLE_UPSTREAM};
+        proxy_http_version 1.1;
+        proxy_set_header   Host              $host;
+        proxy_set_header   Upgrade           $http_upgrade;
+        proxy_set_header   Connection        "upgrade";
+        proxy_read_timeout 60s;
+    }
+}

@@ -120,6 +120,27 @@ describe("configuredPublicUrl (S10: bundle URLs prefer configured origin over Ho
     }
     expect(resolveServerUrl(req("vmr.corp.local:3001"), 3001)).toBe("http://vmr.corp.local:3001");
   });
+  // P1 Task 33: the deployment contract (lib/deploy-contract.ts) refuses to BOOT a
+  // production deployment whose public origin is plain http. This seam keeps every
+  // reader fail-closed on its own, so nothing can hand the fleet or an installer a
+  // plaintext origin in a TLS deployment even if it is reached before/without the
+  // boot gate.
+  it("production never hands out a plaintext configured origin", () => {
+    const savedNodeEnv = process.env.NODE_ENV;
+    try {
+      process.env.NODE_ENV = "production";
+      process.env.VMR_PUBLIC_URL = "http://vmr.example.com:3001";
+      expect(configuredPublicUrl()).toBeNull();
+      expect(agentServerOrigins()).toEqual([]); // fail closed, not downgraded
+      expect(() => resolveServerUrl(req("vmr.corp.local:3001"), 3001)).toThrow(/not configured/i);
+      process.env.VMR_PUBLIC_URL = "https://vmr.example.com:3001";
+      expect(configuredPublicUrl()).toBe("https://vmr.example.com:3001");
+      expect(agentServerOrigins()).toEqual(["https://vmr.example.com:3001"]);
+    } finally {
+      if (savedNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = savedNodeEnv;
+    }
+  });
 });
 
 // AG-007: agentServerOrigins is the ONE seam that hands server origins to an

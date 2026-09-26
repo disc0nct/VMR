@@ -34,6 +34,9 @@ export default defineConfig({
       "**/dist-scripts/**",
       "**/.next/**",
       "**/coverage/**",
+      // node:test suites (scripts/*.test.mjs) are run with `node --test`, not
+      // vitest — they are executable gates, not vitest files.
+      "scripts/**",
     ],
     include: ["**/*.{test,spec}.?(c|m)[jt]s?(x)"],
   },

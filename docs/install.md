@@ -46,24 +46,53 @@ powershell -File .\stop-windows.ps1
 
 ## 3. On-prem — Docker (Linux/macOS ou Docker Desktop)
 
+Deux modes de déploiement, un seul fichier. `VMR_DEPLOY_MODE` est mappé **directement** sur `NODE_ENV` (un seul interrupteur, rien qui puisse se contredire), et le preflight de production (`backend/src/lib/deploy-contract.ts`, exécuté par `node dist/main.js` **avant** l'écoute du socket) refuse de démarrer un déploiement "production" qui ne l'est pas.
+
 ```bash
-docker compose up --build
-# backend http://localhost:3001/health
-# frontend http://localhost:3000
-# (optionnel) docker compose --profile full up  → + postgres/redis/nats/minio
+# DÉVELOPPEMENT (défaut) — HTTP simple sur loopback, PAS une frontière de sécurité
+VMR_DEPLOY_MODE=development docker compose up --build
 # lab complet: docker compose -f lab/docker-compose.lab.yml --profile lab-full config
+
+# PRODUCTION — un seul hôte public, https partout, TLS provisionné, secrets générés
+sudo VMR_PUBLIC_HOST=vmr.example.com bash setup-onprem.sh
+# ou à la main:
+#   VMR_DEPLOY_MODE=production \
+#   VMR_PUBLIC_URL=https://vmr.example.com:3001 \
+#   VMR_CONSOLE_URL=https://vmr.example.com \
+#   VMR_PUBLIC_API_URL=https://vmr.example.com:3001/api/v1 \
+#   JWT_SECRET=… ENROLL_TOKEN_SECRET=… VAULT_MASTER_KEY=… WEBHOOK_SECRET=… \
+#   TLS_CERT_PATH=/tls/vmr.crt TLS_KEY_PATH=/tls/vmr.key \
+#   docker compose --profile full --profile tls up -d --build
 ```
 
-**Env (`backend/.env`):**
+**Le contrat de déploiement (une seule origine publique, dérivée partout) :**
+
+| Variable | Rôle |
+| --- | --- |
+| `VMR_DEPLOY_MODE` | `development` (défaut) ou `production` → `NODE_ENV`. Un quasi-succès (`prod`, `Production`) est **refusé** au boot : il désactiverait silencieusement tous les garde-fous `=== 'production'`. |
+| `VMR_PUBLIC_URL` | l'ORIGINE API publique unique. `SERVER_URL` est son alias historique et reçoit la **même** valeur (origine agents, scripts d'installation, pin des bundles offline, `/health`). |
+| `VMR_CONSOLE_URL` | l'origine console (côté navigateur). La liste CORS en est **dérivée** : plus besoin de la redéclarer dans `CORS_ORIGIN`. |
+| `VMR_PUBLIC_API_URL` | la base API que la console **bake au build** ; doit être exactement `<VMR_PUBLIC_URL>/api/v1` (sinon refus). |
+| `JWT_SECRET`, `ENROLL_TOKEN_SECRET`, `VAULT_MASTER_KEY`, `WEBHOOK_SECRET` | générés par `setup-onprem.sh` (`openssl rand -hex 32`). Aucun défaut dans le compose : défaut livré, placeholder `change_me` ou valeur < 16 caractères ⇒ refus. |
+| `TLS_CERT_PATH`, `TLS_KEY_PATH` | chemins **conteneur** (`./tls` monté en lecture seule sur `/tls`). Le certificat doit être lisible, correspondre à sa clé, être valide et **couvrir l'hôte public**, sinon le boot est refusé. |
+
+Le profil compose `tls` est le terminateur TLS de la console (nginx → frontend) : le conteneur console parle HTTP simple, et un déploiement production doit le publier en https.
+
+**Env (`backend/.env`) — voir `backend/.env.example` pour le contrat complet :**
 ```env
 PORT=3001
 DATABASE_URL=file:./dev.db                # dev Windows (sqlite)
-# DATABASE_URL=postgres://vmr:vmr_local_only@postgres:5432/vmr  # prod on-prem
+# DATABASE_URL=postgres://vmr:<generated>@postgres:5432/vmr  # prod on-prem
 REDIS_URL=redis://127.0.0.1:6379
-JWT_SECRET=dev_only_change_me_32_chars_min_for_local
-ENROLL_TOKEN_SECRET=dev_enroll_secret_change_me_local_32
-SERVER_URL=https://vmr.local:3001
-CORS_ORIGIN=http://localhost:3000
+NODE_ENV=production
+VMR_PUBLIC_URL=https://vmr.example.com:3001
+SERVER_URL=https://vmr.example.com:3001     # alias legacy, même origine
+VMR_CONSOLE_URL=https://vmr.example.com
+CORS_ORIGIN=https://vmr.example.com         # origines console supplémentaires uniquement
+VMR_PUBLIC_API_URL=https://vmr.example.com:3001/api/v1
+JWT_SECRET=<openssl rand -hex 32>
+ENROLL_TOKEN_SECRET=<openssl rand -hex 32>
+VAULT_MASTER_KEY=<openssl rand -hex 32>
 LOG_LEVEL=info
 ```
 
@@ -73,12 +102,13 @@ npx prisma migrate deploy
 npx tsx src/seed.ts
 ```
 
-**TLS opt-in (`--tls`):**
-- `sudo bash setup-onprem.sh --tls` (or `VMR_TLS=1`) provisions a self-signed cert at `./tls/vmr.crt` + `./tls/vmr.key` (CN from `VMR_TLS_CN`, default `vmr.local`; SAN `DNS:localhost,IP:127.0.0.1`) and wires `TLS_CERT_PATH=/tls/vmr.crt` + `TLS_KEY_PATH=/tls/vmr.key` into the backend (mounted `./tls:/tls:ro`). Without the flag the install stays plain HTTP.
-- Existing valid certs are reused untouched; a replaced key is backed up to `tls/*.bak.<timestamp>`.
-- Bring your own CA-signed cert: drop your files at `./tls/vmr.crt` + `./tls/vmr.key` (or any path) and set `TLS_CERT_PATH`/`TLS_KEY_PATH` before running (the script never overwrites operator values), then `docker compose up -d --build backend`.
-- Consequences: the same port `3001` serves HTTPS instead of HTTP; the frontend must be rebuilt with an `https` `NEXT_PUBLIC_API_URL`, and agents need an `https` `serverUrl` on fresh installs. Existing `http` agents keep working only while HTTP is retained — switching to TLS-only means re-pointing them to `https`.
-- Verify: `curl -k https://<host>:3001/api/v1/health` and `openssl s_client -connect <host>:3001 -servername <host> </dev/null | openssl x509 -noout -subject -dates`.
+**TLS (`setup-onprem.sh`, obligatoire en production) :**
+- `sudo VMR_PUBLIC_HOST=vmr.example.com bash setup-onprem.sh` provisionne un certificat auto-signé dans `./tls/vmr.crt` + `./tls/vmr.key` dont le **subjectAltName contient l'hôte de l'opérateur** (plus `localhost`/`127.0.0.1`). `VMR_TLS_CN` peut surcharger le CN ; un SAN absent = hôte non couvert = le navigateur et les agents refusent le déploiement. Un certificat existant valide est réutilisé tel quel ; un certificat expiré est réémis (sauvegardes `tls/*.bak.<timestamp>`).
+- Sans indicateur, une installation de production est **refusée** : `VMR_TLS=0` / `--no-tls` ne sont acceptés qu'avec `--dev` (installation loopback HTTP, qui annonce bruyamment qu'elle n'est pas une frontière de sécurité).
+- Chemins **conteneur** : `TLS_CERT_PATH=/tls/vmr.crt`, `TLS_KEY_PATH=/tls/vmr.key` (`./tls:/tls:ro`). Un chemin hôte est l'erreur la plus fréquente — le preflight nomme le fichier introuvable.
+- Le profil `tls` publie la console en https sur `VMR_CONSOLE_PORT` (443 par défaut) ; le backend sert lui-même le HTTPS sur 3001. La console est donc bâtie avec une URL d'API en https (`frontend/.env`), sinon elle ne peut pas s'authentifier.
+- Conséquence : les agents existants en `http` doivent être repointés vers `https` avant de passer en TLS-only. Les nouveaux agents reçoivent l'origine publique épinglée.
+- Vérifier : `curl --cacert ./tls/vmr.crt https://<host>:3001/health` (le `--cacert` valide l'hôte : c'est exactement le contrôle que `-k` masquait) et `openssl x509 -in ./tls/vmr.crt -noout -ext subjectAltName -dates`.
 
 ## 4. Lab isolé — Vulnerable fixtures + Détection bridges
 

@@ -1,18 +1,63 @@
 # VMR On-Prem stack.
 # Secrets/passwords are interpolated from a local .env file (auto-loaded by docker compose).
 # The setup script (setup-onprem.sh) writes that .env with strong random values.
-# Safe defaults are provided so `docker compose up` also works standalone (dev only).
 # Lab services (gvm, wazuh, ocsinventory, glpi, grafana) are isolated in lab/docker-compose.lab.yml
 # with profiles: ["lab-full"] — default `docker compose up` is pg+backend+frontend only.
 # Lab network is private 192.168.56.0/24 (Vagrant host-only, see lab/Vagrantfile).
 # Run lab: docker compose -f lab/docker-compose.lab.yml --profile lab-full up
 # Windows-native dev keeps working without Docker: DATABASE_URL=file:./dev.db, npm run dev (0 mandatory Docker).
+#
+# --- THE DEPLOYMENT CONTRACT (P1 Task 33) ---------------------------------------
+# Every public URL in this stack comes from ONE operator input set. Nothing here
+# invents a second scheme, and nothing here is a production default you can boot
+# by accident:
+#
+#   VMR_DEPLOY_MODE      development | production. This file maps it to NODE_ENV
+#                        (they are the same switch, so there is no second knob to
+#                        disagree with). Default: development.
+#   VMR_PUBLIC_URL       the ONE public API origin (https). Agent origins,
+#                        installer scripts, /health and the offline-bundle origin
+#                        pin all read it. SERVER_URL is its legacy alias and is
+#                        given the SAME value, never a second origin.
+#   VMR_CONSOLE_URL      the browser-facing console origin (https in production).
+#                        The CORS allow-list is derived from it.
+#   VMR_PUBLIC_API_URL   the API base the console bakes AT BUILD TIME. It must be
+#                        exactly <VMR_PUBLIC_URL>/api/v1; the backend preflight
+#                        refuses a mismatch instead of shipping a console that
+#                        calls a different server.
+#   JWT_SECRET / ENROLL_TOKEN_SECRET / TLS_CERT_PATH / TLS_KEY_PATH
+#                        have NO defaults here on purpose: the production
+#                        preflight (backend/src/lib/deploy-contract.ts, run by
+#                        `node dist/main.js` before it listens) refuses shipped
+#                        defaults, change_me placeholders, short secrets, missing
+#                        TLS files, a certificate that does not cover the public
+#                        host, a missing vault key and an enabled webhook
+#                        integration without its signing secret.
+#
+# Development (the default, NOT a security boundary — plain HTTP on loopback):
+#   docker compose up --build
+#
+# Production (https everywhere, one public host, TLS provisioned):
+#   VMR_DEPLOY_MODE=production \
+#   VMR_PUBLIC_URL=https://vmr.example.com:3001 \
+#   VMR_CONSOLE_URL=https://vmr.example.com \
+#   VMR_PUBLIC_API_URL=https://vmr.example.com:3001/api/v1 \
+#   docker compose --profile full --profile tls up -d --build
+#   …or just run `sudo bash setup-onprem.sh` (with VMR_PUBLIC_HOST set), which
+#   generates the secrets, provisions ./tls, writes the .env above and starts the
+#   stack with the tls profile.
+#
+# The `tls` profile is the console's TLS terminator (nginx -> frontend). The
+# console container itself speaks plain HTTP on the compose network; a production
+# deployment must publish it over TLS, so the production profile includes it and
+# VMR_CONSOLE_URL is the https origin it serves.
 services:
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
     environment:
       POSTGRES_USER: vmr
+      # Development-only default. A production install generates this in .env.
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-vmr_local_only}
       POSTGRES_DB: vmr
     ports: ["5432:5432"]
@@ -47,6 +92,7 @@ services:
     ports: ["9000:9000", "9001:9001"]
     environment:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-vmr}
+      # Development-only default. A production install generates this in .env.
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-vmrminio123}
     volumes: [miniodata:/data]
 
@@ -65,14 +111,32 @@ services:
       S3_ACCESS_KEY: ${MINIO_ROOT_USER:-vmr}
       S3_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-vmrminio123}
       S3_BUCKET: vmr-evidence
-      JWT_SECRET: ${JWT_SECRET:-dev_only_change_me_32_chars_min}
-      ENROLL_TOKEN_SECRET: ${ENROLL_TOKEN_SECRET:-dev_enroll_secret_change_me}
-      SERVER_URL: http://${VMR_PUBLIC_HOST:-localhost}:3001
-      CORS_ORIGIN: http://${VMR_PUBLIC_HOST:-localhost}:3000
-      LOG_LEVEL: info
-      NODE_ENV: production
+      # --- deployment mode: ONE switch, mapped straight to NODE_ENV -----------
+      NODE_ENV: ${VMR_DEPLOY_MODE:-development}
+      # --- the ONE public origin --------------------------------------------
+      # VMR_PUBLIC_URL is the canonical value; SERVER_URL is the legacy alias and
+      # must carry the same origin. No scheme is hard-coded here: the defaults
+      # below are the DEVELOPMENT loopback values and are refused in production.
+      VMR_PUBLIC_URL: ${VMR_PUBLIC_URL:-http://localhost:3001}
+      SERVER_URL: ${VMR_PUBLIC_URL:-http://localhost:3001}
+      # The console origin, explicit so CORS never has to guess the deployment.
+      VMR_CONSOLE_URL: ${VMR_CONSOLE_URL:-http://localhost:3000}
+      CORS_ORIGIN: ${VMR_CONSOLE_URL:-http://localhost:3000}
+      # The base the console bakes at build time (must be <VMR_PUBLIC_URL>/api/v1).
+      VMR_PUBLIC_API_URL: ${VMR_PUBLIC_API_URL:-http://localhost:3001/api/v1}
+      # Secrets: no defaults. The production preflight refuses unset, shipped
+      # default, change_me and short values (and the vault key, which the
+      # installer generates as VAULT_MASTER_KEY).
+      JWT_SECRET: ${JWT_SECRET:-}
+      ENROLL_TOKEN_SECRET: ${ENROLL_TOKEN_SECRET:-}
+      VAULT_MASTER_KEY: ${VAULT_MASTER_KEY:-}
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:-}
+      # Container TLS paths — the repo's ./tls is bind-mounted read-only at /tls.
+      # A host path here is a common mistake: the preflight reports the file it
+      # could not find. setup-onprem.sh writes the container paths.
       TLS_CERT_PATH: ${TLS_CERT_PATH:-}
       TLS_KEY_PATH: ${TLS_KEY_PATH:-}
+      LOG_LEVEL: info
       SLA_CHECK_INTERVAL_MS: ${SLA_CHECK_INTERVAL_MS:-60000}
       # Single-instance warning: without --profile full, Redis/NATS/MinIO are absent and
       # revocations/rate-limits/realtime are in-memory only. Run `docker compose --profile full up`
@@ -100,14 +164,38 @@ services:
       context: ./frontend
       dockerfile: Dockerfile
       # NEXT_PUBLIC_* is baked at build time — pass it as a build arg, not runtime env.
+      # The value comes from the deployment contract, never from a second scheme.
       args:
-        NEXT_PUBLIC_API_URL: http://${VMR_PUBLIC_HOST:-localhost}:3001/api/v1
+        NEXT_PUBLIC_API_URL: ${VMR_PUBLIC_API_URL:-http://localhost:3001/api/v1}
     restart: unless-stopped
     ports: ["3000:3000"]
     environment:
-      NEXT_PUBLIC_API_URL: http://${VMR_PUBLIC_HOST:-localhost}:3001/api/v1
+      NEXT_PUBLIC_API_URL: ${VMR_PUBLIC_API_URL:-http://localhost:3001/api/v1}
     depends_on: [backend]
     volumes: [./frontend:/app, /app/node_modules, /app/.next]
+
+  # Console TLS terminator (profile "tls" — required by a production deployment).
+  # The console container speaks plain HTTP on the compose network; browsers must
+  # not be pointed at it. This publishes the SAME ./tls certificate on
+  # VMR_CONSOLE_PORT (default 443) and proxies to the console, which is why a
+  # production VMR_CONSOLE_URL is an https origin. A development deployment does
+  # not start it and uses http://localhost:3000.
+  console-tls:
+    profiles: ["tls"]
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    environment:
+      VMR_CONSOLE_UPSTREAM: frontend:3000
+      VMR_CONSOLE_LISTEN_PORT: "443"
+      VMR_TLS_CERT: /tls/vmr.crt
+      VMR_TLS_KEY: /tls/vmr.key
+    ports: ["${VMR_CONSOLE_PORT:-443}:443"]
+    volumes:
+      - ./tls:/tls:ro
+      # envsubst template: the nginx image substitutes the VMR_* variables above.
+      # No bare $nginx_variable is used, so envsubst cannot eat one.
+      - ./deploy/nginx-console.conf.template:/etc/nginx/templates/console.conf.template:ro
+    depends_on: [frontend]
 
   # --- AWX orchestration (F06) — optional, profile isolated so Windows sqlite dev never requires Docker ---
   # Run: docker compose --profile awx up           (AWX only)

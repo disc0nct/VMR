@@ -180,7 +180,17 @@ export function normalizePublicOrigin(value: unknown): string | null {
 
 export function configuredPublicUrl(): string | null {
   const raw = (process.env.VMR_PUBLIC_URL || process.env.SERVER_URL || '').trim();
-  return normalizePublicOrigin(raw);
+  const origin = normalizePublicOrigin(raw);
+  if (!origin) return null;
+  // P1 Task 33: production never hands out a plaintext origin. The boot preflight
+  // (lib/deploy-contract.ts) already refuses NODE_ENV=production without an https
+  // public origin; this keeps every READER of this seam fail-closed on its own as
+  // well, so the agent origin advertisement, the installer bake and the bootstrap
+  // resolver cannot emit http:// in a TLS deployment even if they are reached
+  // before (or without) the boot gate. A null answer makes those callers fail
+  // closed — an unconfigured origin is refused, not downgraded.
+  if (process.env.NODE_ENV === 'production' && !origin.startsWith('https://')) return null;
+  return origin;
 }
 
 /**
