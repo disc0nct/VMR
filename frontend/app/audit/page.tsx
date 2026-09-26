@@ -174,6 +174,15 @@ export default function AuditPage() {
   const [dateTo, setDateTo] = useState<string>("");
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState(false);
+  // The server's EXACT count of events matching its own (action) filter, over
+  // all history — GET /audit already computes it (audit routes: `total` from a
+  // parallel count, or `filtered.length` on the fallback path). The page
+  // fetched ?limit=500 and threw it away, then searched/paged client-side
+  // over that window: an auditor looking for an actor, host or CVE whose
+  // events are older than the newest 500 got "No events match the current
+  // search" — a false negative on the tamper-evident record, rendered right
+  // next to a CHAIN VALID badge.
+  const [serverTotal, setServerTotal] = useState<number | null>(null);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
   const [expanded, setExpanded] = useState<string | null>(null);
@@ -199,6 +208,7 @@ export default function AuditPage() {
       setEvents(d.events || []);
       setChainValid(typeof d.chainValid === "boolean" ? d.chainValid : null);
       setChainScope(typeof d.chainScope === "string" ? d.chainScope : null);
+      setServerTotal(typeof d.total === "number" && Number.isFinite(d.total) ? d.total : null);
     } catch {
       setLoadError(true);
     } finally {
@@ -260,6 +270,14 @@ export default function AuditPage() {
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
   const safePage = Math.min(Math.max(1, page), totalPages);
   const visible = sorted.slice((safePage - 1) * pageSize, safePage * pageSize);
+
+  // Is the fetched window the whole log? When it is not, the client-side
+  // search below is a search of the WINDOW, and the page has to say so rather
+  // than let a filtered-to-empty result read as "this never happened".
+  const windowTruncated = serverTotal !== null && events.length < serverTotal;
+  const windowNote = windowTruncated
+    ? `Showing the newest ${events.length} of ${serverTotal} events (page cap 500). Search, date filter and sort apply to this window only — ${serverTotal - events.length} older event(s) are not searched here. Use “Verify full chain” or the API for the complete log.`
+    : "";
 
   const chainBadge = loading
     ? <Chip color="default" variant="soft" size="sm" className="font-mono text-2xs">VERIFYING…</Chip>
@@ -368,6 +386,11 @@ export default function AuditPage() {
           </div>
         )}
 
+        {windowNote && (
+          <div className="mono text-2xs text-amber-700 dark:text-amber-400 border border-[var(--border-default)] rounded px-2.5 py-1.5 bg-[var(--bg-code)]">
+            {windowNote}
+          </div>
+        )}
         <Card padding="p-0" title="Events" actions={<div className="flex items-center gap-2 flex-wrap">{chainBadge}
           <HeroButton
             variant="outline"
@@ -385,7 +408,13 @@ export default function AuditPage() {
         </div>}>
           {loading ? <div className="p-4 space-y-2">{[...Array(5)].map((_, i) => <Skeleton key={i} className="h-4 w-full" />)}</div>
           : loadError ? <EmptyState title="Could not load audit events" description="The request failed — this is a load error, not an empty log." action={<Button variant="primary" onClick={load}><RotateCcw size={14} className="shrink-0" />Retry</Button>} />
-          : searched.length === 0 ? <EmptyState title="No audit events" description={events.length === 0 ? "Actions will appear here as they occur — enrollment, triage, approvals, and more." : "No events match the current search / date filters."} />
+          : searched.length === 0 ? <EmptyState title="No audit events" description={
+            events.length === 0
+              ? "Actions will appear here as they occur — enrollment, triage, approvals, and more."
+              : windowTruncated
+                ? `No event in the newest ${events.length} of ${serverTotal} matches. ${serverTotal - events.length} older event(s) were never fetched, so this is NOT proof the action did not happen — clear the search, narrow the action filter, or query the API for the full log.`
+                : "No events match the current search / date filters."
+          } />
           : (
             <ScrollShadow className="max-h-[70vh]">
             <Table>

@@ -93,17 +93,24 @@ export default function IntegrationsPage() {
   // P3: generation guard — the 15s poll can overlap a slow fetch; only the
   // latest generation paints (same pattern as dashboard/remediations).
   const dispSeq = useRef(0);
+  // The dispatch table is a deliberately small recent-activity window, NOT a
+  // paginated log. The server's `total` is `logs.length` (integration routes
+  // /dispatches and /logs both answer `total: logs.length`), i.e. the size of
+  // the window it just sent — there is no fleet-wide total to show. The label
+  // used to read "5 shown • total 5", which reads like "5 of everything" and
+  // understates a busy integration.
+  const DISPATCH_WINDOW = 5;
   const fetchDispatches = useCallback(async () => {
     const my = ++dispSeq.current;
     const alive = () => my === dispSeq.current;
     setDispatchLoading(true);
     try {
-      const j = await fetchApi("/integrations/dispatches?limit=5");
+      const j = await fetchApi(`/integrations/dispatches?limit=${DISPATCH_WINDOW}`);
       if (alive()) setDispatches(j.dispatches || j.logs || []);
     } catch {
       // fallback to logs endpoint
       try {
-        const j2 = await fetchApi("/integrations/logs?limit=5");
+        const j2 = await fetchApi(`/integrations/logs?limit=${DISPATCH_WINDOW}`);
         if (alive()) setDispatches(j2.logs || j2.dispatches || []);
       } catch {}
     }
@@ -230,8 +237,14 @@ export default function IntegrationsPage() {
       />
       <Content>
         <div className="mono text-2xs text-text-muted">Dispatch activity below is global across all providers — per-provider history is shown on each card.</div>
-        {openFindings.length > 0 && (
-          <div className="flex items-center gap-2 flex-wrap">
+        {/* The action row is NOT gated on having open findings. `handleDispatchAll`
+            has a labeled synthetic-probe fallback for a clean fleet (and the
+            backend dispatch endpoint defaults the same way), so hiding the
+            control behind `openFindings.length > 0` removed the only way to
+            smoke-test the SIEM link exactly when you most want to: on a fleet
+            with nothing open. Only the finding PICKER is conditional. */}
+        <div className="flex items-center gap-2 flex-wrap">
+          {openFindings.length > 0 ? (
             <div className="w-full max-w-md">
               <Select value={pickedFindingId} onChange={(v) => { if (v != null) setPickedFindingId(String(v)); }}>
                 <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted">CEF dispatch finding</Label>
@@ -251,14 +264,18 @@ export default function IntegrationsPage() {
                 </Select.Popover>
               </Select>
             </div>
-            <div className="flex items-center gap-2 ml-auto">
-              <Button variant="secondary" size="sm" onClick={handleExportN8n}><Workflow size={14} className="shrink-0" />Export n8n workflow</Button>
-              <span title={canDispatch ? "Send a CEF test event to the SIEM" : `Requires Operator role — you are ${roleLabel}`}>
-                <Button variant="secondary" size="sm" disabled={!canDispatch} onClick={handleDispatchAll}><Send size={14} className="shrink-0" />Test CEF Dispatch</Button>
-              </span>
-            </div>
+          ) : (
+            <span className="text-2xs mono text-text-muted max-w-md">
+              No open findings — Test CEF Dispatch will send a labeled synthetic probe event.
+            </span>
+          )}
+          <div className="flex items-center gap-2 ml-auto">
+            <Button variant="secondary" size="sm" onClick={handleExportN8n}><Workflow size={14} className="shrink-0" />Export n8n workflow</Button>
+            <span title={canDispatch ? "Send a CEF test event to the SIEM" : `Requires Operator role — you are ${roleLabel}`}>
+              <Button variant="secondary" size="sm" disabled={!canDispatch} onClick={handleDispatchAll}><Send size={14} className="shrink-0" />Test CEF Dispatch</Button>
+            </span>
           </div>
-        )}
+        </div>
         {n8nMsg && <div className="text-xs text-accent bg-accent/10 border border-accent/20 rounded px-3 py-2">{n8nMsg}</div>}
         {dispatchMsg && <div className="text-xs text-text-secondary bg-[var(--bg-code)] border border-[var(--border-default)] rounded px-3 py-2">{dispatchMsg}</div>}
 
@@ -449,7 +466,7 @@ export default function IntegrationsPage() {
           )}
           <div className="px-4 py-2 border-t border-[var(--border-default)] mono text-2xs text-text-muted flex items-center justify-between">
             <span>HMAC: X-VMR-Signature = sha256=HMAC(secret,rawBody) • CEF: CEF:0|VMR|Remediation|1.0|...|cs1=CVE</span>
-            <span>{dispatches.length} shown • total {dispatches.length}</span>
+            <span>{dispatches.length} most recent shown{dispatches.length >= DISPATCH_WINDOW ? " — older dispatches are not listed here" : ""}</span>
           </div>
         </Card>
 

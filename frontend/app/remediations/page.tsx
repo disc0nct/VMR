@@ -90,6 +90,13 @@ export default function RemediationsPage() {
   // (GET /remediations/counts — no rows, exact past any queue size).
   const [serverTotal, setServerTotal] = useState(0);
   const [statusCounts, setStatusCounts] = useState<Record<string, number>>({});
+  // Exact UNFILTERED task total from GET /remediations/counts (`total`).
+  // The "All" tab used to badge `tasks.length`, which is the current page
+  // window (<= pageSize) while every other tab badged a server-exact count -
+  // so "All (15)" sat next to "Failed (812)" on a healthy queue. The endpoint
+  // already computes it (backend routes.ts:634 sums the groupBy); the console
+  // was throwing it away.
+  const [countsTotal, setCountsTotal] = useState<number | null>(null);
   const [devices, setDevices] = useState<any[]>([]);
   const [findings, setFindings] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
@@ -244,6 +251,10 @@ export default function RemediationsPage() {
       try {
         const cj = await fetchApi(`/remediations/counts`);
         if (cj && typeof cj.counts === "object") setStatusCounts(cj.counts);
+        // `total` is the sum over every status - the honest "All" badge.
+        // Null when an older backend omits it; the badge then falls back to the
+        // sum of the per-status counts rather than to the page window.
+        if (cj && typeof cj.total === "number" && Number.isFinite(cj.total)) setCountsTotal(cj.total);
       } catch { /* stale badges beat a broken page */ }
       const tot = typeof t.total === "number" && Number.isFinite(t.total) ? t.total : (t.tasks || []).length;
       setServerTotal(tot);
@@ -349,6 +360,9 @@ export default function RemediationsPage() {
     ...statusCounts,
     in_progress: (statusCounts.dispatched || 0) + (statusCounts.executing || 0),
   };
+  // "All" must be the same KIND of number as every other tab: exact, from the
+  // server. `tasks.length` is the current page window.
+  const allCount = countsTotal ?? Object.values(statusCounts).reduce((a, b) => a + (Number(b) || 0), 0);
 
   // No window keydown Esc closers: every overlay below is a HeroUI
   // Modal/AlertDialog with onOpenChange — RAC already dismisses on Esc. A
@@ -656,7 +670,7 @@ export default function RemediationsPage() {
               <Tabs.ListContainer>
                 <Tabs.List aria-label="Status filter">
                   {STATUSES.map(s => {
-                    const n = s === "All" ? tasks.length : (counts[s] || 0);
+                    const n = s === "All" ? allCount : (counts[s] || 0);
                     const Icon = STATUS_ICONS[s];
                     return (
                       // Tighten horizontal padding via inline style: the
@@ -1318,11 +1332,15 @@ export default function RemediationsPage() {
           <span>{paged.length} of {filtered.length} shown (page {safePage}/{totalPages}) • auto-refresh 10s</span>
         </div>
       </Content>
-      {msg && (
-        <div className={`fixed bottom-4 right-4 z-50 max-w-sm px-4 py-2.5 rounded-lg border shadow-xl mono text-xs ${/fail|error/i.test(msg) ? "bg-vermilion text-white border-vermilion" : "bg-surface border-[var(--border-default)] text-text-primary"}`}>
-          {msg}
-        </div>
-      )}
+      {/* Queue action feedback (Approve/Dispatch/Verify/Rollback) goes through
+          the shared PopupToast, which this page already imported and already
+          used for auto-remediation. The bespoke div this replaces had no
+          role="status" and no aria-live, so a screen-reader user got no
+          announcement at all of whether the action they pressed succeeded -
+          and its danger/success colour came from a `/fail|error/i` regex
+          over the message, which the shared helper keeps only as a fallback
+          and which is not, on its own, a live region. */}
+      <PopupToast message={msg} onClose={() => setMsg("")} />
     </Shell>
   );
 }

@@ -99,6 +99,12 @@ export function installDomStub(): void {
   };
   g.window = win;
   g.matchMedia = win.matchMedia;
+  // Pages call rAF for post-action scrolling; Node has no such global, and an
+  // effect that touches it must not fail the test for that reason alone.
+  if (typeof (g as { requestAnimationFrame?: unknown }).requestAnimationFrame !== "function") {
+    g.requestAnimationFrame = (cb: (t: number) => void) => setTimeout(() => cb(0), 0) as unknown as number;
+    g.cancelAnimationFrame = (h: number) => clearTimeout(h as unknown as NodeJS.Timeout);
+  }
 }
 
 /* ------------------------------------------------------------------ *
@@ -171,6 +177,27 @@ export function nodeText(node: unknown): string {
 export function hasText(root: unknown, text: string | RegExp): boolean {
   const re = typeof text === "string" ? new RegExp(escapeRe(text), "i") : text;
   return re.test(nodeText(root));
+}
+
+/**
+ * Text of the WHOLE tree, including nodes passed in slot props.
+ *
+ * `nodeText`/`hasText` descend `props.children` only, which is right for a
+ * subtree but silently misses anything a page hands a component as a slot —
+ * `<Card actions={<Button>Run audit now</Button>}>` has no such button under
+ * `children`. `allText` walks every prop, so an assertion about a card action
+ * or a tooltip does not have to be weakened into "the page's children".
+ */
+export function allText(root: unknown): string {
+  const parts: string[] = [nodeText(root)];
+  walk(root, (el) => { parts.push(nodeText(el)); });
+  return parts.join(" \u0001 ");
+}
+
+/** `allText` + a match test. */
+export function treeHasText(root: unknown, text: string | RegExp): boolean {
+  const re = typeof text === "string" ? new RegExp(escapeRe(text), "i") : text;
+  return re.test(allText(root));
 }
 
 /**

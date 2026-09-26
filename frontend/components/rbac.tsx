@@ -23,6 +23,11 @@ export type Role = "SuperAdmin" | "TenantAdmin" | "Analyst" | "Operator" | "Audi
 // - UNKNOWN actions FAIL CLOSED (deny for every role, SuperAdmin included).
 // - Action names are stable API (findings/devices/policies pages + tests
 //   reference triage/approve/delete_device/etc. — never rename).
+// - EVERY role array is written ASCENDING by privilege
+//   (Viewer < Auditor < Analyst < Operator < TenantAdmin < SuperAdmin), so
+//   entries[0] is the minimum role. That ordering is what MIN_ROLE_FOR reads,
+//   and rbac.test.ts asserts it, so a descending entry cannot quietly make a
+//   "Requires X" string name the wrong role again.
 const PERM_MAP: Record<string, string[]> = {
   triage: ["Analyst", "Operator", "TenantAdmin", "SuperAdmin"],
   approve: ["Analyst", "Operator", "TenantAdmin", "SuperAdmin"],
@@ -36,7 +41,9 @@ const PERM_MAP: Record<string, string[]> = {
   // Mirrors backend report routes: requireRole('SuperAdmin','TenantAdmin',
   // 'Analyst','Operator') on GET /reports/export/csv. Auditor/Viewer are
   // read-only and 403 there, so the console must not offer the button.
-  export_reports: ["SuperAdmin", "TenantAdmin", "Analyst", "Operator"],
+  // ORDER = ascending privilege (see the table header), which is why this one
+  // is written Analyst-first even though the backend lists it SuperAdmin-first.
+  export_reports: ["Analyst", "Operator", "TenantAdmin", "SuperAdmin"],
   // Mirrors the backend triage RoleGate (vuln/routes.ts triageFindingById):
   // Analyst+ may triage and mark false positives; `dismissed` and
   // `risk_accepted` demand order >= 3 (Operator) AND a written justification.
@@ -52,6 +59,24 @@ export function roleCan(role: string | null | undefined, action: string): boolea
   const allowed = PERM_MAP[action];
   if (!allowed) return false; // fail closed: unknown actions are denied
   return allowed.includes(role);
+}
+
+/**
+ * The MINIMUM role each action names, for "Requires X" copy.
+ *
+ * Derived from PERM_MAP, not a second table: the Policies page used to say
+ * "Requires SuperAdmin role" for delete_policy while `can("delete_policy")` is
+ * Operator+, so an Operator who COULD delete was told they could not. Every
+ * "you cannot do this" string in the console must come from here or from
+ * PERM_MAP, or the copy and the gate drift apart again.
+ */
+export const MIN_ROLE_FOR: Record<string, string> = Object.fromEntries(
+  Object.entries(PERM_MAP).map(([action, roles]) => [action, roles[0] ?? "Operator"]),
+);
+
+/** The role an action needs, or "Operator" for an unknown action (fail closed). */
+export function minRoleFor(action: string): string {
+  return MIN_ROLE_FOR[action] ?? "Operator";
 }
 
 /**
@@ -78,20 +103,9 @@ export function RoleGate({ action, roles, children, fallback }: { action?: strin
 export function DisabledWithReason({ action, children }: { action: string; children: React.ReactNode }) {
   const { can, role } = useRole();
   if (can(action)) return <>{children}</>;
-  const needed: Record<string, string> = {
-    triage: "Analyst",
-    approve: "Analyst",
-    dispatch: "Analyst",
-    create_policy: "Operator",
-    delete_policy: "Operator",
-    create_user: "SuperAdmin",
-    rollback: "Operator",
-    delete_device: "Operator",
-    view_audit: "Auditor",
-    export_reports: "Analyst",
-    dismiss_finding: "Operator",
-  };
-  const need = needed[action] || "Operator";
+  // From PERM_MAP, not a hand-maintained copy: the two had already drifted
+  // (delete_policy is Operator+ but the old local table said SuperAdmin).
+  const need = minRoleFor(action);
   return (
     <span title={`Requires ${need} role — you are ${role || "not signed in"}`} className="inline-flex">
       <span className="opacity-50 pointer-events-none">{children}</span>

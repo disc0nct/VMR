@@ -18,6 +18,7 @@ import { fetchApi } from "../../../components/api";
 import { pkgCell } from "../../../lib/finding-package";
 import { submitRemediationTask } from "../../../components/remediation-actions";
 import { RemediateKbModal } from "../../../components/remediate-kb-modal";
+import { resolveRollbackTarget, rollbackTargetLabel } from "../../../lib/device-rollback";
 
 
 const NO_EVIDENCE_MSG = "No evidence recorded yet — run a remediation and verify to generate before/after attestation";
@@ -126,6 +127,10 @@ export default function DevicePage() {
   const [kbPrompt, setKbPrompt] = useState<any | null>(null);
   const [rollbackOpen, setRollbackOpen] = useState(false);
   const [rollbackReason, setRollbackReason] = useState("operator rollback");
+  // Which task the operator is rolling back. Empty means "not chosen yet" -
+  // the old code read that as "the first success row", so an ambiguous host
+  // silently rolled back an arbitrary task. See lib/device-rollback.ts.
+  const [rollbackTaskId, setRollbackTaskId] = useState("");
   const [rebootOpen, setRebootOpen] = useState(false);
   const [rebootDelay, setRebootDelay] = useState("60");
   const [rebootMessage, setRebootMessage] = useState("VMR scheduled reboot");
@@ -390,10 +395,12 @@ export default function DevicePage() {
   }
 
   async function handleRemediate(target?: any) {    const f = target || remTarget;
+    if (actionBusy) return;
     if (!f) {
       setStatusMsg("No findings to remediate");
       return;
     }
+    setActionBusy("remediate");
     try {
       // Single routing contract shared with dashboard + findings queue
       // (components/remediation-actions.ts) — KB/OS/lang handling lives there.
@@ -402,30 +409,50 @@ export default function DevicePage() {
     } catch (e: any) {
       setStatusMsg(e?.status ? `Remediate failed: ${String(e.message || e.status).slice(0, 80)}` : `Remediate error: ${String(e?.message || e).slice(0, 80)}`);
     }
+    setActionBusy(null);
   }
 
+  // Rollback target: the operator's explicit choice, or blocked. The old
+  // `tasks.find(success) || tasks[0]` picked an arbitrary row on a host with
+  // more than one remediation.
+  const rollback = resolveRollbackTarget(tasks, rollbackTaskId);
+
+  // Single-flight: Remediate / Snapshot / Reboot each mint a FRESH
+  // Idempotency-Key per call and the server does not dedupe, so a double-click
+  // created two pending_approval tasks - two approval cycles and two patch
+  // attempts on the host. The Findings page and the dashboard already guard
+  // this; the device page did not.
+  const [actionBusy, setActionBusy] = useState<string | null>(null);
+
   async function confirmRollback() {
-    const target = tasks.find((t: any) => t.status === "success") || tasks[0];
-    if (!target) {
-      setStatusMsg("No remediation to rollback");
+    if (actionBusy) return;
+    const { task, blocked } = rollback;
+    if (!task) {
+      setStatusMsg(blocked || "No remediation to rollback");
       setRollbackOpen(false);
       return;
     }
     const reason = rollbackReason.trim() || "operator rollback";
     setRollbackOpen(false);
+    setActionBusy("rollback");
     try {
-      const j = await fetchApi(`/remediations/${target.id}/rollback`, {
+      // Name the task in the confirmation, so the audit trail of the click and
+      // the POST agree on which task moved.
+      const j = await fetchApi(`/remediations/${task.id}/rollback`, {
         method: "POST",
         json: { reason },
       });
-      setStatusMsg(`Rollback dispatched: ${j.rollbackTask?.id || j.task?.id}`);
+      setStatusMsg(`Rollback dispatched for ${rollbackTargetLabel(task)} → ${j.rollbackTask?.id || j.task?.id}`);
       refreshTasks();
     } catch (e: any) {
       setStatusMsg(e?.status ? `Rollback failed: ${String(e.message || e.status).slice(0, 80)}` : `Rollback error: ${String(e?.message || e).slice(0, 80)}`);
     }
+    setActionBusy(null);
   }
 
   async function handleSnapshot() {
+    if (actionBusy) return;
+    setActionBusy("snapshot");
     try {
       const j = await fetchApi("/remediations", {
         method: "POST",
@@ -436,12 +463,15 @@ export default function DevicePage() {
     } catch (e: any) {
       setStatusMsg(e?.status ? `Snapshot failed: ${String(e.message || e.status).slice(0, 80)}` : "Network error — couldn't reach the API (is backend on :3001?)");
     }
+    setActionBusy(null);
     setTimeout(() => setStatusMsg(""), 6000);
   }
 
   async function confirmReboot() {
+    if (actionBusy) return;
     const delay = Math.max(0, Math.min(3600, Number(rebootDelay) || 0));
     setRebootOpen(false);
+    setActionBusy("reboot");
     try {
       const j = await fetchApi("/remediations", {
         method: "POST",
@@ -452,6 +482,7 @@ export default function DevicePage() {
     } catch {
       setStatusMsg("Network error — couldn't reach the API (is backend on :3001?)");
     }
+    setActionBusy(null);
     setTimeout(() => setStatusMsg(""), 6000);
   }
 
@@ -562,7 +593,7 @@ export default function DevicePage() {
               </Select>
             )}
             {canApprove ? (
-              <Button variant="primary" onClick={() => handleRemediate()} disabled={!remTarget}>
+              <Button variant="primary" onClick={() => handleRemediate()} disabled={!remTarget || !!actionBusy}>
                 <Wrench size={14} className="shrink-0" />Remediate
               </Button>
             ) : (
@@ -576,7 +607,7 @@ export default function DevicePage() {
               </Tooltip>
             )}
             {canApprove ? (
-              <Button variant="ghost" onClick={() => setRollbackOpen(true)} disabled={!tasks.length}>
+              <Button variant="ghost" onClick={() => { setRollbackTaskId(""); setRollbackOpen(true); }} disabled={!rollback.options.length || !!actionBusy}>
                 <Undo2 size={14} className="shrink-0" />Rollback
               </Button>
             ) : (
@@ -604,7 +635,7 @@ export default function DevicePage() {
               </Tooltip>
             )}
             {canApprove ? (
-              <Button variant="secondary" onClick={handleSnapshot}>
+              <Button variant="secondary" onClick={handleSnapshot} disabled={!!actionBusy}>
                 <Camera size={14} className="shrink-0" />Snapshot
               </Button>
             ) : (
@@ -618,7 +649,7 @@ export default function DevicePage() {
               </Tooltip>
             )}
             {canApprove ? (
-              <Button variant="ghost" onClick={() => setRebootOpen(true)}>
+              <Button variant="ghost" onClick={() => setRebootOpen(true)} disabled={!!actionBusy}>
                 <Power size={14} className="shrink-0" />Reboot
               </Button>
             ) : (
@@ -792,9 +823,24 @@ export default function DevicePage() {
           actions={
             <div className="flex items-center gap-2">
               <Link href="/posture" className="mono text-xs text-accent hover:underline">Open Posture page →</Link>
-              <Button variant="secondary" disabled={postureBusy} onClick={runPostureAudit}>
-                <Radar size={14} className="shrink-0" />{postureBusy ? "Requested..." : "Run audit now"}
-              </Button>
+              {/* Same gate as app/posture/page.tsx (`canAct`). Requesting an
+                  audit is a write (POST /posture/devices/:id/audit-request) and
+                  every sibling action on this page is gated — a Viewer saw an
+                  enabled button here and ate "Posture audit failed: 403". */}
+              {canApprove ? (
+                <Button variant="secondary" disabled={postureBusy} onClick={runPostureAudit}>
+                  <Radar size={14} className="shrink-0" />{postureBusy ? "Requested..." : "Run audit now"}
+                </Button>
+              ) : (
+                <Tooltip>
+                  <Tooltip.Trigger>
+                    <span className="inline-flex">
+                      <Button variant="secondary" disabled><Radar size={14} className="shrink-0" />Run audit now</Button>
+                    </span>
+                  </Tooltip.Trigger>
+                  <Tooltip.Content>Requires Operator+ to request a posture audit</Tooltip.Content>
+                </Tooltip>
+              )}
             </div>
           }
         >
@@ -1391,7 +1437,43 @@ export default function DevicePage() {
               <Modal.Heading>Rollback remediation</Modal.Heading>
             </Modal.Header>
             <Modal.Body>
-              <div>
+              <div className="space-y-3">
+                {/* The task that will be rolled back, NAMED. This modal used to
+                    carry no task identity at all while the POST targeted
+                    `tasks.find(success) || tasks[0]` - a rollback is a
+                    state-changing audited action, not a guess. */}
+                {rollback.options.length ? (
+                  rollback.ambiguous ? (
+                    <div>
+                      <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Task to roll back *</Label>
+                      <Select
+                        aria-label="Task to roll back"
+                        selectedKey={rollbackTaskId || null}
+                        onSelectionChange={(k: any) => setRollbackTaskId(String(k ?? ""))}
+                      >
+                        <Select.Popover>
+                          <ListBox>
+                            {rollback.options.map((o) => (
+                              <ListBox.Item key={o.id} id={o.id} textValue={o.label}>
+                                {o.label}
+                                <ListBox.ItemIndicator />
+                              </ListBox.Item>
+                            ))}
+                          </ListBox>
+                        </Select.Popover>
+                      </Select>
+                    </div>
+                  ) : (
+                    <div className="text-xs text-text-secondary">
+                      <span className="font-mono uppercase text-2xs text-text-muted mr-1">Task</span>
+                      <span className="mono">{rollbackTargetLabel(rollback.task)}</span>
+                    </div>
+                  )
+                ) : null}
+                {rollback.blocked && (
+                  <p className="text-2xs mono text-danger">{rollback.blocked}</p>
+                )}
+                <div>
                 <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Reason (audited) *</Label>
                 <TextField value={rollbackReason} onChange={setRollbackReason} className="w-full">
                   <Input
@@ -1399,11 +1481,12 @@ export default function DevicePage() {
                     className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary placeholder:text-text-muted focus:border-accent outline-none"
                   />
                 </TextField>
+                </div>
               </div>
             </Modal.Body>
             <Modal.Footer>
               <Button variant="secondary" onClick={() => setRollbackOpen(false)}>Cancel</Button>
-              <Button variant="primary" onClick={confirmRollback} disabled={!rollbackReason.trim()}><Check size={14} className="shrink-0" />Confirm</Button>
+              <Button variant="primary" onClick={confirmRollback} disabled={!rollbackReason.trim() || !!rollback.blocked || !!actionBusy}><Check size={14} className="shrink-0" />Confirm</Button>
             </Modal.Footer>
           </Modal.Dialog>
         </Modal.Container>
@@ -1442,7 +1525,7 @@ export default function DevicePage() {
             </Modal.Body>
             <Modal.Footer>
               <Button variant="secondary" onClick={() => setRebootOpen(false)}>Cancel</Button>
-              <Button variant="primary" onClick={confirmReboot}><Power size={14} className="shrink-0" />Reboot host</Button>
+              <Button variant="primary" onClick={confirmReboot} disabled={!!actionBusy}><Power size={14} className="shrink-0" />Reboot host</Button>
             </Modal.Footer>
           </Modal.Dialog>
         </Modal.Container>
