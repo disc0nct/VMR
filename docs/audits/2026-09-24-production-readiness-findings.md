@@ -17,7 +17,7 @@
 | --- | --- | --- | --- |
 | `FE` | Frontend | `FE-001`–`FE-032` (includes remediation-phase additions) | `FE-033` |
 | `BE` | Backend/API/ORM | `BE-001`–`BE-034` | `BE-035` |
-| `WK` | Workers | `WK-001`–`WK-028` (with merged alias rows) | `WK-029` |
+| `WK` | Workers | `WK-001`–`WK-029` (with merged alias rows) | `WK-030` |
 | `AG` | Agent | `AG-001`–`AG-030` (with merged alias rows) | `AG-031` |
 | `OP` | Operations | `OP-001`–`OP-021` (with merged alias rows) | `OP-022` |
 
@@ -30,11 +30,11 @@ The former `OP-001` allocator was stale. Task 11 assigns operations IDs through 
 | Severity | Definition | Confirmed | Open | Fixed | Rejected lane candidates | Deferred contract/runtime records |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | P0 | Security breach, data loss/corruption, unsafe external action, or platform-wide outage. | 10 | 0 | 10 | 0 | 0 |
-| P1 | Incorrect state or remediation, silent failure, race, persistent inconsistency, or user-blocking runtime fault. | 83 | 76 | 7 | 0 | 0 |
+| P1 | Incorrect state or remediation, silent failure, race, persistent inconsistency, or user-blocking runtime fault. | 84 | 76 | 8 | 0 | 0 |
 | P2 | Significant UI/UX inconsistency, performance bottleneck, observability gap, or operational fragility. | 46 | 37 | 9 | 0 | 0 |
 | P3 | Maintainability, documentation, or cosmetic polish. | 1 | 1 | 0 | 0 | 0 |
 
-Confirmed canonical rows: **140**. **114 open, 26 fixed.** The summary excludes 58 lane-rejected candidates and the explicitly listed contract/runtime records; those are not silently promoted.
+Confirmed canonical rows: **141**. **114 open, 27 fixed.** The summary excludes 58 lane-rejected candidates and the explicitly listed contract/runtime records; those are not silently promoted.
 
 **All ten P0 rows are now fixed**, including the two the independent frontend review re-severity'd (`FE-001`, `FE-002`) after finding them materially worse than first written. P0 closure is evidenced by a live 36/36 end-to-end run against a real, migrated database — not by unit tests alone.
 
@@ -42,9 +42,9 @@ Confirmed canonical rows: **140**. **114 open, 26 fixed.** The summary excludes 
 
 `FE-002` is fixed at the application layer — the duplicate check and the insert are one call in one transaction — but **without a unique index two genuinely simultaneous requests can still both win the read**. The transaction is `Serializable` on PostgreSQL (the loser becomes the same 409 via `P2034`) and SQLite serialises writers, so the window is narrow. Closing it completely requires a partial unique index migration; that is a follow-up, not a claim of completion.
 
-The confirmed total moved from 131 to 140 during remediation: nine rows were added (`FE-025`–`FE-032`, `WK-028`) and four existing rows were re-severity'd by an independent frontend review that found them materially worse than first written — `FE-001` P2→P0, `FE-002` P1→P0, `FE-015` P2→P1, `FE-021` P2→P1. Re-severity moves a row between columns and so does not change the confirmed total.
+The confirmed total moved from 131 to 141 during remediation: ten rows were added (`FE-025`–`FE-032`, `WK-028`, `WK-029`) and four existing rows were re-severity'd by an independent frontend review that found them materially worse than first written — `FE-001` P2→P0, `FE-002` P1→P0, `FE-015` P2→P1, `FE-021` P2→P1. Re-severity moves a row between columns and so does not change the confirmed total.
 
-The 26 fixed rows are the six original P0 findings; `FE-001`/`FE-002`; `FE-025`/`FE-026` (the P0 frontend contract regression); `FE-027`, `FE-028`, `FE-029`, `FE-030`; the frontend batch (`FE-003`, `FE-004`, `FE-014`, `FE-017`, `FE-018`, `FE-020`, `FE-022`, `FE-023`, `FE-024`, `FE-031`, `FE-032`); and `WK-028`.
+The 27 fixed rows are the six original P0 findings; `FE-001`/`FE-002`; `FE-025`/`FE-026` (the P0 frontend contract regression); `FE-027`, `FE-028`, `FE-029`, `FE-030`; the frontend batch (`FE-003`, `FE-004`, `FE-014`, `FE-017`, `FE-018`, `FE-020`, `FE-022`, `FE-023`, `FE-024`, `FE-031`, `FE-032`); `WK-028`; and `WK-029`.
 
 Two things are deliberately **not** counted as verified:
 
@@ -205,6 +205,7 @@ The frontend review's central observation is worth stating once, because it expl
 | `FE-030` | P1 | Frontend | **fixed** | frontend/app/reports/page.tsx:152; backend/src/modules/report/routes.ts:741-744 | Operator downloads an evidence bundle or exports CSV. | `bundle.zip` was requested with no `deviceId` and the page had no device selector, so the backend answered a hard **400 for every non-SuperAdmin role**; and the CSV button was shown to Auditor/Viewer, who get 403. | `a09a723` | Already fixed in `a09a723` by adding a UI device selector and gating the export. The backend rule is a tenant-isolation guard and is deliberately left intact. Page-level test added; 5 of 5 fail on revert. |
 | `FE-031` | P2 | Frontend | **fixed** | frontend/app/devices/[id]/page.tsx:392,428,442 | Operator double-clicks Remediate / Snapshot / Reboot on a device. | No single-flight guard (the Findings and Dashboard pages both have one). `submitRemediationTask` minted a **fresh** `Idempotency-Key` per call and the single-create path has no per-finding dedupe, so a double-click created two `pending_approval` tasks: two approval cycles and two patch attempts on the host. | `830c3ef` | One shared `actionBusy` guard plus a disabled state. `device-actions.test.tsx` — "a double-clicked Snapshot creates ONE task"; 3 of 3 fail on revert. |
 | `FE-032` | P2 | Frontend | **fixed** | backend/src/modules/auth/routes.ts:238; backend/src/main.ts:94 | Developer running the default (non-production) launcher visits a third-party page. | The session cookie was downgraded to `SameSite=None; Secure` on localhost, and CORS accepted requests with **no `Origin` header**, so a cross-site simple POST carried the cookie and executed. No production exposure (TLS + Bearer on writes), but a live local CSRF hole given that the default launcher is the non-production mode. | `ae8fa22` | `SameSite=Lax` + a cookie-write origin guard + a console CSP. `fe032-csrf-cookie.test.ts` (20) and `csp.test.ts` (5); reverting routes fails 3, reverting `main.ts` fails 1 (wiring), reverting `next.config.js` fails all 5. |
+| `WK-029` | P1 | Workers | **fixed** | backend/src/lib/nats.ts; backend/.env | Every command dispatch: scan trigger, remediation dispatch, rollback, posture command, self-update. | `backend/.env` sets `NATS_URL=nats://nats:4222` while no broker runs — the documented default, since AGENTS.md states NATS is unwired and nothing consumes it. `getNatsConnection` set `client = null` on failure, which looks like caching but is not: nothing stopped the next call from dialling again, so every publish paid a full connect attempt. There was also no connect timeout, so a blackholed address blocked one publish for ~20s. | `3dce256` | Found by measurement, not reading: `POST /scans/trigger` took 3,156 ms while every other endpoint answered in 4-143 ms, and server-side instrumentation put 2,715 ms inside `publishCommand`. Live after the fix: 43/20/20/18 ms. Out of process against a blackholed address: 20,001 ms per publish → 2,001 ms once, then 0 ms. The Redis transport already had this guard (`negativeUntil`); NATS did not, and that asymmetry is what kept the cost invisible. |
 | `WK-028` | P1 | Workers | **fixed** | backend/src/worker/ingest-queue.ts | Ingest queue records a terminal transition. | Two defects. (1) `waitForIngestJob` mapped a null read straight to `'done'`, and `readJobFile` returns null for *not written yet* **and** for a transient partial read, so a still-pending job was reported finished — this was the campaign-long "flaky" `expected 'done' to be 'dead'`, recorded as a product flake for the whole campaign when it was never one. (2) Every transition wrote the state file **before** appending the journal, but replay recovery trusts the journal, so a crash in that window left a record marked `dead` with no `dead` event in the durable trail — the dead-letter could never be accounted for. | `10eb986` | New `ingest-wait-terminal.test.ts` (4 cases) fails on the old waiter. 4 consecutive runs at 11/11 (was 1-in-4 failing); full backend suite 204/204 files. |
 
 ### Cross-fix conflict resolved during integration (not a new row)
