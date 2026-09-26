@@ -2,6 +2,7 @@ import { Router } from 'express';
 import bcrypt from 'bcryptjs';
 import { z } from 'zod';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
+import { asyncHandler } from '../../middleware/async-handler.js';
 
 export const usersRouter = Router();
 
@@ -18,7 +19,7 @@ const updateSchema = z.object({
 });
 
 // Guard middleware is applied globally in main.ts (SuperAdmin-only for users management)
-usersRouter.get('/', async (_req, res, next) => {
+usersRouter.get('/', asyncHandler(async (_req, res, next) => {
   try {
     if (!(await isDbAvailable())) return res.status(503).json({ error: 'Users management requires DB' });
     const users = await prisma.user.findMany({
@@ -27,9 +28,9 @@ usersRouter.get('/', async (_req, res, next) => {
     });
     res.json({ users, total: users.length, roles: ROLES, source: 'db' });
   } catch (e) { next(e); }
-});
+}));
 
-usersRouter.post('/', async (req, res, next) => {
+usersRouter.post('/', asyncHandler(async (req, res, next) => {
   const parsed = createSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.issues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; ') });
   try {
@@ -45,9 +46,9 @@ usersRouter.post('/', async (req, res, next) => {
     try { const a: any = await import('../audit/routes.js'); await a.appendAudit({ action: 'user.created', targetType: 'user', targetId: user.id, afterJson: { email, role } }); } catch {}
     res.status(201).json({ user });
   } catch (e) { next(e); }
-});
+}));
 
-usersRouter.patch('/:id', async (req, res, next) => {
+usersRouter.patch('/:id', asyncHandler(async (req, res, next) => {
   const parsed = updateSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.issues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; ') });
   try {
@@ -88,9 +89,9 @@ usersRouter.patch('/:id', async (req, res, next) => {
     try { const a: any = await import('../audit/routes.js'); await a.appendAudit({ action: 'user.updated', targetType: 'user', targetId: user.id, afterJson: { ...parsed.data, sessionsRevoked: !!identityChanged } }); } catch {}
     res.json({ user });
   } catch (e) { next(e); }
-});
+}));
 
-usersRouter.delete('/:id', async (req, res, next) => {
+usersRouter.delete('/:id', asyncHandler(async (req, res, next) => {
   try {
     if (!(await isDbAvailable())) return res.status(503).json({ error: 'Users management requires DB' });
     const existing = await prisma.user.findUnique({ where: { id: req.params.id } });
@@ -107,4 +108,4 @@ usersRouter.delete('/:id', async (req, res, next) => {
     try { const a: any = await import('../audit/routes.js'); await a.appendAudit({ action: 'user.deleted', targetType: 'user', targetId: existing.id, beforeJson: { email: existing.email, role: existing.role, sessionsRevoked: true } }); } catch {}
     res.json({ ok: true });
   } catch (e) { next(e); }
-});
+}));

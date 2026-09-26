@@ -9,6 +9,7 @@ import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb, parseJsonField, isSqliteUrl } from '../../lib/db.js';
 import { matchesVuln, buildAliasIndex, candidateVulns } from '../../lib/version.js';
 import { getJwtSecret } from '../../lib/vault.js';
+import { asyncHandler } from '../../middleware/async-handler.js';
 
 export const vulnRouter = Router();
 
@@ -103,7 +104,7 @@ export function normalizeSeverityBand(raw: unknown): { gte: number; lte?: number
   return SEVERITY_BANDS[key] ?? null;
 }
 
-vulnRouter.get('/', async (req, res) => {
+vulnRouter.get('/', asyncHandler(async (req, res) => {
   const kev = req.query.kev === 'true' ? true : req.query.kev === 'false' ? false : undefined;
   const status = req.query.status as string | undefined;
   const riskMin = req.query.risk_min ? parseInt(req.query.risk_min as string, 10) : req.query.riskMin ? parseInt(req.query.riskMin as string, 10) : undefined;
@@ -536,9 +537,9 @@ vulnRouter.get('/', async (req, res) => {
     return kbHintMem ? { findings: page, total, limit, offset, stats, scopedStats, source: 'fallback', kbHint: kbHintMem, ...noticeMem } : { findings: page, total, limit, offset, stats, scopedStats, source: 'fallback', ...noticeMem };
   });
   res.json(result);
-});
+}));
 
-vulnRouter.get('/:id', async (req, res) => {
+vulnRouter.get('/:id', asyncHandler(async (req, res) => {
   const data = await withDb(async () => {
     const f: any = await prisma.finding.findUnique({ where: { id: req.params.id }, include: { vulnerability: true, device: true } });
     if (!f) return null;
@@ -591,7 +592,7 @@ vulnRouter.get('/:id', async (req, res) => {
     }
   }
   res.json(data);
-});
+}));
 
 const TRIAGE_ROLE_ORDER: Record<string, number> = { Viewer: 0, Auditor: 1, Analyst: 2, Operator: 3, TenantAdmin: 4, SuperAdmin: 5 };
 
@@ -710,7 +711,7 @@ export async function triageFindingById(id: string, opts: { role: string | null;
   return result;
 }
 
-vulnRouter.post('/bulk', async (req, res) => {
+vulnRouter.post('/bulk', asyncHandler(async (req, res) => {
   // Optimized batch triage: ONE request for up to 100 findings (single HTTP
   // round-trip; per-row indexed updates; serial hash-chained audits).
   const { role, actorId } = getRoleFromReq(req);
@@ -744,9 +745,9 @@ vulnRouter.post('/bulk', async (req, res) => {
   }
   const ok = results.filter((r: any) => r.ok).length;
   res.json({ results, ok, failed: results.length - ok });
-});
+}));
 
-vulnRouter.post('/:id/triage', async (req, res) => {
+vulnRouter.post('/:id/triage', asyncHandler(async (req, res) => {
   const { role, actorId } = getRoleFromReq(req);
   // P1 Task 5: same typed gate as the bulk door — a triage write with an
   // unidentifiable tenant is refused, never attempted against every tenant.
@@ -759,9 +760,9 @@ vulnRouter.post('/:id/triage', async (req, res) => {
     const eb = toErrorBody(e);
     return res.status(eb.status).json(eb.body);
   }
-});
+}));
 
-vulnRouter.get('/vulns/list', async (_req, res) => {
+vulnRouter.get('/vulns/list', asyncHandler(async (_req, res) => {
   // Design note (round-8 finding 9, reviewer-confirmed CORRECT): the
   // vulnerability CATALOG is tenant-global by design — CVE rows carry no
   // tenant column (one CVE is the same CVE for every tenant). FINDINGS are
@@ -774,13 +775,13 @@ vulnRouter.get('/vulns/list', async (_req, res) => {
     return { vulnerabilities: vulns, source: 'fallback' };
   });
   res.json(data);
-});
+}));
 
 // Correlation endpoint: data-driven matcher (lib/version.js) over ALL vulns —
 // alias token match + semantic version < fixedVersion. No hardcoded CVE rules.
 const MAX_CORRELATE_ENTRIES = 2000;
 const MAX_CORRELATE_STR = 512;
-vulnRouter.post('/correlate', async (req, res) => {
+vulnRouter.post('/correlate', asyncHandler(async (req, res) => {
   const { software } = req.body as { software: Array<{ name: string; version: string; cpe?: string }> };
   if (!Array.isArray(software)) return res.status(400).json({ error: 'software array required' });
   if (software.length > MAX_CORRELATE_ENTRIES) return res.status(413).json({ error: `software array too large (max ${MAX_CORRELATE_ENTRIES})` });
@@ -813,4 +814,4 @@ vulnRouter.post('/correlate', async (req, res) => {
     return { matches: correlate(vulns), source: 'fallback' };
   });
   res.json(result);
-});
+}));

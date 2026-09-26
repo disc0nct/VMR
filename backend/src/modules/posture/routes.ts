@@ -8,6 +8,7 @@ import { deriveCommandArtifacts, type CommandEnvelopeV1 } from '../../lib/comman
 import { serverKeyId } from '../../lib/pki.js';
 import { POSTURE_CATALOG, postureCatalogFor } from '../../lib/posture-catalog.js';
 import { hashPayloadShort } from '../../lib/hash.js';
+import { asyncHandler } from '../../middleware/async-handler.js';
 
 /**
  * AG-001: the posture producer seam. Posture has its own lifecycle
@@ -160,7 +161,7 @@ async function catalogStaleConflict(rem: any): Promise<any | null> {
 
 // --- 1. Audit requests ---------------------------------------------------
 
-postureRouter.post('/devices/:id/audit-request', async (req, res) => {
+postureRouter.post('/devices/:id/audit-request', asyncHandler(async (req, res) => {
   const actor = jwtActor((req as any).user);
   if (!actor) return res.status(401).json({ error: 'Authentication required' });
   const result = await withDb(async () => {
@@ -190,7 +191,7 @@ postureRouter.post('/devices/:id/audit-request', async (req, res) => {
   });
   if (!result) return res.status(404).json({ error: 'Device not found' });
   return res.json({ ok: true, ...result });
-});
+}));
 
 // Called by the posture ingestion route: a fresh report proves any running
 // request for this device completed.
@@ -242,7 +243,7 @@ const createRemediationSchema = z.object({
 });
 
 // Fleet-wide / per-device listing with the latest audit context.
-postureRouter.get('/devices/:id/remediations', async (req, res) => {
+postureRouter.get('/devices/:id/remediations', asyncHandler(async (req, res) => {
   const { deviceInTenant } = await import('../../lib/tenant.js');
   let allowed: any = null;
   try { allowed = await deviceInTenant(req.params.id, req); } catch { return res.status(500).json({ error: 'Tenant check failed' }); }
@@ -256,9 +257,9 @@ postureRouter.get('/devices/:id/remediations', async (req, res) => {
     return rows.map(withProvenance);
   }, async () => []);
   return res.json({ remediations: result || [] });
-});
+}));
 
-postureRouter.get('/remediations', async (req, res) => {
+postureRouter.get('/remediations', asyncHandler(async (req, res) => {
   const deviceId = typeof req.query.deviceId === 'string' ? req.query.deviceId : undefined;
   if (deviceId) {
     const { deviceInTenant } = await import('../../lib/tenant.js');
@@ -298,11 +299,11 @@ postureRouter.get('/remediations', async (req, res) => {
     return rows.map(withProvenance);
   }, async () => []);
   return res.json({ remediations: result || [] });
-});
+}));
 
 // Propose a remediation for a check: the check must currently be failing in
 // the device's latest audit and must exist in the platform-reviewed catalog.
-postureRouter.post('/devices/:id/remediations', async (req, res) => {
+postureRouter.post('/devices/:id/remediations', asyncHandler(async (req, res) => {
   const actor = jwtActor((req as any).user);
   if (!actor) return res.status(401).json({ error: 'Authentication required' });
   const parsed = createRemediationSchema.safeParse(req.body);
@@ -367,11 +368,11 @@ postureRouter.post('/devices/:id/remediations', async (req, res) => {
   if (result === null) return res.status(404).json({ error: 'Device not found' });
   if ('conflict' in (result as any)) return res.status(409).json(result);
   return res.json({ ok: true, remediation: (result as any).remediation });
-});
+}));
 
 // Single approval (config edits, not package mutations) - approved tasks are
 // dispatched by collectCommands on the agent's next heartbeat.
-postureRouter.post('/remediations/:id/approve', async (req, res) => {
+postureRouter.post('/remediations/:id/approve', asyncHandler(async (req, res) => {
   const actor = jwtActor((req as any).user);
   if (!actor) return res.status(401).json({ error: 'Authentication required' });
   const result = await withDb(async () => {
@@ -438,9 +439,9 @@ postureRouter.post('/remediations/:id/approve', async (req, res) => {
   if ('conflict' in (result as any)) return res.status(409).json(result);
   if ((result as any).needSecond) return res.json({ ok: true, remediation: (result as any).remediation, needSecond: true });
   return res.json({ ok: true, remediation: (result as any).remediation });
-});
+}));
 
-postureRouter.post('/remediations/:id/reject', async (req, res) => {
+postureRouter.post('/remediations/:id/reject', asyncHandler(async (req, res) => {
   const actor = jwtActor((req as any).user);
   if (!actor) return res.status(401).json({ error: 'Authentication required' });
   const reason = String(req.body?.reason || '').trim();
@@ -479,7 +480,7 @@ postureRouter.post('/remediations/:id/reject', async (req, res) => {
   if (result === null) return res.status(404).json({ error: 'Not found' });
   if ('conflict' in (result as any)) return res.status(409).json(result);
   return res.json({ ok: true, remediation: (result as any).remediation });
-});
+}));
 
 // Catalog listing for the UI (which findings offer a Remediate button).
 postureRouter.get('/catalog', (_req, res) => {
@@ -491,7 +492,7 @@ postureRouter.get('/catalog', (_req, res) => {
 // Fleet-wide posture page feed: the LATEST audit per device, its findings
 // flattened with device context + the current remediation state per
 // (deviceId, checkId). Dedicated to the /posture page (Findings-page-style).
-postureRouter.get('/findings', async (req, res) => {
+postureRouter.get('/findings', asyncHandler(async (req, res) => {
   const page = Math.max(1, parseInt(String(req.query.page || '1'), 10) || 1);
   const pageSize = Math.min(500, Math.max(1, parseInt(String(req.query.pageSize || '100'), 10) || 100));
   const result = await withDb(async () => {
@@ -633,11 +634,11 @@ postureRouter.get('/findings', async (req, res) => {
     return { devices, findings: paged, total, page, pageSize, skippedHosts, truncated: { audits: auditsTruncated, remediations: remsTruncated }, catalog: POSTURE_CATALOG.map((e) => ({ checkId: e.checkId, title: e.title, os: e.os, verifyHint: e.verifyHint, rationale: e.rationale })) };
   }, async () => ({ devices: [], findings: [], total: 0, page, pageSize, skippedHosts: [], truncated: { audits: false, remediations: false }, catalog: [] }));
   return res.json(result);
-});
+}));
 
 // Per-device audit history (latest 100, newest first). Tenant-guarded: a
 // foreign device answers 404, never an empty list (no existence oracle).
-postureRouter.get('/devices/:id/history', async (req, res) => {
+postureRouter.get('/devices/:id/history', asyncHandler(async (req, res) => {
   const { deviceInTenant } = await import('../../lib/tenant.js');
   let allowed: any = null;
   try { allowed = await deviceInTenant(req.params.id, req); } catch { return res.status(500).json({ error: 'Tenant check failed' }); }
@@ -651,12 +652,12 @@ postureRouter.get('/devices/:id/history', async (req, res) => {
     });
   }, async () => []);
   return res.json({ audits: result || [] });
-});
+}));
 
 // Top uncatalogued checks fleet-wide: latest-per-device findings whose
 // checkId has no platform-reviewed remediation, grouped by checkId.
 // Same tenant scoping as GET /findings.
-postureRouter.get('/uncatalogued-top', async (req, res) => {
+postureRouter.get('/uncatalogued-top', asyncHandler(async (req, res) => {
   const result = await withDb(async () => {
     let tenantIds: string[] = [];
     try {
@@ -710,7 +711,7 @@ postureRouter.get('/uncatalogued-top', async (req, res) => {
     return { uncatalogued: top };
   }, async () => ({ uncatalogued: [] }));
   return res.json(result);
-});
+}));
 
 // --- 3. Command delivery + result handling (called from other modules) ---
 

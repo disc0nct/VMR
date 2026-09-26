@@ -5,6 +5,7 @@ import { withDb, parseJsonField, isSqliteUrl } from '../../lib/db.js';
 import { authRequired, requireRole } from '../../middleware/auth.js';
 import { currentTenantId } from '../../lib/tenant.js';
 import { defaultTenantId, policiesListed } from '../../lib/policy.js';
+import { asyncHandler } from '../../middleware/async-handler.js';
 export const policyRouter = Router();
 
 // Fallback when DB not available — real data is in Prisma (seeded)
@@ -16,7 +17,7 @@ export let policies: any[] = [
   { id: 'p_005', tenantId: 't_default', type: 'exclusion', name: 'False positive CVE-2024-21412 on WKS-012', configJson: { cve: 'CVE-2024-21412', deviceId: 'dev_001', reason: 'compensating control', expiresAt: '2026-09-30' }, enabled: true, updatedAt: new Date().toISOString() },
 ];
 
-policyRouter.get('/', async (req, res) => {
+policyRouter.get('/', asyncHandler(async (req, res) => {
   const type = req.query.type as string | undefined;
   const data = await withDb(async () => {
     // R6-4: SuperAdmin sees everything (or ?tenantId=<id|name>); every other
@@ -46,7 +47,7 @@ policyRouter.get('/', async (req, res) => {
     return { policies: filtered, source: 'fallback' };
   });
   res.json(data);
-});
+}));
 
 const createSchema = z.object({ type: z.string(), name: z.string(), configJson: z.record(z.any()), enabled: z.boolean().optional(), tenantId: z.string().optional() });
 
@@ -59,7 +60,7 @@ const patchSchema = z.object({
   enabled: z.boolean().optional(),
 }).strict();
 
-policyRouter.post('/', authRequired, requireRole('SuperAdmin', 'TenantAdmin', 'Operator'), async (req, res) => {
+policyRouter.post('/', asyncHandler(authRequired), requireRole('SuperAdmin', 'TenantAdmin', 'Operator'), asyncHandler(async (req, res) => {
   const parsed = createSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.issues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; '), code: 'VALIDATION' });
   const data = await withDb(async () => {
@@ -92,9 +93,9 @@ policyRouter.post('/', authRequired, requireRole('SuperAdmin', 'TenantAdmin', 'O
   });
   if ((data as any)?.error) return res.status(404).json(data);
   res.status(201).json(data);
-});
+}));
 
-policyRouter.patch('/:id', authRequired, requireRole('SuperAdmin', 'TenantAdmin', 'Operator'), async (req, res) => {
+policyRouter.patch('/:id', asyncHandler(authRequired), requireRole('SuperAdmin', 'TenantAdmin', 'Operator'), asyncHandler(async (req, res) => {
   const parsed = patchSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.issues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; '), code: 'VALIDATION' });
   // Mass-assignment guard: only whitelisted fields are updatable
@@ -125,9 +126,9 @@ policyRouter.patch('/:id', authRequired, requireRole('SuperAdmin', 'TenantAdmin'
   });
   if (!data) return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
   res.json(data);
-});
+}));
 
-policyRouter.delete('/:id', authRequired, requireRole('SuperAdmin', 'TenantAdmin', 'Operator'), async (req, res) => {
+policyRouter.delete('/:id', asyncHandler(authRequired), requireRole('SuperAdmin', 'TenantAdmin', 'Operator'), asyncHandler(async (req, res) => {
   const data = await withDb(async () => {
     const existing: any = await prisma.policy.findUnique({ where: { id: req.params.id } });
     if (!existing) return null;
@@ -143,7 +144,7 @@ policyRouter.delete('/:id', authRequired, requireRole('SuperAdmin', 'TenantAdmin
   });
   if (!data) return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
   res.json(data);
-});
+}));
 
 // --- AWX playbookTrigger binding (F06) ---
 // Binds policy orchestrator config to AWX bridge so that remediation schedule can switch
@@ -151,7 +152,7 @@ policyRouter.delete('/:id', authRequired, requireRole('SuperAdmin', 'TenantAdmin
 // Endpoints:
 //   POST /policies/:id/trigger — manually launch a playbook via AWX (or stub) for a limit.
 //   GET  /policies/orchestrator/status — report AWX stub vs real (AWX_URL)
-policyRouter.get('/orchestrator/status', async (_req, res) => {
+policyRouter.get('/orchestrator/status', asyncHandler(async (_req, res) => {
   const awxUrl = process.env.AWX_URL || null;
   res.json({
     orchestrator: awxUrl ? 'awx' : 'agent',
@@ -160,9 +161,9 @@ policyRouter.get('/orchestrator/status', async (_req, res) => {
     awxTemplateId: process.env.AWX_TEMPLATE_ID || process.env.AWX_JOB_TEMPLATE_ID || null,
     message: awxUrl ? 'AWX configured' : 'AWX stub (set AWX_URL/AWX_TOKEN to enable)',
   });
-});
+}));
 
-policyRouter.post('/:id/trigger', authRequired, requireRole('SuperAdmin', 'TenantAdmin', 'Operator'), async (req, res) => {
+policyRouter.post('/:id/trigger', asyncHandler(authRequired), requireRole('SuperAdmin', 'TenantAdmin', 'Operator'), asyncHandler(async (req, res) => {
   const found = await withDb(async () => {
     const p: any = await prisma.policy.findUnique({ where: { id: req.params.id } });
     if (!p) return null;
@@ -221,7 +222,7 @@ policyRouter.post('/:id/trigger', authRequired, requireRole('SuperAdmin', 'Tenan
   } catch (e: any) {
     res.status(500).json({ error: 'playbookTrigger failed', detail: String(e).slice(0, 400) });
   }
-});
+}));
 
 // Export helper for remediation to resolve orchestrator without import cycle
 export function getOrchestratorConfig(): { enabled: boolean; orchestrator: string | null; templateId?: string | number } {

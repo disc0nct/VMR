@@ -1,7 +1,8 @@
-import { describe, it, expect } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import { app } from '../main.js';
+import { prisma } from '../lib/prisma.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 function bearer(role: string) {
@@ -66,5 +67,35 @@ describe('uniform error shape (404 NOT_FOUND + 401 AUTH_REQUIRED)', () => {
     expect(r.status).toBe(401);
     expect(typeof r.body.error).toBe('string');
     expect(r.body.code).toBe('AUTH_REQUIRED');
+  });
+});
+
+// P1 Task 15 / BE-024: a REJECTED async route must answer the SAME envelope as
+// every other API error — the flat `{ error, code }` body, a stable code, and no
+// dependency text. Before the single rejection boundary the request never
+// answered at all (Express 4 discards the promise an async handler returns), so
+// there was no shape to lock. This case is the shape contract for the funnel
+// path that a database/filesystem/upstream failure takes.
+describe('uniform error shape for a rejected async route', () => {
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  it('GET /settings with a failing dependency -> 500 INTERNAL, flat body, no leak', async () => {
+    const spy = vi.spyOn(prisma.platformSetting, 'findMany')
+      .mockRejectedValue(new Error('ESACCT: SQLITE_READONLY: attempt to write a readonly database at /srv/vmr/prisma/dev.db'));
+    try {
+      const r = await request(app).get('/api/v1/settings').set('Authorization', analyst()).timeout({ deadline: 4000 });
+      expect(r.status, 'the route hung instead of answering the funnel').toBe(500);
+      // The envelope is FLAT, exactly like a 404/401 above — not a nested
+      // { error: { message } } object and not Express's HTML default page.
+      expect(r.type).toBe('application/json');
+      expect(Object.keys(r.body).sort()).toEqual(['code', 'error']);
+      expect(r.body).toEqual({ error: 'Internal error', code: 'INTERNAL' });
+      expect(r.text).not.toContain('ESACCT');
+      expect(r.text).not.toContain('SQLITE_READONLY');
+      expect(r.text).not.toContain('dev.db');
+      expect(r.text).not.toContain('at Object');
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

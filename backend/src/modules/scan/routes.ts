@@ -5,6 +5,7 @@ import { signCommand } from '../../lib/pki.js';
 import { capArray } from '../../lib/cap.js';
 import { hashPayloadShort } from '../../lib/hash.js';
 import { currentTenantId, resolveTenantScope, unresolvedScopeResponse } from '../../lib/tenant.js';
+import { asyncHandler } from '../../middleware/async-handler.js';
 export const scanRouter = Router();
 
 // Fallback when DB not available — real data in Prisma
@@ -13,7 +14,7 @@ let scans: any[] = [
   { id: 's_002', deviceId: 'dev_003', status: 'running', startedAt: new Date().toISOString(), reportHash: null },
 ];
 
-scanRouter.get('/', async (req, res) => {
+scanRouter.get('/', asyncHandler(async (req, res) => {
   const deviceId = req.query.deviceId as string | undefined;
   // --- Pagination (mirrors the remediations route): ?limit (default 500, max
   // 1000, min 1) + ?offset (>= 0). `total` is the filtered count BEFORE
@@ -54,9 +55,9 @@ scanRouter.get('/', async (req, res) => {
     return { scans: filtered.slice(offset, offset + limit), total, limit, offset, source: 'fallback' };
   });
   res.json(data);
-});
+}));
 
-scanRouter.post('/trigger', async (req, res) => {
+scanRouter.post('/trigger', asyncHandler(async (req, res) => {
   const { deviceId, deviceIds, full, confirmAll } = req.body ?? {};
   if (deviceId !== undefined && (typeof deviceId !== 'string' || !deviceId.trim())) {
     return res.status(400).json({ error: 'deviceId must be a non-empty string', code: 'VALIDATION' });
@@ -185,9 +186,9 @@ scanRouter.post('/trigger', async (req, res) => {
   });
   if ((data as any)?.missing) return res.status(404).json({ error: 'Unknown device(s)', missing: (data as any).missing });
   res.status(201).json(data);
-});
+}));
 
-scanRouter.get('/:id', async (req, res) => {
+scanRouter.get('/:id', asyncHandler(async (req, res) => {
   const { currentTenantId } = await import('../../lib/tenant.js');
   const tenantId = await currentTenantId(req);
   // Fail closed when the tenant is unresolvable: the memory rows predate
@@ -207,4 +208,4 @@ scanRouter.get('/:id', async (req, res) => {
   });
   if (!data) return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
   res.json(data);
-});
+}));

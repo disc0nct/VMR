@@ -16,6 +16,7 @@ import { isDemoFallbackEnabled, demoUsers } from '../../lib/demo-users.js';
 import { getIpKey } from '../../middleware/rateLimit.js';
 import { markAlive } from '../../lib/liveness.js';
 import { getJwtSecret, getEnrollSecret } from '../../lib/vault.js';
+import { asyncHandler } from '../../middleware/async-handler.js';
 
 export const authRouter = Router();
 
@@ -164,7 +165,7 @@ async function findUserReal(email: string) {
   return getFallbackUsers().find(u => u.email === email) || null;
 }
 
-authRouter.post('/login', async (req, res) => {
+authRouter.post('/login', asyncHandler(async (req, res) => {
   const schema = z.object({ email: z.string().email(), password: z.string().min(1), totpCode: z.string().optional() });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.issues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; ') });
@@ -212,9 +213,9 @@ authRouter.post('/login', async (req, res) => {
     res.cookie('vmr_token', token, sessionCookieOptions(req));
   } catch {}
   res.json({ token, user: { id: user.id, email: user.email, role: user.role, tenantId: user.tenantId, mfaEnabled: !!user.mfaEnabled } });
-});
+}));
 
-authRouter.post('/logout', async (req, res) => {
+authRouter.post('/logout', asyncHandler(async (req, res) => {
   // P1 Task 3 / BE-005: revoking only a presented Bearer left a cookie-only
   // session's token live for the rest of its 8h lifetime — clearing the
   // browser cookie is not revocation. Revoke whichever credential the caller
@@ -228,7 +229,7 @@ authRouter.post('/logout', async (req, res) => {
   // past is automatic).
   try { const { maxAge: _drop, ...clearOpts } = sessionCookieOptions(req); res.clearCookie('vmr_token', clearOpts); } catch {}
   res.json({ ok: true });
-});
+}));
 
 /**
  * Shared login/logout cookie attributes.
@@ -289,7 +290,7 @@ async function mfaVerify(req: any, res: any): Promise<any | null> {
   if (!session.ok) { res.status(session.status).json({ error: session.error, code: session.code }); return null; }
   return p;
 }
-authRouter.post('/mfa/setup', async (req, res, next) => {
+authRouter.post('/mfa/setup', asyncHandler(async (req, res, next) => {
   const p: any = await mfaVerify(req, res);
   if (!p) return;
   try {
@@ -299,9 +300,9 @@ authRouter.post('/mfa/setup', async (req, res, next) => {
     await prisma.user.update({ where: { id: p.sub }, data: { mfaSecret: secret, mfaEnabled: false } });
     res.json({ secret, otpauthUrl: otpauthUrl(secret, p.email) });
   } catch (e) { next(e); }
-});
+}));
 
-authRouter.post('/mfa/enable', async (req, res, next) => {
+authRouter.post('/mfa/enable', asyncHandler(async (req, res, next) => {
   const p: any = await mfaVerify(req, res);
   if (!p) return;
   try {
@@ -314,9 +315,9 @@ authRouter.post('/mfa/enable', async (req, res, next) => {
     await prisma.user.update({ where: { id: p.sub }, data: { mfaEnabled: true } });
     res.json({ ok: true, mfaEnabled: true });
   } catch (e) { next(e); }
-});
+}));
 
-authRouter.post('/mfa/disable', async (req, res, next) => {
+authRouter.post('/mfa/disable', asyncHandler(async (req, res, next) => {
   const p: any = await mfaVerify(req, res);
   if (!p) return;
   try {
@@ -350,9 +351,9 @@ authRouter.post('/mfa/disable', async (req, res, next) => {
     }
     res.json({ ok: true, mfaEnabled: false });
   } catch (e) { next(e); }
-});
+}));
 
-authRouter.get('/me', async (req, res) => {
+authRouter.get('/me', asyncHandler(async (req, res) => {
   const token = mfaTokenFrom(req);
   if (!token) return res.status(401).json({ error: 'Missing token', code: 'AUTH_REQUIRED' });
   try {
@@ -368,14 +369,14 @@ authRouter.get('/me', async (req, res) => {
     if (!session.ok) return res.status(session.status).json({ error: session.error, code: session.code });
     res.json({ id: session.user.id, email: session.user.email, role: session.user.role, tenantId: session.user.tenantId });
   } catch { res.status(401).json({ error: 'Invalid token', code: 'AUTH_REQUIRED' }); }
-});
+}));
 
 // Enrollment: issues one-time enrollment token (for agent installer). Requires a valid
 // user JWT (operators/dashboard mint installer tokens); agents enroll via POST /enroll.
 // H2 tenant pinning: only SuperAdmin may mint for an arbitrary tenant —
 // everyone else is pinned to their own tenant (a TenantAdmin/Operator could
 // otherwise enroll foreign hosts into their own scope or vice versa).
-authRouter.post('/enroll-token', authRequired, requireRole('SuperAdmin', 'TenantAdmin', 'Operator'), async (req, res) => {
+authRouter.post('/enroll-token', asyncHandler(authRequired), requireRole('SuperAdmin', 'TenantAdmin', 'Operator'), asyncHandler(async (req, res) => {
   let tenantId = 't_default';
   if ((req as any).user?.role === 'SuperAdmin') {
     tenantId = req.body?.tenantId || 't_default';
@@ -393,7 +394,7 @@ authRouter.post('/enroll-token', authRequired, requireRole('SuperAdmin', 'Tenant
   // be replayed against another device/tenant, and the server never has to
   // distribute key material to prove anything.
   res.json({ enrollToken: token, serverUrl: process.env.SERVER_URL || 'https://vmr.local:3001', expiresIn: '15m', resultKeyChallenge: enrollmentResultKeyChallenge(jwt.decode(token)) });
-});
+}));
 
 // Device identity fields must be non-empty strings (length-capped) when provided;
 // absent fields fall back to server defaults in the issuance flow below.
@@ -853,7 +854,7 @@ function enrollmentFailure(res: any, e: any, claimKeyDigest: string) {
   });
 }
 
-authRouter.post('/enroll', enrollIpGuard, enrollDevice);
+authRouter.post('/enroll', asyncHandler(enrollIpGuard), asyncHandler(enrollDevice));
 
 // P3: enroll-token VALIDATION lives here (POST body), not in a GET query.
 // The old GET /enroll?token= put a bearer-equivalent token (replayable for
@@ -869,7 +870,7 @@ const enrollValidate = async (req: any, res: any) => {
     res.json({ valid: true, tenantId: payload.tenantId, expiresAt: new Date(payload.exp * 1000).toISOString() });
   } catch { res.status(401).json({ valid: false, error: 'Invalid or expired' }); }
 };
-authRouter.post('/enroll/validate', enrollValidate);
+authRouter.post('/enroll/validate', asyncHandler(enrollValidate));
 
 // P1 Task 3 / BE-006 — enrollment-only alias router.
 //
@@ -885,9 +886,9 @@ authRouter.post('/enroll/validate', enrollValidate);
 // enrolls against POST /api/v1/enroll, and POST /api/v1/enroll/enroll plus
 // /api/v1/enroll/enroll/validate stay byte-compatible with the old alias.
 export const enrollRouter = Router();
-enrollRouter.post('/', enrollIpGuard, enrollDevice);
-enrollRouter.post('/enroll', enrollIpGuard, enrollDevice);
-enrollRouter.post('/enroll/validate', enrollValidate);
+enrollRouter.post('/', asyncHandler(enrollIpGuard), asyncHandler(enrollDevice));
+enrollRouter.post('/enroll', asyncHandler(enrollIpGuard), asyncHandler(enrollDevice));
+enrollRouter.post('/enroll/validate', asyncHandler(enrollValidate));
 
 // Verify a device cert: fingerprint format + stored fingerprint match + expiry + CRL.
 // Intent: JWT-gated device-health probe (global gate enforces a valid write-role
@@ -895,7 +896,7 @@ enrollRouter.post('/enroll/validate', enrollValidate);
 // distinguishes unknown-device vs revoked vs mismatch — an oracle for
 // fingerprint enumeration if left pre-auth. Enroll-style IP rate limit guards
 // brute-force fingerprint probing even with a stolen low-priv token.
-authRouter.post('/verify-cert', enrollIpGuard, async (req, res) => {
+authRouter.post('/verify-cert', asyncHandler(enrollIpGuard), asyncHandler(async (req, res) => {
   const { fingerprint, deviceId } = (req.body ?? {}) as { fingerprint?: unknown; deviceId?: unknown };
   if (typeof fingerprint !== 'string' || !/^[0-9a-fA-F]{64}$/.test(fingerprint)) {
     return res.status(400).json({ valid: false, error: 'fingerprint must be 64-char hex sha256' });
@@ -924,4 +925,4 @@ authRouter.post('/verify-cert', enrollIpGuard, async (req, res) => {
     return res.status(500).json({ valid: false, error: 'Verification failed' });
   }
   res.json({ valid: true });
-});
+}));

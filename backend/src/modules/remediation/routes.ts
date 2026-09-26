@@ -40,6 +40,7 @@ import { capArray } from '../../lib/cap.js';
 import { VmrError, toErrorBody, warn } from '../../lib/errors.js';
 import { markAlive } from '../../lib/liveness.js';
 import { currentTenantId, resolveTenantScope, unresolvedScopeResponse } from '../../lib/tenant.js';
+import { asyncHandler } from '../../middleware/async-handler.js';
 
 export const remediationRouter = Router();
 
@@ -589,7 +590,7 @@ function errorCodeOf(task: any): string | null {
   } catch { return null; }
 }
 
-remediationRouter.get('/', async (req, res) => {
+remediationRouter.get('/', asyncHandler(async (req, res) => {
   const status = req.query.status as string | undefined;
   const deviceId = req.query.deviceId as string | undefined;
   // Virtual "in progress" filter: the queue UI merges dispatched+executing
@@ -666,14 +667,14 @@ remediationRouter.get('/', async (req, res) => {
     return { tasks: tasks.slice(offset, offset + limit), total, limit, offset, sort: sortKey, dir: sortDir, source: 'fallback' };
   });
   res.json(data);
-});
+}));
 
 // --- Tab-badge counts (no rows): GET /remediations/counts returns exact
 // per-status totals + overall total. The queue page used to derive badges
 // from a 500-row status-less fetch (silently wrong past 500 rows, and a
 // fourth heavy fetch on every 10s poll). One aggregated groupBy instead.
 // Same request-tenant scoping as the list route. Registered before /:id.
-remediationRouter.get('/counts', async (req, res) => {
+remediationRouter.get('/counts', asyncHandler(async (req, res) => {
   // deviceId filter (was: ignored — the endpoint returned fleet-global
   // counts even when callers passed ?deviceId, unlike the list route).
   const deviceId = typeof req.query.deviceId === 'string' && req.query.deviceId.trim()
@@ -707,21 +708,21 @@ remediationRouter.get('/counts', async (req, res) => {
     return { counts, total: tasks.length, source: 'fallback' };
   });
   res.json(data);
-});
+}));
 
 // --- Auto-remediation circuit breaker (Tier 1 stability) ---
 // GET  /remediations/breaker  — health introspection (any authenticated user)
 // POST /remediations/breaker/reset — audited manual resume (SuperAdmin+)
-remediationRouter.get('/breaker', async (_req: any, res) => {
+remediationRouter.get('/breaker', asyncHandler(async (_req: any, res) => {
   const { getRemediationBreaker } = await import('./breaker-instance.js');
   res.json(getRemediationBreaker().snapshot());
-});
+}));
 
 // --- Auto-remediation daily digest (Tier 3) ---
 // GET /remediations/digest — last-24h activity rollup for the "one popup, not
 // per-event toasts" UX: auto-created, retried, timed out, suppressed, ring
 // holds, and the tasks needing operator attention. Works without DB (zeros).
-remediationRouter.get('/digest', async (_req: any, res) => {
+remediationRouter.get('/digest', asyncHandler(async (_req: any, res) => {
   const since = new Date(Date.now() - 24 * 60 * 60 * 1000);
   const digest: any = {
     since: since.toISOString(),
@@ -766,13 +767,13 @@ remediationRouter.get('/digest', async (_req: any, res) => {
     digest.breaker = getRemediationBreaker().snapshot();
   } catch {}
   res.json(digest);
-});
+}));
 
 // --- Auto-remediation dry-run preview (Tier 2) ---
 // POST /remediations/preview — Operator+: computes what the auto-remediation
 // trigger WOULD create right now (or why each candidate is blocked) without
 // touching any device. Read-only; no tasks, no commands, no breaker effects.
-remediationRouter.post('/preview', async (req: any, res) => {
+remediationRouter.post('/preview', asyncHandler(async (req: any, res) => {
   if (bulkRoleOrder((req as any).user?.role || null) < 3) {
     return res.status(403).json({ error: 'Forbidden: Operator+ required for preview', code: 'FORBIDDEN' });
   }
@@ -857,7 +858,7 @@ remediationRouter.post('/preview', async (req: any, res) => {
     wouldCreate,
     blocked,
   });
-});
+}));
 
 // Bulk findings -> tasks (GAP3, production readiness 2026-09-15): turn a
 // multi-selected set of findings into approval-ready tasks in ONE action.
@@ -866,7 +867,7 @@ remediationRouter.post('/preview', async (req: any, res) => {
 // reason (they need the KB remediation flow, not pkg_update). Tasks land at
 // pending_approval exactly like the per-finding Remediate button; deduped
 // against any open task for the same finding.
-remediationRouter.post('/bulk-create', async (req: any, res) => {
+remediationRouter.post('/bulk-create', asyncHandler(async (req: any, res) => {
   if (bulkRoleOrder((req as any).user?.role || null) < 3) {
     return res.status(403).json({ error: 'Forbidden: Operator+ required for bulk remediation', code: 'FORBIDDEN' });
   }
@@ -1020,9 +1021,9 @@ remediationRouter.post('/bulk-create', async (req: any, res) => {
     await a.appendAudit({ action: 'remediation.bulk_created', targetType: 'remediation', targetId: 'bulk', actorId: (req as any).user?.sub || null, afterJson: { created: created.length, skipped: skipped.length, createdIds: created.map((c) => c.id).slice(0, 50) } });
   } catch {}
   res.json({ created, skipped });
-});
+}));
 
-remediationRouter.post('/breaker/reset', async (req: any, res) => {
+remediationRouter.post('/breaker/reset', asyncHandler(async (req: any, res) => {
   // Role gate lives here (instead of requireRole middleware) so the 403
   // carries the taxonomy code. Message text matches requireRole exactly.
   if (!(req as any).user) {
@@ -1042,14 +1043,14 @@ remediationRouter.post('/breaker/reset', async (req: any, res) => {
     await a.appendAudit({ action: 'remediation.breaker_reset', targetType: 'system', targetId: 'auto-remediation', afterJson: { actor, wasTripped: before.tripped, reason: before.reason, detail: before.detail } });
   } catch {}
   res.json({ ok: true, breaker: getRemediationBreaker().snapshot() });
-});
+}));
 
-remediationRouter.get('/:id', async (req, res) => {
+remediationRouter.get('/:id', asyncHandler(async (req, res) => {
   const found = await loadTask(req.params.id);
   if (!found) return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
   if (!(await assertTaskInTenant(found.task, req, res))) return;
   res.json({ task: found.task, source: found.where === 'db' ? 'db' : 'fallback' });
-});
+}));
 
 /**
  * The FE-002 refusal for the in-memory (DB-down) store. Same code and same
@@ -1068,7 +1069,7 @@ function memoryDuplicateRefusal(findingId: string, openMem: any): DuplicateRefus
   };
 }
 
-remediationRouter.post('/', async (req, res) => {
+remediationRouter.post('/', asyncHandler(async (req, res) => {
   const parsed = createSchema.safeParse(req.body);
   if (!parsed.success) {
     const eb = toErrorBody(parsed.error);
@@ -1311,7 +1312,7 @@ remediationRouter.post('/', async (req, res) => {
     }
   } catch { suggestedFindingIds = []; }
   res.status(201).json({ ...data, suggestedFindingIds });
-});
+}));
 
 // F1 pre-approval readiness preview: run the schedule-time gates dry-run so
 // approvers see dispatch blockers BEFORE approval (live E2E: two humans
@@ -1555,14 +1556,14 @@ async function approveTaskByIdInner(id: string, user: any, body: any, headers: a
   return ({ task: updated, approvals: evaluated.approvals, message: msg, requiresTwo: evaluated.needsTwo, reason: (evaluated as any).reason || null, gatePreview: await previewDispatchGates(task) });
 }
 
-remediationRouter.post('/:id/approve', async (req, res) => {
+remediationRouter.post('/:id/approve', asyncHandler(async (req, res) => {
   try {
     res.json(await approveTaskById(req.params.id, (req as any).user, req.body, req.headers));
   } catch (e: any) {
     const eb = toErrorBody(e);
     return res.status(eb.status).json(eb.body);
   }
-});
+}));
 
 // A scheduled task that was never dispatched (no windowId, no dispatchedAt,
 // no result) never left the queue — rejecting/deleting it is safe. Once the
@@ -1701,14 +1702,14 @@ export async function rejectTaskById(id: string, user: any, body: any) {
   return ({ task: updated, message: `Rejected by ${jwtActor} — task is closed; create a new task if needed later` });
 }
 
-remediationRouter.post('/:id/reject', async (req, res) => {
+remediationRouter.post('/:id/reject', asyncHandler(async (req, res) => {
   try {
     res.json(await rejectTaskById(req.params.id, (req as any).user, req.body));
   } catch (e: any) {
     const eb = toErrorBody(e);
     return res.status(eb.status).json(eb.body);
   }
-});
+}));
 
 // Cancel a live remediation task (Operator+ via the global WRITE_ROLES gate).
 // Stops a queued task from ever reaching the agent (the heartbeat pull only
@@ -1779,14 +1780,14 @@ export async function cancelTaskById(id: string, user: any, body: any) {
   return ({ task: updated, message: `Cancelled by ${jwtActor} — queued work will not start; work already on the host runs out (no remote abort). Create a new task if needed later` });
 }
 
-remediationRouter.post('/:id/cancel', async (req, res) => {
+remediationRouter.post('/:id/cancel', asyncHandler(async (req, res) => {
   try {
     res.json(await cancelTaskById(req.params.id, (req as any).user, req.body));
   } catch (e: any) {
     const eb = toErrorBody(e);
     return res.status(eb.status).json(eb.body);
   }
-});
+}));
 
 // Terminal states a task may be deleted from. Live items (dispatched,
 // executing) and success (awaiting verify) must go through the flow, never
@@ -1850,7 +1851,7 @@ async function bulkDispatchOne(id: string, user: any, body: any): Promise<{ stat
   }
   return { status: res.statusCode, body: res.body };
 }
-remediationRouter.post('/bulk', async (req, res) => {
+remediationRouter.post('/bulk', asyncHandler(async (req, res) => {
   const user = (req as any).user;
   const role = user?.role || null;
   if (bulkRoleOrder(role) < 3) {
@@ -1900,7 +1901,7 @@ remediationRouter.post('/bulk', async (req, res) => {
   const ok = results.filter((r: any) => r.ok).length;
   const busy = results.filter((r: any) => !r.ok && (r as any).busy).length;
   res.json({ results, ok, failed: results.length - ok, busy });
-});
+}));
 
 export function getPlaybookForTask(task: any, extraVars?: any): string {
   const params = task.paramsJson || {};
@@ -2559,9 +2560,9 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
 
 // Thin route wrapper - all logic lives in dispatchTaskCore (shared with the
 // auto-dispatch worker; production readiness 2026-09-15 GAP1).
-remediationRouter.post('/:id/schedule', async (req, res) => dispatchTaskCore(req, res));
+remediationRouter.post('/:id/schedule', asyncHandler(async (req, res) => dispatchTaskCore(req, res)));
 
-remediationRouter.post('/:id/result', async (req, res) => {
+remediationRouter.post('/:id/result', asyncHandler(async (req, res) => {
   const bodyErr = validateBody(req.body, { strings: ['stdout', 'preHash', 'postHash', 'attestationSig', 'nonce', 'kernelState'], objects: ['managers', 'resultProof'] });
   if (bodyErr) return res.status(400).json({ error: bodyErr, code: 'VALIDATION' });
   if (typeof req.body?.exitCode !== 'number' || !Number.isFinite(req.body.exitCode)) return res.status(400).json({ error: 'exitCode must be a finite number', code: 'VALIDATION' });
@@ -3000,9 +3001,9 @@ remediationRouter.post('/:id/result', async (req, res) => {
     }
   }
   res.json({ task: updated });
-});
+}));
 
-remediationRouter.post('/:id/rollback', async (req, res) => {
+remediationRouter.post('/:id/rollback', asyncHandler(async (req, res) => {
   const bodyErr = validateBody(req.body, { strings: ['reason'] });
   if (bodyErr) return res.status(400).json({ error: bodyErr, code: 'VALIDATION' });
   const found = await loadTask(req.params.id);
@@ -3176,14 +3177,14 @@ remediationRouter.post('/:id/rollback', async (req, res) => {
   audit('remediation.rollback_dispatched', rollbackTask.id, { from: task.id, command: inverse.command });
   dispatch('remediation.rollback_dispatched', { task: rollbackTask, from: task.id });
   res.json({ task: updated, rollbackTask, inverse });
-});
+}));
 
 // F3 task-level retry: a terminal `failed` task with a retryable outcome
 // (TOOL_MISSING, generic failures, precheck failures) is cloned into a fresh
 // pending_approval task — terminal rows stay terminal (the schedule guard
 // forbids reuse). NOT_APPLICABLE is excluded: re-dispatching a
 // build-mismatched KB is doomed; pick a build-accurate KB instead.
-remediationRouter.post('/:id/retry', async (req, res) => {
+remediationRouter.post('/:id/retry', asyncHandler(async (req, res) => {
   const found = await loadTask(req.params.id);
   if (!found) return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
   const { task, where } = found;
@@ -3257,11 +3258,11 @@ remediationRouter.post('/:id/retry', async (req, res) => {
   capArray((remediationRouter as any).memoryTasks);
   audit('remediation.retry', mem.id, { retryOf: task.id, action: mem.action, deviceId: mem.deviceId });
   return res.status(201).json({ task: mem, retryOf: task.id });
-});
+}));
 
 // Verification: re-correlate the device's software against the fixed CVE — real check, not stub (F08)
 // Uses semantic version compare via version.ts isVersionLess, handles fixedVersion, and software-removed case
-remediationRouter.post('/:id/verify', async (req, res) => {
+remediationRouter.post('/:id/verify', asyncHandler(async (req, res) => {
   const found = await loadTask(req.params.id);
   if (!found) return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
   const { task, where } = found;
@@ -3602,7 +3603,7 @@ remediationRouter.post('/:id/verify', async (req, res) => {
   // Return both task and finding for test expectations (finding.status===verified_fixed)
   const updatedFinding = findingRecord ? { ...findingRecord, status: verified ? 'verified_fixed' : findingRecord.status } : null;
   res.json({ task: updated, verified, stale: verifyStale || undefined, evidence, finding: updatedFinding });
-});
+}));
 
 // --- Track C: server-side offline-package fallback (APPENDED — existing blocks untouched) ---
 // Contract with Track B: the agent implements `offline_pkg_install` consuming
@@ -3748,7 +3749,7 @@ async function checkOfflinePkgDownloadAuth(req: any, res: any): Promise<{ ok: tr
 // locate/version task's package into a content-addressed bundle and return
 // offline_pkg_install params. Creates NO task (the operator dispatches the
 // returned params as a fresh task after review).
-remediationRouter.post('/:id/fallback-resolve', async (req: any, res) => {
+remediationRouter.post('/:id/fallback-resolve', asyncHandler(async (req: any, res) => {
   const user = (req as any).user;
   if (!user) {
     const eb = toErrorBody(new VmrError('AUTH_REQUIRED', 'Unauthorized'));
@@ -3877,12 +3878,12 @@ remediationRouter.post('/:id/fallback-resolve', async (req: any, res) => {
   const agentParams = { pkg, kind: resolved.kind, sha256: sha, url: bundleUrl, targetVersion };
   await audit('remediation.fallback_resolved', task.id, { url: bundleUrl, sha, origin: resolved.origin, pkg, targetVersion, kind: resolved.kind, deviceId: task.deviceId });
   return res.json({ taskId: task.id, params: agentParams, bundle: { sha256: sha, size: resolved.size, origin: resolved.origin, url: bundleUrl, upstreamUrl: resolved.url } });
-});
+}));
 
 // GET /api/v1/agent/offline-pkg/:sha256 — stream a pinned bundle (mounted in
 // main.ts at /api/v1/agent/offline-pkg). Device-identity auth: enrolled
 // fingerprint pin or write-role JWT; read-only JWTs get 403.
-offlinePkgRouter.get('/:sha256', async (req: any, res) => {
+offlinePkgRouter.get('/:sha256', asyncHandler(async (req: any, res) => {
   const gate = await checkOfflinePkgDownloadAuth(req, res);
   if (!gate) return;
   const sha = String(req.params.sha256 || '').toLowerCase();
@@ -3921,4 +3922,4 @@ offlinePkgRouter.get('/:sha256', async (req: any, res) => {
   res.setHeader('X-Package-SHA256', sha);
   res.setHeader('Content-Disposition', `attachment; filename="${sha}.${ext}"`);
   return res.sendFile(servePath);
-});
+}));

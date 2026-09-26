@@ -60,6 +60,7 @@ import { enrollmentResultKeyChallenge, rotationResultKeyChallenge, verifyEnrollm
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { getIpKey } from '../../middleware/rateLimit.js';
 import { getEnrollLimiter } from '../auth/routes.js';
+import { asyncHandler } from '../../middleware/async-handler.js';
 
 export const estRouter = Router();
 
@@ -355,7 +356,7 @@ function readDeviceId(req: any, body: any): string {
   );
 }
 
-estRouter.post('/simpleenroll', estIpGuard, async (req: any, res: any) => {
+estRouter.post('/simpleenroll', asyncHandler(estIpGuard), asyncHandler(async (req: any, res: any) => {
   // Default-off: inert unless the operator configured mTLS material.
   if (!isMtlsEnabled()) {
     return res.status(503).json({
@@ -453,9 +454,9 @@ estRouter.post('/simpleenroll', estIpGuard, async (req: any, res: any) => {
     // Never crash on malformed input — worst case is a 400.
     return res.status(400).json({ error: 'CSR rejected: ' + String(e?.message || e).slice(0, 200), code: 'CSR_REJECTED' });
   }
-});
+}));
 
-estRouter.post('/simplereenroll', estIpGuard, async (req: any, res: any) => {
+estRouter.post('/simplereenroll', asyncHandler(estIpGuard), asyncHandler(async (req: any, res: any) => {
   // Default-off: inert unless the operator configured mTLS material.
   if (!isMtlsEnabled()) {
     return res.status(503).json({
@@ -577,4 +578,4 @@ estRouter.post('/simplereenroll', estIpGuard, async (req: any, res: any) => {
     // Never crash on malformed input — worst case is a 400.
     return res.status(400).json({ error: 'CSR rejected: ' + String(e?.message || e).slice(0, 200), code: 'CSR_REJECTED' });
   }
-});
+}));

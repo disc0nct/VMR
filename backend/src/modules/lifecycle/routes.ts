@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { authRequired, requireRole } from '../../middleware/auth.js';
+import { asyncHandler } from '../../middleware/async-handler.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb, parseJsonField } from '../../lib/db.js';
 import { appendAudit } from '../audit/routes.js';
@@ -23,9 +24,9 @@ export const lifecycleRouter = Router();
 // Same Analyst+ read gate as the sibling endpoints.
 lifecycleRouter.get(
   '/',
-  authRequired,
+  asyncHandler(authRequired),
   requireRole('SuperAdmin', 'TenantAdmin', 'Operator', 'Analyst'),
-  async (_req, res) => {
+  asyncHandler(async (_req, res) => {
     res.json({
       service: 'lifecycle',
       routes: [
@@ -43,16 +44,16 @@ lifecycleRouter.get(
         { path: 'msu-upload', method: 'POST', description: "Air-gap MSU upload, field 'msu' + optional 'kb' (Operator+, 2 GB cap)" },
       ],
     });
-  }
+  })
 );
 
 // LifecycleRelease catalog (seeded from prisma/lifecycle-snapshot.json via
 // `npm run seed:lifecycle`). Analyst+ read — Auditor/Viewer are excluded.
 lifecycleRouter.get(
   '/releases',
-  authRequired,
+  asyncHandler(authRequired),
   requireRole('SuperAdmin', 'TenantAdmin', 'Operator', 'Analyst'),
-  async (req, res) => {
+  asyncHandler(async (req, res) => {
     const product = (req.query.product as string | undefined)?.trim() || undefined;
     const releases = await withDb(
       () =>
@@ -63,7 +64,7 @@ lifecycleRouter.get(
       () => []
     );
     res.json({ releases });
-  }
+  })
 );
 
 // --- Fleet rollup + replacement horizons (SOAR-ready, Analyst+ read) ---
@@ -85,9 +86,9 @@ function round3(n: number): number {
 // Null-safe for the EOL page: 503 when the DB is down (page renders nothing).
 lifecycleRouter.get(
   '/feed',
-  authRequired,
+  asyncHandler(authRequired),
   requireRole(...READ_ROLES),
-  async (_req, res) => {
+  asyncHandler(async (_req, res) => {
     if (!(await isDbAvailable())) return res.status(503).json({ error: 'Lifecycle feed requires DB' });
     try {
       const { getFeedStatus } = await import('../../worker/lifecycle-feed.js');
@@ -95,7 +96,7 @@ lifecycleRouter.get(
     } catch {
       res.status(503).json({ error: 'Lifecycle feed unavailable' });
     }
-  }
+  })
 );
 
 // GET /summary — fleet lifecycle rollup. Each section is a single query
@@ -104,9 +105,9 @@ lifecycleRouter.get(
 // house honesty rule forbids faking a zero there.
 lifecycleRouter.get(
   '/summary',
-  authRequired,
+  asyncHandler(authRequired),
   requireRole(...READ_ROLES),
-  async (req, res) => {
+  asyncHandler(async (req, res) => {
     // P1 Task 5: gate the rollup BEFORE the first query — the tenant predicate
     // below is mandatory unless the scope is an explicit platform view.
     const allowed = await requireScope(req, res);
@@ -172,7 +173,7 @@ lifecycleRouter.get(
       generatedAt: new Date().toISOString(),
     }));
     res.json(summary);
-  }
+  })
 );
 
 // GET /horizons?within=90|180|365 — approaching_eol devices ordered by urgency.
@@ -180,9 +181,9 @@ lifecycleRouter.get(
 // so identity (and eolDate) come from the shared resolveIdentity + release rows.
 lifecycleRouter.get(
   '/horizons',
-  authRequired,
+  asyncHandler(authRequired),
   requireRole(...READ_ROLES),
-  async (req, res) => {
+  asyncHandler(async (req, res) => {
     const raw = req.query.within === undefined ? '90' : String(req.query.within);
     const within = Number(raw);
     if (!HORIZON_WINDOWS.includes(within)) {
@@ -225,7 +226,7 @@ lifecycleRouter.get(
       return rows;
     }, () => [] as any[]);
     res.json(horizons);
-  }
+  })
 );
 
 // --- KB lookup for OS findings (auto-remediation support) ---
@@ -235,9 +236,9 @@ lifecycleRouter.get(
 // "Remediate KB" flow so operators never type KB numbers by hand.
 lifecycleRouter.get(
   '/kb-lookup/:cveId',
-  authRequired,
+  asyncHandler(authRequired),
   requireRole('SuperAdmin', 'TenantAdmin', 'Operator', 'Analyst'),
-  async (req, res) => {
+  asyncHandler(async (req, res) => {
     const cveId = String(req.params.cveId || '');
     const result = await lookupKbsCached(cveId);
     // Optional ?deviceId= — rank KBs against the device's OS/arch so the
@@ -272,7 +273,7 @@ lifecycleRouter.get(
       ? ranked.map((a: any) => ({ ...a, ...(a.kb ? msuSize!(a.kb) : {}) }))
       : ranked;
     res.json({ ...result, articles, bestKb, catalogued });
-  }
+  })
 );
 
 // --- EOL exceptions (per-device, expiring, two-person quorum) ---
@@ -342,9 +343,9 @@ function exceptionView(row: any) {
 
 lifecycleRouter.post(
   '/exceptions',
-  authRequired,
+  asyncHandler(authRequired),
   requireRole(...WRITE_ROLES),
-  async (req, res) => {
+  asyncHandler(async (req, res) => {
     const user = (req as any).user;
     const deviceId = String(req.body?.deviceId ?? '').trim();
     const state = String(req.body?.state ?? '').trim();
@@ -426,14 +427,14 @@ lifecycleRouter.post(
     });
     // Sole-writer contract: only the ingest detector writes Device lifecycle fields.
     res.status(201).json({ exception: view });
-  }
+  })
 );
 
 lifecycleRouter.post(
   '/exceptions/:id/approve',
-  authRequired,
+  asyncHandler(authRequired),
   requireRole(...WRITE_ROLES),
-  async (req, res) => {
+  asyncHandler(async (req, res) => {
     const user = (req as any).user;
     // P1 Task 5: typed gate before the row read — an approval is a write, and
     // the `|| 't_default'` fallback turned an unknown claim into a
@@ -471,14 +472,14 @@ lifecycleRouter.post(
       afterJson: { approvals, active: view.active },
     });
     res.json({ exception: view });
-  }
+  })
 );
 
 lifecycleRouter.get(
   '/exceptions',
-  authRequired,
+  asyncHandler(authRequired),
   requireRole('SuperAdmin', 'TenantAdmin', 'Operator', 'Analyst'),
-  async (req, res) => {
+  asyncHandler(async (req, res) => {
     const deviceId = (req.query.deviceId as string | undefined)?.trim();
     // P1 Task 5: typed gate — the old `if (tenantId) where.tenantId = tenantId`
     // served every tenant's exception roster to an unidentifiable caller.
@@ -496,7 +497,7 @@ lifecycleRouter.get(
       () => []
     );
     res.json({ exceptions: rows.map(exceptionView) });
-  }
+  })
 );
 
 // POST /evaluate/:deviceId — manual trigger for ingest-time Windows OS
@@ -505,9 +506,9 @@ lifecycleRouter.get(
 // exception single-item 404 behavior above).
 lifecycleRouter.post(
   '/evaluate/:deviceId',
-  authRequired,
+  asyncHandler(authRequired),
   requireRole(...WRITE_ROLES),
-  async (req, res) => {
+  asyncHandler(async (req, res) => {
     // P1 Task 5: typed gate, same `|| 't_default'` hole as the other
     // exception writes — evaluateWindowsOs is a MUTATION on the device row.
     const allowed = await requireScope(req, res);
@@ -518,7 +519,7 @@ lifecycleRouter.post(
     if ((device as any).tenantId !== tenantId) return res.status(404).json({ error: `Device not found: ${req.params.deviceId}` }); // no existence leak
     const r = await evaluateWindowsOs(req.params.deviceId);
     res.json(r);
-  }
+  })
 );
 
 // --- MSU auto-fetch + air-gap upload (Operator+) ---
@@ -542,7 +543,7 @@ const msuUpload = multer({
 // POST /kb-fetch/:kb — start (202) or attach to running job (200). Operator+.
 // Round-6: on-demand MSRC CVE->KB mapping batch (drains the '*' backfill faster
 // than the 10-minute drip; capped so one call can't hammer the SUG API).
-lifecycleRouter.post('/msrc/refresh', authRequired, requireRole(...WRITE_ROLES), async (req, res) => {
+lifecycleRouter.post('/msrc/refresh', asyncHandler(authRequired), requireRole(...WRITE_ROLES), asyncHandler(async (req, res) => {
   try {
     // Server-side clamp (the "capped" comment is enforced here, not trusted
     // from the client): 1..100 per call so one request cannot hammer the SUG API.
@@ -554,8 +555,8 @@ lifecycleRouter.post('/msrc/refresh', authRequired, requireRole(...WRITE_ROLES),
   } catch (e: any) {
     res.status(500).json({ error: e?.message || 'msrc refresh failed' });
   }
-});
-lifecycleRouter.post('/kb-fetch/:kb', authRequired, requireRole(...WRITE_ROLES), async (req, res) => {
+}));
+lifecycleRouter.post('/kb-fetch/:kb', asyncHandler(authRequired), requireRole(...WRITE_ROLES), asyncHandler(async (req, res) => {
   const user = (req as any).user;
   const kb = String(req.params.kb || '').replace(/^kb/i, '').replace(/\D/g, '');
   if (!kb) return res.status(400).json({ error: 'KB number required' });
@@ -574,15 +575,15 @@ lifecycleRouter.post('/kb-fetch/:kb', authRequired, requireRole(...WRITE_ROLES),
     events: { onDone: (s) => appendAudit({ action: s.status === 'ready' ? 'lifecycle.msu_fetch_ready' : 'lifecycle.msu_fetch_failed', targetType: 'msu', targetId: kb, actorId: user.id, afterJson: { file: (s as any).file ?? null, sha256: (s as any).sha256 ?? null, error: s.error } }).catch(() => {}) },
   });
   res.status(202).json(snap);
-});
+}));
 
 // GET /kb-fetch/:kb — poll. Same role gate (don't leak fetch state to viewers).
-lifecycleRouter.get('/kb-fetch/:kb', authRequired, requireRole(...WRITE_ROLES), async (req, res) => {
+lifecycleRouter.get('/kb-fetch/:kb', asyncHandler(authRequired), requireRole(...WRITE_ROLES), asyncHandler(async (req, res) => {
   res.json(getFetchStatus(String(req.params.kb || '')));
-});
+}));
 
 // POST /msu-upload — air-gap path. Field 'msu', optional text field 'kb'.
-lifecycleRouter.post('/msu-upload', authRequired, requireRole(...WRITE_ROLES), (req, res) => {
+lifecycleRouter.post('/msu-upload', asyncHandler(authRequired), requireRole(...WRITE_ROLES), (req, res) => {
   msuUpload.single('msu')(req, res, async (err: any) => {
     const user = (req as any).user;
     if (err?.code === 'LIMIT_FILE_SIZE') return res.status(413).json({ error: 'MSU exceeds the 2 GB upload cap' });

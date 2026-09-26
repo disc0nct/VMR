@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb } from '../../lib/db.js';
 import { authRequired, requireRole } from '../../middleware/auth.js';
+import { asyncHandler } from '../../middleware/async-handler.js';
 
 export const settingsRouter = Router();
 
@@ -67,9 +68,9 @@ export async function isMaintenanceWindowsEnforced(): Promise<boolean> {
 }
 
 // All settings reads require auth, writes require SuperAdmin
-settingsRouter.use('/', authRequired);
+settingsRouter.use('/', asyncHandler(authRequired));
 
-settingsRouter.get('/', async (_req: any, res) => {
+settingsRouter.get('/', asyncHandler(async (_req: any, res) => {
   if (!(await isDbAvailable())) return res.status(503).json({ error: 'Settings require DB' });
   const rows = await prisma.platformSetting.findMany();
   const map: Record<string, string> = {};
@@ -80,14 +81,14 @@ settingsRouter.get('/', async (_req: any, res) => {
   if (!('maintenance_windows' in map)) map['maintenance_windows'] = 'true';
   if (!('posture_auto_audit' in map)) map['posture_auto_audit'] = 'true';
   res.json({ settings: map, keys: SETTING_KEYS, source: 'db' });
-});
+}));
 
 const updateSchema = z.object({
   key: z.enum(['auto_remediation_enabled', 'auto_verify_remediation', 'scan_frequency_hours', 'default_scan_group', 'max_findings_per_scan', 'package_mirror_retain_server', 'trivy_auto_update_engine', 'trivy_auto_update_db', 'maintenance_windows', 'posture_auto_audit', 'kev_two_approvals'] as [string, ...string[]]),
   value: z.string(),
 });
 
-settingsRouter.put('/', requireRole('SuperAdmin'), async (req: any, res) => {
+settingsRouter.put('/', requireRole('SuperAdmin'), asyncHandler(async (req: any, res) => {
   const parsed = updateSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.issues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; ') });
   if (!(await isDbAvailable())) return res.status(503).json({ error: 'Settings require DB' });
@@ -101,12 +102,12 @@ settingsRouter.put('/', requireRole('SuperAdmin'), async (req: any, res) => {
     await a.appendAudit({ action: 'setting.updated', targetType: 'setting', targetId: key, afterJson: { key, value } });
   } catch {}
   res.json({ ok: true, key, value });
-});
+}));
 
-settingsRouter.get('/auto-remediation', async (_req: any, res) => {
+settingsRouter.get('/auto-remediation', asyncHandler(async (_req: any, res) => {
   const enabled = await isAutoRemediationEnabled();
   res.json({ auto_remediation_enabled: enabled });
-});
+}));
 
 // --- Trivy engine + DB lifecycle (Settings page) ---
 // GET  /settings/trivy           — status: staged/latest versions, db age,
@@ -156,7 +157,7 @@ function trivyStatusPayload() {
   return { stagedVersion, dbSeed, binaries };
 }
 
-settingsRouter.get('/trivy', async (_req: any, res) => {
+settingsRouter.get('/trivy', asyncHandler(async (_req: any, res) => {
   if (!(await isDbAvailable())) return res.status(503).json({ error: 'Settings require DB' });
   const rows = await prisma.platformSetting.findMany({ where: { key: { in: ['trivy_update_available', 'trivy_last_checked', 'trivy_auto_update_engine', 'trivy_auto_update_db'] } } });
   const map: Record<string, string> = {};
@@ -171,9 +172,9 @@ settingsRouter.get('/trivy', async (_req: any, res) => {
     autoUpdateEngine: map.trivy_auto_update_engine ? map.trivy_auto_update_engine !== 'false' : true,
     autoUpdateDb: map.trivy_auto_update_db ? map.trivy_auto_update_db !== 'false' : true,
   });
-});
+}));
 
-settingsRouter.post('/trivy/check', requireRole('SuperAdmin'), async (_req: any, res) => {
+settingsRouter.post('/trivy/check', requireRole('SuperAdmin'), asyncHandler(async (_req: any, res) => {
   // Unified update check: queries upstream for the engine release AND runs
   // the db freshness check (which re-syncs when the db toggle is ON and the
   // seed is stale). Reports both results.
@@ -185,7 +186,7 @@ settingsRouter.post('/trivy/check', requireRole('SuperAdmin'), async (_req: any,
     await a.appendAudit({ action: 'trivy.manual_check', targetType: 'platform', targetId: 'trivy', afterJson: { engine, db } });
   } catch {}
   res.json({ engine, db, ...trivyStatusPayload(), lastChecked: new Date().toISOString() });
-});
+}));
 
 // --- Fleet-data reset (Settings Danger Zone) ---
 // Router is mounted at /api/v1/settings (see main.ts) →
@@ -196,7 +197,7 @@ const resetSchema = z.object({ scope: z.literal('fleet'), confirm: z.literal('RE
 
 // Live counts WITHOUT deleting. Never 404: DB counts primary,
 // in-memory stores fallback (same dynamic-import pattern as inventory/vuln/remediation routes).
-settingsRouter.get('/reset-preview', async (_req: any, res: any, next: any) => {
+settingsRouter.get('/reset-preview', asyncHandler(async (_req: any, res: any, next: any) => {
   try {
     const data = await withDb(async () => {
       const [devices, agents, software, findings, tasks, scans] = await Promise.all([
@@ -218,7 +219,7 @@ settingsRouter.get('/reset-preview', async (_req: any, res: any, next: any) => {
     });
     res.json(data);
   } catch (e) { next(e); }
-});
+}));
 
 // --- On-demand per-app package staging (v2) ---
 // POST /settings/packages/stage (SuperAdmin, multipart: installer file +
@@ -247,7 +248,7 @@ function packagesDir(): string {
   return candidates[0];
 }
 
-settingsRouter.post('/packages/stage', requireRole('SuperAdmin'), stageUpload.single('installer'), async (req: any, res) => {
+settingsRouter.post('/packages/stage', requireRole('SuperAdmin'), stageUpload.single('installer'), asyncHandler(async (req: any, res) => {
   const app = String(req.body?.app || '').toLowerCase();
   const version = String(req.body?.version || '').slice(0, 32);
   const file = (req as any).file;
@@ -296,13 +297,13 @@ settingsRouter.post('/packages/stage', requireRole('SuperAdmin'), stageUpload.si
     await a.appendAudit({ action: 'package.staged', targetType: 'package', targetId: `${app}@${version}`, actorId: req.user?.id, afterJson: { app, version, file: fileName, sizeBytes: installerBytes.length, sha256 } });
   } catch {}
   res.json({ ok: true, app, version, file: fileName, sizeBytes: installerBytes.length, sha256 });
-});
+}));
 
 // Deletes ONLY fleet runtime data (devices + their agents, software, findings,
 // remediation tasks, scans). PRESERVES users, policies, vulnerabilities/intel,
 // audit events, platform settings, tenants. Audit is append-only and survives:
 // a system.reset entry is appended AFTER deletion.
-settingsRouter.post('/reset', requireRole('SuperAdmin'), async (req: any, res: any, next: any) => {
+settingsRouter.post('/reset', requireRole('SuperAdmin'), asyncHandler(async (req: any, res: any, next: any) => {
   try {
     const parsed = resetSchema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: parsed.error.issues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; ') });
@@ -372,4 +373,4 @@ settingsRouter.post('/reset', requireRole('SuperAdmin'), async (req: any, res: a
     } catch {}
     res.json({ deleted });
   } catch (e) { next(e); }
-});
+}));

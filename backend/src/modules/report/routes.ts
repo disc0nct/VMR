@@ -6,6 +6,7 @@ import { requireRole } from '../../middleware/auth.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { getEvidenceDiff, getEvidenceBundle, storeEvidence, safeEvidenceSegment } from './evidence.js';
 import { generateCompliancePdfStub } from './pdf.js';
+import { asyncHandler } from '../../middleware/async-handler.js';
 export const reportRouter = Router();
 
 /**
@@ -656,7 +657,7 @@ if (process.env.NODE_ENV !== 'test') {
   }, intervalMs);
 }
 
-reportRouter.get('/summary', async (req, res) => {
+reportRouter.get('/summary', asyncHandler(async (req, res) => {
   const period = (req.query.period as string) || '30d';
   // P1 Task 5: typed scope, resolved before the aggregate. A caller whose
   // tenant cannot be identified used to receive the platform's KPIs.
@@ -698,9 +699,9 @@ reportRouter.get('/summary', async (req, res) => {
       source: 'error',
     });
   }
-});
+}));
 
-reportRouter.get('/compliance', async (req, res) => {
+reportRouter.get('/compliance', asyncHandler(async (req, res) => {
   const period = (req.query.period as string) || '30d';
   // P1 Task 5: same typed gate as /summary.
   const scope = await resolveTenantScope(req, { allowPlatform: true });
@@ -778,7 +779,7 @@ reportRouter.get('/compliance', async (req, res) => {
       source: 'error',
     });
   }
-});
+}));
 
 // Fleet CSV export: tenant-scoped + write-role gated. Previously this dumped
 // every tenant's CVE+hostname+risk rows to any authenticated role (Viewer
@@ -787,7 +788,7 @@ reportRouter.get('/compliance', async (req, res) => {
 // tenant like computeSummaryData. P1 Task 5: the "degraded-open memory
 // fallback" is gone from this door — a file export is exactly the artifact
 // where an unidentifiable caller used to walk away with the whole platform.
-reportRouter.get('/export/csv', requireRole('SuperAdmin', 'TenantAdmin', 'Analyst', 'Operator'), async (req, res) => {
+reportRouter.get('/export/csv', requireRole('SuperAdmin', 'TenantAdmin', 'Analyst', 'Operator'), asyncHandler(async (req, res) => {
   const scope = await resolveTenantScope(req, { allowPlatform: true });
   if (scope.kind === 'unresolved') return unresolvedScopeResponse(scope, res);
   res.setHeader('Content-Type', 'text/csv');
@@ -815,9 +816,9 @@ reportRouter.get('/export/csv', requireRole('SuperAdmin', 'TenantAdmin', 'Analys
     return res.send(header + rows);
   } catch {}
   res.send('id,cve,package,risk,status,device,hostname\n');
-});
+}));
 
-reportRouter.get('/trends', async (req, res) => {
+reportRouter.get('/trends', asyncHandler(async (req, res) => {
   const period = (req.query.period as string) || '30d';
   // P1 Task 5: same typed gate as /summary.
   const scope = await resolveTenantScope(req, { allowPlatform: true });
@@ -843,9 +844,9 @@ reportRouter.get('/trends', async (req, res) => {
     console.warn('[report/trends] failed', String(e).slice(0,120));
     res.json({ weeks: [], risk: [], findings: [], remediated: [], burndown: computeBurndown([]), source: 'error', empty: true });
   }
-});
+}));
 
-reportRouter.get('/evidence/:deviceId/:findingId/diff', async (req, res) => {
+reportRouter.get('/evidence/:deviceId/:findingId/diff', asyncHandler(async (req, res) => {
   const { deviceId, findingId } = req.params;
   // Path-traversal guard: reject non-safe segments with 400 (fixes arbitrary
   // file read outside the evidence root via ../..-style ids).
@@ -863,11 +864,11 @@ reportRouter.get('/evidence/:deviceId/:findingId/diff', async (req, res) => {
   // that were never remediated, and the console fills with 404 noise otherwise.
   if (!diff) return res.json({ evidence: null, reason: 'no-evidence-yet' });
   res.json({ evidence: diff });
-});
+}));
 
 const EVIDENCE_JSON_CAP = 1024 * 1024; // 1MB JSON length cap for pre/post evidence
 
-reportRouter.post('/evidence', async (req, res) => {
+reportRouter.post('/evidence', asyncHandler(async (req, res) => {
   const { deviceId, findingId, taskId, action, preJson, postJson, preHash, postHash, attestationSig, resultProof } = req.body ?? {};
   if (!deviceId || !findingId || !preJson || !postJson) return res.status(400).json({ error: 'deviceId, findingId, preJson, postJson required' });
   if (typeof deviceId !== 'string' || !deviceId.trim() || typeof findingId !== 'string' || !findingId.trim()) {
@@ -942,9 +943,9 @@ reportRouter.post('/evidence', async (req, res) => {
     });
   }
   res.status(201).json({ evidence: result });
-});
+}));
 
-reportRouter.get('/evidence/bundle.zip', async (req, res, next) => {
+reportRouter.get('/evidence/bundle.zip', asyncHandler(async (req, res, next) => {
   // P1 Task 5: typed scope first. `deviceInTenant` already answers 404 for an
   // unresolvable tenant, but the no-deviceId branch reaches the whole evidence
   // tree, so the gate has to be explicit about which callers may ever get there.
@@ -987,11 +988,11 @@ reportRouter.get('/evidence/bundle.zip', async (req, res, next) => {
     if (bundle.truncated) res.setHeader('X-Evidence-Truncation-Reason', String(bundle.truncationReason));
     res.send(bundle.zip);
   } catch (e) { next(e); }
-});
+}));
 
 // Persist a compliance snapshot. Tenant-keyed (P1 Task 14): the row is written
 // for a RESOLVED tenant and its metrics are computed with that same predicate.
-reportRouter.post('/compliance/persist', async (req, res) => {
+reportRouter.post('/compliance/persist', asyncHandler(async (req, res) => {
   const period = (req.body?.period as string) || (req.query.period as string) || '30d';
   // Resolved BEFORE anything is computed or stored. `allowPlatform` keeps the
   // SuperAdmin explicit all-tenant view — which fans out into one report per
@@ -1021,12 +1022,12 @@ reportRouter.post('/compliance/persist', async (req, res) => {
     tenantsSkipped: outcome.tenantsSkipped,
     hash: crypto.createHash('sha256').update(JSON.stringify(reports)).digest('hex').slice(0, 16),
   });
-});
+}));
 
 // Compliance PDF export — same data source as the UI compliance page
 // (computeSummaryData), enriched sections: severity/status breakdown, KEV
 // table, remediation pipeline, burndown, audit sample, attestation.
-reportRouter.get('/compliance/pdf', async (req, res) => {
+reportRouter.get('/compliance/pdf', asyncHandler(async (req, res) => {
   const period = (req.query.period as string) || '30d';
   // P1 Task 5: same typed gate — the PDF carries the KEV table, hostnames and
   // an audit sample, so it is the richest export in the module.
@@ -1130,4 +1131,4 @@ reportRouter.get('/compliance/pdf', async (req, res) => {
     console.warn('[report/compliance/pdf] failed', String(e).slice(0, 140));
     res.status(500).json({ error: 'PDF generation failed' });
   }
-});
+}));
