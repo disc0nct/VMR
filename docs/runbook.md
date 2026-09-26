@@ -268,8 +268,13 @@ curl http://localhost:3001/api/v1/policies/orchestrator/status
   `default` tenant - single-tenant ops unchanged. SuperAdmin can target/read across tenants via
   the API `?tenantId=`/`body.tenantId`; other roles see only their own. New policy reads MUST
   go through `policyScoped/policiesScoped` (raw global `policy.findMany` reintroduces the leak).
-- **Destructive reset test** now runs on every suite (isolated test.db snapshot/restore).
-  `VMR_TEST_DESTRUCTIVE=1` forces the live dev.db proof instead — and there the wipe is
-  PERMANENT (no snapshot): stop the stack first, back up `prisma/dev.db`, expect a re-seed +
-  agent re-enroll afterwards.
+- **Destructive reset test** runs on every suite, against whatever per-run throwaway database that
+  lane provisioned (`VMR_TEST_DB`, default `test.db`) — `backend/tests/destructive-db.ts` derives
+  the target from `provision-isolated-db.mjs`, snapshots it plus every SQLite sidecar, and restores
+  the bytes after the wipe. **There is no way to point it at `prisma/dev.db`.** A `dev.db` target is
+  REFUSED with `DESTRUCTIVE_DATABASE_REFUSED`, and so is any target that is not the derived per-run
+  database — it is refused rather than skipped, because a skip there is exactly how the wipe went
+  missing from a green run. For a live-fleet proof, stop the stack, copy dev.db to a scratch path,
+  and drive the API against that copy. `VMR_TEST_DESTRUCTIVE=1` is GONE as a bypass: it authorised a
+  permanent, unsnapshotted wipe of the live database, which is the BE-037 hazard.
 
