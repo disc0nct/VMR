@@ -38,6 +38,15 @@ function read(...parts: string[]): string {
 }
 
 /** Run the real TypeScript compiler over a project, with no shell involved. */
+// A real `tsc -p tsconfig.scripts.json` emit, not a config assertion. That
+// takes ~4-5s on an idle machine, which sits directly on vitest's 5s default
+// timeout - so under full-suite load (or with sibling lanes compiling at the
+// same time) this test failed on CLOCK TIME while the build was fine. Measured:
+// the file passes in isolation in 5.6s total. Budget generously rather than
+// leave a load-dependent flake in the one suite that proves C3's runner is
+// genuine build output.
+const COMPILE_TIMEOUT_MS = 180_000;
+
 function compileScriptsProject(outDir: string): void {
   const tsc = join(repoRoot, "node_modules", "typescript", "bin", "tsc");
   expect(existsSync(tsc), `typescript compiler not found at ${tsc}`).toBe(true);
@@ -66,11 +75,10 @@ describe("C3: the PostgreSQL migration runner is real build output", () => {
       // The normal src build must stay src-only: widening include/rootDir to
       // reach scripts/ would drag every script into dist/main.js's output.
       expect(existsSync(join(out, "main.js"))).toBe(false);
-      expect(existsSync(join(out, "src", "main.js"))).toBe(false);
-    } finally {
+      expect(existsSync(join(out, "src", "main.js"))).toBe(false);    } finally {
       rmSync(out, { recursive: true, force: true });
     }
-  });
+  }, COMPILE_TIMEOUT_MS);
 
   it("exposes a working runMigrationCli from the compiled artifact", async () => {
     const out = mkdtempSync(join(tmpdir(), "vmr-c3-emit-cli-"));
@@ -96,7 +104,7 @@ describe("C3: the PostgreSQL migration runner is real build output", () => {
     } finally {
       rmSync(out, { recursive: true, force: true });
     }
-  });
+  }, COMPILE_TIMEOUT_MS);
 
   it("has a package.json script that runs the compiled runner", () => {
     const pkg = JSON.parse(read(backend, "package.json"));
