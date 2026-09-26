@@ -9,6 +9,7 @@ import { serverKeyId } from '../../lib/pki.js';
 import { POSTURE_CATALOG, postureCatalogFor } from '../../lib/posture-catalog.js';
 import { hashPayloadShort } from '../../lib/hash.js';
 import { asyncHandler } from '../../middleware/async-handler.js';
+import { nextKeysetPage, newKeysetTraversal, type KeysetPage, type KeysetSpec } from '../../worker/keyset-cursor.js';
 
 /**
  * AG-001: the posture producer seam. Posture has its own lifecycle
@@ -958,73 +959,144 @@ export async function verifyPostureRemediations(
 // after 5 unanswered dispatches it is 'failed' (dispatch-exhausted).
 // 'requested' audit requests never collected within 24h expire to 'failed'.
 // Never throws - the worker tick must survive a poisoned row.
-export async function sweepPostureStuck(now: number = Date.now()): Promise<{ redelivered: number; exhausted: number; expired: number }> {
-  const out = { redelivered: 0, exhausted: 0, expired: 0 };
+//
+// P2 / WK-015: both walks used to page with `skip` over `orderBy: {updatedAt
+// 'asc'}` with NO tiebreaker, and wrote back with an unconditional
+// `update({where:{id}})`. `skip` is a position, so a result, a reject or a
+// heartbeat that touched `updatedAt` between two page reads moved a row across
+// a page boundary and the walk silently dropped it (or read it twice). The
+// order was not total either: a bulk posture import writes many rows in the
+// same millisecond, and a `updatedAt < cursor` predicate strands the rest of a
+// tie block forever. Both walks are now keyset walks on the total order
+// `(updatedAt, id)` through worker/keyset-cursor.ts, and every terminal write
+// is a compare-and-set on the still-`dispatched` / still-`requested` status, so
+// a late agent result can no longer be stomped by the sweeper. Rows that moved,
+// lost the CAS, or were seen twice are COUNTED, not hidden.
+export interface PostureStuckOutcome {
+  redelivered: number;
+  exhausted: number;
+  expired: number;
+  /** Rows a page re-presented that the walk had already read. */
+  repeats: number;
+  /** Rows the CAS refused: a live result/reject landed first and was kept. */
+  skipped: number;
+  /** Candidates the walk could not deliver; retried by the next daily run. */
+  deferred: number;
+}
+const POSTURE_STUCK_SPEC: KeysetSpec = { keyField: 'updatedAt', idField: 'id', direction: 'asc' };
+/** Pages one walk may read. A fleet with 40k stuck rows drains in 200 pages. */
+const POSTURE_STUCK_MAX_PAGES = 2000;
+
+/**
+ * Walk a mutable set by keyset, one page per iteration, never by `skip`.
+ * `countCandidates` is called ONCE, after the walk, and only to price the rows
+ * whose key moved behind the cursor: they are retried by the next run and must
+ * be reported rather than mistaken for "there was nothing to do".
+ */
+async function keysetDrain<T extends Record<string, any>>(
+  load: (where: any, orderBy: any, take: number) => Promise<T[]>,
+  countCandidates: () => Promise<number>,
+  limit: number,
+): Promise<{ rows: T[]; repeats: number; deferred: number }> {
+  const out: T[] = [];
+  const traversal = newKeysetTraversal();
+  let repeats = 0;
+  for (let page = 0; page < POSTURE_STUCK_MAX_PAGES; page++) {
+    let p: KeysetPage<T>;
+    try {
+      p = await nextKeysetPage(load, traversal.cursor, { limit, spec: POSTURE_STUCK_SPEC, visited: traversal.visited });
+    } catch (e: any) { console.warn(`[posture-sweep] keyset page failed: ${String(e?.message || e).slice(0, 300)}`); break; }
+    repeats += p.repeats;
+    for (const r of p.rows) out.push(r);
+    if (!p.hasMore) break;
+    // From the last row the QUERY returned, never the last row we kept: a page
+    // that is entirely repeats must still advance or the walk never ends.
+    traversal.cursor = p.next;
+  }
+  let deferred = 0;
+  if (traversal.visited.size) {
+    let eligibleNow = 0;
+    try { eligibleNow = await countCandidates(); } catch { eligibleNow = traversal.visited.size; }
+    deferred = Math.max(0, Number(eligibleNow) - traversal.visited.size);
+  }
+  return { rows: out, repeats, deferred };
+}
+
+export async function sweepPostureStuck(now: number = Date.now()): Promise<PostureStuckOutcome> {
+  const out: PostureStuckOutcome = { redelivered: 0, exhausted: 0, expired: 0, repeats: 0, skipped: 0, deferred: 0 };
   try {
     if (!(await isDbAvailable())) return out;
   } catch { return out; }
   const cutoff = new Date(now - 24 * 60 * 60 * 1000);
-  // Oldest-first paging with skip until a short page, so fleets with >200
-  // stuck rows are fully swept. Ids are collected before any write, so the
-  // status updates below cannot shift later pages.
+  // Whole walk by keyset: the cursor is the last `(updatedAt, id)` the query
+  // returned, so a row that is updated or deleted while the walk is reading is
+  // neither skipped nor read twice.
   try {
-    const stuck: any[] = [];
-    let skip = 0;
-    for (;;) {
-      const page: any[] = await prisma.postureRemediation.findMany({
-        where: { status: 'dispatched', updatedAt: { lt: cutoff } },
-        orderBy: { updatedAt: 'asc' },
-        skip,
-        take: 200,
-        select: { id: true, deviceId: true, checkId: true, resultJson: true },
-      });
-      for (const r of page) stuck.push(r);
-      if (page.length < 200) break;
-      skip += page.length;
-    }
-    console.log(`[posture-sweep] stuck-dispatch candidates=${stuck.length}`);
-    for (const r of stuck) {
+    const stuckWhere = { status: 'dispatched', updatedAt: { lt: cutoff } };
+    const stuck = await keysetDrain<any>(
+      (where, orderBy, take) => prisma.postureRemediation.findMany({
+        where: where ? { AND: [stuckWhere, where] } : stuckWhere,
+        orderBy,
+        take,
+        // updatedAt is the sort key, so it must be SELECTED: a keyset page that
+        // cannot read its own key cannot advance. (This exact omission is why a
+        // page failure here is logged rather than swallowed - a silently empty
+        // sweep is indistinguishable from a fleet with nothing to sweep.)
+        select: { id: true, deviceId: true, checkId: true, resultJson: true, updatedAt: true },
+      }),
+      () => prisma.postureRemediation.count({ where: stuckWhere }),
+      200,
+    );
+    out.repeats += stuck.repeats;
+    out.deferred += stuck.deferred;
+    console.log(`[posture-sweep] stuck-dispatch candidates=${stuck.rows.length} repeats=${stuck.repeats} deferred=${stuck.deferred}`);
+    for (const r of stuck.rows) {
       try {
         let prev: any = {};
         try { prev = typeof r.resultJson === 'string' ? JSON.parse(r.resultJson) : (r.resultJson || {}); } catch { prev = {}; }
         if (!prev || typeof prev !== 'object') prev = {};
         const attempts = Number((prev as any).attempts || 0) + 1;
         const merged: any = { ...prev, redelivered: true, attempts };
+        const target = attempts >= 5 ? 'failed' : 'approved';
+        if (attempts >= 5) merged.reason = 'dispatch-exhausted';
+        // CAS: only a still-'dispatched' row may transition. An agent result or
+        // an operator reject that landed first is the newer truth, so this
+        // write must not overwrite it.
+        const applied = await prisma.postureRemediation.updateMany({ where: { id: r.id, status: 'dispatched' }, data: { status: target, resultJson: JSON.stringify(merged) } });
+        if (applied.count !== 1) { out.skipped++; continue; }
         if (attempts >= 5) {
-          merged.reason = 'dispatch-exhausted';
-          await prisma.postureRemediation.update({ where: { id: r.id }, data: { status: 'failed', resultJson: JSON.stringify(merged) } });
           out.exhausted += 1;
           await appendAuditSafe({ action: 'posture.remediation_dispatch_exhausted', targetType: 'device', targetId: r.deviceId, afterJson: { remediationId: r.id, checkId: r.checkId, attempts } });
         } else {
-          await prisma.postureRemediation.update({ where: { id: r.id }, data: { status: 'approved', resultJson: JSON.stringify(merged) } });
           out.redelivered += 1;
           await appendAuditSafe({ action: 'posture.remediation_redelivered', targetType: 'device', targetId: r.deviceId, afterJson: { remediationId: r.id, checkId: r.checkId, attempts } });
         }
-      } catch {}
+      } catch { out.skipped++; }
     }
   } catch {}
   try {
-    const stale: any[] = [];
-    let skip = 0;
-    for (;;) {
-      const page: any[] = await prisma.postureAuditRequest.findMany({
-        where: { status: 'requested', updatedAt: { lt: cutoff } },
-        orderBy: { updatedAt: 'asc' },
-        skip,
-        take: 200,
-        select: { id: true, deviceId: true },
-      });
-      for (const s of page) stale.push(s);
-      if (page.length < 200) break;
-      skip += page.length;
-    }
-    console.log(`[posture-sweep] expired-request candidates=${stale.length}`);
-    for (const s of stale) {
+    const staleWhere = { status: 'requested', updatedAt: { lt: cutoff } };
+    const stale = await keysetDrain<any>(
+      (where, orderBy, take) => prisma.postureAuditRequest.findMany({
+        where: where ? { AND: [staleWhere, where] } : staleWhere,
+        orderBy,
+        take,
+        select: { id: true, deviceId: true, updatedAt: true },
+      }),
+      () => prisma.postureAuditRequest.count({ where: staleWhere }),
+      200,
+    );
+    out.repeats += stale.repeats;
+    out.deferred += stale.deferred;
+    console.log(`[posture-sweep] expired-request candidates=${stale.rows.length} repeats=${stale.repeats} deferred=${stale.deferred}`);
+    for (const s of stale.rows) {
       try {
-        await prisma.postureAuditRequest.update({ where: { id: s.id }, data: { status: 'failed', reason: 'expired-never-collected' } });
+        // Same CAS rule: a request the agent already collected is not 'failed'.
+        const applied = await prisma.postureAuditRequest.updateMany({ where: { id: s.id, status: 'requested' }, data: { status: 'failed', reason: 'expired-never-collected' } });
+        if (applied.count !== 1) { out.skipped++; continue; }
         out.expired += 1;
         await appendAuditSafe({ action: 'posture.audit_request_expired', targetType: 'device', targetId: s.deviceId, afterJson: { requestId: s.id } });
-      } catch {}
+      } catch { out.skipped++; }
     }
   } catch {}
   return out;

@@ -21,6 +21,10 @@ import { prisma, isDbAvailable } from '../lib/prisma.js';
 import { isKernelPinnedPkg } from '../lib/finding-index.js';
 import { isSqliteUrl } from '../lib/db.js';
 import { dispatchTaskCore, promoteLinkedFinding, SAFE_PKG_RE, INVALID_PKG_RE } from '../modules/remediation/routes.js';
+import {
+  newKeysetTraversal, beginKeysetPass, closeKeysetPass, nextKeysetPage,
+  type KeysetSpec, type KeysetTraversal,
+} from './keyset-cursor.js';
 
 const SETTLE_MS = 30 * 1000; // don't race a manual dispatch from the same tick
 const BATCH = 20;
@@ -161,17 +165,64 @@ export async function autoDispatchScheduled(now: number = Date.now()): Promise<A
 // (maybeAutoRemediate owns every gate). Silent pre-skips (already queued /
 // attempted <24h / no real software package name) keep the audit trail clean;
 // the batch cap drains big backlogs gradually instead of stampeding.
-export interface SweepOutcome { evaluated: number; queued: number; rejectedDurable?: number }
+export interface SweepOutcome {
+  evaluated: number;
+  queued: number;
+  rejectedDurable?: number;
+  /**
+   * Ids this tick's page actually read. The sweep's delivery log: a caller (or
+   * an operator reading a test report) can tell "the walk reached this row" from
+   * "the walk never got there", which is the whole difference between a rotation
+   * that covers the set and one that quietly starves the tail.
+   */
+  processedIds?: string[];
+  /** Rows this tick's page read but a per-row gate refused. */
+  blocked?: number;
+  /** Rows a page re-presented that this pass had already delivered. */
+  repeats?: number;
+  /**
+   * Candidates a COMPLETED pass could not deliver because their key moved
+   * behind the cursor. Reported, never silently dropped; the next pass restarts
+   * at the top of the risk order and reaches them.
+   */
+  deferred?: number;
+  /** Pages read this tick (0 or 1: one bounded page per tick). */
+  pages?: number;
+  /** Passes started in this process. A pass is one full ordered walk. */
+  passes?: number;
+}
 
 // Starvation rotation (QA HIGH-4): permanently pre-skipped rows (action not
 // allowed, blank/doomed package, existing open task) would otherwise occupy the
-// same top-risk window every tick and block lower candidates forever. The
-// window advances by its size each tick and wraps, so every row is visited.
-let sweepOffset = 0;
+// same top-risk window every tick and block lower candidates forever.
+//
+// P2 / WK-009: the rotation used to be an INTEGER OFFSET (`skip: sweepOffset`)
+// advanced by SWEEP_WINDOW once per tick, over an order containing only
+// `riskScore desc`. A position is not a cursor. Every insert, delete or re-score
+// between two ticks shifted the window, so an eligible high-risk finding could
+// be skipped indefinitely; `riskScore` also has no tiebreaker, and risk is
+// bucketed, so a real fleet is mostly ties. The rotation is now a real keyset
+// walk on the TOTAL order `(riskScore desc, id asc)`: the cursor is carried
+// across ticks, the pass restarts at the top when the walk reaches the end, and
+// a per-pass visit set stops a re-scored row from being evaluated twice.
+//
+// The cursor is deliberately in-process, not persisted. A restart therefore
+// begins a pass at the top of the risk order, which RE-READS rows rather than
+// skipping them: no row is lost by a restart, only the rotation position is,
+// and it is rebuilt within one full pass. Persisting the boundary across
+// processes is a cross-process ownership question and belongs with the
+// WorkerLease work, not with a cursor helper.
 const SWEEP_WINDOW = 25;
+/** Pages one pass may read before it is abandoned and restarted from the top. */
+const SWEEP_MAX_PASS_PAGES = 200;
+/** Total order of the backlog walk: highest risk first, id breaks every tie. */
+export const SWEEP_KEYSET_SPEC: KeysetSpec = { keyField: 'riskScore', idField: 'id', direction: 'desc' };
+let sweepTraversal: KeysetTraversal = newKeysetTraversal();
+/** Forget the rotation (a fresh pass from the top of the risk order). */
+export function resetBacklogSweepTraversal(): void { sweepTraversal = newKeysetTraversal(); }
 
 export async function sweepBacklogAutoRem(now: number = Date.now()): Promise<SweepOutcome> {
-  const out: SweepOutcome = { evaluated: 0, queued: 0, rejectedDurable: 0 };
+  const out: SweepOutcome = { evaluated: 0, queued: 0, rejectedDurable: 0, processedIds: [], blocked: 0, repeats: 0, deferred: 0, pages: 0, passes: 0 };
   if (!(await isDbAvailable())) return out;
   const { maybeAutoRemediate } = await import('../modules/inventory/routes.js');
   const { isAutoRemediationEnabled } = await import('../modules/settings/routes.js');
@@ -197,7 +248,6 @@ export async function sweepBacklogAutoRem(now: number = Date.now()): Promise<Swe
       minThreshold = Math.min(minThreshold, Number(c.riskThreshold ?? 90));
     }
   } catch { return out; }
-  let rows: any[] = [];
   const whereBase: any = {
     // 'triaged' included deliberately (analyst-triaged = still actionable by
     // policy; operator-closed dismissed/false_positive/risk_accepted are NOT
@@ -209,34 +259,64 @@ export async function sweepBacklogAutoRem(now: number = Date.now()): Promise<Swe
     riskScore: { gte: Number.isFinite(minThreshold) ? minThreshold : 90 },
     evidenceKind: { in: ['correlation', 'trivy'] },
   };
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      rows = await prisma.finding.findMany({
-        where: whereBase,
-        include: { vulnerability: true, device: { include: { agent: { select: { lastHeartbeat: true } } } } } as any,
-        take: SWEEP_WINDOW,
-        skip: sweepOffset,
-        orderBy: { riskScore: 'desc' },
-      });
-      if (rows.length) break;
-      sweepOffset = 0; // wrapped past the end
-    } catch { return out; }
+  // One bounded page per tick, read by KEYSET: the predicate is the lexicographic
+  // "strictly after (riskScore, id)" the previous page ended on, and the order
+  // carries the id tiebreaker. No `skip` exists in this path, so nothing that
+  // happens between two ticks can shift a row across a page boundary.
+  const load = (predicate: any, orderBy: any, take: number) => prisma.finding.findMany({
+    where: predicate ? { AND: [whereBase, predicate] } : whereBase,
+    include: { vulnerability: true, device: { include: { agent: { select: { lastHeartbeat: true } } } } } as any,
+    orderBy,
+    take,
+  });
+  const t = sweepTraversal;
+  if (t.pages >= SWEEP_MAX_PASS_PAGES) beginKeysetPass(t);
+  let page: { rows: any[]; next: any; hasMore: boolean; repeats: number };
+  try {
+    page = await nextKeysetPage(load, t.cursor, { limit: SWEEP_WINDOW, spec: SWEEP_KEYSET_SPEC, visited: t.visited });
+  } catch { return out; }
+  t.pages += 1;
+  t.repeats += page.repeats;
+  t.cursor = page.next;
+  out.pages = 1;
+  out.repeats = page.repeats;
+  out.passes = t.passes;
+  out.deferred = t.deferred;
+  const rows: any[] = page.rows;
+  out.processedIds = rows.map((r: any) => String(r.id));
+  if (!page.hasMore) {
+    // The walk reached the end of the ordered set, so this pass is complete.
+    // Whatever is still eligible but was not delivered had its key moved behind
+    // the cursor mid-pass: it is COUNTED here and reached by the next pass,
+    // which restarts at the top. Counting it is the honest answer - a forward
+    // walk cannot enumerate a row it never saw.
+    if (t.visited.size > 0) {
+      let eligibleNow = 0;
+      try { eligibleNow = await prisma.finding.count({ where: whereBase }); } catch { eligibleNow = t.visited.size; }
+      closeKeysetPass(t, eligibleNow);
+      out.deferred = t.deferred;
+    }
+    beginKeysetPass(t);
   }
-  sweepOffset += SWEEP_WINDOW;
   // One policy-memo per sweep tick: every finding in this batch shares it
   // (thousands of findings, one policy read per tenant).
   const sweepPolicyCache = new Map<string, any | null>();
+  // Every silent pre-skip is counted. A pre-skip is correct behaviour (the
+  // rotating pass re-visits the row and the trigger's own audit stays quiet),
+  // but "correctly skipped" must never be indistinguishable from "never
+  // reached" - that indistinguishability is what made the offset bug invisible.
+  const blocked = () => { out.blocked = (out.blocked || 0) + 1; };
   for (const f of rows) {
     out.evaluated++;
     try {
       // R6-4: per-row gate by the DEVICE tenant's policy (override).
       const devTid = String((f as any)?.device?.tenantId || (f as any)?.tenantId || '');
       const polT = polsByTenant.get(devTid);
-      if (!polT) continue;
+      if (!polT) { blocked(); continue; }
       let cfgT: any = {};
-      try { cfgT = typeof polT.configJson === 'string' ? JSON.parse(polT.configJson) : (polT.configJson || {}); } catch { continue; }
+      try { cfgT = typeof polT.configJson === 'string' ? JSON.parse(polT.configJson) : (polT.configJson || {}); } catch { blocked(); continue; }
       const thresholdT = Number(cfgT.riskThreshold ?? 90);
-      if (Number(f.riskScore || 0) < thresholdT) continue;
+      if (Number(f.riskScore || 0) < thresholdT) { blocked(); continue; }
       const allowActions: string[] = cfgT.allowActions || ['pkg_update'];
       const requireApproval = cfgT.requireApproval !== false;
       const ev = typeof f.evidenceJson === 'string' ? JSON.parse(f.evidenceJson || '{}') : (f.evidenceJson || {});
@@ -248,10 +328,10 @@ export async function sweepBacklogAutoRem(now: number = Date.now()): Promise<Swe
       // (poetry.lock, Gemfile.lock) is not an installable package - the
       // ingest-time trigger only used a RAW PkgName; keep that rule here.
       const pkg = String(ev?.software?.name || (rawTrivyPkg && rawTrivyPkg !== String(ev?.target || '').trim() ? rawTrivyPkg : '')).trim();
-      if (!pkg) continue;
-      if (!SAFE_PKG_RE.test(pkg) || INVALID_PKG_RE.test(pkg)) continue; // silent (rotating window re-visits; no audit spam)
+      if (!pkg) { blocked(); continue; }
+      if (!SAFE_PKG_RE.test(pkg) || INVALID_PKG_RE.test(pkg)) { blocked(); continue; } // silent (the rotating pass re-visits; no audit spam)
       const cveId = String(f.vulnerability?.cveId || '');
-      if (!cveId) continue;
+      if (!cveId) { blocked(); continue; }
       // E3 (round-5): a trivy lockfile hit with no matching installed Software
       // row is not host-patchable (choco 'minimist' doomed failures). Rows
       // without software.name MUST prove existence in inventory; the row also
@@ -261,7 +341,7 @@ export async function sweepBacklogAutoRem(now: number = Date.now()): Promise<Swe
         // Case-tolerant lookup (sqlite compares BINARY; pip/npm rows are
         // stored lowercased at ingest while evidence pkg may carry case).
         const swRow: any = await prisma.software.findFirst({ where: { OR: [{ deviceId: f.deviceId, name: pkg }, { deviceId: f.deviceId, name: pkg.toLowerCase() }] }, select: { vendor: true } }).catch(() => null);
-        if (!swRow) continue;
+        if (!swRow) { blocked(); continue; }
         vendor = vendor || String(swRow.vendor || '').trim().toLowerCase();
       }
       // Same manager-routing rule as the ingest trigger (pip/npm evidence can
@@ -271,7 +351,7 @@ export async function sweepBacklogAutoRem(now: number = Date.now()): Promise<Swe
       // trigger will actually create (software_remove), not the doomed one.
       let act = vendor === 'pip' ? 'pip_update' : vendor === 'npm' ? 'npm_update' : 'pkg_update';
       if (isKernelPinnedPkg(pkg) && allowActions.includes('software_remove')) act = 'software_remove';
-      if (!allowActions.includes(act)) continue;
+      if (!allowActions.includes(act)) { blocked(); continue; }
       // A human REJECT is permanent for automation (QA HIGH-2): the finding is
       // promoted back to 'open', but the sweep must never resurrect the task the
       // operator declined — check for any prior rejected task on this cve+action
@@ -288,19 +368,24 @@ export async function sweepBacklogAutoRem(now: number = Date.now()): Promise<Swe
         where: { deviceId: f.deviceId, action: act, status: { in: openTaskStatuses() }, OR: [{ findingId: f.id }, { targetCve: cveId }] },
         select: { id: true },
       });
-      if (dup) continue;
+      if (dup) { blocked(); continue; }
       const recent = await prisma.remediationTask.findFirst({
         where: { deviceId: f.deviceId, action: act, status: { in: ['failed', 'verified', 'success', 'rolled_back', 'rejected', 'verify_failed', 'cancelled'] }, OR: [{ targetCve: cveId }, { targetPkg: pkg }], updatedAt: { gte: new Date(now - 24 * 60 * 60 * 1000) } },
         select: { id: true },
       });
       // L2: 'cancelled' in the list above — a cancelled task must not be
       // re-queued by the next sweep (operator intent, same as 'rejected').
-      if (recent) continue;
+      if (recent) { blocked(); continue; }
       await maybeAutoRemediate({ device: f.device, agentHeartbeat: f.device?.agent?.lastHeartbeat ?? null, tenantId: f.tenantId, createdFindingId: f.id, cveId, pkgRaw: pkg, targetVersionRaw: f.vulnerability?.fixedVersion, risk: Number(f.riskScore), vendorRaw: vendor, policyCache: sweepPolicyCache });
       const created: any = await prisma.remediationTask.findFirst({ where: { findingId: f.id, action: act }, select: { id: true, status: true } });
       if (created && (requireApproval ? created.status === 'pending_approval' : created.status === 'scheduled')) out.queued++;
-    } catch { /* per-finding failures are covered by the trigger's own audit */ }
+    } catch { blocked(); /* per-finding failures are covered by the trigger's own audit */ }
   }
+  // One line per tick, and the numbers that were previously invisible: what the
+  // walk READ, what it queued, and what it could not deliver this pass. A
+  // backlog whose `deferred` climbs is a fleet whose churn outruns one pass, and
+  // before this the only evidence of that was a silently missing remediation.
+  console.log(`[auto-dispatch] backlog-sweep read=${out.evaluated} queued=${out.queued} blocked=${out.blocked} repeats=${out.repeats} deferred=${out.deferred} pass=${out.passes}`);
   return out;
 }
 

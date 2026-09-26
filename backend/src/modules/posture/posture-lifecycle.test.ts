@@ -1,8 +1,9 @@
-import { describe, it, expect } from "vitest";
+import { afterEach, describe, it, expect, vi } from "vitest";
 import request from "supertest";
 import jwt from "jsonwebtoken";
 import { app } from "../../main.js";
 import { prisma, isDbAvailable } from "../../lib/prisma.js";
+import { requireDb } from "../../../tests/require-db.js";
 import { sweepPostureStuck } from "./routes.js";
 import { verifyPostureRemediations } from "./routes.js";
 
@@ -165,6 +166,135 @@ describe("sweepPostureStuck()", () => {
       await cleanup(dev.id, [t.id]);
     }
   });
+});
+
+// ── P2 Task 16 / WK-015: the stuck-dispatch walk is a keyset cursor ────────
+//
+// The defect: both walks paged with `skip` over `orderBy: {updatedAt 'asc'}` and
+// no tiebreaker, and wrote back with an unconditional `update({where:{id}})`.
+// Two things were wrong, and each is proven here against real rows:
+//
+//   1. THE ORDER WAS NOT TOTAL. 401 stale rows sharing ONE updatedAt
+//      millisecond is what a bulk posture import actually produces, and a
+//      keyset over such a key strands the rest of the tie block. `skip` only
+//      survived it by accident of physical row order.
+//   2. `skip` IS A POSITION, so a row that is updated while the pages are being
+//      collected crosses a page boundary and is never swept. The interleaving
+//      below is injected through the real Prisma call, not through a fixture.
+//
+// The write side is compare-and-set: a row an agent resolved (or an operator
+// rejected) between collection and write is the newer truth, so the sweeper
+// must count it as skipped rather than stomp it back to 'approved'.
+describe("sweepPostureStuck keyset cursor (WK-015)", () => {
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  it("drains 401 rows that share one updatedAt millisecond through a concurrent update, and never stomps a row an agent already resolved", async () => {
+    await requireDb("posture-lifecycle: WK-015 keyset drain");
+    const t = await mkTenant("pos-keyset-" + uid());
+    const dev = await mkDevice(t.id);
+    const STALE = new Date(Date.now() - 25 * 60 * 60 * 1000);
+    const ids: string[] = [];
+    try {
+      // 401 stale 'dispatched' remediations, ALL with the identical updatedAt.
+      for (let i = 0; i < 401; i++) {
+        const r: any = await prisma.postureRemediation.create({
+          data: { deviceId: dev.id, checkId: "KRNL-5820", title: "t", action: "config_hardening", paramsJson: "{}", status: "dispatched", requestedBy: "test" } as any,
+        });
+        ids.push(r.id);
+        // Backdated individually so the value is exactly STALE for every row:
+        // a tie across the whole fleet, not a near-tie.
+        await prisma.postureRemediation.update({ where: { id: r.id }, data: { updatedAt: STALE } });
+      }
+      const resolvedByAgent = ids[3];
+      const touchedByHeartbeat = ids[10];
+
+      // Interleave the churn into the REAL read path. `vi.spyOn` on the
+      // delegate is the sanctioned way to get a write to land between two
+      // page reads; the `reads` counter proves the injection actually fired,
+      // so a spy that silently did nothing fails loudly instead of passing
+      // vacuously.
+      const delegate: any = prisma.postureRemediation;
+      const real = delegate.findMany.bind(delegate);
+      let reads = 0;
+      const spy = vi.spyOn(delegate, "findMany").mockImplementation(async (...callArgs: any[]): Promise<any> => {
+        const rows: any[] = await real(...callArgs);
+        reads++;
+        if (reads === 1) {
+          // An agent result lands for one row: status is no longer 'dispatched'.
+          await prisma.postureRemediation.update({ where: { id: resolvedByAgent }, data: { status: "verify_pending", resultJson: JSON.stringify({ exitCode: 0, agent: true }) } });
+          // A heartbeat touches another row: same status, NEWER updatedAt, so it
+          // sorts to the end of an `updatedAt asc` order.
+          await prisma.postureRemediation.update({ where: { id: touchedByHeartbeat }, data: { updatedAt: new Date() } });
+        }
+        return rows;
+      });
+
+      const out = await sweepPostureStuck();
+      expect(spy.mock.calls.length).toBeGreaterThanOrEqual(3); // 401 rows need 3 pages
+      expect(reads).toBe(spy.mock.calls.length);
+
+      // Nothing was read twice, nothing was lost, nothing was reported as churn.
+      expect(out.repeats).toBe(0);
+      expect(out.deferred).toBe(0);
+
+      // The agent's row was NOT stomped back to 'approved': the CAS refused it
+      // and the sweeper says so.
+      const resolved: any = await prisma.postureRemediation.findUnique({ where: { id: resolvedByAgent } });
+      expect(resolved.status).toBe("verify_pending");
+      expect(String(resolved.resultJson)).toContain("agent");
+      expect(out.skipped).toBe(1);
+
+      // The heartbeat row is still stale enough to sweep (it was 25h old before
+      // the touch) and it IS re-armed - the bump moved it, it did not hide it.
+      const touched: any = await prisma.postureRemediation.findUnique({ where: { id: touchedByHeartbeat } });
+      expect(touched.status).toBe("approved");
+
+      // THE ASSERTION. Under `skip`, bumping row 11 pushed the tail one place
+      // left, so page 2 (skip 200) started at original index 201 and original
+      // index 200 was never swept at all - it sat in 'dispatched' forever.
+      const stillDispatched: string[] = [];
+      for (let start = 0; start < ids.length; start += 100) {
+        const slice: any[] = await prisma.postureRemediation.findMany({ where: { deviceId: dev.id, id: { in: ids.slice(start, start + 100) }, status: "dispatched" }, select: { id: true } });
+        stillDispatched.push(...slice.map((r: any) => r.id));
+      }
+      expect(stillDispatched).toEqual([]);
+      const swept: number = await prisma.postureRemediation.count({ where: { deviceId: dev.id, status: "approved" } });
+      expect(swept).toBe(400); // 401 rows, minus the one the agent resolved
+      expect(out.redelivered).toBe(400);
+    } finally {
+      await cleanup(dev.id, [t.id]);
+    }
+  }, 180000);
+
+  it("expires every stale audit request through the same (updatedAt,id) order, ties included", async () => {
+    await requireDb("posture-lifecycle: WK-015 audit-request walk");
+    const t = await mkTenant("pos-req-" + uid());
+    const dev = await mkDevice(t.id);
+    const STALE = new Date(Date.now() - 25 * 60 * 60 * 1000);
+    try {
+      // The second walk (`postureAuditRequest`) had the same `skip` defect and
+      // its own unconditional write, so it is regression-guarded separately: 401
+      // requests sharing one updatedAt millisecond must ALL expire.
+      const ids: string[] = [];
+      for (let i = 0; i < 401; i++) {
+        const r: any = await prisma.postureAuditRequest.create({ data: { deviceId: dev.id, requestedBy: "test" } as any });
+        ids.push(r.id);
+        await prisma.postureAuditRequest.update({ where: { id: r.id }, data: { updatedAt: STALE } });
+      }
+      const out = await sweepPostureStuck();
+      expect(out.expired).toBe(401);
+      expect(out.repeats).toBe(0);
+      expect(out.deferred).toBe(0);
+      expect(out.skipped).toBe(0);
+      const left: any[] = await prisma.postureAuditRequest.findMany({ where: { deviceId: dev.id, status: "requested" }, select: { id: true } });
+      expect(left).toEqual([]);
+      const expired: any[] = await prisma.postureAuditRequest.findMany({ where: { deviceId: dev.id, status: "failed" }, select: { id: true, reason: true } });
+      expect(expired).toHaveLength(401);
+      expect(expired.every((r: any) => r.reason === "expired-never-collected")).toBe(true);
+    } finally {
+      await cleanup(dev.id, [t.id]);
+    }
+  }, 180000);
 });
 
 describe("posture findings pagination", () => {

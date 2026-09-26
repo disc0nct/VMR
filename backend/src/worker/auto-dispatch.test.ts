@@ -1,9 +1,16 @@
-import { describe, it, expect } from "vitest";
+import { afterEach, beforeEach, describe, it, expect } from "vitest";
 import jwt from "jsonwebtoken";
 import request from "supertest";
 import { prisma, isDbAvailable } from "../lib/prisma.js";
+import { requireDb } from "../../tests/require-db.js";
 import { app } from "../main.js";
-import { autoDispatchScheduled } from "./auto-dispatch.js";
+import { autoDispatchScheduled, sweepBacklogAutoRem } from "./auto-dispatch.js";
+// Namespace import on purpose: `resetBacklogSweepTraversal` did not exist
+// before this fix, and a named import of a missing export would make the whole
+// file unloadable - which would hide the behavioural failure this file exists to
+// demonstrate behind an import error. Optional call, real assertions below.
+import * as autoDispatchWorker from "./auto-dispatch.js";
+const resetSweep = () => { (autoDispatchWorker as any).resetBacklogSweepTraversal?.(); };
 
 // GAP1 (production readiness 2026-09-15): tasks parked in 'scheduled' were
 // NEVER delivered - the agent only fetches 'dispatched' work, so "automatic"
@@ -141,4 +148,163 @@ describe('auto-dispatch worker', () => {
       expect(await status(id)).not.toBe('failed');
     } finally { await cleanup(dev.id); }
   }, 25000);
+});
+
+// ── P2 Task 16 / WK-009: the backlog walk is a keyset cursor, not an offset ──
+//
+// The defect: the rotating sweep advanced `skip: sweepOffset` by 25 once per
+// tick over an order containing only `riskScore desc`. A POSITION is not a
+// cursor, and two separate things then go wrong. Both are proven here against
+// real rows, and the primary observable is deliberately the OUTCOME - a
+// remediation task exists for the finding - because `sweepBacklogAutoRem` can
+// only reach a finding by evaluating it, and evaluating an eligible finding is
+// what creates the task.
+//
+//   1. RISK TIES. Risk is bucketed, so a real backlog is mostly equal
+//      `riskScore` values. With no id tiebreaker the rows past the cursor inside
+//      a tie block are unreachable by any keyset, and reachable by offset only
+//      by accident of physical row order.
+//   2. AN OFFSET THAT FALLS BEHIND ITS OWN CHURN. Each tick, fresh higher-risk
+//      findings land above the walk. The offset advances 25 per tick while the
+//      set grows faster than that, so the offset never catches the tail and the
+//      lowest-risk rows are starved for as long as the churn lasts.
+const SWEEP_TAG = 'ft-keyset';
+const SWEEP_WINDOW_ROWS = 25; // mirrors SWEEP_WINDOW in worker/auto-dispatch.ts
+
+type SweepFixture = { tenantId: string; deviceId: string; policyId: string; findingIds: string[] };
+
+/**
+ * `blocked` rows carry a blank package name, so the sweep reads them, counts
+ * them as blocked, and leaves them `open` forever. That is what makes them a
+ * stable candidate set: a delivered row must STAY in the set for the walk's
+ * position to be meaningful, which is the whole point of the churn tests.
+ */
+async function seedRows(fx: SweepFixture, count: number, risk: number, blocked: boolean): Promise<string[]> {
+  const ids: string[] = [];
+  for (let i = 0; i < count; i++) {
+    const tag = uid();
+    const vuln: any = await prisma.vulnerability.create({ data: { cveId: `CVE-2099-K${uid().toUpperCase()}X${tag.toUpperCase()}`, cvss: 9.9, fixedVersion: '2.0' } as any });
+    const f: any = await prisma.finding.create({
+      data: {
+        tenantId: fx.tenantId, deviceId: fx.deviceId, vulnerabilityId: vuln.id, status: 'open', riskScore: risk,
+        evidenceJson: JSON.stringify({ software: { name: blocked ? '' : 'ks-pkg-' + tag, version: '1.0' } }),
+      } as any,
+    });
+    ids.push(f.id);
+  }
+  return ids;
+}
+
+async function sweepFixture(count: number, risk: number, blocked = false): Promise<SweepFixture> {
+  const tenant = await prisma.tenant.create({ data: { name: 'keyset-t-' + uid() } as any });
+  const dev: any = await prisma.device.create({ data: { id: 'dev_ks_' + uid(), tenantId: tenant.id, hostname: 'ks-' + uid(), os: 'Linux', osVersion: '22.04', arch: 'x64', criticality: 3, group: SWEEP_TAG } as any });
+  await prisma.agent.create({ data: { deviceId: dev.id, version: 'test', status: 'online', lastHeartbeat: new Date() } as any }).catch(() => {});
+  const pol: any = await prisma.policy.create({ data: { tenantId: tenant.id, type: 'auto_remediate', name: SWEEP_TAG + '-' + uid(), enabled: true, configJson: JSON.stringify({ riskThreshold: 60, allowActions: ['pkg_update'], requireApproval: true }) } as any });
+  const findingIds = await seedRows({ tenantId: tenant.id, deviceId: dev.id, policyId: '', findingIds: [] }, count, risk, blocked);
+  return { tenantId: tenant.id, deviceId: dev.id, policyId: pol.id, findingIds };
+}
+
+async function sweepFixtureCleanup(fx: SweepFixture) {
+  await prisma.remediationTask.deleteMany({ where: { deviceId: fx.deviceId } }).catch(() => {});
+  await prisma.finding.deleteMany({ where: { deviceId: fx.deviceId } }).catch(() => {});
+  await prisma.software.deleteMany({ where: { deviceId: fx.deviceId } }).catch(() => {});
+  await prisma.agent.deleteMany({ where: { deviceId: fx.deviceId } }).catch(() => {});
+  await prisma.policy.deleteMany({ where: { id: fx.policyId } }).catch(() => {});
+  await prisma.device.delete({ where: { id: fx.deviceId } }).catch(() => {});
+  await prisma.tenant.delete({ where: { id: fx.tenantId } }).catch(() => {});
+}
+
+/** Findings the sweep actually reached: only a reached finding gets a task. */
+async function sweptIds(findingIds: string[]): Promise<string[]> {
+  const tasks = await prisma.remediationTask.findMany({ where: { findingId: { in: findingIds } }, select: { findingId: true } });
+  return [...new Set(tasks.map((t: any) => String(t.findingId)))];
+}
+
+describe('backlog sweep keyset cursor (WK-009)', () => {
+  let hadPrev = false;
+  let prevValue = '';
+  beforeEach(async () => {
+    resetSweep();
+    const prev: any = await prisma.platformSetting.findUnique({ where: { key: 'auto_remediation_enabled' } });
+    hadPrev = !!prev;
+    if (prev) prevValue = String(prev.value);
+    await prisma.platformSetting.upsert({ where: { key: 'auto_remediation_enabled' }, create: { key: 'auto_remediation_enabled', value: 'true' }, update: { value: 'true' } });
+  });
+  afterEach(async () => {
+    resetSweep();
+    if (hadPrev) await prisma.platformSetting.upsert({ where: { key: 'auto_remediation_enabled' }, create: { key: 'auto_remediation_enabled', value: prevValue }, update: { value: prevValue } });
+    else await prisma.platformSetting.delete({ where: { key: 'auto_remediation_enabled' } }).catch(() => {});
+  });
+
+  it('reaches the whole tied backlog while a high-risk flood lands on top of it every tick', async () => {
+    await requireDb('auto-dispatch: WK-009 keyset flood');
+    // 30 eligible rows, ALL at risk 96. The walk page is 25, so rows 26-30 sit
+    // inside the same tie block as the cursor: only the id tiebreaker reaches
+    // them, and an offset only reaches them by accident of row order.
+    const fx = await sweepFixture(30, 96);
+    try {
+      const first = await sweepBacklogAutoRem();
+      expect(first.evaluated).toBe(SWEEP_WINDOW_ROWS);
+      // 60 fresh findings land above the walk on every tick for the next four.
+      // Under `skip` the offset gains 25 rows a tick and loses ~60, so it never
+      // reaches the tail again for as long as the flood lasts.
+      for (let tick = 0; tick < 4; tick++) {
+        await seedRows(fx, 60, 99, false);
+        await sweepBacklogAutoRem();
+      }
+      // THE ASSERTION: every one of the 30 tied rows was evaluated, so every
+      // one has the task its evaluation created. Before the fix, rows 26-30
+      // were never evaluated and never got a task.
+      const reached = await sweptIds(fx.findingIds);
+      expect(reached.slice().sort()).toEqual(fx.findingIds.slice().sort());
+      expect(reached).toHaveLength(30);
+    } finally { await sweepFixtureCleanup(fx); }
+  }, 180000);
+
+  it('delivers a row inserted BEHIND the cursor on the very next tick', async () => {
+    await requireDb('auto-dispatch: WK-009 insert behind the cursor');
+    const fx = await sweepFixture(30, 96);
+    let behindId = '';
+    try {
+      const first = await sweepBacklogAutoRem();
+      expect(first.evaluated).toBe(SWEEP_WINDOW_ROWS);
+      // Two mutations land after the cursor is established: a flood ABOVE it and
+      // one new eligible row BELOW it. A keyset reads the row below on the next
+      // tick because the predicate is a position in the ORDER, not in the set.
+      await seedRows(fx, 60, 99, false);
+      behindId = (await seedRows(fx, 1, 88, false))[0];
+      const second = await sweepBacklogAutoRem();
+      const reached = await sweptIds(fx.findingIds.concat([behindId]));
+      expect(reached).toHaveLength(31);
+      expect(reached).toContain(behindId);
+      // The flood above the cursor is not reachable on this pass, and the run
+      // says so rather than reporting a clean sweep.
+      expect(second.deferred).toBeGreaterThan(0);
+    } finally { await sweepFixtureCleanup(fx); }
+  }, 120000);
+
+  it('counts a row whose key jumped above the cursor as deferred, and the next pass reaches it', async () => {
+    await requireDb('auto-dispatch: WK-009 deferred accounting');
+    // Blocked rows, so the candidate set never shrinks and a pass's arithmetic
+    // is exact: delivered + deferred == eligible.
+    const fx = await sweepFixture(26, 70, true);
+    let aboveId = '';
+    try {
+      const first = await sweepBacklogAutoRem();
+      expect(first.evaluated).toBe(SWEEP_WINDOW_ROWS);
+      // While the pass is open, a row's risk is recalculated ABOVE the cursor.
+      // No forward walk can ever see it again on this pass.
+      aboveId = (await seedRows(fx, 1, 99, true))[0];
+      const second = await sweepBacklogAutoRem(); // finishes the pass
+      expect(second.evaluated).toBe(1);
+      expect(second.processedIds).not.toContain(aboveId);
+      expect(second.deferred).toBe(1);
+      // The tick that CLOSES a pass still belongs to that pass.
+      expect(second.passes).toBe(first.passes as number);
+      // The next pass restarts at the top of the risk order and delivers it.
+      const third = await sweepBacklogAutoRem();
+      expect(third.processedIds).toContain(aboveId);
+      expect(third.passes).toBeGreaterThan(second.passes as number);
+    } finally { await sweepFixtureCleanup(fx); }
+  }, 120000);
 });
