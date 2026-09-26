@@ -19,7 +19,7 @@ import {
   TextField,
 } from "@heroui/react";
 import type { SortDescriptor } from "@heroui/react";
-import { fetchApi } from "../../components/api";
+import { fetchApi, isApiContractError, requireArrayField } from "../../components/api";
 
 const ROLES = ["SuperAdmin", "TenantAdmin", "Analyst", "Operator", "Auditor", "Viewer"];
 
@@ -73,6 +73,10 @@ export default function UsersPage() {
   const [users, setUsers] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadDenied, setLoadDenied] = useState(false);
+  // A failed roster read is not an empty roster: "No users found / create the
+  // first one above" is a claim about the whole directory, and printing it
+  // after a transport failure invites an operator to seed a duplicate admin.
+  const [rosterUnreadable, setRosterUnreadable] = useState(false);
   const [msg, setMsg] = useState("");
   const [email, setEmail] = useState(""); const [password, setPassword] = useState(""); const [role, setRole] = useState("Viewer");
   const [pendingAction, setPendingAction] = useState<null | { kind: "disable" | "delete"; id: string; email: string }>(null);
@@ -98,11 +102,18 @@ export default function UsersPage() {
   function load() {
     setLoading(true);
     setLoadDenied(false);
+    setRosterUnreadable(false);
     fetchApi("/users").then(d => {
       if (d.error) setMsg(typeof d.error === "string" ? d.error : JSON.stringify(d.error).slice(0, 120));
-      else setUsers(d.users || []);
+      // The roster IS this page, so `d.users || []` was the defect: a `{}` body
+      // from a broken transport (an HTML 200 from a reverse proxy) rendered
+      // "No users found" — a CLAIM that every account is gone, next to a
+      // working Create form. GET /users always sends `users` (users/routes.ts:
+      // `res.json({ users, total, roles, source })`), so a missing key is drift.
+      else setUsers(requireArrayField(d, "users", "/users"));
     }).catch((e: any) => {
-      if (e?.status === 401 || e?.status === 403) { setLoadDenied(true); setUsers([]); }
+      if (isApiContractError(e)) { setRosterUnreadable(true); setMsg(describeFailure(e)); }
+      else if (e?.status === 401 || e?.status === 403) { setLoadDenied(true); setUsers([]); }
       else if (e?.status) setMsg(e.message || `Load failed (${e.status})`);
       else setMsg("Network error — cannot reach API (is backend on :3001?)");
     }).finally(() => setLoading(false));
@@ -118,6 +129,10 @@ export default function UsersPage() {
     }
   }
   function describeFailure(e: any): string {
+    // A malformed 2xx is neither a refusal nor a transport outage, and neither
+    // existing branch is honest about it: "Failed (200)" reads like a server
+    // error and the network message blames an API that did answer.
+    if (isApiContractError(e)) return String(e.message);
     if (!e || e.status == null) return "Network error — cannot reach API (is backend on :3001?)";
     if (e.status === 401 || e.status === 403) return `Permission denied (${e.status}) — requires SuperAdmin`;
     return `Failed (${e.status})${e.message ? `: ${String(e.message).slice(0, 100)}` : ""}`;
@@ -217,7 +232,7 @@ export default function UsersPage() {
         <Card title="Users" subtitle={`${users.length} accounts`} padding="p-0">
           {loading ? <div className="p-4 space-y-2">{[...Array(4)].map((_, i) => <Skeleton key={i} className="h-4 w-full" />)}</div>
           : loadDenied ? <EmptyState title="No permission" description="Listing users requires SuperAdmin — sign in with an admin account." action={<Button variant="primary" onPress={() => router.push("/login")}>Sign in</Button>} />
-          : users.length === 0 ? <EmptyState title="No users found" description="No user accounts exist yet — create the first one above." />
+          : users.length === 0 ? (rosterUnreadable ? null : <EmptyState title="No users found" description="No user accounts exist yet — create the first one above." />)
           : (
             <Table>
                 <Table.ResizableContainer onResizeEnd={(widths) => saveColWidths(widths)}>

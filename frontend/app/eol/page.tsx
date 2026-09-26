@@ -24,7 +24,7 @@ import {
   parseQueryState,
   queryEnum,
 } from "../../lib/filter-query";
-import { fetchApi } from "../../components/api";
+import { fetchApi, isApiContractError, requireArrayBody, requireArrayField } from "../../components/api";
 
 
 // Default inventory scope: hosts past or near end of life. ?state= can narrow
@@ -276,6 +276,14 @@ export default function EolPage() {
   const [horizons, setHorizons] = useState<{ d90: any[]; d180: any[]; d365: any[] }>({ d90: [], d180: [], d365: [] });
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
+  // Which reads back a CLAIM on screen failed. "No end-of-life hosts" and
+  // "No releases reach end of life in this window" are statements about the
+  // fleet, and a read that never landed is not a statement about the fleet —
+  // so those two regions print NO empty copy rather than a false one. Kept
+  // separate from `loadError` (a page-level banner): a failed summary or a
+  // failed feed must not hide a roster that did load.
+  const [rosterUnreadable, setRosterUnreadable] = useState(false);
+  const [horizonsUnreadable, setHorizonsUnreadable] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [stateFilter, setStateFilter] = useState("");
   const [modalDevice, setModalDevice] = useState<any | null>(null);
@@ -304,14 +312,24 @@ export default function EolPage() {
     // must not repaint the page with the snapshot it started from.
     const gen = guard.claim();
     setLoadError("");
+    setRosterUnreadable(false);
+    setHorizonsUnreadable(false);
     if (manual) setRefreshing(true);
     let done = 0;
     const finish = () => { done++; if (done >= 7 && guard.alive(gen)) { setLoading(false); setRefreshing(false); } };
     const markFail = () => { if (guard.alive(gen)) setLoadError("Failed to load lifecycle data. Check the API and retry."); };
+    const markRosterUnreadable = () => { if (guard.alive(gen)) setRosterUnreadable(true); };
+    const markHorizonsUnreadable = () => { if (guard.alive(gen)) setHorizonsUnreadable(true); };
     // Exceptions 403 for Auditor/Viewer (backend: Analyst+ read) — auxiliary
     // data, so its failure clears the strip silently instead of failing the page.
     // An absent/blank summary is NOT a clean fleet: refuse it loudly instead
     // of letting `?? 0` render "0% EOL" with no error (lib/lifecycle-summary).
+    // Same rule for the two lists that ARE claims: `d.devices || []` rendered
+    // "No end-of-life hosts" and `Array.isArray(d) ? d : []` rendered "No
+    // releases reach end of life in this window" for a body the transport
+    // never really delivered. GET /devices always sends `devices`, and
+    // GET /lifecycle/horizons always answers a bare list, so a missing key is
+    // drift — an error state, never a healthy empty table.
     // Every write stays behind the generation guard so a slow earlier response
     // cannot overwrite a newer one.
     fetchApi("/lifecycle/summary")
@@ -323,14 +341,31 @@ export default function EolPage() {
       })
       .catch(markFail)
       .finally(finish);
-    fetchApi("/devices").then(d => { if (guard.alive(gen)) setDevices(d.devices || []); }).catch(markFail).finally(finish);
-    fetchApi("/lifecycle/horizons?within=90").then(d => { if (guard.alive(gen)) setHorizons(s => ({ ...s, d90: Array.isArray(d) ? d : [] })); }).catch(markFail).finally(finish);
-    fetchApi("/lifecycle/horizons?within=180").then(d => { if (guard.alive(gen)) setHorizons(s => ({ ...s, d180: Array.isArray(d) ? d : [] })); }).catch(markFail).finally(finish);
-    fetchApi("/lifecycle/horizons?within=365").then(d => { if (guard.alive(gen)) setHorizons(s => ({ ...s, d365: Array.isArray(d) ? d : [] })); }).catch(markFail).finally(finish);
-    fetchApi("/lifecycle/exceptions").then(d => { if (guard.alive(gen)) setExceptions(d.exceptions || []); }).catch(() => { if (guard.alive(gen)) setExceptions([]); }).finally(finish);
+    fetchApi("/devices")
+      .then(d => { if (guard.alive(gen)) setDevices(requireArrayField(d, "devices", "/devices")); })
+      .catch(() => { markRosterUnreadable(); markFail(); })
+      .finally(finish);
+    const readHorizon = (key: "d90" | "d180" | "d365", path: string) =>
+      fetchApi(path)
+        .then(d => { if (guard.alive(gen)) setHorizons(s => ({ ...s, [key]: requireArrayBody(d, path) })); })
+        .catch(() => { markHorizonsUnreadable(); markFail(); })
+        .finally(finish);
+    readHorizon("d90", "/lifecycle/horizons?within=90");
+    readHorizon("d180", "/lifecycle/horizons?within=180");
+    readHorizon("d365", "/lifecycle/horizons?within=365");
+    fetchApi("/lifecycle/exceptions").then(d => { if (guard.alive(gen)) setExceptions(requireArrayField(d, "exceptions", "/lifecycle/exceptions")); }).catch((e) => {
+      // A 403 here is a ROLE answer (Auditor/Viewer) and stays silent, as
+      // designed. A malformed body is a failed READ and must not clear the
+      // strip into a claim that no exception covers anything.
+      if (isApiContractError(e)) markFail();
+      else if (guard.alive(gen)) setExceptions([]);
+    }).finally(finish);
     // Feed health is auxiliary: a 503 (DB down) clears the strip silently —
     // an unanswered feed is not a verdict, so the page says nothing about it
-    // rather than claiming a healthy catalog.
+    // rather than claiming a healthy catalog. A malformed body lands here too,
+    // and `readFeedHealth` below still renders NO lines for it: an unreadable
+    // feed is not a degraded one, and inventing a verdict for it would
+    // overwrite the ok/degraded/error distinction this strip exists for.
     fetchApi<FeedPayload>("/lifecycle/feed").then(d => { if (guard.alive(gen)) setFeed(d); }).catch(() => { if (guard.alive(gen)) setFeed(null); }).finally(finish);
   }, [auth.loaded, auth.user, guard]);
 
@@ -631,6 +666,10 @@ export default function EolPage() {
           {loading ? (
             <div className="p-4 space-y-2">{[...Array(4)].map((_, i) => <Skeleton key={i} className="h-4 w-full" />)}</div>
           ) : rows.length === 0 ? (
+            // Roster unreadable: render nothing here rather than "No
+            // end-of-life hosts", which is a claim about the fleet. The
+            // page-level ErrorState above it already says the read failed.
+            rosterUnreadable ? null : (
             <EmptyState
               icon="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"
               title={stateFilter ? `No hosts in "${EOL_STATE_META[stateFilter]?.label || stateFilter}"` : "No end-of-life hosts"}
@@ -638,6 +677,7 @@ export default function EolPage() {
                 ? "No host currently reports this lifecycle state — clear the filter to see hosts at or near end of life."
                 : "Every host runs an OS release still inside its vendor support window. Horizon bands below show what expires next."}
             />
+            )
           ) : (
             <Table>
                 <Table.ResizableContainer onResizeEnd={(widths) => saveColWidths(widths)}>
@@ -752,7 +792,7 @@ export default function EolPage() {
                       <Chip color={band.tone === "danger" ? "danger" : band.tone === "warning" ? "warning" : "default"} variant="soft" size="sm" className="font-mono text-2xs">{r.daysLeft}d left</Chip>
                     </Link>
                   ))}
-                  {band.rows.length === 0 && (
+                  {band.rows.length === 0 && !horizonsUnreadable && (
                     <div className="px-4 py-3 mono text-xs text-text-muted">No releases reach end of life in this window.</div>
                   )}
                 </div>

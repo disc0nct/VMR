@@ -6,7 +6,7 @@ import { Card, Button, Skeleton, RefreshButton } from "../../components/ui";
 import { Alert, Chip, Label, ListBox, Select, Table } from "@heroui/react";
 import type { SortDescriptor } from "@heroui/react";
 import { useRole } from "../../components/rbac";
-import { fetchApi, fetchRaw } from "../../components/api";
+import { describeApiFailure, fetchApi, fetchRaw, requireArrayField } from "../../components/api";
 
 
 type Provider = {
@@ -79,6 +79,7 @@ export default function IntegrationsPage() {
   const [testResults, setTestResults] = useState<Record<string, { loading: boolean; data?: any; error?: string }>>({});
   const [dispatches, setDispatches] = useState<any[]>([]);
   const [dispatchLoading, setDispatchLoading] = useState(true);
+  const [dispatchError, setDispatchError] = useState("");
   const [n8nMsg, setN8nMsg] = useState("");
   const [dispatchMsg, setDispatchMsg] = useState("");
   const [openFindings, setOpenFindings] = useState<any[]>([]);
@@ -104,15 +105,25 @@ export default function IntegrationsPage() {
     const my = ++dispSeq.current;
     const alive = () => my === dispSeq.current;
     setDispatchLoading(true);
+    if (alive()) setDispatchError("");
     try {
       const j = await fetchApi(`/integrations/dispatches?limit=${DISPATCH_WINDOW}`);
-      if (alive()) setDispatches(j.dispatches || j.logs || []);
+      // The window is this page's whole content. `j.dispatches || []` turned a
+      // `{}` body from a failed transport into "No dispatches", which reads as
+      // a working SIEM link that has simply never fired. GET /dispatches always
+      // sends `dispatches` (integration/routes.ts: `{ dispatches, total }`).
+      if (alive()) setDispatches(requireArrayField(j, "dispatches", "/integrations/dispatches"));
     } catch {
       // fallback to logs endpoint
       try {
         const j2 = await fetchApi(`/integrations/logs?limit=${DISPATCH_WINDOW}`);
-        if (alive()) setDispatches(j2.logs || j2.dispatches || []);
-      } catch {}
+        if (alive()) setDispatches(requireArrayField(j2, "logs", "/integrations/logs"));
+      } catch (e2) {
+        // Both windows unreadable. The old `catch {}` left the page saying
+        // "No dispatches — run a Test connection", i.e. pointing the operator
+        // at their SIEM config when the API never answered at all.
+        if (alive()) setDispatchError(describeApiFailure(e2, "Cannot reach the API to read the dispatch log (is the backend on :3001?)."));
+      }
     }
     if (alive()) setDispatchLoading(false);
   }, []);
@@ -371,6 +382,8 @@ export default function IntegrationsPage() {
                     <div className="mono text-2xs text-text-muted mb-1">Dispatches — {p.name} only</div>
                     {dispatchLoading ? (
                       <Skeleton className="h-6" />
+                    ) : dispatchError ? (
+                      <div className="mono text-2xs text-danger">Dispatch history unavailable — see the error below.</div>
                     ) : mine.length === 0 ? (
                       <div className="mono text-2xs text-text-muted">No {p.name} dispatches yet — trigger a test.</div>
                     ) : (
@@ -405,6 +418,11 @@ export default function IntegrationsPage() {
           {dispatchLoading ? (
             <div className="p-4">
               <Skeleton className="h-8" />
+            </div>
+          ) : dispatchError ? (
+            <div className="p-6 text-center" role="alert">
+              <div className="mono text-xs text-danger">{dispatchError}</div>
+              <div className="mono text-2xs text-text-muted mt-2">A failed read, not an empty dispatch log. Retry, and check the API.</div>
             </div>
           ) : dispatches.length === 0 ? (
             <div className="p-6 text-center">
