@@ -32,7 +32,12 @@ import jwt from 'jsonwebtoken';
 import { getCspConfig } from './lib/csp.js';
 import { isRevoked, fingerprintsEqual } from './lib/pki.js';
 import { mtlsCaPath, mtlsServerOptions, isClientCertRevokedAsync, mtlsEnforceDeniesDevice } from './lib/mtls.js';
-import { configuredPublicUrl } from './lib/net.js';
+import {
+  corsOriginAllowed,
+  deploymentHealth,
+  enforceDeploymentContract,
+  formatPreflightReport,
+} from './lib/deploy-contract.js';
 // Worker side-effect imports: modules that self-schedule on load.
 // (Pattern used by lifecycle/routes.ts for worker/lifecycle-feed.js.)
 import './worker/slaChecker.js';
@@ -70,6 +75,22 @@ export function getUnhandledCount(): number { return unhandledCount; }
 
 const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
 
+// P1 Task 33: the deployment contract is resolved ONCE at boot and is the one
+// source for the CORS allow-list, the /health report, the agent/installer origin
+// and the production boot gate below. Resolution is read-only (environment +
+// TLS files) and never starts anything; what it REFUSES happens at the gate,
+// before listen(). A production deployment with a missing/non-default secret, no
+// pinned https public origin, missing or SAN-mismatched TLS, a missing vault
+// key, or a webhook integration without its signing secret exits here with an
+// actionable report instead of serving traffic.
+let deployment!: ReturnType<typeof enforceDeploymentContract>;
+try {
+  deployment = enforceDeploymentContract();
+} catch (e) {
+  console.error(`[FATAL] ${(e as Error)?.message || String(e)}`);
+  process.exit(1);
+}
+
 export const app = express();
 // F09 Security Hardening: HSTS 63072000 includeSubDomains preload + CSP default-src 'self'
 app.use(helmet({
@@ -83,16 +104,18 @@ app.use(helmet({
 // hit a headerless 500 on the preflight (user report 2026-09-16: "CORS
 // Missing Allow Origin ... 500" while CORS_ORIGIN listed only localhost).
 // CORS_ORIGIN adds remote consoles; it can no longer remove the loopback set.
-const LOOPBACK_ORIGINS = ['http://localhost:3000', 'http://127.0.0.1:3000', 'http://[::1]:3000'];
-// Trailing slashes stripped: operators write CORS_ORIGIN=http://host:3000/
-// but browsers send Origin WITHOUT the slash — an unstripped entry never
-// matches and produces a surprise 403.
-const rawCors = process.env.CORS_ORIGIN?.split(',').map(s => s.trim().replace(/\/+$/, '')).filter(Boolean);
-const corsOriginList = [...new Set([...(rawCors ?? []), ...LOOPBACK_ORIGINS])];
+// The loopback console origins are part of the contract's own derivation
+// (lib/deploy-contract.ts), not restated here.
+// P1 Task 33: the allow-list is DERIVED from the deployment contract, not
+// restated here. It is the console origin the deployment published
+// (VMR_CONSOLE_URL, or a single CORS_ORIGIN entry) plus any extra CORS_ORIGIN
+// entries plus the loopback set. Trailing slashes are stripped: operators write
+// CORS_ORIGIN=http://host:3000/ but browsers send Origin WITHOUT the slash — an
+// unstripped entry never matches and produces a surprise 403.
 const corsOptions: any = {
   origin: (origin: string | undefined, cb: (err: Error | null, allow?: boolean) => void) => {
     if (!origin) return cb(null, true);
-    if (corsOriginList.includes(origin)) return cb(null, true);
+    if (corsOriginAllowed(deployment, origin)) return cb(null, true);
     // Honest 403 with code instead of a generic 500 from the error funnel.
     return cb(new VmrError('FORBIDDEN', `Origin not allowed by CORS: ${origin}`));
   },
@@ -127,7 +150,11 @@ export function getLastDenormalize() { return lastDenormalize; }
 
 app.get('/health', async (_req, res) => {
   const { cacheKind } = await import('./lib/cache.js');
-  res.json({ status: 'ok', version: '0.1.0', mode: 'on-prem', cache: cacheKind(), denormalize: lastDenormalize });
+  // `deploy` is the preflighted deployment contract (P1 Task 33): the mode, the
+  // public origin the fleet and the console were told to use, and whether the
+  // configured certificate actually covers them. An operator comparing this
+  // with their console URL sees a mismatch here, not as a login failure.
+  res.json({ status: 'ok', version: '0.1.0', mode: 'on-prem', cache: cacheKind(), denormalize: lastDenormalize, deploy: deploymentHealth(deployment) });
 });
 app.get('/api/v1/health', (_req, res) => res.json({ status: 'ok' }));
 
@@ -580,33 +607,20 @@ app.use(errorHandler);
 
 const PORT_PARSED = parseInt(process.env.PORT || '3001', 10);
 const PORT = Number.isNaN(PORT_PARSED) ? 3001 : PORT_PARSED;
-// Fail-closed secrets: refuse to boot in production with default dev secrets.
-const DEFAULT_JWT_SECRET = 'dev_only_change_me_32_chars_min';
-const DEFAULT_ENROLL_SECRET = 'dev_enroll_secret_change_me';
-if (process.env.NODE_ENV === 'production') {
-  if (!process.env.JWT_SECRET || process.env.JWT_SECRET === DEFAULT_JWT_SECRET) {
-    throw new Error('Refusing to boot: JWT_SECRET must be set to a non-default value in production');
-  }
-  if (!process.env.ENROLL_TOKEN_SECRET || process.env.ENROLL_TOKEN_SECRET === DEFAULT_ENROLL_SECRET) {
-    throw new Error('Refusing to boot: ENROLL_TOKEN_SECRET must be set to a non-default value in production');
-  }
-}
+// P1 Task 33: the fail-closed production preflight ran at the top of this file
+// (it has to, because CORS and /health read the same contract) and it already
+// refuses, for NODE_ENV=production: shipped/placeholder/short secrets, an
+// unpinned or plain-http public origin, a missing or non-bare origin, a missing
+// console origin, a console/API scheme mismatch, a baked frontend API URL that
+// does not match the public origin, missing TLS files, a certificate that is
+// unreadable/expired/mismatched with its key or does not cover the public host,
+// a missing VAULT_MASTER_KEY, and an enabled webhook integration without its
+// signing secret. Logged once here so the refusal is visible in the log the
+// operator reads after the process exits; a development deployment gets the
+// honest "not a production security boundary" report instead.
+console.error(formatPreflightReport(deployment));
 const TLS_KEY = process.env.TLS_KEY_PATH;
 const TLS_CERT = process.env.TLS_CERT_PATH;
-// Fail-closed TLS: plain HTTP in real production exposes JWTs, enroll tokens
-// and device identity on the wire. Same pattern as the JWT_SECRET guard above.
-if (process.env.NODE_ENV === 'production' && !(TLS_KEY && TLS_CERT && fs.existsSync(TLS_KEY) && fs.existsSync(TLS_CERT))) {
-  console.error('[FATAL] Refusing to boot: NODE_ENV=production requires TLS_KEY_PATH and TLS_CERT_PATH pointing to valid key/cert files (plain HTTP is not acceptable in production)');
-  process.exit(1);
-}
-// Fail-closed bundle origin (P2): without a configured VMR_PUBLIC_URL the
-// offline-bundle origin pin is skipped and bundle URLs derive from the
-// attacker-influenced Host header — unacceptable in production (root-level
-// package installs ride those URLs). Same fail-closed family as TLS/secrets.
-if (process.env.NODE_ENV === 'production' && !configuredPublicUrl()) {
-  console.error('[FATAL] Refusing to boot: NODE_ENV=production requires VMR_PUBLIC_URL (or SERVER_URL) set to the absolute public base URL — offline bundle origins must be pinned, never Host-derived');
-  process.exit(1);
-}
 // Captured from the listen() call below so SIGINT/SIGTERM can drain connections
 // before process exit (graceful shutdown). Also exposed for unhandledRejection handler.
 let server: any = null;

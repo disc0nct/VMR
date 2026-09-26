@@ -1,0 +1,45 @@
+# P1 Task 33 — the deployment contract gate.
+#
+# Separate workflow (not a step in ci.yml) so the deployment contract can be
+# re-run and gated on its own without touching the shared pipeline. It runs the
+# two executable deployment gates:
+#
+#   node --test scripts/production-deployment-contract.test.mjs
+#     — compose interpolation, the on-prem installer executed for real in a
+#       sandbox, the shipped env examples and the runbooks, all checked against
+#       the real backend preflight in a child process.
+#   pwsh scripts/tls-deployment-smoke.ps1
+#     — disposable TLS: a minted certificate, a certificate-validating HTTPS
+#       handshake, and a real production `src/main.ts` boot that must exit
+#       non-zero BEFORE it listens.
+#
+# Docker is not required by either gate; the container half is proven by
+# resolving docker-compose.yml with Compose's own interpolation rules.
+name: deployment-contract
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  contract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci
+      # The preflight is TypeScript, so the Prisma client must exist for the
+      # module graph (tsc/tsx) to resolve.
+      - working-directory: backend
+        run: npm run prisma:generate:sqlite
+      - name: deployment contract (compose + installer + examples + docs)
+        run: node --test scripts/production-deployment-contract.test.mjs
+      - name: disposable TLS smoke (certificate coverage, handshake, boot refusal)
+        shell: pwsh
+        run: ./scripts/tls-deployment-smoke.ps1
