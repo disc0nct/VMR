@@ -135,6 +135,15 @@ export function RemediateKbModal({
   // MSU auto-fetch: per-KB job status polled at 1s. On `ready` the shared
   // refreshKbLookup above re-runs (new catalogued KB); on `error` the honest
   // server message renders with the air-gap upload toggle.
+  //
+  // `queued` is a non-terminal state like any other (P2 Task 4 / BE-034: the
+  // POST now answers 202 with an accepted snapshot the instant the job is
+  // durable, and the transfer runs in the background). Polling only on
+  // downloading/verifying would leave a queued acceptance on screen forever
+  // with no poller, so the console silently stopped tracking its own fetch.
+  const KB_FETCH_BUSY = ["queued", "downloading", "verifying", "uploading"] as const;
+  const isBusyKbFetch = (status: string | undefined): boolean => !!status && (KB_FETCH_BUSY as readonly string[]).includes(status);
+  const isTerminalKbFetch = (status: string | undefined): boolean => status === "ready" || status === "error";
   const stopPollKb = useCallback((kb: string) => {
     const t = kbPollers.current[kb];
     if (t) { clearInterval(t); delete kbPollers.current[kb]; }
@@ -167,7 +176,7 @@ export function RemediateKbModal({
       });
       setKbFetch((m) => ({ ...m, [kb]: { status: j.status || "downloading", percent: j.percent ?? null, bytes: j.bytes ?? 0, error: j.error ?? null } }));
       if (j.status === "ready") refreshKbLookup();
-      else if (j.status === "downloading" || j.status === "verifying") pollKb(kb);
+      else if (!isTerminalKbFetch(j.status)) pollKb(kb);
     } catch (e: any) {
       setKbFetch((m) => ({ ...m, [kb]: { status: "error", percent: null, bytes: 0, error: e?.status ? (e.message || `Fetch failed (error ${e.status})`) : "Network error — couldn't reach the API (is backend on :3001?)" } }));
     }
@@ -328,7 +337,7 @@ export function RemediateKbModal({
                         {canAct && notCached.map((kb) => {
                           const st = kbFetch[kb];
                           const showUpload = kbShowUpload[kb] || st?.status === "error";
-                          const busy = st?.status === "downloading" || st?.status === "verifying" || st?.status === "uploading";
+                          const busy = isBusyKbFetch(st?.status);
                           return (
                             <div key={kb} className="mt-2 flex flex-col gap-1.5 border-t border-border-default pt-2">
                               <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
@@ -364,9 +373,11 @@ export function RemediateKbModal({
                                       ? "Verifying checksum & indexing…"
                                       : st.status === "uploading"
                                         ? "Uploading…"
-                                        : st.percent != null
-                                          ? `Downloading from Microsoft Catalog… (${st.percent}%)`
-                                          : "Downloading from Microsoft Catalog…"}
+                                        : st.status === "queued"
+                                          ? "Queued — waiting for a download slot…"
+                                          : st.percent != null
+                                            ? `Downloading from Microsoft Catalog… (${st.percent}%)`
+                                            : "Downloading from Microsoft Catalog…"}
                                     {st.bytes > 0 && <span>({(st.bytes / 1048576).toFixed(1)} MB)</span>}
                                   </span>
                                   <ProgressBar
@@ -400,7 +411,7 @@ export function RemediateKbModal({
                                     size="sm"
                                     className="h-auto px-2 py-0.5"
                                     type="button"
-                                    isDisabled={!(kbPasteUrl[kb] || "").trim() || st?.status === "downloading" || st?.status === "verifying" || st?.status === "uploading"}
+                                    isDisabled={!(kbPasteUrl[kb] || "").trim() || isBusyKbFetch(st?.status)}
                                     onPress={() => startKbFetch(kb, kbPasteUrl[kb])}
                                   >
                                     Fetch link

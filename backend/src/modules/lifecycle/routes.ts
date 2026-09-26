@@ -12,7 +12,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { getFetchStatus, startFetchJob, ingestMsu } from '../../lib/msu-fetch.js';
+import { getFetchStatus, ingestMsu, type FetchJobSnapshot } from '../../lib/msu-fetch.js';
+import { getMsuJob, latestMsuJobForKb, isMsuJobActive, submitMsuFetchJob } from '../../lib/msu-job.js';
 import { isDirectMsuFileUrl } from '../../lib/msu-egress.js';
 // Side-effect: weekly endoflife.date refresh cron (module-level timers, skipped in test)
 import '../../worker/lifecycle-feed.js';
@@ -39,8 +40,9 @@ lifecycleRouter.get(
         { path: 'exceptions', method: 'POST', description: 'Create a per-device EOL exception (Operator+)' },
         { path: 'exceptions/:id/approve', method: 'POST', description: 'Second-human quorum approval (Operator+)' },
         { path: 'evaluate/:deviceId', method: 'POST', description: 'Manual Windows-OS lifecycle evaluation (Operator+)' },
-        { path: 'kb-fetch/:kb', method: 'POST', description: 'Fetch a missing MSU from Microsoft (Operator+; 202 accepted, poll GET)' },
-        { path: 'kb-fetch/:kb', method: 'GET', description: 'Poll MSU fetch status (Operator+)' },
+        { path: 'kb-fetch/:kb', method: 'POST', description: 'Accept an MSU fetch (Operator+; 202 + durable jobId, the transfer runs in the background)' },
+        { path: 'kb-fetch/job/:jobId', method: 'GET', description: 'Poll an accepted MSU fetch job by its durable id (Operator+)' },
+        { path: 'kb-fetch/:kb', method: 'GET', description: 'Poll MSU fetch status by KB (Operator+)' },
         { path: 'msu-upload', method: 'POST', description: "Air-gap MSU upload, field 'msu' + optional 'kb' (Operator+, 2 GB cap)" },
       ],
     });
@@ -564,22 +566,71 @@ lifecycleRouter.post('/kb-fetch/:kb', asyncHandler(authRequired), requireRole(..
   if (downloadUrl && !isDirectMsuFileUrl(String(downloadUrl))) {
     return res.status(400).json({ error: 'paste the direct .msu file link from the catalog download dialog (https .msu on a Microsoft CDN host) — catalog search-page links are not downloadable files' });
   }
-  const current = getFetchStatus(kb);
-  if (current.status === 'downloading' || current.status === 'verifying') return res.status(200).json(current);
+  // Attach to a live job rather than queueing a second transfer of the same
+  // KB. The durable record is consulted first (that is where every submitted
+  // job lives now); getFetchStatus is the fallback for a caller that drove
+  // startFetchJob directly (CLI, integration suite).
+  const live = latestMsuJobForKb(kb);
+  if (live && isMsuJobActive(live)) return res.status(200).json({ accepted: false, ...live });
+  const direct = getFetchStatus(kb);
+  if (direct.status === 'downloading' || direct.status === 'verifying') return res.status(200).json(direct);
   await appendAudit({ action: 'lifecycle.msu_fetch_started', targetType: 'msu', targetId: kb, actorId: user.id, afterJson: { cveId: cveId ?? null, downloadUrl: downloadUrl ?? null } });
-  // NOTE: resolves the Task-3 REVIEW NOTE — pass cveId through so the MSRC
-  // preferred step works; startFetchJob signature: (kb, { cveId?, downloadUrl?, events? }).
-  const snap = await startFetchJob(kb, {
-    cveId: cveId ? String(cveId) : undefined,
-    downloadUrl: downloadUrl ? String(downloadUrl) : undefined,
-    events: { onDone: (s) => appendAudit({ action: s.status === 'ready' ? 'lifecycle.msu_fetch_ready' : 'lifecycle.msu_fetch_failed', targetType: 'msu', targetId: kb, actorId: user.id, afterJson: { file: (s as any).file ?? null, sha256: (s as any).sha256 ?? null, error: s.error } }).catch(() => {}) },
+  // P2 Task 4 (BE-034): ACCEPT, do not await. The handler used to await the
+  // whole download+verify+catalog pipeline before answering 202, so a slow MSU
+  // occupied a request handler for the whole transfer (measured: 20,012 ms of
+  // handler for a 3,000 ms download) and the body it finally returned was the
+  // terminal state with no job identity. submitMsuFetchJob writes a durable
+  // `queued` record, returns the accepted snapshot, and the transfer runs
+  // detached — so a client disconnect, a proxy timeout or a restart of this
+  // process no longer loses the work. The completion audit rides the JOB's
+  // settle hook, not the request, and captures only the actor id (never req).
+  const accepted = submitMsuFetchJob({
+    kb,
+    cveId: cveId ? String(cveId) : null,
+    downloadUrl: downloadUrl ? String(downloadUrl) : null,
+    tenantId: user.tenantId ?? null,
+    actorId: user.id,
+    onSettled: (job) => {
+      void appendAudit({
+        action: job.status === 'ready' ? 'lifecycle.msu_fetch_ready' : 'lifecycle.msu_fetch_failed',
+        targetType: 'msu', targetId: kb, actorId: user.id,
+        afterJson: { jobId: job.jobId, file: job.file, sha256: job.sha256, error: job.error, errorCode: job.errorCode },
+      }).catch(() => {});
+    },
   });
-  res.status(202).json(snap);
+  // The pollable durable snapshot IS the record — one shape, so what a poller
+  // reads at `queued` is byte-for-byte the shape it reads at `ready`.
+  res.status(202).json({ accepted: true, ...accepted });
+}));
+
+// GET /kb-fetch/job/:jobId — poll the durable job by its accepted identity.
+// Registered before the :kb poll so the two-segment path can never be read as
+// a KB, and answers 404 for an id the store does not hold.
+lifecycleRouter.get('/kb-fetch/job/:jobId', asyncHandler(authRequired), requireRole(...WRITE_ROLES), asyncHandler(async (req, res) => {
+  const job = getMsuJob(String(req.params.jobId || ''));
+  if (!job) return res.status(404).json({ error: 'No such MSU fetch job', jobId: String(req.params.jobId || '') });
+  res.json(job);
 }));
 
 // GET /kb-fetch/:kb — poll. Same role gate (don't leak fetch state to viewers).
+// Precedence matters and is deliberate:
+//   1. an ACTIVE durable job (queued/downloading/verifying) — the queue is the
+//      truth while work is outstanding;
+//   2. otherwise the CATALOG — a KB catalogued by a later upload, or by a
+//      direct startFetchJob caller, reads `ready` even if an earlier job for it
+//      failed, so a stale `error` record can never mask a completed install;
+//   3. otherwise the newest job's terminal state, if it failed;
+//   4. otherwise idle (getFetchStatus' own answer).
 lifecycleRouter.get('/kb-fetch/:kb', asyncHandler(authRequired), requireRole(...WRITE_ROLES), asyncHandler(async (req, res) => {
-  res.json(getFetchStatus(String(req.params.kb || '')));
+  const kb = String(req.params.kb || '').replace(/^kb/i, '').replace(/\D/g, '');
+  if (!kb) return res.json(getFetchStatus(kb));
+  const job = latestMsuJobForKb(kb);
+  if (job && isMsuJobActive(job)) return res.json(job);
+  const live: FetchJobSnapshot = getFetchStatus(kb);
+  if (live.status === 'ready') return res.json({ ...live, ...(job ? { jobId: job.jobId } : {}) });
+  if (live.status === 'downloading' || live.status === 'verifying') return res.json(live);
+  if (job) return res.json(job);
+  res.json(live);
 }));
 
 // POST /msu-upload — air-gap path. Field 'msu', optional text field 'kb'.
