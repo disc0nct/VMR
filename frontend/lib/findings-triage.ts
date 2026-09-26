@@ -1,4 +1,5 @@
 import { roleCan } from "../components/rbac";
+import { FINDING_OPERATOR_CLOSED } from "./finding-status";
 
 /**
  * The findings triage gates, in one place.
@@ -21,8 +22,18 @@ import { roleCan } from "../components/rbac";
 /** Statuses that cannot be applied without a written reason. */
 export const WRITTEN_JUSTIFICATION_STATUSES = ["dismissed", "risk_accepted"] as const;
 
-/** The statuses an operator can close a finding with. */
-export const OPERATOR_CLOSED_STATUSES = ["dismissed", "false_positive", "risk_accepted"] as const;
+/**
+ * The statuses an operator can close a finding with.
+ *
+ * DERIVED, not restated: this used to be a hand-written
+ * `["dismissed", "false_positive", "risk_accepted"]` here, which was a fifth
+ * copy of `FINDING_OPERATOR_CLOSED` - and the copy was already at risk,
+ * because `GET /findings` hides exactly these three unless the request says
+ * `includeDismissed`, so a fourth status added on the server would have made
+ * this gate quietly disagree with the server about what is closed. One
+ * definition, imported, is the only way that cannot happen.
+ */
+export const OPERATOR_CLOSED_STATUSES: readonly string[] = FINDING_OPERATOR_CLOSED;
 
 /** Min characters for a dismissal / risk-acceptance justification. */
 export const MIN_JUSTIFICATION_CHARS = 5;
