@@ -15,24 +15,30 @@
 
 | Prefix | Subsystem | Assigned/merged reservation | First available ID |
 | --- | --- | --- | --- |
-| `FE` | Frontend | `FE-001`–`FE-024` | `FE-025` |
+| `FE` | Frontend | `FE-001`–`FE-032` (includes remediation-phase additions) | `FE-033` |
 | `BE` | Backend/API/ORM | `BE-001`–`BE-034` | `BE-035` |
-| `WK` | Workers | `WK-001`–`WK-027` (with merged alias rows) | `WK-028` |
+| `WK` | Workers | `WK-001`–`WK-028` (with merged alias rows) | `WK-029` |
 | `AG` | Agent | `AG-001`–`AG-030` (with merged alias rows) | `AG-031` |
 | `OP` | Operations | `OP-001`–`OP-021` (with merged alias rows) | `OP-022` |
 
 The former `OP-001` allocator was stale. Task 11 assigns operations IDs through `OP-021`; `OP-022` is now the first unused operations ID. Backend Task 6 review contradictions that were not represented by a lane block are `BE-031`–`BE-034`.
 
+`FE-025`–`FE-032` and `WK-028` were raised DURING remediation — from an independent frontend security/quality review and from the merged-lane integration gate. They are not re-statements of the original audit rows; see "Remediation-Phase Additions" for the evidence.
+
 ## Severity Summary
 
 | Severity | Definition | Confirmed | Open | Fixed | Rejected lane candidates | Deferred contract/runtime records |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| P0 | Security breach, data loss/corruption, unsafe external action, or platform-wide outage. | 6 | 6 | 0 | 0 | 0 |
-| P1 | Incorrect state or remediation, silent failure, race, persistent inconsistency, or user-blocking runtime fault. | 77 | 77 | 0 | 0 | 0 |
-| P2 | Significant UI/UX inconsistency, performance bottleneck, observability gap, or operational fragility. | 47 | 47 | 0 | 0 | 0 |
+| P0 | Security breach, data loss/corruption, unsafe external action, or platform-wide outage. | 10 | 2 | 8 | 0 | 0 |
+| P1 | Incorrect state or remediation, silent failure, race, persistent inconsistency, or user-blocking runtime fault. | 83 | 81 | 2 | 0 | 0 |
+| P2 | Significant UI/UX inconsistency, performance bottleneck, observability gap, or operational fragility. | 46 | 46 | 0 | 0 | 0 |
 | P3 | Maintainability, documentation, or cosmetic polish. | 1 | 1 | 0 | 0 | 0 |
 
-Confirmed canonical rows: **131**. All are open. The summary excludes 58 lane-rejected candidates and the explicitly listed contract/runtime records; those are not silently promoted.
+Confirmed canonical rows: **140**. **130 open, 10 fixed.** The summary excludes 58 lane-rejected candidates and the explicitly listed contract/runtime records; those are not silently promoted.
+
+The confirmed total moved from 131 to 140 during remediation: nine rows were added (`FE-025`–`FE-032`, `WK-028`) and four existing rows were re-severity'd by an independent frontend review that found them materially worse than first written — `FE-001` P2→P0, `FE-002` P1→P0, `FE-015` P2→P1, `FE-021` P2→P1. Re-severity moves a row between columns and so does not change the confirmed total.
+
+The 10 fixed rows are the six original P0 findings, `FE-025`/`FE-026` (the P0 frontend contract regression), `FE-027`/`FE-028`, and `WK-028`. PostgreSQL-native migration execution remains `MIGRATION_BLOCKED` — no disposable `VMR_MIGRATION_POSTGRES_URL` was available, so the PostgreSQL migration path is schema-validated and statement-compared but **unexecuted**. It is not counted as verified.
 
 ## Confirmed Findings
 
@@ -171,6 +177,32 @@ The table is the queue index. The authoritative proof record for each row is the
 | `OP-019` | P2 | Operations | open | .gitignore:46-52 | Preventing generated screenshots, visual fixtures, and Playwright artifacts from entering Git/package reviews. | A file rewrite used mixed encodings, so Git's line-based ignore parser sees NUL-containing pattern lines instead of the intended names. | not-applicable-before-fix | [evidence block](#op-019-evidence-block) |
 | `OP-020` | P2 | Operations | open | README.md:23-27; docs/install.md:28-32 | The first post-install verification shown to a Windows operator. | Documentation inherited a public-read development assumption after the production read gate became opt-in. | not-applicable-before-fix | [evidence block](#op-020-evidence-block) |
 | `OP-021` | P3 | Operations | open | AGENTS.md:4,24-33; docs/superpowers/specs/2026-09-24-production-readiness-campaign-design.md:197-218 | Selecting a supported toolchain, interpreting seed results, running agent builds, judging route/test coverage, and understanding whether NATS transport is available or active. | Multiple operational documents were updated independently and were not included in a documentation/CI consistency check. | not-applicable-before-fix | [evidence block](#op-021-evidence-block) |
+
+## Remediation-Phase Additions
+
+Raised after the original audit, by an independent frontend security/quality review and by the merged-lane integration gate. These are recorded as first-class rows because each is a distinct defect with its own reachable path — not a restatement of an existing row.
+
+The frontend review's central observation is worth stating once, because it explains why eight rows appeared at once: **the P0 wave changed what the backend emits, and the frontend was never updated.** `frontend` vitest specs mock the API layer, so they stayed green (21/21 at the time) while the two sides disagreed on every field below. Verifying each side in isolation is not a boundary check.
+
+| ID | Severity | Subsystem | Status | File | Flow | Root Cause | Fix Commit | Verification |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `FE-025` | P0 | Frontend | **fixed** | frontend/app/remediations/page.tsx | Operator reads a remediation result's provenance chip. | The console tested `attestation === "agent" \|\| "server"`, but P0 changed the backend to emit `device` / `none` / `operator-claimed`. `attested` was therefore permanently false: **every** `success` row rendered "Unverified" — including results the server verified against a device Ed25519 proof — and the "Pending verify" branch was dead code. | `a09a723` | 26-case cross-boundary contract test importing the server's real `attestationFor()`; RED on the old semantics with `expected 'Unverified' not to be 'Unverified'`. |
+| `FE-026` | P0 | Frontend | **fixed** | frontend/app/remediations/page.tsx | Operator dispatches an AWX dry-run-configured task. | The handler flashed "Dispatch started." unconditionally. The backend returns `dispatched:false, simulated:true, resultKind:'dry_run'`, and the console read `simulated` and `resultKind` **zero** times, so a dry run — which by design never executes — was presented as a live dispatch and then sat in "agent silent >60s" forever. | `a09a723` | Same contract test; RED with `expected 'live' to be 'simulated'` and `'live' to be 'refused'` for `DRY_RUN_UNAVAILABLE`. |
+| `FE-027` | P1 | Frontend | **fixed** | frontend/app/remediations/page.tsx, frontend/components/remediation-proof.tsx | An auditor distinguishes a device-signed receipt from an operator post. | `resultProof`, `proofVerifiedAt` and `resultReceiptId` were read **nowhere** in `frontend/`, so the P0 result-proof control was invisible. | `a09a723` | Contract test asserts the three provenance facts are distinct rather than collapsed to one label; RED `expected 1 to be 3`. |
+| `FE-028` | P1 | Frontend | **fixed** | frontend/app/findings/triage.test.tsx | The most security-relevant console logic: who may dismiss, who may accept risk. | The suite redefined `canTriage`/`canDismiss`/`canMarkFalsePositive`/`canAcceptRisk` **locally** and asserted them against themselves. All five assertions were arithmetically guaranteed to pass; the real logic in `page.tsx`/`rbac.tsx` had zero coverage. | `a09a723` | Replaced with behavioural tests against the real exports. Surfaced a real gate defect on the way: the triage gate checked `can("approve")` (Analyst+) while the backend demands Operator+ for `dismissed`/`risk_accepted`, so an Analyst was refused by the server after being let through by the UI. |
+| `FE-029` | P1 | Frontend | open | frontend/components/maintenance-calendar.tsx | Operator saves the valid maintenance window `0 2 * * 7` (Sunday). | `perDow` is sized 0..6 but cron day-of-week 7 is pushed un-normalised, so the `useMemo` throws `Cannot read properties of undefined (reading 'push')` and the **Policies page hard-crashes** into `app/error.tsx`. `humanSchedule` in the same file already normalises 7→0, so the intent was known. | not-applicable-before-fix | Reachable from any cron with dow 7. Not yet independently re-confirmed in the merged tree. |
+| `FE-030` | P1 | Frontend | open | frontend/app/reports/page.tsx:152; backend/src/modules/report/routes.ts:741-744 | Operator downloads an evidence bundle or exports CSV. | `bundle.zip` is requested with no `deviceId` and the page has no device selector, so the backend answers a hard **400 for every non-SuperAdmin role**; and the CSV button is shown to Auditor/Viewer who will 403. Two controls, five of six roles broken. | not-applicable-before-fix | Deterministic 400 from the role check, not an edge case. |
+| `FE-031` | P2 | Frontend | open | frontend/app/devices/[id]/page.tsx:392,428,442 | Operator double-clicks Remediate / Snapshot / Reboot on a device. | No single-flight guard (the Findings and Dashboard pages both have one). `submitRemediationTask` mints a **fresh** `Idempotency-Key` per call and the single-create path has no per-finding dedupe, so a double-click creates two `pending_approval` tasks: two approval cycles and two patch attempts on the host. | not-applicable-before-fix | |
+| `FE-032` | P2 | Frontend | open | backend/src/modules/auth/routes.ts:238; backend/src/main.ts:94 | Developer running the default (non-production) launcher visits a third-party page. | The session cookie is downgraded to `SameSite=None; Secure` on localhost, and CORS accepts requests with **no `Origin` header**, so a cross-site simple POST carries the cookie and executes. No production exposure (TLS + Bearer on writes), but a live local CSRF hole given that the default launcher is the non-production mode. | not-applicable-before-fix | |
+| `WK-028` | P1 | Workers | **fixed** | backend/src/worker/ingest-queue.ts | Ingest queue records a terminal transition. | Two defects. (1) `waitForIngestJob` mapped a null read straight to `'done'`, and `readJobFile` returns null for *not written yet* **and** for a transient partial read, so a still-pending job was reported finished — this was the campaign-long "flaky" `expected 'done' to be 'dead'`, recorded as a product flake for the whole campaign when it was never one. (2) Every transition wrote the state file **before** appending the journal, but replay recovery trusts the journal, so a crash in that window left a record marked `dead` with no `dead` event in the durable trail — the dead-letter could never be accounted for. | `10eb986` | New `ingest-wait-terminal.test.ts` (4 cases) fails on the old waiter. 4 consecutive runs at 11/11 (was 1-in-4 failing); full backend suite 204/204 files. |
+
+### Cross-fix conflict resolved during integration (not a new row)
+
+P1 Task 3 made session resolution read the current user row (`lib/session.ts`), so an unreadable database now answers `503 AUTH_SESSION_UNAVAILABLE` instead of honouring a token it cannot check. P0's degraded-read mode asserted the opposite: reads stay `200` from in-memory fallback stores. **These contracts are not simultaneously satisfiable** — you cannot perform a revocation check you cannot perform.
+
+Resolved in favour of 503, for two reasons. It is the safe direction (a revoked or deleted principal must not be served because the database blinked). It is also the more honest answer: during a real outage those fallback stores are **empty**, so a `200` renders "0 devices" to an operator — a false all-clear on the screen whose job is to say what is at risk, the same defect class the console had on the EOL page.
+
+A correction to the record: the first attempt at this fix asserted reads must 503, and that assertion was **wrong**. Deleting `DATABASE_URL` flips the `isDbAvailable()` flag, which every agent gate honours, but it does not sever the connection vitest's `setupFiles` already opened — so a read is genuinely served. The suite now documents that it pins the flag-driven agent gates and is *not* a real-outage test, rather than implying coverage it does not have.
 
 ## Candidate Disposition Index
 
