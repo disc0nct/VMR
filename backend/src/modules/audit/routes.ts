@@ -155,54 +155,81 @@ const APPEND_QUEUE_MAX = 1000;
 let migrationDone: Promise<void> | null = null;
 export function getAuditQueueDepth(): number { return appendQueueDepth; }
 
-async function appendDbOnce(event: any): Promise<any> {
+export interface AuditEventInput {
+  action: string;
+  targetType: string;
+  targetId?: string;
+  actorId?: string;
+  beforeJson?: any;
+  afterJson?: any;
+  tenantId?: string;
+}
+
+/**
+ * THE durable audit append, on a caller-supplied Prisma client.
+ *
+ * `client` is an interactive-transaction client when the caller must commit the
+ * audit row in the SAME transaction as the state it describes — P1 Task 4 /
+ * BE-007 does exactly that for enrollment, where a device identity without its
+ * `device.enrolled` event (or the reverse) is an unbacked claim. Everything
+ * else goes through `appendAudit`, which supplies its own transaction.
+ *
+ * Extracted from the previous `appendDbOnce` body so there is still exactly ONE
+ * chain writer: the same prev-hash read, the same canonical hash, the same
+ * strictly-increasing createdAt, the same advisory lock on PostgreSQL. Nothing
+ * about the appended row or the chain shape changes for existing callers.
+ */
+export async function appendAuditDurable(client: any, event: AuditEventInput): Promise<any> {
+  const e: any = { ...event };
   // actorId has FK to User — only real cuid user ids stored (else null)
-  if (event.actorId && !String(event.actorId).startsWith('cmt')) event.actorId = null;
-  return prisma.$transaction(async (tx: any) => {
-    if (!isSqliteUrl()) {
-      // W3: two backend processes on Postgres could read the same chain head
-      // and commit two rows with identical prevHash (fork). Serialize
-      // cross-process appends with a transaction-scoped advisory lock —
-      // released automatically at commit/rollback. SQLite skips this (its
-      // write lock already serializes). Touches no JSON columns (pg-parity
-      // clean); the key is a fixed literal, never user input.
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('vmr_audit_chain'))`;
-    }
-    const id = event.id || ('a' + crypto.randomUUID().replace(/-/g, '').slice(0, 20));
-    const prevRow: any = await tx.auditEvent.findFirst({ orderBy: [{ createdAt: 'desc' }, { id: 'desc' }] });
-    const prev = prevRow?.hashChain || CHAIN_GENESIS;
-    // Ensure strictly-increasing createdAt so verifyChain's createdAt ordering is unambiguous
-    let createdAt = new Date();
-    if (prevRow && new Date(createdAt).getTime() <= new Date(prevRow.createdAt).getTime()) {
-      createdAt = new Date(new Date(prevRow.createdAt).getTime() + 1);
-    }
-    const beforeJson = event.beforeJson == null ? null : (isSqliteUrl() ? JSON.stringify(event.beforeJson) : event.beforeJson);
-    const afterJson = event.afterJson == null ? null : (isSqliteUrl() ? JSON.stringify(event.afterJson) : event.afterJson);
-    // Hash over the EXACT row that will be stored (real id + real createdAt) — single INSERT, no placeholder
-    const hashEvent = {
-      id, tenantId: event.tenantId || 't_default', actorId: event.actorId, action: event.action,
-      targetType: event.targetType, targetId: event.targetId || null,
-      beforeJson: event.beforeJson ?? null, afterJson: event.afterJson ?? null,
-      createdAt: createdAt.toISOString(), prevHash: prev,
-    };
-    const hash = crypto.createHash('sha256').update(chainPayload(hashEvent, prev)).digest('hex');
-    await tx.auditEvent.create({
-      data: {
-        id,
-        tenantId: event.tenantId || 't_default',
-        actorId: event.actorId,
-        action: event.action,
-        targetType: event.targetType,
-        targetId: event.targetId || null,
-        beforeJson,
-        afterJson,
-        createdAt,
-        hashChain: hash,
-        prevHash: prev,
-      },
-    });
-    return { ...hashEvent, hashChain: hash, prevHash: prev };
-  }, { timeout: 15000 });
+  if (e.actorId && !String(e.actorId).startsWith('cmt')) e.actorId = null;
+  if (!isSqliteUrl()) {
+    // W3: two backend processes on Postgres could read the same chain head
+    // and commit two rows with identical prevHash (fork). Serialize
+    // cross-process appends with a transaction-scoped advisory lock —
+    // released automatically at commit/rollback. SQLite skips this (its
+    // write lock already serializes). Touches no JSON columns (pg-parity
+    // clean); the key is a fixed literal, never user input.
+    await client.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('vmr_audit_chain'))`;
+  }
+  const id = e.id || ('a' + crypto.randomUUID().replace(/-/g, '').slice(0, 20));
+  const prevRow: any = await client.auditEvent.findFirst({ orderBy: [{ createdAt: 'desc' }, { id: 'desc' }] });
+  const prev = prevRow?.hashChain || CHAIN_GENESIS;
+  // Ensure strictly-increasing createdAt so verifyChain's createdAt ordering is unambiguous
+  let createdAt = new Date();
+  if (prevRow && new Date(createdAt).getTime() <= new Date(prevRow.createdAt).getTime()) {
+    createdAt = new Date(new Date(prevRow.createdAt).getTime() + 1);
+  }
+  const beforeJson = e.beforeJson == null ? null : (isSqliteUrl() ? JSON.stringify(e.beforeJson) : e.beforeJson);
+  const afterJson = e.afterJson == null ? null : (isSqliteUrl() ? JSON.stringify(e.afterJson) : e.afterJson);
+  // Hash over the EXACT row that will be stored (real id + real createdAt) — single INSERT, no placeholder
+  const hashEvent = {
+    id, tenantId: e.tenantId || 't_default', actorId: e.actorId, action: e.action,
+    targetType: e.targetType, targetId: e.targetId || null,
+    beforeJson: e.beforeJson ?? null, afterJson: e.afterJson ?? null,
+    createdAt: createdAt.toISOString(), prevHash: prev,
+  };
+  const hash = crypto.createHash('sha256').update(chainPayload(hashEvent, prev)).digest('hex');
+  await client.auditEvent.create({
+    data: {
+      id,
+      tenantId: e.tenantId || 't_default',
+      actorId: e.actorId,
+      action: e.action,
+      targetType: e.targetType,
+      targetId: e.targetId || null,
+      beforeJson,
+      afterJson,
+      createdAt,
+      hashChain: hash,
+      prevHash: prev,
+    },
+  });
+  return { ...hashEvent, hashChain: hash, prevHash: prev };
+}
+
+async function appendDbOnce(event: any): Promise<any> {
+  return prisma.$transaction(async (tx: any) => appendAuditDurable(tx, event), { timeout: 15000 });
 }
 
 async function appendDb(event: any): Promise<any> {
@@ -240,7 +267,7 @@ async function appendDb(event: any): Promise<any> {
   }
   throw lastErr; // unreachable (loop either returns or throws)
 }
-export async function appendAudit(event: { action: string; targetType: string; targetId?: string; actorId?: string; beforeJson?: any; afterJson?: any; tenantId?: string }) {
+export async function appendAudit(event: AuditEventInput) {
   const dbOk = await isDbAvailable();
   if (dbOk) {
     try {

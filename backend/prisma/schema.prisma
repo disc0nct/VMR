@@ -164,6 +164,30 @@ model CommandResultReceipt {
   @@index([resultKind, receivedAt])
 }
 
+// P1 Task 4 / BE-007: the durable one-time consumption record for an
+// enrollment token. One row per minted token, keyed by the UNIQUE hash of the
+// token's `jti` - the bearer token itself is never persisted, so a database
+// read cannot mint a device. `consumedAt` + `deviceId` are stamped in the SAME
+// transaction that creates the device/agent rows, so a row that exists is a row
+// whose identity committed, and a replay of the same jti is a unique-index
+// violation rather than a second device. `expiresAt` is the token's own exp, so
+// the claim set is prunable and an expired claim is a replay, not a fresh use.
+// `tenantId`/`deviceId` are plain columns (no FK) exactly like
+// CommandNonce.tenantId: enrollment resolves the tenant from the token, and a
+// dangling claim must never be able to block tenant deletion.
+model EnrollmentClaim {
+  id         String    @id @default(cuid())
+  jtiHash    String    @unique // SHA-256 of the token jti (or of the signed token when it carries no jti)
+  tenantId   String?
+  deviceId   String?
+  expiresAt  DateTime
+  consumedAt DateTime?
+  createdAt  DateTime  @default(now())
+
+  @@index([tenantId])
+  @@index([expiresAt, consumedAt])
+}
+
 // PostureAudit: one configuration-posture audit run (Lynis on Linux/macOS,
 // Apotrope on Windows). Read-only auditor output ingested from the agent;
 // remediation NEVER executes the tools' own fix commands.

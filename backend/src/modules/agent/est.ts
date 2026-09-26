@@ -26,7 +26,9 @@
  * pre-auth; these routes enforce their credential themselves, exactly like
  * /enroll.
  *
- * CSR strictness (plan Task 2 Step 3, shared by both routes):
+ * CSR strictness (plan Task 2 Step 3, shared by both routes; the rules
+ * themselves live in lib/pki.ts as `validateDeviceCsr`, which regular
+ * enrollment also uses — P1 Task 4 / BE-007):
  *   - parseable PKCS#10 (PEM or base64-DER) with a valid self-signature
  *   - RSA >= 2048 bits. Non-RSA keys (incl. ECDSA) are rejected: the server
  *     CA library (vendored node-forge, RSA-only — no EC OIDs) cannot
@@ -52,7 +54,7 @@ import jwt from 'jsonwebtoken';
 import forge from 'node-forge';
 import { getEnrollSecret } from '../../lib/vault.js';
 import { isMtlsEnabled } from '../../lib/mtls.js';
-import { issueDeviceCert, getOrCreateCa, serverPublicKeyB64, serverKeyId, serverKeyFingerprint } from '../../lib/pki.js';
+import { issueDeviceCert, getOrCreateCa, serverPublicKeyB64, serverKeyId, serverKeyFingerprint, validateDeviceCsr } from '../../lib/pki.js';
 import { registerDeviceResultKey } from '../../lib/command-store.js';
 import { enrollmentResultKeyChallenge, rotationResultKeyChallenge, verifyEnrollmentResultKeyProof } from '../../lib/result-proof.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
@@ -106,70 +108,17 @@ export interface ValidatedCsr {
 }
 
 /**
- * Strict CSR validation (pure over the PEM — unit-testable without a CA).
- * Throws an Error with .status=400 and a machine-readable .code.
- * Shared by simpleenroll AND simplereenroll (single validation chain).
+ * Strict CSR validation for the EST routes.
+ *
+ * P1 Task 4 / BE-007 moved the rules into `lib/pki.ts` as `validateDeviceCsr`,
+ * the ONE validator now shared with regular enrollment: an enrollment token and
+ * a CSR are the same trust decision, and two implementations of it is how the
+ * default path ended up accepting RSA-1024 and unbound subjects. EST always
+ * knows the device id (it binds an ALREADY-enrolled device), so it always gets
+ * the exact CN == device id binding. Codes and statuses are unchanged.
  */
 export function validateEstCsr(csrInput: string, deviceId: string): ValidatedCsr {
-  const fail = (code: string, msg: string): never => {
-    throw Object.assign(new Error(msg), { status: 400, code });
-  };
-  if (!csrInput || typeof csrInput !== 'string' || !csrInput.trim()) {
-    fail('CSR_MISSING', 'csr (PKCS#10) required');
-  }
-  const raw = csrInput.trim();
-  // Accept PEM or bare base64-DER (RFC 7030 wire form).
-  let csrPem = raw;
-  if (!raw.includes('BEGIN CERTIFICATE REQUEST') && !raw.includes('BEGIN NEW CERTIFICATE REQUEST')) {
-    let der: Buffer;
-    try {
-      der = Buffer.from(raw.replace(/\s+/g, ''), 'base64');
-    } catch {
-      fail('CSR_UNPARSEABLE', 'csr is neither PEM nor base64-DER PKCS#10');
-    }
-    if (der!.length < 64 || der![0] !== 0x30) fail('CSR_UNPARSEABLE', 'csr is neither PEM nor base64-DER PKCS#10');
-    const b64 = der!.toString('base64');
-    const wrapped = (b64.match(/.{1,64}/g) || []).join('\n');
-    csrPem = `-----BEGIN CERTIFICATE REQUEST-----\n${wrapped}\n-----END CERTIFICATE REQUEST-----\n`;
-  }
-  let csr: forge.pki.CertificateSigningRequest;
-  try {
-    csr = forge.pki.certificationRequestFromPem(csrPem);
-  } catch {
-    fail('CSR_UNPARSEABLE', 'csr is not a parseable PKCS#10 request');
-  }
-  if (!csr!.publicKey) fail('CSR_NO_PUBLIC_KEY', 'CSR carries no public key');
-  try {
-    if (!csr!.verify()) fail('CSR_BAD_SIGNATURE', 'CSR self-signature verification failed');
-  } catch (e: any) {
-    if (e?.status === 400) throw e;
-    fail('CSR_BAD_SIGNATURE', 'CSR self-signature verification failed');
-  }
-  // Key strength: RSA >= 2048. The vendored CA lib is RSA-only, so non-RSA
-  // keys (incl. ECDSA P-256+) cannot be issued — reject explicitly rather
-  // than failing later inside issuance. Single branch to extend for EC.
-  const pub: any = csr!.publicKey;
-  if (!pub.n || !pub.e || typeof pub.n.bitLength !== 'function') {
-    fail('CSR_KEY_UNSUPPORTED', 'only RSA keys are supported (ECDSA issuance needs an EC-capable CA library)');
-  }
-  let bits = 0;
-  try {
-    bits = pub.n.bitLength();
-  } catch {
-    fail('CSR_UNPARSEABLE', 'CSR public key unreadable');
-  }
-  if (!Number.isFinite(bits) || bits < 2048) {
-    fail('CSR_WEAK_KEY', `RSA key too weak: ${bits} bits (minimum 2048)`);
-  }
-  // Subject binding: CN must equal the enrolling device id exactly.
-  // (forge matches getField on the shortName — 'CN', not 'commonName';
-  // probe both so non-forge producers are not misread.)
-  const cnField = (csr!.subject.getField('CN' as any) as any) || (csr!.subject.getField('commonName' as any) as any);
-  const cn = cnField?.value;
-  if (typeof cn !== 'string' || !cn.trim()) fail('CSR_SUBJECT_EMPTY', 'CSR subject CN is required');
-  if (cn.includes('*')) fail('CSR_SUBJECT_WILDCARD', 'wildcard subjects are not permitted');
-  if (cn !== deviceId) fail('CSR_SUBJECT_MISMATCH', 'CSR subject CN must equal the enrolling device id');
-  return { csrPem, commonName: cn, keyBits: bits };
+  return validateDeviceCsr(csrInput, deviceId);
 }
 
 export interface VerifiedRenewalCert {
