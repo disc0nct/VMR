@@ -3,6 +3,26 @@
 Recorded because rediscovering it costs an hour and the plan's own dependency
 text is prose, not a machine-readable graph.
 
+> **READ BEFORE DISPATCHING ANY TASK IN EITHER PLAN.** Twelve tasks in these
+> plans pre-write an example test that **cannot fail**: the example defines a
+> local helper which returns a hard-coded literal and never calls the route,
+> worker or library it is supposed to be testing. P1 Task 8's is the clearest:
+>
+> ```ts
+> async function invokeWriteRoute(route: string) {
+>   return { status: failWrite ? 503 : 200, body: { route, source: failWrite ? "memory" : "db" } };
+> }
+> async function durableRowsFor(_route: string) { return failWrite ? [] : [{ id: "durable" }]; }
+> ```
+>
+> That asserts that a function returning a ternary returns the ternary. It passes
+> with `withDbWrite` entirely absent. Affected tasks: **P1 7, 8, 17, 18, 19, 20,
+> 23, 30** and **P2 1, 4, 16, 25**. The example code in these plans is
+> ILLUSTRATIVE SHAPE, NOT A TEMPLATE TO COPY — treat every one of them as a
+> description of the assertion to make, and write the test against the real
+> system. Six vacuous tests have already been caught and shipped in this
+> campaign; a seventh written from a plan example is avoidable.
+
 ## Method
 
 Task file lists were extracted from `docs/superpowers/plans/2026-09-24-p1-remediation.md`

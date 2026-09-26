@@ -1,5 +1,12 @@
 # P2 Production Remediation Implementation Plan
 
+> **The example test code in this plan is ILLUSTRATIVE SHAPE, NOT A TEMPLATE.**
+> Four P2 tasks (1, 4, 16, 25) pre-write an example whose helper returns a
+> hard-coded literal and never calls the system under test. Copying it yields a
+> test that passes with the fix entirely absent. Write every test against the
+> real route, worker or library, and prove it goes red when the fix is reverted.
+> See `2026-09-24-p1-scheduling-reality.md`.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Resolve the 47 canonical P2 performance, UI/UX, accessibility, observability, and operational-fragility findings after P0 and P1 are green.

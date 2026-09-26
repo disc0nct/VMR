@@ -1,5 +1,14 @@
 # P1 Production Remediation Implementation Plan
 
+> **The example test code in this plan is ILLUSTRATIVE SHAPE, NOT A TEMPLATE.**
+> Twelve tasks across P1 and P2 (P1: 7, 8, 17, 18, 19, 20, 23, 30) pre-write an
+> example whose helper returns a hard-coded literal and never calls the system
+> under test — P1 Task 8's `invokeWriteRoute` returns `{ status: failWrite ? 503
+> : 200, ... }` and asserts the ternary. Copying it yields a test that passes
+> with the fix entirely absent. Write every test against the real route, worker
+> or library, and prove it goes red when the fix is reverted. See
+> `2026-09-24-p1-scheduling-reality.md`.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Resolve all 77 canonical P1 correctness, security, state-integrity, release-gate, and operational-reliability findings after the P0 wave is fully green.
