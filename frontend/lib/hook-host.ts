@@ -130,8 +130,12 @@ function flattenNodes(node: unknown): unknown[] {
  * `<Card actions={<Select .../>}>` and pass elements as props such as
  * `icon={...}`, so a children-only walk would miss controls that are plainly
  * on screen.
+ *
+ * Exported for table-shaped output: a weekly grid's row is only meaningful as
+ * an ORDERED list of its cells, and the order lives in the parent's props -
+ * `findNode` searches by predicate and cannot address "the third cell".
  */
-function childrenOf(node: unknown): unknown[] {
+export function childrenOf(node: unknown): unknown[] {
   if (!isEl(node)) return flattenNodes(node);
   const out: unknown[] = [];
   for (const key of Object.keys(node.props)) {
