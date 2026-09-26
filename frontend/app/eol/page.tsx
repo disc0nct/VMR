@@ -102,6 +102,168 @@ function EolStateChip({ state }: { state: string | null | undefined }) {
   );
 }
 
+/* ------------------------------------------------------------------ *
+ * GET /lifecycle/feed — the feed's OWN health verdict
+ *
+ * The backend derives feed health in ONE place
+ * (worker/lifecycle-feed.ts -> getFeedStatus, from deriveFeedStatus in
+ * worker/lifecycle-feed-status.ts) and persists `status` beside the
+ * per-product outcome map. This page renders that verdict; it never
+ * re-derives health from the date.
+ *
+ * Why it must: the freshness stamp (`updatedAt`) advances on ANY pass that
+ * landed a row, including a `degraded` one. The old markup keyed its only
+ * warning on `updatedAt`, so a feed failing on every cycle rendered "Lifecycle
+ * data as of today" in neutral grey and SUPPRESSED the 14-day stale warning —
+ * the failure disabled the exact signal that exists to catch it (audit
+ * WK-020). `updatedAt` is therefore only ever a freshness claim when the
+ * server said the pass was clean.
+ *
+ * Read-side guards mirror parseProductStates on the backend: a blank,
+ * non-object or array payload yields no lines at all (the pre-P2 "a failed
+ * fetch renders nothing" behaviour), never a fabricated verdict.
+ * ------------------------------------------------------------------ */
+const FEED_STALE_AFTER_MS = 14 * 86400000;
+/** Names shown before "+N more" — the backend's own detail marker. */
+const FEED_NAMES_SHOWN = 4;
+
+interface FeedProductState {
+  ok?: boolean;
+  rows?: number;
+  writeFailures?: number;
+  error?: string | null;
+  at?: string | null;
+  lastSuccessAt?: string | null;
+  runId?: string;
+}
+interface FeedPayload {
+  updatedAt?: string | null;
+  /** "ok" | "degraded" | "error" — the worker's aggregate, or null if it never recorded one. */
+  status?: string | null;
+  detail?: string | null;
+  rows?: number;
+  products?: Record<string, FeedProductState> | null;
+  staleProducts?: string[] | null;
+  runId?: string | null;
+}
+type FeedLine = { tone: "muted" | "warn" | "alert"; text: string };
+
+/** A date rendered for humans, or null when the payload has no usable one. */
+function dayOf(v: unknown): string | null {
+  if (typeof v !== "string" || !v) return null;
+  const t = new Date(v).getTime();
+  return Number.isNaN(t) ? null : new Date(t).toLocaleDateString();
+}
+
+/** De-duplicated, sorted, length-capped product list ("a, b, +3 more"). */
+function feedNames(names: readonly string[]): string {
+  const sorted = [...new Set(names)].sort();
+  const kept = sorted.slice(0, FEED_NAMES_SHOWN);
+  const rest = sorted.length - kept.length;
+  return rest > 0 ? `${kept.join(", ")}, +${rest} more` : kept.join(", ");
+}
+
+function readFeedHealth(value: unknown, now: number): FeedLine[] {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return [];
+  const f = value as FeedPayload;
+  const rows = typeof f.rows === "number" && Number.isFinite(f.rows) ? f.rows : 0;
+  const synced = dayOf(f.updatedAt);
+  const run = typeof f.runId === "string" && f.runId ? ` (run ${f.runId})` : "";
+  const detail = typeof f.detail === "string" && f.detail.trim() ? ` ${f.detail.trim()}` : "";
+
+  const entries = (f.products && typeof f.products === "object" && !Array.isArray(f.products)
+    ? Object.entries(f.products)
+    : []
+  ).filter(([, p]) => !!p && typeof p === "object") as Array<[string, FeedProductState]>;
+  const failed = entries.filter(([, p]) => p.ok !== true).map(([name]) => name);
+  const writeFailures = entries.reduce((n, [, p]) => n + (typeof p.writeFailures === "number" ? p.writeFailures : 0), 0);
+  const cause = entries.find(([, p]) => typeof p.error === "string" && p.error)?.[1].error;
+  const stale = Array.isArray(f.staleProducts) ? f.staleProducts.filter((n) => typeof n === "string" && !!n) : [];
+  const affected = new Set([...failed, ...stale]);
+  const affectedList = feedNames([...affected]);
+  // The oldest clean sync among the affected families — the number an
+  // operator actually needs: how far behind those dates are.
+  const lastClean = entries
+    .filter(([name, p]) => affected.has(name) && typeof p.lastSuccessAt === "string" && p.lastSuccessAt)
+    .map(([, p]) => new Date(p.lastSuccessAt as string).getTime())
+    .filter((t) => !Number.isNaN(t))
+    .sort((a, b) => a - b)[0];
+  const lastCleanDay = Number.isFinite(lastClean) ? new Date(lastClean).toLocaleDateString() : null;
+  const affectedNote = [
+    writeFailures > 0 ? `${writeFailures} cycle write${writeFailures === 1 ? "" : "s"} failed` : null,
+    // "oldest", not "last": with several affected families the worst one is
+    // the number that decides whether the dates can be trusted, and a bare
+    // "last clean sync" would misreport the families behind it.
+    lastCleanDay ? `oldest clean sync ${lastCleanDay}` : null,
+  ].filter(Boolean).join(" · ");
+
+  if (f.status === "error") {
+    // A failed pass syncs nothing, so `updatedAt` is the last real sync and
+    // the row count is a CATALOG size — never "0 releases" as a claim.
+    return [
+      {
+        tone: "alert",
+        text: `Lifecycle feed failed — the last run synced no product${run}, so no release date on this page is confirmed.${detail}`,
+      },
+      {
+        tone: "alert",
+        text: `The ${rows} release rows in the catalog are from the last clean sync (${synced ?? "never"}) and are not verified against the vendor feed.`,
+      },
+    ];
+  }
+
+  if (f.status === "degraded") {
+    const why = detail || (typeof cause === "string" ? ` First failure: ${cause}` : "");
+    const lines: FeedLine[] = [{
+      tone: "warn",
+      text: `Lifecycle feed degraded — only part of the catalog synced${run}, so the dates on this page are not all current.${why}`,
+    }];
+    if (affected.size > 0) {
+      lines.push({
+        tone: "warn",
+        text: `Dates not current for: ${affectedList}${affectedNote ? ` (${affectedNote})` : ""}.`,
+      });
+    }
+    return lines;
+  }
+
+  if (f.status !== "ok") {
+    // No verdict at all (pre-status install, truncated setting, garbage):
+    // an unknown is not a healthy feed, so no freshness claim is made.
+    const lines: FeedLine[] = [
+      {
+        tone: "warn",
+        text: "Lifecycle feed health unknown — the last sync recorded no status, so this page cannot tell which product families are current.",
+      },
+      {
+        tone: "warn",
+        text: `Last rows written ${synced ?? "never"} · ${rows} releases — unverified until a clean run reports ok.`,
+      },
+    ];
+    if (synced === null || now - new Date(f.updatedAt as string).getTime() > FEED_STALE_AFTER_MS) {
+      lines.push({ tone: "warn", text: `Lifecycle dates may be stale — last successful sync ${synced ?? "never"}` });
+    }
+    return lines;
+  }
+
+  // ok: the one case where `updatedAt` really is a freshness claim.
+  const lines: FeedLine[] = [
+    { tone: "muted", text: `Lifecycle data as of ${synced ?? "never synced"} · ${rows} releases` },
+  ];
+  if (synced === null || now - new Date(f.updatedAt as string).getTime() > FEED_STALE_AFTER_MS) {
+    lines.push({ tone: "warn", text: `Lifecycle dates may be stale — last successful sync ${synced ?? "never"}` });
+  }
+  // Still correct on a clean run: a family can be failing on every OTHER
+  // pass (a scoped refresh) and this run's `ok` says nothing about it.
+  if (stale.length > 0) {
+    lines.push({
+      tone: "warn",
+      text: `No clean sync in the last 14 days for: ${feedNames(stale)}${lastCleanDay ? ` (oldest clean sync ${lastCleanDay})` : ""} — those dates are not current.`,
+    });
+  }
+  return lines;
+}
+
 export default function EolPage() {
   const auth = useAuth();
   const { can } = useRole();
@@ -110,7 +272,7 @@ export default function EolPage() {
   const [summary, setSummary] = useState<any>(null);
   const [devices, setDevices] = useState<any[]>([]);
   const [exceptions, setExceptions] = useState<any[]>([]);
-  const [feed, setFeed] = useState<any>(null);
+  const [feed, setFeed] = useState<unknown>(null);
   const [horizons, setHorizons] = useState<{ d90: any[]; d180: any[]; d365: any[] }>({ d90: [], d180: [], d365: [] });
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
@@ -166,8 +328,10 @@ export default function EolPage() {
     fetchApi("/lifecycle/horizons?within=180").then(d => { if (guard.alive(gen)) setHorizons(s => ({ ...s, d180: Array.isArray(d) ? d : [] })); }).catch(markFail).finally(finish);
     fetchApi("/lifecycle/horizons?within=365").then(d => { if (guard.alive(gen)) setHorizons(s => ({ ...s, d365: Array.isArray(d) ? d : [] })); }).catch(markFail).finally(finish);
     fetchApi("/lifecycle/exceptions").then(d => { if (guard.alive(gen)) setExceptions(d.exceptions || []); }).catch(() => { if (guard.alive(gen)) setExceptions([]); }).finally(finish);
-    // Feed freshness is auxiliary: a 503 (DB down) clears the strip silently.
-    fetchApi("/lifecycle/feed").then(d => { if (guard.alive(gen)) setFeed(d); }).catch(() => { if (guard.alive(gen)) setFeed(null); }).finally(finish);
+    // Feed health is auxiliary: a 503 (DB down) clears the strip silently —
+    // an unanswered feed is not a verdict, so the page says nothing about it
+    // rather than claiming a healthy catalog.
+    fetchApi<FeedPayload>("/lifecycle/feed").then(d => { if (guard.alive(gen)) setFeed(d); }).catch(() => { if (guard.alive(gen)) setFeed(null); }).finally(finish);
   }, [auth.loaded, auth.user, guard]);
 
   useEffect(() => {
@@ -335,6 +499,10 @@ export default function EolPage() {
     { title: "181–365 days", rows: horizons.d365.filter((r: any) => r.daysLeft > 180), tone: "neutral" as const },
   ];
 
+  // The feed's own verdict, rendered as the server reported it. Null-safe: a
+  // 503 / non-JSON body / null payload produces no lines at all.
+  const feedLines = readFeedHealth(feed, Date.now());
+
   return (
     <Shell active="/eol">
       <PageHeader
@@ -342,17 +510,25 @@ export default function EolPage() {
         subtitle="OS end-of-life posture — which hosts are past vendor support, what expires next, and which exceptions cover the gap"
       />
       <Content>
-        {/* Feed freshness: null-safe — a 503/failed fetch renders nothing. */}
-        {feed && (
-          <div className="mono text-xs text-text-muted">
-            Lifecycle data as of {feed.updatedAt ? new Date(feed.updatedAt).toLocaleDateString() : "never synced"} · {feed.rows ?? 0} releases
+        {/* Feed health: the SERVER's status, not a re-derivation from the date.
+            A degraded pass still advances `updatedAt`, so the date-only warning
+            this replaces printed "as of today" in neutral grey AND suppressed
+            the 14-day notice for a feed failing on every cycle (audit WK-020).
+            muted = the neutral freshness line (only ever for status "ok"),
+            warn = role="status", alert = role="alert". */}
+        {feedLines.map((line) => (
+          <div
+            key={line.text}
+            className={line.tone === "muted"
+              ? "mono text-xs text-text-muted"
+              : line.tone === "alert"
+                ? "mono text-xs font-medium text-danger"
+                : "mono text-xs text-amber-600 dark:text-amber-400"}
+            role={line.tone === "muted" ? undefined : line.tone === "alert" ? "alert" : "status"}
+          >
+            {line.text}
           </div>
-        )}
-        {feed && (!feed.updatedAt || Number.isNaN(new Date(feed.updatedAt).getTime()) || Date.now() - new Date(feed.updatedAt).getTime() > 14 * 86400000) && (
-          <div className="mono text-xs text-amber-600 dark:text-amber-400" role="status">
-            Lifecycle dates may be stale — last successful sync {feed.updatedAt && !Number.isNaN(new Date(feed.updatedAt).getTime()) ? new Date(feed.updatedAt).toLocaleDateString() : "never"}.
-          </div>
-        )}
+        ))}
         <Suspense fallback={null}>
           <QueryParamsReader onParams={applyParams} />
         </Suspense>
