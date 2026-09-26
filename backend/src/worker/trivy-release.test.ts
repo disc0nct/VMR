@@ -134,6 +134,93 @@ describe('F. a real failing child, no injection anywhere', () => {
   });
 });
 
+describe('H. a refresh request is a refresh, whatever the archive mtime says', () => {
+  // The intermittent failure in this file lived here, and it was NOT the child.
+  // The assertion that "a child was never run" (`childCode === null`) is only
+  // reachable if the worker gets PAST the freshness gate, and the freshness gate
+  // admitted a NEGATIVE age: `age = now - mtime` is negative whenever the archive
+  // was written inside the same millisecond the clock was read, and the two
+  // syscalls that decide it are tens of microseconds apart. When that happened
+  // the gate answered "db seed fresh (0h old)", no child ran, and the result
+  // carried neither `stage` nor `childCode` - the suite reported 1-in-3 red for a
+  // reason the machine's load decided rather than the code. A negative age has to
+  // stay legal (a clock step or a restored backup must not read as "current",
+  // see trivy-child-exit.test.ts), so the fix is that `maxAgeMs <= 0` is a
+  // REQUEST and never a window an archive can satisfy.
+
+  it('reaches the engine gate on a real clock, whatever the archive mtime is', async () => {
+    const dir = tmp('force');
+    const cacheDir = tmp('forcecache');
+    fs.writeFileSync(path.join(dir, 'trivy-db.tar.gz'), 'PUBLISHED-SEED');
+    const env: TrivySyncEnv = { dir, cacheDir, backoff: { db: { negativeUntil: 0, failures: 0 }, engine: { negativeUntil: 0, failures: 0 } } };
+
+    // No injected clock: this is the shape the flake actually took - the
+    // archive is written and the worker reads the clock microseconds later. The
+    // request now short-circuits before any stat, so nothing here depends on
+    // which millisecond those two syscalls land in.
+    const r = await syncTrivyDbIfStale(0, env);
+
+    expect(r.ok).toBe(false);
+    expect(r.skipped).toBeUndefined();
+    expect(r.stage).toBe('engine');
+    // Unchanged and load-bearing: a child that never ran has no exit code.
+    expect(r.childCode).toBeNull();
+    expect(fs.readFileSync(path.join(dir, 'trivy-db.tar.gz'), 'utf8')).toBe('PUBLISHED-SEED');
+  });
+
+  it('does not call a seed fresh when the clock reads behind the archive mtime', async () => {
+    // The exact input the load-induced race produced, pinned so it cannot recur
+    // by chance: the archive's mtime is half a millisecond AHEAD of the clock
+    // reading. With the old predicate this returned `skipped: db seed fresh`,
+    // the engine gate was never reached, and this test failed every time.
+    const dir = tmp('behind');
+    const cacheDir = tmp('behindcache');
+    const seed = path.join(dir, 'trivy-db.tar.gz');
+    fs.writeFileSync(seed, 'PUBLISHED-SEED');
+    const mtime = fs.statSync(seed).mtimeMs;
+    const env: TrivySyncEnv = {
+      dir,
+      cacheDir,
+      now: () => mtime - 0.5,
+      backoff: { db: { negativeUntil: 0, failures: 0 }, engine: { negativeUntil: 0, failures: 0 } },
+    };
+
+    const r = await syncTrivyDbIfStale(0, env);
+
+    expect(r.ok).toBe(false);
+    expect(r.skipped).toBeUndefined();
+    expect(r.stage).toBe('engine');
+    expect(r.childCode).toBeNull();
+    expect(fs.readFileSync(seed, 'utf8')).toBe('PUBLISHED-SEED');
+  });
+
+  it('still calls a just-written seed current when a real window was asked for', async () => {
+    // The counterweight, and the reason the fix is not a widening: a 24h request
+    // keeps tolerating the sub-millisecond mtime lead, so "just published" is
+    // still "current" and the worker still does not re-download for nothing.
+    // trivy-child-exit.test.ts owns the far-future half of the same rule.
+    const dir = tmp('keepfresh');
+    const cacheDir = tmp('keepfreshcache');
+    const seed = path.join(dir, 'trivy-db.tar.gz');
+    fs.writeFileSync(seed, 'PUBLISHED-SEED');
+    const mtime = fs.statSync(seed).mtimeMs;
+    const env: TrivySyncEnv = {
+      dir,
+      cacheDir,
+      now: () => mtime - 0.5,
+      backoff: { db: { negativeUntil: 0, failures: 0 }, engine: { negativeUntil: 0, failures: 0 } },
+    };
+
+    const r = await syncTrivyDbIfStale(24 * 3600 * 1000, env);
+
+    expect(r.ok).toBe(false);
+    expect(r.skipped).toMatch(/db seed fresh/);
+    expect(r.stage).toBeUndefined();
+    // A dependency-free skip must not arm a backoff.
+    expect(env.backoff!.db.negativeUntil).toBe(0);
+  });
+});
+
 describe('G. version comparison delegates to the canonical dialect-aware compare', () => {
   it('orders plain semver', () => {
     expect(compareSemver('0.75.1', '0.74.0')).toBe(1);

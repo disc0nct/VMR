@@ -580,6 +580,69 @@ describe("Task 16: the provider gate tells BLOCKED from FAILED", () => {
     }
   }, 120_000);
 
+  it("FAILS when the checkout is left holding the PostgreSQL client, instead of calling a lock the reason", async () => {
+    // The gate's side-effect contract is "leave the SQLite client behind",
+    // because `prisma generate` replaced it. Until now that claim was settled
+    // from the restore child's exit status and a textual match on "being used
+    // by another process" - an INFERENCE. On a loaded machine, where that
+    // generate is slow enough to collide with the query engine the vitest
+    // process is holding, the inference is exactly what is least reliable, and
+    // being wrong is not this gate's verdict: it is every LATER SQLite test in
+    // the checkout dying with "the URL must start with the protocol
+    // postgresql://" and no visible cause.
+    //
+    // So the end state is read off the filesystem. The client's provider is
+    // injected here (the seam exists for exactly this) to be `postgresql`,
+    // which is what the PostgreSQL generate leaves behind, and the restore is
+    // made to fail with a message that DOES look like a lock - the shape that
+    // used to be waved through as "the SQLite client was never displaced".
+    const dbPath = scratch("gate-displaced");
+    const report = await runProviderGate({
+      ...gateArgs(dbPath),
+      runCommand: (args: string[]) => {
+        const generating = args[0] === "generate";
+        if (!generating) return { ok: true, stdout: "", stderr: "" };
+        if (args.some((a) => a.includes("schema.prisma") && !a.includes("sqlite"))) {
+          return { ok: true, stdout: "", stderr: "" }; // the PostgreSQL generate
+        }
+        // The restore: failed, and unmistakably a locked engine.
+        return { ok: false, status: 1, stdout: "", stderr: "Error: EPERM: operation not permitted, rename 'C:\\repo\\node_modules\\.prisma\\client\\query_engine-windows.dll.node' - the query_engine binary is being used by another process" };
+      },
+      readClientProvider: () => "postgresql",
+    });
+
+    expect(report.code, JSON.stringify(report.steps, null, 2)).toBe("GATE_SQLITE_CLIENT_NOT_RESTORED");
+    // NOT `blocked`. A blocked gate means a check did not happen; leaving the
+    // checkout unusable is something that went wrong, and reporting it as
+    // blocked is how a green run hides a broken tree.
+    expect(report.status).toBe("fail");
+    const step = report.steps.find((s: { name: string }) => s.name === "restore-sqlite-client");
+    expect(step?.ok, "the gate recorded a displaced PostgreSQL client as restored").toBe(false);
+    expect(step?.deferred, "a displaced client is not a deferred restore").toBeFalsy();
+  }, 30_000);
+
+  it("still calls a locked restore deferred when the SQLite client really is on disk", async () => {
+    // The counterweight, and the reason the check above is not a blanket
+    // failure: a vitest process holding the query engine makes the restore fail
+    // on Windows, and that is genuinely harmless WHEN the client was never
+    // displaced. Requiring the files to back the claim keeps the cheap case
+    // cheap.
+    const dbPath = scratch("gate-locked");
+    const report = await runProviderGate({
+      ...gateArgs(dbPath),
+      runCommand: (args: string[]) => {
+        if (args[0] !== "generate") return { ok: true, stdout: "", stderr: "" };
+        return { ok: false, status: 1, stdout: "", stderr: "Error: EPERM: operation not permitted, rename 'C:\\repo\\node_modules\\.prisma\\client\\query_engine-windows.dll.node' - the query_engine binary is being used by another process" };
+      },
+      readClientProvider: () => "sqlite",
+    });
+
+    expect(report.code).not.toBe("GATE_SQLITE_CLIENT_NOT_RESTORED");
+    const step = report.steps.find((s: { name: string }) => s.name === "restore-sqlite-client");
+    expect(step?.ok, "a locked engine with the SQLite client on disk is not a failure").toBe(true);
+    expect(step?.deferred).toBe(true);
+  }, 30_000);
+
   it("removes the disposable SQLite file and leaves the SQLite client usable", async () => {
     const dbPath = scratch("gate-cleanup");
     expect(existsSync(dbPath)).toBe(false);
