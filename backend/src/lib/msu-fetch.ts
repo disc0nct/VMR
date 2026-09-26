@@ -115,6 +115,28 @@ export function verifyMsuSignature(
 
 export interface IngestEvents { onDone?: (snap: FetchJobSnapshot) => void; }
 
+/**
+ * Progress/state channel for a job owner that outlives the HTTP request
+ * (P2 Task 4 / BE-034). `startFetchJob` used to expose its state only through
+ * the module-local `jobs` Map, so a durable owner had nothing to persist and a
+ * second process could not see the transfer at all.
+ */
+export interface FetchStatePatch {
+  status?: FetchStatus;
+  bytes?: number;
+  totalBytes?: number | null;
+  percent?: number | null;
+  /** Absolute path of the in-flight `.part` file, so the owner can clean it. */
+  partFile?: string | null;
+}
+
+// Progress is THROTTLED, not emitted per chunk: a 1.5 GB MSU arrives as tens of
+// thousands of chunks, and a durable owner persists on every patch, so an
+// unthrottled callback turns "bytes arrived" into "one file write per chunk".
+// The write count is bounded by bytes/1MiB and by percent changes, not by the
+// chunk count the network happens to pick.
+const PROGRESS_EMIT_BYTES = 1_048_576;
+
 async function streamToFileWithHash(url: string, destPart: string, signal: AbortSignal, onBytes: (n: number, total: number | null) => void): Promise<string> {
   // Redirects re-validated hop-by-hop (R2): redirect:'manual' EVERYWHERE —
   // the default follow mode would silently chase a 302 off the allowlist and
@@ -213,7 +235,23 @@ export async function ingestMsu(opts: {
 // NOTE: lifecycle completion hooks ride in `events` (not spread flat) —
 // this matches the Task-5 route call `startFetchJob(kb, { cveId,
 // downloadUrl, events: { onDone } })`.
-export interface StartFetchOpts { cveId?: string; downloadUrl?: string; events?: IngestEvents; }
+export interface StartFetchOpts {
+  cveId?: string;
+  downloadUrl?: string;
+  events?: IngestEvents;
+  /** P2 Task 4: durable owner's progress/state channel. Never awaited. */
+  onState?: (patch: FetchStatePatch) => void;
+}
+
+/**
+ * Downloads running in this process. The ONE authority for the two-fetch
+ * concurrency limit: a durable queue reads it to decide admission instead of
+ * keeping a second counter, so a job queue and a direct `startFetchJob` caller
+ * can never together exceed `MAX_CONCURRENT_FETCHES`.
+ */
+export function activeFetchCount(): number {
+  return running;
+}
 
 export function startFetchJob(kb: string, opts: StartFetchOpts = {}): Promise<FetchJobSnapshot> {
   const digits = String(kb).replace(/^kb/i, '').replace(/\D/g, '');
@@ -273,11 +311,22 @@ async function runFetch(job: Job, opts: StartFetchOpts): Promise<FetchJobSnapsho
       const finalName = sanitizeMsuFilename(job.kb);
       const destPart = path.join(msuDir(), `${finalName}.${Date.now()}.part`);
       fs.mkdirSync(msuDir(), { recursive: true });
+      // The owner needs the .part path BEFORE the first byte lands, or a
+      // transfer that dies mid-body leaves an orphan nothing knows about.
+      opts.onState?.({ status: 'downloading', bytes: 0, totalBytes: null, percent: null, partFile: destPart });
+      let lastEmitBytes = 0;
+      let lastEmitPercent = -1;
       const sha256 = await streamToFileWithHash(u, destPart, job.controller.signal, (bytes, total) => {
         job.bytes = bytes; job.totalBytes = total;
         job.percent = total ? Math.floor((bytes / total) * 100) : null;
+        const pct = job.percent ?? -1;
+        if (bytes - lastEmitBytes >= PROGRESS_EMIT_BYTES || pct !== lastEmitPercent) {
+          lastEmitBytes = bytes; lastEmitPercent = pct;
+          opts.onState?.({ bytes, totalBytes: total, percent: job.percent, partFile: destPart });
+        }
       });
       job.status = 'verifying'; job.percent = null;
+      opts.onState?.({ status: 'verifying', percent: null, partFile: destPart });
       const { file } = await ingestMsu({ kb: job.kb, tmpFile: destPart, sha256, filename: finalName });
       recordMsuUrl(job.kb, u, s); // teach: every verified ingest improves the next Fetch
       return { kb: job.kb, status: 'ready', percent: 100, bytes: job.bytes, totalBytes: job.totalBytes, error: null, file, sha256 };
