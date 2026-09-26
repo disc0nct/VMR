@@ -61,9 +61,9 @@ import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { Readable, Transform } from 'node:stream';
 import { execFile } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 import { prisma } from '../lib/prisma.js';
 import { compareVersions } from '../lib/version.js';
+import { trivyDir } from '../lib/agent-mirror.js';
 
 const GITHUB_LATEST = 'https://api.github.com/repos/aquasecurity/trivy/releases/latest';
 const SETTING_KEY = 'trivy_update_available';
@@ -99,24 +99,18 @@ export async function isDbAutoUpdateEnabled(): Promise<boolean> {
   } catch { return true; }
 }
 
-function resolveTrivyDir(): string {
-  const here = path.dirname(fileURLToPath(import.meta.url));
-  const candidates = [
-    path.resolve(here, '../../../agent/dist/trivy'),
-    path.resolve(here, '../../../../agent/dist/trivy'),
-    path.resolve(process.cwd(), '../agent/dist/trivy'),
-    path.resolve(process.cwd(), 'agent/dist/trivy'),
-  ];
-  for (const c of candidates) {
-    try { if (fs.existsSync(path.join(c, 'trivy-meta.json'))) return c; } catch {}
-  }
-  return candidates[0];
-}
-const TRIVY_DIR = resolveTrivyDir();
+// The trivy mirror directory is owned by lib/agent-mirror.ts. It used to be
+// derived HERE by a 13-line filesystem probe (four candidate paths, first one
+// containing trivy-meta.json wins) that modules/settings/routes.ts carried a
+// second verbatim copy of, while modules/agent/routes.ts used a third answer.
+// A probe is a silent second derivation: which candidate held a file decided
+// where the worker DOWNLOADS and RE-PUBLISHES, so a differently-started server
+// could update one directory and serve another. One derivation, joined off the
+// one root, resolved per call (a module constant would freeze the test seam).
 
 function stagedVersion(): string | null {
   try {
-    const meta = JSON.parse(fs.readFileSync(path.join(TRIVY_DIR, 'trivy-meta.json'), 'utf8'));
+    const meta = JSON.parse(fs.readFileSync(path.join(trivyDir(), 'trivy-meta.json'), 'utf8'));
     return String(meta.version || '') || null;
   } catch { return null; }
 }
@@ -381,7 +375,9 @@ function resolveEnv(env?: TrivySyncEnv) {
   const store = env?.store ?? platformStateStore();
   const backoff = env?.backoff ?? memoryState;
   return {
-    dir: env?.dir ?? TRIVY_DIR,
+    // env.dir is the explicit per-call override and still wins: a test drives
+    // the worker at a temp mirror, the default is the one derived mirror dir.
+    dir: env?.dir ?? trivyDir(),
     cacheDir: env?.cacheDir ?? path.join(process.env.LOCALAPPDATA || path.join(process.env.USERPROFILE || '.', 'AppData', 'Local'), 'trivy'),
     exec: env?.exec ?? (execFile as unknown as TrivyExecFile),
     fetch: env?.fetch ?? fetch,

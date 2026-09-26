@@ -9,7 +9,11 @@ import { getOrCreateSigningKey, serverKeyFingerprint, serverKeyId } from '../../
 import { registerDeviceResultKey } from '../../lib/command-store.js';
 import { verifyResultKeyChallenge, issueResultKeyChallenge } from '../../lib/result-proof.js';
 import { signArtifactManifest, verifyArtifactManifest, verifyArtifactManifestMetadata } from '../../lib/artifact-manifest.js';
-import { msuDir as storeMsuDir, msuCatalogPath as storeMsuCatalogPath } from '../../lib/msu-store.js';
+// ONE derivation for every directory under the operator's staged mirror
+// (lib/agent-mirror.ts). The bare DIST_DIR constant and the four constants
+// derived from it that used to live in this file are gone: five restatements of
+// one path, with the trivy copy duplicated verbatim in two other modules.
+import { msuDir as storeMsuDir, msuCatalogPath as storeMsuCatalogPath, managersDir as mirrorManagersDir, packagesDir as mirrorPackagesDir, postureDir as mirrorPostureDir, trivyDir as mirrorTrivyDir, agentBinaryDir } from '../../lib/agent-mirror.js';
 import { asyncHandler } from '../../middleware/async-handler.js';
 
 export const agentRouter = Router();
@@ -319,18 +323,10 @@ function failoverExtras(primary: string): string[] {
 const MAX_MANIFEST_BYTES = 64 * 1024;
 const MAX_BOOTSTRAP_ARTIFACT_BYTES = 512 * 1024 * 1024;
 
-function artifactRootDir(): string {
-  // Test-only seam. It must never redirect a production artifact lookup to a
-  // caller-controlled directory, even if the environment variable is set.
-  const probe = process.env.VMR_P0_PROBE_ROOT?.trim();
-  if (process.env.NODE_ENV === 'test' && probe) return path.resolve(probe);
-  return DIST_DIR;
-}
-
 function artifactPath(file: string): string | null {
   if (!DIST_FILES[file] || file !== path.basename(file)) return null;
-  const p = path.join(artifactRootDir(), file);
-  const root = path.resolve(artifactRootDir());
+  const p = path.join(agentBinaryDir(), file);
+  const root = path.resolve(agentBinaryDir());
   if (path.dirname(path.resolve(p)) !== root) return null;
   return p;
 }
@@ -656,7 +652,6 @@ agentRouter.get('/collector.py', (req, res) => {
 });
 
 // Agent binary distribution — real compiled artifacts from agent/dist (or agent/supervisor for local exe)
-const DIST_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../agent/dist');
 const DIST_FILES: Record<string, { file: string; type: string }> = {
   'vmr-agent-windows-amd64.exe': { file: 'vmr-agent-windows-amd64.exe', type: 'application/octet-stream' },
   'vmr-agent-windows-amd64-win7.exe': { file: 'vmr-agent-windows-amd64-win7.exe', type: 'application/octet-stream' },
@@ -666,8 +661,9 @@ const DIST_FILES: Record<string, { file: string; type: string }> = {
 };
 
 // Real signed bootstrap manifest. The artifact name is an allow-list entry,
-// never a caller-supplied path. VMR_P0_PROBE_ROOT is honored only by tests so
-// a disposable fixture can exercise this route without touching agent/dist.
+// never a caller-supplied path. VMR_P0_PROBE_ROOT (honored only by tests, and
+// only for the binaries — see lib/agent-mirror.ts) lets a disposable fixture
+// exercise this route without touching agent/dist.
 agentRouter.get('/install-manifest', (req, res) => {
   const file = typeof req.query.artifact === 'string' ? req.query.artifact.trim() : '';
   if (!file || !DIST_FILES[file] || file !== path.basename(file)) {
@@ -702,7 +698,10 @@ agentRouter.get('/install-manifest', (req, res) => {
 agentRouter.get('/download/:file', (req, res) => {
   const entry = DIST_FILES[req.params.file];
   if (!entry) return res.status(404).json({ error: 'Unknown artifact', available: Object.keys(DIST_FILES) });
-  const candidates = [path.join(DIST_DIR, entry.file), path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../agent/supervisor/vmr-agent.exe')];
+  // agentBinaryDir(), not a local constant: the signed manifest above, this
+  // stream and the listing below must all read the SAME directory, or a test
+  // that stages a probe root gets a manifest for bytes it can never download.
+  const candidates = [path.join(agentBinaryDir(), entry.file), path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../agent/supervisor/vmr-agent.exe')];
   for (const p of candidates) {
     if (fs.existsSync(p) && path.basename(p) === entry.file) {
       res.setHeader('Content-Type', entry.type);
@@ -714,7 +713,7 @@ agentRouter.get('/download/:file', (req, res) => {
 });
 agentRouter.get('/downloads', (_req, res) => {
   const avail = Object.entries(DIST_FILES).map(([route, e]) => {
-    const p = path.join(DIST_DIR, e.file);
+    const p = path.join(agentBinaryDir(), e.file);
     return { route: `/api/v1/agent/download/${route}`, file: e.file, sizeBytes: fs.existsSync(p) ? fs.statSync(p).size : null };
   });
   res.json({ downloads: avail, install: { windows: '/api/v1/agent/install.ps1?token=…', linux: '/api/v1/agent/install.sh?token=…' } });
@@ -823,7 +822,9 @@ agentRouter.get('/health', (req, res) => {
 //   agent/dist/trivy/trivy-linux-arm64
 //   agent/dist/trivy/trivy-db.tar.gz           (optional `trivy image --download-db-only` cache)
 //   agent/dist/trivy/trivy-meta.json           (optional {version, sha256...})
-const TRIVY_DIR = path.join(DIST_DIR, 'trivy');
+// The directory itself is resolved per call by lib/agent-mirror.ts (never a
+// module constant: a constant would freeze the test seam at import time and
+// re-create the "which directory is this" ambiguity this module removed).
 
 function trivyFileForPlatform(goos: string, arch: string): string | null {
   const a = arch.includes('arm') || arch.includes('aarch64') ? 'arm64' : 'amd64';
@@ -833,7 +834,7 @@ function trivyFileForPlatform(goos: string, arch: string): string | null {
 
 function trivyMeta(): Record<string, any> {
   try {
-    return JSON.parse(fs.readFileSync(path.join(TRIVY_DIR, 'trivy-meta.json'), 'utf8'));
+    return JSON.parse(fs.readFileSync(path.join(mirrorTrivyDir(), 'trivy-meta.json'), 'utf8'));
   } catch { return {}; }
 }
 
@@ -844,9 +845,9 @@ agentRouter.get('/trivy/manifest', (req, res) => {
   const arch = String(req.query.arch || 'amd64').toLowerCase();
   if (!['windows', 'linux'].includes(goos)) return res.status(400).json({ error: 'os must be windows|linux' });
   const file = trivyFileForPlatform(goos, arch);
-  const p = path.join(TRIVY_DIR, file!);
+  const p = path.join(mirrorTrivyDir(), file!);
   const bin = fs.existsSync(p) ? { file, sizeBytes: fs.statSync(p).size, sha256: sha256File(p) } : null;
-  const dbFile = path.join(TRIVY_DIR, 'trivy-db.tar.gz');
+  const dbFile = path.join(mirrorTrivyDir(), 'trivy-db.tar.gz');
   const db = fs.existsSync(dbFile) ? { file: 'trivy-db.tar.gz', sizeBytes: fs.statSync(dbFile).size, sha256: sha256File(dbFile) } : null;
   const meta = trivyMeta();
   res.json({ available: !!bin, binary: bin, db, version: meta.version || null, source: 'server-mirror' });
@@ -858,7 +859,7 @@ agentRouter.get('/trivy/binary', (req, res) => {
   const arch = String(req.query.arch || 'amd64').toLowerCase();
   if (!['windows', 'linux'].includes(goos)) return res.status(400).json({ error: 'os must be windows|linux' });
   const file = trivyFileForPlatform(goos, arch);
-  const p = path.join(TRIVY_DIR, file!);
+  const p = path.join(mirrorTrivyDir(), file!);
   if (!fs.existsSync(p)) return res.status(404).json({ error: `trivy binary not mirrored: ${file}`, hint: 'scripts/sync-trivy.ps1' });
   res.setHeader('Content-Type', 'application/octet-stream');
   res.setHeader('Content-Disposition', `attachment; filename="${file}"`);
@@ -867,7 +868,7 @@ agentRouter.get('/trivy/binary', (req, res) => {
 
 // GET /agent/trivy/db — stream the trivy-db seed archive (trivy --download-db-only cache).
 agentRouter.get('/trivy/db', (_req, res) => {
-  const p = path.join(TRIVY_DIR, 'trivy-db.tar.gz');
+  const p = path.join(mirrorTrivyDir(), 'trivy-db.tar.gz');
   if (!fs.existsSync(p)) return res.status(404).json({ error: 'trivy-db seed not mirrored', hint: 'scripts/sync-trivy.ps1' });
   res.setHeader('Content-Type', 'application/gzip');
   res.setHeader('Content-Disposition', 'attachment; filename="trivy-db.tar.gz"');
@@ -891,11 +892,9 @@ function sha256File(p: string): string {
 //   }
 // sha256/sizeBytes are computed server-side over the exact mirrored bytes
 // (never trusted from the meta file) — the same fail-closed model as trivy.
-const POSTURE_DIR = path.join(DIST_DIR, 'posture');
-
 function postureMeta(): Record<string, any> {
   try {
-    return JSON.parse(fs.readFileSync(path.join(POSTURE_DIR, 'posture-meta.json'), 'utf8'));
+    return JSON.parse(fs.readFileSync(path.join(mirrorPostureDir(), 'posture-meta.json'), 'utf8'));
   } catch { return {}; }
 }
 
@@ -903,9 +902,9 @@ export function postureArtifact(kind: 'lynis' | 'apotrope'): { file: string; siz
   const entry = postureMeta()?.[kind];
   const file = kind === 'lynis' ? entry?.tarball?.file : entry?.exe?.file;
   if (!file || typeof file !== 'string') return null;
-  // Path-traversal guard: only bare filenames inside POSTURE_DIR.
+  // Path-traversal guard: only bare filenames inside the posture mirror dir.
   if (file.includes('/') || file.includes('\\') || file.includes('..')) return null;
-  const p = path.join(POSTURE_DIR, file);
+  const p = path.join(mirrorPostureDir(), file);
   if (!fs.existsSync(p)) return null;
   return { file, sizeBytes: fs.statSync(p).size, sha256: sha256File(p) };
 }
@@ -931,7 +930,7 @@ agentRouter.get('/posture/lynis', (_req, res) => {
   res.setHeader('Content-Type', 'application/gzip');
   res.setHeader('X-Posture-SHA256', artifact.sha256);
   res.setHeader('Content-Disposition', `attachment; filename="${artifact.file}"`);
-  return res.sendFile(path.join(POSTURE_DIR, artifact.file));
+  return res.sendFile(path.join(mirrorPostureDir(), artifact.file));
 });
 
 // GET /agent/posture/apotrope — stream the Apotrope exe.
@@ -941,7 +940,7 @@ agentRouter.get('/posture/apotrope', (_req, res) => {
   res.setHeader('Content-Type', 'application/octet-stream');
   res.setHeader('X-Posture-SHA256', artifact.sha256);
   res.setHeader('Content-Disposition', `attachment; filename="${artifact.file}"`);
-  return res.sendFile(path.join(POSTURE_DIR, artifact.file));
+  return res.sendFile(path.join(mirrorPostureDir(), artifact.file));
 });
 
 // --- Built-in package managers from the SERVER (v2, air-gapped-safe) ---
@@ -961,11 +960,9 @@ agentRouter.get('/posture/apotrope', (_req, res) => {
 // 'choco-legacy'; the agent selects via chocoKindForHost().
 // sha256/sizeBytes are computed server-side over the exact mirrored bytes
 // (never trusted from the meta file) — the same fail-closed model.
-const MANAGERS_DIR = path.join(DIST_DIR, 'managers');
-
 function managersMeta(): Record<string, any> {
   try {
-    return JSON.parse(fs.readFileSync(path.join(MANAGERS_DIR, 'managers-meta.json'), 'utf8'));
+    return JSON.parse(fs.readFileSync(path.join(mirrorManagersDir(), 'managers-meta.json'), 'utf8'));
   } catch { return {}; }
 }
 
@@ -976,9 +973,9 @@ export function managerArtifact(kind: 'winget' | 'choco' | 'choco-legacy'): { fi
   const entry = managersMeta()?.[MANAGER_META_KEY[kind]];
   const file = entry?.file;
   if (!file || typeof file !== 'string') return null;
-  // Path-traversal guard: only bare filenames inside MANAGERS_DIR.
+  // Path-traversal guard: only bare filenames inside the managers mirror dir.
   if (file.includes('/') || file.includes('\\') || file.includes('..')) return null;
-  const p = path.join(MANAGERS_DIR, file);
+  const p = path.join(mirrorManagersDir(), file);
   if (!fs.existsSync(p)) return null;
   return { file, sizeBytes: fs.statSync(p).size, sha256: sha256File(p) };
 }
@@ -1008,7 +1005,7 @@ agentRouter.get('/managers/:kind', (req, res) => {
   res.setHeader('Content-Type', 'application/octet-stream');
   res.setHeader('X-Manager-SHA256', artifact.sha256);
   res.setHeader('Content-Disposition', `attachment; filename="${artifact.file}"`);
-  return res.sendFile(path.join(MANAGERS_DIR, artifact.file));
+  return res.sendFile(path.join(mirrorManagersDir(), artifact.file));
 });
 
 // --- Per-app package mirror from the SERVER (v2, ON-DEMAND) ---
@@ -1021,12 +1018,11 @@ agentRouter.get('/managers/:kind', (req, res) => {
 // sha256/sizeBytes are computed server-side over the exact staged bytes.
 // Retention honors the package_mirror_retain_server toggle (default ON):
 // OFF = pass-through cache — the staged file is deleted after serving.
-const PACKAGES_DIR = path.join(DIST_DIR, 'packages');
 const APP_ID_RE = /^[a-z0-9._-]{1,64}$/;
 
 function packagesMeta(): Record<string, any> {
   try {
-    return JSON.parse(fs.readFileSync(path.join(PACKAGES_DIR, 'packages-meta.json'), 'utf8'));
+    return JSON.parse(fs.readFileSync(path.join(mirrorPackagesDir(), 'packages-meta.json'), 'utf8'));
   } catch { return {}; }
 }
 
@@ -1063,9 +1059,9 @@ export function packageArtifact(app: string): { file: string; sizeBytes: number;
   const entry = packagesMeta()?.apps?.[app];
   const file = entry?.file;
   if (!file || typeof file !== 'string') return null;
-  // Path-traversal guard: only bare filenames inside PACKAGES_DIR.
+  // Path-traversal guard: only bare filenames inside the packages mirror dir.
   if (file.includes('/') || file.includes('\\') || file.includes('..')) return null;
-  const p = path.join(PACKAGES_DIR, file);
+  const p = path.join(mirrorPackagesDir(), file);
   if (!fs.existsSync(p)) return null;
   return { file, sizeBytes: fs.statSync(p).size, sha256: sha256File(p) };
 }
@@ -1104,7 +1100,7 @@ agentRouter.get('/packages/:app', asyncHandler(async (req, res) => {
     const { isPackageMirrorRetained } = await import('../settings/routes.js');
     retained = await isPackageMirrorRetained();
   } catch {}
-  const filePath = path.join(PACKAGES_DIR, artifact.file);
+  const filePath = path.join(mirrorPackagesDir(), artifact.file);
   if (!retained) {
     res.on('finish', () => { try { fs.rmSync(filePath, { force: true }); } catch {} });
   }

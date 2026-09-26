@@ -127,8 +127,10 @@ function writeMirrorCatalog(dir, manifest) {
  * explicit dir to share one mirror across a run.
  *
  * The mirror plays the role of agent/dist FOR THE MSU STORE ONLY (msu/ +
- * msu-catalog.json + msu-urls.json) — see src/lib/msu-store.ts. agent/dist
- * itself is never read or written by a test.
+ * msu-catalog.json + msu-urls.json) — see src/lib/msu-store.ts. This
+ * provisioner never reads or writes agent/dist; suites that need managers /
+ * packages / posture / trivy content stage it into their own per-run mirror
+ * through the VMR_TEST_AGENT_MIRROR seam (src/lib/agent-mirror.ts).
  */
 export function stageMsuFixtures({ fixturesDir = FIXTURES_DIR, destDir, verify = true, log = (_m) => {} } = {}) {
   const manifest = readMsuManifest(fixturesDir);
