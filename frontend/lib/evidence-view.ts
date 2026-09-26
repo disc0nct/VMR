@@ -133,6 +133,14 @@ export function evidenceDiffProps(
     // `undefined` (not `false`) when the record carries no verdict — the
     // component renders that as "no result recorded", never "NOT FIXED".
     hashValid: rec.verified ?? rec.hashValid,
+    // The server's own account of the verdict. It writes this field
+    // specifically so a reader does not have to infer provenance from the
+    // shape of a signature string; dropping it left the component inventing
+    // a host-level conclusion ("still runs the vulnerable version") for rows
+    // whose recorded reason is about the platform's own bookkeeping — a
+    // proof naming a command nonce the store never issued never got as far
+    // as looking at the host.
+    verifiedReason: pick(rec.verifiedReason, rec.verificationReason, rec.reason),
     taskId: pick(opts.taskId, rec.taskId),
     hostname: pick(opts.hostname, rec.hostname, rec.deviceHostname),
   };

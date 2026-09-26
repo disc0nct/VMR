@@ -3,19 +3,111 @@ import { Accordion, ScrollShadow, Tooltip } from "@heroui/react";
 import { humanAction, timeAgo, shortHash, fmtDateTime } from "./format";
 import { verdictForFlag, type EvidenceVerdict } from "../lib/evidence-view";
 
+/**
+ * What a stored record says about verification. THREE states, and the third
+ * is not optional sugar.
+ *
+ * `true` is the server recording a positive result, `false` is it recording
+ * a negative one, and `undefined` is it recording NOTHING at all. FE-001 was
+ * `undefined` being collapsed into `false` — "we have no verdict" rendered as
+ * "the host is vulnerable", which an operator reads as a result. Nothing on
+ * this path may write `?? false` or `|| false` over a recorded verdict.
+ *
+ * There is exactly ONE slot for it (`hashValid`, named for the field the
+ * record used to carry). A second, parallel "verified" prop is what let the
+ * findings caller and the device page disagree about the same record, so the
+ * two-slot shape is gone rather than documented.
+ */
+export type RecordedVerdict = boolean | undefined;
+
+/**
+ * The prop contract. The verdict-bearing fields are NOT all-optional-and-
+ * therefore-forgotten: `hashValid` is the single recorded verdict (three
+ * states, above) and `verifiedReason` is the server's own account of WHY the
+ * row is or is not verified, which a reader must not have to infer from the
+ * shape of a signature string.
+ *
+ * Build these with `evidenceDiffProps` (lib/evidence-view.ts), the one
+ * derivation from a stored record — a hand-written partial shape here is the
+ * defect that started all of this.
+ */
 export interface EvidenceDiffProps {
   prePath?: string;
   postPath?: string;
   preJson?: any;
   postJson?: any;
   attestationSig?: string;
-  hashValid?: boolean;
-  evidence?: any;
+  /** The recorded verdict. `undefined` = the record says nothing. */
+  hashValid?: RecordedVerdict;
+  /** The stored record itself, for callers that hold it whole. */
+  evidence?: Record<string, any>;
   preHash?: string;
   postHash?: string;
-  verified?: boolean;
+  /** The server's own words for the verdict. Never overwritten. */
+  verifiedReason?: string;
   taskId?: string;
   hostname?: string;
+}
+
+/**
+ * The server's own tamper marker over a hash pair.
+ *
+ * `SERVER_EVIDENCE_ATTESTATION_PREFIX` in
+ * `backend/src/modules/report/evidence.ts` — a value, not a signature, which
+ * no verified predicate accepts. It is what lands in `attestationSig` on
+ * every row that carries no accepted device proof, so the majority of rows
+ * the console shows. Named here in ONE place because the console has to tell
+ * it apart from a real signature; if the backend prefix ever changes, this is
+ * the single line to change with it.
+ */
+export const SERVER_EVIDENCE_MARKER_PREFIX = "server-attestation:v1:";
+
+/**
+ * The attestation line, in the vocabulary the server actually writes.
+ *
+ * `storeEvidence` puts exactly one of these in `attestationSig`:
+ *
+ *   ed25519:<86 base64url>       the DEVICE's result signature, checked
+ *                                against that device's enrolled result key
+ *   server-attestation:v1:<hex>  a server marker over the hash pair — NOT a
+ *                                signature, and not evidence of anything
+ *                                about the host
+ *   stub_sig_*, "unsigned"      historical forms from older builds
+ *
+ * The old table had an `ed25519:` row reading "Signed by the server
+ * (Ed25519) — verifiable with the platform key". That is the pre-AG-003
+ * world: the server used to sign a caller's success, and stopped. Naming the
+ * server as the signer of a device signature is the same class of error as
+ * the one FE-001 was — a conclusion the platform did not reach, stated as
+ * fact to the operator deciding whether a host is fixed.
+ *
+ * Deliberately NOT a mirror of the backend's
+ * `/^ed25519:[A-Za-z0-9_-]{86}$/` shape gate: this says what the value IS
+ * shaped like, and the record's own `verifiedReason` says whether it
+ * counted. Re-deriving the gate here would be a second copy of a server
+ * rule, which is how the vocabulary drifted the first time.
+ */
+function attestationLabel(sig: string): string {
+  if (!sig) return "No attestation signature";
+  if (sig.startsWith("ed25519:")) return "Signed by the device (Ed25519) — the device's own result signature";
+  if (sig.startsWith(SERVER_EVIDENCE_MARKER_PREFIX)) {
+    return "Server tamper marker over the hash pair — not a device signature";
+  }
+  if (sig === "unsigned") return "No signature — hashes recorded only";
+  if (sig.startsWith("stub_sig_")) {
+    return "Legacy placeholder from an older build — hashes recorded, signature not cryptographic";
+  }
+  return "Unrecognised attestation value — the platform did not classify it as a signature";
+}
+
+/** The server's recorded reason, when the record carries one. */
+function RecordedReason({ reason }: { reason?: string }) {
+  if (!reason) return null;
+  return (
+    <div className="mt-2 mono text-2xs text-text-muted border border-dashed border-[var(--border-default)] rounded px-3 py-2">
+      <span className="font-semibold uppercase tracking-[0.08em]">Recorded reason</span> — {reason}
+    </div>
+  );
 }
 
 function pick(...vals: any[]): any {
@@ -50,11 +142,9 @@ export function EvidenceDiff(props: EvidenceDiffProps) {
   let preJson = props.preJson;
   let postJson = props.postJson;
   let attestationSig = props.attestationSig;
-  let hashValid = props.hashValid;
   const evidence = props.evidence;
   const preHash = props.preHash;
   const postHash = props.postHash;
-  const verified = props.verified;
 
   if (evidence) {
     prePath = evidence.preHash || evidence.prePath || prePath;
@@ -62,11 +152,26 @@ export function EvidenceDiff(props: EvidenceDiffProps) {
     preJson = evidence.preJson || preJson;
     postJson = evidence.postJson || postJson;
     attestationSig = evidence.attestationSig || attestationSig;
-    hashValid = evidence.verified ?? evidence.hashValid ?? hashValid ?? verified;
   }
   if (preHash && !prePath) prePath = preHash;
   if (postHash && !postPath) postPath = postHash;
-  if (verified !== undefined && hashValid === undefined) hashValid = verified;
+
+  // The recorded verdict, resolved ONCE. The order is the contract, and it
+  // is a single expression because the findings modal and the device page
+  // used to each hold their own copy of it and come out with opposite
+  // answers for the same record (FE-001). A flag on the stored record is
+  // authoritative — that is what the server actually decided — then the
+  // caller's explicit prop. `undefined` survives to the renderer as a REAL
+  // third state, never as `false`.
+  const hashValid: RecordedVerdict = evidence
+    ? evidence.verified ?? evidence.hashValid ?? props.hashValid
+    : props.hashValid;
+
+  // The server writes `verifiedReason` precisely so a reader does not have to
+  // infer provenance from the shape of a signature string. Read it off the
+  // raw record when a caller passed one (the dashboard widget hands the
+  // record, not the derived props) and off the props otherwise.
+  const recordedReason: string | undefined = pick(evidence?.verifiedReason, props.verifiedReason);
 
   const hasEvidence = !!(prePath || postPath || preJson || postJson);
   const changed = preJson && postJson ? JSON.stringify(preJson) !== JSON.stringify(postJson) : prePath !== postPath;
@@ -112,6 +217,7 @@ export function EvidenceDiff(props: EvidenceDiffProps) {
           <div className="mt-3 mono text-xs text-text-muted border border-dashed border-[var(--border-default)] rounded p-3 text-center">
             This record carries no before/after hash pair, so there is nothing to compare here. The verdict above is what the server stored.
           </div>
+          <RecordedReason reason={recordedReason} />
         </div>
       );
     }
@@ -162,18 +268,13 @@ export function EvidenceDiff(props: EvidenceDiffProps) {
   // nobody has proved what it changed to.
   const unverifiedButMoved = verdict === "unknown" && versionChanged;
 
-  // Humanize the attestation signature (agents don't hold signing keys — the
-  // server signs evidence pairs with its Ed25519 command key).
+  // The attestation line. The whole label table used to live here and be
+  // thrown away: the rendered line was `sigStr ? shortHash(sigStr, 24) :
+  // sigLabel`, so the English only ever appeared when there was NO signature
+  // and every real row read "Attestation: <some hash>". See
+  // `attestationLabel` for the vocabulary and why the `ed25519:` row used to
+  // name the wrong signer.
   const sigStr = attestationSig ? String(attestationSig) : "";
-  const sigLabel = sigStr.startsWith("ed25519:")
-    ? "Signed by the server (Ed25519) — verifiable with the platform key"
-    : sigStr === "unsigned"
-      ? "No signature — hashes recorded only"
-      : sigStr.startsWith("stub_sig_")
-        ? "Legacy placeholder from an older build — hashes recorded, signature not cryptographic"
-        : sigStr
-          ? `Attestation: ${shortHash(sigStr, 24)}`
-          : "No attestation signature";
 
   // One skin for all three states so the badge, the banner and the hash
   // tiles can never drift apart. "unknown" is deliberately NEUTRAL: it is
@@ -203,9 +304,19 @@ export function EvidenceDiff(props: EvidenceDiffProps) {
         ) : verdict === "unknown" ? (
           <span><span className="font-semibold">No verification result recorded</span> — this diff shows what changed on {host ? <span className="mono">{String(host)}</span> : "the host"}, not that the fix was checked. Run the verify step before treating this finding as fixed.</span>
         ) : (
-          <span><span className="font-semibold">Not fixed yet</span> — {host ? <span className="mono">{String(host)}</span> : "this host"} still runs the vulnerable version.</span>
+          // "Not fixed" records that no device-signed proof was ACCEPTED. That
+          // is not a statement about what the host is running, and when the
+          // record carries the server's reason it is usually a statement about
+          // the platform's own bookkeeping. So the host claim is made only
+          // when the record supports it; otherwise the reason is shown in its
+          // place (below) rather than a conclusion nobody reached.
+          <span><span className="font-semibold">Not fixed yet</span> — {recordedReason
+            ? <>no device-signed proof of this result was accepted{host ? <> for <span className="mono">{String(host)}</span></> : null}.</>
+            : <>{host ? <span className="mono">{String(host)}</span> : "this host"} still runs the vulnerable version.</>}</span>
         )}
       </div>
+
+      <RecordedReason reason={recordedReason} />
 
       {/* What changed — human-readable facts */}
       <div className="mt-3">
@@ -252,7 +363,7 @@ export function EvidenceDiff(props: EvidenceDiffProps) {
         </div>
       </div>
       <Tooltip>
-        <Tooltip.Trigger><span className="mono text-[11px] text-text-muted mt-2 break-all block">Attestation: {sigStr ? shortHash(sigStr, 24) : sigLabel}</span></Tooltip.Trigger>
+        <Tooltip.Trigger><span className="mono text-[11px] text-text-muted mt-2 break-all block">Attestation: {attestationLabel(sigStr)}{sigStr ? <span className="text-text-muted"> {shortHash(sigStr, 24)}</span> : null}</span></Tooltip.Trigger>
         <Tooltip.Content>{attestationSig ? String(attestationSig) : "—"}</Tooltip.Content>
       </Tooltip>
 
