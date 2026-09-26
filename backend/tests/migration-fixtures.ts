@@ -15,10 +15,15 @@
  *      database rather than a hand-rolled table: the unique index is genuinely
  *      ABSENT because the migration that creates it has not run.
  *   2. Counting the things the repair claims to have preserved or collapsed.
- *   3. Creating and destroying a DISPOSABLE PostgreSQL database. It throws
- *      MIGRATION_BLOCKED rather than skipping when none is reachable: a
- *      silently skipped PostgreSQL assertion is how a whole wave of migrations
- *      ended up "green" without ever being executed.
+ *   3. Creating and destroying a DISPOSABLE PostgreSQL database, and SAYING SO
+ *      when there is none. Reachability is probed, not assumed; a test that
+ *      needs a real PostgreSQL stands down through `standDownPostgresTest`,
+ *      which records the stand-down, prints an unmissable banner naming the
+ *      test and the reason, and FAILS outright in any environment that declares
+ *      a PostgreSQL mandatory (CI, or VMR_REQUIRE_POSTGRES=1). A silently
+ *      skipped PostgreSQL assertion is how a whole wave of migrations ended up
+ *      "green" without ever being executed, so the third thing this module
+ *      exists to prevent is a silent one too.
  *
  * It NEVER opens backend/prisma/dev.db. Every path it hands out is a fresh file
  * under the OS temp directory, and it asserts that before creating anything.
@@ -405,21 +410,185 @@ export class MigrationBlockedError extends Error {
   }
 }
 
-export function configuredPostgresUrl(): string | null {
-  const value = process.env.VMR_MIGRATION_POSTGRES_URL;
-  return value && value.trim() !== "" ? value.trim() : null;
+/**
+ * The documented names for "a PostgreSQL I may create disposable databases on",
+ * in priority order. Both name a SERVER, never a database to keep: every test
+ * creates its own and drops it again.
+ *
+ *   VMR_TEST_POSTGRES_URL      test/CI-scoped. The `backend` job in
+ *                              .github/workflows/ci.yml sets it from the
+ *                              workflow's own `postgres` service.
+ *   VMR_MIGRATION_POSTGRES_URL the operator/CLI name the shipped provider gate
+ *                              already documents (`--postgres-url`). A developer
+ *                              with a local PostgreSQL sets either one and the
+ *                              native history really executes.
+ */
+export const POSTGRES_URL_ENV_VARS = ["VMR_TEST_POSTGRES_URL", "VMR_MIGRATION_POSTGRES_URL"] as const;
+
+/**
+ * The opt-in that turns a missing PostgreSQL from a recorded stand-down into a
+ * FAILURE. GitHub Actions sets `CI` on every runner, and `CI` counts, so the
+ * strict behaviour is the default everywhere it matters and no workflow file
+ * has to remember to ask for it.
+ */
+export const POSTGRES_REQUIRED_ENV = "VMR_REQUIRE_POSTGRES";
+
+function isTruthyFlag(value: string | undefined): boolean {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  return trimmed !== "" && !/^(0|false|no|off)$/i.test(trimmed);
+}
+
+/** True when this environment PROMISED a PostgreSQL, so a missing one is a failure. */
+export function postgresIsMandatory(env: NodeJS.ProcessEnv = process.env): boolean {
+  return isTruthyFlag(env[POSTGRES_REQUIRED_ENV]) || isTruthyFlag(env.CI);
+}
+
+export function configuredPostgresUrl(env: NodeJS.ProcessEnv = process.env): string | null {
+  for (const name of POSTGRES_URL_ENV_VARS) {
+    const value = env[name];
+    if (value && value.trim() !== "") return value.trim();
+  }
+  return null;
+}
+
+/** A password must never reach a console, a CI log, or a report. */
+export function redactPostgresUrl(url: string): string {
+  try {
+    const parsed = new URL(url);
+    if (parsed.password) parsed.password = "***";
+    return parsed.toString();
+  } catch {
+    return url.replace(/:\/\/[^@/]*@/, "://***@");
+  }
+}
+
+export interface PostgresAvailability {
+  /** True only after a real connection was opened and a real query came back. */
+  available: boolean;
+  /** True when no URL was configured at all - a different problem from "it is down". */
+  unconfigured: boolean;
+  /** The URL probed, password removed. */
+  redactedUrl: string | null;
+  /** Human-readable: what was reached, or precisely why nothing was. */
+  reason: string;
+}
+
+/**
+ * Open a real connection and ask it who it is. This is the only honest answer
+ * to "is there a PostgreSQL here": a URL that parses is not a database, and a
+ * listening port is not a usable one. Never throws.
+ */
+export async function probePostgresAvailability(url: string | null = configuredPostgresUrl()): Promise<PostgresAvailability> {
+  if (!url) {
+    return {
+      available: false,
+      unconfigured: true,
+      redactedUrl: null,
+      reason: `neither ${POSTGRES_URL_ENV_VARS.join(" nor ")} is set, so there is no PostgreSQL to execute the native migration history against`,
+    };
+  }
+  const redactedUrl = redactPostgresUrl(url);
+  let client: Client | null = null;
+  try {
+    client = await connect(url, 5_000);
+    const result = await client.query("SELECT current_user AS usr, current_database() AS db");
+    return {
+      available: true,
+      unconfigured: false,
+      redactedUrl,
+      reason: `reachable at ${redactedUrl} as ${String(result.rows[0]?.usr ?? "?")} on database ${String(result.rows[0]?.db ?? "?")}`,
+    };
+  } catch (error) {
+    return {
+      available: false,
+      unconfigured: false,
+      redactedUrl,
+      reason: `the PostgreSQL at ${redactedUrl} could not be used (${error instanceof Error ? error.message : String(error)})`,
+    };
+  } finally {
+    await client?.end().catch(() => undefined);
+  }
+}
+
+export interface PostgresLimitation {
+  /** The test that did not run, verbatim, so a reader can find it in the suite. */
+  test: string;
+  /** Why it did not run. */
+  reason: string;
+  /** The exact text written to stderr, so a test can assert it was really shown. */
+  announced: string;
+}
+
+const recordedLimitations: PostgresLimitation[] = [];
+
+/** Every stand-down recorded in this process, in the order they happened. */
+export function postgresLimitations(): readonly PostgresLimitation[] {
+  return recordedLimitations;
+}
+
+/**
+ * Stand a PostgreSQL-dependent test down - LOUDLY, or not at all.
+ *
+ * A skipped test is reported as a pass by most harnesses, and this campaign has
+ * already shipped eleven vacuous tests because of it. So a stand-down here is
+ * never silent: it is recorded (so a test can assert the absence was visible),
+ * printed to stderr in a block that cannot be mistaken for ordinary output
+ * (including the line `THIS IS NOT A PASS`), and - in any environment that
+ * declared a PostgreSQL mandatory - it THROWS instead, because a promised
+ * database that is not there is a broken environment, not a limitation.
+ *
+ * Returns the record so a caller can report on it; never returns on the
+ * mandatory path.
+ */
+export function standDownPostgresTest(
+  test: string,
+  reason: string,
+  { mandatory = postgresIsMandatory() }: { mandatory?: boolean } = {},
+): PostgresLimitation {
+  const announced = [
+    "",
+    "================================================================================",
+    " VMR PROVIDER GATE - THE POSTGRESQL HALF DID NOT RUN",
+    "================================================================================",
+    ` test   : ${test}`,
+    ` reason : ${reason}`,
+    "",
+    " THIS IS NOT A PASS. The provider gate exists to EXECUTE the native PostgreSQL",
+    " migration history against a real database. It did not, so the PostgreSQL half",
+    " of the gate is UNVERIFIED - not verified-and-fine.",
+    ` run it : set ${POSTGRES_URL_ENV_VARS[0]} to a reachable PostgreSQL server URL`,
+    "          (CI does this from the `postgres` service of the `backend` job).",
+    `          To hold a local run to the same standard, set ${POSTGRES_REQUIRED_ENV}=1:`,
+    "          a missing PostgreSQL then FAILS these tests instead of standing them down.",
+    "================================================================================",
+    "",
+  ].join("\n");
+  const limitation: PostgresLimitation = { test, reason, announced };
+  recordedLimitations.push(limitation);
+  // stderr, not console: this must reach the terminal and a CI log even when a
+  // reporter swallows or regroups console output.
+  process.stderr.write(`${announced}\n`);
+  if (mandatory) {
+    throw new MigrationBlockedError(
+      `${test} could not run, and this environment declares a PostgreSQL MANDATORY (${POSTGRES_REQUIRED_ENV} or CI): ${reason}. ` +
+        `Standing it down would report coverage that does not exist, so it failed instead`,
+    );
+  }
+  return limitation;
 }
 
 /**
  * The server URL to CREATE a disposable database on. Defaults to the configured
- * VMR_MIGRATION_POSTGRES_URL (which may itself point at an already-disposable
- * database; the created child is the one the gate uses).
+ * VMR_TEST_POSTGRES_URL / VMR_MIGRATION_POSTGRES_URL (either of which may itself
+ * point at an already-disposable database; the created child is the one the
+ * gate uses).
  */
 export function disposablePostgresServerUrl(): string {
   const configured = configuredPostgresUrl();
   if (!configured) {
     throw new MigrationBlockedError(
-      "VMR_MIGRATION_POSTGRES_URL is not set, so the native PostgreSQL history was never executed against a live PostgreSQL",
+      `${POSTGRES_URL_ENV_VARS.join(" and ")} are both unset, so the native PostgreSQL history was never executed against a live PostgreSQL`,
     );
   }
   return configured;
@@ -427,8 +596,8 @@ export function disposablePostgresServerUrl(): string {
 
 const disposableDatabases: string[] = [];
 
-async function connect(url: string): Promise<Client> {
-  const client = new Client({ connectionString: url, connectionTimeoutMillis: 10_000 });
+async function connect(url: string, connectionTimeoutMillis = 10_000): Promise<Client> {
+  const client = new Client({ connectionString: url, connectionTimeoutMillis });
   await client.connect();
   return client;
 }
@@ -442,8 +611,12 @@ function isUnreachable(error: unknown): boolean {
 
 /**
  * Create a real, empty, disposable PostgreSQL database and return its URL.
- * THROWS MigrationBlockedError when no PostgreSQL can be reached - it never
- * returns null and never silently skips.
+ *
+ * This is the LOW-LEVEL seam: it never returns null and never quietly carries
+ * on without a database - it throws. Whether a test that needs one is allowed
+ * to stand down at all is decided one layer up, by `probePostgresAvailability`
+ * and `standDownPostgresTest`, so the decision is recorded and announced
+ * rather than hidden inside a throw.
  */
 export async function disposablePostgresUrl(label = "vmr_t16"): Promise<string> {
   const serverUrl = disposablePostgresServerUrl();
