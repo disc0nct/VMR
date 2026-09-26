@@ -30,6 +30,7 @@ import https from 'node:https';
 import fs from 'node:fs';
 import jwt from 'jsonwebtoken';
 import { getCspConfig } from './lib/csp.js';
+import { csrfOriginVerdict } from './lib/csrf.js';
 import { isRevoked, fingerprintsEqual } from './lib/pki.js';
 import { mtlsCaPath, mtlsServerOptions, isClientCertRevokedAsync, mtlsEnforceDeniesDevice } from './lib/mtls.js';
 import { configuredPublicUrl } from './lib/net.js';
@@ -91,6 +92,13 @@ const rawCors = process.env.CORS_ORIGIN?.split(',').map(s => s.trim().replace(/\
 const corsOriginList = [...new Set([...(rawCors ?? []), ...LOOPBACK_ORIGINS])];
 const corsOptions: any = {
   origin: (origin: string | undefined, cb: (err: Error | null, allow?: boolean) => void) => {
+    // No Origin header: this is a non-browser client (the Go agent, vmrctl,
+    // curl) or a same-origin navigation. `cors` emits NO Allow-Origin header in
+    // this case, so a browser cannot read the response cross-origin - which is
+    // why FE-032's fix here is to say so explicitly rather than to guess. Note
+    // this ALLOWS the request through: blocking it would break every agent.
+    // The cross-site-write defence for cookie sessions is csrfOriginVerdict
+    // below, which only fires when a session COOKIE is the credential.
     if (!origin) return cb(null, true);
     if (corsOriginList.includes(origin)) return cb(null, true);
     // Honest 403 with code instead of a generic 500 from the error funnel.
@@ -99,6 +107,14 @@ const corsOptions: any = {
   credentials: true,
 };
 app.use(cors(corsOptions));
+// FE-032: defence in depth for cookie-authenticated writes. The session cookie
+// is SameSite=Lax, so a browser will not attach it cross-site — this catches
+// the cases SameSite does not, and never touches Bearer/cert clients.
+app.use((req: any, res, next) => {
+  const verdict = csrfOriginVerdict({ method: req.method, headers: req.headers, allowedOrigins: corsOriginList });
+  if (!verdict.blocked) return next();
+  return res.status(403).json({ error: verdict.message, code: verdict.code });
+});
 // Body limits (per-route): 1mb is a generous default for every console/API JSON
 // route; the agent inventory POST needs 25mb because a real trivy scan on Win10
 // is ~23MB of JSON. The override must be matched BEFORE the global parser —

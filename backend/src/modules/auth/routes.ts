@@ -229,15 +229,32 @@ authRouter.post('/logout', async (req, res) => {
   res.json({ ok: true });
 });
 
-// Shared login/logout cookie attributes: Secure follows the actual transport
-// (x-forwarded-proto behind TLS terminators, req.secure direct).
-// Cross-site fix: on localhost (HTTP), browsers treat it as "secure context"
-// and allow SameSite=None cookies. For production HTTPS, SameSite=Lax is fine.
-function sessionCookieOptions(req: any) {
-  const isLocalhost = String(req.headers?.host || '').startsWith('localhost:') || String(req.headers?.host || '').startsWith('127.0.0.1:') || String(req.headers?.host || '').startsWith('[::1]:');
-  const secure = isLocalhost || (req as any).secure === true || String(req.headers?.['x-forwarded-proto'] || '').split(',')[0].trim() === 'https';
-  const sameSite = isLocalhost ? 'none' as const : 'lax' as const;
-  return { httpOnly: true, sameSite, secure, maxAge: 8 * 3600 * 1000, path: '/' };
+/**
+ * Shared login/logout cookie attributes.
+ *
+ * FE-032: this used to SPECIAL-CASE localhost and hand out
+ * `SameSite=None; Secure` there, on the theory that "browsers treat localhost
+ * as a secure context and allow SameSite=None cookies". That is exactly the
+ * CSRF hole: `SameSite=None` is the only value that ATTACHES the cookie to a
+ * cross-site request, so the default (non-production) launcher - the one every
+ * developer runs, and the one a real deployment is copied from - would carry
+ * the session cookie on a cross-site simple POST from any page the developer
+ * visited, and every write route in this app is cookie-authenticated.
+ *
+ * There is no reason for it. The console (:3000) and the API (:3001) are both
+ * on `localhost`, and SameSite is computed on the registrable domain, NOT the
+ * port - so `Lax` sends the cookie for the console's own XHR exactly as it
+ * always has. The dev launcher is plain HTTP, so `Secure` is also wrong there:
+ * it is set only when the transport is genuinely https.
+ *
+ * Exported for the test that locks this contract.
+ */
+export function sessionCookieOptions(req: any) {
+  const forwardedProto = String(req.headers?.['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  const secure = (req as any).secure === true || forwardedProto === 'https';
+  // Lax everywhere: the console is same-site (same host, different port), so
+  // the session still travels on every XHR/fetch it makes.
+  return { httpOnly: true, sameSite: 'lax' as const, secure, maxAge: 8 * 3600 * 1000, path: '/' };
 }
 
 // --- MFA setup: returns secret + otpauth URL; must then be confirmed with a valid code ---
