@@ -19,13 +19,19 @@ import fs from "node:fs";
 import path from "node:path";
 
 /**
- * Counted 2026-09-26 by this detector across backend/src and backend/tests. An
- * earlier ad-hoc scan said 373; the difference is the `return;` variant and
- * lines carrying a trailing comment, which the line-by-line union catches. The
- * detector's own number is the baseline, because a baseline that disagrees with
- * the thing enforcing it is worse than no baseline.
+ * Counted by this detector across backend/src and backend/tests.
+ *
+ * 376 at introduction. 372 now: the two package-mirror suites were migrated to
+ * requireDb() and the mirror-seam rewrite removed the rest. An ad-hoc scan said
+ * 373 at introduction, missing the `return;` variant and lines carrying a
+ * trailing comment - the detector's own number is the baseline, because a
+ * baseline that disagrees with the thing enforcing it is worse than none.
+ *
+ * This ratchet has already earned its place: it fired at 377 on the first merge
+ * after it landed, catching a silent-skip guard that a lane had left behind in a
+ * test file it was rewriting. Nothing else in the suite would have noticed.
  */
-const BASELINE = 376;
+const BASELINE = 372;
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 

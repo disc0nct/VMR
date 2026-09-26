@@ -1,5 +1,8 @@
 import { rmSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { provisionIsolatedTestDb } from './provision-isolated-db.mjs';
+import { snapshotAgentDist, diffAgentDist, describeSnapshot } from './agent-dist-guard.mjs';
 
 // Isolated test DB — the vitest suite must never write to the live dev.db.
 // (Live E2E 2026-09-09: suite fixtures CVE-2099-* polluted fleet aggregates.)
@@ -29,6 +32,10 @@ import { provisionIsolatedTestDb } from './provision-isolated-db.mjs';
 // DATABASE_URL to every worker; dotenv (main.ts -> dotenv/config) does NOT
 // override pre-set env vars, so this wins over backend/.env.
 
+// The repo root, for the agent/dist guard below.
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+let agentDistBefore = null;
+
 export default async function setupIsolatedTestDb() {
   const result = await provisionIsolatedTestDb({
     mode: process.env.CI ? 'ci' : 'local',
@@ -50,11 +57,34 @@ export default async function setupIsolatedTestDb() {
     process.on('exit', () => { try { rmSync(mirror, { recursive: true, force: true }); } catch { /* temp will do */ } });
   }
 
+  // Snapshot the operator-owned agent/dist BEFORE any worker runs. The suite
+  // must not write into it: four test files used to stage fixtures there, which
+  // is both a mutation of a tree that cannot be regenerated from a clean checkout
+  // and cross-test interference. lib/agent-mirror.ts gives the suite a seam;
+  // this is what notices when that seam stops being used.
+  agentDistBefore = snapshotAgentDist(repoRoot);
+
   const devNote = result.liveDevDbHash
     ? `live dev.db untouched (${result.liveDevDbHash.slice(0, 12)}…)`
     : 'no dev.db in this checkout';
   console.log(
     `[isolated-db] ${result.databaseName} provisioned — rows: ${result.requiredRows.join(', ')}; ` +
-    `${result.msuHashes.length} MSU fixture(s) hash-verified; ${devNote}`,
+    `${result.msuHashes.length} MSU fixture(s) hash-verified; ${devNote}; ` +
+    `agent/dist ${describeSnapshot(agentDistBefore)}`,
   );
+}
+
+/**
+ * Compare agent/dist after the run and fail it if a test wrote there.
+ *
+ * Throwing here is the point. A guard that only logs would be a comment, and a
+ * comment is what the four original test files had - an in-code note saying the
+ * directories "are wired to DIST_DIR with no seam" - which is exactly how the
+ * hole survived.
+ */
+export async function teardown() {
+  if (!agentDistBefore) return;
+  const diff = diffAgentDist(agentDistBefore, snapshotAgentDist(repoRoot));
+  if (diff) throw new Error(diff);
+  console.log('[isolated-db] agent/dist unchanged by the suite');
 }

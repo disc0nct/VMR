@@ -6,7 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { app } from '../../main.js';
-import { prisma, isDbAvailable } from '../../lib/prisma.js';
+import { prisma } from '../../lib/prisma.js';
+import { requireDb } from '../../../tests/require-db.js';
 import { AGENT_MIRROR_TEST_ROOT_ENV, packagesDir } from '../../lib/agent-mirror.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
@@ -56,7 +57,7 @@ async function cleanupTasks(ids: string[], deviceId?: string) {
 // legacy manager path (params untouched).
 describe('pkg_update mirrored-package stamping', () => {
   it('stamps msiUrl + msiSha256 for a staged app', { timeout: 60000 }, async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('package-mirror');
     fs.mkdirSync(packagesDir(), { recursive: true });
     const realMeta = fs.existsSync(metaPath()) ? fs.readFileSync(metaPath(), 'utf8') : null;
     const bytes = 'R8-MIRROR-MSI';
@@ -82,7 +83,7 @@ describe('pkg_update mirrored-package stamping', () => {
   });
 
   it('leaves params untouched for unmirrored packages (legacy path)', { timeout: 60000 }, async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('package-mirror');
     const deviceId = await ensureDevice('nostamp');
     const ids: string[] = [];
     try {

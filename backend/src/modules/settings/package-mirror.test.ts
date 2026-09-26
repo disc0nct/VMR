@@ -5,7 +5,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { app } from '../../main.js';
-import { prisma, isDbAvailable } from '../../lib/prisma.js';
+import { prisma } from '../../lib/prisma.js';
+import { requireDb } from '../../../tests/require-db.js';
 import { AGENT_MIRROR_TEST_ROOT_ENV, packagesDir } from '../../lib/agent-mirror.js';
 
 // Staging goes into a PER-RUN MIRROR through the one seam
@@ -36,7 +37,7 @@ function bearer(role: string) {
 // OFF = pass-through cache (fetch upstream, stream, delete).
 describe('settings package-mirror retention toggle', () => {
   it('GET defaults the toggle to true when unset', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('package-mirror');
     try { await prisma.platformSetting.delete({ where: { key: 'package_mirror_retain_server' } }); } catch {}
     const res = await request(app).get('/api/v1/settings/').set('Authorization', bearer('SuperAdmin'));
     expect(res.status).toBe(200);
@@ -44,7 +45,7 @@ describe('settings package-mirror retention toggle', () => {
   });
 
   it('SuperAdmin can flip the toggle both ways (audited, exact key)', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('package-mirror');
     for (const value of ['false', 'true']) {
       const res = await request(app).put('/api/v1/settings/').set('Authorization', bearer('SuperAdmin')).send({ key: 'package_mirror_retain_server', value });
       expect(res.status).toBe(200);
@@ -88,7 +89,7 @@ describe('settings on-demand package staging (POST /settings/packages/stage)', (
   });
 
   it('stages an installer, lists it in the manifest, serves it, then cleans up', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('package-mirror');
     fs.mkdirSync(packagesDir(), { recursive: true });
     const realMeta = fs.existsSync(metaPath()) ? fs.readFileSync(metaPath(), 'utf8') : null;
     try {
