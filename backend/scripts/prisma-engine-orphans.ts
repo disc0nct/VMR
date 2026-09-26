@@ -116,7 +116,30 @@ function liveEnginesPresent(dir: string): boolean {
  * Refuses (returning with `refused` set and removing nothing) when the directory
  * holds no live engine, so a broken checkout is never "cleaned up".
  */
-export function sweepEngineTempsIn(dir: string, options: { probeOnly?: boolean } = {}): OrphanSweepResult {
+export interface SweepOptions {
+  /** Report what would happen without removing anything. */
+  probeOnly?: boolean;
+  /**
+   * The removal step, injectable so the "a removal failed" PATH is provable on
+   * every platform.
+   *
+   * This is a seam, not a mock of the behaviour under test. What needs proving
+   * here is the module's RESPONSE to a failed removal - retained and reported,
+   * never thrown, because making a cleanup fatal turns garbage into a red gate
+   * and a red gate is where a green run starts hiding real failures. That the
+   * filesystem can fail a delete is not in doubt and is not what is under test.
+   *
+   * It could not be triggered for real on Windows: a read-only file still
+   * deletes, and a file held without FILE_SHARE_DELETE needs a separate process
+   * holding it open for the duration of the assertion, which is a flake waiting
+   * to happen. On Linux a read-only *directory* blocks the unlink of its
+   * children, so the seam is what makes the property portable rather than
+   * platform-dependent.
+   */
+  remove?: (path: string) => void;
+}
+
+export function sweepEngineTempsIn(dir: string, options: SweepOptions = {}): OrphanSweepResult {
   const result: OrphanSweepResult = { removed: [], retained: [], missingDirs: [], refused: null };
 
   let entries: import("node:fs").Dirent[];
@@ -138,15 +161,23 @@ export function sweepEngineTempsIn(dir: string, options: { probeOnly?: boolean }
   if (options.probeOnly) return result;
 
   for (const entry of entries) {
-    if (!entry.isFile()) continue; // never a symlink (isFile() is false for one)
     if (!isEngineTempName(entry.name)) continue;
     const full = join(dir, entry.name);
-    // Re-stat as a FILE, not a symlink. lstat does not traverse links, so a
-    // link planted under an eligible name is rejected here rather than deleted
-    // through to whatever it points at.
+    // An entry that MATCHED the temp convention but is not a plain file is
+    // REPORTED, not silently skipped. `Dirent.isFile()` is derived from the
+    // dirent type and never follows a link, so a symlink planted under an
+    // eligible name lands here rather than being unlinked through to its
+    // target, and `lstatSync` confirms it against the real object. Swallowing it
+    // would leave a file we declined to remove with no trace, which is the
+    // invisibility class this repo keeps having to fix - a `catch{}` that ate a
+    // missing sort key, a swallowed audit append, a `catch{}` that let a
+    // zero-row page hide behind a worker reporting success.
+    if (!entry.isFile() || !lstatSync(full).isFile()) {
+      result.retained.push(full);
+      continue;
+    }
     try {
-      if (!lstatSync(full).isFile()) continue;
-      unlinkSync(full);
+      (options.remove ?? unlinkSync)(full);
       result.removed.push(full);
     } catch {
       // Held by a live process, or a race. Retained, never thrown: making a

@@ -33,6 +33,25 @@ const LIVE = "query_engine-windows.dll.node";
 
 let root: string;
 
+/**
+ * Can this process create a FILE symlink? Probed once, at module load, and used
+ * with `it.skipIf` so the symlink test is either genuinely proven or explicitly
+ * reported as skipped - never silently green on a box that cannot run it.
+ */
+const canSymlink: boolean = (() => {
+  const probe = fs.mkdtempSync(path.join(os.tmpdir(), "vmr-symprobe-"));
+  try {
+    const target = path.join(probe, "t");
+    fs.writeFileSync(target, "t");
+    fs.symlinkSync(target, path.join(probe, "l"), "file");
+    return true;
+  } catch {
+    return false;
+  } finally {
+    fs.rmSync(probe, { recursive: true, force: true });
+  }
+})();
+
 function clientDir(which: "prisma" | "prisma-pkg" = "prisma"): string {
   const rel = which === "prisma" ? "node_modules/.prisma/client" : "node_modules/@prisma/client";
   const dir = path.join(root, ...rel.split("/"));
@@ -155,40 +174,99 @@ describe("sweeping a real generated-client directory", () => {
     expect(fs.existsSync(path.join(dir, LIVE))).toBe(true);
   });
 
-  it("does not follow a symlink planted under an eligible name", () => {
-    const dir = clientDir();
-    fs.writeFileSync(path.join(dir, LIVE), "engine");
-    // The thing a traversal bug would delete.
-    const precious = path.join(root, "precious.txt");
-    fs.writeFileSync(precious, "do not delete");
-    const link = path.join(dir, "query_engine-windows.dll.node.tmp999");
-    let linked = true;
-    try {
-      fs.symlinkSync(precious, link, "file");
-    } catch {
-      linked = false; // no symlink privilege on this box
-    }
-    if (!linked) return; // nothing to prove here; the isFile() guard is asserted above
-
-    const r = sweepEngineTempsIn(dir);
-
-    expect(r.removed).toEqual([]); // a link is not isFile()
-    expect(fs.existsSync(link)).toBe(true);
-    expect(fs.existsSync(precious)).toBe(true);
-    expect(fs.readFileSync(precious, "utf8")).toBe("do not delete");
-  });
-
-  it("does not descend into a subdirectory named like an orphan", () => {
+  it("REPORTS an eligible non-file instead of silently skipping it", () => {
+    // A DIRECTORY carrying an eligible temp name is the privilege-free,
+    // deterministic instance of "matched by name, deliberately not removed".
+    // It matters that this lands in `retained` and not a silent `continue`: a
+    // file we declined to remove, with no trace, is how a sweep becomes
+    // decorative. A symlink is the same branch (next test), but on a
+    // non-Administrator Windows box one cannot be created at all - which is
+    // exactly how the first version of that test became a vacuous pass.
     const dir = clientDir();
     fs.writeFileSync(path.join(dir, LIVE), "engine");
     const sub = path.join(dir, "query_engine-windows.dll.node.tmp123");
     fs.mkdirSync(sub);
     fs.writeFileSync(path.join(sub, "keep.txt"), "keep");
+    const real = plantOrphan(dir, 12);
 
     const r = sweepEngineTempsIn(dir);
 
-    expect(r.removed).toEqual([]);
-    expect(fs.existsSync(path.join(sub, "keep.txt"))).toBe(true);
+    expect(r.removed).toEqual([real]); // the genuine orphan still went
+    expect(r.retained).toEqual([sub]); // and the impostor is REPORTED
+    // Nothing inside it was touched.
+    expect(fs.readFileSync(path.join(sub, "keep.txt"), "utf8")).toBe("keep");
+  });
+
+  it("RETAINS a file it could not remove, and does not throw", () => {
+    // The removal step is injected so this path is provable everywhere. What is
+    // under test is the module's RESPONSE to a failed delete - retained and
+    // reported - not whether a filesystem can fail one. See `SweepOptions.remove`.
+    const dir = clientDir();
+    fs.writeFileSync(path.join(dir, LIVE), "engine");
+    const stuck = plantOrphan(dir, 13);
+    const fine = plantOrphan(dir, 14);
+
+    const r = sweepEngineTempsIn(dir, {
+      remove: (p) => {
+        if (p === stuck) {
+          const e: NodeJS.ErrnoException = new Error("EPERM: resource busy or locked");
+          e.code = "EPERM";
+          throw e;
+        }
+        fs.unlinkSync(p);
+      },
+    });
+
+    // Retained, not thrown, and the OTHER orphan still went: one held file must
+    // not stop the sweep or take the rest of the cleanup down with it.
+    expect(r.retained).toEqual([stuck]);
+    expect(r.removed).toEqual([fine]);
+    expect(fs.existsSync(stuck)).toBe(true);
+    expect(fs.existsSync(fine)).toBe(false);
+  });
+
+  it("keeps going after a failure instead of abandoning the directory", () => {
+    const dir = clientDir();
+    fs.writeFileSync(path.join(dir, LIVE), "engine");
+    const a = plantOrphan(dir, 15);
+    const b = plantOrphan(dir, 16);
+    const c = plantOrphan(dir, 17);
+    const seen: string[] = [];
+
+    const r = sweepEngineTempsIn(dir, {
+      remove: (p) => {
+        seen.push(p);
+        if (p === a) throw new Error("boom");
+        fs.unlinkSync(p);
+      },
+    });
+
+    // All three were ATTEMPTED, in order, despite the first one failing.
+    expect(seen).toEqual([a, b, c]);
+    expect(r.removed.sort()).toEqual([b, c].sort());
+    expect(r.retained).toEqual([a]);
+  });
+
+  // A file symlink needs Administrator on Windows, so this CANNOT be proven on
+  // an ordinary dev box. It is therefore explicitly SKIPPED rather than written
+  // to pass either way: the first version of this test did `if (!linked) return`,
+  // which stays green forever on exactly the machines where the guard is
+  // untested. The mutation check is what surfaced it - replacing `isFile()`
+  // with `isDirectory()` left all 16 tests green.
+  it.skipIf(!canSymlink)("does not follow a symlink planted under an eligible name", () => {
+    const dir = clientDir();
+    fs.writeFileSync(path.join(dir, LIVE), "engine");
+    const precious = path.join(root, "precious.txt");
+    fs.writeFileSync(precious, "do not delete");
+    const link = path.join(dir, "query_engine-windows.dll.node.tmp999");
+    fs.symlinkSync(precious, link, "file");
+
+    const r = sweepEngineTempsIn(dir);
+
+    expect(r.removed).toEqual([]); // a link is not isFile()
+    expect(r.retained).toEqual([link]); // reported, not removed, not swallowed
+    expect(fs.existsSync(link)).toBe(true);
+    expect(fs.readFileSync(precious, "utf8")).toBe("do not delete");
   });
 });
 
