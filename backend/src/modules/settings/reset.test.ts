@@ -1,11 +1,18 @@
-import { describe, it, expect, afterAll } from 'vitest';
-import fs from 'node:fs';
+import { describe, it, expect, afterAll, beforeAll } from 'vitest';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import { app } from '../../main.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
+import {
+  createDestructiveRegistry,
+  resolveDestructiveTarget,
+  restoreDestructiveDatabase,
+  snapshotDestructiveDatabase,
+  unexecutedDestructiveTests,
+  type DestructiveSnapshot,
+  type DestructiveTarget,
+} from '../../../tests/destructive-db.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 
@@ -17,48 +24,76 @@ function bearer(role: string) {
 const rand = () => Math.random().toString(36).slice(2, 8);
 const isSqlite = () => (process.env.DATABASE_URL || '').startsWith('file:');
 
-// R6-5: DESTRUCTIVE wipe gating. vitest workers get DATABASE_URL=file:./test.db
-// (global-setup copies dev.db per run; each test FILE is its own process), so
-// running the reset there can never touch the real dev DB. We still snapshot
-// test.db before the wipe and restore it in afterAll (after disconnect) so the
-// later files see the copied fleet. VMR_TEST_DESTRUCTIVE=1 against any other
-// DB stays an explicit operator-driven live proof with no restore.
-const dbUrl = String(process.env.DATABASE_URL || '');
-const isolatedTestDb = /(^|[\\/])test\.db(\?.*)?$/.test(dbUrl);
-const destructive = process.env.VMR_TEST_DESTRUCTIVE === '1' || isolatedTestDb;
-const itDestructive = destructive ? it : it.skip;
-// T2: anchor to THIS file's location — vitest cwd is the repo root, not
-// backend/, so a cwd-relative 'prisma' silently no-ops the snapshot while
-// the destructive wipe still executes (wiping test.db for every later file).
-// backend/src/modules/settings -> 3x up = backend/ -> prisma/.
-const PRISMA_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..', 'prisma');
-let snapDir: string | null = null;
-function snapshotTestDb() {
-  if (!isolatedTestDb || !fs.existsSync(path.join(PRISMA_DIR, 'test.db'))) return;
-  snapDir = path.join(PRISMA_DIR, 'test.db.r6snap');
-  fs.rmSync(snapDir, { recursive: true, force: true });
-  fs.mkdirSync(snapDir, { recursive: true });
-  for (const f of ['test.db', 'test.db-wal', 'test.db-shm']) {
-    if (fs.existsSync(path.join(PRISMA_DIR, f))) fs.copyFileSync(path.join(PRISMA_DIR, f), path.join(snapDir, f));
-  }
+// R6-5: DESTRUCTIVE wipe gating — and the skip that silently ate it.
+//
+// This file used to decide, from the SPELLING of the database, whether its
+// wipe was allowed:
+//
+//     const isolatedTestDb = /(^|[\\/])test\.db(\?.*)?$/.test(dbUrl);
+//     const itDestructive = destructive ? it : it.skip;
+//     if (!isolatedTestDb || !fs.existsSync(path.join(PRISMA_DIR, 'test.db'))) return;
+//
+// AGENTS.md tells every parallel lane to run
+// `VMR_TEST_DB=test-<lane>.db npx vitest run --fileParallelism false`, and
+// backend/vitest.config.js publishes `file:./<that name>` to every worker. On a
+// lane, `prisma/test.db` does not exist, the gate was false, `itDestructive`
+// became `it.skip`, and the destructive test disappeared from the run while the
+// suite still reported green. A green run that proves nothing is worse than a
+// red one.
+//
+// So the target is no longer recognised by name, and there is no skip:
+//
+//   * `resolveDestructiveTarget()` derives the answer from
+//     tests/provision-isolated-db.mjs — the module that created the file and
+//     published the URL — so a lane name, the default name and a disposable
+//     root are all accepted and nothing here restates the filename;
+//   * it REFUSES (throws) on anything else, including a `dev.db` URL, so an
+//     unrecognised target fails this file instead of quietly dropping a wipe;
+//   * `snapshotDestructiveDatabase()` / `restoreDestructiveDatabase()` then
+//     snapshot and roll back exactly the file the gate resolved, sidecars
+//     included. Enabling the wipe without the repointed rollback is the
+//     half-fix that would leave a wiped lane database behind for every later
+//     file, so both halves live in one module and the snapshot is mandatory;
+//   * `itDestructive` below RECORDS every destructive test that executes, and
+//     the last test in the file fails if any declared destructive test did not
+//     run. A re-introduced skip is then a failing suite, not a quiet one.
+let destructiveTarget: DestructiveTarget | null = null;
+let destructiveSnapshot: DestructiveSnapshot | null = null;
+const destructiveTests = createDestructiveRegistry();
+
+/**
+ * Register a destructive test. Records the name as DECLARED and, when the body
+ * actually runs, as EXECUTED. The count test at the bottom of this file turns
+ * the difference into a failure — the point is that a skip is now visible.
+ */
+function itDestructive(name: string, body: () => Promise<void>, timeout?: number) {
+  destructiveTests.declared.push(name);
+  it(
+    name,
+    async () => {
+      destructiveTests.executed.push(name);
+      // The gate has already authorised this database in beforeAll, so a throw
+      // here is a real failure, not a "could not run" — and the count test
+      // catches it too.
+      console.log(`[reset] destructive gate OPEN — target ${destructiveTarget!.databasePath} (isolated per-run database)`);
+      destructiveSnapshot = snapshotDestructiveDatabase(destructiveTarget!);
+      return body();
+    },
+    timeout,
+  );
 }
-function restoreTestDb() {
-  if (!snapDir || !fs.existsSync(snapDir)) return;
-  // QA F5.1: Windows can briefly hold file handles past $disconnect (engine
-  // shutdown races). Retry the whole restore instead of cascading a wiped
-  // test.db into every later file.
-  const attempt = () => {
-    for (const f of ['test.db-wal', 'test.db-shm']) { try { if (fs.existsSync(path.join(PRISMA_DIR, f)) && !fs.existsSync(path.join(snapDir!, f))) fs.rmSync(path.join(PRISMA_DIR, f), { force: true }); } catch {} }
-    for (const f of fs.readdirSync(snapDir!)) fs.copyFileSync(path.join(snapDir!, f), path.join(PRISMA_DIR, f));
-  };
-  let lastErr: unknown = null;
-  for (let i = 0; i < 6; i++) {
-    try { attempt(); lastErr = null; break; } catch (e) { lastErr = e; const t = Date.now(); while (Date.now() - t < 200) { /* spin */ } }
+
+// Resolve once, in a hook rather than at module scope, so a refusal is
+// reported as a failing suite with a readable message instead of an
+// unhandled collection error. beforeAll is ordered ahead of this file's tests,
+// so nothing destructive runs before the target is authorised.
+beforeAll(() => {
+  destructiveTarget = resolveDestructiveTarget();
+  const { livePath } = destructiveTarget;
+  if (destructiveTarget.databasePath === livePath) {
+    throw new Error(`unreachable: destructive gate resolved to the live database ${livePath}`);
   }
-  if (lastErr) throw lastErr;
-  fs.rmSync(snapDir, { recursive: true, force: true });
-  snapDir = null;
-}
+});
 
 describe('settings danger-zone auth', () => {
   it('PUT/POST without token → 401', async () => {
@@ -91,9 +126,10 @@ describe('settings fleet reset', () => {
     expect(res.body.remediations).toBe(res.body.tasks);
   });
 
-  // DESTRUCTIVE: see gate + snapshot/restore helpers at module top (R6-5).
+  // DESTRUCTIVE: registered through itDestructive, so the snapshot is taken
+  // before the body runs and the executed count is recorded. See the gate block
+  // at module top and tests/destructive-db.ts.
   itDestructive('SuperAdmin reset wipes canary fleet data but preserves users, policies and audit chain', async () => {
-    snapshotTestDb();
     const dbOk = await isDbAvailable();
     const tag = rand();
     let deviceId: string | null = null;
@@ -211,10 +247,43 @@ describe('settings fleet reset', () => {
   }, 20000);
 });
 
+describe('settings destructive-run bookkeeping', () => {
+  // The regression this file exists to prevent, turned into a test. A skip is
+  // not a passing outcome for a destructive suite, so the count of destructive
+  // tests that ACTUALLY EXECUTED is asserted, not just the count that were
+  // collected. Re-introducing `it.skip` in itDestructive, or routing the
+  // destructive test around the registry, fails here.
+  it('every destructive test in this file actually executed', () => {
+    expect(
+      destructiveTests.declared.length,
+      'no destructive test is registered in reset.test.ts — the registry is the thing that ' +
+        'catches a vanished wipe, so an empty registry is a broken guard, not a clean file',
+    ).toBeGreaterThan(0);
+    expect(unexecutedDestructiveTests(destructiveTests)).toEqual([]);
+  });
+
+  it('ran against the isolated per-run database, not a file named test.db', () => {
+    // The recognition is derived, so assert the DERIVED facts rather than the
+    // spelling: the target is the file the provisioner published for this run's
+    // VMR_TEST_DB, and it is not the live database.
+    expect(destructiveTarget).not.toBeNull();
+    expect(destructiveTarget!.databaseName).toBe(process.env.VMR_TEST_DB || 'test.db');
+    expect(destructiveTarget!.databasePath).toBe(
+      path.join(destructiveTarget!.root, destructiveTarget!.databaseName),
+    );
+    expect(destructiveTarget!.databasePath).not.toBe(destructiveTarget!.livePath);
+    expect(destructiveTarget!.observedUrl).toBe(destructiveTarget!.expectedUrl);
+  });
+});
+
 afterAll(async () => {
-  // R6-5: drop the worker's connection first (Windows file locks), then roll
-  // the isolated test.db back so the NEXT test file's fresh process sees the
-  // copied fleet again.
+  // R6-5: drop the worker's connection first (Windows holds SQLite handles for
+  // a moment past $disconnect), THEN roll the resolved per-run database back so
+  // the NEXT test file's fresh process sees the seeded fleet again. The
+  // restore verifies the bytes it put back and throws if it did not, so a
+  // no-op rollback cannot pass as a rollback.
   try { await prisma.$disconnect(); } catch {}
-  restoreTestDb();
+  // A throw here is a FAILED ROLLBACK — a wiped lane database for every file
+  // after this one — so it is deliberately not swallowed.
+  if (destructiveTarget) restoreDestructiveDatabase(destructiveTarget, destructiveSnapshot);
 });
