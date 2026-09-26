@@ -2430,38 +2430,138 @@ const createDeviceSchema = z.object({
   criticality: z.number().min(1).max(4).optional(),
   group: z.string().optional(),
   ipAddress: z.string().optional(),
+  // P1 Task 6: an explicit target tenant is an AUTHORIZED SUPERADMIN decision
+  // only. It is read from the body (not a query/header) so the create request
+  // states the identity it is creating the device in, and a non-platform caller
+  // naming another tenant is refused rather than silently overridden.
+  tenantId: z.string().min(1).max(128).optional(),
 });
+
+/**
+ * The one target-tenant decision for POST /devices (P1 Task 6).
+ *
+ * Returns either the tenant id the new device must carry, or a refusal to
+ * answer. The rule is deliberately narrow:
+ *
+ *  - An unresolvable caller scope is UNRESOLVED, and unresolved never means
+ *    "put it in the default tenant". Before this, the route hardcoded
+ *    `findFirst({name:'default'})` with a `'t_default'` fallback, so a tenant-B
+ *    operator creating a host produced a device row invisible to B and visible
+ *    to default-tenant operators.
+ *  - Naming a target tenant requires an explicit PLATFORM scope (SuperAdmin via
+ *    allowPlatform), never merely "not unresolved" - a TenantAdmin must not be
+ *    able to place a host in another tenant by putting an id in the body.
+ *  - The named tenant must resolve. An unknown id is 404, not a silent default.
+ */
+type CreateDeviceTenantDecision =
+  | { kind: 'ok'; tenantId: string }
+  | { kind: 'refused'; status: number; body: any; scope?: any };
+
+async function resolveCreateDeviceTenant(
+  req: any,
+  requested: string | undefined,
+): Promise<CreateDeviceTenantDecision> {
+  const named = String(requested || '').trim();
+  // Demo mode: with no DATABASE_URL there is no tenant table at all (see
+  // withDbWrite), so there is no identity to resolve and none to name. The
+  // fallback store keeps its historical literal stamp; a named target is
+  // refused rather than silently ignored, because ignoring it would let a
+  // caller believe a host landed somewhere it did not.
+  if (!process.env.DATABASE_URL) {
+    if (named) return { kind: 'refused', status: 400, body: { error: 'tenantId cannot be honoured with no configured database (demo mode)', code: 'VALIDATION' } };
+    return { kind: 'ok', tenantId: 't_default' };
+  }
+  const { resolveTenantScope } = await import('../../lib/tenant.js');
+  const scope = await resolveTenantScope(req, { allowPlatform: true });
+  if (scope.kind === 'unresolved') {
+    return { kind: 'refused', status: 503, body: null, scope };
+  }
+  if (!named) {
+    if (scope.kind !== 'tenant') {
+      // A platform-scoped SuperAdmin with no target named has no honest answer:
+      // the default tenant is not "the" tenant. 400 says exactly that.
+      return {
+        kind: 'refused',
+        status: 400,
+        body: { error: 'tenantId is required when the request has no resolvable tenant of its own', code: 'VALIDATION' },
+      };
+    }
+    return { kind: 'ok', tenantId: scope.tenantId };
+  }
+  if (scope.kind !== 'platform') {
+    return {
+      kind: 'refused',
+      status: 403,
+      body: { error: 'Only a SuperAdmin platform request may create a device in a named tenant', code: 'FORBIDDEN' },
+    };
+  }
+  const target: any = await prisma.tenant.findFirst({ where: { OR: [{ id: named }, { name: named }] }, select: { id: true } });
+  if (!target) return { kind: 'refused', status: 404, body: { error: 'Target tenant not found', code: 'NOT_FOUND' } };
+  return { kind: 'ok', tenantId: String(target.id) };
+}
 
 inventoryRouter.post('/', async (req, res) => {
   const parsed = createDeviceSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.issues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; ') });
-  const data = await withDb(async () => {
-    const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
-    const tenantId = tenant?.id || 't_default';
-    const dev = await prisma.device.create({
-      data: {
-        tenantId,
-        hostname: parsed.data.hostname || `host-${Math.random().toString(36).slice(2,6)}`,
-        os: parsed.data.os || 'Windows',
-        osVersion: parsed.data.osVersion || '10.0',
-        arch: parsed.data.arch || 'x64',
-        criticality: parsed.data.criticality || 2,
-        group: parsed.data.group || 'default',
-        // certFingerprint stays null until real X.509 enrollment (POST /auth/enroll).
-        // A fabricated fingerprint would make the mTLS middleware permanently reject
-        // agent heartbeats for this device (fail-closed check requires a matching header).
-      },
-    });
-    if (parsed.data.ipAddress) {
-      await prisma.agent.create({ data: { deviceId: dev.id, version: '0.1.0', status: 'active', ipAddress: parsed.data.ipAddress } });
-    }
-    return { device: dev, source: 'db' };
+  // P1 Task 6: the caller's scope is resolved BEFORE any write, and a
+  // non-platform caller with an unresolved scope is refused instead of having
+  // its host filed under the platform default tenant.
+  const target = await resolveCreateDeviceTenant(req, parsed.data.tenantId);
+  if (target.kind === 'refused') {
+    if (target.body) return res.status(target.status).json(target.body);
+    const { unresolvedScopeResponse } = await import('../../lib/tenant.js');
+    return unresolvedScopeResponse((target as any).scope, res);
+  }
+  const tenantId = target.tenantId;
+  const deviceData = {
+    tenantId,
+    hostname: parsed.data.hostname || `host-${Math.random().toString(36).slice(2,6)}`,
+    os: parsed.data.os || 'Windows',
+    osVersion: parsed.data.osVersion || '10.0',
+    arch: parsed.data.arch || 'x64',
+    criticality: parsed.data.criticality || 2,
+    group: parsed.data.group || 'default',
+    // certFingerprint stays null until real X.509 enrollment (POST /auth/enroll).
+    // A fabricated fingerprint would make the mTLS middleware permanently reject
+    // agent heartbeats for this device (fail-closed check requires a matching header).
+  };
+  const data = await withDbWrite(async () => {
+    // P1 Task 6: the device, its optional Agent row, and the `device.created`
+    // audit are ONE transaction. Before, a failed audit left a host that existed
+    // with no record of who put it in the fleet, and a partially-written device
+    // (row committed, agent lost) looked enrolled-but-absent forever. An audit
+    // failure now rolls the whole identity back instead of half-committing it.
+    return prisma.$transaction(async (tx: any) => {
+      const dev = await tx.device.create({ data: deviceData });
+      if (parsed.data.ipAddress) {
+        await tx.agent.create({ data: { deviceId: dev.id, version: '0.1.0', status: 'active', ipAddress: parsed.data.ipAddress } });
+      }
+      const { appendAuditDurable } = await import('../audit/routes.js');
+      await appendAuditDurable(tx, {
+        action: 'device.created',
+        targetType: 'device',
+        targetId: dev.id,
+        // Convention shared with device.enrolled: no tenantId, so the chain row
+        // is stamped like every other writer; the REAL device tenant is carried
+        // as forensics in afterJson and on the device row itself.
+        afterJson: {
+          hostname: dev.hostname, os: dev.os, osVersion: dev.osVersion, arch: dev.arch,
+          criticality: dev.criticality, group: dev.group, deviceTenant: tenantId,
+          ...(parsed.data.ipAddress ? { ipAddress: parsed.data.ipAddress } : {}),
+          via: 'api', credential: 'jwt',
+        },
+      });
+      return { device: dev, source: 'db' };
+    }, { timeout: 15000 });
   }, async () => {
     const id = 'dev_' + Math.random().toString(36).slice(2, 8);
-    // Fallback store picks only known fields — never ...req.body
+    // Fallback store picks only known fields - never ...req.body
     const dev: any = {
       id,
-      tenantId: 't_default',
+      // The DB-unavailable fallback must attribute the host to the SAME tenant
+      // the database path would have. Hardcoding 't_default' here is the same
+      // mis-attribution the primary path just fixed, in the degraded branch.
+      tenantId,
       lastSeen: new Date().toISOString(),
       hostname: parsed.data.hostname || `host-${id.slice(4, 8)}`,
       os: parsed.data.os || 'Windows',
@@ -2472,8 +2572,9 @@ inventoryRouter.post('/', async (req, res) => {
     };
     if (parsed.data.ipAddress) dev.ipAddress = parsed.data.ipAddress;
     devices.push(dev);
-    // Cap the fallback store (oldest dropped) — bounded memory during DB outage
+    // Cap the fallback store (oldest dropped) - bounded memory during DB outage
     capArray(devices);
+    await auditDevice('device.created', dev.id, { ...dev, deviceTenant: tenantId });
     return { device: dev, source: 'fallback' };
   });
   res.status(201).json(data);

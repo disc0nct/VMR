@@ -317,6 +317,11 @@ model Finding {
   evidenceKind    String?       // trivy | correlation | windows-os | eol (classifier in lib/finding-index.ts)
   evidencePkg     String?       // canonical derived package identity (display == search parity)
   evidenceKb      String?       // KB digits (no prefix) from kb-named evidence fields
+  // P1 Task 6 / BE-007: the inverse of RemediationTask.finding. Declared so the
+  // task->finding edge is a real relational constraint (and a prisma-typed
+  // navigable edge) instead of an unconstrained scalar that could name any
+  // finding on any device in any tenant.
+  remediationTasks RemediationTask[]
 
   // One finding per (device, vulnerability): scanner batches and parallel
   // inventory POSTs can race the app-level findFirst checks — the unique
@@ -364,7 +369,13 @@ model RemediationTask {
   tenantId     String
   deviceId     String
   device       Device   @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  // P1 Task 6: the task may only name a finding that EXISTS. Device/tenant
+  // agreement between the two rows is a server-side invariant (the create
+  // route, and every later promotion's compare-and-set), because a column
+  // cannot express "same device as this task". SetNull - deleting a finding
+  // detaches the task instead of destroying remediation history.
   findingId    String?
+  finding      Finding? @relation(fields: [findingId], references: [id], onDelete: SetNull)
   action       String // patch_install, pkg_update, software_remove, service_disable, registry_set, firewall_rule, config_hardening, script_run_sandboxed, rollback, precheck, postcheck
   paramsJson   String
   payloadHash  String

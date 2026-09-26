@@ -102,7 +102,12 @@ export async function autoDispatchScheduled(now: number = Date.now()): Promise<A
       // a fresh task (retry flow), never a resurrection of this row.
       const merged = { ...(typeof prior === 'object' ? prior : {}), autoDispatchBlocked: { code, message: String(r.body?.error || '').slice(0, 300), at: new Date(now).toISOString() }, errorCode: code, reason: 'auto_dispatch_doomed' };
       await prisma.remediationTask.update({ where: { id: t.id }, data: { status: 'failed', resultJson: (isSqliteUrl() ? JSON.stringify(merged) : merged) as any } }).catch(() => {});
-      await promoteLinkedFinding(t.findingId, 'open', ['remediation_approved', 'in_progress']).catch(() => {});
+      // P1 Task 6: pass the whole task, not just task.findingId. The promotion
+      // now compare-and-sets on the task's TARGET DEVICE as well as the expected
+      // status, so a row whose findingId names another device's finding cannot
+      // move that device's queue. `t` already selects deviceId.
+      await promoteLinkedFinding(t, 'open', ['remediation_approved', 'in_progress']).catch(() => {});
+
       try {
         const { getRemediationBreaker } = await import('../modules/remediation/breaker-instance.js');
         getRemediationBreaker().record(String(t.deviceId), String(t.action), 'failed');

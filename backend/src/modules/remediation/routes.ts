@@ -1071,6 +1071,23 @@ remediationRouter.post('/', async (req, res) => {
       targetTenantId = String((devRow as any)?.tenantId || '') || null;
     }
   }
+  // P1 Task 6: a task may only name a finding that EXISTS and belongs to the
+  // SAME device (and a compatible tenant). `findingId` used to be an
+  // unconstrained scalar, so `POST /remediations { deviceId: A, findingId: <a
+  // finding on B> }` was accepted - and every later lifecycle transition then
+  // drove the WRONG device's finding (approve -> remediation_approved, result
+  // -> failed/in_progress, verify -> verified_fixed, rollback -> open). A
+  // 201 here would be a task whose finding cannot be its finding.
+  //
+  // A blank/whitespace findingId is normalized to NULL ("this task is not about
+  // a finding" - proactive offline work, script runs) instead of being written
+  // as ''. The column is now a real foreign key, and '' is neither a finding nor
+  // an honest "none".
+  const boundFindingId: string | null = String(findingId ?? '').trim() || null;
+  if (boundFindingId && (await isDbAvailable())) {
+    const bound = await assertFindingBoundToTask({ findingId: boundFindingId, deviceId, targetTenantId });
+    if (bound.status !== 201) return res.status(bound.status).json(bound.body);
+  }
   // Param contract normalization (live E2E 2026-09-14: numeric `port` and
   // `pkg`-vs-`name` naming mismatches were accepted by the API but rejected
   // by the agent at execution time, surfacing as late failed tasks). The
@@ -1160,7 +1177,7 @@ remediationRouter.post('/', async (req, res) => {
       data: {
         tenantId,
         deviceId,
-        findingId,
+        findingId: boundFindingId,
         action,
         paramsJson: (isSqlite ? JSON.stringify(params) : params) as any,
         ...taskIndexFields(params),
@@ -1194,7 +1211,7 @@ remediationRouter.post('/', async (req, res) => {
     const task = {
       id: 't_' + Math.random().toString(36).slice(2,8),
       tenantId: 't_default',
-      deviceId, findingId, action,
+      deviceId, findingId: boundFindingId, action,
       paramsJson: params,
       payloadHash,
       signature,
@@ -1452,7 +1469,7 @@ async function approveTaskByIdInner(id: string, user: any, body: any, headers: a
   // (finding/policy resolution above feeds the merge loop below.)
   // Approval complete (status moved out of pending_approval) -> finding shows
   // remediation_approved; re-approval of a pending task leaves it untouched.
-  if (String(newStatus) === 'scheduled') await promoteLinkedFinding(task.findingId, 'remediation_approved', ['open', 'triaged', 'failed']);
+  if (String(newStatus) === 'scheduled') await promoteLinkedFinding(task, 'remediation_approved', ['open', 'triaged', 'failed']);
   // Audit each approval (hash-chain)
   const actorForAudit = approverId;
   await audit('remediation.approved', task.id, { approverId: actorForAudit, approvals: evaluated.approvals, requiresTwo: evaluated.needsTwo, newStatus }, { status: 'pending_approval', approvals: existingApprovals });
@@ -1483,11 +1500,79 @@ remediationRouter.post('/:id/approve', async (req, res) => {
 // remediation_approved -> in_progress without opening the task. The `from`
 // list makes each transition explicit - operator terminal decisions
 // (dismissed / false_positive / risk_accepted) are never in any `from` list.
-export async function promoteLinkedFinding(findingId: string | null | undefined, to: string, from: string[]): Promise<void> {
+/**
+ * P1 Task 6: the ONE binding check between a remediation task and a finding.
+ *
+ * A task names exactly two identities - the host it runs on and the finding it
+ * remediates - and they must be the SAME identity. The `findingId` column is
+ * only a foreign key (the finding must exist); "same device as this task" and
+ * "same tenant as that device" are server-side invariants, because no column
+ * can express them. Three failures are refused here, all before any insert:
+ *
+ *  1. the finding does not exist            -> 404 (never a task pointing nowhere)
+ *  2. the finding is on ANOTHER device      -> 400 (a real cross-device binding
+ *     would make the whole task lifecycle drive a different host's queue)
+ *  3. the finding's tenant is not the target device's tenant -> 400. This is a
+ *     drifted/legacy row (finding.tenantId disagrees with finding.deviceId's
+ *     tenant); accepting it would attribute the remediation to a tenant that
+ *     does not own the host.
+ *
+ * Answering 404 (not 403) for a foreign finding keeps the "do not disclose
+ * cross-tenant existence" rule that every other guard in this file keeps.
+ * A task with no `findingId` at all is legitimate (proactive/offline work) and
+ * is deliberately not checked.
+ */
+export async function assertFindingBoundToTask(
+  input: { findingId: string; deviceId: string; targetTenantId?: string | null },
+): Promise<{ status: number; body?: any }> {
+  const finding: any = await prisma.finding.findUnique({
+    where: { id: input.findingId },
+    select: { id: true, deviceId: true, tenantId: true },
+  });
+  if (!finding) {
+    return { status: 404, body: { error: 'Finding not found', code: 'NOT_FOUND' } };
+  }
+  if (String(finding.deviceId) !== String(input.deviceId)) {
+    return {
+      status: 400,
+      body: {
+        error: 'findingId belongs to a different device than deviceId - a task remediates one host and one of its findings',
+        code: 'FINDING_DEVICE_MISMATCH',
+      },
+    };
+  }
+  const expectedTenant = String(input.targetTenantId || '');
+  if (expectedTenant && String(finding.tenantId) !== expectedTenant) {
+    return {
+      status: 400,
+      body: {
+        error: 'findingId is not owned by the target device\'s tenant - the finding row and its device disagree',
+        code: 'FINDING_TENANT_MISMATCH',
+      },
+    };
+  }
+  return { status: 201 };
+}
+
+/** The identity every finding promotion must prove it is acting on (P1 Task 6). */
+export interface LinkedFindingTarget {
+  findingId?: string | null;
+  deviceId?: string | null;
+}
+
+export async function promoteLinkedFinding(target: LinkedFindingTarget | null | undefined, to: string, from: string[]): Promise<void> {
+  const findingId = target?.findingId;
   if (!findingId) return;
+  // The device predicate is load-bearing, not decoration. A promotion keyed only
+  // by finding id flips whatever row that id names: a task bound to another
+  // device's finding would move THAT device's queue (approve/result/verify/
+  // rollback/reject/cancel/retry all reach here). A task with no device identity
+  // has no provable target either, so it is refused the same way.
+  const deviceId = target?.deviceId;
+  if (!deviceId) return;
   try {
     await prisma.finding.updateMany({
-      where: { id: findingId, status: { in: from } },
+      where: { id: findingId, deviceId, status: { in: from } },
       data: { status: to } as any,
     });
   } catch { /* finding may have been deleted mid-flight; never fail the task op */ }
@@ -1536,7 +1621,7 @@ export async function rejectTaskById(id: string, user: any, body: any) {
   const newResult = { ...curResult, rejected: true, rejectedBy: jwtActor, rejectedReason: reason, rejectedAt: new Date().toISOString() };
   const updated = await updateTask(task.id, where, { status: 'rejected' as TaskStatus, resultJson: newResult });
   // Rejection before dispatch releases the finding back to the open queue.
-  await promoteLinkedFinding(task.findingId, 'open', ['remediation_approved']);
+  await promoteLinkedFinding(task, 'open', ['remediation_approved']);
   await audit('remediation.rejected', task.id, { rejectedBy: jwtActor, reason }, { status: task.status });
   dispatch('remediation.rejected', { task: updated, rejectedBy: jwtActor, reason });
   return ({ task: updated, message: `Rejected by ${jwtActor} — task is closed; create a new task if needed later` });
@@ -1614,7 +1699,7 @@ export async function cancelTaskById(id: string, user: any, body: any) {
   }
   // A cancelled stop is operator intent, not host failure: the finding goes
   // back to the open queue (never failed), and the breaker never sees it.
-  await promoteLinkedFinding(task.findingId, 'open', ['remediation_approved', 'in_progress']);
+  await promoteLinkedFinding(task, 'open', ['remediation_approved', 'in_progress']);
   await audit('remediation.cancelled', task.id, { cancelledBy: jwtActor, reason, from: task.status }, { status: task.status });
   dispatch('remediation.cancelled', { task: updated, cancelledBy: jwtActor, reason });
   return ({ task: updated, message: `Cancelled by ${jwtActor} — queued work will not start; work already on the host runs out (no remote abort). Create a new task if needed later` });
@@ -2104,7 +2189,7 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
   const pre = await runPrecheck({ deviceId: task.deviceId, freeDiskMb, connectivity, version }, { minDiskMb });
   if (!pre.ok) {
     const failed = await updateTask(task.id, where, { status: 'failed', resultJson: { precheck: { ...pre.checks, source: precheckSource }, reason: 'precheck.failed', at: new Date().toISOString() } });
-    await promoteLinkedFinding(task.findingId, 'failed', ['in_progress', 'remediation_approved']);
+    await promoteLinkedFinding(task, 'failed', ['in_progress', 'remediation_approved']);
     await audit('remediation.precheck_failed', task.id, { checks: pre.checks, source: precheckSource });
     try { const d: any = await import('../integration/dispatcher.js'); await d.dispatch('remediation.precheck_failed', { task: failed, checks: pre.checks }); } catch {}
     return res.status(423).json({ error: 'Precheck failed', code: 'PRECHECK_FAILED', checks: { ...pre.checks, source: precheckSource }, task: failed });
@@ -2315,7 +2400,7 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
   // Dispatched = work is on the wire -> finding reads in_progress. A signed dry
   // run puts NOTHING in progress, so it must not claim the finding either.
   if (!signedDryRun) {
-    await promoteLinkedFinding(task.findingId, 'in_progress', ['open', 'triaged', 'remediation_approved', 'failed']);
+    await promoteLinkedFinding(task, 'in_progress', ['open', 'triaged', 'remediation_approved', 'failed']);
   }
   audit('remediation.dispatched', task.id, { windowId: effectiveWindowId, group, orchestrator: useAwx ? 'awx' : 'agent', dryRun: signedDryRun, simulated: signedDryRun });
 
@@ -2663,7 +2748,12 @@ remediationRouter.post('/:id/result', async (req, res) => {
           const fid = (task as any).findingId;
           if (fid && where === 'db' && await isDbAvailable()) {
             const frow: any = await prisma.finding.findUnique({ where: { id: fid } });
-            if (frow && ['open', 'triaged'].includes(String(frow.status))) {
+            // P1 Task 6: the auto-suppression is a finding STATE change, so it
+            // carries the task's target identity like every other promotion. A
+            // result from this host proving "KB not applicable" says nothing
+            // about a finding on a different host - suppressing that one would
+            // hide a live CVE in a fleet the operator never touched.
+            if (frow && String(frow.deviceId) === String(task.deviceId) && ['open', 'triaged'].includes(String(frow.status))) {
               const { triageFindingById } = await import('../vuln/routes.js');
               await triageFindingById(fid, {
                 role: 'SuperAdmin', actorId: null, status: 'dismissed',
@@ -2755,7 +2845,7 @@ remediationRouter.post('/:id/result', async (req, res) => {
   // NOT_APPLICABLE is excluded by contract: a build-mismatched update was never
   // an attempt on THIS finding - the finding keeps its state so another KB can
   // be picked (see not-applicable.test.ts).
-  if (status === 'failed' && resultJson.errorCode !== 'NOT_APPLICABLE') await promoteLinkedFinding(task.findingId, 'failed', ['in_progress', 'remediation_approved']);
+  if (status === 'failed' && resultJson.errorCode !== 'NOT_APPLICABLE') await promoteLinkedFinding(task, 'failed', ['in_progress', 'remediation_approved']);
   // R1 manager-capability feedback loop: the agent may carry fresh manager
   // facts in the result (it just mirror-provisioned a manager mid-task).
   // Reconcile them into Agent.managersJson so the NEXT schedule-gate read
@@ -2903,7 +2993,7 @@ remediationRouter.post('/:id/rollback', async (req, res) => {
   // A rollback returns the finding to open (verified/working states) - the fix
   // was reverted, so the vulnerability is live again (production readiness
   // 2026-09-15: before this, rollback left verified_fixed findings looking fixed).
-  await promoteLinkedFinding(task.findingId, 'open', [...FINDING_VERIFIED, 'in_progress', 'remediation_approved', 'failed']);
+  await promoteLinkedFinding(task, 'open', [...FINDING_VERIFIED, 'in_progress', 'remediation_approved', 'failed']);
   audit('remediation.rolled_back', task.id, { reason: rollbackJson.reason });
   // --- Create new inverse rollback task (real wusa/yum/snap) ---
   const inverse = buildRollbackParams({ action: task.action, paramsJson: parsedParams, rollbackJson: parsedRollback });
@@ -2927,7 +3017,8 @@ remediationRouter.post('/:id/rollback', async (req, res) => {
         data: {
           tenantId,
           deviceId: task.deviceId,
-          findingId: task.findingId || null,
+          // Same normalization as the retry clone: a blank id is "no finding".
+          findingId: String(task.findingId ?? '').trim() || null,
           action: inverse.action as any,
           paramsJson: (isSqlite ? JSON.stringify(newParams) : newParams) as any,
           ...taskIndexFields(newParams),
@@ -2951,7 +3042,7 @@ remediationRouter.post('/:id/rollback', async (req, res) => {
       // the queue shows 'in progress' for the undo, not a stale 'open'. A
       // simulated inverse is not live work.
       if (!inverseDryRun) {
-        await promoteLinkedFinding(task.findingId, 'in_progress', ['open']);
+        await promoteLinkedFinding(task, 'in_progress', ['open']);
       }
     } catch (e) {
       // fallback to memory if DB create fails
@@ -3043,7 +3134,10 @@ remediationRouter.post('/:id/retry', async (req, res) => {
       data: {
         tenantId: (task as any).tenantId,
         deviceId: (task as any).deviceId,
-        findingId: (task as any).findingId ?? null,
+        // P1 Task 6: normalize a legacy blank id to NULL. The column is a real
+        // foreign key now, so copying a '' through would be a constraint
+        // violation on a clone of an already-terminal row.
+        findingId: String((task as any).findingId ?? '').trim() || null,
         action: (task as any).action,
         paramsJson: (isSqlite ? JSON.stringify(params) : params) as any,
         ...taskIndexFields(params),
@@ -3159,6 +3253,19 @@ remediationRouter.post('/:id/verify', async (req, res) => {
     }
     const finding: any = await prisma.finding.findUnique({ where: { id: task.findingId }, include: { vulnerability: true } });
     if (!finding) { evidence.method = 'finding-missing'; return { verified: false, finding: null }; }
+    // P1 Task 6: the finding must be the task's own device's finding. Everything
+    // below re-correlates the TASK's host software against the finding's fixed
+    // version, so a finding from another device would "verify" this host's
+    // package against a CVE that host's finding is not even about - and the
+    // verified_fixed flip below would move another host's queue. Fail closed
+    // and say so, rather than deriving a verdict across identities.
+    if (String(finding.deviceId) !== String(task.deviceId)) {
+      evidence.method = 'finding-device-mismatch';
+      evidence.findingDeviceId = String(finding.deviceId);
+      evidence.taskDeviceId = String(task.deviceId);
+      evidence.note = 'The linked finding belongs to a different device than this task targets - no verdict can be derived across identities.';
+      return { verified: false, finding: null };
+    }
     findingRecord = finding;
     evidence.cve = finding.vulnerability.cveId;
     const parsedParams = parseJsonField(task.paramsJson) || {};
@@ -3209,8 +3316,10 @@ remediationRouter.post('/:id/verify', async (req, res) => {
         } catch { evidence.kbCveMatch = null; }
         if (evidence.kbCveMatch === true) {
       // Operator terminal decisions stay: never flip dismissed/false_positive/
-      // risk_accepted rows to verified_fixed from a task verification.
-          const flip = await prisma.finding.updateMany({ where: { id: finding.id, status: { notIn: [...FINDING_OPERATOR_CLOSED] } }, data: { status: 'verified_fixed' } } as any);
+      // risk_accepted rows to verified_fixed from a task verification. P1 Task 6
+      // also pins deviceId: the flip is this TASK's target host, by the same
+      // identity the create route validated, not just "a row with this id".
+          const flip = await prisma.finding.updateMany({ where: { id: finding.id, deviceId: task.deviceId, status: { notIn: [...FINDING_OPERATOR_CLOSED] } }, data: { status: 'verified_fixed' } } as any);
           // Response mirrors reality (QA LOW-17): an operator-closed row stays
           // closed and the payload says so - no ghost verified_fixed display.
           findingRecord = flip && flip.count ? { ...finding, status: 'verified_fixed' } : { ...finding, verifiedFixedSkipped: 'operator-closed' };
@@ -3287,7 +3396,7 @@ remediationRouter.post('/:id/verify', async (req, res) => {
       evidence.method = 'agent-attestation';
     }
     if (verified) {
-      const flip = await prisma.finding.updateMany({ where: { id: finding.id, status: { notIn: [...FINDING_OPERATOR_CLOSED] } }, data: { status: 'verified_fixed' } } as any);
+      const flip = await prisma.finding.updateMany({ where: { id: finding.id, deviceId: task.deviceId, status: { notIn: [...FINDING_OPERATOR_CLOSED] } }, data: { status: 'verified_fixed' } } as any);
       findingRecord = flip && flip.count ? { ...finding, status: 'verified_fixed' } : { ...finding, verifiedFixedSkipped: 'operator-closed' };
     }
     return { verified, finding: findingRecord };
@@ -3359,7 +3468,7 @@ remediationRouter.post('/:id/verify', async (req, res) => {
   // in_progress/remediation_approved -> failed (reopenable) - round-5 A1:
   // without this, verify-failed tasks left findings promoted with no live
   // task, permanently invisible to the rescan-reopen path.
-  if (!verified && !verifyStale) await promoteLinkedFinding(task.findingId, 'failed', ['in_progress', 'remediation_approved']);
+  if (!verified && !verifyStale) await promoteLinkedFinding(task, 'failed', ['in_progress', 'remediation_approved']);
 
   // Evidence bundle — store pre.json/post.json/diff.json with preHash/postHash/changed/verified + S3 put (F08)
   try {

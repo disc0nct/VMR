@@ -207,7 +207,9 @@ export async function sweepTimedOutTasks(now: number = Date.now()): Promise<Swee
     // reopenable-state machinery never sees them.
     try {
       const { promoteLinkedFinding } = await import('../modules/remediation/routes.js');
-      await promoteLinkedFinding((t as any).findingId, 'failed', ['in_progress', 'remediation_approved']);
+      // P1 Task 6: the whole task, so the promotion compare-and-sets on the
+      // target device too (a findingId alone could name another device's row).
+      await promoteLinkedFinding(t, 'failed', ['in_progress', 'remediation_approved']);
     } catch {}
 
     try {

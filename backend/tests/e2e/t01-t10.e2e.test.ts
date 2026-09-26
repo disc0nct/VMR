@@ -879,14 +879,30 @@ describe("T01-T10 E2E — PFE Gap Closure", () => {
       const devId = devRes.body.device.id;
       rolloutDeviceId = devId;
       extraDeviceIds.push(devId);
-      // Ensure finding
+      // P1 Task 6: the task must name a PERSISTED finding of THIS device.
+      // `manualCreateFindingMemory` only pushes into the in-memory fallback
+      // store, and RemediationTask.findingId is now a real relation: a task can
+      // no longer be created against a finding that exists only in memory (or
+      // lives on another host). So make the finding the way the rest of this
+      // suite does - post a trivy inventory for this device, read the row back.
       const v = vuln4603;
-      let f = await manualCreateFindingMemory(devId, v, { criticality: 4 });
-      if (!f) {
-        const fl = await request(app).get(`/api/v1/findings?deviceId=${devId}`).set("Authorization", bearer("Analyst"));
-        f = fl.body.findings[0];
-      }
+      await request(app)
+        .post(`/api/v1/devices/${devId}/inventory`)
+        .set("Authorization", bearer("SuperAdmin"))
+        .send({
+          os: "ubuntu",
+          osVersion: "22.04",
+          arch: "x64",
+          criticality: 4,
+          collectors: {
+            software: [{ name: "openssl", version: "3.0.2", vendor: "OpenSSL" }],
+            trivy: [{ cve: v.cveId, pkg: "openssl", installed: "3.0.2", fixed: v.fixedVersion || "3.0.14", cvss: v.cvss ?? 9.8, severity: "CRITICAL", kev: !!v.kev }],
+          },
+        });
+      const f: any = await findFindingDb(v.cveId, devId);
+      expect(f, `T10 needs a persisted finding on ${devId} for ${v.cveId}`).toBeTruthy();
       const tr = await request(app).post("/api/v1/remediations").set("Authorization", bearer("Operator")).send({ deviceId: devId, findingId: f.id, action: "pkg_update", params: { pkg: "openssl", targetVersion: "3.0.14" } });
+      expect([200, 201].includes(tr.status), `T10 task create failed: ${JSON.stringify(tr.body)}`).toBe(true);
       targetTaskId = tr.body.task.id;
       await request(app).post(`/api/v1/remediations/${targetTaskId}/approve`).set("Authorization", bearer("Operator")).send({});
       const afterApr = await request(app).get(`/api/v1/remediations/${targetTaskId}`).set("Authorization", bearer("Operator"));
@@ -896,7 +912,13 @@ describe("T01-T10 E2E — PFE Gap Closure", () => {
       await request(app).post(`/api/v1/devices/${devId}/inventory`).set("Authorization", bearer("SuperAdmin")).send({ os:"ubuntu", osVersion:"22.04", collectors:{ software:[{ name:"openssl", version:"3.0.14"}]}});
       fetched = await request(app).get(`/api/v1/remediations/${targetTaskId}`).set("Authorization", bearer("Operator"));
     }
-    expect(fetched.body.task.status).toBe("success");
+    // P1 Task 6: the fresh task above now names a PERSISTED finding, so ingest
+    // auto-verify can actually check the fix and legitimately promotes the task
+    // to `verified` once the upgraded software lands. `verified` is a rollback
+    // source (same ROLLBACK_FROM set finding-status-flow rolls back) and is the
+    // STRONGER success state, so the precondition accepts either terminal
+    // success; every rollback/audit assertion below stays strict.
+    expect(["success", "verified"]).toContain(fetched.body.task.status);
 
     // Perform rollback
     const rb = await request(app).post(`/api/v1/remediations/${targetTaskId}/rollback`).set("Authorization", bearer("Operator")).send({ reason: "e2e rollback test" });

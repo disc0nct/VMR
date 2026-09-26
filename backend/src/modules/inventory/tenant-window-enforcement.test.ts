@@ -3,6 +3,7 @@ import request from "supertest";
 import jwt from "jsonwebtoken";
 import { app } from "../../main.js";
 import { prisma, isDbAvailable } from "../../lib/prisma.js";
+import { ensureTestUser, testToken } from '../../../tests/jwt-test-helper.js';
 
 /**
  * Field-test round 3 permanent guards:
@@ -12,6 +13,11 @@ import { prisma, isDbAvailable } from "../../lib/prisma.js";
  *     maintenance_window policies (blackout/out-of-window -> 423), force:true
  *     remains the break-glass override, and platform setting
  *     maintenance_windows=false restores the old permissive behavior.
+ *  3. P1 Task 6 / BE-007 DEVICE CREATION IDENTITY: a host created through the
+ *     console belongs to the CALLER's tenant (it used to be hardcoded to the
+ *     `default` tenant whatever the caller was), the device/agent/audit commit
+ *     together, and an unresolvable tenant claim is refused instead of silently
+ *     landing in the default tenant.
  */
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 const tok = (tenantId: string) => `Bearer ${jwt.sign({ sub: 'test-superadmin', email: 'sa@test.local', role: 'SuperAdmin', tenantId , ver: 1 }, JWT_SECRET, { expiresIn: '1h' })}`;
@@ -33,6 +39,123 @@ async function cleanup(devId: string, tenantId?: string) {
   try { await prisma.agent.deleteMany({ where: { deviceId: devId } }); } catch {}
   try { await prisma.device.delete({ where: { id: devId } }); } catch {}
   if (tenantId) { try { await prisma.tenant.delete({ where: { id: tenantId } }); } catch {} }
+}
+
+/** A device created through the API, plus everything that has to be torn down. */
+async function cleanupCreated(deviceId: string | null | undefined, tenantId?: string, userIds?: string[]) {
+  if (deviceId) {
+    try { await prisma.remediationTask.deleteMany({ where: { deviceId } }); } catch {}
+    try { await prisma.scan.deleteMany({ where: { deviceId } }); } catch {}
+    try { await prisma.finding.deleteMany({ where: { deviceId } }); } catch {}
+    try { await prisma.software.deleteMany({ where: { deviceId } }); } catch {}
+    try { await prisma.agent.deleteMany({ where: { deviceId } }); } catch {}
+    try { await prisma.device.delete({ where: { id: deviceId } }); } catch {}
+  }
+  for (const u of userIds || []) { try { await prisma.user.delete({ where: { id: u } }); } catch {} }
+  if (tenantId) { try { await prisma.tenant.delete({ where: { id: tenantId } }); } catch {} }
+}
+
+describe("device creation binds one tenant/device identity (P1 Task 6)", () => {
+  it("files a host under the CALLER's tenant, not the platform default, and audits the creation", async () => {
+    if (!(await isDbAvailable())) return;
+    const tag = uid();
+    const tenantId = `t6c-tenant-${tag}`;
+    const sub = `t6c-user-${tag}`;
+    let deviceId: string | null = null;
+    try {
+      await prisma.tenant.create({ data: { id: tenantId, name: `t6c-tenant-${tag}` } as any });
+      // Real User row + a token carrying its session version: since P1 Task 3
+      // a token is only honoured when the row behind it exists and agrees.
+      await ensureTestUser(sub, "Operator", { tenantId });
+      const bearer = `Bearer ${testToken({ sub, role: "Operator", tenantId })}`;
+
+      const res = await request(app).post("/api/v1/devices").set("Authorization", bearer).send({ hostname: `t6c-host-${tag}`, os: "Linux", osVersion: "22.04", ipAddress: "10.9.9.9" });
+      expect(res.status).toBe(201);
+      deviceId = String(res.body.device?.id || "");
+      expect(String(res.body.device.tenantId)).toBe(tenantId);
+
+      // Readable by its own tenant, invisible to anyone else: the row is really
+      // filed there, not merely echoed back in the response.
+      const own = await prisma.device.findFirst({ where: { id: deviceId, tenantId } });
+      expect(own).toBeTruthy();
+      const foreign = await prisma.device.findFirst({ where: { id: deviceId, tenantId: { not: tenantId } } });
+      expect(foreign).toBeNull();
+
+      // The agent row and the audit committed with the device.
+      const agent = await prisma.agent.findFirst({ where: { deviceId } });
+      expect(agent?.ipAddress).toBe("10.9.9.9");
+      const auditRow = await prisma.auditEvent.findFirst({ where: { action: "device.created", targetId: deviceId } });
+      expect(auditRow, "device.created must be durable, not best-effort").toBeTruthy();
+    } finally {
+      await cleanupCreated(deviceId, tenantId, [sub]);
+    }
+  });
+
+  it("refuses an unresolvable tenant claim instead of defaulting the host", async () => {
+    if (!(await isDbAvailable())) return;
+    const tag = uid();
+    const tenantId = `t6c-tenant-${tag}`;
+    const sub = `t6c-user-${tag}`;
+    const ghostTenant = `t6c-does-not-exist-${tag}`;
+    let deviceId: string | null = null;
+    try {
+      await prisma.tenant.create({ data: { id: tenantId, name: `t6c-tenant-${tag}` } as any });
+      // The principal is valid and enabled; ONLY the tenant claim is
+      // unresolvable, which is exactly the case that used to be filed under
+      // the `default` tenant.
+      await ensureTestUser(sub, "Operator", { tenantId });
+      const bearer = `Bearer ${testToken({ sub, role: "Operator", tenantId: ghostTenant })}`;
+
+      const res = await request(app).post("/api/v1/devices").set("Authorization", bearer).send({ hostname: `t6c-ghost-${tag}` });
+      expect(res.status).toBe(503);
+      expect(res.body.code).toBe("TENANT_SCOPE_UNRESOLVED");
+      deviceId = String(res.body.device?.id || "");
+      const leaked = await prisma.device.findFirst({ where: { hostname: `t6c-ghost-${tag}` } });
+      expect(leaked, "no host may be created for an unresolvable caller").toBeNull();
+    } finally {
+      await cleanupCreated(deviceId, tenantId, [sub]);
+    }
+  });
+
+  it("only a platform request may name a target tenant, and the target must resolve", async () => {
+    if (!(await isDbAvailable())) return;
+    const tag = uid();
+    const tenantId = `t6c-tenant-${tag}`;
+    const otherTenant = `t6c-other-${tag}`;
+    const sub = `t6c-user-${tag}`;
+    let deviceA: string | null = null;
+    let deviceB: string | null = null;
+    try {
+      await prisma.tenant.createMany({ data: [{ id: tenantId, name: `t6c-tenant-${tag}` }, { id: otherTenant, name: `t6c-other-${tag}` }] as any });
+      await ensureTestUser(sub, "Operator", { tenantId });
+      const operator = `Bearer ${testToken({ sub, role: "Operator", tenantId })}`;
+      const platform = tok(ghostForPlatform(tag));
+
+      // A tenant-scoped operator cannot place a host in another tenant.
+      const refused = await request(app).post("/api/v1/devices").set("Authorization", operator).send({ hostname: `t6c-steal-${tag}`, tenantId: otherTenant });
+      expect(refused.status).toBe(403);
+      expect(await prisma.device.findFirst({ where: { hostname: `t6c-steal-${tag}` } })).toBeNull();
+
+      // An explicit platform request may, and the host really lands there.
+      const ok = await request(app).post("/api/v1/devices").set("Authorization", platform).send({ hostname: `t6c-placed-${tag}`, tenantId: otherTenant });
+      expect(ok.status).toBe(201);
+      deviceB = String(ok.body.device?.id || "");
+      expect(String(ok.body.device.tenantId)).toBe(otherTenant);
+
+      // An unknown target is 404, never a silent default-tenant row.
+      const ghost = await request(app).post("/api/v1/devices").set("Authorization", platform).send({ hostname: `t6c-nowhere-${tag}`, tenantId: `t6c-nope-${tag}` });
+      expect(ghost.status).toBe(404);
+      expect(await prisma.device.findFirst({ where: { hostname: `t6c-nowhere-${tag}` } })).toBeNull();
+    } finally {
+      await cleanupCreated(deviceA, undefined, [sub]);
+      await cleanupCreated(deviceB, otherTenant, []);
+    }
+  });
+});
+
+/** A claim that resolves to nothing, so a SuperAdmin gets the platform view. */
+function ghostForPlatform(tag: string): string {
+  return `t6c-platform-missing-${tag}`;
 }
 
 describe("tenant scoping on console routes (TN2)", () => {
