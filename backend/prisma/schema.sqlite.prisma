@@ -558,3 +558,44 @@ model PostureRemediation {
   @@index([deviceId, checkId])
   @@index([status])
 }
+
+// P1 Task 16 / BE-027: the durable, provider-stamped record of the duplicate
+// (deviceId, vulnerabilityId) finding repair. One row per provider migration
+// that consumed a repair preflight, written BY that migration's own SQL in its
+// own dialect - the same row a PostgreSQL deployment writes and the same row a
+// Windows/SQLite deployment writes, so "did the repair actually run before we
+// relied on the unique index" is answerable from the database instead of from a
+// log somebody may have rotated away.
+//
+// Declared at the END of this schema deliberately. Other provider-parity tests
+// bound a slice by `model <X> {` .. `model <Y> {` to inspect one model in
+// isolation, so inserting a new model between two existing ones silently widens
+// their slice and fails an unrelated assertion. Appending is the only placement
+// that leaves every existing schema-introspection contract untouched.
+//
+// `duplicateGroups`/`resolvedRows` are the MEASURED counts at apply time, and
+// `unresolved` records whether the preflight aborted. The migration's SQL
+// refuses to run at all while any duplicate group survives, so a committed row
+// with unresolved=true or duplicateGroups>0 is a contradiction, not a state -
+// the CHECK gate that produces this row is the same one that rejected the
+// apply. It is kept anyway: "this ran and this is what it saw" is the artefact
+// an operator reads when a later deploy reports an unresolved duplicate.
+//
+// `reportJson` is a String on BOTH dialects on purpose (like
+// PostureRemediation.paramsJson and EolException.approvalsJson): the value is
+// written by migration SQL, never filtered with a JSON operator, and a native
+// Json column would make the two providers' INSERT statements diverge for no
+// behavioural gain.
+model SchemaRepairAudit {
+  id             String   @id @default(cuid())
+  migration      String   @unique // the provider migration that consumed the repair
+  provider       String // sqlite | postgresql
+  preflight      String // resolved | absent - whether a repair-script marker was present
+  reportJson     String
+  duplicateGroups Int      @default(0)
+  resolvedRows   Int      @default(0)
+  unresolved     Boolean  @default(false)
+  createdAt      DateTime @default(now())
+
+  @@index([provider])
+}
