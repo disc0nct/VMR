@@ -15,6 +15,11 @@ const EXPECTED_STATUS: Record<ErrorCode, number> = {
   FORBIDDEN: 403,
   NOT_FOUND: 404,
   CONFLICT: 409,
+  // FE-002: a second task for a finding that already has one open, and a
+  // terminal finding. Both 409 with a stable code so the console can name
+  // the open task rather than rendering a generic failure.
+  DUPLICATE_OPEN_TASK: 409,
+  FINDING_NOT_REMEDIABLE: 409,
   RATE_LIMITED: 429,
   DEVICE_OFFLINE: 422,
   PRECHECK_FAILED: 422,

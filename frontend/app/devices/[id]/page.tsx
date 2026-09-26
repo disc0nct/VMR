@@ -8,6 +8,7 @@ import { Shell, PageHeader, Content } from "../../../components/shell";
 import { Card, Button, ErrorState } from "../../../components/ui";
 import { Pager } from "../../../components/pager";
 import { EvidenceDiff } from "../../../components/evidence-diff";
+import { evidenceDiffProps } from "../../../lib/evidence-view";
 import { DeleteDeviceButton } from "../../../components/delete-device";
 import { PopupToast } from "../../../components/toast";
 import { EolExceptionModal, EolStateBadge, EOL_DATE_STATES, exceptionStateLabel, eolDateFromDaysSince } from "../../../components/eol-exception-modal";
@@ -1417,14 +1418,7 @@ export default function DevicePage() {
           <h3 className="text-sm font-semibold mb-2">Evidence{evFor ? <span className="text-text-muted font-normal"> — {evFor}</span> : null}</h3>
           {evLoadingId && <div className="mono text-xs text-text-muted mb-2">Loading evidence…</div>}
           {evError && <div className="mono text-xs text-text-secondary border border-[var(--border-default)] bg-[var(--bg-code)] rounded px-2 py-1.5 mb-2">{evError}</div>}
-          <EvidenceDiff
-            prePath={evidence?.preHash || evidence?.prePath}
-            postPath={evidence?.postHash || evidence?.postPath}
-            preJson={evidence?.preJson || evidence?.pre}
-            postJson={evidence?.postJson || evidence?.post}
-            attestationSig={evidence?.attestationSig || evidence?.attestation}
-            hashValid={evidence?.verified ?? evidence?.hashValid}
-          />
+          <EvidenceDiff {...evidenceDiffProps(evidence, { hostname: d?.hostname })} />
           {!evidence && !evError && <div className="mono text-xs text-text-muted mt-2">Select a finding “View evidence” or run verify to populate evidence diff. Fetched via GET /reports/evidence/:device/:finding/diff</div>}
         </div>
       </Content>

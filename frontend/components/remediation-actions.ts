@@ -1,6 +1,7 @@
 import { fetchApi } from "./api";
 import { pickRemediationAction } from "./format";
 import { derivePackageForAction } from "../lib/finding-package";
+import { createRefusal, CREATE_REFUSAL_CODES, type CreateRefusal } from "../lib/remediation-contract";
 
 /**
  * Shared remediation-task submit (dashboard + findings queue).
@@ -61,6 +62,21 @@ export async function submitRemediationTask(f: any, kbOverride?: string): Promis
         cve: f?.vulnerability?.cveId,
       },
     },
+  }).catch((e: any) => {
+    // FE-002: the server refuses a second task for a finding that already
+    // has one open, and refuses a terminal finding outright. The console
+    // must say WHICH, and name the task - "409 Conflict" tells an operator
+    // nothing about whether their click worked. The thrown message becomes
+    // the operator-facing sentence every call site already renders, so this
+    // needs no change at the call sites.
+    const kind = e?.code ? String(e.code) : "";
+    if (!CREATE_REFUSAL_CODES.includes(kind as any)) throw e;
+    const refusal = createRefusal({ code: e.code, error: e?.message, details: e?.details }, e?.status);
+    const err = new Error(refusal.message) as Error & { status?: number; code?: string; refusal?: CreateRefusal };
+    err.status = e?.status;
+    err.code = e?.code;
+    err.refusal = refusal;
+    throw err;
   });
   return `Remediation task created for ${f?.vulnerability?.cveId || "the finding"} — approve it in the Remediations queue.`;
 }
