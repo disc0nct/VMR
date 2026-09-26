@@ -52,7 +52,7 @@ describe("heartbeat provision-failure alerting", () => {
   it("counts failures without firing below threshold", async () => {
     if (!(await isDbAvailable())) return;
     const dev = await createDevice('prov-count-' + uid());
-    const stub: any = { id: 'wh_provc_' + uid(), url: 'https://siem.local/prov', event: FAIL_EVT, enabled: true };
+    const stub: any = { id: 'wh_provc_' + uid(), url: 'https://siem.local/prov', event: FAIL_EVT, enabled: true, global: true };
     webhooks.push(stub);
     const since = new Date().toISOString();
     try {
@@ -74,7 +74,7 @@ describe("heartbeat provision-failure alerting", () => {
   it("fires exactly once at threshold, then stays quiet on further failures", async () => {
     if (!(await isDbAvailable())) return;
     const dev = await createDevice('prov-fire-' + uid());
-    const stub: any = { id: 'wh_prov_' + uid(), url: 'https://siem.local/prov', event: FAIL_EVT, enabled: true };
+    const stub: any = { id: 'wh_prov_' + uid(), url: 'https://siem.local/prov', event: FAIL_EVT, enabled: true, global: true };
     webhooks.push(stub);
     const since = new Date().toISOString();
     try {
@@ -94,8 +94,8 @@ describe("heartbeat provision-failure alerting", () => {
   it("success after a streak recovers, resets, and stays silent when clean", async () => {
     if (!(await isDbAvailable())) return;
     const dev = await createDevice('prov-ok-' + uid());
-    const stubF: any = { id: 'wh_pwf_' + uid(), url: 'https://siem.local/prov', event: FAIL_EVT, enabled: true };
-    const stubR: any = { id: 'wh_pwr_' + uid(), url: 'https://siem.local/prov', event: OK_EVT, enabled: true };
+    const stubF: any = { id: 'wh_pwf_' + uid(), url: 'https://siem.local/prov', event: FAIL_EVT, enabled: true, global: true };
+    const stubR: any = { id: 'wh_pwr_' + uid(), url: 'https://siem.local/prov', event: OK_EVT, enabled: true, global: true };
     webhooks.push(stubF, stubR);
     const since = new Date().toISOString();
     try {

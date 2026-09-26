@@ -103,7 +103,10 @@ describe("isPrivateTarget DNS+range guard (H3)", () => {
     const dispMod: any = await import("../src/modules/integration/dispatcher.js");
     const uid = Math.random().toString(36).slice(2, 8);
     const event = `ssrf.dispatch.probe.${uid}`;
-    const wh = { id: `wh_ssrf_${uid}`, url: "http://127.0.0.1:9/vmr-ssrf-probe", event, enabled: true };
+    // P1 Task 5: `global: true` is required for a platform-wide matcher — the
+    // dispatcher now treats a row with NO declared ownership as invalid rather
+    // than global, so a fixture that means "global" has to say so.
+    const wh = { id: `wh_ssrf_${uid}`, url: "http://127.0.0.1:9/vmr-ssrf-probe", event, enabled: true, global: true };
     routesMod.webhooks.push(wh);
     try {
       const result: any = await dispMod.dispatch(event, { probe: true });

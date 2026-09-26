@@ -3,6 +3,7 @@ import { dispatch, createJiraTicket, getDispatchLogs } from './dispatcher.js';
 import { isPrivateTarget, requestPinnedPublicUrl } from '../../lib/public-destination.js';
 import { prisma } from '../../lib/prisma.js';
 import { withDb } from '../../lib/db.js';
+import { resolveTenantScope, unresolvedScopeResponse } from '../../lib/tenant.js';
 export const integrationRouter = Router();
 
 // URL guard: must parse via new URL() with http:/https: protocol + 2048 length cap
@@ -35,9 +36,14 @@ function invalidWebhookUrl(v: any): boolean {
 export { isPrivateTarget };
 
 export let webhooks: any[] = [
-  { id: 'wh_001', url: 'https://siem.local/webhook', event: 'finding.created', enabled: true, secret: '***', demo: true, note: 'Seeded demo endpoint — no real server; configure a real URL for production' },
-  { id: 'wh_002', url: 'https://jira.local/rest/api/3/issue', event: 'ticket.created', enabled: true, secret: '***', demo: true, note: 'Seeded demo endpoint — no real server; configure a real URL for production' },
-  { id: 'wh_003', url: 'https://hook-test.example.com/vmr', event: '*', enabled: true, secret: '***', demo: true, note: 'Seeded demo endpoint — no real server; configure a real URL for production' },
+  // P1 Task 5: the seeded demo rows declare `global: true` EXPLICITLY. They
+  // used to be global by ABSENCE of a tenantId, and the dispatcher read absence
+  // as "matches everything" — so any registration path that failed to stamp
+  // ownership produced a platform-wide matcher too. Global is now a stated
+  // claim, reserved for these seeds and for a SuperAdmin that asks for it.
+  { id: 'wh_001', url: 'https://siem.local/webhook', event: 'finding.created', enabled: true, secret: '***', demo: true, global: true, note: 'Seeded demo endpoint — no real server; configure a real URL for production' },
+  { id: 'wh_002', url: 'https://jira.local/rest/api/3/issue', event: 'ticket.created', enabled: true, secret: '***', demo: true, global: true, note: 'Seeded demo endpoint — no real server; configure a real URL for production' },
+  { id: 'wh_003', url: 'https://hook-test.example.com/vmr', event: '*', enabled: true, secret: '***', demo: true, global: true, note: 'Seeded demo endpoint — no real server; configure a real URL for production' },
 ];
 
 // Plain-English stub notice for provider tests when no server/credentials are configured.
@@ -84,18 +90,40 @@ integrationRouter.get('/', (_req, res) => {
 // S1 tenant scoping: a tenant sees its own webhooks + global (unowned)
 // seeds; SuperAdmin sees all. Webhook URLs are integration endpoints —
 // never leak another tenant's targets cross-tenant.
+//
+// P1 Task 5: a caller whose tenant does not resolve is answered 503 rather
+// than handed the global seeds. "I could not tell which tenant you are" is
+// not "here is every tenant's integration endpoint".
 integrationRouter.get('/webhooks', async (req, res) => {
   try {
     if ((req as any)?.user?.role === 'SuperAdmin') return res.json({ webhooks });
-    const { currentTenantId } = await import('../../lib/tenant.js');
-    const tenantId = await currentTenantId(req as any).catch(() => null);
-    return res.json({ webhooks: webhooks.filter(w => !w.tenantId || (tenantId && String(w.tenantId) === String(tenantId))) });
+    const scope = await resolveTenantScope(req);
+    if (scope.kind === 'unresolved') return unresolvedScopeResponse(scope, res);
+    const tenantId = scope.tenantId;
+    return res.json({ webhooks: webhooks.filter(w => w.global === true || (tenantId && String(w.tenantId) === String(tenantId))) });
   } catch {
-    return res.json({ webhooks: webhooks.filter(w => !w.tenantId) });
+    return res.status(503).json({ error: 'Tenant scope could not be resolved for this request', code: 'TENANT_SCOPE_UNRESOLVED' });
   }
 });
 integrationRouter.post('/webhooks', async (req, res) => {
-  const { url, event, secret } = req.body ?? {};
+  const { url, event, secret, global } = req.body ?? {};
+  if (url === undefined || event === undefined) return res.status(400).json({ error: 'url and event required', code: 'VALIDATION' });
+  if (global !== undefined && typeof global !== 'boolean') return res.status(400).json({ error: 'global must be a boolean when provided', code: 'VALIDATION' });
+  // P1 Task 5: a platform-wide matcher is a privilege, so it is authorized
+  // explicitly. Everything else is stamped with the caller's own tenant, and
+  // an unresolvable tenant is refused — it must never become an unowned row,
+  // because "unowned" is what the dispatcher used to read as "global".
+  const isSuper = (req as any)?.user?.role === 'SuperAdmin';
+  if (global === true && !isSuper) {
+    return res.status(403).json({ error: 'Forbidden: a global webhook requires SuperAdmin', code: 'FORBIDDEN' });
+  }
+  // A SuperAdmin that explicitly asked for a global matcher IS the authorized
+  // platform decision, so the platform scope is available on this door only.
+  const scope = await resolveTenantScope(req, { allowPlatform: global === true && isSuper });
+  if (scope.kind === 'unresolved') return unresolvedScopeResponse(scope, res);
+  if (global !== true && scope.kind !== 'tenant') {
+    return res.status(403).json({ error: 'Forbidden: a tenant webhook requires a resolvable tenant (or global:true as SuperAdmin)', code: 'FORBIDDEN' });
+  }
   if (!url || !event) return res.status(400).json({ error: 'url and event required', code: 'VALIDATION' });
   if (invalidWebhookUrl(url)) return res.status(400).json({ error: 'url must be a valid http(s) URL (max 2048 chars)', code: 'VALIDATION' });
   // H3: registering a webhook points future dispatches (with finding data)
@@ -108,31 +136,39 @@ integrationRouter.post('/webhooks', async (req, res) => {
   if (typeof event !== 'string' || !event.trim()) return res.status(400).json({ error: 'event must be a non-empty string', code: 'VALIDATION' });
   if (secret !== undefined && typeof secret !== 'string') return res.status(400).json({ error: 'secret must be a string when provided', code: 'VALIDATION' });
   // S1: stamp the caller's tenant so this webhook fires only for its own
-  // tenant's events. SuperAdmin without a tenant claim registers global.
-  let ownerTenant: string | null = null;
-  try {
-    const { currentTenantId } = await import('../../lib/tenant.js');
-    ownerTenant = await currentTenantId(req as any).catch(() => null);
-  } catch {}
-  const wh = { id: 'wh_' + Math.random().toString(36).slice(2,6), url, event, enabled: true, secret: secret ? '***' : undefined, ...(ownerTenant ? { tenantId: ownerTenant } : {}) };
+  // tenant's events. P1 Task 5: ownership is stamped from the ALREADY-RESOLVED
+  // typed scope above — this block used to re-resolve and, on failure, omit the
+  // field, which the dispatcher read as global.
+  const ownerTenant = scope.kind === 'tenant' ? scope.tenantId : null;
+  const isGlobal = global === true;
+  const wh = {
+    id: 'wh_' + Math.random().toString(36).slice(2,6),
+    url,
+    event,
+    enabled: true,
+    secret: secret ? '***' : undefined,
+    ...(ownerTenant ? { tenantId: ownerTenant } : {}),
+    ...(isGlobal ? { global: true } : {}),
+  };
   webhooks.push(wh);
   res.status(201).json({ webhook: wh });
 });
 
 integrationRouter.post('/webhooks/:id/test', async (req, res) => {
   try {
+    // P1 Task 5: typed scope BEFORE the outbound dispatch. A global seed is
+    // testable by any authenticated caller, but only a caller the platform can
+    // actually place in a tenant may do so — an unresolvable claim used to walk
+    // straight through the `wh.tenantId` guard into a live dispatch.
+    const scope = await resolveTenantScope(req);
+    if (scope.kind === 'unresolved') return unresolvedScopeResponse(scope, res);
     const wh = webhooks.find(w => w.id === req.params.id);
     if (!wh) return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
-    // S1: a tenant may only test its own webhooks (global seeds are testable
-    // by anyone — they never reach the network). Foreign webhooks read as 404.
+    // S1: a tenant may only test its own webhooks (explicitly-global seeds are
+    // testable by anyone — they never reach the network). Foreign webhooks read
+    // as 404.
     if ((req as any)?.user?.role !== 'SuperAdmin' && (wh as any).tenantId) {
-      try {
-        const { currentTenantId } = await import('../../lib/tenant.js');
-        const caller = await currentTenantId(req as any).catch(() => null);
-        if (!caller || String((wh as any).tenantId) !== String(caller)) {
-          return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
-        }
-      } catch {
+      if (scope.kind !== 'tenant' || String((wh as any).tenantId) !== String(scope.tenantId)) {
         return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
       }
     }
@@ -211,23 +247,31 @@ integrationRouter.get('/ticketing/test', (_req, res) => {
 
 // --- Dispatch log — last 5 dispatches (for hub table), tenant-scoped (S1):
 // SuperAdmin sees all; a tenant sees untagged fleet entries plus its own.
-async function callerLogTenant(req: any): Promise<string | null | undefined> {
+//
+// P1 Task 5: a dispatch log entry records WHERE a payload (host, CVE, params)
+// was delivered. A caller the platform cannot place in a tenant is answered
+// 503, not handed the untagged fleet entries.
+async function callerLogTenant(req: any, res: any): Promise<string | null | undefined> {
   if ((req as any)?.user?.role === 'SuperAdmin') return undefined;
-  try {
-    const { currentTenantId } = await import('../../lib/tenant.js');
-    return await currentTenantId(req as any).catch(() => null);
-  } catch {
+  const scope = await resolveTenantScope(req);
+  if (scope.kind === 'unresolved') {
+    unresolvedScopeResponse(scope, res);
     return null;
   }
+  return scope.kind === 'tenant' ? scope.tenantId : null;
 }
 integrationRouter.get('/dispatches', async (req, res) => {
   const limit = Math.min(20, Math.max(1, parseInt(String(req.query.limit || '5'), 10) || 5));
-  const logs = getDispatchLogs(limit, await callerLogTenant(req));
+  const tenant = await callerLogTenant(req, res);
+  if (res.headersSent) return;
+  const logs = getDispatchLogs(limit, tenant);
   res.json({ dispatches: logs, total: logs.length });
 });
 integrationRouter.get('/logs', async (req, res) => {
   const limit = Math.min(20, Math.max(1, parseInt(String(req.query.limit || '5'), 10) || 5));
-  const logs = getDispatchLogs(limit, await callerLogTenant(req));
+  const tenant = await callerLogTenant(req, res);
+  if (res.headersSent) return;
+  const logs = getDispatchLogs(limit, tenant);
   res.json({ logs, dispatches: logs, total: logs.length });
 });
 
@@ -480,6 +524,17 @@ integrationRouter.get('/n8n/workflow', (_req, res) => {
 
 integrationRouter.post('/n8n/test', async (req, res) => {
   try {
+    const findingId = req.body?.findingId;
+    if (findingId !== undefined && (typeof findingId !== 'string' || !findingId.trim())) {
+      return res.status(400).json({ error: 'findingId must be a non-empty string', code: 'VALIDATION' });
+    }
+    // P1 Task 5: typed scope, resolved FIRST — before URL validation, before
+    // DNS, before the finding read. This door sends the selected finding
+    // (hostname, CVE, risk, status) to a third-party webhook, so the order is
+    // the control: a caller whose tenant is unknown is refused before any of it
+    // happens.
+    const scope = await resolveTenantScope(req);
+    if (scope.kind === 'unresolved') return unresolvedScopeResponse(scope, res);
     const url = req.body?.url || process.env.N8N_WEBHOOK_URL;
     if (!url) return res.status(400).json({ error: 'url or N8N_WEBHOOK_URL env required', code: 'VALIDATION' });
     if (invalidWebhookUrl(url)) return res.status(400).json({ error: 'url must be a valid http(s) URL (max 2048 chars)', code: 'VALIDATION' });
@@ -491,32 +546,23 @@ integrationRouter.post('/n8n/test', async (req, res) => {
     } catch {
       return res.status(400).json({ error: 'url host could not be resolved', code: 'VALIDATION' });
     }
-    const findingId = req.body?.findingId;
-    if (findingId !== undefined && (typeof findingId !== 'string' || !findingId.trim())) {
-      return res.status(400).json({ error: 'findingId must be a non-empty string', code: 'VALIDATION' });
-    }
     // Optional real findingId → build the probe from a REAL finding; otherwise send
     // a clearly-labeled synthetic probe (never a fake CVE that looks like a real finding).
     let probe: any;
     let usedFindingId: string | null = null;
     if (findingId) {
-      // Tenant scope (round-7): a write-role user must not exfiltrate another
-      // tenant's finding (host/CVE/risk/status) into an outbound webhook probe.
-      const { currentTenantId } = await import('../../lib/tenant.js');
-      const callerTenant = await currentTenantId(req as any);
+      // Tenant scope (round-7), now typed: a write-role user must not exfiltrate
+      // another tenant's finding (host/CVE/risk/status) into an outbound webhook
+      // probe. The in-memory fallback is GONE — those rows carry no tenant
+      // attribution, so serving one answered "yes, this finding is yours" for
+      // every caller, which is how the foreign-finding fallback leaked.
+      const callerTenant = scope.kind === 'tenant' ? scope.tenantId : null;
       const found: any = await withDb(async () => {
         return prisma.finding.findFirst({
           where: { id: findingId, ...(callerTenant ? { tenantId: callerTenant } : {}) },
           include: { vulnerability: true, device: true },
         });
-      }, async () => {
-        try {
-          const mod: any = await import('../vuln/routes.js');
-          return (mod.findings || []).find((f: any) => f.id === findingId) || null;
-        } catch {
-          return null;
-        }
-      });
+      }, async () => null);
       if (!found) return res.status(404).json({ error: 'Finding not found' });
       const vuln = found.vulnerability || {};
       const cve = vuln.cveId || found.cveId || found.cve || 'unknown';

@@ -32,7 +32,7 @@ import { checkIdempotency, storeIdempotency, getIdempotencyKeyFromReq } from '..
 import { capArray } from '../../lib/cap.js';
 import { VmrError, toErrorBody, warn } from '../../lib/errors.js';
 import { markAlive } from '../../lib/liveness.js';
-import { currentTenantId } from '../../lib/tenant.js';
+import { currentTenantId, resolveTenantScope, unresolvedScopeResponse } from '../../lib/tenant.js';
 
 export const remediationRouter = Router();
 
@@ -571,14 +571,16 @@ remediationRouter.get('/', async (req, res) => {
   const sortKey = sortDef ? sortRaw : 'created';
   const sortDir: 'asc' | 'desc' = dirRaw === 'asc' || dirRaw === 'desc' ? dirRaw : (sortDef ? sortDef.defaultDir : 'desc');
   const sortOrder = SORT_KEYS[sortKey].order;
+  // P1 Task 5: typed scope, resolved BEFORE any query. The old comment admitted
+  // the defect — "unresolvable tenant → no filter … (fail-open matches sibling
+  // list routes)" — and a sibling that widens is still a leak: the queue is a
+  // list of every task on the platform, including another tenant's hosts and
+  // remediation payloads.
+  const scope = await resolveTenantScope(req, { allowPlatform: true });
+  if (scope.kind === 'unresolved') return unresolvedScopeResponse(scope, res);
   const data = await withDb(async () => {
-    // Request-tenant scoping (was: hardcoded {name:'default'} — tenant-B
-    // operators saw tenant-A tasks). Unresolvable tenant → no filter only
-    // when no tenant resolves at all (fail-open matches sibling list routes;
-    // deviceId/status filters still apply).
-    const tenantId = await currentTenantId(req);
     const where: any = {};
-    if (tenantId) where.tenantId = tenantId;
+    if (scope.kind === 'tenant') where.tenantId = scope.tenantId;
     if (status === 'in_progress') where.status = { in: ['dispatched', 'executing'] };
     else if (status) where.status = status;
     if (deviceId) where.deviceId = deviceId;
@@ -589,6 +591,9 @@ remediationRouter.get('/', async (req, res) => {
     return { tasks: filtered.slice(offset, offset + limit), total, limit, offset, sort: sortKey, dir: sortDir, source: 'db' };
   }, async () => {
     let tasks: any[] = (remediationRouter as any).memoryTasks || [];
+    // Same tenant predicate as the DB arm: a degraded store is not a licence to
+    // serve the whole platform.
+    if (scope.kind === 'tenant') tasks = tasks.filter(t => String((t as any).tenantId || '') === String(scope.tenantId));
     if (status === 'in_progress') tasks = tasks.filter(t => ['dispatched', 'executing'].includes(t.status));
     else if (status) tasks = tasks.filter(t => t.status === status);
     if (deviceId) tasks = tasks.filter(t => t.deviceId === deviceId);
@@ -617,10 +622,13 @@ remediationRouter.get('/counts', async (req, res) => {
   const deviceId = typeof req.query.deviceId === 'string' && req.query.deviceId.trim()
     ? req.query.deviceId.trim()
     : undefined;
+  // P1 Task 5: a count is still a disclosure — the badges are an existence
+  // oracle for another tenant's queue. Typed gate before the groupBy.
+  const scope = await resolveTenantScope(req, { allowPlatform: true });
+  if (scope.kind === 'unresolved') return unresolvedScopeResponse(scope, res);
   const data = await withDb(async () => {
-    const tenantId = await currentTenantId(req);
     const where: any = {};
-    if (tenantId) where.tenantId = tenantId;
+    if (scope.kind === 'tenant') where.tenantId = scope.tenantId;
     if (deviceId) where.deviceId = deviceId;
     // groupBy overloads reject the narrowed tuple on this generated client;
     // any-cast matches the file's warn-by-design any convention for payloads.
@@ -635,6 +643,7 @@ remediationRouter.get('/counts', async (req, res) => {
     return { counts, total, source: 'db' };
   }, async () => {
     let tasks: any[] = (remediationRouter as any).memoryTasks || [];
+    if (scope.kind === 'tenant') tasks = tasks.filter((t) => String((t as any)?.tenantId || '') === String(scope.tenantId));
     if (deviceId) tasks = tasks.filter((t) => String((t as any)?.deviceId) === deviceId);
     const counts: Record<string, number> = {};
     for (const t of tasks) counts[String((t as any)?.status)] = (counts[String((t as any)?.status)] || 0) + 1;
@@ -716,7 +725,13 @@ remediationRouter.post('/preview', async (req: any, res) => {
   const { getRemediationBreaker } = await import('./breaker-instance.js');
   const breaker = getRemediationBreaker().snapshot();
 
-  const callerTenant = await (async () => { const { currentTenantId } = await import('../../lib/tenant.js'); return currentTenantId(req); })();
+  // P1 Task 5: typed scope. The old `callerTenant || '__unresolved__'` sent
+  // preview at a predicate that matched nothing, which is fail-closed but
+  // indistinguishable from "you have no candidates" — an operator could not
+  // tell a mis-scoped request from a quiet fleet.
+  const scope = await resolveTenantScope(req, { allowPlatform: true });
+  if (scope.kind === 'unresolved') return unresolvedScopeResponse(scope, res);
+  const callerTenant = scope.kind === 'tenant' ? scope.tenantId : null;
   const pol: any = await policyScoped('auto_remediate', callerTenant);
   const cfg: any = pol ? (typeof pol.configJson === 'string' ? JSON.parse(pol.configJson) : pol.configJson) : {};
   const policy = pol ? { id: pol.id, riskThreshold: cfg.riskThreshold ?? 90, requireApproval: cfg.requireApproval !== false, allowActions: cfg.allowActions || ['pkg_update'] } : null;
@@ -731,7 +746,7 @@ remediationRouter.post('/preview', async (req: any, res) => {
   const isSuper = String((req as any).user?.role || '') === 'SuperAdmin';
   if (globalEnabled && policy && !breaker.tripped && (policy.allowActions.includes('pkg_update') || policy.allowActions.includes('software_remove'))) {
     const findings = await prisma.finding.findMany({
-      where: { status: 'open', ...(isSuper ? {} : { tenantId: callerTenant || '__unresolved__' }) },
+      where: { status: 'open', ...(callerTenant ? { tenantId: callerTenant } : {}) },
       include: { device: { include: { agent: { select: { lastHeartbeat: true } } } }, vulnerability: true },
       take: 500,
       orderBy: { riskScore: 'desc' },
@@ -799,15 +814,19 @@ remediationRouter.post('/bulk-create', async (req: any, res) => {
     return res.status(403).json({ error: 'Forbidden: Operator+ required for bulk remediation', code: 'FORBIDDEN' });
   }
   if (!(await isDbAvailable())) return res.status(503).json({ error: 'DB unavailable', code: 'DB_UNAVAILABLE' });
+  // P1 Task 5: refuse BEFORE the first finding read. The old
+  // `callerTenant || 't_default'` + `if (callerTenant && ...)` pair meant an
+  // unidentifiable caller got a default-tenant stamp AND a skipped tenant
+  // guard — i.e. it could queue work against another tenant's findings.
+  const scope = await resolveTenantScope(req);
+  if (scope.kind === 'unresolved') return unresolvedScopeResponse(scope, res);
+  const callerTenant = scope.tenantId;
   const ids = Array.isArray(req.body?.findingIds) ? (req.body.findingIds as unknown[]).slice(0, 100).map(String) : [];
   if (!ids.length) return res.status(400).json({ error: 'findingIds (non-empty array) required', code: 'VALIDATION' });
   const created: any[] = [];
   const skipped: any[] = [];
-  const { currentTenantId } = await import('../../lib/tenant.js');
   const { firstFixed } = await import('../../lib/finding-package.js');
-  const callerTenant = await currentTenantId(req);
-  let tenantId = callerTenant || 't_default';
-  try { if (!callerTenant) { const t: any = await prisma.tenant.findFirst({ where: { name: 'default' } }); tenantId = t?.id || tenantId; } } catch {}
+  const tenantId = callerTenant;
   const isSqlite = isSqliteUrl();
   for (const fid of ids) {
     try {

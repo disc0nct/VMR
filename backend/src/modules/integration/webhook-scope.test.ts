@@ -5,6 +5,7 @@ import { app } from '../../main.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { webhooks } from './routes.js';
 import { dispatch } from './dispatcher.js';
+import { ensureTestUser, testToken } from '../../../tests/jwt-test-helper.js';
 
 /**
  * S1 lock: webhooks are tenant-owned. A tenant registers -> stamped with its
@@ -80,6 +81,126 @@ describe('webhook tenant scoping (S1)', () => {
     } finally {
       removeWebhook(wa.id);
       removeWebhook(wb.id);
+    }
+  }, 30000);
+});
+
+/**
+ * P1 Task 5 — a webhook's OWNERSHIP is a stamped decision, never an absence.
+ *
+ * Pre-fix, `POST /webhooks` stamped `tenantId: <resolved>` and, when the
+ * caller's tenant did not resolve, simply omitted the field. The dispatcher
+ * then read `!w.tenantId` as "global, matches everything", so a request whose
+ * tenant could not be identified created a platform-wide matcher that received
+ * every tenant's findings. Absent ownership is now invalid, not global:
+ * `global: true` is an explicit, SuperAdmin-only claim.
+ */
+describe('unowned webhooks are refused, and absence of ownership is not global', () => {
+  /** A claim that names no tenant, and has never named one. */
+  const ghostClaim = `t_wh_ghost_${uid()}`;
+  let op: string;
+  let sa: string;
+
+  beforeAll(async () => {
+    expect(await isDbAvailable(), 'test.db required').toBe(true);
+    op = `wh-op-${uid()}`;
+    sa = `wh-sa-${uid()}`;
+    await ensureTestUser(op, 'Operator');
+    await ensureTestUser(sa, 'SuperAdmin');
+  });
+
+  it('registration with an unresolvable tenant is refused and creates no matcher', async () => {
+    expect(await isDbAvailable(), 'test.db required').toBe(true);
+    const before = webhooks.length;
+    const r = await request(app).post('/api/v1/integrations/webhooks')
+      .set('Authorization', `Bearer ${testToken({ sub: op, role: 'Operator', tenantId: ghostClaim })}`)
+      .send({ url: 'https://example.com/unowned', event: 'finding.created' });
+    expect(r.status).toBe(503);
+    expect(r.body.code).toBe('TENANT_SCOPE_UNRESOLVED');
+    // The whole point: no row, therefore no global matcher.
+    expect(webhooks.length).toBe(before);
+    expect(webhooks.some((w: any) => String(w.url || '').includes('unowned'))).toBe(false);
+  }, 30000);
+
+  it('a webhook with neither an owner nor an explicit global claim never matches', async () => {
+    expect(await isDbAvailable(), 'test.db required').toBe(true);
+    const orphan: any = { id: `wh_orphan_${uid()}`, url: 'https://hook-test.example.com/orphan', event: 's1.orphan', enabled: true };
+    const explicitGlobal: any = { id: `wh_global_${uid()}`, url: 'https://hook-test.example.com/global', event: 's1.orphan', enabled: true, global: true };
+    webhooks.push(orphan, explicitGlobal);
+    try {
+      const r = await dispatch('s1.orphan', { tenantId: T_A, marker: 'no-owner' });
+      const hit = (r.results || []).map((x: any) => x.webhookId);
+      expect(hit).not.toContain(orphan.id);
+      expect(hit).toContain(explicitGlobal.id);
+    } finally {
+      removeWebhook(orphan.id);
+      removeWebhook(explicitGlobal.id);
+    }
+  }, 30000);
+
+  it('an unresolvable tenant cannot list or test webhooks either', async () => {
+    expect(await isDbAvailable(), 'test.db required').toBe(true);
+    const token = `Bearer ${testToken({ sub: op, role: 'Operator', tenantId: ghostClaim })}`;
+    const list = await request(app).get('/api/v1/integrations/webhooks').set('Authorization', token);
+    expect(list.status).toBe(503);
+    expect(list.body.code).toBe('TENANT_SCOPE_UNRESOLVED');
+    const testCall = await request(app).post('/api/v1/integrations/webhooks/wh_001/test').set('Authorization', token).send({});
+    expect(testCall.status).toBe(503);
+  }, 30000);
+
+  it('global:true requires SuperAdmin, and a resolvable tenant is always stamped', async () => {
+    expect(await isDbAvailable(), 'test.db required').toBe(true);
+    // A tenant Operator asking for a platform-wide matcher: refused.
+    const asGlobal = await request(app).post('/api/v1/integrations/webhooks')
+      .set('Authorization', `Bearer ${testToken({ sub: op, role: 'Operator', tenantId: T_A })}`)
+      .send({ url: 'https://example.com/ask-global', event: 'finding.created', global: true });
+    expect(asGlobal.status).toBe(403);
+
+    // A SuperAdmin asking for one explicitly: created, and marked global.
+    const saGlobal = await request(app).post('/api/v1/integrations/webhooks')
+      .set('Authorization', `Bearer ${testToken({ sub: sa, role: 'SuperAdmin', tenantId: ghostClaim })}`)
+      .send({ url: 'https://example.com/sa-global', event: 'finding.created', global: true });
+    try {
+      expect(saGlobal.status).toBe(201);
+      expect(saGlobal.body.webhook.global).toBe(true);
+    } finally {
+      if (saGlobal.body?.webhook?.id) removeWebhook(saGlobal.body.webhook.id);
+    }
+
+    // A resolvable tenant is stamped, so the matcher is not platform-wide.
+    const owned = await request(app).post('/api/v1/integrations/webhooks')
+      .set('Authorization', `Bearer ${testToken({ sub: op, role: 'Operator', tenantId: T_A })}`)
+      .send({ url: 'https://example.com/owned', event: 'finding.created' });
+    try {
+      expect(owned.status).toBe(201);
+      expect(owned.body.webhook.tenantId).toBe(T_A);
+      expect(owned.body.webhook.global).toBeFalsy();
+    } finally {
+      if (owned.body?.webhook?.id) removeWebhook(owned.body.webhook.id);
+    }
+  }, 30000);
+
+  it('the n8n probe cannot export a foreign finding through an unresolvable scope', async () => {
+    expect(await isDbAvailable(), 'test.db required').toBe(true);
+    const foreignFinding = `fnd_wh_foreign_${uid()}`;
+    const vulnCve = `CVE-2099-WHF${uid().toUpperCase()}`;
+    const v: any = await prisma.vulnerability.create({ data: { cveId: vulnCve } as any });
+    const dev: any = await prisma.device.create({
+      data: { id: `dev_wh_foreign_${uid()}`, tenantId: T_B, hostname: 'wh-foreign', os: 'Linux', osVersion: '2099', arch: 'x64' } as any,
+    });
+    await prisma.finding.create({ data: { id: foreignFinding, tenantId: T_B, deviceId: dev.id, vulnerabilityId: v.id, status: 'open' } as any });
+    try {
+      const r = await request(app).post('/api/v1/integrations/n8n/test')
+        .set('Authorization', `Bearer ${testToken({ sub: op, role: 'Operator', tenantId: ghostClaim })}`)
+        .send({ url: 'https://hook-test.example.com/probe', findingId: foreignFinding });
+      expect(r.status).toBe(503);
+      expect(r.body.code).toBe('TENANT_SCOPE_UNRESOLVED');
+      expect(JSON.stringify(r.body)).not.toContain(foreignFinding);
+      expect(JSON.stringify(r.body)).not.toContain(vulnCve);
+    } finally {
+      await prisma.finding.deleteMany({ where: { id: foreignFinding } }).catch(() => {});
+      await prisma.vulnerability.deleteMany({ where: { id: v.id } }).catch(() => {});
+      await prisma.device.deleteMany({ where: { id: dev.id } }).catch(() => {});
     }
   }, 30000);
 });

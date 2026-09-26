@@ -13,7 +13,9 @@ function forbiddenFetch() {
 }
 
 function pushWebhook(wh: any) {
-  webhooks.push(wh);
+  // P1 Task 5: the dispatcher treats a row with NO ownership as invalid, not
+  // global. These fixtures are platform-wide by intent, so they say so.
+  webhooks.push(wh.global === true ? wh : { ...wh, global: true });
   return () => {
     const i = webhooks.findIndex((w: any) => w.id === wh.id);
     if (i >= 0) webhooks.splice(i, 1);

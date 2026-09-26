@@ -4,7 +4,7 @@ import { toErrorBody } from '../../lib/errors.js';
 import { findingRiskFor } from '../../lib/finding-risk.js';
 import { deriveFindingPackage } from '../../lib/finding-package.js';
 import { FINDING_OPERATOR_CLOSED, FINDING_STATUSES } from '../../lib/statuses.js';
-import { currentTenantId } from '../../lib/tenant.js';
+import { currentTenantId, resolveTenantScope, unresolvedScopeResponse } from '../../lib/tenant.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb, parseJsonField, isSqliteUrl } from '../../lib/db.js';
 import { matchesVuln, buildAliasIndex, candidateVulns } from '../../lib/version.js';
@@ -235,12 +235,19 @@ vulnRouter.get('/', async (req, res) => {
     // relation sort: { vulnerability: { cveId: null } } -> inject direction
     return [{ vulnerability: { cveId: sortDir } }];
   };
+  // P1 Task 5: the tenant scope is resolved ONCE, as a typed result, BEFORE
+  // any query. `currentTenantId` returned `string | null` and the old
+  // `if (tenantId) where.tenantId = tenantId` therefore read an unidentifiable
+  // caller as "no predicate" — a garbage or absent claim silently returned the
+  // platform's findings. `platform` is the ONLY shape allowed to omit the
+  // predicate, and it requires an explicit SuperAdmin decision.
+  const scope = await resolveTenantScope(req, { allowPlatform: true });
+  if (scope.kind === 'unresolved') return unresolvedScopeResponse(scope, res);
   const result = await withDb(async () => {
     // Request-tenant scoping (was: hardcoded {name:'default'} — tenant-B read
-    // tenant-A findings). getExcludedCves below already uses currentTenantId.
-    const tenantId = await currentTenantId(req);
+    // tenant-A findings). getExcludedCves below reads the same scope.
     const where: any = {};
-    if (tenantId) where.tenantId = tenantId;
+    if (scope.kind === 'tenant') where.tenantId = scope.tenantId;
     // status filter: 'All' means no filter; operator-closed findings
     // (dismissed / false_positive / risk_accepted) are hidden unless
     // includeDismissed=true (wrap string filters in {in:[...]} so the two
@@ -279,7 +286,7 @@ vulnRouter.get('/', async (req, res) => {
     const vulnCond: any = {};
     if (kev !== undefined) vulnCond.kev = kev;
     if (!includeDismissed) {
-      const excluded = await getExcludedCves(await currentTenantId(req));
+      const excluded = await getExcludedCves(scope.kind === 'tenant' ? scope.tenantId : null);
       if (excluded.size) vulnCond.cveId = { notIn: [...excluded] };
     }
     if (Object.keys(vulnCond).length) where.vulnerability = vulnCond;
@@ -450,7 +457,7 @@ vulnRouter.get('/', async (req, res) => {
       filtered = filtered.filter(f => f.firstSeen && new Date(f.firstSeen) <= dTo);
     }
     if (!includeDismissed) {
-      const excluded = await getExcludedCves(await currentTenantId(req));
+      const excluded = await getExcludedCves(scope.kind === 'tenant' ? scope.tenantId : null);
       if (excluded.size) {
         filtered = filtered.filter(f => !excluded.has(String(f.vulnerability.cveId).toUpperCase()));
       }
@@ -707,7 +714,12 @@ vulnRouter.post('/bulk', async (req, res) => {
   // Optimized batch triage: ONE request for up to 100 findings (single HTTP
   // round-trip; per-row indexed updates; serial hash-chained audits).
   const { role, actorId } = getRoleFromReq(req);
-  const tenantId = await currentTenantId(req);
+  // P1 Task 5: refuse BEFORE touching any row. A bulk dismiss is a write, and
+  // "I could not tell which tenant this is" must not be resolved into "any
+  // tenant" by the per-row guard below.
+  const scope = await resolveTenantScope(req, { allowPlatform: true });
+  if (scope.kind === 'unresolved') return unresolvedScopeResponse(scope, res);
+  const tenantId = scope.kind === 'tenant' ? scope.tenantId : null;
   const b: any = req.body ?? {};
   const ids = b.ids;
   if (!Array.isArray(ids) || ids.length === 0 || ids.length > 100 || !ids.every((x: any) => typeof x === 'string')) {
@@ -736,7 +748,11 @@ vulnRouter.post('/bulk', async (req, res) => {
 
 vulnRouter.post('/:id/triage', async (req, res) => {
   const { role, actorId } = getRoleFromReq(req);
-  const tenantId = await currentTenantId(req);
+  // P1 Task 5: same typed gate as the bulk door — a triage write with an
+  // unidentifiable tenant is refused, never attempted against every tenant.
+  const scope = await resolveTenantScope(req, { allowPlatform: true });
+  if (scope.kind === 'unresolved') return unresolvedScopeResponse(scope, res);
+  const tenantId = scope.kind === 'tenant' ? scope.tenantId : null;
   try {
     res.json(await triageFindingById(req.params.id, { role, actorId, tenantId, status: req.body?.status, dismissedReason: req.body?.dismissedReason }));
   } catch (e: any) {
