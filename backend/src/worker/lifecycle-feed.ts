@@ -24,6 +24,11 @@
  * transaction; cross-replica run ownership (audit WK-021) is the Task 18
  * lease's job and is deliberately NOT duplicated here.
  *
+ * When the status write cannot land, the pass reports `statusRecorded: false`
+ * and getFeedStatus() serves a fail-closed view instead of the previous pass's
+ * `ok` — a contended write must never read as a healthy feed. See
+ * lifecycle-feed-status.ts for the bounded retry / marker / in-process ladder.
+ *
  * 3-date mapping (docs/eol-detection-prompt.md appendix — the feed's `eol`
  * field is NOT standard-end for every product):
  * - debian: eolDate comes from the feed `support` field (standard end), NOT
@@ -55,11 +60,14 @@ import {
   KEY_RUN,
   KEY_STATUS,
   KEY_UPDATED_AT,
+  UNRECORDED_AGGREGATE,
   deriveFeedStatus,
   newRunId,
   parseProductStates,
   parseRunState,
   persistFeedStatus,
+  unrecordedDetail,
+  unrecordedFeedPass,
   type FeedAggregate,
   type FeedRunState,
   type ProductOutcome,
@@ -128,6 +136,15 @@ export interface FeedRefreshResult {
   /** Identifier of this pass, stamped into the persisted run record. */
   runId: string;
   detail: string;
+  /**
+   * Whether this pass's VERDICT reached the database. Separate from
+   * `aggregate` on purpose: `aggregate` describes the sync (known, and returned
+   * to the caller even if nothing could be written), this describes whether the
+   * console's copy of it is real. A caller that needs to warn must check this.
+   */
+  statusRecorded: boolean;
+  /** Bounded cause when the verdict could not be recorded; null otherwise. */
+  statusError: string | null;
 }
 
 export interface FeedStatus {
@@ -140,6 +157,12 @@ export interface FeedStatus {
   /** Products whose last clean run is older than the staleness window. */
   staleProducts: string[];
   runId: string | null;
+  /**
+   * Set when a pass ran and its verdict could NOT be recorded, so the console
+   * view below is the previous pass's data plus a fail-closed status rather than
+   * that previous pass's `ok`. Null whenever the persisted status is the truth.
+   */
+  unrecordedSince: string | null;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -311,6 +334,10 @@ export async function refreshLifecycleFeed(products: readonly string[] = FEED_PR
     writeFailures: 0,
     runId,
     detail: '',
+    // Fail-closed default: a result that never reached finish() (impossible
+    // today, and a lie if it happened) must read as "not recorded", not ok.
+    statusRecorded: false,
+    statusError: null,
   };
   // One record per product, in feed order. A product counts as clean only when
   // it fetched AND every cycle write succeeded.
@@ -348,7 +375,12 @@ export async function refreshLifecycleFeed(products: readonly string[] = FEED_PR
       failed: decision.failed,
       total: decision.total,
     };
-    await persistFeedStatus({ decision, run, outcomes, now: nowIso });
+    // persistFeedStatus never rejects, so this await is not a throw risk. It IS
+    // awaited to the end: the caller must never see the verdict before it is
+    // (or is known not to be) durable.
+    const persisted = await persistFeedStatus({ decision, run, outcomes, now: nowIso });
+    out.statusRecorded = persisted.recorded;
+    out.statusError = persisted.error;
     return out;
   };
 
@@ -442,12 +474,18 @@ export async function refreshLifecycleFeed(products: readonly string[] = FEED_PR
     }
 
     const result = await finish(new Date().toISOString());
+    // Both audit payloads carry whether the verdict was RECORDED. A pass that
+    // synced everything but could not write its own status is the case a
+    // console.warn used to swallow, and the audit trail is where an operator
+    // looks for it weeks later.
     if (result.aggregate === 'error') {
       await auditFeed('lifecycle.feed_failed', {
         failed: result.failed,
         failedProducts: result.failedProducts,
         error: outcomes.find((o) => o.error)?.error ?? null,
         runId,
+        statusRecorded: result.statusRecorded,
+        statusError: result.statusError,
       });
     } else {
       await auditFeed('lifecycle.feed_updated', {
@@ -459,6 +497,8 @@ export async function refreshLifecycleFeed(products: readonly string[] = FEED_PR
         disagreements: result.disagreements,
         aggregate: result.aggregate,
         runId,
+        statusRecorded: result.statusRecorded,
+        statusError: result.statusError,
       });
     }
     return result;
@@ -484,14 +524,25 @@ export async function getFeedStatus(): Promise<FeedStatus> {
     .filter(([, s]) => !s.lastSuccessAt || now - new Date(s.lastSuccessAt).getTime() > LIFECYCLE_FEED_STALE_AFTER_MS)
     .map(([p]) => p)
     .sort();
+  // A pass whose verdict never reached the database leaves the persisted status
+  // describing the PREVIOUS pass. Reporting that verbatim is the defect: the
+  // console said `ok` over a feed that was not running, and `updatedAt` only
+  // trips the 14-day warning weeks later. So the view fails closed — the
+  // persisted verdict is replaced by the one thing that is certainly true
+  // (this pass is unrecorded) until a full record lands. `updatedAt`,
+  // `products` and `staleProducts` are deliberately NOT rewritten: they still
+  // describe the last pass that really landed, and blanking them would destroy
+  // the last-known-good data the console is using to show staleness at all.
+  const unrecorded = unrecordedFeedPass();
   return {
     updatedAt: byKey.get(KEY_UPDATED_AT) ?? null,
-    status: byKey.get(KEY_STATUS) ?? null,
-    detail: byKey.get(KEY_DETAIL) ?? null,
+    status: unrecorded ? UNRECORDED_AGGREGATE : (byKey.get(KEY_STATUS) ?? null),
+    detail: unrecorded ? unrecordedDetail(unrecorded.error) : (byKey.get(KEY_DETAIL) ?? null),
     rows,
     products,
     staleProducts,
     runId: run?.runId ?? null,
+    unrecordedSince: unrecorded?.at ?? null,
   };
 }
 
