@@ -161,7 +161,10 @@ jobs:
   # suite is documented as 5.1 and `mklink /J` output is parsed as text.
   e2e-contract:
     runs-on: windows-latest
-    timeout-minutes: 45
+    # Measured 39m52s on a machine running 10 other test lanes; ~12 min quiet.
+    # 45 would have been a coin flip, and a timeout here looks like a red gate
+    # rather than the slowness it is.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
