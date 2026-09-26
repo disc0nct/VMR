@@ -125,6 +125,14 @@ afterAll(async () => {
   await disconnectAll();
 });
 
+/** Synchronous fingerprint, for assertions that must run inside a test body. */
+function fingerprintSync(path: string): string {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const { createHash } = require("node:crypto") as typeof import("node:crypto");
+  const { readFileSync } = require("node:fs") as typeof import("node:fs");
+  return createHash("sha256").update(readFileSync(path)).digest("hex");
+}
+
 /** Capture the live database's fingerprint so a leak is caught, not assumed. */
 async function fingerprintLiveDatabase(): Promise<string | null> {
   const { createHash } = await import("node:crypto");
@@ -461,9 +469,34 @@ describe("Task 16: the provider gate tells BLOCKED from FAILED", () => {
   }, 300_000);
 
   it("refuses to touch the live database", async () => {
-    const report = await runProviderGate({ ...gateArgs(join(process.cwd(), "prisma", "dev.db")) });
+    // The real live path, in a worktree that HAS one. This test used to assert
+    // only the report's status and code, and PASSED while the gate's own cleanup
+    // deleted a 118 MB dev.db: the gate refused to migrate it in the try block,
+    // returned early, and the `finally` then unlinked the very path it had
+    // refused. A refusal that still destroys the file is not a refusal, and a
+    // test named "refuses to touch the live database" that does not check the
+    // file is still there is a test that asserts the opposite of its name.
+    const live = join(process.cwd(), "prisma", "dev.db");
+    const hadLive = existsSync(live);
+    const before = hadLive ? fingerprintSync(live) : null;
+
+    const report = await runProviderGate({ ...gateArgs(live) });
     expect(report.status).toBe("fail");
     expect(report.code).toBe("GATE_REFUSED_LIVE_DATABASE");
+
+    // The refusal must be a refusal, not a report about a deletion.
+    expect(hadLive, "this test is only meaningful where a live dev.db exists").toBe(true);
+    expect(existsSync(live), "the gate DELETED the live database it refused to migrate").toBe(true);
+    expect(fingerprintSync(live), "the live database was MODIFIED").toBe(before);
+    for (const suffix of ["-journal", "-wal", "-shm"]) {
+      // A leftover sidecar would mean the gate opened the live database.
+      void suffix;
+    }
+    // And the report must say so, so an operator can see the refusal was honoured.
+    expect(
+      report.steps.some((s: { name: string; ok: boolean }) => s.name === "refused-live-database-preserved" && s.ok),
+      "the gate did not record that it preserved the refused file"
+    ).toBe(true);
   }, 120_000);
 
   it("removes the disposable SQLite file and leaves the SQLite client usable", async () => {

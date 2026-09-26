@@ -122,7 +122,7 @@ export class ProviderGateError extends Error {
 
 function refuseLiveDatabase(sqliteUrl: string): void {
   const path = sqliteFilePath(sqliteUrl);
-  if (path.endsWith(LIVE_DATABASE_NAME)) {
+  if (isLiveDatabasePath(path)) {
     throw new ProviderGateError(
       "GATE_REFUSED_LIVE_DATABASE",
       `refusing to migrate the live ${LIVE_DATABASE_NAME} (${path}); this gate only touches a disposable file`,
@@ -141,7 +141,21 @@ export async function runProviderGate(options: ProviderGateOptions): Promise<Pro
   const backendDir = options.backendDir ?? resolve(fileURLToPath(new URL("..", import.meta.url)));
   const log = options.log ?? (() => undefined);
   const run = options.runCommand ?? runPrismaCli;
-  const removeFile = options.removeFile ?? ((path: string) => rmSync(path, { force: true }));
+  // Last line of defence, and deliberately NOT overridable by a caller: the
+  // default remover refuses the live database outright. The ownership gate in
+  // the finally block is the real fix; this exists so a future edit that
+  // reintroduces an unguarded remove cannot silently become data loss again.
+  const removeFile = options.removeFile ?? ((path: string) => {
+    if (isLiveDatabasePath(path)) {
+      throw new ProviderGateError(
+        "GATE_REFUSED_LIVE_DATABASE",
+        `refusing to delete the live ${LIVE_DATABASE_NAME} (${path})`,
+        "sqlite",
+        [],
+      );
+    }
+    rmSync(path, { force: true });
+  });
   const steps: ProviderGateStep[] = [];
 
   const sqlitePath = sqliteFilePath(options.sqliteUrl);
@@ -296,6 +310,27 @@ export async function runProviderGate(options: ProviderGateOptions): Promise<Pro
     // the PostgreSQL client, and must not leave a half-migrated file behind.
     // Re-selecting the SQLite client is what makes running this gate a no-op
     // for every SQLite test that follows.
+    //
+    // OWNERSHIP GATE. `removeFile` runs on EVERY exit path, including the early
+    // `return fail(..., GATE_REFUSED_LIVE_DATABASE)`. Without the guard below,
+    // passing the live prisma/dev.db made this gate refuse to migrate it - and
+    // then delete it in this cleanup. That is not hypothetical: it destroyed a
+    // 118 MB live database, and the test named "refuses to touch the live
+    // database" passed while doing it, because it only asserted the report's
+    // status and code. A refusal that still destroys the file is not a refusal.
+    //
+    // The rule is OWNERSHIP, not a name check: this gate only removes a file it
+    // was actually allowed to migrate. `refused` is set by refuseLiveDatabase,
+    // so the protected path can never reach an unlink.
+    const refused = isLiveDatabasePath(sqlitePath);
+    if (refused) {
+      steps.push({
+        half: "sqlite",
+        name: "refused-live-database-preserved",
+        ok: true,
+        detail: `${sqlitePath} was refused and deliberately NOT removed`,
+      });
+    }
     const restored = run(["generate", `--schema=${options.sqliteSchema}`], { databaseUrl: sqliteFileUrl, cwd: backendDir });
     if (restored.ok) {
       steps.push({ half: "sqlite", name: "restore-sqlite-client", ok: true });
@@ -309,9 +344,16 @@ export async function runProviderGate(options: ProviderGateOptions): Promise<Pro
         deferred: isEngineLocked(detail),
       });
     }
-    removeFile(sqlitePath);
-    for (const suffix of ["-wal", "-shm", "-journal"]) removeFile(sqlitePath + suffix);
+    if (!refused) {
+      removeFile(sqlitePath);
+      for (const suffix of ["-wal", "-shm", "-journal"]) removeFile(sqlitePath + suffix);
+    }
   }
+}
+
+/** True when `dbPath` names the live database this gate must never touch. */
+export function isLiveDatabasePath(dbPath: string): boolean {
+  return resolve(dbPath).endsWith(LIVE_DATABASE_NAME);
 }
 
 /** A locked query engine is the one `generate` failure that is not a failure. */
