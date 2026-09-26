@@ -156,6 +156,66 @@ describe('ingest queue', () => {
     }
   }, 60000);
 
+  it('journals exactly one terminal outcome per job, and it is the last line', async () => {
+    // The journal is what recovery trusts, so a transition that publishes state
+    // before its journal line leaves a record the durable trail cannot explain
+    // (a `dead` record with no `dead` event is a dead-letter nobody can ever
+    // account for). The other way this breaks is a second terminal line for one
+    // job: GET /devices/ingest/:jobId answers from the LAST journal line when the
+    // payload is gone, so a completed job would read as dead. Both terminal paths
+    // are checked here, and the claim carries its owner so an operator can see
+    // which process ingested a host.
+    if (!(await isDbAvailable())) return;
+    const prevBase = process.env.VMR_INGEST_RETRY_BASE_MS;
+    process.env.VMR_INGEST_RETRY_BASE_MS = '100';
+    const deviceId = 'dev_ing_q_' + uid();
+    const cve = 'CVE-2099-INGQT' + uid().toUpperCase();
+    const okId = 'dev_ing_gone_' + uid();
+    let jobId = '';
+    let deadId = '';
+    const terminal = (id: string) => readJournalEntries(id).map((e: any) => e.event);
+    try {
+      await createDevice(deviceId);
+      jobId = await enqueueIngestJob(deviceId, trivyBody(cve, 'ingqtrn' + uid()));
+      // No device row, so every attempt fails and the job dead-letters.
+      deadId = await enqueueIngestJob(okId, trivyBody('CVE-2099-INGQTZ' + uid().toUpperCase(), 'ingqtrnd'));
+      startIngestWorker({ concurrency: 2, pollMs: 50 });
+
+      expect(await waitForIngestJob(jobId, 30000)).toBe('done');
+      expect(await waitForIngestJob(deadId, 30000)).toBe('dead');
+
+      // Completed: the payload is gone, so the journal is the whole account.
+      const ok = terminal(jobId);
+      expect(ok[0]).toBe('enqueued');
+      expect(ok.filter((e) => e === 'claimed')).toHaveLength(1);
+      expect(ok.filter((e) => e === 'done' || e === 'dead')).toHaveLength(1);
+      expect(ok[ok.length - 1]).toBe('done');
+      expect(getIngestJob(jobId)).toBeNull();
+
+      // Dead-lettered: the record survives and must agree with the journal.
+      const dead = terminal(deadId);
+      expect(dead.filter((e) => e === 'done' || e === 'dead')).toHaveLength(1);
+      expect(dead[dead.length - 1]).toBe('dead');
+      expect(getIngestJob(deadId)?.status).toBe('dead');
+      expect(getIngestJob(deadId)?.attempts).toBe(3);
+
+      // Every claim names the process that took it: on a shared queue that is
+      // the only way to tell one ingest from two.
+      for (const id of [jobId, deadId]) {
+        const claim = readJournalEntries(id).find((e: any) => e.event === 'claimed');
+        expect(claim).toBeTruthy();
+        expect(typeof claim.owner).toBe('string');
+        expect(claim.owner.length).toBeGreaterThan(0);
+      }
+    } finally {
+      if (jobId) deleteIngestJob(jobId);
+      if (deadId) deleteIngestJob(deadId);
+      await cleanupDevice(deviceId, [cve]);
+      if (prevBase === undefined) delete process.env.VMR_INGEST_RETRY_BASE_MS;
+      else process.env.VMR_INGEST_RETRY_BASE_MS = prevBase;
+    }
+  }, 90000);
+
   it('per-device claim is exclusive until released', () => {
     const key = 'dev_claim_' + uid();
     expect(tryClaimIngestDevice(key)).toBe(true);
