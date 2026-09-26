@@ -2,12 +2,19 @@
 #
 # Separate workflow (not a step in ci.yml) so the deployment contract can be
 # re-run and gated on its own without touching the shared pipeline. It runs the
-# two executable deployment gates:
+# executable gates:
 #
 #   node --test scripts/production-deployment-contract.test.mjs
 #     — compose interpolation, the on-prem installer executed for real in a
 #       sandbox, the shipped env examples and the runbooks, all checked against
 #       the real backend preflight in a child process.
+#   node --test scripts/documentation-contract.test.mjs
+#     — P2 Task 31: the documented claims. Runs its platform-independent half
+#       here (git's own ignore resolver, the documented repository paths, the
+#       documented CLI commands, this repository's CI workflows, the decision
+#       records' executable pins); the Windows-only half (the real launcher
+#       refusing a production boot, the PowerShell parameter blocks) runs in the
+#       windows e2e-contract job, which fails on a skip.
 #   pwsh scripts/tls-deployment-smoke.ps1
 #     — disposable TLS: a minted certificate, a certificate-validating HTTPS
 #       handshake, and a real production `src/main.ts` boot that must exit
@@ -40,6 +47,20 @@ jobs:
         run: npm run prisma:generate:sqlite
       - name: deployment contract (compose + installer + examples + docs)
         run: node --test scripts/production-deployment-contract.test.mjs
+      # P2 Task 31. Five of this file's tests are DECLARED Windows-only skips on
+      # this runner (they execute run-windows.ps1 and parse PowerShell parameter
+      # blocks); the windows e2e-contract job runs them and FAILS on any skip, so
+      # they are not unaccounted for. What is asserted here is that the
+      # platform-independent half really ran instead of being skipped wholesale.
+      - name: documentation contract (documented claims are true)
+        run: |
+          out=$(node --test scripts/documentation-contract.test.mjs 2>&1) || { echo "$out"; exit 1; }
+          echo "$out"
+          tests=$(echo "$out" | sed -n 's/.*tests \([0-9][0-9]*\).*/\1/p' | tail -1)
+          skipped=$(echo "$out" | sed -n 's/.*skipped \([0-9][0-9]*\).*/\1/p' | tail -1)
+          echo "documentation-contract: tests=$tests skipped=$skipped ran=$((tests-skipped))"
+          if [ "$tests" -lt 13 ]; then echo "DOCUMENTATION CONTRACT DISCOVERED NO/TOO FEW TESTS: $tests"; exit 1; fi
+          if [ $((tests-skipped)) -lt 8 ]; then echo "DOCUMENTATION CONTRACT INCONCLUSIVE: only $((tests-skipped)) of $tests tests ran"; exit 1; fi
       - name: disposable TLS smoke (certificate coverage, handshake, boot refusal)
         shell: pwsh
         run: ./scripts/tls-deployment-smoke.ps1

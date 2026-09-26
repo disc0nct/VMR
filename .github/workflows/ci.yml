@@ -243,6 +243,32 @@ jobs:
           if ($r.TotalCount -eq 0) { throw 'BACKUP/RESTORE SUITE DISCOVERED NO TESTS' }
           if ($r.SkippedCount -gt 0) { throw "BACKUP/RESTORE SUITE INCONCLUSIVE: $($r.SkippedCount) skipped" }
           if ($r.FailedCount -gt 0) { throw "BACKUP/RESTORE SUITE FAILED: $($r.FailedCount) of $($r.TotalCount) failed" }
+      # P2 Task 31: the documentation contract. A doc that names a flag, a path,
+      # a setting or a command that does not exist is worse than no doc, because
+      # it is trusted — so the claims are checked against the real artifacts:
+      # git's own ignore resolver, the shipped PowerShell scripts' parameter
+      # blocks, the real launcher refusing a misconfigured production boot, the
+      # real vmrctl dispatch table, and this repository's own CI workflows.
+      #
+      # It runs HERE (windows) so the Windows-only half actually executes: the
+      # step fails on a skip, so a declared skip can never stand in for a run.
+      # The cross-platform half also runs in the ubuntu deployment-contract job.
+      # Needs no port, no service and no database.
+      - name: run the documentation contract
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = & node --test scripts/documentation-contract.test.mjs 2>&1 | Out-String
+          $code = $LASTEXITCODE
+          $out | Write-Host
+          if ($code -ne 0) { throw "DOCUMENTATION CONTRACT FAILED (exit $code)" }
+          # TotalCount -gt 0 AND skipped -eq 0 together: a suite whose platform
+          # guard skipped itself would otherwise report success and prove nothing.
+          $tests = [int]([regex]::Match($out, 'tests (\d+)').Groups[1].Value)
+          $skipped = [int]([regex]::Match($out, 'skipped (\d+)').Groups[1].Value)
+          "documentation-contract: tests=$tests skipped=$skipped"
+          if ($tests -lt 13) { throw "DOCUMENTATION CONTRACT DISCOVERED NO/TOO FEW TESTS: $tests" }
+          if ($skipped -ne 0) { throw "DOCUMENTATION CONTRACT INCONCLUSIVE: $skipped skipped" }
       # The Windows lifecycle contract (P2 Task 30). Covers the failure claims,
       # not just the happy path: rebuild.ps1 losing the port bind race and
       # reporting the PREVIOUS process's /health as its own success, and

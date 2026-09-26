@@ -47,12 +47,34 @@ What it does in **both** modes (all Windows-native):
 4. `npx tsc` + `next build` (15 routes)
 5. Starts **backend** `http://localhost:3001/health` and **frontend** `http://localhost:3000` in two new CMD windows
 
-**Verify (in a new PowerShell):**
+**Verify (in a new PowerShell):** reads are authenticated by default, so log in before
+asking for anything but `/health`. An anonymous `GET /api/v1/findings` is **refused with
+`401 AUTH_REQUIRED`** — that is the documented behaviour, not a failed install
+(`VMR_PUBLIC_READ=true` opens reads and is a development-only opt-in; never set it in
+production).
+
 ```powershell
+# 1. Liveness needs no credential.
 Invoke-RestMethod http://localhost:3001/health | ConvertTo-Json
-Invoke-RestMethod http://localhost:3001/api/v1/findings | Select-Object -ExpandProperty stats
-# Logins: admin@vmr.local / Admin123!, analyst@vmr.local / Analyst123!, operator@vmr.local / Operator123!, auditor@vmr.local / Auditor123!, viewer@vmr.local / Viewer123!
+
+# 2. Log in. Development logins only: admin@vmr.local / Admin123!,
+#    analyst@vmr.local / Analyst123!, operator@vmr.local / Operator123!,
+#    auditor@vmr.local / Auditor123!, viewer@vmr.local / Viewer123!
+#    A -Production deployment has NO default password: the seed printed a unique
+#    one per account at first start (see "Logins" below).
+$login = Invoke-RestMethod -Method Post -Uri http://localhost:3001/api/v1/auth/login `
+  -ContentType 'application/json' `
+  -Body (@{ email = 'admin@vmr.local'; password = 'Admin123!' } | ConvertTo-Json)
+$headers = @{ Authorization = "Bearer $($login.token)" }
+
+# 3. The same read, authenticated.
+Invoke-RestMethod http://localhost:3001/api/v1/findings -Headers $headers |
+  Select-Object -ExpandProperty stats
 ```
+
+The read gate itself is locked by `backend/tests/public-read-gate.test.ts` (unset and
+`false` ⇒ `401`; `true` ⇒ the route answers), so this procedure cannot drift away from
+the server without that suite going red.
 **Stop:**
 ```bat
 stop-windows.bat
