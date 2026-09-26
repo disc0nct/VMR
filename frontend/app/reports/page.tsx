@@ -7,9 +7,9 @@ import { Download, FileText, RotateCcw, ShieldCheck } from "lucide-react";
 import { Alert, Button as HeroButton, ButtonGroup, Chip, Link, Table } from "@heroui/react";
 import type { SortDescriptor } from "@heroui/react";
 import { AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer, PieChart, Pie, Cell, BarChart, Bar, Legend } from "recharts";
-import { fetchApi, fetchRaw, requireArrayField } from "../../components/api";
-import { bundleZipRequest, canExportFindingsCsv, evidenceBundleFilename, findingsCsvFilename } from "../../lib/report-exports";
-import { useRole } from "../../components/rbac";
+import { describeApiFailure, fetchApi, fetchRaw, requireArrayField } from "../../components/api";
+import { bundleTruncationNotice, bundleZipRequest, canExportFindingsCsv, downloadContractRefusal, evidenceBundleFilename, findingsCsvFilename } from "../../lib/report-exports";
+import { minRoleFor, useRole } from "../../components/rbac";
 
 /**
  * P2 Task 14 / FE-022 — the report-period contract, client half.
@@ -109,6 +109,13 @@ export default function ReportsPage() {
   const bundleUnscopedAllowed = is("SuperAdmin");
   const [bundleDevices, setBundleDevices] = useState<{ id: string; hostname: string }[]>([]);
   const [bundleDeviceId, setBundleDeviceId] = useState("");
+  // The device list is what makes the bundle control usable, so ITS OWN read
+  // state is kept. The old `.catch(() => setBundleDevices([]))` rendered the
+  // same empty picker a caller with no devices gets, i.e. a failed read was
+  // presented as "you have no hosts" and the button below it was disabled with
+  // no reason given.
+  const [bundleDevicesState, setBundleDevicesState] = useState<"loading" | "ready" | "unavailable">("loading");
+  const [bundleDevicesError, setBundleDevicesError] = useState("");
   const [selWeek, setSelWeek] = useState<string | null>(null);
   const [period, setPeriod] = useState<"7d" | "30d" | "90d" | "all">("30d");
   const [summary, setSummary] = useState<any>(null);
@@ -118,6 +125,7 @@ export default function ReportsPage() {
   const [loadingPdf, setLoadingPdf] = useState(false);
   const [pdfError, setPdfError] = useState("");
   const [bundleHash, setBundleHash] = useState<string>("");
+  const [bundleNotice, setBundleNotice] = useState("");
   const [bundleLoading, setBundleLoading] = useState(false);
   const [bundleError, setBundleError] = useState("");
   const [exportError, setExportError] = useState("");
@@ -166,38 +174,55 @@ export default function ReportsPage() {
   useEffect(loadAll, [period]);
 
   // Device list for the evidence-bundle selector. Auxiliary: a failure leaves
-  // the selector empty and the bundle button blocked with its reason, it never
-  // takes the page down.
+  // the bundle button blocked WITH its reason and never takes the page down.
+  //
+  // No `?limit=`: `GET /devices` does not paginate (inventory/routes.ts reads
+  // the tenant's devices with no `take`), so `limit=200` was a number that
+  // looked like a cap and was not one — and would have become a silent
+  // truncation the day the route grew pagination. `requireArrayField` is the
+  // same rule the summary cards use: a body with no `devices` list is a failed
+  // read, not a tenant with no hosts.
   useEffect(() => {
     let alive = true;
-    fetchApi(`/devices?limit=200`)
+    setBundleDevicesState("loading");
+    setBundleDevicesError("");
+    fetchApi(`/devices`)
       .then((d: any) => {
         if (!alive) return;
-        const rows = Array.isArray(d?.devices) ? d.devices : [];
-        setBundleDevices(rows.map((x: any) => ({ id: String(x.id), hostname: String(x.hostname || x.id) })));
+        setBundleDevices(requireArrayField(d, "devices", "/devices").map((x: any) => ({ id: String(x.id), hostname: String(x.hostname || x.id) })));
+        setBundleDevicesState("ready");
       })
-      .catch(() => { if (alive) setBundleDevices([]); });
+      .catch((e: unknown) => {
+        if (!alive) return;
+        setBundleDevices([]);
+        setBundleDevicesError(describeApiFailure(e, "Cannot read the host list, so the evidence-bundle device scope is unavailable. Retry, and check the API."));
+        setBundleDevicesState("unavailable");
+      });
     return () => { alive = false; };
   }, []);
 
   async function handleExportCsv() {
     setExportError("");
     if (!canExport) {
-      setExportError("Your role cannot export findings — the CSV export is Analyst+ (read-only Auditor/Viewer accounts are refused by the API).");
+      setExportError(`Your role cannot export findings — the CSV export is ${minRoleFor("export_reports")}+ (read-only Auditor/Viewer accounts are refused by the API).`);
       return;
     }
     try {
       const res = await fetchRaw(`/reports/export/csv`);
-      // Never save an error page as .csv — check ok + content-type first.
+      // Never save an error page as .csv — check ok, then the MEDIA TYPE.
+      // `res.ok` alone is not enough and the old guard was not either: it only
+      // fired when the type was wrong AND the body was empty, so a 200 HTML
+      // proxy error page (non-empty) was written to the operator's disk as
+      // `vmr-findings-all.csv` and opened as a fleet with zero findings.
       if (!res.ok) {
         let detail = "";
         try { detail = (await res.text()).slice(0, 100); } catch {}
         setExportError(`CSV export failed (${res.status})${detail ? `: ${detail}` : ""}`);
         return;
       }
-      const ct = res.headers.get("Content-Type") || "";
       const blob = await res.blob();
-      if (!/csv|text/i.test(ct) && blob.size === 0) { setExportError("CSV export returned an empty response"); return; }
+      const refusal = downloadContractRefusal("csv", res.headers.get("Content-Type") || "", blob.size);
+      if (refusal) { setExportError(refusal.reason); return; }
       const url = URL.createObjectURL(new Blob([blob], { type: "text/csv" }));
       const a = document.createElement("a");
       a.href = url;
@@ -233,10 +258,13 @@ export default function ReportsPage() {
   async function handleBundleVerify() {
     setBundleLoading(true);
     setBundleHash("");
+    setBundleNotice("");
     setBundleError("");
-    // The unscoped bundle is SuperAdmin-only; sending it as anyone else is a
-    // guaranteed 400, so the console refuses before the network call.
-    const req = bundleZipRequest(role, bundleDeviceId);
+    // The unscoped bundle is SuperAdmin-only, and a device that is not in the
+    // list this account can see is refused by the server as not found — so the
+    // console refuses it first, with the reason, instead of spending a round
+    // trip to be told 404.
+    const req = bundleZipRequest(role, bundleDeviceId, bundleDevices.map((d) => d.id));
     if (req.blocked) {
       setBundleError(req.blocked);
       setBundleLoading(false);
@@ -244,7 +272,11 @@ export default function ReportsPage() {
     }
     try {
       const res = await fetchRaw(req.path);
-      // Never save an error page as .zip — check ok before blobbing.
+      // Never save an error page as .zip — check ok, then the MEDIA TYPE.
+      // This one used `res.ok` alone, so a 200 HTML body was written to disk as
+      // `vmr-evidence-…zip` AND its SHA-256 was printed inline as
+      // `sha256(bundle.zip)`: an integrity attestation for bytes that are not a
+      // bundle, which is worse than no attestation because it looks verified.
       if (!res.ok) {
         let detail = "";
         try { detail = (await res.text()).slice(0, 100); } catch {}
@@ -252,6 +284,11 @@ export default function ReportsPage() {
         return;
       }
       const buf = await res.arrayBuffer();
+      const refusal = downloadContractRefusal("zip", res.headers.get("Content-Type") || "", buf.byteLength);
+      if (refusal) { setBundleError(refusal.reason); return; }
+      // A capped bundle is not a wrong bundle, but its hash is the hash of a
+      // PARTIAL archive — so the cap is stated, in the same place the hash is.
+      setBundleNotice(bundleTruncationNotice(res.headers) || "");
       // try to get header hash first
       const headerHash = res.headers.get("X-Bundle-SHA256") || res.headers.get("X-Content-SHA256");
       if (headerHash) {
@@ -615,7 +652,12 @@ export default function ReportsPage() {
                 {canExport ? (
                   <Button onClick={handleExportCsv}><Download size={14} className="shrink-0" />Export CSV</Button>
                 ) : (
-                  <span className="text-2xs mono text-text-muted self-center">CSV export needs the Analyst role — your account is read-only for exports.</span>
+                  /* The control is REPLACED BY ITS REASON, not merely hidden: an
+                     Auditor reading this page should learn that the export needs
+                     the Analyst role and that the API refuses them, rather than
+                     wonder where the button went. The gate itself is
+                     CLIENT-side; `requireRole` on the route is the real one. */
+                  <span className="text-2xs mono text-text-muted self-center">CSV export needs the {minRoleFor("export_reports")} role — your account is read-only for exports.</span>
                 )}
                 <Button loading={loadingPdf} onClick={loadPdf}><FileText size={14} className="shrink-0" />Generate compliance PDF</Button>
               </div>
@@ -631,6 +673,7 @@ export default function ReportsPage() {
                     aria-label="Evidence bundle device scope"
                     className="mono text-xs border border-[var(--border-default)] rounded bg-[var(--bg-surface)] px-2 py-1"
                     value={bundleDeviceId}
+                    disabled={bundleDevicesState !== "ready"}
                     onChange={(e) => setBundleDeviceId(e.target.value)}
                   >
                     <option value="">{bundleUnscopedAllowed ? "All tenants (SuperAdmin)" : "Select a device…"}</option>
@@ -640,7 +683,7 @@ export default function ReportsPage() {
                   </select>
                 </label>
                 {(() => {
-                  const req = bundleZipRequest(role, bundleDeviceId);
+                  const req = bundleZipRequest(role, bundleDeviceId, bundleDevices.map((d) => d.id));
                   return (
                     <Button onClick={handleBundleVerify} loading={bundleLoading} disabled={!!req.blocked} title={req.blocked || undefined}>
                       <ShieldCheck size={14} className="shrink-0" />Bundle verify — download + sha256
@@ -648,6 +691,14 @@ export default function ReportsPage() {
                   );
                 })()}
               </div>
+              {/* A list that could not be read is a FAILURE, not a tenant with
+                  no hosts. The button's own `blocked` reason covers the
+                  "nothing picked" case, so this explains the third one. */}
+              {bundleDevicesState === "unavailable" && (
+                <div className="mt-2 text-2xs mono text-danger" role="alert">
+                  The host list could not be read, so the evidence-bundle device scope is unavailable — a failed read, not a tenant with no hosts. ({bundleDevicesError}) Retry, or ask an operator with a readable host list.
+                </div>
+              )}
               {bundleUnscopedAllowed ? null : (
                 <div className="mt-2 text-2xs mono text-text-muted">Pick a device — an unscoped bundle crosses tenants and is refused for your role.</div>
               )}
@@ -656,6 +707,9 @@ export default function ReportsPage() {
               )}
               {bundleError && (
                 <div className="mt-3"><Alert status="danger" className="flex-col items-center gap-2 py-4 text-center"><Alert.Indicator /><Alert.Content className="flex flex-col items-center text-center"><Alert.Description className="text-xs">{bundleError}</Alert.Description></Alert.Content></Alert></div>
+              )}
+              {bundleNotice && (
+                <div className="mt-3 text-xs mono bg-[var(--bg-code)] border border-[var(--border-default)] rounded px-3 py-2 text-text-secondary" role="alert">{bundleNotice}</div>
               )}
               {bundleHash && <div className="mt-3 text-xs mono bg-[var(--bg-code)] border border-[var(--border-default)] rounded px-3 py-2 flex items-center justify-between gap-2"><span className="text-text-secondary">sha256(bundle.zip)</span><span className="text-accent break-all">{bundleHash}</span><CopyButton text={bundleHash} label="Copy" /></div>}
               {pdfError && (

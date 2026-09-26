@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import fs from 'node:fs';
@@ -14,6 +14,21 @@ let evidenceRoot = '';
 // Lazy read: process.env.JWT_SECRET is only populated after main.js (dotenv) loads in beforeAll.
 const bearer = (role: string) =>
   `Bearer ${jwt.sign({ sub: 'test-' + role.toLowerCase(), email: `${role.toLowerCase()}@test.local`, role, tenantId: 't_default' , ver: 1 }, process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min', { expiresIn: '1h' })}`;
+
+/**
+ * The export-scope fixtures (P2 Task 13). ONE device in the caller's own tenant
+ * and ONE in a second tenant of this file's own making, so the bundle's
+ * ownership refusal can be exercised without borrowing another suite's rows.
+ *
+ * `EVT_OTHER_TENANT` is created with a unique name and removed in afterAll, so
+ * this file still never deletes the shared `default` tenant (see the note in
+ * beforeAll) — the cross-tenant test needs a tenant that is definitely not
+ * `default`, and one that is definitely this file's to remove.
+ */
+const EVT_DEVICE = 'dev_evtest_ok';
+const EVT_HOST = 'evtest-ok';
+const EVT_OTHER_TENANT = 't_evtest_other';
+const EVT_FOREIGN_DEVICE = 'dev_evtest_foreign';
 
 beforeAll(async () => {
   evidenceRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'vmr-evidence-test-'));
@@ -48,6 +63,11 @@ beforeAll(async () => {
       await prisma.device.create({ data: { id: 'dev_evtest_ok', tenantId, hostname: 'evtest-ok', os: 'Linux', osVersion: '22.04', arch: 'x64' } as any });
       const vuln = await prisma.vulnerability.create({ data: { cveId: 'CVE-2099-07701', cvss: 5.0, kev: false, description: 'evidence-test fixture' } as any });
       await prisma.finding.create({ data: { id: 'f_evtest_ok', tenantId, deviceId: 'dev_evtest_ok', vulnerabilityId: vuln.id, status: 'open', riskScore: 40, evidenceJson: JSON.stringify({ software: { name: 'evtest-pkg', version: '1.0' } }) } as any });
+      // P2 Task 13: a SECOND tenant, owned by this file, holding one device. The
+      // bundle's 404-for-a-foreign-device is a security boundary, so it needs a
+      // device that provably belongs to somebody else.
+      await prisma.tenant.create({ data: { id: EVT_OTHER_TENANT, name: EVT_OTHER_TENANT } as any });
+      await prisma.device.create({ data: { id: EVT_FOREIGN_DEVICE, tenantId: EVT_OTHER_TENANT, hostname: 'evtest-foreign', os: 'Linux', osVersion: '22.04', arch: 'x64' } as any });
     } catch (e) {
       console.warn('[evidence.test] fixture seed failed', String(e).slice(0, 120));
     }
@@ -65,8 +85,11 @@ afterAll(async () => {
   try {
     if (await isDbAvailable()) {
       await prisma.finding.deleteMany({ where: { id: 'f_evtest_ok' } }).catch(() => {});
-      await prisma.device.deleteMany({ where: { id: 'dev_evtest_ok' } }).catch(() => {});
+      await prisma.device.deleteMany({ where: { id: { in: ['dev_evtest_ok', EVT_FOREIGN_DEVICE] } } }).catch(() => {});
       await prisma.vulnerability.deleteMany({ where: { cveId: 'CVE-2099-07701' } }).catch(() => {});
+      // Only this file's own second tenant. The shared `default` tenant is NOT
+      // removed — see the note in beforeAll.
+      await prisma.tenant.deleteMany({ where: { id: EVT_OTHER_TENANT } }).catch(() => {});
     }
   } catch {}
 });
@@ -221,5 +244,122 @@ describe('evidence bundle validates its own device segment (P1 Task 14)', () => 
     expect(EVIDENCE_BUNDLE_CAPS.maxFiles).toBeGreaterThan(0);
     expect(EVIDENCE_BUNDLE_CAPS.maxFileBytes).toBeGreaterThan(0);
     expect(EVIDENCE_BUNDLE_CAPS.maxTotalBytes).toBeGreaterThanOrEqual(EVIDENCE_BUNDLE_CAPS.maxFileBytes);
+  });
+});
+
+/* ================================================================== *
+ * P2 Task 13 — what an EXPORT contains, and who may ask for it.
+ *
+ * The report module's two download doors were the ones with the weakest
+ * relationship between what they sent and what they had read:
+ *
+ *   1. `GET /reports/export/csv` ended in TWO fallbacks that were reachable
+ *      after a CONFIGURED database had already failed. The first answered with
+ *      `vuln/routes`' in-memory array — a different, unscoped dataset — and
+ *      the second answered a HEADER-ONLY csv, which opens in every tool as a
+ *      fleet with zero findings. This is the EOL page's KEV-tonnage defect one
+ *      door over: a file whose contents did not come from the source, with
+ *      nothing in the file to suggest it. An operator taking that file to an
+ *      audit would be wrong, silently, about a whole fleet.
+ *   2. The bundle's scope is a SECURITY boundary and was already enforced
+ *      server-side (400 unscoped for a non-SuperAdmin, 404 for a device the
+ *      caller does not own). That is pinned here so the console's client-side
+ *      mirror of it cannot drift into being the only thing enforcing it.
+ *
+ * TIMEOUTS. None declared on the tests below, on purpose: measured at 9-42 ms
+ * each against vitest's 5 000 ms default (119x margin), so a budget here would
+ * be a number with nothing behind it. The two tests in this file that DO
+ * declare 30 s declare it because they measured 3 021 ms and 4 325 ms on a
+ * five-lane box; see the comments on those.
+ * ================================================================== */
+
+describe('the findings CSV export fails CLOSED when the database read fails', () => {
+  it('answers 503 with a code, never a header-only file and never the memory arm', async () => {
+    expect(await isDbAvailable(), 'test.db required').toBe(true);
+    // POSITIVE CONTROL, and the reason the assertion below is not vacuous: with
+    // the real client the same route answers 200 and the tenant's own row is in
+    // the bytes. Without this, "the export contains no rows" would also be true
+    // of a route that had stopped exporting anything at all.
+    const ok = await request(app).get('/api/v1/reports/export/csv').set('Authorization', bearer('Operator'));
+    expect(ok.status, 'positive control: the export did not work at all').toBe(200);
+    expect(ok.headers['content-type']).toMatch(/text\/csv/);
+    expect(ok.text).toContain(EVT_HOST);
+
+    // Injected at the call the route actually makes: `prisma.finding.findMany`
+    // inside report/routes.ts. (AGENTS.md: `vi.spyOn` does not reach a static
+    // ESM import, but both this file and the route resolve the SAME
+    // `lib/prisma.js` instance, and the route reads the method at call time.)
+    const spy = vi.spyOn(prisma.finding, 'findMany').mockRejectedValueOnce(new Error('injected read failure'));
+    let r: request.Response;
+    try {
+      r = await request(app).get('/api/v1/reports/export/csv').set('Authorization', bearer('Operator'));
+    } finally {
+      spy.mockRestore();
+    }
+
+    // UNKNOWN, not zero. The flat error funnel of middleware/errorHandler.
+    expect(r.status).toBe(503);
+    expect(r.body?.code).toBe('FINDINGS_EXPORT_UNAVAILABLE');
+    expect(typeof r.body?.error).toBe('string');
+    // The two answers that used to be served as data:
+    expect(r.text, 'a failed read was answered with a header-only csv').not.toContain('id,cve,package');
+    expect(r.text, 'a failed read was answered with the memory arm rows').not.toContain(EVT_HOST);
+    // ...and the response does not LOOK like a file, so nothing on the wire
+    // invites a browser to save a JSON error body as `vmr-findings-all.csv`.
+    expect(String(r.headers['content-type'])).toMatch(/json/);
+    expect(String(r.headers['content-disposition'] || '')).toBe('');
+  });
+
+  it('still exports the tenant row once the read works again (the guard is not a blanket refusal)', async () => {
+    expect(await isDbAvailable(), 'test.db required').toBe(true);
+    const r = await request(app).get('/api/v1/reports/export/csv').set('Authorization', bearer('Operator'));
+    expect(r.status).toBe(200);
+    expect(r.headers['content-type']).toMatch(/text\/csv/);
+    expect(r.text).toContain(EVT_HOST);
+    // Named for the scope it holds, and carrying no period token: this route
+    // takes no `?period=` at all.
+    expect(String(r.headers['content-disposition'])).toContain('filename=');
+    expect(String(r.headers['content-disposition'])).not.toMatch(/\b(7d|30d|90d)\b/);
+  });
+
+  it('refuses Auditor and Viewer, and the refusal is the route not the console', async () => {
+    expect(await isDbAvailable(), 'test.db required').toBe(true);
+    for (const role of ['Viewer', 'Auditor'] as const) {
+      const r = await request(app).get('/api/v1/reports/export/csv').set('Authorization', bearer(role));
+      expect(r.status, `${role} was served an export`).toBe(403);
+    }
+    // The client-side gate is a convenience; this is the control.
+    const anon = await request(app).get('/api/v1/reports/export/csv');
+    expect(anon.status).toBe(401);
+  });
+});
+
+describe('the evidence bundle is scoped server-side, not only in the console', () => {
+  it('refuses an unscoped bundle for every role but SuperAdmin', async () => {
+    for (const role of ['Viewer', 'Auditor', 'Analyst', 'Operator', 'TenantAdmin'] as const) {
+      const r = await request(app).get('/api/v1/reports/evidence/bundle.zip').set('Authorization', bearer(role));
+      expect(r.status, `${role} received the whole platform's evidence`).toBe(400);
+      expect(r.body?.code).toBe('VALIDATION');
+    }
+  });
+
+  it('refuses a device in another tenant as NOT FOUND, and serves the caller its own', async () => {
+    expect(await isDbAvailable(), 'test.db required').toBe(true);
+    // POSITIVE CONTROL: the caller's OWN device is served, so the 404 below is
+    // about ownership and not about the route refusing everything.
+    const mine = await request(app)
+      .get(`/api/v1/reports/evidence/bundle.zip?deviceId=${EVT_DEVICE}`)
+      .set('Authorization', bearer('Auditor'));
+    expect(mine.status, 'an auditor could not pull its own device bundle').toBe(200);
+    expect(mine.headers['content-type']).toMatch(/application\/zip/);
+    // ...and the integrity header the console prints inline is really there.
+    expect(String(mine.headers['x-bundle-sha256'] || '')).toMatch(/^[0-9a-f]{64}$/);
+
+    const foreign = await request(app)
+      .get(`/api/v1/reports/evidence/bundle.zip?deviceId=${EVT_FOREIGN_DEVICE}`)
+      .set('Authorization', bearer('Auditor'));
+    expect(foreign.status, 'a cross-tenant evidence bundle was served').toBe(404);
+    // A 404, not an empty zip: "no evidence" and "not yours" must not look alike.
+    expect(foreign.headers['content-type'] || '').not.toMatch(/application\/zip/);
   });
 });

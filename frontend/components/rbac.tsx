@@ -44,6 +44,16 @@ const PERM_MAP: Record<string, string[]> = {
   // ORDER = ascending privilege (see the table header), which is why this one
   // is written Analyst-first even though the backend lists it SuperAdmin-first.
   export_reports: ["Analyst", "Operator", "TenantAdmin", "SuperAdmin"],
+  // GET /reports/evidence/bundle.zip carries NO requireRole: an auditor's
+  // evidence bundle is the artifact an audit EXISTS to produce, so every
+  // authenticated role may pull one for a device it owns. What is SuperAdmin
+  // only is the UNSCOPED bundle (an unscoped one is every tenant's evidence in
+  // a single file) — the route answers 400 `deviceId query is required` for
+  // anyone else. That asymmetry is why the entry below names the PLATFORM
+  // scope rather than "the bundle": encoding "who may export a bundle" as
+  // write-tier would hide a control the server allows, which is the mirror
+  // image of the defect this file exists to prevent.
+  bundle_evidence_all_tenants: ["SuperAdmin"],
   // Mirrors the backend triage RoleGate (vuln/routes.ts triageFindingById):
   // Analyst+ may triage and mark false positives; `dismissed` and
   // `risk_accepted` demand order >= 3 (Operator) AND a written justification.
