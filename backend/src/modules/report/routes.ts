@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import crypto from 'node:crypto';
 import { FINDING_SETTLED, FINDING_VERIFIED } from '../../lib/statuses.js';
-import { currentTenantId, deviceInTenant, resolveTenantScope, unresolvedScopeResponse, type TenantScope } from '../../lib/tenant.js';
+import { deviceInTenant, resolveTenantScope, unresolvedScopeResponse, type TenantScope } from '../../lib/tenant.js';
 import { requireRole } from '../../middleware/auth.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { getEvidenceDiff, getEvidenceBundle, storeEvidence, safeEvidenceSegment } from './evidence.js';
@@ -186,10 +186,6 @@ export function computeOsSeverityMatrix(findings: any[]): OsSeverityRow[] {
 const REPORT_CAP_DEFAULT = 1000;
 const REPORT_CAP_MAX = 5000;
 
-/** The scope the compliance snapshotter runs under: an explicit platform rollup,
- *  NOT a fallback for "the request's tenant was unknown". */
-const SNAPSHOTTER_SCOPE: TenantScope = { kind: 'platform', tenantId: null, reason: 'compliance snapshotter (no request scope)' };
-
 /**
  * P1 Task 5: takes the TYPED scope, not a nullable id.
  *
@@ -199,8 +195,14 @@ const SNAPSHOTTER_SCOPE: TenantScope = { kind: 'platform', tenantId: null, reaso
  * findings, devices, tasks and audit sample. `unresolved` is now a distinct
  * argument value that produces NO data at all — the route has already answered
  * 503 by the time this runs, and this is the belt-and-braces leg.
+ *
+ * P1 Task 14: the argument is REQUIRED. It used to default to a
+ * `platform`-kinded `SNAPSHOTTER_SCOPE`, so a caller that forgot to pass a
+ * scope got a fleet-wide rollup and no compiler error — and the one caller that
+ * actually did rely on that default (the compliance snapshotter) is now the
+ * thing being fixed. Every call site is an explicit decision.
  */
-async function computeSummaryData(period: string = '30d', limitRaw?: unknown, scope: TenantScope = SNAPSHOTTER_SCOPE) {
+async function computeSummaryData(period: string = '30d', limitRaw: unknown, scope: TenantScope) {
   const tenantId = scope.kind === 'tenant' ? scope.tenantId : null;
   const scopedOut = scope.kind === 'unresolved';
   const parsedCap = parseInt(String(limitRaw ?? ''), 10);
@@ -525,37 +527,123 @@ async function computeSummaryData(period: string = '30d', limitRaw?: unknown, sc
   };
 }
 
-export async function persistComplianceSnapshot(period: string = '30d') {
+/**
+ * P1 Task 14 — ONE report per tenant, always attributed.
+ *
+ * The old helper lost the tenant three separate times in six lines:
+ *
+ *   1. it computed the metrics with NO tenant predicate at all
+ *      (`SNAPSHOTTER_SCOPE`, a platform-wide rollup), so the numbers were the
+ *      platform's,
+ *   2. it then wrote those platform numbers under whichever tenant happened to
+ *      be named `default`, with a hardcoded `'t_default'` string literal as the
+ *      fallback — the exact "synthesize the default tenant for unresolved
+ *      scope" shape P1 Task 5 removed everywhere else, and
+ *   3. it was reachable from `POST /compliance/persist` with no request scope
+ *      whatsoever, so ANY authenticated write role could append a snapshot that
+ *      no tenant's history was entitled to.
+ *
+ * A row is now written only for a tenant id the scope resolver produced, and
+ * the metrics inside it are computed with that SAME tenant predicate — the
+ * number and the label can no longer disagree. There is deliberately no
+ * `default` fallback: an unresolved scope writes nothing.
+ *
+ * With no scope argument (the nightly cron, and the remediation-verify hook
+ * that has no request context) the run is an explicit platform rollup that
+ * fans out into one report PER TENANT — never a single merged row pretending to
+ * belong to one of them.
+ */
+export type ComplianceSnapshotOutcome =
+  | { status: 'created'; reports: any[]; tenantsSkipped: number }
+  | { status: 'unresolved'; reason: string }
+  | { status: 'unavailable'; reason: string };
+
+/** A resolved tenant, and only a resolved tenant, may carry a persisted row. */
+type TenantSnapshotTarget = { kind: 'tenant'; tenantId: string; reason: string };
+
+/** The scope a scheduled/background run acts under: an explicit whole-platform
+ *  fan-out, which is fanned out — never merged into one row. */
+const ROLLUP_SCOPE: TenantScope = { kind: 'platform', tenantId: null, reason: 'scheduled compliance snapshot (no request scope)' };
+
+/**
+ * A platform fan-out walks every tenant and runs a five-query rollup for each,
+ * so it is bounded. Exceeding the bound is REPORTED (`tenantsSkipped`), never
+ * silent — the whole point of this change is that nothing is quietly dropped or
+ * quietly merged.
+ */
+const SNAPSHOT_MAX_TENANTS = 200;
+
+export async function persistComplianceSnapshot(
+  period: string = '30d',
+  scope: TenantScope = ROLLUP_SCOPE,
+): Promise<ComplianceSnapshotOutcome> {
+  let db: typeof import('../../lib/prisma.js');
   try {
-    const { isDbAvailable, prisma } = await import('../../lib/prisma.js');
-    const dbOk = await isDbAvailable();
-    if (!dbOk) return null;
-    const { metrics } = await computeSummaryData(period, undefined, SNAPSHOTTER_SCOPE);
-    // Find tenant
-    let tenantId = 't_default';
-    try {
-      const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
-      if (tenant) tenantId = tenant.id;
-    } catch {}
-    const data = {
-      tenantId,
-      period,
-      cisScore: metrics.compliance.cisScore,
-      slaCompliance: metrics.compliance.slaCompliance,
-      totalDevices: metrics.devices.total,
-      totalFindings: metrics.findings.fleet?.total ?? metrics.findings.total,
-      fixedCount: metrics.findings.fixed7d || metrics.findings.criticalFixed || 0,
-      generatedAt: new Date(),
-    };
-    const report = await prisma.complianceReport.create({ data: data as any });
-    return report;
+    db = await import('../../lib/prisma.js');
   } catch (e) {
-    console.warn('[report persistComplianceSnapshot] failed', String(e).slice(0,200));
-    return null;
+    return { status: 'unavailable', reason: `database module unavailable: ${String(e).slice(0, 120)}` };
   }
+  if (!(await db.isDbAvailable())) return { status: 'unavailable', reason: 'database unavailable' };
+  // Fail closed BEFORE any query: an unidentified tenant gets no row, and in
+  // particular no row wearing another tenant's name.
+  if (scope.kind === 'unresolved') return { status: 'unresolved', reason: scope.reason };
+
+  let targets: TenantSnapshotTarget[];
+  let tenantsSkipped = 0;
+  if (scope.kind === 'tenant') {
+    targets = [scope];
+  } else {
+    let rows: Array<{ id: string }> = [];
+    try {
+      rows = await db.prisma.tenant.findMany({ select: { id: true }, orderBy: { id: 'asc' } });
+    } catch (e) {
+      return { status: 'unavailable', reason: `tenant list could not be read: ${String(e).slice(0, 120)}` };
+    }
+    if (!rows.length) {
+      // A "default" fallback here would put a platform rollup on a tenant that
+      // does not exist. Refuse instead: no owner, no row.
+      return { status: 'unavailable', reason: 'no tenants are configured, so a compliance snapshot has no owner' };
+    }
+    const capped = rows.slice(0, SNAPSHOT_MAX_TENANTS);
+    tenantsSkipped = rows.length - capped.length;
+    if (tenantsSkipped) console.warn(`[report persistComplianceSnapshot] tenant fan-out capped at ${SNAPSHOT_MAX_TENANTS}; ${tenantsSkipped} tenant(s) not snapshotted`);
+    targets = capped.map((t) => ({ kind: 'tenant', tenantId: String(t.id), reason: `compliance snapshot rollup for tenant ${t.id}` }));
+  }
+
+  const reports: any[] = [];
+  const failures: string[] = [];
+  for (const target of targets) {
+    try {
+      // Computed WITH the same tenant predicate the row is stamped with.
+      const { metrics } = await computeSummaryData(period, undefined, target);
+      reports.push(await db.prisma.complianceReport.create({
+        data: {
+          tenantId: target.tenantId,
+          period,
+          cisScore: metrics.compliance.cisScore,
+          slaCompliance: metrics.compliance.slaCompliance,
+          totalDevices: metrics.devices.total,
+          totalFindings: metrics.findings.fleet?.total ?? metrics.findings.total,
+          fixedCount: metrics.findings.fixed7d || metrics.findings.criticalFixed || 0,
+          generatedAt: new Date(),
+        } as any,
+      }));
+    } catch (e) {
+      failures.push(`${target.tenantId}: ${String(e).slice(0, 120)}`);
+    }
+  }
+  if (!reports.length) {
+    const reason = failures[0] || 'no compliance snapshot could be written';
+    console.warn('[report persistComplianceSnapshot] no snapshot written', failures.join('; ').slice(0, 300));
+    return { status: 'unavailable', reason };
+  }
+  if (failures.length) console.warn('[report persistComplianceSnapshot] partial', failures.join('; ').slice(0, 300));
+  return { status: 'created', reports, tenantsSkipped };
 }
 
-// Nightly cron — runs every 24h, also on startup after 60s (skip in test)
+// Nightly cron — runs every 24h, also on startup after 60s (skip in test).
+// No scope argument: each run is a whole-platform fan-out, one report per
+// tenant, rather than a single unattributed row (P1 Task 14).
 if (process.env.NODE_ENV !== 'test') {
   const intervalMs = 24 * 60 * 60 * 1000;
   setTimeout(() => {
@@ -626,20 +714,32 @@ reportRouter.get('/compliance', async (req, res) => {
     let reportsWithHash: any[] = [];
     if (dbOk) {
       try {
-        const dbReports: any[] = await prisma.complianceReport.findMany({ orderBy: { generatedAt: 'desc' }, take: 20 });
+        // P1 Task 14: the report HISTORY is tenant data. This read had no
+        // `where` at all, so any authenticated caller in any tenant was handed
+        // the last 20 `ComplianceReport` rows of the WHOLE platform — each one a
+        // CIS score, an SLA compliance percentage and device/finding counts for
+        // a fleet that was not theirs. `platform` is the only scope with no
+        // predicate, and it is an explicit SuperAdmin decision.
+        const reportWhere: any = scope.kind === 'tenant' ? { tenantId: scope.tenantId } : {};
+        const dbReports: any[] = await prisma.complianceReport.findMany({ where: reportWhere, orderBy: { generatedAt: 'desc' }, take: 20 });
         reports = dbReports.map((r: any) => ({
           ...r,
           generatedAt: r.generatedAt instanceof Date ? r.generatedAt.toISOString() : r.generatedAt,
-          hash: crypto.createHash('sha256').update(JSON.stringify({ id: r.id, period: r.period, cisScore: r.cisScore, slaCompliance: r.slaCompliance, totalDevices: r.totalDevices, totalFindings: r.totalFindings, fixedCount: r.fixedCount, generatedAt: r.generatedAt })).digest('hex').slice(0,16),
+          hash: crypto.createHash('sha256').update(JSON.stringify({ id: r.id, tenantId: r.tenantId, period: r.period, cisScore: r.cisScore, slaCompliance: r.slaCompliance, totalDevices: r.totalDevices, totalFindings: r.totalFindings, fixedCount: r.fixedCount, generatedAt: r.generatedAt })).digest('hex').slice(0,16),
         }));
         reportsWithHash = reports;
       } catch {}
     }
-    // If no persisted reports yet, synthesize current as one entry for UI table (not persisted)
+    // If no persisted reports yet, synthesize current as one entry for UI table
+    // (not persisted). It is LABELLED with the scope it was computed under: an
+    // unlabelled live row in a tenant's history reads as that tenant's own
+    // compliance data, which for a platform scope it is not.
     if (!reportsWithHash.length) {
       const synth = {
         id: 'live-' + period,
         period,
+        tenantId: scope.kind === 'tenant' ? scope.tenantId : null,
+        scope: scope.kind === 'tenant' ? 'tenant' : 'platform',
         cisScore: metrics.compliance.cisScore,
         slaCompliance: metrics.compliance.slaCompliance,
         totalDevices: metrics.devices.total,
@@ -868,24 +968,59 @@ reportRouter.get('/evidence/bundle.zip', async (req, res, next) => {
         }
       }
     }
-    const buf = await getEvidenceBundle(deviceId);
+    const bundle = await getEvidenceBundle(deviceId);
     // Provide hash header for verify inline
-    const hash = crypto.createHash('sha256').update(buf).digest('hex');
+    const hash = crypto.createHash('sha256').update(bundle.zip).digest('hex');
     res.setHeader('Content-Type', 'application/zip');
     res.setHeader('Content-Disposition', `attachment; filename="vmr-evidence-${deviceId || 'all'}.zip"`);
     res.setHeader('X-Bundle-SHA256', hash);
     res.setHeader('X-Content-SHA256', hash);
-    res.send(buf);
+    // P1 Task 14: truncation is REPORTED, not silent. `filtered.slice(0, 500)`
+    // used to drop everything past the cap with nothing in the response saying
+    // so — a half-populated bundle was byte-for-byte indistinguishable from a
+    // complete one, including to the SHA-256 header the console presents inline
+    // as the bundle's integrity proof. A caller who needs the rest now knows
+    // there is a rest, and which cap took it.
+    res.setHeader('X-Evidence-Files', String(bundle.included));
+    res.setHeader('X-Evidence-Matched-Files', String(bundle.matched));
+    res.setHeader('X-Evidence-Truncated', bundle.truncated ? 'true' : 'false');
+    if (bundle.truncated) res.setHeader('X-Evidence-Truncation-Reason', String(bundle.truncationReason));
+    res.send(bundle.zip);
   } catch (e) { next(e); }
 });
 
-// Persist compliance snapshot manually (called by verify and cron)
+// Persist a compliance snapshot. Tenant-keyed (P1 Task 14): the row is written
+// for a RESOLVED tenant and its metrics are computed with that same predicate.
 reportRouter.post('/compliance/persist', async (req, res) => {
-  const period = (req.body.period as string) || (req.query.period as string) || '30d';
-  const report = await persistComplianceSnapshot(period);
-  if (!report) return res.status(500).json({ error: 'Failed to persist (DB unavailable?)' });
-  const hash = crypto.createHash('sha256').update(JSON.stringify(report)).digest('hex').slice(0,16);
-  res.json({ report: { ...report, generatedAt: report.generatedAt instanceof Date ? report.generatedAt.toISOString() : report.generatedAt, hash }, hash });
+  const period = (req.body?.period as string) || (req.query.period as string) || '30d';
+  // Resolved BEFORE anything is computed or stored. `allowPlatform` keeps the
+  // SuperAdmin explicit all-tenant view — which fans out into one report per
+  // tenant rather than merging every fleet into one row that belongs to
+  // whichever tenant happens to be named 'default'. A caller whose tenant
+  // cannot be identified writes NOTHING and is told so.
+  const scope = await resolveTenantScope(req, { allowPlatform: true });
+  if (scope.kind === 'unresolved') return unresolvedScopeResponse(scope, res);
+  const outcome = await persistComplianceSnapshot(period, scope);
+  if (outcome.status === 'unresolved') {
+    return res.status(503).json({ error: 'Tenant scope could not be resolved for this request', code: 'TENANT_SCOPE_UNRESOLVED', reason: outcome.reason });
+  }
+  if (outcome.status === 'unavailable') {
+    return res.status(503).json({ error: 'Compliance snapshot could not be persisted', code: 'COMPLIANCE_SNAPSHOT_UNAVAILABLE', reason: outcome.reason });
+  }
+  const reports = outcome.reports.map((report: any) => ({
+    ...report,
+    generatedAt: report.generatedAt instanceof Date ? report.generatedAt.toISOString() : report.generatedAt,
+    hash: crypto.createHash('sha256').update(JSON.stringify(report)).digest('hex').slice(0, 16),
+  }));
+  return res.status(201).json({
+    // `report` stays for the single-tenant case; `reports` is the whole truth
+    // when a platform caller asked for the fan-out.
+    report: reports[0],
+    reports,
+    count: reports.length,
+    tenantsSkipped: outcome.tenantsSkipped,
+    hash: crypto.createHash('sha256').update(JSON.stringify(reports)).digest('hex').slice(0, 16),
+  });
 });
 
 // Compliance PDF export — same data source as the UI compliance page
@@ -941,8 +1076,11 @@ reportRouter.get('/compliance/pdf', async (req, res) => {
     try {
       if (dbOk) {
         const { auditScope } = await import('../audit/routes.js');
-        const scope = await auditScope(req);
-        const rows: any[] = await prisma.auditEvent.findMany({ where: scope.where, orderBy: { createdAt: 'desc' }, take: 8 });
+        // Named distinctly from the report's own `scope`: this is the AUDIT
+        // predicate, and shadowing the report scope inside this block is how a
+        // PDF ends up stamped 'default' while carrying a tenant's metrics.
+        const auditWhere = await auditScope(req);
+        const rows: any[] = await prisma.auditEvent.findMany({ where: auditWhere.where, orderBy: { createdAt: 'desc' }, take: 8 });
         auditSample = rows.map((a: any) => ({
           createdAt: a.createdAt instanceof Date ? a.createdAt.toISOString() : a.createdAt,
           action: a.action,
@@ -955,7 +1093,10 @@ reportRouter.get('/compliance/pdf', async (req, res) => {
 
     const input = {
       period,
-      tenantId: 'default',
+      // P1 Task 14: the PDF said 'default' whatever the metrics actually were,
+      // so a tenant-B export was a signed-looking document that named tenant A
+      // on its face. It now carries the scope the numbers were computed under.
+      tenantId: scope.kind === 'tenant' ? scope.tenantId : 'platform (all tenants)',
       cisScore: metrics.compliance.cisScore,
       slaCompliance: metrics.compliance.slaCompliance,
       totalDevices: metrics.devices.total,
