@@ -13,6 +13,17 @@
  * extendedDate is set only when the feed provides an extended-support date
  * and is never clobbered with nulls.
  *
+ * Freshness/health contract (worker/lifecycle-feed-status.ts): a pass that
+ * synced SOMETHING while other products failed is `degraded`, not `ok`, and
+ * the per-product outcome (ok/rows/lastError/lastSuccessAt/runId) is persisted
+ * under the lifecycle_feed_* platformSetting keys. Before this split, any pass
+ * with added+updated > 0 recorded `ok` and advanced the freshness stamp, so a
+ * 15-of-16 product outage rendered as "Lifecycle data as of today" (audit
+ * WK-020). Cycle-write failures are counted as product failures instead of
+ * being logged and dropped. The five status keys are committed in one
+ * transaction; cross-replica run ownership (audit WK-021) is the Task 18
+ * lease's job and is deliberately NOT duplicated here.
+ *
  * 3-date mapping (docs/eol-detection-prompt.md appendix — the feed's `eol`
  * field is NOT standard-end for every product):
  * - debian: eolDate comes from the feed `support` field (standard end), NOT
@@ -36,6 +47,26 @@
  * directly under NODE_ENV=test.
  */
 import { prisma, isDbAvailable } from '../lib/prisma.js';
+import {
+  FEED_SETTING_KEYS,
+  KEY_DETAIL,
+  KEY_PRODUCTS,
+  KEY_RUN,
+  KEY_STATUS,
+  KEY_UPDATED_AT,
+  deriveFeedStatus,
+  newRunId,
+  parseProductStates,
+  parseRunState,
+  persistFeedStatus,
+  type FeedAggregate,
+  type FeedRunState,
+  type ProductOutcome,
+  type ProductState,
+} from './lifecycle-feed-status.js';
+
+export { FEED_SETTING_KEYS } from './lifecycle-feed-status.js';
+export type { FeedAggregate, ProductState } from './lifecycle-feed-status.js';
 
 // Exact normalizeOs product vocabulary (lib/lifecycle.ts OS_TOKENS minus
 // 'unknown') — the lifecycle join only matches these verbatim, so the feed
@@ -73,10 +104,9 @@ function feedSlugFor(product: string): string {
   return FEED_SLUG[product] ?? product;
 }
 
-const KEY_UPDATED_AT = 'lifecycle_feed_updated_at';
-const KEY_STATUS = 'lifecycle_feed_status';
-const KEY_DETAIL = 'lifecycle_feed_detail';
-export const FEED_SETTING_KEYS = [KEY_UPDATED_AT, KEY_STATUS, KEY_DETAIL] as const;
+// The lifecycle_feed_* keys live in lifecycle-feed-status.ts (the status
+// contract and its atomic write belong together); re-exported above so this
+// module's public surface is unchanged for its existing importers.
 
 const FETCH_TIMEOUT_MS = 15000;
 const POLITE_GAP_MS = 500;
@@ -88,6 +118,15 @@ export interface FeedRefreshResult {
   failed: number;
   pinned: number;
   disagreements: Array<{ product: string; cycle: string; field: string; pinned: string | null; feed: string | null }>;
+  /** Aggregate health of this pass; `ok` only when every product is clean. */
+  aggregate: FeedAggregate;
+  /** Products that fetched nothing or had a cycle-write failure. */
+  failedProducts: string[];
+  /** Cycle-level write failures across the pass (were logged-and-dropped). */
+  writeFailures: number;
+  /** Identifier of this pass, stamped into the persisted run record. */
+  runId: string;
+  detail: string;
 }
 
 export interface FeedStatus {
@@ -95,6 +134,11 @@ export interface FeedStatus {
   status: string | null;
   detail: string | null;
   rows: number;
+  /** Per-product durability: which families are stale, and since when. */
+  products: Record<string, ProductState>;
+  /** Products whose last clean run is older than the staleness window. */
+  staleProducts: string[];
+  runId: string | null;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -210,33 +254,39 @@ async function fetchJson(url: string): Promise<{ ok: boolean; status: number; js
   }
 }
 
-// v1 first, v0 fallback on non-200/unparseable. Returns null when the product
-// cannot be synced (caller counts it failed, keeps old rows). Unknown-tolerant:
-// unknown slugs, network errors, and unparseable payloads all degrade to null.
-async function fetchProductCycles(product: string): Promise<any[] | null> {
+// v1 first, v0 fallback on non-200/unparseable. Returns { cycles: null } when
+// the product cannot be synced (caller counts it failed, keeps old rows).
+// Unknown-tolerant: unknown slugs, network errors, and unparseable payloads all
+// degrade to cycles: null and never throw.
+//
+// The `error` string is load-bearing, not decoration: before this change the
+// caller had no way to learn WHY a product failed (the null path never set the
+// run's firstError), so a persisted `error` detail read "0 synced, 16 failed"
+// with no cause at all. A transport failure and an HTTP 500 were also
+// indistinguishable, which is exactly the diagnosability the status contract
+// exists to provide.
+async function fetchProductCycles(product: string): Promise<{ cycles: any[] | null; error: string | null }> {
   const slug = feedSlugFor(product);
   try {
     const v1 = await fetchJson(`https://endoflife.date/api/v1/products/${slug}`);
     if (v1.ok) {
       const cycles = extractCycles(v1.json);
-      if (cycles) return cycles;
+      if (cycles) return { cycles, error: null };
       console.warn(`[lifecycle-feed] v1 unparseable for ${product} (slug ${slug}), trying v0`);
     }
     const v0 = await fetchJson(`https://endoflife.date/api/${slug}.json`);
     if (v0.ok) {
       const cycles = extractCycles(v0.json);
-      if (cycles) return cycles;
+      if (cycles) return { cycles, error: null };
     }
-    console.warn(`[lifecycle-feed] skipping ${product}: v1 status=${v1.status}, v0 status=${v0.status}`);
-    return null;
+    const error = `v1 http ${v1.status}, v0 http ${v0.status}`;
+    console.warn(`[lifecycle-feed] skipping ${product}: ${error}`);
+    return { cycles: null, error };
   } catch (e) {
-    console.warn(`[lifecycle-feed] skipping ${product}: ${String(e).slice(0, 120)}`);
-    return null;
+    const error = String(e).slice(0, 160);
+    console.warn(`[lifecycle-feed] skipping ${product}: ${error}`);
+    return { cycles: null, error };
   }
-}
-
-async function setSetting(key: string, value: string): Promise<void> {
-  await prisma.platformSetting.upsert({ where: { key }, update: { value }, create: { key, value } });
 }
 
 async function auditFeed(action: 'lifecycle.feed_updated' | 'lifecycle.feed_failed', afterJson: any): Promise<void> {
@@ -247,20 +297,75 @@ async function auditFeed(action: 'lifecycle.feed_updated' | 'lifecycle.feed_fail
 }
 
 export async function refreshLifecycleFeed(products: readonly string[] = FEED_PRODUCTS): Promise<FeedRefreshResult> {
-  const out: FeedRefreshResult = { added: 0, updated: 0, failed: 0, pinned: 0, disagreements: [] };
-  let firstError: string | null = null;
+  const runId = newRunId();
+  const startedAt = new Date().toISOString();
+  const out: FeedRefreshResult = {
+    added: 0,
+    updated: 0,
+    failed: 0,
+    pinned: 0,
+    disagreements: [],
+    aggregate: 'ok',
+    failedProducts: [],
+    writeFailures: 0,
+    runId,
+    detail: '',
+  };
+  // One record per product, in feed order. A product counts as clean only when
+  // it fetched AND every cycle write succeeded.
+  const outcomes: ProductOutcome[] = [];
+  const note = (product: string): ProductOutcome => {
+    const rec: ProductOutcome = { product, rows: 0, writeFailures: 0, error: null };
+    outcomes.push(rec);
+    return rec;
+  };
+  // Awaited, never fire-and-forget: the caller (and the console) must never
+  // see this pass's return value before its verdict is durable, or a reader
+  // that calls getFeedStatus() straight after races the write.
+  const finish = async (nowIso: string, abortError?: string): Promise<FeedRefreshResult> => {
+    const derived = deriveFeedStatus(
+      outcomes,
+      { added: out.added, updated: out.updated, pinned: out.pinned, disagreements: out.disagreements.length },
+      outcomes.find((o) => o.error)?.error ?? abortError ?? null
+    );
+    // An aborted pass keeps the pre-existing `error` contract, and the
+    // persisted verdict is the SAME object the caller returns — a status and a
+    // detail from different runs is exactly what this change exists to stop.
+    const decision = abortError
+      ? { ...derived, aggregate: 'error' as const, detail: `refresh aborted: ${abortError}`.slice(0, 200) }
+      : derived;
+    out.aggregate = decision.aggregate;
+    out.failed = decision.failed;
+    out.failedProducts = decision.failedProducts;
+    out.writeFailures = decision.writeFailures;
+    out.detail = decision.detail;
+    const run: FeedRunState = {
+      runId,
+      startedAt,
+      finishedAt: nowIso,
+      status: decision.aggregate,
+      failed: decision.failed,
+      total: decision.total,
+    };
+    await persistFeedStatus({ decision, run, outcomes, now: nowIso });
+    return out;
+  };
+
   try {
     if (!(await isDbAvailable())) {
       console.warn('[lifecycle-feed] DB unavailable — keeping old lifecycle data');
-      return { added: 0, updated: 0, failed: products.length, pinned: 0, disagreements: [] };
+      for (const product of products) note(product).error = 'database unavailable';
+      return await finish(startedAt);
     }
     const list = [...products];
     for (let i = 0; i < list.length; i++) {
       const product = list[i];
+      const rec = note(product);
+      const before = { added: out.added, updated: out.updated };
       try {
-        const cycles = await fetchProductCycles(product);
+        const { cycles, error } = await fetchProductCycles(product);
         if (!cycles) {
-          out.failed++;
+          rec.error = error;
           continue;
         }
         for (const c of cycles) {
@@ -304,49 +409,48 @@ export async function refreshLifecycleFeed(products: readonly string[] = FEED_PR
             if (existing) out.updated++;
             else out.added++;
           } catch (e) {
+            // Was warn-and-continue with NO accounting, so a product whose
+            // every cycle write failed still read clean. It is a failure now.
+            rec.writeFailures++;
+            rec.error = `cycle write: ${String(e).slice(0, 120)}`;
             console.warn(`[lifecycle-feed] skipping cycle for ${product}: ${String(e).slice(0, 120)}`);
           }
         }
       } catch (e) {
-        out.failed++;
-        if (!firstError) firstError = String(e).slice(0, 120);
+        rec.error = String(e).slice(0, 160);
         console.warn(`[lifecycle-feed] product ${product} failed: ${String(e).slice(0, 120)}`);
       }
+      rec.rows = out.added - before.added + (out.updated - before.updated);
       if (i < list.length - 1) await sleep(POLITE_GAP_MS);
     }
 
-    const synced = out.added + out.updated;
-    if (synced > 0) {
-      const nowIso = new Date().toISOString();
-      const detail = `${out.added} added, ${out.updated} updated, ${out.pinned} vendor-pinned, ${out.disagreements.length} disagreements`.slice(0, 200);
-      try {
-        await setSetting(KEY_UPDATED_AT, nowIso);
-        await setSetting(KEY_STATUS, 'ok');
-        await setSetting(KEY_DETAIL, detail);
-      } catch (e) {
-        console.warn(`[lifecycle-feed] failed to persist feed status: ${String(e).slice(0, 120)}`);
-      }
-      await auditFeed('lifecycle.feed_updated', { added: out.added, updated: out.updated, failed: out.failed, pinned: out.pinned, disagreements: out.disagreements });
+    const result = await finish(new Date().toISOString());
+    if (result.aggregate === 'error') {
+      await auditFeed('lifecycle.feed_failed', {
+        failed: result.failed,
+        failedProducts: result.failedProducts,
+        error: outcomes.find((o) => o.error)?.error ?? null,
+        runId,
+      });
     } else {
-      const detail = `0 synced, ${out.failed} failed${firstError ? ': ' + firstError : ''}`.slice(0, 200);
-      try {
-        await setSetting(KEY_STATUS, 'error');
-        await setSetting(KEY_DETAIL, detail);
-      } catch (e) {
-        console.warn(`[lifecycle-feed] failed to persist feed status: ${String(e).slice(0, 120)}`);
-      }
-      await auditFeed('lifecycle.feed_failed', { failed: out.failed, error: firstError });
+      await auditFeed('lifecycle.feed_updated', {
+        added: result.added,
+        updated: result.updated,
+        failed: result.failed,
+        failedProducts: result.failedProducts,
+        pinned: result.pinned,
+        disagreements: result.disagreements,
+        aggregate: result.aggregate,
+        runId,
+      });
     }
-    return out;
+    return result;
   } catch (e) {
     // NEVER break the caller: total failure keeps old data, status error.
     console.warn(`[lifecycle-feed] refresh aborted: ${String(e).slice(0, 200)}`);
-    try {
-      await setSetting(KEY_STATUS, 'error');
-      await setSetting(KEY_DETAIL, `refresh aborted: ${String(e).slice(0, 160)}`.slice(0, 200));
-    } catch {}
-    await auditFeed('lifecycle.feed_failed', { error: String(e).slice(0, 200) });
-    return out;
+    const result = await finish(new Date().toISOString(), String(e).slice(0, 160));
+    await auditFeed('lifecycle.feed_failed', { error: String(e).slice(0, 200), runId });
+    return result;
   }
 }
 
@@ -354,11 +458,23 @@ export async function getFeedStatus(): Promise<FeedStatus> {
   const rows = await prisma.lifecycleRelease.count();
   const settings = await prisma.platformSetting.findMany({ where: { key: { in: [...FEED_SETTING_KEYS] } } });
   const byKey = new Map(settings.map((s: any) => [s.key, s.value]));
+  const products = parseProductStates(byKey.get(KEY_PRODUCTS));
+  const run = parseRunState(byKey.get(KEY_RUN));
+  // Per-product staleness, so a partially-broken feed shows WHICH families are
+  // behind instead of one global "as of" date that hides them.
+  const now = Date.now();
+  const staleProducts = Object.entries(products)
+    .filter(([, s]) => !s.lastSuccessAt || now - new Date(s.lastSuccessAt).getTime() > LIFECYCLE_FEED_STALE_AFTER_MS)
+    .map(([p]) => p)
+    .sort();
   return {
     updatedAt: byKey.get(KEY_UPDATED_AT) ?? null,
     status: byKey.get(KEY_STATUS) ?? null,
     detail: byKey.get(KEY_DETAIL) ?? null,
     rows,
+    products,
+    staleProducts,
+    runId: run?.runId ?? null,
   };
 }
 
