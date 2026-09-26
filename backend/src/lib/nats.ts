@@ -42,6 +42,51 @@ export function serializeNatsCommand(cmd: unknown): string {
 
 let client: any = null;
 let warnedNoPkg = false;
+
+/**
+ * How long a failed broker connection is treated as "known down" before the next
+ * publish dials again. Same value and same intent as lib/redis-shared.ts, so
+ * both optional transports degrade identically instead of one of them quietly
+ * costing seconds per call.
+ */
+const NEGATIVE_CACHE_MS = 30_000;
+/**
+ * Bound a single dial attempt so an unroutable broker cannot stall a dispatch.
+ * Without it the nats.js default let one publish block for ~20s.
+ */
+const NATS_CONNECT_TIMEOUT_MS = 2_000;
+
+/**
+ * The backoff state, as three pure operations rather than inline mutations.
+ *
+ * These are exported and unit-tested because the LATENCY cannot be: vitest's
+ * module runner rejects the `Function('return import("nats")')` indirection that
+ * `loadNatsPackage` uses ("A dynamic import callback was not specified"), so
+ * under vitest the broker is never dialled at all and any wall-clock assertion
+ * would pass vacuously. The rule is therefore locked here, and the latency is
+ * evidenced out of process (see nats-negative-cache.test.ts).
+ */
+export interface NatsBackoff {
+  /** Epoch ms before which no dial is attempted. 0 = unknown, try now. */
+  negativeUntil: number;
+}
+
+const backoff: NatsBackoff = { negativeUntil: 0 };
+
+/** True when a dial should be attempted at `now`. */
+export function natsShouldDial(state: NatsBackoff, now: number): boolean {
+  return !(now < state.negativeUntil);
+}
+
+/** Record a failed dial, suppressing further attempts for the TTL. */
+export function natsNoteFailure(state: NatsBackoff, now: number, ttlMs: number = NEGATIVE_CACHE_MS): void {
+  state.negativeUntil = now + ttlMs;
+}
+
+/** Clear the verdict after a successful connect, so a recovered broker is used. */
+export function natsNoteSuccess(state: NatsBackoff): void {
+  state.negativeUntil = 0;
+}
 // Negative latch (mirrors redis-shared NEGATIVE_CACHE_MS thinking, but
 // permanent for the process lifetime): the optional-package probe fails
 // identically on every dispatch while the package is absent, so remember the
@@ -72,14 +117,27 @@ async function getNatsConnection(): Promise<any | null> {
   const url = natsUrl();
   if (!url) return null;
   if (client) return client;
+  // Negative cache, mirroring lib/redis-shared.ts.
+  //
+  // Measured on the live on-prem stack (2026-09-26): with NATS_URL pointing at a
+  // broker that is not running, EVERY command publish spent ~2.7s inside
+  // `mod.connect()` before falling back to the local path — scan trigger,
+  // remediation dispatch, rollback, posture, self-update. Against a blackholed
+  // address the same dial blocked for ~20s. `client = null` on failure looks
+  // like caching but is not: nothing stopped the next call from dialling again.
+  // The Redis transport already had exactly this guard; NATS did not, and the
+  // asymmetry is what kept the cost invisible.
+  if (!natsShouldDial(backoff, Date.now())) return null;
   const mod = await loadNatsPackage();
   if (!mod || typeof mod.connect !== 'function') return null;
   try {
-    client = await mod.connect({ servers: url });
+    client = await mod.connect({ servers: url, timeout: NATS_CONNECT_TIMEOUT_MS });
+    natsNoteSuccess(backoff);
     return client;
   } catch {
     logger.warn('[nats] NATS_URL set but broker unreachable — using Redis/in-process delivery');
     client = null;
+    natsNoteFailure(backoff, Date.now());
     return null;
   }
 }
@@ -145,4 +203,5 @@ export function __resetNatsForTests(): void {
   client = null;
   warnedNoPkg = false;
   pkgMissing = false;
+  natsNoteSuccess(backoff);
 }
