@@ -134,7 +134,12 @@ app.use(cors(corsOptions));
 // is SameSite=Lax, so a browser will not attach it cross-site — this catches
 // the cases SameSite does not, and never touches Bearer/cert clients.
 app.use((req: any, res, next) => {
-  const verdict = csrfOriginVerdict({ method: req.method, headers: req.headers, allowedOrigins: corsOriginList });
+  // The SAME derived set the CORS predicate uses (contract.corsOrigins, via
+  // corsOriginAllowed above). Restating the list here would be a second
+  // derivation that silently drifts from the first - which is precisely the bug
+  // class this file has produced before, and the reason a merge once left this
+  // guard referencing a `corsOriginList` constant that no longer exists.
+  const verdict = csrfOriginVerdict({ method: req.method, headers: req.headers, allowedOrigins: deployment.corsOrigins });
   if (!verdict.blocked) return next();
   return res.status(403).json({ error: verdict.message, code: verdict.code });
 });
