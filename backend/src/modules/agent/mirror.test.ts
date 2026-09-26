@@ -2,18 +2,28 @@ import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest';
 import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import { app } from '../../main.js';
+import { testBearer } from '../../../tests/jwt-test-helper.js';
 import {
   AGENT_MIRROR_TEST_ROOT_ENV,
   managersDir,
   packagesDir,
   trivyDir,
 } from '../../lib/agent-mirror.js';
+import { MIN_USABLE_TRIVY_ENGINE_BYTES } from './routes.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 // H5: mirror manifests require device-or-JWT (no longer anonymous).
 function authed(role = 'Operator') {
   const token = jwt.sign({ sub: 'test-mirror', email: 'mirror@test.local', role, tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' });
   return `Bearer ${token}`;
+}
+// New tests mint their token with the SHARED helper rather than the per-file
+// constant above: a per-file `process.env.JWT_SECRET || '<default>'` only works
+// by accident of the gitignored backend/.env, and the helper's subject really
+// exists (tests/setup-test-identities.ts seeds the catalogue before every
+// file). The legacy `authed()` above is left as-is for its existing callers.
+function authedHelper() {
+  return testBearer('Operator', 't_default', 'test-mirror');
 }
 
 const fs = require('node:fs');
@@ -219,10 +229,14 @@ describe('GET /api/v1/agent/packages/* (on-demand app mirror)', () => {
 // assertions vacuous.
 describe('GET /api/v1/agent/trivy/* (publication boundary)', () => {
   const DECOY_META = JSON.stringify({ version: '0.0.0-decoy', syncedAt: '2026-01-01T00:00:00.000Z' }, null, 2);
-  const DECOY_ENGINE = 'DECOY-TRIVY-ENGINE-BYTES';
+  // The engine fixture must clear MIN_USABLE_TRIVY_ENGINE_BYTES, or these tests
+  // would be asserting the publication boundary of an artifact the server now
+  // (correctly) refuses to call a scanner. The digest assertions below are over
+  // these exact bytes, so making the fixture realistic does not soften them.
+  const DECOY_ENGINE = Buffer.alloc(MIN_USABLE_TRIVY_ENGINE_BYTES + 4096, 0x54);
   const DECOY_DB = 'DECOY-TRIVY-DB-BYTES';
 
-  function stageTrivy(files: Record<string, string>): void {
+  function stageTrivy(files: Record<string, string | Buffer>): void {
     fs.mkdirSync(trivyDir(), { recursive: true });
     for (const [name, body] of Object.entries(files)) fs.writeFileSync(path.join(trivyDir(), name), body);
   }
@@ -279,7 +293,7 @@ describe('GET /api/v1/agent/trivy/* (publication boundary)', () => {
     const bin = await request(app).get('/api/v1/agent/trivy/binary?os=windows&arch=amd64').set('Authorization', authed());
     expect(bin.status).toBe(200);
     expect(bin.headers['content-disposition']).toContain('trivy-windows-amd64.exe');
-    expect(Buffer.from(bin.body).toString()).toBe(DECOY_ENGINE);
+    expect(Buffer.from(bin.body).equals(DECOY_ENGINE)).toBe(true);
   });
 
   it('never serves a caller-named file, so a staging artifact is unreachable', async () => {
@@ -315,6 +329,186 @@ describe('GET /api/v1/agent/trivy/* (publication boundary)', () => {
         expect(r.status).toBe(404);
         expect(JSON.stringify(r.body)).not.toContain('syncedAt');
       }
+    }
+  });
+});
+
+// P2 Task 27 (AG-026): a mirrored engine is a CAPABILITY claim, and file
+// existence is not evidence for one.
+//
+// The trivy binary is a statically linked Go executable measured in tens of
+// megabytes. The mirror manifest used to answer `available: true` for any file
+// at the derived name, at any size, and it answered with a sha256 computed over
+// those same bytes. So a 0-byte engine - an interrupted `curl -o`, a partial
+// sync, an operator's placeholder - produced a manifest the agent would
+// download, a download that MATCHED its own pin, and the agent's own words:
+// "scanner is ready". The host was then recorded as scanning, with no scanner.
+// Nothing anywhere failed, which is what makes it worth a gate.
+//
+// The two rules under test:
+//   1. the manifest and the stream are ONE decision (they cannot disagree), and
+//   2. the decision is a size floor, not `existsSync`.
+//
+// Everything is staged in the per-run mirror opened in this file's beforeAll
+// (VMR_TEST_AGENT_MIRROR, set after import) and resolved PER TEST through
+// lib/agent-mirror.js, so the operator's agent/dist is never read or written and
+// the file-level afterEach hands every test an empty trivy directory.
+describe('GET /api/v1/agent/trivy/* (capability floor)', () => {
+  const ENGINE = 'trivy-linux-amd64';
+  // Minted per request, not once at collection time: the helper reads the live
+  // secret (getJwtSecret) precisely so a token is never captured at import, and
+  // a describe-scope constant would do exactly that.
+  const authHeader = () => authedHelper();
+
+  function stageEngine(bytes: Buffer): void {
+    fs.mkdirSync(trivyDir(), { recursive: true });
+    fs.writeFileSync(path.join(trivyDir(), ENGINE), bytes);
+  }
+
+  it('refuses to advertise or stream an engine that is not a usable scanner', async () => {
+    // The premise, established before the claim: the file EXISTS and is empty.
+    // Without this the "not advertised" assertion could be satisfied by the
+    // file simply not being there.
+    stageEngine(Buffer.alloc(0));
+    expect(fs.existsSync(path.join(trivyDir(), ENGINE))).toBe(true);
+    expect(fs.statSync(path.join(trivyDir(), ENGINE)).size).toBe(0);
+
+    const m = await request(app).get('/api/v1/agent/trivy/manifest?os=linux&arch=amd64').set('Authorization', authHeader());
+    expect(m.status).toBe(200);
+    expect(m.body.available).toBe(false);
+    expect(m.body.binary).toBeNull();
+    // The operator needs to tell "not mirrored" from "mirrored but partial":
+    // they are different problems with different fixes.
+    expect(m.body.unavailableReason).toContain('below the');
+
+    // The same decision on the stream. If these two could disagree, an agent
+    // that asks for the binary directly would still be handed the stub.
+    const b = await request(app).get('/api/v1/agent/trivy/binary?os=linux&arch=amd64').set('Authorization', authHeader());
+    expect(b.status).toBe(404);
+    expect(b.body.code).toBe('TRIVY_ENGINE_NOT_USABLE');
+    expect(b.body.reason).toContain('below the');
+    // And the same answer for the OTHER platform: the floor is a property of
+    // the artifact kind, not of one query string, and an absent file is still
+    // reported as absent rather than as partial.
+    const other = await request(app).get('/api/v1/agent/trivy/manifest?os=windows&arch=amd64').set('Authorization', authHeader());
+    expect(other.body.unavailableReason).toBe('not-mirrored');
+
+    // Positive control, in the same test: the moment real bytes are staged the
+    // very same two calls advertise and serve them. Without this, a manifest
+    // route that always said `available: false` would pass everything above.
+    const real = Buffer.alloc(MIN_USABLE_TRIVY_ENGINE_BYTES + 1, 0x7a);
+    stageEngine(real);
+    const m2 = await request(app).get('/api/v1/agent/trivy/manifest?os=linux&arch=amd64').set('Authorization', authHeader());
+    expect(m2.body.available).toBe(true);
+    expect(m2.body.binary.sizeBytes).toBe(real.length);
+    expect(m2.body.binary.sha256).toBe(crypto.createHash('sha256').update(real).digest('hex'));
+    expect(m2.body.unavailableReason).toBeNull();
+    const b2 = await request(app).get('/api/v1/agent/trivy/binary?os=linux&arch=amd64').set('Authorization', authHeader());
+    expect(b2.status).toBe(200);
+    expect(Buffer.from(b2.body).equals(real)).toBe(true);
+  });
+
+  it('draws the floor at exactly MIN_USABLE_TRIVY_ENGINE_BYTES, not near it', async () => {
+    // One byte under: refused. Exactly at: served. A floor that is off by a
+    // factor, or that silently became `> 0`, passes the 0-byte case above and
+    // fails this one.
+    stageEngine(Buffer.alloc(MIN_USABLE_TRIVY_ENGINE_BYTES - 1, 0x31));
+    const under = await request(app).get('/api/v1/agent/trivy/manifest?os=linux&arch=amd64').set('Authorization', authHeader());
+    expect(under.body.available).toBe(false);
+    const underBin = await request(app).get('/api/v1/agent/trivy/binary?os=linux&arch=amd64').set('Authorization', authHeader());
+    expect(underBin.status).toBe(404);
+
+    stageEngine(Buffer.alloc(MIN_USABLE_TRIVY_ENGINE_BYTES, 0x32));
+    const at = await request(app).get('/api/v1/agent/trivy/manifest?os=linux&arch=amd64').set('Authorization', authHeader());
+    expect(at.body.available).toBe(true);
+    const atBin = await request(app).get('/api/v1/agent/trivy/binary?os=linux&arch=amd64').set('Authorization', authHeader());
+    expect(atBin.status).toBe(200);
+    expect(atBin.body.length).toBe(MIN_USABLE_TRIVY_ENGINE_BYTES);
+  });
+
+  it('reads the mirror through the one derivation, per call', async () => {
+    // The seam is the whole reason these tests can exist: the route and the
+    // fixture must agree on WHICH directory is the trivy mirror, or the suite
+    // would be writing into the operator's agent/dist. The decoy below puts a
+    // USABLE engine one directory away: a route carrying its own path (the
+    // deleted `resolveTrivyDir` probes were exactly that) would answer
+    // `available: true` from the wrong place, or the fixture would land
+    // somewhere the route never looks.
+    const decoy = path.join(mirrorRoot, 'decoy-trivy');
+    fs.mkdirSync(decoy, { recursive: true });
+    fs.writeFileSync(path.join(decoy, ENGINE), Buffer.alloc(MIN_USABLE_TRIVY_ENGINE_BYTES + 1, 0x41));
+    try {
+      stageEngine(Buffer.alloc(0));
+      expect(trivyDir()).toBe(path.join(mirrorRoot, 'trivy'));
+      const m = await request(app).get('/api/v1/agent/trivy/manifest?os=linux&arch=amd64').set('Authorization', authHeader());
+      expect(m.body.available).toBe(false);
+      expect(m.body.unavailableReason).toContain('below the');
+    } finally {
+      fs.rmSync(decoy, { recursive: true, force: true });
+    }
+  });
+});
+
+// P2 Task 27: ONE answer to "where are the agent binaries".
+//
+// /api/v1/agent/download/:file carried a second candidate beside
+// agentBinaryDir(): agent/supervisor/vmr-agent.exe, a repo path restated inline
+// outside lib/agent-mirror.ts, behind a `basename === entry.file` guard that
+// could never match (every allow-listed name is `vmr-agent-<os>-<arch>`). So it
+// was a silent second answer no caller could ever reach - and the 404 body
+// echoed both candidates' ABSOLUTE paths to an ANONYMOUS caller, because
+// bootstrap installs fetch the binary with no Authorization header.
+//
+// Observable here, so it is a test and not a comment: the 404 must not name the
+// server's local layout, and a staged artifact must still be served. The agent
+// binaries deliberately keep their own narrower seam (VMR_P0_PROBE_ROOT) - the
+// mirror seam must NOT be widened to cover them.
+describe('GET /api/v1/agent/download/* (one answer for where the binaries are)', () => {
+  function isAbsolutePath(s: string): boolean {
+    return /^[A-Za-z]:[\\/]/.test(s) || s.startsWith('/') || s.startsWith('\\\\');
+  }
+  function collectStrings(v: unknown, into: string[] = []): string[] {
+    if (typeof v === 'string') into.push(v);
+    else if (Array.isArray(v)) for (const x of v) collectStrings(x, into);
+    else if (v && typeof v === 'object') for (const x of Object.values(v)) collectStrings(x, into);
+    return into;
+  }
+
+  it('404s without echoing the server filesystem layout, and still serves a staged artifact', async () => {
+    const probeRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'vmr-p0-probe-'));
+    const previous = process.env.VMR_P0_PROBE_ROOT;
+    try {
+      // Positive control for the 404 below: the root this route reads really is
+      // empty, so a 404 is a missing artifact and not a route that resolves
+      // nothing at all.
+      expect(fs.readdirSync(probeRoot)).toEqual([]);
+      process.env.VMR_P0_PROBE_ROOT = probeRoot;
+
+      // No Authorization header: bootstrap installs must reach this route.
+      const missing = await request(app).get('/api/v1/agent/download/vmr-agent-linux-amd64');
+      expect(missing.status).toBe(404);
+      expect(missing.body.file).toBe('vmr-agent-linux-amd64');
+      for (const s of collectStrings(missing.body)) {
+        expect(isAbsolutePath(s)).toBe(false);
+        expect(s).not.toContain('supervisor');
+        expect(s).not.toContain(probeRoot);
+      }
+      // The old body named a restated repo path even in its error text.
+      expect(JSON.stringify(missing.body)).not.toContain('vmr-agent.exe');
+      expect(JSON.stringify(missing.body)).not.toContain('candidates');
+
+      // And the route really does serve from that one root, so the assertions
+      // above are about the 404 body and not about a dead route.
+      const bytes = Buffer.from('AGENT-BINARY-FIXTURE-BYTES');
+      fs.writeFileSync(path.join(probeRoot, 'vmr-agent-linux-amd64'), bytes);
+      const ok = await request(app).get('/api/v1/agent/download/vmr-agent-linux-amd64');
+      expect(ok.status).toBe(200);
+      expect(ok.headers['content-disposition']).toContain('vmr-agent-linux-amd64');
+      expect(Buffer.from(ok.body).equals(bytes)).toBe(true);
+    } finally {
+      if (previous === undefined) delete process.env.VMR_P0_PROBE_ROOT;
+      else process.env.VMR_P0_PROBE_ROOT = previous;
+      fs.rmSync(probeRoot, { recursive: true, force: true });
     }
   });
 });
