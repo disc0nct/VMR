@@ -53,6 +53,29 @@ export async function policyScoped(type: string, tenantId?: string | null, mode:
 }
 
 /**
+ * The NON-swallowing core of `policiesForTenant`, for the one caller that must
+ * be able to tell "this tenant has no policy" from "the policy store did not
+ * answer" (P1 Task 12 / BE-020).
+ *
+ * Every helper in this module answers `[]`/`null` on a store error, which is
+ * correct for a permissive default but WRONG for a routing decision: the
+ * remediation route read the AWX orchestrator policy through it, so a policy
+ * store that threw produced an empty list, no AWX policy, and a silent
+ * reroute of an AWX-governed remediation onto the agent path - an operator
+ * would see `200 dispatched` with `orchestrator:'agent'` and conclude their
+ * policy said so.
+ *
+ * This is the SAME derivation and the SAME query; it is not a second scoping
+ * rule. `policiesForTenant` is now a thin `try/catch` around it, so there is
+ * still exactly one place that decides which tenant's rows are visible.
+ */
+export async function policiesForTenantStrict(tenantId?: string | null): Promise<any[]> {
+  const eff = tenantId || (await defaultTenantId());
+  if (!eff) throw new Error('policy scope unresolved: no tenant and no default tenant');
+  return await prisma.policy.findMany({ where: { enabled: true, tenantId: eff }, orderBy: { updatedAt: 'desc' } });
+}
+
+/**
  * All enabled policies of ONE tenant (override semantics, no type filter).
  * For readers that route on configJson across types (e.g. the AWX
  * orchestrator detector, which matches configJson.orchestrator on any
@@ -61,12 +84,11 @@ export async function policyScoped(type: string, tenantId?: string | null, mode:
  * tenant's routing/creds can govern another tenant's fleet.
  */
 export async function policiesForTenant(tenantId?: string | null): Promise<any[]> {
-  const dflt = await defaultTenantId();
-  const eff = tenantId || dflt;
-  if (!eff) return [];
   try {
-    return await prisma.policy.findMany({ where: { enabled: true, tenantId: eff }, orderBy: { updatedAt: 'desc' } });
-  } catch { return []; }
+    return await policiesForTenantStrict(tenantId);
+  } catch {
+    return [];
+  }
 }
 
 /**

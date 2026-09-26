@@ -22,7 +22,7 @@ import { pickSoftwareRow, evaluateAbsenceVerification, isLifecycleDetectorFindin
 import { deriveFindingPackage, deriveSoftwareName } from '../../lib/finding-package.js';
 import { taskIndexFields, isKernelPinnedPkg } from '../../lib/finding-index.js';
 import { diagnoseTaskFailure } from '../../lib/failure-diagnosis.js';
-import { policyScoped, policiesScoped, policiesForTenant } from '../../lib/policy.js';
+import { policyScoped, policiesScoped, policiesForTenantStrict } from '../../lib/policy.js';
 import { FINDING_OPERATOR_CLOSED, FINDING_VERIFIED } from '../../lib/statuses.js';
 import {
   createTaskGuarded,
@@ -32,6 +32,7 @@ import {
   type DuplicateRefusal,
 } from '../../lib/remediation-dedupe.js';
 import { runPrecheck } from './precheck.js';
+import { approvedPlaybookHint } from './awx-receipt.js';
 import { buildRollbackParams } from './validation.js';
 import { evaluateApproval } from './approval.js';
 import { resolveServerUrl, resolveBootstrapOrigin, configuredPublicUrl } from '../../lib/net.js';
@@ -1891,7 +1892,11 @@ remediationRouter.post('/bulk', asyncHandler(async (req, res) => {
           const entry: any = { id, ok: false, error: String(r.body?.error || `dispatch refused (${r.status})`).slice(0, 160), code, status: r.status };
           // Retryable-busy (row stays scheduled — next tick or retry the
           // batch) vs refused (terminal/gate — needs operator action).
-          if (r.status === 429 || RETRYABLE_DISPATCH_CODES.has(code)) entry.busy = true;
+          // P1 Task 12: a gate that publishes its own `retryable` verdict wins
+          // over this route's guess, so an AWX refusal that says "retrying may
+          // succeed" is not filed as one that needs an operator.
+          if (r.body?.awx?.retryable === true) entry.busy = true;
+          else if (r.status === 429 || RETRYABLE_DISPATCH_CODES.has(code)) entry.busy = true;
           results.push(entry);
         }
       } else {
@@ -1908,10 +1913,16 @@ remediationRouter.post('/bulk', asyncHandler(async (req, res) => {
   res.json({ results, ok, failed: results.length - ok, busy });
 }));
 
+// P1 Task 12 (BE-019): `params.playbook` / `extraVars.playbook` are an
+// allow-listed HINT, never arbitrary playbook selection. An unlisted value is
+// ignored so the derivation falls through to the action's own mapping, and the
+// adapter refuses to forward it even if a caller passes it directly.
 export function getPlaybookForTask(task: any, extraVars?: any): string {
   const params = task.paramsJson || {};
-  if (params.playbook) return String(params.playbook);
-  if (extraVars?.playbook) return String(extraVars.playbook);
+  // Lazy import: the launch contract is a leaf module, so this stays a
+  // same-directory import and the router keeps one playbook derivation.
+  const hint = approvedPlaybookHint(params.playbook) || approvedPlaybookHint(extraVars?.playbook);
+  if (hint) return hint;
   const action = task.action as string;
   if (action === 'patch_install') {
     // Windows KB path (playbook choice is the same with or without a KB param)
@@ -2350,23 +2361,48 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
   let orchestratorPolicies: any[] = [];
   let awxPolicy: any = null;
   let useAwx = false;
+  // P1 Task 12: an UNREADABLE orchestrator policy is not the same answer as a
+  // tenant with no orchestrator policy. The old read swallowed a store error
+  // into an empty list, so a policy-store outage silently rerouted an
+  // AWX-governed remediation onto the agent path and the operator read
+  // `200 dispatched / orchestrator:'agent'` as their policy's decision. It now
+  // fails closed with a retryable 503, the same treatment the maintenance-window
+  // read above already gets.
+  let policyStoreUnavailable = false;
   try {
     if (await isDbAvailable()) {
-      try {
-          // QA F4.1: orchestrator (AWX) routing is PERMISSIVE (override mode) -
-          // only the device's own tenant's policies, never another tenant's
-          // AWX template/creds (routing a foreign tenant's hosts through an
-          // AWX job is a cross-tenant leak, not a safety net). Unresolved
-          // device tenant falls back to 'default' (= single-tenant behavior).
-          const effTenant = devTenantId || await (await import('../../lib/policy.js')).defaultTenantId();
-          // Tenant-pinned read through the scoped helper (never a raw global
-          // policy.findMany): only the device tenant's own policies route.
-          const allPols: any[] = await (await import('../../lib/policy.js')).policiesForTenant(effTenant);
+      // QA F4.1: orchestrator (AWX) routing is PERMISSIVE (override mode) -
+      // only the device's own tenant's policies, never another tenant's
+      // AWX template/creds (routing a foreign tenant's hosts through an
+      // AWX job is a cross-tenant leak, not a safety net).
+      const effTenant = devTenantId || (await (await import('../../lib/policy.js')).defaultTenantId());
+      if (!effTenant) {
+        // Unresolved device tenant: refuse rather than guess 'default'
+        // (P1 Task 5 made scope fail closed; `|| 't_default'` is lossy by design).
+        policyStoreUnavailable = true;
+      } else {
+        // Tenant-pinned read through the scoped helper (never a raw global
+        // policy.findMany): only the device tenant's own policies route. The
+        // STRICT variant so a store error cannot read as "no policy".
+        const allPols: any[] = await policiesForTenantStrict(effTenant);
         orchestratorPolicies = allPols.map((p: any) => ({ id: p.id, type: p.type, enabled: p.enabled, configJson: parseJsonField(p.configJson) }));
-      } catch {}
+      }
     } else {
       try { const pm: any = await import('../policy/routes.js'); orchestratorPolicies = pm.policies || []; } catch {}
     }
+  } catch (e: any) {
+    warn('remediation orchestrator policy read', e, 200);
+    policyStoreUnavailable = true;
+  }
+  if (policyStoreUnavailable) {
+    return res.status(503).json({
+      error: 'Policy store unavailable - the orchestrator policy for this device tenant could not be read, so dispatch refused rather than routed blind',
+      code: 'DB_UNAVAILABLE',
+      dispatched: false,
+      task: task.status,
+    });
+  }
+  try {
     awxPolicy = orchestratorPolicies.find((p: any) => {
       const cfg = p.configJson || {};
       return (typeof cfg.orchestrator === 'string' && cfg.orchestrator.toLowerCase() === 'awx') || cfg.orchestratorEnabled === true;
@@ -2482,24 +2518,74 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
   if (!signedDryRun) {
     await promoteLinkedFinding(task, 'in_progress', ['open', 'triaged', 'remediation_approved', 'failed']);
   }
-  audit('remediation.dispatched', task.id, { windowId: effectiveWindowId, group, orchestrator: useAwx ? 'awx' : 'agent', dryRun: signedDryRun, simulated: signedDryRun });
+  // P1 Task 12 (BE-020): `remediation.dispatched` is a CLAIM that work is on
+  // the wire. On the AWX path that claim only becomes true once AWX has
+  // returned a positive job id, so the event is emitted INSIDE the branch, after
+  // the receipt. Emitted up here it is the false audit entry BE-020 describes:
+  // a `dispatched` event for a launch that created no job, on a task row left
+  // `dispatched` waiting for a result that can never arrive.
+  if (!useAwx) audit('remediation.dispatched', task.id, { windowId: effectiveWindowId, group, orchestrator: 'agent', dryRun: signedDryRun, simulated: signedDryRun });
+
+  /**
+   * P1 Task 12: release a dispatch that turned out NOT to put anything on the
+   * wire. The row was already CAS'd to `dispatched` before the launch, so a
+   * refused launch must put it back to `scheduled` (approved, queued, retryable)
+   * rather than leave it claiming to be in flight. The compare-and-set is on
+   * `status: 'dispatched'`, so a result that arrived in the meantime is never
+   * clobbered. `windowId` is deliberately kept: the task is still bound to the
+   * window it was scheduled for, and the blast-radius cap counts only
+   * dispatched/executing/terminal rows, which a `scheduled` row is not.
+   */
+  const releaseUnwiredDispatch = async (auditAction: string, detail: Record<string, unknown>): Promise<any> => {
+    let reverted: any = updated;
+    try {
+      if (where === 'db') {
+        const back = await prisma.remediationTask.updateMany({
+          where: { id: task.id, status: 'dispatched' },
+          data: { status: 'scheduled', updatedAt: new Date() },
+        });
+        if (back.count === 1) {
+          reverted = await prisma.remediationTask.findUnique({ where: { id: task.id } }).then((t) => t && serializeTask(t));
+        }
+      } else if (where === 'memory') {
+        const mem: any[] = (remediationRouter as any).memoryTasks || [];
+        const m = mem.find((x: any) => x.id === task.id);
+        if (m && String(m.status) === 'dispatched') { m.status = 'scheduled'; reverted = m; }
+      }
+    } catch (e: any) {
+      warn('remediation release unwired dispatch', e, 200);
+    }
+    // The finding was promoted to in_progress on the assumption that work was
+    // starting. Nothing started, so it goes back to the state a scheduled task
+    // owns (the same target the approve path uses).
+    if (!signedDryRun) await promoteLinkedFinding(task, 'remediation_approved', ['in_progress']);
+    await audit(auditAction, task.id, { ...detail, releasedTo: String(reverted?.status || 'unknown') });
+    return reverted;
+  };
 
   if (useAwx) {
     // AWX bridge: launch job template with limit+extra_vars
+    let awxPolicyConfig: any = {};
+    let playbook = '';
+    let limitHost = task.deviceId;
     try {
       const { triggerAwxJob } = await import('./awx.js');
       // AG-001: the template, the target host, and the launch variables are all
       // SERVER-owned here exactly as on the integration/policy routes. A
       // body-supplied templateId/limit/extraVars is deliberately not read.
-      const awxPolicyConfig = awxPolicy?.configJson || {};
+      awxPolicyConfig = awxPolicy?.configJson || {};
       const taskParams = parseJsonField(task.paramsJson) || {};
       const policyVars = awxPolicyConfig.extraVars && typeof awxPolicyConfig.extraVars === 'object' && !Array.isArray(awxPolicyConfig.extraVars)
         ? awxPolicyConfig.extraVars
         : {};
+      // BE-019: the whole task params bag and the whole policy extraVars bag are
+      // merged here, and the ADAPTER projects the result onto the approved
+      // variable schema (`awx-receipt.ts`) - so a task param or a policy that
+      // carries `vmr_token`, `vmr_api`, `url` or a private key cannot inject it
+      // into a privileged template, and the dropped key NAMES are recorded.
       const extraVars = { ...policyVars, ...taskParams, vmr_task_id: task.id, deviceId: task.deviceId, dryRun: signedDryRun };
-      const playbook = getPlaybookForTask(task, awxPolicyConfig.extraVars);
+      playbook = getPlaybookForTask(task, awxPolicyConfig.extraVars);
       // Target host: the task's own device. No body override.
-      let limitHost = task.deviceId;
       if (await isDbAvailable()) {
         try {
           const dev: any = await prisma.device.findUnique({ where: { id: task.deviceId } });
@@ -2508,7 +2594,12 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
       }
       const templateId = awxPolicyConfig.templateId ?? process.env.AWX_TEMPLATE_ID;
       const awxRes = await triggerAwxJob({ playbook, limit: limitHost, extraVars, templateId, dryRun: signedDryRun });
-      if (awxRes.simulated) {
+      // P1 Task 12 (BE-020): the launch state decides the answer, and it is
+      // re-derived from the adapter's own fields (2xx + ok + a POSITIVE numeric
+      // job id) rather than read off an `ok` flag the route used to ignore.
+      const { classifyAwxLaunch, awxRefusalResponse } = await import('./awx-receipt.js');
+      const decision = classifyAwxLaunch(awxRes);
+      if (decision.outcome === 'simulated') {
         // AG-002: a signed dry run records the local simulation only - no job id
         // (none exists), no dispatched notification, and NO fallback agent
         // command below, because "simulate through AWX" must never become "run
@@ -2516,6 +2607,7 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
         const withSim = await updateTask(task.id, where, {
           resultJson: { simulated: true, dryRun: true, resultKind: 'dry_run', awxJobId: null, awxStub: true, awxUrl: null, playbook, limit: limitHost, dispatchedAt: new Date().toISOString(), awxReceipt: awxRes.receipt, extraVars },
         });
+        audit('remediation.dispatched', task.id, { windowId: effectiveWindowId, group, orchestrator: 'awx', dryRun: true, simulated: true });
         audit('remediation.awx_dry_run', task.id, { playbook, limit: limitHost, simulated: true, receipt: awxRes.receipt });
         return res.json(signedDryRunDispatchResponse({
           task: withSim,
@@ -2524,13 +2616,36 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
           extra: { playbook, limit: limitHost, window: win, precheck: { ...pre.checks, source: precheckSource, unverified: precheckSource === 'unverified-default' }, awx: { ...awxRes, jobId: null } },
         }));
       }
+      if (decision.outcome === 'refused') {
+        // Nothing is on the wire. Release the row, record the REFUSAL (never a
+        // `dispatched` event), and answer with the flat {error, code} envelope
+        // plus the `awx` discriminator. The task is left `scheduled`, so the
+        // operator can retry it once the orchestrator is fixed.
+        const reverted = await releaseUnwiredDispatch('remediation.awx_launch_refused', {
+          reason: decision.reason, awxStatus: decision.awxStatus, retryable: decision.retryable,
+          requestSent: decision.reason !== 'not-configured', templateId: decision.templateId || null,
+          limit: limitHost, jobId: null, droppedVarKeys: decision.droppedKeys,
+        });
+        const refusal = awxRefusalResponse(decision, {
+          task: reverted, taskStatus: String(reverted?.status || 'scheduled'),
+          orchestrator: 'awx', playbook, limit: limitHost, windowId: effectiveWindowId,
+        });
+        return res.status(refusal.status).json(refusal.body);
+      }
+      // Positive receipt: AWX returned 2xx, ok, and a positive numeric job id.
+      audit('remediation.dispatched', task.id, { windowId: effectiveWindowId, group, orchestrator: 'awx', dryRun: false, simulated: false, jobId: decision.jobId });
       // Persist AWX jobId into task resultJson for convergence (same POST /:id/result flow)
       const withAwx = await updateTask(task.id, where, {
-        resultJson: { awxJobId: awxRes.jobId, awxStub: awxRes.stub, awxUrl: awxRes.url, playbook, limit: limitHost, dispatchedAt: new Date().toISOString(), awxReceipt: awxRes.receipt, extraVars },
+        resultJson: { awxJobId: decision.jobIdText, awxStub: false, awxUrl: awxRes.url, playbook, limit: limitHost, dispatchedAt: new Date().toISOString(), awxReceipt: awxRes.receipt, extraVars },
       });
-      audit('remediation.awx_dispatched', task.id, { jobId: awxRes.jobId, playbook, limit: limitHost, stub: awxRes.stub, receipt: awxRes.receipt });
+      audit('remediation.awx_dispatched', task.id, { jobId: decision.jobId, jobIdText: decision.jobIdText, playbook, limit: limitHost, stub: false, receipt: awxRes.receipt });
       try { const d: any = await import('../integration/dispatcher.js'); await d.dispatch('remediation.awx_dispatched', { task: withAwx, awx: awxRes }); } catch {}
-      return res.json({ task: withAwx, dispatched: true, simulated: false, awx: awxRes, orchestrator: 'awx', playbook, limit: limitHost, window: win, precheck: { ...pre.checks, source: precheckSource, unverified: precheckSource === 'unverified-default' } });
+      return res.json({
+        task: withAwx, dispatched: true, simulated: false, orchestrator: 'awx', playbook, limit: limitHost,
+        window: win, precheck: { ...pre.checks, source: precheckSource, unverified: precheckSource === 'unverified-default' },
+        awx: { ...awxRes, jobId: decision.jobId, jobIdText: decision.jobIdText },
+        awxLaunch: { outcome: decision.outcome, reason: null, retryable: false, requestSent: true, awxStatus: decision.awxStatus, jobId: decision.jobId, templateId: decision.templateId || null, limit: decision.limit || null, extraVarsHash: decision.extraVarsHash, droppedVarKeys: decision.droppedKeys },
+      });
     } catch (e: any) {
       // AG-002: a signed dry run NEVER falls back to an agent command. The
       // fallback exists to keep real work moving when the orchestrator is down;
@@ -2540,7 +2655,32 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
         audit('remediation.awx_dry_run_failed', task.id, { error: String(e).slice(0, 200) });
         return res.status(DRY_RUN_UNAVAILABLE_STATUS).json(dryRunUnavailableResponse());
       }
-      // fallback to agent push if AWX launch throws (P2 Task 22: local-first bus)
+      // P1 Task 12 step 3.4: the agent fallback runs ONLY when the persisted
+      // AWX policy explicitly authorizes it. It used to run unconditionally on a
+      // throw, so a policy that routes work through AWX could have it silently
+      // executed on the agent instead - the operator's routing decision replaced
+      // by the server's.
+      const allowAgentFallback = awxPolicyConfig?.allowAgentFallback === true;
+      if (!allowAgentFallback) {
+        const reverted = await releaseUnwiredDispatch('remediation.awx_launch_refused', {
+          reason: 'launch-attempt-threw', awxStatus: null, retryable: true, requestSent: false,
+          templateId: awxPolicyConfig?.templateId ?? process.env.AWX_TEMPLATE_ID ?? null,
+          limit: limitHost, jobId: null, agentFallbackAuthorized: false, error: String(e?.message || e).slice(0, 200),
+        });
+        return res.status(502).json({
+          error: 'The AWX launch could not be attempted and the policy does not authorize an agent fallback. No job was created and the task was not dispatched.',
+          code: 'AWX_LAUNCH_ATTEMPT_FAILED',
+          dispatched: false,
+          triggered: false,
+          task: reverted,
+          taskStatus: String(reverted?.status || 'scheduled'),
+          orchestrator: 'awx',
+          playbook,
+          limit: limitHost,
+          awx: { outcome: 'refused', reason: 'launch-attempt-threw', retryable: true, requestSent: false, awxStatus: null, jobId: null, agentFallbackAuthorized: false },
+        });
+      }
+      // fallback to agent push (authorized by the persisted policy)
       let fallbackDelivery: { delivered: boolean; outcome: string } | null = null;
       try {
         const { publishCommand } = await import('../../worker/command-bus.js');
