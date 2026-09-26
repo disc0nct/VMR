@@ -258,22 +258,14 @@ function Invoke-Step($label, [scriptblock]$cmd) {
 
 Write-Host "[3/5] Setting up SQLite DB (docker-free)..." -ForegroundColor Yellow
 Push-Location backend
-# Pre-migrate backup of dev.db (non-fatal): timestamped copy, keep last 7
+# Pre-migrate backup of dev.db (non-fatal). P1 T36: the copy, the SQLite
+# sidecars and the retention live in ONE routine (backend/scripts/backup-windows.ps1
+# -PreMigration) which the full-backup mode and the operator flow also call, so
+# the launcher can no longer keep a "retained backup" that is missing its
+# -wal/-shm/-journal half or prune to a different count than the docs promise.
 try {
-  $DbFile = Join-Path (Get-Location) "prisma\dev.db"
-  if (Test-Path -LiteralPath $DbFile) {
-    $BackupDir = Join-Path (Get-Location) "backups"
-    New-Item -ItemType Directory -Path $BackupDir -Force | Out-Null
-    $Stamp = Get-Date -Format "yyyyMMdd-HHmmss"
-    Copy-Item -LiteralPath $DbFile -Destination (Join-Path $BackupDir "dev-$Stamp.db") -Force
-    foreach ($ext in @("-journal", "-wal", "-shm")) {
-      $side = "$DbFile$ext"
-      if (Test-Path -LiteralPath $side) { Copy-Item -LiteralPath $side -Destination (Join-Path $BackupDir "dev-$Stamp.db$ext") -Force }
-    }
-    # Retention: prune both the .db backups and their -wal/-shm/-journal sidecars
-    Get-ChildItem -LiteralPath $BackupDir -Filter "dev-*.db*" | Group-Object { $_.Name -replace '\.(db|db-journal|db-wal|db-shm)$', '' } | Sort-Object { $_.Group[0].CreationTime } -Descending | Select-Object -Skip 7 | ForEach-Object { $_.Group | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force } }
-    Write-Host "  Pre-migrate backup OK (backups\dev-$Stamp.db)" -ForegroundColor Green
-  }
+  & (Join-Path $VmrRoot "backend\scripts\backup-windows.ps1") -PreMigration
+  if ($LASTEXITCODE -ne 0) { Write-Host "  Pre-migrate backup warning (continuing)" -ForegroundColor Yellow }
 } catch { Write-Host "  Pre-migrate backup warning (continuing): $($_.Exception.Message)" -ForegroundColor Yellow }
 $ok = Invoke-Step "Prisma client" { npx prisma generate --schema=prisma/schema.sqlite.prisma }
 if ($ok) {
@@ -297,9 +289,24 @@ if ($ok) {
   $ok = ($LASTEXITCODE -eq 0)
   if (-not $ok) { Write-Host "  Seed FAILED" -ForegroundColor Red }
   else {
-    try {
-      node -e "import('./dist/lib/prisma.js').then(async(m)=>{try{const ok=await m.isDbAvailable();console.log('[chain-check] dbAvailable='+ok);process.exit(ok?0:1)}catch(e){console.log('[chain-check] skip:'+String(e).slice(0,80));process.exit(0)}}).catch(()=>process.exit(0))"
-    } catch { Write-Host "  Post-seed chain-check warning (continuing)" -ForegroundColor Yellow }
+    # P1 T36: the post-seed check used to be an inline isDbAvailable() probe
+    # wrapped in try/catch that could only ever print a warning - it never
+    # verified the audit chain and never blocked a start. This is the REAL
+    # fail-closed gate (backend/scripts/chain-check.ts, the same canonical
+    # verifier the API serves): nonzero on a content mismatch, a broken
+    # prevHash link, or a chain it could not read. A broken chain means the
+    # seed ran against tampered history, so the launcher must NOT promote it.
+    Write-Host "  Verifying the audit hash chain (fail-closed)..."
+    & npx tsx scripts/chain-check.ts
+    if ($LASTEXITCODE -ne 0) {
+      Write-Host "  Audit chain check FAILED (exit $LASTEXITCODE)." -ForegroundColor Red
+      Write-Host "  Refusing to start: the audit chain in prisma\dev.db does not verify." -ForegroundColor Red
+      Write-Host "  Investigate before starting (cd backend; npx tsx scripts/chain-check.ts --db prisma\dev.db)." -ForegroundColor Yellow
+      Write-Host "  If this database is beyond repair, restore a verified snapshot: .\backend\scripts\restore-windows.ps1 -BackupZip <zip> -DryRun" -ForegroundColor Yellow
+      $ok = $false
+    } else {
+      Write-Host "  Audit chain OK" -ForegroundColor Green
+    }
   }
 }
 Pop-Location
