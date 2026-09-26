@@ -29,15 +29,9 @@
  *      -1 index nor a 1-character window can fail a `.not.toContain`;
  *   3. it never exercised the fallback at all, only the file's bytes.
  */
-import { describe, expect, it, beforeAll } from "vitest";
+import { describe, expect, it, beforeAll, afterAll } from "vitest";
 import request from "supertest";
 import jwt from "jsonwebtoken";
-
-// Vitest's config sets DATABASE_URL for the throwaway test DB. Unsetting it is
-// exactly the degraded state under test: isDbAvailable() returns false on its
-// first line and the app runs without a database. This MUST happen before
-// main.js (and therefore prisma.ts) is imported.
-delete process.env.DATABASE_URL;
 
 let app: any;
 const JWT_SECRET = process.env.JWT_SECRET || "dev_only_change_me_32_chars_min";
@@ -50,11 +44,31 @@ const op = () => `Bearer ${jwt.sign({ sub: "test-operator", email: "operator@tes
 /** Devices the inventory fallback store seeds itself. */
 const FALLBACK_DEVICES = ["dev_001", "dev_002", "dev_003"];
 
+// Vitest's config sets DATABASE_URL for the throwaway test DB. Unsetting it is
+// exactly the degraded state under test: isDbAvailable() returns false on its
+// first line and the app runs without a database.
+//
+// The unset MUST be scoped to this file's setup/teardown and NOT done at module
+// scope: `process.env` is shared across the whole worker, and fileParallelism:
+// false runs every file in ONE process. A module-scope delete leaks into every
+// file ordered after this one, `isDbAvailable()` starts returning false for all
+// of them, and suites with DB fixtures cascade on foreign-key violations. (This
+// happened, and it looked like seven unrelated failures.) beforeAll runs before
+// main.js is imported; afterAll puts the value back.
+let savedDatabaseUrl: string | undefined;
+
 beforeAll(async () => {
+  savedDatabaseUrl = process.env.DATABASE_URL;
+  delete process.env.DATABASE_URL;
   ({ app } = await import("../../main.js"));
   const { isDbAvailable } = await import("../../lib/prisma.js");
   // Prove the degraded mode is genuinely in effect before asserting on it.
   expect(await isDbAvailable(), "this suite only means something with the database unavailable").toBe(false);
+});
+
+afterAll(() => {
+  if (savedDatabaseUrl === undefined) delete process.env.DATABASE_URL;
+  else process.env.DATABASE_URL = savedDatabaseUrl;
 });
 
 describe("heartbeat with the database unavailable", () => {

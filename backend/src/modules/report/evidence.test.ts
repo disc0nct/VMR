@@ -28,15 +28,23 @@ beforeAll(async () => {
       await prisma.device.deleteMany({ where: { id: 'dev_evtest_ok' } }).catch(() => {});
       await prisma.vulnerability.deleteMany({ where: { cveId: 'CVE-2099-07701' } }).catch(() => {});
       // A fresh checkout has no dev.db, so the throwaway test DB is schema-only
-      // and has no seeded tenant; create it rather than assuming 't_default'
-      // exists (the device FK then fails and the whole suite is skipped).
-      // Deliberately NOT deleted in afterAll. The `default` tenant is shared
-      // seed data created by name on every run (tests/provision-isolated-db.mjs,
-      // reserved id cmt_testseed_tenant_1) because every tenant resolver looks it
-      // up BY NAME. Removing it here would break later suites in the same run.
-      // See AGENTS.md "Test isolation".
+      // and has no seeded tenant; create it rather than letting the device
+      // INSERT fail on the tenant FK (which silently skipped this suite).
+      //
+      // The id MUST be the canonical 't_default'. Every route in this codebase
+      // falls back to the literal 't_default' when a tenant cannot be resolved,
+      // and the suite's JWTs carry tenantId 't_default'. Creating the row with a
+      // generated cuid instead would make a device land under one tenant while
+      // its queries are scoped to another - which is exactly how
+      // tests/e2e/t01-t10.e2e.test.ts started failing with zero findings.
+      //
+      // Deliberately NOT deleted in afterAll: the `default` tenant is shared
+      // seed data, created by NAME on every run by
+      // tests/provision-isolated-db.mjs (see AGENTS.md "Test isolation"), so a
+      // suite that removes it breaks every later suite in the same run.
       const dflt = await prisma.tenant.findFirst({ where: { name: 'default' } });
-      const tenantId = (dflt || await prisma.tenant.create({ data: { name: 'default' } as any })).id;
+      const tenantId = dflt?.id
+        ?? (await prisma.tenant.create({ data: { id: 't_default', name: 'default' } as any })).id;
       await prisma.device.create({ data: { id: 'dev_evtest_ok', tenantId, hostname: 'evtest-ok', os: 'Linux', osVersion: '22.04', arch: 'x64' } as any });
       const vuln = await prisma.vulnerability.create({ data: { cveId: 'CVE-2099-07701', cvss: 5.0, kev: false, description: 'evidence-test fixture' } as any });
       await prisma.finding.create({ data: { id: 'f_evtest_ok', tenantId, deviceId: 'dev_evtest_ok', vulnerabilityId: vuln.id, status: 'open', riskScore: 40, evidenceJson: JSON.stringify({ software: { name: 'evtest-pkg', version: '1.0' } }) } as any });
