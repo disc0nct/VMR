@@ -2,6 +2,26 @@ $ErrorActionPreference="Continue"
 # $PSScriptRoot-relative (no hardcoded user paths): repo root is the parent of backend/.
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $BackendDir = $PSScriptRoot
+# Migration-drift preflight (fail fast, BEFORE booting).
+#
+# run-windows.ps1 already runs `prisma migrate deploy`, but this script boots
+# dist/main.js directly and nothing migrates first. A dev.db that is behind the
+# schema still boots and still serves /health, and then fails every
+# authenticated request - observed live as a misleading 401 "Invalid
+# credentials" for a correct admin password, because User had no
+# `enabled`/`sessionVersion` column. That failure points nowhere near the real
+# cause, and the unit suite cannot see it because the provisioner always builds
+# a fresh database. So check first and say so plainly. The gate only reports; it
+# never migrates and never writes.
+Write-Host "Checking dev.db migration drift (fail fast)..." -ForegroundColor Yellow
+& npx tsx scripts/check-migration-drift.ts
+if ($LASTEXITCODE -ne 0) {
+  Write-Host ""
+  Write-Host "E2E ABORT: prisma\dev.db is not at the current migration." -ForegroundColor Red
+  Write-Host "  Run: cd backend; npx prisma migrate deploy --schema=prisma/schema.sqlite.prisma" -ForegroundColor Red
+  Write-Host "  Back up prisma\dev.db first. See the message above for the missing migrations." -ForegroundColor Red
+  exit 1
+}
 # Require a fresh backend build first (a running node dist/main.js serves STALE code otherwise).
 Write-Host "Rebuilding backend via scripts/rebuild.ps1 -Backend (abort if build fails)..." -ForegroundColor Yellow
 & (Join-Path $RepoRoot "scripts\rebuild.ps1") -Backend
