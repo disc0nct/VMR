@@ -342,10 +342,21 @@ describe("FE-020 — Test CEF Dispatch is reachable on a clean fleet", () => {
 });
 
 /* ================================================================== *
- * FE-014 — the audit page's window boundary is explicit
+ * FE-014 — the audit page's boundary is the SERVER's page, stated exactly
+ *
+ * Re-specified by P2 Task 9. These three assertions were about the 500-row
+ * client window this page used to download and filter itself: they demanded
+ * the copy say "3,710 older events are not searched here" and that an empty
+ * search result warn the operator the older events "were never fetched". Both
+ * claims became FALSE the moment the filters moved to the server — the search
+ * does reach every event, so warning about unsearched events would be a lie in
+ * the other direction. The intent is unchanged and still asserted: the page's
+ * numbers come from the server's exact total, and a filtered-to-empty result
+ * never reads as "this never happened". The exhaustive paging/debounce/pin
+ * coverage lives in app/audit/audit-paging.test.tsx.
  * ================================================================== */
 
-describe("FE-014 — the audit page surfaces the server total and the window edge", () => {
+describe("FE-014 — the audit page surfaces the server total and the page edge", () => {
   const auditEvents = (n: number) =>
     Array.from({ length: n }, (_, i) => ({
       id: `e${i}`,
@@ -356,48 +367,50 @@ describe("FE-014 — the audit page surfaces the server total and the window edg
       createdAt: new Date(Date.UTC(2026, 8, 25 - (i % 20), 12, 0, 0)).toISOString(),
     }));
 
-  it("says how many events exist beyond the fetched window", async () => {
+  const serve = (events: unknown[], total: number, extra: Record<string, unknown> = {}) => {
     api.mockReset();
     api.mockImplementation(async (p: string) => {
-      if (String(p).startsWith("/audit")) return { events: auditEvents(500), total: 4210, chainValid: true, chainScope: "window" };
+      if (String(p).startsWith("/audit")) {
+        return { events, total, chainValid: true, chainValidOf: "page", chainScope: "window", asOf: "2026-09-25T12:00:00.000Z", ...extra };
+      }
       if (String(p) === "/settings") return { settings: {} };
       return {};
     });
+  };
+
+  it("states the server's exact total, not the length of the page it holds", async () => {
+    serve(auditEvents(20), 4210);
     const host = createHookHost(AuditPage, {});
     await pump(host);
-    // The endpoint always returned `total`; the page discarded it, so the
-    // window looked like the whole tamper-evident record.
-    expect(treeHasText(host.tree(), /newest 500 of 4210 events/)).toBe(true);
-    expect(treeHasText(host.tree(), /3710 older event\(s\) are not searched here/)).toBe(true);
+    expect(treeHasText(host.tree(), /Showing 1-20 of 4,210 events/)).toBe(true);
+    expect(treeHasText(host.tree(), /4,190 more on later pages/)).toBe(true);
+    // The old window copy is gone for good: the console holds one page, and the
+    // server filters the whole ledger.
+    expect(treeHasText(host.tree(), /older event\(s\) are not searched here/)).toBe(false);
   });
 
-  it("does NOT claim truncation when the window is the whole log", async () => {
-    api.mockReset();
-    api.mockImplementation(async (p: string) => {
-      if (String(p).startsWith("/audit")) return { events: auditEvents(12), total: 12, chainValid: true, chainScope: "window" };
-      if (String(p) === "/settings") return { settings: {} };
-      return {};
-    });
+  it("does NOT claim more pages than the server says exist", async () => {
+    serve(auditEvents(12), 12);
     const host = createHookHost(AuditPage, {});
     await pump(host);
-    expect(treeHasText(host.tree(), /newest 12 of/)).toBe(false);
+    expect(treeHasText(host.tree(), /Showing 1-12 of 12 events/)).toBe(true);
+    expect(treeHasText(host.tree(), /more on later pages/)).toBe(false);
     expect(treeHasText(host.tree(), /not searched here/)).toBe(false);
   });
 
-  it("a search that finds nothing in a truncated window is not reported as 'never happened'", async () => {
-    api.mockReset();
-    api.mockImplementation(async (p: string) => {
-      if (String(p).startsWith("/audit")) return { events: auditEvents(500), total: 4210, chainValid: true, chainScope: "window" };
-      if (String(p) === "/settings") return { settings: {} };
-      return {};
-    });
+  it("a search that finds nothing is scoped by what the server actually read", async () => {
+    serve([], 0, { chainValid: null, chainValidOf: "none", chainScope: "filtered", searchFields: ["action", "targetType", "targetId", "actorId"] });
     const host = createHookHost(AuditPage, {});
     await pump(host);
 
-    // Type a search that matches nothing in the window.
+    // Type a search that matches nothing in the ledger.
     const search = findNode(host.tree(), (e) => typeof e.props.onChange === "function" && e.props.name === "audit-search");
     if (!search) throw new Error("audit page: search control not found");
     host.act(() => (search.props.onChange as (v: string) => void)("zzz-no-such-actor"));
+    await pump(host);
+    // Let the shared debounce commit, then re-read the tree. This file runs on
+    // real timers (it has no fake-timer block), so wait out the interval.
+    await new Promise((resolve) => setTimeout(resolve, 400));
     await pump(host);
 
     // The old copy was "No events match the current search / date filters." —
@@ -406,8 +419,12 @@ describe("FE-014 — the audit page surfaces the server total and the window edg
     // `description` prop it renders.
     const empty = findNode(host.tree(), (e) => typeof e.props.description === "string" && e.props.title === "No audit events");
     if (!empty) throw new Error("audit page: no empty state rendered");
-    expect(String(empty.props.description)).not.toMatch(/No events match the current search \/ date filters\./);
-    expect(String(empty.props.description)).toMatch(/NOT proof the action did not happen/);
-    expect(String(empty.props.description)).toMatch(/3710 older event\(s\) were never fetched/);
+    const copy = String(empty.props.description);
+    expect(copy).not.toMatch(/No events match the current search \/ date filters\./);
+    // What it says instead is the honest scope: the server searched the whole
+    // log for this filter, AND it does not read the event payload text - so a
+    // payload-only term is a real limitation, named rather than hidden.
+    expect(copy).toMatch(/searched the whole log/);
+    expect(copy).toMatch(/does not read the event payload text/);
   });
 });

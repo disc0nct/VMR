@@ -491,22 +491,122 @@ auditRouter.get('/verify', asyncHandler(async (req, res) => {
   res.json(data);
 }));
 
+/* ------------------------------------------------------------------ *
+ * GET /api/v1/audit - the page/filter contract
+ *
+ * P2 Task 9 (FE-014). The console used to fetch `?limit=500` once, throw the
+ * rest away, and search/page that window on the client, so an auditor looking
+ * for an actor, host or CVE whose events were older than the newest 500 got
+ * "No events match the current search" - a false negative on the
+ * tamper-evident record, rendered next to a CHAIN VALID badge. Every filter
+ * the console offers is therefore a SERVER filter here, over the whole
+ * ledger, and `total` is the exact count of the filter.
+ *
+ * THE PAGE POSITION IS A POSITION, NOT A KEY, AND THAT MATTERS ON THIS TABLE.
+ * Two independent facts have to hold for `?offset` to be a stable address:
+ *
+ *   1. THE ORDER IS TOTAL. `orderBy: [{ createdAt: desc }, { id: desc }]` with
+ *      a unique `id` tie-break has no ties at all, so a page is fully
+ *      determined by its position. (The auto-dispatch bug this campaign fixed
+ *      in worker/auto-dispatch.ts was the opposite: a MUTABLE candidate set
+ *      paged with `skip` over a NON-UNIQUE sort key, which stranded tied rows.
+ *      This query has no such key.)
+ *   2. THE ORDERED SET DOES NOT MOVE. Nothing deletes or re-orders an audit row
+ *      in production - but the list is served NEWEST FIRST, so every append
+ *      pushes every existing position down by one. A page-2 read taken after an
+ *      append therefore repeats page 1's last row.
+ *
+ * So the walk is PINNED: the response carries `asOf`, the instant of the
+ * newest row in scope, and the read is restricted to rows at or before it.
+ * `createdAt` is immutable (the one-time legacy migration only ever fills
+ * hashChain/prevHash, never a timestamp) and every append takes a strictly
+ * greater one, so a pinned set cannot grow and `?offset` is an address that
+ * keeps pointing at the same event while the operator reads the page. The pin
+ * is what makes `?offset` sound here; without it, the honest answer would be
+ * "positions are best-effort", which is not something an audit trail should
+ * say out loud.
+ * ------------------------------------------------------------------ */
+
+/** Page cap. One page of payload AND of per-request hash recomputation. */
+const AUDIT_MAX_LIMIT = 500;
+const AUDIT_DEFAULT_LIMIT = 100;
+
+/**
+ * The columns `?q` searches - all dialect-neutral scalars.
+ *
+ * The `beforeJson`/`afterJson` payload columns are deliberately NOT searched:
+ * `contains` on them compiles to JSONB containment on the postgres profile and
+ * matches nothing there (that is why `lib/pg-parity.test.ts` fails the build on
+ * a JSON-substring filter), so a search box over the payloads would answer
+ * "no match" on one provider and "match" on the other. The response reports
+ * `searchFields` so a caller can never assume the payloads were searched.
+ */
+export const AUDIT_SEARCH_FIELDS = ['action', 'targetType', 'targetId', 'actorId'] as const;
+
+/**
+ * The `OR` fragment for `?q`, per provider.
+ *
+ * Case-insensitivity is EXPLICIT per dialect rather than inherited from
+ * accident: sqlite's `contains` is a case-insensitive LIKE, while PostgreSQL
+ * needs `mode: 'insensitive'` or a case-sensitive `contains` silently matches
+ * nothing for a differently-cased term. The dialect is a parameter so the
+ * branch is testable from a suite that only ever runs sqlite.
+ */
+export function auditSearchWhere(q: string, dialect: 'sqlite' | 'postgres'): any[] {
+  const term = String(q ?? '').trim();
+  if (!term) return [];
+  const filter = (column: string): any => (dialect === 'sqlite' ? { contains: term } : { contains: term, mode: 'insensitive' });
+  return AUDIT_SEARCH_FIELDS.map((column) => ({ [column]: filter(column) }));
+}
+
+/** An integer query parameter clamped into [min, max], with a default. */
+function auditIntParam(raw: unknown, fallback: number, min: number, max: number): number {
+  const n = parseInt(String(raw ?? ''), 10);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(Math.max(n, min), max);
+}
+
+/**
+ * A `?from`/`?to`/`?asOf` instant.
+ *
+ * A bare `YYYY-MM-DD` is that UTC day (start inclusive for `from`, end
+ * inclusive for `to`), which is the form a human writes; anything else must be
+ * a parseable instant. The console sends the ISO instant of its LOCAL day
+ * bounds, so a console date filter keeps the exact window it had when it was a
+ * client-side comparison. An unparseable value is a 400, never a silently
+ * dropped filter: a filter the caller believes is applied and the server
+ * ignored is a false negative on the audit record.
+ */
+function auditInstant(raw: unknown, name: string, edge: 'start' | 'end' | 'point'): Date | null {
+  const text = String(raw ?? '').trim();
+  if (!text) return null;
+  const day = /^(\d{4}-\d{2}-\d{2})$/.exec(text);
+  if (day) {
+    if (edge === 'point') throw new VmrError('VALIDATION', `${name} must be a full instant, not a bare day`, { name, value: text });
+    return new Date(`${text}T${edge === 'start' ? '00:00:00.000' : '23:59:59.999'}Z`);
+  }
+  const ms = Date.parse(text);
+  if (Number.isNaN(ms)) throw new VmrError('VALIDATION', `${name} is not a valid date`, { name, value: text });
+  return new Date(ms);
+}
+
 auditRouter.get('/', asyncHandler(async (req, res) => {
-  const action = req.query.action as string | undefined;
-  const targetType = req.query.targetType as string | undefined;
-  // --- Pagination (audit fix 2b: append-only table + full-chain SHA-256 per request) ---
-  // ?limit (default 100, max 500) + ?offset page the findMany so both the
-  // payload AND the per-request hash recomputation stay bounded. `chainValid`
-  // is a WINDOWED check over the returned page only (see verifyChainWindow) —
-  // not a full-chain check; full-chain verification is scripts/chain-check.ts
-  // / a future dedicated endpoint (documented follow-up). `total` is the
-  // filtered count BEFORE pagination.
-  const DEFAULT_LIMIT = 100;
-  const MAX_LIMIT = 500;
-  const limitRaw = parseInt(String(req.query.limit ?? ''), 10);
-  const offsetRaw = parseInt(String(req.query.offset ?? ''), 10);
-  const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(limitRaw, 1), MAX_LIMIT) : DEFAULT_LIMIT;
-  const offset = Number.isFinite(offsetRaw) ? Math.max(offsetRaw, 0) : 0;
+  const action = String(req.query.action ?? '').trim() || undefined;
+  // `?target` is the name the shared console contract uses; `?targetType` is the
+  // name this route has always accepted. Both are the same filter.
+  const targetType = String(req.query.targetType ?? req.query.target ?? '').trim() || undefined;
+  const q = String(req.query.q ?? '').trim();
+  const from = auditInstant(req.query.from, 'from', 'start');
+  const to = auditInstant(req.query.to, 'to', 'end');
+  const asOfParam = auditInstant(req.query.asOf, 'asOf', 'point');
+  const limit = auditIntParam(req.query.limit, AUDIT_DEFAULT_LIMIT, 1, AUDIT_MAX_LIMIT);
+  const offset = auditIntParam(req.query.offset, 0, 0, Number.MAX_SAFE_INTEGER);
+  const searched = q ? AUDIT_SEARCH_FIELDS.slice() as unknown as string[] : null;
+  // Filtered queries return NON-consecutive rows, so the windowed check cannot
+  // verify them: a structurally-false `false` would read as tamper. Those
+  // answer `null` + a scope that says why (see chainVerdict below); the
+  // full-chain verdict is GET /audit/verify and scripts/chain-check.ts.
+  const filtered = !!(action || targetType || q || from || to);
   // Enrichment (backward-compatible additions, never removes fields):
   // - remediation.needs_attention events always carry the reason + owning
   //   task link (afterJson.reason + afterJson.taskId, derived from
@@ -529,49 +629,101 @@ auditRouter.get('/', asyncHandler(async (req, res) => {
     }
     return e;
   };
+  /**
+   * The page's chain verdict, with the scope it actually covers.
+   *
+   * `chainValidOf: 'page'` says the boolean covers the returned page and
+   * nothing else; `'none'` says there is no verdict. An EMPTY page is the case
+   * that made the old answer a lie: `verifyChainWindow([])` is vacuously
+   * true, so a page past the end of the ledger reported `chainValid: true` -
+   * a CHAIN VALID badge on a page containing no events at all.
+   *
+   * `chainAnchor` names the row the window TRUSTED rather than verified: the
+   * page's oldest row, whose stored prevHash is the link to the row outside the
+   * window. It is reported so a reader can see where the window starts instead
+   * of having to assume it starts at a chain boundary.
+   */
+  const chainVerdict = (page: any[], opts: { filtered: boolean; tenantFiltered: boolean; forced?: string | null }) => {
+    const forced = opts.forced ?? null;
+    if (forced) return { chainValid: null, chainValidOf: 'none', chainScope: forced, chainAnchor: null };
+    if (opts.filtered) return { chainValid: null, chainValidOf: 'none', chainScope: 'filtered', chainAnchor: null };
+    if (opts.tenantFiltered) return { chainValid: null, chainValidOf: 'none', chainScope: 'tenant-filtered', chainAnchor: null };
+    if (!page.length) return { chainValid: null, chainValidOf: 'none', chainScope: 'empty-window', chainAnchor: null };
+    // The list is newest-first, so the OLDEST row of the page is the one whose
+    // link points outside the window.
+    const oldest = page[page.length - 1];
+    return {
+      chainValid: verifyChainWindow(page),
+      chainValidOf: 'page',
+      chainScope: 'window',
+      chainAnchor: { rowId: String(oldest.id), prevHash: oldest.prevHash ?? null },
+    };
+  };
   // Hoisted so the DB and fallback closures share one scope computation.
   const scope = await auditScope(req);
   const data = await withDb(async () => {
     // Tenant scoping via auditScope (legacy 't_default' rows read as default
-    // scope — see helper). Non-consecutive slices null the window check.
+    // scope — see helper).
     const where: any = { ...scope.where };
     if (action) where.action = action;
     if (targetType) where.targetType = targetType;
+    if (q) where.AND = [{ OR: auditSearchWhere(q, isSqliteUrl() ? 'sqlite' : 'postgres') }];
+    if (from || to) where.createdAt = { ...(from ? { gte: from } : {}), ...(to ? { lte: to } : {}) };
+    // The pin. `asOf` supplied = a continuation of a walk already in progress;
+    // absent = start a new walk pinned to the newest row currently in scope.
+    // Both resolve to the same one-sided bound, so `offset` addresses an
+    // immutable set and the count `total` reports is the count of that set.
+    const pinned: Date | null = asOfParam ?? (
+      await prisma.auditEvent.findFirst({ where, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], select: { createdAt: true } })
+    )?.createdAt ?? null;
+    const scoped: any = pinned ? { AND: [where, { createdAt: { lte: pinned } }] } : where;
     const [total, dbPage] = await Promise.all([
-      prisma.auditEvent.count({ where }),
+      prisma.auditEvent.count({ where: scoped }),
       // migration runs at startup — the read path must never mutate (audit immutability)
-      prisma.auditEvent.findMany({ where, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: limit, skip: offset }),
+      prisma.auditEvent.findMany({ where: scoped, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: limit, skip: offset }),
     ]);
-    const raw = dbPage.map((e: any) => ({ ...e, beforeJson: parseJsonField(e.beforeJson), afterJson: parseJsonField(e.afterJson), createdAt: e.createdAt.toISOString() }));
-    // Filtered queries return non-consecutive rows, so the windowed check
-    // cannot verify them — a structurally-false `false` would read as
-    // tamper. Return null + scope 'filtered' instead (R8); the full-chain
-    // verdict lives at GET /audit/verify. A tenant slice that excludes rows
-    // (scope.tenantFiltered) is likewise non-consecutive → null with scope
-    // 'tenant-filtered' rather than a false tamper alarm.
-    const filtered = !!(action || targetType);
-    const tenantFiltered = scope.tenantFiltered && !filtered;
     // chainValid is computed over the STORED payloads (pre-enrichment) so the
     // presentation-only reason/taskId additions never break the hash check.
-    const chainValid = (filtered || tenantFiltered) ? null : verifyChainWindow(raw);
-    const mapped = raw.map(enrichAuditEvent);
-    return { events: mapped, total, limit, offset, chainValid, chainScope: filtered ? 'filtered' : tenantFiltered ? 'tenant-filtered' : 'window', source: 'db' };
+    const raw = dbPage.map((e: any) => ({ ...e, beforeJson: parseJsonField(e.beforeJson), afterJson: parseJsonField(e.afterJson), createdAt: e.createdAt.toISOString() }));
+    const verdict = chainVerdict(raw, { filtered, tenantFiltered: scope.tenantFiltered });
+    return {
+      events: raw.map(enrichAuditEvent), total, limit, offset,
+      asOf: pinned ? pinned.toISOString() : null,
+      ...(searched ? { searchFields: searched } : {}),
+      ...verdict, source: 'db',
+    };
   }, async () => {
-    let filtered = [...chain];
+    let filteredRows = [...chain];
     // Same tenant scope as the DB path (memory rows carry tenantId too).
     const tCond: any = (scope.where as any)?.tenantId;
-    if (typeof tCond === 'string') filtered = filtered.filter((e: any) => String(e.tenantId) === tCond);
-    else if (tCond?.in) filtered = filtered.filter((e: any) => (tCond.in as string[]).map(String).includes(String(e.tenantId)));
-    if (action) filtered = filtered.filter(e => e.action === action);
-    if (targetType) filtered = filtered.filter(e => e.targetType === targetType);
-    filtered.sort((a,b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-    const total = filtered.length;
-    const rawPage = filtered.slice(offset, offset + limit);
-    const isFiltered = !!(action || targetType);
+    if (typeof tCond === 'string') filteredRows = filteredRows.filter((e: any) => String(e.tenantId) === tCond);
+    else if (tCond?.in) filteredRows = filteredRows.filter((e: any) => (tCond.in as string[]).map(String).includes(String(e.tenantId)));
+    if (action) filteredRows = filteredRows.filter(e => e.action === action);
+    if (targetType) filteredRows = filteredRows.filter(e => e.targetType === targetType);
+    if (q) {
+      const needle = q.toLowerCase();
+      filteredRows = filteredRows.filter((e: any) => [e.action, e.targetType, e.targetId, e.actorId]
+        .some((v: any) => String(v ?? '').toLowerCase().includes(needle)));
+    }
+    const at = (e: any) => new Date(e.createdAt).getTime();
+    if (from) filteredRows = filteredRows.filter((e: any) => at(e) >= from.getTime());
+    if (to) filteredRows = filteredRows.filter((e: any) => at(e) <= to.getTime());
+    // Newest first, `id` descending as the tie-break, so this arm orders
+    // identically to the query above.
+    filteredRows.sort((a, b) => (at(a) !== at(b) ? at(b) - at(a) : String(b.id).localeCompare(String(a.id))));
+    // Same pin as the DB arm: bound the walk at the newest in-scope row.
+    const pinnedMs = asOfParam ? asOfParam.getTime() : (filteredRows.length ? at(filteredRows[0]) : null);
+    if (pinnedMs != null) filteredRows = filteredRows.filter((e: any) => at(e) <= pinnedMs);
+    const total = filteredRows.length;
+    const rawPage = filteredRows.slice(offset, offset + limit);
     const truncated = fallbackDropped > 0;
-    const chainValid = (isFiltered || scope.tenantFiltered || truncated) ? null : verifyChainWindow(rawPage);
-    const page = rawPage.map(enrichAuditEvent);
-    return { events: page, total, limit, offset, chainValid, chainScope: truncated ? 'fallback-truncated' : isFiltered ? 'filtered' : scope.tenantFiltered ? 'tenant-filtered' : 'window', source: 'fallback', ...(truncated ? { fallbackDropped } : {}) };
+    const verdict = chainVerdict(rawPage, { filtered, tenantFiltered: scope.tenantFiltered, forced: truncated ? 'fallback-truncated' : null });
+    return {
+      events: rawPage.map(enrichAuditEvent), total, limit, offset,
+      asOf: pinnedMs != null ? new Date(pinnedMs).toISOString() : null,
+      ...(searched ? { searchFields: searched } : {}),
+      ...verdict, source: 'fallback', ...(truncated ? { fallbackDropped } : {}),
+    };
   });
   res.json(data);
 }));
