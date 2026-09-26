@@ -408,8 +408,41 @@ model Patch {
   pkg             String
   fixedVersion    String
   source          String? // MSRC, RHSA
+  // P2 Task 20: the MSRC mapping identity. The PostgreSQL twin of the sqlite
+  // column of the same name and the same @unique; the argument for why it is
+  // NULLABLE (and why that nullability is the mechanism, not a compromise) is
+  // on the sqlite schema, which is where the derivation is documented in full.
+  msrcMappingKey   String?       @unique
 
   @@index([os, pkg])
+}
+
+// P2 Task 20: the durable claim on ONE MSRC mapping lookup, plus the terminal
+// marker for a CVE that can never be looked up. The PostgreSQL twin of
+// MsrcClaim in schema.sqlite.prisma, where every field carries the same meaning
+// and the same natural key (`cveId` = one unit of external SUG work, shared by
+// every process). The one field that differs BY DESIGN is `mappingsJson`: native
+// Json here, TEXT on sqlite, so every writer goes through
+// stringifyJsonField/parseJsonField and neither provider can be handed a
+// double-encoded value.
+model MsrcClaim {
+  id              String    @id @default(cuid())
+  cveId           String    @unique
+  vulnerabilityId String?
+  // pending | running | checked | quarantined
+  state           String    @default("pending")
+  owner           String?
+  leaseExpiresAt  DateTime?
+  attempts        Int       @default(0)
+  nextAttemptAt   DateTime?
+  reason          String?
+  mappingsJson    Json?
+  checkedAt       DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  @@index([state, nextAttemptAt])
+  @@index([state, leaseExpiresAt])
 }
 
 model AuditEvent {

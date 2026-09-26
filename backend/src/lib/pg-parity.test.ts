@@ -14,8 +14,8 @@ import { tmpdir } from 'node:os';
 // evidenceKb, RemediationTask.targetCve/targetPkg) - this scan fails the build
 // if anyone reintroduces a JSON-column substring filter.
 
-const FORBIDDEN = /\b(?:evidenceJson|paramsJson|resultJson|rollbackJson|configJson|beforeJson|afterJson|responseJson|managersJson|diskJson|portsJson|servicesJson|pendingRebootJson)\s*:\s*\{[^}]*\b(contains|startsWith|endsWith)\b/g;
-const FORBIDDEN_RAW = /\$queryRaw[^;]*\b(?:evidenceJson|paramsJson|resultJson|rollbackJson|configJson|beforeJson|afterJson|responseJson|managersJson|diskJson|portsJson|servicesJson|pendingRebootJson)\b|\b(?:evidenceJson|paramsJson|resultJson|rollbackJson|configJson|beforeJson|afterJson)\b[^;]*\bLIKE\b/i;
+const FORBIDDEN = /\b(?:evidenceJson|paramsJson|resultJson|rollbackJson|configJson|beforeJson|afterJson|responseJson|managersJson|diskJson|portsJson|servicesJson|pendingRebootJson|mappingsJson)\s*:\s*\{[^}]*\b(contains|startsWith|endsWith)\b/g;
+const FORBIDDEN_RAW = /\$queryRaw[^;]*\b(?:evidenceJson|paramsJson|resultJson|rollbackJson|configJson|beforeJson|afterJson|responseJson|managersJson|diskJson|portsJson|servicesJson|pendingRebootJson|mappingsJson)\b|\b(?:evidenceJson|paramsJson|resultJson|rollbackJson|configJson|beforeJson|afterJson)\b[^;]*\bLIKE\b/i;
 
 function walk(dir: string, out: string[] = []): string[] {
   for (const f of fs.readdirSync(dir)) {
@@ -66,7 +66,7 @@ describe('pg-parity: no substring filters on JSON-duality columns in production 
     // on BOTH dialects (PostureRemediation params/resultJson, EolException
     // approvalsJson — writers stringify, readers parse string-or-object) are
     // allowlisted per file below.
-    const WRITE_RE = /\b(paramsJson|resultJson|rollbackJson|evidenceJson|configJson|managersJson|diskJson|portsJson|servicesJson|pendingRebootJson)\s*:\s*JSON\.stringify\(/g;
+    const WRITE_RE = /\b(paramsJson|resultJson|rollbackJson|evidenceJson|configJson|managersJson|diskJson|portsJson|servicesJson|pendingRebootJson|mappingsJson)\s*:\s*JSON\.stringify\(/g;
     const STRING_ON_BOTH = new Set([
       'modules/posture/routes.ts', // PostureRemediation.*Json: String on both dialects by design
       'modules/lifecycle/routes.ts', // EolException.approvalsJson: String on both dialects by design
@@ -242,14 +242,28 @@ describe('pg-parity: the applied SQLite history matches what the schema declares
     );
     expect(historical).toContain('CREATE UNIQUE INDEX "Finding_deviceId_vulnerabilityId_key"');
     expect(historical).not.toContain('SchemaRepairAudit');
-    // Lexically after every applied migration: the repair is appended, never
-    // renumbered into the middle of the ledger.
+    // "Appended, never renumbered into the middle of the ledger" is a claim
+    // about the repair's POSITION RELATIVE TO the immutable migration it
+    // repairs, not about being the newest directory: this ledger is append-only
+    // and later tasks are expected to sit above it. The name itself is the
+    // anti-renumbering guarantee, so assert it exactly, and assert the ordering
+    // that makes the pair meaningful. (An earlier draft of this case also
+    // asserted the two were ADJACENT; measured 2026-09-26, sixteen migrations
+    // legitimately sit between them, so that was never true of this ledger and
+    // the assertion was wrong rather than the history.)
     const dirs = fs
       .readdirSync(path.join(process.cwd(), 'prisma', 'migrations'), { withFileTypes: true })
       .filter((entry) => entry.isDirectory())
       .map((entry) => entry.name)
       .sort();
-    expect(dirs[dirs.length - 1]).toBe('20260925080000_finding_duplicate_repair');
+    const immutable = dirs.indexOf('20260908200000_finding_unique_device_vuln');
+    const repair = dirs.indexOf('20260925080000_finding_duplicate_repair');
+    expect(immutable).toBeGreaterThan(-1);
+    expect(repair).toBeGreaterThan(-1);
+    expect(repair).toBeGreaterThan(immutable);
+    // The name is pinned: a renumbering would move the repair out of every
+    // database that has already applied it.
+    expect(dirs[repair]).toBe('20260925080000_finding_duplicate_repair');
   });
 
   it('declares the repair migration in both dialects, with the provider stamped', () => {

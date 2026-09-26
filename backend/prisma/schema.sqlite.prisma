@@ -409,8 +409,75 @@ model Patch {
   pkg             String
   fixedVersion    String
   source          String? // MSRC, RHSA
+  // P2 Task 20: the MSRC mapping identity, and the ONLY writer-populated value
+  // in this table. The msrc-refresh worker derived "CVE X is fixed by KB N for
+  // family F" with a findFirst-then-create, which is a TOCTOU: measured on
+  // 2026-09-26, two concurrent workers on one CVE each ran the external lookup
+  // and each INSERTED the same row (2 rows, 2 lookups) because nothing in the
+  // database refused the second one. Stamping the identity the worker actually
+  // derived moves the guarantee from a read to the write.
+  //
+  // NULLABLE ON PURPOSE, and the nullability IS the mechanism: both SQLite and
+  // PostgreSQL treat NULLs as distinct in a unique index, so every row written
+  // by any other producer (nvd, rhsa, sync-windows-cves, the tests that seed
+  // fixtures directly) is unconstrained, and this migration cannot fail on a
+  // database that already holds the duplicates it exists to stop adding to.
+  // Populated for source 'msrc'/'msrc-none' ONLY - see msrcMappingKey() in
+  // src/worker/msrc-refresh.ts, the one place that builds the value.
+  msrcMappingKey   String?       @unique
 
   @@index([os, pkg])
+}
+
+// P2 Task 20: the durable claim on ONE MSRC mapping lookup, plus the terminal
+// marker for a CVE that can never be looked up. worker/msrc-refresh.ts is a
+// recurring worker whose candidate list is re-derived every cycle, and before
+// this table existed the ONLY record of "we already tried this" was the Patch
+// row the attempt was supposed to produce. Measured on 2026-09-26: a CVE whose
+// lookup always throws was re-queried on every cycle forever (4 cycles, 4
+// lookups, `pending` never clearing) with no attempt counter, no backoff and
+// nowhere at all for an operator to see it; and a CVE id the SUG parser rejects
+// was `continue`d in silence, consuming a slot of the bounded run so that a
+// valid CVE behind it got nothing.
+//
+// THE NATURAL KEY IS `cveId`, and it is the unit of external work: the SUG is
+// queried by CVE id, `Vulnerability.cveId` is already @unique, so one row here
+// is one lookup that every process shares. It is deliberately NOT keyed by the
+// internal `vulnerabilityId` (a cuid that a re-import would mint anew) and NOT
+// keyed by anything narrower (a year, a product family) - see the
+// not-too-wide/not-too-narrow argument on msrcMappingKey() for the mapping half.
+//
+// `vulnerabilityId` is a PLAIN COLUMN, no FK, exactly like
+// EnrollmentClaim.tenantId/deviceId and CommandNonce.tenantId: a claim must
+// never be able to block deleting the vulnerability it was made for, and a
+// dangling claim that outlives its row is harmless because the mapping itself
+// lives in Patch, which does carry the real FK.
+model MsrcClaim {
+  id              String    @id @default(cuid())
+  cveId           String    @unique
+  vulnerabilityId String?
+  // pending | running | checked | quarantined. `checked` and `quarantined` are
+  // TERMINAL in the sense that a live lease is never taken from them; `checked`
+  // is re-derivable on purpose, so a mapping row deleted out from under a
+  // checked claim is re-derived rather than silently never looked up again.
+  state           String    @default("pending")
+  // host:pid:random - ONE identity per PROCESS, not per cycle, so a lease
+  // taken by a previous cycle of the same process is still its own to renew.
+  owner           String?
+  leaseExpiresAt  DateTime?
+  attempts        Int       @default(0)
+  nextAttemptAt   DateTime? // backoff gate: a poison CVE stops consuming egress
+  reason          String? // why it failed, or why it was quarantined
+  // The mapping this claim published: [{pkg, kb}]. Json on postgres, TEXT here
+  // (the repo's standard duality - write it through stringifyJsonField, read it
+  // through parseJsonField), so the claim explains itself to an operator.
+  mappingsJson    String?
+  checkedAt       DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  @@index([state, nextAttemptAt])
+  @@index([state, leaseExpiresAt])
 }
 
 model AuditEvent {
