@@ -23,15 +23,36 @@ powershell -ExecutionPolicy Bypass -File .\run-windows.ps1
 2. `[2/5]` `npm install` (root + backend + frontend)
 3. `[3/5]` SQLite via `prisma/schema.sqlite.prisma`: `prisma generate` + `prisma migrate deploy` (drift → message `migrate dev` manuel, jamais auto-créé) + `generate` (final) + `npx tsx src/seed.ts` (tenant `default`, 5 users RBAC, policies — **0 CVEs seedés** : le catalogue vient exclusivement des scans; findings démo si `DEMO_SEED=1`). Sauvegarde pré-migration de `dev.db` vers `backend/backups/` (7 conservées, non-bloquante)
 4. `[4/5]` Build: `npx tsc -p tsconfig.json` (backend) + `next build` (frontend, 15 routes) + binaires agent (`go build` ×3 vers `agent/dist` si Go présent, sinon ignoré)
-5. `[5/5]` Lance **backend** `http://localhost:3001/health` et **frontend** `http://localhost:3000` en **mode production** (`npm run start` → `node dist/main.js` + `next start`) dans 2 fenêtres CMD
+5. `[5/5]` Lance **backend** `http://localhost:3001/health` et **frontend** `http://localhost:3000` dans 2 fenêtres CMD, avec les **builds de production** (`npm run start` → `node dist/main.js` + `next start`) mais en **mode développement** : `NODE_ENV` n'est **pas** `production`, les secrets peuvent être ceux par défaut et le trafic peut être en HTTP clair. Ce n'est **pas une frontière de sécurité**. Pour un déploiement réellement exposé, utilisez `.\run-windows.ps1 -Production`, qui **refuse de démarrer** sans une origine publique `https`, `JWT_SECRET` + `ENROLL_TOKEN_SECRET` (non-défauts, ≥ 16 caractères), `TLS_KEY_PATH` + `TLS_CERT_PATH` existants et le matériau de confiance `ca.crt` / `ca.key` / `commands.ed25519.json` — le tableau des prérequis est dans `README.md` (§ « Development vs production boot modes »).
 
-**Vérifier (nouveau PowerShell):**
+**Vérifier (nouveau PowerShell) — les lectures sont authentifiées par défaut.**
+`GET /api/v1/findings` **sans** en-tête `Authorization` est **refusé en `401
+AUTH_REQUIRED`** : c'est le comportement documenté, pas une installation ratée
+(`VMR_PUBLIC_READ=true` ouvre les lectures, opt-in de développement uniquement — jamais en
+production). Il faut donc s'authentifier d'abord :
+
 ```powershell
+# 1. Vivacité : aucun identifiant requis.
 Invoke-RestMethod http://localhost:3001/health | ConvertTo-Json
-Invoke-RestMethod http://localhost:3001/api/v1/findings | Select-Object -ExpandProperty stats
-# Logins (seed): admin@vmr.local / Admin123!, analyst@vmr.local / Analyst123!, operator@vmr.local / Operator123!
-#                auditor@vmr.local / Auditor123!, viewer@vmr.local / Viewer123!
+
+# 2. Connexion (logins de développement du seed) :
+#    admin@vmr.local / Admin123!, analyst@vmr.local / Analyst123!, operator@vmr.local / Operator123!
+#    auditor@vmr.local / Auditor123!, viewer@vmr.local / Viewer123!
+#    Un déploiement -Production n'a AUCUN mot de passe par défaut : le seed en a imprimé
+#    un unique par compte au premier démarrage (§ "Logins" du README).
+$login = Invoke-RestMethod -Method Post -Uri http://localhost:3001/api/v1/auth/login `
+  -ContentType 'application/json' `
+  -Body (@{ email = 'admin@vmr.local'; password = 'Admin123!' } | ConvertTo-Json)
+$headers = @{ Authorization = "Bearer $($login.token)" }
+
+# 3. La même lecture, authentifiée.
+Invoke-RestMethod http://localhost:3001/api/v1/findings -Headers $headers |
+  Select-Object -ExpandProperty stats
 ```
+
+La porte de lecture est verrouillée par `backend/tests/public-read-gate.test.ts` (absent ou
+`false` ⇒ `401` ; `true` ⇒ la route répond) : cette procédure ne peut pas diverger du
+serveur sans que cette suite passe au rouge.
 
 **Arrêt:**
 ```bat

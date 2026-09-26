@@ -1,0 +1,826 @@
+/**
+ * P2 Task 31 — the DOCUMENTATION contract.
+ *
+ * Run:  node --test scripts/documentation-contract.test.mjs
+ *
+ * A doc that is wrong is worse than no doc, because it is trusted. This gate
+ * holds the load-bearing claims in README.md / docs/install.md / AGENTS.md to
+ * the same standard the rest of this campaign holds code to: the thing the
+ * documentation tells a reader to USE really exists, and the thing it says is
+ * REFUSED really is refused.
+ *
+ * THE STANDARD FOR EVERY CHECK IN THIS FILE
+ *
+ *   A check here either EXECUTES something (git's own ignore resolver, the
+ *   shipped PowerShell launcher, the shipped CLI, the real CI workflow file) or
+ *   it inspects a real artifact on disk. Nothing here asserts that a string a
+ *   commit added is present in a document — that shape passes forever, passes
+ *   for the wrong reason, and gets reported as evidence. Where a claim is
+ *   about a script, the script runs; about a flag, the flag is parsed out of the
+ *   real script; about a refusal, the refusal is provoked and its exit code and
+ *   side effects are inspected.
+ *
+ *   Every negative claim carries a positive control IN THE SAME TEST: the
+ *   resolver is shown to discriminate (`backend/src/main.ts` must NOT be
+ *   ignored), the unknown CLI command must NOT reach dispatch, the encoding
+ *   predicate must REJECT a deliberately corrupted copy of the ignore file. A
+ *   check that can only pass is not in this file.
+ *
+ * WHAT IS DELIBERATELY NOT HERE: anything that would need a booted server or a
+ * seeded database. The read gate the docs describe is already executed by
+ * backend/tests/public-read-gate.test.ts (anon GET /api/v1/findings => 401
+ * AUTH_REQUIRED; VMR_PUBLIC_READ=true => the route answers), and a live boot is
+ * backend/e2e-test.ps1's job. This file pins the DOCUMENTED side of the
+ * executable contracts below, and points at the executable suite that pins the
+ * other side.
+ *
+ * Windows-only tests are DECLARED skips (never silent), and both CI jobs run
+ * this file: the ubuntu job runs the cross-platform half, the windows job runs
+ * all of it and fails on any skip.
+ */
+import test, { after } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { dirname, join, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url);
+const yaml = require('js-yaml');
+
+const repo = join(dirname(fileURLToPath(import.meta.url)), '..');
+const read = (p) => readFileSync(join(repo, p), 'utf8');
+const onWindows = process.platform === 'win32';
+const notWindows =
+  "Windows-only: it executes the shipped run-windows.ps1, or reads a PowerShell script's real parameter block";
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------
+
+/** git, always against this checkout. `check-ignore` needs the real worktree. */
+function git(args) {
+  const r = spawnSync('git', args, { cwd: repo, encoding: 'utf8' });
+  return { status: r.status, out: (r.stdout || '').trim(), err: (r.stderr || '').trim() };
+}
+
+/** The matching ignore rule for `name`, or null when git does not ignore it. */
+function ignoreRule(name) {
+  const r = git(['check-ignore', '-v', '--no-index', '--', name]);
+  return r.status === 0 ? r.out : null;
+}
+
+/** PowerShell 7 where available, else Windows PowerShell 5.1. */
+function findPowerShell() {
+  for (const exe of ['pwsh', 'powershell']) {
+    const probe = spawnSync(exe, ['-NoProfile', '-Command', '$PSVersionTable.PSVersion.Major'], {
+      encoding: 'latin1',
+    });
+    if (probe.status === 0) return exe;
+  }
+  return null;
+}
+
+/**
+ * Run PowerShell and capture its output BYTE-PRESERVING (latin1). Windows
+ * PowerShell 5.1 writes the console codepage when stdout is redirected; every
+ * assertion below is on ASCII, and decoding as utf8 would replace the odd byte
+ * with U+FFFD and turn a clean message into a mystery.
+ */
+function ps(exe, args, opts = {}) {
+  const r = spawnSync(exe, ['-NoProfile', '-ExecutionPolicy', 'Bypass', ...args], {
+    encoding: 'latin1',
+    timeout: opts.timeout ?? 180000,
+    cwd: opts.cwd ?? repo,
+    env: opts.env ?? process.env,
+  });
+  return {
+    status: r.status,
+    signal: r.signal,
+    out: `${r.stdout || ''}${r.stderr || ''}`,
+  };
+}
+
+/** Every setting the production contract is allowed to read from the environment. */
+const MANAGED_SETTINGS = [
+  'VMR_PUBLIC_URL',
+  'SERVER_URL',
+  'VMR_CONSOLE_URL',
+  'VMR_PUBLIC_API_URL',
+  'VMR_DEPLOY_MODE',
+  'VMR_CA_DIR',
+  'VMR_PUBLIC_READ',
+  'CORS_ORIGIN',
+  'JWT_SECRET',
+  'ENROLL_TOKEN_SECRET',
+  'TLS_CERT_PATH',
+  'TLS_KEY_PATH',
+  'NODE_ENV',
+  'DATABASE_URL',
+];
+
+/** Windows env keys are case-insensitive; set the one that is really there. */
+function withEnv(base, overrides) {
+  const out = { ...base };
+  for (const [k, v] of Object.entries(overrides)) {
+    if (v === undefined) {
+      for (const key of Object.keys(out)) {
+        if (key.toLowerCase() === k.toLowerCase()) delete out[key];
+      }
+      continue;
+    }
+    const existing = Object.keys(out).find((key) => key.toLowerCase() === k.toLowerCase());
+    out[existing ?? k] = v;
+  }
+  return out;
+}
+
+function walk(root, skip = new Set()) {
+  const found = [];
+  const stack = [''];
+  while (stack.length) {
+    const rel = stack.pop();
+    let entries;
+    try {
+      entries = readdirSync(join(root, rel), { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const e of entries) {
+      const child = rel ? `${rel}/${e.name}` : e.name;
+      if (skip.has(e.name)) continue;
+      found.push(child);
+      if (e.isDirectory()) stack.push(child);
+    }
+  }
+  return found.sort();
+}
+
+// ---------------------------------------------------------------------------
+// 1-3. The ignore file (OP-019). git's own resolver decides, not this file.
+// ---------------------------------------------------------------------------
+
+const VISUAL_ARTIFACTS = [
+  'enroll-visual.spec.ts',
+  'enroll-wizard-after.png',
+  'evidence.png',
+  'test-visual-out/report.png',
+  'playwright.edge.config.ts',
+];
+
+test('the intended visual artifacts are ignored by git\'s own resolver', (t) => {
+  // POSITIVE CONTROL FIRST. If check-ignore answered "ignored" for everything
+  // (a `*` rule, a broken invocation, a git that cannot parse the file at all
+  // in a way that still exits 0) every assertion below would pass for the wrong
+  // reason. A tracked source file must NOT be ignored.
+  assert.equal(
+    ignoreRule('backend/src/main.ts'),
+    null,
+    'backend/src/main.ts is tracked source and must not be ignored — if this fails, the ignore resolver is not discriminating and the checks below prove nothing',
+  );
+
+  const unresolved = VISUAL_ARTIFACTS.filter((name) => ignoreRule(name) === null);
+  assert.deepEqual(
+    unresolved,
+    [],
+    `git does not ignore ${unresolved.join(', ')}. git check-ignore is the real consumer of .gitignore: an artifact that is not ignored lands in a commit or a review by accident.`,
+  );
+
+  for (const name of VISUAL_ARTIFACTS) t.diagnostic(`${name} <- ${ignoreRule(name)}`);
+});
+
+test('repairing the ignore tail kept the rules that hold generated data out of git', (t) => {
+  // The encoding repair rewrote the tail of the file. A rewrite that dropped a
+  // rule would be a silent regression: dev.db, the throwaway test databases and
+  // the trust material must stay out of every commit.
+  const MUST_BE_IGNORED = [
+    'node_modules/x',
+    '.env',
+    'backend/prisma/dev.db',
+    'backend/prisma/test.db',
+    'backend/prisma/e2e.db',
+    'backend/data/pki/ca.key',
+    'backend/backups/vmr-backup-1.zip',
+    'agent/dist/vmr-agent-linux-amd64',
+    'frontend/.next/BUILD_ID',
+    'backend/package-lock.json',
+    'frontend/package-lock.json',
+  ];
+  const unresolved = MUST_BE_IGNORED.filter((name) => ignoreRule(name) === null);
+  assert.deepEqual(unresolved, [], `these are no longer ignored: ${unresolved.join(', ')}`);
+
+  // The workspace lockfiles are gitignored on purpose, so they must also be
+  // UNTRACKED — a tracked file is not "ignored" in any sense that protects it.
+  for (const lock of ['backend/package-lock.json', 'frontend/package-lock.json']) {
+    const listed = git(['ls-files', '--error-unmatch', '--', lock]);
+    assert.notEqual(listed.status, 0, `${lock} is tracked; the docs say the root lockfile is the only tracked one`);
+  }
+  // POSITIVE CONTROL: `git ls-files` must actually find tracked files, or the two
+  // assertions above are vacuous.
+  assert.equal(
+    git(['ls-files', '--error-unmatch', '--', 'backend/src/main.ts']).status,
+    0,
+    'git ls-files found no tracked source file — the untracked assertions above proved nothing',
+  );
+  for (const name of MUST_BE_IGNORED) t.diagnostic(`${name} <- ${ignoreRule(name)}`);
+});
+
+test('.gitignore is UTF-8 text, not NUL-interleaved UTF-16', () => {
+  const raw = readFileSync(join(repo, '.gitignore'));
+  const ok = (bytes) => {
+    if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) return 'carries a UTF-8 BOM';
+    if (bytes.includes(0x00)) return 'contains NUL bytes';
+    try {
+      new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    } catch {
+      return 'is not valid UTF-8';
+    }
+    return '';
+  };
+  assert.equal(ok(raw), '', `.gitignore ${ok(raw)}`);
+
+  // POSITIVE CONTROL: the predicate must REJECT the shape this file used to
+  // have. A guard that accepts a deliberately corrupted copy is not a guard.
+  const corrupted = Buffer.concat([Buffer.from('# head\n'), Buffer.from('a\0b\0c\0', 'latin1')]);
+  assert.notEqual(ok(corrupted), '', 'the encoding predicate accepted a NUL-interleaved file');
+  assert.match(
+    ok(corrupted),
+    /NUL/,
+    'the encoding predicate rejected the corrupted copy for the wrong reason',
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 4-6. The production launcher: run it, and read the refusal off its output.
+// ---------------------------------------------------------------------------
+
+let launcher = null;
+let launcherPromise = null;
+
+/**
+ * Run a PowerShell script ASYNCHRONOUSLY and, if it overruns, kill its whole
+ * process tree. A launcher that had lost its gate would sit in a 240s readiness
+ * wait holding two console windows; the tree kill is what keeps "the test is
+ * safe to run" true even when the thing it tests is broken.
+ */
+async function runPowerShellTree(exe, args, opts) {
+  const child = spawn(exe, args, { cwd: opts.cwd, env: opts.env, windowsHide: true });
+  let out = '';
+  child.stdout.setEncoding('latin1');
+  child.stderr.setEncoding('latin1');
+  child.stdout.on('data', (d) => { out += d; });
+  child.stderr.on('data', (d) => { out += d; });
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
+  }, opts.timeoutMs);
+  try {
+    const { status, signal } = await new Promise((resolve) => child.on('close', (code, sig) => resolve({ status: code, signal: sig })));
+    return { status, signal, out, timedOut };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Execute the SHIPPED run-windows.ps1 -Production in a disposable fake repo root
+ * with an empty configuration, and keep the result.
+ *
+ * The copy is byte-identical (copyFileSync) and the only thing that differs is
+ * where it runs, plus three tools it cannot really call.
+ *
+ * Containment AND observation. npm / npx / go are shadowed by PowerShell
+ * FUNCTIONS in a wrapper that then invokes the shipped script unmodified — a
+ * function beats any external command regardless of PATH order, so the launcher
+ * cannot install a dependency, run a build or download a toolchain here, and it
+ * cannot touch prisma\dev.db (that only exists under the real repo root). Each
+ * shadow RECORDS that it ran: without that record "the gate runs before the
+ * install" would be unfailable, because a no-op stub creates nothing to look
+ * at. `cmd` is additionally stubbed on PATH, because Start-Process resolves it
+ * with the Windows search rather than PowerShell command resolution.
+ */
+async function productionLauncherRefusal() {
+  if (!launcherPromise) launcherPromise = runProductionLauncher();
+  return launcherPromise;
+}
+
+async function runProductionLauncher() {
+  const exe = findPowerShell();
+  assert.ok(exe, 'no PowerShell on PATH');
+  const root = mkdtempSync(join(tmpdir(), 'vmr-doc-contract-'));
+  const log = join(root, 'stub-tools-ran.log');
+  const harness = join(root, 'harness.ps1');
+  try {
+    copyFileSync(join(repo, 'run-windows.ps1'), join(root, 'run-windows.ps1'));
+    const stub = join(root, 'stubbin');
+    mkdirSync(stub);
+    for (const tool of ['npm', 'npx', 'go']) {
+      writeFileSync(
+        join(stub, `${tool}.cmd`),
+        `@echo off\r\necho ${tool}>>"%VMR_DOC_CONTRACT_STUBLOG%"\r\nexit /b 0\r\n`,
+      );
+    }
+    writeFileSync(join(stub, 'cmd.cmd'), '@echo off\r\nexit /b 0\r\n');
+    const record = (tool) =>
+      `function global:${tool} { Add-Content -LiteralPath $env:VMR_DOC_CONTRACT_STUBLOG -Value "${tool} $($args -join ' ')" }`;
+    writeFileSync(
+      harness,
+      [
+        record('npm'),
+        record('npx'),
+        record('go'),
+        // The shipped script, unmodified. `exit N` inside an &-invoked script
+        // sets $LASTEXITCODE, so the launcher's refusal exit code reaches us.
+        "& (Join-Path $PSScriptRoot 'run-windows.ps1') -Production",
+        'exit $LASTEXITCODE',
+      ].join('\n'),
+      'utf8',
+    );
+    const env = withEnv(process.env, {
+      PATH: `${stub}${sep}${process.env.PATH ?? ''}`,
+      VMR_DOC_CONTRACT_STUBLOG: log,
+    });
+    for (const key of MANAGED_SETTINGS) withEnvDelete(env, key);
+    const run = await runPowerShellTree(exe, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', harness], {
+      cwd: root,
+      env,
+      timeoutMs: 90000,
+    });
+    const tree = walk(root, new Set(['stubbin', 'harness.ps1']));
+    const toolsRan = existsSync(log) ? readFileSync(log, 'utf8').trim().split(/\r?\n/).filter(Boolean) : [];
+    launcher = { root, run, tree, toolsRan };
+    return launcher;
+  } catch (err) {
+    rmSync(root, { recursive: true, force: true });
+    throw err;
+  }
+}
+
+function withEnvDelete(env, key) {
+  for (const k of Object.keys(env)) {
+    if (k.toLowerCase() === key.toLowerCase()) delete env[k];
+  }
+  return env;
+}
+
+// The fake root is a scratch directory: it goes away with the run, whatever the
+// result. Two tests share one launcher execution (the refusal, and the contract
+// read off that refusal), so the cleanup is a hook rather than a tail path.
+after(() => {
+  if (launcher) rmSync(launcher.root, { recursive: true, force: true });
+});
+
+test(
+  'run-windows.ps1 -Production refuses a misconfigured host',
+  { skip: onWindows ? false : notWindows },
+  async (t) => {
+    const { run } = await productionLauncherRefusal();
+    t.diagnostic(run.out.trim());
+
+    assert.equal(
+      run.status,
+      1,
+      `expected a nonzero exit from a refused production boot (got status=${run.status} signal=${run.signal} timedOut=${run.timedOut}). A launcher that exits 0 without a bootable configuration is a launcher that reports a refusal it did not perform.`,
+    );
+    assert.match(run.out, /REFUSING TO START/, 'the refusal banner was never printed');
+  },
+);
+
+test(
+  'the refusal happens before the launcher installs, builds or launches anything',
+  { skip: onWindows ? false : notWindows },
+  async (t) => {
+    const { tree, toolsRan } = await productionLauncherRefusal();
+    t.diagnostic(`tools the launcher ran: ${toolsRan.length === 0 ? '(none)' : toolsRan.join(', ')}`);
+    t.diagnostic(`working directory afterwards: ${tree.join(', ')}`);
+
+    // "before npm install, before any build, before launching any process" is
+    // the claim. The witness is the stub log: npm / npx / go / cmd are no-ops
+    // that record that they ran, so a launcher that walked past the gate leaves
+    // a trace even though it created nothing.
+    assert.deepEqual(
+      toolsRan,
+      [],
+      `a refused production boot still ran ${[...new Set(toolsRan)].join(', ')} — the configuration gate does not run before the install/build`,
+    );
+    assert.deepEqual(
+      tree,
+      ['run-windows.ps1'],
+      'a refused production boot touched something else in the working directory',
+    );
+  },
+);
+
+/**
+ * The part of a document that states the -Production preconditions — and ONLY
+ * that part. A whole-document `includes()` would be satisfied by a passing
+ * mention in a comment or a changelog line, which is not what a reader follows;
+ * the comparison has to be against the list the reader is actually given.
+ */
+function productionPreconditions(doc) {
+  const lines = read(doc).split(/\r?\n/);
+  if (doc === 'README.md') {
+    const at = lines.findIndex((l) => /^#{1,4} .*boot modes/i.test(l));
+    assert.notEqual(at, -1, 'README.md no longer has a "boot modes" section to state the -Production preconditions in');
+    const rest = lines.slice(at + 1);
+    const end = rest.findIndex((l) => /^#{1,4} /.test(l));
+    return rest.slice(0, end < 0 ? rest.length : end).join('\n');
+  }
+  // AGENTS.md states them in one bullet under "## Run".
+  const bullet = lines.find((l) => /^\s*-\s*\*\*`?-Production`?.*= real production/.test(l));
+  assert.ok(bullet, 'AGENTS.md no longer states the -Production preconditions in one bullet under "## Run"');
+  return bullet;
+}
+
+test(
+  'the settings the launcher refuses without are the settings the docs tell you to set',
+  { skip: onWindows ? false : notWindows },
+  async (t) => {
+    const { run } = await productionLauncherRefusal();
+    // Read the contract off the REFUSAL the launcher itself printed, so this
+    // cannot drift from the implementation: a precondition dropped from the
+    // script drops out of this set and the doc comparison notices.
+    const bullets = run.out.split(/\r?\n/).filter((l) => /^\s*\*\s+\S/.test(l));
+    assert.ok(bullets.length > 0, 'the refusal printed no bullet list — nothing to derive a contract from');
+
+    const settings = [
+      ...new Set(
+        bullets
+          .map((l) => l.trim().replace(/^\*\s+/, '').match(/^([A-Z][A-Z0-9_]{2,})\b/)?.[1])
+          .filter(Boolean),
+      ),
+    ];
+    const trustFiles = [
+      ...new Set(
+        bullets
+          .flatMap((l) => [...l.matchAll(/'([^']+)'/g)].map((m) => m[1]))
+          .filter((v) => !v.includes('\\') && !v.includes('/') && /\.[A-Za-z0-9]+$/.test(v)),
+      ),
+    ];
+
+    // POSITIVE CONTROL: an empty derivation would make every comparison below pass.
+    assert.ok(settings.length >= 4, `derived only ${settings.length} setting(s) from the refusal: ${JSON.stringify(settings)}`);
+    assert.ok(trustFiles.length >= 3, `derived only ${trustFiles.length} trust file(s): ${JSON.stringify(trustFiles)}`);
+    t.diagnostic(`refused without: ${settings.join(', ')} / ${trustFiles.join(', ')}`);
+
+    for (const doc of ['README.md', 'AGENTS.md']) {
+      const section = productionPreconditions(doc);
+      // POSITIVE CONTROL: the section must be the real thing, not an empty slice.
+      assert.ok(section.includes('VMR_PUBLIC_URL'), `${doc}: the extracted -Production section does not mention VMR_PUBLIC_URL, so it is not the preconditions list`);
+      const missing = [...settings, ...trustFiles].filter((name) => !section.includes(name));
+      assert.deepEqual(
+        missing,
+        [],
+        `${doc} does not name ${missing.join(', ')} in its -Production preconditions — the launcher refuses a production boot without them, so a reader following ${doc} cannot produce a bootable configuration`,
+      );
+    }
+  },
+);
+
+test(
+  'the launcher contract gate the docs name exists, runs, and proves the gate in both directions',
+  { skip: onWindows ? false : notWindows },
+  (t) => {
+    const exe = findPowerShell();
+    const r = ps(exe, ['-File', join(repo, 'scripts', 'check-run-windows-contract.ps1')], { timeout: 300000 });
+    t.diagnostic(r.out.trim().split(/\r?\n/).slice(-6).join('\n'));
+    assert.equal(r.status, 0, `scripts/check-run-windows-contract.ps1 exited ${r.status} — AGENTS.md says the launcher's gate logic is checked there`);
+    assert.match(r.out, /CONTRACT_RESULT=PASS/, 'the gate did not report CONTRACT_RESULT=PASS');
+
+    // POSITIVE CONTROL, both directions in one run: a script that refused
+    // everything, or allowed everything, would still print CONTRACT_RESULT=PASS.
+    // The gate is only evidence if it proves a refusal AND an allow.
+    assert.match(r.out, /PASS {2}empty configuration is refused/, 'the gate no longer proves that an empty configuration is refused');
+    assert.match(r.out, /PASS {2}complete https configuration is allowed/, 'the gate no longer proves that a complete configuration is allowed');
+  },
+);
+
+// ---------------------------------------------------------------------------
+// 7. Documented PowerShell flags are real parameters of the real scripts.
+// ---------------------------------------------------------------------------
+
+// (script, flag) pairs the documentation tells an operator to pass. This is a
+// PIN on the documented interface: if a flag disappears from the script, or
+// stops being documented, the entry has to be deleted consciously.
+const DOCUMENTED_FLAGS = [
+  ['run-windows.ps1', ['Production']],
+  ['scripts/rebuild.ps1', ['Backend', 'Frontend', 'BuildOnly']],
+  ['backend/scripts/backup-windows.ps1', ['WhatIf']],
+  ['backend/scripts/restore-windows.ps1', ['BackupZip', 'DryRun', 'Force']],
+  ['backend/e2e-test.ps1', ['InjectFailure', 'InjectUncounted', 'ContractToken']],
+];
+
+test(
+  'every PowerShell flag the documentation tells an operator to pass is a declared parameter',
+  { skip: onWindows ? false : notWindows },
+  (t) => {
+    const exe = findPowerShell();
+    const docs = ['README.md', 'docs/install.md', 'AGENTS.md'].map(read).join('\n');
+    const paramsOf = (script) => {
+      const r = ps(exe, [
+        '-Command',
+        `$ErrorActionPreference='Stop'; (Get-Command -Name ${psQuote(join(repo, script))} -CommandType ExternalScript).Parameters.Keys -join ','`,
+      ]);
+      assert.equal(r.status, 0, `PowerShell could not read the parameters of ${script}: ${r.out.trim()}`);
+      return new Set(r.out.split(',').map((s) => s.trim()).filter(Boolean));
+    };
+
+    for (const [script, flags] of DOCUMENTED_FLAGS) {
+      assert.ok(existsSync(join(repo, script)), `${script} does not exist`);
+      const declared = paramsOf(script);
+      // POSITIVE CONTROL: a parser that answered with the whole universe would
+      // make the containment check below meaningless. A flag that cannot exist
+      // must be reported absent.
+      assert.equal(declared.has('NoSuchDocumentedFlag'), false, `${script}: the parameter probe reported a parameter that does not exist`);
+      assert.ok(declared.size > 0, `${script}: the parameter probe returned nothing`);
+      for (const flag of flags) {
+        assert.ok(declared.has(flag), `${script} no longer accepts -${flag}, which the documentation tells an operator to pass`);
+        assert.ok(docs.includes(`-${flag}`), `${script} -${flag} is no longer mentioned in README.md, docs/install.md or AGENTS.md — delete the pin instead of keeping a claim no document makes`);
+      }
+      t.diagnostic(`${script}: ${flags.map((f) => `-${f}`).join(' ')} declared`);
+    }
+  },
+);
+
+function psQuote(s) {
+  return `'${String(s).replace(/'/g, "''")}'`;
+}
+
+// ---------------------------------------------------------------------------
+// 8. Every repository path the docs tell a reader to invoke exists.
+// ---------------------------------------------------------------------------
+
+const PATH_DOCS = ['README.md', 'docs/install.md'];
+
+// Tokens that name a file in THIS repository. Command positions only — the
+// first segment must be a real top-level directory of the checkout (or a known
+// root file), so a container path (`/tls/vmr.crt`) or a URL is never collected.
+// A `:` is NOT part of a path here: it is how these documents cite a symbol
+// inside a file (`greenbone.ts:parseGreenboneXml`, `package.json:test:e2e`).
+// Directory-relative references (`tsconfig.json`, `package.json`) are excluded:
+// they name a file in whatever directory the reader is standing in, which is
+// not a claim this gate can decide.
+const REPO_PATH_RE = new RegExp(
+  [
+    String.raw`(^|[\s"'` + '`' + String.raw`(=,(\[])`,
+    String.raw`((?:backend|frontend|docs|scripts|agent|lab|ansible|shared|\.github|tests)[\\/][^\s"'` + '`' + String.raw`,;):\]]+`,
+    String.raw`|(?:vmrctl\.js|docker-compose\.yml|setup-onprem\.sh|run-windows\.(?:ps1|bat)|stop-windows\.(?:ps1|bat)|playwright\.config\.ts))`,
+  ].join(''),
+  'g',
+);
+
+// The documentation uses BOTH the repo root and `backend/` as a working
+// directory (`npx tsx scripts/chain-check.ts` is a backend-relative path), so a
+// documented path is real if it resolves from either. A path that resolves from
+// neither is a broken reference, which is the defect this catches.
+const PATH_ROOTS = ['', 'backend/', 'frontend/'];
+
+// A path a reader is told to invoke must be a tracked source file. Anything the
+// tooling GENERATES is not a documented path: it does not exist in a clean
+// checkout and its absence proves nothing.
+const GENERATED = /(^|\/)(dev\.db|test\.db|e2e\.db|node_modules|dist|dist-scripts|\.next|coverage|out|data|backups|tls|test-results|test-visual-out|pgdata|redisdata|miniodata)(\/|$)|\.(db|db-wal|db-shm|db-journal|log|png|jpg|jpeg|zip|exe|key|crt)$|(^|\/)\.env(\.local)?$/;
+
+test('every repository path the docs tell a reader to invoke exists', (t) => {
+  const missing = [];
+  const checked = [];
+  const seen = new Set();
+  const skipped = [];
+  for (const doc of PATH_DOCS) {
+    for (const m of read(doc).matchAll(REPO_PATH_RE)) {
+      const raw = m[2];
+      if (/[{}*?]/.test(raw)) {
+        skipped.push(`${doc}: ${raw} (glob or brace expansion — not a single path)`);
+        continue;
+      }
+      const norm = raw.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
+      if (GENERATED.test(norm) || norm.includes('<')) {
+        skipped.push(`${doc}: ${raw} (generated at install/build time)`);
+        continue;
+      }
+      if (seen.has(norm)) continue;
+      seen.add(norm);
+      const root = PATH_ROOTS.find((r) => existsSync(join(repo, ...(r ? [r] : []).concat(norm.split('/')))));
+      if (root === undefined) missing.push(`${doc}: ${raw}`);
+      checked.push(`${root === '' ? '(root) ' : root}${norm}`);
+    }
+  }
+  t.diagnostic(`checked ${checked.length} path(s): ${checked.join(', ')}`);
+  for (const s of skipped) t.diagnostic(`skipped ${s}`);
+  // POSITIVE CONTROL: an extractor that found nothing proves nothing.
+  assert.ok(checked.length >= 15, `only ${checked.length} documented path(s) were checked — the extractor is not finding the documentation's paths any more`);
+  assert.deepEqual(missing, [], `the documentation points at files that do not exist: ${missing.join('; ')}`);
+});
+
+// ---------------------------------------------------------------------------
+// 9. The documented CLI: the commands are wired, not just printed.
+// ---------------------------------------------------------------------------
+
+const CLI_DOCS = ['README.md', 'AGENTS.md'];
+
+/**
+ * The subcommands the documentation tells a reader to run, read the way the
+ * documentation writes them: a line is a set of `|`-separated alternatives
+ * (`node vmrctl.js status | devices | findings --kev | audit 20 | users`), and
+ * one line continues into the next with an arrow.
+ */
+function documentedCliCommands() {
+  const found = new Set();
+  for (const doc of CLI_DOCS) {
+    for (const line of read(doc).split(/\r?\n/).map((l) => l.replace(/`/g, ''))) {
+      const at = line.indexOf('vmrctl.js');
+      if (at < 0) continue;
+      for (const alternative of line.slice(at + 'vmrctl.js'.length).split(/[|→]/)) {
+        const word = alternative.trim().split(/\s+/)[0] ?? '';
+        if (/^[a-z][a-z-]*$/.test(word)) found.add(word);
+      }
+    }
+  }
+  return found;
+}
+
+// The arguments a command needs before it will reach dispatch. A command that
+// validates its arguments first is still a wired command, but the probe has to
+// get past the argument check to prove that.
+const CLI_ARGS = {
+  login: ['admin@vmr.local', 'Admin123!'],
+  scan: ['probe-device'],
+  remediate: ['probe-device', 'probe-finding'],
+  approve: ['probe-task'],
+  dispatch: ['probe-task'],
+  cancel: ['probe-task', 'probe reason long enough'],
+  audit: ['5'],
+  'intel-import': ['probe-bundle.json'],
+};
+
+// What a DISPATCHED command looks like: it got past argument handling and died
+// talking to the API. An unknown command prints the usage banner and exits 0
+// with none of this in its output.
+const DISPATCHED = /fetch failed|ECONNREFUSED|ENOTFOUND|✗/;
+
+test('the vmrctl commands the documentation names are wired, not just printed in a usage banner', (t) => {
+  const sandbox = mkdtempSync(join(tmpdir(), 'vmr-doc-contract-cli-'));
+  // A closed loopback port (discard) plus a sandbox cwd and token file: the CLI
+  // can only fail to reach a server, and can never write into the checkout.
+  const env = withEnv(process.env, {
+    VMR_API_URL: 'http://127.0.0.1:9/api/v1',
+    VMR_TOKEN_FILE: join(sandbox, '.vmr-token'),
+  });
+  writeFileSync(join(sandbox, 'probe-bundle.json'), '{}');
+  const runCli = (args) => {
+    const r = spawnSync(process.execPath, [join(repo, 'vmrctl.js'), ...args], {
+      cwd: sandbox,
+      env,
+      encoding: 'utf8',
+      timeout: 60000,
+    });
+    return { status: r.status, out: `${r.stdout || ''}${r.stderr || ''}` };
+  };
+  try {
+    const usage = runCli([]);
+    assert.ok(/node vmrctl\.js \w+/.test(usage.out), 'vmrctl printed no usage banner');
+    t.diagnostic(`usage exit=${usage.status}`);
+
+    const documented = documentedCliCommands();
+    // POSITIVE CONTROL: the extraction must find the documented commands, or the
+    // containment check below runs on an empty set.
+    assert.ok(documented.size >= 6, `only ${documented.size} documented vmrctl command(s) found: ${[...documented].join(', ')}`);
+    t.diagnostic(`documented commands: ${[...documented].sort().join(', ')}`);
+
+    for (const cmd of [...documented].sort()) {
+      assert.match(usage.out, new RegExp(`node vmrctl\\.js ${cmd}\\b`), `vmrctl's own usage banner no longer lists the documented '${cmd}' command`);
+
+      // A command that is only PRINTED is not a command. Drive it: a wired one
+      // reaches dispatch and dies trying to reach the API, an unknown one prints
+      // the banner and exits 0.
+      const r = runCli([cmd, ...(CLI_ARGS[cmd] ?? [])]);
+      assert.notEqual(r.status, 0, `vmrctl ${cmd} exited 0 against an unreachable API — it printed the usage banner instead of dispatching, so the documented command does not exist`);
+      assert.match(r.out, DISPATCHED, `vmrctl ${cmd} did not attempt an API call: ${r.out.trim().slice(0, 200)}`);
+    }
+
+    // POSITIVE CONTROL for the check above: an unknown command must NOT look
+    // like a dispatched one, or "exited nonzero" proves nothing.
+    const unknown = runCli(['vmrctl-no-such-command']);
+    assert.equal(unknown.status, 0, 'the unknown-command control did not exit 0 — the dispatch probe cannot be trusted');
+    assert.doesNotMatch(unknown.out, DISPATCHED, 'the unknown-command control looked like a dispatched command');
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 10-11. The CI workflows run the gates the documentation says they run.
+// ---------------------------------------------------------------------------
+
+function workflow(name) {
+  return yaml.load(read(join('.github', 'workflows', name)));
+}
+
+const runSteps = (job) => (job?.steps ?? []).map((s) => String(s.run ?? ''));
+
+test('the CI workflow runs every contract suite AGENTS.md says runs there, with the guards it claims', (t) => {
+  const ci = workflow('ci.yml');
+  const job = ci?.jobs?.['e2e-contract'];
+  assert.ok(job, 'ci.yml has no e2e-contract job — AGENTS.md documents three PowerShell contract suites in it');
+  assert.equal(job['runs-on'], 'windows-latest', 'the e2e-contract job no longer runs on windows-latest');
+
+  const steps = runSteps(job);
+  assert.ok(steps.length >= 4, `the e2e-contract job has ${steps.length} step(s); the documented suites cannot all be there`);
+  const all = steps.join('\n');
+
+  for (const suite of [
+    'backend\\e2e-test.contract.test.ps1',
+    'backend\\scripts\\backup-restore.contract.test.ps1',
+    'scripts\\windows-lifecycle.contract.test.ps1',
+  ]) {
+    const step = steps.find((s) => s.includes(suite));
+    assert.ok(step, `${suite} is not run by any step of the e2e-contract job — AGENTS.md says it runs in CI`);
+    // A Pester suite that discovers no tests, or skips itself, reports success
+    // while proving nothing. AGENTS.md says every one of those steps guards both.
+    assert.match(step, /TotalCount -eq 0|TotalCount -gt 0/, `${suite}: the step no longer fails when Pester discovers no tests`);
+    assert.match(step, /SkippedCount -gt 0|Skipped -eq 0/, `${suite}: the step no longer fails when the suite skips itself`);
+  }
+  assert.match(all, /RequiredVersion 4\.10\.1/, 'Pester is no longer pinned to 4.10.1 — AGENTS.md says the suites are written against it');
+
+  // The lifecycle suite needs :3000/:3001 exclusively, so AGENTS.md requires it
+  // to be last. This is an ORDER claim, which is exactly what a text search for
+  // the file name cannot check.
+  const lastStep = steps[steps.length - 1];
+  assert.match(lastStep, /windows-lifecycle\.contract\.test\.ps1/, 'the Windows lifecycle suite is no longer the last step of its job, so it no longer runs exclusively');
+  t.diagnostic(`e2e-contract: ${steps.length} steps, last = ${lastStep.split('\n')[0].trim()}`);
+});
+
+test('the deployment workflow still runs both gates it advertises', (t) => {
+  const wf = workflow('deployment-contract.yml');
+  const steps = Object.values(wf?.jobs ?? {}).flatMap((j) => runSteps(j));
+  assert.ok(steps.length >= 2, `the deployment-contract workflow runs ${steps.length} step(s)`);
+  for (const gate of ['production-deployment-contract.test.mjs', 'tls-deployment-smoke.ps1']) {
+    const step = steps.find((s) => s.includes(gate));
+    assert.ok(step, `${gate} is not run by any step of the deployment contract workflow`);
+    assert.ok(existsSync(join(repo, 'scripts', gate)), `scripts/${gate} does not exist but a CI step runs it`);
+  }
+  t.diagnostic(`deployment-contract: ${steps.length} run step(s)`);
+});
+
+// ---------------------------------------------------------------------------
+// 12. Decision records point at tests that exist (AGENTS.md, docs/decisions).
+// ---------------------------------------------------------------------------
+
+test('every decision record points at code and at a test that exist', (t) => {
+  const dir = join(repo, 'docs', 'decisions');
+  const records = readdirSync(dir).filter((f) => f.endsWith('.md') && f !== 'README.md');
+  // POSITIVE CONTROL: an empty directory must not make this pass.
+  assert.ok(records.length >= 1, 'no decision record found — the extraction proved nothing');
+
+  for (const file of records) {
+    const text = readFileSync(join(dir, file), 'utf8');
+    // docs/decisions/README.md item 3: the decision is ALSO held as data, so
+    // tooling can read it without interpreting prose. These records are written
+    // on Windows, so the fence is CRLF-terminated.
+    const json = text.match(/```json[ \t]*\r?\n([\s\S]*?)\r?\n```/);
+    assert.ok(json, `docs/decisions/${file} has no fenced json block — the required shape puts the decision AS DATA near the top`);
+    assert.doesNotThrow(() => JSON.parse(json[1]), `docs/decisions/${file}: the json block is not parseable, so nothing can read the decision as data`);
+
+    // Item 6: a pointer to the code that implements it AND to the test that
+    // fails when the implementation drifts. A pointer at a renamed test is the
+    // drift this whole directory exists to prevent. Read line-wise: these
+    // records wrap their pointers onto an unindented continuation line, so a
+    // regex over the raw text would run past the field into the json block.
+    const lines = text.split(/\r?\n/);
+    const fieldPaths = (field) => {
+      const at = lines.findIndex((l) => l.startsWith(`${field}:`));
+      assert.notEqual(at, -1, `docs/decisions/${file} has no "${field}:" pointer — docs/decisions/README.md requires one`);
+      const taken = [lines[at]];
+      for (let i = at + 1; i < lines.length; i++) {
+        const l = lines[i].trim();
+        if (l === '' || l.startsWith('#') || l.startsWith('```')) break;
+        if (!/^`/.test(l) && !/,$/.test(lines[i - 1].trim())) break;
+        taken.push(lines[i]);
+      }
+      return [...taken.join('\n').matchAll(/`([^`]+)`/g)].map((m) => m[1]);
+    };
+
+    for (const field of ['Implemented by', 'Pinned by']) {
+      const paths = fieldPaths(field);
+      assert.ok(paths.length > 0, `docs/decisions/${file}: "${field}:" names no path`);
+      for (const p of paths) {
+        assert.ok(existsSync(join(repo, ...p.split('/'))), `docs/decisions/${file} points "${field}" at ${p}, which does not exist`);
+        if (field === 'Pinned by') {
+          assert.ok(/(^|\/)[^/]*\.(test|spec)\.[cm]?[jt]sx?$/.test(p), `docs/decisions/${file}: "${field}" names ${p}, which is not a test file — a decision with no executable pin is exactly the drift this directory exists to prevent`);
+        }
+      }
+      t.diagnostic(`${file} ${field}: ${paths.join(', ')}`);
+    }
+  }
+});
