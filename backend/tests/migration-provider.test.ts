@@ -798,7 +798,21 @@ function runRealPostgresGroupInChild({ strict }: { strict: boolean }): { status:
     [vitestCliPath(), "run", "tests/migration-provider.test.ts", "--fileParallelism", "false", "--reporter", "verbose", "-t", REAL_POSTGRES_FILTER],
     { cwd: BACKEND_DIR, env, encoding: "utf8", timeout: 20 * 60_000, maxBuffer: 64 * 1024 * 1024 },
   );
-  return { status: result.status, output: `${String(result.stdout ?? "")}\n${String(result.stderr ?? "")}` };
+  // The child provisions its own throwaway database and never removes it, so
+  // every run of this ratchet left a test-pgci-ratchet-*.db in backend/prisma.
+  // Four had accumulated before this was noticed, and gitignore is exactly why
+  // they were invisible: `git status` stayed clean the whole time. A per-run
+  // artifact that nobody deletes is a slow leak into the developer's tree, and
+  // the same class as the snapshot directory this campaign moved to TEMP.
+  //
+  // Cleaned in a finally because a thrown spawn or a timeout must not leak either.
+  try {
+    return { status: result.status, output: `${String(result.stdout ?? "")}\n${String(result.stderr ?? "")}` };
+  } finally {
+    for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+      try { rmSync(join(BACKEND_DIR, "prisma", childDatabase + suffix), { force: true }); } catch { /* temp will do */ }
+    }
+  }
 }
 
 describe("Task 16: a missing PostgreSQL is a recorded limitation, never a silent pass", () => {
