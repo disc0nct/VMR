@@ -92,10 +92,15 @@ beforeAll(async () => {
 
   if (!(await isDbAvailable())) return;
   // A fresh checkout has no dev.db, so the throwaway test DB is schema-only
-  // with no seeded tenant. Create the tenant rather than assuming it: the
-  // device's tenant FK is what the ownership gate resolves against.
+  // with no seeded tenant. Create it rather than letting the device INSERT fail
+  // on the tenant FK.
+  //
+  // The id MUST be the canonical 't_default': every route here falls back to
+  // that literal when a tenant cannot be resolved, and the suite's JWTs carry
+  // tenantId 't_default'. A generated cuid would put the device under one tenant
+  // while its queries are scoped to another.
   const existing: any = await prisma.tenant.findFirst({ where: { name: "default" } });
-  const tenant: any = existing || await prisma.tenant.create({ data: { name: "default" } as any });
+  const tenant: any = existing || await prisma.tenant.create({ data: { id: "t_default", name: "default" } as any });
   tenantId = String(tenant.id);
   deviceId = `dev_evproof_${uid()}`;
   await prisma.device.create({ data: { id: deviceId, tenantId, hostname: "evproof", os: "Linux", osVersion: "22.04", arch: "x64" } as any });
