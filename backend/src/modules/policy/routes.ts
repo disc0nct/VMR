@@ -1,10 +1,11 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
-import { withDb, withDbWrite, parseJsonField, isSqliteUrl } from '../../lib/db.js';
+import { withDb, withDbWrite, parseJsonField, isSqliteUrl, hasConfiguredDatabase } from '../../lib/db.js';
 import { authRequired, requireRole } from '../../middleware/auth.js';
 import { currentTenantId } from '../../lib/tenant.js';
 import { defaultTenantId, policiesListed } from '../../lib/policy.js';
+import { warn } from '../../lib/errors.js';
 import { asyncHandler } from '../../middleware/async-handler.js';
 export const policyRouter = Router();
 
@@ -166,18 +167,42 @@ policyRouter.get('/orchestrator/status', asyncHandler(async (_req, res) => {
   });
 }));
 
+// P1 Task 12 (BE-019/BE-020): the codes this route can answer with. Each names a
+// DIFFERENT thing that went wrong, because the previous route answered a
+// refused launch with `200 { triggered: true }` and a thrown error with a body
+// that had no `code` at all - so a client could not tell "AWX refused" from
+// "the policy store is down" from "the route has a bug", and none of them from
+// success.
+const POLICY_TARGET_UNCONFIGURED_CODE = 'POLICY_AWX_TARGET_UNCONFIGURED';
+const POLICY_FLEET_TRIGGER_REFUSED_CODE = 'POLICY_FLEET_TRIGGER_REFUSED';
+const POLICY_STORE_UNAVAILABLE = 'Policy store unavailable - the policy could not be read, so no launch was attempted. Retry shortly.';
+
 policyRouter.post('/:id/trigger', asyncHandler(authRequired), requireRole('SuperAdmin', 'TenantAdmin', 'Operator'), asyncHandler(async (req, res) => {
-  const found = await withDb(async () => {
-    const p: any = await prisma.policy.findUnique({ where: { id: req.params.id } });
-    if (!p) return null;
-    // R6-4: launching an AWX playbook from another tenant's policy is off-limits.
-    const isSuper = String((req as any).user?.role || '') === 'SuperAdmin';
-    if (!isSuper) { const caller = await currentTenantId(req); if (caller && p.tenantId && p.tenantId !== caller) return null; }
-    return { ...p, configJson: parseJsonField(p.configJson) };
-  }, async () => {
-    const p = policies.find(x => x.id === req.params.id);
-    return p ? { ...p } : null;
-  });
+  // P1 Task 12: the read is FAIL-CLOSED. It used to run through `withDb`, whose
+  // fallback is the in-memory demo array - so a CONFIGURED database that threw
+  // answered `404 Policy not found` for a policy that exists. That is the worst
+  // of the four conflations: a store outage read as "this policy does not
+  // apply", and the operator concluded there was nothing to do. Only a genuinely
+  // unconfigured database (explicit demo mode) reaches the memory arm.
+  const found = hasConfiguredDatabase()
+    ? await (async () => {
+        let p: any;
+        try {
+          p = await prisma.policy.findUnique({ where: { id: req.params.id } });
+        } catch (e: any) {
+          warn('policy trigger read', e, 200);
+          // Answered here rather than thrown to the terminal funnel so the body carries the same `awx` discriminator every other refusal on this route carries: a client must be able to tell a policy store that is down from an AWX that refused, without parsing prose. `code` stays inside the shipped taxonomy so existing clients still branch on it.
+          return res.status(503).json({ error: POLICY_STORE_UNAVAILABLE, code: 'DB_UNAVAILABLE', awx: { outcome: 'refused', reason: 'policy-store-unavailable', retryable: true, requestSent: false, awxStatus: null, jobId: null } });
+        }
+        if (!p) return null;
+        // R6-4: launching an AWX playbook from another tenant's policy is
+        // off-limits. Answered as NOT_FOUND, never 403: a 403 would disclose
+        // that the id exists in some other tenant.
+        const isSuper = String((req as any).user?.role || '') === 'SuperAdmin';
+        if (!isSuper) { const caller = await currentTenantId(req); if (caller && p.tenantId && p.tenantId !== caller) return null; }
+        return { ...p, configJson: parseJsonField(p.configJson) };
+      })()
+    : (() => { const p = policies.find(x => x.id === req.params.id); return p ? { ...p } : null; })();
   if (!found) return res.status(404).json({ error: 'Policy not found', code: 'NOT_FOUND' });
 
   // AG-001: playbook, target, variables, and template are POLICY-OWNED. A
@@ -188,11 +213,24 @@ policyRouter.post('/:id/trigger', asyncHandler(authRequired), requireRole('Super
   const playbook = String(cfg.playbook || cfg.playbookFile || 'windows_patch.yml');
   const configuredLimit = cfg.limit ?? cfg.vmr_limit ?? cfg.hostname;
   if (configuredLimit === undefined || configuredLimit === null || String(configuredLimit).trim() === '') {
-    return res.status(409).json({ error: 'Policy has no configured AWX target: set configJson.limit before triggering', code: 'VALIDATION' });
+    // A refusal BY the policy, not a malformed request: 409 with a code that
+    // names the policy, not `VALIDATION`, which tells a client its own payload
+    // was wrong. The policy cannot name a target, so nothing can be launched.
+    return res.status(409).json({
+      error: 'Policy has no configured AWX target: set configJson.limit before triggering',
+      code: POLICY_TARGET_UNCONFIGURED_CODE,
+      policyId: found.id,
+      awx: { outcome: 'refused-by-policy', reason: 'policy-target-unconfigured', retryable: false, requestSent: false, awxStatus: null, jobId: null },
+    });
   }
   // Never allow a silent all-fleet trigger from this route.
   if (String(configuredLimit).trim() === 'all') {
-    return res.status(400).json({ error: 'Refusing fleet-wide trigger: the policy must name an explicit limit', code: 'VALIDATION' });
+    return res.status(400).json({
+      error: 'Refusing fleet-wide trigger: the policy must name an explicit limit',
+      code: POLICY_FLEET_TRIGGER_REFUSED_CODE,
+      policyId: found.id,
+      awx: { outcome: 'refused-by-policy', reason: 'policy-limit-is-fleet-wide', retryable: false, requestSent: false, awxStatus: null, jobId: null },
+    });
   }
   const limit = String(configuredLimit);
   const extraVars = cfg.extraVars && typeof cfg.extraVars === 'object' && !Array.isArray(cfg.extraVars) ? cfg.extraVars : {};
@@ -205,26 +243,60 @@ policyRouter.post('/:id/trigger', asyncHandler(authRequired), requireRole('Super
 
   // Dynamic import to avoid cycle; triggerAwxJob is the SAME adapter the
   // remediation and integration routes use, so there is one launch path.
+  let result: any;
   try {
     const { triggerAwxJob } = await import('../remediation/awx.js');
-    const result = await triggerAwxJob({ playbook, limit, extraVars: extraVars as any, templateId, dryRun });
-    if (result.simulated) {
-      // No job id exists for a simulation, so the response must not invent one.
-      try {
-        const a: any = await import('../audit/routes.js');
-        await a.appendAudit({ action: 'policy.playbook_dry_run', targetType: 'policy', targetId: found.id, afterJson: { playbook, limit, simulated: true, receipt: result.receipt } });
-      } catch {}
-      return res.json({ policyId: found.id, playbook, limit, ...result, jobId: null, jobIdText: '', triggered: false, simulated: true, dryRun: true, resultKind: 'dry_run' });
-    }
-    // Audit hook
+    result = await triggerAwxJob({ playbook, limit, extraVars: extraVars as any, templateId, dryRun });
+  } catch (e: any) {
+    // The adapter is not supposed to throw (it reports unreachable as a value),
+    // so a throw here is a defect on this route's side. It must still answer the
+    // flat {error, code} envelope - the old body had no `code`, so a client
+    // could not branch on it.
+    warn('policy trigger launch', e, 200);
+    return res.status(502).json({
+      error: 'The AWX launch could not be attempted. No job was created and no policy work was queued.',
+      code: 'AWX_LAUNCH_ATTEMPT_FAILED',
+      policyId: found.id,
+      awx: { outcome: 'refused', reason: 'launch-attempt-threw', retryable: true, requestSent: false, awxStatus: null, jobId: null },
+    });
+  }
+
+  // P1 Task 12 (BE-020): the launch state decides the answer. `accepted` is the
+  // ONLY value that may answer 200 with `triggered: true`, and it requires HTTP
+  // 2xx, ok, and a POSITIVE numeric job id - re-derived here from the adapter's
+  // own fields, not taken on trust.
+  const { classifyAwxLaunch, awxRefusalResponse } = await import('../remediation/awx-receipt.js');
+  const decision = classifyAwxLaunch(result);
+  if (decision.outcome === 'simulated') {
+    // No job id exists for a simulation, so the response must not invent one.
     try {
       const a: any = await import('../audit/routes.js');
-      await a.appendAudit({ action: 'policy.playbook_triggered', targetType: 'policy', targetId: found.id, afterJson: { playbook, limit, jobId: result.jobId, stub: result.stub, receipt: result.receipt } });
+      await a.appendAudit({ action: 'policy.playbook_dry_run', targetType: 'policy', targetId: found.id, afterJson: { playbook, limit, simulated: true, receipt: result.receipt } });
     } catch {}
-    res.json({ policyId: found.id, playbook, limit, ...result, jobId: result.jobIdNumber ?? result.jobId, jobIdText: result.jobId, triggered: true, simulated: false, resultKind: 'execution' });
-  } catch (e: any) {
-    res.status(500).json({ error: 'playbookTrigger failed', detail: String(e).slice(0, 400) });
+    return res.json({ policyId: found.id, playbook, limit, ...result, jobId: null, jobIdText: '', triggered: false, simulated: true, dryRun: true, resultKind: 'dry_run' });
   }
+  if (decision.outcome === 'refused') {
+    // A refused launch records a REFUSAL, never a `policy.playbook_triggered`
+    // event: an audit trail that says the playbook ran when AWX created no job
+    // is the false operational state BE-020 is about.
+    const refusal = awxRefusalResponse(decision, { policyId: found.id, playbook, limit, auditEvent: 'policy.playbook_launch_refused' });
+    try {
+      const a: any = await import('../audit/routes.js');
+      await a.appendAudit({ action: 'policy.playbook_launch_refused', targetType: 'policy', targetId: found.id, afterJson: { playbook, limit, reason: decision.reason, awxStatus: decision.awxStatus, retryable: decision.retryable, requestSent: decision.reason !== 'not-configured' } });
+    } catch {}
+    return res.status(refusal.status).json(refusal.body);
+  }
+  // Audit hook
+  try {
+    const a: any = await import('../audit/routes.js');
+    await a.appendAudit({ action: 'policy.playbook_triggered', targetType: 'policy', targetId: found.id, afterJson: { playbook, limit, jobId: decision.jobId, jobIdText: decision.jobIdText, stub: false, receipt: result.receipt } });
+  } catch {}
+  res.json({
+    policyId: found.id, playbook, limit, ...result,
+    jobId: decision.jobId, jobIdText: decision.jobIdText,
+    triggered: true, simulated: false, resultKind: 'execution',
+    awx: { outcome: decision.outcome, reason: null, retryable: false, requestSent: true, awxStatus: decision.awxStatus, jobId: decision.jobId, templateId: decision.templateId || null, limit: decision.limit || null, extraVarsHash: decision.extraVarsHash, droppedVarKeys: decision.droppedKeys },
+  });
 }));
 
 // Export helper for remediation to resolve orchestrator without import cycle
