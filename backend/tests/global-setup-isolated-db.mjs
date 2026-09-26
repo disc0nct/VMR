@@ -72,19 +72,31 @@ export default async function setupIsolatedTestDb() {
     `${result.msuHashes.length} MSU fixture(s) hash-verified; ${devNote}; ` +
     `agent/dist ${describeSnapshot(agentDistBefore)}`,
   );
+
+  // Vitest 4 removed the named `teardown` EXPORT from a globalSetup module - it
+  // was the 0.x/1.x API. The supported form is to RETURN a teardown function from
+  // the default export. This was found the hard way: the named export compiled,
+  // type-checked, ran a full suite green, and never executed once, because
+  // nothing called it. A guard that cannot run is the vacuous-guard shape this
+  // campaign keeps shipping, so the hook is now the documented one AND there is a
+  // test that calls the same function directly.
+  return () => verifyAgentDistUnchanged(agentDistBefore, repoRoot);
 }
 
 /**
  * Compare agent/dist after the run and fail it if a test wrote there.
  *
- * Throwing here is the point. A guard that only logs would be a comment, and a
+ * Throwing is the point. A guard that only logs would be a comment, and a
  * comment is what the four original test files had - an in-code note saying the
  * directories "are wired to DIST_DIR with no seam" - which is exactly how the
- * hole survived.
+ * hole survived this long.
+ *
+ * Exported so agent-dist-guard.test.ts can drive it directly. A hook that is only
+ * ever exercised by a real run is a hook nobody notices is dead.
  */
-export async function teardown() {
-  if (!agentDistBefore) return;
-  const diff = diffAgentDist(agentDistBefore, snapshotAgentDist(repoRoot));
+export function verifyAgentDistUnchanged(before, root = repoRoot) {
+  if (!before) return;
+  const diff = diffAgentDist(before, snapshotAgentDist(root));
   if (diff) throw new Error(diff);
   console.log('[isolated-db] agent/dist unchanged by the suite');
 }

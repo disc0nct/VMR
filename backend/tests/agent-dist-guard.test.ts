@@ -13,6 +13,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { snapshotAgentDist, diffAgentDist, describeSnapshot } from "./agent-dist-guard.mjs";
+import { verifyAgentDistUnchanged } from "./global-setup-isolated-db.mjs";
 
 /** A throwaway repo root with an operator-owned agent/dist. */
 function fakeRepo() {
@@ -118,5 +119,59 @@ describe("agent/dist guard", () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+});
+
+/**
+ * The teardown HOOK, not just the comparison.
+ *
+ * This exists because the first version of the guard was wired as a named
+ * `teardown` export from the globalSetup module. That was the Vitest 0.x/1.x
+ * API; Vitest 4 removed it. The guard compiled, type-checked, printed its
+ * snapshot during setup, ran a full suite green, and NEVER EXECUTED ONCE - and
+ * the only reason it was caught is that the "agent/dist unchanged by the suite"
+ * line I expected in the log was absent.
+ *
+ * A hook nobody calls is the same defect as a test that cannot fail: it reads as
+ * protection and provides none. So the hook is driven directly here, against a
+ * throwaway root, and asserted to THROW when the tree drifts.
+ */
+describe("the agent/dist teardown hook", () => {
+  it("passes when the tree is unchanged", () => {
+    const root = fakeRepo();
+    try {
+      expect(() => verifyAgentDistUnchanged(snapshotAgentDist(root), root)).not.toThrow();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("THROWS when a test wrote into the mirror", () => {
+    const root = fakeRepo();
+    try {
+      const before = snapshotAgentDist(root);
+      mkdirSync(path.join(root, "agent", "dist", "packages"), { recursive: true });
+      expect(() => verifyAgentDistUnchanged(before, root)).toThrow(/agent\/dist CHANGED/);
+      expect(() => verifyAgentDistUnchanged(before, root)).toThrow(/new directories: packages/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("is a no-op when setup never snapshotted, rather than a false pass", () => {
+    // A guard that silently succeeds when it has no baseline is a guard that
+    // reports success it did not earn.
+    expect(() => verifyAgentDistUnchanged(null, fakeRepo())).not.toThrow();
+  });
+
+  it("is actually wired: globalSetup RETURNS it", async () => {
+    // The regression that motivated this file, asserted directly. Vitest 4 calls
+    // the function RETURNED from the default export, not a named `teardown`.
+    const mod = await import("./global-setup-isolated-db.mjs");
+    expect(typeof mod.default).toBe("function");
+    // The named export no longer exists, which is the point: relying on it is
+    // what made the first version inert.
+    expect((mod as Record<string, unknown>).teardown).toBeUndefined();
+    expect(typeof mod.verifyAgentDistUnchanged).toBe("function");
   });
 });
