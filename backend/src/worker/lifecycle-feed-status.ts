@@ -271,22 +271,27 @@ export interface PersistInput {
  */
 export async function persistFeedStatus(input: PersistInput): Promise<void> {
   const { decision, run, outcomes, now } = input;
-  const prevRow: any = await prisma.platformSetting.findUnique({ where: { key: KEY_PRODUCTS } });
-  const products = mergeProductStates(parseJson<Record<string, ProductState>>(prevRow?.value, {}), outcomes, {
-    runId: run.runId,
-    at: run.finishedAt,
-  });
-  const runRow: FeedRunState = { ...run, status: decision.aggregate, failed: decision.failed, total: decision.total };
-
-  const writes: any[] = [
-    { key: KEY_STATUS, value: decision.aggregate },
-    { key: KEY_DETAIL, value: decision.detail },
-    { key: KEY_RUN, value: JSON.stringify(runRow) },
-    { key: KEY_PRODUCTS, value: JSON.stringify(products) },
-  ];
-  if (decision.synced) writes.push({ key: KEY_UPDATED_AT, value: now });
-
   try {
+    // Read-before-write for lastSuccessAt carry-forward. This read is
+    // deliberately OUTSIDE the transaction below: with two replicas refreshing
+    // at once the merge is last-writer-wins. Serialising runs is the Task 18
+    // lease's job (audit WK-021), and guessing at a second ownership mechanism
+    // here would be worse than the honest, documented race.
+    const prevRow: any = await prisma.platformSetting.findUnique({ where: { key: KEY_PRODUCTS } });
+    const products = mergeProductStates(parseJson<Record<string, ProductState>>(prevRow?.value, {}), outcomes, {
+      runId: run.runId,
+      at: run.finishedAt,
+    });
+    const runRow: FeedRunState = { ...run, status: decision.aggregate, failed: decision.failed, total: decision.total };
+
+    const writes: any[] = [
+      { key: KEY_STATUS, value: decision.aggregate },
+      { key: KEY_DETAIL, value: decision.detail },
+      { key: KEY_RUN, value: JSON.stringify(runRow) },
+      { key: KEY_PRODUCTS, value: JSON.stringify(products) },
+    ];
+    if (decision.synced) writes.push({ key: KEY_UPDATED_AT, value: now });
+
     // Array-form $transaction: all-or-nothing, so a reader never sees a torn
     // status/detail/product-map triple. (Prisma 5's array form takes no
     // options object — only isolationLevel — so no timeout is passed here.)
@@ -294,6 +299,10 @@ export async function persistFeedStatus(input: PersistInput): Promise<void> {
       writes.map((w) => prisma.platformSetting.upsert({ where: { key: w.key }, update: { value: w.value }, create: { key: w.key, value: w.value } }))
     );
   } catch (e) {
+    // Never throws. The worker's contract is that a broken status write must
+    // not lose the rows the pass just synced, and must not reject the caller
+    // (the abort path calls this again from inside its own catch, so a throw
+    // here would escape refreshLifecycleFeed as a rejected promise).
     console.warn(`[lifecycle-feed] failed to persist feed status: ${String(e).slice(0, 120)}`);
   }
 }

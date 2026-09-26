@@ -6,7 +6,7 @@
  * is durable. The wiring that proves the worker feeds real outcomes into this
  * rule lives in lifecycle-feed.test.ts.
  */
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import {
   DETAIL_MAX,
   FEED_SETTING_KEYS,
@@ -15,11 +15,13 @@ import {
   mergeProductStates,
   parseProductStates,
   parseRunState,
+  persistFeedStatus,
   productClean,
   productFailed,
   type FeedCounts,
   type ProductOutcome,
 } from './lifecycle-feed-status.js';
+import { prisma } from '../lib/prisma.js';
 
 const COUNTS = (over: Partial<FeedCounts> = {}): FeedCounts => ({ added: 0, updated: 0, pinned: 0, disagreements: 0, ...over });
 
@@ -187,5 +189,44 @@ describe('lifecycle-feed status read guards', () => {
     expect([...FEED_SETTING_KEYS]).toContain('lifecycle_feed_products');
     expect([...FEED_SETTING_KEYS]).toContain('lifecycle_feed_run');
     expect([...FEED_SETTING_KEYS]).toContain('lifecycle_feed_status');
+  });
+});
+
+// The abort path calls persistFeedStatus from inside refreshLifecycleFeed's own
+// catch, so a throw here would escape as a rejected promise and break the
+// module's "never break the caller" contract. The read of the previous map is
+// inside the try for exactly this reason.
+describe('persistFeedStatus never throws', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('swallows a failing settings read', async () => {
+    vi.spyOn(prisma.platformSetting, 'findUnique').mockImplementation((() => {
+      throw new Error('database is locked');
+    }) as any);
+    const decision = deriveFeedStatus([ok('debian')], COUNTS({ added: 1 }));
+    await expect(
+      persistFeedStatus({
+        decision,
+        run: { runId: 'lf_x', startedAt: 'a', finishedAt: 'b', status: decision.aggregate, failed: 0, total: 1 },
+        outcomes: [ok('debian')],
+        now: 'b',
+      })
+    ).resolves.toBeUndefined();
+  });
+
+  it('swallows a failing settings write', async () => {
+    vi.spyOn(prisma.platformSetting, 'findUnique').mockImplementation((() => Promise.resolve(null)) as any);
+    vi.spyOn(prisma, '$transaction').mockImplementation((() => Promise.reject(new Error('transaction aborted'))) as any);
+    const decision = deriveFeedStatus([ok('debian')], COUNTS({ added: 1 }));
+    await expect(
+      persistFeedStatus({
+        decision,
+        run: { runId: 'lf_x', startedAt: 'a', finishedAt: 'b', status: decision.aggregate, failed: 0, total: 1 },
+        outcomes: [ok('debian')],
+        now: 'b',
+      })
+    ).resolves.toBeUndefined();
   });
 });
