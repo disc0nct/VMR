@@ -698,18 +698,27 @@ agentRouter.get('/install-manifest', (req, res) => {
 agentRouter.get('/download/:file', (req, res) => {
   const entry = DIST_FILES[req.params.file];
   if (!entry) return res.status(404).json({ error: 'Unknown artifact', available: Object.keys(DIST_FILES) });
-  // agentBinaryDir(), not a local constant: the signed manifest above, this
-  // stream and the listing below must all read the SAME directory, or a test
-  // that stages a probe root gets a manifest for bytes it can never download.
-  const candidates = [path.join(agentBinaryDir(), entry.file), path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../agent/supervisor/vmr-agent.exe')];
-  for (const p of candidates) {
-    if (fs.existsSync(p) && path.basename(p) === entry.file) {
-      res.setHeader('Content-Type', entry.type);
-      res.setHeader('Content-Disposition', `attachment; filename="${entry.file}"`);
-      return res.sendFile(p);
-    }
+  // agentBinaryDir() and NOTHING else. The signed manifest above, this stream
+  // and the listing below must all read the SAME directory, or a test that
+  // stages a probe root gets a manifest for bytes it can never download.
+  //
+  // A second candidate used to sit in this array (agent/supervisor/
+  // vmr-agent.exe, for local development) behind a `basename === entry.file`
+  // guard that could never match: every allow-listed name is
+  // `vmr-agent-<os>-<arch>`, so that path was unreachable while still being
+  // read as a second answer to "where are the agent binaries" - a restated
+  // repo path outside lib/agent-mirror.ts, exactly the shape this file's
+  // mirror discipline exists to prevent. Its absolute paths were also echoed
+  // in the 404 body, and this route is ANONYMOUS (bootstrap), so an
+  // unprivileged caller could read the server's local directory layout out of
+  // it. The 404 now names the artifact and the build step, nothing else.
+  const p = path.join(agentBinaryDir(), entry.file);
+  if (!fs.existsSync(p)) {
+    return res.status(404).json({ error: 'Artifact not built. Run: go build (see agent/README.md)', file: entry.file });
   }
-  return res.status(404).json({ error: 'Artifact not built. Run: go build (see agent/README.md)', candidates });
+  res.setHeader('Content-Type', entry.type);
+  res.setHeader('Content-Disposition', `attachment; filename="${entry.file}"`);
+  return res.sendFile(p);
 });
 agentRouter.get('/downloads', (_req, res) => {
   const avail = Object.entries(DIST_FILES).map(([route, e]) => {
@@ -832,6 +841,56 @@ function trivyFileForPlatform(goos: string, arch: string): string | null {
   return `trivy-linux-${a}`;
 }
 
+/**
+ * A mirrored engine is a CAPABILITY claim, and file existence is not one.
+ *
+ * The trivy engine is a statically linked Go executable measured in tens of
+ * megabytes. Anything below this floor is a partial write, an interrupted
+ * `curl -o`, or an operator's placeholder — and advertising it is not a
+ * cosmetic problem: the manifest hands the agent a sha256 computed over those
+ * same partial bytes, so the download matches its own pin, the agent logs
+ * "scanner is ready", and the host is recorded as scanning with no scanner.
+ * That is the same class of lie this whole module was written to end: a
+ * capability reported as healthy on evidence that cannot support it.
+ *
+ * ONE resolver, used by BOTH the manifest and the stream, so the two can never
+ * disagree about whether the mirrored artifact is usable. It resolves the
+ * mirror directory per call, like every other consumer in this file.
+ */
+export const MIN_USABLE_TRIVY_ENGINE_BYTES = 1024 * 1024;
+
+export interface TrivyEngineArtifact {
+  file: string;
+  path: string;
+  sizeBytes: number;
+  sha256: string;
+}
+
+/** Why the mirror cannot serve a usable engine for this platform, or null. */
+function trivyEngineUnavailableReason(goos: string, arch: string): string | null {
+  const file = trivyFileForPlatform(goos, arch);
+  if (!file) return 'unsupported platform';
+  const p = path.join(mirrorTrivyDir(), file);
+  let st: fs.Stats;
+  try {
+    st = fs.statSync(p);
+  } catch {
+    return 'not-mirrored';
+  }
+  if (!st.isFile()) return 'not-a-regular-file';
+  if (st.size < MIN_USABLE_TRIVY_ENGINE_BYTES) {
+    return `staged engine is ${st.size} bytes, below the ${MIN_USABLE_TRIVY_ENGINE_BYTES}-byte floor for a usable scanner`;
+  }
+  return null;
+}
+
+function mirroredTrivyEngine(goos: string, arch: string): TrivyEngineArtifact | null {
+  if (trivyEngineUnavailableReason(goos, arch) !== null) return null;
+  const file = trivyFileForPlatform(goos, arch)!;
+  const p = path.join(mirrorTrivyDir(), file);
+  return { file, path: p, sizeBytes: fs.statSync(p).size, sha256: sha256File(p) };
+}
+
 function trivyMeta(): Record<string, any> {
   try {
     return JSON.parse(fs.readFileSync(path.join(mirrorTrivyDir(), 'trivy-meta.json'), 'utf8'));
@@ -844,13 +903,21 @@ agentRouter.get('/trivy/manifest', (req, res) => {
   const goos = String(req.query.os || '').toLowerCase();
   const arch = String(req.query.arch || 'amd64').toLowerCase();
   if (!['windows', 'linux'].includes(goos)) return res.status(400).json({ error: 'os must be windows|linux' });
-  const file = trivyFileForPlatform(goos, arch);
-  const p = path.join(mirrorTrivyDir(), file!);
-  const bin = fs.existsSync(p) ? { file, sizeBytes: fs.statSync(p).size, sha256: sha256File(p) } : null;
+  const engine = mirroredTrivyEngine(goos, arch);
   const dbFile = path.join(mirrorTrivyDir(), 'trivy-db.tar.gz');
   const db = fs.existsSync(dbFile) ? { file: 'trivy-db.tar.gz', sizeBytes: fs.statSync(dbFile).size, sha256: sha256File(dbFile) } : null;
   const meta = trivyMeta();
-  res.json({ available: !!bin, binary: bin, db, version: meta.version || null, source: 'server-mirror' });
+  res.json({
+    available: !!engine,
+    binary: engine ? { file: engine.file, sizeBytes: engine.sizeBytes, sha256: engine.sha256 } : null,
+    db,
+    version: meta.version || null,
+    source: 'server-mirror',
+    // Why not, in the operator's terms: "not-mirrored" and "the staged engine
+    // is a 0-byte partial" are different problems with different fixes, and the
+    // agent can only log the reason it is given.
+    unavailableReason: engine ? null : trivyEngineUnavailableReason(goos, arch),
+  });
 });
 
 // GET /agent/trivy/binary?os=&arch= — stream the trivy binary.
@@ -858,12 +925,18 @@ agentRouter.get('/trivy/binary', (req, res) => {
   const goos = String(req.query.os || '').toLowerCase();
   const arch = String(req.query.arch || 'amd64').toLowerCase();
   if (!['windows', 'linux'].includes(goos)) return res.status(400).json({ error: 'os must be windows|linux' });
-  const file = trivyFileForPlatform(goos, arch);
-  const p = path.join(mirrorTrivyDir(), file!);
-  if (!fs.existsSync(p)) return res.status(404).json({ error: `trivy binary not mirrored: ${file}`, hint: 'scripts/sync-trivy.ps1' });
+  const engine = mirroredTrivyEngine(goos, arch);
+  if (!engine) {
+    return res.status(404).json({
+      error: `trivy binary not usable for this platform: ${trivyFileForPlatform(goos, arch)}`,
+      code: 'TRIVY_ENGINE_NOT_USABLE',
+      reason: trivyEngineUnavailableReason(goos, arch),
+      hint: 'scripts/sync-trivy.ps1',
+    });
+  }
   res.setHeader('Content-Type', 'application/octet-stream');
-  res.setHeader('Content-Disposition', `attachment; filename="${file}"`);
-  return res.sendFile(p);
+  res.setHeader('Content-Disposition', `attachment; filename="${engine.file}"`);
+  return res.sendFile(engine.path);
 });
 
 // GET /agent/trivy/db — stream the trivy-db seed archive (trivy --download-db-only cache).

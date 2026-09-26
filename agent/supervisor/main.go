@@ -7399,7 +7399,7 @@ func ensureTools(cfg Config) {
 
 	switch goos {
 	case "linux":
-		ensureToolsLinux(trivyFound, osqueryFound)
+		ensureToolsLinux(cfg, trivyFound, osqueryFound)
 	case "windows":
 		ensureToolsWindows(trivyFound, osqueryFound)
 	default:
@@ -7407,7 +7407,7 @@ func ensureTools(cfg Config) {
 	}
 }
 
-func ensureToolsLinux(trivyFound, osqueryFound bool) {
+func ensureToolsLinux(cfg Config, trivyFound, osqueryFound bool) {
 	// Detect package manager
 	_, aptErr := exec.LookPath("apt-get")
 	hasApt := aptErr == nil
@@ -7419,37 +7419,22 @@ func ensureToolsLinux(trivyFound, osqueryFound bool) {
 	_, sudoErr := exec.LookPath("sudo")
 	hasSudo := sudoErr == nil
 
+	// ONE direct-argv executor for every install step on this host. It applies
+	// the privilege prefix and the timeout, and it NEVER builds a command
+	// string: `run` below splits an existing string into argv, which is argv
+	// construction, so a step that ASSUMES a shell ships its operators as
+	// literal arguments to the package manager (AG-026).
+	execStep := linuxArgvRunner(isRoot, hasSudo)
 	run := func(cmdStr string, timeout time.Duration) bool {
-		var parts []string
-		if !isRoot && hasSudo {
-			parts = append(parts, "sudo", "-n")
-		} else if !isRoot {
-			log.Printf("ensureTools: not root and no sudo - cannot install")
+		fields := strings.Fields(cmdStr)
+		if len(fields) == 0 {
 			return false
 		}
-		parts = append(parts, strings.Fields(cmdStr)...)
-		cmd := exec.Command(parts[0], parts[1:]...)
-		var out bytes.Buffer
-		cmd.Stdout = &out
-		cmd.Stderr = &out
-		done := make(chan error, 1)
-		if err := cmd.Start(); err != nil {
+		if err := execStep(fields[0], fields[1:], timeout); err != nil {
 			log.Printf("ensureTools: %v", err)
 			return false
 		}
-		go func() { done <- cmd.Wait() }()
-		select {
-		case <-done:
-			if cmd.ProcessState.ExitCode() != 0 {
-				log.Printf("ensureTools: %s failed: %s", cmdStr, truncate(out.String(), 200))
-				return false
-			}
-			return true
-		case <-time.After(timeout):
-			_ = cmd.Process.Kill()
-			log.Printf("ensureTools: %s timed out", cmdStr)
-			return false
-		}
+		return true
 	}
 
 	if hasApt {
@@ -7517,27 +7502,321 @@ func ensureToolsLinux(trivyFound, osqueryFound bool) {
 		}
 
 	} else if hasDnf || hasYum {
-		pkg := "dnf"
-		if !hasDnf {
-			pkg = "yum"
-		}
-		log.Printf("ensureTools: %s detected, installing trivy/osquery...", pkg)
+		mgr := redHatManager(hasDnf, hasYum)
+		log.Printf("ensureTools: %s detected, installing trivy/osquery...", mgr)
 		if !trivyFound {
-			repoCmd := fmt.Sprintf("%s config-manager --add-repo https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/trivy.repo && %s install -y trivy", pkg, pkg)
-			if run(repoCmd, 600*time.Second) {
-				log.Printf("ensureTools: trivy installed via %s", pkg)
+			// AG-026: TWO separate argv steps, and the scanner is only called
+			// present once the artifact resolves. The old code joined the two
+			// with `&&` into one string and set trivyFound from the exit code.
+			prov, perr := provisionTrivyRedHat(cfg, isRoot, hasSudo)
+			if perr != nil {
+				// The stage is in the typed error, so the log says WHICH step
+				// failed rather than a 200-character tail of package-manager
+				// output. A retryable repository outage and a host that will
+				// never provision this way are different problems.
+				log.Printf("ensureTools: Red Hat trivy provisioning failed, scanner stays absent: %v", perr)
+			} else {
+				log.Printf("ensureTools: trivy installed via %s (%s)", prov.Manager, prov.Binary)
 				trivyFound = true
 			}
 		}
 		if !osqueryFound {
-			if run(pkg+" install -y osquery", 600*time.Second) {
-				log.Printf("ensureTools: osquery installed via %s", pkg)
+			if run(mgr+" install -y osquery", 600*time.Second) {
+				log.Printf("ensureTools: osquery installed via %s", mgr)
 				osqueryFound = true
 			}
 		}
 	}
 
 	log.Printf("Tool check complete: trivy=%v, osquery=%v.", trivyFound, osqueryFound)
+}
+
+// --- Red Hat (dnf/yum) scanner provisioning ------------------------------
+//
+// Trivy is not packaged for every Red Hat-family host, so the fallback adds
+// the upstream repository and installs the package. Those are TWO operations
+// with two different failure modes, and they used to be written as ONE command
+// string joined by `&&`, handed to a helper that calls exec.Command directly
+// (it splits on whitespace and never starts a shell).
+//
+// What that actually did, precisely: `&&` reached dnf as a LITERAL ARGUMENT, so
+// the whole thing was ONE `dnf config-manager --add-repo <url> && dnf install
+// -y trivy` invocation. dnf rejects the unknown positional arguments, exits
+// non-zero, and neither the repository nor the package was ever applied. The
+// fallback was therefore inert on every Red Hat-family host that had no server
+// mirror - the host kept reporting "trivy=false" with no diagnosis, and the
+// only visible symptom was a log line truncated to 200 characters.
+//
+// A second, latent defect sat behind it: `trivyFound` was set from that exit
+// code ALONE, with nothing checking that a scanner existed. Any variant that
+// exited 0 - a repository that was already present, a manager that accepted the
+// junk arguments quietly - would have reported a provisioned scanner that did
+// not exist.
+//
+// Two rules follow, and both are load-bearing:
+//   - each step is its own argv array, validated before it runs, and the
+//     install step only runs after the repository step succeeded;
+//   - "scanner provisioned" is an ARTIFACT claim, not an exit-code claim.
+//
+// linuxArgvRunner is the ONE executor for every install step on a Linux host.
+// It applies the privilege prefix and the timeout and never assembles a
+// command string.
+func linuxArgvRunner(isRoot, hasSudo bool) func(name string, args []string, timeout time.Duration) error {
+	return func(name string, args []string, timeout time.Duration) error {
+		argv := make([]string, 0, len(args)+3)
+		argv = append(argv, name)
+		argv = append(argv, args...)
+		if !isRoot {
+			if !hasSudo {
+				return fmt.Errorf("not root and no sudo on PATH - cannot run %s", name)
+			}
+			argv = append([]string{"sudo", "-n"}, argv...)
+		}
+		cmd := exec.Command(argv[0], argv[1:]...)
+		var out bytes.Buffer
+		cmd.Stdout = &out
+		cmd.Stderr = &out
+		if err := cmd.Start(); err != nil {
+			return err
+		}
+		done := make(chan error, 1)
+		go func() { done <- cmd.Wait() }()
+		select {
+		case err := <-done:
+			if err != nil {
+				return fmt.Errorf("%s %s: %v: %s", name, strings.Join(args, " "), err, truncate(out.String(), 200))
+			}
+			return nil
+		case <-time.After(timeout):
+			_ = cmd.Process.Kill()
+			return fmt.Errorf("%s timed out after %s", name, timeout)
+		}
+	}
+}
+
+// redHatStepTimeout is the budget for one Red Hat provisioning step. A cold
+// `dnf install trivy` on a first-touch metadata cache is minutes, not seconds.
+const redHatStepTimeout = 600 * time.Second
+
+// trivyRepoURL is the repository definition published by the upstream project.
+// It is a constant, and redHatRepoStep validates it anyway: dnf/yum writes
+// whatever this points at into /etc/yum.repos.d and trusts it afterwards.
+const trivyRepoURL = "https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/trivy.repo"
+
+// RedHatStage names WHICH provisioning step failed. "the provisioning failed"
+// is not a diagnosis: a repository step that never added the repo and an
+// install step that found no candidate are different operator problems.
+type RedHatStage string
+
+const (
+	// RedHatStageManager: no usable Red Hat manager, or the step would have
+	// been built from something that is not a manager.
+	RedHatStageManager RedHatStage = "manager"
+	// RedHatStageRepository: the repository definition could not be added.
+	RedHatStageRepository RedHatStage = "repository"
+	// RedHatStageInstall: the package could not be installed.
+	RedHatStageInstall RedHatStage = "install"
+	// RedHatStageVerify: both steps reported success but there is no scanner.
+	RedHatStageVerify RedHatStage = "verify"
+)
+
+// RedHatProvisioningError is the TYPED provisioning failure. Typed because the
+// caller has to be able to tell "retry later" (repository unreachable) from
+// "this host will never get a scanner this way" (no manager), and an
+// untyped fmt.Errorf string is a field report, not a state machine.
+type RedHatProvisioningError struct {
+	Stage   RedHatStage
+	Manager string
+	Err     error
+}
+
+func (e *RedHatProvisioningError) Error() string {
+	return fmt.Sprintf("scanner provisioning: %s step failed (%s): %v", e.Stage, e.Manager, e.Err)
+}
+
+func (e *RedHatProvisioningError) Unwrap() error { return e.Err }
+
+// redHatStep is one argv call, recorded so a caller can report what ran.
+type redHatStep struct {
+	Name string
+	Args []string
+}
+
+// redHatProvisioning is the CAPABILITY result. Healthy is true only after both
+// argv steps succeeded AND the binary resolved; Healthy: false with an empty
+// Binary is the correct answer for a host with no scanner, and it is what the
+// old exit-code claim got wrong.
+type redHatProvisioning struct {
+	Manager string
+	Steps   []redHatStep
+	Binary  string
+	Healthy bool
+}
+
+// redHatProvisionEnv is everything the Red Hat fallback needs, injected so the
+// argv steps and the health verdict are testable without a package manager, a
+// network, or an installed scanner. Run must execute one argv call directly
+// and must NOT start a shell; Verify must resolve the scanner the way runTrivy
+// does and report whether it is really there.
+type redHatProvisionEnv struct {
+	Manager string
+	Run     func(name string, args ...string) error
+	Verify  func() (string, bool)
+}
+
+// redHatManager picks the Red Hat manager from probe results: dnf, then yum,
+// "" when neither exists. Pure helper so it is unit-testable.
+func redHatManager(hasDnf, hasYum bool) string {
+	if hasDnf {
+		return "dnf"
+	}
+	if hasYum {
+		return "yum"
+	}
+	return ""
+}
+
+// redHatArgvToken reports why one argv element cannot be guaranteed to arrive
+// as exactly ONE argument, or nil when it can.
+//
+// The rule is a character WHITELIST rather than a search for `&&`. There is no
+// shell anywhere on this path, so the tokens worth catching are precisely the
+// ones a command STRING could smuggle in: whitespace (a `strings.Fields` split
+// could not have carried a quoted one), quoting, `$`, a backtick, `;`, `|`,
+// `&`, `<`, `>`, a newline or NUL. Searching for a fixed operator list would
+// pass every operator that is not on it.
+//
+// It is deliberately stricter than safeShellToken, which exists for values
+// interpolated INTO a command string and so must reject `/` and `:`; here those
+// are ordinary in a URL, and a token that survives this is handed to
+// exec.Command with no shell in the picture. The cost is that a future
+// repository URL needing a query string has to widen the whitelist deliberately
+// - fail-closed, and visible, beats a guard that quietly stops guarding.
+func redHatArgvToken(s string) error {
+	if s == "" {
+		return fmt.Errorf("empty argument")
+	}
+	for i, c := range s {
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '.' || c == '-' || c == '_' || c == '+' || c == '/' || c == ':' ||
+			c == '@' || c == '=' || c == '%' || c == ','
+		if !ok {
+			return fmt.Errorf("argument %d holds %q, which a command string could have read as syntax", i, string(c))
+		}
+	}
+	return nil
+}
+
+// validateRedHatArgv is the boundary check every step passes immediately
+// before it runs, so the invariant "no shell operator reaches argv" is
+// enforced where the process is created rather than only by construction.
+func validateRedHatArgv(name string, args []string) error {
+	if err := redHatArgvToken(name); err != nil {
+		return fmt.Errorf("executable rejected: %v", err)
+	}
+	if len(args) == 0 {
+		return fmt.Errorf("no arguments")
+	}
+	for i, a := range args {
+		if err := redHatArgvToken(a); err != nil {
+			return fmt.Errorf("argument %d rejected: %v", i, err)
+		}
+	}
+	return nil
+}
+
+// redHatRepoStep builds the repository-configuration argv for one manager.
+func redHatRepoStep(mgr, repoURL string) (string, []string, error) {
+	if mgr != "dnf" && mgr != "yum" {
+		return "", nil, fmt.Errorf("not a Red Hat package manager: %q", mgr)
+	}
+	if !strings.HasPrefix(repoURL, "https://") {
+		return "", nil, fmt.Errorf("repository URL must be https")
+	}
+	name, args := mgr, []string{"config-manager", "--add-repo", repoURL}
+	if err := validateRedHatArgv(name, args); err != nil {
+		return "", nil, err
+	}
+	return name, args, nil
+}
+
+// redHatInstallStep builds the package-install argv for one manager.
+func redHatInstallStep(mgr, pkg string) (string, []string, error) {
+	if mgr != "dnf" && mgr != "yum" {
+		return "", nil, fmt.Errorf("not a Red Hat package manager: %q", mgr)
+	}
+	name, args := mgr, []string{"install", "-y", pkg}
+	if err := validateRedHatArgv(name, args); err != nil {
+		return "", nil, err
+	}
+	return name, args, nil
+}
+
+// provisionTrivyRedHatWithExec provisions the scanner as two validated argv
+// steps and reports the CAPABILITY result. It is the test seam: the injected
+// Run records (name, args) instead of starting a package manager, and the
+// injected Verify stands in for the real binary lookup, so the argv shape, the
+// stop-on-first-failure ordering and the health verdict are all observable
+// without a Red Hat host.
+//
+// The steps are ordered, not short-circuited by luck: the install step is only
+// reached when the repository step returned nil, so a repository that never
+// got added cannot produce an install attempt against a stale repo list.
+func provisionTrivyRedHatWithExec(env redHatProvisionEnv) (redHatProvisioning, error) {
+	res := redHatProvisioning{Manager: env.Manager}
+	step := func(name string, args []string) error {
+		if err := validateRedHatArgv(name, args); err != nil {
+			return err
+		}
+		res.Steps = append(res.Steps, redHatStep{Name: name, Args: append([]string(nil), args...)})
+		if env.Run == nil {
+			return fmt.Errorf("no executor configured")
+		}
+		return env.Run(name, args...)
+	}
+
+	repoName, repoArgs, err := redHatRepoStep(env.Manager, trivyRepoURL)
+	if err != nil {
+		return res, &RedHatProvisioningError{Stage: RedHatStageManager, Manager: env.Manager, Err: err}
+	}
+	if err := step(repoName, repoArgs); err != nil {
+		return res, &RedHatProvisioningError{Stage: RedHatStageRepository, Manager: env.Manager, Err: err}
+	}
+	instName, instArgs, err := redHatInstallStep(env.Manager, "trivy")
+	if err != nil {
+		return res, &RedHatProvisioningError{Stage: RedHatStageInstall, Manager: env.Manager, Err: err}
+	}
+	if err := step(instName, instArgs); err != nil {
+		return res, &RedHatProvisioningError{Stage: RedHatStageInstall, Manager: env.Manager, Err: err}
+	}
+	// Artifact verification is what makes Healthy true. A package manager that
+	// exits 0 has not been shown to have installed a scanner, and treating that
+	// exit code as proof is how a broken repository read as a provisioned
+	// scanner on every Red Hat host.
+	if env.Verify == nil {
+		return res, &RedHatProvisioningError{Stage: RedHatStageVerify, Manager: env.Manager, Err: fmt.Errorf("no artifact verification configured")}
+	}
+	bin, ok := env.Verify()
+	if !ok || bin == "" {
+		return res, &RedHatProvisioningError{Stage: RedHatStageVerify, Manager: env.Manager, Err: fmt.Errorf("trivy is still unresolvable after a successful %s install", env.Manager)}
+	}
+	res.Binary = bin
+	res.Healthy = true
+	return res, nil
+}
+
+// provisionTrivyRedHat is the production entry point: the real manager probe,
+// the real sudo-aware direct-argv runner, and the same binary resolution
+// runTrivy performs. No shell is involved in any of it.
+func provisionTrivyRedHat(cfg Config, isRoot, hasSudo bool) (redHatProvisioning, error) {
+	_, dnfErr := exec.LookPath("dnf")
+	_, yumErr := exec.LookPath("yum")
+	execStep := linuxArgvRunner(isRoot, hasSudo)
+	return provisionTrivyRedHatWithExec(redHatProvisionEnv{
+		Manager: redHatManager(dnfErr == nil, yumErr == nil),
+		Run:     func(name string, args ...string) error { return execStep(name, args, redHatStepTimeout) },
+		Verify:  func() (string, bool) { b := findTrivyBin(cfg); return b, b != "" },
+	})
 }
 
 // httpDownloadFile fetches url to dst (atomic via .tmp). Pure Go: pre-1803
