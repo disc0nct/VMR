@@ -1,13 +1,24 @@
-import { describe, it, expect, beforeAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import request from "supertest";
 import jwt from "jsonwebtoken";
 import { app } from "../../main.js";
+import { prisma, isDbAvailable } from "../../lib/prisma.js";
+import { testToken } from "../../../tests/jwt-test-helper.js";
 import { findings as memFindings } from "../vuln/routes.js";
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 function bearer(role: string) {
   return `Bearer ${jwt.sign({ sub: 'test-' + role.toLowerCase(), email: `${role.toLowerCase()}@test.local`, role, tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' })}`;
 }
+
+// P1 Task 14. The compliance doors take a tenant id from the caller's claim, so
+// a claim that names no tenant is the interesting case: the answer must be "I
+// cannot say which tenant this is", not "here is the default tenant's data".
+// `test-analyst` is a catalogued principal (tests/setup-test-identities.ts), and
+// `tenantId` is not part of the revocation tuple, so re-pointing its claim is
+// legitimate and needs no new User row.
+const GHOST_CLAIM = 't_report_ghost_no_such_tenant';
+const ghostBearer = () => `Bearer ${testToken({ sub: 'test-analyst', role: 'Analyst', tenantId: GHOST_CLAIM })}`;
 
 describe("Task 8 — report real MTTR/trends/compliance (F11 §22)", () => {
   it("summary MTTR is mean of verified findings, not hardcoded 18", async () => {
@@ -144,4 +155,41 @@ describe("Task 8 — report real MTTR/trends/compliance (F11 §22)", () => {
     // taux validation post
     expect(body.remediation).toHaveProperty('validationRate');
   });
+});
+
+describe('P1 Task 14 — the compliance doors fail closed on an unidentified tenant', () => {
+  it('GET /compliance, /compliance/pdf and POST /compliance/persist all answer 503', async () => {
+    expect(await isDbAvailable(), 'test.db required').toBe(true);
+    const before = await prisma.complianceReport.count();
+    const read = await request(app).get('/api/v1/reports/compliance').set('Authorization', ghostBearer());
+    const pdf = await request(app).get('/api/v1/reports/compliance/pdf').set('Authorization', ghostBearer());
+    const persist = await request(app).post('/api/v1/reports/compliance/persist').set('Authorization', ghostBearer()).send({ period: '30d' });
+    for (const [name, r] of [['compliance', read], ['pdf', pdf], ['persist', persist]] as const) {
+      expect(r.status, `${name} -> ${r.status} ${JSON.stringify(r.body).slice(0, 160)}`).toBe(503);
+      expect(r.body?.code, name).toBe('TENANT_SCOPE_UNRESOLVED');
+    }
+    // A snapshot for a tenant nobody can name would have landed on whichever
+    // tenant happened to be called 'default'.
+    expect(await prisma.complianceReport.count()).toBe(before);
+  }, 60000);
+
+  it('the synthesized live compliance row names the tenant it was computed for', async () => {
+    expect(await isDbAvailable(), 'test.db required').toBe(true);
+    // A real tenant with no persisted history, so the route synthesizes its
+    // live row. Pre-fix that row carried no tenantId at all, so it rendered in
+    // this tenant's history table as though it were their own compliance data.
+    const tenantId = `t_report_live_${Date.now().toString(36)}`;
+    await prisma.tenant.create({ data: { id: tenantId, name: tenantId } as any });
+    try {
+      const r = await request(app).get('/api/v1/reports/compliance')
+        .set('Authorization', `Bearer ${testToken({ sub: 'test-analyst', role: 'Analyst', tenantId })}`);
+      expect(r.status).toBe(200);
+      expect(Array.isArray(r.body.reports)).toBe(true);
+      expect(r.body.reports.length).toBeGreaterThan(0);
+      for (const row of r.body.reports) expect(row.tenantId).toBe(tenantId);
+    } finally {
+      await prisma.complianceReport.deleteMany({ where: { tenantId } }).catch(() => {});
+      await prisma.tenant.deleteMany({ where: { id: tenantId } }).catch(() => {});
+    }
+  }, 60000);
 });

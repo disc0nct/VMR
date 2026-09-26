@@ -171,3 +171,33 @@ describe('evidence path-traversal guard (Fix 2)', () => {
     } as any)).rejects.toThrow();
   });
 });
+
+/**
+ * P1 Task 14 — the bundle path validates the device id ITSELF.
+ *
+ * The route already ran `safeEvidenceSegment` before calling in, which is why
+ * the selection bug that survived was subtler than traversal: it compared
+ * `files.filter((f) => f.includes(deviceId))` against the ABSOLUTE path. This
+ * is the second, independent layer — `getEvidenceBundle` now resolves the
+ * device directory from the SAME allow-list the read/write paths share, so a
+ * caller that reached the helper through a future route without that check
+ * still cannot aim it outside the evidence root.
+ *
+ * (The exact-selection / prefix / symlink / truncation behaviour is exercised
+ * end-to-end in tenant-report.test.ts, which parses the archive.)
+ */
+describe('evidence bundle validates its own device segment (P1 Task 14)', () => {
+  it('refuses a deviceId the segment allow-list rejects, instead of walking anyway', async () => {
+    const { getEvidenceBundle } = await import('./evidence.js');
+    for (const bad of ['../..', 'a/b', 'a\\b', '', 'CVE-2024; rm -rf /']) {
+      await expect(getEvidenceBundle(bad), `deviceId ${JSON.stringify(bad)}`).rejects.toThrow();
+    }
+  });
+
+  it('exposes its caps so a caller can tell a capped bundle from a complete one', async () => {
+    const { EVIDENCE_BUNDLE_CAPS } = await import('./evidence.js');
+    expect(EVIDENCE_BUNDLE_CAPS.maxFiles).toBeGreaterThan(0);
+    expect(EVIDENCE_BUNDLE_CAPS.maxFileBytes).toBeGreaterThan(0);
+    expect(EVIDENCE_BUNDLE_CAPS.maxTotalBytes).toBeGreaterThanOrEqual(EVIDENCE_BUNDLE_CAPS.maxFileBytes);
+  });
+});

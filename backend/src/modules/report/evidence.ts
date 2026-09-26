@@ -398,36 +398,173 @@ export async function getEvidenceDiff(deviceId: string, findingId: string): Prom
   }
 }
 
-export async function getEvidenceBundle(deviceId?: string): Promise<Buffer> {
+// ── Evidence bundle (P1 Task 14) ────────────────────────────────────────────
+/**
+ * Hard caps on ONE bundle.
+ *
+ * The evidence tree is grown by remote agents — an agent uploads pre/post JSON
+ * for every remediation it runs — so its size is not under the operator's
+ * control. The old implementation collected every file under the root, filtered
+ * by substring, `slice(0, 500)`-ed the result and concatenated the whole
+ * archive into one in-process Buffer with no byte cap at all: an unbounded
+ * memory sink, and a SILENT drop (a bundle holding half a device's evidence was
+ * byte-for-byte indistinguishable from a complete one, including to the
+ * SHA-256 header the console shows inline as its integrity proof).
+ *
+ * The 500-file count cap is kept; the byte caps are new; and reaching either is
+ * now reported to the caller instead of being invisible.
+ */
+export const EVIDENCE_BUNDLE_CAPS = {
+  maxFiles: 500,
+  maxTotalBytes: 64 * 1024 * 1024,
+  maxFileBytes: 8 * 1024 * 1024,
+} as const;
+
+/** Which cap stopped the archive. Never reported as anything else. */
+export type EvidenceBundleTruncation = 'file-count' | 'total-bytes' | 'file-bytes';
+
+export interface EvidenceBundle {
+  zip: Buffer;
+  /** Files actually written into the archive. */
+  included: number;
+  /** Files the exact selection matched, BEFORE the caps were applied. */
+  matched: number;
+  /** Uncompressed source bytes written. */
+  bytes: number;
+  truncated: boolean;
+  truncationReason: EvidenceBundleTruncation | null;
+  /** Entries refused because they were symlinks or not regular files. */
+  refused: { links: number; irregular: number };
+}
+
+/** Depth guard for the tree walk: `<root>/<device>/<finding>/<file>` is 3. */
+const EVIDENCE_WALK_MAX_DEPTH = 8;
+
+/**
+ * P1 Task 14: is `absolute` a regular file inside the evidence subtree of
+ * `deviceId`?
+ *
+ * The test is an EXACT comparison of the FIRST normalized path segment below
+ * EVIDENCE_ROOT, on the path RELATIVE to that root. The old filter was
+ * `files.filter((f) => f.includes(deviceId))` — a substring test against the
+ * whole ABSOLUTE path, which matched three unrelated things at once:
+ *
+ *   1. a device whose id merely STARTS with this one (`dev_1` matched
+ *      `dev_10/…` and `dev_1x/…`, so one device's download carried two other
+ *      devices' before/after proof),
+ *   2. any path that merely CONTAINS the id anywhere, and
+ *   3. — worst — EVERY file, whenever EVIDENCE_ROOT itself happened to contain
+ *      the id as a substring, because the match was against the absolute path
+ *      rather than the segment. The device filter then silently degraded to
+ *      "no filter at all".
+ *
+ * The route has already proved the caller owns `deviceId`; this is the second,
+ * independent half — the directory that is actually read is the one the
+ * validated id names, not one that looks like it.
+ */
+function ownedEvidenceFile(root: string, deviceId: string, absolute: string): boolean {
+  const rel = path.relative(root, absolute);
+  // No relative path, or one that climbs out of the root, is not ours.
+  if (!rel || path.isAbsolute(rel) || rel === '..' || rel.startsWith(`..${path.sep}`) || rel.startsWith('../')) return false;
+  const segments = rel.split(/[\\/]+/).filter((s) => s !== '');
+  // `<root>/<device>/<file>` at minimum: a file must sit BELOW the device dir.
+  if (segments.length < 2) return false;
+  if (segments.some((s) => s === '.' || s === '..')) return false;
+  // EXACT. Not a prefix, not a substring, case-sensitively equal.
+  if (segments[0] !== deviceId) return false;
+  // Belt and braces: the resolved path must still be inside the device dir.
+  return path.resolve(absolute).startsWith(path.join(root, deviceId) + path.sep);
+}
+
+const NO_EVIDENCE_README = 'No evidence records yet — run a remediation to generate before/after proof.';
+
+export async function getEvidenceBundle(deviceId?: string): Promise<EvidenceBundle> {
   // Real ZIP via archiver (was concatenated-text stub)
   const archiverMod: any = await import('archiver');
   const archiver = archiverMod.default ?? archiverMod;
-  const files: string[] = [];
-  async function walk(dir: string) {
+  const root = path.resolve(EVIDENCE_ROOT);
+  // Reuse the ONE id allow-list the read/write paths already share, so the
+  // bundle cannot be pointed at a segment the rest of the module rejects.
+  // `undefined` (no filter at all, the SuperAdmin platform bundle) is the ONLY
+  // way to skip selection: an empty string is a rejected id, not a request for
+  // everything.
+  const wanted = deviceId === undefined ? null : safeEvidenceSegment(deviceId);
+  const selected: { absolute: string; name: string; size: number }[] = [];
+  const refused = { links: 0, irregular: 0 };
+  let matched = 0;
+  let bytes = 0;
+  let truncated = false;
+  let truncationReason: EvidenceBundleTruncation | null = null;
+
+  const note = (reason: EvidenceBundleTruncation) => {
+    truncated = true;
+    if (!truncationReason) truncationReason = reason;
+  };
+
+  async function walk(dir: string, depth: number): Promise<void> {
+    if (depth > EVIDENCE_WALK_MAX_DEPTH) return;
     const entries = await fs.promises.readdir(dir, { withFileTypes: true }).catch(() => []);
-    for (const e of entries as any) {
+    for (const e of entries as any[]) {
       const p = path.join(dir, e.name);
-      if (e.isDirectory()) await walk(p);
-      else files.push(p);
+      // `withFileTypes` reports the dirent type, but a SYMLINK must never be
+      // followed and never be archived: a link planted inside one device's
+      // directory pointing at another device's directory would put that
+      // device's proof into this bundle under a plausible-looking path. lstat
+      // decides, not the dirent and not a resolved target.
+      let stat: fs.Stats;
+      try { stat = await fs.promises.lstat(p); } catch { continue; }
+      if (stat.isSymbolicLink()) { refused.links += 1; continue; }
+      if (stat.isDirectory()) { await walk(p, depth + 1); continue; }
+      // Sockets, FIFOs and device nodes are not evidence; archiving one would
+      // block the walk on a FIFO read forever.
+      if (!stat.isFile()) { refused.irregular += 1; continue; }
+      if (wanted && !ownedEvidenceFile(root, wanted, p)) continue;
+      matched += 1;
+      if (selected.length >= EVIDENCE_BUNDLE_CAPS.maxFiles) { note('file-count'); continue; }
+      if (stat.size > EVIDENCE_BUNDLE_CAPS.maxFileBytes) { note('file-bytes'); continue; }
+      if (bytes + stat.size > EVIDENCE_BUNDLE_CAPS.maxTotalBytes) { note('total-bytes'); continue; }
+      // ZIP paths are POSIX-separated by specification. `path.relative` returns
+      // the platform separator, so on Windows the old code wrote entries named
+      // `dev_1\evidence.json`, which most extractors treat as ONE opaque file
+      // name rather than a directory.
+      const name = path.relative(root, p).split(path.sep).join('/');
+      selected.push({ absolute: p, name, size: stat.size });
+      bytes += stat.size;
     }
   }
-  await fs.promises.mkdir(EVIDENCE_ROOT, { recursive: true });
-  await walk(EVIDENCE_ROOT);
-  const filtered = deviceId ? files.filter((f) => f.includes(deviceId)) : files;
 
-  return new Promise((resolve, reject) => {
+  await fs.promises.mkdir(root, { recursive: true });
+  const rootStat = await fs.promises.lstat(root).catch(() => null);
+  // A symlinked EVIDENCE_ROOT would make every path below it resolve outside
+  // the tree the operator configured; refuse to walk it rather than serve it.
+  if (rootStat && rootStat.isDirectory() && !rootStat.isSymbolicLink()) await walk(root, 0);
+
+  return new Promise<EvidenceBundle>((resolve, reject) => {
     const archive = archiver('zip', { zlib: { level: 9 } });
     const chunks: Buffer[] = [];
+    let settled = false;
+    const finish = (value: EvidenceBundle) => { if (!settled) { settled = true; resolve(value); } };
+    const fail = (err: unknown) => { if (!settled) { settled = true; reject(err); } };
     archive.on('data', (c: Buffer) => chunks.push(c));
-    archive.on('end', () => resolve(Buffer.concat(chunks)));
-    archive.on('error', reject);
-    if (!filtered.length) {
-      archive.append('No evidence records yet — run a remediation to generate before/after proof.', { name: 'README.txt' });
+    archive.on('end', () => finish({ zip: Buffer.concat(chunks), included: selected.length, matched, bytes, truncated, truncationReason, refused }));
+    archive.on('warning', (e: any) => logger.warn({ err: String(e?.message || e).slice(0, 150) }, 'evidence bundle warning'));
+    archive.on('error', fail);
+    if (!selected.length) {
+      // Never a bare "nothing here" when files were actually found and then
+      // dropped: say which cap took them, so an empty bundle is never mistaken
+      // for a device with no evidence.
+      archive.append(
+        truncated
+          ? `No evidence files were included: ${matched} matched this device but the bundle ${truncationReason} cap stopped the archive. Narrow the request or raise EVIDENCE_BUNDLE_CAPS.`
+          : NO_EVIDENCE_README,
+        { name: 'README.txt' },
+      );
     }
-    for (const f of filtered.slice(0, 500)) {
-      archive.file(f, { name: path.relative(EVIDENCE_ROOT, f) });
-    }
-    archive.finalize();
+    for (const f of selected) archive.file(f.absolute, { name: f.name });
+    try {
+      const done = archive.finalize();
+      if (done && typeof done.catch === 'function') done.catch(fail);
+    } catch (e) { fail(e); }
   });
 }
 
