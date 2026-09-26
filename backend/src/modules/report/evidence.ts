@@ -58,6 +58,21 @@ export function isVerifiedDeviceProof(proof: unknown): boolean {
 }
 
 /**
+ * What reading the command store actually told us. P1 Task 5.
+ *
+ * The pre-fix signature returned `{id} | null`, so "the store has no such
+ * attempt" and "the store could not be reached" were the same answer. The
+ * second one is not a verdict about the evidence: it is an admission that the
+ * platform never looked. Reporting it as "this proof names a nonce the store
+ * never issued" states a conclusion nobody reached — and, worse, the row was
+ * written into the evidence tree as if it had been.
+ */
+type AttemptLookup =
+  | { kind: 'recorded'; id: string }
+  | { kind: 'absent' }
+  | { kind: 'unavailable'; reason: string };
+
+/**
  * Resolve the command attempt a proof's nonce names.
  *
  * The store holds only the nonce's DIGEST, so the lookup hashes the claimed
@@ -71,7 +86,7 @@ async function findRecordedAttempt(input: {
   tenantId: string | null;
   action: string;
   nonce: string;
-}): Promise<{ id: string } | null> {
+}): Promise<AttemptLookup> {
   try {
     const prisma: any = (await import('../../lib/prisma.js')).prisma;
     const row = await prisma.commandNonce.findFirst({
@@ -83,16 +98,25 @@ async function findRecordedAttempt(input: {
       },
       select: { id: true, tenantId: true },
     });
-    if (!row) return null;
+    if (!row) return { kind: 'absent' };
     const attemptTenant = row.tenantId === null || row.tenantId === undefined ? null : String(row.tenantId);
-    return attemptTenant === input.tenantId ? row : null;
+    return attemptTenant === input.tenantId ? { kind: 'recorded', id: String(row.id) } : { kind: 'absent' };
   } catch (error) {
-    // No store means no verifiable delivery. A degraded database must not turn
-    // into a way to mark evidence verified.
-    logger.warn({ err: String(error).slice(0, 150) }, 'evidence device-proof: command store unavailable - recording unverified');
-    return null;
+    // No readable store means no verifiable delivery. A degraded database must
+    // not turn into a way to mark evidence verified — and, per P1 Task 5, it
+    // must not turn into a confident statement that the nonce was never issued
+    // either. It is reported as UNAVAILABLE so the caller stores nothing.
+    logger.warn({ err: String(error).slice(0, 150) }, 'evidence device-proof: command store unavailable');
+    return { kind: 'unavailable', reason: 'the command store that issues nonces could not be read, so this proof cannot be checked' };
   }
 }
+
+/** What the store concluded about an evidence row's device proof. */
+type DeviceProofVerdict =
+  | { kind: 'proven'; fingerprint: string }
+  | { kind: 'rejected'; reason: string }
+  /** P1 Task 5: the authority for this check could not be read. Not a verdict. */
+  | { kind: 'unavailable'; reason: string };
 
 /**
  * Does this evidence row have a REAL device proof?
@@ -104,19 +128,20 @@ async function findRecordedAttempt(input: {
  * proof cannot be re-pointed at a different finding by editing the body.
  *
  * Returns the provenance to persist: the fingerprint of the key that signed it,
- * or null with a reason when there is none.
+ * a rejection with its reason, or `unavailable` when the check could not be
+ * performed at all.
  */
-async function deviceProofFor(rec: EvidenceRecord): Promise<{ fingerprint: string } | { reason: string }> {
+async function deviceProofFor(rec: EvidenceRecord): Promise<DeviceProofVerdict> {
   if (!isVerifiedDeviceProof(rec.resultProof)) {
-    return { reason: rec.resultProof === undefined
+    return { kind: 'rejected', reason: rec.resultProof === undefined
       ? 'no device-signed result proof was supplied'
       : 'the supplied signature is not a device-signed result proof' };
   }
-  if (!rec.taskId) return { reason: 'a device proof must be bound to a task, and this evidence row names none' };
+  if (!rec.taskId) return { kind: 'rejected', reason: 'a device proof must be bound to a task, and this evidence row names none' };
   const proof = rec.resultProof as Record<string, any>;
   const deviceId = String(rec.deviceId || '');
   if (String(proof.deviceId || '') !== deviceId) {
-    return { reason: 'the device proof is bound to a different device' };
+    return { kind: 'rejected', reason: 'the device proof is bound to a different device' };
   }
   // The action is taken from the EVIDENCE ROW, never from the proof. Building it
   // from the proof would make the comparison a tautology: any signed action
@@ -124,13 +149,13 @@ async function deviceProofFor(rec: EvidenceRecord): Promise<{ fingerprint: strin
   // verify. A row offering a device proof therefore has to say which action it
   // is claiming evidence for.
   const action = typeof rec.action === 'string' ? rec.action.trim() : '';
-  if (!action) return { reason: 'a device proof must be offered with the action the evidence claims, and this row names none' };
+  if (!action) return { kind: 'rejected', reason: 'a device proof must be offered with the action the evidence claims, and this row names none' };
   if (String(proof.action || '') !== action) {
-    return { reason: 'the device proof is bound to a different action' };
+    return { kind: 'rejected', reason: 'the device proof is bound to a different action' };
   }
   const tenantId = proof.tenantId === null || proof.tenantId === undefined ? null : String(proof.tenantId);
   const nonce = typeof proof.nonce === 'string' ? proof.nonce : '';
-  if (!nonce) return { reason: 'the device proof names no command nonce' };
+  if (!nonce) return { kind: 'rejected', reason: 'the device proof names no command nonce' };
   // The nonce cannot be checked against anything else in the evidence row, so
   // it is resolved where it is authoritative: the command store. A proof over a
   // nonce the store never issued names no real delivery, so the evidence is
@@ -146,14 +171,15 @@ async function deviceProofFor(rec: EvidenceRecord): Promise<{ fingerprint: strin
     action,
     nonce,
   });
-  if (!attempt) return { reason: 'the device proof names a command nonce the store never issued' };
+  if (attempt.kind === 'unavailable') return { kind: 'unavailable', reason: attempt.reason };
+  if (attempt.kind === 'absent') return { kind: 'rejected', reason: 'the device proof names a command nonce the store never issued' };
   const resultKey = await findDeviceResultKey({ deviceId });
-  if (!resultKey?.publicKeyB64) return { reason: 'the device has no enrolled result key' };
+  if (!resultKey?.publicKeyB64) return { kind: 'rejected', reason: 'the device has no enrolled result key' };
   const binding: ResultProofCommandBinding = { taskId: String(rec.taskId), deviceId, tenantId, action, nonce };
   if (!verifyResultProof(rec.resultProof, binding, String(resultKey.publicKeyB64))) {
-    return { reason: 'the device proof does not verify against the enrolled result key' };
+    return { kind: 'rejected', reason: 'the device proof does not verify against the enrolled result key' };
   }
-  return { fingerprint: String(resultKey.fingerprint || '') };
+  return { kind: 'proven', fingerprint: String(resultKey.fingerprint || '') };
 }
 
 // Resolve relative to the compiled module so runtime state always lands in
@@ -225,10 +251,50 @@ function localPath(deviceId: string, findingId: string, which: 'pre' | 'post' | 
   return resolved;
 }
 
-export async function storeEvidence(rec: EvidenceRecord): Promise<{ prePath: string; postPath: string; attestation: string }> {
+/**
+ * P1 Task 5: a stored row, or an explicit "we could not check this" answer.
+ *
+ * Both arms carry the three path fields so an existing caller that reads
+ * `result.prePath` keeps compiling; only the `stored` discriminant says whether
+ * anything was actually written.
+ */
+export type StoreEvidenceResult =
+  | { stored: true; prePath: string; postPath: string; attestation: string }
+  | {
+    stored: false;
+    prePath: null;
+    postPath: null;
+    attestation: null;
+    code: 'EVIDENCE_OWNERSHIP_UNAVAILABLE';
+    reason: string;
+  };
+
+export async function storeEvidence(rec: EvidenceRecord): Promise<StoreEvidenceResult> {
   const prePath = localPath(rec.deviceId, rec.findingId, 'pre');
   const postPath = localPath(rec.deviceId, rec.findingId, 'post');
   const diffPath = localPath(rec.deviceId, rec.findingId, 'diff');
+
+  // Provenance is resolved BEFORE the first write (P1 Task 5). The old order
+  // wrote pre.json/post.json, then discovered the command store was unreadable
+  // and still persisted diff.json with a confident "unverified: names a nonce
+  // the store never issued" — a verdict about a check that never ran, recorded
+  // under the caller's device/finding pair. On `unavailable` this function now
+  // returns without creating, reading or writing a single byte.
+  const preHash = rec.preHash || sha256Json(rec.preJson);
+  const postHash = rec.postHash || sha256Json(rec.postJson);
+  const proof = await deviceProofFor(rec);
+  if (proof.kind === 'unavailable') {
+    logger.warn({ deviceId: rec.deviceId, findingId: rec.findingId }, 'evidence provenance unavailable - nothing written');
+    return {
+      stored: false,
+      prePath: null,
+      postPath: null,
+      attestation: null,
+      code: 'EVIDENCE_OWNERSHIP_UNAVAILABLE',
+      reason: proof.reason,
+    };
+  }
+  const deviceProven = proof.kind === 'proven';
 
   await fs.promises.mkdir(path.dirname(prePath), { recursive: true });
   await fs.promises.writeFile(prePath, JSON.stringify(rec.preJson, null, 2), 'utf8');
@@ -245,14 +311,6 @@ export async function storeEvidence(rec: EvidenceRecord): Promise<{ prePath: str
   // signature over the hash pair. Both halves are gone: the caller string is no
   // longer consulted, and the server no longer signs anything on a caller's
   // behalf. A row with no device proof is recorded unverified, with the reason.
-  //
-  // The signature is resolved BEFORE the flag is evaluated (the round-6 T07
-  // ordering bug: resolver/verify rows carry no proof, and evaluating the flag
-  // first persisted a server-signed resolver row as verified:false).
-  const preHash = rec.preHash || sha256Json(rec.preJson);
-  const postHash = rec.postHash || sha256Json(rec.postJson);
-  const proof = await deviceProofFor(rec);
-  const deviceProven = !('reason' in proof);
   const computedVerified = rec.verified === true && deviceProven;
   // A device signature is recorded as-is (it is the proof). Everything else gets
   // the server's clearly-labelled marker, which no verified predicate accepts.
@@ -273,7 +331,7 @@ export async function storeEvidence(rec: EvidenceRecord): Promise<{ prePath: str
     verifiedReason: deviceProven
       ? 'verified: the device signed this result with its enrolled result key'
       : `unverified: ${(proof as { reason: string }).reason}`,
-    resultKeyFingerprint: deviceProven ? (proof as { fingerprint: string }).fingerprint : null,
+    resultKeyFingerprint: deviceProven ? proof.fingerprint : null,
     // The device's own signature when there is one; otherwise the server's
     // tamper-evident marker over the hash pair.
     attestationSig: sig,
@@ -311,7 +369,7 @@ export async function storeEvidence(rec: EvidenceRecord): Promise<{ prePath: str
       }
       if (!healthy) {
         logger.warn({ endpoint: S3_ENDPOINT }, 'S3 unreachable (cached) — evidence stored locally only');
-        return { prePath, postPath, attestation: diff.attestationSig };
+        return { stored: true, prePath, postPath, attestation: diff.attestationSig };
       }
       const { S3Client, PutObjectCommand }: any = await import('@aws-sdk/client-s3').catch(() => ({ S3Client: null }));
       if (S3Client) {
@@ -327,7 +385,7 @@ export async function storeEvidence(rec: EvidenceRecord): Promise<{ prePath: str
   }
 
   logger.info({ deviceId: rec.deviceId, findingId: rec.findingId, preHash: diff.preHash, postHash: diff.postHash }, 'evidence stored');
-  return { prePath, postPath, attestation: diff.attestationSig };
+  return { stored: true, prePath, postPath, attestation: diff.attestationSig };
 }
 
 export async function getEvidenceDiff(deviceId: string, findingId: string): Promise<any | null> {

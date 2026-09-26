@@ -3,6 +3,7 @@ import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import { app } from '../../main.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
+import { ensureTestUser, testToken } from '../../../tests/jwt-test-helper.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 
@@ -160,6 +161,33 @@ describe('GET /api/v1/lifecycle/summary', () => {
     expect(viewer.status).toBe(403);
     const anon = await request(app).get('/api/v1/lifecycle/summary');
     expect(anon.status).toBe(401);
+  });
+
+  /**
+   * P1 Task 5: the rollup read `requestTenantId(req)` and, on null, built an
+   * EMPTY device predicate — which is the same predicate a caller with an
+   * unidentifiable tenant got, i.e. the whole fleet's lifecycle state, including
+   * the foreign-tenant fixtures seeded above. An unresolvable tenant must be
+   * told so, not quietly widened.
+   */
+  it('an unresolvable tenant claim is refused instead of becoming a fleet-wide rollup', async () => {
+    const sub = `eolsum-ghost-${Math.random().toString(36).slice(2, 8)}`;
+    await ensureTestUser(sub, 'Analyst');
+    const ghost = `eolsum-claim-does-not-exist-${Math.random().toString(36).slice(2, 8)}`;
+    const token = `Bearer ${testToken({ sub, role: 'Analyst', tenantId: ghost })}`;
+    try {
+      for (const path of ['/api/v1/lifecycle/summary', '/api/v1/lifecycle/horizons']) {
+        const res = await request(app).get(path).set('Authorization', token);
+        expect([404, 503], `${path} -> ${res.status} ${JSON.stringify(res.body).slice(0, 200)}`).toContain(res.status);
+        const body = JSON.stringify(res.body);
+        expect(body).not.toContain(FOREIGN_TENANT_NAME);
+        expect(body).not.toContain(FOREIGN_DEVICE_ID);
+        expect(body).not.toContain(FOREIGN_APPROACHING_DEVICE_ID);
+        expect(body).not.toContain(EOL_DEVICE_ID);
+      }
+    } finally {
+      await prisma.user.deleteMany({ where: { id: sub } }).catch(() => {});
+    }
   });
 });
 

@@ -1,30 +1,73 @@
 import { Router } from 'express';
 import crypto from 'node:crypto';
 import { FINDING_SETTLED, FINDING_VERIFIED } from '../../lib/statuses.js';
-import { currentTenantId, deviceInTenant } from '../../lib/tenant.js';
+import { currentTenantId, deviceInTenant, resolveTenantScope, unresolvedScopeResponse, type TenantScope } from '../../lib/tenant.js';
 import { requireRole } from '../../middleware/auth.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { getEvidenceDiff, getEvidenceBundle, storeEvidence, safeEvidenceSegment } from './evidence.js';
 import { generateCompliancePdfStub } from './pdf.js';
 export const reportRouter = Router();
 
-// H4 evidence ownership: a finding's evidence may only be read/written by
-// the tenant that owns the finding's device (fail closed: unknown findings,
-// device/finding mismatches, and foreign devices all read as 404 — never
-// disclose cross-tenant existence). SuperAdmin bypasses (platform view).
-// Memory-fallback mode (DB down) has no tenant store — sibling routes serve
-// fallback data there, so evidence follows the same degraded-open rule.
-async function findingInTenant(findingId: string, deviceId: string, req: any): Promise<any | null> {
-  if (!(await isDbAvailable())) return { id: findingId, deviceId, fallback: true } as any;
+/**
+ * H4 evidence ownership: a finding's evidence may only be read/written by the
+ * tenant that owns the finding's device (fail closed: unknown findings,
+ * device/finding mismatches, and foreign devices all read as 404 — never
+ * disclose cross-tenant existence). SuperAdmin bypasses (platform view).
+ *
+ * P1 Task 5 — the answer is a TYPED result with THREE states, and the third one
+ * used to be missing:
+ *
+ *   ok          - this caller owns (findingId, deviceId)
+ *   not-owned   - the finding exists but is not the caller's (or does not exist)
+ *   unavailable - ownership could NOT BE READ
+ *
+ * `unavailable` previously came back as a FABRICATED owner —
+ * `{ id: findingId, deviceId, fallback: true }`, built entirely from the
+ * caller's own request body. With the database unreachable, "I could not check"
+ * was rendered as "yes, you own it": the write then planted evidence under
+ * another tenant's host and the read served whatever was on disk for that
+ * pair. The platform must never invent an owner, and on this path it must not
+ * touch the evidence tree at all.
+ */
+type EvidenceOwnership =
+  | { status: 'ok'; finding: any }
+  | { status: 'not-owned' }
+  | { status: 'unavailable'; reason: string };
+
+async function findingInTenant(findingId: string, deviceId: string, req: any): Promise<EvidenceOwnership> {
+  if (!(await isDbAvailable())) {
+    return { status: 'unavailable', reason: 'tenant store unavailable: ownership cannot be read' };
+  }
   let finding: any = null;
   try {
     finding = await prisma.finding.findUnique({ where: { id: findingId }, select: { id: true, deviceId: true, tenantId: true } });
-  } catch { return null; }
-  if (!finding) return null;
-  if (String(finding.deviceId) !== String(deviceId)) return null;
-  if ((req as any)?.user?.role === 'SuperAdmin') return finding;
+  } catch {
+    return { status: 'unavailable', reason: 'finding lookup failed: ownership cannot be read' };
+  }
+  if (!finding) return { status: 'not-owned' };
+  if (String(finding.deviceId) !== String(deviceId)) return { status: 'not-owned' };
+  if ((req as any)?.user?.role === 'SuperAdmin') return { status: 'ok', finding };
   const dev = await deviceInTenant(finding.deviceId, req);
-  return dev ? finding : null;
+  if (!dev) {
+    // deviceInTenant answers null both for "not yours" and for "your tenant is
+    // unresolvable"; the typed request scope is what tells the two apart, and
+    // only the first is a 404.
+    const scope = await resolveTenantScope(req);
+    if (scope.kind === 'unresolved') return { status: 'unavailable', reason: scope.reason };
+    return { status: 'not-owned' };
+  }
+  return { status: 'ok', finding };
+}
+
+/** Answer an ownership result: 503 for unreadable, 404 for not-yours. */
+function answerOwnership(ownership: EvidenceOwnership, res: any): boolean {
+  if (ownership.status === 'ok') return true;
+  if (ownership.status === 'unavailable') {
+    res.status(503).json({ error: 'Evidence ownership could not be established', code: 'EVIDENCE_OWNERSHIP_UNAVAILABLE', reason: ownership.reason });
+    return false;
+  }
+  res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
+  return false;
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────
@@ -143,7 +186,23 @@ export function computeOsSeverityMatrix(findings: any[]): OsSeverityRow[] {
 const REPORT_CAP_DEFAULT = 1000;
 const REPORT_CAP_MAX = 5000;
 
-async function computeSummaryData(period: string = '30d', limitRaw?: unknown, tenantId?: string | null) {
+/** The scope the compliance snapshotter runs under: an explicit platform rollup,
+ *  NOT a fallback for "the request's tenant was unknown". */
+const SNAPSHOTTER_SCOPE: TenantScope = { kind: 'platform', tenantId: null, reason: 'compliance snapshotter (no request scope)' };
+
+/**
+ * P1 Task 5: takes the TYPED scope, not a nullable id.
+ *
+ * A `string | null` argument here is the exact defect: `tWhere` was
+ * `tenantId ? { tenantId } : {}`, so `null` silently meant "no predicate" and
+ * every caller that passed an unresolvable request tenant served the platform's
+ * findings, devices, tasks and audit sample. `unresolved` is now a distinct
+ * argument value that produces NO data at all — the route has already answered
+ * 503 by the time this runs, and this is the belt-and-braces leg.
+ */
+async function computeSummaryData(period: string = '30d', limitRaw?: unknown, scope: TenantScope = SNAPSHOTTER_SCOPE) {
+  const tenantId = scope.kind === 'tenant' ? scope.tenantId : null;
+  const scopedOut = scope.kind === 'unresolved';
   const parsedCap = parseInt(String(limitRaw ?? ''), 10);
   const cap = Number.isFinite(parsedCap) ? Math.min(Math.max(parsedCap, 1), REPORT_CAP_MAX) : REPORT_CAP_DEFAULT;
   const days = period === '7d' ? 7 : period === '90d' ? 90 : 30;
@@ -162,12 +221,13 @@ async function computeSummaryData(period: string = '30d', limitRaw?: unknown, te
   let findingsUncapped: number | null = null;
   let devicesUncapped: number | null = null;
   let tasksUncapped: number | null = null;
-  if (dbOk) {
+  if (dbOk && !scopedOut) {
     try {
       // Tenant scoping: every query below is filtered to the caller's tenant.
       // Previously tenantId was accepted but ignored (only policyScoped used
       // it), so tenant-B operators received fleet-wide findings/devices/tasks
-      // and cross-tenant counts. Null tenant = platform rollup (snapshotter).
+      // and cross-tenant counts. `platform` is the only scope with no predicate
+      // — and it is a stated decision, not the residue of a failed lookup.
       const tWhere: any = tenantId ? { tenantId } : {};
       // Audit rows are stamped literal 't_default' by appendAudit (see
       // auditScope in modules/audit/routes.ts): map legacy platform rows into
@@ -212,7 +272,10 @@ async function computeSummaryData(period: string = '30d', limitRaw?: unknown, te
       console.warn('[report/summary] DB query failed', String(e).slice(0,120));
     }
   }
-  if (!dbOk || source === 'empty') {
+  // The memory stores are process-global and carry no tenant attribution, so an
+  // unresolved scope must not reach them either (P1 Task 5): the route already
+  // answered 503, and this leg guarantees the fallback cannot answer instead.
+  if (!scopedOut && (!dbOk || source === 'empty')) {
     // Fallback memory (same cap applies)
     try {
       const vulnMod: any = await import('../vuln/routes.js');
@@ -247,7 +310,7 @@ async function computeSummaryData(period: string = '30d', limitRaw?: unknown, te
   // critical/overdue definitions; memory fallback counts its own store.
   const FLEET_CLOSED: string[] = [...FINDING_SETTLED];
   let fleet: any = null;
-  if (dbOk) {
+  if (dbOk && !scopedOut) {
     try {
       const now = new Date();
       const tWhere: any = tenantId ? { tenantId } : {};
@@ -467,7 +530,7 @@ export async function persistComplianceSnapshot(period: string = '30d') {
     const { isDbAvailable, prisma } = await import('../../lib/prisma.js');
     const dbOk = await isDbAvailable();
     if (!dbOk) return null;
-    const { metrics } = await computeSummaryData(period);
+    const { metrics } = await computeSummaryData(period, undefined, SNAPSHOTTER_SCOPE);
     // Find tenant
     let tenantId = 't_default';
     try {
@@ -507,8 +570,12 @@ if (process.env.NODE_ENV !== 'test') {
 
 reportRouter.get('/summary', async (req, res) => {
   const period = (req.query.period as string) || '30d';
+  // P1 Task 5: typed scope, resolved before the aggregate. A caller whose
+  // tenant cannot be identified used to receive the platform's KPIs.
+  const scope = await resolveTenantScope(req, { allowPlatform: true });
+  if (scope.kind === 'unresolved') return unresolvedScopeResponse(scope, res);
   try {
-    const { metrics, source } = await computeSummaryData(period, req.query.limit, await currentTenantId(req));
+    const { metrics, source } = await computeSummaryData(period, req.query.limit, scope);
     // Burndown for frontend RiskBurndown
     return res.json({
       riskScore: metrics.riskScore,
@@ -547,11 +614,14 @@ reportRouter.get('/summary', async (req, res) => {
 
 reportRouter.get('/compliance', async (req, res) => {
   const period = (req.query.period as string) || '30d';
+  // P1 Task 5: same typed gate as /summary.
+  const scope = await resolveTenantScope(req, { allowPlatform: true });
+  if (scope.kind === 'unresolved') return unresolvedScopeResponse(scope, res);
   try {
     const { isDbAvailable, prisma } = await import('../../lib/prisma.js');
     const { parseJsonField } = await import('../../lib/db.js');
     const dbOk = await isDbAvailable();
-    const { metrics, source } = await computeSummaryData(period, req.query.limit, await currentTenantId(req));
+    const { metrics, source } = await computeSummaryData(period, req.query.limit, scope);
     let reports: any[] = [];
     let reportsWithHash: any[] = [];
     if (dbOk) {
@@ -614,9 +684,12 @@ reportRouter.get('/compliance', async (req, res) => {
 // every tenant's CVE+hostname+risk rows to any authenticated role (Viewer
 // included, anonymous under VMR_PUBLIC_READ). Now: Operator+ tier only
 // (repo "Operator+" = global WRITE_ROLES), rows filtered to the caller's
-// tenant like computeSummaryData. Memory-fallback mode has no tenant store —
-// degraded-open there by design (same rule as the evidence H4 comment).
+// tenant like computeSummaryData. P1 Task 5: the "degraded-open memory
+// fallback" is gone from this door — a file export is exactly the artifact
+// where an unidentifiable caller used to walk away with the whole platform.
 reportRouter.get('/export/csv', requireRole('SuperAdmin', 'TenantAdmin', 'Analyst', 'Operator'), async (req, res) => {
+  const scope = await resolveTenantScope(req, { allowPlatform: true });
+  if (scope.kind === 'unresolved') return unresolvedScopeResponse(scope, res);
   res.setHeader('Content-Type', 'text/csv');
   res.setHeader('Content-Disposition', 'attachment; filename="findings.csv"');
   // Package uses the canonical derivation (single source of truth) so the
@@ -626,7 +699,7 @@ reportRouter.get('/export/csv', requireRole('SuperAdmin', 'TenantAdmin', 'Analys
   try {
     const { isDbAvailable, prisma } = await import('../../lib/prisma.js');
     if (await isDbAvailable()) {
-      const tenantId = await currentTenantId(req);
+      const tenantId = scope.kind === 'tenant' ? scope.tenantId : null;
       const tWhere: any = tenantId ? { tenantId } : {};
       const findings: any[] = await prisma.finding.findMany({ where: tWhere, include: { vulnerability: true, device: true } });
       const header = 'id,cve,package,risk,status,device,hostname\n';
@@ -646,8 +719,11 @@ reportRouter.get('/export/csv', requireRole('SuperAdmin', 'TenantAdmin', 'Analys
 
 reportRouter.get('/trends', async (req, res) => {
   const period = (req.query.period as string) || '30d';
+  // P1 Task 5: same typed gate as /summary.
+  const scope = await resolveTenantScope(req, { allowPlatform: true });
+  if (scope.kind === 'unresolved') return unresolvedScopeResponse(scope, res);
   try {
-    const { metrics, source } = await computeSummaryData(period, req.query.limit, await currentTenantId(req));
+    const { metrics, source } = await computeSummaryData(period, req.query.limit, scope);
     const burndown = metrics.burndown;
     const weeks = burndown.map(b => b.week);
     const risk = burndown.map(b => b.riskAvg);
@@ -679,10 +755,9 @@ reportRouter.get('/evidence/:deviceId/:findingId/diff', async (req, res) => {
   } catch {
     return res.status(400).json({ error: 'deviceId and findingId must match [A-Za-z0-9._-] and contain no ".."' });
   }
-  // H4: cross-tenant evidence reads answer 404 (same rule as the write path).
-  if (!(await findingInTenant(findingId, deviceId, req))) {
-    return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
-  }
+  // H4: cross-tenant evidence reads answer 404 (same rule as the write path);
+  // an unreadable owner answers 503 and serves nothing.
+  if (!answerOwnership(await findingInTenant(findingId, deviceId, req), res)) return;
   const diff = await getEvidenceDiff(deviceId, findingId);
   // 200 + null, not 404: "nothing recorded yet" is a normal state for findings
   // that were never remediated, and the console fills with 404 noise otherwise.
@@ -743,10 +818,9 @@ reportRouter.post('/evidence', async (req, res) => {
   }
   // H4: verify the finding belongs to a device in the caller's tenant
   // BEFORE writing (a forged deviceId/findingId pair must not plant
-  // evidence under another tenant's host).
-  if (!(await findingInTenant(findingId, deviceId, req))) {
-    return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
-  }
+  // evidence under another tenant's host), and never write at all when that
+  // ownership cannot be established (P1 Task 5).
+  if (!answerOwnership(await findingInTenant(findingId, deviceId, req), res)) return;
   // `verified` is deliberately NOT taken from the request body. A caller cannot
   // assert its own verification; only a device-signed result proof (checked in
   // storeEvidence) can produce a verified row, and only if the caller marked the
@@ -756,10 +830,26 @@ reportRouter.post('/evidence', async (req, res) => {
     preHash: preHash || 'sha256:pre', postHash: postHash || 'sha256:post',
     attestationSig, resultProof, createdAt: new Date().toISOString(),
   });
+  // P1 Task 5: `storeEvidence` answers an explicit unavailable result when the
+  // command store — the authority on who issued the nonce the proof names —
+  // cannot be read. It has written NOTHING at that point, and a 201 would claim
+  // otherwise.
+  if ((result as any).stored !== true) {
+    return res.status(503).json({
+      error: 'Evidence provenance could not be established',
+      code: (result as any).code,
+      reason: (result as any).reason,
+    });
+  }
   res.status(201).json({ evidence: result });
 });
 
 reportRouter.get('/evidence/bundle.zip', async (req, res, next) => {
+  // P1 Task 5: typed scope first. `deviceInTenant` already answers 404 for an
+  // unresolvable tenant, but the no-deviceId branch reaches the whole evidence
+  // tree, so the gate has to be explicit about which callers may ever get there.
+  const scope = await resolveTenantScope(req, { allowPlatform: true });
+  if (scope.kind === 'unresolved') return unresolvedScopeResponse(scope, res);
   try {
     const deviceId = req.query.deviceId as string | undefined;
     // H4: unscoped bundles dump every tenant's evidence — non-SuperAdmin
@@ -803,11 +893,15 @@ reportRouter.post('/compliance/persist', async (req, res) => {
 // table, remediation pipeline, burndown, audit sample, attestation.
 reportRouter.get('/compliance/pdf', async (req, res) => {
   const period = (req.query.period as string) || '30d';
+  // P1 Task 5: same typed gate — the PDF carries the KEV table, hostnames and
+  // an audit sample, so it is the richest export in the module.
+  const scope = await resolveTenantScope(req, { allowPlatform: true });
+  if (scope.kind === 'unresolved') return unresolvedScopeResponse(scope, res);
   try {
     const { isDbAvailable, prisma } = await import('../../lib/prisma.js');
     const { parseJsonField } = await import('../../lib/db.js');
     const dbOk = await isDbAvailable();
-    const { metrics, source, findings: allFindings } = await computeSummaryData(period, req.query.limit, await currentTenantId(req));
+    const { metrics, source, findings: allFindings } = await computeSummaryData(period, req.query.limit, scope);
     const findings: any[] = (allFindings as any[]) || [];
 
     // severity bands + status counts + KEV rows come from the same findings

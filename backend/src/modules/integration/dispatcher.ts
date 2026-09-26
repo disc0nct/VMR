@@ -8,11 +8,27 @@ import {
 
 const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
 
-// In-memory webhook store mirror (shared with routes). tenantId is stamped
-// at registration (S1 fix): a tenant-owned webhook fires ONLY for that
-// tenant's events; webhooks without tenantId are global (seeded demo stubs +
-// SuperAdmin-registered) and match everything (backward compatible).
-export interface Webhook { id: string; url: string; event: string; enabled: boolean; secret?: string; tenantId?: string; }
+// In-memory webhook store mirror (shared with routes). Ownership is a STATED
+// claim, never an absence:
+//
+//   tenantId  - fires ONLY for that tenant's events
+//   global     - explicitly platform-wide (seeded demo stubs, or a SuperAdmin
+//                that asked for it with `global: true`). Reserved for rows that
+//                DECLARED it.
+//
+// P1 Task 5: the pre-fix matcher read `!w.tenantId` as global, so any
+// registration path that failed to stamp ownership silently produced a
+// platform-wide matcher that received every tenant's findings. A row with
+// neither `tenantId` nor `global` is now INVALID and matches nothing.
+export interface Webhook { id: string; url: string; event: string; enabled: boolean; secret?: string; tenantId?: string; global?: boolean; }
+
+/** Does this webhook claim the event's tenant? `false` = never, by design. */
+function webhookOwnsEvent(w: Webhook, eventTenant: string | null): boolean {
+  if (w.global === true) return true;
+  const owner = w.tenantId === undefined || w.tenantId === null ? '' : String(w.tenantId).trim();
+  if (!owner) return false; // absent ownership is invalid, not global
+  return eventTenant !== null && owner === eventTenant;
+}
 
 let dispatchedCount = 0;
 
@@ -165,11 +181,12 @@ export async function dispatch(eventOrOpts: any, data?: any, opts?: any): Promis
   } catch {}
 
   // Matching: event exact, *, or prefix wildcard — PLUS tenancy (S1): a
-  // tenant-owned webhook fires only for its own tenant's events. Global
-  // (unowned) webhooks match everything, preserving seeded-demo behavior.
+  // tenant-owned webhook fires only for its own tenant's events. `global: true`
+  // rows match everything (seeded demo behavior), and a row with NO ownership
+  // at all matches NOTHING (P1 Task 5: absence is not a global grant).
   let matching: Webhook[] = [];
   try {
-    matching = webhooks.filter((w) => w.enabled && (w.event === event || w.event === '*' || (typeof w.event === 'string' && w.event.endsWith('*') && event.startsWith(w.event.replace('*', ''))) || (typeof w.event === 'string' && w.event.includes('*') && event.startsWith(w.event.replace('*', '')))) && (!w.tenantId || (eventTenant !== null && String(w.tenantId) === eventTenant)));
+    matching = webhooks.filter((w) => w.enabled && (w.event === event || w.event === '*' || (typeof w.event === 'string' && w.event.endsWith('*') && event.startsWith(w.event.replace('*', ''))) || (typeof w.event === 'string' && w.event.includes('*') && event.startsWith(w.event.replace('*', '')))) && webhookOwnsEvent(w, eventTenant));
   } catch {
     matching = [];
   }

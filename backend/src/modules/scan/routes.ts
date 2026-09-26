@@ -4,6 +4,7 @@ import { withDb } from '../../lib/db.js';
 import { signCommand } from '../../lib/pki.js';
 import { capArray } from '../../lib/cap.js';
 import { hashPayloadShort } from '../../lib/hash.js';
+import { currentTenantId, resolveTenantScope, unresolvedScopeResponse } from '../../lib/tenant.js';
 export const scanRouter = Router();
 
 // Fallback when DB not available — real data in Prisma
@@ -23,12 +24,13 @@ scanRouter.get('/', async (req, res) => {
   const offsetRaw = parseInt(String(req.query.offset ?? ''), 10);
   const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(limitRaw, 1), MAX_LIMIT) : DEFAULT_LIMIT;
   const offset = Number.isFinite(offsetRaw) ? Math.max(offsetRaw, 0) : 0;
-  // Hoisted so the DB and fallback closures share one tenant resolution.
-  // Unresolvable tenant (null) = fail closed: the DB path matches nothing
-  // and the fallback serves nothing (memory rows predate tenant stamping and
-  // cannot be attributed safely).
-  const { currentTenantId } = await import('../../lib/tenant.js');
-  const tenantId = await currentTenantId(req);
+  // P1 Task 5: typed scope, resolved BEFORE the query. Unresolvable was already
+  // fail-closed here (empty in-page predicate); the gate makes the answer
+  // honest — an empty page reads as "you have no scans", which is a different
+  // claim from "I cannot tell which tenant you are".
+  const scope = await resolveTenantScope(req, { allowPlatform: true });
+  if (scope.kind === 'unresolved') return unresolvedScopeResponse(scope, res);
+  const tenantId = scope.kind === 'tenant' ? scope.tenantId : null;
   const data = await withDb(async () => {
     // Tenant scoping via the scan's device (Scan has no tenantId column):
     // without this any authenticated Viewer could enumerate every tenant's
@@ -85,15 +87,21 @@ scanRouter.post('/trigger', async (req, res) => {
     targets = deviceIds || (deviceId ? [deviceId] : []);
     if (targets.length === 0) return res.status(400).json({ error: 'deviceId or deviceIds required (or confirmAll:true for a fleet-wide scan)', code: 'VALIDATION' });
   }
+  // P1 Task 5: typed scope, refused BEFORE the first device read. The old guard
+  // was `if (!dev || (tid && String(dev.tenantId) !== String(tid)))`, so an
+  // unresolvable `tid` made the ownership term FALSE for every device: a scan
+  // could be triggered on any host on the platform, and the run_scan envelope
+  // was issued with that host's tenant.
+  const scope = await resolveTenantScope(req);
+  if (scope.kind === 'unresolved') return unresolvedScopeResponse(scope, res);
+  const tid = scope.tenantId;
   const data = await withDb(async () => {
     // DB mode only: every target must exist AND belong to the caller's tenant
     // (round-3 TN2), otherwise 404 (fallback memory mode keeps old behavior).
-    const { currentTenantId } = await import('../../lib/tenant.js');
-    const tid = await currentTenantId(req);
     const missing: string[] = [];
     for (const did of targets) {
       const dev: any = await prisma.device.findUnique({ where: { id: did }, select: { id: true, tenantId: true } });
-      if (!dev || (tid && String(dev.tenantId) !== String(tid))) missing.push(did);
+      if (!dev || String(dev.tenantId) !== String(tid)) missing.push(did);
     }
     if (missing.length) return { missing } as any;
     const created: any[] = [];

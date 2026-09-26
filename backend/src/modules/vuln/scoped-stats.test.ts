@@ -4,6 +4,7 @@ import jwt from 'jsonwebtoken';
 import { app } from '../../main.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { findings, vulns } from './routes.js';
+import { ensureTestUser, testToken } from '../../../tests/jwt-test-helper.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 const analyst = () =>
@@ -147,6 +148,36 @@ describe('findings scopedStats (per-device counts alongside global stats)', () =
     expect(res.status).toBe(200);
     expect(res.body.scopedStats).toBeDefined();
     expect(res.body.scopedStats).toEqual(res.body.stats);
+  });
+
+  /**
+   * P1 Task 5: the list built `if (tenantId) where.tenantId = tenantId`, so a
+   * claim that resolved to NO tenant removed the predicate entirely and the
+   * caller got the platform's findings AND its platform-wide stats. An
+   * unidentifiable tenant is a controlled failure, not a licence to aggregate
+   * everything.
+   */
+  it('an unresolvable tenant claim is refused and never becomes a platform-wide stat', async () => {
+    await setup();
+    const sub = `scoped-ghost-${uid()}`;
+    try {
+      await ensureTestUser(sub, 'Analyst');
+      const ghost = `scoped-claim-does-not-exist-${uid()}`;
+      const res = await request(app)
+        .get('/api/v1/findings')
+        .set('Authorization', `Bearer ${testToken({ sub, role: 'Analyst', tenantId: ghost })}`);
+      expect([404, 503], `-> ${res.status} ${JSON.stringify(res.body).slice(0, 200)}`).toContain(res.status);
+      const body = JSON.stringify(res.body);
+      expect(body).not.toContain(DEV);
+      expect(body).not.toContain(OTHER_DEV);
+      // No aggregate at all — a zeroed dashboard is a different lie from a
+      // platform-wide one, but the honest answer here is "I cannot scope you".
+      expect(res.body.stats ?? null).toBeNull();
+      expect(res.body.scopedStats ?? null).toBeNull();
+    } finally {
+      await prisma.user.deleteMany({ where: { id: sub } }).catch(() => {});
+      await teardown();
+    }
   });
 
   afterAll(async () => {

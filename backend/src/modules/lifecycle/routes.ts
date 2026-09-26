@@ -3,7 +3,7 @@ import { authRequired, requireRole } from '../../middleware/auth.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb, parseJsonField } from '../../lib/db.js';
 import { appendAudit } from '../audit/routes.js';
-import { currentTenantId } from '../../lib/tenant.js';
+import { resolveTenantScope, unresolvedScopeResponse, type TenantScope } from '../../lib/tenant.js';
 import { resolveIdentity, evaluateWindowsOs, DETECTOR_ALIAS } from '../../lib/lifecycle-sync.js';
 import { lookupKbsCached } from '../intel/kb-lookup.js';
 import multer from 'multer';
@@ -107,8 +107,12 @@ lifecycleRouter.get(
   authRequired,
   requireRole(...READ_ROLES),
   async (req, res) => {
+    // P1 Task 5: gate the rollup BEFORE the first query — the tenant predicate
+    // below is mandatory unless the scope is an explicit platform view.
+    const allowed = await requireScope(req, res);
+    if (!allowed) return;
+    const { tenantId } = allowed;
     const summary = await withDb(async () => {
-      const tenantId = await requestTenantId(req);
       const deviceWhere: any = {};
       if (tenantId) deviceWhere.tenantId = tenantId;
       const devices: any[] = await prisma.device.findMany({
@@ -184,8 +188,12 @@ lifecycleRouter.get(
     if (!HORIZON_WINDOWS.includes(within)) {
       return res.status(400).json({ error: `within must be one of: ${HORIZON_WINDOWS.join(', ')}` });
     }
+    // P1 Task 5: same typed gate as /summary — the horizon list is a device
+    // roster, so a missing predicate is a roster disclosure.
+    const allowed = await requireScope(req, res);
+    if (!allowed) return;
+    const { tenantId } = allowed;
     const horizons = await withDb(async () => {
-      const tenantId = await requestTenantId(req);
       const deviceWhere: any = { lifecycleState: 'approaching_eol' };
       if (tenantId) deviceWhere.tenantId = tenantId;
       const devices: any[] = await prisma.device.findMany({ where: deviceWhere });
@@ -274,12 +282,25 @@ const MAX_EXCEPTION_DAYS = 180;
 const DAY_MS = 86400000;
 const WRITE_ROLES = ['SuperAdmin', 'TenantAdmin', 'Operator'] as const;
 
-// Tenant scoping uses currentTenantId(req) (JWT claim, default-tenant
-// fallback) — the same helper as the vuln/remediation/posture routes. A
-// previous revision resolved {name:'default'} unconditionally, which served
-// tenant-B operators the default tenant's rollup and 404'd their own devices.
-async function requestTenantId(req: any): Promise<string | null> {
-  return withDb(() => currentTenantId(req), () => null);
+// Tenant scoping uses `resolveTenantScope` (JWT claim, default-tenant fallback,
+// typed fail-closed result) — the same helper as the vuln/remediation/posture
+// routes. A previous revision resolved {name:'default'} unconditionally, which
+// served tenant-B operators the default tenant's rollup and 404'd their own
+// devices; the next one read the nullable id as "no predicate", which served
+// the WHOLE FLEET to a caller whose tenant could not be identified. An
+// unresolvable scope is answered at the route, before any query.
+async function requestScope(req: any): Promise<TenantScope> {
+  return resolveTenantScope(req, { allowPlatform: true });
+}
+
+/** The single controlled answer for an unresolved scope, or the tenant id. */
+async function requireScope(req: any, res: any): Promise<{ tenantId: string | null } | null> {
+  const scope = await requestScope(req);
+  if (scope.kind === 'unresolved') {
+    unresolvedScopeResponse(scope, res);
+    return null;
+  }
+  return { tenantId: scope.kind === 'tenant' ? scope.tenantId : null };
 }
 
 // Prisma unique-violation guard for the concurrent-create race (P2002).
@@ -350,7 +371,14 @@ lifecycleRouter.post(
     }
     if (errors.length) return res.status(400).json({ error: errors.join('; ') });
 
-    const tenantId = (await requestTenantId(req)) || 't_default'; // remediation create pattern (routes.ts:154)
+    // P1 Task 5: the old `(await requestTenantId(req)) || 't_default'` turned an
+    // unidentifiable caller into a DEFAULT-TENANT writer, so an unknown claim
+    // could file an EOL exception against a default-tenant device. Typed gate
+    // first, then the real tenant.
+    const allowed = await requireScope(req, res);
+    if (!allowed) return;
+    const tenantId = allowed.tenantId;
+    if (!tenantId) return res.status(404).json({ error: `Device not found: ${deviceId}` });
 
     const device = await withDb(() => prisma.device.findUnique({ where: { id: deviceId } }), () => null);
     if (!device) return res.status(404).json({ error: `Device not found: ${deviceId}` });
@@ -407,12 +435,16 @@ lifecycleRouter.post(
   requireRole(...WRITE_ROLES),
   async (req, res) => {
     const user = (req as any).user;
+    // P1 Task 5: typed gate before the row read — an approval is a write, and
+    // the `|| 't_default'` fallback turned an unknown claim into a
+    // default-tenant approver (i.e. someone approving risk they cannot see).
+    const allowed = await requireScope(req, res);
+    if (!allowed) return;
     const row = await prisma.eolException.findUnique({ where: { id: req.params.id } });
     if (!row) return res.status(404).json({ error: 'Exception not found' });
     // Tenant scoping: a foreign exception is indistinguishable from a missing one
     // (no existence leak, mirrors sibling single-item 404 behavior).
-    const tenantId = (await requestTenantId(req)) || 't_default';
-    if ((row as any).tenantId !== tenantId) return res.status(404).json({ error: 'Exception not found' });
+    if (!allowed.tenantId || (row as any).tenantId !== allowed.tenantId) return res.status(404).json({ error: 'Exception not found' });
     const now = Date.now();
     if (new Date(row.expiresAt).getTime() <= now) {
       return res.status(409).json({ error: 'exception_expired' });
@@ -448,9 +480,12 @@ lifecycleRouter.get(
   requireRole('SuperAdmin', 'TenantAdmin', 'Operator', 'Analyst'),
   async (req, res) => {
     const deviceId = (req.query.deviceId as string | undefined)?.trim();
-    const tenantId = await requestTenantId(req);
+    // P1 Task 5: typed gate — the old `if (tenantId) where.tenantId = tenantId`
+    // served every tenant's exception roster to an unidentifiable caller.
+    const allowed = await requireScope(req, res);
+    if (!allowed) return;
     const where: any = {};
-    if (tenantId) where.tenantId = tenantId; // vuln/routes.ts:85 pattern
+    if (allowed.tenantId) where.tenantId = allowed.tenantId; // vuln/routes.ts:85 pattern
     if (deviceId) where.deviceId = deviceId;
     const rows = await withDb(
       () =>
@@ -473,9 +508,13 @@ lifecycleRouter.post(
   authRequired,
   requireRole(...WRITE_ROLES),
   async (req, res) => {
-    const tenantId = (await requestTenantId(req)) || 't_default';
+    // P1 Task 5: typed gate, same `|| 't_default'` hole as the other
+    // exception writes — evaluateWindowsOs is a MUTATION on the device row.
+    const allowed = await requireScope(req, res);
+    if (!allowed) return;
+    const tenantId = allowed.tenantId;
     const device = await withDb(() => prisma.device.findUnique({ where: { id: req.params.deviceId } }), () => null);
-    if (!device) return res.status(404).json({ error: `Device not found: ${req.params.deviceId}` });
+    if (!device || !tenantId) return res.status(404).json({ error: `Device not found: ${req.params.deviceId}` });
     if ((device as any).tenantId !== tenantId) return res.status(404).json({ error: `Device not found: ${req.params.deviceId}` }); // no existence leak
     const r = await evaluateWindowsOs(req.params.deviceId);
     res.json(r);
