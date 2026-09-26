@@ -301,6 +301,12 @@ function Invoke-E2EStep([string]$Name, [scriptblock]$Body) {
   $before = $Error.Count
   Write-Host ("-- step {0} of {1}: {2}" -f $State.order.Count, ($Steps.Keys).Count, $Name) -ForegroundColor DarkGray
   try {
+    # `& $Body` gives each step its own scope, which is deliberate: a step that
+    # throws must not leave variables behind for the next one. Cross-step values
+    # therefore travel on $State (script scope), NOT as bare locals - the `csr`
+    # built by the csr step is read back as $State.csr by the enrollment step.
+    # A bare local silently vanished here once and the enroll POST sent a body
+    # with no csr, which the server correctly answered 400.
     & $Body
     $State.steps[$Name] = 'done'
   } catch {
@@ -371,11 +377,20 @@ $Steps['csr'] = {
   $csrJson = @($csrRun.Lines | Where-Object { $t = $_.Trim(); $t.StartsWith('{') -or $t.StartsWith('"') })[0]
   if (-not $csrJson) { throw "CSR generation failed (npx tsx exit $($csrRun.ExitCode)): $(Shorten-Text $csrRun.Text)" }
   $csr = $csrJson | ConvertFrom-Json
+  # Steps run in their own scope, so this must be published on $State for the
+  # enrollment step to read. See the note where steps are invoked.
+  $State.csr = $csr
   T "2 real CSR generated (node-forge, CN=$FixtureHost, $($csr.Length) chars)" ($csr.Length -gt 500)
   Test-InjectionPoint 'csr'
 }
 
 $Steps['enrollment'] = {
+  # $State.csr, not a bare $csr: steps have their own scope. Reading a bare local
+  # here yields an empty string and the enroll POST is rejected 400 with
+  # "enrollToken and csr required" - while the previous step cheerfully reported
+  # a 960-char CSR. That mismatch is the whole reason this reads $State.
+  $csr = $State.csr
+  if (-not $csr) { throw "enrollment needs the CSR from the csr step, but `$State.csr is empty" }
   $tok = (Invoke-RestMethod -Uri "$API/auth/enroll-token" -Method POST -Headers $State.headers -ContentType 'application/json' -Body '{"tenantId":"t_default"}' -TimeoutSec 5).enrollToken
   $payload = @{ enrollToken = $tok; csr = $csr; hostname = $FixtureHost; os = 'Windows'; osVersion = '10.0.19045'; arch = 'x64'; ipAddress = '10.0.1.77' } | ConvertTo-Json
   # Unique per run, and removed both immediately and by the finally.
