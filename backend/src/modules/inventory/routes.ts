@@ -7,7 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { computeRiskScore, computeSlaDue } from '../../lib/risk.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
-import { withDb, withDbWrite, isSqliteUrl } from '../../lib/db.js';
+import { withDb, withDbWrite, withDurableWrite, isSqliteUrl } from '../../lib/db.js';
 import { matchesVuln, buildAliasIndex, candidateVulns, compareVersions, dialectForVendor } from '../../lib/version.js';
 import { epssToExploitScore } from '../intel/epss.js';
 // EPSS -> exploitMaturity (0-10 scale): null/unknown stays undefined so
@@ -893,7 +893,16 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
   // req.params.id / parsed.data from the route closure.
   const req = { params: { id: deviceId } } as any;
   const parsed = { data: body } as any;
-  const result = await withDb(async () => {
+  // P1 Task 8: the ingest pipeline is a mutation, so it goes through the
+  // fail-closed write boundary. It answered 200 `accepted` from the in-memory
+  // device store on a primary outage, so an agent's inventory was silently
+  // dropped while the console showed a successful post - the device then kept a
+  // stale package list and no finding ever appeared. (The whole pipeline is also
+  // too long to be one interactive transaction: it fans out to Trivy ingest,
+  // auto-verify and auto-remediation, which are their own units of work. P1
+  // Task 11/19 own the durable ingest receipt; what is fixed HERE is that a
+  // failed ingest is never reported as a successful one.)
+  const result = await withDbWrite(async () => {
     // One policy-memo per inventory POST: every auto-remediate trigger below
     // shares it (thousands of findings, one policy read per tenant).
     const autoPolicyCache = new Map<string, any | null>();
@@ -1698,6 +1707,8 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
     } catch {}
     return { accepted: true, device: updated, source: 'db' };
   }, async () => {
+    // Demo mode ONLY (no DATABASE_URL). With a configured primary this arm is
+    // unreachable: withDbWrite turns the outage into a 503 the agent retries.
     await ensureFallbackSeeded();
     const dev = devices.find(d => d.id === req.params.id);
     if (!dev) return null;
@@ -1709,7 +1720,7 @@ export async function processInventoryJob(deviceId: string, body: any): Promise<
         else softwareDb.push({ deviceId: dev.id, ...s });
       }
     }
-    return { accepted: true, device: dev, source: 'fallback' };
+    return { accepted: true, device: dev, source: 'memory' };
   });
   return result;
 }
@@ -1871,7 +1882,12 @@ inventoryRouter.post('/:id/posture', asyncHandler(async (req, res) => {
   // from the numeric score; the server value feeds the audit row, the device
   // snapshot, and the audit log.
   const grade = postureGradeFor(data.score);
-  const result = await withDb<{ stored: number; auditId: string | null } | null>(async () => {
+  // P1 Task 8: a posture report is a write, so it uses the fail-closed
+  // boundary. The old memory fallback answered `{ok:true, stored:N,
+  // auditId:null}` — a 200 claiming a stored audit for a report that was kept
+  // only in this process, so a later sweep and a stale-rejection gate both
+  // reasoned about a row the platform does not have.
+  const result = await withDbWrite<{ stored: number; auditId: string | null } | null>(async () => {
     const dev = await prisma.device.findUnique({ where: { id: req.params.id }, select: { id: true } });
     if (!dev) return null;
     const audit = await prisma.postureAudit.create({
@@ -1928,7 +1944,7 @@ inventoryRouter.post('/:id/posture', asyncHandler(async (req, res) => {
     } catch {}
     return { stored: data.findings.length, auditId: audit.id };
   }, async () => {
-    // Memory fallback: snapshot on the in-memory device row.
+    // Demo mode ONLY (no DATABASE_URL).
     await ensureFallbackSeeded();
     const d = devices.find((x: any) => x.id === req.params.id);
     if (!d) return null;
@@ -2264,7 +2280,12 @@ inventoryRouter.post('/:id/heartbeat', asyncHandler(async (req, res) => {
   const onClose = () => { closed = true; markOfflineNow(req.params.id); };
   req.on('close', onClose);
     try {
-      const result = await withDb(async () => {
+      // P1 Task 8: a heartbeat is a write (lastSeen, posture facts, disk, agent
+      // version) so it uses the fail-closed boundary. The memory arm answered
+      // 200 with a `commands: []` collected from the in-memory store, so a
+      // database outage read as "this host has nothing to do" rather than "this
+      // platform cannot tell you what to do".
+      const result = await withDbWrite(async () => {
       const dev: any = await prisma.device.findUnique({ where: { id: req.params.id }, include: { agent: true } });
       if (!dev) return null;
       // P2: liveness only for KNOWN devices (registry is capped + swept, and
@@ -2372,6 +2393,7 @@ inventoryRouter.post('/:id/heartbeat', asyncHandler(async (req, res) => {
     }
     return { status: 'ok', commands, serverTime: new Date().toISOString(), source: 'db', longPoll: waitMs > 0, serverUrls: lanServerUrls(), serverPublicKey: serverPublicKeyB64() };
   }, async () => {
+    // Demo mode ONLY (no DATABASE_URL).
     await ensureFallbackSeeded();
     const dev = devices.find(d => d.id === req.params.id);
     if (!dev) return null;
@@ -2595,8 +2617,8 @@ inventoryRouter.put('/:id', asyncHandler(async (req, res) => {
   const parsed = updateDeviceSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.issues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; ') });
   if (Object.keys(parsed.data).length === 0) return res.status(400).json({ error: 'no updatable fields provided (hostname, os, osVersion, arch, group, criticality)' });
-  const result = await withDb(async () => {
-    const dev: any = await prisma.device.findUnique({ where: { id: req.params.id } });
+  const result = await withDurableWrite<any>(async (tx: any) => {
+    const dev: any = await tx.device.findUnique({ where: { id: req.params.id } });
     if (!dev) return null;
     {
       const { currentTenantId } = await import('../../lib/tenant.js');
@@ -2604,21 +2626,25 @@ inventoryRouter.put('/:id', asyncHandler(async (req, res) => {
       if (tid && String(dev.tenantId) !== String(tid)) return null; // tenant guard (TN2)
     }
     const before = { hostname: dev.hostname, os: dev.os, osVersion: dev.osVersion, arch: dev.arch, group: dev.group, criticality: dev.criticality };
-    const updated = await prisma.device.update({ where: { id: req.params.id }, data: { ...parsed.data, lastSeen: new Date() } });
-    try {
-      const a: any = await import('../audit/routes.js');
-      await a.appendAudit({ action: 'device.updated', targetType: 'device', targetId: updated.id, beforeJson: before, afterJson: parsed.data });
-    } catch {}
-    return { device: updated, source: 'db' };
+    const updated = await tx.device.update({ where: { id: req.params.id }, data: { ...parsed.data, lastSeen: new Date() } });
+    return { device: updated, source: 'db', before, after: parsed.data };
+  }, (_tx: any, value: any) => {
+    // P1 Task 8: the rename/regroup and its `device.updated` event are one
+    // transaction. A device that exists under a new identity with no record of
+    // who renamed it is the same unbacked claim the POST /devices path was fixed
+    // for in Task 6.
+    if (!value?.device) return null;
+    return { action: 'device.updated', targetType: 'device', targetId: value.device.id, beforeJson: value.before, afterJson: value.after };
   }, async () => {
+    // Demo mode ONLY (no DATABASE_URL).
     await ensureFallbackSeeded();
     const dev = devices.find((d: any) => d.id === req.params.id);
     if (!dev) return null;
     const before = { hostname: dev.hostname, os: dev.os, osVersion: dev.osVersion, arch: dev.arch, group: dev.group, criticality: dev.criticality };
     Object.assign(dev, parsed.data, { lastSeen: new Date().toISOString() });
     await auditDevice('device.updated', dev.id, { before, after: parsed.data });
-    return { device: dev, source: 'fallback' };
-  });
+    return { device: dev, source: 'memory' };
+  }, { op: 'inventory:update-device' });
   if (!result) return res.status(404).json({ error: 'Device not found' });
   res.json(result);
 }));

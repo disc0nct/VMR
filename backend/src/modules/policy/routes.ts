@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
-import { withDb, parseJsonField, isSqliteUrl } from '../../lib/db.js';
+import { withDb, withDbWrite, parseJsonField, isSqliteUrl } from '../../lib/db.js';
 import { authRequired, requireRole } from '../../middleware/auth.js';
 import { currentTenantId } from '../../lib/tenant.js';
 import { defaultTenantId, policiesListed } from '../../lib/policy.js';
@@ -63,7 +63,7 @@ const patchSchema = z.object({
 policyRouter.post('/', asyncHandler(authRequired), requireRole('SuperAdmin', 'TenantAdmin', 'Operator'), asyncHandler(async (req, res) => {
   const parsed = createSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.issues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; '), code: 'VALIDATION' });
-  const data = await withDb(async () => {
+  const data = await withDbWrite(async () => {
     // R6-4: policies are created IN A TENANT. SuperAdmin may target one via
     // body.tenantId (id or name); everyone else is pinned to their own
     // (previously hardcoded to 'default' for all callers).
@@ -87,9 +87,12 @@ policyRouter.post('/', asyncHandler(authRequired), requireRole('SuperAdmin', 'Te
     });
     return { policy: { ...pol, configJson: parseJsonField(pol.configJson), createdAt: pol.createdAt.toISOString(), updatedAt: pol.updatedAt.toISOString() }, source: 'db' };
   }, async () => {
+    // Demo mode ONLY (no DATABASE_URL). A configured primary that throws is a
+    // 503 DB_UNAVAILABLE from withDbWrite: the memory store is not the platform,
+    // and a 201 from it is a policy that exists on nobody's fleet.
     const pol = { id: 'p_' + Math.random().toString(36).slice(2,6), tenantId: 't_default', ...parsed.data, enabled: parsed.data.enabled ?? true, updatedAt: new Date().toISOString() };
     policies.push(pol);
-    return { policy: pol, source: 'fallback' };
+    return { policy: pol, source: 'memory' };
   });
   if ((data as any)?.error) return res.status(404).json(data);
   res.status(201).json(data);
@@ -104,7 +107,7 @@ policyRouter.patch('/:id', asyncHandler(authRequired), requireRole('SuperAdmin',
   if (body.name !== undefined) patch.name = body.name;
   if (body.configJson !== undefined) patch.configJson = body.configJson;
   if (body.enabled !== undefined) patch.enabled = body.enabled;
-  const data = await withDb(async () => {
+  const data = await withDbWrite(async () => {
     const existing: any = await prisma.policy.findUnique({ where: { id: req.params.id } });
     if (!existing) return null;
     // R6-4: tenant guard - non-SuperAdmin may only touch their own tenant's
@@ -122,14 +125,14 @@ policyRouter.patch('/:id', asyncHandler(authRequired), requireRole('SuperAdmin',
     const p = policies.find(x => x.id === req.params.id);
     if (!p) return null;
     Object.assign(p, { ...patch, updatedAt: new Date().toISOString() });
-    return { policy: p, source: 'fallback' };
+    return { policy: p, source: 'memory' };
   });
   if (!data) return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
   res.json(data);
 }));
 
 policyRouter.delete('/:id', asyncHandler(authRequired), requireRole('SuperAdmin', 'TenantAdmin', 'Operator'), asyncHandler(async (req, res) => {
-  const data = await withDb(async () => {
+  const data = await withDbWrite(async () => {
     const existing: any = await prisma.policy.findUnique({ where: { id: req.params.id } });
     if (!existing) return null;
     const isSuper = String((req as any).user?.role || '') === 'SuperAdmin';
@@ -140,7 +143,7 @@ policyRouter.delete('/:id', asyncHandler(authRequired), requireRole('SuperAdmin'
     const before = policies.length;
     policies = policies.filter(x => x.id !== req.params.id);
     if (policies.length === before) return null;
-    return { ok: true, source: 'fallback' };
+    return { ok: true, source: 'memory' };
   });
   if (!data) return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
   res.json(data);
