@@ -9,6 +9,33 @@ on:
 jobs:
   backend:
     runs-on: ubuntu-latest
+    # The provider gate's PostgreSQL half (backend/tests/migration-provider.test.ts)
+    # executes the NATIVE migration history against a real database, so this job
+    # carries one. Without it those three assertions cannot run at all - and
+    # they are built to be loud about that: a missing PostgreSQL here is a
+    # FAILURE, not a skip, because GitHub sets CI on every runner and
+    # tests/migration-fixtures.ts treats CI as "a PostgreSQL was promised". A
+    # green backend job therefore means the PostgreSQL half really ran.
+    #
+    # Port 55432, not 5432: nothing else in this workflow publishes a database,
+    # and a distinct port makes a mistyped URL fail to connect rather than
+    # quietly reach something else.
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          # Same superuser/database shape as docker-compose.yml, so the test
+          # runs against the parity image rather than a different major.
+          POSTGRES_USER: vmr
+          POSTGRES_PASSWORD: vmr_ci_only
+          POSTGRES_DB: vmr
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd "pg_isready -U vmr -d vmr"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v4
       # npm workspaces: install everything from the single TRACKED root lockfile.
@@ -34,6 +61,11 @@ jobs:
       - working-directory: backend
         run: npm run test:provision -- --ci
       - working-directory: backend
+        env:
+          # The server URL the disposable-PostgreSQL fixtures create and drop
+          # their own databases on. This is a THROWAWAY CI service, so the
+          # password is a literal here on purpose.
+          VMR_TEST_POSTGRES_URL: postgresql://vmr:vmr_ci_only@127.0.0.1:55432/vmr
         run: npm run test:sqlite -- --fileParallelism false
         # (DATABASE_URL is pinned to the isolated file:./test.db by backend/vitest.config.js)
 

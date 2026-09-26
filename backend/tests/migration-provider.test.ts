@@ -23,18 +23,36 @@
  *      distinguishable outcomes, and specifically that a REACHABLE PostgreSQL
  *      whose migration FAILS is not reported as blocked.
  *
- * When VMR_MIGRATION_POSTGRES_URL is absent, every PostgreSQL assertion THROWS
- * MIGRATION_BLOCKED. It never skips: a silently skipped assertion is how a
- * whole wave of migrations ended up "green" without one of them ever running.
+ * THE POSTGRESQL DEPENDENCY, AND WHAT HAPPENS WITHOUT ONE. Three assertions
+ * here are meaningless unless a real PostgreSQL executes the native migration
+ * history. They are not allowed to pretend otherwise in either direction:
+ *
+ *   WITH one (VMR_TEST_POSTGRES_URL, which the `backend` CI job sets from its
+ *   own postgres service) they run, and a failure is a failure.
+ *
+ *   WITHOUT one they STAND DOWN - never silently. The stand-down is recorded
+ *   and printed as a block that says THIS IS NOT A PASS, the vitest summary
+ *   reports the test as skipped rather than passed, and in any environment that
+ *   PROMISED a database (CI, or VMR_REQUIRE_POSTGRES=1) it is a FAILURE
+ *   instead. The last describe block in this file is the ratchet: it fails if a
+ *   stand-down stops being visible, if a reachable PostgreSQL is ever claimed to
+ *   be missing, or if a no-PostgreSQL run ever reports the group as passed.
+ *
+ * That ratchet is the point. This campaign has already shipped eleven vacuous
+ * tests, and "it skipped" is the first step towards the twelfth.
  */
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
-import { existsSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { createRequire } from "node:module";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { repairFindingDuplicates, runSqliteMigrations, RepairError, REPAIR_MARKER } from "../scripts/repair-finding-duplicates.js";
 import { runProviderGate, runProviderGateCli } from "../scripts/provider-gate.js";
 import {
   appliedSqliteMigrations,
   applySqliteHistory,
+  BACKEND_DIR,
   databaseUrlFor,
   disconnectAll,
   DEDUP_MIGRATION_NAME,
@@ -52,12 +70,17 @@ import {
   insertVulnerability,
   makeTemporaryRoot,
   MigrationBlockedError,
+  POSTGRES_REQUIRED_ENV,
+  POSTGRES_URL_ENV_VARS,
+  postgresIsMandatory,
+  postgresLimitations,
   postgresAppliedMigrations,
   postgresColumnType,
   postgresHasTable,
   postgresRepairAuditRows,
   preflightMarker,
   preservedEvidenceCount,
+  probePostgresAvailability,
   releaseAllTemporaryRoots,
   releaseTemporaryRoot,
   repairAuditRows,
@@ -65,10 +88,37 @@ import {
   runPrisma,
   seedDuplicateFindings,
   sql,
+  standDownPostgresTest,
   statusOf,
   survivingFindingId,
   taskFindingId,
 } from "./migration-fixtures.js";
+
+/**
+ * The ONLY way a test in this file that needs a real PostgreSQL is declared.
+ *
+ * It PROBES rather than assumes (a URL that parses is not a database), and when
+ * there is no database it records and announces the stand-down and skips - or
+ * throws, where the environment promised one. The body still creates and drops
+ * its own disposable database, because a shared one would let one test's history
+ * decide another test's verdict.
+ *
+ * There is deliberately no third path: a body that reaches
+ * `disposablePostgresUrl` without this wrapper fails loudly when the database is
+ * absent, which is the honest answer for a test whose whole subject is "the
+ * native history really executes".
+ */
+function needsRealPostgres(name: string, body: () => Promise<void>, timeout: number) {
+  it(name, async (ctx) => {
+    const availability = await probePostgresAvailability();
+    if (!availability.available) {
+      standDownPostgresTest(name, availability.reason);
+      ctx.skip();
+      return;
+    }
+    await body();
+  }, timeout);
+}
 
 const temporaryRoots: string[] = [];
 let liveDatabaseUnchanged: (() => Promise<void>) | null = null;
@@ -85,6 +135,17 @@ async function seedScope(dbPath: string, tenantKey: string, cveId: string): Prom
   await insertDevice(dbPath, "t16-d", `t16-${tenantKey}`);
   await insertVulnerability(dbPath, "t16-v", cveId);
 }
+
+/** SQLite's own sidecars. A refusal must not create or remove any of them. */
+const LIVE_SIDECARS = ["-journal", "-wal", "-shm"] as const;
+
+/**
+ * What the live-database test plants at backend/prisma/dev.db when the checkout
+ * has none. Deliberately not a valid SQLite file: a stranded sentinel must be
+ * obvious to a human rather than something the running server would open as an
+ * empty database.
+ */
+const LIVE_SENTINEL = "VMR TEST SENTINEL - not a database. Created by tests/migration-provider.test.ts and removed when it finishes.\n";
 
 const SCOPE_AT = new Date("2026-09-01T00:00:00.000Z").toISOString();
 
@@ -445,18 +506,22 @@ describe("Task 16: the provider gate tells BLOCKED from FAILED", () => {
     expect(report.postgres.applied).toEqual([]);
   }, 300_000);
 
-  it("reports FAIL, not BLOCKED, when a REACHABLE PostgreSQL migration fails", async () => {
-    const url = await disposablePostgresUrl("vmr_t16_gatefail");
-    const dbPath = scratch("gate-pgfail");
-    // A baseline that is not the directory's real baseline: the runner reaches
-    // the database, reads it, and refuses on a checksum. That is a
-    // deterministic failure and must never be reported as "blocked".
-    const report = await runProviderGate({ ...gateArgs(dbPath), postgresUrl: url, baseline: "prisma/postgres-migrations/20260925000000_command_security/migration.sql" });
-    expect(report.status).toBe("fail");
-    expect(report.code).not.toBe("MIGRATION_BLOCKED");
-    expect(report.postgres.blocked).toBe(false);
-    expect(report.postgres.applied).toEqual([]);
-  }, 300_000);
+  needsRealPostgres(
+    "reports FAIL, not BLOCKED, when a REACHABLE PostgreSQL migration fails",
+    async () => {
+      const url = await disposablePostgresUrl("vmr_t16_gatefail");
+      const dbPath = scratch("gate-pgfail");
+      // A baseline that is not the directory's real baseline: the runner reaches
+      // the database, reads it, and refuses on a checksum. That is a
+      // deterministic failure and must never be reported as "blocked".
+      const report = await runProviderGate({ ...gateArgs(dbPath), postgresUrl: url, baseline: "prisma/postgres-migrations/20260925000000_command_security/migration.sql" });
+      expect(report.status).toBe("fail");
+      expect(report.code).not.toBe("MIGRATION_BLOCKED");
+      expect(report.postgres.blocked).toBe(false);
+      expect(report.postgres.applied).toEqual([]);
+    },
+    300_000,
+  );
 
   it("reports FAIL for a broken SQLite half even with no PostgreSQL at all", async () => {
     const dbPath = scratch("gate-sqlitefail");
@@ -477,26 +542,42 @@ describe("Task 16: the provider gate tells BLOCKED from FAILED", () => {
     // test named "refuses to touch the live database" that does not check the
     // file is still there is a test that asserts the opposite of its name.
     const live = join(process.cwd(), "prisma", "dev.db");
-    const hadLive = existsSync(live);
-    const before = hadLive ? fingerprintSync(live) : null;
+    // A clean checkout has no dev.db, and EVERY CI runner is a clean checkout,
+    // so demanding one that is not there made this assertion - the one guarding
+    // a real data-loss bug - fail for a reason that has nothing to do with the
+    // guard. When there is no live database, plant a SENTINEL at the real path
+    // instead, and assert the same two things about it. The sentinel is written
+    // with `wx`, so if an operator's dev.db appears between the check and the
+    // write this throws rather than overwriting a byte of theirs, and it is
+    // removed only when this test is the one that created it.
+    const plantedSentinel = !existsSync(live);
+    if (plantedSentinel) writeFileSync(live, LIVE_SENTINEL, { flag: "wx" });
+    try {
+      expect(existsSync(live), "this test is only meaningful where a live dev.db exists, or where the sentinel it planted").toBe(true);
+      const before = fingerprintSync(live);
+      const sidecarsBefore = LIVE_SIDECARS.map((suffix) => existsSync(live + suffix));
 
-    const report = await runProviderGate({ ...gateArgs(live) });
-    expect(report.status).toBe("fail");
-    expect(report.code).toBe("GATE_REFUSED_LIVE_DATABASE");
+      const report = await runProviderGate({ ...gateArgs(live) });
+      expect(report.status).toBe("fail");
+      expect(report.code).toBe("GATE_REFUSED_LIVE_DATABASE");
 
-    // The refusal must be a refusal, not a report about a deletion.
-    expect(hadLive, "this test is only meaningful where a live dev.db exists").toBe(true);
-    expect(existsSync(live), "the gate DELETED the live database it refused to migrate").toBe(true);
-    expect(fingerprintSync(live), "the live database was MODIFIED").toBe(before);
-    for (const suffix of ["-journal", "-wal", "-shm"]) {
-      // A leftover sidecar would mean the gate opened the live database.
-      void suffix;
+      // The refusal must be a refusal, not a report about a deletion.
+      expect(existsSync(live), "the gate DELETED the live database it refused to migrate").toBe(true);
+      expect(fingerprintSync(live), "the live database was MODIFIED").toBe(before);
+      // A sidecar the gate created (or removed) would mean it opened the
+      // database it refused. An operator's own WAL sidecar is not evidence of
+      // anything, so the comparison is against the state before the run.
+      for (const [index, suffix] of LIVE_SIDECARS.entries()) {
+        expect(existsSync(live + suffix), `the gate ${sidecarsBefore[index] ? "removed" : "created"} the live database's ${suffix} sidecar`).toBe(sidecarsBefore[index]);
+      }
+      // And the report must say so, so an operator can see the refusal was honoured.
+      expect(
+        report.steps.some((s: { name: string; ok: boolean }) => s.name === "refused-live-database-preserved" && s.ok),
+        "the gate did not record that it preserved the refused file"
+      ).toBe(true);
+    } finally {
+      if (plantedSentinel) rmSync(live, { force: true });
     }
-    // And the report must say so, so an operator can see the refusal was honoured.
-    expect(
-      report.steps.some((s: { name: string; ok: boolean }) => s.name === "refused-live-database-preserved" && s.ok),
-      "the gate did not record that it preserved the refused file"
-    ).toBe(true);
   }, 120_000);
 
   it("removes the disposable SQLite file and leaves the SQLite client usable", async () => {
@@ -539,60 +620,207 @@ describe("Task 16: the provider gate tells BLOCKED from FAILED", () => {
 });
 
 describe("Task 16: the native PostgreSQL history is executed, not assumed", () => {
-  it("applies the whole ordered history to a real disposable PostgreSQL and records the repair audit", async () => {
-    // Throws MIGRATION_BLOCKED rather than skipping. That is deliberate: a
-    // silently skipped assertion is how this whole class of risk stayed
-    // invisible for a wave.
-    const url = await disposablePostgresUrl("vmr_t16_real");
-    const dbPath = scratch("pg-real");
-    const report = await runProviderGate({
-      sqliteUrl: `file:${dbPath.replace(/\\/g, "/")}`,
-      sqliteSchema: "prisma/schema.sqlite.prisma",
-      postgresSchema: "prisma/schema.prisma",
-      migrationDir: "prisma/postgres-migrations",
-      baseline: "prisma/postgres-migrations/20260924000000_baseline/migration.sql",
-      postgresUrl: url,
-    });
+  needsRealPostgres(
+    "applies the whole ordered history to a real disposable PostgreSQL and records the repair audit",
+    async () => {
+      const url = await disposablePostgresUrl("vmr_t16_real");
+      const dbPath = scratch("pg-real");
+      const report = await runProviderGate({
+        sqliteUrl: `file:${dbPath.replace(/\\/g, "/")}`,
+        sqliteSchema: "prisma/schema.sqlite.prisma",
+        postgresSchema: "prisma/schema.prisma",
+        migrationDir: "prisma/postgres-migrations",
+        baseline: "prisma/postgres-migrations/20260924000000_baseline/migration.sql",
+        postgresUrl: url,
+      });
 
-    expect(report.status, JSON.stringify(report, null, 2)).toBe("pass");
-    expect(report.postgres.attempted).toBe(true);
-    expect(report.postgres.blocked).toBe(false);
+      expect(report.status, JSON.stringify(report, null, 2)).toBe("pass");
+      expect(report.postgres.attempted).toBe(true);
+      expect(report.postgres.blocked).toBe(false);
 
-    // The native history really ran, in order, and includes this task's twin.
-    const applied = await postgresAppliedMigrations(url);
-    expect(applied[0]).toBe("20260924000000_baseline");
-    expect(applied).toContain("20260925000000_command_security");
-    expect(applied).toContain(REPAIR_MIGRATION_NAME);
-    expect(applied).toEqual([...applied].sort());
+      // The native history really ran, in order, and includes this task's twin.
+      const applied = await postgresAppliedMigrations(url);
+      expect(applied[0]).toBe("20260924000000_baseline");
+      expect(applied).toContain("20260925000000_command_security");
+      expect(applied).toContain(REPAIR_MIGRATION_NAME);
+      expect(applied).toEqual([...applied].sort());
 
-    // The provider-native types are provider-native: JSON on PostgreSQL, and
-    // the repair audit exists in the same shape the SQLite side produced.
-    expect(await postgresHasTable(url, "Finding")).toBe(true);
-    expect(await postgresColumnType(url, "Finding", "evidenceJson")).toBe("jsonb");
-    const audit = await postgresRepairAuditRows(url);
-    expect(audit).toHaveLength(1);
-    expect(audit[0]).toMatchObject({ migration: REPAIR_MIGRATION_NAME, provider: "postgresql", preflight: "absent", duplicateGroups: 0, unresolved: false });
-  }, 600_000);
+      // The provider-native types are provider-native: JSON on PostgreSQL, and
+      // the repair audit exists in the same shape the SQLite side produced.
+      expect(await postgresHasTable(url, "Finding")).toBe(true);
+      expect(await postgresColumnType(url, "Finding", "evidenceJson")).toBe("jsonb");
+      const audit = await postgresRepairAuditRows(url);
+      expect(audit).toHaveLength(1);
+      expect(audit[0]).toMatchObject({ migration: REPAIR_MIGRATION_NAME, provider: "postgresql", preflight: "absent", duplicateGroups: 0, unresolved: false });
+    },
+    600_000,
+  );
 
-  it("is idempotent: a second gate run skips the applied history and changes nothing", async () => {
-    const url = await disposablePostgresUrl("vmr_t16_idem");
-    const args = {
-      sqliteUrl: `file:${scratch("pg-idem").replace(/\\/g, "/")}`,
-      sqliteSchema: "prisma/schema.sqlite.prisma",
-      postgresSchema: "prisma/schema.prisma",
-      migrationDir: "prisma/postgres-migrations",
-      baseline: "prisma/postgres-migrations/20260924000000_baseline/migration.sql",
-      postgresUrl: url,
-    };
-    const first = await runProviderGate(args);
-    expect(first.status).toBe("pass");
-    expect(first.postgres.applied.length).toBeGreaterThan(0);
+  needsRealPostgres(
+    "is idempotent: a second gate run skips the applied history and changes nothing",
+    async () => {
+      const url = await disposablePostgresUrl("vmr_t16_idem");
+      const args = {
+        sqliteUrl: `file:${scratch("pg-idem").replace(/\\/g, "/")}`,
+        sqliteSchema: "prisma/schema.sqlite.prisma",
+        postgresSchema: "prisma/schema.prisma",
+        migrationDir: "prisma/postgres-migrations",
+        baseline: "prisma/postgres-migrations/20260924000000_baseline/migration.sql",
+        postgresUrl: url,
+      };
+      const first = await runProviderGate(args);
+      expect(first.status).toBe("pass");
+      expect(first.postgres.applied.length).toBeGreaterThan(0);
 
-    const second = await runProviderGate(args);
-    expect(second.status).toBe("pass");
-    expect(second.postgres.applied).toEqual([]);
-    expect(second.postgres.skipped.length).toBe(first.postgres.applied.length);
-    // Exactly one audit row: re-running must not pile up records.
-    expect(await postgresRepairAuditRows(url)).toHaveLength(1);
-  }, 600_000);
+      const second = await runProviderGate(args);
+      expect(second.status).toBe("pass");
+      expect(second.postgres.applied).toEqual([]);
+      expect(second.postgres.skipped.length).toBe(first.postgres.applied.length);
+      // Exactly one audit row: re-running must not pile up records.
+      expect(await postgresRepairAuditRows(url)).toHaveLength(1);
+    },
+    600_000,
+  );
+});
+
+/* -------------------------------------------------------------------------- */
+/* The ratchet: a stand-down nobody can see is a silent pass                   */
+/* -------------------------------------------------------------------------- */
+
+/** The three tests whose subject is a native history executed on real PostgreSQL. */
+const REAL_POSTGRES_TESTS = [
+  "reports FAIL, not BLOCKED, when a REACHABLE PostgreSQL migration fails",
+  "applies the whole ordered history to a real disposable PostgreSQL and records the repair audit",
+  "is idempotent: a second gate run skips the applied history and changes nothing",
+] as const;
+
+function vitestCliPath(): string {
+  const require = createRequire(join(BACKEND_DIR, "noop.js"));
+  const pkgPath = require.resolve("vitest/package.json");
+  const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as { bin?: string | Record<string, string> };
+  const binRel = typeof pkg.bin === "string" ? pkg.bin : pkg.bin?.vitest;
+  if (!binRel) throw new Error("ratchet: could not resolve the vitest CLI entry");
+  return join(pkgPath.replace(/package\.json$/, ""), binRel);
+}
+
+/** A -t pattern that selects exactly the three, without hand-copying them. */
+const REAL_POSTGRES_FILTER = REAL_POSTGRES_TESTS.map((name) => name.split(" ").slice(0, 4).join(" ")).join("|");
+
+/**
+ * Run THIS FILE's real-PostgreSQL group again, in a child process, under a
+ * chosen environment, and report what the run actually did.
+ *
+ * A child process is the point: the question is "what does a human reading the
+ * run see", and the only honest way to answer that is to produce a run and read
+ * it. It is the shape this repo already trusts for its other ratchets - the
+ * Pester contract suites assert a process contract, never a source string.
+ */
+function runRealPostgresGroupInChild({ strict }: { strict: boolean }): { status: number | null; output: string } {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const name of POSTGRES_URL_ENV_VARS) delete env[name];
+  delete env.VMR_TEST_MSU_ROOT;
+  // Its own throwaway database, so the child can never rewrite the one this run
+  // is using, and its own strictness decision.
+  const childDatabase = `test-pgci-ratchet-${randomUUID().replace(/-/g, "").slice(0, 8)}.db`;
+  env.VMR_TEST_DB = childDatabase;
+  env.DATABASE_URL = `file:./${childDatabase}`;
+  if (strict) {
+    env[POSTGRES_REQUIRED_ENV] = "1";
+  } else {
+    delete env[POSTGRES_REQUIRED_ENV];
+    delete env.CI;
+  }
+  const result = spawnSync(
+    process.execPath,
+    [vitestCliPath(), "run", "tests/migration-provider.test.ts", "--fileParallelism", "false", "--reporter", "verbose", "-t", REAL_POSTGRES_FILTER],
+    { cwd: BACKEND_DIR, env, encoding: "utf8", timeout: 20 * 60_000, maxBuffer: 64 * 1024 * 1024 },
+  );
+  return { status: result.status, output: `${String(result.stdout ?? "")}\n${String(result.stderr ?? "")}` };
+}
+
+describe("Task 16: a missing PostgreSQL is a recorded limitation, never a silent pass", () => {
+  it("announces every stand-down with the test name, the reason, and the way to run it", async () => {
+    const availability = await probePostgresAvailability();
+    const limitations = postgresLimitations();
+
+    if (availability.available) {
+      // The CI guard, and the one that matters most there: a run that HAD a
+      // reachable PostgreSQL and still stood a gate down is claiming coverage it
+      // did not produce. This is where that claim dies.
+      expect(limitations, `a reachable PostgreSQL (${availability.reason}) must never be reported as unavailable`).toEqual([]);
+      return;
+    }
+
+    // No PostgreSQL: every gate in the group must have stood down - all of them,
+    // each by name, with a reason, and announced in a form that cannot be read as
+    // ordinary output. A partial stand-down is the quiet version of the same lie:
+    // one of the three is reported as neither run nor skipped.
+    expect(
+      limitations.map((limitation) => limitation.test).sort(),
+      "the number of recorded stand-downs does not match the number of tests that need a real PostgreSQL. If you ran a single test with -t, run the file instead - a stand-down is only countable when the group actually ran",
+    ).toEqual([...REAL_POSTGRES_TESTS].sort());
+    for (const limitation of limitations) {
+      expect(limitation.reason.length, `the stand-down of "${limitation.test}" recorded no reason`).toBeGreaterThan(20);
+      expect(limitation.announced).toContain("THE POSTGRESQL HALF DID NOT RUN");
+      expect(limitation.announced).toContain("THIS IS NOT A PASS");
+      expect(limitation.announced).toContain(limitation.test);
+      expect(limitation.announced).toContain(POSTGRES_URL_ENV_VARS[0]);
+    }
+  }, 60_000);
+
+  it("refuses to stand a test down in an environment that PROMISED a PostgreSQL", () => {
+    // This is the guarantee CI rests on, and it is the branch that must not rot:
+    // GitHub Actions sets CI on every runner, so a runner that somehow has no
+    // service fails the job instead of reporting an unverified gate as green.
+    expect(postgresIsMandatory({ CI: "true" })).toBe(true);
+    expect(postgresIsMandatory({ [POSTGRES_REQUIRED_ENV]: "1" })).toBe(true);
+    expect(postgresIsMandatory({})).toBe(false);
+    expect(postgresIsMandatory({ CI: "false", [POSTGRES_REQUIRED_ENV]: "0" })).toBe(false);
+
+    const failure = (() => {
+      try {
+        standDownPostgresTest("ratchet: a promised database", "forced for this assertion", { mandatory: true });
+        return null;
+      } catch (error) {
+        return error;
+      }
+    })();
+    expect(failure, "a mandatory stand-down returned normally, so a missing database would read as a skip").toBeInstanceOf(MigrationBlockedError);
+    const message = String((failure as Error).message);
+    expect(message).toContain("ratchet: a promised database");
+    expect(message).toContain("MANDATORY");
+    // Even the refusal is announced and recorded: a hard failure that says
+    // nothing about which check could not run is half a failure.
+    const recorded = postgresLimitations();
+    expect(recorded[recorded.length - 1]?.test).toBe("ratchet: a promised database");
+    expect(recorded[recorded.length - 1]?.announced).toContain("THIS IS NOT A PASS");
+  });
+
+  it("reports the three gates as skipped with the reason on the console when nothing was promised, and FAILS when a database was promised", async () => {
+    const availability = await probePostgresAvailability();
+    if (availability.available) {
+      // With a real PostgreSQL there is nothing to stand down, and the three
+      // tests above have already executed the native history for real. Re-running
+      // them in a child would double CI's cost to re-prove it.
+      return;
+    }
+
+    // 1. The developer path: no database, no promise. The run exits cleanly,
+    //    the three tests are SKIPPED, and each one is named on the console.
+    const optional = runRealPostgresGroupInChild({ strict: false });
+    expect(optional.status, `the stand-down run did not exit cleanly:\n${optional.output}`).toBe(0);
+    for (const name of REAL_POSTGRES_TESTS) {
+      expect(optional.output, `the run never named the test it stood down: ${name}`).toContain(name);
+    }
+    const announcements = optional.output.split("THE POSTGRESQL HALF DID NOT RUN").length - 1;
+    expect(announcements, "a stand-down was not announced on the console, so the absence was silent").toBe(REAL_POSTGRES_TESTS.length);
+
+    // 2. The CI path: the same absence, but the environment promised a database,
+    //    so the run must FAIL. This is what stops "no service" from ever reading
+    //    as "the gate's PostgreSQL half is fine".
+    const strict = runRealPostgresGroupInChild({ strict: true });
+    expect(strict.status, `a promised-but-missing PostgreSQL did not fail the run:\n${strict.output}`).not.toBe(0);
+    expect(strict.output).toContain("THE POSTGRESQL HALF DID NOT RUN");
+    expect(strict.output).toContain("MANDATORY");
+  }, 25 * 60_000);
 });
