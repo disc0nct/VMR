@@ -9,11 +9,15 @@ import { requireRole } from '../../middleware/auth.js';
 // route instead of a weaker local copy. Re-exported here because the append
 // path below, the report module and the suites all import them from the route.
 import {
-  AUDIT_CHAIN_VERSION, CHAIN_GENESIS, chainPayload, eventMatches,
+  AUDIT_CHAIN_VERSION, CHAIN_GENESIS, CHAIN_VERIFY_BUDGET_MS, CHAIN_VERIFY_MAX_WORK_FACTOR,
+  chainPayload, eventMatches,
   sortedChain, verifyChainReport, verifyChainDetailed, verifyChain, verifyChainWindow,
 } from '../../lib/audit-chain.js';
 import { asyncHandler } from '../../middleware/async-handler.js';
-export { AUDIT_CHAIN_VERSION, verifyChainDetailed, verifyChain } from '../../lib/audit-chain.js';
+export {
+  AUDIT_CHAIN_VERSION, CHAIN_VERIFY_BUDGET_MS, CHAIN_VERIFY_MAX_WORK_FACTOR,
+  verifyChainDetailed, verifyChain,
+} from '../../lib/audit-chain.js';
 export const auditRouter = Router();
 
 // Tenant scope for audit reads. Data reality: appendAudit stamps the LITERAL
@@ -331,7 +335,10 @@ if (process.env.NODE_ENV !== 'production' && chain.length === 0) {
 // Full-chain verification: recomputes the ENTIRE hash chain with verifyChain
 // (not the windowed check). Read-only; same RBAC as the other audit GET
 // routes (any authenticated role via the global GET guard, no extra gate).
-// Returns { chainValid, valid (alias), events, checkedAt }.
+// Returns { chainValid, valid (alias), events, checkedAt } plus the explicit
+// BE-001 budget metadata (verifiedEvents, durationMs, budgetMs, withinBudget,
+// msPerEvent) — a verification that cannot say what it cost cannot be held to
+// a cost, and the pre-fix route had no number at all.
 auditRouter.get('/verify', asyncHandler(async (req, res) => {
   const data = await withDb<any>(async () => {
     // The hash chain is append-only and links across tenants, so validity is
@@ -339,19 +346,54 @@ auditRouter.get('/verify', asyncHandler(async (req, res) => {
     // honestly). Bodies never leave this endpoint — only the verdict plus a
     // tenant-scoped event count, so no foreign content is disclosed.
     const scope = await auditScope(req);
-    const rows: any[] = await prisma.auditEvent.findMany({ orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] });
-    const mapped = rows.map((e: any) => ({
-      ...e,
-      beforeJson: parseJsonField(e.beforeJson),
-      afterJson: parseJsonField(e.afterJson),
-      createdAt: e.createdAt.toISOString ? e.createdAt.toISOString() : String(e.createdAt),
-    }));
-    const chainReport = verifyChainReport(mapped);
-    const scoped = await prisma.auditEvent.count({ where: scope.where }).catch(() => mapped.length);
-    return { chainValid: chainReport.valid, valid: chainReport.valid, legacyTolerated: chainReport.legacyTolerated, events: scoped, checkedAt: new Date().toISOString(), chainVersion: AUDIT_CHAIN_VERSION, chainScope: 'db' };
+    // The scoped count is a cheap indexed COUNT and does not depend on the
+    // rows, so it runs CONCURRENTLY with the ledger read instead of after the
+    // recompute (same pairing the list route below already uses).
+    const [rows, scoped] = await Promise.all([
+      prisma.auditEvent.findMany({ orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] }) as Promise<any[]>,
+      prisma.auditEvent.count({ where: scope.where }).catch(() => -1),
+    ]);
+    // Normalize the rows IN PLACE rather than mapping them into a second array
+    // of spread copies: this is the whole table, so the map used to double the
+    // peak object graph of a 100k-event ledger (measured 348 MB rss at 50k
+    // rows) for data only the verifier reads. `rows` is a fresh result of this
+    // query and is used nowhere else, and the response carries no row bodies,
+    // so nothing observable depends on leaving it untouched.
+    for (const e of rows) {
+      e.beforeJson = parseJsonField(e.beforeJson);
+      e.afterJson = parseJsonField(e.afterJson);
+      if (e.createdAt && typeof e.createdAt.toISOString === 'function') e.createdAt = e.createdAt.toISOString();
+    }
+    const chainReport = verifyChainReport(rows);
+    return {
+      chainValid: chainReport.valid, valid: chainReport.valid, legacyTolerated: chainReport.legacyTolerated,
+      events: scoped < 0 ? rows.length : scoped,
+      verifiedEvents: chainReport.events,
+      checkedAt: new Date().toISOString(),
+      durationMs: chainReport.durationMs,
+      budgetMs: chainReport.budgetMs,
+      withinBudget: chainReport.withinBudget,
+      msPerEvent: chainReport.msPerEvent,
+      chainVersion: AUDIT_CHAIN_VERSION, chainScope: 'db',
+    };
   }, async () => {
-    const chainValid = fallbackDropped > 0 ? null : verifyChain(chain);
-    return { chainValid, valid: chainValid, events: chain.length, checkedAt: new Date().toISOString(), chainVersion: AUDIT_CHAIN_VERSION, chainScope: fallbackDropped > 0 ? 'fallback-truncated' : 'fallback', fallbackDropped };
+    // Truncated fallback: the in-memory chain is not the ledger, so it is not
+    // verified at all (the pre-existing contract) — but the metadata keys stay
+    // present so a caller can read one shape.
+    const truncated = fallbackDropped > 0;
+    const report = truncated ? null : verifyChainReport(chain);
+    const chainValid = truncated ? null : report!.valid;
+    return {
+      chainValid, valid: chainValid, events: chain.length,
+      verifiedEvents: report ? report.events : 0,
+      checkedAt: new Date().toISOString(),
+      durationMs: report ? report.durationMs : 0,
+      budgetMs: CHAIN_VERIFY_BUDGET_MS,
+      withinBudget: report ? report.withinBudget : null,
+      msPerEvent: report ? report.msPerEvent : 0,
+      chainVersion: AUDIT_CHAIN_VERSION, chainScope: truncated ? 'fallback-truncated' : 'fallback',
+      fallbackDropped,
+    };
   });
   res.json(data);
 }));

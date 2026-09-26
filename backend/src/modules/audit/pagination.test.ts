@@ -1,13 +1,50 @@
 import { describe, it, expect } from 'vitest';
+import crypto from 'node:crypto';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import { app } from '../../main.js';
 import { appendAudit } from './routes.js';
+import { chainPayload, CHAIN_GENESIS, verifyChainWindow } from '../../lib/audit-chain.js';
+import { testBearer } from '../../../tests/jwt-test-helper.js';
 
-const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
+// The shared JWT helper, not a per-file default secret (see tests/jwt-test-helper.ts).
+const bearer = (role: string) => testBearer(role);
 
-function bearer(role: string) {
-  return `Bearer ${jwt.sign({ sub: 'test-' + role.toLowerCase(), email: `${role.toLowerCase()}@test.local`, role, tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' })}`;
+/**
+ * Run `fn` with `JSON.stringify` counted, so the windowed chain check can be
+ * asserted on the WORK it does instead of on a wall clock. The window is a
+ * single synchronous call, so nothing else in the process can serialize inside
+ * it.
+ */
+function countSerializations<T>(fn: () => T): { value: T; serializations: number } {
+  const original = JSON.stringify;
+  let serializations = 0;
+  JSON.stringify = function (...args: any[]) {
+    serializations++;
+    return (original as any).apply(JSON, args);
+  } as typeof JSON.stringify;
+  try {
+    const value = fn();
+    return { value, serializations };
+  } finally {
+    JSON.stringify = original;
+  }
+}
+
+/** A real chained ledger page: canonical payload, real sha256, real links. */
+function chainedPage(count: number): any[] {
+  const rows: any[] = [];
+  let prev = CHAIN_GENESIS;
+  for (let i = 0; i < count; i++) {
+    const event = {
+      id: 'a' + String(i).padStart(20, '0'), tenantId: 't_default', actorId: 'u_operator',
+      action: 'scan.completed', targetType: 'device', targetId: 'dev_' + i,
+      beforeJson: null, afterJson: { i }, createdAt: new Date(Date.UTC(2026, 0, 1) + i * 1000).toISOString(), prevHash: prev,
+    };
+    const hashChain = crypto.createHash('sha256').update(chainPayload(event, prev)).digest('hex');
+    rows.push({ ...event, hashChain });
+    prev = hashChain;
+  }
+  return rows;
 }
 
 describe('audit pagination + windowed chain check (audit fix 2b)', () => {
@@ -73,5 +110,37 @@ describe('audit pagination + windowed chain check (audit fix 2b)', () => {
     expect(res.status).toBe(200);
     expect(typeof res.body.chainValid).toBe('boolean');
     expect(res.body.chainScope).toBe('window');
+  });
+
+  it('the windowed check is bounded by the PAGE, not the ledger', async () => {
+    // Pagination is the reason this route is not a full-chain recompute: the
+    // returned window is verified, the rest of the table is not. Asserted on
+    // work performed (payload serializations), because a page of N rows that
+    // costs O(ledger) serializations is exactly the regression that would put
+    // a 100k-event ledger back behind a 5 s timeout — and a wall clock would
+    // not distinguish it from a slow machine.
+    const page = chainedPage(500);
+    const { value: intact, serializations } = countSerializations(() => verifyChainWindow(page));
+    expect(intact).toBe(true);
+    expect(page.length).toBe(500);
+    // One canonical payload per page row. The two pre-v2 tolerance shapes are
+    // not materialized speculatively (they were: three per row).
+    expect(serializations).toBe(page.length);
+    // The verdict is unchanged by that reduction: a page row that was edited
+    // still fails the window.
+    const tampered = page.map((r) => ({ ...r }));
+    tampered[250].afterJson = { i: 999999 };
+    expect(verifyChainWindow(tampered)).toBe(false);
+  });
+
+  it('a page never exceeds the documented limit, whatever the ledger holds', async () => {
+    // The cap is what makes the per-request work bounded at all: without it a
+    // caller could ask for the whole ledger in one response.
+    for (const limit of [1, 5, 100, 500, 9999]) {
+      const res = await request(app).get(`/api/v1/audit?limit=${limit}`).set('Authorization', bearer('Auditor'));
+      expect(res.status).toBe(200);
+      expect(res.body.limit).toBeLessThanOrEqual(500);
+      expect(res.body.events.length).toBeLessThanOrEqual(res.body.limit);
+    }
   });
 });
