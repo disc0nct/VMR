@@ -2,12 +2,13 @@ import { Router } from 'express';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
 import { z } from 'zod';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { verifyTotp, generateMfaSecret, otpauthUrl } from '../../lib/totp.js';
 import { RateLimiterMemory, RateLimiterRedis } from 'rate-limiter-flexible';
 
-import { issueDeviceCert, serverPublicKeyB64, isRevoked } from '../../lib/pki.js';
+import { issueDeviceCert, serverPublicKeyB64, isRevoked, validateDeviceCsr, assertIssuedCertMatchesCsr, type ValidatedDeviceCsr, type IssuedCert } from '../../lib/pki.js';
+import { appendAuditDurable } from '../audit/routes.js';
 import { enrollmentResultKeyChallenge, issueResultKeyChallenge } from '../../lib/result-proof.js';
 import { authRequired, requireRole } from '../../middleware/auth.js';
 import { resolveSessionUser } from '../../lib/session.js';
@@ -303,10 +304,33 @@ authRouter.post('/mfa/disable', async (req, res, next) => {
   if (!p) return;
   try {
     const { password } = req.body;
+    // P1 Task 4 / BE-007: the reply must describe the PERSISTED state. The old
+    // `if (dbOk) await update(...)` followed by an unconditional
+    // `{ ok: true, mfaEnabled: false }` claimed a second factor had been turned
+    // off when nothing had been written at all, and turned a failed write into
+    // an opaque 500. Disabling a second factor is the one MFA answer that must
+    // never be optimistic: a console showing "MFA off" over a row that still has
+    // it on is a false statement about the account's security.
+    //
+    // The availability check comes FIRST so an outage answers 503 rather than
+    // masquerading as a wrong password (401) — the same fail-closed vocabulary
+    // the enrollment path and mfaVerify already use.
+    if (!(await isDbAvailable())) {
+      return res.status(503).json({ error: 'MFA state unavailable — retry shortly', code: 'MFA_STATE_UNAVAILABLE' });
+    }
     const user: any = await findUserReal(p.email);
     if (!user || !(await bcrypt.compare(password || '', user.passwordHash))) return res.status(401).json({ error: 'Password required to disable MFA', code: 'AUTH_REQUIRED' });
-    const dbOk = await isDbAvailable();
-    if (dbOk) await prisma.user.update({ where: { id: p.sub }, data: { mfaEnabled: false, mfaSecret: null } });
+    try {
+      await prisma.user.update({ where: { id: p.sub }, data: { mfaEnabled: false, mfaSecret: null } });
+    } catch (e) {
+      console.warn('[auth] MFA disable did not persist', String(e).slice(0, 160));
+      return res.status(503).json({ error: 'MFA state could not be saved — retry shortly', code: 'MFA_PERSIST_FAILED' });
+    }
+    // Read back what was committed rather than echoing the intent.
+    const stored: any = await prisma.user.findUnique({ where: { id: p.sub }, select: { mfaEnabled: true, mfaSecret: true } });
+    if (!stored || stored.mfaEnabled !== false) {
+      return res.status(503).json({ error: 'MFA state could not be confirmed — retry shortly', code: 'MFA_PERSIST_FAILED' });
+    }
     res.json({ ok: true, mfaEnabled: false });
   } catch (e) { next(e); }
 });
@@ -366,6 +390,292 @@ function invalidOsBuildField(v: any): boolean {
   return v !== undefined && (typeof v !== 'string' || v.length > 128);
 }
 
+// A client may declare the device id it is enrolling as (so the enrollment
+// token can be retried idempotently, and so the CSR subject can be bound to a
+// known identity). When absent the server mints one. Either way the value ends
+// up as a primary key, so it is charset- and length-capped: no whitespace, no
+// path separators, nothing that could rewrite a stored pin's meaning.
+const ENROLL_DEVICE_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+function invalidDeviceIdField(v: any): boolean {
+  return v !== undefined && (typeof v !== 'string' || !ENROLL_DEVICE_ID_RE.test(v));
+}
+
+// --- P1 Task 4 / BE-007: the one-time enrollment claim -----------------------
+//
+// The enrollment token used to be a bearer credential and nothing else: valid
+// for 15 minutes, unlimited uses. `enrollDevice` minted a fresh `dev_xxxxxxx`
+// on every call, so a captured token could enrol an unbounded number of rogue
+// devices, and nothing recorded that the token had been spent. The claim below
+// makes consumption DURABLE and ATOMIC:
+//
+//   * the key is a SHA-256 digest — of the token's `jti`, which is what
+//     /enroll-token mints (`jwtid: randomUUID()`), or of the signed token
+//     itself for a token that carries no jti. The bearer is never persisted, so
+//     a database read cannot be replayed as a credential, and a jti-less token
+//     is single-use too rather than an exemption from the whole control;
+//   * the claim row, the device row, the agent row and the `device.enrolled`
+//     audit event are written in ONE transaction. "The token is spent" and "the
+//     identity exists" therefore cannot disagree, and a partial write (device
+//     without agent, identity without audit) is impossible rather than merely
+//     unlikely;
+//   * the unique index is the concurrency boundary: a replay that races the
+//     winner loses on the insert and is answered 409, never a second device;
+//   * a controlled retry — the SAME token for the SAME device — returns the
+//     committed device, so a response lost in transit does not strand a
+//     device that the platform has already recorded.
+//
+// The token is NEVER persisted, and nothing about the claim is a cache: it is
+// the record of a spent credential.
+const ENROLLMENT_TXN_TIMEOUT_MS = 20000;
+const ENROLLMENT_LOCK_RETRIES = 3;
+const ENROLLMENT_LOCK_BACKOFF_MS = [60, 180];
+
+export type EnrollmentFailurePoint = 'after-claim' | 'after-device' | 'after-agent' | 'after-audit';
+let enrollmentFailurePointForTests: EnrollmentFailurePoint | null = null;
+
+/**
+ * Test-only: make the enrollment transaction fail at a named stage.
+ *
+ * Partial persistence is the failure this whole task is about, and it cannot be
+ * produced from the outside: a transaction either commits or it does not, so the
+ * only way to test the "does not" half is to break it deliberately between two
+ * writes. Refused outside a vitest runtime, exactly like the pki.ts seams.
+ */
+export function __setEnrollmentFailurePointForTests(stage: EnrollmentFailurePoint | null): void {
+  if (process.env.NODE_ENV !== 'test' || process.env.VITEST !== 'true') {
+    throw new Error('__setEnrollmentFailurePointForTests is test-only');
+  }
+  enrollmentFailurePointForTests = stage;
+}
+function maybeFailEnrollmentAt(stage: EnrollmentFailurePoint): void {
+  if (enrollmentFailurePointForTests !== stage) return;
+  throw Object.assign(new Error(`enrollment transaction failed at ${stage}`), { code: 'ENROLLMENT_INJECTED_FAILURE' });
+}
+
+/**
+ * The unique claim key for an enrollment token.
+ *
+ * ONE derivation, used by the writer and asserted by the tests, so the two can
+ * never disagree about what "the same token" means.
+ */
+export function enrollmentClaimKey(token: string, payload?: any): string {
+  const claims = payload ?? jwt.decode(token);
+  const jti = typeof claims?.jti === 'string' && claims.jti.trim() ? claims.jti.trim() : '';
+  // The `jti:`/`token:` prefixes keep the two kinds from ever colliding.
+  return createHash('sha256').update(jti ? `jti:${jti}` : `token:${token}`).digest('hex');
+}
+
+/** The token's own expiry, so the claim set is prunable and never outlives it. */
+function enrollmentClaimExpiry(payload: any): Date {
+  const exp = Number(payload?.exp);
+  if (Number.isFinite(exp) && exp > 0) return new Date(exp * 1000);
+  return new Date(Date.now() + 15 * 60 * 1000);
+}
+
+/** Bounded, non-credential operator reference for a failed enrollment. */
+function enrollmentRetryRef(): string {
+  return createHash('sha256').update(`${randomUUID()}`).digest('hex').slice(0, 12);
+}
+
+function isUniqueViolation(e: any): boolean {
+  const code = String(e?.code ?? '');
+  return code === 'P2002' || /unique constraint|UNIQUE constraint failed/i.test(String(e?.message ?? ''));
+}
+function isLockContention(e: any): boolean {
+  const code = String(e?.code ?? '');
+  return code === 'P2024' || /database is locked|database table is locked|SQLITE_BUSY/i.test(String(e?.message ?? ''));
+}
+function isEnrollmentControlError(e: any): boolean {
+  return e?.status === 409 || e?.status === 400;
+}
+
+/** Retry the whole transaction on SQLite write-lock contention. */
+async function withEnrollmentLockRetry<T>(run: () => Promise<T>): Promise<T> {
+  let lastErr: any;
+  for (let attempt = 0; attempt < ENROLLMENT_LOCK_RETRIES; attempt++) {
+    try {
+      return await run();
+    } catch (e) {
+      lastErr = e;
+      if (isEnrollmentControlError(e) || !isLockContention(e)) throw e;
+      await new Promise((r) => setTimeout(r, ENROLLMENT_LOCK_BACKOFF_MS[Math.min(attempt, ENROLLMENT_LOCK_BACKOFF_MS.length - 1)]));
+    }
+  }
+  throw lastErr;
+}
+
+type EnrollOutcome =
+  | { kind: 'committed'; deviceId: string }
+  | { kind: 'retry'; deviceId: string }
+  | { kind: 'conflict'; reason: string };
+
+/** What does re-presenting an already-consumed token mean? */
+function classifyRepeatClaim(
+  claim: any,
+  requestedDeviceId: string | null,
+): { kind: 'retry'; deviceId: string } | { kind: 'conflict'; reason: string } {
+  const committed = claim?.deviceId ? String(claim.deviceId) : null;
+  if (requestedDeviceId && committed && committed === requestedDeviceId) {
+    return { kind: 'retry', deviceId: committed };
+  }
+  return { kind: 'conflict', reason: 'this enrollment token was already used to enroll a device' };
+}
+
+interface EnrollIdentityFields {
+  tenantId: string;
+  requestedDeviceId: string | null;
+  host: string;
+  os: string;
+  osVersion: string;
+  arch: string;
+  osBuild?: string;
+  ipAddress?: string;
+}
+
+/** Device columns shared by the create and the in-place re-enrollment update. */
+function deviceIdentityData(fields: EnrollIdentityFields, issued: IssuedCert) {
+  return {
+    hostname: fields.host,
+    os: fields.os,
+    osVersion: fields.osVersion,
+    arch: fields.arch,
+    ...(fields.osBuild ? { osBuild: fields.osBuild } : {}),
+    certFingerprint: issued.fingerprintSha256,
+    lastSeen: new Date(),
+  };
+}
+
+/**
+ * The atomic core: claim the token, create the device + agent, stamp the
+ * certificate metadata, append the audit. All of it or none of it.
+ */
+async function commitEnrollment(input: {
+  jtiHash: string;
+  expiresAt: Date;
+  validated: ValidatedDeviceCsr;
+  issued: IssuedCert;
+  fields: EnrollIdentityFields;
+}): Promise<EnrollOutcome> {
+  const { jtiHash, expiresAt, issued, fields } = input;
+  return withEnrollmentLockRetry(() => prisma.$transaction(async (tx: any) => {
+    const existing: any = await tx.enrollmentClaim.findUnique({ where: { jtiHash } });
+    if (existing) return classifyRepeatClaim(existing, fields.requestedDeviceId);
+    await tx.enrollmentClaim.create({
+      data: { jtiHash, tenantId: fields.tenantId, deviceId: fields.requestedDeviceId, expiresAt, consumedAt: new Date() },
+    });
+    maybeFailEnrollmentAt('after-claim');
+
+    let deviceId = fields.requestedDeviceId;
+    if (deviceId) {
+      const row: any = await tx.device.findUnique({ where: { id: deviceId }, select: { tenantId: true } });
+      // A device id is a primary key, and re-using another tenant's id would
+      // silently move a host between tenants (and re-point its cert pin).
+      if (row && String(row.tenantId) !== fields.tenantId) {
+        throw Object.assign(new Error('device id is already enrolled in another tenant'), {
+          status: 409, code: 'ENROLLMENT_DEVICE_TAKEN',
+        });
+      }
+      await tx.device.upsert({
+        where: { id: deviceId },
+        update: deviceIdentityData(fields, issued),
+        create: { id: deviceId, tenantId: fields.tenantId, criticality: 2, group: 'default', ...deviceIdentityData(fields, issued) },
+      });
+    } else {
+      const created: any = await tx.device.create({
+        data: { tenantId: fields.tenantId, criticality: 2, group: 'default', ...deviceIdentityData(fields, issued) },
+      });
+      deviceId = created.id;
+    }
+    maybeFailEnrollmentAt('after-device');
+
+    // Enrollment IS a check-in: the agent just talked to us, so record a
+    // heartbeat now — otherwise the host shows Offline (online derives from
+    // Agent.lastHeartbeat < 5min) until its first heartbeat cycle.
+    await tx.agent.upsert({
+      where: { deviceId },
+      update: { version: '0.1.0', status: 'active', lastHeartbeat: new Date(), certExpiry: issued.expiresAt },
+      create: { deviceId, version: '0.1.0', status: 'active', lastHeartbeat: new Date(), ...(fields.ipAddress ? { ipAddress: fields.ipAddress } : {}), certExpiry: issued.expiresAt },
+    });
+    maybeFailEnrollmentAt('after-agent');
+
+    // The claim names the identity that committed, so a retry is answerable.
+    if (deviceId !== fields.requestedDeviceId) {
+      await tx.enrollmentClaim.update({ where: { jtiHash }, data: { deviceId } });
+    }
+    const committedId = String(deviceId);
+    await appendAuditDurable(tx, {
+      action: 'device.enrolled',
+      targetType: 'device',
+      targetId: committedId,
+      // Convention: no tenantId, so appendAudit stamps literal 't_default' like
+      // every other writer (a real tenant id here would poison auditScope for
+      // default-tenant chain readers). The real device tenant is preserved
+      // afterJson.deviceTenant as forensics, never as scoping.
+      afterJson: {
+        hostname: fields.host, os: fields.os, certSerial: issued.serial,
+        certFingerprint: issued.fingerprintSha256, keyBits: input.validated.keyBits,
+        via: 'enroll', credential: 'token', deviceTenant: fields.tenantId,
+      },
+    });
+    maybeFailEnrollmentAt('after-audit');
+    return { kind: 'committed', deviceId: committedId } as EnrollOutcome;
+  }, { timeout: ENROLLMENT_TXN_TIMEOUT_MS }));
+}
+
+/**
+ * The controlled retry: the token is spent, the device is this one, and the
+ * first response was lost. Rotate the certificate material onto the SAME
+ * identity in one transaction, so the device ends up with a usable cert and the
+ * platform with exactly one enrolled host.
+ */
+async function retryEnrolledIdentity(input: {
+  deviceId: string;
+  validated: ValidatedDeviceCsr;
+  issued: IssuedCert;
+  fields: EnrollIdentityFields;
+}): Promise<EnrollOutcome> {
+  const { deviceId, issued, fields } = input;
+  return withEnrollmentLockRetry(() => prisma.$transaction(async (tx: any) => {
+    const row: any = await tx.device.findUnique({ where: { id: deviceId }, select: { tenantId: true } });
+    if (!row || String(row.tenantId) !== fields.tenantId) {
+      throw Object.assign(new Error('the device this token enrolled no longer exists'), {
+        status: 409, code: 'ENROLLMENT_CLAIM_CONSUMED',
+      });
+    }
+    await tx.device.update({ where: { id: deviceId }, data: deviceIdentityData(fields, issued) });
+    await tx.agent.upsert({
+      where: { deviceId },
+      update: { status: 'active', lastHeartbeat: new Date(), certExpiry: issued.expiresAt },
+      create: { deviceId, version: '0.1.0', status: 'active', lastHeartbeat: new Date(), certExpiry: issued.expiresAt },
+    });
+    await appendAuditDurable(tx, {
+      action: 'device.enrolled',
+      targetType: 'device',
+      targetId: deviceId,
+      afterJson: {
+        hostname: fields.host, os: fields.os, certSerial: issued.serial,
+        certFingerprint: issued.fingerprintSha256, keyBits: input.validated.keyBits,
+        via: 'enroll', credential: 'token', retry: true, deviceTenant: fields.tenantId,
+      },
+    });
+    return { kind: 'retry', deviceId } as EnrollOutcome;
+  }, { timeout: ENROLLMENT_TXN_TIMEOUT_MS }));
+}
+
+/** Resolve the token's tenant. Resolve-only: `t_default` is the platform tenant. */
+async function resolveEnrollmentTenant(tenantIdRaw: string): Promise<string> {
+  const wantName = tenantIdRaw === 't_default' ? 'default' : tenantIdRaw;
+  const tenant = await prisma.tenant.findFirst({ where: { OR: [{ id: tenantIdRaw }, { name: wantName }] } });
+  if (tenant) return tenant.id;
+  if (tenantIdRaw === 't_default') {
+    const dflt = await prisma.tenant.findFirst({ where: { name: 'default' } });
+    if (dflt) return dflt.id;
+  }
+  throw Object.assign(new Error('Unknown tenant: ' + String(tenantIdRaw).slice(0, 64)), {
+    status: 400, code: 'UNKNOWN_TENANT',
+  });
+}
+
 // Shared enrollment core — used by both POST /enroll (mounted at /api/v1/auth/enroll)
 // and POST / (mounted at /api/v1/enroll). Single implementation keeps the CSR
 // validation, tenant resolution, cert issuance and instant-online rules in sync.
@@ -375,91 +685,155 @@ function invalidOsBuildField(v: any): boolean {
 // redeems that challenge against POST /api/v1/agent/result-key once it knows the
 // device id this call mints for it.
 async function enrollDevice(req: any, res: any) {
-  const { enrollToken, csr, hostname, os, osVersion, arch, ipAddress, osBuild } = req.body;
+  const { enrollToken, csr, hostname, os, osVersion, arch, ipAddress, osBuild, deviceId: declaredDeviceId } = req.body;
   if (!enrollToken || !csr) return res.status(400).json({ error: 'enrollToken and csr required' });
   if ([hostname, os, osVersion, arch].some(invalidEnrollField)) return res.status(400).json({ error: 'hostname/os/osVersion/arch must be non-empty strings (max 128 chars)' });
   if (invalidOsBuildField(osBuild)) return res.status(400).json({ error: 'osBuild must be a string (max 128 chars)' });
-  try {
-    const payload: any = jwt.verify(enrollToken, getEnrollSecret(), { algorithms: ['HS256'] });
-    if (payload.scope !== 'enroll') return res.status(401).json({ error: 'Invalid enroll token scope' });
-    const tenantIdRaw = payload.tenantId || 't_default';
-    let tenantId = tenantIdRaw;
-    const dbOk = await isDbAvailable();
-    if (dbOk) {
-      try {
-        // Resolve-only (no auto-create): t_default maps to the platform
-        // `default` tenant; any other tenantId must already exist.
-        const wantName = tenantIdRaw === 't_default' ? 'default' : tenantIdRaw;
-        const tenant = await prisma.tenant.findFirst({ where: { OR: [{ id: tenantIdRaw }, { name: wantName }] } });
-        if (tenant) tenantId = tenant.id;
-        else if (tenantIdRaw === 't_default') {
-          const dflt = await prisma.tenant.findFirst({ where: { name: 'default' } });
-          if (dflt) tenantId = dflt.id;
-          else return res.status(400).json({ error: 'Unknown tenant', code: 'UNKNOWN_TENANT' });
-        } else {
-          return res.status(400).json({ error: 'Unknown tenant: ' + String(tenantIdRaw).slice(0, 64), code: 'UNKNOWN_TENANT' });
-        }
-      } catch (e: any) {
-        if (e?.status === 400 || e?.code === 'UNKNOWN_TENANT') throw e;
-      }
-    }
-    // Real X.509 issuance via on-prem CA (no more stub cert)
-    let deviceId = 'dev_' + Math.random().toString(36).slice(2, 9);
-    let issued: ReturnType<typeof issueDeviceCert> | null = null;
-    try {
-      issued = issueDeviceCert(csr, deviceId);
-    } catch (e: any) {
-      return res.status(e.status || 400).json({ error: 'CSR rejected: ' + e.message });
-    }
-    if (dbOk) {
-      try {
-        const host = hostname || `host-${deviceId.slice(4,8)}`;
-        const device = await prisma.device.create({
-          data: {
-            tenantId,
-            hostname: host,
-            os: os || 'Unknown',
-            osVersion: osVersion || '0.0.0',
-            ...(osBuild ? { osBuild: osBuild as string } : {}),
-            arch: arch || 'x64',
-            criticality: 2,
-            group: 'default',
-            certFingerprint: issued.fingerprintSha256,
-            lastSeen: new Date(),
-          },
-        });
-        deviceId = device.id;
-        // Enrollment IS a check-in: the agent just talked to us, so record a
-        // heartbeat now — otherwise the host shows Offline (online derives
-        // from Agent.lastHeartbeat < 5min) until its first heartbeat cycle.
-        await prisma.agent.create({
-          data: { deviceId, version: '0.1.0', status: 'active', lastHeartbeat: new Date(), ipAddress: ipAddress || req.ip, certExpiry: issued.expiresAt },
-        });
-        // Instant online: seed the real-time liveness registry so the first
-        // UI fetch after the handshake shows Online without waiting for the
-        // sweeper or the first heartbeat.
-        markAlive(deviceId);
-        try {
-          const { appendAudit } = await import('../audit/routes.js');
-          await appendAudit({ action: 'device.enrolled', targetType: 'device', targetId: deviceId, afterJson: { hostname: host, os, certSerial: issued.serial } });
-        } catch {}
-      } catch (e) {
-        console.warn('[enroll] DB device create failed, using stub', String(e).slice(0,120));
-      }
-    }
-    res.json({
-      deviceId, deviceCert: issued.certPem, caChain: issued.caChainPem, certFingerprint: issued.fingerprintSha256,
-      serverPublicKey: serverPublicKeyB64(), tenantId, enrolledAt: new Date().toISOString(),
-      // AG-003: the device mints its own result key and redeems this
-      // short-lived, device+tenant-bound challenge to register the public half
-      // (POST /api/v1/agent/result-key). There is deliberately NO result key -
-      // and no result private key - in this response.
-      resultKeyChallenge: issueResultKeyChallenge({ deviceId, tenantId, secret: getEnrollSecret() }),
-    });
-  } catch (e) {
-    console.warn('[enroll] failed', String(e).slice(0,120));
-    res.status(401).json({ error: 'Invalid or expired enrollToken' });
+  if (invalidDeviceIdField(declaredDeviceId)) return res.status(400).json({ error: 'deviceId must be 1-128 chars of [A-Za-z0-9._:-]' });
+  // A one-time claim needs a database to live in. There is no honest 200
+  // without one: the identity would be a certificate for a host the platform
+  // has never heard of.
+  if (!(await isDbAvailable())) {
+    return res.status(503).json({ error: 'Enrollment requires the database — retry shortly', code: 'ENROLLMENT_DB_UNAVAILABLE', retryRef: enrollmentRetryRef(), retryAfterSeconds: 5 });
   }
+  let payload: any;
+  try {
+    payload = jwt.verify(enrollToken, getEnrollSecret(), { algorithms: ['HS256'] });
+  } catch {
+    return res.status(401).json({ error: 'Invalid or expired enrollToken' });
+  }
+  if (payload.scope !== 'enroll') return res.status(401).json({ error: 'Invalid enroll token scope' });
+
+  let tenantId: string;
+  try {
+    tenantId = await resolveEnrollmentTenant(payload.tenantId || 't_default');
+  } catch (e: any) {
+    if (e?.status === 400) return res.status(400).json({ error: e.message, code: e.code });
+    return res.status(503).json({ error: 'Tenant resolution unavailable — retry shortly', code: 'ENROLLMENT_TENANT_UNAVAILABLE', retryRef: enrollmentRetryRef(), retryAfterSeconds: 5 });
+  }
+
+  // Strict CSR validation BEFORE any issuance: parseable PKCS#10, self-signed,
+  // RSA >= 2048, and a subject bound to the enrolling device id when the request
+  // declared one. The EST validator is the same function (lib/pki.ts), so the
+  // default enrollment path is no longer a laxer standard than the EST one.
+  let validated: ValidatedDeviceCsr;
+  try {
+    validated = validateDeviceCsr(csr, declaredDeviceId);
+  } catch (e: any) {
+    return res.status(e?.status || 400).json({ error: 'CSR rejected: ' + (e?.message || 'invalid'), code: e?.code || 'CSR_REJECTED' });
+  }
+
+  const fields: EnrollIdentityFields = {
+    tenantId,
+    requestedDeviceId: typeof declaredDeviceId === 'string' ? declaredDeviceId : null,
+    host: hostname || `host-${uidish()}`,
+    os: os || 'Unknown',
+    osVersion: osVersion || '0.0.0',
+    arch: arch || 'x64',
+    ...(osBuild ? { osBuild } : {}),
+    ...(ipAddress ? { ipAddress } : {}),
+  };
+  const issued = issueCertificateOrFail(validated, fields.requestedDeviceId, res);
+  if (!issued) return;
+
+  const jtiHash = enrollmentClaimKey(enrollToken, payload);
+  let outcome: EnrollOutcome;
+  try {
+    outcome = await commitEnrollment({ jtiHash, expiresAt: enrollmentClaimExpiry(payload), validated, issued, fields });
+  } catch (e: any) {
+    if (isUniqueViolation(e)) {
+      // Lost the race for the unique claim key. The winner has committed (the
+      // index only releases once it does), so the claim is readable now and the
+      // honest answer is whatever that committed identity implies.
+      const winner: any = await prisma.enrollmentClaim.findUnique({ where: { jtiHash } }).catch(() => null);
+      if (winner) {
+        const raced = classifyRepeatClaim(winner, fields.requestedDeviceId);
+        if (raced.kind === 'retry') {
+          try { outcome = await retryEnrolledIdentity({ deviceId: raced.deviceId, validated, issued, fields }); }
+          catch (inner: any) { return enrollmentFailure(res, inner, jtiHash); }
+        } else {
+          return conflictResponse(res, raced.reason);
+        }
+      } else {
+        return enrollmentFailure(res, e, jtiHash);
+      }
+    } else if (isEnrollmentControlError(e)) {
+      return res.status(e.status).json({ error: e.message, code: e.code });
+    } else {
+      return enrollmentFailure(res, e, jtiHash);
+    }
+  }
+
+  if (outcome.kind === 'conflict') return conflictResponse(res, outcome.reason);
+
+  // Everything above is committed. Only now does the request become a success,
+  // and only now is the platform-side liveness registry told about the host
+  // (instant online without waiting for the first heartbeat cycle).
+  const deviceId = outcome.deviceId;
+  markAlive(deviceId);
+  res.json({
+    deviceId, deviceCert: issued.certPem, caChain: issued.caChainPem, certFingerprint: issued.fingerprintSha256,
+    serverPublicKey: serverPublicKeyB64(), tenantId, enrolledAt: new Date().toISOString(),
+    // AG-003: the device mints its own result key and redeems this
+    // short-lived, device+tenant-bound challenge to register the public half
+    // (POST /api/v1/agent/result-key). There is deliberately NO result key -
+    // and no result private key - in this response.
+    resultKeyChallenge: issueResultKeyChallenge({ deviceId, tenantId, secret: getEnrollSecret() }),
+  });
+}
+
+/** A short random token-shaped id for hosts that declared no device id. */
+function uidish(): string {
+  return Math.random().toString(36).slice(2, 9);
+}
+
+/**
+ * Issue the certificate, or answer and return null.
+ *
+ * The certificate is signed BEFORE the transaction (issuance is a pure CA
+ * operation with no durable side effect), and it is verified to carry the CSR's
+ * public key. The compensation the old code needed — "revoke on failure" — is
+ * unnecessary here precisely because issuance writes nothing: a certificate
+ * nobody receives is inert, and a device whose transaction failed is told so
+ * with a retry reference instead of being handed a cert the platform does not
+ * know about.
+ */
+function issueCertificateOrFail(validated: ValidatedDeviceCsr, deviceId: string | null, res: any): IssuedCert | null {
+  let issued: IssuedCert;
+  try {
+    issued = issueDeviceCert(validated.csrPem, deviceId || 'pending');
+  } catch (e: any) {
+    res.status(e?.status || 400).json({ error: 'CSR rejected: ' + (e?.message || 'issuance failed'), code: e?.code || 'CSR_REJECTED' });
+    return null;
+  }
+  try {
+    assertIssuedCertMatchesCsr(issued.certPem, validated);
+  } catch (e: any) {
+    res.status(e?.status || 500).json({ error: e?.message || 'issuance failed', code: e?.code || 'CERT_ISSUANCE_FAILED' });
+    return null;
+  }
+  return issued;
+}
+
+function conflictResponse(res: any, reason: string) {
+  return res.status(409).json({ error: reason, code: 'ENROLLMENT_CLAIM_CONSUMED' });
+}
+
+/**
+ * A failed enrollment: never a 200, never a partial identity, and never the
+ * token. The retry reference is a short random digest — enough for an operator
+ * to correlate a log line, useless as a credential. The log carries the CLAIM
+ * digest for the same reason: correlatable with the claim table, not a
+ * credential.
+ */
+function enrollmentFailure(res: any, e: any, claimKeyDigest: string) {
+  console.warn('[enroll] transaction failed, nothing committed', String(e?.message || e).slice(0, 160), 'claim=' + claimKeyDigest.slice(0, 12));
+  return res.status(503).json({
+    error: 'Enrollment did not commit — nothing was enrolled. Retry with a fresh token.',
+    code: 'ENROLLMENT_PERSIST_FAILED',
+    retryRef: enrollmentRetryRef(),
+    retryAfterSeconds: 5,
+  });
 }
 
 authRouter.post('/enroll', enrollIpGuard, enrollDevice);

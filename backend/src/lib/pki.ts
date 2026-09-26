@@ -472,9 +472,155 @@ export function caCertPem(): string {
   return forge.pki.certificateToPem(getOrCreateCa().cert);
 }
 
+export interface ValidatedDeviceCsr {
+  /** Normalised PEM, safe to hand to `issueDeviceCert`. */
+  csrPem: string;
+  commonName: string;
+  keyBits: number;
+}
+
+/**
+ * THE device-CSR validator (P1 Task 4 / BE-007).
+ *
+ * One implementation for both enrollment paths. It used to live only in
+ * modules/agent/est.ts, so EST enforced RSA-only / >=2048 bits / CN == device
+ * id / self-signature while regular enrollment (`POST /api/v1/enroll`) handed
+ * the same untrusted CSR straight to `issueDeviceCert` — the strict path and
+ * the default path were two different standards for the same key.
+ *
+ * Rules, all of them fail-closed with a machine-readable `.code` and
+ * `.status = 400`:
+ *
+ *   1. parseable PKCS#10 (PEM or base64-DER) carrying a public key;
+ *   2. valid SELF-SIGNATURE over the request (a CSR whose signature does not
+ *      verify is not a proof of possession of the key it carries);
+ *   3. RSA only. The CA library here is RSA-only, so an ECDSA key cannot even
+ *      be represented — refusing it is the only honest answer, and it is the
+ *      answer the EST path has always given;
+ *   4. RSA >= 2048 bits;
+ *   5. a subject CN that is present, non-wildcard, and — when the caller knows
+ *      the enrolling device id — EXACTLY that id.
+ *
+ * `deviceId` is the binding, so it is required by every path that knows the
+ * identity (both EST routes, and enrollment whenever the request declares one).
+ * A first enrollment that does NOT declare a device id cannot be bound to an id
+ * the server has not minted yet; for that one case the CN is still required to
+ * be a sane self-declared name (non-empty, no wildcard, length-capped) rather
+ * than being dropped.
+ */
+export function validateDeviceCsr(csrInput: string, deviceId?: string | null): ValidatedDeviceCsr {
+  const fail = (code: string, msg: string): never => {
+    throw Object.assign(new Error(msg), { status: 400, code });
+  };
+  if (!csrInput || typeof csrInput !== 'string' || !csrInput.trim()) {
+    fail('CSR_MISSING', 'csr (PKCS#10) required');
+  }
+  const raw = csrInput.trim();
+  // Accept PEM or bare base64-DER (RFC 7030 wire form).
+  let csrPem = raw;
+  if (!raw.includes('BEGIN CERTIFICATE REQUEST') && !raw.includes('BEGIN NEW CERTIFICATE REQUEST')) {
+    let der: Buffer;
+    try {
+      der = Buffer.from(raw.replace(/\s+/g, ''), 'base64');
+    } catch {
+      fail('CSR_UNPARSEABLE', 'csr is neither PEM nor base64-DER PKCS#10');
+    }
+    if (der!.length < 64 || der![0] !== 0x30) fail('CSR_UNPARSEABLE', 'csr is neither PEM nor base64-DER PKCS#10');
+    const b64 = der!.toString('base64');
+    const wrapped = (b64.match(/.{1,64}/g) || []).join('\n');
+    csrPem = `-----BEGIN CERTIFICATE REQUEST-----\n${wrapped}\n-----END CERTIFICATE REQUEST-----\n`;
+  }
+  let csr: forge.pki.CertificateSigningRequest;
+  try {
+    csr = forge.pki.certificationRequestFromPem(csrPem);
+  } catch {
+    fail('CSR_UNPARSEABLE', 'csr is not a parseable PKCS#10 request');
+  }
+  if (!csr!.publicKey) fail('CSR_NO_PUBLIC_KEY', 'CSR carries no public key');
+  try {
+    if (!csr!.verify()) fail('CSR_BAD_SIGNATURE', 'CSR self-signature verification failed');
+  } catch (e: any) {
+    if (e?.status === 400) throw e;
+    fail('CSR_BAD_SIGNATURE', 'CSR self-signature verification failed');
+  }
+  // Key strength: RSA >= 2048. The vendored CA lib is RSA-only, so non-RSA
+  // keys (incl. ECDSA P-256+) cannot be issued — reject explicitly rather
+  // than failing later inside issuance. Single branch to extend for EC.
+  const pub: any = csr!.publicKey;
+  if (!pub.n || !pub.e || typeof pub.n.bitLength !== 'function') {
+    fail('CSR_KEY_UNSUPPORTED', 'only RSA keys are supported (ECDSA issuance needs an EC-capable CA library)');
+  }
+  let bits = 0;
+  try {
+    bits = pub.n.bitLength();
+  } catch {
+    fail('CSR_UNPARSEABLE', 'CSR public key unreadable');
+  }
+  if (!Number.isFinite(bits) || bits < 2048) {
+    fail('CSR_WEAK_KEY', `RSA key too weak: ${bits} bits (minimum 2048)`);
+  }
+  // Subject binding: CN must equal the enrolling device id exactly.
+  // (forge matches getField on the shortName — 'CN', not 'commonName';
+  // probe both so non-forge producers are not misread.)
+  const cnField = (csr!.subject.getField('CN' as any) as any) || (csr!.subject.getField('commonName' as any) as any);
+  const cn = cnField?.value;
+  if (typeof cn !== 'string' || !cn.trim()) fail('CSR_SUBJECT_EMPTY', 'CSR subject CN is required');
+  if (cn.includes('*')) fail('CSR_SUBJECT_WILDCARD', 'wildcard subjects are not permitted');
+  if (cn.length > 128) fail('CSR_SUBJECT_TOO_LONG', 'CSR subject CN exceeds 128 characters');
+  const boundDevice = typeof deviceId === 'string' && deviceId.trim() ? deviceId.trim() : null;
+  if (boundDevice && cn !== boundDevice) {
+    fail('CSR_SUBJECT_MISMATCH', 'CSR subject CN must equal the enrolling device id');
+  }
+  return { csrPem, commonName: cn, keyBits: bits };
+}
+
+/**
+ * The last leg of issuance: the certificate handed to the device must carry the
+ * public key the CSR proved possession of.
+ *
+ * A device whose cert pins a DIFFERENT key than the one it generated can never
+ * complete a TLS/mTLS handshake and never matches the fingerprint the platform
+ * stored, so this is checked here rather than discovered on the fleet. Throws
+ * `{status:500}` — an internal CA inconsistency, not anything the caller can fix.
+ */
+export function assertIssuedCertMatchesCsr(certPem: string, validated: ValidatedDeviceCsr): void {
+  const mismatch = (): never => {
+    throw Object.assign(new Error('issued certificate does not carry the CSR public key'), {
+      status: 500,
+      code: 'CERT_PUBLIC_KEY_MISMATCH',
+    });
+  };
+  let csr: forge.pki.CertificateSigningRequest;
+  let cert: forge.pki.Certificate;
+  try {
+    csr = forge.pki.certificationRequestFromPem(validated.csrPem);
+    cert = forge.pki.certificateFromPem(certPem);
+  } catch {
+    return mismatch();
+  }
+  if (!csr.publicKey || !cert.publicKey) return mismatch();
+  // publicKeyToSubjectPublicKeyInfo exists in the vendored runtime but not in
+  // its bundled .d.ts, hence the narrow cast. Comparing the SPKI is exactly
+  // "is this the same key", independent of the key's own encoding.
+  const spki = (forge.pki as any).publicKeyToSubjectPublicKeyInfo;
+  if (typeof spki !== 'function') {
+    throw Object.assign(new Error('this node-forge build cannot encode SubjectPublicKeyInfo'), {
+      status: 500, code: 'CERT_ISSUANCE_FAILED',
+    });
+  }
+  const expected = forge.asn1.toDer(spki(csr.publicKey)).getBytes();
+  const actual = forge.asn1.toDer(spki(cert.publicKey)).getBytes();
+  if (expected !== actual) return mismatch();
+}
+
 /**
  * Validate + sign a device CSR. Returns real X.509 device cert (1y).
  * CSR CN becomes part of the cert subject; fingerprint is stored on Device for mTLS checks.
+ *
+ * Callers MUST run `validateDeviceCsr` first: this function verifies the
+ * self-signature and the public key, but it deliberately does not decide what
+ * a device id may look like or how strong a key has to be — that policy lives
+ * in the one validator above so the enrollment paths cannot drift apart.
  */
 export function issueDeviceCert(csrPem: string, deviceId: string): IssuedCert {
   const ca = getOrCreateCa();
