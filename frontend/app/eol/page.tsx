@@ -382,10 +382,16 @@ export default function EolPage() {
   // deviceId -> real EOL date from the horizons windows (approaching_eol hosts
   // have daysSinceEol 0, so the derived date would be a false "EOL <today>";
   // horizons rows carry the true release eolDate instead).
+  // No `|| []` here: all three bands are always arrays - the state is
+  // initialised to `[]` and every writer goes through `requireArrayBody`, which
+  // REJECTS a non-list body (an unreadable window is an error state, marked by
+  // `horizonsUnreadable`, never a silently empty one). A defensive `|| []` over
+  // a value that cannot be nullish is exactly the `d.report || []` shape: it
+  // reads as if the read could fail quietly, and it cannot.
   const eolDateByDevice = useMemo(() => {
     const m: Record<string, string> = {};
     for (const band of [horizons.d90, horizons.d180, horizons.d365]) {
-      for (const r of band || []) m[r.deviceId] = r.eolDate;
+      for (const r of band) m[r.deviceId] = r.eolDate;
     }
     return m;
   }, [horizons]);
