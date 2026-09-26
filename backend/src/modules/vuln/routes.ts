@@ -6,7 +6,7 @@ import { deriveFindingPackage } from '../../lib/finding-package.js';
 import { FINDING_OPERATOR_CLOSED, FINDING_STATUSES } from '../../lib/statuses.js';
 import { currentTenantId, resolveTenantScope, unresolvedScopeResponse } from '../../lib/tenant.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
-import { withDb, parseJsonField, isSqliteUrl } from '../../lib/db.js';
+import { withDb, withDurableWrite, parseJsonField, isSqliteUrl } from '../../lib/db.js';
 import { matchesVuln, buildAliasIndex, candidateVulns } from '../../lib/version.js';
 import { getJwtSecret } from '../../lib/vault.js';
 import { asyncHandler } from '../../middleware/async-handler.js';
@@ -638,12 +638,19 @@ export async function triageFindingById(id: string, opts: { role: string | null;
       throw { status: 404, error: 'Not found' };
     }
   }
-  const result = await withDb(async () => {
-    const f: any = await prisma.finding.findUnique({ where: { id: id } });
+  // P1 Task 8: the triage write and its `finding.triage` audit event are ONE
+  // transaction. Before, the audit was a best-effort `try {} catch {}` AFTER a
+  // committed update, so a failing append left a dismissal / false positive /
+  // risk acceptance with no record of who made it — an unbacked claim on a
+  // security decision. The append now happens on the same transaction client, so
+  // a failed audit rolls the status change back with it.
+  let prevStatus = '';
+  const result = await withDurableWrite<any>(async (tx: any) => {
+    const f: any = await tx.finding.findUnique({ where: { id: id } });
     if (!f) return null;
-    const prevStatus = f.status;
+    prevStatus = f.status;
     const isSqlite = isSqliteUrl();
-    const updated: any = await prisma.finding.update({
+    const updated: any = await tx.finding.update({
       where: { id: id },
       data: {
         status: targetStatus,
@@ -655,10 +662,6 @@ export async function triageFindingById(id: string, opts: { role: string | null;
       } as any,
       include: { vulnerability: true, device: true },
     });
-    try {
-      const auditMod: any = await import('../audit/routes.js');
-      await auditMod.appendAudit({ action: 'finding.triage', targetType: 'finding', targetId: updated.id, actorId: actorId || undefined, beforeJson: { status: prevStatus }, afterJson: { status: targetStatus, dismissedReason: dismissedReason || null } });
-    } catch {}
     // Operator-closed decisions usually apply to the PACKAGE, not one CVE
     // (round-5 B1: a proven Ubuntu backport FP re-surfaced for every sibling
     // CVE of the same package). Surface the siblings so the UI can offer
@@ -672,7 +675,7 @@ export async function triageFindingById(id: string, opts: { role: string | null;
           // Structured evidence package equality on the indexed column
           // (dialect-safe; the JS pass below still demands exact derived-name
           // identity, the LIKE arm only narrows).
-          const samePkg: any[] = await prisma.finding.findMany({
+          const samePkg: any[] = await tx.finding.findMany({
             where: {
               deviceId: updated.deviceId,
               status: { in: ['open', 'triaged'] },
@@ -690,10 +693,22 @@ export async function triageFindingById(id: string, opts: { role: string | null;
       } catch { /* sibling surfacing is advisory */ }
     }
     return { finding: { ...updated, firstSeen: updated.firstSeen.toISOString(), lastSeen: updated.lastSeen.toISOString(), slaDue: updated.slaDue?.toISOString(), evidenceJson: parseJsonField(updated.evidenceJson) }, siblings, source: 'db' };
+  }, (_tx: any, value: any) => {
+    if (!value?.finding) return null;
+    return {
+      action: 'finding.triage',
+      targetType: 'finding',
+      targetId: value.finding.id,
+      actorId: actorId || undefined,
+      beforeJson: { status: prevStatus },
+      afterJson: { status: targetStatus, dismissedReason: dismissedReason || null },
+    };
   }, async () => {
+    // Demo mode ONLY (no DATABASE_URL): the memory store is the whole platform
+    // there, and its chain is a memory chain.
     const f = findings.find(x => x.id === id);
     if (!f) return null;
-    const prevStatus = f.status;
+    const prev = f.status;
     f.status = targetStatus;
     if ([...FINDING_OPERATOR_CLOSED].includes(targetStatus)) {
       (f as any).dismissedReason = dismissedReason;
@@ -703,10 +718,10 @@ export async function triageFindingById(id: string, opts: { role: string | null;
     f.lastSeen = new Date().toISOString();
     try {
       const auditMod: any = await import('../audit/routes.js');
-      await auditMod.appendAudit({ action: 'finding.triage', targetType: 'finding', targetId: f.id, actorId: actorId || undefined, beforeJson: { status: prevStatus }, afterJson: { status: targetStatus, dismissedReason: dismissedReason || null } });
+      await auditMod.appendAudit({ action: 'finding.triage', targetType: 'finding', targetId: f.id, actorId: actorId || undefined, beforeJson: { status: prev }, afterJson: { status: targetStatus, dismissedReason: dismissedReason || null } });
     } catch {}
-    return { finding: f, source: 'fallback' };
-  });
+    return { finding: f, source: 'memory' };
+  }, { op: 'vuln:finding-triage' });
   if (!result) throw { status: 404, error: 'Not found' };
   return result;
 }
@@ -740,6 +755,12 @@ vulnRouter.post('/bulk', asyncHandler(async (req, res) => {
       const r = await triageFindingById(id, { role, actorId, tenantId, status: targetStatus, dismissedReason: [...FINDING_OPERATOR_CLOSED].includes(targetStatus) ? b.reason : undefined });
       results.push({ id, ok: true, status: (r as any).finding.status });
     } catch (e: any) {
+      // P1 Task 8: a durable-store failure is NOT a per-row verdict. Reporting
+      // it as `{ ok: false }` inside a 200 said "these findings were refused",
+      // which is a decision nobody made, and left the operator believing the
+      // batch was adjudicated. A DB_UNAVAILABLE fails the whole request so the
+      // answer is a retryable failure and the console can say so.
+      if (e?.code === 'DB_UNAVAILABLE') throw e;
       results.push({ id, ok: false, error: e?.error || 'Internal error' });
     }
   }

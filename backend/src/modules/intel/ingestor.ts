@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import { isDbAvailable, prisma } from '../../lib/prisma.js';
+import { VmrError } from '../../lib/errors.js';
 import { epssToExploitScore } from './epss.js';
 // EPSS -> exploitMaturity (0-10 scale): null/unknown stays undefined so
 // scoring falls back to the KEV/hasExploit defaults (no regression).
@@ -165,7 +166,7 @@ export async function ingestBundle(bundle: Buffer, filename: string, signatureB6
   }
 
   const raws = parseBundle(bundle, filename);
-  let upserted = 0, skipped = 0;
+  let upserted = 0, skipped = 0, candidates = 0, storeRejected = 0;
 
   // Try DB path first
   const dbOk = await isDbAvailable();
@@ -173,6 +174,7 @@ export async function ingestBundle(bundle: Buffer, filename: string, signatureB6
     for (const raw of raws) {
       const v = normalizeVuln(raw);
       if (!v) { skipped++; continue; }
+      candidates++;
       try {
         await prisma.vulnerability.upsert({
           where: { cveId: v.cveId },
@@ -182,8 +184,22 @@ export async function ingestBundle(bundle: Buffer, filename: string, signatureB6
         upserted++;
       } catch (e) {
         logger.warn({ cve: v.cveId, err: String(e).slice(0, 150) }, 'upsert failed');
+        storeRejected++;
         skipped++;
       }
+    }
+    // P1 Task 8: an import that stored NOTHING while every candidate row was
+    // rejected by the store is a durability failure, not a successful import.
+    // Per-row tolerance exists for one malformed CVE; it must not become the
+    // reason a total store outage is reported as `{ok:true, upserted:0}` over a
+    // 200, because the console then shows an up-to-date catalog that never
+    // changed. (A bundle with no usable rows is not this case: candidates === 0.)
+    if (candidates > 0 && upserted === 0 && storeRejected > 0) {
+      throw new VmrError(
+        'DB_UNAVAILABLE',
+        'Intel import stored nothing - retry the request',
+        `candidates=${candidates} storeRejected=${storeRejected}`,
+      );
     }
     // Recompute risk for automation-mutable findings through the CANONICAL
     // derivation (round-5 C1: this writer used to pass exposure:0 and the raw

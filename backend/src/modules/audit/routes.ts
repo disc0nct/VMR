@@ -1,8 +1,9 @@
 import { Router } from 'express';
 import crypto from 'node:crypto';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
-import { withDb, parseJsonField, isSqliteUrl } from '../../lib/db.js';
+import { withDb, parseJsonField, isSqliteUrl, hasConfiguredDatabase } from '../../lib/db.js';
 import { capArray } from '../../lib/cap.js';
+import { VmrError } from '../../lib/errors.js';
 import { requireRole } from '../../middleware/auth.js';
 // THE canonical chain payload + verifier lives in lib/audit-chain.ts so the
 // operator gate (scripts/chain-check.ts) verifies with the SAME code as this
@@ -156,6 +157,13 @@ const APPEND_QUEUE_MAX = 1000;
 let migrationDone: Promise<void> | null = null;
 export function getAuditQueueDepth(): number { return appendQueueDepth; }
 
+// Degraded-audit counters (P1 Task 8). Appends that did not reach the durable
+// hash chain are COUNTED here rather than being redirected into the memory chain
+// and reported as success.
+let memoryAppends = 0;
+let durableFailures = 0;
+let lastDegradedReason: string | null = null;
+
 export interface AuditEventInput {
   action: string;
   targetType: string;
@@ -242,7 +250,7 @@ async function appendDb(event: any): Promise<any> {
   // which falls back to memory exactly as before.
   // Bounded: if queue depth exceeds APPEND_QUEUE_MAX, throw immediately (caller maps to 429+retry-after).
   if (appendQueueDepth >= APPEND_QUEUE_MAX) {
-    throw Object.assign(new Error('audit queue full — retry after 1s'), { status: 429, retryAfter: 1 });
+    throw Object.assign(new Error('audit queue full — retry after 1s'), { status: 429, code: 'RATE_LIMITED', retryAfter: 1 });
   }
   const isLockError = (e: any): boolean => {
     const msg = String(e?.message ?? e ?? '');
@@ -268,36 +276,103 @@ async function appendDb(event: any): Promise<any> {
   }
   throw lastErr; // unreachable (loop either returns or throws)
 }
+/**
+ * Append an audit event.
+ *
+ * P1 Task 8 — DURABLE APPENDS. The memory chain is now reachable ONLY in
+ * explicit demo mode (no DATABASE_URL). Previously ANY append failure quietly
+ * landed the event in the in-memory chain and the caller saw a normal return
+ * value, so:
+ *
+ *  - the event was absent from the durable hash chain the operator gate
+ *    verifies (`GET /audit/verify` stays `chainValid: true` because the gap is
+ *    invisible), and
+ *  - every security-relevant mutation whose audit was best-effort (`try {} catch
+ *    {}` at the call site) committed anyway, leaving an unbacked claim.
+ *
+ * A caller that needs the event committed WITH its mutation must not use this
+ * function at all: use `withDurableWrite` (lib/db.ts), which puts the append in
+ * the same transaction as the state and rolls the state back if the append
+ * fails. This function is for the non-transactional, best-effort telemetry
+ * writers, and it now fails loudly rather than lying.
+ *
+ * The returned receipt keeps every field of the appended event (callers read
+ * `.id`) and ADDS `durable` / `degraded` / `degradedReason`, so a consumer can
+ * see that a demo-mode append is not in the durable chain.
+ */
 export async function appendAudit(event: AuditEventInput) {
-  const dbOk = await isDbAvailable();
-  if (dbOk) {
-    try {
-      // id/createdAt are minted inside appendDbOnce (uuid + monotonic timestamp)
-      return await appendDb({
-        tenantId: event.tenantId || 't_default',
-        actorId: event.actorId || 'system',
-        action: event.action,
-        targetType: event.targetType,
-        targetId: event.targetId,
-        beforeJson: event.beforeJson ?? null,
-        afterJson: event.afterJson ?? null,
-      });
-    } catch (e) {
-      // Audit writes must never be silently dropped — surface and fall back to memory
-      console.warn('[audit] appendDb failed, using memory fallback', String(e).slice(0, 150));
-    }
+  // Explicit demo mode and nothing else may use the memory chain.
+  if (!hasConfiguredDatabase()) {
+    const entry: any = await appendMemory({
+      id: 'a_' + Math.random().toString(36).slice(2, 6),
+      tenantId: event.tenantId || 't_default',
+      actorId: event.actorId || 'system',
+      action: event.action,
+      targetType: event.targetType,
+      targetId: event.targetId,
+      beforeJson: event.beforeJson ?? null,
+      afterJson: event.afterJson ?? null,
+      createdAt: new Date().toISOString(),
+    });
+    memoryAppends++;
+    return { ...entry, durable: false, degraded: true, degradedReason: 'demo-mode-no-database' };
   }
-  return appendMemory({
-    id: 'a_' + Math.random().toString(36).slice(2, 6),
-    tenantId: event.tenantId || 't_default',
-    actorId: event.actorId || 'system',
-    action: event.action,
-    targetType: event.targetType,
-    targetId: event.targetId,
-    beforeJson: event.beforeJson ?? null,
-    afterJson: event.afterJson ?? null,
-    createdAt: new Date().toISOString(),
-  });
+  // A configured database is the only durable chain. If it cannot be reached the
+  // append is a retryable failure, never a memory event masquerading as one.
+  const dbOk = await isDbAvailable();
+  if (!dbOk) {
+    durableFailures++;
+    lastDegradedReason = 'database-unavailable';
+    throw new VmrError('DB_UNAVAILABLE', 'Audit append could not be made durable - retry the request');
+  }
+  try {
+    // id/createdAt are minted inside appendDbOnce (uuid + monotonic timestamp)
+    const appended: any = await appendDb({
+      tenantId: event.tenantId || 't_default',
+      actorId: event.actorId || 'system',
+      action: event.action,
+      targetType: event.targetType,
+      targetId: event.targetId,
+      beforeJson: event.beforeJson ?? null,
+      afterJson: event.afterJson ?? null,
+    });
+    return { ...appended, durable: true, degraded: false };
+  } catch (e) {
+    // 429 (queue full) is a back-pressure refusal with its own retry-after and
+    // must reach the caller as itself, not be flattened into a 503.
+    if ((e as any)?.status === 429) {
+      durableFailures++;
+      lastDegradedReason = 'queue-full';
+      throw e;
+    }
+    durableFailures++;
+    lastDegradedReason = 'append-failed';
+    console.warn('[audit] durable append failed; NOT falling back to memory', String(e).slice(0, 150));
+    throw new VmrError('DB_UNAVAILABLE', 'Audit append could not be made durable - retry the request', String(e).slice(0, 200));
+  }
+}
+
+/**
+ * Degraded-audit state, exposed for the demo-mode receipt and for an operator
+ * probe. `degraded` is true whenever events have landed somewhere other than the
+ * durable hash chain, which in a configured deployment means the appends FAILED
+ * (they are counted, not silently redirected) and in demo mode means the memory
+ * chain is the only chain there is.
+ */
+export function auditDegradedState(): { degraded: boolean; reason: string | null; memoryAppends: number; durableFailures: number; fallbackDropped: number } {
+  return {
+    degraded: memoryAppends > 0 || durableFailures > 0,
+    reason: lastDegradedReason,
+    memoryAppends,
+    durableFailures,
+    fallbackDropped,
+  };
+}
+
+export function __resetAuditDegradedForTests(): void {
+  memoryAppends = 0;
+  durableFailures = 0;
+  lastDegradedReason = null;
 }
 export async function getAuditChain() {
   const dbOk = await isDbAvailable();
@@ -336,7 +411,7 @@ auditRouter.get('/verify', asyncHandler(async (req, res) => {
   const data = await withDb<any>(async () => {
     // The hash chain is append-only and links across tenants, so validity is
     // a GLOBAL structural property (a per-tenant slice cannot be verified
-    // honestly). Bodies never leave this endpoint — only the verdict plus a
+    // honestly). Bodies never leave this endpoint - only the verdict plus a
     // tenant-scoped event count, so no foreign content is disclosed.
     const scope = await auditScope(req);
     const rows: any[] = await prisma.auditEvent.findMany({ orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] });
@@ -344,14 +419,14 @@ auditRouter.get('/verify', asyncHandler(async (req, res) => {
       ...e,
       beforeJson: parseJsonField(e.beforeJson),
       afterJson: parseJsonField(e.afterJson),
-      createdAt: e.createdAt.toISOString ? e.createdAt.toISOString() : String(e.createdAt),
+      createdAt: e.createdAt?.toISOString ? e.createdAt.toISOString() : String(e.createdAt),
     }));
     const chainReport = verifyChainReport(mapped);
     const scoped = await prisma.auditEvent.count({ where: scope.where }).catch(() => mapped.length);
-    return { chainValid: chainReport.valid, valid: chainReport.valid, legacyTolerated: chainReport.legacyTolerated, events: scoped, checkedAt: new Date().toISOString(), chainVersion: AUDIT_CHAIN_VERSION, chainScope: 'db' };
+    return { chainValid: chainReport.valid, valid: chainReport.valid, legacyTolerated: chainReport.legacyTolerated, events: scoped, checkedAt: new Date().toISOString(), chainVersion: AUDIT_CHAIN_VERSION, chainScope: 'db', durability: auditDegradedState() };
   }, async () => {
     const chainValid = fallbackDropped > 0 ? null : verifyChain(chain);
-    return { chainValid, valid: chainValid, events: chain.length, checkedAt: new Date().toISOString(), chainVersion: AUDIT_CHAIN_VERSION, chainScope: fallbackDropped > 0 ? 'fallback-truncated' : 'fallback', fallbackDropped };
+    return { chainValid, valid: chainValid, events: chain.length, checkedAt: new Date().toISOString(), chainVersion: AUDIT_CHAIN_VERSION, chainScope: fallbackDropped > 0 ? 'fallback-truncated' : 'fallback', fallbackDropped, durability: auditDegradedState() };
   });
   res.json(data);
 }));

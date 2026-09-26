@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
-import { withDb } from '../../lib/db.js';
+import { withDb, withDbWrite } from '../../lib/db.js';
 import { signCommand } from '../../lib/pki.js';
 import { capArray } from '../../lib/cap.js';
 import { hashPayloadShort } from '../../lib/hash.js';
@@ -96,9 +96,9 @@ scanRouter.post('/trigger', asyncHandler(async (req, res) => {
   const scope = await resolveTenantScope(req);
   if (scope.kind === 'unresolved') return unresolvedScopeResponse(scope, res);
   const tid = scope.tenantId;
-  const data = await withDb(async () => {
+  const data = await withDbWrite(async () => {
     // DB mode only: every target must exist AND belong to the caller's tenant
-    // (round-3 TN2), otherwise 404 (fallback memory mode keeps old behavior).
+    // (round-3 TN2), otherwise 404 (the demo-mode memory arm keeps old behavior).
     const missing: string[] = [];
     for (const did of targets) {
       const dev: any = await prisma.device.findUnique({ where: { id: did }, select: { id: true, tenantId: true } });
@@ -154,6 +154,10 @@ scanRouter.post('/trigger', asyncHandler(async (req, res) => {
     }
     return { scans: created, source: 'db', fleet, message: `${created.length} scan(s) requested — agent executes on next heartbeat (collectInventory→doInventory)` };
   }, async () => {
+    // Demo mode ONLY (no DATABASE_URL). With a configured primary, a throw here
+    // is a 503 DB_UNAVAILABLE from withDbWrite and the memory arm is never
+    // reached: a 201 that names scan rows the platform cannot see, and that
+    // never delivers a command, is a lie about work in progress.
     const created: any[] = [];
     for (const did of targets) {
       // AG-001: the DB-less fallback still signs a canonical envelope; the row
@@ -182,7 +186,7 @@ scanRouter.post('/trigger', asyncHandler(async (req, res) => {
     // Cap the fallback store (oldest dropped) — bounded memory during DB outage
     capArray(scans);
     created.forEach((c: any) => { c.status = 'completed'; c.finishedAt = new Date(Date.now()+2000).toISOString(); c.reportHash = hashPayloadShort({ deviceId: c.deviceId, full: c.full }); });
-    return { scans: created, source: 'fallback', fleet, message: `Triggered ${created.length} scan(s). Agents will report on next heartbeat.` };
+    return { scans: created, source: 'memory', fleet, message: `Triggered ${created.length} scan(s). Agents will report on next heartbeat.` };
   });
   if ((data as any)?.missing) return res.status(404).json({ error: 'Unknown device(s)', missing: (data as any).missing });
   res.status(201).json(data);

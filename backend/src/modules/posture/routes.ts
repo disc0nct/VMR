@@ -1,7 +1,8 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
-import { withDb } from '../../lib/db.js';
+import { withDb, withDurableWrite } from '../../lib/db.js';
+import { VmrError } from '../../lib/errors.js';
 import { signCommand } from '../../lib/pki.js';
 import { issueCommandEnvelope, acceptCommandResult } from '../../lib/command-store.js';
 import { deriveCommandArtifacts, type CommandEnvelopeV1 } from '../../lib/command-envelope.js';
@@ -164,8 +165,8 @@ async function catalogStaleConflict(rem: any): Promise<any | null> {
 postureRouter.post('/devices/:id/audit-request', asyncHandler(async (req, res) => {
   const actor = jwtActor((req as any).user);
   if (!actor) return res.status(401).json({ error: 'Authentication required' });
-  const result = await withDb(async () => {
-    const dev = await prisma.device.findUnique({ where: { id: req.params.id }, select: { id: true, tenantId: true } });
+  const result = await withDurableWrite<any>(async (tx: any) => {
+    const dev = await tx.device.findUnique({ where: { id: req.params.id }, select: { id: true, tenantId: true } });
     if (!dev) return null;
     {
       // Tenant guard (round-3 TN2): audits queue commands onto the host.
@@ -174,21 +175,24 @@ postureRouter.post('/devices/:id/audit-request', asyncHandler(async (req, res) =
       if (tid && String(dev.tenantId) !== String(tid)) return null;
     }
     // One live request per device: requested|running absorbs re-clicks.
-    const live = await prisma.postureAuditRequest.findFirst({
+    const live = await tx.postureAuditRequest.findFirst({
       where: { deviceId: req.params.id, status: { in: ['requested', 'running'] } },
     });
     if (live) return { request: live, duplicate: true };
-    const request = await prisma.postureAuditRequest.create({
+    const request = await tx.postureAuditRequest.create({
       data: { deviceId: req.params.id, requestedBy: actor },
     });
-    await appendAuditSafe({ action: 'posture.audit_requested', targetType: 'device', targetId: req.params.id, afterJson: { requestId: request.id, requestedBy: actor } });
     return { request, duplicate: false };
+  }, (_tx: any, value: any) => {
+    if (!value || value.duplicate) return null;
+    return { action: 'posture.audit_requested', targetType: 'device', targetId: req.params.id, afterJson: { requestId: value.request.id, requestedBy: actor } };
   }, async () => {
+    // Demo mode ONLY (no DATABASE_URL).
     await ensureFallbackSeeded();
     const d = devices.find((x: any) => x.id === req.params.id);
     if (!d) return null;
     return { request: { id: `mem-${Date.now()}`, status: 'requested' }, duplicate: false };
-  });
+  }, { op: 'posture:audit-request' });
   if (!result) return res.status(404).json({ error: 'Device not found' });
   return res.json({ ok: true, ...result });
 }));
@@ -313,8 +317,8 @@ postureRouter.post('/devices/:id/remediations', asyncHandler(async (req, res) =>
   if (!entry) {
     return res.status(404).json({ error: `Check ${checkId} is not in the posture remediation catalog - the platform only offers reviewed, idempotent changes`, code: 'NOT_CATALOGUED' });
   }
-  const result = await withDb(async () => {
-    const dev = await prisma.device.findUnique({ where: { id: req.params.id }, select: { id: true, os: true, tenantId: true } });
+  const result = await withDurableWrite<any>(async (tx: any) => {
+    const dev = await tx.device.findUnique({ where: { id: req.params.id }, select: { id: true, os: true, tenantId: true } });
     if (!dev) return null;
     {
       // Tenant guard (round-3 TN2): approved remediations execute on the host.
@@ -326,7 +330,7 @@ postureRouter.post('/devices/:id/remediations', asyncHandler(async (req, res) =>
       return { conflict: 'This catalog entry targets Linux hosts' };
     }
     // Live finding required: remediate what the auditor actually flagged.
-    const latestAudit = await prisma.postureAudit.findFirst({
+    const latestAudit = await tx.postureAudit.findFirst({
       where: { deviceId: req.params.id },
       orderBy: { createdAt: 'desc' },
       include: { findings: { where: { checkId } } },
@@ -335,7 +339,7 @@ postureRouter.post('/devices/:id/remediations', asyncHandler(async (req, res) =>
       return { conflict: `Check ${checkId} is not failing in the latest audit of this device - nothing to remediate` };
     }
     // One active remediation per check per device.
-    const active = await prisma.postureRemediation.findFirst({
+    const active = await tx.postureRemediation.findFirst({
       where: { deviceId: req.params.id, checkId, status: { in: ['proposed', 'approved', 'dispatched', 'applied', 'verify_pending'] } },
     });
     if (active) return { conflict: `An active posture remediation for ${checkId} already exists (${active.status})`, existing: active };
@@ -348,7 +352,7 @@ postureRouter.post('/devices/:id/remediations', asyncHandler(async (req, res) =>
       catalogVersion = String(mod.CATALOG_VERSION ?? '1');
       if (typeof mod.scriptSha === 'function') scriptSha = String(mod.scriptSha(entry.script));
     } catch {}
-    const remediation = await prisma.postureRemediation.create({
+    const remediation = await tx.postureRemediation.create({
       data: {
         deviceId: req.params.id,
         checkId,
@@ -362,9 +366,14 @@ postureRouter.post('/devices/:id/remediations', asyncHandler(async (req, res) =>
         requestedBy: actor,
       },
     });
-    await appendAuditSafe({ action: 'posture.remediation_proposed', targetType: 'device', targetId: req.params.id, afterJson: { remediationId: remediation.id, checkId, requestedBy: actor } });
     return { remediation };
-  }, async () => null);
+  }, (_tx: any, value: any) => {
+    if (!value?.remediation) return null;
+    // P1 Task 8: in the same transaction as the proposal, so a queued change can
+    // never exist without the `posture.remediation_proposed` event that says who
+    // queued it.
+    return { action: 'posture.remediation_proposed', targetType: 'device', targetId: req.params.id, afterJson: { remediationId: value.remediation.id, checkId, requestedBy: actor } };
+  }, async () => null, { op: 'posture:propose-remediation' });
   if (result === null) return res.status(404).json({ error: 'Device not found' });
   if ('conflict' in (result as any)) return res.status(409).json(result);
   return res.json({ ok: true, remediation: (result as any).remediation });
@@ -375,13 +384,13 @@ postureRouter.post('/devices/:id/remediations', asyncHandler(async (req, res) =>
 postureRouter.post('/remediations/:id/approve', asyncHandler(async (req, res) => {
   const actor = jwtActor((req as any).user);
   if (!actor) return res.status(401).json({ error: 'Authentication required' });
-  const result = await withDb(async () => {
-    const rem: any = await prisma.postureRemediation.findUnique({ where: { id: req.params.id } });
+  const result = await withDurableWrite<any>(async (tx: any) => {
+    const rem: any = await tx.postureRemediation.findUnique({ where: { id: req.params.id } });
     if (!rem) return null;
     {
       const { deviceInTenant } = await import('../../lib/tenant.js');
       let allowed: any = null;
-      try { allowed = await deviceInTenant(rem.deviceId, req); } catch { return res.status(500).json({ error: 'Tenant check failed' }); }
+      try { allowed = await deviceInTenant(rem.deviceId, req); } catch { throw new VmrError('INTERNAL', 'Tenant check failed'); }
       if (!allowed) return null;
     }
     if (rem.status !== 'proposed') return { conflict: `Cannot approve from ${rem.status}` };
@@ -391,7 +400,7 @@ postureRouter.post('/remediations/:id/approve', asyncHandler(async (req, res) =>
     // only a DIFFERENT actor completes the transition to 'approved'.
     let twoOn = false;
     try {
-      const s: any = await prisma.platformSetting.findUnique({ where: { key: 'posture_two_approvals' } });
+      const s: any = await tx.platformSetting.findUnique({ where: { key: 'posture_two_approvals' } });
       twoOn = !!s && String(s.value).toLowerCase() === 'true';
     } catch {}
     if (twoOn) {
@@ -406,12 +415,11 @@ postureRouter.post('/remediations/:id/approve', asyncHandler(async (req, res) =>
         const staleFirst = await catalogStaleConflict(rem);
         if (staleFirst) return staleFirst;
         const merged = { ...prev, firstApproval: { by: actor, at: new Date().toISOString() } };
-        const updated = await prisma.postureRemediation.update({
+        const updated = await tx.postureRemediation.update({
           where: { id: rem.id },
           data: { resultJson: JSON.stringify(merged) },
         });
-        await appendAuditSafe({ action: 'posture.remediation_first_approval', targetType: 'device', targetId: rem.deviceId, afterJson: { remediationId: rem.id, checkId: rem.checkId, by: actor } });
-        return { remediation: updated, needSecond: true };
+        return { remediation: updated, needSecond: true, auditKind: 'first_approval' };
       }
       if (String(first.by) === String(actor)) {
         return { conflict: 'Second approval must come from a different approver', code: 'NEED_SECOND_APPROVER' };
@@ -419,22 +427,29 @@ postureRouter.post('/remediations/:id/approve', asyncHandler(async (req, res) =>
       const staleSecond = await catalogStaleConflict(rem);
       if (staleSecond) return staleSecond;
       const merged = { ...prev, secondApproval: { by: actor, at: new Date().toISOString() } };
-      const updated = await prisma.postureRemediation.update({
+      const updated = await tx.postureRemediation.update({
         where: { id: rem.id },
         data: { status: 'approved', approvedBy: actor, resultJson: JSON.stringify(merged) },
       });
-      await appendAuditSafe({ action: 'posture.remediation_approved', targetType: 'device', targetId: rem.deviceId, afterJson: { remediationId: rem.id, checkId: rem.checkId, approvedBy: actor } });
-      return { remediation: updated };
+      return { remediation: updated, auditKind: 'approved' };
     }
     const staleSingle = await catalogStaleConflict(rem);
     if (staleSingle) return staleSingle;
-    const updated = await prisma.postureRemediation.update({
+    const updated = await tx.postureRemediation.update({
       where: { id: rem.id },
       data: { status: 'approved', approvedBy: actor },
     });
-    await appendAuditSafe({ action: 'posture.remediation_approved', targetType: 'device', targetId: rem.deviceId, afterJson: { remediationId: rem.id, checkId: rem.checkId, approvedBy: actor } });
-    return { remediation: updated };
-  }, async () => null);
+    return { remediation: updated, auditKind: 'approved' };
+  }, (_tx: any, value: any) => {
+    // P1 Task 8: the approval and its event are one transaction. An approval
+    // that executes a config change on a host must never be able to commit
+    // without the record of who approved it.
+    if (!value?.remediation) return null;
+    const rem = value.remediation;
+    return value.auditKind === 'first_approval'
+      ? { action: 'posture.remediation_first_approval', targetType: 'device', targetId: rem.deviceId, afterJson: { remediationId: rem.id, checkId: rem.checkId, by: actor } }
+      : { action: 'posture.remediation_approved', targetType: 'device', targetId: rem.deviceId, afterJson: { remediationId: rem.id, checkId: rem.checkId, approvedBy: actor } };
+  }, async () => null, { op: 'posture:approve-remediation' });
   if (result === null) return res.status(404).json({ error: 'Not found' });
   if ('conflict' in (result as any)) return res.status(409).json(result);
   if ((result as any).needSecond) return res.json({ ok: true, remediation: (result as any).remediation, needSecond: true });
@@ -446,13 +461,13 @@ postureRouter.post('/remediations/:id/reject', asyncHandler(async (req, res) => 
   if (!actor) return res.status(401).json({ error: 'Authentication required' });
   const reason = String(req.body?.reason || '').trim();
   if (reason.length < 5) return res.status(400).json({ error: 'reason is required (min 5 chars)' });
-  const result = await withDb(async () => {
-    const rem: any = await prisma.postureRemediation.findUnique({ where: { id: req.params.id } });
+  const result = await withDurableWrite<any>(async (tx: any) => {
+    const rem: any = await tx.postureRemediation.findUnique({ where: { id: req.params.id } });
     if (!rem) return null;
     {
       const { deviceInTenant } = await import('../../lib/tenant.js');
       let allowed: any = null;
-      try { allowed = await deviceInTenant(rem.deviceId, req); } catch { return res.status(500).json({ error: 'Tenant check failed' }); }
+      try { allowed = await deviceInTenant(rem.deviceId, req); } catch { throw new VmrError('INTERNAL', 'Tenant check failed'); }
       if (!allowed) return null;
     }
     // verify_pending is rejectable: "applied change did not satisfy the
@@ -468,15 +483,19 @@ postureRouter.post('/remediations/:id/reject', asyncHandler(async (req, res) => 
     // unconditional update here would clobber a result that landed between
     // our read and this write (applied change orphaned as 'rejected', never
     // verified). Loser of the race gets an explicit 409, never silent loss.
-    const rejected = await prisma.postureRemediation.updateMany({
+    const rejected = await tx.postureRemediation.updateMany({
       where: { id: rem.id, status: rem.status },
       data: { status: 'rejected', resultJson: JSON.stringify({ rejectReason: reason, rejectedBy: actor }) },
     });
     if (rejected.count === 0) return { conflict: `Remediation moved from ${rem.status} while rejecting — reload and retry`, code: 'STATE_RACE' };
-    const updated: any = await prisma.postureRemediation.findUnique({ where: { id: rem.id } });
-    await appendAuditSafe({ action: 'posture.remediation_rejected', targetType: 'device', targetId: rem.deviceId, afterJson: { remediationId: rem.id, checkId: rem.checkId, reason } });
+    const updated: any = await tx.postureRemediation.findUnique({ where: { id: rem.id } });
     return { remediation: updated };
-  }, async () => null);
+  }, (_tx: any, value: any) => {
+    // Same transaction as the rejection: an operator's "no" must be as
+    // forensically durable as their "yes".
+    if (!value?.remediation) return null;
+    return { action: 'posture.remediation_rejected', targetType: 'device', targetId: value.remediation.deviceId, afterJson: { remediationId: value.remediation.id, checkId: value.remediation.checkId, reason } };
+  }, async () => null, { op: 'posture:reject-remediation' });
   if (result === null) return res.status(404).json({ error: 'Not found' });
   if ('conflict' in (result as any)) return res.status(409).json(result);
   return res.json({ ok: true, remediation: (result as any).remediation });

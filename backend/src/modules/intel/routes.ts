@@ -7,7 +7,7 @@ import path from 'node:path';
 const upload = multer({ storage: multer.diskStorage({ destination: (_req, _file, cb) => { try { fs.mkdirSync(path.join(os.tmpdir(), 'vmr-intel'), { recursive: true }); } catch {} cb(null, path.join(os.tmpdir(), 'vmr-intel')); }, filename: (_req, file, cb) => cb(null, `bundle-${Date.now()}-${Math.random().toString(36).slice(2,8)}-${file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0,60)}`) }), limits: { fileSize: 100 * 1024 * 1024, files: 2 } });
 import { ingestBundle } from './ingestor.js';
 import { prisma } from '../../lib/prisma.js';
-import { withDb } from '../../lib/db.js';
+import { withDb, withDbWrite } from '../../lib/db.js';
 import { asyncHandler } from '../../middleware/async-handler.js';
 export const intelRouter = Router();
 
@@ -105,7 +105,10 @@ intelRouter.post('/import', upload.fields([{ name: 'bundle', maxCount: 1 }, { na
     res.json({ ok: true, imported: bundleFile.originalname, size: bundleFile.size, upserted: result.upserted, skipped: result.skipped, recomputed: result.recomputed, verified: result.verified, status, message: `Bundle ingested ${result.upserted} vulns, ${result.recomputed} findings recomputed, verified=${result.verified}` });
   } catch (e: any) {
     const status = e.status || 500;
-    res.status(status).json({ error: e.message || 'ingest failed' });
+    // P1 Task 8: carry the stable code so the console maps the answer by code
+    // rather than by English prose (a store outage is 503 DB_UNAVAILABLE, not a
+    // generic 500 the UI can only describe).
+    res.status(status).json({ error: e.message || 'ingest failed', code: e.code || (status >= 500 ? 'INTERNAL' : 'VALIDATION') });
   } finally {
     // Always cleanup temp files (success AND failure) — prevents 100MB leak per rejected bundle
     try { if (bundleFile.path) fs.unlinkSync(bundleFile.path); } catch {}
@@ -153,7 +156,14 @@ async function refreshKevFeed(): Promise<{ refreshed: boolean; reason?: string; 
       aliases: [...aliasSet].join(',') || existing?.aliases,
     };
   };
-  await withDb(async () => {
+  // P1 Task 8: the KEV upsert loop is a WRITE, so it goes through the fail-closed
+  // boundary. It used `withDb`, so a primary outage quietly upserted the
+  // in-memory catalog and the route answered `{ok:true, refreshed:true,
+  // upserted:N}` — a successful intelligence refresh of a database that learned
+  // nothing. The offline-safe contract (feed unreachable / bad shape) is
+  // untouched and still answers 200 `{refreshed:false, reason}`; only the
+  // durability failure is now a retryable 503.
+  await withDbWrite(async () => {
     for (const it of items) {
       const cveId = String(it.cveID || it.cveId || '').toUpperCase();
       if (!/^CVE-\d{4}-\d{4,}$/.test(cveId)) continue;
@@ -166,11 +176,18 @@ async function refreshKevFeed(): Promise<{ refreshed: boolean; reason?: string; 
           await prisma.vulnerability.create({ data: { cveId, cvss: null, ...data } as any });
         }
         upserted++;
-      } catch {
-        // keep going — one bad row must not fail the whole refresh
+      } catch (e) {
+        // One bad row must not fail the whole refresh, but a genuine
+        // store-wide failure must: rethrow anything that is not a row-level
+        // constraint rejection so the boundary can turn it into a 503 instead of
+        // a "successful" refresh that stored nothing.
+        const msg = String((e as any)?.message ?? e ?? '');
+        if (/Unique constraint|UNIQUE constraint/i.test(msg)) continue;
+        throw e;
       }
     }
   }, async () => {
+    // Demo mode ONLY (no DATABASE_URL).
     const mod: any = await import('../vuln/routes.js');
     const vulns: any[] = mod.vulns || [];
     for (const it of items) {

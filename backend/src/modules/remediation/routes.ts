@@ -10,7 +10,7 @@ import {
   DRY_RUN_UNAVAILABLE_STATUS,
   signedDryRunDispatchResponse,
 } from '../../lib/remediation-contract.js';
-import { withDb, isSqliteUrl, parseJsonField } from '../../lib/db.js';
+import { withDb, withDbWrite, isSqliteUrl, parseJsonField } from '../../lib/db.js';
 import { signCommand, isRevoked, serverKeyId } from '../../lib/pki.js';
 import { deriveCommandArtifacts, type CommandArtifactV1, type CommandEnvelopeV1 } from '../../lib/command-envelope.js';
 import { issueCommandEnvelope, acceptCommandResult } from '../../lib/command-store.js';
@@ -1195,15 +1195,18 @@ remediationRouter.post('/', asyncHandler(async (req, res) => {
     if (refusal) return res.status(refusal.status).json(refusal.body);
   }
   // A refusal, surfaced as a value rather than an exception: this block runs
-  // inside `withDb`, which converts ANY throw into a fallback create. An
-  // exception-thrown refusal here would be swallowed and the request would
-  // fall through to the in-memory store, creating the very duplicate task
-  // the guard exists to prevent.
-  // A holder, not a bare `let`: the assignment happens inside the withDb
+  // inside `withDbWrite`, which converts ANY throw into a retryable 503. An
+  // exception-thrown refusal here would be answered as an outage instead of as
+  // the decision it is.
+  // A holder, not a bare `let`: the assignment happens inside the withDbWrite
   // callbacks, and control-flow narrowing would otherwise decide the
   // variable is provably still `null` at the read below.
   const outcomeState: { refused: DuplicateRefusal | null } = { refused: null };
-  const data = await withDb(async () => {
+  // P1 Task 8: the required mutation boundary. This arm used `withDb`, so a
+  // primary outage created the task in the in-memory store and answered 201 —
+  // a queued patch the platform would never dispatch and would forget on
+  // restart, presented to the operator as queued work.
+  const data = await withDbWrite(async () => {
     // W2: stamp the TARGET device's tenant, not the platform default. The
     // old findFirst({name:'default'}) attributed tenant-B tasks to the
     // default tenant (invisible to B, visible to default-tenant operators).
@@ -1265,6 +1268,8 @@ remediationRouter.post('/', asyncHandler(async (req, res) => {
     if (idemKey) await storeIdempotency(idemKey, req.body, { task: mapped, source: 'db' });
     return { task: mapped, source: 'db' };
   }, async () => {
+    // Demo mode ONLY (no DATABASE_URL). With a configured primary, withDbWrite
+    // never reaches this arm.
     (remediationRouter as any).memoryTasks = (remediationRouter as any).memoryTasks || [];
     // FE-002: the same refusal, against the in-memory store. A DB outage is
     // not a licence to queue a second patch attempt for a finding that
@@ -3273,7 +3278,12 @@ remediationRouter.post('/:id/verify', asyncHandler(async (req, res) => {
   let evidence: any = { checkedAt: new Date().toISOString(), taskId: task.id, method: 're-correlation' };
   let findingRecord: any = null;
 
-  const data = await withDb(async () => {
+  // P1 Task 8: verification flips a task AND a finding to a terminal state, so
+  // it is a write on the fail-closed boundary. The old `withDb` let a primary
+  // outage answer 200 with an in-memory "verified" task the database still calls
+  // `success`-pending — an operator closing the loop on a remediation the
+  // platform has no record of having verified.
+  const data = await withDbWrite(async () => {
     if (task.action === 'self_update') {
       // Self-update has no finding to re-correlate: verify via agent
       // device-truth instead of failing with no-finding. A rollout is proven

@@ -293,12 +293,11 @@ function routeCases(): RouteCase[] {
       method: 'get', path: '/api/v1/settings/trivy', role: 'Analyst',
       install: () => { const s = vi.spyOn(prisma.platformSetting, 'findMany').mockRejectedValue(injected()); return () => s.mockRestore(); },
     },
-    {
-      name: 'PUT /api/v1/settings (settings.platformSetting.upsert)',
-      method: 'put', path: '/api/v1/settings', role: 'SuperAdmin',
-      body: { key: 'auto_remediation_enabled', value: 'false' },
-      install: () => { const s = vi.spyOn(prisma.platformSetting, 'upsert').mockRejectedValue(injected()); return () => s.mockRestore(); },
-    },
+    // P1 Task 8 moved PUT /api/v1/settings off this list and onto its own
+    // assertion below: the route now writes through `withDurableWrite`, which
+    // answers a store failure with the typed retryable 503 DB_UNAVAILABLE
+    // instead of the generic 500. The funnel is unchanged; the ROUTE's contract
+    // deliberately is not, and a case here would have pinned the old one.
     // ---- integration: unguarded `await prisma.remediationTask.findUnique()` ----
     {
       name: 'POST /api/v1/integrations/awx/dispatch (remediationTask.findUnique)',
@@ -375,6 +374,33 @@ describe('a rejected route dependency reaches the error funnel on the real app',
       }
     }, 30000);
   }
+
+  it('keeps a settings write failure on its own typed code (503 DB_UNAVAILABLE), not a generic 500', async () => {
+    // P1 Task 8: PUT /api/v1/settings writes the setting AND its
+    // `setting.updated` audit event in ONE `prisma.$transaction` via
+    // `withDurableWrite`. A failed store is a RETRYABLE condition with its own
+    // code, so the console can offer a retry instead of a dead end — a generic
+    // 500 INTERNAL would be indistinguishable from a code bug. The generic-500
+    // list above is for unclassified failures and must not be widened to cover a
+    // classified one.
+    const before = await prisma.platformSetting.findUnique({ where: { key: 'max_findings_per_scan' } });
+    const s = vi.spyOn(prisma, '$transaction').mockRejectedValueOnce(injected());
+    try {
+      const res = await call(app as unknown as express.Express, 'put', '/api/v1/settings', {
+        auth: bearerFor('SuperAdmin'),
+        body: { key: 'max_findings_per_scan', value: '11' },
+      });
+      expect(res.hung, 'PUT /settings hung instead of forwarding the boundary').toBe(false);
+      expect(res.status, `body ${JSON.stringify(res.body)}`).toBe(503);
+      expect(res.body).toMatchObject({ code: 'DB_UNAVAILABLE' });
+      expect(JSON.stringify(res.body)).not.toContain(SENTINEL);
+      expect(JSON.stringify(res.body)).not.toContain('10.11.12.13');
+    } finally {
+      s.mockRestore();
+    }
+    const after = await prisma.platformSetting.findUnique({ where: { key: 'max_findings_per_scan' } });
+    expect(after?.value ?? null, 'a refused write must not have changed the setting').toBe(before?.value ?? null);
+  }, 30000);
 
   it('keeps a withDbWrite failure on its own typed code (503 DB_UNAVAILABLE), not a generic 500', async () => {
     // POST /api/v1/devices writes the device + its Agent row + the

@@ -6,7 +6,8 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import multer from 'multer';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
-import { withDb } from '../../lib/db.js';
+import { withDb, withDurableWrite } from '../../lib/db.js';
+import { VmrError } from '../../lib/errors.js';
 import { authRequired, requireRole } from '../../middleware/auth.js';
 import { asyncHandler } from '../../middleware/async-handler.js';
 import { packagesDir as mirrorPackagesDir, trivyDir as mirrorTrivyDir } from '../../lib/agent-mirror.js';
@@ -91,16 +92,25 @@ const updateSchema = z.object({
 settingsRouter.put('/', requireRole('SuperAdmin'), asyncHandler(async (req: any, res) => {
   const parsed = updateSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.issues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; ') });
-  if (!(await isDbAvailable())) return res.status(503).json({ error: 'Settings require DB' });
+  if (!(await isDbAvailable())) return res.status(503).json({ error: 'Settings require DB', code: 'DB_UNAVAILABLE' });
   const { key, value } = parsed.data;
   if ((key === 'auto_remediation_enabled' || key === 'auto_verify_remediation' || key === 'package_mirror_retain_server' || key === 'trivy_auto_update_engine' || key === 'trivy_auto_update_db') && !['true', 'false'].includes(value)) {
-    return res.status(400).json({ error: `${key} must be "true" or "false"` });
+    return res.status(400).json({ error: `${key} must be "true" or "false"`, code: 'VALIDATION' });
   }
-  await prisma.platformSetting.upsert({ where: { key }, update: { value }, create: { key, value } });
-  try {
-    const a: any = await import('../audit/routes.js');
-    await a.appendAudit({ action: 'setting.updated', targetType: 'setting', targetId: key, afterJson: { key, value } });
-  } catch {}
+  // P1 Task 8: a platform setting is a security-relevant mutation (it turns
+  // auto-remediation and auto-verify on and off for the whole platform), so the
+  // upsert and its `setting.updated` event are ONE transaction. The previous
+  // `try { appendAudit } catch {}` committed the new value whether or not the
+  // audit landed, and appendAudit answered normally from the memory chain even
+  // when the durable append had failed — so the change was applied and
+  // unattributable. There is no demo mode for settings: the GET already refuses
+  // without a database, so the fallback is the same refusal.
+  await withDurableWrite(
+    async (tx: any) => tx.platformSetting.upsert({ where: { key }, update: { value }, create: { key, value } }),
+    () => ({ action: 'setting.updated', targetType: 'setting', targetId: key, afterJson: { key, value } }),
+    async () => { throw new VmrError('DB_UNAVAILABLE', 'Settings require DB'); },
+    { op: 'settings:update' },
+  );
   res.json({ ok: true, key, value });
 }));
 
