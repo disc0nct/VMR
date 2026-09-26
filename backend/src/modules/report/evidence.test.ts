@@ -30,10 +30,11 @@ beforeAll(async () => {
       // A fresh checkout has no dev.db, so the throwaway test DB is schema-only
       // and has no seeded tenant; create it rather than assuming 't_default'
       // exists (the device FK then fails and the whole suite is skipped).
-      // Deliberately NOT deleted in afterAll: test.db is copied once per RUN,
-      // not per file, and a later suite that does
-      // `tenant.findFirst({ name: 'default' })` would otherwise fall through to
-      // a hardcoded 't_default' that does not exist and fail its device INSERT.
+      // Deliberately NOT deleted in afterAll. The `default` tenant is shared
+      // seed data created by name on every run (tests/provision-isolated-db.mjs,
+      // reserved id cmt_testseed_tenant_1) because every tenant resolver looks it
+      // up BY NAME. Removing it here would break later suites in the same run.
+      // See AGENTS.md "Test isolation".
       const dflt = await prisma.tenant.findFirst({ where: { name: 'default' } });
       const tenantId = (dflt || await prisma.tenant.create({ data: { name: 'default' } as any })).id;
       await prisma.device.create({ data: { id: 'dev_evtest_ok', tenantId, hostname: 'evtest-ok', os: 'Linux', osVersion: '22.04', arch: 'x64' } as any });

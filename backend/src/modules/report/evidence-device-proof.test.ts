@@ -124,10 +124,13 @@ afterAll(async () => {
     await prisma.deviceResultKey.deleteMany({ where: { deviceId } }).catch(() => {});
     await prisma.device.deleteMany({ where: { id: deviceId } }).catch(() => {});
     // The `default` tenant is deliberately NOT deleted, even when this file
-    // created it. test.db is copied once per RUN, not per file, so a later suite
-    // that does `tenant.findFirst({ name: 'default' })` would fall through to a
-    // hardcoded `t_default` that does not exist and fail its device INSERT on
-    // the tenant FK. Creating the tenant is safe; removing it is not.
+    // created it. It is SHARED SEED DATA: tests/provision-isolated-db.mjs
+    // creates it by name on every run (reserved id cmt_testseed_tenant_1),
+    // because every tenant resolver in the app looks the default tenant up BY
+    // NAME. A suite that removes it leaves later suites in the same run
+    // resolving to a hardcoded 't_default' that does not exist, failing their
+    // device INSERT on the tenant FK. Creating it is a no-op; removing it is
+    // destructive. See AGENTS.md "Test isolation".
   }
   try { rmSync(evidenceRoot, { recursive: true, force: true }); } catch {}
 });
