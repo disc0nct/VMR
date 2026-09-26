@@ -29,5 +29,30 @@ if errorlevel 1 (
   exit /b 1
 )
 
+REM P2 Task 30: run-windows.ps1 now refuses to report success until BOTH the API
+REM (:3001/health) and the console (:3000/login) have passed their readiness
+REM checks, and exits NONZERO when either does not. That verdict is only useful
+REM if it survives the shim AND is visible: a double-clicked window used to
+REM close on failure, so the one thing an operator could act on - "it did not
+REM come up" - vanished with the window.
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0run-windows.ps1" %*
-exit /b %ERRORLEVEL%
+set "VMR_EXIT=%ERRORLEVEL%"
+echo.
+if not "%VMR_EXIT%"=="0" (
+  echo ==========================================================================
+  echo  VMR DID NOT START ^(exit %VMR_EXIT%^).
+  echo  At least one readiness check failed, so this launcher is reporting
+  echo  failure on purpose - read the errors above. The VMR Backend / VMR
+  echo  Frontend windows it opened are still open so you can see why.
+  echo  Close them with .\stop-windows.bat, then try again.
+  echo ==========================================================================
+) else (
+  echo ==========================================================================
+  echo  VMR is up: the API and the console both passed their readiness checks.
+  echo  Stop it with .\stop-windows.bat
+  echo ==========================================================================
+)
+REM The exit code is the contract. `pause` is interactive-only, so it must not
+REM change the code a script or a CI step observes.
+if not defined VMR_NONINTERACTIVE pause
+exit /b %VMR_EXIT%

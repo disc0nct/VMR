@@ -155,6 +155,163 @@ function Get-ProductionProblems() {
   return $problems
 }
 
+# ---------------------------------------------------------------------------
+# LIFECYCLE GATES (P2 Task 30)
+#
+# These live in the prelude - ahead of the boot-mode block - on purpose. They
+# are the REAL implementation of "did the thing we just started actually come
+# up", and both scripts/check-run-windows-contract.ps1 and
+# scripts/windows-lifecycle.contract.test.ps1 load this prelude and drive these
+# functions against real listeners and real processes. A gate that exists only
+# inside the launcher's tail is a gate nothing can exercise, which is how the
+# old launcher came to print "=== VMR Running ===" and exit 0 with a dead
+# backend.
+#
+# The postcondition every start path shares:
+#   1. the port is not merely "not refusing connections" - it is BOUND, by a
+#      process that is not the one that was already there before the start
+#      (otherwise a stale instance answers the probe and a crashed restart
+#      looks like a success);
+#   2. the service answers its real readiness signal (the API's /health
+#      status=ok, the console's HTTP 200), not merely that something replied;
+#   3. a failure is a FAILURE: the caller turns it into a nonzero exit and a
+#      named reason. No banner, no "check the window", exit 0.
+# ---------------------------------------------------------------------------
+
+# The PID currently holding a listening socket on $port, or 0 when nothing is.
+function Get-VmrPortOwner($port) {
+  try {
+    $c = @(Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)
+    if ($c.Count -gt 0 -and $c[0].OwningProcess) { return [int]$c[0].OwningProcess }
+  } catch {}
+  return 0
+}
+
+# $true only when nothing is listening on $port. Two independent probes, because
+# Get-NetTCPConnection is unavailable (or silently empty) on some hosts and a
+# connect() attempt is the honest fallback: a bound port accepts the connection.
+function Test-VmrPortFree($port) {
+  try {
+    if (Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue) { return $false }
+  } catch {}
+  try {
+    $client = New-Object Net.Sockets.TcpClient
+    try {
+      $iar = $client.BeginConnect("127.0.0.1", $port, $null, $null)
+      $connected = $iar.AsyncWaitHandle.WaitOne(400)
+      if ($connected -and $client.Connected) { return $false }
+    } finally { $client.Close() }
+  } catch {}
+  return $true
+}
+
+# Polls for the port to actually come free instead of sleeping a fixed amount
+# and hoping. Returns $true/$false - the caller decides whether an unreleased
+# port is fatal (it is, everywhere it is used).
+function Wait-VmrPortReleased($port, $timeoutSec) {
+  $deadline = (Get-Date).AddSeconds($timeoutSec)
+  while ((Get-Date) -lt $deadline) {
+    if (Test-VmrPortFree $port) { return $true }
+    Start-Sleep -Milliseconds 250
+  }
+  return (Test-VmrPortFree $port)
+}
+
+# One readiness probe. $HttpOk = an HTML surface with no JSON status field, where
+# HTTP 200 IS the signal. Without it a JSON .status check reads $null forever and
+# fails healthy boots; with it, a 500 no longer counts as "it responded".
+function Test-VmrHttpReady($url, [switch]$HttpOk) {
+  try {
+    if ($HttpOk) {
+      $r = Invoke-WebRequest -Uri $url -TimeoutSec 5 -UseBasicParsing
+      return ($r.StatusCode -eq 200)
+    }
+    $h = Invoke-RestMethod -Uri $url -TimeoutSec 5
+    return ($h.status -eq 'ok')
+  } catch { return $false }
+}
+
+# One side's readiness: bound by a NEW pid, and answering its real signal.
+function Wait-VmrSide {
+  param(
+    [string]$Label,
+    [int]$Port,
+    [string]$Url,
+    [switch]$HttpOk,
+    [int]$PriorOwner,
+    [datetime]$Deadline
+  )
+  $reason = "nothing is listening on port $Port"
+  # Probe at least ONCE before the deadline is consulted. A do/while, not a
+  # while: when a sibling side has already spent the whole budget, a
+  # deadline-first loop reported "nothing is listening on port N" for a port
+  # that was answering - a reason that names the wrong thing.
+  do {
+    $owner = Get-VmrPortOwner $Port
+    if ($owner -ne 0) {
+      if ($PriorOwner -ne 0 -and $owner -eq $PriorOwner) {
+        # A pre-existing listener is answering. It is not the instance we just
+        # started, so it can never satisfy our readiness.
+        $reason = "port $Port is still held by the pre-existing process (PID $owner), not by the one just started"
+      } elseif (Test-VmrHttpReady $Url -HttpOk:$HttpOk) {
+        return [pscustomobject]@{ Ready = $true; Owner = $owner; Reason = "bound by PID $owner and answering $Url" }
+      } else {
+        $reason = "PID $owner holds port $Port but $Url is not answering its readiness signal yet"
+      }
+    }
+    if ((Get-Date) -ge $Deadline) { break }
+    Start-Sleep -Seconds 1
+  } while ((Get-Date) -lt $Deadline)
+  return [pscustomobject]@{ Ready = $false; Owner = (Get-VmrPortOwner $Port); Reason = $reason }
+}
+
+# The whole-stack postcondition. Returns a verdict object; it never prints a
+# success banner and never decides for the caller. `$TimeoutSec` bounds the
+# whole wait (both sides are polled in the same loop, so a slow console is not
+# charged twice).
+function Wait-VmrStartup {
+  param(
+    [int]$BackendPort = 3001,
+    [int]$FrontendPort = 3000,
+    [string]$BackendUrl = 'http://localhost:3001/health',
+    [string]$FrontendUrl = 'http://localhost:3000/login',
+    [int]$TimeoutSec = 240,
+    [int]$BackendPriorOwner = 0,
+    [int]$FrontendPriorOwner = 0
+  )
+  $deadline = (Get-Date).AddSeconds($TimeoutSec)
+  $backend = $null
+  $frontend = $null
+  while ((Get-Date) -lt $deadline) {
+    if ($null -eq $backend) { $backend = Wait-VmrSide -Label 'backend' -Port $BackendPort -Url $BackendUrl -PriorOwner $BackendPriorOwner -Deadline $deadline }
+    if ($null -eq $frontend) { $frontend = Wait-VmrSide -Label 'frontend' -Port $FrontendPort -Url $FrontendUrl -HttpOk -PriorOwner $FrontendPriorOwner -Deadline $deadline }
+    if ($backend.Ready -and $frontend.Ready) {
+      return [pscustomobject]@{
+        Ready = $true
+        BackendOwner = $backend.Owner
+        FrontendOwner = $frontend.Owner
+        BackendReason = $backend.Reason
+        FrontendReason = $frontend.Reason
+        Detail = ''
+      }
+    }
+    Start-Sleep -Seconds 1
+  }
+  $detail = @()
+  if ($null -eq $backend) { $backend = Wait-VmrSide -Label 'backend' -Port $BackendPort -Url $BackendUrl -PriorOwner $BackendPriorOwner -Deadline (Get-Date) }
+  if ($null -eq $frontend) { $frontend = Wait-VmrSide -Label 'frontend' -Port $FrontendPort -Url $FrontendUrl -HttpOk -PriorOwner $FrontendPriorOwner -Deadline (Get-Date) }
+  if (-not $backend.Ready) { $detail += "backend (:$BackendPort) NOT ready - $($backend.Reason)" }
+  if (-not $frontend.Ready) { $detail += "frontend (:$FrontendPort) NOT ready - $($frontend.Reason)" }
+  return [pscustomobject]@{
+    Ready = $false
+    BackendOwner = $backend.Owner
+    FrontendOwner = $frontend.Owner
+    BackendReason = $backend.Reason
+    FrontendReason = $frontend.Reason
+    Detail = ($detail -join [Environment]::NewLine)
+  }
+}
+
 # Resolve the boot mode BEFORE anything expensive happens, so a misconfigured
 # production run fails in seconds instead of after a full install + build, and
 # long before any process is launched.
@@ -211,19 +368,7 @@ function Test-Cmd($name) {
 }
 
 function Test-ListeningPort($port) {
-  try {
-    $c = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue
-    if ($c) { return $true }
-  } catch {}
-  try {
-    $client = New-Object Net.Sockets.TcpClient
-    try {
-      $iar = $client.BeginConnect("127.0.0.1", $port, $null, $null)
-      $connected = $iar.AsyncWaitHandle.WaitOne(400)
-      if ($connected -and $client.Connected) { return $true }
-    } finally { $client.Close() }
-  } catch {}
-  return $false
+  return (-not (Test-VmrPortFree $port))
 }
 
 $BusyPorts = @()
@@ -380,12 +525,37 @@ if (Test-Cmd go) {
 } else { Write-Host "  Agent build skipped (Go not on PATH - start continues)" -ForegroundColor Gray }
 
 Write-Host "[5/5] Starting backend and frontend (compiled production builds from step 4)..." -ForegroundColor Yellow
+# P2 Task 30: who holds each port RIGHT NOW, recorded before anything starts. A
+# pre-existing listener must never be able to satisfy the readiness gate below -
+# that is exactly how a failed restart came to print "VMR Running" and exit 0.
+$BackendPriorOwner = Get-VmrPortOwner 3001
+$FrontendPriorOwner = Get-VmrPortOwner 3000
 $backend = Start-Process -FilePath "cmd" -ArgumentList "/k title VMR Backend && npm --prefix backend run start" -WindowStyle Normal -PassThru
-Start-Sleep -Seconds 2
+# Both windows open back to back: no fixed sleep between them, and nothing here
+# treats "the process was created" as "the service is up". The gate below is the
+# only thing that may print success.
 $frontend = Start-Process -FilePath "cmd" -ArgumentList "/k title VMR Frontend && npm --prefix frontend run start" -WindowStyle Normal -PassThru
+
+Write-Host "Waiting for the backend (:3001/health) and the console (:3000/login) to pass their readiness checks..." -ForegroundColor Gray
+$Verdict = Wait-VmrStartup -TimeoutSec 240 -BackendPriorOwner $BackendPriorOwner -FrontendPriorOwner $FrontendPriorOwner
+
+if (-not $Verdict.Ready) {
+  Write-Host ""
+  Write-Host "=== STARTUP FAILED: VMR did not come up ===" -ForegroundColor Red
+  Write-Host $Verdict.Detail -ForegroundColor Red
+  Write-Host "The windows this launcher opened are STILL OPEN so you can read the error:" -ForegroundColor Yellow
+  Write-Host "  VMR Backend  (cmd PID $($backend.Id))" -ForegroundColor Yellow
+  Write-Host "  VMR Frontend (cmd PID $($frontend.Id))" -ForegroundColor Yellow
+  Write-Host "This launcher exits NONZERO - nothing is being claimed as running." -ForegroundColor Yellow
+  Write-Host "Read the window above, then run .\stop-windows.ps1 before retrying." -ForegroundColor Yellow
+  exit 1
+}
 
 Write-Host ""
 Write-Host "=== VMR Running on Windows (no WSL) ===" -ForegroundColor Cyan
+Write-Host "Both readiness checks PASSED:" -ForegroundColor Green
+Write-Host "  backend  $Verdict.BackendReason" -ForegroundColor Green
+Write-Host "  frontend $Verdict.FrontendReason" -ForegroundColor Green
 if ($Production) {
   Write-Host "Mode:      PRODUCTION (NODE_ENV=production, origin pinned, TLS required)" -ForegroundColor Green
   Write-Host "Origin:    $env:VMR_PUBLIC_URL" -ForegroundColor Green
@@ -406,26 +576,13 @@ if ($Production) {
   Write-Host "          DEVELOPMENT logins only - not a production security boundary" -ForegroundColor Yellow
 }
 Write-Host ""
-# Production boot is fast (node dist/main.js ~2-6s); poll anyway for determinism.
-Write-Host "Waiting for backend to be ready..." -ForegroundColor Gray
-$ready = $false
-for ($i = 0; $i -lt 18; $i++) {
-  Start-Sleep -Seconds 5
-  try {
-    $h = Invoke-RestMethod -Uri "http://localhost:3001/health" -TimeoutSec 5
-    Write-Host "Health OK: $($h | ConvertTo-Json -Compress)" -ForegroundColor Green
-    $ready = $true
-    break
-  } catch {}
-}
-if (-not $ready) { Write-Host "Backend not ready yet - check the VMR Backend window" -ForegroundColor Yellow }
-
-if ($ready) {
-  try {
-    $f = Invoke-RestMethod -Uri "http://localhost:3001/api/v1/findings" -TimeoutSec 5
-    Write-Host "Findings: $($f.findings.Count) total, KEV $($f.stats.kevCount)" -ForegroundColor Green
-  } catch { Write-Host "Findings check failed - backend may still be starting" -ForegroundColor Yellow }
-}
+# The backend really is up (the gate proved it), so this is a count and not a
+# guess. It stays non-fatal: /api/v1/findings needs auth unless VMR_PUBLIC_READ
+# is on, and a 401 there says nothing about whether the service is healthy.
+try {
+  $f = Invoke-RestMethod -Uri "http://localhost:3001/api/v1/findings" -TimeoutSec 5
+  Write-Host "Findings: $($f.findings.Count) total, KEV $($f.stats.kevCount)" -ForegroundColor Green
+} catch { Write-Host "Findings check skipped (needs auth unless VMR_PUBLIC_READ=true) - the /health gate above already passed" -ForegroundColor Gray }
 
 Write-Host ""
 Write-Host "Windows native - no Docker, no WSL, no Linux, no Python needed. SQLite at backend/prisma/dev.db" -ForegroundColor Cyan
