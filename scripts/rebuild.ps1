@@ -5,15 +5,22 @@
 # Safe order per side: BUILD first, restart only if the build succeeds.
 # A broken build therefore leaves the old instance running, never a dead port.
 #
-# Usage: powershell -File scripts\rebuild.ps1 [-Backend] [-Frontend]
+# Usage: powershell -File scripts\rebuild.ps1 [-Backend] [-Frontend] [-BuildOnly]
 #   no flags = both sides (matches run-windows.ps1 full-stack behavior)
 #
 # Backend : npx tsc -p tsconfig.json, restart `npm --prefix backend run start`
 # Frontend: npm run build,             restart `npm --prefix frontend run start`
 # (same commands + window titles as run-windows.ps1; health-checked after)
+#
+# -BuildOnly: build, then STOP/START NOTHING. For callers that own the service
+#   themselves - backend\e2e-test.ps1 boots the single `node dist/main.js` it
+#   tests. Without this switch that script got a rebuild-started backend PLUS a
+#   second process of its own on the same port: the second lost the bind race
+#   and the smoke then tested a process it had not started (OP-013).
 param(
   [switch]$Backend,
-  [switch]$Frontend
+  [switch]$Frontend,
+  [switch]$BuildOnly
 )
 $ErrorActionPreference = "Stop"
 if (-not $Backend -and -not $Frontend) { $Backend = $true; $Frontend = $true }
@@ -85,9 +92,15 @@ if ($Backend) {
     if ($LASTEXITCODE -ne 0) { Fail "backend tsc build failed - old instance left running (log: $LogFile)" }
   } finally { Pop-Location }
   Write-Host "  backend build OK" -ForegroundColor Green
-  Stop-Side "VMR Backend" 3001 'tsx.*\s+watch'
-  Start-Process -FilePath "cmd" -ArgumentList "/k title VMR Backend && npm --prefix backend run start" -WindowStyle Normal | Out-Null
-  if (-not (Wait-Url "backend" "http://localhost:3001/health" 18)) { Fail "backend did not come up - check the VMR Backend window" }
+  if ($BuildOnly) {
+    # Build only: the caller owns the process, so nothing is stopped or started
+    # here - no second listener on 3001, no window to leak.
+    Write-Host "  build-only: not stopping or starting the service (the caller owns it)" -ForegroundColor Gray
+  } else {
+    Stop-Side "VMR Backend" 3001 'tsx.*\s+watch'
+    Start-Process -FilePath "cmd" -ArgumentList "/k title VMR Backend && npm --prefix backend run start" -WindowStyle Normal | Out-Null
+    if (-not (Wait-Url "backend" "http://localhost:3001/health" 18)) { Fail "backend did not come up - check the VMR Backend window" }
+  }
 }
 
 if ($Frontend) {
@@ -101,11 +114,16 @@ if ($Frontend) {
     if ($LASTEXITCODE -ne 0) { Fail "frontend next build failed - old instance left running (log: $LogFile)" }
   } finally { Pop-Location }
   Write-Host "  frontend build OK" -ForegroundColor Green
-  Stop-Side "VMR Frontend" 3000 'next dev|next\\dist\\bin\\next.* dev'
-  Start-Process -FilePath "cmd" -ArgumentList "/k title VMR Frontend && npm --prefix frontend run start" -WindowStyle Normal | Out-Null
-  # /login is HTML: health = HTTP 200 (see Wait-Url -HttpOk). 36 tries (3min)
-  # covers cold Next.js boots on slow disks.
-  if (-not (Wait-Url "frontend" "http://localhost:3000/login" 36 -HttpOk)) { Fail "frontend did not come up - check the VMR Frontend window" }
+  if ($BuildOnly) {
+    Write-Host "  build-only: not stopping or starting the service (the caller owns it)" -ForegroundColor Gray
+  } else {
+    Stop-Side "VMR Frontend" 3000 'next dev|next\\dist\\bin\\next.* dev'
+    Start-Process -FilePath "cmd" -ArgumentList "/k title VMR Frontend && npm --prefix frontend run start" -WindowStyle Normal | Out-Null
+    # /login is HTML: health = HTTP 200 (see Wait-Url -HttpOk). 36 tries (3min)
+    # covers cold Next.js boots on slow disks.
+    if (-not (Wait-Url "frontend" "http://localhost:3000/login" 36 -HttpOk)) { Fail "frontend did not come up - check the VMR Frontend window" }
+  }
 }
 
-Write-Host "Rebuild complete." -ForegroundColor Green
+if ($BuildOnly) { Write-Host "Build complete (build-only: no service was stopped or started)." -ForegroundColor Green }
+else { Write-Host "Rebuild complete." -ForegroundColor Green }
