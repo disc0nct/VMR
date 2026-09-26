@@ -4,7 +4,7 @@ import { Plus, RotateCcw, Trash2 } from "lucide-react";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Button, Skeleton, EmptyState } from "../../components/ui";
 import { PopupToast } from "../../components/toast";
-import { useRole } from "../../components/rbac";
+import { useRole, minRoleFor } from "../../components/rbac";
 import MaintenanceCalendar from "../../components/maintenance-calendar";
 import {
   Alert,
@@ -94,6 +94,13 @@ export default function PoliciesPage() {
   const canCreate = can("create_policy");
   const canDelete = can("delete_policy");
   const roleLabel = role || "not signed in";
+  // "Requires X" copy, read from the ONE permission table (PERM_MAP via
+  // minRoleFor). This page used to hard-code "Requires SuperAdmin role" for
+  // delete_policy while `can("delete_policy")` is Operator+, so an Operator
+  // who COULD delete was told they could not — and a SuperAdmin reading a
+  // SuperAdmin-only warning had no way to tell the copy from the gate.
+  const createRoleNeeded = minRoleFor("create_policy");
+  const deleteRoleNeeded = minRoleFor("delete_policy");
 
   function load() {
     setPoliciesLoading(true);
@@ -146,7 +153,7 @@ export default function PoliciesPage() {
 
   async function create(e: React.FormEvent) {
     e.preventDefault(); setMsg("");
-    if (!canCreate) { setMsg("Requires Operator"); return; }
+    if (!canCreate) { setMsg(`Requires ${createRoleNeeded} role`); return; }
     let cfg; try { cfg = JSON.parse(config); } catch { setMsg("Invalid JSON"); return; }
     // try/catch/finally (users-page pattern): a rejected fetch must surface
     // as a message, never brick the form with creating stuck on.
@@ -161,7 +168,7 @@ export default function PoliciesPage() {
     }
   }
   async function toggle(p: any) {
-    if (!canCreate) { setMsg(`Requires Operator role to toggle policies — you are ${roleLabel}`); return; }
+    if (!canCreate) { setMsg(`Requires ${createRoleNeeded} role to toggle policies — you are ${roleLabel}`); return; }
     try {
       await fetchApi(`/policies/${p.id}`, { method: "PATCH", json: { enabled: !p.enabled } });
       load();
@@ -172,7 +179,7 @@ export default function PoliciesPage() {
   }
   async function confirmDelete() {
     if (!pendingDelete) return;
-    if (!canDelete) { setMsg(`Requires SuperAdmin role to delete policies — you are ${roleLabel}`); setPendingDelete(null); return; }
+    if (!canDelete) { setMsg(`Requires ${deleteRoleNeeded} role to delete policies — you are ${roleLabel}`); setPendingDelete(null); return; }
     const { id, name } = pendingDelete;
     setDeleting(true);
     try {
@@ -287,9 +294,9 @@ export default function PoliciesPage() {
                   <Button variant="primary" loading={creating} disabled={!!configError || !canCreate} type="submit"><Plus size={14} className="shrink-0" />Create policy</Button>
                 </span>
               </Tooltip.Trigger>
-              <Tooltip.Content>{canCreate ? "Create a new policy" : `Requires Operator role — you are ${roleLabel}`}</Tooltip.Content>
+              <Tooltip.Content>{canCreate ? "Create a new policy" : `Requires ${createRoleNeeded} role — you are ${roleLabel}`}</Tooltip.Content>
             </Tooltip>
-            {!canCreate && <span className="text-2xs text-text-muted ml-2">Requires Operator role — you are {roleLabel}.</span>}
+            {!canCreate && <span className="text-2xs text-text-muted ml-2">Requires {createRoleNeeded} role — you are {roleLabel}.</span>}
           </Form>
         </Card>
         <PopupToast message={msg} onClose={() => setMsg("")} />
@@ -337,9 +344,9 @@ export default function PoliciesPage() {
                             <Switch.Content><Switch.Control><Switch.Thumb /></Switch.Control></Switch.Content>
                           </Switch> : <Tooltip><Tooltip.Trigger><span><Switch isSelected={p.enabled} onChange={() => toggle(p)} isDisabled={!canCreate} aria-label={`Toggle policy ${p.name}`} size="sm">
                             <Switch.Content><Switch.Control><Switch.Thumb /></Switch.Control></Switch.Content>
-                          </Switch></span></Tooltip.Trigger><Tooltip.Content>{`Requires Operator role — you are ${roleLabel}`}</Tooltip.Content></Tooltip>}
+                          </Switch></span></Tooltip.Trigger><Tooltip.Content>{`Requires ${createRoleNeeded} role — you are ${roleLabel}`}</Tooltip.Content></Tooltip>}
                         </Table.Cell>
-                        <Table.Cell>{canDelete ? <Button variant="ghost" aria-label="Delete" onClick={() => setPendingDelete({ id: p.id, name: p.name })} className="!text-danger"><Trash2 size={14} className="shrink-0" /></Button> : <Tooltip><Tooltip.Trigger><span><Button variant="ghost" aria-label="Delete" disabled className="!text-danger"><Trash2 size={14} className="shrink-0" /></Button></span></Tooltip.Trigger><Tooltip.Content>{`Requires SuperAdmin role — you are ${roleLabel}`}</Tooltip.Content></Tooltip>}</Table.Cell>
+                        <Table.Cell>{canDelete ? <Button variant="ghost" aria-label="Delete" onClick={() => setPendingDelete({ id: p.id, name: p.name })} className="!text-danger"><Trash2 size={14} className="shrink-0" /></Button> : <Tooltip><Tooltip.Trigger><span><Button variant="ghost" aria-label="Delete" disabled className="!text-danger"><Trash2 size={14} className="shrink-0" /></Button></span></Tooltip.Trigger><Tooltip.Content>{`Requires ${deleteRoleNeeded} role — you are ${roleLabel}`}</Tooltip.Content></Tooltip>}</Table.Cell>
                       </Table.Row>
                     ))}
                   </Table.Body>
