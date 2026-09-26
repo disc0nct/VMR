@@ -554,6 +554,19 @@ async function runDbSync(maxAgeMs: number, env?: TrivySyncEnv): Promise<TrivyDbS
   try {
     const published = path.join(e.dir, 'trivy-db.tar.gz');
     const seedFresh = (() => {
+      // `maxAgeMs <= 0` is a REQUEST for a refresh, not a zero-width window. The
+      // predicate below has to admit a negative age (see FUTURE_MTIME_TOLERANCE_MS),
+      // so with `maxAgeMs` at 0 a file that was written a fraction of a
+      // millisecond before the clock was read reports a negative age and came
+      // back "fresh (0h old)": a caller that asked for a refresh was told there
+      // was nothing to do, no child ran, and the result carried neither `stage`
+      // nor `childCode` - so a failed child became invisible and the test that
+      // asserts it went red for a reason the machine's load decided rather than
+      // the code. Refusing to call a seed fresh unless a positive window was
+      // actually asked for removes the race by making the request mean what it
+      // says, and it can only ever cause a refresh that did not happen before,
+      // never suppress one.
+      if (!(maxAgeMs > 0)) return false;
       const size = artifactSize(published);
       if (size === null || size === 0) return false;
       try {

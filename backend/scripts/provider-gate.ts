@@ -104,6 +104,13 @@ export interface ProviderGateOptions {
   log?: (message: string) => void;
   /** Cleanup hook for the disposable SQLite file. */
   removeFile?: (path: string) => void;
+  /**
+   * Reads the datasource provider of the ONE generated Prisma client in the
+   * checkout, or null when it cannot be determined. Injectable only so the
+   * repository can drive the end-state check without running real
+   * `prisma generate` children.
+   */
+  readClientProvider?: (backendDir: string) => string | null;
 }
 
 export class ProviderGateError extends Error {
@@ -332,23 +339,84 @@ export async function runProviderGate(options: ProviderGateOptions): Promise<Pro
       });
     }
     const restored = run(["generate", `--schema=${options.sqliteSchema}`], { databaseUrl: sqliteFileUrl, cwd: backendDir });
-    if (restored.ok) {
+    const restoreDetail = restored.ok ? "" : tail(restored.stderr || restored.stdout);
+    const restoreLocked = !restored.ok && isEngineLocked(restoreDetail);
+    // READ THE END STATE BACK. Everything above reasons about the restore from
+    // the child's exit status and its stderr, and both are inferences: a locked
+    // engine is ASSUMED not to have displaced the SQLite client, and a restore
+    // that failed for an unrecognised reason is recorded and shrugged off. The
+    // consequence of being wrong is not this gate's verdict - it is every LATER
+    // SQLite test in the checkout failing against a PostgreSQL client that
+    // cannot connect, a false red with no visible cause. So the generated files
+    // are the evidence, and a client that cannot be read is "unknown", never
+    // "fine".
+    const provider = (options.readClientProvider ?? generatedClientProvider)(backendDir);
+    const displaced = provider !== null && provider !== "sqlite";
+    if (!displaced && restored.ok) {
       steps.push({ half: "sqlite", name: "restore-sqlite-client", ok: true });
+    } else if (!displaced && restoreLocked) {
+      steps.push({ half: "sqlite", name: "restore-sqlite-client", ok: true, detail: "query engine already in use; the SQLite client was never displaced", deferred: true });
     } else {
-      const detail = tail(restored.stderr || restored.stdout);
       steps.push({
         half: "sqlite",
         name: "restore-sqlite-client",
-        ok: isEngineLocked(detail),
-        detail: isEngineLocked(detail) ? "query engine already in use; the SQLite client was never displaced" : detail,
-        deferred: isEngineLocked(detail),
+        ok: false,
+        detail: displaced
+          ? "this checkout now holds the " + provider + " Prisma client" + (restoreDetail ? ": " + restoreDetail : "")
+          : restoreDetail || "the generated client's provider could not be read and the restore did not report success",
       });
+      if (displaced) {
+        // A gate that cannot leave the tree usable must say so as a FAILURE.
+        // "blocked" means a check did not happen; this is something that went
+        // wrong, and swallowing it is how a green run hides a broken checkout.
+        report.status = "fail";
+        report.code = "GATE_SQLITE_CLIENT_NOT_RESTORED";
+        report.message = "GATE_SQLITE_CLIENT_NOT_RESTORED: this checkout now holds the " + provider +
+          " Prisma client, so every later SQLite test run in it fails. Repair with: npx prisma generate --schema=" + options.sqliteSchema;
+        log(report.message);
+      }
     }
     if (!refused) {
       removeFile(sqlitePath);
       for (const suffix of ["-wal", "-shm", "-journal"]) removeFile(sqlitePath + suffix);
     }
   }
+}
+
+/**
+ * The datasource provider the ONE generated Prisma client in this checkout was
+ * built for, read back off disk, or null when it cannot be determined.
+ *
+ * There is a single generated client per checkout and `prisma generate`
+ * replaces it, so "leave the SQLite one behind" is a claim about the
+ * FILESYSTEM. A child's exit code is not evidence of it.
+ *
+ * Every generated file that names a provider is read, and the first one that is
+ * not SQLite wins, because they are written at different moments: `index.js`
+ * carries `activeProvider` (what the client actually uses) and is written
+ * before `schema.prisma` (the schema it was generated from), so a generate
+ * interrupted part-way leaves the two disagreeing and reading either one alone
+ * can report the provider the client is ABOUT to have.
+ */
+export function generatedClientProvider(backendDir: string): string | null {
+  const sources: Array<[string, RegExp]> = [
+    ["node_modules/.prisma/client/index.js", /"activeProvider"\s*:\s*"(\w+)"/],
+    ["node_modules/@prisma/client/index.js", /"activeProvider"\s*:\s*"(\w+)"/],
+    ["node_modules/.prisma/client/schema.prisma", /datasource\s+\w+\s*\{[^}]*?provider\s*=\s*"(\w+)"/s],
+  ];
+  let first: string | null = null;
+  for (const [rel, pattern] of sources) {
+    try {
+      const match = pattern.exec(readFileSync(join(backendDir, ...rel.split("/")), "utf8"));
+      if (!match) continue;
+      if (first === null) first = match[1];
+      // A disagreement is itself the answer: the tree is mid-generate.
+      if (match[1] !== "sqlite") return match[1];
+    } catch {
+      // Not generated, or not readable: this source has no opinion.
+    }
+  }
+  return first;
 }
 
 /** True when `dbPath` names the live database this gate must never touch. */
