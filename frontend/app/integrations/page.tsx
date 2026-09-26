@@ -84,6 +84,22 @@ export default function IntegrationsPage() {
   const [dispatchMsg, setDispatchMsg] = useState("");
   const [openFindings, setOpenFindings] = useState<any[]>([]);
   const [pickedFindingId, setPickedFindingId] = useState<string>("");
+  // The picker list is AUXILIARY, and its read state is kept separately from its
+  // contents. The old `.catch(() => {})` plus `Array.isArray(d.findings) ? … :
+  // []` meant a 500, a proxy HTML page, or a body with no `findings` key all
+  // rendered the note "No open findings — Test CEF Dispatch will send a labeled
+  // synthetic probe event": a failed read presented as a fleet with nothing
+  // open. The CEF action is unaffected either way (that is the point), but the
+  // operator must be able to tell WHICH of the two they are looking at.
+  const [openFindingsState, setOpenFindingsState] = useState<"loading" | "ready" | "unavailable">("loading");
+  const [openFindingsError, setOpenFindingsError] = useState("");
+  // `GET /findings` is PAGINATED (vuln/routes.ts: DEFAULT_LIMIT 500, MAX_LIMIT
+  // 1000) and its `total` is the pre-pagination count of the FILTERED set. So
+  // the number this page states — how many open findings the picker is drawing
+  // from — is the real one, and the picker says when it is showing a subset of
+  // it. It used to state none, which is how a capped source becomes an
+  // invisible one.
+  const [openFindingsTotal, setOpenFindingsTotal] = useState<number | null>(null);
   const [colWidths] = useState<Record<string, number>>(loadColWidths);
   const [sortDescriptor, setSortDescriptor] = useState<SortDescriptor | undefined>(undefined);
   function handleSortChange(d: SortDescriptor) {
@@ -137,12 +153,36 @@ export default function IntegrationsPage() {
   // Optional finding picker for the CEF dispatch: default to the first open
   // finding from GET /findings; when none exist the backend's labeled
   // synthetic probe is used instead (see handleDispatchAll).
+  //
+  // Only the PICKER depends on this read. The action does not, and must not:
+  // a fleet with nothing open is exactly when you want to smoke-test the SIEM
+  // link, and so is a moment when the findings read is failing.
   useEffect(() => {
-    fetchApi("/findings?status=open").then(d => {
-      const list = Array.isArray(d.findings) ? d.findings.filter((f: any) => f.status === "open" || !f.status) : [];
-      setOpenFindings(list.slice(0, 10));
-      if (list.length && !pickedFindingId) setPickedFindingId(list[0].id);
-    }).catch(() => {});
+    let alive = true;
+    setOpenFindingsState("loading");
+    setOpenFindingsError("");
+    fetchApi("/findings?status=open&limit=10")
+      .then((d: any) => {
+        if (!alive) return;
+        // A body with no `findings` list is a FAILED read, not an empty fleet:
+        // this is the same `requireArrayField` rule the rest of the console
+        // applies, and the one that stops a misrouted 200 from reading as
+        // "clean".
+        const list = requireArrayField(d, "findings", "/findings?status=open");
+        const open = list.filter((f: any) => f.status === "open" || !f.status);
+        setOpenFindingsTotal(typeof d.total === "number" && Number.isFinite(d.total) ? d.total : open.length);
+        setOpenFindings(open.slice(0, 10));
+        setOpenFindingsState("ready");
+        if (open.length && !pickedFindingId) setPickedFindingId(open[0].id);
+      })
+      .catch((e: unknown) => {
+        if (!alive) return;
+        setOpenFindings([]);
+        setOpenFindingsTotal(null);
+        setOpenFindingsError(describeApiFailure(e, "Could not read open findings, so the CEF dispatch will send a labeled synthetic probe instead."));
+        setOpenFindingsState("unavailable");
+      });
+    return () => { alive = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -274,7 +314,24 @@ export default function IntegrationsPage() {
                   </ListBox>
                 </Select.Popover>
               </Select>
+              {/* The picker draws from a PAGINATED read (`GET /findings`, cap
+                  500), so the count stated here is the pre-pagination `total`
+                  and the page says when the list on offer is a subset of it. A
+                  picker silently holding 10 of 600 reads as a fleet of 10. */}
+              {openFindingsTotal != null && openFindingsTotal > openFindings.length && (
+                <div className="mt-1 text-2xs mono text-text-muted">Showing the first {openFindings.length} of {openFindingsTotal} open findings — the CEF event names one of these, not the fleet.</div>
+              )}
             </div>
+          ) : openFindingsState === "unavailable" ? (
+            /* A failed read is NOT an empty fleet. The action below is identical
+               either way — that is the whole point of this control — but the
+               operator is told which of the two they have, so a green synthetic
+               probe is never read as "nothing to report". */
+            <span className="text-2xs mono text-danger max-w-md" role="alert">
+              Could not read open findings ({openFindingsError || "the request failed"}). Test CEF Dispatch is still available and will send a labeled synthetic probe.
+            </span>
+          ) : openFindingsState === "loading" ? (
+            <span className="text-2xs mono text-text-muted max-w-md">Reading open findings…</span>
           ) : (
             <span className="text-2xs mono text-text-muted max-w-md">
               No open findings — Test CEF Dispatch will send a labeled synthetic probe event.

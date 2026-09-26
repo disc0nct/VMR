@@ -897,37 +897,74 @@ reportRouter.get('/compliance', asyncHandler(async (req, res) => {
 // every tenant's CVE+hostname+risk rows to any authenticated role (Viewer
 // included, anonymous under VMR_PUBLIC_READ). Now: Operator+ tier only
 // (repo "Operator+" = global WRITE_ROLES), rows filtered to the caller's
-// tenant like computeSummaryData. P1 Task 5: the "degraded-open memory
-// fallback" is gone from this door — a file export is exactly the artifact
-// where an unidentifiable caller used to walk away with the whole platform.
+// tenant like computeSummaryData. P1 Task 5: a file export is exactly the
+// artifact where an unidentifiable caller used to walk away with the whole
+// platform — and note the memory fallback this comment used to claim was gone
+// was still REACHABLE, behind a `catch {}` that swallowed a failed primary.
+// It is gone now, and `evidence.test.ts` fails if it comes back.
 reportRouter.get('/export/csv', requireRole('SuperAdmin', 'TenantAdmin', 'Analyst', 'Operator'), asyncHandler(async (req, res) => {
   const scope = await resolveTenantScope(req, { allowPlatform: true });
   if (scope.kind === 'unresolved') return unresolvedScopeResponse(scope, res);
-  res.setHeader('Content-Type', 'text/csv');
-  res.setHeader('Content-Disposition', 'attachment; filename="findings.csv"');
+  // The artifact is whole-population, so it is NAMED all-time on the wire as
+  // well as in the console (`allTimeArtifacts` in
+  // docs/decisions/2026-09-25-report-period-contract.md). `findings.csv` said
+  // nothing about the scope it was in, which is what left a reader guessing.
+  res.setHeader('Content-Disposition', 'attachment; filename="vmr-findings-all.csv"');
   // Package uses the canonical derivation (single source of truth) so the
   // export never shows a blank where the UI shows an identity (round-4).
   const { deriveFindingPackage } = await import('../../lib/finding-package.js');
   const cell = (v: unknown) => { const s = String(v ?? ''); return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
+  const header = 'id,cve,package,risk,status,device,hostname\n';
+  // `f.device` / `f.vulnerability` are optional on a Prisma `include`: a device
+  // or CVE row deleted between the finding and this read leaves them null, and
+  // the old `f.device.hostname` THREW on that — inside the catch that used to
+  // answer a header-only file, so a dangling FK read as a fleet with no
+  // findings at all.
+  const render = (findings: any[]) => header + findings
+    .map((f: any) => `${f.id},${f.vulnerability?.cveId ?? ''},${cell(deriveFindingPackage(f.evidenceJson))},${f.riskScore},${f.status},${f.deviceId},${cell(f.device?.hostname || '')}`)
+    .join('\n');
+  // A failed export is UNKNOWN. Both fallbacks below used to be reachable
+  // after a CONFIGURED database had already failed, which is the same defect
+  // the EOL page's KEV tonnage had one door over: a file whose contents did not
+  // come from the source, with nothing in the file to suggest it.
+  //   - the memory arm answered with `vulnMod.findings`, a DIFFERENT and
+  //     unscoped dataset, so a dropped primary handed the operator the demo
+  //     array's rows under their own tenant's filename (P1 Task 8 closed this
+  //     class at `withDbWrite`; the export door had been left behind).
+  //   - the terminal arm answered a HEADER-ONLY csv, which opens in every tool
+  //     as a fleet with zero findings.
+  // The memory arm is now reachable ONLY in the honest demo case (no
+  // DATABASE_URL at all), exactly as `withDbWrite` treats it.
+  const fail = (e: unknown) => {
+    console.warn('[report/export-csv] failed', String(e).slice(0, 120));
+    // Correct the media type: this response is JSON, and a `.csv` attachment
+    // carrying a JSON error body is how an error page gets saved as data.
+    res.setHeader('Content-Type', 'application/json');
+    res.removeHeader('Content-Disposition');
+    return res.status(503).json({
+      error: 'The findings CSV could not be produced',
+      code: 'FINDINGS_EXPORT_UNAVAILABLE',
+      reason: String(e).slice(0, 200),
+    });
+  };
+  const { isDbAvailable, prisma } = await import('../../lib/prisma.js');
   try {
-    const { isDbAvailable, prisma } = await import('../../lib/prisma.js');
     if (await isDbAvailable()) {
       const tenantId = scope.kind === 'tenant' ? scope.tenantId : null;
       const tWhere: any = tenantId ? { tenantId } : {};
       const findings: any[] = await prisma.finding.findMany({ where: tWhere, include: { vulnerability: true, device: true } });
-      const header = 'id,cve,package,risk,status,device,hostname\n';
-      const rows = findings.map((f: any) => `${f.id},${f.vulnerability.cveId},${cell(deriveFindingPackage(f.evidenceJson))},${f.riskScore},${f.status},${f.deviceId},${cell(f.device.hostname)}`).join('\n');
-      return res.send(header + rows);
+      res.setHeader('Content-Type', 'text/csv');
+      return res.send(render(findings));
     }
-  } catch {}
-  try {
+    // Demo mode: no DATABASE_URL was configured, so the in-memory fleet IS the
+    // source. Reachable only from that branch above.
     const vulnMod: any = await import('../vuln/routes.js');
-    const findings: any[] = vulnMod.findings || [];
-    const header = 'id,cve,package,risk,status,device,hostname\n';
-    const rows = findings.map((f: any) => `${f.id},${f.vulnerability.cveId},${cell(deriveFindingPackage(f.evidenceJson))},${f.riskScore},${f.status},${f.deviceId},${cell(f.device?.hostname || '')}`).join('\n');
-    return res.send(header + rows);
-  } catch {}
-  res.send('id,cve,package,risk,status,device,hostname\n');
+    const memory: any[] = Array.isArray(vulnMod.findings) ? vulnMod.findings : [];
+    res.setHeader('Content-Type', 'text/csv');
+    return res.send(render(memory));
+  } catch (e) {
+    return fail(e);
+  }
 }));
 
 reportRouter.get('/trends', asyncHandler(async (req, res) => {
