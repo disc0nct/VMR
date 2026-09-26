@@ -1,7 +1,7 @@
 "use client";
 import { useMemo } from "react";
 import { Card, Chip, Table } from "@heroui/react";
-import { blackoutDow, cronNextOccurrences, humanSchedule, parseCron, windowsByDow } from "../lib/maintenance-cron";
+import { blackoutDow, cronNextOccurrences, humanSchedule, localDateInZone, parseCron, windowsByDow } from "../lib/maintenance-cron";
 
 type WindowPolicy = {
   id?: string;
@@ -19,6 +19,20 @@ type Props = {
 };
 
 const DAYS = ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"];
+
+/**
+ * Is this firing blacked out?
+ *
+ * The day a blackout names is the WINDOW's calendar day, which is not the
+ * firing's UTC day: a Sunday 23:30 New York window fires on the Monday UTC
+ * date, so `toISOString().slice(0,10)` here used to compare a Monday blackout
+ * against a Sunday firing and flag a window that is going to run as paused.
+ * `localDateInZone` is the same derivation `cronNextOccurrences` skips on, so
+ * the two cannot disagree again.
+ */
+function isBlackedOut(w: WindowPolicy, at: Date): boolean {
+  return !!w.blackouts?.includes(localDateInZone(at, w.timezone));
+}
 
 export function MaintenanceCalendar({ policies, blackouts: globalBlackouts }: Props) {
   // Filter maintenance_window policies
@@ -43,9 +57,12 @@ export function MaintenanceCalendar({ policies, blackouts: globalBlackouts }: Pr
   // The "Next 4" occurrences ride the same memo (cronNextOccurrences walks a
   // 35-day minute grid per window — calling it in the render cell re-ran that
   // walk on EVERY render for every row).
-  // BUCKETING lives in lib/maintenance-cron (windowsByDow): cron dow 7 is
-  // Sunday and is normalised to 0 there, so `0 2 * * 7` lands in the Sunday
-  // column instead of throwing on an unbounded perDow[7] push.
+  // Everything day-of-week lives in lib/maintenance-cron, and there is exactly
+  // one of it: `parseCron` folds cron dow 7 onto Sunday 0 and REFUSES anything
+  // outside the supported weekly form, so `0 2 * * 7` lands in the Sunday
+  // column and no dow can index past the fixed 0..6 buckets. A window the
+  // parser rejects simply has no column and shows its raw cron in the group
+  // summary, which is also why this map can never throw.
   const grid = useMemo(() => {
     return groups.map(g => {
       const ws = windows.filter(w=> w.group===g);
@@ -146,7 +163,7 @@ export function MaintenanceCalendar({ policies, blackouts: globalBlackouts }: Pr
                               {nexts.length ? (
                                 <ul className="list-disc pl-3 space-y-0.5">
                                   {nexts.map((d, i) => (
-                                    <li key={i} className={`${w.blackouts?.includes(d.toISOString().slice(0, 10)) ? 'text-amber-600' : ''}`}>{d.toLocaleString('en-GB', { timeZone: w.timezone, weekday: 'short', day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', timeZoneName: 'short' })}</li>
+                                    <li key={i} className={`${isBlackedOut(w, d) ? 'text-amber-600' : ''}`}>{d.toLocaleString('en-GB', { timeZone: w.timezone, weekday: 'short', day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', timeZoneName: 'short' })}</li>
                                   ))}
                                 </ul>
                               ) : <span className="text-text-muted">no upcoming</span>}

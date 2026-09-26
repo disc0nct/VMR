@@ -34,6 +34,12 @@ import React from "react";
 //     it: no page may call bare `fetch(` for API data. It is a repo-wide scan
 //     with an explicit exempt list, not a "this file contains this string"
 //     assertion.
+//   • feature suites that used to live here were MOVED OUT, not duplicated:
+//     the maintenance-window cron cases are now in
+//     components/maintenance-calendar.test.ts, which drives the real calendar
+//     component through lib/hook-host. Nothing here could have caught
+//     `0 2 * * 9` still throwing the Policies page down, because that crash
+//     needs the grid and this file only ever called the parser.
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -193,73 +199,13 @@ describe("shared ErrorState is one component", () => {
   });
 });
 
-describe("maintenance-window cron (dow 7 is Sunday, not a crash)", () => {
-  // REPLACED a source-substring test that asserted the weekly grid computed
-  // cronNextOccurrences inside a useMemo. It passed for the wrong reason and
-  // said nothing about the crash it was filed next to: cron dow 7 (Sunday) was
-  // pushed un-normalised into a 0..6 bucket, so the perfectly valid window
-  // `0 2 * * 7` threw a TypeError and took the Policies page down.
-  it("parses both Sunday spellings to the same day-of-week", async () => {
-    const { parseCron, normalizeCronDow } = await import("../lib/maintenance-cron");
-    expect(parseCron("0 2 * * 0")?.dow).toBe(0);
-    expect(parseCron("0 2 * * 7")?.dow).toBe(0);
-    expect(normalizeCronDow(7)).toBe(0);
-    expect(parseCron("30 1 * * 6")?.dow).toBe(6);
-    expect(parseCron("0 3 * * *")?.dow).toBe(-1);
-  });
-
-  it("buckets a dow-7 window into Sunday instead of throwing", async () => {
-    const { windowsByDow } = await import("../lib/maintenance-cron");
-    const sunday = { cron: "0 2 * * 7", timezone: "UTC" };
-    const saturday = { cron: "0 2 * * 6", timezone: "UTC" };
-    let grid!: Record<number, typeof sunday[]>;
-    expect(() => { grid = windowsByDow([sunday, saturday]); }).not.toThrow();
-    expect(grid[0]).toHaveLength(1);
-    expect(grid[6]).toHaveLength(1);
-    // The key set is fixed: an unbounded push can never create a column 7.
-    expect(Object.keys(grid).map(Number).sort((a, b) => a - b)).toEqual([0, 1, 2, 3, 4, 5, 6]);
-  });
-
-  it("a daily window fills every column and a garbage cron is ignored, not fatal", async () => {
-    const { windowsByDow } = await import("../lib/maintenance-cron");
-    const grid = windowsByDow([{ cron: "0 3 * * *", timezone: "UTC" }, { cron: "not a cron", timezone: "UTC" }]);
-    for (let d = 0; d < 7; d++) expect(grid[d]).toHaveLength(1);
-  });
-
-  it("humanSchedule renders a dow-7 window as Sundays", async () => {
-    const { humanSchedule } = await import("../lib/maintenance-cron");
-    expect(humanSchedule({ cron: "0 2 * * 7", timezone: "UTC" })).toBe("Sundays at 02:00");
-    expect(humanSchedule({ cron: "0 2 * * 0", timezone: "UTC" })).toBe("Sundays at 02:00");
-    expect(humanSchedule({ cron: "15 23 * * 5", timezone: "UTC" })).toBe("Fridays at 23:15");
-    expect(humanSchedule({ cron: "0 4 * * *", timezone: "UTC" })).toBe("Daily at 04:00");
-    expect(humanSchedule({ cron: "0 2 * * 6 2027", timezone: "UTC" })).toBe("0 2 * * 6 2027");
-  });
-
-  it("cronNextOccurrences finds the next firings of a dow-7 window", async () => {
-    const { cronNextOccurrences } = await import("../lib/maintenance-cron");
-    // From a known Wednesday, the next Sunday 02:00 UTC.
-    const from = new Date("2026-09-23T00:00:00.000Z");
-    const next = cronNextOccurrences({ cron: "0 2 * * 7", timezone: "UTC" }, 2, from);
-    expect(next.length).toBe(2);
-    for (const d of next) {
-      expect(d.getUTCDay()).toBe(0);
-      expect(d.getUTCHours()).toBe(2);
-      expect(d.getTime()).toBeGreaterThan(from.getTime());
-    }
-  });
-
-  it("cronNextOccurrences skips blacked-out dates", async () => {
-    const { cronNextOccurrences } = await import("../lib/maintenance-cron");
-    const from = new Date("2026-09-23T00:00:00.000Z");
-    const plain = cronNextOccurrences({ cron: "0 2 * * 7", timezone: "UTC" }, 1, from);
-    const blackedOut = cronNextOccurrences(
-      { cron: "0 2 * * 7", timezone: "UTC", blackouts: [plain[0].toISOString().slice(0, 10)] },
-      1,
-      from,
-    );
-    expect(blackedOut[0].getTime()).toBeGreaterThan(plain[0].getTime());
-  });
-});
+// The maintenance-window cron cases that used to sit here MOVED to
+// components/maintenance-calendar.test.ts. They were behavioural already, but
+// they only ever exercised lib/maintenance-cron in isolation, and this file is
+// a mixed-bag net rather than a home for a feature. That suite drives the real
+// calendar through lib/hook-host and asserts on its element tree, which is what
+// caught `0 2 * * 9` still throwing the policy page down - a crash that needed
+// the grid, so nothing here could ever have seen it.
 
 describe("lifecycle summary — an absent answer is not a clean fleet", () => {
   it("refuses a blank/undefined payload instead of reporting 0% EOL", async () => {
