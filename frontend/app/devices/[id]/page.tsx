@@ -20,6 +20,13 @@ import { pkgCell } from "../../../lib/finding-package";
 import { submitRemediationTask } from "../../../components/remediation-actions";
 import { RemediateKbModal } from "../../../components/remediate-kb-modal";
 import { resolveRollbackTarget, rollbackTargetLabel } from "../../../lib/device-rollback";
+import {
+  FINDING_STATUS_ALL,
+  FINDING_STATUS_TABS,
+  findingStatusRequestParam,
+  isOperatorClosedFindingStatus,
+  isSettledFindingStatus,
+} from "../../../lib/finding-status";
 
 
 const NO_EVIDENCE_MSG = "No evidence recorded yet — run a remediation and verify to generate before/after attestation";
@@ -125,7 +132,7 @@ export default function DevicePage() {
   // device, severity, FirstSeen window, status tabs, risk slider). Device is
   // locked to this host; everything else filters server-side like /findings.
   const [dSeverity, setDSeverity] = useState("All");
-  const [dStatus, setDStatus] = useState("All");
+  const [dStatus, setDStatus] = useState(FINDING_STATUS_ALL);
   const [dRiskMin, setDRiskMin] = useState(0);
   const [dKev, setDKev] = useState(false);
   const [dDateFrom, setDDateFrom] = useState("");
@@ -265,8 +272,12 @@ export default function DevicePage() {
     }
     if (dDateFrom) p.set("firstSeen_from", dDateFrom);
     if (dDateTo) p.set("firstSeen_to", dDateTo);
-    if (dStatus !== "All") p.set("status", dStatus.toLowerCase() === "verified" ? "verified" : dStatus);
-    if (dStatus.toLowerCase() === "dismissed") p.set("includeDismissed", "true");
+    const dStatusParam = findingStatusRequestParam(dStatus);
+    if (dStatusParam) p.set("status", dStatusParam);
+    // Every operator-closed status needs the hidden rows asked for explicitly.
+    // This used to name only `dismissed`, so the two other closed statuses
+    // answered with a server-side default that EXCLUDES them.
+    if (isOperatorClosedFindingStatus(dStatus)) p.set("includeDismissed", "true");
     if (dSort && ["risk", "sla", "cve", "status", "firstSeen"].includes(dSort.column)) {
       p.set("sort", dSort.column);
       p.set("dir", dSort.dir);
@@ -413,9 +424,17 @@ export default function DevicePage() {
   }
 
   // Remediation target: operator picks which finding (dropdown, default first).
-  // Actionable (open, non-OS) findings first; fall back to the full list minus
-  // OS findings (a pkg_update task can never fix an OS build).
-  const remOptions = findings.filter((f: any) => !["dismissed", "verified", "verified_fixed"].includes(f.status) && !(f?.evidenceJson?.os));
+  // Actionable (not settled, non-OS) findings first; fall back to the full list
+  // minus OS findings (a pkg_update task can never fix an OS build).
+  //
+  // DERIVED, and the old hand-typed array was WRONG, not merely duplicated: it
+  // excluded only `dismissed`, `verified` and `verified_fixed`, so a finding an
+  // operator had marked `false_positive` or had `risk_accepted` was still
+  // offered here as a patching target. The server will not move a closed
+  // finding, so the task that follows can only fail - and the operator is the
+  // one who has to explain it. `isSettledFindingStatus` is the server's own
+  // `FINDING_SETTLED`, which covers all three operator-closed statuses.
+  const remOptions = findings.filter((f: any) => !isSettledFindingStatus(f.status) && !(f?.evidenceJson?.os));
   const remList = remOptions.length ? remOptions : findings.filter((f: any) => !(f?.evidenceJson?.os));
   const remTarget = remList.find((f: any) => f.id === remFindingId) || remList[0];
 
@@ -1072,22 +1091,39 @@ export default function DevicePage() {
                   </DatePicker>
                 </div>
               </div>
-              {/* FE-C006: six `whitespace-nowrap` tabs cannot shrink, so without an
-                  overflow region the tail (Failed) is silently clipped off the card
-                  at tablet/mobile widths. `min-w-0` on the column plus an
+              {/* FE-C006: `whitespace-nowrap` tabs cannot shrink, so without an
+                  overflow region the tail is silently clipped off the card at
+                  tablet/mobile widths. `min-w-0` on the column plus an
                   `overflow-x-auto` region keeps every status reachable - focusing a
                   tab scrolls it into view - instead of pushing the whole filter bar
-                  past the card edge. */}
+                  past the card edge.
+
+                  The tab ids are DERIVED from the one server vocabulary
+                  (lib/finding-status.ts). The hand-written list here was SIX of the
+                  ten statuses, so on this page a finding that was `in_progress`,
+                  `remediation_approved`, `false_positive` or `risk_accepted` could
+                  not be isolated at all: the row was visible under "All" and under
+                  no tab whatsoever, which is how an analyst ends up reporting "the
+                  device page is missing my false positives" when the filter strip
+                  simply never had one. */}
               <div className="flex min-w-0 max-w-full flex-col gap-1">
                 <span className="block text-2xs font-mono uppercase tracking-wide text-text-muted">Status</span>
-                <div className="min-w-0 max-w-full overflow-x-auto">
+                <div
+                  className="min-w-0 max-w-full overflow-x-auto overscroll-x-contain"
+                  role="group"
+                  aria-label="Status filter"
+                  // A scrollable region that is not focusable is unreachable by
+                  // keyboard: only the tabs inside it take focus, and a tab scrolled
+                  // out of view cannot be scrolled TO without a focusable ancestor.
+                  tabIndex={0}
+                >
                   <Tabs
-                    selectedKey={dStatus === "All" ? "All" : dStatus.toLowerCase()}
+                    selectedKey={dStatus === FINDING_STATUS_ALL ? FINDING_STATUS_ALL : dStatus.toLowerCase()}
                     onSelectionChange={(k) => setDStatus(String(k))}
                   >
                     <Tabs.ListContainer>
                       <Tabs.List aria-label="Status">
-                        {["All", "open", "triaged", "dismissed", "verified", "failed"].map(tab => (
+                        {[FINDING_STATUS_ALL, ...FINDING_STATUS_TABS].map(tab => (
                           <Tabs.Tab key={tab} id={tab} className="capitalize mono text-xs whitespace-nowrap">
                             {humanStatus(tab)}
                             <Tabs.Indicator />

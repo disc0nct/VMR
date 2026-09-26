@@ -45,6 +45,7 @@ import type { SortDescriptor } from "@heroui/react";
 import { parseDate } from "@internationalized/date";
 import { ArrowUpCircle, Check, ChevronRight, EyeOff, FileText, LayoutGrid, Package, RotateCcw, Tag, Wrench, X } from "lucide-react";
 import { FaCheckCircle, FaExclamationTriangle, FaTimesCircle, FaHourglassHalf, FaQuestionCircle, FaShieldAlt, FaBan } from "react-icons/fa";
+import type { IconType } from "react-icons";
 import { fetchApi } from "../../components/api";
 import { submitRemediationTask } from "../../components/remediation-actions";
 import { RemediateKbModal } from "../../components/remediate-kb-modal";
@@ -62,22 +63,46 @@ import {
   useDraftQuery,
 } from "../../lib/filter-query";
 import { isOperatorClosedStatus, MIN_JUSTIFICATION_CHARS, triageBlocker, triageSubmitDisabled } from "../../lib/findings-triage";
+import {
+  FINDING_STATUS_ALL,
+  FINDING_STATUS_TABS,
+  findingStatusRequestParam,
+  findingStatusSelectionFrom,
+  isOperatorClosedFindingStatus,
+  isSettledFindingStatus,
+} from "../../lib/finding-status";
 
 
 type Filters = {
   kev: boolean;
   riskMin: number;
   group: string;
-  status: string; // All | open | triaged | in_progress | dismissed | false_positive | risk_accepted | verified | failed
+  /** A tab id from FINDING_STATUS_TABS, or FINDING_STATUS_ALL. Derived - see
+   *  `lib/finding-status.ts`; this is NOT a place to spell out a status. */
+  status: string;
 };
 
-/** Status tab ids the filter bar can select. The URL parser whitelists
- *  against this list so ?status=<junk> falls back to "All" rather than
- *  filtering the table to a value no tab can show. */
-const STATUS_TABS = [
-  "All", "open", "triaged", "in_progress", "dismissed",
-  "false_positive", "risk_accepted", "verified", "failed",
-] as const;
+/**
+ * The status tab icons, keyed by the derived tab ids.
+ *
+ * Presentation only - which glyph reads best for "remediation approved" is a
+ * judgement, not a vocabulary fact, and the KEYS are the derived ids rather
+ * than a hand-typed list. A new server status renders with no icon until
+ * somebody picks one, which is visible and harmless; the strip's id set is
+ * pinned to the server's by `app/status-tabs.test.tsx`, so nothing can be
+ * MISSING, and an un-iconed tab cannot be mistaken for an un-filtered one.
+ */
+const STATUS_TAB_ICONS: Record<string, IconType> = {
+  open: FaHourglassHalf,
+  triaged: FaQuestionCircle,
+  remediation_approved: FaShieldAlt,
+  in_progress: FaHourglassHalf,
+  verified_fixed: FaCheckCircle,
+  failed: FaBan,
+  dismissed: FaTimesCircle,
+  false_positive: FaExclamationTriangle,
+  risk_accepted: FaShieldAlt,
+};
 
 function pkgOf(f: any): string {
   // Canonical chain (mirror of backend/src/lib/finding-package.ts): software >
@@ -155,7 +180,11 @@ function buildTree(list: any[], nameById: Record<string, string>): RowNode[] {
         count: members.length,
         maxRisk: Math.max(...risks),
         kev: members.some((m: any) => !!m.vulnerability?.kev),
-        openCount: members.filter((m: any) => !["verified", "verified_fixed", "dismissed", "false_positive", "risk_accepted"].includes(String(m.status || ""))).length,
+        // DERIVED: `FINDING_SETTLED` is the server's own "this finding is done"
+        // set. It was spelled out here as a sixth copy of a list the server
+        // derives once, which is exactly how the evidence-verdict drift and the
+        // attestation vocabulary happened.
+        openCount: members.filter((m: any) => !isSettledFindingStatus(m.status)).length,
       },
       finding: null,
       children: members.map((m: any) => ({ id: String(m.id), group: null, finding: m, children: [] as RowNode[] })),
@@ -182,7 +211,7 @@ export default function FindingsPage() {
   const [refreshing, setRefreshing] = useState(false);
   const [groups, setGroups] = useState<string[]>([]);
   const [devices, setDevices] = useState<any[]>([]);
-  const [filters, setFilters] = useState<Filters>({ kev: false, riskMin: 0, group: "", status: "All" });
+  const [filters, setFilters] = useState<Filters>({ kev: false, riskMin: 0, group: "", status: FINDING_STATUS_ALL });
   // Search text is TWO values: `draft` tracks the input per keystroke and
   // `submitted` is what a request is allowed to use. Commits are debounced
   // (SEARCH_DEBOUNCE_MS) and carry a generation, so a burst of keystrokes
@@ -388,14 +417,9 @@ export default function FindingsPage() {
     if (deviceFilter) params.set("deviceId", deviceFilter);
     if (dateFrom) params.set("firstSeen_from", dateFrom);
     if (dateTo) params.set("firstSeen_to", dateTo);
-    const stNorm = filters.status.toLowerCase();
-    if (filters.status !== "All") {
-      // Verified tab covers both `verified` and `verified_fixed` — the server
-      // expands status=verified into an IN-clause over both, so it goes over
-      // the wire like every other tab.
-      params.set("status", stNorm === "verified" ? "verified" : filters.status);
-    }
-    if (["dismissed", "false_positive", "risk_accepted"].includes(stNorm)) params.set("includeDismissed", "true");
+    const statusParam = findingStatusRequestParam(filters.status);
+    if (statusParam) params.set("status", statusParam);
+    if (isOperatorClosedFindingStatus(filters.status)) params.set("includeDismissed", "true");
     // sorting (server-side; default KEV-first when unset)
     if (sortDescriptor) {
       const col = String(sortDescriptor.column);
@@ -532,7 +556,12 @@ export default function FindingsPage() {
       kev: queryFlag(),
       riskMin: queryNum(0, 100, 0),
       group: queryStr(),
-      status: queryEnum(STATUS_TABS, "All"),
+      // Whitelist AND canonicalise in one step: `findingStatusSelectionFrom`
+      // turns the verified alias class into the one tab that covers it and
+      // drops junk, so `selectedKey` can never name a tab that is not rendered
+      // (a raw parse left the strip showing NOTHING selected while the table
+      // was filtered). See lib/finding-status.ts.
+      status: (raw) => findingStatusSelectionFrom(raw),
       deviceId: queryStr(),
       severity: queryEnum(["All", "Critical", "High", "Medium", "Low"], "All"),
       q: queryStr(),
@@ -1063,81 +1092,59 @@ export default function FindingsPage() {
                 </DatePicker>
               </div>
             </div>
-            {/* Status tabs */}
+            {/* Status tabs - the strip is DERIVED from the one server vocabulary
+                (lib/finding-status.ts), so a status the server can return is a
+                status this page can filter by. Two of the ten were previously
+                missing here AND on the device page, which meant an operator
+                could not isolate an `in_progress` or `false_positive` finding at
+                all: the rows were there under "All" and under no tab at all.
+                Same FE-C006 shape as the device page: nine `whitespace-nowrap`
+                tabs cannot shrink, so without a scroll region the tail (Failed,
+                Dismissed, False positive, Risk accepted) is silently pushed off
+                the card at tablet/mobile widths. `min-w-0` on the column plus the
+                focusable `overflow-x-auto` region keeps every tab reachable -
+                focusing or arrowing to a tab scrolls it into view - instead of
+                pushing the whole filter bar past the card edge. */}
             <div className="flex min-w-0 max-w-full flex-col gap-1">
               <span className="block text-2xs font-mono uppercase tracking-wide text-text-muted">Status</span>
+              <div
+                className="min-w-0 max-w-full overflow-x-auto overscroll-x-contain"
+                role="group"
+                aria-label="Status filter"
+                // A scrollable region that is not focusable is unreachable by
+                // keyboard: only the tabs inside it take focus, and a tab scrolled
+                // out of view cannot be scrolled TO without a focusable ancestor.
+                tabIndex={0}
+              >
               <Tabs
-                selectedKey={filters.status === "All" ? "All" : filters.status.toLowerCase()}
+                selectedKey={filters.status === FINDING_STATUS_ALL ? FINDING_STATUS_ALL : filters.status.toLowerCase()}
                 onSelectionChange={(k) => setFilters(s => ({ ...s, status: String(k) }))}
               >
                 <Tabs.ListContainer>
                   <Tabs.List aria-label="Status">
-                    <Tabs.Tab key="All" id="All" className="capitalize mono text-xs whitespace-nowrap">
+                    <Tabs.Tab key={FINDING_STATUS_ALL} id={FINDING_STATUS_ALL} className="capitalize mono text-xs whitespace-nowrap">
                       <span className="flex items-center gap-1">
                         <LayoutGrid size={12} className="shrink-0" aria-hidden="true" />
-                        {humanStatus("All")}
+                        {humanStatus(FINDING_STATUS_ALL)}
                       </span>
                       <Tabs.Indicator />
                     </Tabs.Tab>
-                    <Tabs.Tab key="open" id="open" className="capitalize mono text-xs whitespace-nowrap">
-                      <span className="flex items-center gap-1">
-                        <FaHourglassHalf className="shrink-0 mr-1 text-base" aria-hidden="true" />
-                        {humanStatus("open")}
-                      </span>
-                      <Tabs.Indicator />
-                    </Tabs.Tab>
-                    <Tabs.Tab key="triaged" id="triaged" className="capitalize mono text-xs whitespace-nowrap">
-                      <span className="flex items-center gap-1">
-                        <FaQuestionCircle className="shrink-0 mr-1 text-base" aria-hidden="true" />
-                        {humanStatus("triaged")}
-                      </span>
-                      <Tabs.Indicator />
-                    </Tabs.Tab>
-                    <Tabs.Tab key="in_progress" id="in_progress" className="capitalize mono text-xs whitespace-nowrap">
-                      <span className="flex items-center gap-1">
-                        <FaHourglassHalf className="shrink-0 mr-1 text-base" aria-hidden="true" />
-                        {humanStatus("in_progress")}
-                      </span>
-                      <Tabs.Indicator />
-                    </Tabs.Tab>
-                    <Tabs.Tab key="dismissed" id="dismissed" className="capitalize mono text-xs whitespace-nowrap">
-                      <span className="flex items-center gap-1">
-                        <FaTimesCircle className="shrink-0 mr-1 text-base" aria-hidden="true" />
-                        {humanStatus("dismissed")}
-                      </span>
-                      <Tabs.Indicator />
-                    </Tabs.Tab>
-                    <Tabs.Tab key="false_positive" id="false_positive" className="capitalize mono text-xs whitespace-nowrap">
-                      <span className="flex items-center gap-1">
-                        <FaExclamationTriangle className="shrink-0 mr-1 text-base" aria-hidden="true" />
-                        {humanStatus("false_positive")}
-                      </span>
-                      <Tabs.Indicator />
-                    </Tabs.Tab>
-                    <Tabs.Tab key="risk_accepted" id="risk_accepted" className="capitalize mono text-xs whitespace-nowrap">
-                      <span className="flex items-center gap-1">
-                        <FaShieldAlt className="shrink-0 mr-1 text-base" aria-hidden="true" />
-                        {humanStatus("risk_accepted")}
-                      </span>
-                      <Tabs.Indicator />
-                    </Tabs.Tab>
-                    <Tabs.Tab key="verified" id="verified" className="capitalize mono text-xs whitespace-nowrap">
-                      <span className="flex items-center gap-1">
-                        <FaCheckCircle className="shrink-0 mr-1 text-base" aria-hidden="true" />
-                        {humanStatus("verified")}
-                      </span>
-                      <Tabs.Indicator />
-                    </Tabs.Tab>
-                    <Tabs.Tab key="failed" id="failed" className="capitalize mono text-xs whitespace-nowrap">
-                      <span className="flex items-center gap-1">
-                        <FaBan className="shrink-0 mr-1 text-base" aria-hidden="true" />
-                        {humanStatus("failed")}
-                      </span>
-                      <Tabs.Indicator />
-                    </Tabs.Tab>
+                    {FINDING_STATUS_TABS.map(tab => {
+                      const Icon = STATUS_TAB_ICONS[tab];
+                      return (
+                        <Tabs.Tab key={tab} id={tab} className="capitalize mono text-xs whitespace-nowrap">
+                          <span className="flex items-center gap-1">
+                            {Icon ? <Icon className="shrink-0 mr-1 text-base" aria-hidden="true" /> : null}
+                            {humanStatus(tab)}
+                          </span>
+                          <Tabs.Indicator />
+                        </Tabs.Tab>
+                      );
+                    })}
                   </Tabs.List>
                 </Tabs.ListContainer>
               </Tabs>
+              </div>
             </div>
             {/* Risk slider — ml-auto pins slider + KEV toggle to the right edge */}
             <div className="ml-auto min-w-[160px]">

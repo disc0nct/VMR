@@ -54,6 +54,24 @@ import {
 import { dispatchOutcome, resultStatusChip } from "../../lib/remediation-contract";
 import { ResultAttestationChip, ResultProofSummary } from "../../components/remediation-proof";
 
+/**
+ * The RemediationTASK status filter, in the server's own queue order.
+ *
+ * THIS IS NOT THE FINDING VOCABULARY and must not be confused with it: it is
+ * `RemediationTask.status`, which has a different lifecycle (it carries
+ * `rolled_back` and `cancelled`, which no Finding can be). The Finding
+ * vocabulary lives in `lib/finding-status.ts` and is derived from
+ * `backend/src/lib/statuses.ts`; do not merge the two lists.
+ *
+ * Unlike the finding vocabulary, this one has NO single definition anywhere to
+ * derive from: there is no `lib/task-statuses.ts` on the server, and the only
+ * other statement of it is the `RemediationTask["status"]` type union in
+ * `shared/types.ts` - which is already STALE, because it lists neither
+ * `verify_failed` nor `rejected` and both are statuses this page filters on and
+ * the server produces. Until a runtime list exists to import, this stays a
+ * local list, and the honest fix is a `shared/` declaration plus a parity test
+ * rather than another copy. Recorded as a concern, not fixed here.
+ */
 const STATUSES = ["All", "pending_approval", "scheduled", "in_progress", "success", "verified", "failed", "verify_failed", "rolled_back", "rejected", "cancelled"] as const;
 
 // Status-tab icons: monochrome (no color utilities — inherit tab text color).
@@ -662,7 +680,15 @@ export default function RemediationsPage() {
             </div>
           }
         >
-          <div className="min-w-0 max-w-full">
+          <div
+            className="min-w-0 max-w-full overflow-x-auto overscroll-x-contain"
+            role="group"
+            aria-label="Status filter"
+            // A scrollable region that is not focusable is unreachable by
+            // keyboard: only the tabs inside it take focus, and a tab scrolled
+            // out of view cannot be scrolled TO without a focusable ancestor.
+            tabIndex={0}
+          >
             <Tabs
               selectedKey={statusFilter}
               onSelectionChange={(k) => setStatusFilter(String(k))}
@@ -675,8 +701,12 @@ export default function RemediationsPage() {
                     return (
                       // Tighten horizontal padding via inline style: the
                       // .tabs__tab BEM rule sets px-4 unlayered, so a px-*
-                      // utility would lose the cascade. 11 tabs must fit the
-                      // card width or Cancelled scrolls out of view.
+                      // utility would lose the cascade. The eleven tabs are NOT
+                      // expected to fit the card width - the scroll region around
+                      // the list is what keeps the tail (Verify failed, Rolled
+                      // back, Rejected, Cancelled) reachable, and the old comment
+                      // here treated "Cancelled must fit" as the requirement,
+                      // which is a requirement no width can satisfy.
                       <Tabs.Tab key={s} id={s} className="mono text-2xs whitespace-nowrap" style={{ paddingInline: 10 }}>
                         <span className="flex items-center gap-1">
                           {Icon ? <Icon size={12} className="shrink-0" aria-hidden="true" /> : null}

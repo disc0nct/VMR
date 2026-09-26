@@ -47,6 +47,19 @@ const DEFERRED: Record<string, string> = {
   "posture-actions.spec.ts":
     "authored in P2 Task 7, never executed: config testMatch is 'e2e.spec.ts'. " +
     "Needs a live stack run before its selectors can be trusted.",
+  // Authored in P2 Task 5 to cover the findings / remediations / device status
+  // tabs. testMatch is now an EXPLICIT LIST, and widening it is the right way to
+  // make a spec real coverage - but doing that for this one is not free: it needs a
+  // live stack plus a browser, and this machine cannot install one
+  // (chromium_headless_shell version mismatch, and `npx playwright install` fails
+  // on egress). So it is deferred WITH THE REASON rather than quietly widening the
+  // list to a glob that would collect every spec nobody has ever run. Removing this
+  // entry makes spec-collection.test.ts fail, naming this file.
+  "responsive-tabs.spec.ts":
+    "authored in P2 Task 5, never executed: testMatch is an explicit list that " +
+    "does not include it, and widening the list needs a browser this box cannot " +
+    "install. Its selectors are UNPROVEN - treat any claim that it passes as " +
+    "unverified until it is run against a live stack.",
 };
 
 function specFiles(): string[] {
