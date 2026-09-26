@@ -25,6 +25,14 @@
 #   powershell -NoProfile -ExecutionPolicy Bypass -Command "Invoke-Pester -Path backend\scripts\backup-restore.contract.test.ps1 -EnableExit"
 # (Written for Pester 3.4/4 `Should` syntax, which is what ships in the
 # Windows image; Pester 5 needs `Should -Be`, so pin your runner accordingly.)
+#
+# IN CI: the `e2e-contract` job in .github/workflows/ci.yml runs this on
+# windows-latest with Pester 4.10.1 pinned, in the same job as
+# backend\e2e-test.contract.test.ps1. It is a .ps1, so it matched no vitest
+# include pattern and was in NO automated runner - which is the wrong direction
+# for the suite that covers surviving the loss of the database. It needs no
+# server and binds no port. A SKIP is treated as a hard failure there, so a run
+# that quietly skipped everything cannot report success.
 [CmdletBinding()]
 param()
 

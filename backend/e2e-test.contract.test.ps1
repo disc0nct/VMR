@@ -38,6 +38,14 @@
 # Run (Pester 3.4/4 `Should` syntax, which is what ships in the Windows image;
 # Pester 5 needs `Should -Be`, so pin your runner accordingly):
 #   powershell -NoProfile -ExecutionPolicy Bypass -Command "Invoke-Pester -Script backend\e2e-test.contract.test.ps1 -EnableExit"
+#
+# IN CI: the `e2e-contract` job in .github/workflows/ci.yml runs this on
+# windows-latest with Pester 4.10.1 pinned. Windows-only by construction (it
+# links node_modules with `mklink /J` so `npx tsx`/`npx tsc` resolve inside the
+# fake root), which is why it needs its own runner rather than joining the
+# ubuntu jobs. The job treats a SKIP as a hard failure: a busy 3000/3001 makes
+# this suite raise Set-TestInconclusive, and a skip is not a failure, so a run in
+# which every test skipped would otherwise report success and prove nothing.
 [CmdletBinding()]
 param()
 
