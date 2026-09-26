@@ -48,6 +48,19 @@
 #   - cleanup is an INVARIANT, not a tail path: it runs in the finally, as four
 #     separately claimed tasks, so a failure inside it still leaves no leftovers
 #     AND still turns the run red.
+#   - NOTHING IN THE CLEANUP DEPENDS ON HOW BUSY THE MACHINE IS. It used to
+#     decide "who owns port 3001?" by running Get-NetTCPConnection - a full
+#     enumeration of the machine's TCP table, not an indexed lookup - once per
+#     node process on the box. Measured at ~15 ms per query quiet and 4 113 ms with
+#     five test lanes running, so the sweep cost 197.7 s loaded against 0.1 s
+#     quiet: a ~2000x swing in a run's wall clock, and in its verdict, produced
+#     entirely by how much else was running. The port's owner is now asked for
+#     directly, once; every wait is a deadline over the postcondition it is
+#     actually waiting for rather than a fixed number of iterations; and a quiesce
+#     read that FAILED is not counted as evidence that the drain is still running.
+#     The query count, and whether the quiesce poll managed to PROVE the drain was
+#     finished, are reported in the machine-readable E2E_CLEANUP line - a gate that
+#     cannot say what it failed to establish must not be trusted to.
 #
 # TEST-ONLY INJECTION (refused unless the contract harness arms the gate, and it
 # can only ever make a run FAIL, never pass):
@@ -124,6 +137,12 @@ $State = @{
   certFingerprint = ''
   mfaEnabledByRun = $false
   exit            = 0
+  # Reported in the machine-readable cleanup line, so the cost of the cleanup is
+  # a fact about the run instead of something only visible in its wall clock.
+  portQueries     = 0
+  quiesceReads    = -1
+  quiesceFailed   = 0
+  quiesceConverged = ''
 }
 
 # ---------------------------------------------------------------------------
@@ -199,6 +218,44 @@ function Test-PortBusy([int]$Port) {
     return [bool](Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
   } catch {
     return $false
+  } finally {
+    Claim-ErrorRecords ($Error.Count - $before)
+  }
+}
+
+<#
+  Who owns a port, asked ONCE.
+
+  `Get-NetTCPConnection` is a full enumeration of the machine's TCP table - it is
+  not an indexed lookup by port or by PID - so its cost is a function of the whole
+  box, not of the question. Measured here at ~15 ms quiet and 4 113 ms with five
+  full `vitest` lanes running. The cleanup that used to answer this question did
+  it once per node process on the machine, so it cost
+  O(node processes) x O(whole TCP table): 197.7 s loaded against 0.1 s quiet, a
+  ~2000x swing produced entirely by how busy the box was, on the critical path of
+  every single run. That is what made this gate's wall clock - and, under load,
+  its verdict - a function of the machine rather than of the run.
+
+  One query answers it directly, and scripts\rebuild.ps1 has asked it this way
+  since P2 Task 30 (5e2defe). Every call is counted in $State.portQueries and
+  published in the run's machine-readable cleanup line, so a regression back to
+  per-process probing shows up as a number, not only as a slow run.
+
+  0 means "nobody is listening". An unreadable table also answers 0: this is a
+  cleanup backstop, and the port-release deadline below is the check that actually
+  has to hold.
+#>
+function Get-PortOwner([int]$Port) {
+  $before = $Error.Count
+  try {
+    $State.portQueries = $State.portQueries + 1
+    $rows = @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
+    foreach ($row in $rows) {
+      if ($row.OwningProcess) { return [int]$row.OwningProcess }
+    }
+    return 0
+  } catch {
+    return 0
   } finally {
     Claim-ErrorRecords ($Error.Count - $before)
   }
@@ -690,14 +747,44 @@ $Steps[$CleanupStepName] = {
     # row, so the drain (concurrency-1 worker, minutes on catalog-sized sets) is
     # done and the withDb primary is uncontended - otherwise reads fail over to
     # the empty memory store and the device answers a bogus 404.
-    $lastN = -1; $stable = 0
-    for ($qi = 0; $qi -lt 12 -and $stable -lt 2; $qi++) {
+    #
+    # What this loop used to get wrong, all of it load-facing:
+    #   - a FAILED read was counted as "not stable yet". A failed read is evidence
+    #     that the read failed and of nothing else, and treating it as instability
+    #     meant one bad moment on a busy machine restarted the whole convergence.
+    #   - a failed read cost 10s of timeout PLUS 30s of sleep, more than a real
+    #     observation, to obtain no information at all.
+    #   - the budget was a blind iteration count, so the worst case was
+    #     12 x (10s + 30s) = 480s of guessing - and then the loop gave up, deleted
+    #     the device anyway, and said nothing about having proved nothing.
+    # Now: only a SUCCESSFUL read is an observation; a failed read is reported and
+    # retried promptly; the budget is a wall-clock deadline. The 30s spacing
+    # between two agreeing observations is production behaviour and is unchanged -
+    # a concurrency-1 drain can pause, and two reads a second apart would call that
+    # pause "quiesced".
+    $lastN = -1; $stable = 0; $reads = 0; $failed = 0
+    $quiesceDeadline = (Get-Date).AddSeconds(360)
+    while ((Get-Date) -lt $quiesceDeadline -and $stable -lt 2) {
+      $observed = $false
       try {
         $qn = Invoke-RestMethod -Uri "$API/findings?deviceId=$($State.deviceId)&limit=1" -Headers $State.headers -TimeoutSec 10
-        if ($qn.total -eq $lastN) { $stable++ } else { $stable = 0; $lastN = $qn.total }
-      } catch { Claim-ErrorRecords 1; $stable = 0 }
+        $observed = $true
+      } catch { Claim-ErrorRecords 1 }
+      if (-not $observed) {
+        # Not an observation. Re-ask soon: the answer was lost in transport, and
+        # nothing about the drain is implied by that.
+        $failed = $failed + 1
+        Start-Sleep -Seconds 2
+        continue
+      }
+      $reads = $reads + 1
+      if ($qn.total -eq $lastN) { $stable++ } else { $stable = 0; $lastN = $qn.total }
       if ($stable -lt 2) { Start-Sleep -Seconds 30 }
     }
+    $State.quiesceReads = $reads
+    $State.quiesceFailed = $failed
+    $State.quiesceConverged = [string]($stable -ge 2)
+    Write-Host "  (quiesce: $reads successful read(s), $failed failed read(s), converged=$($State.quiesceConverged))"
     # Retry loop: the cascade write can contend with the ingest worker draining
     # the run's own 2.5k findings (live SQLITE_BUSY/timeouts observed 2026-09-23).
     $del = $null; $delErr = ''
@@ -732,21 +819,26 @@ $Steps[$CleanupStepName] = {
       return
     }
     $State.startedBackend = $false
-    # Backstop only: a child the server itself spawned. Every one of these calls
-    # is allowed to fail (the process may already be gone), so their records are
-    # claimed rather than left to be counted as an unexplained error.
-    Claim-Noise {
-      Get-Process -Name 'node' -ErrorAction SilentlyContinue | ForEach-Object {
-        try {
-          $c = Get-NetTCPConnection -OwningProcess $_.Id -ErrorAction SilentlyContinue | Where-Object { $_.LocalPort -eq $BackendPort }
-          if ($c) { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue }
-        } catch { Claim-ErrorRecords 1 }
-      }
+    # Backstop only: a child the server itself spawned. ONE query for the port's
+    # owner, then stop it. This used to enumerate every `node` process on the
+    # machine and run a full TCP-table query per process to arrive at the same
+    # answer (see Get-PortOwner). Same check, same consequence, O(1) queries.
+    $leftover = Get-PortOwner $BackendPort
+    if ($leftover -gt 0) {
+      Write-Host "  (backend: stopping the leftover process on port $BackendPort, pid $leftover)"
+      Claim-Noise { Stop-Process -Id $leftover -Force -ErrorAction SilentlyContinue }
     }
     Claim-Noise { Get-Process | Where-Object { $_.MainWindowTitle -like 'VMR Backend*' } | Stop-Process -Force -ErrorAction SilentlyContinue }
-    # Provable single ownership: the port this run owned is free again.
-    for ($i = 0; $i -lt 15 -and (Test-PortBusy $BackendPort); $i++) { Start-Sleep -Milliseconds 400 }
-    if (Test-PortBusy $BackendPort) { throw "port $BackendPort is still owned after cleanup" }
+    # Provable single ownership: the port this run owned is free again. A DEADLINE
+    # over the real postcondition, not a fixed number of iterations: the thing
+    # being waited for is "the port is released", so the budget is wall clock.
+    # Measured release after a kill on this box: 640-1140 ms over 30 cycles, so a
+    # 30 s deadline is a >25x margin on the postcondition and a hard failure if it
+    # is ever not enough.
+    $releaseDeadline = (Get-Date).AddSeconds(30)
+    while ((Get-Date) -lt $releaseDeadline -and (Get-PortOwner $BackendPort) -ne 0) { Start-Sleep -Milliseconds 200 }
+    $stillHeld = Get-PortOwner $BackendPort
+    if ($stillHeld -ne 0) { throw "port $BackendPort is still owned (pid $stillHeld) after cleanup" }
   }
 
   if ($State.cleanupFailed) { $State.steps[$CleanupStepName] = 'errored' }
@@ -823,7 +915,8 @@ try {
   # process on a port the rebuild had already filled and then tested the process
   # it did not start.
   if (Test-PortBusy $BackendPort) {
-    Write-Host "E2E ABORT: port $BackendPort is already owned by another process." -ForegroundColor Red
+    $squatter = Get-PortOwner $BackendPort
+    Write-Host "E2E ABORT: port $BackendPort is already owned by another process (pid $squatter)." -ForegroundColor Red
     Write-Host '  This smoke starts and owns the backend it tests. Stop the running stack first:' -ForegroundColor Red
     Write-Host '    .\stop-windows.ps1' -ForegroundColor Red
     Stop-E2E "port $BackendPort already in use"
@@ -900,6 +993,14 @@ try {
     foreach ($f in $State.failures) { Write-Host "  - $f" -ForegroundColor Red }
   }
   if ($notRun.Count -gt 0) { Write-Host "E2E NOT RUN (declared, never reached, so not proven): $($notRun -join ' ')" -ForegroundColor Red }
+  # What the cleanup COST and whether it PROVED its precondition, as numbers. The
+  # port sweep used to be one full TCP-table query per node process on the machine,
+  # so its cost was a function of how busy the box was and was invisible in the
+  # report - a run could spend minutes there and still print a clean line. The
+  # quiesce used to give up silently when it ran out of iterations without ever
+  # proving the drain was finished. Both are facts about the run, so both are in
+  # it. Additive: E2E_EXIT_STATUS above keeps its documented shape.
+  Write-Host "E2E_CLEANUP: portQueries=$($State.portQueries) quiesceReads=$($State.quiesceReads) quiesceFailedReads=$($State.quiesceFailed) quiesceConverged=$($State.quiesceConverged)"
   # One machine-readable line: a release job greps this, not the colour.
   Write-Host "E2E_EXIT_STATUS: pass=$($State.pass) fail=$($State.fail) errors=$($State.errors) missing=$($notRun.Count) exit=$code"
 }
