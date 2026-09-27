@@ -511,3 +511,50 @@ export function awxRefusalResponse(
 export function awxRefusalCode(reason: AwxRefusalReason): string {
   return AWX_MESSAGES[reason].code;
 }
+
+/* -------------------------------------------------------------------------- */
+/* The ladder, opened up                                                        */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * One row of the refusal ladder: which HTTP status an upstream refusal of this
+ * class answers with, and whether an identical retry can succeed without an
+ * operator changing something.
+ *
+ * WHY THIS IS EXPORTED (BE-045)
+ *
+ * `status` + `retryable` per upstream class is a fact about HTTP, not about
+ * AWX, and the integration delivery receipt (`modules/integration/provider-receipt.ts`)
+ * has to answer the same "which class of refusal is this" question for a SIEM,
+ * a ticketing system and a dashboard push. Restating the table there is how
+ * this repo produced the evidence-verdict drift, the attestation vocabulary
+ * drift, the second `resolveTrivyDir` and the second `stop-windows` inside a
+ * `.bat` — four restatements that all agreed on the day they were written. So
+ * the table below is defined ONCE, and both receipts read it.
+ *
+ * Purely additive: `classifyAwxLaunch` and `awxRefusalResponse` are untouched.
+ */
+export interface AwxRefusalSpec {
+  reason: AwxRefusalReason;
+  /** The HTTP status this class of upstream refusal answers with. */
+  status: number;
+  /** The stable code the AWX surfaces use. */
+  code: string;
+  /** Whether an identical retry can succeed without an operator changing something. */
+  retryable: boolean;
+  /** The AWX-flavoured sentence. A caller with a different upstream writes its own. */
+  text: string;
+}
+
+export function refusalSpec(reason: AwxRefusalReason): AwxRefusalSpec {
+  return { reason, ...AWX_MESSAGES[reason] };
+}
+
+/**
+ * Classify an upstream HTTP status into a refusal reason. The SINGLE mapping
+ * from "what did the far end answer" to "what does that mean", shared by the
+ * AWX launch receipt and the integration delivery receipt.
+ */
+export function refusalReasonForUpstreamStatus(status: number): AwxRefusalReason {
+  return refusalReasonFor(status);
+}

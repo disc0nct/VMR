@@ -188,6 +188,20 @@ function cefNote(host: any): string {
   return out.join(" | ");
 }
 
+/**
+ * The CEF dispatch RESULT line — the `role="status"` region the page announces
+ * after a dispatch. Read through the role rather than a class name, so a
+ * restyle cannot make this pass or fail for the wrong reason.
+ */
+function dispatchNote(host: any): string {
+  const out: string[] = [];
+  walk(host.tree(), (el) => {
+    if (el.props.role === "status") out.push(nodeText(el));
+    return undefined;
+  });
+  return out.filter((t) => /Dispatched|dispatch|NOT delivered/i.test(t)).join(" | ");
+}
+
 /* ================================================================== *
  * 1. A clean fleet — the control that exists FOR this case
  * ================================================================== */
@@ -333,6 +347,119 @@ describe("a findings read that failed — the action survives and says so", () =
     expect(treeHasText(host.tree(), /No open findings/i)).toBe(true);
     expect(cefNote(host)).toBe("");
     expect(providerTestButtons(host).length).toBe(6);
+  });
+});
+
+/* ================================================================== *
+ * 3b. BE-045 — a 2xx is not a dispatch                                   *
+ * ================================================================== */
+
+/**
+ * `defaultFetch`, with the dispatch POST's answer supplied per test. The rest of
+ * the wiring (the findings read, the dispatch poll) is untouched, so a test
+ * about the RESULT cannot pass by breaking the page.
+ */
+function fetchWithDispatchAnswer(
+  answer: { status: number; body: unknown },
+  open: ReturnType<typeof finding>[] = [finding("f-open-1", "CVE-2026-0001", 91)],
+) {
+  return vi.fn(async (input: unknown, init?: any) => {
+    const url = String(input);
+    const path = url.replace(/^https?:\/\/[^/]+\/api\/v1/, "");
+    if (path.startsWith("/integrations/dispatches") || path.startsWith("/integrations/logs")) return json(EMPTY_DISPATCHES);
+    if (path.startsWith("/findings")) return json(findingsBody(open));
+    if ((init?.method || "GET").toUpperCase() === "POST") {
+      let body: any = init?.body;
+      try { body = JSON.parse(String(init?.body ?? "{}")); } catch { body = init?.body; }
+      posts.push({ path, body });
+      return json(answer.body, answer.status);
+    }
+    return json({ error: `no fixture for ${path}` }, 404);
+  });
+}
+
+describe("BE-045: the CEF result is read from the receipt, not from the status code", () => {
+  it("says DISPATCHED when the receipt says the SIEM took the event", async () => {
+    vi.stubGlobal(
+      "fetch",
+      fetchWithDispatchAnswer({
+        status: 200,
+        body: {
+          provider: "wazuh",
+          delivered: true,
+          status: 202,
+          id: "evt-1",
+          integration: { outcome: "delivered", reason: null, requestSent: true, providerStatus: 202, providerId: "evt-1" },
+        },
+      }),
+    );
+    const host = await mount();
+
+    // POSITIVE CONTROL: the control EXISTS and is enabled, so the message below
+    // is about the answer, not about a missing button.
+    expect(cefButton(host).props.disabled).toBeFalsy();
+    const post = await clickCef(host);
+    expect(post!.body.format).toBe("CEF");
+
+    expect(dispatchNote(host)).toMatch(/^Dispatched /);
+    expect(dispatchNote(host)).toMatch(/CVE-2026-0001/);
+    expect(dispatchNote(host)).toMatch(/HTTP 202/);
+    expect(dispatchNote(host)).not.toMatch(/NOT delivered/i);
+  });
+
+  it("does NOT say DISPATCHED over an air-gapped 200 that delivered nothing", async () => {
+    // The exact answer `POST /integrations/wazuh/dispatch` gives when WAZUH_URL is
+    // unset. Pre-fix the page printed "Dispatched CEF for <CVE> to SIEM (stub if
+    // no WAZUH_URL)" over it, which is the console repeating a delivery that never
+    // happened.
+    vi.stubGlobal(
+      "fetch",
+      fetchWithDispatchAnswer({
+        status: 200,
+        body: {
+          provider: "wazuh",
+          delivered: false,
+          code: "INTEGRATION_NOT_CONFIGURED",
+          error: "wazuh is not configured on this server, so no request was made and nothing was delivered.",
+          integration: { outcome: "not-delivered", reason: "not-configured", requestSent: false, simulated: true, providerStatus: null, providerId: null },
+        },
+      }),
+    );
+    const host = await mount();
+
+    // POSITIVE CONTROL: a request really was sent (clickCef asserts it), and the
+    // control is present — so "the page did not say Dispatched" cannot be
+    // satisfied by a page whose button never fired.
+    expect(cefButton(host).props.disabled).toBeFalsy();
+    await clickCef(host);
+
+    expect(dispatchNote(host)).not.toMatch(/^Dispatched /);
+    expect(dispatchNote(host)).toMatch(/NOT delivered/i);
+    // ...and it names the reason, so the operator is not left guessing.
+    expect(dispatchNote(host)).toMatch(/not-configured/);
+  });
+
+  it("does NOT say DISPATCHED when the receipt reports a refused delivery", async () => {
+    vi.stubGlobal(
+      "fetch",
+      fetchWithDispatchAnswer({
+        status: 503,
+        body: {
+          provider: "wazuh",
+          delivered: false,
+          code: "INTEGRATION_DELIVERY_REFUSED",
+          error: "wazuh did not answer (connection failed or timed out).",
+          integration: { outcome: "not-delivered", reason: "unreachable", retryable: true, requestSent: true, providerStatus: null },
+        },
+      }),
+    );
+    const host = await mount();
+    expect(cefButton(host).props.disabled).toBeFalsy();
+    await clickCef(host);
+    // A 503 is not a 2xx, so this one is the pre-existing failure path — the
+    // point is that it reads as a FAILURE and never as a dispatch.
+    expect(dispatchNote(host)).toMatch(/failed|NOT delivered/i);
+    expect(dispatchNote(host)).not.toMatch(/^Dispatched /);
   });
 });
 

@@ -16,9 +16,18 @@ export interface WazuhDispatchResult {
   delivered: boolean;
   provider: string;
   stub?: boolean;
-  status?: number;
+  status?: number | null;
   error?: string;
   id?: string;
+  /**
+   * BE-045: true ONLY on the arm that made no request because `WAZUH_URL` is
+   * unset. The delivery receipt needs to tell "nothing is configured" apart
+   * from "a demo endpoint was matched" — the stub flag alone cannot, because
+   * both report `stub: true` and neither reports a real status.
+   */
+  notConfigured?: boolean;
+  /** BE-045: `false` when a 2xx body says the operation failed. */
+  bodyOk?: boolean;
 }
 
 function getWazuhBase(): string | null {
@@ -75,8 +84,13 @@ export async function dispatch(event: string, payload: any): Promise<WazuhDispat
   const start = Date.now();
   const base = getWazuhBase();
   if (!base) {
-    // stub
-    return { delivered: true, provider: "wazuh", stub: true, status: 200, id: `wazuh-stub-${Date.now()}` };
+    // BE-045: the air-gapped arm made NO request and delivered NOTHING. It used
+    // to answer `delivered: true, status: 200` and mint a `wazuh-stub-<epoch>`
+    // id, which the route spread straight into its answer body - so an operator
+    // read a delivery receipt for a SIEM that was never contacted. `notConfigured`
+    // states the fact; the delivery receipt turns it into the closed-set reason
+    // `not-configured` with `delivered: false`.
+    return { delivered: false, provider: "wazuh", stub: true, notConfigured: true, status: null };
   }
   const candidates = [
     `${base}/manager/api/v1/events`,
@@ -98,6 +112,15 @@ export async function dispatch(event: string, payload: any): Promise<WazuhDispat
 
   const body = JSON.stringify({ event, timestamp: new Date().toISOString(), data: payload, source: "vmr" });
 
+  // BE-045: remember the last status the manager ACTUALLY answered. The old code
+  // reported `status: 0` for every exhausted-candidates case, so a 404 (the
+  // manager answered, the path is wrong) and a 401 (the manager answered, the
+  // token is wrong) and a dead host (nothing answered) were the SAME answer to
+  // the operator: `status: 0, "all endpoints failed"`. `0` now means only what
+  // it should - no response was obtained.
+  let lastStatus: number | null = null;
+  let lastBody = "";
+
   for (const url of candidates) {
     try {
       const controller = new AbortController();
@@ -109,27 +132,39 @@ export async function dispatch(event: string, payload: any): Promise<WazuhDispat
         signal: controller.signal,
       } as any);
       clearTimeout(t);
+      lastStatus = res.status;
+      lastBody = await res.text().catch(() => "");
       if (res.ok || res.status === 201 || res.status === 202) {
-        const text = await res.text().catch(() => "");
         let id: string | undefined;
+        let bodyOk: boolean | undefined;
         try {
-          const j = JSON.parse(text);
+          const j = JSON.parse(lastBody);
           id = j.id || j.event_id || undefined;
+          // A success status carrying `ok: false` is an error in a success
+          // envelope (what a proxy in front of the manager returns). Reading only
+          // `res.ok` reported that as a delivery.
+          if (typeof j.ok === "boolean") bodyOk = j.ok;
         } catch {}
-        return { delivered: true, provider: "wazuh", stub: false, status: res.status, id };
+        return { delivered: bodyOk !== false, provider: "wazuh", stub: false, status: res.status, id, ...(bodyOk === undefined ? {} : { bodyOk }) };
       }
-      // if 404, try next candidate
-      if (res.status === 404) continue;
-      // other 4xx/5xx: consider delivered false but still try next
+      // every non-success status: try the next candidate, and remember the status
       continue;
     } catch {
       continue;
     }
   }
-  const latency = Date.now() - start;
-  // All candidates exhausted, fallback to stub-like success to not break lab? But since env set, we should return delivered false with error
-  // For test expectation, when WAZUH_URL is set but unreachable, delivered false; when not set we already returned stub true above.
-  // To keep air-gapped behaviour, we return stub-like true if latency is low? Better return false with error.
+  if (lastStatus !== null) {
+    // The manager ANSWERED and refused. Report its status and a slice of its
+    // body so the refusal is separable from an outage.
+    return {
+      delivered: false,
+      provider: "wazuh",
+      stub: false,
+      status: lastStatus,
+      error: lastBody ? `manager answered ${lastStatus}: ${lastBody.slice(0, 160)}` : `manager answered ${lastStatus}`,
+    };
+  }
+  // Nothing answered on any candidate: a request was made and never came back.
   return { delivered: false, provider: "wazuh", stub: false, status: 0, error: "all endpoints failed" };
 }
 
