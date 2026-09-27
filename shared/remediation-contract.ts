@@ -151,6 +151,38 @@ export function isOpenTaskStatus(status: unknown): boolean {
   return (OPEN_TASK_STATUSES as readonly string[]).includes(String(status));
 }
 
+/**
+ * The two codes a REFUSED remediation create answers with, and the only place
+ * either string is spelled.
+ *
+ * The same shape as `OPEN_TASK_STATUSES` above, and for the same reason. The
+ * emitter is `backend/src/lib/remediation-dedupe.ts`, which reaches `VmrError`
+ * (server code), so the console cannot import it; both strings were therefore
+ * spelled out as literals in four files across the two workspaces, and this
+ * contract exists to stop a restated expression from drifting. A drift here is
+ * silent on BOTH sides: a create the server still refuses stops rendering as
+ * "approve or cancel the open task" and falls through to a generic failure
+ * sentence, which is the whole point of FE-002.
+ *
+ * The STATUS each one answers with is deliberately NOT restated here. That is
+ * `VmrError.CODE_STATUS` (`backend/src/lib/errors.ts`) and it is derived from
+ * the code when the error is constructed, so a second declaration of "409" here
+ * would be a second answer to a question that already has one, and one more
+ * place for it to be wrong. The server mirror plus
+ * `frontend/lib/remediation-contract.contract.test.ts` — which drives the real
+ * emitter and reads the status off the refusal it returns — is what keeps the
+ * spelling and the status in one agreement.
+ */
+export const CREATE_REFUSAL_DUPLICATE = "DUPLICATE_OPEN_TASK" as const;
+export const CREATE_REFUSAL_NOT_REMEDIABLE = "FINDING_NOT_REMEDIABLE" as const;
+
+/**
+ * The refused-create vocabulary, closed, and ordered as the create guard checks
+ * it: the open task first, then the terminal finding.
+ */
+export const CREATE_REFUSAL_CODES = [CREATE_REFUSAL_DUPLICATE, CREATE_REFUSAL_NOT_REMEDIABLE] as const;
+export type CreateRefusalCode = (typeof CREATE_REFUSAL_CODES)[number];
+
 /** Shape of a signed dry-run dispatch response (200). */
 export interface SignedDryRunDispatchResponse {
   task: unknown;

@@ -3,6 +3,9 @@ import {
   ATTESTATION_DEVICE,
   ATTESTATION_NONE,
   ATTESTATION_OPERATOR_CLAIMED,
+  CREATE_REFUSAL_CODES,
+  CREATE_REFUSAL_DUPLICATE,
+  CREATE_REFUSAL_NOT_REMEDIABLE,
   DRY_RUN_UNAVAILABLE_CODE,
   isOpenTaskStatus,
   isSimulatedDispatch,
@@ -34,6 +37,9 @@ export {
   ATTESTATION_DEVICE,
   ATTESTATION_NONE,
   ATTESTATION_OPERATOR_CLAIMED,
+  CREATE_REFUSAL_CODES,
+  CREATE_REFUSAL_DUPLICATE,
+  CREATE_REFUSAL_NOT_REMEDIABLE,
   DRY_RUN_UNAVAILABLE_CODE,
   OPEN_TASK_STATUSES,
   RESULT_ATTESTATIONS,
@@ -164,18 +170,17 @@ export function resultProofView(resultJson: any): ResultProofView {
 /**
  * What the server says when it refuses to queue a second task for a finding.
  *
- * The codes are NOT restated here: they are the two the backend registers in
- * `backend/src/lib/errors.ts` and emits from
- * `backend/src/lib/remediation-dedupe.ts`. This is the console's half of that
- * contract, for the same reason the rest of this file exists - the P0 wave
- * changed a server vocabulary and the console kept its own copy, so a
- * device-signed success rendered as "Unverified" while 21 mocked specs went
- * green. A frontend suite mocks the API, so nothing but a shared
- * declaration pins these two sides together.
+ * The codes are NOT restated here, and that is now true rather than aspirational:
+ * `CREATE_REFUSAL_DUPLICATE` / `CREATE_REFUSAL_NOT_REMEDIABLE` /
+ * `CREATE_REFUSAL_CODES` above are RE-EXPORTS of `shared/remediation-contract.ts`
+ * - the declaration the server's emitter
+ * (`backend/src/lib/remediation-dedupe.ts`) and its mirror in `lib/errors.ts`'s
+ * `ErrorCode` also derive from. They were spelled out as literals in this file
+ * until the shared declaration existed, and a frontend suite mocks the API, so
+ * nothing but a shared declaration pins these two sides together.
+ * `frontend/lib/remediation-contract.contract.test.ts` is the pin: it drives the
+ * real emitter and reads the code off the refusal it returns.
  */
-export const CREATE_REFUSAL_DUPLICATE = "DUPLICATE_OPEN_TASK" as const;
-export const CREATE_REFUSAL_NOT_REMEDIABLE = "FINDING_NOT_REMEDIABLE" as const;
-export const CREATE_REFUSAL_CODES = [CREATE_REFUSAL_DUPLICATE, CREATE_REFUSAL_NOT_REMEDIABLE] as const;
 
 export type CreateRefusalKind = "duplicate" | "not-remediable" | "other";
 

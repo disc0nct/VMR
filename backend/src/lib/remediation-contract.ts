@@ -74,6 +74,28 @@ export function isOpenTaskStatus(status: unknown): boolean {
 }
 
 /**
+ * SERVER MIRROR of `shared/remediation-contract.ts`'s `CREATE_REFUSAL_*` — the
+ * two codes a refused remediation create answers with.
+ *
+ * Mirrored for the reason at the top of this file. `lib/remediation-dedupe.ts`
+ * used to spell both strings itself, which put a fourth literal in the
+ * repository for two codes the console also had to spell; it now derives them
+ * from HERE, so the emitter and the console read one declaration each from the
+ * same two files.
+ *
+ * `frontend/lib/remediation-contract.contract.test.ts` set-compares these three
+ * against the shared declaration AND drives the real emitter, so a rename on
+ * either side is a red build rather than a console that quietly stops naming
+ * the open task.
+ *
+ * The status is not mirrored: `VmrError.CODE_STATUS` owns it, and the emitter
+ * reads the status off the `VmrError` it constructs.
+ */
+export const CREATE_REFUSAL_DUPLICATE = "DUPLICATE_OPEN_TASK" as const;
+export const CREATE_REFUSAL_NOT_REMEDIABLE = "FINDING_NOT_REMEDIABLE" as const;
+export const CREATE_REFUSAL_CODES = [CREATE_REFUSAL_DUPLICATE, CREATE_REFUSAL_NOT_REMEDIABLE] as const;
+
+/**
  * The body a SIGNED DRY RUN answers 200 with. `dispatched:false` +
  * `simulated:true` + `resultKind:'dry_run'` + `awx.jobId:null`: a simulation
  * that cannot be mistaken for a launch, even by a caller that only reads

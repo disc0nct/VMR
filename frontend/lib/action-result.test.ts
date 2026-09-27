@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
+  ACTION_CODE_STATUS,
   actionResultFromError,
   actionResultFromResponse,
+  canonicalCodeForStatus,
   knownActionCode,
 } from './action-result.js';
 
@@ -94,26 +96,66 @@ describe('actionResultFromResponse', () => {
     expect(actionResultFromResponse({ ok: false, status: 418 }).code).toBeTruthy();
   });
 
-  it('every code it derives from is one the server actually emits', () => {
-    for (const status of [400, 401, 403, 404, 408, 409, 422, 423, 429, 500, 502, 503]) {
+  it('every code it derives is a code THIS console knows', () => {
+    // Stated as what it is, because the old name of this test was a lie. It
+    // said "every code it derives from is one the server actually emits" and
+    // then asked `knownActionCode()`, which is `hasOwnProperty` on this same
+    // file's table: a closed loop. Measured — pointing a canonical entry at a
+    // code the server has never emitted left it 17/17 green.
+    //
+    // What it DOES prove is worth having: across every status the mapper can be
+    // handed, the code it invents is always one the console can name, so no
+    // caller can receive a code it could not look up. The cross-boundary half —
+    // that the server emits these at all — is `action-result.contract.test.ts`,
+    // which imports `VmrError.CODE_STATUS` from the backend.
+    for (let status = 100; status <= 599; status++) {
       const code = actionResultFromResponse({ ok: false, status, body: {} }).code;
-      expect(code, String(status)).toBeTruthy();
+      expect(typeof code, String(status)).toBe('string');
       expect(knownActionCode(String(code)), `${status} -> ${code}`).toBe(true);
     }
+    // The two statuses with NO canonical entry, so the sweep above is known to
+    // have reached the fallback branch rather than only the table.
+    expect(canonicalCodeForStatus(418)).toBeUndefined();
+    expect(actionResultFromResponse({ ok: false, status: 418, body: {} }).code).toBe('VALIDATION');
+    expect(actionResultFromResponse({ ok: false, status: 599, body: {} }).code).toBe('INTERNAL');
   });
 
-  it('a derived code is deterministic, and the inverse table agrees with the vocabulary', () => {
-    // The status->code table is a separate declaration (the forward map is
-    // many-to-one, so it cannot be derived). It is pinned here so the two cannot
-    // drift: a canonical code whose own status disagrees is a mapper that would
-    // mislabel a real answer.
-    for (const status of [400, 401, 403, 404, 408, 409, 422, 423, 429, 500, 502, 503]) {
-      const first = actionResultFromResponse({ ok: false, status, body: {} }).code;
-      const second = actionResultFromResponse({ ok: false, status, body: {} }).code;
-      expect(second, String(status)).toBe(first);
+  it('every canonical code answers with the status it is canonical FOR', () => {
+    // THE check the comment on the inverse table describes, and the one the test
+    // that used to live here only claimed. That test derived the code twice from
+    // the same lookup and compared the two — it would have passed if the mapper
+    // returned a constant — and it stayed green when PRECHECK_FAILED moved from
+    // 422 to 418. Two literal assertions about 422 and 423 are not a whole-table
+    // pin.
+    //
+    // Both directions, over every status the mapper can be asked about:
+    //   no canonical for the status -> the fallback is still a code the console
+    //                                  knows;
+    //   a canonical for the status   -> the mapper returns exactly it, AND that
+    //                                  code answers with that same status in
+    //                                  ACTION_CODE_STATUS.
+    let canonicalFound = 0;
+    for (let status = 100; status <= 599; status++) {
+      const canonical = canonicalCodeForStatus(status);
+      const derived = actionResultFromResponse({ ok: false, status, body: {} }).code;
+      if (canonical === undefined) {
+        expect(knownActionCode(String(derived)), `no canonical for ${status}, so the fallback must be a known code`).toBe(true);
+        continue;
+      }
+      canonicalFound++;
+      expect(derived, `${status} -> ${canonical}`).toBe(canonical);
+      expect(
+        ACTION_CODE_STATUS[canonical],
+        `${canonical} is canonical for ${status} but answers with ${String(ACTION_CODE_STATUS[canonical])}`,
+      ).toBe(status);
     }
-    expect(actionResultFromResponse({ ok: false, status: 422, body: {} }).code).toBe('PRECHECK_FAILED');
-    expect(actionResultFromResponse({ ok: false, status: 423, body: {} }).code).toBe('WINDOW_BLOCKED');
+    // Non-vacuity floor, and it is load-bearing: the assertion above is SKIPPED
+    // for any status with no canonical entry, so an emptied inverse table would
+    // satisfy the whole loop. The two statuses the old test spot-checked are
+    // still pinned explicitly, because they are the two an operator sees most.
+    expect(canonicalFound).toBeGreaterThanOrEqual(12);
+    expect(canonicalCodeForStatus(422)).toBe('PRECHECK_FAILED');
+    expect(canonicalCodeForStatus(423)).toBe('WINDOW_BLOCKED');
   });
 
   it('carries a correlation id when the server sent one', () => {
@@ -173,10 +215,34 @@ describe('actionResultFromError', () => {
 });
 
 describe('the code vocabulary', () => {
-  it('recognises the codes the server actually emits', () => {
+  it('recognises the codes the console classifies', () => {
+    // Not "the codes the server actually emits" — that was the old name, and
+    // this assertion cannot support it: it checks the table in the same module.
+    // The cross-boundary half is `action-result.contract.test.ts`, which reads
+    // the server's `VmrError.CODE_STATUS`. What this keeps is a named list, so
+    // dropping a code a page depends on is a red line here.
     for (const code of ['VALIDATION', 'FORBIDDEN', 'NOT_FOUND', 'CONFLICT', 'DUPLICATE_OPEN_TASK', 'RATE_LIMITED', 'DB_UNAVAILABLE', 'INTERNAL', 'WINDOW_BLOCKED', 'FROZEN']) {
       expect(knownActionCode(code), code).toBe(true);
     }
     expect(knownActionCode('NOT_A_REAL_CODE')).toBe(false);
+  });
+
+  it('the accessor and the exported table are the same vocabulary, in both directions', () => {
+    // The contract test compares the EXPORT against the backend's taxonomy, so
+    // the export has to BE the table `knownActionCode` reads. A one-way check
+    // would pass with a broken accessor, so this runs both ways: every key is
+    // accepted, and every code outside the table is rejected.
+    for (const code of Object.keys(ACTION_CODE_STATUS)) {
+      expect(knownActionCode(code), code).toBe(true);
+    }
+    // `toString` and `__proto__` are here on purpose: they are inherited, not
+    // own, properties, so an implementation that stopped using
+    // `hasOwnProperty` (say, `code in ACTION_CODE_STATUS`) would start
+    // recognising every prototype member as a server code. `OPERATION_RUN_BUSY`
+    // is a real server code the console deliberately does not classify, which
+    // is the subset direction the contract test pins.
+    for (const code of ['', 'toString', 'constructor', '__proto__', 'OPERATION_RUN_BUSY', 'unknown']) {
+      expect(knownActionCode(code), code).toBe(false);
+    }
   });
 });

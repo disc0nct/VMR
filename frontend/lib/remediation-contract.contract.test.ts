@@ -33,10 +33,15 @@ import React from "react";
 
 import * as shared from "../../shared/remediation-contract";
 import * as server from "../../backend/src/lib/remediation-contract";
+import { VmrError } from "../../backend/src/lib/errors";
+import { duplicateTaskRefusal } from "../../backend/src/lib/remediation-dedupe";
 import {
   ATTESTATION_DEVICE,
   ATTESTATION_NONE,
   ATTESTATION_OPERATOR_CLAIMED,
+  CREATE_REFUSAL_CODES,
+  CREATE_REFUSAL_DUPLICATE,
+  CREATE_REFUSAL_NOT_REMEDIABLE,
   isOpenTaskStatus,
   OPEN_TASK_STATUSES,
   RESULT_ATTESTATIONS,
@@ -49,6 +54,41 @@ import {
 import { ResultAttestationChip, ResultProofSummary } from "../components/remediation-proof";
 
 const html = (node: React.ReactElement) => renderToString(node);
+
+/**
+ * The bare minimum `duplicateTaskRefusal` reads: two `findFirst` calls. It is
+ * a plain duck-typed parameter ("Prisma or a transaction client"), so the REAL
+ * emitter can be driven from a frontend suite with no database at all.
+ */
+type FakeGuardDb = Parameters<typeof duplicateTaskRefusal>[0];
+
+/**
+ * A guard db that RECORDS the status filter the emitter asked for, and honours
+ * it when it answers.
+ *
+ * A fake that returned its row unconditionally would make every "allowed"
+ * assertion a statement about the fake rather than about the rule — and would
+ * pass just as happily for a guard that refuses everything.
+ */
+function guardDb(
+  openTask: { id: string; status: string; action: string } | null,
+  finding: { id: string; status: string } | null,
+): { db: FakeGuardDb; askedFor: string[][] } {
+  const askedFor: string[][] = [];
+  return {
+    askedFor,
+    db: {
+      remediationTask: {
+        findFirst: async (args: any) => {
+          const wanted: readonly string[] = args?.where?.status?.in ?? [];
+          askedFor.push([...wanted]);
+          return openTask && wanted.includes(openTask.status) ? { ...openTask } : null;
+        },
+      },
+      finding: { findFirst: async () => (finding ? { ...finding } : null) },
+    },
+  };
+}
 
 /** The full truth table of how a result can arrive, in the server's own words. */
 const ARRIVALS = [
@@ -109,6 +149,63 @@ describe("contract: the server mirror and the shared declaration agree", () => {
     for (const arrival of ARRIVALS) {
       expect(server.attestationFor(arrival)).toBe(shared.attestationFor(arrival));
     }
+  });
+});
+
+describe("contract: the refused create (FE-002) is ONE vocabulary, on both sides", () => {
+  it("the two refusal codes are the shared declaration, and the mirror and the console agree", () => {
+    // These two strings were literals in four files (the server emitter, the
+    // server's `ErrorCode` taxonomy, and two console modules) with nothing that
+    // could fail if one side renamed. They are one declaration now, and this is
+    // the comparison that would have caught it.
+    expect(shared.CREATE_REFUSAL_CODES).toEqual(["DUPLICATE_OPEN_TASK", "FINDING_NOT_REMEDIABLE"]);
+    expect([...server.CREATE_REFUSAL_CODES]).toEqual([...shared.CREATE_REFUSAL_CODES]);
+    expect([...CREATE_REFUSAL_CODES]).toEqual([...shared.CREATE_REFUSAL_CODES]);
+    // Spelled, not merely aliased: the console's two names are the shared two.
+    expect(CREATE_REFUSAL_DUPLICATE).toBe(shared.CREATE_REFUSAL_DUPLICATE);
+    expect(CREATE_REFUSAL_NOT_REMEDIABLE).toBe(shared.CREATE_REFUSAL_NOT_REMEDIABLE);
+  });
+
+  it("the REAL emitter answers an open task and a terminal finding with those codes", async () => {
+    // Not a comparison of two constants: this calls
+    // `backend/src/lib/remediation-dedupe.ts`'s own `duplicateTaskRefusal`, so
+    // what is asserted is the refusal the server actually returns. Change the
+    // code it constructs and this goes red.
+    const live = guardDb({ id: "task_a", status: "pending_approval", action: "pkg_update" }, null);
+    const duplicate = await duplicateTaskRefusal(live.db, "f_1");
+    expect(duplicate?.body.code).toBe(CREATE_REFUSAL_DUPLICATE);
+    // And the status is the taxonomy's, read off the VmrError the emitter built -
+    // not a number restated here.
+    expect(duplicate?.status).toBe(VmrError.CODE_STATUS[CREATE_REFUSAL_DUPLICATE]);
+    expect(duplicate?.body.details).toMatchObject({ findingId: "f_1" });
+
+    for (const terminal of ["dismissed", "false_positive", "risk_accepted", "verified_fixed"]) {
+      const closed = await duplicateTaskRefusal(guardDb(null, { id: "f_2", status: terminal }).db, "f_2");
+      expect(closed?.body.code, terminal).toBe(CREATE_REFUSAL_NOT_REMEDIABLE);
+      expect(closed?.status, terminal).toBe(VmrError.CODE_STATUS[CREATE_REFUSAL_NOT_REMEDIABLE]);
+    }
+  });
+
+  it("the same rule still ALLOWS the two legitimate re-runs, so the refusals above are not vacuous", async () => {
+    // A negative claim needs its positive control: if the guard refused
+    // everything, the two tests above would still be green.
+    expect(await duplicateTaskRefusal(guardDb(null, { id: "f_3", status: "open" }).db, "f_3")).toBeNull();
+
+    // A `failed` task is not an open one, so a re-run after a failure is legal.
+    // It is legal because of WHICH statuses the emitter asked for — and that
+    // filter is the shared open-task class, not a private list restated here.
+    const settled = guardDb({ id: "t_done", status: "failed", action: "pkg_update" }, { id: "f_4", status: "open" });
+    expect(await duplicateTaskRefusal(settled.db, "f_4")).toBeNull();
+    expect(settled.askedFor).toEqual([[...shared.OPEN_TASK_STATUSES]]);
+
+    // The same query shape, same row set, one status that IS open: refused. So
+    // the two results above are the rule's answer, not the fake's.
+    const running = guardDb({ id: "t_live", status: "executing", action: "pkg_update" }, null);
+    expect((await duplicateTaskRefusal(running.db, "f_5"))?.body.code).toBe(CREATE_REFUSAL_DUPLICATE);
+
+    // A task with no finding at all (a device-level run_scan) has nothing to
+    // duplicate, and must keep being served.
+    expect(await duplicateTaskRefusal(guardDb(null, null).db, null)).toBeNull();
   });
 });
 

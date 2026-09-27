@@ -19,6 +19,7 @@
  * Consumed by P1 Tasks 22 and 31 and extended (never renamed) by P2 Tasks 2 and
  * 26.
  */
+import { CREATE_REFUSAL_DUPLICATE, CREATE_REFUSAL_NOT_REMEDIABLE } from "../../shared/remediation-contract";
 
 export type ActionStatus = 'success' | 'warning' | 'danger';
 
@@ -38,14 +39,37 @@ export interface ActionResponse {
 
 /**
  * The server's stable error codes, with the HTTP status each one answers with.
- * A subset of `backend/src/lib/errors.ts` `ErrorCode`: the console classifies
- * these, and the codes below are the ones a mutation can produce. The table is
- * duplicated rather than imported on purpose — the frontend is a separate
- * workspace that must not reach into the backend for a type — so it is kept in
- * step by `action-result.test.ts`, which asserts every mapped status against the
- * backend taxonomy the suite can read.
+ *
+ * A SUBSET of `backend/src/lib/errors.ts` `VmrError.CODE_STATUS` — the codes a
+ * console mutation can produce. It is stated here rather than imported, and the
+ * reason is narrow and worth stating precisely: a production import would put
+ * `errors.ts` (which holds the `VmrError` class) into the client graph, and that
+ * is not browser code. So the TABLE is restated and the RESTATEMENT IS PINNED,
+ * by a test that imports the backend module at test time only:
+ *
+ *   - `action-result.contract.test.ts` compares every key AND every value here
+ *     against the live `VmrError.CODE_STATUS`, so a status that drifts (422 ->
+ *     418) or a code the server does not have turns that file red. It also
+ *     asserts the exact slack — the codes the console deliberately does not
+ *     classify — so a new server code cannot join this table unnoticed.
+ *   - the two codes the SERVER owns by name are not spelled here at all: they
+ *     are computed keys off `shared/remediation-contract.ts`, the declaration
+ *     `lib/remediation-dedupe.ts` emits from.
+ *
+ * That comparison is what makes the VALUES load-bearing. They used to be read by
+ * nothing whatsoever — `knownActionCode` only ever touched the KEYS — so a
+ * 23-entry status contract sat here looking pinned while being decoration.
+ *
+ * The check used to live in the BACKEND suite instead, and it read this file as
+ * text: `backend/src/lib/write-durability.test.ts` regexed the declaration out of
+ * the source and compared the numbers it parsed. It could not see a frozen table
+ * or a computed key, and it was the only reason the two claims further down were
+ * ever substantively true rather than merely made. It has been replaced by the
+ * file named above, which is the only side that CAN do this properly: a backend
+ * test cannot import a frontend module without putting a file outside its
+ * `rootDir` into the program. See the note left in its place.
  */
-const CODE_STATUS: Record<string, number> = {
+export const ACTION_CODE_STATUS: Readonly<Record<string, number>> = Object.freeze({
   VALIDATION: 400,
   INVALID_PKG: 400,
   KB_NOT_CATALOGUED: 409,
@@ -56,8 +80,8 @@ const CODE_STATUS: Record<string, number> = {
   FORBIDDEN: 403,
   NOT_FOUND: 404,
   CONFLICT: 409,
-  DUPLICATE_OPEN_TASK: 409,
-  FINDING_NOT_REMEDIABLE: 409,
+  [CREATE_REFUSAL_DUPLICATE]: 409,
+  [CREATE_REFUSAL_NOT_REMEDIABLE]: 409,
   RATE_LIMITED: 429,
   DEVICE_OFFLINE: 422,
   PRECHECK_FAILED: 422,
@@ -69,18 +93,28 @@ const CODE_STATUS: Record<string, number> = {
   UPSTREAM_UNAVAILABLE: 502,
   DB_UNAVAILABLE: 503,
   INTERNAL: 500,
-};
+} as const);
 
 /**
- * The canonical code for each HTTP status — the inverse of `CODE_STATUS`, which
- * is many-to-one (both `NOT_FOUND` and `PACKAGE_NOT_MIRRORED` answer 404), so it
- * CANNOT be derived and is stated instead. It is only used when the response body
- * carried no code at all; when the server sends a code, that code wins.
+ * The canonical code for each HTTP status — the inverse of `ACTION_CODE_STATUS`,
+ * which is many-to-one (both `NOT_FOUND` and `PACKAGE_NOT_MIRRORED` answer 404),
+ * so it CANNOT be derived and is stated instead. It is only used when the
+ * response body carried no code at all; when the server sends a code, that code
+ * wins.
  *
- * `action-result.test.ts` asserts every entry here agrees with `CODE_STATUS`, so
- * the two tables cannot drift apart silently.
+ * Deriving it as "first declared wins" was considered and rejected: it silently
+ * changes the canonical code for 409, 422 and 503 depending on where a future
+ * entry is inserted in the table above, with no compile error and no test
+ * failure. A stated choice can at least be read.
+ *
+ * `action-result.test.ts` holds the invariant that keeps the two tables honest,
+ * and it is the only thing that does: for EVERY status this table has a
+ * canonical for, that code must answer with that same status in
+ * `ACTION_CODE_STATUS`. The test used to claim exactly that and assert `x === x`
+ * instead — it derived the code twice from the same lookup and compared the two,
+ * so `PRECHECK_FAILED: 418` left it green.
  */
-const CANONICAL_CODE_BY_STATUS: Record<number, string> = {
+const CANONICAL_CODE_BY_STATUS: Readonly<Record<number, string>> = Object.freeze({
   400: 'VALIDATION',
   401: 'AUTH_REQUIRED',
   403: 'FORBIDDEN',
@@ -93,7 +127,19 @@ const CANONICAL_CODE_BY_STATUS: Record<number, string> = {
   500: 'INTERNAL',
   502: 'UPSTREAM_UNAVAILABLE',
   503: 'DB_UNAVAILABLE',
-};
+});
+
+/**
+ * The canonical code for an HTTP status, or `undefined` when it has none.
+ *
+ * Exported because the difference between "this status has no canonical code"
+ * and "the mapper fell back to VALIDATION" is not observable from outside the
+ * module, and the inverse-table invariant needs the first without the second.
+ * The mapper below uses it, so this is not a test-only seam.
+ */
+export function canonicalCodeForStatus(httpStatus: number): string | undefined {
+  return CANONICAL_CODE_BY_STATUS[httpStatus];
+}
 
 /**
  * Outcomes that are a real refusal of a real request, but not a FAILURE of the
@@ -101,18 +147,23 @@ const CANONICAL_CODE_BY_STATUS: Record<number, string> = {
  * an explicit, tiny list on purpose: "warn about everything" is how a UI stops
  * meaning anything, and a new code defaults to `danger` until someone states
  * otherwise.
+ *
+ * Exported for the same reason as `canonicalCodeForStatus` — a warning branch
+ * for a code the server does not emit is a dead branch wearing the costume of a
+ * contract — and `action-result.contract.test.ts` holds every member of it to
+ * the server's real taxonomy.
  */
-const WARNING_CODES: ReadonlySet<string> = new Set([
+export const WARNING_ACTION_CODES: ReadonlySet<string> = Object.freeze(new Set([
   // A task already exists for this finding. Nothing was lost; the operator asked
   // for something that is already queued.
-  'DUPLICATE_OPEN_TASK',
+  CREATE_REFUSAL_DUPLICATE,
   // A window/freeze gate held the work back. The intent stands, the clock did not.
   'WINDOW_BLOCKED',
   'FROZEN',
   // A precondition did not hold, so nothing was attempted.
   'PRECHECK_FAILED',
   'NOT_APPLICABLE',
-]);
+]));
 
 function asRecord(body: unknown): Record<string, unknown> | null {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
@@ -129,7 +180,7 @@ function asString(value: unknown): string | undefined {
  * an INTERNAL (5xx) failure, which is what the server's own funnel says.
  */
 function codeForStatus(httpStatus: number): string {
-  const canonical = CANONICAL_CODE_BY_STATUS[httpStatus];
+  const canonical = canonicalCodeForStatus(httpStatus);
   if (canonical) return canonical;
   return httpStatus >= 500 ? 'INTERNAL' : 'VALIDATION';
 }
@@ -153,7 +204,7 @@ function messageFor(body: Record<string, unknown> | null, code: string, ok: bool
 function classify(ok: boolean, httpStatus: number, code: string | undefined): ActionStatus {
   const succeeded = ok && httpStatus >= 200 && httpStatus < 300;
   if (succeeded) return 'success';
-  if (code && WARNING_CODES.has(code)) return 'warning';
+  if (code && WARNING_ACTION_CODES.has(code)) return 'warning';
   return 'danger';
 }
 
@@ -196,7 +247,15 @@ export function actionResultFromError(error: unknown, code = 'INTERNAL'): Action
   return { ok: false, status: 'danger', code, message };
 }
 
-/** The codes a server emits, for callers that want to branch exhaustively. */
+/**
+ * True for a code this console classifies — the KEYS of `ACTION_CODE_STATUS`,
+ * which is the same object the export names, so the two can never disagree.
+ *
+ * Wording matters here: it used to read "The codes a server emits", which is a
+ * cross-boundary claim, and the only test behind it asked this very function,
+ * i.e. `hasOwnProperty` on the same table. `action-result.contract.test.ts` is
+ * what actually holds the keys to the server's taxonomy.
+ */
 export function knownActionCode(code: string): boolean {
-  return Object.prototype.hasOwnProperty.call(CODE_STATUS, code);
+  return Object.prototype.hasOwnProperty.call(ACTION_CODE_STATUS, code);
 }
