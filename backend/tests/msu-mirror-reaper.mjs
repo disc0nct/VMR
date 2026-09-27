@@ -69,7 +69,7 @@
  * so in one line. The invisibility class - a `catch {}` that ate a declined
  * removal - is what this repo keeps having to fix afterwards.
  */
-import { existsSync, lstatSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { lstatSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -96,6 +96,41 @@ export const OWNER_VERSION = 1;
 /** True only for a directory name this module's own convention produces. */
 export function isMsuMirrorName(name) {
   return MIRROR_NAME_RE.test(String(name));
+}
+
+/**
+ * Canonical spelling of a path, for comparing two paths that may be the same
+ * directory written two ways.
+ *
+ * THIS IS NOT COSMETIC, IT IS A SAFETY FIX, and it was found on this box rather
+ * than reasoned about. `os.tmpdir()` here returns the 8.3 SHORT form —
+ * `C:\Users\DISC0N~1\AppData\Local\Temp` — while `realpathSync.native()` on the
+ * same directory returns `C:\Users\disc0nect\AppData\Local\Temp`. `path.resolve`
+ * changes NEITHER: it normalises `.`/`..` and separators, not the short-name
+ * expansion, so a `protect` list built from one spelling would silently not
+ * match an entry found under the other.
+ *
+ * That matters because `protect` is the single check standing between this
+ * module and the failure it exists to prevent: the teardown passes the run's own
+ * live mirror in `protect`, and if the match misses, the reaper deletes the
+ * fixtures the suite is still reading. A protection that fails silently is
+ * worse than no protection, so the comparison is made spelling-insensitive:
+ * resolve, expand to the real path when it exists, and fold case on Windows
+ * (NTFS is case-insensitive and the two spellings of a temp root differ in it).
+ *
+ * Falls back to the resolved path when `realpathSync` cannot answer, so a
+ * protected path that does not exist yet still compares sanely instead of
+ * throwing out of a cleanup.
+ */
+export function canonicalPath(p) {
+  const abs = path.resolve(String(p));
+  let real = abs;
+  try {
+    real = realpathSync.native(abs);
+  } catch {
+    /* not there (yet); the resolved spelling is the best answer available */
+  }
+  return process.platform === 'win32' ? real.toLowerCase() : real;
 }
 
 /**
@@ -252,7 +287,9 @@ export function directoryBytes(dir) {
 export function reapMsuMirrors({ root = os.tmpdir(), protect = [], dryRun = false, remove, log = () => {} } = {}) {
   /** @type {ReapResult} */
   const result = { root, scanned: 0, removed: [], retained: [], bytesReclaimed: 0, bytesPending: 0, refused: null };
-  const keep = new Set(protect.map((p) => path.resolve(p)));
+  // canonicalPath, not path.resolve: see the note on it. A `protect` entry that
+  // does not match is the reaper deleting a live run's fixtures.
+  const keep = new Set(protect.map(canonicalPath));
 
   let entries;
   try {
@@ -280,7 +317,7 @@ export function reapMsuMirrors({ root = os.tmpdir(), protect = [], dryRun = fals
       result.retained.push({ path: full, reason: `not a real directory (${st.isSymbolicLink() ? 'symlink' : 'file'}) - never followed` });
       continue;
     }
-    if (keep.has(path.resolve(full))) {
+    if (keep.has(canonicalPath(full))) {
       result.retained.push({ path: full, reason: 'explicitly protected by the caller' });
       continue;
     }
@@ -291,15 +328,20 @@ export function reapMsuMirrors({ root = os.tmpdir(), protect = [], dryRun = fals
       continue;
     }
 
+    // The lane is in the marker so an operator reading the report can tell which
+    // run left a mirror behind. It is recorded, never trusted: nothing in the
+    // decision below reads it, because a lane name is a hint and a pid is a proof.
+    const lane = claim.owner.lane ? ` [lane ${claim.owner.lane}]` : '';
+
     const state = processState(claim.owner.pid);
     if (state !== 'dead') {
       // 'alive' is the expected case: a concurrent lane is using it. 'unknown'
       // is the refusal case: we cannot prove the owner is gone.
       result.retained.push({
         path: full,
-        reason: state === 'alive'
+        reason: (state === 'alive'
           ? `in use - owner pid ${claim.owner.pid} is alive`
-          : `cannot prove owner pid ${claim.owner.pid} is gone - retained`,
+          : `cannot prove owner pid ${claim.owner.pid} is gone - retained`) + lane,
       });
       continue;
     }

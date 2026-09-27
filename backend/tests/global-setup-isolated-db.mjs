@@ -125,18 +125,24 @@ export default async function setupIsolatedTestDb() {
  * whether a run passes.
  *
  * `protect` carries the mirror this run is still using, so the teardown can
- * never be the thing that deletes the fixtures the suite reads.
+ * never be the thing that deletes the fixtures the suite reads. It is matched
+ * spelling-insensitively (see canonicalPath): `os.tmpdir()` hands back the
+ * Windows 8.3 short form on some boxes, and a protect list that missed it would
+ * make this function the thing that deletes the live run's own fixtures.
  *
  * @param {{
  *   agentDistBefore?: AgentDistSnapshot|null,
  *   agentDistRoot?: string,
  *   protect?: string[],
+ *   root?: string,
  * }} [opts]
  * @returns {import('./msu-mirror-reaper.mjs').ReapResult} the reap result, so a
- *   caller can see what was reclaimed rather than take a log line on trust
+ *   caller can see what was reclaimed rather than take a log line on trust.
+ *   NOTE this value does not survive the guard throwing, which is why the reap's
+ *   effect is asserted on the FILESYSTEM and not on this return value.
  */
-export function teardownIsolatedRun({ agentDistBefore = null, agentDistRoot = repoRoot, protect = [] } = {}) {
-  const reap = reapMsuMirrors({ protect });
+export function teardownIsolatedRun({ agentDistBefore = null, agentDistRoot = repoRoot, protect = [], root = undefined } = {}) {
+  const reap = reapMsuMirrors({ protect, root });
   if (reap.removed.length || reap.retained.length) console.log(`[isolated-db] ${describeMirrorReap(reap)}`);
   verifyAgentDistUnchanged(agentDistBefore, agentDistRoot);
   return reap;

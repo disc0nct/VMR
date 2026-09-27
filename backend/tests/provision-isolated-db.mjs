@@ -52,7 +52,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
 import { seedIsolatedTestDb, verifyRequiredRows, REQUIRED_ROWS } from './seed-isolated-db.mjs';
-import { MIRROR_PREFIX, writeMirrorOwner, reapMsuMirrors, describeMirrorReap } from './msu-mirror-reaper.mjs';
+import { MIRROR_PREFIX, isMsuMirrorName, writeMirrorOwner, reapMsuMirrors, describeMirrorReap } from './msu-mirror-reaper.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url)); // backend/tests
 export const BACKEND_DIR = path.dirname(here); // backend/
@@ -166,6 +166,19 @@ function writeMirrorCatalog(dir, manifest) {
  *   - REAP is best-effort and logged. A cleanup that can fail a run turns
  *     garbage into a red gate, which is how a green run starts hiding real
  *     failures; a reaper that cannot read its root says so and returns.
+ *
+ * @param {{
+ *   fixturesDir?: string,
+ *   destDir?: string,
+ *   tempRoot?: string,
+ *   verify?: boolean,
+ *   log?: (m: string) => void,
+ * }} [opts]
+ * @returns {{
+ *   dir: string, msuDir: string, files: object[], hashes: string[],
+ *   catalog: Record<string, {file: string, sha256: string}>,
+ *   reap: import('./msu-mirror-reaper.mjs').ReapResult,
+ * }}
  */
 export function stageMsuFixtures({ fixturesDir = FIXTURES_DIR, destDir, tempRoot = os.tmpdir(), verify = true, log = (_m) => {} } = {}) {
   const reap = reapMsuMirrors({
@@ -177,7 +190,20 @@ export function stageMsuFixtures({ fixturesDir = FIXTURES_DIR, destDir, tempRoot
   });
   const manifest = readMsuManifest(fixturesDir);
   const dir = destDir || fs.mkdtempSync(path.join(tempRoot, MIRROR_PREFIX));
-  if (!destDir) {
+  // `mkdtempSync` created the directory; a caller-supplied `destDir` usually has
+  // NOT been created yet, and a claim cannot be written into a directory that is
+  // not there. (A test caught this: the claim silently failed, and an unclaimed
+  // mirror-shaped directory is one the reaper declines for ever — a leak with a
+  // permanent exemption, produced by the code meant to prevent exactly that.)
+  fs.mkdirSync(dir, { recursive: true });
+  // Claim a directory we just made, AND a caller-supplied `destDir` that happens
+  // to carry the mirror convention. A directory under the temp root that looks
+  // like a mirror but carries no claim is one this reaper will retain for ever,
+  // so leaving one unclaimed is a leak with a permanent exemption. A `destDir`
+  // under any OTHER name is the caller's own directory, is not this reaper's
+  // business, and is deliberately left unclaimed. (It is on `protect` for this
+  // run regardless, so the claim can never be used against the run using it.)
+  if (isMsuMirrorName(path.basename(dir))) {
     const claim = writeMirrorOwner(dir);
     if (!claim.claimed) log(`[provision] MSU mirror ${dir} is UNCLAIMED — a future reap will retain it (${claim.reason})`);
   }

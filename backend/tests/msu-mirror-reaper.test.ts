@@ -30,25 +30,57 @@
  * whole rule, and it is deliberately not an age rule: age-gating at six hours
  * was measured on the real backlog and removed 4 of 179, because 175 of them
  * had been created in the last six hours by ordinary lane runs.
+ *
+ * WHAT THE FOUR FAILURES IN THE FIRST DRAFT OF THIS FILE ACTUALLY WERE, since
+ * three of them are the kind of thing that gets "fixed" by deleting the
+ * assertion:
+ *
+ *   1. "removes every abandoned mirror" - the helper staged a mirror, rewrote
+ *      its claim to a dead pid, and then staged ANOTHER one; the second staging
+ *      reaps the root, so it deleted the first. The error pointed at a missing
+ *      owner marker. The REAPER WAS RIGHT. Fixed in `abandonAll`: stage them all
+ *      while each is still live-claimed, then abandon them all.
+ *   2. "is idempotent" - the same cause, surfacing as `1 removed` where 2 were
+ *      staged.
+ *   3. "RETAINS and REPORTS" - `symlinkSync` answers EPERM on this box (no
+ *      SeCreateSymbolicLinkPrivilege), so the link case could not be staged at
+ *      all. A directory JUNCTION needs no privilege, lstats as a link, and is
+ *      the more dangerous shape on Windows anyway.
+ *   4. "the run teardown reaps" - the test captured a return value from inside
+ *      a closure whose call THREW, so the assignment never ran; and the fixtures
+ *      were in a private root while the teardown reaped the real %TEMP%. Fixed
+ *      by asserting the reap's effect ON THE DISK, which survives the throw.
+ *
+ * A fifth defect was found while fixing them and was NOT in the tests: the
+ * `protect` list is compared with `path.resolve`, which does not expand a
+ * Windows 8.3 short name, so on a box where `os.tmpdir()` returns
+ * `C:\Users\DISC0N~1\...` the protection silently missed. The reaper would then
+ * delete the live run's own mirror — the exact failure it exists to prevent, and
+ * silent. See canonicalPath and the test named for it.
  */
 import { describe, it, expect } from "vitest";
 import { spawnSync } from "node:child_process";
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
+import { createRequire } from "node:module";
 import { stageMsuFixtures, readMsuManifest } from "./provision-isolated-db.mjs";
 import {
   OWNER_FILE,
+  canonicalPath,
   describeMirrorReap,
   isMsuMirrorName,
   processState,
@@ -56,7 +88,7 @@ import {
   reapMsuMirrors,
   writeMirrorOwner,
 } from "./msu-mirror-reaper.mjs";
-import { snapshotAgentDist } from "./agent-dist-guard.mjs";
+import { diffAgentDist, snapshotAgentDist } from "./agent-dist-guard.mjs";
 import { teardownIsolatedRun } from "./global-setup-isolated-db.mjs";
 
 /**
@@ -80,6 +112,18 @@ function deadPid(): number {
 /** An isolated mirror root, so a run never touches the operator's real %TEMP%. */
 function mirrorRoot(): string {
   return mkdtempSync(path.join(tmpdir(), "vmr-reaproot-"));
+}
+
+/**
+ * A suffix that is GUARANTEED to satisfy the reaper's own name convention.
+ * `Math.random().toString(36).slice(2, 8)` is the obvious thing and it is a
+ * latent flake: a double with few significant digits stringifies short, so the
+ * suffix can come out one character long, the name stops matching, and the
+ * directory silently stops being a candidate for anything. Hex of 4 bytes is
+ * always exactly 8 characters of [0-9a-f].
+ */
+function mirrorSuffix(): string {
+  return randomBytes(4).toString("hex");
 }
 
 /** Bytes actually on disk under `dir` - measured by this test, not reported. */
@@ -121,11 +165,60 @@ function expectedFingerprint(): Record<string, string> {
  * A real mirror, staged by the production path, then abandoned by rewriting its
  * claim with a dead pid through the production writer. Nothing here fabricates
  * a directory: the reaper is only ever shown mirrors the harness really makes.
+ *
+ * ONE AT A TIME, AND THAT IS LOAD-BEARING — see `abandonAll` for why the batch
+ * form exists instead.
  */
 function abandonedMirror(root: string, dead: number) {
   const staged = stageMsuFixtures({ tempRoot: root });
-  expect(writeMirrorOwner(staged.dir, { pid: dead }).claimed).toBe(true);
+  expect(writeMirrorOwner(staged.dir, { pid: dead }).claimed, `the abandoned mirror ${staged.dir} must be re-claimable`).toBe(true);
   return staged;
+}
+
+/**
+ * N real mirrors, all abandoned, staged in TWO PASSES.
+ *
+ * Pass 1 stages them all while each is still claimed by a LIVE pid, so no staging
+ * call can reap another one. Pass 2 rewrites every claim to a dead pid at once,
+ * which is the state a killed run leaves behind — and the state the reaper exists
+ * to reclaim. Interleaving the two passes would test nothing, because the second
+ * staging would remove the first mirror before it was ever abandoned. That is not
+ * a hypothetical: it is how the first three versions of this file failed, with the
+ * error pointing at a marker file the previous helper's own second call had just
+ * deleted, and at a reap that reported 1 removal where 2 were staged.
+ */
+function abandonAll(root: string, dead: number, count: number) {
+  const staged = [];
+  for (let i = 0; i < count; i += 1) {
+    const one = stageMsuFixtures({ tempRoot: root });
+    // Each is live-claimed right now, which is what makes it survive the NEXT
+    // staging call's reap. Asserted, because this is the load-bearing premise of
+    // the batching and "it happened to work" is not an answer.
+    const claim = readMirrorOwner(one.dir);
+    expect(claim.ok && claim.owner.pid, `${one.dir} must be claimed by a live pid while it is being staged`).toBe(process.pid);
+    staged.push(one);
+  }
+  for (const one of staged) {
+    expect(writeMirrorOwner(one.dir, { pid: dead }).claimed, `abandoning ${one.dir} must rewrite its claim`).toBe(true);
+  }
+  return staged;
+}
+
+/**
+ * A link planted under an eligible mirror name, pointing at a directory the test
+ * owns. A JUNCTION on Windows, a directory symlink elsewhere.
+ *
+ * The junction is not a consolation prize; it is the more dangerous of the two on
+ * this platform. A directory symlink needs SeCreateSymbolicLinkPrivilege, which
+ * this box does not grant — `symlinkSync` answers EPERM, which is how the first
+ * version of the RETAINS test failed — while a junction needs nothing, and a
+ * recursive delete reached through a junction is a plausible way to destroy an
+ * operator's directory instead of a link. Either way `lstat` reports
+ * `isSymbolicLink() === true, isDirectory() === false`, which is exactly the shape
+ * the reaper has to refuse.
+ */
+function plantLink(root: string, linkName: string, target: string): void {
+  symlinkSync(target, path.join(root, linkName), process.platform === "win32" ? "junction" : "dir");
 }
 
 describe("MSU mirror reaper", () => {
@@ -189,7 +282,7 @@ describe("MSU mirror reaper", () => {
     const root = mirrorRoot();
     try {
       const dead = deadPid();
-      const mirrors = [abandonedMirror(root, dead), abandonedMirror(root, dead), abandonedMirror(root, dead)];
+      const mirrors = abandonAll(root, dead, 3);
 
       // The positive control, before the claim: every mirror exists and holds
       // real bytes. Without this, "removed 3" and "there were 3" are two
@@ -221,8 +314,7 @@ describe("MSU mirror reaper", () => {
     const root = mirrorRoot();
     try {
       const dead = deadPid();
-      const first = abandonedMirror(root, dead);
-      const second = abandonedMirror(root, dead);
+      const [first, second] = abandonAll(root, dead, 2);
 
       // The positive control. Without a first pass that provably removed
       // something, "the second pass removed nothing" is indistinguishable from
@@ -254,39 +346,60 @@ describe("MSU mirror reaper", () => {
     try {
       const dead = deadPid();
 
+      // All FIVE mirrors are staged first, then made unprovable, then a sixth
+      // (or rather, one of the five) is left plainly abandoned. Staging and
+      // damaging interleaved would not work: a later `stageMsuFixtures()` reaps
+      // the root, and a mirror whose claim has already been rewritten to a dead
+      // pid is exactly what that reap removes.
+      const [unclaimed, truncated, futureFormat, noPid, genuinely] = abandonAll(root, dead, 5);
+
       // The pre-marker backlog on a machine that ran before this fix: a real
       // mirror-shaped directory with no claim in it. It is not this reaper's
       // to delete, and the whole point of the "refuse rather than guess" rule
-      // is that it survives the reaper.
-      const unclaimed = abandonedMirror(root, dead);
+      // is that it survives the reaper. This is not hypothetical — the 17
+      // directories that were sitting in %TEMP% on this box when this test was
+      // written are all of exactly this shape, 202.75 MB, and the reaper
+      // correctly declines every one of them.
       rmSync(path.join(unclaimed.dir, OWNER_FILE));
 
       // A claim this module cannot read. Three ways that happens in the wild: a
       // writer killed mid-write, a marker from a future format, and a claim
       // with no pid. All three fail CLOSED.
-      const truncated = abandonedMirror(root, dead);
       writeFileSync(path.join(truncated.dir, OWNER_FILE), '{"v":1,"pid":');
-      const futureFormat = abandonedMirror(root, dead);
       writeFileSync(path.join(futureFormat.dir, OWNER_FILE), JSON.stringify({ v: 99, pid: 1 }));
-      const noPid = abandonedMirror(root, dead);
       writeFileSync(path.join(noPid.dir, OWNER_FILE), JSON.stringify({ v: 1, pid: "not-a-pid" }));
 
-      // Not a directory at all, under an eligible name. A symlink is never
-      // followed and never unlinked through to its target.
-      const linkName = `vmr-msu-mirror-link${Math.random().toString(36).slice(2, 8)}`;
+      // Not a directory at all, under an eligible name. A link is never
+      // followed and never unlinked through to its target — see plantLink for
+      // why this is a junction on Windows and not a symlink.
+      const linkName = `vmr-msu-mirror-link${mirrorSuffix()}`;
       const linkPath = path.join(root, linkName);
       const target = path.join(root, "operator-target");
       rmSync(target, { recursive: true, force: true });
-      writeFileSync(target, "not ours");
-      symlinkSync(target, linkPath);
-      const targetBytes = readFileSync(target).length;
+      mkdirSync(target, { recursive: true });
+      writeFileSync(path.join(target, "operator-bytes"), "not ours");
+      plantLink(root, linkName, target);
+      // PROVE the link is a link before claiming the reaper refused one: on
+      // Windows a junction lstats as isSymbolicLink() === true and
+      // isDirectory() === false, which is the branch under test.
+      const linkStat = lstatSync(linkPath);
+      expect(linkStat.isSymbolicLink(), `${linkPath} must be a link, or this test proves nothing`).toBe(true);
+      const targetBytes = bytesOnDisk(target);
+      expect(targetBytes, "the link's target must hold bytes for 'untouched' to mean anything").toBeGreaterThan(0);
 
-      // THE POSITIVE CONTROL, in the same root and the same invocation: one
-      // mirror that IS provably abandoned. If the reaper had not run, the four
-      // retentions above would be indistinguishable from a reaper that does
-      // nothing at all.
-      const genuinely = abandonedMirror(root, dead);
+      // Every fixture above EXISTS and HOLDS BYTES before the reaper is asked to
+      // do anything. Without this, the four retentions below are consistent with
+      // a reaper that never ran over a root that never had anything in it.
+      for (const m of [unclaimed, truncated, futureFormat, noPid, genuinely]) {
+        expect(isMsuMirrorName(path.basename(m.dir))).toBe(true);
+        expect(existsSync(m.dir), `${m.dir} must exist before the reap`).toBe(true);
+        expect(bytesOnDisk(m.dir), `${m.dir} must hold bytes before the reap`).toBeGreaterThan(0);
+      }
 
+      // THE POSITIVE CONTROL, in the same root and the same invocation: `genuinely`
+      // is the one mirror that IS provably abandoned. If the reaper had not run,
+      // the four retentions above would be indistinguishable from a reaper that
+      // does nothing at all.
       const result = reapMsuMirrors({ root });
 
       expect(result.removed).toEqual([genuinely.dir]);
@@ -349,18 +462,41 @@ describe("MSU mirror reaper", () => {
   }, 30000);
 
   it("the run teardown reaps what this run abandoned AND still fails on a drifted agent/dist", () => {
-    // The teardown is the hook Vitest 4 actually calls (the function RETURNED
-    // from the globalSetup default export - the named `teardown` export it used
-    // to be is inert, and this repo shipped that mistake already). Driving the
-    // hook directly is what stops it being a comment: this asserts the reap
-    // happens, and asserts that adding it did not swallow the guard that can
-    // fail the run.
+    // The ordering, proved on the FILESYSTEM and not on the return value.
+    //
+    // The first version of this test tried to capture `teardownIsolatedRun`'s
+    // return value from inside an `expect(...).toThrow(...)` closure. That cannot
+    // work: the guard is SUPPOSED to throw, the throw propagates out of the call
+    // before any assignment runs, and the captured value stays null. The failure
+    // read "the teardown must have run the reaper: expected null to be truthy" on
+    // a teardown that had reaped correctly. Asserting on the disk is not a
+    // weakening: the abandoned mirror being GONE after a call that threw is a
+    // strictly stronger statement about the order than a returned object is,
+    // because the object is produced by the last statement while the disk is
+    // produced by the first.
+    //
+    // A second bug in the same test: the fixtures lived in a private mkdtemp
+    // root while `teardownIsolatedRun` reaps `os.tmpdir()` by default, so the
+    // reaper would never have seen them even if it had returned. Hence `root`.
     const root = mirrorRoot();
     const fakeRepo = mirrorRoot();
     try {
       const dead = deadPid();
-      const abandoned = abandonedMirror(root, dead);
-      const live = stageMsuFixtures({ tempRoot: root });
+      // Staged together, then abandoned in a second pass — staging the abandoned
+      // one first and the live one second would have the second staging reap the
+      // first away, which is the whole subject of this file.
+      const [abandoned, live] = abandonAll(root, dead, 2);
+      expect(writeMirrorOwner(live.dir, { pid: process.pid }).claimed).toBe(true);
+      // Positive controls, before any claim is made about either of them: both
+      // directories exist, hold real bytes, and carry a readable claim.
+      for (const m of [abandoned, live]) {
+        expect(existsSync(m.dir), `${m.dir} must exist before the teardown runs`).toBe(true);
+        expect(bytesOnDisk(m.dir)).toBeGreaterThan(0);
+      }
+      const deadClaim = readMirrorOwner(abandoned.dir);
+      const liveClaim = readMirrorOwner(live.dir);
+      expect(deadClaim.ok && deadClaim.owner.pid).toBe(dead);
+      expect(liveClaim.ok && liveClaim.owner.pid).toBe(process.pid);
 
       // A real snapshot of a real (empty) agent/dist, then a planted write: the
       // exact violation agent-dist-guard exists to catch.
@@ -368,23 +504,259 @@ describe("MSU mirror reaper", () => {
       mkdirSync(repoWithDist, { recursive: true });
       const before = snapshotAgentDist(fakeRepo);
       writeFileSync(path.join(repoWithDist, "vmr-agent-linux-amd64"), "planted-by-a-test");
+      expect(diffAgentDist(before, snapshotAgentDist(fakeRepo)), "the planted write must be visible to the guard").toBeTruthy();
 
-      let reap: ReturnType<typeof reapMsuMirrors> | null = null;
-      expect(() => {
-        reap = teardownIsolatedRun({ agentDistBefore: before, agentDistRoot: fakeRepo, protect: [live.dir] });
-      }).toThrow(/agent\/dist CHANGED/);
+      // The guard's verdict survives the reap: the call still throws.
+      expect(() =>
+        teardownIsolatedRun({ agentDistBefore: before, agentDistRoot: fakeRepo, protect: [live.dir], root }),
+      ).toThrow(/agent\/dist CHANGED/);
 
-      // The reap ran FIRST, so the guard's throw could not have skipped it - and
-      // the reaper could not eat the guard's verdict, or the run would have
-      // passed over a mutated operator tree.
-      expect(reap, "the teardown must have run the reaper").toBeTruthy();
-      expect(reap!.removed).toEqual([abandoned.dir]);
-      expect(existsSync(abandoned.dir)).toBe(false);
-      expect(existsSync(live.dir)).toBe(true);
-      expect(fingerprint(live.dir)).toEqual(expectedFingerprint());
+      // ...and the reap ran FIRST, so the throw could not have skipped it.
+      expect(existsSync(abandoned.dir), "the reap must have run BEFORE the guard threw").toBe(false);
+      // ...and it never ate the mirror this run is still reading.
+      expect(existsSync(live.dir), "a protected mirror must survive the teardown that reaps").toBe(true);
+      expect(fingerprint(live.dir), "the surviving mirror must still hold the manifest's bytes").toEqual(expectedFingerprint());
+      expect(readMirrorOwner(live.dir).ok).toBe(true);
     } finally {
       rmSync(root, { recursive: true, force: true });
       rmSync(fakeRepo, { recursive: true, force: true });
     }
   }, 30000);
+
+  it("honours a `protect` entry spelled differently from the one it scans under", () => {
+    // The protect list is the single check standing between this reaper and the
+    // failure it exists to prevent. So it has to survive the one way two strings
+    // for the same directory differ on this platform: `os.tmpdir()` hands back
+    // `C:\Users\DISC0N~1\AppData\Local\Temp` here, while the same directory
+    // reached any other way is `C:\Users\disc0nect\AppData\Local\Temp`.
+    // `path.resolve` does not expand an 8.3 short name, so a protect list built
+    // from one spelling silently missed the other — and "silently" is the
+    // operative word, because a missed protection removes the live run's own
+    // fixtures and reports nothing.
+    const root = mirrorRoot();
+    try {
+      const dead = deadPid();
+      // Two identical abandoned mirrors, staged together: the abandoned CONTROL
+      // that is not protected, and the one that is. If the protect check were
+      // vacuous both would survive and the test would pass for the wrong reason.
+      const [gone, kept] = abandonAll(root, dead, 2);
+
+      const longForm = realpathSync.native(root);
+      expect(longForm, "this test needs a spelling of the root that differs from the one used to scan").not.toBe(root);
+      // A differently-spelled AND differently-cased path to the same directory:
+      // the long form (no 8.3 short name) and upper-cased, because NTFS is
+      // case-insensitive and a real caller can easily hand back either.
+      const recased = path.join(longForm, path.basename(kept.dir)).toUpperCase();
+      expect(recased, "the protect entry must not be the same string the scan finds").not.toBe(kept.dir);
+      expect(canonicalPath(recased), "the two spellings must canonicalise together").toBe(canonicalPath(kept.dir));
+
+      const result = reapMsuMirrors({ root, protect: [recased] });
+
+      expect(result.removed).toEqual([gone.dir]);
+      expect(existsSync(gone.dir), "the unprotected abandoned mirror must be removed").toBe(false);
+      expect(existsSync(kept.dir), "the mirror protected by a differently-spelled path must SURVIVE").toBe(true);
+      expect(result.retained.find((r) => r.path === kept.dir)?.reason).toMatch(/explicitly protected/);
+      expect(fingerprint(kept.dir)).toEqual(expectedFingerprint());
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30000);
+
+  it("claims a caller-supplied destDir that carries the mirror convention, so it is not a permanent leak", () => {
+    // A directory under the temp root that looks like a mirror but carries no
+    // claim is one the reaper declines for ever, because condition 3 is "we can
+    // read an owner in there". So a caller who points `destDir` at a
+    // mirror-shaped path used to manufacture a permanent exemption. It is claimed
+    // instead - and `protect` keeps the claim from ever being used against the run
+    // that made it.
+    const root = mirrorRoot();
+    try {
+      const destDir = path.join(root, `vmr-msu-mirror-${mirrorSuffix()}`);
+      expect(isMsuMirrorName(path.basename(destDir)), "the fixture must carry the mirror convention or it proves nothing").toBe(true);
+      const staged = stageMsuFixtures({ tempRoot: root, destDir });
+      expect(staged.dir).toBe(destDir);
+
+      const claim = readMirrorOwner(destDir);
+      expect(claim.ok, `a mirror-shaped destDir must be claimed: ${JSON.stringify(claim)}`).toBe(true);
+      expect(claim.ok && claim.owner.pid).toBe(process.pid);
+
+      // The positive control, and the point of claiming it: `protect` is honoured
+      // FIRST, so this call cannot remove the directory it is protecting - and a
+      // second, unprotected call proves the same directory is reapable once the
+      // run that owns it is gone. Without the second call, "the claim exists"
+      // would be a string in a file and nothing more.
+      const during = reapMsuMirrors({ root, protect: [destDir] });
+      expect(during.removed).toEqual([]);
+      expect(during.retained.find((r) => r.path === destDir)?.reason).toMatch(/explicitly protected/);
+      expect(existsSync(destDir)).toBe(true);
+
+      expect(writeMirrorOwner(destDir, { pid: deadPid() }).claimed).toBe(true);
+      const after = reapMsuMirrors({ root });
+      expect(after.removed).toEqual([destDir]);
+      expect(existsSync(destDir)).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30000);
+});
+
+/**
+ * IS THE HOOK A HOOK?
+ *
+ * Everything above drives `teardownIsolatedRun` DIRECTLY, which proves the
+ * function body and says nothing at all about whether anything calls it. The
+ * existing check in agent-dist-guard.test.ts — `typeof mod.default ===
+ * "function"`, and a named `teardown` export is absent — proves no more: a
+ * default export that returns `undefined` satisfies it exactly as well as one
+ * that returns a working teardown.
+ *
+ * That gap is not hypothetical HERE. This repo shipped a teardown wired as a
+ * named `teardown` export, which Vitest 4 removed: it compiled, type-checked,
+ * printed during setup, ran a full suite green, and never executed once. So this
+ * block settles the question the only way that can be settled — by RUNNING
+ * vitest 4.1.11 and observing that it invokes the function a globalSetup default
+ * export returns.
+ *
+ * Two fixtures, and the second is the control that keeps the first honest:
+ *
+ *   - `returned`  — a globalSetup whose default export RETURNS a teardown. The
+ *     marker file must exist. This is the shape the harness uses.
+ *   - `named`     — a globalSetup that exports a function named `teardown` and
+ *     returns nothing. The marker must NOT exist. Without this, the first fixture
+ *     would pass just as happily if vitest called hooks by some other name, and
+ *     the assertion would be measuring nothing.
+ *
+ * A real child vitest, real config, real exit code: not a re-implementation of
+ * vitest's lifecycle and not a belief about it.
+ */
+describe("the teardown hook is one Vitest 4 ACTUALLY CALLS", () => {
+  /** vitest's own entry point, resolved from this workspace. */
+  function vitestEntry(): string {
+    return path.join(path.dirname(createRequire(import.meta.url).resolve("vitest/package.json")), "vitest.mjs");
+  }
+
+  /**
+   * The `node_modules` vitest itself lives in. The probe runs out of a temp
+   * directory, where `vitest` and `vitest/config` resolve to nothing — the first
+   * version of this test died on `ERR_MODULE_NOT_FOUND: Cannot find package
+   * 'vitest'` raised by the child's own config, which is a resolution failure and
+   * not an answer. A junction (a plain symlink off Windows, where one needs no
+   * privilege) gives the probe the resolution scope it needs without copying
+   * hundreds of megabytes and without the probe living inside this repository.
+   */
+  function repoNodeModules(): string {
+    return path.dirname(path.dirname(createRequire(import.meta.url).resolve("vitest/package.json")));
+  }
+
+  /**
+   * Run vitest 4 over ONE test file whose globalSetup is `setupSrc`, and report
+   * whether the marker file it was told to write exists afterwards.
+   */
+  function runChildRun(root: string, setupSrc: string): { status: number | null; markerExists: boolean; stdout: string } {
+    const marker = path.join(root, "teardown-ran.txt");
+    const dir = path.join(root, "pkg");
+    mkdirSync(dir, { recursive: true });
+    symlinkSync(repoNodeModules(), path.join(root, "node_modules"), process.platform === "win32" ? "junction" : "dir");
+    writeFileSync(
+      path.join(dir, "package.json"),
+      JSON.stringify({ name: "vmr-hook-probe", private: true, type: "module" }),
+      "utf8",
+    );
+    writeFileSync(path.join(dir, "hook.test.ts"), `import { it, expect } from "vitest";\nit("ran", () => { expect(1).toBe(1); });\n`, "utf8");
+    const config = path.join(root, "vitest.config.mts");
+    writeFileSync(
+      config,
+      [
+        'import { defineConfig } from "vitest/config";',
+        "export default defineConfig({",
+        "  test: {",
+        "    root: " + JSON.stringify(dir) + ",",
+        "    include: [\"**/*.test.ts\"],",
+        "    globalSetup: " + JSON.stringify(setupSrc) + ",",
+        "    reporters: [\"default\"],",
+        "  },",
+        "});",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    const child = spawnSync(process.execPath, [vitestEntry(), "run", "--config", config], {
+      encoding: "utf8",
+      cwd: root,
+      timeout: 180_000,
+      env: {
+        ...process.env,
+        // The child must not inherit the parent run's isolation: it is a
+        // separate process with its own temp space, and a globalSetup that
+        // provisions a database here would make a hook probe take minutes.
+        VMR_TEST_DB: "test-hookprobe.db",
+        DATABASE_URL: "file:./test-hookprobe.db",
+        NO_COLOR: "1",
+      },
+    });
+    // Unlink the junction before the caller removes the tree. A recursive remove
+    // that walked it would take this repository's node_modules with it, and
+    // "rm -rf followed the link" is not a risk worth carrying inside a test that
+    // is itself about not deleting what it does not own.
+    unlinkSync(path.join(root, "node_modules"));
+    return { status: child.status, markerExists: existsSync(marker), stdout: `${child.stdout ?? ""}${child.stderr ?? ""}` };
+  }
+
+  /** A globalSetup module that returns a teardown which writes `marker`. */
+  function writeReturnedSetup(root: string, marker: string): string {
+    const file = path.join(root, "setup-returned.mjs");
+    writeFileSync(
+      file,
+      [
+        "import { writeFileSync } from 'node:fs';",
+        `export default async function setup() {`,
+        `  return () => writeFileSync(${JSON.stringify(marker)}, "the returned teardown ran\\n", "utf8");`,
+        "}",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    return file;
+  }
+
+  /** The dead shape: a NAMED `teardown` export, and no return value. */
+  function writeNamedOnlySetup(root: string, marker: string): string {
+    const file = path.join(root, "setup-named-only.mjs");
+    writeFileSync(
+      file,
+      [
+        "import { writeFileSync } from 'node:fs';",
+        "export default async function setup() {",
+        "  return undefined;",
+        "}",
+        `export function teardown() { writeFileSync(${JSON.stringify(marker)}, "the named teardown ran\\n", "utf8"); }`,
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    return file;
+  }
+
+  it("runs the teardown a globalSetup RETURNS, and ignores the named `teardown` export", () => {
+    const root = mkdtempSync(path.join(tmpdir(), "vmr-hookprobe-"));
+    const named = mkdtempSync(path.join(tmpdir(), "vmr-hookprobe-"));
+    try {
+      const returned = runChildRun(root, writeReturnedSetup(root, path.join(root, "teardown-ran.txt")));
+      // The child must have run its one test AND exited clean, or "the marker
+      // exists" is not evidence of a completed run.
+      expect(returned.stdout, `the child vitest produced no usable output:\n${returned.stdout}`).toMatch(/1 passed/);
+      expect(returned.status, `the child vitest must exit 0:\n${returned.stdout}`).toBe(0);
+      expect(returned.markerExists, "vitest 4 must invoke the function a globalSetup default export RETURNS").toBe(true);
+
+      // The control. If this marker also appeared, the assertion above would be
+      // true for reasons that have nothing to do with the return value.
+      const namedOnly = runChildRun(named, writeNamedOnlySetup(named, path.join(named, "teardown-ran.txt")));
+      expect(namedOnly.stdout, `the control run produced no usable output:\n${namedOnly.stdout}`).toMatch(/1 passed/);
+      expect(namedOnly.status, `the control run must exit 0:\n${namedOnly.stdout}`).toBe(0);
+      expect(namedOnly.markerExists, "a NAMED teardown export is inert in vitest 4 - the shape this repo already shipped").toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(named, { recursive: true, force: true });
+    }
+  }, 120000);
 });
