@@ -20,6 +20,27 @@
  * Pure here, provider-neutral: PlatformSetting.value is a plain String column
  * on both the sqlite and postgres schemas, so the per-product map is stored as
  * a JSON string and needs no isSqliteUrl() guard.
+ *
+ * A status write that cannot land (the defect this file's caller could not see
+ * — audit WK-020 follow-up): the write used to be one attempt inside a
+ * try/catch whose only effect was a console.warn, so a contended SQLite write
+ * left the console reading the PREVIOUS pass's `ok` over a feed that was not
+ * running — and `console.warn` is not a signal an operator sees. The write is
+ * now a bounded ladder, and every rung below "the verdict is durable" fails
+ * CLOSED rather than serving a stale all-clear:
+ *   1. the atomic transaction, retried a BOUNDED number of times
+ *      (SQLITE_BUSY is transient; a fixed bound, never retry-until-green);
+ *   2. on giving up, a single-row fail-closed marker (status+detail only, one
+ *      statement at a time, no transaction) so the verdict at least lands when
+ *      only the multi-statement write was contended;
+ *   3. if even that fails, an in-process marker that getFeedStatus() folds into
+ *      the view — the exact case where the DB is locked for writes but still
+ *      serves reads, which is normal SQLite behaviour, and therefore the case
+ *      that used to display a confident stale `ok`.
+ * The freshness stamp is never written by rungs 2 or 3: rows did land, but a
+ * pass we cannot describe must not refresh the console's "as of" clock. It
+ * stays put and the 14-day staleness warning keeps counting from the last pass
+ * that really landed — a false warning beats a false all-clear.
  */
 import { randomUUID } from 'node:crypto';
 import { prisma } from '../lib/prisma.js';
@@ -40,6 +61,29 @@ export type FeedAggregate = (typeof FEED_AGGREGATES)[number];
 /** PlatformSetting rows are short strings; keep detail well inside that. */
 export const DETAIL_MAX = 200;
 const ERROR_MAX = 160;
+
+/**
+ * How many times the atomic status write is attempted before it degrades. A
+ * FIXED bound, on purpose: a contended sqlite write is transient and a single
+ * attempt loses the verdict, but an unbounded retry loop would turn a wedged
+ * database into a worker that never returns. The bound is exported so the
+ * contract (including the bound) is testable rather than folklore.
+ */
+export const STATUS_WRITE_ATTEMPTS = 3;
+/**
+ * Backoff between status-write attempts; short, and never the last entry twice.
+ * Sized for the real shape of the failure: sqlite's busy timeout is per
+ * statement, so a lock held by a neighbouring writer clears in milliseconds,
+ * not seconds. A weekly worker can afford hundreds of milliseconds here; a
+ * contended test lane only pays it on the failure path.
+ */
+const RETRY_DELAY_MS = [50, 200];
+const RETRY_BACKOFF = (attempt: number): number =>
+  RETRY_DELAY_MS[Math.min(Math.max(attempt, 1), RETRY_DELAY_MS.length) - 1];
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
+}
 
 export interface FeedCounts {
   added: number;
@@ -262,47 +306,149 @@ export interface PersistInput {
   now: string;
 }
 
+export interface PersistResult {
+  /**
+   * True only when the FULL verdict (status + detail + run record + per-product
+   * map) is durable. A caller that reads this as `true` may serve the persisted
+   * view; `false` means the console's copy of this pass is incomplete and every
+   * reader must be told so (see unrecordedFeedPass).
+   */
+  recorded: boolean;
+  /** Attempts made, 1..STATUS_WRITE_ATTEMPTS. Bounded — never retry-until-green. */
+  attempts: number;
+  /** Bounded cause when `recorded` is false; null when it is true. */
+  error: string | null;
+}
+
+/** The one aggregate an operator can be given when the real one is unwritable. */
+export const UNRECORDED_AGGREGATE: FeedAggregate = 'error';
+const UNRECORDED_DETAIL = 'last pass verdict could not be recorded';
+
+export function unrecordedDetail(error: string): string {
+  return clip(`${UNRECORDED_DETAIL}: ${error}`, DETAIL_MAX);
+}
+
+// In-process marker for "a pass happened and its verdict did NOT reach the
+// database". Process-global on purpose: the operator's console is served by this
+// same process, and a locked-but-readable sqlite file is the normal shape of
+// this failure (reads succeed, writes do not), so this is the rung that actually
+// stops the console reading a stale `ok`. Cleared by the next full record, so a
+// recovered feed heals itself. It is not a durable claim — if the process dies
+// while the marker is set, the persisted status reverts to whatever the last
+// successful record was, and the 14-day staleness warning (which never advances
+// for an unrecorded pass) is the backstop.
+let unrecordedPass: { at: string; error: string } | null = null;
+
+export function unrecordedFeedPass(): { at: string; error: string } | null {
+  return unrecordedPass ? { ...unrecordedPass } : null;
+}
+
+/**
+ * Drop the in-process marker. Called on every full record; exported because the
+ * marker is process-global by design and a test lane must be able to reset module
+ * state between cases the same way the next weekly pass does.
+ */
+export function clearUnrecordedFeedStatus(): void {
+  unrecordedPass = null;
+}
+
 /**
  * Commit the status triple + run record + per-product map in ONE transaction.
  * The freshness key is written only when rows actually landed, so a failed
- * pass cannot reset the console's staleness clock. Never throws: a status write
- * failure is logged, because a broken status write must not lose the rows the
- * pass just synced.
+ * pass cannot reset the console's staleness clock.
+ *
+ * The whole read+transaction unit is retried a BOUNDED number of times: the
+ * read has to be inside the retry, because without the previous per-product map
+ * there is nothing coherent to write (the merge is last-writer-wins across
+ * replicas, which stays Task 18's lease's job — audit WK-021).
+ *
+ * NEVER THROWS. The caller's contract is that a broken status write must not
+ * lose the rows the pass just synced, and must not reject the caller (the abort
+ * path calls this from inside refreshLifecycleFeed's own catch, so a throw here
+ * would escape as an unhandled rejection — the BE-035 class). What it does
+ * instead of throwing is refuse to let the failure look healthy: it returns
+ * `recorded: false` and arms the fail-closed markers described above.
  */
-export async function persistFeedStatus(input: PersistInput): Promise<void> {
+export async function persistFeedStatus(input: PersistInput): Promise<PersistResult> {
   const { decision, run, outcomes, now } = input;
-  try {
-    // Read-before-write for lastSuccessAt carry-forward. This read is
-    // deliberately OUTSIDE the transaction below: with two replicas refreshing
-    // at once the merge is last-writer-wins. Serialising runs is the Task 18
-    // lease's job (audit WK-021), and guessing at a second ownership mechanism
-    // here would be worse than the honest, documented race.
-    const prevRow: any = await prisma.platformSetting.findUnique({ where: { key: KEY_PRODUCTS } });
-    const products = mergeProductStates(parseJson<Record<string, ProductState>>(prevRow?.value, {}), outcomes, {
-      runId: run.runId,
-      at: run.finishedAt,
-    });
-    const runRow: FeedRunState = { ...run, status: decision.aggregate, failed: decision.failed, total: decision.total };
-
-    const writes: any[] = [
-      { key: KEY_STATUS, value: decision.aggregate },
-      { key: KEY_DETAIL, value: decision.detail },
-      { key: KEY_RUN, value: JSON.stringify(runRow) },
-      { key: KEY_PRODUCTS, value: JSON.stringify(products) },
-    ];
-    if (decision.synced) writes.push({ key: KEY_UPDATED_AT, value: now });
-
-    // Array-form $transaction: all-or-nothing, so a reader never sees a torn
-    // status/detail/product-map triple. (Prisma 5's array form takes no
-    // options object — only isolationLevel — so no timeout is passed here.)
-    await prisma.$transaction(
-      writes.map((w) => prisma.platformSetting.upsert({ where: { key: w.key }, update: { value: w.value }, create: { key: w.key, value: w.value } }))
-    );
-  } catch (e) {
-    // Never throws. The worker's contract is that a broken status write must
-    // not lose the rows the pass just synced, and must not reject the caller
-    // (the abort path calls this again from inside its own catch, so a throw
-    // here would escape refreshLifecycleFeed as a rejected promise).
-    console.warn(`[lifecycle-feed] failed to persist feed status: ${String(e).slice(0, 120)}`);
+  let last: unknown = null;
+  for (let attempt = 1; attempt <= STATUS_WRITE_ATTEMPTS; attempt++) {
+    try {
+      await writeVerdictAtomically(decision, run, outcomes, now);
+      clearUnrecordedFeedStatus();
+      return { recorded: true, attempts: attempt, error: null };
+    } catch (e) {
+      last = e;
+      if (attempt < STATUS_WRITE_ATTEMPTS) await sleep(RETRY_BACKOFF(attempt));
+    }
   }
+  const error = clip(String(last ?? 'unknown error'), ERROR_MAX);
+  // Rung 2: one statement at a time, no transaction, no freshness stamp. This
+  // is the rung that survives "only the multi-statement write was contended".
+  try {
+    await writeUnrecordedMarker(error);
+  } catch {
+    // Rung 3 (the in-process marker) is armed below regardless; it is the one
+    // rung that cannot itself need the database.
+  }
+  unrecordedPass = { at: now, error };
+  console.warn(
+    `[lifecycle-feed] failed to persist feed status after ${STATUS_WRITE_ATTEMPTS} attempts: ${error.slice(0, 120)}`
+  );
+  return { recorded: false, attempts: STATUS_WRITE_ATTEMPTS, error };
+}
+
+/** Rung 1: the read + the all-or-nothing write, retried by the caller. */
+async function writeVerdictAtomically(
+  decision: FeedDecision,
+  run: FeedRunState,
+  outcomes: readonly ProductOutcome[],
+  now: string
+): Promise<void> {
+  // Read-before-write for lastSuccessAt carry-forward. This read is
+  // deliberately OUTSIDE the transaction below: with two replicas refreshing
+  // at once the merge is last-writer-wins. Serialising runs is the Task 18
+  // lease's job (audit WK-021), and guessing at a second ownership mechanism
+  // here would be worse than the honest, documented race.
+  const prevRow: any = await prisma.platformSetting.findUnique({ where: { key: KEY_PRODUCTS } });
+  const products = mergeProductStates(parseJson<Record<string, ProductState>>(prevRow?.value, {}), outcomes, {
+    runId: run.runId,
+    at: run.finishedAt,
+  });
+  const runRow: FeedRunState = { ...run, status: decision.aggregate, failed: decision.failed, total: decision.total };
+
+  const writes: any[] = [
+    { key: KEY_STATUS, value: decision.aggregate },
+    { key: KEY_DETAIL, value: decision.detail },
+    { key: KEY_RUN, value: JSON.stringify(runRow) },
+    { key: KEY_PRODUCTS, value: JSON.stringify(products) },
+  ];
+  if (decision.synced) writes.push({ key: KEY_UPDATED_AT, value: now });
+
+  // Array-form $transaction: all-or-nothing, so a reader never sees a torn
+  // status/detail/product-map triple. (Prisma 5's array form takes no
+  // options object — only isolationLevel — so no timeout is passed here.)
+  await prisma.$transaction(
+    writes.map((w) => prisma.platformSetting.upsert({ where: { key: w.key }, update: { value: w.value }, create: { key: w.key, value: w.value } }))
+  );
+}
+
+/**
+ * Rung 2. Deliberately NOT a transaction and deliberately NOT the freshness
+ * stamp: rows really did land, but a pass we cannot describe must not move the
+ * console's "as of" clock forward. Two single-row upserts, in order, so a reader
+ * that lands between them sees the conservative value (error, not ok).
+ */
+async function writeUnrecordedMarker(error: string): Promise<void> {
+  const detail = unrecordedDetail(error);
+  await prisma.platformSetting.upsert({
+    where: { key: KEY_STATUS },
+    update: { value: UNRECORDED_AGGREGATE },
+    create: { key: KEY_STATUS, value: UNRECORDED_AGGREGATE },
+  });
+  await prisma.platformSetting.upsert({
+    where: { key: KEY_DETAIL },
+    update: { value: detail },
+    create: { key: KEY_DETAIL, value: detail },
+  });
 }
