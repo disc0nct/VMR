@@ -282,6 +282,19 @@ function requestInit(init?: RequestInit & { json?: any }): { headers: Record<str
   return { headers, body };
 }
 
+// A caller-supplied `init.signal` reaches `fetch` (the `...init` spread below),
+// and that is the supported way to cancel a request the console no longer
+// wants - specifically the superseded reads in `lib/latest-request.ts`. It is a
+// load-bearing consequence of the spread, so it is pinned by a test rather than
+// left as an accident: `lib/latest-request.test.ts` asserts against THIS
+// function, with a real `fetch` binding, that the signal object it hands over is
+// the one `fetch` receives, and that aborting it rejects the request.
+//
+// A signal alone is NOT a correctness mechanism. Cancelling a request that has
+// already answered changes nothing, and a response the caller ignored is still a
+// response - so a page that wants "only the newest answer may write state" must
+// ALSO version its writes. Aborting prevents wasted work; versioning prevents
+// the wrong answer; they fail differently and neither stands in for the other.
 export async function fetchApi<T = any>(path: string, init?: RequestInit & { json?: any }): Promise<T> {
   const { headers, body } = requestInit(init);
   const res = await fetch(`${getApiBase()}${path}`, { ...init, credentials: "include", headers, body });
