@@ -11,7 +11,8 @@
  * `provisionIsolatedTestDb()` provisions, from a clean checkout and with no
  * dev.db anywhere:
  *   1. test.db          — SQLite MIGRATION HISTORY applied to the throwaway
- *                         file (never `db push`, never a copy of dev.db)
+ *                         file (never `db push`, never a copy of dev.db) and
+ *                         then VERIFIED against the schema (see step 1a)
  *   2. required rows    — tenant / user / policy / finding / audit via
  *                         tests/seed-isolated-db.mjs, read back and verified
  *   3. MSU test assets  — tracked fixtures from tests/fixtures/msu copied into
@@ -20,6 +21,27 @@
  *                         VMR_TEST_MSU_ROOT test-only seam
  *   4. isolation proof  — the live dev.db hash is captured before and after and
  *                         MUST be unchanged; a change aborts the run.
+ *
+ * 1a. SCHEMA PROOF (BE-054). Step 1 used to be "run `prisma migrate deploy`, and
+ *     if the file exists, call it migrated" — a boolean derived from an exit
+ *     code and a file existence check, i.e. the absence class. Prisma decides
+ *     whether it has work to do by comparing the migrations DIRECTORY against
+ *     its own bookkeeping table `_prisma_migrations`, and it never looks at a
+ *     single table it was supposed to have created. So any database whose
+ *     bookkeeping and whose actual schema disagree is reported by Prisma as
+ *     "up to date", exits 0, and was accepted here: `[provision] OK — test.db
+ *     migrated+seeded` over a database with 28 of 33 tables and no
+ *     `EnrollmentClaim` at all. Every suite touching a recent table then failed
+ *     for a FIXTURE reason while reading as a product defect, and the
+ *     seeder's own `verifyRequiredRows` cannot see it because every row it
+ *     requires is created by the earliest migrations.
+ *
+ *     The proof is now read back out of the database itself, and it fails
+ *     closed: every migration on disk must be recorded as finished and not
+ *     rolled back, nothing recorded may be absent from the directory, and every
+ *     model the schema declares must exist as a table. The model list is PARSED
+ *     from `schema.sqlite.prisma` rather than restated here, because a
+ *     restated list is a list that silently stops being true.
  *
  * It also BOUNDS the temp mirrors it creates (step 3): before staging, it reaps
  * the abandoned ones via tests/msu-mirror-reaper.mjs — a directory is only
@@ -36,6 +58,10 @@
  *     create, and VMR_TEST_DB is still refused when it names dev.db.
  *   - NEVER removes a temp mirror it cannot prove is abandoned. An unreadable
  *     or absent owner marker is RETAINED and reported, never guessed at.
+ *   - NEVER reports a migrated database it has not read back. A throwaway that
+ *     survived its own deletion (EPERM under a live reader on Windows) is the
+ *     one way the schema and the bookkeeping drift apart, so the removal is
+ *     verified rather than assumed and a survivor is a hard error.
  *   - Provider-explicit: every Prisma invocation names
  *     prisma/schema.sqlite.prisma. No command infers a provider from the
  *     default schema.
@@ -57,7 +83,14 @@ import { MIRROR_PREFIX, isMsuMirrorName, writeMirrorOwner, reapMsuMirrors, descr
 const here = path.dirname(fileURLToPath(import.meta.url)); // backend/tests
 export const BACKEND_DIR = path.dirname(here); // backend/
 export const PRISMA_DIR = path.join(BACKEND_DIR, 'prisma');
-const SQLITE_SCHEMA = 'prisma/schema.sqlite.prisma';
+/**
+ * Provider-explicit, and ABSOLUTE: an absolute --schema keeps the invocation
+ * provider-explicit while letting `migrationsRoot` point the same code path at
+ * a disposable schema root (tests/migration-fixtures.ts already builds those).
+ * Nothing infers a provider from the default schema.
+ */
+const SQLITE_SCHEMA_FILE = 'schema.sqlite.prisma';
+const MIGRATIONS_SUBDIR = 'migrations';
 const FIXTURES_DIR = path.join(here, 'fixtures', 'msu');
 const MANIFEST_FILE = 'manifest.json';
 
@@ -300,16 +333,274 @@ function runPrisma(args, { cwd = BACKEND_DIR, env = {} } = {}) {
   }
 }
 
-function applyMigrations(databaseUrl) {
+function applyMigrations(databaseUrl, migrationsRoot = PRISMA_DIR) {
   // `migrate deploy` only ever APPLIES pending migrations against the URL it is
   // given; it never drops or rewrites, and it is pointed at the throwaway file.
-  runPrisma(['migrate', 'deploy', `--schema=${SQLITE_SCHEMA}`], { env: { DATABASE_URL: databaseUrl } });
+  runPrisma(['migrate', 'deploy', `--schema=${sqliteSchemaPath(migrationsRoot)}`], { env: { DATABASE_URL: databaseUrl } });
 }
 
+function sqliteSchemaPath(migrationsRoot = PRISMA_DIR) {
+  return path.join(migrationsRoot, SQLITE_SCHEMA_FILE);
+}
+
+function migrationsDir(migrationsRoot = PRISMA_DIR) {
+  return path.join(migrationsRoot, MIGRATIONS_SUBDIR);
+}
+
+/**
+ * Delete the throwaway and PROVE it is gone.
+ *
+ * The `catch { }` this replaces swallowed the delete error, and on Windows that
+ * error is EPERM whenever anything still holds the file open — a vitest worker
+ * from a killed run, a stray prisma process, an editor's SQLite viewer. The
+ * stale file then survived into `migrate deploy`, which read ITS OWN
+ * `_prisma_migrations` bookkeeping, saw all 24 migrations recorded, and exited
+ * 0 without touching a table. That is how a 28-table database came to be
+ * announced as `migrated+seeded`. A removal that cannot be completed is now an
+ * error naming the file, not a shrug.
+ *
+ * @param {string} dbPath the throwaway file only; resolveTestDatabase has
+ *   already refused anything that names dev.db
+ * @returns {void}
+ */
 function removeThrowaway(dbPath) {
   for (const suffix of ['', '-wal', '-shm', '-journal']) {
-    try { fs.rmSync(dbPath + suffix, { force: true }); } catch { /* already gone */ }
+    const file = dbPath + suffix;
+    try {
+      fs.rmSync(file, { force: true, maxRetries: 3, retryDelay: 100 });
+    } catch (e) {
+      throw new Error(
+        `provision: could not remove the previous throwaway database ${file} (${e?.code || e}). ` +
+          'Refusing to provision over a file that may still hold another run\'s schema and migration ' +
+          'bookkeeping. Close whatever is holding it (a leftover vitest worker, prisma, an SQLite viewer) and re-run.',
+      );
+    }
+    if (fs.existsSync(file)) {
+      throw new Error(
+        `provision: ${file} still exists after removal was reported successful. ` +
+          'Refusing to provision over a file that may still hold another run\'s schema and migration bookkeeping.',
+      );
+    }
   }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Schema proof                                                               */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Every migration directory on disk that actually carries a `migration.sql`,
+ * sorted. The file test matters: a directory that exists without its SQL is not
+ * a migration, and counting it would make a healthy history look complete.
+ *
+ * @param {string} [migrationsRoot]
+ * @returns {string[]}
+ */
+export function listMigrationsOnDisk(migrationsRoot = PRISMA_DIR) {
+  const dir = migrationsDir(migrationsRoot);
+  let entries;
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch (e) {
+    throw new Error(`provision: cannot read the SQLite migration history at ${dir} (${String(e?.message || e)})`);
+  }
+  return entries
+    .filter((e) => e.isDirectory() && fs.existsSync(path.join(dir, e.name, 'migration.sql')))
+    .map((e) => e.name)
+    .sort();
+}
+
+/**
+ * The table name every model in the SQLite schema is expected to occupy, in
+ * schema order.
+ *
+ * PARSED, never restated. A hand-kept list of table names in this file is a
+ * list that stops being true the moment a model is added, and it fails in the
+ * worst direction: silently passing a database that is missing the new table.
+ *
+ * `@@map` is honoured, so a legitimate rename cannot make this check report a
+ * false failure. A guard that breaks on a valid schema change is a guard that
+ * gets deleted instead of fixed, and there are no `@@map`/`@@ignore` in the
+ * schema today — which means the mapping is unexercised, so a model whose
+ * `@@map` could not be read is refused rather than assumed to be unrenamed.
+ *
+ * @param {string} [schemaFile]
+ * @returns {string[]}
+ */
+export function listExpectedTables(schemaFile = sqliteSchemaPath()) {
+  let src;
+  try {
+    src = fs.readFileSync(schemaFile, 'utf8');
+  } catch (e) {
+    throw new Error(`provision: cannot read the SQLite schema at ${schemaFile} (${String(e?.message || e)})`);
+  }
+  const tables = [];
+  /** @type {string | null} */
+  let model = null;
+  let depth = 0;
+  /** @type {string | null} */
+  let map = null;
+  let ignored = false;
+  for (const raw of src.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (model === null) {
+      const open = /^model\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{/.exec(line);
+      if (open) { model = open[1]; depth = 1; map = null; ignored = false; }
+      continue;
+    }
+    // Model blocks in a Prisma schema open and close at column 0, so a `}` in
+    // column 0 at depth 1 ends the model. Anything indented is nested, and a
+    // nested `}` must not be mistaken for the end of the model.
+    if (/^}\s*$/.test(raw) && depth === 1) {
+      if (!ignored) tables.push(map ?? model);
+      model = null;
+      map = null;
+      ignored = false;
+      depth = 0;
+      continue;
+    }
+    // Only the model's OWN attributes count. Depth 1 is the model's body; a
+    // `@@map` at a deeper level belongs to something else and is not this
+    // model's table name.
+    if (depth === 1) {
+      const m2 = /@@map\s*\(\s*"([^"]+)"\s*\)/.exec(line);
+      if (m2) map = m2[1];
+      if (/@@ignore\b/.test(line)) ignored = true;
+    }
+    depth += (line.match(/\{/g) || []).length - (line.match(/\}/g) || []).length;
+    if (depth < 1) depth = 1; // malformed input stays inside the block and is refused below
+  }
+  if (model !== null) throw new Error(`provision: unterminated model ${model} in ${schemaFile} — the schema is not parseable as written`);
+  if (!tables.length) throw new Error(`provision: no models parsed from ${schemaFile} — a schema with no models cannot be proven migrated`);
+  return tables;
+}
+
+/**
+ * @typedef {object} ProvisionedSchemaProof
+ * @property {string[]} onDisk every migration directory found
+ * @property {string[]} applied every migration recorded finished and not rolled back
+ * @property {string[]} missingMigrations on disk, never recorded as applied
+ * @property {string[]} unfinishedMigrations recorded but with no `finished_at`
+ * @property {string[]} rolledBackMigrations recorded and then rolled back
+ * @property {string[]} untrackedMigrations recorded by the database but absent from the directory
+ * @property {string[]} declaredModels every model the schema declares
+ * @property {string[]} tables every table the database actually has
+ * @property {string[]} missingTables declared by the schema, absent from the database
+ */
+
+/**
+ * Prove the throwaway really is the schema this checkout declares, by reading
+ * BOTH the migration bookkeeping and the actual table list out of the database.
+ *
+ * This is the check `migrate deploy`'s exit code cannot make. Prisma decides
+ * whether it has work to do from `_prisma_migrations` alone; it never verifies
+ * that the migration it recorded also produced the tables it promised. Reading
+ * the tables is therefore the only assertion that distinguishes "migrated" from
+ * "recorded as migrated", and the second is the one that was silently passing.
+ *
+ * `migrate status` is deliberately NOT consulted: it is derived from the same
+ * bookkeeping table and reported "Database schema is up to date!" over the very
+ * database this function rejects.
+ *
+ * Fails closed. Every shortfall is named in the error, because "provisioning
+ * failed" three suites later is how a fixture problem becomes a product bug
+ * report.
+ *
+ * @param {{ databaseUrl: string, migrationsRoot?: string, log?: (m: string) => void }} opts
+ * @returns {Promise<ProvisionedSchemaProof>}
+ */
+export async function verifyProvisionedSchema({ databaseUrl, migrationsRoot = PRISMA_DIR, log = (_m) => {} } = {}) {
+  if (!String(databaseUrl || '').startsWith('file:')) {
+    throw new Error(`provision: refusing to verify a non-sqlite URL (${databaseUrl}) — schema proof reads sqlite_master`);
+  }
+  const onDisk = listMigrationsOnDisk(migrationsRoot);
+  if (!onDisk.length) {
+    throw new Error(
+      `provision: no SQLite migrations found under ${migrationsDir(migrationsRoot)} — a database built from an empty history is not a provisioned database`,
+    );
+  }
+  const declaredModels = listExpectedTables(sqliteSchemaPath(migrationsRoot));
+
+  // Imported lazily so importing this module never constructs a client, and so
+  // the provisioner keeps working as a plain bootstrap step.
+  const { PrismaClient } = await import('@prisma/client');
+  const prisma = new PrismaClient({ datasources: { db: { url: databaseUrl } } });
+  /** @type {{name: string, finishedAt: Date|null, rolledBackAt: Date|null}[]} */
+  let rows = [];
+  /** @type {string[]} */
+  let tables = [];
+  try {
+    try {
+      rows = await prisma.$queryRawUnsafe(
+        'SELECT migration_name AS name, finished_at AS finishedAt, rolled_back_at AS rolledBackAt FROM _prisma_migrations',
+      );
+    } catch (e) {
+      throw new Error(
+        `provision: the throwaway database has no readable _prisma_migrations table (${String(e?.message || e)}) — ` +
+          'nothing applied the migration history, so nothing can claim it was migrated',
+      );
+    }
+    tables = (await prisma.$queryRawUnsafe("SELECT name FROM sqlite_master WHERE type='table'")).map((r) => r.name);
+  } finally {
+    await prisma.$disconnect().catch(() => {});
+  }
+
+  const live = new Set();
+  const applied = [];
+  const unfinishedMigrations = [];
+  const rolledBackMigrations = [];
+  for (const r of rows) {
+    if (r.rolledBackAt) { rolledBackMigrations.push(r.name); continue; }
+    if (!r.finishedAt) { unfinishedMigrations.push(r.name); continue; }
+    live.add(r.name);
+    applied.push(r.name);
+  }
+  const missingMigrations = onDisk.filter((n) => !live.has(n));
+  const untrackedMigrations = applied.filter((n) => !onDisk.includes(n));
+  const present = new Set(tables);
+  const missingTables = declaredModels.filter((m) => !present.has(m));
+
+  const proof = { onDisk, applied, missingMigrations, unfinishedMigrations, rolledBackMigrations, untrackedMigrations, declaredModels, tables, missingTables };
+
+  const faults = [];
+  if (missingMigrations.length) {
+    faults.push(
+      `${missingMigrations.length} migration(s) on disk are not recorded as applied: ${missingMigrations.join(', ')}` +
+        `${unfinishedMigrations.length ? ` (recorded but never finished: ${unfinishedMigrations.join(', ')})` : ''}` +
+        `${rolledBackMigrations.length ? ` (recorded then rolled back: ${rolledBackMigrations.join(', ')})` : ''}`,
+    );
+  } else if (unfinishedMigrations.length) {
+    faults.push(`migration(s) recorded but never finished: ${unfinishedMigrations.join(', ')}`);
+  }
+  if (rolledBackMigrations.length && missingMigrations.length === 0) {
+    faults.push(`migration(s) recorded then rolled back: ${rolledBackMigrations.join(', ')}`);
+  }
+  if (untrackedMigrations.length) {
+    faults.push(
+      `the database records ${untrackedMigrations.length} migration(s) this checkout no longer has on disk: ${untrackedMigrations.join(', ')} — ` +
+        'this is a stale file from another checkout, not a fresh provision',
+    );
+  }
+  if (missingTables.length) {
+    faults.push(
+      `${missingTables.length} of the ${declaredModels.length} table(s) the schema declares do not exist: ${missingTables.join(', ')}` +
+        // Only claim the bookkeeping hid this when it actually did. When the
+        // bookkeeping is short too, `missingMigrations` above already says so
+        // and repeating it here would be a false statement about the state.
+        (missingMigrations.length
+          ? ''
+          : ' — the migration bookkeeping records every migration as applied, so nothing above this line would ever have noticed'),
+    );
+  }
+  if (faults.length) {
+    throw new Error(
+      `provision: REFUSING to report a migrated database — ${faults.join('; ')}. ` +
+        `The throwaway is ${databaseUrl}. Every suite needing one of those tables would fail for a FIXTURE reason ` +
+        'while reading as a product defect, which is the failure this check exists to stop.',
+    );
+  }
+  log(`[provision] schema verified — ${applied.length}/${onDisk.length} migration(s) applied, ${declaredModels.length} declared model table(s) present`);
+  return proof;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -326,6 +617,7 @@ function removeThrowaway(dbPath) {
  *   databaseUrl: string, databaseExists: boolean, requiredRows: string[],
  *   missingRows: string[], msuDir: string|null, msuBytesDir: string|null,
  *   msuHashes: string[], mirrorReap: object|null,
+ *   schema: import('./provision-isolated-db.mjs').ProvisionedSchemaProof,
  *   liveDevDbPath: string, liveDevDbHash: string|null, liveDevDbUntouched: boolean,
  * }>}
  */
@@ -338,6 +630,7 @@ export async function provisionIsolatedTestDb({
   msuDestDir,
   msuTempRoot = os.tmpdir(),
   fixturesDir = FIXTURES_DIR,
+  migrationsRoot = PRISMA_DIR,
   log = (_m) => {},
 } = {}) {
   const paths = resolveTestDatabase({ root, databaseName });
@@ -351,10 +644,19 @@ export async function provisionIsolatedTestDb({
   // 1. Schema: full SQLite migration history into a brand-new throwaway file.
   removeThrowaway(paths.dbPath);
   fs.mkdirSync(paths.root, { recursive: true });
-  applyMigrations(databaseUrl);
+  applyMigrations(databaseUrl, migrationsRoot);
   if (!fs.existsSync(paths.dbPath)) {
     throw new Error(`provision: migration history applied but no database appeared at ${paths.dbPath}`);
   }
+
+  // 1a. PROVE it. A file that exists and a `migrate deploy` that exited 0 are
+  //     not a migrated schema: Prisma decides it has nothing to do by reading
+  //     its own bookkeeping table, so a database whose tables were never
+  //     created still answers "up to date" and exit 0. This is the only step
+  //     that looks at the schema, and it runs before anything is seeded — a
+  //     fixture that cannot support the suite must not get as far as looking
+  //     like a product failure.
+  const schema = await verifyProvisionedSchema({ databaseUrl, migrationsRoot, log });
 
   // 2. Required rows, then read them back.
   let requiredRows = [];
@@ -400,6 +702,7 @@ export async function provisionIsolatedTestDb({
     msuBytesDir,
     msuHashes,
     mirrorReap,
+    schema,
     liveDevDbPath: paths.livePath,
     liveDevDbHash: liveHashBefore,
     liveDevDbUntouched: liveHashBefore === liveHashAfter,
@@ -437,8 +740,14 @@ async function main() {
   if (args.json) {
     console.log(JSON.stringify(result, null, 2));
   } else {
+    // "migrated" here is a claim about the schema, not about prisma's exit
+    // code: the counts are the ones verifyProvisionedSchema read back out of
+    // _prisma_migrations and sqlite_master, and they are printed so a reader of
+    // a green log has the evidence rather than the word.
     console.log(
       `[provision] OK — ${result.databaseName} migrated+seeded (rows: ${result.requiredRows.join(', ')}), ` +
+      `schema proven: ${result.schema.applied.length}/${result.schema.onDisk.length} migration(s) applied, ` +
+      `${result.schema.tables.length} table(s) present, 0 missing; ` +
       `${result.msuHashes.length} MSU fixture(s) hash-verified, live dev.db ${result.liveDevDbHash ? 'unchanged (' + result.liveDevDbHash.slice(0, 12) + '…)' : 'absent'}.`,
     );
   }
