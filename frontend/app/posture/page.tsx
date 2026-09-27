@@ -19,6 +19,18 @@ import { fetchApi, fetchRaw } from "../../components/api";
 
 const OPS = ["SuperAdmin", "TenantAdmin", "Analyst", "Operator"];
 
+/**
+ * FE-010 / FE-007: the name a screen reader announces for a row action.
+ *
+ * Every row of the posture tables offered a bare "Remediate" / "Approve" /
+ * "Reject" — the same word on every row of a fleet-wide table, which is
+ * indistinguishable from having no name at all. The subject (the check and the
+ * host) is what tells one row's control from the next, so it goes into the
+ * name rather than being left to the sighted reader's eye.
+ */
+const rowActionLabel = (action: string, subject: string): string =>
+  subject ? `${action} ${subject}` : action;
+
 function gradeChipColor(grade: string): any {
   switch (grade) {
     case "A": return "success";
@@ -431,12 +443,13 @@ export default function PosturePage() {
                         variant="secondary"
                         size="sm"
                         disabled={busy === `audit:${d.deviceId}`}
+                        aria-label={rowActionLabel("Run audit now", `on ${d.hostname}`)}
                         onClick={() => requestAudit(d.deviceId, d.hostname)}
                       >
                         {busy === `audit:${d.deviceId}` ? "Requested..." : "Run audit now"}
                       </Button>
                     ) : (
-                      <span className="text-2xs text-text-muted">read-only</span>
+                      <span className="text-2xs text-text-muted">{rowActionLabel("read-only", d.hostname)} — requires Operator+</span>
                     )}
                   </div>
                 </div>
@@ -525,10 +538,14 @@ export default function PosturePage() {
                           <Table.Cell>
                             {canAct && r.status === "proposed" ? (
                               <div className="flex gap-1.5 flex-wrap">
-                                <Button size="sm" variant="secondary" disabled={busy === `appr:${r.id}`} onClick={() => approve(r.id)}>
+                                <Button size="sm" variant="secondary" disabled={busy === `appr:${r.id}`}
+                                  aria-label={rowActionLabel("Approve", `${r.checkId} on ${r.device?.hostname || r.deviceId}`)}
+                                  onClick={() => approve(r.id)}>
                                   {busy === `appr:${r.id}` ? "..." : "Approve"}
                                 </Button>
-                                <Button size="sm" variant="secondary" disabled={busy === `rej:${r.id}`} onClick={() => reject(r.id)}>
+                                <Button size="sm" variant="secondary" disabled={busy === `rej:${r.id}`}
+                                  aria-label={rowActionLabel("Reject", `${r.checkId} on ${r.device?.hostname || r.deviceId}`)}
+                                  onClick={() => reject(r.id)}>
                                   {busy === `rej:${r.id}` ? "..." : "Reject"}
                                 </Button>
                               </div>
@@ -633,6 +650,7 @@ export default function PosturePage() {
                               <div className="flex gap-1.5 flex-wrap">
                                 {!f.remediation && f.catalogued ? (
                                   <Button size="sm" variant="secondary" disabled={busy === `rem:${f.deviceId}:${f.checkId}`}
+                                    aria-label={rowActionLabel("Remediate", `${f.checkId} on ${f.hostname}`)}
                                     onClick={() => proposeRemediation(f.deviceId, f.checkId)}>
                                     {busy === `rem:${f.deviceId}:${f.checkId}` ? "..." : "Remediate"}
                                   </Button>
@@ -640,10 +658,12 @@ export default function PosturePage() {
                                 {f.remediation?.status === "proposed" ? (
                                   <>
                                     <Button size="sm" variant="secondary" disabled={busy === `appr:${f.remediation.id}`}
+                                      aria-label={rowActionLabel("Approve", `${f.checkId} on ${f.hostname}`)}
                                       onClick={() => approve(f.remediation.id)}>
                                       {busy === `appr:${f.remediation.id}` ? "..." : "Approve"}
                                     </Button>
                                     <Button size="sm" variant="secondary" disabled={busy === `rej:${f.remediation.id}`}
+                                      aria-label={rowActionLabel("Reject", `${f.checkId} on ${f.hostname}`)}
                                       onClick={() => reject(f.remediation.id)}>
                                       {busy === `rej:${f.remediation.id}` ? "..." : "Reject"}
                                     </Button>
@@ -654,7 +674,12 @@ export default function PosturePage() {
                                 ) : null}
                               </div>
                             ) : (
-                              <span className="text-2xs text-text-muted">read-only</span>
+                              /* A bare "read-only" in the Actions cell told a
+                                 screen-reader user nothing: not which row, and
+                                 not what would unlock it. */
+                              <span className="text-2xs text-text-muted">
+                                {rowActionLabel("read-only", `${f.checkId} on ${f.hostname}`)} — requires Operator+
+                              </span>
                             )}
                           </Table.Cell>
                         </Table.Row>

@@ -63,6 +63,7 @@ import {
   useDraftQuery,
 } from "../../lib/filter-query";
 import { isOperatorClosedStatus, MIN_JUSTIFICATION_CHARS, triageBlocker, triageSubmitDisabled } from "../../lib/findings-triage";
+import { unavailableAction } from "../../lib/unavailable-action";
 import {
   FINDING_STATUS_ALL,
   FINDING_STATUS_TABS,
@@ -147,7 +148,11 @@ const WEAK_MATCH_TIP = "CVE matched by alias, not by exact package evidence — 
 function WeakMatchChip() {
   return (
     <Tooltip>
-      <Tooltip.Trigger><span className="inline-flex"><Chip color="warning" variant="soft" size="sm" className="font-mono text-2xs">Weak match</Chip></span></Tooltip.Trigger>
+      {/* FE-010: this trigger wraps a NON-interactive chip, which is what
+          HeroUI's Tooltip.Trigger is for - but HeroUI gives it role="button"
+          and a tabIndex, so it reaches the tab order and has to say what it
+          is. Unnamed, it was a blank stop in the queue. */}
+      <Tooltip.Trigger aria-label="Weak match: this CVE matched by alias, not by exact package evidence"><span className="inline-flex"><Chip color="warning" variant="soft" size="sm" className="font-mono text-2xs">Weak match</Chip></span></Tooltip.Trigger>
       <Tooltip.Content>{WEAK_MATCH_TIP}</Tooltip.Content>
     </Tooltip>
   );
@@ -704,6 +709,23 @@ export default function FindingsPage() {
     }
     return m;
   }, [devices]);
+
+  // The ONE host label for a finding row, in the order this page has always
+  // used it: the joined device row, then the fleet map, then the id tail. It
+  // was restated at three call sites; the row action's aria-labels need the
+  // same string, and an action named "Remediate" on a 400-row queue tells a
+  // screen-reader user nothing about WHICH row they are on.
+  const hostOf = (f: any): string =>
+    f?.device?.hostname || deviceNameById[String(f?.deviceId)] || (f?.deviceId ? String(f.deviceId).slice(-8) : "");
+
+  // What a row action acts ON. The host alone is not enough: a host routinely
+  // carries dozens of open findings, so two rows on HOST-1 would still announce
+  // the same "Triage HOST-1". The CVE is what makes one row's control
+  // distinguishable from the next, and a queue is read one control at a time.
+  const actionSubject = (f: any): string => {
+    const cve = f?.vulnerability?.cveId;
+    return cve ? `${cve} on ${hostOf(f)}` : hostOf(f);
+  };
 
   // Grouping runs over the WHOLE accumulation (not one server page), so a
   // package split across fetch boundaries still collapses into one group.
@@ -1372,32 +1394,26 @@ export default function FindingsPage() {
                 <>
                   <span className="mono text-2xs text-text-primary font-medium">{checked.size} selected</span>
                   <ButtonGroup>
-                    {/* tabIndex={0} on disabled-action wrappers (fix #17): a
-                        disabled RAC button leaves the tab order, so without a
-                        focusable trigger keyboard users can never open the
-                        tooltip explaining WHY the action is unavailable. The
-                        buttons themselves stay isDisabled. Same pattern on
-                        every disabled row/drawer action below + remediations. */}
                     {can("approve") ? (
                       <>
                         <Button variant="secondary" size="sm" isPending={bulkBusy} onPress={bulkRemediate}><Wrench size={14} className="shrink-0" />Remediate</Button>
                         <Button variant="secondary" size="sm" onPress={() => { setBulkReason(""); setBulkDismissOpen(true); }}><EyeOff size={14} className="shrink-0" />Dismiss</Button>
                       </>
                     ) : (
-                      <Tooltip>
-                        <Tooltip.Trigger aria-label="Bulk dismiss"><span className="inline-flex opacity-50" tabIndex={0}><Button variant="secondary" size="sm" isDisabled><EyeOff size={14} className="shrink-0" />Dismiss</Button></span></Tooltip.Trigger>
-                        <Tooltip.Content>Requires Operator role to dismiss</Tooltip.Content>
-                      </Tooltip>
+                      /* FE-010: an unavailable bulk action is a real disabled
+                         button plus ONE separately named focusable control that
+                         says why. It used to be a role="button" Tooltip.Trigger
+                         wrapping a span tabIndex={0} wrapping the button — three
+                         focus stops for one action, and an outer "button" with
+                         no handler on it. */
+                      unavailableAction({ label: "Bulk dismiss", reason: "Requires Operator role to dismiss", icon: <EyeOff size={14} className="shrink-0" /> })
                     )}
                     {canTriage ? (
                       <Button variant="ghost" size="sm" isPending={bulkBusy} onPress={() => bulkTriage("reopen")}>
                         {bulkBusy ? <span className="inline-flex items-center gap-1.5"><Spinner color="current" size="sm" />Reopen</span> : <><RotateCcw size={14} className="shrink-0" />Reopen</>}
                       </Button>
                     ) : (
-                      <Tooltip>
-                        <Tooltip.Trigger><span className="inline-flex opacity-50" tabIndex={0}><Button variant="ghost" size="sm" isDisabled><RotateCcw size={14} className="shrink-0" />Reopen</Button></span></Tooltip.Trigger>
-                        <Tooltip.Content>Requires Analyst role to reopen</Tooltip.Content>
-                      </Tooltip>
+                      unavailableAction({ label: "Reopen", reason: "Requires Analyst role to reopen", variant: "ghost", icon: <RotateCcw size={14} className="shrink-0" /> })
                     )}
                   </ButtonGroup>
                   <Button variant="ghost" size="sm" className="h-auto px-1 underline" onPress={() => setChecked(new Set())}><X size={14} className="shrink-0" />Clear</Button>
@@ -1606,7 +1622,7 @@ export default function FindingsPage() {
                                 {!f.vulnerability?.kev && !isWeakMatch(f) ? <span className="mono text-2xs text-text-muted">—</span> : null}
                               </span>
                             </Table.Cell>
-                            <Table.Cell><span className="mono text-text-secondary text-2xs block truncate">{f.device?.hostname || deviceNameById[String(f.deviceId)] || f.deviceId?.slice(-8)}</span></Table.Cell>
+                            <Table.Cell><span className="mono text-text-secondary text-2xs block truncate">{hostOf(f)}</span></Table.Cell>
                             <Table.Cell>{f.device?.group && f.device?.group !== "default" ? <Chip color="default" variant="soft" size="sm">{f.device.group}</Chip> : <span className="mono text-2xs text-text-muted">{f.device?.group || "—"}</span>}</Table.Cell>
                             <Table.Cell>
                               {slaDue ? (
@@ -1619,56 +1635,54 @@ export default function FindingsPage() {
                             </Table.Cell>
                             <Table.Cell><Chip color={findingChipColor(f.status)} variant="soft" size="sm">{humanStatus(f.status)}</Chip></Table.Cell>
                             <Table.Cell className="sticky right-0">
+                              {/* FE-010: the real Button goes STRAIGHT under
+                                  Tooltip - HeroUI's documented contract for an
+                                  interactive trigger - so an enabled action is
+                                  one control with ONE focus stop. Every
+                                  aria-label names the host too: the queue is a
+                                  table of identical icons, and a bare action
+                                  name 400 times over is not an announcement.
+                                  The unavailable variants keep a real disabled
+                                  button plus ONE named why-not control
+                                  (lib/unavailable-action.tsx). */}
                               <div className="flex items-center gap-1">
                                 {canTriage ? (
                                   <Tooltip>
-                                    <Tooltip.Trigger aria-label="Triage finding"><span className="inline-flex"><Button isIconOnly variant="ghost" size="sm" aria-label="Triage" onPress={() => { setTriageSiblings([]); setTriageTarget(f); setTriageStatus(f.status === "dismissed" ? "open" : "dismissed"); setTriageReason(f.dismissedReason || ""); }}>
+                                    <Button isIconOnly variant="ghost" size="sm" aria-label={`Triage ${actionSubject(f)}`} onPress={() => { setTriageSiblings([]); setTriageTarget(f); setTriageStatus(f.status === "dismissed" ? "open" : "dismissed"); setTriageReason(f.dismissedReason || ""); }}>
                                       <Tag size={14} />
-                                    </Button></span></Tooltip.Trigger>
+                                    </Button>
                                     <Tooltip.Content>Triage</Tooltip.Content>
                                   </Tooltip>
                                 ) : (
-                                  <Tooltip>
-                                    <Tooltip.Trigger><span className="inline-flex" tabIndex={0}><Button isIconOnly variant="ghost" size="sm" isDisabled aria-label="Triage"><Tag size={14} /></Button></span></Tooltip.Trigger>
-                                    <Tooltip.Content>Requires Analyst+</Tooltip.Content>
-                                  </Tooltip>
+                                  unavailableAction({ label: "Triage", subject: actionSubject(f), reason: "Requires Analyst+", variant: "ghost", iconOnly: true, icon: <Tag size={14} /> })
                                 )}
                                   {f?.evidenceJson?.os ? (
                                     f?.evidenceJson?.os?.fixedBuild && f?.evidenceJson?.os?.fixedBuild !== "*" ? (
                                       canRemediate ? (
                                         <Tooltip>
-                                        <Tooltip.Trigger><span className="inline-flex"><Button isIconOnly variant="ghost" size="sm" aria-label="Remediate KB…" onPress={() => { setKbPrompt(f); }}>
-                                          <Package size={14} />
-                                        </Button></span></Tooltip.Trigger>
-                                        <Tooltip.Content>Remediate KB…</Tooltip.Content>
-                                      </Tooltip>
-                                      ) : (
-                                        <Tooltip>
-                                          <Tooltip.Trigger><span className="inline-flex" tabIndex={0}><Button isIconOnly variant="ghost" size="sm" isDisabled aria-label="OS upgrade"><ArrowUpCircle size={14} /></Button></span></Tooltip.Trigger>
-                                          <Tooltip.Content>Requires Operator+</Tooltip.Content>
+                                          <Button isIconOnly variant="ghost" size="sm" aria-label={`Remediate knowledge base for ${actionSubject(f)}`} onPress={() => { setKbPrompt(f); }}>
+                                            <Package size={14} />
+                                          </Button>
+                                          <Tooltip.Content>Remediate KB…</Tooltip.Content>
                                         </Tooltip>
+                                      ) : (
+                                        unavailableAction({ label: "Remediate knowledge base for", subject: actionSubject(f), reason: "Requires Operator+", variant: "ghost", iconOnly: true, icon: <ArrowUpCircle size={14} /> })
                                       )
                                     ) : (
-                                      <Tooltip>
-                                        <Tooltip.Trigger><span className="inline-flex" tabIndex={0}><Button isIconOnly variant="ghost" size="sm" isDisabled aria-label="OS Upgrade"><ArrowUpCircle size={14} /></Button></span></Tooltip.Trigger>
-                                        <Tooltip.Content>No patch available — this OS is end of life; no Windows update fixes this CVE. OS replacement or compensating controls required.</Tooltip.Content>
-                                      </Tooltip>
+                                      unavailableAction({ label: "OS upgrade for", subject: actionSubject(f), reason: "No patch available — this OS is end of life; no Windows update fixes this CVE. OS replacement or compensating controls required.", variant: "ghost", iconOnly: true, icon: <ArrowUpCircle size={14} /> })
                                     )
                                    ) : canRemediate ? (
                                    <Tooltip>
-                                     <Tooltip.Trigger><span className="inline-flex"><Button isIconOnly variant="ghost" size="sm" aria-label="Remediate" onPress={() => handleRemediate(f)} isPending={remBusyId === f.id} isDisabled={remBusyId !== null}>
+                                     <Button isIconOnly variant="ghost" size="sm" aria-label={`Remediate ${actionSubject(f)}`} onPress={() => handleRemediate(f)} isPending={remBusyId === f.id} isDisabled={remBusyId !== null}>
                                        <Wrench size={14} />
-                                     </Button></span></Tooltip.Trigger>
+                                     </Button>
                                      <Tooltip.Content>Remediate</Tooltip.Content>
                                    </Tooltip>
                                  ) : (
-                                   <Tooltip>
-                                    <Tooltip.Trigger><span className="inline-flex" tabIndex={0}><Button isIconOnly variant="ghost" size="sm" isDisabled aria-label="Remediate"><Wrench size={14} /></Button></span></Tooltip.Trigger>
-                                    <Tooltip.Content>Requires Operator+</Tooltip.Content>
-                                  </Tooltip>
+                                   unavailableAction({ label: "Remediate", subject: actionSubject(f), reason: "Requires Operator+", variant: "ghost", iconOnly: true, icon: <Wrench size={14} /> })
                                  )}
                                  <Tooltip>
-                                   <Tooltip.Trigger><span className="inline-flex"><Button isIconOnly variant="ghost" size="sm" aria-label="Evidence" onPress={() => openEvidence(f)} className="text-accent"><FileText size={14} /></Button></span></Tooltip.Trigger>
+                                   <Button isIconOnly variant="ghost" size="sm" aria-label={`Evidence for ${actionSubject(f)}`} onPress={() => openEvidence(f)} className="text-accent"><FileText size={14} /></Button>
                                    <Tooltip.Content>Evidence</Tooltip.Content>
                                  </Tooltip>
                               </div>
@@ -1854,37 +1868,25 @@ export default function FindingsPage() {
                 {canTriage ? (
                   <Button variant="primary" size="sm" onPress={() => selected && openTriageFor(selected)}><Tag size={14} className="shrink-0" />Triage</Button>
                 ) : (
-                  <Tooltip>
-                    <Tooltip.Trigger><span className="inline-flex" tabIndex={0}><Button variant="primary" size="sm" isDisabled><Tag size={14} className="shrink-0" />Triage</Button></span></Tooltip.Trigger>
-                    <Tooltip.Content>Requires Analyst+</Tooltip.Content>
-                  </Tooltip>
+                  unavailableAction({ label: "Triage", reason: "Requires Analyst+", variant: "primary", icon: <Tag size={14} className="shrink-0" /> })
                 )}
                   {selected?.evidenceJson?.os ? (
                     selected?.evidenceJson?.os?.fixedBuild && selected?.evidenceJson?.os?.fixedBuild !== "*" ? (
                       canRemediate ? (
                         <Tooltip>
-                          <Tooltip.Trigger><span className="inline-flex"><Button variant="secondary" size="sm" onPress={() => { if (selected) { setKbPrompt(selected); } }}><Package size={14} className="shrink-0" />Remediate KB…</Button></span></Tooltip.Trigger>
+                          <Button variant="secondary" size="sm" onPress={() => { if (selected) { setKbPrompt(selected); } }}><Package size={14} className="shrink-0" />Remediate KB…</Button>
                           <Tooltip.Content>{`Remediate this OS CVE via a Windows update (KB) — installed build ${selected?.evidenceJson?.os?.fullBuild || "?"}, fixed in ${selected?.evidenceJson?.os?.fixedBuild || "?"}`}</Tooltip.Content>
                         </Tooltip>
                       ) : (
-                        <Tooltip>
-                          <Tooltip.Trigger><span className="inline-flex" tabIndex={0}><Button variant="secondary" size="sm" isDisabled><ArrowUpCircle size={14} className="shrink-0" />OS upgrade</Button></span></Tooltip.Trigger>
-                          <Tooltip.Content>Requires Operator+</Tooltip.Content>
-                        </Tooltip>
+                        unavailableAction({ label: "OS upgrade", reason: "Requires Operator+", icon: <ArrowUpCircle size={14} className="shrink-0" /> })
                       )
                     ) : (
-                      <Tooltip>
-                        <Tooltip.Trigger><span className="inline-flex" tabIndex={0}><Button variant="secondary" size="sm" isDisabled><ArrowUpCircle size={14} className="shrink-0" />OS Upgrade</Button></span></Tooltip.Trigger>
-                        <Tooltip.Content>No patch available — this OS is end of life; no Windows update fixes this CVE. OS replacement or compensating controls required.</Tooltip.Content>
-                      </Tooltip>
+                      unavailableAction({ label: "OS upgrade", reason: "No patch available — this OS is end of life; no Windows update fixes this CVE. OS replacement or compensating controls required.", icon: <ArrowUpCircle size={14} className="shrink-0" /> })
                     )
                   ) : canRemediate ? (
                     <Button variant="secondary" size="sm" onPress={() => selected && handleRemediate(selected)} isPending={!!selected && remBusyId === selected.id} isDisabled={remBusyId !== null}><Wrench size={14} className="shrink-0" />Remediate</Button>
                  ) : (
-                   <Tooltip>
-                    <Tooltip.Trigger><span className="inline-flex" tabIndex={0}><Button variant="secondary" size="sm" isDisabled><Wrench size={14} className="shrink-0" />Remediate</Button></span></Tooltip.Trigger>
-                    <Tooltip.Content>Requires Operator+</Tooltip.Content>
-                  </Tooltip>
+                   unavailableAction({ label: "Remediate", reason: "Requires Operator+", icon: <Wrench size={14} className="shrink-0" /> })
                  )}
                 {selected && <Link href={`/devices/${selected.deviceId}`} className="text-xs text-accent hover:underline px-2 py-1.5">Open device</Link>}
                 {/* Detector findings track OS end of life, not a patchable CVE —

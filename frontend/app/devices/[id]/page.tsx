@@ -14,12 +14,13 @@ import { PopupToast } from "../../../components/toast";
 import { EolExceptionModal, EolStateBadge, EOL_DATE_STATES, exceptionStateLabel, eolDateFromDaysSince } from "../../../components/eol-exception-modal";
 import { humanAction, humanStatus, statusChipColor, timeAgo, fmtDateTime, shortHash, prettyOs } from "../../../components/format";
 import { useRole } from "../../../components/rbac";
-import { ArrowLeft, ArrowUpCircle, Camera, Check, ChevronDown, ChevronUp, CircleHelp, FilePlus2, FileText, Package, Power, Radar, RefreshCw, Undo2, Wrench } from "lucide-react";
+import { ArrowLeft, ArrowUpCircle, Camera, Check, ChevronDown, ChevronUp, FilePlus2, FileText, Package, Power, Radar, RefreshCw, Undo2, Wrench } from "lucide-react";
 import { fetchApi } from "../../../components/api";
 import { pkgCell } from "../../../lib/finding-package";
 import { submitRemediationTask } from "../../../components/remediation-actions";
 import { RemediateKbModal } from "../../../components/remediate-kb-modal";
 import { resolveRollbackTarget, rollbackTargetLabel } from "../../../lib/device-rollback";
+import { unavailableAction } from "../../../lib/unavailable-action";
 import {
   FINDING_STATUS_ALL,
   FINDING_STATUS_TABS,
@@ -58,33 +59,11 @@ function pkgOf(f: any): string {
    wrapper, a focus ring drawn on an element the operator never activated, and
    a doubled Tab stop per action.
 
-   So: a real disabled Button (honest semantics - it IS disabled, and the
-   explanation is not faked onto it), plus ONE separately named focusable
-   control that says why.
-
-   A plain render HELPER, not a component (the sevChip/remChip idiom already in
-   app/posture/page.tsx), so the result is part of the page's own output
-   instead of hiding behind a component boundary. */
-function unavailableAction({ label, reason, icon, variant = "secondary", iconOnly = false }: {
-  label: string; reason: string; icon?: React.ReactNode; variant?: "primary" | "secondary" | "danger" | "ghost";
-  /** Dense table rows stay icon-only: the name lives on the aria-label. */
-  iconOnly?: boolean;
-}) {
-  return (
-    <span className="inline-flex items-center gap-1.5">
-      <Button variant={variant} size={iconOnly ? "sm" : undefined} disabled title={reason} aria-label={iconOnly ? label : undefined}>
-        {icon}
-        {iconOnly ? null : label}
-      </Button>
-      <Tooltip>
-        <Tooltip.Trigger aria-label={`Why ${label} is unavailable`} className="inline-flex items-center">
-          <CircleHelp size={14} aria-hidden="true" />
-        </Tooltip.Trigger>
-        <Tooltip.Content>{reason}</Tooltip.Content>
-      </Tooltip>
-    </span>
-  );
-}
+   The two rules and the whole rationale now live in ONE place,
+   `lib/unavailable-action.tsx`, so the lifecycle, findings, settings and
+   posture pages cannot drift into a second copy of this composition. It is a
+   plain render HELPER, not a component, so the result stays part of the page's
+   own output instead of hiding behind a component boundary. */
 
 export default function DevicePage() {
   // Next 15+: route params are read via useParams() (params prop is async)
