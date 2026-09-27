@@ -4,7 +4,9 @@ import {
   ATTESTATION_NONE,
   ATTESTATION_OPERATOR_CLAIMED,
   DRY_RUN_UNAVAILABLE_CODE,
+  isOpenTaskStatus,
   isSimulatedDispatch,
+  OPEN_TASK_STATUSES,
   RESULT_ATTESTATIONS,
   RESULT_PROOF_EVIDENCE_FIELDS,
   RESULT_PROOF_FIELD,
@@ -22,15 +24,23 @@ import { statusChipColor, type StatusChipColor } from "../components/format";
 // green. A caller that adds a fourth attestation to `RESULT_ATTESTATIONS` now
 // fails the build here, in `attestationLabel` and in the contract test, until
 // this file says what to render.
+//
+// `OPEN_TASK_STATUSES` joins that list for the same reason, and it is the one
+// the REMEDIATION ELIGIBILITY rule depends on (lib/remediation-eligibility.ts):
+// "is there already work in flight for this finding?" is the server's
+// `DUPLICATE_OPEN_TASK` question, and a console that spelled the four open
+// states out itself would be answering it with a restatement.
 export {
   ATTESTATION_DEVICE,
   ATTESTATION_NONE,
   ATTESTATION_OPERATOR_CLAIMED,
   DRY_RUN_UNAVAILABLE_CODE,
+  OPEN_TASK_STATUSES,
   RESULT_ATTESTATIONS,
   RESULT_PROOF_EVIDENCE_FIELDS,
   RESULT_PROOF_FIELD,
   asResultAttestation,
+  isOpenTaskStatus,
   isSimulatedDispatch,
 };
 export type { ResultAttestation };

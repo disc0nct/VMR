@@ -53,6 +53,27 @@ export const RESULT_PROOF_EVIDENCE_FIELDS = ["attestation", "resultReceiptId", "
 export const RESULT_PROOF_FIELD = "resultProof" as const;
 
 /**
+ * SERVER MIRROR of `shared/remediation-contract.ts`'s `OPEN_TASK_STATUSES` —
+ * the states that mean work is queued or running for a finding.
+ *
+ * It is MIRRORED (not imported) for the reason at the top of this file: the
+ * backend's tsconfig pins `rootDir: "src"`, so a `../../../shared/` import
+ * falls outside `outDir`. The mirror is only safe while it agrees, so
+ * `frontend/lib/remediation-contract.contract.test.ts` set-compares the two —
+ * a literal added on one side only turns the build red.
+ *
+ * `lib/remediation-dedupe.ts` re-exports this, so every existing backend
+ * importer keeps working against the shared vocabulary's server half.
+ */
+export const OPEN_TASK_STATUSES = ["pending_approval", "scheduled", "dispatched", "executing"] as const;
+export type OpenTaskStatus = (typeof OPEN_TASK_STATUSES)[number];
+
+/** True for a task status in the open class. */
+export function isOpenTaskStatus(status: unknown): boolean {
+  return (OPEN_TASK_STATUSES as readonly string[]).includes(String(status));
+}
+
+/**
  * The body a SIGNED DRY RUN answers 200 with. `dispatched:false` +
  * `simulated:true` + `resultKind:'dry_run'` + `awx.jobId:null`: a simulation
  * that cannot be mistaken for a launch, even by a caller that only reads

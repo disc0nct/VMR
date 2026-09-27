@@ -28,6 +28,10 @@ import {
   isOperatorClosedFindingStatus,
   isSettledFindingStatus,
 } from "../../../lib/finding-status";
+import {
+  canCreateRemediationForFinding,
+  remediationTaskSource,
+} from "../../../lib/remediation-eligibility";
 
 
 const NO_EVIDENCE_MSG = "No evidence recorded yet — run a remediation and verify to generate before/after attestation";
@@ -73,6 +77,14 @@ export default function DevicePage() {
   const [data, setData] = useState<any>(null);
   const [findings, setFindings] = useState<any[]>([]);
   const [tasks, setTasks] = useState<any[]>([]);
+  // The SERVER's count for this device's task list, kept beside the rows.
+  // `GET /remediations?deviceId=` is paginated (default limit 500) and this page
+  // asks for no limit, so on a host with a long remediation history the rows it
+  // holds are a PAGE of the device's tasks. Eligibility has to know which: a
+  // page cannot tell you a finding has no open task, only that it has none in
+  // these rows. `d.total` is the only number that says — see
+  // lib/remediation-eligibility.ts.
+  const [tasksTotal, setTasksTotal] = useState<number | null>(null);
   const [evidence, setEvidence] = useState<any>(null);
   // Per-finding loading: a single shared boolean made EVERY "View evidence"
   // button spin when one was clicked. Track which finding is loading + shown.
@@ -80,7 +92,7 @@ export default function DevicePage() {
   const [evFor, setEvFor] = useState<string>("");
   const [evError, setEvError] = useState("");
   const [msg, setMsg] = useState("");
-  const { can } = useRole();
+  const { can, role } = useRole();
   const canApprove = can("approve");
   const canDeleteDevice = can("delete_device");
   const evidenceRef = useRef<HTMLDivElement | null>(null);
@@ -176,7 +188,7 @@ export default function DevicePage() {
   // snapshot, reboot, rollback, audit poll) — one shape, one error path.
   function refreshTasks() {
     fetchApi(`/remediations?deviceId=${deviceId}`)
-      .then((d) => setTasks(d.tasks || []))
+      .then((d) => { setTasks(d.tasks || []); setTasksTotal(typeof d.total === "number" ? d.total : null); })
       .catch(() => { setTasksError("Failed to load remediation tasks."); });
   }
 
@@ -273,7 +285,7 @@ export default function DevicePage() {
       })
       .catch((e: any) => { if (sig.aborted || e?.name === "AbortError") return; setFindingsError("Failed to load findings for this device."); });
     fetchApi(`/remediations?deviceId=${deviceId}`, { signal: sig })
-      .then((d) => { if (!sig.aborted) setTasks(d.tasks || []); })
+      .then((d) => { if (!sig.aborted) { setTasks(d.tasks || []); setTasksTotal(typeof d.total === "number" ? d.total : null); } })
       .catch((e: any) => { if (sig.aborted || e?.name === "AbortError") return; setTasksError("Failed to load remediation tasks."); });
     // Latest posture audit (404 = none yet - the card shows the honest
     // empty state; 401/other errors land in the same bucket).
@@ -413,9 +425,73 @@ export default function DevicePage() {
   // finding, so the task that follows can only fail - and the operator is the
   // one who has to explain it. `isSettledFindingStatus` is the server's own
   // `FINDING_SETTLED`, which covers all three operator-closed statuses.
+  //
+  // The FALLBACK still admits a settled finding when no actionable one exists,
+  // and that is now visible rather than silent: the Remediate button beside it
+  // is gated by the same predicate the other pages use, so picking one shows a
+  // disabled control with the server's own reason instead of a 409.
   const remOptions = findings.filter((f: any) => !isSettledFindingStatus(f.status) && !(f?.evidenceJson?.os));
   const remList = remOptions.length ? remOptions : findings.filter((f: any) => !(f?.evidenceJson?.os));
   const remTarget = remList.find((f: any) => f.id === remFindingId) || remList[0];
+
+  // The device's task list, with the coverage the predicate needs. `null` when
+  // the response carried no `total` (or the read failed), which the predicate
+  // reports as `openTask: "unknown"` — NOT as "this finding has no open task".
+  const taskSource = remediationTaskSource(
+    tasksTotal === null ? null : { tasks, total: tasksTotal },
+  );
+  const eligibilityFor = (f: any) => canCreateRemediationForFinding(f, role, taskSource);
+  const remEligibility = remTarget ? eligibilityFor(remTarget) : null;
+
+  /**
+   * One row's Remediate cell.
+   *
+   * The gate used to be `canApprove` for the whole cell, so this page's row
+   * action offered a live Remediate on a `dismissed` / `risk_accepted` /
+   * `verified_fixed` / `in_progress` finding while the dropdown four lines up
+   * (which DOES filter settled findings) hid them — one page, two answers to
+   * the same question, which is the shape of every restated expression in this
+   * repo's history. It now asks the one predicate, and takes its task state
+   * from the device's own list, which is the only task scope on any console
+   * page small enough for the coverage check to usually succeed.
+   */
+  const deviceRowRemediation = (f: any) => {
+    const osRow = !!f?.evidenceJson?.os;
+    const osPatchable = !!(f?.evidenceJson?.os?.fixedBuild && f?.evidenceJson?.os?.fixedBuild !== "*");
+    if (osRow && !osPatchable) {
+      return unavailableAction({
+        label: "OS Upgrade",
+        reason: "No patch available - this OS is end of life; no Windows update fixes this CVE. OS replacement or compensating controls required.",
+        variant: "ghost",
+        iconOnly: true,
+        icon: <ArrowUpCircle size={14} className="shrink-0" />,
+      });
+    }
+    const elig = eligibilityFor(f);
+    if (!elig.allowed) {
+      return unavailableAction({
+        label: osRow ? "Remediate KB…" : "Remediate",
+        reason: elig.reason,
+        variant: "ghost",
+        iconOnly: true,
+        icon: osRow ? <Package size={14} className="shrink-0" /> : <Wrench size={14} className="shrink-0" />,
+      });
+    }
+    if (osRow) {
+      return (
+        <Tooltip>
+          <Button variant="ghost" size="sm" aria-label="Remediate KB…" onClick={() => setKbPrompt(f)} title="Remediate KB…"><Package size={14} className="shrink-0" /></Button>
+          <Tooltip.Content>Remediate KB…</Tooltip.Content>
+        </Tooltip>
+      );
+    }
+    return (
+      <Tooltip>
+        <Button variant="ghost" size="sm" aria-label="Remediate" onClick={() => { setRemFindingId(f.id); handleRemediate(f); }} title="Remediate"><Wrench size={14} className="shrink-0" /></Button>
+        <Tooltip.Content>Remediate this finding</Tooltip.Content>
+      </Tooltip>
+    );
+  };
 
   // F2 operator refresh: re-ask the agent for fresh facts (inventory incl.
   // manager capabilities) without waiting for the 6h cycle or crafting a
@@ -624,12 +700,36 @@ export default function DevicePage() {
                 </Select.Popover>
               </Select>
             )}
-            {canApprove ? (
+            {/* The page-level Remediate targets whatever the dropdown holds, so
+                its gate is the predicate applied to THAT finding — the same
+                one the row action beside it uses, and the same one the
+                dashboard and the queue use. It used to ask only `canApprove`,
+                so a host whose every finding was `verified_fixed` or
+                `in_progress` still handed the operator an enabled Remediate
+                and a 409. The dropdown's fallback list still admits such a
+                finding when no actionable one exists, and now the button says
+                why instead of pretending.
+                Three distinct reasons, because they are three different
+                operator situations: no finding at all, a role that may not
+                write, and a finding the server will refuse. */}
+            {remEligibility && remEligibility.allowed ? (
               <Button variant="primary" onClick={() => handleRemediate()} disabled={!remTarget || !!actionBusy}>
                 <Wrench size={14} className="shrink-0" />Remediate
               </Button>
+            ) : !remTarget ? (
+              unavailableAction({
+                label: "Remediate",
+                reason: "No finding on this host can take a package task — every finding here is an OS one, and a package update cannot fix an OS build. Use the KB remediation flow for those.",
+                variant: "primary",
+                icon: <Wrench size={14} className="shrink-0" />,
+              })
             ) : (
-              unavailableAction({ label: "Remediate", reason: "Requires Operator+", variant: "primary", icon: <Wrench size={14} className="shrink-0" /> })
+              unavailableAction({
+                label: "Remediate",
+                reason: remEligibility!.reason,
+                variant: "primary",
+                icon: <Wrench size={14} className="shrink-0" />,
+              })
             )}
             {canApprove ? (
               <Button variant="ghost" onClick={() => { setRollbackTaskId(""); setRollbackOpen(true); }} disabled={!rollback.options.length || !!actionBusy}>
@@ -1258,31 +1358,7 @@ export default function DevicePage() {
                                 a genuine disabled Button and adds exactly ONE named
                                 focusable control that explains it. */}
                             <div className="flex items-center gap-1">
-                              {canApprove ? (
-                                f?.evidenceJson?.os ? (
-                                  f?.evidenceJson?.os?.fixedBuild && f?.evidenceJson?.os?.fixedBuild !== "*" ? (
-                                    <Tooltip>
-                                      <Button variant="ghost" size="sm" aria-label="Remediate KB…" onClick={() => setKbPrompt(f)} title="Remediate KB…"><Package size={14} className="shrink-0" /></Button>
-                                      <Tooltip.Content>Remediate KB…</Tooltip.Content>
-                                    </Tooltip>
-                                  ) : (
-                                    unavailableAction({
-                                      label: "OS Upgrade",
-                                      reason: "No patch available - this OS is end of life; no Windows update fixes this CVE. OS replacement or compensating controls required.",
-                                      variant: "ghost",
-                                      iconOnly: true,
-                                      icon: <ArrowUpCircle size={14} className="shrink-0" />,
-                                    })
-                                  )
-                                ) : (
-                                  <Tooltip>
-                                    <Button variant="ghost" size="sm" aria-label="Remediate" onClick={() => { setRemFindingId(f.id); handleRemediate(f); }} title="Remediate"><Wrench size={14} className="shrink-0" /></Button>
-                                    <Tooltip.Content>Remediate this finding</Tooltip.Content>
-                                  </Tooltip>
-                                )
-                              ) : (
-                                unavailableAction({ label: "Remediate", reason: "Requires Operator+", variant: "ghost", iconOnly: true, icon: <Wrench size={14} className="shrink-0" /> })
-                              )}
+                              {deviceRowRemediation(f)}
                               <Tooltip>
                                 <Button variant="ghost" size="sm" aria-label="Evidence" onClick={() => fetchEvidence(f)} loading={evLoadingId === f.id} className="text-accent" title="Evidence"><FileText size={14} className="shrink-0" /></Button>
                                 <Tooltip.Content>Evidence</Tooltip.Content>

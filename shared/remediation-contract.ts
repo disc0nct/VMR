@@ -124,6 +124,33 @@ export const RESULT_PROOF_EVIDENCE_FIELDS = ["attestation", "resultReceiptId", "
 /** The signed proof body the device itself sends with a result. */
 export const RESULT_PROOF_FIELD = "resultProof" as const;
 
+/**
+ * Task states that mean WORK IS QUEUED OR RUNNING for a finding.
+ *
+ * This is the "open task" class the server's create guard refuses on
+ * (`DUPLICATE_OPEN_TASK`), and it is declared HERE so the console can answer
+ * the same question instead of carrying a fifth hand-typed copy of a list the
+ * server owns. It was `['pending_approval','scheduled','dispatched','executing']`
+ * living only in `backend/src/lib/remediation-dedupe.ts`, which the console
+ * cannot import (it pulls in `VmrError`, i.e. server code). The honest
+ * alternatives were both bad: restate the four literals, or let the console
+ * classify "is this task still live" with its own invented rule. This is the
+ * established remedy for a vocabulary both sides need - the `shared/` module
+ * plus a server mirror, set-compared by `frontend/lib/remediation-contract.contract.test.ts`.
+ *
+ * Everything OUTSIDE this list is a settled task (succeeded, failed, rejected,
+ * cancelled, rolled_back), and a settled task is not a reason to refuse a
+ * fresh one - that is the "re-run a failed remediation" case the server
+ * deliberately allows.
+ */
+export const OPEN_TASK_STATUSES = ["pending_approval", "scheduled", "dispatched", "executing"] as const;
+export type OpenTaskStatus = (typeof OPEN_TASK_STATUSES)[number];
+
+/** True for a task status in the open class. Reads the shape off the wire. */
+export function isOpenTaskStatus(status: unknown): boolean {
+  return (OPEN_TASK_STATUSES as readonly string[]).includes(String(status));
+}
+
 /** Shape of a signed dry-run dispatch response (200). */
 export interface SignedDryRunDispatchResponse {
   task: unknown;
