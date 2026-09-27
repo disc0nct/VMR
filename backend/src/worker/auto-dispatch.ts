@@ -25,6 +25,7 @@ import {
   newKeysetTraversal, beginKeysetPass, closeKeysetPass, nextKeysetPage,
   type KeysetSpec, type KeysetTraversal,
 } from './keyset-cursor.js';
+import { registerWorker, scheduleWorkerTick } from './worker-registry.js';
 
 const SETTLE_MS = 30 * 1000; // don't race a manual dispatch from the same tick
 const BATCH = 20;
@@ -74,6 +75,7 @@ async function appendAuditSafe(a: any) {
 
 export async function autoDispatchScheduled(now: number = Date.now()): Promise<AutoDispatchOutcome> {
   const out: AutoDispatchOutcome = { scanned: 0, dispatched: 0, blocked: 0, failedTerminal: 0 };
+  if (shuttingDown) return out;
   if (!(await isDbAvailable())) return out;
   let due: any[] = [];
   try {
@@ -87,6 +89,10 @@ export async function autoDispatchScheduled(now: number = Date.now()): Promise<A
   out.scanned = due.length;
 
   for (const t of due) {
+    // P2 Task 24, re-checked per row: the batch above is a snapshot, and a
+    // dispatch that lands after `$disconnect` writes a `dispatched` row with
+    // no delivery behind it.
+    if (shuttingDown) return out;
     let prior: any = {};
     try { prior = typeof t.resultJson === 'string' ? JSON.parse(t.resultJson || '{}') : (t.resultJson || {}); } catch { prior = {}; }
     const r = await coreDispatch(t.id);
@@ -223,6 +229,7 @@ export function resetBacklogSweepTraversal(): void { sweepTraversal = newKeysetT
 
 export async function sweepBacklogAutoRem(now: number = Date.now()): Promise<SweepOutcome> {
   const out: SweepOutcome = { evaluated: 0, queued: 0, rejectedDurable: 0, processedIds: [], blocked: 0, repeats: 0, deferred: 0, pages: 0, passes: 0 };
+  if (shuttingDown) return out;
   if (!(await isDbAvailable())) return out;
   const { maybeAutoRemediate } = await import('../modules/inventory/routes.js');
   const { isAutoRemediationEnabled } = await import('../modules/settings/routes.js');
@@ -438,13 +445,23 @@ export async function reconcileOrphanPromotions(): Promise<{ demoted: number }> 
 
 // Startup cron (test runs call autoDispatchScheduled() directly).
 let lastReconcileAt = 0;
+
+/**
+ * P2 Task 24. Latched by the registry's stop hook and never cleared. A tick
+ * that starts after `shutdownWorkers()` must dispatch nothing: `dispatched` is
+ * a claim that a signed command reached an agent, and after `$disconnect` the
+ * core would either write nothing (a phantom dispatch) or, worse, a retry row
+ * with no delivery. Every entry point checks it.
+ */
+let shuttingDown = false;
+
 if (process.env.NODE_ENV !== 'test') {
   // Overlap guard (mirrors task-timeouts.ts): a slow tick (dispatch loops +
   // per-finding queries) must not re-enter and double-dispatch/audit the
   // same tasks when the 60s interval fires again.
   let running = false;
   const run = async () => {
-    if (running) return;
+    if (running || shuttingDown) return;
     running = true;
     try {
       try { await autoDispatchScheduled(); } catch (e) { console.warn('[auto-dispatch] sweep failed', String(e).slice(0, 200)); }
@@ -458,6 +475,14 @@ if (process.env.NODE_ENV !== 'test') {
       running = false;
     }
   };
-  setTimeout(run, 45 * 1000);
-  setInterval(run, 60 * 1000);
+  registerWorker({
+    name: 'auto-dispatch',
+    stop: () => { shuttingDown = true; },
+    timers: scheduleWorkerTick('auto-dispatch', run, { firstDelayMs: 45 * 1000, intervalMs: 60 * 1000 }),
+  });
+}
+
+/** True once shutdown has begun. Test-only reader; production cannot clear it. */
+export function autoDispatchShuttingDown(): boolean {
+  return shuttingDown;
 }

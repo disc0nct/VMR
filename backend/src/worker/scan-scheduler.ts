@@ -12,6 +12,7 @@
 // 'Critical daily' = 4 => only tier-4 hosts get that cadence). group '*' or
 // omitted = all groups.
 import { prisma, isDbAvailable } from '../lib/prisma.js';
+import { registerWorker, scheduleWorkerTick } from './worker-registry.js';
 
 const DAY = 86400000;
 const WD_MAP: Record<string, number> = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
@@ -89,6 +90,7 @@ let schedRunning = false;
 
 export async function scheduleScansByPolicy(now: Date = new Date()): Promise<ScanSchedOutcome> {
   const out: ScanSchedOutcome = { policies: 0, requested: 0, skippedInflight: 0, scopeNote: 'scan_freq policies are per-tenant (override); platform-default scan_frequency_hours covers `default` tenant only' };
+  if (shuttingDown) return out; // P2 Task 24: no new scan cycles after shutdown begins
   if (schedRunning) return out; // overlapping tick: the in-flight sweep owns the queue
   schedRunning = true;
   try {
@@ -237,8 +239,27 @@ async function scheduleScansByPolicyInner(now: Date, out: ScanSchedOutcome): Pro
 }
 
 // Self-scheduling (same test-guarded pattern as task-timeouts / auto-dispatch).
+//
+// P2 Task 24: armed through the worker registry so `shutdownWorkers()` clears
+// it. The latch matters more than the timer here: this worker's output is
+// `requested`, a count of scan rows it CREATED. Creating a `requested` row and
+// then having the process exit leaves an agent holding a scan cycle that no one
+// will ever collect — the exact half-done outcome the sweep was supposed to
+// avoid, and `scan-watchdog` only fails it 30 minutes later.
+// P2 Task 24: latched by the registry's stop hook, never cleared. This worker's
+// output is `requested`, a count of scan rows it CREATED. Creating a
+// `requested` row and then having the process exit leaves an agent holding a
+// scan cycle no one will ever collect — the half-done outcome the sweep was
+// supposed to avoid, and `scan-watchdog` only fails it 30 minutes later.
+let shuttingDown = false;
+/** Test-only reader; production has no way to clear the latch. */
+export function scanSchedulerShuttingDown(): boolean { return shuttingDown; }
+
 if (process.env.NODE_ENV !== 'test') {
   const run = () => scheduleScansByPolicy().catch((e) => console.warn('[scan-scheduler] sweep failed', String(e).slice(0, 200)));
-  setTimeout(run, 60 * 1000);
-  setInterval(run, 5 * 60 * 1000);
+  registerWorker({
+    name: 'scan-scheduler',
+    stop: () => { shuttingDown = true; },
+    timers: scheduleWorkerTick('scan-scheduler', run, { firstDelayMs: 60 * 1000, intervalMs: 5 * 60 * 1000 }),
+  });
 }

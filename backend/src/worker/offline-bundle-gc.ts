@@ -18,6 +18,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { prisma, isDbAvailable } from '../lib/prisma.js';
+import { registerWorker, scheduleWorkerTick } from './worker-registry.js';
 
 export const OFFLINE_BUNDLE_TTL_DAYS = 7;
 export const OFFLINE_BUNDLE_TTL_MS = OFFLINE_BUNDLE_TTL_DAYS * 24 * 60 * 60 * 1000;
@@ -153,6 +154,7 @@ export async function sweepOfflineBundles(
     return out; // missing/unreadable store - nothing to do
   }
   for (const e of entries) {
+    if (shuttingDown) return out; // P2 Task 24: stop mid-pass, report what was done
     let isDir = false;
     try {
       isDir = e.isDirectory();
@@ -183,8 +185,21 @@ export async function sweepOfflineBundles(
   return out;
 }
 
+// P2 Task 24: armed through the worker registry. This worker is pure
+// filesystem — no Prisma, no lease, nothing to drain — so its only shutdown
+// obligation is that its timer stops, and that it does not begin deleting a
+// bundle tree halfway through a shutdown that ends in `process.exit`. The
+// latch is checked once per directory entry, because a bundle directory can be
+// large enough that the pass outlives the drain window.
+let shuttingDown = false;
+/** Test-only reader; production has no way to clear the latch. */
+export function offlineBundleGcShuttingDown(): boolean { return shuttingDown; }
+
 if (process.env.NODE_ENV !== 'test') {
   const run = () => sweepOfflineBundles().catch((e) => console.warn('[offline-bundle-gc] sweep failed', String(e).slice(0, 200)));
-  setTimeout(run, 90 * 1000);
-  setInterval(run, 24 * 60 * 60 * 1000);
+  registerWorker({
+    name: 'offline-bundle-gc',
+    stop: () => { shuttingDown = true; },
+    timers: scheduleWorkerTick('offline-bundle-gc', run, { firstDelayMs: 90 * 1000, intervalMs: 24 * 60 * 60 * 1000 }),
+  });
 }

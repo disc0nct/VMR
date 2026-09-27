@@ -24,6 +24,7 @@
 import { natsPublish, natsSubscribeCommands, isNatsEnabled, natsFanInSubscribed, natsFanInDrops, resubscribeDelayMs } from '../lib/nats.js';
 import { verifyCommandEnvelope } from '../lib/command-envelope.js';
 import { serverPublicKeyB64 } from '../lib/pki.js';
+import { registerWorker, type WorkerTimerHandle } from './worker-registry.js';
 
 export type CommandDelivery = 'nats' | 'local';
 
@@ -151,6 +152,55 @@ export async function ensureCommandBus(): Promise<boolean> {
   }
 }
 
+// P2 Task 24. The state of the resubscribe chain, all of it at module scope.
+//
+// The chain is NESTED — every attempt arms the next one — so two things are
+// needed and one of them is not obvious:
+//   * the latch, for an attempt already in flight when the drain begins; and
+//   * the ONE pending timer as a module field, because a handle captured in a
+//     local would point at the first timer and every later one would escape.
+//
+// `worker-drain-e2e.test.ts` found the difference the first time it ran: a
+// latch alone left the timer ARMED (it fired once and did nothing), so
+// `armedAfter` was non-zero and the drain was incomplete even though nothing
+// had misbehaved. The assertion that caught it is the one that counts armed
+// handles, not the one that counts fires.
+let stopped = false;
+let resubscribeAttempt = 0;
+let pendingResubscribe: any = null;
+
+function armResubscribe(delayMs: number): void {
+  if (stopped) return;
+  pendingResubscribe = setTimeout(() => { pendingResubscribe = null; resubscribeAttemptTick(); }, delayMs);
+  (pendingResubscribe as any)?.unref?.();
+}
+
+function resubscribeAttemptTick(): void {
+  if (stopped) return;
+  resubscribeAttempt += 1;
+  const again = () => {
+    if (stopped || !isNatsEnabled()) return;
+    armResubscribe(resubscribeDelayMs(resubscribeAttempt));
+  };
+  void ensureCommandBus().then((ok) => { if (!ok) again(); }, again);
+}
+
+/**
+ * A hand-built `WorkerTimerHandle` rather than a `scheduleWorkerTick` call,
+ * and that is the honest shape for a self-rearming backoff: there is no fixed
+ * period to hand over, only "the one that is pending".
+ */
+const resubscribeHandle: WorkerTimerHandle = {
+  clear() {
+    if (!pendingResubscribe) return;
+    try { clearTimeout(pendingResubscribe); } catch {}
+    pendingResubscribe = null;
+  },
+  armed() {
+    return pendingResubscribe ? 1 : 0;
+  },
+};
+
 /**
  * Re-arm the fan-in subscription with BOUNDED backoff.
  *
@@ -162,22 +212,8 @@ export async function ensureCommandBus(): Promise<boolean> {
  */
 export function startCommandBusResubscribe(): void {
   if (process.env.NODE_ENV === 'test' && !process.env.VITEST_BUS_RESUBSCRIBE) return;
-  let attempt = 0;
-  const tick = () => {
-    attempt += 1;
-    void ensureCommandBus()
-      .then((ok) => {
-        if (ok || !isNatsEnabled()) return;
-        const t = setTimeout(tick, resubscribeDelayMs(attempt));
-        (t as any)?.unref?.();
-      })
-      .catch(() => {
-        const t = setTimeout(tick, resubscribeDelayMs(attempt));
-        (t as any)?.unref?.();
-      });
-  };
-  const t = setTimeout(tick, resubscribeDelayMs(attempt));
-  (t as any)?.unref?.();
+  resubscribeAttempt = 0;
+  armResubscribe(resubscribeDelayMs(resubscribeAttempt));
 }
 
 // Self-schedule on import (worker pattern): best-effort bootstrap only.
@@ -185,8 +221,17 @@ export function startCommandBusResubscribe(): void {
 // P2: skipped under NODE_ENV=test like the other 11 workers — otherwise
 // every test process logs a NATS warn and every dispatch does a failed
 // probe (latched), masking genuine failures in logs.
+//
+// P2 Task 24: registered so the resubscribe chain participates in the shutdown
+// sequence. It has no interval of its own; its stop obligation is the latch plus
+// the one pending resubscribe timer, and both are in the stop hook.
 if (process.env.NODE_ENV !== 'test') {
   void ensureCommandBus().catch(() => {});
+  registerWorker({
+    name: 'command-bus',
+    stop: () => { stopped = true; resubscribeHandle.clear(); },
+    timers: resubscribeHandle,
+  });
   // Keep the fan-in armed across a broker restart (P2 Task 22). Started
   // unconditionally rather than only after a successful first subscribe, so an
   // instance that booted while the broker was down still converges.

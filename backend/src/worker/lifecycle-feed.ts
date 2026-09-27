@@ -47,6 +47,7 @@
  * directly under NODE_ENV=test.
  */
 import { prisma, isDbAvailable } from '../lib/prisma.js';
+import { registerWorker, scheduleWorkerTick } from './worker-registry.js';
 import {
   FEED_SETTING_KEYS,
   KEY_DETAIL,
@@ -352,6 +353,15 @@ export async function refreshLifecycleFeed(products: readonly string[] = FEED_PR
   };
 
   try {
+    if (shuttingDown) {
+      // P2 Task 24. Refuse the pass outright rather than starting a
+      // network-and-write walk that `$disconnect` will cut in half: a partial
+      // pass that still calls finish() persists a run record and a
+      // `lifecycle.feed_updated` audit describing writes that never landed.
+      console.warn('[lifecycle-feed] shutdown in progress — skipping this run');
+      for (const product of products) note(product).error = 'shutdown in progress';
+      return await finish(startedAt, 'shutdown in progress');
+    }
     if (!(await isDbAvailable())) {
       console.warn('[lifecycle-feed] DB unavailable — keeping old lifecycle data');
       for (const product of products) note(product).error = 'database unavailable';
@@ -362,6 +372,13 @@ export async function refreshLifecycleFeed(products: readonly string[] = FEED_PR
       const product = list[i];
       const rec = note(product);
       const before = { added: out.added, updated: out.updated };
+      // Checked per product, not once per pass: this is a multi-minute walk
+      // with a polite gap, and a shutdown that lands halfway must stop it at
+      // the next product boundary rather than at the end.
+      if (shuttingDown) {
+        rec.error = 'shutdown in progress';
+        break;
+      }
       try {
         const { cycles, error } = await fetchProductCycles(product);
         if (!cycles) {
@@ -480,13 +497,27 @@ export async function getFeedStatus(): Promise<FeedStatus> {
 
 export const LIFECYCLE_FEED_STALE_AFTER_MS = STALE_AFTER_DAYS * 86400000;
 
-// Weekly cron — refresh EOL dates, also on startup after 60s (skip in test)
+// Weekly cron - refresh EOL dates, also on startup after 60s (skip in test)
+//
+// P2 Task 24: armed through the worker registry, and latched by its stop hook.
+// This is the longest-running tick in the process (it makes live egress per
+// product with a polite gap between them), so it is the one most likely to be
+// mid-flight when the drain window closes. Its `finish()` writes a run record
+// and an audit event; a run that keeps going after `prisma.$disconnect` can
+// publish a `lifecycle.feed_updated` audit for a partial write set, which is a
+// claim about durable state that does not exist.
+let shuttingDown = false;
+/** Test-only reader; production has no way to clear the latch. */
+export function lifecycleFeedShuttingDown(): boolean { return shuttingDown; }
+
 if (process.env.NODE_ENV !== 'test') {
   const intervalMs = 7 * 24 * 60 * 60 * 1000;
-  setTimeout(() => {
-    refreshLifecycleFeed().catch(() => {});
-  }, 60 * 1000);
-  setInterval(() => {
-    refreshLifecycleFeed().catch(() => {});
-  }, intervalMs);
+  registerWorker({
+    name: 'lifecycle-feed',
+    stop: () => { shuttingDown = true; },
+    timers: scheduleWorkerTick('lifecycle-feed', () => refreshLifecycleFeed(), {
+      firstDelayMs: 60 * 1000,
+      intervalMs,
+    }),
+  });
 }

@@ -64,6 +64,7 @@ import { execFile } from 'node:child_process';
 import { prisma } from '../lib/prisma.js';
 import { compareVersions } from '../lib/version.js';
 import { trivyDir } from '../lib/agent-mirror.js';
+import { registerWorker, scheduleWorkerTick } from './worker-registry.js';
 
 const GITHUB_LATEST = 'https://api.github.com/repos/aquasecurity/trivy/releases/latest';
 const SETTING_KEY = 'trivy_update_available';
@@ -879,11 +880,23 @@ export async function extractTarball(exec: TrivyExecFile, archive: string, destD
 
 let started = false;
 
+/**
+ * P2 Task 24. Latched by the registry's stop hook; never cleared. The DB sync
+ * spawns a child with a 900s budget, so a watcher that keeps re-arming during
+ * the drain window can start a fresh 900s child that `process.exit(0)` then
+ * kills — and `runChecked` classifies a killed child as a failure, which the
+ * next boot's backoff then treats as a real outage.
+ */
+let shuttingDown = false;
+/** Test-only reader; production has no way to clear the latch. */
+export function trivyReleaseShuttingDown(): boolean { return shuttingDown; }
+
 /** Start the daily watcher (idempotent; skipped under vitest). */
 export function startTrivyReleaseWatcher(intervalMs: number = 12 * 3600 * 1000): void {
   if (started) return;
   started = true;
   const tick = () => {
+    if (shuttingDown) return;
     // The check is cheap and bounded (15s), so it is never negatively cached:
     // it is the thing an operator's "check for updates" button exists to do.
     void checkTrivyRelease().catch(() => {});
@@ -891,8 +904,15 @@ export function startTrivyReleaseWatcher(intervalMs: number = 12 * 3600 * 1000):
     // backoff collapses repeated attempts against a down dependency.
     void syncTrivyDbIfStale().catch(() => {});
   };
-  const t = setTimeout(tick, 60_000); // first check 60s after boot
-  const iv = setInterval(tick, Math.max(3600_000, intervalMs));
-  if (typeof t.unref === 'function') t.unref();
-  if (typeof iv.unref === 'function') iv.unref();
+  // P2 Task 24: armed through the worker registry. The handles used to be
+  // created here and unref'd, and nothing anywhere could clear them.
+  registerWorker({
+    name: 'trivy-release',
+    stop: () => { shuttingDown = true; },
+    timers: scheduleWorkerTick('trivy-release', tick, {
+      firstDelayMs: 60_000,
+      intervalMs: Math.max(3600_000, intervalMs),
+      unref: true,
+    }),
+  });
 }

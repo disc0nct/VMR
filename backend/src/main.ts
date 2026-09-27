@@ -24,6 +24,7 @@ import { usersRouter } from './modules/users/routes.js';
 import { settingsRouter } from './modules/settings/routes.js';
 import { rateLimitMiddleware } from './middleware/rateLimit.js';
 import { errorHandler } from './middleware/errorHandler.js';
+import { shutdownWorkers } from './worker/worker-registry.js';
 import { asyncHandler } from './middleware/async-handler.js';
 import { authRequired, requireRole } from './middleware/auth.js';
 import { isTokenRevoked } from './modules/auth/routes.js';
@@ -728,17 +729,93 @@ if (process.env.NODE_ENV !== 'test') {
 // keep sockets open — server.close() waits for them, so a force-exit timer
 // guarantees the process still terminates (container orchestrators escalate to
 // SIGKILL otherwise, killing requests mid-flight anyway).
+//
+// P2 Task 24: the background workers are drained FIRST and the order is the
+// whole point. `prisma.$disconnect()` while a worker's tick is in flight hands
+// that tick a client that can no longer serve it, and what the worker then does
+// with the failure is what decides whether the operator gets a true count or a
+// fabricated one. Measured against the pre-fix code, in a real process with the
+// shipped workers: 21 armed worker timer handles across 11 self-scheduling
+// workers, and 15 worker timer callbacks firing AFTER the shutdown signal — so
+// during every restart the fleet had pollers claiming and starting work that
+// `process.exit(0)` killed part way through.
+//
+// The sequence, and why each step is where it is:
+//   1. stopWorkers   — synchronous. No worker accepts new work from here on.
+//   2. server.close  — stop accepting new requests, in parallel with the drain
+//                      so a long-polling agent socket does not serialise it.
+//   3. drainWorkers — awaited and BOUNDED. In-flight work finishes so its
+//                      outcome is real; a worker that overruns is reported as
+//                      undrained, never folded into "drained".
+//   4. $disconnect  — last, and only after every worker is off the client.
+//   5. exit         — the force timer from step 1 is what guarantees this
+//                      happens even if 3 or 4 hang.
+//
+// Idempotent: a terminal sends SIGINT after SIGTERM and a container runtime
+// sends SIGTERM twice, and a second pass over a half-drained registry would
+// double-release ingest leases and re-report workers that already drained.
+let shuttingDown = false;
 async function shutdown(signal: string) {
-  console.warn(`[shutdown] ${signal} received — closing server`);
-  if (!server) process.exit(0);
-  server.close(() => {
-    import('./lib/prisma.js')
-      .then(({ prisma }) => prisma.$disconnect())
-      .catch(() => {})
-      .finally(() => process.exit(0));
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.warn(`[shutdown] ${signal} received — stopping workers, then closing server`);
+  // Armed FIRST so the whole sequence is bounded, not just the server close.
+  const force = setTimeout(() => process.exit(0), 10000);
+  force.unref?.();
+
+  // 1 + 3: stop claiming, clear timers, then drain what is already running.
+  // Both are safe with no server: a worker must not keep working because the
+  // HTTP layer is gone.
+  const drained = shutdownWorkers().then(
+    (report) => {
+      // The report is the only thing that may be read as "the work finished".
+      // Naming the undrained workers is what makes an operator-visible
+      // shutdown honest instead of quiet.
+      if (report.undrained.length) {
+        console.warn(`[shutdown] workers did not drain: ${report.undrained.join(', ')}`);
+      }
+      if (report.errors.length) {
+        console.warn(`[shutdown] worker shutdown errors: ${report.errors.join('; ')}`);
+      }
+      console.warn(`[shutdown] workers stopped: ${report.stopped.length}, drained: ${report.drained.length}, timers cleared: ${report.clearedTimers.length}`);
+      return true;
+    },
+    (e) => {
+      console.warn('[shutdown] worker drain threw', String((e as any)?.message || e).slice(0, 200));
+      return false;
+    },
+  );
+
+  if (!server) {
+    // No listener (NODE_ENV=test, or a boot that failed before listen): still
+    // drain the workers, then disconnect. The old form exited immediately.
+    await drained;
+    await disconnectPrisma();
+    return process.exit(0);
+  }
+
+  // 2: stop accepting, concurrently with the drain. `close` resolves when the
+  // last socket is gone, which for a long-polling agent can be most of the
+  // 10s budget — so it must not be the thing the drain waits behind.
+  const closed = new Promise<void>((resolve) => {
+    try { server.close(() => resolve()); }
+    catch { resolve(); }
   });
-  // Force-exit if close hangs (long-poll agents hold sockets)
-  setTimeout(() => process.exit(0), 10000).unref();
+  await Promise.all([drained, closed]);
+  // 4: every worker is off the client; only now tear it down.
+  await disconnectPrisma();
+  clearTimeout(force);
+  return process.exit(0);
 }
-process.on('SIGTERM', () => shutdown('SIGTERM'));
-process.on('SIGINT', () => shutdown('SIGINT'));
+
+/** `$disconnect` exactly once, and a failure here must not skip the exit. */
+async function disconnectPrisma(): Promise<void> {
+  try {
+    const { prisma } = await import('./lib/prisma.js');
+    await prisma.$disconnect();
+  } catch (e) {
+    console.warn('[shutdown] prisma $disconnect failed', String((e as any)?.message || e).slice(0, 160));
+  }
+}
+process.on('SIGTERM', () => { void shutdown('SIGTERM'); });
+process.on('SIGINT', () => { void shutdown('SIGINT'); });

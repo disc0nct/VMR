@@ -9,11 +9,17 @@ import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import { app } from '../main.js';
 import { prisma, isDbAvailable } from '../lib/prisma.js';
+import { requireDb } from '../../tests/require-db.js';
 import { processInventoryJob } from '../modules/inventory/routes.js';
 import {
   enqueueIngestJob,
   startIngestWorker,
   stopIngestWorker,
+  drainIngestWorker,
+  runIngestTick,
+  isIngestWorkerRunning,
+  ingestWorkerShuttingDown,
+  ingestActiveTicks,
   waitForIngestJob,
   getIngestJob,
   deleteIngestJob,
@@ -21,6 +27,7 @@ import {
   tryClaimIngestDevice,
   releaseIngestDevice,
 } from './ingest-queue.js';
+import { ingestLeasePath, inspectIngestLease } from './ingest-lease.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 const uid = () => Math.random().toString(36).slice(2, 8);
@@ -313,4 +320,289 @@ describe('ingest queue', () => {
       await cleanupDevice(deviceId, []);
     }
   }, 30000);
+});
+
+/**
+ * P2 Task 24: the shutdown contract of the only worker in the process that
+ * holds CROSS-PROCESS claims.
+ *
+ * The three properties, and the vacuity trap each one walks into:
+ *
+ *  1. A tick that starts after the stop hook claims NOTHING. The trap is a
+ *     queue with no pending job, where "claimed 0" is also what a broken
+ *     worker reports. Closed by enqueuing a job the worker demonstrably
+ *     processes first (a positive control with a real terminal journal line),
+ *     and only then stopping and ticking again.
+ *
+ *  2. The drain WAITS for in-flight work, so its outcome is real. The trap is
+ *     a drain that returns instantly because nothing was in flight. Closed by
+ *     holding a job open behind a gate the test controls, proving the drain
+ *     promise is still pending while the job runs, and that the job's terminal
+ *     journal line exists afterwards.
+ *
+ *  3. The worker never has more jobs in flight than its concurrency limit, and
+ *     stopping it does not over-subscribe the pool. The trap is a pool size of
+ *     1 where the second job is skipped by the per-device filter rather than by
+ *     the shutdown latch, so the assertion watches the PROCESSOR's own
+ *     concurrency count.
+ */
+describe('ingest queue — shutdown drain (P2 Task 24)', () => {
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  it('never exceeds its concurrency limit across a stop, and the in-flight job still reaches a terminal journal line', async () => {
+    // The concurrency invariant, written against the PRE-EXISTING API only
+    // (`runIngestTick`, `stopIngestWorker`, `startIngestWorker`, `getIngestJob`,
+    // `readJournalEntries`) so it is behavioural rather than an assertion that
+    // some new export exists.
+    //
+    // What it pins: with `concurrency: 1` the worker never has two jobs in
+    // flight, and that stays true ACROSS a stop. The stop is where a shutdown
+    // drain runs ticks while the process is going down, so it is the one moment
+    // an over-subscribed pool would be started.
+    //
+    // HONEST SCOPE. The shutdown LATCH is what actually refuses the post-stop
+    // claim, so this test would pass on a latch-only fix; it is the invariant
+    // assertion, not the thing that pins the latch. What pins the latch is the
+    // first test in this file ("a tick after the stop claims nothing"), and what
+    // pins the drain is the two after it. The terminal-journal assertion at the
+    // end is here because it is the outcome that matters: the job that WAS
+    // started has to finish, not be abandoned.
+    //
+    // It also pins a fact learned the hard way: `stopIngestWorker` resets the
+    // in-flight counter to 0, and that reset is REQUIRED. A processor that
+    // wedges holds its slot for the life of the process, so a worker that is
+    // stopped and started again can only work if the counter is released.
+    // Removing the reset starves every later tick in the same process, which is
+    // exactly how ingest-multi-process.test.ts failed during this task.
+    await requireDb('ingest-drain/concurrency-gate');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vmr-ingest-drain4-'));
+    const prevDir = process.env.VMR_INGEST_QUEUE_DIR;
+    process.env.VMR_INGEST_QUEUE_DIR = dir;
+    const devA = 'dev_ing_d5_' + uid();
+    const devB = 'dev_ing_d6_' + uid();
+    let jobA = '';
+    let jobB = '';
+    try {
+      await createDevice(devA);
+      await createDevice(devB);
+      let release!: () => void;
+      const gate = new Promise<void>((r) => { release = r; });
+      let inFlight = 0;
+      let peak = 0;
+      // A long poll so the interval never fires a tick of its own: every tick in
+      // this test is one the test started, which is what makes the count an
+      // observation rather than a race with a timer.
+      startIngestWorker({
+        concurrency: 1,
+        pollMs: 600_000,
+        process: async () => {
+          inFlight += 1;
+          peak = Math.max(peak, inFlight);
+          try { await gate; return { ok: true }; } finally { inFlight -= 1; }
+        },
+      });
+      jobA = await enqueueIngestJob(devA, trivyBody('CVE-2099-DRN5' + uid().toUpperCase(), 'drn5' + uid()));
+      // Deliberately NOT awaited: this tick is the in-flight one.
+      const tickA = runIngestTick({ now: Date.now() });
+      // Wait until the processor has actually been ENTERED, so the pool is
+      // genuinely occupied rather than merely claimed.
+      while (inFlight === 0) await sleep(5);
+      jobB = await enqueueIngestJob(devB, trivyBody('CVE-2099-DRN6' + uid().toUpperCase(), 'drn6' + uid()));
+
+      // POSITIVE CONTROL: the pool is genuinely full, so `claimed 0` from the
+      // next tick is the GATE answering and not an empty queue.
+      const whileFull = await runIngestTick({ now: Date.now() });
+      expect(whileFull.claimed).toBe(0);
+      expect(getIngestJob(jobB)?.status).toBe('pending');
+
+      // Stop mid-flight, then tick again. Nothing new may start.
+      stopIngestWorker();
+      const afterStop = await runIngestTick({ now: Date.now() });
+      expect(afterStop.claimed).toBe(0);
+      expect(getIngestJob(jobB)?.status).toBe('pending');
+      expect(getIngestJob(jobB)?.attempts ?? 0).toBe(0);
+
+      // THE invariant: one slot, one job, at no point.
+      expect(peak).toBe(1);
+
+      // And the job that WAS started finished properly rather than being
+      // abandoned: exactly one terminal line, and it is the last one.
+      release();
+      await tickA;
+      const events = readJournalEntries(jobA).map((e: any) => e.event);
+      expect(events.filter((e) => e === 'done' || e === 'dead')).toHaveLength(1);
+      expect(events[events.length - 1]).toBe('done');
+      expect(peak).toBe(1);
+    } finally {
+      if (jobA) deleteIngestJob(jobA);
+      if (jobB) deleteIngestJob(jobB);
+      await cleanupDevice(devA, []);
+      await cleanupDevice(devB, []);
+      if (prevDir === undefined) delete process.env.VMR_INGEST_QUEUE_DIR;
+      else process.env.VMR_INGEST_QUEUE_DIR = prevDir;
+      try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+      stopIngestWorker();
+      startIngestWorker({ concurrency: 1, pollMs: 600_000 });
+    }
+  }, 30000);
+
+  it('stops claiming after the stop hook, and a tick after the stop claims nothing', async () => {
+    await requireDb('ingest-drain/stop-claims');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vmr-ingest-drain-'));
+    const prevDir = process.env.VMR_INGEST_QUEUE_DIR;
+    process.env.VMR_INGEST_QUEUE_DIR = dir;
+    const deviceId = 'dev_ing_d1_' + uid();
+    let jobId = '';
+    try {
+      // POSITIVE CONTROL: the worker really does process a job. Without this,
+      // the "claims nothing after stop" assertion below is satisfied by a
+      // worker that never worked.
+      await createDevice(deviceId);
+      const controlId = await enqueueIngestJob(deviceId, trivyBody('CVE-2099-DRN1' + uid().toUpperCase(), 'drn1' + uid()));
+      startIngestWorker({ concurrency: 1, pollMs: 30 });
+      expect(await waitForIngestJob(controlId, 30000)).toBe('done');
+      expect(readJournalEntries(controlId).filter((e: any) => e.event === 'done')).toHaveLength(1);
+
+      // Now the property. A NEW job appears; the stopped worker must not take it.
+      stopIngestWorker();
+      expect(ingestWorkerShuttingDown()).toBe(true);
+      expect(isIngestWorkerRunning()).toBe(false);
+      const otherDevice = 'dev_ing_d2_' + uid();
+      await createDevice(otherDevice);
+      jobId = await enqueueIngestJob(otherDevice, trivyBody('CVE-2099-DRN2' + uid().toUpperCase(), 'drn2' + uid()));
+
+      // Drive the tick directly, which is what the interval would have done.
+      const tick = await runIngestTick({ now: Date.now() });
+      expect(tick.claimed).toBe(0);
+      // And the record is untouched: not processing, not consumed.
+      const rec = getIngestJob(jobId);
+      expect(rec?.status).toBe('pending');
+      expect(rec?.attempts ?? 0).toBe(0);
+      // No journal line was written for a job nobody worked on.
+      expect(readJournalEntries(jobId).map((e: any) => e.event)).not.toContain('claimed');
+
+      await cleanupDevice(otherDevice, []);
+    } finally {
+      if (jobId) deleteIngestJob(jobId);
+      await cleanupDevice(deviceId, []);
+      if (prevDir === undefined) delete process.env.VMR_INGEST_QUEUE_DIR;
+      else process.env.VMR_INGEST_QUEUE_DIR = prevDir;
+      try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+      stopIngestWorker();
+      startIngestWorker({ concurrency: 1, pollMs: 600_000 });
+    }
+  }, 60000);
+
+  it('drain WAITS for an in-flight job and its terminal journal line is real', async () => {
+    await requireDb('ingest-drain/waits');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vmr-ingest-drain2-'));
+    const prevDir = process.env.VMR_INGEST_QUEUE_DIR;
+    process.env.VMR_INGEST_QUEUE_DIR = dir;
+    const deviceId = 'dev_ing_d3_' + uid();
+    const cve = 'CVE-2099-DRN3' + uid().toUpperCase();
+    let jobId = '';
+    try {
+      await createDevice(deviceId);
+      // A real inventory pipeline, held open behind a gate the test owns. The
+      // job IS claimed and IS processing; the drain must not report it finished
+      // while the body is still running.
+      let release!: () => void;
+      const gate = new Promise<void>((r) => { release = r; });
+      let entered!: () => void;
+      const enteredPromise = new Promise<void>((r) => { entered = r; });
+      startIngestWorker({
+        concurrency: 1,
+        pollMs: 30,
+        process: async () => { entered(); await gate; return { ok: true }; },
+      });
+      jobId = await enqueueIngestJob(deviceId, trivyBody(cve, 'drn3' + uid()));
+      await enteredPromise; // the job is genuinely mid-flight
+      expect(getIngestJob(jobId)?.status).toBe('processing');
+      expect(ingestActiveTicks()).toBeGreaterThan(0);
+
+      // Stop, then drain. The drain must still be pending — a drain that
+      // returned immediately would be reporting an outcome for work still
+      // running, which is the property under test.
+      stopIngestWorker();
+      let settled = false;
+      const draining = drainIngestWorker(5000).then((r) => { settled = true; return r; });
+      await sleep(80);
+      expect(settled).toBe(false); // it is genuinely waiting
+      expect(getIngestJob(jobId)?.status).toBe('processing');
+
+      release();
+      const result = await draining;
+      expect(result.drained).toBe(true);
+      expect(settled).toBe(true);
+      // The outcome the drain waited for is REAL: exactly one terminal line,
+      // and it is the last one. Never `done` for work that did not finish.
+      const events = readJournalEntries(jobId).map((e: any) => e.event);
+      expect(events.filter((e) => e === 'done' || e === 'dead')).toHaveLength(1);
+      expect(events[events.length - 1]).toBe('done');
+    } finally {
+      if (jobId) deleteIngestJob(jobId);
+      await cleanupDevice(deviceId, [cve]);
+      if (prevDir === undefined) delete process.env.VMR_INGEST_QUEUE_DIR;
+      else process.env.VMR_INGEST_QUEUE_DIR = prevDir;
+      try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+      stopIngestWorker();
+      startIngestWorker({ concurrency: 1, pollMs: 600_000 });
+    }
+  }, 60000);
+
+  it('a drain that runs out of budget releases the lease and leaves the job recoverable, never done', async () => {
+    // The honest-failure half. An over-budget drain must NOT report the work
+    // as finished: the record stays `processing` (which the stranded-job
+    // sweep requeues on the next scan) and the lease is dropped so another
+    // owner can take it over immediately rather than after a whole TTL.
+    //
+    // Vacuity: the job is held open behind a gate the test never opens until
+    // the assertion, so `drained: false` cannot be reported by a drain that
+    // simply had nothing to do.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vmr-ingest-drain3-'));
+    const prevDir = process.env.VMR_INGEST_QUEUE_DIR;
+    process.env.VMR_INGEST_QUEUE_DIR = dir;
+    const deviceId = 'dev_ing_d4_' + uid();
+    let jobId = '';
+    try {
+      await createDevice(deviceId);
+      let release!: () => void;
+      const gate = new Promise<void>((r) => { release = r; });
+      let entered!: () => void;
+      const enteredPromise = new Promise<void>((r) => { entered = r; });
+      startIngestWorker({ concurrency: 1, pollMs: 30, process: async () => { entered(); await gate; return { ok: true }; } });
+      jobId = await enqueueIngestJob(deviceId, trivyBody('CVE-2099-DRN4' + uid().toUpperCase(), 'drn4' + uid()));
+      await enteredPromise;
+
+      // POSITIVE CONTROL: the lease really exists while the job is in flight,
+      // so "released" below is a change and not an absence.
+      const leaseWhileHeld = inspectIngestLease(jobId, dir);
+      expect(leaseWhileHeld.state).toBe('held');
+
+      stopIngestWorker();
+      const result = await drainIngestWorker(60);
+      expect(result.drained).toBe(false);
+      expect(result.leasesReleased).toBeGreaterThanOrEqual(1);
+
+      // The claim is gone, so the next poller — here or in a restarted
+      // process — can take the job on its very next scan.
+      expect(fs.existsSync(ingestLeasePath(jobId, dir))).toBe(false);
+      // And the record is NOT terminal. This is the half that stops the lie.
+      const rec = getIngestJob(jobId);
+      expect(rec?.status).toBe('processing');
+      expect(readJournalEntries(jobId).map((e: any) => e.event)).not.toContain('done');
+      expect(readJournalEntries(jobId).map((e: any) => e.event)).not.toContain('dead');
+
+      release();
+      await sleep(30);
+    } finally {
+      if (jobId) deleteIngestJob(jobId);
+      await cleanupDevice(deviceId, []);
+      if (prevDir === undefined) delete process.env.VMR_INGEST_QUEUE_DIR;
+      else process.env.VMR_INGEST_QUEUE_DIR = prevDir;
+      try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+      stopIngestWorker();
+      startIngestWorker({ concurrency: 1, pollMs: 600_000 });
+    }
+  }, 60000);
 });
