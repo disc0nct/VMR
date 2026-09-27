@@ -557,3 +557,205 @@ describe('P3: enroll-token validation is body-POST only + login hardening', () =
     expect(r.status).toBe(401);
   });
 });
+
+// ─── BE-011: the ENROLLMENT half of the "security-sensitive success after a
+// best-effort write" row ─────────────────────────────────────────────────────
+//
+// The MFA half of BE-011 is closed and proved (session-cookie.test.ts:
+// "never reports success when the update did not commit" and "…when the
+// database cannot be reached at all"). The enrollment half had NO test that
+// names `ENROLLMENT_DB_UNAVAILABLE` anywhere in backend/, and the existing
+// "fails closed when the database is unavailable" case above asserts only a
+// bare `503` — which a missing `code` export would also answer, and which says
+// nothing about the two properties that actually matter here:
+//
+//   1. NO HALF ENROLLMENT. A certificate for a host the platform has never
+//      heard of is the shape this row exists about. The claim row, the device
+//      row, the agent row and the audit are ONE transaction, so "nothing
+//      committed" has to mean all four, on every stage of the failure.
+//   2. THE TOKEN IS NOT BURNED. A fail-closed refusal that consumed the one
+//      credential an operator has is a denial of service wearing the costume
+//      of a safety control, so the retry with the SAME token must still work.
+//
+// Both are negative claims, so each test establishes the positive first: the
+// same route, the same token shape, the same CSR, against a healthy store,
+// committing all four rows. Without that, "no row exists" is satisfied by a
+// route that never worked.
+describe('BE-011: enrollment fails closed on a store outage and on a partial write', () => {
+  /** The four things "the identity committed" means, asserted as one shape. */
+  async function identityRows(deviceId: string) {
+    return {
+      device: await prisma.device.count({ where: { id: deviceId } }),
+      agent: await prisma.agent.count({ where: { deviceId } }),
+      claim: await prisma.enrollmentClaim.count({ where: { tenantId: TENANT } }),
+      audit: await prisma.auditEvent.count({ where: { action: 'device.enrolled', targetId: deviceId } }),
+    };
+  }
+
+  /**
+   * The same shape, minus the audit row, for use AFTER a cleanup.
+   *
+   * The audit chain is APPEND-ONLY and deliberately so: a `device.enrolled`
+   * event is a statement about the past, and deleting it to tidy a fixture would
+   * break the very property the chain exists for. So "the fixture is gone" is
+   * provable for the device, the agent and the claim, and is deliberately NOT
+   * claimed for the audit. That is why the negative claims below are made
+   * against device ids that never enrolled, where an absent audit row really is
+   * a change and not a survivor.
+   */
+  async function clearedIdentityRows(deviceId: string) {
+    return {
+      device: await prisma.device.count({ where: { id: deviceId } }),
+      agent: await prisma.agent.count({ where: { deviceId } }),
+      claim: await prisma.enrollmentClaim.count({ where: { tenantId: TENANT } }),
+    };
+  }
+
+  it('a store outage is answered ENROLLMENT_DB_UNAVAILABLE on BOTH mounts, burns nothing, and leaves the token spendable', async () => {
+    // ── POSITIVE CONTROL ────────────────────────────────────────────────────
+    // Healthy store, same route, same token/CSR shape. Establishes that all four
+    // rows really are written by a successful enrollment, so the four zero
+    // counts below are a CHANGE and not a permanent shape.
+    const controlDevice = 'dev-be011-ok-' + uid();
+    createdDevices.add(controlDevice);
+    const controlToken = enrollToken(TENANT);
+    const control = await postEnroll(enrollBody(controlToken, controlDevice));
+    expect(control.status, `control -> ${control.status} ${JSON.stringify(control.body).slice(0, 200)}`).toBe(200);
+    expect(control.body.deviceId).toBe(controlDevice);
+    const committed = await identityRows(controlDevice);
+    expect(committed, 'the control must commit device + agent + claim + audit').toEqual({ device: 1, agent: 1, claim: 1, audit: 1 });
+    // Free the identity so the counts below are measured against a clean slate
+    // rather than against this control's own row.
+    await cleanupDevice(controlDevice);
+    createdDevices.delete(controlDevice);
+    await prisma.enrollmentClaim.deleteMany({ where: { deviceId: controlDevice } }).catch(() => {});
+    expect(await clearedIdentityRows(controlDevice)).toEqual({ device: 0, agent: 0, claim: 0 });
+
+    // ── THE OUTAGE ──────────────────────────────────────────────────────────
+    // `isDbAvailable()` is a real `SELECT 1` against the configured primary, and
+    // it is the exact call the guard makes, so refusing it is a real store
+    // outage rather than a flag somebody flipped. Nothing above the database
+    // boundary is stubbed.
+    const outage = new Error('connection to 127.0.0.1:5432 refused (SELECT 1)');
+    const spy = vi.spyOn(prisma, '$queryRaw').mockRejectedValue(outage);
+    const outageDevices: string[] = [];
+    try {
+      for (const [mount, deviceId] of [
+        ['/api/v1/auth/enroll', 'dev-be011-outage-a-' + uid()],
+        // The one-liner alias mount the Go agent actually uses. It is a
+        // separate `Router` (`enrollRouter`) running the same handler, so
+        // gating one is not evidence about the other.
+        ['/api/v1/enroll', 'dev-be011-outage-b-' + uid()],
+      ] as const) {
+        outageDevices.push(deviceId);
+        const token = enrollToken(TENANT);
+        const res = await request(app).post(mount).send(enrollBody(token, deviceId));
+        expect(res.status, `${mount} -> ${res.status} ${JSON.stringify(res.body).slice(0, 200)}`).toBe(503);
+        // The TYPED code, not `>= 500`: a missing/renamed export answers 500 and
+        // would sail through that assertion.
+        expect(res.body.code, `${mount} body ${JSON.stringify(res.body)}`).toBe('ENROLLMENT_DB_UNAVAILABLE');
+        expect(res.body.error).toMatch(/database/i);
+        // A bounded, non-credential retry reference, and never the bearer.
+        expect(String(res.body.retryRef || '')).toMatch(/^[0-9a-f]{12}$/);
+        expect(res.body.retryAfterSeconds).toBe(5);
+        expect(JSON.stringify(res.body)).not.toContain(token);
+        // No identity of any kind: a certificate-bearing host that the platform
+        // does not know about is the whole failure.
+        expect(res.body.deviceId).toBeUndefined();
+        expect(res.body.deviceCert).toBeUndefined();
+        expect(res.body.certFingerprint).toBeUndefined();
+        expect(res.body.resultKeyChallenge).toBeUndefined();
+
+        // PROVEN BY THE RECORD, before the status is even considered: no device,
+        // no agent, and — the one that matters most — NO CLAIM, so the
+        // credential this request carried is still unspent.
+        const rows = await identityRows(deviceId);
+        expect(rows, `${mount} left durable state behind: ${JSON.stringify(rows)}`).toEqual({
+          device: 0, agent: 0, claim: 0, audit: 0,
+        });
+      }
+    } finally {
+      spy.mockRestore();
+      for (const id of outageDevices) await cleanupDevice(id);
+    }
+
+    // ── AND THE TOKEN IS STILL GOOD ──────────────────────────────────────────
+    // The one request the outage must NOT have cost the operator: the same token
+    // presented after the store recovers, committed for real. A guard that
+    // refused by spending the credential would pass every assertion above and
+    // strand the host.
+    const recoveredDevice = 'dev-be011-recovered-' + uid();
+    createdDevices.add(recoveredDevice);
+    const recoveredToken = enrollToken(TENANT);
+    const armed = vi.spyOn(prisma, '$queryRaw').mockRejectedValue(outage);
+    const refused = await postEnroll(enrollBody(recoveredToken, recoveredDevice));
+    armed.mockRestore();
+    expect(refused.status).toBe(503);
+    expect(refused.body.code).toBe('ENROLLMENT_DB_UNAVAILABLE');
+
+    const retry = await postEnroll(enrollBody(recoveredToken, recoveredDevice));
+    expect(retry.status, `retry after recovery -> ${retry.status} ${JSON.stringify(retry.body).slice(0, 200)}`).toBe(200);
+    expect(retry.body.deviceId).toBe(recoveredDevice);
+    expect(await identityRows(recoveredDevice)).toEqual({ device: 1, agent: 1, claim: 1, audit: 1 });
+  }, 60000);
+
+  // The two stages the existing "the identity commits or nothing does" block
+  // does not drive. `after-claim` is the earliest possible partial state (the
+  // credential is spent, the host does not exist); `after-agent` is the one
+  // that would leave a device WITH an agent and therefore read as enrolled
+  // everywhere the UI looks.
+  it.each([
+    ['after-claim' as const, 'the credential is spent'],
+    ['after-agent' as const, 'the device AND its agent both exist'],
+  ])('a store failure at %s (%s) leaves no identity at all and names the outage', async (stage, _why) => {
+    void _why;
+    // ── POSITIVE CONTROL ────────────────────────────────────────────────────
+    // Same stage, healthy store: the rows the stage would have written really
+    // are written, so "no rows" below is a rollback, not a never-run pipeline.
+    const controlDevice = 'dev-be011-ctl-' + uid();
+    createdDevices.add(controlDevice);
+    const controlToken = enrollToken(TENANT);
+    const control = await postEnroll(enrollBody(controlToken, controlDevice));
+    expect(control.status, `control -> ${control.status} ${JSON.stringify(control.body).slice(0, 200)}`).toBe(200);
+    expect(await identityRows(controlDevice)).toEqual({ device: 1, agent: 1, claim: 1, audit: 1 });
+    await cleanupDevice(controlDevice);
+    createdDevices.delete(controlDevice);
+    await prisma.enrollmentClaim.deleteMany({ where: { deviceId: controlDevice } }).catch(() => {});
+    expect(await clearedIdentityRows(controlDevice)).toEqual({ device: 0, agent: 0, claim: 0 });
+
+    // ── THE FAILURE ─────────────────────────────────────────────────────────
+    const deviceId = 'dev-be011-partial-' + uid();
+    createdDevices.add(deviceId);
+    const token = enrollToken(TENANT);
+    __setEnrollmentFailurePointForTests(stage);
+
+    const res = await postEnroll(enrollBody(token, deviceId));
+    __setEnrollmentFailurePointForTests(null);
+
+    // The typed refusal. `ENROLLMENT_PERSIST_FAILED`, not `>= 500` — the
+    // transaction failing is a different fact from the store being unreachable
+    // and the console branches on it.
+    expect(res.status, `-> ${res.status} ${JSON.stringify(res.body).slice(0, 200)}`).toBe(503);
+    expect(res.body.code).toBe('ENROLLMENT_PERSIST_FAILED');
+    expect(res.body.error).toMatch(/nothing was enrolled/i);
+    expect(res.body.deviceId).toBeUndefined();
+    expect(res.body.deviceCert).toBeUndefined();
+    expect(String(res.body.retryRef || '')).toMatch(/^[0-9a-f]{12}$/);
+    expect(JSON.stringify(res.body)).not.toContain(token);
+
+    // PROVEN BY THE RECORD: the transaction rolled back COMPLETELY. A device
+    // with an agent and no audit, or a spent claim with no device, is the
+    // half-enrollment this row is about.
+    const rows = await identityRows(deviceId);
+    expect(rows, `a failure at ${stage} left durable state behind: ${JSON.stringify(rows)}`).toEqual({
+      device: 0, agent: 0, claim: 0, audit: 0,
+    });
+
+    // The token is still spendable, so a retry converges rather than needing a
+    // new credential the operator may not have.
+    const retry = await postEnroll(enrollBody(token, deviceId));
+    expect(retry.status, `retry after ${stage} -> ${retry.status} ${JSON.stringify(retry.body).slice(0, 200)}`).toBe(200);
+    expect(retry.body.deviceId).toBe(deviceId);
+    expect(await identityRows(deviceId)).toEqual({ device: 1, agent: 1, claim: 1, audit: 1 });
+  }, 60000);
+});

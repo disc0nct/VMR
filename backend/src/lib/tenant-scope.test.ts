@@ -224,3 +224,240 @@ describe('a resolvable tenant scope still serves exactly that tenant', () => {
     expect(rows).toContain(ids.findingB);
   }, 30000);
 });
+
+// ─── BE-007: POST /devices (and its /agents twin) ────────────────────────────
+//
+// The pre-fix handler hardcoded `findFirst({ name: 'default' })` and stamped
+// `'t_default'` on both the database arm and the fallback object, so a tenant-B
+// Operator creating a host produced a device row that was invisible to tenant B
+// and visible to default-tenant operators. `resolveCreateDeviceTenant` now
+// resolves the CALLER's scope first and refuses an unresolved one, and
+// `write boundaries refuse before any mutation` above covers four OTHER routes —
+// deleting the gate left 16/16 green, because this one was not in the table.
+//
+// FOUR VACUITY TRAPS, and how each is closed:
+//
+//   1. "No device row exists" is satisfied by a route that is simply GONE, or
+//      by a 401/404 from an unrelated gate. Closed by the positive control
+//      FIRST: the same principal shape, on a resolvable claim, creates a host
+//      and the row is read back out of the database.
+//   2. "The refusal happened BEFORE the mutation" is not the same claim as
+//      "the mutation was rolled back" — a rollback still wrote the row, still
+//      opened the transaction, and still consumed the identity in the audit
+//      chain. So the transaction is counted: a pass-through counter on
+//      `prisma.$transaction` (with the interactive client wrapped) records
+//      every device/agent insert the handler ATTEMPTED. The control proves the
+//      counter moves; the refusals must not move it.
+//   3. The status code alone would pass on a missing export (a missing
+//      `unresolvedScopeResponse` answers 500), so the FLAT `{error, code}` body
+//      is asserted, not `>= 500`.
+//   4. `/api/v1/agents` is a second MOUNT of the same router instance, so
+//      "one mount is gated" is not evidence about the other. Both are driven.
+describe('BE-007: a device create resolves the caller tenant before any mutation', () => {
+  const createdDeviceIds: string[] = [];
+
+  const hostOk = `t5-ok-${uid()}`;
+  const hostGhostDevices = `t5-ghost-devices-${uid()}`;
+  const hostGhostAgents = `t5-ghost-agents-${uid()}`;
+  const hostCrossTenant = `t5-cross-tenant-${uid()}`;
+  const hostSuperAdmin = `t5-sa-${uid()}`;
+
+  /** Count the device/agent inserts the handler actually attempts. */
+  function countCreateAttempts(trips: string[]): { restore: () => void } {
+    const original = prisma.$transaction.bind(prisma);
+    const COUNTED = new Set(['device', 'agent']);
+    // Proxy rather than a plain assignment: the interactive-transaction client
+    // is a separate, function-like proxy from `prisma`, and its model delegates
+    // are NOT guaranteed to be a stable instance, so mutating `tx.device.create`
+    // in place is not something this can rely on. This is the same
+    // pass-through shape `write-durability.test.ts` uses, minus the fault.
+    const wrap = (client: any): any =>
+      new Proxy(client, {
+        get(target: any, prop: string) {
+          const value = target[prop];
+          if (typeof prop !== 'string' || !COUNTED.has(prop) || !value || typeof value.create !== 'function') return value;
+          return new Proxy(value, {
+            get(m: any, op: string) {
+              const fn = m[op];
+              if (op !== 'create' || typeof fn !== 'function') return fn;
+              return (...args: any[]) => {
+                trips.push(`${prop}.create`);
+                return fn.apply(m, args);
+              };
+            },
+          });
+        },
+      });
+    const spy = vi
+      .spyOn(prisma, '$transaction')
+      .mockImplementation((arg: any, opts: any) =>
+        // The interactive-transaction client is a SEPARATE object from `prisma`
+        // and is a function-like proxy, so the only reliable interception point
+        // is to re-wrap the callback and hand Prisma a callback that wraps what
+        // Prisma hands it. (Wrapping `arg` itself wraps the FUNCTION, which
+        // Prisma simply calls with the real client — and the counter stays at
+        // zero. That is not a hypothetical: it is what the first attempt did.)
+        typeof arg === 'function'
+          ? original((tx: any) => arg(wrap(tx)), opts)
+          : (original(arg as any, opts) as any),
+      );
+    return { restore: () => spy.mockRestore() };
+  }
+
+  async function cleanup(): Promise<void> {
+    if (createdDeviceIds.length) {
+      // Agent cascades from Device, but delete explicitly so the sweep does not
+      // depend on that remaining true.
+      await prisma.agent.deleteMany({ where: { deviceId: { in: createdDeviceIds } } }).catch(() => {});
+      await prisma.device.deleteMany({ where: { id: { in: createdDeviceIds } } }).catch(() => {});
+      createdDeviceIds.length = 0;
+    }
+    invalidateTenantCache();
+  }
+
+  it('lands the host in the caller tenant when the scope resolves, and writes NOTHING when it does not', async () => {
+    const trips: string[] = [];
+    const counter = countCreateAttempts(trips);
+    try {
+      // ── POSITIVE CONTROL ────────────────────────────────────────────────────
+      // A write-role Operator whose claim RESOLVES. This is the same request
+      // shape, the same role, the same route and the same transaction as every
+      // refusal below; the only difference is that the claim names a tenant that
+      // exists. If this does not create a host, every "no row was created"
+      // assertion under it is vacuous.
+      const ok = await request(app)
+        .post('/api/v1/devices')
+        .set('Authorization', tenantBearer(ids.tenantA))
+        .send({ hostname: hostOk, os: 'Linux', osVersion: '22.04', arch: 'x64', ipAddress: '10.9.9.9' });
+      expect(ok.status, `control -> ${ok.status} ${JSON.stringify(ok.body).slice(0, 200)}`).toBe(201);
+      const controlId = String(ok.body.device.id);
+      createdDeviceIds.push(controlId);
+      expect(String(ok.body.device.tenantId)).toBe(ids.tenantA);
+      expect(ok.body.source).toBe('db');
+
+      // The host really is in the database, in the CALLER's tenant, with its
+      // agent row and its audit — so the row-shape assertions below are about a
+      // state that demonstrably exists.
+      const controlRow: any = await prisma.device.findUnique({ where: { id: controlId } });
+      expect(controlRow).not.toBeNull();
+      expect(String(controlRow.tenantId)).toBe(ids.tenantA);
+      expect(controlRow.hostname).toBe(hostOk);
+      const controlAgent: any = await prisma.agent.findUnique({ where: { deviceId: controlId } });
+      expect(controlAgent).not.toBeNull();
+      expect(controlAgent.ipAddress).toBe('10.9.9.9');
+      const controlAudit: any = await prisma.auditEvent.findFirst({
+        where: { action: 'device.created', targetId: controlId },
+        orderBy: { createdAt: 'desc' },
+      });
+      expect(controlAudit, 'the control create must leave a device.created audit').not.toBeNull();
+      expect(controlAudit.hashChain).toBeTruthy();
+
+      // And it is visible to its own tenant and not to the other one.
+      const ownList = await request(app).get('/api/v1/devices').set('Authorization', tenantBearer(ids.tenantA));
+      expect(ownList.status).toBe(200);
+      expect((ownList.body.devices || []).map((d: any) => d.hostname)).toContain(hostOk);
+      const otherList = await request(app).get('/api/v1/devices').set('Authorization', tenantBearer(ids.tenantB));
+      expect(otherList.status).toBe(200);
+      expect((otherList.body.devices || []).map((d: any) => d.hostname)).not.toContain(hostOk);
+
+      // The counter is live: the control really did attempt an insert. Without
+      // this, "no insert was attempted" below would be satisfied by a counter
+      // that never fires.
+      expect(trips, 'the positive control must attempt a device insert').toContain('device.create');
+      expect(trips).toContain('agent.create');
+
+      // ── THE CLAIM: an unresolved scope writes nothing, on either mount ──────
+      const before = trips.length;
+      for (const [mount, hostname] of [
+        ['/api/v1/devices', hostGhostDevices],
+        // The `/api/v1/agents` compatibility mount is a SECOND `app.use` of the
+        // SAME router instance. Driving only one of them would leave "the gate
+        // is on the handler" and "the gate is on the mount" indistinguishable.
+        ['/api/v1/agents', hostGhostAgents],
+      ] as const) {
+        const res = await request(app)
+          .post(mount)
+          .set('Authorization', unresolvedBearer())
+          .send({ hostname, os: 'Linux', osVersion: '22.04', arch: 'x64', ipAddress: '10.9.9.10' });
+
+        // PROVEN BY THE RECORD FIRST, in EVERY tenant. A 503 with a device
+        // still created is exactly the failure a status assertion hides, so the
+        // row shape is asserted before the status is even looked at.
+        expect(
+          await prisma.device.count({ where: { hostname } }),
+          `${mount} created a device row for a refused host -> ${res.status} ${JSON.stringify(res.body).slice(0, 200)}`,
+        ).toBe(0);
+        expect(
+          await prisma.agent.count({ where: { device: { hostname } } }),
+          `${mount} created an agent row for a refused host`,
+        ).toBe(0);
+        // …and by the CALL, before the status too: a rollback would have opened
+        // the transaction and written the row before undoing it, so "the row is
+        // absent" alone cannot distinguish "refused first" from "wrote, then
+        // undid". The counter is live — the control above moved it.
+        expect(
+          trips.length,
+          `${mount} attempted an insert: the guard runs AFTER the mutation, not before it`,
+        ).toBe(before);
+        // The audit chain, too: a `device.created` event for a host that was
+        // never created is an unattributable identity in the permanent record.
+        expect(
+          await prisma.auditEvent.count({ where: { action: 'device.created' } }),
+          'the control create must leave a device.created audit, so this count is not a permanent zero',
+        ).toBeGreaterThan(0);
+        const leaked: any[] = await prisma.auditEvent.findMany({
+          where: { action: 'device.created' },
+          orderBy: { createdAt: 'desc' },
+          take: 20,
+          select: { targetId: true, afterJson: true },
+        });
+        expect(JSON.stringify(leaked), `${mount} wrote a device.created audit for the refused host`).not.toContain(hostname);
+
+        // AND the response is the flat, typed refusal. Not `>= 500`: a missing
+        // `unresolvedScopeResponse` export answers 500 and would pass that.
+        expect(res.status, `${mount} -> ${res.status} ${JSON.stringify(res.body).slice(0, 200)}`).toBe(503);
+        expect(res.body.code, `${mount} body ${JSON.stringify(res.body)}`).toBe('TENANT_SCOPE_UNRESOLVED');
+        expect(String(res.body.error || '')).toMatch(/tenant scope/i);
+        // The refusal must not hand back an identity or a memory-sourced device.
+        expect(res.body.device).toBeUndefined();
+        expect(JSON.stringify(res.body)).not.toMatch(/"source"\s*:\s*"(memory|fallback)"/);
+      }
+
+      // ── A caller may not NAME another tenant ───────────────────────────────
+      // A resolvable scope is not permission to place a host somewhere else:
+      // naming a target tenant requires an explicit platform (SuperAdmin)
+      // decision, not merely "I am not unresolved".
+      const cross = await request(app)
+        .post('/api/v1/devices')
+        .set('Authorization', tenantBearer(ids.tenantA))
+        .send({ hostname: hostCrossTenant, os: 'Linux', osVersion: '22.04', arch: 'x64', tenantId: ids.tenantB });
+      expect(await prisma.device.count({ where: { hostname: hostCrossTenant } })).toBe(0);
+      expect(trips.length, 'a 403 named-tenant refusal attempted an insert').toBe(before);
+      expect(cross.status, `cross-tenant -> ${cross.status} ${JSON.stringify(cross.body).slice(0, 200)}`).toBe(403);
+      expect(cross.body.code).toBe('FORBIDDEN');
+
+      // ── A platform scope with no target named is refused too ───────────────
+      // `allowPlatform: true` makes a SuperAdmin's unresolvable claim a
+      // deliberate PLATFORM view, and the platform view has no honest default
+      // tenant: "the default tenant" is not "the tenant". So it is a 400, and
+      // still before any write.
+      const sa = await request(app)
+        .post('/api/v1/devices')
+        .set('Authorization', tenantBearer(ghostClaim, 'SuperAdmin', ids.userSA))
+        .send({ hostname: hostSuperAdmin, os: 'Linux', osVersion: '22.04', arch: 'x64' });
+      expect(await prisma.device.count({ where: { hostname: hostSuperAdmin } })).toBe(0);
+      expect(trips.length, 'a 400 platform-view refusal attempted an insert').toBe(before);
+      expect(sa.status, `superadmin-no-target -> ${sa.status} ${JSON.stringify(sa.body).slice(0, 200)}`).toBe(400);
+      expect(sa.body.code).toBe('VALIDATION');
+
+      // ── The control is still intact ────────────────────────────────────────
+      // A refusal must not have disturbed the identity that DID commit.
+      const stillThere: any = await prisma.device.findUnique({ where: { id: controlId } });
+      expect(stillThere).not.toBeNull();
+      expect(String(stillThere.tenantId)).toBe(ids.tenantA);
+    } finally {
+      counter.restore();
+      await cleanup();
+    }
+  }, 60000);
+});
