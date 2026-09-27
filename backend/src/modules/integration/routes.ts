@@ -167,17 +167,54 @@ integrationRouter.post('/webhooks/:id/test', asyncHandler(async (req, res) => {
     if (scope.kind === 'unresolved') return unresolvedScopeResponse(scope, res);
     const wh = webhooks.find(w => w.id === req.params.id);
     if (!wh) return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
+    // BE-048: ownership is a STATED claim on the row (P1 Task 5), read ONCE
+    // here because it answers two different questions below — who may press
+    // this control, and whose event the press sends. Deriving them from two
+    // separate reads of the same row is how the two drifted apart before.
+    const isGlobalRow = (wh as any).global === true;
+    const ownerTenant = (wh as any).tenantId == null ? '' : String((wh as any).tenantId).trim();
     // S1: a tenant may only test its own webhooks (explicitly-global seeds are
     // testable by anyone — they never reach the network). Foreign webhooks read
     // as 404.
-    if ((req as any)?.user?.role !== 'SuperAdmin' && (wh as any).tenantId) {
-      if (scope.kind !== 'tenant' || String((wh as any).tenantId) !== String(scope.tenantId)) {
+    if ((req as any)?.user?.role !== 'SuperAdmin' && ownerTenant) {
+      if (scope.kind !== 'tenant' || ownerTenant !== String(scope.tenantId)) {
         return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
       }
     }
+    // A row with NEITHER an owner nor an explicit global claim is invalid by
+    // P1 Task 5's own definition (absence of ownership is not a global grant),
+    // and the dispatcher's matcher agrees: it matches nothing, ever. So a "send
+    // a test event" control on such a row can never work, and the pre-fix answer
+    // was a 200 reporting `not-configured` — a dead control that reads like a
+    // healthy one. Refuse it as what it is: a row that is not there.
+    if (!isGlobalRow && !ownerTenant) {
+      return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
+    }
     // Support CEF via header X-VMR-Format or body format
     const format = (req.headers['x-vmr-format'] as string) || req.body?.format || req.query.format as string | undefined;
-    const payload = { test: true, finding: { cve: 'CVE-2024-38193', risk: 96 }, webhookId: wh.id };
+    // BE-048: the test event is stamped with the tenant that OWNS THE ROW BEING
+    // TESTED. Pre-fix it carried no tenant at all, and the S1 matcher read the
+    // absence as "this event belongs to nobody", so a tenant-owned webhook
+    // never matched its own test: the control reported `not-configured` (a
+    // 200!) for a row that was perfectly well configured. The stamp is the
+    // row's own tenant and never the caller's, for two reasons:
+    //
+    //   - the CALLER's tenant would make a SuperAdmin's test of a tenant's
+    //     webhook fire an event owned by the admin's own scope, which the
+    //     tenant's row would then refuse — the platform could not test a tenant
+    //     endpoint at all;
+    //   - and the CALLER's tenant on a `global:true` row would let any tenant
+    //     stamp its own id onto a platform-wide claim.
+    //
+    // A `global:true` row keeps NO stamp on purpose: a global matcher answers
+    // every event, so its test event stays a fleet event and cannot be used to
+    // push anything at a tenant-owned row.
+    const payload = {
+      test: true,
+      finding: { cve: 'CVE-2024-38193', risk: 96 },
+      webhookId: wh.id,
+      ...(ownerTenant ? { tenantId: ownerTenant } : {}),
+    };
     const result: any = format && String(format).toUpperCase() === 'CEF'
       ? await dispatch({ event: wh.event, data: payload, format: 'CEF' } as any)
       : await dispatch(wh.event, payload);
@@ -192,8 +229,19 @@ integrationRouter.post('/webhooks/:id/test', asyncHandler(async (req, res) => {
     // vocabulary as `/:provider/dispatch`, so a refused test is a refusal in the
     // HTTP sense too — while a demo-URL test stays 200 with `delivered: false`,
     // which is what `webhook-scope.test.ts` depends on.
+    //
+    // BE-048: the receipt is about the row the caller NAMED, so it is classified
+    // from that row's own result line. The un-narrowed fan-out reports the FIRST
+    // line when every line failed, and a seeded `event: '*'` global demo stub is
+    // always first — so a tenant's webhook answering 401 was reported as
+    // `error-shaped-response` ("answered with a success status but an
+    // error-shaped body"), which is the opposite of what happened. Narrowing is
+    // not leniency: a row that is absent from the fan-out did not participate, so
+    // the honest verdict is the not-delivered one, and no OTHER row's success can
+    // stand in for the row that was asked about.
     const { classifyWebhookFanout, deliveredBlock, notDeliveredResponse } = await import('./provider-receipt.js');
-    const receipt = classifyWebhookFanout(result, 'webhook');
+    const ownRow = (Array.isArray(result?.results) ? result.results : []).filter((r: any) => r?.webhookId === wh.id);
+    const receipt = classifyWebhookFanout({ results: ownRow }, 'webhook');
     if (!receipt.delivered) {
       const out = notDeliveredResponse(receipt, {
         demo: !!wh.demo,
@@ -203,7 +251,7 @@ integrationRouter.post('/webhooks/:id/test', asyncHandler(async (req, res) => {
         // removal rather than a correction.
         stub: receipt.simulated,
         to: wh.url,
-        payload: { event: wh.event, test: true, format: format || 'JSON' },
+        payload: { event: wh.event, test: true, format: format || 'JSON', tenantId: ownerTenant || null },
         dispatch: result,
         ...(wh.demo ? { message: 'Demo webhook (no real endpoint configured) — delivery was simulated, not sent to a live server.' } : {}),
       });
@@ -214,7 +262,7 @@ integrationRouter.post('/webhooks/:id/test', asyncHandler(async (req, res) => {
       demo: !!wh.demo,
       stub: false,
       to: wh.url,
-      payload: { event: wh.event, test: true, format: format || 'JSON' },
+      payload: { event: wh.event, test: true, format: format || 'JSON', tenantId: ownerTenant || null },
       dispatch: result,
       integration: deliveredBlock(receipt),
     });
