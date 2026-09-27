@@ -62,6 +62,7 @@ import { prisma, isDbAvailable } from '../lib/prisma.js';
 import { lookupKbsCached } from '../modules/intel/kb-lookup.js';
 import { msrcFamilyForProduct } from '../lib/msrc-kb.js';
 import { isSqliteUrl, stringifyJsonField } from '../lib/db.js';
+import { registerWorker, scheduleWorkerTick } from './worker-registry.js';
 
 const PACE_MS = 260; // stay well under anonymous SUG rate limits
 
@@ -456,6 +457,7 @@ export interface MsrcRefreshStats {
 
 export async function refreshMsrcKbMap(opts?: { limit?: number; only?: string[] }): Promise<MsrcRefreshStats> {
   const out: MsrcRefreshStats = { checked: 0, kbRows: 0, noneRows: 0, failed: 0, pending: 0, quarantined: 0, held: 0, backedOff: 0 };
+  if (shuttingDown) return out; // P2 Task 24: no new claim rows once shutdown begins
   if (!(await isDbAvailable())) return out;
   const limit = Math.max(1, Math.min(200, Number(opts?.limit ?? process.env.MSRC_REFRESH_BATCH ?? 20) || 20));
   // Pending = windows '*' rules whose CVE has neither an msrc row nor a none marker.
@@ -575,13 +577,30 @@ export function startMsrcRefresh() {
   if (process.env.NODE_ENV === 'test') return; // QA F2.4: never egress/write from test workers
   if (process.env.MSRC_DISABLED === '1') return;
   const tick = async () => {
-    if (running) return;
+    if (running || shuttingDown) return;
     running = true;
     try { await refreshMsrcKbMap(); } catch {} finally { running = false; }
   };
   // First pass shortly after boot (let ingest/health settle), then a slow drip.
-  setTimeout(() => { tick().catch(() => {}); }, 90_000).unref?.();
-  setInterval(() => { tick().catch(() => {}); }, 10 * 60_000).unref?.();
+  // P2 Task 24: armed through the worker registry. This tick writes claim rows
+  // (`completeMsrcClaim` / `failMsrcClaim`) after per-CVE egress, so a run cut
+  // short by the drain window would leave a `checked` claim with no mapping
+  // behind it — which `msrc-claim.test.ts` already treats as the one state that
+  // must never exist.
+  registerWorker({
+    name: 'msrc-refresh',
+    stop: () => { shuttingDown = true; },
+    timers: scheduleWorkerTick('msrc-refresh', () => { void tick(); }, {
+      firstDelayMs: 90_000,
+      intervalMs: 10 * 60_000,
+      unref: true,
+    }),
+  });
 }
+
+/** P2 Task 24. Latched by the registry's stop hook; never cleared. */
+let shuttingDown = false;
+/** Test-only reader; production has no way to clear the latch. */
+export function msrcRefreshShuttingDown(): boolean { return shuttingDown; }
 
 startMsrcRefresh();

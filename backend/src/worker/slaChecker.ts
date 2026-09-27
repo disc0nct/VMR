@@ -1,6 +1,8 @@
 import { prisma, isDbAvailable } from '../lib/prisma.js';
+import { hasConfiguredDatabase } from '../lib/db.js';
 import { exceptionActiveState } from '../lib/eol-exception.js';
 import { FINDING_SETTLED } from '../lib/statuses.js';
+import { registerWorker, scheduleWorkerTick } from './worker-registry.js';
 import pino from 'pino';
 const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
 
@@ -26,7 +28,45 @@ export async function checkOverdue(): Promise<{ overdue: OverdueFinding[]; count
   const now = new Date();
   let overdue: OverdueFinding[] = [];
 
-  const dbOk = await isDbAvailable();
+  // P2 Task 24. No new sweep claims after shutdown begins, so the count this
+  // returns is either a real sweep of the database or nothing at all.
+  if (shuttingDown) return { overdue: [], count: 0 };
+
+  // P2 Task 24. The in-memory arm is reachable ONLY when no database is
+  // configured at all (genuine demo mode), never when a configured one cannot
+  // be reached.
+  //
+  // It used to be `isDbAvailable() ? prisma : memory`, and those are two very
+  // different situations. `isDbAvailable()` returns false both when
+  // DATABASE_URL is unset (a real demo with rows in the memory store) and when
+  // `SELECT 1` threw — a torn client, a locked SQLite file, a database being
+  // migrated, and, during shutdown, a client that has just been disconnected.
+  // Measured with the overdue fixture present and the client refusing to
+  // answer: the healthy run reported count 1, the dead-client run reported
+  // `{overdue: [], count: 0}` from an EMPTY memory store. That is a
+  // fabricated outcome — the fleet's overdue backlog reported as clear because
+  // the sweeper could not read the database — and it is the same
+  // memory-arm-on-a-failing-primary shape `lib/db.ts withDbWrite` was hardened
+  // against. The rule here is that rule, verbatim: a configured primary that
+  // throws is an outage, not an empty database.
+  if (!hasConfiguredDatabase()) {
+    const mod: any = await import('../modules/vuln/routes.js');
+    const findings: any[] = mod.findings;
+    overdue = findings
+      .filter((f) => f.slaDue && new Date(f.slaDue) < now && !FINDING_SETTLED.includes(f.status))
+      .map((f) => ({ id: f.id, deviceId: f.deviceId, cveId: f.vulnerability.cveId, slaDue: f.slaDue!, riskScore: f.riskScore }));
+    // Falls through to the shared audit + dispatch tail below, exactly as the
+    // old `else` arm did: a demo run still announces the findings it found.
+    // The EOL-exception lookup is the one step that needs a database, and it
+    // is guarded on the same condition.
+  } else if (!(await isDbAvailable())) {
+    // Do not fabricate. Returning a count here is the defect; refusing to
+    // report the sweep at all is the fix, and it is distinguishable from a
+    // clean sweep by the caller.
+    logger.warn('SLA check skipped — configured database did not answer; refusing to report an empty backlog from memory');
+    return { overdue: [], count: 0, unavailable: true } as any;
+  }
+  const dbOk = hasConfiguredDatabase() && (await isDbAvailable());
   if (dbOk) {
     // Paginated (batch 500): an unbounded findMany OOMs on large fleets and
     // holds the SQLite lock for the whole table scan. Rows are mapped to
@@ -57,12 +97,6 @@ export async function checkOverdue(): Promise<{ overdue: OverdueFinding[]; count
       if (page.length < 500) break;
     }
     overdue = rows;
-  } else {
-    const mod: any = await import('../modules/vuln/routes.js');
-    const findings: any[] = mod.findings;
-    overdue = findings
-      .filter((f) => f.slaDue && new Date(f.slaDue) < now && !FINDING_SETTLED.includes(f.status))
-      .map((f) => ({ id: f.id, deviceId: f.deviceId, cveId: f.vulnerability.cveId, slaDue: new Date(f.slaDue), riskScore: f.riskScore }));
   }
 
   // EOL exception handling for overdue candidates: an active (unexpired,
@@ -158,11 +192,23 @@ export async function checkOverdue(): Promise<{ overdue: OverdueFinding[]; count
 // Previously only self-scheduled when SLA_CHECK_INTERVAL_MS was set, so a
 // default production boot never ticked the SLA overdue path. Skipped under
 // NODE_ENV=test like every other worker cron.
+//
+// P2 Task 24: armed through the worker registry and latched by its stop hook.
+// This is the worker whose output is a COUNT ("N findings are overdue"), and
+// an SLA breach that is silently not reported is indistinguishable from a
+// breach that is not happening.
+let shuttingDown = false;
+/** Test-only reader; production has no way to clear the latch. */
+export function slaCheckerShuttingDown(): boolean { return shuttingDown; }
+
 if (process.env.NODE_ENV !== 'test' && process.env.SLA_CHECK_INTERVAL_MS !== 'off') {
   const raw = process.env.SLA_CHECK_INTERVAL_MS;
   const ms = raw !== undefined ? parseInt(raw, 10) : 3600000;
   const every = Number.isFinite(ms) && ms > 0 ? ms : 3600000;
-  setTimeout(() => checkOverdue().catch((e) => logger.error(e)), 60 * 1000);
-  setInterval(() => checkOverdue().catch((e) => logger.error(e)), every);
+  registerWorker({
+    name: 'slaChecker',
+    stop: () => { shuttingDown = true; },
+    timers: scheduleWorkerTick('slaChecker', () => checkOverdue(), { firstDelayMs: 60 * 1000, intervalMs: every }),
+  });
   logger.info(`SLA checker scheduled every ${every}ms`);
 }

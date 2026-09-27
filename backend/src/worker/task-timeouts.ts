@@ -12,10 +12,44 @@ import { prisma, isDbAvailable } from '../lib/prisma.js';
 import { isSqliteUrl } from '../lib/db.js';
 import { actionTimeoutMs, MAX_AUTO_RETRIES, type FailureClassification } from '../modules/remediation/timeouts.js';
 import { taskIndexFields } from '../lib/finding-index.js';
+import { registerWorker, scheduleWorkerTick } from './worker-registry.js';
 
 const ACTIVE_STATUSES = ['dispatched', 'executing'];
 
 export type SweepOutcome = { timedOut: number; retried: number; parked: number };
+
+/**
+ * P2 Task 24. Set by the registry's stop hook, and never cleared: once
+ * shutdown has begun this worker must not fail, retry or park a task, because
+ * every write it makes is a claim about work that either committed or did not.
+ * A sweep that reads rows and then finds the client gone would otherwise
+ * return the zero triple, which is indistinguishable from "nothing was
+ * overdue" — the same fabrication the SLA sweeper had.
+ */
+let shuttingDown = false;
+
+/** Test-only: read the latch. Never a setter — production has no way to clear it. */
+export function taskTimeoutsShuttingDown(): boolean {
+  return shuttingDown;
+}
+
+/**
+ * Test-only: drive the latch. Named with the `__` prefix used by the sweep-guard
+ * seam above, and deliberately the ONLY way to set it.
+ *
+ * Why a seam rather than a boot-level test: the latch is set by the registry's
+ * stop hook, which only runs when the module is imported with
+ * `NODE_ENV !== 'test'` — i.e. never inside a vitest worker. Testing the
+ * latch's BEHAVIOUR (does a sweep that starts after shutdown report work it did
+ * not do?) needs to set it, and the alternative — booting a child process with
+ * a live database — would prove the same thing far more slowly and with a real
+ * chance of touching a database. The e2e half (the timers actually stop) is
+ * covered by worker-drain-e2e.test.ts and main-shutdown-contract.test.ts, which
+ * do boot real processes.
+ */
+export function __setTaskTimeoutsShutdownForTests(on: boolean): void {
+  shuttingDown = on;
+}
 
 /**
  * Fail every active task that exceeded its action budget, then auto-retry
@@ -62,6 +96,7 @@ export function __setTaskTimeoutClaimHookForTests(fn: ClaimHook | null): void {
 
 export async function sweepTimedOutTasks(now: number = Date.now()): Promise<SweepOutcome> {
   const out: SweepOutcome = { timedOut: 0, retried: 0, parked: 0 };
+  if (shuttingDown) return out;
   if (sweepGuardEnabled && sweepRunning) return out;
   sweepRunning = true;
   try {
@@ -75,6 +110,12 @@ export async function sweepTimedOutTasks(now: number = Date.now()): Promise<Swee
     });
 
   for (const t of active) {
+    // P2 Task 24: re-checked PER ROW, not once per sweep. The list above is a
+    // snapshot taken before shutdown may have begun, and a sweep that keeps
+    // failing/parking rows after `$disconnect` writes nothing while still
+    // incrementing `timedOut` — a fabricated outcome for work that did not
+    // happen. Refusing here keeps the zero triple honest.
+    if (shuttingDown) return out;
     const budget = actionTimeoutMs(String(t.action));
     const idleMs = now - new Date(t.updatedAt).getTime();
     if (idleMs <= budget) continue;
@@ -255,8 +296,17 @@ function parseMaybeJson(v: any): any {
 
 // Startup cron: skip under test (NODE_ENV=test) so suites can call
 // sweepTimedOutTasks() directly with injected time.
+//
+// P2 Task 24: the timers are armed THROUGH the worker registry, not with a
+// bare setInterval. `shutdownWorkers()` clears them, and a sweep already
+// inside its body is refused from claiming a new row once shutdown has begun —
+// a sweep that started after `prisma.$disconnect()` would report a
+// timedOut/retried/parked triple for work the dead client never committed.
 if (process.env.NODE_ENV !== 'test') {
   const run = () => sweepTimedOutTasks().catch((e) => console.warn('[task-timeouts] sweep failed', String(e).slice(0, 200)));
-  setTimeout(run, 90 * 1000);
-  setInterval(run, 60 * 1000);
+  registerWorker({
+    name: 'task-timeouts',
+    stop: () => { shuttingDown = true; },
+    timers: scheduleWorkerTick('task-timeouts', run, { firstDelayMs: 90 * 1000, intervalMs: 60 * 1000 }),
+  });
 }

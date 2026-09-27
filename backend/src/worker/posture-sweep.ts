@@ -12,6 +12,7 @@
 //     cascade enforcement.
 import { prisma, isDbAvailable } from '../lib/prisma.js';
 import { sweepPostureStuck } from '../modules/posture/routes.js';
+import { registerWorker, scheduleWorkerTick } from './worker-registry.js';
 
 export const POSTURE_RETENTION_DAYS = 90;
 
@@ -99,12 +100,14 @@ export async function sweepPostureRetention(now: number = Date.now()): Promise<{
 
 export async function sweepPostureDaily(now: number = Date.now()): Promise<{ redelivered: number; exhausted: number; expired: number; auditsDeleted: number }> {
   const out = { redelivered: 0, exhausted: 0, expired: 0, auditsDeleted: 0 };
+  if (shuttingDown) return out;
   try {
     const s = await sweepPostureStuck(now);
     out.redelivered = s.redelivered;
     out.exhausted = s.exhausted;
     out.expired = s.expired;
   } catch {}
+  if (shuttingDown) return out;
   try {
     const r = await sweepPostureRetention(now);
     out.auditsDeleted = r.auditsDeleted;
@@ -112,8 +115,21 @@ export async function sweepPostureDaily(now: number = Date.now()): Promise<{ red
   return out;
 }
 
+// P2 Task 24: armed through the worker registry. `auditsDeleted` and
+// `redelivered` are counts of COMMITTED work here (the counters sit after the
+// awaited delete / re-arm, so a torn client leaves them at zero rather than
+// inflated) — the latch is what stops the sweep from starting a new retention
+// pass at all once the drain has begun, so a shutdown cannot half-delete a
+// page of audits and then report nothing.
+let shuttingDown = false;
+/** Test-only reader; production has no way to clear the latch. */
+export function postureSweepShuttingDown(): boolean { return shuttingDown; }
+
 if (process.env.NODE_ENV !== 'test') {
   const run = () => sweepPostureDaily().catch((e) => console.warn('[posture-sweep] sweep failed', String(e).slice(0, 200)));
-  setTimeout(run, 90 * 1000);
-  setInterval(run, 24 * 60 * 60 * 1000);
+  registerWorker({
+    name: 'posture-sweep',
+    stop: () => { shuttingDown = true; },
+    timers: scheduleWorkerTick('posture-sweep', run, { firstDelayMs: 90 * 1000, intervalMs: 24 * 60 * 60 * 1000 }),
+  });
 }

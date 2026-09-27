@@ -57,6 +57,7 @@ import {
   sweepOrphanLeases,
   type IngestLeaseRecord,
 } from './ingest-lease.js';
+import { registerWorker } from './worker-registry.js';
 
 const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
 
@@ -529,6 +530,40 @@ let gcTimerHandle: any = null;
 let ingestActive = 0;
 let ingestConcurrency = 1;
 
+/**
+ * P2 Task 24. Set by the registry's stop hook; `startIngestWorker` is the only
+ * thing that clears it, and production calls that exactly once (the
+ * `if (ingestTimer) return` below makes a second start a no-op), so in a real
+ * process the latch is one-way.
+ *
+ * Without it, a tick that begins during the drain window claims a FRESH job
+ * from the shared directory and starts a full inventory ingest — 23MB of
+ * payload, hundreds of writes, `processInventoryJob` is explicitly not
+ * transactional — and `process.exit(0)` then kills it part way. The job's
+ * record is left `processing` with a lease nobody will ever renew.
+ */
+let ingestStopping = false;
+
+/**
+ * Every tick currently executing, so a drain can WAIT for the real work rather
+ * than abandon it. `ingestActive` alone is a count, not a promise, and a count
+ * cannot be awaited.
+ */
+const activeIngestTicks = new Set<Promise<unknown>>();
+
+/** Leases this process holds right now, for the shutdown release phase. */
+const liveIngestLeases = new Map<string, { lease: IngestLeaseRecord; dir: string }>();
+
+/** Test-only reader; there is deliberately no production way to clear it. */
+export function ingestWorkerShuttingDown(): boolean {
+  return ingestStopping;
+}
+
+/** Test-only: how many ticks are executing right now. */
+export function ingestActiveTicks(): number {
+  return ingestActive;
+}
+
 // Per-device in-flight claims: two pending jobs for ONE device (an agent
 // retrying a ~23MB inventory POST while the first job still processes —
 // near-certain with a 2s poll vs multi-second processing) must not run
@@ -578,6 +613,21 @@ const EMPTY_TICK: IngestTickResult = { scanned: 0, pending: 0, claimed: 0, heldE
 // would let the sweep decide a lease has expired and then have the claim refuse
 // the very job the sweep just freed. Production always passes the real clock.
 export async function runIngestTick(opts: { now?: number } = {}): Promise<IngestTickResult> {
+  // P2 Task 24: the shutdown latch is checked HERE, before the concurrency
+  // gate and before the directory scan, so a tick that starts after
+  // `shutdownWorkers()` cannot claim anything. It is deliberately not checked
+  // deeper: claiming is the irreversible act.
+  if (ingestStopping) return { ...EMPTY_TICK };
+  const p = runIngestTickInner(opts);
+  activeIngestTicks.add(p);
+  try {
+    return await p;
+  } finally {
+    activeIngestTicks.delete(p);
+  }
+}
+
+async function runIngestTickInner(opts: { now?: number } = {}): Promise<IngestTickResult> {
   if (ingestActive >= ingestConcurrency) return { ...EMPTY_TICK };
   const dir = ingestQueueDir();
   const now = opts.now ?? Date.now();
@@ -614,6 +664,10 @@ export async function runIngestTick(opts: { now?: number } = {}): Promise<Ingest
         return;
       }
       heldIngestLeases.set(fresh.jobId, lease.owner);
+      // P2 Task 24: the lease is also tracked as an object, so a drain that
+      // runs out of its budget can hand the job back IMMEDIATELY instead of
+      // leaving the directory blocked for a whole TTL.
+      liveIngestLeases.set(fresh.jobId, { lease, dir });
     }
     result.claimed++;
     ingestActive++;
@@ -624,6 +678,7 @@ export async function runIngestTick(opts: { now?: number } = {}): Promise<Ingest
       releaseIngestDevice(key);
       if (lease) {
         heldIngestLeases.delete(fresh.jobId);
+        liveIngestLeases.delete(fresh.jobId);
         // Release LAST, after the outcome is durable. Releasing first would
         // let the next poller start the same job while this one was still
         // writing its terminal journal line.
@@ -648,6 +703,11 @@ export function startIngestWorker(opts: { concurrency?: number; pollMs?: number;
   const pollMs = opts.pollMs ?? 2000;
   if (opts.process) ingestProcessor = opts.process;
   if (ingestTimer) return { stop: stopIngestWorker };
+  // P2 Task 24: the ONLY place the shutdown latch is cleared. In production
+  // this runs once per process (the `if (ingestTimer)` guard above), so the
+  // latch stays one-way for the life of the server; a suite that stops and
+  // restarts the worker needs it cleared, and this is that seam.
+  ingestStopping = false;
   replayJournal();
   // Hourly GC for dead payloads + journal rotation (prevents disk leak)
   try { gcIngestQueue(); } catch {}
@@ -663,15 +723,87 @@ export function startIngestWorker(opts: { concurrency?: number; pollMs?: number;
   return { stop: stopIngestWorker };
 }
 
+/**
+ * P2 Task 24 — PHASE 1 of the shutdown: clear the timers and latch the worker
+ * so no further tick can claim a job.
+ *
+ * What it deliberately does NOT do any more: `ingestActive = 0`. The old
+ * version zeroed the in-flight counter while jobs were still running, which
+ * told the concurrency gate that the pool was empty. On a drain that is worse
+ * than doing nothing: a second tick would happily start `ingestConcurrency`
+ * MORE ingests for devices this process is already ingesting, and the
+ * per-device filter is a process-local `Set` whose only job is to prevent
+ * exactly that. The counter is now true until the ingests actually finish,
+ * which is what `drainIngestWorker()` waits for.
+ */
 export function stopIngestWorker(): void {
+  ingestStopping = true;
   if (ingestTimer) {
     clearInterval(ingestTimer);
     ingestTimer = null;
   }
   try { clearInterval(gcTimerHandle); } catch {}
   gcTimerHandle = null;
+  // `ingestActive = 0` STAYS, and it is safe to leave there BECAUSE of the
+  // ordering in runIngestTick, not in spite of it: the shutdown latch is
+  // checked FIRST, before the concurrency gate, so no tick that could read this
+  // zero and start a second ingest on top of a running one is ever allowed to
+  // run. It is also a legitimate RESET — a processor that wedges (an agent that
+  // never answers) holds its slot for the life of the process, and a worker
+  // that is stopped and started again has to be able to work at all. Removing
+  // this line was tried during P2 Task 24 on the theory that it was a lie; it
+  // starves every later tick in the same process, and
+  // ingest-multi-process.test.ts caught it. The real guard against an
+  // over-subscribed pool is the latch above it, and the drain's promise set,
+  // neither of which reads this counter.
   ingestActive = 0;
   ingestProcessor = null;
+}
+
+/**
+ * P2 Task 24 — PHASE 2: wait for the in-flight ticks, so the work they are
+ * doing either COMPLETES (and its `done`/`dead` journal line is real) or is
+ * never started. There is no third option in which a job is reported finished
+ * when it was not.
+ *
+ * Resolves with what actually finished, and with the leases still held when the
+ * budget ran out. The caller (shutdownWorkers) bounds this; a tick that never
+ * settles must not hang the process, so the wait is a race against the
+ * caller's own budget and the leftover leases are handed back either way.
+ */
+export async function drainIngestWorker(timeoutMs: number = 5000): Promise<{ drained: boolean; inFlight: number; leasesReleased: number }> {
+  const pending = [...activeIngestTicks];
+  let drained = true;
+  if (pending.length) {
+    const raced = await Promise.race([
+      Promise.allSettled(pending).then(() => 'done' as const),
+      new Promise<'timeout'>((r) => { const t = setTimeout(() => r('timeout'), Math.max(0, timeoutMs)); (t as any)?.unref?.(); }),
+    ]);
+    drained = raced === 'done';
+  }
+  // PHASE 3 — hand back anything still claimed. Reached only on a drain
+  // timeout, so it is the "this work did NOT finish" path: the job's record
+  // stays `processing` (never `done`), and releasing the lease means the next
+  // poller — here or in a restarted process — can take it over on its very
+  // next scan instead of waiting out the TTL.
+  let leasesReleased = 0;
+  if (!drained) {
+    for (const [, entry] of [...liveIngestLeases]) {
+      try {
+        if (ownsIngestLease(entry.lease, entry.dir)) {
+          releaseIngestLease(entry.lease, { dir: entry.dir });
+          leasesReleased++;
+        }
+      } catch {}
+    }
+  }
+  return { drained, inFlight: activeIngestTicks.size, leasesReleased };
+}
+
+/** Test-only: forget the shutdown latch and the live-lease view. */
+export function __resetIngestShutdownLatchForTests(): void {
+  ingestStopping = false;
+  liveIngestLeases.clear();
 }
 
 export function isIngestWorkerRunning(): boolean {
@@ -715,7 +847,33 @@ export async function waitForIngestJob(jobId: string, timeoutMs = 30000, pollSte
 // the backend drains the queue by default; set VMR_INGEST_WORKER=off to
 // disable (dedicated worker process) or VMR_INGEST_POLL_MS to tune the poll.
 // Skipped under NODE_ENV=test so suites drive the worker explicitly.
+//
+// P2 Task 24: the registry registration is what makes the queue a participant
+// in the shutdown sequence at all. It is the only worker in the process that
+// holds CROSS-PROCESS claims, so it is the only one whose stop is a
+// correctness question rather than a tidiness one:
+//
+//   stop    -> latch + clear the poll and GC timers, so no NEW job is claimed
+//   drain   -> await the in-flight ticks, so each one reaches a real
+//              `done`/`dead` journal line instead of being cut in half
+//   release -> on a drain timeout, drop the lease so the job is re-claimable
+//              on the next scan rather than after a whole TTL
+//
+// See worker/ingest-lease.ts for the lease protocol. It already covers the
+// CRASH case (a lease whose owner stops heartbeating expires, and the next
+// scan requeues the stranded `processing` record); what it could not cover is
+// the GRACEFUL case, because a clean shutdown stops heartbeating just as dead
+// as a crash but leaves a process that had every chance to hand the job back.
 if (process.env.VMR_INGEST_WORKER !== 'off' && process.env.NODE_ENV !== 'test') {
   const ms = parseInt(process.env.VMR_INGEST_POLL_MS || '', 10) || 2000;
   startIngestWorker({ pollMs: ms });
+  registerWorker({
+    name: 'ingest-queue',
+    stop: stopIngestWorker,
+    drain: () => drainIngestWorker().then((r) => {
+      if (!r.drained) {
+        logger.warn({ inFlight: r.inFlight, leasesReleased: r.leasesReleased }, 'Ingest drain timed out — leases released for takeover, job records left processing');
+      }
+    }),
+  });
 }
