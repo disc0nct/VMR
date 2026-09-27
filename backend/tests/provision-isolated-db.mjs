@@ -21,11 +21,21 @@
  *   4. isolation proof  — the live dev.db hash is captured before and after and
  *                         MUST be unchanged; a change aborts the run.
  *
+ * It also BOUNDS the temp mirrors it creates (step 3): before staging, it reaps
+ * the abandoned ones via tests/msu-mirror-reaper.mjs — a directory is only
+ * removed when its recorded owner pid is provably gone, never on an age rule.
+ * That is a separate job from cleanup on the way out, because two of the three
+ * leaks are not teardown's to fix at all: mirrors made inside vitest workers,
+ * and mirrors from a run that was killed. 179 such directories / 1.57 GB is
+ * what accumulated here, and then ENOSPC at 905 MB free.
+ *
  * Hard rules:
  *   - NEVER opens dev.db for writing. It is only ever hashed (read).
  *   - NEVER touches live identities, trust material, or a live service. The
  *     only database written is the throwaway file this function is told to
  *     create, and VMR_TEST_DB is still refused when it names dev.db.
+ *   - NEVER removes a temp mirror it cannot prove is abandoned. An unreadable
+ *     or absent owner marker is RETAINED and reported, never guessed at.
  *   - Provider-explicit: every Prisma invocation names
  *     prisma/schema.sqlite.prisma. No command infers a provider from the
  *     default schema.
@@ -42,6 +52,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
 import { seedIsolatedTestDb, verifyRequiredRows, REQUIRED_ROWS } from './seed-isolated-db.mjs';
+import { MIRROR_PREFIX, isMsuMirrorName, writeMirrorOwner, reapMsuMirrors, describeMirrorReap } from './msu-mirror-reaper.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url)); // backend/tests
 export const BACKEND_DIR = path.dirname(here); // backend/
@@ -131,10 +142,71 @@ function writeMirrorCatalog(dir, manifest) {
  * provisioner never reads or writes agent/dist; suites that need managers /
  * packages / posture / trivy content stage it into their own per-run mirror
  * through the VMR_TEST_AGENT_MIRROR seam (src/lib/agent-mirror.ts).
+ *
+ * CREATES, CLAIMS, REAPS — in that order, and all three are load-bearing.
+ * This function is the ONLY place in the repository that makes a mirror, so it
+ * is also the only place that can bound how many of them exist. Each mirror is
+ * 12.5 MB of hash-pinned bytes, and leaving that to the caller's teardown
+ * produced 179 directories / 1.57 GB on this box and then an ENOSPC at 905 MB
+ * free. Two of the three leaks are not teardown's to fix at all: five mirrors
+ * per run are made here inside vitest WORKERS (provisioning.integration.test.ts
+ * provisions five times), where the global setup's exit handler does not reach,
+ * and a run that is killed never reaches any handler.
+ *
+ *   - REAP first, then create. Reaping after would mean the reaper has just
+ *     seen a directory it created; it protects itself correctly (its own pid is
+ *     alive) but there is no reason to ask. Reaping first also means the space
+ *     this run needs is already free, and it bounds the whole temp root rather
+ *     than only the runs that happen to use mkdtemp - a caller-supplied
+ *     destDir is on the reaper's protected list, never a candidate for removal.
+ *   - CLAIM the fresh directory the instant it exists, before any bytes are
+ *     copied. An unmarked directory is one the reaper refuses to delete (it
+ *     cannot prove ownership), so claiming late would turn a crash mid-copy into
+ *     a permanent leak. See msu-mirror-reaper.mjs.
+ *   - REAP is best-effort and logged. A cleanup that can fail a run turns
+ *     garbage into a red gate, which is how a green run starts hiding real
+ *     failures; a reaper that cannot read its root says so and returns.
+ *
+ * @param {{
+ *   fixturesDir?: string,
+ *   destDir?: string,
+ *   tempRoot?: string,
+ *   verify?: boolean,
+ *   log?: (m: string) => void,
+ * }} [opts]
+ * @returns {{
+ *   dir: string, msuDir: string, files: object[], hashes: string[],
+ *   catalog: Record<string, {file: string, sha256: string}>,
+ *   reap: import('./msu-mirror-reaper.mjs').ReapResult,
+ * }}
  */
-export function stageMsuFixtures({ fixturesDir = FIXTURES_DIR, destDir, verify = true, log = (_m) => {} } = {}) {
+export function stageMsuFixtures({ fixturesDir = FIXTURES_DIR, destDir, tempRoot = os.tmpdir(), verify = true, log = (_m) => {} } = {}) {
+  const reap = reapMsuMirrors({
+    root: tempRoot,
+    // A caller that reuses one directory across a run must never have it
+    // reaped out from under the run that is using it.
+    protect: destDir ? [destDir] : [],
+    log: (m) => log(`[provision] ${m}`),
+  });
   const manifest = readMsuManifest(fixturesDir);
-  const dir = destDir || fs.mkdtempSync(path.join(os.tmpdir(), 'vmr-msu-mirror-'));
+  const dir = destDir || fs.mkdtempSync(path.join(tempRoot, MIRROR_PREFIX));
+  // `mkdtempSync` created the directory; a caller-supplied `destDir` usually has
+  // NOT been created yet, and a claim cannot be written into a directory that is
+  // not there. (A test caught this: the claim silently failed, and an unclaimed
+  // mirror-shaped directory is one the reaper declines for ever — a leak with a
+  // permanent exemption, produced by the code meant to prevent exactly that.)
+  fs.mkdirSync(dir, { recursive: true });
+  // Claim a directory we just made, AND a caller-supplied `destDir` that happens
+  // to carry the mirror convention. A directory under the temp root that looks
+  // like a mirror but carries no claim is one this reaper will retain for ever,
+  // so leaving one unclaimed is a leak with a permanent exemption. A `destDir`
+  // under any OTHER name is the caller's own directory, is not this reaper's
+  // business, and is deliberately left unclaimed. (It is on `protect` for this
+  // run regardless, so the claim can never be used against the run using it.)
+  if (isMsuMirrorName(path.basename(dir))) {
+    const claim = writeMirrorOwner(dir);
+    if (!claim.claimed) log(`[provision] MSU mirror ${dir} is UNCLAIMED — a future reap will retain it (${claim.reason})`);
+  }
   const msuDir = path.join(dir, 'msu'); // same layout as agent/dist
   fs.mkdirSync(msuDir, { recursive: true });
   for (const f of manifest.files) {
@@ -151,7 +223,7 @@ export function stageMsuFixtures({ fixturesDir = FIXTURES_DIR, destDir, verify =
   }
   const catalog = writeMirrorCatalog(dir, manifest);
   log(`[provision] MSU mirror ready — ${verdicts.length} fixture(s) hash-verified under ${msuDir} (catalogued KBs: ${Object.keys(catalog).join(', ')})`);
-  return { dir, msuDir, files: verdicts, hashes: verdicts.map((v) => v.sha256), catalog };
+  return { dir, msuDir, files: verdicts, hashes: verdicts.map((v) => v.sha256), catalog, reap };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -253,7 +325,7 @@ function removeThrowaway(dbPath) {
  *   mode: string, root: string, databaseName: string, databasePath: string,
  *   databaseUrl: string, databaseExists: boolean, requiredRows: string[],
  *   missingRows: string[], msuDir: string|null, msuBytesDir: string|null,
- *   msuHashes: string[],
+ *   msuHashes: string[], mirrorReap: object|null,
  *   liveDevDbPath: string, liveDevDbHash: string|null, liveDevDbUntouched: boolean,
  * }>}
  */
@@ -264,6 +336,7 @@ export async function provisionIsolatedTestDb({
   seed = true,
   stageMsu = true,
   msuDestDir,
+  msuTempRoot = os.tmpdir(),
   fixturesDir = FIXTURES_DIR,
   log = (_m) => {},
 } = {}) {
@@ -291,14 +364,19 @@ export async function provisionIsolatedTestDb({
   }
 
   // 3. MSU test assets: tracked fixtures -> per-run mirror, hash-verified.
+  //    The reap that ran inside stageMsuFixtures is returned rather than only
+  //    logged, so a caller (and a test) can see what the harness reclaimed
+  //    instead of taking a log line on trust.
   let msuDir = null;
   let msuBytesDir = null;
   let msuHashes = [];
+  let mirrorReap = null;
   if (stageMsu) {
-    const staged = stageMsuFixtures({ fixturesDir, destDir: msuDestDir, verify: true, log });
+    const staged = stageMsuFixtures({ fixturesDir, destDir: msuDestDir, tempRoot: msuTempRoot, verify: true, log });
     msuDir = staged.dir;
     msuBytesDir = staged.msuDir;
     msuHashes = staged.hashes;
+    mirrorReap = staged.reap;
   }
 
   // 4. Isolation proof: the live database must be byte-identical.
@@ -321,6 +399,7 @@ export async function provisionIsolatedTestDb({
     msuDir,
     msuBytesDir,
     msuHashes,
+    mirrorReap,
     liveDevDbPath: paths.livePath,
     liveDevDbHash: liveHashBefore,
     liveDevDbUntouched: liveHashBefore === liveHashAfter,
@@ -364,6 +443,7 @@ async function main() {
     );
   }
   if (result.msuDir) console.log(`[provision] VMR_TEST_MSU_ROOT=${result.msuDir}`);
+  if (result.mirrorReap) console.log(`[provision] ${describeMirrorReap(result.mirrorReap)}`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
